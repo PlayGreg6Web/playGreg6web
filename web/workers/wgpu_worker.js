@@ -1657,6 +1657,91 @@ function resolvePerfProfileApi(injectedApi) {
   return null;
 }
 
+const GPU_DETILE_SRC_BUFFER_GRANULARITY = 4096;
+
+function resolveGpuDetilerApi(injectedApi) {
+  if (
+    injectedApi &&
+    typeof injectedApi === 'object' &&
+    (typeof injectedApi.GpuTextureDetiler === 'function' ||
+      typeof injectedApi.detile2DReference === 'function')
+  ) {
+    return injectedApi;
+  }
+  if (
+    typeof globalThis !== 'undefined' &&
+    globalThis.PlayGta6GpuDetiler &&
+    (typeof globalThis.PlayGta6GpuDetiler.GpuTextureDetiler === 'function' ||
+      typeof globalThis.PlayGta6GpuDetiler.detile2DReference === 'function')
+  ) {
+    return globalThis.PlayGta6GpuDetiler;
+  }
+  if (typeof importScripts === 'function') {
+    try {
+      importScripts('./gpu_detiler.js');
+      if (
+        typeof globalThis !== 'undefined' &&
+        globalThis.PlayGta6GpuDetiler &&
+        (typeof globalThis.PlayGta6GpuDetiler.GpuTextureDetiler === 'function' ||
+          typeof globalThis.PlayGta6GpuDetiler.detile2DReference === 'function')
+      ) {
+        return globalThis.PlayGta6GpuDetiler;
+      }
+    } catch (_) {
+      // Optional gpu_detiler.js unavailable in this worker environment.
+    }
+  }
+  if (typeof require === 'function') {
+    try {
+      const mod = require('./gpu_detiler.js');
+      if (
+        mod &&
+        typeof mod === 'object' &&
+        (typeof mod.GpuTextureDetiler === 'function' ||
+          typeof mod.detile2DReference === 'function')
+      ) {
+        return mod;
+      }
+    } catch (_) {
+      // Optional gpu_detiler.js unavailable.
+    }
+  }
+  return null;
+}
+
+function deviceSupportsComputeDetile(device) {
+  if (!device || typeof device !== 'object') {
+    return false;
+  }
+  return (
+    typeof device.createShaderModule === 'function' &&
+    typeof device.createBindGroupLayout === 'function' &&
+    typeof device.createPipelineLayout === 'function' &&
+    typeof device.createComputePipeline === 'function' &&
+    typeof device.createBuffer === 'function' &&
+    typeof device.createBindGroup === 'function' &&
+    device.queue !== null &&
+    device.queue !== undefined &&
+    typeof device.queue.writeBuffer === 'function'
+  );
+}
+
+function toUint8ArrayView(buf) {
+  if (buf instanceof Uint8Array) {
+    return buf;
+  }
+  if (ArrayBuffer.isView(buf)) {
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  if (
+    buf instanceof ArrayBuffer ||
+    (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer)
+  ) {
+    return new Uint8Array(buf);
+  }
+  return null;
+}
+
 function coerceWgpuPerfProfile(profileOrName, injectedApi) {
   const api = resolvePerfProfileApi(injectedApi);
   if (api && typeof api.coercePerfProfile === 'function') {
@@ -4363,6 +4448,29 @@ class WgpuCommandProcessor {
     };
     this._promote1DTo2D = options.promote1DTo2D !== false;
     this._promoted1DTo2DCount = 0;
+
+    // #2269: Cross-GPU WebGPU compute-shader GFX10 2D texture detiler (lazily instantiated).
+    this._gpuDetilerEnabled =
+      options.enableGpuDetiler !== false && options.gpuDetilerEnabled !== false;
+    this._gpuDetilerApi =
+      options.gpuDetilerApi && typeof options.gpuDetilerApi === 'object'
+        ? options.gpuDetilerApi
+        : null;
+    this._GpuTextureDetilerCtor =
+      typeof options.GpuTextureDetiler === 'function' ? options.GpuTextureDetiler : null;
+    this._gpuDetilerOptions =
+      options.gpuDetilerOptions && typeof options.gpuDetilerOptions === 'object'
+        ? { ...options.gpuDetilerOptions }
+        : null;
+    this._gpuDetiler =
+      options.gpuDetiler && typeof options.gpuDetiler === 'object' ? options.gpuDetiler : null;
+    this._ownsGpuDetiler = false;
+    this._gpuDetileSrcBuffer = null;
+    this._gpuDetileSrcBufferBytes = 0;
+    this._hasPendingGpuDetile = false;
+    this._gpuDetileDispatches = 0;
+    this._gpuDetileBytes = 0;
+    this._gpuDetileFallbackCount = 0;
 
     // Optional WebGpuPipelineCache for reflection layout deduplication & W167 fallback sampler synthesis
     this._ownsPipelineCache = false;
@@ -7632,6 +7740,7 @@ class WgpuCommandProcessor {
     this._pendingEncoder = null;
     const hadCommands = this._hasPendingUploadCommands;
     this._hasPendingUploadCommands = false;
+    this._hasPendingGpuDetile = false;
 
     if (!hadCommands || !this.device || !this.device.queue) {
       return false;
@@ -9849,6 +9958,17 @@ class WgpuCommandProcessor {
       this._clearZeroBufferBytes = 0;
     }
     this._clearZeroScratch = null;
+    if (this._gpuDetileSrcBuffer) {
+      safeDestroy(this._gpuDetileSrcBuffer);
+      this._gpuDetileSrcBuffer = null;
+      this._gpuDetileSrcBufferBytes = 0;
+    }
+    this._hasPendingGpuDetile = false;
+    if (this._gpuDetiler) {
+      safeDestroy(this._gpuDetiler);
+      this._gpuDetiler = null;
+      this._ownsGpuDetiler = false;
+    }
 
     this.buffers.clear();
     this._bufferMeta.clear();
@@ -14437,6 +14557,640 @@ class WgpuCommandProcessor {
     }
   }
 
+  get gpuDetiler() {
+    return this._gpuDetiler;
+  }
+
+  _getGpuDetilerApi() {
+    if (this._gpuDetilerApi) {
+      return this._gpuDetilerApi;
+    }
+    const resolved = resolveGpuDetilerApi(null);
+    if (resolved) {
+      this._gpuDetilerApi = resolved;
+    }
+    return resolved;
+  }
+
+  _resolveGpuDetilerCtor() {
+    if (typeof this._GpuTextureDetilerCtor === 'function') {
+      return this._GpuTextureDetilerCtor;
+    }
+    const api = this._getGpuDetilerApi();
+    return api && typeof api.GpuTextureDetiler === 'function' ? api.GpuTextureDetiler : null;
+  }
+
+  _isGpuDetilerAvailable() {
+    if (this._destroyed || !this._gpuDetilerEnabled) {
+      return false;
+    }
+    if (this._gpuDetiler) {
+      return this._gpuDetiler.isDestroyed !== true;
+    }
+    return deviceSupportsComputeDetile(this.device) && this._resolveGpuDetilerCtor() !== null;
+  }
+
+  _ensureGpuDetiler() {
+    if (this._destroyed || !this._gpuDetilerEnabled) {
+      return null;
+    }
+    if (this._gpuDetiler) {
+      if (this._gpuDetiler.isDestroyed !== true) {
+        return this._gpuDetiler;
+      }
+      this._gpuDetiler = null;
+      this._ownsGpuDetiler = false;
+    }
+    if (!deviceSupportsComputeDetile(this.device)) {
+      return null;
+    }
+    const Ctor = this._resolveGpuDetilerCtor();
+    if (!Ctor) {
+      return null;
+    }
+    try {
+      const detiler = this._gpuDetilerOptions
+        ? new Ctor({ ...this._gpuDetilerOptions, device: this.device })
+        : new Ctor(this.device);
+      if (!detiler || typeof detiler !== 'object') {
+        return null;
+      }
+      this._gpuDetiler = detiler;
+      this._ownsGpuDetiler = true;
+      return detiler;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  _acquireGpuDetileSrcBuffer(requiredBytes) {
+    if (!this.device || typeof this.device.createBuffer !== 'function' || requiredBytes <= 0) {
+      return null;
+    }
+    const maxStorageSize =
+      this.device.limits &&
+      typeof this.device.limits.maxStorageBufferBindingSize === 'number' &&
+      this.device.limits.maxStorageBufferBindingSize > 0
+        ? this.device.limits.maxStorageBufferBindingSize
+        : 0;
+    if (maxStorageSize > 0 && requiredBytes > maxStorageSize) {
+      return null;
+    }
+    if (
+      this._gpuDetileSrcBuffer &&
+      this._gpuDetileSrcBuffer.destroyed !== true &&
+      this._gpuDetileSrcBufferBytes >= requiredBytes
+    ) {
+      return this._gpuDetileSrcBuffer;
+    }
+    const alignedReq = Math.max(
+      GPU_DETILE_SRC_BUFFER_GRANULARITY,
+      Math.ceil(requiredBytes / GPU_DETILE_SRC_BUFFER_GRANULARITY) *
+        GPU_DETILE_SRC_BUFFER_GRANULARITY
+    );
+    const prev = this._gpuDetileSrcBuffer;
+    const prevBytes = this._gpuDetileSrcBufferBytes;
+    let nextSize = prev ? Math.max(alignedReq, prevBytes * 2) : alignedReq;
+    if (maxStorageSize > 0 && nextSize > maxStorageSize) {
+      nextSize = Math.floor(maxStorageSize / 4) * 4;
+      if (nextSize < requiredBytes) {
+        return null;
+      }
+    }
+    const usage =
+      typeof GPUBufferUsage !== 'undefined' &&
+      typeof GPUBufferUsage.STORAGE === 'number' &&
+      typeof GPUBufferUsage.COPY_DST === 'number'
+        ? GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
+        : BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST;
+    const buffer = this.device.createBuffer({
+      label: 'playgta6-gpu-detile-src',
+      size: nextSize,
+      usage,
+    });
+    if (!buffer) {
+      return null;
+    }
+    this._gpuDetileSrcBuffer = buffer;
+    this._gpuDetileSrcBufferBytes = nextSize;
+    if (prev) {
+      this._retireOrDestroyGpuResource(prev, prevBytes);
+    }
+    return buffer;
+  }
+
+  /**
+   * #2269: Upload a GFX10-tiled 2D texture onto the GPU via the cross-GPU standard WebGPU
+   * compute-shader detiler (`gpu_detiler.js`), falling back automatically to bit-exact CPU
+   * `detile2DReference` + `queue.writeTexture` whenever the layout is unsupported, GPU detiling
+   * is disabled/unavailable, or compute dispatch throws.
+   *
+   * @param {number} texId
+   * @param {Uint8Array | ArrayBufferView | ArrayBuffer} tiledBytes
+   * @param {object} [layoutDesc]
+   * @param {object} [options]
+   */
+  writeTiledTextureToGpu(texId, tiledBytes, layoutDesc = {}, options = {}) {
+    if (this._destroyed) {
+      return { ok: false, usedGpu: false, fallback: false, error: 'processor destroyed' };
+    }
+    if (!this.device || !this.device.queue) {
+      return { ok: false, usedGpu: false, fallback: false, error: 'missing GPUDevice' };
+    }
+    const texture = this.textures.get(texId);
+    if (!texture || texture.destroyed === true) {
+      return { ok: false, usedGpu: false, fallback: false, error: 'unknown texture id' };
+    }
+    const srcView = toUint8ArrayView(tiledBytes);
+    if (!srcView || srcView.byteLength === 0) {
+      return { ok: false, usedGpu: false, fallback: false, error: 'invalid tiledBytes' };
+    }
+
+    const layout = layoutDesc && typeof layoutDesc === 'object' ? layoutDesc : {};
+    const opts = options && typeof options === 'object' ? options : {};
+    const texMeta = this._textureMeta.get(texId) || null;
+    const format =
+      (typeof layout.format === 'string' && layout.format.length > 0 ? layout.format : null) ||
+      (typeof opts.format === 'string' && opts.format.length > 0 ? opts.format : null) ||
+      (texMeta && typeof texMeta.format === 'string' && texMeta.format.length > 0
+        ? texMeta.format
+        : null) ||
+      (typeof texture.format === 'string' && texture.format.length > 0 ? texture.format : null) ||
+      'rgba8unorm';
+    const fmtKey = format.trim().toLowerCase();
+    const bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || 0;
+    const defaultBlockW = bcBlockBytes > 0 ? 4 : 1;
+    const defaultBlockH = bcBlockBytes > 0 ? 4 : 1;
+    const defaultBytesPerBlock = bcBlockBytes > 0 ? bcBlockBytes : TEXTURE_FORMAT_BPP[fmtKey] || 4;
+
+    const blockWidth =
+      Number.isInteger(layout.blockWidth) && layout.blockWidth > 0
+        ? layout.blockWidth
+        : Number.isInteger(opts.blockWidth) && opts.blockWidth > 0
+          ? opts.blockWidth
+          : defaultBlockW;
+    const blockHeight =
+      Number.isInteger(layout.blockHeight) && layout.blockHeight > 0
+        ? layout.blockHeight
+        : Number.isInteger(opts.blockHeight) && opts.blockHeight > 0
+          ? opts.blockHeight
+          : defaultBlockH;
+    const bytesPerBlock =
+      Number.isInteger(layout.bytesPerBlock) && layout.bytesPerBlock > 0
+        ? layout.bytesPerBlock
+        : Number.isInteger(opts.bytesPerBlock) && opts.bytesPerBlock > 0
+          ? opts.bytesPerBlock
+          : defaultBytesPerBlock;
+
+    const mipLevel =
+      Number.isInteger(opts.mipLevel) && opts.mipLevel >= 0
+        ? opts.mipLevel
+        : Number.isInteger(layout.mipLevel) && layout.mipLevel >= 0
+          ? layout.mipLevel
+          : 0;
+    const originObj =
+      opts.origin && typeof opts.origin === 'object'
+        ? opts.origin
+        : layout.origin && typeof layout.origin === 'object'
+          ? layout.origin
+          : null;
+    const originX =
+      originObj && Number.isInteger(originObj.x) && originObj.x >= 0 ? originObj.x : 0;
+    const originY =
+      originObj && Number.isInteger(originObj.y) && originObj.y >= 0 ? originObj.y : 0;
+    const arrayLayer =
+      Number.isInteger(opts.arrayLayer) && opts.arrayLayer >= 0
+        ? opts.arrayLayer
+        : Number.isInteger(layout.arrayLayer) && layout.arrayLayer >= 0
+          ? layout.arrayLayer
+          : originObj && Number.isInteger(originObj.z) && originObj.z >= 0
+            ? originObj.z
+            : 0;
+    const originZ =
+      originObj && Number.isInteger(originObj.z) && originObj.z >= 0 ? originObj.z : arrayLayer;
+
+    const dimension =
+      opts.dimension !== undefined
+        ? opts.dimension
+        : layout.dimension !== undefined
+          ? layout.dimension
+          : (texMeta && texMeta.dimension) || texture.dimension || '2d';
+    const depth =
+      opts.depth !== undefined
+        ? opts.depth
+        : layout.depth !== undefined
+          ? layout.depth
+          : opts.depthOrArrayLayers !== undefined
+            ? opts.depthOrArrayLayers
+            : layout.depthOrArrayLayers !== undefined
+              ? layout.depthOrArrayLayers
+              : dimension === '3d'
+                ? (texMeta && texMeta.depthOrArrayLayers) || texture.depthOrArrayLayers || 1
+                : 1;
+
+    const baseWidth = Math.max(1, (texMeta && texMeta.width) || texture.width || 1);
+    const baseHeight = Math.max(1, (texMeta && texMeta.height) || texture.height || 1);
+    const mipBaseW = mipLevel >= 31 ? 1 : Math.max(1, baseWidth >>> mipLevel);
+    const mipBaseH = mipLevel >= 31 ? 1 : Math.max(1, baseHeight >>> mipLevel);
+    const explicitW =
+      Number.isInteger(layout.width) && layout.width > 0
+        ? layout.width
+        : Number.isInteger(opts.width) && opts.width > 0
+          ? opts.width
+          : 0;
+    const explicitH =
+      Number.isInteger(layout.height) && layout.height > 0
+        ? layout.height
+        : Number.isInteger(opts.height) && opts.height > 0
+          ? opts.height
+          : 0;
+
+    const blocksX =
+      Number.isInteger(layout.blocksX) && layout.blocksX > 0
+        ? layout.blocksX
+        : Number.isInteger(opts.blocksX) && opts.blocksX > 0
+          ? opts.blocksX
+          : Math.ceil((explicitW || mipBaseW) / blockWidth);
+    const blocksY =
+      Number.isInteger(layout.blocksY) && layout.blocksY > 0
+        ? layout.blocksY
+        : Number.isInteger(opts.blocksY) && opts.blocksY > 0
+          ? opts.blocksY
+          : Math.ceil((explicitH || mipBaseH) / blockHeight);
+    const copyWidth =
+      Number.isInteger(opts.copyWidth) && opts.copyWidth > 0
+        ? opts.copyWidth
+        : Number.isInteger(layout.copyWidth) && layout.copyWidth > 0
+          ? layout.copyWidth
+          : explicitW > 0
+            ? Math.ceil(explicitW / blockWidth) * blockWidth
+            : blocksX * blockWidth;
+    const copyHeight =
+      Number.isInteger(opts.copyHeight) && opts.copyHeight > 0
+        ? opts.copyHeight
+        : Number.isInteger(layout.copyHeight) && layout.copyHeight > 0
+          ? layout.copyHeight
+          : explicitH > 0
+            ? Math.ceil(explicitH / blockHeight) * blockHeight
+            : blocksY * blockHeight;
+    const pitchInBlocks =
+      Number.isInteger(layout.pitchInBlocks) && layout.pitchInBlocks > 0
+        ? layout.pitchInBlocks
+        : Number.isInteger(opts.pitchInBlocks) && opts.pitchInBlocks > 0
+          ? opts.pitchInBlocks
+          : blocksX;
+    const pipeBankXor =
+      layout.pipeBankXor !== undefined
+        ? layout.pipeBankXor
+        : opts.pipeBankXor !== undefined
+          ? opts.pipeBankXor
+          : 0;
+    const srcByteOffset =
+      Number.isInteger(layout.srcByteOffset) && layout.srcByteOffset >= 0
+        ? layout.srcByteOffset
+        : Number.isInteger(opts.srcByteOffset) && opts.srcByteOffset >= 0
+          ? opts.srcByteOffset
+          : 0;
+    const dstByteOffset =
+      Number.isInteger(layout.dstByteOffset) && layout.dstByteOffset >= 0
+        ? layout.dstByteOffset
+        : Number.isInteger(opts.dstByteOffset) && opts.dstByteOffset >= 0
+          ? opts.dstByteOffset
+          : 0;
+    const rawSrcByteLimit =
+      layout.srcByteLimit !== undefined ? layout.srcByteLimit : opts.srcByteLimit;
+    const srcByteLimit =
+      Number.isInteger(rawSrcByteLimit) && rawSrcByteLimit >= 0
+        ? Math.min(rawSrcByteLimit, srcView.byteLength)
+        : srcView.byteLength;
+    const dstRowPitchBytes =
+      layout.dstRowPitchBytes !== undefined ? layout.dstRowPitchBytes : opts.dstRowPitchBytes;
+    const aspect =
+      typeof opts.aspect === 'string'
+        ? opts.aspect
+        : typeof layout.aspect === 'string'
+          ? layout.aspect
+          : 'all';
+    const swizzleMode =
+      layout.swizzleMode !== undefined ? layout.swizzleMode : opts.swizzleMode;
+    const d3d12Layout =
+      layout.d3d12Layout !== undefined ? layout.d3d12Layout : opts.d3d12Layout;
+
+    const detileDesc = {
+      ...(swizzleMode !== undefined ? { swizzleMode } : {}),
+      ...(d3d12Layout !== undefined ? { d3d12Layout } : {}),
+      blocksX,
+      blocksY,
+      bytesPerBlock,
+      blockWidth,
+      blockHeight,
+      copyWidth,
+      copyHeight,
+      pitchInBlocks,
+      pipeBankXor,
+      srcByteOffset,
+      srcByteLimit,
+      dstByteOffset,
+      ...(dstRowPitchBytes !== undefined ? { dstRowPitchBytes } : {}),
+      mipLevel,
+      arrayLayer,
+      origin: { x: originX, y: originY, z: originZ },
+      aspect,
+      dimension,
+      depth,
+    };
+
+    let fallbackReason = null;
+    const detiler = this._ensureGpuDetiler();
+    if (!detiler) {
+      fallbackReason = !this._gpuDetilerEnabled
+        ? 'gpu detiler disabled'
+        : 'gpu detiler unavailable';
+    } else if (typeof detiler.canDetile === 'function' && !detiler.canDetile(detileDesc)) {
+      fallbackReason = 'layout unsupported by gpu detiler';
+    } else if (typeof detiler.detileToTexture !== 'function') {
+      fallbackReason = 'gpu detiler missing detileToTexture';
+    } else {
+      try {
+        const uploadBytes = (srcView.byteLength + 3) & ~3;
+        const srcBuffer = this._acquireGpuDetileSrcBuffer(uploadBytes);
+        if (!srcBuffer) {
+          fallbackReason = 'failed to allocate tiled staging buffer';
+        } else {
+          const isShared =
+            typeof SharedArrayBuffer !== 'undefined' &&
+            srcView.buffer instanceof SharedArrayBuffer;
+          let uploadView = srcView;
+          if (isShared || srcView.byteLength !== uploadBytes) {
+            const scratch = this._acquireDirectWriteScratch(uploadBytes);
+            const copy = scratch
+              ? scratch.byteLength === uploadBytes
+                ? scratch
+                : scratch.subarray(0, uploadBytes)
+              : new Uint8Array(uploadBytes);
+            copy.set(srcView, 0);
+            if (uploadBytes > srcView.byteLength) {
+              copy.fill(0, srcView.byteLength, uploadBytes);
+            }
+            uploadView = copy;
+          }
+
+          let encoder = opts.encoder || null;
+          let ownsEncoder = false;
+          let usedPendingEncoder = false;
+          if (!encoder) {
+            if (this._pendingEncoder) {
+              if (this._hasPendingGpuDetile) {
+                this._flushPendingUploads(false);
+                encoder = this._ensurePendingEncoder();
+              } else {
+                encoder = this._pendingEncoder;
+              }
+              usedPendingEncoder = Boolean(encoder);
+            } else if (typeof this.device.createCommandEncoder === 'function') {
+              encoder = this.device.createCommandEncoder();
+              ownsEncoder = true;
+            }
+          }
+
+          if (!encoder) {
+            fallbackReason = 'unable to acquire GPUCommandEncoder';
+          } else {
+            this.device.queue.writeBuffer(srcBuffer, 0, uploadView);
+            const dispatchRes = detiler.detileToTexture(encoder, {
+              ...detileDesc,
+              srcBuffer,
+              dstTexture: texture,
+            });
+            if (dispatchRes && dispatchRes.ok) {
+              if (ownsEncoder) {
+                if (typeof this.device.queue.submit === 'function') {
+                  this.device.queue.submit([encoder.finish()]);
+                }
+              } else if (usedPendingEncoder) {
+                this._hasPendingUploadCommands = true;
+                this._hasPendingGpuDetile = true;
+              }
+              const bytesDetiled =
+                typeof dispatchRes.bytesDetiled === 'number' &&
+                Number.isFinite(dispatchRes.bytesDetiled) &&
+                dispatchRes.bytesDetiled >= 0
+                  ? dispatchRes.bytesDetiled
+                  : blocksX * blocksY * bytesPerBlock;
+              this._gpuDetileDispatches += 1;
+              this._gpuDetileBytes += bytesDetiled;
+              return {
+                ok: true,
+                usedGpu: true,
+                fallback: false,
+                bytesDetiled,
+                bytesPerRow: dispatchRes.bytesPerRow,
+                rowsPerImage: dispatchRes.rowsPerImage,
+                workgroupsX: dispatchRes.workgroupsX,
+                workgroupsY: dispatchRes.workgroupsY,
+                copiedToTexture: dispatchRes.copiedToTexture !== false,
+                srcBuffer,
+              };
+            }
+            fallbackReason =
+              (dispatchRes && dispatchRes.reason) || 'gpu detile dispatch returned not ok';
+          }
+        }
+      } catch (err) {
+        fallbackReason = sanitizeGpuErrorDetail(err) || 'gpu detile dispatch threw';
+      }
+    }
+
+    // Graceful bit-exact CPU fallback via detile2DReference + queue.writeTexture (never throws).
+    this._gpuDetileFallbackCount += 1;
+    const api = this._getGpuDetilerApi();
+    const detileRef =
+      typeof opts.detile2DReference === 'function'
+        ? opts.detile2DReference
+        : api && typeof api.detile2DReference === 'function'
+          ? api.detile2DReference
+          : null;
+    if (!detileRef) {
+      return {
+        ok: false,
+        usedGpu: false,
+        fallback: true,
+        reason: fallbackReason || 'gpu detiler unavailable',
+        error: 'detile2DReference unavailable',
+      };
+    }
+
+    const effectiveDepth = Number.isInteger(depth) && depth > 1 ? depth : 1;
+    const tightRowBytes = blocksX * bytesPerBlock;
+    const cpuRowPitchBytes =
+      Number.isInteger(dstRowPitchBytes) && dstRowPitchBytes >= tightRowBytes
+        ? dstRowPitchBytes
+        : tightRowBytes;
+    const sliceDstBytes = cpuRowPitchBytes * blocksY;
+    let linearOut = null;
+    let bytesWritten = 0;
+
+    if (effectiveDepth === 1) {
+      const refRes = detileRef(
+        {
+          ...(swizzleMode !== undefined ? { swizzleMode } : {}),
+          ...(d3d12Layout !== undefined ? { d3d12Layout } : {}),
+          blocksX,
+          blocksY,
+          bytesPerBlock,
+          pitchInBlocks,
+          pipeBankXor,
+          srcByteOffset,
+          srcByteLimit,
+          dstByteOffset: 0,
+          dstRowPitchBytes: cpuRowPitchBytes,
+        },
+        srcView
+      );
+      if (!refRes || !refRes.ok || !refRes.dstBytes) {
+        return {
+          ok: false,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason || 'cpu fallback failed',
+          error: (refRes && refRes.error) || 'detile2DReference failed',
+        };
+      }
+      linearOut = refRes.dstBytes;
+      bytesWritten = refRes.bytesWritten;
+    } else {
+      const footprintFn =
+        api && typeof api.computeGfx10TiledFootprint2D === 'function'
+          ? api.computeGfx10TiledFootprint2D
+          : null;
+      const decodeFn =
+        api && typeof api.decodeD3d12Layout === 'function' ? api.decodeD3d12Layout : null;
+      const resolvedMode =
+        swizzleMode !== undefined
+          ? swizzleMode
+          : d3d12Layout !== undefined && decodeFn
+            ? decodeFn(d3d12Layout)
+            : 255;
+      const sliceSrcFootprint = footprintFn
+        ? footprintFn(resolvedMode, blocksX, blocksY, bytesPerBlock, pitchInBlocks)
+        : 0;
+      if (sliceSrcFootprint <= 0) {
+        return {
+          ok: false,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason || 'unsupported 3d tiled layout',
+          error: 'unsupported swizzleMode or bytesPerBlock',
+        };
+      }
+      linearOut = new Uint8Array(sliceDstBytes * effectiveDepth);
+      for (let z = 0; z < effectiveDepth; z += 1) {
+        const refRes = detileRef(
+          {
+            swizzleMode: resolvedMode,
+            blocksX,
+            blocksY,
+            bytesPerBlock,
+            pitchInBlocks,
+            pipeBankXor,
+            srcByteOffset: srcByteOffset + z * sliceSrcFootprint,
+            srcByteLimit,
+            dstByteOffset: z * sliceDstBytes,
+            dstRowPitchBytes: cpuRowPitchBytes,
+          },
+          srcView,
+          linearOut
+        );
+        if (!refRes || !refRes.ok) {
+          return {
+            ok: false,
+            usedGpu: false,
+            fallback: true,
+            reason: fallbackReason || 'cpu 3d fallback failed',
+            error: (refRes && refRes.error) || 'detile2DReference failed',
+          };
+        }
+        bytesWritten += refRes.bytesWritten;
+      }
+    }
+
+    if (typeof this.device.queue.writeTexture !== 'function') {
+      return {
+        ok: false,
+        usedGpu: false,
+        fallback: true,
+        reason: fallbackReason || 'queue.writeTexture unavailable',
+        error: 'device.queue.writeTexture unavailable',
+      };
+    }
+
+    try {
+      this.device.queue.writeTexture(
+        {
+          texture,
+          mipLevel,
+          origin: { x: originX, y: originY, z: originZ },
+          aspect,
+        },
+        linearOut,
+        {
+          offset: 0,
+          bytesPerRow: cpuRowPitchBytes,
+          rowsPerImage: blocksY,
+        },
+        {
+          width: copyWidth,
+          height: copyHeight,
+          depthOrArrayLayers: effectiveDepth,
+        }
+      );
+      return {
+        ok: true,
+        usedGpu: false,
+        fallback: true,
+        reason: fallbackReason,
+        bytesDetiled: bytesWritten,
+        bytesPerRow: cpuRowPitchBytes,
+        rowsPerImage: blocksY,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        usedGpu: false,
+        fallback: true,
+        reason: fallbackReason,
+        error: sanitizeGpuErrorDetail(err) || 'queue.writeTexture failed',
+      };
+    }
+  }
+
+  /**
+   * #2269: Object-argument wrapper around `writeTiledTextureToGpu`.
+   *
+   * @param {object} params
+   */
+  detileTiledTextureUpload(params) {
+    if (!params || typeof params !== 'object') {
+      return { ok: false, usedGpu: false, fallback: false, error: 'missing params' };
+    }
+    const texId = params.textureId !== undefined ? params.textureId : params.texId;
+    const tiledBytes =
+      params.tiledBytes !== undefined
+        ? params.tiledBytes
+        : params.data !== undefined
+          ? params.data
+          : params.bytes;
+    const layoutDesc =
+      params.layoutDesc && typeof params.layoutDesc === 'object'
+        ? params.layoutDesc
+        : params.layout && typeof params.layout === 'object'
+          ? params.layout
+          : params;
+    const opts =
+      params.options && typeof params.options === 'object' ? params.options : params;
+    return this.writeTiledTextureToGpu(texId, tiledBytes, layoutDesc, opts);
+  }
+
   _acquireClearZeroBuffer(requiredBytes, minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN) {
     if (!this.device || typeof this.device.createBuffer !== 'function') {
       return null;
@@ -18835,6 +19589,10 @@ class WgpuCommandProcessor {
       displayBounds: this._displayBounds ? { ...this._displayBounds } : null,
       redundantStateCallsSkipped,
       redundantStateSkippedBreakdown,
+      gpuDetilerAvailable: this._isGpuDetilerAvailable(),
+      gpuDetileDispatches: this._gpuDetileDispatches,
+      gpuDetileBytes: this._gpuDetileBytes,
+      gpuDetileFallbackCount: this._gpuDetileFallbackCount,
     };
   }
 
@@ -18934,6 +19692,29 @@ class WgpuCommandProcessor {
       this._clearZeroBufferBytes = 0;
     }
     this._clearZeroScratch = null;
+    if (this._gpuDetileSrcBuffer) {
+      if (typeof this._gpuDetileSrcBuffer.destroy === 'function') {
+        try {
+          this._gpuDetileSrcBuffer.destroy();
+        } catch (_) {
+          // Ignore teardown errors on tiled detile staging buffer.
+        }
+      }
+      this._gpuDetileSrcBuffer = null;
+      this._gpuDetileSrcBufferBytes = 0;
+    }
+    this._hasPendingGpuDetile = false;
+    if (this._gpuDetiler) {
+      if (typeof this._gpuDetiler.destroy === 'function') {
+        try {
+          this._gpuDetiler.destroy();
+        } catch (_) {
+          // Ignore teardown errors on GPU detiler.
+        }
+      }
+      this._gpuDetiler = null;
+      this._ownsGpuDetiler = false;
+    }
 
     this.buffers.clear();
     this._bufferMeta.clear();
@@ -19976,6 +20757,32 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
       stats && stats.bindGroupReuseHits !== undefined
         ? stats.bindGroupReuseHits
         : processor && processor._bindGroupReuseHits,
+      0
+    );
+    // #2269: Sanitized cross-GPU compute texture detiler telemetry.
+    snapshot.gpuDetilerAvailable = Boolean(
+      stats && typeof stats.gpuDetilerAvailable === 'boolean'
+        ? stats.gpuDetilerAvailable
+        : typeof processor._isGpuDetilerAvailable === 'function'
+          ? processor._isGpuDetilerAvailable()
+          : false
+    );
+    snapshot.gpuDetileDispatches = toNonNegativeInt(
+      stats && stats.gpuDetileDispatches !== undefined
+        ? stats.gpuDetileDispatches
+        : processor && processor._gpuDetileDispatches,
+      0
+    );
+    snapshot.gpuDetileBytes = toNonNegativeInt(
+      stats && stats.gpuDetileBytes !== undefined
+        ? stats.gpuDetileBytes
+        : processor && processor._gpuDetileBytes,
+      0
+    );
+    snapshot.gpuDetileFallbackCount = toNonNegativeInt(
+      stats && stats.gpuDetileFallbackCount !== undefined
+        ? stats.gpuDetileFallbackCount
+        : processor && processor._gpuDetileFallbackCount,
       0
     );
     // W350: Surface swapchain luminance probe diagnostics directly in gpu-telemetry.
@@ -21946,6 +22753,21 @@ function createWgpuWorkerHandler(options = {}) {
           ? initPayload.GpuFrameRecorder
           : options.GpuFrameRecorder,
       gpuRecorderOptions: initPayload.gpuRecorderOptions ?? options.gpuRecorderOptions,
+      enableGpuDetiler:
+        initPayload.enableGpuDetiler !== undefined
+          ? initPayload.enableGpuDetiler
+          : options.enableGpuDetiler,
+      gpuDetilerEnabled:
+        initPayload.gpuDetilerEnabled !== undefined
+          ? initPayload.gpuDetilerEnabled
+          : options.gpuDetilerEnabled,
+      gpuDetiler: initPayload.gpuDetiler ?? options.gpuDetiler,
+      GpuTextureDetiler:
+        initPayload.GpuTextureDetiler !== undefined
+          ? initPayload.GpuTextureDetiler
+          : options.GpuTextureDetiler,
+      gpuDetilerApi: initPayload.gpuDetilerApi ?? options.gpuDetilerApi,
+      gpuDetilerOptions: initPayload.gpuDetilerOptions ?? options.gpuDetilerOptions,
       reflectionRegistry: options.reflectionRegistry,
       resourceRegistry: options.resourceRegistry,
       rtPool: options.rtPool,
@@ -22721,6 +23543,12 @@ function createWgpuWorkerHandler(options = {}) {
               ? { prewarmStats: resolvePrewarmStats(processor, stats, prewarmBridge) }
               : {}),
             gpuRecorder: resolveGpuRecorderTelemetry(processor, stats),
+            gpuDetilerAvailable: Boolean(stats && stats.gpuDetilerAvailable === true),
+            gpuDetileDispatches: stats ? toNonNegativeInt(stats.gpuDetileDispatches, 0) : 0,
+            gpuDetileBytes: stats ? toNonNegativeInt(stats.gpuDetileBytes, 0) : 0,
+            gpuDetileFallbackCount: stats
+              ? toNonNegativeInt(stats.gpuDetileFallbackCount, 0)
+              : 0,
             ...resolve30FpsTelemetry(processor, stats),
           };
           if (payload.id !== undefined) {
@@ -23037,6 +23865,40 @@ function createWgpuWorkerHandler(options = {}) {
         if (processor && typeof processor.attachGuestMemory === 'function') {
           processor.attachGuestMemory(pendingGuestMemory);
         }
+      } else if (payload.type === 'write-tiled-texture' && processor) {
+        const result =
+          typeof processor.detileTiledTextureUpload === 'function'
+            ? processor.detileTiledTextureUpload(payload)
+            : typeof processor.writeTiledTextureToGpu === 'function'
+              ? processor.writeTiledTextureToGpu(
+                  payload.textureId !== undefined ? payload.textureId : payload.texId,
+                  payload.tiledBytes !== undefined ? payload.tiledBytes : payload.data,
+                  payload.layoutDesc || payload.layout || payload,
+                  payload.options || payload
+                )
+              : {
+                  ok: false,
+                  usedGpu: false,
+                  fallback: false,
+                  error: 'writeTiledTextureToGpu unavailable',
+                };
+        const reply = {
+          type: 'tiled-texture-written',
+          ok: Boolean(result && result.ok),
+          usedGpu: Boolean(result && result.usedGpu),
+          fallback: Boolean(result && result.fallback),
+          bytesDetiled: toNonNegativeInt(result && result.bytesDetiled, 0),
+        };
+        if (result && result.reason) {
+          reply.reason = String(result.reason);
+        }
+        if (result && result.error) {
+          reply.error = String(result.error);
+        }
+        if (payload.id !== undefined) {
+          reply.id = payload.id;
+        }
+        postMessage(reply);
       } else if (payload.destroy && processor) {
         if (unbindValidationListener) {
           try {
@@ -23331,6 +24193,7 @@ const exportedApi = {
   InlineWgslPackCache,
   parseHashOnlyShaderPayload,
   resolveGpuRingBuffer,
+  resolveGpuDetilerApi,
   estimateTextureBytes,
   planClearTextureCopies,
   decodeReadbackPayload,
