@@ -717,6 +717,7 @@ else()
         add_library(playgta6_native_exec STATIC
             gpu/native_exec/native_executor.cpp
             gpu/native_exec/native_window.cpp
+            gpu/native_exec/native_gpu_detiler.cpp
         )
         target_include_directories(playgta6_native_exec PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
         target_compile_definitions(playgta6_native_exec PRIVATE PG6_DAWN_COMMIT="${_pg6_dawn_commit}")
@@ -745,6 +746,13 @@ else()
         add_test(NAME test_native_executor COMMAND test_native_executor)
         set_tests_properties(test_native_executor PROPERTIES SKIP_RETURN_CODE 77)
 
+        # Standalone cross-GPU Dawn WGSL compute GFX10 detiler (unit checks + GPU pixel readback).
+        add_executable(test_native_gpu_detiler ../tests/test_native_gpu_detiler.cpp)
+        target_link_libraries(test_native_gpu_detiler PRIVATE playgta6_native_exec playgta6_core)
+        target_include_directories(test_native_gpu_detiler PRIVATE ../tests)
+        add_test(NAME test_native_gpu_detiler COMMAND test_native_gpu_detiler)
+        set_tests_properties(test_native_gpu_detiler PROPERTIES SKIP_RETURN_CODE 77)
+
         # The WGSL prelude (gpu/rt_bvh.h) compiled by Dawn/Tint and run on the GPU against the CPU twin.
         add_executable(test_rt_bvh_gpu ../tests/test_rt_bvh_gpu.cpp)
         target_link_libraries(test_rt_bvh_gpu PRIVATE playgta6_native_exec playgta6_core)
@@ -762,7 +770,7 @@ else()
                 DOWNLOAD_EXTRACT_TIMESTAMP TRUE
             )
             FetchContent_MakeAvailable(dxc_prebuilt)
-            foreach(_t pg6_native_exec test_native_executor test_rt_bvh_gpu playgta6_boot)
+            foreach(_t pg6_native_exec test_native_executor test_native_gpu_detiler test_rt_bvh_gpu playgta6_boot)
                 add_custom_command(TARGET ${_t} POST_BUILD
                     COMMAND ${CMAKE_COMMAND} -E copy_if_different
                         "${dxc_prebuilt_SOURCE_DIR}/bin/x64/dxcompiler.dll"
