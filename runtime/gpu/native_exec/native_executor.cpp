@@ -913,6 +913,7 @@ struct NativeExecutor::Impl {
     std::unordered_map<uint32_t, wgpu::RenderPipeline> depth_copy_pipelines;  // DepthRead * 256 + source format
     wgpu::BindGroupLayout empty_layout;
     wgpu::ShaderModule empty_fragment;
+    std::unordered_map<std::string, wgpu::ShaderModule> interstage_fs_cache;
     wgpu::ShaderModule error_vertex_module;
     wgpu::ShaderModule error_compute_module;
     wgpu::RenderPipeline error_render_pipe;    // error_render_placeholder
@@ -3053,6 +3054,7 @@ struct NativeExecutor::Impl {
         norm_copy_pipelines.clear();
         empty_layout = nullptr;
         empty_fragment = nullptr;
+        interstage_fs_cache.clear();
         error_vertex_module = nullptr;
         error_compute_module = nullptr;
         error_render_pipe = nullptr;
@@ -4319,6 +4321,13 @@ struct NativeExecutor::Impl {
             std::string rerr;
             if (!load_reflection_file(sidecar, &rerr)) stats.last_reflection_error = sidecar + ": " + rerr;
         }
+        // Optional compact FSSM inter-stage sidecar (`<pack>.interstage.json`, #2085 / #2242).
+        ec.clear();
+        const std::string interstage = path + ".interstage.json";
+        if (std::filesystem::is_regular_file(interstage, ec)) {
+            std::string ierr;
+            if (!load_reflection_file(interstage, &ierr)) stats.last_reflection_error = interstage + ": " + ierr;
+        }
         return true;
     }
 
@@ -5044,6 +5053,57 @@ struct NativeExecutor::Impl {
         wgpu::ShaderModuleDescriptor desc{};
         desc.nextInChain = &wgsl;
         return device.CreateShaderModule(&desc);
+    }
+
+    // Rewrites fragment input `@location(N)` attributes when VS `vs_outputs` and PS `ps_inputs`
+    // disagree on location numbering for matching `semantic_reg` (SPI_PS_INPUT_CNTL, #2085 / #2265).
+    // Caches compiled modules by `(fs_hash, binding_shift, entry_point, remaps)` and falls back to
+    // `fs.module` cleanly on any rewrite/compile failure.
+    wgpu::ShaderModule resolve_interstage_fragment_module(const ShaderEntry& vs, const ShaderEntry& fs,
+                                                          const std::string& fep,
+                                                          const reflect::StageRecord* vs_refl = nullptr,
+                                                          const reflect::StageRecord* fs_refl = nullptr) {
+        if (reflection.shader_count() == 0) return fs.module;
+        if (!vs_refl) vs_refl = resolve_shader_reflection(vs, "vertex");
+        if (!fs_refl) fs_refl = resolve_shader_reflection(fs, "fragment");
+        if (!vs_refl && vs.hash != 0 && vs.hash != vs.reflect_hash) vs_refl = reflection.by_hash(vs.hash);
+        if (!fs_refl && fs.hash != 0 && fs.hash != fs.reflect_hash) fs_refl = reflection.by_hash(fs.hash);
+        if (!vs_refl || !fs_refl) return fs.module;
+
+        const std::vector<reflect::InterstageLocationRemap> remaps =
+            reflect::compute_interstage_location_remaps(*vs_refl, *fs_refl);
+        if (remaps.empty()) return fs.module;
+
+        std::string cache_key = reflect::format_hash(fs.reflect_hash);
+        cache_key.push_back(':');
+        cache_key += std::to_string(fs.group0_binding_shift);
+        cache_key.push_back(':');
+        cache_key += fep;
+        cache_key.push_back('|');
+        for (size_t i = 0; i < remaps.size(); ++i) {
+            if (i > 0) cache_key.push_back(',');
+            cache_key += std::to_string(remaps[i].ps_location);
+            cache_key += "->";
+            cache_key += std::to_string(remaps[i].vs_location);
+        }
+
+        if (auto it = interstage_fs_cache.find(cache_key); it != interstage_fs_cache.end()) {
+            ++stats.interstage_remap_cache_hits;
+            return it->second;
+        }
+
+        const std::string& fs_code = code_of(fs);
+        const std::optional<std::string> patched =
+            reflect::remap_wgsl_fragment_input_locations(fs_code, fep, remaps);
+        if (!patched) return fs.module;
+
+        wgpu::ShaderModule remapped;
+        if (!created_valid([&] { remapped = make_module(*patched); }) || !remapped) {
+            return fs.module;
+        }
+        interstage_fs_cache.emplace(std::move(cache_key), remapped);
+        ++stats.interstage_location_remaps;
+        return remapped;
     }
 
     // ---- textures (texture_packets.js TexturePackets._create / handleWriteTexture) ----
@@ -6099,6 +6159,7 @@ struct NativeExecutor::Impl {
 
         wgpu::RenderPipelineDescriptor rd{};
         wgpu::FragmentState fragment{};
+        wgpu::ShaderModule fs_mod;
         if (fs) {
             ensure_shader(*fs);
             for (uint32_t i = 0; i < target_count; ++i) {
@@ -6113,8 +6174,9 @@ struct NativeExecutor::Impl {
                 blends[i].alpha.dstFactor = wgpu_blend_dst_factor(t.alpha.dst_factor);
                 targets[i].blend = &blends[i];
             }
-            fragment.module = fs->module;
             const std::string& ep = entry_point_of(*fs, "fragment");
+            fs_mod = resolve_interstage_fragment_module(vs, *fs, ep);
+            fragment.module = fs_mod;
             // A target the fragment stage never writes must have writeMask 0 (Dawn validation).
             if (const auto outs = fragment_outputs_of(*fs, ep)) {
                 for (uint32_t i = 0; i < target_count && i < 32; ++i) {
@@ -6771,8 +6833,10 @@ struct NativeExecutor::Impl {
         wgpu::ColorTargetState target{};
         target.format = stream_format;  // _getRenderTargetFormat()
         wgpu::FragmentState fragment{};
+        wgpu::ShaderModule fs_mod;
         if (fs) {
-            fragment.module = fs->module;
+            fs_mod = resolve_interstage_fragment_module(vs, *fs, fs_ep, vs_refl, fs_refl);
+            fragment.module = fs_mod;
             fragment.entryPoint = {fs_ep.data(), fs_ep.size()};
             fragment.targetCount = 1;
             fragment.targets = &target;
@@ -11837,6 +11901,8 @@ std::string NativeExecutor::stats_json() const {
     num("reflection_vertex_fallbacks", st.reflection_vertex_fallbacks);
     num("reflection_layout_errors", st.reflection_layout_errors);
     num("reflection_binding_conflicts", st.reflection_binding_conflicts);
+    num("interstage_location_remaps", st.interstage_location_remaps);
+    num("interstage_remap_cache_hits", st.interstage_remap_cache_hits);
     num("reflection_layout_unsupported", st.reflection_layout_unsupported);
     num("bind_group_depth_layout_dummies", st.bind_group_depth_layout_dummies);
     num("view_dim_coerced", st.view_dim_coerced);

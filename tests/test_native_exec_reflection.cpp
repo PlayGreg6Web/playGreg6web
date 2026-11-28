@@ -493,6 +493,201 @@ void test_pack_and_sidecar_hashes() {
     CHECK(!parse_hash_string("") && !parse_hash_string("0x") && !parse_hash_string("12345678901234567") && !parse_hash_string("0xg"));
 }
 
+void test_interstage_parsing_and_merge() {
+    // 1. Parse vs_outputs / ps_inputs directly from a full .reflect.json sidecar.
+    {
+        ReflectionRegistry reg;
+        const std::string doc = sidecar(
+            3,
+            R"("0x5fe7a88d9cb680b3":{"stage":"vertex","entry_point":"vs_main","bindings":[)"
+            R"({"group":0,"binding":0,"kind":"uniform","min_binding_size_bytes":16,"source":{"user_sgpr":8,"table_byte_offset":0}}],)"
+            R"("vertex_inputs":[{"location":0,"vb_slot":0,"byte_offset":0,"components":4,"component_type":"f32","fetch_format":"float32x4"}],)"
+            R"("vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}]},)"
+            R"("0x56214b8d3b10a108":{"stage":"fragment","entry_point":"fs_main","bindings":[)"
+            R"({"group":0,"binding":0,"kind":"texture","view_dimension":"2d","sample_type":"float","source":{"user_sgpr":8,"table_byte_offset":0}}],)"
+            R"("ps_inputs":[{"semantic_reg":1,"location":0,"mask":0},{"semantic_reg":2,"location":0,"mask":3}]})");
+        CHECK(reg.load(doc).empty());
+        const StageRecord* vs = reg.by_hash(0x5fe7a88d9cb680b3ull);
+        const StageRecord* ps = reg.by_hash(0x56214b8d3b10a108ull);
+        CHECK(vs && ps);
+        CHECK(vs->vs_outputs.size() == 2);
+        CHECK(vs->vs_outputs[0].semantic_reg == 1 && vs->vs_outputs[0].location == 0);
+        CHECK(vs->vs_outputs[1].semantic_reg == 2 && vs->vs_outputs[1].location == 1);
+        CHECK(ps->ps_inputs.size() == 2);
+        CHECK(ps->ps_inputs[0].semantic_reg == 1 && ps->ps_inputs[0].location == 0 && ps->ps_inputs[0].has_mask && ps->ps_inputs[0].mask == 0);
+        CHECK(ps->ps_inputs[1].semantic_reg == 2 && ps->ps_inputs[1].location == 0 && ps->ps_inputs[1].has_mask && ps->ps_inputs[1].mask == 3);
+    }
+
+    // 2. Merge compact .interstage.json onto existing reflected shaders without losing bindings/vertex_inputs,
+    //    AND insert brand-new interstage-only hashes cleanly.
+    {
+        ReflectionRegistry reg;
+        CHECK(reg.load(sidecar(3, std::string(kVs) + "," + kFs)).empty());
+        const std::string interstage = sidecar(
+            3,
+            R"("0xa1":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}]},)"
+            R"("0xa2":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":2,"location":0,"mask":3}]},)"
+            R"("0xbeef":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":5,"location":2}]})");
+        CHECK(reg.load(interstage).empty());
+        CHECK(reg.shader_count() == 3);
+        const StageRecord* vs = reg.by_hash(0xa1);
+        const StageRecord* ps = reg.by_hash(0xa2);
+        const StageRecord* fresh = reg.by_hash(0xbeef);
+        CHECK(vs && ps && fresh);
+        // Existing bindings, entry_point and vertex_inputs stay intact!
+        CHECK(vs->entry_point == "vtx" && vs->vertex_inputs.size() == 2 && vs->group_layouts.size() == 2 && vs->group_layouts[1].size() == 3);
+        CHECK(ps->group_layouts.size() == 2 && ps->group_layouts[1].size() == 3);
+        // Merged vs_outputs / ps_inputs are attached!
+        CHECK(vs->vs_outputs.size() == 2 && vs->vs_outputs[1].semantic_reg == 2 && vs->vs_outputs[1].location == 1);
+        CHECK(ps->ps_inputs.size() == 1 && ps->ps_inputs[0].semantic_reg == 2 && ps->ps_inputs[0].location == 0);
+        // Absent hash was inserted with ps_inputs (and optional mask omitted -> has_mask == false).
+        CHECK(fresh->ps_inputs.size() == 1 && fresh->ps_inputs[0].semantic_reg == 5 && fresh->ps_inputs[0].location == 2 && !fresh->ps_inputs[0].has_mask);
+    }
+
+    // 3. Reverse load order (.interstage.json first, then .reflect.json without vs_outputs/ps_inputs):
+    //    interstage metadata is preserved on the full record.
+    {
+        ReflectionRegistry reg;
+        const std::string interstage = sidecar(
+            3,
+            R"("0xa1":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":2,"location":1}]})");
+        CHECK(reg.load(interstage).empty());
+        CHECK(reg.load(sidecar(3, std::string(kVs))).empty());
+        const StageRecord* vs = reg.by_hash(0xa1);
+        CHECK(vs && vs->entry_point == "vtx" && vs->vertex_inputs.size() == 2 && vs->vs_outputs.size() == 1);
+        CHECK(vs->vs_outputs[0].semantic_reg == 2 && vs->vs_outputs[0].location == 1);
+    }
+
+    // 4. Validation rejects invalid vs_outputs / ps_inputs.
+    auto rejects = [](const std::string& stages) {
+        ReflectionRegistry r;
+        return !r.load(sidecar(3, stages)).empty() && r.shader_count() == 0;
+    };
+    CHECK(rejects(R"("0x1":{"stage":"fragment","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0}]})"));
+    CHECK(rejects(R"("0x1":{"stage":"vertex","bindings":[],"ps_inputs":[{"semantic_reg":1,"location":0}]})"));
+    CHECK(rejects(R"("0x1":{"stage":"compute","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0}]})"));
+    CHECK(rejects(R"("0x1":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":256,"location":0}]})"));
+    CHECK(rejects(R"("0x1":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":1,"location":0,"mask":16}]})"));
+    CHECK(rejects(R"("0x1":{"stage":"fragment","bindings":[],"ps_inputs":{}})"));
+}
+
+void test_compute_interstage_location_remaps() {
+    // Exact Brightness Calibration PIPE 55065 case:
+    // VS: COLOR0 reg 1 @ loc 0, TEXCOORD0 reg 2 @ loc 1
+    // PS: unused COLOR0 reg 1 @ loc 0 (mask=0), active TEXCOORD0 reg 2 @ loc 0 (mask=3)
+    {
+        StageRecord vs, ps;
+        vs.vs_outputs = {{1, 0}, {2, 1}};
+        ps.ps_inputs = {{1, 0, 0, true}, {2, 0, 3, true}};
+        const auto remaps = compute_interstage_location_remaps(vs, ps);
+        CHECK(remaps.size() == 1);
+        CHECK(remaps[0].ps_location == 0 && remaps[0].vs_location == 1 && remaps[0].semantic_reg == 2);
+    }
+
+    // Simultaneous swap 0 <-> 1, sorted ascending by ps_location.
+    {
+        StageRecord vs, ps;
+        vs.vs_outputs = {{1, 1}, {2, 0}};
+        ps.ps_inputs = {{2, 1, 15, true}, {1, 0, 15, true}};
+        const auto remaps = compute_interstage_location_remaps(vs, ps);
+        CHECK(remaps.size() == 2);
+        CHECK(remaps[0].ps_location == 0 && remaps[0].vs_location == 1 && remaps[0].semantic_reg == 1);
+        CHECK(remaps[1].ps_location == 1 && remaps[1].vs_location == 0 && remaps[1].semantic_reg == 2);
+    }
+
+    // Identity mappings, missing semantic_reg, and mask==0 unused inputs are skipped.
+    {
+        StageRecord vs, ps;
+        vs.vs_outputs = {{1, 0}, {2, 1}, {3, 2}};
+        ps.ps_inputs = {
+            {1, 0, 15, true},   // identity 0->0
+            {99, 1, 15, true},  // missing semantic_reg
+            {3, 0, 0, true},    // unused mask=0
+        };
+        const auto remaps = compute_interstage_location_remaps(vs, ps);
+        CHECK(remaps.empty());
+    }
+}
+
+void test_remap_wgsl_fragment_input_locations() {
+    // 1. Direct parameter input @location(0) -> @location(1) while return -> @location(0) stays untouched.
+    {
+        const std::string wgsl =
+            "@fragment\n"
+            "fn fs_main(@location(0) uv: vec4<f32>) -> @location(0) vec4<f32> {\n"
+            "  return uv;\n"
+            "}\n";
+        const auto patched = remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{0, 1, 2}});
+        CHECK(patched.has_value());
+        CHECK(patched->find("fn fs_main(@location(1) uv: vec4<f32>)") != std::string::npos);
+        CHECK(patched->find("-> @location(0) vec4<f32>") != std::string::npos);
+    }
+
+    // 2. Struct input `struct FsIn` remapped while return struct `struct FsOut` stays untouched.
+    {
+        const std::string wgsl =
+            "struct FsIn {\n"
+            "  @builtin(position) pos: vec4<f32>,\n"
+            "  @location(0) uv: vec4<f32>,\n"
+            "};\n"
+            "struct FsOut {\n"
+            "  @location(0) color: vec4<f32>,\n"
+            "};\n"
+            "@fragment fn fs_main(in: FsIn) -> FsOut {\n"
+            "  var o: FsOut;\n"
+            "  o.color = in.uv;\n"
+            "  return o;\n"
+            "}\n";
+        const auto patched = remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{0, 1, 2}});
+        CHECK(patched.has_value());
+        const size_t in_pos = patched->find("struct FsIn");
+        const size_t out_pos = patched->find("struct FsOut");
+        CHECK(in_pos != std::string::npos && out_pos != std::string::npos);
+        const std::string in_part = patched->substr(in_pos, out_pos - in_pos);
+        const std::string out_part = patched->substr(out_pos);
+        CHECK(in_part.find("@location(1) uv: vec4<f32>") != std::string::npos);
+        CHECK(out_part.find("@location(0) color: vec4<f32>") != std::string::npos);
+    }
+
+    // 3. Simultaneous swap 0 <-> 1 (with @interpolate preserved) never collides.
+    {
+        const std::string wgsl =
+            "@fragment fn fs_main(@location(0) a: vec4<f32>, @interpolate(flat) @location(1u) b: vec4<u32>) -> @location(0) vec4<f32> {\n"
+            "  return a;\n"
+            "}\n";
+        const auto patched = remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{0, 1, 1}, {1, 0, 2}});
+        CHECK(patched.has_value());
+        CHECK(patched->find("@location(1) a: vec4<f32>, @interpolate(flat) @location(0) b: vec4<u32>") != std::string::npos);
+        CHECK(patched->find("-> @location(0) vec4<f32>") != std::string::npos);
+    }
+
+    // 4. Line comments and nested block comments containing @location(0) are ignored and preserved verbatim.
+    {
+        const std::string wgsl =
+            "// @fragment fn fs_main(@location(0) fake: vec4<f32>) -> @location(0) vec4<f32> {}\n"
+            "/* outer /* @location(0) nested */ @location(0) */\n"
+            "@fragment\n"
+            "fn fs_main(/* @location(0) ignored */ @location(0) uv: vec4<f32>) -> @location(0) vec4<f32> {\n"
+            "  return uv;\n"
+            "}\n";
+        const auto patched = remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{0, 1, 2}});
+        CHECK(patched.has_value());
+        CHECK(patched->find("// @fragment fn fs_main(@location(0) fake: vec4<f32>)") != std::string::npos);
+        CHECK(patched->find("/* outer /* @location(0) nested */ @location(0) */") != std::string::npos);
+        CHECK(patched->find("/* @location(0) ignored */ @location(1) uv: vec4<f32>") != std::string::npos);
+        CHECK(patched->find("-> @location(0) vec4<f32>") != std::string::npos);
+    }
+
+    // 5. No-op cases return nullopt.
+    {
+        const std::string wgsl = "@fragment fn fs_main(@location(0) uv: vec4<f32>) -> @location(0) vec4<f32> { return uv; }\n";
+        CHECK(!remap_wgsl_fragment_input_locations(wgsl, "fs_main", {}).has_value());
+        CHECK(!remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{0, 0, 1}}).has_value());
+        CHECK(!remap_wgsl_fragment_input_locations(wgsl, "fs_main", {{3, 4, 1}}).has_value());
+        CHECK(!remap_wgsl_fragment_input_locations(wgsl, "other_ep", {{0, 1, 2}}).has_value());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -505,6 +700,9 @@ int main() {
     test_manifest();
     test_manifest_validation();
     test_pack_and_sidecar_hashes();
+    test_interstage_parsing_and_merge();
+    test_compute_interstage_location_remaps();
+    test_remap_wgsl_fragment_input_locations();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

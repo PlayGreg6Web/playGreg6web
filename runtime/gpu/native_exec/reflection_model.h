@@ -460,6 +460,24 @@ struct VertexInputRec {
     std::string format;  // WebGPU vertex format; empty = null (no format: the vertex layout cannot be built)
 };
 
+struct VsOutputRef {
+    uint32_t semantic_reg = 0;
+    uint32_t location = 0;
+};
+
+struct PsInputRef {
+    uint32_t semantic_reg = 0;
+    uint32_t location = 0;
+    uint32_t mask = 0;
+    bool has_mask = false;
+};
+
+struct InterstageLocationRemap {
+    uint32_t ps_location = 0;
+    uint32_t vs_location = 0;
+    uint32_t semantic_reg = 0;
+};
+
 struct StageRecord {
     uint64_t hash = 0;
     std::string hash_hex;
@@ -470,6 +488,9 @@ struct StageRecord {
     std::vector<std::vector<LayoutEntryDesc>> group_layouts;  // `bindGroupLayouts[g].entries`, sorted by binding
     bool layout_complete = true;
     std::vector<VertexInputRec> vertex_inputs;  // sorted by location
+    std::vector<VsOutputRef> vs_outputs;
+    std::vector<PsInputRef> ps_inputs;
+    bool has_explicit_entry_point = false;
     bool from_sidecar = false;
 };
 
@@ -892,6 +913,56 @@ inline VertexInputRec parse_sidecar_vertex_input(const Json& raw, const std::str
     return v;
 }
 
+inline void parse_vs_outputs(const Json* raw, const std::string& stage, const std::string& path,
+                             std::vector<VsOutputRef>* out) {
+    if (!raw || raw->is_null()) return;
+    if (!raw->is_arr()) fail("vs_outputs must be an array", path);
+    if (raw->a.empty()) return;
+    if (stage != "vertex") fail("vs_outputs is only valid on vertex stages", path);
+    out->reserve(raw->a.size());
+    for (size_t i = 0; i < raw->a.size(); ++i) {
+        const Json& item = raw->a[i];
+        const std::string ep = path + "[" + std::to_string(i) + "]";
+        if (!item.is_obj()) fail("stage param entry must be an object", ep);
+        const Json* sem = first_defined(item.get("semantic_reg"), item.get("semanticReg"));
+        if (!is_u32_int(sem) || as_u32(sem) > 255u) fail("semantic_reg must be an integer in 0..255", ep + ".semantic_reg");
+        const Json* loc = item.get("location");
+        if (!is_u32_int(loc)) fail("location must be a non-negative uint32 integer", ep + ".location");
+        const Json* mask = item.get("mask");
+        if (mask && !mask->is_null() && (!is_u32_int(mask) || as_u32(mask) > 15u))
+            fail("mask must be an integer in 0..15", ep + ".mask");
+        out->push_back(VsOutputRef{as_u32(sem), as_u32(loc)});
+    }
+}
+
+inline void parse_ps_inputs(const Json* raw, const std::string& stage, const std::string& path,
+                            std::vector<PsInputRef>* out) {
+    if (!raw || raw->is_null()) return;
+    if (!raw->is_arr()) fail("ps_inputs must be an array", path);
+    if (raw->a.empty()) return;
+    if (stage != "fragment") fail("ps_inputs is only valid on fragment stages", path);
+    out->reserve(raw->a.size());
+    for (size_t i = 0; i < raw->a.size(); ++i) {
+        const Json& item = raw->a[i];
+        const std::string ep = path + "[" + std::to_string(i) + "]";
+        if (!item.is_obj()) fail("stage param entry must be an object", ep);
+        const Json* sem = first_defined(item.get("semantic_reg"), item.get("semanticReg"));
+        if (!is_u32_int(sem) || as_u32(sem) > 255u) fail("semantic_reg must be an integer in 0..255", ep + ".semantic_reg");
+        const Json* loc = item.get("location");
+        if (!is_u32_int(loc)) fail("location must be a non-negative uint32 integer", ep + ".location");
+        PsInputRef ref;
+        ref.semantic_reg = as_u32(sem);
+        ref.location = as_u32(loc);
+        const Json* mask = item.get("mask");
+        if (mask && !mask->is_null()) {
+            if (!is_u32_int(mask) || as_u32(mask) > 15u) fail("mask must be an integer in 0..15", ep + ".mask");
+            ref.mask = as_u32(mask);
+            ref.has_mask = true;
+        }
+        out->push_back(ref);
+    }
+}
+
 }  // namespace detail
 
 inline std::vector<std::shared_ptr<StageRecord>> parse_stage_reflection_sidecar(const Json& raw) {
@@ -1028,10 +1099,13 @@ inline std::vector<std::shared_ptr<StageRecord>> parse_stage_reflection_sidecar(
             std::stable_sort(rec->vertex_inputs.begin(), rec->vertex_inputs.end(),
                              [](const VertexInputRec& x, const VertexInputRec& y) { return x.location < y.location; });
         }
+        parse_vs_outputs(first_defined(rs.get("vs_outputs"), rs.get("vsOutputs")), *stage, st_path + ".vs_outputs", &rec->vs_outputs);
+        parse_ps_inputs(first_defined(rs.get("ps_inputs"), rs.get("psInputs")), *stage, st_path + ".ps_inputs", &rec->ps_inputs);
         check_vertex_input_mode(rs, st_path);
 
         const Json* ep = rs.get("entry_point");
         const Json* ep2 = rs.get("entryPoint");
+        rec->has_explicit_entry_point = nonempty_str(ep) || nonempty_str(ep2);
         rec->entry_point = nonempty_str(ep) ? ep->s : nonempty_str(ep2) ? ep2->s
                            : *stage == "vertex" ? "vs_main" : *stage == "fragment" ? "fs_main" : "cs_main";
         const Json* nm = rs.get("name");
@@ -1272,6 +1346,8 @@ inline ManifestTables parse_reflection_manifest(const Json& raw) {
         }
         if (const Json* fo = first_defined(rs.get("fragment_outputs"), rs.get("fragmentOutputs")))
             parse_array_with(fo, "fragment_outputs", sp + ".fragment_outputs", check_fragment_output);
+        parse_vs_outputs(first_defined(rs.get("vs_outputs"), rs.get("vsOutputs")), *stage, sp + ".vs_outputs", &rec->vs_outputs);
+        parse_ps_inputs(first_defined(rs.get("ps_inputs"), rs.get("psInputs")), *stage, sp + ".ps_inputs", &rec->ps_inputs);
         parse_array_with(rs.get("requires_lowering"), "requires_lowering", sp + ".requires_lowering", check_lowering_need);
         parse_array_with(rs.get("limit_violations"), "limit_violations", sp + ".limit_violations", parse_limit_violation);
         check_vertex_input_mode(rs, sp);
@@ -1281,6 +1357,7 @@ inline ManifestTables parse_reflection_manifest(const Json& raw) {
         rec->stage = *stage;
         rec->visibility = stage_visibility(*stage);
         rec->entry_point = ep->s;
+        rec->has_explicit_entry_point = true;
         if (nonempty_str(nm)) rec->name = nm->s;
         out.shaders.push_back(std::move(rec));
     }
@@ -1483,6 +1560,423 @@ inline bool build_vertex_buffer_layouts(const StageRecord& vs, uint32_t explicit
     return true;
 }
 
+// ---- inter-stage @location remapping (SPI_PS_INPUT_CNTL, #2085 / #2265) ----
+
+inline std::vector<InterstageLocationRemap> compute_interstage_location_remaps(const StageRecord& vs,
+                                                                               const StageRecord& ps) {
+    std::vector<InterstageLocationRemap> remaps;
+    if (vs.vs_outputs.empty() || ps.ps_inputs.empty()) return remaps;
+
+    std::unordered_map<uint32_t, uint32_t> vs_loc_by_semantic;
+    vs_loc_by_semantic.reserve(vs.vs_outputs.size());
+    for (const VsOutputRef& o : vs.vs_outputs) {
+        vs_loc_by_semantic.emplace(o.semantic_reg, o.location);  // first matching semantic_reg wins
+    }
+
+    std::set<uint32_t> seen_ps_loc;
+    for (const PsInputRef& in : ps.ps_inputs) {
+        if (in.has_mask && in.mask == 0) continue;
+        if (!seen_ps_loc.insert(in.location).second) continue;
+        auto it = vs_loc_by_semantic.find(in.semantic_reg);
+        if (it == vs_loc_by_semantic.end()) continue;
+        if (it->second != in.location) {
+            InterstageLocationRemap r;
+            r.ps_location = in.location;
+            r.vs_location = it->second;
+            r.semantic_reg = in.semantic_reg;
+            remaps.push_back(r);
+        }
+    }
+    std::sort(remaps.begin(), remaps.end(), [](const InterstageLocationRemap& a, const InterstageLocationRemap& b) {
+        return a.ps_location < b.ps_location;
+    });
+    return remaps;
+}
+
+namespace detail {
+
+inline bool is_wgsl_ws(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\v' || c == '\f';
+}
+inline bool is_wgsl_id_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+inline bool is_wgsl_id_char(char c) {
+    return is_wgsl_id_start(c) || (c >= '0' && c <= '9');
+}
+
+// Replace WGSL line (`//...`) and nested block (`/*...*/`) comments with spaces, preserving byte offsets 1:1.
+inline std::string strip_wgsl_comments(std::string_view wgsl) {
+    std::string out(wgsl);
+    const size_t n = out.size();
+    size_t i = 0;
+    while (i < n) {
+        if (i + 1 < n && out[i] == '/' && out[i + 1] == '/') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            while (i < n && out[i] != '\n' && out[i] != '\r') {
+                out[i] = ' ';
+                ++i;
+            }
+        } else if (i + 1 < n && out[i] == '/' && out[i + 1] == '*') {
+            out[i] = ' ';
+            out[i + 1] = ' ';
+            i += 2;
+            int depth = 1;
+            while (i < n && depth > 0) {
+                if (i + 1 < n && out[i] == '/' && out[i + 1] == '*') {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    ++depth;
+                } else if (i + 1 < n && out[i] == '*' && out[i + 1] == '/') {
+                    out[i] = ' ';
+                    out[i + 1] = ' ';
+                    i += 2;
+                    --depth;
+                } else {
+                    if (out[i] != '\n' && out[i] != '\r') out[i] = ' ';
+                    ++i;
+                }
+            }
+        } else {
+            ++i;
+        }
+    }
+    return out;
+}
+
+inline size_t skip_wgsl_ws(std::string_view s, size_t i, size_t limit) {
+    while (i < limit && is_wgsl_ws(s[i])) ++i;
+    return i;
+}
+
+inline std::string_view read_wgsl_ident(std::string_view s, size_t* pos, size_t limit) {
+    const size_t start = *pos;
+    if (start >= limit || !is_wgsl_id_start(s[start])) return std::string_view();
+    size_t end = start + 1;
+    while (end < limit && is_wgsl_id_char(s[end])) ++end;
+    *pos = end;
+    return s.substr(start, end - start);
+}
+
+inline size_t match_wgsl_delim(std::string_view s, size_t open_pos, size_t limit, char open_ch, char close_ch) {
+    if (open_pos >= limit || s[open_pos] != open_ch) return std::string_view::npos;
+    int depth = 0;
+    for (size_t i = open_pos; i < limit; ++i) {
+        if (s[i] == open_ch) {
+            ++depth;
+        } else if (s[i] == close_ch) {
+            --depth;
+            if (depth == 0) return i;
+        }
+    }
+    return std::string_view::npos;
+}
+
+inline std::vector<std::pair<size_t, size_t>> split_wgsl_top_level_commas(std::string_view s, size_t from, size_t to) {
+    std::vector<std::pair<size_t, size_t>> parts;
+    int paren = 0, bracket = 0, brace = 0, angle = 0;
+    size_t seg_start = from;
+    for (size_t i = from; i < to; ++i) {
+        const char c = s[i];
+        if (c == '(') ++paren;
+        else if (c == ')' && paren > 0) --paren;
+        else if (c == '[') ++bracket;
+        else if (c == ']' && bracket > 0) --bracket;
+        else if (c == '{') ++brace;
+        else if (c == '}' && brace > 0) --brace;
+        else if (c == '<') ++angle;
+        else if (c == '>' && angle > 0) --angle;
+        else if (c == ',' && paren == 0 && bracket == 0 && brace == 0 && angle == 0) {
+            parts.emplace_back(seg_start, i);
+            seg_start = i + 1;
+        }
+    }
+    if (seg_start < to) parts.emplace_back(seg_start, to);
+    return parts;
+}
+
+inline bool parse_wgsl_location_arg(std::string_view arg, uint32_t* out_loc) {
+    size_t a = 0, b = arg.size();
+    while (a < b && is_wgsl_ws(arg[a])) ++a;
+    while (b > a && is_wgsl_ws(arg[b - 1])) --b;
+    if (b > a && arg[b - 1] == ',') {
+        --b;
+        while (b > a && is_wgsl_ws(arg[b - 1])) --b;
+    }
+    if (a == b) return false;
+    if (arg[b - 1] == 'u' || arg[b - 1] == 'U' || arg[b - 1] == 'i' || arg[b - 1] == 'I') --b;
+    if (a == b) return false;
+    uint64_t val = 0;
+    for (size_t i = a; i < b; ++i) {
+        if (arg[i] < '0' || arg[i] > '9') return false;
+        val = val * 10 + static_cast<uint64_t>(arg[i] - '0');
+        if (val > 4294967295ull) return false;
+    }
+    *out_loc = static_cast<uint32_t>(val);
+    return true;
+}
+
+struct WgslIoSegment {
+    bool has_location = false;
+    uint32_t location = 0;
+    size_t loc_start = 0;
+    size_t loc_end = 0;
+    bool has_builtin = false;
+    std::string type_name;
+};
+
+inline WgslIoSegment parse_wgsl_io_segment(std::string_view s, size_t from, size_t to) {
+    WgslIoSegment seg;
+    std::vector<std::pair<size_t, size_t>> attr_spans;
+    size_t i = from;
+    while (i < to) {
+        if (s[i] != '@') {
+            ++i;
+            continue;
+        }
+        const size_t attr_start = i;
+        ++i;
+        i = skip_wgsl_ws(s, i, to);
+        const std::string_view name = read_wgsl_ident(s, &i, to);
+        if (name.empty()) continue;
+        size_t attr_end = i;
+        std::string_view args;
+        bool has_args = false;
+        const size_t after_ws = skip_wgsl_ws(s, i, to);
+        if (after_ws < to && s[after_ws] == '(') {
+            const size_t close_p = match_wgsl_delim(s, after_ws, to, '(', ')');
+            if (close_p == std::string_view::npos) continue;
+            args = s.substr(after_ws + 1, close_p - after_ws - 1);
+            has_args = true;
+            attr_end = close_p + 1;
+            i = attr_end;
+        }
+        attr_spans.emplace_back(attr_start, attr_end);
+        if (name == "location" && has_args) {
+            uint32_t loc = 0;
+            if (parse_wgsl_location_arg(args, &loc)) {
+                seg.has_location = true;
+                seg.location = loc;
+                seg.loc_start = attr_start;
+                seg.loc_end = attr_end;
+            }
+        } else if (name == "builtin") {
+            seg.has_builtin = true;
+        }
+    }
+    std::string rem;
+    rem.reserve(to - from);
+    size_t cur = from;
+    for (const auto& sp : attr_spans) {
+        if (sp.first > cur) rem.append(s.data() + cur, sp.first - cur);
+        cur = sp.second;
+    }
+    if (cur < to) rem.append(s.data() + cur, to - cur);
+    const size_t colon = rem.find(':');
+    if (colon != std::string::npos) {
+        const std::string lhs = js_trim(std::string_view(rem).substr(0, colon));
+        const std::string rhs = js_trim(std::string_view(rem).substr(colon + 1));
+        if (!lhs.empty() && !rhs.empty()) seg.type_name = rhs;
+    }
+    return seg;
+}
+
+inline bool is_plain_wgsl_ident(std::string_view s) {
+    if (s.empty() || !is_wgsl_id_start(s[0])) return false;
+    for (size_t i = 1; i < s.size(); ++i)
+        if (!is_wgsl_id_char(s[i])) return false;
+    return true;
+}
+
+inline bool find_fragment_entry_params(std::string_view stripped, std::string_view entry_point,
+                                       size_t* open_paren_out, size_t* close_paren_out) {
+    const size_t n = stripped.size();
+    for (size_t pos = 0; pos < n; ++pos) {
+        if (stripped[pos] != '@') continue;
+        size_t cur = skip_wgsl_ws(stripped, pos + 1, n);
+        const std::string_view attr = read_wgsl_ident(stripped, &cur, n);
+        if (attr != "fragment") continue;
+
+        bool attrs_ok = true;
+        for (;;) {
+            cur = skip_wgsl_ws(stripped, cur, n);
+            if (cur >= n || stripped[cur] != '@') break;
+            ++cur;
+            cur = skip_wgsl_ws(stripped, cur, n);
+            if (read_wgsl_ident(stripped, &cur, n).empty()) {
+                attrs_ok = false;
+                break;
+            }
+            const size_t after = skip_wgsl_ws(stripped, cur, n);
+            if (after < n && stripped[after] == '(') {
+                const size_t cp = match_wgsl_delim(stripped, after, n, '(', ')');
+                if (cp == std::string_view::npos) {
+                    attrs_ok = false;
+                    break;
+                }
+                cur = cp + 1;
+            }
+        }
+        if (!attrs_ok) continue;
+
+        cur = skip_wgsl_ws(stripped, cur, n);
+        if (read_wgsl_ident(stripped, &cur, n) != "fn") continue;
+        cur = skip_wgsl_ws(stripped, cur, n);
+        const std::string_view fn_name = read_wgsl_ident(stripped, &cur, n);
+        if (fn_name.empty()) continue;
+        cur = skip_wgsl_ws(stripped, cur, n);
+        if (cur >= n || stripped[cur] != '(') continue;
+        const size_t open_p = cur;
+        const size_t close_p = match_wgsl_delim(stripped, open_p, n, '(', ')');
+        if (close_p == std::string_view::npos) continue;
+
+        if (entry_point.empty() || fn_name == entry_point) {
+            *open_paren_out = open_p;
+            *close_paren_out = close_p;
+            return true;
+        }
+    }
+    return false;
+}
+
+inline bool find_wgsl_struct_body(std::string_view stripped, std::string_view struct_name,
+                                  size_t* open_brace_out, size_t* close_brace_out) {
+    const size_t n = stripped.size();
+    for (size_t pos = stripped.find("struct"); pos != std::string_view::npos; pos = stripped.find("struct", pos + 6)) {
+        if (pos > 0 && is_wgsl_id_char(stripped[pos - 1])) continue;
+        if (pos + 6 < n && is_wgsl_id_char(stripped[pos + 6])) continue;
+        size_t cur = skip_wgsl_ws(stripped, pos + 6, n);
+        const std::string_view name = read_wgsl_ident(stripped, &cur, n);
+        if (name != struct_name) continue;
+        cur = skip_wgsl_ws(stripped, cur, n);
+        if (cur >= n || stripped[cur] != '{') continue;
+        const size_t close_b = match_wgsl_delim(stripped, cur, n, '{', '}');
+        if (close_b == std::string_view::npos) return false;
+        *open_brace_out = cur;
+        *close_brace_out = close_b;
+        return true;
+    }
+    return false;
+}
+
+}  // namespace detail
+
+// Rewrites `@location(N)` input attributes on the fragment entry point `entry_point` (both direct
+// parameter-list inputs and input-struct fields referenced by parameters) according to `remaps`.
+// Swap-safe (two-phase span collection + single linear pass), comment-aware, and never touches
+// fragment return outputs or unrelated structs. Returns nullopt when no input location changed.
+inline std::optional<std::string> remap_wgsl_fragment_input_locations(
+    std::string_view wgsl, std::string_view entry_point, const std::vector<InterstageLocationRemap>& remaps) {
+    using namespace detail;
+    if (wgsl.empty() || remaps.empty()) return std::nullopt;
+
+    std::unordered_map<uint32_t, uint32_t> raw_remap;
+    raw_remap.reserve(remaps.size());
+    for (const InterstageLocationRemap& r : remaps) {
+        if (r.ps_location != r.vs_location) raw_remap.emplace(r.ps_location, r.vs_location);
+    }
+    if (raw_remap.empty()) return std::nullopt;
+
+    const std::string stripped = strip_wgsl_comments(wgsl);
+    size_t open_p = 0, close_p = 0;
+    if (!find_fragment_entry_params(stripped, entry_point, &open_p, &close_p)) return std::nullopt;
+
+    struct InputLocSpan {
+        uint32_t loc = 0;
+        size_t start = 0;
+        size_t end = 0;
+    };
+    std::vector<InputLocSpan> spans;
+    std::vector<std::string> input_structs;
+    std::set<std::string> seen_structs;
+
+    for (const auto& part : split_wgsl_top_level_commas(stripped, open_p + 1, close_p)) {
+        const WgslIoSegment seg = parse_wgsl_io_segment(stripped, part.first, part.second);
+        if (seg.has_location) {
+            spans.push_back(InputLocSpan{seg.location, seg.loc_start, seg.loc_end});
+        } else if (!seg.has_builtin && is_plain_wgsl_ident(seg.type_name) && seen_structs.insert(seg.type_name).second) {
+            input_structs.push_back(seg.type_name);
+        }
+    }
+
+    for (const std::string& struct_name : input_structs) {
+        size_t open_b = 0, close_b = 0;
+        if (!find_wgsl_struct_body(stripped, struct_name, &open_b, &close_b)) continue;
+        for (const auto& part : split_wgsl_top_level_commas(stripped, open_b + 1, close_b)) {
+            const WgslIoSegment seg = parse_wgsl_io_segment(stripped, part.first, part.second);
+            if (seg.has_location) {
+                spans.push_back(InputLocSpan{seg.location, seg.loc_start, seg.loc_end});
+            }
+        }
+    }
+    if (spans.empty()) return std::nullopt;
+
+    std::set<uint32_t> present_locs;
+    bool any_active_remap = false;
+    for (const InputLocSpan& sp : spans) {
+        present_locs.insert(sp.loc);
+        if (raw_remap.count(sp.loc)) any_active_remap = true;
+    }
+    if (!any_active_remap) return std::nullopt;
+
+    // Assign final target locations without creating duplicate input @locations.
+    std::unordered_map<uint32_t, uint32_t> assigned;
+    std::set<uint32_t> used_targets;
+    std::vector<uint32_t> displaced;
+    for (uint32_t ps_loc : present_locs) {
+        auto it = raw_remap.find(ps_loc);
+        if (it == raw_remap.end()) continue;
+        if (used_targets.insert(it->second).second) {
+            assigned[ps_loc] = it->second;
+        } else {
+            displaced.push_back(ps_loc);
+        }
+    }
+    for (uint32_t ps_loc : present_locs) {
+        if (assigned.count(ps_loc) || raw_remap.count(ps_loc)) continue;
+        if (used_targets.insert(ps_loc).second) {
+            assigned[ps_loc] = ps_loc;
+        } else {
+            displaced.push_back(ps_loc);
+        }
+    }
+    uint32_t next_free = 0;
+    for (uint32_t ps_loc : displaced) {
+        while (used_targets.count(next_free)) ++next_free;
+        assigned[ps_loc] = next_free;
+        used_targets.insert(next_free);
+        ++next_free;
+    }
+
+    struct Edit {
+        size_t start = 0;
+        size_t end = 0;
+        std::string text;
+    };
+    std::vector<Edit> edits;
+    for (const InputLocSpan& sp : spans) {
+        auto it = assigned.find(sp.loc);
+        if (it == assigned.end() || it->second == sp.loc) continue;
+        edits.push_back(Edit{sp.start, sp.end, "@location(" + std::to_string(it->second) + ")"});
+    }
+    if (edits.empty()) return std::nullopt;
+
+    std::sort(edits.begin(), edits.end(), [](const Edit& a, const Edit& b) { return a.start < b.start; });
+    std::string out;
+    out.reserve(wgsl.size() + edits.size() * 4);
+    size_t cursor = 0;
+    for (const Edit& ed : edits) {
+        out.append(wgsl.data() + cursor, ed.start - cursor);
+        out.append(ed.text);
+        cursor = ed.end;
+    }
+    out.append(wgsl.data() + cursor, wgsl.size() - cursor);
+    return out;
+}
+
 // ---- the registry (ReflectionRegistry: loadManifest / getShaderReflection / getStats) ----
 
 class ReflectionRegistry {
@@ -1565,7 +2059,23 @@ private:
     }
     // _registerShaderRecord: a later record with the same hash replaces the earlier one; manifest
     // shaders are also indexed by entry point, "<stage>:<entry>" and name, sidecar stages by name only.
+    // Compact interstage-only sidecars (`*.interstage.json`, carrying only `vs_outputs`/`ps_inputs` with
+    // empty bindings/vertex_inputs) merge onto an existing stage record without discarding its bindings.
     void register_record(const std::shared_ptr<StageRecord>& s, bool index_entry_names) {
+        auto existing = by_hash_.find(s->hash);
+        if (existing != by_hash_.end() && existing->second && existing->second->stage == s->stage) {
+            const std::shared_ptr<StageRecord>& prev = existing->second;
+            const bool interstage_only = s->from_sidecar && s->group_layouts.empty() && s->vertex_inputs.empty() &&
+                                         s->name.empty() && !s->has_explicit_entry_point &&
+                                         (!s->vs_outputs.empty() || !s->ps_inputs.empty());
+            if (interstage_only) {
+                if (!s->vs_outputs.empty()) prev->vs_outputs = s->vs_outputs;
+                if (!s->ps_inputs.empty()) prev->ps_inputs = s->ps_inputs;
+                return;
+            }
+            if (s->vs_outputs.empty() && !prev->vs_outputs.empty()) s->vs_outputs = prev->vs_outputs;
+            if (s->ps_inputs.empty() && !prev->ps_inputs.empty()) s->ps_inputs = prev->ps_inputs;
+        }
         by_hash_[s->hash] = s;
         if (index_entry_names) {
             by_name_[s->entry_point] = s;

@@ -403,6 +403,8 @@ struct ExecutorStats {
     uint64_t reflection_vertex_fallbacks = 0;  // reflected vertex layout rejected: the single-attribute default
     uint64_t reflection_layout_errors = 0;     // a reflected layout the loader's merge rejected (pipeline not created)
     uint64_t reflection_binding_conflicts = 0; // ... of which two stages disagreed on a binding
+    uint64_t interstage_location_remaps = 0;   // fragment modules recompiled with SPI_PS_INPUT_CNTL @location remaps
+    uint64_t interstage_remap_cache_hits = 0;  // remapped fragment modules reused from cache
     uint64_t norm16_twins_created = 0;     // float copies of r16/rg16/rgba16 unorm/snorm textures (float entry meets a norm16 view)
     uint64_t norm16_twin_copies = 0;       // ... refreshes
     uint64_t norm16_twin_binds = 0;        // ... bind-group entries that read a twin (instead of a dummy)

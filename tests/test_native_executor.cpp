@@ -5588,6 +5588,173 @@ void test_present_plane_composition() {
     CHECK(ex.stats().device_errors == before.device_errors);
 }
 
+// End-to-end Brightness Calibration (#2085 / #2265) inter-stage @location remap test on Dawn:
+// VS exports constant gray COLOR0 at @location(0) (semantic_reg 1) and varying UV TEXCOORD0 at
+// @location(1) (semantic_reg 2); PS reads @location(0) as UV to sample a 2x2 high-contrast texture.
+// Without reflection, every pixel samples (0.25, 0.25) -> flat gray; with reflection loaded, the
+// fragment input is remapped @location(0) -> @location(1) and all 4 distinct quadrants render!
+void test_interstage_location_remap_brightness_calibration() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    const ExecutorStats before = ex.stats();
+
+    static const char* kCalibVs = R"(
+struct VsOut {
+  @builtin(position) pos: vec4<f32>,
+  @location(0) color0: vec4<f32>,
+  @location(1) texcoord0: vec4<f32>,
+};
+@vertex fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+  var p = array<vec2<f32>, 3>(vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0));
+  var uv = array<vec2<f32>, 3>(vec2<f32>(0.0, 1.0), vec2<f32>(2.0, 1.0), vec2<f32>(0.0, -1.0));
+  var o: VsOut;
+  o.pos = vec4<f32>(p[i], 0.0, 1.0);
+  o.color0 = vec4<f32>(0.25, 0.25, 0.25, 1.0);
+  o.texcoord0 = vec4<f32>(uv[i], 0.0, 1.0);
+  return o;
+}
+)";
+    static const char* kCalibFs = R"(
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var smp: sampler;
+struct FragIn {
+  @location(0) attr0: vec4<f32>,
+};
+@fragment fn fs_main(in: FragIn) -> @location(0) vec4<f32> {
+  return textureSample(tex, smp, in.attr0.xy);
+}
+)";
+
+    // 2x2 RGBA8Unorm texture: (0,0)=dark gray (64,64,64), (1,0)=red, (0,1)=green, (1,1)=blue.
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(9800, 2, 2, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    std::vector<uint8_t> texels(256 + 8, 0);
+    auto put_texel = [&](int x, int y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        const size_t off = static_cast<size_t>(y) * 256 + static_cast<size_t>(x) * 4;
+        texels[off + 0] = r;
+        texels[off + 1] = g;
+        texels[off + 2] = b;
+        texels[off + 3] = a;
+    };
+    put_texel(0, 0, 64, 64, 64, 255);
+    put_texel(1, 0, 255, 0, 0, 255);
+    put_texel(0, 1, 0, 255, 0, 255);
+    put_texel(1, 1, 0, 0, 255, 255);
+    GpuWriteTexturePayload wt;
+    std::memset(&wt, 0, sizeof wt);
+    wt.texture_id = 9800;
+    wt.width = 2;
+    wt.height = 2;
+    wt.depth_or_layers = 1;
+    wt.bytes_per_row = 256;
+    wt.rows_per_image = 2;
+    wt.data_len = static_cast<uint32_t>(texels.size());
+    std::vector<uint8_t> wtv = bytes_of(wt);
+    wtv.insert(wtv.end(), texels.begin(), texels.end());
+    emit(setup, GpuOpcode::WriteTexture, wtv);
+
+    GpuCreateSampler2Payload sp;
+    std::memset(&sp, 0, sizeof sp);
+    sp.id = 9801;
+    sp.max_anisotropy = 1;
+    sp.lod_max_clamp = 32.0f;
+    emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+
+    setup.create_shader_module(9810, GpuShaderStage::Vertex, kCalibVs);
+    setup.create_shader_module(9811, GpuShaderStage::Fragment, kCalibFs);
+    create_layouts(setup, 9820, 9821,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Sampler, 0)});
+    create_bind_group(setup, 9830, 9820,
+                      {bg_entry(0, GpuBindResourceType::TextureView, 9800),
+                       bg_entry(1, GpuBindResourceType::Sampler, 9801)});
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9840, 9810, 9811, 9821)));
+    run(ex, setup);
+
+    auto draw_with = [&](uint32_t pipe_id) {
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        frame.set_pipeline(pipe_id);
+        set_bind_group2(frame, 0, 9830);
+        frame.draw(3);
+        frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        frame.present();
+        run(ex, frame);
+        ex.wait_idle();
+    };
+
+    auto pixel_near = [](const FrameImage& img, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x >= img.width || y >= img.height) return false;
+        const bool rgba = img.format == "rgba8unorm";
+        if (!rgba && img.format != "bgra8unorm") return false;
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 4;
+        if (off + 3 >= img.pixels.size()) return false;
+        const uint8_t gr = rgba ? img.pixels[off + 0] : img.pixels[off + 2];
+        const uint8_t gg = img.pixels[off + 1];
+        const uint8_t gb = rgba ? img.pixels[off + 2] : img.pixels[off + 0];
+        const uint8_t ga = img.pixels[off + 3];
+        return std::abs(int{gr} - int{r}) <= 2 && std::abs(int{gg} - int{g}) <= 2 &&
+               std::abs(int{gb} - int{b}) <= 2 && std::abs(int{ga} - int{a}) <= 2;
+    };
+
+    // Phase 1: without reflection, PS reads constant COLOR0 (0.25, 0.25) -> flat gray across all 4 quadrants.
+    draw_with(9840);
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(pixel_near(img, 8, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 8, 28, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 28, 64, 64, 64, 255));
+    CHECK(ex.stats().interstage_location_remaps == 0);
+    CHECK(ex.stats().interstage_remap_cache_hits == 0);
+
+    // Phase 2: load FSSM reflection mapping VS reg1->loc0, reg2->loc1 and PS reg1->loc0(mask=0), reg2->loc0(mask=3).
+    const std::string refl =
+        std::string(R"({"schema":"playgta6-stage-reflection","version":3,"stages":{")") + hash_hex_of(kCalibVs) +
+        R"(":{"stage":"vertex","bindings":[],"vs_outputs":[{"semantic_reg":1,"location":0},{"semantic_reg":2,"location":1}]},")" +
+        hash_hex_of(kCalibFs) +
+        R"(":{"stage":"fragment","bindings":[],"ps_inputs":[{"semantic_reg":1,"location":0,"mask":0},{"semantic_reg":2,"location":0,"mask":3}]}}})";
+    CHECK(ex.load_reflection_text(refl, &err));
+
+    gpu::CommandEncoder p1;
+    emit(p1, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9841, 9810, 9811, 9821)));
+    run(ex, p1);
+    CHECK(ex.stats().interstage_location_remaps == 1);
+    CHECK(ex.stats().interstage_remap_cache_hits == 0);
+
+    draw_with(9841);
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(pixel_near(img, 8, 4, 64, 64, 64, 255));
+    CHECK(pixel_near(img, 56, 4, 255, 0, 0, 255));
+    CHECK(pixel_near(img, 8, 28, 0, 255, 0, 255));
+    CHECK(pixel_near(img, 56, 28, 0, 0, 255, 255));
+
+    // Phase 3: a second pipeline reusing the same remap hits the remapped fragment module cache.
+    gpu::CommandEncoder p2;
+    emit(p2, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9842, 9810, 9811, 9821)));
+    run(ex, p2);
+    CHECK(ex.stats().interstage_location_remaps == 1);
+    CHECK(ex.stats().interstage_remap_cache_hits == 1);
+    const std::string stats_str = ex.stats_json();
+    CHECK(stats_str.find("\"interstage_location_remaps\": 1") != std::string::npos);
+    CHECK(stats_str.find("\"interstage_remap_cache_hits\": 1") != std::string::npos);
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -5630,6 +5797,7 @@ int main() {
     test_readbacks_host_addresses(*ex);
     test_v1(*ex);
     test_reflection();
+    test_interstage_location_remap_brightness_calibration();
     CHECK(ex->stats().device_lost == 0);
     test_timers();
     test_timer_split();
