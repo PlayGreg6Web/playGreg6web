@@ -2,6 +2,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -59,6 +60,34 @@ void test_parse() {
     CHECK(!parse_probe_spec("0x1000:bad name", &s, &e));
     CHECK(!parse_probe_spec("0x1000:mem=rax,8:mem=rax,8:mem=rax,8:mem=rax,8:mem=rax,8", &s, &e));
     CHECK(probe_reg_index("r15") == 15 && probe_reg_index("rsp") == 4 && probe_reg_index("eax") == -1);
+    CHECK(parse_probe_spec("0x1000:when=rdx+38,3000:when=r9-10,0.5", &s, &e) && s.when.size() == 2);
+    CHECK(s.when[0].reg == 2 && s.when[0].off == 0x38 && s.when[0].min_abs == 3000.0f);
+    CHECK(s.when[1].reg == 9 && s.when[1].off == -0x10 && s.when[1].min_abs == 0.5f);
+    CHECK(!parse_probe_spec("0x1000:when=rdx+38", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:when=rdx+38,", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:when=rdx+38,-1", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:when=rdx+38,1x", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:when=foo,1", &s, &e));
+}
+
+void test_when() {
+    // Memory holding chosen floats: [0x1000] = 2.5, [0x1004] = -40000, [0x1008] = NaN.
+    const float vals[3] = {2.5f, -40000.0f, std::numeric_limits<float>::quiet_NaN()};
+    const ProbeReadFn read = [&](uint64_t va, void* dst, size_t len) {
+        if (va < 0x10000 || va + len > 0x10000 + sizeof(vals)) return false;
+        std::memcpy(dst, reinterpret_cast<const uint8_t*>(vals) + (va - 0x10000), len);
+        return true;
+    };
+    ProbeSpec s;
+    std::string e;
+    uint64_t regs[16] = {};
+    regs[2] = 0x10000;  // rdx
+    CHECK(parse_probe_spec("0x1000", &s, &e) && probe_when_matches(s, regs, read));  // no condition
+    CHECK(parse_probe_spec("0x1000:when=rdx+0,3000", &s, &e) && !probe_when_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:when=rdx+0,2.5", &s, &e) && probe_when_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:when=rdx+0,3000:when=rdx+4,3000", &s, &e) && probe_when_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:when=rdx+8,1e30", &s, &e) && probe_when_matches(s, regs, read));  // NaN
+    CHECK(parse_probe_spec("0x1000:when=rdx+40,0", &s, &e) && !probe_when_matches(s, regs, read));   // unreadable
 }
 
 void test_safe_read() {
@@ -227,6 +256,7 @@ void test_frames_and_exit_lines() {
 
 int main() {
     test_parse();
+    test_when();
     test_safe_read();
     test_format_line();
     test_probe_set();

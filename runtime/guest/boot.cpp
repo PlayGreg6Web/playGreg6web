@@ -1549,7 +1549,20 @@ void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, boo
         t_probe_dispatch_va = va;
         t_probe_dispatch_seq = 0;
     }
-    if (!b.guest_probes.count_hit(static_cast<size_t>(idx), entry)) {
+    VirtualMemoryArena* arena = b.arena;
+    const ProbeReadFn read = [arena](uint64_t a, void* dst, size_t n) {
+        if (arena == nullptr) {
+            return false;
+        }
+        VirtualMemoryArena::DiagnosticReads scope;
+        return arena->read(a, dst, n);
+    };
+    const ProbeSpec& spec = b.guest_probes.spec(static_cast<size_t>(idx));
+    const bool filtered = !spec.when.empty() && !probe_when_matches(spec, state->gpr, read);
+    if (filtered) {
+        b.guest_probes.count_filtered(static_cast<size_t>(idx), entry);
+    }
+    if (filtered || !b.guest_probes.count_hit(static_cast<size_t>(idx), entry)) {
         if (entry && wants_ret) {
             t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], 0);  // exit still counted, unlogged entry
         }
@@ -1562,14 +1575,7 @@ void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, boo
     for (int i = 0; i < 16; ++i) {
         hit.regs[i] = state->gpr[i];
     }
-    VirtualMemoryArena* arena = b.arena;
-    const uint64_t seq = b.guest_probes.log_hit(static_cast<size_t>(idx), hit, [arena](uint64_t a, void* dst, size_t n) {
-        if (arena == nullptr) {
-            return false;
-        }
-        VirtualMemoryArena::DiagnosticReads scope;
-        return arena->read(a, dst, n);
-    });
+    const uint64_t seq = b.guest_probes.log_hit(static_cast<size_t>(idx), hit, read);
     if (entry && wants_ret) {
         t_probe_frames.push(idx, va, state->gpr[GuestReg::Rsp], seq);
     } else if (!entry) {

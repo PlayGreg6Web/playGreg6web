@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cinttypes>
+#include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace playgta6::guest {
@@ -225,6 +227,38 @@ bool parse_probe_spec(std::string_view text, ProbeSpec* out, std::string* error)
                 return set_error(error, "at most 4 mem= reads per probe");
             }
             s.mem.push_back(pm);
+        } else if (f.rfind("when=", 0) == 0) {
+            std::string_view m = f.substr(5);
+            const size_t comma = m.find(',');
+            if (comma == std::string_view::npos) {
+                return set_error(error, "when=REG+OFF,MIN needs a minimum");
+            }
+            const std::string min_text(m.substr(comma + 1));
+            char* end = nullptr;
+            const float min_abs = std::strtof(min_text.c_str(), &end);
+            if (min_text.empty() || end != min_text.c_str() + min_text.size() || !(min_abs >= 0.0f)) {
+                return set_error(error, "when minimum must be a non-negative number");
+            }
+            std::string_view reg = m.substr(0, comma);
+            ProbeWhen w;
+            w.min_abs = min_abs;
+            const size_t sign = reg.find_first_of("+-");
+            if (sign != std::string_view::npos) {
+                uint64_t off = 0;
+                if (!parse_hex(reg.substr(sign + 1), &off) || off > 0x7fffffffull) {
+                    return set_error(error, "when offset must be hex up to 0x7fffffff");
+                }
+                w.off = reg[sign] == '-' ? -static_cast<int64_t>(off) : static_cast<int64_t>(off);
+            }
+            const int idx = probe_reg_index(reg.substr(0, sign));
+            if (idx < 0) {
+                return set_error(error, "unknown register in when=");
+            }
+            w.reg = static_cast<uint32_t>(idx);
+            if (s.when.size() >= kProbeMaxMem) {
+                return set_error(error, "at most 4 when= conditions per probe");
+            }
+            s.when.push_back(w);
         } else if (f.rfind("name=", 0) == 0 || (!named && std::all_of(f.begin(), f.end(), name_char))) {
             const std::string_view n = f.rfind("name=", 0) == 0 ? f.substr(5) : f;
             if (n.empty() || n.size() > 48 || !std::all_of(n.begin(), n.end(), name_char)) {
@@ -241,6 +275,22 @@ bool parse_probe_spec(std::string_view text, ProbeSpec* out, std::string* error)
     }
     *out = std::move(s);
     return true;
+}
+
+bool probe_when_matches(const ProbeSpec& spec, const uint64_t regs[16], const ProbeReadFn& read) {
+    if (spec.when.empty()) {
+        return true;
+    }
+    for (const ProbeWhen& w : spec.when) {
+        float v = 0.0f;
+        if (safe_read(read, regs[w.reg] + static_cast<uint64_t>(w.off), &v, sizeof(v)).status != ReadStatus::Ok) {
+            continue;
+        }
+        if (!std::isfinite(v) || std::fabs(v) >= w.min_abs) {
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string format_probe_line(const ProbeSpec& spec, uint64_t addr, const ProbeHit& hit, const ProbeReadFn& read) {

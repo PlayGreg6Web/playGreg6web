@@ -103,7 +103,7 @@ end of a stack, crashes the host and hides the bug under investigation. `playgta
 guest function through a reader that cannot fault.
 
 ```
-playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:max=N]   (repeatable)
+playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:max=N]   (repeatable)
                   --probe-file FILE    one spec per line, `#` comments
                   --probe-out FILE     default <report>.probe.jsonl
 ```
@@ -113,6 +113,9 @@ playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:max=N]  
 - `args=N` (0..8): the first N integer arguments (rcx rdx r8 r9, then stack slots).
 - `mem=REG+OFF,LEN`: LEN (1..256) bytes at register plus signed hex offset, up to 4 per probe, e.g.
   `mem=rcx+10,32` or `mem=rdx-8,16`.
+- `when=REG+OFF,MIN`: log a hit only when the f32 at register plus signed hex offset has |value| >= MIN (decimal)
+  or is NaN/inf; up to 4 per probe, any one matching is enough. Filtered hits still count as calls but use no
+  lines, so a hot function can be watched for its rare bad value, e.g. `when=rcx+c,0.07` (a frame time over 70 ms).
 - `max=N`: log lines for this probe (default 200); a global budget of 20000 lines also applies. Counters keep
   counting past the limits.
 - `ret`: log the return value. The entry line carries `"ret":"pending"`; when the function returns, a second line

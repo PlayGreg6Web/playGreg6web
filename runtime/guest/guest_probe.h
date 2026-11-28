@@ -13,6 +13,8 @@
 //              function returns. Needs the function in the build's `--probe-functions` list (only
 //              those get the lifter's exit hook); an unlisted function never gets the exit line.
 //   mem=R+O,L  L bytes (1..256) at register R plus signed hex offset O (repeatable, up to 4)
+//   when=R+O,M log only hits where the f32 at R plus O has |value| >= M (decimal) or is NaN / inf
+//              (repeatable, up to 4, any one matching); filtered hits are counted, not logged
 //   max=N      per-probe log line limit (default 200); counters keep counting
 //
 // Hits come from the dispatch observer (indirect calls) and from the `__playgta6_probe_hit` entry
@@ -56,6 +58,13 @@ struct ProbeMem {
     uint32_t len = 0;
 };
 
+// `when=REG+OFF,MIN`: the f32 at register plus offset has |value| >= MIN (or is NaN / inf).
+struct ProbeWhen {
+    uint32_t reg = 0;
+    int64_t off = 0;
+    float min_abs = 0.0f;
+};
+
 struct ProbeSpec {
     std::string module;   // empty: `addr` is a VA, else an offset into this module
     uint64_t addr = 0;
@@ -63,8 +72,13 @@ struct ProbeSpec {
     uint32_t args = 0;
     bool ret = false;
     std::vector<ProbeMem> mem;
+    std::vector<ProbeWhen> when;  // empty: log every hit; else only hits where any condition holds
     uint64_t max_lines = 200;
 };
+
+// True when `spec` has no `when=` condition or any of them holds for these registers. An
+// unreadable condition address never matches.
+bool probe_when_matches(const ProbeSpec& spec, const uint64_t regs[16], const ProbeReadFn& read);
 
 constexpr uint32_t kProbeMaxArgs = 8;
 constexpr uint32_t kProbeMaxMem = 4;
@@ -165,6 +179,15 @@ public:
 
     // Counts a hit. True when it should be logged (under the probe's and the global line limit).
     bool count_hit(size_t i, bool entry) noexcept;
+    // Counts a hit that a `when=` condition filtered out: a call, never a line.
+    void count_filtered(size_t i, bool entry) noexcept {
+        if (i < count_) {
+            calls_[i].fetch_add(1, std::memory_order_relaxed);
+            if (entry) {
+                entry_calls_[i].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    }
     // Formats and appends the line for a counted hit that count_hit approved. Returns the line's
     // seq (what an exit line names as its entry), 0 when nothing was written.
     uint64_t log_hit(size_t i, ProbeHit hit, const ProbeReadFn& read);
