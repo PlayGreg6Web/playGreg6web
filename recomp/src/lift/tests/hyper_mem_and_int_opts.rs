@@ -617,14 +617,14 @@ fn memory_slot_reuse_straddles_and_dirty_invalidation_execute_across_all_models(
         a.ret()
     });
 
-    // F2: Store before indirect remap call, remap slot 5 -> slot 6 via host helper 0x7FFE_0030,
-    //     then reload and store after the call (verifying cache invalidation!).
+    // F2: Store before indirect remap call, remap slot 5 -> slot 6's backing (passed in r8) via
+    //     host helper 0x7FFE_0030, then reload and store after the call (verifying cache invalidation!).
     let f_remap = asm_function(CODE_BASE + 0x200, |a| {
         a.mov(qword_ptr(rdi), rax)?;
         a.push(rax)?;
         a.sub(rsp, 0x28)?;
         a.mov(rcx, rdi)?;
-        a.mov(rdx, window_backing(6))?;
+        a.mov(rdx, r8)?;
         a.mov(r11, 0x7FFE_0030u64)?;
         a.call(r11)?;
         a.add(rsp, 0x28)?;
@@ -734,8 +734,14 @@ fn memory_slot_reuse_straddles_and_dirty_invalidation_execute_across_all_models(
         if name != "base" {
             let x = boundary(5) + 0x40;
             let twin = boundary(6) + 0x40;
+            let twin_backing = if name == "window_runs" {
+                HarnessMemory::contiguous_slots()[6].1.unwrap()
+            } else {
+                window_backing(6)
+            };
             let c_remap = Case::new(CODE_BASE + 0x200)
                 .reg(RDI, x)
+                .reg(R8, twin_backing)
                 .reg(RAX, 0xAAAA_BBBB_CCCC_DDDD)
                 .mem(twin, &0x1234_5678_9ABC_DEF0u64.to_le_bytes())
                 .read(twin, 8);
