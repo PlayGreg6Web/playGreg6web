@@ -524,6 +524,10 @@ pub(super) struct Regs {
     /// R58: cached `(lo, hi)` `<2 x i64>` halves of a single 32-byte AVX memory load for the
     /// instruction currently being lifted, avoiding two separate 16-byte window-checked loads.
     mem32: Option<(String, String)>,
+    /// The shift count of a 256-bit `vpsll/vpsrl/vpsra ymm, ymm, xmm/m128`, read once for both
+    /// lanes: the low lane may overwrite the count register (`vpsrld ymm8, ymm9, xmm8`) before
+    /// the high lane is lifted.
+    shift_count: Option<String>,
 }
 
 impl Regs {
@@ -1475,6 +1479,7 @@ impl FunctionLifter<'_> {
         self.simd.half = 0;
         self.simd.wide = false;
         self.simd.mem32 = None;
+        self.simd.shift_count = None;
         result?;
         // VEX encodings zero bits 128..255 of an XMM destination register.
         if vex

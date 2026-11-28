@@ -163,6 +163,18 @@ fn integer_simd_shifts_match_the_host_cpu() {
                     .shift_count()
                     .cases(42),
             );
+            // The count register is also the destination: the high lane must shift by the
+            // original count, not by what the low lane just wrote there.
+            ops.push(
+                op(AVX2, $k, EXACT, |a| a.$vex(ymm2, ymm3, xmm2))
+                    .shift_count()
+                    .cases(84),
+            );
+            ops.push(
+                op(AVX2, $k, EXACT, |a| a.$vex(ymm2, ymm2, xmm2))
+                    .shift_count()
+                    .cases(42),
+            );
         }};
     }
     shift!(I16, psllw, vpsllw);

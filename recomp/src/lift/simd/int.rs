@@ -709,19 +709,34 @@ impl FunctionLifter<'_> {
             };
             return self.xset(ins.op_register(0), &r, e);
         }
-        let count = match ins.op_kind(f.b) {
-            OpKind::Register => {
-                // The count is always the low quadword of an XMM register, also for YMM data.
-                let v = self.xget_half(ins.op_register(f.b), 0, Elem::I64)?;
-                if v == "zeroinitializer" {
-                    "0".to_string()
-                } else {
-                    self.extract(&v, Elem::I64, 0)
-                }
-            }
-            OpKind::Memory => self.mem_load_at(ins, Ty::s(Elem::I64), 0, 16)?,
-            k => return unsupported(format!("shift count operand {k:?}")),
+        // A 256-bit form is lifted one lane at a time and the low lane may already have
+        // overwritten the count register (`vpsrld ymm8, ymm9, xmm8`): the high lane reuses the
+        // count the low lane read.
+        let cached = if self.simd.wide && self.simd.half == 1 {
+            self.simd.shift_count.take()
+        } else {
+            None
         };
+        let count = if let Some(c) = cached {
+            c
+        } else {
+            match ins.op_kind(f.b) {
+                OpKind::Register => {
+                    // The count is always the low quadword of an XMM register, also for YMM data.
+                    let v = self.xget_half(ins.op_register(f.b), 0, Elem::I64)?;
+                    if v == "zeroinitializer" {
+                        "0".to_string()
+                    } else {
+                        self.extract(&v, Elem::I64, 0)
+                    }
+                }
+                OpKind::Memory => self.mem_load_at(ins, Ty::s(Elem::I64), 0, 16)?,
+                k => return unsupported(format!("shift count operand {k:?}")),
+            }
+        };
+        if self.simd.wide && self.simd.half == 0 {
+            self.simd.shift_count = Some(count.clone());
+        }
         let v = self.v128(ins, f.a, e)?;
         if v == "zeroinitializer" || count == "0" {
             return self.xset(ins.op_register(0), &v, e);
