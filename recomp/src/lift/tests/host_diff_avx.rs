@@ -341,3 +341,97 @@ fn f16c_conversions_match_the_host_cpu() {
     }
     check_ops("f16c_conversions_match_the_host_cpu", ops);
 }
+
+/// Forms whose destination is also a source (or the `blendv` mask), as compilers emit them for
+/// Newton steps (`vfmsub213ps x, y, x`), squares (`vfmadd132ps x, y, y`) and in-place lane
+/// shuffles: a lowering that writes the destination before it has read every source would only
+/// show here (the other tests use distinct registers).
+#[test]
+#[allow(clippy::vec_init_then_push)] // one form per line reads best
+fn avx_and_fma_forms_with_aliased_operands_match_the_host_cpu() {
+    use Kind::{I16, I32};
+    let fma = Feature::Fma;
+    let mut ops: Vec<Op> = Vec::new();
+    macro_rules! fma_aliased {
+        ($($name:ident),*) => {$(
+            ops.push(op(fma, F32, N32, |a| a.$name(xmm1, xmm2, xmm1)).pairs(false));
+            ops.push(op(fma, F32, N32, |a| a.$name(xmm1, xmm1, xmm2)).pairs(false));
+            ops.push(op(fma, F32, N32, |a| a.$name(xmm1, xmm2, xmm2)).pairs(false));
+            ops.push(op(fma, F32, N32, |a| a.$name(xmm1, xmm1, xmm1)).pairs(false));
+            ops.push(op(fma, F32, N32, |a| a.$name(xmm1, xmm1, xmmword_ptr(rbx))));
+            ops.push(op(fma, F32, N32, |a| a.$name(ymm1, ymm2, ymm1)).pairs(false));
+        )*};
+    }
+    fma_aliased!(
+        vfmadd132ps,
+        vfmadd213ps,
+        vfmadd231ps,
+        vfmsub132ps,
+        vfmsub213ps,
+        vfmsub231ps
+    );
+    fma_aliased!(
+        vfnmadd132ps,
+        vfnmadd213ps,
+        vfnmadd231ps,
+        vfnmsub132ps,
+        vfnmsub213ps,
+        vfnmsub231ps
+    );
+    // Newton steps on rcp/rsqrt-sized operands.
+    let near = Kind::F32Near;
+    ops.push(op(fma, near, N32, |a| a.vfmsub213ps(xmm1, xmm2, xmm1)).cases(2000));
+    ops.push(op(fma, near, N32, |a| a.vfnmadd132ps(xmm1, xmm2, xmm2)).cases(2000));
+    ops.push(op(fma, near, N32, |a| a.vfmadd132ps(xmm1, xmm2, xmm2)).cases(2000));
+    // In-place shuffles, blends, inserts and horizontal ops.
+    for i in [0x00u32, 0x33, 0x55, 0x8F, 0xAA, 0xC9, 0xD2, 0xFF, 0x1B] {
+        ops.push(op(AVX, F32, EXACT, |a| a.vshufps(xmm1, xmm1, xmm1, i)).cases(8));
+        ops.push(op(AVX, F32, EXACT, |a| a.vshufps(xmm1, xmm2, xmm1, i)).cases(8));
+        ops.push(op(AVX, F32, EXACT, |a| a.vshufps(xmm1, xmm1, xmm2, i)).cases(8));
+    }
+    for i in 0..16u32 {
+        ops.push(op(AVX, F32, EXACT, |a| a.vblendps(xmm1, xmm1, xmm2, i)).cases(4));
+        ops.push(op(AVX, F32, EXACT, |a| a.vblendps(xmm1, xmm2, xmm1, i)).cases(4));
+        ops.push(op(AVX, F32, EXACT, |a| {
+            a.vblendps(xmm1, xmm1, xmmword_ptr(rbx), i)
+        }));
+    }
+    for i in [0x00u32, 0x30, 0xB0, 0x10, 0x4E, 0xF0, 0x0F] {
+        ops.push(op(AVX, F32, EXACT, |a| a.vinsertps(xmm1, xmm1, xmm2, i)).cases(8));
+        ops.push(op(AVX, F32, EXACT, |a| a.vinsertps(xmm1, xmm2, xmm1, i)).cases(8));
+        ops.push(op(AVX, F32, EXACT, |a| a.vinsertps(xmm1, xmm1, xmm1, i)).cases(8));
+    }
+    ops.push(op(AVX, F32, EXACT, |a| a.vblendvps(xmm1, xmm3, xmm2, xmm1)).cases(64));
+    ops.push(op(AVX, F32, EXACT, |a| a.vblendvps(xmm1, xmm1, xmm2, xmm1)).cases(64));
+    ops.push(op(AVX, F32, EXACT, |a| a.vblendvps(xmm1, xmm2, xmm1, xmm1)).cases(64));
+    ops.push(op(AVX, F32, N32, |a| a.vhaddps(xmm1, xmm1, xmm1)).pairs(false));
+    ops.push(op(AVX, F32, N32, |a| a.vhaddps(xmm1, xmm1, xmm2)).pairs(false));
+    ops.push(op(AVX, F32, N32, |a| a.vhaddps(xmm1, xmm2, xmm1)).pairs(false));
+    ops.push(op(AVX, F32, EXACT, |a| a.vunpcklps(xmm1, xmm1, xmm2)));
+    ops.push(op(AVX, F32, EXACT, |a| a.vunpckhps(xmm1, xmm2, xmm1)));
+    ops.push(op(AVX, F32, EXACT, |a| a.vunpckhps(xmm1, xmm1, xmm1)));
+    ops.push(op(AVX, F64, EXACT, |a| a.vshufpd(xmm1, xmm1, xmm1, 3)));
+    ops.push(op(AVX, F64, EXACT, |a| a.vshufpd(xmm1, xmm2, xmm1, 1)));
+    ops.push(op(AVX2, F32, EXACT, |a| a.vbroadcastss(xmm1, xmm1)));
+    ops.push(op(AVX2, I32, EXACT, |a| a.vpbroadcastd(xmm1, xmm1)));
+    ops.push(op(AVX, F32, N32, |a| a.vmulps(xmm1, xmm1, xmm1)).pairs(false));
+    ops.push(op(AVX, F32, EXACT, |a| a.vxorps(xmm1, xmm2, xmm1)));
+    ops.push(op(AVX, F32, EXACT, |a| a.vandps(xmm1, xmm1, xmm2)));
+    ops.push(op(AVX, F32, EXACT, |a| a.vcmpps(xmm1, xmm2, xmm1, 2)).cases(64));
+    ops.push(op(AVX, F32, EXACT, |a| a.vcmpps(xmm1, xmm1, xmm2, 0)).cases(64));
+    ops.push(op(AVX, F32, N32, |a| a.vroundps(xmm1, xmm1, 3)).pairs(false));
+    ops.push(op(AVX, F32, EXACT, |a| a.vcvttps2dq(xmm1, xmm1)).pairs(false));
+    ops.push(op(AVX, I32, N32, |a| a.vcvtdq2ps(xmm1, xmm1)));
+    ops.push(op(AVX, I32, EXACT, |a| a.vpackssdw(xmm1, xmm1, xmm1)).cases(64));
+    ops.push(op(AVX, I32, EXACT, |a| a.vpackssdw(xmm1, xmm2, xmm1)).cases(64));
+    ops.push(op(AVX, I16, EXACT, |a| a.vpunpckhwd(xmm1, xmm1, xmm1)).cases(64));
+    ops.push(op(AVX, I16, EXACT, |a| a.vpunpckhwd(xmm1, xmm2, xmm1)).cases(64));
+    ops.push(op(AVX, I16, EXACT, |a| a.vpaddw(xmm1, xmm2, xmm1)).cases(64));
+    ops.push(op(AVX, I32, EXACT, |a| a.vpsrad(xmm1, xmm1, 0x10)).cases(64));
+    ops.push(op(AVX, F32, Check::Approx, |a| a.vrcpps(xmm1, xmm1)).pairs(false));
+    ops.push(op(AVX, F32, Check::Approx, |a| a.vrsqrtps(xmm1, xmm1)).pairs(false));
+    check_ops(
+        "avx_and_fma_forms_with_aliased_operands_match_the_host_cpu",
+        ops,
+    );
+}
