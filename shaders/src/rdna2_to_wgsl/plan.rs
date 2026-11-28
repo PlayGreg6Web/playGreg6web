@@ -1,0 +1,2502 @@
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use naga::Interpolation;
+
+use crate::binding_pack::canonicalize_binding_source;
+use crate::convert::ShaderStage;
+use crate::rdna2::{
+    Rdna2Detail, Rdna2ExportTarget, Rdna2InferredStage, Rdna2Instruction, Rdna2ProgramSummary,
+    SENDMSG_ID_GS_ALLOC_REQ, decode_vop3_interp_attr, mimg_addr_vgpr, mimg_bvh_addr_vgpr_count,
+    sendmsg_id, sop2_src_pair_widths, sopc_src_pair_widths, vop2_is_co_ci, vop3_is_interp_f16,
+};
+use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, classify_exec_mask_op};
+use crate::wave_emul::WaveEmulMode;
+
+use super::isa_helpers::*;
+use super::origin_analysis::analyze_vsharp_indirections;
+use super::origin_lattice::{
+    decode_const_lane_index, detect_wave32_program, sop1_reads_pair,
+    sop1_writes_pair,
+};
+use super::types::*;
+
+/// Map a vertex-shader MUBUF/MTBUF attribute fetch to `(attribute_byte_offset, component_shift)`.
+///
+/// A 1-component 8-bit `tbuffer_load_format_x` (`BUF_FMT_8_*`, formats 1..=6) at a byte offset
+/// that is not dword aligned reads a single channel of a packed 4x8-bit attribute (e.g.
+/// `offset:7` on an `R8G8B8A8_UNORM` element at `+4` reads `.w`). Such fetches are folded into
+/// the dword-aligned `vec4<f32>` attribute (matching WebGPU `unorm8x4`) with a component shift.
+pub(super) fn vertex_fetch_slot(is_mtbuf: bool, op: u8, format: u8, byte_offset: u16) -> (u16, u8) {
+    let sub_dword = (byte_offset % 4) as u8;
+    if is_mtbuf && op == 0x00 && (1..=6).contains(&format) && sub_dword != 0 {
+        (byte_offset - u16::from(sub_dword), sub_dword)
+    } else {
+        (byte_offset, 0)
+    }
+}
+
+/// Decode a GFX10.3 unified `MTBUF` `format` code (`V_008F0C_BUF_FMT_*`, matching
+/// `runtime/gpu/gfx10_descriptors.cpp`) into `(component_type, fetch_format)` for stage
+/// reflection (`runtime/gpu/stage_reflection.cpp::vertex_format_from_name`).
+pub(super) fn mtbuf_vertex_format_info(format: u8, folded_4x8: bool) -> (&'static str, Option<&'static str>) {
+    if folded_4x8 {
+        return match format {
+            1 | 3 => ("f32", Some("unorm8x4")),
+            2 | 4 => ("f32", Some("snorm8x4")),
+            5 => ("u32", Some("uint8x4")),
+            6 => ("i32", Some("sint8x4")),
+            _ => ("f32", Some("unorm8x4")),
+        };
+    }
+    match format {
+        1 | 3 => ("f32", Some("unorm8")),
+        2 | 4 => ("f32", Some("snorm8")),
+        5 => ("u32", Some("uint8")),
+        6 => ("i32", Some("sint8")),
+        7 | 9 => ("f32", Some("unorm16")),
+        8 | 10 => ("f32", Some("snorm16")),
+        11 => ("u32", Some("uint16")),
+        12 => ("i32", Some("sint16")),
+        13 => ("f32", Some("float16")),
+        14 | 16 => ("f32", Some("unorm8x2")),
+        15 | 17 => ("f32", Some("snorm8x2")),
+        18 => ("u32", Some("uint8x2")),
+        19 => ("i32", Some("sint8x2")),
+        20 => ("u32", Some("uint32")),
+        21 => ("i32", Some("sint32")),
+        22 => ("f32", Some("float32")),
+        23 | 25 => ("f32", Some("unorm16x2")),
+        24 | 26 => ("f32", Some("snorm16x2")),
+        27 => ("u32", Some("uint16x2")),
+        28 => ("i32", Some("sint16x2")),
+        29 => ("f32", Some("float16x2")),
+        // GFX10.3 `10_10_10_2` (44..49) & `2_10_10_10` (50..55) UNORM/USCALED
+        44 | 46 | 50 | 52 => ("f32", Some("unorm10-10-10-2")),
+        // GFX10.3 `8_8_8_8` (56..61)
+        56 | 58 => ("f32", Some("unorm8x4")),
+        57 | 59 => ("f32", Some("snorm8x4")),
+        60 => ("u32", Some("uint8x4")),
+        61 => ("i32", Some("sint8x4")),
+        // GFX10.3 `32_32` (62..64)
+        62 => ("u32", Some("uint32x2")),
+        63 => ("i32", Some("sint32x2")),
+        64 => ("f32", Some("float32x2")),
+        // GFX10.3 `16_16_16_16` (65..71)
+        65 | 67 => ("f32", Some("unorm16x4")),
+        66 | 68 => ("f32", Some("snorm16x4")),
+        69 => ("u32", Some("uint16x4")),
+        70 => ("i32", Some("sint16x4")),
+        71 => ("f32", Some("float16x4")),
+        // GFX10.3 `32_32_32` (72..74)
+        72 => ("u32", Some("uint32x3")),
+        73 => ("i32", Some("sint32x3")),
+        74 => ("f32", Some("float32x3")),
+        // GFX10.3 `32_32_32_32` (75..77)
+        75 => ("u32", Some("uint32x4")),
+        76 => ("i32", Some("sint32x4")),
+        77 => ("f32", Some("float32x4")),
+        _ => ("f32", None),
+    }
+}
+
+/// Map a raw untyped MUBUF dword load opcode (`buffer_load_dword` / `x2` / `x3` / `x4`) to its
+/// WebGPU `fetch_format` string so sub-element vertex loads carry an explicit width in reflection.
+/// Returns `None` for formatted loads (`buffer_load_format_*`, `0x00..=0x03`) whose element format
+/// is defined by the D3D12 input layout / V# descriptor.
+#[inline]
+pub(super) const fn mubuf_raw_dword_fetch_format(op: u8) -> Option<&'static str> {
+    match op {
+        0x0C => Some("float32"),
+        0x0D => Some("float32x2"),
+        0x0F => Some("float32x3"),
+        0x0E => Some("float32x4"),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `inst` reads or writes the scalar `m0` register (`124`) or sends
+/// `MSG_GS_ALLOC_REQ` (which implicitly reads `m0`).
+pub(super) fn inst_uses_m0(inst: &Rdna2Instruction) -> bool {
+    if inst.truncated {
+        return false;
+    }
+    match &inst.detail {
+        Rdna2Detail::Sopp { op, simm16, .. } => {
+            matches!(*op, 0x10 | 0x11) && sendmsg_id(*simm16) == SENDMSG_ID_GS_ALLOC_REQ
+        }
+        Rdna2Detail::Sopc { ssrc0, ssrc1, .. } => *ssrc0 == 124 || *ssrc1 == 124,
+        Rdna2Detail::Sop1 { sdst, ssrc0, .. } => *sdst == 124 || *ssrc0 == 124,
+        Rdna2Detail::Sopk { sdst, .. } => *sdst == 124,
+        Rdna2Detail::Sop2 {
+            sdst, ssrc0, ssrc1, ..
+        } => *sdst == 124 || *ssrc0 == 124 || *ssrc1 == 124,
+        Rdna2Detail::Smem { sdata, soffset, .. } => *sdata == 124 || *soffset == 124,
+        Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+            *src0 == 124 || (*op == 0x02 && (*vdst & 0x7F) == 124)
+        }
+        Rdna2Detail::Vopc { src0, .. } | Rdna2Detail::Vop2 { src0, .. } => *src0 == 124,
+        Rdna2Detail::Vop3 {
+            op,
+            vdst,
+            src0,
+            src1,
+            src2,
+            ..
+        } => {
+            *src0 == 124
+                || *src1 == 124
+                || *src2 == 124
+                || (*op == 0x360 && (*vdst & 0x7F) == 124)
+        }
+        Rdna2Detail::Vop3P {
+            src0, src1, src2, ..
+        } => *src0 == 124 || *src1 == 124 || *src2 == 124,
+        _ => false,
+    }
+}
+
+/// Evaluate a scalar operand if it is a compile-time constant or tracked constant SGPR/`m0`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConstLat {
+    Const(u32),
+    Bottom,
+}
+
+impl ConstLat {
+    #[inline]
+    pub(super) const fn join(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Const(a), Self::Const(b)) if a == b => Self::Const(a),
+            _ => Self::Bottom,
+        }
+    }
+
+    #[inline]
+    pub(super) const fn as_const(self) -> Option<u32> {
+        match self {
+            Self::Const(v) => Some(v),
+            Self::Bottom => None,
+        }
+    }
+}
+
+pub(super) fn eval_const_ssrc(
+    src: u8,
+    literal: Option<u32>,
+    sgpr_consts: &[ConstLat; 106],
+    m0: ConstLat,
+) -> Option<u32> {
+    match src {
+        0..=105 => sgpr_consts[usize::from(src)].as_const(),
+        124 => m0.as_const(),
+        128..=192 => Some(u32::from(src - 128)),
+        193..=208 => Some((-(i32::from(src) - 192)) as u32),
+        255 => literal,
+        _ => None,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct MeshConstState {
+    pub(super) sgprs: [ConstLat; 106],
+    pub(super) m0: ConstLat,
+}
+
+impl MeshConstState {
+    pub(super) fn entry() -> Self {
+        Self {
+            sgprs: [ConstLat::Bottom; 106],
+            m0: ConstLat::Bottom,
+        }
+    }
+
+    pub(super) fn join_from(&mut self, other: &Self) -> bool {
+        let mut changed = false;
+        for (dst, &src) in self.sgprs.iter_mut().zip(other.sgprs.iter()) {
+            let next = dst.join(src);
+            if next != *dst {
+                *dst = next;
+                changed = true;
+            }
+        }
+        let next_m0 = self.m0.join(other.m0);
+        if next_m0 != self.m0 {
+            self.m0 = next_m0;
+            changed = true;
+        }
+        changed
+    }
+
+    pub(super) fn set_reg(&mut self, reg: u8, val: ConstLat) {
+        if reg <= 105 {
+            self.sgprs[usize::from(reg)] = val;
+        } else if reg == 124 {
+            self.m0 = val;
+        }
+    }
+
+    pub(super) fn step(&mut self, inst: &Rdna2Instruction) {
+        if inst.truncated {
+            return;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sop1 {
+                op,
+                sdst,
+                ssrc0,
+                literal,
+            } => {
+                let c0 = eval_const_ssrc(*ssrc0, *literal, &self.sgprs, self.m0);
+                let val = match (*op, c0) {
+                    (0x03, Some(v)) => ConstLat::Const(v),
+                    (0x07, Some(v)) => ConstLat::Const(!v),
+                    (0x0B, Some(v)) => ConstLat::Const(v.reverse_bits()),
+                    (0x19, Some(v)) => ConstLat::Const(i32::from(v as i8) as u32),
+                    (0x1A, Some(v)) => ConstLat::Const(i32::from(v as i16) as u32),
+                    (0x34, Some(v)) => ConstLat::Const((v as i32).wrapping_abs() as u32),
+                    _ => ConstLat::Bottom,
+                };
+                if !matches!(*op, 0x20 | 0x22) {
+                    self.set_reg(*sdst, val);
+                    if sop1_writes_pair(*op)
+                        && let Some(hi) = checked_sgpr_reg(*sdst, 1)
+                    {
+                        self.set_reg(hi, ConstLat::Bottom);
+                    }
+                }
+            }
+            Rdna2Detail::Sopk { op, sdst, simm16, .. } => {
+                let imm = (*simm16 as i16 as i32) as u32;
+                let prev = eval_const_ssrc(*sdst, None, &self.sgprs, self.m0);
+                let val = match (*op, prev) {
+                    (0x00, _) => ConstLat::Const(imm),
+                    (0x0F, Some(p)) => ConstLat::Const(p.wrapping_add(imm)),
+                    (0x10, Some(p)) => ConstLat::Const(p.wrapping_mul(imm)),
+                    _ => ConstLat::Bottom,
+                };
+                if !matches!(*op, 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A) {
+                    self.set_reg(*sdst, val);
+                }
+            }
+            Rdna2Detail::Sop2 {
+                op,
+                sdst,
+                ssrc0,
+                ssrc1,
+                literal,
+            } => {
+                let a = eval_const_ssrc(*ssrc0, *literal, &self.sgprs, self.m0);
+                let b = eval_const_ssrc(*ssrc1, *literal, &self.sgprs, self.m0);
+                let val = match (*op, a, b) {
+                    (0x00 | 0x02, Some(x), Some(y)) => ConstLat::Const(x.wrapping_add(y)),
+                    (0x01 | 0x03, Some(x), Some(y)) => ConstLat::Const(x.wrapping_sub(y)),
+                    (0x06, Some(x), Some(y)) => ConstLat::Const((x as i32).min(y as i32) as u32),
+                    (0x07, Some(x), Some(y)) => ConstLat::Const(x.min(y)),
+                    (0x08, Some(x), Some(y)) => ConstLat::Const((x as i32).max(y as i32) as u32),
+                    (0x09, Some(x), Some(y)) => ConstLat::Const(x.max(y)),
+                    (0x0E, Some(x), Some(y)) => ConstLat::Const(x & y),
+                    (0x10, Some(x), Some(y)) => ConstLat::Const(x | y),
+                    (0x12, Some(x), Some(y)) => ConstLat::Const(x ^ y),
+                    (0x14, Some(x), Some(y)) => ConstLat::Const(x & !y),
+                    (0x1E, Some(x), Some(y)) => ConstLat::Const(x.wrapping_shl(y & 31)),
+                    (0x20, Some(x), Some(y)) => ConstLat::Const(x.wrapping_shr(y & 31)),
+                    (0x22, Some(x), Some(y)) => {
+                        ConstLat::Const(((x as i32).wrapping_shr(y & 31)) as u32)
+                    }
+                    (0x24, Some(w), Some(o)) => {
+                        let width = w & 31;
+                        let off = o & 31;
+                        let mask = if width == 0 {
+                            0u32
+                        } else {
+                            (1u32 << width).wrapping_sub(1)
+                        };
+                        ConstLat::Const(mask.wrapping_shl(off))
+                    }
+                    (0x26, Some(x), Some(y)) => ConstLat::Const(x.wrapping_mul(y)),
+                    (0x27, Some(x), Some(p)) => {
+                        let off = p & 31;
+                        let width = (p >> 16) & 0x7F;
+                        let r = if width == 0 {
+                            0
+                        } else if width >= 32 {
+                            x.wrapping_shr(off)
+                        } else {
+                            x.wrapping_shr(off) & ((1u32 << width) - 1)
+                        };
+                        ConstLat::Const(r)
+                    }
+                    (0x2E..=0x31, Some(x), Some(y)) => {
+                        let sh = u32::from(*op - 0x2D);
+                        ConstLat::Const(x.wrapping_shl(sh).wrapping_add(y))
+                    }
+                    (0x32, Some(x), Some(y)) => {
+                        ConstLat::Const((x & 0xFFFF) | ((y & 0xFFFF) << 16))
+                    }
+                    (0x33, Some(x), Some(y)) => ConstLat::Const((x & 0xFFFF) | (y & 0xFFFF_0000)),
+                    (0x34, Some(x), Some(y)) => ConstLat::Const((x >> 16) | (y & 0xFFFF_0000)),
+                    _ => ConstLat::Bottom,
+                };
+                self.set_reg(*sdst, val);
+                let (p0, _) = sop2_src_pair_widths(*op);
+                if (p0 || *op == 0x25)
+                    && let Some(hi) = checked_sgpr_reg(*sdst, 1)
+                {
+                    self.set_reg(hi, ConstLat::Bottom);
+                }
+            }
+            Rdna2Detail::Smem { op, sdata, .. } => {
+                if let Some(count) = smem_load_dword_count(*op) {
+                    for k in 0..count {
+                        if let Some(r) = checked_sgpr_reg(*sdata, k) {
+                            self.set_reg(r, ConstLat::Bottom);
+                        }
+                    }
+                    if *sdata == 124 {
+                        self.m0 = ConstLat::Bottom;
+                    }
+                }
+            }
+            Rdna2Detail::Vop1 { op: 0x02, vdst, .. }
+            | Rdna2Detail::Vop3 {
+                op: 0x182 | 0x360,
+                vdst,
+                ..
+            } => {
+                self.set_reg(*vdst & 0x7F, ConstLat::Bottom);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// CFG-aware static inference of `(max_vertices, max_primitives)` when every reachable
+/// `s_sendmsg(MSG_GS_ALLOC_REQ)` site in `active` has a statically known constant `m0`
+/// (`verts = m0 & 0x7FF`, `prims = (m0 >> 12) & 0x7FF`) that is either a culled zero-primitive
+/// early exit (`m0 == 0`) or within `1..=256`, with at least one non-zero allocation site.
+pub(super) fn infer_static_mesh_counts(active: &[Rdna2Instruction]) -> Option<(u32, u32)> {
+    let cfg = ControlFlowGraph::from_instructions(active);
+    let entry = cfg.entry()?;
+    let num_blocks = cfg.blocks.len();
+    let mut block_in: Vec<Option<MeshConstState>> = vec![None; num_blocks];
+    let mut visits: Vec<u8> = vec![0; num_blocks];
+    let mut worklist: BTreeSet<BlockId> = BTreeSet::new();
+
+    block_in[entry] = Some(MeshConstState::entry());
+    worklist.insert(entry);
+
+    while let Some(bid) = worklist.pop_first() {
+        if visits[bid] >= 16 {
+            continue;
+        }
+        visits[bid] += 1;
+        let block = &cfg.blocks[bid];
+        if block.synthetic_exit {
+            continue;
+        }
+        let Some(mut state) = block_in[bid].clone() else {
+            continue;
+        };
+        for inst_idx in block.instr_range.clone() {
+            if let Some(inst) = active.get(inst_idx) {
+                state.step(inst);
+            }
+        }
+        for succ in block.terminator.successors() {
+            if cfg.blocks.get(succ).is_none_or(|b| b.synthetic_exit) {
+                continue;
+            }
+            match &mut block_in[succ] {
+                None => {
+                    block_in[succ] = Some(state.clone());
+                    worklist.insert(succ);
+                }
+                Some(existing) => {
+                    if existing.join_from(&state) {
+                        worklist.insert(succ);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut saw_nonzero = false;
+    let mut max_verts: u32 = 0;
+    let mut max_prims: u32 = 0;
+
+    for (bid, block) in cfg.blocks.iter().enumerate() {
+        if block.synthetic_exit {
+            continue;
+        }
+        let Some(mut state) = block_in[bid].clone() else {
+            continue;
+        };
+        for inst_idx in block.instr_range.clone() {
+            let Some(inst) = active.get(inst_idx) else {
+                continue;
+            };
+            if inst.truncated {
+                continue;
+            }
+            if let Rdna2Detail::Sopp { op, simm16, .. } = inst.detail
+                && matches!(op, 0x10 | 0x11)
+                && sendmsg_id(simm16) == SENDMSG_ID_GS_ALLOC_REQ
+            {
+                let m0 = state.m0.as_const()?;
+                let verts = m0 & 0x7FF;
+                let prims = (m0 >> 12) & 0x7FF;
+                if verts == 0 && prims == 0 {
+                    // Culled zero-primitive early-exit SetMeshOutputCounts(0, 0).
+                    continue;
+                }
+                if !(1..=MAX_MESH_VERTICES).contains(&verts)
+                    || !(1..=MAX_MESH_PRIMITIVES).contains(&prims)
+                {
+                    return None;
+                }
+                saw_nonzero = true;
+                max_verts = max_verts.max(verts);
+                max_prims = max_prims.max(prims);
+            } else {
+                state.step(inst);
+            }
+        }
+    }
+
+    if saw_nonzero {
+        Some((max_verts, max_prims))
+    } else {
+        None
+    }
+}
+
+pub(super) fn plan_program(
+    summary: &Rdna2ProgramSummary,
+    instructions: &[Rdna2Instruction],
+    options: &Rdna2TranslateOptions,
+) -> ProgramPlan {
+    let is_mesh = options.stage == Rdna2StageOverride::Mesh
+        || (options.stage == Rdna2StageOverride::Auto
+            && summary.inferred_stage == Rdna2InferredStage::Mesh);
+    let stage = resolve_stage(summary.inferred_stage, options.stage);
+    let entry_point = match &options.entry_point {
+        Some(custom) => sanitize_wgsl_ident(custom, default_entry_point(stage)),
+        None => default_entry_point(stage).to_string(),
+    };
+
+    // Determine effective instruction slice (stop at first s_endpgm if no branch targets past it).
+    let max_branch_target = summary
+        .branches
+        .iter()
+        .map(|b| b.target_offset)
+        .max()
+        .unwrap_or(-1);
+    let mut active_inst_count = instructions.len();
+    for (idx, inst) in instructions.iter().enumerate() {
+        if let Rdna2Detail::Sopp { op, .. } = inst.detail
+            && matches!(op, 0x01 | 0x1B | 0x1E)
+            && max_branch_target <= inst.offset as i64
+        {
+            active_inst_count = idx + 1;
+            break;
+        }
+    }
+
+    let active = &instructions[..active_inst_count];
+    let desc_analysis = analyze_vsharp_indirections(active, stage, is_mesh);
+    let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
+    let indirect_smem_cbv_keys = desc_analysis.indirect_smem_cbv_keys;
+    let vertex_storage_buf_insts = desc_analysis.vertex_storage_buf_insts;
+    let vertex_fetch_vb_slots = desc_analysis.vertex_fetch_vb_slots;
+
+    let mut cbv_usage: BTreeMap<CbvKey, CbvUsage> = BTreeMap::new();
+    let mut tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+    let mut tex_has_compare: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut tex_has_non_compare: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut tex_has_load: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut samp_rsrc_set: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut samp_has_compare: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut samp_has_non_compare: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut compare_tex_samp_pairs: BTreeSet<(ResourceKey, ResourceKey)> = BTreeSet::new();
+    let mut storage_buf_usage: BTreeMap<ResourceKey, bool> = BTreeMap::new();
+    let mut non_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut storage_tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+    let mut uses_lds = false;
+    let mut uses_lds_atomics = false;
+    let mut uses_wave_lds = false;
+    let is_wave32 = detect_wave32_program(active);
+    let subgroups_active = options.wave_emul_mode == WaveEmulMode::Subgroups
+        && matches!(stage, ShaderStage::Compute | ShaderStage::Fragment);
+    let mut has_buffer_fetch = false;
+    let mut first_swappc_idx: Option<usize> = None;
+    let mut vertex_buf_fetches: BTreeMap<(u32, u16), VertexFetchPlan> = BTreeMap::new();
+    let mut frag_attr_set: BTreeSet<u8> = BTreeSet::new();
+    let mut frag_attr_interp: BTreeMap<u8, FragAttrInterp> = BTreeMap::new();
+    let mut frag_attr_f16_high_channels: BTreeSet<(u8, u8)> = BTreeSet::new();
+    let mut vs_param_set: BTreeSet<u8> = BTreeSet::new();
+    let mut ps_mrt_set: BTreeSet<u8> = BTreeSet::new();
+    let mut ps_exports_depth = false;
+
+    let mut vgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut sgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut lane_spill_slots: BTreeSet<(u8, u8)> = BTreeSet::new();
+    let mut written_vgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut read_before_write_vgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut written_sgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut read_before_write_sgprs: BTreeSet<u8> = BTreeSet::new();
+    let mut needs_vcc = false;
+    let mut needs_scc = false;
+    let mut needs_exec = false;
+
+    // Record a source operand read (register usage, read-before-write, VCC/SCC needs).
+    macro_rules! record_src {
+        ($src:expr) => {
+            record_src_usage(
+                $src,
+                &mut vgprs,
+                &mut sgprs,
+                &written_vgprs,
+                &mut read_before_write_vgprs,
+                &written_sgprs,
+                &mut read_before_write_sgprs,
+                &mut needs_vcc,
+                &mut needs_scc,
+            )
+        };
+    }
+    // Record the high half of a 64-bit SGPR (`s[n:n+1]`) or VGPR (`v[n:n+1]`) pair source.
+    macro_rules! record_src_pair_hi {
+        ($src:expr) => {{
+            let src: u16 = $src;
+            if src <= 104 || (256..=510).contains(&src) {
+                record_src!(src + 1);
+            }
+        }};
+    }
+
+    for (inst_idx, inst) in active.iter().enumerate() {
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Sopc {
+                op, ssrc0, ssrc1, ..
+            } => {
+                record_src_usage(
+                    u16::from(*ssrc0),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                record_src_usage(
+                    u16::from(*ssrc1),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                let (pair0, pair1) = sopc_src_pair_widths(*op);
+                if pair0 {
+                    record_src_pair_hi!(u16::from(*ssrc0));
+                }
+                if pair1 {
+                    record_src_pair_hi!(u16::from(*ssrc1));
+                }
+                needs_scc = true;
+            }
+            Rdna2Detail::Sop1 {
+                op, sdst, ssrc0, ..
+            } => {
+                if stage == ShaderStage::Vertex && *op == 0x21 {
+                    // `s_swappc_b64`: Xbox FSSM vertex fetch shader call. Handled directly by
+                    // synthesized `@location(k)` VsIn attribute loads; do not pollute SGPRs with
+                    // the fetch-shader pointer pair (`s[4:5]`).
+                    first_swappc_idx.get_or_insert(inst_idx);
+                    continue;
+                }
+                record_src_usage(
+                    u16::from(*ssrc0),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                if *sdst == 126 {
+                    // `exec_lo` / `exec` destination (e.g. `s_mov_b64 exec, s[0:1]`).
+                    needs_exec = true;
+                }
+                if let Some(write) = classify_exec_mask_op(inst) {
+                    // `s_*_saveexec_*` / `s_andn{1,2}_wrexec_*`: read `exec`, write `exec`,
+                    // `sdst` (an SGPR pair for `_b64`) and `scc`.
+                    needs_exec = true;
+                    needs_scc = true;
+                    if write.wave64 {
+                        record_src_pair_hi!(u16::from(*ssrc0));
+                    }
+                    if *sdst <= 105 {
+                        sgprs.insert(*sdst);
+                        written_sgprs.insert(*sdst);
+                        if write.wave64 && *sdst <= 104 {
+                            sgprs.insert(*sdst + 1);
+                            written_sgprs.insert(*sdst + 1);
+                        }
+                    } else if *sdst == 106 {
+                        needs_vcc = true;
+                    }
+                } else if sop1_reads_pair(*op) || sop1_writes_pair(*op) {
+                    if matches!(*op, 0x06 | 0x08 | 0x0E | 0x10 | 0x2D) {
+                        needs_scc = true;
+                    }
+                    if sop1_reads_pair(*op) && *ssrc0 <= 104 {
+                        let hi = *ssrc0 + 1;
+                        sgprs.insert(hi);
+                        if !written_sgprs.contains(&hi) {
+                            read_before_write_sgprs.insert(hi);
+                        }
+                    }
+                    if matches!(*op, 0x06 | 0x1C | 0x1E) {
+                        if *sdst <= 105 {
+                            sgprs.insert(*sdst);
+                            if !written_sgprs.contains(sdst) {
+                                read_before_write_sgprs.insert(*sdst);
+                            }
+                        }
+                        if *sdst <= 104 {
+                            let hi = *sdst + 1;
+                            sgprs.insert(hi);
+                            if !written_sgprs.contains(&hi) {
+                                read_before_write_sgprs.insert(hi);
+                            }
+                        }
+                    }
+                    if sop1_writes_pair(*op) {
+                        if *sdst <= 104 {
+                            sgprs.insert(*sdst);
+                            sgprs.insert(*sdst + 1);
+                            written_sgprs.insert(*sdst);
+                            written_sgprs.insert(*sdst + 1);
+                        } else if *sdst == 105 {
+                            sgprs.insert(105);
+                            written_sgprs.insert(105);
+                        } else if *sdst == 106 {
+                            needs_vcc = true;
+                        }
+                    } else if *sdst <= 105 {
+                        sgprs.insert(*sdst);
+                        written_sgprs.insert(*sdst);
+                    }
+                } else {
+                    if matches!(*op, 0x05 | 0x1B | 0x1D) {
+                        if *op == 0x05 {
+                            needs_scc = true;
+                        }
+                        if *sdst <= 105 {
+                            sgprs.insert(*sdst);
+                            if !written_sgprs.contains(sdst) {
+                                read_before_write_sgprs.insert(*sdst);
+                            }
+                        }
+                    }
+                    if *sdst <= 105 {
+                        sgprs.insert(*sdst);
+                        written_sgprs.insert(*sdst);
+                    }
+                }
+            }
+            Rdna2Detail::Sopk { op, sdst, .. } => {
+                if matches!(*op, 0x03..=0x0E) {
+                    needs_scc = true;
+                    record_src!(u16::from(*sdst));
+                } else if *sdst <= 105 {
+                    if matches!(*op, 0x0F | 0x10) && !written_sgprs.contains(sdst) {
+                        read_before_write_sgprs.insert(*sdst);
+                    }
+                    sgprs.insert(*sdst);
+                    written_sgprs.insert(*sdst);
+                }
+            }
+            Rdna2Detail::Sop2 {
+                op,
+                sdst,
+                ssrc0,
+                ssrc1,
+                ..
+            } => {
+                record_src_usage(
+                    u16::from(*ssrc0),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                record_src_usage(
+                    u16::from(*ssrc1),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                let (pair0, pair1) = sop2_src_pair_widths(*op);
+                if pair0 {
+                    record_src_pair_hi!(u16::from(*ssrc0));
+                }
+                if pair1 {
+                    record_src_pair_hi!(u16::from(*ssrc1));
+                }
+                if matches!(*op, 0x04 | 0x05 | 0x0A | 0x0B) {
+                    // s_addc_u32 / s_subb_u32 / s_cselect_b32 / s_cselect_b64 read SCC
+                    needs_scc = true;
+                }
+                if *sdst == 126 {
+                    // `exec_lo` / `exec` destination (e.g. `s_or_b32 exec_lo, exec_lo, s0`).
+                    needs_exec = true;
+                }
+                if (pair0 || *op == 0x25) && *sdst <= 104 {
+                    // 64-bit SGPR pair destination
+                    sgprs.insert(*sdst);
+                    sgprs.insert(*sdst + 1);
+                    written_sgprs.insert(*sdst);
+                    written_sgprs.insert(*sdst + 1);
+                } else if *sdst <= 105 {
+                    sgprs.insert(*sdst);
+                    written_sgprs.insert(*sdst);
+                } else if pair0 && *sdst == 106 {
+                    needs_vcc = true;
+                }
+            }
+            Rdna2Detail::Smem {
+                op,
+                sdata,
+                sbase,
+                soffset,
+                offset,
+                ..
+            } => {
+                if vsharp_fetch_insts.contains(&inst_idx) {
+                    continue;
+                }
+                if let Some(count) = smem_load_dword_count(*op) {
+                    let is_dynamic = *soffset != 0x7D && *soffset <= 105;
+                    if is_dynamic {
+                        sgprs.insert(*soffset);
+                        if !written_sgprs.contains(soffset) {
+                            read_before_write_sgprs.insert(*soffset);
+                        }
+                    }
+                    let base_word = if *offset > 0 {
+                        (*offset as u32) / 4
+                    } else {
+                        0
+                    };
+                    let loaded_dwords = if *sdata <= 105 {
+                        u32::from(count).min(u32::from(106 - *sdata))
+                    } else {
+                        u32::from(count)
+                    }
+                    .max(1);
+                    let highest_dword = base_word.saturating_add(loaded_dwords - 1);
+                    let highest_vec4 = highest_dword / 4;
+                    let cbv_key = indirect_smem_cbv_keys
+                        .get(&inst_idx)
+                        .copied()
+                        .unwrap_or(CbvKey {
+                            base_sbase: *sbase,
+                            user_sgpr: None,
+                            table_offset: None,
+                            dynamic_heap: None,
+                            cbv_indexed_heap: None,
+                            lane_indexed_heap: None,
+                        });
+                    cbv_usage
+                        .entry(cbv_key)
+                        .and_modify(|usage| {
+                            usage.max_vec4_index = usage.max_vec4_index.max(highest_vec4);
+                            usage.has_dynamic_offset |= is_dynamic;
+                        })
+                        .or_insert(CbvUsage {
+                            max_vec4_index: highest_vec4,
+                            has_dynamic_offset: is_dynamic,
+                        });
+                    for k in 0..count {
+                        if let Some(reg) = checked_sgpr_reg(*sdata, k) {
+                            sgprs.insert(reg);
+                            written_sgprs.insert(reg);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
+                if !matches!(op, 0x00 | 0x1B | 0x41) {
+                    record_src_usage(
+                        *src0,
+                        &mut vgprs,
+                        &mut sgprs,
+                        &written_vgprs,
+                        &mut read_before_write_vgprs,
+                        &written_sgprs,
+                        &mut read_before_write_sgprs,
+                        &mut needs_vcc,
+                        &mut needs_scc,
+                    );
+                    if *op == 0x02 {
+                        let sd = *vdst & 0x7F;
+                        if sd <= 105 {
+                            sgprs.insert(sd);
+                            written_sgprs.insert(sd);
+                        }
+                    } else if *op == 0x65 {
+                        // v_swap_b32 vdst, vsrc0: reads AND writes both VGPRs
+                        record_src!(256 + u16::from(*vdst));
+                        vgprs.insert(*vdst);
+                        written_vgprs.insert(*vdst);
+                        if (256..=511).contains(src0) {
+                            let vsrc = (*src0 - 256) as u8;
+                            vgprs.insert(vsrc);
+                            written_vgprs.insert(vsrc);
+                        }
+                    } else {
+                        vgprs.insert(*vdst);
+                        written_vgprs.insert(*vdst);
+                    }
+                }
+            }
+            Rdna2Detail::Vopc {
+                op,
+                vsrc1,
+                src0,
+                literal,
+            } => {
+                record_src_usage(
+                    *src0,
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                record_src_usage(
+                    256 + u16::from(*vsrc1),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                if (*op & 0x10) != 0 {
+                    needs_exec = true;
+                } else if let Some(sd) = vopc_sdwab_sdst(*op, *src0, *literal) {
+                    if sd <= MAX_SGPR_INDEX {
+                        sgprs.insert(sd);
+                        written_sgprs.insert(sd);
+                    } else if sd == 106 {
+                        needs_vcc = true;
+                    }
+                } else {
+                    needs_vcc = true;
+                }
+            }
+            Rdna2Detail::Vop2 {
+                op,
+                vdst,
+                vsrc1,
+                src0,
+                ..
+            } => {
+                record_src_usage(
+                    *src0,
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                record_src_usage(
+                    256 + u16::from(*vsrc1),
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                if matches!(op, 0x02 | 0x06 | 0x1F | 0x2B | 0x36 | 0x3C) {
+                    // v_dot2c_f32_f16 / v_fmac* / v_mac_f32 / v_pk_fmac_f16 read vdst as accumulator
+                    record_src_usage(
+                        256 + u16::from(*vdst),
+                        &mut vgprs,
+                        &mut sgprs,
+                        &written_vgprs,
+                        &mut read_before_write_vgprs,
+                        &written_sgprs,
+                        &mut read_before_write_sgprs,
+                        &mut needs_vcc,
+                        &mut needs_scc,
+                    );
+                }
+                if matches!(op, 0x00 | 0x01) || vop2_is_co_ci(*op) {
+                    // v_cndmask_b32 reads VCC; v_*_co_ci_u32 read carry-in from and write carry-out to VCC
+                    needs_vcc = true;
+                }
+                vgprs.insert(*vdst);
+                written_vgprs.insert(*vdst);
+            }
+            Rdna2Detail::Vop3 {
+                op,
+                vdst,
+                sdst,
+                src0,
+                src1,
+                src2,
+                literal,
+                ..
+            } => {
+                if matches!(*op, 0x180 | 0x19B | 0x1C1) {
+                    // v_nop / v_pipeflush / v_clrexcp promoted to VOP3 carry no register operands.
+                    continue;
+                }
+                if vop3_is_interp_f16(*op) {
+                    let (attr, attrchan, high) = decode_vop3_interp_attr(*src0);
+                    if stage == ShaderStage::Fragment {
+                        let clamped_attr = attr % MAX_INTER_STAGE_LOCATIONS;
+                        frag_attr_set.insert(clamped_attr);
+                        if high {
+                            frag_attr_f16_high_channels.insert((clamped_attr, attrchan & 0x3));
+                        }
+                        let interp = if (256..512).contains(src1) {
+                            let bary_vgpr = (*src1 - 256) as u8;
+                            if !written_vgprs.contains(&bary_vgpr) {
+                                classify_vintrp_barycentric(bary_vgpr)
+                            } else {
+                                FragAttrInterp::default()
+                            }
+                        } else {
+                            FragAttrInterp::default()
+                        };
+                        merge_frag_attr_interp(&mut frag_attr_interp, clamped_attr, interp);
+                    }
+                    vgprs.insert(*vdst);
+                    written_vgprs.insert(*vdst);
+                    continue;
+                }
+                record_src_usage(
+                    *src0,
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                let is_unary = (0x180..=0x1FF).contains(op);
+                if !is_unary {
+                    record_src_usage(
+                        *src1,
+                        &mut vgprs,
+                        &mut sgprs,
+                        &written_vgprs,
+                        &mut read_before_write_vgprs,
+                        &written_sgprs,
+                        &mut read_before_write_sgprs,
+                        &mut needs_vcc,
+                        &mut needs_scc,
+                    );
+                }
+                let is_ternary = matches!(
+                    *op,
+                    0x100
+                        | 0x101
+                        | 0x128..=0x12A
+                        | 0x140..=0x165
+                        | 0x16D..=0x171
+                        | 0x178
+                        | 0x340..=0x35F
+                        | 0x36D..=0x372
+                        | 0x377
+                        | 0x378
+                );
+                if is_ternary {
+                    record_src_usage(
+                        *src2,
+                        &mut vgprs,
+                        &mut sgprs,
+                        &written_vgprs,
+                        &mut read_before_write_vgprs,
+                        &written_sgprs,
+                        &mut read_before_write_sgprs,
+                        &mut needs_vcc,
+                        &mut needs_scc,
+                    );
+                }
+                if matches!(*op, 0x102 | 0x106 | 0x11F | 0x12B | 0x136 | 0x13C | 0x1E5) {
+                    // VOP3-promoted accumulating VOP2 ops & v_swap_b32 read vdst
+                    record_src!(256 + u16::from(*vdst));
+                }
+                let is_shift64 = matches!(*op, 0x2FF..=0x301);
+                if is_shift64 {
+                    // v_lshlrev_b64 / v_lshrrev_b64 / v_ashrrev_i64 read a 64-bit src1 pair
+                    record_src_pair_hi!(*src1);
+                }
+                let is_pair_dst = is_shift64 || *op == 0x364;
+                // Lane-mask SGPR destinations are written as canonical `(lo = lane bit, hi = 0)` pairs.
+                let mut record_lane_mask_dst = |sd7: u8| {
+                    if sd7 <= 105 {
+                        sgprs.insert(sd7);
+                        written_sgprs.insert(sd7);
+                        if sd7 <= 104 {
+                            sgprs.insert(sd7 + 1);
+                            written_sgprs.insert(sd7 + 1);
+                        }
+                    } else if sd7 == 106 {
+                        needs_vcc = true;
+                    }
+                };
+                if let Some(sd) = sdst {
+                    record_lane_mask_dst(*sd & 0x7F);
+                }
+                if *op <= 0xFF {
+                    if ((*op as u8) & 0x10) != 0 {
+                        needs_exec = true;
+                    }
+                    record_lane_mask_dst(*vdst & 0x7F);
+                } else if matches!(*op, 0x182 | 0x360) {
+                    // v_readfirstlane_b32_e64 / v_readlane_b32: writes 32-bit scalar destination sdst
+                    let sd = *vdst & 0x7F;
+                    if sd <= 105 {
+                        sgprs.insert(sd);
+                        written_sgprs.insert(sd);
+                    } else if sd == 106 {
+                        needs_vcc = true;
+                    } else if sd == 126 {
+                        needs_exec = true;
+                    }
+                } else if *op == 0x361 {
+                    // v_writelane_b32 vdst, ssrc0, ssrc1: reserve per-(vgpr, lane) slot for const lane
+                    if let Some(lane) = decode_const_lane_index(*src1, *literal) {
+                        lane_spill_slots.insert((*vdst, lane));
+                    }
+                    vgprs.insert(*vdst);
+                    written_vgprs.insert(*vdst);
+                } else {
+                    vgprs.insert(*vdst);
+                    written_vgprs.insert(*vdst);
+                    if *op == 0x1E5 && (256..=511).contains(src0) {
+                        let vsrc = (*src0 - 256) as u8;
+                        vgprs.insert(vsrc);
+                        written_vgprs.insert(vsrc);
+                    }
+                    if matches!(*op, 0x377 | 0x378) && !subgroups_active && stage == ShaderStage::Compute {
+                        uses_wave_lds = true;
+                    }
+                    if is_pair_dst && *vdst < 255 {
+                        vgprs.insert(*vdst + 1);
+                        written_vgprs.insert(*vdst + 1);
+                    }
+                }
+            }
+            Rdna2Detail::Vop3P {
+                op,
+                vdst,
+                src0,
+                src1,
+                src2,
+                ..
+            } => {
+                record_src_usage(
+                    *src0,
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                record_src_usage(
+                    *src1,
+                    &mut vgprs,
+                    &mut sgprs,
+                    &written_vgprs,
+                    &mut read_before_write_vgprs,
+                    &written_sgprs,
+                    &mut read_before_write_sgprs,
+                    &mut needs_vcc,
+                    &mut needs_scc,
+                );
+                if vop3p_is_ternary(*op) {
+                    record_src_usage(
+                        *src2,
+                        &mut vgprs,
+                        &mut sgprs,
+                        &written_vgprs,
+                        &mut read_before_write_vgprs,
+                        &written_sgprs,
+                        &mut read_before_write_sgprs,
+                        &mut needs_vcc,
+                        &mut needs_scc,
+                    );
+                }
+                vgprs.insert(*vdst);
+                written_vgprs.insert(*vdst);
+            }
+            Rdna2Detail::Vintrp {
+                op,
+                vdst,
+                attr,
+                vsrc,
+                ..
+            } => {
+                if stage == ShaderStage::Fragment {
+                    let clamped_attr = *attr % MAX_INTER_STAGE_LOCATIONS;
+                    frag_attr_set.insert(clamped_attr);
+                    let interp = if *op == 2 {
+                        // v_interp_mov_f32 (p0/p10/p20) -> flat interpolation
+                        FragAttrInterp {
+                            interpolation: Interpolation::Flat,
+                            sampling: None,
+                        }
+                    } else if !written_vgprs.contains(vsrc) {
+                        classify_vintrp_barycentric(*vsrc)
+                    } else {
+                        FragAttrInterp::default()
+                    };
+                    merge_frag_attr_interp(&mut frag_attr_interp, clamped_attr, interp);
+                }
+                vgprs.insert(*vdst);
+                written_vgprs.insert(*vdst);
+            }
+            Rdna2Detail::Mimg {
+                op,
+                dmask,
+                dim,
+                a16,
+                d16,
+                nsize,
+                vaddr,
+                nsa_vaddrs,
+                vdata,
+                srsrc,
+                ssamp,
+                ..
+            } => {
+                if let Some(addr_count) = mimg_bvh_addr_vgpr_count(*op, *a16) {
+                    if stage != ShaderStage::Vertex && !is_mesh {
+                        let srsrc_base = srsrc.saturating_mul(4);
+                        for k in 0..4u8 {
+                            if let Some(reg) = checked_sgpr_reg(srsrc_base, k) {
+                                sgprs.insert(reg);
+                                if !written_sgprs.contains(&reg) {
+                                    read_before_write_sgprs.insert(reg);
+                                }
+                            }
+                        }
+                        for a in 0..addr_count {
+                            if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a) {
+                                vgprs.insert(reg);
+                                if !written_vgprs.contains(&reg) {
+                                    read_before_write_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                        for d in 0..4u8 {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                } else if let Some(layout) = mimg_addr_layout(*op) {
+                    let eff_mask = if *dmask == 0 { 0xF } else { *dmask };
+                    let comp_cnt = if layout.is_gather4 {
+                        4
+                    } else {
+                        eff_mask.count_ones()
+                    };
+                    let data_vgprs = if *d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
+                    if layout.is_get_lod {
+                        for d in 0..data_vgprs {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                        continue;
+                    }
+                    let tex_dim = if layout.is_store || layout.is_load {
+                        TexDim::from_storage_mimg_dim(*dim)
+                    } else {
+                        TexDim::from_mimg_dim(*dim)
+                    };
+                    let extra_grad_vgprs = if layout.grad_off.is_some() && tex_dim.has_3d_grad() {
+                        2u8
+                    } else {
+                        0u8
+                    };
+                    let addr_vgprs = layout
+                        .total_vgprs
+                        .saturating_add(extra_grad_vgprs)
+                        .saturating_add(tex_dim.extra_coord_vgprs());
+                    if layout.is_store {
+                        if stage != ShaderStage::Vertex {
+                            if let Some(dispatch) =
+                                desc_analysis.inst_storage_tex_dispatches.get(&inst_idx)
+                            {
+                                match dispatch {
+                                    StorageDispatch::TwoWayChoice { keys, .. } => {
+                                        for &k in keys {
+                                            storage_tex_dims
+                                                .entry(k)
+                                                .and_modify(|d| *d = d.merge(tex_dim))
+                                                .or_insert(tex_dim);
+                                        }
+                                    }
+                                    StorageDispatch::BoundedIndexed { keys, .. } => {
+                                        for &k in keys {
+                                            storage_tex_dims
+                                                .entry(k)
+                                                .and_modify(|d| *d = d.merge(tex_dim))
+                                                .or_insert(tex_dim);
+                                        }
+                                    }
+                                }
+                            } else {
+                                let key = desc_analysis
+                                    .inst_storage_tex_keys
+                                    .get(&inst_idx)
+                                    .copied()
+                                    .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                                storage_tex_dims
+                                    .entry(key)
+                                    .and_modify(|d| *d = d.merge(tex_dim))
+                                    .or_insert(tex_dim);
+                            }
+                            for a in 0..addr_vgprs {
+                                if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a) {
+                                    vgprs.insert(reg);
+                                    if !written_vgprs.contains(&reg) {
+                                        read_before_write_vgprs.insert(reg);
+                                    }
+                                }
+                            }
+                            for d in 0..data_vgprs {
+                                if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                    vgprs.insert(reg);
+                                    if !written_vgprs.contains(&reg) {
+                                        read_before_write_vgprs.insert(reg);
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        let key = desc_analysis
+                            .inst_tex_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        tex_dims
+                            .entry(key)
+                            .and_modify(|d| *d = d.merge(tex_dim))
+                            .or_insert(tex_dim);
+                        if layout.is_load {
+                            tex_has_load.insert(key);
+                            tex_has_non_compare.insert(key);
+                        } else {
+                            let skey = desc_analysis
+                                .inst_samp_keys
+                                .get(&inst_idx)
+                                .copied()
+                                .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                            samp_rsrc_set.insert(skey);
+                            if layout.compare_off.is_some() {
+                                tex_has_compare.insert(key);
+                                samp_has_compare.insert(skey);
+                                compare_tex_samp_pairs.insert((key, skey));
+                            } else {
+                                tex_has_non_compare.insert(key);
+                                samp_has_non_compare.insert(skey);
+                            }
+                        }
+                        for a in 0..addr_vgprs {
+                            if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a) {
+                                vgprs.insert(reg);
+                                if !written_vgprs.contains(&reg) {
+                                    read_before_write_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                        for d in 0..data_vgprs {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Mubuf {
+                op,
+                offset,
+                offen,
+                idxen,
+                vaddr,
+                vdata,
+                srsrc,
+                soffset,
+                ..
+            } => {
+                if stage == ShaderStage::Vertex && !vertex_storage_buf_insts.contains(&inst_idx) {
+                    if let Some(comps) = mubuf_load_components(*op) {
+                        has_buffer_fetch = true;
+                        let vb_slot = vertex_fetch_vb_slots.get(&inst_idx).copied().unwrap_or(0);
+                        let raw_fetch_fmt = mubuf_raw_dword_fetch_format(*op);
+                        vertex_buf_fetches
+                            .entry((vb_slot, *offset))
+                            .and_modify(|p| {
+                                if comps > p.components {
+                                    p.components = comps;
+                                    if raw_fetch_fmt.is_some() {
+                                        p.fetch_format = raw_fetch_fmt;
+                                    }
+                                } else if p.fetch_format.is_none() && raw_fetch_fmt.is_some() {
+                                    p.fetch_format = match p.components {
+                                        1 => Some("float32"),
+                                        2 => Some("float32x2"),
+                                        3 => Some("float32x3"),
+                                        4 => Some("float32x4"),
+                                        _ => raw_fetch_fmt,
+                                    };
+                                }
+                            })
+                            .or_insert(VertexFetchPlan {
+                                components: comps,
+                                component_type: "f32",
+                                fetch_format: raw_fetch_fmt,
+                            });
+                        for d in 0..comps {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                } else if let Some(buf_op) = mubuf_storage_op(*op) {
+                    let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
+                    if writable
+                        && let Some(dispatch) =
+                            desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    {
+                        match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    non_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                            StorageDispatch::BoundedIndexed { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    non_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                        }
+                    } else {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        storage_buf_usage
+                            .entry(key)
+                            .and_modify(|w| *w |= writable)
+                            .or_insert(writable);
+                        non_atomic_storage_buf_keys.insert(key);
+                    }
+                    if *offen || *idxen {
+                        vgprs.insert(*vaddr);
+                        if !written_vgprs.contains(vaddr) {
+                            read_before_write_vgprs.insert(*vaddr);
+                        }
+                    }
+                    if *offen
+                        && *idxen
+                        && let Some(v1) = checked_vgpr_reg(*vaddr, 1)
+                    {
+                        vgprs.insert(v1);
+                        if !written_vgprs.contains(&v1) {
+                            read_before_write_vgprs.insert(v1);
+                        }
+                    }
+                    if *soffset <= 105 {
+                        sgprs.insert(*soffset);
+                        if !written_sgprs.contains(soffset) {
+                            read_before_write_sgprs.insert(*soffset);
+                        }
+                    }
+                    let cnt = buf_op.vdata_count();
+                    if buf_op.is_store() {
+                        for d in 0..cnt {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                if !written_vgprs.contains(&reg) {
+                                    read_before_write_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                    } else {
+                        for d in 0..cnt {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                } else if mubuf_is_atomic(*op) && stage != ShaderStage::Vertex {
+                    if let Some(dispatch) =
+                        desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    {
+                        match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                            StorageDispatch::BoundedIndexed { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                        }
+                    } else {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        storage_buf_usage.insert(key, true);
+                        atomic_storage_buf_keys.insert(key);
+                    }
+                }
+            }
+            Rdna2Detail::Mtbuf {
+                op,
+                format,
+                offset,
+                offen,
+                idxen,
+                vaddr,
+                vdata,
+                srsrc,
+                soffset,
+                ..
+            } => {
+                if stage == ShaderStage::Vertex && !vertex_storage_buf_insts.contains(&inst_idx) {
+                    if let Some(comps) = mtbuf_load_components(*op) {
+                        has_buffer_fetch = true;
+                        let vb_slot = vertex_fetch_vb_slots.get(&inst_idx).copied().unwrap_or(0);
+                        let (attr_offset, shift) = vertex_fetch_slot(true, *op, *format, *offset);
+                        let attr_comps = if shift != 0 { 4 } else { comps };
+                        let (comp_ty, fetch_fmt) = mtbuf_vertex_format_info(*format, shift != 0);
+                        vertex_buf_fetches
+                            .entry((vb_slot, attr_offset))
+                            .and_modify(|p| {
+                                p.components = p.components.max(attr_comps);
+                                if p.fetch_format.is_none() && fetch_fmt.is_some() {
+                                    p.component_type = comp_ty;
+                                    p.fetch_format = fetch_fmt;
+                                }
+                            })
+                            .or_insert(VertexFetchPlan {
+                                components: attr_comps,
+                                component_type: comp_ty,
+                                fetch_format: fetch_fmt,
+                            });
+                        for d in 0..comps {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                } else if let Some(buf_op) = mtbuf_storage_op(*op) {
+                    let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
+                    if writable
+                        && let Some(dispatch) =
+                            desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    {
+                        match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    non_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                            StorageDispatch::BoundedIndexed { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    non_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                        }
+                    } else {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        storage_buf_usage
+                            .entry(key)
+                            .and_modify(|w| *w |= writable)
+                            .or_insert(writable);
+                        non_atomic_storage_buf_keys.insert(key);
+                    }
+                    if *offen || *idxen {
+                        vgprs.insert(*vaddr);
+                        if !written_vgprs.contains(vaddr) {
+                            read_before_write_vgprs.insert(*vaddr);
+                        }
+                    }
+                    if *offen
+                        && *idxen
+                        && let Some(v1) = checked_vgpr_reg(*vaddr, 1)
+                    {
+                        vgprs.insert(v1);
+                        if !written_vgprs.contains(&v1) {
+                            read_before_write_vgprs.insert(v1);
+                        }
+                    }
+                    if *soffset <= 105 {
+                        sgprs.insert(*soffset);
+                        if !written_sgprs.contains(soffset) {
+                            read_before_write_sgprs.insert(*soffset);
+                        }
+                    }
+                    let cnt = buf_op.vdata_count();
+                    if buf_op.is_store() {
+                        for d in 0..cnt {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                if !written_vgprs.contains(&reg) {
+                                    read_before_write_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                    } else {
+                        for d in 0..cnt {
+                            if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                                vgprs.insert(reg);
+                                written_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Ds {
+                op,
+                addr,
+                data0,
+                data1,
+                vdst,
+                ..
+            } => {
+                if stage == ShaderStage::Compute
+                    && let Some(lds_op) = ds_lds_op(*op)
+                {
+                    vgprs.insert(*addr);
+                    if !written_vgprs.contains(addr) {
+                        read_before_write_vgprs.insert(*addr);
+                    }
+                    match lds_op {
+                        DsLdsOp::ReadContiguous(n) => {
+                            uses_lds = true;
+                            for k in 0..n {
+                                if let Some(reg) = checked_vgpr_reg(*vdst, k) {
+                                    vgprs.insert(reg);
+                                    written_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                        DsLdsOp::Read2 { .. } => {
+                            uses_lds = true;
+                            for k in 0..2u8 {
+                                if let Some(reg) = checked_vgpr_reg(*vdst, k) {
+                                    vgprs.insert(reg);
+                                    written_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                        DsLdsOp::WriteContiguous(n) => {
+                            uses_lds = true;
+                            for k in 0..n {
+                                if let Some(reg) = checked_vgpr_reg(*data0, k) {
+                                    vgprs.insert(reg);
+                                    if !written_vgprs.contains(&reg) {
+                                        read_before_write_vgprs.insert(reg);
+                                    }
+                                }
+                            }
+                        }
+                        DsLdsOp::Write2 { .. } => {
+                            uses_lds = true;
+                            for &reg in &[data0, data1] {
+                                vgprs.insert(*reg);
+                                if !written_vgprs.contains(reg) {
+                                    read_before_write_vgprs.insert(*reg);
+                                }
+                            }
+                        }
+                        DsLdsOp::Atomic { returns_value, .. } => {
+                            uses_lds = true;
+                            uses_lds_atomics = true;
+                            vgprs.insert(*data0);
+                            if !written_vgprs.contains(data0) {
+                                read_before_write_vgprs.insert(*data0);
+                            }
+                            if returns_value {
+                                vgprs.insert(*vdst);
+                                written_vgprs.insert(*vdst);
+                            }
+                        }
+                        DsLdsOp::Swizzle => {
+                            if !subgroups_active {
+                                uses_wave_lds = true;
+                            }
+                            vgprs.insert(*vdst);
+                            written_vgprs.insert(*vdst);
+                        }
+                        DsLdsOp::Permute => {
+                            uses_wave_lds = true;
+                            vgprs.insert(*data0);
+                            if !written_vgprs.contains(data0) {
+                                read_before_write_vgprs.insert(*data0);
+                            }
+                            vgprs.insert(*vdst);
+                            written_vgprs.insert(*vdst);
+                        }
+                        DsLdsOp::BPermute => {
+                            if !subgroups_active {
+                                uses_wave_lds = true;
+                            }
+                            vgprs.insert(*data0);
+                            if !written_vgprs.contains(data0) {
+                                read_before_write_vgprs.insert(*data0);
+                            }
+                            vgprs.insert(*vdst);
+                            written_vgprs.insert(*vdst);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Exp {
+                target,
+                en,
+                compr,
+                vsrc,
+                ..
+            } => {
+                if *compr {
+                    if (*en & 0b0001) != 0 {
+                        vgprs.insert(vsrc[0]);
+                        if !written_vgprs.contains(&vsrc[0]) {
+                            read_before_write_vgprs.insert(vsrc[0]);
+                        }
+                    }
+                    if (*en & 0b0100) != 0 {
+                        vgprs.insert(vsrc[1]);
+                        if !written_vgprs.contains(&vsrc[1]) {
+                            read_before_write_vgprs.insert(vsrc[1]);
+                        }
+                    }
+                } else {
+                    for (idx, &reg) in vsrc.iter().enumerate() {
+                        if (*en & (1 << idx)) != 0 {
+                            vgprs.insert(reg);
+                            if !written_vgprs.contains(&reg) {
+                                read_before_write_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                }
+                match target {
+                    Rdna2ExportTarget::Param(n) if stage == ShaderStage::Vertex || is_mesh => {
+                        // Reserve @builtin(position) + up to 15 param locations.
+                        vs_param_set.insert(*n % MAX_INTER_STAGE_LOCATIONS);
+                    }
+                    Rdna2ExportTarget::Mrt(n) if stage == ShaderStage::Fragment => {
+                        if *n < MAX_WEBGPU_MRTS {
+                            ps_mrt_set.insert(*n);
+                        }
+                    }
+                    Rdna2ExportTarget::MrtZ if stage == ShaderStage::Fragment => {
+                        ps_exports_depth = true;
+                    }
+                    _ => {}
+                }
+            }
+            Rdna2Detail::Sopp { op, .. } => match BranchKind::from_sopp_op(*op) {
+                // Branch conditions lifted by `rdna2_cfg` read SCC / VCC / EXEC.
+                Some(BranchKind::Scc0 | BranchKind::Scc1) => needs_scc = true,
+                Some(BranchKind::Vccz | BranchKind::Vccnz) => needs_vcc = true,
+                Some(BranchKind::Execz | BranchKind::Execnz) => needs_exec = true,
+                Some(BranchKind::Unconditional) | None => {}
+            },
+            Rdna2Detail::Flat {
+                seg,
+                op,
+                lds,
+                addr,
+                saddr,
+                vdst,
+                ..
+            } => {
+                if stage != ShaderStage::Vertex
+                    && !is_mesh
+                    && !*lds
+                    && matches!(*seg, 0 | 2)
+                    && matches!(*op, 0x08..=0x0F)
+                {
+                    if *seg == 2 && *saddr != 0x7F {
+                        for k in 0..2u8 {
+                            if let Some(reg) = checked_sgpr_reg(*saddr, k) {
+                                sgprs.insert(reg);
+                                if !written_sgprs.contains(&reg) {
+                                    read_before_write_sgprs.insert(reg);
+                                }
+                            }
+                        }
+                        vgprs.insert(*addr);
+                        if !written_vgprs.contains(addr) {
+                            read_before_write_vgprs.insert(*addr);
+                        }
+                    } else {
+                        for k in 0..2u8 {
+                            if let Some(reg) = checked_vgpr_reg(*addr, k) {
+                                vgprs.insert(reg);
+                                if !written_vgprs.contains(&reg) {
+                                    read_before_write_vgprs.insert(reg);
+                                }
+                            }
+                        }
+                    }
+                    let dst_count: u8 = match *op {
+                        0x0D => 2,
+                        0x0F => 3,
+                        0x0E => 4,
+                        _ => 1,
+                    };
+                    for k in 0..dst_count {
+                        if let Some(reg) = checked_vgpr_reg(*vdst, k) {
+                            vgprs.insert(reg);
+                            written_vgprs.insert(reg);
+                        }
+                    }
+                }
+            }
+            Rdna2Detail::Unknown { .. } => {}
+        }
+    }
+
+    let mut vertex_attrs: Vec<VertexInputAttr> = Vec::new();
+    let mut swappc_fetch_attrs: Vec<SwappcFetchAttr> = Vec::new();
+    let mut legacy_uv_attr_index: Option<usize> = None;
+    let vertex_input_mode = if stage == ShaderStage::Vertex {
+        if has_buffer_fetch && !vertex_buf_fetches.is_empty() {
+            // Map MUBUF/MTBUF vertex fetches deterministically by ascending (vb_slot, byte_offset):
+            //   (0, 0)  -> @location(0) position: vec3 (3-comp) or vec4
+            //   (0, 12) -> @location(1+) color: vec4<f32> (R8G8B8A8_UNORM) or exact integer width
+            //   (0, 16) -> @location(2+) uv: vec2<f32> (R32G32_FLOAT at +16B)
+            //   any other slot/offset -> deterministic sequential @location(N) attr_<offset>
+            let mut next_loc: u32 = 0;
+            for (&(vb_slot, byte_offset), &fetch) in &vertex_buf_fetches {
+                let max_comps = fetch.components;
+                let (location, name, components) = match (vb_slot, byte_offset) {
+                    (0, 0) => {
+                        let loc = next_loc;
+                        next_loc = loc + 1;
+                        let comps = if fetch.component_type != "f32" {
+                            max_comps.clamp(1, 4)
+                        } else if max_comps == 3 {
+                            3
+                        } else {
+                            4
+                        };
+                        (loc, "position".to_string(), comps)
+                    }
+                    (0, 12) => {
+                        let loc = next_loc.max(1);
+                        next_loc = loc + 1;
+                        let comps = if fetch.component_type != "f32" {
+                            max_comps.clamp(1, 4)
+                        } else {
+                            4
+                        };
+                        (loc, "color".to_string(), comps)
+                    }
+                    (0, 16) => {
+                        let loc = next_loc.max(2);
+                        next_loc = loc + 1;
+                        let comps = if fetch.component_type != "f32" {
+                            max_comps.clamp(1, 4)
+                        } else {
+                            2
+                        };
+                        (loc, "uv".to_string(), comps)
+                    }
+                    (0, other) => {
+                        let loc = next_loc;
+                        next_loc = loc + 1;
+                        (loc, format!("attr_{other}"), max_comps.clamp(1, 4))
+                    }
+                    (slot, other) => {
+                        let loc = next_loc;
+                        next_loc = loc + 1;
+                        (loc, format!("vb{slot}_attr_{other}"), max_comps.clamp(1, 4))
+                    }
+                };
+                if location < u32::from(MAX_WEBGPU_LOCATIONS) {
+                    vertex_attrs.push(VertexInputAttr {
+                        vb_slot,
+                        byte_offset: Some(byte_offset),
+                        location,
+                        name,
+                        components,
+                        component_type: fetch.component_type,
+                        fetch_format: fetch.fetch_format,
+                    });
+                }
+            }
+            // Preserve legacy multi-VGPR v4/v5 UV input when the shader reads v4 or v5
+            // before writing and has no explicit offset-16 UV buffer fetch.
+            let reads_legacy_uv =
+                read_before_write_vgprs.contains(&4) || read_before_write_vgprs.contains(&5);
+            if reads_legacy_uv
+                && !vertex_buf_fetches.contains_key(&(0, 16))
+                && next_loc < u32::from(MAX_WEBGPU_LOCATIONS)
+            {
+                legacy_uv_attr_index = Some(vertex_attrs.len());
+                vertex_attrs.push(VertexInputAttr {
+                    vb_slot: 0,
+                    byte_offset: None,
+                    location: next_loc,
+                    name: "uv".to_string(),
+                    components: 2,
+                    component_type: "f32",
+                    fetch_format: None,
+                });
+            }
+            if vertex_attrs.iter().any(|a| a.byte_offset.is_some()) {
+                VertexInputMode::Attributes
+            } else {
+                vertex_attrs.clear();
+                legacy_uv_attr_index = None;
+                vgprs.insert(0);
+                VertexInputMode::VertexIndex
+            }
+        } else if let Some(swappc_idx) = first_swappc_idx {
+            // Unlinked Xbox Series FSSM vertex shader calling driver-generated fetch shader via
+            // `s_swappc_b64`. Prefer exact FSSM `.meta` VS input table when supplied; otherwise
+            // infer 4-VGPR attribute groups (`v4..v7`, `v8..v11`, ...) from VGPRs read before
+            // being written after `s_swappc_b64`.
+            let (rbw_after_swappc, as_float, as_uint, as_sint) =
+                classify_swappc_vgpr_reads(active, swappc_idx);
+            let infer_comp_type = |base_vgpr: u8, mask: u8| -> &'static str {
+                let mut saw_float = false;
+                let mut saw_uint = false;
+                let mut saw_sint = false;
+                for lane in 0..4u8 {
+                    if (mask & (1u8 << lane)) == 0 {
+                        continue;
+                    }
+                    if let Some(reg) = checked_vgpr_reg(base_vgpr, lane) {
+                        saw_float |= as_float.contains(&reg);
+                        saw_uint |= as_uint.contains(&reg);
+                        saw_sint |= as_sint.contains(&reg);
+                    }
+                }
+                if saw_float {
+                    "f32"
+                } else if saw_uint {
+                    "u32"
+                } else if saw_sint {
+                    "i32"
+                } else {
+                    "f32"
+                }
+            };
+
+            let raw_specs: Vec<(u8, u8, u8)> = if let Some(meta) = options.fssm_meta.as_ref()
+                && !meta.vs_inputs.is_empty()
+            {
+                meta.vs_inputs
+                    .iter()
+                    .map(|inp| {
+                        let mask = if inp.mask == 0 { 0x01 } else { inp.mask & 0x0F };
+                        let comps = (inp.max_comp + 1).clamp(1, 4);
+                        (inp.base_vgpr, mask, comps)
+                    })
+                    .collect()
+            } else {
+                // Fallback heuristic: group read-before-write VGPRs (`reg >= 4`) into 4-VGPR
+                // fetch-shader output slots `slot = (reg - 4) / 4` (`v4..v7`, `v8..v11`, ...).
+                let mut buckets: BTreeMap<u8, u8> = BTreeMap::new();
+                for &reg in &rbw_after_swappc {
+                    if reg < 4 {
+                        continue;
+                    }
+                    let slot = (reg - 4) / 4;
+                    if u32::from(slot) >= u32::from(MAX_WEBGPU_LOCATIONS) {
+                        continue;
+                    }
+                    let lane = (reg - 4) % 4;
+                    *buckets.entry(slot).or_insert(0) |= 1u8 << lane;
+                }
+                buckets
+                    .into_iter()
+                    .map(|(slot, mask)| {
+                        let base_vgpr = 4u8.saturating_add(slot.saturating_mul(4));
+                        let highest_lane = (0..4u8).rev().find(|&c| (mask & (1u8 << c)) != 0).unwrap_or(0);
+                        (base_vgpr, mask, highest_lane + 1)
+                    })
+                    .collect()
+            };
+
+            let mut cur_byte_offset: u16 = 0;
+            for (loc_idx, (base_vgpr, mask, components)) in raw_specs.into_iter().enumerate() {
+                let location = loc_idx as u32;
+                if location >= u32::from(MAX_WEBGPU_LOCATIONS) {
+                    break;
+                }
+                let component_type = infer_comp_type(base_vgpr, mask);
+                for lane in 0..components {
+                    if (mask & (1u8 << lane)) != 0
+                        && let Some(reg) = checked_vgpr_reg(base_vgpr, lane)
+                    {
+                        vgprs.insert(reg);
+                    }
+                }
+                swappc_fetch_attrs.push(SwappcFetchAttr {
+                    location,
+                    base_vgpr,
+                    mask,
+                    components,
+                    component_type,
+                });
+                vertex_attrs.push(VertexInputAttr {
+                    vb_slot: 0,
+                    byte_offset: Some(cur_byte_offset),
+                    location,
+                    name: format!("attr_{location}"),
+                    components,
+                    component_type,
+                    fetch_format: None,
+                });
+                cur_byte_offset =
+                    cur_byte_offset.saturating_add(fssm_attr_packed_byte_stride(components));
+            }
+
+            if !swappc_fetch_attrs.is_empty() {
+                VertexInputMode::Attributes
+            } else {
+                vgprs.insert(0);
+                VertexInputMode::VertexIndex
+            }
+        } else {
+            // Buffer-pulling / procedural vertex shaders with zero IA VbDesc vertex fetches
+            // use `@builtin(vertex_index)` only and emit `vertex_input_mode: "vertex_index"`
+            // with no `@location(...)` inputs (S42 / #949).
+            vgprs.insert(0);
+            VertexInputMode::VertexIndex
+        }
+    } else {
+        VertexInputMode::None
+    };
+
+    let workgroup_size = if is_mesh {
+        [options.workgroup_size[0].clamp(1, MAX_MESH_VERTICES), 1, 1]
+    } else {
+        [
+            options.workgroup_size[0].max(1),
+            options.workgroup_size[1].max(1),
+            options.workgroup_size[2].max(1),
+        ]
+    };
+    let needs_m0 = is_mesh || active.iter().any(inst_uses_m0);
+    let mesh_output = if is_mesh {
+        let (max_vertices, max_primitives) = infer_static_mesh_counts(active)
+            .unwrap_or((workgroup_size[0], workgroup_size[0]));
+        let vertex_words = match vs_param_set.iter().next_back() {
+            Some(&max_param) => {
+                let attrs = (u32::from(max_param) + 1).min(MAX_MESH_ATTRIBUTES);
+                4 + 4 * attrs
+            }
+            None => 4,
+        };
+        let layout = MeshOutputLayout {
+            max_vertices: max_vertices.clamp(1, MAX_MESH_VERTICES),
+            max_primitives: max_primitives.clamp(1, MAX_MESH_PRIMITIVES),
+            vertex_words,
+        };
+        debug_assert!(layout.is_valid());
+        Some(layout)
+    } else {
+        None
+    };
+    let mut compute_seed_wg_sgprs: Vec<(u8, u32)> = Vec::new();
+    if stage == ShaderStage::Compute {
+        vgprs.insert(0);
+        let wg_base = options.workgroup_id_sgpr_base.unwrap_or(0);
+        for c in 0..3u8 {
+            if let Some(reg) = checked_sgpr_reg(wg_base, c)
+                && sgprs.contains(&reg)
+                && (options.workgroup_id_sgpr_base.is_some()
+                    || read_before_write_sgprs.contains(&reg))
+            {
+                compute_seed_wg_sgprs.push((reg, u32::from(c)));
+            }
+        }
+    }
+
+    let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
+    if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
+        ps_mrts.push(0);
+    }
+
+    // Canonicalize duplicate/aliased descriptor keys before finalizing resource slot plans:
+    // - Power-of-two `stride == 1 << shift` vs `stride == 0` in CBV/lane-indexed heaps
+    // - `RootDescriptor { user_sgpr, table_byte_offset }` vs `Table { user_sgpr, table_byte_offset }`
+    //   when `user_sgpr` is proven to be a descriptor table in the same stage.
+    // Preserves the first-seen key representation so canonical `stride` fields stay unchanged.
+    let mut known_table_sgprs: BTreeSet<u32> = BTreeSet::new();
+    for src in desc_analysis.cbv_sources.values() {
+        if let WgslBindingSource::Table { user_sgpr, .. } = *src {
+            known_table_sgprs.insert(user_sgpr);
+        }
+    }
+    for k in tex_dims
+        .keys()
+        .chain(samp_rsrc_set.iter())
+        .chain(storage_buf_usage.keys())
+        .chain(storage_tex_dims.keys())
+    {
+        if let ResourceKey::Table { user_sgpr, .. } = *k {
+            known_table_sgprs.insert(user_sgpr);
+        }
+    }
+
+    let mut indirect_smem_cbv_keys = indirect_smem_cbv_keys;
+    let mut cbv_sources = desc_analysis.cbv_sources;
+    let mut inst_tex_keys = desc_analysis.inst_tex_keys;
+    let mut inst_samp_keys = desc_analysis.inst_samp_keys;
+    let mut inst_storage_buf_keys = desc_analysis.inst_storage_buf_keys;
+    let mut inst_storage_tex_keys = desc_analysis.inst_storage_tex_keys;
+    let mut inst_storage_buf_dispatches = desc_analysis.inst_storage_buf_dispatches;
+    let mut inst_storage_tex_dispatches = desc_analysis.inst_storage_tex_dispatches;
+    let mut duplicate_bindings_folded = 0usize;
+
+    // 1. Canonicalize CBV keys sharing an identical canonical `WgslBindingSource`.
+    {
+        let mut primary_by_src: BTreeMap<WgslBindingSource, CbvKey> = BTreeMap::new();
+        let mut cbv_remap: BTreeMap<CbvKey, CbvKey> = BTreeMap::new();
+        let mut merged_cbv_usage: BTreeMap<CbvKey, CbvUsage> = BTreeMap::new();
+        for (key, usage) in cbv_usage {
+            let target = if let Some(&raw_src) = cbv_sources.get(&key) {
+                let canon = canonicalize_binding_source(raw_src, &known_table_sgprs);
+                if let Some(&primary) = primary_by_src.get(&canon) {
+                    if primary != key {
+                        cbv_remap.insert(key, primary);
+                        duplicate_bindings_folded += 1;
+                    }
+                    primary
+                } else {
+                    primary_by_src.insert(canon, key);
+                    key
+                }
+            } else {
+                key
+            };
+            merged_cbv_usage
+                .entry(target)
+                .and_modify(|u| {
+                    u.max_vec4_index = u.max_vec4_index.max(usage.max_vec4_index);
+                    u.has_dynamic_offset |= usage.has_dynamic_offset;
+                })
+                .or_insert(usage);
+        }
+        cbv_usage = merged_cbv_usage;
+        if !cbv_remap.is_empty() {
+            for k in indirect_smem_cbv_keys.values_mut() {
+                if let Some(&primary) = cbv_remap.get(k) {
+                    *k = primary;
+                }
+            }
+            for dup in cbv_remap.keys() {
+                cbv_sources.remove(dup);
+            }
+        }
+    }
+
+    // Helper to build a `ResourceKey -> primary ResourceKey` canonicalization map for one class.
+    let canonicalize_rsrc_keys = |keys: &[ResourceKey], folded: &mut usize| -> BTreeMap<ResourceKey, ResourceKey> {
+        let mut primary_by_src: BTreeMap<WgslBindingSource, ResourceKey> = BTreeMap::new();
+        let mut remap: BTreeMap<ResourceKey, ResourceKey> = BTreeMap::new();
+        for &k in keys {
+            if let Some(raw_src) = k.to_source() {
+                let canon = canonicalize_binding_source(raw_src, &known_table_sgprs);
+                if let Some(&primary) = primary_by_src.get(&canon) {
+                    if primary != k {
+                        remap.insert(k, primary);
+                        *folded += 1;
+                    }
+                } else {
+                    primary_by_src.insert(canon, k);
+                }
+            }
+        }
+        remap
+    };
+
+    // 2. Canonicalize sampled textures & samplers.
+    let tex_key_list: Vec<ResourceKey> = tex_dims.keys().copied().collect();
+    let tex_remap = canonicalize_rsrc_keys(&tex_key_list, &mut duplicate_bindings_folded);
+    if !tex_remap.is_empty() {
+        let map_t = |k: ResourceKey| tex_remap.get(&k).copied().unwrap_or(k);
+        let mut new_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+        for (k, d) in tex_dims {
+            let pk = map_t(k);
+            new_dims
+                .entry(pk)
+                .and_modify(|cur| *cur = cur.merge(d))
+                .or_insert(d);
+        }
+        tex_dims = new_dims;
+        tex_has_compare = tex_has_compare.into_iter().map(map_t).collect();
+        tex_has_non_compare = tex_has_non_compare.into_iter().map(map_t).collect();
+        tex_has_load = tex_has_load.into_iter().map(map_t).collect();
+        compare_tex_samp_pairs = compare_tex_samp_pairs
+            .into_iter()
+            .map(|(tk, sk)| (map_t(tk), sk))
+            .collect();
+        for tk in inst_tex_keys.values_mut() {
+            *tk = map_t(*tk);
+        }
+    }
+
+    let samp_key_list: Vec<ResourceKey> = samp_rsrc_set.iter().copied().collect();
+    let samp_remap = canonicalize_rsrc_keys(&samp_key_list, &mut duplicate_bindings_folded);
+    if !samp_remap.is_empty() {
+        let map_s = |k: ResourceKey| samp_remap.get(&k).copied().unwrap_or(k);
+        samp_rsrc_set = samp_rsrc_set.into_iter().map(map_s).collect();
+        samp_has_compare = samp_has_compare.into_iter().map(map_s).collect();
+        samp_has_non_compare = samp_has_non_compare.into_iter().map(map_s).collect();
+        compare_tex_samp_pairs = compare_tex_samp_pairs
+            .into_iter()
+            .map(|(tk, sk)| (tk, map_s(sk)))
+            .collect();
+        for sk in inst_samp_keys.values_mut() {
+            *sk = map_s(*sk);
+        }
+    }
+
+    // 3. Canonicalize storage buffers and collapse trivial identical dispatches.
+    let sbuf_key_list: Vec<ResourceKey> = storage_buf_usage.keys().copied().collect();
+    let sbuf_remap = canonicalize_rsrc_keys(&sbuf_key_list, &mut duplicate_bindings_folded);
+    if !sbuf_remap.is_empty() {
+        let map_sb = |k: ResourceKey| sbuf_remap.get(&k).copied().unwrap_or(k);
+        let mut new_usage: BTreeMap<ResourceKey, bool> = BTreeMap::new();
+        for (k, w) in storage_buf_usage {
+            let pk = map_sb(k);
+            new_usage.entry(pk).and_modify(|cur| *cur |= w).or_insert(w);
+        }
+        storage_buf_usage = new_usage;
+        non_atomic_storage_buf_keys = non_atomic_storage_buf_keys.into_iter().map(map_sb).collect();
+        atomic_storage_buf_keys = atomic_storage_buf_keys.into_iter().map(map_sb).collect();
+        for k in inst_storage_buf_keys.values_mut() {
+            *k = map_sb(*k);
+        }
+        let mut collapsed_buf_dispatches = Vec::new();
+        for (&inst_idx, disp) in &mut inst_storage_buf_dispatches {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } => {
+                    keys[0] = map_sb(keys[0]);
+                    keys[1] = map_sb(keys[1]);
+                    if keys[0] == keys[1] {
+                        collapsed_buf_dispatches.push((inst_idx, keys[0]));
+                    }
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
+                    for k in keys.iter_mut() {
+                        *k = map_sb(*k);
+                    }
+                    if let Some(&first) = keys.first()
+                        && keys.iter().all(|&k| k == first)
+                    {
+                        collapsed_buf_dispatches.push((inst_idx, first));
+                    }
+                }
+            }
+        }
+        for (inst_idx, single_key) in collapsed_buf_dispatches {
+            inst_storage_buf_dispatches.remove(&inst_idx);
+            inst_storage_buf_keys.insert(inst_idx, single_key);
+        }
+    }
+
+    // 4. Canonicalize storage textures and collapse trivial identical dispatches.
+    let stex_key_list: Vec<ResourceKey> = storage_tex_dims.keys().copied().collect();
+    let stex_remap = canonicalize_rsrc_keys(&stex_key_list, &mut duplicate_bindings_folded);
+    if !stex_remap.is_empty() {
+        let map_st = |k: ResourceKey| stex_remap.get(&k).copied().unwrap_or(k);
+        let mut new_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+        for (k, d) in storage_tex_dims {
+            let pk = map_st(k);
+            new_dims
+                .entry(pk)
+                .and_modify(|cur| *cur = cur.merge(d))
+                .or_insert(d);
+        }
+        storage_tex_dims = new_dims;
+        for k in inst_storage_tex_keys.values_mut() {
+            *k = map_st(*k);
+        }
+        let mut collapsed_tex_dispatches = Vec::new();
+        for (&inst_idx, disp) in &mut inst_storage_tex_dispatches {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } => {
+                    keys[0] = map_st(keys[0]);
+                    keys[1] = map_st(keys[1]);
+                    if keys[0] == keys[1] {
+                        collapsed_tex_dispatches.push((inst_idx, keys[0]));
+                    }
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
+                    for k in keys.iter_mut() {
+                        *k = map_st(*k);
+                    }
+                    if let Some(&first) = keys.first()
+                        && keys.iter().all(|&k| k == first)
+                    {
+                        collapsed_tex_dispatches.push((inst_idx, first));
+                    }
+                }
+            }
+        }
+        for (inst_idx, single_key) in collapsed_tex_dispatches {
+            inst_storage_tex_dispatches.remove(&inst_idx);
+            inst_storage_tex_keys.insert(inst_idx, single_key);
+        }
+    }
+
+    let atomic_only_storage_keys: BTreeSet<ResourceKey> = atomic_storage_buf_keys
+        .difference(&non_atomic_storage_buf_keys)
+        .copied()
+        .collect();
+
+    // WGSL forbids `textureLoad` on cube/cube-array textures; downgrade any texture that
+    // also executes `image_load` from Cube/CubeArray to D2Array.
+    for key in &tex_has_load {
+        if let Some(dim) = tex_dims.get_mut(key)
+            && matches!(*dim, TexDim::Cube | TexDim::CubeArray)
+        {
+            *dim = TexDim::D2Array;
+        }
+    }
+
+    // Promote compare-only textures to `texture_depth_*` and compare-only samplers to
+    // `sampler_comparison` iff every compare pair `(tex, samp)` agrees via fixed-point closure.
+    let mut tex_is_depth: BTreeSet<ResourceKey> = tex_has_compare
+        .iter()
+        .copied()
+        .filter(|k| {
+            !tex_has_non_compare.contains(k)
+                && tex_dims.get(k).copied().unwrap_or(TexDim::D2).supports_depth()
+        })
+        .collect();
+    let mut samp_is_comparison: BTreeSet<ResourceKey> = samp_has_compare
+        .iter()
+        .copied()
+        .filter(|k| !samp_has_non_compare.contains(k))
+        .collect();
+    loop {
+        let mut changed = false;
+        for &(tk, sk) in &compare_tex_samp_pairs {
+            let t_depth = tex_is_depth.contains(&tk);
+            let s_cmp = samp_is_comparison.contains(&sk);
+            if t_depth && !s_cmp {
+                tex_is_depth.remove(&tk);
+                changed = true;
+            } else if !t_depth && s_cmp {
+                samp_is_comparison.remove(&sk);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let min_vec4s = options.min_cbv_vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);
+    let cbv_slots: Vec<CbvSlotPlan> = cbv_usage
+        .into_iter()
+        .map(|(key, usage)| {
+            let static_needed = usage.max_vec4_index.saturating_add(1);
+            let floor = if usage.has_dynamic_offset {
+                min_vec4s.max(DEFAULT_DYNAMIC_CBV_VEC4_COUNT)
+            } else {
+                min_vec4s
+            };
+            let vec4_count = static_needed.max(floor).clamp(1, MAX_CBV_VEC4_COUNT);
+            let highest_vec4_offset = usage.max_vec4_index.min(vec4_count - 1);
+            CbvSlotPlan {
+                key,
+                vec4_count,
+                highest_vec4_offset,
+            }
+        })
+        .collect();
+    let tex_slots: Vec<ResourceKey> = tex_dims.keys().copied().collect();
+    let samp_slots: Vec<ResourceKey> = samp_rsrc_set.into_iter().collect();
+    let storage_buf_slots: Vec<StorageBufSlotPlan> = storage_buf_usage
+        .into_iter()
+        .map(|(key, writable)| StorageBufSlotPlan { key, writable })
+        .collect();
+    let storage_tex_slots: Vec<ResourceKey> = storage_tex_dims.keys().copied().collect();
+
+    let mut bvh_ops: u32 = 0;
+    let mut raw_address = false;
+    let mut atomic64 = false;
+    let mut has_lowered_flat_load = false;
+    for inst in active {
+        if inst.truncated {
+            continue;
+        }
+        match &inst.detail {
+            Rdna2Detail::Mimg { op, .. } if matches!(*op, 0xE6 | 0xE7) => {
+                bvh_ops = bvh_ops.saturating_add(1);
+            }
+            Rdna2Detail::Flat { seg, op, lds, .. } if !*lds && matches!(*seg, 0 | 2) => {
+                raw_address = true;
+                if matches!(*op, 0x08..=0x0F) {
+                    has_lowered_flat_load = true;
+                } else if matches!(*op, 0x50..=0x5F) {
+                    atomic64 = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let rt_arena = stage != ShaderStage::Vertex
+        && mesh_output.is_none()
+        && (bvh_ops > 0 || has_lowered_flat_load);
+
+    for writes in desc_analysis.choice_def_writes.values() {
+        for &(_, write) in writes {
+            if let ChoiceWrite::CopySgpr(reg) = write
+                && reg <= MAX_SGPR_INDEX
+            {
+                sgprs.insert(reg);
+            }
+        }
+    }
+
+    ProgramPlan {
+        stage,
+        entry_point,
+        workgroup_size,
+        compute_seed_wg_sgprs,
+        active_inst_count,
+        vertex_input_mode,
+        vertex_attrs,
+        swappc_fetch_attrs,
+        has_buffer_fetch,
+        legacy_uv_attr_index,
+        vsharp_fetch_insts,
+        indirect_smem_cbv_keys,
+        cbv_sources,
+        inst_tex_keys,
+        inst_samp_keys,
+        inst_storage_buf_keys,
+        inst_storage_tex_keys,
+        inst_storage_buf_dispatches,
+        inst_storage_tex_dispatches,
+        choice_def_writes: desc_analysis.choice_def_writes,
+        choice_count: desc_analysis.choice_count,
+        tex_dims,
+        tex_is_depth,
+        samp_is_comparison,
+        storage_tex_dims,
+        vertex_storage_buf_insts,
+        vertex_fetch_vb_slots,
+        cbv_slots,
+        tex_slots,
+        samp_slots,
+        storage_buf_slots,
+        storage_tex_slots,
+        uses_lds,
+        uses_lds_atomics,
+        uses_wave_lds,
+        wave_emul_mode: options.wave_emul_mode,
+        is_wave32,
+        frag_attrs: frag_attr_set.into_iter().collect(),
+        frag_attr_interp: if options.preserve_fragment_interpolation {
+            frag_attr_interp
+        } else {
+            BTreeMap::new()
+        },
+        frag_attr_f16_high_channels,
+        vs_params: vs_param_set.into_iter().collect(),
+        ps_mrts,
+        ps_exports_depth,
+        vgprs,
+        sgprs,
+        lane_spill_slots,
+        needs_vcc,
+        needs_scc,
+        needs_exec,
+        needs_m0,
+        mesh_output,
+        rt_arena,
+        bvh_ops,
+        raw_address,
+        atomic64,
+        atomic_only_storage_keys,
+        duplicate_bindings_folded,
+    }
+}
+

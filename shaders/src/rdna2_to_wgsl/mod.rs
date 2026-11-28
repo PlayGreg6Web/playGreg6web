@@ -1,0 +1,50 @@
+//! Pure-Rust AMD RDNA2 (GFX10.3 / Xbox Series Scarlett) -> WebGPU WGSL shader translator
+//! with built-in Naga validation.
+//!
+//! Decodes RDNA2 machine-code instruction streams via [`crate::rdna2`], lowers the
+//! register-machine ISA (`VGPR`, `SGPR`, `VCC`, `SCC`, `SMEM`, `VINTRP`, `MIMG`, `EXP`,
+//! `VALU`, `SALU`) into a baseline-WebGPU [`naga::Module`], validates it unconditionally
+//! with [`naga::valid::Validator`] (`Capabilities::empty()`), and emits clean WGSL text
+//! via [`naga::back::wgsl::write_string`].
+//!
+//! Guarantees:
+//! * Zero `unsafe` code.
+//! * Panic-free on empty, misaligned, truncated, or arbitrary fuzz inputs.
+//! * Strictly sanitized outputs (no host paths, no raw shader byte dumps).
+//! * Graceful fallback for unsupported opcodes: emits sanitized WGSL comments and
+//!   increments `unsupported_op_count` while keeping the generated WGSL valid under Naga.
+
+mod alu_scalar;
+mod alu_vector;
+mod control_flow;
+mod ir_helpers;
+mod ir_state;
+mod isa_helpers;
+mod mem_buffer_lds;
+mod mem_image_exp;
+mod origin_analysis;
+mod origin_lattice;
+mod plan;
+mod types;
+mod wgsl_emit;
+
+#[cfg(test)]
+mod tests;
+
+pub use crate::wave_emul::WaveEmulMode;
+
+pub use self::types::{
+    CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, DEFAULT_COMPUTE_WORKGROUP_SIZE,
+    DEFAULT_DYNAMIC_CBV_VEC4_COUNT, DEFAULT_LANE_INDEXED_WINDOW, DEFAULT_MIN_CBV_VEC4_COUNT,
+    FssmStageMetadata, FssmVertexInput, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
+    MAX_LANE_INDEXED_WINDOW, MAX_MESH_ATTRIBUTES, MAX_MESH_PRIMITIVES, MAX_MESH_VERTICES,
+    MESH_COMPUTE_KEY_SALT, MESH_OUTPUT_GROUP, MeshOutputLayout, RT_PRELUDE_VERSION,
+    Rdna2BindingSummary, Rdna2StageOverride, Rdna2TranslateError, Rdna2TranslateOptions,
+    Rdna2WgslOutput, WGPU_STORAGE_FORMAT_RGBA8_UNORM, WgslBindingInfo, WgslBindingSource,
+    WgslStageParamInfo, WgslVertexInputInfo, mesh_compute_pack_key, parse_fssm_stage_metadata,
+};
+pub(crate) use self::types::{
+    write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
+    write_wgsl_vertex_inputs_json,
+};
+pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};

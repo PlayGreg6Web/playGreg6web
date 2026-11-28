@@ -1,0 +1,1735 @@
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU32;
+
+use naga::{
+    AddressSpace, ArraySize, BinaryOperator, Binding, BuiltIn, Expression, Function,
+    FunctionArgument, FunctionResult, GlobalVariable, Handle, ImageClass, ImageDimension,
+    Interpolation, LocalVariable, MemoryDecorations, Module, ResourceBinding, Sampling, Scalar,
+    ScalarKind, Span, Statement, StorageAccess, StorageFormat, StructMember, Type, TypeInner,
+    VectorSize,
+};
+
+use crate::binding_pack::{
+    MESH_OUTPUT_STORAGE_BUFFER_COUNT, RT_ARENA_STORAGE_BUFFER_COUNT,
+    WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE, WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE,
+    canonicalize_binding_source,
+};
+use crate::convert::ShaderStage;
+use crate::wave_emul::WaveEmulMode;
+
+use super::isa_helpers::{
+    CbvKey, CbvSlotPlan, ChoiceWrite, ProgramPlan, ResourceKey, StorageDispatch, SwappcFetchAttr,
+    TexDim, VertexInputMode,
+};
+use super::types::{
+    FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
+    MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, WGPU_STORAGE_FORMAT_RGBA8_UNORM,
+    WgslBindingInfo, WgslBindingSource,
+};
+use super::wgsl_emit::validate_emitted_bindings;
+
+// ---------------------------------------------------------------------------
+// Naga IR builder
+// ---------------------------------------------------------------------------
+
+pub(super) struct CommonTypes {
+    pub(super) f32_ty: Handle<Type>,
+    pub(super) u32_ty: Handle<Type>,
+    pub(super) i32_ty: Handle<Type>,
+    pub(super) vec2_f32_ty: Handle<Type>,
+    pub(super) vec2_i32_ty: Handle<Type>,
+    pub(super) vec3_f32_ty: Handle<Type>,
+    pub(super) vec3_i32_ty: Handle<Type>,
+    pub(super) vec4_f32_ty: Handle<Type>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConstExprType {
+    F32,
+    U32,
+    I32,
+    Vec2F32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CbvGlobalTarget {
+    Uniform {
+        global: Handle<GlobalVariable>,
+        vec4_count: u32,
+    },
+    Storage {
+        global: Handle<GlobalVariable>,
+    },
+}
+
+pub(super) struct IrEmitter {
+    pub(super) module: Module,
+    pub(super) types: CommonTypes,
+    pub(super) vsharp_fetch_insts: BTreeSet<usize>,
+    pub(super) indirect_smem_cbv_keys: BTreeMap<usize, CbvKey>,
+    pub(super) inst_tex_keys: BTreeMap<usize, ResourceKey>,
+    pub(super) inst_samp_keys: BTreeMap<usize, ResourceKey>,
+    pub(super) inst_storage_buf_keys: BTreeMap<usize, ResourceKey>,
+    pub(super) inst_storage_tex_keys: BTreeMap<usize, ResourceKey>,
+    pub(super) inst_storage_buf_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) inst_storage_tex_dispatches: BTreeMap<usize, StorageDispatch>,
+    pub(super) choice_def_writes: BTreeMap<usize, Vec<(usize, ChoiceWrite)>>,
+    pub(super) choice_sel_locals: Vec<Handle<LocalVariable>>,
+    pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
+    pub(super) vertex_fetch_vb_slots: BTreeMap<usize, u32>,
+    pub(super) cb_globals: BTreeMap<CbvKey, CbvGlobalTarget>,
+    pub(super) tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)>,
+    pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
+    pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
+    pub(super) storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
+    pub(super) lds_global: Option<Handle<GlobalVariable>>,
+    pub(super) wave_lds_global: Option<Handle<GlobalVariable>>,
+    pub(super) wave_emul_mode: WaveEmulMode,
+    pub(super) is_wave32: bool,
+    pub(super) emitted_subgroup_ops: bool,
+    pub(super) subgroup_invocation_id_arg: Option<u32>,
+    pub(super) mesh_out_global: Option<Handle<GlobalVariable>>,
+    pub(super) mesh_output: Option<MeshOutputLayout>,
+    pub(super) emitted_bindings: Vec<WgslBindingInfo>,
+    pub(super) atomic_only_slots: BTreeSet<(u32, u32)>,
+    pub(super) cbv_merged_into_storage: usize,
+    pub(super) uniform_promoted_to_storage: usize,
+    pub(super) stage: ShaderStage,
+    pub(super) workgroup_size: [u32; 3],
+    pub(super) compute_seed_wg_sgprs: Vec<(u8, u32)>,
+    pub(super) func: Function,
+    pub(super) helper_u32_to_f32: Option<Handle<Function>>,
+    pub(super) helper_unpack2x16float: Option<Handle<Function>>,
+    pub(super) helper_pack2x16float: Option<Handle<Function>>,
+    pub(super) helper_perm_b32: Option<Handle<Function>>,
+    pub(super) helper_rt_f32: Option<Handle<Function>>,
+    pub(super) helper_rt_u32: Option<Handle<Function>>,
+    pub(super) helper_rt_i32: Option<Handle<Function>>,
+    pub(super) helper_rt_vec2_f32: Option<Handle<Function>>,
+    pub(super) helper_pg6_load32: Option<Handle<Function>>,
+    pub(super) helper_pg6_bvh_intersect: Option<Handle<Function>>,
+    pub(super) vgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
+    pub(super) sgpr_locals: BTreeMap<u8, Handle<LocalVariable>>,
+    /// Dedicated per-`(vgpr, lane)` `u32` locals for lossless `v_writelane_b32`/`v_readlane_b32` SGPR spills.
+    pub(super) lane_spill_locals: BTreeMap<(u8, u8), Handle<LocalVariable>>,
+    /// Reverse index `vgpr -> [(lane, local)]` for syncing VALU overwrites & dynamic-lane reads.
+    pub(super) vgpr_lane_slots: BTreeMap<u8, Vec<(u8, Handle<LocalVariable>)>>,
+    pub(super) vcc_local: Option<Handle<LocalVariable>>,
+    pub(super) scc_local: Option<Handle<LocalVariable>>,
+    /// Single-lane `exec_mask: u32` (`1u` = this invocation's lane is active).
+    pub(super) exec_local: Option<Handle<LocalVariable>>,
+    /// Scalar `m0: u32` register (`124`), used e.g. by `s_sendmsg(MSG_GS_ALLOC_REQ)`.
+    pub(super) m0_local: Option<Handle<LocalVariable>>,
+    /// `true` when the body is lowered through `rdna2_cfg` structured control flow.
+    pub(super) structured_cf: bool,
+    /// Nesting depth of structured `if` / `loop` / `switch` bodies currently being lowered.
+    pub(super) cf_depth: usize,
+    /// Set once a `return` was emitted inside nested control flow: everything after it at the
+    /// top level is non-uniform for WGSL uniformity analysis.
+    pub(super) cf_nonuniform_return: bool,
+    /// Counter for unique structured-loop / dispatcher local names.
+    pub(super) cf_local_counter: usize,
+    /// `true` when a fragment shader executed an `EXP MRT*/MRTZ` with `vm = true` and `done = false`
+    /// along the current control-flow path and still owes an `if (exec_mask == 0u) { discard; }`
+    /// check before returning (or on a subsequent `done = true` export).
+    pub(super) ps_pending_vm_discard: bool,
+    pub(super) vs_out_local: Option<Handle<LocalVariable>>,
+    pub(super) vs_param_member_index: BTreeMap<u8, u32>,
+    pub(super) ps_out_local: Option<Handle<LocalVariable>>,
+    pub(super) ps_mrt_member_index: BTreeMap<u8, u32>,
+    pub(super) ps_depth_member_index: Option<u32>,
+    pub(super) frag_in_arg: Option<u32>,
+    pub(super) frag_attr_member_index: BTreeMap<u8, u32>,
+    pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
+    pub(super) vs_in_arg: Option<u32>,
+    /// Map from `(vb_slot, vertex buffer byte offset)` -> `(VsIn member_index, attr_components, scalar_kind)`.
+    pub(super) vs_attr_by_offset: BTreeMap<(u32, u16), (u32, u8, ScalarKind)>,
+    /// Synthesized `(VsIn member_index, SwappcFetchAttr)` list loaded at `s_swappc_b64` in FSSM VS.
+    pub(super) swappc_fetch_loads: Vec<(u32, SwappcFetchAttr)>,
+    pub(super) has_buffer_fetch: bool,
+    pub(super) legacy_uv_member_index: Option<u32>,
+    pub(super) vertex_input_mode: VertexInputMode,
+    pub(super) translated_op_count: usize,
+    pub(super) unsupported_op_count: usize,
+    pub(super) unsupported_comments: Vec<String>,
+    /// Sanitized informational comments for ops translated as deliberate no-ops.
+    pub(super) note_comments: Vec<String>,
+}
+
+pub(super) fn align_up(value: u32, align: u32) -> u32 {
+    if align <= 1 {
+        return value;
+    }
+    value.saturating_add(align - 1) & !(align - 1)
+}
+
+/// Baseline WebGPU `maxBindGroups` limit (`@group(0)` through `@group(3)`).
+pub(super) const MAX_WEBGPU_BIND_GROUPS: u32 = 4;
+
+/// Allocate a unique `@group(group) @binding(N)` slot starting from `preferred`, advancing
+/// deterministically (with safe wrap-around) if `preferred` is already claimed so duplicate
+/// bindings can never occur.
+pub(super) fn alloc_group_binding(used: &mut BTreeSet<(u32, u32)>, group: u32, preferred: u32) -> u32 {
+    debug_assert!(
+        group < MAX_WEBGPU_BIND_GROUPS,
+        "WebGPU bind group index {group} exceeds baseline limit {MAX_WEBGPU_BIND_GROUPS}"
+    );
+    let clamped_group = group.min(MAX_WEBGPU_BIND_GROUPS - 1);
+    let mut candidate = preferred;
+    while !used.insert((clamped_group, candidate)) {
+        candidate = candidate.wrapping_add(1);
+    }
+    candidate
+}
+
+/// Allocate a unique `@group(0) @binding(N)` slot starting from `preferred`, advancing
+/// deterministically if `preferred` is already claimed so duplicate bindings cannot occur.
+pub(super) fn alloc_group0_binding(used: &mut BTreeSet<(u32, u32)>, preferred: u32) -> u32 {
+    alloc_group_binding(used, 0, preferred)
+}
+
+pub(super) fn insert_type(module: &mut Module, name: Option<String>, inner: TypeInner) -> Handle<Type> {
+    module
+        .types
+        .insert(Type { name, inner }, Span::UNDEFINED)
+}
+
+impl IrEmitter {
+    pub(super) fn new(plan: &ProgramPlan) -> Self {
+        let mut module = Module::default();
+        let f32_ty = insert_type(&mut module, None, TypeInner::Scalar(Scalar::F32));
+        let u32_ty = insert_type(&mut module, None, TypeInner::Scalar(Scalar::U32));
+        let i32_ty = insert_type(&mut module, None, TypeInner::Scalar(Scalar::I32));
+        let bool_ty = insert_type(&mut module, None, TypeInner::Scalar(Scalar::BOOL));
+        let vec2_f32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Bi,
+                scalar: Scalar::F32,
+            },
+        );
+        let vec2_i32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Bi,
+                scalar: Scalar::I32,
+            },
+        );
+        let vec3_f32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Tri,
+                scalar: Scalar::F32,
+            },
+        );
+        let vec3_i32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Tri,
+                scalar: Scalar::I32,
+            },
+        );
+        let vec3_u32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Tri,
+                scalar: Scalar::U32,
+            },
+        );
+        let vec4_f32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::F32,
+            },
+        );
+        let vec4_u32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::U32,
+            },
+        );
+
+        let types = CommonTypes {
+            f32_ty,
+            u32_ty,
+            i32_ty,
+            vec2_f32_ty,
+            vec2_i32_ty,
+            vec3_f32_ty,
+            vec3_i32_ty,
+            vec4_f32_ty,
+        };
+
+        // Uniform constant buffers:
+        //   cb0 -> @group(0) @binding(0)
+        //   tex0 -> @group(0) @binding(1)
+        //   samp0 -> @group(0) @binding(2)
+        //   Additional cb1../tex1../samp1.. -> @group(0) @binding(3+)
+        let mut cb_globals: BTreeMap<CbvKey, CbvGlobalTarget> = BTreeMap::new();
+        let mut tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)> =
+            BTreeMap::new();
+        let mut samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
+            BTreeMap::new();
+        let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
+            BTreeMap::new();
+        let mut storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)> =
+            BTreeMap::new();
+        let mut used_group0_bindings: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut emitted_bindings: Vec<WgslBindingInfo> = Vec::new();
+        let mut atomic_only_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut cbv_merged_into_storage: usize = 0;
+        let mut uniform_promoted_to_storage: usize = 0;
+        let mut u32_runtime_arr_ty_opt: Option<Handle<Type>> = None;
+        let has_any_reflected_binding = plan
+            .cbv_slots
+            .iter()
+            .any(|s| plan.cbv_sources.contains_key(&s.key))
+            || plan.tex_slots.iter().any(|s| s.to_source().is_some())
+            || plan.samp_slots.iter().any(|s| s.to_source().is_some())
+            || plan
+                .storage_buf_slots
+                .iter()
+                .any(|s| s.key.to_source().is_some())
+            || plan
+                .storage_tex_slots
+                .iter()
+                .any(|s| s.to_source().is_some());
+        // Sidecar v3 eligibility (`reflect.rs:3920-3937`, `stage_reflection_sidecar.py:348-354`):
+        // read-only bindings without a resolved source are emitted as `{"unresolved": true}`,
+        // whereas any sourceless writable (`storage` read_write / `storage-texture`) binding
+        // disqualifies the stage from the sidecar. Every v3-eligible fragment stage with at least
+        // one reflected binding uses `FRAGMENT_REFLECTED_BINDING_OFFSET` (`64+`) so it never
+        // collides with vertex `@group(0) @binding(0..63)` in `join_pipeline_layout`.
+        let all_writable_bindings_reflected = plan
+            .storage_buf_slots
+            .iter()
+            .filter(|s| s.writable && plan.stage != ShaderStage::Vertex)
+            .all(|s| s.key.to_source().is_some())
+            && (plan.stage == ShaderStage::Vertex
+                || plan
+                    .storage_tex_slots
+                    .iter()
+                    .all(|s| s.to_source().is_some()));
+        let fragment_uses_reflected_offset = plan.stage == ShaderStage::Fragment
+            && has_any_reflected_binding
+            && all_writable_bindings_reflected;
+        let binding_base: u32 = if fragment_uses_reflected_offset {
+            FRAGMENT_REFLECTED_BINDING_OFFSET
+        } else {
+            0
+        };
+        let mut next_extra_binding: u32 =
+            if plan.stage == ShaderStage::Fragment && !fragment_uses_reflected_offset {
+                FRAGMENT_EXTRA_BINDING_BASE
+            } else {
+                3
+            };
+
+        // Cross-kind CBV <-> storage-buffer deduplication (#2110):
+        // When a stage exceeds D3D12's 12-uniform-buffer-per-stage ceiling, first merge any
+        // non-RootConstants CBV that shares the exact same canonical descriptor source as an
+        // existing storage buffer directly into that storage buffer (zero extra storage buffer
+        // slots consumed, keeping all under-limit stages' legacy cb+sbuf layout untouched).
+        let mut known_table_sgprs: BTreeSet<u32> = BTreeSet::new();
+        for src in plan.cbv_sources.values() {
+            if let WgslBindingSource::Table { user_sgpr, .. } = *src {
+                known_table_sgprs.insert(user_sgpr);
+            }
+        }
+        for s in &plan.storage_buf_slots {
+            if let Some(WgslBindingSource::Table { user_sgpr, .. }) = s.key.to_source() {
+                known_table_sgprs.insert(user_sgpr);
+            }
+        }
+        let mut storage_key_by_canon_src: BTreeMap<WgslBindingSource, ResourceKey> =
+            BTreeMap::new();
+        for s in &plan.storage_buf_slots {
+            if let Some(raw_src) = s.key.to_source() {
+                let canon = canonicalize_binding_source(raw_src, &known_table_sgprs);
+                storage_key_by_canon_src.entry(canon).or_insert(s.key);
+            }
+        }
+        let mut cbv_merged_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
+        let mut standalone_cbv_slots: Vec<&CbvSlotPlan> = Vec::with_capacity(plan.cbv_slots.len());
+        let needs_uniform_reduction =
+            plan.cbv_slots.len() > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE;
+        for slot in &plan.cbv_slots {
+            if needs_uniform_reduction
+                && let Some(&raw_src) = plan.cbv_sources.get(&slot.key)
+                && !matches!(raw_src, WgslBindingSource::RootConstants { .. })
+            {
+                let canon = canonicalize_binding_source(raw_src, &known_table_sgprs);
+                if let Some(&sbuf_key) = storage_key_by_canon_src.get(&canon) {
+                    cbv_merged_to_sbuf.push((slot.key, sbuf_key));
+                    continue;
+                }
+            }
+            standalone_cbv_slots.push(slot);
+        }
+
+        // Excess uniform buffer spillover (#2110):
+        // If standalone CBVs still exceed D3D12's 12-uniform-buffer-per-stage hardware ceiling
+        // and the stage has storage-buffer headroom (< 16 including runtime-owned `rt_arena` and
+        // `ms_out`), promote highest-index non-RootConstants CBVs to `var<storage, read>`
+        // (`stage_reflection.cpp` accepts CBV/SRV/UAV for `read_only_storage`, and all guest
+        // D3D12 buffers carry `GpuBufferUsage::Storage`).
+        let mut promoted_cbv_keys: BTreeSet<CbvKey> = BTreeSet::new();
+        let mut remaining_uniforms = standalone_cbv_slots.len();
+        let mut effective_storage_buffers = plan.storage_buf_slots.len()
+            + if plan.rt_arena {
+                RT_ARENA_STORAGE_BUFFER_COUNT
+            } else {
+                0
+            }
+            + if plan.mesh_output.is_some() && plan.stage == ShaderStage::Compute {
+                MESH_OUTPUT_STORAGE_BUFFER_COUNT
+            } else {
+                0
+            };
+        if remaining_uniforms > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE
+            && effective_storage_buffers < WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE
+        {
+            for slot in standalone_cbv_slots.iter().rev() {
+                if remaining_uniforms <= WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE
+                    || effective_storage_buffers >= WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE
+                {
+                    break;
+                }
+                if matches!(
+                    plan.cbv_sources.get(&slot.key),
+                    Some(WgslBindingSource::RootConstants { .. })
+                ) {
+                    continue;
+                }
+                promoted_cbv_keys.insert(slot.key);
+                remaining_uniforms -= 1;
+                effective_storage_buffers += 1;
+            }
+        }
+
+        if !standalone_cbv_slots.is_empty() {
+            let mut cbv_struct_by_count: BTreeMap<u32, Handle<Type>> = BTreeMap::new();
+            let mut uniform_idx = 0usize;
+            for (idx, slot) in standalone_cbv_slots.iter().enumerate() {
+                if promoted_cbv_keys.contains(&slot.key) {
+                    let arr_ty = *u32_runtime_arr_ty_opt.get_or_insert_with(|| {
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Array {
+                                base: u32_ty,
+                                size: ArraySize::Dynamic,
+                                stride: 4,
+                            },
+                        )
+                    });
+                    let preferred_binding = binding_base.saturating_add(next_extra_binding);
+                    next_extra_binding = next_extra_binding.saturating_add(1);
+                    let binding_num =
+                        alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                    let name = format!("cb{idx}");
+                    let g = module.global_variables.append(
+                        GlobalVariable {
+                            name: Some(name.clone()),
+                            space: AddressSpace::Storage {
+                                access: StorageAccess::LOAD,
+                            },
+                            binding: Some(ResourceBinding {
+                                group: 0,
+                                binding: binding_num,
+                            }),
+                            ty: arr_ty,
+                            init: None,
+                            memory_decorations: MemoryDecorations::empty(),
+                        },
+                        Span::UNDEFINED,
+                    );
+                    cb_globals.insert(slot.key, CbvGlobalTarget::Storage { global: g });
+                    emitted_bindings.push(WgslBindingInfo {
+                        group: 0,
+                        binding: binding_num,
+                        kind: "read-only-storage",
+                        name,
+                        view_dimension: None,
+                        storage_format: None,
+                        min_binding_size_bytes: None,
+                        highest_vec4_offset: None,
+                        source: plan.cbv_sources.get(&slot.key).copied(),
+                    });
+                    uniform_promoted_to_storage += 1;
+                    continue;
+                }
+                let count = slot.vec4_count.clamp(1, MAX_CBV_VEC4_COUNT);
+                let byte_size = count
+                    .checked_mul(16)
+                    .unwrap_or(MAX_CBV_VEC4_COUNT * 16);
+                let highest_vec4_offset = slot.highest_vec4_offset.min(count - 1);
+                let this_uniform_idx = uniform_idx;
+                uniform_idx += 1;
+                let cbv_struct_ty = *cbv_struct_by_count.entry(count).or_insert_with(|| {
+                    let arr_ty = insert_type(
+                        &mut module,
+                        None,
+                        TypeInner::Array {
+                            base: vec4_u32_ty,
+                            size: ArraySize::Constant(
+                                NonZeroU32::new(count).unwrap_or(NonZeroU32::MIN),
+                            ),
+                            stride: 16,
+                        },
+                    );
+                    let struct_name = if this_uniform_idx == 0 {
+                        "Rdna2Cbv".to_string()
+                    } else {
+                        format!("Rdna2Cbv{this_uniform_idx}")
+                    };
+                    insert_type(
+                        &mut module,
+                        Some(struct_name),
+                        TypeInner::Struct {
+                            members: vec![StructMember {
+                                name: Some("data".to_string()),
+                                ty: arr_ty,
+                                binding: None,
+                                offset: 0,
+                            }],
+                            span: byte_size,
+                        },
+                    )
+                });
+                let preferred_binding = binding_base.saturating_add(if this_uniform_idx == 0 {
+                    0
+                } else {
+                    let b = next_extra_binding;
+                    next_extra_binding = next_extra_binding.saturating_add(1);
+                    b
+                });
+                let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                let name = format!("cb{this_uniform_idx}");
+                let g = module.global_variables.append(
+                    GlobalVariable {
+                        name: Some(name.clone()),
+                        space: AddressSpace::Uniform,
+                        binding: Some(ResourceBinding {
+                            group: 0,
+                            binding: binding_num,
+                        }),
+                        ty: cbv_struct_ty,
+                        init: None,
+                        memory_decorations: MemoryDecorations::empty(),
+                    },
+                    Span::UNDEFINED,
+                );
+                cb_globals.insert(
+                    slot.key,
+                    CbvGlobalTarget::Uniform {
+                        global: g,
+                        vec4_count: count,
+                    },
+                );
+                emitted_bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: binding_num,
+                    kind: "uniform",
+                    name,
+                    view_dimension: None,
+                    storage_format: None,
+                    min_binding_size_bytes: Some(byte_size),
+                    highest_vec4_offset: Some(highest_vec4_offset),
+                    source: plan.cbv_sources.get(&slot.key).copied(),
+                });
+            }
+        }
+
+        if !plan.tex_slots.is_empty() {
+            let mut tex_2d_ty: Option<Handle<Type>> = None;
+            let mut tex_2d_array_ty: Option<Handle<Type>> = None;
+            let mut tex_3d_ty: Option<Handle<Type>> = None;
+            let mut tex_cube_ty: Option<Handle<Type>> = None;
+            let mut tex_cube_array_ty: Option<Handle<Type>> = None;
+            let mut tex_depth_2d_ty: Option<Handle<Type>> = None;
+            let mut tex_depth_2d_array_ty: Option<Handle<Type>> = None;
+            let mut tex_depth_cube_ty: Option<Handle<Type>> = None;
+            let mut tex_depth_cube_array_ty: Option<Handle<Type>> = None;
+            let mut samp_ty: Option<Handle<Type>> = None;
+            let mut cmp_samp_ty: Option<Handle<Type>> = None;
+            for (idx, &key) in plan.tex_slots.iter().enumerate() {
+                let tex_dim = plan.tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+                let is_depth = plan.tex_is_depth.contains(&key) && tex_dim.supports_depth();
+                let tex_ty = if is_depth {
+                    match tex_dim {
+                        TexDim::D2Array => *tex_depth_2d_array_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D2,
+                                    arrayed: true,
+                                    class: ImageClass::Depth { multi: false },
+                                },
+                            )
+                        }),
+                        TexDim::Cube => *tex_depth_cube_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::Cube,
+                                    arrayed: false,
+                                    class: ImageClass::Depth { multi: false },
+                                },
+                            )
+                        }),
+                        TexDim::CubeArray => *tex_depth_cube_array_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::Cube,
+                                    arrayed: true,
+                                    class: ImageClass::Depth { multi: false },
+                                },
+                            )
+                        }),
+                        TexDim::D2 | TexDim::D3 => *tex_depth_2d_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D2,
+                                    arrayed: false,
+                                    class: ImageClass::Depth { multi: false },
+                                },
+                            )
+                        }),
+                    }
+                } else {
+                    match tex_dim {
+                        TexDim::D2Array => *tex_2d_array_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D2,
+                                    arrayed: true,
+                                    class: ImageClass::Sampled {
+                                        kind: ScalarKind::Float,
+                                        multi: false,
+                                    },
+                                },
+                            )
+                        }),
+                        TexDim::D3 => *tex_3d_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D3,
+                                    arrayed: false,
+                                    class: ImageClass::Sampled {
+                                        kind: ScalarKind::Float,
+                                        multi: false,
+                                    },
+                                },
+                            )
+                        }),
+                        TexDim::Cube => *tex_cube_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::Cube,
+                                    arrayed: false,
+                                    class: ImageClass::Sampled {
+                                        kind: ScalarKind::Float,
+                                        multi: false,
+                                    },
+                                },
+                            )
+                        }),
+                        TexDim::CubeArray => *tex_cube_array_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::Cube,
+                                    arrayed: true,
+                                    class: ImageClass::Sampled {
+                                        kind: ScalarKind::Float,
+                                        multi: false,
+                                    },
+                                },
+                            )
+                        }),
+                        TexDim::D2 => *tex_2d_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D2,
+                                    arrayed: false,
+                                    class: ImageClass::Sampled {
+                                        kind: ScalarKind::Float,
+                                        multi: false,
+                                    },
+                                },
+                            )
+                        }),
+                    }
+                };
+                let preferred_binding = binding_base.saturating_add(if idx == 0 {
+                    1
+                } else {
+                    let b = next_extra_binding;
+                    next_extra_binding = next_extra_binding.saturating_add(1);
+                    b
+                });
+                let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                let name = format!("tex{idx}");
+                let g = module.global_variables.append(
+                    GlobalVariable {
+                        name: Some(name.clone()),
+                        space: AddressSpace::Handle,
+                        binding: Some(ResourceBinding {
+                            group: 0,
+                            binding: binding_num,
+                        }),
+                        ty: tex_ty,
+                        init: None,
+                        memory_decorations: MemoryDecorations::empty(),
+                    },
+                    Span::UNDEFINED,
+                );
+                tex_globals.insert(key, (g, tex_dim, is_depth));
+                emitted_bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: binding_num,
+                    kind: "texture_2d",
+                    name,
+                    view_dimension: Some(tex_dim.view_dimension_name()),
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: key.to_source(),
+                });
+            }
+            for (idx, &key) in plan.samp_slots.iter().enumerate() {
+                let is_cmp = plan.samp_is_comparison.contains(&key);
+                let ty = if is_cmp {
+                    *cmp_samp_ty.get_or_insert_with(|| {
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Sampler { comparison: true },
+                        )
+                    })
+                } else {
+                    *samp_ty.get_or_insert_with(|| {
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Sampler { comparison: false },
+                        )
+                    })
+                };
+                let preferred_binding = binding_base.saturating_add(if idx == 0 {
+                    2
+                } else {
+                    let b = next_extra_binding;
+                    next_extra_binding = next_extra_binding.saturating_add(1);
+                    b
+                });
+                let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                let name = format!("samp{idx}");
+                let g = module.global_variables.append(
+                    GlobalVariable {
+                        name: Some(name.clone()),
+                        space: AddressSpace::Handle,
+                        binding: Some(ResourceBinding {
+                            group: 0,
+                            binding: binding_num,
+                        }),
+                        ty,
+                        init: None,
+                        memory_decorations: MemoryDecorations::empty(),
+                    },
+                    Span::UNDEFINED,
+                );
+                samp_globals.insert(key, (g, is_cmp));
+                emitted_bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: binding_num,
+                    kind: if is_cmp {
+                        "sampler_comparison"
+                    } else {
+                        "sampler"
+                    },
+                    name,
+                    view_dimension: None,
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: key.to_source(),
+                });
+            }
+        }
+
+        if !plan.storage_buf_slots.is_empty() {
+            let u32_runtime_arr_ty = *u32_runtime_arr_ty_opt.get_or_insert_with(|| {
+                insert_type(
+                    &mut module,
+                    None,
+                    TypeInner::Array {
+                        base: u32_ty,
+                        size: ArraySize::Dynamic,
+                        stride: 4,
+                    },
+                )
+            });
+            let mut srv_idx = 0u32;
+            let mut uav_idx = 0u32;
+            for slot in &plan.storage_buf_slots {
+                // WebGPU forbids writable storage buffers (`var<storage, read_write>`) in vertex
+                // shaders; clamp `writable` to `false` for `ShaderStage::Vertex`.
+                let writable = slot.writable && plan.stage != ShaderStage::Vertex;
+                let preferred_binding = binding_base.saturating_add(next_extra_binding);
+                next_extra_binding = next_extra_binding.saturating_add(1);
+                let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                let (name, access, kind) = if writable {
+                    let n = format!("uav_buf{uav_idx}");
+                    uav_idx += 1;
+                    (
+                        n,
+                        StorageAccess::LOAD | StorageAccess::STORE,
+                        "storage",
+                    )
+                } else {
+                    let n = format!("sbuf{srv_idx}");
+                    srv_idx += 1;
+                    (n, StorageAccess::LOAD, "read-only-storage")
+                };
+                let g = module.global_variables.append(
+                    GlobalVariable {
+                        name: Some(name.clone()),
+                        space: AddressSpace::Storage { access },
+                        binding: Some(ResourceBinding {
+                            group: 0,
+                            binding: binding_num,
+                        }),
+                        ty: u32_runtime_arr_ty,
+                        init: None,
+                        memory_decorations: MemoryDecorations::empty(),
+                    },
+                    Span::UNDEFINED,
+                );
+                storage_buf_globals.insert(slot.key, (g, writable));
+                if plan.atomic_only_storage_keys.contains(&slot.key) {
+                    atomic_only_slots.insert((0, binding_num));
+                }
+                emitted_bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: binding_num,
+                    kind,
+                    name,
+                    view_dimension: None,
+                    storage_format: None,
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: slot.key.to_source(),
+                });
+            }
+        }
+
+        // Wire cross-kind CBVs that share the exact same canonical descriptor source as an
+        // existing storage buffer directly to that storage buffer's `GlobalVariable`.
+        for (cbv_key, sbuf_key) in cbv_merged_to_sbuf {
+            if let Some(&(g, _)) = storage_buf_globals.get(&sbuf_key) {
+                cb_globals.insert(cbv_key, CbvGlobalTarget::Storage { global: g });
+                cbv_merged_into_storage += 1;
+            }
+        }
+
+        // WebGPU forbids writable storage textures in vertex shaders.
+        if !plan.storage_tex_slots.is_empty() && plan.stage != ShaderStage::Vertex {
+            let mut storage_tex_2d_ty: Option<Handle<Type>> = None;
+            let mut storage_tex_2d_array_ty: Option<Handle<Type>> = None;
+            let mut storage_tex_3d_ty: Option<Handle<Type>> = None;
+            for (idx, &key) in plan.storage_tex_slots.iter().enumerate() {
+                let tex_dim = plan.storage_tex_dims.get(&key).copied().unwrap_or(TexDim::D2);
+                let storage_tex_ty = match tex_dim {
+                    TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
+                        *storage_tex_2d_array_ty.get_or_insert_with(|| {
+                            insert_type(
+                                &mut module,
+                                None,
+                                TypeInner::Image {
+                                    dim: ImageDimension::D2,
+                                    arrayed: true,
+                                    class: ImageClass::Storage {
+                                        format: StorageFormat::Rgba8Unorm,
+                                        access: StorageAccess::STORE,
+                                    },
+                                },
+                            )
+                        })
+                    }
+                    TexDim::D3 => *storage_tex_3d_ty.get_or_insert_with(|| {
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Image {
+                                dim: ImageDimension::D3,
+                                arrayed: false,
+                                class: ImageClass::Storage {
+                                    format: StorageFormat::Rgba8Unorm,
+                                    access: StorageAccess::STORE,
+                                },
+                            },
+                        )
+                    }),
+                    TexDim::D2 => *storage_tex_2d_ty.get_or_insert_with(|| {
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Image {
+                                dim: ImageDimension::D2,
+                                arrayed: false,
+                                class: ImageClass::Storage {
+                                    format: StorageFormat::Rgba8Unorm,
+                                    access: StorageAccess::STORE,
+                                },
+                            },
+                        )
+                    }),
+                };
+                let preferred_binding = binding_base.saturating_add(next_extra_binding);
+                next_extra_binding = next_extra_binding.saturating_add(1);
+                let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
+                let name = format!("uav_tex{idx}");
+                let g = module.global_variables.append(
+                    GlobalVariable {
+                        name: Some(name.clone()),
+                        space: AddressSpace::Handle,
+                        binding: Some(ResourceBinding {
+                            group: 0,
+                            binding: binding_num,
+                        }),
+                        ty: storage_tex_ty,
+                        init: None,
+                        memory_decorations: MemoryDecorations::empty(),
+                    },
+                    Span::UNDEFINED,
+                );
+                storage_tex_globals.insert(key, (g, tex_dim));
+                emitted_bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: binding_num,
+                    kind: "storage-texture",
+                    name,
+                    view_dimension: Some(tex_dim.view_dimension_name()),
+                    storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: key.to_source(),
+                });
+            }
+        }
+
+        let lds_is_atomic =
+            plan.uses_lds && plan.uses_lds_atomics && plan.stage == ShaderStage::Compute;
+        let lds_global = if plan.uses_lds && plan.stage == ShaderStage::Compute {
+            let lds_elem_ty = if lds_is_atomic {
+                insert_type(&mut module, None, TypeInner::Atomic(Scalar::U32))
+            } else {
+                u32_ty
+            };
+            let lds_arr_ty = insert_type(
+                &mut module,
+                None,
+                TypeInner::Array {
+                    base: lds_elem_ty,
+                    size: ArraySize::Constant(
+                        NonZeroU32::new(LDS_WORKGROUP_DWORDS).unwrap_or(NonZeroU32::MIN),
+                    ),
+                    stride: 4,
+                },
+            );
+            Some(module.global_variables.append(
+                GlobalVariable {
+                    name: Some("lds".to_string()),
+                    space: AddressSpace::WorkGroup,
+                    binding: None,
+                    ty: lds_arr_ty,
+                    init: None,
+                    memory_decorations: MemoryDecorations::empty(),
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let wave_lds_global = if plan.uses_wave_lds && plan.stage == ShaderStage::Compute {
+            let wave_arr_ty = insert_type(
+                &mut module,
+                None,
+                TypeInner::Array {
+                    base: u32_ty,
+                    size: ArraySize::Constant(NonZeroU32::new(256).unwrap_or(NonZeroU32::MIN)),
+                    stride: 4,
+                },
+            );
+            Some(module.global_variables.append(
+                GlobalVariable {
+                    name: Some("pg6_wave_lds".to_string()),
+                    space: AddressSpace::WorkGroup,
+                    binding: None,
+                    ty: wave_arr_ty,
+                    init: None,
+                    memory_decorations: MemoryDecorations::empty(),
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        // Runtime-owned mesh output buffer at `@group(3) @binding(0)` (`state_bridge.h`
+        // `bridge::kMeshOutputGroup`). Intentionally NOT pushed into `emitted_bindings` because
+        // `StateBridgeDevice::mesh_layout` appends group 3 itself and requires the stage's own
+        // reflection bindings to occupy groups 0..2 only.
+        let mesh_out_global = if plan.mesh_output.is_some() && plan.stage == ShaderStage::Compute {
+            let mesh_binding = alloc_group_binding(&mut used_group0_bindings, MESH_OUTPUT_GROUP, 0);
+            let ms_arr_ty = insert_type(
+                &mut module,
+                None,
+                TypeInner::Array {
+                    base: u32_ty,
+                    size: ArraySize::Dynamic,
+                    stride: 4,
+                },
+            );
+            Some(module.global_variables.append(
+                GlobalVariable {
+                    name: Some("ms_out".to_string()),
+                    space: AddressSpace::Storage {
+                        access: StorageAccess::LOAD | StorageAccess::STORE,
+                    },
+                    binding: Some(ResourceBinding {
+                        group: MESH_OUTPUT_GROUP,
+                        binding: mesh_binding,
+                    }),
+                    ty: ms_arr_ty,
+                    init: None,
+                    memory_decorations: MemoryDecorations::empty(),
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        emitted_bindings.sort_by(|a, b| {
+            (a.group, a.binding, a.kind, a.name.as_str()).cmp(&(
+                b.group,
+                b.binding,
+                b.kind,
+                b.name.as_str(),
+            ))
+        });
+        debug_assert!(
+            validate_emitted_bindings(&emitted_bindings, plan.stage).is_ok(),
+            "emitted bindings violated WebGPU invariants: {:?}",
+            validate_emitted_bindings(&emitted_bindings, plan.stage)
+        );
+
+        let mut func = Function {
+            name: Some(plan.entry_point.clone()),
+            ..Function::default()
+        };
+
+        let mut vs_in_arg = None;
+        let mut vs_attr_by_offset: BTreeMap<(u32, u16), (u32, u8, ScalarKind)> = BTreeMap::new();
+        let mut swappc_fetch_loads: Vec<(u32, SwappcFetchAttr)> = Vec::new();
+        let mut legacy_uv_member_index: Option<u32> = None;
+        let mut frag_in_arg = None;
+        let mut frag_attr_member_index = BTreeMap::new();
+        let mut vs_out_local = None;
+        let mut vs_param_member_index = BTreeMap::new();
+        let mut ps_out_local = None;
+        let mut ps_mrt_member_index = BTreeMap::new();
+        let mut ps_depth_member_index = None;
+
+        // Stage inputs and outputs
+        match plan.stage {
+            ShaderStage::Vertex => {
+                match plan.vertex_input_mode {
+                    VertexInputMode::VertexIndex => {
+                        func.arguments.push(FunctionArgument {
+                            name: Some("vertex_index".to_string()),
+                            ty: u32_ty,
+                            binding: Some(Binding::BuiltIn(BuiltIn::VertexIndex)),
+                        });
+                        vs_in_arg = Some(0);
+                    }
+                    VertexInputMode::Attributes => {
+                        let mut members = vec![StructMember {
+                            name: Some("vertex_index".to_string()),
+                            ty: u32_ty,
+                            binding: Some(Binding::BuiltIn(BuiltIn::VertexIndex)),
+                            offset: 0,
+                        }];
+                        let mut cur_offset = 4u32;
+                        let mut max_align = 4u32;
+                        let mut vec2_u32_ty: Option<Handle<Type>> = None;
+                        let mut vec4_i32_ty: Option<Handle<Type>> = None;
+                        for (attr_idx, attr) in plan.vertex_attrs.iter().enumerate() {
+                            let scalar_kind = match attr.component_type {
+                                "u32" => ScalarKind::Uint,
+                                "i32" => ScalarKind::Sint,
+                                _ => ScalarKind::Float,
+                            };
+                            let (ty, align, size) = match (scalar_kind, attr.components) {
+                                (ScalarKind::Uint, 1) => (u32_ty, 4u32, 4u32),
+                                (ScalarKind::Uint, 2) => (
+                                    *vec2_u32_ty.get_or_insert_with(|| {
+                                        insert_type(
+                                            &mut module,
+                                            None,
+                                            TypeInner::Vector {
+                                                size: VectorSize::Bi,
+                                                scalar: Scalar::U32,
+                                            },
+                                        )
+                                    }),
+                                    8u32,
+                                    8u32,
+                                ),
+                                (ScalarKind::Uint, 3) => (vec3_u32_ty, 16u32, 12u32),
+                                (ScalarKind::Uint, _) => (vec4_u32_ty, 16u32, 16u32),
+                                (ScalarKind::Sint, 1) => (i32_ty, 4u32, 4u32),
+                                (ScalarKind::Sint, 2) => (vec2_i32_ty, 8u32, 8u32),
+                                (ScalarKind::Sint, 3) => (vec3_i32_ty, 16u32, 12u32),
+                                (ScalarKind::Sint, _) => (
+                                    *vec4_i32_ty.get_or_insert_with(|| {
+                                        insert_type(
+                                            &mut module,
+                                            None,
+                                            TypeInner::Vector {
+                                                size: VectorSize::Quad,
+                                                scalar: Scalar::I32,
+                                            },
+                                        )
+                                    }),
+                                    16u32,
+                                    16u32,
+                                ),
+                                (_, 1) => (f32_ty, 4u32, 4u32),
+                                (_, 2) => (vec2_f32_ty, 8u32, 8u32),
+                                (_, 3) => (vec3_f32_ty, 16u32, 12u32),
+                                (_, _) => (vec4_f32_ty, 16u32, 16u32),
+                            };
+                            cur_offset = align_up(cur_offset, align);
+                            max_align = max_align.max(align);
+                            let member_idx = members.len() as u32;
+                            if let Some(byte_off) = attr.byte_offset {
+                                vs_attr_by_offset.insert(
+                                    (attr.vb_slot, byte_off),
+                                    (member_idx, attr.components, scalar_kind),
+                                );
+                            }
+                            if let Some(&sw_attr) = plan
+                                .swappc_fetch_attrs
+                                .iter()
+                                .find(|a| a.location == attr.location)
+                            {
+                                swappc_fetch_loads.push((member_idx, sw_attr));
+                            }
+                            if plan.legacy_uv_attr_index == Some(attr_idx) {
+                                legacy_uv_member_index = Some(member_idx);
+                            }
+                            members.push(StructMember {
+                                name: Some(attr.name.clone()),
+                                ty,
+                                binding: Some(Binding::Location {
+                                    location: attr.location,
+                                    interpolation: None,
+                                    sampling: None,
+                                    blend_src: None,
+                                    per_primitive: false,
+                                }),
+                                offset: cur_offset,
+                            });
+                            cur_offset = cur_offset.saturating_add(size);
+                        }
+                        let span = align_up(cur_offset, max_align);
+                        let vs_in_ty = insert_type(
+                            &mut module,
+                            Some("VsIn".to_string()),
+                            TypeInner::Struct { members, span },
+                        );
+                        func.arguments.push(FunctionArgument {
+                            name: Some("vs_in".to_string()),
+                            ty: vs_in_ty,
+                            binding: None,
+                        });
+                        vs_in_arg = Some(0);
+                    }
+                    VertexInputMode::None => {}
+                }
+
+                let mut out_members = vec![StructMember {
+                    name: Some("position".to_string()),
+                    ty: vec4_f32_ty,
+                    binding: Some(Binding::BuiltIn(BuiltIn::Position { invariant: false })),
+                    offset: 0,
+                }];
+                let mut offset = 16u32;
+                for &param_idx in &plan.vs_params {
+                    let member_idx = out_members.len() as u32;
+                    vs_param_member_index.insert(param_idx, member_idx);
+                    out_members.push(StructMember {
+                        name: Some(format!("param_{param_idx}")),
+                        ty: vec4_f32_ty,
+                        binding: Some(Binding::Location {
+                            location: u32::from(param_idx),
+                            interpolation: Some(Interpolation::Perspective),
+                            sampling: Some(Sampling::Center),
+                            blend_src: None,
+                            per_primitive: false,
+                        }),
+                        offset,
+                    });
+                    offset += 16;
+                }
+                let vs_out_ty = insert_type(
+                    &mut module,
+                    Some("VsOut".to_string()),
+                    TypeInner::Struct {
+                        members: out_members,
+                        span: offset,
+                    },
+                );
+                func.result = Some(FunctionResult {
+                    ty: vs_out_ty,
+                    binding: None,
+                });
+                let out_local = func.local_variables.append(
+                    LocalVariable {
+                        name: Some("vs_out".to_string()),
+                        ty: vs_out_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                vs_out_local = Some(out_local);
+            }
+            ShaderStage::Fragment => {
+                if !plan.frag_attrs.is_empty() {
+                    let mut in_members = Vec::with_capacity(plan.frag_attrs.len());
+                    let mut offset = 0u32;
+                    for &attr in &plan.frag_attrs {
+                        let member_idx = in_members.len() as u32;
+                        frag_attr_member_index.insert(attr, member_idx);
+                        let interp = plan
+                            .frag_attr_interp
+                            .get(&attr)
+                            .copied()
+                            .unwrap_or_default();
+                        in_members.push(StructMember {
+                            name: Some(format!("attr_{attr}")),
+                            ty: vec4_f32_ty,
+                            binding: Some(Binding::Location {
+                                location: u32::from(attr),
+                                interpolation: Some(interp.interpolation),
+                                sampling: interp.sampling,
+                                blend_src: None,
+                                per_primitive: false,
+                            }),
+                            offset,
+                        });
+                        offset += 16;
+                    }
+                    let frag_in_ty = insert_type(
+                        &mut module,
+                        Some("FragIn".to_string()),
+                        TypeInner::Struct {
+                            members: in_members,
+                            span: offset,
+                        },
+                    );
+                    func.arguments.push(FunctionArgument {
+                        name: Some("frag_in".to_string()),
+                        ty: frag_in_ty,
+                        binding: None,
+                    });
+                    frag_in_arg = Some(0);
+                }
+
+                let mut out_members = Vec::new();
+                let mut offset = 0u32;
+                for &mrt in &plan.ps_mrts {
+                    let member_idx = out_members.len() as u32;
+                    ps_mrt_member_index.insert(mrt, member_idx);
+                    out_members.push(StructMember {
+                        name: Some(format!("mrt_{mrt}")),
+                        ty: vec4_f32_ty,
+                        binding: Some(Binding::Location {
+                            location: u32::from(mrt),
+                            interpolation: None,
+                            sampling: None,
+                            blend_src: None,
+                            per_primitive: false,
+                        }),
+                        offset,
+                    });
+                    offset += 16;
+                }
+                if plan.ps_exports_depth {
+                    let member_idx = out_members.len() as u32;
+                    ps_depth_member_index = Some(member_idx);
+                    out_members.push(StructMember {
+                        name: Some("frag_depth".to_string()),
+                        ty: f32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::FragDepth)),
+                        offset,
+                    });
+                    offset += if plan.ps_mrts.is_empty() { 4 } else { 16 };
+                }
+                let ps_out_ty = insert_type(
+                    &mut module,
+                    Some("PsOut".to_string()),
+                    TypeInner::Struct {
+                        members: out_members,
+                        span: offset,
+                    },
+                );
+                func.result = Some(FunctionResult {
+                    ty: ps_out_ty,
+                    binding: None,
+                });
+                let out_local = func.local_variables.append(
+                    LocalVariable {
+                        name: Some("ps_out".to_string()),
+                        ty: ps_out_ty,
+                        init: None,
+                    },
+                    Span::UNDEFINED,
+                );
+                ps_out_local = Some(out_local);
+            }
+            ShaderStage::Compute => {
+                func.arguments.push(FunctionArgument {
+                    name: Some("local_id".to_string()),
+                    ty: vec3_u32_ty,
+                    binding: Some(Binding::BuiltIn(BuiltIn::LocalInvocationId)),
+                });
+                func.arguments.push(FunctionArgument {
+                    name: Some("wg_id".to_string()),
+                    ty: vec3_u32_ty,
+                    binding: Some(Binding::BuiltIn(BuiltIn::WorkGroupId)),
+                });
+                func.arguments.push(FunctionArgument {
+                    name: Some("global_id".to_string()),
+                    ty: vec3_u32_ty,
+                    binding: Some(Binding::BuiltIn(BuiltIn::GlobalInvocationId)),
+                });
+                if plan.mesh_output.is_some() {
+                    func.arguments.push(FunctionArgument {
+                        name: Some("local_idx".to_string()),
+                        ty: u32_ty,
+                        binding: Some(Binding::BuiltIn(BuiltIn::LocalInvocationIndex)),
+                    });
+                }
+            }
+        }
+
+        // Allocate VGPR locals (`var v_i: f32`) and SGPR locals (`var s_i: u32`).
+        let mut vgpr_locals = BTreeMap::new();
+        for &v in &plan.vgprs {
+            let local = func.local_variables.append(
+                LocalVariable {
+                    name: Some(format!("v_{v}")),
+                    ty: f32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            vgpr_locals.insert(v, local);
+        }
+
+        let mut sgpr_locals = BTreeMap::new();
+        for &s in &plan.sgprs {
+            let local = func.local_variables.append(
+                LocalVariable {
+                    name: Some(format!("s_{s}")),
+                    ty: u32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            sgpr_locals.insert(s, local);
+        }
+
+        let mut lane_spill_locals = BTreeMap::new();
+        let mut vgpr_lane_slots: BTreeMap<u8, Vec<(u8, Handle<LocalVariable>)>> = BTreeMap::new();
+        for &(v, lane) in &plan.lane_spill_slots {
+            let local = func.local_variables.append(
+                LocalVariable {
+                    name: Some(format!("lane_v{v}_{lane}")),
+                    ty: u32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            lane_spill_locals.insert((v, lane), local);
+            vgpr_lane_slots.entry(v).or_default().push((lane, local));
+        }
+
+        let vcc_local = if plan.needs_vcc {
+            Some(func.local_variables.append(
+                LocalVariable {
+                    name: Some("vcc".to_string()),
+                    ty: bool_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let scc_local = if plan.needs_scc {
+            Some(func.local_variables.append(
+                LocalVariable {
+                    name: Some("scc".to_string()),
+                    ty: bool_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let exec_local = if plan.needs_exec {
+            Some(func.local_variables.append(
+                LocalVariable {
+                    name: Some("exec_mask".to_string()),
+                    ty: u32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let m0_local = if plan.needs_m0 {
+            Some(func.local_variables.append(
+                LocalVariable {
+                    name: Some("m0".to_string()),
+                    ty: u32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            ))
+        } else {
+            None
+        };
+
+        let mut choice_sel_locals = Vec::with_capacity(plan.choice_count);
+        for cid in 0..plan.choice_count {
+            let local = func.local_variables.append(
+                LocalVariable {
+                    name: Some(format!("_pg6_desc_sel{cid}")),
+                    ty: u32_ty,
+                    init: None,
+                },
+                Span::UNDEFINED,
+            );
+            choice_sel_locals.push(local);
+        }
+
+        let mut emitter = Self {
+            module,
+            types,
+            vsharp_fetch_insts: plan.vsharp_fetch_insts.clone(),
+            indirect_smem_cbv_keys: plan.indirect_smem_cbv_keys.clone(),
+            inst_tex_keys: plan.inst_tex_keys.clone(),
+            inst_samp_keys: plan.inst_samp_keys.clone(),
+            inst_storage_buf_keys: plan.inst_storage_buf_keys.clone(),
+            inst_storage_tex_keys: plan.inst_storage_tex_keys.clone(),
+            inst_storage_buf_dispatches: plan.inst_storage_buf_dispatches.clone(),
+            inst_storage_tex_dispatches: plan.inst_storage_tex_dispatches.clone(),
+            choice_def_writes: plan.choice_def_writes.clone(),
+            choice_sel_locals,
+            vertex_storage_buf_insts: plan.vertex_storage_buf_insts.clone(),
+            vertex_fetch_vb_slots: plan.vertex_fetch_vb_slots.clone(),
+            cb_globals,
+            tex_globals,
+            samp_globals,
+            storage_buf_globals,
+            storage_tex_globals,
+            lds_global,
+            wave_lds_global,
+            wave_emul_mode: plan.wave_emul_mode,
+            is_wave32: plan.is_wave32,
+            emitted_subgroup_ops: false,
+            subgroup_invocation_id_arg: None,
+            mesh_out_global,
+            mesh_output: plan.mesh_output,
+            emitted_bindings,
+            atomic_only_slots,
+            cbv_merged_into_storage,
+            uniform_promoted_to_storage,
+            stage: plan.stage,
+            workgroup_size: plan.workgroup_size,
+            compute_seed_wg_sgprs: plan.compute_seed_wg_sgprs.clone(),
+            func,
+            helper_u32_to_f32: None,
+            helper_unpack2x16float: None,
+            helper_pack2x16float: None,
+            helper_perm_b32: None,
+            helper_rt_f32: None,
+            helper_rt_u32: None,
+            helper_rt_i32: None,
+            helper_rt_vec2_f32: None,
+            helper_pg6_load32: None,
+            helper_pg6_bvh_intersect: None,
+            vgpr_locals,
+            sgpr_locals,
+            lane_spill_locals,
+            vgpr_lane_slots,
+            vcc_local,
+            scc_local,
+            exec_local,
+            m0_local,
+            structured_cf: false,
+            cf_depth: 0,
+            cf_nonuniform_return: false,
+            cf_local_counter: 0,
+            ps_pending_vm_discard: false,
+            vs_out_local,
+            vs_param_member_index,
+            ps_out_local,
+            ps_mrt_member_index,
+            ps_depth_member_index,
+            frag_in_arg,
+            frag_attr_member_index,
+            frag_attr_f16_high_channels: plan.frag_attr_f16_high_channels.clone(),
+            vs_in_arg,
+            vs_attr_by_offset,
+            swappc_fetch_loads,
+            has_buffer_fetch: plan.has_buffer_fetch,
+            legacy_uv_member_index,
+            vertex_input_mode: plan.vertex_input_mode,
+            translated_op_count: 0,
+            unsupported_op_count: 0,
+            unsupported_comments: Vec::new(),
+            note_comments: Vec::new(),
+        };
+
+        emitter.emit_prologue();
+        emitter
+    }
+
+    pub(super) fn emit_prologue(&mut self) {
+        // Zero-initialize all declared VGPRs, SGPRs, VCC, SCC, and stage output structs.
+        let vgpr_list: Vec<(u8, Handle<LocalVariable>)> =
+            self.vgpr_locals.iter().map(|(&k, &v)| (k, v)).collect();
+        for (_, local) in &vgpr_list {
+            let z = self.lit_f32(0.0);
+            self.store_local(*local, z);
+        }
+        let sgpr_list: Vec<(u8, Handle<LocalVariable>)> =
+            self.sgpr_locals.iter().map(|(&k, &v)| (k, v)).collect();
+        for (_, local) in &sgpr_list {
+            let z = self.lit_u32(0);
+            self.store_local(*local, z);
+        }
+        let lane_list: Vec<Handle<LocalVariable>> =
+            self.lane_spill_locals.values().copied().collect();
+        for local in lane_list {
+            let z = self.lit_u32(0);
+            self.store_local(local, z);
+        }
+        if let Some(vcc) = self.vcc_local {
+            let f = self.lit_bool(false);
+            self.store_local(vcc, f);
+        }
+        if let Some(scc) = self.scc_local {
+            let f = self.lit_bool(false);
+            self.store_local(scc, f);
+        }
+        if let Some(exec) = self.exec_local {
+            // One WGSL invocation models one active wave lane.
+            let one = self.lit_u32(1);
+            self.store_local(exec, one);
+        }
+        if let Some(m0) = self.m0_local {
+            let z = self.lit_u32(0);
+            self.store_local(m0, z);
+        }
+
+        // Stage-specific prologue bindings into VGPRs & default output struct values.
+        match self.stage {
+            ShaderStage::Vertex => {
+                if let Some(out_local) = self.vs_out_local {
+                    let out_ty = self.func.local_variables[out_local].ty;
+                    let zero_struct = self.raw_expr(Expression::ZeroValue(out_ty));
+                    self.store_local(out_local, zero_struct);
+                    // Default position = vec4<f32>(0.0, 0.0, 0.0, 1.0)
+                    let c0 = self.lit_f32(0.0);
+                    let c1 = self.lit_f32(0.0);
+                    let c2 = self.lit_f32(0.0);
+                    let c3 = self.lit_f32(1.0);
+                    let default_pos = self.emit_expr(Expression::Compose {
+                        ty: self.types.vec4_f32_ty,
+                        components: vec![c0, c1, c2, c3],
+                    });
+                    let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
+                    let pos_ptr = self.emit_expr(Expression::AccessIndex {
+                        base: base_ptr,
+                        index: 0,
+                    });
+                    self.func.body.push(
+                        Statement::Store {
+                            pointer: pos_ptr,
+                            value: default_pos,
+                        },
+                        Span::UNDEFINED,
+                    );
+                }
+
+                if let Some(arg_idx) = self.vs_in_arg {
+                    match self.vertex_input_mode {
+                        VertexInputMode::VertexIndex => {
+                            let vi = self.raw_expr(Expression::FunctionArgument(arg_idx));
+                            self.store_vgpr_u32(0, vi);
+                        }
+                        VertexInputMode::Attributes => {
+                            let vs_in = self.raw_expr(Expression::FunctionArgument(arg_idx));
+                            if self.has_buffer_fetch || !self.swappc_fetch_loads.is_empty() {
+                                // Provide SV_VertexID in v0 prior to buffer/fetch-shader attribute loads.
+                                if self.vgpr_locals.contains_key(&0) {
+                                    let vi = self.emit_expr(Expression::AccessIndex {
+                                        base: vs_in,
+                                        index: 0,
+                                    });
+                                    self.store_vgpr_u32(0, vi);
+                                }
+                            } else {
+                                // Legacy multi-VGPR attribute input without MUBUF/MTBUF fetches.
+                                let pos = self.emit_expr(Expression::AccessIndex {
+                                    base: vs_in,
+                                    index: 1,
+                                });
+                                for c in 0..4u32 {
+                                    let reg = c as u8;
+                                    if self.vgpr_locals.contains_key(&reg) {
+                                        let comp = self.emit_expr(Expression::AccessIndex {
+                                            base: pos,
+                                            index: c,
+                                        });
+                                        self.store_vgpr_f32(reg, comp);
+                                    }
+                                }
+                            }
+                            if let Some(uv_member_idx) = self.legacy_uv_member_index {
+                                let uv = self.emit_expr(Expression::AccessIndex {
+                                    base: vs_in,
+                                    index: uv_member_idx,
+                                });
+                                for c in 0..2u32 {
+                                    let reg = 4 + c as u8;
+                                    if self.vgpr_locals.contains_key(&reg) {
+                                        let comp = self.emit_expr(Expression::AccessIndex {
+                                            base: uv,
+                                            index: c,
+                                        });
+                                        self.store_vgpr_f32(reg, comp);
+                                    }
+                                }
+                            }
+                        }
+                        VertexInputMode::None => {}
+                    }
+                }
+            }
+            ShaderStage::Fragment => {
+                if let Some(out_local) = self.ps_out_local {
+                    let out_ty = self.func.local_variables[out_local].ty;
+                    let zero_struct = self.raw_expr(Expression::ZeroValue(out_ty));
+                    self.store_local(out_local, zero_struct);
+                }
+            }
+            ShaderStage::Compute => {
+                // Seed GFX10.3 compute/mesh thread ID VGPRs:
+                //   mesh:    v0 = local_invocation_index, v1 = local_id.y, v2 = local_id.z
+                //   compute: v0 = local_id.x, v1 = local_id.y, v2 = local_id.z
+                let local_id = self.raw_expr(Expression::FunctionArgument(0));
+                for c in 0..3u32 {
+                    let reg = c as u8;
+                    if self.vgpr_locals.contains_key(&reg) {
+                        let comp = if c == 0 && self.mesh_output.is_some() {
+                            self.raw_expr(Expression::FunctionArgument(3))
+                        } else {
+                            self.emit_expr(Expression::AccessIndex {
+                                base: local_id,
+                                index: c,
+                            })
+                        };
+                        self.store_vgpr_u32(reg, comp);
+                    }
+                }
+                // Seed compute/mesh workgroup ID SGPRs (`s0`/`s1`/`s2` or configured base) when not overwritten.
+                if !self.compute_seed_wg_sgprs.is_empty() {
+                    let wg_id = self.raw_expr(Expression::FunctionArgument(1));
+                    let seed_list = self.compute_seed_wg_sgprs.clone();
+                    for (reg, comp_idx) in seed_list {
+                        if self.sgpr_locals.contains_key(&reg) {
+                            let comp = self.emit_expr(Expression::AccessIndex {
+                                base: wg_id,
+                                index: comp_idx,
+                            });
+                            self.store_sgpr_u32(reg, comp);
+                        }
+                    }
+                }
+                // Mesh-to-compute: initialize this group's 4-word output header to 0 on thread 0
+                // so early-exiting / culled meshlets never leave stale counts in the shared buffer.
+                if let (Some(layout), Some(ms_global)) = (self.mesh_output, self.mesh_out_global) {
+                    let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
+                    let local_idx = self.raw_expr(Expression::FunctionArgument(3));
+                    let zero = self.lit_u32(0);
+                    let is_lane0 = self.emit_bin(BinaryOperator::Equal, local_idx, zero);
+                    let cond = self.emit_bin(BinaryOperator::LogicalAnd, is_lane0, rec_ok);
+                    let accept = self.lower_nested(|s| {
+                        for word_off in 0..4u32 {
+                            let off = s.lit_u32(word_off);
+                            let idx = s.emit_bin(BinaryOperator::Add, rec, off);
+                            let z = s.lit_u32(0);
+                            s.emit_mesh_store_u32(ms_global, idx, z);
+                        }
+                    });
+                    self.push_stmt(Statement::If {
+                        condition: cond,
+                        accept,
+                        reject: naga::Block::new(),
+                    });
+                }
+            }
+        }
+    }
+}

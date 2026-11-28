@@ -1,0 +1,1012 @@
+
+use std::fmt::{self, Write as _};
+
+use crate::binding_pack::BindingPackStats;
+use crate::convert::{ShaderStage, format_shader_hash};
+use crate::ir_opt::IrOptStats;
+use crate::pack::write_json_string;
+use crate::wave_emul::WaveEmulMode;
+
+/// Default minimum number of `vec4<u32>` slots in a statically-sized uniform CBV (`cb0`, `cb1`, ...).
+/// Tightly sized to `1` (`16` bytes) so small Xbox Series CBVs (e.g. 48 B / 96 B) are never
+/// over-declared as 256 B uniform blocks in WebGPU.
+pub const DEFAULT_MIN_CBV_VEC4_COUNT: u32 = 1;
+
+/// Minimum number of `vec4<u32>` slots (`256` bytes) emitted for a CBV that uses a dynamic/unknown
+/// `soffset` where no upper bound is statically known.
+pub const DEFAULT_DYNAMIC_CBV_VEC4_COUNT: u32 = 16;
+
+/// Upper bound on `vec4<u32>` slots in a single CBV (1024 * 16B = 16 KiB, within WebGPU 64 KiB baseline).
+pub const MAX_CBV_VEC4_COUNT: u32 = 1024;
+
+/// Maximum inter-stage location count under WebGPU baseline limits.
+pub(super) const MAX_WEBGPU_LOCATIONS: u8 = 16;
+
+/// Maximum user inter-stage `@location(N)` slots shared by VS/Mesh outputs and PS inputs
+/// (`0..=14`, reserving 1 slot under `MAX_WEBGPU_LOCATIONS` for `@builtin(position)` / fragment
+/// built-ins, matching `MAX_MESH_ATTRIBUTES = 15`).
+pub(super) const MAX_INTER_STAGE_LOCATIONS: u8 = MAX_WEBGPU_LOCATIONS - 1;
+
+/// Maximum color attachment count under WebGPU baseline limits.
+pub(super) const MAX_WEBGPU_MRTS: u8 = 8;
+
+/// WebGPU texture format enum code for `rgba8unorm` (`pso::WgpuTextureFormat::Rgba8Unorm`,
+/// `docs/gpu_commands.md` / `runtime/gpu/stage_reflection.h`).
+pub const WGPU_STORAGE_FORMAT_RGBA8_UNORM: u8 = 22;
+
+/// Binding number offset applied to v3-sidecar-eligible fragment-stage bindings in `@group(0)` so
+/// independently translated vertex (`0..127`) and fragment (`128..`) stages never collide on the
+/// same `@group(0) @binding(N)` with different descriptor-table sources during `join_pipeline_layout`.
+/// Runtime-owned `RT_ARENA` (`@group(3) @binding(16..21)`) and mesh output (`@group(3) @binding(0)`)
+/// live in `@group(3)`, so `@group(0) @binding(128..)` has zero conflicts and clears real vertex
+/// stages allocating up to `@binding(80)`.
+pub(super) const FRAGMENT_REFLECTED_BINDING_OFFSET: u32 = 128;
+
+/// First extra binding index (`cb1`, `tex1`, `samp1`, `sbuf*`, `uav_tex*`) for unreflected
+/// fragment stages, kept disjoint from vertex extra bindings (`3..15`) so `layout:'auto'`
+/// never hits a vertex-vs-fragment binding type mismatch (e.g. buffer vs texture at `@binding(4)`).
+pub(super) const FRAGMENT_EXTRA_BINDING_BASE: u32 = 16;
+
+/// Returns `true` iff `f` can be emitted directly as a WGSL `Literal::F32` without
+/// risking Naga decimal rounding overflow past `f32::MAX` (which Chrome/Dawn Tint
+/// rejects as unrepresentable), losing `-0.0`, or emitting subnormals / NaN / Inf.
+///
+/// Naga prints `f32::MAX` (`0x7f7fffff`, `3.4028234663852886e38`) rounded up to
+/// `340282350000000000000000000000000000000f` (`3.4028235e38 > f32::MAX`), which
+/// Tint rejects. Any finite float with `|f| >= 3.4e38` (including `f32::MAX`,
+/// `-f32::MAX`, `0x7f7ffffe`, etc.) routes through `pg6_u32_bits_to_float(bits)`
+/// for an exact IEEE-754 bitcast that Tint accepts unconditionally.
+#[inline]
+pub(super) fn is_safe_wgsl_f32_literal(f: f32) -> bool {
+    f.to_bits() == 0 || (f.is_finite() && f.is_normal() && f.abs() < 3.4e38_f32)
+}
+
+/// Pack-key XOR salt for mesh shaders translated to WebGPU compute (`"MSCS"`, matching
+/// `runtime/gpu/state_bridge.h` `bridge::kMeshComputeKeySalt`).
+pub const MESH_COMPUTE_KEY_SALT: u64 = 0x4d53_4353_0000_0000;
+
+/// Compute the WGPK v1 / sidecar pack key of a mesh stage's compute translation
+/// (`ms_key ^ MESH_COMPUTE_KEY_SALT`, matching `bridge::mesh_compute_pack_key`).
+#[inline]
+pub const fn mesh_compute_pack_key(mesh_stage_key: u64) -> u64 {
+    mesh_stage_key ^ MESH_COMPUTE_KEY_SALT
+}
+
+/// Maximum vertices per mesh workgroup supported by the runtime contract (`state_bridge.h`).
+pub const MAX_MESH_VERTICES: u32 = 256;
+
+/// Maximum triangle primitives per mesh workgroup supported by the runtime contract (`state_bridge.h`).
+pub const MAX_MESH_PRIMITIVES: u32 = 256;
+
+/// Maximum per-vertex `vec4<f32>` attribute locations after `SV_Position` (`bridge::kMaxMeshAttributes`).
+pub const MAX_MESH_ATTRIBUTES: u32 = 15;
+
+/// Runtime-owned bind group reserved for the mesh output buffer (`bridge::kMeshOutputGroup`).
+pub const MESH_OUTPUT_GROUP: u32 = 3;
+
+/// Per-group output record layout for a mesh stage translated to compute (`state_bridge.h`
+/// `bridge::MeshOutputLayout`, `stage_reflection.cpp` `"mesh_output"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshOutputLayout {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_words: u32,
+}
+
+impl MeshOutputLayout {
+    /// Validate bounds matching `bridge::valid_mesh_output_layout` (`state_bridge.cpp`).
+    #[inline]
+    pub const fn is_valid(self) -> bool {
+        self.max_vertices >= 1
+            && self.max_vertices <= MAX_MESH_VERTICES
+            && self.max_primitives >= 1
+            && self.max_primitives <= MAX_MESH_PRIMITIVES
+            && self.vertex_words >= 4
+            && self.vertex_words.is_multiple_of(4)
+            && self.vertex_words <= 4 + 4 * MAX_MESH_ATTRIBUTES
+    }
+
+    /// Total `u32` words in one mesh group's output record (`bridge::mesh_group_record_words`).
+    #[inline]
+    pub const fn group_record_words(self) -> u32 {
+        4 + self.max_vertices * self.vertex_words + self.max_primitives * 3
+    }
+
+    /// Word offset of the triangle index table within a group record (`INDEX_BASE`).
+    #[inline]
+    pub const fn index_base_words(self) -> u32 {
+        4 + self.max_vertices * self.vertex_words
+    }
+
+    /// Number of `vec4<f32>` attribute locations carried after `SV_Position` (`0..=15`).
+    #[inline]
+    pub const fn attribute_count(self) -> u32 {
+        if self.vertex_words >= 4 {
+            (self.vertex_words - 4) / 4
+        } else {
+            0
+        }
+    }
+}
+
+/// Write a `MeshOutputLayout` as compact JSON matching `stage_reflection.cpp` `"mesh_output"`.
+pub(crate) fn write_mesh_output_json(out: &mut String, layout: MeshOutputLayout) {
+    let _ = write!(
+        out,
+        "{{\"max_vertices\": {}, \"max_primitives\": {}, \"vertex_words\": {}}}",
+        layout.max_vertices, layout.max_primitives, layout.vertex_words
+    );
+}
+
+/// Stage override option for [`translate_rdna2_to_wgsl`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Rdna2StageOverride {
+    #[default]
+    Auto,
+    Vertex,
+    Pixel,
+    Compute,
+    Mesh,
+}
+
+impl Rdna2StageOverride {
+    /// Parse a CLI stage flag value (`auto`, `vertex`, `pixel`, `fragment`, `compute`, `mesh`).
+    pub fn parse_str(value: &str) -> Result<Self, String> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "vertex" | "vs" => Ok(Self::Vertex),
+            "pixel" | "fragment" | "ps" | "fs" => Ok(Self::Pixel),
+            "compute" | "cs" => Ok(Self::Compute),
+            "mesh" | "ms" => Ok(Self::Mesh),
+            other => Err(format!(
+                "invalid --stage value '{other}' (expected 'auto', 'vertex', 'pixel', 'compute', or 'mesh')"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Vertex => "vertex",
+            Self::Pixel => "pixel",
+            Self::Compute => "compute",
+            Self::Mesh => "mesh",
+        }
+    }
+}
+
+impl fmt::Display for Rdna2StageOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Default compute workgroup dimensions (`@workgroup_size(64, 1, 1)`).
+pub const DEFAULT_COMPUTE_WORKGROUP_SIZE: [u32; 3] = [64, 1, 1];
+
+/// LDS workgroup shared memory size in 32-bit dwords (`4096 * 4 = 16 KiB`).
+pub(super) const LDS_WORKGROUP_DWORDS: u32 = 4096;
+
+/// Mask applied to LDS dword indices (`4095 = 0x0FFF`) so workgroup memory accesses never trap.
+pub(super) const LDS_WORKGROUP_INDEX_MASK: u32 = LDS_WORKGROUP_DWORDS - 1;
+
+/// One vertex input element entry parsed from an Xbox Series `FSSM` VS metadata table
+/// (`vs_rec + 0x54 + 0x24`, 5 bytes/entry, count at `vs_rec + 0x54 + 0xc4`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct FssmVertexInput {
+    /// DXBC `ISG1` input signature register index (`rec[1]`).
+    pub semantic_reg: u8,
+    /// 4-bit active component bitmask (`rec[2]`, e.g. `0x7` = xyz, `0xf` = xyzw, `0x3` = xy).
+    pub mask: u8,
+    /// Starting VGPR populated by the driver-generated fetch shader (`rec[3]`, e.g. `4`, `8`, `12`).
+    pub base_vgpr: u8,
+    /// Highest active component index `0..=3` (`rec[4]`).
+    pub max_comp: u8,
+}
+
+/// Inter-stage parameter semantic mapping entry extracted from Xbox Series `FSSM` stage metadata
+/// (used for `OSG1` <-> `ISG1` / `SPI_PS_INPUT_CNTL` `@location` remapping).
+///
+/// * On a vertex stage (`vs_outputs`): maps `OSG1` `semantic_reg` -> `exp param<location>`.
+/// * On a fragment stage (`ps_inputs`): maps `ISG1` `semantic_reg` -> `v_interp attr<location>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WgslStageParamInfo {
+    pub semantic_reg: u8,
+    pub location: u32,
+    pub mask: Option<u8>,
+}
+
+/// Parsed Xbox Series `FSSM` stage metadata (from a `.meta` sidecar or embedded native blob).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct FssmStageMetadata {
+    /// FSSM VS fetch-shader input assignments (`s_swappc_b64`).
+    pub vs_inputs: Vec<FssmVertexInput>,
+    /// FSSM VS output parameter semantic map (`OSG1` `semantic_reg` -> `exp param<location>`).
+    pub vs_outputs: Vec<WgslStageParamInfo>,
+    /// FSSM PS input parameter semantic map (`ISG1` `semantic_reg` -> `v_interp attr<location>`).
+    pub ps_inputs: Vec<WgslStageParamInfo>,
+}
+
+/// Parse an Xbox Series `FSSM` (`version == 0x101`) metadata blob into [`FssmStageMetadata`].
+///
+/// Strictly bounds-checked and panic-free on arbitrary, truncated, or non-FSSM inputs; returns
+/// `None` if the bytes do not form a valid `FSSM` v0x101 container.
+pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
+    const FSSM_HEADER: usize = 0x10;
+    const FSSM_VERSION: u32 = 0x101;
+    const FSSM_GRAPHICS_SLOTS: u64 = 6;
+    const FSSM_ABSENT: u64 = 0xDEAD_BEEF_DEAD_BEEF;
+    const FSSM_RECORD_BYTES: usize = 0x54;
+    const FSSM_MAX_TABLE_ENTRIES: usize = 32;
+
+    let read_u32 = |buf: &[u8], off: usize| -> Option<u32> {
+        let slice = buf.get(off..off.checked_add(4)?)?;
+        Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    };
+    let read_u64 = |buf: &[u8], off: usize| -> Option<u64> {
+        let slice = buf.get(off..off.checked_add(8)?)?;
+        Some(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]))
+    };
+
+    if bytes.len() < FSSM_HEADER + 0x68 || bytes.get(0..4)? != b"FSSM" {
+        return None;
+    }
+    if read_u32(bytes, 4)? != FSSM_VERSION {
+        return None;
+    }
+    let pl = bytes.get(FSSM_HEADER..)?;
+    if read_u64(bytes, 8)? != pl.len() as u64 {
+        return None;
+    }
+    if read_u64(pl, 0)? != FSSM_GRAPHICS_SLOTS {
+        return None;
+    }
+
+    let mut meta = FssmStageMetadata::default();
+
+    // VS slot at pl + 0x28
+    let vs_rec_u64 = read_u64(pl, 0x28)?;
+    if vs_rec_u64 != FSSM_ABSENT
+        && let Ok(vs_rec) = usize::try_from(vs_rec_u64)
+        && let Some(ext) = vs_rec.checked_add(FSSM_RECORD_BYTES)
+    {
+        if let Some(in_cnt_raw) = read_u32(pl, ext.checked_add(0xc4)?) {
+            let in_cnt = (in_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
+            if let Some(table_start) = ext.checked_add(0x24)
+                && let Some(table_end) = table_start.checked_add(in_cnt * 5)
+                && let Some(table) = pl.get(table_start..table_end)
+            {
+                for chunk in table.chunks_exact(5) {
+                    let mask = chunk[2] & 0x0F;
+                    if chunk[0] == 0 && mask == 0 {
+                        continue;
+                    }
+                    meta.vs_inputs.push(FssmVertexInput {
+                        semantic_reg: chunk[1],
+                        mask,
+                        base_vgpr: chunk[3],
+                        max_comp: chunk[4].min(3),
+                    });
+                }
+            }
+        }
+        if let Some(out_cnt_raw) = read_u32(pl, ext.checked_add(0x188)?) {
+            let out_cnt = (out_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
+            if let Some(table_start) = ext.checked_add(0xc8)
+                && let Some(table_end) = table_start.checked_add(out_cnt * 6)
+                && let Some(table) = pl.get(table_start..table_end)
+            {
+                for chunk in table.chunks_exact(6) {
+                    if chunk[0] == 0 {
+                        continue;
+                    }
+                    meta.vs_outputs.push(WgslStageParamInfo {
+                        semantic_reg: chunk[1],
+                        location: u32::from(chunk[2]),
+                        mask: None,
+                    });
+                }
+            }
+        }
+    }
+
+    // PS slot at pl + 0x30
+    let ps_rec_u64 = read_u64(pl, 0x30)?;
+    if ps_rec_u64 != FSSM_ABSENT
+        && let Ok(ps_rec) = usize::try_from(ps_rec_u64)
+        && let Some(ext) = ps_rec.checked_add(FSSM_RECORD_BYTES)
+        && let Some(in_cnt_raw) = read_u32(pl, ext.checked_add(0x124)?)
+    {
+        let in_cnt = (in_cnt_raw as usize).min(FSSM_MAX_TABLE_ENTRIES);
+        if let Some(table_start) = ext.checked_add(0x24)
+            && let Some(table_end) = table_start.checked_add(in_cnt * 8)
+            && let Some(table) = pl.get(table_start..table_end)
+        {
+            for chunk in table.chunks_exact(8) {
+                if chunk[0] == 0 {
+                    continue;
+                }
+                meta.ps_inputs.push(WgslStageParamInfo {
+                    semantic_reg: chunk[1],
+                    location: u32::from(chunk[3]),
+                    mask: Some(chunk[2] & 0x0F),
+                });
+            }
+        }
+    }
+
+    Some(meta)
+}
+
+/// Options controlling RDNA2 -> WGSL translation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rdna2TranslateOptions {
+    /// Pipeline stage selection (`Auto` infers from `EXP`/`VINTRP`/memory instructions).
+    pub stage: Rdna2StageOverride,
+    /// Optional explicit WGSL entry-point name (defaults to `vs_main`/`fs_main`/`cs_main`).
+    pub entry_point: Option<String>,
+    /// Minimum number of `vec4<u32>` entries emitted when `cb0` uniform buffer is needed.
+    pub min_cbv_vec4_count: u32,
+    /// Workgroup size `(X, Y, Z)` for `ShaderStage::Compute` (defaults to `[64, 1, 1]`).
+    pub workgroup_size: [u32; 3],
+    /// Optional base SGPR index for seeding `(wg_id.x, wg_id.y, wg_id.z)` in compute shaders.
+    /// When `None`, defaults to `s0`/`s1`/`s2` for SGPRs read before being written.
+    pub workgroup_id_sgpr_base: Option<u8>,
+    /// Preserve per-attribute RDNA2 `v_interp_*` interpolation qualifiers (`@interpolate(flat)`,
+    /// `linear`, `centroid`) on `FragIn` `vec4<f32>` inputs.
+    ///
+    /// Defaults to `false` for WebGPU `CreateRenderPipeline` compatibility: RDNA2 vertex shaders
+    /// carry no interpolation metadata, so independently translated `VsOut` (and mesh draw VS)
+    /// always emits default `perspective, center` interpolation. Emitting non-default `@interpolate`
+    /// on `FragIn` causes Dawn/Tint to reject the VS↔PS pipeline interface.
+    pub preserve_fragment_interpolation: bool,
+    /// Optional parsed Xbox Series `FSSM` stage metadata (from a `.meta` sidecar) supplying exact
+    /// `s_swappc_b64` vertex fetch VGPR assignments and inter-stage `OSG1`/`ISG1` semantic maps.
+    pub fssm_meta: Option<FssmStageMetadata>,
+    /// Wave lowering mode for RDNA2 cross-lane operations (`#2178`).
+    ///
+    /// Defaults to [`WaveEmulMode::WorkgroupLds`] so baseline WebGPU adapters without the
+    /// optional `subgroups` feature remain 100% supported.
+    pub wave_emul_mode: WaveEmulMode,
+}
+
+impl Default for Rdna2TranslateOptions {
+    fn default() -> Self {
+        Self {
+            stage: Rdna2StageOverride::Auto,
+            entry_point: None,
+            min_cbv_vec4_count: DEFAULT_MIN_CBV_VEC4_COUNT,
+            workgroup_size: DEFAULT_COMPUTE_WORKGROUP_SIZE,
+            workgroup_id_sgpr_base: None,
+            preserve_fragment_interpolation: false,
+            fssm_meta: None,
+            wave_emul_mode: WaveEmulMode::WorkgroupLds,
+        }
+    }
+}
+
+/// Maximum descriptor-window size for per-lane bindless heap reflection (`stage_reflection.h`
+/// `kMaxLaneIndexedWindow`, `stage_reflection_sidecar.py` `MAX_LANE_INDEXED_WINDOW`).
+pub const MAX_LANE_INDEXED_WINDOW: u32 = 256;
+
+/// Conservative default descriptor-window size when a per-lane VGPR heap index has no statically
+/// inferable bitmask/clamp upper bound (strictly within `1..=MAX_LANE_INDEXED_WINDOW`).
+pub const DEFAULT_LANE_INDEXED_WINDOW: u32 = 64;
+
+/// Constant-buffer origin holding a 32-bit bindless descriptor-heap index dword
+/// (`cbv_indexed_resource_heap` / `cbv_indexed_sampler_heap`, G62 / #482 / #1383).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CbvRefSource {
+    /// 64-bit Root CBV GPU VA starting at `user_sgpr`.
+    RootDescriptor { user_sgpr: u32 },
+    /// CBV V# in a CBV_SRV_UAV descriptor table at `user_sgpr` + `table_byte_offset` (multiple of 32).
+    Table {
+        user_sgpr: u32,
+        table_byte_offset: u32,
+    },
+    /// Root constants starting at `user_sgpr`.
+    RootConstants { user_sgpr: u32 },
+}
+
+/// Constant-buffer 32-bit dword origin (`(dword_at(cbv, byte_offset) >> bit_offset) & mask`),
+/// used as the optional `window_base` of [`LaneIndexedHeapSource`] (G62 / S63 / #482 / #1394).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CbvDwordSource {
+    pub cbv: CbvRefSource,
+    pub byte_offset: u32,
+    pub bit_offset: u32,
+    pub mask: u32,
+}
+
+/// SM 6.6 CB-indexed descriptor-heap binding origin (`#482` / `#1383`).
+///
+/// The runtime computes the 32-bit wrapping heap byte offset as
+/// `((dword_at(cbv, byte_offset) >> bit_offset) & mask) << shift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CbvIndexedHeapSource {
+    pub cbv: CbvRefSource,
+    pub byte_offset: u32,
+    pub shift: u32,
+    pub bit_offset: u32,
+    pub mask: u32,
+    pub stride: u32,
+}
+
+/// SM 6.6 per-lane (VGPR / `v_readfirstlane_b32` waterfall) descriptor-heap binding origin
+/// (`lane_indexed_resource_heap` / `lane_indexed_sampler_heap`, G62 / S63 / #482 / #1394).
+///
+/// Element `k` of the window (`0 <= k < max_count`) is the descriptor at byte offset
+/// `(window_base + k) << shift` of the bound heap (`window_base = 0` when `None`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LaneIndexedHeapSource {
+    pub max_count: u32,
+    pub shift: u32,
+    pub stride: u32,
+    pub window_base: Option<CbvDwordSource>,
+}
+
+/// Origin of a reflected binding in console user-data SGPRs or static samplers
+/// (`runtime/gpu/stage_reflection.h` / `tools/stage_reflection_sidecar.py`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum WgslBindingSource {
+    /// Descriptor loaded from a descriptor table whose 32-bit pointer lives in `user_sgpr`
+    /// (s8+ for graphics, s4+ for compute) at `table_byte_offset` bytes into the table.
+    Table {
+        user_sgpr: u32,
+        table_byte_offset: u32,
+    },
+    /// Root constants starting at `user_sgpr`.
+    RootConstants { user_sgpr: u32 },
+    /// Root CBV/SRV/UAV descriptor (64-bit GPU VA) starting at `user_sgpr`, with optional
+    /// v2 `table_byte_offset` (multiple of 32) when the user SGPR is a 32-bit descriptor-table
+    /// pointer loading a specific table slot (#482 / #1471).
+    RootDescriptor {
+        user_sgpr: u32,
+        table_byte_offset: Option<u32>,
+    },
+    /// Inline static sampler S# materialized directly in SGPRs (0-based index in stage order;
+    /// fallback when any of the 4 S# descriptor words is not statically known).
+    StaticSampler { index: u32 },
+    /// Inline GFX10 S# sampler whose 4 descriptor dwords are statically known constants (#482 / #950).
+    InlineSampler { sdwords: [u32; 4] },
+    /// SM 6.6 `SamplerDescriptorHeap[index]` (`SAMPLER_HEAP_DIRECTLY_INDEXED`, 0x800):
+    /// 16-byte S# loaded from heap base in `base_user_sgpr` at byte offset derived from `index_user_sgpr`.
+    SamplerHeap {
+        base_user_sgpr: u32,
+        stride: u32,
+        index_user_sgpr: u32,
+        index_shift: u32,
+    },
+    /// SM 6.6 `ResourceDescriptorHeap[index]` (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`, 0x400):
+    /// V#/T# loaded from heap base in `base_user_sgpr` at byte offset derived from `index_user_sgpr`.
+    ResourceHeap {
+        base_user_sgpr: u32,
+        stride: u32,
+        index_user_sgpr: u32,
+        index_shift: u32,
+    },
+    /// SM 6.6 `ResourceDescriptorHeap[cb[byte_offset]]` (G62 / #482 / #1383).
+    CbvIndexedResourceHeap(CbvIndexedHeapSource),
+    /// SM 6.6 `SamplerDescriptorHeap[cb[byte_offset]]` (G62 / #482 / #1383).
+    CbvIndexedSamplerHeap(CbvIndexedHeapSource),
+    /// SM 6.6 `ResourceDescriptorHeap[NonUniformResourceIndex(i)]` (G62 / S63 / #482 / #1394).
+    LaneIndexedResourceHeap(LaneIndexedHeapSource),
+    /// SM 6.6 `SamplerDescriptorHeap[NonUniformResourceIndex(i)]` (G62 / S63 / #482 / #1394).
+    LaneIndexedSamplerHeap(LaneIndexedHeapSource),
+}
+
+/// Reflected vertex input attribute fetched by a vertex stage (`stage_reflection.h`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslVertexInputInfo {
+    pub location: u32,
+    pub vb_slot: u32,
+    pub byte_offset: u32,
+    pub components: u8,
+    pub component_type: &'static str,
+    pub fetch_format: Option<&'static str>,
+}
+
+/// Explicit WebGPU `@group(group) @binding(binding)` resource declaration emitted in a
+/// translated WGSL module.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WgslBindingInfo {
+    pub group: u32,
+    pub binding: u32,
+    pub kind: &'static str,
+    pub name: String,
+    /// Texture view dimension (`"2d"`, `"2d-array"`, etc.) for texture/storage-texture bindings.
+    pub view_dimension: Option<&'static str>,
+    /// WebGPU texture format enum code for storage textures (e.g. `22` = `rgba8unorm`).
+    pub storage_format: Option<u8>,
+    /// Minimum WebGPU uniform buffer binding size in bytes (`Some(N * 16)` for `"uniform"`
+    /// bindings, `None` for non-buffer bindings such as textures and samplers).
+    pub min_binding_size_bytes: Option<u32>,
+    /// Highest `vec4` index statically read from this uniform CBV (`Some(max_vec4_index)` for
+    /// `"uniform"` bindings, `None` for non-buffer bindings).
+    pub highest_vec4_offset: Option<u32>,
+    /// Descriptor origin in console user-data SGPRs or static samplers when statically known.
+    pub source: Option<WgslBindingSource>,
+}
+
+pub(super) fn write_cbv_ref_json(out: &mut String, cbv: CbvRefSource) {
+    match cbv {
+        CbvRefSource::RootDescriptor { user_sgpr } => {
+            let _ = write!(
+                out,
+                "{{\"user_sgpr\": {user_sgpr}, \"root_descriptor\": true}}"
+            );
+        }
+        CbvRefSource::Table {
+            user_sgpr,
+            table_byte_offset,
+        } => {
+            let _ = write!(
+                out,
+                "{{\"user_sgpr\": {user_sgpr}, \"table_byte_offset\": {table_byte_offset}}}"
+            );
+        }
+        CbvRefSource::RootConstants { user_sgpr } => {
+            let _ = write!(
+                out,
+                "{{\"user_sgpr\": {user_sgpr}, \"root_constants\": true}}"
+            );
+        }
+    }
+}
+
+/// Write a JSON array of [`WgslBindingInfo`] entries with the given leading indentation.
+pub(crate) fn write_wgsl_bindings_json(
+    out: &mut String,
+    bindings: &[WgslBindingInfo],
+    indent: &str,
+) {
+    if bindings.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (i, b) in bindings.iter().enumerate() {
+        let _ = write!(
+            out,
+            "{indent}  {{\"group\": {}, \"binding\": {}, \"kind\": ",
+            b.group, b.binding
+        );
+        write_json_string(out, b.kind);
+        out.push_str(", \"name\": ");
+        write_json_string(out, &b.name);
+        if let Some(dim) = b.view_dimension {
+            out.push_str(", \"view_dimension\": ");
+            write_json_string(out, dim);
+        }
+        if let Some(fmt) = b.storage_format {
+            let _ = write!(out, ", \"storage_format\": {fmt}");
+        }
+        if let Some(min_bytes) = b.min_binding_size_bytes {
+            let _ = write!(out, ", \"min_binding_size_bytes\": {min_bytes}");
+        }
+        if let Some(highest_vec4) = b.highest_vec4_offset {
+            let _ = write!(out, ", \"highest_vec4_offset\": {highest_vec4}");
+        }
+        if let Some(src) = b.source {
+            out.push_str(", \"source\": ");
+            match src {
+                WgslBindingSource::Table {
+                    user_sgpr,
+                    table_byte_offset,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{{\"user_sgpr\": {user_sgpr}, \"table_byte_offset\": {table_byte_offset}}}"
+                    );
+                }
+                WgslBindingSource::RootConstants { user_sgpr } => {
+                    let _ = write!(
+                        out,
+                        "{{\"user_sgpr\": {user_sgpr}, \"root_constants\": true}}"
+                    );
+                }
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr,
+                    table_byte_offset,
+                } => {
+                    if let Some(off) = table_byte_offset {
+                        let _ = write!(
+                            out,
+                            "{{\"user_sgpr\": {user_sgpr}, \"root_descriptor\": true, \"table_byte_offset\": {off}}}"
+                        );
+                    } else {
+                        let _ = write!(
+                            out,
+                            "{{\"user_sgpr\": {user_sgpr}, \"root_descriptor\": true}}"
+                        );
+                    }
+                }
+                WgslBindingSource::StaticSampler { index } => {
+                    let _ = write!(out, "{{\"static_sampler\": {index}}}");
+                }
+                WgslBindingSource::InlineSampler { sdwords } => {
+                    let _ = write!(
+                        out,
+                        "{{\"inline_sampler\": {{\"sdwords\": [{}, {}, {}, {}]}}}}",
+                        sdwords[0], sdwords[1], sdwords[2], sdwords[3]
+                    );
+                }
+                WgslBindingSource::SamplerHeap {
+                    base_user_sgpr,
+                    stride,
+                    index_user_sgpr,
+                    index_shift,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{{\"sampler_heap\": {{\"base_user_sgpr\": {base_user_sgpr}, \"stride\": {stride}, \"index\": {{\"user_sgpr\": {index_user_sgpr}, \"shift\": {index_shift}}}}}}}"
+                    );
+                }
+                WgslBindingSource::ResourceHeap {
+                    base_user_sgpr,
+                    stride,
+                    index_user_sgpr,
+                    index_shift,
+                } => {
+                    let _ = write!(
+                        out,
+                        "{{\"resource_heap\": {{\"base_user_sgpr\": {base_user_sgpr}, \"stride\": {stride}, \"index\": {{\"user_sgpr\": {index_user_sgpr}, \"shift\": {index_shift}}}}}}}"
+                    );
+                }
+                WgslBindingSource::CbvIndexedResourceHeap(h)
+                | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+                    let key_name = if matches!(src, WgslBindingSource::CbvIndexedSamplerHeap(_)) {
+                        "cbv_indexed_sampler_heap"
+                    } else {
+                        "cbv_indexed_resource_heap"
+                    };
+                    let _ = write!(out, "{{\"{key_name}\": {{\"cbv\": ");
+                    write_cbv_ref_json(out, h.cbv);
+                    let _ = write!(
+                        out,
+                        ", \"byte_offset\": {}, \"shift\": {}",
+                        h.byte_offset, h.shift
+                    );
+                    if h.bit_offset != 0 {
+                        let _ = write!(out, ", \"bit_offset\": {}", h.bit_offset);
+                    }
+                    if h.mask != u32::MAX {
+                        let _ = write!(out, ", \"mask\": {}", h.mask);
+                    }
+                    if h.stride != 0 {
+                        let _ = write!(out, ", \"stride\": {}", h.stride);
+                    }
+                    out.push_str("}}");
+                }
+                WgslBindingSource::LaneIndexedResourceHeap(h)
+                | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+                    let key_name = if matches!(src, WgslBindingSource::LaneIndexedSamplerHeap(_)) {
+                        "lane_indexed_sampler_heap"
+                    } else {
+                        "lane_indexed_resource_heap"
+                    };
+                    let _ = write!(
+                        out,
+                        "{{\"{key_name}\": {{\"max_count\": {}, \"shift\": {}",
+                        h.max_count, h.shift
+                    );
+                    if h.stride != 0 {
+                        let _ = write!(out, ", \"stride\": {}", h.stride);
+                    }
+                    if let Some(base) = h.window_base {
+                        out.push_str(", \"window_base\": {\"cbv\": ");
+                        write_cbv_ref_json(out, base.cbv);
+                        let _ = write!(out, ", \"byte_offset\": {}", base.byte_offset);
+                        if base.bit_offset != 0 {
+                            let _ = write!(out, ", \"bit_offset\": {}", base.bit_offset);
+                        }
+                        if base.mask != u32::MAX {
+                            let _ = write!(out, ", \"mask\": {}", base.mask);
+                        }
+                        out.push('}');
+                    }
+                    out.push_str("}}");
+                }
+            }
+        }
+        out.push('}');
+        if i + 1 < bindings.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push(']');
+}
+
+/// Write a JSON array of [`WgslVertexInputInfo`] entries with the given leading indentation.
+pub(crate) fn write_wgsl_vertex_inputs_json(
+    out: &mut String,
+    inputs: &[WgslVertexInputInfo],
+    indent: &str,
+) {
+    if inputs.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (i, v) in inputs.iter().enumerate() {
+        let _ = write!(
+            out,
+            "{indent}  {{\"location\": {}, \"vb_slot\": {}, \"byte_offset\": {}, \"components\": {}, \"component_type\": ",
+            v.location, v.vb_slot, v.byte_offset, v.components
+        );
+        write_json_string(out, v.component_type);
+        if let Some(fmt) = v.fetch_format {
+            out.push_str(", \"fetch_format\": ");
+            write_json_string(out, fmt);
+        }
+        out.push('}');
+        if i + 1 < inputs.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push(']');
+}
+
+/// Write a JSON array of [`WgslStageParamInfo`] entries with the given leading indentation.
+pub(crate) fn write_wgsl_stage_params_json(
+    out: &mut String,
+    params: &[WgslStageParamInfo],
+    indent: &str,
+) {
+    if params.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (i, p) in params.iter().enumerate() {
+        let _ = write!(
+            out,
+            "{indent}  {{\"semantic_reg\": {}, \"location\": {}",
+            p.semantic_reg, p.location
+        );
+        if let Some(mask) = p.mask {
+            let _ = write!(out, ", \"mask\": {mask}");
+        }
+        out.push('}');
+        if i + 1 < params.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str(indent);
+    out.push(']');
+}
+
+/// Summary of WebGPU bindings and stage I/O synthesized for a translated RDNA2 shader.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Rdna2BindingSummary {
+    pub has_cbv: bool,
+    pub cbv_vec4_count: u32,
+    pub has_texture_2d: bool,
+    pub has_sampler: bool,
+    pub has_storage_buffer: bool,
+    pub has_storage_texture: bool,
+    pub has_lds: bool,
+    pub vertex_input_mode: String,
+    pub fragment_input_locations: Vec<u32>,
+    pub output_locations: Vec<u32>,
+    pub exports_position: bool,
+    pub exports_depth: bool,
+}
+
+/// Runtime-owned RT WGSL prelude contract version (`runtime/gpu/rt_bvh.h::kPreludeVersion`).
+pub const RT_PRELUDE_VERSION: u32 = 1;
+
+/// Result of translating an RDNA2 binary shader into validated WebGPU WGSL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rdna2WgslOutput {
+    pub wgsl: String,
+    pub stage: ShaderStage,
+    pub entry_point: String,
+    pub hash_fnv1a64: u64,
+    pub translated_op_count: usize,
+    pub unsupported_op_count: usize,
+    pub naga_validated: bool,
+    pub bindings: Vec<WgslBindingInfo>,
+    pub vertex_inputs: Vec<WgslVertexInputInfo>,
+    /// Optional VS inter-stage output semantic mapping (`OSG1` `semantic_reg` -> `@location(N)`).
+    pub vs_outputs: Vec<WgslStageParamInfo>,
+    /// Optional PS inter-stage input semantic mapping (`ISG1` `semantic_reg` -> `@location(N)`).
+    pub ps_inputs: Vec<WgslStageParamInfo>,
+    pub mesh_output: Option<MeshOutputLayout>,
+    pub rt_arena: bool,
+    pub rt_prelude_version: Option<u32>,
+    pub bvh_ops: u32,
+    pub raw_address: bool,
+    pub atomic64: bool,
+    /// `true` when hardware WebGPU `subgroups` (`enable subgroups;`) operations were emitted.
+    pub uses_subgroups: bool,
+    pub binding_summary: Rdna2BindingSummary,
+    pub binding_pack: BindingPackStats,
+    pub ir_opt: IrOptStats,
+}
+
+impl Rdna2WgslOutput {
+    /// Render a strictly sanitized deterministic JSON summary (zero host paths, zero raw bytes).
+    pub fn to_json(&self) -> String {
+        self.to_json_with_source(None)
+    }
+
+    /// Render a strictly sanitized deterministic JSON summary with an optional sanitized source basename.
+    pub fn to_json_with_source(&self, source_name: Option<&str>) -> String {
+        let mut out = String::new();
+        out.push_str("{\n");
+        out.push_str("  \"isa\": \"rdna2_gfx10_3\",\n");
+        if let Some(src) = source_name {
+            out.push_str("  \"source\": ");
+            write_json_string(&mut out, src);
+            out.push_str(",\n");
+        }
+        out.push_str("  \"hash_fnv1a64\": ");
+        write_json_string(&mut out, &format_shader_hash(self.hash_fnv1a64));
+        out.push_str(",\n");
+        out.push_str("  \"stage\": ");
+        write_json_string(&mut out, self.stage.as_str());
+        out.push_str(",\n");
+        out.push_str("  \"entry_point\": ");
+        write_json_string(&mut out, &self.entry_point);
+        out.push_str(",\n");
+        let _ = writeln!(
+            out,
+            "  \"translated_op_count\": {},",
+            self.translated_op_count
+        );
+        let _ = writeln!(
+            out,
+            "  \"unsupported_op_count\": {},",
+            self.unsupported_op_count
+        );
+        let _ = writeln!(out, "  \"naga_validated\": {},", self.naga_validated);
+        let _ = writeln!(out, "  \"wgsl_byte_len\": {},", self.wgsl.len());
+
+        // Explicit WGSL @group/@binding map
+        out.push_str("  \"bindings\": ");
+        write_wgsl_bindings_json(&mut out, &self.bindings, "  ");
+        out.push_str(",\n");
+
+        if !self.vertex_inputs.is_empty() {
+            out.push_str("  \"vertex_inputs\": ");
+            write_wgsl_vertex_inputs_json(&mut out, &self.vertex_inputs, "  ");
+            out.push_str(",\n");
+        }
+        if !self.vs_outputs.is_empty() {
+            out.push_str("  \"vs_outputs\": ");
+            write_wgsl_stage_params_json(&mut out, &self.vs_outputs, "  ");
+            out.push_str(",\n");
+        }
+        if !self.ps_inputs.is_empty() {
+            out.push_str("  \"ps_inputs\": ");
+            write_wgsl_stage_params_json(&mut out, &self.ps_inputs, "  ");
+            out.push_str(",\n");
+        }
+
+        if let Some(mesh_output) = self.mesh_output {
+            out.push_str("  \"mesh_output\": ");
+            write_mesh_output_json(&mut out, mesh_output);
+            out.push_str(",\n");
+        }
+        if self.rt_arena {
+            out.push_str("  \"rt_arena\": true,\n");
+        }
+        if let Some(ver) = self.rt_prelude_version {
+            let _ = writeln!(out, "  \"rt_prelude_version\": {ver},");
+        }
+        if self.bvh_ops > 0 {
+            let _ = writeln!(out, "  \"bvh_ops\": {},", self.bvh_ops);
+        }
+        if self.raw_address {
+            out.push_str("  \"raw_address\": true,\n");
+        }
+        if self.atomic64 {
+            out.push_str("  \"atomic64\": true,\n");
+        }
+        if self.uses_subgroups {
+            out.push_str("  \"uses_subgroups\": true,\n");
+        }
+        if !self.binding_pack.is_zero() {
+            let bp = self.binding_pack;
+            let _ = writeln!(
+                out,
+                "  \"binding_pack\": {{\"dead_bindings_pruned\": {}, \"duplicate_bindings_folded\": {}, \"cbv_merged_into_storage\": {}, \"uniform_promoted_to_storage\": {}}},",
+                bp.dead_bindings_pruned,
+                bp.duplicate_bindings_folded,
+                bp.cbv_merged_into_storage,
+                bp.uniform_promoted_to_storage
+            );
+        }
+        if !self.ir_opt.is_zero() {
+            let opt = self.ir_opt;
+            let _ = writeln!(
+                out,
+                "  \"ir_opt\": {{\"bitcasts_cancelled\": {}, \"casts_folded\": {}, \"constants_folded\": {}, \"math_ops_folded\": {}, \"identities_simplified\": {}, \"strength_reductions\": {}, \"vector_extracts_folded\": {}, \"dead_branches_folded\": {}, \"locals_forwarded\": {}, \"cse_eliminated\": {}, \"readonly_loads_cse\": {}, \"dead_locals_removed\": {}, \"dead_emits_trimmed\": {}}},",
+                opt.bitcasts_cancelled,
+                opt.casts_folded,
+                opt.constants_folded,
+                opt.math_ops_folded,
+                opt.identities_simplified,
+                opt.strength_reductions,
+                opt.vector_extracts_folded,
+                opt.dead_branches_folded,
+                opt.locals_forwarded,
+                opt.cse_eliminated,
+                opt.readonly_loads_cse,
+                opt.dead_locals_removed,
+                opt.dead_emits_trimmed
+            );
+        }
+
+        // binding_summary
+        let bs = &self.binding_summary;
+        out.push_str("  \"binding_summary\": {\n");
+        let _ = writeln!(out, "    \"has_cbv\": {},", bs.has_cbv);
+        let _ = writeln!(out, "    \"cbv_vec4_count\": {},", bs.cbv_vec4_count);
+        let _ = writeln!(out, "    \"has_texture_2d\": {},", bs.has_texture_2d);
+        let _ = writeln!(out, "    \"has_sampler\": {},", bs.has_sampler);
+        let _ = writeln!(out, "    \"has_storage_buffer\": {},", bs.has_storage_buffer);
+        let _ = writeln!(
+            out,
+            "    \"has_storage_texture\": {},",
+            bs.has_storage_texture
+        );
+        let _ = writeln!(out, "    \"has_lds\": {},", bs.has_lds);
+        out.push_str("    \"vertex_input_mode\": ");
+        write_json_string(&mut out, &bs.vertex_input_mode);
+        out.push_str(",\n");
+
+        out.push_str("    \"fragment_input_locations\": [");
+        for (i, loc) in bs.fragment_input_locations.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{loc}");
+        }
+        out.push_str("],\n");
+
+        out.push_str("    \"output_locations\": [");
+        for (i, loc) in bs.output_locations.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{loc}");
+        }
+        out.push_str("],\n");
+
+        let _ = writeln!(out, "    \"exports_position\": {},", bs.exports_position);
+        let _ = writeln!(out, "    \"exports_depth\": {}", bs.exports_depth);
+        out.push_str("  }\n");
+        out.push_str("}\n");
+        out
+    }
+}
+
+/// Errors produced during RDNA2 -> WGSL translation or Naga verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Rdna2TranslateError {
+    NagaValidation(String),
+    WgslEmit(String),
+    WgslParse(String),
+}
+
+impl fmt::Display for Rdna2TranslateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NagaValidation(msg) => write!(f, "Naga WGSL validation failed: {msg}"),
+            Self::WgslEmit(msg) => write!(f, "Naga WGSL emission failed: {msg}"),
+            Self::WgslParse(msg) => write!(f, "Naga WGSL parse check failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for Rdna2TranslateError {}
+
