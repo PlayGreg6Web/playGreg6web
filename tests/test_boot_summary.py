@@ -419,6 +419,15 @@ class StopRowTests(unittest.TestCase):
             self.assertIsNone(bs.feed_stop(run, None))
             self.assertFalse((Path(t) / "stops_seen.json").exists())
 
+    def test_feed_skips_harness_requested_stop(self):
+        with tempfile.TemporaryDirectory() as t:
+            run = Path(t) / "run1"
+            run.mkdir()
+            info = {"key": "stop_requested@0x1443a46c0", "name": "x", "hard_stop": "", "kind": "stop_requested",
+                    "elapsed_ms": 1.0, "present_index": 1}
+            self.assertIsNone(bs.feed_stop(run, info))
+            self.assertFalse((Path(t) / "stops_seen.json").exists())
+
 
 class TimingFieldsTests(unittest.TestCase):
     @staticmethod

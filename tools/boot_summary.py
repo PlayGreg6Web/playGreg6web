@@ -320,6 +320,8 @@ def feed_stop(run_dir: Path, info: dict[str, Any] | None, hard_stops: str | None
     parent), append it and return the one command that refreshes the stop survey; None otherwise."""
     if info is None or info["hard_stop"] not in ("", "unlisted"):
         return None  # no stop, or a listed hard stop (never ranked by the survey)
+    if info.get("kind") == "stop_requested":
+        return None  # harness-requested stop (--max-ms deadline / window close): a run bound, not a game stop
     f = run_dir.parent / STOPS_SEEN
     try:
         seen = json.loads(f.read_text(encoding="utf-8")) if f.is_file() else []
