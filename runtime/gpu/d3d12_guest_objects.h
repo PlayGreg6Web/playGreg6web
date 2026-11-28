@@ -1485,6 +1485,7 @@ private:
         uintptr_t taken_host = 0;  // host address the cursor was taken at (0: not mapped in one piece)
         bool ever_uploaded = false;
         uint64_t last_hash = 0;
+        bool tracked_written = false;  // the write tracking proved pages of the range written since its last upload
         // Filled without the lock.
         uintptr_t host = 0;
         bool read_ok = false;
@@ -2001,6 +2002,9 @@ enum class Work : size_t {
     FlushUniformsSkipped,
     FlushStorageCompared,  // relocated storage ranges looked at / skipped by an indexed flush
     FlushStorageSkipped,
+    // Storage ranges the tracking proved written since their last upload, by what their hash found.
+    FlushStorageTrackedIdentical,
+    FlushStorageTrackedChanged,
     // relocate_storage_buffer misses that placed a range, and the present groups / capacity buckets / LRU
     // nodes their indexed reuse lookups looked at (gpu/storage_reuse_lru.h).
     StorageRelocationMisses,

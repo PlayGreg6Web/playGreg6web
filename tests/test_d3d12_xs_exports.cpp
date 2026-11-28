@@ -9940,11 +9940,18 @@ void test_native_flush_page_index() {
                 CHECK(dg::work_total(dg::Work::FlushStorageSkipped) == s_skipped0);
             }
         }
+        const uint64_t t_changed0 = dg::work_total(dg::Work::FlushStorageTrackedChanged);
+        const uint64_t t_identical0 = dg::work_total(dg::Work::FlushStorageTrackedIdentical);
         CHECK(com::write_guest(sto + 8, two));
         CHECK(only(flush(), id_s, static_cast<uint32_t>(off_s)));
         CHECK(flush().empty());
         CHECK(com::write_guest(sto + 8, two));  // same bytes: compared, nothing uploaded
         CHECK(flush().empty());
+        if (mode == dg::FlushMode::Index && tracking) {
+            // The tracking proved both writes; the hash found the first changed and the second identical.
+            CHECK(dg::work_total(dg::Work::FlushStorageTrackedChanged) - t_changed0 == 1);
+            CHECK(dg::work_total(dg::Work::FlushStorageTrackedIdentical) - t_identical0 == 1);
+        }
         if (auto* host_s = static_cast<uint8_t*>(com::guest_to_host(sto, 256))) {
             host_s[200] = 0x77;  // a host write straight into the memory
             CHECK(only(flush(), id_s, static_cast<uint32_t>(off_s)));

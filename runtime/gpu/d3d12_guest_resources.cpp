@@ -2459,10 +2459,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
     // written since this range's previous take. The take re-arms the tracking before the caller hashes,
     // so a write racing with the hash is seen next time. The first take (or one the platform cannot
     // answer) reports "possibly written" and only primes the cursor.
+    // native_proved_written: the last take proved pages of the range were written since the previous one.
+    bool native_proved_written = false;
     auto native_unwritten = [&](os::WriteCursor& cursor, bool& primed, const void* host, uint64_t size) {
         flush_native_written_.clear();
         const bool ok = os::take_written_pages(host, size, &cursor, &flush_native_written_);
         const bool skip = ok && primed && flush_native_written_.empty();
+        native_proved_written = ok && primed && !flush_native_written_.empty();
         primed = ok;
         return skip;
     };
@@ -3051,6 +3054,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             bool mapped = false;
             bool unchanged = false;
             bool defer = false;
+            native_proved_written = false;
             {
                 const com::GuestRangeView view(cpu, static_cast<size_t>(r.size));  // holds the arena lock
                 if (view.data() != nullptr) {
@@ -3088,6 +3092,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 job.taken_host = seen_host;
                 job.ever_uploaded = r.ever_uploaded;
                 job.last_hash = r.last_hash;
+                // Pages of the range were written since its last upload (proved by the tracking): counted
+                // as hashed-identical / changed, to tell whether skipping the hash there would pay.
+                job.tracked_written = native_proved_written && marks_vouch && r.ever_uploaded;
                 job.buffer_id = r.buffer_id;
                 job.offset = r.offset;
                 job.packets_begin = job.packets_end = 0;
@@ -3253,6 +3260,9 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                     RelocatedStorage& r = it->second;
                     if (job.host != job.taken_host) {
                         r.write_primed = false;  // remapped since the cursor was taken: take it again
+                    }
+                    if (job.tracked_written && job.read_ok) {
+                        count_work(job.changed ? Work::FlushStorageTrackedChanged : Work::FlushStorageTrackedIdentical);
                     }
                     if (job.changed) {
                         r.last_hash = job.hash;
