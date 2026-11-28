@@ -142,6 +142,18 @@ Hits are seen at dispatch (indirect calls, vtable calls). Direct calls between l
 functions listed in the build's `--probe-functions` file (the entry counter), which needs a rebuild of the
 lifted program; a function reached both ways is logged once per execution.
 
+## Who writes a guest address (native, Windows)
+
+`--probe` sees calls, not stores. `playgta6_boot --hw-watch [name=]ADDR[,OFF...][:LEN]` (up to 4, off by
+default) arms a CPU write watchpoint (debug registers, LEN 1/2/4/8, hex address and offsets) on every thread
+and logs each store into the slot to `<report>.hwwatch.jsonl` (`--hw-watch-out FILE`): thread, the storing
+host instruction (`off` in `playgta6_boot.exe`; the trap reports the instruction *after* the store, and
+`minidump_stack.py`'s dbghelp wrapper names the lifted function) and the 16 bytes around the slot afterwards.
+`ADDR,OFF,...` follows a pointer chain (`*(*ADDR + OFF) + ...`), re-resolved every millisecond and re-armed
+when it moves; a fixed heap address works too (heap layout repeats between runs of one build). A thread whose
+arming is slow (inside a long kernel call) is logged `arm_slow` and armed when it gets there (`arm_late`);
+`alive` lines every 10 s count armed threads and traps. Guest memory is identity mapped, so no rebasing.
+
 ## What to send to developers
 
 - The run directory **name** (for example `play-local-20261127-101500`) and the build commit (`prebuilt.json`
