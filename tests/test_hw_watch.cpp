@@ -1,3 +1,4 @@
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -209,6 +210,60 @@ void test_chain_three_levels() {
     }
     std::remove(path.c_str());
 }
+
+// A thread whose arm job is slow to land (here: the helper stalls before suspending it) is logged
+// `arm_slow`, does not hold up the other threads, gets no second job while the first is in flight,
+// and is watched once the job lands (`arm_late`). It is never left suspended.
+void test_slow_arm() {
+    alignas(16) static volatile uint8_t buf[64] = {};
+    static std::atomic<uint32_t> slow_tid{0};
+    static std::atomic<int> slow_jobs{0};
+    static std::atomic<int> phase{0};
+    const std::string path = "test_hw_watch_slow.jsonl";
+    HwWatchSpec w;
+    std::string err;
+    char spec[64];
+    std::snprintf(spec, sizeof(spec), "s=%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buf + 8)));
+    CHECK(parse_hw_watch_spec(spec, &w, &err));
+    std::thread slow([] {
+        slow_tid = GetCurrentThreadId();
+        while (phase.load() < 1) std::this_thread::yield();
+        *reinterpret_cast<volatile uint64_t*>(buf + 8) = 0x51;  // armed late: traps
+        phase = 2;
+    });
+    while (slow_tid.load() == 0) std::this_thread::yield();
+    HwWatchTestHooks hooks;
+    hooks.arm_wait_ms = 20;
+    hooks.before_suspend = [](uint32_t tid) {
+        if (tid == slow_tid.load()) {
+            ++slow_jobs;
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+        }
+    };
+    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // slow job still in flight
+    std::thread fast([] { std::this_thread::sleep_for(std::chrono::milliseconds(60));
+                          *reinterpret_cast<volatile uint64_t*>(buf + 8) = 0x52; });
+    fast.join();
+    std::this_thread::sleep_for(std::chrono::milliseconds(500));  // the slow job landed
+    phase = 1;
+    while (phase.load() < 2) std::this_thread::yield();  // would hang if left suspended
+    slow.join();
+    stop_hw_watch();
+    std::ifstream in(path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string log = ss.str();
+    CHECK(log.find("\"src\":\"arm_slow\"") != std::string::npos);
+    CHECK(log.find("\"src\":\"arm_late\"") != std::string::npos);
+    CHECK(log.find("\"line16\":\"00000000000000005200000000000000\"") != std::string::npos);  // fast thread
+    CHECK(log.find("\"line16\":\"00000000000000005100000000000000\"") != std::string::npos);  // slow, late
+    CHECK(slow_jobs.load() == 1);  // one job only, never a second one while it was in flight (gone by the disarm)
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%s\n", log.c_str());
+    }
+    std::remove(path.c_str());
+}
 #endif
 
 }  // namespace
@@ -221,6 +276,7 @@ int main() {
     test_traps();
     test_chain_moves();
     test_chain_three_levels();
+    test_slow_arm();
 #endif
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

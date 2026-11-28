@@ -103,7 +103,7 @@ end of a stack, crashes the host and hides the bug under investigation. `playgta
 guest function through a reader that cannot fault.
 
 ```
-playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:max=N]   (repeatable)
+playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR][:max=N]   (repeatable)
                   --probe-file FILE    one spec per line, `#` comments
                   --probe-out FILE     default <report>.probe.jsonl
 ```
@@ -116,6 +116,9 @@ playgta6_boot ... --probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG
 - `when=REG+OFF,MIN`: log a hit only when the f32 at register plus signed hex offset has |value| >= MIN (decimal)
   or is NaN/inf; up to 4 per probe, any one matching is enough. Filtered hits still count as calls but use no
   lines, so a hot function can be watched for its rare bad value, e.g. `when=rcx+c,0.07` (a frame time over 70 ms).
+- `caller=ADDR`: log a hit only when its return address is ADDR (hex, rebased like `ADDR`); up to 4, any one
+  matching is enough. With `ret` the exit line follows only for those calls, so a shared helper's return value
+  can be read for one call site, e.g. `0x140be2d00:ret:caller=0x14178da8f`.
 - `max=N`: log lines for this probe (default 200); a global budget of 20000 lines also applies. Counters keep
   counting past the limits.
 - `ret`: log the return value. The entry line carries `"ret":"pending"`; when the function returns, a second line

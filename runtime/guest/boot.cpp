@@ -1518,6 +1518,14 @@ void setup_guest_probes(BootState& b, const BootConfig& config) {
         } else if (s.addr >= kLinkBase && !b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0) {
             s.addr = b.modules[0].image.base + (s.addr - kLinkBase);
         }
+        // A `caller=` link VA of the main executable is rebased the same way.
+        if (!b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0) {
+            for (uint64_t& c : s.callers) {
+                if (c >= kLinkBase) {
+                    c = b.modules[0].image.base + (c - kLinkBase);
+                }
+            }
+        }
         specs.push_back(std::move(s));
     }
     b.guest_probes.configure(std::move(specs), config.probe_out);
@@ -1558,7 +1566,8 @@ void guest_probe_hit(BootState& b, GuestState* state, long idx, uint64_t va, boo
         return arena->read(a, dst, n);
     };
     const ProbeSpec& spec = b.guest_probes.spec(static_cast<size_t>(idx));
-    const bool filtered = !spec.when.empty() && !probe_when_matches(spec, state->gpr, read);
+    const bool filtered = (!spec.callers.empty() && !probe_caller_matches(spec, state->gpr, read)) ||
+                          (!spec.when.empty() && !probe_when_matches(spec, state->gpr, read));
     if (filtered) {
         b.guest_probes.count_filtered(static_cast<size_t>(idx), entry);
     }

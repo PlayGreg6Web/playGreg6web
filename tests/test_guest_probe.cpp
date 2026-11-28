@@ -90,6 +90,32 @@ void test_when() {
     CHECK(parse_probe_spec("0x1000:when=rdx+40,0", &s, &e) && !probe_when_matches(s, regs, read));   // unreadable
 }
 
+void test_caller() {
+    // [0x10000] holds the return address 0x140001234.
+    const uint64_t ret = 0x140001234ull;
+    const ProbeReadFn read = [&](uint64_t va, void* dst, size_t len) {
+        if (va < 0x10000 || va + len > 0x10000 + sizeof(ret)) return false;
+        std::memcpy(dst, reinterpret_cast<const uint8_t*>(&ret) + (va - 0x10000), len);
+        return true;
+    };
+    ProbeSpec s;
+    std::string e;
+    uint64_t regs[16] = {};
+    regs[4] = 0x10000;  // rsp
+    CHECK(parse_probe_spec("0x1000", &s, &e) && s.callers.empty() && probe_caller_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:caller=0x140001234", &s, &e) && s.callers.size() == 1 &&
+          probe_caller_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:caller=140009999:caller=140001234", &s, &e) && s.callers.size() == 2 &&
+          probe_caller_matches(s, regs, read));
+    CHECK(parse_probe_spec("0x1000:caller=0x140009999", &s, &e) && !probe_caller_matches(s, regs, read));
+    regs[4] = 0x20000;  // unreadable return address never matches
+    CHECK(parse_probe_spec("0x1000:caller=0x140001234", &s, &e) && !probe_caller_matches(s, regs, read));
+    CHECK(!parse_probe_spec("0x1000:caller=", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:caller=0", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:caller=zz", &s, &e));
+    CHECK(!parse_probe_spec("0x1000:caller=1:caller=2:caller=3:caller=4:caller=5", &s, &e));
+}
+
 void test_safe_read() {
     FakeMem m;
     uint8_t buf[64];
@@ -257,6 +283,7 @@ void test_frames_and_exit_lines() {
 int main() {
     test_parse();
     test_when();
+    test_caller();
     test_safe_read();
     test_format_line();
     test_probe_set();

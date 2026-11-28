@@ -40,13 +40,24 @@ uint64_t resolve_hw_watch(const HwWatchSpec& spec, const std::function<bool(uint
 // DR7 value enabling `slot` (0..3) as a write-only watch of `len` bytes, combined with `dr7`.
 uint64_t hw_watch_dr7(uint64_t dr7, unsigned slot, uint8_t len);
 
-// Starts the watch (installs the trap handler and the re-arm thread); `out_path` gets one JSON
-// line per trap or re-arm, timed by `elapsed_ms` (the boot report's clock). No-op (false) without specs or off Windows.
+// Test seams: how long the re-arm thread waits for one thread's arm job before it logs `arm_slow`
+// and moves on (0 = 50 ms), and a callback run on the helper right before it suspends a target.
+struct HwWatchTestHooks {
+    uint32_t arm_wait_ms = 0;
+    std::function<void(uint32_t tid)> before_suspend;
+};
+
+// Starts the watch (installs the trap handler, the re-arm thread and its arm helpers); `out_path`
+// gets one JSON line per trap or re-arm, timed by `elapsed_ms` (the boot report's clock). Threads
+// are armed by suspending them briefly on a pool of helper threads; a target whose suspension does
+// not land quickly (`arm_slow`) keeps its job in flight and is armed when it does (`arm_late`), and
+// is never handed a second job meanwhile. No-op (false) without specs or off Windows.
 bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     const std::string& out_path,
                     std::function<bool(uint64_t va, void* dst, size_t len)> read,
                     std::function<uint64_t()> elapsed_ms,
-                    uint64_t line_budget = 200000);
+                    uint64_t line_budget = 200000,
+                    HwWatchTestHooks test_hooks = {});
 // Disarms every thread, flushes and closes the log. Safe to call when not started.
 void stop_hw_watch();
 

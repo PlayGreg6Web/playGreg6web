@@ -259,6 +259,15 @@ bool parse_probe_spec(std::string_view text, ProbeSpec* out, std::string* error)
                 return set_error(error, "at most 4 when= conditions per probe");
             }
             s.when.push_back(w);
+        } else if (f.rfind("caller=", 0) == 0) {
+            uint64_t c = 0;
+            if (!parse_hex(f.substr(7), &c) || c == 0) {
+                return set_error(error, "caller=ADDR needs a non-zero hex address");
+            }
+            if (s.callers.size() >= kProbeMaxMem) {
+                return set_error(error, "at most 4 caller= filters per probe");
+            }
+            s.callers.push_back(c);
         } else if (f.rfind("name=", 0) == 0 || (!named && std::all_of(f.begin(), f.end(), name_char))) {
             const std::string_view n = f.rfind("name=", 0) == 0 ? f.substr(5) : f;
             if (n.empty() || n.size() > 48 || !std::all_of(n.begin(), n.end(), name_char)) {
@@ -291,6 +300,17 @@ bool probe_when_matches(const ProbeSpec& spec, const uint64_t regs[16], const Pr
         }
     }
     return false;
+}
+
+bool probe_caller_matches(const ProbeSpec& spec, const uint64_t regs[16], const ProbeReadFn& read) {
+    if (spec.callers.empty()) {
+        return true;
+    }
+    uint64_t ret = 0;
+    if (safe_read(read, regs[4], &ret, sizeof(ret)).status != ReadStatus::Ok) {
+        return false;
+    }
+    return std::find(spec.callers.begin(), spec.callers.end(), ret) != spec.callers.end();
 }
 
 std::string format_probe_line(const ProbeSpec& spec, uint64_t addr, const ProbeHit& hit, const ProbeReadFn& read) {

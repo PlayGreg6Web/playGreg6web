@@ -151,6 +151,15 @@ struct Hit {
 };
 
 constexpr size_t kRing = 1u << 16;
+constexpr size_t kHelpers = 8;
+
+struct ArmJob;
+struct Helper {
+    std::thread thread;
+    HANDLE wake = nullptr;  // auto-reset: a job was handed over (or the watch stops)
+    std::atomic<ArmJob*> job{nullptr};
+    std::atomic<bool> busy{false};
+};
 
 struct State {
     std::vector<HwWatchSpec> specs;
@@ -171,9 +180,15 @@ struct State {
     Hit* ring = nullptr;
     PVOID handler = nullptr;
     std::unordered_map<DWORD, uint64_t> armed;  // thread id -> generation armed
-    std::unordered_set<DWORD> helpers;          // the watch's own arm helpers (never armed)
-    std::unordered_set<DWORD> stuck;            // targets whose suspension did not complete
+    std::unordered_set<DWORD> own;              // the worker and the helpers (never armed)
+    std::unordered_set<DWORD> failed;           // OpenThread / context calls failed (thread gone)
+    std::unordered_map<DWORD, std::unique_ptr<ArmJob>> pending;  // jobs still in flight
+    std::vector<std::unique_ptr<Helper>> helpers;
+    std::atomic<bool> stop_helpers{false};
+    uint32_t arm_wait_ms = 50;
+    std::function<void(uint32_t)> before_suspend;
     uint64_t arms = 0;
+    uint64_t no_helper = 0;
     std::map<uint64_t, std::pair<uint64_t, std::string>> modules;  // base -> (end, name)
 };
 
@@ -212,9 +227,8 @@ LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
     while (((bits >> first) & 1) == 0) {
         ++first;
     }
-    for (size_t i = 0; i < kHwWatchSlots; ++i) {
-        h.addr[i] = s->addr[i].load(std::memory_order_relaxed);
-    }
+    // The addresses this thread is really armed with (the published ones may have moved on).
+    h.addr = {c->Dr0, c->Dr1, c->Dr2, c->Dr3};
     // The slot was just written by this thread, so its 16-byte line is mapped.
     std::memcpy(h.bytes, reinterpret_cast<const void*>(h.addr[first] & ~uint64_t{15}), 16);
     h.seq.store(idx + 1, std::memory_order_release);
@@ -309,20 +323,26 @@ void drain(State& s) {
     }
 }
 
-// Suspends `tid`, sets its DR0..DR3/DR7 and resumes it. Runs on a short-lived helper thread: a
-// target whose suspension never completes (a kernel wait with APCs disabled) blocks only the
-// helper, not the watch.
+// Suspends `tid`, sets its DR0..DR3/DR7 and resumes it. Runs on one of the watch's helper threads:
+// a target whose suspension does not complete (GetThreadContext waits for it, e.g. a thread inside a
+// long kernel call) blocks only that helper, never the watch, and the target is resumed as soon as
+// the suspension lands. The job stays pending until then and is not handed out again.
 struct ArmJob {
     DWORD tid = 0;
+    uint64_t gen = 0;
     std::array<uint64_t, kHwWatchSlots> addr{};
     uint64_t dr7 = 0;
-    std::atomic<int> done{0};  // 1 = armed, 2 = failed
+    bool slow = false;         // worker side: logged as arm_slow
+    std::atomic<int> done{0};  // 1 = armed, 2 = failed (the helper never touches the job afterwards)
 };
 
-void arm_one(std::shared_ptr<ArmJob> job) {
-    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, job->tid);
+void arm_one(State& s, ArmJob& job) {
+    if (s.before_suspend) {
+        s.before_suspend(job.tid);
+    }
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, job.tid);
     if (t == nullptr) {
-        job->done.store(2);
+        job.done.store(2, std::memory_order_release);
         return;
     }
     bool ok = false;
@@ -331,28 +351,77 @@ void arm_one(std::shared_ptr<ArmJob> job) {
         alignas(16) CONTEXT c{};
         c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
         if (GetThreadContext(t, &c)) {
-            c.Dr0 = job->addr[0];
-            c.Dr1 = job->addr[1];
-            c.Dr2 = job->addr[2];
-            c.Dr3 = job->addr[3];
-            c.Dr7 = job->dr7;
+            c.Dr0 = job.addr[0];
+            c.Dr1 = job.addr[1];
+            c.Dr2 = job.addr[2];
+            c.Dr3 = job.addr[3];
+            c.Dr7 = job.dr7;
             ok = SetThreadContext(t, &c) != 0;
         }
         ResumeThread(t);
     }
     CloseHandle(t);
-    job->done.store(ok ? 1 : 2);
+    job.done.store(ok ? 1 : 2, std::memory_order_release);
 }
 
-// Arms every thread of the process (except this one and the watch's own helpers) not yet armed
-// with `gen`. A target that does not finish within 50 ms is skipped from then on and logged.
+void helper_loop(State& s, Helper& h) {
+    while (true) {
+        WaitForSingleObject(h.wake, INFINITE);
+        ArmJob* job = h.job.exchange(nullptr, std::memory_order_acq_rel);
+        if (job != nullptr) {
+            arm_one(s, *job);
+            h.busy.store(false, std::memory_order_release);
+        }
+        if (s.stop_helpers.load(std::memory_order_acquire)) {
+            return;
+        }
+    }
+}
+
+// Collects the pending jobs that landed (armed, or failed for a thread that is gone).
+void reap(State& s) {
+    char line[160];
+    for (auto it = s.pending.begin(); it != s.pending.end();) {
+        const int done = it->second->done.load(std::memory_order_acquire);
+        if (done == 0) {
+            ++it;
+            continue;
+        }
+        if (done == 1) {
+            s.armed[it->first] = it->second->gen;
+            ++s.arms;
+        } else {
+            s.failed.insert(it->first);
+        }
+        if (it->second->slow) {
+            std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm_late\",\"tid\":%lu,\"ok\":%s}",
+                          s.elapsed_ms ? s.elapsed_ms() : 0, static_cast<unsigned long>(it->first),
+                          done == 1 ? "true" : "false");
+            emit(s, line);
+        }
+        it = s.pending.erase(it);
+    }
+}
+
+Helper* idle_helper(State& s) {
+    for (auto& h : s.helpers) {
+        if (!h->busy.load(std::memory_order_acquire)) {
+            return h.get();
+        }
+    }
+    return nullptr;
+}
+
+// Arms every thread of the process (except the watch's own threads) not yet armed with `gen`. A
+// thread whose job is still in flight is skipped until that job lands (and is re-armed then if the
+// generation moved on). The worker waits `arm_wait_ms` per job, then logs it slow and moves on.
 void arm_threads(State& s, uint64_t gen, bool force) {
+    reap(s);
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) {
         return;
     }
     const DWORD pid = GetCurrentProcessId();
-    const DWORD self = GetCurrentThreadId();
     std::array<uint64_t, kHwWatchSlots> addr{};
     uint64_t dr7 = 0;
     for (unsigned i = 0; i < kHwWatchSlots; ++i) {
@@ -365,7 +434,7 @@ void arm_threads(State& s, uint64_t gen, bool force) {
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) {
+        if (te.th32OwnerProcessID == pid && s.own.count(te.th32ThreadID) == 0) {
             tids.push_back(te.th32ThreadID);
         }
     }
@@ -373,36 +442,49 @@ void arm_threads(State& s, uint64_t gen, bool force) {
     char line[160];
     for (DWORD tid : tids) {
         auto it = s.armed.find(tid);
-        if (s.helpers.count(tid) != 0 || s.stuck.count(tid) != 0 ||
+        if (s.pending.count(tid) != 0 || s.failed.count(tid) != 0 ||
             (!force && it != s.armed.end() && it->second == gen)) {
             continue;
         }
-        auto job = std::make_shared<ArmJob>();
+        Helper* h = idle_helper(s);
+        const auto t0 = std::chrono::steady_clock::now();
+        while (h == nullptr && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(s.arm_wait_ms)) {
+            std::this_thread::yield();
+            reap(s);
+            h = idle_helper(s);
+        }
+        if (h == nullptr) {
+            ++s.no_helper;  // every helper waits on a slow target: the next round retries
+            break;
+        }
+        auto job = std::make_unique<ArmJob>();
         job->tid = tid;
+        job->gen = gen;
         job->addr = addr;
         job->dr7 = dr7;
-        std::thread helper(arm_one, job);
-        s.helpers.insert(GetThreadId(helper.native_handle()));
-        const auto t0 = std::chrono::steady_clock::now();
-        while (job->done.load() == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50)) {
+        ArmJob* raw = job.get();
+        s.pending.emplace(tid, std::move(job));
+        h->busy.store(true, std::memory_order_release);
+        h->job.store(raw, std::memory_order_release);
+        SetEvent(h->wake);
+        const auto t1 = std::chrono::steady_clock::now();
+        while (raw->done.load(std::memory_order_acquire) == 0 &&
+               std::chrono::steady_clock::now() - t1 < std::chrono::milliseconds(s.arm_wait_ms)) {
             std::this_thread::yield();
         }
-        const int done = job->done.load();
-        if (done == 0) {
-            helper.detach();  // finishes (and resumes the target) whenever the target gets there
-            s.stuck.insert(tid);
-            std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm_stuck\",\"tid\":%lu}",
+        if (raw->done.load(std::memory_order_acquire) == 0) {
+            raw->slow = true;
+            std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm_slow\",\"tid\":%lu}",
                           s.elapsed_ms ? s.elapsed_ms() : 0, static_cast<unsigned long>(tid));
             emit(s, line);
             continue;
         }
-        helper.join();
-        s.armed[tid] = gen;
-        ++s.arms;
+        reap(s);
     }
 }
 
 void worker(State& s) {
+    s.own.insert(GetCurrentThreadId());  // before the first arm round (never suspend ourselves)
     auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     uint64_t armed_gen = UINT64_MAX;
     auto last_beat = std::chrono::steady_clock::now();
@@ -438,8 +520,9 @@ void worker(State& s) {
             last_beat = now;
             std::snprintf(line, sizeof(line),
                           "{\"t_ms\":%" PRIu64 ",\"src\":\"alive\",\"gen\":%" PRIu64 ",\"traps\":%" PRIu64
-                          ",\"arms\":%" PRIu64 ",\"threads_armed\":%zu,\"stuck\":%zu}",
-                          s.elapsed_ms ? s.elapsed_ms() : 0, gen, s.traps.load(), s.arms, s.armed.size(), s.stuck.size());
+                          ",\"arms\":%" PRIu64 ",\"threads_armed\":%zu,\"pending\":%zu,\"no_helper\":%" PRIu64 "}",
+                          s.elapsed_ms ? s.elapsed_ms() : 0, gen, s.traps.load(), s.arms, s.armed.size(),
+                          s.pending.size(), s.no_helper);
             emit(s, line);
         }
         drain(s);
@@ -448,11 +531,29 @@ void worker(State& s) {
     for (size_t i = 0; i < kHwWatchSlots; ++i) {
         s.addr[i].store(0, std::memory_order_relaxed);
     }
-    arm_threads(s, s.gen.fetch_add(1) + 1, true);  // disarm
+    // Disarm: every thread gets a fresh job, including those armed late; give slow ones a moment.
+    const uint64_t final_gen = s.gen.fetch_add(1) + 1;
+    s.armed.clear();
+    arm_threads(s, final_gen, true);
+    for (int i = 0; i < 20 && !s.pending.empty(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        reap(s);
+        arm_threads(s, final_gen, false);
+    }
+    s.stop_helpers.store(true, std::memory_order_release);
+    for (auto& h : s.helpers) {
+        SetEvent(h->wake);
+        if (h->busy.load(std::memory_order_acquire)) {
+            h->thread.detach();  // still waiting on a target; it resumes it and exits by itself
+        } else {
+            h->thread.join();
+        }
+    }
     drain(s);
     std::snprintf(line, sizeof(line),
-                  "{\"src\":\"summary\",\"traps\":%" PRIu64 ",\"dropped\":%" PRIu64 ",\"lines\":%" PRIu64 "}",
-                  s.traps.load(), s.dropped.load(), s.lines);
+                  "{\"src\":\"summary\",\"traps\":%" PRIu64 ",\"dropped\":%" PRIu64 ",\"lines\":%" PRIu64
+                  ",\"threads_armed\":%zu,\"pending\":%zu}",
+                  s.traps.load(), s.dropped.load(), s.lines, s.armed.size(), s.pending.size());
     ++s.budget;  // the summary always fits
     emit(s, line);
     std::fflush(s.out);
@@ -466,7 +567,8 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     const std::string& out_path,
                     std::function<bool(uint64_t, void*, size_t)> read,
                     std::function<uint64_t()> elapsed_ms,
-                    uint64_t line_budget) {
+                    uint64_t line_budget,
+                    HwWatchTestHooks test_hooks) {
     std::lock_guard<std::mutex> lock(g_mutex);
     if (specs.empty() || g_state != nullptr) {
         return false;
@@ -490,6 +592,16 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
         return false;
     }
     s->ring = new Hit[kRing];
+    s->arm_wait_ms = test_hooks.arm_wait_ms != 0 ? test_hooks.arm_wait_ms : 50;
+    s->before_suspend = std::move(test_hooks.before_suspend);
+    for (size_t i = 0; i < kHelpers; ++i) {
+        auto h = std::make_unique<Helper>();
+        h->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        Helper* raw = h.get();
+        h->thread = std::thread([s, raw] { helper_loop(*s, *raw); });
+        s->own.insert(GetThreadId(h->thread.native_handle()));
+        s->helpers.push_back(std::move(h));
+    }
     g_state = s;
     s->handler = AddVectoredExceptionHandler(1, &trap_handler);
     s->worker = std::thread([s] { worker(*s); });
@@ -516,7 +628,7 @@ void stop_hw_watch() {
 #else
 
 bool start_hw_watch(std::vector<HwWatchSpec>, const std::string&, std::function<bool(uint64_t, void*, size_t)>,
-                    std::function<uint64_t()>, uint64_t) {
+                    std::function<uint64_t()>, uint64_t, HwWatchTestHooks) {
     return false;
 }
 void stop_hw_watch() {}

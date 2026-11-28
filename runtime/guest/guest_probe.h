@@ -73,12 +73,16 @@ struct ProbeSpec {
     bool ret = false;
     std::vector<ProbeMem> mem;
     std::vector<ProbeWhen> when;  // empty: log every hit; else only hits where any condition holds
+    std::vector<uint64_t> callers;  // `caller=ADDR`: only hits whose return address is one of these
     uint64_t max_lines = 200;
 };
 
 // True when `spec` has no `when=` condition or any of them holds for these registers. An
 // unreadable condition address never matches.
 bool probe_when_matches(const ProbeSpec& spec, const uint64_t regs[16], const ProbeReadFn& read);
+// True when `spec` has no `caller=` filter or the return address at [rsp] is one of them (an
+// unreadable return address never matches). Callers are runtime addresses (already rebased).
+bool probe_caller_matches(const ProbeSpec& spec, const uint64_t regs[16], const ProbeReadFn& read);
 
 constexpr uint32_t kProbeMaxArgs = 8;
 constexpr uint32_t kProbeMaxMem = 4;
