@@ -1,0 +1,526 @@
+#include "guest/hw_watch.h"
+
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <memory>
+#include <unordered_map>
+#include <unordered_set>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <tlhelp32.h>
+#endif
+
+namespace playgta6::guest {
+
+namespace {
+
+bool parse_hex(std::string_view text, uint64_t* out) {
+    if (text.size() > 2 && text[0] == '0' && (text[1] == 'x' || text[1] == 'X')) {
+        text.remove_prefix(2);
+    }
+    if (text.empty() || text.size() > 16) {
+        return false;
+    }
+    uint64_t v = 0;
+    for (char c : text) {
+        unsigned d = 0;
+        if (c >= '0' && c <= '9') {
+            d = static_cast<unsigned>(c - '0');
+        } else if (c >= 'a' && c <= 'f') {
+            d = static_cast<unsigned>(c - 'a' + 10);
+        } else if (c >= 'A' && c <= 'F') {
+            d = static_cast<unsigned>(c - 'A' + 10);
+        } else {
+            return false;
+        }
+        v = (v << 4) | d;
+    }
+    *out = v;
+    return true;
+}
+
+}  // namespace
+
+bool parse_hw_watch_spec(std::string_view text, HwWatchSpec* out, std::string* error) {
+    auto fail = [error](const char* why) {
+        if (error != nullptr) {
+            *error = why;
+        }
+        return false;
+    };
+    HwWatchSpec s;
+    const size_t eq = text.find('=');
+    if (eq != std::string_view::npos) {
+        s.name = std::string(text.substr(0, eq));
+        if (s.name.empty()) {
+            return fail("empty name");
+        }
+        text.remove_prefix(eq + 1);
+    }
+    const size_t colon = text.find(':');
+    if (colon != std::string_view::npos) {
+        const std::string_view len = text.substr(colon + 1);
+        if (len == "1" || len == "2" || len == "4" || len == "8") {
+            s.len = static_cast<uint8_t>(len[0] - '0');
+        } else {
+            return fail("length must be 1, 2, 4 or 8");
+        }
+        text = text.substr(0, colon);
+    }
+    while (!text.empty() || s.chain.empty()) {
+        const size_t comma = text.find(',');
+        uint64_t v = 0;
+        if (!parse_hex(text.substr(0, comma), &v)) {
+            return fail("bad hex address or offset");
+        }
+        s.chain.push_back(v);
+        if (s.chain.size() > 8) {
+            return fail("at most 8 chain entries");
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        text.remove_prefix(comma + 1);
+        if (text.empty()) {
+            return fail("trailing comma");
+        }
+    }
+    if (s.chain.empty() || s.chain[0] == 0) {
+        return fail("zero address");
+    }
+    *out = std::move(s);
+    return true;
+}
+
+uint64_t resolve_hw_watch(const HwWatchSpec& spec, const std::function<bool(uint64_t, void*, size_t)>& read) {
+    if (spec.chain.empty()) {
+        return 0;
+    }
+    uint64_t a = spec.chain[0];
+    for (size_t i = 1; i < spec.chain.size(); ++i) {
+        uint64_t p = 0;
+        if (!read(a, &p, sizeof(p)) || p == 0) {
+            return 0;
+        }
+        a = p + spec.chain[i];
+    }
+    const uint64_t len = spec.len == 0 ? 1 : spec.len;
+    return a & ~(len - 1);
+}
+
+uint64_t hw_watch_dr7(uint64_t dr7, unsigned slot, uint8_t len) {
+    if (slot >= kHwWatchSlots) {
+        return dr7;
+    }
+    // LEN encoding: 00 = 1, 01 = 2, 11 = 4, 10 = 8 bytes; RW 01 = data writes only.
+    const uint64_t len_bits = len == 2 ? 1 : len == 4 ? 3 : len == 8 ? 2 : 0;
+    const unsigned field = 16 + 4 * slot;
+    dr7 &= ~(uint64_t{0xF} << field);
+    dr7 |= (uint64_t{1} | (len_bits << 2)) << field;
+    dr7 |= uint64_t{1} << (2 * slot);  // L<slot>
+    return dr7;
+}
+
+#if defined(_WIN32)
+
+namespace {
+
+struct Hit {
+    std::atomic<uint64_t> seq{0};  // ring index + 1 once filled
+    uint64_t t_ns = 0;
+    uint32_t tid = 0;
+    uint32_t dr6 = 0;
+    uint64_t rip = 0;
+    uint64_t gen = 0;
+    std::array<uint64_t, kHwWatchSlots> addr{};
+    uint8_t bytes[16] = {};
+};
+
+constexpr size_t kRing = 1u << 16;
+
+struct State {
+    std::vector<HwWatchSpec> specs;
+    std::function<bool(uint64_t, void*, size_t)> read;
+    std::function<uint64_t()> elapsed_ms;
+    FILE* out = nullptr;
+    uint64_t budget = 0;
+    uint64_t lines = 0;
+    std::thread worker;
+    std::atomic<bool> stop{false};
+    // Published slot addresses (read by the trap handler) and their generation.
+    std::array<std::atomic<uint64_t>, kHwWatchSlots> addr{};
+    std::atomic<uint64_t> gen{0};
+    std::atomic<uint64_t> head{0};
+    std::atomic<uint64_t> tail{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> traps{0};
+    Hit* ring = nullptr;
+    PVOID handler = nullptr;
+    std::unordered_map<DWORD, uint64_t> armed;  // thread id -> generation armed
+    std::unordered_set<DWORD> helpers;          // the watch's own arm helpers (never armed)
+    std::unordered_set<DWORD> stuck;            // targets whose suspension did not complete
+    uint64_t arms = 0;
+    std::map<uint64_t, std::pair<uint64_t, std::string>> modules;  // base -> (end, name)
+};
+
+std::atomic<State*> g_state{nullptr};
+
+uint64_t steady_ns() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
+    State* s = g_state.load(std::memory_order_acquire);
+    if (s == nullptr || ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    CONTEXT* c = ep->ContextRecord;
+    const uint32_t bits = static_cast<uint32_t>(c->Dr6 & 0xF);
+    if (bits == 0) {
+        return EXCEPTION_CONTINUE_SEARCH;  // a real single step (trap flag), not ours
+    }
+    c->Dr6 = 0;
+    s->traps.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t idx = s->head.fetch_add(1, std::memory_order_relaxed);
+    if (idx - s->tail.load(std::memory_order_relaxed) >= kRing - 1) {  // tail read racily: a full ring drops, never overwrites
+        s->dropped.fetch_add(1, std::memory_order_relaxed);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    Hit& h = s->ring[idx % kRing];
+    h.t_ns = steady_ns();
+    h.tid = GetCurrentThreadId();
+    h.dr6 = bits;
+    h.rip = static_cast<uint64_t>(c->Rip);
+    h.gen = s->gen.load(std::memory_order_acquire);
+    unsigned first = 0;
+    while (((bits >> first) & 1) == 0) {
+        ++first;
+    }
+    for (size_t i = 0; i < kHwWatchSlots; ++i) {
+        h.addr[i] = s->addr[i].load(std::memory_order_relaxed);
+    }
+    // The slot was just written by this thread, so its 16-byte line is mapped.
+    std::memcpy(h.bytes, reinterpret_cast<const void*>(h.addr[first] & ~uint64_t{15}), 16);
+    h.seq.store(idx + 1, std::memory_order_release);
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+void emit(State& s, const char* line) {
+    if (s.out == nullptr || s.lines >= s.budget) {
+        return;
+    }
+    ++s.lines;
+    std::fputs(line, s.out);
+    std::fputc('\n', s.out);
+}
+
+std::string module_of(State& s, uint64_t rip, uint64_t* off) {
+    auto it = s.modules.upper_bound(rip);
+    if (it != s.modules.begin()) {
+        --it;
+        if (rip < it->second.first) {
+            *off = rip - it->first;
+            return it->second.second;
+        }
+    }
+    HMODULE m = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCWSTR>(rip), &m) &&
+        m != nullptr) {
+        char path[MAX_PATH] = {};
+        GetModuleFileNameA(m, path, MAX_PATH);
+        const char* base = std::strrchr(path, '\\');
+        std::string name = base != nullptr ? base + 1 : path;
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(m) + dos->e_lfanew);
+        const uint64_t b = reinterpret_cast<uint64_t>(m);
+        s.modules[b] = {b + nt->OptionalHeader.SizeOfImage, name};
+        *off = rip - b;
+        return name;
+    }
+    *off = rip;
+    return "?";
+}
+
+void drain(State& s) {
+    const uint64_t offset_ms = s.elapsed_ms ? s.elapsed_ms() : 0;
+    const uint64_t now_ns = steady_ns();
+    char line[512];
+    const uint64_t lines_before = s.lines;
+    uint64_t tail = s.tail.load(std::memory_order_relaxed);
+    while (true) {
+        Hit& h = s.ring[tail % kRing];
+        if (h.seq.load(std::memory_order_acquire) != tail + 1) {
+            if (tail >= s.head.load(std::memory_order_relaxed)) {
+                break;
+            }
+            // A dropped index (ring was full when it was taken) leaves its slot unfilled.
+            if (tail + kRing - 1 <= s.head.load(std::memory_order_relaxed)) {
+                s.tail.store(++tail, std::memory_order_relaxed);
+                continue;
+            }
+            break;  // still being written
+        }
+        const double t_ms = static_cast<double>(offset_ms) - static_cast<double>(now_ns - h.t_ns) / 1e6;
+        uint64_t off = 0;
+        const std::string mod = module_of(s, h.rip, &off);
+        int n = std::snprintf(line, sizeof(line),
+                              "{\"t_ms\":%.3f,\"src\":\"store\",\"tid\":%u,\"slots\":\"", t_ms, h.tid);
+        for (unsigned i = 0; i < kHwWatchSlots; ++i) {
+            if ((h.dr6 >> i) & 1) {
+                n += std::snprintf(line + n, sizeof(line) - n, "%s%s", n > 0 && line[n - 1] != '"' ? "," : "",
+                                   s.specs[i].name.c_str());
+            }
+        }
+        unsigned first = 0;
+        while (((h.dr6 >> first) & 1) == 0) {
+            ++first;
+        }
+        n += std::snprintf(line + n, sizeof(line) - n,
+                           "\",\"rip\":\"0x%" PRIx64 "\",\"mod\":\"%s\",\"off\":\"0x%" PRIx64 "\",\"gen\":%" PRIu64
+                           ",\"addr\":\"0x%" PRIx64 "\",\"line16\":\"",
+                           h.rip, mod.c_str(), off, h.gen, h.addr[first]);
+        for (int i = 0; i < 16; ++i) {
+            n += std::snprintf(line + n, sizeof(line) - n, "%02x", h.bytes[i]);
+        }
+        std::snprintf(line + n, sizeof(line) - n, "\"}");
+        emit(s, line);
+        h.seq.store(0, std::memory_order_relaxed);
+        s.tail.store(++tail, std::memory_order_relaxed);
+    }
+    if (s.lines != lines_before) {
+        std::fflush(s.out);  // a run that ends in a fault or watchdog still leaves its lines
+    }
+}
+
+// Suspends `tid`, sets its DR0..DR3/DR7 and resumes it. Runs on a short-lived helper thread: a
+// target whose suspension never completes (a kernel wait with APCs disabled) blocks only the
+// helper, not the watch.
+struct ArmJob {
+    DWORD tid = 0;
+    std::array<uint64_t, kHwWatchSlots> addr{};
+    uint64_t dr7 = 0;
+    std::atomic<int> done{0};  // 1 = armed, 2 = failed
+};
+
+void arm_one(std::shared_ptr<ArmJob> job) {
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, job->tid);
+    if (t == nullptr) {
+        job->done.store(2);
+        return;
+    }
+    bool ok = false;
+    // Nothing between Suspend and Resume allocates or takes a lock the target may hold.
+    if (SuspendThread(t) != static_cast<DWORD>(-1)) {
+        alignas(16) CONTEXT c{};
+        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+        if (GetThreadContext(t, &c)) {
+            c.Dr0 = job->addr[0];
+            c.Dr1 = job->addr[1];
+            c.Dr2 = job->addr[2];
+            c.Dr3 = job->addr[3];
+            c.Dr7 = job->dr7;
+            ok = SetThreadContext(t, &c) != 0;
+        }
+        ResumeThread(t);
+    }
+    CloseHandle(t);
+    job->done.store(ok ? 1 : 2);
+}
+
+// Arms every thread of the process (except this one and the watch's own helpers) not yet armed
+// with `gen`. A target that does not finish within 50 ms is skipped from then on and logged.
+void arm_threads(State& s, uint64_t gen, bool force) {
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        return;
+    }
+    const DWORD pid = GetCurrentProcessId();
+    const DWORD self = GetCurrentThreadId();
+    std::array<uint64_t, kHwWatchSlots> addr{};
+    uint64_t dr7 = 0;
+    for (unsigned i = 0; i < kHwWatchSlots; ++i) {
+        addr[i] = s.addr[i].load(std::memory_order_relaxed);
+        if (i < s.specs.size() && addr[i] != 0) {
+            dr7 = hw_watch_dr7(dr7, i, s.specs[i].len);
+        }
+    }
+    std::vector<DWORD> tids;
+    THREADENTRY32 te{};
+    te.dwSize = sizeof(te);
+    for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
+        if (te.th32OwnerProcessID == pid && te.th32ThreadID != self) {
+            tids.push_back(te.th32ThreadID);
+        }
+    }
+    CloseHandle(snap);
+    char line[160];
+    for (DWORD tid : tids) {
+        auto it = s.armed.find(tid);
+        if (s.helpers.count(tid) != 0 || s.stuck.count(tid) != 0 ||
+            (!force && it != s.armed.end() && it->second == gen)) {
+            continue;
+        }
+        auto job = std::make_shared<ArmJob>();
+        job->tid = tid;
+        job->addr = addr;
+        job->dr7 = dr7;
+        std::thread helper(arm_one, job);
+        s.helpers.insert(GetThreadId(helper.native_handle()));
+        const auto t0 = std::chrono::steady_clock::now();
+        while (job->done.load() == 0 && std::chrono::steady_clock::now() - t0 < std::chrono::milliseconds(50)) {
+            std::this_thread::yield();
+        }
+        const int done = job->done.load();
+        if (done == 0) {
+            helper.detach();  // finishes (and resumes the target) whenever the target gets there
+            s.stuck.insert(tid);
+            std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm_stuck\",\"tid\":%lu}",
+                          s.elapsed_ms ? s.elapsed_ms() : 0, static_cast<unsigned long>(tid));
+            emit(s, line);
+            continue;
+        }
+        helper.join();
+        s.armed[tid] = gen;
+        ++s.arms;
+    }
+}
+
+void worker(State& s) {
+    auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    uint64_t armed_gen = UINT64_MAX;
+    auto last_beat = std::chrono::steady_clock::now();
+    char line[512];
+    while (!s.stop.load(std::memory_order_relaxed)) {
+        bool moved = false;
+        for (size_t i = 0; i < s.specs.size(); ++i) {
+            const uint64_t a = resolve_hw_watch(s.specs[i], s.read);
+            if (a != s.addr[i].load(std::memory_order_relaxed)) {
+                s.addr[i].store(a, std::memory_order_relaxed);
+                moved = true;
+            }
+        }
+        if (moved) {
+            const uint64_t g = s.gen.fetch_add(1, std::memory_order_acq_rel) + 1;
+            int n = std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm\",\"gen\":%" PRIu64,
+                                  s.elapsed_ms ? s.elapsed_ms() : 0, g);
+            for (size_t i = 0; i < s.specs.size(); ++i) {
+                n += std::snprintf(line + n, sizeof(line) - n, ",\"%s\":\"0x%" PRIx64 "\"", s.specs[i].name.c_str(),
+                                   s.addr[i].load(std::memory_order_relaxed));
+            }
+            std::snprintf(line + n, sizeof(line) - n, "}");
+            emit(s, line);
+        }
+        const uint64_t gen = s.gen.load(std::memory_order_acquire);
+        const auto now = std::chrono::steady_clock::now();
+        if (gen != armed_gen || now - last_scan > std::chrono::milliseconds(25)) {
+            arm_threads(s, gen, false);
+            armed_gen = gen;
+            last_scan = now;
+        }
+        if (now - last_beat > std::chrono::seconds(10)) {
+            last_beat = now;
+            std::snprintf(line, sizeof(line),
+                          "{\"t_ms\":%" PRIu64 ",\"src\":\"alive\",\"gen\":%" PRIu64 ",\"traps\":%" PRIu64
+                          ",\"arms\":%" PRIu64 ",\"threads_armed\":%zu,\"stuck\":%zu}",
+                          s.elapsed_ms ? s.elapsed_ms() : 0, gen, s.traps.load(), s.arms, s.armed.size(), s.stuck.size());
+            emit(s, line);
+        }
+        drain(s);
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    for (size_t i = 0; i < kHwWatchSlots; ++i) {
+        s.addr[i].store(0, std::memory_order_relaxed);
+    }
+    arm_threads(s, s.gen.fetch_add(1) + 1, true);  // disarm
+    drain(s);
+    std::snprintf(line, sizeof(line),
+                  "{\"src\":\"summary\",\"traps\":%" PRIu64 ",\"dropped\":%" PRIu64 ",\"lines\":%" PRIu64 "}",
+                  s.traps.load(), s.dropped.load(), s.lines);
+    ++s.budget;  // the summary always fits
+    emit(s, line);
+    std::fflush(s.out);
+}
+
+std::mutex g_mutex;
+
+}  // namespace
+
+bool start_hw_watch(std::vector<HwWatchSpec> specs,
+                    const std::string& out_path,
+                    std::function<bool(uint64_t, void*, size_t)> read,
+                    std::function<uint64_t()> elapsed_ms,
+                    uint64_t line_budget) {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    if (specs.empty() || g_state != nullptr) {
+        return false;
+    }
+    if (specs.size() > kHwWatchSlots) {
+        specs.resize(kHwWatchSlots);
+    }
+    for (size_t i = 0; i < specs.size(); ++i) {
+        if (specs[i].name.empty()) {
+            specs[i].name = "w" + std::to_string(i);
+        }
+    }
+    auto* s = new State();
+    s->specs = std::move(specs);
+    s->read = std::move(read);
+    s->elapsed_ms = std::move(elapsed_ms);
+    s->budget = line_budget;
+    s->out = std::fopen(out_path.c_str(), "wb");
+    if (s->out == nullptr) {
+        delete s;
+        return false;
+    }
+    s->ring = new Hit[kRing];
+    g_state = s;
+    s->handler = AddVectoredExceptionHandler(1, &trap_handler);
+    s->worker = std::thread([s] { worker(*s); });
+    return true;
+}
+
+void stop_hw_watch() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    State* s = g_state;
+    if (s == nullptr) {
+        return;
+    }
+    s->stop.store(true);
+    if (s->worker.joinable()) {
+        s->worker.join();
+    }
+    std::fclose(s->out);
+    s->out = nullptr;
+    // Every thread is disarmed; the state is left allocated (a trap already in flight on another
+    // thread may still use it) and a later start installs a fresh one.
+    g_state = nullptr;
+}
+
+#else
+
+bool start_hw_watch(std::vector<HwWatchSpec>, const std::string&, std::function<bool(uint64_t, void*, size_t)>,
+                    std::function<uint64_t()>, uint64_t) {
+    return false;
+}
+void stop_hw_watch() {}
+
+#endif
+
+}  // namespace playgta6::guest

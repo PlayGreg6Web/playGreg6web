@@ -1,0 +1,231 @@
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <thread>
+
+#include <emmintrin.h>
+
+#include "guest/hw_watch.h"
+
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#endif
+
+namespace {
+int g_failures = 0;
+#define CHECK(expr)                                                                     \
+    do {                                                                                \
+        if (!(expr)) {                                                                  \
+            std::fprintf(stderr, "FAIL [test_hw_watch.cpp:%d]: %s\n", __LINE__, #expr); \
+            ++g_failures;                                                               \
+        }                                                                               \
+    } while (0)
+
+using namespace playgta6::guest;
+
+bool host_read(uint64_t va, void* dst, size_t len) {
+#if defined(_WIN32)
+    SIZE_T got = 0;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), dst, len, &got) != 0 && got == len;
+#else
+    std::memcpy(dst, reinterpret_cast<const void*>(va), len);
+    return true;
+#endif
+}
+
+void test_parse() {
+    HwWatchSpec s;
+    std::string err;
+    CHECK(parse_hw_watch_spec("0x1000", &s, &err) && s.chain.size() == 1 && s.chain[0] == 0x1000 && s.len == 8 &&
+          s.name.empty());
+    CHECK(parse_hw_watch_spec("pos=0x1499FECE8,0x910,0x50:4", &s, &err) && s.name == "pos" && s.chain.size() == 3 &&
+          s.chain[0] == 0x1499FECE8ull && s.chain[1] == 0x910 && s.chain[2] == 0x50 && s.len == 4);
+    CHECK(parse_hw_watch_spec("a=10,0:1", &s, &err) && s.chain.size() == 2 && s.chain[1] == 0 && s.len == 1);
+    CHECK(!parse_hw_watch_spec("", &s, &err));
+    CHECK(!parse_hw_watch_spec("0", &s, &err));
+    CHECK(!parse_hw_watch_spec("0x1000:16", &s, &err));
+    CHECK(!parse_hw_watch_spec("0x1000:3", &s, &err));
+    CHECK(!parse_hw_watch_spec("0x1000,", &s, &err));
+    CHECK(!parse_hw_watch_spec("=0x1000", &s, &err));
+    CHECK(!parse_hw_watch_spec("0x10zz", &s, &err));
+    CHECK(!parse_hw_watch_spec("1,2,3,4,5,6,7,8,9", &s, &err));
+}
+
+void test_resolve() {
+    alignas(16) static uint8_t object[0x100] = {};
+    static uint64_t global = 0;
+    HwWatchSpec s;
+    s.chain = {reinterpret_cast<uint64_t>(&global), 0x50};
+    s.len = 8;
+    CHECK(resolve_hw_watch(s, host_read) == 0);  // null pointer: nothing to watch
+    global = reinterpret_cast<uint64_t>(object);
+    CHECK(resolve_hw_watch(s, host_read) == global + 0x50);
+    s.chain[1] = 0x5c;  // rounded down to the 8-byte slot
+    CHECK(resolve_hw_watch(s, host_read) == global + 0x58);
+    s.len = 4;
+    CHECK(resolve_hw_watch(s, host_read) == global + 0x5c);
+    s.chain = {0x1234};
+    s.len = 1;
+    CHECK(resolve_hw_watch(s, host_read) == 0x1234);
+    s.chain = {reinterpret_cast<uint64_t>(&global), 0};
+    CHECK(resolve_hw_watch(s, [](uint64_t, void*, size_t) { return false; }) == 0);
+}
+
+void test_dr7() {
+    CHECK(hw_watch_dr7(0, 0, 8) == ((1ull << 0) | (0x9ull << 16)));   // L0, RW0 = 01, LEN0 = 10
+    CHECK(hw_watch_dr7(0, 1, 4) == ((1ull << 2) | (0xDull << 20)));   // L1, LEN1 = 11
+    CHECK(hw_watch_dr7(0, 2, 1) == ((1ull << 4) | (0x1ull << 24)));   // L2, LEN2 = 00
+    CHECK(hw_watch_dr7(0, 3, 2) == ((1ull << 6) | (0x5ull << 28)));   // L3, LEN3 = 01
+    CHECK(hw_watch_dr7(hw_watch_dr7(0, 0, 8), 0, 1) == ((1ull << 0) | (0x1ull << 16)));
+    CHECK(hw_watch_dr7(7, 4, 8) == 7);
+}
+
+#if defined(_WIN32)
+// A 16-byte SSE store over two watched 8-byte slots is ONE trap with both slot bits; two 8-byte
+// stores are two traps. This is what tells a single wide guest store from a split one.
+void test_traps() {
+    alignas(16) static volatile uint8_t buf[64] = {};
+    const std::string path = "test_hw_watch.jsonl";
+    HwWatchSpec lo, hi;
+    std::string err;
+    char spec[64];
+    std::snprintf(spec, sizeof(spec), "lo=%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buf + 16)));
+    CHECK(parse_hw_watch_spec(spec, &lo, &err));
+    std::snprintf(spec, sizeof(spec), "hi=%llx", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(buf + 24)));
+    CHECK(parse_hw_watch_spec(spec, &hi, &err));
+    CHECK(start_hw_watch({lo, hi}, path, host_read, [] { return uint64_t{0}; }));
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));  // armed on every thread
+    std::thread writer([] {
+        const __m128i v = _mm_set_epi32(4, 3, 2, 1);
+        _mm_store_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(buf + 16)), v);  // one store, two slots
+        *reinterpret_cast<volatile uint64_t*>(buf + 16) = 5;  // two stores, one slot each
+        *reinterpret_cast<volatile uint64_t*>(buf + 24) = 6;
+        *reinterpret_cast<volatile uint64_t*>(buf + 32) = 7;  // not watched
+    });
+    // The writer may start before the re-arm thread saw it: give it a moment, then write again.
+    writer.join();
+    std::thread writer2([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const __m128i v = _mm_set_epi32(8, 7, 6, 5);
+        _mm_store_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(buf + 16)), v);
+        *reinterpret_cast<volatile uint64_t*>(buf + 16) = 9;
+        *reinterpret_cast<volatile uint64_t*>(buf + 24) = 10;
+    });
+    writer2.join();
+    stop_hw_watch();
+    std::ifstream in(path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string log = ss.str();
+    CHECK(log.find("\"src\":\"arm\"") != std::string::npos);
+    CHECK(log.find("\"slots\":\"lo,hi\"") != std::string::npos);  // the 16-byte store
+    CHECK(log.find("\"slots\":\"lo\"") != std::string::npos);
+    CHECK(log.find("\"slots\":\"hi\"") != std::string::npos);
+    CHECK(log.find("\"line16\":\"05000000060000000700000008000000\"") != std::string::npos);
+    CHECK(log.find("\"src\":\"summary\"") != std::string::npos);
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%s\n", log.c_str());
+    }
+    std::remove(path.c_str());
+}
+
+// A chained slot follows its pointer: garbage (non-canonical) first, then a real object, then a
+// second object; stores into the current object trap, stores into the old one do not.
+void test_chain_moves() {
+    alignas(16) static volatile uint8_t obj_a[64] = {};
+    alignas(16) static volatile uint8_t obj_b[64] = {};
+    static volatile uint64_t global = 0xffffffff00020000ull;
+    const std::string path = "test_hw_watch_chain.jsonl";
+    HwWatchSpec w;
+    std::string err;
+    char spec[64];
+    std::snprintf(spec, sizeof(spec), "pos=%llx,10", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&global)));
+    CHECK(parse_hw_watch_spec(spec, &w, &err));
+    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }));
+    std::thread worker([] {
+        for (int i = 0; i < 3; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            global = reinterpret_cast<uint64_t>(i == 0 ? obj_a : obj_b);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+            *reinterpret_cast<volatile uint64_t*>((i == 0 ? obj_a : obj_b) + 16) = 0x100 + i;
+            *reinterpret_cast<volatile uint64_t*>((i == 0 ? obj_b : obj_a) + 16) = 0x200 + i;  // not current
+        }
+    });
+    worker.join();
+    stop_hw_watch();
+    std::ifstream in(path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string log = ss.str();
+    char want[64];
+    std::snprintf(want, sizeof(want), "\"pos\":\"0x%llx\"", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(obj_b + 16)));
+    CHECK(log.find(want) != std::string::npos);
+    CHECK(log.find("\"line16\":\"0001000000000000") != std::string::npos);  // obj_a while current
+    CHECK(log.find("\"line16\":\"0201000000000000") != std::string::npos);  // obj_b while current
+    CHECK(log.find("\"line16\":\"0102000000000000") == std::string::npos);  // obj_a after the move
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%s\n", log.c_str());
+    }
+    std::remove(path.c_str());
+}
+
+// Three levels as for a camera frame: global -> manager, manager+0x910 -> frame (garbage first),
+// frame+0x50 watched.
+void test_chain_three_levels() {
+    alignas(16) static volatile uint8_t manager[0x1000] = {};
+    alignas(16) static volatile uint8_t frame[0x100] = {};
+    static volatile uint64_t global = 0;
+    *reinterpret_cast<volatile uint64_t*>(manager + 0x910) = 0x41821baac49ffab0ull;
+    const std::string path = "test_hw_watch_three.jsonl";
+    HwWatchSpec w;
+    std::string err;
+    char spec[80];
+    std::snprintf(spec, sizeof(spec), "xy=%llx,910,50", static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(&global)));
+    CHECK(parse_hw_watch_spec(spec, &w, &err));
+    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }));
+    std::thread worker([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        global = reinterpret_cast<uint64_t>(manager);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        *reinterpret_cast<volatile uint64_t*>(manager + 0x910) = reinterpret_cast<uint64_t>(frame);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        *reinterpret_cast<volatile uint64_t*>(frame + 0x50) = 0x77;
+    });
+    worker.join();
+    stop_hw_watch();
+    std::ifstream in(path);
+    std::stringstream ss;
+    ss << in.rdbuf();
+    const std::string log = ss.str();
+    CHECK(log.find("\"line16\":\"7700000000000000") != std::string::npos);
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%s\n", log.c_str());
+    }
+    std::remove(path.c_str());
+}
+#endif
+
+}  // namespace
+
+int main() {
+    test_parse();
+    test_resolve();
+    test_dr7();
+#if defined(_WIN32)
+    test_traps();
+    test_chain_moves();
+    test_chain_three_levels();
+#endif
+    if (g_failures != 0) {
+        std::fprintf(stderr, "%d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_hw_watch: ok\n");
+    return 0;
+}

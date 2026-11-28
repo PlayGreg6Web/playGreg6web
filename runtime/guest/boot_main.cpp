@@ -143,6 +143,7 @@
 #include "guest/guest_callbacks.h"
 #include "guest/host_input.h"
 #include "guest/host_probe.h"
+#include "guest/hw_watch.h"
 #include "guest/input_record.h"
 #include "gpu/native_exec/pipe_budget_model.h"
 #include "gpu/native_exec/present_model.h"
@@ -337,6 +338,8 @@ struct Options {
     std::vector<std::string> probe_specs;  // --probe SPEC (repeatable), --probe-file FILE (one spec per line)
     std::string probe_out;                 // --probe-out FILE (default <report>.probe.jsonl)
     std::vector<playgta6::guest::WatchRange> watch;  // --watch-guest-va <addr>[:len] (repeatable)
+    std::vector<playgta6::guest::HwWatchSpec> hw_watch;  // --hw-watch [name=]ADDR[,OFF...][:LEN] (up to 4)
+    std::string hw_watch_out;                             // --hw-watch-out FILE (default <report>.hwwatch.jsonl)
     bool present_honor_interval = false;  // --present-interval honor|min1 (default min1)
     bool test_stall = false;  // --test-stall: test seam, the boot thread hangs once the boot is active
     bool test_stall_report = false;  // --test-stall-report: also hang the report path (exit backstop, 2 s)
@@ -364,7 +367,7 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN]] [--probe-file FILE] [--probe-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
@@ -446,6 +449,17 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--probe-out" && i + 1 < argc) {
             o.probe_out = argv[++i];
+        } else if (a == "--hw-watch" && i + 1 < argc) {
+            playgta6::guest::HwWatchSpec hs;
+            std::string herr;
+            if (!playgta6::guest::parse_hw_watch_spec(argv[++i], &hs, &herr) ||
+                o.hw_watch.size() >= playgta6::guest::kHwWatchSlots) {
+                std::fprintf(stderr, "--hw-watch '%s': %s\n", argv[i], herr.empty() ? "at most 4 slots" : herr.c_str());
+                return false;
+            }
+            o.hw_watch.push_back(hs);
+        } else if (a == "--hw-watch-out" && i + 1 < argc) {
+            o.hw_watch_out = argv[++i];
         } else if (a == "--present-interval" && i + 1 < argc) {
             const std::string v = argv[++i];
             if (v != "honor" && v != "min1") return false;
@@ -1979,7 +1993,28 @@ void run_boot_thread() {
     playgta6::os::gdk::provider::parse_user_age_group(g_options.user_age_group, &cfg.user_age_group);
     cfg.off_thread_fault = &off_thread_fault;
     cfg.guest_thread_started = &profile_thread_started;
+    if (!g_options.hw_watch.empty()) {
+        const std::string out = !g_options.hw_watch_out.empty() ? g_options.hw_watch_out
+                                : (g_options.report.empty() ? std::string("hwwatch") : g_options.report) + ".hwwatch.jsonl";
+        const bool started = guest::start_hw_watch(
+            g_options.hw_watch, out,
+            // Identity-mapped guest memory: a checked host read (heap pages the arena's protection
+            // check refuses, e.g. physical views, still resolve), never a fault.
+            [](uint64_t va, void* dst, size_t len) {
+#ifdef _WIN32
+                SIZE_T got = 0;
+                return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<LPCVOID>(va), dst, len, &got) != 0 &&
+                       got == len;
+#else
+                return os::win32::get_vmem_arena()->read(va, dst, len);
+#endif
+            },
+            [] { return guest::boot_elapsed_ms(); });
+        std::fprintf(stderr, "[harness] --hw-watch: %zu slot(s) -> %s%s\n", g_options.hw_watch.size(), out.c_str(),
+                     started ? "" : " (not started)");
+    }
     const guest::BootResult result = guest::run_boot(cfg);
+    guest::stop_hw_watch();
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
     hold_window_on_fault(result.status == guest::BootStatus::Fault, result.summary);
     stop_live_window();
