@@ -185,8 +185,20 @@
   /** Default bounded negative-miss cache size for unknown shader/stage hashes (W318). */
   const DEFAULT_NEGATIVE_LOOKUP_CACHE_SIZE = 2048;
 
+  /** Default bounded LRU cache size for immutable GPUBindGroupLayoutDescriptor[] builds. */
+  const DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE = 1024;
+
+  /** Default bounded LRU cache size for immutable GPUVertexBufferLayout[] builds. */
+  const DEFAULT_VERTEX_LAYOUT_CACHE_SIZE = 1024;
+
   /** Maximum length of unknown string queries cached in the bounded negative-miss cache. */
   const MAX_NEGATIVE_STRING_KEY_LENGTH = 128;
+
+  /** Precomputed register shift class keys (avoid per-manifest literal array allocation). */
+  const REGISTER_SHIFT_KEYS = Object.freeze(['b', 't', 'u', 's']);
+
+  /** Frozen pre-validated sidecar GPUBindGroupLayoutEntry instances safe to skip re-normalization. */
+  const TRUSTED_LAYOUT_ENTRIES = new WeakSet();
 
   /** Complete WebGPU GPUVertexFormat byte sizes (covers all S6 io_type outputs + packed formats). */
   const VERTEX_FORMAT_BYTE_SIZES = Object.freeze({
@@ -234,13 +246,20 @@
   });
 
   // 64-bit FNV-1a constants matching shaders/src/convert.rs & shaders/src/reflect.rs.
-  const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
-  const FNV1A_64_PRIME = 0x00000100000001b3n;
+  // Offset basis 0xcbf29ce484222325 and prime 0x00000100000001b3 split into exact u32 words.
+  const FNV1A_64_INIT_HI = 0xcbf29ce4;
+  const FNV1A_64_INIT_LO = 0x84222325;
+  const FNV1A_64_PRIME_LO = 0x000001b3;
+  const TWO_POW_32 = 4294967296;
   const U64_MAX = 0xffffffffffffffffn;
   const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
   const U32_MAX = 0xffffffff;
 
   const textEncoder = new TextEncoder();
+
+  function passthroughOrNull(value) {
+    return value === undefined || value === null ? null : value;
+  }
 
   // ---------------------------------------------------------------------------
   // Typed Errors
@@ -650,31 +669,227 @@
   }
 
   /**
+   * Exact 64-bit FNV-1a over a byte view using dual-u32 arithmetic (zero BigInt loop allocs).
+   * Exact because max(lo * 0x1b3) < 2^41 and max(hi * 0x1b3 + lo * 0x100 + carry) < 2^42 < 2^53.
+   */
+  function fnv1a64UpdateBytes(bytes, hi, lo) {
+    for (let i = 0; i < bytes.length; i += 1) {
+      lo = (lo ^ bytes[i]) >>> 0;
+      const pLo = lo * FNV1A_64_PRIME_LO;
+      const carry = Math.floor(pLo / TWO_POW_32);
+      hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
+      lo = pLo >>> 0;
+    }
+    return { hi, lo };
+  }
+
+  /**
+   * Exact 64-bit FNV-1a over a JS string: hashes ASCII bytes directly without TextEncoder
+   * allocation, falling back to UTF-8 encoding only from the first non-ASCII code unit.
+   */
+  function fnv1a64StringParts(str) {
+    let hi = FNV1A_64_INIT_HI;
+    let lo = FNV1A_64_INIT_LO;
+    const len = str.length;
+    for (let i = 0; i < len; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0x80) {
+        return fnv1a64UpdateBytes(textEncoder.encode(str.slice(i)), hi, lo);
+      }
+      lo = (lo ^ code) >>> 0;
+      const pLo = lo * FNV1A_64_PRIME_LO;
+      const carry = Math.floor(pLo / TWO_POW_32);
+      hi = (hi * FNV1A_64_PRIME_LO + lo * 0x100 + carry) >>> 0;
+      lo = pLo >>> 0;
+    }
+    return { hi, lo };
+  }
+
+  function formatHashPartsHex(hi, lo) {
+    return `0x${hi.toString(16).padStart(8, '0')}${lo.toString(16).padStart(8, '0')}`;
+  }
+
+  function fnv1a64StringToHex(str) {
+    const parts = fnv1a64StringParts(str);
+    return formatHashPartsHex(parts.hi, parts.lo);
+  }
+
+  function fnv1a64StringToBigIntAndHex(str) {
+    const parts = fnv1a64StringParts(str);
+    const hash = parts.hi === 0 ? BigInt(parts.lo) : (BigInt(parts.hi) << 32n) | BigInt(parts.lo);
+    return { hash, hashHex: formatHashPartsHex(parts.hi, parts.lo) };
+  }
+
+  /**
    * Compute 64-bit FNV-1a hash matching `fnv1a_64` in `shaders/src/convert.rs`.
    *
    * @param {string | Uint8Array | ArrayBuffer | ArrayBufferView} input
    * @returns {bigint}
    */
   function fnv1a64(input) {
-    let bytes;
+    let parts;
     if (typeof input === 'string') {
-      bytes = textEncoder.encode(input);
+      parts = fnv1a64StringParts(input);
     } else if (input instanceof Uint8Array) {
-      bytes = input;
+      parts = fnv1a64UpdateBytes(input, FNV1A_64_INIT_HI, FNV1A_64_INIT_LO);
     } else if (ArrayBuffer.isView(input)) {
-      bytes = new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+      parts = fnv1a64UpdateBytes(
+        new Uint8Array(input.buffer, input.byteOffset, input.byteLength),
+        FNV1A_64_INIT_HI,
+        FNV1A_64_INIT_LO
+      );
     } else if (input instanceof ArrayBuffer) {
-      bytes = new Uint8Array(input);
+      parts = fnv1a64UpdateBytes(new Uint8Array(input), FNV1A_64_INIT_HI, FNV1A_64_INIT_LO);
     } else {
       throw new TypeError('fnv1a64 input must be a string, Uint8Array, ArrayBuffer, or ArrayBufferView');
     }
+    return parts.hi === 0 ? BigInt(parts.lo) : (BigInt(parts.hi) << 32n) | BigInt(parts.lo);
+  }
 
-    let hash = FNV1A_64_OFFSET_BASIS;
-    for (let i = 0; i < bytes.length; i += 1) {
-      hash ^= BigInt(bytes[i]);
-      hash = (hash * FNV1A_64_PRIME) & U64_MAX;
+  function hexCharValue(code) {
+    if (code >= 48 && code <= 57) return code - 48;
+    if (code >= 97 && code <= 102) return code - 87;
+    if (code >= 65 && code <= 70) return code - 55;
+    return -1;
+  }
+
+  function isCanonicalLowerHex18(str) {
+    if (typeof str !== 'string' || str.length !== 18) return false;
+    if (str.charCodeAt(0) !== 48 || str.charCodeAt(1) !== 120) return false;
+    for (let i = 2; i < 18; i += 1) {
+      const c = str.charCodeAt(i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) return false;
     }
-    return hash;
+    return true;
+  }
+
+  function hasAsciiUpper(str, start, end) {
+    for (let i = start; i < end; i += 1) {
+      const c = str.charCodeAt(i);
+      if (c >= 65 && c <= 90) return true;
+    }
+    return false;
+  }
+
+  function parseHexSliceToBigInt(str, start, end) {
+    const len = end - start;
+    if (len < 1 || len > 16) return null;
+    let hi = 0;
+    let lo = 0;
+    if (len <= 8) {
+      for (let i = start; i < end; i += 1) {
+        const d = hexCharValue(str.charCodeAt(i));
+        if (d < 0) return null;
+        lo = lo * 16 + d;
+      }
+      return BigInt(lo);
+    }
+    const split = end - 8;
+    for (let i = start; i < split; i += 1) {
+      const d = hexCharValue(str.charCodeAt(i));
+      if (d < 0) return null;
+      hi = hi * 16 + d;
+    }
+    for (let i = split; i < end; i += 1) {
+      const d = hexCharValue(str.charCodeAt(i));
+      if (d < 0) return null;
+      lo = lo * 16 + d;
+    }
+    return hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+  }
+
+  /**
+   * Fast-path parser for 64-bit hex hash keys (`0x...`, bare 16-hex, short/uppercase hex,
+   * BigInt, or non-negative safe integer) avoiding regexes, trim, and BigInt-to-hex formatting
+   * on already-canonical 16-hex / 0x+16-hex strings. Returns `null` on invalid inputs.
+   */
+  function parseHashKeyFast(rawKey) {
+    if (typeof rawKey === 'string') {
+      const len = rawKey.length;
+      if (len === 18 && rawKey.charCodeAt(0) === 48) {
+        const c1 = rawKey.charCodeAt(1);
+        if (c1 === 120 || c1 === 88) {
+          let hi = 0;
+          let lo = 0;
+          let hasUpper = c1 === 88;
+          for (let i = 2; i < 10; i += 1) {
+            const c = rawKey.charCodeAt(i);
+            const d = hexCharValue(c);
+            if (d < 0) return null;
+            if (c >= 65 && c <= 70) hasUpper = true;
+            hi = hi * 16 + d;
+          }
+          for (let i = 10; i < 18; i += 1) {
+            const c = rawKey.charCodeAt(i);
+            const d = hexCharValue(c);
+            if (d < 0) return null;
+            if (c >= 65 && c <= 70) hasUpper = true;
+            lo = lo * 16 + d;
+          }
+          const hash = hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+          const hashHex = hasUpper ? rawKey.toLowerCase() : rawKey;
+          return { hash, hashHex, bareHashHex: hashHex.slice(2) };
+        }
+      }
+      if (len === 16) {
+        let hi = 0;
+        let lo = 0;
+        let hasUpper = false;
+        for (let i = 0; i < 8; i += 1) {
+          const c = rawKey.charCodeAt(i);
+          const d = hexCharValue(c);
+          if (d < 0) {
+            // Could still have leading/trailing whitespace; fall through to trimmed parser.
+            hi = -1;
+            break;
+          }
+          if (c >= 65 && c <= 70) hasUpper = true;
+          hi = hi * 16 + d;
+        }
+        if (hi >= 0) {
+          for (let i = 8; i < 16; i += 1) {
+            const c = rawKey.charCodeAt(i);
+            const d = hexCharValue(c);
+            if (d < 0) {
+              hi = -1;
+              break;
+            }
+            if (c >= 65 && c <= 70) hasUpper = true;
+            lo = lo * 16 + d;
+          }
+          if (hi >= 0) {
+            const hash = hi === 0 ? BigInt(lo) : (BigInt(hi) << 32n) | BigInt(lo);
+            const bareHashHex = hasUpper ? rawKey.toLowerCase() : rawKey;
+            return { hash, hashHex: `0x${bareHashHex}`, bareHashHex };
+          }
+        }
+      }
+      const trimmed = rawKey.trim();
+      const tLen = trimmed.length;
+      if (tLen === 0) return null;
+      const start =
+        tLen >= 2 &&
+        trimmed.charCodeAt(0) === 48 &&
+        (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)
+          ? 2
+          : 0;
+      const parsed = parseHexSliceToBigInt(trimmed, start, tLen);
+      if (parsed === null) return null;
+      const hashHex = `0x${parsed.toString(16).padStart(16, '0')}`;
+      return { hash: parsed, hashHex, bareHashHex: hashHex.slice(2) };
+    }
+    if (typeof rawKey === 'bigint') {
+      if (rawKey < 0n || rawKey > U64_MAX) return null;
+      const hashHex = `0x${rawKey.toString(16).padStart(16, '0')}`;
+      return { hash: rawKey, hashHex, bareHashHex: hashHex.slice(2) };
+    }
+    if (typeof rawKey === 'number') {
+      if (!Number.isSafeInteger(rawKey) || rawKey < 0) return null;
+      const hash = BigInt(rawKey);
+      const hashHex = `0x${hash.toString(16).padStart(16, '0')}`;
+      return { hash, hashHex, bareHashHex: hashHex.slice(2) };
+    }
+    return null;
   }
 
   /**
@@ -700,13 +915,25 @@
     }
 
     if (typeof hash === 'string') {
+      const len = hash.length;
+      // Fast path for already-trimmed 0x+16 or bare 16 hex strings
+      if (len === 18 && hash.charCodeAt(0) === 48 && (hash.charCodeAt(1) === 120 || hash.charCodeAt(1) === 88)) {
+        const parsed = parseHexSliceToBigInt(hash, 2, 18);
+        if (parsed !== null) return parsed;
+      }
       const trimmed = hash.trim();
-      const rawHex =
-        trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-      if (!/^[0-9a-fA-F]{1,16}$/.test(rawHex)) {
+      const tLen = trimmed.length;
+      const start =
+        tLen >= 2 &&
+        trimmed.charCodeAt(0) === 48 &&
+        (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)
+          ? 2
+          : 0;
+      const parsed = parseHexSliceToBigInt(trimmed, start, tLen);
+      if (parsed === null) {
         throw new RangeError(`Invalid hex shader hash: ${JSON.stringify(hash)}`);
       }
-      return BigInt(`0x${rawHex}`);
+      return parsed;
     }
 
     throw new TypeError('Shader hash must be a BigInt, hex string, or non-negative safe integer');
@@ -720,6 +947,9 @@
    * @returns {string}
    */
   function formatShaderHash(hash) {
+    if (isCanonicalLowerHex18(hash)) {
+      return hash;
+    }
     const value = normalizeShaderHash(hash);
     return `0x${value.toString(16).padStart(16, '0')}`;
   }
@@ -740,7 +970,7 @@
   /**
    * Fast O(1) lookup by normalized 64-bit hash across `'0x...'` hex strings, bare 16-hex-char
    * keys, short/uppercase hex strings, `BigInt`, safe integers, and optional shader names.
-   * Avoids regexes and `BigInt` allocations on canonical `'0x...'` and bare 16-hex-char keys.
+   * Avoids regexes, `BigInt` allocations, and redundant `.toLowerCase()` calls on canonical keys.
    *
    * @param {unknown} query
    * @param {Map<string, any>} byHex
@@ -761,9 +991,13 @@
       // Zero-allocation O(1) fast paths for already-canonical 0x+16 or bare 16-char lowercase keys.
       if (query.length === 18 && query.charCodeAt(0) === 48) {
         const c1 = query.charCodeAt(1);
-        if (c1 === 120 || c1 === 88) {
+        if (c1 === 120) {
           const direct = byHex.get(query);
           if (direct !== undefined) return direct;
+          if (!hasAsciiUpper(query, 2, 18)) return undefined;
+          return byHex.get(query.toLowerCase());
+        }
+        if (c1 === 88) {
           return byHex.get(query.toLowerCase());
         }
       }
@@ -774,6 +1008,7 @@
         }
         const bareDirect = byBareHex.get(query);
         if (bareDirect !== undefined) return bareDirect;
+        if (!hasAsciiUpper(query, 0, 16)) return undefined;
         return byBareHex.get(query.toLowerCase());
       }
 
@@ -786,12 +1021,14 @@
       if (len >= 2 && trimmed.charCodeAt(0) === 48 && (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)) {
         const bodyLen = len - 2;
         if (bodyLen === 16) {
-          return byBareHex.get(trimmed.slice(2).toLowerCase());
+          const body = trimmed.slice(2);
+          return byBareHex.get(hasAsciiUpper(body, 0, 16) ? body.toLowerCase() : body);
         }
         if (bodyLen >= 1 && bodyLen < 16) {
           const body = trimmed.slice(2);
           if (isHexString(body)) {
-            return byBareHex.get(body.toLowerCase().padStart(16, '0'));
+            const lower = hasAsciiUpper(body, 0, bodyLen) ? body.toLowerCase() : body;
+            return byBareHex.get(lower.padStart(16, '0'));
           }
         }
         return undefined;
@@ -804,10 +1041,11 @@
       }
 
       if (len === 16) {
-        return byBareHex.get(trimmed.toLowerCase());
+        return byBareHex.get(hasAsciiUpper(trimmed, 0, 16) ? trimmed.toLowerCase() : trimmed);
       }
       if (len < 16 && isHexString(trimmed)) {
-        return byBareHex.get(trimmed.toLowerCase().padStart(16, '0'));
+        const lower = hasAsciiUpper(trimmed, 0, len) ? trimmed.toLowerCase() : trimmed;
+        return byBareHex.get(lower.padStart(16, '0'));
       }
       return undefined;
     }
@@ -832,53 +1070,78 @@
     return undefined;
   }
 
-  function getLayoutMemberKind(entry) {
-    let kind = null;
-    let count = 0;
-    if (entry.buffer !== undefined) {
-      kind = 'buffer';
-      count += 1;
+  /**
+   * Resolve a lazy error path (string or reusable parse scratch context) only when throwing.
+   */
+  function resolveErrPath(path, suffix) {
+    let base;
+    if (typeof path === 'string') {
+      base = path;
+    } else if (path && typeof path === 'object') {
+      base = `${path.section}[${JSON.stringify(path.key)}]`;
+      if (path.field !== null && path.field !== undefined) {
+        base += `.${path.field}`;
+        if (path.index >= 0) {
+          base += `[${path.index}]`;
+        }
+      }
+      if (path.sub !== null && path.sub !== undefined) {
+        base += `.${path.sub}`;
+      }
+    } else {
+      base = '';
     }
-    if (entry.sampler !== undefined) {
-      kind = 'sampler';
-      count += 1;
+    return suffix ? (base ? `${base}${suffix}` : suffix) : base;
+  }
+
+  /**
+   * Fast JSON string quoting avoiding `JSON.stringify` on standard ASCII reflection tokens
+   * (enums, formats, identifiers) while remaining 100% RFC-8259 identical for all strings.
+   */
+  function quoteJsonString(val) {
+    if (typeof val !== 'string') {
+      return String(val);
     }
-    if (entry.texture !== undefined) {
-      kind = 'texture';
-      count += 1;
+    const len = val.length;
+    for (let i = 0; i < len; i += 1) {
+      const code = val.charCodeAt(i);
+      if (code < 0x20 || code === 0x22 || code === 0x5c || (code >= 0xd800 && code <= 0xdfff)) {
+        return JSON.stringify(val);
+      }
     }
-    if (entry.storageTexture !== undefined) {
-      kind = 'storageTexture';
-      count += 1;
-    }
-    if (entry.externalTexture !== undefined) {
-      kind = 'externalTexture';
-      count += 1;
-    }
-    return { kind, count };
+    return `"${val}"`;
+  }
+
+  function getLayoutMemberKindTag(entry) {
+    if (entry.buffer !== undefined) return 'buffer';
+    if (entry.sampler !== undefined) return 'sampler';
+    if (entry.texture !== undefined) return 'texture';
+    if (entry.storageTexture !== undefined) return 'storageTexture';
+    if (entry.externalTexture !== undefined) return 'externalTexture';
+    return null;
   }
 
   function serializeLayoutMemberJson(entry) {
     if (entry.buffer) {
       const b = entry.buffer;
-      return `"buffer":{"type":${JSON.stringify(b.type)},"hasDynamicOffset":${Boolean(
+      return `"buffer":{"type":${quoteJsonString(b.type)},"hasDynamicOffset":${Boolean(
         b.hasDynamicOffset
       )},"minBindingSize":${b.minBindingSize || 0}}`;
     }
     if (entry.sampler) {
-      return `"sampler":{"type":${JSON.stringify(entry.sampler.type)}}`;
+      return `"sampler":{"type":${quoteJsonString(entry.sampler.type)}}`;
     }
     if (entry.texture) {
       const t = entry.texture;
-      return `"texture":{"sampleType":${JSON.stringify(t.sampleType)},"viewDimension":${JSON.stringify(
+      return `"texture":{"sampleType":${quoteJsonString(t.sampleType)},"viewDimension":${quoteJsonString(
         t.viewDimension
       )},"multisampled":${Boolean(t.multisampled)}}`;
     }
     if (entry.storageTexture) {
       const st = entry.storageTexture;
-      return `"storageTexture":{"access":${JSON.stringify(st.access)},"format":${JSON.stringify(
+      return `"storageTexture":{"access":${quoteJsonString(st.access)},"format":${quoteJsonString(
         st.format
-      )},"viewDimension":${JSON.stringify(st.viewDimension)}}`;
+      )},"viewDimension":${quoteJsonString(st.viewDimension)}}`;
     }
     if (entry.externalTexture) {
       return '"externalTexture":{}';
@@ -901,9 +1164,27 @@
     if (!descriptor || !Array.isArray(descriptor.entries)) {
       throw new TypeError('computeBindGroupLayoutHash requires a descriptor with an entries array');
     }
-    const sorted = descriptor.entries.slice().sort((a, b) => a.binding - b.binding);
-    const canonical = `[${sorted.map(serializeLayoutEntryJson).join(',')}]`;
-    return formatShaderHash(fnv1a64(`bgl:${canonical}`));
+    const rawEntries = descriptor.entries;
+    const n = rawEntries.length;
+    if (n === 0) {
+      return fnv1a64StringToHex('bgl:[]');
+    }
+    if (n === 1) {
+      return fnv1a64StringToHex(`bgl:[${serializeLayoutEntryJson(rawEntries[0])}]`);
+    }
+    let entries = rawEntries;
+    for (let i = 1; i < n; i += 1) {
+      if (rawEntries[i].binding < rawEntries[i - 1].binding) {
+        entries = rawEntries.slice().sort((a, b) => a.binding - b.binding);
+        break;
+      }
+    }
+    let canonical = `bgl:[${serializeLayoutEntryJson(entries[0])}`;
+    for (let i = 1; i < n; i += 1) {
+      canonical += `,${serializeLayoutEntryJson(entries[i])}`;
+    }
+    canonical += ']';
+    return fnv1a64StringToHex(canonical);
   }
 
   /**
@@ -917,8 +1198,79 @@
     if (!Array.isArray(bglIds)) {
       throw new TypeError('computePipelineLayoutHash requires an array of bind group layout IDs');
     }
-    const formatted = bglIds.map((id) => formatShaderHash(id));
-    return formatShaderHash(fnv1a64(`pl:[${formatted.join(',')}]`));
+    const n = bglIds.length;
+    if (n === 0) {
+      return fnv1a64StringToHex('pl:[]');
+    }
+    let payload = `pl:[${formatShaderHash(bglIds[0])}`;
+    for (let i = 1; i < n; i += 1) {
+      payload += `,${formatShaderHash(bglIds[i])}`;
+    }
+    payload += ']';
+    return fnv1a64StringToHex(payload);
+  }
+
+  function lruMapGet(map, key) {
+    const val = map.get(key);
+    if (val === undefined) {
+      return undefined;
+    }
+    if (map.size > 1) {
+      map.delete(key);
+      map.set(key, val);
+    }
+    return val;
+  }
+
+  function lruMapSet(map, key, value, maxSize) {
+    if (maxSize <= 0) {
+      return;
+    }
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= maxSize) {
+      const oldestKey = map.keys().next().value;
+      map.delete(oldestKey);
+    }
+    map.set(key, value);
+  }
+
+  function deepFreezeBindGroupLayoutDescriptors(descriptors) {
+    if (descriptors.length === 0) {
+      return EMPTY_ARRAY;
+    }
+    for (let g = 0; g < descriptors.length; g += 1) {
+      const desc = descriptors[g];
+      const entries = desc.entries;
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (entry.buffer) Object.freeze(entry.buffer);
+        else if (entry.sampler) Object.freeze(entry.sampler);
+        else if (entry.texture) Object.freeze(entry.texture);
+        else if (entry.storageTexture) Object.freeze(entry.storageTexture);
+        else if (entry.externalTexture) Object.freeze(entry.externalTexture);
+        Object.freeze(entry);
+      }
+      Object.freeze(entries);
+      Object.freeze(desc);
+    }
+    return Object.freeze(descriptors);
+  }
+
+  function deepFreezeVertexBufferLayouts(layouts) {
+    if (layouts.length === 0) {
+      return EMPTY_ARRAY;
+    }
+    for (let i = 0; i < layouts.length; i += 1) {
+      const layout = layouts[i];
+      const attrs = layout.attributes;
+      for (let j = 0; j < attrs.length; j += 1) {
+        Object.freeze(attrs[j]);
+      }
+      Object.freeze(attrs);
+      Object.freeze(layout);
+    }
+    return Object.freeze(layouts);
   }
 
   function cloneLayoutEntry(entry) {
@@ -957,26 +1309,37 @@
   // ---------------------------------------------------------------------------
 
   function validateHashKey(rawKey, path) {
+    const fast = parseHashKeyFast(rawKey);
+    if (fast !== null) {
+      return fast;
+    }
     try {
       const hash = normalizeShaderHash(rawKey);
-      return { hash, hashHex: formatShaderHash(hash) };
+      const hashHex = formatShaderHash(hash);
+      return { hash, hashHex, bareHashHex: hashHex.slice(2) };
     } catch (err) {
       throw new ManifestValidationError(
         `invalid 64-bit hex hash ${JSON.stringify(rawKey)}: ${err.message}`,
-        path
+        resolveErrPath(path)
       );
     }
   }
 
   function validateStageName(rawStage, path) {
+    if (rawStage === 'vertex' || rawStage === 'fragment' || rawStage === 'compute') {
+      return rawStage;
+    }
     if (typeof rawStage !== 'string') {
-      throw new ManifestValidationError('stage must be a string ("vertex", "fragment", or "compute")', path);
+      throw new ManifestValidationError(
+        'stage must be a string ("vertex", "fragment", or "compute")',
+        resolveErrPath(path)
+      );
     }
     const lower = rawStage.trim().toLowerCase();
-    if (!Object.prototype.hasOwnProperty.call(STAGE_TO_VISIBILITY, lower)) {
+    if (!hasOwn(STAGE_TO_VISIBILITY, lower)) {
       throw new ManifestValidationError(
         `unsupported shader stage ${JSON.stringify(rawStage)} (expected "vertex", "fragment", or "compute")`,
-        path
+        resolveErrPath(path)
       );
     }
     return lower;
@@ -984,10 +1347,13 @@
 
   function normalizeLayoutEntry(raw, path, fallbackVisibility) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('layout entry must be an object', path);
+      throw new ManifestValidationError('layout entry must be an object', resolveErrPath(path));
     }
     if (!isNonNegativeInt(raw.binding)) {
-      throw new ManifestValidationError(`invalid binding index ${JSON.stringify(raw.binding)}`, `${path}.binding`);
+      throw new ManifestValidationError(
+        `invalid binding index ${JSON.stringify(raw.binding)}`,
+        resolveErrPath(path, '.binding')
+      );
     }
 
     let visibility = raw.visibility;
@@ -1002,7 +1368,7 @@
     ) {
       throw new ManifestValidationError(
         `invalid visibility bitmask ${JSON.stringify(raw.visibility)} (expected integer bitmask in 1..${VALID_VISIBILITY_MASK})`,
-        `${path}.visibility`
+        resolveErrPath(path, '.visibility')
       );
     }
 
@@ -1013,18 +1379,39 @@
     const rawStorageTexture = raw.storageTexture !== undefined ? raw.storageTexture : raw.storage_texture;
     const rawExternalTexture = raw.externalTexture !== undefined ? raw.externalTexture : raw.external_texture;
 
-    const presentMembers = [
-      rawBuffer !== undefined ? 'buffer' : null,
-      rawSampler !== undefined ? 'sampler' : null,
-      rawTexture !== undefined ? 'texture' : null,
-      rawStorageTexture !== undefined ? 'storageTexture' : null,
-      rawExternalTexture !== undefined ? 'externalTexture' : null,
-    ].filter(Boolean);
+    let member = null;
+    let memberCount = 0;
+    if (rawBuffer !== undefined) {
+      member = 'buffer';
+      memberCount += 1;
+    }
+    if (rawSampler !== undefined) {
+      member = 'sampler';
+      memberCount += 1;
+    }
+    if (rawTexture !== undefined) {
+      member = 'texture';
+      memberCount += 1;
+    }
+    if (rawStorageTexture !== undefined) {
+      member = 'storageTexture';
+      memberCount += 1;
+    }
+    if (rawExternalTexture !== undefined) {
+      member = 'externalTexture';
+      memberCount += 1;
+    }
 
-    if (presentMembers.length !== 1) {
+    if (memberCount !== 1) {
+      const presentMembers = [];
+      if (rawBuffer !== undefined) presentMembers.push('buffer');
+      if (rawSampler !== undefined) presentMembers.push('sampler');
+      if (rawTexture !== undefined) presentMembers.push('texture');
+      if (rawStorageTexture !== undefined) presentMembers.push('storageTexture');
+      if (rawExternalTexture !== undefined) presentMembers.push('externalTexture');
       throw new ManifestValidationError(
         `layout entry must define exactly one resource member (buffer, sampler, texture, storageTexture, or externalTexture), found [${presentMembers.join(', ')}]`,
-        path
+        resolveErrPath(path)
       );
     }
 
@@ -1033,16 +1420,15 @@
       visibility,
     };
 
-    const member = presentMembers[0];
     if (member === 'buffer') {
       if (!isPlainObject(rawBuffer)) {
-        throw new ManifestValidationError('buffer layout must be an object', `${path}.buffer`);
+        throw new ManifestValidationError('buffer layout must be an object', resolveErrPath(path, '.buffer'));
       }
       const type = rawBuffer.type !== undefined ? rawBuffer.type : 'uniform';
       if (typeof type !== 'string' || !VALID_BUFFER_TYPES.has(type)) {
         throw new ManifestValidationError(
           `invalid buffer type ${JSON.stringify(rawBuffer.type)}`,
-          `${path}.buffer.type`
+          resolveErrPath(path, '.buffer.type')
         );
       }
       const rawDyn =
@@ -1050,7 +1436,10 @@
           ? rawBuffer.hasDynamicOffset
           : rawBuffer.has_dynamic_offset;
       if (rawDyn !== undefined && typeof rawDyn !== 'boolean') {
-        throw new ManifestValidationError('hasDynamicOffset must be a boolean', `${path}.buffer.hasDynamicOffset`);
+        throw new ManifestValidationError(
+          'hasDynamicOffset must be a boolean',
+          resolveErrPath(path, '.buffer.hasDynamicOffset')
+        );
       }
       const rawMinSize =
         rawBuffer.minBindingSize !== undefined
@@ -1061,7 +1450,7 @@
         if (typeof rawMinSize !== 'number' || !Number.isInteger(rawMinSize) || rawMinSize < 0) {
           throw new ManifestValidationError(
             `minBindingSize must be a non-negative integer, got ${JSON.stringify(rawMinSize)}`,
-            `${path}.buffer.minBindingSize`
+            resolveErrPath(path, '.buffer.minBindingSize')
           );
         }
         minBindingSize = rawMinSize;
@@ -1073,19 +1462,19 @@
       };
     } else if (member === 'sampler') {
       if (!isPlainObject(rawSampler)) {
-        throw new ManifestValidationError('sampler layout must be an object', `${path}.sampler`);
+        throw new ManifestValidationError('sampler layout must be an object', resolveErrPath(path, '.sampler'));
       }
       const type = rawSampler.type !== undefined ? rawSampler.type : 'filtering';
       if (typeof type !== 'string' || !VALID_SAMPLER_TYPES.has(type)) {
         throw new ManifestValidationError(
           `invalid sampler type ${JSON.stringify(rawSampler.type)}`,
-          `${path}.sampler.type`
+          resolveErrPath(path, '.sampler.type')
         );
       }
       entry.sampler = { type };
     } else if (member === 'texture') {
       if (!isPlainObject(rawTexture)) {
-        throw new ManifestValidationError('texture layout must be an object', `${path}.texture`);
+        throw new ManifestValidationError('texture layout must be an object', resolveErrPath(path, '.texture'));
       }
       const sampleType =
         rawTexture.sampleType !== undefined
@@ -1096,7 +1485,7 @@
       if (typeof sampleType !== 'string' || !VALID_TEXTURE_SAMPLE_TYPES.has(sampleType)) {
         throw new ManifestValidationError(
           `invalid texture sampleType ${JSON.stringify(sampleType)}`,
-          `${path}.texture.sampleType`
+          resolveErrPath(path, '.texture.sampleType')
         );
       }
       const viewDimension =
@@ -1108,36 +1497,42 @@
       if (typeof viewDimension !== 'string' || !VALID_TEXTURE_VIEW_DIMENSIONS.has(viewDimension)) {
         throw new ManifestValidationError(
           `invalid texture viewDimension ${JSON.stringify(viewDimension)}`,
-          `${path}.texture.viewDimension`
+          resolveErrPath(path, '.texture.viewDimension')
         );
       }
       if (rawTexture.multisampled !== undefined && typeof rawTexture.multisampled !== 'boolean') {
-        throw new ManifestValidationError('multisampled must be a boolean', `${path}.texture.multisampled`);
+        throw new ManifestValidationError(
+          'multisampled must be a boolean',
+          resolveErrPath(path, '.texture.multisampled')
+        );
       }
       const multisampled = Boolean(rawTexture.multisampled);
       if (multisampled && viewDimension !== '2d') {
         throw new ManifestValidationError(
           `multisampled texture must have viewDimension "2d", got ${JSON.stringify(viewDimension)}`,
-          `${path}.texture`
+          resolveErrPath(path, '.texture')
         );
       }
       entry.texture = { sampleType, viewDimension, multisampled };
     } else if (member === 'storageTexture') {
       if (!isPlainObject(rawStorageTexture)) {
-        throw new ManifestValidationError('storageTexture layout must be an object', `${path}.storageTexture`);
+        throw new ManifestValidationError(
+          'storageTexture layout must be an object',
+          resolveErrPath(path, '.storageTexture')
+        );
       }
       const access = rawStorageTexture.access !== undefined ? rawStorageTexture.access : 'write-only';
       if (typeof access !== 'string' || !VALID_STORAGE_TEXTURE_ACCESS.has(access)) {
         throw new ManifestValidationError(
           `invalid storageTexture access ${JSON.stringify(access)}`,
-          `${path}.storageTexture.access`
+          resolveErrPath(path, '.storageTexture.access')
         );
       }
       const format = rawStorageTexture.format;
       if (typeof format !== 'string' || format.length === 0) {
         throw new ManifestValidationError(
           'storageTexture format must be a non-empty string',
-          `${path}.storageTexture.format`
+          resolveErrPath(path, '.storageTexture.format')
         );
       }
       const viewDimension =
@@ -1152,13 +1547,16 @@
       ) {
         throw new ManifestValidationError(
           `invalid storageTexture viewDimension ${JSON.stringify(viewDimension)}`,
-          `${path}.storageTexture.viewDimension`
+          resolveErrPath(path, '.storageTexture.viewDimension')
         );
       }
       entry.storageTexture = { access, format, viewDimension };
     } else if (member === 'externalTexture') {
       if (!isPlainObject(rawExternalTexture)) {
-        throw new ManifestValidationError('externalTexture layout must be an object', `${path}.externalTexture`);
+        throw new ManifestValidationError(
+          'externalTexture layout must be an object',
+          resolveErrPath(path, '.externalTexture')
+        );
       }
       entry.externalTexture = {};
     }
@@ -1182,7 +1580,8 @@
       throw new ManifestValidationError('shifts must be an object', 'register_convention.shifts');
     }
     const shifts = { b: 0, t: 0, u: 0, s: 0 };
-    for (const key of ['b', 't', 'u', 's']) {
+    for (let i = 0; i < REGISTER_SHIFT_KEYS.length; i += 1) {
+      const key = REGISTER_SHIFT_KEYS[i];
       if (shiftsRaw[key] !== undefined) {
         if (!isNonNegativeInt(shiftsRaw[key])) {
           throw new ManifestValidationError(
@@ -1196,41 +1595,41 @@
     return { source, shifts };
   }
 
-  function parseHeapBindingSource(kind, rawHeap, path) {
+  function parseHeapBindingSource(kind, rawHeap, path, subPrefix) {
     if (!isPlainObject(rawHeap)) {
       throw new ManifestValidationError(
         kind === 'resource_heap' ? `${kind} must be an object or true` : `${kind} must be an object`,
-        path
+        resolveErrPath(path, subPrefix)
       );
     }
     if (!isNonNegativeInt(rawHeap.base_user_sgpr)) {
       throw new ManifestValidationError(
         `${kind}.base_user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawHeap.base_user_sgpr)}`,
-        `${path}.base_user_sgpr`
+        resolveErrPath(path, `${subPrefix}.base_user_sgpr`)
       );
     }
     if (!isNonNegativeInt(rawHeap.stride) || rawHeap.stride <= 0) {
       throw new ManifestValidationError(
         `${kind}.stride must be a positive uint32 safe integer (> 0), got ${JSON.stringify(rawHeap.stride)}`,
-        `${path}.stride`
+        resolveErrPath(path, `${subPrefix}.stride`)
       );
     }
     if (!isPlainObject(rawHeap.index)) {
       throw new ManifestValidationError(
         `${kind}.index must be an object with user_sgpr and shift`,
-        `${path}.index`
+        resolveErrPath(path, `${subPrefix}.index`)
       );
     }
     if (!isNonNegativeInt(rawHeap.index.user_sgpr)) {
       throw new ManifestValidationError(
         `${kind}.index.user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawHeap.index.user_sgpr)}`,
-        `${path}.index.user_sgpr`
+        resolveErrPath(path, `${subPrefix}.index.user_sgpr`)
       );
     }
     if (!isNonNegativeInt(rawHeap.index.shift) || rawHeap.index.shift > MAX_HEAP_INDEX_SHIFT) {
       throw new ManifestValidationError(
         `${kind}.index.shift must be an integer in 0..${MAX_HEAP_INDEX_SHIFT}, got ${JSON.stringify(rawHeap.index.shift)}`,
-        `${path}.index.shift`
+        resolveErrPath(path, `${subPrefix}.index.shift`)
       );
     }
     return {
@@ -1242,15 +1641,18 @@
     };
   }
 
-  function parseInlineSamplerBindingSource(rawInlineSampler, path) {
+  function parseInlineSamplerBindingSource(rawInlineSampler, path, subPrefix) {
     if (!isPlainObject(rawInlineSampler)) {
-      throw new ManifestValidationError('inline_sampler must be an object', path);
+      throw new ManifestValidationError(
+        'inline_sampler must be an object',
+        resolveErrPath(path, subPrefix)
+      );
     }
     const rawWords = rawInlineSampler.sdwords;
     if (!Array.isArray(rawWords) || rawWords.length !== INLINE_SAMPLER_SDWORD_COUNT) {
       throw new ManifestValidationError(
         `inline_sampler.sdwords must be an array of ${INLINE_SAMPLER_SDWORD_COUNT} unsigned 32-bit integers`,
-        `${path}.sdwords`
+        resolveErrPath(path, `${subPrefix}.sdwords`)
       );
     }
     const sdwords = new Array(INLINE_SAMPLER_SDWORD_COUNT);
@@ -1259,7 +1661,7 @@
       if (!isNonNegativeInt(w)) {
         throw new ManifestValidationError(
           `inline_sampler.sdwords[${i}] must be an unsigned 32-bit integer (0..0xFFFFFFFF), got ${JSON.stringify(w)}`,
-          `${path}.sdwords[${i}]`
+          resolveErrPath(path, `${subPrefix}.sdwords[${i}]`)
         );
       }
       sdwords[i] = w;
@@ -1270,25 +1672,37 @@
     };
   }
 
-  function parseCbvDwordSpec(rawBody, path) {
+  function parseCbvDwordSpec(rawBody, path, subPrefix) {
     if (!isPlainObject(rawBody)) {
-      throw new ManifestValidationError('CBV dword descriptor must be an object', path);
+      throw new ManifestValidationError(
+        'CBV dword descriptor must be an object',
+        resolveErrPath(path, subPrefix)
+      );
     }
     const rawCbv = rawBody.cbv;
     if (!isPlainObject(rawCbv)) {
-      throw new ManifestValidationError('cbv must be an object', `${path}.cbv`);
+      throw new ManifestValidationError(
+        'cbv must be an object',
+        resolveErrPath(path, `${subPrefix}.cbv`)
+      );
     }
     if (!isNonNegativeInt(rawCbv.user_sgpr)) {
       throw new ManifestValidationError(
         `cbv.user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawCbv.user_sgpr)}`,
-        `${path}.cbv.user_sgpr`
+        resolveErrPath(path, `${subPrefix}.cbv.user_sgpr`)
       );
     }
     if (hasOwn(rawCbv, 'root_descriptor') && typeof rawCbv.root_descriptor !== 'boolean') {
-      throw new ManifestValidationError('cbv.root_descriptor must be a boolean', `${path}.cbv.root_descriptor`);
+      throw new ManifestValidationError(
+        'cbv.root_descriptor must be a boolean',
+        resolveErrPath(path, `${subPrefix}.cbv.root_descriptor`)
+      );
     }
     if (hasOwn(rawCbv, 'root_constants') && typeof rawCbv.root_constants !== 'boolean') {
-      throw new ManifestValidationError('cbv.root_constants must be a boolean', `${path}.cbv.root_constants`);
+      throw new ManifestValidationError(
+        'cbv.root_constants must be a boolean',
+        resolveErrPath(path, `${subPrefix}.cbv.root_constants`)
+      );
     }
     const isRootDesc = rawCbv.root_descriptor === true;
     const isRootConsts = rawCbv.root_constants === true;
@@ -1297,7 +1711,7 @@
     if (modeCount !== 1) {
       throw new ManifestValidationError(
         'cbv must specify exactly one of root_descriptor: true, root_constants: true, or table_byte_offset',
-        `${path}.cbv`
+        resolveErrPath(path, `${subPrefix}.cbv`)
       );
     }
     let cbv;
@@ -1309,7 +1723,7 @@
       if (!isNonNegativeInt(rawCbv.table_byte_offset)) {
         throw new ManifestValidationError(
           `cbv.table_byte_offset must be a non-negative uint32 safe integer, got ${JSON.stringify(rawCbv.table_byte_offset)}`,
-          `${path}.cbv.table_byte_offset`
+          resolveErrPath(path, `${subPrefix}.cbv.table_byte_offset`)
         );
       }
       cbv = {
@@ -1322,7 +1736,7 @@
     if (!isNonNegativeInt(rawBody.byte_offset) || rawBody.byte_offset % 4 !== 0) {
       throw new ManifestValidationError(
         `byte_offset must be a dword-aligned non-negative uint32 integer, got ${JSON.stringify(rawBody.byte_offset)}`,
-        `${path}.byte_offset`
+        resolveErrPath(path, `${subPrefix}.byte_offset`)
       );
     }
     let bitOffset = 0;
@@ -1330,7 +1744,7 @@
       if (!isNonNegativeInt(rawBody.bit_offset) || rawBody.bit_offset > MAX_HEAP_INDEX_SHIFT) {
         throw new ManifestValidationError(
           `bit_offset must be an integer in 0..${MAX_HEAP_INDEX_SHIFT}, got ${JSON.stringify(rawBody.bit_offset)}`,
-          `${path}.bit_offset`
+          resolveErrPath(path, `${subPrefix}.bit_offset`)
         );
       }
       bitOffset = rawBody.bit_offset;
@@ -1340,7 +1754,7 @@
       if (!isNonNegativeInt(rawBody.mask) || rawBody.mask === 0) {
         throw new ManifestValidationError(
           `mask must be a non-zero uint32 integer, got ${JSON.stringify(rawBody.mask)}`,
-          `${path}.mask`
+          resolveErrPath(path, `${subPrefix}.mask`)
         );
       }
       mask = rawBody.mask;
@@ -1353,15 +1767,15 @@
     };
   }
 
-  function parseCbvIndexedHeapBindingSource(kind, rawBody, path) {
+  function parseCbvIndexedHeapBindingSource(kind, rawBody, path, subPrefix) {
     if (!isPlainObject(rawBody)) {
-      throw new ManifestValidationError(`${kind} must be an object`, path);
+      throw new ManifestValidationError(`${kind} must be an object`, resolveErrPath(path, subPrefix));
     }
-    const spec = parseCbvDwordSpec(rawBody, path);
+    const spec = parseCbvDwordSpec(rawBody, path, subPrefix);
     if (!isNonNegativeInt(rawBody.shift) || rawBody.shift > MAX_HEAP_INDEX_SHIFT) {
       throw new ManifestValidationError(
         `${kind}.shift must be an integer in 0..${MAX_HEAP_INDEX_SHIFT}, got ${JSON.stringify(rawBody.shift)}`,
-        `${path}.shift`
+        resolveErrPath(path, `${subPrefix}.shift`)
       );
     }
     let stride = 0;
@@ -1369,7 +1783,7 @@
       if (!isNonNegativeInt(rawBody.stride)) {
         throw new ManifestValidationError(
           `${kind}.stride must be a non-negative uint32 integer, got ${JSON.stringify(rawBody.stride)}`,
-          `${path}.stride`
+          resolveErrPath(path, `${subPrefix}.stride`)
         );
       }
       stride = rawBody.stride;
@@ -1390,9 +1804,9 @@
     return out;
   }
 
-  function parseLaneIndexedHeapBindingSource(kind, rawBody, path) {
+  function parseLaneIndexedHeapBindingSource(kind, rawBody, path, subPrefix) {
     if (!isPlainObject(rawBody)) {
-      throw new ManifestValidationError(`${kind} must be an object`, path);
+      throw new ManifestValidationError(`${kind} must be an object`, resolveErrPath(path, subPrefix));
     }
     if (
       !isNonNegativeInt(rawBody.max_count) ||
@@ -1401,13 +1815,13 @@
     ) {
       throw new ManifestValidationError(
         `${kind}.max_count must be an integer in 1..${MAX_LANE_INDEXED_WINDOW}, got ${JSON.stringify(rawBody.max_count)}`,
-        `${path}.max_count`
+        resolveErrPath(path, `${subPrefix}.max_count`)
       );
     }
     if (!isNonNegativeInt(rawBody.shift) || rawBody.shift > MAX_HEAP_INDEX_SHIFT) {
       throw new ManifestValidationError(
         `${kind}.shift must be an integer in 0..${MAX_HEAP_INDEX_SHIFT}, got ${JSON.stringify(rawBody.shift)}`,
-        `${path}.shift`
+        resolveErrPath(path, `${subPrefix}.shift`)
       );
     }
     let stride = 0;
@@ -1415,14 +1829,14 @@
       if (!isNonNegativeInt(rawBody.stride)) {
         throw new ManifestValidationError(
           `${kind}.stride must be a non-negative uint32 integer, got ${JSON.stringify(rawBody.stride)}`,
-          `${path}.stride`
+          resolveErrPath(path, `${subPrefix}.stride`)
         );
       }
       stride = rawBody.stride;
     }
     let windowBase = null;
     if (rawBody.window_base !== undefined && rawBody.window_base !== null) {
-      windowBase = parseCbvDwordSpec(rawBody.window_base, `${path}.window_base`);
+      windowBase = parseCbvDwordSpec(rawBody.window_base, path, `${subPrefix}.window_base`);
     }
     return {
       kind,
@@ -1436,7 +1850,7 @@
 
   function parseMeshOutputLayout(rawMesh, path) {
     if (!isPlainObject(rawMesh)) {
-      throw new ManifestValidationError('mesh_output must be an object', path);
+      throw new ManifestValidationError('mesh_output must be an object', resolveErrPath(path));
     }
     const maxVertices =
       rawMesh.max_vertices !== undefined ? rawMesh.max_vertices : rawMesh.maxVertices;
@@ -1449,13 +1863,13 @@
     if (!isNonNegativeInt(maxVertices) || maxVertices < 1 || maxVertices > MAX_MESH_VERTICES) {
       throw new ManifestValidationError(
         `mesh_output.max_vertices must be an integer in 1..${MAX_MESH_VERTICES}, got ${JSON.stringify(maxVertices)}`,
-        `${path}.max_vertices`
+        resolveErrPath(path, '.max_vertices')
       );
     }
     if (!isNonNegativeInt(maxPrimitives) || maxPrimitives < 1 || maxPrimitives > MAX_MESH_PRIMITIVES) {
       throw new ManifestValidationError(
         `mesh_output.max_primitives must be an integer in 1..${MAX_MESH_PRIMITIVES}, got ${JSON.stringify(maxPrimitives)}`,
-        `${path}.max_primitives`
+        resolveErrPath(path, '.max_primitives')
       );
     }
     if (
@@ -1466,7 +1880,7 @@
     ) {
       throw new ManifestValidationError(
         `mesh_output.vertex_words must be 4 + 4 * n (4..${maxVertexWords}), got ${JSON.stringify(vertexWords)}`,
-        `${path}.vertex_words`
+        resolveErrPath(path, '.vertex_words')
       );
     }
     return Object.freeze({
@@ -1499,7 +1913,7 @@
    * Returns `null` when `rawSource` is `undefined` or `null`.
    *
    * @param {unknown} rawSource
-   * @param {string} [path]
+   * @param {string | object} [path]
    * @param {{ version?: number, bindingKind?: string | null }} [options]
    * @returns {object | null}
    */
@@ -1508,7 +1922,7 @@
       return null;
     }
     if (!isPlainObject(rawSource)) {
-      throw new ManifestValidationError('binding source must be an object or null', path);
+      throw new ManifestValidationError('binding source must be an object or null', resolveErrPath(path));
     }
 
     const version =
@@ -1536,7 +1950,7 @@
     if (hasSamplerHeap && hasResourceHeap) {
       throw new ManifestValidationError(
         'binding source cannot define both sampler_heap and resource_heap',
-        path
+        resolveErrPath(path)
       );
     }
 
@@ -1559,14 +1973,14 @@
       ) {
         throw new ManifestValidationError(
           'resource_heap source cannot be combined with other binding source fields',
-          path
+          resolveErrPath(path)
         );
       }
       if (hasUserSgpr) {
         if (!isNonNegativeInt(rawSource.user_sgpr)) {
           throw new ManifestValidationError(
             `user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawSource.user_sgpr)}`,
-            `${path}.user_sgpr`
+            resolveErrPath(path, '.user_sgpr')
           );
         }
         return {
@@ -1594,17 +2008,22 @@
       ) {
         throw new ManifestValidationError(
           `${heapKey} source cannot be combined with other binding source fields`,
-          path
+          resolveErrPath(path)
         );
       }
-      return parseHeapBindingSource(heapKey, rawSource[heapKey], `${path}.${heapKey}`);
+      return parseHeapBindingSource(
+        heapKey,
+        rawSource[heapKey],
+        path,
+        hasSamplerHeap ? '.sampler_heap' : '.resource_heap'
+      );
     }
 
     if (hasCbvSamplerHeap || hasCbvResourceHeap) {
       if (hasCbvSamplerHeap && hasCbvResourceHeap) {
         throw new ManifestValidationError(
           'binding source cannot define both cbv_indexed_sampler_heap and cbv_indexed_resource_heap',
-          path
+          resolveErrPath(path)
         );
       }
       const key = hasCbvSamplerHeap ? 'cbv_indexed_sampler_heap' : 'cbv_indexed_resource_heap';
@@ -1622,17 +2041,22 @@
       ) {
         throw new ManifestValidationError(
           `${key} source cannot be combined with other binding source fields`,
-          path
+          resolveErrPath(path)
         );
       }
-      return parseCbvIndexedHeapBindingSource(key, rawSource[key], `${path}.${key}`);
+      return parseCbvIndexedHeapBindingSource(
+        key,
+        rawSource[key],
+        path,
+        hasCbvSamplerHeap ? '.cbv_indexed_sampler_heap' : '.cbv_indexed_resource_heap'
+      );
     }
 
     if (hasLaneSamplerHeap || hasLaneResourceHeap) {
       if (hasLaneSamplerHeap && hasLaneResourceHeap) {
         throw new ManifestValidationError(
           'binding source cannot define both lane_indexed_sampler_heap and lane_indexed_resource_heap',
-          path
+          resolveErrPath(path)
         );
       }
       const key = hasLaneSamplerHeap ? 'lane_indexed_sampler_heap' : 'lane_indexed_resource_heap';
@@ -1648,10 +2072,15 @@
       ) {
         throw new ManifestValidationError(
           `${key} source cannot be combined with other binding source fields`,
-          path
+          resolveErrPath(path)
         );
       }
-      return parseLaneIndexedHeapBindingSource(key, rawSource[key], `${path}.${key}`);
+      return parseLaneIndexedHeapBindingSource(
+        key,
+        rawSource[key],
+        path,
+        hasLaneSamplerHeap ? '.lane_indexed_sampler_heap' : '.lane_indexed_resource_heap'
+      );
     }
 
     if (hasInlineSampler) {
@@ -1666,10 +2095,10 @@
       ) {
         throw new ManifestValidationError(
           'inline_sampler source cannot be combined with other binding source fields',
-          path
+          resolveErrPath(path)
         );
       }
-      return parseInlineSamplerBindingSource(rawSource.inline_sampler, `${path}.inline_sampler`);
+      return parseInlineSamplerBindingSource(rawSource.inline_sampler, path, '.inline_sampler');
     }
 
     if (hasRtArena) {
@@ -1683,11 +2112,11 @@
       ) {
         throw new ManifestValidationError(
           'rt_arena source cannot be combined with other binding source fields',
-          path
+          resolveErrPath(path)
         );
       }
       if (rawSource.rt_arena !== true) {
-        throw new ManifestValidationError('rt_arena source must be true', `${path}.rt_arena`);
+        throw new ManifestValidationError('rt_arena source must be true', resolveErrPath(path, '.rt_arena'));
       }
       return {
         kind: 'rt_arena',
@@ -1705,7 +2134,7 @@
       ) {
         throw new ManifestValidationError(
           'unresolved source cannot be combined with other binding source fields',
-          path
+          resolveErrPath(path)
         );
       }
       const rawUnresolved = rawSource.unresolved;
@@ -1714,13 +2143,13 @@
       if (version < STAGE_REFLECTION_VERSION_UNRESOLVED || !marked) {
         throw new ManifestValidationError(
           'unresolved source needs "unresolved": true or a non-empty reason string, and version >= 3',
-          `${path}.unresolved`
+          resolveErrPath(path, '.unresolved')
         );
       }
       if (bindingKind === 'storage' || bindingKind === 'storage_texture') {
         throw new ManifestValidationError(
           `a ${bindingKind} binding cannot have an unresolved source`,
-          `${path}.unresolved`
+          resolveErrPath(path, '.unresolved')
         );
       }
       return {
@@ -1734,13 +2163,13 @@
       if (hasUserSgpr || hasTableByteOffset || hasRootConstants || hasRootDescriptor) {
         throw new ManifestValidationError(
           'static_sampler source cannot be combined with user_sgpr source fields',
-          path
+          resolveErrPath(path)
         );
       }
       if (!isNonNegativeInt(rawSource.static_sampler)) {
         throw new ManifestValidationError(
           `static_sampler must be a non-negative uint32 safe integer, got ${JSON.stringify(rawSource.static_sampler)}`,
-          `${path}.static_sampler`
+          resolveErrPath(path, '.static_sampler')
         );
       }
       return {
@@ -1753,19 +2182,19 @@
       if (!isNonNegativeInt(rawSource.user_sgpr)) {
         throw new ManifestValidationError(
           `user_sgpr must be a non-negative uint32 safe integer, got ${JSON.stringify(rawSource.user_sgpr)}`,
-          `${path}.user_sgpr`
+          resolveErrPath(path, '.user_sgpr')
         );
       }
       if (hasRootConstants && typeof rawSource.root_constants !== 'boolean') {
         throw new ManifestValidationError(
           'root_constants must be a boolean',
-          `${path}.root_constants`
+          resolveErrPath(path, '.root_constants')
         );
       }
       if (hasRootDescriptor && typeof rawSource.root_descriptor !== 'boolean') {
         throw new ManifestValidationError(
           'root_descriptor must be a boolean',
-          `${path}.root_descriptor`
+          resolveErrPath(path, '.root_descriptor')
         );
       }
 
@@ -1777,7 +2206,7 @@
         if (isRootDescriptor || isTable) {
           throw new ManifestValidationError(
             'user_sgpr source must specify exactly one of table_byte_offset, root_constants: true, or root_descriptor: true',
-            path
+            resolveErrPath(path)
           );
         }
         return {
@@ -1790,7 +2219,7 @@
           if (!isNonNegativeInt(rawSource.table_byte_offset)) {
             throw new ManifestValidationError(
               `bad root_descriptor table_byte_offset ${JSON.stringify(rawSource.table_byte_offset)}`,
-              `${path}.table_byte_offset`
+              resolveErrPath(path, '.table_byte_offset')
             );
           }
           return {
@@ -1808,13 +2237,13 @@
       if (!isTable) {
         throw new ManifestValidationError(
           'user_sgpr source must specify exactly one of table_byte_offset, root_constants: true, or root_descriptor: true',
-          path
+          resolveErrPath(path)
         );
       }
       if (!isNonNegativeInt(rawSource.table_byte_offset)) {
         throw new ManifestValidationError(
           `table_byte_offset must be a non-negative uint32 safe integer, got ${JSON.stringify(rawSource.table_byte_offset)}`,
-          `${path}.table_byte_offset`
+          resolveErrPath(path, '.table_byte_offset')
         );
       }
       return {
@@ -1827,56 +2256,62 @@
     if (hasTableByteOffset || hasRootConstants || hasRootDescriptor) {
       throw new ManifestValidationError(
         'binding source requires user_sgpr alongside table_byte_offset, root_constants, or root_descriptor',
-        path
+        resolveErrPath(path)
       );
     }
 
     throw new ManifestValidationError(
       'unrecognized binding source (expected sampler_heap, resource_heap, cbv_indexed_*_heap, lane_indexed_*_heap, inline_sampler, unresolved, rt_arena, static_sampler, or user_sgpr)',
-      path
+      resolveErrPath(path)
     );
   }
 
   function parseBindingRecord(raw, path) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('binding record must be an object', path);
+      throw new ManifestValidationError('binding record must be an object', resolveErrPath(path));
     }
     if (!isNonNegativeInt(raw.group)) {
-      throw new ManifestValidationError(`invalid group ${JSON.stringify(raw.group)}`, `${path}.group`);
+      throw new ManifestValidationError(
+        `invalid group ${JSON.stringify(raw.group)}`,
+        resolveErrPath(path, '.group')
+      );
     }
     if (!isNonNegativeInt(raw.binding)) {
-      throw new ManifestValidationError(`invalid binding ${JSON.stringify(raw.binding)}`, `${path}.binding`);
+      throw new ManifestValidationError(
+        `invalid binding ${JSON.stringify(raw.binding)}`,
+        resolveErrPath(path, '.binding')
+      );
     }
     if (raw.name !== undefined && raw.name !== null && typeof raw.name !== 'string') {
-      throw new ManifestValidationError('name must be a string or null', `${path}.name`);
+      throw new ManifestValidationError('name must be a string or null', resolveErrPath(path, '.name'));
     }
     const resource = raw.resource;
     if (typeof resource !== 'string' || !VALID_RESOURCE_KINDS.has(resource)) {
       throw new ManifestValidationError(
         `invalid resource kind ${JSON.stringify(resource)}`,
-        `${path}.resource`
+        resolveErrPath(path, '.resource')
       );
     }
     const inLayout = raw.in_layout !== undefined ? raw.in_layout : true;
     if (typeof inLayout !== 'boolean') {
-      throw new ManifestValidationError('in_layout must be a boolean', `${path}.in_layout`);
+      throw new ManifestValidationError('in_layout must be a boolean', resolveErrPath(path, '.in_layout'));
     }
 
     let register = null;
     if (raw.register !== undefined && raw.register !== null) {
       if (!isPlainObject(raw.register)) {
-        throw new ManifestValidationError('register must be an object or null', `${path}.register`);
+        throw new ManifestValidationError('register must be an object or null', resolveErrPath(path, '.register'));
       }
       if (typeof raw.register.class !== 'string' || !VALID_REGISTER_CLASSES.has(raw.register.class)) {
         throw new ManifestValidationError(
           `invalid register class ${JSON.stringify(raw.register.class)}`,
-          `${path}.register.class`
+          resolveErrPath(path, '.register.class')
         );
       }
       if (!isNonNegativeInt(raw.register.index) || !isNonNegativeInt(raw.register.space)) {
         throw new ManifestValidationError(
           'register index and space must be non-negative integers',
-          `${path}.register`
+          resolveErrPath(path, '.register')
         );
       }
       register = {
@@ -1889,35 +2324,50 @@
     let spirv = null;
     if (raw.spirv !== undefined && raw.spirv !== null) {
       if (!isPlainObject(raw.spirv)) {
-        throw new ManifestValidationError('spirv must be an object or null', `${path}.spirv`);
+        throw new ManifestValidationError('spirv must be an object or null', resolveErrPath(path, '.spirv'));
       }
       if (!isNonNegativeInt(raw.spirv.set) || !isNonNegativeInt(raw.spirv.binding)) {
-        throw new ManifestValidationError('spirv set and binding must be non-negative integers', `${path}.spirv`);
+        throw new ManifestValidationError(
+          'spirv set and binding must be non-negative integers',
+          resolveErrPath(path, '.spirv')
+        );
       }
       spirv = { set: raw.spirv.set, binding: raw.spirv.binding };
     }
 
     const rootConstants = raw.root_constants !== undefined ? raw.root_constants : false;
     if (typeof rootConstants !== 'boolean') {
-      throw new ManifestValidationError('root_constants must be a boolean', `${path}.root_constants`);
+      throw new ManifestValidationError('root_constants must be a boolean', resolveErrPath(path, '.root_constants'));
     }
 
     let bindingArray = null;
     if (raw.binding_array !== undefined && raw.binding_array !== null) {
       if (!isPlainObject(raw.binding_array)) {
-        throw new ManifestValidationError('binding_array must be an object or null', `${path}.binding_array`);
+        throw new ManifestValidationError(
+          'binding_array must be an object or null',
+          resolveErrPath(path, '.binding_array')
+        );
       }
       const count = raw.binding_array.count;
       if (count !== null && !isNonNegativeInt(count)) {
         throw new ManifestValidationError(
           'binding_array.count must be a non-negative integer or null',
-          `${path}.binding_array.count`
+          resolveErrPath(path, '.binding_array.count')
         );
       }
       bindingArray = { count };
     }
 
-    const source = parseBindingSource(raw.source, `${path}.source`);
+    let source = null;
+    if (raw.source !== undefined && raw.source !== null) {
+      if (path && typeof path === 'object') {
+        path.sub = 'source';
+        source = parseBindingSource(raw.source, path);
+        path.sub = null;
+      } else {
+        source = parseBindingSource(raw.source, `${path}.source`);
+      }
+    }
 
     let minBindingSizeBytes = null;
     const rawMinBindingSizeBytes =
@@ -1928,7 +2378,7 @@
       if (!isNonNegativeInt(rawMinBindingSizeBytes)) {
         throw new ManifestValidationError(
           `min_binding_size_bytes must be a non-negative uint32 safe integer, got ${JSON.stringify(rawMinBindingSizeBytes)}`,
-          `${path}.min_binding_size_bytes`
+          resolveErrPath(path, '.min_binding_size_bytes')
         );
       }
       minBindingSizeBytes = rawMinBindingSizeBytes;
@@ -1944,7 +2394,7 @@
       ) {
         throw new ManifestValidationError(
           `storage_format must be a non-empty string or non-negative integer, got ${JSON.stringify(rawStorageFormat)}`,
-          `${path}.storage_format`
+          resolveErrPath(path, '.storage_format')
         );
       }
       storageFormat = rawStorageFormat;
@@ -1974,16 +2424,19 @@
 
   function parseVertexInput(raw, path) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('vertex_input must be an object', path);
+      throw new ManifestValidationError('vertex_input must be an object', resolveErrPath(path));
     }
     if (!isNonNegativeInt(raw.location)) {
-      throw new ManifestValidationError(`invalid location ${JSON.stringify(raw.location)}`, `${path}.location`);
+      throw new ManifestValidationError(
+        `invalid location ${JSON.stringify(raw.location)}`,
+        resolveErrPath(path, '.location')
+      );
     }
     if (raw.type !== undefined && typeof raw.type !== 'string') {
-      throw new ManifestValidationError('type must be a string', `${path}.type`);
+      throw new ManifestValidationError('type must be a string', resolveErrPath(path, '.type'));
     }
     if (raw.format !== undefined && raw.format !== null && typeof raw.format !== 'string') {
-      throw new ManifestValidationError('format must be a string or null', `${path}.format`);
+      throw new ManifestValidationError('format must be a string or null', resolveErrPath(path, '.format'));
     }
     return {
       location: raw.location,
@@ -1994,13 +2447,16 @@
 
   function parseFragmentOutput(raw, path) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('fragment_output must be an object', path);
+      throw new ManifestValidationError('fragment_output must be an object', resolveErrPath(path));
     }
     if (!isNonNegativeInt(raw.location)) {
-      throw new ManifestValidationError(`invalid location ${JSON.stringify(raw.location)}`, `${path}.location`);
+      throw new ManifestValidationError(
+        `invalid location ${JSON.stringify(raw.location)}`,
+        resolveErrPath(path, '.location')
+      );
     }
     if (typeof raw.type !== 'string' || raw.type.length === 0) {
-      throw new ManifestValidationError('type must be a non-empty string', `${path}.type`);
+      throw new ManifestValidationError('type must be a non-empty string', resolveErrPath(path, '.type'));
     }
     return {
       location: raw.location,
@@ -2010,19 +2466,19 @@
 
   function parseLoweringNeed(raw, path) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('requires_lowering item must be an object', path);
+      throw new ManifestValidationError('requires_lowering item must be an object', resolveErrPath(path));
     }
     if (typeof raw.kind !== 'string' || raw.kind.length === 0) {
-      throw new ManifestValidationError('kind must be a non-empty string', `${path}.kind`);
+      throw new ManifestValidationError('kind must be a non-empty string', resolveErrPath(path, '.kind'));
     }
     if (raw.group !== undefined && raw.group !== null && !isNonNegativeInt(raw.group)) {
-      throw new ManifestValidationError('group must be a non-negative integer or null', `${path}.group`);
+      throw new ManifestValidationError('group must be a non-negative integer or null', resolveErrPath(path, '.group'));
     }
     if (raw.binding !== undefined && raw.binding !== null && !isNonNegativeInt(raw.binding)) {
-      throw new ManifestValidationError('binding must be a non-negative integer or null', `${path}.binding`);
+      throw new ManifestValidationError('binding must be a non-negative integer or null', resolveErrPath(path, '.binding'));
     }
     if (typeof raw.detail !== 'string') {
-      throw new ManifestValidationError('detail must be a string', `${path}.detail`);
+      throw new ManifestValidationError('detail must be a string', resolveErrPath(path, '.detail'));
     }
     return {
       kind: raw.kind,
@@ -2034,20 +2490,26 @@
 
   function parseLimitViolation(raw, path) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('limit_violation item must be an object', path);
+      throw new ManifestValidationError('limit_violation item must be an object', resolveErrPath(path));
     }
     if (typeof raw.limit !== 'string' || raw.limit.length === 0) {
-      throw new ManifestValidationError('limit must be a non-empty string', `${path}.limit`);
+      throw new ManifestValidationError('limit must be a non-empty string', resolveErrPath(path, '.limit'));
     }
     let stage = null;
     if (raw.stage !== undefined && raw.stage !== null) {
-      stage = validateStageName(raw.stage, `${path}.stage`);
+      if (path && typeof path === 'object') {
+        path.sub = 'stage';
+        stage = validateStageName(raw.stage, path);
+        path.sub = null;
+      } else {
+        stage = validateStageName(raw.stage, `${path}.stage`);
+      }
     }
     if (typeof raw.count !== 'number' || !Number.isInteger(raw.count) || raw.count < 0) {
-      throw new ManifestValidationError('count must be a non-negative integer', `${path}.count`);
+      throw new ManifestValidationError('count must be a non-negative integer', resolveErrPath(path, '.count'));
     }
     if (typeof raw.max !== 'number' || !Number.isInteger(raw.max) || raw.max < 0) {
-      throw new ManifestValidationError('max must be a non-negative integer', `${path}.max`);
+      throw new ManifestValidationError('max must be a non-negative integer', resolveErrPath(path, '.max'));
     }
     return {
       limit: raw.limit,
@@ -2076,10 +2538,13 @@
     }
 
     if (rawMode !== undefined && rawMode !== null) {
+      if (rawMode === 'vertex_index' || rawMode === 'attributes') {
+        return rawMode;
+      }
       if (typeof rawMode !== 'string' || rawMode.trim().length === 0) {
         throw new ManifestValidationError(
           `vertex_input_mode must be a non-empty string, got ${JSON.stringify(rawMode)}`,
-          `${path}.vertex_input_mode`
+          resolveErrPath(path, '.vertex_input_mode')
         );
       }
       return rawMode.trim().toLowerCase();
@@ -2089,6 +2554,16 @@
       return vertexInputs.length === 0 ? 'vertex_index' : 'attributes';
     }
     return null;
+  }
+
+  function addShaderToNameIndex(shadersByName, key, shaderRecord) {
+    let list = shadersByName.get(key);
+    if (!list) {
+      list = [shaderRecord];
+      shadersByName.set(key, list);
+    } else {
+      list.push(shaderRecord);
+    }
   }
 
   /**
@@ -2125,6 +2600,7 @@
     }
 
     const registerConvention = parseRegisterConvention(raw.register_convention);
+    const pathCtx = { section: '', key: '', field: null, index: -1, sub: null };
 
     // 1. Parse bind_group_layouts table
     const bindGroupLayouts = new Map();
@@ -2133,30 +2609,51 @@
       if (!isPlainObject(raw.bind_group_layouts)) {
         throw new ManifestValidationError('bind_group_layouts must be an object', 'bind_group_layouts');
       }
-      for (const [rawId, rawBgl] of Object.entries(raw.bind_group_layouts)) {
-        const bglPath = `bind_group_layouts[${JSON.stringify(rawId)}]`;
-        const { hash: id, hashHex: idHex } = validateHashKey(rawId, bglPath);
+      const rawBglMap = raw.bind_group_layouts;
+      pathCtx.section = 'bind_group_layouts';
+      const seenBindings = new Set();
+      for (const rawId in rawBglMap) {
+        if (!hasOwn(rawBglMap, rawId)) continue;
+        const rawBgl = rawBglMap[rawId];
+        pathCtx.key = rawId;
+        pathCtx.field = null;
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        const { hash: id, hashHex: idHex } = validateHashKey(rawId, pathCtx);
         if (bindGroupLayoutsByBigInt.has(id)) {
-          throw new ManifestValidationError(`duplicate bind group layout id ${idHex}`, bglPath);
+          throw new ManifestValidationError(`duplicate bind group layout id ${idHex}`, resolveErrPath(pathCtx));
         }
         if (!isPlainObject(rawBgl) || !Array.isArray(rawBgl.entries)) {
-          throw new ManifestValidationError('bind group layout must be an object with an "entries" array', bglPath);
+          throw new ManifestValidationError(
+            'bind group layout must be an object with an "entries" array',
+            resolveErrPath(pathCtx)
+          );
         }
 
-        const seenBindings = new Set();
-        const entries = new Array(rawBgl.entries.length);
-        for (let i = 0; i < rawBgl.entries.length; i += 1) {
-          const entry = normalizeLayoutEntry(rawBgl.entries[i], `${bglPath}.entries[${i}]`);
+        seenBindings.clear();
+        const rawEntries = rawBgl.entries;
+        const entriesLen = rawEntries.length;
+        const entries = entriesLen > 0 ? new Array(entriesLen) : EMPTY_ARRAY;
+        let isSorted = true;
+        pathCtx.field = 'entries';
+        for (let i = 0; i < entriesLen; i += 1) {
+          pathCtx.index = i;
+          const entry = normalizeLayoutEntry(rawEntries[i], pathCtx);
           if (seenBindings.has(entry.binding)) {
             throw new ManifestValidationError(
               `duplicate binding index ${entry.binding}`,
-              `${bglPath}.entries[${i}]`
+              resolveErrPath(pathCtx)
             );
           }
           seenBindings.add(entry.binding);
+          if (i > 0 && entry.binding < entries[i - 1].binding) {
+            isSorted = false;
+          }
           entries[i] = entry;
         }
-        entries.sort((a, b) => a.binding - b.binding);
+        if (entriesLen > 1 && !isSorted) {
+          entries.sort((a, b) => a.binding - b.binding);
+        }
 
         const normalizedBgl = { id, idHex, entries };
         bindGroupLayouts.set(idHex, normalizedBgl);
@@ -2171,28 +2668,35 @@
       if (!isPlainObject(raw.pipeline_layouts)) {
         throw new ManifestValidationError('pipeline_layouts must be an object', 'pipeline_layouts');
       }
-      for (const [rawId, rawPl] of Object.entries(raw.pipeline_layouts)) {
-        const plPath = `pipeline_layouts[${JSON.stringify(rawId)}]`;
-        const { hash: id, hashHex: idHex } = validateHashKey(rawId, plPath);
+      const rawPlMap = raw.pipeline_layouts;
+      pathCtx.section = 'pipeline_layouts';
+      for (const rawId in rawPlMap) {
+        if (!hasOwn(rawPlMap, rawId)) continue;
+        const rawPl = rawPlMap[rawId];
+        pathCtx.key = rawId;
+        pathCtx.field = null;
+        pathCtx.index = -1;
+        pathCtx.sub = null;
+        const { hash: id, hashHex: idHex } = validateHashKey(rawId, pathCtx);
         if (pipelineLayoutsByBigInt.has(id)) {
-          throw new ManifestValidationError(`duplicate pipeline layout id ${idHex}`, plPath);
+          throw new ManifestValidationError(`duplicate pipeline layout id ${idHex}`, resolveErrPath(pathCtx));
         }
         if (!isPlainObject(rawPl) || !Array.isArray(rawPl.bindGroupLayouts)) {
           throw new ManifestValidationError(
             'pipeline layout must be an object with a "bindGroupLayouts" array',
-            plPath
+            resolveErrPath(pathCtx)
           );
         }
-        const bglIdHexes = new Array(rawPl.bindGroupLayouts.length);
-        for (let g = 0; g < rawPl.bindGroupLayouts.length; g += 1) {
-          const { hashHex: bglHex } = validateHashKey(
-            rawPl.bindGroupLayouts[g],
-            `${plPath}.bindGroupLayouts[${g}]`
-          );
+        const rawPlBgls = rawPl.bindGroupLayouts;
+        const bglIdHexes = new Array(rawPlBgls.length);
+        pathCtx.field = 'bindGroupLayouts';
+        for (let g = 0; g < rawPlBgls.length; g += 1) {
+          pathCtx.index = g;
+          const { hashHex: bglHex } = validateHashKey(rawPlBgls[g], pathCtx);
           if (!bindGroupLayouts.has(bglHex)) {
             throw new ManifestValidationError(
               `references unknown bind_group_layout ${bglHex}`,
-              `${plPath}.bindGroupLayouts[${g}]`
+              resolveErrPath(pathCtx)
             );
           }
           bglIdHexes[g] = bglHex;
@@ -2219,39 +2723,49 @@
     let totalInlineSamplerBindings = 0;
     let totalVertexIndexStages = 0;
 
-    for (const [rawHash, rawShader] of Object.entries(raw.shaders)) {
-      const shPath = `shaders[${JSON.stringify(rawHash)}]`;
-      const { hash, hashHex } = validateHashKey(rawHash, shPath);
-      const bareHashHex = hashHex.slice(2);
+    const rawShadersMap = raw.shaders;
+    pathCtx.section = 'shaders';
+    for (const rawHash in rawShadersMap) {
+      if (!hasOwn(rawShadersMap, rawHash)) continue;
+      const rawShader = rawShadersMap[rawHash];
+      pathCtx.key = rawHash;
+      pathCtx.field = null;
+      pathCtx.index = -1;
+      pathCtx.sub = null;
+      const { hash, hashHex, bareHashHex } = validateHashKey(rawHash, pathCtx);
       if (shadersByHash.has(hash)) {
-        throw new ManifestValidationError(`duplicate shader hash ${hashHex}`, shPath);
+        throw new ManifestValidationError(`duplicate shader hash ${hashHex}`, resolveErrPath(pathCtx));
       }
       if (!isPlainObject(rawShader)) {
-        throw new ManifestValidationError('shader record must be an object', shPath);
+        throw new ManifestValidationError('shader record must be an object', resolveErrPath(pathCtx));
       }
 
-      const stage = validateStageName(rawShader.stage, `${shPath}.stage`);
+      pathCtx.field = 'stage';
+      const stage = validateStageName(rawShader.stage, pathCtx);
       const visibility = STAGE_TO_VISIBILITY[stage];
 
       const rawEntryPoint =
         rawShader.entry_point !== undefined ? rawShader.entry_point : rawShader.entryPoint;
       if (typeof rawEntryPoint !== 'string' || rawEntryPoint.length === 0) {
-        throw new ManifestValidationError('entry_point must be a non-empty string', `${shPath}.entry_point`);
+        pathCtx.field = 'entry_point';
+        throw new ManifestValidationError('entry_point must be a non-empty string', resolveErrPath(pathCtx));
       }
 
       if (rawShader.name !== undefined && rawShader.name !== null && typeof rawShader.name !== 'string') {
-        throw new ManifestValidationError('name must be a string', `${shPath}.name`);
+        pathCtx.field = 'name';
+        throw new ManifestValidationError('name must be a string', resolveErrPath(pathCtx));
       }
       const shaderName = typeof rawShader.name === 'string' && rawShader.name.length > 0 ? rawShader.name : null;
 
       // Validate pipeline_layout reference
       let pipelineLayoutIdHex = null;
       if (rawShader.pipeline_layout !== undefined && rawShader.pipeline_layout !== null) {
-        const { hashHex: plHex } = validateHashKey(rawShader.pipeline_layout, `${shPath}.pipeline_layout`);
+        pathCtx.field = 'pipeline_layout';
+        const { hashHex: plHex } = validateHashKey(rawShader.pipeline_layout, pathCtx);
         if (raw.pipeline_layouts !== undefined && !pipelineLayouts.has(plHex)) {
           throw new ManifestValidationError(
             `references unknown pipeline_layout ${plHex}`,
-            `${shPath}.pipeline_layout`
+            resolveErrPath(pathCtx)
           );
         }
         pipelineLayoutIdHex = plHex;
@@ -2259,41 +2773,51 @@
 
       // Resolve bind_group_layouts references
       const rawBglIds = rawShader.bind_group_layouts;
-      const bindGroupLayoutIds = [];
-      const resolvedGroupLayouts = [];
+      let bindGroupLayoutIds = [];
+      let resolvedGroupLayouts = [];
 
       if (rawBglIds !== undefined) {
+        pathCtx.field = 'bind_group_layouts';
         if (!Array.isArray(rawBglIds)) {
           throw new ManifestValidationError(
             'bind_group_layouts must be an array of layout ids',
-            `${shPath}.bind_group_layouts`
+            resolveErrPath(pathCtx)
           );
         }
-        if (rawBglIds.length > MAX_REFLECTED_GROUPS) {
+        const bglCount = rawBglIds.length;
+        if (bglCount > MAX_REFLECTED_GROUPS) {
           throw new ManifestValidationError(
-            `bind_group_layouts length ${rawBglIds.length} exceeds reflection limit ${MAX_REFLECTED_GROUPS}`,
-            `${shPath}.bind_group_layouts`
+            `bind_group_layouts length ${bglCount} exceeds reflection limit ${MAX_REFLECTED_GROUPS}`,
+            resolveErrPath(pathCtx)
           );
         }
-        for (let g = 0; g < rawBglIds.length; g += 1) {
-          const { hashHex: bglHex } = validateHashKey(
-            rawBglIds[g],
-            `${shPath}.bind_group_layouts[${g}]`
-          );
-          const bgl = bindGroupLayouts.get(bglHex);
-          if (!bgl) {
-            throw new ManifestValidationError(
-              `references unknown bind_group_layout ${bglHex}`,
-              `${shPath}.bind_group_layouts[${g}]`
-            );
+        if (bglCount > 0) {
+          bindGroupLayoutIds = new Array(bglCount);
+          resolvedGroupLayouts = new Array(bglCount);
+          for (let g = 0; g < bglCount; g += 1) {
+            pathCtx.index = g;
+            const { hashHex: bglHex } = validateHashKey(rawBglIds[g], pathCtx);
+            const bgl = bindGroupLayouts.get(bglHex);
+            if (!bgl) {
+              throw new ManifestValidationError(
+                `references unknown bind_group_layout ${bglHex}`,
+                resolveErrPath(pathCtx)
+              );
+            }
+            bindGroupLayoutIds[g] = bglHex;
+            const srcEntries = bgl.entries;
+            const clonedEntries = new Array(srcEntries.length);
+            for (let ei = 0; ei < srcEntries.length; ei += 1) {
+              clonedEntries[ei] = cloneLayoutEntry(srcEntries[ei]);
+            }
+            resolvedGroupLayouts[g] = {
+              group: g,
+              id: bgl.id,
+              idHex: bgl.idHex,
+              entries: clonedEntries,
+            };
           }
-          bindGroupLayoutIds.push(bglHex);
-          resolvedGroupLayouts.push({
-            group: g,
-            id: bgl.id,
-            idHex: bgl.idHex,
-            entries: bgl.entries.map(cloneLayoutEntry),
-          });
+          pathCtx.index = -1;
         }
       }
 
@@ -2301,7 +2825,8 @@
       let layoutComplete = true;
       if (rawShader.layout_complete !== undefined) {
         if (typeof rawShader.layout_complete !== 'boolean') {
-          throw new ManifestValidationError('layout_complete must be a boolean', `${shPath}.layout_complete`);
+          pathCtx.field = 'layout_complete';
+          throw new ManifestValidationError('layout_complete must be a boolean', resolveErrPath(pathCtx));
         }
         layoutComplete = rawShader.layout_complete;
       }
@@ -2309,51 +2834,66 @@
       // Parse workgroup_size
       let workgroupSize = null;
       if (rawShader.workgroup_size !== undefined && rawShader.workgroup_size !== null) {
+        const wg = rawShader.workgroup_size;
         if (
-          !Array.isArray(rawShader.workgroup_size) ||
-          rawShader.workgroup_size.length !== 3 ||
-          !rawShader.workgroup_size.every((n) => isNonNegativeInt(n) && n >= 1)
+          !Array.isArray(wg) ||
+          wg.length !== 3 ||
+          !isNonNegativeInt(wg[0]) ||
+          wg[0] < 1 ||
+          !isNonNegativeInt(wg[1]) ||
+          wg[1] < 1 ||
+          !isNonNegativeInt(wg[2]) ||
+          wg[2] < 1
         ) {
+          pathCtx.field = 'workgroup_size';
           throw new ManifestValidationError(
             'workgroup_size must be null or a 3-element array of positive integers',
-            `${shPath}.workgroup_size`
+            resolveErrPath(pathCtx)
           );
         }
-        workgroupSize = [
-          rawShader.workgroup_size[0],
-          rawShader.workgroup_size[1],
-          rawShader.workgroup_size[2],
-        ];
+        workgroupSize = [wg[0], wg[1], wg[2]];
       }
 
       // Parse bindings metadata and cross-link with resolved bind_group_layouts entries
-      const bindings = [];
+      let bindings = [];
       let shaderSamplerHeapBindings = 0;
       let shaderResourceHeapBindings = 0;
       let shaderInlineSamplerBindings = 0;
       if (rawShader.bindings !== undefined) {
+        pathCtx.field = 'bindings';
         if (!Array.isArray(rawShader.bindings)) {
-          throw new ManifestValidationError('bindings must be an array', `${shPath}.bindings`);
+          throw new ManifestValidationError('bindings must be an array', resolveErrPath(pathCtx));
         }
-        for (let i = 0; i < rawShader.bindings.length; i += 1) {
-          const rec = parseBindingRecord(rawShader.bindings[i], `${shPath}.bindings[${i}]`);
-          const groupLayout = resolvedGroupLayouts[rec.group];
-          if (groupLayout && rec.inLayout) {
-            const matched = groupLayout.entries.find((e) => e.binding === rec.binding);
-            if (matched) {
-              rec.layoutEntry = cloneLayoutEntry(matched);
+        const rawBindingsLen = rawShader.bindings.length;
+        if (rawBindingsLen > 0) {
+          bindings = new Array(rawBindingsLen);
+          for (let i = 0; i < rawBindingsLen; i += 1) {
+            pathCtx.index = i;
+            pathCtx.sub = null;
+            const rec = parseBindingRecord(rawShader.bindings[i], pathCtx);
+            const groupLayout = resolvedGroupLayouts[rec.group];
+            if (groupLayout && rec.inLayout) {
+              const gEntries = groupLayout.entries;
+              for (let ei = 0; ei < gEntries.length; ei += 1) {
+                if (gEntries[ei].binding === rec.binding) {
+                  rec.layoutEntry = cloneLayoutEntry(gEntries[ei]);
+                  break;
+                }
+              }
             }
-          }
-          if (rec.source) {
-            if (rec.source.kind === 'sampler_heap') {
-              shaderSamplerHeapBindings += 1;
-            } else if (rec.source.kind === 'resource_heap') {
-              shaderResourceHeapBindings += 1;
-            } else if (rec.source.kind === 'inline_sampler') {
-              shaderInlineSamplerBindings += 1;
+            if (rec.source) {
+              if (rec.source.kind === 'sampler_heap') {
+                shaderSamplerHeapBindings += 1;
+              } else if (rec.source.kind === 'resource_heap') {
+                shaderResourceHeapBindings += 1;
+              } else if (rec.source.kind === 'inline_sampler') {
+                shaderInlineSamplerBindings += 1;
+              }
             }
+            bindings[i] = rec;
           }
-          bindings.push(rec);
+          pathCtx.index = -1;
+          pathCtx.sub = null;
         }
       }
       totalSamplerHeapBindings += shaderSamplerHeapBindings;
@@ -2369,89 +2909,123 @@
       }
 
       // Parse vertex_inputs
-      const vertexInputs = [];
+      let vertexInputs = [];
       const rawVertexInputs =
         rawShader.vertex_inputs !== undefined ? rawShader.vertex_inputs : rawShader.vertexInputs;
       if (rawVertexInputs !== undefined) {
+        pathCtx.field = 'vertex_inputs';
         if (!Array.isArray(rawVertexInputs)) {
-          throw new ManifestValidationError('vertex_inputs must be an array', `${shPath}.vertex_inputs`);
+          throw new ManifestValidationError('vertex_inputs must be an array', resolveErrPath(pathCtx));
         }
-        for (let i = 0; i < rawVertexInputs.length; i += 1) {
-          vertexInputs.push(parseVertexInput(rawVertexInputs[i], `${shPath}.vertex_inputs[${i}]`));
+        const viLen = rawVertexInputs.length;
+        if (viLen > 0) {
+          vertexInputs = new Array(viLen);
+          let viSorted = true;
+          for (let i = 0; i < viLen; i += 1) {
+            pathCtx.index = i;
+            const vi = parseVertexInput(rawVertexInputs[i], pathCtx);
+            if (i > 0 && vi.location < vertexInputs[i - 1].location) {
+              viSorted = false;
+            }
+            vertexInputs[i] = vi;
+          }
+          pathCtx.index = -1;
+          if (viLen > 1 && !viSorted) {
+            vertexInputs.sort((a, b) => a.location - b.location);
+          }
         }
-        vertexInputs.sort((a, b) => a.location - b.location);
       }
 
       // Parse fragment_outputs
-      const fragmentOutputs = [];
+      let fragmentOutputs = [];
       const rawFragmentOutputs =
         rawShader.fragment_outputs !== undefined
           ? rawShader.fragment_outputs
           : rawShader.fragmentOutputs;
       if (rawFragmentOutputs !== undefined) {
+        pathCtx.field = 'fragment_outputs';
         if (!Array.isArray(rawFragmentOutputs)) {
-          throw new ManifestValidationError(
-            'fragment_outputs must be an array',
-            `${shPath}.fragment_outputs`
-          );
+          throw new ManifestValidationError('fragment_outputs must be an array', resolveErrPath(pathCtx));
         }
-        for (let i = 0; i < rawFragmentOutputs.length; i += 1) {
-          fragmentOutputs.push(
-            parseFragmentOutput(rawFragmentOutputs[i], `${shPath}.fragment_outputs[${i}]`)
-          );
+        const foLen = rawFragmentOutputs.length;
+        if (foLen > 0) {
+          fragmentOutputs = new Array(foLen);
+          let foSorted = true;
+          for (let i = 0; i < foLen; i += 1) {
+            pathCtx.index = i;
+            const fo = parseFragmentOutput(rawFragmentOutputs[i], pathCtx);
+            if (i > 0 && fo.location < fragmentOutputs[i - 1].location) {
+              foSorted = false;
+            }
+            fragmentOutputs[i] = fo;
+          }
+          pathCtx.index = -1;
+          if (foLen > 1 && !foSorted) {
+            fragmentOutputs.sort((a, b) => a.location - b.location);
+          }
         }
-        fragmentOutputs.sort((a, b) => a.location - b.location);
       }
 
       // Parse optional FSSM vs_outputs / ps_inputs semantic maps (#2085)
+      pathCtx.field = 'vs_outputs';
+      pathCtx.index = -1;
       const vsOutputs = parseStageParamList(
         rawShader.vs_outputs !== undefined ? rawShader.vs_outputs : rawShader.vsOutputs,
         'vs_outputs',
         stage,
         'vertex',
-        `${shPath}.vs_outputs`
+        pathCtx
       );
+      pathCtx.field = 'ps_inputs';
+      pathCtx.index = -1;
       const psInputs = parseStageParamList(
         rawShader.ps_inputs !== undefined ? rawShader.ps_inputs : rawShader.psInputs,
         'ps_inputs',
         stage,
         'fragment',
-        `${shPath}.ps_inputs`
+        pathCtx
       );
 
       // Parse requires_lowering
-      const requiresLowering = [];
+      let requiresLowering = [];
       if (rawShader.requires_lowering !== undefined) {
+        pathCtx.field = 'requires_lowering';
         if (!Array.isArray(rawShader.requires_lowering)) {
-          throw new ManifestValidationError(
-            'requires_lowering must be an array',
-            `${shPath}.requires_lowering`
-          );
+          throw new ManifestValidationError('requires_lowering must be an array', resolveErrPath(pathCtx));
         }
-        for (let i = 0; i < rawShader.requires_lowering.length; i += 1) {
-          requiresLowering.push(
-            parseLoweringNeed(rawShader.requires_lowering[i], `${shPath}.requires_lowering[${i}]`)
-          );
+        const rlLen = rawShader.requires_lowering.length;
+        if (rlLen > 0) {
+          requiresLowering = new Array(rlLen);
+          for (let i = 0; i < rlLen; i += 1) {
+            pathCtx.index = i;
+            requiresLowering[i] = parseLoweringNeed(rawShader.requires_lowering[i], pathCtx);
+          }
+          pathCtx.index = -1;
         }
       }
 
       // Parse limit_violations
-      const limitViolations = [];
+      let limitViolations = [];
       if (rawShader.limit_violations !== undefined) {
+        pathCtx.field = 'limit_violations';
         if (!Array.isArray(rawShader.limit_violations)) {
-          throw new ManifestValidationError(
-            'limit_violations must be an array',
-            `${shPath}.limit_violations`
-          );
+          throw new ManifestValidationError('limit_violations must be an array', resolveErrPath(pathCtx));
         }
-        for (let i = 0; i < rawShader.limit_violations.length; i += 1) {
-          limitViolations.push(
-            parseLimitViolation(rawShader.limit_violations[i], `${shPath}.limit_violations[${i}]`)
-          );
+        const lvLen = rawShader.limit_violations.length;
+        if (lvLen > 0) {
+          limitViolations = new Array(lvLen);
+          for (let i = 0; i < lvLen; i += 1) {
+            pathCtx.index = i;
+            limitViolations[i] = parseLimitViolation(rawShader.limit_violations[i], pathCtx);
+          }
+          pathCtx.index = -1;
         }
       }
 
-      const vertexInputMode = resolveVertexInputMode(rawShader, stage, vertexInputs, shPath);
+      pathCtx.field = null;
+      pathCtx.index = -1;
+      pathCtx.sub = null;
+      const vertexInputMode = resolveVertexInputMode(rawShader, stage, vertexInputs, pathCtx);
       const isVertexIndexStage = stage === 'vertex' && vertexInputMode === 'vertex_index';
       if (isVertexIndexStage) {
         totalVertexIndexStages += 1;
@@ -2469,12 +3043,12 @@
         pipelineLayoutId: pipelineLayoutIdHex,
         pipeline_layout: pipelineLayoutIdHex,
         bindGroupLayoutIds,
-        bind_group_layouts: bindGroupLayoutIds.slice(),
+        bind_group_layouts: bindGroupLayoutIds.length > 0 ? bindGroupLayoutIds.slice() : [],
         bindGroupLayouts: resolvedGroupLayouts,
         layoutComplete,
         layout_complete: layoutComplete,
         workgroupSize,
-        workgroup_size: workgroupSize ? workgroupSize.slice() : null,
+        workgroup_size: workgroupSize ? [workgroupSize[0], workgroupSize[1], workgroupSize[2]] : null,
         bindings,
         vertexInputs,
         vertex_inputs: vertexInputs,
@@ -2502,18 +3076,10 @@
       shadersByHash.set(hash, shaderRecord);
       shadersByBareHex.set(bareHashHex, shaderRecord);
 
-      const indexName = (key) => {
-        let list = shadersByName.get(key);
-        if (!list) {
-          list = [];
-          shadersByName.set(key, list);
-        }
-        list.push(shaderRecord);
-      };
-      indexName(rawEntryPoint);
-      indexName(`${stage}:${rawEntryPoint}`);
+      addShaderToNameIndex(shadersByName, rawEntryPoint, shaderRecord);
+      addShaderToNameIndex(shadersByName, `${stage}:${rawEntryPoint}`, shaderRecord);
       if (shaderName && shaderName !== rawEntryPoint) {
-        indexName(shaderName);
+        addShaderToNameIndex(shadersByName, shaderName, shaderRecord);
       }
     }
 
@@ -2523,102 +3089,134 @@
       if (!isPlainObject(raw.pipelines)) {
         throw new ManifestValidationError('pipelines must be an object', 'pipelines');
       }
-      for (const [rawKey, rawPipeline] of Object.entries(raw.pipelines)) {
-        const pipePath = `pipelines[${JSON.stringify(rawKey)}]`;
+      const rawPipelinesMap = raw.pipelines;
+      pathCtx.section = 'pipelines';
+      for (const rawKey in rawPipelinesMap) {
+        if (!hasOwn(rawPipelinesMap, rawKey)) continue;
+        const rawPipeline = rawPipelinesMap[rawKey];
+        pathCtx.key = rawKey;
+        pathCtx.field = null;
+        pathCtx.index = -1;
+        pathCtx.sub = null;
         if (!isPlainObject(rawPipeline)) {
-          throw new ManifestValidationError('pipeline record must be an object', pipePath);
+          throw new ManifestValidationError('pipeline record must be an object', resolveErrPath(pathCtx));
         }
         if (!isPlainObject(rawPipeline.stages)) {
-          throw new ManifestValidationError('stages must be an object', `${pipePath}.stages`);
+          pathCtx.field = 'stages';
+          throw new ManifestValidationError('stages must be an object', resolveErrPath(pathCtx));
         }
 
         const stages = {};
         const stageList = [];
-        for (const [rawStage, rawShaderHash] of Object.entries(rawPipeline.stages)) {
-          const stage = validateStageName(rawStage, `${pipePath}.stages.${rawStage}`);
-          const { hash: shHash, hashHex: shHex } = validateHashKey(
-            rawShaderHash,
-            `${pipePath}.stages.${rawStage}`
-          );
+        const rawPipeStages = rawPipeline.stages;
+        pathCtx.field = 'stages';
+        for (const rawStage in rawPipeStages) {
+          if (!hasOwn(rawPipeStages, rawStage)) continue;
+          const rawShaderHash = rawPipeStages[rawStage];
+          pathCtx.sub = rawStage;
+          const stage = validateStageName(rawStage, pathCtx);
+          const { hash: shHash, hashHex: shHex } = validateHashKey(rawShaderHash, pathCtx);
           if (!shadersByHash.has(shHash)) {
             throw new ManifestValidationError(
               `references unknown shader ${shHex}`,
-              `${pipePath}.stages.${rawStage}`
+              resolveErrPath(pathCtx)
             );
           }
           stages[stage] = shHex;
           stageList.push({ stage, hash: shHash, hashHex: shHex });
         }
-        stageList.sort((a, b) => STAGE_ORDER[a.stage] - STAGE_ORDER[b.stage] || (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0));
-        const canonicalKey = stageList.map((s) => s.hashHex).join('+');
+        pathCtx.sub = null;
+        if (stageList.length > 1) {
+          stageList.sort(
+            (a, b) =>
+              STAGE_ORDER[a.stage] - STAGE_ORDER[b.stage] ||
+              (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)
+          );
+        }
+        let canonicalKey = '';
+        if (stageList.length === 1) {
+          canonicalKey = stageList[0].hashHex;
+        } else if (stageList.length === 2) {
+          canonicalKey = `${stageList[0].hashHex}+${stageList[1].hashHex}`;
+        } else if (stageList.length > 2) {
+          canonicalKey = stageList[0].hashHex;
+          for (let i = 1; i < stageList.length; i += 1) {
+            canonicalKey += `+${stageList[i].hashHex}`;
+          }
+        }
 
         let pipelineLayoutIdHex = null;
         if (rawPipeline.pipeline_layout !== undefined && rawPipeline.pipeline_layout !== null) {
-          const { hashHex: plHex } = validateHashKey(
-            rawPipeline.pipeline_layout,
-            `${pipePath}.pipeline_layout`
-          );
+          pathCtx.field = 'pipeline_layout';
+          const { hashHex: plHex } = validateHashKey(rawPipeline.pipeline_layout, pathCtx);
           if (raw.pipeline_layouts !== undefined && !pipelineLayouts.has(plHex)) {
             throw new ManifestValidationError(
               `references unknown pipeline_layout ${plHex}`,
-              `${pipePath}.pipeline_layout`
+              resolveErrPath(pathCtx)
             );
           }
           pipelineLayoutIdHex = plHex;
         }
 
-        const bindGroupLayoutIds = [];
-        const resolvedGroupLayouts = [];
+        let bindGroupLayoutIds = [];
+        let resolvedGroupLayouts = [];
         if (rawPipeline.bind_group_layouts !== undefined) {
+          pathCtx.field = 'bind_group_layouts';
           if (!Array.isArray(rawPipeline.bind_group_layouts)) {
-            throw new ManifestValidationError(
-              'bind_group_layouts must be an array',
-              `${pipePath}.bind_group_layouts`
-            );
+            throw new ManifestValidationError('bind_group_layouts must be an array', resolveErrPath(pathCtx));
           }
-          for (let g = 0; g < rawPipeline.bind_group_layouts.length; g += 1) {
-            const { hashHex: bglHex } = validateHashKey(
-              rawPipeline.bind_group_layouts[g],
-              `${pipePath}.bind_group_layouts[${g}]`
-            );
-            const bgl = bindGroupLayouts.get(bglHex);
-            if (!bgl) {
-              throw new ManifestValidationError(
-                `references unknown bind_group_layout ${bglHex}`,
-                `${pipePath}.bind_group_layouts[${g}]`
-              );
+          const pbLen = rawPipeline.bind_group_layouts.length;
+          if (pbLen > 0) {
+            bindGroupLayoutIds = new Array(pbLen);
+            resolvedGroupLayouts = new Array(pbLen);
+            for (let g = 0; g < pbLen; g += 1) {
+              pathCtx.index = g;
+              const { hashHex: bglHex } = validateHashKey(rawPipeline.bind_group_layouts[g], pathCtx);
+              const bgl = bindGroupLayouts.get(bglHex);
+              if (!bgl) {
+                throw new ManifestValidationError(
+                  `references unknown bind_group_layout ${bglHex}`,
+                  resolveErrPath(pathCtx)
+                );
+              }
+              bindGroupLayoutIds[g] = bglHex;
+              const srcEntries = bgl.entries;
+              const clonedEntries = new Array(srcEntries.length);
+              for (let ei = 0; ei < srcEntries.length; ei += 1) {
+                clonedEntries[ei] = cloneLayoutEntry(srcEntries[ei]);
+              }
+              resolvedGroupLayouts[g] = {
+                group: g,
+                id: bgl.id,
+                idHex: bgl.idHex,
+                entries: clonedEntries,
+              };
             }
-            bindGroupLayoutIds.push(bglHex);
-            resolvedGroupLayouts.push({
-              group: g,
-              id: bgl.id,
-              idHex: bgl.idHex,
-              entries: bgl.entries.map(cloneLayoutEntry),
-            });
+            pathCtx.index = -1;
           }
         }
 
         const layoutComplete =
           rawPipeline.layout_complete !== undefined ? rawPipeline.layout_complete : true;
         if (typeof layoutComplete !== 'boolean') {
-          throw new ManifestValidationError(
-            'layout_complete must be a boolean',
-            `${pipePath}.layout_complete`
-          );
+          pathCtx.field = 'layout_complete';
+          throw new ManifestValidationError('layout_complete must be a boolean', resolveErrPath(pathCtx));
         }
 
-        const limitViolations = [];
+        let limitViolations = [];
         if (rawPipeline.limit_violations !== undefined) {
+          pathCtx.field = 'limit_violations';
           if (!Array.isArray(rawPipeline.limit_violations)) {
-            throw new ManifestValidationError(
-              'limit_violations must be an array',
-              `${pipePath}.limit_violations`
-            );
+            throw new ManifestValidationError('limit_violations must be an array', resolveErrPath(pathCtx));
           }
-          for (let i = 0; i < rawPipeline.limit_violations.length; i += 1) {
-            limitViolations.push(
-              parseLimitViolation(rawPipeline.limit_violations[i], `${pipePath}.limit_violations[${i}]`)
-            );
+          const lvLen = rawPipeline.limit_violations.length;
+          if (lvLen > 0) {
+            limitViolations = new Array(lvLen);
+            for (let i = 0; i < lvLen; i += 1) {
+              pathCtx.index = i;
+              limitViolations[i] = parseLimitViolation(rawPipeline.limit_violations[i], pathCtx);
+            }
+            pathCtx.index = -1;
           }
         }
 
@@ -2630,7 +3228,7 @@
           pipelineLayoutId: pipelineLayoutIdHex,
           pipeline_layout: pipelineLayoutIdHex,
           bindGroupLayoutIds,
-          bind_group_layouts: bindGroupLayoutIds.slice(),
+          bind_group_layouts: bindGroupLayoutIds.length > 0 ? bindGroupLayoutIds.slice() : [],
           bindGroupLayouts: resolvedGroupLayouts,
           layoutComplete,
           layout_complete: layoutComplete,
@@ -2688,15 +3286,18 @@
     if (typeof rawDim !== 'string') {
       throw new ManifestValidationError(
         `view_dimension must be a string, got ${JSON.stringify(rawDim)}`,
-        path
+        resolveErrPath(path)
       );
     }
-    const normalized = rawDim.trim().toLowerCase().replace(/_/g, '-');
     const validSet = isStorage ? VALID_STORAGE_TEXTURE_VIEW_DIMENSIONS : VALID_TEXTURE_VIEW_DIMENSIONS;
+    if (validSet.has(rawDim)) {
+      return CANONICAL_VIEW_DIMENSIONS[rawDim] || rawDim;
+    }
+    const normalized = rawDim.trim().toLowerCase().replace(/_/g, '-');
     if (!validSet.has(normalized)) {
       throw new ManifestValidationError(
         `invalid view_dimension ${JSON.stringify(rawDim)}`,
-        path
+        resolveErrPath(path)
       );
     }
     return CANONICAL_VIEW_DIMENSIONS[normalized] || normalized;
@@ -2709,14 +3310,17 @@
     if (typeof rawSampleType !== 'string') {
       throw new ManifestValidationError(
         `sample_type must be a string, got ${JSON.stringify(rawSampleType)}`,
-        path
+        resolveErrPath(path)
       );
+    }
+    if (VALID_TEXTURE_SAMPLE_TYPES.has(rawSampleType)) {
+      return CANONICAL_SAMPLE_TYPES[rawSampleType] || rawSampleType;
     }
     const normalized = rawSampleType.trim().toLowerCase().replace(/_/g, '-');
     if (!VALID_TEXTURE_SAMPLE_TYPES.has(normalized)) {
       throw new ManifestValidationError(
         `invalid sample_type ${JSON.stringify(rawSampleType)}`,
-        path
+        resolveErrPath(path)
       );
     }
     return CANONICAL_SAMPLE_TYPES[normalized] || normalized;
@@ -2724,26 +3328,26 @@
 
   function parseSidecarVertexInput(raw, path, internStr = null) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('vertex_input must be an object', path);
+      throw new ManifestValidationError('vertex_input must be an object', resolveErrPath(path));
     }
     if (!isNonNegativeInt(raw.location)) {
       throw new ManifestValidationError(
         `invalid location ${JSON.stringify(raw.location)}`,
-        `${path}.location`
+        resolveErrPath(path, '.location')
       );
     }
     const rawVbSlot = raw.vb_slot !== undefined ? raw.vb_slot : raw.vbSlot;
     if (rawVbSlot !== undefined && !isNonNegativeInt(rawVbSlot)) {
       throw new ManifestValidationError(
         `vb_slot must be a non-negative uint32 integer, got ${JSON.stringify(rawVbSlot)}`,
-        `${path}.vb_slot`
+        resolveErrPath(path, '.vb_slot')
       );
     }
     const rawByteOffset = raw.byte_offset !== undefined ? raw.byte_offset : raw.byteOffset;
     if (rawByteOffset !== undefined && !isNonNegativeInt(rawByteOffset)) {
       throw new ManifestValidationError(
         `byte_offset must be a non-negative uint32 integer, got ${JSON.stringify(rawByteOffset)}`,
-        `${path}.byte_offset`
+        resolveErrPath(path, '.byte_offset')
       );
     }
     let components = null;
@@ -2751,7 +3355,7 @@
       if (!isNonNegativeInt(raw.components)) {
         throw new ManifestValidationError(
           `components must be a non-negative uint32 integer, got ${JSON.stringify(raw.components)}`,
-          `${path}.components`
+          resolveErrPath(path, '.components')
         );
       }
       components = raw.components;
@@ -2759,16 +3363,22 @@
     const rawComponentType =
       raw.component_type !== undefined ? raw.component_type : raw.componentType;
     if (rawComponentType !== undefined && rawComponentType !== null && typeof rawComponentType !== 'string') {
-      throw new ManifestValidationError('component_type must be a string or null', `${path}.component_type`);
+      throw new ManifestValidationError(
+        'component_type must be a string or null',
+        resolveErrPath(path, '.component_type')
+      );
     }
     const rawFetchFormat = raw.fetch_format !== undefined ? raw.fetch_format : raw.fetchFormat;
     if (rawFetchFormat !== undefined && rawFetchFormat !== null && typeof rawFetchFormat !== 'string') {
-      throw new ManifestValidationError('fetch_format must be a string or null', `${path}.fetch_format`);
+      throw new ManifestValidationError(
+        'fetch_format must be a string or null',
+        resolveErrPath(path, '.fetch_format')
+      );
     }
     if (raw.format !== undefined && raw.format !== null && typeof raw.format !== 'string') {
-      throw new ManifestValidationError('format must be a string or null', `${path}.format`);
+      throw new ManifestValidationError('format must be a string or null', resolveErrPath(path, '.format'));
     }
-    const intern = internStr || ((s) => (s === undefined || s === null ? null : s));
+    const intern = internStr || passthroughOrNull;
     const fetchFormat = rawFetchFormat !== undefined && rawFetchFormat !== null ? intern(rawFetchFormat) : null;
     const format =
       raw.format !== undefined && raw.format !== null ? intern(raw.format) : fetchFormat;
@@ -2792,22 +3402,25 @@
     };
   }
 
-  function parseStageParamInfo(raw, path) {
+  function parseStageParamInfo(raw, path, idx) {
     if (!isPlainObject(raw)) {
-      throw new ManifestValidationError('stage param entry must be an object', path);
+      throw new ManifestValidationError(
+        'stage param entry must be an object',
+        resolveErrPath(path, idx >= 0 ? `[${idx}]` : '')
+      );
     }
     const rawSemanticReg =
       raw.semantic_reg !== undefined ? raw.semantic_reg : raw.semanticReg;
     if (!isNonNegativeInt(rawSemanticReg) || rawSemanticReg > 0xff) {
       throw new ManifestValidationError(
         `semantic_reg must be an integer in 0..255, got ${JSON.stringify(rawSemanticReg)}`,
-        `${path}.semantic_reg`
+        resolveErrPath(path, idx >= 0 ? `[${idx}].semantic_reg` : '.semantic_reg')
       );
     }
     if (!isNonNegativeInt(raw.location)) {
       throw new ManifestValidationError(
         `location must be a non-negative uint32 integer, got ${JSON.stringify(raw.location)}`,
-        `${path}.location`
+        resolveErrPath(path, idx >= 0 ? `[${idx}].location` : '.location')
       );
     }
     let mask = null;
@@ -2815,7 +3428,7 @@
       if (!isNonNegativeInt(raw.mask) || raw.mask > 0x0f) {
         throw new ManifestValidationError(
           `mask must be an integer in 0..15, got ${JSON.stringify(raw.mask)}`,
-          `${path}.mask`
+          resolveErrPath(path, idx >= 0 ? `[${idx}].mask` : '.mask')
         );
       }
       mask = raw.mask;
@@ -2836,20 +3449,21 @@
       return EMPTY_ARRAY;
     }
     if (!Array.isArray(rawList)) {
-      throw new ManifestValidationError(`${fieldName} must be an array`, path);
+      throw new ManifestValidationError(`${fieldName} must be an array`, resolveErrPath(path));
     }
-    if (rawList.length === 0) {
+    const len = rawList.length;
+    if (len === 0) {
       return EMPTY_ARRAY;
     }
     if (stage !== expectedStage) {
       throw new ManifestValidationError(
         `${fieldName} is only valid on ${expectedStage} stages`,
-        path
+        resolveErrPath(path)
       );
     }
-    const out = new Array(rawList.length);
-    for (let i = 0; i < rawList.length; i += 1) {
-      out[i] = parseStageParamInfo(rawList[i], `${path}[${i}]`);
+    const out = new Array(len);
+    for (let i = 0; i < len; i += 1) {
+      out[i] = parseStageParamInfo(rawList[i], path, i);
     }
     return Object.freeze(out);
   }
@@ -2930,7 +3544,7 @@
     return null;
   }
 
-  function getOrCreateCompactSidecarLayoutEntry(rec, visibility, layoutEntryPool) {
+  function getOrCreateCompactSidecarLayoutEntry(rec, visibility, layoutEntryPool, layoutEntryJsonMap) {
     let key;
     if (rec.kind === 'uniform' || rec.kind === 'storage' || rec.kind === 'read_only_storage') {
       key = `b:${visibility}:${rec.binding}:${rec.kind}:${rec.minBindingSizeBytes || 0}`;
@@ -2960,7 +3574,11 @@
     else if (created.storageTexture) Object.freeze(created.storageTexture);
     else if (created.sampler) Object.freeze(created.sampler);
     Object.freeze(created);
+    TRUSTED_LAYOUT_ENTRIES.add(created);
     layoutEntryPool.set(key, created);
+    if (layoutEntryJsonMap !== null) {
+      layoutEntryJsonMap.set(created, serializeLayoutEntryJson(created));
+    }
     return created;
   }
 
@@ -3250,7 +3868,9 @@
     const internStr = createCompactStringInterner();
     const sourcePool = new Map();
     const layoutEntryPool = new Map();
-    const bglPool = new Map();
+    const layoutEntryJsonMap = new Map();
+    const bindingArrayPool = new Map();
+    const bglPools = [];
     const bglIdsPool = new Map();
 
     let totalSamplerHeapBindings = 0;
@@ -3268,25 +3888,30 @@
     let rawStages = raw.stages;
     const seenSlots = new Set();
     const groupEntriesMap = new Map();
+    const pathCtx = { section: 'stages', key: '', field: null, index: -1, sub: null };
+    const sourceOpts = { version: sidecarVersion, bindingKind: null };
 
     for (const rawHash in rawStages) {
       if (!hasOwn(rawStages, rawHash)) continue;
       const rawStage = rawStages[rawHash];
-      const stPath = `stages[${JSON.stringify(rawHash)}]`;
-      const { hash, hashHex } = validateHashKey(rawHash, stPath);
-      const bareHashHex = hashHex.slice(2);
+      pathCtx.key = rawHash;
+      pathCtx.field = null;
+      pathCtx.index = -1;
+      pathCtx.sub = null;
+      const { hash, hashHex, bareHashHex } = validateHashKey(rawHash, pathCtx);
       if (stagesByHash.has(hash)) {
-        throw new ManifestValidationError(`duplicate stage hash ${hashHex}`, stPath);
+        throw new ManifestValidationError(`duplicate stage hash ${hashHex}`, resolveErrPath(pathCtx));
       }
       if (!isPlainObject(rawStage)) {
-        throw new ManifestValidationError('stage record must be an object', stPath);
+        throw new ManifestValidationError('stage record must be an object', resolveErrPath(pathCtx));
       }
 
       const stage = normalizeDiagnosticStage(rawStage.stage);
       if (!stage) {
+        pathCtx.field = 'stage';
         throw new ManifestValidationError(
           `unsupported shader stage ${JSON.stringify(rawStage.stage)} (expected "vertex", "fragment", "pixel", or "compute")`,
-          `${stPath}.stage`
+          resolveErrPath(pathCtx)
         );
       }
       const visibility = STAGE_TO_VISIBILITY[stage];
@@ -3295,13 +3920,15 @@
         rawStage.mesh_output !== undefined ? rawStage.mesh_output : rawStage.meshOutput;
       let meshOutput = null;
       if (rawMeshOutput !== undefined && rawMeshOutput !== null) {
-        meshOutput = parseMeshOutputLayout(rawMeshOutput, `${stPath}.mesh_output`);
+        pathCtx.field = 'mesh_output';
+        meshOutput = parseMeshOutputLayout(rawMeshOutput, pathCtx);
       }
 
       let rtArenaMask = 0;
       if (rawStage.rt_arena !== undefined) {
         if (typeof rawStage.rt_arena !== 'boolean') {
-          throw new ManifestValidationError('rt_arena must be a boolean', `${stPath}.rt_arena`);
+          pathCtx.field = 'rt_arena';
+          throw new ManifestValidationError('rt_arena must be a boolean', resolveErrPath(pathCtx));
         }
         if (rawStage.rt_arena === true) {
           rtArenaMask = RT_ARENA_FULL_MASK;
@@ -3309,13 +3936,15 @@
       }
 
       if (!Array.isArray(rawStage.bindings)) {
-        throw new ManifestValidationError('bindings must be an array', `${stPath}.bindings`);
+        pathCtx.field = 'bindings';
+        throw new ManifestValidationError('bindings must be an array', resolveErrPath(pathCtx));
       }
 
       seenSlots.clear();
       groupEntriesMap.clear();
       const rawBindings = rawStage.bindings;
-      const bindings = [];
+      const rawBindingsLen = rawBindings.length;
+      const bindings = rawBindingsLen > 0 ? [] : EMPTY_ARRAY;
       let maxGroupSeen = -1;
       let stageSamplerHeapBindings = 0;
       let stageResourceHeapBindings = 0;
@@ -3325,22 +3954,33 @@
       let stageLaneIndexedHeapBindings = 0;
       let layoutComplete = true;
 
-      for (let i = 0; i < rawBindings.length; i += 1) {
+      pathCtx.field = 'bindings';
+      for (let i = 0; i < rawBindingsLen; i += 1) {
         const b = rawBindings[i];
-        const bPath = `${stPath}.bindings[${i}]`;
+        pathCtx.index = i;
+        pathCtx.sub = null;
         if (!isPlainObject(b)) {
-          throw new ManifestValidationError('binding record must be an object', bPath);
+          throw new ManifestValidationError('binding record must be an object', resolveErrPath(pathCtx));
         }
         if (!isNonNegativeInt(b.group)) {
-          throw new ManifestValidationError(`invalid group ${JSON.stringify(b.group)}`, `${bPath}.group`);
+          throw new ManifestValidationError(
+            `invalid group ${JSON.stringify(b.group)}`,
+            resolveErrPath(pathCtx, '.group')
+          );
         }
         if (!isNonNegativeInt(b.binding)) {
-          throw new ManifestValidationError(`invalid binding ${JSON.stringify(b.binding)}`, `${bPath}.binding`);
+          throw new ManifestValidationError(
+            `invalid binding ${JSON.stringify(b.binding)}`,
+            resolveErrPath(pathCtx, '.binding')
+          );
         }
 
         // Runtime-owned RT arena bindings (group 3, bindings 16..21): fold into rtArenaMask, not joined.
         if (isPlainObject(b.source) && b.source.rt_arena === true) {
-          parseBindingSource(b.source, `${bPath}.source`, { version: sidecarVersion });
+          pathCtx.sub = 'source';
+          sourceOpts.bindingKind = null;
+          parseBindingSource(b.source, pathCtx, sourceOpts);
+          pathCtx.sub = null;
           if (
             b.group !== RT_ARENA_BIND_GROUP ||
             b.binding < RT_ARENA_FIRST_BINDING ||
@@ -3348,7 +3988,7 @@
           ) {
             throw new ManifestValidationError(
               `an rt_arena binding must be group ${RT_ARENA_BIND_GROUP}, binding ${RT_ARENA_FIRST_BINDING}..${RT_ARENA_LAST_BINDING}`,
-              bPath
+              resolveErrPath(pathCtx)
             );
           }
           rtArenaMask |= 1 << (b.binding - RT_ARENA_FIRST_BINDING);
@@ -3362,36 +4002,41 @@
         if (seenSlots.has(slotKey)) {
           throw new ManifestValidationError(
             `duplicate binding at @group(${b.group}) @binding(${b.binding})`,
-            bPath
+            resolveErrPath(pathCtx)
           );
         }
         seenSlots.add(slotKey);
         if (b.name !== undefined && b.name !== null && typeof b.name !== 'string') {
-          throw new ManifestValidationError('name must be a string or null', `${bPath}.name`);
+          throw new ManifestValidationError('name must be a string or null', resolveErrPath(pathCtx, '.name'));
         }
         if (typeof b.kind !== 'string') {
           throw new ManifestValidationError(
             `kind must be a string, got ${JSON.stringify(b.kind)}`,
-            `${bPath}.kind`
+            resolveErrPath(pathCtx, '.kind')
           );
         }
-        const kind = STAGE_REFLECTION_KIND_MAP[b.kind.trim().toLowerCase()];
+        const kind = hasOwn(STAGE_REFLECTION_KIND_MAP, b.kind)
+          ? STAGE_REFLECTION_KIND_MAP[b.kind]
+          : STAGE_REFLECTION_KIND_MAP[b.kind.trim().toLowerCase()];
         if (!kind) {
           throw new ManifestValidationError(
             `unknown binding kind ${JSON.stringify(b.kind)}`,
-            `${bPath}.kind`
+            resolveErrPath(pathCtx, '.kind')
           );
         }
         if (b.source === undefined || b.source === null) {
-          throw new ManifestValidationError('binding source is required in stage reflection sidecar', `${bPath}.source`);
+          throw new ManifestValidationError(
+            'binding source is required in stage reflection sidecar',
+            resolveErrPath(pathCtx, '.source')
+          );
         }
+        pathCtx.sub = 'source';
+        sourceOpts.bindingKind = kind;
         const source = internNormalizedBindingSource(
-          parseBindingSource(b.source, `${bPath}.source`, {
-            version: sidecarVersion,
-            bindingKind: kind,
-          }),
+          parseBindingSource(b.source, pathCtx, sourceOpts),
           sourcePool
         );
+        pathCtx.sub = null;
 
         let minBindingSizeBytes = null;
         const rawMinSize =
@@ -3402,7 +4047,7 @@
           if (!isNonNegativeInt(rawMinSize)) {
             throw new ManifestValidationError(
               `min_binding_size_bytes must be a non-negative uint32 safe integer, got ${JSON.stringify(rawMinSize)}`,
-              `${bPath}.min_binding_size_bytes`
+              resolveErrPath(pathCtx, '.min_binding_size_bytes')
             );
           }
           minBindingSizeBytes = rawMinSize;
@@ -3418,33 +4063,41 @@
           ) {
             throw new ManifestValidationError(
               `storage_format must be a non-empty string or non-negative integer, got ${JSON.stringify(rawStorageFormat)}`,
-              `${bPath}.storage_format`
+              resolveErrPath(pathCtx, '.storage_format')
             );
           }
           storageFormat = typeof rawStorageFormat === 'string' ? internStr(rawStorageFormat) : rawStorageFormat;
         }
 
         const rawViewDim = b.view_dimension !== undefined ? b.view_dimension : b.viewDimension;
-        const viewDimension =
-          kind === 'texture' || kind === 'storage_texture'
-            ? normalizeSidecarViewDimension(rawViewDim, kind === 'storage_texture', `${bPath}.view_dimension`)
-            : null;
+        let viewDimension = null;
+        if (kind === 'texture' || kind === 'storage_texture') {
+          pathCtx.sub = 'view_dimension';
+          viewDimension = normalizeSidecarViewDimension(rawViewDim, kind === 'storage_texture', pathCtx);
+          pathCtx.sub = null;
+        }
         const rawSampleType = b.sample_type !== undefined ? b.sample_type : b.sampleType;
-        const sampleType =
-          kind === 'texture'
-            ? normalizeSidecarSampleType(rawSampleType, `${bPath}.sample_type`)
-            : null;
+        let sampleType = null;
+        if (kind === 'texture') {
+          pathCtx.sub = 'sample_type';
+          sampleType = normalizeSidecarSampleType(rawSampleType, pathCtx);
+          pathCtx.sub = null;
+        }
         if (b.multisampled !== undefined && typeof b.multisampled !== 'boolean') {
-          throw new ManifestValidationError('multisampled must be a boolean', `${bPath}.multisampled`);
+          throw new ManifestValidationError(
+            'multisampled must be a boolean',
+            resolveErrPath(pathCtx, '.multisampled')
+          );
         }
         const multisampled = Boolean(b.multisampled);
         if (kind === 'texture' && multisampled && viewDimension !== '2d') {
           throw new ManifestValidationError(
             `multisampled texture must have view_dimension "2d", got ${JSON.stringify(viewDimension)}`,
-            `${bPath}.view_dimension`
+            resolveErrPath(pathCtx, '.view_dimension')
           );
         }
 
+        let bindingArray = null;
         if (source.kind === 'sampler_heap') {
           stageSamplerHeapBindings += 1;
         } else if (source.kind === 'resource_heap') {
@@ -3463,14 +4116,14 @@
           source.kind === 'lane_indexed_sampler_heap'
         ) {
           stageLaneIndexedHeapBindings += 1;
+          bindingArray = bindingArrayPool.get(source.maxCount);
+          if (bindingArray === undefined) {
+            bindingArray = Object.freeze({ count: source.maxCount });
+            bindingArrayPool.set(source.maxCount, bindingArray);
+          }
         }
 
         const isRootConsts = source.kind === 'root_constants';
-        const bindingArray =
-          source.kind === 'lane_indexed_resource_heap' ||
-          source.kind === 'lane_indexed_sampler_heap'
-            ? Object.freeze({ count: source.maxCount })
-            : null;
         const rec = {
           group: b.group,
           binding: b.binding,
@@ -3498,7 +4151,12 @@
           layoutEntry: null,
         };
 
-        const layoutEntry = getOrCreateCompactSidecarLayoutEntry(rec, visibility, layoutEntryPool);
+        const layoutEntry = getOrCreateCompactSidecarLayoutEntry(
+          rec,
+          visibility,
+          layoutEntryPool,
+          layoutEntryJsonMap
+        );
         rec.layoutEntry = layoutEntry;
         if (layoutEntry) {
           if (rec.group > maxGroupSeen) {
@@ -3506,10 +4164,11 @@
           }
           let gEntries = groupEntriesMap.get(rec.group);
           if (!gEntries) {
-            gEntries = [];
+            gEntries = [layoutEntry];
             groupEntriesMap.set(rec.group, gEntries);
+          } else {
+            gEntries.push(layoutEntry);
           }
-          gEntries.push(layoutEntry);
         } else {
           layoutComplete = false;
         }
@@ -3525,9 +4184,12 @@
 
       if (maxGroupSeen >= 0) {
         if (maxGroupSeen >= MAX_REFLECTED_GROUPS) {
+          pathCtx.field = 'bindings';
+          pathCtx.index = -1;
+          pathCtx.sub = null;
           throw new ManifestValidationError(
             `bind group index ${maxGroupSeen} exceeds reflection limit ${MAX_REFLECTED_GROUPS}`,
-            `${stPath}.bindings`
+            resolveErrPath(pathCtx)
           );
         }
         const groupCount = maxGroupSeen + 1;
@@ -3541,33 +4203,60 @@
             sortedEntries = EMPTY_ARRAY;
             canonicalEntriesJson = '[]';
           } else {
-            if (gEntries.length > 1) {
-              gEntries.sort((a, b) => a.binding - b.binding);
+            const gLen = gEntries.length;
+            if (gLen === 1) {
+              sortedEntries = gEntries;
+              canonicalEntriesJson = `[${layoutEntryJsonMap.get(gEntries[0])}]`;
+            } else {
+              let gSorted = true;
+              for (let k = 1; k < gLen; k += 1) {
+                if (gEntries[k].binding < gEntries[k - 1].binding) {
+                  gSorted = false;
+                  break;
+                }
+              }
+              if (!gSorted) {
+                gEntries.sort((a, b) => a.binding - b.binding);
+              }
+              sortedEntries = gEntries;
+              let jsonStr = `[${layoutEntryJsonMap.get(gEntries[0])}`;
+              for (let k = 1; k < gLen; k += 1) {
+                jsonStr += `,${layoutEntryJsonMap.get(gEntries[k])}`;
+              }
+              canonicalEntriesJson = `${jsonStr}]`;
             }
-            sortedEntries = gEntries;
-            canonicalEntriesJson = `[${gEntries.map(serializeLayoutEntryJson).join(',')}]`;
           }
 
-          const bglKey = `${g}|${canonicalEntriesJson}`;
-          let cachedBgl = bglPool.get(bglKey);
+          let groupPool = bglPools[g];
+          if (groupPool === undefined) {
+            groupPool = new Map();
+            bglPools[g] = groupPool;
+          }
+          let cachedBgl = groupPool.get(canonicalEntriesJson);
           if (cachedBgl === undefined) {
-            const id = fnv1a64(`bgl:${canonicalEntriesJson}`);
-            const idHex = formatShaderHash(id);
+            const { hash: id, hashHex: idHex } = fnv1a64StringToBigIntAndHex(`bgl:${canonicalEntriesJson}`);
             if (sortedEntries !== EMPTY_ARRAY) {
               Object.freeze(sortedEntries);
             }
             cachedBgl = Object.freeze({ group: g, id, idHex, entries: sortedEntries });
-            bglPool.set(bglKey, cachedBgl);
+            groupPool.set(canonicalEntriesJson, cachedBgl);
           }
           rawIds[g] = cachedBgl.idHex;
           resolvedGroupLayouts[g] = cachedBgl;
         }
 
-        const idsKey = rawIds.join(',');
+        let idsKey;
+        if (groupCount === 1) {
+          idsKey = rawIds[0];
+        } else if (groupCount === 2) {
+          idsKey = `${rawIds[0]},${rawIds[1]}`;
+        } else {
+          idsKey = rawIds.join(',');
+        }
         let cachedPl = bglIdsPool.get(idsKey);
         if (cachedPl === undefined) {
           Object.freeze(rawIds);
-          const plId = computePipelineLayoutHash(rawIds);
+          const plId = fnv1a64StringToHex(`pl:[${idsKey}]`);
           cachedPl = { ids: rawIds, pipelineLayoutId: plId };
           bglIdsPool.set(idsKey, cachedPl);
         }
@@ -3579,40 +4268,55 @@
         rawStage.vertex_inputs !== undefined ? rawStage.vertex_inputs : rawStage.vertexInputs;
       let vertexInputs = EMPTY_ARRAY;
       if (rawVertexInputs !== undefined && rawVertexInputs !== null) {
+        pathCtx.field = 'vertex_inputs';
+        pathCtx.index = -1;
+        pathCtx.sub = null;
         if (!Array.isArray(rawVertexInputs)) {
-          throw new ManifestValidationError('vertex_inputs must be an array', `${stPath}.vertex_inputs`);
+          throw new ManifestValidationError('vertex_inputs must be an array', resolveErrPath(pathCtx));
         }
-        if (rawVertexInputs.length > 0) {
-          vertexInputs = new Array(rawVertexInputs.length);
-          for (let i = 0; i < rawVertexInputs.length; i += 1) {
-            vertexInputs[i] = parseSidecarVertexInput(
-              rawVertexInputs[i],
-              `${stPath}.vertex_inputs[${i}]`,
-              internStr
-            );
+        const viLen = rawVertexInputs.length;
+        if (viLen > 0) {
+          vertexInputs = new Array(viLen);
+          let viSorted = true;
+          for (let i = 0; i < viLen; i += 1) {
+            pathCtx.index = i;
+            const vi = parseSidecarVertexInput(rawVertexInputs[i], pathCtx, internStr);
+            if (i > 0 && vi.location < vertexInputs[i - 1].location) {
+              viSorted = false;
+            }
+            vertexInputs[i] = vi;
           }
-          if (vertexInputs.length > 1) {
+          if (viLen > 1 && !viSorted) {
             vertexInputs.sort((a, b) => a.location - b.location);
           }
         }
       }
 
+      pathCtx.field = 'vs_outputs';
+      pathCtx.index = -1;
+      pathCtx.sub = null;
       const vsOutputs = parseStageParamList(
         rawStage.vs_outputs !== undefined ? rawStage.vs_outputs : rawStage.vsOutputs,
         'vs_outputs',
         stage,
         'vertex',
-        `${stPath}.vs_outputs`
+        pathCtx
       );
+      pathCtx.field = 'ps_inputs';
+      pathCtx.index = -1;
+      pathCtx.sub = null;
       const psInputs = parseStageParamList(
         rawStage.ps_inputs !== undefined ? rawStage.ps_inputs : rawStage.psInputs,
         'ps_inputs',
         stage,
         'fragment',
-        `${stPath}.ps_inputs`
+        pathCtx
       );
 
-      const resolvedVim = resolveVertexInputMode(rawStage, stage, vertexInputs, stPath);
+      pathCtx.field = null;
+      pathCtx.index = -1;
+      pathCtx.sub = null;
+      const resolvedVim = resolveVertexInputMode(rawStage, stage, vertexInputs, pathCtx);
       const vertexInputMode = resolvedVim !== null ? internStr(resolvedVim) : null;
       const isVertexIndexStage = stage === 'vertex' && vertexInputMode === 'vertex_index';
       const hasInlineSampler = stageInlineSamplerBindings > 0;
@@ -3723,7 +4427,9 @@
     groupEntriesMap.clear();
     sourcePool.clear();
     layoutEntryPool.clear();
-    bglPool.clear();
+    layoutEntryJsonMap.clear();
+    bindingArrayPool.clear();
+    bglPools.length = 0;
     bglIdsPool.clear();
 
     return createParsedStageSidecar(
@@ -3754,259 +4460,110 @@
   // ---------------------------------------------------------------------------
 
   /**
-   * Merge two `GPUBindGroupLayoutEntry` layouts at the same `(group, binding)` following
-   * the exact rules of `merge_layouts` in `shaders/src/reflect.rs`:
-   * - Resource member kinds must match (`buffer`, `sampler`, `texture`, `storageTexture`, `externalTexture`).
-   * - Buffers: `type` & `hasDynamicOffset` must match; `minBindingSize` takes `Math.max`.
-   * - Samplers: `type` must match.
-   * - Textures: `viewDimension` & `multisampled` must match; `"float"` wins over `"unfilterable-float"`.
-   * - Storage textures: `access`, `format`, and `viewDimension` must match.
-   *
-   * Returns `{ merged, reason }` where `merged` is `null` on conflict.
+   * Merge `incoming` into an owned cloned `GPUBindGroupLayoutEntry` `target` in place,
+   * following the exact rules of `merge_layouts` in `shaders/src/reflect.rs`.
+   * Returns `null` on success, or the conflict reason string without mutating `target`.
    */
-  function mergeLayoutEntries(existing, incoming) {
-    const existingKind = getLayoutMemberKind(existing).kind;
-    const incomingKind = getLayoutMemberKind(incoming).kind;
+  function mergeLayoutEntriesInto(target, incoming) {
+    const existingKind = getLayoutMemberKindTag(target);
+    const incomingKind = getLayoutMemberKindTag(incoming);
 
     if (existingKind !== incomingKind) {
-      return {
-        merged: null,
-        reason: `resource kind mismatch: ${existingKind} vs ${incomingKind}`,
-      };
+      return `resource kind mismatch: ${existingKind} vs ${incomingKind}`;
     }
 
-    const visibility = existing.visibility | incoming.visibility;
-
     if (existingKind === 'buffer') {
-      const a = existing.buffer;
+      const a = target.buffer;
       const b = incoming.buffer;
       if (a.type !== b.type) {
-        return {
-          merged: null,
-          reason: `buffer type mismatch: ${a.type} vs ${b.type}`,
-        };
+        return `buffer type mismatch: ${a.type} vs ${b.type}`;
       }
       if (Boolean(a.hasDynamicOffset) !== Boolean(b.hasDynamicOffset)) {
-        return {
-          merged: null,
-          reason: `buffer hasDynamicOffset mismatch: ${Boolean(a.hasDynamicOffset)} vs ${Boolean(b.hasDynamicOffset)}`,
-        };
+        return `buffer hasDynamicOffset mismatch: ${Boolean(a.hasDynamicOffset)} vs ${Boolean(b.hasDynamicOffset)}`;
       }
-      return {
-        merged: {
-          binding: existing.binding,
-          visibility,
-          buffer: {
-            type: a.type,
-            hasDynamicOffset: Boolean(a.hasDynamicOffset),
-            minBindingSize: Math.max(a.minBindingSize || 0, b.minBindingSize || 0),
-          },
-        },
-        reason: null,
-      };
+      target.visibility |= incoming.visibility;
+      const bMin = b.minBindingSize || 0;
+      if (bMin > (a.minBindingSize || 0)) {
+        a.minBindingSize = bMin;
+      }
+      return null;
     }
 
     if (existingKind === 'sampler') {
-      if (existing.sampler.type !== incoming.sampler.type) {
-        return {
-          merged: null,
-          reason: `sampler type mismatch: ${existing.sampler.type} vs ${incoming.sampler.type}`,
-        };
+      if (target.sampler.type !== incoming.sampler.type) {
+        return `sampler type mismatch: ${target.sampler.type} vs ${incoming.sampler.type}`;
       }
-      return {
-        merged: {
-          binding: existing.binding,
-          visibility,
-          sampler: { type: existing.sampler.type },
-        },
-        reason: null,
-      };
+      target.visibility |= incoming.visibility;
+      return null;
     }
 
     if (existingKind === 'texture') {
-      const a = existing.texture;
+      const a = target.texture;
       const b = incoming.texture;
       if (a.viewDimension !== b.viewDimension) {
-        return {
-          merged: null,
-          reason: `texture viewDimension mismatch: ${a.viewDimension} vs ${b.viewDimension}`,
-        };
+        return `texture viewDimension mismatch: ${a.viewDimension} vs ${b.viewDimension}`;
       }
       if (Boolean(a.multisampled) !== Boolean(b.multisampled)) {
-        return {
-          merged: null,
-          reason: `texture multisampled mismatch: ${Boolean(a.multisampled)} vs ${Boolean(b.multisampled)}`,
-        };
+        return `texture multisampled mismatch: ${Boolean(a.multisampled)} vs ${Boolean(b.multisampled)}`;
       }
-      let sampleType = a.sampleType;
       if (a.sampleType !== b.sampleType) {
         const floatPair =
           (a.sampleType === 'float' && b.sampleType === 'unfilterable-float') ||
           (a.sampleType === 'unfilterable-float' && b.sampleType === 'float');
         if (!floatPair) {
-          return {
-            merged: null,
-            reason: `texture sampleType mismatch: ${a.sampleType} vs ${b.sampleType}`,
-          };
+          return `texture sampleType mismatch: ${a.sampleType} vs ${b.sampleType}`;
         }
-        sampleType = 'float';
+        a.sampleType = 'float';
       }
-      return {
-        merged: {
-          binding: existing.binding,
-          visibility,
-          texture: {
-            sampleType,
-            viewDimension: a.viewDimension,
-            multisampled: Boolean(a.multisampled),
-          },
-        },
-        reason: null,
-      };
+      target.visibility |= incoming.visibility;
+      return null;
     }
 
     if (existingKind === 'storageTexture') {
-      const a = existing.storageTexture;
+      const a = target.storageTexture;
       const b = incoming.storageTexture;
       if (a.access !== b.access || a.format !== b.format || a.viewDimension !== b.viewDimension) {
-        return {
-          merged: null,
-          reason: `storageTexture mismatch: (${a.access}, ${a.format}, ${a.viewDimension}) vs (${b.access}, ${b.format}, ${b.viewDimension})`,
-        };
+        return `storageTexture mismatch: (${a.access}, ${a.format}, ${a.viewDimension}) vs (${b.access}, ${b.format}, ${b.viewDimension})`;
       }
-      return {
-        merged: {
-          binding: existing.binding,
-          visibility,
-          storageTexture: {
-            access: a.access,
-            format: a.format,
-            viewDimension: a.viewDimension,
-          },
-        },
-        reason: null,
-      };
+      target.visibility |= incoming.visibility;
+      return null;
     }
 
     if (existingKind === 'externalTexture') {
-      return {
-        merged: {
-          binding: existing.binding,
-          visibility,
-          externalTexture: {},
-        },
-        reason: null,
-      };
+      target.visibility |= incoming.visibility;
+      return null;
     }
 
-    return {
-      merged: null,
-      reason: `unsupported layout entry kind: ${existingKind}`,
-    };
+    return `unsupported layout entry kind: ${existingKind}`;
+  }
+
+  function findReflectionBindingName(reflection, group, binding) {
+    const bindings = reflection && reflection.bindings;
+    if (!Array.isArray(bindings)) {
+      return null;
+    }
+    for (let i = 0; i < bindings.length; i += 1) {
+      const b = bindings[i];
+      if (b && b.group === group && b.binding === binding && typeof b.name === 'string') {
+        return b.name;
+      }
+    }
+    return null;
   }
 
   /**
-   * Extract normalized `{ group, entry, side }` tuples from a shader reflection object.
-   * Supports both parsed S6 `ShaderReflection` records (with `bindGroupLayouts`) and
-   * standalone/inline reflection objects (with `bindings` containing WebGPU resource members).
+   * Lazily build a BindingConflictError side descriptor only when a merge conflict actually occurs.
    */
-  function extractShaderLayoutSlots(reflection) {
-    if (!isPlainObject(reflection)) {
-      throw new TypeError('Shader reflection item must be an object');
-    }
-
-    const stage =
-      typeof reflection.stage === 'string'
-        ? validateStageName(reflection.stage, 'reflection.stage')
-        : null;
-    const defaultVisibility =
-      typeof reflection.visibility === 'number'
-        ? reflection.visibility
-        : stage
-          ? STAGE_TO_VISIBILITY[stage]
-          : undefined;
-    const entryPoint =
-      reflection.entryPoint || reflection.entry_point || reflection.name || '<unnamed>';
-
-    // Build optional name lookup from S6 `bindings` metadata table.
-    const bindingNameBySlot = new Map();
-    if (Array.isArray(reflection.bindings)) {
-      for (let i = 0; i < reflection.bindings.length; i += 1) {
-        const b = reflection.bindings[i];
-        if (b && isNonNegativeInt(b.group) && isNonNegativeInt(b.binding) && typeof b.name === 'string') {
-          bindingNameBySlot.set(`${b.group}:${b.binding}`, b.name);
-        }
-      }
-    }
-
-    const slots = [];
-
-    // Primary path: resolved S6 `bindGroupLayouts` array (indexed by group 0..N-1).
-    if (Array.isArray(reflection.bindGroupLayouts)) {
-      for (let idx = 0; idx < reflection.bindGroupLayouts.length; idx += 1) {
-        const bgl = reflection.bindGroupLayouts[idx];
-        if (!bgl) continue;
-        const group = isNonNegativeInt(bgl.group) ? bgl.group : idx;
-        const rawEntries = Array.isArray(bgl.entries) ? bgl.entries : [];
-        for (let j = 0; j < rawEntries.length; j += 1) {
-          const entry = normalizeLayoutEntry(
-            rawEntries[j],
-            `reflection(${entryPoint}).bindGroupLayouts[${group}].entries[${j}]`,
-            defaultVisibility
-          );
-          const name = bindingNameBySlot.get(`${group}:${entry.binding}`) || null;
-          slots.push({
-            group,
-            entry,
-            side: {
-              stage: stage || 'unknown',
-              entryPoint,
-              name,
-              layoutJson: serializeLayoutMemberJson(entry),
-            },
-          });
-        }
-      }
-      return slots;
-    }
-
-    // Fallback path: inline `bindings` array where each element carries a WebGPU resource member.
-    if (Array.isArray(reflection.bindings)) {
-      for (let i = 0; i < reflection.bindings.length; i += 1) {
-        const raw = reflection.bindings[i];
-        if (!isPlainObject(raw)) {
-          throw new ManifestValidationError('binding item must be an object', `bindings[${i}]`);
-        }
-        if (raw.in_layout === false || raw.inLayout === false) {
-          continue;
-        }
-        const group = raw.group !== undefined ? raw.group : 0;
-        if (!isNonNegativeInt(group)) {
-          throw new ManifestValidationError(`invalid group ${JSON.stringify(group)}`, `bindings[${i}].group`);
-        }
-        const source = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : raw;
-        const entry = normalizeLayoutEntry(
-          source,
-          `reflection(${entryPoint}).bindings[${i}]`,
-          defaultVisibility
-        );
-        slots.push({
-          group,
-          entry,
-          side: {
-            stage: stage || 'unknown',
-            entryPoint,
-            name: typeof raw.name === 'string' ? raw.name : null,
-            layoutJson: serializeLayoutMemberJson(entry),
-          },
-        });
-      }
-      return slots;
-    }
-
-    throw new ManifestValidationError(
-      `shader reflection '${entryPoint}' has neither bindGroupLayouts nor bindings`
-    );
+  function buildBindingConflictSide(reflection, stage, entryPoint, group, entry, explicitName, hasExplicitName) {
+    const name = hasExplicitName
+      ? explicitName
+      : findReflectionBindingName(reflection, group, entry.binding);
+    return {
+      stage: stage || 'unknown',
+      entryPoint,
+      name,
+      layoutJson: serializeLayoutMemberJson(entry),
+    };
   }
 
   /**
@@ -4034,7 +4591,7 @@
     }
 
     const requireLayoutComplete = Boolean(options.requireLayoutComplete);
-    const groups = new Map();
+    const groupMaps = new Array(maxBindGroups);
     let maxGroupSeen = -1;
 
     for (let i = 0; i < list.length; i += 1) {
@@ -4051,39 +4608,168 @@
         );
       }
 
-      const slots = extractShaderLayoutSlots(refl);
-      for (let s = 0; s < slots.length; s += 1) {
-        const { group, entry, side } = slots[s];
-        if (group >= maxBindGroups) {
-          throw new ReflectionError(
-            `Bind group index ${group} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
-            'GROUP_INDEX_OUT_OF_RANGE',
-            { group, maxBindGroups }
-          );
-        }
-        if (group > maxGroupSeen) {
-          maxGroupSeen = group;
-        }
+      const stage =
+        typeof refl.stage === 'string'
+          ? validateStageName(refl.stage, 'reflection.stage')
+          : null;
+      const defaultVisibility =
+        typeof refl.visibility === 'number'
+          ? refl.visibility
+          : stage
+            ? STAGE_TO_VISIBILITY[stage]
+            : undefined;
+      const entryPoint =
+        refl.entryPoint || refl.entry_point || refl.name || '<unnamed>';
 
-        let groupMap = groups.get(group);
-        if (!groupMap) {
-          groupMap = new Map();
-          groups.set(group, groupMap);
-        }
-
-        const existing = groupMap.get(entry.binding);
-        if (!existing) {
-          groupMap.set(entry.binding, {
-            entry: cloneLayoutEntry(entry),
-            side,
-          });
-        } else {
-          const { merged, reason } = mergeLayoutEntries(existing.entry, entry);
-          if (!merged) {
-            throw new BindingConflictError(group, entry.binding, existing.side, side, reason);
+      if (Array.isArray(refl.bindGroupLayouts)) {
+        const bgls = refl.bindGroupLayouts;
+        for (let idx = 0; idx < bgls.length; idx += 1) {
+          const bgl = bgls[idx];
+          if (!bgl) continue;
+          const group = isNonNegativeInt(bgl.group) ? bgl.group : idx;
+          const rawEntries = Array.isArray(bgl.entries) ? bgl.entries : EMPTY_ARRAY;
+          for (let j = 0; j < rawEntries.length; j += 1) {
+            const rawEntry = rawEntries[j];
+            const entry = TRUSTED_LAYOUT_ENTRIES.has(rawEntry)
+              ? rawEntry
+              : normalizeLayoutEntry(
+                  rawEntry,
+                  `reflection(${entryPoint}).bindGroupLayouts[${group}].entries[${j}]`,
+                  defaultVisibility
+                );
+            if (group >= maxBindGroups) {
+              throw new ReflectionError(
+                `Bind group index ${group} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
+                'GROUP_INDEX_OUT_OF_RANGE',
+                { group, maxBindGroups }
+              );
+            }
+            if (group > maxGroupSeen) {
+              maxGroupSeen = group;
+            }
+            let groupMap = groupMaps[group];
+            if (groupMap === undefined) {
+              groupMap = new Map();
+              groupMaps[group] = groupMap;
+            }
+            const existing = groupMap.get(entry.binding);
+            if (existing === undefined) {
+              groupMap.set(entry.binding, {
+                entry: cloneLayoutEntry(entry),
+                firstRefl: refl,
+                firstStage: stage,
+                firstEntryPoint: entryPoint,
+                firstEntry: entry,
+                firstName: null,
+                hasExplicitName: false,
+              });
+            } else {
+              const reason = mergeLayoutEntriesInto(existing.entry, entry);
+              if (reason !== null) {
+                const firstSide = buildBindingConflictSide(
+                  existing.firstRefl,
+                  existing.firstStage,
+                  existing.firstEntryPoint,
+                  group,
+                  existing.firstEntry,
+                  existing.firstName,
+                  existing.hasExplicitName
+                );
+                const secondSide = buildBindingConflictSide(
+                  refl,
+                  stage,
+                  entryPoint,
+                  group,
+                  entry,
+                  null,
+                  false
+                );
+                throw new BindingConflictError(group, entry.binding, firstSide, secondSide, reason);
+              }
+            }
           }
-          existing.entry = merged;
         }
+      } else if (Array.isArray(refl.bindings)) {
+        const rawBindings = refl.bindings;
+        for (let bIdx = 0; bIdx < rawBindings.length; bIdx += 1) {
+          const raw = rawBindings[bIdx];
+          if (!isPlainObject(raw)) {
+            throw new ManifestValidationError('binding item must be an object', `bindings[${bIdx}]`);
+          }
+          if (raw.in_layout === false || raw.inLayout === false) {
+            continue;
+          }
+          const group = raw.group !== undefined ? raw.group : 0;
+          if (!isNonNegativeInt(group)) {
+            throw new ManifestValidationError(
+              `invalid group ${JSON.stringify(group)}`,
+              `bindings[${bIdx}].group`
+            );
+          }
+          const source = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : raw;
+          const entry = TRUSTED_LAYOUT_ENTRIES.has(source)
+            ? source
+            : normalizeLayoutEntry(
+                source,
+                `reflection(${entryPoint}).bindings[${bIdx}]`,
+                defaultVisibility
+              );
+          if (group >= maxBindGroups) {
+            throw new ReflectionError(
+              `Bind group index ${group} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
+              'GROUP_INDEX_OUT_OF_RANGE',
+              { group, maxBindGroups }
+            );
+          }
+          if (group > maxGroupSeen) {
+            maxGroupSeen = group;
+          }
+          let groupMap = groupMaps[group];
+          if (groupMap === undefined) {
+            groupMap = new Map();
+            groupMaps[group] = groupMap;
+          }
+          const explicitName = typeof raw.name === 'string' ? raw.name : null;
+          const existing = groupMap.get(entry.binding);
+          if (existing === undefined) {
+            groupMap.set(entry.binding, {
+              entry: cloneLayoutEntry(entry),
+              firstRefl: refl,
+              firstStage: stage,
+              firstEntryPoint: entryPoint,
+              firstEntry: entry,
+              firstName: explicitName,
+              hasExplicitName: true,
+            });
+          } else {
+            const reason = mergeLayoutEntriesInto(existing.entry, entry);
+            if (reason !== null) {
+              const firstSide = buildBindingConflictSide(
+                existing.firstRefl,
+                existing.firstStage,
+                existing.firstEntryPoint,
+                group,
+                existing.firstEntry,
+                existing.firstName,
+                existing.hasExplicitName
+              );
+              const secondSide = buildBindingConflictSide(
+                refl,
+                stage,
+                entryPoint,
+                group,
+                entry,
+                explicitName,
+                true
+              );
+              throw new BindingConflictError(group, entry.binding, firstSide, secondSide, reason);
+            }
+          }
+        }
+      } else {
+        throw new ManifestValidationError(
+          `shader reflection '${entryPoint}' has neither bindGroupLayouts nor bindings`
+        );
       }
     }
 
@@ -4093,13 +4779,27 @@
 
     const descriptors = new Array(maxGroupSeen + 1);
     for (let g = 0; g <= maxGroupSeen; g += 1) {
-      const groupMap = groups.get(g);
-      if (!groupMap || groupMap.size === 0) {
+      const groupMap = groupMaps[g];
+      if (groupMap === undefined || groupMap.size === 0) {
         descriptors[g] = { entries: [] };
       } else {
-        const entries = Array.from(groupMap.values())
-          .map((item) => item.entry)
-          .sort((a, b) => a.binding - b.binding);
+        const size = groupMap.size;
+        const entries = new Array(size);
+        let idx = 0;
+        let isSorted = true;
+        let prevBinding = -1;
+        for (const item of groupMap.values()) {
+          const e = item.entry;
+          if (idx > 0 && e.binding < prevBinding) {
+            isSorted = false;
+          }
+          prevBinding = e.binding;
+          entries[idx] = e;
+          idx += 1;
+        }
+        if (size > 1 && !isSorted) {
+          entries.sort((a, b) => a.binding - b.binding);
+        }
         descriptors[g] = { entries };
       }
     }
@@ -4141,10 +4841,10 @@
     }
 
     let explicitStride;
-    let opts = {};
+    let opts = null;
     if (typeof strideOrOptions === 'number') {
       explicitStride = strideOrOptions;
-      opts = isPlainObject(extraOptions) ? extraOptions : {};
+      opts = isPlainObject(extraOptions) ? extraOptions : null;
     } else if (isPlainObject(strideOrOptions)) {
       opts = strideOrOptions;
       explicitStride = opts.stride;
@@ -4154,17 +4854,18 @@
       );
     }
 
-    const stepMode = opts.stepMode !== undefined ? opts.stepMode : 'vertex';
+    const stepMode = opts && opts.stepMode !== undefined ? opts.stepMode : 'vertex';
     if (typeof stepMode !== 'string' || !VALID_STEP_MODES.has(stepMode)) {
       throw new VertexLayoutError(
         `Invalid vertex stepMode ${JSON.stringify(stepMode)} (expected "vertex" or "instance")`
       );
     }
 
-    const formatOverrides = isPlainObject(opts.formatOverrides) ? opts.formatOverrides : null;
-    const attributeOffsets = isPlainObject(opts.attributeOffsets) ? opts.attributeOffsets : null;
+    const formatOverrides = opts && isPlainObject(opts.formatOverrides) ? opts.formatOverrides : null;
+    const attributeOffsets = opts && isPlainObject(opts.attributeOffsets) ? opts.attributeOffsets : null;
 
-    if (rawInputs.length === 0) {
+    const inputLen = rawInputs.length;
+    if (inputLen === 0) {
       if (explicitStride !== undefined) {
         if (!Number.isInteger(explicitStride) || explicitStride < 0) {
           throw new VertexLayoutError(`stride must be a non-negative integer, got ${explicitStride}`);
@@ -4173,7 +4874,16 @@
       return [];
     }
 
-    const normalizedInputs = rawInputs.map((item, idx) => {
+    // Single-pass fast path when inputs are already strictly ascending by location (99.9% of reflected shaders).
+    const attributes = new Array(inputLen);
+    let runningOffset = 0;
+    let maxEndByte = 0;
+    let prevLocation = -1;
+    let needsSortOrDupCheck = false;
+    let normalizedInputs = null;
+
+    for (let idx = 0; idx < inputLen; idx += 1) {
+      const item = rawInputs[idx];
       if (!isPlainObject(item)) {
         throw new VertexLayoutError(`Vertex input at index ${idx} must be an object`);
       }
@@ -4185,11 +4895,11 @@
         );
       }
       const overrideFmt =
-        formatOverrides && Object.prototype.hasOwnProperty.call(formatOverrides, location)
+        formatOverrides !== null && hasOwn(formatOverrides, location)
           ? formatOverrides[location]
           : undefined;
       const format = overrideFmt !== undefined ? overrideFmt : item.format;
-      if (typeof format !== 'string' || !Object.prototype.hasOwnProperty.call(VERTEX_FORMAT_BYTE_SIZES, format)) {
+      if (typeof format !== 'string' || !hasOwn(VERTEX_FORMAT_BYTE_SIZES, format)) {
         throw new VertexLayoutError(
           `Vertex input @location(${location}) has unsupported or missing GPUVertexFormat: ${JSON.stringify(format)}`,
           { location, format, type: item.type || null }
@@ -4197,7 +4907,7 @@
       }
 
       const overrideOffset =
-        attributeOffsets && Object.prototype.hasOwnProperty.call(attributeOffsets, location)
+        attributeOffsets !== null && hasOwn(attributeOffsets, location)
           ? attributeOffsets[location]
           : item.offset;
       if (overrideOffset !== undefined && !isNonNegativeInt(overrideOffset)) {
@@ -4206,46 +4916,88 @@
         );
       }
 
-      return {
-        location,
-        format,
-        byteSize: VERTEX_FORMAT_BYTE_SIZES[format],
-        explicitOffset: overrideOffset,
-      };
-    });
+      const byteSize = VERTEX_FORMAT_BYTE_SIZES[format];
 
-    normalizedInputs.sort((a, b) => a.location - b.location);
-
-    const seenLocations = new Set();
-    const attributes = new Array(normalizedInputs.length);
-    let runningOffset = 0;
-    let maxEndByte = 0;
-
-    for (let i = 0; i < normalizedInputs.length; i += 1) {
-      const inp = normalizedInputs[i];
-      if (seenLocations.has(inp.location)) {
-        throw new VertexLayoutError(`Duplicate vertex input @location(${inp.location})`, {
-          location: inp.location,
-        });
+      if (!needsSortOrDupCheck) {
+        if (idx > 0 && location <= prevLocation) {
+          needsSortOrDupCheck = true;
+          normalizedInputs = new Array(inputLen);
+          for (let prev = 0; prev < idx; prev += 1) {
+            const pItem = rawInputs[prev];
+            const pLoc = attributes[prev].shaderLocation;
+            const pFmt = attributes[prev].format;
+            const pOff =
+              attributeOffsets !== null && hasOwn(attributeOffsets, pLoc)
+                ? attributeOffsets[pLoc]
+                : pItem.offset;
+            normalizedInputs[prev] = {
+              location: pLoc,
+              format: pFmt,
+              byteSize: VERTEX_FORMAT_BYTE_SIZES[pFmt],
+              explicitOffset: pOff,
+            };
+          }
+          normalizedInputs[idx] = {
+            location,
+            format,
+            byteSize,
+            explicitOffset: overrideOffset,
+          };
+        } else {
+          prevLocation = location;
+          const offset = overrideOffset !== undefined ? overrideOffset : runningOffset;
+          const endByte = offset + byteSize;
+          if (endByte > maxEndByte) {
+            maxEndByte = endByte;
+          }
+          if (overrideOffset === undefined) {
+            runningOffset = endByte;
+          } else if (endByte > runningOffset) {
+            runningOffset = endByte;
+          }
+          attributes[idx] = {
+            shaderLocation: location,
+            offset,
+            format,
+          };
+        }
+      } else {
+        normalizedInputs[idx] = {
+          location,
+          format,
+          byteSize,
+          explicitOffset: overrideOffset,
+        };
       }
-      seenLocations.add(inp.location);
+    }
 
-      const offset = inp.explicitOffset !== undefined ? inp.explicitOffset : runningOffset;
-      const endByte = offset + inp.byteSize;
-      if (endByte > maxEndByte) {
-        maxEndByte = endByte;
+    if (needsSortOrDupCheck) {
+      normalizedInputs.sort((a, b) => a.location - b.location);
+      runningOffset = 0;
+      maxEndByte = 0;
+      for (let i = 0; i < inputLen; i += 1) {
+        const inp = normalizedInputs[i];
+        if (i > 0 && inp.location === normalizedInputs[i - 1].location) {
+          throw new VertexLayoutError(`Duplicate vertex input @location(${inp.location})`, {
+            location: inp.location,
+          });
+        }
+        const offset = inp.explicitOffset !== undefined ? inp.explicitOffset : runningOffset;
+        const endByte = offset + inp.byteSize;
+        if (endByte > maxEndByte) {
+          maxEndByte = endByte;
+        }
+        if (inp.explicitOffset === undefined) {
+          runningOffset = endByte;
+        } else if (endByte > runningOffset) {
+          runningOffset = endByte;
+        }
+        attributes[i] = {
+          shaderLocation: inp.location,
+          offset,
+          format: inp.format,
+        };
       }
-      if (inp.explicitOffset === undefined) {
-        runningOffset = endByte;
-      } else if (endByte > runningOffset) {
-        runningOffset = endByte;
-      }
-
-      attributes[i] = {
-        shaderLocation: inp.location,
-        offset,
-        format: inp.format,
-      };
     }
 
     let arrayStride = maxEndByte;
@@ -4308,11 +5060,37 @@
     sampler: 'sampler',
   });
 
+  const ACCEPTED_BINDING_KINDS = Object.freeze([
+    'uniform',
+    'read_only_storage',
+    'storage',
+    'storage_texture',
+    'texture',
+    'sampler',
+    'comparison_sampler',
+  ]);
+
+  const ACCEPTED_DESCRIPTOR_CLASS_LABELS = Object.freeze({
+    uniform: Object.freeze(['CBV', 'SRV']),
+    read_only_storage: Object.freeze(['SRV', 'UAV', 'CBV']),
+    storage: Object.freeze(['UAV']),
+    storage_texture: Object.freeze(['UAV']),
+    texture: Object.freeze(['SRV']),
+    sampler: Object.freeze(['sampler']),
+    comparison_sampler: Object.freeze(['sampler']),
+  });
+
   function formatDescriptorClass(cls) {
     return DESCRIPTOR_CLASS_LABELS[cls] || String(cls);
   }
 
   function normalizeDiagnosticStage(rawStage) {
+    if (rawStage === 'vertex' || rawStage === 'fragment' || rawStage === 'compute') {
+      return rawStage;
+    }
+    if (rawStage === 'pixel') {
+      return 'fragment';
+    }
     if (typeof rawStage !== 'string') {
       return null;
     }
@@ -4567,7 +5345,10 @@
         if (!Array.isArray(rawRanges)) {
           throw new TypeError(`${pPath}.ranges must be an array`);
         }
-        ranges = rawRanges.map((r, rIdx) => normalizeDescriptorRange(r, `${pPath}.ranges[${rIdx}]`));
+        ranges = new Array(rawRanges.length);
+        for (let rIdx = 0; rIdx < rawRanges.length; rIdx += 1) {
+          ranges[rIdx] = normalizeDescriptorRange(rawRanges[rIdx], `${pPath}.ranges[${rIdx}]`);
+        }
       } else if (type === 'constants') {
         const rawNum =
           rawParam.num_32bit_values !== undefined
@@ -4857,9 +5638,12 @@
       case 'static_sampler':
         return `${base} <- static sampler ${source.index}`;
       case 'inline_sampler': {
-        const hexWords = source.sdwords
-          .map((w) => (w >>> 0).toString(16).padStart(8, '0'))
-          .join(' ');
+        const w = source.sdwords;
+        const hexWords =
+          `${(w[0] >>> 0).toString(16).padStart(8, '0')} ` +
+          `${(w[1] >>> 0).toString(16).padStart(8, '0')} ` +
+          `${(w[2] >>> 0).toString(16).padStart(8, '0')} ` +
+          `${(w[3] >>> 0).toString(16).padStart(8, '0')}`;
         return `${base} <- inline sampler ${hexWords}`;
       }
       case 'sampler_heap':
@@ -4972,7 +5756,11 @@
         for (let j = 0; j < bgl.entries.length; j += 1) {
           const entry = bgl.entries[j];
           if (entry && isNonNegativeInt(entry.binding)) {
-            lookup.set(`${group}:${entry.binding}`, entry);
+            const slotKey =
+              group < 65536 && entry.binding < 65536
+                ? group * 65536 + entry.binding
+                : `${group}:${entry.binding}`;
+            lookup.set(slotKey, entry);
           }
         }
       }
@@ -5159,9 +5947,11 @@
       const group = isNonNegativeInt(raw.group) ? raw.group : 0;
       const binding = isNonNegativeInt(raw.binding) ? raw.binding : i;
       const name = typeof raw.name === 'string' ? raw.name : null;
+      const slotLookupKey =
+        group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
       const layoutEntry =
         (isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null) ||
-        layoutLookup.get(`${group}:${binding}`) ||
+        layoutLookup.get(slotLookupKey) ||
         null;
       const { kind } = resolveDiagnosticBindingKind(raw, layoutEntry);
       if (kind !== 'sampler' && kind !== 'comparison_sampler') {
@@ -5239,7 +6029,9 @@
       }
     }
 
-    slots.sort((a, b) => a.group - b.group || a.binding - b.binding);
+    if (slots.length > 1) {
+      slots.sort((a, b) => a.group - b.group || a.binding - b.binding);
+    }
 
     return {
       needed: slots.length > 0,
@@ -5368,9 +6160,11 @@
       const group = isNonNegativeInt(raw.group) ? raw.group : 0;
       const binding = isNonNegativeInt(raw.binding) ? raw.binding : i;
       const name = typeof raw.name === 'string' ? raw.name : null;
+      const slotLookupKey =
+        group < 65536 && binding < 65536 ? group * 65536 + binding : `${group}:${binding}`;
       const layoutEntry =
         (isPlainObject(raw.layoutEntry) ? raw.layoutEntry : null) ||
-        layoutLookup.get(`${group}:${binding}`) ||
+        layoutLookup.get(slotLookupKey) ||
         null;
 
       const { kind, rawKind } = resolveDiagnosticBindingKind(raw, layoutEntry);
@@ -5457,7 +6251,7 @@
           binding,
           'unknown',
           DIAGNOSTIC_CODES.UNKNOWN_BINDING_KIND,
-          Object.keys(ACCEPTED_DESCRIPTOR_CLASSES),
+          ACCEPTED_BINDING_KINDS.slice(),
           rawKind,
           `${key}: unrecognized binding kind ${JSON.stringify(rawKind)}`,
           name,
@@ -5816,7 +6610,7 @@
             binding,
             kind,
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
-            ACCEPTED_DESCRIPTOR_CLASSES[kind].map(formatDescriptorClass),
+            ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind].slice(),
             formatDescriptorClass('sampler'),
             `${key}: a ${kind} binding cannot take an inline sampler`,
             name,
@@ -5841,7 +6635,7 @@
             binding,
             kind,
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
-            ACCEPTED_DESCRIPTOR_CLASSES[kind].map(formatDescriptorClass),
+            ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind].slice(),
             formatDescriptorClass('sampler'),
             `${key}: a ${kind} binding cannot take a sampler`,
             name,
@@ -6121,7 +6915,7 @@
             binding,
             kind,
             DIAGNOSTIC_CODES.DESCRIPTOR_TYPE_MISMATCH,
-            accepted.map(formatDescriptorClass),
+            (ACCEPTED_DESCRIPTOR_CLASS_LABELS[kind] || EMPTY_ARRAY).slice(),
             formatDescriptorClass(resolvedClass),
             `${key}: a ${kind} binding cannot take a ${formatDescriptorClass(resolvedClass)}`,
             name,
@@ -6183,13 +6977,93 @@
   // ReflectionRegistry
   // ---------------------------------------------------------------------------
 
+  function buildVertexLayoutCacheKey(target, strideOrOptions, extraOptions) {
+    let explicitStride;
+    let opts = null;
+    if (typeof strideOrOptions === 'number') {
+      if (!Number.isInteger(strideOrOptions) || strideOrOptions < 0) return null;
+      explicitStride = strideOrOptions;
+      opts = isPlainObject(extraOptions) ? extraOptions : null;
+    } else if (isPlainObject(strideOrOptions)) {
+      opts = strideOrOptions;
+      explicitStride = opts.stride;
+      if (explicitStride !== undefined && (!Number.isInteger(explicitStride) || explicitStride < 0)) {
+        return null;
+      }
+    } else if (strideOrOptions !== undefined && strideOrOptions !== null) {
+      return null;
+    }
+
+    const stepMode = opts && opts.stepMode !== undefined ? opts.stepMode : 'vertex';
+    if (typeof stepMode !== 'string' || !VALID_STEP_MODES.has(stepMode)) {
+      return null;
+    }
+
+    const formatOverrides = opts && isPlainObject(opts.formatOverrides) ? opts.formatOverrides : null;
+    const attributeOffsets = opts && isPlainObject(opts.attributeOffsets) ? opts.attributeOffsets : null;
+    const strideToken = explicitStride === undefined ? '' : String(explicitStride);
+
+    if (formatOverrides === null && attributeOffsets === null) {
+      return `${target.hashHex}|${strideToken}|${stepMode}`;
+    }
+
+    const rawInputs = Array.isArray(target.vertexInputs)
+      ? target.vertexInputs
+      : Array.isArray(target.vertex_inputs)
+        ? target.vertex_inputs
+        : null;
+    if (rawInputs === null) {
+      return null;
+    }
+
+    let key = `${target.hashHex}|${strideToken}|${stepMode}|f:`;
+    if (formatOverrides !== null) {
+      for (let i = 0; i < rawInputs.length; i += 1) {
+        const item = rawInputs[i];
+        if (!isPlainObject(item)) return null;
+        const loc = item.location !== undefined ? item.location : item.shaderLocation;
+        if (!isNonNegativeInt(loc)) return null;
+        if (hasOwn(formatOverrides, loc)) {
+          const fmt = formatOverrides[loc];
+          if (typeof fmt !== 'string' || !hasOwn(VERTEX_FORMAT_BYTE_SIZES, fmt)) {
+            return null;
+          }
+          key += `${loc}=${fmt},`;
+        }
+      }
+    }
+    key += '|o:';
+    if (attributeOffsets !== null) {
+      for (let i = 0; i < rawInputs.length; i += 1) {
+        const item = rawInputs[i];
+        if (!isPlainObject(item)) return null;
+        const loc = item.location !== undefined ? item.location : item.shaderLocation;
+        if (!isNonNegativeInt(loc)) return null;
+        if (hasOwn(attributeOffsets, loc)) {
+          const off = attributeOffsets[loc];
+          if (!isNonNegativeInt(off)) {
+            return null;
+          }
+          key += `${loc}=${off},`;
+        }
+      }
+    }
+    return key;
+  }
+
   /**
    * Registry for S6 shader reflection manifests with multi-stage bind group layout merging,
    * WebGPU PipelineLayout construction via `WebGpuPipelineCache`, and vertex buffer layout generation.
    */
   class ReflectionRegistry {
     /**
-     * @param {{ fetch?: typeof fetch, maxBindGroups?: number, maxNegativeLookupCacheSize?: number }} [options]
+     * @param {{
+     *   fetch?: typeof fetch,
+     *   maxBindGroups?: number,
+     *   maxNegativeLookupCacheSize?: number,
+     *   maxLayoutDescriptorCacheSize?: number,
+     *   maxVertexLayoutCacheSize?: number,
+     * }} [options]
      */
     constructor(options = {}) {
       if (options !== undefined && !isPlainObject(options)) {
@@ -6219,6 +7093,30 @@
           `maxNegativeLookupCacheSize must be a non-negative integer, got ${this._maxNegativeLookupCacheSize}`
         );
       }
+      this._maxLayoutDescriptorCacheSize =
+        options.maxLayoutDescriptorCacheSize !== undefined
+          ? options.maxLayoutDescriptorCacheSize
+          : DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE;
+      if (
+        !Number.isInteger(this._maxLayoutDescriptorCacheSize) ||
+        this._maxLayoutDescriptorCacheSize < 0
+      ) {
+        throw new RangeError(
+          `maxLayoutDescriptorCacheSize must be a non-negative integer, got ${this._maxLayoutDescriptorCacheSize}`
+        );
+      }
+      this._maxVertexLayoutCacheSize =
+        options.maxVertexLayoutCacheSize !== undefined
+          ? options.maxVertexLayoutCacheSize
+          : DEFAULT_VERTEX_LAYOUT_CACHE_SIZE;
+      if (
+        !Number.isInteger(this._maxVertexLayoutCacheSize) ||
+        this._maxVertexLayoutCacheSize < 0
+      ) {
+        throw new RangeError(
+          `maxVertexLayoutCacheSize must be a non-negative integer, got ${this._maxVertexLayoutCacheSize}`
+        );
+      }
 
       this._shadersByHash = new Map();
       this._byHashBigInt = this._shadersByHash;
@@ -6228,6 +7126,8 @@
       this._shadersByName = new Map();
       this._negativeHashCache = new Set();
       this._negativeQueryCache = new Set();
+      this._layoutDescriptorCache = new Map();
+      this._vertexLayoutCache = new Map();
       this._bindGroupLayouts = new Map();
       this._pipelineLayouts = new Map();
       this._pipelines = new Map();
@@ -6250,6 +7150,8 @@
         layoutsBuilt: 0,
         pipelineLayoutsBuilt: 0,
         vertexLayoutsBuilt: 0,
+        layoutDescriptorCacheHits: 0,
+        vertexLayoutCacheHits: 0,
         lookupHits: 0,
         lookupMisses: 0,
         fastHashLookups: 0,
@@ -6259,7 +7161,18 @@
       };
     }
 
+    _invalidateLayoutCaches() {
+      if (this._layoutDescriptorCache.size > 0) {
+        this._layoutDescriptorCache.clear();
+      }
+      if (this._vertexLayoutCache.size > 0) {
+        this._vertexLayoutCache.clear();
+      }
+    }
+
     _registerShaderRecord(shader, indexEntryNames = true) {
+      this._invalidateLayoutCaches();
+
       const previous = this._shadersByHash.get(shader.hash);
       if (previous) {
         this._samplerHeapBindings -= previous.samplerHeapBindings || 0;
@@ -6577,9 +7490,17 @@
      */
     getPipelineReflection(hashesOrKey) {
       if (typeof hashesOrKey === 'string') {
-        const direct = this._pipelines.get(hashesOrKey.trim());
+        const trimmed = hashesOrKey.trim();
+        const direct = this._pipelines.get(trimmed);
         if (direct) return direct;
-        const parts = hashesOrKey.split('+').map((s) => s.trim()).filter(Boolean);
+        const rawParts = trimmed.split('+');
+        const parts = [];
+        for (let i = 0; i < rawParts.length; i += 1) {
+          const p = rawParts[i].trim();
+          if (p.length > 0) {
+            parts.push(p);
+          }
+        }
         if (parts.length > 0) {
           return this.getPipelineReflection(parts);
         }
@@ -6588,18 +7509,37 @@
       if (!Array.isArray(hashesOrKey) || hashesOrKey.length === 0) {
         return undefined;
       }
-      const members = [];
-      for (let i = 0; i < hashesOrKey.length; i += 1) {
+      const len = hashesOrKey.length;
+      if (len === 1) {
+        const sh = this.getShaderReflection(hashesOrKey[0]);
+        return sh ? this._pipelines.get(sh.hashHex) : undefined;
+      }
+      if (len === 2) {
+        const s0 = this.getShaderReflection(hashesOrKey[0]);
+        if (!s0) return undefined;
+        const s1 = this.getShaderReflection(hashesOrKey[1]);
+        if (!s1) return undefined;
+        const cmp =
+          STAGE_ORDER[s0.stage] - STAGE_ORDER[s1.stage] ||
+          (s0.hash < s1.hash ? -1 : s0.hash > s1.hash ? 1 : 0);
+        const key = cmp <= 0 ? `${s0.hashHex}+${s1.hashHex}` : `${s1.hashHex}+${s0.hashHex}`;
+        return this._pipelines.get(key);
+      }
+      const members = new Array(len);
+      for (let i = 0; i < len; i += 1) {
         const sh = this.getShaderReflection(hashesOrKey[i]);
         if (!sh) return undefined;
-        members.push(sh);
+        members[i] = sh;
       }
       members.sort(
         (a, b) =>
           STAGE_ORDER[a.stage] - STAGE_ORDER[b.stage] ||
           (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0)
       );
-      const canonicalKey = members.map((m) => m.hashHex).join('+');
+      let canonicalKey = members[0].hashHex;
+      for (let i = 1; i < len; i += 1) {
+        canonicalKey += `+${members[i].hashHex}`;
+      }
       return this._pipelines.get(canonicalKey);
     }
 
@@ -6641,22 +7581,80 @@
      * `GPUBindGroupLayoutDescriptor[]` sorted by group (`0..3`) and ascending `binding`,
      * OR-ing `visibility` bitmasks across stages and rejecting incompatible collisions.
      *
+     * Caches immutable descriptors in a bounded LRU cache keyed by registered stage hashes
+     * and options (automatically invalidated on registry mutation or `clear()`).
+     *
      * @param {Array<bigint | string | number | object> | bigint | string | number | object} shaderHashesOrReflections
      * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean }} [options]
      * @returns {Array<{ entries: Array<object> }>}
      */
     buildBindGroupLayoutDescriptors(shaderHashesOrReflections, options = {}) {
       const resolved = this._resolveReflections(shaderHashesOrReflections);
-      const effectiveOptions = {
-        maxBindGroups:
-          options.maxBindGroups !== undefined ? options.maxBindGroups : this._maxBindGroups,
-        requireLayoutComplete: Boolean(options.requireLayoutComplete),
-      };
+      const maxBindGroups =
+        options && options.maxBindGroups !== undefined ? options.maxBindGroups : this._maxBindGroups;
+      if (!Number.isInteger(maxBindGroups) || maxBindGroups < 1 || maxBindGroups > MAX_REFLECTED_GROUPS) {
+        throw new RangeError(
+          `maxBindGroups must be an integer in 1..${MAX_REFLECTED_GROUPS}, got ${maxBindGroups}`
+        );
+      }
+      const requireLayoutComplete = Boolean(options && options.requireLayoutComplete);
+
+      let cacheKey = null;
+      const len = resolved.length;
+      if (this._maxLayoutDescriptorCacheSize > 0 && len > 0) {
+        let allRegistered = true;
+        for (let i = 0; i < len; i += 1) {
+          const r = resolved[i];
+          if (
+            !r ||
+            typeof r.hash !== 'bigint' ||
+            typeof r.hashHex !== 'string' ||
+            this._shadersByHash.get(r.hash) !== r
+          ) {
+            allRegistered = false;
+            break;
+          }
+        }
+        if (allRegistered) {
+          const prefix = `${maxBindGroups}|${requireLayoutComplete ? 1 : 0}|`;
+          if (len === 1) {
+            cacheKey = prefix + resolved[0].hashHex;
+          } else if (len === 2) {
+            const h0 = resolved[0].hashHex;
+            const h1 = resolved[1].hashHex;
+            cacheKey = h0 <= h1 ? `${prefix}${h0}+${h1}` : `${prefix}${h1}+${h0}`;
+          } else {
+            const hashes = new Array(len);
+            for (let i = 0; i < len; i += 1) {
+              hashes[i] = resolved[i].hashHex;
+            }
+            hashes.sort();
+            cacheKey = prefix + hashes.join('+');
+          }
+        }
+      }
+
+      if (cacheKey !== null) {
+        const cached = lruMapGet(this._layoutDescriptorCache, cacheKey);
+        if (cached !== undefined) {
+          this._stats.layoutDescriptorCacheHits += 1;
+          this._stats.layoutsBuilt += cached.length;
+          return cached;
+        }
+      }
 
       try {
-        const descriptors = buildBindGroupLayoutDescriptors(resolved, effectiveOptions);
-        this._stats.layoutsBuilt += descriptors.length;
-        return descriptors;
+        const descriptors = buildBindGroupLayoutDescriptors(resolved, {
+          maxBindGroups,
+          requireLayoutComplete,
+        });
+        const out =
+          cacheKey !== null ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
+        if (cacheKey !== null) {
+          lruMapSet(this._layoutDescriptorCache, cacheKey, out, this._maxLayoutDescriptorCacheSize);
+        }
+        this._stats.layoutsBuilt += out.length;
+        return out;
       } catch (err) {
         if (err instanceof BindingConflictError) {
           this._stats.bindingConflicts += 1;
@@ -6722,6 +7720,9 @@
      * Build WebGPU `GPUVertexBufferLayout[]` from a vertex shader reflection (object, hash,
      * name, or raw `vertex_inputs` array) and optional explicit byte stride.
      *
+     * Caches immutable layouts in a bounded LRU cache keyed by registered vertex stage hash
+     * and options (automatically invalidated on registry mutation or `clear()`).
+     *
      * @param {object | Array<object> | bigint | string | number} vertexReflection
      * @param {number | object} [strideOrOptions]
      * @param {object} [extraOptions]
@@ -6741,9 +7742,34 @@
         target = refl;
       }
 
+      let cacheKey = null;
+      if (
+        this._maxVertexLayoutCacheSize > 0 &&
+        target !== null &&
+        typeof target === 'object' &&
+        typeof target.hash === 'bigint' &&
+        typeof target.hashHex === 'string' &&
+        this._shadersByHash.get(target.hash) === target
+      ) {
+        cacheKey = buildVertexLayoutCacheKey(target, strideOrOptions, extraOptions);
+      }
+
+      if (cacheKey !== null) {
+        const cached = lruMapGet(this._vertexLayoutCache, cacheKey);
+        if (cached !== undefined) {
+          this._stats.vertexLayoutCacheHits += 1;
+          this._stats.vertexLayoutsBuilt += 1;
+          return cached;
+        }
+      }
+
       const layouts = buildVertexBufferLayouts(target, strideOrOptions, extraOptions);
+      const out = cacheKey !== null ? deepFreezeVertexBufferLayouts(layouts) : layouts;
+      if (cacheKey !== null) {
+        lruMapSet(this._vertexLayoutCache, cacheKey, out, this._maxVertexLayoutCacheSize);
+      }
       this._stats.vertexLayoutsBuilt += 1;
-      return layouts;
+      return out;
     }
 
     /**
@@ -6777,7 +7803,8 @@
     /**
      * Reset cumulative telemetry counters (`lookupHits`, `lookupMisses`, `fastHashLookups`,
      * `fastHashHits`, `negativeLookupHits`, `manifestsLoaded`, `sidecarsLoaded`,
-     * `layoutsBuilt`, `pipelineLayoutsBuilt`, `vertexLayoutsBuilt`, `bindingConflicts`)
+     * `layoutsBuilt`, `pipelineLayoutsBuilt`, `vertexLayoutsBuilt`,
+     * `layoutDescriptorCacheHits`, `vertexLayoutCacheHits`, `bindingConflicts`)
      * without clearing indexed shaders or stages.
      */
     resetStats() {
@@ -6786,6 +7813,8 @@
       this._stats.layoutsBuilt = 0;
       this._stats.pipelineLayoutsBuilt = 0;
       this._stats.vertexLayoutsBuilt = 0;
+      this._stats.layoutDescriptorCacheHits = 0;
+      this._stats.vertexLayoutCacheHits = 0;
       this._stats.lookupHits = 0;
       this._stats.lookupMisses = 0;
       this._stats.fastHashLookups = 0;
@@ -6807,6 +7836,8 @@
       this._shadersByName.clear();
       this._negativeHashCache.clear();
       this._negativeQueryCache.clear();
+      this._layoutDescriptorCache.clear();
+      this._vertexLayoutCache.clear();
       this._bindGroupLayouts.clear();
       this._pipelineLayouts.clear();
       this._pipelines.clear();
@@ -6843,6 +7874,10 @@
         sanitizeNonNegativeInt(this._stats.negativeLookupHits),
         lookupMisses
       );
+      const layoutDescriptorCacheHits = sanitizeNonNegativeInt(
+        this._stats.layoutDescriptorCacheHits
+      );
+      const vertexLayoutCacheHits = sanitizeNonNegativeInt(this._stats.vertexLayoutCacheHits);
       return {
         manifestsLoaded: this._stats.manifestsLoaded,
         sidecarsLoaded: this._stats.sidecarsLoaded,
@@ -6855,6 +7890,8 @@
         layoutsBuilt: this._stats.layoutsBuilt,
         pipelineLayoutsBuilt: this._stats.pipelineLayoutsBuilt,
         vertexLayoutsBuilt: this._stats.vertexLayoutsBuilt,
+        layoutDescriptorCacheHits,
+        vertexLayoutCacheHits,
         lookupHits,
         lookupMisses,
         lookupHitRate: computeLookupHitRate(lookupHits, lookupMisses),
@@ -6903,6 +7940,8 @@
     UNIFORM_MIN_BINDING_SIZE_ALIGNMENT,
     STORAGE_MIN_BINDING_SIZE_ALIGNMENT,
     DEFAULT_NEGATIVE_LOOKUP_CACHE_SIZE,
+    DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE,
+    DEFAULT_VERTEX_LAYOUT_CACHE_SIZE,
     DIAGNOSTIC_CODES,
     SHADER_STAGE_BITS,
     VERTEX_FORMAT_BYTE_SIZES,
