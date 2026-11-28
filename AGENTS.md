@@ -5,6 +5,17 @@
 - **Keep `README.md` small and clean.** Do not bloat it with long checklists, redundant repo trees, or unrequested sections. Only update `README.md` when explicitly asked or when a core architectural fact changes.
 - **Don't just add stuff.** Only create files, dependencies, or abstractions that are directly needed for the current task.
 
+## Architecture, Modularity & Anti-Regression Rules
+- **Small, single-purpose modules over monoliths:** Do not keep growing giant files (`shaders/src/rdna2_to_wgsl.rs`, `web/workers/wgpu_worker.js`, `runtime/gpu/native_exec/native_executor.cpp`, `web/workers/pipeline_cache.js`, `web/loader.js`). When adding a new subsystem or touching a >1,500-line file, prefer extracting a cohesive, single-purpose module with an explicit public surface and dedicated unit tests.
+- **Browser Worker + Node dual compatibility (`web/workers/*.js`):** Every new worker module must work in classic Web Workers (`importScripts` + `globalThis.PlayGta6*`), Node CommonJS (`module.exports`/`require`), and browser tests without breaking existing APIs.
+- **100% lossless quality & cross-GPU compatibility:** Never downgrade visual or audio fidelity (no mip capping, no resolution downscaling, no lossy shortcuts) and never introduce vendor-only hard requirements (standard WebGPU/Dawn across NVIDIA, AMD, Intel, Apple Silicon, and WARP; optional features must always have an exact fallback).
+- **Zero-alloc hot paths & bounded caches:** Avoid `JSON.stringify`, `Object.keys`/`Object.entries` allocations, per-draw heap allocations, or unbounded caches on per-frame/per-draw paths; always bound LRU caches and invalidate cleanly on resource destroy, device-lost, or rebind.
+- **Correctness & verification contracts:**
+  - **Lifter (`recomp/`):** Never violate [docs/LIFTER_STATE_CONTRACT.md](./docs/LIFTER_STATE_CONTRACT.md) (`%state` store-backs); add and run host-differential tests when changing multi-part or aliased-operand instruction lowerings.
+  - **Shaders (`shaders/`):** Every optimization or translation pass must preserve Naga validation, WGSL round-trip validity, and edge-case bit-exactness (`NaN`, `-0.0`, `INT_MIN`, divergent flow).
+  - **C++ / Dawn (`runtime/`):** Verify both Linux `C++ Runtime ABI Tests` and `Native Executor Build (Dawn, Windows)` CI before merging, and avoid coarse lock expansion on read-mostly lookup paths.
+  - **Disk & git hygiene:** Never commit game files, dumps, or `.env`; keep commits cleanly scoped to disjoint files.
+
 ## Start-Here Playbook (When a User Says "Help Work On This")
 Follow these steps whenever starting a session with a new or returning contributor:
 
