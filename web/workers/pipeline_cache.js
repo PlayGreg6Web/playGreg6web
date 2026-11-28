@@ -5219,7 +5219,8 @@
         k === 'drawn' ||
         k === 'demand' ||
         k === 'warmup' ||
-        k === 'prewarm'
+        k === 'prewarm' ||
+        k === '_skipPsoRecord'
       ) {
         continue;
       }
@@ -7003,6 +7004,39 @@
     };
   }
 
+  function resolvePsoPrewarmerModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PsoPrewarmer) {
+      return globalThis.PlayGta6PsoPrewarmer;
+    }
+    if (root && root.PlayGta6PsoPrewarmer) {
+      return root.PlayGta6PsoPrewarmer;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./pso_prewarmer.js');
+        if (mod && typeof mod.PsoPrewarmer === 'function') {
+          return mod;
+        }
+      } catch (_err) {
+        // Optional sibling module unavailable in isolated environments.
+      }
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./pso_prewarmer.js');
+        if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PsoPrewarmer) {
+          return globalThis.PlayGta6PsoPrewarmer;
+        }
+        if (root && root.PlayGta6PsoPrewarmer) {
+          return root.PlayGta6PsoPrewarmer;
+        }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
+
   /**
    * LRU-bounded WebGPU RenderPipeline, ComputePipeline, and BindGroupLayout cache
    * with async compilation in-flight promise deduplication, batch prewarm, fallback-safe
@@ -7244,6 +7278,7 @@
           ? options.asyncPipelineCache
           : null;
       this._activePrewarmQueues = new Set();
+      this._psoPrewarmer = this._initPsoPrewarmer(options);
       this._drawnFirstPromotions = 0;
       this._generation = 0;
       this._shaderPackGeneration = 0;
@@ -10020,6 +10055,7 @@
         priority
       );
       this._populateFastRenderEntry(descriptor, norm, key, keyHint, opts, lruEntry);
+      this._recordCompiledPsoRecipe('render', effectiveDescriptor, key, opts);
       this._maybeReleaseLinkedPipelineSources(effectiveDescriptor);
       return pipeline;
     }
@@ -10250,6 +10286,7 @@
             priority
           );
           this._populateFastRenderEntry(descriptor, norm, key, keyHint, opts, lruEntry);
+          this._recordCompiledPsoRecipe('render', effectiveDescriptor, key, opts);
           this._maybeReleaseLinkedPipelineSources(effectiveDescriptor);
           return Promise.resolve(pipeline);
         } catch (err) {
@@ -10297,6 +10334,7 @@
             effectivePriority
           );
           this._populateFastRenderEntry(descriptor, norm, key, keyHint, opts, lruEntry);
+          this._recordCompiledPsoRecipe('render', effectiveDescriptor, key, opts);
           this._maybeReleaseLinkedPipelineSources(effectiveDescriptor);
         }
         return pipeline;
@@ -10615,6 +10653,7 @@
         priority
       );
       this._populateFastComputeEntry(descriptor, norm, key, keyHint, lruEntry);
+      this._recordCompiledPsoRecipe('compute', effectiveDescriptor, key, options);
       return pipeline;
     }
 
@@ -10769,6 +10808,7 @@
             priority
           );
           this._populateFastComputeEntry(descriptor, norm, key, keyHint, lruEntry);
+          this._recordCompiledPsoRecipe('compute', effectiveDescriptor, key, options);
           return Promise.resolve(pipeline);
         } catch (err) {
           this._recordPipelineError('compute', err, { key });
@@ -10817,6 +10857,7 @@
               effectivePriority
             );
             this._populateFastComputeEntry(descriptor, norm, key, keyHint, lruEntry);
+            this._recordCompiledPsoRecipe('compute', effectiveDescriptor, key, options);
           }
           return pipeline;
         },
@@ -11041,6 +11082,216 @@
         this.getOrCreateComputePipelineAsync,
         false
       );
+    }
+
+    _initPsoPrewarmer(options) {
+      if (options && options.psoPrewarmer === false) {
+        return null;
+      }
+      if (options && options.psoPrewarmer && typeof options.psoPrewarmer === 'object') {
+        return options.psoPrewarmer;
+      }
+      const mod = resolvePsoPrewarmerModule();
+      if (!mod || typeof mod.PsoPrewarmer !== 'function') {
+        return null;
+      }
+      const prewarmerOpts =
+        options && options.psoPrewarmerOptions && typeof options.psoPrewarmerOptions === 'object'
+          ? options.psoPrewarmerOptions
+          : {};
+      return new mod.PsoPrewarmer({
+        ...prewarmerOpts,
+        device: this._device,
+        maxEntries:
+          options && options.maxManifestEntries !== undefined
+            ? options.maxManifestEntries
+            : prewarmerOpts.maxEntries,
+        maxConcurrency:
+          options && options.prewarmConcurrency !== undefined
+            ? options.prewarmConcurrency
+            : prewarmerOpts.maxConcurrency !== undefined
+              ? prewarmerOpts.maxConcurrency
+              : DEFAULT_PREWARM_CONCURRENCY,
+        storageAdapter:
+          options && options.storageAdapter !== undefined
+            ? options.storageAdapter
+            : prewarmerOpts.storageAdapter || null,
+        now: this._now,
+      });
+    }
+
+    _ensurePsoPrewarmer() {
+      if (!this._psoPrewarmer) {
+        const mod = resolvePsoPrewarmerModule();
+        if (mod && typeof mod.PsoPrewarmer === 'function') {
+          this._psoPrewarmer = new mod.PsoPrewarmer({
+            device: this._device,
+            maxConcurrency: DEFAULT_PREWARM_CONCURRENCY,
+            now: this._now,
+          });
+        }
+      }
+      return this._psoPrewarmer;
+    }
+
+    _recordCompiledPsoRecipe(kind, descriptor, key, options) {
+      if (options && options._skipPsoRecord === true) {
+        return null;
+      }
+      const prewarmer = this._psoPrewarmer;
+      if (!prewarmer || typeof prewarmer.recordFromDescriptor !== 'function') {
+        return null;
+      }
+      try {
+        const meta = { key };
+        if (options && typeof options === 'object') {
+          const rm =
+            options.recipeMeta && typeof options.recipeMeta === 'object'
+              ? options.recipeMeta
+              : options;
+          if (rm.vsHash !== undefined) meta.vsHash = rm.vsHash;
+          if (rm.psHash !== undefined) meta.psHash = rm.psHash;
+          if (rm.csHash !== undefined) meta.csHash = rm.csHash;
+          if (rm.layoutKey !== undefined) meta.layoutKey = rm.layoutKey;
+        }
+        if (descriptor && typeof descriptor === 'object') {
+          if (kind === 'render') {
+            if (descriptor.vertex && descriptor.vertex.module && typeof descriptor.vertex.module === 'object') {
+              const regVs = registeredObjectIds.get(descriptor.vertex.module);
+              if (regVs !== undefined) meta.vsRegisteredId = regVs;
+            }
+            if (descriptor.fragment && descriptor.fragment.module && typeof descriptor.fragment.module === 'object') {
+              const regPs = registeredObjectIds.get(descriptor.fragment.module);
+              if (regPs !== undefined) meta.psRegisteredId = regPs;
+            }
+          } else if (kind === 'compute') {
+            if (descriptor.compute && descriptor.compute.module && typeof descriptor.compute.module === 'object') {
+              const regCs = registeredObjectIds.get(descriptor.compute.module);
+              if (regCs !== undefined) meta.csRegisteredId = regCs;
+            }
+          }
+          if (descriptor.layout && typeof descriptor.layout === 'object') {
+            const regLayout = registeredObjectIds.get(descriptor.layout);
+            if (regLayout !== undefined) meta.layoutId = regLayout;
+          }
+        }
+        return prewarmer.recordFromDescriptor(kind, descriptor, meta);
+      } catch (_err) {
+        return null;
+      }
+    }
+
+    /**
+     * Return the attached `PsoPrewarmer` instance (or `null` if unavailable/disabled).
+     */
+    getPsoPrewarmer() {
+      return this._psoPrewarmer;
+    }
+
+    /**
+     * Export the sanitized PSO recipe manifest recorded by this cache.
+     */
+    exportPsoManifest() {
+      const prewarmer = this._ensurePsoPrewarmer();
+      if (!prewarmer || typeof prewarmer.exportManifest !== 'function') {
+        return {
+          version: 1,
+          format: 'playgta6-pso-manifest',
+          count: 0,
+          entries: [],
+        };
+      }
+      return prewarmer.exportManifest();
+    }
+
+    /**
+     * Import and validate a sanitized PSO recipe manifest (JSON string or object).
+     *
+     * @param {string | object} data
+     * @param {{ replace?: boolean, throwOnError?: boolean }} [options]
+     */
+    importPsoManifest(data, options = {}) {
+      const prewarmer = this._ensurePsoPrewarmer();
+      if (!prewarmer || typeof prewarmer.importManifest !== 'function') {
+        return {
+          ok: false,
+          imported: 0,
+          rejected: 0,
+          error: 'pso_prewarmer_unavailable',
+          manifestSize: 0,
+        };
+      }
+      return prewarmer.importManifest(data, options);
+    }
+
+    /**
+     * Prewarm pipelines concurrently from a sanitized PSO manifest or recipe list using `resolver`.
+     * Compiles through this cache's async pipeline paths with bounded concurrency, deduplication,
+     * skip-already-cached checks, and device-lost epoch cancellation.
+     *
+     * @param {object | Array<object> | string | null | undefined} manifestOrRecipes
+     * @param {Function | object} resolver
+     * @param {object} [options]
+     */
+    prewarmFromManifest(manifestOrRecipes, resolver, options = {}) {
+      const prewarmer = this._ensurePsoPrewarmer();
+      if (!prewarmer || typeof prewarmer.prewarm !== 'function') {
+        return Promise.reject(new Error('PsoPrewarmer module is unavailable'));
+      }
+      const opts = options && typeof options === 'object' ? options : {};
+      const isCached =
+        typeof opts.isCached === 'function'
+          ? opts.isCached
+          : (key, kind) =>
+              kind === 'compute'
+                ? this._computePipelines.has(key)
+                : this._renderPipelines.has(key);
+      const compile =
+        typeof opts.compile === 'function'
+          ? opts.compile
+          : (kind, descriptor, recipe, ctx) => {
+              const effectiveKeyHint =
+                ctx && ctx.keyHint !== undefined ? ctx.keyHint : recipe.key;
+              const baseOpts =
+                ctx && ctx.options && typeof ctx.options === 'object' ? ctx.options : null;
+              const itemOpts = baseOpts
+                ? { priority: PIPELINE_PRIORITY_TIERS.LOW, ...baseOpts, _skipPsoRecord: true }
+                : { priority: PIPELINE_PRIORITY_TIERS.LOW, _skipPsoRecord: true };
+              if (kind === 'compute') {
+                return this.getOrCreateComputePipelineAsync(descriptor, effectiveKeyHint, itemOpts);
+              }
+              return this.getOrCreateRenderPipelineAsync(descriptor, effectiveKeyHint, itemOpts);
+            };
+      return prewarmer.prewarm(manifestOrRecipes, resolver, {
+        ...opts,
+        device: this._device,
+        isCached,
+        compile,
+      });
+    }
+
+    /**
+     * Return sanitized PSO prewarmer telemetry (`recorded`, `manifestSize`, `prewarmAttempted`,
+     * `prewarmSucceeded`, `prewarmSkippedCached`, `prewarmFailed`, `prewarmCancelled`, `inFlight`, `epoch`).
+     */
+    getPrewarmStats() {
+      const prewarmer = this._psoPrewarmer;
+      if (!prewarmer || typeof prewarmer.getStats !== 'function') {
+        return {
+          recorded: 0,
+          manifestSize: 0,
+          prewarmAttempted: 0,
+          prewarmSucceeded: 0,
+          prewarmSkippedCached: 0,
+          prewarmFailed: 0,
+          prewarmCancelled: 0,
+          prewarmDeduped: 0,
+          inFlight: 0,
+          epoch: 0,
+          evictions: 0,
+        };
+      }
+      return prewarmer.getStats();
     }
 
     _sweepDeadFastLookups() {
@@ -11281,6 +11532,9 @@
       this._quarantinedKeys.clear();
       this._hasNonDefaultPriority = false;
       this._invalidateFastLookups();
+      if (this._psoPrewarmer && typeof this._psoPrewarmer.cancelAll === 'function') {
+        this._psoPrewarmer.cancelAll();
+      }
 
       if (options && options.resetStats) {
         this._resetStatsCounters();
@@ -11331,6 +11585,9 @@
         return false;
       }
       this._device = device;
+      if (this._psoPrewarmer && typeof this._psoPrewarmer.setDevice === 'function') {
+        this._psoPrewarmer.setDevice(device, { cancel: false });
+      }
       this.clear(options);
       return true;
     }
