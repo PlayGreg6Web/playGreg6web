@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <condition_variable>
 #include <cstring>
 #include <iterator>
@@ -169,6 +170,26 @@ std::atomic_ref<uint8_t> mark(uint64_t slot) {
     return std::atomic_ref<uint8_t>(__playgta6_window_dirty[slot]);
 }
 
+uint64_t clamped_last_va(uint64_t va, uint64_t len) {
+    const uint64_t max_bytes = (kWindowBase + kWindowMaxSize) - va;
+    return va + (std::min<uint64_t>(len, max_bytes) - 1);
+}
+
+uint32_t load_dirty_chunk8_relaxed(uint64_t base, uint8_t out[8]) {
+    out[0] = mark(base + 0).load(std::memory_order_relaxed);
+    out[1] = mark(base + 1).load(std::memory_order_relaxed);
+    out[2] = mark(base + 2).load(std::memory_order_relaxed);
+    out[3] = mark(base + 3).load(std::memory_order_relaxed);
+    out[4] = mark(base + 4).load(std::memory_order_relaxed);
+    out[5] = mark(base + 5).load(std::memory_order_relaxed);
+    out[6] = mark(base + 6).load(std::memory_order_relaxed);
+    out[7] = mark(base + 7).load(std::memory_order_relaxed);
+    return static_cast<uint32_t>(out[0]) | static_cast<uint32_t>(out[1]) |
+           static_cast<uint32_t>(out[2]) | static_cast<uint32_t>(out[3]) |
+           static_cast<uint32_t>(out[4]) | static_cast<uint32_t>(out[5]) |
+           static_cast<uint32_t>(out[6]) | static_cast<uint32_t>(out[7]);
+}
+
 std::atomic<bool> g_verify{false};
 std::atomic<uint64_t> g_verify_misses{0};
 
@@ -178,7 +199,7 @@ void mark_written(uint64_t va, size_t len) {
     if (!in_window(va) || len == 0) {
         return;
     }
-    const uint64_t last_va = std::min<uint64_t>(va + (len - 1), kWindowBase + kWindowMaxSize - 1);
+    const uint64_t last_va = clamped_last_va(va, static_cast<uint64_t>(len));
     for (uint64_t slot = slot_of(va); slot <= slot_of(last_va); ++slot) {
         mark(slot).store(1, std::memory_order_release);
     }
@@ -188,9 +209,26 @@ bool take_written(uint64_t va, size_t len, std::vector<uint64_t>* slot_offsets) 
     if (!translated(va) || len == 0) {
         return false;
     }
-    const uint64_t last_va = std::min<uint64_t>(va + (len - 1), kWindowBase + kWindowMaxSize - 1);
-    for (uint64_t slot = slot_of(va); slot <= slot_of(last_va); ++slot) {
-        if (mark(slot).exchange(0, std::memory_order_acq_rel) != 0 && slot_offsets != nullptr) {
+    const uint64_t first = slot_of(va);
+    const uint64_t last = slot_of(clamped_last_va(va, static_cast<uint64_t>(len)));
+    uint64_t slot = first;
+    while (slot + 7 <= last) {
+        uint8_t bytes[8];
+        if (load_dirty_chunk8_relaxed(slot, bytes) != 0) {
+            for (uint64_t k = 0; k < 8; ++k) {
+                if (bytes[k] != 0 && mark(slot + k).exchange(0, std::memory_order_acq_rel) != 0 &&
+                    slot_offsets != nullptr) {
+                    const uint64_t start = slot_va(slot + k);
+                    slot_offsets->push_back(start > va ? start - va : 0);
+                }
+            }
+        }
+        slot += 8;
+    }
+    for (; slot <= last; ++slot) {
+        if (mark(slot).load(std::memory_order_relaxed) != 0 &&
+            mark(slot).exchange(0, std::memory_order_acq_rel) != 0 &&
+            slot_offsets != nullptr) {
             const uint64_t start = slot_va(slot);
             slot_offsets->push_back(start > va ? start - va : 0);
         }
@@ -235,28 +273,38 @@ bool MarkPass::take_dirty(std::vector<uint64_t>* slots) {
             slots->push_back(slot);
         }
     };
-    for (uint64_t base = 0; base < kWindowSlots; base += 8) {
-        uint64_t word = 0;
-        std::memcpy(&word, &__playgta6_window_dirty[base], sizeof(word));
-        if (word == 0) {
-            continue;
+    auto take_slot = [&](uint64_t slot) {
+        if (mark(slot).exchange(0, std::memory_order_acq_rel) == 0) {
+            return;
         }
-        for (uint64_t slot = base; slot < base + 8 && slot < kWindowSlots; ++slot) {
-            if (mark(slot).exchange(0, std::memory_order_acq_rel) == 0) {
-                continue;
-            }
-            add(slot);
-            if (lock.owns_lock()) {
-                const auto git = s.alias_groups.find(slot_host_locked(slot));
-                if (git != s.alias_groups.end()) {
-                    for (const uint64_t g : git->second) {
-                        if (g != slot) {
-                            mark(g).exchange(0, std::memory_order_acq_rel);
-                            add(g);
-                        }
+        add(slot);
+        if (lock.owns_lock()) {
+            const auto git = s.alias_groups.find(slot_host_locked(slot));
+            if (git != s.alias_groups.end()) {
+                for (const uint64_t g : git->second) {
+                    if (g != slot) {
+                        mark(g).exchange(0, std::memory_order_acq_rel);
+                        add(g);
                     }
                 }
             }
+        }
+    };
+    uint64_t base = 0;
+    for (; base + 8 <= kWindowSlots; base += 8) {
+        uint8_t bytes[8];
+        if (load_dirty_chunk8_relaxed(base, bytes) == 0) {
+            continue;
+        }
+        for (uint64_t k = 0; k < 8; ++k) {
+            if (bytes[k] != 0) {
+                take_slot(base + k);
+            }
+        }
+    }
+    for (uint64_t slot = base; slot < kWindowSlots; ++slot) {
+        if (mark(slot).load(std::memory_order_relaxed) != 0) {
+            take_slot(slot);
         }
     }
     scanned_ = true;
@@ -264,18 +312,51 @@ bool MarkPass::take_dirty(std::vector<uint64_t>* slots) {
 }
 
 bool MarkPass::at_most_half_marked(uint64_t va, size_t len) const {
-    if (!scanned_ || !translated(va) || len == 0 || len > kWindowBase + kWindowMaxSize - va) {
+    const uint64_t len64 = static_cast<uint64_t>(len);
+    if (!scanned_ || !translated(va) || len64 == 0 || len64 > kWindowBase + kWindowMaxSize - va) {
         return false;
     }
-    const uint64_t end = va + len;
+    const uint64_t end = va + len64;
+    const uint64_t first = slot_of(va);
     const uint64_t last = slot_of(end - 1);
+    if (first == last) {
+        return scan_marked_[first] == 0;
+    }
+    const uint64_t half = len64 / 2;
     uint64_t marked_bytes = 0;
-    for (uint64_t slot = slot_of(va); slot <= last; ++slot) {
-        if (scan_marked_[slot] != 0) {
-            marked_bytes += std::min(end, slot_va(slot) + kSlotBytes) - std::max(va, slot_va(slot));
-            if (marked_bytes > len / 2) {
+    if (scan_marked_[first] != 0) {
+        marked_bytes += kSlotBytes - (va & (kSlotBytes - 1));
+        if (marked_bytes > half) {
+            return false;
+        }
+    }
+    // Interior slots [first + 1, last - 1] each cover a full kSlotBytes; every byte of
+    // scan_marked_ is strictly 0 or 1, so std::popcount(word) equals the marked-slot count in an
+    // 8-slot chunk regardless of host endianness.
+    uint64_t slot = first + 1;
+    while (slot + 8 <= last) {
+        uint64_t word = 0;
+        std::memcpy(&word, scan_marked_.data() + slot, sizeof(word));
+        if (word != 0) {
+            marked_bytes += static_cast<uint64_t>(std::popcount(word)) << kSlotShift;
+            if (marked_bytes > half) {
                 return false;
             }
+        }
+        slot += 8;
+    }
+    for (; slot < last; ++slot) {
+        if (scan_marked_[slot] != 0) {
+            marked_bytes += kSlotBytes;
+            if (marked_bytes > half) {
+                return false;
+            }
+        }
+    }
+    if (scan_marked_[last] != 0) {
+        marked_bytes += end - slot_va(last);
+        if (marked_bytes > half) {
+            return false;
         }
     }
     return true;
@@ -286,9 +367,26 @@ bool MarkPass::take(uint64_t va, size_t len, std::vector<uint64_t>* slot_offsets
         return false;
     }
     if (scanned_) {
-        const uint64_t last = slot_of(std::min<uint64_t>(va + (len - 1), kWindowBase + kWindowMaxSize - 1));
-        for (uint64_t slot = slot_of(va); slot <= last; ++slot) {
-            if (scan_marked_[slot] != 0 && slot_offsets != nullptr) {
+        if (slot_offsets == nullptr) {
+            return true;
+        }
+        const uint64_t last = slot_of(clamped_last_va(va, static_cast<uint64_t>(len)));
+        uint64_t slot = slot_of(va);
+        while (slot + 7 <= last) {
+            uint64_t word = 0;
+            std::memcpy(&word, scan_marked_.data() + slot, sizeof(word));
+            if (word != 0) {
+                for (uint64_t k = 0; k < 8; ++k) {
+                    if (scan_marked_[slot + k] != 0) {
+                        const uint64_t start = slot_va(slot + k);
+                        slot_offsets->push_back(start > va ? start - va : 0);
+                    }
+                }
+            }
+            slot += 8;
+        }
+        for (; slot <= last; ++slot) {
+            if (scan_marked_[slot] != 0) {
                 const uint64_t start = slot_va(slot);
                 slot_offsets->push_back(start > va ? start - va : 0);
             }
@@ -302,7 +400,7 @@ bool MarkPass::take(uint64_t va, size_t len, std::vector<uint64_t>* slot_offsets
     if (pass_ == 0) {
         pass_ = 1;
     }
-    const uint64_t last_va = std::min<uint64_t>(va + (len - 1), kWindowBase + kWindowMaxSize - 1);
+    const uint64_t last_va = clamped_last_va(va, static_cast<uint64_t>(len));
     // O36: slots showing one physical page (alias groups) share their marks: a write through any
     // of them is a write for every reader of the page.
     State& s = state();
@@ -330,7 +428,10 @@ bool MarkPass::take(uint64_t va, size_t len, std::vector<uint64_t>* slot_offsets
                 marked_[slot] = any;
             } else {
                 pass_of_[slot] = pass_;
-                marked_[slot] = mark(slot).exchange(0, std::memory_order_acq_rel) != 0 ? 1 : 0;
+                marked_[slot] = (mark(slot).load(std::memory_order_relaxed) != 0 &&
+                                 mark(slot).exchange(0, std::memory_order_acq_rel) != 0)
+                                    ? 1
+                                    : 0;
             }
         }
         if (marked_[slot] != 0 && slot_offsets != nullptr) {
@@ -341,57 +442,136 @@ bool MarkPass::take(uint64_t va, size_t len, std::vector<uint64_t>* slot_offsets
     return true;
 }
 
-void SlotIndex::add(const void* key, uint64_t va, uint64_t len) {
-    remove(key);
-    if (!in_window(va) || len == 0) {
-        return;
+uint64_t SlotIndex::next_visit_gen() const {
+    if (++visit_gen_ == 0) {
+        for (const Entry& e : pool_) {
+            e.last_seen_gen = 0;
+        }
+        visit_gen_ = 1;
     }
-    const uint64_t first = slot_of(va);
-    const uint64_t last = slot_of(std::min<uint64_t>(va + (len - 1), kWindowBase + kWindowMaxSize - 1));
-    for (uint64_t slot = first; slot <= last; ++slot) {
-        by_slot_[slot].push_back(key);
-    }
-    ranges_[key] = {first, last};
+    return visit_gen_;
 }
 
-void SlotIndex::remove(const void* key) {
-    const auto it = ranges_.find(key);
-    if (it == ranges_.end()) {
-        return;
-    }
-    for (uint64_t slot = it->second.first; slot <= it->second.second; ++slot) {
+void SlotIndex::unlink(uint32_t id, uint64_t first, uint64_t last) {
+    for (uint64_t slot = first; slot <= last; ++slot) {
         const auto sit = by_slot_.find(slot);
         if (sit == by_slot_.end()) {
             continue;
         }
-        auto& v = sit->second;
-        v.erase(std::remove(v.begin(), v.end(), key), v.end());
-        if (v.empty()) {
+        auto& bucket = sit->second;
+        for (size_t i = 0; i < bucket.size(); ++i) {
+            if (bucket[i] == id) {
+                bucket[i] = bucket.back();
+                bucket.pop_back();
+                break;
+            }
+        }
+        if (bucket.empty()) {
             by_slot_.erase(sit);
         }
     }
-    ranges_.erase(it);
+}
+
+void SlotIndex::add(const void* key, uint64_t va, uint64_t len) {
+    if (!in_window(va) || len == 0) {
+        remove(key);
+        return;
+    }
+    const uint64_t first = slot_of(va);
+    const uint64_t last = slot_of(clamped_last_va(va, len));
+    const auto it = key_to_id_.find(key);
+    uint32_t id = 0;
+    if (it != key_to_id_.end()) {
+        id = it->second;
+        Entry& e = pool_[id];
+        if (e.first == first && e.last == last) {
+            return;
+        }
+        unlink(id, e.first, e.last);
+        e.first = first;
+        e.last = last;
+    } else {
+        if (!free_ids_.empty()) {
+            id = free_ids_.back();
+            free_ids_.pop_back();
+            Entry& e = pool_[id];
+            e.key = key;
+            e.first = first;
+            e.last = last;
+            e.last_seen_gen = 0;
+        } else {
+            id = static_cast<uint32_t>(pool_.size());
+            pool_.push_back(Entry{key, first, last, 0});
+        }
+        key_to_id_.emplace(key, id);
+    }
+    for (uint64_t slot = first; slot <= last; ++slot) {
+        by_slot_[slot].push_back(id);
+    }
+}
+
+void SlotIndex::remove(const void* key) {
+    const auto it = key_to_id_.find(key);
+    if (it == key_to_id_.end()) {
+        return;
+    }
+    const uint32_t id = it->second;
+    Entry& e = pool_[id];
+    const uint64_t old_first = e.first;
+    const uint64_t old_last = e.last;
+    e.key = nullptr;
+    e.first = 0;
+    e.last = 0;
+    e.last_seen_gen = 0;
+    key_to_id_.erase(it);
+    unlink(id, old_first, old_last);
+    if (key_to_id_.empty()) {
+        pool_.clear();
+        free_ids_.clear();
+    } else {
+        free_ids_.push_back(id);
+    }
 }
 
 void SlotIndex::collect(const std::vector<uint64_t>& slots, std::vector<const void*>* out) const {
-    const size_t start = out->size();
+    if (out == nullptr || slots.empty() || key_to_id_.empty()) {
+        return;
+    }
+    if (slots.size() == 1) {
+        const auto it = by_slot_.find(slots[0]);
+        if (it != by_slot_.end()) {
+            for (const uint32_t id : it->second) {
+                out->push_back(pool_[id].key);
+            }
+        }
+        return;
+    }
+    const uint64_t gen = next_visit_gen();
     for (const uint64_t slot : slots) {
         const auto it = by_slot_.find(slot);
-        if (it != by_slot_.end()) {
-            out->insert(out->end(), it->second.begin(), it->second.end());
+        if (it == by_slot_.end()) {
+            continue;
+        }
+        for (const uint32_t id : it->second) {
+            const Entry& e = pool_[id];
+            if (e.last_seen_gen != gen) {
+                e.last_seen_gen = gen;
+                out->push_back(e.key);
+            }
         }
     }
-    std::sort(out->begin() + static_cast<std::ptrdiff_t>(start), out->end());
-    out->erase(std::unique(out->begin() + static_cast<std::ptrdiff_t>(start), out->end()), out->end());
 }
 
 void SlotIndex::clear() {
+    key_to_id_.clear();
+    pool_.clear();
+    free_ids_.clear();
     by_slot_.clear();
-    ranges_.clear();
+    visit_gen_ = 0;
 }
 
 size_t SlotIndex::size() const {
-    return ranges_.size();
+    return key_to_id_.size();
 }
 
 uint64_t map_runtime_range(void* host, uint64_t bytes, bool map_slots_now) {

@@ -226,8 +226,21 @@ public:
     size_t size() const;
 
 private:
-    std::unordered_map<uint64_t, std::vector<const void*>> by_slot_;
-    std::unordered_map<const void*, std::pair<uint64_t, uint64_t>> ranges_;  // key -> first, last slot
+    struct Entry {
+        const void* key = nullptr;
+        uint64_t first = 0;
+        uint64_t last = 0;
+        mutable uint64_t last_seen_gen = 0;
+    };
+
+    uint64_t next_visit_gen() const;
+    void unlink(uint32_t id, uint64_t first, uint64_t last);
+
+    std::unordered_map<const void*, uint32_t> key_to_id_;
+    std::vector<Entry> pool_;
+    std::vector<uint32_t> free_ids_;
+    std::unordered_map<uint64_t, std::vector<uint32_t>> by_slot_;
+    mutable uint64_t visit_gen_ = 0;
 };
 
 // (pointer, length) marshaling for host code called with guest buffers (O29; the generated

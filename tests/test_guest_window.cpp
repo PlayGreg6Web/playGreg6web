@@ -1412,6 +1412,405 @@ void test_xmem_mirrored_2mb_page_maps_all_32_slots() {
     gw::reset_for_testing();
 }
 
+// Issue #2271: 8-slot relaxed fast-skip dirty scanning in MarkPass::take_dirty, take_written,
+// and scanned MarkPass::take: mod-8 offsets, boundaries, non-multiple-of-8 tails, empty/sparse/
+// full windows, null output clearing, and concurrent write-mark visibility.
+void test_fast_dirty_scan_and_take_written() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+
+    gw::MarkPass pass;
+    std::vector<uint64_t> dirty;
+    // Empty window: zero dirty slots.
+    pass.begin();
+    CHECK(pass.take_dirty(&dirty) && dirty.empty());
+    CHECK(taken(W, 25 * k64K).empty());
+
+    // Single dirty slot at every offset modulo 8 (0..7) in both take_dirty and take_written.
+    for (uint64_t rem = 0; rem < 8; ++rem) {
+        const uint64_t slot = 64 + rem;
+        gw::mark_written(W + slot * k64K + 123, 1);
+        pass.begin();
+        dirty.clear();
+        CHECK(pass.take_dirty(&dirty) && dirty == std::vector<uint64_t>{slot});
+        // Scanned MarkPass::take over a multi-chunk range finds only that slot.
+        std::vector<uint64_t> offsets;
+        CHECK(pass.take(W + 48 * k64K, 32 * k64K, &offsets) &&
+              offsets == std::vector<uint64_t>{(slot - 48) * k64K});
+        CHECK(pass.take(W + 48 * k64K, 32 * k64K, nullptr));
+        // Second pass sees nothing.
+        pass.begin();
+        dirty.clear();
+        CHECK(pass.take_dirty(&dirty) && dirty.empty());
+
+        // Same mod-8 offset via take_written over a 23-slot range (2 full 8-slot chunks + 7 tail).
+        gw::mark_written(W + slot * k64K, 1);
+        CHECK((taken(W + 56 * k64K, 23 * k64K) == std::vector<uint64_t>{(slot - 56) * k64K}));
+        CHECK(taken(W + 56 * k64K, 23 * k64K).empty());
+    }
+
+    // First slot, last slot, and 8-slot boundary pairs (7|8 and kWindowSlots-9|kWindowSlots-8).
+    const std::vector<uint64_t> sparse_slots = {
+        0, 7, 8, 123456, gw::kWindowSlots - 9, gw::kWindowSlots - 8, gw::kWindowSlots - 1,
+    };
+    for (const uint64_t s : sparse_slots) {
+        gw::mark_written(W + s * k64K, 1);
+    }
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty == sparse_slots);
+    // Verify scan_marked_ reset cleanly on next pass.
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty.empty());
+
+    // Non-multiple-of-8 slot counts for take_written (1..19 slots) with dirty marks in body & tail.
+    for (uint64_t count = 1; count <= 19; ++count) {
+        const uint64_t base_slot = 200;
+        const uint64_t base_va = W + base_slot * k64K + 37;
+        const size_t len = static_cast<size_t>((count - 1) * k64K + 128);
+        // Mark first and last slot of the range.
+        gw::mark_written(W + base_slot * k64K, 1);
+        gw::mark_written(W + (base_slot + count - 1) * k64K, 1);
+        std::vector<uint64_t> expected = {0};
+        if (count > 1) {
+            expected.push_back((count - 1) * k64K - 37);
+        }
+        CHECK(taken(base_va, len) == expected);
+        CHECK(taken(base_va, len).empty());
+    }
+
+    // take_written with nullptr output still clears marks across chunks and tail.
+    gw::mark_written(W + 300 * k64K, 13 * k64K);
+    CHECK(gw::take_written(W + 300 * k64K, 13 * k64K, nullptr));
+    CHECK(taken(W + 300 * k64K, 13 * k64K).empty());
+
+    // All-dirty window: every slot reported exactly once in ascending order, then cleared.
+    gw::mark_written(W, static_cast<size_t>(gw::kWindowMaxSize));
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty));
+    CHECK(dirty.size() == gw::kWindowSlots);
+    CHECK(!dirty.empty() && dirty.front() == 0 && dirty.back() == gw::kWindowSlots - 1);
+    bool monotonic = true;
+    for (size_t i = 0; i < dirty.size(); ++i) {
+        if (dirty[i] != static_cast<uint64_t>(i)) {
+            monotonic = false;
+            break;
+        }
+    }
+    CHECK(monotonic);
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty.empty());
+
+    // Concurrent write-mark visibility: a final write + mark_written on a worker thread must never
+    // be lost by concurrent take_dirty / take_written scans (13 slots covers an 8-slot chunk plus
+    // a 5-slot tail).
+    constexpr uint64_t kConcBaseSlot = 512;
+    constexpr uint64_t kConcSlots = 13;
+    constexpr uint64_t kFinalValue = 0x5A5A'1234'0000'0400ull;
+    std::atomic<uint64_t> published[kConcSlots];
+    for (uint64_t i = 0; i < kConcSlots; ++i) {
+        published[i].store(0, std::memory_order_relaxed);
+    }
+    std::atomic<bool> writer_done{false};
+    std::vector<uint64_t> observed(kConcSlots, 0);
+    std::thread writer([&] {
+        for (uint64_t step = 1; step <= 1024; ++step) {
+            const uint64_t v = 0x5A5A'1234'0000'0000ull + step;
+            for (uint64_t i = 0; i < kConcSlots; ++i) {
+                published[i].store(v, std::memory_order_relaxed);
+                gw::mark_written(W + (kConcBaseSlot + i) * k64K + 64, sizeof(uint64_t));
+            }
+        }
+        writer_done.store(true, std::memory_order_release);
+    });
+    std::vector<uint64_t> scan_slots;
+    auto drain_once = [&](bool use_take_dirty) {
+        if (use_take_dirty) {
+            pass.begin();
+            scan_slots.clear();
+            CHECK(pass.take_dirty(&scan_slots));
+            for (const uint64_t s : scan_slots) {
+                if (s >= kConcBaseSlot && s < kConcBaseSlot + kConcSlots) {
+                    const uint64_t idx = s - kConcBaseSlot;
+                    const uint64_t val = published[idx].load(std::memory_order_relaxed);
+                    CHECK(val >= observed[idx]);
+                    observed[idx] = val;
+                }
+            }
+        } else {
+            scan_slots.clear();
+            CHECK(gw::take_written(W + kConcBaseSlot * k64K, static_cast<size_t>(kConcSlots * k64K),
+                                   &scan_slots));
+            for (const uint64_t off : scan_slots) {
+                const uint64_t idx = off >> gw::kSlotShift;
+                if (idx < kConcSlots) {
+                    const uint64_t val = published[idx].load(std::memory_order_relaxed);
+                    CHECK(val >= observed[idx]);
+                    observed[idx] = val;
+                }
+            }
+        }
+    };
+    size_t iter = 0;
+    while (!writer_done.load(std::memory_order_acquire)) {
+        drain_once((iter++ & 1u) == 0u);
+    }
+    writer.join();
+    // Final drain after writer completion must observe every slot's final value.
+    drain_once(true);
+    for (uint64_t i = 0; i < kConcSlots; ++i) {
+        CHECK(observed[i] == kFinalValue);
+    }
+
+    gw::reset_for_testing();
+}
+
+// Issue #2271: MarkPass::at_most_half_marked across multi-8-slot clean gaps, exact half / half-1 /
+// half+1 byte thresholds, unaligned edge slots, single-slot and straddling 2-byte ranges.
+void test_at_most_half_marked_boundaries() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+
+    gw::MarkPass pass;
+    std::vector<uint64_t> dirty;
+
+    // Before take_dirty: always false.
+    pass.begin();
+    CHECK(!pass.at_most_half_marked(W, k64K));
+
+    // Clean full window: true for any valid range including the entire 24 GiB window.
+    CHECK(pass.take_dirty(&dirty) && dirty.empty());
+    CHECK(pass.at_most_half_marked(W, static_cast<size_t>(gw::kWindowMaxSize)));
+    CHECK(pass.at_most_half_marked(W + gw::kWindowMaxSize - 1, 1));
+
+    // 64-slot range (8 chunks of 8 slots) with multi-8-slot clean gaps:
+    // 32 marked slots = exact half (true), 33 marked slots = over half (false).
+    const uint64_t base_slot = 100;
+    const uint64_t base_va = W + base_slot * k64K;
+    for (uint64_t i = 0; i < 32; ++i) {
+        // Place 32 dirty slots in the upper half [32..63], leaving 4 full 8-slot clean chunks first.
+        gw::mark_written(base_va + (32 + i) * k64K, 1);
+    }
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty.size() == 32);
+    CHECK(pass.at_most_half_marked(base_va, 64 * k64K));           // 32*64K / 64*64K = exact half
+    CHECK(!pass.at_most_half_marked(base_va + k64K, 63 * k64K));   // 32*64K / 63*64K > half
+    CHECK(pass.at_most_half_marked(base_va, 64 * k64K - 1));       // (32*64K - 1) <= (64*64K - 1)/2
+    CHECK(!pass.at_most_half_marked(base_va + 1, 64 * k64K - 1));  // 32*64K > (64*64K - 1)/2
+
+    // Add 1 more dirty slot in the clean gap (slot 103, mod-8 offset 3): now 33 / 64 > half.
+    for (uint64_t i = 0; i < 32; ++i) {
+        gw::mark_written(base_va + (32 + i) * k64K, 1);
+    }
+    gw::mark_written(base_va + 3 * k64K, 1);
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty.size() == 33);
+    CHECK(!pass.at_most_half_marked(base_va, 64 * k64K));
+
+    // Non-multiple-of-8 interior: 19 slots [400..418] (1 leading + 17 interior = 2*8+1 + 1 trailing).
+    // Range [W + 400*k64K + 1000, W + 418*k64K + 1000): len = 18 * k64K, half = 9 * k64K.
+    // Leading slot 400 covers (k64K - 1000) bytes and trailing slot 418 covers 1000 bytes (sum = k64K).
+    // Mark leading (400), trailing (418), and 8 interior slots (including the tail interior slot 417):
+    // total marked = (k64K - 1000) + 8*k64K + 1000 = 9*k64K == exact half.
+    const uint64_t u_va = W + 400 * k64K + 1000;
+    const size_t u_len = static_cast<size_t>(18 * k64K);
+    gw::mark_written(W + 400 * k64K, 1);
+    gw::mark_written(W + 418 * k64K, 1);
+    for (const uint64_t s : {401ull, 403ull, 405ull, 408ull, 410ull, 412ull, 415ull, 417ull}) {
+        gw::mark_written(W + s * k64K, 1);
+    }
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty.size() == 10);
+    CHECK(pass.at_most_half_marked(u_va, u_len));        // 9*k64K <= 9*k64K (exact half)
+    CHECK(!pass.at_most_half_marked(u_va, u_len + 1));   // (9*k64K + 1) > 9*k64K (half + 1 byte)
+    CHECK(pass.at_most_half_marked(u_va, u_len - 1));    // (9*k64K - 1) <= (9*k64K - 1) (exact half)
+    CHECK(pass.at_most_half_marked(u_va, u_len - 2));    // (9*k64K - 2) <= (9*k64K - 1) (half - 1 byte)
+    CHECK(!pass.at_most_half_marked(u_va - 1, u_len + 1));  // leading gains 1 marked byte -> over half
+
+    // Single-slot and 2-byte slot-straddling ranges.
+    gw::mark_written(W + 500 * k64K, 1);
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty == std::vector<uint64_t>{500});
+    CHECK(!pass.at_most_half_marked(W + 500 * k64K + 5, 1));          // single dirty slot (1 byte)
+    CHECK(pass.at_most_half_marked(W + 501 * k64K + 5, 1));           // single clean slot (1 byte)
+    CHECK(pass.at_most_half_marked(W + 501 * k64K - 1, 2));           // 1 dirty + 1 clean = exact half
+    CHECK(!pass.at_most_half_marked(W + 501 * k64K - 2, 3));          // 2 dirty + 1 clean > half
+    CHECK(pass.at_most_half_marked(W + 501 * k64K - 1, 3));           // 1 dirty + 2 clean < half
+
+    // Window-end boundary.
+    gw::mark_written(W + (gw::kWindowSlots - 1) * k64K, 1);
+    pass.begin();
+    dirty.clear();
+    CHECK(pass.take_dirty(&dirty) && dirty == std::vector<uint64_t>{gw::kWindowSlots - 1});
+    CHECK(!pass.at_most_half_marked(W + gw::kWindowMaxSize - 1, 1));
+    CHECK(pass.at_most_half_marked(W + gw::kWindowMaxSize - 2 * k64K, 2 * k64K));
+    CHECK(!pass.at_most_half_marked(W + gw::kWindowMaxSize - 2 * k64K + 1, 2 * k64K - 1));
+
+    gw::reset_for_testing();
+}
+
+// Issue #2271: SlotIndex zero-allocation generation-stamped deduplication, add/re-key/remove/clear
+// lifecycle, and 4,000-entry stress parity against a brute-force overlap oracle.
+void test_slot_index_stress_and_parity() {
+    gw::SlotIndex index;
+    int a = 0, b = 0, c = 0;
+
+    // Empty index & null output.
+    std::vector<const void*> out;
+    index.collect({0, 1, 2}, &out);
+    CHECK(out.empty() && index.size() == 0);
+    index.collect({0}, nullptr);
+
+    // Basic add, same-range re-add, re-key, single-slot & multi-slot & duplicate-slot collect,
+    // repeated collect calls (dedup resets cleanly), and preserving pre-existing `out` entries.
+    index.add(&a, W + 10 * k64K, 3 * k64K);   // slots 10..12
+    index.add(&a, W + 10 * k64K, 3 * k64K);   // identical range (no-op)
+    index.add(&b, W + 11 * k64K, 2 * k64K);   // slots 11..12
+    index.add(&c, W + 12 * k64K, 1 * k64K);   // slot 12
+    CHECK(index.size() == 3);
+
+    // Repeated collects must return identical deduplicated sets every time.
+    for (int rep = 0; rep < 4; ++rep) {
+        out.clear();
+        index.collect({10, 11, 12, 11, 12}, &out);
+        CHECK(out.size() == 3);
+        std::sort(out.begin(), out.end());
+        std::vector<const void*> want = {&a, &b, &c};
+        std::sort(want.begin(), want.end());
+        CHECK(out == want);
+    }
+
+    // Single-slot fast path + pre-existing `out` content preserved.
+    out = {&c};
+    index.collect({10}, &out);
+    CHECK(out.size() == 2 && out[0] == &c && out[1] == &a);
+
+    // Re-keying with empty length or out-of-window VA removes the key.
+    index.add(&b, W + 11 * k64K, 0);
+    CHECK(index.size() == 2);
+    index.add(&c, W - k64K, k64K);
+    CHECK(index.size() == 1);
+    index.remove(&b);  // removing absent key is a safe no-op
+    index.remove(&a);  // removing last key resets pool & free list
+    CHECK(index.size() == 0);
+    out.clear();
+    index.collect({10, 11, 12}, &out);
+    CHECK(out.empty());
+
+    // Re-add after draining to empty, then clear.
+    index.add(&a, W + 5 * k64K, k64K);
+    CHECK(index.size() == 1);
+    index.clear();
+    CHECK(index.size() == 0);
+
+    // 4,000-entry stress parity against brute-force overlap oracle.
+    constexpr size_t kKeys = 4000;
+    constexpr uint64_t kSlotSpace = 512;
+    struct OracleRange {
+        bool live = false;
+        uint64_t first = 0;
+        uint64_t last = 0;
+    };
+    std::vector<int> keys(kKeys);
+    std::vector<OracleRange> oracle(kKeys);
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    auto next_u64 = [&]() -> uint64_t {
+        rng ^= rng >> 12;
+        rng ^= rng << 25;
+        rng ^= rng >> 27;
+        return rng * 0x2545F4914F6CDD1Dull;
+    };
+
+    auto verify_query = [&](const std::vector<uint64_t>& query_slots) {
+        std::vector<const void*> actual;
+        actual.reserve(kKeys);
+        index.collect(query_slots, &actual);
+
+        // Verify zero duplicates in `actual`.
+        std::sort(actual.begin(), actual.end());
+        const size_t before_unique = actual.size();
+        actual.erase(std::unique(actual.begin(), actual.end()), actual.end());
+        CHECK(actual.size() == before_unique);
+
+        // Build expected set via brute-force scan over all 4,000 entries.
+        std::vector<const void*> expected;
+        for (size_t i = 0; i < kKeys; ++i) {
+            if (!oracle[i].live) {
+                continue;
+            }
+            for (const uint64_t s : query_slots) {
+                if (s >= oracle[i].first && s <= oracle[i].last) {
+                    expected.push_back(&keys[i]);
+                    break;
+                }
+            }
+        }
+        std::sort(expected.begin(), expected.end());
+        CHECK(actual == expected);
+    };
+
+    // Populate all 4,000 keys with ranges spanning 1..24 slots.
+    for (size_t i = 0; i < kKeys; ++i) {
+        const uint64_t first = next_u64() % kSlotSpace;
+        const uint64_t span = 1 + (next_u64() % 24);
+        const uint64_t last = std::min<uint64_t>(first + span - 1, kSlotSpace - 1);
+        const uint64_t offset = next_u64() % k64K;
+        const uint64_t va = W + first * k64K + offset;
+        const uint64_t len = (last - first) * k64K + (k64K - offset);
+        index.add(&keys[i], va, len);
+        oracle[i] = {true, first, last};
+    }
+    CHECK(index.size() == kKeys);
+
+    // Run mixed remove / re-key / re-add rounds and compare against brute-force oracle.
+    for (int round = 0; round < 20; ++round) {
+        for (int op = 0; op < 200; ++op) {
+            const size_t idx = static_cast<size_t>(next_u64() % kKeys);
+            const uint64_t action = next_u64() % 3;
+            if (action == 0) {
+                index.remove(&keys[idx]);
+                oracle[idx].live = false;
+            } else {
+                const uint64_t first = next_u64() % kSlotSpace;
+                const uint64_t span = 1 + (next_u64() % 24);
+                const uint64_t last = std::min<uint64_t>(first + span - 1, kSlotSpace - 1);
+                index.add(&keys[idx], W + first * k64K, (last - first + 1) * k64K);
+                oracle[idx] = {true, first, last};
+            }
+        }
+        size_t live_count = 0;
+        for (const auto& o : oracle) {
+            live_count += o.live ? 1u : 0u;
+        }
+        CHECK(index.size() == live_count);
+
+        // Single-slot query.
+        verify_query({next_u64() % kSlotSpace});
+        // Multi-slot sparse query (with intentional duplicate slot).
+        const uint64_t s0 = next_u64() % kSlotSpace;
+        const uint64_t s1 = next_u64() % kSlotSpace;
+        const uint64_t s2 = next_u64() % kSlotSpace;
+        verify_query({s0, s1, s2, s1});
+        // Dense overlapping run of 16 consecutive slots.
+        std::vector<uint64_t> dense;
+        const uint64_t start = next_u64() % (kSlotSpace - 16);
+        for (uint64_t k = 0; k < 16; ++k) {
+            dense.push_back(start + k);
+        }
+        verify_query(dense);
+    }
+
+    index.clear();
+    CHECK(index.size() == 0);
+}
+
 }  // namespace
 
 // A GuestRangeView over a window range holds the arena lock (a concurrent decommit of the arena
@@ -1553,6 +1952,9 @@ int main() {
     test_xmem_mirrored_2mb_page_maps_all_32_slots();
     test_shared_view_unmap_never_faults_a_locked_reader();
     test_diagnostic_reads_do_not_block_on_a_held_arena_lock();
+    test_fast_dirty_scan_and_take_written();
+    test_at_most_half_marked_boundaries();
+    test_slot_index_stress_and_parity();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_window: %d failure(s)\n", g_failures);
         return 1;
