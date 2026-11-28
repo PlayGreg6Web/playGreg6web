@@ -5755,6 +5755,335 @@ struct FragIn {
     CHECK(ex.stats().device_errors == before.device_errors);
 }
 
+// End-to-end Dawn render + compute test for per-pass redundant state-call elimination (#2268):
+// - Repeated identical draws in one render pass increment stats.redundant_state_calls_skipped and render exact pixels.
+// - Changing dynamic offset, vertex buffer offset, index buffer offset, viewport, scissor, stencil reference, or
+//   blend constant immediately re-binds and produces exact distinct pixels.
+// - Starting a new render or compute pass always resets tracked state so the first bind is never skipped.
+// - Repeated identical compute dispatches elide redundant SetPipeline/SetBindGroup and produce exact buffer outputs.
+void test_pass_state_diff_elision() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    const ExecutorStats before = ex.stats();
+
+    static const char* kPassDiffVsFs = R"(
+@group(0) @binding(0) var<uniform> color: vec4<f32>;
+@vertex fn vs_main(@location(0) pos: vec2<f32>) -> @builtin(position) vec4<f32> {
+  return vec4<f32>(pos, 0.0, 1.0);
+}
+@fragment fn fs_main() -> @location(0) vec4<f32> {
+  return color;
+}
+)";
+
+    gpu::CommandEncoder setup;
+    // Uniform buffer (768 B): offset 0 = red, offset 256 = green, offset 512 = white.
+    setup.create_buffer(9910, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 768);
+    const float kRed[4] = {1.0f, 0.0f, 0.0f, 1.0f};
+    const float kGreen[4] = {0.0f, 1.0f, 0.0f, 1.0f};
+    const float kWhite[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    setup.write_buffer(9910, 0, kRed, static_cast<uint32_t>(sizeof kRed));
+    setup.write_buffer(9910, 256, kGreen, static_cast<uint32_t>(sizeof kGreen));
+    setup.write_buffer(9910, 512, kWhite, static_cast<uint32_t>(sizeof kWhite));
+
+    // Vertex buffer (96 B): offset 0 = left half [-1, 0] x [-1, 1], offset 48 = right half [0, 1] x [-1, 1].
+    setup.create_buffer(9911, GpuBufferUsage::Vertex | GpuBufferUsage::CopyDst, 96);
+    const float kVerts[24] = {
+        -1.0f, -1.0f,  0.0f, -1.0f, -1.0f,  1.0f,  0.0f, -1.0f,  0.0f,  1.0f, -1.0f,  1.0f,
+         0.0f, -1.0f,  1.0f, -1.0f,  0.0f,  1.0f,  1.0f, -1.0f,  1.0f,  1.0f,  0.0f,  1.0f,
+    };
+    setup.write_buffer(9911, 0, kVerts, static_cast<uint32_t>(sizeof kVerts));
+
+    // Index buffer (32 B): offset 0 = vertices 0..5 (left), offset 16 = vertices 6..11 (right).
+    setup.create_buffer(9912, GpuBufferUsage::Index | GpuBufferUsage::CopyDst, 32);
+    const uint16_t kIdxLeft[6] = {0, 1, 2, 3, 4, 5};
+    const uint16_t kIdxRight[6] = {6, 7, 8, 9, 10, 11};
+    setup.write_buffer(9912, 0, kIdxLeft, static_cast<uint32_t>(sizeof kIdxLeft));
+    setup.write_buffer(9912, 16, kIdxRight, static_cast<uint32_t>(sizeof kIdxRight));
+
+    // Depth24PlusStencil8 texture (format 47) for stencil-ref verification.
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(9913, kW, kH, GpuTextureUsage::RenderAttachment, 47)));
+
+    setup.create_shader_module(9920, GpuShaderStage::Vertex, kPassDiffVsFs);
+    setup.create_shader_module(9921, GpuShaderStage::Fragment, kPassDiffVsFs);
+    GpuBindGroupLayoutEntry ule = layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Buffer, 0);
+    ule.flags = 1;  // hasDynamicOffset
+    ule.min_binding_size = 16;
+    create_layouts(setup, 9930, 9931, {ule});
+    GpuBindGroupEntry2 ube = bg_entry(0, GpuBindResourceType::Buffer, 9910);
+    ube.offset = 0;
+    ube.size = 16;
+    create_bind_group(setup, 9940, 9930, {ube});
+
+    // Main pipeline (no blend, no depth/stencil) with float32x2 position attribute at location 0.
+    GpuCreateRenderPipeline2Payload pmain = pipeline_to_bgra(9950, 9920, 9921, 9931);
+    pmain.key.vertex_buffer_count = 1;
+    pmain.key.vertex_attribute_count = 1;
+    pmain.key.vertex_buffers[0] = {8, 1, 1, {0, 0}};
+    pmain.key.vertex_attributes[0] = {0, 29, 0, 0, 0};
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pmain));
+
+    // Blend-constant + stencil-equal pipeline (color = Constant * Src, stencil passes iff ref == cleared stencil).
+    GpuCreateRenderPipeline2Payload pbs = pmain;
+    pbs.id = 9951;
+    pbs.key.color_targets[0].blend_enabled = 1;
+    pbs.key.color_targets[0].color = {0, 11, 0, 0};  // Add, Constant, Zero
+    pbs.key.color_targets[0].alpha = {0, 1, 0, 0};   // Add, One, Zero
+    pbs.key.depth_stencil.format = 47;               // Depth24PlusStencil8
+    pbs.key.depth_stencil.depth_write_enabled = 0;
+    pbs.key.depth_stencil.depth_compare = 8;         // Always
+    pbs.key.depth_stencil.stencil_front = {3, 0, 0, 0};  // Equal, Keep, Keep, Keep
+    pbs.key.depth_stencil.stencil_back = {3, 0, 0, 0};
+    pbs.key.depth_stencil.stencil_read_mask = 0xffu;
+    pbs.key.depth_stencil.stencil_write_mask = 0xffu;
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pbs));
+
+    // Compute resources (kComputeInc increments each of 4 u32s by 1 per dispatch).
+    setup.create_buffer(9960, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    const uint32_t kZero4[4] = {0, 0, 0, 0};
+    setup.write_buffer(9960, 0, kZero4, static_cast<uint32_t>(sizeof kZero4));
+    setup.create_shader_module(9961, GpuShaderStage::Compute, kComputeInc);
+    create_layouts(setup, 9962, 9963, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 9964;
+    cp.cs_module_id = 9961;
+    cp.pipeline_layout_id = 9963;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 9965, 9962, {bg_entry(0, GpuBindResourceType::Buffer, 9960)});
+    run(ex, setup);
+
+    auto set_bg_dyn = [](gpu::CommandEncoder& enc, uint32_t group, uint32_t id, uint32_t dyn_off) {
+        std::vector<uint8_t> sb;
+        append(sb, GpuSetBindGroup2Payload{group, id, 1, 0});
+        append(sb, dyn_off);
+        emit(enc, GpuOpcode::SetBindGroup2, sb);
+    };
+    auto set_vp = [](gpu::CommandEncoder& enc, float x, float y, float w, float h) {
+        const GpuSetViewportPayload vp{x, y, w, h, 0.0f, 1.0f};
+        enc.emit_packet(GpuOpcode::SetViewport, &vp, static_cast<uint32_t>(sizeof vp));
+    };
+    auto set_sc = [](gpu::CommandEncoder& enc, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+        const GpuSetScissorRectPayload sc{x, y, w, h};
+        enc.emit_packet(GpuOpcode::SetScissorRect, &sc, static_cast<uint32_t>(sizeof sc));
+    };
+    auto set_blend = [](gpu::CommandEncoder& enc, float r, float g, float b, float a) {
+        const GpuSetBlendConstantPayload bc{r, g, b, a};
+        enc.emit_packet(GpuOpcode::SetBlendConstant, &bc, static_cast<uint32_t>(sizeof bc));
+    };
+    auto set_stencil = [](gpu::CommandEncoder& enc, uint32_t ref) {
+        const GpuSetStencilReferencePayload st{ref};
+        enc.emit_packet(GpuOpcode::SetStencilReference, &st, static_cast<uint32_t>(sizeof st));
+    };
+    auto pixel_is = [](const FrameImage& img, uint32_t x, uint32_t y, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
+        if (x >= img.width || y >= img.height) return false;
+        const bool rgba = img.format == "rgba8unorm";
+        if (!rgba && img.format != "bgra8unorm") return false;
+        const size_t off = (static_cast<size_t>(y) * img.width + x) * 4;
+        if (off + 3 >= img.pixels.size()) return false;
+        const uint8_t gr = rgba ? img.pixels[off + 0] : img.pixels[off + 2];
+        const uint8_t gg = img.pixels[off + 1];
+        const uint8_t gb = rgba ? img.pixels[off + 2] : img.pixels[off + 0];
+        const uint8_t ga = img.pixels[off + 3];
+        return std::abs(int{gr} - int{r}) <= 1 && std::abs(int{gg} - int{g}) <= 1 &&
+               std::abs(int{gb} - int{b}) <= 1 && std::abs(int{ga} - int{a}) <= 1;
+    };
+
+    FrameImage img;
+    std::string err;
+
+    // Phase 1: two identical indexed draws in one render pass skip all 6 duplicate Set* calls.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        for (int i = 0; i < 2; ++i) {
+            f.set_pipeline(9950);
+            set_bg_dyn(f, 0, 9940, 0);
+            f.set_vertex_buffer(0, 9911, 0);
+            f.set_index_buffer(9912, GpuIndexFormat::Uint16, 0);
+            set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            set_sc(f, 0, 0, kW, kH);
+            f.draw_indexed(6);
+        }
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 6);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 48, 16, 0, 0, 0, 255));
+    }
+
+    // Phase 2: changing dynamic offset, VB offset, IB offset, viewport, and scissor re-binds immediately.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        // Draw A (top-left [0..32, 0..16]): red via dyn offset 0, VB offset 0, full viewport, top-left scissor.
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 0);
+        f.set_vertex_buffer(0, 9911, 0);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 0, 0, 32, 16);
+        f.draw(6);
+        // Draw B (bottom-left [0..32, 16..32]): change dyn offset -> 256 (green) & scissor; pipe/VB/VP skipped (+3).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 256);
+        f.set_vertex_buffer(0, 9911, 0);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 0, 16, 32, 16);
+        f.draw(6);
+        // Draw C (top-right [32..64, 0..16]): change VB offset -> 48, dyn offset -> 0 (red) & scissor; pipe/VP skipped (+2).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 0);
+        f.set_vertex_buffer(0, 9911, 48);
+        set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+        set_sc(f, 32, 0, 32, 16);
+        f.draw(6);
+        // Draw D (bottom-right [48..64, 16..32]): change VB->0, IB offset->16 (right-half NDC [0,1]), viewport->(32,16,32,16),
+        // scissor->(32,16,32,16), dyn offset->256 (green); only pipe skipped (+1).
+        f.set_pipeline(9950);
+        set_bg_dyn(f, 0, 9940, 256);
+        f.set_vertex_buffer(0, 9911, 0);
+        f.set_index_buffer(9912, GpuIndexFormat::Uint16, 16);
+        set_vp(f, 32.0f, 16.0f, 32.0f, 16.0f);
+        set_sc(f, 32, 16, 32, 16);
+        f.draw_indexed(6);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 6);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 8, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 16, 24, 0, 255, 0, 255));
+        CHECK(pixel_is(img, 48, 8, 255, 0, 0, 255));
+        CHECK(pixel_is(img, 40, 24, 0, 0, 0, 255));
+        CHECK(pixel_is(img, 56, 24, 0, 255, 0, 255));
+    }
+
+    // Phase 3: stencil reference & blend constant elision and re-binding produce exact distinct pixels.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        GpuBeginRenderPassPayload bp = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        bp.depth_stencil.texture_id = 9913;
+        bp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        bp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        bp.depth_stencil.stencil_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        bp.depth_stencil.stencil_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        bp.depth_stencil.depth_clear_value = 1.0f;
+        bp.depth_stencil.stencil_clear_value = 2;
+        f.emit_packet(GpuOpcode::BeginRenderPass, &bp, sizeof bp);
+        // Draw 1: ref 1 != cleared stencil 2 -> rejected (left stays black).
+        f.set_pipeline(9951);
+        set_bg_dyn(f, 0, 9940, 512);  // white
+        f.set_vertex_buffer(0, 9911, 0);
+        set_stencil(f, 1);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);  // blue
+        f.draw(6);
+        // Draw 2: duplicate ref 1 and blend blue -> both skipped (+2), still rejected.
+        set_stencil(f, 1);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);
+        f.draw(6);
+        // Draw 3: change stencil ref -> 2 (passes!), duplicate blend blue -> blend skipped (+1) -> left becomes blue.
+        set_stencil(f, 2);
+        set_blend(f, 0.0f, 0.0f, 1.0f, 1.0f);
+        f.draw(6);
+        // Draw 4: right half (VB offset 48), duplicate stencil ref 2 -> stencil skipped (+1), blend -> cyan.
+        f.set_vertex_buffer(0, 9911, 48);
+        set_stencil(f, 2);
+        set_blend(f, 0.0f, 1.0f, 1.0f, 1.0f);  // cyan
+        f.draw(6);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 4);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 0, 0, 255, 255));
+        CHECK(pixel_is(img, 48, 16, 0, 255, 255, 255));
+    }
+
+    // Phase 4: pass boundary resets tracked render state so the first bind of a new pass is never skipped.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        auto pass1 = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        auto pass2 = swapchain_pass(GpuLoadOp::Load, 0, 0, 0, 1);
+        for (int p = 0; p < 2; ++p) {
+            const auto& pass = p == 0 ? pass1 : pass2;
+            f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+            f.set_pipeline(9950);
+            set_bg_dyn(f, 0, 9940, 0);
+            f.set_vertex_buffer(0, 9911, 0);
+            f.set_index_buffer(9912, GpuIndexFormat::Uint16, 0);
+            set_vp(f, 0.0f, 0.0f, static_cast<float>(kW), static_cast<float>(kH));
+            set_sc(f, 0, 0, kW, kH);
+            f.draw_indexed(6);
+            f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        }
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0);
+        CHECK(ex.read_last_frame(&img, &err));
+        CHECK(pixel_is(img, 16, 16, 255, 0, 0, 255));
+    }
+
+    // Phase 5: repeated identical compute dispatches elide SetPipeline/SetBindGroup, and a new compute pass resets state.
+    {
+        const uint64_t skip0 = ex.stats().redundant_state_calls_skipped;
+        gpu::CommandEncoder f;
+        f.begin_frame();
+        // Three identical dispatches in one compute pass -> 4 skipped calls (pipe + bg on 2nd and 3rd).
+        for (int i = 0; i < 3; ++i) {
+            f.set_compute_pipeline(9964);
+            set_bind_group2(f, 0, 9965);
+            f.dispatch_compute(1, 1, 1);
+        }
+        // Close compute pass via a render pass, then start a second compute pass -> 0 skipped on its first bind.
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+        f.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+        f.set_compute_pipeline(9964);
+        set_bind_group2(f, 0, 9965);
+        f.dispatch_compute(1, 1, 1);
+        f.present();
+        run(ex, f);
+        ex.wait_idle();
+        ex.poll();
+        CHECK(ex.stats().redundant_state_calls_skipped == skip0 + 4);
+        std::vector<uint8_t> out;
+        CHECK(ex.read_buffer(9960, 0, 16, &out, &err));
+        const uint32_t want[4] = {4, 4, 4, 4};
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    }
+
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().packet_errors == before.packet_errors);
+    CHECK(ex.stats().redundant_state_calls_skipped == before.redundant_state_calls_skipped + 20);
+    CHECK(ex.stats_json().find("\"redundant_state_calls_skipped\": 20") != std::string::npos);
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -5798,6 +6127,7 @@ int main() {
     test_v1(*ex);
     test_reflection();
     test_interstage_location_remap_brightness_calibration();
+    test_pass_state_diff_elision();
     CHECK(ex->stats().device_lost == 0);
     test_timers();
     test_timer_split();

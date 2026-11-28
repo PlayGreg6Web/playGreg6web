@@ -8072,11 +8072,223 @@ struct NativeExecutor::Impl {
         std::optional<wgpu::Color> blend;
         std::optional<uint32_t> stencil_ref;
 
+        // Per-pass Dawn state diff tracker (zero heap allocations, #2268): compares exact Dawn C
+        // handles and parameters to elide redundant Set* calls within the active pass only.
+        static constexpr uint32_t kTrackedBindGroups = 4;
+        static constexpr uint32_t kTrackedDynamicOffsets = 16;
+        static constexpr uint32_t kTrackedVertexBuffers = 8;
+
+        struct BoundGroup {
+            WGPUBindGroup handle = nullptr;
+            uint32_t offset_count = 0;
+            uint32_t offsets[kTrackedDynamicOffsets]{};
+            bool valid = false;
+        };
+        struct BoundVb {
+            WGPUBuffer handle = nullptr;
+            uint64_t offset = 0;
+            uint64_t size = 0;
+            bool valid = false;
+        };
+        struct BoundIb {
+            WGPUBuffer handle = nullptr;
+            wgpu::IndexFormat format = wgpu::IndexFormat::Undefined;
+            uint64_t offset = 0;
+            uint64_t size = 0;
+            bool valid = false;
+        };
+        struct BoundViewport {
+            float x = 0.0f, y = 0.0f, w = 0.0f, h = 0.0f, min_d = 0.0f, max_d = 0.0f;
+            bool valid = false;
+        };
+        struct BoundScissor {
+            uint32_t x = 0, y = 0, w = 0, h = 0;
+            bool valid = false;
+        };
+        struct BoundStencilRef {
+            uint32_t ref = 0;
+            bool valid = false;
+        };
+        struct BoundBlendConst {
+            double r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+            bool valid = false;
+        };
+
+        WGPURenderPipeline bound_render_pipe = nullptr;
+        BoundGroup bound_render_groups[kTrackedBindGroups]{};
+        BoundVb bound_vbs[kTrackedVertexBuffers]{};
+        BoundIb bound_ib{};
+        BoundViewport bound_viewport{};
+        BoundScissor bound_scissor{};
+        BoundStencilRef bound_stencil_ref{};
+        BoundBlendConst bound_blend_const{};
+
+        WGPUComputePipeline bound_compute_pipe = nullptr;
+        BoundGroup bound_compute_groups[kTrackedBindGroups]{};
+
+        void reset_render_pass_state() {
+            bound_render_pipe = nullptr;
+            for (BoundGroup& g : bound_render_groups) g = BoundGroup{};
+            for (BoundVb& vb : bound_vbs) vb = BoundVb{};
+            bound_ib = BoundIb{};
+            bound_viewport = BoundViewport{};
+            bound_scissor = BoundScissor{};
+            bound_stencil_ref = BoundStencilRef{};
+            bound_blend_const = BoundBlendConst{};
+        }
+        void reset_compute_pass_state() {
+            bound_compute_pipe = nullptr;
+            for (BoundGroup& g : bound_compute_groups) g = BoundGroup{};
+        }
+
+        static bool float_bits_eq(float a, float b) {
+            uint32_t ba = 0, bb = 0;
+            std::memcpy(&ba, &a, sizeof ba);
+            std::memcpy(&bb, &b, sizeof bb);
+            return ba == bb;
+        }
+        static bool double_bits_eq(double a, double b) {
+            uint64_t ba = 0, bb = 0;
+            std::memcpy(&ba, &a, sizeof ba);
+            std::memcpy(&bb, &b, sizeof bb);
+            return ba == bb;
+        }
+        static bool bind_group_matches(const BoundGroup& cur, WGPUBindGroup h, size_t offset_count,
+                                       const uint32_t* offsets) {
+            if (!cur.valid || cur.handle != h || static_cast<size_t>(cur.offset_count) != offset_count) return false;
+            for (size_t i = 0; i < offset_count; ++i) {
+                if (cur.offsets[i] != offsets[i]) return false;
+            }
+            return true;
+        }
+        static void record_bind_group(BoundGroup& cur, WGPUBindGroup h, size_t offset_count, const uint32_t* offsets) {
+            if (offset_count > kTrackedDynamicOffsets || (offset_count > 0 && offsets == nullptr)) {
+                cur = BoundGroup{};
+                return;
+            }
+            cur.handle = h;
+            cur.offset_count = static_cast<uint32_t>(offset_count);
+            if (offset_count > 0) std::memcpy(cur.offsets, offsets, offset_count * sizeof(uint32_t));
+            cur.valid = true;
+        }
+
+        void set_render_pipeline(const wgpu::RenderPipeline& pipe) {
+            const WGPURenderPipeline h = pipe.Get();
+            if (h != nullptr && bound_render_pipe == h) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetPipeline(pipe);
+            bound_render_pipe = h;
+        }
+        void set_render_bind_group(uint32_t group_index, const wgpu::BindGroup& group, size_t offset_count,
+                                   const uint32_t* offsets) {
+            const WGPUBindGroup h = group.Get();
+            if (group_index < kTrackedBindGroups) {
+                BoundGroup& cur = bound_render_groups[group_index];
+                if (offset_count <= kTrackedDynamicOffsets && (offset_count == 0 || offsets != nullptr) &&
+                    bind_group_matches(cur, h, offset_count, offsets)) {
+                    ++s.stats.redundant_state_calls_skipped;
+                    return;
+                }
+                rpass.SetBindGroup(group_index, group, offset_count, offsets);
+                record_bind_group(cur, h, offset_count, offsets);
+                return;
+            }
+            rpass.SetBindGroup(group_index, group, offset_count, offsets);
+        }
+        void set_vertex_buffer(uint32_t slot, const wgpu::Buffer& buffer, uint64_t offset, uint64_t size) {
+            const WGPUBuffer h = buffer.Get();
+            if (slot < kTrackedVertexBuffers) {
+                BoundVb& cur = bound_vbs[slot];
+                if (cur.valid && cur.handle == h && cur.offset == offset && cur.size == size) {
+                    ++s.stats.redundant_state_calls_skipped;
+                    return;
+                }
+                rpass.SetVertexBuffer(slot, buffer, offset, size);
+                cur = BoundVb{h, offset, size, true};
+                return;
+            }
+            rpass.SetVertexBuffer(slot, buffer, offset, size);
+        }
+        void set_index_buffer(const wgpu::Buffer& buffer, wgpu::IndexFormat format, uint64_t offset, uint64_t size) {
+            const WGPUBuffer h = buffer.Get();
+            if (bound_ib.valid && bound_ib.handle == h && bound_ib.format == format && bound_ib.offset == offset &&
+                bound_ib.size == size) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetIndexBuffer(buffer, format, offset, size);
+            bound_ib = BoundIb{h, format, offset, size, true};
+        }
+        void set_viewport(float x, float y, float w, float h, float min_d, float max_d) {
+            if (bound_viewport.valid && float_bits_eq(bound_viewport.x, x) && float_bits_eq(bound_viewport.y, y) &&
+                float_bits_eq(bound_viewport.w, w) && float_bits_eq(bound_viewport.h, h) &&
+                float_bits_eq(bound_viewport.min_d, min_d) && float_bits_eq(bound_viewport.max_d, max_d)) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetViewport(x, y, w, h, min_d, max_d);
+            bound_viewport = BoundViewport{x, y, w, h, min_d, max_d, true};
+        }
+        void set_scissor_rect(uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
+            if (bound_scissor.valid && bound_scissor.x == x && bound_scissor.y == y && bound_scissor.w == w &&
+                bound_scissor.h == h) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetScissorRect(x, y, w, h);
+            bound_scissor = BoundScissor{x, y, w, h, true};
+        }
+        void set_stencil_reference(uint32_t ref) {
+            if (bound_stencil_ref.valid && bound_stencil_ref.ref == ref) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetStencilReference(ref);
+            bound_stencil_ref = BoundStencilRef{ref, true};
+        }
+        void set_blend_constant(const wgpu::Color& color) {
+            if (bound_blend_const.valid && double_bits_eq(bound_blend_const.r, color.r) &&
+                double_bits_eq(bound_blend_const.g, color.g) && double_bits_eq(bound_blend_const.b, color.b) &&
+                double_bits_eq(bound_blend_const.a, color.a)) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            rpass.SetBlendConstant(&color);
+            bound_blend_const = BoundBlendConst{color.r, color.g, color.b, color.a, true};
+        }
+        void set_compute_pipeline(const wgpu::ComputePipeline& pipe) {
+            const WGPUComputePipeline h = pipe.Get();
+            if (h != nullptr && bound_compute_pipe == h) {
+                ++s.stats.redundant_state_calls_skipped;
+                return;
+            }
+            cpass.SetPipeline(pipe);
+            bound_compute_pipe = h;
+        }
+        void set_compute_bind_group(uint32_t group_index, const wgpu::BindGroup& group, size_t offset_count,
+                                    const uint32_t* offsets) {
+            const WGPUBindGroup h = group.Get();
+            if (group_index < kTrackedBindGroups) {
+                BoundGroup& cur = bound_compute_groups[group_index];
+                if (offset_count <= kTrackedDynamicOffsets && (offset_count == 0 || offsets != nullptr) &&
+                    bind_group_matches(cur, h, offset_count, offsets)) {
+                    ++s.stats.redundant_state_calls_skipped;
+                    return;
+                }
+                cpass.SetBindGroup(group_index, group, offset_count, offsets);
+                record_bind_group(cur, h, offset_count, offsets);
+                return;
+            }
+            cpass.SetBindGroup(group_index, group, offset_count, offsets);
+        }
+
         void bind(uint32_t g, const wgpu::BindGroup& group, const std::vector<uint32_t>& offsets,
                   std::shared_ptr<const BgUsage> usage) {
             if (g >= kBindSlots) {  // outside the tracked slots: encoded right away
-                if (rpass) rpass.SetBindGroup(g, group, offsets.size(), offsets.data());
-                else if (cpass) cpass.SetBindGroup(g, group, offsets.size(), offsets.data());
+                if (rpass) set_render_bind_group(g, group, offsets.size(), offsets.data());
+                else if (cpass) set_compute_bind_group(g, group, offsets.size(), offsets.data());
                 return;
             }
             want[g] = StreamGroup{group, offsets, std::move(usage)};
@@ -8109,6 +8321,8 @@ struct NativeExecutor::Impl {
             occ_seg_close();
             if (rpass) { rpass.End(); rpass = nullptr; }
             if (cpass) { cpass.End(); cpass = nullptr; }
+            reset_render_pass_state();
+            reset_compute_pass_state();
             cut();
             dirty_binds = want_mask;
             subst_applied = drop_applied = 0;
@@ -8125,23 +8339,25 @@ struct NativeExecutor::Impl {
             rp.colorAttachments = cont_colors.data();
             if (cont_has_ds) rp.depthStencilAttachment = &cont_ds;
             rp.occlusionQuerySet = s.occ_pool;
+            reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
-            if (cur_rpipe) rpass.SetPipeline(cur_rpipe);
+            if (cur_rpipe) set_render_pipeline(cur_rpipe);
             for (uint32_t i = 0; i < vbs.size(); ++i)
-                if (vbs[i].buffer) rpass.SetVertexBuffer(i, vbs[i].buffer, vbs[i].offset, wgpu::kWholeSize);
-            if (ib) rpass.SetIndexBuffer(ib, ib_format, ib_offset, wgpu::kWholeSize);
+                if (vbs[i].buffer) set_vertex_buffer(i, vbs[i].buffer, vbs[i].offset, wgpu::kWholeSize);
+            if (ib) set_index_buffer(ib, ib_format, ib_offset, wgpu::kWholeSize);
             if (viewport) {
                 const auto& v = *viewport;
-                rpass.SetViewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+                set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
             }
-            if (scissor) rpass.SetScissorRect((*scissor)[0], (*scissor)[1], (*scissor)[2], (*scissor)[3]);
-            if (blend) rpass.SetBlendConstant(&*blend);
-            if (stencil_ref) rpass.SetStencilReference(*stencil_ref);
+            if (scissor) set_scissor_rect((*scissor)[0], (*scissor)[1], (*scissor)[2], (*scissor)[3]);
+            if (blend) set_blend_constant(*blend);
+            if (stencil_ref) set_stencil_reference(*stencil_ref);
         }
         void resume_compute() {
             wgpu::ComputePassDescriptor cd{};
+            reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
-            if (cur_cpipe) cpass.SetPipeline(cur_cpipe);
+            if (cur_cpipe) set_compute_pipeline(cur_cpipe);
         }
         std::array<StreamGroup, kFitMaxGroups> stream_groups;
         uint8_t overridden = 0;
@@ -8253,6 +8469,8 @@ struct NativeExecutor::Impl {
                 proxies_out();
             }
             if (cpass) { cpass.End(); cpass = nullptr; }
+            reset_render_pass_state();
+            reset_compute_pass_state();
             if (ended) cut();
             proxies.clear();
             proxy_reload = false;
@@ -8359,6 +8577,7 @@ struct NativeExecutor::Impl {
                 rp.timestampWrites = &tw;
             seg_begin(tw, rp.timestampWrites != nullptr, s.lookahead_hash(*this, idx, false));
             rp.occlusionQuerySet = s.occ_pool;
+            reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
             render_pass_opened = true;
             set_continuation(&a, 1, nullptr);
@@ -8376,6 +8595,7 @@ struct NativeExecutor::Impl {
             if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Compute, s.lookahead_hash(*this, idx, true), &tw))
                 cd.timestampWrites = &tw;
             seg_begin(tw, cd.timestampWrites != nullptr, s.lookahead_hash(*this, idx, true));
+            reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
         }
         std::optional<AttachmentSize> swapchain_size() const { return AttachmentSize{s.stream_w, s.stream_h}; }
@@ -8538,6 +8758,7 @@ struct NativeExecutor::Impl {
             rp.timestampWrites = &tw;
         e.seg_begin(tw, rp.timestampWrites != nullptr, lookahead_hash(e, e.idx + 1, false));
         rp.occlusionQuerySet = occ_pool;  // guest occlusion queries count this pass's draws (occ_before_draw)
+        e.reset_render_pass_state();
         e.rpass = e.enc.BeginRenderPass(&rp);
         e.render_pass_opened = true;
         e.explicit_pass = true;
@@ -8551,7 +8772,7 @@ struct NativeExecutor::Impl {
             // D3D12 draws only inside every attachment: the scissor stays within the shared region.
             e.render_area = proxy_plan->area;
             const std::array<uint32_t, 4> r{0, 0, proxy_plan->area.width, proxy_plan->area.height};
-            e.rpass.SetScissorRect(r[0], r[1], r[2], r[3]);
+            e.set_scissor_rect(r[0], r[1], r[2], r[3]);
             e.scissor = r;
         }
         // A new pass resets the compute filter state (_preparePassCommandsForFlush).
@@ -8726,7 +8947,7 @@ struct NativeExecutor::Impl {
             if (!plp) {
                 // Still compiling past the budget (or failed): draw_allowed() drops the draws.
             } else if (*plp) {
-                e.rpass.SetPipeline(*plp);
+                e.set_render_pipeline(*plp);
                 e.cur_rpipe = *plp;
             } else {
                 ++stats.op_errors;  // SetPipeline: render pipeline not found
@@ -8736,7 +8957,7 @@ struct NativeExecutor::Impl {
             e.ensure_render();
             auto it = buffers.find(vb->id);
             if (it != buffers.end()) {
-                e.rpass.SetVertexBuffer(vb->slot, it->second.buffer, vb->offset, wgpu::kWholeSize);
+                e.set_vertex_buffer(vb->slot, it->second.buffer, vb->offset, wgpu::kWholeSize);
                 if (vb->slot < e.vbs.size()) e.vbs[vb->slot] = {it->second.buffer, vb->offset};
             }
         } else if (const auto* ib = std::get_if<SetIndexBufferCmd>(&cmd)) {
@@ -8744,7 +8965,7 @@ struct NativeExecutor::Impl {
             auto it = buffers.find(ib->id);
             if (it != buffers.end()) {
                 const wgpu::IndexFormat f = ib->format == 1 ? wgpu::IndexFormat::Uint32 : wgpu::IndexFormat::Uint16;
-                e.rpass.SetIndexBuffer(it->second.buffer, f, ib->offset, wgpu::kWholeSize);
+                e.set_index_buffer(it->second.buffer, f, ib->offset, wgpu::kWholeSize);
                 e.ib = it->second.buffer;
                 e.ib_format = f;
                 e.ib_offset = ib->offset;
@@ -8834,7 +9055,7 @@ struct NativeExecutor::Impl {
             }
             if (e.compute_valid) {
                 if (const wgpu::ComputePipeline* cp = resolve_budgeted(it->second)) {
-                    e.cpass.SetPipeline(*cp);
+                    e.set_compute_pipeline(*cp);
                     e.cur_cpipe = *cp;
                 } else {
                     e.compute_valid = false;
@@ -8901,7 +9122,7 @@ struct NativeExecutor::Impl {
             const std::array<float, 6> v{static_cast<float>(c.x), static_cast<float>(c.y), static_cast<float>(c.width),
                                          static_cast<float>(c.height), static_cast<float>(c.min_depth),
                                          static_cast<float>(c.max_depth)};
-            e.rpass.SetViewport(v[0], v[1], v[2], v[3], v[4], v[5]);
+            e.set_viewport(v[0], v[1], v[2], v[3], v[4], v[5]);
             e.viewport = v;
         } else if (const auto* sr = std::get_if<ScissorCmd>(&cmd)) {
             if (!e.rpass) return;
@@ -8910,16 +9131,16 @@ struct NativeExecutor::Impl {
             std::array<uint32_t, 4> r{static_cast<uint32_t>(c.x), static_cast<uint32_t>(c.y),
                                       static_cast<uint32_t>(c.width), static_cast<uint32_t>(c.height)};
             if (e.render_area) r = clamp_to_area(r, *e.render_area);
-            e.rpass.SetScissorRect(r[0], r[1], r[2], r[3]);
+            e.set_scissor_rect(r[0], r[1], r[2], r[3]);
             e.scissor = r;
         } else if (const auto* bc = std::get_if<BlendConstantCmd>(&cmd)) {
             if (!e.rpass) return;
             const wgpu::Color color{bc->r, bc->g, bc->b, bc->a};
-            e.rpass.SetBlendConstant(&color);
+            e.set_blend_constant(color);
             e.blend = color;
         } else if (const auto* st = std::get_if<StencilRefCmd>(&cmd)) {
             if (!e.rpass) return;
-            e.rpass.SetStencilReference(st->ref);
+            e.set_stencil_reference(st->ref);
             e.stencil_ref = st->ref;
         } else if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&cmd)) {
             if (bg->invalid) {  // Dawn rejected the group: never encoded (not even through the remap)
@@ -9569,7 +9790,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
 
     // SetBindGroup on the compute pass, remembering what the stream bound.
     void cset(Encoder& e, uint32_t g, const wgpu::BindGroup& bg, const uint32_t* offs, size_t n) {
-        e.cpass.SetBindGroup(g, bg, n, offs);
+        e.set_compute_bind_group(g, bg, n, offs);
         if (g < e.cbound.size()) {
             e.cbound[g].group = bg;
             e.cbound[g].offsets.assign(offs, offs + n);
@@ -9695,8 +9916,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             bd.entries = es.data();
             it = alias_kernel_groups.emplace(std::move(key), device.CreateBindGroup(&bd)).first;
         }
-        e.cpass.SetPipeline(pl);
-        e.cpass.SetBindGroup(0, it->second, 0, nullptr);
+        e.set_compute_pipeline(pl);
+        e.set_compute_bind_group(0, it->second, 0, nullptr);
         const uint64_t groups = (words + 63) / 64;
         const uint32_t gx = static_cast<uint32_t>(std::min<uint64_t>(groups, max_workgroups_per_dim));
         const uint32_t gy = static_cast<uint32_t>((groups + gx - 1) / gx);
@@ -9725,7 +9946,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         auto pit = compute_pipelines.find(*e.active_compute);
         if (pit == compute_pipelines.end()) return;
         if (const wgpu::ComputePipeline* cp = resolve_budgeted(pit->second)) {
-            e.cpass.SetPipeline(*cp);
+            e.set_compute_pipeline(*cp);
             e.cur_cpipe = *cp;
         }
     }
@@ -9736,7 +9957,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (e.active_compute && e.compute_valid) {
             auto pit = compute_pipelines.find(*e.active_compute);
             if (pit != compute_pipelines.end())
-                if (const wgpu::ComputePipeline* cp = resolve_budgeted(pit->second)) e.cpass.SetPipeline(*cp);
+                if (const wgpu::ComputePipeline* cp = resolve_budgeted(pit->second)) e.set_compute_pipeline(*cp);
         }
         for (uint32_t g = 0; g < e.cbound.size(); ++g) {
             const auto& sg = e.cbound[g];
@@ -9775,7 +9996,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                         if (sw.group == g) e.alias_swapped.emplace_back(g, sw.entry);
                 }
             }
-            e.cpass.SetBindGroup(g, use, offs.size(), offs.data());
+            e.set_compute_bind_group(g, use, offs.size(), offs.data());
         }
     }
 
@@ -9862,7 +10083,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         for (uint32_t g = 0; g < e.cbound.size(); ++g) {
             const uint8_t bit = static_cast<uint8_t>(1u << g);
             if ((e.alias_replaced & bit) && !(need & bit)) {
-                e.cpass.SetBindGroup(g, e.cbound[g].group, e.cbound[g].offsets.size(), e.cbound[g].offsets.data());
+                e.set_compute_bind_group(g, e.cbound[g].group, e.cbound[g].offsets.size(), e.cbound[g].offsets.data());
                 e.alias_replaced &= static_cast<uint8_t>(~bit);
             }
         }
@@ -10475,7 +10696,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             if (!(e.dirty_binds & bit) && !use_subst && !(e.subst_applied & bit)) continue;
             const wgpu::BindGroup& grp = use_subst ? subst[g] : e.want[g].group;
             const std::vector<uint32_t>& dyn = use_subst ? subst_dyn[g] : e.want[g].offsets;
-            if (render) e.rpass.SetBindGroup(g, grp, dyn.size(), dyn.data());
+            if (render) e.set_render_bind_group(g, grp, dyn.size(), dyn.data());
             else cset(e, g, grp, dyn.data(), dyn.size());
             if (use_subst) e.subst_applied |= bit;
             else e.subst_applied &= static_cast<uint8_t>(~bit);
@@ -11848,6 +12069,7 @@ std::string NativeExecutor::stats_json() const {
     num("dispatches", st.dispatches);
     num("dispatches_skipped", st.dispatches_skipped);
     num("dispatches_clamped", st.dispatches_clamped);
+    num("redundant_state_calls_skipped", st.redundant_state_calls_skipped);
     num("auto_layout_pipelines", st.auto_layout_pipelines);
     num("manifest_layouts_unavailable", st.manifest_layouts_unavailable);
     num("auto_layout_remap_pipelines", st.auto_layout_remap_pipelines);

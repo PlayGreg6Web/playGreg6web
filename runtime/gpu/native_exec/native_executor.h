@@ -335,6 +335,7 @@ struct ExecutorStats {
     uint64_t dispatches = 0;
     uint64_t dispatches_skipped = 0;   // zero-size or missing pipeline (_preparePassCommandsForFlush)
     uint64_t dispatches_clamped = 0;
+    uint64_t redundant_state_calls_skipped = 0;  // duplicate per-pass Dawn Set* calls elided (#2268)
     uint64_t auto_layout_pipelines = 0;  // layout 0 ("auto"): the worker's WGSL remap is not mirrored
     uint64_t manifest_layouts_unavailable = 0;
     // layout:'auto' bind group remap (the worker's _getOrCreateRemappedBindGroup).
