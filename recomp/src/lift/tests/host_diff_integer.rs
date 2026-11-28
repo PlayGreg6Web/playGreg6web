@@ -2345,3 +2345,202 @@ fn locked_instructions_match_the_host_cpu() {
     let ops = supported(test, ops);
     report(test, &differential("hostdiff_locked", &ops));
 }
+
+// ----- multi-part writes with aliased operands ----------------------------------------------------
+
+/// Instructions that write more than one register (or one register in more than one step)
+/// with a destination that is also a source, the count or the implicit accumulator: every input
+/// must be read before the first write (`xadd edx, edx`, `mul rdx`, `cmpxchg eax, edx`,
+/// `shld rcx, rdx, cl`, ...).
+fn partial_write_alias_ops(rng: &mut Lcg) -> Vec<Op> {
+    const ZF: usize = 3;
+    let mut ops = Vec::new();
+    let pair = |rng: &mut Lcg| reg_cases(rng, &[(AX, Src::Value), (DX, Src::Value)], 0, |_, _| {});
+    // xadd / xchg with both operands the same register (or the two bytes of one register).
+    for (name, code) in [
+        ("xadd dl,dl", asm(|a| a.xadd(dl, dl))),
+        ("xadd dx,dx", asm(|a| a.xadd(dx, dx))),
+        ("xadd edx,edx", asm(|a| a.xadd(edx, edx))),
+        ("xadd rdx,rdx", asm(|a| a.xadd(rdx, rdx))),
+        ("xadd dl,dh", asm(|a| a.xadd(dl, dh))),
+        ("xadd dh,dl", asm(|a| a.xadd(dh, dl))),
+        ("xchg dl,dh", asm(|a| a.xchg(dl, dh))),
+        ("xchg edx,edx", asm(|a| a.xchg(edx, edx))),
+        ("xchg r8d,r8d", asm(|a| a.xchg(r8d, r8d))),
+    ] {
+        let cases = reg_cases(rng, &[(DX, Src::Value), (X8, Src::Value)], 0, |_, _| {});
+        ops.push(op(name, code, None, cases, no_undef()));
+    }
+    // cmpxchg with the accumulator as destination and/or source.
+    for (name, code, bits) in [
+        ("cmpxchg al,ah", asm(|a| a.cmpxchg(al, ah)), 8u32),
+        ("cmpxchg ah,al", asm(|a| a.cmpxchg(ah, al)), 8),
+        ("cmpxchg al,al", asm(|a| a.cmpxchg(al, al)), 8),
+        ("cmpxchg ax,dx", asm(|a| a.cmpxchg(ax, dx)), 16),
+        ("cmpxchg dx,ax", asm(|a| a.cmpxchg(dx, ax)), 16),
+        ("cmpxchg eax,edx", asm(|a| a.cmpxchg(eax, edx)), 32),
+        ("cmpxchg edx,eax", asm(|a| a.cmpxchg(edx, eax)), 32),
+        ("cmpxchg eax,eax", asm(|a| a.cmpxchg(eax, eax)), 32),
+        ("cmpxchg rax,rdx", asm(|a| a.cmpxchg(rax, rdx)), 64),
+        ("cmpxchg rdx,rax", asm(|a| a.cmpxchg(rdx, rax)), 64),
+        ("cmpxchg rax,rax", asm(|a| a.cmpxchg(rax, rax)), 64),
+    ] {
+        let cases = reg_cases(rng, &[(DX, Src::Value)], 0, move |input, rng| {
+            let dest = input.regs[DX];
+            match_acc(input, rng, dest, bits);
+        });
+        ops.push(op(name, code, None, cases, no_undef()));
+    }
+    // One-operand multiply by the accumulator or the high-half register.
+    for (name, code) in [
+        ("mul al", asm(|a| a.mul(al))),
+        ("mul ah", asm(|a| a.mul(ah))),
+        ("imul ah", asm(|a| a.imul(ah))),
+        ("mul ax", asm(|a| a.mul(ax))),
+        ("imul dx", asm(|a| a.imul(dx))),
+        ("mul eax", asm(|a| a.mul(eax))),
+        ("mul edx", asm(|a| a.mul(edx))),
+        ("imul edx", asm(|a| a.imul(edx))),
+        ("mul rax", asm(|a| a.mul(rax))),
+        ("mul rdx", asm(|a| a.mul(rdx))),
+        ("imul rax", asm(|a| a.imul(rax))),
+        ("imul rdx", asm(|a| a.imul(rdx))),
+    ] {
+        ops.push(op(name, code, None, pair(rng), undef(&[AF, SF, PF, ZF])));
+    }
+    // Divide by the accumulator (inputs chosen so the quotient fits).
+    for (name, code, bits) in [
+        ("div al", asm(|a| a.div(al)), 8u32),
+        ("div ax", asm(|a| a.div(ax)), 16),
+        ("div eax", asm(|a| a.div(eax)), 32),
+        ("div rax", asm(|a| a.div(rax)), 64),
+    ] {
+        let cases = pair(rng)
+            .into_iter()
+            .map(|mut input| {
+                let m = if bits == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << bits) - 1
+                };
+                let d = (input.regs[AX] & m).max(1);
+                let hi = input.regs[DX] % d;
+                if bits == 8 {
+                    input.regs[AX] = (input.regs[AX] & !0xFFFF) | (hi << 8) | d;
+                } else {
+                    input.regs[AX] = (input.regs[AX] & !m) | d;
+                    input.regs[DX] = (input.regs[DX] & !m) | hi;
+                }
+                input
+            })
+            .collect();
+        ops.push(op(
+            name,
+            code,
+            None,
+            cases,
+            undef(&[CF, PF, AF, ZF, SF, OF]),
+        ));
+    }
+    for (name, code) in [
+        (
+            "cdq; idiv eax",
+            asm(|a| {
+                a.cdq()?;
+                a.idiv(eax)
+            }),
+        ),
+        (
+            "cqo; idiv rax",
+            asm(|a| {
+                a.cqo()?;
+                a.idiv(rax)
+            }),
+        ),
+    ] {
+        let cases = pair(rng)
+            .into_iter()
+            .map(|mut input| {
+                if input.regs[AX] as u32 == 0 {
+                    input.regs[AX] |= 5;
+                }
+                input
+            })
+            .collect();
+        ops.push(op(
+            name,
+            code,
+            None,
+            cases,
+            undef(&[CF, PF, AF, ZF, SF, OF]),
+        ));
+    }
+    // Double shifts with the destination as the source or as the count register.
+    for (name, code, bits, dst_is_count) in [
+        ("shld dx,dx,cl", asm(|a| a.shld(dx, dx, cl)), 16u32, false),
+        ("shrd edx,edx,cl", asm(|a| a.shrd(edx, edx, cl)), 32, false),
+        ("shld rdx,rdx,cl", asm(|a| a.shld(rdx, rdx, cl)), 64, false),
+        ("shrd rdx,rdx,cl", asm(|a| a.shrd(rdx, rdx, cl)), 64, false),
+        ("shld cx,dx,cl", asm(|a| a.shld(cx, dx, cl)), 16, true),
+        ("shrd cx,dx,cl", asm(|a| a.shrd(cx, dx, cl)), 16, true),
+        ("shld ecx,edx,cl", asm(|a| a.shld(ecx, edx, cl)), 32, true),
+        ("shrd ecx,edx,cl", asm(|a| a.shrd(ecx, edx, cl)), 32, true),
+        ("shld rcx,rdx,cl", asm(|a| a.shld(rcx, rdx, cl)), 64, true),
+        ("shrd rcx,rdx,cl", asm(|a| a.shrd(rcx, rdx, cl)), 64, true),
+    ] {
+        let cases = reg_cases(rng, &[(DX, Src::Value), (CX, Src::Count)], 0, |_, _| {});
+        ops.push(op(
+            name,
+            code,
+            None,
+            cases,
+            Box::new(move |input: &Input| {
+                let mut u = shift_double_undef(masked(input.regs[CX], bits), bits);
+                if dst_is_count && u.regs != 0 {
+                    u.regs = 1 << CX;
+                }
+                u
+            }),
+        ));
+    }
+    // Shifts and rotates of the count register itself.
+    for (name, code, bits) in [
+        ("rcl cl,cl", asm(|a| a.rcl(cl, cl)), 8u32),
+        ("rcr cx,cl", asm(|a| a.rcr(cx, cl)), 16),
+        ("rcl ecx,cl", asm(|a| a.rcl(ecx, cl)), 32),
+        ("rcr rcx,cl", asm(|a| a.rcr(rcx, cl)), 64),
+        ("shl cl,cl", asm(|a| a.shl(cl, cl)), 8),
+        ("sar cx,cl", asm(|a| a.sar(cx, cl)), 16),
+        ("shr ecx,cl", asm(|a| a.shr(ecx, cl)), 32),
+        ("rol rcx,cl", asm(|a| a.rol(rcx, cl)), 64),
+        ("ror ecx,cl", asm(|a| a.ror(ecx, cl)), 32),
+    ] {
+        let cases = reg_cases(rng, &[(CX, Src::Count)], 0, |_, _| {});
+        ops.push(op(
+            name,
+            code,
+            None,
+            cases,
+            Box::new(move |input: &Input| {
+                let mut u = Undef::default();
+                if masked(input.regs[CX], bits) != 0 {
+                    u.flags[AF] = true;
+                    u.flags[OF] = true;
+                }
+                u
+            }),
+        ));
+    }
+    ops
+}
+
+#[test]
+fn multi_part_writes_with_aliased_operands_match_the_host_cpu() {
+    let test = "multi_part_writes_with_aliased_operands_match_the_host_cpu";
+    if !exec_or_skip(test) {
+        return;
+    }
+    let mut rng = Lcg(0xA1_1A5E);
+    let ops = supported(test, partial_write_alias_ops(&mut rng));
+    report(test, &differential("hostdiff_partial_alias", &ops));
+}

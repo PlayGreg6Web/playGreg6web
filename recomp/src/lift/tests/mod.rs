@@ -16,6 +16,8 @@ mod state_boundary;
 #[cfg(target_arch = "x86_64")]
 mod host_diff;
 #[cfg(target_arch = "x86_64")]
+mod host_diff_alias;
+#[cfg(target_arch = "x86_64")]
 mod host_diff_avx;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_crypto;
