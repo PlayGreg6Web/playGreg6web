@@ -461,7 +461,7 @@ class SetBindGroup2Command {
     this._wgpuMeta = this;
   }
   run(ctl) {
-    if (!ctl.pass) return;
+    if (!ctl.pass || !this.bindGroup) return;
     const h = this._handler;
     let effectiveOffsets = this.offsets;
     // #1941 ExecuteIndirect parity: validate dynamic offset alignment, buffer bounds, and dummy
@@ -507,7 +507,7 @@ class RemappedSetBindGroupCommand {
     this._wgpuMeta = this;
   }
   run(ctl) {
-    if (!ctl.pass) return;
+    if (!ctl.pass || !this.bindGroup) return;
     const h = this._handler;
     if (
       h &&
@@ -848,6 +848,12 @@ class RenderStatePackets {
       rtArenaGroup3Binds: 0,
       missingResourceFallbacks: 0,
       bindGroupValidationFallbacks: 0,
+      viewDimDummySubstitutions: 0,
+      viewDimCoercions: 0,
+      viewDimUnfixableKinds: new Map(),
+      stageLimitLayoutSkips: 0,
+      remapLayoutsOverLimits: 0,
+      remapOverLimitSkips: 0,
       unknownBindGroupErrors: 0,
       skippedUnboundPassOps: 0,
       skippedInvalidIndirectOps: 0,
@@ -1057,6 +1063,12 @@ class RenderStatePackets {
       rtArenaGroup3Binds: this.telemetry.rtArenaGroup3Binds,
       missingResourceFallbacks: this.telemetry.missingResourceFallbacks,
       bindGroupValidationFallbacks: this.telemetry.bindGroupValidationFallbacks,
+      viewDimDummySubstitutions: this.telemetry.viewDimDummySubstitutions,
+      viewDimCoercions: this.telemetry.viewDimCoercions,
+      viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
+      stageLimitLayoutSkips: this.telemetry.stageLimitLayoutSkips,
+      remapLayoutsOverLimits: this.telemetry.remapLayoutsOverLimits,
+      remapOverLimitSkips: this.telemetry.remapOverLimitSkips,
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
       skippedUnboundPassOps: this.telemetry.skippedUnboundPassOps,
       skippedInvalidIndirectOps: this.telemetry.skippedInvalidIndirectOps,
@@ -1104,11 +1116,34 @@ class RenderStatePackets {
       rtArenaGroup3Binds: this.telemetry.rtArenaGroup3Binds,
       missingResourceFallbacks: this.telemetry.missingResourceFallbacks,
       bindGroupValidationFallbacks: this.telemetry.bindGroupValidationFallbacks,
+      viewDimDummySubstitutions: this.telemetry.viewDimDummySubstitutions,
+      viewDimCoercions: this.telemetry.viewDimCoercions,
+      viewDimUnfixableKinds: this._snapshotViewDimUnfixableKinds(),
+      stageLimitLayoutSkips: this.telemetry.stageLimitLayoutSkips,
+      remapLayoutsOverLimits: this.telemetry.remapLayoutsOverLimits,
+      remapOverLimitSkips: this.telemetry.remapOverLimitSkips,
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
       skippedUnboundPassOps: this.telemetry.skippedUnboundPassOps,
       skippedInvalidIndirectOps: this.telemetry.skippedInvalidIndirectOps,
       warnings: this._snapshotWarnings(),
     };
+  }
+
+  _snapshotViewDimUnfixableKinds() {
+    const out = {};
+    const kinds = this.telemetry && this.telemetry.viewDimUnfixableKinds;
+    if (kinds instanceof Map) {
+      kinds.forEach((v, k) => {
+        out[k] = v;
+      });
+    } else if (kinds && typeof kinds === 'object') {
+      for (const k in kinds) {
+        if (Object.prototype.hasOwnProperty.call(kinds, k)) {
+          out[k] = kinds[k];
+        }
+      }
+    }
+    return out;
   }
 
   _snapshotWarnings() {
@@ -1815,6 +1850,8 @@ class RenderStatePackets {
     // W103: the bound pipeline is still compiling asynchronously; skip its draws/dispatches.
     let activeRenderPending = false;
     let activeComputePending = false;
+    let overLimitRenderGroup0 = false;
+    let overLimitComputeGroup0 = false;
 
     // Zero-alloc pass-command filtering:
     // - Clean frames: writeIdx === i, zero writes, zero allocations.
@@ -1891,6 +1928,8 @@ class RenderStatePackets {
         hasLastRenderGroup0 = false;
         activeRenderPending = false;
         activeComputePending = false;
+        overLimitRenderGroup0 = false;
+        overLimitComputeGroup0 = false;
         if (scratchOut !== null) scratchOut.push(cmd);
         else {
           if (writeIdx !== i) cmds[writeIdx] = cmd;
@@ -1942,6 +1981,8 @@ class RenderStatePackets {
         group0BoundForCompute = false;
         hasLastComputeGroup0 = false;
         activeComputePending = false;
+        overLimitComputeGroup0 = false;
+        overLimitRenderGroup0 = false;
         activeRenderPipelineId = cmd.pipelineId;
         activeRenderPending = this.isAsyncPipelinePending(cmd.pipelineId, false);
         if (activeRenderPending) {
@@ -1990,6 +2031,8 @@ class RenderStatePackets {
         group0BoundForRender = false;
         hasLastRenderGroup0 = false;
         activeRenderPending = false;
+        overLimitRenderGroup0 = false;
+        overLimitComputeGroup0 = false;
         hadExplicitSetComputePipeline = true;
         activeComputePipelineId = cmd.pipelineId;
         activeComputePending = this.isAsyncPipelinePending(cmd.pipelineId, true);
@@ -2153,6 +2196,7 @@ class RenderStatePackets {
               );
               group0BoundForCompute = true;
               if (res.status === 'ok') {
+                overLimitComputeGroup0 = false;
                 const repl = this._acquireRemappedSetBindGroupCommand(res.bindGroup, bindGroupId);
                 if (scratchOut !== null) scratchOut.push(repl);
                 else {
@@ -2161,7 +2205,14 @@ class RenderStatePackets {
                 }
                 continue;
               }
+              if (res.status === 'over_limit') {
+                overLimitComputeGroup0 = true;
+                boundComputeGroupsMask &= ~1;
+                invalidComputeGroupsMask |= 1;
+                continue;
+              }
               if (res.status === 'empty') {
+                overLimitComputeGroup0 = false;
                 continue;
               }
             }
@@ -2184,6 +2235,7 @@ class RenderStatePackets {
               );
               group0BoundForRender = true;
               if (res.status === 'ok') {
+                overLimitRenderGroup0 = false;
                 const repl = this._acquireRemappedSetBindGroupCommand(res.bindGroup, bindGroupId);
                 if (scratchOut !== null) scratchOut.push(repl);
                 else {
@@ -2192,7 +2244,14 @@ class RenderStatePackets {
                 }
                 continue;
               }
+              if (res.status === 'over_limit') {
+                overLimitRenderGroup0 = true;
+                boundRenderGroupsMask &= ~1;
+                invalidRenderGroupsMask |= 1;
+                continue;
+              }
               if (res.status === 'empty') {
+                overLimitRenderGroup0 = false;
                 const noop = this._acquireNoopRenderGroup0Command(bindGroupId);
                 if (scratchOut !== null) scratchOut.push(noop);
                 else {
@@ -2212,6 +2271,20 @@ class RenderStatePackets {
             lastComputeGroup0.dynamicOffsets = dynamicOffsets;
             hasLastComputeGroup0 = true;
           }
+        }
+        // #2331 parity: an over-limit explicit bind group (cmd.bindGroup === null) only serves
+        // auto-layout remapping above; never emit a null setBindGroup to an explicit pipeline.
+        if (cmd instanceof SetBindGroup2Command && !cmd.bindGroup) {
+          if (bgBit !== 0) {
+            if (activePassMode === 'compute') {
+              boundComputeGroupsMask &= ~bgBit;
+              invalidComputeGroupsMask |= bgBit;
+            } else if (activePassMode === 'render') {
+              boundRenderGroupsMask &= ~bgBit;
+              invalidRenderGroupsMask |= bgBit;
+            }
+          }
+          continue;
         }
         if (scratchOut !== null) scratchOut.push(cmd);
         else {
@@ -2275,6 +2348,10 @@ class RenderStatePackets {
           }
         }
         let injectedRenderCmd = null;
+        if (activeRenderAutoLayout && overLimitRenderGroup0) {
+          this.telemetry.skippedUnboundPassOps += 1;
+          continue;
+        }
         if (activeRenderAutoLayout && !group0BoundForRender) {
           const pipeline = this.processor.pipelines.get(activeRenderPipelineId);
           const srcBgId = hasLastRenderGroup0 ? lastRenderGroup0.bindGroupId : 0;
@@ -2292,8 +2369,14 @@ class RenderStatePackets {
           );
           group0BoundForRender = true;
           if (res.status === 'ok') {
+            overLimitRenderGroup0 = false;
             injectedRenderCmd = this._acquireRemappedSetBindGroupCommand(res.bindGroup, srcBgId);
+          } else if (res.status === 'over_limit') {
+            overLimitRenderGroup0 = true;
+            this.telemetry.skippedUnboundPassOps += 1;
+            continue;
           } else if (res.status === 'empty') {
+            overLimitRenderGroup0 = false;
             injectedRenderCmd = this._acquireNoopRenderGroup0Command(srcBgId);
           }
         } else if (
@@ -2395,6 +2478,11 @@ class RenderStatePackets {
           }
         }
         let injectedComputeCmd = null;
+        if (activeComputeAutoLayout && overLimitComputeGroup0) {
+          this.telemetry.skippedUnboundPassOps += 1;
+          this.telemetry.skippedComputeDispatchCount += 1;
+          continue;
+        }
         if (activeComputeAutoLayout && !group0BoundForCompute) {
           const pipeline = this.processor.computePipelines.get(activeComputePipelineId);
           const srcBgId = hasLastComputeGroup0 ? lastComputeGroup0.bindGroupId : 0;
@@ -2412,7 +2500,13 @@ class RenderStatePackets {
           );
           group0BoundForCompute = true;
           if (res.status === 'ok') {
+            overLimitComputeGroup0 = false;
             injectedComputeCmd = this._acquireRemappedSetBindGroupCommand(res.bindGroup, srcBgId);
+          } else if (res.status === 'over_limit') {
+            overLimitComputeGroup0 = true;
+            this.telemetry.skippedUnboundPassOps += 1;
+            this.telemetry.skippedComputeDispatchCount += 1;
+            continue;
           }
         } else if (
           !activeComputeAutoLayout &&
