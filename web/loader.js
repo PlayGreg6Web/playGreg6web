@@ -189,9 +189,6 @@ function guestRelaunchPayload(status) {
   return { type: GUEST_RELAUNCH_MESSAGE_TYPE, exitCode: RELAUNCH_SELF_EXIT_CODE };
 }
 
-let cachedProgressBroadcastChannel = null;
-let cachedProgressBroadcastCtor = null;
-
 function postProgress(payload) {
   if (typeof self === 'undefined') {
     return false;
@@ -202,34 +199,7 @@ function postProgress(payload) {
       : typeof BroadcastChannel === 'function'
         ? BroadcastChannel
         : null;
-  if (typeof BroadcastChannelCtor !== 'function') {
-    return false;
-  }
-  if (cachedProgressBroadcastChannel && cachedProgressBroadcastCtor === BroadcastChannelCtor) {
-    try {
-      cachedProgressBroadcastChannel.postMessage(payload);
-      return true;
-    } catch {
-      try {
-        cachedProgressBroadcastChannel.close();
-      } catch {
-        // Ignore close error on stale channel.
-      }
-      cachedProgressBroadcastChannel = null;
-      cachedProgressBroadcastCtor = null;
-    }
-  }
-  try {
-    const ch = new BroadcastChannelCtor(PROGRESS_CHANNEL_NAME);
-    cachedProgressBroadcastChannel = ch;
-    cachedProgressBroadcastCtor = BroadcastChannelCtor;
-    ch.postMessage(payload);
-    return true;
-  } catch {
-    cachedProgressBroadcastChannel = null;
-    cachedProgressBroadcastCtor = null;
-    return postBroadcastOnce(BroadcastChannelCtor, PROGRESS_CHANNEL_NAME, payload);
-  }
+  return postBroadcastOnce(BroadcastChannelCtor, PROGRESS_CHANNEL_NAME, payload);
 }
 
 const userdataApi =
@@ -5805,7 +5775,15 @@ if (typeof self !== 'undefined') {
             // Non-fatal audio ring milestone retry failure.
           }
         }
-        report(`WebGPU frame #${data.frame} presented`);
+        const presentedFrameNum = Number(data.frame);
+        if (
+          presentedFrameNum === 1 ||
+          presentedFrameNum === 10 ||
+          presentedFrameNum === 60 ||
+          (presentedFrameNum > 60 && (presentedFrameNum - 60) % 300 === 0)
+        ) {
+          report(`WebGPU frame #${data.frame} presented`);
+        }
         const nowPollMs = Date.now();
         if (
           ioWorker &&
