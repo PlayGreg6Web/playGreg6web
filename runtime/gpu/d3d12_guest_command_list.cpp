@@ -50,6 +50,7 @@ const char* work_name(Work w) {
     case Work::IndirectMeshSkipped: return "indirect_mesh_skipped";
     case Work::IndirectType105Skipped: return "indirect_type105_skipped";
     case Work::IndirectOtherSkipped: return "indirect_other_skipped";
+    case Work::MeshCommandsFolded: return "mesh_commands_folded";
     case Work::TextureUploads: return "texture_uploads";
     case Work::TextureSyncViewSkips: return "texture_sync_view_skips";
     case Work::TextureSyncViewTracked: return "texture_sync_view_tracked";

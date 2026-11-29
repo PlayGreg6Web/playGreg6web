@@ -1909,11 +1909,17 @@ uint32_t StateBridgeDevice::allocate_root_constants(uint32_t bytes, bool* wrappe
     *wrapped = false;
     if (ring_cursor_ + size > options_.root_constant_ring_bytes) {
         ring_cursor_ = 0;
+        ++ring_wraps_;
         *wrapped = true;
     }
     const uint32_t offset = ring_cursor_;
     ring_cursor_ += size;
     return offset;
+}
+
+uint64_t StateBridgeDevice::root_constant_ring_wraps() {
+    std::lock_guard lock(objects_mutex_);
+    return ring_wraps_;
 }
 
 bool StateBridgeDevice::claim_compute_creation(uint32_t pipeline_id) {
@@ -3097,21 +3103,24 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     return found;
 }
 
-uint32_t StateBridgeDevice::mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder) {
+uint32_t StateBridgeDevice::mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder,
+                                              uint32_t slot) {
     std::lock_guard lock(objects_mutex_);
-    if (mesh_output_buffer_ == 0) {
-        mesh_output_buffer_ = allocate_id();
-        emit_device_object(mesh_output_buffer_, encoder, [&](CommandEncoder& dst) {
-            dst.create_buffer(mesh_output_buffer_, GpuBufferUsage::Storage, kMeshOutputBytes);
+    slot = std::min(slot, kMeshBatchSlots - 1u);
+    uint32_t& buffer = mesh_output_buffers_[slot];
+    if (buffer == 0) {
+        buffer = allocate_id();
+        emit_device_object(buffer, encoder, [&](CommandEncoder& dst) {
+            dst.create_buffer(buffer, GpuBufferUsage::Storage, kMeshOutputBytes);
         });
     }
-    uint32_t& id = mesh_output_groups_[group.id];
+    uint32_t& id = mesh_output_groups_[uint64_t{group.id} << 8 | slot];
     if (id == 0) {
         id = allocate_id();
         GpuBindGroupEntry2 e{};
         e.binding = 0;
         e.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
-        e.resource_id = mesh_output_buffer_;
+        e.resource_id = buffer;
         GpuCreateBindGroup2Payload g{};
         g.id = id;
         g.layout_id = group.id;
@@ -4023,6 +4032,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     dispatch_written_.clear();
     rt_ranges_.clear();
     clamp_batch_.close();
+    mesh_run_ = {};
     // O36: bound the per-list bind group cache. Its keys change per draw (ring-allocated root CBVs,
     // descriptor table bases), so it grew for the whole run, each entry a live WebGPU bind group,
     // until the browser renderer process ran out of memory (~215 s, #726). The previous recording
@@ -4059,6 +4069,7 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         scoped_bind_groups_.clear();
         memory_groups_.clear();
         memory_group_index_.clear();
+        mesh_offset_refs_.clear();
         memory_filter_.clear();
         if (device_.is_device_shared_mode()) {
             for (const uint32_t id : refresh_owned_ids_) {
@@ -4114,6 +4125,7 @@ bool CommandListBridge::writable() noexcept {
 
 void CommandListBridge::Close() {
     clamp_batch_.close();
+    mesh_run_.open = false;
     if (!writable()) {
         return;
     }
@@ -4892,6 +4904,7 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
         MemoryBindGroup& m = memory_groups_[it->second];
         if (entries_offset != kNoPacket) {
             m.entries_offset = entries_offset;
+            mesh_offset_refs_.emplace_back(it->second, kMeshEntriesRef);
             m.built = cached;
             note_memory_group_ids(m.built);
             // Keep the home list in step with the entries (binds_home stays as it was).
@@ -4908,6 +4921,9 @@ size_t CommandListBridge::note_memory_group(const StateBridgeDevice::GroupLayout
     m.key_hash = cached.key_hash;
     memory_groups_.push_back(std::move(m));
     memory_group_index_.emplace(ident, memory_groups_.size() - 1);
+    if (entries_offset != kNoPacket) {
+        mesh_offset_refs_.emplace_back(memory_groups_.size() - 1, kMeshEntriesRef);
+    }
     ++stats_.memory_bind_groups;
     return last_memory_group_ = memory_groups_.size() - 1;
 }
@@ -6088,6 +6104,8 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             if (memory_index < memory_groups_.size()) {
                 memory_groups_[memory_index].set_offsets.push_back(
                     at + sizeof(GpuPacketHeader) + offsetof(GpuSetBindGroup2Payload, bind_group_id));
+                mesh_offset_refs_.emplace_back(
+                    memory_index, static_cast<uint32_t>(memory_groups_[memory_index].set_offsets.size() - 1));
             }
         }
         if (track_usage && cached != nullptr && scoped_bind_groups_.insert(bind_group_id).second) {
@@ -6402,7 +6420,7 @@ bool CommandListBridge::prepare_mesh_stage() {
         prepare_compute_dispatch(stage, d3d::BindPoint::Graphics) == nullptr) {
         return false;
     }
-    const uint32_t group = device_.mesh_output_group(*stage->layout_->groups[kMeshOutputGroup], encoder_);
+    const uint32_t group = device_.mesh_output_group(*stage->layout_->groups[kMeshOutputGroup], encoder_, mesh_slot_);
     const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
     encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
     compute_groups_[kMeshOutputGroup].bind_group_id = group;
@@ -6422,7 +6440,7 @@ bool CommandListBridge::prepare_mesh_draw() {
     if (!ok) {
         return false;
     }
-    const uint32_t group = device_.mesh_output_group(*draw->layout_->groups[kMeshOutputGroup], encoder_);
+    const uint32_t group = device_.mesh_output_group(*draw->layout_->groups[kMeshOutputGroup], encoder_, mesh_slot_);
     const GpuSetBindGroup2Payload set{kMeshOutputGroup, group, 0u, 0u};
     encoder_.emit_packet(GpuOpcode::SetBindGroup2, &set, sizeof(set));
     if (render_groups_.size() > kMeshOutputGroup) {
@@ -6663,6 +6681,257 @@ bool CommandListBridge::emit_indirect_clamp(const IndirectExecution& e, uint32_t
     return true;
 }
 
+namespace {
+// Render pass `next` continues pass `first` (fold_mesh_execution): the same attachments and views,
+// every aspect stored, and nothing cleared by `next` (a clear between would need its own pass).
+bool mesh_pass_continues(const GpuBeginRenderPassPayload& first, const GpuBeginRenderPassPayload& next) {
+    if (first.color_count != next.color_count || first.color_count > kGpuMaxColorAttachments) {
+        return false;
+    }
+    for (uint32_t i = 0; i < first.color_count; ++i) {
+        const GpuRenderPassColorAttachment& a = first.color[i];
+        const GpuRenderPassColorAttachment& b = next.color[i];
+        if (a.texture_id != b.texture_id || std::memcmp(&a.view, &b.view, sizeof(a.view)) != 0) {
+            return false;
+        }
+        if (b.texture_id != 0 && (b.load_op != static_cast<uint8_t>(GpuLoadOp::Load) ||
+                                  a.store_op != static_cast<uint8_t>(GpuStoreOp::Store) ||
+                                  b.store_op != static_cast<uint8_t>(GpuStoreOp::Store))) {
+            return false;
+        }
+    }
+    const GpuRenderPassDepthStencilAttachment& a = first.depth_stencil;
+    const GpuRenderPassDepthStencilAttachment& b = next.depth_stencil;
+    if (a.texture_id != b.texture_id) {
+        return false;
+    }
+    if (b.texture_id == 0) {
+        return true;
+    }
+    const auto loads = [](uint8_t op) { return op != static_cast<uint8_t>(GpuLoadOp::Clear); };
+    const auto keeps = [](uint8_t op) { return op != static_cast<uint8_t>(GpuStoreOp::Discard); };
+    return std::memcmp(&a.view, &b.view, sizeof(a.view)) == 0 && a.depth_read_only == b.depth_read_only &&
+           a.stencil_read_only == b.stencil_read_only && a.depth_store_op == b.depth_store_op &&
+           a.stencil_store_op == b.stencil_store_op && loads(b.depth_load_op) && loads(b.stencil_load_op) &&
+           keeps(a.depth_store_op) && keeps(a.stencil_store_op);
+}
+
+// The pass-level dynamic state packets (WebGPU resets them at every pass begin).
+int mesh_dynamic_state_index(GpuOpcode op) {
+    switch (op) {
+        case GpuOpcode::SetViewport: return 0;
+        case GpuOpcode::SetScissorRect: return 1;
+        case GpuOpcode::SetBlendConstant: return 2;
+        case GpuOpcode::SetStencilReference: return 3;
+        default: return -1;
+    }
+}
+
+// Object creation, which may sit anywhere in the stream ahead of the object's first use.
+bool mesh_creation_packet(GpuOpcode op) {
+    using O = GpuOpcode;
+    return op == O::Nop || op == O::CreateShaderModule || op == O::CreateBindGroupLayout ||
+           op == O::CreatePipelineLayout || op == O::CreateRenderPipeline2 || op == O::CreateComputePipeline2 ||
+           op == O::CreateBindGroup2 || op == O::CreateSampler2 || op == O::CreateBuffer;
+}
+
+// Packets a folded command's draw may contain inside the run's pass: state, object creation, root
+// constant uploads into the ring and the draw itself.
+bool mesh_render_packet(GpuOpcode op) {
+    using O = GpuOpcode;
+    return mesh_creation_packet(op) || mesh_dynamic_state_index(op) >= 0 || op == O::SetPipeline ||
+           op == O::SetBindGroup || op == O::SetBindGroup2 || op == O::SetVertexBuffer || op == O::SetIndexBuffer ||
+           op == O::WriteBuffer || op == O::DrawIndirect;
+}
+}  // namespace
+
+void CommandListBridge::fold_mesh_execution(size_t before, uint32_t window, bool join) {
+    using O = GpuOpcode;
+    MeshRun& run = mesh_run_;
+    const size_t end = encoder_.size();
+    // Both exist by now (the command's clamp created them): nothing is emitted here.
+    const StateBridgeDevice::IndirectClamp clamp = device_.indirect_clamp(encoder_);
+    const uint32_t constants_ring = device_.ensure_root_constant_ring(encoder_);
+    const uint8_t* data = encoder_.data();
+    const auto finish = [&](bool open) {
+        run.open = open;
+        if (!open) {
+            mesh_offset_refs_.clear();
+            return;
+        }
+        // Offsets before the run's render section never move again.
+        std::erase_if(mesh_offset_refs_, [&](const std::pair<size_t, uint32_t>& r) {
+            const MemoryBindGroup& m = memory_groups_[r.first];
+            const size_t at = r.second == kMeshEntriesRef ? m.entries_offset : m.set_offsets[r.second];
+            return at == kNoPacket || at < run.compute_end;
+        });
+    };
+    if (encoder_.size() != end || before > end) {
+        finish(false);
+        return;
+    }
+    const auto header = [&](size_t at) {
+        GpuPacketHeader h{};
+        std::memcpy(&h, data + at, sizeof(h));
+        return h;
+    };
+    const auto first_word = [&](size_t at, const GpuPacketHeader& h) {
+        uint32_t id = 0;
+        if (h.payload_bytes >= sizeof(id)) {
+            std::memcpy(&id, data + at + sizeof(h), sizeof(id));
+        }
+        return id;
+    };
+    // This command's pass: its (last) BeginRenderPass, then only draw-side packets and its one draw.
+    size_t pass_at = kNoPacket;
+    for (size_t at = before; at + sizeof(GpuPacketHeader) <= end;) {
+        const GpuPacketHeader h = header(at);
+        if (static_cast<O>(h.opcode) == O::BeginRenderPass) {
+            pass_at = at;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    if (pass_at == kNoPacket || header(pass_at).payload_bytes != sizeof(GpuBeginRenderPassPayload)) {
+        finish(false);
+        return;
+    }
+    const size_t draw_at = pass_at + sizeof(GpuPacketHeader) + sizeof(GpuBeginRenderPassPayload);
+    std::array<bool, 4> draw_sets{};
+    uint32_t draws = 0;
+    for (size_t at = draw_at; at < end;) {
+        const GpuPacketHeader h = header(at);
+        const O op = static_cast<O>(h.opcode);
+        if (at + sizeof(h) + h.payload_bytes > end || !mesh_render_packet(op)) {
+            finish(false);
+            return;
+        }
+        if (op == O::WriteBuffer || op == O::DrawIndirect) {
+            if (first_word(at, h) != (op == O::WriteBuffer ? constants_ring : clamp.ring)) {
+                finish(false);
+                return;
+            }
+            draws += op == O::DrawIndirect ? 1u : 0u;
+        }
+        if (const int k = mesh_dynamic_state_index(op); k >= 0) {
+            draw_sets[static_cast<size_t>(k)] = true;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    GpuBeginRenderPassPayload pass{};
+    std::memcpy(&pass, data + pass_at + sizeof(GpuPacketHeader), sizeof(pass));
+    const auto start_run = [&] {
+        run.compute_end = pass_at;
+        run.end = end;
+        run.next_slot = mesh_slot_ + 1u;
+        run.window_count = 1;
+        run.windows[0] = window;
+        run.ring_wraps = device_.root_constant_ring_wraps();
+        finish(draws == 1);
+    };
+    if (!join || !run.open || run.compute_end >= before || draws != 1) {
+        start_run();
+        return;
+    }
+    // What lies between the run's last draw and this pass: the end of the run's pass, then this
+    // command's clamp and mesh stage only (no other work may move ahead of the run's draws).
+    if (header(before).opcode != static_cast<uint16_t>(O::EndRenderPass) || header(before).payload_bytes != 0) {
+        start_run();
+        return;
+    }
+    const size_t compute_at = before + sizeof(GpuPacketHeader);
+    uint32_t pipeline = 0;
+    uint32_t stages = 0;
+    for (size_t at = compute_at; at < pass_at;) {
+        const GpuPacketHeader h = header(at);
+        const O op = static_cast<O>(h.opcode);
+        const uint32_t id = first_word(at, h);
+        bool ok = mesh_creation_packet(op) || op == O::SetBindGroup2;
+        if (op == O::SetComputePipeline) {
+            pipeline = id;
+            ok = true;
+        } else if (op == O::WriteBuffer) {  // clamp parameters / root constants: fresh ring ranges
+            ok = id == constants_ring;
+        } else if (op == O::DispatchCompute) {  // the clamp
+            ok = pipeline == clamp.pipeline;
+        } else if (op == O::DispatchIndirect) {  // the mesh stage, over this command's clamp window
+            GpuIndirectPayload ind{};
+            ok = h.payload_bytes >= sizeof(ind);
+            if (ok) {
+                std::memcpy(&ind, data + at + sizeof(h), sizeof(ind));
+                ok = ind.buffer_id == clamp.ring && ind.offset == window;
+                ++stages;
+            }
+        }
+        if (!ok) {
+            start_run();
+            return;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    // The run's pass, and the dynamic state its draws left set: what this command's draw does not
+    // set itself it expects at the WebGPU defaults of a fresh pass.
+    GpuBeginRenderPassPayload run_pass{};
+    std::memcpy(&run_pass, data + run.compute_end + sizeof(GpuPacketHeader), sizeof(run_pass));
+    bool state_ok = header(run.compute_end).opcode == static_cast<uint16_t>(O::BeginRenderPass) &&
+                    header(run.compute_end).payload_bytes == sizeof(run_pass) &&
+                    mesh_pass_continues(run_pass, pass);
+    for (size_t at = run.compute_end + sizeof(GpuPacketHeader) + sizeof(run_pass); state_ok && at < before;) {
+        const GpuPacketHeader h = header(at);
+        if (const int k = mesh_dynamic_state_index(static_cast<O>(h.opcode));
+            k >= 0 && !draw_sets[static_cast<size_t>(k)]) {
+            state_ok = false;
+        }
+        at += sizeof(h) + h.payload_bytes;
+    }
+    // Ring ranges written ahead of the run's draws must not be ones they read: no root-constant
+    // wrap since the run's start, and a clamp window none of its draws uses.
+    for (uint32_t i = 0; state_ok && i < run.window_count; ++i) {
+        state_ok = run.windows[i] != window;
+    }
+    if (!state_ok || stages != 1 || run.window_count >= kMeshBatchSlots ||
+        device_.root_constant_ring_wraps() != run.ring_wraps) {
+        start_run();
+        return;
+    }
+    // [run pass + draws][EndRenderPass][compute][BeginRenderPass][draw]
+    //   -> [compute][run pass + draws][draw]
+    const size_t a_at = run.compute_end;
+    const size_t a_len = before - a_at;
+    const size_t c_len = pass_at - compute_at;
+    const size_t r_len = end - draw_at;
+    mesh_tail_.resize(c_len + a_len + r_len);
+    std::memcpy(mesh_tail_.data(), data + compute_at, c_len);
+    std::memcpy(mesh_tail_.data() + c_len, data + a_at, a_len);
+    std::memcpy(mesh_tail_.data() + c_len + a_len, data + draw_at, r_len);
+    const auto moved = [&](size_t at) {
+        if (at == kNoPacket || at < a_at) {
+            return at;
+        }
+        if (at < before) {
+            return at + c_len;
+        }
+        if (at >= compute_at && at < pass_at) {
+            return a_at + (at - compute_at);
+        }
+        return a_at + c_len + a_len + (at - draw_at);
+    };
+    std::sort(mesh_offset_refs_.begin(), mesh_offset_refs_.end());
+    mesh_offset_refs_.erase(std::unique(mesh_offset_refs_.begin(), mesh_offset_refs_.end()), mesh_offset_refs_.end());
+    for (const auto& [index, set] : mesh_offset_refs_) {
+        MemoryBindGroup& m = memory_groups_[index];
+        size_t& at = set == kMeshEntriesRef ? m.entries_offset : m.set_offsets[set];
+        at = moved(at);
+    }
+    encoder_.patch(a_at, mesh_tail_.data(), mesh_tail_.size());
+    encoder_.truncate(a_at + mesh_tail_.size());
+    run.compute_end += c_len;
+    run.end = encoder_.size();
+    run.next_slot = mesh_slot_ + 1u;
+    run.windows[run.window_count++] = window;
+    ++stats_.mesh_commands_folded;
+    finish(true);
+}
+
 bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (!writable()) {
         return false;
@@ -6723,23 +6992,41 @@ bool CommandListBridge::ExecuteIndirect(const IndirectExecution& e) {
     if (constants && !emit_indirect_constants(e, count, &constants_chunk, &constants_window)) {
         return skip();
     }
+    // G66 mesh batching: a one-command execution right behind the open run's last draw writes the
+    // run's next output slot so its stage may run ahead of the run's draws (fold_mesh_execution).
+    const bool mesh_fold =
+        e.kind == IndirectKind::DispatchMesh && count == 1 && device_.options().batch_mesh_executions;
+    const bool mesh_join = mesh_fold && mesh_run_.open && encoder_.size() == mesh_run_.end &&
+                           tracker_.in_render_pass() && mesh_run_.next_slot < kMeshBatchSlots;
+    const size_t mesh_before = encoder_.size();
     emit_indirect_clamp(e, count, &ring, &base);
     if (e.kind == IndirectKind::DispatchMesh) {
+        mesh_slot_ = mesh_join ? mesh_run_.next_slot : 0u;
         // Per command: the mesh stage as compute (dispatch record), then the draw over its output.
         for (uint32_t i = 0; i < count; ++i) {
             const uint64_t at = uint64_t{base} + uint64_t{i} * out_record;
             if (!prepare_mesh_stage()) {
+                mesh_slot_ = 0;
+                mesh_run_.open = false;
                 ++stats_.mesh_skipped;
                 return skip();
             }
             encoder_.indirect(GpuOpcode::DispatchIndirect, ring, at);
             if (!prepare_mesh_draw()) {
+                mesh_slot_ = 0;
+                mesh_run_.open = false;
                 ++stats_.mesh_skipped;
                 return skip();
             }
             encoder_.indirect(GpuOpcode::DrawIndirect, ring, at + 12u);
             ++stats_.mesh_dispatches;
         }
+        if (mesh_fold) {
+            fold_mesh_execution(mesh_before, base, mesh_join);
+        } else {
+            mesh_run_.open = false;
+        }
+        mesh_slot_ = 0;
         stats_.indirect_commands += count;
         ++stats_.indirect_executions;
         return true;

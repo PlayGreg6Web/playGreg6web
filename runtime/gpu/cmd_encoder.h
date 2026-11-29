@@ -114,6 +114,12 @@ public:
     const uint8_t* data() const noexcept { return data_; }
     // Overwrites `bytes` already-encoded bytes at `offset` (false when out of range).
     bool patch(size_t offset, const void* bytes, size_t size);
+    // Drops the bytes from `size` on (no-op when `size` is not below size()).
+    void truncate(size_t size) noexcept {
+        if (size < size_) {
+            size_ = size;
+        }
+    }
     size_t size() const noexcept { return size_; }
     size_t capacity() const noexcept { return capacity_; }
     bool empty() const noexcept { return size_ == 0; }

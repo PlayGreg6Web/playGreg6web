@@ -8,7 +8,9 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <atomic>
@@ -95,12 +97,13 @@ std::vector<GpuOpcode> opcodes(const std::vector<Packet>& packets) {
     return ops;
 }
 
-bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true) {
+bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true, bool batch_mesh = true) {
     bridge::BridgeOptions o;
     // Atomic: the concurrent-recording case calls the allocator from several threads.
     auto next = std::make_shared<std::atomic<uint32_t>>(first_id);
     o.id_allocator = [next] { return next->fetch_add(1); };
     o.share_bind_groups = share_bind_groups;
+    o.batch_mesh_executions = batch_mesh;
     return o;
 }
 
@@ -160,8 +163,8 @@ struct Scene {
     d3d::RootSignature root_signature;
     std::unique_ptr<bridge::GraphicsPipelineState> pso;
 
-    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true)
-        : device(heaps, counting_options(first_id, share_bind_groups), &states) {
+    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true, bool batch_mesh = true)
+        : device(heaps, counting_options(first_id, share_bind_groups, batch_mesh), &states) {
         rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 4, false);
         dsv_heap = make_heap(heaps, d3d::DescriptorHeapType::Dsv, 2, false);
         srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 8, true);
@@ -1466,6 +1469,44 @@ void test_execute_indirect_packets() {
     CHECK(scene.device.deferred_destroy_count() >= 1);
 }
 
+// The draw half of the test mesh pipeline: the runtime vertex shader for `out`, the scene's pixel shader.
+pso::D3D12GraphicsPsoDesc test_mesh_draw_desc(const bridge::MeshOutputLayout& out) {
+    pso::D3D12GraphicsPsoDesc desc = Scene::pso_desc();
+    desc.vs = bridge::mesh_draw_vertex_identity(out);
+    desc.pInputElementDescs = nullptr;
+    desc.NumInputElements = 0;
+    return desc;
+}
+
+// A mesh pipeline state over the scene's root signature: the mesh stage (module 6, one group with
+// the root constants) and the draw (module 7 and the scene's pixel shader and layout).
+std::unique_ptr<bridge::MeshPipelineState> make_test_mesh_pso(Scene& scene, const bridge::MeshOutputLayout& out) {
+    // The mesh stage: module 6, one group with the root constants (compute visibility).
+    constexpr uint64_t kMs = 0xD7;
+    const uint64_t stage_identity = bridge::mesh_compute_pack_key(kMs);
+    scene.device.register_shader_module(stage_identity, 6);
+    bridge::PipelineLayoutDesc stage_layout;
+    bridge::GroupLayoutDesc stage_group;
+    stage_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
+                                                 static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                                    join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+    stage_layout.groups.push_back(stage_group);
+    scene.device.register_pipeline_layout(stage_identity, 0, stage_layout);
+    // The draw: the runtime vertex shader (module 7) and the scene's pixel shader and layout.
+    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(out);
+    scene.device.register_shader_module(draw_vs, 7);
+    bridge::PipelineLayoutDesc draw_layout;
+    bridge::GroupLayoutDesc draw_group;
+    draw_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment,
+                                                GpuBindingLayoutType::Buffer,
+                                                static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
+                                   join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
+    draw_layout.groups.push_back(draw_group);
+    scene.device.register_pipeline_layout(draw_vs, Scene::kPs, draw_layout);
+    const pso::D3D12GraphicsPsoDesc desc = test_mesh_draw_desc(out);
+    return scene.device.create_mesh_pipeline_state(desc, stage_identity, out, &scene.root_signature);
+}
+
 // G66 mesh pipelines: the mesh stage runs as compute (groups 0..2 from the graphics root arguments,
 // group 3 the runtime's output buffer), then a draw with the runtime vertex shader pulls the
 // triangles. DispatchMesh directly and through ExecuteIndirect (clamp kind 3: dispatch + draw pair).
@@ -1494,33 +1535,7 @@ void test_mesh_pipeline_packets() {
     const std::string clamp = bridge::indirect_clamp_wgsl();
     CHECK(clamp.find("p.kind == 3u") != std::string::npos && clamp.find("groups * p.index_limit") != std::string::npos);
 
-    // The mesh stage: module 6, one group with the root constants (compute visibility).
-    constexpr uint64_t kMs = 0xD7;
-    const uint64_t stage_identity = bridge::mesh_compute_pack_key(kMs);
-    scene.device.register_shader_module(stage_identity, 6);
-    bridge::PipelineLayoutDesc stage_layout;
-    bridge::GroupLayoutDesc stage_group;
-    stage_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer,
-                                                 static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
-                                    join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
-    stage_layout.groups.push_back(stage_group);
-    scene.device.register_pipeline_layout(stage_identity, 0, stage_layout);
-    // The draw: the runtime vertex shader (module 7) and the scene's pixel shader and layout.
-    const uint64_t draw_vs = bridge::mesh_draw_vertex_identity(out);
-    scene.device.register_shader_module(draw_vs, 7);
-    bridge::PipelineLayoutDesc draw_layout;
-    bridge::GroupLayoutDesc draw_group;
-    draw_group.bindings.push_back({layout_entry(0, GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment,
-                                                GpuBindingLayoutType::Buffer,
-                                                static_cast<uint8_t>(GpuBufferBindingType::Uniform)),
-                                   join(0, d3d::DescriptorRangeType::Cbv, 0, true)});
-    draw_layout.groups.push_back(draw_group);
-    scene.device.register_pipeline_layout(draw_vs, Scene::kPs, draw_layout);
-    pso::D3D12GraphicsPsoDesc desc = Scene::pso_desc();
-    desc.vs = draw_vs;
-    desc.pInputElementDescs = nullptr;
-    desc.NumInputElements = 0;
-    auto mesh = scene.device.create_mesh_pipeline_state(desc, stage_identity, out, &scene.root_signature);
+    auto mesh = make_test_mesh_pso(scene, out);
     CHECK(mesh != nullptr && mesh->diagnostics() == 0);
     if (mesh == nullptr || mesh->diagnostics() != 0) {
         return;
@@ -1648,8 +1663,291 @@ void test_mesh_pipeline_packets() {
     }
     scene.device.register_shader_module(kWide, 8);
     scene.device.register_pipeline_layout(kWide, 0, wide);
-    auto bad = scene.device.create_mesh_pipeline_state(desc, kWide, out, &scene.root_signature);
+    auto bad = scene.device.create_mesh_pipeline_state(test_mesh_draw_desc(out), kWide, out, &scene.root_signature);
     CHECK((bad->diagnostics() & bridge::BridgeDiag::MissingPipelineLayout) != 0);
+}
+
+// Abstract replay of a stream for the mesh batching tests: ids are replaced by what they stand for
+// (module code, layout entries, buffer creation order), and the data flow through the clamp windows,
+// the root-constant ring and the mesh output slots is followed, so two streams that compute the same
+// thing give the same events (clears and draws, in order) whatever their pass layout and ids.
+struct MeshReplay {
+    std::map<uint32_t, std::string> names;  // module / layout / pipeline / buffer / bind group -> canonical
+    std::map<uint32_t, std::vector<GpuBindGroupEntry2>> groups;
+    std::set<uint32_t> slots;                                     // mesh output buffers
+    std::map<std::pair<uint32_t, uint64_t>, std::string> memory;  // (buffer, offset) -> last bytes written there
+    std::map<uint64_t, std::string> windows;                      // clamp window -> what the clamp computed
+    std::map<uint32_t, std::string> slot_contents;                // slot -> what the mesh stage wrote
+    std::vector<std::string> events;
+    uint32_t buffers = 0;
+    uint32_t passes = 0;  // render passes with draws
+
+    std::string name(uint32_t id) const {
+        const auto it = names.find(id);
+        return it != names.end() ? it->second : "#" + std::to_string(id);
+    }
+    // A bound group: its layout and entries, the ring bytes its dynamic offsets select, and for an
+    // output slot what the stage wrote into it.
+    std::string bound(const std::pair<uint32_t, std::vector<uint32_t>>& b) const {
+        std::string s = name(b.first) + "{";
+        const auto it = groups.find(b.first);
+        if (it != groups.end()) {
+            for (const GpuBindGroupEntry2& e : it->second) {
+                if (slots.count(e.resource_id) != 0) {
+                    const auto c = slot_contents.find(e.resource_id);
+                    s += "slot=" + (c != slot_contents.end() ? c->second : std::string("?")) + ";";
+                    continue;
+                }
+                s += name(e.resource_id) + "@" + std::to_string(e.offset) + "+" + std::to_string(e.size) + ";";
+                for (const uint32_t d : b.second) {
+                    const auto m = memory.find({e.resource_id, e.offset + d});
+                    s += m != memory.end() ? m->second : "-";
+                }
+            }
+        }
+        return s + "}";
+    }
+
+    void run(const gpu::CommandEncoder& enc) {
+        using O = GpuOpcode;
+        std::map<uint32_t, std::pair<uint32_t, std::vector<uint32_t>>> compute, render;
+        uint32_t compute_pipeline = 0, render_pipeline = 0;
+        std::array<std::string, 4> dynamic;
+        std::string attachments;
+        bool in_pass = false;
+        bool drawn = false;
+        for (const Packet& p : decode(enc)) {
+            const uint8_t* d = p.payload.data();
+            const auto u32 = [&](size_t at) {
+                uint32_t v = 0;
+                std::memcpy(&v, d + at, sizeof(v));
+                return v;
+            };
+            switch (p.opcode) {
+                case O::CreateShaderModule:
+                    names[u32(0)] = "m:" + std::string(p.payload.begin() + 16, p.payload.end());
+                    break;
+                case O::CreateBindGroupLayout:
+                    names[u32(0)] = "L:" + to_hex(d + 4, p.payload.size() - 4);
+                    break;
+                case O::CreatePipelineLayout: {
+                    std::string s = "PL:";
+                    for (uint32_t i = 0; i < u32(4); ++i) {
+                        s += name(u32(24 + 4 * i)) + "|";
+                    }
+                    names[u32(0)] = s;
+                    break;
+                }
+                case O::CreateRenderPipeline2:
+                case O::CreateComputePipeline2: {
+                    const bool render_pipe = p.opcode == O::CreateRenderPipeline2;
+                    names[u32(0)] = (render_pipe ? "RP:" + name(u32(4)) + name(u32(8)) + name(u32(12))
+                                                 : "CP:" + name(u32(4)) + name(u32(8))) +
+                                    to_hex(d + 16, p.payload.size() - 16);
+                    break;
+                }
+                case O::CreateBuffer: {
+                    const auto b = pod<GpuCreateBufferPayload>(p);
+                    if (b.byte_size == bridge::kMeshOutputBytes) {
+                        slots.insert(b.id);
+                    } else {
+                        names[b.id] = "buf" + std::to_string(buffers++);
+                    }
+                    break;
+                }
+                case O::CreateBindGroup2: {
+                    const auto g = pod<GpuCreateBindGroup2Payload>(p);
+                    std::vector<GpuBindGroupEntry2> entries(g.entry_count);
+                    std::memcpy(entries.data(), d + sizeof(g), entries.size() * sizeof(GpuBindGroupEntry2));
+                    groups[g.id] = entries;
+                    names[g.id] = "G:" + name(g.layout_id);
+                    break;
+                }
+                case O::WriteBuffer: {
+                    const auto w = pod<GpuWriteBufferPayload>(p);
+                    memory[{w.id, w.dst_offset}] = to_hex(d + sizeof(w), w.data_len);
+                    break;
+                }
+                case O::SetComputePipeline:
+                    compute_pipeline = u32(0);
+                    break;
+                case O::SetPipeline:
+                    render_pipeline = u32(0);
+                    break;
+                case O::SetBindGroup2: {
+                    const auto set = pod<GpuSetBindGroup2Payload>(p);
+                    std::vector<uint32_t> offsets(set.dynamic_offset_count);
+                    std::memcpy(offsets.data(), d + sizeof(set), offsets.size() * 4u);
+                    (in_pass ? render : compute)[set.group_index] = {set.bind_group_id, offsets};
+                    break;
+                }
+                case O::DispatchCompute: {  // the clamp: params at offset 0, its window at offset 1
+                    const auto& g0 = compute[0];
+                    CHECK(g0.second.size() == 2);
+                    if (g0.second.size() == 2) {
+                        windows[g0.second[1]] = name(compute_pipeline) + bound(g0) + to_hex(d, p.payload.size());
+                    }
+                    break;
+                }
+                case O::DispatchIndirect: {  // the mesh stage writes the slot its group 3 names
+                    const auto ind = pod<GpuIndirectPayload>(p);
+                    std::string s = name(compute_pipeline) + "<" + windows[ind.offset] + ">";
+                    uint32_t slot = 0;
+                    for (const auto& [g, b] : compute) {
+                        if (g == bridge::kMeshOutputGroup) {
+                            const auto it = groups.find(b.first);
+                            slot = it != groups.end() && !it->second.empty() ? it->second[0].resource_id : 0;
+                        } else {
+                            s += std::to_string(g) + bound(b);
+                        }
+                    }
+                    CHECK(slots.count(slot) == 1);
+                    slot_contents[slot] = s;
+                    break;
+                }
+                case O::BeginRenderPass: {
+                    const auto bp = pod<GpuBeginRenderPassPayload>(p);
+                    attachments.clear();
+                    for (uint32_t i = 0; i < bp.color_count; ++i) {
+                        attachments += std::to_string(bp.color[i].texture_id) + ",";
+                        if (bp.color[i].load_op == static_cast<uint8_t>(GpuLoadOp::Clear)) {
+                            events.push_back("clear " + std::to_string(bp.color[i].texture_id) +
+                                             to_hex(reinterpret_cast<const uint8_t*>(bp.color[i].clear_value), 16));
+                        }
+                    }
+                    attachments += "ds" + std::to_string(bp.depth_stencil.texture_id);
+                    dynamic = {};
+                    render.clear();
+                    in_pass = true;
+                    drawn = false;
+                    break;
+                }
+                case O::EndRenderPass:
+                    in_pass = false;
+                    break;
+                case O::SetViewport:
+                case O::SetScissorRect:
+                case O::SetBlendConstant:
+                case O::SetStencilReference:
+                    dynamic[static_cast<size_t>(p.opcode) - static_cast<size_t>(O::SetViewport)] =
+                        to_hex(d, p.payload.size());
+                    break;
+                case O::DrawIndirect: {
+                    const auto ind = pod<GpuIndirectPayload>(p);
+                    std::string s = "draw " + attachments + " " + name(render_pipeline) + "<" +
+                                    windows[ind.offset - 12u] + ">";
+                    for (const auto& [g, b] : render) {
+                        s += std::to_string(g) + bound(b);
+                    }
+                    for (const std::string& v : dynamic) {
+                        s += "|" + v;
+                    }
+                    events.push_back(s);
+                    passes += drawn ? 0u : 1u;
+                    drawn = true;
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+    }
+};
+
+// One-command mesh ExecuteIndirect `i` (its own argument record and root constants).
+bool record_mesh_command(bridge::CommandListBridge& list, uint32_t args, uint32_t i) {
+    const uint32_t constants[4] = {i, i * 3u, 0x3f800000u, 7u};
+    CHECK(list.SetGraphicsRoot32BitConstants(1, 4, constants, 0) == d3d::Status::Ok);
+    bridge::IndirectExecution e;
+    e.kind = bridge::IndirectKind::DispatchMesh;
+    e.max_count = 1;
+    e.stride = 16;
+    e.args_buffer = args;
+    e.args_offset = 16u * i;
+    return list.ExecuteIndirect(e);
+}
+
+// G66 mesh batching: consecutive one-command mesh executions share one compute section and one
+// render pass, each stage writing its own output slot; the result is the same as one compute pass
+// and one render pass per command. Anything recorded between two commands (a barrier, a clear, an
+// attachment change) or a full slot pool ends the run.
+void test_mesh_execution_batching() {
+    constexpr uint32_t kArgs = 500;
+    const bridge::MeshOutputLayout out{64, 32, 12};
+    // `hazards`: what is recorded before command i (0 none, 1 barrier, 2 render targets, 3 clear).
+    const auto record = [&](bool batch, const std::vector<int>& hazards, MeshReplay* replay,
+                            bridge::BridgeStats* stats) {
+        Scene scene(11000, true, batch);
+        scene.device.register_buffer(kArgs, 0x400000, 4096);
+        auto mesh = make_test_mesh_pso(scene, out);
+        CHECK(mesh != nullptr && mesh->diagnostics() == 0);
+        if (mesh == nullptr) {
+            return;
+        }
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        const d3d::CpuDescriptorHandle rtv0 = scene.rtv(0);
+        const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+        list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+        const float color[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+        list.ClearRenderTargetView(rtv1, color);  // folded into the first pass's load op
+        list.SetMeshPipelineState(mesh.get());
+        bool second_target = false;
+        for (uint32_t i = 0; i < hazards.size(); ++i) {
+            if (hazards[i] == 1) {
+                list.ResourceBarrier(0, nullptr);
+            } else if (hazards[i] == 2) {
+                second_target = !second_target;
+                list.OMSetRenderTargets(1, second_target ? &rtv0 : &rtv1, false, nullptr);
+            } else if (hazards[i] == 3) {
+                list.ClearRenderTargetView(second_target ? rtv0 : rtv1, color);
+            }
+            CHECK(record_mesh_command(list, kArgs, i));
+        }
+        list.Close();
+        replay->run(enc);
+        *stats = list.stats();
+    };
+
+    // Six commands back to back: one compute section, one pass, the same draws as six passes.
+    {
+        const std::vector<int> none(6, 0);
+        MeshReplay batched, reference;
+        bridge::BridgeStats bs, rs;
+        record(true, none, &batched, &bs);
+        record(false, none, &reference, &rs);
+        CHECK(reference.passes == 6 && rs.mesh_commands_folded == 0);
+        CHECK(batched.passes == 1 && bs.mesh_commands_folded == 5);
+        CHECK(batched.slots.size() == 6 && reference.slots.size() == 1);
+        CHECK(batched.events.size() == 7 && batched.events == reference.events);
+    }
+    // More commands than slots: a new run (slot 0 again) after kMeshBatchSlots.
+    {
+        const std::vector<int> none(bridge::kMeshBatchSlots + 3, 0);
+        MeshReplay batched, reference;
+        bridge::BridgeStats bs, rs;
+        record(true, none, &batched, &bs);
+        record(false, none, &reference, &rs);
+        CHECK(batched.passes == 2 && bs.mesh_commands_folded == none.size() - 2);
+        CHECK(batched.slots.size() == bridge::kMeshBatchSlots && batched.events == reference.events);
+    }
+    // Hazards end the run: a barrier before 2, an attachment change before 4, a clear before 6.
+    {
+        const std::vector<int> hazards{0, 0, 1, 0, 2, 0, 3, 0};
+        MeshReplay batched, reference;
+        bridge::BridgeStats bs, rs;
+        record(true, hazards, &batched, &bs);
+        record(false, hazards, &reference, &rs);
+        CHECK(reference.passes == 8);
+        CHECK(batched.passes == 4 && bs.mesh_commands_folded == 4);
+        CHECK(batched.events == reference.events);
+        size_t clears = 0;
+        for (const std::string& ev : batched.events) {
+            clears += ev.rfind("clear", 0) == 0 ? 1u : 0u;
+        }
+        CHECK(clears == 2);
+    }
 }
 
 // Binding arrays (G62, lane-indexed heap windows): with the device capability on, the layout entry
@@ -8369,6 +8667,7 @@ int main() {
     test_execute_indirect_clamp_batching();
     test_execute_indirect_root_constants();
     test_mesh_pipeline_packets();
+    test_mesh_execution_batching();
     test_binding_array_layouts();
     test_diagnostics_and_closed_list();
     test_indexed_draw_and_layout_dedup();

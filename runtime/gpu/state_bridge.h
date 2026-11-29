@@ -274,6 +274,10 @@ struct BridgeOptions {
     // #663: cache entries whose bind group would have the same GPU content as a live one of the same
     // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
     bool share_bind_groups = true;
+    // G66: consecutive mesh ExecuteIndirect commands share one compute section and one render pass
+    // (each writes its own output slot; CommandListBridge::fold_mesh_execution). Off: compute + pass
+    // per command, every command on slot 0.
+    bool batch_mesh_executions = true;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
@@ -469,6 +473,9 @@ inline constexpr uint32_t kMaxMeshAttributes = 15;
 inline constexpr uint32_t kMeshOutputGroup = 3;
 // The runtime's mesh output buffer: every mesh dispatch writes it from offset 0 (GPU-ordered).
 inline constexpr uint64_t kMeshOutputBytes = 32ull << 20;
+// Output slots (kMeshOutputBytes each, created on first use): the most mesh commands one folded run
+// holds, each writing its own slot so no stage overwrites what an earlier draw of the run reads.
+inline constexpr uint32_t kMeshBatchSlots = 8;
 bool valid_mesh_output_layout(const MeshOutputLayout& layout) noexcept;
 uint32_t mesh_group_record_words(const MeshOutputLayout& layout) noexcept;
 // Groups one mesh dispatch runs at most: what fits in the output buffer, at most kMaxIndirectWorkgroups.
@@ -934,9 +941,11 @@ private:
     // followed by the runtime-owned output group (binding 0, `visibility`, `binding_type`); null
     // when `base` has more groups.
     PipelineLayoutRecord* mesh_layout(PipelineLayoutRecord* base, uint32_t visibility, uint8_t binding_type);
-    // The output buffer's bind group for runtime group layout `group` (created through `encoder`
-    // on first use).
-    uint32_t mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder);
+    // The bind group of output slot `slot` (< kMeshBatchSlots) for runtime group layout `group`
+    // (buffer and group created through `encoder` on first use).
+    uint32_t mesh_output_group(const GroupLayoutRecord& group, CommandEncoder& encoder, uint32_t slot = 0);
+    // Times the root-constant ring wrapped (a range allocated before may be written again).
+    uint64_t root_constant_ring_wraps();
 
     // #482 storage-format fallback: the intermediate texture of `resource_id` in `format` (same size,
     // dimension and mips), created through `encoder` on first use.
@@ -1048,6 +1057,7 @@ private:
     std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
     uint32_t ring_cursor_ = 0;
+    uint64_t ring_wraps_ = 0;
     std::unordered_map<IntermediateKey, uint32_t, IntermediateKeyHash> intermediates_;  // (texture, format) -> texture
     std::unordered_map<uint32_t, StencilTwinPipelines, SplitMix32Hash> stencil_twin_pipelines_;  // depth format << 8 | twin format
     std::unordered_map<uint32_t, DepthTwinPipelines, SplitMix32Hash> depth_twin_pipelines_;  // depth format << 8 | twin format
@@ -1063,8 +1073,8 @@ private:
     std::unordered_map<MeshLayoutKey, PipelineLayoutRecord*, MeshLayoutKeyHash> mesh_layouts_;
     GroupLayoutRecord* empty_group_layout_ = nullptr;
     GroupLayoutRecord* rt_group_layout_ = nullptr;  // the runtime-owned RT arena group (bindings 16-21)
-    uint32_t mesh_output_buffer_ = 0;
-    std::unordered_map<uint32_t, uint32_t, SplitMix32Hash> mesh_output_groups_;  // runtime group layout id -> bind group
+    std::array<uint32_t, kMeshBatchSlots> mesh_output_buffers_{};
+    std::unordered_map<uint64_t, uint32_t> mesh_output_groups_;  // runtime group layout id << 8 | slot -> bind group
     // RT arena (created lazily by the first RT-class dispatch).
     std::unique_ptr<rt_arena::Arena> rt_arena_;
     uint32_t rt_buffers_[rt_arena::kArenaCount] = {};
@@ -1293,6 +1303,8 @@ struct BridgeStats {
     // skipped (no mesh pipeline state bound, invalid group counts, bindings that cannot be built).
     uint64_t mesh_dispatches = 0;
     uint64_t mesh_skipped = 0;
+    // Mesh commands folded into the open run's compute section and render pass (no pass break).
+    uint64_t mesh_commands_folded = 0;
     // RT-class compute dispatches recorded / skipped (reasons in the device's rt_arena counters).
     uint64_t rt_dispatches = 0;
     uint64_t rt_skipped = 0;
@@ -1545,6 +1557,10 @@ private:
     // and the draw's render pass and bindings. False when they cannot be prepared.
     bool prepare_mesh_stage();
     bool prepare_mesh_draw();
+    // After a one-command mesh ExecuteIndirect recorded from `before` (its clamp window `window`):
+    // moves its compute packets into the open run's compute section and its draw into the run's
+    // render pass when nothing else was recorded since the run's last draw, else starts a new run.
+    void fold_mesh_execution(size_t before, uint32_t window, bool join);
     // G66: emits the clamp pass for `e` (count commands) and returns the ring offset of its output.
     bool emit_indirect_clamp(const IndirectExecution& e, uint32_t count, uint32_t* ring, uint32_t* out_offset);
     // The root-constant pass of an execution with constant arguments; returns the chunk's ring offset.
@@ -1731,6 +1747,25 @@ private:
     bool compute_pass_valid_ = false;
     uint32_t compute_pipeline_bound_ = 0;
     IndirectClampBatch clamp_batch_;  // backlog 41: the open run of batched ExecuteIndirect clamps
+    // G66 mesh batching: the open run of folded mesh commands. The encoder holds, from
+    // `compute_end` on, the run's render pass (its BeginRenderPass, then each command's draw) up to
+    // `end`; each command's compute packets (clamp, mesh stage) sit before `compute_end`.
+    struct MeshRun {
+        bool open = false;
+        size_t compute_end = 0;
+        size_t end = 0;
+        uint32_t next_slot = 0;
+        uint32_t window_count = 0;
+        std::array<uint32_t, kMeshBatchSlots> windows{};  // the clamp windows the run's draws read
+        uint64_t ring_wraps = 0;  // root-constant ring wraps at the run's start
+    };
+    MeshRun mesh_run_;
+    uint32_t mesh_slot_ = 0;  // output slot of the mesh command being recorded
+    // Encoder offsets memory_groups_ recorded since the last fold (memory_groups_ index, set_offsets
+    // index or kMeshEntriesRef): what a fold moves is pointed at its new place.
+    static constexpr uint32_t kMeshEntriesRef = ~uint32_t{0};
+    std::vector<std::pair<size_t, uint32_t>> mesh_offset_refs_;
+    std::vector<uint8_t> mesh_tail_;  // fold_mesh_execution scratch
     // While an ExecuteIndirect with constant arguments emits its commands: the ring offset of the
     // current command's slot per (bind point, root parameter), used instead of the CPU values.
     struct RootConstantOverride {

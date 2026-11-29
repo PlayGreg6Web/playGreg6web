@@ -2837,6 +2837,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         return;
     }
     device_->count(xbox::Counter::IndirectExecuted);
+    count_work(Work::MeshCommandsFolded,
+               bridge_.stats().mesh_commands_folded - reuse_before.mesh_commands_folded);
     if (e.constant_count != 0) {
         device_->count(xbox::Counter::IndirectConstantExecuted);
     }
