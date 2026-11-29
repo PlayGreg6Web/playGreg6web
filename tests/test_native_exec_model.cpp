@@ -2284,6 +2284,29 @@ void test_target_dump_model() {
     CHECK(parse_dump_probe("0x5ee5cc8022e7958a,0x1f", &all, &hashes, &err) && !all && hashes.size() == 2 &&
           hashes[0] == 0x5ee5cc8022e7958aull && hashes[1] == 0x1f);
     CHECK(!parse_dump_probe("0x5e,", &all, &hashes, &err) && !parse_dump_probe("zz", &all, &hashes, &err));
+    CHECK(parse_dump_inputs("0xeaf8501eccc9ce3f", &hashes, &err) && hashes.size() == 1 && hashes[0] == 0xeaf8501eccc9ce3full);
+    CHECK(!parse_dump_inputs("all", &hashes, &err) && !parse_dump_inputs("", &hashes, &err));
+
+    // input_range_stats_text: a zero range, a range with an identity (affine) and a projection matrix, NaN / Inf.
+    std::vector<uint8_t> zeros(64, 0);
+    CHECK(input_range_stats_text(zeros.data(), zeros.size()).find("nonzero dwords 0/16") != std::string::npos);
+    CHECK(input_range_stats_text(zeros.data(), zeros.size()).find("ALL ZERO") != std::string::npos);
+    std::vector<float> f(4 + 16 + 16 + 2, 0.0f);
+    f[0] = 7.0f;
+    for (int i = 0; i < 4; ++i) f[4 + i * 5] = 1.0f;  // identity at +16
+    f[20 + 0] = 1.2f;                                    // projection at +80: x/y scale, z row, w = -z
+    f[20 + 5] = 2.1f;
+    f[20 + 10] = 0.0f;
+    f[20 + 11] = -1.0f;
+    f[20 + 14] = 0.1f;
+    f[36] = std::numeric_limits<float>::quiet_NaN();
+    f[37] = std::numeric_limits<float>::infinity();
+    std::vector<uint8_t> bytes(f.size() * 4);
+    std::memcpy(bytes.data(), f.data(), bytes.size());
+    const std::string st2 = input_range_stats_text(bytes.data(), bytes.size());
+    CHECK(st2.find("nan 1 inf 1") != std::string::npos);
+    CHECK(st2.find("mat4 at +16 affine, +80 proj") != std::string::npos);
+    CHECK(st2.find("ALL ZERO") == std::string::npos);
 }
 
 void test_rt_prelude_model() {

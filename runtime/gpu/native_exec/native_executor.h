@@ -170,6 +170,13 @@ struct ExecutorOptions {
     // second query: what the vertex stage covers. Results go to <dump dir>/present-<N>/probes.txt. Diagnosis only.
     bool dump_probe_all = false;
     std::vector<uint64_t> dump_probe;
+    // --dump-inputs 0x<hash>[,...] (with dump_targets_at; target_dump_model.h input_range_stats_text): in a dumped
+    // frame the first draws of these pipelines (perf, vertex or fragment shader hash; kMaxInputDumpsPerHash each)
+    // get what their stages read copied out when their pass ends: the bound vertex buffers, the index range, the
+    // indirect arguments and every bound buffer of their bind groups. Written to <dump dir>/present-<N>/inputs.txt
+    // (layout, ranges, value stats) plus inputs/<n>-<range>.bin and the stages' WGSL (local files). Diagnosis only;
+    // every buffer is created copyable while it is set.
+    std::vector<uint64_t> dump_inputs;
     // Dispatch watch (dispatch_watch_model.h; --watch-gpu-va cs:0x<hash>): every dispatch of these compute
     // shaders is logged with its arguments and its bound buffers, read back right before it. Diagnosis only.
     std::vector<uint64_t> watch_dispatch;

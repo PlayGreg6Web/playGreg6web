@@ -4452,6 +4452,8 @@ struct NativeExecutor::Impl {
         bd.usage = static_cast<wgpu::BufferUsage>(c.usage_flags);
         // A storage buffer can be copied (an aliasing read-only binding is bound through a copy).
         if (c.usage_flags & 0x80u) bd.usage |= wgpu::BufferUsage::CopySrc;
+        // --dump-inputs copies whatever a dumped draw binds (a mappable-for-read buffer may not be a copy source).
+        if (!options.dump_inputs.empty() && !(bd.usage & wgpu::BufferUsage::MapRead)) bd.usage |= wgpu::BufferUsage::CopySrc;
         // ... and it can be read as a uniform: D3D12 root CBVs address any buffer, and a bind group layout
         // entry of type uniform over a buffer without the usage is a validation error.
         bd.usage |= static_cast<wgpu::BufferUsage>(buffer_usage_with_uniform(c.usage_flags));
@@ -8907,6 +8909,7 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             cut();
+            if (!input_caps.empty()) s.inputs_copy(*this);
             dirty_binds = want_mask;
             subst_applied = drop_applied = 0;
             scope.clear();
@@ -8985,6 +8988,21 @@ struct NativeExecutor::Impl {
             wgpu::RenderPipeline pipe;
         };
         std::vector<Probe> probes;
+        // --dump-inputs: the dumped draws of this encoder whose ranges are copied out when their pass ends
+        // (Impl::inputs_copy).
+        struct InputCap {
+            struct Range {
+                std::string label;
+                wgpu::Buffer buf;
+                WatchCopy c;
+                uint64_t at = 0;  // in the staging buffer
+            };
+            uint32_t seq = 0;
+            std::string head;
+            std::vector<Range> ranges;
+            std::shared_ptr<ShaderEntry> vs, fs;
+        };
+        std::vector<InputCap> input_caps;
         void occ_seg_close() {
             if (!occ_seg_open) return;
             occ_seg_open = false;
@@ -9072,6 +9090,7 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             if (ended) cut();
+            if (!input_caps.empty()) s.inputs_copy(*this);
             proxies.clear();
             proxy_reload = false;
             render_area.reset();
@@ -9596,6 +9615,8 @@ struct NativeExecutor::Impl {
                 };
                 draw();
                 if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, "draw", d->vertex_count, d->instance_count, d->first_vertex, 0, d->first_instance, nullptr, 0);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
@@ -9613,6 +9634,9 @@ struct NativeExecutor::Impl {
                 };
                 draw();
                 if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, "indexed", di->index_count, di->instance_count, di->first_index, di->base_vertex,
+                                di->first_instance, nullptr, 0);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
@@ -9643,6 +9667,9 @@ struct NativeExecutor::Impl {
                 };
                 draw();
                 if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
+                                in->offset);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
@@ -10072,6 +10099,221 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 pend);
         }
         probe_reads.clear();
+    }
+
+    // ---- --dump-inputs (native_executor.h): the buffers a dumped frame's draws of the given pipelines read ----
+
+    static constexpr uint32_t kMaxInputDumpsPerHash = 3;
+    static constexpr uint64_t kInputDumpVertexCap = 256 * 1024, kInputDumpBindCap = 64 * 1024;
+    std::unordered_map<uint64_t, uint32_t> inputs_taken;  // per matched hash, in the dumped frame inputs_frame
+    uint64_t inputs_frame = ~uint64_t{0};
+    uint32_t inputs_seq = 0;
+    struct InputRead {
+        wgpu::Buffer buf;  // MapRead: the cap's ranges at their `at`
+        uint64_t bytes = 0;
+        Encoder::InputCap cap;
+        std::filesystem::path dir;
+    };
+    std::vector<InputRead> input_reads;  // copied this encoder, mapped by inputs_collect after the submit
+
+    // After a draw: whether it is dumped; if so its layout, arguments and bound ranges are noted (copied when the
+    // pass ends: buffers keep what the pass read until then, a later pass of the encoder may overwrite them).
+    void inputs_note(Encoder& e, const char* kind, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex,
+                     uint32_t first_instance, const wgpu::Buffer* indirect, uint64_t indirect_offset) {
+        if (!dump_wanted_now() || !e.rpass || !e.active_pipeline) return;
+        auto it = render_pipelines.find(*e.active_pipeline);
+        if (it == render_pipelines.end()) return;
+        const RenderPipelineEntry& base = it->second;
+        uint64_t hit = 0;
+        for (uint64_t h : options.dump_inputs)
+            if (h == base.perf_hash || h == base.vs_hash || h == base.fs_hash) hit = h;
+        if (!hit) return;
+        if (inputs_frame != frame_count) {
+            inputs_frame = frame_count;
+            inputs_taken.clear();
+        }
+        if (inputs_taken[hit]++ >= kMaxInputDumpsPerHash) return;
+        const bool plain = !std::strcmp(kind, "draw"), indexed = !std::strcmp(kind, "indexed");
+        Encoder::InputCap cap;
+        cap.seq = inputs_seq++;
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "input %u: pass %u pipeline %u perf 0x%016llx vs 0x%016llx fs 0x%016llx %s count %u instances %u "
+                      "first %u base_vertex %d first_instance %u",
+                      cap.seq, dump_passes.empty() ? 0u : static_cast<uint32_t>(dump_passes.size() - 1), *e.active_pipeline,
+                      static_cast<unsigned long long>(base.perf_hash), static_cast<unsigned long long>(base.vs_hash),
+                      static_cast<unsigned long long>(base.fs_hash), kind, count, instances, first, base_vertex, first_instance);
+        cap.head = buf;
+        const auto add = [&](const wgpu::Buffer& b, uint64_t off, uint64_t size, uint64_t cap_bytes, std::string label) {
+            WatchCopy c;
+            std::snprintf(buf, sizeof buf, " buf %u/%llu +%llu size %llu", watch_buffer_id(b),
+                          static_cast<unsigned long long>(b ? b.GetSize() : 0), static_cast<unsigned long long>(off),
+                          static_cast<unsigned long long>(size));
+            label += buf;
+            if (!b || !(b.GetUsage() & wgpu::BufferUsage::CopySrc) || !watch_copy_range(b.GetSize(), off, size, cap_bytes, &c)) {
+                cap.head += "\n  " + label + " (not read)";
+                return;
+            }
+            cap.ranges.push_back({std::move(label), b, c, 0});
+        };
+        // The vertex layout the pipeline was built with (the title's key) and the bound vertex buffers.
+        uint32_t strides[8] = {};
+        uint8_t steps[8] = {};
+        if (base.rebuild) {
+            const GpuRenderPipelineKey& k = base.rebuild->h.key;
+            const uint32_t nb = std::min<uint32_t>(k.vertex_buffer_count, 8);
+            for (uint32_t i = 0; i < nb; ++i) {
+                strides[i] = k.vertex_buffers[i].array_stride;
+                steps[i] = k.vertex_buffers[i].step_mode;
+                std::snprintf(buf, sizeof buf, "\n  layout vb%u stride %u step %u:", i, strides[i], steps[i]);
+                cap.head += buf;
+                for (uint32_t a = 0; a < std::min<uint32_t>(k.vertex_attribute_count, 16); ++a) {
+                    const GpuVertexAttributeKey& at = k.vertex_attributes[a];
+                    if (at.buffer_index != i) continue;
+                    std::snprintf(buf, sizeof buf, " loc%u fmt%u +%u", at.shader_location, at.format, at.offset);
+                    cap.head += buf;
+                }
+            }
+            cap.vs = base.rebuild->vs;
+            cap.fs = base.rebuild->fs;
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!e.vbs[i].buffer) continue;
+            // From the draw's first vertex / instance on (when the step and stride are known); an indexed draw's
+            // highest index is not known here, so its range runs to the cap.
+            uint64_t from = 0, size = kInputDumpVertexCap;
+            const bool inst = steps[i] == 2;
+            const int64_t first_el = inst ? int64_t{first_instance} : plain ? int64_t{first} : int64_t{base_vertex};
+            if (strides[i] && !indirect) {
+                from = static_cast<uint64_t>(std::max<int64_t>(first_el, 0)) * strides[i];
+                if (inst) size = uint64_t{std::max(instances, 1u)} * strides[i];
+                else if (plain) size = uint64_t{count} * strides[i];
+            }
+            add(e.vbs[i].buffer, e.vbs[i].offset + from, size, kInputDumpVertexCap, "vb" + std::to_string(i));
+        }
+        const uint64_t isz = e.ib_format == wgpu::IndexFormat::Uint32 ? 4 : 2;
+        const std::string ib_label = std::string("ib u") + (isz == 4 ? "32" : "16");
+        if (e.ib && indexed)
+            add(e.ib, e.ib_offset + uint64_t{first} * isz, uint64_t{count} * isz, kInputDumpVertexCap, ib_label);
+        else if (e.ib && indirect && !std::strcmp(kind, "indexed-indirect"))
+            add(e.ib, e.ib_offset, kInputDumpVertexCap, kInputDumpVertexCap, ib_label);
+        if (indirect) add(*indirect, indirect_offset, 20, 20, "indirect args");
+        // A layout:'auto' remap pipeline: the stream's group 0 the remap picked from (binding, kind, dummy, buffer)
+        // and the WGSL bindings it filled (by number, else by kind in order).
+        if (base.auto_meta.remap && remap.has_last_render && remap.last_render.desc) {
+            static const char* const kinds[] = {"uniform", "ro-storage", "storage", "texture", "storage-texture", "sampler"};
+            const BgDesc& d = *remap.last_render.desc;
+            cap.head += "\n  remap " + std::string(base.auto_meta.by_binding ? "by binding" : "by kind") + ", wgsl:";
+            for (const WgslBinding& b : base.auto_meta.bindings)
+                cap.head += " b" + std::to_string(b.binding) + "=" + kinds[static_cast<size_t>(b.kind) % 6];
+            cap.head += "\n  remap source bg " + std::to_string(remap.last_render.id) + ":";
+            for (size_t i = 0; i < d.model.size(); ++i) {
+                const RemapResource& m = d.model[i];
+                cap.head += " b" + std::to_string(m.binding) + "=" + kinds[static_cast<size_t>(m.kind) % 6];
+                if (m.is_dummy) cap.head += "(dummy)";
+                if (i < d.handles.size() && d.handles[i].buffer) {
+                    std::snprintf(buf, sizeof buf, "(buf %u +%llu size %llu usage 0x%x)", watch_buffer_id(d.handles[i].buffer),
+                                  static_cast<unsigned long long>(m.buffer_offset),
+                                  static_cast<unsigned long long>(m.buffer_size), m.buffer_usage.value_or(0));
+                    cap.head += buf;
+                }
+            }
+        }
+        for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
+            if (!(e.want_mask & (1u << g))) continue;
+            const auto& w = e.want[g];
+            auto bit = bg_infos.find(w.group.Get());
+            if (bit == bg_infos.end() || !bit->second) {
+                cap.head += "\n  g" + std::to_string(g) + " (no buffer record)";
+                continue;
+            }
+            for (const BgBufInfo& bi : bit->second->bufs) {
+                const uint64_t off = watch_bound_offset(bi.offset, bi.dyn_rank, w.offsets);
+                add(bi.buffer, off, bi.size, kInputDumpBindCap,
+                    "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (bi.dyn_rank >= 0 ? " dyn" : "") +
+                        (bi.writable ? " rw" : ""));
+            }
+        }
+        e.input_caps.push_back(std::move(cap));
+    }
+
+    // Outside a pass (the dumped draws' pass ended): copies the noted ranges into one staging buffer per draw.
+    void inputs_copy(Encoder& e) {
+        for (Encoder::InputCap& cap : e.input_caps) {
+            InputRead r;
+            for (Encoder::InputCap::Range& rg : cap.ranges) {
+                rg.at = r.bytes;
+                r.bytes += (rg.c.size + 255) & ~uint64_t{255};
+            }
+            if (r.bytes) {
+                wgpu::BufferDescriptor bd{};
+                bd.size = r.bytes;
+                bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+                r.buf = device.CreateBuffer(&bd);
+                for (const Encoder::InputCap::Range& rg : cap.ranges)
+                    e.enc.CopyBufferToBuffer(rg.buf, rg.c.offset, r.buf, rg.at, rg.c.size);
+            }
+            r.cap = std::move(cap);
+            r.dir = dump_dir_now();
+            input_reads.push_back(std::move(r));
+        }
+        e.input_caps.clear();
+    }
+
+    static void inputs_write(const InputRead& r, const uint8_t* data) {
+        std::error_code ec;
+        const std::filesystem::path sub = r.dir / "inputs";
+        std::filesystem::create_directories(sub, ec);
+        std::string text = r.cap.head;
+        const std::string stem = std::to_string(r.cap.seq) + "-";
+        for (size_t i = 0; i < r.cap.ranges.size(); ++i) {
+            const Encoder::InputCap::Range& rg = r.cap.ranges[i];
+            text += "\n  " + rg.label + " read +" + std::to_string(rg.c.offset) + " " + std::to_string(rg.c.size) + ": ";
+            if (!data) {
+                text += "(read-back failed)";
+                continue;
+            }
+            const uint8_t* p = data + rg.at;
+            text += input_range_stats_text(p, static_cast<size_t>(rg.c.size));
+            std::ofstream(sub / (stem + std::to_string(i) + ".bin"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(rg.c.size));
+        }
+        if (r.cap.vs && !r.cap.vs->code.empty()) std::ofstream(sub / (stem + "vs.wgsl"), std::ios::binary) << r.cap.vs->code;
+        if (r.cap.fs && !r.cap.fs->code.empty()) std::ofstream(sub / (stem + "fs.wgsl"), std::ios::binary) << r.cap.fs->code;
+        text += "\n";
+        std::ofstream(r.dir / "inputs.txt", std::ios::binary | std::ios::app) << text;
+        std::fprintf(stderr, "[native_exec] draw inputs (%s):\n%s", (r.dir / "inputs.txt").string().c_str(), text.c_str());
+    }
+
+    // After the submit: maps each staging buffer and appends the draw's lines to inputs.txt.
+    void inputs_collect() {
+        for (InputRead& r : input_reads) {
+            if (!r.buf) {
+                inputs_write(r, nullptr);
+                continue;
+            }
+            struct Pending {
+                Impl* self;
+                InputRead r;
+            };
+            auto* pend = new Pending{this, std::move(r)};
+            ++pending_maps;
+            const wgpu::Buffer buf = pend->r.buf;
+            buf.MapAsync(
+                wgpu::MapMode::Read, 0, pend->r.bytes, wgpu::CallbackMode::AllowProcessEvents,
+                [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
+                    if (st == wgpu::MapAsyncStatus::Success) {
+                        inputs_write(pd->r, static_cast<const uint8_t*>(pd->r.buf.GetConstMappedRange(0, pd->r.bytes)));
+                        pd->r.buf.Unmap();
+                    } else {
+                        inputs_write(pd->r, nullptr);
+                    }
+                    --pd->self->pending_maps;
+                    delete pd;
+                },
+                pend);
+        }
+        input_reads.clear();
     }
 
     // Before a draw in the active render pass: the active occlusion queries count it, in a pool slot begun
@@ -12226,6 +12468,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t tc = now_ns();
         e.submit();
         probe_collect();
+        inputs_collect();
         const uint64_t td = now_ns();
         timer_collect(e);
         start_recorded_readbacks(true);
@@ -12428,6 +12671,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         stats.ns_present_encode += tp1 - tp0;
         e.submit();
         probe_collect();
+        inputs_collect();
         timer_collect(e);
         start_recorded_readbacks(true);
         if (shot_buf) shot_collect(shot_buf, shot_row, shot_w, shot_h, shot_fmt);

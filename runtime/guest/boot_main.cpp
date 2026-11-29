@@ -79,6 +79,8 @@
 //                per pass) into D/present-N (default <screenshot dir>/targets; gpu/native_exec/target_dump_model.h)
 //   --dump-probe all|0xHASH[,...]  with --dump-targets-at: occlusion-count those pipelines' draws as run and with
 //                depth / stencil Always and no writes (coverage of the vertex stage) into D/present-N/probes.txt
+//   --dump-inputs 0xHASH[,...]  with --dump-targets-at: copy what the first draws of those pipelines read (vertex /
+//                index / indirect / bind group buffers) into D/present-N/inputs.txt + inputs/ (local files)
 //   --present-mode auto|fifo|mailbox|immediate / --max-fps N (0 = off)  with --window: surface present mode, host-side cap
 //   --overlay            (with --window) start with the on-screen stats overlay on (F3 toggles it, rebindable [hotkeys] overlay; gpu/native_exec/overlay_model.h)
 //   --show-target <selector>  (with --window) present a render target / texture instead of the swapchain image (read-only; Ctrl+F7 mip, Ctrl+F8 layer, Ctrl+F9/F10 target, rebindable in keymap.ini [hotkeys]; gpu/native_exec/show_target_model.h)
@@ -327,6 +329,7 @@ struct Options {
     std::string dump_targets_dir;   // --dump-targets-dir
     bool dump_probe_all = false;    // --dump-probe all
     std::vector<uint64_t> dump_probe;  // --dump-probe 0x<hash>,...: draws of the dumped presents to probe
+    std::vector<uint64_t> dump_inputs;  // --dump-inputs 0x<hash>,...: draws of the dumped presents whose inputs are copied
     std::string screenshot_dir;           // --screenshot-dir (empty: %LOCALAPPDATA%/playgta6/screenshots)
     bool host_input = false;        // --host-input: real XInput pad + keyboard (guest/host_input.h)
     std::string keymap_file;        // --keymap: key/mouse rebinding file for --host-input (guest/keymap.h)
@@ -555,6 +558,12 @@ bool parse(int argc, char** argv, Options& o) {
         } else if (a == "--dump-probe" && i + 1 < argc) {
             std::string err;
             if (!playgta6::gpu::native_exec::parse_dump_probe(argv[++i], &o.dump_probe_all, &o.dump_probe, &err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return false;
+            }
+        } else if (a == "--dump-inputs" && i + 1 < argc) {
+            std::string err;
+            if (!playgta6::gpu::native_exec::parse_dump_inputs(argv[++i], &o.dump_inputs, &err)) {
                 std::fprintf(stderr, "%s\n", err.c_str());
                 return false;
             }
@@ -1415,6 +1424,7 @@ bool start_live_window() {
     options.dump_targets_dir = g_options.dump_targets_dir;
     options.dump_probe_all = g_options.dump_probe_all;
     options.dump_probe = g_options.dump_probe;
+    options.dump_inputs = g_options.dump_inputs;
     options.screenshot_dir = g_options.screenshot_dir;
     // Persistent Dawn blob cache per title / Dawn build / adapter (repeat runs skip the DXC and driver
     // compiles), and pipelines compiled on Dawn's worker threads while the pump keeps consuming packets.

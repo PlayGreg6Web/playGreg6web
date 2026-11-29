@@ -16,6 +16,8 @@
 //               index.txt (value stats, draws run / skipped per pass) into D/present-N (gpu/native_exec/target_dump_model.h)
 // --dump-probe all|0xHASH[,...]  with --dump-targets-at: per draw of those pipelines, occlusion counts as run and with
 //               depth / stencil Always and no writes (what the vertex stage covers) into D/present-N/probes.txt
+// --dump-inputs 0xHASH[,...]  with --dump-targets-at: copy what the first draws of those pipelines read (vertex /
+//               index / indirect / bind group buffers) into D/present-N/inputs.txt + inputs/
 // --window      present to a native window (Win32) instead; closing it stops the replay
 // --show-target <selector>  present this render target / texture instead of the swapchain image (read-only
 //               diagnostic for black / garbled screens): <id>, tex:ID, depth:ID, pass:N[:depth], last, cycle, with
@@ -138,6 +140,9 @@ int main(int argc, char** argv) {
         } else if (a == "--dump-probe" && (v = next())) {
             std::string err;
             if (!parse_dump_probe(v, &opts.dump_probe_all, &opts.dump_probe, &err)) return usage();
+        } else if (a == "--dump-inputs" && (v = next())) {
+            std::string err;
+            if (!parse_dump_inputs(v, &opts.dump_inputs, &err)) return usage();
         } else if (a == "--size" && (v = next())) {
             unsigned w = 0, h = 0;
             if (std::sscanf(v, "%ux%u", &w, &h) != 2 || !w || !h) return usage();

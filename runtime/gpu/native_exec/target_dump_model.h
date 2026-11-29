@@ -303,6 +303,16 @@ inline bool parse_dump_probe(const std::string& v, bool* all, std::vector<uint64
     return true;
 }
 
+// --dump-inputs 0x<hash>[,...]: the --dump-probe list without "all" (each dumped draw copies its buffers out).
+inline bool parse_dump_inputs(const std::string& v, std::vector<uint64_t>* hashes, std::string* err) {
+    bool all = false;
+    if (!parse_dump_probe(v, &all, hashes, err) || all) {
+        *err = "--dump-inputs: expected 0x<hash>[,0x<hash>...], got '" + v + "'";
+        return false;
+    }
+    return true;
+}
+
 // --dump-probe: per probed draw of a dumped frame, two occlusion counts in the draw's own pass: the samples that
 // passed with the title's state, and the samples the same draw covers with depth / stencil Always, culling off
 // and no writes (empty fragment stage, write masks 0): what the vertex stage puts on screen. One probes.txt line.
@@ -315,6 +325,61 @@ inline std::string probe_text(uint32_t pass, uint64_t hash, uint64_t passed, uin
                   static_cast<unsigned long long>(hash), static_cast<unsigned long long>(passed),
                   static_cast<unsigned long long>(covered), verdict);
     return buf;
+}
+
+// --dump-inputs: one line of a buffer range a dumped draw's stages read (inputs.txt): its size, how many dwords
+// are non-zero, its dwords read as f32 (NaN / Inf counts, finite min / max) and where a 4x4 f32 matrix sits (16
+// finite floats at a 16-byte offset, not all zero, with a (0,0,0,1) row or column: affine; or a projection's
+// +-1 / 0 pair in the last row or column), at most `max_matrices` offsets.
+inline std::string input_range_stats_text(const uint8_t* p, size_t bytes, size_t max_matrices = 4) {
+    const size_t n = bytes / 4;
+    std::vector<float> f(n);
+    size_t nonzero = 0, nan = 0, inf = 0, finite = 0;
+    float lo = std::numeric_limits<float>::infinity(), hi = -lo;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t w;
+        std::memcpy(&w, p + i * 4, 4);
+        std::memcpy(&f[i], &w, 4);
+        nonzero += w != 0;
+        if (std::isnan(f[i])) ++nan;
+        else if (std::isinf(f[i])) ++inf;
+        else {
+            ++finite;
+            lo = std::min(lo, f[i]);
+            hi = std::max(hi, f[i]);
+        }
+    }
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "%zu B, nonzero dwords %zu/%zu, f32 nan %zu inf %zu", bytes, nonzero, n, nan, inf);
+    std::string s = buf;
+    if (finite) {
+        std::snprintf(buf, sizeof buf, " finite %g..%g", static_cast<double>(lo), static_cast<double>(hi));
+        s += buf;
+    }
+    if (nonzero == 0) s += " ALL ZERO";
+    const auto close_to = [](float v, float want) { return std::fabs(v - want) < 1e-4f; };
+    std::string mats;
+    size_t found = 0;
+    for (size_t at = 0; at + 16 <= n && found < max_matrices; at += 4) {
+        const float* m = &f[at];
+        bool ok = true, any = false;
+        for (int i = 0; i < 16; ++i) {
+            ok = ok && std::isfinite(m[i]) && std::fabs(m[i]) < 1e9f;
+            any = any || m[i] != 0.0f;
+        }
+        if (!ok || !any) continue;
+        const bool row3 = close_to(m[12], 0) && close_to(m[13], 0) && close_to(m[14], 0) && close_to(m[15], 1);
+        const bool col3 = close_to(m[3], 0) && close_to(m[7], 0) && close_to(m[11], 0) && close_to(m[15], 1);
+        const bool proj_row = close_to(m[15], 0) && m[0] != 0.0f && m[5] != 0.0f &&
+                              (close_to(std::fabs(m[14]), 1) || close_to(std::fabs(m[11]), 1));
+        if (!row3 && !col3 && !proj_row) continue;
+        std::snprintf(buf, sizeof buf, "%s+%zu %s", found ? ", " : "", at * 4, proj_row ? "proj" : "affine");
+        mats += buf;
+        ++found;
+        at += 12;  // the next window starts after this matrix
+    }
+    if (found) s += " mat4 at " + mats;
+    return s;
 }
 
 }  // namespace playgta6::gpu::native_exec
