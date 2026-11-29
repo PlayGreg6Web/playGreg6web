@@ -932,6 +932,16 @@ class PlayConvenienceTests(unittest.TestCase):
         self.assertIn("--window", cmd)
         self.assertNotIn("--live-executor", cmd)
 
+    def test_screenshot_at_defaults_dir_to_run_dir(self):
+        cmd = self._dry_command(["--name", "shots", "--", "--live-executor", "--screenshot-at", "10,20"])["command"]
+        shots = cmd[cmd.index("--screenshot-dir") + 1].replace("\\", "/")
+        self.assertTrue(shots.endswith("/shots/screenshots"), shots)
+        self.assertEqual(cmd[cmd.index("--screenshot-at") + 1], "10,20")
+        cmd = self._dry_command(["--", "--live-executor", "--screenshot-at", "10", "--screenshot-dir", "x"])["command"]
+        self.assertEqual(cmd.count("--screenshot-dir"), 1)
+        self.assertEqual(cmd[cmd.index("--screenshot-dir") + 1], "x")
+        self.assertNotIn("--screenshot-dir", self._dry_command(["--live-executor"])["command"])
+
     def test_resolve_live_mode(self):
         class A:
             play = False

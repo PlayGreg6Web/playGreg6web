@@ -1184,6 +1184,9 @@ def _run_locked(args, extra, runner, env, repo, exe, game_dir, build_dir, runs_d
             cmd += ["--present-interval", args.present_interval]
         if args.max_fps:
             cmd += ["--max-fps", str(args.max_fps)]
+    if "--screenshot-at" in extra and "--screenshot-dir" not in extra:
+        # keep the PNGs next to the report (default: %LOCALAPPDATA%/playgta6/screenshots, shared by every run)
+        extra = list(extra) + ["--screenshot-dir", str(run_dir / "screenshots")]
     cmd += extra
 
     for step in plan.steps:

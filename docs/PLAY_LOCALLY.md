@@ -77,7 +77,7 @@ waits interval x vblank between presents, so those menus run at 30 fps like the 
 The active mode shows in the window title (`interval honor|min1`), the overlay (`HONOR` after the present mode) and the boot report
 (`present_pacing.present_interval`).
 
-**Screenshots:** F12 saves the presented frame as a PNG; `--screenshot-at` does it at a chosen time in scripted runs.
+**Screenshots:** F12 saves the presented frame as a PNG; `--screenshot-at N,N,...` does it at chosen present indices (frame numbers, not milliseconds; see `present_pacing.presents` in the boot report) in scripted runs, into `--screenshot-dir` (`tools/run_native_boot.py` defaults it to `<run>/screenshots`; otherwise the folder above). The report's `screenshots_unreached` counts indices the run never got to.
 
 **Saves tools:** `python tools/saves.py list|export|import` lists native saves or moves them as a zip (format in
 [SAVE_ZIP_FORMAT.md](SAVE_ZIP_FORMAT.md)); it reads `%LOCALAPPDATA%\playgta6\saves` by default (older builds used `...\playgta6web\saves`;

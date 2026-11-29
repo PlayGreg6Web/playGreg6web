@@ -12610,6 +12610,8 @@ std::string NativeExecutor::stats_json() const {
     num("screenshots_failed", impl_->shot_failed);
     num("targets_dumped", impl_->dump_saved);
     num("targets_dump_failed", impl_->dump_failed);
+    // --screenshot-at indices the run never reached (they are present indices, not milliseconds)
+    num("screenshots_unreached", impl_->options.screenshot_at.size() - impl_->shot_next);
     num("probes_failed", st.probes_failed);
     num("packet_errors", st.packet_errors);
     num("shader_modules", st.shader_modules);
