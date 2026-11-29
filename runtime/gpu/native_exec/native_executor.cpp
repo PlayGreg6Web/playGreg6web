@@ -448,10 +448,11 @@ struct ShaderEntry {
     mutable bool access_accounted = false;
     mutable std::string frag_mask_ep;
     mutable std::optional<std::optional<uint32_t>> frag_mask_cache;
-    // Parsed vertex-output or fragment-input @location/@interpolate/type summary (interstage_compat.h);
-    // computed once on the shader worker before pack WGSL text is dropped, avoiding pack re-reads.
-    mutable std::string interstage_io_ep;
-    mutable std::optional<interstage::StageIoSummary> interstage_io_cache;
+    // Parsed vertex-output [0] and fragment-input [1] @location/@interpolate/type summaries
+    // (interstage_compat.h); computed once on the shader worker before pack WGSL text is dropped,
+    // so combined VS+FS modules and dropped-text packs never trigger pack re-reads.
+    mutable std::string interstage_io_ep[2];
+    mutable std::optional<interstage::StageIoSummary> interstage_io_cache[2];
     // Worker hand-off (queue thread: `queued`, `accounted`; worker: the results, then `ready`).
     mutable bool queued = false;
     mutable bool accounted = false;  // the worker's timings were folded into the executor stats
@@ -4943,11 +4944,13 @@ struct NativeExecutor::Impl {
             e.frag_mask_cache.emplace(wgsl_fragment_output_mask(e.code, e.frag_mask_ep));
             ++e.worker_scans;
         }
-        if (e.stage == 0 || e.stage == 1) {
-            const bool is_vs = (e.stage == 0);
-            e.interstage_io_ep = e.ep_cache[is_vs ? 0 : 1];
-            e.interstage_io_cache = interstage::extract_stage_io_summary(e.code, is_vs, e.interstage_io_ep);
-            ++e.worker_scans;
+        if (drop_text || e.stage == 0) {
+            e.interstage_io_ep[0] = e.ep_cache[0];
+            e.interstage_io_cache[0] = interstage::extract_stage_io_summary(e.code, true, e.interstage_io_ep[0]);
+        }
+        if (drop_text || e.stage == 1) {
+            e.interstage_io_ep[1] = e.ep_cache[1];
+            e.interstage_io_cache[1] = interstage::extract_stage_io_summary(e.code, false, e.interstage_io_ep[1]);
         }
         e.worker_scan_ns = now_ns() - t1;
         e.worker_code_bytes = e.code.size();
@@ -5194,13 +5197,12 @@ struct NativeExecutor::Impl {
     }
 
     const interstage::StageIoSummary& interstage_io_of(const ShaderEntry& e, bool is_vertex, const std::string& ep) {
-        if (!e.interstage_io_cache || e.interstage_io_ep != ep) {
-            const uint64_t t0 = now_ns();
-            e.interstage_io_ep = ep;
-            e.interstage_io_cache = interstage::extract_stage_io_summary(code_of(e), is_vertex, ep);
-            note_scan(now_ns() - t0);
+        const size_t slot = is_vertex ? 0u : 1u;
+        if (!e.interstage_io_cache[slot] || e.interstage_io_ep[slot] != ep) {
+            e.interstage_io_ep[slot] = ep;
+            e.interstage_io_cache[slot] = interstage::extract_stage_io_summary(code_of(e), is_vertex, ep);
         }
-        return *e.interstage_io_cache;
+        return *e.interstage_io_cache[slot];
     }
 
     struct ResolvedFragmentStage {
