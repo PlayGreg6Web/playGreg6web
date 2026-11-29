@@ -1574,8 +1574,7 @@ struct NativeExecutor::Impl {
                          adapter_limits.maxSamplersPerShaderStage, limits.maxSamplersPerShaderStage,
                          adapter_limits.maxStorageTexturesPerShaderStage, limits.maxStorageTexturesPerShaderStage);
             std::fprintf(stderr,
-                         "[native_exec] texture limits (adapter / device): 1D %u / %u, 2D %u / %u, 3D %u / %u, array layers %u / %u
-",
+                         "[native_exec] texture limits (adapter / device): 1D %u / %u, 2D %u / %u, 3D %u / %u, array layers %u / %u\n",
                          adapter_limits.maxTextureDimension1D, limits.maxTextureDimension1D,
                          adapter_limits.maxTextureDimension2D, limits.maxTextureDimension2D,
                          adapter_limits.maxTextureDimension3D, limits.maxTextureDimension3D,
