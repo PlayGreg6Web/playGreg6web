@@ -641,6 +641,9 @@ void InputScriptPlayer::write(const InputScriptEvent* held) {
     }
     playgta6::os::GameInputReader::write_monotonic(*state_, values);
     writes_.fetch_add(1);
+    if (on_write_) {
+        on_write_();
+    }
 }
 
 void InputScriptPlayer::run() {

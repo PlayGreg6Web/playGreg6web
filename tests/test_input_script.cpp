@@ -302,6 +302,41 @@ void test_title_reads_the_script_through_game_input() {
 }
 
 
+// A scripted tap that is down and up again between two title readings (a slow frame) is still read
+// once, through the press latch the harness samples on every write.
+void test_short_press_survives_a_slow_frame() {
+    namespace scarlett = playgta6::os::scarlett;
+    playgta6::InputState state{};
+    scarlett::set_game_input_state(&state);
+    Pg6IGameInput* gi = nullptr;
+    CHECK(pg6_xbox_GameInputCreate(&gi) == 0);
+    auto read = [&] {
+        Pg6IGameInputReading* r = nullptr;
+        Pg6GameInputGamepadState gp{};
+        if (gi != nullptr && gi->GetCurrentReading(scarlett::kGameInputKindGamepad, nullptr, &r) == 0 && r != nullptr) {
+            r->GetGamepadState(&gp);
+            r->Release();
+        }
+        return gp.buttons;
+    };
+    CHECK(read() == scarlett::gamepad_button::kNone);
+    {
+        playgta6::guest::InputScriptPlayer player({{0, button::kGamepadA, 30}}, &state);
+        player.set_on_write([] { scarlett::sample_game_input_presses(); });
+        player.start();
+        for (int i = 0; i < 400 && player.writes() < 2; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(player.writes() == 2);  // pressed and released before the title read
+    }
+    CHECK(read() == scarlett::gamepad_button::kA);  // the tap is seen once
+    CHECK(read() == scarlett::gamepad_button::kNone);
+    if (gi != nullptr) {
+        gi->Release();
+    }
+    scarlett::set_game_input_state(nullptr);
+}
+
 // record -> replay: the recorded host readings come back identical, in order, at their present index.
 void test_record_replay_round_trip() {
     namespace fs = std::filesystem;
@@ -548,6 +583,7 @@ int main() {
     test_player_waits_for_the_screen();
     test_player_repeat_stops_on_the_target_screen();
     test_title_reads_the_script_through_game_input();
+    test_short_press_survives_a_slow_frame();
     test_record_replay_round_trip();
     test_hardening_and_builtin_presets();
     if (g_failures != 0) {

@@ -2535,6 +2535,9 @@ int main(int argc, char** argv) {
         if (g_options.gpu_capture_start_at_script) {
             script_player->set_on_capture([] { gpu::frame_capture_begin(); });
         }
+        // A scripted tap is shorter than a slow frame (100 ms vs ~450 ms in the scene): latch every
+        // press edge so the title's next GameInput reading still sees it once, as with --host-input.
+        script_player->set_on_write([] { playgta6::os::scarlett::sample_game_input_presses(); });
         script_player->set_log(true);
         script_player->start();
     } else if (g_options.host_input) {

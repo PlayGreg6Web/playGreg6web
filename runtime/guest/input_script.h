@@ -145,6 +145,9 @@ public:
     // Live counters for wait/repeat (without one they see a zero status); the capture step's action.
     void set_status_probe(InputStatusProbe probe) { probe_ = std::move(probe); }
     void set_on_capture(std::function<void()> on_capture) { on_capture_ = std::move(on_capture); }
+    // Called after every write to the state (press, release, recorded reading). The harness samples
+    // the GameInput press latch here, so a press shorter than the title's frame is still read once.
+    void set_on_write(std::function<void()> on_write) { on_write_ = std::move(on_write); }
     // Optional minimum press hold floor (ms) enforced for every Press step (0 = use event hold_ms).
     void set_min_hold_ms(uint64_t min_hold_ms) { min_hold_ms_ = min_hold_ms; }
     // Optional cooperative yield probe: when it returns true (live user input detected),
@@ -173,6 +176,7 @@ private:
     std::vector<InputScriptEvent> events_;
     InputStatusProbe probe_;
     std::function<void()> on_capture_;
+    std::function<void()> on_write_;
     std::function<bool()> live_yield_probe_;
     uint64_t min_hold_ms_ = 0;
     bool log_ = false;
