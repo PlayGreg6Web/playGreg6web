@@ -134,7 +134,8 @@
 //  Xbox-only, meaning not established, recorded without effect: 59, 60, 62 (4 args), 72 (5 args,
 //  query related), 75 (1 arg), 86, 128 (&{1, value}), 129 (value, 1, 1), 131 (register-like
 //  (offset, value, 0, mask): 0xC280/0x20000 per frame, 0xC3C0/0xC380 at creation), 132
-//  ((value, 0, 0, mask)), 142 (value or -1).
+//  ((value, 0, 0, mask)), 142 (value or -1), 101 ((2, 1) before and (2, 0) after a batch of three or
+//  more render-target / depth-stencil clears; a bracket hint, every clear is recorded on its own).
 //
 // Console-native pipelines (slots 57 and 67)
 // ------------------------------------------

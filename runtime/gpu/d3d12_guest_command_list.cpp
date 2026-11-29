@@ -4260,14 +4260,12 @@ constexpr com::MethodDesc kCommandListMethods[] = {
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 90..93
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 94..97
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),                          // 98..100
-    // Slot 101 was hit once late in a browser boot (issue 663) and is UNIDENTIFIED. Public headers cannot name it:
-    // ID3D12GraphicsCommandList..10 end at slot 85, and this table follows the Xbox order (RSSetShadingRate is 126
-    // here, 77 in public; Barrier 146 vs 80). No static call site in the exe applies it to a command list: all 27
-    // `call [vtable+0x328]` sites (22 functions, no register / CFG-indirect forms, none in the bundled DLLs) act on
-    // title objects or the device (device slot 101 = CreateStateObject). So the hit points to a confused or stale
-    // object pointer, not to a missing method. Kept an E_NOTIMPL stub on purpose (logged once with `this` and the
-    // return address, hits counted: com::stub_hits); the call sites' return addresses are in docs/gpu_commands.md.
-    CL::stub("Xbox slot 101 (unidentified)"),                                         // 101
+    // Slot 101 brackets a batch of clears: the render-target clear function (return address 0x1450a6657) calls it
+    // with (2, 1) on the context's command list before three or more ClearRenderTargetView (52) /
+    // ClearDepthStencilView (51) calls and with (2, 0) after them; the result is ignored. The method's name is not
+    // established (no public header has it), and every clear in the bracket is recorded on its own, so it is
+    // recorded without effect (d3d12_xs_xbox.h, docs/gpu_commands.md).
+    CL::method<&H::XboxSlot<101>>("Xbox slot 101 (clear batch bracket)"),             // 101
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 102..105
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 106..109
     CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr), CL::stub(nullptr),       // 110..113
