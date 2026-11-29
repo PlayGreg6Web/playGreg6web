@@ -577,6 +577,12 @@ struct TrackedTexture {
     GpuCreateTexture2Payload create{};
     uint32_t host_floor = 0;
     uint64_t host_saved_bytes = 0;
+    // Submissions on their way to the executor that carry packets for this host-reallocatable texture
+    // (has_create): two queues submit in either order, so the allocation is re-created only while none
+    // holds writes for the current one, and `recreate_submission` (in flight with a re-create) keeps
+    // every other submission's writes out until it is submitted (Device::end_submission).
+    uint32_t inflight_writers = 0;
+    uint64_t recreate_submission = 0;
     bool streamable = false;  // created as a reserved (tiled) resource: unmapped levels are not loaded
     // Submission (Device::begin_submission) that last looked at this texture: a texture bound in
     // several bind groups or lists of one ExecuteCommandLists is read and hashed once.
@@ -1078,7 +1084,8 @@ public:
     void set_detile_fn(DetileFn fn);
     bool sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& encoder);
     // Brackets one ExecuteCommandLists on the calling thread: inside it each tracked texture is
-    // synced at most once (TrackedTexture::synced_submission).
+    // synced at most once (TrackedTexture::synced_submission). end_submission follows the submit
+    // of its packets (TrackedTexture::inflight_writers).
     void begin_submission();
     void end_submission();
     // Marks a texture as the destination of a recorded copy (CopyTextureRegion). The copy writes
@@ -1569,6 +1576,7 @@ private:
         SmallTextureShape shape;    // the small texture pool key (gpu/small_texture_pool.h)
     };
     std::unordered_map<AddressTextureKey, AddressTextureEntry, AddressTextureKeyHash> address_textures_;
+    std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
     uint64_t address_texture_tick_ = 0;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).

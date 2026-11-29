@@ -1011,6 +1011,8 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     TrackedTexture& slot = tracked_textures_[tex.resource_id];
     const TrackedTexture prev = slot;
     slot = tex;
+    slot.inflight_writers = prev.inflight_writers;  // still counted down by their submissions
+    slot.recreate_submission = prev.recreate_submission;
     if (prev.resource_id != 0 && prev.host_floor != 0 && prev.width == tex.width && prev.height == tex.height &&
         prev.mip_levels == tex.mip_levels && prev.dxgi_format == tex.dxgi_format && prev.has_create) {
         // Tracked again after a cap shrink: the host texture is still the shrunk one.
@@ -1096,6 +1098,8 @@ void Device::set_detile_fn(DetileFn fn) {
 namespace {
 std::atomic<uint64_t> g_submissions{0};
 thread_local uint64_t t_submission = 0;  // 0 = outside ExecuteCommandLists
+// Host-reallocatable textures this thread's submission holds packets for (TrackedTexture::inflight_writers).
+thread_local std::vector<uint32_t> t_inflight_textures;
 }  // namespace
 
 void Device::begin_submission() {
@@ -1103,6 +1107,19 @@ void Device::begin_submission() {
 }
 
 void Device::end_submission() {
+    if (!t_inflight_textures.empty()) {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        for (const uint32_t id : t_inflight_textures) {
+            if (const auto it = tracked_textures_.find(id); it != tracked_textures_.end()) {
+                TrackedTexture& cur = it->second;
+                cur.inflight_writers -= std::min(cur.inflight_writers, 1u);
+                if (cur.recreate_submission == t_submission) {
+                    cur.recreate_submission = 0;
+                }
+            }
+        }
+        t_inflight_textures.clear();
+    }
     t_submission = 0;
 }
 
@@ -1851,15 +1868,25 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return false;
         }
         TrackedTexture& cur = it->second;
+        if (cur.recreate_submission != 0 && t_submission != 0) {
+            // Another submission re-created the host texture and is not submitted yet: writes made for
+            // the new allocation could reach the executor first and name levels the old one lacks
+            // (WriteTexture mipLevel out of bounds), or land shifted. A pass after it uploads them.
+            cur.window_dirty = true;
+            cur.view_checked = false;
+            cur.last_upload_hash = 0;
+            return false;
+        }
         if (cur.has_create && cur.host_floor != 0 && !cap_eligible) {
             cap_floor = cur.host_floor;  // a partial pass cannot refill a shrunk host texture: keep it
         }
         if (cur.has_create && cap_eligible && cap_floor != cur.host_floor) {
-            bool change = true;
+            // Not while another submission in flight holds writes made for the current allocation.
+            bool change = cur.inflight_writers == 0;
             const auto chain = [&](uint32_t floor) {
                 return texture_chain_bytes(w, h, 1u, mips, l.block_width, l.block_height, l.block_bytes, floor, layers);
             };
-            if (cap_floor < cur.host_floor) {
+            if (change && cap_floor < cur.host_floor) {
                 // Hysteresis: grow back only while the larger texture still fits the tier its cap came from.
                 const uint64_t extra = chain(cap_floor) - chain(cur.host_floor);
                 change = texture_budget().restore_fits(w, h, mips, cap_floor, extra);
@@ -1994,6 +2021,13 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             ++out;
         }
         staged.erase(out, staged.end());
+        if (cur.has_create && t_submission != 0 && (host_recreate || !staged.empty())) {
+            ++cur.inflight_writers;  // one pass per submission (synced_submission)
+            if (host_recreate) {
+                cur.recreate_submission = t_submission;
+            }
+            t_inflight_textures.push_back(resource_id);
+        }
         held_floor = bridge::held_mip_floor(cur.subresource_hashes, mips, layers, cur.streamable);
         if (cap_floor != 0) {
             held_floor = std::max(held_floor, cap_floor);
@@ -2209,19 +2243,16 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             if (bridge_->is_resource_used_in_frame(cand.resource_id)) {
                 continue;
             }
-            auto victim_it = address_textures_.end();
-            for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
-                if (i->second.id == cand.resource_id) {
-                    victim_it = i;
-                    break;
-                }
-            }
-            if (victim_it == address_textures_.end()) {
+            const auto key_it = address_texture_keys_.find(cand.resource_id);
+            const auto victim_it =
+                key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second) : address_textures_.end();
+            if (victim_it == address_textures_.end() || victim_it->second.id != cand.resource_id) {
                 continue;
             }
             const uint32_t victim = victim_it->second.id;
             const uint64_t victim_bytes = victim_it->second.budget_bytes;
             note_address_texture_evicted(victim_it->first);
+            address_texture_keys_.erase(victim);
             address_textures_.erase(victim_it);
             untrack_guest_texture(victim);
             if (victim_bytes != 0) {
@@ -2278,9 +2309,11 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
                 std::lock_guard<std::mutex> tracked_lock(tracked_textures_mutex_);
                 const auto t = tracked_textures_.find(victim.id);
                 victim.shrunk =
-                    t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0);
+                    t != tracked_textures_.end() && (t->second.host_floor != 0 || t->second.host_saved_bytes != 0 ||
+                                                     t->second.recreate_submission != 0);
             }
             note_address_texture_evicted(oldest->first);
+            address_texture_keys_.erase(victim.id);
             address_textures_.erase(oldest);
             untrack_guest_texture(victim.id);
             victims.push_back(victim);
@@ -2452,6 +2485,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     }
 
     address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
+    address_texture_keys_[id] = key;
     texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true);
     return id;
 }

@@ -1612,7 +1612,6 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
             resolved[i]->append_submission(parts[i + 1], &state_diags);
         }
     }
-    device_->end_submission();
     write_batch.reset();
     std::vector<std::pair<const uint8_t*, size_t>> spans;
     for (const CommandEncoder& e : parts) {
@@ -1632,6 +1631,7 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
         device_->submit_parts(ordered);
     }
+    device_->end_submission();  // after the submit: its texture writes are in the executor's stream
     for (CommandList* list : resolved) {
         list->apply_immediate_writes();
     }
