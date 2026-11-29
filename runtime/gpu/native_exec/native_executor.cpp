@@ -2272,6 +2272,13 @@ struct NativeExecutor::Impl {
         std::vector<uint32_t> slots;
         std::optional<TargetRef> depth;
         DumpCounters at;                 // counters when the pass began
+        bool same_targets(const DumpPass& o) const {
+            auto same = [](const TargetRef& a, const TargetRef& b) { return a == b && a.mip == b.mip && a.layer == b.layer; };
+            if (colors.size() != o.colors.size() || slots != o.slots || depth.has_value() != o.depth.has_value()) return false;
+            for (size_t i = 0; i < colors.size(); ++i)
+                if (!same(colors[i], o.colors[i])) return false;
+            return !depth || same(*depth, *o.depth);
+        }
     };
     std::vector<DumpPass> dump_passes;   // the render passes of the frame being dumped
     struct DumpStorage {
@@ -2280,6 +2287,17 @@ struct NativeExecutor::Impl {
         uint32_t after_pass = 0;  // the number of render passes begun before the first dispatch that wrote it
     };
     std::vector<DumpStorage> dump_storage;  // storage textures written by the frame's dispatches
+    // Targets reused later in the frame end up holding the last writer's values, so the end-of-frame copies alone
+    // cannot show what an earlier stage produced: each run of passes drawing to the same attachments is also
+    // copied when it ends (the next pass draws elsewhere), with the storage textures written since the last run end.
+    struct DumpJob;
+    struct DumpRunEnd {
+        uint32_t pass = 0;  // the run's last pass
+        std::string label;
+        std::shared_ptr<DumpJob> job;
+    };
+    std::vector<DumpRunEnd> dump_run_ends;
+    std::vector<DumpStorage> dump_run_storage;  // storage written since the last run end
     DumpCounters frame_start_counters;      // the counters when the frame being built began
     wgpu::RenderPipeline dump_pipe[3];  // 2d, multisampled, 3d
     wgpu::BindGroupLayout dump_bgl[3];
@@ -2305,6 +2323,31 @@ struct NativeExecutor::Impl {
         dump_passes.push_back(std::move(d));
     }
 
+    // Called with no pass open once a new pass was noted: when it draws to other attachments than the pass
+    // before, that run of passes ended and its targets (and the storage written since the last run end) are
+    // copied now, before a later pass can overwrite them.
+    void dump_note_run_end(wgpu::CommandEncoder& enc) {
+        if (!dump_wanted_now() || dump_passes.size() < 2) return;
+        const uint32_t p = static_cast<uint32_t>(dump_passes.size() - 2);
+        const DumpPass& d = dump_passes[p];
+        if (d.same_targets(dump_passes.back())) return;
+        auto add = [&](const TargetRef& ref, const std::string& label, const char* kind, uint32_t slot) {
+            if (dump_run_ends.size() >= 512) return;
+            auto j = std::make_shared<DumpJob>();
+            j->stem = "end-" + target_dump_stem(p, ref.id, kind, slot);
+            encode_dump_job(enc, ref, kind, j.get());
+            dump_run_ends.push_back(DumpRunEnd{p, label, std::move(j)});
+        };
+        for (size_t c = 0; c < d.colors.size(); ++c)
+            add(d.colors[c], "colour " + std::to_string(d.slots[c]), "", d.slots[c]);
+        if (d.depth) add(*d.depth, "depth", "depth", 0);
+        for (const DumpStorage& s : dump_run_storage) {
+            const uint32_t id = dump_tex_id(s.res);
+            if (id) add(TargetRef{id, false, s.mip, s.layer}, "storage", "storage", 0);
+        }
+        dump_run_storage.clear();
+    }
+
     template <class Enc>
     void dump_note_dispatch(const Enc& e) {
         if (!dump_wanted_now()) return;
@@ -2318,6 +2361,12 @@ struct NativeExecutor::Impl {
                 if (!seen && dump_storage.size() < 256)
                     dump_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
                                                        static_cast<uint32_t>(dump_passes.size())});
+                bool pending = false;
+                for (const DumpStorage& s : dump_run_storage)
+                    pending = pending || (s.res == u.res && s.mip == u.mip_base && s.layer == u.layer_base);
+                if (!pending && dump_run_storage.size() < 64)
+                    dump_run_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
+                                                           static_cast<uint32_t>(dump_passes.size())});
             }
         }
     }
@@ -2485,6 +2534,12 @@ struct NativeExecutor::Impl {
                                    job_for(d.colors[c], target_dump_stem(static_cast<uint32_t>(p), d.colors[c].id, "", d.slots[c]), ""));
             if (d.depth)
                 df->head.push_back("  depth " + job_for(*d.depth, target_dump_stem(static_cast<uint32_t>(p), d.depth->id, "depth", 0), "depth"));
+            for (DumpRunEnd& r : dump_run_ends) {
+                if (r.pass != p || !r.job) continue;
+                df->head.push_back("  at run end: " + r.label + " @" + std::to_string(df->jobs.size()));
+                df->jobs.push_back(std::move(*r.job));
+                r.job.reset();
+            }
             work(static_cast<uint32_t>(p + 1));
         }
         for (const DumpStorage& s : dump_storage) {
@@ -3622,6 +3677,8 @@ struct NativeExecutor::Impl {
         frame_pass_count = 0;
         dump_passes.clear();
         dump_storage.clear();
+        dump_run_ends.clear();
+        dump_run_storage.clear();
         dump_work.clear();
         dump_sampled.clear();
         if (!options.dump_targets_at.empty()) frame_start_counters = dump_counters_now();
@@ -9041,6 +9098,7 @@ struct NativeExecutor::Impl {
         }
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
         e.end_active();
+        if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
         refresh_depth_twins(e.enc, &e);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);

@@ -5839,6 +5839,8 @@ void test_pipeline_pass_formats(NativeExecutor& ex) {
 
 // --dump-targets-at: at present 1 every render target of the frame is written as a PNG with an index line; a
 // cleared-black target is reported BLACK, a green one ok and green in its PNG, a depth target through its twin.
+// Each run of passes is also copied when it ends: tex 100, green in pass 0 and cleared black again in pass 3,
+// is BLACK at the end of the frame but green in pass 0's run-end copy.
 void test_dump_targets() {
     const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_dump_targets_gpu_test";
     std::error_code ec;
@@ -5873,25 +5875,30 @@ void test_dump_targets() {
         dp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
         dp.depth_stencil.depth_clear_value = 0.5f;
         end_pass(e, dp);
-        end_pass(e, swapchain_pass(GpuLoadOp::Clear, 1, 0, 0, 1));  // pass 3: the swapchain
+        end_pass(e, texture_pass(100, 0, 0, 0, 0));                 // pass 3: tex 100 again, black
+        end_pass(e, swapchain_pass(GpuLoadOp::Clear, 1, 0, 0, 1));  // pass 4: the swapchain
         e.present();
         run(*ex, e);
     }
     ex->wait_idle();
-    CHECK(ex->stats().targets_dumped == 3 && ex->stats().targets_dump_failed == 0);
+    CHECK(ex->stats().targets_dumped == 7 && ex->stats().targets_dump_failed == 0);  // 3 at frame end + 4 run ends
     CHECK(frame_is(*ex, {0, 0, 255, 255}));  // the guest's frame is untouched
     std::ifstream idx(dir / "present-1" / "index.txt", std::ios::binary);
     const std::string text((std::istreambuf_iterator<char>(idx)), std::istreambuf_iterator<char>());
-    CHECK(text.find("present 1: 4 render passes") == 0);
-    CHECK(text.find("pass 3 (swapchain)") != std::string::npos);
+    CHECK(text.find("present 1: 5 render passes") == 0);
+    CHECK(text.find("pass 4 (swapchain)") != std::string::npos);
     const size_t p0 = text.find("colour 0 tex 100 rgba8unorm 64x32");
-    CHECK(p0 != std::string::npos && text.find("FLAT", p0) < text.find('\n', p0));
+    CHECK(p0 != std::string::npos && text.find("BLACK", p0) < text.find('\n', p0));
+    const size_t r0 = text.find("at run end: colour 0 tex 100 rgba8unorm 64x32");
+    CHECK(r0 != std::string::npos && r0 < text.find("pass 1:") && text.find("FLAT", r0) < text.find('\n', r0));
+    const size_t r3 = text.find("at run end: colour 0 tex 100 ", text.find("pass 3:"));
+    CHECK(r3 != std::string::npos && text.find("BLACK", r3) < text.find('\n', r3));
     const size_t p1 = text.find("colour 0 tex 101 ");
     CHECK(p1 != std::string::npos && text.find("BLACK", p1) < text.find('\n', p1));
     const size_t p2 = text.find("depth tex 103 depth");
     CHECK(p2 != std::string::npos && text.find("rgb max 0.5", p2) < text.find('\n', p2));
     CHECK(text.find("pass-002-tex-103-depth.png") != std::string::npos);
-    std::ifstream in(dir / "present-1" / "pass-000-tex-100.png", std::ios::binary);
+    std::ifstream in(dir / "present-1" / "end-pass-000-tex-100.png", std::ios::binary);
     std::vector<uint8_t> png((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     uint32_t w = 0, h = 0;
     std::vector<uint8_t> rgb;
