@@ -2393,7 +2393,7 @@ struct NativeExecutor::Impl {
     }
 
     template <class Enc>
-    void dump_note_work(const Enc& e, bool dispatch) {
+    void dump_note_work(const Enc& e, bool dispatch, const std::string& args = {}) {
         if (!dump_wanted_now() || dump_work.size() >= 4000) return;
         uint64_t hash = 0;
         if (dispatch) {
@@ -2406,6 +2406,7 @@ struct NativeExecutor::Impl {
         char buf[64];
         std::snprintf(buf, sizeof buf, "%s 0x%016llx", dispatch ? "dispatch" : "draw", static_cast<unsigned long long>(hash));
         std::string s = buf;
+        if (!args.empty()) s += " " + args;  // the draw's kind and counts
         for (uint32_t g = 0; g < Enc::kBindSlots; ++g) {
             if (!(e.want_mask & (1u << g))) continue;
             const auto& u = e.want[g].usage;
@@ -9461,7 +9462,8 @@ struct NativeExecutor::Impl {
                 e.rpass.Draw(d->vertex_count, clamp_draw_instances(d->vertex_count, d->instance_count), d->first_vertex,
                              d->first_instance);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty())
+                    dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
             }
         } else if (const auto* di = std::get_if<DrawIndexedCmd>(&cmd)) {
             e.had_explicit_compute = false;
@@ -9472,7 +9474,8 @@ struct NativeExecutor::Impl {
                 e.rpass.DrawIndexed(di->index_count, clamp_draw_instances(di->index_count, di->instance_count),
                                     di->first_index, di->base_vertex, di->first_instance);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty())
+                    dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
             }
         } else if (const auto* in = std::get_if<IndirectCmd>(&cmd)) {
             auto it = buffers.find(in->id);
@@ -9496,7 +9499,7 @@ struct NativeExecutor::Impl {
                 if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
                 else e.rpass.DrawIndirect(it->second.buffer, in->offset);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
             }
         } else if (const auto* sc = std::get_if<SetComputePipelineCmd>(&cmd)) {
