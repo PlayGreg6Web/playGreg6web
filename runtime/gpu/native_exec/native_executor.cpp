@@ -9353,27 +9353,7 @@ struct NativeExecutor::Impl {
                 return;
             }
             if (in->kind == 2) {
-                if (e.compute_quarantined_hash) {
-                    note_quarantined(e.compute_quarantined_hash, true);
-                    return;
-                }
-                if (e.had_explicit_compute && !e.compute_valid && (e.compute_pending || e.compute_failed)) {
-                    // As a direct dispatch: no pipeline was set (still compiling past the budget / failed).
-                    ++stats.dispatches_skipped;
-                    if (e.compute_failed) note_pipeline_failed(e.compute_pending_hash, true);
-                    else note_pipeline_pending(e.compute_pending_hash, true);
-                    return;
-                }
-                if (invalid_binds_block(e, true)) return;
-                e.ensure_compute();
-                restore_compute_pipeline(e);
-                bind_compute_fit_dummies(e);
-                flush_binds(e);
-                resolve_buffer_aliases(e);
-                if (compute_scope_blocked(e)) {
-                    alias_post_dispatch(e);
-                    return;
-                }
+                if (dispatch_pipeline_skipped(e) || !prepare_dispatch(e)) return;
                 e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
                 ++stats.dispatches;
                 ++sub_indirect;
@@ -9424,16 +9404,7 @@ struct NativeExecutor::Impl {
                 e.seg_switch(hit != compute_hash.end() ? hit->second : 0, d3d12_guest::GpuPassKind::Compute);
             }
         } else if (const auto* dc = std::get_if<DispatchCmd>(&cmd)) {
-            if (e.had_explicit_compute && e.compute_quarantined_hash) {
-                note_quarantined(e.compute_quarantined_hash, true);
-                return;
-            }
-            if (e.had_explicit_compute && !e.compute_valid) {
-                ++stats.dispatches_skipped;
-                if (e.compute_failed) note_pipeline_failed(e.compute_pending_hash, true);
-                else if (e.compute_pending) note_pipeline_pending(e.compute_pending_hash, true);
-                return;
-            }
+            if (dispatch_pipeline_skipped(e)) return;
             // validateComputeDispatch
             if (dc->x == 0 || dc->y == 0 || dc->z == 0) {
                 ++stats.dispatches_skipped;
@@ -9447,17 +9418,7 @@ struct NativeExecutor::Impl {
                 z = std::min(z, max_workgroups_per_dim);
             }
             if (clamp_dispatch_groups(&x, &y, &z)) ++stats.dispatches_clamped;
-            remap_before_dispatch(e);
-            if (invalid_binds_block(e, true)) return;
-            e.ensure_compute();
-            restore_compute_pipeline(e);
-            bind_compute_fit_dummies(e);
-            flush_binds(e);
-            resolve_buffer_aliases(e);
-            if (compute_scope_blocked(e)) {
-                alias_post_dispatch(e);
-                return;
-            }
+            if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
             if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
@@ -11236,6 +11197,39 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const RemapResult r = get_remapped(e, true, remap.compute_pipe, mit->second, src.id, src.desc, src.dyn);
         if (r.status == RemapResult::Status::Ok) apply_remapped(e, r);
         else if (r.status == RemapResult::Status::Invalid) e.invalid_binds |= 1u;
+    }
+
+    // Direct and indirect dispatches share these two steps. A dispatch is dropped before anything is encoded when
+    // its compute shader is quarantined or its pipeline was not set (unknown, still compiling past the budget,
+    // failed).
+    bool dispatch_pipeline_skipped(Encoder& e) {
+        if (e.had_explicit_compute && e.compute_quarantined_hash) {
+            note_quarantined(e.compute_quarantined_hash, true);
+            return true;
+        }
+        if (e.had_explicit_compute && !e.compute_valid) {
+            ++stats.dispatches_skipped;
+            if (e.compute_failed) note_pipeline_failed(e.compute_pending_hash, true);
+            else if (e.compute_pending) note_pipeline_pending(e.compute_pending_hash, true);
+            return true;
+        }
+        return false;
+    }
+    // The group 0 remap, then the bind groups and buffer aliases, in the order both dispatch kinds need them.
+    // False = the dispatch is dropped (blocked binds or compute scope).
+    bool prepare_dispatch(Encoder& e) {
+        remap_before_dispatch(e);
+        if (invalid_binds_block(e, true)) return false;
+        e.ensure_compute();
+        restore_compute_pipeline(e);
+        bind_compute_fit_dummies(e);
+        flush_binds(e);
+        resolve_buffer_aliases(e);
+        if (compute_scope_blocked(e)) {
+            alias_post_dispatch(e);
+            return false;
+        }
+        return true;
     }
 
     // ---- GPU pass timestamps (gpu_timer.js, #1608) ----

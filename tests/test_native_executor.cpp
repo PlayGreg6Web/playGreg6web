@@ -1176,6 +1176,73 @@ void test_auto_layout_remap(NativeExecutor& ex) {
     CHECK(s.device_errors == before.device_errors);
 }
 
+// An indirect dispatch takes the same pre-dispatch steps as a direct one. The group 0 remap runs for it (binding 0
+// of the title's layout serves binding 3 of the shader, at the dynamic offset), and it is dropped, not run on the
+// previous pipeline, when the pipeline the title bound is not usable (here: an unknown pipeline ID).
+void test_indirect_dispatch_remaps_and_skips_invalid_pipeline(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(41000, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 512);
+    setup.create_buffer(41001, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, 12);
+    const uint32_t args[3] = {1, 1, 1};
+    setup.write_buffer(41001, 0, args, 12);
+    setup.create_shader_module(41002, GpuShaderStage::Compute, kComputeBinding3);
+    GpuBindGroupLayoutEntry le = layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1);
+    le.flags = 1;  // hasDynamicOffset
+    create_layouts(setup, 41003, 41004, {le});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 41005;
+    cp.cs_module_id = 41002;
+    cp.pipeline_layout_id = 41004;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::Buffer, 41000);
+    be.size = 16;
+    create_bind_group(setup, 41006, 41003, {be});
+    run(ex, setup);
+
+    // Group 0 comes before the pipeline, so the remap is deferred to the dispatch (remap_before_dispatch).
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    std::vector<uint8_t> sb;
+    append(sb, GpuSetBindGroup2Payload{0, 41006, 1, 0});
+    append(sb, uint32_t{256});
+    emit(frame, GpuOpcode::SetBindGroup2, sb);
+    frame.set_compute_pipeline(41005);
+    frame.indirect(GpuOpcode::DispatchIndirect, 41001, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(41000, 256, 16, &out, &err));
+    const uint32_t want[4] = {2, 5, 8, 11};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    const ExecutorStats mid = ex.stats();
+    CHECK(mid.auto_layout_remap_pipelines == before.auto_layout_remap_pipelines + 1);
+    CHECK(mid.remapped_bind_groups == before.remapped_bind_groups + 1);
+    CHECK(mid.remap_dynamic_offsets == before.remap_dynamic_offsets + 1);
+    CHECK(mid.dispatches == before.dispatches + 1);
+    CHECK(mid.device_errors == before.device_errors);
+
+    // The title now binds a pipeline that does not exist: the indirect dispatch is skipped and counted, not run on
+    // the earlier pipeline (still the one Dawn has set in the pass).
+    gpu::CommandEncoder skip;
+    skip.begin_frame();
+    skip.set_compute_pipeline(41005);
+    emit(skip, GpuOpcode::SetBindGroup2, sb);
+    skip.dispatch_compute(1, 1, 1);
+    skip.set_compute_pipeline(41999);
+    skip.indirect(GpuOpcode::DispatchIndirect, 41001, 0);
+    skip.present();
+    run(ex, skip);
+    ex.wait_idle();
+    const ExecutorStats after = ex.stats();
+    CHECK(after.dispatches == mid.dispatches + 1);
+    CHECK(after.dispatches_skipped == mid.dispatches_skipped + 1);
+    CHECK(after.device_errors == mid.device_errors);
+}
+
 // A compute WGSL that binds @group(3) (as the pack's mesh-to-compute translations do) under a title
 // layout with group 0 only: the layout is fitted (group 3 from the WGSL), the pipeline compiles, a
 // pass that does not bind group 3 gets a dummy there, and one that binds its own group 3 keeps it.
@@ -6526,6 +6593,7 @@ int main() {
     test_invalid_bind_group_skipped(*ex);
     test_compute(*ex);
     test_auto_layout_remap(*ex);
+    test_indirect_dispatch_remaps_and_skips_invalid_pipeline(*ex);
     test_layout_fit_missing_group(*ex);
     test_layout_fit_over_limits(*ex);
     test_layout_fit_unused_group_over_limits(*ex);
