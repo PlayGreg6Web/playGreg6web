@@ -62,6 +62,7 @@
   const packetCodec = resolveSiblingModule('PlayGta6RenderPassPacketCodec', './render_pass_packet_codec.js') || {};
   const pipelineCodec = resolveSiblingModule('PlayGta6PipelinePacketCodec', './pipeline_packet_codec.js') || {};
   const bindGroupCodec = resolveSiblingModule('PlayGta6BindGroupPacketCodec', './bind_group_packet_codec.js') || {};
+  const attachmentProxyMod = resolveSiblingModule('PlayGta6AttachmentProxyPlanner', './attachment_proxy_planner.js') || null;
 
   const {
     TEXTURE_FORMAT_NAMES,
@@ -228,9 +229,9 @@
   const dummyResourceCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'dummyResource');
   const fallbackResourceForLayoutEntryCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'fallbackResourceForLayoutEntry');
   const buildAllDummyEntriesForLayoutCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'buildAllDummyEntriesForLayout');
-  const createBindGroupCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'createBindGroup');
   const evictPaddedBuffersForSourceCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'evictPaddedBuffersForSource');
   const syncPaddedBuffersForWriteCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'syncPaddedBuffersForWrite');
+  const createBindGroupCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'createBindGroup');
   const sanitizeExplicitDynamicOffsetsCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'sanitizeExplicitDynamicOffsets');
   const setBindGroupCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'setBindGroup');
   const createSamplerCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'createSampler');
@@ -555,11 +556,22 @@ class BeginRenderPassCommand {
   }
   run(ctl) {
     const h = this._handler;
+    // End any active pass and flush pending attachment proxy copies before emitting new proxy
+    // pre-copies on ctl.encoder (WebGPU forbids copyTextureToTexture while a pass is open).
+    if (ctl && ctl.pass && typeof ctl.endPass === 'function') {
+      ctl.endPass();
+    }
+    h._flushActivePassProxies(ctl && ctl.encoder);
     const desc = h.buildRenderPassDescriptor(this._decoded, this._resolvers, ctl);
     const refSize = h._lastPassReferenceSize;
     h._lastPassReferenceSize = null;
+    const pendingProxies = h._pendingPassProxies;
+    const pendingRenderArea = h._pendingPassRenderArea;
+    h._pendingPassProxies = null;
+    h._pendingPassRenderArea = null;
     h._activePass = null;
     h._activePassTargetSize = null;
+    h._activePassRenderArea = null;
     let hasColor = false;
     const colorAtts = desc.colorAttachments;
     if (Array.isArray(colorAtts)) {
@@ -586,10 +598,32 @@ class BeginRenderPassCommand {
     const pass = ctl.beginRenderPass(desc);
     const activePass = pass || ctl.pass || null;
     h._activePass = activePass;
-    h._resetPassState(activePass);
+    h._activePassProxies = pendingProxies;
+    h._activePassRenderArea = pendingRenderArea;
+    const ps = h._resetPassState(activePass);
     h._activePassTargetSize =
+      pendingRenderArea ||
       refSize ||
       (this._targetIsSwapchain ? h._resolveSwapchainSize(ctl) : this._staticTargetSize);
+    if (
+      pendingRenderArea &&
+      activePass &&
+      typeof activePass.setScissorRect === 'function' &&
+      (!refSize ||
+        pendingRenderArea.width < refSize.width ||
+        pendingRenderArea.height < refSize.height)
+    ) {
+      activePass.setScissorRect(0, 0, pendingRenderArea.width, pendingRenderArea.height);
+      ps.hasScissor = true;
+      ps.scX = 0;
+      ps.scY = 0;
+      ps.scW = pendingRenderArea.width;
+      ps.scH = pendingRenderArea.height;
+      ps.scRawX = 0;
+      ps.scRawY = 0;
+      ps.scRawW = pendingRenderArea.width;
+      ps.scRawH = pendingRenderArea.height;
+    }
   }
 }
 
@@ -812,8 +846,27 @@ class RenderStatePackets {
     this.textureMeta = new Map(); // textureId -> { id, requestedFormat, format, bcFallback, usage, width, height }
     this.dummies = new Map();
     this._interstageFsModules = new Map();
+    this._interstageCompatCache = new Map();
     this._paddedBufferCache = new Map();
     this._paddedBuffersBySourceId = new Map();
+    this._attachmentProxyPlanner =
+      attachmentProxyMod && typeof attachmentProxyMod.AttachmentProxyPlanner === 'function'
+        ? new attachmentProxyMod.AttachmentProxyPlanner({
+            maxEntries:
+              Number.isInteger(options.maxAttachmentProxyTextures) &&
+              options.maxAttachmentProxyTextures > 0
+                ? options.maxAttachmentProxyTextures
+                : 32,
+            retireTexture:
+              processor && typeof processor._retireOrDestroyGpuResource === 'function'
+                ? (tex) => processor._retireOrDestroyGpuResource(tex, 0)
+                : null,
+          })
+        : null;
+    this._activePassProxies = null;
+    this._activePassRenderArea = null;
+    this._pendingPassProxies = null;
+    this._pendingPassRenderArea = null;
     this.emptyLayout = null;
     this.emptyFragment = null;
     this.stats = { packets: 0, errors: 0 };
@@ -849,6 +902,7 @@ class RenderStatePackets {
       clampedScissors: 0,
       strippedNonBlendableBlends: 0,
       sanitizedAttachments: 0,
+      attachmentProxiesUsed: 0,
       elidedViewportSets: 0,
       elidedScissorSets: 0,
       elidedBlendConstantSets: 0,
@@ -873,6 +927,7 @@ class RenderStatePackets {
       interstagePatchedPipelines: 0,
       interstageLocationRemapFixes: 0,
       interstageRemapCacheHits: 0,
+      writeMasksCleared: 0,
       undersizedBufferZeroPads: 0,
       paddedBufferWriteSyncs: 0,
     };
@@ -901,8 +956,10 @@ class RenderStatePackets {
       _wgpuMeta: { kind: 'endRenderPass' },
       run: (ctl) => {
         if (ctl.passKind === 'render') ctl.endPass();
+        this._flushActivePassProxies(ctl && ctl.encoder);
         this._activePass = null;
         this._activePassTargetSize = null;
+        this._activePassRenderArea = null;
         this._lastPassReferenceSize = null;
         this._resetPassState(null);
       },
@@ -1069,6 +1126,7 @@ class RenderStatePackets {
       clampedScissors: this.telemetry.clampedScissors,
       strippedNonBlendableBlends: this.telemetry.strippedNonBlendableBlends,
       sanitizedAttachments: this.telemetry.sanitizedAttachments,
+      attachmentProxiesUsed: this.telemetry.attachmentProxiesUsed,
       elidedViewportSets: this.telemetry.elidedViewportSets,
       elidedScissorSets: this.telemetry.elidedScissorSets,
       elidedBlendConstantSets: this.telemetry.elidedBlendConstantSets,
@@ -1093,6 +1151,7 @@ class RenderStatePackets {
       interstagePatchedPipelines: this.telemetry.interstagePatchedPipelines,
       interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
       interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
+      writeMasksCleared: this.telemetry.writeMasksCleared,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
     };
@@ -1127,6 +1186,7 @@ class RenderStatePackets {
       clampedScissors: this.telemetry.clampedScissors,
       strippedNonBlendableBlends: this.telemetry.strippedNonBlendableBlends,
       sanitizedAttachments: this.telemetry.sanitizedAttachments,
+      attachmentProxiesUsed: this.telemetry.attachmentProxiesUsed,
       elidedViewportSets: this.telemetry.elidedViewportSets,
       elidedScissorSets: this.telemetry.elidedScissorSets,
       elidedBlendConstantSets: this.telemetry.elidedBlendConstantSets,
@@ -1151,6 +1211,7 @@ class RenderStatePackets {
       interstagePatchedPipelines: this.telemetry.interstagePatchedPipelines,
       interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
       interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
+      writeMasksCleared: this.telemetry.writeMasksCleared,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       warnings: this._snapshotWarnings(),
@@ -1554,7 +1615,15 @@ class RenderStatePackets {
       this._textureViewOwners.clear();
       this.dummies.clear();
       this._interstageFsModules.clear();
+      this._interstageCompatCache.clear();
       this._clearPaddedBufferCache();
+      if (this._attachmentProxyPlanner && typeof this._attachmentProxyPlanner.onDeviceLost === 'function') {
+        this._attachmentProxyPlanner.onDeviceLost();
+      }
+      this._activePassProxies = null;
+      this._activePassRenderArea = null;
+      this._pendingPassProxies = null;
+      this._pendingPassRenderArea = null;
       this.layoutsByContent.clear();
       this.remappedBindGroups.clear();
       this._lastRemappedBgKey = null;
@@ -1652,6 +1721,17 @@ class RenderStatePackets {
     return getOrCreatePresentXPlaneBindGroupCodec(this, params, out);
   }
 
+  _flushActivePassProxies(encoder) {
+    const proxies = this._activePassProxies;
+    if (!proxies) return 0;
+    this._activePassProxies = null;
+    this._activePassRenderArea = null;
+    if (this._attachmentProxyPlanner && encoder) {
+      return this._attachmentProxyPlanner.flushPassProxies(encoder, proxies);
+    }
+    return 0;
+  }
+
   _clearPaddedBufferCache() {
     if (this._paddedBuffersBySourceId) {
       this._paddedBuffersBySourceId.clear();
@@ -1693,7 +1773,15 @@ class RenderStatePackets {
     this._releaseFramePools();
     this.dummies.clear();
     this._interstageFsModules.clear();
+    this._interstageCompatCache.clear();
     this._clearPaddedBufferCache();
+    if (this._attachmentProxyPlanner && typeof this._attachmentProxyPlanner.reset === 'function') {
+      this._attachmentProxyPlanner.reset();
+    }
+    this._activePassProxies = null;
+    this._activePassRenderArea = null;
+    this._pendingPassProxies = null;
+    this._pendingPassRenderArea = null;
     this.emptyLayout = null;
     this.emptyFragment = null;
     this._activePass = null;
@@ -1704,6 +1792,9 @@ class RenderStatePackets {
 
   destroy() {
     this.reset();
+    if (this._attachmentProxyPlanner && typeof this._attachmentProxyPlanner.destroy === 'function') {
+      this._attachmentProxyPlanner.destroy();
+    }
     this.bindGroupLayouts.clear();
     this.pipelineLayouts.clear();
     this.pipelineLayoutMeta.clear();
@@ -3639,6 +3730,77 @@ class RenderStatePackets {
         'rp-depth-swapchain',
         'render pass: dropped swapchain texture bound as depthStencilAttachment'
       );
+    }
+    this._pendingPassProxies = null;
+    this._pendingPassRenderArea = null;
+    if (
+      this._attachmentProxyPlanner &&
+      ctl &&
+      ctl.encoder &&
+      descriptor.depthStencilAttachment &&
+      depthStencilSize &&
+      depthStencilSize.width > 0 &&
+      depthStencilSize.height > 0
+    ) {
+      let hasSizeMismatch = false;
+      for (let i = 0; i < colorCount; i += 1) {
+        const cSz = colorSizes[i];
+        if (
+          colorAttachments[i] &&
+          cSz &&
+          (cSz.width !== depthStencilSize.width || cSz.height !== depthStencilSize.height)
+        ) {
+          hasSizeMismatch = true;
+          break;
+        }
+      }
+      if (hasSizeMismatch) {
+        const proxySlots = new Array(colorCount);
+        for (let i = 0; i < colorCount; i += 1) {
+          const c = decoded.colors[i];
+          const att = colorAttachments[i];
+          const cSz = colorSizes[i];
+          if (!c || !att || !cSz) {
+            proxySlots[i] = null;
+            continue;
+          }
+          const isSwap = c.textureId === SWAPCHAIN_TEXTURE_ID;
+          const full = isSwap ? null : this._resolveTextureMetaFull(c.textureId, this._scratchTexMeta);
+          proxySlots[i] = {
+            textureId: c.textureId,
+            swapchain: isSwap,
+            texture: full ? full.texture : null,
+            width: cSz.width,
+            height: cSz.height,
+            dimension: full ? full.dimension : null,
+            sampleCount: colorSampleCounts[i],
+            textureFormat: full ? full.format : colorFormats[i],
+            viewFormat: colorFormats[i],
+            usage: full ? full.usage : null,
+            mipLevel: c.view && typeof c.view.baseMipLevel === 'number' ? c.view.baseMipLevel : 0,
+            arrayLayer: c.view && typeof c.view.baseArrayLayer === 'number' ? c.view.baseArrayLayer : 0,
+            loadOp: att.loadOp,
+            storeOp: att.storeOp,
+          };
+        }
+        const proxyResult = this._attachmentProxyPlanner.preparePassProxies(
+          this.device,
+          ctl.encoder,
+          descriptor,
+          proxySlots,
+          depthStencilSize,
+          colorSizes
+        );
+        if (proxyResult) {
+          this._pendingPassProxies = proxyResult.proxies;
+          this._pendingPassRenderArea = proxyResult.renderArea;
+          this.telemetry.attachmentProxiesUsed += proxyResult.proxiedCount;
+          this._recordTelemetryWarningOnce(
+            `rp-attachment-proxy:${proxyResult.passSize.width}x${proxyResult.passSize.height}:${proxyResult.renderArea.width}x${proxyResult.renderArea.height}`,
+            `render pass: proxied ${proxyResult.proxiedCount} mismatched color attachment(s) to depth size ${proxyResult.passSize.width}x${proxyResult.passSize.height} (render area ${proxyResult.renderArea.width}x${proxyResult.renderArea.height})`
+          );
+        }
+      }
     }
     this._scratchAttachmentSizes.colors = colorSizes;
     this._scratchAttachmentSizes.colorSampleCounts = colorSampleCounts;

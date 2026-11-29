@@ -1034,7 +1034,8 @@
             const bufferCount = Math.min(view.getUint32(keyBase + 172, true), 8);
             const vertexStride = bufferCount > 0 ? view.getUint32(keyBase + 180, true) : 0;
 
-            processor._pipelineMeta.set(id, {
+            const prevMeta = processor._pipelineMeta.get(id) || null;
+            const nextMeta = {
               id,
               vsShaderId,
               fsShaderId,
@@ -1048,7 +1049,11 @@
               usesFallbackShader,
               expectsGroup0,
               fallbackProfile: effectiveFallbackProfile,
-            });
+            };
+            if (prevMeta && prevMeta.interstagePatched) {
+              nextMeta.interstagePatched = true;
+            }
+            processor._pipelineMeta.set(id, nextMeta);
             processor._invalidateBindGroupReuseFor(`pipe:${id}`, null);
             processor._invalidateSpecializedPipelinesFor(id);
           }
@@ -1464,6 +1469,7 @@
     endPresentActivePass(processor) {
       const ps = processor._presentState;
       if (ps.activePass) {
+        const wasRender = ps.activePassKind === 'render';
         try {
           ps.activePass.end();
         } catch (err) {
@@ -1472,6 +1478,12 @@
         ps.activePass = null;
         ps.activePassKind = null;
         processor._clearPresentPassBindings();
+        if (wasRender && ps.encoder) {
+          const rsExt = processor._getRenderStateExtension();
+          if (rsExt && typeof rsExt._flushActivePassProxies === 'function') {
+            rsExt._flushActivePassProxies(ps.encoder);
+          }
+        }
       }
     }
 
@@ -1634,9 +1646,21 @@
       }
       processor._drawCallCount += 1;
       processor._frameDrawsThisFrame += 1;
-      if (processor._diagnosticsTracker && activePipelineId !== null) {
-        const g0Id = group0Entry && typeof group0Entry.bindGroupId === 'number' ? group0Entry.bindGroupId : 0;
-        const g0Flags = g0Id > 0 ? processor._diagnosticsTracker.getBindGroupFlags(g0Id) : 0;
+      if (
+        processor._diagnosticsTracker &&
+        typeof processor._diagnosticsTracker.recordDraw === 'function' &&
+        activePipelineId !== null
+      ) {
+        const g0Id =
+          group0Entry && typeof group0Entry.bindGroupId === 'number' ? group0Entry.bindGroupId : 0;
+        let g0Flags =
+          g0Id > 0 && typeof processor._diagnosticsTracker.getBindGroupFlags === 'function'
+            ? processor._diagnosticsTracker.getBindGroupFlags(g0Id) || 0
+            : 0;
+        if (group0Entry && group0Entry.bindGroup) {
+          if (group0Entry.bindGroup._hasDummyBindings) g0Flags |= 1;
+          if (group0Entry.bindGroup._hasZeroPadCbv) g0Flags |= 2;
+        }
         processor._diagnosticsTracker.recordDraw(activePipelineId, false, g0Flags);
       }
       const isClearPipe = Boolean(pipeMeta && pipeMeta.isClear === true);
@@ -1987,7 +2011,7 @@
                 cmd.run(passControl);
                 if (meta && meta.kind === 'setBindGroup2' && ps.activePass) {
                   processor._invalidateActivePassBindGroup(meta.groupIndex);
-                  const bg = processor.bindGroups.get(meta.bindGroupId) || null;
+                  const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
                   const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
                   processor._bindPresentBindGroup(
                     meta.groupIndex,
@@ -2728,102 +2752,384 @@
     }
 
     /**
-     * Wave-4 (#663): Coalesce a superseded intermediate Present without acquiring the swapchain
-     * texture or issuing a redundant swapchain blit. Preserves all staging uploads and compute
-     * dispatches recorded before this Present, then resets per-frame pass state.
+     * Wave-4 (#663) + Render-Parity Fix A: Coalesce a superseded intermediate Present without
+     * acquiring the swapchain texture or issuing a redundant swapchain blit. Preserves all staging
+     * uploads, compute dispatches, texture copies, and OFFSCREEN render passes (skipping only
+     * swapchain-targeting render passes), then resets per-frame pass state.
      */
     coalesceIntermediatePresent(processor) {
-      if (processor._pendingEncoder && processor._hasPendingUploadCommands) {
-        processor._flushPendingUploads(false);
-      } else if (processor._pendingEncoder) {
-        processor._pendingEncoder = null;
-        processor._hasPendingUploadCommands = false;
+      const renderStateExt =
+        typeof processor._getRenderStateExtension === 'function'
+          ? processor._getRenderStateExtension()
+          : processor.extension || null;
+      if (
+        processor._passCommands &&
+        processor._passCommands.length > 0 &&
+        renderStateExt &&
+        typeof renderStateExt._preparePassCommandsForFlush === 'function'
+      ) {
+        renderStateExt._preparePassCommandsForFlush();
       }
 
       const cmds = processor._passCommands;
-      let hasComputeOrCopy = false;
+      const SWAPCHAIN_TEX_ID = 0xffffffff;
+      const isSwapchainBeginRenderPass = (cmd) => {
+        if (!cmd) return false;
+        if (cmd._targetIsSwapchain === true) return true;
+        const decoded = cmd._decoded;
+        if (decoded && Array.isArray(decoded.colors)) {
+          for (let j = 0; j < decoded.colors.length; j += 1) {
+            const c = decoded.colors[j];
+            if (c && c.textureId === SWAPCHAIN_TEX_ID) return true;
+          }
+        }
+        return false;
+      };
+
+      let hasCoalescedGpuWork = false;
       for (let i = 0, n = cmds.length; i < n; i += 1) {
-        const t = cmds[i].type;
+        const cmd = cmds[i];
+        if (!cmd) continue;
+        const t = cmd.type;
         if (t === 'dispatchCompute' || t === 'dispatchIndirect' || t === 'copyTexture') {
-          hasComputeOrCopy = true;
+          hasCoalescedGpuWork = true;
+          break;
+        }
+        const passOpKind = (cmd._wgpuMeta && cmd._wgpuMeta.kind) || cmd._rsPassOp || null;
+        if (passOpKind === 'beginRenderPass' && !isSwapchainBeginRenderPass(cmd)) {
+          hasCoalescedGpuWork = true;
           break;
         }
       }
 
-      if (hasComputeOrCopy && processor.device && typeof processor.device.createCommandEncoder === 'function') {
+      if (!hasCoalescedGpuWork) {
+        if (processor._pendingEncoder && processor._hasPendingUploadCommands) {
+          processor._flushPendingUploads(false);
+        } else if (processor._pendingEncoder) {
+          processor._pendingEncoder = null;
+          processor._hasPendingUploadCommands = false;
+        }
+      } else if (processor.device && typeof processor.device.createCommandEncoder === 'function') {
+        const pendingEncoder = processor._pendingEncoder;
+        processor._pendingEncoder = null;
+        processor._hasPendingUploadCommands = false;
         try {
-          const encoder = processor.device.createCommandEncoder();
-          const timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
-          let computePass = null;
-          let computePassIdx = 0;
-          let activeComputePipelineId = null;
-          const ensureCompute = (pipelineIdHint = null) => {
-            if (!computePass) {
-              if (timerSupported && typeof processor.passTimer.getPassTimestampWrites === 'function') {
-                const pid = pipelineIdHint !== null ? pipelineIdHint : activeComputePipelineId;
-                const shaderHash = processor._resolveShaderHashForPipeline(pid, 'compute');
-                const tsWrites = processor.passTimer.getPassTimestampWrites(
-                  `compute_${computePassIdx}`,
-                  'compute',
-                  shaderHash
-                );
-                computePassIdx += 1;
-                computePass = tsWrites
-                  ? encoder.beginComputePass({ timestampWrites: tsWrites })
-                  : encoder.beginComputePass();
-              } else {
-                computePassIdx += 1;
-                computePass = encoder.beginComputePass();
-              }
-              processor._resetActivePassState();
-            }
-            return computePass;
-          };
+          const encoder = pendingEncoder || processor.device.createCommandEncoder();
+          const ps = processor._presentState;
+          const passControl = processor._passControl;
+          ps.encoder = encoder;
+          ps.activeSwapchain = null;
+          ps.swapchainTexture = null;
+          ps.swapchainView = null;
+          ps.activePass = null;
+          ps.activePassKind = null;
+          ps.renderPassOpened = false;
+          ps.renderPassIdx = 0;
+          ps.computePassIdx = 0;
+          ps.timerSupported = Boolean(processor.passTimer && processor.passTimer.supported);
+          ps.activePipelineId = null;
+          ps.activePipeline = null;
+          ps.activeComputePipelineId = null;
+          ps.specializedActiveKey = null;
+          ps.cachedFrameSummary = null;
+          processor._clearPresentPassBindings();
+
+          passControl.encoder = encoder;
+          passControl.swapchainTexture = null;
+          passControl.swapchainView = null;
+          passControl.canvasWidth =
+            processor._viewportWidth > 0 ? processor._viewportWidth : undefined;
+          passControl.canvasHeight =
+            processor._viewportHeight > 0 ? processor._viewportHeight : undefined;
+          passControl.swapchainWidth = undefined;
+          passControl.swapchainHeight = undefined;
+
+          let inOffscreenRenderPass = false;
           for (let i = 0, n = cmds.length; i < n; i += 1) {
             const cmd = cmds[i];
-            if (cmd.type === 'setComputePipeline') {
-              activeComputePipelineId = cmd.pipelineId;
-              const pipeline = processor.computePipelines.get(cmd.pipelineId);
-              if (pipeline) {
-                processor._passSetPipeline(ensureCompute(cmd.pipelineId), pipeline);
+            if (!cmd) continue;
+            const passOpKind = (cmd._wgpuMeta && cmd._wgpuMeta.kind) || cmd._rsPassOp || null;
+
+            if (passOpKind === 'beginRenderPass') {
+              if (isSwapchainBeginRenderPass(cmd)) {
+                processor._endPresentActivePass();
+                inOffscreenRenderPass = false;
+                continue;
               }
-            } else if (cmd.type === 'setBindGroup') {
-              if (computePass || processor._bindGroupKinds.get(cmd.bindGroupId) === 'compute') {
-                const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
-                if (bg) {
-                  processor._passSetBindGroup(ensureCompute(), cmd.groupIndex, bg, cmd.dynamicOffsets);
+              inOffscreenRenderPass = false;
+              if (typeof cmd.run === 'function') {
+                try {
+                  cmd.run(passControl);
+                  inOffscreenRenderPass = ps.activePassKind === 'render' && ps.activePass !== null;
+                } catch (err) {
+                  processor._recordOpValidationError('BeginRenderPass', err);
+                  inOffscreenRenderPass = false;
                 }
               }
-            } else if (cmd.type === 'dispatchCompute') {
-              if (activeComputePipelineId !== null && processor.computePipelines.get(activeComputePipelineId)) {
-                ensureCompute().dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
-                processor._computeDispatchCount += 1;
+              continue;
+            }
+
+            if (passOpKind === 'endRenderPass') {
+              if (inOffscreenRenderPass) {
+                if (typeof cmd.run === 'function') {
+                  try {
+                    cmd.run(passControl);
+                  } catch (err) {
+                    processor._recordOpValidationError('EndRenderPass', err);
+                  }
+                } else {
+                  processor._endPresentActivePass();
+                }
+                inOffscreenRenderPass = false;
               }
-            } else if (cmd.type === 'dispatchIndirect') {
-              const buf = processor.buffers.get(cmd.bufferId);
-              if (
-                buf &&
-                activeComputePipelineId !== null &&
-                processor.computePipelines.get(activeComputePipelineId)
-              ) {
-                ensureCompute().dispatchWorkgroupsIndirect(buf, cmd.offset);
-                processor._computeDispatchCount += 1;
-              }
-            } else if (cmd.type === 'copyTexture' && cmd.copyParams) {
-              if (computePass && typeof computePass.end === 'function') {
-                computePass.end();
-                computePass = null;
-                processor._resetActivePassState();
-              }
+              continue;
+            }
+
+            if (cmd.type === 'copyTexture' && cmd.copyParams) {
+              processor._endPresentActivePass();
+              inOffscreenRenderPass = false;
               processor._encodeCopyTextureOnEncoder(encoder, cmd.copyParams);
+              continue;
+            }
+
+            if (cmd.type === 'setComputePipeline') {
+              inOffscreenRenderPass = false;
+              const pass = processor._ensurePresentComputePass(cmd.pipelineId);
+              ps.activeComputePipelineId = cmd.pipelineId;
+              const pipeline = processor.computePipelines.get(cmd.pipelineId);
+              if (pipeline) {
+                try {
+                  processor._passSetPipeline(pass, pipeline);
+                } catch (err) {
+                  processor._recordOpValidationError('SetComputePipeline', err);
+                }
+              }
+              continue;
+            }
+
+            if (cmd.type === 'dispatchCompute') {
+              inOffscreenRenderPass = false;
+              const activeComputeId = ps.activeComputePipelineId;
+              if (activeComputeId !== null && processor.computePipelines.get(activeComputeId)) {
+                const pass = processor._ensurePresentComputePass();
+                try {
+                  pass.dispatchWorkgroups(cmd.workgroupX, cmd.workgroupY, cmd.workgroupZ);
+                  processor._computeDispatchCount += 1;
+                } catch (err) {
+                  processor._recordOpValidationError('DispatchCompute', err);
+                }
+              }
+              continue;
+            }
+
+            if (cmd.type === 'dispatchIndirect') {
+              inOffscreenRenderPass = false;
+              const buf = processor.buffers.get(cmd.bufferId);
+              const activeComputeId = ps.activeComputePipelineId;
+              if (buf && activeComputeId !== null && processor.computePipelines.get(activeComputeId)) {
+                const pass = processor._ensurePresentComputePass();
+                try {
+                  pass.dispatchWorkgroupsIndirect(buf, cmd.offset);
+                  processor._computeDispatchCount += 1;
+                } catch (err) {
+                  processor._recordOpValidationError('DispatchIndirect', err);
+                }
+              }
+              continue;
+            }
+
+            if (cmd.type === 'setBindGroup') {
+              if (inOffscreenRenderPass && ps.activePassKind === 'render' && ps.activePass) {
+                const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
+                const bgMeta = processor._bindGroupMeta.get(cmd.bindGroupId) || null;
+                if (bg || bgMeta) {
+                  processor._bindPresentBindGroup(cmd.groupIndex, cmd.bindGroupId, bg || null, bgMeta);
+                }
+                if (bg) {
+                  try {
+                    processor._passSetBindGroup(ps.activePass, cmd.groupIndex, bg, cmd.dynamicOffsets);
+                  } catch (err) {
+                    processor._recordOpValidationError('SetBindGroup', err);
+                  }
+                }
+              } else if (
+                ps.activePassKind === 'compute' ||
+                processor._bindGroupKinds.get(cmd.bindGroupId) === 'compute'
+              ) {
+                const bg = processor.bindGroups.get(cmd.bindGroupId) || cmd.bindGroup || null;
+                if (bg) {
+                  try {
+                    processor._passSetBindGroup(
+                      processor._ensurePresentComputePass(),
+                      cmd.groupIndex,
+                      bg,
+                      cmd.dynamicOffsets
+                    );
+                  } catch (err) {
+                    processor._recordOpValidationError('SetBindGroup', err);
+                  }
+                }
+              }
+              continue;
+            }
+
+            if (inOffscreenRenderPass && ps.activePassKind === 'render' && ps.activePass) {
+              switch (cmd.type) {
+                case 'setPipeline': {
+                  ps.activePipelineId = cmd.pipelineId;
+                  ps.specializedActiveKey = null;
+                  const pipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
+                  if (pipeline) {
+                    try {
+                      processor._passSetPipeline(ps.activePass, pipeline);
+                      ps.activePipeline = pipeline;
+                    } catch (err) {
+                      ps.activePipeline = null;
+                      processor._recordOpValidationError('SetPipeline', err);
+                    }
+                  } else {
+                    ps.activePipeline = null;
+                  }
+                  break;
+                }
+                case 'setVertexBuffer': {
+                  const buffer = processor.buffers.get(cmd.bufferId);
+                  if (buffer) {
+                    processor._bindPresentVertexBuffer(cmd.slot, cmd.bufferId, buffer, cmd.offset);
+                    try {
+                      processor._passSetVertexBuffer(
+                        ps.activePass,
+                        cmd.slot,
+                        buffer,
+                        cmd.offset,
+                        cmd.size
+                      );
+                    } catch (err) {
+                      processor._recordOpValidationError('SetVertexBuffer', err);
+                    }
+                  }
+                  break;
+                }
+                case 'setIndexBuffer': {
+                  const buffer = processor.buffers.get(cmd.bufferId);
+                  if (buffer) {
+                    try {
+                      processor._passSetIndexBuffer(
+                        ps.activePass,
+                        buffer,
+                        cmd.indexFormat,
+                        cmd.offset,
+                        cmd.size
+                      );
+                    } catch (err) {
+                      processor._recordOpValidationError('SetIndexBuffer', err);
+                    }
+                  }
+                  break;
+                }
+                case 'setViewport': {
+                  try {
+                    processor._passSetViewport(
+                      ps.activePass,
+                      cmd.x,
+                      cmd.y,
+                      cmd.width,
+                      cmd.height,
+                      cmd.minDepth,
+                      cmd.maxDepth
+                    );
+                  } catch (err) {
+                    processor._recordOpValidationError('SetViewport', err);
+                  }
+                  break;
+                }
+                case 'setScissorRect': {
+                  try {
+                    processor._passSetScissorRect(ps.activePass, cmd.x, cmd.y, cmd.width, cmd.height);
+                  } catch (err) {
+                    processor._recordOpValidationError('SetScissorRect', err);
+                  }
+                  break;
+                }
+                case 'setBlendConstant': {
+                  try {
+                    processor._passSetBlendConstant(ps.activePass, cmd.r, cmd.g, cmd.b, cmd.a);
+                  } catch (err) {
+                    processor._recordOpValidationError('SetBlendConstant', err);
+                  }
+                  break;
+                }
+                case 'setStencilReference': {
+                  try {
+                    processor._passSetStencilReference(ps.activePass, cmd.reference);
+                  } catch (err) {
+                    processor._recordOpValidationError('SetStencilReference', err);
+                  }
+                  break;
+                }
+                case 'draw':
+                  processor._executePresentRenderDraw('Draw', cmd, false);
+                  break;
+                case 'drawIndexed':
+                  processor._executePresentRenderDraw('DrawIndexed', cmd, true);
+                  break;
+                case 'drawIndirect':
+                case 'drawIndexedIndirect': {
+                  const indexed = cmd.type === 'drawIndexedIndirect';
+                  const opName = indexed ? 'DrawIndexedIndirect' : 'DrawIndirect';
+                  const buffer = processor.buffers.get(cmd.bufferId);
+                  if (buffer) {
+                    processor._executePresentRenderDraw(opName, cmd, indexed, buffer);
+                  }
+                  break;
+                }
+                default:
+                  if (typeof cmd.run === 'function') {
+                    const meta = cmd._wgpuMeta || null;
+                    try {
+                      cmd.run(passControl);
+                      if (meta && meta.kind === 'setBindGroup2' && ps.activePass) {
+                        processor._invalidateActivePassBindGroup(meta.groupIndex);
+                        const bg = cmd.bindGroup || processor.bindGroups.get(meta.bindGroupId) || null;
+                        const bgMeta = processor._bindGroupMeta.get(meta.bindGroupId) || null;
+                        processor._bindPresentBindGroup(
+                          meta.groupIndex,
+                          meta.bindGroupId,
+                          bg || SENTINEL_BOUND_BIND_GROUP,
+                          bgMeta
+                        );
+                      }
+                    } catch (err) {
+                      processor._recordOpValidationError(
+                        meta && meta.kind ? meta.kind : 'RenderStatePassCommand',
+                        err
+                      );
+                    }
+                  }
+                  break;
+              }
+              continue;
+            }
+
+            if (ps.activePassKind === 'compute' && typeof cmd.run === 'function') {
+              const meta = cmd._wgpuMeta || null;
+              try {
+                cmd.run(passControl);
+              } catch (err) {
+                processor._recordOpValidationError(
+                  meta && meta.kind ? meta.kind : 'RenderStatePassCommand',
+                  err
+                );
+              }
             }
           }
-          if (computePass && typeof computePass.end === 'function') {
-            computePass.end();
-            processor._resetActivePassState();
-          }
+
+          processor._endPresentActivePass();
+          passControl.encoder = null;
+          ps.encoder = null;
+
           let timerResolved = false;
-          if (timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
+          if (ps.timerSupported && typeof processor.passTimer.resolveFrame === 'function') {
             timerResolved = Boolean(processor.passTimer.resolveFrame(encoder));
           }
           const cb = encoder.finish();
@@ -2831,7 +3137,13 @@
             const submitStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
             processor.device.queue.submit([cb]);
             if (processor._gpuStallWarnMs > 0) {
-              processor._maybeWarnGpuStall('queue.submit', submitStartMs, null, 0, processor._computeDispatchCount);
+              processor._maybeWarnGpuStall(
+                'queue.submit',
+                submitStartMs,
+                null,
+                processor._frameDrawsThisFrame,
+                processor._computeDispatchCount
+              );
             }
             if (
               timerResolved &&

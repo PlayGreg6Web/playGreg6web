@@ -80,6 +80,7 @@
   );
 
   const MAX_INTERSTAGE_FS_MODULES = 256;
+  const MAX_INTERSTAGE_COMPAT_MODULES = 256;
   const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
   const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
   const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
@@ -91,6 +92,7 @@
   const MAX_PARSED_WGSL_CACHE_ENTRIES = 512;
   const _parsedWgslGroup0Cache = new Map();
   const _parsedWgslStageEntriesCache = new Map();
+  const _parsedWgslMinSizesCache = new Map();
 
   function _setBoundedCache(map, key, value) {
     if (map.has(key)) {
@@ -739,6 +741,527 @@
     return remappedModule;
   }
 
+  // ---- Stage reflection, WGSL buffer minBindingSize hints, & VS->PS inter-stage compat ----
+
+  function resolveFullWgslForInterstage(processor, entry, stageName) {
+    if (!entry) return null;
+    if (typeof entry._interstageCode === 'string' && entry._interstageCode.length > 0) {
+      return entry._interstageCode;
+    }
+    if (
+      wgslCompat &&
+      typeof wgslCompat.getRegisteredShaderModuleSource === 'function' &&
+      entry.module
+    ) {
+      const regSrc = wgslCompat.getRegisteredShaderModuleSource(entry.module);
+      if (typeof regSrc === 'string' && regSrc.length > 0) return regSrc;
+    }
+    const hashKey =
+      (typeof entry.resolvedHash === 'string' && entry.resolvedHash.length > 0 && entry.resolvedHash) ||
+      (typeof entry.requestedHash === 'string' && entry.requestedHash.length > 0 && entry.requestedHash) ||
+      (typeof entry.hashHex === 'string' && entry.hashHex.length > 0 && entry.hashHex) ||
+      null;
+    if (
+      hashKey &&
+      processor &&
+      processor.wgslPackCache &&
+      typeof processor.wgslPackCache.getWgsl === 'function'
+    ) {
+      try {
+        const packSrc =
+          (stageName && processor.wgslPackCache.getWgsl(hashKey, stageName)) ||
+          processor.wgslPackCache.getWgsl(hashKey);
+        if (typeof packSrc === 'string' && packSrc.length > 0) return packSrc;
+      } catch (_) {
+        // Non-fatal: fall through to entry.code.
+      }
+    }
+    return getShaderSourceText(entry);
+  }
+
+  function roundUpAlign(val, align) {
+    if (align <= 1) return val;
+    const rem = val % align;
+    return rem === 0 ? val : val + (align - rem);
+  }
+
+  function splitTopLevelCommas(text) {
+    const parts = [];
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i < text.length; i += 1) {
+      const ch = text[i];
+      if (ch === '<' || ch === '(' || ch === '[') depth += 1;
+      else if (ch === '>' || ch === ')' || ch === ']') depth = Math.max(0, depth - 1);
+      else if (ch === ',' && depth === 0) {
+        parts.push(text.slice(start, i).trim());
+        start = i + 1;
+      }
+    }
+    const tail = text.slice(start).trim();
+    if (tail.length > 0) parts.push(tail);
+    return parts;
+  }
+
+  function resolveWgslTypeLayout(typeText, structBodies, depth) {
+    if (depth > 4 || typeof typeText !== 'string') return null;
+    const t = typeText.trim();
+    if (!t) return null;
+    if (t === 'f32' || t === 'i32' || t === 'u32' || t === 'atomic<u32>' || t === 'atomic<i32>') {
+      return { size: 4, align: 4 };
+    }
+    if (t === 'f16') return { size: 2, align: 2 };
+    const vecMatch = /^vec([234])(?:<\s*(f32|i32|u32|f16)\s*>|([fiu]|h))?$/.exec(t);
+    if (vecMatch) {
+      const lanes = parseInt(vecMatch[1], 10);
+      const scalar = vecMatch[2] || vecMatch[3] || 'f32';
+      const elem = scalar === 'f16' || scalar === 'h' ? 2 : 4;
+      const align = lanes === 2 ? elem * 2 : elem * 4;
+      return { size: lanes * elem, align };
+    }
+    const matMatch = /^mat([234])x([234])(?:<\s*(f32|f16)\s*>|([fh]))?$/.exec(t);
+    if (matMatch) {
+      const cols = parseInt(matMatch[1], 10);
+      const rows = parseInt(matMatch[2], 10);
+      const scalar = matMatch[3] || matMatch[4] || 'f32';
+      const elem = scalar === 'f16' || scalar === 'h' ? 2 : 4;
+      const colAlign = rows === 2 ? elem * 2 : elem * 4;
+      return { size: cols * colAlign, align: colAlign };
+    }
+    if (t.startsWith('array<') && t.endsWith('>')) {
+      const inner = t.slice(6, -1).trim();
+      const args = splitTopLevelCommas(inner);
+      if (args.length === 0) return null;
+      const elemLayout = resolveWgslTypeLayout(args[0], structBodies, depth + 1);
+      if (!elemLayout || elemLayout.size <= 0) return null;
+      const stride = roundUpAlign(elemLayout.size, elemLayout.align);
+      if (args.length >= 2) {
+        const countMatch = /^(\d+)[ui]?$/.exec(args[1]);
+        if (!countMatch) return null;
+        const count = parseInt(countMatch[1], 10);
+        if (!Number.isFinite(count) || count <= 0) return null;
+        return { size: stride * count, align: elemLayout.align };
+      }
+      // Runtime-sized array<T>: WGSL requires at least 1 element stride in storage bindings.
+      return { size: stride, align: elemLayout.align };
+    }
+    if (structBodies && structBodies.has(t)) {
+      const body = structBodies.get(t);
+      const fields = splitTopLevelCommas(body);
+      let offset = 0;
+      let maxAlign = 1;
+      for (let i = 0; i < fields.length; i += 1) {
+        const f = fields[i];
+        if (!f) continue;
+        const colonIdx = f.indexOf(':');
+        if (colonIdx < 0) continue;
+        const head = f.slice(0, colonIdx);
+        const fType = f.slice(colonIdx + 1).trim();
+        const layout = resolveWgslTypeLayout(fType, structBodies, depth + 1);
+        if (!layout) return null;
+        const alignMatch = /@align\s*\(\s*(\d+)[ui]?\s*\)/.exec(head);
+        const sizeMatch = /@size\s*\(\s*(\d+)[ui]?\s*\)/.exec(head);
+        const fieldAlign = alignMatch
+          ? Math.max(layout.align, parseInt(alignMatch[1], 10) || layout.align)
+          : layout.align;
+        const fieldSize = sizeMatch
+          ? Math.max(layout.size, parseInt(sizeMatch[1], 10) || layout.size)
+          : layout.size;
+        offset = roundUpAlign(offset, fieldAlign) + fieldSize;
+        if (fieldAlign > maxAlign) maxAlign = fieldAlign;
+      }
+      if (offset <= 0) return null;
+      return { size: roundUpAlign(offset, maxAlign), align: maxAlign };
+    }
+    return null;
+  }
+
+  // Parses static byte-size hints for @group(0) uniform/storage buffer variables in WGSL source.
+  function parseWgslBufferMinBindingSizes(wgslSource) {
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
+    const cached = _parsedWgslMinSizesCache.get(wgslSource);
+    if (cached !== undefined) return cached;
+    const cleaned = stripWgslComments(wgslSource);
+    if (!cleaned || cleaned.indexOf('@group') === -1) {
+      _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, null);
+      return null;
+    }
+
+    let structBodies = null;
+    if (cleaned.indexOf('struct ') !== -1 || cleaned.indexOf('struct\t') !== -1 || cleaned.indexOf('struct\n') !== -1) {
+      const structRe = /\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{([\s\S]*?)\}/g;
+      let sm;
+      while ((sm = structRe.exec(cleaned)) !== null) {
+        if (!structBodies) structBodies = new Map();
+        structBodies.set(sm[1], sm[2]);
+      }
+    }
+
+    let out = null;
+    WGSL_GROUP0_VAR_RE.lastIndex = 0;
+    let match;
+    while ((match = WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
+      const addrRaw = match[3] ? match[3].trim() : '';
+      if (!addrRaw) continue;
+      const addrKind = addrRaw.split(',')[0].trim().toLowerCase();
+      if (addrKind !== 'uniform' && addrKind !== 'storage') continue;
+      const bindingStr = match[1] !== undefined ? match[1] : match[2];
+      const binding = parseInt(bindingStr, 10);
+      if (!Number.isInteger(binding) || binding < 0) continue;
+      const typeRaw = match[5].trim();
+      const layout = resolveWgslTypeLayout(typeRaw, structBodies, 0);
+      if (!layout || layout.size <= 0) continue;
+      const minBytes = addrKind === 'storage' ? roundUpAlign(layout.size, 4) : layout.size;
+      if (!out) out = new Map();
+      const prev = out.get(binding) || 0;
+      if (minBytes > prev) out.set(binding, minBytes);
+    }
+    _setBoundedCache(_parsedWgslMinSizesCache, wgslSource, out);
+    return out;
+  }
+
+  function extractReflectionGroup0MinSizes(stageRefl, outMap) {
+    if (!stageRefl || typeof stageRefl !== 'object') return;
+    const groupLists =
+      (Array.isArray(stageRefl.bindGroupLayouts) && stageRefl.bindGroupLayouts) ||
+      (Array.isArray(stageRefl.groupLayouts) && stageRefl.groupLayouts) ||
+      (Array.isArray(stageRefl.group_layouts) && stageRefl.group_layouts) ||
+      null;
+    if (groupLists && groupLists.length > 0) {
+      let entries = null;
+      const g0 = groupLists[0];
+      if (Array.isArray(g0)) {
+        entries = g0;
+      } else if (g0 && typeof g0 === 'object' && Array.isArray(g0.entries) && (g0.group === undefined || g0.group === 0)) {
+        entries = g0.entries;
+      } else {
+        for (let i = 0; i < groupLists.length; i += 1) {
+          const item = groupLists[i];
+          if (item && typeof item === 'object' && item.group === 0 && Array.isArray(item.entries)) {
+            entries = item.entries;
+            break;
+          }
+        }
+      }
+      if (entries) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const le = entries[i];
+          if (!le || !Number.isInteger(le.binding)) continue;
+          const buf = le.buffer;
+          if (!buf || typeof buf !== 'object') continue;
+          const rawMin =
+            buf.minBindingSize !== undefined ? buf.minBindingSize : buf.min_binding_size;
+          if (typeof rawMin === 'number' && Number.isFinite(rawMin) && rawMin > 0) {
+            const minBytes = Math.floor(rawMin);
+            const prev = outMap.get(le.binding) || 0;
+            if (minBytes > prev) outMap.set(le.binding, minBytes);
+          }
+        }
+      }
+    }
+    if (Array.isArray(stageRefl.bindings)) {
+      for (let i = 0; i < stageRefl.bindings.length; i += 1) {
+        const b = stageRefl.bindings[i];
+        if (!b || (b.group !== undefined && b.group !== 0) || !Number.isInteger(b.binding)) continue;
+        const rawMin =
+          b.minBindingSizeBytes !== undefined
+            ? b.minBindingSizeBytes
+            : b.min_binding_size_bytes !== undefined
+              ? b.min_binding_size_bytes
+              : b.minBindingSize !== undefined
+                ? b.minBindingSize
+                : b.min_binding_size;
+        if (typeof rawMin === 'number' && Number.isFinite(rawMin) && rawMin > 0) {
+          const minBytes = Math.floor(rawMin);
+          const prev = outMap.get(b.binding) || 0;
+          if (minBytes > prev) outMap.set(b.binding, minBytes);
+        }
+      }
+    }
+  }
+
+  // Mirrors Native Dawn's `fill_remap_min_sizes` (native_executor.cpp:4792): populates
+  // `minBindingSize` on buffer entries in `wgslBindings` from stage reflection and WGSL
+  // struct/array size hints without mutating cached `parseWgslGroup0Bindings` arrays.
+  function fillRemapMinBindingSizes(wgslBindings, stageReflections, wgslSources) {
+    if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) return wgslBindings;
+    let hasBuffer = false;
+    for (let i = 0; i < wgslBindings.length; i += 1) {
+      const k = wgslBindings[i] && wgslBindings[i].kind;
+      if (k === 'uniform' || k === 'read-only-storage' || k === 'storage') {
+        hasBuffer = true;
+        break;
+      }
+    }
+    if (!hasBuffer) return wgslBindings;
+
+    const minByBinding = new Map();
+    if (Array.isArray(stageReflections)) {
+      for (let i = 0; i < stageReflections.length; i += 1) {
+        if (stageReflections[i]) {
+          extractReflectionGroup0MinSizes(stageReflections[i], minByBinding);
+        }
+      }
+    }
+    if (Array.isArray(wgslSources)) {
+      for (let i = 0; i < wgslSources.length; i += 1) {
+        const src = wgslSources[i];
+        if (typeof src !== 'string' || src.length === 0) continue;
+        const parsed = parseWgslBufferMinBindingSizes(src);
+        if (!parsed) continue;
+        for (const [binding, minBytes] of parsed.entries()) {
+          const prev = minByBinding.get(binding) || 0;
+          if (minBytes > prev) minByBinding.set(binding, minBytes);
+        }
+      }
+    }
+    if (minByBinding.size === 0) return wgslBindings;
+
+    let mutated = false;
+    const out = new Array(wgslBindings.length);
+    for (let i = 0; i < wgslBindings.length; i += 1) {
+      const b = wgslBindings[i];
+      if (
+        b &&
+        (b.kind === 'uniform' || b.kind === 'read-only-storage' || b.kind === 'storage')
+      ) {
+        const hinted = minByBinding.get(b.binding) || 0;
+        const existing =
+          typeof b.minBindingSize === 'number' && Number.isFinite(b.minBindingSize)
+            ? b.minBindingSize
+            : 0;
+        const eff = hinted > existing ? hinted : existing;
+        if (eff > 0 && eff !== existing) {
+          out[i] = { ...b, minBindingSize: eff };
+          mutated = true;
+          continue;
+        }
+      }
+      out[i] = b;
+    }
+    return mutated ? out : wgslBindings;
+  }
+
+  // Runs `patchInterstageWgsl` (FSSM semantic @location remap + VS->PS missing @location /
+  // @interpolate / type compatibility patching) on (VS, FS) with a bounded LRU cache.
+  function resolveInterstageCompatModules(
+    handler,
+    vsId,
+    vs,
+    vsEntryPoint,
+    fsId,
+    fs,
+    fsEntryPoint,
+    vsRefl,
+    fsRefl,
+    vsFullCode,
+    fsFullCode
+  ) {
+    const baseResult = {
+      vertexModule: vs ? vs.module : null,
+      fragmentModule: fs ? fs.module : null,
+      effectiveFsCode: fsFullCode || null,
+      patched: false,
+    };
+    if (!vs || !vs.module || !fs || !fs.module || !handler || !handler.device) {
+      return baseResult;
+    }
+    if (!wgslCompat || typeof wgslCompat.patchInterstageWgsl !== 'function') {
+      return baseResult;
+    }
+    if (typeof vsFullCode !== 'string' || vsFullCode.length === 0) {
+      return baseResult;
+    }
+    if (typeof fsFullCode !== 'string' || fsFullCode.length === 0) {
+      return baseResult;
+    }
+
+    const extractParams =
+      typeof wgslCompat.extractStageParamArray === 'function'
+        ? wgslCompat.extractStageParamArray
+        : null;
+    const vsOutputs = extractParams && vsRefl ? extractParams(vsRefl, 'vs_outputs', 'vsOutputs') : null;
+    const psInputs = extractParams && fsRefl ? extractParams(fsRefl, 'ps_inputs', 'psInputs') : null;
+
+    const hashCode =
+      typeof wgslCompat.fnv1a64Hex === 'function'
+        ? wgslCompat.fnv1a64Hex
+        : (s) => `${s.length}`;
+    const vsKey =
+      (typeof vs.resolvedHash === 'string' && vs.resolvedHash) ||
+      (typeof vs.requestedHash === 'string' && vs.requestedHash) ||
+      (typeof vs.hashHex === 'string' && vs.hashHex) ||
+      hashCode(vsFullCode);
+    const fsKey =
+      (typeof fs.resolvedHash === 'string' && fs.resolvedHash) ||
+      (typeof fs.requestedHash === 'string' && fs.requestedHash) ||
+      (typeof fs.hashHex === 'string' && fs.hashHex) ||
+      hashCode(fsFullCode);
+
+    let remapTag = '';
+    if (
+      vsOutputs &&
+      vsOutputs.length > 0 &&
+      psInputs &&
+      psInputs.length > 0 &&
+      typeof wgslCompat.computeInterstageLocationRemaps === 'function'
+    ) {
+      const remaps = wgslCompat.computeInterstageLocationRemaps(vsOutputs, psInputs);
+      if (Array.isArray(remaps) && remaps.length > 0) {
+        for (let i = 0; i < remaps.length; i += 1) {
+          if (i > 0) remapTag += ',';
+          remapTag += `${remaps[i].psLocation}->${remaps[i].vsLocation}`;
+        }
+      }
+    }
+
+    const vsEp = vsEntryPoint || DEFAULT_ENTRY_POINTS.vertex;
+    const fsEp = fsEntryPoint || DEFAULT_ENTRY_POINTS.fragment;
+    const cacheKey = `${vsKey}|${vsEp}|${fsKey}|${fsEp}|${remapTag}`;
+    if (!handler._interstageCompatCache) {
+      handler._interstageCompatCache = new Map();
+    }
+    const cache = handler._interstageCompatCache;
+    if (cache.has(cacheKey)) {
+      const hit = cache.get(cacheKey);
+      if (cache.size > 1) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, hit);
+      }
+      if (!hit.patched) {
+        return baseResult;
+      }
+      if (handler.telemetry) {
+        handler.telemetry.interstageRemapCacheHits =
+          (handler.telemetry.interstageRemapCacheHits || 0) + 1;
+        handler.telemetry.interstagePatchedPipelines =
+          (handler.telemetry.interstagePatchedPipelines || 0) + 1;
+      }
+      return {
+        vertexModule: hit.vertexModule || vs.module,
+        fragmentModule: hit.fragmentModule || fs.module,
+        effectiveFsCode: hit.effectiveFsCode || fsFullCode,
+        patched: true,
+      };
+    }
+
+    let patchResult = null;
+    try {
+      patchResult = wgslCompat.patchInterstageWgsl(vsFullCode, fsFullCode, {
+        vsEntryPoint: vsEp,
+        psEntryPoint: fsEp,
+        vsOutputs,
+        psInputs,
+      });
+    } catch (_) {
+      return baseResult;
+    }
+
+    if (!patchResult || !patchResult.patched) {
+      cache.set(cacheKey, { patched: false, vertexModule: null, fragmentModule: null, effectiveFsCode: null });
+      while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
+        const oldestKey = cache.keys().next().value;
+        if (oldestKey === undefined) break;
+        cache.delete(oldestKey);
+      }
+      return baseResult;
+    }
+
+    if (typeof handler.device.createShaderModule !== 'function') {
+      return baseResult;
+    }
+
+    let patchedVsModule = null;
+    let patchedFsModule = null;
+    if (
+      (patchResult.patchedStage === 'vertex' || patchResult.patchedStage === 'both') &&
+      typeof patchResult.vsCode === 'string' &&
+      patchResult.vsCode !== vsFullCode
+    ) {
+      try {
+        patchedVsModule = handler.device.createShaderModule({
+          label: `${vsKey}:interstage-compat`,
+          code: patchResult.vsCode,
+        });
+      } catch (_) {
+        patchedVsModule = null;
+      }
+    }
+    if (
+      (patchResult.patchedStage === 'fragment' || patchResult.patchedStage === 'both') &&
+      typeof patchResult.psCode === 'string' &&
+      patchResult.psCode !== fsFullCode
+    ) {
+      try {
+        patchedFsModule = handler.device.createShaderModule({
+          label: `${fsKey}:interstage-remap`,
+          code: patchResult.psCode,
+        });
+      } catch (_) {
+        patchedFsModule = null;
+      }
+    }
+
+    const anyCompiled = Boolean(patchedVsModule || patchedFsModule);
+    if (!anyCompiled) {
+      return baseResult;
+    }
+
+    const effectiveFsCode =
+      patchedFsModule && typeof patchResult.psCode === 'string' ? patchResult.psCode : fsFullCode;
+    cache.set(cacheKey, {
+      patched: true,
+      vertexModule: patchedVsModule,
+      fragmentModule: patchedFsModule,
+      effectiveFsCode,
+    });
+    while (cache.size > MAX_INTERSTAGE_COMPAT_MODULES) {
+      const oldestKey = cache.keys().next().value;
+      if (oldestKey === undefined) break;
+      cache.delete(oldestKey);
+    }
+
+    if (handler.telemetry) {
+      handler.telemetry.interstagePatchedPipelines =
+        (handler.telemetry.interstagePatchedPipelines || 0) + 1;
+      if (patchResult.locationRemapFixes > 0) {
+        handler.telemetry.interstageLocationRemapFixes =
+          (handler.telemetry.interstageLocationRemapFixes || 0) + patchResult.locationRemapFixes;
+      }
+    }
+
+    return {
+      vertexModule: patchedVsModule || vs.module,
+      fragmentModule: patchedFsModule || fs.module,
+      effectiveFsCode,
+      patched: true,
+    };
+  }
+
+  function shouldClearUnwrittenWriteMasks(fs, fsRefl, effectiveFsCode) {
+    if (!fs) return false;
+    if (fs.source === 'pack' || fs._wasCompacted === true || fsRefl !== null) {
+      return true;
+    }
+    if (typeof effectiveFsCode !== 'string' || effectiveFsCode.length === 0) {
+      return false;
+    }
+    if (/\bstruct\s+[A-Za-z_][A-Za-z0-9_]*\s*\{/.test(effectiveFsCode)) return true;
+    if (/@builtin\s*\(\s*frag_depth\s*\)/.test(effectiveFsCode)) return true;
+    if (effectiveFsCode.indexOf('->') === -1) {
+      const braceIdx = effectiveFsCode.indexOf('{');
+      const endIdx = effectiveFsCode.lastIndexOf('}');
+      if (
+        braceIdx >= 0 &&
+        endIdx > braceIdx &&
+        effectiveFsCode.slice(braceIdx + 1, endIdx).trim().length > 0
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   // ---- Pure render pipeline state normalizers ----
 
   function sanitizeRenderPipelinePrimitive(primitive, device, pipeId, onWarning) {
@@ -900,11 +1423,18 @@
         return null;
       }
     }
+    const vsEntryPoint = handler._resolveEntryPoint(vs, 'vertex');
+    let vertexModule = vs.module;
     let fs = null;
     let fragmentModule = null;
     let targets = key.targets;
     const fsEntryPoint = fsId !== 0 ? null : DEFAULT_ENTRY_POINTS.fragment;
     let resolvedFsEntryPoint = fsEntryPoint;
+    const vsRefl = resolveStageReflectionEntry(handler.processor, vsId, vs, 'vertex');
+    let fsRefl = null;
+    const vsFullCode = resolveFullWgslForInterstage(handler.processor, vs, 'vertex');
+    let fsFullCode = null;
+    let interstagePatched = false;
     if (fsId !== 0) {
       fs = handler._ensureShaderModule(fsId);
       if (!fs) {
@@ -913,17 +1443,51 @@
       }
       fragmentModule = fs.module;
       resolvedFsEntryPoint = handler._resolveEntryPoint(fs, 'fragment');
-      fragmentModule = resolveInterstageRemappedFragmentModule(
+      fsRefl = resolveStageReflectionEntry(handler.processor, fsId, fs, 'fragment');
+      fsFullCode = resolveFullWgslForInterstage(handler.processor, fs, 'fragment');
+
+      const compat = resolveInterstageCompatModules(
         handler,
         vsId,
         vs,
+        vsEntryPoint,
         fsId,
         fs,
-        resolvedFsEntryPoint
+        resolvedFsEntryPoint,
+        vsRefl,
+        fsRefl,
+        vsFullCode,
+        fsFullCode
       );
+      vertexModule = compat.vertexModule || vs.module;
+      fragmentModule = compat.fragmentModule || fs.module;
+      interstagePatched = Boolean(compat.patched);
+      if (!interstagePatched) {
+        // FS-only FSSM SPI_PS_INPUT_CNTL @location remap (#2085) when the combined VS+FS compat
+        // patcher could not run (e.g. VS WGSL source unavailable) or found nothing to patch.
+        const remappedFs = resolveInterstageRemappedFragmentModule(
+          handler,
+          vsId,
+          vs,
+          fsId,
+          fs,
+          resolvedFsEntryPoint
+        );
+        if (remappedFs && remappedFs !== fs.module) {
+          fragmentModule = remappedFs;
+          interstagePatched = true;
+        }
+      }
+      const effectiveFsCode = compat.effectiveFsCode || fsFullCode;
       if (Array.isArray(targets) && targets.length > 0) {
         const targetCount = targets.length;
         const sanitizedTargets = new Array(targetCount);
+        const fsWrittenLocations = shouldClearUnwrittenWriteMasks(fs, fsRefl, effectiveFsCode)
+          ? (effectiveFsCode
+              ? parseWgslFragmentOutputLocations(effectiveFsCode, resolvedFsEntryPoint)
+              : null) ||
+            (fs._fragmentOutputLocations instanceof Set ? fs._fragmentOutputLocations : null)
+          : null;
         for (let idx = 0; idx < targetCount; idx += 1) {
           const t = targets[idx];
           if (!t) {
@@ -938,7 +1502,21 @@
               `render pipeline ${pipeId} target ${idx}: stripped blend state on ${t.format} (${checked.reason})`
             );
           }
-          sanitizedTargets[idx] = checked.target;
+          let finalTarget = checked.target;
+          // Mirror Native Dawn (native_executor.cpp:6375-6382): color targets the fragment shader
+          // never writes must have writeMask = 0 so Dawn validation passes on MRT passes.
+          if (
+            fsWrittenLocations instanceof Set &&
+            !fsWrittenLocations.has(idx) &&
+            finalTarget.writeMask !== 0
+          ) {
+            finalTarget = { ...finalTarget, writeMask: 0 };
+            if (handler.telemetry) {
+              handler.telemetry.writeMasksCleared =
+                (handler.telemetry.writeMasksCleared || 0) + 1;
+            }
+          }
+          sanitizedTargets[idx] = finalTarget;
         }
         targets = sanitizedTargets;
       }
@@ -981,9 +1559,14 @@
 
     const vsSource = getShaderSourceText(vs);
     const fsSource = fs ? getShaderSourceText(fs) : null;
-    const wgslBindings = mergeWgslGroup0Bindings(
+    const rawWgslBindings = mergeWgslGroup0Bindings(
       vsSource ? parseWgslGroup0Bindings(vsSource) : [],
       fsSource ? parseWgslGroup0Bindings(fsSource) : []
+    );
+    const wgslBindings = fillRemapMinBindingSizes(
+      rawWgslBindings,
+      [vsRefl, fsRefl],
+      [vsFullCode || vsSource, fsFullCode || fsSource]
     );
     let autoLayoutRemap = false;
     const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
@@ -994,13 +1577,21 @@
     ) {
       layout = 'auto';
       autoLayoutRemap = true;
-      handler._lastBuiltRenderPipelineAutoLayout = { autoLayoutRemap: true, wgslBindings };
+      handler._lastBuiltRenderPipelineAutoLayout = {
+        autoLayoutRemap: true,
+        wgslBindings,
+        interstagePatched,
+      };
       handler._recordTelemetryWarningOnce(
         `auto-layout-remap:render:${pipeId}:${layoutId}`,
         `render pipeline ${pipeId}: explicit layout ${layoutId} incompatible with WGSL @group(0) bindings; falling back to layout:'auto'`
       );
     } else {
-      handler._lastBuiltRenderPipelineAutoLayout = { autoLayoutRemap: false, wgslBindings };
+      handler._lastBuiltRenderPipelineAutoLayout = {
+        autoLayoutRemap: false,
+        wgslBindings,
+        interstagePatched,
+      };
     }
 
     if (layoutId === 0 || autoLayoutRemap) {
@@ -1012,10 +1603,9 @@
       handler.telemetry.depthCompareDefaults += 1;
     }
 
-    const vsEntryPoint = handler._resolveEntryPoint(vs, 'vertex');
     const descriptor = {
       layout,
-      vertex: { module: vs.module, entryPoint: vsEntryPoint, buffers: key.buffers },
+      vertex: { module: vertexModule, entryPoint: vsEntryPoint, buffers: key.buffers },
       primitive: key.primitive,
       multisample,
     };
@@ -1044,6 +1634,7 @@
       fsId,
       layoutId,
       autoLayoutRemap: Boolean(autoLayoutInfo && autoLayoutInfo.autoLayoutRemap),
+      interstagePatched: Boolean(autoLayoutInfo && autoLayoutInfo.interstagePatched),
       wgslBindings:
         autoLayoutInfo && Array.isArray(autoLayoutInfo.wgslBindings) ? autoLayoutInfo.wgslBindings : [],
     };
@@ -1245,7 +1836,7 @@
         firstBuffer && typeof firstBuffer.arrayStride === 'number' ? firstBuffer.arrayStride : 0;
       const topology =
         (descriptor.primitive && descriptor.primitive.topology) || 'triangle-list';
-      handler.processor._pipelineMeta.set(id, {
+      const pipeMetaEntry = {
         id,
         vsShaderId: vsId,
         fsShaderId: fsId,
@@ -1259,15 +1850,21 @@
         usesFallbackShader,
         expectsGroup0,
         fallbackProfile: effectiveFallbackProfile,
-      });
+      };
+      if (info.interstagePatched) {
+        pipeMetaEntry.interstagePatched = true;
+      }
+      handler.processor._pipelineMeta.set(id, pipeMetaEntry);
       if (
         handler.processor._diagnosticsTracker &&
         typeof handler.processor._diagnosticsTracker.recordRenderPipeline === 'function'
       ) {
-        const targets = descriptor.fragment && Array.isArray(descriptor.fragment.targets)
-          ? descriptor.fragment.targets
-          : null;
-        const format0 = targets && targets[0] && targets[0].format ? targets[0].format : null;
+        const fragTargets =
+          descriptor.fragment && Array.isArray(descriptor.fragment.targets)
+            ? descriptor.fragment.targets
+            : null;
+        const format0 =
+          fragTargets && fragTargets[0] && fragTargets[0].format ? fragTargets[0].format : null;
         handler.processor._diagnosticsTracker.recordRenderPipeline(id, {
           vsHash: (vs && (vs.requestedHash || vs.hashHex)) || null,
           fsHash: (fs && (fs.requestedHash || fs.hashHex)) || null,
@@ -1276,7 +1873,7 @@
           fallbackProfile: effectiveFallbackProfile,
           autoLayoutRemap: Boolean(info.autoLayoutRemap),
           interstagePatched: Boolean(info.interstagePatched),
-          colorTargetCount: targets ? targets.length : 0,
+          colorTargetCount: fragTargets ? fragTargets.length : 0,
           format: format0,
           hasDepth: Boolean(descriptor.depthStencil),
           topology,
@@ -1315,7 +1912,12 @@
     }
     const { entryPoint: csEntryPoint, hasComputeAttr } = handler._inspectComputeShaderEntryPoint(cs, csId);
     const csSource = getShaderSourceText(cs);
-    const wgslBindings = csSource ? parseWgslGroup0Bindings(csSource) : [];
+    const csRefl = resolveStageReflectionEntry(handler.processor, csId, cs, 'compute');
+    const wgslBindings = fillRemapMinBindingSizes(
+      csSource ? parseWgslGroup0Bindings(csSource) : [],
+      [csRefl],
+      [csSource]
+    );
     let autoLayoutRemap = false;
     const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
     if (
@@ -1489,7 +2091,12 @@
     }
     if (!built || !built.reflected) return false;
     const csSource = getShaderSourceText(cs);
-    const wgslBindings = csSource ? parseWgslGroup0Bindings(csSource) : [];
+    const csRefl = resolveStageReflectionEntry(handler.processor, csId, cs, 'compute');
+    const wgslBindings = fillRemapMinBindingSizes(
+      csSource ? parseWgslGroup0Bindings(csSource) : [],
+      [csRefl],
+      [csSource]
+    );
     const descriptor = built.descriptor;
     const fallbackDescriptor = wgslBindings.length > 0 ? { ...descriptor, layout: 'auto' } : null;
     handler._compilePipelineAsync(
@@ -1550,6 +2157,9 @@
     classifyWgslTextureDim,
     extractWgslFunctionBodies,
     parseWgslGroup0Bindings,
+    parseWgslBufferMinBindingSizes,
+    fillRemapMinBindingSizes,
+    resolveInterstageCompatModules,
     mergeWgslGroup0Bindings,
     isExplicitLayoutCompatibleWithWgsl,
     resolveShaderEntryPoint,
