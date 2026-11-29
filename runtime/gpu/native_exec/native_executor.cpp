@@ -888,9 +888,26 @@ struct NativeExecutor::Impl {
     std::unordered_map<uint32_t, RenderPipelineEntry> render_pipelines;
     std::unordered_map<uint32_t, ComputePipelineEntry> compute_pipelines;
     std::unordered_map<uint32_t, wgpu::BindGroup> bind_groups;
-    std::unordered_map<std::string, wgpu::Buffer> dummy_buffers;
-    std::unordered_map<std::string, wgpu::Sampler> dummy_samplers;
-    std::unordered_map<std::string, wgpu::TextureView> dummy_views;
+    // Dummy resources by shape (dummy_resource): a = size / sampler kind / texture shape, owner + binding for
+    // the per-(owner, binding) writable ones. Built per bind group entry, so no string keys.
+    struct DummyKey {
+        uint64_t a = 0, owner = 0;
+        uint32_t binding = 0, per_binding = 0;
+        bool operator==(const DummyKey& o) const {
+            return a == o.a && owner == o.owner && binding == o.binding && per_binding == o.per_binding;
+        }
+    };
+    struct DummyKeyHash {
+        size_t operator()(const DummyKey& k) const {
+            uint64_t h = k.a * 0x9E3779B97F4A7C15ull;
+            h ^= k.owner + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            h ^= (uint64_t{k.binding} << 1 | k.per_binding) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<DummyKey, wgpu::Buffer, DummyKeyHash> dummy_buffers;
+    std::unordered_map<DummyKey, wgpu::Sampler, DummyKeyHash> dummy_samplers;
+    std::unordered_map<DummyKey, wgpu::TextureView, DummyKeyHash> dummy_views;
     // Buffer aliasing (view_alias_model.h): bind group handle -> its buffer bindings; scratch copies by size class.
     std::unordered_map<const void*, std::shared_ptr<BgInfo>> bg_infos;
     std::unordered_map<const void*, TexViewMeta> view_meta;  // every created texture view -> its subresource range
@@ -7098,8 +7115,13 @@ struct NativeExecutor::Impl {
             const uint64_t size = std::max<uint64_t>(256, (le.min_binding_size + 3) / 4 * 4);
             // A read-write storage dummy is its own buffer per (owner, binding): two bindings of one buffer, one
             // of them writable, are rejected inside a dispatch (Dawn: "Writable storage buffer binding aliasing").
-            std::string key = "buffer:" + std::to_string(size);
-            if (le.subtype == 1) key += ":o" + std::to_string(owner) + "b" + std::to_string(le.binding);
+            DummyKey key;
+            key.a = size;
+            if (le.subtype == 1) {
+                key.owner = owner;
+                key.binding = le.binding;
+                key.per_binding = 1;
+            }
             auto it = dummy_buffers.find(key);
             if (it == dummy_buffers.end()) {
                 wgpu::BufferDescriptor bd{};
@@ -7111,7 +7133,8 @@ struct NativeExecutor::Impl {
             return d;
         }
         if (le.kind == 1) {
-            const std::string key = "sampler:" + std::to_string(le.subtype);
+            DummyKey key;
+            key.a = le.subtype;
             auto it = dummy_samplers.find(key);
             if (it == dummy_samplers.end()) {
                 wgpu::SamplerDescriptor sd{};
@@ -7133,11 +7156,15 @@ struct NativeExecutor::Impl {
         const bool ms = !storage && le.multisampled;
         if (ms && (!render_attachment_supported(format, features) || format_is_float32(format) || format_is_integer(format)))
             format = 22;
-        std::string key = "tex:" + std::to_string(format) + ":" + std::to_string(le.view_dim) + ":" +
-                                std::to_string(ms) + ":" + std::to_string(storage);
+        DummyKey key;
+        key.a = uint64_t{format} | uint64_t{le.view_dim} << 8 | uint64_t{ms} << 16 | uint64_t{storage} << 17;
         // Writable storage textures must not alias inside one pass (Dawn: "writable storage texture
         // used twice"): each (owner, binding) gets its own dummy.
-        if (storage) key += ":o" + std::to_string(owner) + "b" + std::to_string(le.binding);
+        if (storage) {
+            key.owner = owner;
+            key.binding = le.binding;
+            key.per_binding = 1;
+        }
         auto it = dummy_views.find(key);
         if (it == dummy_views.end()) {
             const uint32_t layers = le.view_dim == 4 || le.view_dim == 5 ? 6 : 1;
