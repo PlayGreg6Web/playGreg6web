@@ -1565,12 +1565,19 @@
 
     pumpWriteQueue(options = {}) {
       const force = Boolean(options && options.force);
-      // Read-priority throttling: keep concurrency at 1 during active demand fetches instead of
-      // starving OPFS writes to 0 (which causes write-queue drops during sustained boot streaming).
+      // Read-priority gating: defer background OPFS L2 write-through while demand slab fetches
+      // are active, EXCEPT once the pending write queue reaches half capacity (sustained boot
+      // streaming) where trickling 1 concurrent write prevents queue-drop starvation.
+      const queuePressureThreshold = Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2));
       const effectiveConcurrency =
         !force && this._isDemandReadActive()
-          ? 1
+          ? this._opfsL2WriteQueue.size >= queuePressureThreshold
+            ? 1
+            : 0
           : this.maxOpfsL2WriteConcurrency;
+      if (effectiveConcurrency <= 0) {
+        return;
+      }
       while (
         this._activeOpfsL2Writes.size < effectiveConcurrency &&
         this._opfsL2WriteQueue.size > 0

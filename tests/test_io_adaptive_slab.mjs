@@ -106,12 +106,13 @@ test('adaptiveSlabSizing cuts random .rpf read amplification by 32x while promot
   assert.ok(stats.adaptiveSlab.chunkOpenProbes >= 1);
 });
 
-test('IoOpfsStore.pumpWriteQueue trickles 1 concurrent write during active demand reads instead of starving to 0', async () => {
+test('IoOpfsStore.pumpWriteQueue defers small queues during demand reads and trickles 1 write under sustained queue pressure', async () => {
   let writeStarted = 0;
   let resolveWrite;
   const store = new IoOpfsStore({
     isDemandReadActive: () => true,
     maxOpfsL2WriteConcurrency: 2,
+    maxPendingOpfsL2Writes: 8,
     opfsDir: {
       async getFileHandle() {
         writeStarted += 1;
@@ -129,27 +130,36 @@ test('IoOpfsStore.pumpWriteQueue trickles 1 concurrent write during active deman
       },
     },
   });
-  // Queue 2 write tasks while demand reads are active.
-  store._opfsL2WriteQueue.set('k1', {
-    writeKey: 'k1',
-    normPath: 'shaders.rpf',
-    offset: 0,
-    unitLength: 65536,
-    fp: 'fp1',
-    bytes: new Uint8Array(64),
-  });
-  store._opfsL2WriteQueue.set('k2', {
-    writeKey: 'k2',
-    normPath: 'shaders.rpf',
-    offset: 65536,
-    unitLength: 65536,
-    fp: 'fp1',
-    bytes: new Uint8Array(64),
-  });
+  // Queue 2 write tasks (< half of 8) while demand reads are active -> defers cleanly.
+  for (let i = 0; i < 2; i += 1) {
+    store._opfsL2WriteQueue.set(`k${i}`, {
+      writeKey: `k${i}`,
+      normPath: 'shaders.rpf',
+      offset: i * 65536,
+      unitLength: 65536,
+      fp: 'fp1',
+      bytes: new Uint8Array(64),
+    });
+  }
   store.pumpWriteQueue();
   await Promise.resolve();
-  assert.equal(writeStarted, 1, 'pumpWriteQueue must allow 1 trickle write during active demand reads');
-  assert.equal(store._opfsL2WriteQueue.size, 1, 'second write waits while demand read concurrency is capped at 1');
+  assert.equal(writeStarted, 0, 'small write queue must defer while demand read is active');
+
+  // Under sustained streaming pressure (>= half capacity), trickle 1 concurrent write to prevent drops.
+  for (let i = 2; i < 4; i += 1) {
+    store._opfsL2WriteQueue.set(`k${i}`, {
+      writeKey: `k${i}`,
+      normPath: 'shaders.rpf',
+      offset: i * 65536,
+      unitLength: 65536,
+      fp: 'fp1',
+      bytes: new Uint8Array(64),
+    });
+  }
+  store.pumpWriteQueue();
+  await Promise.resolve();
+  assert.equal(writeStarted, 1, 'pumpWriteQueue must trickle 1 write under queue pressure during active demand reads');
+  assert.equal(store._opfsL2WriteQueue.size, 3, 'remaining writes wait while demand trickle concurrency is capped at 1');
   if (resolveWrite) resolveWrite();
   await new Promise((r) => setTimeout(r, 10));
 });
