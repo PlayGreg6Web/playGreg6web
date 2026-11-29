@@ -11350,9 +11350,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
             for (const BgBufInfo& bi : it->second->bufs) {
                 const uint64_t off = watch_bound_offset(bi.offset, bi.dyn_rank, w.offsets);
-                const bool uni = static_cast<bool>(bi.buffer.GetUsage() & wgpu::BufferUsage::Uniform);
                 add(bi.buffer, off, bi.size,
-                    "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (uni ? " U" : " S") + " buf " +
+                    "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + " buf " +
                         std::to_string(watch_buffer_id(bi.buffer)) + "/" + std::to_string(bi.buffer.GetSize()) + " +" +
                         std::to_string(bi.offset) + (bi.dyn_rank >= 0 ? "+dyn" + std::to_string(off - bi.offset) : "") +
                         " size " + std::to_string(bi.size) + (bi.writable ? " rw" : ""));
