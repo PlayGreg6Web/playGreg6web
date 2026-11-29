@@ -6163,7 +6163,11 @@ HResult Device::create_mesh_pso(const GuestGraphicsPipelineStateDesc& g, const G
                                    JoinOptions{options_.bridge.binding_arrays, kMeshUserDataBase});
     bridge::PipelineLayoutDesc draw_layout;
     const auto ps_refl = ps_key != 0 ? refl->find(ps_key) : refl->end();
-    if (ok && ps_refl != refl->end()) {
+    if (ok && ps_id == 0) {
+        // Depth-only / shadow mesh pass: draw_vs only reads @group(3) mesh output and binds
+        // nothing from the root signature (one empty group keeps plans_ non-empty for extend()).
+        draw_layout.groups.resize(1);
+    } else if (ok && ps_refl != refl->end()) {
         ok = join_pipeline_layout(rs->signature().desc(), /*compute=*/false,
                                   {{GpuShaderStageBits::Fragment, &ps_refl->second}}, &draw_layout, &report, nullptr,
                                   JoinOptions{options_.bridge.binding_arrays});

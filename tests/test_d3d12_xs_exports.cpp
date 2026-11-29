@@ -10678,6 +10678,147 @@ void test_flush_shadow_dirty_indices_and_ia_index() {
     }
 }
 
+// #2383 (Refs #663): Every skipped ExecuteIndirect call is attributed to a per-reason Work counter
+// in boot reports, and empty AS/MS/CS subobjects in pipeline streams do not misclassify pipelines
+// or trip "amplification shaders".
+void test_execute_indirect_skip_reasons_and_mesh_stream_parsing() {
+    namespace xb = dg::xbox;
+    CHECK(std::string(dg::work_name(dg::Work::IndirectMeshSkipped)) == "indirect_mesh_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::IndirectType105Skipped)) == "indirect_type105_skipped");
+    CHECK(std::string(dg::work_name(dg::Work::IndirectOtherSkipped)) == "indirect_other_skipped");
+
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    int32_t result = -1;
+
+    // 1. Per-reason ExecuteIndirect skip attribution & exact sum invariant.
+    const uint64_t list = scene.new_list();
+    const uint64_t buf = committed(fx, scene.device, 1, buffer_desc(1024), 0x800);
+    auto make_sig = [&](uint32_t stride, uint32_t count, const uint32_t* words, size_t nwords) {
+        dg::GuestCommandSignatureDesc d{stride, count, put_bytes(words, nwords * sizeof(uint32_t)), 0};
+        return fx.create(scene.device, Slot::CreateCommandSignature, {I(put(d)), I(0)},
+                         dg::IID_ID3D12CommandSignature, &result);
+    };
+    const uint32_t mesh_arg[4] = {dg::CommandSignature::kIndirectArgDispatchMesh, 0, 0, 0};
+    const uint32_t t105_arg[4] = {dg::CommandSignature::kIndirectArgXbox105, 0, 0, 0};
+    const uint32_t draw_arg[4] = {dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint32_t vi_args[8] = {dg::CommandSignature::kIndirectArgVertexBufferView, 0, 0, 0,
+                                 dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint32_t rv_args[8] = {dg::CommandSignature::kIndirectArgCbv, 0, 0, 0,
+                                 dg::CommandSignature::kIndirectArgDraw, 0, 0, 0};
+    const uint64_t mesh_sig = make_sig(12, 1, mesh_arg, 4);
+    const uint64_t t105_sig = make_sig(12, 1, t105_arg, 4);
+    const uint64_t draw_sig = make_sig(16, 1, draw_arg, 4);
+    const uint64_t vi_sig = make_sig(32, 2, vi_args, 8);
+    const uint64_t rv_sig = make_sig(32, 2, rv_args, 8);
+    CHECK(mesh_sig != 0 && t105_sig != 0 && draw_sig != 0 && vi_sig != 0 && rv_sig != 0);
+
+    // Unresolved compute PSO (shader not registered): type-105 must attribute to IndirectType105Skipped.
+    const std::vector<uint8_t> unres_cs{'D', 'X', 'B', 'C', 0x99, 0x77};
+    dg::GuestComputePipelineStateDesc cd{};
+    cd.pRootSignature = scene.rs;
+    cd.CS = {put_bytes(unres_cs.data(), unres_cs.size()), unres_cs.size()};
+    const uint64_t unres_cs_pso = fx.create(scene.device, Slot2::CreateComputePipelineState, {I(put(cd))},
+                                            dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && unres_cs_pso != 0 && !object_of<dg::PipelineState>(unres_cs_pso)->resolved());
+
+    const uint64_t total0 = dg::work_total(dg::Work::IndirectExecutionsSkipped);
+    const uint64_t mesh0 = dg::work_total(dg::Work::IndirectMeshSkipped);
+    const uint64_t t105_0 = dg::work_total(dg::Work::IndirectType105Skipped);
+    const uint64_t other0 = dg::work_total(dg::Work::IndirectOtherSkipped);
+    const uint64_t vi0 = dg::work_total(dg::Work::IndirectVertexIndexArgsSkipped);
+    const uint64_t rv0 = dg::work_total(dg::Work::IndirectRootViewArgsSkipped);
+
+    CHECK(hr(fx.vcall(list, Slot2::Reset, {I(scene.allocator), I(scene.pso)})) == 0);
+    // Mesh signature with a regular (non-mesh) graphics PSO -> IndirectMeshSkipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(mesh_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Type-105 signature with no mesh PSO and no compute PSO -> IndirectType105Skipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(t105_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Type-105 signature with an unresolved compute PSO -> still IndirectType105Skipped (not Other).
+    staged_set_pipeline_state(fx, fx.thread, list, unres_cs_pso);
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(t105_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Null signature and misaligned offset -> IndirectOtherSkipped.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(0), I(1), I(buf), I(0), I(0), I(0)});
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(1), I(buf), I(2), I(0), I(0)});
+    // Per-command view and root-view signatures -> their respective counters.
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(vi_sig), I(1), I(buf), I(0), I(0), I(0)});
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(rv_sig), I(1), I(buf), I(0), I(0), I(0)});
+    // Zero max_count -> clean no-op (not counted in skipped).
+    fx.vcall(list, XSlot::ExecuteIndirect, {I(draw_sig), I(0), I(buf), I(0), I(0), I(0)});
+    CHECK(hr(fx.vcall(list, Slot2::Close)) == 0);
+
+    const uint64_t d_total = dg::work_total(dg::Work::IndirectExecutionsSkipped) - total0;
+    const uint64_t d_mesh = dg::work_total(dg::Work::IndirectMeshSkipped) - mesh0;
+    const uint64_t d_t105 = dg::work_total(dg::Work::IndirectType105Skipped) - t105_0;
+    const uint64_t d_other = dg::work_total(dg::Work::IndirectOtherSkipped) - other0;
+    const uint64_t d_vi = dg::work_total(dg::Work::IndirectVertexIndexArgsSkipped) - vi0;
+    const uint64_t d_rv = dg::work_total(dg::Work::IndirectRootViewArgsSkipped) - rv0;
+    CHECK(d_mesh == 1 && d_t105 == 2 && d_other == 2 && d_vi == 1 && d_rv == 1);
+    CHECK(d_total == 7 && d_total == d_mesh + d_t105 + d_other + d_vi + d_rv);
+    CHECK(counter(dev, xb::Counter::IndirectMeshSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectType105Skipped) == 2);
+    CHECK(counter(dev, xb::Counter::IndirectSkipped) == 2);
+    CHECK(counter(dev, xb::Counter::IndirectVertexIndexArgsSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectRootViewArgsSkipped) == 1);
+    CHECK(counter(dev, xb::Counter::IndirectZeroCount) == 1);
+
+    // 2. Pipeline stream parsing: empty AS subobject (D3DX12_MESH_SHADER_PIPELINE_STATE_DESC style)
+    // must NOT set amplification=true, while a populated AS subobject still does.
+    auto stream_desc = [&](const std::vector<uint8_t>& b) {
+        return put(xb::GuestPipelineStateStreamDesc{b.size(), put_bytes(b.data(), b.size())});
+    };
+    const std::vector<uint8_t> ms_bytes{'D', 'X', 'B', 'C', 0x4D, 0x53};
+    const std::vector<uint8_t> as_bytes{'D', 'X', 'B', 'C', 0x41, 0x53};
+    const dg::GuestShaderBytecode empty_bc{0, 0};
+    const dg::GuestShaderBytecode ms_bc{put_bytes(ms_bytes.data(), ms_bytes.size()), ms_bytes.size()};
+    const dg::GuestShaderBytecode as_bc{put_bytes(as_bytes.data(), as_bytes.size()), as_bytes.size()};
+
+    xb::StreamPipeline parsed{};
+    std::string error;
+
+    // 2a. Empty AS + populated MS -> Mesh without amplification.
+    StreamBuilder mesh_empty_as;
+    mesh_empty_as.add<uint64_t>(0, 8, scene.rs);
+    mesh_empty_as.add(23, 8, empty_bc);
+    mesh_empty_as.add(24, 8, ms_bc);
+    mesh_empty_as.finish();
+    CHECK(xb::parse_pipeline_stream(mesh_empty_as.bytes.data(), mesh_empty_as.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Mesh && !parsed.amplification &&
+          parsed.mesh.pShaderBytecode == ms_bc.pShaderBytecode && parsed.mesh.BytecodeLength == ms_bc.BytecodeLength);
+    const uint64_t mpso_no_as = fx.create(scene.device, XSlot::CreatePsoStream,
+                                          {I(stream_desc(mesh_empty_as.bytes))}, dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && mpso_no_as != 0);
+    CHECK(object_of<dg::PipelineState>(mpso_no_as)->unsupported_reason() != "amplification shaders");
+
+    // 2b. Populated AS + populated MS -> Mesh with amplification=true (still placeholder "amplification shaders").
+    StreamBuilder mesh_with_as;
+    mesh_with_as.add<uint64_t>(0, 8, scene.rs);
+    mesh_with_as.add(23, 8, as_bc);
+    mesh_with_as.add(24, 8, ms_bc);
+    mesh_with_as.finish();
+    CHECK(xb::parse_pipeline_stream(mesh_with_as.bytes.data(), mesh_with_as.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Mesh && parsed.amplification);
+    const uint64_t mpso_as = fx.create(scene.device, XSlot::CreatePsoStream, {I(stream_desc(mesh_with_as.bytes))},
+                                       dg::IID_ID3D12PipelineState, &result);
+    CHECK(result == 0 && mpso_as != 0);
+    CHECK(object_of<dg::PipelineState>(mpso_as)->unsupported_reason() == "amplification shaders");
+
+    // 2c. Unified graphics stream with VS plus empty AS, MS, and CS subobjects -> Graphics, !amplification.
+    StreamBuilder unified_gfx;
+    unified_gfx.add<uint64_t>(0, 8, scene.rs);
+    unified_gfx.add(1, 8, dg::GuestShaderBytecode{put_bytes(scene.vs_bytes.data(), scene.vs_bytes.size()),
+                                                  scene.vs_bytes.size()});
+    unified_gfx.add(6, 8, empty_bc);
+    unified_gfx.add(23, 8, empty_bc);
+    unified_gfx.add(24, 8, empty_bc);
+    unified_gfx.finish();
+    CHECK(xb::parse_pipeline_stream(unified_gfx.bytes.data(), unified_gfx.bytes.size(), &parsed, &error));
+    CHECK(parsed.kind == xb::StreamPipelineKind::Graphics && !parsed.amplification);
+
+    scene.release_all({list, buf, mesh_sig, t105_sig, draw_sig, vi_sig, rv_sig, unres_cs_pso, mpso_no_as, mpso_as});
+}
+
 int main() {
     // The flush of CPU-visible buffers uses the arena's write tracking where it exists (the boot
     // harness turns it on); exercise that path here too.
@@ -10768,6 +10909,7 @@ int main() {
     test_xbox_wait_frame_event_no_2fps_stall();
     test_xbox_presentx_color_space_and_planes();
     test_xbox_presentx_base_plane_opaque_alpha();
+    test_execute_indirect_skip_reasons_and_mesh_stream_parsing();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_d3d12_xs_exports: %d failure(s)\n", g_failures);
         return 1;

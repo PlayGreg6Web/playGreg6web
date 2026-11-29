@@ -353,15 +353,24 @@ bool parse_pipeline_stream(const uint8_t* bytes, size_t size, StreamPipeline* ou
         case 5: std::memcpy(&g.GS, d, 16); break;
         case 6:
             std::memcpy(&p.compute.CS, d, 16);
-            has_cs = true;
+            if (p.compute.CS.pShaderBytecode != 0 && p.compute.CS.BytecodeLength != 0) {
+                has_cs = true;
+            }
             break;
-        case 23:
-            p.amplification = true;
-            has_mesh = true;
+        case 23: {
+            GuestShaderBytecode as{};
+            std::memcpy(&as, d, 16);
+            if (as.pShaderBytecode != 0 && as.BytecodeLength != 0) {
+                p.amplification = true;
+                has_mesh = true;
+            }
             break;
+        }
         case 24:
             std::memcpy(&p.mesh, d, 16);
-            has_mesh = true;
+            if (p.mesh.pShaderBytecode != 0 && p.mesh.BytecodeLength != 0) {
+                has_mesh = true;
+            }
             break;
         case 7: std::memcpy(&g.StreamOutput, d, 32); break;
         case 8: std::memcpy(&g.BlendState, d, sizeof(GuestBlendDesc)); break;
@@ -2701,10 +2710,22 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     const auto skip = [&](xbox::Counter counter) {
         device_->count(counter);
         count_work(Work::IndirectExecutionsSkipped);
-        if (counter == xbox::Counter::IndirectVertexIndexArgsSkipped) {
+        switch (counter) {
+        case xbox::Counter::IndirectVertexIndexArgsSkipped:
             count_work(Work::IndirectVertexIndexArgsSkipped);
-        } else if (counter == xbox::Counter::IndirectRootViewArgsSkipped) {
+            break;
+        case xbox::Counter::IndirectRootViewArgsSkipped:
             count_work(Work::IndirectRootViewArgsSkipped);
+            break;
+        case xbox::Counter::IndirectMeshSkipped:
+            count_work(Work::IndirectMeshSkipped);
+            break;
+        case xbox::Counter::IndirectType105Skipped:
+            count_work(Work::IndirectType105Skipped);
+            break;
+        default:
+            count_work(Work::IndirectOtherSkipped);
+            break;
         }
         device_->note_skipped_draw();
     };
@@ -2733,7 +2754,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         // compute dispatch.
         if (graphics_pso_ != nullptr && graphics_pso_->mesh() != nullptr && graphics_pso_->resolved()) {
             e.kind = bridge::IndirectKind::DispatchMesh;
-        } else if (compute_pso_ != nullptr) {
+        } else if (compute_pso_ != nullptr && compute_pso_->resolved()) {
             e.kind = bridge::IndirectKind::Dispatch;
         } else {
             skip(xbox::Counter::IndirectType105Skipped);
@@ -2775,7 +2796,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
                 return;
             }
             if (e.constant_count >= bridge::kMaxIndirectRootConstants || e.kind == bridge::IndirectKind::DispatchMesh) {
-                skip(xbox::Counter::IndirectSkipped);
+                skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped
+                                                                  : xbox::Counter::IndirectSkipped);
                 return;
             }
             e.constants[e.constant_count++] = {arg.root_parameter, arg.dest_word, arg.num_words, work_word};

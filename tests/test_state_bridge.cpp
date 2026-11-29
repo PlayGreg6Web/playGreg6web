@@ -8181,6 +8181,146 @@ void test_srgb_uav_hdr_storage_and_cpu_wideners() {
     }
 }
 
+// #2383 (Refs #663): Depth-only (null PS) mesh PSOs register an RS-independent empty draw_layout
+// for {draw_vs, 0}, so two depth-only mesh PSOs sharing a MeshOutputLayout with different root
+// signatures both resolve and dispatch cleanly without binding stale RS descriptors.
+void test_depth_only_mesh_pso_across_root_signatures() {
+    namespace com = playgta6::guest::com;
+    namespace dg = playgta6::gpu::d3d12_guest;
+
+    os::VirtualMemoryArena arena;
+    com::reset_com_bridge();
+    com::set_guest_memory(&arena);
+    {
+        const uint64_t mem =
+            arena.virtual_alloc(0, 64u << 10, os::kMemReserve | os::kMemCommit, os::PageProtect::ReadWrite);
+        CHECK(mem != 0);
+        const uint64_t out_slot = mem;
+        const std::array<uint8_t, 16> ms_bytes = {'M', 'S', 'D', 'Z', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        const uint64_t ms_va = mem + 0x1000;
+        CHECK(com::write_guest(ms_va, ms_bytes.data(), ms_bytes.size()));
+
+        const uint64_t ms_id = dg::shader_identity(ms_bytes.data(), ms_bytes.size());
+        const uint64_t ms_key = bridge::mesh_compute_pack_key(ms_id);
+
+        auto pack = std::make_shared<gpu::ShaderPackIndex>();
+        pack->emplace(ms_key, gpu::PackStage::Compute);
+        auto refl = std::make_shared<gpu::StageReflectionIndex>();
+        gpu::StageReflection mr{};
+        mr.has_mesh_output = true;
+        mr.mesh_output = bridge::MeshOutputLayout{64, 64, 8};
+        refl->emplace(ms_key, mr);
+
+        dg::DeviceOptions opts;
+        opts.shader_pack = pack;
+        opts.stage_reflection = refl;
+        opts.sink = [](const uint8_t*, size_t) {};
+        auto device = com::create_object<dg::Device>(com::implements(dg::kID3D12Device), opts);
+        CHECK(device);
+        device->initialize_guest_payload();
+        CHECK(device->mesh_pipelines_possible());
+
+        // Root signature 1: CBV at b0.
+        d3d::RootSignatureDesc rsd1{};
+        d3d::RootParameterDesc p1{};
+        p1.parameter_type = d3d::RootParameterType::Cbv;
+        p1.shader_register = 0;
+        rsd1.parameters.push_back(p1);
+        auto rs1_obj = std::make_unique<d3d::RootSignature>();
+        CHECK(d3d::RootSignature::build(rsd1, rs1_obj.get()).ok());
+        auto rs1 = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                         dg::device_ref(device.get()), std::move(rs1_obj));
+
+        // Root signature 2: SRV at t3 + UAV at u1 (no b0!).
+        d3d::RootSignatureDesc rsd2{};
+        d3d::RootParameterDesc p2a{};
+        p2a.parameter_type = d3d::RootParameterType::Srv;
+        p2a.shader_register = 3;
+        d3d::RootParameterDesc p2b{};
+        p2b.parameter_type = d3d::RootParameterType::Uav;
+        p2b.shader_register = 1;
+        rsd2.parameters.push_back(p2a);
+        rsd2.parameters.push_back(p2b);
+        auto rs2_obj = std::make_unique<d3d::RootSignature>();
+        CHECK(d3d::RootSignature::build(rsd2, rs2_obj.get()).ok());
+        auto rs2 = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                         dg::device_ref(device.get()), std::move(rs2_obj));
+        CHECK(rs1 && rs2);
+
+        dg::GuestGraphicsPipelineStateDesc g{};
+        g.NumRenderTargets = 0;
+        g.DSVFormat = static_cast<uint32_t>(pso::DxgiFormat::D32_FLOAT);
+        g.SampleMask = 0xFFFFFFFFu;
+        g.SampleCount = 1;
+        g.RasterizerState.FillMode = 3;  // SOLID
+        g.RasterizerState.CullMode = 3;  // BACK
+        g.RasterizerState.DepthClipEnable = 1;
+        g.DepthStencilState.DepthEnable = 1;
+        g.DepthStencilState.DepthWriteMask = 1;
+        g.DepthStencilState.DepthFunc = 2;
+        g.DepthStencilState.FrontFace = {1, 1, 1, 8};
+        g.DepthStencilState.BackFace = {1, 1, 1, 8};
+        g.PS = {0, 0};  // depth-only / shadow mesh pass
+        dg::GuestShaderBytecode ms{ms_va, ms_bytes.size()};
+
+        // PSO 1 on rs1.
+        g.pRootSignature = rs1->identity();
+        uint64_t pso1_ptr = 0;
+        CHECK(device->create_mesh_pso(g, ms, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) == dg::kSOk);
+        CHECK(com::read_guest(out_slot, pso1_ptr) && pso1_ptr != 0);
+        com::detail::Resolved res1{};
+        CHECK(com::detail::lookup_interface(pso1_ptr, &res1));
+        auto* ps1 = static_cast<dg::PipelineState*>(res1.object.get());
+        CHECK(ps1->mesh() != nullptr && ps1->resolved());
+
+        // PSO 2 on rs2 (reuses {draw_vs, 0} layout, must still resolve and dispatch with zero errors).
+        g.pRootSignature = rs2->identity();
+        uint64_t pso2_ptr = 0;
+        CHECK(device->create_mesh_pso(g, ms, false, dg::IID_ID3D12PipelineState, com::OutPtr{out_slot}) == dg::kSOk);
+        CHECK(com::read_guest(out_slot, pso2_ptr) && pso2_ptr != 0);
+        com::detail::Resolved res2{};
+        CHECK(com::detail::lookup_interface(pso2_ptr, &res2));
+        auto* ps2 = static_cast<dg::PipelineState*>(res2.object.get());
+        CHECK(ps2->mesh() != nullptr && ps2->resolved());
+        CHECK(device->counter(dg::xbox::Counter::MeshPipelineStates) == 2);
+        CHECK(device->counter(dg::xbox::Counter::PlaceholderPipelineStates) == 0);
+
+        // Dispatch PSO 2 into a depth-only render target using rs2: must succeed with zero null bindings.
+        constexpr uint32_t kDepthTex = 9001;
+        device->state_bridge().register_texture(
+            kDepthTex, {pso::DxgiFormat::D32_FLOAT, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+        d3d::DescriptorHeap* dsv_heap = make_heap(device->heaps(), d3d::DescriptorHeapType::Dsv, 1, false);
+        d3d::ViewDesc dsv_desc;
+        dsv_desc.format = static_cast<uint32_t>(pso::DxgiFormat::D32_FLOAT);
+        dsv_desc.dimension = d3d::DsvDimension::Texture2D;
+        CHECK(device->heaps().create_depth_stencil_view(kDepthTex, &dsv_desc, dsv_heap->cpu_handle(0)) ==
+              d3d::Status::Ok);
+
+        {
+            gpu::CommandEncoder enc;
+            bridge::CommandListBridge list(device->state_bridge(), enc);
+            CHECK(list.SetGraphicsRootSignature(&rs2->signature()) == d3d::Status::Ok);
+            const d3d::CpuDescriptorHandle dsv = dsv_heap->cpu_handle(0);
+            list.OMSetRenderTargets(0, nullptr, false, &dsv);
+            list.SetMeshPipelineState(ps2->mesh());
+            const size_t mark = enc.size();
+            CHECK(list.DispatchMesh(2, 1, 1));
+            CHECK(list.stats().mesh_dispatches == 1);
+            CHECK(list.stats().null_bound_empty == 0);
+            CHECK(list.diagnostics() == 0);
+            CHECK(list.pipeline_diagnostics() == 0);
+            const std::vector<Packet> pkts = decode(enc, mark);
+            CHECK(find_op(pkts, GpuOpcode::DispatchCompute) < pkts.size());
+            CHECK(find_op(pkts, GpuOpcode::Draw) < pkts.size());
+        }
+
+        res1.object->release();
+        res2.object->release();
+    }
+    com::reset_com_bridge();
+    com::set_guest_memory(nullptr);
+}
+
 int main() {
     test_ui_a8_blend_fidelity();
     test_g81_depth_bias_and_shadow_map_parity();
@@ -8248,6 +8388,7 @@ int main() {
     test_msaa_resolve_pins_resources_across_unexecuted_frame_advance();
     test_view_format_color_fidelity_and_bc_subresource_extents();
     test_srgb_uav_hdr_storage_and_cpu_wideners();
+    test_depth_only_mesh_pso_across_root_signatures();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

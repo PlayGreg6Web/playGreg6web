@@ -47,6 +47,9 @@ const char* work_name(Work w) {
     case Work::IndirectExecutionsEmitted: return "indirect_executions_emitted";
     case Work::IndirectVertexIndexArgsSkipped: return "indirect_vertex_index_args_skipped";
     case Work::IndirectRootViewArgsSkipped: return "indirect_root_view_args_skipped";
+    case Work::IndirectMeshSkipped: return "indirect_mesh_skipped";
+    case Work::IndirectType105Skipped: return "indirect_type105_skipped";
+    case Work::IndirectOtherSkipped: return "indirect_other_skipped";
     case Work::TextureUploads: return "texture_uploads";
     case Work::TextureSyncViewSkips: return "texture_sync_view_skips";
     case Work::TextureSyncViewTracked: return "texture_sync_view_tracked";
@@ -1732,6 +1735,7 @@ void CommandList::reset(PipelineState* initial_state) {
     compute_pso_ = nullptr;
     aux_of(this).reset_all();
     bridge_.Reset(nullptr);
+    bridge_.SetMeshPipelineState(nullptr);
     open_ = true;
     if (initial_state != nullptr) {
         bind_pipeline(initial_state);

@@ -1928,6 +1928,9 @@ enum class Work : size_t {
     IndirectExecutionsEmitted,  // G66: draws / indexed draws / dispatches through the clamp pass
     IndirectVertexIndexArgsSkipped,  // ... signatures changing vertex / index buffer views per command (also counted in ...Skipped)
     IndirectRootViewArgsSkipped,     // ... signatures setting root CBV / SRV / UAV addresses per command (also counted in ...Skipped)
+    IndirectMeshSkipped,             // ... mesh dispatch signatures skipped (no emulated mesh PSO bound or bridge rejected; also counted in ...Skipped)
+    IndirectType105Skipped,          // ... Xbox type 105 signatures skipped (no resolved mesh or compute PSO bound or bridge rejected; also counted in ...Skipped)
+    IndirectOtherSkipped,            // ... ExecuteIndirect skipped for any other reason (null/unsupported signature, bad args/stride/alignment, unresolved PSO, rect list, bridge rejected; also counted in ...Skipped)
     TextureUploads,
     TextureSyncViewSkips,    // sync skipped: view-backed range, no page written since the last full check
     TextureSyncViewTracked,  // sync of a wholly view-backed range (skipped or not)
