@@ -41,10 +41,13 @@ uint64_t resolve_hw_watch(const HwWatchSpec& spec, const std::function<bool(uint
 uint64_t hw_watch_dr7(uint64_t dr7, unsigned slot, uint8_t len);
 
 // Test seams: how long the re-arm thread waits for one thread's arm job before it logs `arm_slow`
-// and moves on (0 = 50 ms), and a callback run on the helper right before it suspends a target.
+// and moves on (0 = 50 ms), a callback run on the helper right before it suspends a target, and a
+// callback run on the re-arm thread once a target is armed (`addr` = the kHwWatchSlots slot addresses
+// its debug registers now hold), so a test can wait for the watch instead of sleeping.
 struct HwWatchTestHooks {
     uint32_t arm_wait_ms = 0;
     std::function<void(uint32_t tid)> before_suspend;
+    std::function<void(uint32_t tid, const uint64_t* addr)> on_armed;
 };
 
 // Starts the watch (installs the trap handler, the re-arm thread and its arm helpers); `out_path`

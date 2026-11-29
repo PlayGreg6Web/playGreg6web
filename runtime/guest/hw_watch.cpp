@@ -187,6 +187,7 @@ struct State {
     std::atomic<bool> stop_helpers{false};
     uint32_t arm_wait_ms = 50;
     std::function<void(uint32_t)> before_suspend;
+    std::function<void(uint32_t, const uint64_t*)> on_armed;
     uint64_t arms = 0;
     uint64_t no_helper = 0;
     std::map<uint64_t, std::pair<uint64_t, std::string>> modules;  // base -> (end, name)
@@ -399,6 +400,9 @@ void reap(State& s) {
                           done == 1 ? "true" : "false");
             emit(s, line);
         }
+        if (done == 1 && s.on_armed) {
+            s.on_armed(static_cast<uint32_t>(it->first), it->second->addr.data());
+        }
         it = s.pending.erase(it);
     }
 }
@@ -594,6 +598,7 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
     s->ring = new Hit[kRing];
     s->arm_wait_ms = test_hooks.arm_wait_ms != 0 ? test_hooks.arm_wait_ms : 50;
     s->before_suspend = std::move(test_hooks.before_suspend);
+    s->on_armed = std::move(test_hooks.on_armed);
     for (size_t i = 0; i < kHelpers; ++i) {
         auto h = std::make_unique<Helper>();
         h->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
