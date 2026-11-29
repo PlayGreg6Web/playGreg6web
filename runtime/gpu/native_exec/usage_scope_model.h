@@ -228,7 +228,8 @@ inline ScopeViolation scope_violation(const std::vector<BoundUses>& bound,
         const ResUse* u;
         const std::vector<uint32_t>* dyn;
     };
-    std::vector<Ref> v;
+    thread_local std::vector<Ref> v;  // scratch: runs before every draw / dispatch, keeps its capacity
+    v.clear();
     bool any_writable = false;
     for (size_t gi = 0; gi < bound.size(); ++gi) {
         const BoundUses& b = bound[gi];

@@ -8635,10 +8635,19 @@ struct NativeExecutor::Impl {
                 else if (cpass) set_compute_bind_group(g, group, offsets.size(), offsets.data());
                 return;
             }
-            want[g] = StreamGroup{group, offsets, std::move(usage)};
-            want_mask |= static_cast<uint8_t>(1u << g);
-            dirty_binds |= static_cast<uint8_t>(1u << g);
+            const uint8_t bit = static_cast<uint8_t>(1u << g);
+            StreamGroup& w = want[g];
+            w.group = group;
+            w.offsets.assign(offsets.begin(), offsets.end());  // keeps the slot's capacity
+            w.usage = std::move(usage);
+            want_mask |= bit;
+            dirty_binds |= bit;
         }
+        // flush_binds_impl / compute_scope_blocked scratch, reused across draws and dispatches.
+        std::vector<BoundUses> flush_bound;
+        std::vector<std::vector<uint8_t>> flush_snapped;
+        std::array<std::vector<uint32_t>, kBindSlots> flush_drops, flush_subst_dyn;
+        std::array<BgUses, kBindSlots> flush_masked;
         // The continuation of a render pass: every attachment loads what the earlier segment stored.
         void set_continuation(const wgpu::RenderPassColorAttachment* colors, uint32_t count,
                               const wgpu::RenderPassDepthStencilAttachment* ds) {
@@ -9504,7 +9513,10 @@ struct NativeExecutor::Impl {
             if (bg->group == 0) e.group0_bound = true;
             if (bg->group < 8) e.bound_groups |= static_cast<uint8_t>(1u << bg->group);
             if (bg->group > 0 && bg->group < kFitMaxGroups) {
-                e.stream_groups[bg->group] = {bg->bind_group, bg->offsets, bg->usage};
+                Encoder::StreamGroup& sg = e.stream_groups[bg->group];
+                sg.group = bg->bind_group;
+                sg.offsets.assign(bg->offsets.begin(), bg->offsets.end());  // keeps the slot's capacity
+                sg.usage = bg->usage;
                 e.overridden &= static_cast<uint8_t>(~(1u << bg->group));
             }
         } else if (const auto* b1 = std::get_if<SetBindGroup1Cmd>(&cmd)) {
@@ -10287,6 +10299,16 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         uint64_t offset, size;
         wgpu::Buffer cur, base;
     };
+    // resolve_buffer_aliases scratch: the bound buffer / texture bindings of the dispatch and where they come from.
+    struct AliasRef {
+        uint32_t group;
+        size_t buf;
+        const BgInfo* info;
+    };
+    std::vector<AliasBinding> alias_bs;
+    std::vector<AliasRef> alias_refs;
+    std::vector<AliasTexBinding> alias_ts;
+    std::vector<std::pair<const BgInfo*, size_t>> alias_trefs;
     std::vector<AliasMerge> alias_merges;  // after the dispatch: fold the changed words of each twin writer back
 
     // A new compute pass (after a copy ended the previous one) starts without a pipeline; the title's compute
@@ -10372,15 +10394,15 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     void resolve_buffer_aliases(Encoder& e) {
         alias_merges.clear();
         if (!e.cpass) return;
-        struct Ref {
-            uint32_t group;
-            size_t buf;
-            const BgInfo* info;
-        };
-        std::vector<AliasBinding> bs;
-        std::vector<Ref> refs;
-        std::vector<AliasTexBinding> ts;
-        std::vector<std::pair<const BgInfo*, size_t>> trefs;
+        // Per-dispatch scratch (keeps its capacity).
+        std::vector<AliasBinding>& bs = alias_bs;
+        std::vector<AliasRef>& refs = alias_refs;
+        std::vector<AliasTexBinding>& ts = alias_ts;
+        std::vector<std::pair<const BgInfo*, size_t>>& trefs = alias_trefs;
+        bs.clear();
+        refs.clear();
+        ts.clear();
+        trefs.clear();
         bool any_writable = false, any_tex_writable = false;
         for (uint32_t g = 0; g < e.cbound.size(); ++g) {
             const auto& sg = e.cbound[g];
@@ -10771,12 +10793,15 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // binds would still break a usage scope rule and invalidate the command buffer.
     bool compute_scope_blocked(Encoder& e) {
         if (!e.cpass) return false;
-        std::vector<BoundUses> bound;
-        std::vector<std::vector<uint8_t>> replaced;
+        std::vector<BoundUses>& bound = e.flush_bound;  // per-dispatch scratch (keeps its capacity)
+        std::vector<std::vector<uint8_t>>& replaced = e.flush_snapped;
+        bound.clear();
         for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
             if (!(e.want_mask >> g & 1u) || !e.want[g].usage) continue;
             const BgUses& m = e.want[g].usage->m;
-            std::vector<uint8_t> rp(m.uses.size(), 0);
+            if (replaced.size() <= bound.size()) replaced.resize(bound.size() + 1);
+            std::vector<uint8_t>& rp = replaced[bound.size()];
+            rp.assign(m.uses.size(), 0);
             for (uint32_t ui : e.repl[g])
                 if (ui < rp.size()) rp[ui] = 1;
             if (e.alias_replaced >> g & 1u)
@@ -10785,7 +10810,6 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                         for (size_t ui = 0; ui < m.uses.size(); ++ui)
                             if (m.uses[ui].entry == sw.second) rp[ui] = 1;
             bound.push_back(BoundUses{g, &m, &e.want[g].offsets});
-            replaced.push_back(std::move(rp));
         }
         const ScopeViolation v = bound.empty() ? ScopeViolation::None : scope_violation(bound, &replaced);
         if (v == ScopeViolation::None) return false;
@@ -10818,7 +10842,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const bool render = static_cast<bool>(e.rpass);
         if (!render && !e.cpass) return true;
         if (!e.dirty_binds && !e.snap_volatile) return true;
-        std::vector<BoundUses> bound;
+        std::vector<BoundUses>& bound = e.flush_bound;  // per-draw scratch (keeps its capacity)
+        bound.clear();
         std::array<int, Encoder::kBindSlots> bound_of{};
         bound_of.fill(-1);
         for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
@@ -10828,8 +10853,9 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         // Buffer bindings the pipeline never references that touch another binding of the same buffer: bound
         // to a dummy (no snapshot, no alias copy); writable ones it never writes keep their reads cacheable.
-        std::array<std::vector<uint32_t>, Encoder::kBindSlots> drops;
-        std::array<BgUses, Encoder::kBindSlots> masked;
+        std::array<std::vector<uint32_t>, Encoder::kBindSlots>& drops = e.flush_drops;
+        for (std::vector<uint32_t>& d : drops) d.clear();
+        std::array<BgUses, Encoder::kBindSlots>& masked = e.flush_masked;  // read only where `touched` set it
         uint8_t drop_mask = 0;
         if (const ShaderBindingAccess* acc = bound.empty() ? nullptr : active_access(e)) {
             bool any_w = false;
@@ -10939,8 +10965,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
         }
         std::array<wgpu::BindGroup, Encoder::kBindSlots> subst{};
-        std::array<std::vector<uint32_t>, Encoder::kBindSlots> subst_dyn{};
-        std::vector<std::vector<uint8_t>> snapped(bound.size());  // per bound group: uses bound from a snapshot
+        std::array<std::vector<uint32_t>, Encoder::kBindSlots>& subst_dyn = e.flush_subst_dyn;  // read only where subst is set
+        // Per bound group: uses bound from a snapshot (scratch; entries past bound.size() are stale, never read).
+        std::vector<std::vector<uint8_t>>& snapped = e.flush_snapped;
+        if (snapped.size() < bound.size()) snapped.resize(bound.size());
         for (size_t gi = 0; gi < bound.size(); ++gi) snapped[gi].assign(bound[gi].uses->uses.size(), 0);
         bool volatile_now = false;
         // Every snapshot a reusable, still valid buffer snapshot (and no render scope conflict): no copy, no split.
