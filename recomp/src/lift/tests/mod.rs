@@ -20,6 +20,8 @@ mod host_diff_alias;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_avx;
 #[cfg(target_arch = "x86_64")]
+mod host_diff_bitops_atomics_string;
+#[cfg(target_arch = "x86_64")]
 mod host_diff_crypto;
 #[cfg(target_arch = "x86_64")]
 mod host_diff_integer;
