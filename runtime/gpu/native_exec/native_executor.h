@@ -169,6 +169,8 @@ struct ExecutorOptions {
 };
 
 inline constexpr size_t kOpcodeSlots = 64;
+// Recorded pass-command kinds (the executor's PassCmd alternatives; ExecutorStats::pass_cmd_ns).
+inline constexpr size_t kPassCmdKinds = 20;
 
 // A direct dispatch's workgroups in all are cut to kMaxDispatchGroups (z first, then y, then x), as the
 // ExecuteIndirect clamp pass cuts indirect ones (state_bridge indirect_clamp_wgsl MAX_GROUPS, 2^18): a garbage
@@ -492,6 +494,12 @@ struct ExecutorStats {
     std::array<uint64_t, kOpcodeSlots> opcode_ns{};
     uint64_t ns_execute = 0, ns_process_events = 0, ns_flush_readbacks = 0, ns_poll = 0;
     uint64_t ns_present_acquire = 0, ns_present_encode = 0, ns_present_submit = 0, ns_present_swap = 0;
+    // ns_flush_readbacks by phase: acquire_target, the recorded commands' encode (run_cmd .. timer_resolve),
+    // the queue submit, and timer_collect + the read-back maps.
+    uint64_t ns_flush_acquire = 0, ns_flush_encode = 0, ns_flush_submit = 0, ns_flush_collect = 0;
+    // run_cmd's wall time and count by recorded command kind (both encode paths: early flush and Present).
+    std::array<uint64_t, kPassCmdKinds> pass_cmd_ns{};
+    std::array<uint64_t, kPassCmdKinds> pass_cmd_count{};
     // Persistent blob cache (blob_cache.h; a snapshot taken when stats() is read).
     bool blob_cache_enabled = false;
     std::string blob_cache_dir;

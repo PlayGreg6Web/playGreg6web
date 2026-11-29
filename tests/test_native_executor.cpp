@@ -1959,6 +1959,12 @@ void test_readbacks(NativeExecutor& ex) {
     const ExecutorStats& a = ex.stats();
     CHECK(a.frames_submitted == before.frames_submitted);  // no frame was presented
     CHECK(a.early_readback_flushes == before.early_readback_flushes + 1);
+    // The flush is profiled by phase and by recorded command kind (PassCmd order: 9 dispatch, 16 readback).
+    CHECK(a.ns_flush_encode > before.ns_flush_encode);
+    CHECK(a.ns_flush_submit > before.ns_flush_submit);
+    CHECK(a.pass_cmd_count[9] == before.pass_cmd_count[9] + 1);
+    CHECK(a.pass_cmd_count[16] == before.pass_cmd_count[16] + 2);
+    CHECK(ex.stats_json().find("\"pass_cmd_ns\": {") != std::string::npos);
     CHECK(a.readbacks_requested == before.readbacks_requested + 2);
     CHECK(a.readbacks_delivered == before.readbacks_delivered + 2);
     CHECK(a.readback_bytes == before.readback_bytes + 14);

@@ -712,6 +712,13 @@ using PassCmd = std::variant<BeginPassBox, EndPassCmd, SetPipelineCmd, SetVertex
                              ScissorCmd, BlendConstantCmd, StencilRefCmd, SetBindGroup2Cmd, SetBindGroup1Cmd,
                              ReadbackCmd, CopyTextureCmd, QueryCmd, ResolveQueryCmd>;
 static_assert(sizeof(PassCmd) <= 128, "keep large pass commands out of line (see BeginPassBox)");
+static_assert(std::variant_size_v<PassCmd> == kPassCmdKinds, "kPassCmdKinds counts the PassCmd alternatives");
+// stats_json's pass_cmd_ns keys, in PassCmd order.
+constexpr const char* kPassCmdNames[kPassCmdKinds] = {
+    "begin_pass",     "end_pass",    "set_pipeline",    "set_vertex_buffer", "set_index_buffer",
+    "draw",           "draw_indexed", "indirect",       "set_compute_pipeline", "dispatch",
+    "viewport",       "scissor",     "blend_constant",  "stencil_ref",       "set_bind_group2",
+    "set_bind_group1", "readback",   "copy_texture",    "query",             "resolve_query"};
 
 // The occlusion pool: every render pass the stream opens carries it, and each run of an active guest
 // occlusion query's draws inside one pass segment takes the next slot. Slots restart at 0 with every
@@ -9291,6 +9298,14 @@ struct NativeExecutor::Impl {
     }
 
     void run_cmd(Encoder& e, const PassCmd& cmd) {
+        const uint64_t t0 = now_ns();
+        run_cmd_body(e, cmd);
+        const size_t k = cmd.index();
+        stats.pass_cmd_ns[k] += now_ns() - t0;
+        ++stats.pass_cmd_count[k];
+    }
+
+    void run_cmd_body(Encoder& e, const PassCmd& cmd) {
         if (const auto* b = std::get_if<BeginPassBox>(&cmd)) {
             remap_pass_boundary(true);
             begin_explicit_pass(e, **b);
@@ -11655,10 +11670,13 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
         }
         if (last == pass_cmds.size()) return;
+        const uint64_t ta = now_ns();
         if (!acquire_target()) {  // `_notePresentSubmitFailure`: the commands stay queued
             start_recorded_readbacks(false);
             return;
         }
+        const uint64_t tb = now_ns();
+        stats.ns_flush_acquire += tb - ta;
         const auto split = pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1);
         std::vector<PassCmd>& head = flush_head;
         head.clear();
@@ -11675,9 +11693,15 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         e.end_active();
         occ_fold(e, true);
         timer_resolve(e);
+        const uint64_t tc = now_ns();
         e.submit();
+        const uint64_t td = now_ns();
         timer_collect(e);
         start_recorded_readbacks(true);
+        const uint64_t te = now_ns();
+        stats.ns_flush_encode += tc - tb;
+        stats.ns_flush_submit += td - tc;
+        stats.ns_flush_collect += te - td;
         ++stats.early_readback_flushes;
         early_flushed = true;
         head.clear();
@@ -12774,6 +12798,17 @@ std::string NativeExecutor::stats_json() const {
     num("ns_present_encode", st.ns_present_encode);
     num("ns_present_submit", st.ns_present_submit);
     num("ns_present_swap", st.ns_present_swap);
+    num("ns_flush_acquire", st.ns_flush_acquire);
+    num("ns_flush_encode", st.ns_flush_encode);
+    num("ns_flush_submit", st.ns_flush_submit);
+    num("ns_flush_collect", st.ns_flush_collect);
+    j += "\"pass_cmd_ns\": {";
+    for (size_t i = 0, n = 0; i < kPassCmdKinds; ++i) {
+        if (!st.pass_cmd_count[i]) continue;
+        j += (n++ ? ", \"" : "\"") + std::string(kPassCmdNames[i]) + "\": [" + std::to_string(st.pass_cmd_ns[i]) +
+             ", " + std::to_string(st.pass_cmd_count[i]) + "]";
+    }
+    j += "}, ";
     j += "\"present_mode_requested\": \"" + std::string(present_choice_name(impl_->options.present_mode)) +
          "\", \"present_mode_actual\": \"" + impl_->present_mode_name + "\", ";
     num("max_fps", impl_->options.max_fps);
