@@ -5510,6 +5510,94 @@ void test_texture_cap_reallocates_host_texture() {
     scene.release_all();
 }
 
+// Two queues submit in either order: a submission re-creating a capped texture's host allocation and
+// another one syncing the same texture before the first is submitted. Writes made for the new
+// allocation must not reach the executor ahead of its create (WriteTexture mipLevel out of bounds when
+// it grows back), and no re-create may overtake writes another submission made for the current one.
+void test_texture_host_realloc_orders_with_other_submissions() {
+    Fixture fx;
+    dg::DeviceOptions opts;
+    opts.sink = [&fx](const uint8_t* data, size_t size) { fx.captured.emplace_back(data, data + size); };
+    opts.bridge.features = playgta6::gpu::pso::WgpuFeature::TextureCompressionBc;
+    dx::set_device_options(opts);
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    gpu::TextureBudget& budget = gpu::texture_budget();
+    budget.reset();
+    constexpr uint32_t kBc1 = 71, kLayout = 0x102, kW = 512, kH = 512, kMips = 10;
+    const uint64_t mem = com::guest_alloc(4u << 20);
+    std::vector<uint8_t> texels(2u << 20, 0x5au);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    const uint64_t full = gpu::texture_chain_bytes(kW, kH, 1, kMips, 4, 4, 8);
+    const uint64_t tight = full * 100 / 87 + 1;  // the texture alone is at the high-pressure tier
+    budget.set_budget_bytes(tight);
+    const uint32_t id = dev->ensure_address_texture(mem, kBc1, kW, kH, 1, kMips, kLayout, GpuTextureDimension::Dim2D, false);
+    if (id == 0) {
+        std::puts("test_texture_host_realloc_orders_with_other_submissions: BC1 unsupported here, skipped");
+        budget.reset();
+        scene.release_all();
+        return;
+    }
+    const auto ops = [id](const gpu::CommandEncoder& enc, GpuOpcode op) {
+        size_t n = 0;
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            uint32_t target = 0;
+            std::memcpy(&target, enc.data() + off, sizeof(target));  // id / texture_id lead both payloads
+            n += static_cast<GpuOpcode>(h.opcode) == op && target == id ? 1u : 0u;
+            off += h.payload_bytes;
+        }
+        return n;
+    };
+    const auto submission = [dev, id](gpu::CommandEncoder* enc) {
+        dev->begin_submission();
+        dev->sync_bound_texture_memory(id, *enc);
+        dev->end_submission();
+    };
+    gpu::CommandEncoder shrink;
+    submission(&shrink);
+    CHECK(ops(shrink, GpuOpcode::CreateTexture2) == 1);  // capped: one level less on the host
+
+    // Memory frees: submission A grows the texture back and is still on its way to the executor when
+    // B, on another queue, syncs the changed texture and submits first.
+    budget.set_budget_bytes(full * 20);
+    gpu::CommandEncoder grow;
+    dev->begin_submission();
+    dev->sync_bound_texture_memory(id, grow);
+    CHECK(ops(grow, GpuOpcode::CreateTexture2) == 1 && ops(grow, GpuOpcode::WriteTexture) == kMips);
+    std::fill(texels.begin(), texels.end(), 0xa5u);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    gpu::CommandEncoder overtaking;
+    std::thread([&] { submission(&overtaking); }).join();
+    CHECK(ops(overtaking, GpuOpcode::WriteTexture) == 0);  // would name level 9 of the 9-level texture
+    dev->end_submission();
+    gpu::CommandEncoder after;
+    submission(&after);
+    CHECK(ops(after, GpuOpcode::CreateTexture2) == 0 && ops(after, GpuOpcode::WriteTexture) != 0);
+
+    // The reverse order: B holds writes for the full texture when pressure returns; A must not
+    // re-create it smaller underneath them, and does so once B is submitted.
+    std::fill(texels.begin(), texels.end(), 0x3cu);
+    CHECK(com::write_guest(mem, texels.data(), texels.size()));
+    gpu::CommandEncoder pending;
+    dev->begin_submission();
+    dev->sync_bound_texture_memory(id, pending);
+    CHECK(ops(pending, GpuOpcode::WriteTexture) != 0);
+    budget.set_budget_bytes(tight);
+    gpu::CommandEncoder held;
+    std::thread([&] { submission(&held); }).join();
+    CHECK(ops(held, GpuOpcode::CreateTexture2) == 0);
+    dev->end_submission();
+    gpu::CommandEncoder settled;
+    submission(&settled);
+    CHECK(ops(settled, GpuOpcode::CreateTexture2) == 1);
+    budget.reset();
+    scene.release_all();
+}
+
 // G49c Test 3: Raw GFX10 T# image descriptor written directly into shader-visible descriptor heap
 // memory (with sw_mode = 2 / 0x102, no ID3D12Resource, no Slot-70 call) resolves via
 // MemorySlotSource::view -> ensure_address_texture, detiles guest memory, and emits WriteTexture.
@@ -10658,6 +10746,7 @@ int main() {
     test_g49c_slot70_address_texture_draw();
     test_g49c_raw_tsharp_descriptor_memory_draw();
     test_texture_cap_reallocates_host_texture();
+    test_texture_host_realloc_orders_with_other_submissions();
     test_g51_slot70_unaligned_buffer_views();
     test_g51_slot70_address_only_buffer_view();
     test_g53_compute_meta_tail_28_digest_join();
