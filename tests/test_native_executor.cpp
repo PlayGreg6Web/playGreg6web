@@ -2044,6 +2044,114 @@ void test_readbacks(NativeExecutor& ex) {
     CHECK(ex.stats().device_errors == before.device_errors);
 }
 
+// Compute passes ended so far, in all (ExecutorStats::pass_end_count, kind compute) and by one reason.
+uint64_t compute_passes(const ExecutorStats& s) {
+    uint64_t n = 0;
+    for (size_t r = 0; r < kPassEndReasons; ++r) n += s.pass_end_count[kPassEndReasons + r];
+    return n;
+}
+uint64_t compute_passes_by(const ExecutorStats& s, PassEnd why) { return s.pass_end_count[kPassEndReasons + why]; }
+
+// Back-to-back dispatches share one compute pass; only what must sit outside a pass (a texture copy, a read-back)
+// ends it, and the work before and after it still runs: out[i] += 1 per dispatch, real values read back.
+void test_compute_pass_merge(NativeExecutor& ex) {
+    std::vector<uint8_t> mem(8192, 0xEE);
+    std::memset(mem.data(), 0, 16);
+    GuestMemory gm;
+    gm.base = mem.data();
+    gm.size = mem.size();
+    ex.attach_guest_memory(gm);
+    gpu::CommandEncoder setup;
+    setup.create_buffer(3600, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    const uint32_t init[4] = {10, 20, 30, 40};
+    setup.write_buffer(3600, 0, init, 16);
+    setup.create_shader_module(3602, GpuShaderStage::Compute, kComputeInc);
+    create_layouts(setup, 3603, 3604, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 3605;
+    cp.cs_module_id = 3602;
+    cp.pipeline_layout_id = 3604;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 3606, 3603, {bg_entry(0, GpuBindResourceType::Buffer, 3600)});
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(3607, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst | GpuTextureUsage::CopySrc, 22)));
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(3608, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22)));
+    run(ex, setup);
+    GpuCopyTexturePayload copy;
+    std::memset(&copy, 0, sizeof copy);
+    copy.dst_id = 3608;
+    copy.src_id = 3607;
+    copy.width = 2;
+    copy.height = 2;
+    copy.depth_or_layers = 1;
+    auto read_out = [&](uint32_t want0) {
+        ex.wait_idle();
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex.read_buffer(3600, 0, 16, &out, &err));
+        const uint32_t want[4] = {want0, want0 + 10, want0 + 20, want0 + 30};
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    };
+
+    // Three dispatches, nothing between them: one pass.
+    ExecutorStats before = ex.stats();
+    gpu::CommandEncoder merged;
+    merged.begin_frame();
+    merged.set_compute_pipeline(3605);
+    set_bind_group2(merged, 0, 3606);
+    merged.dispatch_compute(1, 1, 1);
+    merged.dispatch_compute(1, 1, 1);
+    merged.dispatch_compute(1, 1, 1);
+    merged.present();
+    run(ex, merged);
+    read_out(13);
+    CHECK(ex.stats().dispatches == before.dispatches + 3);
+    CHECK(compute_passes(ex.stats()) == compute_passes(before) + 1);
+    CHECK(compute_passes_by(ex.stats(), kPassEndCopy) == compute_passes_by(before, kPassEndCopy));
+
+    // A copy between two dispatches ends the pass; both halves run.
+    before = ex.stats();
+    gpu::CommandEncoder copied;
+    copied.begin_frame();
+    copied.set_compute_pipeline(3605);
+    set_bind_group2(copied, 0, 3606);
+    copied.dispatch_compute(1, 1, 1);
+    emit(copied, kGpuOpcodeCopyTexture, bytes_of(copy));
+    copied.dispatch_compute(1, 1, 1);
+    copied.present();
+    run(ex, copied);
+    read_out(15);
+    CHECK(ex.stats().dispatches == before.dispatches + 2);
+    CHECK(compute_passes(ex.stats()) == compute_passes(before) + 2);
+    CHECK(compute_passes_by(ex.stats(), kPassEndCopy) == compute_passes_by(before, kPassEndCopy) + 1);
+
+    // A read-back between them ends it too, and sees the value after the first dispatch only.
+    before = ex.stats();
+    gpu::CommandEncoder rb;
+    rb.begin_frame();
+    rb.set_compute_pipeline(3605);
+    set_bind_group2(rb, 0, 3606);
+    rb.dispatch_compute(1, 1, 1);
+    emit(rb, GpuOpcode::ReadbackBuffer, bytes_of(rb_buffer(3600, 0, 16, 256, 0)));
+    rb.dispatch_compute(1, 1, 1);
+    rb.present();
+    run(ex, rb);
+    read_out(17);
+    ex.poll();
+    CHECK(ex.stats().readbacks_delivered == before.readbacks_delivered + 1);
+    CHECK(u32_at(mem, 256) == 16 && u32_at(mem, 260) == 26 && u32_at(mem, 264) == 36 && u32_at(mem, 268) == 46);
+    CHECK(compute_passes(ex.stats()) == compute_passes(before) + 2);
+    CHECK(compute_passes_by(ex.stats(), kPassEndReadback) == compute_passes_by(before, kPassEndReadback) + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+
+    gpu::CommandEncoder done;
+    done.destroy_resource(3607);
+    done.destroy_resource(3608);
+    run(ex, done);
+}
+
 void test_v1(NativeExecutor& ex) {
     const ExecutorStats before = ex.stats();
     std::vector<uint8_t> mem(256, 0);
@@ -6674,6 +6782,7 @@ int main() {
     test_pack_and_formats(*ex);
     test_stream_accounting(*ex);
     test_readbacks(*ex);
+    test_compute_pass_merge(*ex);
     test_clear_texture(*ex);
     test_copy_texture(*ex);
     test_queries(*ex);

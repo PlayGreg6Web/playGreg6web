@@ -169,6 +169,12 @@ struct ExecutorOptions {
 };
 
 inline constexpr size_t kOpcodeSlots = 64;
+// What ended a recorded render / compute pass (ExecutorStats::pass_end_*; names in stats_json "pass_ends").
+enum PassEnd : uint8_t {
+    kPassEndOther, kPassEndNeedRender, kPassEndNeedCompute, kPassEndBeginPass, kPassEndEndPass, kPassEndCopy,
+    kPassEndReadback, kPassEndResolve, kPassEndTimestamp, kPassEndSnapshot, kPassEndAliasTex, kPassEndMinSize,
+    kPassEndReasons
+};
 
 // A direct dispatch's workgroups in all are cut to kMaxDispatchGroups (z first, then y, then x), as the
 // ExecuteIndirect clamp pass cuts indirect ones (state_bridge indirect_clamp_wgsl MAX_GROUPS, 2^18): a garbage
@@ -478,6 +484,13 @@ struct ExecutorStats {
     uint64_t manifest_layouts_resolved = 0;    // ManifestReference layouts served from a loaded layout-manifest.json
     uint64_t v1_synth_samplers = 0;            // v1 bind group samplers synthesized from the layout (default samplers)
     std::string last_reflection_error;
+    // Pass boundaries, indexed [kind * kPassEndReasons + reason] (kind 0 render, 1 compute): passes ended, those
+    // that held no draw / dispatch, the draws / dispatches they held, and the kind of the pass that opened next
+    // (pass_end_next_*).
+    std::array<uint64_t, 2 * kPassEndReasons> pass_end_count{}, pass_end_empty{}, pass_end_work{};
+    std::array<uint64_t, 2 * kPassEndReasons> pass_end_next_render{}, pass_end_next_compute{};
+    uint64_t render_pass_adjacent = 0;   // explicit passes that began right after the previous recorded command ended one
+    uint64_t render_pass_mergeable = 0;  // ... on the same attachments, the earlier storing and the later loading them
     uint64_t timer_frames = 0;            // submits with timestamp queries attached
     uint64_t timer_passes = 0;            // passes that carried timestamp writes
     uint64_t timer_segments = 0;          // extra per-pipeline segments written inside passes (gpu_time_split)

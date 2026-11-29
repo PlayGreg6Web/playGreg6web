@@ -8706,6 +8706,7 @@ struct NativeExecutor::Impl {
             occ_seg_close();
             if (rpass) { rpass.End(); rpass = nullptr; }
             if (cpass) { cpass.End(); cpass = nullptr; }
+            note_close();
             reset_render_pass_state();
             reset_compute_pass_state();
             cut();
@@ -8726,6 +8727,7 @@ struct NativeExecutor::Impl {
             rp.occlusionQuerySet = s.occ_pool;
             reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
+            note_open(1);
             if (cur_rpipe) set_render_pipeline(cur_rpipe);
             for (uint32_t i = 0; i < vbs.size(); ++i)
                 if (vbs[i].buffer) set_vertex_buffer(i, vbs[i].buffer, vbs[i].offset, wgpu::kWholeSize);
@@ -8742,6 +8744,7 @@ struct NativeExecutor::Impl {
             wgpu::ComputePassDescriptor cd{};
             reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
+            note_open(2);
             if (cur_cpipe) set_compute_pipeline(cur_cpipe);
         }
         std::array<StreamGroup, kFitMaxGroups> stream_groups;
@@ -8772,6 +8775,36 @@ struct NativeExecutor::Impl {
         uint64_t seg_hash = 0;
         // split_passes: the command buffers of the passes already ended, submitted in order by submit().
         std::vector<wgpu::CommandBuffer> done;
+
+        // Pass boundary accounting (ExecutorStats::pass_end_*): what the caller of end_active / end_segment is
+        // about to end the pass for (end_why, one of PassEnd), the open pass's kind (1 render, 2 compute)
+        // and the work counters when it opened, and the previous pass's kind / reason for the "next" tables.
+        const BeginPassCmd* last_begin = nullptr;  // the explicit pass that began last in this encoder
+        uint8_t end_why = kPassEndOther;
+        uint8_t open_kind = 0;
+        uint64_t open_work = 0;
+        uint8_t prev_kind = 0, prev_why = 0;
+        void note_open(uint8_t kind) {
+            if (prev_kind) {
+                const size_t i = (prev_kind - 1u) * kPassEndReasons + prev_why;
+                ++(kind == 1 ? s.stats.pass_end_next_render : s.stats.pass_end_next_compute)[i];
+                prev_kind = 0;
+            }
+            open_kind = kind;
+            open_work = s.stats.draws + s.stats.dispatches;
+        }
+        void note_close() {
+            if (!open_kind) return;
+            const size_t i = (open_kind - 1u) * kPassEndReasons + end_why;
+            const uint64_t work = s.stats.draws + s.stats.dispatches - open_work;
+            ++s.stats.pass_end_count[i];
+            s.stats.pass_end_work[i] += work;
+            if (!work) ++s.stats.pass_end_empty[i];
+            prev_kind = open_kind;
+            prev_why = end_why;
+            open_kind = 0;
+            end_why = kPassEndOther;
+        }
 
         // Guest occlusion queries: the active one (one at a time) and the ended ones whose pool slots
         // (occ_before_draw) are folded into their results (occ_fold) before this encoder is submitted.
@@ -8854,6 +8887,7 @@ struct NativeExecutor::Impl {
                 proxies_out();
             }
             if (cpass) { cpass.End(); cpass = nullptr; }
+            note_close();
             reset_render_pass_state();
             reset_compute_pass_state();
             if (ended) cut();
@@ -8952,6 +8986,7 @@ struct NativeExecutor::Impl {
                 resume_render();
                 return;
             }
+            end_why = kPassEndNeedRender;
             end_active();
             s.refresh_depth_twins(enc, this);
             wgpu::RenderPassColorAttachment a = s.swapchain_attachment(
@@ -8966,6 +9001,7 @@ struct NativeExecutor::Impl {
             rp.occlusionQuerySet = s.occ_pool;
             reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
+            note_open(1);
             render_pass_opened = true;
             set_continuation(&a, 1, nullptr);
         }
@@ -8975,6 +9011,7 @@ struct NativeExecutor::Impl {
             if (kept) {
                 keep_kind = 0;  // the state kept across a copy stays; the pass restarts with no pipeline
             } else {
+                end_why = kPassEndNeedCompute;
                 end_active();
             }
             s.refresh_depth_twins(enc, kept ? nullptr : this);  // kept groups are bound without a command ahead
@@ -8985,6 +9022,7 @@ struct NativeExecutor::Impl {
             seg_begin(tw, cd.timestampWrites != nullptr, s.lookahead_hash(*this, idx, true));
             reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
+            note_open(2);
         }
         std::optional<AttachmentSize> swapchain_size() const { return AttachmentSize{s.stream_w, s.stream_h}; }
         // _getActivePassTargetSize
@@ -8994,7 +9032,39 @@ struct NativeExecutor::Impl {
         }
     };
 
+    // One pass could carry both: the same attachments (views and formats), the first one stores what the second
+    // one loads (the merged pass takes the first one's load and the second one's store).
+    static bool passes_chain(const BeginPassCmd& a, const BeginPassCmd& b) {
+        if (a.color_count != b.color_count || a.has_ds != b.has_ds) return false;
+        for (uint32_t i = 0; i < a.color_count; ++i) {
+            const ColorAtt &x = a.colors[i], &y = b.colors[i];
+            if (x.texture_id != y.texture_id || x.swapchain != y.swapchain || x.view.Get() != y.view.Get() ||
+                x.base_mip != y.base_mip || x.base_layer != y.base_layer || x.fmt != y.fmt || x.samples != y.samples)
+                return false;
+            if (x.texture_id != 0 && (x.store != StoreOp::Store || y.load != LoadOp::Load)) return false;
+        }
+        if (!a.has_ds) return true;
+        const GpuRenderPassDepthStencilAttachment &x = a.ds, &y = b.ds;
+        if (a.ds_view.Get() != b.ds_view.Get() || x.texture_id != y.texture_id || a.ds_fmt != b.ds_fmt ||
+            a.ds_samples != b.ds_samples || x.depth_read_only != y.depth_read_only ||
+            x.stencil_read_only != y.stencil_read_only)
+            return false;
+        // An aspect with ops (not read-only, not absent): stored by the first pass, loaded by the second.
+        auto aspect = [](uint8_t xl, uint8_t xs, uint8_t yl, uint8_t ys) {
+            if (xl == 0 || yl == 0) return xl == yl && xs == ys;
+            return xs == 1 && yl == 1;
+        };
+        return aspect(x.depth_load_op, x.depth_store_op, y.depth_load_op, y.depth_store_op) &&
+               aspect(x.stencil_load_op, x.stencil_store_op, y.stencil_load_op, y.stencil_store_op);
+    }
+
     void begin_explicit_pass(Encoder& e, const BeginPassCmd& b) {
+        if (e.last_begin && e.cmds && e.idx > 0 && e.idx <= e.cmds->size() &&
+            std::get_if<EndPassCmd>(&(*e.cmds)[e.idx - 1])) {
+            ++stats.render_pass_adjacent;
+            if (passes_chain(*e.last_begin, b)) ++stats.render_pass_mergeable;
+        }
+        e.last_begin = &b;
         if (show_spec) {
             PassTarget pt;
             pt.pass = frame_pass_count++;
@@ -9012,6 +9082,7 @@ struct NativeExecutor::Impl {
             frame_passes.push_back(pt);
         }
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
+        e.end_why = kPassEndBeginPass;
         e.end_active();
         refresh_depth_twins(e.enc, &e);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
@@ -9148,6 +9219,7 @@ struct NativeExecutor::Impl {
         rp.occlusionQuerySet = occ_pool;  // guest occlusion queries count this pass's draws (occ_before_draw)
         e.reset_render_pass_state();
         e.rpass = e.enc.BeginRenderPass(&rp);
+        e.note_open(1);
         e.render_pass_opened = true;
         e.explicit_pass = true;
         e.set_continuation(colors.data(), b.color_count, rp.depthStencilAttachment);
@@ -9296,6 +9368,7 @@ struct NativeExecutor::Impl {
             begin_explicit_pass(e, **b);
         } else if (std::get_if<EndPassCmd>(&cmd)) {
             remap_pass_boundary(false);
+            e.end_why = kPassEndEndPass;
             if (e.rpass || e.keep_kind == 1) e.end_active();  // EndRenderPass: `if (ctl.passKind === 'render') ctl.endPass()`
             e.explicit_pass = false;
             e.had_explicit_compute = false;
@@ -9547,14 +9620,17 @@ struct NativeExecutor::Impl {
                 e.overridden &= static_cast<uint8_t>(~(1u << b1->group));
             }
         } else if (const auto* rb = std::get_if<ReadbackCmd>(&cmd)) {
+            e.end_why = kPassEndReadback;
             e.end_for_copy();  // _recordReadbackCopy: pc.endPass(); the title's state survives
             record_readback_copy(e.enc, rb->req);
         } else if (const auto* ct = std::get_if<CopyTextureCmd>(&cmd)) {
+            e.end_why = kPassEndCopy;
             e.end_for_copy();
             record_texture_copy(e.enc, *ct);
         } else if (const auto* qc = std::get_if<QueryCmd>(&cmd)) {
             run_query(e, *qc);
         } else if (const auto* rq = std::get_if<ResolveQueryCmd>(&cmd)) {
+            e.end_why = kPassEndResolve;
             e.end_active();
             resolve_query(e, *rq);
         }
@@ -9704,6 +9780,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         const bool render = static_cast<bool>(e.rpass), compute = static_cast<bool>(e.cpass);
         if (render || compute) {
+            e.end_why = kPassEndTimestamp;
             e.end_segment();
             ++stats.query_timestamp_splits;
         }
@@ -10071,6 +10148,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 if (split) {
                     if (render && e.cont_discards) ++stats.usage_split_discards;
                     ++stats.remap_min_size_splits;
+                    e.end_why = kPassEndMinSize;
                     e.end_segment();
                 }
                 for (const TwinCopy& t : twins) {
@@ -10490,6 +10568,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         if (!tcopies.empty()) {
             const uint8_t saved_subst = e.subst_applied, saved_drop = e.drop_applied;
+            e.end_why = kPassEndAliasTex;
             e.end_segment();
             for (auto& tc : tcopies) {
                 const BgTexInfo& ti = trefs[tc.first].first->texs[trefs[tc.first].second];
@@ -10989,7 +11068,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 if (plan.scope_conflict) ++stats.usage_scope_splits;
                 if (!plan.snapshots.empty() && !all_hit) ++stats.usage_snapshot_splits;
                 if (render && e.cont_discards) ++stats.usage_split_discards;
-                if (!all_hit) e.end_segment();
+                if (!all_hit) {
+                    e.end_why = kPassEndSnapshot;
+                    e.end_segment();
+                }
             }
             // The snapshots, between the two halves: per group, its entries with the snapshot ones replaced
             // (and the unreferenced ones by dummies, which need no copy).
@@ -12670,6 +12752,26 @@ std::string NativeExecutor::stats_json() const {
     num("show_target_unavailable", st.show_target_unavailable);
     num("manifest_layouts_resolved", st.manifest_layouts_resolved);
     num("v1_synth_samplers", st.v1_synth_samplers);
+    {
+        // Pass boundaries by kind and what ended the pass: {"compute:need_render": [passes, empty, draws+dispatches,
+        // next pass render, next pass compute], ...}.
+        static constexpr const char* kReasonNames[kPassEndReasons] = {
+            "other", "need_render", "need_compute", "begin_pass", "end_pass", "copy",
+            "readback", "resolve", "timestamp", "snapshot", "alias_tex", "min_size"};
+        j += "\"pass_ends\": {";
+        bool first = true;
+        for (size_t i = 0; i < 2 * kPassEndReasons; ++i) {
+            if (!st.pass_end_count[i]) continue;
+            j += (first ? "\"" : ", \"") + std::string(i < kPassEndReasons ? "render:" : "compute:") +
+                 kReasonNames[i % kPassEndReasons] + "\": [" + std::to_string(st.pass_end_count[i]) + ", " +
+                 std::to_string(st.pass_end_empty[i]) + ", " + std::to_string(st.pass_end_work[i]) + ", " +
+                 std::to_string(st.pass_end_next_render[i]) + ", " + std::to_string(st.pass_end_next_compute[i]) + "]";
+            first = false;
+        }
+        j += "}, ";
+    }
+    num("render_pass_adjacent", st.render_pass_adjacent);
+    num("render_pass_mergeable", st.render_pass_mergeable);
     num("timer_frames", st.timer_frames);
     num("timer_passes", st.timer_passes);
     num("timer_segments", st.timer_segments);
