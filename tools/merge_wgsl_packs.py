@@ -4,7 +4,7 @@
 Merge / incremental update / minify:
     python tools/merge_wgsl_packs.py a.wgsl.pack b.wgsl.pack --out merged.wgsl.pack \
         [--force-v2] [--minify-wgsl] [--minify-mode {line,compact,aggressive}] \
-        [--in-place] [--fail-on-stage-conflict] [--verify] [--json]
+        [--in-place] [--fail-on-stage-conflict] [--prefer-first] [--verify] [--json]
 
 Missing-shader diff against an existing WGPK v1/v2 pack + `.reflect.json`:
     python tools/merge_wgsl_packs.py diff --pack existing.wgsl.pack \
@@ -14,8 +14,9 @@ Missing-shader diff against an existing WGPK v1/v2 pack + `.reflect.json`:
 
 Each input `<pack>` may have a `<pack>.reflect.json` next to it (missing is fine). Stages are
 deduplicated by 64-bit shader hash (the canonical WGPK TOC and sidecar identity key). When several
-inputs carry the same hash, the one whose sidecar has an entry wins, then the one with more
-bindings that have a `source`, then the earlier input. Cross-input stage conflicts (same hash with
+inputs carry the same hash, the one whose sidecar entry agrees with the pack's stage wins, then the one
+whose sidecar has an entry, then the one with more bindings that have a `source`, then the earlier input
+(`--prefer-first` puts "input 0 has a sidecar entry" ahead of the binding count). Cross-input stage conflicts (same hash with
 different stage codes) are tracked and reported, and can fail fast via `--fail-on-stage-conflict`.
 Output TOC order is strictly ascending hash, so the result is deterministic.
 
@@ -544,6 +545,22 @@ def resolved_bindings(stage_obj: Any) -> int:
     return sum(1 for b in stage_obj.get("bindings", []) if isinstance(b, dict) and "source" in b)
 
 
+def _winner_rank(
+    entry: Any, idx: int, stage: int, prefer_first: bool = False
+) -> tuple[int, int, int, int, int]:
+    """Ordering key between inputs carrying the same hash (higher wins).
+
+    A sidecar entry whose stage disagrees with the pack's TOC stage ranks last (it would fail `--verify`). With
+    `prefer_first`, input 0 beats the others whenever it has a sidecar entry, even one with fewer resolved bindings:
+    use it when input 0 is a fresh translation, so a stale pack cannot mask translator fixes.
+    """
+    consistent = 1
+    if isinstance(entry, dict) and entry.get("stage") != STAGE_CODE_TO_NAME.get(stage):
+        consistent = 0
+    first = 1 if prefer_first and idx == 0 and entry is not None else 0
+    return (consistent, first, 1 if entry is not None else 0, resolved_bindings(entry), -idx)
+
+
 def _sidecar_stages_by_hash(doc: dict[str, Any] | None, label: str) -> dict[int, Any]:
     if not doc:
         return {}
@@ -618,6 +635,7 @@ def verify_merged_pack(
     minify_mode: str | None = None,
     sidecar_path: Path | None = None,
     display_label: str | None = None,
+    prefer_first: bool = False,
 ) -> dict[str, Any]:
     """Run streaming structural, ascending-hash, UTF-8, payload-parity, and sidecar checks on `out`.
 
@@ -727,7 +745,7 @@ def verify_merged_pack(
         for idx, input_toc in enumerate(tocs):
             for h, stage, offset, length in input_toc:
                 entry = side_by_hash[idx].get(h)
-                rank = (1 if entry is not None else 0, resolved_bindings(entry), -idx)
+                rank = _winner_rank(entry, idx, stage, prefer_first)
                 cur = expected.get(h)
                 if cur is None or rank > cur[0]:
                     expected[h] = (rank, idx, stage, offset, length)
@@ -1022,6 +1040,7 @@ def merge(
     verify: bool = False,
     minify_wgsl_mode: str | None = None,
     fail_on_stage_conflict: bool = False,
+    prefer_first: bool = False,
 ) -> dict[str, Any]:
     if not pack_paths:
         raise ValueError("at least one input .wgsl.pack is required")
@@ -1045,7 +1064,7 @@ def merge(
             seen_total += 1
             stages_seen_by_hash.setdefault(h, set()).add(stage)
             entry = side_by_hash[idx].get(h)
-            rank = (1 if entry is not None else 0, resolved_bindings(entry), -idx)
+            rank = _winner_rank(entry, idx, stage, prefer_first)
             cur = best.get(h)
             if cur is None or rank > cur[0]:
                 best[h] = (rank, idx, stage, offset, length)
@@ -1112,6 +1131,7 @@ def merge(
                 minify_mode=minify_wgsl_mode,
                 sidecar_path=tmp_sidecar if tmp_sidecar is not None else Path(f"{tmp_pack}.nonexistent.reflect.json"),
                 display_label=_sanitize_label(out),
+                prefer_first=prefer_first,
             )
 
         # Atomic commit: input handles are already closed, so in-place replacement is Windows-safe.
@@ -1340,6 +1360,11 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="stream-verify the written WGPK pack (bounds, order, UTF-8, payload parity, sidecar)",
     )
+    ap.add_argument(
+        "--prefer-first",
+        action="store_true",
+        help="the first input wins every hash it has a sidecar entry for (a fresh translation overrides older packs)",
+    )
     ap.add_argument("--json", action="store_true", help="print the summary as JSON")
     args = ap.parse_args(raw_argv)
 
@@ -1358,6 +1383,7 @@ def main(argv: list[str] | None = None) -> int:
             verify=args.verify,
             minify_wgsl_mode=minify_mode,
             fail_on_stage_conflict=args.fail_on_stage_conflict,
+            prefer_first=args.prefer_first,
         )
     except OSError as exc:
         print(f"error: {_format_os_error(exc)}", file=sys.stderr)

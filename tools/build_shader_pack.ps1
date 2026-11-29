@@ -11,8 +11,9 @@
                --dump-pipelines <dir> ...`, the harness's --dump-pipelines), or any input dir pack-rdna2 accepts. Use a fresh
                dump: the translator only packs what the dump holds.
   -OutDir      default work/shader-packs/<short commit>[-N] (gitignored; never reuses an existing directory).
-  -MergeWith   older packs (with their .reflect.json) to union in; the new pack wins ties, so stages missing from the
-               dump are kept. The merged pack is <OutDir>\merged.wgsl.pack (+ .reflect.json), the plain new pack is in
+  -MergeWith   older packs (with their .reflect.json) to union in; the new pack wins every stage it has a sidecar entry
+               for (merge_wgsl_packs.py --prefer-first: an old entry with more resolved bindings must not mask a
+               translator fix), so stages missing from the dump are kept. The merged pack is <OutDir>\merged.wgsl.pack (+ .reflect.json), the plain new pack is in
                <OutDir>\parts\. Pass the merged file to play_native.ps1 -ShaderPack / PLAYGTA6_NATIVE_SHADER_PACK.
   Output is derived from the game's shaders: it stays under work/ or another path outside the repository, never committed.
 #>
@@ -55,7 +56,7 @@ try {
     $final = $pack
     if ($MergeWith.Count -gt 0) {
         $final = Join-Path $OutDir "merged.wgsl.pack"
-        & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --verify
+        & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --prefer-first --verify
         if ($LASTEXITCODE -ne 0) { throw "merge_wgsl_packs failed (exit $LASTEXITCODE)" }
     }
 } finally { Pop-Location }
