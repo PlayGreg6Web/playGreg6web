@@ -42,6 +42,11 @@ export const DEFAULT_MAX_DEVICE_RECOVERIES = 3;
 const MAX_VALIDATION_ERROR_MESSAGE_LENGTH = 512;
 const MAX_TRANSITION_REASON_LENGTH = 256;
 const MAX_SIDE_MODULE_URLS = 256;
+const HUD_STATUS_FNS = Object.freeze(['updateBootStatus', 'setBootStatus', 'updateSessionStatus']);
+const HUD_ERR_FNS = Object.freeze(['recordValidationError', 'onValidationError', 'updateGpuValidation']);
+const HUD_SPLASH_FNS = Object.freeze(['onSplashFramePresented', 'recordSplashFrame', 'updateSplashStatus']);
+const HUD_LOST_FNS = Object.freeze(['onDeviceLost', 'recordDeviceLost']);
+const HUD_REC_FNS = Object.freeze(['onDeviceRecovered', 'recordDeviceRecovered']);
 const HOST_UNIX_PATH_PREFIX_RE =
   /^\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|mnt|root|Library|Applications|System)(?:\/|$)/i;
 
@@ -1192,6 +1197,9 @@ export class RuntimeSessionController {
     if (typeof listener !== 'function') {
       throw new TypeError('onStateChange requires a listener function');
     }
+    if (this._destroyed) {
+      return () => {};
+    }
     this._stateListeners.add(listener);
     let active = true;
     return () => {
@@ -1212,6 +1220,9 @@ export class RuntimeSessionController {
     if (typeof listener !== 'function') {
       throw new TypeError('onStatusUpdate requires a listener function');
     }
+    if (this._destroyed) {
+      return () => {};
+    }
     this._statusListeners.add(listener);
     let active = true;
     return () => {
@@ -1231,6 +1242,9 @@ export class RuntimeSessionController {
     if (typeof listener !== 'function') {
       throw new TypeError('onValidationError requires a listener function');
     }
+    if (this._destroyed) {
+      return () => {};
+    }
     this._validationErrorListeners.add(listener);
     let active = true;
     return () => {
@@ -1249,6 +1263,9 @@ export class RuntimeSessionController {
   onSplashFrame(listener) {
     if (typeof listener !== 'function') {
       throw new TypeError('onSplashFrame requires a listener function');
+    }
+    if (this._destroyed) {
+      return () => {};
     }
     this._splashListeners.add(listener);
     let active = true;
@@ -1270,6 +1287,9 @@ export class RuntimeSessionController {
     if (typeof listener !== 'function') {
       throw new TypeError('onTelemetry requires a listener function');
     }
+    if (this._destroyed) {
+      return () => {};
+    }
     this._telemetryListeners.add(listener);
     let active = true;
     return () => {
@@ -1289,6 +1309,9 @@ export class RuntimeSessionController {
     if (typeof listener !== 'function') {
       throw new TypeError('onDeviceLost requires a listener function');
     }
+    if (this._destroyed) {
+      return () => {};
+    }
     this._deviceLostListeners.add(listener);
     let active = true;
     return () => {
@@ -1307,6 +1330,9 @@ export class RuntimeSessionController {
   onDeviceRecovered(listener) {
     if (typeof listener !== 'function') {
       throw new TypeError('onDeviceRecovered requires a listener function');
+    }
+    if (this._destroyed) {
+      return () => {};
     }
     this._deviceRecoveredListeners.add(listener);
     let active = true;
@@ -1564,6 +1590,10 @@ export class RuntimeSessionController {
     };
     this._pushTransitionRecord(record);
 
+    if (this._stateListeners.size === 0) {
+      return;
+    }
+
     const event = {
       state: nextState,
       previousState,
@@ -1657,21 +1687,37 @@ export class RuntimeSessionController {
   }
 
   _emitStatusUpdate(reason = null) {
-    const snapshot = this._buildStatusSnapshot(reason);
-
+    let hudStatusFnName = null;
+    let hasHudBootMode = false;
     if (this._hud) {
-      const hudStatusFns = ['updateBootStatus', 'setBootStatus', 'updateSessionStatus'];
-      for (const fnName of hudStatusFns) {
-        if (typeof this._hud[fnName] === 'function') {
-          try {
-            this._hud[fnName](this._cloneStatusForObserver(snapshot));
-          } catch {
-            // Isolate HUD callback errors.
-          }
+      for (let i = 0; i < HUD_STATUS_FNS.length; i += 1) {
+        if (typeof this._hud[HUD_STATUS_FNS[i]] === 'function') {
+          hudStatusFnName = HUD_STATUS_FNS[i];
           break;
         }
       }
-      if (typeof this._hud.setBootMode === 'function') {
+      hasHudBootMode = typeof this._hud.setBootMode === 'function';
+    }
+
+    const hasStatusListeners = this._statusListeners.size > 0;
+    const hasTelemetryListeners = this._telemetryListeners.size > 0;
+    const needsSnapshot = Boolean(hudStatusFnName) || hasStatusListeners || hasTelemetryListeners;
+
+    if (!needsSnapshot && !hasHudBootMode) {
+      return;
+    }
+
+    const snapshot = needsSnapshot ? this._buildStatusSnapshot(reason) : null;
+
+    if (this._hud) {
+      if (hudStatusFnName) {
+        try {
+          this._hud[hudStatusFnName](this._cloneStatusForObserver(snapshot));
+        } catch {
+          // Isolate HUD callback errors.
+        }
+      }
+      if (hasHudBootMode) {
         try {
           this._hud.setBootMode(this._bootMode, {
             sideModuleCount: this._sideModuleCount,
@@ -1685,22 +1731,26 @@ export class RuntimeSessionController {
       }
     }
 
-    for (const listener of [...this._statusListeners]) {
-      try {
-        listener(this._cloneStatusForObserver(snapshot));
-      } catch {
-        // Never allow status observers to throw into session lifecycle.
+    if (hasStatusListeners) {
+      for (const listener of [...this._statusListeners]) {
+        try {
+          listener(this._cloneStatusForObserver(snapshot));
+        } catch {
+          // Never allow status observers to throw into session lifecycle.
+        }
       }
     }
 
-    for (const listener of [...this._telemetryListeners]) {
-      try {
-        listener({
-          type: 'boot-status',
-          ...this._cloneStatusForObserver(snapshot),
-        });
-      } catch {
-        // Never allow telemetry observers to throw into session lifecycle.
+    if (hasTelemetryListeners) {
+      for (const listener of [...this._telemetryListeners]) {
+        try {
+          listener({
+            type: 'boot-status',
+            ...this._cloneStatusForObserver(snapshot),
+          });
+        } catch {
+          // Never allow telemetry observers to throw into session lifecycle.
+        }
       }
     }
   }
@@ -1850,8 +1900,8 @@ export class RuntimeSessionController {
 
       let hudHandledValidation = false;
       if (this._hud) {
-        const hudErrFns = ['recordValidationError', 'onValidationError', 'updateGpuValidation'];
-        for (const fnName of hudErrFns) {
+        for (let i = 0; i < HUD_ERR_FNS.length; i += 1) {
+          const fnName = HUD_ERR_FNS[i];
           if (typeof this._hud[fnName] === 'function') {
             hudHandledValidation = true;
             try {
@@ -1886,19 +1936,23 @@ export class RuntimeSessionController {
         bootMode: this._bootMode,
       });
 
-      for (const listener of [...this._validationErrorListeners]) {
-        try {
-          listener({ ...eventPayload, error: { ...record }, record: { ...record } });
-        } catch {
-          // Never allow validation error observers to throw.
+      if (this._validationErrorListeners.size > 0) {
+        for (const listener of [...this._validationErrorListeners]) {
+          try {
+            listener({ ...eventPayload, error: { ...record }, record: { ...record } });
+          } catch {
+            // Never allow validation error observers to throw.
+          }
         }
       }
 
-      for (const listener of [...this._telemetryListeners]) {
-        try {
-          listener({ ...eventPayload, error: { ...record }, record: { ...record } });
-        } catch {
-          // Never allow telemetry observers to throw.
+      if (this._telemetryListeners.size > 0) {
+        for (const listener of [...this._telemetryListeners]) {
+          try {
+            listener({ ...eventPayload, error: { ...record }, record: { ...record } });
+          } catch {
+            // Never allow telemetry observers to throw.
+          }
         }
       }
 
@@ -1990,51 +2044,65 @@ export class RuntimeSessionController {
         );
       }
 
-      const eventPayload = {
-        type: 'splash-frame-presented',
-        ...record,
-        splashFramesPresented: this._splashFramesPresented,
-        splashFrameErrorCount: this._splashFrameErrorCount,
-        firstSplashPresented: this._firstSplashPresented,
-        bootMode: this._bootMode,
-        state: this._state,
-        mode: this._mode,
-      };
-
+      let hudSplashFnName = null;
+      let hasHudTelemetry = false;
       if (this._hud) {
-        const hudSplashFns = ['onSplashFramePresented', 'recordSplashFrame', 'updateSplashStatus'];
-        for (const fnName of hudSplashFns) {
-          if (typeof this._hud[fnName] === 'function') {
-            try {
-              this._hud[fnName]({ ...eventPayload });
-            } catch {
-              // Isolate HUD callback errors.
-            }
+        for (let i = 0; i < HUD_SPLASH_FNS.length; i += 1) {
+          if (typeof this._hud[HUD_SPLASH_FNS[i]] === 'function') {
+            hudSplashFnName = HUD_SPLASH_FNS[i];
             break;
           }
         }
-        if (typeof this._hud.updateTelemetry === 'function') {
+        hasHudTelemetry = typeof this._hud.updateTelemetry === 'function';
+      }
+      const hasSplashListeners = this._splashListeners.size > 0;
+      const hasTelemetryListeners = this._telemetryListeners.size > 0;
+
+      if (hudSplashFnName || hasHudTelemetry || hasSplashListeners || hasTelemetryListeners) {
+        const eventPayload = {
+          type: 'splash-frame-presented',
+          ...record,
+          splashFramesPresented: this._splashFramesPresented,
+          splashFrameErrorCount: this._splashFrameErrorCount,
+          firstSplashPresented: this._firstSplashPresented,
+          bootMode: this._bootMode,
+          state: this._state,
+          mode: this._mode,
+        };
+
+        if (hudSplashFnName) {
+          try {
+            this._hud[hudSplashFnName]({ ...eventPayload });
+          } catch {
+            // Isolate HUD callback errors.
+          }
+        }
+        if (hasHudTelemetry) {
           try {
             this._hud.updateTelemetry({ ...eventPayload });
           } catch {
             // Isolate HUD callback errors.
           }
         }
-      }
 
-      for (const listener of [...this._splashListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow splash observers to throw.
+        if (hasSplashListeners) {
+          for (const listener of [...this._splashListeners]) {
+            try {
+              listener({ ...eventPayload });
+            } catch {
+              // Never allow splash observers to throw.
+            }
+          }
         }
-      }
 
-      for (const listener of [...this._telemetryListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow telemetry observers to throw.
+        if (hasTelemetryListeners) {
+          for (const listener of [...this._telemetryListeners]) {
+            try {
+              listener({ ...eventPayload });
+            } catch {
+              // Never allow telemetry observers to throw.
+            }
+          }
         }
       }
 
@@ -2155,8 +2223,8 @@ export class RuntimeSessionController {
       };
 
       if (this._hud) {
-        const hudLostFns = ['onDeviceLost', 'recordDeviceLost'];
-        for (const fnName of hudLostFns) {
+        for (let i = 0; i < HUD_LOST_FNS.length; i += 1) {
+          const fnName = HUD_LOST_FNS[i];
           if (typeof this._hud[fnName] === 'function') {
             try {
               this._hud[fnName]({ ...eventPayload });
@@ -2184,19 +2252,23 @@ export class RuntimeSessionController {
         bootMode: this._bootMode,
       });
 
-      for (const listener of [...this._deviceLostListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow device-lost observers to throw.
+      if (this._deviceLostListeners.size > 0) {
+        for (const listener of [...this._deviceLostListeners]) {
+          try {
+            listener({ ...eventPayload });
+          } catch {
+            // Never allow device-lost observers to throw.
+          }
         }
       }
 
-      for (const listener of [...this._telemetryListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow telemetry observers to throw.
+      if (this._telemetryListeners.size > 0) {
+        for (const listener of [...this._telemetryListeners]) {
+          try {
+            listener({ ...eventPayload });
+          } catch {
+            // Never allow telemetry observers to throw.
+          }
         }
       }
 
@@ -2286,8 +2358,8 @@ export class RuntimeSessionController {
       };
 
       if (this._hud) {
-        const hudRecFns = ['onDeviceRecovered', 'recordDeviceRecovered'];
-        for (const fnName of hudRecFns) {
+        for (let i = 0; i < HUD_REC_FNS.length; i += 1) {
+          const fnName = HUD_REC_FNS[i];
           if (typeof this._hud[fnName] === 'function') {
             try {
               this._hud[fnName]({ ...eventPayload });
@@ -2306,19 +2378,23 @@ export class RuntimeSessionController {
         }
       }
 
-      for (const listener of [...this._deviceRecoveredListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow device-recovered observers to throw.
+      if (this._deviceRecoveredListeners.size > 0) {
+        for (const listener of [...this._deviceRecoveredListeners]) {
+          try {
+            listener({ ...eventPayload });
+          } catch {
+            // Never allow device-recovered observers to throw.
+          }
         }
       }
 
-      for (const listener of [...this._telemetryListeners]) {
-        try {
-          listener({ ...eventPayload });
-        } catch {
-          // Never allow telemetry observers to throw.
+      if (this._telemetryListeners.size > 0) {
+        for (const listener of [...this._telemetryListeners]) {
+          try {
+            listener({ ...eventPayload });
+          } catch {
+            // Never allow telemetry observers to throw.
+          }
         }
       }
 
@@ -2444,6 +2520,11 @@ export class RuntimeSessionController {
     const detach = () => {
       if (!attachment.active) return;
       attachment.active = false;
+      // Release strong references so any unsettled device.lost.then(...) closure
+      // cannot retain detached GPUDevice instances or recovery hooks across restarts.
+      attachment.device = null;
+      attachment.options = null;
+      attachment.detach = null;
       if (this._gpuDeviceAttachment === attachment) {
         this._gpuDeviceAttachment = null;
         this._gpuDevice = null;
@@ -3263,28 +3344,30 @@ export class RuntimeSessionController {
         }
       }
 
-      const eventPayload = {
-        type: 'memory-reclaim',
-        ok: hooksFailed === 0,
-        reason: sanitizedReason,
-        hooksInvoked,
-        hooksSucceeded,
-        hooksFailed,
-        errors: [...errors],
-        reclaimRuns: this._reclaimRuns,
-        reclaimFailures: this._reclaimFailures,
-        state: this._state,
-        mode: this._mode,
-        bootMode: this._bootMode,
-        currentPhase: this._currentPhase,
-        timestampMs,
-      };
+      if (this._telemetryListeners.size > 0) {
+        const eventPayload = {
+          type: 'memory-reclaim',
+          ok: hooksFailed === 0,
+          reason: sanitizedReason,
+          hooksInvoked,
+          hooksSucceeded,
+          hooksFailed,
+          errors: [...errors],
+          reclaimRuns: this._reclaimRuns,
+          reclaimFailures: this._reclaimFailures,
+          state: this._state,
+          mode: this._mode,
+          bootMode: this._bootMode,
+          currentPhase: this._currentPhase,
+          timestampMs,
+        };
 
-      for (const listener of [...this._telemetryListeners]) {
-        try {
-          listener({ ...eventPayload, errors: [...errors] });
-        } catch {
-          // Never allow telemetry observers to throw.
+        for (const listener of [...this._telemetryListeners]) {
+          try {
+            listener({ ...eventPayload, errors: [...errors] });
+          } catch {
+            // Never allow telemetry observers to throw.
+          }
         }
       }
 
@@ -3395,6 +3478,9 @@ export class RuntimeSessionController {
   attachWorker(worker) {
     if (!isEventTargetLike(worker)) {
       throw new TypeError('attachWorker requires an EventTarget-like worker with addEventListener/removeEventListener');
+    }
+    if (this._destroyed) {
+      return () => {};
     }
     const existing = this._attachedWorkers.get(worker);
     if (existing) {
@@ -3974,7 +4060,7 @@ export class RuntimeSessionController {
 
     this._validationErrorCount = 0;
     this._validationErrorSeq = 0;
-    this._recentValidationErrors = [];
+    this._recentValidationErrors.length = 0;
     this._splashFramesPresented = 0;
     this._splashFrameErrorCount = 0;
     this._firstSplashPresented = false;
