@@ -1,0 +1,2669 @@
+'use strict';
+
+// Mesh-shader compute-then-draw orchestration, GPU-clamped indirect draw/dispatch
+// helpers, multi-pass instanced draw helpers, indirect draw core, and draw-state
+// validation / normalization / fallback-profile selection / RectList expansion
+// extracted from web/workers/draw_executor.js (Wave-14 Track 2 / Issue #2353).
+//
+// Zero external dependencies (lazy optional lookup for web/workers/indirect_draw.js);
+// UMD export for classic Web Workers (importScripts + globalThis.PlayGta6DrawMeshIndirect)
+// and Node.js CommonJS (module.exports).
+
+(function (root) {
+  const FALLBACK_PROFILE = Object.freeze({
+    DEFAULT: 'default',
+    FULLSCREEN_TRIANGLE_CBV: 'fullscreen_triangle_cbv',
+    TEXTURED_QUAD_24B: 'textured_quad_24b',
+    SPLASH_RECT_24B: 'splash_rect_24b',
+  });
+
+  const FALLBACK_PROFILE_ALIASES = Object.freeze({
+    default: FALLBACK_PROFILE.DEFAULT,
+    minimal: FALLBACK_PROFILE.DEFAULT,
+    fullscreen_triangle_cbv: FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
+    fullscreen_cbv: FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
+    'fullscreen-triangle-cbv': FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
+    'fullscreen-cbv': FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
+    textured_quad_24b: FALLBACK_PROFILE.TEXTURED_QUAD_24B,
+    textured_24b: FALLBACK_PROFILE.TEXTURED_QUAD_24B,
+    'textured-quad-24b': FALLBACK_PROFILE.TEXTURED_QUAD_24B,
+    'textured-24b': FALLBACK_PROFILE.TEXTURED_QUAD_24B,
+    splash_rect_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
+    'splash-rect-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
+    rectlist_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
+    'rectlist-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
+    frame1_splash_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
+    'frame1-splash-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
+  });
+
+  const TEXTURED_QUAD_VERTEX_STRIDE = 24;
+  const FRAME1_CBV_MIN_BYTES = 256;
+  const UNIFORM_OFFSET_ALIGNMENT = 256;
+  const VERTEX_OFFSET_ALIGNMENT = 4;
+  const I32_MIN = -0x80000000;
+  const I32_MAX = 0x7fffffff;
+  const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
+
+  // BindGroupCache owner kind constants (matching web/workers/bind_group_cache.js).
+  const BG_OWNER_LAYOUT = 1;
+  const BG_OWNER_PIPELINE = 2;
+
+  // Integer status codes for zero-allocation index/indirect buffer validation.
+  const IB_STATUS_INVALID = 0;
+  const IB_STATUS_INVALID_RANGE = 1;
+  const IB_STATUS_ELIDED = 3;
+
+  const INDIRECT_STATUS_INVALID = 0;
+  const INDIRECT_STATUS_INVALID_RANGE = 1;
+  const INDIRECT_STATUS_OK = 2;
+
+  const FALLBACK_VERTEX_LAYOUT_24B = Object.freeze({
+    arrayStride: TEXTURED_QUAD_VERTEX_STRIDE,
+    stepMode: 'vertex',
+    attributes: Object.freeze([
+      Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x4' }),
+      Object.freeze({ shaderLocation: 1, offset: 16, format: 'float32x2' }),
+    ]),
+  });
+
+  /**
+   * Exact real Frame-1 24-byte splash pass vertex layout (G37 / G47):
+   *   POSITION: R32G32B32_FLOAT (float32x3 @ 0, @location(0))
+   *   COLOR:    R8G8B8A8_UNORM  (unorm8x4  @ 12, @location(1))
+   *   TEXCOORD: R32G32_FLOAT    (float32x2 @ 16, @location(2))
+   */
+  const FRAME1_SPLASH_VERTEX_LAYOUT_24B = Object.freeze({
+    arrayStride: TEXTURED_QUAD_VERTEX_STRIDE,
+    stepMode: 'vertex',
+    attributes: Object.freeze([
+      Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x3' }),
+      Object.freeze({ shaderLocation: 1, offset: 12, format: 'unorm8x4' }),
+      Object.freeze({ shaderLocation: 2, offset: 16, format: 'float32x2' }),
+    ]),
+  });
+
+  // WebGPU GPUBufferUsage / GPUTextureUsage bitmasks with headless/Node fallbacks.
+  const BUFFER_USAGE = Object.freeze({
+    COPY_DST:
+      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.COPY_DST === 'number'
+        ? GPUBufferUsage.COPY_DST
+        : 0x0008,
+    INDEX:
+      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.INDEX === 'number'
+        ? GPUBufferUsage.INDEX
+        : 0x0010,
+    VERTEX:
+      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.VERTEX === 'number'
+        ? GPUBufferUsage.VERTEX
+        : 0x0020,
+    UNIFORM:
+      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.UNIFORM === 'number'
+        ? GPUBufferUsage.UNIFORM
+        : 0x0040,
+    INDIRECT:
+      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.INDIRECT === 'number'
+        ? GPUBufferUsage.INDIRECT
+        : 0x0100,
+  });
+
+  const TEXTURE_USAGE = Object.freeze({
+    COPY_DST:
+      typeof GPUTextureUsage !== 'undefined' && typeof GPUTextureUsage.COPY_DST === 'number'
+        ? GPUTextureUsage.COPY_DST
+        : 0x02,
+    TEXTURE_BINDING:
+      typeof GPUTextureUsage !== 'undefined' &&
+      typeof GPUTextureUsage.TEXTURE_BINDING === 'number'
+        ? GPUTextureUsage.TEXTURE_BINDING
+        : 0x04,
+  });
+
+  // 64-bit FNV-1a constants matching web/workers/wgsl_pack_loader.js & wgpu_worker.js.
+  const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
+  const FNV1A_64_PRIME = 0x00000100000001b3n;
+  const U64_MASK = 0xffffffffffffffffn;
+
+  function buildCoercedViewDescriptor(
+    viewDescriptor,
+    formatCoerced,
+    effFormat,
+    effDim,
+    effBaseLayer,
+    effLayerCount,
+    effBaseMip,
+    effMipCount
+  ) {
+    const createDesc = {};
+    if (viewDescriptor && typeof viewDescriptor === 'object') {
+      for (const k in viewDescriptor) {
+        if (Object.prototype.hasOwnProperty.call(viewDescriptor, k)) {
+          createDesc[k] = viewDescriptor[k];
+        }
+      }
+    }
+    if (formatCoerced) createDesc.format = effFormat;
+    if (effDim !== '') createDesc.dimension = effDim;
+    if (effBaseLayer !== '') createDesc.baseArrayLayer = effBaseLayer;
+    if (effLayerCount !== '') createDesc.arrayLayerCount = effLayerCount;
+    if (effBaseMip !== '') createDesc.baseMipLevel = effBaseMip;
+    if (effMipCount !== '') createDesc.mipLevelCount = effMipCount;
+    return createDesc;
+  }
+
+  function normalizeProfileName(profile) {
+    if (typeof profile !== 'string') {
+      return FALLBACK_PROFILE.DEFAULT;
+    }
+    const key = profile.trim().toLowerCase();
+    if (key.length === 0) {
+      return FALLBACK_PROFILE.DEFAULT;
+    }
+    if (Object.prototype.hasOwnProperty.call(FALLBACK_PROFILE_ALIASES, key)) {
+      return FALLBACK_PROFILE_ALIASES[key];
+    }
+    return FALLBACK_PROFILE.DEFAULT;
+  }
+
+  function toNonNegativeInt(value, fallback) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      return fallback;
+    }
+    return Math.trunc(value);
+  }
+
+  function normalizeSignedBaseVertex(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value)) {
+      return 0;
+    }
+    const t = Math.trunc(value);
+    if (t < I32_MIN) return I32_MIN;
+    if (t > I32_MAX) return I32_MAX;
+    return t | 0;
+  }
+
+  function fnv1a64Hex(text) {
+    const str = typeof text === 'string' ? text : String(text || '');
+    let hash = FNV1A_64_OFFSET_BASIS;
+    for (let i = 0; i < str.length; i += 1) {
+      hash ^= BigInt(str.charCodeAt(i) & 0xff);
+      hash = (hash * FNV1A_64_PRIME) & U64_MASK;
+    }
+    return `0x${hash.toString(16).padStart(16, '0')}`;
+  }
+
+  function extractEntryPoint(wgsl, stageName) {
+    const defaultName = stageName === 'fragment' ? 'fs_main' : 'vs_main';
+    if (typeof wgsl !== 'string' || wgsl.length === 0) {
+      return defaultName;
+    }
+    const re = new RegExp(`@${stageName}\\b[\\s\\S]*?\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)`);
+    const match = re.exec(wgsl);
+    if (match) {
+      return match[1];
+    }
+    const fallback = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(wgsl);
+    return fallback ? fallback[1] : defaultName;
+  }
+
+  function isTruthyResourceItem(item) {
+    if (item === null || item === undefined || item === false) {
+      return false;
+    }
+    if (typeof item === 'object') {
+      if (item.destroyed === true) return false;
+      if ('buffer' in item && item.buffer === null && item.present !== true) return false;
+      if ('texture' in item && item.texture === null && !item.textureView && item.present !== true) return false;
+      if ('sampler' in item && item.sampler === null && item.present !== true) return false;
+    }
+    return true;
+  }
+
+  function hasAnyTruthyValue(collection) {
+    if (!collection) {
+      return false;
+    }
+    if (Array.isArray(collection)) {
+      for (let i = 0; i < collection.length; i += 1) {
+        if (isTruthyResourceItem(collection[i])) return true;
+      }
+      return false;
+    }
+    if (collection instanceof Map) {
+      for (const item of collection.values()) {
+        if (isTruthyResourceItem(item)) return true;
+      }
+      return false;
+    }
+    if (typeof collection === 'object') {
+      for (const k in collection) {
+        if (Object.prototype.hasOwnProperty.call(collection, k) && isTruthyResourceItem(collection[k])) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function inspectSingleBindGroupMeta(group, out) {
+    if (!group || typeof group !== 'object') {
+      return;
+    }
+    if (group.hasCbv === true || group.hasBoundCbv === true || group.cbv || group.cbvBuffer || group.uniformBuffer) {
+      out.hasCbv = true;
+    }
+    if (
+      group.hasTexture === true ||
+      group.hasBoundTexture === true ||
+      group.hasSampledTexture === true ||
+      group.hasSrv === true ||
+      group.texture ||
+      group.textureView ||
+      group.srv
+    ) {
+      out.hasTexture = true;
+    }
+    if (group.hasSampler === true || group.hasBoundSampler === true || group.sampler) {
+      out.hasSampler = true;
+    }
+
+    const entries = Array.isArray(group.entries)
+      ? group.entries
+      : group.desc && Array.isArray(group.desc.entries)
+        ? group.desc.entries
+        : null;
+    if (!entries) {
+      return;
+    }
+    for (let j = 0; j < entries.length; j += 1) {
+      const entry = entries[j];
+      if (!entry || typeof entry !== 'object') {
+        continue;
+      }
+      const type = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
+      const kind = typeof entry.kind === 'string' ? entry.kind.toLowerCase() : '';
+      const resourceType = entry.resourceType;
+      const resource = entry.resource;
+      const resKind =
+        resource && typeof resource === 'object' && typeof resource.kind === 'string'
+          ? resource.kind.toLowerCase()
+          : '';
+
+      if (
+        type === 'uniform' ||
+        type === 'cbv' ||
+        kind === 'cbv' ||
+        kind === 'uniform' ||
+        entry.isCbv === true ||
+        resourceType === 0 ||
+        resourceType === 'buffer' ||
+        (resource && typeof resource === 'object' && resource.buffer)
+      ) {
+        out.hasCbv = true;
+      }
+      if (
+        type === 'texture' ||
+        type === 'srv' ||
+        type === 'sampled-texture' ||
+        kind === 'srv' ||
+        kind === 'texture' ||
+        kind === 'gputextureview' ||
+        resKind === 'gputextureview' ||
+        resKind === 'gputexture' ||
+        entry.isTexture === true ||
+        resourceType === 1 ||
+        resourceType === 'textureView' ||
+        resourceType === 'texture' ||
+        entry.textureView ||
+        entry.texture
+      ) {
+        out.hasTexture = true;
+      }
+      if (
+        type === 'sampler' ||
+        kind === 'sampler' ||
+        kind === 'gpusampler' ||
+        resKind === 'gpusampler' ||
+        entry.isSampler === true ||
+        resourceType === 2 ||
+        resourceType === 'sampler' ||
+        entry.sampler
+      ) {
+        out.hasSampler = true;
+      }
+    }
+  }
+
+  function inspectBindGroupMeta(bindGroups) {
+    const out = { hasCbv: false, hasTexture: false, hasSampler: false };
+    if (!bindGroups) {
+      return out;
+    }
+    if (Array.isArray(bindGroups)) {
+      for (let i = 0; i < bindGroups.length; i += 1) {
+        inspectSingleBindGroupMeta(bindGroups[i], out);
+      }
+    } else if (bindGroups instanceof Map) {
+      for (const group of bindGroups.values()) {
+        inspectSingleBindGroupMeta(group, out);
+      }
+    } else if (typeof bindGroups === 'object') {
+      for (const k in bindGroups) {
+        if (Object.prototype.hasOwnProperty.call(bindGroups, k)) {
+          inspectSingleBindGroupMeta(bindGroups[k], out);
+        }
+      }
+    }
+    return out;
+  }
+
+  function collectionHasStride(collection, targetStride) {
+    if (!collection) return false;
+    if (Array.isArray(collection)) {
+      for (let i = 0; i < collection.length; i += 1) {
+        const item = collection[i];
+        if (item && typeof item === 'object' && (item.stride === targetStride || item.arrayStride === targetStride)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (collection instanceof Map) {
+      for (const item of collection.values()) {
+        if (item && typeof item === 'object' && (item.stride === targetStride || item.arrayStride === targetStride)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (typeof collection === 'object') {
+      for (const k in collection) {
+        if (!Object.prototype.hasOwnProperty.call(collection, k)) continue;
+        const item = collection[k];
+        if (item && typeof item === 'object' && (item.stride === targetStride || item.arrayStride === targetStride)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function hasVertexStride(drawState, targetStride) {
+    if (
+      drawState.vertexStride === targetStride ||
+      drawState.arrayStride === targetStride ||
+      drawState.vertexBufferStride === targetStride
+    ) {
+      return true;
+    }
+    if (collectionHasStride(drawState.vertexBuffers, targetStride)) {
+      return true;
+    }
+    return collectionHasStride(
+      drawState.vertexBufferLayouts || drawState.vertexLayouts,
+      targetStride
+    );
+  }
+
+  function isRectListTopology(topology) {
+    if (typeof topology !== 'string') {
+      return false;
+    }
+    const norm = topology.trim().toLowerCase();
+    return (
+      norm === 'rect-list' ||
+      norm === 'rectlist' ||
+      norm === 'd3d_primitive_topology_rectlist'
+    );
+  }
+
+  function isRectListDrawState(drawState) {
+    if (!drawState || typeof drawState !== 'object') {
+      return false;
+    }
+    if (drawState.isRectList === true || isRectListTopology(drawState.topology)) {
+      return true;
+    }
+    const pipe =
+      drawState.pipeline && typeof drawState.pipeline === 'object' ? drawState.pipeline : null;
+    if (pipe && (pipe.isRectList === true || isRectListTopology(pipe.topology))) {
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Expand Xbox `D3D_PRIMITIVE_TOPOLOGY_RECTLIST` 24-byte vertices (3 vertices per quad:
+   * `v0, v1, v2`) into WebGPU `triangle-list` vertices (6 vertices per quad:
+   * `[v0, v1, v2, v1, v3, v2]`).
+   *
+   * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
+   * @param {number} [vertexCount]
+   * @returns {Uint8Array}
+   */
+  function expandRectListVertices24B(srcBytes, vertexCount) {
+    let bytes;
+    if (srcBytes instanceof Uint8Array) {
+      bytes = srcBytes;
+    } else if (ArrayBuffer.isView(srcBytes)) {
+      bytes = new Uint8Array(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+    } else if (srcBytes instanceof ArrayBuffer) {
+      bytes = new Uint8Array(srcBytes);
+    } else {
+      return new Uint8Array(0);
+    }
+
+    const stride = TEXTURED_QUAD_VERTEX_STRIDE;
+    const maxAvailableVerts = Math.floor(bytes.byteLength / stride);
+    const effectiveVerts =
+      vertexCount === undefined || vertexCount === null
+        ? maxAvailableVerts
+        : Math.min(toNonNegativeInt(vertexCount, 0), maxAvailableVerts);
+
+    const rectCount = Math.floor(effectiveVerts / 3);
+    if (rectCount <= 0) {
+      return new Uint8Array(0);
+    }
+
+    const out = new Uint8Array(rectCount * 6 * stride);
+    const srcView = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const dstView = new DataView(out.buffer, out.byteOffset, out.byteLength);
+
+    for (let r = 0; r < rectCount; r += 1) {
+      const v0Off = r * 3 * stride;
+      const v1Off = v0Off + stride;
+      const v2Off = v1Off + stride;
+      const dstBase = r * 6 * stride;
+
+      // Triangle 1: [v0, v1, v2]
+      out.set(bytes.subarray(v0Off, v0Off + stride), dstBase);
+      out.set(bytes.subarray(v1Off, v1Off + stride), dstBase + stride);
+      out.set(bytes.subarray(v2Off, v2Off + stride), dstBase + 2 * stride);
+
+      // Triangle 2: [v1, v3, v2]
+      out.set(bytes.subarray(v1Off, v1Off + stride), dstBase + 3 * stride);
+
+      const v3DstOff = dstBase + 4 * stride;
+      const x3 =
+        srcView.getFloat32(v1Off + 0, true) +
+        srcView.getFloat32(v2Off + 0, true) -
+        srcView.getFloat32(v0Off + 0, true);
+      const y3 =
+        srcView.getFloat32(v1Off + 4, true) +
+        srcView.getFloat32(v2Off + 4, true) -
+        srcView.getFloat32(v0Off + 4, true);
+      const z3 =
+        srcView.getFloat32(v1Off + 8, true) +
+        srcView.getFloat32(v2Off + 8, true) -
+        srcView.getFloat32(v0Off + 8, true);
+      dstView.setFloat32(v3DstOff + 0, x3, true);
+      dstView.setFloat32(v3DstOff + 4, y3, true);
+      dstView.setFloat32(v3DstOff + 8, z3, true);
+
+      // color3 = color2 (unorm8x4 bytes 12..15)
+      out[v3DstOff + 12] = bytes[v2Off + 12];
+      out[v3DstOff + 13] = bytes[v2Off + 13];
+      out[v3DstOff + 14] = bytes[v2Off + 14];
+      out[v3DstOff + 15] = bytes[v2Off + 15];
+
+      const u3 =
+        srcView.getFloat32(v1Off + 16, true) +
+        srcView.getFloat32(v2Off + 16, true) -
+        srcView.getFloat32(v0Off + 16, true);
+      const v3 =
+        srcView.getFloat32(v1Off + 20, true) +
+        srcView.getFloat32(v2Off + 20, true) -
+        srcView.getFloat32(v0Off + 20, true);
+      dstView.setFloat32(v3DstOff + 16, u3, true);
+      dstView.setFloat32(v3DstOff + 20, v3, true);
+
+      out.set(bytes.subarray(v2Off, v2Off + stride), dstBase + 5 * stride);
+    }
+
+    return out;
+  }
+
+  /**
+   * Pure helper that selects the appropriate G34/G47 built-in fallback WGSL profile from active
+   * draw state when real shaders are missing or fallback-routed.
+   *
+   * @param {object | null | undefined} drawState
+   * @returns {'default' | 'fullscreen_triangle_cbv' | 'textured_quad_24b' | 'splash_rect_24b'}
+   */
+  function selectFallbackShaderProfile(drawState) {
+    if (!drawState || typeof drawState !== 'object') {
+      return FALLBACK_PROFILE.DEFAULT;
+    }
+
+    const vertexCount = toNonNegativeInt(drawState.vertexCount, 0);
+    const has24BStride = hasVertexStride(drawState, TEXTURED_QUAD_VERTEX_STRIDE);
+
+    // 0. Xbox RECTLIST draw with Frame-1 24-byte vertex stride (POSITION + COLOR + TEXCOORD).
+    if (isRectListDrawState(drawState) && has24BStride) {
+      return FALLBACK_PROFILE.SPLASH_RECT_24B;
+    }
+
+    const bgInfo = inspectBindGroupMeta(drawState.bindGroups);
+
+    const hasBoundCbv =
+      drawState.hasBoundCbv === true ||
+      drawState.hasCbv === true ||
+      toNonNegativeInt(drawState.cbvCount, 0) > 0 ||
+      Boolean(drawState.cbv || drawState.cbvBuffer || drawState.uniformBuffer) ||
+      hasAnyTruthyValue(drawState.cbvs) ||
+      hasAnyTruthyValue(drawState.uniformBuffers) ||
+      bgInfo.hasCbv;
+
+    const hasBoundTexture =
+      drawState.hasBoundTexture === true ||
+      drawState.hasTexture === true ||
+      drawState.hasSampledTexture === true ||
+      drawState.hasBoundSampledTexture === true ||
+      drawState.hasBoundSrv === true ||
+      toNonNegativeInt(drawState.textureCount, 0) > 0 ||
+      toNonNegativeInt(drawState.srvCount, 0) > 0 ||
+      Boolean(drawState.texture || drawState.textureView || drawState.srv) ||
+      hasAnyTruthyValue(drawState.textures) ||
+      hasAnyTruthyValue(drawState.textureViews) ||
+      hasAnyTruthyValue(drawState.srvs) ||
+      bgInfo.hasTexture;
+
+    const hasBoundSampler =
+      drawState.hasBoundSampler === true ||
+      drawState.hasSampler === true ||
+      toNonNegativeInt(drawState.samplerCount, 0) > 0 ||
+      Boolean(drawState.sampler) ||
+      hasAnyTruthyValue(drawState.samplers) ||
+      bgInfo.hasSampler;
+
+    // 1. Frame-1 DrawInstanced(3, 1) with bound CBV and no sampled texture.
+    if (vertexCount === 3 && hasBoundCbv && !hasBoundTexture) {
+      return FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV;
+    }
+
+    // 2. 24-byte-stride vertex buffer with bound texture or sampler.
+    if (has24BStride && (hasBoundTexture || hasBoundSampler)) {
+      return FALLBACK_PROFILE.TEXTURED_QUAD_24B;
+    }
+
+    return FALLBACK_PROFILE.DEFAULT;
+  }
+
+  function resolveIndirectDrawModule() {
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.PlayGta6IndirectDraw &&
+      typeof globalThis.PlayGta6IndirectDraw.GpuIndirectClampPass === 'function'
+    ) {
+      return globalThis.PlayGta6IndirectDraw;
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./indirect_draw.js');
+      } catch (_err) {
+        // Optional helper unavailable in this worker context.
+      }
+      if (
+        typeof globalThis !== 'undefined' &&
+        globalThis.PlayGta6IndirectDraw &&
+        typeof globalThis.PlayGta6IndirectDraw.GpuIndirectClampPass === 'function'
+      ) {
+        return globalThis.PlayGta6IndirectDraw;
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./indirect_draw.js');
+        if (mod && typeof mod.GpuIndirectClampPass === 'function') {
+          return mod;
+        }
+      } catch (_err) {
+        // Optional helper unavailable in this Node context.
+      }
+    }
+    return null;
+  }
+
+  function unwrapRouterResult(raw, stageName) {
+    if (raw === null || raw === undefined) {
+      return null;
+    }
+    if (typeof raw === 'string' && raw.length > 0) {
+      return {
+        wgsl: raw,
+        source: 'builtin',
+        entryPoint: extractEntryPoint(raw, stageName),
+        resolvedHash: null,
+        profile: null,
+      };
+    }
+    if (typeof raw === 'object') {
+      const wgsl =
+        typeof raw.wgsl === 'string'
+          ? raw.wgsl
+          : typeof raw.code === 'string'
+            ? raw.code
+            : typeof raw.source === 'string' && raw.source.includes('fn ')
+              ? raw.source
+              : null;
+      if (!wgsl || wgsl.length === 0) {
+        return null;
+      }
+      const source =
+        typeof raw.source === 'string' && !raw.source.includes('fn ') ? raw.source : 'builtin';
+      const entryPoint =
+        typeof raw.entryPoint === 'string' && raw.entryPoint.length > 0
+          ? raw.entryPoint
+          : extractEntryPoint(wgsl, stageName);
+      const profile =
+        typeof raw.profile === 'string' && raw.profile.length > 0
+          ? normalizeProfileName(raw.profile)
+          : null;
+      return {
+        wgsl,
+        source,
+        entryPoint,
+        resolvedHash: raw.resolvedHash !== undefined ? raw.resolvedHash : null,
+        profile,
+      };
+    }
+    return null;
+  }
+
+  function inferEffectiveProfileFromWgsl(vsResult, fsResult) {
+    const vsProfile = vsResult && vsResult.profile ? vsResult.profile : null;
+    const fsProfile = fsResult && fsResult.profile ? fsResult.profile : null;
+    if (vsProfile && fsProfile && vsProfile === fsProfile) {
+      return vsProfile;
+    }
+
+    const vsCode = vsResult && typeof vsResult.wgsl === 'string' ? vsResult.wgsl : '';
+    const fsCode = fsResult && typeof fsResult.wgsl === 'string' ? fsResult.wgsl : '';
+
+    if (
+      /@location\(0\)[\s\S]*?vec3<f32>[\s\S]*?@location\(1\)[\s\S]*?vec4<f32>[\s\S]*?@location\(2\)[\s\S]*?vec2<f32>/.test(
+        vsCode
+      ) &&
+      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(fsCode) &&
+      /@group\(0\)\s+@binding\(1\)[\s\S]*?texture_2d<f32>/.test(fsCode) &&
+      /@group\(0\)\s+@binding\(2\)[\s\S]*?sampler/.test(fsCode)
+    ) {
+      return FALLBACK_PROFILE.SPLASH_RECT_24B;
+    }
+    if (
+      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(vsCode) ||
+      /@group\(0\)\s+@binding\(0\)\s+var<uniform>/.test(fsCode)
+    ) {
+      return FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV;
+    }
+    if (
+      /@location\(0\)[\s\S]*?vec4<f32>[\s\S]*?@location\(1\)[\s\S]*?vec2<f32>/.test(vsCode) &&
+      /@group\(0\)\s+@binding\(0\)[\s\S]*?texture_2d<f32>/.test(fsCode) &&
+      /@group\(0\)\s+@binding\(1\)[\s\S]*?sampler/.test(fsCode)
+    ) {
+      return FALLBACK_PROFILE.TEXTURED_QUAD_24B;
+    }
+
+    return vsProfile || fsProfile || FALLBACK_PROFILE.DEFAULT;
+  }
+
+  function isValidGpuBuffer(buffer, requiredUsage) {
+    if (!buffer || typeof buffer !== 'object') {
+      return false;
+    }
+    if (buffer.destroyed === true) {
+      return false;
+    }
+    if (
+      typeof requiredUsage === 'number' &&
+      requiredUsage !== 0 &&
+      typeof buffer.usage === 'number' &&
+      (buffer.usage & requiredUsage) === 0
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  function validateIndirectBufferStatus(indirectBuffer, indirectOffset, indexed) {
+    if (!isValidGpuBuffer(indirectBuffer, BUFFER_USAGE.INDIRECT)) {
+      return INDIRECT_STATUS_INVALID;
+    }
+    if (!Number.isInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
+      return INDIRECT_STATUS_INVALID_RANGE;
+    }
+    const minBytes = indexed ? 20 : 16;
+    const bufSize =
+      typeof indirectBuffer.size === 'number' && Number.isFinite(indirectBuffer.size)
+        ? indirectBuffer.size
+        : null;
+    if (bufSize !== null) {
+      if (bufSize < minBytes || indirectOffset + minBytes > bufSize) {
+        return INDIRECT_STATUS_INVALID_RANGE;
+      }
+    }
+    return INDIRECT_STATUS_OK;
+  }
+
+  function isValidIndirectBuffer(indirectBuffer, indirectOffset, indexed) {
+    return validateIndirectBufferStatus(indirectBuffer, indirectOffset, indexed) === INDIRECT_STATUS_OK;
+  }
+
+  function validateComputeIndirectBufferStatus(indirectBuffer, indirectOffset) {
+    if (!isValidGpuBuffer(indirectBuffer, BUFFER_USAGE.INDIRECT)) {
+      return INDIRECT_STATUS_INVALID;
+    }
+    if (!Number.isInteger(indirectOffset) || indirectOffset < 0 || indirectOffset % 4 !== 0) {
+      return INDIRECT_STATUS_INVALID_RANGE;
+    }
+    const minBytes = 12; // 3 x u32 workgroup counts
+    const bufSize =
+      typeof indirectBuffer.size === 'number' && Number.isFinite(indirectBuffer.size)
+        ? indirectBuffer.size
+        : null;
+    if (bufSize !== null) {
+      if (bufSize < minBytes || indirectOffset + minBytes > bufSize) {
+        return INDIRECT_STATUS_INVALID_RANGE;
+      }
+    }
+    return INDIRECT_STATUS_OK;
+  }
+
+  function isValidCbvBinding(entry) {
+    if (!entry) {
+      return false;
+    }
+    const buffer = entry.buffer !== undefined ? entry.buffer : entry;
+    if (!isValidGpuBuffer(buffer, BUFFER_USAGE.UNIFORM)) {
+      return false;
+    }
+    const offset = entry.offset !== undefined ? entry.offset : 0;
+    if (!Number.isInteger(offset) || offset < 0 || offset % UNIFORM_OFFSET_ALIGNMENT !== 0) {
+      return false;
+    }
+    const bufSize = typeof buffer.size === 'number' && Number.isFinite(buffer.size) ? buffer.size : null;
+    const explicitSize =
+      entry.size !== undefined && entry.size !== null
+        ? entry.size
+        : bufSize !== null
+          ? bufSize - offset
+          : null;
+    if (explicitSize !== null) {
+      if (!Number.isFinite(explicitSize) || explicitSize < FRAME1_CBV_MIN_BYTES) {
+        return false;
+      }
+      if (bufSize !== null && offset + explicitSize > bufSize) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isValidVertexBufferParts(buffer, offset, size, stride, requiredBytes, expectedStride) {
+    if (!isValidGpuBuffer(buffer, BUFFER_USAGE.VERTEX)) {
+      return false;
+    }
+    const normOffset = offset !== undefined ? offset : 0;
+    if (
+      !Number.isInteger(normOffset) ||
+      normOffset < 0 ||
+      normOffset % VERTEX_OFFSET_ALIGNMENT !== 0
+    ) {
+      return false;
+    }
+    if (
+      expectedStride !== undefined &&
+      expectedStride !== null &&
+      stride !== undefined &&
+      stride !== null
+    ) {
+      if (!Number.isFinite(stride) || stride <= 0 || stride !== expectedStride) {
+        return false;
+      }
+    }
+    const bufSize =
+      typeof buffer.size === 'number' && Number.isFinite(buffer.size) ? buffer.size : null;
+    if (bufSize !== null) {
+      if (bufSize <= 0 || normOffset >= bufSize) {
+        return false;
+      }
+      const explicitSize = size !== undefined && size !== null ? size : bufSize - normOffset;
+      if (!Number.isFinite(explicitSize) || explicitSize <= 0) {
+        return false;
+      }
+      if (normOffset + explicitSize > bufSize) {
+        return false;
+      }
+      if (requiredBytes > 0 && explicitSize < requiredBytes) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  function isValidVertexBufferBinding(entry, requiredBytes, expectedStride) {
+    if (!entry) {
+      return false;
+    }
+    const buffer = entry.buffer !== undefined ? entry.buffer : entry;
+    return isValidVertexBufferParts(
+      buffer,
+      entry.offset,
+      entry.size,
+      entry.stride,
+      requiredBytes,
+      expectedStride
+    );
+  }
+
+  function isValidTextureOrView(resource) {
+    if (!resource || typeof resource !== 'object') {
+      return false;
+    }
+    if (resource.destroyed === true) {
+      return false;
+    }
+    return true;
+  }
+
+  function resolveTextureView(resource) {
+    if (!isValidTextureOrView(resource)) {
+      return null;
+    }
+    if (resource.textureView && isValidTextureOrView(resource.textureView)) {
+      return resource.textureView;
+    }
+    if (resource.texture && isValidTextureOrView(resource.texture)) {
+      if (typeof resource.texture.createView === 'function') {
+        try {
+          return resource.texture.createView();
+        } catch (_err) {
+          return null;
+        }
+      }
+    }
+    if (typeof resource.createView === 'function') {
+      try {
+        return resource.createView();
+      } catch (_err) {
+        return null;
+      }
+    }
+    return resource;
+  }
+
+  function isValidSampler(resource) {
+    if (!resource || typeof resource !== 'object') {
+      return false;
+    }
+    if (resource.destroyed === true) {
+      return false;
+    }
+    if (resource.sampler && typeof resource.sampler === 'object') {
+      return resource.sampler.destroyed !== true;
+    }
+    return true;
+  }
+
+  function unwrapSampler(resource) {
+    if (!isValidSampler(resource)) {
+      return null;
+    }
+    return resource.sampler && typeof resource.sampler === 'object' ? resource.sampler : resource;
+  }
+
+  function getResourceGeneration(resource) {
+    if (resource && typeof resource === 'object' && typeof resource.generation === 'number') {
+      return resource.generation;
+    }
+    return 0;
+  }
+
+  function buildTextureViewDescriptorKey(viewDesc) {
+    if (!viewDesc || typeof viewDesc !== 'object') {
+      return '';
+    }
+    const format = viewDesc.format !== undefined && viewDesc.format !== null ? viewDesc.format : '';
+    const dimension =
+      viewDesc.dimension !== undefined && viewDesc.dimension !== null ? viewDesc.dimension : '';
+    const aspect = viewDesc.aspect !== undefined && viewDesc.aspect !== null ? viewDesc.aspect : '';
+    const baseMip =
+      viewDesc.baseMipLevel !== undefined && viewDesc.baseMipLevel !== null
+        ? viewDesc.baseMipLevel
+        : '';
+    const mipCount =
+      viewDesc.mipLevelCount !== undefined && viewDesc.mipLevelCount !== null
+        ? viewDesc.mipLevelCount
+        : '';
+    const baseLayer =
+      viewDesc.baseArrayLayer !== undefined && viewDesc.baseArrayLayer !== null
+        ? viewDesc.baseArrayLayer
+        : '';
+    const layerCount =
+      viewDesc.arrayLayerCount !== undefined && viewDesc.arrayLayerCount !== null
+        ? viewDesc.arrayLayerCount
+        : '';
+    const usage = viewDesc.usage !== undefined && viewDesc.usage !== null ? viewDesc.usage : '';
+    if (
+      format === '' &&
+      dimension === '' &&
+      aspect === '' &&
+      baseMip === '' &&
+      mipCount === '' &&
+      baseLayer === '' &&
+      layerCount === '' &&
+      usage === ''
+    ) {
+      return '';
+    }
+    return `${format}|${dimension}|${aspect}|${baseMip}|${mipCount}|${baseLayer}|${layerCount}|${usage}`;
+  }
+
+  function hasAlphaBlendDescriptor(pipe) {
+    if (!pipe || typeof pipe !== 'object') {
+      return false;
+    }
+    if (pipe.alphaBlended === true || pipe.blendEnabled === true) {
+      return true;
+    }
+    if (pipe.blend && typeof pipe.blend === 'object') {
+      return true;
+    }
+    const desc = pipe.desc;
+    if (desc && desc.fragment && Array.isArray(desc.fragment.targets)) {
+      const targets = desc.fragment.targets;
+      for (let i = 0; i < targets.length; i += 1) {
+        const t = targets[i];
+        if (t && t.blend && typeof t.blend === 'object') {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Initialize preallocated zero-allocation scratch structs for compute dispatch,
+   * GPU-clamped indirect arguments, mesh-shader compute-then-draw, and multi-pass
+   * instanced draws directly on `target` (`DrawExecutor` instance).
+   */
+  function initMeshIndirectScratch(target) {
+    target._reusableComputeResult = {
+      executed: false,
+      skipped: false,
+      reason: null,
+      indirect: false,
+      indirectOffset: 0,
+      workgroupCountX: 0,
+      workgroupCountY: 0,
+      workgroupCountZ: 0,
+      pipelineElided: false,
+      bindGroupsElided: 0,
+      bindGroupCacheHits: 0,
+      bindGroupCacheMisses: 0,
+    };
+    target._scratchClampOptions = {
+      srcBuffer: null,
+      srcOffset: 0,
+      dstBuffer: null,
+      dstOffset: 0,
+      countBuffer: null,
+      countOffset: 0,
+      commandCount: 1,
+      stride: undefined,
+      maxVertexCount: undefined,
+      maxIndexCount: undefined,
+      maxInstanceCount: undefined,
+      maxWorkgroupsX: undefined,
+      maxWorkgroupsY: undefined,
+      maxWorkgroupsZ: undefined,
+      maxMeshVerticesPerGroup: undefined,
+      maxMeshTotalVertices: undefined,
+      indirectFirstInstance: undefined,
+      maxIndirectBatchCount: undefined,
+      clampBatch: true,
+    };
+    target._scratchClampResult = {
+      ok: false,
+      encoded: false,
+      kind: 'draw',
+      commandCount: 0,
+      workgroupsX: 0,
+      dstBuffer: null,
+      dstOffset: 0,
+      dstByteLength: 0,
+      recordBytes: 0,
+      stride: 0,
+      zeroedFirstInstance: false,
+      hasCountBuffer: false,
+      cacheHit: false,
+      reason: null,
+    };
+    target._reusableMeshResult = {
+      ok: false,
+      executed: false,
+      skipped: false,
+      elided: false,
+      reason: null,
+      indirectDispatch: false,
+      dispatchClamped: false,
+      drawClamped: false,
+      indexed: false,
+      drawsIssued: 0,
+      drawIndirectBuffer: null,
+      drawIndirectOffset: 0,
+      zeroedFirstInstance: false,
+    };
+    target._reusableMultiPassResult = {
+      ok: false,
+      executed: 0,
+      skipped: 0,
+      elided: 0,
+      clamped: 0,
+      fallbackDirect: 0,
+      firstInstanceClamped: 0,
+      reason: null,
+    };
+    target._scratchMeshComputeArgs = {
+      pipeline: null,
+      bindGroups: null,
+      workgroupCountX: 0,
+      workgroupCountY: 1,
+      workgroupCountZ: 1,
+      indirect: false,
+      indirectBuffer: null,
+      indirectOffset: 0,
+      reuseResult: true,
+    };
+    target._scratchMeshDrawArgs = {
+      pipeline: null,
+      indirect: true,
+      indirectBuffer: null,
+      indirectOffset: 0,
+      reuseResult: true,
+    };
+    target._scratchReuseDrawOpts = { reuseResult: true };
+  }
+
+  function supportsIndirectFirstInstance(exec) {
+    if (exec._indirectFirstInstanceOverride !== null) {
+      return exec._indirectFirstInstanceOverride;
+    }
+    return Boolean(
+      exec._device &&
+        exec._device.features &&
+        typeof exec._device.features.has === 'function' &&
+        exec._device.features.has('indirect-first-instance')
+    );
+  }
+
+  function getIndirectClampExecutor(exec) {
+    if (exec._indirectClampExecutor && exec._indirectClampExecutor.destroyed !== true) {
+      return exec._indirectClampExecutor;
+    }
+    if (
+      !exec._device ||
+      typeof exec._device.createShaderModule !== 'function' ||
+      typeof exec._device.createComputePipeline !== 'function'
+    ) {
+      return null;
+    }
+    const mod = resolveIndirectDrawModule();
+    if (!mod || typeof mod.GpuIndirectClampPass !== 'function') {
+      return null;
+    }
+    exec._indirectClampExecutor = new mod.GpuIndirectClampPass({
+      device: exec._device,
+      indirectFirstInstance: supportsIndirectFirstInstance(exec),
+      maxComputeWorkgroupsPerDimension:
+        exec._maxComputeWorkgroupsOverride !== null
+          ? exec._maxComputeWorkgroupsOverride
+          : undefined,
+    });
+    exec._ownsIndirectClampExecutor = true;
+    return exec._indirectClampExecutor;
+  }
+
+  function executeCompute(exec, pass, computeArgs = {}) {
+    const args = computeArgs && typeof computeArgs === 'object' ? computeArgs : null;
+    const indirect = Boolean(args && (args.indirect === true || args.indirectBuffer));
+    if (
+      indirect &&
+      args &&
+      args.clamp === true &&
+      (args.commandEncoder || args.clampComputePass)
+    ) {
+      return executeClampedDispatchIndirect(
+        exec,
+        args.commandEncoder || null,
+        pass,
+        args
+      );
+    }
+    const x = args
+      ? toNonNegativeInt(args.workgroupCountX !== undefined ? args.workgroupCountX : args.x, 0)
+      : 0;
+    const y = args
+      ? toNonNegativeInt(
+          args.workgroupCountY !== undefined
+            ? args.workgroupCountY
+            : args.y !== undefined
+              ? args.y
+              : 1,
+          0
+        )
+      : 1;
+    const z = args
+      ? toNonNegativeInt(
+          args.workgroupCountZ !== undefined
+            ? args.workgroupCountZ
+            : args.z !== undefined
+              ? args.z
+              : 1,
+          0
+        )
+      : 1;
+    const indirectBuffer = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
+    const indirectOffset = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
+    const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
+    const result = reuse
+      ? exec._reusableComputeResult
+      : {
+          executed: false,
+          skipped: false,
+          reason: null,
+          indirect: false,
+          indirectOffset: 0,
+          workgroupCountX: 0,
+          workgroupCountY: 0,
+          workgroupCountZ: 0,
+          pipelineElided: false,
+          bindGroupsElided: 0,
+          bindGroupCacheHits: 0,
+          bindGroupCacheMisses: 0,
+        };
+
+    result.executed = false;
+    result.skipped = false;
+    result.reason = null;
+    result.indirect = indirect;
+    result.indirectOffset =
+      indirect && Number.isInteger(indirectOffset) && indirectOffset >= 0 ? indirectOffset : 0;
+    result.workgroupCountX = indirect ? 0 : x;
+    result.workgroupCountY = indirect ? 0 : y;
+    result.workgroupCountZ = indirect ? 0 : z;
+    result.pipelineElided = false;
+    result.bindGroupsElided = 0;
+    result.bindGroupCacheHits = 0;
+    result.bindGroupCacheMisses = 0;
+
+    if (exec._destroyed) {
+      exec._stats.skippedComputeDispatches += 1;
+      result.skipped = true;
+      result.reason = 'executor-destroyed';
+      return result;
+    }
+
+    const dispatchMethod = indirect ? 'dispatchWorkgroupsIndirect' : 'dispatchWorkgroups';
+    if (
+      !pass ||
+      typeof pass !== 'object' ||
+      typeof pass.setPipeline !== 'function' ||
+      typeof pass[dispatchMethod] !== 'function'
+    ) {
+      exec._stats.skippedComputeDispatches += 1;
+      result.skipped = true;
+      result.reason = 'invalid-compute-pass';
+      return result;
+    }
+
+    if (indirect) {
+      if (validateComputeIndirectBufferStatus(indirectBuffer, indirectOffset) !== INDIRECT_STATUS_OK) {
+        exec._stats.skippedComputeDispatches += 1;
+        result.skipped = true;
+        result.reason = 'invalid-indirect-buffer';
+        return result;
+      }
+    } else if (x <= 0 || y <= 0 || z <= 0) {
+      exec._stats.skippedComputeDispatches += 1;
+      result.skipped = true;
+      result.reason = 'zero-workgroup-count';
+      return result;
+    }
+
+    const rawPipeline =
+      args !== null && args.pipeline !== undefined ? args.pipeline : exec._activeComputePipeline;
+    const computePipeline =
+      rawPipeline && typeof rawPipeline === 'object' && rawPipeline.pipeline
+        ? rawPipeline.pipeline
+        : rawPipeline;
+    if (!computePipeline || typeof computePipeline !== 'object' || computePipeline.destroyed === true) {
+      exec._stats.skippedComputeDispatches += 1;
+      result.skipped = true;
+      result.reason = 'no-compute-pipeline';
+      return result;
+    }
+
+    try {
+      const pipeBound = exec._bindPipelineOnPass(pass, computePipeline);
+      result.pipelineElided = !pipeBound;
+
+      let bindGroupsElided = 0;
+      const explicitBindGroups = args !== null && Array.isArray(args.bindGroups) ? args.bindGroups : null;
+
+      if (explicitBindGroups !== null) {
+        for (let i = 0; i < explicitBindGroups.length; i += 1) {
+          const spec = explicitBindGroups[i];
+          if (!spec || typeof spec !== 'object') {
+            continue;
+          }
+          const groupIndex = Number.isInteger(spec.groupIndex) ? spec.groupIndex : i;
+          let bg = null;
+          if (Array.isArray(spec.entries) && !spec.bindGroup && spec.kind !== 'GPUBindGroup') {
+            const hitsBefore = exec._stats.bindGroupCacheHits;
+            const missesBefore = exec._stats.bindGroupCacheMisses;
+            const specLabel = typeof spec.label === 'string' ? spec.label : null;
+            if (spec.layout) {
+              bg =
+                exec._device && typeof exec._device.createBindGroup === 'function'
+                  ? exec._getOrCreateBindGroupStructured(
+                      BG_OWNER_LAYOUT,
+                      spec.layout,
+                      groupIndex >= 0 ? groupIndex : -1,
+                      spec.entries,
+                      specLabel
+                    )
+                  : ((exec._stats.bindGroupErrors += 1), null);
+            } else {
+              bg =
+                exec._device &&
+                typeof exec._device.createBindGroup === 'function' &&
+                typeof computePipeline.getBindGroupLayout === 'function' &&
+                groupIndex >= 0
+                  ? exec._getOrCreateBindGroupStructured(
+                      BG_OWNER_PIPELINE,
+                      computePipeline,
+                      groupIndex,
+                      spec.entries,
+                      specLabel
+                    )
+                  : ((exec._stats.bindGroupErrors += 1), null);
+            }
+            result.bindGroupCacheHits += exec._stats.bindGroupCacheHits - hitsBefore;
+            result.bindGroupCacheMisses += exec._stats.bindGroupCacheMisses - missesBefore;
+            if (!bg) {
+              exec._stats.skippedComputeDispatches += 1;
+              result.skipped = true;
+              result.reason = 'compute-bindgroup-failed';
+              return result;
+            }
+          } else {
+            bg = spec.bindGroup !== undefined ? spec.bindGroup : spec;
+          }
+          if (!exec._isBindGroupLive(bg)) {
+            exec._stats.bindGroupGuards += 1;
+            exec._stats.skippedBindGroupBindings += 1;
+            continue;
+          }
+          const dynOffsets = spec.dynamicOffsets !== undefined ? spec.dynamicOffsets : null;
+          const bound = exec._bindBindGroupOnPass(pass, groupIndex, bg, dynOffsets);
+          if (!bound) {
+            bindGroupsElided += 1;
+          }
+        }
+      } else {
+        // Bind any staged bind groups (fast bitmask slots 0..7 + overflow).
+        let bgMask = exec._stagedBgMask;
+        while (bgMask !== 0) {
+          const bit = bgMask & -bgMask;
+          const slot = 31 - Math.clz32(bit);
+          bgMask ^= bit;
+          const bg = exec._stagedBgGroups[slot];
+          if (!exec._isBindGroupLive(bg)) {
+            exec._boundBgMask &= ~bit;
+            exec._boundBgGroups[slot] = null;
+            exec._boundBgHasDyn[slot] = 0;
+            exec._boundBgDynLen[slot] = 0;
+            exec._dirtyBgMask |= bit;
+            exec._stats.bindGroupGuards += 1;
+            exec._stats.skippedBindGroupBindings += 1;
+            continue;
+          }
+          const bound = exec._bindFastBindGroupOnPassSynced(
+            pass,
+            slot,
+            bit,
+            bg,
+            exec._stagedBgHasDyn[slot],
+            exec._stagedBgDynSource[slot],
+            exec._stagedBgDynStart[slot],
+            exec._stagedBgDynLength[slot]
+          );
+          if (!bound) {
+            bindGroupsElided += 1;
+            exec._stats.redundantBindGroupSkips += 1;
+            exec._stats.elidedBindGroupSets += 1;
+            exec._stats.totalElidedStateCalls += 1;
+            exec._totalStateCalls += 1;
+          }
+        }
+        if (exec._stagedBgOverflow !== null && exec._stagedBgOverflow.size > 0) {
+          for (const [groupIndex, entry] of exec._stagedBgOverflow.entries()) {
+            if (!entry || !exec._isBindGroupLive(entry.bindGroup)) {
+              if (exec._boundBgOverflow !== null) {
+                exec._boundBgOverflow.delete(groupIndex);
+              }
+              exec._stats.bindGroupGuards += 1;
+              exec._stats.skippedBindGroupBindings += 1;
+              continue;
+            }
+            const bound = exec._bindBindGroupOnPass(
+              pass,
+              groupIndex,
+              entry.bindGroup,
+              entry.dynamicOffsets || null,
+              entry.dynStart || 0,
+              entry.dynLen !== undefined ? entry.dynLen : -1
+            );
+            if (!bound) {
+              bindGroupsElided += 1;
+            }
+          }
+        }
+      }
+
+      result.bindGroupsElided = bindGroupsElided;
+      if (indirect) {
+        pass.dispatchWorkgroupsIndirect(indirectBuffer, indirectOffset);
+      } else {
+        pass.dispatchWorkgroups(x, y, z);
+      }
+      exec._stats.computeDispatches += 1;
+      result.executed = true;
+      return result;
+    } catch (err) {
+      exec._clearBoundPassState();
+      exec._stats.passErrors += 1;
+      exec._stats.skippedComputeDispatches += 1;
+      exec._warn('Compute dispatch execution failed', {
+        error: String(err && err.message ? err.message : err),
+      });
+      result.skipped = true;
+      result.reason = 'pass-error';
+      return result;
+    }
+  }
+
+  function clampIndirectArgs(exec, passOrEncoder, kind, indirectBuffer, indirectOffset = 0, options, out) {
+    const target =
+      out !== undefined && out !== null && typeof out === 'object'
+        ? out
+        : options && options.reuseResult === true
+          ? exec._scratchClampResult
+          : null;
+    const clampExec =
+      (options && options.clampExecutor) || getIndirectClampExecutor(exec);
+    if (!clampExec) {
+      if (target) {
+        target.ok = false;
+        target.encoded = false;
+        target.kind = kind;
+        target.commandCount = 0;
+        target.workgroupsX = 0;
+        target.dstBuffer = null;
+        target.dstOffset = 0;
+        target.dstByteLength = 0;
+        target.recordBytes = 0;
+        target.stride = 0;
+        target.zeroedFirstInstance = false;
+        target.hasCountBuffer = false;
+        target.cacheHit = false;
+        target.reason = 'clamp-executor-unavailable';
+        return target;
+      }
+      return {
+        ok: false,
+        encoded: false,
+        kind,
+        commandCount: 0,
+        workgroupsX: 0,
+        dstBuffer: null,
+        dstOffset: 0,
+        dstByteLength: 0,
+        recordBytes: 0,
+        stride: 0,
+        zeroedFirstInstance: false,
+        hasCountBuffer: false,
+        cacheHit: false,
+        reason: 'clamp-executor-unavailable',
+      };
+    }
+
+    const opts = exec._scratchClampOptions;
+    opts.srcBuffer = indirectBuffer;
+    opts.srcOffset = indirectOffset;
+    opts.dstBuffer = options && options.dstBuffer !== undefined ? options.dstBuffer : null;
+    opts.dstOffset = options && options.dstOffset !== undefined ? options.dstOffset : 0;
+    opts.countBuffer = options && options.countBuffer !== undefined ? options.countBuffer : null;
+    opts.countOffset = options && options.countOffset !== undefined ? options.countOffset : 0;
+    opts.commandCount =
+      options && options.commandCount !== undefined
+        ? options.commandCount
+        : options && options.count !== undefined
+          ? options.count
+          : 1;
+    opts.stride = options && options.stride !== undefined ? options.stride : undefined;
+    opts.maxVertexCount =
+      options && options.maxVertexCount !== undefined ? options.maxVertexCount : undefined;
+    opts.maxIndexCount =
+      options && options.maxIndexCount !== undefined ? options.maxIndexCount : undefined;
+    opts.maxInstanceCount =
+      options && options.maxInstanceCount !== undefined ? options.maxInstanceCount : undefined;
+    opts.maxWorkgroupsX =
+      options && options.maxWorkgroupsX !== undefined ? options.maxWorkgroupsX : undefined;
+    opts.maxWorkgroupsY =
+      options && options.maxWorkgroupsY !== undefined ? options.maxWorkgroupsY : undefined;
+    opts.maxWorkgroupsZ =
+      options && options.maxWorkgroupsZ !== undefined ? options.maxWorkgroupsZ : undefined;
+    opts.maxMeshVerticesPerGroup =
+      options && options.maxMeshVerticesPerGroup !== undefined
+        ? options.maxMeshVerticesPerGroup
+        : undefined;
+    opts.maxMeshTotalVertices =
+      options && options.maxMeshTotalVertices !== undefined
+        ? options.maxMeshTotalVertices
+        : undefined;
+    opts.indirectFirstInstance =
+      options && options.indirectFirstInstance !== undefined
+        ? options.indirectFirstInstance
+        : supportsIndirectFirstInstance(exec);
+    opts.maxIndirectBatchCount =
+      options && options.maxIndirectBatchCount !== undefined
+        ? options.maxIndirectBatchCount
+        : undefined;
+    opts.clampBatch = !options || options.clampBatch !== false;
+
+    const res = clampExec.encodeClamp(passOrEncoder, kind, opts, target);
+    if (res.ok && res.encoded) {
+      exec._stats.indirectClampPasses += 1;
+      if (res.zeroedFirstInstance) {
+        exec._stats.indirectFirstInstanceClamped += res.commandCount;
+      }
+    }
+    return res;
+  }
+
+  function executeClampedDrawIndirect(exec, encoder, renderPass, drawArgs = {}) {
+    const args = drawArgs && typeof drawArgs === 'object' ? drawArgs : null;
+    const indexed = Boolean(args && args.indexed);
+    const srcBuf = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
+    const srcOff = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
+    const clampTarget = args && args.clampComputePass ? args.clampComputePass : encoder;
+
+    const clampRes = clampIndirectArgs(
+      exec,
+      clampTarget,
+      indexed ? 'drawIndexed' : 'draw',
+      srcBuf,
+      srcOff,
+      args,
+      exec._scratchClampResult
+    );
+    if (!clampRes.ok) {
+      const result = exec._acquireDrawResult(
+        indexed,
+        true,
+        0,
+        0,
+        Number.isInteger(srcOff) && srcOff >= 0 ? srcOff : 0,
+        args !== null ? args.reuseResult : false
+      );
+      exec._recordSkip('invalid-indirect-buffer', true);
+      result.skipped = true;
+      result.reason = clampRes.reason || 'indirect-clamp-failed';
+      return result;
+    }
+    if (!clampRes.encoded) {
+      const result = exec._acquireDrawResult(
+        indexed,
+        true,
+        0,
+        0,
+        clampRes.dstOffset,
+        args !== null ? args.reuseResult : false
+      );
+      exec._recordSkip('zero-draw-count', false);
+      result.skipped = true;
+      result.reason = 'zero-draw-count';
+      return result;
+    }
+
+    const drawRes = executeDrawIndirectCore(
+      exec,
+      renderPass,
+      args,
+      indexed,
+      clampRes.dstBuffer,
+      clampRes.dstOffset
+    );
+    if (drawRes.executed) {
+      exec._stats.clampedIndirectDraws += 1;
+    }
+    drawRes.clamped = true;
+    drawRes.clampedBuffer = clampRes.dstBuffer;
+    drawRes.clampedOffset = clampRes.dstOffset;
+    drawRes.zeroedFirstInstance = clampRes.zeroedFirstInstance;
+    return drawRes;
+  }
+
+  function executeClampedDrawIndexedIndirect(exec, encoder, renderPass, drawArgs = {}) {
+    const args = drawArgs && typeof drawArgs === 'object' ? drawArgs : null;
+    const srcBuf = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
+    const srcOff = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
+    const clampTarget = args && args.clampComputePass ? args.clampComputePass : encoder;
+
+    const clampRes = clampIndirectArgs(
+      exec,
+      clampTarget,
+      'drawIndexed',
+      srcBuf,
+      srcOff,
+      args,
+      exec._scratchClampResult
+    );
+    if (!clampRes.ok) {
+      const result = exec._acquireDrawResult(
+        true,
+        true,
+        0,
+        0,
+        Number.isInteger(srcOff) && srcOff >= 0 ? srcOff : 0,
+        args !== null ? args.reuseResult : false
+      );
+      exec._recordSkip('invalid-indirect-buffer', true);
+      result.skipped = true;
+      result.reason = clampRes.reason || 'indirect-clamp-failed';
+      return result;
+    }
+    if (!clampRes.encoded) {
+      const result = exec._acquireDrawResult(
+        true,
+        true,
+        0,
+        0,
+        clampRes.dstOffset,
+        args !== null ? args.reuseResult : false
+      );
+      exec._recordSkip('zero-draw-count', false);
+      result.skipped = true;
+      result.reason = 'zero-draw-count';
+      return result;
+    }
+
+    const drawRes = executeDrawIndirectCore(
+      exec,
+      renderPass,
+      args,
+      true,
+      clampRes.dstBuffer,
+      clampRes.dstOffset
+    );
+    if (drawRes.executed) {
+      exec._stats.clampedIndirectDraws += 1;
+    }
+    drawRes.clamped = true;
+    drawRes.clampedBuffer = clampRes.dstBuffer;
+    drawRes.clampedOffset = clampRes.dstOffset;
+    drawRes.zeroedFirstInstance = clampRes.zeroedFirstInstance;
+    return drawRes;
+  }
+
+  function executeClampedDispatchIndirect(exec, encoder, computePass, computeArgs = {}) {
+    const args = computeArgs && typeof computeArgs === 'object' ? computeArgs : null;
+    const srcBuf = args && args.indirectBuffer !== undefined ? args.indirectBuffer : null;
+    const srcOff = args && args.indirectOffset !== undefined ? args.indirectOffset : 0;
+    const clampTarget = args && args.clampComputePass ? args.clampComputePass : encoder;
+
+    const clampRes = clampIndirectArgs(
+      exec,
+      clampTarget,
+      'dispatch',
+      srcBuf,
+      srcOff,
+      args,
+      exec._scratchClampResult
+    );
+    if (!clampRes.ok) {
+      exec._stats.skippedComputeDispatches += 1;
+      const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
+      const r = reuse
+        ? exec._reusableComputeResult
+        : {
+            executed: false,
+            skipped: true,
+            reason: null,
+            indirect: true,
+            indirectOffset: 0,
+            workgroupCountX: 0,
+            workgroupCountY: 0,
+            workgroupCountZ: 0,
+            pipelineElided: false,
+            bindGroupsElided: 0,
+            bindGroupCacheHits: 0,
+            bindGroupCacheMisses: 0,
+          };
+      r.executed = false;
+      r.skipped = true;
+      r.reason = clampRes.reason || 'indirect-clamp-failed';
+      r.indirect = true;
+      r.indirectOffset = 0;
+      r.clamped = false;
+      return r;
+    }
+    if (!clampRes.encoded) {
+      exec._stats.skippedComputeDispatches += 1;
+      const reuse = exec._reuseDrawResult || (args !== null && args.reuseResult === true);
+      const r = reuse
+        ? exec._reusableComputeResult
+        : {
+            executed: false,
+            skipped: true,
+            reason: null,
+            indirect: true,
+            indirectOffset: 0,
+            workgroupCountX: 0,
+            workgroupCountY: 0,
+            workgroupCountZ: 0,
+            pipelineElided: false,
+            bindGroupsElided: 0,
+            bindGroupCacheHits: 0,
+            bindGroupCacheMisses: 0,
+          };
+      r.executed = false;
+      r.skipped = true;
+      r.reason = 'zero-workgroup-count';
+      r.indirect = true;
+      r.indirectOffset = clampRes.dstOffset;
+      r.clamped = false;
+      return r;
+    }
+
+    const ownedPass = !computePass;
+    const targetPass =
+      computePass ||
+      (encoder && typeof encoder.beginComputePass === 'function'
+        ? encoder.beginComputePass(args && args.computePassDescriptor)
+        : null);
+
+    const cArgs = exec._scratchMeshComputeArgs;
+    cArgs.pipeline = args && args.pipeline !== undefined ? args.pipeline : exec._activeComputePipeline;
+    cArgs.bindGroups = args && args.bindGroups !== undefined ? args.bindGroups : null;
+    cArgs.workgroupCountX = 0;
+    cArgs.workgroupCountY = 0;
+    cArgs.workgroupCountZ = 0;
+    cArgs.indirect = true;
+    cArgs.indirectBuffer = clampRes.dstBuffer;
+    cArgs.indirectOffset = clampRes.dstOffset;
+    cArgs.reuseResult = Boolean(exec._reuseDrawResult || (args !== null && args.reuseResult === true));
+
+    const execRes = executeCompute(exec, targetPass, cArgs);
+    if (ownedPass && targetPass && typeof targetPass.end === 'function') {
+      targetPass.end();
+    }
+    if (execRes.executed) {
+      exec._stats.clampedIndirectDispatches += 1;
+    }
+    execRes.clamped = true;
+    execRes.clampedBuffer = clampRes.dstBuffer;
+    execRes.clampedOffset = clampRes.dstOffset;
+    return execRes;
+  }
+
+  function executeMeshComputeDraw(exec, commandEncoder, meshSpec, out) {
+    const spec = meshSpec && typeof meshSpec === 'object' ? meshSpec : null;
+    const reuse =
+      exec._reuseDrawResult || (spec !== null && spec.reuseResult === true);
+    const result =
+      out !== undefined && out !== null && typeof out === 'object'
+        ? out
+        : spec && spec.out && typeof spec.out === 'object'
+          ? spec.out
+          : reuse
+            ? exec._reusableMeshResult
+            : {
+                ok: false,
+                executed: false,
+                skipped: false,
+                elided: false,
+                reason: null,
+                indirectDispatch: false,
+                dispatchClamped: false,
+                drawClamped: false,
+                indexed: false,
+                drawsIssued: 0,
+                drawIndirectBuffer: null,
+                drawIndirectOffset: 0,
+                zeroedFirstInstance: false,
+              };
+
+    result.ok = false;
+    result.executed = false;
+    result.skipped = false;
+    result.elided = false;
+    result.reason = null;
+    result.indirectDispatch = false;
+    result.dispatchClamped = false;
+    result.drawClamped = false;
+    result.indexed = false;
+    result.drawsIssued = 0;
+    result.drawIndirectBuffer = null;
+    result.drawIndirectOffset = 0;
+    result.zeroedFirstInstance = false;
+
+    if (exec._destroyed) {
+      exec._recordSkip('executor-destroyed', false);
+      result.skipped = true;
+      result.reason = 'executor-destroyed';
+      return result;
+    }
+    if (!spec) {
+      exec._recordSkip('invalid-mesh-spec', false);
+      result.skipped = true;
+      result.reason = 'invalid-mesh-spec';
+      return result;
+    }
+
+    const indexed = Boolean(spec.indexed);
+    const indirectDispatch = Boolean(
+      spec.indirectDispatch === true || spec.dispatchIndirectBuffer
+    );
+    result.indexed = indexed;
+    result.indirectDispatch = indirectDispatch;
+
+    const drawCount =
+      spec.drawCount !== undefined ? toNonNegativeInt(spec.drawCount, -1) : 1;
+    if (drawCount < 0) {
+      exec._recordSkip('invalid-draw-count', true);
+      result.skipped = true;
+      result.reason = 'invalid-draw-count';
+      return result;
+    }
+    if (drawCount === 0) {
+      exec._stats.meshZeroCountElided += 1;
+      result.ok = true;
+      result.elided = true;
+      result.skipped = true;
+      result.reason = 'zero-draw-count';
+      return result;
+    }
+
+    let gx = 0;
+    let gy = 1;
+    let gz = 1;
+    if (!indirectDispatch) {
+      gx = toNonNegativeInt(
+        spec.workgroupCountX !== undefined
+          ? spec.workgroupCountX
+          : spec.meshGroupsX !== undefined
+            ? spec.meshGroupsX
+            : spec.x,
+        0
+      );
+      gy = toNonNegativeInt(
+        spec.workgroupCountY !== undefined
+          ? spec.workgroupCountY
+          : spec.meshGroupsY !== undefined
+            ? spec.meshGroupsY
+            : spec.y !== undefined
+              ? spec.y
+              : 1,
+        0
+      );
+      gz = toNonNegativeInt(
+        spec.workgroupCountZ !== undefined
+          ? spec.workgroupCountZ
+          : spec.meshGroupsZ !== undefined
+            ? spec.meshGroupsZ
+            : spec.z !== undefined
+              ? spec.z
+              : 1,
+        0
+      );
+      if (gx <= 0 || gy <= 0 || gz <= 0) {
+        exec._stats.meshZeroCountElided += 1;
+        result.ok = true;
+        result.elided = true;
+        result.skipped = true;
+        result.reason = 'zero-workgroup-count';
+        return result;
+      }
+      const maxWg =
+        exec._maxComputeWorkgroupsOverride !== null
+          ? exec._maxComputeWorkgroupsOverride
+          : exec._device &&
+              exec._device.limits &&
+              typeof exec._device.limits.maxComputeWorkgroupsPerDimension === 'number' &&
+              exec._device.limits.maxComputeWorkgroupsPerDimension >= 1
+            ? Math.floor(exec._device.limits.maxComputeWorkgroupsPerDimension)
+            : DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
+      if (gx > maxWg) gx = maxWg;
+      if (gy > maxWg) gy = maxWg;
+      if (gz > maxWg) gz = maxWg;
+    }
+
+    const meshPipeline =
+      spec.meshPipeline !== undefined ? spec.meshPipeline : exec._activeComputePipeline;
+    if (!meshPipeline || typeof meshPipeline !== 'object' || meshPipeline.destroyed === true) {
+      exec._stats.skippedComputeDispatches += 1;
+      exec._recordSkip('no-mesh-pipeline', false);
+      result.skipped = true;
+      result.reason = 'no-mesh-pipeline';
+      return result;
+    }
+
+    const renderPipeline =
+      spec.renderPipeline !== undefined ? spec.renderPipeline : exec._activePipeline;
+
+    // Stage 1: Optional GPU clamp of indirect mesh dispatch buffer.
+    let dispatchBuf = spec.dispatchIndirectBuffer || null;
+    let dispatchOff = spec.dispatchIndirectOffset || 0;
+    const canClamp = Boolean(spec.clampExecutor || getIndirectClampExecutor(exec));
+
+    if (indirectDispatch && spec.clampDispatch !== false && canClamp) {
+      const clampTarget = spec.clampComputePass || commandEncoder;
+      if (
+        clampTarget &&
+        (typeof clampTarget.beginComputePass === 'function' ||
+          typeof clampTarget.dispatchWorkgroups === 'function')
+      ) {
+        const clampOpts = exec._scratchClampOptions;
+        clampOpts.srcBuffer = dispatchBuf;
+        clampOpts.srcOffset = dispatchOff;
+        clampOpts.dstBuffer = spec.clampedDispatchBuffer || null;
+        clampOpts.dstOffset = spec.clampedDispatchOffset || 0;
+        clampOpts.countBuffer = spec.dispatchCountBuffer || null;
+        clampOpts.countOffset = spec.dispatchCountOffset || 0;
+        clampOpts.commandCount = 1;
+        clampOpts.stride = 12;
+        clampOpts.maxVertexCount = undefined;
+        clampOpts.maxIndexCount = undefined;
+        clampOpts.maxInstanceCount = undefined;
+        clampOpts.maxWorkgroupsX = spec.maxWorkgroupsX;
+        clampOpts.maxWorkgroupsY = spec.maxWorkgroupsY;
+        clampOpts.maxWorkgroupsZ = spec.maxWorkgroupsZ;
+        clampOpts.maxMeshVerticesPerGroup = undefined;
+        clampOpts.maxMeshTotalVertices = undefined;
+        clampOpts.indirectFirstInstance = undefined;
+        clampOpts.maxIndirectBatchCount = undefined;
+        clampOpts.clampBatch = true;
+
+        const clampExec = spec.clampExecutor || getIndirectClampExecutor(exec);
+        const cRes = clampExec.encodeClamp(
+          clampTarget,
+          'dispatch',
+          clampOpts,
+          exec._scratchClampResult
+        );
+        if (!cRes.ok) {
+          exec._stats.skippedComputeDispatches += 1;
+          exec._recordSkip('invalid-indirect-buffer', true);
+          result.skipped = true;
+          result.reason = cRes.reason || 'dispatch-clamp-failed';
+          return result;
+        }
+        if (cRes.encoded) {
+          exec._stats.indirectClampPasses += 1;
+          exec._stats.clampedIndirectDispatches += 1;
+          dispatchBuf = cRes.dstBuffer;
+          dispatchOff = cRes.dstOffset;
+          result.dispatchClamped = true;
+        }
+      }
+    }
+
+    // Stage 2: Mesh compute pass (writes generated geometry + draw-indirect args).
+    const ownedComputePass = !spec.computePass;
+    const computePass =
+      spec.computePass ||
+      (commandEncoder && typeof commandEncoder.beginComputePass === 'function'
+        ? commandEncoder.beginComputePass(spec.computePassDescriptor)
+        : null);
+    if (!computePass || typeof computePass.setPipeline !== 'function') {
+      exec._stats.skippedComputeDispatches += 1;
+      exec._recordSkip('invalid-compute-pass', false);
+      result.skipped = true;
+      result.reason = 'invalid-compute-pass';
+      return result;
+    }
+
+    const cArgs = exec._scratchMeshComputeArgs;
+    cArgs.pipeline = meshPipeline;
+    cArgs.bindGroups = Array.isArray(spec.meshBindGroups) ? spec.meshBindGroups : null;
+    cArgs.workgroupCountX = indirectDispatch ? 0 : gx;
+    cArgs.workgroupCountY = indirectDispatch ? 0 : gy;
+    cArgs.workgroupCountZ = indirectDispatch ? 0 : gz;
+    cArgs.indirect = indirectDispatch;
+    cArgs.indirectBuffer = indirectDispatch ? dispatchBuf : null;
+    cArgs.indirectOffset = indirectDispatch ? dispatchOff : 0;
+    cArgs.reuseResult = true;
+
+    const compRes = executeCompute(exec, computePass, cArgs);
+    if (ownedComputePass && typeof computePass.end === 'function') {
+      computePass.end();
+      exec._clearBoundPassState();
+    }
+    if (!compRes.executed) {
+      exec._recordSkip(compRes.reason || 'mesh-compute-failed', false);
+      result.skipped = true;
+      result.reason = compRes.reason || 'mesh-compute-failed';
+      return result;
+    }
+
+    // Stage 3: Optional GPU clamp of generated draw-indirect arguments.
+    const recordBytes = indexed ? 20 : 16;
+    let drawBuf = spec.drawIndirectBuffer || null;
+    let drawOff = spec.drawIndirectOffset || 0;
+    let drawStride = spec.drawStride !== undefined ? spec.drawStride : recordBytes;
+
+    if (spec.clampDrawIndirect !== false && canClamp) {
+      const clampTarget = spec.drawClampComputePass || commandEncoder;
+      if (
+        clampTarget &&
+        (typeof clampTarget.beginComputePass === 'function' ||
+          typeof clampTarget.dispatchWorkgroups === 'function')
+      ) {
+        const clampOpts = exec._scratchClampOptions;
+        clampOpts.srcBuffer = drawBuf;
+        clampOpts.srcOffset = drawOff;
+        clampOpts.dstBuffer = spec.clampedDrawBuffer || null;
+        clampOpts.dstOffset = spec.clampedDrawOffset || 0;
+        clampOpts.countBuffer = spec.drawCountBuffer || null;
+        clampOpts.countOffset = spec.drawCountOffset || 0;
+        clampOpts.commandCount = drawCount;
+        clampOpts.stride = drawStride;
+        clampOpts.maxVertexCount = spec.maxVertexCount;
+        clampOpts.maxIndexCount = spec.maxIndexCount;
+        clampOpts.maxInstanceCount = spec.maxInstanceCount;
+        clampOpts.maxWorkgroupsX = undefined;
+        clampOpts.maxWorkgroupsY = undefined;
+        clampOpts.maxWorkgroupsZ = undefined;
+        clampOpts.maxMeshVerticesPerGroup = undefined;
+        clampOpts.maxMeshTotalVertices = undefined;
+        clampOpts.indirectFirstInstance =
+          spec.indirectFirstInstance !== undefined
+            ? spec.indirectFirstInstance
+            : supportsIndirectFirstInstance(exec);
+        clampOpts.maxIndirectBatchCount = spec.maxIndirectBatchCount;
+        clampOpts.clampBatch = spec.clampBatch !== false;
+
+        const clampExec = spec.clampExecutor || getIndirectClampExecutor(exec);
+        const dClamp = clampExec.encodeClamp(
+          clampTarget,
+          indexed ? 'drawIndexed' : 'draw',
+          clampOpts,
+          exec._scratchClampResult
+        );
+        if (!dClamp.ok) {
+          exec._recordSkip('invalid-indirect-buffer', true);
+          result.skipped = true;
+          result.reason = dClamp.reason || 'draw-clamp-failed';
+          return result;
+        }
+        if (dClamp.encoded) {
+          exec._stats.indirectClampPasses += 1;
+          if (dClamp.zeroedFirstInstance) {
+            exec._stats.indirectFirstInstanceClamped += dClamp.commandCount;
+          }
+          drawBuf = dClamp.dstBuffer;
+          drawOff = dClamp.dstOffset;
+          drawStride = dClamp.stride;
+          result.drawClamped = true;
+          result.zeroedFirstInstance = dClamp.zeroedFirstInstance;
+        }
+      }
+    }
+
+    // Stage 4: Render pass over generated mesh vertex/index buffers + indirect draw args.
+    const ownedRenderPass = !spec.renderPass;
+    const renderPass =
+      spec.renderPass ||
+      (commandEncoder && typeof commandEncoder.beginRenderPass === 'function'
+        ? commandEncoder.beginRenderPass(spec.renderPassDescriptor)
+        : null);
+    if (!renderPass || typeof renderPass.setPipeline !== 'function') {
+      exec._recordSkip('invalid-render-pass', false);
+      result.skipped = true;
+      result.reason = 'invalid-render-pass';
+      return result;
+    }
+
+    if (renderPipeline !== undefined && renderPipeline !== null) {
+      exec.setPipeline(renderPipeline);
+    }
+    if (Array.isArray(spec.renderBindGroups)) {
+      for (let i = 0; i < spec.renderBindGroups.length; i += 1) {
+        const bg = spec.renderBindGroups[i];
+        if (!bg) continue;
+        const groupIndex = Number.isInteger(bg.groupIndex) ? bg.groupIndex : i;
+        const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+        exec.setBindGroup(groupIndex, handle, bg.dynamicOffsets || null);
+      }
+    }
+    if (Array.isArray(spec.vertexBuffers)) {
+      for (let i = 0; i < spec.vertexBuffers.length; i += 1) {
+        const vb = spec.vertexBuffers[i];
+        if (!vb) continue;
+        const slot = Number.isInteger(vb.slot) ? vb.slot : i;
+        const buf = vb.buffer !== undefined ? vb.buffer : vb;
+        exec.setVertexBuffer(slot, buf, vb.offset || 0, vb.size !== undefined ? vb.size : null);
+      }
+    }
+    if (indexed && spec.indexBuffer) {
+      const ib = spec.indexBuffer;
+      const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
+      const ibFmt = ib.format || ib.indexFormat || 'uint32';
+      exec.setIndexBuffer(ibBuf, ibFmt, ib.offset || 0, ib.size !== undefined ? ib.size : null);
+    }
+
+    const dArgs = exec._scratchMeshDrawArgs;
+    dArgs.pipeline = renderPipeline;
+    dArgs.indirect = true;
+    dArgs.reuseResult = true;
+
+    let drawsIssued = 0;
+    let lastFailReason = null;
+    for (let i = 0, off = drawOff; i < drawCount; i += 1, off += drawStride) {
+      dArgs.indirectBuffer = drawBuf;
+      dArgs.indirectOffset = off;
+      const dr = executeDrawIndirectCore(exec, renderPass, dArgs, indexed, drawBuf, off);
+      if (dr.executed) {
+        drawsIssued += 1;
+      } else if (lastFailReason === null) {
+        lastFailReason = dr.reason;
+      }
+    }
+
+    if (ownedRenderPass && typeof renderPass.end === 'function') {
+      renderPass.end();
+      exec._clearBoundPassState();
+    }
+
+    if (drawsIssued > 0) {
+      exec._stats.meshComputeDraws += 1;
+      if (indirectDispatch) {
+        exec._stats.meshIndirectComputeDraws += 1;
+      }
+      if (result.drawClamped) {
+        exec._stats.clampedIndirectDraws += drawsIssued;
+      }
+    }
+
+    result.ok = drawsIssued > 0;
+    result.executed = drawsIssued > 0;
+    result.skipped = drawsIssued === 0;
+    result.drawsIssued = drawsIssued;
+    result.drawIndirectBuffer = drawBuf;
+    result.drawIndirectOffset = drawOff;
+    result.reason = drawsIssued > 0 ? null : lastFailReason || 'mesh-draw-failed';
+    return result;
+  }
+
+  function executeMultiPassInstancedDraw(exec, pass, spec, out) {
+    const hasSpec = spec && typeof spec === 'object';
+    const reuse =
+      exec._reuseDrawResult || (hasSpec && spec.reuseResult === true);
+    const result =
+      out !== undefined && out !== null && typeof out === 'object'
+        ? out
+        : hasSpec && spec.out && typeof spec.out === 'object'
+          ? spec.out
+          : reuse
+            ? exec._reusableMultiPassResult
+            : {
+                ok: false,
+                executed: 0,
+                skipped: 0,
+                elided: 0,
+                clamped: 0,
+                fallbackDirect: 0,
+                firstInstanceClamped: 0,
+                reason: null,
+              };
+
+    result.ok = false;
+    result.executed = 0;
+    result.skipped = 0;
+    result.elided = 0;
+    result.clamped = 0;
+    result.fallbackDirect = 0;
+    result.firstInstanceClamped = 0;
+    result.reason = null;
+
+    if (exec._destroyed) {
+      exec._recordSkip('executor-destroyed', false);
+      result.reason = 'executor-destroyed';
+      return result;
+    }
+
+    const draws = hasSpec
+      ? Array.isArray(spec.draws)
+        ? spec.draws
+        : Array.isArray(spec.passes)
+          ? spec.passes
+          : null
+      : null;
+    if (!draws) {
+      result.reason = 'invalid-draws-list';
+      return result;
+    }
+    if (draws.length === 0) {
+      result.ok = true;
+      return result;
+    }
+
+    const policy =
+      hasSpec && typeof spec.firstInstancePolicy === 'string'
+        ? spec.firstInstancePolicy
+        : 'clamp';
+    const hasFirstInstanceFeature = supportsIndirectFirstInstance(exec);
+    const clampEncoder =
+      hasSpec && (spec.clampComputePass || spec.commandEncoder)
+        ? spec.clampComputePass || spec.commandEncoder
+        : null;
+
+    for (let i = 0; i < draws.length; i += 1) {
+      const entry = draws[i];
+      if (!entry || typeof entry !== 'object') {
+        result.skipped += 1;
+        continue;
+      }
+      const targetPass = entry.pass || pass;
+      if (entry.pipeline !== undefined && entry.pipeline !== null) {
+        exec.setPipeline(entry.pipeline);
+      }
+      if (Array.isArray(entry.bindGroups)) {
+        for (let b = 0; b < entry.bindGroups.length; b += 1) {
+          const bg = entry.bindGroups[b];
+          if (!bg) continue;
+          const groupIdx = Number.isInteger(bg.groupIndex) ? bg.groupIndex : b;
+          const handle = bg.bindGroup !== undefined ? bg.bindGroup : bg;
+          exec.setBindGroup(groupIdx, handle, bg.dynamicOffsets || null);
+        }
+      }
+      if (Array.isArray(entry.vertexBuffers)) {
+        for (let v = 0; v < entry.vertexBuffers.length; v += 1) {
+          const vb = entry.vertexBuffers[v];
+          if (!vb) continue;
+          const slot = Number.isInteger(vb.slot) ? vb.slot : v;
+          const buf = vb.buffer !== undefined ? vb.buffer : vb;
+          exec.setVertexBuffer(slot, buf, vb.offset || 0, vb.size !== undefined ? vb.size : null);
+        }
+      }
+      if (entry.indexBuffer) {
+        const ib = entry.indexBuffer;
+        const ibBuf = ib.buffer !== undefined ? ib.buffer : ib;
+        const ibFmt = ib.format || ib.indexFormat || 'uint32';
+        exec.setIndexBuffer(ibBuf, ibFmt, ib.offset || 0, ib.size !== undefined ? ib.size : null);
+      }
+
+      const indexed = Boolean(entry.indexed);
+      const indirect = Boolean(entry.indirect === true || entry.indirectBuffer);
+      const baseVertex = normalizeSignedBaseVertex(entry.baseVertex);
+      const firstInstance = toNonNegativeInt(entry.firstInstance, 0);
+
+      if (!indirect) {
+        const count = indexed
+          ? toNonNegativeInt(entry.indexCount, 0)
+          : toNonNegativeInt(entry.vertexCount, 0);
+        const instanceCount = toNonNegativeInt(
+          entry.instanceCount !== undefined ? entry.instanceCount : 1,
+          0
+        );
+        if (count <= 0 || instanceCount <= 0) {
+          exec._recordSkip('zero-draw-count', false);
+          result.elided += 1;
+          result.skipped += 1;
+          continue;
+        }
+        const dr = exec._executeDrawCore(
+          targetPass,
+          exec._scratchReuseDrawOpts,
+          indexed,
+          count,
+          instanceCount,
+          toNonNegativeInt(entry.firstVertex, 0),
+          toNonNegativeInt(entry.firstIndex, 0),
+          baseVertex,
+          firstInstance
+        );
+        if (dr.executed) {
+          result.executed += 1;
+        } else {
+          result.skipped += 1;
+          if (result.reason === null) result.reason = dr.reason;
+        }
+        continue;
+      }
+
+      // Indirect draw entry inside multi-pass instanced batch.
+      const needsFirstInstanceGate =
+        !hasFirstInstanceFeature &&
+        (firstInstance > 0 || entry.clamp === true || entry.gpuWritten === true);
+
+      if (needsFirstInstanceGate && policy === 'strict') {
+        exec._recordSkip('indirect-first-instance-unsupported', false);
+        result.skipped += 1;
+        if (result.reason === null) result.reason = 'indirect-first-instance-unsupported';
+        continue;
+      }
+
+      if (
+        needsFirstInstanceGate &&
+        policy === 'fallback-direct' &&
+        (indexed ? entry.indexCount > 0 : entry.vertexCount > 0)
+      ) {
+        const count = indexed
+          ? toNonNegativeInt(entry.indexCount, 0)
+          : toNonNegativeInt(entry.vertexCount, 0);
+        const instanceCount = toNonNegativeInt(
+          entry.instanceCount !== undefined ? entry.instanceCount : 1,
+          0
+        );
+        const dr = exec._executeDrawCore(
+          targetPass,
+          exec._scratchReuseDrawOpts,
+          indexed,
+          count,
+          instanceCount,
+          toNonNegativeInt(entry.firstVertex, 0),
+          toNonNegativeInt(entry.firstIndex, 0),
+          baseVertex,
+          firstInstance
+        );
+        if (dr.executed) {
+          result.executed += 1;
+          result.fallbackDirect += 1;
+        } else {
+          result.skipped += 1;
+          if (result.reason === null) result.reason = dr.reason;
+        }
+        continue;
+      }
+
+      let drawBuf = entry.indirectBuffer || null;
+      let drawOff = entry.indirectOffset || 0;
+      const entryClampTarget =
+        entry.clampComputePass || entry.commandEncoder || clampEncoder;
+
+      if ((entry.clamp === true || needsFirstInstanceGate) && entryClampTarget) {
+        const clampRes = clampIndirectArgs(
+          exec,
+          entryClampTarget,
+          indexed ? 'drawIndexed' : 'draw',
+          drawBuf,
+          drawOff,
+          entry,
+          exec._scratchClampResult
+        );
+        if (!clampRes.ok) {
+          exec._recordSkip('invalid-indirect-buffer', true);
+          result.skipped += 1;
+          if (result.reason === null) result.reason = clampRes.reason || 'indirect-clamp-failed';
+          continue;
+        }
+        if (!clampRes.encoded) {
+          result.elided += 1;
+          result.skipped += 1;
+          continue;
+        }
+        drawBuf = clampRes.dstBuffer;
+        drawOff = clampRes.dstOffset;
+        result.clamped += 1;
+        if (clampRes.zeroedFirstInstance) {
+          result.firstInstanceClamped += 1;
+        }
+      }
+
+      const dArgs = exec._scratchMeshDrawArgs;
+      dArgs.pipeline = entry.pipeline !== undefined ? entry.pipeline : exec._activePipeline;
+      dArgs.indirect = true;
+      dArgs.indirectBuffer = drawBuf;
+      dArgs.indirectOffset = drawOff;
+      dArgs.reuseResult = true;
+      const dr = executeDrawIndirectCore(exec, targetPass, dArgs, indexed, drawBuf, drawOff);
+      if (dr.executed) {
+        result.executed += 1;
+        if (entry.clamp === true || (needsFirstInstanceGate && entryClampTarget)) {
+          exec._stats.clampedIndirectDraws += 1;
+        }
+      } else {
+        result.skipped += 1;
+        if (result.reason === null) result.reason = dr.reason;
+      }
+    }
+
+    if (result.executed > 0) {
+      exec._stats.multiPassInstancedDraws += 1;
+      exec._stats.multiPassInstancedSubDraws += result.executed;
+    }
+    result.ok = result.executed > 0 || (result.skipped === 0 && result.elided > 0);
+    return result;
+  }
+
+  function executeDrawIndirectCore(exec, pass, args, indexed, indirectBuffer, indirectOffset) {
+    const safeOffset =
+      Number.isInteger(indirectOffset) && indirectOffset >= 0 ? indirectOffset : 0;
+    const result = exec._acquireDrawResult(
+      indexed,
+      true,
+      0,
+      0,
+      safeOffset,
+      args !== null ? args.reuseResult : false
+    );
+
+    if (exec._destroyed) {
+      exec._recordSkip('executor-destroyed', false);
+      result.skipped = true;
+      result.reason = 'executor-destroyed';
+      return result;
+    }
+
+    const drawMethod = indexed ? 'drawIndexedIndirect' : 'drawIndirect';
+    if (
+      !pass ||
+      typeof pass !== 'object' ||
+      typeof pass.setPipeline !== 'function' ||
+      typeof pass[drawMethod] !== 'function'
+    ) {
+      exec._recordSkip('invalid-render-pass', false);
+      result.skipped = true;
+      result.reason = 'invalid-render-pass';
+      return result;
+    }
+
+    const indStatus = validateIndirectBufferStatus(indirectBuffer, indirectOffset, indexed);
+    if (indStatus !== INDIRECT_STATUS_OK) {
+      exec._recordSkip('invalid-indirect-buffer', indStatus === INDIRECT_STATUS_INVALID_RANGE);
+      result.skipped = true;
+      result.reason = 'invalid-indirect-buffer';
+      return result;
+    }
+
+    const activePipe =
+      args !== null && args.pipeline !== undefined ? args.pipeline : exec._activePipeline;
+    const isFallback = exec._needsFallbackRoutingFast(args, activePipe);
+    result.isFallback = isFallback;
+
+    if (!isFallback) {
+      const realPipeline =
+        activePipe && activePipe.pipeline ? activePipe.pipeline : activePipe;
+
+      try {
+        const bound = exec._bindPipelineOnPass(pass, realPipeline);
+        result.pipelineElided = !bound;
+        exec._bindPassDynamicState(pass, args, result);
+        exec._bindNormalResources(pass, result);
+        if (indexed) {
+          const ibStatus = exec._validateAndBindIndexBuffer(pass, 1, 0);
+          if (ibStatus === IB_STATUS_INVALID || ibStatus === IB_STATUS_INVALID_RANGE) {
+            exec._recordSkip('invalid-index-buffer', ibStatus === IB_STATUS_INVALID_RANGE);
+            result.skipped = true;
+            result.reason = 'invalid-index-buffer';
+            return result;
+          }
+          result.indexBufferElided = ibStatus === IB_STATUS_ELIDED;
+          pass.drawIndexedIndirect(indirectBuffer, indirectOffset);
+        } else {
+          pass.drawIndirect(indirectBuffer, indirectOffset);
+        }
+        exec._stats.totalDraws += 1;
+        exec._stats.normalDraws += 1;
+        exec._stats.indirectDraws += 1;
+        exec._recordExecutedDrawVisibility(args, activePipe, false);
+        exec._recordExecutedDrawCategory(args, activePipe, 0, null);
+        result.executed = true;
+        return result;
+      } catch (err) {
+        exec._clearBoundPassState();
+        exec._stats.passErrors += 1;
+        exec._recordSkip('pass-error', false);
+        exec._warn('Normal indirect draw execution failed', {
+          error: String(err && err.message ? err.message : err),
+        });
+        result.skipped = true;
+        result.reason = 'pass-error';
+        return result;
+      }
+    }
+
+    if (!exec._enableShaderFallback && !exec._shaderFallbackRouter) {
+      exec._recordSkip('no-pipeline', false);
+      result.skipped = true;
+      result.reason = 'no-pipeline';
+      return result;
+    }
+
+    const drawState = exec._populateScratchDrawState(
+      args,
+      indexed,
+      true,
+      args !== null && args.vertexCount !== undefined ? args.vertexCount : 0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0
+    );
+
+    const resolved = exec._resolveFallbackShadersInto(exec._scratchResolvedFallback, drawState);
+    if (!resolved) {
+      exec._recordSkip('shader-resolve-failed', false);
+      result.skipped = true;
+      result.reason = 'shader-resolve-failed';
+      return result;
+    }
+
+    result.profile = resolved.selectedProfile;
+    result.effectiveProfile = resolved.effectiveProfile;
+
+    const fallbackPipeline = exec._getOrCreateFallbackPipeline(resolved, drawState);
+    if (!fallbackPipeline) {
+      exec._recordSkip('pipeline-creation-failed', false);
+      result.skipped = true;
+      result.reason = 'pipeline-creation-failed';
+      return result;
+    }
+
+    try {
+      const bound = exec._bindPipelineOnPass(pass, fallbackPipeline);
+      result.pipelineElided = !bound;
+    } catch (err) {
+      exec._clearBoundPassState();
+      exec._stats.passErrors += 1;
+      exec._recordSkip('pass-error', false);
+      exec._warn('pass.setPipeline failed on fallback indirect draw', {
+        profile: resolved.effectiveProfile,
+        error: String(err && err.message ? err.message : err),
+      });
+      result.skipped = true;
+      result.reason = 'pass-error';
+      return result;
+    }
+
+    if (resolved.effectiveProfile === FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV) {
+      const bgRes = exec._bindFallbackGroupForCbv(pass, fallbackPipeline, drawState);
+      result.substitutedCbv = bgRes.substitutedCbv;
+      result.bindGroupCacheHit = bgRes.cacheHit;
+      if (bgRes.bindGroupElided) result.bindGroupsElided += 1;
+      if (!bgRes.ok) {
+        exec._recordSkip('fallback-cbv-bind-failed', false);
+        result.skipped = true;
+        result.reason = 'fallback-cbv-bind-failed';
+        return result;
+      }
+    } else if (resolved.effectiveProfile === FALLBACK_PROFILE.TEXTURED_QUAD_24B) {
+      const bgRes = exec._bindFallbackGroupForTexturedQuad(pass, fallbackPipeline, drawState);
+      result.substitutedTexture = bgRes.substitutedTexture;
+      result.substitutedSampler = bgRes.substitutedSampler;
+      result.bindGroupCacheHit = bgRes.cacheHit;
+      if (bgRes.bindGroupElided) result.bindGroupsElided += 1;
+      if (!bgRes.ok) {
+        exec._recordSkip('fallback-texture-bind-failed', false);
+        result.skipped = true;
+        result.reason = 'fallback-texture-bind-failed';
+        return result;
+      }
+
+      const vbRes = exec._bindFallbackVertexBuffer24B(pass, drawState, 1, 0);
+      result.substitutedVertexBuffer = vbRes.substitutedVertexBuffer;
+      if (vbRes.vertexBufferElided) result.vertexBuffersElided += 1;
+      if (!vbRes.ok) {
+        exec._recordSkip('fallback-vb-bind-failed', false);
+        result.skipped = true;
+        result.reason = 'fallback-vb-bind-failed';
+        return result;
+      }
+    } else if (resolved.effectiveProfile === FALLBACK_PROFILE.SPLASH_RECT_24B) {
+      const bgRes = exec._bindFallbackGroupForSplashRect(pass, fallbackPipeline, drawState);
+      result.substitutedCbv = bgRes.substitutedCbv;
+      result.substitutedTexture = bgRes.substitutedTexture;
+      result.substitutedSampler = bgRes.substitutedSampler;
+      result.bindGroupCacheHit = bgRes.cacheHit;
+      if (bgRes.bindGroupElided) result.bindGroupsElided += 1;
+      if (!bgRes.ok) {
+        exec._recordSkip('fallback-splash-bind-failed', false);
+        result.skipped = true;
+        result.reason = 'fallback-splash-bind-failed';
+        return result;
+      }
+
+      const vbRes = exec._bindFallbackVertexBufferSplashRect24B(pass, drawState, 1, 0);
+      result.substitutedVertexBuffer = vbRes.substitutedVertexBuffer;
+      if (vbRes.vertexBufferElided) result.vertexBuffersElided += 1;
+      if (!vbRes.ok) {
+        exec._recordSkip('fallback-vb-bind-failed', false);
+        result.skipped = true;
+        result.reason = 'fallback-vb-bind-failed';
+        return result;
+      }
+    }
+
+    try {
+      exec._bindPassDynamicState(pass, args, result);
+      if (indexed) {
+        const ibStatus = exec._validateAndBindIndexBuffer(pass, 1, 0);
+        if (ibStatus === IB_STATUS_INVALID || ibStatus === IB_STATUS_INVALID_RANGE) {
+          exec._recordSkip('invalid-index-buffer', ibStatus === IB_STATUS_INVALID_RANGE);
+          result.skipped = true;
+          result.reason = 'invalid-index-buffer';
+          return result;
+        }
+        result.indexBufferElided = ibStatus === IB_STATUS_ELIDED;
+        pass.drawIndexedIndirect(indirectBuffer, indirectOffset);
+      } else {
+        pass.drawIndirect(indirectBuffer, indirectOffset);
+      }
+    } catch (err) {
+      exec._clearBoundPassState();
+      exec._stats.passErrors += 1;
+      exec._recordSkip('pass-error', false);
+      exec._warn('Fallback indirect draw submission failed', {
+        profile: resolved.effectiveProfile,
+        error: String(err && err.message ? err.message : err),
+      });
+      result.skipped = true;
+      result.reason = 'pass-error';
+      return result;
+    }
+
+    exec._stats.totalDraws += 1;
+    exec._stats.fallbackDraws += 1;
+    exec._stats.indirectDraws += 1;
+    const countedProfile = Object.prototype.hasOwnProperty.call(
+      exec._stats.fallbackProfileCounts,
+      resolved.selectedProfile
+    )
+      ? resolved.selectedProfile
+      : FALLBACK_PROFILE.DEFAULT;
+    exec._stats.fallbackProfileCounts[countedProfile] += 1;
+    exec._recordExecutedDrawVisibility(args, activePipe, true);
+    exec._recordExecutedDrawCategory(args, activePipe, 0, resolved.effectiveProfile);
+
+    result.executed = true;
+    return result;
+  }
+
+  const exportedApi = Object.freeze({
+    FALLBACK_PROFILE,
+    FALLBACK_PROFILE_ALIASES,
+    TEXTURED_QUAD_VERTEX_STRIDE,
+    FRAME1_CBV_MIN_BYTES,
+    UNIFORM_OFFSET_ALIGNMENT,
+    VERTEX_OFFSET_ALIGNMENT,
+    I32_MIN,
+    I32_MAX,
+    DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+    INDIRECT_STATUS_INVALID,
+    INDIRECT_STATUS_INVALID_RANGE,
+    INDIRECT_STATUS_OK,
+    FALLBACK_VERTEX_LAYOUT_24B,
+    FRAME1_SPLASH_VERTEX_LAYOUT_24B,
+    BUFFER_USAGE,
+    TEXTURE_USAGE,
+    buildCoercedViewDescriptor,
+    normalizeProfileName,
+    toNonNegativeInt,
+    normalizeSignedBaseVertex,
+    fnv1a64Hex,
+    extractEntryPoint,
+    isTruthyResourceItem,
+    hasAnyTruthyValue,
+    inspectSingleBindGroupMeta,
+    inspectBindGroupMeta,
+    collectionHasStride,
+    hasVertexStride,
+    isRectListTopology,
+    isRectListDrawState,
+    expandRectListVertices24B,
+    selectFallbackShaderProfile,
+    resolveIndirectDrawModule,
+    unwrapRouterResult,
+    inferEffectiveProfileFromWgsl,
+    isValidGpuBuffer,
+    validateIndirectBufferStatus,
+    isValidIndirectBuffer,
+    validateComputeIndirectBufferStatus,
+    isValidCbvBinding,
+    isValidVertexBufferParts,
+    isValidVertexBufferBinding,
+    isValidTextureOrView,
+    resolveTextureView,
+    isValidSampler,
+    unwrapSampler,
+    getResourceGeneration,
+    buildTextureViewDescriptorKey,
+    hasAlphaBlendDescriptor,
+    initMeshIndirectScratch,
+    supportsIndirectFirstInstance,
+    getIndirectClampExecutor,
+    executeCompute,
+    clampIndirectArgs,
+    executeClampedDrawIndirect,
+    executeClampedDrawIndexedIndirect,
+    executeClampedDispatchIndirect,
+    executeMeshComputeDraw,
+    executeMultiPassInstancedDraw,
+    executeDrawIndirectCore,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6DrawMeshIndirect = exportedApi;
+  } else if (root) {
+    root.PlayGta6DrawMeshIndirect = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
