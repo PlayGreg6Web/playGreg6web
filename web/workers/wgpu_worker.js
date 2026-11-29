@@ -53,24 +53,77 @@ const OPCODE_COPY_TEXTURE = 62;
 const COPY_TEXTURE_PAYLOAD_BYTES = 56;
 const OPCODE_CLEAR_TEXTURE = 63;
 const CLEAR_TEXTURE_PAYLOAD_BYTES = 8;
-const CLEAR_TEXTURE_ROW_ALIGN = 256;
-const CLEAR_TEXTURE_ZERO_BUFFER_MIN_BYTES = 64 * 1024;
-const CLEAR_TEXTURE_ZERO_BUFFER_BYTES = 4 * 1024 * 1024;
-const CLEAR_TEXTURE_ZERO_SCRATCH_MAX_BYTES = 4 * 1024 * 1024;
-const CLEAR_TEXTURE_ZERO_COLOR = Object.freeze({ r: 0, g: 0, b: 0, a: 0 });
-const CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS = Object.freeze(
-  new Set([
-    'stencil8',
-    'depth16unorm',
-    'depth24plus',
-    'depth24plus-stencil8',
-    'depth32float',
-    'depth32float-stencil8',
-  ])
-);
-const CLEAR_TEXTURE_NON_RENDERABLE_FORMATS = Object.freeze(
-  new Set(['r8snorm', 'rg8snorm', 'rgba8snorm', 'rgb9e5ufloat'])
-);
+
+function resolveWgpuSiblingModule(globalKey, scriptRelPath) {
+  if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+    return globalThis[globalKey];
+  }
+  if (typeof importScripts === 'function') {
+    try {
+      importScripts(scriptRelPath);
+      if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+        return globalThis[globalKey];
+      }
+    } catch (_) {
+      // Optional sibling module unavailable in isolated worker mock.
+    }
+  }
+  if (typeof require === 'function') {
+    try {
+      const mod = require(scriptRelPath);
+      if (mod) {
+        return mod;
+      }
+    } catch (_) {
+      // Optional sibling module unavailable in Node context.
+    }
+  }
+  return null;
+}
+
+const wgpuStagingPoolMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
+const wgpuPresentSurfaceMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
+
+const {
+  WgpuStagingPool,
+  CLEAR_TEXTURE_ROW_ALIGN,
+  CLEAR_TEXTURE_ZERO_BUFFER_BYTES,
+  MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
+  TEXTURE_FORMAT_BPP,
+  TEXTURE_BLOCK_FORMAT_BYTES,
+  planClearTextureCopies,
+  estimateTextureBytes,
+  getTrimmableStagingBytes,
+  trimIdleStagingPool,
+} = wgpuStagingPoolMod;
+
+const {
+  WgpuPresentSurface,
+  SWAPCHAIN_PROBE_DEFAULT_INTERVAL_MS,
+  SWAPCHAIN_PROBE_DEFAULT_TIMEOUT_MS,
+  SWAPCHAIN_PROBE_BYTES_PER_ROW,
+  SWAPCHAIN_PROBE_DEFAULT_LUMA_THRESHOLD,
+  SWAPCHAIN_PROBE_MAX_CONSECUTIVE_ERRORS,
+  SWAPCHAIN_PROBE_STRIPS,
+  SWAPCHAIN_PROBE_BUFFER_SIZE,
+  SWAPCHAIN_SDR_BASE_FORMATS,
+  normalizeSwapchainAlphaMode,
+  normalizeSwapchainToneMapMode,
+  normalizeSwapchainHdrMode,
+  normalizeSwapchainExposure,
+  sanitizeSwapchainFormatToken,
+  configureCanvasContextWithCopySrc,
+  configureCanvasContextWithViewFormats,
+  configureSwapchainWithCopySrc,
+  buildMergedBinkPresenterOptions,
+  decodeReadbackPayload,
+  readbackStagingLayout,
+  readbackPieces,
+  deliverReadback,
+  resolveSwapchainTelemetry,
+} = wgpuPresentSurfaceMod;
 
 const SHADER_STAGE = Object.freeze({
   VERTEX: 0,
@@ -262,8 +315,6 @@ const DEFAULT_MAX_VALIDATION_ERROR_HISTORY = 32;
 const DEFAULT_MAX_VALIDATION_ERROR_POSTS = 64;
 const MAX_VALIDATION_ERROR_MESSAGE_LENGTH = 512;
 const MAX_GPU_ADAPTER_FIELD_LENGTH = 96;
-const MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES = 4 * 1024 * 1024;
-const MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES = 2 * 1024 * 1024;
 const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
 const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
 const MAX_SPECIALIZED_FALLBACK_PIPELINES = 512;
@@ -285,50 +336,8 @@ const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
 const MAX_OVERSIZED_SHADER_HASHES = 8192;
 const WGSL_GROUP0_RE = /@group\(\s*0\s*\)/;
 
-// W338 / W350: Throttled non-black swapchain luminance probe constants.
-// Samples an 8-strip horizontal grid (<= 64 px wide, bytesPerRow = 256 -> 2048 bytes total,
-// < 0.02 ms) across y = [15%, 35%, 50%, 65%, 80%, 89%, 92%, 95%] spanning center, left,
-// right, and bottom-right bands so it reliably detects full-screen video, center 6-star
-// loading animation, sparse menus, AND the bottom-right OFFLINEPLAYER [A] bar.
-const SWAPCHAIN_PROBE_DEFAULT_INTERVAL_MS = 250;
-const SWAPCHAIN_PROBE_DEFAULT_TIMEOUT_MS = 5000;
-const SWAPCHAIN_PROBE_STRIP_MAX_WIDTH = 64;
-const SWAPCHAIN_PROBE_BYTES_PER_ROW = 256;
-const SWAPCHAIN_PROBE_DEFAULT_LUMA_THRESHOLD = 8;
-const SWAPCHAIN_PROBE_MAX_CONSECUTIVE_ERRORS = 3;
 const DEFAULT_GPU_STALL_WARN_MS = 1000;
 const DEFAULT_GPU_STALL_WARN_MIN_INTERVAL_MS = 1000;
-const SWAPCHAIN_PROBE_STRIPS = Object.freeze([
-  Object.freeze({ yFraction: 0.15, xFraction: 0.5 }),
-  Object.freeze({ yFraction: 0.35, xFraction: 0.25 }),
-  Object.freeze({ yFraction: 0.5, xFraction: 0.5 }),
-  Object.freeze({ yFraction: 0.65, xFraction: 0.75 }),
-  Object.freeze({ yFraction: 0.8, xFraction: 0.5 }),
-  Object.freeze({ yFraction: 0.89, xFraction: 0.9 }),
-  Object.freeze({ yFraction: 0.92, xFraction: 0.9 }),
-  Object.freeze({ yFraction: 0.95, xFraction: 0.9 }),
-]);
-const SWAPCHAIN_PROBE_BUFFER_SIZE =
-  SWAPCHAIN_PROBE_STRIPS.length * SWAPCHAIN_PROBE_BYTES_PER_ROW;
-
-function resolveSwapchainCopySrcUsage() {
-  if (
-    typeof GPUTextureUsage !== 'undefined' &&
-    typeof GPUTextureUsage.RENDER_ATTACHMENT === 'number' &&
-    typeof GPUTextureUsage.COPY_SRC === 'number'
-  ) {
-    return {
-      withCopySrc: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC,
-      renderOnly: GPUTextureUsage.RENDER_ATTACHMENT,
-    };
-  }
-  return null;
-}
-
-const SWAPCHAIN_SRGB_TO_BASE = Object.freeze({
-  'bgra8unorm-srgb': 'bgra8unorm',
-  'rgba8unorm-srgb': 'rgba8unorm',
-});
 
 const TEXTURE_SRGB_TO_LINEAR = Object.freeze({
   'rgba8unorm-srgb': 'rgba8unorm',
@@ -338,122 +347,6 @@ const TEXTURE_SRGB_TO_LINEAR = Object.freeze({
   'bc3-rgba-unorm-srgb': 'bc3-rgba-unorm',
   'bc7-rgba-unorm-srgb': 'bc7-rgba-unorm',
 });
-
-const SWAPCHAIN_BASE_TO_SRGB = Object.freeze({
-  bgra8unorm: 'bgra8unorm-srgb',
-  rgba8unorm: 'rgba8unorm-srgb',
-});
-
-const SWAPCHAIN_LINEAR_HDR_FORMATS = new Set(['rgba16float', 'rg11b10ufloat', 'rgba32float']);
-const SWAPCHAIN_SDR_BASE_FORMATS = new Set(['bgra8unorm', 'rgba8unorm']);
-
-function normalizeSwapchainAlphaMode(alphaMode) {
-  if (typeof alphaMode === 'string') {
-    const lower = alphaMode.trim().toLowerCase();
-    if (lower === 'premultiplied' || lower === 'opaque') {
-      return lower;
-    }
-  }
-  return 'opaque';
-}
-
-function normalizeSwapchainToneMapMode(mode) {
-  if (mode === undefined || mode === null || mode === '' || mode === 'auto') {
-    return null;
-  }
-  if (typeof mode === 'string') {
-    const lower = mode.trim().toLowerCase();
-    if (lower === 'none' || lower === 'passthrough') {
-      return 'none';
-    }
-    if (lower === 'reinhard' || lower === 'aces') {
-      return lower;
-    }
-  }
-  return null;
-}
-
-function normalizeSwapchainHdrMode(mode, defaultMode = 'auto') {
-  if (typeof mode === 'string') {
-    const lower = mode.trim().toLowerCase();
-    if (lower === 'extended' || lower === 'sdr-tonemap' || lower === 'auto') {
-      return lower;
-    }
-  }
-  return defaultMode;
-}
-
-function normalizeSwapchainExposure(value, fallback = 1.0) {
-  return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : fallback;
-}
-
-function configureCanvasContextWithCopySrc(ctx, baseConfig) {
-  if (!ctx || typeof ctx.configure !== 'function') {
-    return { configured: false, copySrcEnabled: false };
-  }
-  const usageSpec = resolveSwapchainCopySrcUsage();
-  if (!usageSpec || (baseConfig && baseConfig.usage !== undefined)) {
-    ctx.configure(baseConfig);
-    const hasCopySrc = Boolean(
-      usageSpec &&
-        baseConfig &&
-        typeof baseConfig.usage === 'number' &&
-        (baseConfig.usage & usageSpec.withCopySrc) === usageSpec.withCopySrc
-    );
-    return { configured: true, copySrcEnabled: hasCopySrc };
-  }
-  try {
-    ctx.configure({ ...baseConfig, usage: usageSpec.withCopySrc });
-    return { configured: true, copySrcEnabled: true };
-  } catch (_) {
-    ctx.configure({ ...baseConfig, usage: usageSpec.renderOnly });
-    return { configured: true, copySrcEnabled: false };
-  }
-}
-
-function configureCanvasContextWithViewFormats(ctx, baseConfig) {
-  if (!ctx || typeof ctx.configure !== 'function') {
-    return { configured: false, copySrcEnabled: false, viewFormatsApplied: false };
-  }
-  const cfg = baseConfig && typeof baseConfig === 'object' ? baseConfig : {};
-  const explicitViews = Array.isArray(cfg.viewFormats) && cfg.viewFormats.length > 0;
-  const srgbSibling =
-    !explicitViews && typeof cfg.format === 'string' ? SWAPCHAIN_BASE_TO_SRGB[cfg.format] : null;
-  if (explicitViews || srgbSibling) {
-    const withViews = explicitViews ? cfg : { ...cfg, viewFormats: [srgbSibling] };
-    try {
-      const res = configureCanvasContextWithCopySrc(ctx, withViews);
-      return { ...res, viewFormatsApplied: true };
-    } catch (_) {
-      const { viewFormats: _ignored, ...withoutViews } = cfg;
-      const res = configureCanvasContextWithCopySrc(ctx, withoutViews);
-      return { ...res, viewFormatsApplied: false };
-    }
-  }
-  const res = configureCanvasContextWithCopySrc(ctx, cfg);
-  return { ...res, viewFormatsApplied: false };
-}
-
-function configureSwapchainWithCopySrc(targetSwapchain, config) {
-  const usageSpec = resolveSwapchainCopySrcUsage();
-  if (!usageSpec || (config && config.usage !== undefined)) {
-    targetSwapchain.configure(config);
-    const hasCopySrc = Boolean(
-      usageSpec &&
-        config &&
-        typeof config.usage === 'number' &&
-        (config.usage & usageSpec.withCopySrc) === usageSpec.withCopySrc
-    );
-    return { copySrcEnabled: hasCopySrc };
-  }
-  try {
-    targetSwapchain.configure({ ...config, usage: usageSpec.withCopySrc });
-    return { copySrcEnabled: true };
-  } catch (_) {
-    targetSwapchain.configure({ ...config, usage: usageSpec.renderOnly });
-    return { copySrcEnabled: false };
-  }
-}
 
 const OPCODE_NAMES = Object.freeze({
   [OPCODES.NOP]: 'Nop',
@@ -1311,158 +1204,6 @@ function callFallbackRouterResolve(router, lookupHashHex, stageName, profile, ex
   return normalizeFallbackRouterResult(legacy, lookupHashHex, stageName);
 }
 
-const TEXTURE_FORMAT_BPP = Object.freeze({
-  r8unorm: 1,
-  r8snorm: 1,
-  r8uint: 1,
-  r8sint: 1,
-  stencil8: 1,
-  r16unorm: 2,
-  r16snorm: 2,
-  r16uint: 2,
-  r16sint: 2,
-  r16float: 2,
-  rg8unorm: 2,
-  rg8snorm: 2,
-  rg8uint: 2,
-  rg8sint: 2,
-  depth16unorm: 2,
-  r32uint: 4,
-  r32sint: 4,
-  r32float: 4,
-  rg16unorm: 4,
-  rg16snorm: 4,
-  rg16uint: 4,
-  rg16sint: 4,
-  rg16float: 4,
-  rgba8unorm: 4,
-  'rgba8unorm-srgb': 4,
-  rgba8snorm: 4,
-  rgba8uint: 4,
-  rgba8sint: 4,
-  bgra8unorm: 4,
-  'bgra8unorm-srgb': 4,
-  rgb9e5ufloat: 4,
-  rgb10a2uint: 4,
-  rgb10a2unorm: 4,
-  rg11b10ufloat: 4,
-  depth24plus: 4,
-  'depth24plus-stencil8': 4,
-  depth32float: 4,
-  rg32uint: 8,
-  rg32sint: 8,
-  rg32float: 8,
-  rgba16unorm: 8,
-  rgba16snorm: 8,
-  rgba16uint: 8,
-  rgba16sint: 8,
-  rgba16float: 8,
-  'depth32float-stencil8': 8,
-  rgba32uint: 16,
-  rgba32sint: 16,
-  rgba32float: 16,
-});
-
-const TEXTURE_BLOCK_FORMAT_BYTES = Object.freeze({
-  'bc1-rgba-unorm': 8,
-  'bc1-rgba-unorm-srgb': 8,
-  'bc2-rgba-unorm': 16,
-  'bc2-rgba-unorm-srgb': 16,
-  'bc3-rgba-unorm': 16,
-  'bc3-rgba-unorm-srgb': 16,
-  'bc4-r-unorm': 8,
-  'bc4-r-snorm': 8,
-  'bc5-rg-unorm': 16,
-  'bc5-rg-snorm': 16,
-  'bc6h-rgb-ufloat': 16,
-  'bc6h-rgb-float': 16,
-  'bc7-rgba-unorm': 16,
-  'bc7-rgba-unorm-srgb': 16,
-});
-
-function planClearTextureCopies(geom, maxChunkBytes = CLEAR_TEXTURE_ZERO_BUFFER_BYTES) {
-  const width = Math.max(1, Math.floor(Number(geom && geom.width) || 1));
-  const dimension = geom && typeof geom.dimension === 'string' ? geom.dimension : '2d';
-  const is1D = dimension === '1d';
-  const is3D = dimension === '3d';
-  const height = is1D ? 1 : Math.max(1, Math.floor(Number(geom && geom.height) || 1));
-  const depthOrLayers = is1D
-    ? 1
-    : Math.max(1, Math.floor(Number(geom && geom.depthOrArrayLayers) || 1));
-  const mips = is1D ? 1 : Math.max(1, Math.floor(Number(geom && geom.mipLevelCount) || 1));
-  const blockW = Math.max(1, Math.floor(Number(geom && geom.blockW) || 1));
-  const blockH = Math.max(1, Math.floor(Number(geom && geom.blockH) || 1));
-  const blockBytes = Math.max(1, Math.floor(Number(geom && geom.blockBytes) || 4));
-  const roundUp = (v, a) => Math.ceil(v / a) * a;
-  const level = (base, m) => (m >= 31 ? 1 : Math.max(1, base >>> m));
-
-  const widestBlocksX = roundUp(width, blockW) / blockW;
-  const widestRow = roundUp(widestBlocksX * blockBytes, CLEAR_TEXTURE_ROW_ALIGN);
-  const cap = Math.max(
-    widestRow,
-    Math.floor(Number(maxChunkBytes) || CLEAR_TEXTURE_ZERO_BUFFER_BYTES)
-  );
-
-  const copies = [];
-  let maxRequiredBytes = 0;
-  for (let m = 0; m < mips; m += 1) {
-    const mw = roundUp(level(width, m), blockW);
-    const mh = is1D ? 1 : roundUp(level(height, m), blockH);
-    const md = is3D ? level(depthOrLayers, m) : depthOrLayers;
-    const blocksX = mw / blockW;
-    const rowsFull = mh / blockH;
-    const tightRow = blocksX * blockBytes;
-    const bytesPerRow = roundUp(tightRow, CLEAR_TEXTURE_ROW_ALIGN);
-    const sliceBytes = rowsFull * bytesPerRow;
-    if (sliceBytes <= cap) {
-      const per = Math.max(1, Math.min(md, Math.floor(cap / sliceBytes)));
-      for (let s = 0; s < md; s += per) {
-        const n = Math.min(per, md - s);
-        const copyBytes = sliceBytes * n;
-        if (copyBytes > maxRequiredBytes) {
-          maxRequiredBytes = copyBytes;
-        }
-        copies.push({
-          mip: m,
-          y: 0,
-          z: s,
-          width: mw,
-          height: mh,
-          depth: n,
-          bytesPerRow,
-          rowsPerImage: rowsFull,
-          copyBytes,
-          tightBytes: tightRow * rowsFull * n,
-        });
-      }
-    } else {
-      const perRows = Math.max(1, Math.floor(cap / bytesPerRow));
-      for (let s = 0; s < md; s += 1) {
-        for (let r = 0; r < rowsFull; r += perRows) {
-          const nRows = Math.min(perRows, rowsFull - r);
-          const copyBytes = nRows * bytesPerRow;
-          if (copyBytes > maxRequiredBytes) {
-            maxRequiredBytes = copyBytes;
-          }
-          copies.push({
-            mip: m,
-            y: r * blockH,
-            z: s,
-            width: mw,
-            height: nRows * blockH,
-            depth: 1,
-            bytesPerRow,
-            rowsPerImage: nRows,
-            copyBytes,
-            tightBytes: tightRow * nRows,
-          });
-        }
-      }
-    }
-  }
-  return { copies, maxRequiredBytes, widestRow };
-}
-
 function fnv1a64Hex(text) {
   const bytes = new TextEncoder().encode(String(text));
   let hash = FNV1A_64_OFFSET_BASIS;
@@ -1471,41 +1212,6 @@ function fnv1a64Hex(text) {
     hash = (hash * FNV1A_64_PRIME) & U64_MASK;
   }
   return `0x${hash.toString(16).padStart(16, '0')}`;
-}
-
-function estimateTextureBytes(
-  width,
-  height,
-  depthOrArrayLayers,
-  mipLevelCount,
-  format,
-  dimension,
-  sampleCount = 1
-) {
-  const w0 = Math.max(1, Math.floor(Number(width) || 1));
-  const is1D = dimension === '1d';
-  const is3D = dimension === '3d';
-  const h0 = is1D ? 1 : Math.max(1, Math.floor(Number(height) || 1));
-  const d0 = is1D ? 1 : Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
-  const mips = Math.max(1, Math.floor(Number(mipLevelCount) || 1));
-  const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
-  const fmtKey = typeof format === 'string' ? format.trim().toLowerCase() : 'rgba8unorm';
-  const bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] || 0;
-  const bpp = bcBlockBytes > 0 ? 0 : TEXTURE_FORMAT_BPP[fmtKey] || 4;
-
-  let total = 0;
-  for (let mip = 0; mip < mips; mip += 1) {
-    const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
-    const mw = scale === Infinity ? 1 : Math.max(1, Math.floor(w0 / scale));
-    const mh = is1D ? 1 : scale === Infinity ? 1 : Math.max(1, Math.floor(h0 / scale));
-    const md = is3D ? (scale === Infinity ? 1 : Math.max(1, Math.floor(d0 / scale))) : d0;
-    if (bcBlockBytes > 0) {
-      total += Math.ceil(mw / 4) * Math.ceil(mh / 4) * bcBlockBytes * md * samples;
-    } else {
-      total += mw * mh * md * bpp * samples;
-    }
-  }
-  return total;
 }
 
 function extractWgslEntryPoint(code, stage) {
@@ -1657,8 +1363,6 @@ function resolvePerfProfileApi(injectedApi) {
   return null;
 }
 
-const GPU_DETILE_SRC_BUFFER_GRANULARITY = 4096;
-
 function resolveGpuDetilerApi(injectedApi) {
   if (
     injectedApi &&
@@ -1768,6 +1472,26 @@ function resolveReplayShadowsApi(injectedApi) {
   );
 }
 
+function resolveWgpuStagingPoolApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6WgpuStagingPool',
+    'WgpuStagingPool',
+    'createWgpuStagingPool',
+    './wgpu_staging_pool.js'
+  );
+}
+
+function resolveWgpuPresentSurfaceApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6WgpuPresentSurface',
+    'WgpuPresentSurface',
+    'createWgpuPresentSurface',
+    './wgpu_present_surface.js'
+  );
+}
+
 function deviceSupportsComputeDetile(device) {
   if (!device || typeof device !== 'object') {
     return false;
@@ -1812,79 +1536,6 @@ function coerceWgpuPerfProfile(profileOrName, injectedApi) {
   throw new TypeError(
     'perfProfile must be a preset name ("low" | "balanced" | "high" | "auto") or profile object'
   );
-}
-
-function normalizeWgpuDisplayBounds(raw, fallbackDpr = 1) {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  if (typeof raw !== 'object') {
-    throw new TypeError('displayBounds must be an object or null');
-  }
-  const posNum = (v) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : null);
-  const rawDpr =
-    posNum(raw.devicePixelRatio) ?? posNum(raw.dpr) ?? posNum(fallbackDpr) ?? 1;
-  const maxDim =
-    posNum(raw.maxTextureDimension2D) !== null && Math.floor(raw.maxTextureDimension2D) >= 1
-      ? Math.floor(raw.maxTextureDimension2D)
-      : null;
-
-  let maxW = null;
-  let maxH = null;
-  let screenW = null;
-  let screenH = null;
-
-  const explicitMaxW = posNum(raw.maxDisplayWidth);
-  const explicitMaxH = posNum(raw.maxDisplayHeight);
-  const explicitScreenW = posNum(raw.screenWidth);
-  const explicitScreenH = posNum(raw.screenHeight);
-  const explicitW = posNum(raw.width);
-  const explicitH = posNum(raw.height);
-
-  if (explicitMaxW !== null && explicitMaxH !== null) {
-    maxW = Math.max(1, Math.round(explicitMaxW));
-    maxH = Math.max(1, Math.round(explicitMaxH));
-    screenW = explicitScreenW !== null ? explicitScreenW : Math.max(1, Math.round(maxW / rawDpr));
-    screenH = explicitScreenH !== null ? explicitScreenH : Math.max(1, Math.round(maxH / rawDpr));
-  } else if (explicitScreenW !== null && explicitScreenH !== null) {
-    screenW = explicitScreenW;
-    screenH = explicitScreenH;
-    maxW = Math.max(1, Math.round(screenW * rawDpr));
-    maxH = Math.max(1, Math.round(screenH * rawDpr));
-  } else if (explicitW !== null && explicitH !== null) {
-    maxW = Math.max(1, Math.round(explicitW));
-    maxH = Math.max(1, Math.round(explicitH));
-    screenW = Math.max(1, Math.round(maxW / rawDpr));
-    screenH = Math.max(1, Math.round(maxH / rawDpr));
-  } else {
-    throw new RangeError(
-      'displayBounds must provide positive maxDisplayWidth/maxDisplayHeight, screenWidth/screenHeight, or width/height'
-    );
-  }
-
-  let clampedToMaxTextureDimension = Boolean(raw.clampedToMaxTextureDimension);
-  if (maxDim !== null) {
-    if (maxW > maxDim) {
-      maxW = maxDim;
-      clampedToMaxTextureDimension = true;
-    }
-    if (maxH > maxDim) {
-      maxH = maxDim;
-      clampedToMaxTextureDimension = true;
-    }
-  }
-
-  return Object.freeze({
-    width: maxW,
-    height: maxH,
-    maxDisplayWidth: maxW,
-    maxDisplayHeight: maxH,
-    screenWidth: screenW,
-    screenHeight: screenH,
-    devicePixelRatio: rawDpr,
-    maxTextureDimension2D: maxDim,
-    clampedToMaxTextureDimension,
-  });
 }
 
 function resolvePipelineCacheHelper(exportName) {
@@ -2627,18 +2278,6 @@ function resolvePackCacheHasKey(packCache, hash) {
 
 const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
 const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = 128 * 1024 * 1024;
-const SWAPCHAIN_FORMAT_TOKEN_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
-
-function sanitizeSwapchainFormatToken(raw) {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  const token = raw.trim().toLowerCase();
-  if (token.length === 0 || !SWAPCHAIN_FORMAT_TOKEN_RE.test(token)) {
-    return null;
-  }
-  return token;
-}
 
 function readFetchResponseHeader(response, headerName) {
   if (!response || !response.headers) {
@@ -3421,136 +3060,6 @@ function resolveGpuRingBuffer(injectedCtor) {
   throw new Error('GpuRingBuffer unavailable; load ./gpu_ring.js or inject GpuRingBuffer');
 }
 
-function normalizeSplashPixelFormat(format, payload) {
-  if (typeof format === 'string' && format.trim().length > 0) {
-    const key = format.trim().toLowerCase();
-    if (key === 'rgba8' || key === 'rgba' || key === 'rgba8unorm') {
-      return 'rgba8';
-    }
-    if (key === 'yuv420p' || key === 'yuv420') {
-      return 'yuv420p';
-    }
-    if (key === 'yuva420p' || key === 'yuva420') {
-      return 'yuva420p';
-    }
-    if (key === 'nv12') {
-      return 'nv12';
-    }
-    return key;
-  }
-  const planes = payload && payload.planes && typeof payload.planes === 'object' ? payload.planes : null;
-  const hasNv12 =
-    (planes && planes.y !== undefined && planes.uv !== undefined && planes.u === undefined && planes.v === undefined) ||
-    (payload && payload.y !== undefined && payload.uv !== undefined && payload.u === undefined && payload.v === undefined);
-  if (hasNv12) {
-    return 'nv12';
-  }
-  const hasYuv =
-    (planes && (planes.y !== undefined || planes.u !== undefined || planes.v !== undefined)) ||
-    (payload && (payload.y !== undefined || payload.u !== undefined || payload.v !== undefined));
-  if (hasYuv) {
-    const hasAlpha =
-      (planes && planes.a !== undefined && planes.a !== null) ||
-      (payload && payload.a !== undefined && payload.a !== null);
-    return hasAlpha ? 'yuva420p' : 'yuv420p';
-  }
-  return 'rgba8';
-}
-
-function normalizeBinkChromaOrderInput(value) {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  const trimmed = value.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-function normalizeBinkLoadOpInput(value) {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  const trimmed = value.trim().toLowerCase();
-  return trimmed.length > 0 ? trimmed : null;
-}
-
-const BINK_ENCODER_DESC = Object.freeze({
-  label: 'playgta6-wgpu-worker-bink-encoder',
-});
-
-function pickPositiveIntDim(v) {
-  if (typeof v === 'number' && Number.isFinite(v)) {
-    const floored = Math.floor(v);
-    if (floored >= 1) {
-      return floored;
-    }
-  }
-  return 0;
-}
-
-function buildMergedBinkPresenterOptions(baseOptions, extraOptions) {
-  const merged = {};
-  if (baseOptions && typeof baseOptions === 'object') {
-    Object.assign(merged, baseOptions);
-  }
-  if (extraOptions && typeof extraOptions === 'object') {
-    Object.assign(merged, extraOptions);
-  }
-  if (merged.enableTripleBuffering === undefined) {
-    merged.enableTripleBuffering = true;
-  }
-  if (merged.allowUnalignedDirectUpload === undefined) {
-    merged.allowUnalignedDirectUpload = true;
-  }
-  if (merged.chromaOrder !== undefined && merged.chromaOrder !== null) {
-    const norm = normalizeBinkChromaOrderInput(merged.chromaOrder);
-    if (norm === 'yuv' || norm === 'yvu') {
-      merged.chromaOrder = norm;
-    }
-  }
-  if (merged.loadOp !== undefined && merged.loadOp !== null) {
-    const norm = normalizeBinkLoadOpInput(merged.loadOp);
-    if (norm === 'clear' || norm === 'load') {
-      merged.loadOp = norm;
-    }
-  }
-  return Object.keys(merged).length > 0 ? merged : null;
-}
-
-function resolveHasVisibleNonBlackPixelsFn() {
-  if (
-    typeof globalThis !== 'undefined' &&
-    globalThis.PlayGta6SplashFrameBridge &&
-    typeof globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels === 'function'
-  ) {
-    return globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels;
-  }
-  if (typeof require === 'function') {
-    try {
-      const mod = require('./splash_frame_bridge.js');
-      if (mod && typeof mod.hasVisibleNonBlackPixels === 'function') {
-        return mod.hasVisibleNonBlackPixels;
-      }
-    } catch (_) {
-      // Optional helper unavailable.
-    }
-  }
-  if (typeof importScripts === 'function') {
-    try {
-      importScripts('./splash_frame_bridge.js');
-    } catch (_) {
-      // Optional helper unavailable in worker environment.
-    }
-    if (
-      typeof globalThis !== 'undefined' &&
-      globalThis.PlayGta6SplashFrameBridge &&
-      typeof globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels === 'function'
-    ) {
-      return globalThis.PlayGta6SplashFrameBridge.hasVisibleNonBlackPixels;
-    }
-  }
-  return null;
-}
-
 const DEFAULT_FALLBACK_SAMPLER_DESCRIPTORS = Object.freeze({
   filtering: Object.freeze({
     label: 'fallback-sampler:filtering',
@@ -3628,155 +3137,6 @@ function resolveMaxConcurrentCompilesOption(options) {
     }
   }
   return DEFAULT_MAX_CONCURRENT_PIPELINE_COMPILES;
-}
-
-function isExternalImageLike(obj) {
-  if (!obj || typeof obj !== 'object') {
-    return false;
-  }
-  if (typeof ImageBitmap !== 'undefined' && obj instanceof ImageBitmap) {
-    return true;
-  }
-  if (
-    typeof obj.close === 'function' &&
-    typeof obj.width === 'number' &&
-    typeof obj.height === 'number' &&
-    obj.planes === undefined &&
-    obj.rgba === undefined &&
-    obj.y === undefined
-  ) {
-    return true;
-  }
-  return false;
-}
-
-// ---------------------------------------------------------------------------
-// G66 GPU -> CPU read-back (docs/gpu_commands.md "Read-back"): ReadbackBuffer / ReadbackTexture
-// copy into a MAP_READ staging buffer in stream order; once mapped, the bytes are written to
-// `dstAddr` in the runtime's memory and only then is the u32 at `doneAddr` incremented (also when
-// the copy failed), which releases the fence signals the runtime held behind it.
-// ---------------------------------------------------------------------------
-
-const READBACK_BUFFER_BYTES = 40;
-const READBACK_TEXTURE_BYTES = 72;
-
-function readU64AsNumber(view, offset) {
-  return Number(view.getBigUint64(offset, true));
-}
-
-/** Decodes a read-back payload; null when it is truncated. */
-function decodeReadbackPayload(opcode, view, payloadOffset, payloadBytes) {
-  if (opcode === OPCODES.READBACK_BUFFER) {
-    if (payloadBytes < READBACK_BUFFER_BYTES) return null;
-    return {
-      kind: 'buffer',
-      seq: view.getUint32(payloadOffset, true),
-      bufferId: view.getUint32(payloadOffset + 4, true),
-      srcOffset: readU64AsNumber(view, payloadOffset + 8),
-      size: readU64AsNumber(view, payloadOffset + 16),
-      dstAddr: readU64AsNumber(view, payloadOffset + 24),
-      doneAddr: readU64AsNumber(view, payloadOffset + 32),
-    };
-  }
-  if (opcode === OPCODES.READBACK_TEXTURE) {
-    if (payloadBytes < READBACK_TEXTURE_BYTES) return null;
-    const u32 = (i) => view.getUint32(payloadOffset + 4 * i, true);
-    return {
-      kind: 'texture',
-      seq: u32(0),
-      textureId: u32(1),
-      mipLevel: u32(2),
-      originX: u32(3),
-      originY: u32(4),
-      originZ: u32(5),
-      width: u32(6),
-      height: u32(7),
-      depthOrLayers: u32(8),
-      bytesPerRow: u32(9),
-      rowsPerImage: u32(10),
-      dstAddr: readU64AsNumber(view, payloadOffset + 48),
-      doneAddr: readU64AsNumber(view, payloadOffset + 56),
-      size: readU64AsNumber(view, payloadOffset + 64),
-    };
-  }
-  return null;
-}
-
-/**
- * Staging layout of a read-back: the bytes the GPU copy writes, and for textures the rows
- * (WebGPU wants 256-byte aligned rows; the guest footprint has its own pitch).
- * `rowBytes` is the width of one row of texel blocks (the dst_size of the last row).
- */
-function readbackStagingLayout(req, blockHeight = 1) {
-  if (req.kind === 'buffer') {
-    const start = req.srcOffset - (req.srcOffset % 4);
-    const end = req.srcOffset + req.size;
-    const alignedEnd = end + ((4 - (end % 4)) % 4);
-    return { copyOffset: start, skip: req.srcOffset - start, stagingSize: Math.max(4, alignedEnd - start) };
-  }
-  const bh = Math.max(1, blockHeight | 0);
-  const rows = Math.max(1, Math.ceil(req.height / bh));
-  const depth = Math.max(1, req.depthOrLayers);
-  const pitch = req.bytesPerRow;
-  const rowBytes = req.size - ((depth - 1) * req.rowsPerImage + (rows - 1)) * pitch;
-  const stagingRow = Math.ceil(Math.max(1, rowBytes) / 256) * 256;
-  return {
-    rows,
-    depth,
-    rowBytes,
-    stagingRow,
-    stagingRowsPerImage: rows,
-    stagingSize: stagingRow * rows * depth,
-  };
-}
-
-/** Repacks mapped staging bytes into the guest layout: returns [{ offset, bytes }] pieces. */
-function readbackPieces(req, layout, mapped) {
-  if (req.kind === 'buffer') {
-    return [{ offset: 0, bytes: mapped.subarray(layout.skip, layout.skip + req.size) }];
-  }
-  const pieces = [];
-  if (!(layout.rowBytes > 0) || layout.rowBytes > req.bytesPerRow) return pieces;
-  for (let z = 0; z < layout.depth; z += 1) {
-    for (let r = 0; r < layout.rows; r += 1) {
-      const src = (z * layout.stagingRowsPerImage + r) * layout.stagingRow;
-      const dst = (z * req.rowsPerImage + r) * req.bytesPerRow;
-      if (dst + layout.rowBytes > req.size) return pieces;
-      pieces.push({ offset: dst, bytes: mapped.subarray(src, src + layout.rowBytes) });
-    }
-  }
-  return pieces;
-}
-
-/**
- * Writes the pieces into `memory` (the runtime's SharedArrayBuffer / ArrayBuffer) at req.dstAddr,
- * then increments the u32 completion counter at req.doneAddr. `pieces` may be null (failed copy:
- * the counter still advances). Returns true when the bytes were written.
- */
-function deliverReadback(memory, req, pieces) {
-  if (!memory || typeof memory.byteLength !== 'number') return false;
-  let written = false;
-  if (pieces && req.dstAddr + req.size <= memory.byteLength) {
-    const dst = new Uint8Array(memory, req.dstAddr, req.size);
-    for (const piece of pieces) {
-      dst.set(piece.bytes, piece.offset);
-    }
-    written = true;
-  }
-  if (req.doneAddr % 4 === 0 && req.doneAddr + 4 <= memory.byteLength) {
-    const counter = new Uint32Array(memory, req.doneAddr, 1);
-    if (typeof SharedArrayBuffer !== 'undefined' && memory instanceof SharedArrayBuffer) {
-      Atomics.add(counter, 0, 1);
-      Atomics.notify(new Int32Array(memory, req.doneAddr, 1), 0);
-    } else {
-      counter[0] += 1;
-    }
-  }
-  return written;
-}
-
-function textureFormatBlockHeight(format) {
-  return typeof format === 'string' && /^(bc|etc2|eac|astc)/.test(format) ? 4 : 1;
 }
 
 class WgpuCommandProcessor {
@@ -3996,23 +3356,51 @@ class WgpuCommandProcessor {
     this._cachedCmdView = null;
     this._drainRingResultScratch = { frameCount: 0, presents: 0, bytesDrained: 0 };
     this._executeResultScratch = { frameCount: 0, presents: 0 };
-    // W363: Pre-allocated scratch descriptors for _handleWriteTexture (zero per-packet object alloc).
-    this._wtOriginScratch = { x: 0, y: 0, z: 0 };
-    this._wtDstScratch = { texture: null, mipLevel: 0, origin: this._wtOriginScratch };
-    this._wtSizeScratch = { width: 0, height: 0, depthOrArrayLayers: 1 };
-    this._wtLayoutOffsetOnlyScratch = { offset: 0 };
-    this._wtLayoutBprScratch = { offset: 0, bytesPerRow: 0 };
-    this._wtLayoutRpiScratch = { offset: 0, rowsPerImage: 0 };
-    this._wtLayoutFullScratch = { offset: 0, bytesPerRow: 0, rowsPerImage: 0 };
-    this._wtStageLayoutScratch = {
+    // Wave-11 Track 4 (#2309): Extracted staging-pool & present-surface helpers.
+    const StagingHelperCtor =
+      typeof options.WgpuStagingPool === 'function' ? options.WgpuStagingPool : WgpuStagingPool;
+    this._stagingHelper =
+      options.wgpuStagingPool && typeof options.wgpuStagingPool === 'object'
+        ? options.wgpuStagingPool
+        : typeof StagingHelperCtor === 'function'
+          ? new StagingHelperCtor({ device })
+          : null;
+    const PresentSurfaceCtor =
+      typeof options.WgpuPresentSurface === 'function'
+        ? options.WgpuPresentSurface
+        : WgpuPresentSurface;
+    this._presentSurface =
+      options.wgpuPresentSurface && typeof options.wgpuPresentSurface === 'object'
+        ? options.wgpuPresentSurface
+        : typeof PresentSurfaceCtor === 'function'
+          ? new PresentSurfaceCtor({
+              device,
+              ctx,
+              format: this.format,
+              width: this._viewportWidth,
+              height: this._viewportHeight,
+            })
+          : null;
+    this._wtParamsScratch = {
+      mipLevel: 0,
+      originX: 0,
+      originY: 0,
+      originZ: 0,
       width: 0,
       height: 0,
       depthOrArrayLayers: 1,
-      mipLevel: 0,
-      origin: this._wtOriginScratch,
-      bytesPerRow: undefined,
-      rowsPerImage: undefined,
+      bytesPerRow: 0,
+      rowsPerImage: 0,
     };
+    this._presentTargetScratch = {
+      activeSwapchain: null,
+      useSwapchainBlitFallback: false,
+      canvasTexture: null,
+      canvasView: null,
+      swapchainTexture: null,
+      swapchainView: null,
+    };
+    this._retireGpuResourceBound = (res, bytes) => this._retireOrDestroyGpuResource(res, bytes);
     this._probeCopyOriginScratch = { x: 0, y: 0, z: 0 };
     this._probeCopySrcScratch = {
       texture: null,
@@ -4515,10 +3903,6 @@ class WgpuCommandProcessor {
     this._peakTextureBytes = 0;
     this._textureMeta = new Map();
     this._textureObjMeta = new WeakMap();
-    this._directWriteScratch = null;
-    this._clearZeroBuffer = null;
-    this._clearZeroBufferBytes = 0;
-    this._clearZeroScratch = null;
     this._clearTextureStats = {
       cleared: 0,
       missing: 0,
@@ -4553,8 +3937,6 @@ class WgpuCommandProcessor {
     this._gpuDetiler =
       options.gpuDetiler && typeof options.gpuDetiler === 'object' ? options.gpuDetiler : null;
     this._ownsGpuDetiler = false;
-    this._gpuDetileSrcBuffer = null;
-    this._gpuDetileSrcBufferBytes = 0;
     this._hasPendingGpuDetile = false;
     this._gpuDetileDispatches = 0;
     this._gpuDetileBytes = 0;
@@ -5105,6 +4487,98 @@ class WgpuCommandProcessor {
     return this._destroyed;
   }
 
+  get _directWriteScratch() {
+    return this._stagingHelper ? this._stagingHelper._directWriteScratch : null;
+  }
+
+  set _directWriteScratch(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._directWriteScratch = value;
+    }
+  }
+
+  get _clearZeroBuffer() {
+    return this._stagingHelper ? this._stagingHelper._clearZeroBuffer : null;
+  }
+
+  set _clearZeroBuffer(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._clearZeroBuffer = value;
+    }
+  }
+
+  get _clearZeroBufferBytes() {
+    return this._stagingHelper ? this._stagingHelper._clearZeroBufferBytes : 0;
+  }
+
+  set _clearZeroBufferBytes(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._clearZeroBufferBytes = value;
+    }
+  }
+
+  get _clearZeroScratch() {
+    return this._stagingHelper ? this._stagingHelper._clearZeroScratch : null;
+  }
+
+  set _clearZeroScratch(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._clearZeroScratch = value;
+    }
+  }
+
+  get _gpuDetileSrcBuffer() {
+    return this._stagingHelper ? this._stagingHelper._gpuDetileSrcBuffer : null;
+  }
+
+  set _gpuDetileSrcBuffer(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._gpuDetileSrcBuffer = value;
+    }
+  }
+
+  get _gpuDetileSrcBufferBytes() {
+    return this._stagingHelper ? this._stagingHelper._gpuDetileSrcBufferBytes : 0;
+  }
+
+  set _gpuDetileSrcBufferBytes(value) {
+    if (this._stagingHelper) {
+      this._stagingHelper._gpuDetileSrcBufferBytes = value;
+    }
+  }
+
+  get _wtOriginScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtOriginScratch : null;
+  }
+
+  get _wtDstScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtDstScratch : null;
+  }
+
+  get _wtSizeScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtSizeScratch : null;
+  }
+
+  get _wtLayoutOffsetOnlyScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtLayoutOffsetOnlyScratch : null;
+  }
+
+  get _wtLayoutBprScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtLayoutBprScratch : null;
+  }
+
+  get _wtLayoutRpiScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtLayoutRpiScratch : null;
+  }
+
+  get _wtLayoutFullScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtLayoutFullScratch : null;
+  }
+
+  get _wtStageLayoutScratch() {
+    return this._stagingHelper ? this._stagingHelper._wtStageLayoutScratch : null;
+  }
+
   get framesPresented() {
     return this.frameCount;
   }
@@ -5305,35 +4779,7 @@ class WgpuCommandProcessor {
    * #2177: Update display-native physical pixel bounds and forward them to `swapchain.setDisplayBounds(...)`.
    */
   setDisplayBounds(boundsOrWidth, screenHeight, dpr = 1) {
-    let normalized = null;
-    if (boundsOrWidth === null || boundsOrWidth === undefined) {
-      normalized = null;
-    } else if (typeof boundsOrWidth === 'object') {
-      normalized = normalizeWgpuDisplayBounds(boundsOrWidth, dpr);
-    } else {
-      normalized = normalizeWgpuDisplayBounds(
-        {
-          screenWidth: boundsOrWidth,
-          screenHeight,
-          devicePixelRatio: dpr,
-        },
-        dpr
-      );
-    }
-
-    this._displayBounds = normalized;
-    let reconfigured = false;
-    if (
-      this._swapchain &&
-      !this._swapchain.isDestroyed &&
-      typeof this._swapchain.setDisplayBounds === 'function'
-    ) {
-      reconfigured = Boolean(this._swapchain.setDisplayBounds(normalized));
-    }
-    return {
-      displayBounds: normalized ? { ...normalized } : null,
-      reconfigured,
-    };
+    return this._presentSurface.setDisplayBounds(this, boundsOrWidth, screenHeight, dpr);
   }
 
   /**
@@ -6655,979 +6101,19 @@ class WgpuCommandProcessor {
   }
 
   _syncBinkPresentationFormat(targetFormat = this.format) {
-    if (typeof targetFormat !== 'string' || targetFormat.length === 0) {
-      return;
-    }
-    const bridge =
-      this.splashFrameBridge && !this.splashFrameBridge.isDestroyed
-        ? this.splashFrameBridge
-        : null;
-    if (!this.binkPresenter && bridge && bridge.presenter) {
-      this.binkPresenter = bridge.presenter;
-    }
-    const presenter =
-      this.binkPresenter && !this.binkPresenter.isDestroyed ? this.binkPresenter : null;
-
-    if (bridge && typeof bridge.setPresentationFormat === 'function') {
-      try {
-        bridge.setPresentationFormat(targetFormat);
-      } catch (_) {
-        // Fall through to presenter sync / owned rebuild if bridge update fails.
-      }
-    }
-    if (
-      presenter &&
-      typeof presenter.setPresentationFormat === 'function' &&
-      presenter.presentationFormat !== targetFormat
-    ) {
-      try {
-        presenter.setPresentationFormat(targetFormat);
-      } catch (_) {
-        // Fall through to owned rebuild if presenter update fails.
-      }
-    }
-
-    // Fallback for custom/legacy presenters without setPresentationFormat():
-    // tear down owned bridge + presenter so _ensureSplashBridge() recreates them for targetFormat.
-    if (
-      this._ownsBinkPresenter &&
-      this.binkPresenter &&
-      typeof this.binkPresenter.presentationFormat === 'string' &&
-      this.binkPresenter.presentationFormat !== targetFormat
-    ) {
-      if (this.splashFrameBridge && this._ownsSplashFrameBridge) {
-        try {
-          if (typeof this.splashFrameBridge.destroy === 'function') {
-            this.splashFrameBridge.destroy();
-          }
-        } catch (_) {
-          // Ignore teardown errors when reconciling canvas format.
-        }
-        this.splashFrameBridge = null;
-        this._ownsSplashFrameBridge = false;
-      }
-      try {
-        if (typeof this.binkPresenter.destroy === 'function') {
-          this.binkPresenter.destroy();
-        }
-      } catch (_) {
-        // Ignore teardown errors when reconciling canvas format.
-      }
-      this.binkPresenter = null;
-      this._ownsBinkPresenter = false;
-    }
+    return this._presentSurface.syncBinkPresentationFormat(this, targetFormat);
   }
 
   _ensureSplashBridge() {
-    if (this._destroyed) {
-      return null;
-    }
-    if (this.splashFrameBridge) {
-      if (this.splashFrameBridge.isDestroyed) {
-        return null;
-      }
-      if (!this.binkPresenter && this.splashFrameBridge.presenter) {
-        this.binkPresenter = this.splashFrameBridge.presenter;
-      }
-      this._syncBinkPresentationFormat(this.format);
-      if (this.splashFrameBridge && !this.splashFrameBridge.isDestroyed) {
-        return this.splashFrameBridge;
-      }
-    }
-    if (this._splashBridgeExplicitlyDisabled && !this.binkPresenter) {
-      return null;
-    }
-    if (this.binkPresenter) {
-      this._syncBinkPresentationFormat(this.format);
-    }
-    if (!this.binkPresenter) {
-      if (!this.device || typeof this.device.createTexture !== 'function') {
-        return null;
-      }
-      const BinkCtor = this._resolveBinkPresenterCtor();
-      if (!BinkCtor) {
-        return null;
-      }
-      this.binkPresenter = new BinkCtor({
-        ...(this._binkPresenterOptions || {}),
-        presentationFormat: this.format,
-        device: this.device,
-      });
-      this._ownsBinkPresenter = true;
-    }
-    if (!this._splashBridgeExplicitlyDisabled) {
-      const BridgeCtor = this._resolveSplashFrameBridgeCtor();
-      if (BridgeCtor) {
-        const bridgeOpts = {
-          ...(this._splashBridgeOptions || {}),
-          presentationFormat: this.format,
-          device: this.device,
-          presenter: this.binkPresenter,
-        };
-        if (this._binkPresenterOptions) {
-          if (
-            bridgeOpts.chromaOrder === undefined &&
-            this._binkPresenterOptions.chromaOrder !== undefined
-          ) {
-            bridgeOpts.chromaOrder = this._binkPresenterOptions.chromaOrder;
-          }
-          if (
-            bridgeOpts.loadOp === undefined &&
-            this._binkPresenterOptions.loadOp !== undefined
-          ) {
-            bridgeOpts.loadOp = this._binkPresenterOptions.loadOp;
-          }
-        }
-        const userOnFirstPresent =
-          typeof bridgeOpts.onFirstPresent === 'function' ? bridgeOpts.onFirstPresent : null;
-        bridgeOpts.onFirstPresent = (info) => {
-          this._notifyFirstPresent({
-            ...info,
-            framesPresented: this.frameCount + 1,
-          });
-          if (userOnFirstPresent) {
-            try {
-              userOnFirstPresent(info);
-            } catch (_) {
-              // User callback failures must not break presentation.
-            }
-          }
-        };
-        if (this._requireNonBlackFrame) {
-          if (bridgeOpts.requireNonBlackPixels === undefined) {
-            bridgeOpts.requireNonBlackPixels = true;
-          }
-          if (bridgeOpts.minVisibleLuma === undefined) {
-            bridgeOpts.minVisibleLuma = this._minVisibleLuma;
-          }
-          if (bridgeOpts.minVisiblePixels === undefined) {
-            bridgeOpts.minVisiblePixels = this._minVisiblePixels;
-          }
-          const userOnFirstVisible =
-            typeof bridgeOpts.onFirstVisibleFrame === 'function'
-              ? bridgeOpts.onFirstVisibleFrame
-              : null;
-          bridgeOpts.onFirstVisibleFrame = (info) => {
-            const visibleTs = this._getNowMs();
-            const firstPresentMs = this._firstPresentMs !== null ? this._firstPresentMs : visibleTs;
-            const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-            const infoLuma =
-              info && typeof info.maxLuma === 'number' && Number.isFinite(info.maxLuma)
-                ? info.maxLuma
-                : info &&
-                    typeof info.lastSampledMaxLuma === 'number' &&
-                    Number.isFinite(info.lastSampledMaxLuma)
-                  ? info.lastSampledMaxLuma
-                  : info &&
-                      typeof info.sampledMaxLuma === 'number' &&
-                      Number.isFinite(info.sampledMaxLuma)
-                    ? info.sampledMaxLuma
-                    : null;
-            if (infoLuma !== null) {
-              this._lastSampledMaxLuma = Math.max(0, Math.min(255, Math.floor(infoLuma)));
-            }
-            if (
-              info &&
-              typeof info.suppressedBlackFrames === 'number' &&
-              Number.isFinite(info.suppressedBlackFrames)
-            ) {
-              this._suppressedBlackFrames = Math.max(
-                this._suppressedBlackFrames,
-                Math.floor(info.suppressedBlackFrames)
-              );
-            }
-            if (!this._firstVisibleFrameNotified) {
-              this._firstVisibleFrameMs = visibleTs;
-              this._blackLoadingMs = blackLoadingMs;
-              this._notifyFirstVisibleFrame({
-                type: 'first-visible-frame',
-                firstVisibleFrame: true,
-                firstVisibleFrameMs: visibleTs,
-                firstPresentMs,
-                blackLoadingMs,
-                presentCount: this._presentCount,
-                realPackDrawsThisFrame: 0,
-                fallbackDrawsThisFrame: 0,
-                drawsThisFrame: 0,
-                source: (info && info.source) || 'bink2',
-                maxLuma: this._lastSampledMaxLuma,
-                suppressedBlackFrames: this._suppressedBlackFrames,
-                gpuAdapter: this._gpuAdapter,
-              });
-            }
-            if (userOnFirstVisible) {
-              try {
-                userOnFirstVisible(info);
-              } catch (_) {
-                // User callback failures must not break presentation.
-              }
-            }
-          };
-        }
-        this.splashFrameBridge = new BridgeCtor(bridgeOpts);
-        this._ownsSplashFrameBridge = true;
-      }
-    }
-    return this.splashFrameBridge;
+    return this._presentSurface.ensureSplashBridge(this);
   }
 
   _resolveSplashTargetSize(swapTexture, framePayload, extraOptions) {
-    const extImage =
-      framePayload && (framePayload.image || framePayload.imageBitmap || framePayload.bitmap);
-    const canvas = this.ctx && this.ctx.canvas;
-    const width =
-      pickPositiveIntDim(extraOptions && extraOptions.targetWidth) ||
-      pickPositiveIntDim(framePayload && framePayload.targetWidth) ||
-      pickPositiveIntDim(swapTexture && swapTexture.width) ||
-      pickPositiveIntDim(this._viewportWidth) ||
-      pickPositiveIntDim(canvas && canvas.width) ||
-      pickPositiveIntDim(framePayload && framePayload.width) ||
-      pickPositiveIntDim(extImage && extImage.width) ||
-      1280;
-    const height =
-      pickPositiveIntDim(extraOptions && extraOptions.targetHeight) ||
-      pickPositiveIntDim(framePayload && framePayload.targetHeight) ||
-      pickPositiveIntDim(swapTexture && swapTexture.height) ||
-      pickPositiveIntDim(this._viewportHeight) ||
-      pickPositiveIntDim(canvas && canvas.height) ||
-      pickPositiveIntDim(framePayload && framePayload.height) ||
-      pickPositiveIntDim(extImage && extImage.height) ||
-      720;
-    const out = this._splashTargetSizeScratch;
-    out.width = width;
-    out.height = height;
-    return out;
+    return this._presentSurface.resolveSplashTargetSize(this, swapTexture, framePayload, extraOptions);
   }
 
-  /**
-   * Present an RGBA8, YUV420P/YUVA420P, ImageBitmap, or diagnostic splash/Bink2 frame
-   * onto the WebGPU swapchain via SplashFrameBridge -> BinkVideoPresenter.
-   *
-   * @param {object} framePayload
-   * @param {{ nowMs?: number, respectPacing?: boolean, targetWidth?: number, targetHeight?: number }} [options]
-   */
   presentSplashFrame(framePayload, options = {}) {
-    const requestedFrameIndex =
-      framePayload && typeof framePayload === 'object' && Number.isInteger(framePayload.frameIndex)
-        ? framePayload.frameIndex
-        : null;
-
-    if (this._destroyed) {
-      return {
-        ok: false,
-        presented: false,
-        reason: 'destroyed',
-        error: 'WgpuCommandProcessor has been destroyed',
-        frameIndex: requestedFrameIndex,
-        framesPresented: this.frameCount,
-        splashFramesPresented: this._splashFramesPresented,
-        firstPresent: false,
-      };
-    }
-
-    if (!this.device || !this.ctx || typeof this.ctx.getCurrentTexture !== 'function') {
-      return {
-        ok: false,
-        presented: false,
-        reason: 'not-ready',
-        error: 'WebGPU device or swapchain context is not ready',
-        frameIndex: requestedFrameIndex,
-        framesPresented: this.frameCount,
-        splashFramesPresented: this._splashFramesPresented,
-        firstPresent: false,
-      };
-    }
-
-    if (!framePayload || typeof framePayload !== 'object') {
-      return {
-        ok: false,
-        presented: false,
-        reason: 'invalid-frame',
-        error: 'presentSplashFrame requires a frame payload object',
-        frameIndex: null,
-        framesPresented: this.frameCount,
-        splashFramesPresented: this._splashFramesPresented,
-        firstPresent: false,
-      };
-    }
-
-    const opts = options && typeof options === 'object' ? options : {};
-
-    try {
-      const bridge = this._ensureSplashBridge();
-      const presenter =
-        this.binkPresenter || (bridge && bridge.presenter ? bridge.presenter : null);
-
-      if (!bridge && !presenter) {
-        return {
-          ok: false,
-          presented: false,
-          reason: 'presenter-unavailable',
-          error: 'BinkVideoPresenter / SplashFrameBridge unavailable',
-          frameIndex: requestedFrameIndex,
-          framesPresented: this.frameCount,
-          splashFramesPresented: this._splashFramesPresented,
-          firstPresent: false,
-        };
-      }
-
-      if (
-        bridge &&
-        !presenter &&
-        !bridge._BinkVideoPresenterCtor &&
-        !this._resolveBinkPresenterCtor()
-      ) {
-        return {
-          ok: false,
-          presented: false,
-          reason: 'presenter-unavailable',
-          error: 'BinkVideoPresenter unavailable',
-          frameIndex: requestedFrameIndex,
-          framesPresented: this.frameCount,
-          splashFramesPresented: this._splashFramesPresented,
-          firstPresent: false,
-        };
-      }
-
-      const swapTexture = this.ctx.getCurrentTexture();
-      const targetView =
-        swapTexture && typeof swapTexture.createView === 'function'
-          ? swapTexture.createView()
-          : swapTexture;
-      if (!targetView || typeof targetView !== 'object') {
-        return {
-          ok: false,
-          presented: false,
-          reason: 'not-ready',
-          error: 'Swapchain texture view unavailable',
-          frameIndex: requestedFrameIndex,
-          framesPresented: this.frameCount,
-          splashFramesPresented: this._splashFramesPresented,
-          firstPresent: false,
-        };
-      }
-
-      const { width: targetWidth, height: targetHeight } = this._resolveSplashTargetSize(
-        swapTexture,
-        framePayload,
-        opts
-      );
-
-      const externalImage =
-        framePayload.image ||
-        framePayload.imageBitmap ||
-        framePayload.bitmap ||
-        (isExternalImageLike(framePayload) ? framePayload : null);
-      const isDiagnostic =
-        framePayload.diagnostic === true ||
-        (framePayload.source === 'diagnostic' &&
-          !framePayload.planes &&
-          !framePayload.rgba &&
-          !framePayload.data &&
-          !externalImage);
-
-      const explicitNowMs =
-        typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs)
-          ? opts.nowMs
-          : typeof framePayload.nowMs === 'number' && Number.isFinite(framePayload.nowMs)
-            ? framePayload.nowMs
-            : null;
-      const respectPacing =
-        explicitNowMs !== null ||
-        opts.respectPacing === true ||
-        framePayload.respectPacing === true;
-
-      let renderNowMs = explicitNowMs;
-      if (!respectPacing) {
-        const targetFps =
-          presenter && typeof presenter.targetFps === 'number' && presenter.targetFps > 0
-            ? presenter.targetFps
-            : 30;
-        const minStepMs = 1000 / targetFps + 1;
-        const baseNow =
-          typeof framePayload.timestampMs === 'number' && Number.isFinite(framePayload.timestampMs)
-            ? framePayload.timestampMs
-            : typeof performance !== 'undefined' && typeof performance.now === 'function'
-              ? performance.now()
-              : Date.now();
-        const lastAdv =
-          presenter && typeof presenter._lastAdvanceMs === 'number'
-            ? presenter._lastAdvanceMs
-            : this._lastSplashPresentMs;
-        renderNowMs =
-          lastAdv !== null && Number.isFinite(lastAdv)
-            ? Math.max(baseNow, lastAdv + minStepMs)
-            : baseNow;
-      }
-
-      const requestedChromaOrder = normalizeBinkChromaOrderInput(
-        opts.chromaOrder !== undefined ? opts.chromaOrder : framePayload.chromaOrder
-      );
-      const requestedLoadOp = normalizeBinkLoadOpInput(
-        opts.loadOp !== undefined ? opts.loadOp : framePayload.loadOp
-      );
-      const requestedColorRange =
-        opts.colorRange !== undefined ? opts.colorRange : framePayload.colorRange;
-
-      if (bridge) {
-        const activePresenter =
-          presenter ||
-          (typeof bridge._ensurePresenter === 'function' ? bridge._ensurePresenter(this.device) : null);
-        if (requestedChromaOrder !== null) {
-          if (typeof bridge.setChromaOrder === 'function') {
-            bridge.setChromaOrder(requestedChromaOrder);
-          }
-          if (activePresenter && typeof activePresenter.setChromaOrder === 'function') {
-            activePresenter.setChromaOrder(requestedChromaOrder);
-          }
-        }
-        if (requestedLoadOp !== null) {
-          if (typeof bridge.setLoadOp === 'function') {
-            bridge.setLoadOp(requestedLoadOp);
-          }
-          if (activePresenter && typeof activePresenter.setLoadOp === 'function') {
-            activePresenter.setLoadOp(requestedLoadOp);
-          }
-        }
-
-        let pushed;
-        if (externalImage) {
-          const extOpts = {};
-          if (framePayload.width !== undefined) extOpts.width = framePayload.width;
-          if (framePayload.height !== undefined) extOpts.height = framePayload.height;
-          if (framePayload.timestampMs !== undefined) extOpts.timestampMs = framePayload.timestampMs;
-          if (framePayload.frameIndex !== undefined) extOpts.frameIndex = framePayload.frameIndex;
-          if (requestedLoadOp !== null) extOpts.loadOp = requestedLoadOp;
-          pushed = bridge.pushExternalImage(externalImage, extOpts);
-        } else if (isDiagnostic) {
-          const diagW =
-            typeof framePayload.width === 'number' && framePayload.width > 0
-              ? Math.floor(framePayload.width)
-              : targetWidth;
-          const diagH =
-            typeof framePayload.height === 'number' && framePayload.height > 0
-              ? Math.floor(framePayload.height)
-              : targetHeight;
-          const diagOpts = {
-            timestampMs: framePayload.timestampMs,
-          };
-          if (requestedLoadOp !== null) diagOpts.loadOp = requestedLoadOp;
-          pushed = bridge.pushDiagnosticFrame(diagW, diagH, framePayload.frameIndex, diagOpts);
-        } else {
-          const format = normalizeSplashPixelFormat(framePayload.format, framePayload);
-          const rawPlanes =
-            framePayload.planes && typeof framePayload.planes === 'object'
-              ? framePayload.planes
-              : {};
-          let planes;
-          if (format === 'rgba8') {
-            planes = {
-              rgba:
-                rawPlanes.rgba !== undefined
-                  ? rawPlanes.rgba
-                  : rawPlanes.data !== undefined
-                    ? rawPlanes.data
-                    : framePayload.rgba !== undefined
-                      ? framePayload.rgba
-                      : framePayload.data,
-            };
-          } else if (format === 'nv12') {
-            planes = {
-              y:
-                rawPlanes.y !== undefined
-                  ? rawPlanes.y
-                  : rawPlanes.yPlane !== undefined
-                    ? rawPlanes.yPlane
-                    : framePayload.y !== undefined
-                      ? framePayload.y
-                      : framePayload.yPlane,
-              uv:
-                rawPlanes.uv !== undefined
-                  ? rawPlanes.uv
-                  : rawPlanes.uvPlane !== undefined
-                    ? rawPlanes.uvPlane
-                    : framePayload.uv !== undefined
-                      ? framePayload.uv
-                      : framePayload.uvPlane,
-            };
-          } else {
-            planes = {
-              y: rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y,
-              u: rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u,
-              v: rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v,
-            };
-            if (planes.u === undefined && (rawPlanes.cr !== undefined || framePayload.cr !== undefined)) {
-              planes.cr = rawPlanes.cr !== undefined ? rawPlanes.cr : framePayload.cr;
-            }
-            if (planes.v === undefined && (rawPlanes.cb !== undefined || framePayload.cb !== undefined)) {
-              planes.cb = rawPlanes.cb !== undefined ? rawPlanes.cb : framePayload.cb;
-            }
-            if (format === 'yuva420p') {
-              planes.a = rawPlanes.a !== undefined ? rawPlanes.a : framePayload.a;
-            }
-          }
-          const rawFrameDesc = {
-            width: framePayload.width,
-            height: framePayload.height,
-            format,
-            planes,
-            timestampMs: framePayload.timestampMs,
-            colorSpace: framePayload.colorSpace,
-            source: framePayload.source,
-            frameIndex: framePayload.frameIndex,
-          };
-          if (requestedColorRange !== undefined) {
-            rawFrameDesc.colorRange = requestedColorRange;
-          }
-          if (requestedChromaOrder !== null) {
-            rawFrameDesc.chromaOrder = requestedChromaOrder;
-          }
-          if (requestedLoadOp !== null) {
-            rawFrameDesc.loadOp = requestedLoadOp;
-          }
-          if (framePayload.yStride !== undefined) {
-            rawFrameDesc.yStride = framePayload.yStride;
-          }
-          if (framePayload.uvStride !== undefined) {
-            rawFrameDesc.uvStride = framePayload.uvStride;
-          }
-          if (framePayload.aStride !== undefined) {
-            rawFrameDesc.aStride = framePayload.aStride;
-          }
-          if (framePayload.strideBytes !== undefined) {
-            rawFrameDesc.strideBytes = framePayload.strideBytes;
-          }
-          if (framePayload.zeroCopy !== undefined) {
-            rawFrameDesc.zeroCopy = framePayload.zeroCopy;
-          }
-          pushed = bridge.pushRawFrame(rawFrameDesc);
-        }
-
-        const renderResult = bridge.renderFrame(
-          this.device,
-          targetView,
-          targetWidth,
-          targetHeight,
-          renderNowMs !== null ? renderNowMs : undefined
-        );
-
-        if (!this.binkPresenter && bridge.presenter) {
-          this.binkPresenter = bridge.presenter;
-        }
-
-        if (renderResult && renderResult.presented) {
-          if (renderNowMs !== null) {
-            this._lastSplashPresentMs = renderNowMs;
-          }
-          const splashSceneTransition =
-            this._pendingSceneTransition ||
-            (this._lastPresentSource !== null && this._lastPresentSource !== 'splash');
-          const splashResChanged =
-            this._lastPresentWidth > 0 &&
-            targetWidth > 0 &&
-            (targetWidth !== this._lastPresentWidth || targetHeight !== this._lastPresentHeight);
-          this._pendingSceneTransition = false;
-          this._lastPresentSource = 'splash';
-          if (targetWidth > 0 && targetHeight > 0) {
-            this._lastPresentWidth = targetWidth;
-            this._lastPresentHeight = targetHeight;
-          }
-          if (splashSceneTransition || splashResChanged) {
-            this.trimTransientMemory({ maxIdleFrames: this._oversizedRtReclaimIdleFrames });
-          }
-          const prevFrameCount = this.frameCount;
-          this.frameCount += 1;
-          this._splashFramesPresented += 1;
-          const isFirstPresent = prevFrameCount === 0;
-          if (isFirstPresent) {
-            this._notifyFirstPresent({
-              frameIndex: renderResult.frameIndex,
-              framesPresented: this.frameCount,
-              width: renderResult.width,
-              height: renderResult.height,
-              source: renderResult.source || 'splash',
-              timestampMs: renderResult.timestampMs,
-            });
-          }
-          const hasBinkYuvPlanes = Boolean(
-            framePayload &&
-              typeof framePayload === 'object' &&
-              ((framePayload.planes &&
-                typeof framePayload.planes === 'object' &&
-                (framePayload.planes.y !== undefined ||
-                  framePayload.planes.yPlane !== undefined)) ||
-                framePayload.y !== undefined ||
-                framePayload.yPlane !== undefined)
-          );
-          if (
-            !this._firstVisibleFrameNotified &&
-            (this._requireNonBlackFrame ||
-              (this._requireNonBlackFrameExplicit !== false && hasBinkYuvPlanes))
-          ) {
-            if (
-              typeof renderResult.lastSampledMaxLuma === 'number' &&
-              Number.isFinite(renderResult.lastSampledMaxLuma)
-            ) {
-              this._lastSampledMaxLuma = Math.max(
-                0,
-                Math.min(255, Math.floor(renderResult.lastSampledMaxLuma))
-              );
-            }
-            if (
-              typeof renderResult.suppressedBlackFrames === 'number' &&
-              Number.isFinite(renderResult.suppressedBlackFrames)
-            ) {
-              this._suppressedBlackFrames = Math.max(
-                this._suppressedBlackFrames,
-                Math.floor(renderResult.suppressedBlackFrames)
-              );
-            }
-            if (renderResult.suppressedBlackFrame === true) {
-              if (this._suppressedBlackFrames === 0) {
-                this._suppressedBlackFrames = 1;
-              }
-            } else {
-              const bridgeAlreadyVerified = Boolean(
-                bridge &&
-                  bridge.requireNonBlackPixels === true &&
-                  (renderResult.firstVisibleFrameEmitted === true ||
-                    renderResult.firstVisibleFrame === true)
-              );
-              const splashCheck = bridgeAlreadyVerified
-                ? { evaluated: true, visible: true, maxLuma: this._lastSampledMaxLuma }
-                : isDiagnostic && this._requireNonBlackFrame
-                  ? { evaluated: true, visible: true, maxLuma: 235 }
-                  : this._evaluateNonBlackLuminance(
-                      framePayload,
-                      renderResult.width || targetWidth,
-                      renderResult.height || targetHeight
-                    );
-              if (splashCheck.evaluated) {
-                this._lastSampledMaxLuma = Math.max(
-                  0,
-                  Math.min(255, Math.floor(splashCheck.maxLuma || 0))
-                );
-              }
-              if (splashCheck.visible) {
-                const visibleTs = this._getNowMs();
-                const firstPresentMs =
-                  this._firstPresentMs !== null ? this._firstPresentMs : visibleTs;
-                const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-                this._firstVisibleFrameMs = visibleTs;
-                this._blackLoadingMs = blackLoadingMs;
-                this._notifyFirstVisibleFrame({
-                  type: 'first-visible-frame',
-                  firstVisibleFrame: true,
-                  firstVisibleFrameMs: visibleTs,
-                  firstPresentMs,
-                  blackLoadingMs,
-                  presentCount: this._presentCount,
-                  realPackDrawsThisFrame: 0,
-                  fallbackDrawsThisFrame: 0,
-                  drawsThisFrame: 0,
-                  source: renderResult.source || 'bink2',
-                  maxLuma: this._lastSampledMaxLuma,
-                  suppressedBlackFrames: this._suppressedBlackFrames,
-                  gpuAdapter: this._gpuAdapter,
-                });
-              } else if (this._requireNonBlackFrame || splashCheck.evaluated) {
-                this._suppressedBlackFrames += 1;
-              }
-            }
-          }
-          const finalPresenter = this.binkPresenter || bridge.presenter || null;
-          return {
-            ok: true,
-            presented: true,
-            reason: 'ok',
-            frameIndex: renderResult.frameIndex,
-            framesPresented: this.frameCount,
-            splashFramesPresented: this._splashFramesPresented,
-            firstPresent: isFirstPresent,
-            width: renderResult.width,
-            height: renderResult.height,
-            targetWidth,
-            targetHeight,
-            source: renderResult.source,
-            viewport: renderResult.viewport || null,
-            timestampMs: renderResult.timestampMs,
-            chromaOrder:
-              finalPresenter && typeof finalPresenter.chromaOrder === 'string'
-                ? finalPresenter.chromaOrder
-                : requestedChromaOrder,
-            loadOp:
-              finalPresenter && typeof finalPresenter.loadOp === 'string'
-                ? finalPresenter.loadOp
-                : requestedLoadOp,
-          };
-        }
-
-        return {
-          ok: false,
-          presented: false,
-          reason: (renderResult && renderResult.reason) || 'not-presented',
-          frameIndex:
-            pushed && pushed.frameIndex !== undefined ? pushed.frameIndex : requestedFrameIndex,
-          framesPresented: this.frameCount,
-          splashFramesPresented: this._splashFramesPresented,
-          firstPresent: false,
-          queueDepth: renderResult && renderResult.queueDepth !== undefined ? renderResult.queueDepth : 0,
-        };
-      }
-
-      // Direct BinkVideoPresenter fallback when SplashFrameBridge is disabled/unavailable
-      // but an explicit BinkVideoPresenter instance was injected.
-      if (requestedLoadOp !== null && typeof presenter.setLoadOp === 'function') {
-        presenter.setLoadOp(requestedLoadOp);
-      }
-
-      const format = normalizeSplashPixelFormat(framePayload.format, framePayload);
-      const rawPlanes =
-        framePayload.planes && typeof framePayload.planes === 'object' ? framePayload.planes : {};
-      const width =
-        framePayload.width !== undefined
-          ? framePayload.width
-          : externalImage && externalImage.width;
-      const height =
-        framePayload.height !== undefined
-          ? framePayload.height
-          : externalImage && externalImage.height;
-
-      if (format === 'rgba8') {
-        if (requestedChromaOrder !== null && typeof presenter.setChromaOrder === 'function') {
-          presenter.setChromaOrder(requestedChromaOrder);
-        }
-        const rgba =
-          rawPlanes.rgba !== undefined
-            ? rawPlanes.rgba
-            : rawPlanes.data !== undefined
-              ? rawPlanes.data
-              : framePayload.rgba !== undefined
-                ? framePayload.rgba
-                : framePayload.data !== undefined
-                  ? framePayload.data
-                  : externalImage && externalImage.data;
-        if (framePayload.strideBytes !== undefined) {
-          presenter.uploadRgbaFrame(rgba, width, height, { strideBytes: framePayload.strideBytes });
-        } else {
-          presenter.uploadRgbaFrame(rgba, width, height);
-        }
-      } else if (format === 'nv12' && typeof presenter.uploadNv12Frame === 'function') {
-        const nv12 = {
-          y:
-            rawPlanes.y !== undefined
-              ? rawPlanes.y
-              : rawPlanes.yPlane !== undefined
-                ? rawPlanes.yPlane
-                : framePayload.y !== undefined
-                  ? framePayload.y
-                  : framePayload.yPlane,
-          uv:
-            rawPlanes.uv !== undefined
-              ? rawPlanes.uv
-              : rawPlanes.uvPlane !== undefined
-                ? rawPlanes.uvPlane
-                : framePayload.uv !== undefined
-                  ? framePayload.uv
-                  : framePayload.uvPlane,
-          width,
-          height,
-        };
-        if (framePayload.yStride !== undefined) nv12.yStride = framePayload.yStride;
-        if (framePayload.uvStride !== undefined) nv12.uvStride = framePayload.uvStride;
-        if (framePayload.colorSpace) nv12.colorSpace = framePayload.colorSpace;
-        if (requestedColorRange !== undefined) nv12.colorRange = requestedColorRange;
-        if (requestedChromaOrder !== null) nv12.chromaOrder = requestedChromaOrder;
-        presenter.uploadNv12Frame(nv12);
-      } else {
-        const yuv = {
-          y: rawPlanes.y !== undefined ? rawPlanes.y : framePayload.y,
-          u: rawPlanes.u !== undefined ? rawPlanes.u : framePayload.u,
-          v: rawPlanes.v !== undefined ? rawPlanes.v : framePayload.v,
-          width,
-          height,
-        };
-        if (format === 'yuva420p') {
-          yuv.a = rawPlanes.a !== undefined ? rawPlanes.a : framePayload.a;
-        }
-        if (framePayload.yStride !== undefined) yuv.yStride = framePayload.yStride;
-        if (framePayload.uvStride !== undefined) yuv.uvStride = framePayload.uvStride;
-        if (framePayload.uStride !== undefined) yuv.uStride = framePayload.uStride;
-        if (framePayload.vStride !== undefined) yuv.vStride = framePayload.vStride;
-        if (framePayload.aStride !== undefined) yuv.aStride = framePayload.aStride;
-        if (framePayload.colorSpace) {
-          yuv.colorSpace = framePayload.colorSpace;
-        }
-        if (requestedColorRange !== undefined) {
-          yuv.colorRange = requestedColorRange;
-        }
-        if (requestedChromaOrder !== null) {
-          yuv.chromaOrder = requestedChromaOrder;
-        }
-        presenter.uploadYuv420Frame(yuv);
-      }
-
-      const encoder = this.device.createCommandEncoder(BINK_ENCODER_DESC);
-      const directPresentOpts = this._binkDirectPresentOptsScratch;
-      let hasDirectPresentOpts = false;
-      if (requestedLoadOp !== null) {
-        directPresentOpts.loadOp = requestedLoadOp;
-        hasDirectPresentOpts = true;
-      } else if (directPresentOpts.loadOp !== undefined) {
-        delete directPresentOpts.loadOp;
-      }
-      const clearColorOpt =
-        opts.clearColor !== undefined ? opts.clearColor : framePayload.clearColor;
-      if (clearColorOpt !== undefined) {
-        directPresentOpts.clearColor = clearColorOpt;
-        hasDirectPresentOpts = true;
-      } else if (directPresentOpts.clearColor !== undefined) {
-        delete directPresentOpts.clearColor;
-      }
-      const opacityOpt = opts.opacity !== undefined ? opts.opacity : framePayload.opacity;
-      if (opacityOpt !== undefined) {
-        directPresentOpts.opacity = opacityOpt;
-        hasDirectPresentOpts = true;
-      } else if (directPresentOpts.opacity !== undefined) {
-        delete directPresentOpts.opacity;
-      }
-      const presentResult = hasDirectPresentOpts
-        ? presenter.presentFrame(encoder, targetView, targetWidth, targetHeight, directPresentOpts)
-        : presenter.presentFrame(encoder, targetView, targetWidth, targetHeight);
-      if (this.device.queue && typeof this.device.queue.submit === 'function') {
-        const cmdBuf = encoder && typeof encoder.finish === 'function' ? encoder.finish() : encoder;
-        const submitStartMs = this._gpuStallWarnMs > 0 ? this._getNowMs() : 0;
-        this.device.queue.submit([cmdBuf]);
-        if (this._gpuStallWarnMs > 0) {
-          this._maybeWarnGpuStall('queue.submit', submitStartMs, null, 1, 0);
-        }
-      }
-
-      if (presentResult && presentResult.presented) {
-        const frameIndex =
-          requestedFrameIndex !== null ? requestedFrameIndex : this._splashFramesPresented;
-        const prevFrameCount = this.frameCount;
-        this.frameCount += 1;
-        this._splashFramesPresented += 1;
-        const isFirstPresent = prevFrameCount === 0;
-        const timestampMs =
-          typeof framePayload.timestampMs === 'number' && Number.isFinite(framePayload.timestampMs)
-            ? framePayload.timestampMs
-            : renderNowMs !== null
-              ? renderNowMs
-              : Date.now();
-        if (isFirstPresent) {
-          this._notifyFirstPresent({
-            frameIndex,
-            framesPresented: this.frameCount,
-            width,
-            height,
-            source: framePayload.source || 'raw',
-            timestampMs,
-          });
-        }
-        const hasDirectBinkYuvPlanes = Boolean(
-          framePayload &&
-            typeof framePayload === 'object' &&
-            ((framePayload.planes &&
-              typeof framePayload.planes === 'object' &&
-              (framePayload.planes.y !== undefined ||
-                framePayload.planes.yPlane !== undefined)) ||
-              framePayload.y !== undefined ||
-              framePayload.yPlane !== undefined)
-        );
-        if (
-          !this._firstVisibleFrameNotified &&
-          (this._requireNonBlackFrame ||
-            (this._requireNonBlackFrameExplicit !== false && hasDirectBinkYuvPlanes))
-        ) {
-          const directCheck =
-            isDiagnostic && this._requireNonBlackFrame
-              ? { evaluated: true, visible: true, maxLuma: 235 }
-              : this._evaluateNonBlackLuminance(framePayload, width, height);
-          if (directCheck.evaluated) {
-            this._lastSampledMaxLuma = Math.max(
-              0,
-              Math.min(255, Math.floor(directCheck.maxLuma || 0))
-            );
-          }
-          if (directCheck.visible) {
-            const visibleTs = this._getNowMs();
-            const firstPresentMs =
-              this._firstPresentMs !== null ? this._firstPresentMs : visibleTs;
-            const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-            this._firstVisibleFrameMs = visibleTs;
-            this._blackLoadingMs = blackLoadingMs;
-            this._notifyFirstVisibleFrame({
-              type: 'first-visible-frame',
-              firstVisibleFrame: true,
-              firstVisibleFrameMs: visibleTs,
-              firstPresentMs,
-              blackLoadingMs,
-              presentCount: this._presentCount,
-              realPackDrawsThisFrame: 0,
-              fallbackDrawsThisFrame: 0,
-              drawsThisFrame: 0,
-              source: framePayload.source || 'bink2',
-              maxLuma: this._lastSampledMaxLuma,
-              suppressedBlackFrames: this._suppressedBlackFrames,
-              gpuAdapter: this._gpuAdapter,
-            });
-          } else if (this._requireNonBlackFrame || directCheck.evaluated) {
-            this._suppressedBlackFrames += 1;
-          }
-        }
-        return {
-          ok: true,
-          presented: true,
-          reason: 'ok',
-          frameIndex,
-          framesPresented: this.frameCount,
-          splashFramesPresented: this._splashFramesPresented,
-          firstPresent: isFirstPresent,
-          width,
-          height,
-          targetWidth,
-          targetHeight,
-          source: framePayload.source || 'raw',
-          viewport: presentResult.viewport || null,
-          timestampMs,
-          chromaOrder:
-            presentResult.chromaOrder !== undefined
-              ? presentResult.chromaOrder
-              : typeof presenter.chromaOrder === 'string'
-                ? presenter.chromaOrder
-                : requestedChromaOrder,
-          loadOp:
-            presentResult.loadOp !== undefined
-              ? presentResult.loadOp
-              : typeof presenter.loadOp === 'string'
-                ? presenter.loadOp
-                : requestedLoadOp,
-        };
-      }
-
-      return {
-        ok: false,
-        presented: false,
-        reason: 'not-presented',
-        frameIndex: requestedFrameIndex,
-        framesPresented: this.frameCount,
-        splashFramesPresented: this._splashFramesPresented,
-        firstPresent: false,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        presented: false,
-        reason: 'error',
-        error: String(err),
-        frameIndex: requestedFrameIndex,
-        framesPresented: this.frameCount,
-        splashFramesPresented: this._splashFramesPresented,
-        firstPresent: false,
-      };
-    }
+    return this._presentSurface.presentSplashFrame(this, framePayload, options);
   }
 
   /** G66: the runtime's memory, where read-back results are written. */
@@ -7702,92 +6188,11 @@ class WgpuCommandProcessor {
   }
 
   _recordReadbackCopy(pc, req) {
-    pc.endPass();
-    const entry = { req, staging: null, layout: null };
-    this._recordedReadbacks.push(entry);
-    const encoder = pc.encoder;
-    const usage =
-      (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.MAP_READ : BUFFER_USAGE.MAP_READ) |
-      (typeof GPUBufferUsage !== 'undefined' ? GPUBufferUsage.COPY_DST : BUFFER_USAGE.COPY_DST);
-    if (req.kind === 'buffer') {
-      const src = this.buffers.get(req.bufferId);
-      if (!src || !encoder) return;
-      const layout = readbackStagingLayout(req);
-      if (typeof src.size === 'number' && layout.copyOffset + layout.stagingSize > src.size) {
-        layout.stagingSize = Math.max(0, src.size - layout.copyOffset) & ~3;
-      }
-      if (layout.stagingSize <= 0 || layout.skip + req.size > layout.stagingSize) return;
-      const staging = this.device.createBuffer({ size: layout.stagingSize, usage });
-      encoder.copyBufferToBuffer(src, layout.copyOffset, staging, 0, layout.stagingSize);
-      entry.staging = staging;
-      entry.layout = layout;
-      return;
-    }
-    const tex = this.textures.get(req.textureId);
-    if (!tex || !encoder) return;
-    const layout = readbackStagingLayout(req, textureFormatBlockHeight(tex.format));
-    if (!(layout.rowBytes > 0) || layout.rowBytes > req.bytesPerRow) return;
-    const staging = this.device.createBuffer({ size: layout.stagingSize, usage });
-    encoder.copyTextureToBuffer(
-      { texture: tex, mipLevel: req.mipLevel, origin: { x: req.originX, y: req.originY, z: req.originZ } },
-      { buffer: staging, bytesPerRow: layout.stagingRow, rowsPerImage: layout.stagingRowsPerImage },
-      { width: req.width, height: req.height, depthOrArrayLayers: Math.max(1, req.depthOrLayers) }
-    );
-    entry.staging = staging;
-    entry.layout = layout;
+    return this._presentSurface.recordReadbackCopy(this, pc, req);
   }
 
-  /** After the frame's submit: map every staging buffer, then deliver (or fail) each read-back. */
   _startRecordedReadbacks(submitted) {
-    const entries = this._recordedReadbacks;
-    this._recordedReadbacks = [];
-    const mapRead = typeof GPUMapMode !== 'undefined' ? GPUMapMode.READ : 0x0001;
-    for (const entry of entries) {
-      const finish = (pieces) => {
-        const ok = deliverReadback(this._guestMemory, entry.req, pieces);
-        if (ok) {
-          this.readbackStats.delivered += 1;
-          this.readbackStats.bytes += entry.req.size;
-        } else {
-          this.readbackStats.failed += 1;
-        }
-      };
-      const staging = entry.staging;
-      if (!submitted || !staging || typeof staging.mapAsync !== 'function') {
-        finish(null);
-        if (staging && typeof staging.destroy === 'function') staging.destroy();
-        continue;
-      }
-      staging.mapAsync(mapRead).then(
-        () => {
-          let pieces = null;
-          try {
-            const mapped = new Uint8Array(staging.getMappedRange());
-            pieces = readbackPieces(entry.req, entry.layout, mapped);
-            finish(pieces);
-          } catch (err) {
-            this._recordOpValidationError('Readback', err);
-            if (pieces === null) finish(null);
-          }
-          try {
-            staging.unmap();
-            staging.destroy();
-          } catch (_) {
-            // Ignore teardown errors.
-          }
-        },
-        () => {
-          try {
-            if (typeof staging.destroy === 'function') {
-              staging.destroy();
-            }
-          } catch (_) {
-            // Ignore teardown errors on failed readback staging buffers.
-          }
-          finish(null);
-        }
-      );
-    }
+    return this._presentSurface.startRecordedReadbacks(this, submitted);
   }
 
   _acquirePassCommand(type) {
@@ -7879,41 +6284,7 @@ class WgpuCommandProcessor {
   }
 
   _flushPendingUploads(retireStaging = true) {
-    if (!this._pendingEncoder) {
-      return false;
-    }
-    const encoder = this._pendingEncoder;
-    this._pendingEncoder = null;
-    const hadCommands = this._hasPendingUploadCommands;
-    this._hasPendingUploadCommands = false;
-    this._hasPendingGpuDetile = false;
-
-    if (!hadCommands || !this.device || !this.device.queue) {
-      return false;
-    }
-
-    if (
-      this.stagingPool &&
-      !this.stagingPool._destroyed &&
-      typeof this.stagingPool.prepareSubmit === 'function'
-    ) {
-      this.stagingPool.prepareSubmit();
-    }
-    const uploadSubmitStartMs = this._gpuStallWarnMs > 0 ? this._getNowMs() : 0;
-    this.device.queue.submit([encoder.finish()]);
-    if (this._gpuStallWarnMs > 0) {
-      this._maybeWarnGpuStall('queue.submit', uploadSubmitStartMs, null, 0, 0);
-    }
-    this._drainDeferredGpuDestroys();
-    if (
-      retireStaging &&
-      this.stagingPool &&
-      !this.stagingPool._destroyed &&
-      typeof this.stagingPool.endFrame === 'function'
-    ) {
-      this.stagingPool.endFrame();
-    }
-    return true;
+    return this._stagingHelper.flushPendingUploads(this, retireStaging);
   }
 
   _advanceUniformRingForFrame(frameIndex) {
@@ -7945,791 +6316,59 @@ class WgpuCommandProcessor {
   }
 
   _evaluateNonBlackLuminance(input, fallbackWidth, fallbackHeight, extraOpts = null) {
-    if (input === null || input === undefined) {
-      return { evaluated: false, visible: false, maxLuma: 0 };
-    }
-    if (typeof input === 'boolean') {
-      return { evaluated: true, visible: input, maxLuma: input ? 255 : 0 };
-    }
-
-    const opts = extraOpts && typeof extraOpts === 'object' ? extraOpts : null;
-    const minVisibleLuma =
-      opts && typeof opts.minVisibleLuma === 'number' && Number.isFinite(opts.minVisibleLuma)
-        ? opts.minVisibleLuma
-        : this._minVisibleLuma;
-    const minVisiblePixels =
-      opts && Number.isInteger(opts.minVisiblePixels) && opts.minVisiblePixels >= 1
-        ? opts.minVisiblePixels
-        : this._minVisiblePixels;
-
-    const runPixelCheck = (pixels, width, height, probeOverrides) => {
-      const checkFn = resolveHasVisibleNonBlackPixelsFn();
-      if (!checkFn || !pixels) {
-        return { evaluated: false, visible: false, maxLuma: 0 };
-      }
-      const scratch = this._lumaProbeScratch;
-      scratch.visible = false;
-      scratch.maxLuma = 0;
-      scratch.visiblePixels = 0;
-      scratch.sampledPixels = 0;
-      try {
-        const probeOpts = {
-          minVisibleLuma,
-          minVisiblePixels,
-          earlyExit: false,
-          out: scratch,
-          ...(probeOverrides || {}),
-        };
-        const visible = Boolean(checkFn(pixels, width, height, probeOpts));
-        return {
-          evaluated: scratch.sampledPixels > 0 || visible,
-          visible,
-          maxLuma: scratch.maxLuma,
-        };
-      } catch (_) {
-        return { evaluated: false, visible: false, maxLuma: 0 };
-      }
-    };
-
-    if (
-      input instanceof Uint8Array ||
-      input instanceof Uint8ClampedArray ||
-      ArrayBuffer.isView(input) ||
-      input instanceof ArrayBuffer ||
-      (typeof SharedArrayBuffer !== 'undefined' && input instanceof SharedArrayBuffer)
-    ) {
-      return runPixelCheck(input, fallbackWidth, fallbackHeight, opts);
-    }
-
-    if (typeof input === 'object') {
-      if (
-        typeof input.hasVisibleNonBlackPixels === 'boolean' ||
-        typeof input.visible === 'boolean' ||
-        typeof input.nonBlack === 'boolean'
-      ) {
-        const visible =
-          typeof input.hasVisibleNonBlackPixels === 'boolean'
-            ? input.hasVisibleNonBlackPixels
-            : typeof input.visible === 'boolean'
-              ? input.visible
-              : input.nonBlack;
-        const maxLuma =
-          typeof input.maxLuma === 'number' && Number.isFinite(input.maxLuma)
-            ? Math.max(0, Math.min(255, Math.floor(input.maxLuma)))
-            : visible
-              ? 255
-              : 0;
-        return { evaluated: true, visible, maxLuma };
-      }
-
-      const w =
-        typeof input.width === 'number' && Number.isFinite(input.width) && input.width > 0
-          ? Math.floor(input.width)
-          : fallbackWidth;
-      const h =
-        typeof input.height === 'number' && Number.isFinite(input.height) && input.height > 0
-          ? Math.floor(input.height)
-          : fallbackHeight;
-
-      const planes = input.planes && typeof input.planes === 'object' ? input.planes : null;
-      const rawRgba =
-        (planes && (planes.rgba !== undefined ? planes.rgba : planes.data)) ??
-        (input.rgba !== undefined
-          ? input.rgba
-          : input.pixels !== undefined
-            ? input.pixels
-            : input.pixelData !== undefined
-              ? input.pixelData
-              : input.data);
-      if (rawRgba !== undefined && rawRgba !== null) {
-        const overrides = { bytesPerPixel: 4 };
-        if (input.strideBytes !== undefined) {
-          overrides.strideBytes = input.strideBytes;
-        }
-        if (input.bgra === true || input.format === 'bgra8' || input.format === 'bgra8unorm') {
-          overrides.bgra = true;
-        }
-        return runPixelCheck(rawRgba, w, h, overrides);
-      }
-
-      const rawY =
-        (planes && (planes.y !== undefined ? planes.y : planes.yPlane)) ??
-        (input.y !== undefined ? input.y : input.yPlane);
-      if (rawY !== undefined && rawY !== null) {
-        const overrides = { bytesPerPixel: 1 };
-        if (input.yStride !== undefined) {
-          overrides.strideBytes = input.yStride;
-        }
-        if (input.colorRange === 'limited' || input.colorRange === 'full') {
-          overrides.colorRange = input.colorRange;
-        }
-        return runPixelCheck(rawY, w, h, overrides);
-      }
-
-      const extImg = input.image || input.imageBitmap || input.bitmap || null;
-      if (extImg && typeof extImg === 'object' && extImg.data !== undefined && extImg.data !== null) {
-        return runPixelCheck(extImg.data, extImg.width || w, extImg.height || h, {
-          bytesPerPixel: 4,
-        });
-      }
-
-      if (typeof input.maxLuma === 'number' && Number.isFinite(input.maxLuma)) {
-        const maxLuma = Math.max(0, Math.min(255, Math.floor(input.maxLuma)));
-        const visiblePixels =
-          typeof input.visiblePixels === 'number' && Number.isFinite(input.visiblePixels)
-            ? Math.floor(input.visiblePixels)
-            : null;
-        const visible =
-          maxLuma >= minVisibleLuma &&
-          (visiblePixels === null || visiblePixels >= minVisiblePixels);
-        return { evaluated: true, visible, maxLuma };
-      }
-    }
-
-    return { evaluated: false, visible: false, maxLuma: 0 };
+    return this._presentSurface.evaluateNonBlackLuminance(
+      this,
+      input,
+      fallbackWidth,
+      fallbackHeight,
+      extraOpts
+    );
   }
 
   _evaluateCommandBufferNonBlackGate(markResult, activeSwapchain, width, height, summary) {
-    const pendingMeta = this._pendingFrameLuminance;
-    this._pendingFrameLuminance = null;
-
-    if (pendingMeta !== null && pendingMeta !== undefined) {
-      const res = this._evaluateNonBlackLuminance(pendingMeta, width, height);
-      if (res.evaluated) {
-        return res;
-      }
-    }
-
-    if (markResult && typeof markResult === 'object') {
-      const res = this._evaluateNonBlackLuminance(markResult, width, height);
-      if (res.evaluated) {
-        return res;
-      }
-    }
-
-    if (activeSwapchain && typeof activeSwapchain === 'object') {
-      if (typeof activeSwapchain.getLastFrameLuminance === 'function') {
-        try {
-          const swapMeta = activeSwapchain.getLastFrameLuminance();
-          const res = this._evaluateNonBlackLuminance(swapMeta, width, height);
-          if (res.evaluated) {
-            return res;
-          }
-        } catch (_) {
-          // Ignore throwing swapchain luminance probes.
-        }
-      }
-      if (
-        typeof activeSwapchain.hasVisibleNonBlackPixels === 'boolean' ||
-        typeof activeSwapchain.lastSampledMaxLuma === 'number'
-      ) {
-        const res = this._evaluateNonBlackLuminance(
-          {
-            hasVisibleNonBlackPixels: activeSwapchain.hasVisibleNonBlackPixels,
-            maxLuma: activeSwapchain.lastSampledMaxLuma,
-          },
-          width,
-          height
-        );
-        if (res.evaluated) {
-          return res;
-        }
-      }
-    }
-
-    if (typeof this._nonBlackPixelProbe === 'function') {
-      try {
-        const probeOut = this._nonBlackPixelProbe({
-          width,
-          height,
-          frameCount: this.frameCount,
-          presentCount: this._presentCount,
-          summary,
-        });
-        const res = this._evaluateNonBlackLuminance(probeOut, width, height);
-        if (res.evaluated) {
-          return res;
-        }
-      } catch (_) {
-        // Probe failures must not crash presentation.
-      }
-    }
-
-    return { evaluated: false, visible: false, maxLuma: 0 };
+    return this._presentSurface.evaluateCommandBufferNonBlackGate(
+      this,
+      markResult,
+      activeSwapchain,
+      width,
+      height,
+      summary
+    );
   }
 
   _clearSwapchainProbeTimeout() {
-    if (this._swapchainProbeTimeoutTimer !== null) {
-      try {
-        clearTimeout(this._swapchainProbeTimeoutTimer);
-      } catch (_) {
-        // Ignore timer cleanup errors.
-      }
-      this._swapchainProbeTimeoutTimer = null;
-    }
+    return this._presentSurface.clearSwapchainProbeTimeout(this);
   }
 
-  /**
-   * W338: Destroy the pre-allocated staging GPUBuffer used by the throttled async
-   * swapchain non-black luminance probe. Called automatically as soon as
-   * `first-visible-frame` fires, on device reset, and on `destroy()`.
-   */
   _destroySwapchainProbeBuffer() {
-    this._clearSwapchainProbeTimeout();
-    this._swapchainProbeGeneration += 1;
-    this._swapchainProbeInFlight = false;
-    const buf = this._swapchainProbeBuffer;
-    this._swapchainProbeBuffer = null;
-    this._swapchainProbeBufferDevice = null;
-    if (buf && typeof buf.destroy === 'function') {
-      try {
-        buf.destroy();
-      } catch (_) {
-        // Ignore teardown errors on already-destroyed or lost GPUBuffers.
-      }
-    }
+    return this._presentSurface.destroySwapchainProbeBuffer(this);
   }
 
-  /**
-   * W338: Lazily pre-allocate and reuse a single 1024-byte (4 * 256) MAP_READ | COPY_DST
-   * GPUBuffer for swapchain luminance probing. Returns null (and caches unsupported) if
-   * the device or buffer mock does not expose mapAsync/getMappedRange/unmap.
-   */
   _ensureSwapchainProbeBuffer() {
-    if (this._destroyed || this._firstVisibleFrameNotified) {
-      return null;
-    }
-    if (
-      this._swapchainProbeBuffer &&
-      this._swapchainProbeBufferDevice === this.device &&
-      !this._swapchainProbeBuffer.destroyed
-    ) {
-      return this._swapchainProbeBuffer;
-    }
-    if (this._swapchainProbeBuffer) {
-      this._destroySwapchainProbeBuffer();
-    }
-    if (this._swapchainProbeSupported === false) {
-      return null;
-    }
-    if (!this.device || typeof this.device.createBuffer !== 'function') {
-      this._swapchainProbeSupported = false;
-      return null;
-    }
-    const mapReadFlag =
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.MAP_READ === 'number'
-        ? GPUBufferUsage.MAP_READ
-        : BUFFER_USAGE.MAP_READ;
-    const copyDstFlag =
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.COPY_DST === 'number'
-        ? GPUBufferUsage.COPY_DST
-        : BUFFER_USAGE.COPY_DST;
-    let buf = null;
-    try {
-      buf = this.device.createBuffer({
-        label: 'playgta6-swapchain-luma-probe',
-        size: SWAPCHAIN_PROBE_BUFFER_SIZE,
-        usage: mapReadFlag | copyDstFlag,
-      });
-    } catch (_) {
-      this._swapchainProbeSupported = false;
-      return null;
-    }
-    if (
-      !buf ||
-      typeof buf.mapAsync !== 'function' ||
-      typeof buf.getMappedRange !== 'function' ||
-      typeof buf.unmap !== 'function'
-    ) {
-      if (buf && typeof buf.destroy === 'function') {
-        try {
-          buf.destroy();
-        } catch (_) {
-          // Ignore cleanup errors on mock buffers.
-        }
-      }
-      this._swapchainProbeSupported = false;
-      return null;
-    }
-    this._swapchainProbeBuffer = buf;
-    this._swapchainProbeBufferDevice = this.device;
-    this._swapchainProbeSupported = true;
-    return buf;
+    return this._presentSurface.ensureSwapchainProbeBuffer(this);
   }
 
-  /**
-   * W338: Check whether the active WebGPU device, command encoder, and swapchain texture
-   * support non-black GPU readback probing (copyTextureToBuffer + COPY_SRC + MAP_READ).
-   * Returns null on mock/headless devices without making any extra createBuffer calls.
-   */
   _resolveSwapchainProbeCapability(encoder, texture) {
-    if (
-      this._destroyed ||
-      this._firstVisibleFrameNotified ||
-      this._requireNonBlackFrameExplicit === false ||
-      this._swapchainProbeSupported === false
-    ) {
-      return null;
-    }
-    if (
-      this._swapchain &&
-      !this._swapchain.isDestroyed &&
-      (this._swapchain.hasVisibleContent === true ||
-        this._swapchain.hasFirstVisibleFrame === true)
-    ) {
-      this._destroySwapchainProbeBuffer();
-      return null;
-    }
-    if (
-      !encoder ||
-      typeof encoder.copyTextureToBuffer !== 'function' ||
-      !this.device ||
-      typeof this.device.createBuffer !== 'function'
-    ) {
-      return null;
-    }
-    const copySrcBit =
-      typeof GPUTextureUsage !== 'undefined' && typeof GPUTextureUsage.COPY_SRC === 'number'
-        ? GPUTextureUsage.COPY_SRC
-        : TEXTURE_USAGE.COPY_SRC;
-    if (!texture || typeof texture.usage !== 'number' || (texture.usage & copySrcBit) === 0) {
-      return null;
-    }
-    const fmt =
-      typeof texture.format === 'string' && texture.format.length > 0
-        ? texture.format
-        : this.format;
-    if (
-      fmt !== 'bgra8unorm' &&
-      fmt !== 'rgba8unorm' &&
-      fmt !== 'bgra8unorm-srgb' &&
-      fmt !== 'rgba8unorm-srgb'
-    ) {
-      return null;
-    }
-    const texWidth =
-      typeof texture.width === 'number' && Number.isFinite(texture.width) && texture.width > 0
-        ? Math.floor(texture.width)
-        : this._viewportWidth > 0
-          ? this._viewportWidth
-          : 0;
-    const texHeight =
-      typeof texture.height === 'number' && Number.isFinite(texture.height) && texture.height > 0
-        ? Math.floor(texture.height)
-        : this._viewportHeight > 0
-          ? this._viewportHeight
-          : 0;
-    if (texWidth < 1 || texHeight < 1) {
-      return null;
-    }
-    const buffer = this._ensureSwapchainProbeBuffer();
-    if (!buffer) {
-      return null;
-    }
-    return { buffer, texWidth, texHeight };
+    return this._presentSurface.resolveSwapchainProbeCapability(this, encoder, texture);
   }
 
-  /**
-   * W350: Record a swapchain luminance probe copy/map/read error. After
-   * `SWAPCHAIN_PROBE_MAX_CONSECUTIVE_ERRORS` (3) consecutive failures, log a sanitized warning
-   * once, mark `_swapchainProbeSupported = false`, destroy the staging buffer, and fall back
-   * cleanly so the splash overlay can never hang permanently.
-   *
-   * @param {string} stage
-   * @param {unknown} err
-   * @param {object | null} [probeTarget]
-   * @returns {boolean} True when the probe was disabled after hitting the consecutive error cap.
-   */
   _recordSwapchainProbeError(stage, err, probeTarget = null, opts = null) {
-    this._swapchainProbeErrorCount += 1;
-    this._swapchainProbeConsecutiveErrors += 1;
-    if (this._swapchainProbeConsecutiveErrors < SWAPCHAIN_PROBE_MAX_CONSECUTIVE_ERRORS) {
-      return false;
-    }
-    if (!this._swapchainProbeFallbackWarned) {
-      this._swapchainProbeFallbackWarned = true;
-      const detail = sanitizeValidationErrorMessage(sanitizeGpuErrorDetail(err));
-      this._logDiagnostic(
-        'warn',
-        `[wgpu_worker] swapchain luminance probe disabled after ${this._swapchainProbeConsecutiveErrors} consecutive ${stage || 'probe'} failures${detail ? `: ${detail}` : ''}`
-      );
-    }
-    this._swapchainProbeSupported = false;
-    this._destroySwapchainProbeBuffer();
-
-    const allowImmediateFallback = !(opts && opts.allowImmediateFallback === false);
-    const realPackDrawsThisFrame = probeTarget
-      ? toNonNegativeInt(probeTarget.realPackDrawsThisFrame, 0)
-      : 0;
-    const fallbackDrawsThisFrame = probeTarget
-      ? toNonNegativeInt(probeTarget.fallbackDrawsThisFrame, 0)
-      : 0;
-    const drawsThisFrame = probeTarget ? toNonNegativeInt(probeTarget.drawsThisFrame, 0) : 0;
-    const hasPresentedDraw =
-      this._presentCount > 0 &&
-      (this._realPackDrawCount > 0 ||
-        this._drawCallCount > 0 ||
-        realPackDrawsThisFrame > 0 ||
-        drawsThisFrame > 0);
-    if (
-      allowImmediateFallback &&
-      !this._destroyed &&
-      !this._firstVisibleFrameNotified &&
-      this._requireNonBlackFrameExplicit !== true &&
-      hasPresentedDraw
-    ) {
-      const visibleTs = this._getNowMs();
-      const firstPresentMs = this._firstPresentMs !== null ? this._firstPresentMs : visibleTs;
-      const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-      this._firstVisibleFrameMs = visibleTs;
-      this._blackLoadingMs = blackLoadingMs;
-      if (this._swapchain && !this._swapchain.isDestroyed) {
-        if (typeof this._swapchain.confirmVisibleFrame === 'function') {
-          try {
-            this._swapchain.confirmVisibleFrame({
-              timestampMs: visibleTs,
-              realPackDraws: realPackDrawsThisFrame || this._realPackDrawCount,
-            });
-          } catch (_) {
-            // Swapchain telemetry must never break frame presentation.
-          }
-        } else if (typeof this._swapchain.markFrameContent === 'function') {
-          try {
-            this._swapchain.markFrameContent({
-              hasVisibleContent: true,
-              hasDraws: true,
-              nonClearDraw: true,
-              realPackDraws: realPackDrawsThisFrame || this._realPackDrawCount,
-              timestampMs: visibleTs,
-            });
-          } catch (_) {
-            // Ignore custom mock swapchain errors.
-          }
-        }
-      }
-      this._notifyFirstVisibleFrame({
-        type: 'first-visible-frame',
-        firstVisibleFrame: true,
-        firstVisibleFrameMs: visibleTs,
-        firstPresentMs,
-        blackLoadingMs,
-        presentCount: this._presentCount,
-        realPackDrawsThisFrame,
-        fallbackDrawsThisFrame,
-        drawsThisFrame,
-        source: 'swapchain-probe-fallback',
-        maxLuma: this._lastSampledMaxLuma,
-        suppressedBlackFrames: this._suppressedBlackFrames,
-        swapchainProbeErrorCount: this._swapchainProbeErrorCount,
-        gpuAdapter: this._gpuAdapter,
-      });
-    }
-    return true;
+    return this._presentSurface.recordSwapchainProbeError(this, stage, err, probeTarget, opts);
   }
 
-  /**
-   * W338 / W350: Encode 8 tiny 1-row horizontal strip copies from the presented swapchain texture
-   * into the pre-allocated 2048-byte staging buffer covering center/left/right/bottom-right.
-   */
   _encodeSwapchainProbeCopies(encoder, texture, probeCap, startMs, summary) {
-    const { buffer, texWidth, texHeight } = probeCap;
-    const stripWidth = Math.max(1, Math.min(SWAPCHAIN_PROBE_STRIP_MAX_WIDTH, texWidth));
-    const maxOriginX = Math.max(0, texWidth - stripWidth);
-    const probeSummary = {
-      realPackDrawsThisFrame: summary ? summary.realPackDrawsThisFrame : 0,
-      fallbackDrawsThisFrame: summary ? summary.fallbackDrawsThisFrame : 0,
-      drawsThisFrame: summary ? summary.drawsThisFrame : 0,
-    };
-    const copyOrigin = this._probeCopyOriginScratch;
-    const copySrc = this._probeCopySrcScratch;
-    const copyDst = this._probeCopyDstScratch;
-    const copySize = this._probeCopySizeScratch;
-    copySrc.texture = texture;
-    copySrc.mipLevel = 0;
-    copyDst.buffer = buffer;
-    copyDst.bytesPerRow = SWAPCHAIN_PROBE_BYTES_PER_ROW;
-    copyDst.rowsPerImage = 1;
-    copySize.width = stripWidth;
-    copySize.height = 1;
-    copySize.depthOrArrayLayers = 1;
-    try {
-      for (let s = 0; s < SWAPCHAIN_PROBE_STRIPS.length; s += 1) {
-        const strip = SWAPCHAIN_PROBE_STRIPS[s];
-        copyOrigin.x = Math.max(0, Math.min(maxOriginX, Math.floor(maxOriginX * strip.xFraction)));
-        copyOrigin.y = Math.max(
-          0,
-          Math.min(texHeight - 1, Math.floor(texHeight * strip.yFraction))
-        );
-        copyOrigin.z = 0;
-        copyDst.offset = s * SWAPCHAIN_PROBE_BYTES_PER_ROW;
-        encoder.copyTextureToBuffer(copySrc, copyDst, copySize);
-      }
-    } catch (err) {
-      this._recordSwapchainProbeError('copyTextureToBuffer', err, probeSummary, {
-        allowImmediateFallback: false,
-      });
-      return null;
-    } finally {
-      copySrc.texture = null;
-      copyDst.buffer = null;
-    }
-    return {
-      buffer,
-      stripWidth,
-      stripCount: SWAPCHAIN_PROBE_STRIPS.length,
+    return this._presentSurface.encodeSwapchainProbeCopies(
+      this,
+      encoder,
+      texture,
+      probeCap,
       startMs,
-      realPackDrawsThisFrame: probeSummary.realPackDrawsThisFrame,
-      fallbackDrawsThisFrame: probeSummary.fallbackDrawsThisFrame,
-      drawsThisFrame: probeSummary.drawsThisFrame,
-    };
+      summary
+    );
   }
 
-  /**
-   * W338 / W350: Start the non-overlapping async GPUBuffer.mapAsync readback after queue.submit().
-   * Scans RGB channels (i+0, i+1, i+2; ignoring alpha i+3) for both bgra8unorm and rgba8unorm.
-   * Immediately emits `first-visible-frame` and destroys the staging buffer on any pixel > threshold.
-   */
   _startSwapchainProbeReadback(probeTarget) {
-    if (
-      !probeTarget ||
-      this._destroyed ||
-      this._firstVisibleFrameNotified ||
-      this._swapchainProbeInFlight
-    ) {
-      return false;
-    }
-    const buf = probeTarget.buffer;
-    if (!buf || buf !== this._swapchainProbeBuffer || buf.destroyed) {
-      return false;
-    }
-    const gen = this._swapchainProbeGeneration;
-    const mapReadMode =
-      typeof GPUMapMode !== 'undefined' && typeof GPUMapMode.READ === 'number'
-        ? GPUMapMode.READ
-        : 0x0001;
-    this._swapchainProbeInFlight = true;
-    this._swapchainProbeLastStartMs = probeTarget.startMs;
-    this._swapchainProbeCount += 1;
-
-    let mapPromise;
-    try {
-      mapPromise = buf.mapAsync(mapReadMode);
-    } catch (err) {
-      if (gen === this._swapchainProbeGeneration) {
-        this._swapchainProbeInFlight = false;
-        this._recordSwapchainProbeError('mapAsync', err, probeTarget);
-      }
-      return false;
-    }
-    if (!mapPromise || typeof mapPromise.then !== 'function') {
-      if (gen === this._swapchainProbeGeneration) {
-        this._swapchainProbeInFlight = false;
-        this._recordSwapchainProbeError('mapAsync', 'mapAsync did not return a Promise', probeTarget);
-      }
-      return false;
-    }
-
-    const threshold = this._minVisibleLuma;
-    const stripWidth = probeTarget.stripWidth;
-    const stripCount = probeTarget.stripCount;
-    let settled = false;
-    const clearWatchdog = () => {
-      if (gen === this._swapchainProbeGeneration) {
-        this._clearSwapchainProbeTimeout();
-      }
-    };
-    const timeoutMs = this._swapchainProbeTimeoutMs;
-    if (timeoutMs > 0 && typeof setTimeout === 'function') {
-      this._clearSwapchainProbeTimeout();
-      const timer = setTimeout(() => {
-        if (this._swapchainProbeTimeoutTimer === timer) {
-          this._swapchainProbeTimeoutTimer = null;
-        }
-        if (
-          settled ||
-          this._destroyed ||
-          this._firstVisibleFrameNotified ||
-          gen !== this._swapchainProbeGeneration
-        ) {
-          return;
-        }
-        settled = true;
-        this._swapchainProbeTimeoutCount += 1;
-        try {
-          if (buf && !buf.destroyed && typeof buf.unmap === 'function') {
-            buf.unmap();
-          }
-        } catch (_) {
-          // Ignore unmap errors on a stalled/lost GPUBuffer.
-        }
-        this._destroySwapchainProbeBuffer();
-        this._recordSwapchainProbeError(
-          'mapAsync-timeout',
-          `mapAsync timed out after ${timeoutMs}ms`,
-          probeTarget
-        );
-      }, timeoutMs);
-      if (timer && typeof timer.unref === 'function') {
-        timer.unref();
-      }
-      this._swapchainProbeTimeoutTimer = timer;
-    }
-
-    mapPromise.then(
-      () => {
-        if (settled) {
-          try {
-            if (!buf.destroyed && typeof buf.unmap === 'function') {
-              buf.unmap();
-            }
-          } catch (_) {
-            // Ignore late unmap on an already-timed-out/destroyed buffer.
-          }
-          return;
-        }
-        settled = true;
-        clearWatchdog();
-        if (
-          this._destroyed ||
-          gen !== this._swapchainProbeGeneration ||
-          buf !== this._swapchainProbeBuffer
-        ) {
-          try {
-            if (!buf.destroyed && typeof buf.unmap === 'function') {
-              buf.unmap();
-            }
-          } catch (_) {
-            // Ignore unmap on already-destroyed buffer.
-          }
-          if (gen === this._swapchainProbeGeneration) {
-            this._swapchainProbeInFlight = false;
-          }
-          return;
-        }
-
-        let maxRgb = 0;
-        let foundNonBlack = false;
-        let readOk = false;
-        let readErr = null;
-        try {
-          const range = buf.getMappedRange(0, SWAPCHAIN_PROBE_BUFFER_SIZE);
-          if (range) {
-            const bytes = new Uint8Array(range);
-            readOk = true;
-            for (let s = 0; s < stripCount; s += 1) {
-              const rowBase = s * SWAPCHAIN_PROBE_BYTES_PER_ROW;
-              const rowEnd = Math.min(bytes.byteLength, rowBase + stripWidth * 4);
-              for (let i = rowBase; i + 2 < rowEnd; i += 4) {
-                const c0 = bytes[i];
-                const c1 = bytes[i + 1];
-                const c2 = bytes[i + 2];
-                const pxMax = c0 >= c1 ? (c0 >= c2 ? c0 : c2) : c1 >= c2 ? c1 : c2;
-                if (pxMax > maxRgb) {
-                  maxRgb = pxMax;
-                }
-                if (pxMax > threshold) {
-                  foundNonBlack = true;
-                }
-              }
-            }
-          }
-        } catch (err) {
-          readErr = err;
-        } finally {
-          try {
-            if (!buf.destroyed && typeof buf.unmap === 'function') {
-              buf.unmap();
-            }
-          } catch (_) {
-            // Ignore unmap failures on lost/destroyed buffers.
-          }
-          if (gen === this._swapchainProbeGeneration) {
-            this._swapchainProbeInFlight = false;
-          }
-        }
-
-        if (this._destroyed || this._firstVisibleFrameNotified) {
-          return;
-        }
-        if (!readOk) {
-          this._recordSwapchainProbeError(
-            'getMappedRange',
-            readErr || 'getMappedRange returned empty range',
-            probeTarget
-          );
-          return;
-        }
-
-        this._swapchainProbeConsecutiveErrors = 0;
-        this._lastSampledMaxLuma = maxRgb;
-        if (foundNonBlack) {
-          const visibleTs = this._getNowMs();
-          const firstPresentMs =
-            this._firstPresentMs !== null ? this._firstPresentMs : visibleTs;
-          const blackLoadingMs = Math.max(0, visibleTs - firstPresentMs);
-          this._firstVisibleFrameMs = visibleTs;
-          this._blackLoadingMs = blackLoadingMs;
-          // W348: Confirm visible content on the attached swapchain now that GPU readback
-          // verified non-black pixels, keeping swapchain telemetry aligned with the probe.
-          if (this._swapchain && !this._swapchain.isDestroyed) {
-            if (typeof this._swapchain.confirmVisibleFrame === 'function') {
-              try {
-                this._swapchain.confirmVisibleFrame({
-                  timestampMs: visibleTs,
-                  realPackDraws: probeTarget.realPackDrawsThisFrame,
-                });
-              } catch (_) {
-                // Swapchain telemetry must never break frame presentation.
-              }
-            } else if (typeof this._swapchain.markFrameContent === 'function') {
-              try {
-                this._swapchain.markFrameContent({
-                  hasVisibleContent: true,
-                  hasDraws: true,
-                  nonClearDraw: true,
-                  realPackDraws: probeTarget.realPackDrawsThisFrame,
-                  timestampMs: visibleTs,
-                });
-              } catch (_) {
-                // Ignore custom mock swapchain errors.
-              }
-            }
-          }
-          this._notifyFirstVisibleFrame({
-            type: 'first-visible-frame',
-            firstVisibleFrame: true,
-            firstVisibleFrameMs: visibleTs,
-            firstPresentMs,
-            blackLoadingMs,
-            presentCount: this._presentCount,
-            realPackDrawsThisFrame: probeTarget.realPackDrawsThisFrame,
-            fallbackDrawsThisFrame: probeTarget.fallbackDrawsThisFrame,
-            drawsThisFrame: probeTarget.drawsThisFrame,
-            source: 'swapchain-probe',
-            maxLuma: maxRgb,
-            suppressedBlackFrames: this._suppressedBlackFrames,
-            gpuAdapter: this._gpuAdapter,
-          });
-        } else {
-          this._suppressedBlackFrames += 1;
-        }
-      },
-      (err) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        clearWatchdog();
-        if (gen === this._swapchainProbeGeneration) {
-          this._swapchainProbeInFlight = false;
-          if (!this._destroyed && !this._firstVisibleFrameNotified) {
-            this._recordSwapchainProbeError('mapAsync', err || 'mapAsync rejected', probeTarget);
-          }
-        }
-      }
-    );
-
-    return true;
+    return this._presentSurface.startSwapchainProbeReadback(this, probeTarget);
   }
 
   _beginSubsystemsForFrame(frameIndex) {
@@ -10109,29 +7748,7 @@ class WgpuCommandProcessor {
    * @returns {number}
    */
   _getTrimmableStagingBytes() {
-    const pool = this.stagingPool;
-    if (!pool || pool._destroyed) {
-      return 0;
-    }
-    if (typeof pool._recycledBytes === 'number' && Number.isFinite(pool._recycledBytes)) {
-      const recycled = pool._recycledBytes > 0 ? Math.floor(pool._recycledBytes) : 0;
-      const scratch =
-        pool._uploadScratch && typeof pool._uploadScratch.byteLength === 'number'
-          ? pool._uploadScratch.byteLength
-          : 0;
-      return recycled + scratch;
-    }
-    if (typeof pool.getStats === 'function') {
-      try {
-        const stats = pool.getStats();
-        const recycled = toNonNegativeInt(stats && stats.recycledBytes, 0);
-        const scratch = toNonNegativeInt(stats && stats.scratchBytes, 0);
-        return recycled + scratch;
-      } catch (_) {
-        return 0;
-      }
-    }
-    return 0;
+    return getTrimmableStagingBytes(this.stagingPool, 0);
   }
 
   /**
@@ -10143,34 +7760,7 @@ class WgpuCommandProcessor {
    * @returns {number}
    */
   _trimIdleStagingToBytes(targetBytes, level) {
-    const pool = this.stagingPool;
-    if (!pool || pool._destroyed) {
-      return 0;
-    }
-    let reclaimedBytes = 0;
-    if (typeof pool.trimForSceneTransition === 'function') {
-      try {
-        const res = pool.trimForSceneTransition({
-          includeAllLargeSlabs: true,
-          keepOversizedSlabs: 0,
-        });
-        reclaimedBytes += toNonNegativeInt(res && res.reclaimedBytes, 0);
-      } catch (_) {
-        // Staging trim errors must never disrupt pressure handling.
-      }
-    }
-    const remaining = this._getTrimmableStagingBytes();
-    if (
-      (remaining > targetBytes || level === 'critical') &&
-      typeof pool.reclaimIdleChunks === 'function'
-    ) {
-      try {
-        const idleRes = pool.reclaimIdleChunks(0);
-        reclaimedBytes += toNonNegativeInt(idleRes && idleRes.reclaimedBytes, 0);
-      } catch (_) {
-        // Ignore idle chunk reclaim errors on custom staging mocks.
-      }
-    }
+    const reclaimedBytes = trimIdleStagingPool(this.stagingPool, targetBytes, level);
     if (reclaimedBytes > 0) {
       this._stagingSceneTransitionTrimBytes += reclaimedBytes;
     }
@@ -10296,23 +7886,11 @@ class WgpuCommandProcessor {
     for (const texture of this.textures.values()) {
       safeDestroy(texture);
     }
-    if (Array.isArray(this._recordedReadbacks) && this._recordedReadbacks.length > 0) {
-      for (let i = 0; i < this._recordedReadbacks.length; i += 1) {
-        safeDestroy(this._recordedReadbacks[i] && this._recordedReadbacks[i].staging);
-      }
-      this._recordedReadbacks = [];
+    if (this._presentSurface) {
+      this._presentSurface.resetForDeviceLoss(this, safeDestroy);
     }
-
-    if (this._clearZeroBuffer) {
-      safeDestroy(this._clearZeroBuffer);
-      this._clearZeroBuffer = null;
-      this._clearZeroBufferBytes = 0;
-    }
-    this._clearZeroScratch = null;
-    if (this._gpuDetileSrcBuffer) {
-      safeDestroy(this._gpuDetileSrcBuffer);
-      this._gpuDetileSrcBuffer = null;
-      this._gpuDetileSrcBufferBytes = 0;
+    if (this._stagingHelper) {
+      this._stagingHelper.resetForDeviceLoss(safeDestroy);
     }
     this._hasPendingGpuDetile = false;
     if (this._gpuDetiler) {
@@ -10458,328 +8036,11 @@ class WgpuCommandProcessor {
    * @returns {boolean}
    */
   setSwapchainFormat(declaredFormat) {
-    if (typeof declaredFormat !== 'string' || declaredFormat.length === 0) {
-      return false;
-    }
-    const normalizedFormat = declaredFormat.trim().toLowerCase();
-    if (normalizedFormat.length === 0) {
-      return false;
-    }
-    const swapchain =
-      this._swapchain && !this._swapchain.isDestroyed ? this._swapchain : null;
-    const srgbBaseFormat = SWAPCHAIN_SRGB_TO_BASE[normalizedFormat] || null;
-    const isLinearHdr = SWAPCHAIN_LINEAR_HDR_FORMATS.has(normalizedFormat);
-
-    // Track preferred SDR canvas format so returning from extended rgba16float restores SDR.
-    if (SWAPCHAIN_SDR_BASE_FORMATS.has(this.format)) {
-      this._preferredSdrCanvasFormat = this.format;
-    }
-
-    const applyToneMap = (mode, exposure, applySrgbEncode) => {
-      this._activeToneMapMode = mode;
-      this._activeApplySrgbEncode = Boolean(applySrgbEncode);
-      if (swapchain && typeof swapchain.setToneMapOptions === 'function') {
-        try {
-          swapchain.setToneMapOptions({
-            mode,
-            exposure,
-            applySrgbEncode,
-          });
-        } catch (_) {
-          // Ignore custom swapchain mocks without full tonemap support.
-        }
-      }
-    };
-
-    const deviceHasFeature = (featureName) => {
-      if (!this.device || !this.device.features || typeof this.device.features.has !== 'function') {
-        return true;
-      }
-      return this.device.features.has(featureName);
-    };
-
-    const finishFormatUpdate = () => {
-      this._syncBinkPresentationFormat(this.format);
-      return true;
-    };
-
-    // Case 1: sRGB backbuffer (`bgra8unorm-srgb`, `rgba8unorm-srgb`)
-    if (srgbBaseFormat) {
-      if (this._directSrgbView && swapchain && typeof swapchain.setFormat === 'function') {
-        try {
-          applyToneMap('none', 1.0, null);
-          swapchain.setFormat(srgbBaseFormat, [normalizedFormat]);
-          const viewFormatsAccepted =
-            swapchain.viewFormats === undefined ||
-            (Array.isArray(swapchain.viewFormats) &&
-              swapchain.viewFormats.includes(normalizedFormat));
-          if (viewFormatsAccepted) {
-            this.format =
-              typeof swapchain.format === 'string' && swapchain.format.length > 0
-                ? swapchain.format
-                : srgbBaseFormat;
-            this._swapchainViewFormat = normalizedFormat;
-            this._streamSwapchainFormat = normalizedFormat;
-            this._activeToneMapMode = 'none';
-            this._activeApplySrgbEncode = false;
-            return finishFormatUpdate();
-          }
-        } catch (err) {
-          this._logDiagnostic(
-            'warn',
-            `[wgpu_worker] direct sRGB swapchain view ${normalizedFormat} failed, falling back to sRGB-encoded blit: ${sanitizeGpuErrorDetail(err)}`
-          );
-        }
-      }
-      // Offscreen sRGB intermediate + explicit linear->sRGB encoding on blit into the non-sRGB SDR
-      // canvas: sampling an `-srgb` intermediate hardware-decodes sRGB->linear, so `applySrgbEncode: true`
-      // is required to re-encode linear->sRGB before writing to `bgra8unorm`/`rgba8unorm` (fixes
-      // crushed/double-darkened midtones).
-      if (swapchain && typeof swapchain.configureForStreamFormat === 'function') {
-        try {
-          applyToneMap('none', 1.0, true);
-          swapchain.configureForStreamFormat(normalizedFormat, { forceBlit: true });
-          this._streamSwapchainFormat = normalizedFormat;
-          this._swapchainViewFormat = null;
-          if (typeof swapchain.format === 'string' && swapchain.format.length > 0) {
-            this.format = swapchain.format;
-          }
-          return finishFormatUpdate();
-        } catch (err) {
-          this._logDiagnostic(
-            'warn',
-            `[wgpu_worker] failed to configure swapchain for stream format ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-          );
-          return false;
-        }
-      }
-    }
-
-    // Case 2: Linear HDR backbuffer (`rgba16float`, `rg11b10ufloat`, `rgba32float`)
-    if (isLinearHdr && swapchain && typeof swapchain.configureForStreamFormat === 'function') {
-      let effectiveFormat = normalizedFormat;
-      if (effectiveFormat === 'rg11b10ufloat' && !deviceHasFeature('rg11b10ufloat-renderable')) {
-        effectiveFormat = 'rgba16float';
-      } else if (effectiveFormat === 'rgba32float' && !deviceHasFeature('float32-filterable')) {
-        effectiveFormat = 'rgba16float';
-      }
-      const wantsSdrToneMapBlit =
-        effectiveFormat !== 'rgba16float' ||
-        this._swapchainHdrMode === 'sdr-tonemap' ||
-        this._swapchainToneMapMode === 'aces' ||
-        this._swapchainToneMapMode === 'reinhard' ||
-        this._swapchainApplySrgbEncode === true;
-      try {
-        if (!wantsSdrToneMapBlit) {
-          applyToneMap('none', this._swapchainExposure, false);
-          swapchain.configureForStreamFormat(effectiveFormat);
-        } else {
-          // Keep the canvas in SDR (`bgra8unorm` / `rgba8unorm`) so highlights tonemap cleanly
-          // via ACES/Reinhard + linear->sRGB encoding and the swapchain luminance probe stays active.
-          if (
-            !SWAPCHAIN_SDR_BASE_FORMATS.has(swapchain.format) &&
-            typeof swapchain.setFormat === 'function'
-          ) {
-            const sdrBase = SWAPCHAIN_SDR_BASE_FORMATS.has(this._preferredSdrCanvasFormat)
-              ? this._preferredSdrCanvasFormat
-              : 'bgra8unorm';
-            swapchain.setFormat(sdrBase);
-          }
-          const effectiveToneMap = this._swapchainToneMapMode || 'aces';
-          const effectiveSrgbEncode =
-            this._swapchainApplySrgbEncode !== null ? this._swapchainApplySrgbEncode : true;
-          applyToneMap(effectiveToneMap, this._swapchainExposure, effectiveSrgbEncode);
-          swapchain.configureForStreamFormat(effectiveFormat, { forceBlit: true });
-        }
-      } catch (err) {
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] failed to configure swapchain for HDR stream format ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-        );
-        return false;
-      }
-      this._streamSwapchainFormat = effectiveFormat;
-      this._swapchainViewFormat = null;
-      if (typeof swapchain.format === 'string' && swapchain.format.length > 0) {
-        this.format = swapchain.format;
-      }
-      return finishFormatUpdate();
-    }
-
-    // Case 3: `rgb10a2unorm` (default 10-bit SDR passthrough unless linear HDR transfer requested)
-    if (
-      normalizedFormat === 'rgb10a2unorm' &&
-      swapchain &&
-      typeof swapchain.configureForStreamFormat === 'function'
-    ) {
-      const wantsLinearToneMap =
-        this._swapchainRgb10a2Transfer === 'linear' ||
-        this._swapchainToneMapMode === 'aces' ||
-        this._swapchainToneMapMode === 'reinhard' ||
-        this._swapchainApplySrgbEncode === true;
-      try {
-        if (wantsLinearToneMap) {
-          const effectiveToneMap = this._swapchainToneMapMode || 'aces';
-          const effectiveSrgbEncode =
-            this._swapchainApplySrgbEncode !== null ? this._swapchainApplySrgbEncode : true;
-          applyToneMap(effectiveToneMap, this._swapchainExposure, effectiveSrgbEncode);
-        } else {
-          applyToneMap('none', 1.0, false);
-        }
-        swapchain.configureForStreamFormat(normalizedFormat);
-      } catch (err) {
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] failed to configure swapchain for stream format ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-        );
-        return false;
-      }
-      this._streamSwapchainFormat = normalizedFormat;
-      this._swapchainViewFormat = null;
-      if (typeof swapchain.format === 'string' && swapchain.format.length > 0) {
-        this.format = swapchain.format;
-      }
-      return finishFormatUpdate();
-    }
-
-    // Case 4: Other swapchain-managed formats (`bgra8unorm`, `rgba8unorm`, `rgba16unorm`, etc.)
-    if (swapchain && typeof swapchain.configureForStreamFormat === 'function') {
-      try {
-        applyToneMap('none', 1.0, null);
-        swapchain.configureForStreamFormat(normalizedFormat);
-      } catch (err) {
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] failed to configure swapchain for stream format ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-        );
-        return false;
-      }
-      this._streamSwapchainFormat = normalizedFormat;
-      this._swapchainViewFormat = null;
-      if (typeof swapchain.format === 'string' && swapchain.format.length > 0) {
-        this.format = swapchain.format;
-      }
-      return finishFormatUpdate();
-    }
-
-    // Raw canvas context fallback (no WgpuSwapchain attached)
-    const isSrgb = normalizedFormat.endsWith('-srgb');
-    const baseFormat = isSrgb ? normalizedFormat.slice(0, -5) : normalizedFormat;
-    if (
-      baseFormat !== 'rgba8unorm' &&
-      baseFormat !== 'bgra8unorm' &&
-      baseFormat !== 'rgba16float'
-    ) {
-      return false;
-    }
-    const viewFormat = isSrgb ? normalizedFormat : null;
-    this._streamSwapchainFormat = normalizedFormat;
-    if (this.format === baseFormat && (this._swapchainViewFormat || null) === viewFormat) {
-      return finishFormatUpdate();
-    }
-    this.format = baseFormat;
-    this._swapchainViewFormat = viewFormat;
-    const viewFormats = viewFormat ? [viewFormat] : null;
-    if (swapchain && typeof swapchain.setFormat === 'function') {
-      try {
-        swapchain.setFormat(baseFormat, viewFormats);
-      } catch (err) {
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] failed to reconfigure swapchain format to ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-        );
-        return false;
-      }
-      return finishFormatUpdate();
-    }
-    if (this.ctx && typeof this.ctx.configure === 'function' && this.device) {
-      try {
-        const cfg = {
-          device: this.device,
-          format: baseFormat,
-          alphaMode: this._alphaMode || 'opaque',
-        };
-        if (viewFormats) {
-          cfg.viewFormats = viewFormats;
-        }
-        configureCanvasContextWithViewFormats(this.ctx, cfg);
-      } catch (err) {
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] failed to reconfigure canvas context format to ${normalizedFormat}: ${sanitizeGpuErrorDetail(err)}`
-        );
-        return false;
-      }
-      return finishFormatUpdate();
-    }
-    return finishFormatUpdate();
+    return this._presentSurface.setSwapchainFormat(this, declaredFormat);
   }
 
-  /**
-   * Configure swapchain HDR/SDR tonemapping and transfer options at runtime.
-   * Re-applies the active stream swapchain format immediately when one has been configured.
-   *
-   * @param {{
-   *   mode?: 'auto' | 'none' | 'passthrough' | 'reinhard' | 'aces' | null,
-   *   toneMapMode?: 'auto' | 'none' | 'passthrough' | 'reinhard' | 'aces' | null,
-   *   exposure?: number,
-   *   applySrgbEncode?: boolean | null,
-   *   hdrMode?: 'sdr-tonemap' | 'extended' | 'auto',
-   *   rgb10a2Transfer?: 'sdr' | 'linear',
-   * }} [opts]
-   */
   setSwapchainToneMapOptions(opts = {}) {
-    const o = opts && typeof opts === 'object' ? opts : {};
-    if (o.mode !== undefined || o.toneMapMode !== undefined) {
-      this._swapchainToneMapMode = normalizeSwapchainToneMapMode(
-        o.mode !== undefined ? o.mode : o.toneMapMode
-      );
-    }
-    if (o.exposure !== undefined) {
-      this._swapchainExposure = normalizeSwapchainExposure(o.exposure, this._swapchainExposure);
-    }
-    if (o.applySrgbEncode !== undefined) {
-      this._swapchainApplySrgbEncode =
-        typeof o.applySrgbEncode === 'boolean' ? o.applySrgbEncode : null;
-    }
-    if (o.hdrMode !== undefined) {
-      this._swapchainHdrMode = normalizeSwapchainHdrMode(o.hdrMode);
-    }
-    if (o.rgb10a2Transfer !== undefined) {
-      this._swapchainRgb10a2Transfer = o.rgb10a2Transfer === 'linear' ? 'linear' : 'sdr';
-    }
-    if (this._streamSwapchainFormat) {
-      this.setSwapchainFormat(this._streamSwapchainFormat);
-    } else if (
-      this._swapchain &&
-      !this._swapchain.isDestroyed &&
-      typeof this._swapchain.setToneMapOptions === 'function'
-    ) {
-      const mode = this._swapchainToneMapMode || 'none';
-      this._activeToneMapMode = mode;
-      this._activeApplySrgbEncode = Boolean(this._swapchainApplySrgbEncode);
-      try {
-        this._swapchain.setToneMapOptions({
-          mode,
-          exposure: this._swapchainExposure,
-          applySrgbEncode: this._swapchainApplySrgbEncode,
-        });
-      } catch (_) {
-        // Ignore mock swapchains without tonemap options.
-      }
-    }
-    return {
-      toneMapMode: this._activeToneMapMode,
-      configuredToneMapMode: this._swapchainToneMapMode,
-      exposure: this._swapchainExposure,
-      applySrgbEncode: this._activeApplySrgbEncode,
-      hdrMode: this._swapchainHdrMode,
-      rgb10a2Transfer: this._swapchainRgb10a2Transfer,
-      streamFormat: this._streamSwapchainFormat,
-      canvasFormat: this.format,
-      viewFormat: this._swapchainViewFormat,
-      usesBlitFallback: Boolean(this._swapchain && this._swapchain.usesBlitFallback === true),
-    };
+    return this._presentSurface.setSwapchainToneMapOptions(this, opts);
   }
 
   /**
@@ -10873,6 +8134,9 @@ class WgpuCommandProcessor {
       configureCanvasContextWithCopySrc(this.ctx, cfg);
     }
     this._recreateOwnedSubsystems(newDevice);
+    if (this._stagingHelper && typeof this._stagingHelper.setDevice === 'function') {
+      this._stagingHelper.setDevice(newDevice);
+    }
     if (options.clearReplayShadows === true) {
       this._clearShadowBuffers();
     }
@@ -11621,21 +8885,11 @@ class WgpuCommandProcessor {
    * @returns {number} Number of invalidated idle render targets
    */
   onResize(width, height) {
-    if (typeof width === 'number' && Number.isFinite(width) && width > 0) {
-      this._viewportWidth = Math.floor(width);
-    }
-    if (typeof height === 'number' && Number.isFinite(height) && height > 0) {
-      this._viewportHeight = Math.floor(height);
-    }
-    if (
-      !this._destroyed &&
-      this.rtPool &&
-      !this.rtPool.isDestroyed &&
-      typeof this.rtPool.invalidateAll === 'function'
-    ) {
-      return this.rtPool.invalidateAll();
-    }
-    return 0;
+    return this._presentSurface.resize(width, height, {
+      host: this,
+      skipCanvasResize: true,
+      skipSwapchainResize: true,
+    }).invalidatedRenderTargets;
   }
 
   handleResize(width, height) {
@@ -12446,20 +9700,7 @@ class WgpuCommandProcessor {
   }
 
   _acquireDirectWriteScratch(requiredBytes) {
-    if (requiredBytes <= 0 || requiredBytes > MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES) {
-      return null;
-    }
-    if (this._directWriteScratch && this._directWriteScratch.byteLength >= requiredBytes) {
-      return this._directWriteScratch;
-    }
-    const allocBytes = this._directWriteScratch
-      ? Math.min(
-          MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
-          Math.max(requiredBytes, this._directWriteScratch.byteLength * 2)
-        )
-      : requiredBytes;
-    this._directWriteScratch = new Uint8Array(allocBytes);
-    return this._directWriteScratch;
+    return this._stagingHelper.acquireDirectWriteScratch(requiredBytes);
   }
 
   _handleCreateBuffer(view, payloadOffset) {
@@ -12501,83 +9742,7 @@ class WgpuCommandProcessor {
     const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen);
     if (dataLen === 0) return;
 
-    if (
-      this.stagingPool &&
-      !this.stagingPool._destroyed &&
-      typeof this.stagingPool.stageBufferUpload === 'function' &&
-      dstOffset % 4 === 0
-    ) {
-      const rem = dataLen % 4;
-      const copySize = rem === 0 ? dataLen : dataLen + (4 - rem);
-      const fitsDst = typeof buffer.size !== 'number' || dstOffset + copySize <= buffer.size;
-      if (fitsDst) {
-        const encoder = this._ensurePendingEncoder();
-        if (encoder && typeof encoder.copyBufferToBuffer === 'function') {
-          try {
-            this.stagingPool.stageBufferUpload(encoder, buffer, dstOffset, data);
-            this._hasPendingUploadCommands = true;
-            return;
-          } catch (err) {
-            // If stagingPool budget is exhausted mid-frame (e.g. massive loading burst),
-            // flush pending uploads and fall back cleanly to <=4 MiB chunked queue.writeBuffer.
-            if (err instanceof RangeError) {
-              this._flushPendingUploads(true);
-            } else {
-              throw err;
-            }
-          }
-        } else if (!this._hasPendingUploadCommands) {
-          this._pendingEncoder = null;
-        }
-      }
-    }
-
-    const isShared =
-      typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer;
-    const chunkMax = MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES;
-    if (data.byteLength > chunkMax) {
-      for (let off = 0; off < data.byteLength; off += chunkMax) {
-        const rawLen = Math.min(chunkMax, data.byteLength - off);
-        const rem = rawLen % 4;
-        const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
-        const srcSlice = data.subarray(off, off + rawLen);
-        if (!isShared && rem === 0) {
-          this.device.queue.writeBuffer(buffer, dstOffset + off, srcSlice);
-        } else {
-          const scratch = this._acquireDirectWriteScratch(alignedLen);
-          const dst = scratch
-            ? scratch.byteLength === alignedLen
-              ? scratch
-              : scratch.subarray(0, alignedLen)
-            : new Uint8Array(alignedLen);
-          dst.set(srcSlice, 0);
-          if (rem !== 0) {
-            dst.fill(0, rawLen, alignedLen);
-          }
-          this.device.queue.writeBuffer(buffer, dstOffset + off, dst);
-        }
-      }
-      this._chunkedWriteBufferUploads += 1;
-      return;
-    }
-
-    const rem = data.byteLength % 4;
-    if (!isShared && rem === 0) {
-      this.device.queue.writeBuffer(buffer, dstOffset, data);
-      return;
-    }
-    const alignedLen = rem === 0 ? data.byteLength : data.byteLength + (4 - rem);
-    const scratch = this._acquireDirectWriteScratch(alignedLen);
-    const dst = scratch
-      ? scratch.byteLength === alignedLen
-        ? scratch
-        : scratch.subarray(0, alignedLen)
-      : new Uint8Array(alignedLen);
-    dst.set(data, 0);
-    if (rem !== 0) {
-      dst.fill(0, data.byteLength, alignedLen);
-    }
-    this.device.queue.writeBuffer(buffer, dstOffset, dst);
+    this._stagingHelper.writeBuffer(this, buffer, dstOffset, data);
   }
 
   _resolveShaderPayload(id, stage, rawCode, trimmed, hashOnlyHex) {
@@ -14771,148 +11936,17 @@ class WgpuCommandProcessor {
     if (!texture) return;
 
     const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 48, dataLen);
-
-    const origin = this._wtOriginScratch;
-    origin.x = originX;
-    origin.y = originY;
-    origin.z = originZ;
-
-    if (
-      this.stagingPool &&
-      !this.stagingPool._destroyed &&
-      typeof this.stagingPool.stageTextureUpload === 'function' &&
-      width > 0 &&
-      height > 0 &&
-      dataLen > 0
-    ) {
-      const effectiveRowsPerImage = rowsPerImage > 0 ? rowsPerImage : height;
-      const totalRows = effectiveRowsPerImage * depthOrArrayLayers;
-      const canStage =
-        bytesPerRow > 0
-          ? dataLen >= bytesPerRow * totalRows
-          : totalRows > 0 && dataLen % totalRows === 0;
-      if (canStage) {
-        const encoder = this._ensurePendingEncoder();
-        if (encoder && typeof encoder.copyBufferToTexture === 'function') {
-          const stageLayout = this._wtStageLayoutScratch;
-          stageLayout.width = width;
-          stageLayout.height = height;
-          stageLayout.depthOrArrayLayers = depthOrArrayLayers;
-          stageLayout.mipLevel = mipLevel;
-          stageLayout.bytesPerRow = bytesPerRow > 0 ? bytesPerRow : undefined;
-          stageLayout.rowsPerImage = rowsPerImage > 0 ? rowsPerImage : undefined;
-          try {
-            this.stagingPool.stageTextureUpload(encoder, texture, data, stageLayout);
-            this._hasPendingUploadCommands = true;
-            return;
-          } catch (err) {
-            if (err instanceof RangeError) {
-              this._flushPendingUploads(true);
-            } else {
-              throw err;
-            }
-          }
-        }
-        if (!this._hasPendingUploadCommands) {
-          this._pendingEncoder = null;
-        }
-      }
-    }
-
-    let dataLayout;
-    if (bytesPerRow > 0) {
-      if (rowsPerImage > 0) {
-        dataLayout = this._wtLayoutFullScratch;
-        dataLayout.bytesPerRow = bytesPerRow;
-        dataLayout.rowsPerImage = rowsPerImage;
-      } else {
-        dataLayout = this._wtLayoutBprScratch;
-        dataLayout.bytesPerRow = bytesPerRow;
-      }
-    } else if (rowsPerImage > 0) {
-      dataLayout = this._wtLayoutRpiScratch;
-      dataLayout.rowsPerImage = rowsPerImage;
-    } else {
-      dataLayout = this._wtLayoutOffsetOnlyScratch;
-    }
-
-    const dst = this._wtDstScratch;
-    dst.texture = texture;
-    dst.mipLevel = mipLevel;
-
-    const size = this._wtSizeScratch;
-    size.width = width;
-    size.height = height;
-    size.depthOrArrayLayers = depthOrArrayLayers;
-
-    const isShared =
-      typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer;
-    let uploadData = data;
-    if (isShared && data.byteLength > 0) {
-      const scratch = this._acquireDirectWriteScratch(data.byteLength);
-      const copy = scratch
-        ? scratch.byteLength === data.byteLength
-          ? scratch
-          : scratch.subarray(0, data.byteLength)
-        : new Uint8Array(data.byteLength);
-      copy.set(data, 0);
-      uploadData = copy;
-    }
-
-    try {
-      let chunked = false;
-      if (
-        uploadData.byteLength > MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES &&
-        bytesPerRow > 0 &&
-        depthOrArrayLayers === 1 &&
-        height > 1
-      ) {
-        const texMeta = this._textureMeta.get(textureId);
-        const fmtKey =
-          texMeta && typeof texMeta.format === 'string'
-            ? texMeta.format.trim().toLowerCase()
-            : '';
-        const blockH = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] > 0 ? 4 : 1;
-        if (originY % blockH === 0) {
-          const maxBlockRows = Math.max(
-            1,
-            Math.floor(MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES / bytesPerRow)
-          );
-          const chunkH = maxBlockRows * blockH;
-          if (chunkH < height) {
-            chunked = true;
-            for (let yOff = 0; yOff < height; yOff += chunkH) {
-              const sliceH = Math.min(chunkH, height - yOff);
-              const sliceBlockRows = Math.ceil(sliceH / blockH);
-              const byteStart = (yOff / blockH) * bytesPerRow;
-              const byteEnd = Math.min(
-                uploadData.byteLength,
-                byteStart + sliceBlockRows * bytesPerRow
-              );
-              if (byteStart >= byteEnd) {
-                break;
-              }
-              origin.y = originY + yOff;
-              size.height = sliceH;
-              if (rowsPerImage > 0) {
-                dataLayout.rowsPerImage = Math.min(rowsPerImage, sliceBlockRows);
-              }
-              this.device.queue.writeTexture(
-                dst,
-                uploadData.subarray(byteStart, byteEnd),
-                dataLayout,
-                size
-              );
-            }
-          }
-        }
-      }
-      if (!chunked) {
-        this.device.queue.writeTexture(dst, uploadData, dataLayout, size);
-      }
-    } finally {
-      dst.texture = null;
-    }
+    const params = this._wtParamsScratch;
+    params.mipLevel = mipLevel;
+    params.originX = originX;
+    params.originY = originY;
+    params.originZ = originZ;
+    params.width = width;
+    params.height = height;
+    params.depthOrArrayLayers = depthOrArrayLayers;
+    params.bytesPerRow = bytesPerRow;
+    params.rowsPerImage = rowsPerImage;
+    this._stagingHelper.writeTexture(this, texture, textureId, data, params);
   }
 
   get gpuDetiler() {
@@ -14982,59 +12016,11 @@ class WgpuCommandProcessor {
   }
 
   _acquireGpuDetileSrcBuffer(requiredBytes) {
-    if (!this.device || typeof this.device.createBuffer !== 'function' || requiredBytes <= 0) {
-      return null;
-    }
-    const maxStorageSize =
-      this.device.limits &&
-      typeof this.device.limits.maxStorageBufferBindingSize === 'number' &&
-      this.device.limits.maxStorageBufferBindingSize > 0
-        ? this.device.limits.maxStorageBufferBindingSize
-        : 0;
-    if (maxStorageSize > 0 && requiredBytes > maxStorageSize) {
-      return null;
-    }
-    if (
-      this._gpuDetileSrcBuffer &&
-      this._gpuDetileSrcBuffer.destroyed !== true &&
-      this._gpuDetileSrcBufferBytes >= requiredBytes
-    ) {
-      return this._gpuDetileSrcBuffer;
-    }
-    const alignedReq = Math.max(
-      GPU_DETILE_SRC_BUFFER_GRANULARITY,
-      Math.ceil(requiredBytes / GPU_DETILE_SRC_BUFFER_GRANULARITY) *
-        GPU_DETILE_SRC_BUFFER_GRANULARITY
+    return this._stagingHelper.acquireGpuDetileSrcBuffer(
+      this.device,
+      requiredBytes,
+      this._retireGpuResourceBound
     );
-    const prev = this._gpuDetileSrcBuffer;
-    const prevBytes = this._gpuDetileSrcBufferBytes;
-    let nextSize = prev ? Math.max(alignedReq, prevBytes * 2) : alignedReq;
-    if (maxStorageSize > 0 && nextSize > maxStorageSize) {
-      nextSize = Math.floor(maxStorageSize / 4) * 4;
-      if (nextSize < requiredBytes) {
-        return null;
-      }
-    }
-    const usage =
-      typeof GPUBufferUsage !== 'undefined' &&
-      typeof GPUBufferUsage.STORAGE === 'number' &&
-      typeof GPUBufferUsage.COPY_DST === 'number'
-        ? GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST
-        : BUFFER_USAGE.STORAGE | BUFFER_USAGE.COPY_DST;
-    const buffer = this.device.createBuffer({
-      label: 'playgta6-gpu-detile-src',
-      size: nextSize,
-      usage,
-    });
-    if (!buffer) {
-      return null;
-    }
-    this._gpuDetileSrcBuffer = buffer;
-    this._gpuDetileSrcBufferBytes = nextSize;
-    if (prev) {
-      this._retireOrDestroyGpuResource(prev, prevBytes);
-    }
-    return buffer;
   }
 
   /**
@@ -15550,442 +12536,24 @@ class WgpuCommandProcessor {
   }
 
   _acquireClearZeroBuffer(requiredBytes, minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN) {
-    if (!this.device || typeof this.device.createBuffer !== 'function') {
-      return null;
-    }
-    const maxCap = Math.max(CLEAR_TEXTURE_ZERO_BUFFER_BYTES, minChunkBytes);
-    const alignedReq = Math.max(
-      CLEAR_TEXTURE_ZERO_BUFFER_MIN_BYTES,
-      Math.ceil(Math.min(Math.max(CLEAR_TEXTURE_ROW_ALIGN, requiredBytes), maxCap) / CLEAR_TEXTURE_ROW_ALIGN) *
-        CLEAR_TEXTURE_ROW_ALIGN
+    return this._stagingHelper.acquireClearZeroBuffer(
+      this.device,
+      requiredBytes,
+      minChunkBytes,
+      this._retireGpuResourceBound
     );
-    if (this._clearZeroBuffer && this._clearZeroBufferBytes >= alignedReq) {
-      return this._clearZeroBuffer;
-    }
-    const prev = this._clearZeroBuffer;
-    const prevBytes = this._clearZeroBufferBytes;
-    const nextSize = prev
-      ? Math.min(maxCap, Math.max(alignedReq, prevBytes * 2))
-      : Math.min(maxCap, alignedReq);
-    const usage =
-      typeof GPUBufferUsage !== 'undefined' && typeof GPUBufferUsage.COPY_SRC === 'number'
-        ? GPUBufferUsage.COPY_SRC
-        : BUFFER_USAGE.COPY_SRC;
-    const buffer = this.device.createBuffer({
-      size: nextSize,
-      usage,
-    });
-    this._clearZeroBuffer = buffer;
-    this._clearZeroBufferBytes = nextSize;
-    if (prev) {
-      this._retireOrDestroyGpuResource(prev, prevBytes);
-    }
-    return buffer;
   }
 
   _acquireClearZeroScratch(requiredBytes, minChunkBytes = CLEAR_TEXTURE_ROW_ALIGN) {
-    const maxCap = Math.max(CLEAR_TEXTURE_ZERO_SCRATCH_MAX_BYTES, minChunkBytes);
-    const targetBytes = Math.min(
-      maxCap,
-      Math.max(CLEAR_TEXTURE_ROW_ALIGN, Math.ceil(requiredBytes / CLEAR_TEXTURE_ROW_ALIGN) * CLEAR_TEXTURE_ROW_ALIGN)
-    );
-    if (this._clearZeroScratch && this._clearZeroScratch.byteLength >= targetBytes) {
-      return this._clearZeroScratch;
-    }
-    const nextSize = this._clearZeroScratch
-      ? Math.min(maxCap, Math.max(targetBytes, this._clearZeroScratch.byteLength * 2))
-      : targetBytes;
-    this._clearZeroScratch = new Uint8Array(nextSize);
-    return this._clearZeroScratch;
+    return this._stagingHelper.acquireClearZeroScratch(requiredBytes, minChunkBytes);
   }
 
   _resolveClearTextureInfo(textureId, extMeta = null) {
-    const texture = this.textures.get(textureId);
-    if (!texture || texture.destroyed === true) {
-      return null;
-    }
-    const renderStateExt = this._getRenderStateExtension();
-    const rsMeta =
-      extMeta ||
-      (renderStateExt &&
-      renderStateExt.textureMeta &&
-      typeof renderStateExt.textureMeta.get === 'function'
-        ? renderStateExt.textureMeta.get(textureId) || null
-        : null);
-    const meta = this._textureMeta.get(textureId) || null;
-    const desc = texture && typeof texture.desc === 'object' ? texture.desc : null;
-    const descSize = desc && typeof desc.size === 'object' ? desc.size : null;
-
-    const dimension =
-      (typeof texture.dimension === 'string' && texture.dimension.length > 0 ? texture.dimension : null) ||
-      (rsMeta && typeof rsMeta.dimension === 'string' && rsMeta.dimension.length > 0 ? rsMeta.dimension : null) ||
-      (meta && typeof meta.dimension === 'string' && meta.dimension.length > 0 ? meta.dimension : null) ||
-      (desc && typeof desc.dimension === 'string' && desc.dimension.length > 0 ? desc.dimension : null) ||
-      '2d';
-    const is1D = dimension === '1d';
-
-    const width = Math.max(
-      1,
-      Math.floor(
-        Number(
-          (typeof texture.width === 'number' && texture.width > 0 ? texture.width : 0) ||
-            (rsMeta && rsMeta.width > 0 ? rsMeta.width : 0) ||
-            (meta && meta.width > 0 ? meta.width : 0) ||
-            (descSize && descSize.width > 0 ? descSize.width : 0) ||
-            (Array.isArray(descSize) && descSize[0] > 0 ? descSize[0] : 0) ||
-            1
-        )
-      )
-    );
-    const height = is1D
-      ? 1
-      : Math.max(
-          1,
-          Math.floor(
-            Number(
-              (typeof texture.height === 'number' && texture.height > 0 ? texture.height : 0) ||
-                (rsMeta && rsMeta.height > 0 ? rsMeta.height : 0) ||
-                (meta && meta.height > 0 ? meta.height : 0) ||
-                (descSize && descSize.height > 0 ? descSize.height : 0) ||
-                (Array.isArray(descSize) && descSize[1] > 0 ? descSize[1] : 0) ||
-                1
-            )
-          )
-        );
-    const depthOrArrayLayers = is1D
-      ? 1
-      : Math.max(
-          1,
-          Math.floor(
-            Number(
-              (typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 0
-                ? texture.depthOrArrayLayers
-                : 0) ||
-                (rsMeta && rsMeta.depthOrArrayLayers > 0 ? rsMeta.depthOrArrayLayers : 0) ||
-                (meta && meta.depthOrArrayLayers > 0 ? meta.depthOrArrayLayers : 0) ||
-                (descSize && descSize.depthOrArrayLayers > 0 ? descSize.depthOrArrayLayers : 0) ||
-                (Array.isArray(descSize) && descSize[2] > 0 ? descSize[2] : 0) ||
-                1
-            )
-          )
-        );
-    const mipLevelCount = is1D
-      ? 1
-      : Math.max(
-          1,
-          Math.floor(
-            Number(
-              (typeof texture.mipLevelCount === 'number' && texture.mipLevelCount > 0
-                ? texture.mipLevelCount
-                : 0) ||
-                (rsMeta && rsMeta.mipLevelCount > 0 ? rsMeta.mipLevelCount : 0) ||
-                (meta && meta.mipLevelCount > 0 ? meta.mipLevelCount : 0) ||
-                (desc && desc.mipLevelCount > 0 ? desc.mipLevelCount : 0) ||
-                1
-            )
-          )
-        );
-    const sampleCount = Math.max(
-      1,
-      Math.floor(
-        Number(
-          (typeof texture.sampleCount === 'number' && texture.sampleCount > 0
-            ? texture.sampleCount
-            : 0) ||
-            (rsMeta && rsMeta.sampleCount > 0 ? rsMeta.sampleCount : 0) ||
-            (meta && meta.sampleCount > 0 ? meta.sampleCount : 0) ||
-            (desc && desc.sampleCount > 0 ? desc.sampleCount : 0) ||
-            1
-        )
-      )
-    );
-    const rawFormat =
-      (rsMeta && typeof rsMeta.format === 'string' && rsMeta.format.length > 0 ? rsMeta.format : null) ||
-      (typeof texture.format === 'string' && texture.format.length > 0 ? texture.format : null) ||
-      (meta && typeof meta.format === 'string' && meta.format.length > 0 ? meta.format : null) ||
-      (desc && typeof desc.format === 'string' && desc.format.length > 0 ? desc.format : null) ||
-      'rgba8unorm';
-    const format = rawFormat.trim().toLowerCase();
-    const usage =
-      typeof texture.usage === 'number'
-        ? texture.usage
-        : rsMeta && typeof rsMeta.usage === 'number'
-          ? rsMeta.usage
-          : meta && typeof meta.usage === 'number'
-            ? meta.usage
-            : desc && typeof desc.usage === 'number'
-              ? desc.usage
-              : 0;
-
-    return {
-      texture,
-      width,
-      height,
-      depthOrArrayLayers,
-      mipLevelCount,
-      sampleCount,
-      format,
-      dimension,
-      usage,
-    };
+    return this._stagingHelper.resolveClearTextureInfo(this, textureId, extMeta);
   }
 
-  /**
-   * ClearTexture (opcode 63, kGpuOpcodeClearTexture): zero every mip level and layer/slice
-   * of `textureId` so recycled pooled textures read identically to freshly created ones.
-   */
   _clearTextureById(textureId, extMeta = null) {
-    const info = this._resolveClearTextureInfo(textureId, extMeta);
-    if (!info) {
-      this._clearTextureStats.missing += 1;
-      return { status: 'missing' };
-    }
-    const {
-      texture,
-      width,
-      height,
-      depthOrArrayLayers,
-      mipLevelCount,
-      sampleCount,
-      format,
-      dimension,
-      usage,
-    } = info;
-
-    if (CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS.has(format)) {
-      this._clearTextureStats.invalid += 1;
-      return {
-        status: 'invalid',
-        error: `ClearTexture ${textureId}: depth/stencil format '${format}' is not supported`,
-      };
-    }
-    if (sampleCount > 1) {
-      this._clearTextureStats.invalid += 1;
-      return {
-        status: 'invalid',
-        error: `ClearTexture ${textureId}: multisampled texture (sampleCount=${sampleCount}) is not supported`,
-      };
-    }
-
-    const bcBlockBytes = TEXTURE_BLOCK_FORMAT_BYTES[format] || 0;
-    const isCompressed = bcBlockBytes > 0;
-    const blockW = isCompressed ? 4 : 1;
-    const blockH = isCompressed ? 4 : 1;
-    const blockBytes = isCompressed ? bcBlockBytes : TEXTURE_FORMAT_BPP[format] || 0;
-    if (blockBytes <= 0) {
-      this._clearTextureStats.invalid += 1;
-      return {
-        status: 'invalid',
-        error: `ClearTexture ${textureId}: unsupported texture format '${format}'`,
-      };
-    }
-
-    const hasRenderAttachment = (usage & TEXTURE_USAGE.RENDER_ATTACHMENT) !== 0;
-    const hasCopyDst = (usage & TEXTURE_USAGE.COPY_DST) !== 0;
-    const canRenderPassClear =
-      hasRenderAttachment &&
-      !isCompressed &&
-      dimension === '2d' &&
-      !CLEAR_TEXTURE_NON_RENDERABLE_FORMATS.has(format) &&
-      typeof texture.createView === 'function' &&
-      this.device &&
-      typeof this.device.createCommandEncoder === 'function' &&
-      this.device.queue &&
-      typeof this.device.queue.submit === 'function';
-
-    if (!canRenderPassClear && !hasCopyDst) {
-      this._clearTextureStats.invalid += 1;
-      return {
-        status: 'invalid',
-        error: `ClearTexture ${textureId}: not a single-sample color COPY_DST or RENDER_ATTACHMENT texture`,
-      };
-    }
-
-    // Flush any earlier staged texture/buffer uploads before clearing so earlier writes are wiped
-    // and subsequent writes land cleanly on top of the zeroed texture.
-    if (this._pendingEncoder && this._hasPendingUploadCommands) {
-      this._flushPendingUploads(false);
-    }
-
-    if (canRenderPassClear) {
-      try {
-        const encoder = this.device.createCommandEncoder();
-        if (
-          encoder &&
-          typeof encoder.beginRenderPass === 'function' &&
-          typeof encoder.finish === 'function'
-        ) {
-          for (let mip = 0; mip < mipLevelCount; mip += 1) {
-            for (let layer = 0; layer < depthOrArrayLayers; layer += 1) {
-              const view = texture.createView({
-                dimension: '2d',
-                baseMipLevel: mip,
-                mipLevelCount: 1,
-                baseArrayLayer: layer,
-                arrayLayerCount: 1,
-              });
-              const pass = encoder.beginRenderPass({
-                colorAttachments: [
-                  {
-                    view,
-                    loadOp: 'clear',
-                    storeOp: 'store',
-                    clearValue: CLEAR_TEXTURE_ZERO_COLOR,
-                  },
-                ],
-              });
-              pass.end();
-            }
-          }
-          this.device.queue.submit([encoder.finish()]);
-          this._clearTextureStats.cleared += 1;
-          this._clearTextureStats.renderPassClears += 1;
-          this._clearTextureStats.copies += mipLevelCount * depthOrArrayLayers;
-          return {
-            status: 'cleared',
-            mode: 'renderPass',
-            subresources: mipLevelCount * depthOrArrayLayers,
-          };
-        }
-      } catch (err) {
-        if (!hasCopyDst) {
-          this._clearTextureStats.invalid += 1;
-          return {
-            status: 'invalid',
-            error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
-          };
-        }
-      }
-    }
-
-    const plan = planClearTextureCopies(
-      {
-        width,
-        height,
-        depthOrArrayLayers,
-        mipLevelCount,
-        dimension,
-        blockW,
-        blockH,
-        blockBytes,
-      },
-      CLEAR_TEXTURE_ZERO_BUFFER_BYTES
-    );
-    if (plan.copies.length === 0) {
-      this._clearTextureStats.cleared += 1;
-      return { status: 'cleared', mode: 'noop', copies: 0 };
-    }
-
-    // Prefer GPU-side copyBufferToTexture from a reusable zero-initialized GPUBuffer (no CPU upload).
-    if (
-      this.device &&
-      typeof this.device.createBuffer === 'function' &&
-      typeof this.device.createCommandEncoder === 'function' &&
-      this.device.queue &&
-      typeof this.device.queue.submit === 'function'
-    ) {
-      let encoder = null;
-      try {
-        encoder = this.device.createCommandEncoder();
-      } catch (_) {
-        encoder = null;
-      }
-      if (
-        encoder &&
-        typeof encoder.copyBufferToTexture === 'function' &&
-        typeof encoder.finish === 'function'
-      ) {
-        try {
-          const zeroBuffer = this._acquireClearZeroBuffer(plan.maxRequiredBytes, plan.widestRow);
-          if (zeroBuffer) {
-            for (let i = 0; i < plan.copies.length; i += 1) {
-              const c = plan.copies[i];
-              encoder.copyBufferToTexture(
-                {
-                  buffer: zeroBuffer,
-                  offset: 0,
-                  bytesPerRow: c.bytesPerRow,
-                  rowsPerImage: c.rowsPerImage,
-                },
-                {
-                  texture,
-                  mipLevel: c.mip,
-                  origin: { x: 0, y: c.y, z: c.z },
-                  aspect: 'all',
-                },
-                {
-                  width: c.width,
-                  height: c.height,
-                  depthOrArrayLayers: c.depth,
-                }
-              );
-            }
-            this.device.queue.submit([encoder.finish()]);
-            this._clearTextureStats.cleared += 1;
-            this._clearTextureStats.copyClears += 1;
-            this._clearTextureStats.copies += plan.copies.length;
-            return { status: 'cleared', mode: 'copyBufferToTexture', copies: plan.copies.length };
-          }
-        } catch (err) {
-          if (!this.device.queue || typeof this.device.queue.writeTexture !== 'function') {
-            this._clearTextureStats.invalid += 1;
-            return {
-              status: 'invalid',
-              error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
-            };
-          }
-        }
-      }
-    }
-
-    // Fallback when copyBufferToTexture is unavailable: writeTexture with a bounded reusable zero Uint8Array.
-    if (this.device && this.device.queue && typeof this.device.queue.writeTexture === 'function') {
-      try {
-        const zeroScratch = this._acquireClearZeroScratch(plan.maxRequiredBytes, plan.widestRow);
-        for (let i = 0; i < plan.copies.length; i += 1) {
-          const c = plan.copies[i];
-          const data =
-            zeroScratch.byteLength === c.copyBytes
-              ? zeroScratch
-              : zeroScratch.subarray(0, c.copyBytes);
-          this.device.queue.writeTexture(
-            {
-              texture,
-              mipLevel: c.mip,
-              origin: { x: 0, y: c.y, z: c.z },
-              aspect: 'all',
-            },
-            data,
-            {
-              offset: 0,
-              bytesPerRow: c.bytesPerRow,
-              rowsPerImage: c.rowsPerImage,
-            },
-            {
-              width: c.width,
-              height: c.height,
-              depthOrArrayLayers: c.depth,
-            }
-          );
-        }
-        this._clearTextureStats.cleared += 1;
-        this._clearTextureStats.writeTextureClears += 1;
-        this._clearTextureStats.copies += plan.copies.length;
-        return { status: 'cleared', mode: 'writeTexture', copies: plan.copies.length };
-      } catch (err) {
-        this._clearTextureStats.invalid += 1;
-        return {
-          status: 'invalid',
-          error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
-        };
-      }
-    }
-
-    this._clearTextureStats.invalid += 1;
-    return {
-      status: 'invalid',
-      error: `ClearTexture ${textureId}: device lacks copyBufferToTexture and queue.writeTexture`,
-    };
+    return this._stagingHelper.clearTextureById(this, textureId, extMeta);
   }
 
   _handleClearTexture(view, payloadOffset) {
@@ -17597,23 +14165,11 @@ class WgpuCommandProcessor {
     this._pendingEncoder = null;
     this._hasPendingUploadCommands = false;
 
-    // W99: a torn-down WebGPU instance throws `OperationError` from createCommandEncoder /
-    // getCurrentTexture; record it and drop the frame instead of crashing the message loop.
-    // W112 / W121: when WgpuSwapchain activates offscreen blit fallback for a non-canvas
-    // stream format, bind the intermediate render-target view for SWAPCHAIN_TEXTURE_ID passes
-    // and keep the canvas view handy to blit right before encoder.finish() / queue.submit().
-    const activeSwapchain =
-      this._swapchain && !this._swapchain.isDestroyed ? this._swapchain : null;
-    const useSwapchainBlitFallback = Boolean(
-      activeSwapchain &&
-        activeSwapchain.usesBlitFallback === true &&
-        activeSwapchain.isConfigured !== false &&
-        typeof activeSwapchain.getRenderTargetView === 'function'
-    );
-
     const profilePresent = this._stallProfileActive === true && this._stallProfileDetailed === true;
     const pStartMs = profilePresent ? this._getNowMs() : 0;
     let encoder;
+    let activeSwapchain = null;
+    let useSwapchainBlitFallback = false;
     let swapchainTexture;
     let swapchainView;
     let canvasTexture = null;
@@ -17621,23 +14177,20 @@ class WgpuCommandProcessor {
     try {
       encoder = pendingEncoder || this.device.createCommandEncoder();
       const getTexStartMs = profilePresent ? this._getNowMs() : 0;
-      canvasTexture = this.ctx.getCurrentTexture();
+      const presentTarget = this._presentSurface.acquirePresentTarget(
+        this.ctx,
+        this,
+        this._presentTargetScratch
+      );
       if (profilePresent) {
         this._stallPresentBreakdown.getTexMs += this._getNowMs() - getTexStartMs;
       }
-      canvasView =
-        canvasTexture && typeof canvasTexture.createView === 'function'
-          ? this._swapchainViewFormat && !useSwapchainBlitFallback
-            ? canvasTexture.createView({ format: this._swapchainViewFormat })
-            : canvasTexture.createView()
-          : canvasTexture;
-      if (useSwapchainBlitFallback) {
-        swapchainView = activeSwapchain.getRenderTargetView();
-        swapchainTexture = activeSwapchain.intermediateTexture || canvasTexture;
-      } else {
-        swapchainTexture = canvasTexture;
-        swapchainView = canvasView;
-      }
+      activeSwapchain = presentTarget.activeSwapchain;
+      useSwapchainBlitFallback = presentTarget.useSwapchainBlitFallback;
+      canvasTexture = presentTarget.canvasTexture;
+      canvasView = presentTarget.canvasView;
+      swapchainTexture = presentTarget.swapchainTexture;
+      swapchainView = presentTarget.swapchainView;
     } catch (err) {
       this._notePresentSubmitFailure(err);
       if (readbackOnly) {
@@ -17934,16 +14487,10 @@ class WgpuCommandProcessor {
     // right before finishing and submitting when blit fallback is active (zero overhead
     // when usesBlitFallback === false).
     const blitStartMs = profilePresent ? this._getNowMs() : 0;
-    if (
-      !readbackOnly &&
-      useSwapchainBlitFallback &&
-      typeof activeSwapchain.blitToCanvasIfNeeded === 'function'
-    ) {
-      try {
-        activeSwapchain.blitToCanvasIfNeeded(encoder, canvasView);
-      } catch (err) {
+    if (!readbackOnly && useSwapchainBlitFallback) {
+      this._presentSurface.encodeBlitIfNeeded(encoder, canvasView, activeSwapchain, (err) => {
         this._recordOpValidationError('SwapchainBlit', sanitizeGpuErrorDetail(err));
-      }
+      });
     }
     if (profilePresent) {
       this._stallPresentBreakdown.blitMs += this._getNowMs() - blitStartMs;
@@ -20041,43 +16588,13 @@ class WgpuCommandProcessor {
         texture.destroy();
       }
     }
-    if (Array.isArray(this._recordedReadbacks) && this._recordedReadbacks.length > 0) {
-      for (let i = 0; i < this._recordedReadbacks.length; i += 1) {
-        const staging = this._recordedReadbacks[i] && this._recordedReadbacks[i].staging;
-        if (staging && typeof staging.destroy === 'function') {
-          try {
-            staging.destroy();
-          } catch (_) {
-            // Ignore teardown errors on readback staging buffers.
-          }
-        }
-      }
-      this._recordedReadbacks = [];
+    if (this._presentSurface) {
+      this._presentSurface.destroyPendingReadbacks(this);
     }
     this._flushAllDeferredGpuDestroysImmediate(destroyedByRegistry);
 
-    if (this._clearZeroBuffer) {
-      if (typeof this._clearZeroBuffer.destroy === 'function') {
-        try {
-          this._clearZeroBuffer.destroy();
-        } catch (_) {
-          // Ignore teardown errors on clear zero buffer.
-        }
-      }
-      this._clearZeroBuffer = null;
-      this._clearZeroBufferBytes = 0;
-    }
-    this._clearZeroScratch = null;
-    if (this._gpuDetileSrcBuffer) {
-      if (typeof this._gpuDetileSrcBuffer.destroy === 'function') {
-        try {
-          this._gpuDetileSrcBuffer.destroy();
-        } catch (_) {
-          // Ignore teardown errors on tiled detile staging buffer.
-        }
-      }
-      this._gpuDetileSrcBuffer = null;
-      this._gpuDetileSrcBufferBytes = 0;
+    if (this._stagingHelper) {
+      this._stagingHelper.destroy();
     }
     this._hasPendingGpuDetile = false;
     if (this._gpuDetiler) {
@@ -21251,69 +17768,6 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
     }
   }
   return snapshot;
-}
-
-/**
- * W121: sanitized swapchain format and W112 offscreen blit-fallback counters.
- *
- * @returns {{ swapchainFormat: string | null, canvasFormat: string | null, usesBlitFallback: boolean, blitCount: number }}
- */
-function resolveSwapchainTelemetry(processor, stats) {
-  let raw = null;
-  try {
-    const swap =
-      (processor && processor.swapchain) ||
-      (processor && processor._swapchain) ||
-      null;
-    if (swap && typeof swap.getStats === 'function') {
-      raw = swap.getStats();
-    } else if (swap && typeof swap === 'object') {
-      raw = swap;
-    }
-  } catch (_) {
-    raw = null;
-  }
-  if (!raw || typeof raw !== 'object') {
-    if (stats && stats.swapchainStats && typeof stats.swapchainStats === 'object') {
-      raw = stats.swapchainStats;
-    } else if (stats && stats.swapchain && typeof stats.swapchain === 'object') {
-      raw = stats.swapchain;
-    }
-  }
-  const src = raw && typeof raw === 'object' ? raw : {};
-  const swapchainFormat = sanitizeSwapchainFormatToken(
-    (processor && processor._swapchainViewFormat && processor._streamSwapchainFormat) ||
-      src.swapchainFormat ||
-      src.streamFormat ||
-      src.format ||
-      (stats && stats.swapchainFormat) ||
-      (processor && processor._streamSwapchainFormat) ||
-      (processor && processor.format) ||
-      null
-  );
-  const canvasFormat = sanitizeSwapchainFormatToken(
-    src.canvasFormat ||
-      src.format ||
-      (processor && processor.format) ||
-      swapchainFormat ||
-      null
-  );
-  const usesBlitFallback = Boolean(
-    src.usesBlitFallback === true ||
-      (stats && stats.usesBlitFallback === true)
-  );
-  const blitCount = toNonNegativeInt(
-    src.blitCount !== undefined
-      ? src.blitCount
-      : stats && stats.blitCount,
-    0
-  );
-  return {
-    swapchainFormat,
-    canvasFormat,
-    usesBlitFallback,
-    blitCount,
-  };
 }
 
 /**
@@ -24606,6 +21060,10 @@ const exportedApi = {
   resolveGpuDetilerApi,
   resolveMemoryPressureApi,
   resolveReplayShadowsApi,
+  resolveWgpuStagingPoolApi,
+  resolveWgpuPresentSurfaceApi,
+  WgpuStagingPool,
+  WgpuPresentSurface,
   estimateTextureBytes,
   planClearTextureCopies,
   decodeReadbackPayload,
