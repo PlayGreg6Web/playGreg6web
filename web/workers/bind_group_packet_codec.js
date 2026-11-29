@@ -1694,6 +1694,7 @@
       let entryResource = null;
       let entryUsedDummy = false;
       let bufferUsage = null;
+      let bufferRequestedUsage = null;
       let bufferSizeKnown = null;
       let textureUsage = null;
       let textureFormat = null;
@@ -1743,6 +1744,9 @@
             bufferUsage = bufMeta.usage;
           } else if (buffer.desc && typeof buffer.desc.usage === 'number') {
             bufferUsage = buffer.desc.usage;
+          }
+          if (bufMeta && typeof bufMeta.requestedUsage === 'number') {
+            bufferRequestedUsage = bufMeta.requestedUsage;
           }
           const bufOffset = Number(view.getBigUint64(o + 16, true));
           const requestedSizeBig = view.getBigUint64(o + 24, true);
@@ -2519,10 +2523,15 @@
         if (!kindMismatch && !entryUsedDummy && layoutEntry && layoutEntry.buffer) {
           resourceKind = layoutEntry.buffer.type || 'uniform';
         } else {
+          // Prefer the guest's requested usage for auto-layout pass-0 kind classification so
+          // STORAGE buffers promoted with UNIFORM for D3D12 root-CBV parity still prefer
+          // var<storage> slots before falling back to var<uniform> in pass 1.
+          const classifyUsage =
+            bufferRequestedUsage !== null ? bufferRequestedUsage : bufferUsage;
           resourceKind =
-            bufferUsage !== null &&
-            (bufferUsage & GPU_BUFFER_USAGE_STORAGE) !== 0 &&
-            (bufferUsage & GPU_BUFFER_USAGE_UNIFORM) === 0
+            classifyUsage !== null &&
+            (classifyUsage & GPU_BUFFER_USAGE_STORAGE) !== 0 &&
+            (classifyUsage & GPU_BUFFER_USAGE_UNIFORM) === 0
               ? 'storage'
               : 'uniform';
         }

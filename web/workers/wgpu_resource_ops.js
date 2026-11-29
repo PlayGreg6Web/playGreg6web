@@ -346,6 +346,25 @@
   }
 
   /**
+   * Normalize guest CreateBuffer usage flags to match Native Dawn parity
+   * (`native_executor.cpp:4349-4353` & `layout_model.h:472`).
+   *
+   * D3D12 root CBVs can address any buffer (including `STORAGE | COPY_DST = 0x88`)
+   * and aliasing read-only storage bindings can require copies, so any buffer with
+   * `STORAGE (0x80)` and neither `MAP_READ (0x01)` nor `MAP_WRITE (0x02)` also
+   * receives `UNIFORM (0x40)` and `COPY_SRC (0x04)`.
+   */
+  function normalizeGuestBufferUsage(usage) {
+    const raw = (Number(usage) || 0) >>> 0;
+    const hasStorage = (raw & BUFFER_USAGE.STORAGE) !== 0;
+    const hasMapAccess = (raw & (BUFFER_USAGE.MAP_READ | BUFFER_USAGE.MAP_WRITE)) !== 0;
+    if (hasStorage && !hasMapAccess) {
+      return (raw | BUFFER_USAGE.UNIFORM | BUFFER_USAGE.COPY_SRC) >>> 0;
+    }
+    return raw;
+  }
+
+  /**
    * Decode a v1 CreateBuffer packet payload (16 bytes).
    */
   function decodeCreateBufferPayload(view, payloadOffset) {
@@ -2077,15 +2096,20 @@
     handleCreateBuffer(processor, view, payloadOffset) {
       const id = view.getUint32(payloadOffset, true);
       const usage = view.getUint32(payloadOffset + 4, true);
+      const effectiveUsage = normalizeGuestBufferUsage(usage);
       const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
       const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
       processor._destroyBufferIfPresent(id);
       const buffer = processor.device.createBuffer({
         size: byteSize,
-        usage,
+        usage: effectiveUsage,
       });
       processor.buffers.set(id, buffer);
-      processor._bufferMeta.set(id, { usage, byteSize: safeBytes });
+      processor._bufferMeta.set(id, {
+        usage: effectiveUsage,
+        requestedUsage: usage,
+        byteSize: safeBytes,
+      });
       processor._liveBufferBytes += safeBytes;
       if (processor._liveBufferBytes > processor._peakBufferBytes) {
         processor._peakBufferBytes = processor._liveBufferBytes;
@@ -5763,6 +5787,7 @@
     MAX_OVERSIZED_SHADER_HASHES,
     deviceSupportsComputeDetile,
     toUint8ArrayView,
+    normalizeGuestBufferUsage,
     decodeCreateBufferPayload,
     decodeCreateTexturePayload,
     decodeCreateTexture2Payload,
