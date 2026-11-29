@@ -180,10 +180,30 @@ void take_written_pages_ranges(const std::vector<std::pair<uintptr_t, uintptr_t>
     if (cursor->watch_epoch != ~uint64_t{0} && !cursor->peek_watch) {
         backing::take_precollected_pages(ranges, cursor->watch_epoch, &batched, pages);
     }
+    // #663: the others (shared views in them, or outside a collected range) in one batched take when
+    // there are views among them, else one take each.
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> rest;
+    rest.clear();
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        if ((batched.empty() || batched[i] == 0) && ranges[i].second > ranges[i].first) {
+            rest.push_back(ranges[i]);
+        }
+    }
+    bool rest_taken = false;
+    if (!rest.empty()) {
+        uint64_t vc = cursor->view_clock;
+        uint64_t ep = cursor->watch_epoch;
+        rest_taken = backing::take_written_pages_batch(rest, &vc, cursor->watch_epoch == ~uint64_t{0} ? nullptr : &ep,
+                                                       cursor->peek_watch, pages);
+    }
     std::vector<uint64_t> offsets;
     for (size_t i = 0; i < ranges.size(); ++i) {
         if (!batched.empty() && batched[i] != 0) {
             (*ok)[i] = 1;
+            continue;
+        }
+        if (rest_taken) {
+            (*ok)[i] = ranges[i].second > ranges[i].first ? 1 : 0;
             continue;
         }
         const auto& [lo, hi] = ranges[i];

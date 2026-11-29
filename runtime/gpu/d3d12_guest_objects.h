@@ -67,6 +67,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <tuple>
@@ -1063,7 +1064,10 @@ public:
     // ExecuteCommandLists (changed 4 KiB pages become WriteBuffer packets).
     void track_cpu_buffer(Resource* resource);
     void untrack_cpu_buffer(Resource* resource);
-    void flush_cpu_buffers(CommandEncoder& encoder);
+    // #663: with `submission_batch`, the flush's collect of the OS write bits (os::WriteBatch) is handed
+    // to the caller and lasts for the rest of the submission (the bound-texture takes of the append
+    // phase are then served from it, see texture_watch_index_).
+    void flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch = nullptr);
     // Dirty-tracked guest texture memory upload (G49b, G64): tracks FNV-1a 64 hashes of the whole
     // source surface and of each subresource, plus layout metadata, for guest-memory-backed GPU
     // textures, and emits one WriteTexture per changed subresource (every mip and array slice of a
@@ -1505,6 +1509,11 @@ private:
     mutable std::mutex tracked_textures_mutex_;
     std::unordered_map<uint32_t, TrackedTexture> tracked_textures_;
     os::guest_window::SlotIndex texture_slot_index_;    // G68: window slot -> resource_id (under tracked_textures_mutex_)
+    // #663: the native watched host range of each texture (TrackedTexture::view_host / view_size), under
+    // tracked_textures_mutex_. Its hulls join the flush's write-bit collect, so a bound texture's take in
+    // the same submission reads the stamps instead of calling GetWriteWatch once per texture.
+    HostPageIndex texture_watch_index_;
+    std::vector<HostPageIndex::Range> flush_texture_hulls_;
     std::unordered_set<uint32_t> copy_destinations_;  // under tracked_textures_mutex_
     struct ReadbackOwned {
         bool valid = false;  // a re-tile has landed and `hash` is its surface hash

@@ -54,6 +54,12 @@ bool take_written_pages(const uint8_t* p, uint64_t len, uint64_t* view_clock, ui
 // Like take_written_pages but only for ranges wholly covered by tracked shared page views: it never
 // reads MEM_WRITE_WATCH (a destructive take), and returns false (consuming nothing) otherwise.
 bool take_written_view_pages(const uint8_t* p, uint64_t len, uint64_t* view_clock, std::vector<uint64_t>* offsets);
+// #663: take_written_pages over many `ranges` (sorted, disjoint, page-aligned starts) from one position,
+// under one lock and one read of the shared views' write log, appending host page addresses. Per range the
+// same pages as a take of its own from *view_clock / *watch_epoch; both then move as one take's would.
+// False (nothing consumed): no shared view in the ranges, or the log cannot answer; take them one by one.
+bool take_written_pages_batch(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t* view_clock,
+                              uint64_t* watch_epoch, bool peek, std::vector<uintptr_t>* pages);
 // #1963: the current shared-view clock and MEM_WRITE_WATCH epoch: a cursor set to them before a batch
 // of takes is told, by its next takes, every write stamped after (unchanged where not tracked).
 void write_positions(uint64_t* view_clock, uint64_t* watch_epoch);

@@ -2,8 +2,11 @@
 // into the windows with one copy of the bytes, GPU page table, accounting and the browser budget
 // planner replaying the title's reservation sequence. Synthetic data only.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <initializer_list>
+#include <utility>
 #include <cstring>
 #include <vector>
 
@@ -686,6 +689,116 @@ void test_native_shared_view_write_tracking() {
 #endif
 }
 
+// #663: shared-view takes are answered from what changed (the disarm log, the unarmed views and the
+// coalesced view runs) instead of a walk over every view. Writes between two flushes are seen by the
+// flush cursor and by an independent reader, exactly per written view; a range reaching into an
+// unmapped slot still reports that slot; a cursor older than the log ring (falls back to the walk)
+// still sees every write.
+void test_shared_view_dirty_log() {
+    if (!arena().has_shared_zone()) {
+        return;
+    }
+#if defined(_WIN32)
+    reset();
+    xw::set_policy(xw::PlacementPolicy::Arena);
+    void* res = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * k64K, kWindowType, 0x23u, kCpuProtect);
+    CHECK(res != nullptr && arena().is_shared(va_of(res)));
+    size_t count = 6;
+    uint64_t pfn[6] = {};
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn) == 1 && count == 6);
+    const uint64_t R = va_of(res);
+    // Slots 0..3 and 6..7 mapped (one page each); 4..5 stay unmapped.
+    const uint64_t at[] = {R, R + k64K, R + 2 * k64K, R + 3 * k64K, R + 6 * k64K, R + 7 * k64K};
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(at, 6, pfn) == 1);
+    uint8_t* a = arena().translate(R);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(a);
+    const std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + 4 * k64K},
+                                                              {base + 6 * k64K, base + 8 * k64K}};
+    std::vector<uintptr_t> taken;
+    std::vector<uint8_t> ok;
+    WriteCursor flush;
+    WriteCursor old;
+    auto take_flush = [&]() {
+        taken.clear();
+        take_written_pages_ranges(ranges, &flush, &taken, &ok);
+        std::sort(taken.begin(), taken.end());
+        return ok == std::vector<uint8_t>{1, 1};
+    };
+    auto slot_pages = [&](std::initializer_list<int> slots) {
+        std::vector<uintptr_t> out;
+        for (int s : slots) {
+            for (uint64_t off = 0; off < k64K; off += kWrittenPageSize) {
+                out.push_back(base + static_cast<uintptr_t>(s) * k64K + off);
+            }
+        }
+        std::sort(out.begin(), out.end());
+        return out;
+    };
+    // Prime (the mappings count as written), then nothing while nothing is written.
+    take_flush();
+    std::vector<uint64_t> pages;
+    take_written_pages(a, 8 * k64K, &old, &pages);
+    CHECK(take_flush() && taken.empty());
+    CHECK(take_flush() && taken.empty());
+    // Writes between flushes: each flush sees exactly the views written since the previous one.
+    const int order[] = {1, 6, 3, 0, 7, 2, 1, 1};
+    for (int s : order) {
+        a[static_cast<uint64_t>(s) * k64K + 77] = static_cast<uint8_t>(s + 1);
+        CHECK(take_flush() && taken == slot_pages({s}));
+    }
+    a[2 * k64K + 5] = 1;
+    a[7 * k64K + 5] = 1;
+    CHECK(take_flush() && taken == slot_pages({2, 7}));
+    CHECK(take_flush() && taken.empty());
+    // An independent reader over the whole range (unmapped slots included) sees every write since
+    // its own previous take, plus the unmapped slots (never tracked), in address order.
+    pages.clear();
+    CHECK(take_written_pages(a, 8 * k64K, &old, &pages));
+    CHECK(std::is_sorted(pages.begin(), pages.end()));
+    CHECK(pages.size() == 8 * k64K / kWrittenPageSize);  // all six views written, plus slots 4..5
+    pages.clear();
+    CHECK(take_written_pages(a, 8 * k64K, &old, &pages));
+    CHECK(pages.size() == 2 * k64K / kWrittenPageSize && pages.front() == 4 * k64K);
+    // A host write (HostWriteScope pins the page): reported while pinned and once after.
+    {
+        const HostWriteScope host_write(a + 3 * k64K, 16);
+        std::memset(a + 3 * k64K, 0x5a, 16);
+        CHECK(take_flush() && taken == slot_pages({3}));
+        CHECK(take_flush() && taken == slot_pages({3}));
+    }
+    CHECK(take_flush() && taken == slot_pages({3}));
+    CHECK(take_flush() && taken.empty());
+    // More disarms than the log ring holds: the old cursor falls back to the walk and still sees
+    // the writes; the flush cursor keeps seeing each one.
+    pages.clear();
+    take_written_pages(a, 8 * k64K, &old, &pages);
+    for (int i = 0; i < 70000; ++i) {
+        a[k64K + static_cast<uint64_t>(i % 64)] = static_cast<uint8_t>(i);
+        if (!take_flush() || taken != slot_pages({1})) {
+            CHECK(false);
+            break;
+        }
+    }
+    a[6 * k64K] = 9;
+    pages.clear();
+    CHECK(take_written_pages(a, 8 * k64K, &old, &pages));
+    for (uint64_t off : {uint64_t{1} * k64K, uint64_t{6} * k64K}) {
+        CHECK(std::find(pages.begin(), pages.end(), off) != pages.end());
+    }
+    CHECK(std::find(pages.begin(), pages.end(), uint64_t{0}) == pages.end());
+    CHECK(take_flush() && taken == slot_pages({6}));
+    // Unmapping a slot inside a run: the run splits; the slot is then reported as unmapped memory.
+    const uint64_t unmap[] = {R + k64K};
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(unmap, 1, nullptr) == 1);
+    CHECK(take_flush() && taken == slot_pages({1}));
+    a[2 * k64K] = 3;
+    CHECK(take_flush() && taken == slot_pages({1, 2}));
+    CHECK(xmem_virtual_free(res));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(6, pfn) == 1);
+    reset();
+#endif
+}
+
 // #1077: Chunked GPU page table crosses 256 MiB chunk boundaries cleanly and reclaims on unmap / forget.
 void test_gpu_page_table_chunk_boundaries_and_reclaim() {
     reset();
@@ -744,6 +857,7 @@ int main() {
     test_native_shared_page_aliases();
     test_native_shared_view_write_tracking();
     test_view_only_write_tracking();
+    test_shared_view_dirty_log();
     test_gpu_page_table_chunk_boundaries_and_reclaim();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xmem_windows: %d failure(s)\n", g_failures);

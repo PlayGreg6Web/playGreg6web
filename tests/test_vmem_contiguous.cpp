@@ -720,6 +720,43 @@ void test_write_batch() {
     for (uint64_t off : {uint64_t{1}, uint64_t{9}, uint64_t{12}}) {
         CHECK(std::find(pages.begin(), pages.end(), off * kWrittenPageSize) != pages.end());
     }
+
+    // #663: a peek reader (bound-texture sync) inside a batch is served from the batch's collect, no
+    // GetWriteWatch of its own: it sees every write made before the batch, a write made during it
+    // at its next take after the batch, and a write between two batches inside the second one.
+    WriteCursor peeker;
+    peeker.peek_watch = true;
+    take_written_pages(p, 64 * 1024, &peeker, &pages);
+    take_written_pages(p, 64 * 1024, &x, &pages);  // (collects what is pending)
+    pages.clear();
+    take_written_pages(p, 64 * 1024, &peeker, &pages);
+    pages.clear();
+    CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages) && pages.empty());
+    for (int round = 0; round < 3; ++round) {
+        const uint64_t before = static_cast<uint64_t>(3 + round);
+        const uint64_t during = static_cast<uint64_t>(10 + round);
+        p[before * kWrittenPageSize] = static_cast<uint8_t>(round + 1);  // between two batches
+        {
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + 64 * 1024}};
+            const WriteBatch batch(&ranges);
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages));
+            CHECK(pages == (std::vector<uint64_t>{before * kWrittenPageSize}));
+            p[during * kWrittenPageSize] = 1;  // after the collect: reported once the batch is gone
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages) && pages.empty());
+            // The flush cursor sees the pre-batch write too (one collect fans out to every reader).
+            pages.clear();
+            CHECK(take_written_pages(p, 64 * 1024, &x, &pages));
+            CHECK(std::find(pages.begin(), pages.end(), before * kWrittenPageSize) != pages.end());
+        }
+        pages.clear();
+        CHECK(take_written_pages(p, 64 * 1024, &peeker, &pages));
+        CHECK(std::find(pages.begin(), pages.end(), during * kWrittenPageSize) != pages.end());
+        take_written_pages(p, 64 * 1024, &x, &pages);  // (stamps it; the peeker may see it once more)
+        pages.clear();
+        take_written_pages(p, 64 * 1024, &peeker, &pages);
+    }
 }
 
 void test_mem_reset_and_reclaim_telemetry() {

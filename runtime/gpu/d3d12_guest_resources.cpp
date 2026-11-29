@@ -1007,6 +1007,7 @@ void Device::track_guest_texture(const TrackedTexture& tex) {
     }
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     texture_slot_index_.remove(texture_slot_key(tex.resource_id));
+    texture_watch_index_.remove(texture_slot_key(tex.resource_id));
     TrackedTexture& slot = tracked_textures_[tex.resource_id];
     const TrackedTexture prev = slot;
     slot = tex;
@@ -1024,6 +1025,7 @@ void Device::untrack_guest_texture(uint32_t resource_id) {
     texture_budget().unregister_texture(resource_id);
     std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
     texture_slot_index_.remove(texture_slot_key(resource_id));
+    texture_watch_index_.remove(texture_slot_key(resource_id));
     if (const auto it = tracked_textures_.find(resource_id); it != tracked_textures_.end()) {
         // A shrunk host texture is counted at its capped size; its owner note_destroyed()s the full size.
         texture_budget().note_shrunk_released(it->second.host_saved_bytes);
@@ -1469,6 +1471,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
                        !host_unsettled(cur);
                 if (!skip) {
                     cur.view_checked = false;  // set again once a full check of this call completes
+                }
+                if (!same_range || !texture_watch_index_.contains(texture_slot_key(resource_id))) {
+                    texture_watch_index_.add(texture_slot_key(resource_id), reinterpret_cast<uintptr_t>(host),
+                                             reinterpret_cast<uintptr_t>(host) + static_cast<uintptr_t>(primary_size));
                 }
                 cur.view_host = host;
                 cur.view_size = primary_size;
@@ -2449,7 +2455,7 @@ void set_flush_crosscheck_every(uint32_t n) {
     g_crosscheck_every.store(n == 0 ? 1u : n, std::memory_order_relaxed);
 }
 
-void Device::flush_cpu_buffers(CommandEncoder& encoder) {
+void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteBatch>* submission_batch) {
     os::lock_with_span(flush_mutex_, os::SpanKind::D3dLock);
     std::lock_guard<std::mutex> flush_lock(flush_mutex_, std::adopt_lock);
     // Odd while a flush runs: bumped before any write mark is taken and again when it ends.
@@ -2598,7 +2604,17 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
     // The OS write bits of the buffers and of the relocated storage / index ranges, collected in one pass
     // that outlives the loops below (each take inside the ranges then skips its own GetWriteWatch).
     flush_host_ranges_.clear();
-    std::optional<os::WriteBatch> write_batch;
+    std::optional<os::WriteBatch> local_batch;
+    std::optional<os::WriteBatch>& write_batch = submission_batch != nullptr ? *submission_batch : local_batch;
+    // #663: the watched ranges of the tracked textures are collected with the buffers when the batch
+    // outlives the flush: the append phase's bound-texture takes then read the stamps (one
+    // GetWriteWatch per merged range and submission instead of one per bound texture).
+    flush_texture_hulls_.clear();
+    if (indexed && submission_batch != nullptr) {
+        std::lock_guard<std::mutex> lock(tracked_textures_mutex_);
+        const auto& h = texture_watch_index_.hulls();
+        flush_texture_hulls_.assign(h.begin(), h.end());
+    }
     {
         std::lock_guard<std::mutex> lock(tracked_mutex_);
         // Verification mode compares unmarked pages too, so it visits everything.
@@ -2609,6 +2625,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
             // (Indexed entries lie inside flush_take_ranges_.)
             flush_host_ranges_.reserve(flush_take_ranges_.size() + (indexed ? tracked_unprimed_.size() + 64u : tracked_.size()));
             flush_host_ranges_.insert(flush_host_ranges_.end(), flush_take_ranges_.begin(), flush_take_ranges_.end());
+            flush_host_ranges_.insert(flush_host_ranges_.end(), flush_texture_hulls_.begin(), flush_texture_hulls_.end());
             const auto add_buffer_range = [&](const Resource* r) {
                 if (r->cpu_address() == 0 || r->shadow_bytes() == 0) {
                     return;

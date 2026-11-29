@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <map>
@@ -190,6 +191,114 @@ std::atomic<uint64_t> g_track_clock{1};
 std::once_flag g_track_handler_once;
 std::atomic<uint64_t> g_track_faults{0};
 
+// #663: a take over shared views costs what changed, not the views in its range:
+//   g_view_runs: the views coalesced into contiguous runs (g_track_mutex), so the pieces of a range
+//     between views are found without walking every view.
+//   the disarm log: every stamp (disarm_page_locked) appends one entry per view of its page, the
+//     clock advanced under the same lock (g_dirty_mutex), so "views stamped after my clock" is read
+//     from the entries since that clock (a fixed ring, no allocation in the fault handler; a cursor
+//     older than the ring falls back to the walk over the views).
+//   g_unarmed: one bit per 64 KiB granule, set while the view starting there has its page unarmed
+//     (written since its last arm, pinned or untracked), so a take re-arms (or reports, when pinned
+//     or untracked) only those. Set and cleared under the page's mutex; the bitmap chunks are made
+//     by track_view, never in the fault handler. A view not 64 KiB aligned (none are: map_shared_page
+//     places views at 64 KiB) sends every take to the walk.
+// g_dirty_mutex is a leaf, taken under a TrackedPage::mutex or alone.
+std::map<uintptr_t, uintptr_t> g_view_runs;  // run start -> end, guarded by g_track_mutex
+bool g_unaligned_view = false;               // guarded by g_track_mutex
+struct DisarmEntry {
+    uint64_t stamp = 0;
+    uintptr_t lo = 0;
+    uintptr_t hi = 0;
+};
+constexpr size_t kDisarmLogSize = size_t{1} << 16;
+std::mutex g_dirty_mutex;
+DisarmEntry g_disarm_log[kDisarmLogSize];
+uint64_t g_disarm_head = 0;     // entries ever appended (g_dirty_mutex)
+uint64_t g_disarm_evicted = 0;  // newest stamp overwritten in the ring (g_dirty_mutex)
+constexpr unsigned kUnarmedGranuleShift = 16;
+constexpr unsigned kUnarmedChunkShift = 12;  // granules per chunk (256 MiB)
+struct UnarmedChunk {
+    uint64_t bits[(size_t{1} << kUnarmedChunkShift) / 64] = {};
+};
+std::map<uintptr_t, std::unique_ptr<UnarmedChunk>> g_unarmed;  // granule >> kUnarmedChunkShift (g_dirty_mutex)
+
+// g_dirty_mutex held.
+void unarmed_set_locked(uintptr_t view, bool on) {
+    const uintptr_t g = view >> kUnarmedGranuleShift;
+    auto it = g_unarmed.find(g >> kUnarmedChunkShift);
+    if (it == g_unarmed.end()) {
+        return;  // (an unaligned view: takes walk)
+    }
+    const size_t i = static_cast<size_t>(g & ((uintptr_t{1} << kUnarmedChunkShift) - 1));
+    const uint64_t bit = uint64_t{1} << (i & 63);
+    if (on) {
+        it->second->bits[i >> 6] |= bit;
+    } else {
+        it->second->bits[i >> 6] &= ~bit;
+    }
+}
+
+// The view starts with an unarmed bit in [lo, hi) (64 KiB aligned), appended in address order.
+void unarmed_in_locked(uintptr_t lo, uintptr_t hi, std::vector<uintptr_t>* out) {
+    if (hi <= lo) {
+        return;
+    }
+    const uintptr_t g0 = lo >> kUnarmedGranuleShift;
+    const uintptr_t g1 = ((hi - 1) >> kUnarmedGranuleShift) + 1;  // exclusive
+    constexpr uintptr_t kMask = (uintptr_t{1} << kUnarmedChunkShift) - 1;
+    for (auto it = g_unarmed.lower_bound(g0 >> kUnarmedChunkShift);
+         it != g_unarmed.end() && (it->first << kUnarmedChunkShift) < g1; ++it) {
+        const uintptr_t chunk_g = it->first << kUnarmedChunkShift;
+        const size_t from = static_cast<size_t>(std::max(g0, chunk_g) - chunk_g);
+        const size_t to = static_cast<size_t>(std::min(g1, chunk_g + kMask + 1) - chunk_g);
+        for (size_t w = from >> 6; w < ((to + 63) >> 6); ++w) {
+            uint64_t bits = it->second->bits[w];
+            while (bits != 0) {
+                const size_t i = (w << 6) + static_cast<size_t>(std::countr_zero(bits));
+                bits &= bits - 1;
+                if (i >= from && i < to) {
+                    out->push_back((chunk_g + i) << kUnarmedGranuleShift);
+                }
+            }
+        }
+    }
+}
+
+// g_track_mutex held exclusively.
+void runs_add_locked(uintptr_t lo, uintptr_t hi) {
+    auto it = g_view_runs.upper_bound(lo);
+    if (it != g_view_runs.begin() && std::prev(it)->second >= lo) {
+        --it;
+        lo = std::min(lo, it->first);
+    }
+    while (it != g_view_runs.end() && it->first <= hi) {
+        hi = std::max(hi, it->second);
+        it = g_view_runs.erase(it);
+    }
+    g_view_runs[lo] = hi;
+}
+
+void runs_remove_locked(uintptr_t lo, uintptr_t hi) {
+    auto it = g_view_runs.upper_bound(lo);
+    if (it == g_view_runs.begin()) {
+        return;
+    }
+    --it;
+    const uintptr_t run_lo = it->first;
+    const uintptr_t run_hi = it->second;
+    if (run_hi <= lo) {
+        return;
+    }
+    g_view_runs.erase(it);
+    if (run_lo < lo) {
+        g_view_runs[run_lo] = lo;
+    }
+    if (hi < run_hi) {
+        g_view_runs[hi] = run_hi;
+    }
+}
+
 // The `*_page_locked` helpers: g_track_mutex held (either way) and the page's mutex held.
 void protect_views_page_locked(const TrackedPage& page, DWORD protect) {
     for (uintptr_t v : page.views) {
@@ -200,7 +309,21 @@ void protect_views_page_locked(const TrackedPage& page, DWORD protect) {
 
 // The page's views become writable, each stamped written.
 void disarm_page_locked(TrackedPage& page) {
-    const uint64_t stamp = g_track_clock.fetch_add(1) + 1;
+    uint64_t stamp = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_dirty_mutex);
+        stamp = g_track_clock.fetch_add(1) + 1;
+        for (uintptr_t v : page.views) {
+            const uintptr_t hi = v + static_cast<uintptr_t>(g_views.find(v)->second.size);
+            DisarmEntry& e = g_disarm_log[static_cast<size_t>(g_disarm_head % kDisarmLogSize)];
+            if (g_disarm_head >= kDisarmLogSize) {
+                g_disarm_evicted = e.stamp;
+            }
+            e = DisarmEntry{stamp, v, hi};
+            ++g_disarm_head;
+            unarmed_set_locked(v, true);
+        }
+    }
     for (uintptr_t v : page.views) {
         g_views.find(v)->second.stamp = stamp;
     }
@@ -225,6 +348,10 @@ void arm_page_locked(TrackedPage& page) {
         }
     }
     page.armed = true;
+    std::lock_guard<std::mutex> lock(g_dirty_mutex);
+    for (uintptr_t v : page.views) {
+        unarmed_set_locked(v, false);
+    }
 }
 
 LONG CALLBACK track_fault(EXCEPTION_POINTERS* info) {
@@ -283,6 +410,11 @@ void forget_view_locked(uintptr_t at) {
             g_tracked_pages.erase(pit);
         }
     }
+    {
+        std::lock_guard<std::mutex> lock(g_dirty_mutex);
+        unarmed_set_locked(at, false);
+    }
+    runs_remove_locked(at, at + static_cast<uintptr_t>(it->second.size));
     g_views.erase(it);
 }
 
@@ -290,10 +422,21 @@ void track_view(uint8_t* at, void* page, uint64_t size) {
     const uintptr_t v = reinterpret_cast<uintptr_t>(at);
     std::unique_lock<std::shared_mutex> lock(g_track_mutex);
     forget_view_locked(v);
+    if ((v & ((uintptr_t{1} << kUnarmedGranuleShift) - 1)) != 0) {
+        g_unaligned_view = true;
+    } else {
+        // The bitmap chunk of the view, made here so the fault handler never allocates.
+        std::lock_guard<std::mutex> dirty_lock(g_dirty_mutex);
+        auto& chunk = g_unarmed[(v >> kUnarmedGranuleShift) >> kUnarmedChunkShift];
+        if (!chunk) {
+            chunk = std::make_unique<UnarmedChunk>();
+        }
+    }
     TrackedPage& tp = g_tracked_pages[page];
     std::lock_guard<std::mutex> page_lock(tp.mutex);
     tp.views.push_back(v);
     g_views[v] = TrackedView{size, page, &tp, 0};
+    runs_add_locked(v, v + static_cast<uintptr_t>(size));
     disarm_page_locked(tp);  // the new view is writable: so are the others until the next take
 }
 
@@ -1441,7 +1584,10 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     if (!watched_covers(start, end, &res_lo, &res_hi)) {
         return false;
     }
-    if (peek && epoch != nullptr) {
+    // #663: inside this thread's precollect a peek reader is served from the stamps like any reader
+    // (the collect consumed and stamped every bit set before it; one set after it is collected and
+    // reported by the next batch), so a submission's bound textures cost no GetWriteWatch each.
+    if (peek && epoch != nullptr && !precollected_covers(start, end)) {
         return written_pages_peek(start, end, origin, res_lo, res_hi, epoch, offsets);
     }
     thread_local std::vector<PVOID> written;
@@ -1542,21 +1688,35 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
     }
     constexpr uintptr_t kMergeGap = uintptr_t{8} << 20;
     std::sort(ranges->begin(), ranges->end());
-    std::vector<std::pair<uintptr_t, uintptr_t>> hulls;
-    for (const auto& r : *ranges) {
-        const uintptr_t lo = r.first & ~(uintptr_t{kWrittenPageSize} - 1);
-        const uintptr_t hi = (r.second + kWrittenPageSize - 1) & ~(uintptr_t{kWrittenPageSize} - 1);
-        if (!hulls.empty() && lo <= hulls.back().second + kMergeGap) {
-            hulls.back().second = std::max(hulls.back().second, hi);
-        } else {
+    // Merged only inside one watched reservation (#663): a hull reaching into a zone or another
+    // reservation could not be collected at all, and its ranges would each pay their own call.
+    thread_local std::vector<std::pair<uintptr_t, uintptr_t>> hulls;
+    hulls.clear();
+    {
+        std::shared_lock<std::shared_mutex> lock(g_watched_mutex);
+        uintptr_t res_lo = 0;
+        uintptr_t res_hi = 0;
+        for (const auto& r : *ranges) {
+            const uintptr_t lo = r.first & ~(uintptr_t{kWrittenPageSize} - 1);
+            const uintptr_t hi = (r.second + kWrittenPageSize - 1) & ~(uintptr_t{kWrittenPageSize} - 1);
+            if (hi <= lo) {
+                continue;
+            }
+            if (!hulls.empty() && lo >= res_lo && hi <= res_hi && lo <= hulls.back().second + kMergeGap) {
+                hulls.back().second = std::max(hulls.back().second, hi);
+                continue;
+            }
+            auto it = g_watched.upper_bound(lo);
+            if (it == g_watched.begin() || hi > std::prev(it)->second) {
+                continue;  // not inside one watched reservation: its takes answer on their own
+            }
+            res_lo = std::prev(it)->first;
+            res_hi = std::prev(it)->second;
             hulls.emplace_back(lo, hi);
         }
     }
     std::vector<uint64_t> none;
     for (const auto& h : hulls) {
-        if (h.second <= h.first || !watched_covers(h.first, h.second)) {
-            continue;
-        }
         none.clear();
         if (written_pages_by_watch(h.first, h.second, h.first, nullptr, false, &none)) {
             t_precollected.push_back(h);
@@ -1647,6 +1807,306 @@ void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>&
 
 namespace {
 
+using HostRange = std::pair<uintptr_t, uintptr_t>;
+
+// #663: the views stamped after `seen` that overlap [lo, hi), as sorted merged runs (`out`), from the
+// disarm log. *clock: the clock as of the last entry read (every stamp up to it is in the result,
+// a later one is reported by the next take). False: the caller walks the views instead, because
+// the ring no longer holds every entry after `seen`, or (`batch` false) because the entries to read
+// outnumber the views of the range by far (a walk of a few views beats a scan of a long log).
+// A batch (one cursor position for many ranges, take_written_pages_ranges) keeps the entries it
+// read merged in a per-thread cache for its position; a take at the same position later reads
+// only the entries appended since.
+struct LogCache {
+    uint64_t seen = ~uint64_t{0};
+    uint64_t next = 0;  // next log entry to read
+    std::vector<HostRange> runs;  // sorted, disjoint
+    std::vector<HostRange> fresh;
+    std::vector<HostRange> merged;
+};
+thread_local LogCache t_log;
+
+void sort_merge(std::vector<HostRange>* v) {
+    std::sort(v->begin(), v->end());
+    size_t n = 0;
+    for (const HostRange& r : *v) {
+        if (n != 0 && r.first <= (*v)[n - 1].second) {
+            (*v)[n - 1].second = std::max((*v)[n - 1].second, r.second);
+        } else {
+            (*v)[n++] = r;
+        }
+    }
+    v->resize(n);
+}
+
+bool stamped_after(uint64_t seen, uintptr_t lo, uintptr_t hi, uint64_t views, bool batch, std::vector<HostRange>* out,
+                   uint64_t* clock) {
+    LogCache& c = t_log;
+    out->clear();
+    bool cached = false;
+    {
+        std::lock_guard<std::mutex> lock(g_dirty_mutex);
+        const uint64_t first_kept = g_disarm_head > kDisarmLogSize ? g_disarm_head - kDisarmLogSize : 0;
+        cached = c.seen == seen && c.next >= first_kept && c.next <= g_disarm_head;
+        uint64_t from = c.next;
+        if (!cached) {
+            if (seen < g_disarm_evicted) {
+                return false;
+            }
+            // The first kept entry stamped after `seen` (stamps rise with the log position).
+            uint64_t a = first_kept;
+            uint64_t b = g_disarm_head;
+            while (a < b) {
+                const uint64_t mid = a + (b - a) / 2;
+                if (g_disarm_log[static_cast<size_t>(mid % kDisarmLogSize)].stamp <= seen) {
+                    a = mid + 1;
+                } else {
+                    b = mid;
+                }
+            }
+            from = a;
+            if (!batch && (views <= 8 || g_disarm_head - from > 32 * views)) {
+                return false;
+            }
+        }
+        if (cached || batch) {
+            c.fresh.clear();
+            for (uint64_t s = from; s < g_disarm_head; ++s) {
+                const DisarmEntry& e = g_disarm_log[static_cast<size_t>(s % kDisarmLogSize)];
+                c.fresh.emplace_back(e.lo, e.hi);
+            }
+            if (!cached) {
+                c.seen = seen;
+                c.runs.clear();
+            }
+            c.next = g_disarm_head;
+        } else {
+            for (uint64_t s = from; s < g_disarm_head; ++s) {
+                const DisarmEntry& e = g_disarm_log[static_cast<size_t>(s % kDisarmLogSize)];
+                if (e.lo < hi && e.hi > lo) {
+                    out->emplace_back(e.lo, e.hi);
+                }
+            }
+        }
+        *clock = g_track_clock.load();
+    }
+    if (!cached && !batch) {
+        sort_merge(out);
+        return true;
+    }
+    if (!c.fresh.empty()) {
+        sort_merge(&c.fresh);
+        c.merged.clear();
+        c.merged.reserve(c.runs.size() + c.fresh.size());
+        std::merge(c.runs.begin(), c.runs.end(), c.fresh.begin(), c.fresh.end(), std::back_inserter(c.merged));
+        sort_merge(&c.merged);  // (already sorted: only coalesces)
+        c.runs.swap(c.merged);
+    }
+    auto s = std::partition_point(c.runs.begin(), c.runs.end(), [&](const HostRange& r) { return r.second <= lo; });
+    for (; s != c.runs.end() && s->first < hi; ++s) {
+        out->push_back(*s);
+    }
+    return true;
+}
+
+// The take over the views of [start, end) by visiting every view (used when the disarm log cannot
+// answer, or there is no cursor).
+// R40: shared page views in the range (see TrackedView): those stamped after the caller's previous
+// call, and the pages they show armed for the next interval. Pieces of the range between views
+// (unmapped zone slots, or arena memory) are taken from MEM_WRITE_WATCH where it covers them, else
+// reported written.
+// O33: the tables shared (faults and other takes run meanwhile), each page under its own lock. The
+// caller's new position is `clock`, read before any page is looked at: a write that disarms a page
+// after this take armed it stamps a later value, so the next take reports it (a write stamped
+// meanwhile may be reported twice, never missed). g_track_mutex held shared.
+bool take_views_walk(std::map<uintptr_t, TrackedView>::iterator it, uintptr_t start, uintptr_t end, uint64_t clock,
+                     uint64_t* view_clock, uint64_t* watch_epoch, bool peek, std::vector<uint64_t>* offsets,
+                     bool views_only) {
+    uintptr_t at = start;
+    // Each piece between views is taken from the caller's epoch; the caller moves to the oldest
+    // epoch any of them reached (a stamp in between is reported again, never missed).
+    const uint64_t epoch0 = watch_epoch != nullptr ? *watch_epoch : 0;
+    uint64_t epoch_out = ~uint64_t{0};
+    auto gap = [&](uintptr_t lo, uintptr_t hi) {
+        uint64_t e = epoch0;
+        if (!written_pages_by_watch(lo, hi, start, watch_epoch != nullptr ? &e : nullptr, peek, offsets)) {
+            all_written(lo, hi, start, offsets);
+        } else {
+            epoch_out = std::min(epoch_out, e);
+        }
+    };
+    for (; it != g_views.end() && it->first < end; ++it) {
+        const uintptr_t lo = std::max<uintptr_t>(it->first, start);
+        const uintptr_t hi = std::min<uintptr_t>(it->first + static_cast<uintptr_t>(it->second.size), end);
+        if (at < lo) {
+            if (views_only) {
+                return false;
+            }
+            gap(at, lo);
+        }
+        TrackedPage& page = *it->second.tracked;
+        std::lock_guard<std::mutex> page_lock(page.mutex);
+        const bool untracked = page.untracked || page.pins != 0;
+        if (view_clock == nullptr || it->second.stamp > *view_clock || untracked) {
+            all_written(lo, hi, start, offsets);
+        }
+        if (!untracked && !page.armed) {
+            arm_page_locked(page);
+        }
+        at = hi;
+    }
+    if (at < end) {
+        if (views_only) {
+            return false;
+        }
+        gap(at, end);
+    }
+    if (view_clock != nullptr) {
+        *view_clock = clock;
+    }
+    if (watch_epoch != nullptr && epoch_out != ~uint64_t{0}) {
+        *watch_epoch = epoch_out;
+    }
+    return true;
+}
+
+// #663: the take over `ranges` (sorted, disjoint, page-aligned starts; some view in them) from what
+// changed: the views stamped after *view_clock come from the disarm log, the pages to re-arm (and the
+// pinned / untracked ones, always reported) from g_unarmed, the pieces between views from
+// g_view_runs. The same answer as take_views_walk per range, for many ranges under one lock and one
+// log read. Pages are appended as offsets from `origin`. False: nothing was touched, the caller
+// walks. g_track_mutex held shared; *view_clock non-null.
+bool take_views_logged(const HostRange* ranges, size_t n, uintptr_t origin, uint64_t* view_clock, uint64_t* watch_epoch,
+                       bool peek, bool batch, std::vector<uint64_t>* offsets) {
+    if (g_unaligned_view || n == 0) {
+        return false;
+    }
+    const uintptr_t lo_all = ranges[0].first;
+    const uintptr_t hi_all = ranges[n - 1].second;
+    auto first_run = g_view_runs.upper_bound(lo_all);
+    if (first_run != g_view_runs.begin() && std::prev(first_run)->second > lo_all) {
+        --first_run;
+    }
+    // The view bytes in the ranges: at least the number of views a walk would visit (x 64 KiB).
+    uint64_t view_bytes = 0;
+    {
+        auto r = first_run;
+        for (size_t i = 0; i < n && r != g_view_runs.end(); ++i) {
+            while (r != g_view_runs.end() && r->second <= ranges[i].first) {
+                ++r;
+            }
+            for (auto q = r; q != g_view_runs.end() && q->first < ranges[i].second; ++q) {
+                view_bytes += std::min(q->second, ranges[i].second) - std::max(q->first, ranges[i].first);
+            }
+        }
+    }
+    if (!batch && (view_bytes >> kUnarmedGranuleShift) <= 8) {
+        return false;  // a few views: the walk is cheaper than reading the log
+    }
+    thread_local std::vector<HostRange> written;
+    uint64_t clock = 0;
+    if (!stamped_after(*view_clock, lo_all, hi_all, view_bytes >> kUnarmedGranuleShift, batch, &written, &clock)) {
+        return false;
+    }
+    // The unarmed views overlapping a range: re-armed, or reported when pinned / untracked.
+    thread_local std::vector<uintptr_t> unarmed;
+    thread_local std::vector<HostRange> forced;
+    unarmed.clear();
+    forced.clear();
+    {
+        // Per range (views outside every range stay unarmed and are not looked at), each from the
+        // view reaching into the range from below, if any.
+        thread_local std::vector<uintptr_t> scan_from;
+        scan_from.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            scan_from[i] = ranges[i].first;
+            if (auto v = g_views.upper_bound(ranges[i].first);
+                v != g_views.begin() && std::prev(v)->first + std::prev(v)->second.size > ranges[i].first) {
+                scan_from[i] = std::prev(v)->first;
+            }
+        }
+        std::lock_guard<std::mutex> dirty_lock(g_dirty_mutex);
+        for (size_t i = 0; i < n; ++i) {
+            const uintptr_t from = unarmed.empty() ? scan_from[i]
+                                                   : std::max(scan_from[i], unarmed.back() + (uintptr_t{1} << kUnarmedGranuleShift));
+            unarmed_in_locked(from, ranges[i].second, &unarmed);
+        }
+    }
+    for (const uintptr_t vlo : unarmed) {
+        auto it = g_views.find(vlo);
+        if (it == g_views.end()) {
+            continue;
+        }
+        const uintptr_t vhi = vlo + static_cast<uintptr_t>(it->second.size);
+        TrackedPage& page = *it->second.tracked;
+        std::lock_guard<std::mutex> page_lock(page.mutex);
+        if (page.untracked || page.pins != 0) {
+            forced.emplace_back(vlo, vhi);
+        } else if (!page.armed) {
+            arm_page_locked(page);
+        }
+    }
+    if (!forced.empty()) {
+        written.insert(written.end(), forced.begin(), forced.end());
+        sort_merge(&written);
+    }
+    // Emit per range, in address order: written view pieces, and the pieces between views from
+    // MEM_WRITE_WATCH (each from the caller's epoch; the caller moves to the oldest one reached).
+    const uint64_t epoch0 = watch_epoch != nullptr ? *watch_epoch : 0;
+    uint64_t epoch_out = ~uint64_t{0};
+    auto gap = [&](uintptr_t lo, uintptr_t hi) {
+        uint64_t e = epoch0;
+        if (!written_pages_by_watch(lo, hi, origin, watch_epoch != nullptr ? &e : nullptr, peek, offsets)) {
+            all_written(lo, hi, origin, offsets);
+        } else {
+            epoch_out = std::min(epoch_out, e);
+        }
+    };
+    auto run = first_run;
+    size_t w = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const uintptr_t start = ranges[i].first;
+        const uintptr_t end = ranges[i].second;
+        if (end <= start) {
+            continue;
+        }
+        while (run != g_view_runs.end() && run->second <= start) {
+            ++run;
+        }
+        while (w < written.size() && written[w].second <= start) {
+            ++w;
+        }
+        uintptr_t at = start;
+        size_t wi = w;
+        for (auto r = run; r != g_view_runs.end() && r->first < end; ++r) {
+            const uintptr_t lo = std::max<uintptr_t>(r->first, start);
+            const uintptr_t hi = std::min<uintptr_t>(r->second, end);
+            if (at < lo) {
+                gap(at, lo);
+            }
+            for (; wi < written.size() && written[wi].first < hi; ++wi) {
+                const uintptr_t wl = std::max(written[wi].first, lo);
+                const uintptr_t wh = std::min(written[wi].second, hi);
+                if (wl < wh) {
+                    all_written(wl, wh, origin, offsets);
+                }
+                if (written[wi].second > hi) {
+                    break;  // (continues into the next run)
+                }
+            }
+            at = hi;
+        }
+        if (at < end) {
+            gap(at, end);
+        }
+    }
+    *view_clock = clock;
+    if (watch_epoch != nullptr && epoch_out != ~uint64_t{0}) {
+        *watch_epoch = epoch_out;
+    }
+    return true;
+}
+
 // views_only: report only through shared page views (never MEM_WRITE_WATCH, whose take is
 // destructive for other readers of the same pages); false when any part of the range is not
 // covered by tracked views. On false nothing is consumed (the caller's clock stays).
@@ -1655,59 +2115,36 @@ bool take_pages_impl(const uint8_t* p, uint64_t len, uint64_t* view_clock, uint6
     const uintptr_t start = reinterpret_cast<uintptr_t>(p) & ~(uintptr_t{kWrittenPageSize} - 1);
     const uintptr_t end = reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(len);
     {
-        // R40: shared page views in the range (see TrackedView): those stamped after the caller's
-        // previous call, and the pages they show armed for the next interval. Pieces of the range
-        // between views (unmapped zone slots, or arena memory) are taken from MEM_WRITE_WATCH
-        // where it covers them, else reported written.
-        // O33: the tables shared (faults and other takes run meanwhile), each page under its own
-        // lock. The caller's new position is the clock read before any page is looked at: a write
-        // that disarms a page after this take armed it stamps a later value, so the next take
-        // reports it (a write stamped meanwhile may be reported twice, never missed).
-        const uint64_t clock = g_track_clock.load();
+        const uint64_t clock0 = g_track_clock.load();
         std::shared_lock<std::shared_mutex> lock(g_track_mutex);
-        auto it = g_views.upper_bound(start);
-        if (it != g_views.begin() && std::prev(it)->first + std::prev(it)->second.size > start) {
-            --it;
+        auto run = g_view_runs.upper_bound(start);
+        if (run != g_view_runs.begin() && std::prev(run)->second > start) {
+            --run;
         }
-        if (it != g_views.end() && it->first < end) {
+        if (run != g_view_runs.end() && run->first < end) {
             // Installed before anything is armed, and called first, ahead of handlers installed
             // earlier (the harness' fault reporter).
             std::call_once(g_track_handler_once, [] { AddVectoredExceptionHandler(1, &track_fault); });
-            uintptr_t at = start;
-            for (; it != g_views.end() && it->first < end; ++it) {
-                const uintptr_t lo = std::max<uintptr_t>(it->first, start);
-                const uintptr_t hi = std::min<uintptr_t>(it->first + static_cast<uintptr_t>(it->second.size), end);
-                if (at < lo) {
-                    if (views_only) {
-                        return false;
-                    }
-                    if (!written_pages_by_watch(at, lo, start, watch_epoch, peek, offsets)) {
-                        all_written(at, lo, start, offsets);
-                    }
+            if (views_only) {
+                // Wholly covered by views, or nothing is touched.
+                uintptr_t at = start;
+                for (auto r = run; r != g_view_runs.end() && r->first < end && r->first <= at; ++r) {
+                    at = std::max(at, r->second);
                 }
-                TrackedPage& page = *it->second.tracked;
-                std::lock_guard<std::mutex> page_lock(page.mutex);
-                const bool untracked = page.untracked || page.pins != 0;
-                if (view_clock == nullptr || it->second.stamp > *view_clock || untracked) {
-                    all_written(lo, hi, start, offsets);
-                }
-                if (!untracked && !page.armed) {
-                    arm_page_locked(page);
-                }
-                at = hi;
-            }
-            if (at < end) {
-                if (views_only) {
+                if (at < end) {
                     return false;
                 }
-                if (!written_pages_by_watch(at, end, start, watch_epoch, peek, offsets)) {
-                    all_written(at, end, start, offsets);
-                }
             }
-            if (view_clock != nullptr) {
-                *view_clock = clock;
+            const HostRange range{start, end};
+            if (view_clock != nullptr &&
+                take_views_logged(&range, 1, start, view_clock, watch_epoch, peek, false, offsets)) {
+                return true;
             }
-            return true;
+            auto it = g_views.upper_bound(start);
+            if (it != g_views.begin() && std::prev(it)->first + std::prev(it)->second.size > start) {
+                --it;
+            }
+            return take_views_walk(it, start, end, clock0, view_clock, watch_epoch, peek, offsets, views_only);
         }
     }
     if (views_only) {
@@ -1725,6 +2162,31 @@ bool take_written_pages(const uint8_t* p, uint64_t len, uint64_t* view_clock, ui
 
 bool take_written_view_pages(const uint8_t* p, uint64_t len, uint64_t* view_clock, std::vector<uint64_t>* offsets) {
     return view_clock != nullptr && take_pages_impl(p, len, view_clock, nullptr, false, offsets, true);
+}
+
+bool take_written_pages_batch(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t* view_clock,
+                              uint64_t* watch_epoch, bool peek, std::vector<uintptr_t>* pages) {
+    if (ranges.empty() || view_clock == nullptr) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> lock(g_track_mutex);
+    auto run = g_view_runs.upper_bound(ranges.front().first);
+    if (run != g_view_runs.begin() && std::prev(run)->second > ranges.front().first) {
+        --run;
+    }
+    if (run == g_view_runs.end() || run->first >= ranges.back().second) {
+        return false;  // no view in them: one MEM_WRITE_WATCH take each, as before
+    }
+    std::call_once(g_track_handler_once, [] { AddVectoredExceptionHandler(1, &track_fault); });
+    thread_local std::vector<uint64_t> offsets;
+    offsets.clear();
+    if (!take_views_logged(ranges.data(), ranges.size(), 0, view_clock, watch_epoch, peek, true, &offsets)) {
+        return false;
+    }
+    for (uint64_t a : offsets) {
+        pages->push_back(static_cast<uintptr_t>(a));
+    }
+    return true;
 }
 
 void write_positions(uint64_t* view_clock, uint64_t* watch_epoch) {
@@ -1929,6 +2391,11 @@ bool take_written_view_pages(const uint8_t*, uint64_t, uint64_t*, std::vector<ui
     return false;
 }
 
+bool take_written_pages_batch(const std::vector<std::pair<uintptr_t, uintptr_t>>&, uint64_t*, uint64_t*, bool,
+                              std::vector<uintptr_t>*) {
+    return false;
+}
+
 void write_positions(uint64_t*, uint64_t*) {}
 
 uint64_t tracked_view_faults() {
@@ -2059,6 +2526,11 @@ bool take_written_pages(const uint8_t*, uint64_t, uint64_t*, uint64_t*, bool, st
 }
 
 bool take_written_view_pages(const uint8_t*, uint64_t, uint64_t*, std::vector<uint64_t>*) {
+    return false;
+}
+
+bool take_written_pages_batch(const std::vector<std::pair<uintptr_t, uintptr_t>>&, uint64_t*, uint64_t*, bool,
+                              std::vector<uintptr_t>*) {
     return false;
 }
 

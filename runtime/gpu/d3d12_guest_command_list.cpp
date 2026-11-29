@@ -1559,9 +1559,12 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
     for (CommandList* list : resolved) {
         list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
     }
+    // #663: the flush's collect of the OS write bits stays in force for the append below (ends with
+    // the submission), so the bound-texture takes there read stamps instead of calling the OS each.
+    std::optional<os::WriteBatch> write_batch;
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dFlush);
-        device_->flush_cpu_buffers(parts[0]);
+        device_->flush_cpu_buffers(parts[0], &write_batch);
     }
     std::vector<d3d::StateDiagnostic> state_diags;
     {
@@ -1571,6 +1574,7 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         }
     }
     device_->end_submission();
+    write_batch.reset();
     std::vector<std::pair<const uint8_t*, size_t>> spans;
     for (const CommandEncoder& e : parts) {
         spans.emplace_back(e.data(), e.size());
