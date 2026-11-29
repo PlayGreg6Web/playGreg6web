@@ -303,6 +303,7 @@ pub struct StreamFormatInfo {
 
 impl StreamFormatInfo {
     /// Bytes per channel in each streaming block, guarded against zero channels.
+    #[allow(dead_code)]
     pub fn bytes_per_channel_block(&self) -> Option<u32> {
         if self.channel_count < MIN_CHANNELS {
             None
@@ -312,6 +313,7 @@ impl StreamFormatInfo {
     }
 
     /// Total declared streaming block bytes (`block_count * block_size`), overflow-checked.
+    #[allow(dead_code)]
     pub fn total_block_bytes(&self) -> Option<u64> {
         u64::from(self.block_count).checked_mul(u64::from(self.block_size))
     }
@@ -877,6 +879,7 @@ fn finish(report: &mut AwcReport, warn: Warnings, bytes_read: u64) {
     report.bytes_read = bytes_read;
 }
 
+#[cfg(test)]
 fn overlaps(a_off: u64, a_len: u64, b_off: u64, b_len: u64) -> bool {
     if a_len == 0 || b_len == 0 {
         return false;

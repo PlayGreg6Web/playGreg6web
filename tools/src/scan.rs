@@ -600,6 +600,7 @@ pub fn format_sanitized_io_error(context: &str, target: &Path, err: &io::Error) 
 
 /// Checked `u64` byte-size accumulation across an iterator of sizes.
 /// Returns `None` if the sum would overflow `u64::MAX`.
+#[allow(dead_code)]
 pub fn checked_sum_bytes<I>(sizes: I) -> Option<u64>
 where
     I: IntoIterator<Item = u64>,
@@ -1146,6 +1147,7 @@ pub fn format_bytes(bytes: u64) -> String {
 impl ScanReport {
     /// Builds a deterministic, sanitized [`ScanReport`] from arbitrary entry lists using
     /// `BTreeMap` ordering/deduplication and saturating `u64` byte totals.
+    #[allow(dead_code)]
     pub fn from_entries(
         completed: Vec<ScannedFile>,
         incomplete: Vec<IncompleteFile>,
@@ -1172,6 +1174,7 @@ impl ScanReport {
 
     /// Computes the exact checked total byte count across completed and incomplete files,
     /// returning `None` if the sum would overflow `u64::MAX`.
+    #[allow(dead_code)]
     pub fn checked_total_bytes(&self) -> Option<u64> {
         let completed = checked_sum_bytes(self.completed.iter().map(|f| f.size))?;
         let incomplete = checked_sum_bytes(self.incomplete.iter().map(|f| f.size))?;

@@ -29,29 +29,37 @@ pub const XVD_LEGACY_SECTOR_SIZE: u64 = 0x200;
 /// Minimum supported XVD block size in bytes (512-byte sector).
 pub const XVD_MIN_BLOCK_SIZE: u32 = 512;
 
+/// Standard Xbox One / Series XVD v3 hash-tree block size in bytes (`0x000AA000` = 696,320 bytes =
+/// 170 × 4 KiB pages), as documented in the public `LibXboxOne` / `xvdtool` `XvdHeader` layout.
+pub const XVD_HASH_BLOCK_SIZE: u32 = 0x000A_A000;
+
 /// Maximum supported XVD block size in bytes (64 MiB safety ceiling).
 pub const XVD_MAX_BLOCK_SIZE: u32 = 64 * 1024 * 1024;
 
 /// Minimum bytes required starting from `magic_offset` to parse all documented header fields
-/// through `block_size` (`+0x80..+0x84`).
-pub const XVD_MIN_FIELDS_BYTES: usize = 0x84;
+/// through `block_size` (`+0x98..+0x9C`).
+pub const XVD_MIN_FIELDS_BYTES: usize = 0x9C;
 
-/// Minimum bytes required to parse a standard XVD header (`0x200` signature + `0x84` fields).
+/// Minimum bytes required to parse a standard XVD header (`0x200` signature + `0x9C` fields).
 pub const XVD_STANDARD_MIN_BYTES: usize = XVD_STANDARD_MAGIC_OFFSET + XVD_MIN_FIELDS_BYTES;
 
-/// Relative field offsets from `magic_offset` (so standard offsets are `0x200 + rel`).
+/// Relative field offsets from `magic_offset` (so standard offsets are `0x200 + rel`), matching
+/// the public `LibXboxOne` / `xvdtool` `XvdHeader` layout:
+/// - `+0x40..+0x60` (`0x240..0x260`): `TopHashBlockHash` (32 bytes)
+/// - `+0x60..+0x80` (`0x260..0x280`): `OriginalXvcDataHash` (32 bytes)
 const OFF_VOLUME_FLAGS: usize = 0x08; // 0x208
 const OFF_FORMAT_VERSION: usize = 0x0C; // 0x20C
 const OFF_FILE_TIME: usize = 0x10; // 0x210
 const OFF_DRIVE_SIZE: usize = 0x18; // 0x218
 const OFF_VD_UID: usize = 0x20; // 0x220
 const OFF_UD_UID: usize = 0x30; // 0x230
-const OFF_CONTENT_TYPE: usize = 0x6C; // 0x26C
-const OFF_EMBEDDED_XVD_LENGTH: usize = 0x70; // 0x270
-const OFF_USER_DATA_LENGTH: usize = 0x74; // 0x274
-const OFF_XVC_DATA_LENGTH: usize = 0x78; // 0x278
-const OFF_DYNAMIC_HEADER_LENGTH: usize = 0x7C; // 0x27C
-const OFF_BLOCK_SIZE: usize = 0x80; // 0x280
+const OFF_XVD_TYPE: usize = 0x80; // 0x280
+const OFF_CONTENT_TYPE: usize = 0x84; // 0x284
+const OFF_EMBEDDED_XVD_LENGTH: usize = 0x88; // 0x288
+const OFF_USER_DATA_LENGTH: usize = 0x8C; // 0x28C
+const OFF_XVC_DATA_LENGTH: usize = 0x90; // 0x290
+const OFF_DYNAMIC_HEADER_LENGTH: usize = 0x94; // 0x294
+const OFF_BLOCK_SIZE: usize = 0x98; // 0x298
 
 /// Documented XVD `volume_flags` bitmasks (`u32` LE at offset `0x208`).
 pub const FLAG_READ_ONLY: u32 = 1 << 0;
@@ -94,6 +102,42 @@ impl VolumeFlags {
             names.push("LegacySectorSize");
         }
         names
+    }
+}
+
+/// Documented XVD image allocation type (`u32` LE at offset `0x280` / `+0x80` from magic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XvdType {
+    Fixed,
+    Dynamic,
+    Unknown(u32),
+}
+
+impl XvdType {
+    pub fn from_u32(value: u32) -> Self {
+        match value {
+            0 => Self::Fixed,
+            1 => Self::Dynamic,
+            other => Self::Unknown(other),
+        }
+    }
+
+    pub fn raw_id(self) -> u32 {
+        match self {
+            Self::Fixed => 0,
+            Self::Dynamic => 1,
+            Self::Unknown(n) => n,
+        }
+    }
+}
+
+impl fmt::Display for XvdType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Fixed => f.write_str("Fixed"),
+            Self::Dynamic => f.write_str("Dynamic"),
+            Self::Unknown(n) => write!(f, "Unknown({n})"),
+        }
     }
 }
 
@@ -303,6 +347,7 @@ pub struct XvdReport {
     pub drive_size: u64,
     pub vd_uid: [u8; 16],
     pub ud_uid: [u8; 16],
+    pub xvd_type: XvdType,
     pub content_type: ContentType,
     pub embedded_xvd_length: u32,
     pub user_data_length: u32,
@@ -517,18 +562,14 @@ fn read_array_16(bytes: &[u8], base: usize, rel: usize) -> Result<[u8; 16], XvdE
     })
 }
 
-/// Validates that `block_size` is a non-zero power of two within `[XVD_MIN_BLOCK_SIZE, XVD_MAX_BLOCK_SIZE]`.
+/// Validates that `block_size` is non-zero, within `[XVD_MIN_BLOCK_SIZE, XVD_MAX_BLOCK_SIZE]`,
+/// and either a power of two (e.g. 512 B, 4 KiB, 64 KiB) or a 4 KiB page multiple (such as the
+/// standard Xbox One / Series XVD v3 hash-block size `0x000AA000` = 696,320 bytes = 170 × 4 KiB).
 pub fn validate_block_size(block_size: u32) -> Result<u32, XvdError> {
     if block_size == 0 {
         return Err(XvdError::InvalidBlockSize {
             block_size,
             reason: "block size must be non-zero",
-        });
-    }
-    if !block_size.is_power_of_two() {
-        return Err(XvdError::InvalidBlockSize {
-            block_size,
-            reason: "block size must be a power of two",
         });
     }
     if block_size < XVD_MIN_BLOCK_SIZE {
@@ -543,24 +584,47 @@ pub fn validate_block_size(block_size: u32) -> Result<u32, XvdError> {
             reason: "block size exceeds maximum supported size (64 MiB)",
         });
     }
+    if block_size != XVD_HASH_BLOCK_SIZE
+        && !block_size.is_power_of_two()
+        && u64::from(block_size) % XVD_PAGE_SIZE != 0
+    {
+        return Err(XvdError::InvalidBlockSize {
+            block_size,
+            reason: "block size must be a power of two or a 4 KiB page multiple",
+        });
+    }
     Ok(block_size)
 }
 
-/// Aligns `value` upward to a power-of-two `alignment`, returning an overflow error instead of wrapping.
+/// Aligns `value` upward to `alignment` (a non-zero power of two or 4 KiB page multiple),
+/// returning an overflow error instead of wrapping.
 pub fn align_up_checked(value: u64, alignment: u64) -> Result<u64, XvdError> {
-    if alignment == 0 || !alignment.is_power_of_two() {
+    if alignment == 0 || (!alignment.is_power_of_two() && alignment % XVD_PAGE_SIZE != 0) {
         return Err(XvdError::InvalidBlockSize {
             block_size: u32::try_from(alignment).unwrap_or(u32::MAX),
-            reason: "alignment must be a non-zero power of two",
+            reason: "alignment must be a non-zero power of two or 4 KiB page multiple",
         });
     }
-    let mask = alignment - 1;
-    value
-        .checked_add(mask)
-        .map(|aligned| aligned & !mask)
-        .ok_or(XvdError::ArithmeticOverflow {
-            context: "align_up",
-        })
+    if alignment.is_power_of_two() {
+        let mask = alignment - 1;
+        value
+            .checked_add(mask)
+            .map(|aligned| aligned & !mask)
+            .ok_or(XvdError::ArithmeticOverflow {
+                context: "align_up",
+            })
+    } else {
+        let rem = value % alignment;
+        if rem == 0 {
+            Ok(value)
+        } else {
+            value
+                .checked_add(alignment - rem)
+                .ok_or(XvdError::ArithmeticOverflow {
+                    context: "align_up",
+                })
+        }
+    }
 }
 
 /// Computes the checked block count (`ceil(total_bytes / block_size)`) while ensuring the aligned
@@ -853,6 +917,7 @@ pub fn parse_xvd_header(bytes: &[u8], file_size: u64) -> Result<XvdReport, XvdEr
     let drive_size = read_u64_le(bytes, magic_offset, OFF_DRIVE_SIZE)?;
     let vd_uid = read_array_16(bytes, magic_offset, OFF_VD_UID)?;
     let ud_uid = read_array_16(bytes, magic_offset, OFF_UD_UID)?;
+    let xvd_type = XvdType::from_u32(read_u32_le(bytes, magic_offset, OFF_XVD_TYPE)?);
     let content_type = ContentType::from_u32(read_u32_le(bytes, magic_offset, OFF_CONTENT_TYPE)?);
     let embedded_xvd_length = read_u32_le(bytes, magic_offset, OFF_EMBEDDED_XVD_LENGTH)?;
     let user_data_length = read_u32_le(bytes, magic_offset, OFF_USER_DATA_LENGTH)?;
@@ -891,6 +956,7 @@ pub fn parse_xvd_header(bytes: &[u8], file_size: u64) -> Result<XvdReport, XvdEr
         drive_size,
         vd_uid,
         ud_uid,
+        xvd_type,
         content_type,
         embedded_xvd_length,
         user_data_length,
@@ -1122,6 +1188,14 @@ impl XvdReport {
         out.push_str(&format!("  \"magic_offset\": {},\n", self.magic_offset));
         out.push_str(&format!("  \"format_version\": {},\n", self.format_version));
         out.push_str(&format!(
+            "  \"xvd_type\": \"{}\",\n",
+            json_escape(&self.xvd_type.to_string())
+        ));
+        out.push_str(&format!(
+            "  \"xvd_type_id\": {},\n",
+            self.xvd_type.raw_id()
+        ));
+        out.push_str(&format!(
             "  \"content_type\": \"{}\",\n",
             json_escape(&self.content_type.to_string())
         ));
@@ -1277,7 +1351,7 @@ impl XvdReport {
                 } else {
                     0.0
                 };
-                if self.has_dynamic_header() {
+                if self.has_dynamic_header() || self.xvd_type == XvdType::Dynamic {
                     format!(
                         "PARTIAL / TRUNCATED ({pct:.1}% on disk, missing {} / {missing} bytes; may be incomplete download or sparse dynamic XVD)",
                         format_bytes(missing)
@@ -1306,6 +1380,11 @@ impl XvdReport {
             self.magic_offset
         ));
         out.push_str(&format!("Format Version   : {}\n", self.format_version));
+        out.push_str(&format!(
+            "XVD Type         : {} ({})\n",
+            self.xvd_type,
+            self.xvd_type.raw_id()
+        ));
         out.push_str(&format!(
             "Content Type     : {} ({})\n",
             self.content_type,
@@ -1404,6 +1483,7 @@ mod tests {
         drive_size: u64,
         vd_uid: [u8; 16],
         ud_uid: [u8; 16],
+        xvd_type: u32,
         content_type: u32,
         embedded_xvd_length: u32,
         user_data_length: u32,
@@ -1435,6 +1515,7 @@ mod tests {
                     0x09, 0x0A, // 090a
                     0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10, // 0b0c0d0e0f10
                 ],
+                xvd_type: 0,     // Fixed
                 content_type: 1, // Title
                 embedded_xvd_length: 0,
                 user_data_length: 4096,
@@ -1459,6 +1540,8 @@ mod tests {
             .copy_from_slice(&spec.drive_size.to_le_bytes());
         buf[base + OFF_VD_UID..base + OFF_VD_UID + 16].copy_from_slice(&spec.vd_uid);
         buf[base + OFF_UD_UID..base + OFF_UD_UID + 16].copy_from_slice(&spec.ud_uid);
+        buf[base + OFF_XVD_TYPE..base + OFF_XVD_TYPE + 4]
+            .copy_from_slice(&spec.xvd_type.to_le_bytes());
         buf[base + OFF_CONTENT_TYPE..base + OFF_CONTENT_TYPE + 4]
             .copy_from_slice(&spec.content_type.to_le_bytes());
         buf[base + OFF_EMBEDDED_XVD_LENGTH..base + OFF_EMBEDDED_XVD_LENGTH + 4]
@@ -1754,19 +1837,19 @@ mod tests {
             );
         }
 
-        // Raw magic present at offset 0x0, truncated 1 byte short of XVD_MIN_FIELDS_BYTES (0x83).
+        // Raw magic present at offset 0x0, truncated 1 byte short of XVD_MIN_FIELDS_BYTES (0x9B).
         let mut raw_short = vec![0u8; XVD_MIN_FIELDS_BYTES - 1];
         raw_short[0..8].copy_from_slice(XVD_MAGIC);
         let raw_short_err = parse_xvd_header(&raw_short, raw_short.len() as u64).unwrap_err();
         assert!(matches!(
             raw_short_err,
             XvdError::TruncatedHeader {
-                actual: 0x83,
+                actual: 0x9B,
                 expected: XVD_MIN_FIELDS_BYTES
             }
         ));
 
-        // Exact raw minimum (0x84 bytes) succeeds with zero panics.
+        // Exact raw minimum (0x9C bytes) succeeds with zero panics.
         let raw_min_spec = SyntheticXvdSpec {
             magic_offset: XVD_RAW_MAGIC_OFFSET,
             total_buf_len: XVD_MIN_FIELDS_BYTES,
@@ -1777,7 +1860,7 @@ mod tests {
         assert_eq!(raw_report.magic_offset, XVD_RAW_MAGIC_OFFSET);
         assert_eq!(raw_report.block_size, 4096);
 
-        // Standard magic present at 0x200, truncated 1 byte short of XVD_STANDARD_MIN_BYTES (0x283).
+        // Standard magic present at 0x200, truncated 1 byte short of XVD_STANDARD_MIN_BYTES (0x29B).
         let mut std_short = vec![0u8; XVD_STANDARD_MIN_BYTES - 1];
         std_short[XVD_STANDARD_MAGIC_OFFSET..XVD_STANDARD_MAGIC_OFFSET + 8]
             .copy_from_slice(XVD_MAGIC);
@@ -1785,12 +1868,12 @@ mod tests {
         assert!(matches!(
             std_short_err,
             XvdError::TruncatedHeader {
-                actual: 0x283,
+                actual: 0x29B,
                 expected: XVD_STANDARD_MIN_BYTES
             }
         ));
 
-        // Exact standard minimum (0x284 bytes) succeeds with zero panics.
+        // Exact standard minimum (0x29C bytes) succeeds with zero panics.
         let std_min_spec = SyntheticXvdSpec {
             magic_offset: XVD_STANDARD_MAGIC_OFFSET,
             total_buf_len: XVD_STANDARD_MIN_BYTES,
@@ -2220,5 +2303,96 @@ mod tests {
             .to_string()
             .contains("buffer length (32 bytes)")
         );
+    }
+
+    #[test]
+    fn parses_real_xvd_v3_fixed_and_dynamic_headers_with_hash_block_size() {
+        // Real Xbox One / Series XVD v3 dynamic container (`0x280` == XvdType::Dynamic (1),
+        // `0x298` == XVD_HASH_BLOCK_SIZE (0x000AA000 = 696,320 bytes = 170 * 4 KiB)),
+        // with non-zero TopHashBlockHash (+0x40..+0x60) and OriginalXvcDataHash (+0x60..+0x80)
+        // to ensure hash bytes at +0x6C..+0x80 are never misread as metadata fields.
+        let dyn_spec = SyntheticXvdSpec {
+            xvd_type: 1, // Dynamic
+            content_type: 1, // Title
+            embedded_xvd_length: 0,
+            user_data_length: 0,
+            xvc_data_length: 0x1_0000,
+            dynamic_header_length: 0x4000,
+            block_size: XVD_HASH_BLOCK_SIZE,
+            drive_size: u64::from(XVD_HASH_BLOCK_SIZE) * 3 + 4096,
+            ..SyntheticXvdSpec::default()
+        };
+        let mut dyn_buf = build_synthetic_xvd(&dyn_spec);
+        // Fill TopHashBlockHash (+0x40..+0x60) and OriginalXvcDataHash (+0x60..+0x80) with
+        // synthetic non-zero bytes (regression guard for old 0x6C..0x80 offset bug).
+        for (i, b) in dyn_buf[0x240..0x280].iter_mut().enumerate() {
+            *b = ((i as u8).wrapping_mul(37)).wrapping_add(0xA5);
+        }
+
+        let dyn_report = parse_xvd_header(&dyn_buf, dyn_spec.drive_size + 0x10_0000).unwrap();
+        assert_eq!(dyn_report.xvd_type, XvdType::Dynamic);
+        assert_eq!(dyn_report.xvd_type.raw_id(), 1);
+        assert_eq!(dyn_report.content_type, ContentType::Title);
+        assert_eq!(dyn_report.embedded_xvd_length, 0);
+        assert_eq!(dyn_report.user_data_length, 0);
+        assert_eq!(dyn_report.xvc_data_length, 0x1_0000);
+        assert_eq!(dyn_report.dynamic_header_length, 0x4000);
+        assert_eq!(dyn_report.block_size, XVD_HASH_BLOCK_SIZE);
+        assert_eq!(dyn_report.effective_block_size(), XVD_HASH_BLOCK_SIZE);
+        assert_eq!(dyn_report.drive_block_count(), 4);
+        assert_eq!(
+            dyn_report.checked_drive_block_range(0, 2).unwrap(),
+            (
+                dyn_report.layout.metadata_end,
+                u64::from(XVD_HASH_BLOCK_SIZE) * 2
+            )
+        );
+        let dyn_json = dyn_report.to_json();
+        assert!(dyn_json.contains("\"xvd_type\": \"Dynamic\","));
+        assert!(dyn_json.contains("\"xvd_type_id\": 1,"));
+        assert!(dyn_json.contains("\"block_size\": 696320,"));
+        assert!(dyn_json.contains("\"effective_block_size\": 696320,"));
+        let dyn_human = dyn_report.format_human();
+        assert!(dyn_human.contains("XVD Type         : Dynamic (1)"));
+
+        // Fixed XVD v3 container (`0x280` == XvdType::Fixed (0)) with zero block_size fallback.
+        let fixed_spec = SyntheticXvdSpec {
+            xvd_type: 0, // Fixed
+            content_type: 2, // SystemOS
+            xvc_data_length: 0,
+            user_data_length: 0,
+            dynamic_header_length: 0,
+            block_size: 0,
+            drive_size: 8192,
+            ..SyntheticXvdSpec::default()
+        };
+        let fixed_report = parse_xvd_header(&build_synthetic_xvd(&fixed_spec), 65_536).unwrap();
+        assert_eq!(fixed_report.xvd_type, XvdType::Fixed);
+        assert_eq!(fixed_report.xvd_type.raw_id(), 0);
+        assert_eq!(fixed_report.content_type, ContentType::SystemOS);
+        assert_eq!(fixed_report.effective_block_size(), 4096);
+        assert_eq!(fixed_report.drive_block_count(), 2);
+
+        // Unknown XvdType preserves numeric id cleanly.
+        let unknown_type = XvdType::from_u32(7);
+        assert_eq!(unknown_type, XvdType::Unknown(7));
+        assert_eq!(unknown_type.raw_id(), 7);
+        assert_eq!(unknown_type.to_string(), "Unknown(7)");
+
+        // Non-power-of-two 4 KiB hash-block alignment boundary and overflow checks.
+        let hbs = u64::from(XVD_HASH_BLOCK_SIZE);
+        assert_eq!(align_up_checked(0, hbs).unwrap(), 0);
+        assert_eq!(align_up_checked(1, hbs).unwrap(), hbs);
+        assert_eq!(align_up_checked(hbs, hbs).unwrap(), hbs);
+        assert_eq!(align_up_checked(hbs + 1, hbs).unwrap(), hbs * 2);
+        let max_hbs_aligned = (u64::MAX / hbs) * hbs;
+        assert_eq!(
+            checked_block_count(max_hbs_aligned, XVD_HASH_BLOCK_SIZE).unwrap(),
+            max_hbs_aligned / hbs
+        );
+        assert!(matches!(
+            checked_block_count(max_hbs_aligned + 1, XVD_HASH_BLOCK_SIZE),
+            Err(XvdError::ArithmeticOverflow { .. })
+        ));
     }
 }

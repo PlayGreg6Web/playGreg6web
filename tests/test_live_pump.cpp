@@ -47,6 +47,7 @@ struct Shared {
     std::atomic<bool> close{false};    // poll() returns false
     std::atomic<bool> focus{false};
     std::atomic<int> waits{0};
+    std::atomic<int> entered_execute{0};
     std::atomic<bool> destroyed{false};
 };
 
@@ -57,6 +58,7 @@ struct FakeExecutor {
         sh->destroyed = true;
     }
     uint32_t execute(const uint8_t* data, size_t len) {
+        ++sh->entered_execute;
         while (!sh->gate.load()) std::this_thread::sleep_for(1ms);
         std::lock_guard<std::mutex> lock(sh->m);
         sh->exec_thread = std::this_thread::get_id();
@@ -149,16 +151,11 @@ void test_idle_tracks_queue_and_execution() {
     submit_byte(pump, 1);
     submit_byte(pump, 2);
     CHECK(!pump.idle());  // one queued or executing, the other queued
-    std::this_thread::sleep_for(50ms);
+    CHECK(wait_until([&] { return sh.entered_execute.load() >= 1; }));
     CHECK(!pump.idle());  // stuck inside execute()
     sh.gate = true;
     pump.flush();
-    bool idle = false;
-    for (int i = 0; i < 200 && !idle; ++i) {
-        idle = pump.idle();
-        if (!idle) std::this_thread::sleep_for(5ms);
-    }
-    CHECK(idle);
+    CHECK(wait_until([&] { return pump.idle(); }));
     pump.stop();
     CHECK(pump.idle());
 }
@@ -208,7 +205,7 @@ void test_close_unblocks_and_requests_shutdown() {
             ++accepted;
         }
     });
-    std::this_thread::sleep_for(100ms);
+    CHECK(wait_until([&] { return sh.entered_execute.load() >= 1 && pump.stats().blocked_now == 1; }));
     CHECK(accepted.load() < 100);
     sh.close = true;  // the user closes the window
     sh.gate = true;
@@ -234,11 +231,15 @@ void test_focus_forwarding() {
         std::lock_guard<std::mutex> l(m);
         changes.push_back(f);
     }));
-    std::this_thread::sleep_for(30ms);
+    auto changes_size = [&] {
+        std::lock_guard<std::mutex> l(m);
+        return changes.size();
+    };
+    CHECK(wait_until([&] { return changes_size() >= 1; }));
     sh.focus = true;  // picked up by the idle poll, no batches needed
-    std::this_thread::sleep_for(50ms);
+    CHECK(wait_until([&] { return changes_size() >= 2; }));
     sh.focus = false;
-    std::this_thread::sleep_for(50ms);
+    CHECK(wait_until([&] { return changes_size() >= 3; }));
     pump.stop();
     std::lock_guard<std::mutex> l(m);
     CHECK(changes.size() == 3);  // initial state, gained, lost: reported only on change
@@ -290,7 +291,7 @@ void test_tick_hook_runs_on_pump_thread() {
         },
         5);
     CHECK(start(pump, sh));
-    std::this_thread::sleep_for(100ms);
+    CHECK(wait_until([&] { return ticks.load() >= 2; }));
     pump.stop();
     CHECK(ticks.load() >= 2);
     CHECK(tick_thread == sh.create_thread);
@@ -312,7 +313,12 @@ void test_abort_releases_blocked_submit() {
             ++returned;
         }
     });
-    std::this_thread::sleep_for(100ms);
+    // Wait until batch 0 is inside the stuck execute(), batches 1..2 are queued (returned == 3),
+    // and batch 3 is parked on backpressure before calling abort().
+    CHECK(wait_until([&] {
+        const LivePumpStats st = pump.stats();
+        return sh.entered_execute.load() == 1 && returned.load() == 3 && st.queued_now == 2 && st.blocked_now == 1;
+    }));
     CHECK(returned.load() == 3);  // 1 inside execute(), 2 queued, the 4th is blocked
     pump.abort();
     producer.join();              // would hang without abort()
