@@ -1,0 +1,264 @@
+#![forbid(unsafe_code)]
+
+//! Post-lowering semantics-preserving Naga IR optimization pass (`#2137`, `#2164`, Refs `#663`, `#482`).
+//!
+//! Runs after `compact_module_bindings` and before `naga::valid::Validator` / WGSL emission to
+//! shrink emitted WGSL size, reduce Dawn/Tint compilation latency, and lower GPU VGPR register
+//! pressure while preserving 100% of observable shader semantics (including IEEE-754 `NaN` /
+//! `-0.0` float edge cases, `@group/@binding` globals, entry-point interfaces, and reflection
+//! metadata).
+//!
+//! Passes applied to each entry point and helper function (iterated to a bounded fixpoint):
+//! 1. **Identity & round-trip `As` / bitcast cancellation:**
+//!    * `bitcast<T>(x)` where `type(x) == T` -> `x`
+//!    * `T(x)` (numeric identity conversion with matching scalar kind & width) -> `x`
+//!    * `bitcast<T>(bitcast<U>(x))` where `type(x) == T` and bitwidths match -> `x`
+//! 2. **Exact constant folding on pure expressions:**
+//!    * `Unary` / `Binary` on scalar `u32`, `i32`, `bool` literals (WGSL wrapping integer
+//!      arithmetic, safe `Div`/`Mod` skipping division by zero and `i32::MIN / -1`, shifts
+//!      masking shift count `< 32`).
+//!    * `Select { condition: Literal(Bool(b)), accept, reject }` -> `accept` or `reject`.
+//!    * `AccessIndex { base: Splat { value, .. }, .. }` -> `value`.
+//!    * `AccessIndex { base: Compose { components, .. }, index }` -> `components[index]`
+//!      (strictly when components map 1-to-1 to elements, never mis-indexing flattened vectors).
+//!    * Pure scalar literal bitcasts (`u32 <-> i32`, `f32 -> u32/i32`, and safe finite normal
+//!      `u32/i32 -> f32` matching Tint const-eval rules).
+//! 3. **Safe integer/boolean algebraic identities (strictly preserving IEEE-754 float semantics):**
+//!    * `x + 0`, `0 + x`, `x - 0`, `x * 1`, `1 * x`, `x | 0`, `0 | x`, `x ^ 0`, `0 ^ x`,
+//!      `x & ~0`, `~0 & x`, `x << 0`, `x >> 0`, `x & x`, `x | x` -> `x` (integer only).
+//!    * `x ^ x` -> `0` (scalar integer, pure `x`).
+//!    * `select(a, a, c)` -> `a`.
+//!    * `!!b` -> `b`.
+//!    * Never folds float `x * 0.0` or `x + 0.0` (`NaN` / `-0.0` preserved).
+//! 4. **Intra-block Store-to-Load local variable forwarding (`#2164`):**
+//!    * Tracks non-escaped `LocalVariable`s across straight-line `Block`s (including pre-emitted
+//!      `LocalVariable.init` values at function entry), resetting state inside `If`/`Loop`/`Switch`
+//!      sub-blocks and invalidating written locals and load-dependent values across intervening
+//!      stores, calls, atomics, barriers, and control flow.
+//!    * Forwards dominating SSA values directly into `Expression::Load { pointer: LocalVariable }`,
+//!      enabling dead-local pruning and further bitcast/constant simplification on the next pass.
+//! 5. **Intra-block Common Subexpression Elimination (CSE) for pure expressions (`#2164`):**
+//!    * Scoped dominance-respecting value numbering over pure value expressions (`Binary`, `Unary`,
+//!      `As`, `Splat`, `Compose`, `Swizzle`, value `Access`/`AccessIndex`, `Select`, `Math`,
+//!      `Relational`), normalizing commutative integer/boolean binary operators while never CSEing
+//!      memory loads, texture samples/loads, derivatives, or statement-result expressions.
+//! 6. **Dead local-variable pruning & unreferenced pure `Emit` trimming + arena compaction:**
+//!    * Removes `LocalVariable`s that are never loaded and never escaped by pointer (`Call`,
+//!      `Atomic`, `WorkGroupUniformLoad`, `RayQuery`, etc.) and whose `Store`s have transitively
+//!      pure values/indices.
+//!    * Prunes unreferenced pure expressions from `Statement::Emit` ranges while strictly
+//!      preserving side-effecting / memory / derivative expressions (`Load`, `ImageSample`,
+//!      `ImageLoad`, `ImageQuery`, `Derivative`, `CallResult`, `AtomicResult`,
+//!      `WorkGroupUniformLoadResult`, `Subgroup*`, `RayQuery*`, `Cooperative*`).
+//!    * Compacts the function expression arena in strictly order-preserving topological order so
+//!      no dead expressions or dangling `LocalVariable` handles survive into validation or WGSL.
+
+mod algebraic;
+mod compact;
+mod cse;
+mod dead_branch;
+mod dead_locals;
+mod ir_helpers;
+mod local_forward;
+mod math_casts;
+mod simplify;
+mod type_infer;
+
+use naga::{
+    Arena, Constant, Function, GlobalVariable, Handle, Module, Override, Type, UniqueArena,
+};
+
+use self::compact::compact_live_expressions_and_emits;
+use self::cse::eliminate_common_subexpressions;
+use self::dead_branch::fold_dead_branches_and_trim_unreachable;
+use self::dead_locals::prune_dead_locals;
+use self::local_forward::forward_local_loads;
+use self::simplify::simplify_expressions;
+
+/// Maximum fixed-point optimization iterations per function.
+const MAX_OPT_PASSES: usize = 8;
+
+/// Sanitized counters summarizing Naga IR optimizations applied to a shader module.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IrOptStats {
+    /// Identity (`bitcast<T>(x) -> x`) and round-trip (`bitcast<T>(bitcast<U>(x)) -> x`) casts cancelled.
+    pub bitcasts_cancelled: usize,
+    /// Redundant identity numeric casts (`T(x) -> x`) and bit-exact literal/splat `As` conversions folded.
+    pub casts_folded: usize,
+    /// Pure constant expressions folded (`Binary`, `Unary`, `Select`, bitcast `As`).
+    pub constants_folded: usize,
+    /// Bit-exact `Expression::Math` literal constant folds and algebraic/idempotent identities folded.
+    pub math_ops_folded: usize,
+    /// Safe integer/boolean algebraic identities simplified (`x + 0`, `x * 1`, `x * 0`, `x / 1`, `x % 1`, `x & 0`, `x | 0`, `x | ~0`, `x ^ 0`, `x & ~0`, `x << 0`, `x >> 0`, `x ^ x`, `x - x`, `x & x`, `x | x`, `select(a, a, c)`, `select(r, a, !c)`, `!!b`, `~~x`, `--x`, `!(a == b)`, nested shifts).
+    pub identities_simplified: usize,
+    /// Unsigned integer power-of-two strength reductions (`x / 2^k -> x >> k`, `x % 2^k -> x & (2^k - 1)`, `x * 2^k -> x << k`).
+    pub strength_reductions: usize,
+    /// Constant-index vector/aggregate extractions folded through `Splat`, `Compose`, and `Swizzle`.
+    pub vector_extracts_folded: usize,
+    /// Constant-condition `If` branches folded, empty pure `If`s pruned, and unreachable tails trimmed after `Return`/`Break`/`Continue`/`Kill`.
+    pub dead_branches_folded: usize,
+    /// Local variable `Load` expressions forwarded directly from dominating intra-block stores or initializers.
+    pub locals_forwarded: usize,
+    /// Duplicate pure expressions deduplicated by intra-block Common Subexpression Elimination (CSE).
+    pub cse_eliminated: usize,
+    /// Duplicate immutable `Load` expressions from read-only `@group/@binding` globals (`Uniform` / `Storage(LOAD)`) deduplicated by intra-block CSE.
+    pub readonly_loads_cse: usize,
+    /// Dead `LocalVariable` declarations removed along with their pure stores.
+    pub dead_locals_removed: usize,
+    /// Unreferenced pure expressions pruned from `Statement::Emit` ranges.
+    pub dead_emits_trimmed: usize,
+}
+
+impl IrOptStats {
+    /// Total optimization actions applied across all categories.
+    pub const fn total_changes(&self) -> usize {
+        self.bitcasts_cancelled
+            + self.casts_folded
+            + self.constants_folded
+            + self.math_ops_folded
+            + self.identities_simplified
+            + self.strength_reductions
+            + self.vector_extracts_folded
+            + self.dead_branches_folded
+            + self.locals_forwarded
+            + self.cse_eliminated
+            + self.readonly_loads_cse
+            + self.dead_locals_removed
+            + self.dead_emits_trimmed
+    }
+
+    /// `true` when no optimization fired.
+    pub const fn is_zero(&self) -> bool {
+        self.bitcasts_cancelled == 0
+            && self.casts_folded == 0
+            && self.constants_folded == 0
+            && self.math_ops_folded == 0
+            && self.identities_simplified == 0
+            && self.strength_reductions == 0
+            && self.vector_extracts_folded == 0
+            && self.dead_branches_folded == 0
+            && self.locals_forwarded == 0
+            && self.cse_eliminated == 0
+            && self.readonly_loads_cse == 0
+            && self.dead_locals_removed == 0
+            && self.dead_emits_trimmed == 0
+    }
+
+    /// Accumulate counters from `other` into `self`.
+    pub fn merge_from(&mut self, other: Self) {
+        self.bitcasts_cancelled += other.bitcasts_cancelled;
+        self.casts_folded += other.casts_folded;
+        self.constants_folded += other.constants_folded;
+        self.math_ops_folded += other.math_ops_folded;
+        self.identities_simplified += other.identities_simplified;
+        self.strength_reductions += other.strength_reductions;
+        self.vector_extracts_folded += other.vector_extracts_folded;
+        self.dead_branches_folded += other.dead_branches_folded;
+        self.locals_forwarded += other.locals_forwarded;
+        self.cse_eliminated += other.cse_eliminated;
+        self.readonly_loads_cse += other.readonly_loads_cse;
+        self.dead_locals_removed += other.dead_locals_removed;
+        self.dead_emits_trimmed += other.dead_emits_trimmed;
+    }
+}
+
+/// Read-only module-level tables needed to infer types inside any [Function].
+pub(super) struct ModuleContext<'a> {
+    pub(super) types: &'a UniqueArena<Type>,
+    pub(super) constants: &'a Arena<Constant>,
+    pub(super) overrides: &'a Arena<Override>,
+    pub(super) global_variables: &'a Arena<GlobalVariable>,
+    pub(super) func_ret_types: &'a [Option<Handle<Type>>],
+}
+
+/// Optimize every entry point and helper function in `module` in place.
+///
+/// Never alters `@group/@binding` global declarations, entry point signatures/workgroup sizes,
+/// or reflection metadata.
+pub fn optimize_module(module: &mut Module) -> IrOptStats {
+    let func_ret_types: Vec<Option<Handle<Type>>> = module
+        .functions
+        .iter()
+        .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
+        .collect();
+
+    let mut total = IrOptStats::default();
+
+    for ep in &mut module.entry_points {
+        let ctx = ModuleContext {
+            types: &module.types,
+            constants: &module.constants,
+            overrides: &module.overrides,
+            global_variables: &module.global_variables,
+            func_ret_types: &func_ret_types,
+        };
+        total.merge_from(optimize_function_with_ctx(&ctx, &mut ep.function));
+    }
+
+    let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
+    for fh in fn_handles {
+        let ctx = ModuleContext {
+            types: &module.types,
+            constants: &module.constants,
+            overrides: &module.overrides,
+            global_variables: &module.global_variables,
+            func_ret_types: &func_ret_types,
+        };
+        let func = &mut module.functions[fh];
+        total.merge_from(optimize_function_with_ctx(&ctx, func));
+    }
+
+    total
+}
+
+/// Optimize a single [`Function`] against module-level type/global/function tables.
+pub fn optimize_function(module: &Module, func: &mut Function) -> IrOptStats {
+    let func_ret_types: Vec<Option<Handle<Type>>> = module
+        .functions
+        .iter()
+        .map(|(_, f)| f.result.as_ref().map(|r| r.ty))
+        .collect();
+    let ctx = ModuleContext {
+        types: &module.types,
+        constants: &module.constants,
+        overrides: &module.overrides,
+        global_variables: &module.global_variables,
+        func_ret_types: &func_ret_types,
+    };
+    optimize_function_with_ctx(&ctx, func)
+}
+
+fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> IrOptStats {
+    let mut total = IrOptStats::default();
+
+    for _ in 0..MAX_OPT_PASSES {
+        let mut pass = IrOptStats::default();
+
+        // 1. Algebraic simplification, bitcast cancellation, and constant folding.
+        simplify_expressions(ctx, func, &mut pass);
+
+        // 2. Constant-condition dead-branch folding & unreachable statement trimming (#2178).
+        fold_dead_branches_and_trim_unreachable(func, &mut pass);
+
+        // 3. Intra-block Store-to-Load local variable forwarding (#2164).
+        forward_local_loads(ctx, func, &mut pass);
+
+        // 4. Intra-block Common Subexpression Elimination (CSE) for pure expressions and
+        //    immutable read-only global loads (#2164, #2178).
+        eliminate_common_subexpressions(ctx, func, &mut pass);
+
+        // 5. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
+        //    stores have transitively pure values and indices).
+        prune_dead_locals(func, &mut pass);
+
+        // 6. Dead pure-expression Emit trimming and order-preserving expression arena compaction.
+        compact_live_expressions_and_emits(func, &mut pass);
+
+        total.merge_from(pass);
+        if pass.is_zero() {
+            break;
+        }
+    }
+
+    total
+}
