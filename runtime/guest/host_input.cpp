@@ -7,12 +7,27 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <cwchar>
 
 #include "os/game_input.h"
 #include "os/raw_mouse.h"
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
+#include <mmsystem.h>
+#if defined(__has_include)
+#if __has_include(<roapi.h>) && __has_include(<winstring.h>) && __has_include(<windows.gaming.input.h>) && \
+    __has_include(<windows.foundation.collections.h>)
+#define PG6_HAVE_WGI 1
+#include <roapi.h>
+#include <winstring.h>
+#include <windows.gaming.input.h>
+#include <windows.foundation.collections.h>
+#endif
+#endif
 #endif
 
 namespace playgta6::guest::host_input {
@@ -30,7 +45,141 @@ float axis(bool positive, bool negative) {
     return (positive ? 1.0f : 0.0f) - (negative ? 1.0f : 0.0f);
 }
 
+int16_t double_to_stick(double v) {
+    if (!std::isfinite(v)) return 0;
+    const double c = std::clamp(v, -1.0, 1.0);
+    if (c <= -1.0) return -32768;
+    if (c >= 1.0) return 32767;
+    return static_cast<int16_t>(std::lround(c * 32767.0));
+}
+
+uint8_t double_to_trigger(double v) {
+    if (!std::isfinite(v)) return 0;
+    const double c = std::clamp(v, 0.0, 1.0);
+    return static_cast<uint8_t>(std::lround(c * 255.0));
+}
+
+int16_t joy_axis_to_stick(uint32_t raw, bool invert) {
+    const uint32_t clamped = raw > 65535u ? 65535u : raw;
+    // Map [0, 65535] with midpoint 32767/32768 to [-32768, 32767].
+    int32_t signed_val = static_cast<int32_t>(clamped) - 32767;
+    if (clamped == 0) signed_val = -32768;
+    else if (signed_val > 32767) signed_val = 32767;
+    if (invert) {
+        signed_val = (signed_val == -32768) ? 32767 : -signed_val;
+    }
+    return static_cast<int16_t>(std::clamp<int32_t>(signed_val, -32768, 32767));
+}
+
+uint8_t joy_axis_to_trigger(uint32_t raw) {
+    const uint32_t clamped = raw > 65535u ? 65535u : raw;
+    return static_cast<uint8_t>((clamped * 255u + 32767u) / 65535u);
+}
+
 }  // namespace
+
+XPadSample convert_wgi_reading(const WgiReading& reading) {
+    XPadSample out{};
+    // ABI::Windows::Gaming::Input::GamepadButtons bit positions.
+    struct Map {
+        uint32_t wgi;
+        uint16_t x;
+    };
+    static constexpr Map kMap[] = {
+        {0x00000001u, kXStart},         // Menu
+        {0x00000002u, kXBack},          // View
+        {0x00000004u, kXA},             // A
+        {0x00000008u, kXB},             // B
+        {0x00000010u, kXX},             // X
+        {0x00000020u, kXY},             // Y
+        {0x00000040u, kXDpadUp},        // DPadUp
+        {0x00000080u, kXDpadDown},      // DPadDown
+        {0x00000100u, kXDpadLeft},      // DPadLeft
+        {0x00000200u, kXDpadRight},     // DPadRight
+        {0x00000400u, kXLeftShoulder},  // LeftShoulder
+        {0x00000800u, kXRightShoulder}, // RightShoulder
+        {0x00001000u, kXLeftThumb},     // LeftThumbstick
+        {0x00002000u, kXRightThumb},    // RightThumbstick
+    };
+    for (const Map& m : kMap) {
+        if ((reading.buttons & m.wgi) != 0) {
+            out.buttons |= m.x;
+        }
+    }
+    out.left_trigger = double_to_trigger(reading.left_trigger);
+    out.right_trigger = double_to_trigger(reading.right_trigger);
+    out.thumb_lx = double_to_stick(reading.left_thumbstick_x);
+    out.thumb_ly = double_to_stick(reading.left_thumbstick_y);
+    out.thumb_rx = double_to_stick(reading.right_thumbstick_x);
+    out.thumb_ry = double_to_stick(reading.right_thumbstick_y);
+    return out;
+}
+
+XPadSample convert_winmm_joy(const WinmmJoySample& joy) {
+    XPadSample out{};
+    // Microsoft Xbox Series/One S Bluetooth LE HID exposes a sparse 15-button layout
+    // (0=A, 1=B, 3=X, 4=Y, 6=LB, 7=RB, 10=View, 11=Menu, 13=L3, 14=R3); compact HID pads use 0..9.
+    const bool xbox_ble_sparse = (joy.vendor_id == 0x045Eu && joy.num_buttons >= 14u);
+    struct Map {
+        uint32_t bit;
+        uint16_t x;
+    };
+    static constexpr Map kXboxBleMap[] = {
+        {1u << 0, kXA},
+        {1u << 1, kXB},
+        {1u << 3, kXX},
+        {1u << 4, kXY},
+        {1u << 6, kXLeftShoulder},
+        {1u << 7, kXRightShoulder},
+        {1u << 10, kXBack},
+        {1u << 11, kXStart},
+        {1u << 13, kXLeftThumb},
+        {1u << 14, kXRightThumb},
+    };
+    static constexpr Map kStandardHidMap[] = {
+        {1u << 0, kXA},
+        {1u << 1, kXB},
+        {1u << 2, kXX},
+        {1u << 3, kXY},
+        {1u << 4, kXLeftShoulder},
+        {1u << 5, kXRightShoulder},
+        {1u << 6, kXBack},
+        {1u << 7, kXStart},
+        {1u << 8, kXLeftThumb},
+        {1u << 9, kXRightThumb},
+    };
+    if (xbox_ble_sparse) {
+        for (const Map& m : kXboxBleMap) {
+            if ((joy.buttons & m.bit) != 0) out.buttons |= m.x;
+        }
+    } else {
+        for (const Map& m : kStandardHidMap) {
+            if ((joy.buttons & m.bit) != 0) out.buttons |= m.x;
+        }
+    }
+    // POV hat (JOYCAPS_HASPOV = 0x10; centered = 65535; clockwise hundredths of a degree 0..35999).
+    if ((joy.caps & 0x10u) != 0 && joy.pov < 36000u) {
+        if (joy.pov <= 4500u || joy.pov >= 31500u) out.buttons |= kXDpadUp;
+        if (joy.pov >= 4500u && joy.pov <= 13500u) out.buttons |= kXDpadRight;
+        if (joy.pov >= 13500u && joy.pov <= 22500u) out.buttons |= kXDpadDown;
+        if (joy.pov >= 22500u && joy.pov <= 31500u) out.buttons |= kXDpadLeft;
+    }
+    out.thumb_lx = joy_axis_to_stick(joy.x, /*invert=*/false);
+    out.thumb_ly = joy_axis_to_stick(joy.y, /*invert=*/true);
+    if ((joy.caps & 0x01u) != 0) {  // JOYCAPS_HASZ
+        out.thumb_rx = joy_axis_to_stick(joy.z, /*invert=*/false);
+    }
+    if ((joy.caps & 0x02u) != 0) {  // JOYCAPS_HASR
+        out.thumb_ry = joy_axis_to_stick(joy.r, /*invert=*/true);
+    }
+    if ((joy.caps & 0x04u) != 0) {  // JOYCAPS_HASU
+        out.left_trigger = joy_axis_to_trigger(joy.u);
+    }
+    if ((joy.caps & 0x08u) != 0) {  // JOYCAPS_HASV
+        out.right_trigger = joy_axis_to_trigger(joy.v);
+    }
+    return out;
+}
 
 InputState convert_pad(const XPadSample& p) {
     InputState s{};
@@ -362,6 +511,205 @@ void clamp_look_unit_disk(float& x, float& y) {
         y /= mag;
     }
 }
+
+#ifdef PG6_HAVE_WGI
+class WgiGamepadBackend {
+public:
+    ~WgiGamepadBackend() { shutdown(); }
+
+    void init() {
+        combase_ = LoadLibraryA("combase.dll");
+        if (!combase_) return;
+        using RoInitFn = HRESULT(WINAPI*)(RO_INIT_TYPE);
+        using RoUninitFn = void(WINAPI*)();
+        using RoGetActFn = HRESULT(WINAPI*)(HSTRING, REFIID, void**);
+        using WinCreateRefFn = HRESULT(WINAPI*)(PCWSTR, UINT32, HSTRING_HEADER*, HSTRING*);
+        auto ro_init = reinterpret_cast<RoInitFn>(GetProcAddress(combase_, "RoInitialize"));
+        ro_uninit_ = reinterpret_cast<RoUninitFn>(GetProcAddress(combase_, "RoUninitialize"));
+        auto ro_get = reinterpret_cast<RoGetActFn>(GetProcAddress(combase_, "RoGetActivationFactory"));
+        auto mk_str = reinterpret_cast<WinCreateRefFn>(GetProcAddress(combase_, "WindowsCreateStringReference"));
+        if (!ro_init || !ro_get || !mk_str) return;
+        const HRESULT hr_init = ro_init(RO_INIT_MULTITHREADED);
+        if (hr_init == S_OK || hr_init == S_FALSE) {
+            ro_initialized_ = true;
+        } else if (hr_init != RPC_E_CHANGED_MODE) {
+            return;
+        }
+        HSTRING_HEADER hdr{};
+        HSTRING hs = nullptr;
+        const wchar_t* name = RuntimeClass_Windows_Gaming_Input_Gamepad;
+        if (FAILED(mk_str(name, static_cast<UINT32>(std::wcslen(name)), &hdr, &hs))) return;
+        ABI::Windows::Gaming::Input::IGamepadStatics* s = nullptr;
+        if (SUCCEEDED(ro_get(hs, __uuidof(ABI::Windows::Gaming::Input::IGamepadStatics),
+                             reinterpret_cast<void**>(&s))) && s != nullptr) {
+            statics_ = s;
+        }
+    }
+
+    void shutdown() {
+        stop_rumble();
+        if (statics_) {
+            statics_->Release();
+            statics_ = nullptr;
+        }
+        if (ro_initialized_ && ro_uninit_) {
+            ro_uninit_();
+            ro_initialized_ = false;
+        }
+        if (combase_) {
+            FreeLibrary(combase_);
+            combase_ = nullptr;
+        }
+    }
+
+    bool available() const { return statics_ != nullptr; }
+
+    bool read_slot(int slot, XPadSample* out) {
+        if (!statics_ || slot < 0 || slot >= 4 || out == nullptr) return false;
+        ABI::Windows::Foundation::Collections::IVectorView<ABI::Windows::Gaming::Input::Gamepad*>* list = nullptr;
+        if (FAILED(statics_->get_Gamepads(&list)) || list == nullptr) return false;
+        UINT32 count = 0;
+        bool ok = false;
+        if (SUCCEEDED(list->get_Size(&count)) && static_cast<UINT32>(slot) < count) {
+            ABI::Windows::Gaming::Input::IGamepad* gp = nullptr;
+            if (SUCCEEDED(list->GetAt(static_cast<UINT32>(slot), &gp)) && gp != nullptr) {
+                ABI::Windows::Gaming::Input::GamepadReading r{};
+                if (SUCCEEDED(gp->GetCurrentReading(&r))) {
+                    WgiReading wr{};
+                    wr.buttons = static_cast<uint32_t>(r.Buttons);
+                    wr.left_trigger = r.LeftTrigger;
+                    wr.right_trigger = r.RightTrigger;
+                    wr.left_thumbstick_x = r.LeftThumbstickX;
+                    wr.left_thumbstick_y = r.LeftThumbstickY;
+                    wr.right_thumbstick_x = r.RightThumbstickX;
+                    wr.right_thumbstick_y = r.RightThumbstickY;
+                    *out = convert_wgi_reading(wr);
+                    ok = true;
+                }
+                gp->Release();
+            }
+        }
+        list->Release();
+        return ok;
+    }
+
+    void update_rumble(const playgta6::os::RumbleTelemetry& t, int slot, bool allowed) {
+        if (!statics_) return;
+        const double lm = (allowed && slot >= 0) ? std::clamp<double>(t.last_low_frequency, 0.0, 1.0) : 0.0;
+        const double rm = (allowed && slot >= 0) ? std::clamp<double>(t.last_high_frequency, 0.0, 1.0) : 0.0;
+        const double lt = (allowed && slot >= 0) ? std::clamp<double>(t.last_left_trigger, 0.0, 1.0) : 0.0;
+        const double rt = (allowed && slot >= 0) ? std::clamp<double>(t.last_right_trigger, 0.0, 1.0) : 0.0;
+        if (slot == rumble_slot_ && lm == last_lm_ && rm == last_rm_ && lt == last_lt_ && rt == last_rt_) {
+            return;
+        }
+        if (rumble_slot_ >= 0 && rumble_slot_ != slot && (last_lm_ != 0.0 || last_rm_ != 0.0 || last_lt_ != 0.0 || last_rt_ != 0.0)) {
+            send_vibration(rumble_slot_, 0.0, 0.0, 0.0, 0.0);
+        }
+        if (slot >= 0) {
+            send_vibration(slot, lm, rm, lt, rt);
+        }
+        rumble_slot_ = slot;
+        last_lm_ = lm;
+        last_rm_ = rm;
+        last_lt_ = lt;
+        last_rt_ = rt;
+    }
+
+    void stop_rumble() {
+        if (statics_ && rumble_slot_ >= 0 && (last_lm_ != 0.0 || last_rm_ != 0.0 || last_lt_ != 0.0 || last_rt_ != 0.0)) {
+            send_vibration(rumble_slot_, 0.0, 0.0, 0.0, 0.0);
+        }
+        rumble_slot_ = -1;
+        last_lm_ = last_rm_ = last_lt_ = last_rt_ = 0.0;
+    }
+
+private:
+    void send_vibration(int slot, double lm, double rm, double lt, double rt) {
+        ABI::Windows::Foundation::Collections::IVectorView<ABI::Windows::Gaming::Input::Gamepad*>* list = nullptr;
+        if (FAILED(statics_->get_Gamepads(&list)) || list == nullptr) return;
+        UINT32 count = 0;
+        if (SUCCEEDED(list->get_Size(&count)) && static_cast<UINT32>(slot) < count) {
+            ABI::Windows::Gaming::Input::IGamepad* gp = nullptr;
+            if (SUCCEEDED(list->GetAt(static_cast<UINT32>(slot), &gp)) && gp != nullptr) {
+                ABI::Windows::Gaming::Input::GamepadVibration vib{lm, rm, lt, rt};
+                gp->put_Vibration(vib);
+                gp->Release();
+            }
+        }
+        list->Release();
+    }
+
+    HMODULE combase_ = nullptr;
+    void(WINAPI* ro_uninit_)() = nullptr;
+    bool ro_initialized_ = false;
+    ABI::Windows::Gaming::Input::IGamepadStatics* statics_ = nullptr;
+    int rumble_slot_ = -1;
+    double last_lm_ = 0.0, last_rm_ = 0.0, last_lt_ = 0.0, last_rt_ = 0.0;
+};
+#endif
+
+class WinmmJoyBackend {
+public:
+    ~WinmmJoyBackend() {
+        if (winmm_) {
+            FreeLibrary(winmm_);
+            winmm_ = nullptr;
+        }
+    }
+
+    void init() {
+        winmm_ = LoadLibraryA("winmm.dll");
+        if (!winmm_) return;
+        get_pos_ex_ = reinterpret_cast<JoyGetPosExFn>(GetProcAddress(winmm_, "joyGetPosEx"));
+        get_caps_w_ = reinterpret_cast<JoyGetDevCapsWFn>(GetProcAddress(winmm_, "joyGetDevCapsW"));
+    }
+
+    bool available() const { return get_pos_ex_ != nullptr; }
+
+    bool read_slot(int slot, XPadSample* out) {
+        if (!get_pos_ex_ || slot < 0 || slot >= 4 || out == nullptr) return false;
+        JOYINFOEX ji{};
+        ji.dwSize = sizeof(ji);
+        ji.dwFlags = JOY_RETURNALL;
+        if (get_pos_ex_(static_cast<UINT>(slot), &ji) != JOYERR_NOERROR) {
+            caps_valid_[slot] = false;
+            return false;
+        }
+        if (!caps_valid_[slot] && get_caps_w_ != nullptr) {
+            JOYCAPSW c{};
+            if (get_caps_w_(static_cast<UINT_PTR>(slot), &c, sizeof(c)) == JOYERR_NOERROR) {
+                caps_[slot] = c;
+                caps_valid_[slot] = true;
+            }
+        }
+        WinmmJoySample s{};
+        s.buttons = ji.dwButtons;
+        s.pov = ji.dwPOV;
+        s.x = ji.dwXpos;
+        s.y = ji.dwYpos;
+        s.z = ji.dwZpos;
+        s.r = ji.dwRpos;
+        s.u = ji.dwUpos;
+        s.v = ji.dwVpos;
+        if (caps_valid_[slot]) {
+            s.caps = caps_[slot].wCaps;
+            s.vendor_id = caps_[slot].wMid;
+            s.product_id = caps_[slot].wPid;
+            s.num_buttons = caps_[slot].wNumButtons;
+        }
+        *out = convert_winmm_joy(s);
+        return true;
+    }
+
+private:
+    using JoyGetPosExFn = MMRESULT(WINAPI*)(UINT, LPJOYINFOEX);
+    using JoyGetDevCapsWFn = MMRESULT(WINAPI*)(UINT_PTR, LPJOYCAPSW, UINT);
+    HMODULE winmm_ = nullptr;
+    JoyGetPosExFn get_pos_ex_ = nullptr;
+    JoyGetDevCapsWFn get_caps_w_ = nullptr;
+    std::array<JOYCAPSW, 4> caps_{};
+    std::array<bool, 4> caps_valid_{};
+};
 }  // namespace
 #endif
 
@@ -398,6 +746,14 @@ void HostInputSource::run() {
         out->thumb_ry = raw.pad.ry;
         return true;
     });
+#ifdef PG6_HAVE_WGI
+    WgiGamepadBackend wgi;
+    wgi.init();
+    PadSelector wgi_selector([&](int slot, XPadSample* out) { return wgi.read_slot(slot, out); });
+#endif
+    WinmmJoyBackend winmm;
+    winmm.init();
+    PadSelector winmm_selector([&](int slot, XPadSample* out) { return winmm.read_slot(slot, out); });
     POINT last_cursor{};
     bool have_cursor = false;
     bool prev_kb_enabled = keyboard_enabled_.load();
@@ -411,17 +767,39 @@ void HostInputSource::run() {
                 .count());
         XPadSample sample;
         bool have_pad = false;
+        bool using_xinput = false;
+        int wgi_slot = -1;
         if (get_state != nullptr) {
             int slot = -1;
             have_pad = selector.poll(now_ms, &slot, &sample);
-            pad_index = have_pad ? slot : -1;
+            if (have_pad) {
+                pad_index = slot;
+                using_xinput = true;
+            } else {
+                pad_index = -1;
+            }
+        }
+#ifdef PG6_HAVE_WGI
+        if (!have_pad && wgi.available()) {
+            have_pad = wgi_selector.poll(now_ms, &wgi_slot, &sample);
+            if (!have_pad) wgi_slot = -1;
+        }
+#endif
+        if (!have_pad && winmm.available()) {
+            int joy_slot = -1;
+            have_pad = winmm_selector.poll(now_ms, &joy_slot, &sample);
         }
         const bool kb = keyboard_enabled_.load();
         if (g_set_state.load(std::memory_order_acquire) != nullptr) {
             // Rumble only while the window has focus (the same gate as the keyboard).
-            rumble.update(playgta6::os::game_input_rumble_telemetry(), have_pad ? pad_index : -1, kb, now_ms);
-            g_silence_pad.store(have_pad ? pad_index : -1);
+            rumble.update(playgta6::os::game_input_rumble_telemetry(), using_xinput ? pad_index : -1, kb, now_ms);
+            g_silence_pad.store(using_xinput ? pad_index : -1);
         }
+#ifdef PG6_HAVE_WGI
+        if (wgi.available()) {
+            wgi.update_rumble(playgta6::os::game_input_rumble_telemetry(), (!using_xinput && wgi_slot >= 0) ? wgi_slot : -1, kb);
+        }
+#endif
         if (!kb && prev_kb_enabled) {
             tap_latch.reset();
         }
@@ -485,6 +863,9 @@ void HostInputSource::run() {
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
     rumble.stop();
+#ifdef PG6_HAVE_WGI
+    wgi.stop_rumble();
+#endif
     g_silence_pad.store(-1);
     const InputState zero{};
     if (!has_published || !input_state_payload_equal(zero, last_published)) {

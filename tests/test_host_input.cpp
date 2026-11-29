@@ -974,10 +974,103 @@ void test_pad_selector() {
     CHECK(PadSelector::is_active(s) && !PadSelector::is_active(XPadSample{}));
 }
 
+void test_ble_gamepad_fallbacks() {
+    using namespace playgta6::guest::host_input;
+    // 1. Windows.Gaming.Input full button, axis, trigger, and NaN/clamp conversion.
+    {
+        WgiReading r{};
+        r.buttons = 0x00000001u | 0x00000002u | 0x00000004u | 0x00000008u | 0x00000010u | 0x00000020u |
+                    0x00000040u | 0x00000080u | 0x00000100u | 0x00000200u | 0x00000400u | 0x00000800u |
+                    0x00001000u | 0x00002000u;
+        r.left_trigger = 1.0;
+        r.right_trigger = 0.5;
+        r.left_thumbstick_x = -1.0;
+        r.left_thumbstick_y = 1.0;
+        r.right_thumbstick_x = 0.5;
+        r.right_thumbstick_y = -0.5;
+        const XPadSample p = convert_wgi_reading(r);
+        CHECK(p.buttons == (kXStart | kXBack | kXA | kXB | kXX | kXY | kXDpadUp | kXDpadDown | kXDpadLeft |
+                            kXDpadRight | kXLeftShoulder | kXRightShoulder | kXLeftThumb | kXRightThumb));
+        CHECK(p.left_trigger == 255);
+        CHECK(p.right_trigger == 128);
+        CHECK(p.thumb_lx == -32768);
+        CHECK(p.thumb_ly == 32767);
+        CHECK(p.thumb_rx == 16384);
+        CHECK(p.thumb_ry == -16384);
+
+        WgiReading bad{};
+        bad.left_trigger = std::numeric_limits<double>::quiet_NaN();
+        bad.right_trigger = 5.0;
+        bad.left_thumbstick_x = std::numeric_limits<double>::infinity();
+        bad.left_thumbstick_y = -2.0;
+        const XPadSample pb = convert_wgi_reading(bad);
+        CHECK(pb.left_trigger == 0);
+        CHECK(pb.right_trigger == 255);
+        CHECK(pb.thumb_lx == 0);
+        CHECK(pb.thumb_ly == -32768);
+    }
+
+    // 2. WinMM Xbox Series BLE 15-button HID layout (VID=0x045E, PID=0x0B13, 4-axis + POV).
+    {
+        WinmmJoySample j{};
+        j.vendor_id = 0x045Eu;
+        j.product_id = 0x0B13u;
+        j.num_buttons = 15u;
+        j.caps = 0x33u;  // HASZ | HASR | HASPOV | POV4DIR
+        j.buttons = (1u << 0) | (1u << 3) | (1u << 6) | (1u << 10) | (1u << 11) | (1u << 13);
+        j.pov = 4500u;  // Up + Right diagonal
+        j.x = 65535u;   // right (+1)
+        j.y = 0u;       // up (+1, inverted from WinMM top=0)
+        j.z = 0u;       // RS left (-1)
+        j.r = 65535u;   // RS down (-1)
+        const XPadSample p = convert_winmm_joy(j);
+        CHECK((p.buttons & kXA) != 0);
+        CHECK((p.buttons & kXX) != 0);
+        CHECK((p.buttons & kXLeftShoulder) != 0);
+        CHECK((p.buttons & kXBack) != 0);
+        CHECK((p.buttons & kXStart) != 0);
+        CHECK((p.buttons & kXLeftThumb) != 0);
+        CHECK((p.buttons & kXDpadUp) != 0);
+        CHECK((p.buttons & kXDpadRight) != 0);
+        CHECK((p.buttons & (kXB | kXY | kXDpadDown | kXDpadLeft)) == 0);
+        CHECK(p.thumb_lx == 32767);
+        CHECK(p.thumb_ly == 32767);
+        CHECK(p.thumb_rx == -32768);
+        CHECK(p.thumb_ry == -32767);
+
+        // Resting sample stays zeroed across buttons and sticks.
+        WinmmJoySample rest{};
+        rest.vendor_id = 0x045Eu;
+        rest.product_id = 0x0B13u;
+        rest.num_buttons = 15u;
+        rest.caps = 0x33u;
+        const XPadSample pr = convert_winmm_joy(rest);
+        CHECK(pr.buttons == 0 && pr.thumb_lx == 0 && pr.thumb_ly == 0 && pr.thumb_rx == 0 && pr.thumb_ry == 0);
+        CHECK(pr.left_trigger == 0 && pr.right_trigger == 0);
+    }
+
+    // 3. Standard 10-button 6-axis WinMM HID controller (triggers on U/V).
+    {
+        WinmmJoySample j{};
+        j.vendor_id = 0x1234u;
+        j.num_buttons = 10u;
+        j.caps = 0x1Fu;  // HASZ | HASR | HASU | HASV | HASPOV
+        j.buttons = (1u << 0) | (1u << 2) | (1u << 4) | (1u << 7);
+        j.pov = 18000u;  // Down
+        j.u = 65535u;
+        j.v = 32768u;
+        const XPadSample p = convert_winmm_joy(j);
+        CHECK(p.buttons == (kXA | kXX | kXLeftShoulder | kXStart | kXDpadDown));
+        CHECK(p.left_trigger == 255);
+        CHECK(p.right_trigger == 128);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_pad_selector();
+    test_ble_gamepad_fallbacks();
     test_rumble_forwarder();
     test_host_input_mapping();
     test_host_input_hardening();

@@ -38,6 +38,40 @@ struct XPadSample {
     int16_t thumb_lx = 0, thumb_ly = 0, thumb_rx = 0, thumb_ry = 0;
 };
 
+// Windows.Gaming.Input.GamepadReading mirror (cross-platform testable).
+// Buttons follow ABI::Windows::Gaming::Input::GamepadButtons bitmasks.
+struct WgiReading {
+    uint32_t buttons = 0;
+    double left_trigger = 0.0;
+    double right_trigger = 0.0;
+    double left_thumbstick_x = 0.0;
+    double left_thumbstick_y = 0.0;
+    double right_thumbstick_x = 0.0;
+    double right_thumbstick_y = 0.0;
+};
+
+// WinMM JOYINFOEX + JOYCAPS snapshot (cross-platform testable fallback for BLE/HID pads).
+struct WinmmJoySample {
+    uint32_t buttons = 0;
+    uint32_t pov = 65535;  // 0xFFFF = centered; 0..35999 = hundredths of a degree clockwise from up
+    uint32_t x = 32767;
+    uint32_t y = 32767;
+    uint32_t z = 32767;
+    uint32_t r = 32767;
+    uint32_t u = 0;
+    uint32_t v = 0;
+    uint32_t caps = 0;         // JOYCAPS::wCaps (HASZ=0x1, HASR=0x2, HASU=0x4, HASV=0x8, HASPOV=0x10)
+    uint16_t vendor_id = 0;    // JOYCAPS::wMid (0x045E = Microsoft)
+    uint16_t product_id = 0;   // JOYCAPS::wPid (e.g. 0x0B13 = Xbox Series BLE)
+    uint32_t num_buttons = 10; // JOYCAPS::wNumButtons
+};
+
+// Converts a Windows.Gaming.Input reading into an XPadSample.
+XPadSample convert_wgi_reading(const WgiReading& reading);
+
+// Converts a WinMM joyGetPosEx sample into an XPadSample (supports 15-button Xbox BLE HID + standard HID).
+XPadSample convert_winmm_joy(const WinmmJoySample& joy);
+
 // Pad -> InputState fields (buttons, sticks in [-1,1] with up = +y, triggers in [0,1]). No deadzone.
 InputState convert_pad(const XPadSample& pad);
 
