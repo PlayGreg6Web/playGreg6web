@@ -1011,6 +1011,7 @@
                     : undefined,
         slabCacheEnabled: options.slabCacheEnabled,
         slabProfile: options.slabProfile,
+        adaptiveSlabSizing: options.adaptiveSlabSizing,
         prefetchAheadSlabs: options.prefetchAheadSlabs,
         maxConcurrentSlabFetches:
           options.maxConcurrentSlabFetches !== undefined
@@ -1246,6 +1247,7 @@
           slabMaxBytes: this._immutableCacheOptions.slabMaxBytes,
           slabCacheEnabled: this._immutableCacheOptions.slabCacheEnabled,
           slabProfile: this._immutableCacheOptions.slabProfile,
+          adaptiveSlabSizing: this._immutableCacheOptions.adaptiveSlabSizing,
           prefetchAheadSlabs: this._immutableCacheOptions.prefetchAheadSlabs,
           maxConcurrentSlabFetches: this._immutableCacheOptions.maxConcurrentSlabFetches,
           sequentialThresholdReads: this._immutableCacheOptions.sequentialThresholdReads,
@@ -4303,6 +4305,10 @@
           slabMaxBytes: resolvedSlabMaxBytes,
           slabCacheEnabled: resolvedSlabEnabled,
           slabProfile: resolvedSlabProfile,
+          adaptiveSlabSizing:
+            opts.adaptiveSlabSizing !== undefined
+              ? Boolean(opts.adaptiveSlabSizing)
+              : Boolean(this._immutableCacheOptions.adaptiveSlabSizing),
           prefetchAheadSlabs: resolvedPrefetchAhead,
           maxConcurrentSlabFetches: resolvedMaxConcurrentSlabFetches,
           sequentialThresholdReads: resolvedSequentialThreshold,

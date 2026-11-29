@@ -1565,13 +1565,14 @@
 
     pumpWriteQueue(options = {}) {
       const force = Boolean(options && options.force);
-      // Read-priority gating: defer background OPFS L2 write-through while demand slab fetches
-      // are active so disk flushes do not compete with hot HTTP/OPFS demand reads.
-      if (!force && this._isDemandReadActive()) {
-        return;
-      }
+      // Read-priority throttling: keep concurrency at 1 during active demand fetches instead of
+      // starving OPFS writes to 0 (which causes write-queue drops during sustained boot streaming).
+      const effectiveConcurrency =
+        !force && this._isDemandReadActive()
+          ? 1
+          : this.maxOpfsL2WriteConcurrency;
       while (
-        this._activeOpfsL2Writes.size < this.maxOpfsL2WriteConcurrency &&
+        this._activeOpfsL2Writes.size < effectiveConcurrency &&
         this._opfsL2WriteQueue.size > 0
       ) {
         const nextEntry = this._opfsL2WriteQueue.entries().next().value;

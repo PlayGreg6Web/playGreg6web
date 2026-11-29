@@ -603,8 +603,12 @@
           : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
     }
 
+    const adaptiveSlabSizing =
+      msg && typeof msg === 'object' && msg.adaptiveSlabSizing !== undefined
+        ? Boolean(msg.adaptiveSlabSizing)
+        : true;
     return {
-      ioInit: Object.assign({ init: true, dataBase: msg.dataBase }, bootFields),
+      ioInit: Object.assign({ init: true, dataBase: msg.dataBase, adaptiveSlabSizing }, bootFields),
       gpuInit: Object.assign(
         {
           init: true,
