@@ -40,13 +40,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <deque>
 #include <map>
 #include <mutex>
 #include <memory>
 #include <optional>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -91,8 +91,10 @@ struct XmaState {
     bool worker_started = false;
     bool worker_allowed = true;  // tests pump by hand
     uint32_t active_pumps = 0;
+    uint32_t quiesce_waiters = 0;
     uint64_t contexts_generation = 0;
-    std::vector<bool> enabled;
+    std::vector<uint8_t> enabled;
+    std::vector<uint32_t> enabled_indices;  // dense list of enabled context indices
     std::vector<std::shared_ptr<XmaSlot>> slots;
     uint64_t contexts = 0;  // guest address of the live context array
     XmaCommandStats stats;
@@ -117,11 +119,16 @@ void quiesce_xma_contexts() {
     auto& x = xma();
     std::unique_lock<std::mutex> lock(x.mutex);
     x.enabled.clear();
+    x.enabled_indices.clear();
     x.slots.clear();
     x.contexts = 0;
     ++x.contexts_generation;
     x.stats.enabled_now = 0;
-    x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
+    if (x.active_pumps != 0) {
+        ++x.quiesce_waiters;
+        x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
+        --x.quiesce_waiters;
+    }
 }
 
 constexpr uint32_t kAcpEnableXma = 5, kAcpEnableXmaMask = 6, kAcpDisableXma = 7, kAcpDisableXmaMask = 8,
@@ -132,16 +139,14 @@ uint32_t* xma_context_words(uint64_t contexts, uint32_t index) {
                                                      xd::kContextBytes));
 }
 
-// APU address range -> host memory, through the single-lock APU range mapper (xbox_middleware.cpp).
+// APU address range -> host memory, through the shared-lock APU range mapper (xbox_middleware.cpp).
 uint8_t* map_apu_range(uint32_t apu, size_t bytes) {
     return static_cast<uint8_t*>(pg6_mw_apu_map_apu_range(apu, bytes));
 }
 
-xd::ApuMap apu_map_locked() {
-    if (xma().test_map) {
-        return xma().test_map;
-    }
-    return [](uint32_t apu, size_t bytes) { return map_apu_range(apu, bytes); };
+const xd::ApuMap& default_apu_map() {
+    static const xd::ApuMap kMap = [](uint32_t apu, size_t bytes) { return map_apu_range(apu, bytes); };
+    return kMap;
 }
 
 void xma_trace(const std::string& line) {
@@ -187,30 +192,48 @@ void dump_enabled_context(uint32_t index, xd::Context ctx, const xd::ApuMap& map
 // Folds a voice's counters into the totals (the caller holds the voice lock).
 void account(const xd::VoiceStats& before, const xd::VoiceStats& after) {
     auto& x = xma();
-    x.frames += after.frames - before.frames;
-    x.frames_decoded += after.frames_decoded - before.frames_decoded;
-    x.blocks_written += after.blocks_written - before.blocks_written;
-    x.loops += after.loops - before.loops;
-    x.exhausted += after.exhausted - before.exhausted;
-    x.bad_frames += after.bad_frames - before.bad_frames;
+    if (const uint64_t d = after.frames - before.frames; d != 0) {
+        x.frames.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = after.frames_decoded - before.frames_decoded; d != 0) {
+        x.frames_decoded.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = after.blocks_written - before.blocks_written; d != 0) {
+        x.blocks_written.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = after.loops - before.loops; d != 0) {
+        x.loops.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = after.exhausted - before.exhausted; d != 0) {
+        x.exhausted.fetch_add(d, std::memory_order_relaxed);
+    }
+    if (const uint64_t d = after.bad_frames - before.bad_frames; d != 0) {
+        x.bad_frames.fetch_add(d, std::memory_order_relaxed);
+    }
 }
 
-// One pass over the enabled contexts.
+// One pass over the enabled contexts (zero heap allocations in steady state).
 void pump_enabled_voices() {
-    std::vector<std::pair<uint32_t, std::shared_ptr<XmaSlot>>> active;
+    thread_local std::vector<std::pair<uint32_t, std::shared_ptr<XmaSlot>>> active;
+    active.clear();
     uint64_t contexts = 0;
-    xd::ApuMap map;
+    xd::ApuMap custom_map;
+    const xd::ApuMap* map_ptr = &default_apu_map();
     {
         auto& x = xma();
         std::lock_guard<std::mutex> lock(x.mutex);
         contexts = x.contexts;
-        if (contexts == 0 || x.slots.empty()) {
+        if (contexts == 0 || x.enabled_indices.empty()) {
             return;
         }
-        map = apu_map_locked();
-        for (uint32_t i = 0; i < x.slots.size(); ++i) {
-            if (x.enabled[i]) {
-                active.emplace_back(i, x.slots[i]);
+        if (x.test_map) {
+            custom_map = x.test_map;
+            map_ptr = &custom_map;
+        }
+        active.reserve(x.enabled_indices.size());
+        for (uint32_t idx : x.enabled_indices) {
+            if (idx < x.slots.size() && x.enabled[idx] != 0u) {
+                active.emplace_back(idx, x.slots[idx]);
             }
         }
         if (active.empty()) {
@@ -219,14 +242,17 @@ void pump_enabled_voices() {
         ++x.active_pumps;
     }
     struct PumpGuard {
+        std::vector<std::pair<uint32_t, std::shared_ptr<XmaSlot>>>& active_ref;
         ~PumpGuard() {
+            active_ref.clear();  // drop slot refs promptly while keeping vector capacity
             auto& x = xma();
             std::lock_guard<std::mutex> lock(x.mutex);
-            if (--x.active_pumps == 0) {
+            if (--x.active_pumps == 0 && x.quiesce_waiters > 0) {
                 x.pump_done.notify_all();
             }
         }
-    } pump_guard;
+    } pump_guard{active};
+    const xd::ApuMap& map = *map_ptr;
     for (auto& [index, slot] : active) {
         std::lock_guard<std::mutex> lock(slot->mutex);
         uint32_t* words = xma_context_words(contexts, index);
@@ -296,13 +322,15 @@ void apply_voice_enabled_unlocked(uint32_t index, const std::shared_ptr<XmaSlot>
                 should_dump = true;
             }
         } else if (voice) {
-            const xd::VoiceStats& s = voice->stats;
-            char line[300];
-            std::snprintf(line, sizeof(line),
-                          "XMA context %u disabled: %" PRIu64 " frames, %" PRIu64 " blocks, %" PRIu64
-                          " loops, %" PRIu64 " input switches, ran dry %" PRIu64 "x",
-                          index, s.frames, s.blocks_written, s.loops, s.input_switches, s.exhausted);
-            xma_trace(line);
+            if (audio_trace_enabled() && xma().trace_lines.load(std::memory_order_relaxed) < 400) {
+                const xd::VoiceStats& s = voice->stats;
+                char line[300];
+                std::snprintf(line, sizeof(line),
+                              "XMA context %u disabled: %" PRIu64 " frames, %" PRIu64 " blocks, %" PRIu64
+                              " loops, %" PRIu64 " input switches, ran dry %" PRIu64 "x",
+                              index, s.frames, s.blocks_written, s.loops, s.input_switches, s.exhausted);
+                xma_trace(line);
+            }
             voice.reset();
         }
     }
@@ -325,12 +353,16 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
         std::shared_ptr<XmaSlot> slot;
         bool on = false;
     };
-    std::vector<VoiceOp> ops;
+    constexpr size_t kInlineOps = 16;
+    std::array<VoiceOp, kInlineOps> ops_inline{};
+    std::vector<VoiceOp> ops_overflow;
+    size_t ops_count = 0;
     std::shared_ptr<XmaSlot> advance_slot;
     uint32_t advance_index = 0;
     uint32_t advance_blocks = 0;
     bool wake_worker = false;
-    xd::ApuMap map;
+    xd::ApuMap custom_map;
+    const xd::ApuMap* map_ptr = &default_apu_map();
 
     {
         std::lock_guard<std::mutex> lock(x.mutex);
@@ -339,8 +371,10 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
             count = x.test_count;
         }
         if (x.enabled.size() != count || x.contexts != contexts) {
-            x.enabled.assign(count, false);
+            x.enabled.assign(count, 0u);
+            x.enabled_indices.clear();
             x.slots.clear();
+            x.slots.reserve(count);
             for (uint32_t i = 0; i < count; ++i) {
                 x.slots.push_back(std::make_shared<XmaSlot>());
             }
@@ -353,21 +387,45 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
             ++x.stats.rejected;
             return;
         }
-        map = apu_map_locked();
         auto queue_toggle_locked = [&](uint32_t idx, bool on) {
-            if (x.enabled[idx] != on) {
-                x.enabled[idx] = on;
+            const uint8_t want = on ? 1u : 0u;
+            if (x.enabled[idx] != want) {
+                x.enabled[idx] = want;
                 if (on) {
+                    x.enabled_indices.push_back(idx);
                     ++x.stats.enabled_now;
                 } else {
+                    for (size_t k = 0; k < x.enabled_indices.size(); ++k) {
+                        if (x.enabled_indices[k] == idx) {
+                            x.enabled_indices[k] = x.enabled_indices.back();
+                            x.enabled_indices.pop_back();
+                            break;
+                        }
+                    }
                     --x.stats.enabled_now;
                 }
             }
             if (on) {
                 wake_worker = true;
             }
-            ops.push_back({idx, x.slots[idx], on});
+            VoiceOp op{idx, x.slots[idx], on};
+            if (ops_count < kInlineOps) {
+                ops_inline[ops_count] = std::move(op);
+            } else {
+                if (ops_overflow.empty()) {
+                    ops_overflow.reserve(kInlineOps * 2);
+                    for (size_t k = 0; k < kInlineOps; ++k) {
+                        ops_overflow.push_back(std::move(ops_inline[k]));
+                    }
+                }
+                ops_overflow.push_back(std::move(op));
+            }
+            ++ops_count;
         };
+        if (command != kAcpXmaReadAdvance && x.test_map) {
+            custom_map = x.test_map;
+            map_ptr = &custom_map;
+        }
         switch (command) {
             case kAcpEnableXma:
             case kAcpDisableXma:
@@ -381,15 +439,33 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
             case kAcpEnableXmaMask:
             case kAcpDisableXmaMask: {
                 const size_t mask_words = static_cast<size_t>((uint64_t{count} + 31u) / 32u);
-                std::vector<uint32_t> mask(mask_words);
-                if (!com::read_guest(payload, mask.data(), mask.size() * sizeof(uint32_t))) {
+                constexpr size_t kInlineMaskWords = 16;  // covers up to 512 contexts without heap alloc
+                std::array<uint32_t, kInlineMaskWords> mask_inline{};
+                std::vector<uint32_t> mask_overflow;
+                uint32_t* mask_ptr = mask_inline.data();
+                if (mask_words > kInlineMaskWords) {
+                    mask_overflow.resize(mask_words);
+                    mask_ptr = mask_overflow.data();
+                }
+                if (!com::read_guest(payload, mask_ptr, mask_words * sizeof(uint32_t))) {
                     ++x.stats.rejected;
                     return;
                 }
                 const bool on = command == kAcpEnableXmaMask;
-                for (uint32_t i = 0; i < count; ++i) {
-                    if (((mask[i / 32] >> (i % 32)) & 1u) != 0) {
-                        queue_toggle_locked(i, on);
+                for (size_t wi = 0; wi < mask_words; ++wi) {
+                    uint32_t bits = mask_ptr[wi];
+                    const uint32_t base = static_cast<uint32_t>(wi * 32u);
+                    while (bits != 0u) {
+                        const uint32_t low = bits & (~bits + 1u);
+                        uint32_t bit_idx = 0u;
+                        for (uint32_t tmp = low; tmp > 1u; tmp >>= 1u) {
+                            ++bit_idx;
+                        }
+                        const uint32_t idx = base + bit_idx;
+                        if (idx < count) {
+                            queue_toggle_locked(idx, on);
+                        }
+                        bits ^= low;
                     }
                 }
                 ++(on ? x.stats.mask_enables : x.stats.mask_disables);
@@ -405,7 +481,7 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
                 advance_blocks = word[1];
                 advance_slot = x.slots[word[0]];
                 ++x.stats.read_advances;
-                wake_worker = x.enabled[word[0]];
+                wake_worker = x.enabled[word[0]] != 0u;
                 break;
             }
         }
@@ -413,17 +489,23 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
     }
 
     struct CmdGuard {
+        bool wake_on_exit = false;
         ~CmdGuard() {
             auto& x = xma();
             std::lock_guard<std::mutex> lock(x.mutex);
-            if (--x.active_pumps == 0) {
+            if (wake_on_exit) {
+                wake_worker_locked();
+            }
+            if (--x.active_pumps == 0 && x.quiesce_waiters > 0) {
                 x.pump_done.notify_all();
             }
         }
-    } cmd_guard;
+    } cmd_guard{false};
 
-    for (const VoiceOp& op : ops) {
-        apply_voice_enabled_unlocked(op.index, op.slot, contexts, map, op.on);
+    const VoiceOp* ops_data = ops_overflow.empty() ? ops_inline.data() : ops_overflow.data();
+    const xd::ApuMap& map = *map_ptr;
+    for (size_t i = 0; i < ops_count; ++i) {
+        apply_voice_enabled_unlocked(ops_data[i].index, ops_data[i].slot, contexts, map, ops_data[i].on);
     }
     if (advance_slot) {
         uint32_t* words = xma_context_words(contexts, advance_index);
@@ -432,15 +514,13 @@ void handle_xma_command(uint32_t command, uint64_t payload) {
             xd::advance_read(xd::Context(words), advance_blocks);
         }
     }
-    if (wake_worker) {
-        std::lock_guard<std::mutex> lock(x.mutex);
-        wake_worker_locked();
-    }
+    cmd_guard.wake_on_exit = wake_worker;
 }
 
 class AcpHalObj : public com::ComObject {
 public:
     static constexpr const char* kComClassName = "AcpHal.IAcpHal";
+    static constexpr uint32_t kFastCommandLimit = 32u;
 
     // 0
     HResult Connect(uint32_t command_queue_length, uint32_t message_queue_length) {
@@ -449,7 +529,7 @@ public:
             diag("AcpHal: connect with an empty queue length");
             return com::E_INVALIDARG_HR;
         }
-        connected_ = true;
+        connected_.store(true, std::memory_order_release);
         command_queue_length_ = command_queue_length;
         message_queue_length_ = message_queue_length;
         return kOk;
@@ -458,20 +538,22 @@ public:
     // 1
     HResult Disconnect() {
         std::lock_guard<std::mutex> lock(mutex_);
-        connected_ = false;
+        connected_.store(false, std::memory_order_release);
         return kOk;
     }
 
     // 2
     HResult SubmitCommand(uint32_t command, uint32_t tag, uint32_t arg, uint64_t payload, uint32_t flags) {
+        if (!connected_.load(std::memory_order_acquire)) {
+            diag("AcpHal: command " + std::to_string(command) + " submitted while not connected");
+            return kEUnexpected;
+        }
         bool first = false;
-        {
+        if (command < kFastCommandLimit) {
+            first = (fast_commands_[command].fetch_add(1u, std::memory_order_relaxed) == 0u);
+        } else {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!connected_) {
-                diag("AcpHal: command " + std::to_string(command) + " submitted while not connected");
-                return kEUnexpected;
-            }
-            first = (++commands_[command] == 1);
+            first = (++extra_commands_[command] == 1u);
         }
         handle_xma_command(command, payload);
         if (command == kAcpEnableXma || command == kAcpEnableXmaMask) {
@@ -491,22 +573,23 @@ public:
     // 5
     uint32_t Release() { return release(); }
 
-    bool connected() {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return connected_;
-    }
+    bool connected() { return connected_.load(std::memory_order_acquire); }
     uint64_t commands(uint32_t command) {
+        if (command < kFastCommandLimit) {
+            return fast_commands_[command].load(std::memory_order_relaxed);
+        }
         std::lock_guard<std::mutex> lock(mutex_);
-        auto it = commands_.find(command);
-        return it != commands_.end() ? it->second : 0;
+        auto it = extra_commands_.find(command);
+        return it != extra_commands_.end() ? it->second : 0;
     }
 
 private:
     std::mutex mutex_;
-    bool connected_ = false;
+    std::atomic<bool> connected_{false};
     uint32_t command_queue_length_ = 0;
     uint32_t message_queue_length_ = 0;
-    std::map<uint32_t, uint64_t> commands_;
+    std::array<std::atomic<uint64_t>, kFastCommandLimit> fast_commands_{};
+    std::map<uint32_t, uint64_t> extra_commands_;
 };
 
 using AM = com::Methods<AcpHalObj>;
@@ -706,13 +789,53 @@ using XApuResult = std::array<uint8_t, kXApuResultBytes>;
 // O36: a title that never dequeues must not grow a connection's result queue without limit: past
 // this many pending results the oldest is dropped.
 constexpr size_t kXApuMaxPendingResults = 4096;
+constexpr size_t kXApuFastVoices = 128;
+constexpr size_t kXApuFastCommandTypes = 8;
 
-void push_bounded(std::deque<XApuResult>& queue, const XApuResult& result) {
-    queue.push_back(result);
-    while (queue.size() > kXApuMaxPendingResults) {
-        queue.pop_front();
+// Power-of-two growable circular ring for XApu results (replaces std::deque<XApuResult> which
+// heap-allocates a 56-byte node per item on MSVC). Zero heap allocations in steady state.
+class XApuResultRing {
+public:
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0u; }
+
+    void push_bounded(const XApuResult& r) {
+        if (buf_.empty()) {
+            buf_.resize(32u);
+        }
+        if (count_ == buf_.size()) {
+            if (buf_.size() < kXApuMaxPendingResults) {
+                const size_t next_cap = std::min(buf_.size() * 2u, kXApuMaxPendingResults);
+                std::vector<XApuResult> grown(next_cap);
+                const size_t mask = buf_.size() - 1u;
+                for (size_t i = 0; i < count_; ++i) {
+                    grown[i] = buf_[(head_ + i) & mask];
+                }
+                buf_.swap(grown);
+                head_ = 0u;
+            } else {
+                // Full at cap: overwrite oldest entry.
+                head_ = (head_ + 1u) & (buf_.size() - 1u);
+                --count_;
+            }
+        }
+        const size_t tail = (head_ + count_) & (buf_.size() - 1u);
+        buf_[tail] = r;
+        ++count_;
     }
-}
+
+    const XApuResult& front() const { return buf_[head_]; }
+
+    void pop_front() {
+        head_ = (head_ + 1u) & (buf_.size() - 1u);
+        --count_;
+    }
+
+private:
+    std::vector<XApuResult> buf_;
+    size_t head_ = 0u;
+    size_t count_ = 0u;
+};
 
 constexpr size_t kXApuMaxOutputFloats = kXApuMaxOutputBytes / sizeof(float);
 static_assert(kXApuMaxOutputBytes % sizeof(float) == 0);
@@ -724,32 +847,72 @@ struct XApuVoiceSlot {
 };
 
 struct XApuConn {
+    uint64_t handle = 0;
+    uint64_t memory = 0;
+    size_t limit = 0;  // max outstanding results (0 = unlimited)
+
+    std::mutex queue_mutex;
+    XApuResultRing results;
+    bool disconnected = false;
+
+    std::mutex voices_mutex;
+    std::array<std::shared_ptr<XApuVoiceSlot>, kXApuFastVoices> fast_voices{};
+    std::unordered_map<uint32_t, std::shared_ptr<XApuVoiceSlot>> extra_voices;
+
     std::mutex event_mutex;
     uint64_t event = 0;  // auto-reset result event (0 if none or disconnected)
+
+    std::shared_ptr<XApuVoiceSlot> get_or_create_voice(uint32_t voice, bool create) {
+        std::lock_guard<std::mutex> lock(voices_mutex);
+        if (voice < kXApuFastVoices) {
+            auto& entry = fast_voices[voice];
+            if (!entry && create) {
+                entry = std::make_shared<XApuVoiceSlot>();
+            }
+            return entry;
+        }
+        if (create) {
+            auto& entry = extra_voices[voice];
+            if (!entry) {
+                entry = std::make_shared<XApuVoiceSlot>();
+            }
+            return entry;
+        }
+        const auto it = extra_voices.find(voice);
+        return it != extra_voices.end() ? it->second : nullptr;
+    }
 };
 
 struct XApuState {
     std::mutex mutex;
-    std::map<uint64_t, std::deque<XApuResult>> queues;  // handle -> pending results
-    std::map<uint32_t, uint64_t> commands;              // command type -> count
-    std::map<uint64_t, uint64_t> memory;                // handle -> shared memory
-    std::map<uint64_t, std::shared_ptr<XApuConn>> conns;
-    std::map<uint64_t, size_t> limits;                  // handle -> max outstanding results (0 = unlimited)
-    std::map<std::pair<uint64_t, uint32_t>, std::shared_ptr<XApuVoiceSlot>> voice_slots;  // (handle, voice)
-    uint64_t decoded_packets = 0;
-    uint64_t failed_packets = 0;
-    uint64_t decoded_bytes = 0;
-    uint64_t type3_results = 0;   // type-3 results queued (one per decode command)
-    uint64_t results_posted = 0;  // results of every type queued
-    uint64_t unhandled = 0;       // commands of a type the model does not know (no result)
-    bool decode_logged = false;
-    bool failure_logged = false;
+    std::vector<std::pair<uint64_t, std::shared_ptr<XApuConn>>> conns;  // typically 0..2 entries
+    std::array<std::atomic<uint64_t>, kXApuFastCommandTypes> fast_commands{};
+    std::map<uint32_t, uint64_t> extra_commands;  // command types >= kXApuFastCommandTypes
+    std::atomic<uint64_t> decoded_packets{0};
+    std::atomic<uint64_t> failed_packets{0};
+    std::atomic<uint64_t> decoded_bytes{0};
+    std::atomic<uint64_t> type3_results{0};   // type-3 results queued (one per decode command)
+    std::atomic<uint64_t> results_posted{0};  // results of every type queued
+    std::atomic<uint64_t> unhandled{0};       // commands of a type the model does not know (no result)
+    std::atomic<bool> decode_logged{false};
+    std::atomic<bool> failure_logged{false};
     std::map<std::pair<uint64_t, uint32_t>, std::pair<uint64_t, int64_t>> trace_voices;  // packets, start ms
     uint32_t trace_lines = 0;
 };
 XApuState& xapu() {
     static XApuState s;
     return s;
+}
+
+std::shared_ptr<XApuConn> find_xapu_conn(uint64_t handle) {
+    auto& s = xapu();
+    std::lock_guard<std::mutex> lock(s.mutex);
+    for (const auto& [h, c] : s.conns) {
+        if (h == handle) {
+            return c;
+        }
+    }
+    return nullptr;
 }
 
 // The memory XApuConnect hands back through its second argument (a 16-byte struct whose first
@@ -822,6 +985,9 @@ HResult xapu_connect(uint64_t params, GuestPtr<uint64_t> shared, OutPtr out) {
         return com::E_OUTOFMEMORY_HR;
     }
     auto conn = std::make_shared<XApuConn>();
+    conn->handle = handle;
+    conn->memory = memory;
+    conn->limit = cp.outstanding_limit;
     uint64_t event = 0;
     if (cp.result_event) {
         event = static_cast<uint64_t>(win32::CreateEventA(nullptr, false, false, nullptr));
@@ -838,36 +1004,36 @@ HResult xapu_connect(uint64_t params, GuestPtr<uint64_t> shared, OutPtr out) {
     }
     {
         std::lock_guard<std::mutex> lock(xapu().mutex);
-        xapu().queues[handle];
-        xapu().memory[handle] = memory;
-        xapu().limits[handle] = cp.outstanding_limit;
-        xapu().conns[handle] = std::move(conn);
+        xapu().conns.emplace_back(handle, std::move(conn));
     }
     out.write(handle);
     return kOk;
 }
 
 HResult xapu_disconnect(uint64_t handle) {
-    uint64_t memory = 0;
     std::shared_ptr<XApuConn> conn;
     {
-        std::lock_guard<std::mutex> lock(xapu().mutex);
-        if (xapu().queues.erase(handle) == 0) {
+        auto& s = xapu();
+        std::lock_guard<std::mutex> lock(s.mutex);
+        for (size_t i = 0; i < s.conns.size(); ++i) {
+            if (s.conns[i].first == handle) {
+                conn = std::move(s.conns[i].second);
+                s.conns[i] = std::move(s.conns.back());
+                s.conns.pop_back();
+                break;
+            }
+        }
+        if (!conn) {
             return com::E_INVALIDARG_HR;
         }
-        memory = xapu().memory[handle];
-        xapu().memory.erase(handle);
-        xapu().limits.erase(handle);
-        if (const auto c = xapu().conns.find(handle); c != xapu().conns.end()) {
-            conn = std::move(c->second);
-            xapu().conns.erase(c);
-        }
-        auto& slots = xapu().voice_slots;
-        slots.erase(slots.lower_bound({handle, 0u}), slots.upper_bound({handle, ~0u}));
-        auto& traces = xapu().trace_voices;
+        auto& traces = s.trace_voices;
         traces.erase(traces.lower_bound({handle, 0u}), traces.upper_bound({handle, ~0u}));
     }
-    if (conn) {
+    {
+        std::lock_guard<std::mutex> qlock(conn->queue_mutex);
+        conn->disconnected = true;
+    }
+    {
         // Close the event under conn->event_mutex so an in-flight SetEvent can never touch a recycled handle.
         std::lock_guard<std::mutex> elock(conn->event_mutex);
         if (conn->event != 0) {
@@ -875,6 +1041,7 @@ HResult xapu_disconnect(uint64_t handle) {
             conn->event = 0;
         }
     }
+    const uint64_t memory = conn->memory;
     com::guest_free(handle);
     if (memory != 0) {
         com::guest_free(memory);
@@ -1003,33 +1170,31 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
         return com::E_INVALIDARG_HR;
     }
 
-    std::shared_ptr<XApuVoiceSlot> slot;
-    std::shared_ptr<XApuConn> conn;
+    std::shared_ptr<XApuConn> conn = find_xapu_conn(handle);
+    if (!conn) {
+        return com::E_INVALIDARG_HR;
+    }
+
     const bool needs_reset = (type == 1 || type == 2 || type == 5);
     {
-        std::lock_guard<std::mutex> lock(xapu().mutex);
-        auto it = xapu().queues.find(handle);
-        if (it == xapu().queues.end()) {
+        std::lock_guard<std::mutex> qlock(conn->queue_mutex);
+        if (conn->disconnected) {
             return com::E_INVALIDARG_HR;
         }
-        if (const size_t limit = xapu().limits[handle]; limit != 0 && it->second.size() >= limit) {
+        if (conn->limit != 0 && conn->results.size() >= conn->limit) {
             return kXApuQueueFull;
-        }
-        if (type == 3) {
-            auto& entry = xapu().voice_slots[{handle, voice}];
-            if (!entry) {
-                entry = std::make_shared<XApuVoiceSlot>();
-            }
-            slot = entry;
-        } else if (needs_reset) {
-            if (auto d = xapu().voice_slots.find({handle, voice}); d != xapu().voice_slots.end()) {
-                slot = d->second;
-            }
         }
     }
 
-    // Run Opus decode or decoder reset OUTSIDE xapu().mutex so concurrent voices and result drains
-    // never block each other.
+    std::shared_ptr<XApuVoiceSlot> slot;
+    if (type == 3) {
+        slot = conn->get_or_create_voice(voice, true);
+    } else if (needs_reset) {
+        slot = conn->get_or_create_voice(voice, false);
+    }
+
+    // Run Opus decode or decoder reset OUTSIDE queue_mutex and xapu().mutex so concurrent voices
+    // and result drains never block each other.
     DecodeOutcome decoded{};
     if (type == 3) {
         decoded = decode_command_unlocked(slot, decode);
@@ -1039,76 +1204,82 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
     }
 
     {
-        std::lock_guard<std::mutex> lock(xapu().mutex);
-        auto it = xapu().queues.find(handle);
-        if (it == xapu().queues.end()) {
+        std::lock_guard<std::mutex> qlock(conn->queue_mutex);
+        if (conn->disconnected) {
             return com::E_INVALIDARG_HR;
         }
-        if (const size_t limit = xapu().limits[handle]; limit != 0 && it->second.size() >= limit) {
+        if (conn->limit != 0 && conn->results.size() >= conn->limit) {
             return kXApuQueueFull;
         }
-        const bool acknowledged = true;
-        const uint64_t seen = ++xapu().commands[type];
-        if (type != 3 || seen <= 8) {
-            // Voice start (1), free (2), XMA-related (5); decodes (3) only the first few.
-            static const char* const kNames[] = {"xapu_cmd_0", "xapu_voice_start", "xapu_voice_free",
-                                                 "xapu_decode", "xapu_cmd_4", "xapu_cmd_5"};
-            audio_stream_log::log().record(type < 6 ? kNames[type] : "xapu_cmd_other", handle, head[1], type);
-        } else if (type == 3) {
-            audio_stream_log::log().record("xapu_decode", handle, head[1], type);  // counted, not kept
-        }
-        if (seen == 1) {
-            diag("XApu: first command of type " + std::to_string(type) +
-                 (acknowledged ? ": acknowledged with a result" : ": accepted without a result"));
-        }
-        if (audio_trace_enabled()) {
-            trace_command(handle, type, voice);
-        }
         if (type == 3) {
-            auto& s = xapu();
-            if (decoded.ok) {
-                ++s.decoded_packets;
-                s.decoded_bytes += decoded.bytes;
-                if (!s.decode_logged) {
-                    s.decode_logged = true;
-                    char line[256];
-                    std::snprintf(line, sizeof(line),
-                                  "XApu: first decode: voice %u, %u bytes (TOC 0x%02x), %u Hz, %u channel(s), "
-                                  "%u frames/packet, skip %u -> %u bytes of float32%s",
-                                  decoded.voice, decoded.packet_bytes, decoded.toc, decoded.sample_rate,
-                                  decoded.channels, decoded.frames_per_packet, decoded.skip, decoded.bytes,
-                                  xapu_opus::available() ? "" : " (silence: built without libopus)");
-                    diag(line);
-                }
-            } else {
-                ++s.failed_packets;
-                if (!s.failure_logged) {
-                    s.failure_logged = true;
-                    char line[256];
-                    std::snprintf(line, sizeof(line),
-                                  "XApu: decode failed: voice %u, packet 0x%" PRIx64 " (%u bytes), capacity %u, "
-                                  "output 0x%" PRIx64 "; result posted with 0 bytes",
-                                  decoded.voice, decoded.packet_va, decoded.packet_bytes, decoded.capacity,
-                                  decoded.output_va);
-                    diag(line);
-                }
-            }
-            push_bounded(it->second, decoded.result);
-            ++xapu().type3_results;
+            conn->results.push_bounded(decoded.result);
         } else {
-            push_bounded(it->second, make_result(type, voice));
-        }
-        if (type != 1 && type != 2 && type != 3 && type != 5) {
-            ++xapu().unhandled;  // no behaviour modelled for this type (still acknowledged)
-        }
-        ++xapu().results_posted;
-        if (const auto c = xapu().conns.find(handle); c != xapu().conns.end()) {
-            conn = c->second;
+            conn->results.push_bounded(make_result(type, voice));
         }
     }
-    // Wake the title's audio thread after releasing xapu().mutex, guarded by conn->event_mutex
+
+    auto& s = xapu();
+    uint64_t seen = 0;
+    if (type < kXApuFastCommandTypes) {
+        seen = s.fast_commands[type].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    } else {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        seen = ++s.extra_commands[type];
+    }
+    if (type == 3) {
+        if (decoded.ok) {
+            s.decoded_packets.fetch_add(1u, std::memory_order_relaxed);
+            s.decoded_bytes.fetch_add(decoded.bytes, std::memory_order_relaxed);
+            if (!s.decode_logged.load(std::memory_order_relaxed) &&
+                !s.decode_logged.exchange(true, std::memory_order_acq_rel)) {
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "XApu: first decode: voice %u, %u bytes (TOC 0x%02x), %u Hz, %u channel(s), "
+                              "%u frames/packet, skip %u -> %u bytes of float32%s",
+                              decoded.voice, decoded.packet_bytes, decoded.toc, decoded.sample_rate,
+                              decoded.channels, decoded.frames_per_packet, decoded.skip, decoded.bytes,
+                              xapu_opus::available() ? "" : " (silence: built without libopus)");
+                diag(line);
+            }
+        } else {
+            s.failed_packets.fetch_add(1u, std::memory_order_relaxed);
+            if (!s.failure_logged.load(std::memory_order_relaxed) &&
+                !s.failure_logged.exchange(true, std::memory_order_acq_rel)) {
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "XApu: decode failed: voice %u, packet 0x%" PRIx64 " (%u bytes), capacity %u, "
+                              "output 0x%" PRIx64 "; result posted with 0 bytes",
+                              decoded.voice, decoded.packet_va, decoded.packet_bytes, decoded.capacity,
+                              decoded.output_va);
+                diag(line);
+            }
+        }
+        s.type3_results.fetch_add(1u, std::memory_order_relaxed);
+    }
+    if (type != 1 && type != 2 && type != 3 && type != 5) {
+        s.unhandled.fetch_add(1u, std::memory_order_relaxed);
+    }
+    s.results_posted.fetch_add(1u, std::memory_order_relaxed);
+
+    // Record stream log outside locks so it never nests under queue_mutex or xapu().mutex.
+    if (type != 3 || seen <= 8) {
+        static const char* const kNames[] = {"xapu_cmd_0", "xapu_voice_start", "xapu_voice_free",
+                                             "xapu_decode", "xapu_cmd_4", "xapu_cmd_5"};
+        audio_stream_log::log().record(type < 6 ? kNames[type] : "xapu_cmd_other", handle, head[1], type);
+    } else if (type == 3) {
+        audio_stream_log::log().record("xapu_decode", handle, head[1], type);  // counted, not kept
+    }
+    if (seen == 1) {
+        diag("XApu: first command of type " + std::to_string(type) + ": acknowledged with a result");
+    }
+    if (audio_trace_enabled()) {
+        std::lock_guard<std::mutex> lock(s.mutex);
+        trace_command(handle, type, voice);
+    }
+
+    // Wake the title's audio thread after releasing queue_mutex, guarded by conn->event_mutex
     // against concurrent xapu_disconnect() closing the Win32 event handle.
-    if (conn) {
+    {
         std::lock_guard<std::mutex> elock(conn->event_mutex);
         if (conn->event != 0) {
             win32::SetEvent(static_cast<win32::Handle>(conn->event));
@@ -1118,28 +1289,34 @@ HResult xapu_enqueue_command(uint64_t handle, uint64_t command, uint32_t /*flags
 }
 
 uint32_t xapu_get_result_count(uint64_t handle, uint32_t /*flags*/) {
-    std::lock_guard<std::mutex> lock(xapu().mutex);
-    auto it = xapu().queues.find(handle);
-    return it != xapu().queues.end() ? static_cast<uint32_t>(it->second.size()) : 0u;
+    std::shared_ptr<XApuConn> conn = find_xapu_conn(handle);
+    if (!conn) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> qlock(conn->queue_mutex);
+    return conn->disconnected ? 0u : static_cast<uint32_t>(conn->results.size());
 }
 
 HResult xapu_dequeue_result(uint64_t handle, uint64_t result) {
     if (result == 0) {
         return com::E_POINTER_HR;
     }
-    std::lock_guard<std::mutex> lock(xapu().mutex);
-    auto it = xapu().queues.find(handle);
-    if (it == xapu().queues.end()) {
+    std::shared_ptr<XApuConn> conn = find_xapu_conn(handle);
+    if (!conn) {
         return com::E_INVALIDARG_HR;
     }
-    if (it->second.empty()) {
+    std::lock_guard<std::mutex> qlock(conn->queue_mutex);
+    if (conn->disconnected) {
+        return com::E_INVALIDARG_HR;
+    }
+    if (conn->results.empty()) {
         return com::E_FAIL_HR;
     }
-    const XApuResult& bytes = it->second.front();
+    const XApuResult& bytes = conn->results.front();
     if (!com::write_guest(result, bytes.data(), bytes.size())) {
         return com::E_POINTER_HR;
     }
-    it->second.pop_front();
+    conn->results.pop_front();
     return kOk;
 }
 
@@ -1155,28 +1332,36 @@ bool audio_trace_enabled() {
 
 XApuStats xapu_stats() {
     XApuStats s;
-    std::lock_guard<std::mutex> lock(xapu().mutex);
-    s.connections = xapu().queues.size();
-    for (const auto& [type, count] : xapu().commands) {
-        s.commands += count;
+    auto& st = xapu();
+    std::vector<std::shared_ptr<XApuConn>> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(st.mutex);
+        s.connections = st.conns.size();
+        snapshot.reserve(st.conns.size());
+        for (const auto& [h, c] : st.conns) {
+            snapshot.push_back(c);
+        }
+        for (const auto& [type, count] : st.extra_commands) {
+            s.commands += count;
+        }
     }
-    for (const auto& [handle, queue] : xapu().queues) {
-        s.pending_results += queue.size();
+    for (uint32_t i = 0; i < kXApuFastCommandTypes; ++i) {
+        s.commands += st.fast_commands[i].load(std::memory_order_relaxed);
     }
-    s.decoded_packets = xapu().decoded_packets;
-    s.failed_packets = xapu().failed_packets;
-    s.decoded_bytes = xapu().decoded_bytes;
-    auto count = [](uint32_t type) {
-        const auto it = xapu().commands.find(type);
-        return it != xapu().commands.end() ? it->second : uint64_t{0};
-    };
-    s.type1_commands = count(1);
-    s.type2_commands = count(2);
-    s.type3_commands = count(3);
-    s.type5_commands = count(5);
-    s.unhandled_commands = xapu().unhandled;
-    s.type3_results = xapu().type3_results;
-    s.results_posted = xapu().results_posted;
+    for (const auto& c : snapshot) {
+        std::lock_guard<std::mutex> qlock(c->queue_mutex);
+        s.pending_results += c->results.size();
+    }
+    s.decoded_packets = st.decoded_packets.load(std::memory_order_relaxed);
+    s.failed_packets = st.failed_packets.load(std::memory_order_relaxed);
+    s.decoded_bytes = st.decoded_bytes.load(std::memory_order_relaxed);
+    s.type1_commands = st.fast_commands[1].load(std::memory_order_relaxed);
+    s.type2_commands = st.fast_commands[2].load(std::memory_order_relaxed);
+    s.type3_commands = st.fast_commands[3].load(std::memory_order_relaxed);
+    s.type5_commands = st.fast_commands[5].load(std::memory_order_relaxed);
+    s.unhandled_commands = st.unhandled.load(std::memory_order_relaxed);
+    s.type3_results = st.type3_results.load(std::memory_order_relaxed);
+    s.results_posted = st.results_posted.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -1184,35 +1369,40 @@ XmaCommandStats xma_command_stats() {
     auto& x = xma();
     std::lock_guard<std::mutex> lock(x.mutex);
     XmaCommandStats s = x.stats;
-    s.frames = x.frames;
-    s.frames_decoded = x.frames_decoded;
-    s.blocks_written = x.blocks_written;
-    s.loops = x.loops;
-    s.input_exhausted = x.exhausted;
-    s.bad_frames = x.bad_frames;
+    s.frames = x.frames.load(std::memory_order_relaxed);
+    s.frames_decoded = x.frames_decoded.load(std::memory_order_relaxed);
+    s.blocks_written = x.blocks_written.load(std::memory_order_relaxed);
+    s.loops = x.loops.load(std::memory_order_relaxed);
+    s.input_exhausted = x.exhausted.load(std::memory_order_relaxed);
+    s.bad_frames = x.bad_frames.load(std::memory_order_relaxed);
     return s;
 }
 
 bool xma_context_enabled(uint32_t index) {
     std::lock_guard<std::mutex> lock(xma().mutex);
-    return index < xma().enabled.size() && xma().enabled[index];
+    return index < xma().enabled.size() && xma().enabled[index] != 0u;
 }
 
 void reset_xma_commands() {
     auto& x = xma();
     std::unique_lock<std::mutex> lock(x.mutex);
     x.enabled.clear();
+    x.enabled_indices.clear();
     x.slots.clear();
     x.contexts = 0;
     ++x.contexts_generation;
     x.stats = {};
-    x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
-    x.frames = 0;
-    x.frames_decoded = 0;
-    x.blocks_written = 0;
-    x.loops = 0;
-    x.exhausted = 0;
-    x.bad_frames = 0;
+    if (x.active_pumps != 0) {
+        ++x.quiesce_waiters;
+        x.pump_done.wait(lock, [&x] { return x.active_pumps == 0; });
+        --x.quiesce_waiters;
+    }
+    x.frames.store(0, std::memory_order_relaxed);
+    x.frames_decoded.store(0, std::memory_order_relaxed);
+    x.blocks_written.store(0, std::memory_order_relaxed);
+    x.loops.store(0, std::memory_order_relaxed);
+    x.exhausted.store(0, std::memory_order_relaxed);
+    x.bad_frames.store(0, std::memory_order_relaxed);
 }
 
 void set_xma_apu_map_for_tests(std::function<uint8_t*(uint32_t, size_t)> map) {
