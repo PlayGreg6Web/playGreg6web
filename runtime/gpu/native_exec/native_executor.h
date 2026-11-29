@@ -534,6 +534,8 @@ struct ExecutorStats {
     // invalidates the whole command buffer, a black frame). Objects created with a validation error are
     // tracked as invalid; the work that would use one is skipped and counted by reason.
     uint64_t invalid_bind_group_layouts = 0;   // created with an error (or over a per-stage limit)
+    uint64_t invalid_textures = 0;             // CreateTexture / CreateTexture2 Dawn rejected (kept as error textures)
+    uint64_t error_scope_packets = 0;          // packets run inside the diagnostic per-packet scopes (explicit or auto)
     uint64_t invalid_pipeline_layouts = 0;     // a group's layout is invalid: never created
     uint64_t invalid_bind_groups = 0;          // created with an error (an invalid view, a usage mismatch, ...)
     uint64_t scope_pop_waits = 0;              // created_valid pops that were not complete at once (WaitAny)

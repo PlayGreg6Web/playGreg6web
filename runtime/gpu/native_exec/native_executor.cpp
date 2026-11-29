@@ -3822,6 +3822,7 @@ struct NativeExecutor::Impl {
             validation_cur_packet = validation_packet_index++;
             validation_cur_opcode = p.opcode;
             ++validation_scoped_packets;
+            if (diag_scopes) ++stats.error_scope_packets;
             const bool is_present = p.opcode == static_cast<uint16_t>(GpuOpcode::Present);
             const uint64_t present_index = stats.present_packets;
             // A present encodes, finishes and submits the recorded passes: take their context before it is consumed.
@@ -5199,12 +5200,19 @@ struct NativeExecutor::Impl {
         td.viewFormatCount = vf.size();
         td.viewFormats = vf.data();
         TextureEntry e;
-        e.texture = device.CreateTexture(&td);
+        // In its own scope (created_valid): a rejected texture (e.g. over maxTextureDimension2D) is counted with
+        // this opcode instead of reaching the uncaptured callback as an unattributed error, which would arm the
+        // per-packet diagnostic scopes (error_scope_active) for the next kErrorScopeAutoPresents presents.
+        // The error texture is kept, as before (the worker keeps its invalid GPUTexture too).
+        const bool valid = created_valid([&] {
+            e.texture = device.CreateTexture(&td);
+            if (e.texture) e.default_view = e.texture.CreateView();
+        });
         if (!e.texture) {
             packet_error(op, "CreateTexture " + std::to_string(id) + ": createTexture failed");
             return;
         }
-        e.default_view = e.texture.CreateView();
+        if (!valid) ++stats.invalid_textures;
         record_view_meta(e.default_view, e.texture, nullptr);
         e.geom.width = w;
         e.geom.height = eff_h;
@@ -12210,6 +12218,8 @@ std::string NativeExecutor::stats_json() const {
     num("over_limit_bind_group_layouts", st.over_limit_bind_group_layouts);
     num("over_limit_binds_skipped", st.over_limit_binds_skipped);
     num("invalid_bind_group_layouts", st.invalid_bind_group_layouts);
+    num("invalid_textures", st.invalid_textures);
+    num("error_scope_packets", st.error_scope_packets);
     num("invalid_pipeline_layouts", st.invalid_pipeline_layouts);
     num("invalid_bind_groups", st.invalid_bind_groups);
     num("scope_pop_waits", st.scope_pop_waits);

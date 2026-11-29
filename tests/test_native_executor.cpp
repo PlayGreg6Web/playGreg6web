@@ -5335,6 +5335,44 @@ void test_error_scope_attribution() {
     CHECK(j.find("\"present_index\": 0") != std::string::npos);
 }
 
+// A texture Dawn rejects (over maxTextureDimension2D) is caught in its creation's own scope: counted with its
+// opcode, kept as an error texture, and it does not arm the per-packet diagnostic scopes. An error nothing
+// attributed (an unaligned WriteBuffer) still arms them.
+void test_rejected_texture_does_not_arm_scopes() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto exu = NativeExecutor::create(opts, &status, &error);
+    if (!exu) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *exu;
+    const uint8_t data[4] = {1, 2, 3, 4};
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(3401, 70000, 1, GpuTextureUsage::TextureBinding, 22)));
+    setup.create_buffer(3402, GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+    setup.write_buffer(3402, 4, data, 4);
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().invalid_textures == 1);
+    CHECK(ex.stats().device_errors == 1);
+    CHECK(ex.stats().error_scope_packets == 0);
+    gpu::CommandEncoder bad;
+    bad.write_buffer(3402, 2, data, 4);  // unaligned: uncaptured, unattributed
+    run(ex, bad);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().device_errors == 2);
+    gpu::CommandEncoder good;
+    good.write_buffer(3402, 4, data, 4);
+    run(ex, good);
+    CHECK(ex.stats().error_scope_packets >= 1);
+}
+
 // Five RGBA16F targets = 40 bytes per sample, over the 32 B WebGPU default: the device must have been
 // created with the adapter's own maxColorAttachmentBytesPerSample or Dawn rejects the pipeline.
 void test_wide_mrt_pipeline(NativeExecutor& ex) {
@@ -6170,6 +6208,7 @@ int main() {
     test_wide_mrt_pipeline(*ex);
     test_screenshot();
     test_error_scope_attribution();
+    test_rejected_texture_does_not_arm_scopes();
     test_pipeline_pass_formats(*ex);
     test_split_passes(*ex);
     test_usage_snapshots(*ex);
