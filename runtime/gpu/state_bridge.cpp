@@ -660,6 +660,11 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
             std::lock_guard vlock(views_mutex_);
             depth_textures_.erase(resource_id);
         }
+        std::vector<uint32_t> retired_shared;
+        invalidate_shared_bind_groups_for_resources(std::span<const uint32_t>(&resource_id, 1), &retired_shared);
+        for (const uint32_t bg_id : retired_shared) {
+            defer_destroy_resource(bg_id);
+        }
         const std::vector<uint32_t> retired_intermediates =
             retire_intermediates(resource_id);  // a new description: intermediates of the old one are stale
         if (!retired_intermediates.empty()) {
@@ -669,8 +674,27 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
 }
 
 bool StateBridgeDevice::retired(uint32_t resource_id) const {
+    if (retire_epoch_.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
     std::shared_lock lock(resources_mutex_);
     return retired_resources_.count(resource_id) != 0;
+}
+
+bool StateBridgeDevice::any_retired_resources(std::span<const uint32_t> resource_ids) const {
+    if (resource_ids.empty() || retire_epoch_.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::shared_lock lock(resources_mutex_);
+    if (retired_resources_.empty()) {
+        return false;
+    }
+    for (const uint32_t id : resource_ids) {
+        if (id != 0 && retired_resources_.count(id) != 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 uint32_t StateBridgeDevice::texture_at(uint64_t gpu_va) const {
@@ -793,6 +817,7 @@ void StateBridgeDevice::notify_bridges_invalidated(std::span<const uint32_t> res
         return;
     }
     std::vector<uint32_t> retired_bgs;
+    invalidate_shared_bind_groups_for_resources(resource_ids, &retired_bgs);
     {
         std::lock_guard lock(bridges_mutex_);
         for (CommandListBridge* b : bridges_) {
@@ -803,6 +828,245 @@ void StateBridgeDevice::notify_bridges_invalidated(std::span<const uint32_t> res
     }
     for (const uint32_t bg_id : retired_bgs) {
         defer_destroy_resource(bg_id);
+    }
+}
+
+size_t StateBridgeDevice::device_shared_bind_group_count() const {
+    std::lock_guard lock(shared_bg_mutex_);
+    return device_shared_groups_.size();
+}
+
+size_t StateBridgeDevice::warm_shared_bind_group_count() const {
+    std::lock_guard lock(shared_bg_mutex_);
+    return warm_shared_count_;
+}
+
+void StateBridgeDevice::compact_device_shared_links_locked() {
+    for (auto it = device_shared_by_resource_.begin(); it != device_shared_by_resource_.end();) {
+        std::vector<uint32_t>& ids = it->second;
+        ids.erase(std::remove_if(ids.begin(), ids.end(),
+                                 [&](uint32_t bg_id) {
+                                     return device_shared_groups_.find(bg_id) == device_shared_groups_.end();
+                                 }),
+                  ids.end());
+        if (ids.empty()) {
+            it = device_shared_by_resource_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    stale_shared_resource_links_ = 0;
+}
+
+void StateBridgeDevice::compact_warm_shared_lru_locked() {
+    std::deque<std::pair<uint64_t, uint32_t>> kept;
+    for (const auto& [tick, id] : warm_shared_lru_) {
+        const auto it = device_shared_groups_.find(id);
+        if (it != device_shared_groups_.end() && it->second.in_warm && it->second.warm_tick == tick &&
+            it->second.refs == 0) {
+            kept.emplace_back(tick, id);
+        }
+    }
+    warm_shared_lru_.swap(kept);
+}
+
+void StateBridgeDevice::erase_device_shared_group_locked(uint32_t id) {
+    const auto it = device_shared_groups_.find(id);
+    if (it == device_shared_groups_.end()) {
+        return;
+    }
+    if (const auto c = device_shared_by_content_.find(it->second.hash);
+        c != device_shared_by_content_.end() && c->second == id) {
+        device_shared_by_content_.erase(c);
+    }
+    for (const uint32_t rid : it->second.resource_ids) {
+        const auto rit = device_shared_by_resource_.find(rid);
+        if (rit == device_shared_by_resource_.end()) {
+            continue;
+        }
+        std::vector<uint32_t>& ids = rit->second;
+        if (ids.size() <= 32) {
+            for (size_t i = 0; i < ids.size(); ++i) {
+                if (ids[i] == id) {
+                    ids[i] = ids.back();
+                    ids.pop_back();
+                    break;
+                }
+            }
+            if (ids.empty()) {
+                device_shared_by_resource_.erase(rit);
+            }
+        } else {
+            ++stale_shared_resource_links_;
+        }
+    }
+    device_shared_groups_.erase(it);
+    if (device_shared_groups_.empty()) {
+        device_shared_by_content_.clear();
+        device_shared_by_resource_.clear();
+        warm_shared_lru_.clear();
+        warm_shared_count_ = 0;
+        stale_shared_resource_links_ = 0;
+    } else if (stale_shared_resource_links_ > device_shared_groups_.size() * 2 + 256) {
+        compact_device_shared_links_locked();
+    }
+}
+
+uint32_t StateBridgeDevice::create_or_acquire_shared_bind_group(uint64_t content_hash, uint32_t layout_id,
+                                                                uint32_t flags,
+                                                                std::span<const GpuBindGroupEntry2> entries,
+                                                                bool allow_warm, bool* out_shared,
+                                                                CommandEncoder& fallback) {
+    const uint32_t entry_bytes = static_cast<uint32_t>(entries.size() * sizeof(GpuBindGroupEntry2));
+    std::lock_guard lock(shared_bg_mutex_);
+    if (const auto it = device_shared_by_content_.find(content_hash); it != device_shared_by_content_.end()) {
+        const auto sit = device_shared_groups_.find(it->second);
+        if (sit != device_shared_groups_.end() && !sit->second.retired && sit->second.layout_id == layout_id &&
+            sit->second.flags == flags && sit->second.entries.size() == entries.size() &&
+            (entry_bytes == 0 || std::memcmp(sit->second.entries.data(), entries.data(), entry_bytes) == 0)) {
+            if (sit->second.in_warm) {
+                sit->second.in_warm = false;
+                if (warm_shared_count_ > 0) {
+                    --warm_shared_count_;
+                }
+            }
+            if (!allow_warm) {
+                sit->second.allow_warm = false;
+            }
+            ++sit->second.refs;
+            if (out_shared != nullptr) {
+                *out_shared = true;
+            }
+            return it->second;
+        }
+    }
+    GpuCreateBindGroup2Payload header{};
+    header.id = allocate_id();
+    header.layout_id = layout_id;
+    header.entry_count = static_cast<uint32_t>(entries.size());
+    header.flags = flags;
+    emit_device_object(header.id, fallback, [&](CommandEncoder& dst) {
+        dst.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(), entry_bytes);
+    });
+    DeviceSharedBindGroup& s = device_shared_groups_[header.id];
+    s.hash = content_hash;
+    s.refs = 1;
+    s.layout_id = layout_id;
+    s.flags = flags;
+    s.allow_warm = allow_warm;
+    s.retired = false;
+    s.in_warm = false;
+    s.warm_tick = 0;
+    s.entries.assign(entries.begin(), entries.end());
+    const uint32_t skip_ring = ring_buffer_id_cached_.load(std::memory_order_relaxed);
+    for (const GpuBindGroupEntry2& e : entries) {
+        if (e.resource_id == 0 || e.resource_id == skip_ring) {
+            continue;
+        }
+        if (e.resource_type != static_cast<uint32_t>(GpuBindResourceType::Buffer) &&
+            e.resource_type != static_cast<uint32_t>(GpuBindResourceType::TextureView)) {
+            continue;
+        }
+        if (std::find(s.resource_ids.begin(), s.resource_ids.end(), e.resource_id) == s.resource_ids.end()) {
+            s.resource_ids.push_back(e.resource_id);
+            device_shared_by_resource_[e.resource_id].push_back(header.id);
+        }
+    }
+    device_shared_by_content_[content_hash] = header.id;
+    if (out_shared != nullptr) {
+        *out_shared = false;
+    }
+    return header.id;
+}
+
+bool StateBridgeDevice::release_shared_bind_group(uint32_t id, bool allow_warm_park,
+                                                  std::vector<uint32_t>* evicted_warm_ids) {
+    std::lock_guard lock(shared_bg_mutex_);
+    const auto it = device_shared_groups_.find(id);
+    if (it == device_shared_groups_.end()) {
+        return true;
+    }
+    if (it->second.refs > 0) {
+        --it->second.refs;
+    }
+    if (it->second.refs != 0) {
+        return false;
+    }
+    if (allow_warm_park && evicted_warm_ids != nullptr && it->second.allow_warm && !it->second.retired &&
+        kMaxWarmSharedBindGroups > 0) {
+        it->second.in_warm = true;
+        it->second.warm_tick = ++warm_shared_tick_;
+        warm_shared_lru_.emplace_back(it->second.warm_tick, id);
+        ++warm_shared_count_;
+        while (warm_shared_count_ > kMaxWarmSharedBindGroups && !warm_shared_lru_.empty()) {
+            const auto [tick, victim_id] = warm_shared_lru_.front();
+            warm_shared_lru_.pop_front();
+            const auto vit = device_shared_groups_.find(victim_id);
+            if (vit == device_shared_groups_.end() || !vit->second.in_warm || vit->second.warm_tick != tick ||
+                vit->second.refs != 0) {
+                continue;
+            }
+            vit->second.in_warm = false;
+            --warm_shared_count_;
+            evicted_warm_ids->push_back(victim_id);
+            erase_device_shared_group_locked(victim_id);
+        }
+        if (warm_shared_lru_.size() > kMaxWarmSharedBindGroups * 4) {
+            compact_warm_shared_lru_locked();
+        }
+        return false;
+    }
+    erase_device_shared_group_locked(id);
+    return true;
+}
+
+void StateBridgeDevice::invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
+                                                                    std::vector<uint32_t>* to_destroy) {
+    if (resource_ids.empty()) {
+        return;
+    }
+    std::lock_guard lock(shared_bg_mutex_);
+    if (device_shared_groups_.empty()) {
+        return;
+    }
+    std::vector<uint32_t> to_erase;
+    for (const uint32_t rid : resource_ids) {
+        if (rid == 0) {
+            continue;
+        }
+        const auto rit = device_shared_by_resource_.find(rid);
+        if (rit == device_shared_by_resource_.end()) {
+            continue;
+        }
+        for (const uint32_t bg_id : rit->second) {
+            const auto sit = device_shared_groups_.find(bg_id);
+            if (sit == device_shared_groups_.end()) {
+                continue;
+            }
+            sit->second.retired = true;
+            if (const auto c = device_shared_by_content_.find(sit->second.hash);
+                c != device_shared_by_content_.end() && c->second == bg_id) {
+                device_shared_by_content_.erase(c);
+            }
+            if (sit->second.refs == 0) {
+                if (sit->second.in_warm) {
+                    sit->second.in_warm = false;
+                    if (warm_shared_count_ > 0) {
+                        --warm_shared_count_;
+                    }
+                }
+                to_erase.push_back(bg_id);
+            }
+        }
+        device_shared_by_resource_.erase(rit);
+    }
+    for (const uint32_t bg_id : to_erase) {
+        if (device_shared_groups_.find(bg_id) != device_shared_groups_.end()) {
+            if (to_destroy != nullptr) {
+                to_destroy->push_back(bg_id);
+            }
+            erase_device_shared_group_locked(bg_id);
+        }
     }
 }
 
@@ -1404,6 +1668,9 @@ uint32_t StateBridgeDevice::intern_sampler(const d3d::SamplerDesc& desc, Command
 }
 
 uint32_t StateBridgeDevice::ensure_root_constant_ring(CommandEncoder& encoder) {
+    if (const uint32_t cached = ring_buffer_id_cached_.load(std::memory_order_acquire); cached != 0) {
+        return cached;
+    }
     std::lock_guard lock(objects_mutex_);
     if (ring_buffer_id_ == 0) {
         ring_buffer_id_ = allocate_id();
@@ -1413,6 +1680,7 @@ uint32_t StateBridgeDevice::ensure_root_constant_ring(CommandEncoder& encoder) {
                               GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst | GpuBufferUsage::Storage,
                               options_.root_constant_ring_bytes);
         });
+        ring_buffer_id_cached_.store(ring_buffer_id_, std::memory_order_release);
     }
     return ring_buffer_id_;
 }
@@ -3455,13 +3723,26 @@ CommandListBridge::~CommandListBridge() {
         std::lock_guard lock(cache_mutex_);
         std::vector<uint32_t> ids;
         bind_groups_.clear(&ids);
-        // #663: a shared group appears once per cache entry naming it: destroyed once.
-        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](uint32_t id) { return !release_bind_group_locked(id); }),
+        warm_evict_scratch_.clear();
+        // #663: a shared group appears once per cache entry naming it: destroyed once (or parked
+        // in the device warm pool when in device-shared mode).
+        ids.erase(std::remove_if(ids.begin(), ids.end(),
+                                 [&](uint32_t id) { return !release_bind_group_locked(id, true, &warm_evict_scratch_); }),
                   ids.end());
         shared_groups_.clear();
         shared_by_content_.clear();
-        ids.insert(ids.end(), refresh_owned_ids_.begin(), refresh_owned_ids_.end());
+        if (device_.is_device_shared_mode()) {
+            for (const uint32_t id : refresh_owned_ids_) {
+                if (release_bind_group_locked(id, true, &warm_evict_scratch_)) {
+                    ids.push_back(id);
+                }
+            }
+        } else {
+            ids.insert(ids.end(), refresh_owned_ids_.begin(), refresh_owned_ids_.end());
+        }
         refresh_owned_ids_.clear();
+        ids.insert(ids.end(), warm_evict_scratch_.begin(), warm_evict_scratch_.end());
+        warm_evict_scratch_.clear();
         for (const auto& kv : empty_bind_groups_) {
             ids.push_back(kv.second);
         }
@@ -3523,7 +3804,8 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
                 m.invalidated = true;
             }
         }
-        if (!release_bind_group_locked(bg_id)) {
+        const bool last_ref = release_bind_group_locked(bg_id, false, nullptr);
+        if (!last_ref && !device_.is_device_shared_mode()) {
             continue;  // #663: a shared group still named by a cache entry the retire did not evict
         }
         redirects_.erase(bg_id);
@@ -3539,6 +3821,9 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
                 b.bind_group_id = 0;
                 b.dynamic_offsets.clear();
             }
+        }
+        if (!last_ref) {
+            continue;  // Another command list still holds a ref to this device-shared group.
         }
         ++stats_.bind_groups_invalidated;
         invalidated_bgs_to_retire_.push_back(bg_id);
@@ -3749,18 +4034,25 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         drain_invalidations_locked();
         std::vector<uint32_t> retired_bgs;
         retired_bgs.swap(invalidated_bgs_to_retire_);
-        for (const uint32_t bg_id : retired_bgs) {
-            device_.take_deferred_destroy(bg_id, encoder_);
+        if (!device_.is_device_shared_mode()) {
+            for (const uint32_t bg_id : retired_bgs) {
+                device_.take_deferred_destroy(bg_id, encoder_);
+            }
         }
         std::vector<uint32_t> evicted;
         const bool pressure = d3d::descriptor_live_counts().cached_bind_groups > kGlobalCachedBindGroups;
         bind_groups_.end_epoch(kMaxCachedBindGroups, &evicted, pressure ? kPressureCachedBindGroups : kMaxCachedBindGroups);
+        warm_evict_scratch_.clear();
         for (const uint32_t id : evicted) {
-            if (!release_bind_group_locked(id)) {
-                continue;  // #663: still named by another cache entry
+            if (!release_bind_group_locked(id, true, &warm_evict_scratch_)) {
+                continue;  // #663: still named by another cache entry (or parked in device warm pool)
             }
             redirects_.erase(id);
-            device_.destroy_or_defer_resource(id, encoder_);
+            if (device_.is_device_shared_mode()) {
+                device_.defer_destroy_resource(id);
+            } else {
+                device_.destroy_or_defer_resource(id, encoder_);
+            }
         }
         render_groups_.clear();
         compute_groups_.clear();
@@ -3768,10 +4060,22 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
         memory_groups_.clear();
         memory_group_index_.clear();
         memory_filter_.clear();
-        for (const uint32_t id : refresh_owned_ids_) {
-            device_.destroy_or_defer_resource(id, encoder_);
+        if (device_.is_device_shared_mode()) {
+            for (const uint32_t id : refresh_owned_ids_) {
+                if (release_bind_group_locked(id, true, &warm_evict_scratch_)) {
+                    device_.defer_destroy_resource(id);
+                }
+            }
+        } else {
+            for (const uint32_t id : refresh_owned_ids_) {
+                device_.destroy_or_defer_resource(id, encoder_);
+            }
         }
         refresh_owned_ids_.clear();
+        for (const uint32_t wid : warm_evict_scratch_) {
+            device_.defer_destroy_resource(wid);
+        }
+        warm_evict_scratch_.clear();
     }
     tracker_.reset();
     root_args_.reset();
@@ -4380,15 +4684,33 @@ bool CommandListBridge::emit_bind_group(d3d::BindPoint /*bind_point*/,
     cached->residency_key = residency_key(*cached);
     cached->view_ids = pending_view_ids_;
     cached->null_write_entries = pending_null_writes_;
-    bind_groups_.note_group_ids(*cached);
+    bind_groups_.note_group_bridge_ids(*cached);
     const uint32_t flags =
         (group.header.flags & GpuLayoutFlags::BindingArrays) != 0 ? GpuBindGroupFlags::BindingArrays : 0u;
     const uint32_t entry_bytes = static_cast<uint32_t>(entries.size() * sizeof(GpuBindGroupEntry2));
-    // #663: the same GPU content as a live group of this list: bind that one (see SharedBindGroup).
+    // #663: the same GPU content as a live (or warm-pooled) group: bind that one instead of creating another.
     const bool share = device_.options().share_bind_groups && pending_redirects_.empty() && !entries.empty();
     uint64_t content = 0;
     if (share) {
         content = hash_combine64(hash_combine64(splitmix64(group.id), flags), fnv1a_hash64(entries.data(), entry_bytes));
+        if (device_.is_device_shared_mode()) {
+            const bool allow_warm = pending_relocations_.empty() && !binds_relocation_home(*cached);
+            bool was_shared = false;
+            const uint32_t id = device_.create_or_acquire_shared_bind_group(
+                content, group.id, flags, entries, allow_warm, &was_shared, encoder_);
+            cached->gpu_id = id;
+            if (was_shared) {
+                ++stats_.bind_groups_shared;
+            } else {
+                ++stats_.bind_groups_created;
+                note_created_entries(group, entries, plan);
+                stats_.bind_groups_memory_created += cached->from_memory ? 1u : 0u;
+            }
+            if (cached->from_memory && plan != nullptr) {
+                note_memory_group(group, *plan, *cached, kNoPacket);
+            }
+            return true;
+        }
         if (const auto it = shared_by_content_.find(content); it != shared_by_content_.end()) {
             const auto sit = shared_groups_.find(it->second);
             if (sit != shared_groups_.end() && sit->second.layout_id == group.id && sit->second.flags == flags &&
@@ -4468,7 +4790,11 @@ void CommandListBridge::note_created_entries(const StateBridgeDevice::GroupLayou
     prev.assign(entries.begin(), entries.end());
 }
 
-bool CommandListBridge::release_bind_group_locked(uint32_t id) {
+bool CommandListBridge::release_bind_group_locked(uint32_t id, bool allow_warm_park,
+                                                  std::vector<uint32_t>* warm_evicted) {
+    if (device_.is_device_shared_mode()) {
+        return device_.release_shared_bind_group(id, allow_warm_park, warm_evicted);
+    }
     const auto it = shared_groups_.find(id);
     if (it == shared_groups_.end()) {
         return true;
@@ -4695,50 +5021,77 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             pending_redirects_.clear();
             const size_t bytes = entries.size() * sizeof(GpuBindGroupEntry2);
             const uint32_t old_id = m.built.gpu_id;
-            const auto shared = shared_groups_.find(old_id);
-            const auto members = std::equal_range(member_ids.begin(), member_ids.end(), old_id);
-            if ((shared != shared_groups_.end() && shared->second.refs > 1) || members.second - members.first > 1) {
-                // #663: other entries bind this group with its present content: this entry gets a
-                // group of its own, and its SetBindGroup2 packets are pointed at it.
-                GpuCreateBindGroup2Payload header{};
-                header.id = device_.allocate_id();
-                header.layout_id = m.group->id;
-                header.entry_count = static_cast<uint32_t>(entries.size());
-                header.flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0 ? GpuBindGroupFlags::BindingArrays : 0u;
-                prelude.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(),
-                                    static_cast<uint32_t>(bytes));
+            const uint32_t flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0
+                                       ? GpuBindGroupFlags::BindingArrays
+                                       : 0u;
+            if (device_.is_device_shared_mode() && recorded == redirects_.end() && !entries.empty()) {
+                // Device-shared bind groups are strictly immutable across command lists: acquire an
+                // existing live/warm group with the refreshed content, or create a new immutable one
+                // via defer_device_object, and repoint this entry's SetBindGroup2 packets.
+                const uint64_t content = hash_combine64(
+                    hash_combine64(splitmix64(m.group->id), flags), fnv1a_hash64(entries.data(), bytes));
+                const bool allow_warm = pending_relocations_.empty() && !m.binds_home;
+                bool was_shared = false;
+                const uint32_t new_id = device_.create_or_acquire_shared_bind_group(
+                    content, m.group->id, flags, entries, allow_warm, &was_shared, prelude);
                 for (const size_t at : m.set_offsets) {
-                    encoder_.patch(at, &header.id, sizeof(header.id));
+                    encoder_.patch(at, &new_id, sizeof(new_id));
                 }
-                if (members.first != members.second) {
-                    member_ids.erase(members.first);
-                }
-                m.built.gpu_id = header.id;
+                m.built.gpu_id = new_id;
                 m.entries_offset = kNoPacket;
-                refresh_owned_ids_.push_back(header.id);
-                ++stats_.bind_groups_refresh_created;
-                ++stats_.bind_groups_refresh_split;
-            } else {
-                if (shared != shared_groups_.end()) {
-                    // Its only entry rewrites it below: no later miss may share the old content.
-                    if (const auto c = shared_by_content_.find(shared->second.hash);
-                        c != shared_by_content_.end() && c->second == old_id) {
-                        shared_by_content_.erase(c);
-                    }
-                    shared_groups_.erase(shared);
-                }
-                if (m.entries_offset != kNoPacket) {
-                    encoder_.patch(m.entries_offset, entries.data(), bytes);
+                refresh_owned_ids_.push_back(new_id);
+                if (was_shared) {
+                    ++stats_.bind_groups_shared;
                 } else {
-                    // Created by an earlier recording of this list: create it again under the same id.
+                    ++stats_.bind_groups_refresh_created;
+                    ++stats_.bind_groups_refresh_split;
+                }
+            } else {
+                const auto shared = shared_groups_.find(old_id);
+                const auto members = std::equal_range(member_ids.begin(), member_ids.end(), old_id);
+                if ((shared != shared_groups_.end() && shared->second.refs > 1) || members.second - members.first > 1) {
+                    // #663: other entries bind this group with its present content: this entry gets a
+                    // group of its own, and its SetBindGroup2 packets are pointed at it.
                     GpuCreateBindGroup2Payload header{};
-                    header.id = m.built.gpu_id;
+                    header.id = device_.allocate_id();
                     header.layout_id = m.group->id;
                     header.entry_count = static_cast<uint32_t>(entries.size());
-                    header.flags = (m.group->header.flags & GpuLayoutFlags::BindingArrays) != 0 ? GpuBindGroupFlags::BindingArrays : 0u;
+                    header.flags = flags;
                     prelude.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(),
                                         static_cast<uint32_t>(bytes));
+                    for (const size_t at : m.set_offsets) {
+                        encoder_.patch(at, &header.id, sizeof(header.id));
+                    }
+                    if (members.first != members.second) {
+                        member_ids.erase(members.first);
+                    }
+                    m.built.gpu_id = header.id;
+                    m.entries_offset = kNoPacket;
+                    refresh_owned_ids_.push_back(header.id);
                     ++stats_.bind_groups_refresh_created;
+                    ++stats_.bind_groups_refresh_split;
+                } else {
+                    if (shared != shared_groups_.end()) {
+                        // Its only entry rewrites it below: no later miss may share the old content.
+                        if (const auto c = shared_by_content_.find(shared->second.hash);
+                            c != shared_by_content_.end() && c->second == old_id) {
+                            shared_by_content_.erase(c);
+                        }
+                        shared_groups_.erase(shared);
+                    }
+                    if (m.entries_offset != kNoPacket) {
+                        encoder_.patch(m.entries_offset, entries.data(), bytes);
+                    } else {
+                        // Created by an earlier recording of this list: create it again under the same id.
+                        GpuCreateBindGroup2Payload header{};
+                        header.id = m.built.gpu_id;
+                        header.layout_id = m.group->id;
+                        header.entry_count = static_cast<uint32_t>(entries.size());
+                        header.flags = flags;
+                        prelude.emit_packet(GpuOpcode::CreateBindGroup2, &header, sizeof(header), entries.data(),
+                                            static_cast<uint32_t>(bytes));
+                        ++stats_.bind_groups_refresh_created;
+                    }
                 }
             }
             ++refreshed;
@@ -4783,11 +5136,26 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
     pending_redirects_.clear();
     pending_relocations_.clear();
     pending_view_ids_.clear();
+    // Batch-pin every referenced buffer/texture BEFORE checking retired() (one lock pair per group
+    // instead of per entry), preserving the concurrent Resource::~Resource handoff ordering.
+    gpu_entry_pin_scratch_.clear();
+    const size_t entry_count = std::min(entries.size(), group.entries.size());
+    for (size_t i = 0; i < entry_count; ++i) {
+        const d3d::BindGroupEntry& e = cached.entries[i];
+        if ((e.kind == d3d::BindResourceKind::Buffer || e.kind == d3d::BindResourceKind::TextureView) &&
+            e.resource_id != 0) {
+            gpu_entry_pin_scratch_.push_back(e.resource_id);
+        }
+    }
+    if (!gpu_entry_pin_scratch_.empty()) {
+        note_recorded_resources(gpu_entry_pin_scratch_);
+    }
+    const bool any_retired = device_.any_retired_resources(gpu_entry_pin_scratch_);
     const auto relocated = [this](size_t entry, bool storage, uint64_t va, uint64_t size, uint64_t binding_size,
                                   uint32_t id, uint64_t offset) {
         pending_relocations_.push_back({static_cast<uint32_t>(entry), storage, va, size, binding_size, id, offset});
     };
-    for (size_t i = 0; i < entries.size() && i < group.entries.size(); ++i) {
+    for (size_t i = 0; i < entry_count; ++i) {
         const d3d::BindGroupEntry& e = cached.entries[i];
         const GpuBindGroupLayoutEntry& layout = group.entries[i];
         GpuBindGroupEntry2& out = entries[i];
@@ -4798,15 +5166,10 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
         switch (e.kind) {
         case d3d::BindResourceKind::Buffer: {
             out.resource_type = static_cast<uint32_t>(GpuBindResourceType::Buffer);
-            if (e.resource_id != 0) {
-                // Pin before the retired() check so a concurrent Resource::~Resource either sees
-                // the pin (and defers destroy / preserves a deferred create) or we see retired().
-                note_recorded_resource(e.resource_id);
-                if (device_.retired(e.resource_id)) {
-                    diagnostics_ |= BridgeDiag::NullBinding;  // G66 (#691): destroyed buffer, see TextureView
-                    ++stats_.retired_resources_nulled;
-                    break;
-                }
+            if (e.resource_id != 0 && any_retired && device_.retired(e.resource_id)) {
+                diagnostics_ |= BridgeDiag::NullBinding;  // G66 (#691): destroyed buffer, see TextureView
+                ++stats_.retired_resources_nulled;
+                break;
             }
             out.resource_id = e.resource_id;
             out.offset = e.offset;
@@ -4963,15 +5326,12 @@ void CommandListBridge::gpu_entries(const StateBridgeDevice::GroupLayoutRecord& 
         }
         case d3d::BindResourceKind::TextureView: {
             out.resource_type = static_cast<uint32_t>(GpuBindResourceType::TextureView);
-            if (e.resource_id != 0) {
-                note_recorded_resource(e.resource_id);
-                if (device_.retired(e.resource_id)) {
-                    // G66 / G70 (#691): a stale descriptor of a destroyed texture (the title released it
-                    // and left the slot): binding it would invalidate the whole submit. Bound null.
-                    diagnostics_ |= BridgeDiag::UnknownTexture | BridgeDiag::NullBinding;
-                    ++stats_.retired_resources_nulled;
-                    break;
-                }
+            if (e.resource_id != 0 && any_retired && device_.retired(e.resource_id)) {
+                // G66 / G70 (#691): a stale descriptor of a destroyed texture (the title released it
+                // and left the slot): binding it would invalidate the whole submit. Bound null.
+                diagnostics_ |= BridgeDiag::UnknownTexture | BridgeDiag::NullBinding;
+                ++stats_.retired_resources_nulled;
+                break;
             }
             out.resource_id = e.resource_id;
             out.view = texture_view_desc(e.view);
@@ -5552,6 +5912,7 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             const uint64_t misses_before = bind_groups_.misses();
             const d3d::BindGroupCache::MissReasons reasons_before = bind_groups_.miss_reasons();
             d3d::BindGroupLookup lookup;
+            bool retired_was_stale = false;
             {
                 BuildingBridgeGuard guard(this);
                 lookup = bind_groups_.get_or_build(
@@ -5560,14 +5921,19 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     lookup.bind_group->gpu_id != 0 && binds_retired(lookup.bind_group)) {
                     // G66 (#691): defense-in-depth fallback if a cached entry still names a retired
                     // resource: rebuild it from the descriptors and retire the old bind group.
+                    retired_was_stale = true;
                     const uint32_t old_id = bind_groups_.erase(lookup.bind_group);
                     lookup = bind_groups_.get_or_build(root_args_, bind_point, plans[g], group.id,
                                                        &StateBridgeDevice::gpu_va_trampoline, &device_);
                     if (lookup.retired_gpu_id == 0) {
                         lookup.retired_gpu_id = old_id;
-                    } else if (old_id != 0 && release_bind_group_locked(old_id)) {
+                    } else if (old_id != 0 && release_bind_group_locked(old_id, false, nullptr)) {
                         redirects_.erase(old_id);
-                        encoder_.destroy_resource(old_id);
+                        if (device_.is_device_shared_mode()) {
+                            device_.defer_destroy_resource(old_id);
+                        } else {
+                            encoder_.destroy_resource(old_id);
+                        }
                     }
                     ++stats_.bind_groups_resource_retired;
                 }
@@ -5600,16 +5966,26 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             cached = lookup.bind_group;
             if (lookup.rebuilt || cached->gpu_id == 0) {
                 device_.ensure_layout_emitted(layout, encoder_);
-                if (!emit_bind_group(bind_point, group, cached, &plans[g])) {
+                const bool emitted = emit_bind_group(bind_point, group, cached, &plans[g]);
+                if (lookup.retired_gpu_id != 0) {
+                    warm_evict_scratch_.clear();
+                    if (release_bind_group_locked(lookup.retired_gpu_id, !retired_was_stale, &warm_evict_scratch_)) {
+                        redirects_.erase(lookup.retired_gpu_id);
+                        if (device_.is_device_shared_mode()) {
+                            device_.defer_destroy_resource(lookup.retired_gpu_id);
+                        } else {
+                            encoder_.destroy_resource(lookup.retired_gpu_id);
+                        }
+                    }
+                    for (const uint32_t wid : warm_evict_scratch_) {
+                        device_.defer_destroy_resource(wid);
+                    }
+                    warm_evict_scratch_.clear();
+                    ++stats_.bind_groups_retired;
+                }
+                if (!emitted) {
                     drain_invalidations_locked();
                     return false;
-                }
-                if (lookup.retired_gpu_id != 0) {
-                    if (release_bind_group_locked(lookup.retired_gpu_id)) {
-                        redirects_.erase(lookup.retired_gpu_id);
-                        encoder_.destroy_resource(lookup.retired_gpu_id);
-                    }
-                    ++stats_.bind_groups_retired;
                 }
             } else if (relocations_moved(cached)) {
                 // G66 (#691): a relocated home of this cached group now holds another range (the
@@ -5620,9 +5996,13 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     drain_invalidations_locked();
                     return false;
                 }
-                if (release_bind_group_locked(old_id)) {
+                if (release_bind_group_locked(old_id, false, nullptr)) {
                     redirects_.erase(old_id);
-                    encoder_.destroy_resource(old_id);
+                    if (device_.is_device_shared_mode()) {
+                        device_.defer_destroy_resource(old_id);
+                    } else {
+                        encoder_.destroy_resource(old_id);
+                    }
                 }
                 ++stats_.bind_groups_relocation_moved;
             } else if (residency_changed(cached)) {
@@ -5634,9 +6014,13 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
                     drain_invalidations_locked();
                     return false;
                 }
-                if (release_bind_group_locked(old_id)) {
+                if (release_bind_group_locked(old_id, false, nullptr)) {
                     redirects_.erase(old_id);
-                    encoder_.destroy_resource(old_id);
+                    if (device_.is_device_shared_mode()) {
+                        device_.defer_destroy_resource(old_id);
+                    } else {
+                        encoder_.destroy_resource(old_id);
+                    }
                 }
                 ++stats_.bind_groups_residency_changed;
             }

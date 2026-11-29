@@ -352,6 +352,11 @@ inline constexpr size_t kMaxCachedBindGroups = 4096;
 // once the list holds more than kPressureCachedBindGroups.
 inline constexpr uint64_t kGlobalCachedBindGroups = 24576;
 inline constexpr size_t kPressureCachedBindGroups = 256;
+// Bounded device-wide LRU warm pool of unreferenced immutable shared bind groups (active when
+// BridgeOptions::share_bind_groups && BridgeOptions::defer_device_object). Allows subsequent
+// frames / command lists whose descriptor table ring bases moved to reuse identical GPU bind
+// groups without re-emitting CreateBindGroup2; entries are evicted immediately on resource retire.
+inline constexpr size_t kMaxWarmSharedBindGroups = 4096;
 
 // O36 / backlog 28: process-wide gauges of live bridge-side objects (every StateBridgeDevice and
 // command list), for the boot report and the plateau check of a long run.
@@ -593,6 +598,8 @@ public:
     // such a resource lived still names it: a cached hit must not bind it again, as WebGPU then
     // rejects the whole submit ("Destroyed texture used in a submit"). The epoch bumps on every one.
     bool retired(uint32_t resource_id) const;
+    // Fast batched retired check: lock-free false when retire_epoch() == 0, else one shared_lock.
+    bool any_retired_resources(std::span<const uint32_t> resource_ids) const;
     uint64_t retire_epoch() const noexcept { return retire_epoch_.load(std::memory_order_acquire); }
 
     // ---- Native pipeline prewarm (pipeline_prewarm.h) ----
@@ -830,11 +837,28 @@ private:
     size_t flush_deferred_destroys_impl(CommandEncoder& encoder, bool respect_unexecuted);
 
 public:
-    // O36 (tests): live interned views and sampler count.
+    // O36 (tests): live interned views, sampler count, and device-shared bind group pool counts.
     size_t live_view_count() const;
     uint32_t test_intern_view(const ViewRecord& record) const { return intern_view(record); }
+    size_t device_shared_bind_group_count() const;
+    size_t warm_shared_bind_group_count() const;
 
 private:
+    // Device-wide immutable shared bind group pool (active when share_bind_groups and
+    // defer_device_object are both set). Creation packets go through defer_device_object so any
+    // command list can safely bind a shared group in any execution order.
+    bool is_device_shared_mode() const noexcept {
+        return options_.share_bind_groups && static_cast<bool>(options_.defer_device_object);
+    }
+    uint32_t create_or_acquire_shared_bind_group(uint64_t content_hash, uint32_t layout_id, uint32_t flags,
+                                                 std::span<const GpuBindGroupEntry2> entries, bool allow_warm,
+                                                 bool* out_shared, CommandEncoder& fallback);
+    bool release_shared_bind_group(uint32_t id, bool allow_warm_park, std::vector<uint32_t>* evicted_warm_ids);
+    void invalidate_shared_bind_groups_for_resources(std::span<const uint32_t> resource_ids,
+                                                     std::vector<uint32_t>* to_destroy);
+    void erase_device_shared_group_locked(uint32_t id);
+    void compact_device_shared_links_locked();
+    void compact_warm_shared_lru_locked();
     bool resolve_view_descriptor(uint64_t cpu_handle, d3d::DescriptorKind kind, d3d::ViewDescriptor* out) const;
     PipelineLayoutRecord* find_layout(uint64_t first_shader, uint64_t second_shader);
     uint32_t module_id(uint64_t shader_identity, bool* known) const;
@@ -1021,6 +1045,7 @@ private:
     std::mutex prewarm_mutex_;
     std::unordered_map<uint32_t, uint32_t> prewarm_pipelines_;  // pipeline id -> prewarm task id, until the title reaches it
     uint32_t ring_buffer_id_ = 0;
+    std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
     uint32_t ring_cursor_ = 0;
     std::unordered_map<IntermediateKey, uint32_t, IntermediateKeyHash> intermediates_;  // (texture, format) -> texture
@@ -1060,6 +1085,29 @@ private:
 
     mutable std::mutex bridges_mutex_;
     std::vector<CommandListBridge*> bridges_;
+
+    // Device-wide shared bind group registry + bounded warm LRU (leaf lock: never acquires
+    // bridges_mutex_, cache_mutex_, objects_mutex_, or retire_mutex_).
+    struct DeviceSharedBindGroup {
+        uint64_t hash = 0;
+        uint32_t refs = 0;
+        uint32_t layout_id = 0;
+        uint32_t flags = 0;
+        bool allow_warm = true;
+        bool retired = false;
+        bool in_warm = false;
+        uint64_t warm_tick = 0;
+        std::vector<GpuBindGroupEntry2> entries;
+        std::vector<uint32_t> resource_ids;
+    };
+    mutable std::mutex shared_bg_mutex_;
+    std::unordered_map<uint32_t, DeviceSharedBindGroup> device_shared_groups_;
+    std::unordered_map<uint64_t, uint32_t> device_shared_by_content_;
+    std::unordered_map<uint32_t, std::vector<uint32_t>> device_shared_by_resource_;
+    std::deque<std::pair<uint64_t, uint32_t>> warm_shared_lru_;
+    size_t warm_shared_count_ = 0;
+    uint64_t warm_shared_tick_ = 0;
+    size_t stale_shared_resource_links_ = 0;
 
     mutable std::mutex retire_mutex_;
     std::unordered_set<uint32_t> frame_used_resources_;
@@ -1438,6 +1486,8 @@ private:
     std::vector<d3d::CachedBindGroup::Relocation> pending_relocations_;
     std::vector<uint32_t> pending_view_ids_;
     std::vector<GpuBindGroupEntry2> scratch_gpu_entries_;
+    std::vector<uint32_t> gpu_entry_pin_scratch_;
+    std::vector<uint32_t> warm_evict_scratch_;
     // #663 accounting (BridgeStats::bind_groups_same_as_prev / _offsets_only): the entries of the last
     // group created per group layout id.
     void note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
@@ -1461,8 +1511,10 @@ private:
     std::unordered_map<uint32_t, SharedBindGroup> shared_groups_;  // gpu id -> group
     std::unordered_map<uint64_t, uint32_t> shared_by_content_;     // content hash -> gpu id
     // Drops one reference to bind group `id`: true when it may be destroyed now (not shared, or the
-    // last reference).
-    bool release_bind_group_locked(uint32_t id);
+    // last reference and not parked in the device warm pool). Any warm-pool victims evicted to make
+    // room are appended to `warm_evicted` (when non-null).
+    bool release_bind_group_locked(uint32_t id, bool allow_warm_park = true,
+                                   std::vector<uint32_t>* warm_evicted = nullptr);
     void invalidate_resources_locked(std::span<const uint32_t> resource_ids,
                                      std::span<const uint32_t> view_ids,
                                      std::vector<uint32_t>* retired_bgs);

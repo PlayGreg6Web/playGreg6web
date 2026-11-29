@@ -1,12 +1,17 @@
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "gpu/descriptor_heap.h"
+#include "gpu/state_bridge.h"
 
 namespace {
 
@@ -3037,6 +3042,578 @@ void test_large_sampler_range_intersections() {
         CHECK(heap->sampler(2 * i + 1)->desc.mip_lod_bias == static_cast<float>((i * 67) % 128) * 0.001f);
 }
 
+// ---------------------------------------------------------------------------
+// 30. Wave-16 (#2384): BindGroupCache miss & CreateBindGroup2 churn optimizations
+// ---------------------------------------------------------------------------
+
+// Mock memory-backed DescriptorSlotSource storing 32 bytes per slot (word 0 = resource_id,
+// word 1 = unused padding to verify content-equality hit promotion when padding flips).
+class MockMemorySlotSource final : public DescriptorSlotSource {
+public:
+    explicit MockMemorySlotSource(const DescriptorHeap* target_heap)
+        : target_(target_heap),
+          mem_(static_cast<size_t>(target_heap->capacity()) * target_heap->increment(), 0) {}
+
+    bool reads(const DescriptorHeap& heap) const override { return &heap == target_; }
+
+    bool snapshot(const DescriptorHeap& heap, uint32_t first, uint32_t count,
+                  std::vector<uint8_t>* out) const override {
+        ++snapshot_calls;
+        if (&heap != target_ || count == 0 || first >= heap.capacity() || count > heap.capacity() - first) {
+            out->clear();
+            return false;
+        }
+        const size_t inc = heap.increment();
+        out->assign(mem_.begin() + static_cast<std::ptrdiff_t>(size_t{first} * inc),
+                    mem_.begin() + static_cast<std::ptrdiff_t>(size_t{first + count} * inc));
+        return true;
+    }
+
+    void snapshot_batch(SlotWindowBatch* batch) const override {
+        ++batch_calls;
+        for (SlotWindowBatch::Read& r : batch->reads) {
+            r.ok = false;
+            if (r.heap != target_ || r.count == 0 || r.first >= r.heap->capacity() ||
+                r.count > r.heap->capacity() - r.first) {
+                continue;
+            }
+            const size_t inc = r.heap->increment();
+            const size_t bytes = size_t{r.count} * inc;
+            if (r.size != bytes) {
+                continue;
+            }
+            std::memcpy(batch->bytes.data() + r.offset, mem_.data() + size_t{r.first} * inc, bytes);
+            r.ok = true;
+        }
+    }
+
+    ViewDescriptor view(const DescriptorHeap& heap, uint32_t index, DescriptorRangeType) const override {
+        ViewDescriptor v{};
+        if (&heap != target_ || index >= heap.capacity()) {
+            return v;
+        }
+        uint32_t rid = 0;
+        std::memcpy(&rid, mem_.data() + size_t{index} * heap.increment(), sizeof(rid));
+        if (rid == 0) {
+            return v;
+        }
+        v.kind = DescriptorKind::Srv;
+        v.dimension = ViewDimension::Texture2D;
+        v.format = 28;
+        v.resource_id = rid;
+        v.mip_levels = 1;
+        return v;
+    }
+
+    bool sampler(const DescriptorHeap&, uint32_t, SamplerDesc*) const override { return false; }
+
+    void set_slot(uint32_t index, uint32_t resource_id, uint32_t pad_word = 0) {
+        const size_t off = size_t{index} * target_->increment();
+        std::memcpy(mem_.data() + off, &resource_id, sizeof(resource_id));
+        std::memcpy(mem_.data() + off + 4, &pad_word, sizeof(pad_word));
+    }
+
+    mutable uint32_t snapshot_calls = 0;
+    mutable uint32_t batch_calls = 0;
+
+private:
+    const DescriptorHeap* target_ = nullptr;
+    std::vector<uint8_t> mem_;
+};
+
+void test_sparse_table_runs_and_gap_isolation() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 32, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    // Sparse bindings: table offsets 0, 1, 10, 20 (leaving gaps 2..9 and 11..19).
+    const ShaderBinding bindings[] = {
+        sb(0, DescriptorRangeType::Srv, 0),
+        sb(1, DescriptorRangeType::Srv, 1),
+        sb(2, DescriptorRangeType::Srv, 10),
+        sb(3, DescriptorRangeType::Srv, 20),
+    };
+    const BindGroupPlan plan = BindGroupPlan::build(rs, bindings, WebGpuStage::Fragment);
+    CHECK(plan.table_windows().size() == 1);
+    CHECK(plan.table_windows()[0].first_offset == 0 && plan.table_windows()[0].count == 21);
+    CHECK(plan.table_runs().size() == 3);
+    CHECK(plan.table_runs()[0].first_offset == 0 && plan.table_runs()[0].count == 2);
+    CHECK(plan.table_runs()[1].first_offset == 10 && plan.table_runs()[1].count == 1);
+    CHECK(plan.table_runs()[2].first_offset == 20 && plan.table_runs()[2].count == 1);
+
+    // Part A: Registry-backed heap — writes to unused gap slots must NOT invalidate.
+    fill_srvs(reg, heap, 4, 2, 100);   // offsets 0, 1 -> resources 100, 101
+    fill_srvs(reg, heap, 14, 1, 110);  // offset 10 -> resource 110
+    fill_srvs(reg, heap, 24, 1, 120);  // offset 20 -> resource 120
+
+    RootArgumentState st;
+    DescriptorHeap* bound[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, 4)) == Status::Ok);
+
+    BindGroupCache cache;
+    BindGroupLookup a = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(a.status == Status::Ok && a.rebuilt && a.bind_group != nullptr);
+    CHECK(a.bind_group->entries[2].resource_id == 110 && a.bind_group->entries[3].resource_id == 120);
+    a.bind_group->gpu_id = 400;
+
+    // Mutate unused gap slots (offsets 2..9 and 11..19): generation bumps, must remain a cache HIT!
+    const uint64_t g0 = heap->generation();
+    fill_srvs(reg, heap, 6, 8, 900);
+    fill_srvs(reg, heap, 15, 9, 950);
+    CHECK(heap->generation() > g0);
+    const uint64_t hits_before = cache.hits();
+    const uint64_t misses_before = cache.misses();
+    BindGroupLookup gap_hit = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(gap_hit.status == Status::Ok && !gap_hit.rebuilt && gap_hit.bind_group->gpu_id == 400);
+    CHECK(cache.hits() == hits_before + 1 && cache.misses() == misses_before);
+
+    // Mutate an actually-bound slot (offset 10 = heap slot 14): MUST invalidate and rebuild!
+    fill_srvs(reg, heap, 14, 1, 111);
+    BindGroupLookup real_miss = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(real_miss.status == Status::Ok && real_miss.rebuilt && real_miss.retired_gpu_id == 400);
+    CHECK(real_miss.bind_group->entries[2].resource_id == 111);
+
+    // Part B: Memory-backed heap — gap slot writes must not invalidate get_or_build OR refresh_table_entries,
+    // and multi-run memory reads must use snapshot_batch.
+    MockMemorySlotSource mem(heap);
+    mem.set_slot(4, 200);
+    mem.set_slot(5, 201);
+    mem.set_slot(14, 210);
+    mem.set_slot(24, 220);
+
+    BindGroupCache mem_cache;
+    mem_cache.set_slot_source(&mem);
+    BindGroupLookup m0 = mem_cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(m0.status == Status::Ok && m0.rebuilt && m0.bind_group != nullptr && m0.bind_group->from_memory);
+    CHECK(mem.batch_calls >= 1);
+    CHECK(m0.bind_group->entries[0].resource_id == 200 && m0.bind_group->entries[2].resource_id == 210);
+    m0.bind_group->gpu_id = 500;
+
+    // Modify gap slots in descriptor memory: get_or_build AND refresh_table_entries must both stay unchanged!
+    mem.set_slot(7, 999);
+    mem.set_slot(18, 888);
+    BindGroupLookup m_hit = mem_cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(!m_hit.rebuilt && m_hit.bind_group->gpu_id == 500);
+    SlotWindowBatch batch;
+    CHECK(list_table_reads(reg, mem, plan, *m0.bind_group, &batch) == 3);
+    mem.snapshot_batch(&batch);
+    CHECK(!refresh_table_entries(reg, mem, plan, test_resolver, nullptr, m0.bind_group, false, &batch, 0,
+                                 batch.reads.size()));
+
+    // Modify a bound slot in descriptor memory: refresh_table_entries MUST detect and update it!
+    mem.set_slot(14, 215);
+    batch.clear();
+    CHECK(list_table_reads(reg, mem, plan, *m0.bind_group, &batch) == 3);
+    mem.snapshot_batch(&batch);
+    CHECK(refresh_table_entries(reg, mem, plan, test_resolver, nullptr, m0.bind_group, false, &batch, 0,
+                                batch.reads.size()));
+    CHECK(m0.bind_group->entries[2].resource_id == 215);
+}
+
+void test_content_equality_hit_promotion_and_non_dependent_slot_source() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 32, true);
+    fill_srvs(reg, heap, 0, 2, 500);
+
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 2, 0)}));
+    rsd.parameters.push_back(root_view(RootParameterType::Cbv, 0));
+    rsd.parameters.push_back(constants(1, 2));
+    rsd.static_samplers.push_back(static_sampler(0));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    const ShaderBinding tbl_bindings[] = {sb(0, DescriptorRangeType::Srv, 0), sb(1, DescriptorRangeType::Srv, 1)};
+    const BindGroupPlan tbl_plan = BindGroupPlan::build(rs, tbl_bindings, WebGpuStage::Fragment);
+
+    ShaderBinding rc;
+    rc.binding = 1;
+    rc.root_constants = true;
+    const ShaderBinding root_only_bindings[] = {
+        sb(0, DescriptorRangeType::Cbv, 0),
+        rc,
+        sb(2, DescriptorRangeType::Sampler, 0),
+    };
+    const BindGroupPlan root_only_plan = BindGroupPlan::build(rs, root_only_bindings, WebGpuStage::Fragment);
+
+    RootArgumentState st;
+    DescriptorHeap* bound[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, 0)) == Status::Ok);
+    CHECK(st.set_root_view(BindPoint::Graphics, 1, RootParameterType::Cbv, 0x10000) == Status::Ok);
+    const uint32_t cvals[2] = {1, 2};
+    CHECK(st.set_root_constants(BindPoint::Graphics, 2, 2, cvals, 0) == Status::Ok);
+
+    // Part A: Registry A -> B -> A rewrite bumps heap generation, but resolved BindGroupEntry contents
+    // match the cached group -> must promote to a HIT, preserve gpu_id and bridge metadata, and refresh
+    // built_generation so subsequent lookups hit in O(1).
+    BindGroupCache cache;
+    BindGroupLookup a = cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 1, test_resolver, nullptr);
+    CHECK(a.status == Status::Ok && a.rebuilt);
+    a.bind_group->gpu_id = 701;
+    a.bind_group->view_ids.push_back(888);
+    a.bind_group->residency_key = 0x1234ull;
+    cache.note_group_bridge_ids(*a.bind_group);
+
+    const uint64_t g0 = heap->generation();
+    fill_srvs(reg, heap, 0, 1, 599);  // A -> B
+    fill_srvs(reg, heap, 0, 1, 500);  // B -> A
+    CHECK(heap->generation() == g0 + 2);
+    const uint64_t misses_before = cache.misses();
+    BindGroupLookup promoted = cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 1, test_resolver, nullptr);
+    CHECK(promoted.status == Status::Ok && !promoted.rebuilt && promoted.retired_gpu_id == 0);
+    CHECK(promoted.bind_group == a.bind_group && promoted.bind_group->gpu_id == 701);
+    CHECK(promoted.bind_group->view_ids.size() == 1 && promoted.bind_group->view_ids[0] == 888);
+    CHECK(promoted.bind_group->residency_key == 0x1234ull);
+    CHECK(cache.misses() == misses_before);
+
+    // Real change (500 -> 502) MUST still invalidate and retire gpu_id 701!
+    fill_srvs(reg, heap, 0, 1, 502);
+    BindGroupLookup changed = cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 1, test_resolver, nullptr);
+    CHECK(changed.status == Status::Ok && changed.rebuilt && changed.retired_gpu_id == 701);
+    CHECK(changed.bind_group->entries[0].resource_id == 502 && changed.bind_group->view_ids.empty());
+
+    // Part B: Memory-backed padding-only word flip promotes to HIT in get_or_build AND returns false
+    // from refresh_table_entries; real resource word change invalidates both.
+    MockMemorySlotSource mem(heap);
+    mem.set_slot(0, 600, 0x1111u);
+    mem.set_slot(1, 601, 0x2222u);
+    BindGroupCache mem_cache;
+    mem_cache.set_slot_source(&mem);
+    BindGroupLookup m0 = mem_cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 2, test_resolver, nullptr);
+    CHECK(m0.status == Status::Ok && m0.rebuilt && m0.bind_group->from_memory);
+    m0.bind_group->gpu_id = 702;
+
+    mem.set_slot(0, 600, 0xaaaaau);  // unused padding word flipped, decoded ViewDescriptor unchanged
+    BindGroupLookup m_pad = mem_cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 2, test_resolver, nullptr);
+    CHECK(!m_pad.rebuilt && m_pad.bind_group->gpu_id == 702);
+
+    mem.set_slot(0, 600, 0xbbbbbu);  // flip padding again and check refresh_table_entries
+    CHECK(!refresh_table_entries(reg, mem, tbl_plan, test_resolver, nullptr, m0.bind_group, false));
+    mem.set_slot(0, 605, 0xbbbbbu);  // real resource change: MUST rebuild!
+    CHECK(refresh_table_entries(reg, mem, tbl_plan, test_resolver, nullptr, m0.bind_group, false));
+    CHECK(m0.bind_group->entries[0].resource_id == 605);
+
+    // Part C: Non-dependent slot_source_ switch on a root-only plan (no tables, no heap-indexed)
+    // and on a registry-table plan whose heap is not read by the new source must NOT cause a miss.
+    BindGroupLookup r0 = cache.get_or_build(st, BindPoint::Graphics, root_only_plan, 3, test_resolver, nullptr);
+    CHECK(r0.status == Status::Ok && r0.rebuilt);
+    r0.bind_group->gpu_id = 703;
+    DescriptorHeap* other_heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 8, true);
+    MockMemorySlotSource other_src(other_heap);  // reads(heap) == false
+    cache.set_slot_source(&other_src);
+    BindGroupLookup r1 = cache.get_or_build(st, BindPoint::Graphics, root_only_plan, 3, test_resolver, nullptr);
+    CHECK(!r1.rebuilt && r1.bind_group->gpu_id == 703);
+    changed.bind_group->gpu_id = 704;
+    BindGroupLookup t1 = cache.get_or_build(st, BindPoint::Graphics, tbl_plan, 1, test_resolver, nullptr);
+    CHECK(!t1.rebuilt && t1.bind_group->gpu_id == 704);
+}
+
+void test_cb_indexed_indirection_key_dedup() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
+    fill_srvs(reg, heap, 7, 1, 700);
+    fill_srvs(reg, heap, 9, 1, 900);
+
+    RootSignatureDesc rsd;
+    rsd.flags = RootSignatureFlags::CbvSrvUavHeapDirectlyIndexed;
+    rsd.parameters.push_back(root_view(RootParameterType::Cbv, 0));  // indirection-only root CBV
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    ShaderBinding b;
+    b.binding = 0;
+    b.register_class = DescriptorRangeType::Srv;
+    b.heap = HeapAccess::Resource;
+    b.heap_index_source = HeapIndexSource::CbRootDescriptor;
+    b.heap_index_parameter = 0;
+    b.cb_byte_offset = 16;
+    b.heap_shift = 5;
+    const BindGroupPlan plan = BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Fragment);
+    CHECK(plan.parameter_mask() == 1ull);
+    CHECK(plan.bound_parameter_mask() == 0ull);  // param 0 is only an indirection source, not bound directly
+
+    CbMemory mem;
+    mem.dwords[0x8010] = 7;
+    mem.dwords[0x9010] = 7;  // different ring CBV address, SAME resolved heap slot index!
+
+    RootArgumentState st;
+    DescriptorHeap* bound[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+
+    BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    // Unset root CBV must still fail with RootArgumentNotSet.
+    CHECK(cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr).status ==
+          Status::RootArgumentNotSet);
+
+    CHECK(st.set_root_view(BindPoint::Graphics, 0, RootParameterType::Cbv, 0x8000) == Status::Ok);
+    BindGroupLookup a = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(a.status == Status::Ok && a.rebuilt && a.bind_group->entries[0].resource_id == 700);
+    a.bind_group->gpu_id = 801;
+
+    // Move root CBV to 0x9000 holding the same index 7: MUST hit the existing cache entry!
+    CHECK(st.set_root_view(BindPoint::Graphics, 0, RootParameterType::Cbv, 0x9000) == Status::Ok);
+    BindGroupLookup same_slot = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(same_slot.status == Status::Ok && !same_slot.rebuilt);
+    CHECK(same_slot.bind_group == a.bind_group && same_slot.bind_group->gpu_id == 801);
+    CHECK(cache.size() == 1);
+
+    // Change the index dword at 0x9010 to 9: MUST miss and resolve slot 9!
+    mem.dwords[0x9010] = 9;
+    BindGroupLookup diff_slot = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(diff_slot.status == Status::Ok && diff_slot.rebuilt && diff_slot.bind_group != a.bind_group);
+    CHECK(diff_slot.bind_group->entries[0].resource_id == 900);
+}
+
+void test_end_epoch_lru_partial_eviction_and_entry_recycling() {
+    const DescriptorLiveCounts base = descriptor_live_counts();
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 32, true);
+    fill_srvs(reg, heap, 0, 16, 1000);
+
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 1, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+    const ShaderBinding b = sb(0, DescriptorRangeType::Srv, 0);
+    const BindGroupPlan plan = BindGroupPlan::build(rs, std::span<const ShaderBinding>(&b, 1), WebGpuStage::Fragment);
+
+    RootArgumentState st;
+    DescriptorHeap* bound[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+
+    BindGroupCache cache;
+    // Build 12 entries all in epoch 1 (seq 1..12).
+    for (uint32_t i = 0; i < 12; ++i) {
+        CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, i)) == Status::Ok);
+        BindGroupLookup lk = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+        CHECK(lk.status == Status::Ok && lk.rebuilt);
+        lk.bind_group->gpu_id = 3000u + i;
+        lk.bind_group->view_ids.push_back(4000u + i);
+        cache.note_group_bridge_ids(*lk.bind_group);
+    }
+    // Re-touch entries 0 and 1 so they become the most-recently-used (seq 13, 14).
+    for (uint32_t i : {0u, 1u}) {
+        CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, i)) == Status::Ok);
+        BindGroupLookup lk = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+        CHECK(!lk.rebuilt && lk.bind_group->gpu_id == 3000u + i);
+    }
+    // Hot entries are now {0, 1, 8, 9, 10, 11}; oldest 6 are {2, 3, 4, 5, 6, 7}.
+    std::vector<uint32_t> retired;
+    const size_t dropped = cache.end_epoch(6, &retired);
+    CHECK(dropped == 6 && retired.size() == 6 && cache.size() == 6);
+    std::sort(retired.begin(), retired.end());
+    CHECK(retired == (std::vector<uint32_t>{3002, 3003, 3004, 3005, 3006, 3007}));
+
+    // All 6 hottest entries MUST survive and hit cleanly!
+    for (uint32_t i : {0u, 1u, 8u, 9u, 10u, 11u}) {
+        CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, i)) == Status::Ok);
+        BindGroupLookup lk = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+        CHECK(lk.status == Status::Ok && !lk.rebuilt && lk.bind_group->gpu_id == 3000u + i);
+    }
+
+    // Re-inserting an evicted slot recycles a Pooled CachedBindGroup with cleanly reset metadata.
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, 2)) == Status::Ok);
+    BindGroupLookup recycled = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(recycled.status == Status::Ok && recycled.rebuilt && recycled.bind_group->gpu_id == 0);
+    CHECK(recycled.bind_group->view_ids.empty() && recycled.bind_group->relocations.empty());
+    CHECK(recycled.bind_group->null_write_entries == 0);
+
+    // end_epoch(0) still clears everything cleanly and restores the live gauge.
+    retired.clear();
+    CHECK(cache.end_epoch(0, &retired) == 7 && cache.size() == 0);
+    CHECK(descriptor_live_counts().cached_bind_groups == base.cached_bind_groups);
+}
+
+void test_device_wide_shared_bind_groups_warm_pool_and_invalidation() {
+    using namespace playgta6;
+    namespace br = playgta6::gpu::bridge;
+    namespace pso = playgta6::gpu::pso;
+
+    DescriptorHeapRegistry heaps;
+    ResourceStateRegistry states;
+    auto next_id = std::make_shared<std::atomic<uint32_t>>(1000u);
+    std::unordered_map<uint32_t, std::vector<uint8_t>> deferred_packets;
+
+    br::BridgeOptions opts;
+    opts.id_allocator = [next_id] { return next_id->fetch_add(1); };
+    opts.share_bind_groups = true;
+    opts.defer_device_object = [&deferred_packets](uint32_t id, playgta6::gpu::CommandEncoder& enc) {
+        deferred_packets[id].assign(enc.data(), enc.data() + enc.size());
+    };
+
+    br::StateBridgeDevice device(heaps, opts, &states);
+    DescriptorHeap* rtv_heap = make_heap(heaps, DescriptorHeapType::Rtv, 4, false);
+    DescriptorHeap* srv_heap = make_heap(heaps, DescriptorHeapType::CbvSrvUav, 16, true);
+
+    constexpr uint32_t kSwapchain = 100;
+    constexpr uint32_t kTex1 = 101;
+    constexpr uint32_t kTex2 = 102;
+    constexpr uint32_t kVb = 200;
+    constexpr uint64_t kVs = 0xAA01ull;
+    constexpr uint64_t kPs = 0xBB02ull;
+
+    device.register_texture(
+        kSwapchain, {pso::DxgiFormat::B8G8R8A8_UNORM, 640, 360, 1, 1, 1, GpuTextureDimension::Dim2D, true});
+    device.register_texture(
+        kTex1, {pso::DxgiFormat::R8G8B8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    device.register_texture(
+        kTex2, {pso::DxgiFormat::R8G8B8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    device.register_shader_module(kVs, 1);
+    device.register_shader_module(kPs, 2);
+
+    CHECK(heaps.create_render_target_view(kSwapchain, nullptr, rtv_heap->cpu_handle(0)) == Status::Ok);
+    const ViewDesc srv_desc = texture2d_srv(0, 1);
+    CHECK(heaps.create_shader_resource_view(kTex1, &srv_desc, srv_heap->cpu_handle(0)) == Status::Ok);
+    CHECK(heaps.create_shader_resource_view(kTex1, &srv_desc, srv_heap->cpu_handle(3)) == Status::Ok);
+    CHECK(heaps.create_shader_resource_view(kTex1, &srv_desc, srv_heap->cpu_handle(7)) == Status::Ok);
+    CHECK(heaps.create_shader_resource_view(kTex2, &srv_desc, srv_heap->cpu_handle(4)) == Status::Ok);
+
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Srv, 1, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+
+    br::PipelineLayoutDesc pl;
+    pl.content_id = 0x1001ull;
+    br::GroupLayoutDesc grp;
+    grp.content_id = 0x2002ull;
+    GpuBindGroupLayoutEntry le{};
+    le.binding = 0;
+    le.visibility = GpuShaderStageBits::Fragment;
+    le.type = static_cast<uint8_t>(GpuBindingLayoutType::Texture);
+    le.binding_type = static_cast<uint8_t>(GpuTextureSampleType::Float);
+    le.view_dimension = static_cast<uint8_t>(GpuTextureViewDimension::Dim2D);
+    grp.bindings.push_back({le, sb(0, DescriptorRangeType::Srv, 0)});
+    pl.groups.push_back(grp);
+    device.register_pipeline_layout(kVs, kPs, pl);
+
+    static const pso::D3D12InputElementDesc input_elems[] = {
+        {"POSITION", 0, pso::DxgiFormat::R32G32B32_FLOAT, 0, 0, pso::D3D12InputClassification::PerVertexData, 0},
+    };
+    pso::D3D12GraphicsPsoDesc pso_d{};
+    pso_d.root_signature_id = 1;
+    pso_d.vs = kVs;
+    pso_d.ps = kPs;
+    pso_d.pInputElementDescs = input_elems;
+    pso_d.NumInputElements = 1;
+    pso_d.NumRenderTargets = 1;
+    pso_d.RTVFormats[0] = pso::DxgiFormat::B8G8R8A8_UNORM;
+    std::unique_ptr<br::GraphicsPipelineState> gpso = device.create_graphics_pipeline_state(pso_d, &rs);
+    CHECK(gpso != nullptr && gpso->diagnostics() == 0);
+
+    auto first_set_bg_id = [](const playgta6::gpu::CommandEncoder& enc) -> uint32_t {
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            const size_t next = off + sizeof(GpuPacketHeader) + h.payload_bytes;
+            if (next > enc.size()) {
+                break;
+            }
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::SetBindGroup2 &&
+                h.payload_bytes >= sizeof(GpuSetBindGroup2Payload)) {
+                GpuSetBindGroup2Payload p{};
+                std::memcpy(&p, enc.data() + off + sizeof(GpuPacketHeader), sizeof(p));
+                return p.bind_group_id;
+            }
+            off = next;
+        }
+        return 0;
+    };
+
+    auto record_draw = [&](br::CommandListBridge& list, uint32_t slot) {
+        DescriptorHeap* vis[1] = {srv_heap};
+        CHECK(list.SetDescriptorHeaps(1, vis) == Status::Ok);
+        CHECK(list.SetGraphicsRootSignature(&rs) == Status::Ok);
+        list.SetPipelineState(gpso.get());
+        CHECK(list.SetGraphicsRootDescriptorTable(0, srv_heap->gpu_handle(slot)) == Status::Ok);
+        list.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+        const playgta6::gpu::d3d12_xs::D3D12VertexBufferView vb{kVb, 0, 36, 12};
+        list.IASetVertexBuffers(0, 1, &vb);
+        const CpuDescriptorHandle rtv0 = rtv_heap->cpu_handle(0);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+    };
+
+    uint32_t shared_bg_id = 0;
+    {
+        // List A creates the device-shared bind group for kTex1 (slot 0); creation packet goes to defer_device_object.
+        playgta6::gpu::CommandEncoder enc_a;
+        br::CommandListBridge list_a(device, enc_a);
+        record_draw(list_a, 0);
+        shared_bg_id = first_set_bg_id(enc_a);
+        CHECK(shared_bg_id != 0);
+        CHECK(deferred_packets.count(shared_bg_id) == 1);
+        CHECK(list_a.stats().bind_groups_created == 1 && list_a.stats().bind_groups_shared == 0);
+        CHECK(device.device_shared_bind_group_count() == 1 && device.warm_shared_bind_group_count() == 0);
+
+        // List B (a completely separate CommandListBridge!) draws with kTex1 in slot 3:
+        // MUST share List A's bind group with ZERO CreateBindGroup2 emitted!
+        playgta6::gpu::CommandEncoder enc_b;
+        br::CommandListBridge list_b(device, enc_b);
+        record_draw(list_b, 3);
+        CHECK(first_set_bg_id(enc_b) == shared_bg_id);
+        CHECK(list_b.stats().bind_groups_created == 0 && list_b.stats().bind_groups_shared == 1);
+        CHECK(device.device_shared_bind_group_count() == 1 && device.warm_shared_bind_group_count() == 0);
+
+        // List B2 draws with a DIFFERENT texture (kTex2 in slot 4): MUST create a distinct bind group!
+        playgta6::gpu::CommandEncoder enc_b2;
+        br::CommandListBridge list_b2(device, enc_b2);
+        record_draw(list_b2, 4);
+        const uint32_t tex2_bg_id = first_set_bg_id(enc_b2);
+        CHECK(tex2_bg_id != 0 && tex2_bg_id != shared_bg_id);
+        CHECK(list_b2.stats().bind_groups_created == 1 && list_b2.stats().bind_groups_shared == 0);
+        CHECK(device.device_shared_bind_group_count() == 2 && device.warm_shared_bind_group_count() == 0);
+    }
+
+    // All three lists are now destroyed: both shared groups must park cleanly in the bounded warm pool!
+    CHECK(device.device_shared_bind_group_count() == 2);
+    CHECK(device.warm_shared_bind_group_count() == 2);
+
+    // List C draws with kTex1 at a brand-new slot (slot 7): MUST revive from warm pool with ZERO creates!
+    {
+        playgta6::gpu::CommandEncoder enc_c;
+        br::CommandListBridge list_c(device, enc_c);
+        record_draw(list_c, 7);
+        CHECK(first_set_bg_id(enc_c) == shared_bg_id);
+        CHECK(list_c.stats().bind_groups_created == 0 && list_c.stats().bind_groups_shared == 1);
+        CHECK(device.warm_shared_bind_group_count() == 1);
+    }
+    CHECK(device.warm_shared_bind_group_count() == 2);
+
+    // Unregister kTex1: MUST immediately evict only kTex1's warm group (leaving kTex2 warm) and schedule deferred destroy!
+    const size_t deferred_before = device.deferred_destroy_count();
+    device.unregister_resource(kTex1);
+    CHECK(device.warm_shared_bind_group_count() == 1);
+    CHECK(device.device_shared_bind_group_count() == 1);
+    CHECK(device.deferred_destroy_count() > deferred_before);
+
+    // Re-register kTex1 under the same numeric ID: a fresh draw MUST NOT return the retired shared_bg_id!
+    device.register_texture(
+        kTex1, {pso::DxgiFormat::R8G8B8A8_UNORM, 64, 64, 1, 1, 1, GpuTextureDimension::Dim2D, false});
+    {
+        playgta6::gpu::CommandEncoder enc_d;
+        br::CommandListBridge list_d(device, enc_d);
+        record_draw(list_d, 0);
+        const uint32_t fresh_bg_id = first_set_bg_id(enc_d);
+        CHECK(fresh_bg_id != 0 && fresh_bg_id != shared_bg_id);
+        CHECK(list_d.stats().bind_groups_created == 1 && list_d.stats().bind_groups_shared == 0);
+    }
+    CHECK(device.warm_shared_bind_group_count() <= br::kMaxWarmSharedBindGroups);
+}
+
 }  // namespace
 
 int main() {
@@ -3076,6 +3653,11 @@ int main() {
     test_copy_descriptors_batched_gen_and_overlap_fastpath();
     test_large_descriptor_range_intersections();
     test_large_sampler_range_intersections();
+    test_sparse_table_runs_and_gap_isolation();
+    test_content_equality_hit_promotion_and_non_dependent_slot_source();
+    test_cb_indexed_indirection_key_dedup();
+    test_end_epoch_lru_partial_eviction_and_entry_recycling();
+    test_device_wide_shared_bind_groups_warm_pool_and_invalidation();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_descriptor_heap failed with %d failure(s)\n", g_failures);
