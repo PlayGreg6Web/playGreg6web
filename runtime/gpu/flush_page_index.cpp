@@ -1,6 +1,7 @@
 #include "gpu/flush_page_index.h"
 
 #include <algorithm>
+#include <iterator>
 #include <limits>
 
 namespace playgta6::gpu::d3d12_guest {
@@ -13,6 +14,32 @@ uint64_t HostPageIndex::next_visit_gen() const {
         visit_gen_ = 1;
     }
     return visit_gen_;
+}
+
+HostPageIndex::Range HostPageIndex::aligned(uintptr_t lo, uintptr_t hi) {
+    constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+    const uintptr_t aligned_lo = lo & ~(kHullPage - 1);
+    const uintptr_t aligned_hi =
+        (hi > kMaxAddr - (kHullPage - 1)) ? kMaxAddr : ((hi + kHullPage - 1) & ~(kHullPage - 1));
+    return Range(aligned_lo, aligned_hi);
+}
+
+void HostPageIndex::note_hull_change(const Range* removed, const Range* added) {
+    hulls_dirty_ = true;
+    if (rebuild_sorted_) {
+        return;
+    }
+    if (removed != nullptr) {
+        pending_remove_.push_back(*removed);
+    }
+    if (added != nullptr) {
+        pending_add_.push_back(*added);
+    }
+    if (pending_add_.size() + pending_remove_.size() > 2 * pool_.size() + 1024) {
+        rebuild_sorted_ = true;  // cheaper to sort the live ranges again than to merge the backlog
+        pending_add_.clear();
+        pending_remove_.clear();
+    }
 }
 
 void HostPageIndex::unlink(uint32_t id, uintptr_t lo, uintptr_t hi) {
@@ -60,7 +87,13 @@ void HostPageIndex::add(const void* key, uintptr_t lo, uintptr_t hi) {
         const uintptr_t old_g_hi = (old_hi - 1) >> kGranuleShift;
         e.lo = lo;
         e.hi = hi;
-        hulls_dirty_ = true;
+        {
+            const Range was = aligned(old_lo, old_hi);
+            const Range now = aligned(lo, hi);
+            if (was != now) {
+                note_hull_change(&was, &now);
+            }
+        }
         if (old_g_lo == new_g_lo && old_g_hi == new_g_hi) {
             for (uintptr_t g = new_g_lo;; ++g) {
                 const auto bit = by_granule_.find(g);
@@ -94,7 +127,8 @@ void HostPageIndex::add(const void* key, uintptr_t lo, uintptr_t hi) {
             pool_.push_back(Entry{key, lo, hi, 0});
         }
         key_to_id_.emplace(key, id);
-        hulls_dirty_ = true;
+        const Range now = aligned(lo, hi);
+        note_hull_change(nullptr, &now);
     }
     const BucketItem item{lo, hi, id};
     for (uintptr_t g = new_g_lo;; ++g) {
@@ -120,13 +154,18 @@ void HostPageIndex::remove(const void* key) {
     e.last_seen_gen = 0;
     key_to_id_.erase(it);
     unlink(id, old_lo, old_hi);
+    const Range was = aligned(old_lo, old_hi);
+    note_hull_change(&was, nullptr);
     if (key_to_id_.empty()) {
         pool_.clear();
         free_ids_.clear();
+        sorted_.clear();
+        pending_add_.clear();
+        pending_remove_.clear();
+        rebuild_sorted_ = false;
     } else {
         free_ids_.push_back(id);
     }
-    hulls_dirty_ = true;
 }
 
 bool HostPageIndex::range_of(const void* key, uintptr_t* lo, uintptr_t* hi) const {
@@ -147,6 +186,10 @@ void HostPageIndex::clear() {
     by_granule_.clear();
     hulls_.clear();
     hulls_dirty_ = false;
+    sorted_.clear();
+    pending_add_.clear();
+    pending_remove_.clear();
+    rebuild_sorted_ = false;
     visit_gen_ = 0;
 }
 
@@ -272,32 +315,41 @@ void HostPageIndex::collect_range(uintptr_t lo, uintptr_t hi, std::vector<const 
 
 const std::vector<HostPageIndex::Range>& HostPageIndex::hulls() const {
     if (hulls_dirty_) {
-        hulls_.clear();
-        if (!key_to_id_.empty()) {
-            hulls_.reserve(key_to_id_.size());
-            constexpr uintptr_t kMaxAddr = std::numeric_limits<uintptr_t>::max();
+        if (rebuild_sorted_) {
+            sorted_.clear();
+            sorted_.reserve(key_to_id_.size());
             for (const Entry& e : pool_) {
                 if (e.lo < e.hi) {
-                    const uintptr_t aligned_lo = e.lo & ~(kHullPage - 1);
-                    const uintptr_t aligned_hi = (e.hi > kMaxAddr - (kHullPage - 1))
-                                                     ? kMaxAddr
-                                                     : ((e.hi + kHullPage - 1) & ~(kHullPage - 1));
-                    hulls_.emplace_back(aligned_lo, aligned_hi);
+                    sorted_.push_back(aligned(e.lo, e.hi));
                 }
             }
-            std::sort(hulls_.begin(), hulls_.end());
-            size_t out_n = 0;
-            for (const Range& r : hulls_) {
-                if (out_n != 0) {
-                    const uintptr_t prev_hi = hulls_[out_n - 1].second;
-                    if (r.first <= prev_hi || r.first - prev_hi <= kHullGap) {
-                        hulls_[out_n - 1].second = std::max(prev_hi, r.second);
-                        continue;
-                    }
+            std::sort(sorted_.begin(), sorted_.end());
+            rebuild_sorted_ = false;
+        } else if (!pending_add_.empty() || !pending_remove_.empty()) {
+            // sorted_ + added - removed (multisets): every removed range is in sorted_ or was added.
+            std::sort(pending_add_.begin(), pending_add_.end());
+            std::sort(pending_remove_.begin(), pending_remove_.end());
+            merge_scratch_.clear();
+            merge_scratch_.reserve(sorted_.size() + pending_add_.size());
+            std::merge(sorted_.begin(), sorted_.end(), pending_add_.begin(), pending_add_.end(),
+                       std::back_inserter(merge_scratch_));
+            sorted_.clear();
+            std::set_difference(merge_scratch_.begin(), merge_scratch_.end(), pending_remove_.begin(),
+                                pending_remove_.end(), std::back_inserter(sorted_));
+        }
+        pending_add_.clear();
+        pending_remove_.clear();
+        hulls_.clear();
+        hulls_.reserve(sorted_.size());
+        for (const Range& r : sorted_) {
+            if (!hulls_.empty()) {
+                const uintptr_t prev_hi = hulls_.back().second;
+                if (r.first <= prev_hi || r.first - prev_hi <= kHullGap) {
+                    hulls_.back().second = std::max(prev_hi, r.second);
+                    continue;
                 }
-                hulls_[out_n++] = r;
             }
-            hulls_.resize(out_n);
+            hulls_.push_back(r);
         }
         hulls_dirty_ = false;
     }

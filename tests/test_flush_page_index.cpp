@@ -304,6 +304,26 @@ void test_model_fuzz() {
             for (const auto& [mk, r] : model) {
                 CHECK(ranges_cover(h, r.first, r.second));
             }
+            // #663: the merged (incremental) hulls equal sorting every range again: page-aligned, then
+            // runs at most kHullGap apart joined.
+            std::vector<Range> ref;
+            for (const auto& [mk, r] : model) {
+                const uintptr_t hi_aligned = r.second > ~uintptr_t{0} - (HostPageIndex::kHullPage - 1)
+                                                 ? ~uintptr_t{0}
+                                                 : (r.second + HostPageIndex::kHullPage - 1) & ~(HostPageIndex::kHullPage - 1);
+                ref.emplace_back(r.first & ~(HostPageIndex::kHullPage - 1), hi_aligned);
+            }
+            std::sort(ref.begin(), ref.end());
+            std::vector<Range> want_hulls;
+            for (const Range& r : ref) {
+                if (!want_hulls.empty() && (r.first <= want_hulls.back().second ||
+                                            r.first - want_hulls.back().second <= HostPageIndex::kHullGap)) {
+                    want_hulls.back().second = std::max(want_hulls.back().second, r.second);
+                } else {
+                    want_hulls.push_back(r);
+                }
+            }
+            CHECK(h == want_hulls);
         }
     }
 }

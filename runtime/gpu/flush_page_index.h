@@ -69,9 +69,20 @@ private:
     std::unordered_map<uintptr_t, std::vector<BucketItem>> by_granule_;  // granule number -> items touching it
     mutable std::vector<Range> hulls_;
     mutable bool hulls_dirty_ = false;
+    // #663: hulls() kept up to date by merging, not re-sorting every range at each flush. sorted_ is
+    // the page-aligned ranges of the live entries (a multiset, sorted) as of the last hulls(); the
+    // aligned ranges added and removed since are applied with one linear merge (O(n + k log k)).
+    // A backlog larger than the index (hulls() not asked for meanwhile) rebuilds from the pool.
+    mutable std::vector<Range> sorted_;
+    mutable std::vector<Range> pending_add_;
+    mutable std::vector<Range> pending_remove_;
+    mutable std::vector<Range> merge_scratch_;
+    mutable bool rebuild_sorted_ = false;
     mutable uint64_t visit_gen_ = 0;
 
     uint64_t next_visit_gen() const;
+    static Range aligned(uintptr_t lo, uintptr_t hi);
+    void note_hull_change(const Range* removed, const Range* added);
     void unlink(uint32_t id, uintptr_t lo, uintptr_t hi);
 };
 
