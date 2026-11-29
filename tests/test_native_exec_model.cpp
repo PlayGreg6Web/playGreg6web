@@ -1513,9 +1513,17 @@ void test_view_alias_model() {
     CHECK(f.fit == ViewFit::Same);
     f = fit_view_to_entry(1, 6, 0, 0, 0, 2);  // default 2d-array view, 2d entry: slice 0
     CHECK(f.fit == ViewFit::Coerced && f.dim == 2 && f.layer_count == 1);
-    f = fit_view_to_entry(2, 1, 6, 0, 0, 2);  // a 3d texture is never touched
-    CHECK(f.fit == ViewFit::Same);
-    f = fit_view_to_entry(1, 6, 5, 0, 6, 6);  // neither is a 3d entry
+    f = fit_view_to_entry(2, 1, 0, 0, 0, 2);  // default (3d) view of a volume, 2d entry: no 2d view of a 3d texture
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(2, 1, 6, 0, 0, 3);  // nor a 2d-array one
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(2, 1, 0, 0, 0, 6);  // a volume meeting a 3d entry is left as it is
+    CHECK(f.fit == ViewFit::Same && f.dim == 0);
+    f = fit_view_to_entry(1, 6, 5, 0, 6, 6);  // no 3d view of a 2d texture
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(0, 1, 0, 0, 0, 6);  // nor of a 1d one
+    CHECK(f.fit == ViewFit::Unfixable);
+    f = fit_view_to_entry(0, 1, 0, 0, 0, 1);  // 1d entries are not constrained
     CHECK(f.fit == ViewFit::Same);
 
     // view range vs the texture's layers / mips

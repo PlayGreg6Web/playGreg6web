@@ -650,6 +650,7 @@ struct SetBindGroup2Cmd {
     std::vector<uint32_t> offsets;
     uint32_t bind_group_id = 0;
     bool invalid = false;  // Dawn rejected the group at creation: never encoded, its draws / dispatches are skipped
+    bool view_dim_dummy = false;  // an entry is its dummy (no view of the texture has the entry's dimension)
     std::shared_ptr<BgDesc> desc;  // the recorded descriptor at packet time (the layout:'auto' remap reads it)
     std::shared_ptr<const BgUsage> usage;  // its storage-capable resources (null: none)
 };
@@ -991,6 +992,9 @@ struct NativeExecutor::Impl {
     // Bind groups (by id) Dawn rejected at creation: never encoded; the draws / dispatches they were set
     // for are skipped (Encoder::invalid_binds).
     std::unordered_set<uint32_t> invalid_bind_group_ids;
+    // Bind groups (by id) with an entry bound as its dummy because no view of the texture has the layout
+    // entry's dimension: the draws / dispatches using them are counted per pipeline (view_dim_dummy_pipelines).
+    std::unordered_set<uint32_t> view_dim_dummy_bg_ids;
     std::shared_ptr<WgslPack> pack;  // shared with the shader workers
     // Shader workers (live mode, shader_workers.h) and the pipelines waiting for their shaders: the
     // packet (with the pipeline layout as it was at packet time and the shader entries) is replayed
@@ -3144,6 +3148,7 @@ struct NativeExecutor::Impl {
         error_render_pipe = nullptr;
         error_compute_pipe = nullptr;
         invalid_bind_group_ids.clear();
+        view_dim_dummy_bg_ids.clear();
         reflected_render.clear();
         reflected_compute.clear();
         manifest_bgls.clear();
@@ -7565,6 +7570,7 @@ struct NativeExecutor::Impl {
         while (ordered < rec.entries.size() && rec.entries[ordered].binding > rec.entries[ordered - 1].binding) ++ordered;
         // Bindings seen so far (duplicates): a bit per binding below 256, a scan of the entries above.
         uint64_t seen[4] = {};
+        bool view_dim_dummied = false;  // an entry got its dummy: no view of the texture has the entry's dimension
         for (uint32_t i = 0; i < h.entry_count; ++i) {
             const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
             if (e.binding < 256) {
@@ -7769,7 +7775,10 @@ struct NativeExecutor::Impl {
                     // match the expected dimension"): a cube-array view of a BC texture meeting a 2d entry becomes a
                     // single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array view, ... (cached per
                     // texture / dimension / range by texture_view).
-                    if (!kind_mismatch && le && (le->kind == 2 || le->kind == 3) && !t.promoted_1d && !t.bc3d_fallback) {
+                    // No view of the texture has the entry's dimension (a volume meeting a texture_2d entry, a cube
+                    // entry over < 6 layers): the entry's dummy, so the group (and its draws) stay valid.
+                    bool dim_unfixable = false;
+                    if (!kind_mismatch && le && (le->kind == 2 || le->kind == 3) && !t.promoted_1d) {
                         const uint8_t entry_dim = le->kind == 3 && (le->view_dim == 4 || le->view_dim == 5) ? 3 : le->view_dim;
                         const EntryViewFit vf = fit_view_to_entry(t.geom.dimension, t.geom.depth_or_layers, ev.dimension,
                                                                   ev.base_array_layer, ev.array_layer_count, entry_dim);
@@ -7780,13 +7789,22 @@ struct NativeExecutor::Impl {
                             ++stats.view_dim_coerced;
                         } else if (vf.fit == ViewFit::Unfixable) {
                             ++stats.view_dim_unfixable;
+                            dim_unfixable = true;
+                            view_dim_dummied = true;
+                            const uint8_t tex_vdim = t.geom.dimension == 2 ? 6
+                                                     : ev.dimension ? ev.dimension
+                                                     : t.geom.dimension == 0 ? 1
+                                                     : t.geom.depth_or_layers > 1 ? 3 : 2;
+                            const std::string kind = std::string(reflect::view_dim_name(tex_vdim)) + "->" + reflect::view_dim_name(entry_dim);
+                            if (stats.view_dim_unfixable_kinds.size() < 16 || stats.view_dim_unfixable_kinds.count(kind))
+                                ++stats.view_dim_unfixable_kinds[kind];
                         }
                     }
                     uint8_t tex_format = ev.format ? ev.format : t.geom.format;
                     uint8_t rec_format = 0;  // the descriptor's textureFormat (0 = unknown)
                     if (ev.format && t.bc3d_fallback && format_is_bc(ev.format)) tex_format = t.geom.format;
                     rec_format = tex_format;
-                    if (!kind_mismatch && le && le->kind == 3 && tex_format) {
+                    if (!kind_mismatch && !dim_unfixable && le && le->kind == 3 && tex_format) {
                         const StorageResolution sr = resolve_storage_format(tex_format, features);
                         if (!sr.supported || !sr.storage_format) {
                             use_dummy(*le);
@@ -7808,11 +7826,11 @@ struct NativeExecutor::Impl {
                         if (have && rec_real)
                             tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite,
                                     rec_format);
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format &&
+                    } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                                integer_sample_type_mismatch(le->subtype, tex_format)) {
                         ++stats.bind_group_sample_type_dummies;
                         use_dummy(*le);
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format &&
+                    } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format &&
                                unfilterable_float_mismatch(le->subtype, tex_format, features.float32_filterable)) {
                         // norm16: a float copy (norm16_twin); the dummy only when no twin can exist
                         const uint32_t nc = norm16_components(tex_format);
@@ -7838,7 +7856,7 @@ struct NativeExecutor::Impl {
                                              (unsigned)e.view.base_array_layer, (unsigned)e.view.array_layer_count);
                             use_dummy(*le);
                         }
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format && format_is_depth(tex_format) &&
+                    } else if (!kind_mismatch && !dim_unfixable && le && le->kind == 2 && tex_format && format_is_depth(tex_format) &&
                                pick_depth_read(le->subtype, le->multisampled, tex_format, ev.aspect,
                                                t.sample_count, t.geom.dimension, features.float32_filterable) !=
                                    DepthRead::Direct) {
@@ -7864,16 +7882,17 @@ struct NativeExecutor::Impl {
                         if (pe.view) {
                             rec_real = true;
                             rh.view = pe.view;
-                            if (kind_mismatch) use_dummy(*le);
+                            const bool as_dummy = kind_mismatch || dim_unfixable;
+                            if (as_dummy) use_dummy(*le);
                             else have = true;
                             if (t.usage & 0x8u) {
                                 tex_use(t, e.view, false, UseKind::Sampled, tex_format);
                                 // bound as a dummy here: the record only serves the remap (BgHandles::tex_use)
-                                remap_only_use = !(have && !kind_mismatch && le && le->kind == 2);
+                                remap_only_use = !(have && !as_dummy && le && le->kind == 2);
                             }
                         }
                     }
-                    pe.tex_writable = !kind_mismatch && le && le->kind == 3 && le->subtype != 1;
+                    pe.tex_writable = !kind_mismatch && !dim_unfixable && le && le->kind == 3 && le->subtype != 1;
                     if (rec_real) {
                         if (!kind_mismatch && le && le->kind == 3) rm.kind = WgslBindingKind::StorageTexture;
                         else if (!kind_mismatch && le && le->kind == 2) rm.kind = WgslBindingKind::Texture;
@@ -7964,6 +7983,8 @@ struct NativeExecutor::Impl {
             }, tex_w);
         }
         bg_descs[h.id] = std::move(desc);
+        if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
+        else view_dim_dummy_bg_ids.erase(h.id);
         if (!uses.uses.empty() && !rec.over_limits) {
             auto u = std::make_shared<BgUsage>();
             u->m = std::move(uses);
@@ -8099,6 +8120,7 @@ struct NativeExecutor::Impl {
         c.bind_group = it->second;
         c.bind_group_id = h.bind_group_id;
         c.invalid = invalid_bind_group_ids.count(h.bind_group_id) != 0;
+        c.view_dim_dummy = view_dim_dummy_bg_ids.count(h.bind_group_id) != 0;
         if (auto dit = bg_descs.find(h.bind_group_id); dit != bg_descs.end()) c.desc = dit->second;
         if (auto uit = bg_usage.find(h.bind_group_id); uit != bg_usage.end()) c.usage = uit->second;
         for (uint32_t i = 0; i < h.dynamic_offset_count; ++i) c.offsets.push_back(read_payload<uint32_t>(p, 16 + size_t{i} * 4));
@@ -8315,6 +8337,7 @@ struct NativeExecutor::Impl {
         // Groups whose last SetBindGroup named an invalid bind group (bit = group): not encoded, and every
         // draw / dispatch is skipped until the slot is set to a valid group or the pass ends.
         uint32_t invalid_binds = 0;
+        uint32_t view_dim_binds = 0;  // groups set to a group with a view-dimension dummy (bit = group)
         // The stream's own bind groups 1..3 of the active pass, to restore after a padded pipeline's
         // draw bound its padding over them (`overridden`).
         struct StreamGroup {
@@ -8833,6 +8856,7 @@ struct NativeExecutor::Impl {
             group0_bound = false;
             bound_groups = 0;
             invalid_binds = 0;
+            view_dim_binds = 0;
             overridden = 0;
             for (auto& sg : stream_groups) sg = StreamGroup{};
             for (auto& sg : cbound) sg = StreamGroup{};
@@ -8865,7 +8889,7 @@ struct NativeExecutor::Impl {
             const uint8_t kind = rpass ? 1 : cpass ? 2 : keep_kind;
             auto w = want;
             const uint8_t wm = want_mask, bg = bound_groups;
-            const uint32_t ib_mask = invalid_binds;
+            const uint32_t ib_mask = invalid_binds, vd_mask = view_dim_binds;
             auto cb = vbs;
             auto sgs = stream_groups;
             auto ibuf = ib;
@@ -8890,6 +8914,7 @@ struct NativeExecutor::Impl {
             dirty_binds = wm;
             bound_groups = bg;
             invalid_binds = ib_mask;
+            view_dim_binds = vd_mask;
             stream_groups = std::move(sgs);
             group0_bound = g0;
             if (kind == 1) {
@@ -9421,6 +9446,10 @@ struct NativeExecutor::Impl {
             if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
+            if (e.view_dim_binds) {
+                auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
+                note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
+            }
             if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
             if (!options.dump_targets_at.empty()) dump_note_work(e, true);
             note_sub_dispatch(e.active_compute, uint64_t{x} * y * z, false);
@@ -9463,7 +9492,11 @@ struct NativeExecutor::Impl {
                 if ((e.rpass || e.cpass || e.keep_kind) && bg->group < 32) e.invalid_binds |= 1u << bg->group;
                 return;
             }
-            if (bg->group < 32) e.invalid_binds &= ~(1u << bg->group);
+            if (bg->group < 32) {
+                e.invalid_binds &= ~(1u << bg->group);
+                if (bg->view_dim_dummy) e.view_dim_binds |= 1u << bg->group;
+                else e.view_dim_binds &= ~(1u << bg->group);
+            }
             if (bg->group == 0 && remap_set_group0(e, *bg)) return;  // layout:'auto' remap
             if (!e.rpass && !e.cpass) return;  // `if (!ctl.pass) return`
             if (!bg->bind_group) {  // a group of an over-limit layout: only a fitted pipeline can use it (remap)
@@ -11687,8 +11720,17 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 return false;
             }
             bind_fit_dummies(e, it->second.fit);
+            if (e.view_dim_binds) note_view_dim_dummy(it->second.vs_hash, it->second.fs_hash);
         }
         return true;
+    }
+
+    // A draw / dispatch that bound a view-dimension dummy, by its stage hashes (fs 0: a compute pipeline).
+    void note_view_dim_dummy(uint64_t vs, uint64_t fs) {
+        ++stats.view_dim_dummy_uses;
+        const auto key = std::make_pair(vs, fs);
+        if (stats.view_dim_dummy_pipelines.size() < 64 || stats.view_dim_dummy_pipelines.count(key))
+            ++stats.view_dim_dummy_pipelines[key];
     }
 
     void present() {
@@ -12535,6 +12577,30 @@ std::string NativeExecutor::stats_json() const {
     num("bind_group_depth_layout_dummies", st.bind_group_depth_layout_dummies);
     num("view_dim_coerced", st.view_dim_coerced);
     num("view_dim_unfixable", st.view_dim_unfixable);
+    j += "\"view_dim_unfixable_kinds\": {";
+    {
+        bool first = true;
+        for (const auto& [k, v] : st.view_dim_unfixable_kinds) {
+            j += (first ? "\"" : ", \"") + k + "\": " + std::to_string(v);
+            first = false;
+        }
+    }
+    j += "}, ";
+    num("view_dim_dummy_uses", st.view_dim_dummy_uses);
+    j += "\"view_dim_dummy_pipelines\": [";
+    {
+        std::vector<std::pair<std::pair<uint64_t, uint64_t>, uint64_t>> top(st.view_dim_dummy_pipelines.begin(),
+                                                                            st.view_dim_dummy_pipelines.end());
+        std::sort(top.begin(), top.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        for (size_t i = 0; i < top.size(); ++i) {
+            char b[128];
+            std::snprintf(b, sizeof b, "%s{\"vs\": \"0x%016llx\", \"fs\": \"0x%016llx\", \"uses\": %llu}", i ? ", " : "",
+                          static_cast<unsigned long long>(top[i].first.first),
+                          static_cast<unsigned long long>(top[i].first.second), static_cast<unsigned long long>(top[i].second));
+            j += b;
+        }
+    }
+    j += "], ";
     num("view_layers_clamped", st.view_layers_clamped);
     num("view_mips_clamped", st.view_mips_clamped);
     num("view_range_unfixable", st.view_range_unfixable);

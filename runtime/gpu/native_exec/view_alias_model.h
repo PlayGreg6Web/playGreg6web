@@ -16,7 +16,8 @@ namespace playgta6::gpu::native_exec {
 enum class ViewFit : uint8_t {
     Same,       // the view already has the entry's dimension (or the entry does not constrain it)
     Coerced,    // dim / layer range rewritten to the entry's dimension
-    Unfixable,  // the texture cannot give that dimension (a cube entry over fewer than 6 layers, ...)
+    Unfixable,  // the texture cannot give that dimension (a cube entry over fewer than 6 layers, a 3d texture
+                // meeting a 2d entry, ...)
 };
 
 struct EntryViewFit {
@@ -34,7 +35,11 @@ inline EntryViewFit fit_view_to_entry(uint8_t tex_dim, uint32_t tex_layers, uint
     r.dim = view_dim;
     r.base_layer = base_layer;
     r.layer_count = layer_count;
-    if (entry_dim < 2 || entry_dim > 5 || tex_dim != 1) return r;  // 3d / 1d entries and textures: untouched
+    // No view of a 3d texture is 2d / 2d-array / cube, and no view of a 1d / 2d texture is 3d (a title SRV of a
+    // volume meeting a texture_2d WGSL binding): the entry gets its dummy, the group stays valid.
+    if (tex_dim == 2 && entry_dim >= 2 && entry_dim <= 5) { r.fit = ViewFit::Unfixable; return r; }
+    if (tex_dim != 2 && entry_dim == 6) { r.fit = ViewFit::Unfixable; return r; }
+    if (entry_dim < 2 || entry_dim > 5 || tex_dim != 1) return r;  // 1d entries and textures: untouched
     const uint8_t eff = view_dim ? view_dim : (tex_layers > 1 ? 3 : 2);
     if (eff == entry_dim) return r;
     const uint32_t avail = tex_layers > base_layer ? tex_layers - base_layer : 0;
