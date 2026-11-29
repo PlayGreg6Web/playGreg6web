@@ -8,7 +8,8 @@
         [--capture-frames [DIR]] [--capture-interval-sec SEC] [--mp4] [--mp4-fps FPS]
         [--mp4-skip-black] [--hide-hud] [--hold-until-visible auto|on|off]
         [--baseline NAME|DIR]
-        [--input-script PRESET] [--shader-stage-dir DIR] [--stream-shaders] [--stream-threshold-mb MB]
+        [--input-script PRESET] [--shader-stage-dir DIR] [--stream-shaders | --no-stream-shaders]
+        [--stream-threshold-mb MB] [--low-ram | --no-low-ram] [--pthread-pool-size N]
         [--boot-options JSON|FILE] [--report-to-log] [--max-wall-ms MS] [--dump-pipelines]
         [--quiet-server] [--warm-boot-check] [--warm-duration-s N]
 
@@ -63,6 +64,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import hashlib
 import http.client
 import io
@@ -132,6 +134,16 @@ DEFAULT_FPS_WINDOW_MS = 5000.0
 DEFAULT_FPS_RAMP_FRACTION = 0.2
 DEFAULT_FPS_MAX_RAMP_MS = 30000.0
 TARGET_FPS_THRESHOLD = 30.0
+
+LOW_RAM_THRESHOLD_GB = 20.0
+LOW_RAM_V8_JS_FLAGS: tuple[str, ...] = (
+    "--wasm-lazy-compilation",
+    "--wasm-lazy-validation",
+    "--no-wasm-tier-up",
+)
+LOW_RAM_PTHREAD_POOL_SIZE = 4
+LOW_RAM_MAX_BUILD_JOBS = 2
+LOW_RAM_MAX_LINK_JOBS = 1
 
 COPY_CHUNK_BYTES = 256 * 1024
 
@@ -703,6 +715,234 @@ def terminate_process(proc: Any, wait_s: float = 5.0) -> int | None:
 
 
 # ---------------------------------------------------------------------------
+# 16 GB low-RAM browser mode helpers (#2393, Refs #1077)
+# ---------------------------------------------------------------------------
+
+
+_MEMINFO_TOTAL_RE = re.compile(
+    r"^\s*MemTotal:\s*(\d+)\s*(kB|KB|KiB|MB|MiB|GB|GiB|B)?\b",
+    re.MULTILINE | re.IGNORECASE,
+)
+
+
+class _WinMemoryStatusEx(ctypes.Structure):
+    _fields_ = [
+        ("dwLength", ctypes.c_ulong),
+        ("dwMemoryLoad", ctypes.c_ulong),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _parse_proc_meminfo_gb(text: str) -> float | None:
+    """Parse `MemTotal` from Linux `/proc/meminfo` text into GiB."""
+    match = _MEMINFO_TOTAL_RE.search(text)
+    if not match:
+        return None
+    try:
+        raw_val = int(match.group(1))
+    except ValueError:
+        return None
+    if raw_val <= 0:
+        return None
+    unit = (match.group(2) or "kB").lower()
+    if unit == "b":
+        gb = raw_val / float(1024 ** 3)
+    elif unit in ("kb", "kib"):
+        gb = raw_val / float(1024 * 1024)
+    elif unit in ("mb", "mib"):
+        gb = raw_val / 1024.0
+    elif unit in ("gb", "gib"):
+        gb = float(raw_val)
+    else:
+        return None
+    return round(gb, 2)
+
+
+def detect_host_ram_gb(
+    *,
+    platform: str | None = None,
+    meminfo_path: Path | str | None = None,
+    sysctl_fn: Callable[[Sequence[str]], bytes | str | None] | None = None,
+) -> float | None:
+    """Detect total physical host RAM in GiB using stdlib only; return None if unavailable."""
+    plat = (platform if platform is not None else sys.platform).lower()
+    try:
+        if plat == "win32":
+            windll = getattr(ctypes, "windll", None)
+            if windll is None:
+                return None
+            kernel32 = getattr(windll, "kernel32", None)
+            if kernel32 is None:
+                return None
+            status = _WinMemoryStatusEx()
+            status.dwLength = ctypes.sizeof(_WinMemoryStatusEx)
+            if not kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            if status.ullTotalPhys <= 0:
+                return None
+            return round(status.ullTotalPhys / float(1024 ** 3), 2)
+        if plat.startswith("linux"):
+            path = Path(meminfo_path) if meminfo_path is not None else Path("/proc/meminfo")
+            if not path.is_file():
+                return None
+            return _parse_proc_meminfo_gb(path.read_text(encoding="utf-8", errors="replace"))
+        if plat == "darwin":
+            if sysctl_fn is not None:
+                raw = sysctl_fn(["sysctl", "-n", "hw.memsize"])
+            else:
+                raw = subprocess.check_output(["sysctl", "-n", "hw.memsize"], timeout=2.0)
+            if raw is None:
+                return None
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            total_bytes = int(text.strip())
+            if total_bytes <= 0:
+                return None
+            return round(total_bytes / float(1024 ** 3), 2)
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+        return None
+    return None
+
+
+def resolve_low_ram_mode(
+    explicit_low_ram: bool | None,
+    *,
+    smoke: bool = False,
+    host_ram_gb: float | None = None,
+    ram_detector: Callable[[], float | None] | None = None,
+    threshold_gb: float = LOW_RAM_THRESHOLD_GB,
+) -> tuple[bool, str, float | None]:
+    """Resolve effective 16 GB low-RAM browser mode, reason, and detected host RAM (GiB)."""
+    detected = host_ram_gb
+    if detected is None and explicit_low_ram is None and not smoke:
+        detector = ram_detector if ram_detector is not None else detect_host_ram_gb
+        try:
+            detected = detector()
+        except Exception:
+            detected = None
+    if explicit_low_ram is True:
+        return True, "explicit --low-ram", detected
+    if explicit_low_ram is False:
+        return False, "disabled via --no-low-ram", detected
+    if smoke:
+        return False, "smoke mode (auto low-RAM skipped)", detected
+    if detected is not None and math.isfinite(detected) and detected > 0.0 and detected <= threshold_gb:
+        return True, f"auto-detected {detected:.1f} GB host RAM <= {threshold_gb:.0f} GB", detected
+    if detected is not None and math.isfinite(detected) and detected > 0.0:
+        return False, f"host RAM {detected:.1f} GB > {threshold_gb:.0f} GB", detected
+    return False, "host RAM unknown", None
+
+
+def is_streamable_wgpk_v2_pack(pack: Path | None) -> bool:
+    """Return True when `pack` is a valid WGPK v2 pack with a sibling `.reflect.json` sidecar."""
+    if pack is None or not pack.is_file():
+        return False
+    try:
+        with pack.open("rb") as fh:
+            header = fh.read(16)
+        if len(header) < 16:
+            return False
+        magic, version, _count, _flags = struct.unpack("<4sIII", header)
+    except (OSError, struct.error):
+        return False
+    if magic != b"WGPK" or version != 2:
+        return False
+    sidecar_primary = Path(str(pack) + ".reflect.json")
+    if sidecar_primary.is_file():
+        return True
+    sidecar_alt = pack.with_suffix(".reflect.json")
+    return sidecar_alt != sidecar_primary and sidecar_alt.is_file()
+
+
+def merge_chrome_js_flags(chrome_args: Sequence[str], extra_js_flags: Sequence[str]) -> list[str]:
+    """Merge V8 `--js-flags=...` entries into `chrome_args` without duplicating flags.
+
+    Preserves existing `--js-flags=...` (or two-token `--js-flags ...`) flags in order,
+    consolidates multiple `--js-flags` flags into a single argument so Chrome honors all
+    of them, and inserts before trailing positional URL arguments when adding anew.
+    """
+    extras: list[str] = []
+    for raw in extra_js_flags:
+        for tok in str(raw).split():
+            if tok and tok not in extras:
+                extras.append(tok)
+    if not extras:
+        return list(chrome_args)
+
+    out: list[str] = []
+    merged_tokens: list[str] = []
+    first_js_flags_idx: int | None = None
+    idx = 0
+    args_list = [str(a) for a in chrome_args]
+    while idx < len(args_list):
+        arg = args_list[idx]
+        if arg.startswith("--js-flags="):
+            if first_js_flags_idx is None:
+                first_js_flags_idx = len(out)
+                out.append("")  # placeholder replaced after merging
+            for tok in arg[len("--js-flags="):].split():
+                if tok and tok not in merged_tokens:
+                    merged_tokens.append(tok)
+            idx += 1
+            continue
+        if arg == "--js-flags" and idx + 1 < len(args_list):
+            if first_js_flags_idx is None:
+                first_js_flags_idx = len(out)
+                out.append("")  # placeholder replaced after merging
+            for tok in args_list[idx + 1].split():
+                if tok and tok not in merged_tokens:
+                    merged_tokens.append(tok)
+            idx += 2
+            continue
+        out.append(arg)
+        idx += 1
+
+    for tok in extras:
+        if tok not in merged_tokens:
+            merged_tokens.append(tok)
+    combined = f"--js-flags={' '.join(merged_tokens)}"
+
+    if first_js_flags_idx is not None:
+        out[first_js_flags_idx] = combined
+        return out
+
+    # Insert before trailing positional URL argument(s) (e.g. "about:blank", "http://...")
+    insert_at = len(out)
+    while insert_at > 1 and not out[insert_at - 1].startswith("-"):
+        insert_at -= 1
+    out.insert(insert_at, combined)
+    return out
+
+
+def format_low_ram_banner(
+    *,
+    reason: str,
+    js_flags: Sequence[str],
+    pthread_pool_size: int | None,
+    jobs: int,
+    link_jobs: int | None,
+    stream_shaders: bool,
+) -> str:
+    """Format a sanitized one-line `[low-ram]` summary banner."""
+    parts = [
+        f"v8={' '.join(js_flags)}",
+        f"pthread_pool={pthread_pool_size}" if pthread_pool_size is not None else "pthread_pool=default",
+        f"jobs={jobs}" + (f"/link={link_jobs}" if link_jobs is not None else ""),
+        f"streamShaders={'1' if stream_shaders else '0'}",
+        "ramProfile=low",
+    ]
+    return sanitize_text(
+        f"[low-ram] enabled ({reason}): {', '.join(parts)} "
+        "(100% lossless; opt out with --no-low-ram / -NoLowRam)"
+    )
+
+
+# ---------------------------------------------------------------------------
 # Staleness & build planning
 # ---------------------------------------------------------------------------
 
@@ -790,6 +1030,9 @@ def make_build_plan(
     lift_cache_keep: int = lift_cache.LIFT_CACHE_KEEP,
     shard_cache: Path | None = None,
     shard_cache_bytes: int = 0,
+    low_ram: bool = False,
+    pthread_pool_size: int | None = None,
+    link_jobs: int | None = None,
 ) -> tuple[Plan, Path]:
     """Compute the staleness build plan for browser Wasm64 artifacts.
 
@@ -972,6 +1215,20 @@ def make_build_plan(
             "--strip",
             "--no-link-opt",
         ]
+        effective_link_jobs = (
+            link_jobs if link_jobs is not None else (LOW_RAM_MAX_LINK_JOBS if low_ram else None)
+        )
+        if effective_link_jobs is not None:
+            if isinstance(effective_link_jobs, bool) or effective_link_jobs < 1:
+                raise RunnerError("--link-jobs must be >= 1")
+            wasm_cmd += ["--link-jobs", str(effective_link_jobs)]
+        effective_pthread_pool = (
+            pthread_pool_size if pthread_pool_size is not None else (LOW_RAM_PTHREAD_POOL_SIZE if low_ram else None)
+        )
+        if effective_pthread_pool is not None:
+            if isinstance(effective_pthread_pool, bool) or effective_pthread_pool < 1:
+                raise RunnerError("--pthread-pool-size must be >= 1")
+            wasm_cmd += ["--pthread-pool-size", str(effective_pthread_pool)]
         plan.add("guest_wasm", wasm_reason, wasm_cmd)
 
     return plan, runtime_lib
@@ -1362,6 +1619,7 @@ def build_target_url(
     hold_until_visible: str | None = None,
     dump_pipelines: bool = False,
     allow_dump_writes: bool = False,
+    low_ram: bool = False,
 ) -> str:
     """Construct the local browser boot URL with sanitized query parameters."""
     params: list[tuple[str, str]] = []
@@ -1387,6 +1645,8 @@ def build_target_url(
         params.append(("allowDumpWrites", "1"))
     elif allow_dump_writes:
         params.append(("allowDumpWrites", "1"))
+    if low_ram:
+        params.append(("ramProfile", "low"))
     base = f"http://{host}:{port}/"
     if not params:
         return base
@@ -1841,6 +2101,8 @@ def build_chrome_args(
     cdp_port: int,
     headless: bool,
     initial_url: str = "about:blank",
+    low_ram: bool = False,
+    extra_js_flags: Sequence[str] = (),
 ) -> list[str]:
     """Construct deterministic Chrome launch flags for WebGPU + CDP testing."""
     cmd = [
@@ -1860,6 +2122,13 @@ def build_chrome_args(
         cmd.append("--headless=new")
         cmd.append("--force-device-scale-factor=1")
     cmd.append(initial_url)
+    js_flags: list[str] = []
+    if low_ram:
+        js_flags.extend(LOW_RAM_V8_JS_FLAGS)
+    if extra_js_flags:
+        js_flags.extend(extra_js_flags)
+    if js_flags:
+        cmd = merge_chrome_js_flags(cmd, js_flags)
     return cmd
 
 
@@ -2577,6 +2846,7 @@ class BrowserSessionResult:
     input_script: str | None = None
     stream_shaders: bool = False
     stream_threshold_mb: float | None = None
+    low_ram: bool = False
     boot_options: dict[str, Any] | None = None
     gpu_adapter: str | None = None
     first_visible_frame_s: float | None = None
@@ -5064,6 +5334,7 @@ def run_browser_session(
     input_script: str | None = None,
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
+    low_ram: bool = False,
     boot_options: Mapping[str, Any] | None = None,
     dump_pipelines: bool = False,
     allow_dump_dir: Path | None = None,
@@ -5115,6 +5386,7 @@ def run_browser_session(
         hide_hud=effective_hide_hud,
         hold_until_visible=clean_hold_until_visible,
         dump_pipelines=effective_dump_pipelines,
+        low_ram=bool(low_ram),
     )
 
     if capture_frames_dir is not None:
@@ -5161,6 +5433,7 @@ def run_browser_session(
         dump_pipelines=effective_dump_pipelines,
         stream_shaders=bool(stream_shaders or clean_threshold_mb is not None),
         stream_threshold_mb=clean_threshold_mb,
+        low_ram=bool(low_ram),
         boot_options=dict(boot_options) if boot_options is not None else None,
         capture_frames_enabled=want_frames,
         capture_frames_dir=repo_relative_label(frames_dir, repo) if want_frames else None,
@@ -5229,6 +5502,7 @@ def run_browser_session(
             cdp_port=cdp_port,
             headless=headless,
             initial_url="about:blank",
+            low_ram=bool(low_ram),
         )
 
         if want_frames:
@@ -5793,6 +6067,7 @@ def build_boot_report(
     input_script: str | None = None,
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
+    low_ram: bool = False,
     boot_options: Mapping[str, Any] | None = None,
     warm_boot: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -6113,6 +6388,7 @@ def build_telemetry_payload(
     input_script: str | None = None,
     stream_shaders: bool = False,
     stream_threshold_mb: float | None = None,
+    low_ram: bool = False,
     boot_options: Mapping[str, Any] | None = None,
     hide_hud: bool = False,
     hold_until_visible: str | None = None,
@@ -6770,7 +7046,41 @@ def build_arg_parser() -> argparse.ArgumentParser:
     head_group.add_argument("--headless", dest="headless", action="store_true", default=True, help="launch Chrome headless (default)")
     head_group.add_argument("--headed", dest="headless", action="store_false", help="launch Chrome with a visible window")
     p.add_argument("--chrome", type=Path, help="Chrome/Chromium/Edge binary (default $CHROME_PATH or auto-discover)")
-    p.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="parallel build jobs")
+    p.add_argument(
+        "-j",
+        "--jobs",
+        type=int,
+        default=None,
+        help=f"parallel build jobs (default CPU count; capped to {LOW_RAM_MAX_BUILD_JOBS} in low-RAM mode when unset)",
+    )
+    p.add_argument(
+        "--pthread-pool-size",
+        type=int,
+        default=None,
+        metavar="N",
+        help=(
+            "override Emscripten -sPTHREAD_POOL_SIZE=N passed to build_guest_wasm.py "
+            f"(must be >= 1; low-RAM mode caps to {LOW_RAM_PTHREAD_POOL_SIZE} when unset)"
+        ),
+    )
+    low_ram_group = p.add_mutually_exclusive_group()
+    low_ram_group.add_argument(
+        "--low-ram",
+        dest="low_ram",
+        action="store_true",
+        default=None,
+        help=(
+            f"force 16 GB low-RAM browser mode ON (V8 lazy/no-tier-up Wasm flags, bounded pthread pool={LOW_RAM_PTHREAD_POOL_SIZE} "
+            f"& build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; "
+            f"auto-enabled in real-game mode when host RAM <= {LOW_RAM_THRESHOLD_GB:.0f} GB)"
+        ),
+    )
+    low_ram_group.add_argument(
+        "--no-low-ram",
+        dest="low_ram",
+        action="store_false",
+        help=f"force 16 GB low-RAM browser mode OFF (disables <= {LOW_RAM_THRESHOLD_GB:.0f} GB host RAM auto-detection)",
+    )
     p.add_argument("--trust-build", action="store_true", help="skip build staleness checks and use existing artifacts")
     p.add_argument("--rebuild", action="store_true", help="force rebuilding all real-game stages")
     p.add_argument("--no-build", action="store_true", help="fail instead of building any stale stage")
@@ -6846,10 +7156,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="stage --shader-pack here instead of <build-dir>/staged-shaders (the server serves it at /shaders/; "
         "use a separate dir for a full WGPK v2 pack so it is not mixed with another pack)",
     )
-    p.add_argument(
+    stream_group = p.add_mutually_exclusive_group()
+    stream_group.add_argument(
         "--stream-shaders",
         action="store_true",
         help="append streamShaders=1 to the target URL to enable ranged WGSL pack streaming",
+    )
+    stream_group.add_argument(
+        "--no-stream-shaders",
+        action="store_true",
+        help="disable automatic Range shader streaming (e.g. in low-RAM mode)",
     )
     p.add_argument(
         "--stream-threshold-mb",
@@ -6923,6 +7239,7 @@ def main(
     runner: CommandRunner = run_command,
     session_runner: Callable[..., BrowserSessionResult] | None = None,
     chrome_discoverer: Callable[..., Path | None] = discover_chrome,
+    ram_detector: Callable[[], float | None] | None = None,
     env: Mapping[str, str] | None = None,
     repo_root: Path = REPO_ROOT,
 ) -> int:
@@ -6942,6 +7259,7 @@ def main(
             runner=runner,
             session_runner=session_runner or run_browser_session,
             chrome_discoverer=chrome_discoverer,
+            ram_detector=ram_detector,
             env=env_map,
             repo=repo_root.resolve(),
         )
@@ -6956,6 +7274,7 @@ def _run(
     runner: CommandRunner,
     session_runner: Callable[..., BrowserSessionResult],
     chrome_discoverer: Callable[..., Path | None],
+    ram_detector: Callable[[], float | None] | None,
     env: Mapping[str, str],
     repo: Path,
 ) -> int:
@@ -6978,11 +7297,34 @@ def _run(
     quiet_server = bool(args.quiet_server)
     warm_boot_check = bool(args.warm_boot_check)
     warm_duration_override = validate_warm_duration_s(args.warm_duration_s)
-    if args.jobs < 1:
+    if args.jobs is not None and args.jobs < 1:
         raise RunnerError("--jobs must be >= 1")
+    if args.pthread_pool_size is not None and args.pthread_pool_size < 1:
+        raise RunnerError("--pthread-pool-size must be >= 1")
+
+    low_ram_enabled, low_ram_reason, host_ram_gb = resolve_low_ram_mode(
+        args.low_ram,
+        smoke=bool(args.smoke),
+        ram_detector=ram_detector,
+    )
+    default_jobs = os.cpu_count() or 1
+    if args.jobs is not None:
+        effective_jobs = int(args.jobs)
+    elif low_ram_enabled:
+        effective_jobs = max(1, min(default_jobs, LOW_RAM_MAX_BUILD_JOBS))
+    else:
+        effective_jobs = default_jobs
+    if args.pthread_pool_size is not None:
+        effective_pthread_pool_size: int | None = int(args.pthread_pool_size)
+    elif low_ram_enabled:
+        effective_pthread_pool_size = LOW_RAM_PTHREAD_POOL_SIZE
+    else:
+        effective_pthread_pool_size = None
+    effective_link_jobs: int | None = LOW_RAM_MAX_LINK_JOBS if low_ram_enabled else None
 
     input_script = validate_input_script_preset(args.input_script)
     stream_shaders = bool(args.stream_shaders)
+    no_stream_shaders = bool(args.no_stream_shaders)
     stream_threshold_mb = validate_stream_threshold_mb(args.stream_threshold_mb)
     dump_pipelines = bool(args.dump_pipelines)
     resolved_boot_options = parse_and_validate_boot_options(
@@ -7028,9 +7370,33 @@ def _run(
         exe = resolve_against_repo(env["PLAYGTA6_EXE"], repo)
     game_dir = None if args.smoke else _resolve_game_dir(args, env, repo)
     shader_pack = resolve_against_repo(args.shader_pack, repo) if args.shader_pack else None
+    if low_ram_enabled and not no_stream_shaders and not stream_shaders:
+        if shader_pack is None and not args.smoke:
+            env_v2_raw = (env.get("PLAYGTA6_NATIVE_SHADER_PACK") or "").strip()
+            if env_v2_raw:
+                env_v2_path = resolve_against_repo(env_v2_raw, repo)
+                if is_streamable_wgpk_v2_pack(env_v2_path):
+                    shader_pack = env_v2_path
+                    stream_shaders = True
+        elif shader_pack is not None and is_streamable_wgpk_v2_pack(shader_pack):
+            stream_shaders = True
     shader_stage_dir = (
         resolve_against_repo(args.shader_stage_dir, repo) if args.shader_stage_dir else build_dir / "staged-shaders"
     )
+
+    if low_ram_enabled:
+        print(
+            format_low_ram_banner(
+                reason=low_ram_reason,
+                js_flags=LOW_RAM_V8_JS_FLAGS,
+                pthread_pool_size=effective_pthread_pool_size,
+                jobs=effective_jobs,
+                link_jobs=effective_link_jobs,
+                stream_shaders=bool(stream_shaders or stream_threshold_mb is not None),
+            ),
+            file=sys.stderr,
+            flush=True,
+        )
 
     name = args.name or f"{'smoke' if args.smoke and args.preset == 'smoke' else args.preset}-{time.strftime('%Y%m%d-%H%M%S')}"
     if not re.fullmatch(r"[A-Za-z0-9._-]+", name):
@@ -7058,7 +7424,7 @@ def _run(
             exe=exe,
             game_dir=game_dir,
             runtime_lib_override=runtime_lib_override,
-            jobs=args.jobs,
+            jobs=effective_jobs,
             force=args.rebuild,
             smoke=args.smoke,
             lift_cache_dir=None if args.dry_run else lift_cache.lift_cache_dir(None, env),
@@ -7066,6 +7432,9 @@ def _run(
             shard_cache=None if args.dry_run else lift_cache.shard_cache_dir(
                 lift_cache.lift_cache_dir(None, env), env),
             shard_cache_bytes=lift_cache.shard_cache_max_bytes(env),
+            low_ram=low_ram_enabled,
+            pthread_pool_size=effective_pthread_pool_size,
+            link_jobs=effective_link_jobs,
         )
 
     effective_stream_shaders_flag = bool(stream_shaders or stream_threshold_mb is not None)
@@ -7147,6 +7516,7 @@ def _run(
             hide_hud=hide_hud,
             hold_until_visible=hold_until_visible,
             dump_pipelines=effective_dump_pipelines,
+            low_ram=low_ram_enabled,
         )
         dry_payload = sanitize_value(
             {
@@ -7165,6 +7535,13 @@ def _run(
                 "inputScript": input_script,
                 "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
+                "low_ram": low_ram_enabled,
+                "low_ram_reason": low_ram_reason,
+                "host_ram_gb": host_ram_gb,
+                "jobs": effective_jobs,
+                "link_jobs": effective_link_jobs,
+                "pthread_pool_size": effective_pthread_pool_size,
+                "chrome_js_flags": list(LOW_RAM_V8_JS_FLAGS) if low_ram_enabled else [],
                 "boot_options": resolved_boot_options,
                 "boot_options_staging": boot_options_staging_preview,
                 "dump_pipelines": effective_dump_pipelines,
@@ -7295,6 +7672,7 @@ def _run(
             "input_script": input_script,
             "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
+            "low_ram": low_ram_enabled,
             "boot_options": resolved_boot_options,
             "dump_pipelines": effective_dump_pipelines,
             "allow_dump_dir": dump_dir,
@@ -7357,6 +7735,7 @@ def _run(
                 "input_script": input_script,
                 "stream_shaders": stream_shaders,
                 "stream_threshold_mb": stream_threshold_mb,
+                "low_ram": low_ram_enabled,
                 "boot_options": resolved_boot_options,
                 "dump_pipelines": effective_dump_pipelines,
                 "allow_dump_dir": (run_dir / f"warm-{DEFAULT_DUMP_SUBDIR_NAME}") if effective_dump_pipelines else None,
@@ -7445,6 +7824,13 @@ def _run(
             "inputScript": input_script,
             "stream_shaders": stream_shaders,
             "stream_threshold_mb": stream_threshold_mb,
+            "low_ram": low_ram_enabled,
+            "low_ram_reason": low_ram_reason,
+            "host_ram_gb": host_ram_gb,
+            "jobs": effective_jobs,
+            "link_jobs": effective_link_jobs,
+            "pthread_pool_size": effective_pthread_pool_size,
+            "chrome_js_flags": list(LOW_RAM_V8_JS_FLAGS) if low_ram_enabled else [],
             "boot_options": resolved_boot_options,
             "staged_boot_options": staged_boot_options,
             "dump_pipelines": effective_dump_pipelines,

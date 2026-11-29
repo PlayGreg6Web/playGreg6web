@@ -9,6 +9,7 @@
   At the end it prints the one-line Stopped/Crashed verdict (tools/stop_message.py) from the run's boot-report.json; on a crash send that run dir (docs/WHEN_IT_CRASHES.md).
   -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is.
   -StreamShaders [-StreamPack file]: serve the FULL std pack (WGPK v2 + .reflect.json; -StreamPack, else $env:PLAYGTA6_NATIVE_SHADER_PACK) with HTTP Range and open the page with ?streamShaders=1 (staged by hard link into a separate dir). With -Prebuilt this is the default when that pack exists; -NoStreamShaders forces the staged v1 subset.
+  -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
   -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues). Every start warns when behind origin/main.
   See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
 #>
@@ -30,11 +31,46 @@ param(
     [switch]$NoStreamShaders,
     [string]$StreamPack = $env:PLAYGTA6_NATIVE_SHADER_PACK,
     [string]$PrebuiltDir = $env:PLAYGTA6_PREBUILT_WEB_DIR,
+    [switch]$LowRam,
+    [switch]$NoLowRam,
+    [int]$PthreadPoolSize = 0,
     [switch]$Update,
     [switch]$DryRun
 )
 $ErrorActionPreference = "Stop"
 $repo = Split-Path -Parent $PSScriptRoot
+$LowRamThresholdGb = 20.0
+function Get-HostRamGb {
+    if ($env:PLAYGTA6_HOST_RAM_GB) {
+        $parsed = 0.0
+        if ([double]::TryParse($env:PLAYGTA6_HOST_RAM_GB, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -gt 0) {
+            return [math]::Round($parsed, 2)
+        }
+    }
+    try {
+        Add-Type -AssemblyName Microsoft.VisualBasic -ErrorAction Stop
+        $bytes = (New-Object Microsoft.VisualBasic.Devices.ComputerInfo).TotalPhysicalMemory
+        if ($bytes -gt 0) { return [math]::Round($bytes / 1GB, 2) }
+    } catch { }
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction Stop
+        if ($cs -and $cs.TotalPhysicalMemory -gt 0) { return [math]::Round($cs.TotalPhysicalMemory / 1GB, 2) }
+    } catch { }
+    return $null
+}
+if ($LowRam -and $NoLowRam) { throw "-LowRam and -NoLowRam are exclusive." }
+$effectiveLowRam = $false
+$lowRamReason = ""
+if ($LowRam) {
+    $effectiveLowRam = $true
+    $lowRamReason = "explicit -LowRam"
+} elseif (-not $NoLowRam) {
+    $hostRamGb = Get-HostRamGb
+    if ($null -ne $hostRamGb -and $hostRamGb -le $LowRamThresholdGb) {
+        $effectiveLowRam = $true
+        $lowRamReason = "auto-detected $hostRamGb GB host RAM <= 20 GB"
+    }
+}
 if ($Update) { & python (Join-Path $PSScriptRoot "repo_update.py") update --repo $repo }
 & python (Join-Path $PSScriptRoot "repo_update.py") check --repo $repo
 if ($Prebuilt) {
@@ -61,6 +97,13 @@ uns\$(Split-Path -Leaf $PrebuiltDir)" } else { "$($PrebuiltDir.TrimEnd(''))-runs
     }
 }
 if ($StreamShaders -and $NoStreamShaders) { throw "-StreamShaders and -NoStreamShaders are exclusive." }
+if ($PthreadPoolSize -lt 0) { throw "-PthreadPoolSize must be >= 1." }
+if ($effectiveLowRam -and -not $NoStreamShaders -and -not $ShaderPack -and -not $StreamShaders -and $StreamPack) {
+    try {
+        $found = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --env "$StreamPack") | Select-Object -Last 1
+        if ($LASTEXITCODE -eq 0 -and $found) { $StreamShaders = $true; $StreamPack = $found }
+    } catch { }
+}
 if ($StreamShaders) {
     if (-not $StreamPack) { throw "-StreamShaders needs a v2 pack: pass -StreamPack <file> or set PLAYGTA6_NATIVE_SHADER_PACK." }
     $ShaderPack = (& python (Join-Path $PSScriptRoot "prebuilt_web.py") stream-pack --explicit "$StreamPack") | Select-Object -Last 1
@@ -95,6 +138,17 @@ if ($InputScript -and $InputScript -ne "none") { $argv += @("--input-script", $I
 if ($StreamShaders) {
     $argv += @("--stream-shaders", "--shader-stage-dir", (Join-Path $repo "work\staged-shaders-stream"))
     if ($Prebuilt) { $argv[$argv.IndexOf("--shader-stage-dir") + 1] = (Join-Path $PrebuiltDir "build\staged-shaders-stream") }
+} elseif ($NoStreamShaders) {
+    $argv += "--no-stream-shaders"
+}
+if ($effectiveLowRam) {
+    $argv += "--low-ram"
+    Write-Host "[low-ram] enabled ($lowRamReason): forwarding --low-ram to run_browser_boot.py (100% lossless; opt out with -NoLowRam)"
+} elseif ($NoLowRam) {
+    $argv += "--no-low-ram"
+}
+if ($PthreadPoolSize -gt 0) {
+    $argv += @("--pthread-pool-size", $PthreadPoolSize)
 }
 if ($Prebuilt) {
     $argv[$argv.IndexOf("--build-dir") + 1] = (Join-Path $PrebuiltDir "build")
