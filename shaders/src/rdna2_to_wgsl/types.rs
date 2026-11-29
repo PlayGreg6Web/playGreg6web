@@ -1,4 +1,5 @@
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 
 use crate::binding_pack::BindingPackStats;
@@ -340,6 +341,56 @@ pub fn parse_fssm_stage_metadata(bytes: &[u8]) -> Option<FssmStageMetadata> {
     Some(meta)
 }
 
+/// Scalar output component type of a fragment MRT color target (`@location(N)` in `PsOut`),
+/// matching the D3D12 `DXGI_FORMAT` / RDNA2 `SPI_SHADER_COL_FORMAT` base type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub enum MrtOutputType {
+    /// Floating-point / normalized render target (`vec4<f32>`).
+    #[default]
+    Float,
+    /// Unsigned integer render target (`vec4<u32>`, e.g. `R16Uint`/`R32Uint`/`RG32Uint`/`RGBA32Uint`).
+    Uint,
+    /// Signed integer render target (`vec4<i32>`, e.g. `R16Sint`/`R32Sint`/`RG32Sint`/`RGBA32Sint`).
+    Sint,
+}
+
+/// Map a public `DXGI_FORMAT` numeric code (as recorded in `manifest.json` `pipelines[].rtv_formats`)
+/// to its WebGPU fragment output [`MrtOutputType`].
+///
+/// Returns `None` for `DXGI_FORMAT_UNKNOWN` (`0`).
+#[inline]
+pub const fn dxgi_format_mrt_output_type(dxgi_format: u32) -> Option<MrtOutputType> {
+    match dxgi_format {
+        0 => None,
+        // DXGI_FORMAT_*_UINT (public D3D12/DXGI enum values)
+        3   // R32G32B32A32_UINT
+        | 7 // R32G32B32_UINT
+        | 12 // R16G16B16A16_UINT
+        | 17 // R32G32_UINT
+        | 25 // R10G10B10A2_UINT
+        | 30 // R8G8B8A8_UINT
+        | 36 // R16G16_UINT
+        | 42 // R32_UINT
+        | 50 // R8G8_UINT
+        | 57 // R16_UINT
+        | 62 // R8_UINT
+        => Some(MrtOutputType::Uint),
+        // DXGI_FORMAT_*_SINT (public D3D12/DXGI enum values)
+        4   // R32G32B32A32_SINT
+        | 8 // R32G32B32_SINT
+        | 14 // R16G16B16A16_SINT
+        | 18 // R32G32_SINT
+        | 32 // R8G8B8A8_SINT
+        | 38 // R16G16_SINT
+        | 43 // R32_SINT
+        | 52 // R8G8_SINT
+        | 59 // R16_SINT
+        | 64 // R8_SINT
+        => Some(MrtOutputType::Sint),
+        _ => Some(MrtOutputType::Float),
+    }
+}
+
 /// Options controlling RDNA2 -> WGSL translation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rdna2TranslateOptions {
@@ -370,6 +421,13 @@ pub struct Rdna2TranslateOptions {
     /// Defaults to [`WaveEmulMode::WorkgroupLds`] so baseline WebGPU adapters without the
     /// optional `subgroups` feature remain 100% supported.
     pub wave_emul_mode: WaveEmulMode,
+    /// Optional per-MRT fragment output component types (`mrt_index -> Float/Uint/Sint`), inferred
+    /// from `manifest.json` `pipelines[].rtv_formats` or DXIL `OSG1` (`#2340`, Refs `#663`).
+    /// Any MRT absent from this map defaults to [`MrtOutputType::Float`].
+    pub ps_mrt_types: BTreeMap<u8, MrtOutputType>,
+    /// Additional zero-initialized `@location(N)` `vec4<f32>` inter-stage outputs to emit on
+    /// `VsOut` when a paired fragment shader reads an unwritten param (`#2340`, Refs `#663`).
+    pub extra_vs_output_params: BTreeSet<u8>,
 }
 
 impl Default for Rdna2TranslateOptions {
@@ -383,6 +441,8 @@ impl Default for Rdna2TranslateOptions {
             preserve_fragment_interpolation: false,
             fssm_meta: None,
             wave_emul_mode: WaveEmulMode::WorkgroupLds,
+            ps_mrt_types: BTreeMap::new(),
+            extra_vs_output_params: BTreeSet::new(),
         }
     }
 }

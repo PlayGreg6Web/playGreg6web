@@ -14,12 +14,15 @@ use crate::pack::{
     resolve_pack_layout, write_pack_with_layout_versioned,
 };
 use crate::rdna2_to_wgsl::{
-    FssmStageMetadata, MeshOutputLayout, Rdna2StageOverride, Rdna2TranslateOptions,
+    FssmStageMetadata, MeshOutputLayout, MrtOutputType, Rdna2StageOverride, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslStageParamInfo, WgslVertexInputInfo,
     mesh_compute_pack_key, translate_rdna2_to_wgsl,
 };
 
-use super::manifest::{parse_pipeline_dump_manifest, translate_manifest_stage};
+use super::manifest::{
+    collect_missing_vs_output_params, infer_manifest_ps_mrt_types, parse_pipeline_dump_manifest,
+    translate_manifest_stage,
+};
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
@@ -386,6 +389,8 @@ pub(super) struct TranslatedStageData {
     pub(super) vertex_input_mode: String,
     pub(super) bindings: Vec<WgslBindingInfo>,
     pub(super) vertex_inputs: Vec<WgslVertexInputInfo>,
+    pub(super) input_locations: Vec<u32>,
+    pub(super) output_locations: Vec<u32>,
     pub(super) vs_outputs: Vec<WgslStageParamInfo>,
     pub(super) ps_inputs: Vec<WgslStageParamInfo>,
     pub(super) mesh_output: Option<MeshOutputLayout>,
@@ -409,6 +414,8 @@ impl TranslatedStageData {
             vertex_input_mode: output.binding_summary.vertex_input_mode,
             bindings: output.bindings,
             vertex_inputs: output.vertex_inputs,
+            input_locations: output.binding_summary.fragment_input_locations,
+            output_locations: output.binding_summary.output_locations,
             vs_outputs: output.vs_outputs,
             ps_inputs: output.ps_inputs,
             mesh_output: output.mesh_output,
@@ -572,12 +579,24 @@ pub(super) struct BlobTranslateTask<'a> {
     pub(super) bytes: &'a [u8],
     pub(super) stage: Rdna2StageOverride,
     pub(super) fssm_meta: Option<&'a FssmStageMetadata>,
+    pub(super) ps_mrt_types: &'a BTreeMap<u8, MrtOutputType>,
+    pub(super) extra_vs_output_params: &'a BTreeSet<u8>,
 }
 
 pub(super) fn translate_blob_task(
     task: &BlobTranslateTask<'_>,
     options: &Rdna2PackOptions,
 ) -> TranslatedStageOutcome {
+    let ps_mrt_types = if !task.ps_mrt_types.is_empty() {
+        task.ps_mrt_types.clone()
+    } else {
+        options.translate.ps_mrt_types.clone()
+    };
+    let extra_vs_output_params = if !task.extra_vs_output_params.is_empty() {
+        task.extra_vs_output_params.clone()
+    } else {
+        options.translate.extra_vs_output_params.clone()
+    };
     let translate_opts = Rdna2TranslateOptions {
         stage: task.stage,
         entry_point: options.translate.entry_point.clone(),
@@ -590,6 +609,8 @@ pub(super) fn translate_blob_task(
             .cloned()
             .or_else(|| options.translate.fssm_meta.clone()),
         wave_emul_mode: options.translate.wave_emul_mode,
+        ps_mrt_types,
+        extra_vs_output_params,
     };
 
     match translate_rdna2_to_wgsl(task.bytes, &translate_opts) {
@@ -663,6 +684,9 @@ fn pack_blobs_into_map(
             let existing = bucket.iter().copied().find(|&task_idx| {
                 unique_tasks[task_idx].bytes == blob.bytes.as_slice()
                     && unique_tasks[task_idx].fssm_meta == blob.fssm_meta.as_ref()
+                    && unique_tasks[task_idx].ps_mrt_types == &blob.ps_mrt_types
+                    && unique_tasks[task_idx].extra_vs_output_params
+                        == &blob.extra_vs_output_params
             });
             let assigned = match existing {
                 Some(task_idx) => task_idx,
@@ -672,6 +696,8 @@ fn pack_blobs_into_map(
                         bytes: &blob.bytes,
                         stage,
                         fssm_meta: blob.fssm_meta.as_ref(),
+                        ps_mrt_types: &blob.ps_mrt_types,
+                        extra_vs_output_params: &blob.extra_vs_output_params,
                     });
                     task_uses.push(0);
                     bucket.push(task_idx);
@@ -856,6 +882,8 @@ fn pack_manifest_into_map(
         ))
     })?;
 
+    let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
+
     // Deduplicate native_stages by `code_identity` (multiple PSO metadata blobs may share one
     // code blob in `playgta6-pipeline-dump`), preserving original manifest appearance index for
     // `BudgetOrder::ManifestOrder` while sorting by `code_identity` for deterministic translation
@@ -863,7 +891,7 @@ fn pack_manifest_into_map(
     let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
     let mut unique_stages: Vec<(usize, PipelineDumpNativeStage)> =
         Vec::with_capacity(manifest.native_stages.len());
-    for entry in manifest.native_stages {
+    for entry in &manifest.native_stages {
         let pack_key = if entry.is_mesh {
             mesh_compute_pack_key(entry.code_identity)
         } else {
@@ -875,7 +903,7 @@ fn pack_manifest_into_map(
         }
         let source_order = state.next_source_order;
         state.next_source_order = state.next_source_order.saturating_add(1);
-        unique_stages.push((source_order, entry));
+        unique_stages.push((source_order, entry.clone()));
     }
     unique_stages.sort_by_key(|(_, entry)| {
         if entry.is_mesh {
@@ -887,14 +915,45 @@ fn pack_manifest_into_map(
 
     state.total_blobs += unique_stages.len();
 
-    let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
+    let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
         &unique_stages,
         options.effective_jobs(),
-        |_idx, (_, entry)| translate_manifest_stage(entry, &canonical_parent, options),
+        |_idx, (_, entry)| {
+            let ps_mrt = if entry.stage == ShaderStage::Fragment {
+                inferred_ps_mrt_map.get(&entry.code_identity)
+            } else {
+                None
+            };
+            translate_manifest_stage(entry, &canonical_parent, options, ps_mrt, None)
+        },
         |outcome| {
             !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
         },
     );
+
+    // Re-translate only the VS stages that are missing an inter-stage `@location(N)` read by a
+    // paired PS in `manifest.pipelines`, emitting zero-initialized `param_N: vec4<f32>` outputs.
+    let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes);
+    if !missing_vs_params.is_empty() {
+        for (idx, (_, entry)) in unique_stages.iter().enumerate() {
+            if entry.stage != ShaderStage::Vertex || entry.is_mesh {
+                continue;
+            }
+            let Some(extra_params) = missing_vs_params.get(&entry.code_identity) else {
+                continue;
+            };
+            let patched = translate_manifest_stage(
+                entry,
+                &canonical_parent,
+                options,
+                None,
+                Some(extra_params),
+            );
+            if matches!(patched, TranslatedStageOutcome::Translated(_)) {
+                outcomes[idx] = Some(patched);
+            }
+        }
+    }
 
     for ((source_order, entry), outcome_opt) in unique_stages.into_iter().zip(outcomes.into_iter()) {
         match outcome_opt.expect("manifest stage before strict abort must have an outcome") {

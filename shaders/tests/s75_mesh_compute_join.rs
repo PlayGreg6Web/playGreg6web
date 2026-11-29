@@ -642,13 +642,10 @@ fn s75_pack_rdna2_auto_mesh_blobs_streaming_and_manifest_roundtrip() {
     let expected_salted_hash = mesh_compute_pack_key(raw_hash);
 
     // 1) Raw unnamed hex blob (`0x0000112233445566.bin`, NO `ms_` prefix, StageOverride::Auto).
-    let blobs = vec![Rdna2BlobInput {
-        name: format!("0x{raw_hash:016x}.bin"),
-        bytes: mesh_bytes.clone(),
-        stage_override: Rdna2StageOverride::Auto,
-        hash_override: None,
-        fssm_meta: None,
-    }];
+    let blobs = vec![Rdna2BlobInput::new(
+        format!("0x{raw_hash:016x}.bin"),
+        mesh_bytes.clone(),
+    )];
     let pack_opts = Rdna2PackOptions::default();
 
     let in_mem = pack_rdna2_blobs(&blobs, &pack_opts).expect("in-memory pack must succeed");

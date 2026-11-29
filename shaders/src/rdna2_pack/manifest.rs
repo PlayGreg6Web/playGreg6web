@@ -1,10 +1,15 @@
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
-use crate::convert::{fnv1a_64, format_shader_hash};
-use crate::dxil_reflect::sanitize_source_path;
+use crate::convert::{ShaderStage, fnv1a_64, format_shader_hash};
+use crate::dxbc::parse_dxbc_chunks;
+use crate::dxil_reflect::{
+    SignatureComponentType, parse_signature_elements, sanitize_source_path,
+};
 use crate::rdna2_to_wgsl::{
-    Rdna2TranslateOptions, parse_fssm_stage_metadata, translate_rdna2_to_wgsl,
+    MrtOutputType, Rdna2TranslateOptions, WgslStageParamInfo, dxgi_format_mrt_output_type,
+    parse_fssm_stage_metadata, translate_rdna2_to_wgsl,
 };
 
 use super::batch::{TranslatedStageData, TranslatedStageOutcome};
@@ -15,7 +20,8 @@ use super::scan::{
 };
 use super::types::{
     MIN_RDNA2_BLOB_BYTES, PIPELINE_DUMP_SCHEMA, PIPELINE_DUMP_SCHEMA_VERSION,
-    PipelineDumpManifest, PipelineDumpNativeStage, Rdna2PackError, Rdna2PackOptions,
+    PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline, PipelineDumpManifest,
+    PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2PackError, Rdna2PackOptions,
 };
 
 /// Parse a `playgta6-pipeline-dump` `manifest.json` document (schema version 1) with zero
@@ -158,17 +164,371 @@ pub fn parse_pipeline_dump_manifest(
         });
     }
 
+    let mut dxil = Vec::new();
+    if let Some(dxil_arr) = root.get("dxil").and_then(JsonValue::as_array) {
+        for item in dxil_arr {
+            if item.as_object().is_none() {
+                continue;
+            }
+            let Some(id) = item
+                .get("identity")
+                .and_then(JsonValue::as_str)
+                .and_then(parse_manifest_hex_u64)
+            else {
+                continue;
+            };
+            let Some(file) = item
+                .get("file")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if validate_manifest_relative_path(file).is_ok() {
+                dxil.push(PipelineDumpDxilEntry {
+                    identity: id,
+                    file: file.to_string(),
+                });
+            }
+        }
+    }
+
+    let parse_stage_ref = |val: Option<&JsonValue>| -> Option<PipelineDumpStageRef> {
+        let obj = val?;
+        obj.as_object()?;
+        let dxil_identity = obj
+            .get("dxil_identity")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_manifest_hex_u64);
+        let native_code_identity = obj
+            .get("native_code_identity")
+            .and_then(JsonValue::as_str)
+            .filter(|s| !s.is_empty())
+            .and_then(parse_manifest_hex_u64);
+        if dxil_identity.is_none() && native_code_identity.is_none() {
+            return None;
+        }
+        Some(PipelineDumpStageRef {
+            dxil_identity,
+            native_code_identity,
+        })
+    };
+
+    let mut pipelines = Vec::new();
+    if let Some(pipe_arr) = root.get("pipelines").and_then(JsonValue::as_array) {
+        for item in pipe_arr {
+            if item.as_object().is_none() {
+                continue;
+            }
+            let vs = parse_stage_ref(item.get("vs"));
+            let ps = parse_stage_ref(item.get("ps"));
+            let mut rtv_formats = Vec::new();
+            if let Some(arr) = item.get("rtv_formats").and_then(JsonValue::as_array) {
+                for fmt_val in arr.iter().take(8) {
+                    if let Some(code) = fmt_val.as_u64().and_then(|v| u32::try_from(v).ok()) {
+                        rtv_formats.push(code);
+                    } else {
+                        rtv_formats.push(0);
+                    }
+                }
+            }
+            if vs.is_some() || ps.is_some() || !rtv_formats.is_empty() {
+                pipelines.push(PipelineDumpGraphicsPipeline {
+                    vs,
+                    ps,
+                    rtv_formats,
+                });
+            }
+        }
+    }
+
     Ok(PipelineDumpManifest {
         schema: schema.to_string(),
         schema_version,
         native_stages,
+        dxil,
+        pipelines,
     })
+}
+
+/// Extract per-MRT `SV_TargetN` output types (`Float`/`Uint`/`Sint`) from a DXBC/DXIL
+/// container's `OSG1` (or `OSGN`) output signature chunk.
+fn parse_dxil_osg1_mrt_types(bytes: &[u8]) -> BTreeMap<u8, MrtOutputType> {
+    let mut out = BTreeMap::new();
+    let Ok(chunks) = parse_dxbc_chunks(bytes) else {
+        return out;
+    };
+    let osig_chunk = chunks
+        .iter()
+        .find(|c| &c.fourcc == b"OSG1")
+        .or_else(|| chunks.iter().find(|c| &c.fourcc == b"OSGN"));
+    let Some(chunk) = osig_chunk else {
+        return out;
+    };
+    let Ok(sig) = parse_signature_elements(chunk.fourcc, chunk.payload) else {
+        return out;
+    };
+    for elem in &sig.elements {
+        if !elem.is_render_target() || elem.component_count() == 0 {
+            continue;
+        }
+        let Ok(mrt_idx) = u8::try_from(elem.semantic_index) else {
+            continue;
+        };
+        if mrt_idx >= 8 {
+            continue;
+        }
+        let ty = match elem.component_type {
+            SignatureComponentType::Uint32
+            | SignatureComponentType::Uint16
+            | SignatureComponentType::Uint64 => MrtOutputType::Uint,
+            SignatureComponentType::Sint32
+            | SignatureComponentType::Sint16
+            | SignatureComponentType::Sint64 => MrtOutputType::Sint,
+            SignatureComponentType::Float32
+            | SignatureComponentType::Float16
+            | SignatureComponentType::Float64
+            | SignatureComponentType::Unknown
+            | SignatureComponentType::Other(_) => MrtOutputType::Float,
+        };
+        out.entry(mrt_idx).or_insert(ty);
+    }
+    out
+}
+
+/// Infer per-MRT fragment output component types (`Float`/`Uint`/`Sint`) for every pixel shader
+/// in a `playgta6-pipeline-dump` manifest from `pipelines[].rtv_formats`, falling back to the
+/// paired DXIL container's `OSG1` `SV_TargetN` signature when `rtv_formats` is absent, `UNKNOWN`,
+/// or mixed across pipelines (`#2340`, Refs `#663`).
+pub(super) fn infer_manifest_ps_mrt_types(
+    manifest: &PipelineDumpManifest,
+    canonical_parent: &Path,
+) -> BTreeMap<u64, BTreeMap<u8, MrtOutputType>> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Agg {
+        Same(MrtOutputType),
+        Mixed,
+    }
+
+    let mut rtv_agg: BTreeMap<u64, BTreeMap<u8, Agg>> = BTreeMap::new();
+    let mut ps_dxil_ids: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+
+    for pipe in &manifest.pipelines {
+        let Some(ps) = pipe.ps else {
+            continue;
+        };
+        let Some(ps_code_id) = ps.native_code_identity else {
+            continue;
+        };
+        if let Some(dxil_id) = ps.dxil_identity {
+            ps_dxil_ids.entry(ps_code_id).or_default().insert(dxil_id);
+        }
+        let slots = rtv_agg.entry(ps_code_id).or_default();
+        for (mrt_idx, &dxgi_fmt) in pipe.rtv_formats.iter().take(8).enumerate() {
+            let Some(ty) = dxgi_format_mrt_output_type(dxgi_fmt) else {
+                continue;
+            };
+            let mrt = mrt_idx as u8;
+            slots
+                .entry(mrt)
+                .and_modify(|cur| match *cur {
+                    Agg::Same(prev) if prev == ty => {}
+                    _ => *cur = Agg::Mixed,
+                })
+                .or_insert(Agg::Same(ty));
+        }
+    }
+
+    let dxil_file_by_id: HashMap<u64, &str> = manifest
+        .dxil
+        .iter()
+        .map(|d| (d.identity, d.file.as_str()))
+        .collect();
+    let mut dxil_osg_cache: HashMap<u64, BTreeMap<u8, MrtOutputType>> = HashMap::new();
+
+    let mut result: BTreeMap<u64, BTreeMap<u8, MrtOutputType>> = BTreeMap::new();
+    let all_ps_ids: BTreeSet<u64> = rtv_agg
+        .keys()
+        .chain(ps_dxil_ids.keys())
+        .copied()
+        .collect();
+
+    for ps_code_id in all_ps_ids {
+        let mut mrt_map: BTreeMap<u8, MrtOutputType> = BTreeMap::new();
+        let mut need_dxil_fallback = false;
+
+        if let Some(slots) = rtv_agg.get(&ps_code_id) {
+            for (&mrt, &agg) in slots {
+                match agg {
+                    Agg::Same(ty) => {
+                        if ty != MrtOutputType::Float {
+                            mrt_map.insert(mrt, ty);
+                        }
+                    }
+                    Agg::Mixed => {
+                        need_dxil_fallback = true;
+                    }
+                }
+            }
+        } else {
+            need_dxil_fallback = true;
+        }
+
+        // Also inspect paired DXIL OSG1 whenever rtv_formats was absent, had gaps, or was mixed.
+        if (need_dxil_fallback || rtv_agg.get(&ps_code_id).is_none_or(|m| m.is_empty()))
+            && let Some(dxil_ids) = ps_dxil_ids.get(&ps_code_id)
+        {
+            for &dxil_id in dxil_ids {
+                let osg_types = dxil_osg_cache.entry(dxil_id).or_insert_with(|| {
+                    let Some(&rel_str) = dxil_file_by_id.get(&dxil_id) else {
+                        return BTreeMap::new();
+                    };
+                    let Ok(rel_path) = validate_manifest_relative_path(rel_str) else {
+                        return BTreeMap::new();
+                    };
+                    let Ok(canon) = fs::canonicalize(canonical_parent.join(rel_path)) else {
+                        return BTreeMap::new();
+                    };
+                    if !canon.starts_with(canonical_parent)
+                        || !fs::metadata(&canon).is_ok_and(|m| m.is_file())
+                    {
+                        return BTreeMap::new();
+                    }
+                    let Ok(bytes) = fs::read(&canon) else {
+                        return BTreeMap::new();
+                    };
+                    parse_dxil_osg1_mrt_types(&bytes)
+                });
+                for (&mrt, &ty) in osg_types.iter() {
+                    if ty != MrtOutputType::Float {
+                        let rtv_was_decided_float = rtv_agg
+                            .get(&ps_code_id)
+                            .and_then(|s| s.get(&mrt))
+                            .is_some_and(|&a| a == Agg::Same(MrtOutputType::Float));
+                        if !rtv_was_decided_float {
+                            mrt_map.entry(mrt).or_insert(ty);
+                        }
+                    }
+                }
+            }
+        }
+
+        if !mrt_map.is_empty() {
+            result.insert(ps_code_id, mrt_map);
+        }
+    }
+
+    result
+}
+
+/// Lightweight inter-stage I/O snapshot retained per VS/PS to detect missing VS outputs without
+/// holding full WGSL strings in memory during streaming packing.
+pub(super) struct StageInterstageMeta {
+    pub(super) locations: Vec<u32>,
+    pub(super) params: Vec<WgslStageParamInfo>,
+}
+
+/// Inspect `(vs, ps)` pipeline pairs from `manifest.json` and collect any inter-stage
+/// `@location(N)` outputs that a PS reads but its paired VS did not export (accounting for FSSM
+/// `vs_outputs` <-> `ps_inputs` semantic remapping, `#2340`, Refs `#663`).
+pub(super) fn collect_missing_vs_output_params_from_meta(
+    manifest: &PipelineDumpManifest,
+    vs_by_id: &HashMap<u64, StageInterstageMeta>,
+    ps_by_id: &HashMap<u64, StageInterstageMeta>,
+) -> BTreeMap<u64, BTreeSet<u8>> {
+    const MAX_INTER_STAGE_LOCATIONS: u32 = 15;
+    if manifest.pipelines.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut missing: BTreeMap<u64, BTreeSet<u8>> = BTreeMap::new();
+    for pipe in &manifest.pipelines {
+        let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) else {
+            continue;
+        };
+        let Some(ps_id) = pipe.ps.and_then(|s| s.native_code_identity) else {
+            continue;
+        };
+        let (Some(vs_meta), Some(ps_meta)) = (vs_by_id.get(&vs_id), ps_by_id.get(&ps_id)) else {
+            continue;
+        };
+
+        for &ps_loc in &ps_meta.locations {
+            // Mirror runtime SPI_PS_INPUT_CNTL remap (`stage_reflection.cpp`):
+            // if FSSM maps this PS input's semantic_reg onto a VS output location, require that
+            // VS output location; otherwise require `ps_loc` directly.
+            let mapped_vs_loc = ps_meta
+                .params
+                .iter()
+                .find(|p| p.location == ps_loc && p.mask != Some(0))
+                .and_then(|p| {
+                    vs_meta
+                        .params
+                        .iter()
+                        .find(|v| v.semantic_reg == p.semantic_reg)
+                        .map(|v| v.location)
+                });
+            let required_vs_loc = mapped_vs_loc.unwrap_or(ps_loc);
+            if required_vs_loc < MAX_INTER_STAGE_LOCATIONS
+                && !vs_meta.locations.contains(&required_vs_loc)
+            {
+                missing
+                    .entry(vs_id)
+                    .or_default()
+                    .insert(required_vs_loc as u8);
+            }
+        }
+    }
+
+    missing
+}
+
+pub(super) fn collect_missing_vs_output_params(
+    manifest: &PipelineDumpManifest,
+    unique_stages: &[(usize, PipelineDumpNativeStage)],
+    outcomes: &[Option<TranslatedStageOutcome>],
+) -> BTreeMap<u64, BTreeSet<u8>> {
+    if manifest.pipelines.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut vs_by_id: HashMap<u64, StageInterstageMeta> = HashMap::new();
+    let mut ps_by_id: HashMap<u64, StageInterstageMeta> = HashMap::new();
+    for ((_, entry), outcome_opt) in unique_stages.iter().zip(outcomes.iter()) {
+        if let Some(TranslatedStageOutcome::Translated(data)) = outcome_opt.as_ref() {
+            match entry.stage {
+                ShaderStage::Vertex if !entry.is_mesh => {
+                    vs_by_id.insert(
+                        entry.code_identity,
+                        StageInterstageMeta {
+                            locations: data.output_locations.clone(),
+                            params: data.vs_outputs.clone(),
+                        },
+                    );
+                }
+                ShaderStage::Fragment => {
+                    ps_by_id.insert(
+                        entry.code_identity,
+                        StageInterstageMeta {
+                            locations: data.input_locations.clone(),
+                            params: data.ps_inputs.clone(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    collect_missing_vs_output_params_from_meta(manifest, &vs_by_id, &ps_by_id)
 }
 
 pub(super) fn translate_manifest_stage(
     entry: &PipelineDumpNativeStage,
     canonical_parent: &Path,
     options: &Rdna2PackOptions,
+    inferred_ps_mrt_types: Option<&BTreeMap<u8, MrtOutputType>>,
+    extra_vs_output_params: Option<&BTreeSet<u8>>,
 ) -> TranslatedStageOutcome {
     let make_shader_failure = |reason: String| -> TranslatedStageOutcome {
         TranslatedStageOutcome::Failed {
@@ -261,6 +621,17 @@ pub(super) fn translate_manifest_stage(
         .and_then(|meta_bytes| parse_fssm_stage_metadata(&meta_bytes))
         .or_else(|| options.translate.fssm_meta.clone());
 
+    let mut ps_mrt_types = options.translate.ps_mrt_types.clone();
+    if let Some(inferred) = inferred_ps_mrt_types {
+        for (&mrt, &ty) in inferred {
+            ps_mrt_types.entry(mrt).or_insert(ty);
+        }
+    }
+    let mut vs_extra_params = options.translate.extra_vs_output_params.clone();
+    if let Some(extra) = extra_vs_output_params {
+        vs_extra_params.extend(extra.iter().copied());
+    }
+
     let translate_opts = Rdna2TranslateOptions {
         stage: stage_to_override(entry.stage, entry.is_mesh),
         entry_point: options.translate.entry_point.clone(),
@@ -270,6 +641,8 @@ pub(super) fn translate_manifest_stage(
         preserve_fragment_interpolation: options.translate.preserve_fragment_interpolation,
         fssm_meta,
         wave_emul_mode: options.translate.wave_emul_mode,
+        ps_mrt_types,
+        extra_vs_output_params: vs_extra_params,
     };
 
     match translate_rdna2_to_wgsl(&bytes, &translate_opts) {

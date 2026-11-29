@@ -46,7 +46,8 @@ pub use self::streaming_pack::{
 };
 pub use self::types::{
     BudgetOrder, MIN_RDNA2_BLOB_BYTES, PIPELINE_DUMP_SCHEMA, PIPELINE_DUMP_SCHEMA_VERSION,
-    PipelineDumpManifest, PipelineDumpNativeStage, Rdna2BlobInput, Rdna2FilenameHint,
+    PipelineDumpDxilEntry, PipelineDumpGraphicsPipeline, PipelineDumpManifest,
+    PipelineDumpNativeStage, PipelineDumpStageRef, Rdna2BlobInput, Rdna2FilenameHint,
     Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackOptions,
     Rdna2PackResult, Rdna2PackSummary, SUPPORTED_RDNA2_EXTENSIONS,
 };

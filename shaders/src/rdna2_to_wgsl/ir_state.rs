@@ -24,8 +24,8 @@ use super::isa_helpers::{
 };
 use super::types::{
     FRAGMENT_EXTRA_BINDING_BASE, FRAGMENT_REFLECTED_BINDING_OFFSET, LDS_WORKGROUP_DWORDS,
-    MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, WGPU_STORAGE_FORMAT_RGBA8_UNORM,
-    WgslBindingInfo, WgslBindingSource,
+    MAX_CBV_VEC4_COUNT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType,
+    WGPU_STORAGE_FORMAT_RGBA8_UNORM, WgslBindingInfo, WgslBindingSource,
 };
 use super::wgsl_emit::validate_emitted_bindings;
 
@@ -42,6 +42,8 @@ pub(super) struct CommonTypes {
     pub(super) vec3_f32_ty: Handle<Type>,
     pub(super) vec3_i32_ty: Handle<Type>,
     pub(super) vec4_f32_ty: Handle<Type>,
+    pub(super) vec4_u32_ty: Handle<Type>,
+    pub(super) vec4_i32_ty: Handle<Type>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,7 @@ pub(super) struct IrEmitter {
     pub(super) vs_param_member_index: BTreeMap<u8, u32>,
     pub(super) ps_out_local: Option<Handle<LocalVariable>>,
     pub(super) ps_mrt_member_index: BTreeMap<u8, u32>,
+    pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
     pub(super) ps_depth_member_index: Option<u32>,
     pub(super) frag_in_arg: Option<u32>,
     pub(super) frag_attr_member_index: BTreeMap<u8, u32>,
@@ -258,6 +261,14 @@ impl IrEmitter {
                 scalar: Scalar::U32,
             },
         );
+        let vec4_i32_ty = insert_type(
+            &mut module,
+            None,
+            TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::I32,
+            },
+        );
 
         let types = CommonTypes {
             f32_ty,
@@ -268,6 +279,8 @@ impl IrEmitter {
             vec3_f32_ty,
             vec3_i32_ty,
             vec4_f32_ty,
+            vec4_u32_ty,
+            vec4_i32_ty,
         };
 
         // Uniform constant buffers:
@@ -1281,9 +1294,14 @@ impl IrEmitter {
                 for &mrt in &plan.ps_mrts {
                     let member_idx = out_members.len() as u32;
                     ps_mrt_member_index.insert(mrt, member_idx);
+                    let mrt_ty = match plan.ps_mrt_types.get(&mrt).copied().unwrap_or_default() {
+                        MrtOutputType::Float => vec4_f32_ty,
+                        MrtOutputType::Uint => vec4_u32_ty,
+                        MrtOutputType::Sint => vec4_i32_ty,
+                    };
                     out_members.push(StructMember {
                         name: Some(format!("mrt_{mrt}")),
-                        ty: vec4_f32_ty,
+                        ty: mrt_ty,
                         binding: Some(Binding::Location {
                             location: u32::from(mrt),
                             interpolation: None,
@@ -1524,6 +1542,7 @@ impl IrEmitter {
             vs_param_member_index,
             ps_out_local,
             ps_mrt_member_index,
+            ps_mrt_types: plan.ps_mrt_types.clone(),
             ps_depth_member_index,
             frag_in_arg,
             frag_attr_member_index,

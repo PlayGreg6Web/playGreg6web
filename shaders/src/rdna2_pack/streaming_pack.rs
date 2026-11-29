@@ -18,7 +18,10 @@ use super::batch::{
     BlobCandidate, BlobTranslateTask, TranslatedStageData, TranslatedStageOutcome,
     run_parallel_indexed, translate_blob_task,
 };
-use super::manifest::{parse_pipeline_dump_manifest, translate_manifest_stage};
+use super::manifest::{
+    StageInterstageMeta, collect_missing_vs_output_params_from_meta, infer_manifest_ps_mrt_types,
+    parse_pipeline_dump_manifest, translate_manifest_stage,
+};
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
@@ -495,6 +498,9 @@ fn stream_blobs_into_spill(
                 let existing = bucket.iter().copied().find(|&task_idx| {
                     unique_tasks[task_idx].bytes == blob.bytes.as_slice()
                         && unique_tasks[task_idx].fssm_meta == blob.fssm_meta.as_ref()
+                        && unique_tasks[task_idx].ps_mrt_types == &blob.ps_mrt_types
+                        && unique_tasks[task_idx].extra_vs_output_params
+                            == &blob.extra_vs_output_params
                 });
                 let assigned = match existing {
                     Some(task_idx) => task_idx,
@@ -504,6 +510,8 @@ fn stream_blobs_into_spill(
                             bytes: &blob.bytes,
                             stage,
                             fssm_meta: blob.fssm_meta.as_ref(),
+                            ps_mrt_types: &blob.ps_mrt_types,
+                            extra_vs_output_params: &blob.extra_vs_output_params,
                         });
                         task_uses.push(0);
                         bucket.push(task_idx);
@@ -639,10 +647,12 @@ fn stream_manifest_into_spill(
         ))
     })?;
 
+    let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
+
     let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
     let mut unique_stages: Vec<(usize, PipelineDumpNativeStage)> =
         Vec::with_capacity(manifest.native_stages.len());
-    for entry in manifest.native_stages {
+    for entry in &manifest.native_stages {
         let pack_key = if entry.is_mesh {
             mesh_compute_pack_key(entry.code_identity)
         } else {
@@ -654,7 +664,7 @@ fn stream_manifest_into_spill(
         }
         let source_order = state.next_source_order;
         state.next_source_order = state.next_source_order.saturating_add(1);
-        unique_stages.push((source_order, entry));
+        unique_stages.push((source_order, entry.clone()));
     }
     unique_stages.sort_by_key(|(_, entry)| {
         if entry.is_mesh {
@@ -665,12 +675,23 @@ fn stream_manifest_into_spill(
     });
     state.total_blobs += unique_stages.len();
 
+    let track_interstage = !manifest.pipelines.is_empty();
+    let mut vs_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
+    let mut ps_interstage: HashMap<u64, StageInterstageMeta> = HashMap::new();
+
     let chunk_size = batch_size.max(1);
     for chunk in unique_stages.chunks(chunk_size) {
         let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
             chunk,
             options.effective_jobs(),
-            |_idx, (_, entry)| translate_manifest_stage(entry, &canonical_parent, options),
+            |_idx, (_, entry)| {
+                let ps_mrt = if entry.stage == ShaderStage::Fragment {
+                    inferred_ps_mrt_map.get(&entry.code_identity)
+                } else {
+                    None
+                };
+                translate_manifest_stage(entry, &canonical_parent, options, ps_mrt, None)
+            },
             |outcome| {
                 !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
             },
@@ -707,12 +728,59 @@ fn stream_manifest_into_spill(
                     state.skipped_or_failed += 1;
                 }
                 TranslatedStageOutcome::Translated(data) => {
+                    if track_interstage {
+                        match entry.stage {
+                            ShaderStage::Vertex if !entry.is_mesh => {
+                                vs_interstage.insert(
+                                    entry.code_identity,
+                                    StageInterstageMeta {
+                                        locations: data.output_locations.clone(),
+                                        params: data.vs_outputs.clone(),
+                                    },
+                                );
+                            }
+                            ShaderStage::Fragment => {
+                                ps_interstage.insert(
+                                    entry.code_identity,
+                                    StageInterstageMeta {
+                                        locations: data.input_locations.clone(),
+                                        params: data.ps_inputs.clone(),
+                                    },
+                                );
+                            }
+                            _ => {}
+                        }
+                    }
                     let pack_key = if entry.is_mesh {
                         mesh_compute_pack_key(entry.code_identity)
                     } else {
                         entry.code_identity
                     };
                     state.record_spilled(pack_key, *source_order, data, options)?;
+                }
+            }
+        }
+    }
+
+    if track_interstage {
+        let missing_vs_params =
+            collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage);
+        if !missing_vs_params.is_empty() {
+            for (source_order, entry) in &unique_stages {
+                if entry.stage != ShaderStage::Vertex || entry.is_mesh {
+                    continue;
+                }
+                let Some(extra_params) = missing_vs_params.get(&entry.code_identity) else {
+                    continue;
+                };
+                if let TranslatedStageOutcome::Translated(data) = translate_manifest_stage(
+                    entry,
+                    &canonical_parent,
+                    options,
+                    None,
+                    Some(extra_params),
+                ) {
+                    state.record_spilled(entry.code_identity, *source_order, data, options)?;
                 }
             }
         }

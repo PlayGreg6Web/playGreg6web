@@ -38,10 +38,11 @@ pub use self::types::{
     DEFAULT_DYNAMIC_CBV_VEC4_COUNT, DEFAULT_LANE_INDEXED_WINDOW, DEFAULT_MIN_CBV_VEC4_COUNT,
     FssmStageMetadata, FssmVertexInput, LaneIndexedHeapSource, MAX_CBV_VEC4_COUNT,
     MAX_LANE_INDEXED_WINDOW, MAX_MESH_ATTRIBUTES, MAX_MESH_PRIMITIVES, MAX_MESH_VERTICES,
-    MESH_COMPUTE_KEY_SALT, MESH_OUTPUT_GROUP, MeshOutputLayout, RT_PRELUDE_VERSION,
+    MESH_COMPUTE_KEY_SALT, MESH_OUTPUT_GROUP, MeshOutputLayout, MrtOutputType, RT_PRELUDE_VERSION,
     Rdna2BindingSummary, Rdna2StageOverride, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WGPU_STORAGE_FORMAT_RGBA8_UNORM, WgslBindingInfo, WgslBindingSource,
-    WgslStageParamInfo, WgslVertexInputInfo, mesh_compute_pack_key, parse_fssm_stage_metadata,
+    WgslStageParamInfo, WgslVertexInputInfo, dxgi_format_mrt_output_type, mesh_compute_pack_key,
+    parse_fssm_stage_metadata,
 };
 pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,

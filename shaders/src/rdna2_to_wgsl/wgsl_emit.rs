@@ -888,7 +888,7 @@ pub fn translate_rdna2_to_wgsl(
 @group(3) @binding(20) var<storage, read> pg6_arena_dir: array<u32>;
 @group(3) @binding(21) var<storage, read_write> pg6_rt_stats: array<atomic<u32>>;
 
-pub(super) fn pg6_load32(addr: vec2<u32>) -> u32 {
+fn pg6_load32(addr: vec2<u32>) -> u32 {
     let page = (addr.x >> 16u) | ((addr.y & 0xffu) << 16u);
     let t = pg6_arena_dir[page >> 12u];
     if (t == 0u) {
@@ -909,22 +909,22 @@ pub(super) fn pg6_load32(addr: vec2<u32>) -> u32 {
     }
 }
 
-pub(super) fn pg6_add40(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+fn pg6_add40(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
     let lo = a.x + b.x;
     var carry = 0u;
     if (lo < a.x) { carry = 1u; }
     return vec2<u32>(lo, (a.y + b.y + carry) & 0xffu);
 }
 
-pub(super) fn pg6_addr_off(a: vec2<u32>, off: u32) -> vec2<u32> {
+fn pg6_addr_off(a: vec2<u32>, off: u32) -> vec2<u32> {
     return pg6_add40(a, vec2<u32>(off, 0u));
 }
 
-pub(super) fn pg6_f(a: vec2<u32>, off: u32) -> f32 {
+fn pg6_f(a: vec2<u32>, off: u32) -> f32 {
     return bitcast<f32>(pg6_load32(pg6_addr_off(a, off)));
 }
 
-pub(super) fn pg6_slab(mn: vec3<f32>, mx: vec3<f32>, o: vec3<f32>, inv: vec3<f32>, extent: f32) -> vec2<f32> {
+fn pg6_slab(mn: vec3<f32>, mx: vec3<f32>, o: vec3<f32>, inv: vec3<f32>, extent: f32) -> vec2<f32> {
     var lo = 0.0;
     var hi = extent;
     for (var a = 0u; a < 3u; a = a + 1u) {
@@ -951,15 +951,15 @@ pub(super) fn pg6_slab(mn: vec3<f32>, mx: vec3<f32>, o: vec3<f32>, inv: vec3<f32
     return vec2<f32>(0.0, 0.0);
 }
 
-pub(super) fn pg6_tri_miss() -> vec4<u32> {
+fn pg6_tri_miss() -> vec4<u32> {
     return vec4<u32>(0x7f800000u, 0x3f800000u, 0u, 0u);
 }
 
-pub(super) fn pg6_vec_nan(v: vec3<f32>) -> bool {
+fn pg6_vec_nan(v: vec3<f32>) -> bool {
     return v.x != v.x || v.y != v.y || v.z != v.z;
 }
 
-pub(super) fn pg6_triangle(addr: vec2<u32>, kind: u32, o: vec3<f32>, d: vec3<f32>) -> vec4<u32> {
+fn pg6_triangle(addr: vec2<u32>, kind: u32, o: vec3<f32>, d: vec3<f32>) -> vec4<u32> {
     var vi = vec3<u32>(0u, 1u, 2u);
     if (kind == 1u) { vi = vec3<u32>(1u, 3u, 2u); }
     if (kind == 2u) { vi = vec3<u32>(2u, 3u, 4u); }
@@ -1012,7 +1012,7 @@ pub(super) fn pg6_triangle(addr: vec2<u32>, kind: u32, o: vec3<f32>, d: vec3<f32
                      bitcast<u32>(wt[(sel >> 2u) & 3u]));
 }
 
-pub(super) fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3<f32>, dir: vec3<f32>,
+fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3<f32>, dir: vec3<f32>,
                      inv_dir: vec3<f32>) -> vec4<u32> {
     let kind = node.x & 7u;
     if (kind >= 6u) {

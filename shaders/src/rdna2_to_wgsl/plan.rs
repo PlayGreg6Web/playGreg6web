@@ -2097,6 +2097,23 @@ pub(super) fn plan_program(
     if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
         ps_mrts.push(0);
     }
+    if stage == ShaderStage::Vertex {
+        for &extra in &options.extra_vs_output_params {
+            if extra < MAX_INTER_STAGE_LOCATIONS {
+                vs_param_set.insert(extra);
+            }
+        }
+    }
+    let ps_mrt_types: BTreeMap<u8, MrtOutputType> = if stage == ShaderStage::Fragment {
+        options
+            .ps_mrt_types
+            .iter()
+            .filter(|&(&mrt, _)| mrt < MAX_WEBGPU_MRTS)
+            .map(|(&mrt, &ty)| (mrt, ty))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
 
     // Canonicalize duplicate/aliased descriptor keys before finalizing resource slot plans:
     // - Power-of-two `stride == 1 << shift` vs `stride == 0` in CBV/lane-indexed heaps
@@ -2482,6 +2499,7 @@ pub(super) fn plan_program(
         frag_attr_f16_high_channels,
         vs_params: vs_param_set.into_iter().collect(),
         ps_mrts,
+        ps_mrt_types,
         ps_exports_depth,
         vgprs,
         sgprs,

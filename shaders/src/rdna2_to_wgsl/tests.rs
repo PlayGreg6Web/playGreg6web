@@ -2358,3 +2358,43 @@ fn vertex_buffer_vsharp_also_read_by_s_buffer_load_still_binds_cbv() {
     assert_eq!(out.bindings[0].name, "cb0");
     assert_naga_wgsl_valid(&out.wgsl);
 }
+
+#[test]
+fn rt_arena_bvh_and_flat_load_roundtrip_test_prelude_cleanly() {
+    // Regression guard (#2340): ensures `TEST_RT_PRELUDE_V1` in `wgsl_emit.rs` is valid WGSL
+    // (no stray Rust visibility qualifiers) and round-trips through `naga::front::wgsl::parse_str`
+    // for both `image_bvh_intersect_ray` (0xE6) and `global_load_dword` (FLAT seg=2, op=0x0C).
+    let enc_mimg_bvh = |op: u8, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        let w0 = (0b111100u32 << 26)
+            | (u32::from(op & 0x7F) << 18)
+            | (0xFu32 << 8)
+            | u32::from((op >> 7) & 0x1);
+        let w1 = (u32::from(srsrc & 0x1F) << 16) | (u32::from(vdata) << 8) | u32::from(vaddr);
+        [w0, w1]
+    };
+    let enc_flat_global_load_dword = |addr: u8, vdst: u8| -> [u32; 2] {
+        // FLAT encoding: bits [31:26] = 0b110111, op [24:18] = 0x0C, seg [15:14] = 2 (GLOBAL)
+        let w0 = (0b110111u32 << 26) | (0x0Cu32 << 18) | (2u32 << 14);
+        let w1 = (u32::from(vdst) << 24) | (0x7Fu32 << 16) | u32::from(addr);
+        [w0, w1]
+    };
+
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_flat_global_load_dword(0, 4));
+    words.extend_from_slice(&enc_mimg_bvh(0xE6, 0, 16, 0));
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let bytes = words_to_bytes(&words);
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Compute,
+        ..Rdna2TranslateOptions::default()
+    };
+    let out = translate_rdna2_to_wgsl(&bytes, &opts)
+        .expect("rt_arena compute shader must round-trip with TEST_RT_PRELUDE_V1");
+    assert!(out.rt_arena);
+    assert_eq!(out.rt_prelude_version, Some(RT_PRELUDE_VERSION));
+    assert!(out.wgsl.contains("pg6_load32("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("pg6_bvh_intersect("), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("fn pg6_load32("), "WGSL:\n{}", out.wgsl);
+    assert!(!out.wgsl.contains("fn pg6_bvh_intersect("), "WGSL:\n{}", out.wgsl);
+}

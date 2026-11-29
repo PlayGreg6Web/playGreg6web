@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::thread;
 
@@ -5,7 +6,7 @@ use crate::binding_pack::{BindingPackStats, PackBindingLimitSummary};
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::pack::{PackEntry, PackError, PackVersion};
 use crate::rdna2_to_wgsl::{
-    FssmStageMetadata, MeshOutputLayout, Rdna2StageOverride, Rdna2TranslateOptions,
+    FssmStageMetadata, MeshOutputLayout, MrtOutputType, Rdna2StageOverride, Rdna2TranslateOptions,
     WgslBindingInfo, WgslStageParamInfo, WgslVertexInputInfo,
 };
 
@@ -36,12 +37,37 @@ pub struct PipelineDumpNativeStage {
     pub metadata_file: Option<String>,
 }
 
+/// One entry in `manifest.json`'s optional `"dxil"` array.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PipelineDumpDxilEntry {
+    pub identity: u64,
+    pub file: String,
+}
+
+/// Optional stage join reference inside a `manifest.json` `"pipelines"` entry (`vs` / `ps`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PipelineDumpStageRef {
+    pub dxil_identity: Option<u64>,
+    pub native_code_identity: Option<u64>,
+}
+
+/// One graphics pipeline entry in `manifest.json`'s optional `"pipelines"` array.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PipelineDumpGraphicsPipeline {
+    pub vs: Option<PipelineDumpStageRef>,
+    pub ps: Option<PipelineDumpStageRef>,
+    /// Public `DXGI_FORMAT` enum values for color targets `0..8`.
+    pub rtv_formats: Vec<u32>,
+}
+
 /// Parsed `playgta6-pipeline-dump` `manifest.json` (fields needed for RDNA2 packing).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PipelineDumpManifest {
     pub schema: String,
     pub schema_version: u64,
     pub native_stages: Vec<PipelineDumpNativeStage>,
+    pub dxil: Vec<PipelineDumpDxilEntry>,
+    pub pipelines: Vec<PipelineDumpGraphicsPipeline>,
 }
 
 /// Optional stage and 64-bit hash hints extracted from a shader blob filename.
@@ -64,6 +90,10 @@ pub struct Rdna2BlobInput {
     pub hash_override: Option<u64>,
     /// Optional parsed Xbox Series `FSSM` stage metadata (from a sibling `.meta` file).
     pub fssm_meta: Option<FssmStageMetadata>,
+    /// Optional per-MRT fragment output scalar types (`mrt_index -> Float/Uint/Sint`).
+    pub ps_mrt_types: BTreeMap<u8, MrtOutputType>,
+    /// Additional zero-initialized `@location(N)` vertex outputs for paired PS compatibility.
+    pub extra_vs_output_params: BTreeSet<u8>,
 }
 
 impl Rdna2BlobInput {
@@ -75,6 +105,8 @@ impl Rdna2BlobInput {
             stage_override: Rdna2StageOverride::Auto,
             hash_override: None,
             fssm_meta: None,
+            ps_mrt_types: BTreeMap::new(),
+            extra_vs_output_params: BTreeSet::new(),
         }
     }
 
@@ -93,6 +125,18 @@ impl Rdna2BlobInput {
     /// Attach parsed Xbox Series `FSSM` stage metadata to this blob input.
     pub fn with_fssm_meta(mut self, fssm_meta: FssmStageMetadata) -> Self {
         self.fssm_meta = Some(fssm_meta);
+        self
+    }
+
+    /// Attach per-MRT fragment output component types to this blob input.
+    pub fn with_ps_mrt_types(mut self, ps_mrt_types: BTreeMap<u8, MrtOutputType>) -> Self {
+        self.ps_mrt_types = ps_mrt_types;
+        self
+    }
+
+    /// Attach additional zero-initialized VS output param locations to this blob input.
+    pub fn with_extra_vs_output_params(mut self, extra_vs_output_params: BTreeSet<u8>) -> Self {
+        self.extra_vs_output_params = extra_vs_output_params;
         self
     }
 }

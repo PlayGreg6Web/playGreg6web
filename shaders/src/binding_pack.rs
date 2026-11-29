@@ -1352,6 +1352,10 @@ pub fn deduplicate_module_bindings(
 ///    `preserve_when_within_limits` (e.g., unlowered `buffer_atomic_*`-only UAV placeholders),
 ///    prune those unreferenced placeholders from highest binding downward until the stage fits
 ///    within `limits.max_storage_buffers` (or none remain).
+/// 4. If the stage still exceeds `limits.max_uniform_buffers` and has storage-buffer headroom
+///    (`counts.storage_buffers < limits.max_storage_buffers`), promote remaining excess
+///    non-`RootConstants` `var<uniform>` bindings (highest binding downward) to
+///    `var<storage, read>` without altering their struct access syntax (`#2340`).
 pub fn compact_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
@@ -1397,6 +1401,57 @@ pub fn compact_module_bindings(
                 rebuild_globals_with_remap(module, &keep_or_redirect);
                 sync_bindings_with_module(module, bindings);
             }
+        }
+    }
+
+    // Step 4: Post-compaction uniform -> read-only-storage spillover (#2340).
+    // If dead/duplicate binding pruning freed storage-buffer headroom, promote any remaining
+    // non-RootConstants uniform buffers above `limits.max_uniform_buffers` in-place.
+    let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    if post_counts.uniform_buffers > limits.max_uniform_buffers
+        && post_counts.storage_buffers < limits.max_storage_buffers
+    {
+        let promote_budget = (post_counts.uniform_buffers - limits.max_uniform_buffers)
+            .min(limits.max_storage_buffers - post_counts.storage_buffers);
+        let mut binding_idx_by_slot: HashMap<(u32, u32), usize> =
+            HashMap::with_capacity(bindings.len());
+        for (idx, b) in bindings.iter().enumerate() {
+            binding_idx_by_slot.insert((b.group, b.binding), idx);
+        }
+        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(h, var)| {
+                if var.space != AddressSpace::Uniform {
+                    return None;
+                }
+                let rb = var.binding?;
+                if rb.group == RUNTIME_OWNED_GROUP {
+                    return None;
+                }
+                let slot = (rb.group, rb.binding);
+                let &b_idx = binding_idx_by_slot.get(&slot)?;
+                if bindings[b_idx].kind != "uniform"
+                    || matches!(
+                        bindings[b_idx].source,
+                        Some(WgslBindingSource::RootConstants { .. })
+                    )
+                {
+                    return None;
+                }
+                Some((slot, h, b_idx))
+            })
+            .collect();
+        // Promote highest binding indices first for deterministic layout.
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, h, b_idx) in candidates.into_iter().take(promote_budget) {
+            module.global_variables[h].space = AddressSpace::Storage {
+                access: StorageAccess::LOAD,
+            };
+            bindings[b_idx].kind = "read-only-storage";
+            bindings[b_idx].min_binding_size_bytes = None;
+            bindings[b_idx].highest_vec4_offset = None;
+            stats.uniform_promoted_to_storage += 1;
         }
     }
 

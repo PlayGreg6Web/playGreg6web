@@ -13,7 +13,7 @@ use super::isa_helpers::{
     ResourceKey, StorageDispatch, TexDim, checked_sgpr_reg, checked_vgpr_reg,
     gather_component_from_dmask, mimg_addr_layout,
 };
-use super::types::{MAX_INTER_STAGE_LOCATIONS, MeshOutputLayout};
+use super::types::{MAX_INTER_STAGE_LOCATIONS, MeshOutputLayout, MrtOutputType};
 
 impl IrEmitter {
     // -- VINTRP (Fragment attribute interpolation) --
@@ -934,6 +934,118 @@ impl IrEmitter {
         }
     }
 
+    pub(super) fn build_export_vec4_typed(
+        &mut self,
+        en: u8,
+        compr: bool,
+        vsrc: [u8; 4],
+        default_w: f32,
+        out_ty: MrtOutputType,
+    ) -> Handle<Expression> {
+        match out_ty {
+            MrtOutputType::Float => self.build_export_vec4(en, compr, vsrc, default_w),
+            MrtOutputType::Uint => {
+                if compr {
+                    // GFX10.3 `SPI_SHADER_COL_FORMAT = UINT16_ABGR` compressed export:
+                    // `en[0]` packs (R, G) as u16x2 in `vsrc[0]`; `en[2]` packs (B, A) as u16x2 in `vsrc[1]`.
+                    let (c0, c1) = if (en & 0b0001) != 0 {
+                        let vf = self.load_vgpr_f32(vsrc[0]);
+                        let vu = self.bitcast_f32_to_u32(vf);
+                        let mask16 = self.lit_u32(0xFFFF);
+                        let sh16 = self.lit_u32(16);
+                        let lo = self.emit_bin(BinaryOperator::And, vu, mask16);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vu, sh16);
+                        (lo, hi)
+                    } else {
+                        (self.lit_u32(0), self.lit_u32(0))
+                    };
+                    let (c2, c3) = if (en & 0b0100) != 0 {
+                        let vf = self.load_vgpr_f32(vsrc[1]);
+                        let vu = self.bitcast_f32_to_u32(vf);
+                        let mask16 = self.lit_u32(0xFFFF);
+                        let sh16 = self.lit_u32(16);
+                        let lo = self.emit_bin(BinaryOperator::And, vu, mask16);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vu, sh16);
+                        (lo, hi)
+                    } else {
+                        (self.lit_u32(0), self.lit_u32(0))
+                    };
+                    self.emit_expr(Expression::Compose {
+                        ty: self.types.vec4_u32_ty,
+                        components: vec![c0, c1, c2, c3],
+                    })
+                } else {
+                    let mut comps = Vec::with_capacity(4);
+                    for (i, &src_reg) in vsrc.iter().enumerate() {
+                        if (en & (1 << i)) != 0 {
+                            let vf = self.load_vgpr_f32(src_reg);
+                            comps.push(self.bitcast_f32_to_u32(vf));
+                        } else {
+                            comps.push(self.lit_u32(0));
+                        }
+                    }
+                    self.emit_expr(Expression::Compose {
+                        ty: self.types.vec4_u32_ty,
+                        components: comps,
+                    })
+                }
+            }
+            MrtOutputType::Sint => {
+                if compr {
+                    // GFX10.3 `SPI_SHADER_COL_FORMAT = SINT16_ABGR` compressed export:
+                    // `en[0]` packs signed (R, G) as i16x2 in `vsrc[0]`; `en[2]` packs (B, A) in `vsrc[1]`.
+                    let (c0, c1) = if (en & 0b0001) != 0 {
+                        let vf = self.load_vgpr_f32(vsrc[0]);
+                        let vu = self.bitcast_f32_to_u32(vf);
+                        let vi = self.bitcast_u32_to_i32(vu);
+                        let sh16_l = self.lit_u32(16);
+                        let sh16_r = self.lit_u32(16);
+                        let sh16_hi = self.lit_u32(16);
+                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh16_l);
+                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16_r);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh16_hi);
+                        (lo, hi)
+                    } else {
+                        (self.lit_i32(0), self.lit_i32(0))
+                    };
+                    let (c2, c3) = if (en & 0b0100) != 0 {
+                        let vf = self.load_vgpr_f32(vsrc[1]);
+                        let vu = self.bitcast_f32_to_u32(vf);
+                        let vi = self.bitcast_u32_to_i32(vu);
+                        let sh16_l = self.lit_u32(16);
+                        let sh16_r = self.lit_u32(16);
+                        let sh16_hi = self.lit_u32(16);
+                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh16_l);
+                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16_r);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh16_hi);
+                        (lo, hi)
+                    } else {
+                        (self.lit_i32(0), self.lit_i32(0))
+                    };
+                    self.emit_expr(Expression::Compose {
+                        ty: self.types.vec4_i32_ty,
+                        components: vec![c0, c1, c2, c3],
+                    })
+                } else {
+                    let mut comps = Vec::with_capacity(4);
+                    for (i, &src_reg) in vsrc.iter().enumerate() {
+                        if (en & (1 << i)) != 0 {
+                            let vf = self.load_vgpr_f32(src_reg);
+                            let vu = self.bitcast_f32_to_u32(vf);
+                            comps.push(self.bitcast_u32_to_i32(vu));
+                        } else {
+                            comps.push(self.lit_i32(0));
+                        }
+                    }
+                    self.emit_expr(Expression::Compose {
+                        ty: self.types.vec4_i32_ty,
+                        components: comps,
+                    })
+                }
+            }
+        }
+    }
+
     pub(super) fn mesh_record_base_and_ok(
         &mut self,
         layout: MeshOutputLayout,
@@ -1183,7 +1295,8 @@ impl IrEmitter {
                 let Some(&member_idx) = self.ps_mrt_member_index.get(&n) else {
                     return false;
                 };
-                let val = self.build_export_vec4(en, compr, vsrc, 1.0);
+                let mrt_ty = self.ps_mrt_types.get(&n).copied().unwrap_or_default();
+                let val = self.build_export_vec4_typed(en, compr, vsrc, 1.0, mrt_ty);
                 let base_ptr = self.raw_expr(Expression::LocalVariable(out_local));
                 let field_ptr = self.emit_expr(Expression::AccessIndex {
                     base: base_ptr,

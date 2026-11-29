@@ -9,8 +9,8 @@ use crate::wave_emul::WaveEmulMode;
 
 use super::origin_lattice::MAX_TRACKED_SGPR;
 use super::types::{
-    CbvIndexedHeapSource, LaneIndexedHeapSource,
-    MeshOutputLayout, Rdna2StageOverride, WgslBindingSource,
+    CbvIndexedHeapSource, LaneIndexedHeapSource, MeshOutputLayout, MrtOutputType,
+    Rdna2StageOverride, WgslBindingSource,
 };
 
 // ---------------------------------------------------------------------------
@@ -782,6 +782,7 @@ pub(super) struct ProgramPlan {
     pub(super) frag_attr_f16_high_channels: BTreeSet<(u8, u8)>,
     pub(super) vs_params: Vec<u8>,
     pub(super) ps_mrts: Vec<u8>,
+    pub(super) ps_mrt_types: BTreeMap<u8, MrtOutputType>,
     pub(super) ps_exports_depth: bool,
     pub(super) vgprs: BTreeSet<u8>,
     pub(super) sgprs: BTreeSet<u8>,
