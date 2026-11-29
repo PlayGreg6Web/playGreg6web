@@ -131,6 +131,7 @@ void TextureBudget::set_base_cap(uint32_t cap) noexcept { base_cap_.store(cap, s
 void TextureBudget::reset() noexcept {
     budget_ = 0;
     used_ = 0;
+    pending_ = 0;
     peak_ = 0;
     base_cap_ = 0;
     last_cap_ = 0;
@@ -148,15 +149,27 @@ void TextureBudget::reset() noexcept {
     lru_tick_ = 0;
     lru_tracked_bytes_ = 0;
     lru_pinned_count_ = 0;
+    lru_pending_count_ = 0;
     lru_evictions_ = 0;
     lru_bytes_reclaimed_ = 0;
 }
 
-void TextureBudget::note_created(uint64_t bytes) noexcept {
-    const uint64_t now = used_.fetch_add(bytes, std::memory_order_relaxed) + bytes;
+uint64_t TextureBudget::host_used() const noexcept {
+    const uint64_t used = used_.load(std::memory_order_relaxed);
+    const uint64_t pending = pending_.load(std::memory_order_relaxed);
+    return used > pending ? used - pending : 0;
+}
+
+void TextureBudget::note_peak() noexcept {
+    const uint64_t now = host_used();
     uint64_t peak = peak_.load(std::memory_order_relaxed);
     while (now > peak && !peak_.compare_exchange_weak(peak, now, std::memory_order_relaxed)) {
     }
+}
+
+void TextureBudget::note_created(uint64_t bytes) noexcept {
+    used_.fetch_add(bytes, std::memory_order_relaxed);
+    note_peak();
 }
 
 void TextureBudget::note_destroyed(uint64_t bytes) noexcept {
@@ -166,20 +179,20 @@ void TextureBudget::note_destroyed(uint64_t bytes) noexcept {
         next = cur > bytes ? cur - bytes : 0;
     }
     const uint64_t budget = budget_.load(std::memory_order_relaxed);
-    if (budget == 0 || next <= pct_of(budget, kTextureReclaimTargetPercent)) {
+    if (budget == 0 || host_used() <= pct_of(budget, kTextureReclaimTargetPercent)) {
         reclaim_active_.store(false, std::memory_order_relaxed);
     }
 }
 
 uint32_t TextureBudget::current_cap() noexcept {
-    const uint32_t cap = cap_for_pressure(used_.load(std::memory_order_relaxed), budget_.load(std::memory_order_relaxed),
+    const uint32_t cap = cap_for_pressure(host_used(), budget_.load(std::memory_order_relaxed),
                                           base_cap_.load(std::memory_order_relaxed));
     const uint32_t prev = last_cap_.exchange(cap, std::memory_order_relaxed);
     if (prev != cap) {
         const uint64_t n = cap_changes_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 64) {  // bounded log: a use hovering at a threshold must not flood
             std::fprintf(stderr, "[gpu] texture size cap %u -> %u px (%llu of %llu MiB in use)\n", prev, cap,
-                         static_cast<unsigned long long>(used_.load(std::memory_order_relaxed) >> 20),
+                         static_cast<unsigned long long>(host_used() >> 20),
                          static_cast<unsigned long long>(budget_.load(std::memory_order_relaxed) >> 20));
         }
     }
@@ -193,7 +206,7 @@ void TextureBudget::note_capped(uint32_t mips, uint64_t bytes) noexcept {
 }
 
 uint32_t TextureBudget::cap_with_extra(uint64_t extra_bytes) const noexcept {
-    return cap_for_pressure(saturating_add(used_.load(std::memory_order_relaxed), extra_bytes),
+    return cap_for_pressure(saturating_add(host_used(), extra_bytes),
                             budget_.load(std::memory_order_relaxed), base_cap_.load(std::memory_order_relaxed));
 }
 
@@ -229,14 +242,24 @@ void TextureBudget::note_shrunk_released(uint64_t saved_bytes) noexcept {
 
 void TextureBudget::update_hysteresis_after_free_locked() noexcept {
     const uint64_t budget = budget_.load(std::memory_order_relaxed);
-    const uint64_t used = used_.load(std::memory_order_relaxed);
-    if (budget == 0 || used <= pct_of(budget, kTextureReclaimTargetPercent)) {
+    if (budget == 0 || host_used() <= pct_of(budget, kTextureReclaimTargetPercent)) {
         reclaim_active_.store(false, std::memory_order_relaxed);
     }
 }
 
+void TextureBudget::drop_pending_locked(const LruEntry& e) noexcept {
+    if (e.resident) {
+        return;
+    }
+    const uint64_t pending = pending_.load(std::memory_order_relaxed);
+    pending_.store(pending > e.bytes ? pending - e.bytes : 0, std::memory_order_relaxed);
+    if (lru_pending_count_ > 0) {
+        --lru_pending_count_;
+    }
+}
+
 void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint64_t frame, bool pinned,
-                                     bool evictable) {
+                                     bool evictable, bool resident) {
     if (resource_id == 0) {
         return;
     }
@@ -245,6 +268,12 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     if (auto it = lru_index_.find(resource_id); it != lru_index_.end()) {
         LruEntry& e = *it->second;
         lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + bytes : bytes;
+        drop_pending_locked(e);
+        if (!resident) {
+            pending_.fetch_add(bytes, std::memory_order_relaxed);
+            ++lru_pending_count_;
+        }
+        e.resident = resident;
         if (e.pinned != pinned) {
             if (pinned) {
                 ++lru_pinned_count_;
@@ -262,12 +291,32 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
         }
         return;
     }
-    lru_list_.push_front(LruEntry{resource_id, bytes, tick, frame, pinned, evictable});
+    lru_list_.push_front(LruEntry{resource_id, bytes, tick, frame, pinned, evictable, resident});
     lru_index_.emplace(resource_id, lru_list_.begin());
     lru_tracked_bytes_ += bytes;
     if (pinned) {
         ++lru_pinned_count_;
     }
+    if (!resident) {
+        pending_.fetch_add(bytes, std::memory_order_relaxed);
+        ++lru_pending_count_;
+    }
+}
+
+void TextureBudget::set_texture_resident(uint32_t resource_id) {
+    if (resource_id == 0) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(lru_mutex_);
+        const auto it = lru_index_.find(resource_id);
+        if (it == lru_index_.end() || it->second->resident) {
+            return;
+        }
+        drop_pending_locked(*it->second);
+        it->second->resident = true;
+    }
+    note_peak();
 }
 
 void TextureBudget::touch_texture(uint32_t resource_id, uint64_t frame) {
@@ -300,6 +349,10 @@ void TextureBudget::update_texture_bytes(uint32_t resource_id, uint64_t new_byte
     }
     LruEntry& e = *it->second;
     lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + new_bytes : new_bytes;
+    if (!e.resident) {
+        const uint64_t pending = pending_.load(std::memory_order_relaxed);
+        pending_.store((pending > e.bytes ? pending - e.bytes : 0) + new_bytes, std::memory_order_relaxed);
+    }
     e.bytes = new_bytes;
 }
 
@@ -338,12 +391,13 @@ void TextureBudget::unregister_texture(uint32_t resource_id) {
     if (e.pinned && lru_pinned_count_ > 0) {
         --lru_pinned_count_;
     }
+    drop_pending_locked(e);
     lru_list_.erase(it->second);
     lru_index_.erase(it);
 }
 
 BudgetPressureTier TextureBudget::current_pressure_tier() const noexcept {
-    return pressure_tier_for(used_.load(std::memory_order_relaxed), budget_.load(std::memory_order_relaxed));
+    return pressure_tier_for(host_used(), budget_.load(std::memory_order_relaxed));
 }
 
 bool TextureBudget::is_reclaim_active() const noexcept {
@@ -351,7 +405,7 @@ bool TextureBudget::is_reclaim_active() const noexcept {
 }
 
 uint64_t TextureBudget::bytes_to_reclaim(uint64_t incoming_bytes) noexcept {
-    const uint64_t used = used_.load(std::memory_order_relaxed);
+    const uint64_t used = host_used();
     const uint64_t budget = budget_.load(std::memory_order_relaxed);
     if (budget == 0) {
         reclaim_active_.store(false, std::memory_order_relaxed);
@@ -422,6 +476,7 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
             if (e.pinned && lru_pinned_count_ > 0) {
                 --lru_pinned_count_;
             }
+            drop_pending_locked(e);
             lru_list_.erase(it->second);
             lru_index_.erase(it);
         }
@@ -434,7 +489,8 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
 TextureBudgetStats TextureBudget::stats() const noexcept {
     TextureBudgetStats s;
     s.budget_bytes = budget_.load(std::memory_order_relaxed);
-    s.used_bytes = used_.load(std::memory_order_relaxed);
+    s.used_bytes = host_used();
+    s.pending_bytes = pending_.load(std::memory_order_relaxed);
     s.peak_used_bytes = peak_.load(std::memory_order_relaxed);
     s.base_cap = base_cap_.load(std::memory_order_relaxed);
     s.current_cap = last_cap_.load(std::memory_order_relaxed);
@@ -454,6 +510,7 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
         s.lru_evictions = lru_evictions_;
         s.lru_bytes_reclaimed = lru_bytes_reclaimed_;
         s.lru_pinned_textures = lru_pinned_count_;
+        s.pending_textures = lru_pending_count_;
     }
     return s;
 }

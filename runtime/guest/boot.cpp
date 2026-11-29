@@ -3160,6 +3160,8 @@ std::string build_report() {
         o += "  \"texture_budget\": {\"budget_mb\": " + std::to_string(tb.budget_bytes >> 20) +
              ", \"used_mb\": " + std::to_string(tb.used_bytes >> 20) +
              ", \"peak_used_mb\": " + std::to_string(tb.peak_used_bytes >> 20) +
+             ", \"pending_mb\": " + std::to_string(tb.pending_bytes >> 20) +
+             ", \"pending_textures\": " + std::to_string(tb.pending_textures) +
              ", \"base_cap\": " + std::to_string(tb.base_cap) + ", \"current_cap\": " + std::to_string(tb.current_cap) +
              ", \"cap_changes\": " + std::to_string(tb.cap_changes) +
              ", \"textures_capped\": " + std::to_string(tb.textures_capped) +

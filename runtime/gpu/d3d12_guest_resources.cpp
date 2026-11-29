@@ -4386,9 +4386,11 @@ bool Resource::initialize() {
                 budget_bytes_ = texture_chain_bytes(p.width, p.height, is3d ? p.depth_or_layers : 1u, mips_,
                                                     bl.block_width, bl.block_height, bl.block_bytes, 0u,
                                                     is3d ? 1u : p.depth_or_layers);
-                texture_budget().note_created(budget_bytes_);
+                // Not resident while the create packet is held: never-used textures cost no host memory.
                 texture_budget().register_texture(id_, budget_bytes_, dev.present_epoch(),
-                                                  /*pinned=*/rt || depth || back_buffer_.load(), /*evictable=*/false);
+                                                  /*pinned=*/rt || depth || back_buffer_.load(), /*evictable=*/false,
+                                                  /*resident=*/!dev.gpu_object_pending(id_));
+                texture_budget().note_created(budget_bytes_);
             }
             if (gpu_va_ != 0 && gpu_va_ < Device::kFakeGpuVaBase) {
                 TrackedTexture tt{};

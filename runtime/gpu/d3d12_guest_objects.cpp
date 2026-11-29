@@ -699,6 +699,7 @@ void Device::emit_locked(const uint8_t* bytes, size_t n) {
             deferred_creates_.erase(it);
             ++gpu_objects_created_on_use_;
             count_work(Work::GpuObjectsCreatedOnUse);
+            texture_budget().set_texture_resident(id);  // its host texture now counts in the budget
             flush_to(before_off);
             out.insert(out.end(), pkt.begin(), pkt.end());
             return;

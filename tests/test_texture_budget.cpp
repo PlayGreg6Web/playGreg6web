@@ -274,6 +274,55 @@ void test_streaming_gigabytes_hysteresis_and_concurrency() {
     CHECK(t.stats().lru_tracked_textures == 0u && t.stats().lru_tracked_bytes == 0u &&
           t.stats().lru_pinned_textures == 0u);
 }
+
+void test_pending_textures_stay_out_of_host_use() {
+    // Lazily created guest textures (G66): registered with their create packet still held, they are
+    // counted but leave the host use, the cap and reclamation alone until their host texture exists.
+    TextureBudget t;
+    t.set_budget_bytes(1000);
+    t.register_texture(1, 100, 1, /*pinned=*/false, /*evictable=*/true);
+    t.note_created(100);
+    t.register_texture(2, 900, 1, /*pinned=*/false, /*evictable=*/false, /*resident=*/false);
+    t.note_created(900);
+    TextureBudgetStats s = t.stats();
+    CHECK(s.used_bytes == 100u && s.pending_bytes == 900u && s.pending_textures == 1u);
+    CHECK(s.peak_used_bytes == 100u);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Normal && t.current_cap() == 0);
+    CHECK(t.bytes_to_reclaim() == 0u);
+    CHECK(t.select_eviction_candidates(5, 0).empty());  // the address texture is not evicted
+
+    // A capped reallocation of the held create moves the pending bytes, not the host use.
+    t.note_host_realloc(400);
+    t.update_texture_bytes(2, 500);
+    s = t.stats();
+    CHECK(s.used_bytes == 100u && s.pending_bytes == 500u);
+
+    // Its create packet is written: now it counts (and presses the address texture out).
+    t.set_texture_resident(2);
+    s = t.stats();
+    CHECK(s.used_bytes == 600u && s.pending_bytes == 0u && s.pending_textures == 0u && s.peak_used_bytes == 600u);
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Normal);
+    t.set_texture_resident(2);  // idempotent
+    CHECK(t.stats().used_bytes == 600u);
+
+    // A texture released before its create was written leaves no trace in the host use.
+    t.register_texture(3, 300, 2, false, false, /*resident=*/false);
+    t.note_created(300);
+    CHECK(t.stats().used_bytes == 600u && t.stats().pending_bytes == 300u);
+    t.unregister_texture(3);
+    t.note_destroyed(300);
+    s = t.stats();
+    CHECK(s.used_bytes == 600u && s.pending_bytes == 0u && s.lru_tracked_textures == 2u);
+
+    // Many held creates past the budget: no pressure, no reclamation of the resident textures.
+    for (uint32_t id = 10; id < 20; ++id) {
+        t.register_texture(id, 1000, 3, false, false, /*resident=*/false);
+        t.note_created(1000);
+    }
+    CHECK(t.current_pressure_tier() == BudgetPressureTier::Normal && t.bytes_to_reclaim() == 0u);
+    t.reset();
+    CHECK(t.stats().pending_bytes == 0u && t.stats().pending_textures == 0u);
+}
 }  // namespace
 
 int main() {
@@ -286,6 +335,7 @@ int main() {
     test_pressure_tiers_and_reclaim_targets();
     test_lru_ordering_pinning_and_age_protection();
     test_streaming_gigabytes_hysteresis_and_concurrency();
+    test_pending_textures_stay_out_of_host_use();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

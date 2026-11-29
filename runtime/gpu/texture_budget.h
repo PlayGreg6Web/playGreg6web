@@ -19,6 +19,13 @@
 // below the pressure tier the cap came from (cap_with_extra / restore_fits), so a texture does not
 // flap between the sizes as its own shrinking moves the use across a threshold.
 //
+// A guest resource's host texture is created lazily (G66, Device::defer_create): its create packet is
+// held until the first packet that uses it, and many are never used at all. Such a texture is
+// registered as not resident: it is counted (note_created) but its bytes are left out of the use the
+// cap, the pressure tier and LRU reclamation see, until set_texture_resident() marks its create packet
+// written. Otherwise never-created textures fill the budget and reclamation evicts address textures
+// to free memory the host never allocated.
+//
 // Pure bookkeeping, thread-safe, no GPU packets.
 
 #include <atomic>
@@ -90,8 +97,10 @@ struct LruEvictCandidate {
 
 struct TextureBudgetStats {
     uint64_t budget_bytes = 0;
-    uint64_t used_bytes = 0;
+    uint64_t used_bytes = 0;       // host-resident bytes (counted bytes minus pending_bytes)
     uint64_t peak_used_bytes = 0;
+    uint64_t pending_bytes = 0;    // counted textures whose host texture is not created yet
+    uint64_t pending_textures = 0;
     uint32_t base_cap = 0;
     uint32_t current_cap = 0;         // 0 = none
     uint64_t cap_changes = 0;         // times the effective cap moved
@@ -147,8 +156,12 @@ public:
     // Registers (or updates) a live texture in the LRU residency table.
     // `pinned` protects back buffers, render targets, depth/stencil, etc. from LRU eviction.
     // `evictable` marks whether the caller can destroy/evict this host texture under VRAM pressure.
+    // `resident` = false: the host texture is not created yet (its create packet is held); its bytes
+    // stay out of the host use until set_texture_resident(). Register before note_created().
     void register_texture(uint32_t resource_id, uint64_t bytes, uint64_t frame = 0, bool pinned = false,
-                          bool evictable = true);
+                          bool evictable = true, bool resident = true);
+    // The host texture of `resource_id` now exists (its held create packet was written).
+    void set_texture_resident(uint32_t resource_id);
     // Moves `resource_id` to MRU front and records its latest access frame.
     void touch_texture(uint32_t resource_id, uint64_t frame = 0);
     // Updates the tracked host byte size of a registered texture (e.g. after cap shrink/restore).
@@ -187,12 +200,17 @@ private:
         uint64_t last_used_frame = 0;
         bool pinned = false;
         bool evictable = true;
+        bool resident = true;
     };
 
     void update_hysteresis_after_free_locked() noexcept;
+    uint64_t host_used() const noexcept;  // used_ minus the bytes of not yet created textures
+    void note_peak() noexcept;
+    void drop_pending_locked(const LruEntry& e) noexcept;
 
     std::atomic<uint64_t> budget_{0};
-    std::atomic<uint64_t> used_{0};
+    std::atomic<uint64_t> used_{0};     // every counted texture, created or not
+    std::atomic<uint64_t> pending_{0};  // of those, not created on the host yet (changed under lru_mutex_)
     std::atomic<uint64_t> peak_{0};
     std::atomic<uint32_t> base_cap_{0};
     std::atomic<uint32_t> last_cap_{0};
@@ -210,6 +228,7 @@ private:
     uint64_t lru_tick_ = 0;
     uint64_t lru_tracked_bytes_ = 0;
     uint64_t lru_pinned_count_ = 0;
+    uint64_t lru_pending_count_ = 0;
     uint64_t lru_evictions_ = 0;
     uint64_t lru_bytes_reclaimed_ = 0;
     std::atomic<bool> reclaim_active_{false};
