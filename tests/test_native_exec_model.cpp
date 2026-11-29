@@ -2217,6 +2217,50 @@ void test_target_dump_model() {
     CHECK(target_dump_stem(12, 5, "depth", 0) == "pass-012-tex-5-depth");
     CHECK(target_dump_stem(3, 9, "", 2) == "pass-003-tex-9-c2");
     CHECK(show_target_wgsl(false).find("u.mode.y == 1u") != std::string::npos);
+
+    // Integer targets: raw rg32uint, rows padded; a cleared texel (0xffffffff) is the mode.
+    uint8_t raw[2 * 16] = {};  // 2 rows of 2 texels, row pitch 16
+    const uint32_t texels[4][2] = {{0xffffffffu, 0}, {7, 3}, {0xffffffffu, 0}, {0xffffffffu, 0}};
+    for (int i = 0; i < 4; ++i) std::memcpy(raw + (i / 2) * 16 + (i % 2) * 8, texels[i], 8);
+    UintDumpStats us = uint_dump_stats(raw, 16, 2, 2, 2, 4, false);
+    CHECK(us.texels == 4 && us.nonzero == 4 && us.min[0] == 7 && us.max[0] == 0xffffffffll && us.max[1] == 3);
+    CHECK(us.distinct0 == 2 && us.mode0 == 0xffffffffll && us.mode0_count == 3);
+    CHECK(uint_dump_stats_text(us).find("not-mode 25.0%") != std::string::npos);
+    const uint8_t sint8[2] = {0xff, 0x02};
+    us = uint_dump_stats(sint8, 2, 2, 1, 1, 1, true);
+    CHECK(us.min[0] == -1 && us.max[0] == 2);
+    CHECK(uint_dump_stats(raw, 8, 2, 2, 2, 4, false).texels == 0);  // row pitch too small
+    CHECK(uint_dump_stats_text(UintDumpStats{}) == "EMPTY");
+
+    GpuRenderPipelineKey k{};
+    k.depth_stencil.format = 40;
+    k.depth_stencil.depth_compare = 5;
+    k.depth_stencil.depth_write_enabled = 1;
+    k.primitive.cull_mode = 2;
+    k.multisample.count = 1;
+    k.multisample.mask = 0xffffffffu;
+    k.color_target_count = 1;
+    k.color_targets[0].write_mask = 0xf;
+    const float vp[6] = {0, 0, 1280, 720, 0, 1};
+    const uint32_t sref = 3;
+    std::string st = draw_state_text(k, 40, vp, &sref);
+    CHECK(st.find("cmp greater write 1") != std::string::npos);
+    CHECK(st.find("cull back front ccw") != std::string::npos);
+    CHECK(st.find("vp 0,0 1280x720 depth 0..1 sref 3") != std::string::npos);
+    CHECK(st.find("wmask 0xf") != std::string::npos);
+    CHECK(draw_state_text(k, 0, nullptr, nullptr).find("ds none") != std::string::npos);
+
+    CHECK(probe_text(4, 0x5e, 0, 0).find("NO COVERAGE") != std::string::npos);
+    CHECK(probe_text(4, 0x5e, 0, 10).find("NOTHING PASSED") != std::string::npos);
+    CHECK(probe_text(4, 0x5e, 9, 10).find(": ok") != std::string::npos);
+
+    bool all = false;
+    std::vector<uint64_t> hashes;
+    std::string err;
+    CHECK(parse_dump_probe("all", &all, &hashes, &err) && all && hashes.empty());
+    CHECK(parse_dump_probe("0x5ee5cc8022e7958a,0x1f", &all, &hashes, &err) && !all && hashes.size() == 2 &&
+          hashes[0] == 0x5ee5cc8022e7958aull && hashes[1] == 0x1f);
+    CHECK(!parse_dump_probe("0x5e,", &all, &hashes, &err) && !parse_dump_probe("zz", &all, &hashes, &err));
 }
 
 void test_rt_prelude_model() {

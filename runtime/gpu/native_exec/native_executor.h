@@ -163,6 +163,13 @@ struct ExecutorOptions {
     std::vector<uint64_t> dump_targets_at;
     std::string dump_targets_dir;
     uint32_t dump_targets_max_dim = 640;
+    // --dump-probe all | 0x<hash>[,...] (with dump_targets_at; target_dump_model.h probe_text): in a dumped frame
+    // every draw of these pipelines (perf hash, vertex or fragment shader hash) is counted with an occlusion query
+    // as the title runs it, then drawn again in the same pass with depth / stencil Always, culling off and every
+    // write masked (no depth / stencil / colour writes; skipped when the fragment stage writes storage) under a
+    // second query: what the vertex stage covers. Results go to <dump dir>/present-<N>/probes.txt. Diagnosis only.
+    bool dump_probe_all = false;
+    std::vector<uint64_t> dump_probe;
     // Dispatch watch (dispatch_watch_model.h; --watch-gpu-va cs:0x<hash>): every dispatch of these compute
     // shaders is logged with its arguments and its bound buffers, read back right before it. Diagnosis only.
     std::vector<uint64_t> watch_dispatch;

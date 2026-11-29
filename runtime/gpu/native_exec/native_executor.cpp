@@ -2271,6 +2271,7 @@ struct NativeExecutor::Impl {
         std::vector<TargetRef> colors;   // texture colour attachments, slot order (slot kept in .layer's sibling)
         std::vector<uint32_t> slots;
         std::optional<TargetRef> depth;
+        std::string depth_ops;           // the depth-stencil attachment's load / store / clear / read-only state
         DumpCounters at;                 // counters when the pass began
         bool same_targets(const DumpPass& o) const {
             auto same = [](const TargetRef& a, const TargetRef& b) { return a == b && a.mip == b.mip && a.layer == b.layer; };
@@ -2317,8 +2318,15 @@ struct NativeExecutor::Impl {
             d.colors.push_back(TargetRef{b.colors[i].texture_id, false, b.colors[i].base_mip, b.colors[i].base_layer});
             d.slots.push_back(i);
         }
-        if (b.has_ds && b.ds.texture_id != 0)
+        if (b.has_ds && b.ds.texture_id != 0) {
             d.depth = TargetRef{b.ds.texture_id, true, b.ds.view.base_mip_level, b.ds.view.base_array_layer};
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "depth load %u store %u clear %g ro %u, stencil load %u store %u clear %u ro %u",
+                          b.ds.depth_load_op, b.ds.depth_store_op, static_cast<double>(b.ds.depth_clear_value),
+                          b.ds.depth_read_only, b.ds.stencil_load_op, b.ds.stencil_store_op, b.ds.stencil_clear_value,
+                          b.ds.stencil_read_only);
+            d.depth_ops = buf;
+        }
         d.at = dump_counters_now();
         dump_passes.push_back(std::move(d));
     }
@@ -2448,6 +2456,17 @@ struct NativeExecutor::Impl {
             }
             s += "]";
         }
+        if (!dispatch && e.active_pipeline) {
+            auto it = render_pipelines.find(*e.active_pipeline);
+            if (it != render_pipelines.end() && it->second.rebuild) {
+                const GpuRenderPipelineKey& k = it->second.rebuild->h.key;
+                const uint8_t dfmt = e.pass_fmt.known && e.pass_fmt.depth_known ? e.pass_fmt.depth : k.depth_stencil.format;
+                s += draw_state_text(k, dfmt, e.viewport ? e.viewport->data() : nullptr,
+                                     e.stencil_ref ? &*e.stencil_ref : nullptr);
+            } else {
+                s += " | state unknown";
+            }
+        }
         const uint32_t after = static_cast<uint32_t>(dump_passes.size());
         if (!dump_work.empty() && dump_work.back().after == after && dump_work.back().text == s) {
             ++dump_work.back().repeat;
@@ -2460,6 +2479,9 @@ struct NativeExecutor::Impl {
         std::string stem, desc, error;
         wgpu::Buffer buf;
         uint32_t row = 0, w = 0, h = 0;
+        // An integer target copied raw (no display shader): texel layout; channels 0 = a drawn (rgba16float) job.
+        uint32_t raw_channels = 0, raw_channel_bytes = 0;
+        bool raw_signed = false;
     };
     struct DumpFrame {
         std::filesystem::path dir;
@@ -2475,9 +2497,7 @@ struct NativeExecutor::Impl {
     std::shared_ptr<DumpFrame> encode_target_dump(wgpu::CommandEncoder& enc) {
         auto df = std::make_shared<DumpFrame>();
         df->present = frame_count;
-        const std::filesystem::path base =
-            options.dump_targets_dir.empty() ? shot_dir / "targets" : std::filesystem::path(options.dump_targets_dir);
-        df->dir = base / ("present-" + std::to_string(frame_count));
+        df->dir = dump_dir_now();
         const DumpCounters end = dump_counters_now();
         std::unordered_map<const void*, uint32_t> by_handle;
         if (!dump_storage.empty())
@@ -2535,6 +2555,7 @@ struct NativeExecutor::Impl {
                                    job_for(d.colors[c], target_dump_stem(static_cast<uint32_t>(p), d.colors[c].id, "", d.slots[c]), ""));
             if (d.depth)
                 df->head.push_back("  depth " + job_for(*d.depth, target_dump_stem(static_cast<uint32_t>(p), d.depth->id, "depth", 0), "depth"));
+            if (d.depth) df->head.push_back("  " + d.depth_ops);
             for (DumpRunEnd& r : dump_run_ends) {
                 if (r.pass != p || !r.job) continue;
                 df->head.push_back("  at run end: " + r.label + " @" + std::to_string(df->jobs.size()));
@@ -2596,6 +2617,10 @@ struct NativeExecutor::Impl {
         const bool volume = st.dimension == 2 && !t.bc3d_fallback && !ref.depth;
         ShowTexture chk = st;
         if (volume) chk.dimension = 1;
+        if (!ref.depth && !volume && st.sample_count == 1 && format_valid(st.format) && format_is_integer(st.format)) {
+            encode_raw_dump_job(enc, t, st.format, sub, mw, mh, j);
+            return;
+        }
         const std::string why = show_target_unsupported(chk, ref.depth);
         if (!why.empty()) {
             j->error = "cannot be dumped: " + why;
@@ -2689,6 +2714,43 @@ struct NativeExecutor::Impl {
         enc.CopyTextureToBuffer(&src, &dst, &extent);
     }
 
+    // An integer colour / storage target (an rg32uint visibility buffer): copied texel for texel into the
+    // read-back buffer, written as <stem>.bin (tight rows) with per-channel stats (uint_dump_stats).
+    void encode_raw_dump_job(wgpu::CommandEncoder& enc, const TextureEntry& t, uint8_t fmt, const ShowSubresource& sub,
+                             uint32_t mw, uint32_t mh, DumpJob* j) {
+        const FormatInfo& fi = format_info(fmt);
+        const std::string_view name = fi.name;
+        const bool packed = name.find("10") != std::string_view::npos;  // rgb10a2uint: one 32-bit channel
+        const uint32_t channels = packed ? 1 : name.rfind("rgba", 0) == 0 || name.rfind("bgra", 0) == 0 ? 4
+                                             : name.rfind("rg", 0) == 0                                   ? 2
+                                                                                                          : 1;
+        if (!(t.texture.GetUsage() & wgpu::TextureUsage::CopySrc)) {
+            j->error = "cannot be dumped: integer format without CopySrc usage";
+            return;
+        }
+        j->raw_channels = channels;
+        j->raw_channel_bytes = fi.bytes / channels;
+        j->raw_signed = name.size() >= 4 && name.substr(name.size() - 4) == "sint";
+        j->desc += " (raw)";
+        j->w = mw;
+        j->h = mh;
+        j->row = (mw * fi.bytes + 255u) & ~255u;
+        wgpu::BufferDescriptor rbd{};
+        rbd.size = uint64_t{j->row} * mh;
+        rbd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+        j->buf = device.CreateBuffer(&rbd);
+        wgpu::TexelCopyTextureInfo src{};
+        src.texture = t.texture;
+        src.mipLevel = sub.mip;
+        src.origin = {0, 0, sub.layer};
+        wgpu::TexelCopyBufferInfo dst{};
+        dst.buffer = j->buf;
+        dst.layout.bytesPerRow = j->row;
+        dst.layout.rowsPerImage = mh;
+        const wgpu::Extent3D extent{mw, mh, 1};
+        enc.CopyTextureToBuffer(&src, &dst, &extent);
+    }
+
     // After queue.Submit(): maps every job; a writer thread (shot_threads, joined by wait_idle) turns each into a
     // PNG + stats line; the last one writes index.txt.
     void dump_collect(const std::shared_ptr<DumpFrame>& df) {
@@ -2715,7 +2777,30 @@ struct NativeExecutor::Impl {
                 [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
                     Impl& s = *pd->self;
                     DumpJob& jb = pd->df->jobs[pd->i];
-                    if (st == wgpu::MapAsyncStatus::Success) {
+                    if (st == wgpu::MapAsyncStatus::Success && jb.raw_channels) {
+                        const size_t sz = static_cast<size_t>(uint64_t{jb.row} * jb.h);
+                        const auto* mapped = static_cast<const uint8_t*>(jb.buf.GetConstMappedRange(0, sz));
+                        std::vector<uint8_t> raw(mapped, mapped + sz);
+                        jb.buf.Unmap();
+                        jb.buf = nullptr;
+                        std::lock_guard<std::mutex> lock(s.shot_mu);
+                        s.shot_threads.emplace_back([&s, df = pd->df, i = pd->i, raw = std::move(raw)]() {
+                            const DumpJob& j = df->jobs[i];
+                            const UintDumpStats us = uint_dump_stats(raw.data(), j.row, j.w, j.h, j.raw_channels,
+                                                                     j.raw_channel_bytes, j.raw_signed);
+                            const size_t tight = size_t{j.w} * j.raw_channels * j.raw_channel_bytes;
+                            const std::filesystem::path p = df->dir / (j.stem + ".bin");
+                            std::ofstream f(p, std::ios::binary);
+                            for (uint32_t y = 0; y < j.h; ++y)
+                                f.write(reinterpret_cast<const char*>(raw.data() + size_t{j.row} * y),
+                                        static_cast<std::streamsize>(tight));
+                            const bool ok = static_cast<bool>(f);
+                            ok ? ++s.dump_saved : ++s.dump_failed;
+                            df->results[i] = j.desc + ": " + uint_dump_stats_text(us) + " -> " +
+                                             (ok ? p.filename().string() : std::string("(write failed)"));
+                            s.dump_finish(df);
+                        });
+                    } else if (st == wgpu::MapAsyncStatus::Success) {
                         const size_t sz = static_cast<size_t>(uint64_t{jb.row} * jb.h);
                         const auto* mapped = static_cast<const uint8_t*>(jb.buf.GetConstMappedRange(0, sz));
                         std::vector<float> px = dump_rgba16f_to_float(mapped, jb.row, jb.w, jb.h);
@@ -8856,6 +8941,14 @@ struct NativeExecutor::Impl {
         bool occ_seg_open = false;  // the active render pass has the active queries' slot begun
         std::vector<GuestOcclusionQuery> occ_done;
         uint32_t occ_used = 0;  // pool slots taken in this encoder
+        // --dump-probe: the probed draws of this encoder (two pool slots each; resolved by probe_resolve).
+        struct Probe {
+            uint32_t passed_slot = 0, covered_slot = 0, pass = 0;
+            uint64_t hash = 0;
+            std::string skipped;  // non-empty: not probed, why
+            wgpu::RenderPipeline pipe;
+        };
+        std::vector<Probe> probes;
         void occ_seg_close() {
             if (!occ_seg_open) return;
             occ_seg_open = false;
@@ -9232,6 +9325,7 @@ struct NativeExecutor::Impl {
         if (timer_pass(e, d3d12_guest::GpuPassKind::Render, lookahead_hash(e, e.idx + 1, false), &tw))
             rp.timestampWrites = &tw;
         e.seg_begin(tw, rp.timestampWrites != nullptr, lookahead_hash(e, e.idx + 1, false));
+        if (!occ_pool && probe_on()) ensure_occlusion_pool();
         rp.occlusionQuerySet = occ_pool;  // guest occlusion queries count this pass's draws (occ_before_draw)
         e.reset_render_pass_state();
         e.rpass = e.enc.BeginRenderPass(&rp);
@@ -9459,8 +9553,13 @@ struct NativeExecutor::Impl {
             remap_before_draw(e);
             if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                e.rpass.Draw(d->vertex_count, clamp_draw_instances(d->vertex_count, d->instance_count), d->first_vertex,
-                             d->first_instance);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    e.rpass.Draw(d->vertex_count, clamp_draw_instances(d->vertex_count, d->instance_count),
+                                 d->first_vertex, d->first_instance);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
@@ -9471,8 +9570,13 @@ struct NativeExecutor::Impl {
             remap_before_draw(e);
             if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                e.rpass.DrawIndexed(di->index_count, clamp_draw_instances(di->index_count, di->instance_count),
-                                    di->first_index, di->base_vertex, di->first_instance);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    e.rpass.DrawIndexed(di->index_count, clamp_draw_instances(di->index_count, di->instance_count),
+                                        di->first_index, di->base_vertex, di->first_instance);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
@@ -9496,8 +9600,13 @@ struct NativeExecutor::Impl {
                 alias_post_dispatch(e);
             } else if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
-                else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
+                    else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
                 ++stats.draws;
                 if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
@@ -9739,6 +9848,194 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         query_sets[c.id] = std::move(qs);
         ++stats.query_sets_created;
+    }
+
+    // ---- --dump-probe (native_executor.h): occlusion counts of a dumped frame's draws as run / covering ----
+
+    std::filesystem::path dump_dir_now() const {
+        const std::filesystem::path base =
+            options.dump_targets_dir.empty() ? shot_dir / "targets" : std::filesystem::path(options.dump_targets_dir);
+        return base / ("present-" + std::to_string(frame_count));
+    }
+    bool probe_on() const { return !options.dump_targets_at.empty() && (options.dump_probe_all || !options.dump_probe.empty()); }
+    static constexpr size_t kMaxProbesPerEncoder = 1024;
+    std::unordered_map<uint64_t, std::shared_ptr<RenderPipelineEntry>> probe_pipes;  // by pipeline id and pass formats
+    struct ProbeRead {
+        wgpu::Buffer buf;  // MapRead, `slots` u64 occlusion results
+        uint32_t slots = 0;
+        std::vector<Encoder::Probe> probes;
+        std::filesystem::path dir;
+    };
+    std::vector<ProbeRead> probe_reads;  // resolved this encoder, mapped by probe_collect after the submit
+
+    // The probe variant of a pipeline: its shaders and layout (so the bound groups stay valid), the pass's
+    // attachment formats, depth / stencil Always, no depth / stencil / colour writes, culling off, full sample mask.
+    const wgpu::RenderPipeline* probe_pipeline(uint32_t id, const RenderPipelineEntry& base, const PassFormats& pf,
+                                               std::string* why) {
+        if (!base.rebuild || !base.rebuild->layout || base.auto_meta.remap) {
+            *why = "auto / remapped layout";
+            return nullptr;
+        }
+        const PipelineRebuild& rb = *base.rebuild;
+        if (rb.fs) {
+            const ShaderBindingAccess& acc = access_of(*rb.fs);
+            bool writes = !acc.known;
+            for (const BindingAccessEntry& b : acc.entries) writes = writes || b.access == BindingAccess::Written;
+            if (writes) {
+                *why = "fragment stage writes storage";
+                return nullptr;
+            }
+        }
+        const uint64_t key = uint64_t{id} * 0x9E3779B97F4A7C15ull ^ (pf.known ? pf.hash() : 0);
+        auto [it, fresh] = probe_pipes.try_emplace(key);
+        if (fresh) {
+            it->second = std::make_shared<RenderPipelineEntry>();
+            GpuCreateRenderPipeline2Payload h = rb.h;
+            GpuRenderPipelineKey& k = h.key;
+            constexpr uint8_t always = 8;  // compare function code (wgpu_compare)
+            k.depth_stencil.depth_compare = always;
+            k.depth_stencil.depth_write_enabled = 0;
+            for (GpuStencilFaceKey* f : {&k.depth_stencil.stencil_front, &k.depth_stencil.stencil_back})
+                *f = GpuStencilFaceKey{always, 0, 0, 0};
+            k.depth_stencil.stencil_write_mask = 0;
+            k.depth_stencil.depth_bias = 0;
+            k.depth_stencil.depth_bias_slope_scale_bits = 0;
+            k.depth_stencil.depth_bias_clamp_bits = 0;
+            k.primitive.cull_mode = 0;
+            for (GpuColorTargetKey& t : k.color_targets) {
+                t.write_mask = 0;
+                t.blend_enabled = 0;
+            }
+            k.multisample.mask = 0xFFFFFFFFu;
+            k.multisample.alpha_to_coverage_enabled = 0;
+            if (!build_render_pipeline2(h, &*rb.layout, *rb.vs, rb.fs.get(), pf.known ? &pf : nullptr, it->second.get()))
+                it->second->failed = true;
+        }
+        const RenderPipelineEntry& pe = *it->second;
+        const wgpu::RenderPipeline& p = resolve(pe);
+        if (pe.failed || !p) {
+            *why = "probe pipeline failed";
+            return nullptr;
+        }
+        return &p;
+    }
+
+    // Before a draw: whether it is probed (the index of its Encoder::Probe, the passed-query begun), else -1.
+    int probe_begin(Encoder& e) {
+        if (!probe_on() || !dump_wanted_now() || !e.rpass || !e.active_pipeline) return -1;
+        auto it = render_pipelines.find(*e.active_pipeline);
+        if (it == render_pipelines.end()) return -1;
+        const RenderPipelineEntry& base = it->second;
+        if (!options.dump_probe_all) {
+            bool hit = false;
+            for (uint64_t h : options.dump_probe) hit = hit || h == base.perf_hash || h == base.vs_hash || h == base.fs_hash;
+            if (!hit) return -1;
+        }
+        if (e.probes.size() >= kMaxProbesPerEncoder) return -1;
+        Encoder::Probe pr;
+        pr.hash = base.perf_hash;
+        pr.pass = dump_passes.empty() ? 0 : static_cast<uint32_t>(dump_passes.size() - 1);
+        if (!e.explicit_pass || !occ_pool) pr.skipped = "not in an explicit pass with the occlusion pool";
+        else if (e.occ_seg_open) pr.skipped = "a guest occlusion query is active";
+        else if (e.occ_used + 2 > kOcclusionPoolSlots) pr.skipped = "occlusion pool full";
+        else if (const wgpu::RenderPipeline* p = probe_pipeline(*e.active_pipeline, base, e.pass_fmt, &pr.skipped)) pr.pipe = *p;
+        e.probes.push_back(std::move(pr));
+        Encoder::Probe& q = e.probes.back();
+        if (!q.skipped.empty()) return -1;
+        q.passed_slot = e.occ_used;
+        q.covered_slot = e.occ_used + 1;
+        e.occ_used += 2;
+        e.rpass.BeginOcclusionQuery(q.passed_slot);
+        return static_cast<int>(e.probes.size() - 1);
+    }
+
+    // After the title's draw: ends its query, draws it again with the probe variant under the second one and puts
+    // the title's pipeline back (the bound groups, buffers and dynamic state stay).
+    template <class Draw>
+    void probe_end(Encoder& e, int idx, const Draw& draw) {
+        e.rpass.EndOcclusionQuery();
+        const Encoder::Probe& q = e.probes[static_cast<size_t>(idx)];
+        e.set_render_pipeline(q.pipe);
+        e.rpass.BeginOcclusionQuery(q.covered_slot);
+        draw();
+        e.rpass.EndOcclusionQuery();
+        e.set_render_pipeline(e.cur_rpipe);
+    }
+
+    // No pass open, before occ_fold resets the pool: copies the encoder's probe results out.
+    void probe_resolve(Encoder& e) {
+        if (e.probes.empty()) return;
+        ProbeRead r;
+        for (const Encoder::Probe& q : e.probes)
+            if (q.skipped.empty()) r.slots = std::max(r.slots, q.covered_slot + 1);
+        if (r.slots) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = uint64_t{r.slots} * 8;
+            bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
+            wgpu::Buffer resolved = device.CreateBuffer(&bd);
+            e.enc.ResolveQuerySet(occ_pool, 0, r.slots, resolved, 0);
+            bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+            r.buf = device.CreateBuffer(&bd);
+            e.enc.CopyBufferToBuffer(resolved, 0, r.buf, 0, bd.size);
+        }
+        r.probes = std::move(e.probes);
+        e.probes.clear();
+        r.dir = dump_dir_now();
+        probe_reads.push_back(std::move(r));
+    }
+
+    static void probe_write(const ProbeRead& r, const uint64_t* results) {
+        std::string text;
+        for (const Encoder::Probe& q : r.probes) {
+            if (!q.skipped.empty()) {
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "pass %u draw 0x%016llx not probed: ", q.pass,
+                              static_cast<unsigned long long>(q.hash));
+                text += buf + q.skipped + "\n";
+            } else {
+                text += probe_text(q.pass, q.hash, results ? results[q.passed_slot] : 0,
+                                   results ? results[q.covered_slot] : 0) +
+                        (results ? "" : " (read-back failed)") + "\n";
+            }
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(r.dir, ec);
+        std::ofstream f(r.dir / "probes.txt", std::ios::binary | std::ios::app);
+        f << text;
+        std::fprintf(stderr, "[native_exec] draw probes (%s):\n%s", (r.dir / "probes.txt").string().c_str(), text.c_str());
+    }
+
+    // After the submit: maps each resolved probe buffer and appends its lines to probes.txt.
+    void probe_collect() {
+        for (ProbeRead& r : probe_reads) {
+            if (!r.buf) {
+                probe_write(r, nullptr);
+                continue;
+            }
+            struct Pending {
+                Impl* self;
+                ProbeRead r;
+            };
+            auto* pend = new Pending{this, std::move(r)};
+            ++pending_maps;
+            const wgpu::Buffer buf = pend->r.buf;
+            buf.MapAsync(
+                wgpu::MapMode::Read, 0, uint64_t{pend->r.slots} * 8, wgpu::CallbackMode::AllowProcessEvents,
+                [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
+                    if (st == wgpu::MapAsyncStatus::Success) {
+                        const auto* v =
+                            static_cast<const uint64_t*>(pd->r.buf.GetConstMappedRange(0, uint64_t{pd->r.slots} * 8));
+                        probe_write(pd->r, v);
+                        pd->r.buf.Unmap();
+                    } else {
+                        probe_write(pd->r, nullptr);
+                    }
+                    --pd->self->pending_maps;
+                    delete pd;
+                },
+                pend);
+        }
+        probe_reads.clear();
     }
 
     // Before a draw in the active render pass: the active occlusion queries count it, in a pool slot begun
@@ -11884,10 +12181,12 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             run_cmd(e, head[i]);
         }
         e.end_active();
+        probe_resolve(e);
         occ_fold(e, true);
         timer_resolve(e);
         const uint64_t tc = now_ns();
         e.submit();
+        probe_collect();
         const uint64_t td = now_ns();
         timer_collect(e);
         start_recorded_readbacks(true);
@@ -11985,6 +12284,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             run_cmd(e, pass_cmds[i]);
         }
         e.end_active();
+        probe_resolve(e);
         occ_fold(e, true);
         if (!e.render_pass_opened) {
             // The v1 clearing swapchain pass (_ensurePresentRenderPass with renderPassOpened false).
@@ -12088,6 +12388,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t tp1 = now_ns();
         stats.ns_present_encode += tp1 - tp0;
         e.submit();
+        probe_collect();
         timer_collect(e);
         start_recorded_readbacks(true);
         if (shot_buf) shot_collect(shot_buf, shot_row, shot_w, shot_h, shot_fmt);

@@ -9,11 +9,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
+
+#include "abi/playgta6_abi.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -148,6 +152,169 @@ inline std::string target_dump_stem(uint32_t pass, uint32_t id, const char* kind
     std::string s = buf;
     if (slot) s += "-c" + std::to_string(slot);
     return s;
+}
+
+// Integer targets (an rg32uint visibility buffer, ...) cannot go through the display shader: they are copied
+// raw (rows padded_row bytes apart, channels x channel_bytes per texel), written as <stem>.bin (tight rows) and
+// summarised per channel. mode0 is the most common channel-0 value (a cleared texel); "not-mode" is the share
+// of texels whose channel 0 differs from it.
+struct UintDumpStats {
+    uint32_t channels = 0;
+    uint64_t texels = 0, nonzero = 0;  // nonzero: any channel is not 0
+    int64_t min[4] = {0, 0, 0, 0}, max[4] = {0, 0, 0, 0};
+    uint64_t distinct0 = 0;  // distinct channel-0 values (at most kUintDumpDistinctCap are tracked)
+    bool distinct_capped = false;
+    int64_t mode0 = 0;
+    uint64_t mode0_count = 0;
+};
+inline constexpr size_t kUintDumpDistinctCap = size_t{1} << 16;
+
+inline int64_t uint_dump_channel(const uint8_t* p, uint32_t channel_bytes, bool is_signed) {
+    uint32_t u = 0;
+    std::memcpy(&u, p, channel_bytes);
+    if (!is_signed) return u;
+    const uint32_t bits = channel_bytes * 8;
+    if (bits == 32) return static_cast<int32_t>(u);
+    return (u >> (bits - 1) & 1u) ? static_cast<int64_t>(u) - (int64_t{1} << bits) : static_cast<int64_t>(u);
+}
+
+inline UintDumpStats uint_dump_stats(const uint8_t* src, size_t padded_row, uint32_t w, uint32_t h, uint32_t channels,
+                                     uint32_t channel_bytes, bool is_signed) {
+    UintDumpStats s;
+    if (!src || channels == 0 || channels > 4 || (channel_bytes != 1 && channel_bytes != 2 && channel_bytes != 4) ||
+        padded_row < size_t{w} * channels * channel_bytes)
+        return s;
+    s.channels = channels;
+    std::unordered_map<int64_t, uint64_t> seen;
+    for (uint32_t y = 0; y < h; ++y) {
+        const uint8_t* row = src + padded_row * y;
+        for (uint32_t x = 0; x < w; ++x) {
+            const uint8_t* t = row + size_t{x} * channels * channel_bytes;
+            bool nz = false;
+            for (uint32_t c = 0; c < channels; ++c) {
+                const int64_t v = uint_dump_channel(t + c * channel_bytes, channel_bytes, is_signed);
+                if (s.texels == 0 || v < s.min[c]) s.min[c] = v;
+                if (s.texels == 0 || v > s.max[c]) s.max[c] = v;
+                nz = nz || v != 0;
+                if (c != 0) continue;
+                auto it = seen.find(v);
+                if (it != seen.end()) ++it->second;
+                else if (seen.size() < kUintDumpDistinctCap) seen.emplace(v, 1);
+                else s.distinct_capped = true;
+            }
+            ++s.texels;
+            if (nz) ++s.nonzero;
+        }
+    }
+    s.distinct0 = seen.size();
+    for (const auto& [v, n] : seen)
+        if (n > s.mode0_count || (n == s.mode0_count && v < s.mode0)) {
+            s.mode0 = v;
+            s.mode0_count = n;
+        }
+    return s;
+}
+
+inline std::string uint_dump_stats_text(const UintDumpStats& s) {
+    if (s.texels == 0) return "EMPTY";
+    bool flat = true;
+    for (uint32_t c = 0; c < s.channels; ++c) flat = flat && s.min[c] == s.max[c];
+    const double t = static_cast<double>(s.texels);
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "%s raw nonzero %.1f%%", flat ? "FLAT" : "ok", 100.0 * static_cast<double>(s.nonzero) / t);
+    std::string out = buf;
+    for (uint32_t c = 0; c < s.channels; ++c) {
+        std::snprintf(buf, sizeof buf, " ch%u %lld..%lld", c, static_cast<long long>(s.min[c]), static_cast<long long>(s.max[c]));
+        out += buf;
+    }
+    std::snprintf(buf, sizeof buf, " distinct ch0 %llu%s mode ch0 0x%llx not-mode %.1f%%",
+                  static_cast<unsigned long long>(s.distinct0), s.distinct_capped ? "+" : "",
+                  static_cast<unsigned long long>(static_cast<uint64_t>(s.mode0)),
+                  100.0 * static_cast<double>(s.texels - s.mode0_count) / t);
+    return out + buf;
+}
+
+// What a draw of a dumped frame ran with: the pipeline's depth-stencil / primitive / multisample state as the
+// executor builds it (depth_fmt: the pass's depth format code when it overrides the pipeline's, 0 = no
+// depth-stencil state) and the pass's dynamic viewport / stencil reference (null: not set in this pass).
+inline const char* dump_compare_name(uint8_t c) {
+    static const char* kN[9] = {"undef", "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always"};
+    return c < 9 ? kN[c] : "bad";
+}
+inline std::string draw_state_text(const GpuRenderPipelineKey& k, uint8_t depth_fmt, const float* viewport6,
+                                   const uint32_t* stencil_ref) {
+    const GpuDepthStencilKey& d = k.depth_stencil;
+    const GpuPrimitiveKey& p = k.primitive;
+    float slope = 0, clamp = 0;
+    std::memcpy(&slope, &d.depth_bias_slope_scale_bits, 4);
+    std::memcpy(&clamp, &d.depth_bias_clamp_bits, 4);
+    char buf[512];
+    int n;
+    if (depth_fmt == 0) {
+        n = std::snprintf(buf, sizeof buf, " | ds none");
+    } else {
+        n = std::snprintf(buf, sizeof buf,
+                          " | ds fmt%u cmp %s write %u bias %d/%g/%g stencil f %s %u/%u/%u b %s %u/%u/%u rm 0x%x wm 0x%x",
+                          depth_fmt, dump_compare_name(d.depth_compare), d.depth_write_enabled, d.depth_bias,
+                          static_cast<double>(slope), static_cast<double>(clamp), dump_compare_name(d.stencil_front.compare),
+                          d.stencil_front.fail_op, d.stencil_front.depth_fail_op, d.stencil_front.pass_op,
+                          dump_compare_name(d.stencil_back.compare), d.stencil_back.fail_op, d.stencil_back.depth_fail_op,
+                          d.stencil_back.pass_op, d.stencil_read_mask, d.stencil_write_mask);
+    }
+    static const char* kCull[3] = {"none", "front", "back"};
+    uint32_t wm = 0;
+    for (uint32_t i = 0; i < std::min<uint32_t>(k.color_target_count, 8); ++i)
+        wm |= uint32_t{k.color_targets[i].write_mask & 0xfu} << (4 * i);
+    n += std::snprintf(buf + n, sizeof buf - n, " | prim topo %u cull %s front %s unclipped %u | ms %u mask 0x%x a2c %u wmask 0x%x",
+                       p.topology, p.cull_mode < 3 ? kCull[p.cull_mode] : "bad", p.front_face == 1 ? "cw" : "ccw",
+                       p.unclipped_depth, k.multisample.count, k.multisample.mask, k.multisample.alpha_to_coverage_enabled, wm);
+    if (viewport6)
+        n += std::snprintf(buf + n, sizeof buf - n, " | vp %g,%g %gx%g depth %g..%g", static_cast<double>(viewport6[0]),
+                           static_cast<double>(viewport6[1]), static_cast<double>(viewport6[2]),
+                           static_cast<double>(viewport6[3]), static_cast<double>(viewport6[4]),
+                           static_cast<double>(viewport6[5]));
+    else
+        n += std::snprintf(buf + n, sizeof buf - n, " | vp default");
+    if (stencil_ref) std::snprintf(buf + n, sizeof buf - n, " sref %u", *stencil_ref);
+    return buf;
+}
+
+// --dump-probe all | 0x<hash>[,0x<hash>...]: the draws to probe (pipeline hash, or its vertex / fragment shader).
+inline bool parse_dump_probe(const std::string& v, bool* all, std::vector<uint64_t>* hashes, std::string* err) {
+    *all = false;
+    hashes->clear();
+    if (v == "all") {
+        *all = true;
+        return true;
+    }
+    size_t at = 0;
+    while (at <= v.size()) {
+        const size_t comma = std::min(v.find(',', at), v.size());
+        const std::string item = v.substr(at, comma - at);
+        char* end = nullptr;
+        const unsigned long long h = std::strtoull(item.c_str(), &end, 16);
+        if (item.empty() || !end || *end != 0 || h == 0) {
+            *err = "--dump-probe: expected all or 0x<hash>[,0x<hash>...], got '" + item + "'";
+            return false;
+        }
+        hashes->push_back(h);
+        at = comma + 1;
+    }
+    return true;
+}
+
+// --dump-probe: per probed draw of a dumped frame, two occlusion counts in the draw's own pass: the samples that
+// passed with the title's state, and the samples the same draw covers with depth / stencil Always, culling off
+// and no writes (empty fragment stage, write masks 0): what the vertex stage puts on screen. One probes.txt line.
+inline std::string probe_text(uint32_t pass, uint64_t hash, uint64_t passed, uint64_t covered) {
+    const char* verdict = covered == 0  ? "NO COVERAGE (vertex output off screen or degenerate)"
+                          : passed == 0 ? "COVERED, NOTHING PASSED (pipeline / pass state)"
+                                        : "ok";
+    char buf[200];
+    std::snprintf(buf, sizeof buf, "pass %u draw 0x%016llx passed %llu covered %llu: %s", pass,
+                  static_cast<unsigned long long>(hash), static_cast<unsigned long long>(passed),
+                  static_cast<unsigned long long>(covered), verdict);
+    return buf;
 }
 
 }  // namespace playgta6::gpu::native_exec

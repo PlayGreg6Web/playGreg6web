@@ -14,6 +14,8 @@
 // --dump-dir D  where --dump-frame writes (default: the current directory)
 // --dump-targets-at 0,10,... [--dump-targets-dir D]  write every render / storage target of those presents as PNG +
 //               index.txt (value stats, draws run / skipped per pass) into D/present-N (gpu/native_exec/target_dump_model.h)
+// --dump-probe all|0xHASH[,...]  with --dump-targets-at: per draw of those pipelines, occlusion counts as run and with
+//               depth / stencil Always and no writes (what the vertex stage covers) into D/present-N/probes.txt
 // --window      present to a native window (Win32) instead; closing it stops the replay
 // --show-target <selector>  present this render target / texture instead of the swapchain image (read-only
 //               diagnostic for black / garbled screens): <id>, tex:ID, depth:ID, pass:N[:depth], last, cycle, with
@@ -34,6 +36,7 @@
 #include <vector>
 
 #include "gpu/native_exec/native_executor.h"
+#include "gpu/native_exec/target_dump_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/screenshot_model.h"
 
@@ -132,6 +135,9 @@ int main(int argc, char** argv) {
             if (!parse_screenshot_at(v, &opts.dump_targets_at, &err)) return usage();
         } else if (a == "--dump-targets-dir" && (v = next())) {
             opts.dump_targets_dir = v;
+        } else if (a == "--dump-probe" && (v = next())) {
+            std::string err;
+            if (!parse_dump_probe(v, &opts.dump_probe_all, &opts.dump_probe, &err)) return usage();
         } else if (a == "--size" && (v = next())) {
             unsigned w = 0, h = 0;
             if (std::sscanf(v, "%ux%u", &w, &h) != 2 || !w || !h) return usage();

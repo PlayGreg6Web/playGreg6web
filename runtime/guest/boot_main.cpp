@@ -77,6 +77,8 @@
 //   --dump-targets-at N[,N...] [--dump-targets-dir D]  (with --window / --live-executor) at those presents write every render
 //                target and dispatch-written storage texture of the frame as PNG + index.txt (value stats, draws run / skipped
 //                per pass) into D/present-N (default <screenshot dir>/targets; gpu/native_exec/target_dump_model.h)
+//   --dump-probe all|0xHASH[,...]  with --dump-targets-at: occlusion-count those pipelines' draws as run and with
+//                depth / stencil Always and no writes (coverage of the vertex stage) into D/present-N/probes.txt
 //   --present-mode auto|fifo|mailbox|immediate / --max-fps N (0 = off)  with --window: surface present mode, host-side cap
 //   --overlay            (with --window) start with the on-screen stats overlay on (F3 toggles it, rebindable [hotkeys] overlay; gpu/native_exec/overlay_model.h)
 //   --show-target <selector>  (with --window) present a render target / texture instead of the swapchain image (read-only; Ctrl+F7 mip, Ctrl+F8 layer, Ctrl+F9/F10 target, rebindable in keymap.ini [hotkeys]; gpu/native_exec/show_target_model.h)
@@ -152,6 +154,7 @@
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
+#include "gpu/native_exec/target_dump_model.h"
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
 #include "gpu/native_exec/blob_cache.h"
 #include "gpu/native_exec/live_pump.h"
@@ -322,6 +325,8 @@ struct Options {
     std::vector<uint64_t> screenshot_at;  // --screenshot-at: present indices saved as PNG (F12 always works)
     std::vector<uint64_t> dump_targets_at;  // --dump-targets-at: presents whose render / storage targets are dumped
     std::string dump_targets_dir;   // --dump-targets-dir
+    bool dump_probe_all = false;    // --dump-probe all
+    std::vector<uint64_t> dump_probe;  // --dump-probe 0x<hash>,...: draws of the dumped presents to probe
     std::string screenshot_dir;           // --screenshot-dir (empty: %LOCALAPPDATA%/playgta6/screenshots)
     bool host_input = false;        // --host-input: real XInput pad + keyboard (guest/host_input.h)
     std::string keymap_file;        // --keymap: key/mouse rebinding file for --host-input (guest/keymap.h)
@@ -547,6 +552,12 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--dump-targets-dir" && i + 1 < argc) {
             o.dump_targets_dir = argv[++i];
+        } else if (a == "--dump-probe" && i + 1 < argc) {
+            std::string err;
+            if (!playgta6::gpu::native_exec::parse_dump_probe(argv[++i], &o.dump_probe_all, &o.dump_probe, &err)) {
+                std::fprintf(stderr, "%s\n", err.c_str());
+                return false;
+            }
         } else if (a == "--test-stall") {
             o.test_stall = true;
         } else if (a == "--test-stall-report") {  // implies --test-stall
@@ -1402,6 +1413,8 @@ bool start_live_window() {
     options.screenshot_at = g_options.screenshot_at;
     options.dump_targets_at = g_options.dump_targets_at;
     options.dump_targets_dir = g_options.dump_targets_dir;
+    options.dump_probe_all = g_options.dump_probe_all;
+    options.dump_probe = g_options.dump_probe;
     options.screenshot_dir = g_options.screenshot_dir;
     // Persistent Dawn blob cache per title / Dawn build / adapter (repeat runs skip the DXC and driver
     // compiles), and pipelines compiled on Dawn's worker threads while the pump keeps consuming packets.
