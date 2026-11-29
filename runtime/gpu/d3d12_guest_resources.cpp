@@ -459,6 +459,15 @@ uint64_t tiled_surface_bytes(uint32_t d3d12_layout, uint32_t dxgi_format, uint32
     return gfx10::surface_bytes(desc);
 }
 
+// #663: whether read_guest_best_effort(cpu_va, ...) can read anything: false exactly when it would
+// fail (a range whose first byte is unreadable fails the whole read and the probe alike). Callers ask
+// first, so a range nothing of which is mapped (re-visited at every flush) does not size and zero-fill
+// a scratch buffer, up to MiBs, only to drop it.
+bool guest_byte_readable(uint64_t cpu_va) {
+    uint8_t probe = 0;
+    return cpu_va != 0 && com::read_guest(cpu_va, &probe, 1);
+}
+
 bool read_guest_best_effort(uint64_t cpu_va, uint8_t* dst, size_t size) {
     if (size == 0) {
         return false;
@@ -1515,6 +1524,12 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             return true;
         }
         view.reset();
+        // Outside the translated window the view and read_guest make the same page check
+        // (VirtualMemoryArena::pages_allow_locked): a range the view refused cannot be read either, so
+        // no buffer of `size` bytes (up to 64 MiB) is allocated and zero-filled for it (#663).
+        if (!os::guest_window::translated(cpu_va)) {
+            return false;
+        }
         raw.resize(static_cast<size_t>(size));
         if (com::read_guest(cpu_va, raw.data(), raw.size())) {
             src_data = raw.data();
@@ -3102,6 +3117,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 return;
             }
             if (!mapped) {
+                if (!guest_byte_readable(cpu)) {
+                    reindex();
+                    return;
+                }
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
                 if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
                     reindex();
@@ -3226,7 +3245,7 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                                 hash_job(job, view.data());
                             }
                         }
-                        if (job.host == 0) {
+                        if (job.host == 0 && guest_byte_readable(job.cpu)) {
                             job.bytes.resize(static_cast<size_t>(job.size));
                             job.read_ok = read_guest_best_effort(job.cpu, job.bytes.data(), job.bytes.size());
                             if (job.read_ok) {
@@ -3393,6 +3412,10 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder) {
                 return;
             }
             if (!mapped) {
+                if (!guest_byte_readable(cpu)) {
+                    reindex();
+                    return;
+                }
                 flush_bytes_scratch_.resize(static_cast<size_t>(r.size));
                 if (!read_guest_best_effort(cpu, flush_bytes_scratch_.data(), flush_bytes_scratch_.size())) {
                     reindex();
