@@ -6719,6 +6719,11 @@ struct NativeExecutor::Impl {
         d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::Quarantined, dispatch);
     }
 
+    uint64_t compute_hash_of(uint32_t id) const {
+        auto it = compute_hash.find(id);
+        return it != compute_hash.end() ? it->second : 0;
+    }
+
     void note_pipeline_pending(uint64_t hash, bool dispatch) {
         ++stats.pipeline_pending_skips;
         d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::PipelinePending, dispatch);
@@ -7111,7 +7116,11 @@ struct NativeExecutor::Impl {
             else if (cl) layout = cl->bgls[h.group_index];
             else {
                 const wgpu::ComputePipeline* cp = resolve_budgeted(cit->second);
-                if (!cp) { note_pipeline_pending(0, true); return; }
+                if (!cp) {
+                    const uint64_t hash = compute_hash_of(h.pipeline_id);
+                    if (cit->second.failed) note_pipeline_failed(hash, true); else note_pipeline_pending(hash, true);
+                    return;
+                }
                 layout = cp->GetBindGroupLayout(h.group_index);
             }
             compute = true;
@@ -9420,8 +9429,7 @@ struct NativeExecutor::Impl {
                     e.compute_valid = false;
                     e.compute_failed = it->second.failed;
                     e.compute_pending = !e.compute_failed;
-                    auto hit = compute_hash.find(sc->id);
-                    e.compute_pending_hash = hit != compute_hash.end() ? hit->second : 0;
+                    e.compute_pending_hash = compute_hash_of(sc->id);
                 }
             }
             if (e.seg_open) {
@@ -9911,15 +9919,16 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         wgpu::BindGroupLayout auto_bgl = meta.reflected_bgl0;
         if (!auto_bgl) {
             // layout:'auto' pipeline without reflection: its layout needs the compiled pipeline. Budgeted; past
-            // it nothing is bound (the draw / dispatch is skipped as pipeline_pending) and nothing is cached.
+            // it (or when the compile failed) nothing is bound and nothing is cached. No drop is recorded here: a
+            // remap is not a draw / dispatch, and the draw / dispatch that uses the pipeline is dropped and counted
+            // (pipeline_pending / pipeline_failed, under its hash) by its own pipeline check.
             if (compute) {
                 const wgpu::ComputePipeline* cp = resolve_budgeted(compute_pipelines.find(pipeline_id)->second);
-                if (!cp) { note_pipeline_pending(0, true); return out; }
+                if (!cp) return out;
                 auto_bgl = cp->GetBindGroupLayout(0);
             } else {
-                const RenderPipelineEntry& re = render_pipelines.find(pipeline_id)->second;
-                const wgpu::RenderPipeline* rp = resolve_budgeted(re);
-                if (!rp) { if (re.failed) note_pipeline_failed(re.perf_hash, false); else note_pipeline_pending(re.perf_hash, false); return out; }
+                const wgpu::RenderPipeline* rp = resolve_budgeted(render_pipelines.find(pipeline_id)->second);
+                if (!rp) return out;
                 auto_bgl = rp->GetBindGroupLayout(0);
             }
         }

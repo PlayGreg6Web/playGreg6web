@@ -2921,6 +2921,44 @@ void test_failed_async_pipeline_resolves(NativeExecutor& ex) {
     CHECK(ex.stats().pipeline_failed_skips > mid.pipeline_failed_skips);
 }
 
+// A group 0 remap pipeline (shader binding 3, layout binding 0) whose async compile failed: the group 0 bind
+// records no drop of its own, only the dispatch is dropped, once, as pipeline_failed. It used to add a
+// pipeline_pending dispatch under hash 0 as well (the stdpack4 boots' whole pipeline_pending count).
+void test_failed_remap_compute_counts_once(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(43087, GpuBufferUsage::Storage, 512);
+    setup.create_shader_module(43088, GpuShaderStage::Compute, R"(
+@group(0) @binding(3) var<storage, read_write> out: array<u32>;
+@compute @workgroup_size(4) fn cs_main(@builtin(local_invocation_index) i: u32) { out[i] = 1.5; }
+)");
+    create_layouts(setup, 43089, 43090, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 43091;
+    cp.cs_module_id = 43088;
+    cp.pipeline_layout_id = 43090;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::Buffer, 43087);
+    be.size = 16;
+    create_bind_group(setup, 43092, 43089, {be});
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(43091);
+    set_bind_group2(frame, 0, 43092);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    const ExecutorStats& s = ex.stats();
+    CHECK(s.auto_layout_remap_pipelines == before.auto_layout_remap_pipelines + 1);
+    CHECK(s.pipeline_failed_skips == before.pipeline_failed_skips + 1);
+    CHECK(s.pipeline_pending_skips == before.pipeline_pending_skips);
+}
+
 // A failing pipeline whose fragment shader has a non-zero (pack) hash lands in failed_pipeline_hashes once
 // (inline test shaders have hash 0, which is never recorded) and in the --auto-quarantine file text.
 void test_failed_pipeline_records_hash(NativeExecutor& ex) {
@@ -3004,6 +3042,7 @@ void test_async_pipelines_and_blob_cache() {
         CHECK(st.device_errors == 0);
         if (run_index == 0) {
             test_failed_async_pipeline_resolves(*ex);
+            test_failed_remap_compute_counts_once(*ex);
             test_failed_pipeline_records_hash(*ex);
         }
         CHECK(ex->stats_json().find("\"blob_cache\": {\"enabled\": true") != std::string::npos);
