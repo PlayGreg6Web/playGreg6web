@@ -1,8 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
+const __dirname = dirname(fileURLToPath(import.meta.url));
 const detilerMod = require('../web/workers/gpu_detiler.js');
 
 const {
@@ -44,10 +48,115 @@ function makeSyntheticLinear(size, seed) {
 }
 
 /**
+ * Extract a named WGSL function definition (including its balanced `{ ... }` body) from WGSL source.
+ */
+function extractWgslFunction(wgslSource, fnName) {
+  const re = new RegExp(`fn\\s+${fnName}\\s*\\([^)]*\\)\\s*(?:->\\s*\\w+\\s*)?\\{`);
+  const match = re.exec(wgslSource);
+  assert.ok(match, `WGSL function '${fnName}' must exist`);
+  let i = match.index + match[0].length;
+  let depth = 1;
+  while (i < wgslSource.length && depth > 0) {
+    if (wgslSource[i] === '{') depth += 1;
+    else if (wgslSource[i] === '}') depth -= 1;
+    i += 1;
+  }
+  assert.equal(depth, 0, `unbalanced braces in WGSL function '${fnName}'`);
+  return wgslSource.slice(match.index, i);
+}
+
+/**
+ * Transpile a pure integer WGSL function (unsigned 32-bit math + bitwise ops) into executable JS.
+ */
+function transpileWgslU32Function(wgslFnSource) {
+  let s = wgslFnSource.replace(/\/\/[^\n]*/g, '');
+  s = s.replace(/fn\s+(\w+)\s*\(([^)]*)\)\s*(?:->\s*\w+\s*)?\{/, (_, name, rawArgs) => {
+    const args = rawArgs
+      .split(',')
+      .map((a) => a.trim())
+      .filter(Boolean)
+      .map((a) => a.split(':')[0].trim())
+      .join(', ');
+    return `function ${name}(${args}) {`;
+  });
+  s = s.replace(/\blet\s+(\w+)\s*(?::\s*\w+)?\s*=/g, 'const $1 =');
+  s = s.replace(/\bvar\s+(\w+)\s*(?::\s*\w+)?\s*=/g, 'let $1 =');
+  s = s.replace(/\b(0x[0-9a-fA-F]+|\d+)u\b/g, '$1');
+  s = s.replace(/>>/g, '>>>');
+  return s;
+}
+
+/**
+ * Compile the real WGSL address functions (`computeIntra256`, `applyGfx10Xor64k`,
+ * `computeGfx10TiledOffset2D`) directly from `wgslSource` so tests execute the actual shader text
+ * rather than a manually copied mirror.
+ */
+function compileWgslAddressFunctions(wgslSource) {
+  const fnIntra = transpileWgslU32Function(extractWgslFunction(wgslSource, 'computeIntra256'));
+  const fnXor = transpileWgslU32Function(extractWgslFunction(wgslSource, 'applyGfx10Xor64k'));
+  const fnOffset = transpileWgslU32Function(
+    extractWgslFunction(wgslSource, 'computeGfx10TiledOffset2D')
+  );
+  const factory = new Function(
+    'params',
+    'select',
+    `${fnIntra}\n${fnXor}\n${fnOffset}\nreturn { computeIntra256, applyGfx10Xor64k, computeGfx10TiledOffset2D };`
+  );
+  const wgslSelect = (falseVal, trueVal, cond) => (cond ? trueVal : falseVal);
+  return (params) => factory(params, wgslSelect);
+}
+
+/**
+ * Parse `constexpr BitEq kEqStandard[5][16]` / `kEqDisplay[5][16]` directly from
+ * `runtime/gpu/gfx10_detile.cpp` (AMD addrlib RB+ source of truth).
+ */
+function parseCppAddrlibEqTable(cppSource, tableName) {
+  const re = new RegExp(`constexpr\\s+BitEq\\s+${tableName}\\[5\\]\\[16\\]\\s*=\\s*\\{([\\s\\S]*?)\\};`);
+  const match = re.exec(cppSource);
+  assert.ok(match, `C++ table '${tableName}' must exist in runtime/gpu/gfx10_detile.cpp`);
+  const rows = [...match[1].matchAll(/\{([^}]+)\}/g)].map((m) =>
+    m[1]
+      .split(',')
+      .map((tok) => tok.trim())
+      .filter(Boolean)
+  );
+  assert.equal(rows.length, 5, `C++ table '${tableName}' must have 5 BPE rows`);
+  return rows.map((row, rowIdx) => {
+    assert.equal(row.length, 16, `${tableName}[${rowIdx}] must have 16 entries`);
+    return row.map((tok) => {
+      if (tok === '0') return 0;
+      const xm = /^X\((\d+)\)$/.exec(tok);
+      if (xm) return 0x10 | Number(xm[1]);
+      const ym = /^Y\((\d+)\)$/.exec(tok);
+      if (ym) return 0x20 | Number(ym[1]);
+      throw new Error(`Unexpected token '${tok}' in ${tableName}[${rowIdx}]`);
+    });
+  });
+}
+
+function evalCppAddrlibEq(eqRow, blkSizeLog2, x, y) {
+  let intra = 0;
+  for (let i = 0; i < blkSizeLog2; i += 1) {
+    const term = eqRow[i];
+    if (term === 0) continue;
+    const axis = term >>> 4;
+    const bit = term & 0xf;
+    const coord = axis === 1 ? x : y;
+    if (((coord >>> bit) & 1) !== 0) {
+      intra |= 1 << i;
+    }
+  }
+  return intra >>> 0;
+}
+
+const COMPILED_WGSL_ADDR_FACTORY = compileWgslAddressFunctions(buildGfx10DetileWgsl());
+
+/**
  * Faithful software interpreter of the exact WGSL compute kernel in `buildGfx10DetileWgsl()`.
- * Runs every thread `(gid.x, gid.y)` across `(workgroupsX * 8, workgroupsY * 8)`, verifies that
- * ZERO `dstWords[idx]` indices are ever written by more than one thread (proving race-freedom
- * for 1B, 2B, 4B, 8B, and 16B formats!), and writes exact u32 words into `dstWords`.
+ * Runs every thread `(gid.x, gid.y)` across `(workgroupsX * 8, workgroupsY * 8)`, executes the
+ * parsed WGSL address equations directly from `buildGfx10DetileWgsl()`, verifies that ZERO
+ * `dstWords[idx]` indices are ever written by more than one thread (proving race-freedom for
+ * 1B, 2B, 4B, 8B, and 16B formats!), and writes exact u32 words into `dstWords`.
  */
 function executeWgslDetileKernel(uniformU32, srcU32, dstU32, workgroupsX, workgroupsY) {
   const blocksX = uniformU32[0] >>> 0;
@@ -61,6 +170,20 @@ function executeWgslDetileKernel(uniformU32, srcU32, dstU32, workgroupsX, workgr
   const dstRowPitchBytes = uniformU32[8] >>> 0;
   const srcByteLimit = uniformU32[9] >>> 0;
   const paramTilesPerRow = uniformU32[10] >>> 0;
+
+  const wgslAddr = COMPILED_WGSL_ADDR_FACTORY({
+    blocksX,
+    blocksY,
+    bytesPerBlock,
+    pitchInBlocks,
+    swizzleMode,
+    pipeBankXor,
+    srcByteOffset,
+    dstByteOffset,
+    dstRowPitchBytes,
+    srcByteLimit,
+    tilesPerRow: paramTilesPerRow,
+  });
 
   function readSrcByte(absOff) {
     if (absOff >= srcByteLimit) return 0;
@@ -98,136 +221,8 @@ function executeWgslDetileKernel(uniformU32, srcU32, dstU32, workgroupsX, workgr
     return ((lo >>> shift) | ((hi << (32 - shift)) >>> 0)) >>> 0;
   }
 
-  function computeIntra256Wgsl(isDisplay, bpb, lx, ly) {
-    if (bpb === 1) {
-      if (!isDisplay) {
-        return ((lx & 0xf) | ((ly & 0xf) << 4)) >>> 0;
-      }
-      return (
-        (lx & 7) |
-        (((ly >>> 1) & 1) << 3) |
-        ((ly & 1) << 4) |
-        (((ly >>> 2) & 1) << 5) |
-        (((lx >>> 3) & 1) << 6) |
-        (((ly >>> 3) & 1) << 7)
-      ) >>> 0;
-    }
-    if (bpb === 2) {
-      return (((lx & 7) << 1) | ((ly & 7) << 4) | (((lx >>> 3) & 1) << 7)) >>> 0;
-    }
-    if (bpb === 4) {
-      if (!isDisplay) {
-        return (((lx & 3) << 2) | ((ly & 7) << 4) | (((lx >>> 2) & 1) << 7)) >>> 0;
-      }
-      return (
-        ((lx & 3) << 2) |
-        ((ly & 3) << 4) |
-        (((lx >>> 2) & 1) << 6) |
-        (((ly >>> 2) & 1) << 7)
-      ) >>> 0;
-    }
-    if (bpb === 8) {
-      if (!isDisplay) {
-        return (((lx & 1) << 3) | ((ly & 3) << 4) | (((lx >>> 1) & 3) << 6)) >>> 0;
-      }
-      return (
-        ((lx & 1) << 3) |
-        ((ly & 1) << 4) |
-        (((lx >>> 1) & 3) << 5) |
-        (((ly >>> 1) & 1) << 7)
-      ) >>> 0;
-    }
-    if (!isDisplay) {
-      return (((ly & 3) << 4) | ((lx & 3) << 6)) >>> 0;
-    }
-    return (
-      ((lx & 1) << 4) |
-      ((ly & 1) << 5) |
-      (((lx >>> 1) & 1) << 6) |
-      (((ly >>> 1) & 1) << 7)
-    ) >>> 0;
-  }
-
   function computeTiledOffsetWgsl(bx, by) {
-    if (swizzleMode === 0) {
-      return ((by * pitchInBlocks + bx) * bytesPerBlock) >>> 0;
-    }
-    const isDisplay =
-      swizzleMode === 2 ||
-      swizzleMode === 6 ||
-      swizzleMode === 10 ||
-      swizzleMode === 14 ||
-      swizzleMode === 26 ||
-      swizzleMode === 30;
-    const isXor =
-      swizzleMode === 25 || swizzleMode === 26 || swizzleMode === 29 || swizzleMode === 30;
-    let blkSizeLog2 = 16;
-    if (swizzleMode === 1 || swizzleMode === 2) {
-      blkSizeLog2 = 8;
-    } else if (swizzleMode === 5 || swizzleMode === 6) {
-      blkSizeLog2 = 12;
-    }
-    let w256 = 2;
-    let h256 = 2;
-    if (bytesPerBlock === 1) {
-      w256 = 4;
-      h256 = 4;
-    } else if (bytesPerBlock === 2) {
-      w256 = 4;
-      h256 = 3;
-    } else if (bytesPerBlock === 4) {
-      w256 = 3;
-      h256 = 3;
-    } else if (bytesPerBlock === 8) {
-      w256 = 3;
-      h256 = 2;
-    }
-    const extraLog2 = (blkSizeLog2 - 8) >>> 1;
-    const wLog2 = w256 + extraLog2;
-    const hLog2 = h256 + extraLog2;
-    const tileWMask = (1 << wLog2) - 1;
-    const tileHMask = (1 << hLog2) - 1;
-
-    const tileX = bx >>> wLog2;
-    const tileY = by >>> hLog2;
-    const lx = bx & tileWMask;
-    const ly = by & tileHMask;
-
-    let intra = computeIntra256Wgsl(isDisplay, bytesPerBlock, lx, ly);
-    if (blkSizeLog2 >= 12) {
-      const hx = lx >>> w256;
-      const hy = ly >>> h256;
-      intra =
-        (intra |
-          ((hy & 1) << 8) |
-          ((hx & 1) << 9) |
-          (((hy >>> 1) & 1) << 10) |
-          (((hx >>> 1) & 1) << 11)) >>>
-        0;
-      if (blkSizeLog2 === 16) {
-        intra =
-          (intra |
-            (((hy >>> 2) & 1) << 12) |
-            (((hx >>> 2) & 1) << 13) |
-            (((hy >>> 3) & 1) << 14) |
-            (((hx >>> 3) & 1) << 15)) >>>
-          0;
-      }
-    }
-    if (isXor) {
-      const hi = (intra >>> 12) & 0xf;
-      const rev = ((hi & 1) << 3) | ((hi & 2) << 1) | ((hi & 4) >>> 1) | ((hi & 8) >>> 3);
-      const seed = (pipeBankXor & 0xff) << 8;
-      intra = (intra ^ (rev << 8) ^ seed) >>> 0;
-    }
-    let tilesPerRow = paramTilesPerRow;
-    if (tilesPerRow === 0) {
-      const tileW = 1 << wLog2;
-      const effPitch = pitchInBlocks > 0 ? pitchInBlocks : tileW;
-      tilesPerRow = (effPitch + tileW - 1) >>> wLog2;
-    }
-    const tileIndex = tileY * tilesPerRow + tileX;
-    return (((tileIndex << blkSizeLog2) >>> 0) + intra) >>> 0;
+    return wgslAddr.computeGfx10TiledOffset2D(bx >>> 0, by >>> 0) >>> 0;
   }
 
   const writtenWordIndices = new Set();
@@ -1244,4 +1239,188 @@ test('computeDetileDispatchGrid packs 4x1B and 2x2B horizontal texels per thread
   assert.deepEqual(computeDetileDispatchGrid(64, 64, 4), { threadsX: 64, threadsY: 64, workgroupsX: 8, workgroupsY: 8 });
   assert.deepEqual(computeDetileDispatchGrid(25, 15, 8), { threadsX: 25, threadsY: 15, workgroupsX: 4, workgroupsY: 2 });
   assert.deepEqual(computeDetileDispatchGrid(25, 15, 16), { threadsX: 25, threadsY: 15, workgroupsX: 4, workgroupsY: 2 });
+});
+
+test('exhaustive 270,816-coordinate WGSL & JS parity against C++ kEqStandard/kEqDisplay across all 5 BPEs x 2 families x 3 block sizes (#2286)', () => {
+  const cppPath = resolve(__dirname, '../runtime/gpu/gfx10_detile.cpp');
+  const cppSource = readFileSync(cppPath, 'utf8');
+  const kEqStandard = parseCppAddrlibEqTable(cppSource, 'kEqStandard');
+  const kEqDisplay = parseCppAddrlibEqTable(cppSource, 'kEqDisplay');
+
+  const modeSpecs = [
+    { name: 'SW_256B_S', mode: GFX10_SWIZZLE_MODE.SW_256B_S, isDisplay: false, blkSizeLog2: 8 },
+    { name: 'SW_256B_D', mode: GFX10_SWIZZLE_MODE.SW_256B_D, isDisplay: true, blkSizeLog2: 8 },
+    { name: 'SW_4KB_S', mode: GFX10_SWIZZLE_MODE.SW_4KB_S, isDisplay: false, blkSizeLog2: 12 },
+    { name: 'SW_4KB_D', mode: GFX10_SWIZZLE_MODE.SW_4KB_D, isDisplay: true, blkSizeLog2: 12 },
+    { name: 'SW_64KB_S', mode: GFX10_SWIZZLE_MODE.SW_64KB_S, isDisplay: false, blkSizeLog2: 16 },
+    { name: 'SW_64KB_D', mode: GFX10_SWIZZLE_MODE.SW_64KB_D, isDisplay: true, blkSizeLog2: 16 },
+  ];
+  const bpps = [1, 2, 4, 8, 16];
+
+  let totalCoordinatesVerified = 0;
+
+  for (const spec of modeSpecs) {
+    for (let bppLog2 = 0; bppLog2 < bpps.length; bppLog2 += 1) {
+      const bpp = bpps[bppLog2];
+      const eqRow = spec.isDisplay ? kEqDisplay[bppLog2] : kEqStandard[bppLog2];
+      const shape = getGfx10TileShape2D(spec.mode, bpp);
+      assert.equal(shape.valid, true);
+      assert.equal(shape.blkSizeLog2, spec.blkSizeLog2);
+
+      const elemCount = shape.tileW * shape.tileH;
+      assert.equal(elemCount * bpp, shape.blockBytes);
+      const seenWgsl = new Uint8Array(elemCount);
+      const seenCpp = new Uint8Array(elemCount);
+
+      const wgslAddr = COMPILED_WGSL_ADDR_FACTORY({
+        swizzleMode: spec.mode,
+        bytesPerBlock: bpp,
+        pitchInBlocks: shape.tileW,
+        pipeBankXor: 0,
+        tilesPerRow: 1,
+      });
+
+      for (let y = 0; y < shape.tileH; y += 1) {
+        for (let x = 0; x < shape.tileW; x += 1) {
+          const cppOff = evalCppAddrlibEq(eqRow, spec.blkSizeLog2, x, y);
+          const wgslOff = wgslAddr.computeGfx10TiledOffset2D(x, y) >>> 0;
+          const jsOff = computeGfx10TiledByteOffset2D(spec.mode, x, y, bpp, shape.tileW, 0);
+
+          assert.equal(
+            wgslOff,
+            cppOff,
+            `WGSL vs C++ mismatch for ${spec.name} bpp=${bpp} (${x}, ${y}): wgsl=${wgslOff} cpp=${cppOff}`
+          );
+          assert.equal(
+            jsOff,
+            cppOff,
+            `JS vs C++ mismatch for ${spec.name} bpp=${bpp} (${x}, ${y}): js=${jsOff} cpp=${cppOff}`
+          );
+          assert.equal(wgslOff % bpp, 0, `unaligned offset ${wgslOff} for ${spec.name} bpp=${bpp}`);
+          assert.ok(wgslOff < shape.blockBytes, `offset ${wgslOff} out of tile range for ${spec.name} bpp=${bpp}`);
+
+          const slot = wgslOff / bpp;
+          assert.equal(
+            seenWgsl[slot],
+            0,
+            `WGSL collision at slot=${slot} (byte=${wgslOff}) for ${spec.name} bpp=${bpp} (${x}, ${y})`
+          );
+          seenWgsl[slot] = 1;
+          seenCpp[cppOff / bpp] = 1;
+          totalCoordinatesVerified += 1;
+        }
+      }
+
+      for (let slot = 0; slot < elemCount; slot += 1) {
+        assert.equal(seenWgsl[slot], 1, `WGSL missed slot=${slot} for ${spec.name} bpp=${bpp}`);
+        assert.equal(seenCpp[slot], 1, `C++ missed slot=${slot} for ${spec.name} bpp=${bpp}`);
+      }
+    }
+  }
+
+  // Exact coordinate count across all 5 BPEs x 2 families x (256B + 4KB + 64KB):
+  // (496 + 7,936 + 126,976) * 2 = 270,816.
+  assert.equal(totalCoordinatesVerified, 270816);
+
+  // Also verify 64KB/Var _X pipe-bank XOR modes directly through parsed WGSL against C++ tables.
+  const xorModes = [
+    { name: 'SW_64KB_S_X', mode: GFX10_SWIZZLE_MODE.SW_64KB_S_X, isDisplay: false },
+    { name: 'SW_64KB_D_X', mode: GFX10_SWIZZLE_MODE.SW_64KB_D_X, isDisplay: true },
+    { name: 'SW_VAR_S_X', mode: GFX10_SWIZZLE_MODE.SW_VAR_S_X, isDisplay: false },
+    { name: 'SW_VAR_D_X', mode: GFX10_SWIZZLE_MODE.SW_VAR_D_X, isDisplay: true },
+  ];
+  for (const spec of xorModes) {
+    for (let bppLog2 = 0; bppLog2 < bpps.length; bppLog2 += 1) {
+      const bpp = bpps[bppLog2];
+      const eqRow = spec.isDisplay ? kEqDisplay[bppLog2] : kEqStandard[bppLog2];
+      const shape = getGfx10TileShape2D(spec.mode, bpp);
+      for (const pbx of [0, 0x5a, 0xff]) {
+        const wgslAddr = COMPILED_WGSL_ADDR_FACTORY({
+          swizzleMode: spec.mode,
+          bytesPerBlock: bpp,
+          pitchInBlocks: shape.tileW,
+          pipeBankXor: pbx,
+          tilesPerRow: 1,
+        });
+        // Check a dense stride covering all bit positions plus boundaries (tileW/tileH corners & midpoints).
+        for (let y = 0; y < shape.tileH; y += 7) {
+          for (let x = 0; x < shape.tileW; x += 5) {
+            const cppOff = applyGfx10Xor64k(evalCppAddrlibEq(eqRow, 16, x, y), pbx);
+            const wgslOff = wgslAddr.computeGfx10TiledOffset2D(x, y) >>> 0;
+            assert.equal(
+              wgslOff,
+              cppOff,
+              `WGSL XOR mismatch for ${spec.name} bpp=${bpp} pbx=0x${pbx.toString(16)} (${x}, ${y})`
+            );
+          }
+        }
+      }
+    }
+  }
+});
+
+test('SW_*_D 4-BPE (RGBA8) ly >= 4 has zero collision with X(2) at bit 6 in WGSL (#2286)', () => {
+  const wgsl = buildGfx10DetileWgsl();
+  const display4BModes = [
+    GFX10_SWIZZLE_MODE.SW_256B_D,
+    GFX10_SWIZZLE_MODE.SW_4KB_D,
+    GFX10_SWIZZLE_MODE.SW_64KB_D,
+  ];
+
+  // kEqDisplay[2] low 8 bits: 0, 0, X(0), X(1), Y(0), Y(1), X(2), Y(2)
+  // For ly >= 4 and lx < 4, bit 6 (X(2)) MUST remain 0 and bit 7 (Y(2)) MUST be 1.
+  for (const mode of display4BModes) {
+    const shape = getGfx10TileShape2D(mode, 4);
+    const wgslAddr = COMPILED_WGSL_ADDR_FACTORY({
+      swizzleMode: mode,
+      bytesPerBlock: 4,
+      pitchInBlocks: shape.tileW,
+      pipeBankXor: 0,
+      tilesPerRow: 1,
+    });
+
+    assert.equal(wgslAddr.computeGfx10TiledOffset2D(0, 4) >>> 0, 128);
+    assert.equal(wgslAddr.computeGfx10TiledOffset2D(4, 0) >>> 0, 64);
+    assert.equal(wgslAddr.computeGfx10TiledOffset2D(4, 4) >>> 0, 192);
+    assert.notEqual(
+      wgslAddr.computeGfx10TiledOffset2D(0, 4) >>> 0,
+      wgslAddr.computeGfx10TiledOffset2D(4, 4) >>> 0
+    );
+
+    for (let ly = 4; ly < 8; ly += 1) {
+      for (let lx = 0; lx < 8; lx += 1) {
+        const off = wgslAddr.computeGfx10TiledOffset2D(lx, ly) >>> 0;
+        const expectedBit6 = (lx >>> 2) & 1;
+        const expectedBit7 = (ly >>> 2) & 1;
+        assert.equal((off >>> 6) & 1, expectedBit6, `bit 6 X(2) collision at mode=${mode} (${lx}, ${ly})`);
+        assert.equal((off >>> 7) & 1, expectedBit7, `bit 7 Y(2) mismatch at mode=${mode} (${lx}, ${ly})`);
+        assert.equal(off, computeGfx10TiledByteOffset2D(mode, lx, ly, 4, shape.tileW, 0));
+      }
+    }
+  }
+
+  // Self-check that our WGSL transpiler genuinely executes the live WGSL text:
+  // injecting the exact (ly & 3u) -> (ly & 7u) bug into a copy of the SW_*_D 4B equation MUST collide at bit 6.
+  const targetSnippet =
+    '// SW_*_D 4B: 0 0 X0 X1 Y0 Y1 X2 Y2\n' +
+    '    return ((lx & 3u) << 2u)\n' +
+    '      | ((ly & 3u) << 4u)\n' +
+    '      | (((lx >> 2u) & 1u) << 6u)\n' +
+    '      | (((ly >> 2u) & 1u) << 7u);';
+  const normalizedWgsl = wgsl.replace(/\r\n/g, '\n');
+  assert.ok(normalizedWgsl.includes(targetSnippet), 'WGSL must contain exact SW_*_D 4B (ly & 3u) << 4u equation');
+  const buggyWgsl = normalizedWgsl.replace(targetSnippet, targetSnippet.replace('(ly & 3u) << 4u', '(ly & 7u) << 4u'));
+  const buggyAddr = compileWgslAddressFunctions(buggyWgsl)({
+    swizzleMode: GFX10_SWIZZLE_MODE.SW_256B_D,
+    bytesPerBlock: 4,
+    pitchInBlocks: 8,
+    pipeBankXor: 0,
+    tilesPerRow: 1,
+  });
+  assert.equal(buggyAddr.computeGfx10TiledOffset2D(0, 4) >>> 0, 192, 'buggy (ly & 7u) << 4u collides with X(2) at bit 6');
+  assert.equal(
+    buggyAddr.computeGfx10TiledOffset2D(0, 4) >>> 0,
+    buggyAddr.computeGfx10TiledOffset2D(4, 4) >>> 0,
+    'buggy mask causes (0,4) and (4,4) to alias to the same byte offset'
+  );
 });
