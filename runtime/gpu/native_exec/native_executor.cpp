@@ -4690,6 +4690,9 @@ struct NativeExecutor::Impl {
         std::vector<uint32_t> nums;
         for (const auto& e : r.groups[0]) nums.push_back(e.binding);
         if (!remap_bindings_match(nums, meta.bindings)) return {};
+        for (auto& e : r.groups[0])
+            if (e.kind == reflect::LayoutEntryDesc::Kind::Texture)
+                e.sample_type = wgsl_texture_sample_code(meta.bindings, e.binding, e.sample_type);
         std::vector<wgpu::BindGroupLayout> bgls;
         for (auto& g : r.groups) {
             wgpu::BindGroupLayout bgl;
@@ -6598,7 +6601,8 @@ struct NativeExecutor::Impl {
         stats.last_device_error = msg;
         const std::string kind = classify_pipeline_failure(st.message);
         ++stats.async_failure_kinds[kind];
-        ++stats.async_failure_groups[failure_group_key(kind, slot.vs_hash, slot.fs_hash)];
+        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
+        if (++stats.async_failure_groups[group] == 1) stats.async_failure_samples[group] = failure_sample(st.message);
         if (stats.device_error_log.size() < 20) stats.device_error_log.push_back(msg);
         if (stats.async_pipeline_failures <= 16) std::fprintf(stderr, "[native_exec] %s\n", msg.substr(0, 600).c_str());
     }
@@ -6756,6 +6760,7 @@ struct NativeExecutor::Impl {
         cd.compute.module = cs.module;
         cd.compute.entryPoint = {ep.data(), ep.size()};
         ComputePipelineEntry ce;
+        ce.vs_hash = cs.hash;  // the compute stage's hash (the failure summary groups by it)
         ce.fit = std::move(fit);
         ce.access = pipeline_access(cs, nullptr);
         if (layout_invalid) {
@@ -12288,14 +12293,14 @@ std::string NativeExecutor::stats_json() const {
     j += "\"async_failure_summary\": [";
     {
         bool first = true;
-        for (const auto& g : top_failure_groups(st.async_failure_groups, 20)) {
+        for (const auto& g : top_failure_groups(st.async_failure_groups, 20, &st.async_failure_samples)) {
             char b[128];
             std::snprintf(b, sizeof b, "{\"vs\": \"0x%016llx\", \"fs\": \"0x%016llx\", \"count\": %llu, \"kind\": \"",
                           static_cast<unsigned long long>(g.vs), static_cast<unsigned long long>(g.fs),
                           static_cast<unsigned long long>(g.count));
             j += first ? "" : ", ";
             j += b;
-            j += g.kind + "\"}";
+            j += g.kind + "\", \"sample\": \"" + g.sample + "\"}";
             first = false;
         }
     }

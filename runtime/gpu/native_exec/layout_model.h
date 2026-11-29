@@ -392,6 +392,24 @@ inline std::vector<WgslBinding> merge_wgsl_group0_bindings(const std::vector<Wgs
     return out;
 }
 
+// The layout sample type code (0 float, 1 unfilterable-float, 2 depth, 3 sint, 4 uint) the WGSL's
+// texture `binding` needs, or `fallback` when it is a plain `f32` texture or not a texture there. The
+// reflection sidecar carries no sample type (it defaults to float), so a layout built from it alone
+// rejects texture_depth_* / integer textures at pipeline creation and at bind group creation.
+inline uint8_t wgsl_texture_sample_code(const std::vector<WgslBinding>& wgsl, uint32_t binding, uint8_t fallback) {
+    for (const WgslBinding& b : wgsl) {
+        if (b.binding != binding || b.kind != WgslBindingKind::Texture) continue;
+        switch (b.sample_type) {
+            case WgslSampleType::UnfilterableFloat: return 1;
+            case WgslSampleType::Depth: return 2;
+            case WgslSampleType::Sint: return 3;
+            case WgslSampleType::Uint: return 4;
+            default: return fallback;
+        }
+    }
+    return fallback;
+}
+
 // The part of an explicit @group(0) layout entry the compatibility check reads.
 struct Group0LayoutEntry {
     uint32_t binding = 0;
@@ -985,6 +1003,14 @@ inline std::string classify_pipeline_failure(std::string_view msg) {
     if (msg.find("is not compatible with the type in the layout") != std::string_view::npos ||
         msg.find("doesn't match the type in the layout") != std::string_view::npos)
         return "binding_mismatch";
+    // The module itself failed (WGSL parse / validation): the cause is in the shader text, not the layout.
+    if (msg.find("ShaderModule") != std::string_view::npos && msg.find("is invalid due to a previous error") != std::string_view::npos)
+        return "invalid_module";
+    if (msg.find("texture sample type") != std::string_view::npos) return "sample_type_mismatch";
+    if (msg.find("doesn't match the fragment module output type") != std::string_view::npos) return "output_type_mismatch";
+    if (msg.find("isn't compatible with the layout's") != std::string_view::npos ||
+        msg.find("isn't compatible with the layout") != std::string_view::npos)
+        return "binding_mismatch";
     return "other";
 }
 
@@ -997,9 +1023,21 @@ inline std::string failure_group_key(const std::string& kind, uint64_t vs, uint6
 struct FailureGroup {
     std::string kind;
     uint64_t vs = 0, fs = 0, count = 0;
+    std::string sample;  // the group's first message (top_failure_groups with `samples`)
 };
+// The first message of a group, cut to `max_len` with quotes, backslashes and control characters
+// blanked (it is embedded verbatim in the stats JSON).
+inline std::string failure_sample(std::string_view msg, size_t max_len = 240) {
+    std::string out;
+    for (size_t i = 0; i < msg.size() && out.size() < max_len; ++i) {
+        const char c = msg[i];
+        out += (static_cast<unsigned char>(c) < 0x20 || c == '"' || c == '\\') ? ' ' : c;
+    }
+    return out;
+}
 // The `n` largest groups (count descending, then key ascending for stable output).
-inline std::vector<FailureGroup> top_failure_groups(const std::map<std::string, uint64_t>& groups, size_t n) {
+inline std::vector<FailureGroup> top_failure_groups(const std::map<std::string, uint64_t>& groups, size_t n,
+                                                    const std::map<std::string, std::string>* samples = nullptr) {
     std::vector<FailureGroup> out;
     for (const auto& [key, count] : groups) {
         FailureGroup g;
@@ -1011,6 +1049,10 @@ inline std::vector<FailureGroup> top_failure_groups(const std::map<std::string, 
         std::sscanf(key.c_str() + a + 1, "%llx|%llx", &vs, &fs);
         g.vs = vs;
         g.fs = fs;
+        if (samples) {
+            const auto it = samples->find(key);
+            if (it != samples->end()) g.sample = it->second;
+        }
         out.push_back(std::move(g));
     }
     std::stable_sort(out.begin(), out.end(), [](const FailureGroup& x, const FailureGroup& y) { return x.count > y.count; });

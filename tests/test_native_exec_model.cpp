@@ -1278,16 +1278,41 @@ void test_fit_failure_classes() {
                                     "compatible with the type in the layout (BufferBindingType::Storage).") ==
           "binding_mismatch");
     CHECK(classify_pipeline_failure("something else") == "other");
+    CHECK(classify_pipeline_failure("[Invalid ShaderModule (unlabeled)] is invalid due to a previous error.") ==
+          "invalid_module");
+    CHECK(classify_pipeline_failure("The shader's texture sample type (TextureSampleType::Depth) isn't compatible "
+                                    "with the layout's texture sample type (TextureSampleType::Float).") ==
+          "sample_type_mismatch");
+    CHECK(classify_pipeline_failure("Color format (TextureFormat::RG32Uint) base type (Uint) doesn't match the "
+                                    "fragment module output type (Float).") == "output_type_mismatch");
+    CHECK(failure_sample("a \"b\"\n\\c", 240) == "a  b   c");
+    CHECK(failure_sample("abcdef", 3) == "abc");
+    {
+        // The reflection sidecar's float default yields to the WGSL's depth / integer texture types.
+        std::vector<WgslBinding> wb(4);
+        wb[0].binding = 1, wb[0].kind = WgslBindingKind::Texture, wb[0].sample_type = WgslSampleType::Depth;
+        wb[1].binding = 2, wb[1].kind = WgslBindingKind::Texture, wb[1].sample_type = WgslSampleType::Uint;
+        wb[2].binding = 3, wb[2].kind = WgslBindingKind::Texture;  // f32: the reflection's own type stays
+        wb[3].binding = 4, wb[3].kind = WgslBindingKind::Sampler;
+        CHECK(wgsl_texture_sample_code(wb, 1, 0) == 2);
+        CHECK(wgsl_texture_sample_code(wb, 2, 0) == 4);
+        CHECK(wgsl_texture_sample_code(wb, 3, 1) == 1);
+        CHECK(wgsl_texture_sample_code(wb, 4, 0) == 0);
+        CHECK(wgsl_texture_sample_code(wb, 9, 0) == 0);
+    }
     {
         std::map<std::string, uint64_t> g;
+        std::map<std::string, std::string> samples;
         ++g[failure_group_key("other", 0xAB, 0xCD)];
         ++g[failure_group_key("other", 0xAB, 0xCD)];
         ++g[failure_group_key("missing_group", 0x1, 0x2)];
         ++g[failure_group_key("other", 0x5, 0x6)];
-        const auto top = top_failure_groups(g, 2);
+        samples[failure_group_key("other", 0xAB, 0xCD)] = "first";
+        const auto top = top_failure_groups(g, 2, &samples);
         CHECK(top.size() == 2);
         CHECK(top[0].kind == "other" && top[0].vs == 0xABu && top[0].fs == 0xCDu && top[0].count == 2);
-        CHECK(top[1].count == 1);
+        CHECK(top[0].sample == "first");
+        CHECK(top[1].count == 1 && top[1].sample.empty());
     }
 
     // Unused title groups become padding; used and WGSL-built ones stay.
