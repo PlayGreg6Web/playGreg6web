@@ -6,6 +6,7 @@
 #include "os/win32_rtl.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -42,18 +43,21 @@ struct FlsChunk {
     }
 };
 
-// One per host thread that ever stored an FLS value. Chunks are created only by the owning
-// thread (publish with release); FlsFree reads other threads' chunks under the registry lock.
+// One per host thread that ever stored an FLS value. Chunk 0 (slots 0..63) lives inline inside
+// FlsThread for zero extra heap allocation and zero extra pointer indirection on the hot path;
+// overflow chunks [1..kFlsChunks-1] are created lazily by the owning thread (publish with release).
 struct FlsThread {
+    FlsChunk inline_chunk;
     std::atomic<FlsChunk*> chunk[kFlsChunks];
     FlsThread() {
-        for (auto& c : chunk) {
-            c.store(nullptr, std::memory_order_relaxed);
+        chunk[0].store(&inline_chunk, std::memory_order_relaxed);
+        for (uint32_t c = 1; c < kFlsChunks; ++c) {
+            chunk[c].store(nullptr, std::memory_order_relaxed);
         }
     }
     ~FlsThread() {
-        for (auto& c : chunk) {
-            delete c.load(std::memory_order_relaxed);
+        for (uint32_t c = 1; c < kFlsChunks; ++c) {
+            delete chunk[c].load(std::memory_order_relaxed);
         }
     }
 };
@@ -61,14 +65,16 @@ struct FlsThread {
 struct FlsRegistry {
     std::mutex mutex;  // guards slot allocation, `threads` and thread teardown
     std::vector<FlsThread*> threads;
-    std::atomic<uint8_t> allocated[kFlsMaxSlots];
+    // Encodes (generation << 1) | allocated_bit so concurrent FlsSetValue detects FlsFree+FlsAlloc
+    // ABA reuse cleanly without locks.
+    std::atomic<uint64_t> slot_state[kFlsMaxSlots];
     std::atomic<uint64_t> callback[kFlsMaxSlots];
     uint32_t allocated_count = 0;
     uint32_t search_from = 1;
 
     FlsRegistry() {
         for (uint32_t i = 0; i < kFlsMaxSlots; ++i) {
-            allocated[i].store(0, std::memory_order_relaxed);
+            slot_state[i].store(0, std::memory_order_relaxed);
             callback[i].store(0, std::memory_order_relaxed);
         }
     }
@@ -130,24 +136,41 @@ FlsThread* fls_thread_for_write() {
 }
 
 // ---------------------------------------------------------------------------
-// InitOnce
+// InitOnce (64 cache-line-aligned wait buckets; uncontended completion takes zero locks)
 // ---------------------------------------------------------------------------
 
-std::mutex& init_once_mutex() {
-    static auto* m = new std::mutex();
-    return *m;
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+struct alignas(64) InitOnceBucket {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::atomic<uint32_t> waiters{0};
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+constexpr size_t kInitOnceBucketCount = 64;
+
+InitOnceBucket& init_once_bucket(const InitOnce* once) {
+    static auto* buckets = new std::array<InitOnceBucket, kInitOnceBucketCount>();
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(once);
+    return (*buckets)[static_cast<size_t>(((raw >> 3) ^ (raw >> 9)) & (kInitOnceBucketCount - 1))];
 }
 
-std::condition_variable& init_once_cv() {
-    static auto* cv = new std::condition_variable();
-    return *cv;
-}
-
-void init_once_notify() {
-    {
-        std::lock_guard<std::mutex> lock(init_once_mutex());
+void init_once_notify(const InitOnce* once) {
+    InitOnceBucket& bucket = init_once_bucket(once);
+    // Pairs with waiter's seq_cst increment of bucket.waiters before checking state.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (bucket.waiters.load(std::memory_order_acquire) == 0) [[likely]] {
+        return;
     }
-    init_once_cv().notify_all();
+    {
+        std::lock_guard<std::mutex> lock(bucket.mutex);
+    }
+    bucket.cv.notify_all();
 }
 
 // ---------------------------------------------------------------------------
@@ -270,9 +293,11 @@ uint32_t FlsAlloc(uint64_t callback) {
     for (uint32_t n = 0; n < kFlsMaxSlots - 1; ++n) {
         // Lowest free slot first; search_from is only a hint that is reset by FlsFree.
         const uint32_t index = 1 + ((reg.search_from - 1 + n) % (kFlsMaxSlots - 1));
-        if (reg.allocated[index].load(std::memory_order_relaxed) == 0) {
+        const uint64_t s = reg.slot_state[index].load(std::memory_order_relaxed);
+        if ((s & 1ULL) == 0ULL) {
+            const uint64_t next_gen = (s >> 1) + 1ULL;
             reg.callback[index].store(callback, std::memory_order_relaxed);
-            reg.allocated[index].store(1, std::memory_order_release);
+            reg.slot_state[index].store((next_gen << 1) | 1ULL, std::memory_order_release);
             ++reg.allocated_count;
             reg.search_from = index + 1 < kFlsMaxSlots ? index + 1 : 1;
             return index;
@@ -288,19 +313,26 @@ bool FlsFree(uint32_t index, FlsCallbackInvoker invoker, void* ctx) {
     uint64_t callback = 0;
     {
         std::lock_guard<std::mutex> lock(reg.mutex);
-        if (index == 0 || index >= kFlsMaxSlots ||
-            reg.allocated[index].load(std::memory_order_relaxed) == 0) {
+        if (index == 0 || index >= kFlsMaxSlots) {
             SetLastError(ERROR_INVALID_PARAMETER);
             return false;
         }
-        reg.allocated[index].store(0, std::memory_order_release);
+        const uint64_t s = reg.slot_state[index].load(std::memory_order_relaxed);
+        if ((s & 1ULL) == 0ULL) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return false;
+        }
+        const uint64_t next_gen = (s >> 1) + 1ULL;
+        reg.slot_state[index].store(next_gen << 1, std::memory_order_release);
         callback = reg.callback[index].exchange(0, std::memory_order_relaxed);
         --reg.allocated_count;
         reg.search_from = 1;  // lowest free slot first again
         const uint32_t chunk_index = index / kFlsChunkSlots;
         const uint32_t slot = index % kFlsChunkSlots;
         for (FlsThread* thread : reg.threads) {
-            FlsChunk* chunk = thread->chunk[chunk_index].load(std::memory_order_acquire);
+            FlsChunk* chunk = chunk_index == 0
+                                  ? &thread->inline_chunk
+                                  : thread->chunk[chunk_index].load(std::memory_order_acquire);
             if (chunk != nullptr) {
                 const uint64_t v = chunk->value[slot].exchange(0, std::memory_order_acq_rel);
                 if (v != 0) {
@@ -322,7 +354,7 @@ bool FlsFree(uint32_t index, FlsCallbackInvoker invoker, void* ctx) {
 
 uint64_t FlsGetValue(uint32_t index) {
     if (index == 0 || index >= kFlsMaxSlots ||
-        fls_registry().allocated[index].load(std::memory_order_acquire) == 0) {
+        (fls_registry().slot_state[index].load(std::memory_order_acquire) & 1ULL) == 0ULL) [[unlikely]] {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
@@ -331,14 +363,21 @@ uint64_t FlsGetValue(uint32_t index) {
     if (thread == nullptr) {
         return 0;
     }
+    if (index < kFlsChunkSlots) [[likely]] {
+        return thread->inline_chunk.value[index].load(std::memory_order_relaxed);
+    }
     const FlsChunk* chunk = thread->chunk[index / kFlsChunkSlots].load(std::memory_order_acquire);
     return chunk != nullptr ? chunk->value[index % kFlsChunkSlots].load(std::memory_order_relaxed) : 0;
 }
 
 bool FlsSetValue(uint32_t index, uint64_t value) {
     FlsRegistry& reg = fls_registry();
-    if (index == 0 || index >= kFlsMaxSlots ||
-        reg.allocated[index].load(std::memory_order_acquire) == 0) {
+    if (index == 0 || index >= kFlsMaxSlots) [[unlikely]] {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const uint64_t s = reg.slot_state[index].load(std::memory_order_acquire);
+    if ((s & 1ULL) == 0ULL) [[unlikely]] {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -354,20 +393,28 @@ bool FlsSetValue(uint32_t index, uint64_t value) {
             return false;
         }
     }
-    std::atomic<FlsChunk*>& slot_chunk = thread->chunk[index / kFlsChunkSlots];
-    FlsChunk* chunk = slot_chunk.load(std::memory_order_acquire);
-    if (chunk == nullptr) {
-        chunk = new (std::nothrow) FlsChunk();
+    FlsChunk* chunk = nullptr;
+    if (index < kFlsChunkSlots) [[likely]] {
+        chunk = &thread->inline_chunk;
+    } else {
+        std::atomic<FlsChunk*>& slot_chunk = thread->chunk[index / kFlsChunkSlots];
+        chunk = slot_chunk.load(std::memory_order_acquire);
         if (chunk == nullptr) {
-            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
-            return false;
+            chunk = new (std::nothrow) FlsChunk();
+            if (chunk == nullptr) {
+                SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+                return false;
+            }
+            slot_chunk.store(chunk, std::memory_order_release);
         }
-        slot_chunk.store(chunk, std::memory_order_release);
     }
     std::atomic<uint64_t>& cell = chunk->value[index % kFlsChunkSlots];
     cell.store(value, std::memory_order_release);
-    if (reg.allocated[index].load(std::memory_order_acquire) == 0) {
-        cell.store(0, std::memory_order_release);  // freed concurrently: do not leak into a reuse
+    if (reg.slot_state[index].load(std::memory_order_acquire) != s) [[unlikely]] {
+        // Freed (or freed & reallocated) concurrently: clear our stale write without clobbering a
+        // newer write if the slot was already reused on another generation.
+        uint64_t expected = value;
+        cell.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed);
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
@@ -389,7 +436,8 @@ void fls_run_thread_exit(FlsCallbackInvoker invoker, void* ctx) {
     for (int pass = 0; pass < kFlsExitPasses && !stop; ++pass) {
         bool ran = false;
         for (uint32_t c = 0; c < kFlsChunks && !stop; ++c) {
-            FlsChunk* chunk = thread->chunk[c].load(std::memory_order_acquire);
+            FlsChunk* chunk = c == 0 ? &thread->inline_chunk
+                                     : thread->chunk[c].load(std::memory_order_acquire);
             if (chunk == nullptr) {
                 continue;
             }
@@ -401,7 +449,7 @@ void fls_run_thread_exit(FlsCallbackInvoker invoker, void* ctx) {
                 const uint32_t index = c * kFlsChunkSlots + s;
                 const uint64_t callback = reg.callback[index].load(std::memory_order_relaxed);
                 if (callback != 0 && invoker != nullptr &&
-                    reg.allocated[index].load(std::memory_order_acquire) != 0) {
+                    (reg.slot_state[index].load(std::memory_order_acquire) & 1ULL) != 0ULL) {
                     ran = true;
                     if (!invoker(ctx, callback, v)) {
                         stop = true;
@@ -427,7 +475,8 @@ void fls_reset_for_tests() {
     FlsRegistry& reg = fls_registry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     for (uint32_t i = 0; i < kFlsMaxSlots; ++i) {
-        reg.allocated[i].store(0, std::memory_order_relaxed);
+        const uint64_t next_gen = (reg.slot_state[i].load(std::memory_order_relaxed) >> 1) + 1ULL;
+        reg.slot_state[i].store(next_gen << 1, std::memory_order_relaxed);
         reg.callback[i].store(0, std::memory_order_relaxed);
     }
     reg.allocated_count = 0;
@@ -456,7 +505,7 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
     std::atomic_ref<uint64_t> state(once->ptr);
     for (;;) {
         const uint64_t v = state.load(std::memory_order_acquire);
-        if ((v & 3u) == 2u) {
+        if ((v & 3u) == 2u) [[likely]] {
             if (context_out != nullptr) {
                 *context_out = v & ~uint64_t{3};
             }
@@ -472,24 +521,27 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
             if (outcome == InitOnceOutcome::Completed) {
                 if ((context & 3u) != 0) {
                     state.store(0, std::memory_order_release);
-                    init_once_notify();
+                    init_once_notify(once);
                     SetLastError(ERROR_INVALID_PARAMETER);
                     return false;
                 }
                 state.store(context | 2u, std::memory_order_release);
-                init_once_notify();
+                init_once_notify(once);
                 if (context_out != nullptr) {
                     *context_out = context;
                 }
                 return true;
             }
             state.store(0, std::memory_order_release);  // failed or abandoned: retry next time
-            init_once_notify();
+            init_once_notify(once);
             return false;
         }
         if ((v & 3u) == 1u) {
-            std::unique_lock<std::mutex> lock(init_once_mutex());
-            init_once_cv().wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            InitOnceBucket& bucket = init_once_bucket(once);
+            std::unique_lock<std::mutex> lock(bucket.mutex);
+            bucket.waiters.fetch_add(1, std::memory_order_seq_cst);
+            bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            bucket.waiters.fetch_sub(1, std::memory_order_release);
             continue;
         }
         SetLastError(ERROR_INVALID_PARAMETER);  // not an INIT_ONCE this module wrote

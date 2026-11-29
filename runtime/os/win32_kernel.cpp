@@ -43,22 +43,66 @@ const std::chrono::steady_clock::time_point& process_start_time() {
     return kStart;
 }
 
-std::atomic<int64_t> g_host_stall_ns{0};
-std::atomic<int64_t> g_last_guest_ns{0};
+// Read-only-on-hot-path seqlock for host stall compensation.
+// QueryPerformanceCounter / GetTickCount64 never write to shared memory (zero cache-line bouncing
+// across 52+ pthreads), while monotonicity across ReportHostStall is guaranteed because:
+// - readers sample steady_clock::now() BEFORE verifying seq unchanged, and
+// - ReportHostStall samples steady_clock::now() AFTER bumping seq to odd, setting floor_ns >= any
+//   timestamp observable in the previous epoch.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+struct alignas(64) StallClockState {
+    std::atomic<uint64_t> seq{0};       // even = stable, odd = update in progress
+    std::atomic<int64_t> stall_ns{0};
+    std::atomic<int64_t> floor_ns{0};
+    std::mutex write_mutex;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+StallClockState& stall_clock() {
+    static StallClockState state;
+    return state;
+}
+
+int64_t raw_elapsed_ns() {
+    const auto elapsed = std::chrono::steady_clock::now() - process_start_time();
+    const int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    return ns > 0 ? ns : 0;
+}
 
 // Guest-visible nanoseconds since process start, minus compensated host stalls; never regresses.
 int64_t guest_clock_ns() {
-    const auto elapsed = std::chrono::steady_clock::now() - process_start_time();
-    int64_t ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count() -
-                 g_host_stall_ns.load(std::memory_order_acquire);
-    if (ns < 0) {
-        ns = 0;
+    StallClockState& sc = stall_clock();
+    // Ultra-fast path when no host stall has ever been reported (seq == 0).
+    if (sc.seq.load(std::memory_order_acquire) == 0) [[likely]] {
+        const int64_t elapsed = raw_elapsed_ns();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (sc.seq.load(std::memory_order_relaxed) == 0) [[likely]] {
+            return elapsed;
+        }
     }
-    int64_t prev = g_last_guest_ns.load(std::memory_order_relaxed);
-    while (prev < ns &&
-           !g_last_guest_ns.compare_exchange_weak(prev, ns, std::memory_order_relaxed)) {
+
+    for (;;) {
+        const uint64_t seq1 = sc.seq.load(std::memory_order_acquire);
+        if ((seq1 & 1u) != 0u) {
+            continue;
+        }
+        const int64_t stall_ns = sc.stall_ns.load(std::memory_order_relaxed);
+        const int64_t floor_ns = sc.floor_ns.load(std::memory_order_relaxed);
+        const int64_t elapsed = raw_elapsed_ns();
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (sc.seq.load(std::memory_order_relaxed) == seq1) {
+            int64_t ns = elapsed - stall_ns;
+            if (ns < floor_ns) {
+                ns = floor_ns;
+            }
+            return ns;
+        }
     }
-    return prev > ns ? prev : ns;
 }
 
 // ---------------------------------------------------------------------------
@@ -1565,17 +1609,25 @@ bool TlsSetValue(uint32_t tls_index, void* value) {
 
 namespace {
 
-// Host locks of SRWLOCKs, keyed by the guest lock's address (see Pg6SrwLock). A zeroed SRWLOCK is
-// unlocked, so a lock appears on first use; entries are never removed (SRWLOCK has no delete, and
-// memory reused for a new lock while unlocked keeps a valid unlocked entry).
+// Fallback sharded table used ONLY if a caller ever hands in a misaligned Pg6SrwLock pointer
+// (not 8-byte aligned). Properly aligned SRWLOCKs (99.999%+ of calls) execute directly in-place
+// on Pg6SrwLock::reserved with zero locks, zero hash lookups, and zero heap allocations.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
 struct alignas(64) SrwShard {
     std::mutex mutex;
     std::unordered_map<uintptr_t, std::unique_ptr<playgta6::os::SrwLock>> locks;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
-playgta6::os::SrwLock& srw_lock_for_slow(uintptr_t key) {
+playgta6::os::SrwLock& srw_lock_misaligned(const SrwLock* srw_lock) {
     static SrwShard shards[64];
-    SrwShard& shard = shards[(key >> 3) % 64];
+    const uintptr_t key = reinterpret_cast<uintptr_t>(srw_lock);
+    SrwShard& shard = shards[(key >> 3) & 63u];
     std::lock_guard<std::mutex> guard(shard.mutex);
     std::unique_ptr<playgta6::os::SrwLock>& entry = shard.locks[key];
     if (!entry) {
@@ -1584,54 +1636,64 @@ playgta6::os::SrwLock& srw_lock_for_slow(uintptr_t key) {
     return *entry;
 }
 
-// Uncontended fast path: entries are never removed, so a per-thread direct-mapped cache of
-// address -> host lock stays valid forever and skips the shard mutex + hash lookup per call.
-struct SrwCacheSlot {
-    uintptr_t key = 0;
-    playgta6::os::SrwLock* lock = nullptr;
-};
-constexpr size_t kSrwCacheSlots = 64;
-
-playgta6::os::SrwLock& srw_lock_for(const SrwLock* srw_lock) {
-    thread_local SrwCacheSlot cache[kSrwCacheSlots];
-    const uintptr_t key = reinterpret_cast<uintptr_t>(srw_lock);
-    SrwCacheSlot& slot = cache[(key >> 3) % kSrwCacheSlots];
-    if (slot.key != key) {
-        slot.lock = &srw_lock_for_slow(key);
-        slot.key = key;
-    }
-    return *slot.lock;
+inline bool is_aligned_8(const void* p) noexcept {
+    return (reinterpret_cast<uintptr_t>(p) & 7u) == 0u;
 }
 
 }  // namespace
 
 void InitializeSRWLock(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
+    if (srw_lock == nullptr) {
+        return;
+    }
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        std::atomic_ref<uint64_t>(srw_lock->reserved).store(0, std::memory_order_relaxed);
+    } else {
         srw_lock->reserved = 0;
     }
 }
 
 void AcquireSRWLockExclusive(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_exclusive();
+    if (srw_lock == nullptr) {
+        return;
+    }
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        playgta6::os::srw_word::lock_exclusive(srw_lock->reserved);
+    } else {
+        srw_lock_misaligned(srw_lock).lock_exclusive();
     }
 }
 
 void ReleaseSRWLockExclusive(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).unlock_exclusive();
+    if (srw_lock == nullptr) {
+        return;
+    }
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        playgta6::os::srw_word::unlock_exclusive(srw_lock->reserved);
+    } else {
+        srw_lock_misaligned(srw_lock).unlock_exclusive();
     }
 }
 
 void AcquireSRWLockShared(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_shared();
+    if (srw_lock == nullptr) {
+        return;
+    }
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        playgta6::os::srw_word::lock_shared(srw_lock->reserved);
+    } else {
+        srw_lock_misaligned(srw_lock).lock_shared();
     }
 }
 
 void ReleaseSRWLockShared(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).unlock_shared();
+    if (srw_lock == nullptr) {
+        return;
+    }
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        playgta6::os::srw_word::unlock_shared(srw_lock->reserved);
+    } else {
+        srw_lock_misaligned(srw_lock).unlock_shared();
     }
 }
 
@@ -1639,14 +1701,20 @@ bool TryAcquireSRWLockExclusive(SrwLock* srw_lock) {
     if (srw_lock == nullptr) {
         return false;
     }
-    return srw_lock_for(srw_lock).try_lock_exclusive();
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        return playgta6::os::srw_word::try_lock_exclusive(srw_lock->reserved);
+    }
+    return srw_lock_misaligned(srw_lock).try_lock_exclusive();
 }
 
 bool TryAcquireSRWLockShared(SrwLock* srw_lock) {
     if (srw_lock == nullptr) {
         return false;
     }
-    return srw_lock_for(srw_lock).try_lock_shared();
+    if (is_aligned_8(srw_lock)) [[likely]] {
+        return playgta6::os::srw_word::try_lock_shared(srw_lock->reserved);
+    }
+    return srw_lock_misaligned(srw_lock).try_lock_shared();
 }
 
 // ---------------------------------------------------------------------------
@@ -1655,28 +1723,28 @@ bool TryAcquireSRWLockShared(SrwLock* srw_lock) {
 
 namespace {
 
-// Locks of critical sections, keyed by the section's address (see Pg6CriticalSection). Sharded so
-// unrelated sections do not contend on one table lock.
+// Fallback table used ONLY for misaligned Pg6CriticalSection pointers (not 8-byte aligned).
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
 struct alignas(64) CriticalSectionShard {
     std::mutex mutex;
     std::unordered_map<const void*, std::shared_ptr<std::recursive_mutex>> locks;
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 constexpr size_t kCriticalSectionShards = 64;
 
 CriticalSectionShard& critical_section_shard(const void* address) {
     static CriticalSectionShard shards[kCriticalSectionShards];
     const auto key = reinterpret_cast<uintptr_t>(address);
-    return shards[(key >> 4) % kCriticalSectionShards];
+    return shards[(key >> 4) & (kCriticalSectionShards - 1)];
 }
 
-// Bumped whenever a section's host lock is replaced (re-Initialize) or erased (Delete), which
-// invalidates every thread's cached lookup below.
-std::atomic<uint64_t> g_critical_section_generation{1};
-
-// The section's lock; created when missing and `create` (a zero-initialized section entered
-// without an Initialize call behaves like an initialized one).
-std::recursive_mutex* critical_section_lock_slow(const CriticalSection* cs, bool create) {
+std::recursive_mutex* critical_section_lock_misaligned(const CriticalSection* cs, bool create) {
     CriticalSectionShard& shard = critical_section_shard(cs);
     std::lock_guard<std::mutex> guard(shard.mutex);
     auto it = shard.locks.find(cs);
@@ -1690,34 +1758,6 @@ std::recursive_mutex* critical_section_lock_slow(const CriticalSection* cs, bool
     std::recursive_mutex* raw = lock.get();
     shard.locks.emplace(cs, std::move(lock));
     return raw;
-}
-
-// Uncontended fast path: a per-thread direct-mapped cache of section -> host lock, valid while
-// the global generation is unchanged. Skips the shard mutex, the hash lookup and two atomic
-// shared_ptr refcount updates on every Enter/Leave. (Deleting a section another thread is still
-// using is undefined in Win32 too, so a raw pointer is as safe as the old temporary reference.)
-struct CriticalSectionCacheSlot {
-    const void* key = nullptr;
-    uint64_t generation = 0;
-    std::recursive_mutex* lock = nullptr;
-};
-constexpr size_t kCriticalSectionCacheSlots = 64;
-
-std::recursive_mutex* critical_section_lock(const CriticalSection* cs, bool create) {
-    thread_local CriticalSectionCacheSlot cache[kCriticalSectionCacheSlots];
-    const uint64_t generation = g_critical_section_generation.load(std::memory_order_acquire);
-    CriticalSectionCacheSlot& slot =
-        cache[(reinterpret_cast<uintptr_t>(cs) >> 4) % kCriticalSectionCacheSlots];
-    if (slot.key == cs && slot.generation == generation) {
-        return slot.lock;
-    }
-    std::recursive_mutex* lock = critical_section_lock_slow(cs, create);
-    if (lock != nullptr) {
-        slot.key = cs;
-        slot.generation = generation;
-        slot.lock = lock;
-    }
-    return lock;
 }
 
 uint64_t current_thread_owner_id() {
@@ -1738,6 +1778,59 @@ inline void cpu_pause_hint() {
 #endif
 }
 
+// In-place 64-bit atomic lock word stored in Pg6CriticalSection::lock_semaphore (8-byte aligned):
+//   0                 : unlocked, no waiters (matches both Initialize* and static zero-init)
+//   tid               : owned by `tid` (non-zero 32-bit thread id), uncontended
+//   tid | kCsWaiters  : owned by `tid`, one or more threads may be parked in atomic_ref::wait
+constexpr uint64_t kCsWaitersBit = uint64_t{1} << 63;
+
+void enter_critical_section_contended(CriticalSection* cs, uint64_t self) {
+    std::atomic_ref<uint64_t> state(cs->lock_semaphore);
+    const uint32_t spin = static_cast<uint32_t>(cs->spin_count & 0xFFFFFFu);
+    const uint32_t limit = spin != 0 ? std::min(spin, 256u) : 32u;
+    for (uint32_t i = 0; i < limit; ++i) {
+        uint64_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kCsWaitersBit) == 0) {
+            const uint64_t desired = (cur & kCsWaitersBit) != 0 ? (self | kCsWaitersBit) : self;
+            if (state.compare_exchange_weak(cur, desired,
+                                            std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                cs->recursion_count = 1;
+                cs->lock_count = 0;
+                cs->owning_thread = self;
+                return;
+            }
+        }
+        cpu_pause_hint();
+    }
+
+    for (;;) {
+        uint64_t cur = state.load(std::memory_order_acquire);
+        if ((cur & ~kCsWaitersBit) == 0) {
+            // Acquire from the contended wait loop with kCsWaitersBit set so any other sleeping
+            // waiter will be woken on unlock (3-state futex mutex protocol).
+            if (state.compare_exchange_weak(cur, self | kCsWaitersBit,
+                                            std::memory_order_acquire,
+                                            std::memory_order_relaxed)) {
+                cs->recursion_count = 1;
+                cs->lock_count = 0;
+                cs->owning_thread = self;
+                return;
+            }
+            continue;
+        }
+        if ((cur & kCsWaitersBit) == 0) {
+            if (!state.compare_exchange_weak(cur, cur | kCsWaitersBit,
+                                             std::memory_order_relaxed,
+                                             std::memory_order_relaxed)) {
+                continue;
+            }
+            cur |= kCsWaitersBit;
+        }
+        state.wait(cur, std::memory_order_acquire);
+    }
+}
+
 }  // namespace
 
 void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, uint32_t spin_count) {
@@ -1747,13 +1840,11 @@ void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, u
     // Construct in place: never read what the guest storage held before (uninitialized memory,
     // or a section that was deleted and is now initialized again).
     *critical_section = CriticalSection{~uint64_t{0}, -1, 0, 0, 0, spin_count};
-    CriticalSectionShard& shard = critical_section_shard(critical_section);
-    std::lock_guard<std::mutex> guard(shard.mutex);
-    auto& entry = shard.locks[critical_section];
-    if (entry) {
-        g_critical_section_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (!is_aligned_8(critical_section)) [[unlikely]] {
+        CriticalSectionShard& shard = critical_section_shard(critical_section);
+        std::lock_guard<std::mutex> guard(shard.mutex);
+        shard.locks[critical_section] = std::make_shared<std::recursive_mutex>();
     }
-    entry = std::make_shared<std::recursive_mutex>();
 }
 
 void InitializeCriticalSection(CriticalSection* critical_section) {
@@ -1764,11 +1855,18 @@ void DeleteCriticalSection(CriticalSection* critical_section) {
     if (critical_section == nullptr) {
         return;
     }
+    if (is_aligned_8(critical_section)) [[likely]] {
+        std::atomic_ref<uint64_t>(critical_section->lock_semaphore).store(0, std::memory_order_relaxed);
+        critical_section->debug_info = 0;
+        critical_section->lock_count = -1;
+        critical_section->recursion_count = 0;
+        critical_section->owning_thread = 0;
+        critical_section->spin_count = 0;
+        return;
+    }
     CriticalSectionShard& shard = critical_section_shard(critical_section);
     std::lock_guard<std::mutex> guard(shard.mutex);
-    if (shard.locks.erase(critical_section) != 0) {
-        g_critical_section_generation.fetch_add(1, std::memory_order_acq_rel);
-    }
+    shard.locks.erase(critical_section);
 }
 
 void EnterCriticalSection(CriticalSection* critical_section) {
@@ -1776,7 +1874,29 @@ void EnterCriticalSection(CriticalSection* critical_section) {
         SetLastError(ERROR_INVALID_HANDLE);
         return;
     }
-    std::recursive_mutex* const lock = critical_section_lock(critical_section, true);
+    if (is_aligned_8(critical_section)) [[likely]] {
+        const uint64_t self = current_thread_owner_id();
+        std::atomic_ref<uint64_t> state(critical_section->lock_semaphore);
+        uint64_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kCsWaitersBit) == self) {
+            ++critical_section->recursion_count;
+            critical_section->lock_count = critical_section->recursion_count - 1;
+            return;
+        }
+        uint64_t expected = 0;
+        if (state.compare_exchange_strong(expected, self,
+                                          std::memory_order_acquire,
+                                          std::memory_order_relaxed)) [[likely]] {
+            critical_section->recursion_count = 1;
+            critical_section->lock_count = 0;
+            critical_section->owning_thread = self;
+            return;
+        }
+        enter_critical_section_contended(critical_section, self);
+        return;
+    }
+
+    std::recursive_mutex* const lock = critical_section_lock_misaligned(critical_section, true);
     const uint32_t spin = static_cast<uint32_t>(critical_section->spin_count & 0xFFFFFFu);
     bool acquired = false;
     if (spin != 0) {
@@ -1802,7 +1922,37 @@ bool TryEnterCriticalSection(CriticalSection* critical_section) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-    if (!critical_section_lock(critical_section, true)->try_lock()) {
+    if (is_aligned_8(critical_section)) [[likely]] {
+        const uint64_t self = current_thread_owner_id();
+        std::atomic_ref<uint64_t> state(critical_section->lock_semaphore);
+        const uint64_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kCsWaitersBit) == self) {
+            ++critical_section->recursion_count;
+            critical_section->lock_count = critical_section->recursion_count - 1;
+            return true;
+        }
+        uint64_t expected = 0;
+        if (state.compare_exchange_strong(expected, self,
+                                          std::memory_order_acquire,
+                                          std::memory_order_relaxed)) [[likely]] {
+            critical_section->recursion_count = 1;
+            critical_section->lock_count = 0;
+            critical_section->owning_thread = self;
+            return true;
+        }
+        if (expected == kCsWaitersBit &&
+            state.compare_exchange_strong(expected, self | kCsWaitersBit,
+                                          std::memory_order_acquire,
+                                          std::memory_order_relaxed)) {
+            critical_section->recursion_count = 1;
+            critical_section->lock_count = 0;
+            critical_section->owning_thread = self;
+            return true;
+        }
+        return false;
+    }
+
+    if (!critical_section_lock_misaligned(critical_section, true)->try_lock()) {
         return false;
     }
     ++critical_section->recursion_count;
@@ -1812,8 +1962,38 @@ bool TryEnterCriticalSection(CriticalSection* critical_section) {
 }
 
 void LeaveCriticalSection(CriticalSection* critical_section) {
-    std::recursive_mutex* const lock =
-        critical_section != nullptr ? critical_section_lock(critical_section, false) : nullptr;
+    if (critical_section == nullptr) {
+        SetLastError(ERROR_INVALID_HANDLE);
+        return;
+    }
+    if (is_aligned_8(critical_section)) [[likely]] {
+        const uint64_t self = current_thread_owner_id();
+        std::atomic_ref<uint64_t> state(critical_section->lock_semaphore);
+        const uint64_t cur = state.load(std::memory_order_relaxed);
+        if ((cur & ~kCsWaitersBit) != self || critical_section->recursion_count <= 0) [[unlikely]] {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return;
+        }
+        if (critical_section->recursion_count > 1) {
+            --critical_section->recursion_count;
+            critical_section->lock_count = critical_section->recursion_count - 1;
+            return;
+        }
+        critical_section->recursion_count = 0;
+        critical_section->lock_count = -1;
+        critical_section->owning_thread = 0;
+        uint64_t expected = self;
+        if (state.compare_exchange_strong(expected, 0,
+                                          std::memory_order_release,
+                                          std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        state.store(0, std::memory_order_release);
+        state.notify_one();
+        return;
+    }
+
+    std::recursive_mutex* const lock = critical_section_lock_misaligned(critical_section, false);
     if (lock == nullptr) {
         SetLastError(ERROR_INVALID_HANDLE);
         return;
@@ -2357,18 +2537,39 @@ uint64_t GetTickCount64() {
 }
 
 void ReportHostStall(int64_t stall_ns) {
-    if (stall_ns >= kHostStallThresholdNs) {
-        g_host_stall_ns.fetch_add(stall_ns, std::memory_order_acq_rel);
+    if (stall_ns < kHostStallThresholdNs) {
+        return;
     }
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    // Mark update in progress (odd) with release+seq_cst ordering so any reader that verified
+    // `seq` before this point sampled `raw_elapsed_ns()` strictly before `elapsed_now` below.
+    sc.seq.store(seq + 1, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    const int64_t old_stall = sc.stall_ns.load(std::memory_order_relaxed);
+    const int64_t elapsed_now = raw_elapsed_ns();
+    const int64_t candidate_floor = elapsed_now > old_stall ? elapsed_now - old_stall : 0;
+    const int64_t prev_floor = sc.floor_ns.load(std::memory_order_relaxed);
+    if (candidate_floor > prev_floor) {
+        sc.floor_ns.store(candidate_floor, std::memory_order_relaxed);
+    }
+    sc.stall_ns.store(old_stall + stall_ns, std::memory_order_relaxed);
+    sc.seq.store(seq + 2, std::memory_order_release);
 }
 
 int64_t TotalHostStallNs() {
-    return g_host_stall_ns.load(std::memory_order_acquire);
+    return stall_clock().stall_ns.load(std::memory_order_acquire);
 }
 
 void ResetHostStallForTesting() {
-    g_host_stall_ns.store(0, std::memory_order_release);
-    g_last_guest_ns.store(0, std::memory_order_relaxed);
+    StallClockState& sc = stall_clock();
+    std::lock_guard<std::mutex> guard(sc.write_mutex);
+    const uint64_t seq = sc.seq.load(std::memory_order_relaxed);
+    sc.seq.store(seq + 1, std::memory_order_release);
+    sc.stall_ns.store(0, std::memory_order_relaxed);
+    sc.floor_ns.store(0, std::memory_order_relaxed);
+    sc.seq.store(0, std::memory_order_release);
 }
 
 void GetSystemTimeAsFileTime(FileTime* system_time_as_file_time) {

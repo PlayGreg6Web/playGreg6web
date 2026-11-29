@@ -369,6 +369,10 @@ else()
     target_link_libraries(test_win32_sync PRIVATE playgta6_core)
     add_test(NAME playgta6_win32_sync_tests COMMAND test_win32_sync)
 
+    add_executable(test_os_sync_stress ../tests/test_os_sync_stress.cpp)
+    target_link_libraries(test_os_sync_stress PRIVATE playgta6_core)
+    add_test(NAME playgta6_os_sync_stress_tests COMMAND test_os_sync_stress)
+
     add_executable(test_xbox_scarlett ../tests/test_xbox_scarlett.cpp)
     target_link_libraries(test_xbox_scarlett PRIVATE playgta6_core)
     add_test(NAME playgta6_xbox_scarlett_tests COMMAND test_xbox_scarlett)

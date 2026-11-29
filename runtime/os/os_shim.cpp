@@ -3,8 +3,10 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 
 #include "os/httpfs_mailbox.h"
+#include "os/threading.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -30,7 +32,8 @@ namespace playgta6::os {
 namespace {
 
 struct AttachedHttpfsState {
-    std::mutex mutex;
+    SrwLock lock;
+    std::atomic<bool> has_client{false};
     std::shared_ptr<HttpfsMailboxClient> owned_client;
     HttpfsMailboxClient* external_client = nullptr;
 };
@@ -47,7 +50,10 @@ struct ActiveHttpfsLease {
 
 ActiveHttpfsLease acquire_httpfs_client() {
     auto& st = httpfs_state();
-    std::lock_guard<std::mutex> lock(st.mutex);
+    if (!st.has_client.load(std::memory_order_acquire)) {
+        return ActiveHttpfsLease{};
+    }
+    std::shared_lock<SrwLock> guard(st.lock);
     if (st.external_client != nullptr) {
         return ActiveHttpfsLease{nullptr, st.external_client};
     }
@@ -81,26 +87,26 @@ void log(std::string_view message) {
 
 void httpfs_attach_mailbox(HttpfsMailbox* mailbox) {
     auto& st = httpfs_state();
-    std::lock_guard<std::mutex> lock(st.mutex);
+    std::unique_lock<SrwLock> guard(st.lock);
     st.external_client = nullptr;
     if (mailbox != nullptr) {
         st.owned_client = std::make_shared<HttpfsMailboxClient>(mailbox);
     } else {
         st.owned_client.reset();
     }
+    st.has_client.store(st.owned_client != nullptr, std::memory_order_release);
 }
 
 void httpfs_attach_client(HttpfsMailboxClient* client) {
     auto& st = httpfs_state();
-    std::lock_guard<std::mutex> lock(st.mutex);
+    std::unique_lock<SrwLock> guard(st.lock);
     st.owned_client.reset();
     st.external_client = client;
+    st.has_client.store(client != nullptr, std::memory_order_release);
 }
 
 bool httpfs_has_attached_mailbox() {
-    auto& st = httpfs_state();
-    std::lock_guard<std::mutex> lock(st.mutex);
-    return st.external_client != nullptr || st.owned_client != nullptr;
+    return httpfs_state().has_client.load(std::memory_order_acquire);
 }
 
 int32_t httpfs_open(std::string_view rel_path) {
