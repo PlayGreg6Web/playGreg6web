@@ -113,6 +113,8 @@ const SHARED_WASM_STUB_CUSTOM_SECTION_NAME = 'pg6.shared.ref';
 const SHARED_WASM_STUB_MAX_BYTES = 16384;
 let loaderFaultDiagnosticsApi = null;
 let loaderEnvHelpersApi = null;
+let loaderAssetManifestApi = null;
+let loaderWasmImportsApi = null;
 
 // Emscripten 7.0.1 `-pthread` spawns `new Worker(pthreadMainJs, { name: "em-pthread-" + id })`
 // (or legacy `{ name: "em-pthread" }`), which our coordinator Worker Proxy redirects to `loader.js`.
@@ -155,6 +157,16 @@ if (typeof importScripts === 'function') {
     importScripts('./workers/loader_env_helpers.js');
   } catch {
     // Degrade safely if loader_env_helpers.js cannot be loaded in a custom harness.
+  }
+  try {
+    importScripts('./workers/loader_asset_manifest.js');
+  } catch {
+    // Degrade safely if loader_asset_manifest.js cannot be loaded in a custom harness.
+  }
+  try {
+    importScripts('./workers/loader_wasm_imports.js');
+  } catch {
+    // Degrade safely if loader_wasm_imports.js cannot be loaded in a custom harness.
   }
 }
 
@@ -205,6 +217,12 @@ loaderFaultDiagnosticsApi =
 loaderEnvHelpersApi =
   (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderEnvHelpers) ||
   (typeof require === 'function' ? require('./workers/loader_env_helpers.js') : null);
+loaderAssetManifestApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderAssetManifest) ||
+  (typeof require === 'function' ? require('./workers/loader_asset_manifest.js') : null);
+loaderWasmImportsApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderWasmImports) ||
+  (typeof require === 'function' ? require('./workers/loader_wasm_imports.js') : null);
 
 const userdataStore = userdataApi ? new userdataApi.UserdataStore() : null;
 const BOOT_INIT_FORWARD_KEYS =
@@ -249,6 +267,55 @@ let ioWorkerMailboxLanes = 0;
 let lastIoWorkerStats = null;
 let lastIoStatsPollMs = 0;
 const IO_STATS_POLL_INTERVAL_MS = 1000;
+
+
+if (loaderAssetManifestApi && typeof loaderAssetManifestApi.bindCoordinatorDefaults === 'function') {
+  loaderAssetManifestApi.bindCoordinatorDefaults({
+    getIoWorkerState: () => ({
+      get mailboxAttached() {
+        return ioWorkerMailboxAttached;
+      },
+      set mailboxAttached(v) {
+        ioWorkerMailboxAttached = Boolean(v);
+      },
+      get mailboxLanes() {
+        return ioWorkerMailboxLanes;
+      },
+      set mailboxLanes(v) {
+        ioWorkerMailboxLanes = toSafeIoNonNegInt(v, 0);
+      },
+      get lastStats() {
+        return lastIoWorkerStats;
+      },
+      set lastStats(v) {
+        lastIoWorkerStats = v;
+      },
+    }),
+    getPostToMain: () => coordinatorPostToMain,
+    postProgress,
+  });
+}
+if (loaderWasmImportsApi && typeof loaderWasmImportsApi.bindCoordinatorDefaults === 'function') {
+  loaderWasmImportsApi.bindCoordinatorDefaults({
+    report,
+    getHttpfsClient: () => httpfsClient,
+    getUserdataStore: () => userdataStore,
+    getGpuWorker: () => gpuWorker,
+    getPostToMain: () => coordinatorPostToMain,
+    recordCoordinatorFaultRecord,
+    getLastCoordinatorFaultRecord: () => lastCoordinatorFaultRecord,
+    getLastCoordinatorFaultRecordLine: () => lastCoordinatorFaultRecordLine,
+    getInputSab: () => inputSab,
+    getAudioWorker: () => audioWorker,
+    getAudioWorkerReady: () => audioWorkerReady,
+    getHttpfsMailboxSab: () => httpfsMailboxSab,
+    getHttpfsMailboxSabs: () => httpfsMailboxSabs,
+    isPrewarmIdle: () =>
+      _inFlightGpuPresents === 0 &&
+      _pendingCoalescedPresent === null &&
+      pendingRecycleTxPorts.length === 0,
+  });
+}
 
 function isFaultRecordLine(line) {
   if (loaderFaultDiagnosticsApi) {
@@ -453,34 +520,8 @@ function allocateHttpfsMailboxPool(
   lanes = DEFAULT_HTTPFS_MAILBOX_LANES,
   mailboxApi = httpfsMailboxApi,
 ) {
-  if (typeof SharedArrayBuffer === 'undefined' || !mailboxApi) {
-    return { sab: null, sabs: [], lanes: 0 };
-  }
-  const requestedLanes = normalizeHttpfsMailboxLanes(lanes, DEFAULT_HTTPFS_MAILBOX_LANES);
-  const maxSlots =
-    Number.isInteger(mailboxApi.HTTPFS_MAX_PIPELINE_SLOTS) &&
-    mailboxApi.HTTPFS_MAX_PIPELINE_SLOTS >= 1
-      ? mailboxApi.HTTPFS_MAX_PIPELINE_SLOTS
-      : 16;
-  const targetLanes = Math.min(requestedLanes, maxSlots);
-
-  if (targetLanes > 1 && typeof mailboxApi.createHttpfsMailboxPool === 'function') {
-    const sabs = mailboxApi.createHttpfsMailboxPool(targetLanes);
-    if (Array.isArray(sabs) && sabs.length > 0) {
-      return {
-        sab: sabs[0] || null,
-        sabs: sabs.slice(),
-        lanes: sabs.length,
-      };
-    }
-  }
-  if (typeof mailboxApi.createHttpfsMailboxBuffer === 'function') {
-    const sab = mailboxApi.createHttpfsMailboxBuffer();
-    return {
-      sab,
-      sabs: sab ? [sab] : [],
-      lanes: sab ? 1 : 0,
-    };
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.allocateHttpfsMailboxPool(lanes, mailboxApi);
   }
   return { sab: null, sabs: [], lanes: 0 };
 }
@@ -751,81 +792,17 @@ function inspectGpuPacketBatchForPresent(bytes) {
   return result;
 }
 
-/**
- * Inspect a GpuPacketHeader stream (bounded to optional `explicitByteLength`) for
- * Present backpressure classification: identifies whether the batch contains a
- * Present packet and whether it is a pure/keep-alive Present batch (only NOP,
- * BeginFrame, ClearColor, Present — zero resource/state/draw/compute packets).
- * Never throws on truncated or malformed input.
- */
+
 function inspectGpuPacketBatchForBackpressure(bytes, explicitByteLength) {
-  const empty = {
-    packetCount: 0,
-    hasPresent: false,
-    isPurePresent: false,
-    truncated: false,
-  };
-  let view;
-  try {
-    view = asDataView(bytes);
-  } catch {
-    return empty;
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.inspectGpuPacketBatchForBackpressure(bytes, explicitByteLength);
   }
-  if (!view) {
-    return empty;
-  }
-  const total =
-    typeof explicitByteLength === 'number' &&
-    Number.isInteger(explicitByteLength) &&
-    explicitByteLength >= 0 &&
-    explicitByteLength <= view.byteLength
-      ? explicitByteLength
-      : view.byteLength;
-  if (total === 0) {
-    return empty;
-  }
-
-  let packetCount = 0;
-  let hasPresent = false;
-  let hasNonPurePacket = false;
-  let truncated = false;
-  let offset = 0;
-
-  while (offset < total) {
-    if (offset + GPU_PACKET_HEADER_BYTES > total) {
-      truncated = true;
-      break;
-    }
-    let opcode;
-    let payloadBytes;
-    try {
-      opcode = view.getUint16(offset, true);
-      payloadBytes = view.getUint32(offset + 4, true);
-    } catch {
-      truncated = true;
-      break;
-    }
-    const payloadOffset = offset + GPU_PACKET_HEADER_BYTES;
-    const remaining = total - payloadOffset;
-    if (payloadBytes > remaining) {
-      truncated = true;
-      break;
-    }
-    if (opcode === GPU_OPCODE_PRESENT) {
-      hasPresent = true;
-    }
-    if (!GPU_PURE_PRESENT_OPCODES.has(opcode)) {
-      hasNonPurePacket = true;
-    }
-    packetCount += 1;
-    offset = payloadOffset + payloadBytes;
-  }
-
+  const present = inspectGpuPacketBatchForPresent(bytes);
   return {
-    packetCount,
-    hasPresent,
-    isPurePresent: hasPresent && !truncated && !hasNonPurePacket,
-    truncated,
+    packetCount: present.packetCount,
+    hasPresent: present.hasPresent,
+    isPurePresent: false,
+    truncated: present.truncated,
   };
 }
 
@@ -1362,187 +1339,32 @@ function collectBootBridgeInitFields(src) {
   return extra;
 }
 
+
 function createWorkerBootInitPayloads(msg = {}) {
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createWorkerBootInitPayloads(msg);
+  }
   const bootFields = collectBootBridgeInitFields(msg);
-  // Wave-5 (#663, #1077): Enable lightweight resource creation-packet replay by default so
-  // W100/W104 device-lost recovery restores buffers/textures/layouts/pipelines/bindGroups,
-  // while keeping W345's 64 MiB WriteBuffer shadow-copy memcpy disabled by default in live runs.
-  const enableResourceReplay =
-    msg && typeof msg === 'object' && typeof msg.enableResourceReplay === 'boolean'
-      ? msg.enableResourceReplay
-      : true;
-  const enableShadowBufferReplay =
-    msg && typeof msg === 'object' && typeof msg.enableShadowBufferReplay === 'boolean'
-      ? msg.enableShadowBufferReplay
-      : false;
-  const gpuExtra = {};
-  if (
-    msg &&
-    typeof msg === 'object' &&
-    typeof msg.devicePixelRatio === 'number' &&
-    Number.isFinite(msg.devicePixelRatio) &&
-    msg.devicePixelRatio > 0
-  ) {
-    gpuExtra.devicePixelRatio = msg.devicePixelRatio;
-  }
-  if (
-    msg &&
-    typeof msg === 'object' &&
-    msg.swapchainOptions &&
-    typeof msg.swapchainOptions === 'object' &&
-    !Array.isArray(msg.swapchainOptions)
-  ) {
-    gpuExtra.swapchainOptions = Object.assign({}, msg.swapchainOptions);
-  }
-  if (msg && typeof msg === 'object' && typeof msg.requireNonBlackFrame === 'boolean') {
-    gpuExtra.requireNonBlackFrame = msg.requireNonBlackFrame;
-  }
-  if (
-    msg &&
-    typeof msg === 'object' &&
-    typeof msg.swapchainProbeTimeoutMs === 'number' &&
-    Number.isFinite(msg.swapchainProbeTimeoutMs) &&
-    msg.swapchainProbeTimeoutMs >= 0
-  ) {
-    gpuExtra.swapchainProbeTimeoutMs = Math.floor(msg.swapchainProbeTimeoutMs);
-  }
-  if (
-    msg &&
-    typeof msg === 'object' &&
-    typeof msg.gpuStallWarnMs === 'number' &&
-    Number.isFinite(msg.gpuStallWarnMs) &&
-    msg.gpuStallWarnMs >= 0
-  ) {
-    gpuExtra.gpuStallWarnMs = msg.gpuStallWarnMs;
-  }
-
-  // Wave-5 (#663, #1077): Forward explicit streamShaders / streamThresholdBytes and auto-enable
-  // ranged shader streaming (64 MiB threshold) whenever shaderPackUrl is present unless explicitly
-  // disabled (`streamShaders: false` or `streamThresholdBytes: 0`).
-  const hasShaderPackUrl =
-    typeof bootFields.shaderPackUrl === 'string' && bootFields.shaderPackUrl.trim().length > 0;
-  const explicitStreamDisabled =
-    msg && typeof msg === 'object' && (msg.streamShaders === false || msg.streamThresholdBytes === 0);
-  const explicitThresholdBytes =
-    msg &&
-    typeof msg === 'object' &&
-    typeof msg.streamThresholdBytes === 'number' &&
-    Number.isInteger(msg.streamThresholdBytes) &&
-    msg.streamThresholdBytes > 0
-      ? msg.streamThresholdBytes
-      : null;
-  if (explicitStreamDisabled) {
-    if (msg.streamShaders === false) {
-      gpuExtra.streamShaders = false;
-    }
-    if (msg.streamThresholdBytes === 0) {
-      gpuExtra.streamThresholdBytes = 0;
-    }
-  } else if (
-    (msg && typeof msg === 'object' && msg.streamShaders === true) ||
-    explicitThresholdBytes !== null ||
-    hasShaderPackUrl
-  ) {
-    gpuExtra.streamShaders = true;
-    gpuExtra.streamThresholdBytes =
-      explicitThresholdBytes !== null
-        ? explicitThresholdBytes
-        : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
-  }
-
   return {
     ioInit: Object.assign({ init: true, dataBase: msg.dataBase }, bootFields),
     gpuInit: Object.assign(
-      {
-        init: true,
-        canvas: msg.canvas,
-        width: msg.width,
-        height: msg.height,
-        enableResourceReplay,
-        enableShadowBufferReplay,
-      },
-      gpuExtra,
+      { init: true, canvas: msg.canvas, width: msg.width, height: msg.height },
       bootFields,
     ),
   };
 }
 
-/**
- * Build worker init payloads plus zero-copy transfer lists for any preloaded non-SAB
- * `ArrayBuffer`s (`pgimBuffer`/`pgimBytes` -> `ioWorker`, `shaderPackBuffer`/`shaderPackBytes`
- * -> `gpuWorker`) alongside `msg.canvas`, avoiding structured-clone duplication.
- */
 function createWorkerBootInitPayloadsWithTransfers(msg = {}) {
-  const base = createWorkerBootInitPayloads(msg);
-  const ioTransferList = [];
-  const gpuTransferList = [];
-  const seenTransfers = new Set();
-
-  const tryQueueTransfer = (buf, list) => {
-    if (!isTransferableArrayBuffer(buf) || buf.detached || buf.byteLength <= 0 || seenTransfers.has(buf)) {
-      return false;
-    }
-    seenTransfers.add(buf);
-    list.push(buf);
-    return true;
-  };
-
-  if (msg && typeof msg === 'object') {
-    const rawPgim = msg.pgimBuffer !== undefined && msg.pgimBuffer !== null
-      ? msg.pgimBuffer
-      : msg.pgimBytes !== undefined && msg.pgimBytes !== null
-        ? msg.pgimBytes
-        : msg.bundle && msg.bundle.pgim
-          ? msg.bundle.pgim.buffer || msg.bundle.pgim.bytes || null
-          : null;
-    if (rawPgim) {
-      if (isSharedArrayBuffer(rawPgim) || (ArrayBuffer.isView(rawPgim) && isSharedArrayBuffer(rawPgim.buffer))) {
-        base.ioInit.pgimBuffer = ArrayBuffer.isView(rawPgim) ? rawPgim.buffer : rawPgim;
-      } else {
-        const pgimBuf = toTransferableArrayBuffer(rawPgim);
-        if (pgimBuf && pgimBuf.byteLength > 0) {
-          base.ioInit.pgimBuffer = pgimBuf;
-          tryQueueTransfer(pgimBuf, ioTransferList);
-        }
-      }
-    }
-
-    const rawShaderPack = msg.shaderPackBuffer !== undefined && msg.shaderPackBuffer !== null
-      ? msg.shaderPackBuffer
-      : msg.shaderPackBytes !== undefined && msg.shaderPackBytes !== null
-        ? msg.shaderPackBytes
-        : msg.bundle && msg.bundle.shaderPackBytes
-          ? msg.bundle.shaderPackBytes.buffer || msg.bundle.shaderPackBytes.bytes || msg.bundle.shaderPackBytes
-          : null;
-    if (rawShaderPack) {
-      if (
-        isSharedArrayBuffer(rawShaderPack) ||
-        (ArrayBuffer.isView(rawShaderPack) && isSharedArrayBuffer(rawShaderPack.buffer))
-      ) {
-        base.gpuInit.shaderPackBuffer = ArrayBuffer.isView(rawShaderPack)
-          ? rawShaderPack.buffer
-          : rawShaderPack;
-      } else {
-        const shaderBuf = toTransferableArrayBuffer(rawShaderPack);
-        if (shaderBuf && shaderBuf.byteLength > 0) {
-          base.gpuInit.shaderPackBuffer = shaderBuf;
-          tryQueueTransfer(shaderBuf, gpuTransferList);
-        }
-      }
-    }
-
-    if (msg.canvas) {
-      gpuTransferList.unshift(msg.canvas);
-    }
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers(msg);
   }
-
+  const base = createWorkerBootInitPayloads(msg);
   return {
     ioInit: base.ioInit,
     gpuInit: base.gpuInit,
-    ioTransferList,
-    gpuTransferList,
-    transferredArrayBufferCount:
-      ioTransferList.length + (msg && msg.canvas ? Math.max(0, gpuTransferList.length - 1) : gpuTransferList.length),
+    ioTransferList: [],
+    gpuTransferList: msg && msg.canvas ? [msg.canvas] : [],
+    transferredArrayBufferCount: 0,
   };
 }
 
@@ -1780,27 +1602,21 @@ function createHostImports(options = {}) {
   };
 }
 
+
 function encodeTestFramePacket(r, g, b, a) {
-  // Matches runtime/abi/playgta6_abi.h:
-  // BeginFrame (8B) + ClearColor (8B + 16B) + Present (8B) = 40 bytes
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.encodeTestFramePacket(r, g, b, a);
+  }
   const buf = new ArrayBuffer(40);
   const view = new DataView(buf);
-  // BeginFrame (opcode 1, payload 0)
   view.setUint16(0, 1, true);
-  view.setUint16(2, 0, true);
-  view.setUint32(4, 0, true);
-  // ClearColor (opcode 2, payload 16)
   view.setUint16(8, 2, true);
-  view.setUint16(10, 0, true);
   view.setUint32(12, 16, true);
   view.setFloat32(16, r, true);
   view.setFloat32(20, g, true);
   view.setFloat32(24, b, true);
   view.setFloat32(28, a, true);
-  // Present (opcode 7, payload 0)
   view.setUint16(32, 7, true);
-  view.setUint16(34, 0, true);
-  view.setUint32(36, 0, true);
   return buf;
 }
 
@@ -2400,6 +2216,9 @@ function createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToMod
  * Emscripten pthread workers (#663, #1077).
  */
 function installSharedWasmModuleShim(globalScope, options = {}) {
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.installSharedWasmModuleShim(globalScope, options);
+  }
   const safeOpts = options && typeof options === 'object' ? options : {};
   const resolveSharedModule =
     typeof safeOpts.resolveSharedModule === 'function' ? safeOpts.resolveSharedModule : null;
@@ -3577,558 +3396,89 @@ function evaluateV8SideModuleBudget(input, options = {}) {
   return loaderEnvHelpersApi.evaluateV8SideModuleBudget(input, options);
 }
 
-/**
- * Inspect a Wasm runtime module's exports cleanly without expecting or invoking `_main` (#663).
- * Reports whether `_main` is exported and which fast-boot exports are present.
- */
 function inspectRuntimeExports(mod) {
-  if (!mod || typeof mod !== 'object') {
-    return {
-      hasMain: false,
-      hasCallMain: false,
-      fastBootExports: [],
-      mode: 'fast-boot',
-    };
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.inspectRuntimeExports(mod);
   }
-  const hasFn = (name) => {
-    const prefixed = `_${name}`;
-    return Boolean(
-      typeof mod[prefixed] === 'function' ||
-        typeof mod[name] === 'function' ||
-        (mod.wasmExports &&
-          (typeof mod.wasmExports[name] === 'function' ||
-            typeof mod.wasmExports[prefixed] === 'function')) ||
-        (mod.asm &&
-          (typeof mod.asm[name] === 'function' || typeof mod.asm[prefixed] === 'function')),
-    );
-  };
-  const hasMain = hasFn('main');
-  const hasCallMain = typeof mod.callMain === 'function';
-  const fastBootExports = [];
-  for (let i = 0; i < FAST_BOOT_EXPORT_NAMES.length; i += 1) {
-    const exportName = FAST_BOOT_EXPORT_NAMES[i];
-    if (hasFn(exportName)) {
-      fastBootExports.push(exportName);
-    }
-  }
-  return {
-    hasMain,
-    hasCallMain,
-    fastBootExports,
-    mode: hasMain ? 'main' : 'fast-boot',
-  };
+  return { hasMain: false, hasCallMain: false, fastBootExports: [], mode: 'fast-boot' };
 }
 
-function readWasmGlobalOrInt(raw) {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  let inner = raw;
-  let isGlobal = false;
-  if (typeof inner === 'object' && 'value' in inner) {
-    isGlobal = true;
-    try {
-      inner = inner.value;
-    } catch {
-      return null;
-    }
-  }
-  if (typeof inner === 'bigint') {
-    if (inner < 0n || inner > BigInt(Number.MAX_SAFE_INTEGER)) {
-      return null;
-    }
-    return { value: Number(inner), isBigInt: true, isGlobal };
-  }
-  if (typeof inner === 'number' && Number.isFinite(inner) && inner >= 0) {
-    return { value: Math.floor(inner), isBigInt: false, isGlobal };
-  }
-  return null;
-}
-
-/**
- * Audit `__indirect_function_table`, `__table_base`, and `GOT.func` imports cleanly across
- * asymmetric (384+ `GOT.func` dispatchers, table size >= 5103) and single-side-module collapsed
- * (0 `GOT.func`) builds, without mutating Emscripten lazy-stub `GOT.func` Proxies (#663).
- */
 function auditIndirectTableAndGotFunc(imports, manifestMetrics = null) {
-  const env = imports && typeof imports === 'object' && imports.env && typeof imports.env === 'object'
-    ? imports.env
-    : null;
-  const table = env
-    ? env.__indirect_function_table || env.table || null
-    : imports && typeof imports === 'object' && typeof imports.grow === 'function'
-      ? imports
-      : null;
-  const rawTableLen = table && table.length !== undefined ? table.length : null;
-  const tableLenInfo = readWasmGlobalOrInt(rawTableLen);
-  const tableBaseInfo = env ? readWasmGlobalOrInt(env.__table_base) : null;
-
-  let gotFuncOwnCount = 0;
-  const gotNs =
-    imports && typeof imports === 'object' && imports['GOT.func'] && typeof imports['GOT.func'] === 'object'
-      ? imports['GOT.func']
-      : imports &&
-          typeof imports === 'object' &&
-          imports.GOT &&
-          typeof imports.GOT === 'object' &&
-          imports.GOT.func &&
-          typeof imports.GOT.func === 'object'
-        ? imports.GOT.func
-        : null;
-  if (gotNs) {
-    try {
-      gotFuncOwnCount = Object.keys(gotNs).length;
-    } catch {
-      gotFuncOwnCount = 0;
-    }
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.auditIndirectTableAndGotFunc(imports, manifestMetrics);
   }
-
-  const metrics =
-    manifestMetrics && typeof manifestMetrics === 'object' ? manifestMetrics : null;
-  const manifestTableSize = metrics
-    ? toOptionalNonNegativeInt(
-        pickFirstDefined(metrics, ['totalTableSize', 'total_table_size', 'tableSize', 'table_size']),
-      )
-    : null;
-  const manifestGotFuncCount = metrics
-    ? toOptionalNonNegativeInt(
-        pickFirstDefined(metrics, [
-          'totalGotFuncImports',
-          'total_got_func_imports',
-          'gotFuncImports',
-          'got_func_imports',
-        ]),
-      )
-    : null;
-
-  const gotFuncCount =
-    manifestGotFuncCount !== null ? Math.max(manifestGotFuncCount, gotFuncOwnCount) : gotFuncOwnCount;
-  const currentTableLength = tableLenInfo ? tableLenInfo.value : 0;
-  const tableBase = tableBaseInfo ? tableBaseInfo.value : 0;
-  const isTable64 = Boolean(
-    (tableLenInfo && tableLenInfo.isBigInt) || (tableBaseInfo && tableBaseInfo.isBigInt),
-  );
-  const requiredTableSize = Math.max(
-    manifestTableSize !== null ? manifestTableSize : 0,
-    tableBase + gotFuncCount,
-  );
-
   return {
-    hasTable: Boolean(table && typeof table.grow === 'function'),
-    currentTableLength,
-    tableBase,
-    gotFuncCount,
-    manifestTableSize,
-    manifestGotFuncCount,
-    requiredTableSize,
-    needsGrow: Boolean(table && typeof table.grow === 'function' && currentTableLength < requiredTableSize),
-    isTable64,
+    hasTable: false,
+    currentTableLength: 0,
+    tableBase: 0,
+    gotFuncCount: 0,
+    manifestTableSize: null,
+    manifestGotFuncCount: null,
+    requiredTableSize: 0,
+    needsGrow: false,
+    isTable64: false,
   };
 }
 
-/**
- * Ensure `env.__indirect_function_table` has at least `requiredSlots` (with NO hardcoded cap)
- * so large tables (>= 5103+) and high `GOT.func` dispatcher counts (384+) or collapsed single
- * modules (0 `GOT.func`) never fail dynamic linking due to table exhaustion (#663).
- * Safely handles both Wasm32 (`number`) and Wasm64 (`BigInt` / `WebAssembly.Global`) indices.
- */
 function ensureIndirectFunctionTableCapacity(importsOrTable, requiredSlots = 0, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const isDirectTable = Boolean(
-    importsOrTable &&
-      typeof importsOrTable === 'object' &&
-      typeof importsOrTable.grow === 'function' &&
-      !importsOrTable.env,
-  );
-  const env =
-    !isDirectTable &&
-    importsOrTable &&
-    typeof importsOrTable === 'object' &&
-    importsOrTable.env &&
-    typeof importsOrTable.env === 'object'
-      ? importsOrTable.env
-      : null;
-  const table = isDirectTable
-    ? importsOrTable
-    : env
-      ? env.__indirect_function_table || env.table || null
-      : null;
-
-  const audit = auditIndirectTableAndGotFunc(
-    isDirectTable ? { env: { __indirect_function_table: table } } : importsOrTable,
-    safeOpts.manifestMetrics || safeOpts.wasmMetrics || null,
-  );
-
-  const explicitSlots = toNonNegativeInt(requiredSlots, 0);
-  const tableBaseOverride =
-    safeOpts.tableBase !== undefined ? readWasmGlobalOrInt(safeOpts.tableBase) : null;
-  const effectiveTableBase = tableBaseOverride ? tableBaseOverride.value : audit.tableBase;
-  const gotFuncExtra = toNonNegativeInt(
-    safeOpts.gotFuncCount !== undefined ? safeOpts.gotFuncCount : audit.gotFuncCount,
-    0,
-  );
-  const headroom = toNonNegativeInt(safeOpts.headroom, 0);
-
-  const targetLength = Math.max(
-    audit.currentTableLength,
-    audit.requiredTableSize,
-    explicitSlots,
-    effectiveTableBase + gotFuncExtra + headroom,
-  );
-
-  if (!table || typeof table.grow !== 'function') {
-    return {
-      grew: false,
-      previousLength: audit.currentTableLength,
-      currentLength: audit.currentTableLength,
-      targetLength,
-      tableBase: effectiveTableBase,
-      gotFuncCount: gotFuncExtra,
-      isTable64: audit.isTable64,
-      error: null,
-    };
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.ensureIndirectFunctionTableCapacity(
+      importsOrTable,
+      requiredSlots,
+      options,
+    );
   }
-
-  const previousLength = audit.currentTableLength;
-  if (previousLength >= targetLength) {
-    return {
-      grew: false,
-      previousLength,
-      currentLength: previousLength,
-      targetLength,
-      tableBase: effectiveTableBase,
-      gotFuncCount: gotFuncExtra,
-      isTable64: audit.isTable64,
-      error: null,
-    };
-  }
-
-  const delta = targetLength - previousLength;
-  const growArg = typeof table.length === 'bigint' ? BigInt(delta) : delta;
-  try {
-    table.grow(growArg);
-  } catch (err) {
-    return {
-      grew: false,
-      previousLength,
-      currentLength: readWasmGlobalOrInt(table.length)?.value ?? previousLength,
-      targetLength,
-      tableBase: effectiveTableBase,
-      gotFuncCount: gotFuncExtra,
-      isTable64: audit.isTable64,
-      error: err instanceof Error ? err.message : String(err),
-    };
-  }
-
-  const afterLen = readWasmGlobalOrInt(table.length)?.value ?? targetLength;
   return {
-    grew: afterLen > previousLength,
-    previousLength,
-    currentLength: afterLen,
-    targetLength,
-    tableBase: effectiveTableBase,
-    gotFuncCount: gotFuncExtra,
-    isTable64: audit.isTable64,
+    grew: false,
+    previousLength: 0,
+    currentLength: 0,
+    targetLength: 0,
+    tableBase: 0,
+    gotFuncCount: 0,
+    isTable64: false,
     error: null,
   };
 }
 
 async function loadGuestManifest(options = {}) {
-  const url =
-    typeof options.url === 'string' && options.url.trim().length > 0
-      ? options.url.trim()
-      : DEFAULT_GUEST_MANIFEST_RELATIVE;
-  const fetchFn =
-    typeof options.fetchFn === 'function'
-      ? options.fetchFn
-      : typeof fetch === 'function'
-        ? fetch
-        : null;
-  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
-  const reportFn = typeof options.reportFn === 'function' ? options.reportFn : null;
-
-  if (!fetchFn) {
-    return null;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.loadGuestManifest(options);
   }
-
-  let parsed = null;
-  try {
-    const resp = await fetchFn(url, { credentials: 'same-origin' });
-    if (!resp || resp.ok === false) {
-      return null;
-    }
-    const raw =
-      typeof resp.json === 'function'
-        ? await resp.json()
-        : typeof resp.text === 'function'
-          ? await resp.text()
-          : null;
-    parsed = parseGuestManifest(raw);
-    if (parsed && raw) {
-      const budget = evaluateV8SideModuleBudget(raw);
-      if (budget.largestSideModuleBytes > 0) {
-        recordSideModuleByteSize(
-          budget.largestSideModuleName || 'guest_part_0.wasm',
-          budget.largestSideModuleBytes,
-          reportFn,
-        );
-      }
-    }
-  } catch {
-    return null;
-  }
-
-  if (!parsed) {
-    return null;
-  }
-
-  if (onProgress) {
-    try {
-      onProgress({
-        phase: 'manifest',
-        indirectDispatch: parsed.indirectDispatch,
-        sideModules: parsed.sideModules.slice(),
-        sideModuleCount: parsed.sideModuleCount,
-        wasmMetrics: parsed.wasmMetrics ? Object.assign({}, parsed.wasmMetrics) : null,
-      });
-    } catch {
-      // Progress hooks must never fail manifest loading.
-    }
-  }
-  if (reportFn) {
-    try {
-      const tableSuffix =
-        parsed.wasmMetrics && parsed.wasmMetrics.totalTableSize !== undefined
-          ? `, table=${parsed.wasmMetrics.totalTableSize}`
-          : '';
-      reportFn(
-        `Guest manifest loaded (dispatch=${parsed.indirectDispatch}, sideModules=${parsed.sideModuleCount}${tableSuffix})`,
-      );
-    } catch {
-      // Progress reporting failures are non-fatal.
-    }
-  }
-
-  return parsed;
+  return null;
 }
 
 function createRuntimeLocateFile(runtimeScriptUrl, locateFileBase, options = {}) {
-  const reportFn = typeof options.reportFn === 'function' ? options.reportFn : null;
-  const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
-  const indirectDispatch =
-    options.indirectDispatch !== undefined
-      ? normalizeIndirectDispatchMode(options.indirectDispatch)
-      : null;
-  const wasmMetrics =
-    options.wasmMetrics && typeof options.wasmMetrics === 'object'
-      ? Object.assign({}, options.wasmMetrics)
-      : null;
-  const knownSideModules = new Set();
-  const expectedModuleNames = [];
-  if (Array.isArray(options.sideModuleNames)) {
-    for (let i = 0; i < options.sideModuleNames.length; i += 1) {
-      const base = extractWasmBasename(options.sideModuleNames[i]);
-      if (base) {
-        const lower = base.toLowerCase();
-        if (!knownSideModules.has(lower)) {
-          knownSideModules.add(lower);
-          expectedModuleNames.push(base);
-        }
-      }
-    }
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createRuntimeLocateFile(runtimeScriptUrl, locateFileBase, options);
   }
-  const explicitExpectedCount = toOptionalNonNegativeInt(options.expectedSideModuleCount);
-  const reportedSideModules = new Set();
-  const loadedModuleNames = [];
-
-  function getProgress() {
-    const loadedCount = reportedSideModules.size;
-    const baseExpected = Math.max(
-      knownSideModules.size,
-      explicitExpectedCount !== null ? explicitExpectedCount : 0,
-    );
-    const totalCount = Math.max(baseExpected, loadedCount);
-    const remainingCount = Math.max(0, totalCount - loadedCount);
-    const complete = totalCount === 0 || loadedCount >= totalCount;
-    const pct = totalCount > 0 ? Math.round((loadedCount / totalCount) * 10000) / 100 : 100;
-    return {
-      loadedCount,
-      totalCount,
-      remainingCount,
-      complete,
-      pct,
-      loadedModules: loadedModuleNames.slice(),
-      expectedModules: expectedModuleNames.slice(),
-    };
-  }
-
-  function locateFile(file) {
-    const resolved = resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
-    if (!resolved) {
-      return '';
-    }
-    const base = extractWasmBasename(resolved) || extractWasmBasename(file);
-    const baseLower = base ? base.toLowerCase() : '';
-    if (
-      baseLower &&
-      (GUEST_SIDE_MODULE_BASENAME_RE.test(baseLower) || knownSideModules.has(baseLower)) &&
-      !reportedSideModules.has(baseLower)
-    ) {
-      reportedSideModules.add(baseLower);
-      loadedModuleNames.push(base);
-      const snapshot = getProgress();
-      if (reportFn) {
-        try {
-          reportFn(`Loading Wasm side module (${base})...`);
-        } catch {
-          // Progress channel errors must never break locateFile.
-        }
-      }
-      if (onProgress) {
-        try {
-          const payload = {
-            phase: 'side-module',
-            module: base,
-            url: resolved,
-            loadedCount: snapshot.loadedCount,
-            totalCount: snapshot.totalCount,
-            remainingCount: snapshot.remainingCount,
-            complete: snapshot.complete,
-            pct: snapshot.pct,
-          };
-          if (indirectDispatch) {
-            payload.indirectDispatch = indirectDispatch;
-          }
-          if (wasmMetrics) {
-            payload.wasmMetrics = Object.assign({}, wasmMetrics);
-          }
-          onProgress(payload);
-        } catch {
-          // Progress callback errors must never break locateFile.
-        }
-      }
-    }
-    return resolved;
-  }
-
-  locateFile.getProgress = getProgress;
+  const locateFile = (file) => resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
+  locateFile.getProgress = () => ({
+    loadedCount: 0,
+    totalCount: 0,
+    remainingCount: 0,
+    complete: true,
+    pct: 100,
+    loadedModules: [],
+    expectedModules: [],
+  });
   return locateFile;
 }
 
 function extractMemoryFromImports(imports) {
-  if (!imports || typeof imports !== 'object') {
-    return null;
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.extractMemoryFromImports(imports);
   }
-  if (imports.env && imports.env.memory) {
-    return imports.env.memory;
-  }
-  if (imports.a && imports.a.memory) {
-    return imports.a.memory;
-  }
+  if (!imports || typeof imports !== 'object') return null;
+  if (imports.env && imports.env.memory) return imports.env.memory;
+  if (imports.a && imports.a.memory) return imports.a.memory;
   return null;
 }
-
-function mergeHostImportsIntoWasmImports(imports, hostEnv) {
-  const merged = Object.assign({}, imports && typeof imports === 'object' ? imports : {});
-  const baseEnv = merged.env && typeof merged.env === 'object' ? merged.env : {};
-  merged.env = Object.assign({}, baseEnv, hostEnv || {});
-  return merged;
-}
-
-const WASM_WIRE_BINARY_KEYS = Object.freeze([
-  'wasmBinary',
-  'wireBytes',
-  'rawBytes',
-  'bytes',
-  'buffer',
-  'arrayBuffer',
-  'data',
-  'wasmBytes',
-  'wasmBuffer',
-  'pgimBytes',
-  'pgimBuffer',
-  'shaderPackBytes',
-  'shaderPackBuffer',
-]);
-const WASM_WIRE_COLLECTION_KEYS = Object.freeze([
-  'preloadedBuffers',
-  'guestModuleBytes',
-  'sideModuleBytes',
-  'sideModules',
-  'guestModules',
-  'wasmModules',
-  'modules',
-  'modulesByName',
-  'sidecars',
-  'bundle',
-  'program',
-  'runtimeWasm',
-  'pgim',
-]);
-const WASM_KEY_HINT_RE = /(?:wasm|guest_?part|guestmodule|sidemodule|wirebytes)/i;
-
-const wasmMemoryTelemetry = {
-  wireBytesReleased: 0,
-  droppedWasmBuffers: 0,
-  droppedPreloadBuffers: 0,
-  transferredArrayBuffers: 0,
-  streamingCompiles: 0,
-  fallbackCompiles: 0,
-  largestSideModuleBytes: 0,
-  largestSideModuleName: null,
-  sideModuleCapWarnings: 0,
-  peakWireBytesInFlight: 0,
-  currentWireBytesInFlight: 0,
-  sharedModulesDeliveredToPthreads: 0,
-};
-
-function recordSideModuleByteSize(moduleName, byteLength, reportFn) {
-  const bytes = toNonNegativeInt(byteLength, 0);
-  if (bytes <= 0) {
-    return null;
-  }
-  const cleanName = extractWasmBasename(String(moduleName || '')) || 'side_module.wasm';
-  if (bytes > wasmMemoryTelemetry.largestSideModuleBytes) {
-    wasmMemoryTelemetry.largestSideModuleBytes = bytes;
-    wasmMemoryTelemetry.largestSideModuleName = cleanName;
-  }
-  const warnThreshold = Math.floor(V8_SIDE_MODULE_CAP_BYTES * V8_SIDE_MODULE_WARN_RATIO);
-  if (bytes >= warnThreshold) {
-    wasmMemoryTelemetry.sideModuleCapWarnings += 1;
-    const mib = (bytes / (1024 * 1024)).toFixed(1);
-    const headroomMib = (Math.max(0, V8_SIDE_MODULE_CAP_BYTES - bytes) / (1024 * 1024)).toFixed(1);
-    const msg =
-      bytes > V8_SIDE_MODULE_CAP_BYTES
-        ? `[wasm] WARNING: side module ${cleanName} (${mib} MiB) exceeds V8 1024 MiB cap`
-        : `[wasm] WARNING: side module ${cleanName} (${mib} MiB) has only ${headroomMib} MiB headroom below V8 1024 MiB cap`;
-    if (typeof reportFn === 'function') {
-      try {
-        reportFn(msg);
-      } catch {
-        // Non-fatal warning hook failure.
-      }
-    }
-    return msg;
-  }
-  return null;
-}
-
-function trackWireBytesInFlightDelta(delta) {
-  wasmMemoryTelemetry.currentWireBytesInFlight = Math.max(
-    0,
-    wasmMemoryTelemetry.currentWireBytesInFlight + delta,
-  );
-  if (wasmMemoryTelemetry.currentWireBytesInFlight > wasmMemoryTelemetry.peakWireBytesInFlight) {
-    wasmMemoryTelemetry.peakWireBytesInFlight = wasmMemoryTelemetry.currentWireBytesInFlight;
-  }
-}
-
-let activeSharedWasmModuleCount = 0;
 
 function isCompiledWasmModule(value, wasmNs) {
-  if (!value || typeof value !== 'object') {
-    return false;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.isCompiledWasmModule(value, wasmNs);
   }
+  if (!value || typeof value !== 'object') return false;
   const ModuleCtor =
     (wasmNs && typeof wasmNs.Module === 'function' ? wasmNs.Module : null) ||
     (typeof WebAssembly !== 'undefined' && typeof WebAssembly.Module === 'function'
@@ -4138,2031 +3488,159 @@ function isCompiledWasmModule(value, wasmNs) {
 }
 
 function getBinaryWireInfo(value, wasmNs) {
-  if (!value || typeof value !== 'object' || isCompiledWasmModule(value, wasmNs)) {
-    return null;
-  }
-  if (isTransferableArrayBuffer(value)) {
-    return { backingBuffer: value, byteLength: value.byteLength, isShared: false };
-  }
-  if (isSharedArrayBuffer(value)) {
-    return { backingBuffer: value, byteLength: value.byteLength, isShared: true };
-  }
-  if (ArrayBuffer.isView(value)) {
-    return {
-      backingBuffer: value.buffer,
-      byteLength: value.byteLength,
-      isShared: isSharedArrayBuffer(value.buffer),
-    };
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.getBinaryWireInfo(value, wasmNs);
   }
   return null;
 }
 
-function recordDroppedWasmWireBytes(byteLength, count = 1) {
-  const bytes = toNonNegativeInt(byteLength, 0);
-  const buffers = toNonNegativeInt(count, 0);
-  if (bytes > 0) {
-    wasmMemoryTelemetry.wireBytesReleased += bytes;
+function isWritableOwnProp(obj, key) {
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.isWritableOwnProp(obj, key);
   }
-  if (buffers > 0) {
-    wasmMemoryTelemetry.droppedWasmBuffers += buffers;
+  if (!obj || typeof obj !== 'object' || !Object.prototype.hasOwnProperty.call(obj, key)) {
+    return false;
   }
+  const desc = Object.getOwnPropertyDescriptor(obj, key);
+  return Boolean(desc && (('get' in desc || 'set' in desc) ? typeof desc.set === 'function' : desc.writable === true));
 }
 
-function recordDroppedPreloadBytes(byteLength, count = 1) {
-  const bytes = toNonNegativeInt(byteLength, 0);
-  const buffers = toNonNegativeInt(count, 0);
-  if (bytes > 0) {
-    wasmMemoryTelemetry.wireBytesReleased += bytes;
-  }
-  if (buffers > 0) {
-    wasmMemoryTelemetry.droppedPreloadBuffers += buffers;
+function recordSideModuleByteSize(moduleName, byteLength, reportFn) {
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.recordSideModuleByteSize(moduleName, byteLength, reportFn)
+    : null;
+}
+
+function recordDroppedWasmWireBytes(byteLength, count = 1) {
+  if (loaderAssetManifestApi) {
+    loaderAssetManifestApi.recordDroppedWasmWireBytes(byteLength, count);
   }
 }
 
 function recordTransferredArrayBuffers(count = 1) {
-  const n = toNonNegativeInt(count, 0);
-  if (n > 0) {
-    wasmMemoryTelemetry.transferredArrayBuffers += n;
+  if (loaderAssetManifestApi) {
+    loaderAssetManifestApi.recordTransferredArrayBuffers(count);
   }
 }
 
 function getWasmMemoryTelemetry() {
-  const largest = wasmMemoryTelemetry.largestSideModuleBytes;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.getWasmMemoryTelemetry();
+  }
   return {
-    wireBytesReleased: wasmMemoryTelemetry.wireBytesReleased,
-    droppedWasmBuffers: wasmMemoryTelemetry.droppedWasmBuffers,
-    droppedPreloadBuffers: wasmMemoryTelemetry.droppedPreloadBuffers,
-    transferredArrayBuffers: wasmMemoryTelemetry.transferredArrayBuffers,
-    streamingCompiles: wasmMemoryTelemetry.streamingCompiles,
-    fallbackCompiles: wasmMemoryTelemetry.fallbackCompiles,
-    sharedModuleCount: activeSharedWasmModuleCount,
+    wireBytesReleased: 0,
+    droppedWasmBuffers: 0,
+    droppedPreloadBuffers: 0,
+    transferredArrayBuffers: 0,
+    streamingCompiles: 0,
+    fallbackCompiles: 0,
+    sharedModuleCount: 0,
     v8SideModuleCapBytes: V8_SIDE_MODULE_CAP_BYTES,
-    largestSideModuleBytes: largest,
-    largestSideModuleName: wasmMemoryTelemetry.largestSideModuleName,
-    sideModuleHeadroomBytes: Math.max(0, V8_SIDE_MODULE_CAP_BYTES - largest),
-    sideModuleCapWarnings: wasmMemoryTelemetry.sideModuleCapWarnings,
-    peakWireBytesInFlight: wasmMemoryTelemetry.peakWireBytesInFlight,
-    sharedModulesDeliveredToPthreads: wasmMemoryTelemetry.sharedModulesDeliveredToPthreads,
+    largestSideModuleBytes: 0,
+    largestSideModuleName: null,
+    sideModuleHeadroomBytes: V8_SIDE_MODULE_CAP_BYTES,
+    sideModuleCapWarnings: 0,
+    peakWireBytesInFlight: 0,
+    sharedModulesDeliveredToPthreads: 0,
   };
 }
 
 function resetWasmMemoryTelemetry() {
-  wasmMemoryTelemetry.wireBytesReleased = 0;
-  wasmMemoryTelemetry.droppedWasmBuffers = 0;
-  wasmMemoryTelemetry.droppedPreloadBuffers = 0;
-  wasmMemoryTelemetry.transferredArrayBuffers = 0;
-  wasmMemoryTelemetry.streamingCompiles = 0;
-  wasmMemoryTelemetry.fallbackCompiles = 0;
-  wasmMemoryTelemetry.largestSideModuleBytes = 0;
-  wasmMemoryTelemetry.largestSideModuleName = null;
-  wasmMemoryTelemetry.sideModuleCapWarnings = 0;
-  wasmMemoryTelemetry.peakWireBytesInFlight = 0;
-  wasmMemoryTelemetry.currentWireBytesInFlight = 0;
-  wasmMemoryTelemetry.sharedModulesDeliveredToPthreads = 0;
-  return getWasmMemoryTelemetry();
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.resetWasmMemoryTelemetry()
+    : getWasmMemoryTelemetry();
 }
 
-function isWritableOwnProp(obj, key) {
-  if (!obj || typeof obj !== 'object') {
-    return false;
-  }
-  if (!Object.prototype.hasOwnProperty.call(obj, key)) {
-    return false;
-  }
-  const desc = Object.getOwnPropertyDescriptor(obj, key);
-  if (!desc) {
-    return false;
-  }
-  if ('get' in desc || 'set' in desc) {
-    return typeof desc.set === 'function';
-  }
-  return desc.writable === true;
-}
-
-/**
- * Collect unique standalone non-SAB `ArrayBuffer`s reachable inside `payload` for
- * zero-copy `postMessage(msg, transferList)`. Skips `SharedArrayBuffer`, `WebAssembly.Module`,
- * detached buffers, and subviews that do not cover their entire backing buffer.
- */
 function collectTransferableArrayBuffers(payload, wasmNs) {
-  const unique = new Set();
-  const visited = new Set();
-
-  const visit = (value) => {
-    if (!value || typeof value !== 'object' || isCompiledWasmModule(value, wasmNs)) {
-      return;
-    }
-    if (isTransferableArrayBuffer(value)) {
-      if (!value.detached && value.byteLength > 0) {
-        unique.add(value);
-      }
-      return;
-    }
-    if (isSharedArrayBuffer(value)) {
-      return;
-    }
-    if (ArrayBuffer.isView(value)) {
-      const buf = value.buffer;
-      if (
-        isTransferableArrayBuffer(buf) &&
-        !buf.detached &&
-        value.byteOffset === 0 &&
-        value.byteLength === buf.byteLength &&
-        buf.byteLength > 0
-      ) {
-        unique.add(buf);
-      }
-      return;
-    }
-    if (visited.has(value)) {
-      return;
-    }
-    visited.add(value);
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i += 1) {
-        visit(value[i]);
-      }
-      return;
-    }
-    if (value instanceof Map || value instanceof Set) {
-      value.forEach((v) => visit(v));
-      return;
-    }
-    const keys = Object.keys(value);
-    for (let i = 0; i < keys.length; i += 1) {
-      let child;
-      try {
-        child = value[keys[i]];
-      } catch {
-        continue;
-      }
-      visit(child);
-    }
-  };
-
-  visit(payload);
-  return Array.from(unique);
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.collectTransferableArrayBuffers(payload, wasmNs)
+    : [];
 }
 
-/**
- * Immediately drop raw `.wasm` / preload `ArrayBuffer` & `Uint8Array` references from a
- * message, map, array, or bundle (`= null` / `Map.delete` / `array.length = 0`) while
- * preserving compiled `WebAssembly.Module` objects and lightweight metadata.
- */
 function releaseWireBytesFromObject(target, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const recordTelemetry = safeOpts.recordTelemetry !== false;
-  const assumeWasm = safeOpts.assumeWasm === true;
-  const wasmNs = safeOpts.wasmApi || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
-  const releasedFields = [];
-  let releasedBytes = 0;
-  let droppedWasmCount = 0;
-  let droppedPreloadCount = 0;
-
-  if (!target || typeof target !== 'object' || isCompiledWasmModule(target, wasmNs)) {
-    return { releasedFields, releasedBytes, droppedWasmBuffers: 0, droppedPreloadBuffers: 0 };
-  }
-
-  const countedByBuffer = new Map();
-  const visited = new Set();
-
-  const countBuffer = (info, path) => {
-    if (!info || !info.backingBuffer) {
-      return;
-    }
-    const isWasm = assumeWasm || WASM_KEY_HINT_RE.test(path);
-    const len = info.byteLength > 0 ? info.byteLength : 0;
-    const prev = countedByBuffer.get(info.backingBuffer);
-    if (prev === undefined) {
-      countedByBuffer.set(info.backingBuffer, len);
-      releasedBytes += len;
-      if (isWasm) {
-        droppedWasmCount += 1;
-      } else {
-        droppedPreloadCount += 1;
-      }
-    } else if (len > prev) {
-      releasedBytes += len - prev;
-      countedByBuffer.set(info.backingBuffer, len);
-    }
-  };
-
-  const nullBinaryProp = (obj, key, path) => {
-    if (!isWritableOwnProp(obj, key)) {
-      return false;
-    }
-    let val;
-    try {
-      val = obj[key];
-    } catch {
-      return false;
-    }
-    const info = getBinaryWireInfo(val, wasmNs);
-    if (!info) {
-      return false;
-    }
-    try {
-      obj[key] = null;
-    } catch {
-      return false;
-    }
-    releasedFields.push(path);
-    countBuffer(info, path);
-    return true;
-  };
-
-  const walk = (node, prefix) => {
-    if (!node || typeof node !== 'object' || isCompiledWasmModule(node, wasmNs) || visited.has(node)) {
-      return;
-    }
-    visited.add(node);
-
-    if (node instanceof Map) {
-      const entries = Array.from(node.entries());
-      for (let i = 0; i < entries.length; i += 1) {
-        const [k, v] = entries[i];
-        const label = typeof k === 'string' || typeof k === 'number' ? String(k) : 'entry';
-        const path = prefix ? `${prefix}.${label}` : label;
-        const info = getBinaryWireInfo(v, wasmNs);
-        if (info) {
-          node.delete(k);
-          releasedFields.push(path);
-          countBuffer(info, path);
-        } else if (v && typeof v === 'object' && !isCompiledWasmModule(v, wasmNs)) {
-          walk(v, path);
-        }
-      }
-      return;
-    }
-
-    if (Array.isArray(node)) {
-      let allDirectBinary = node.length > 0;
-      for (let i = 0; i < node.length; i += 1) {
-        const item = node[i];
-        const path = prefix ? `${prefix}[${i}]` : `[${i}]`;
-        const info = getBinaryWireInfo(item, wasmNs);
-        if (info) {
-          if (isWritableOwnProp(node, String(i))) {
-            node[i] = null;
-            releasedFields.push(path);
-            countBuffer(info, path);
-          }
-        } else {
-          allDirectBinary = false;
-          if (item && typeof item === 'object' && !isCompiledWasmModule(item, wasmNs)) {
-            walk(item, path);
-          }
-        }
-      }
-      if (allDirectBinary && !Object.isFrozen(node)) {
-        try {
-          node.length = 0;
-        } catch {
-          // Ignore non-resizable arrays.
-        }
-      }
-      return;
-    }
-
-    for (let i = 0; i < WASM_WIRE_BINARY_KEYS.length; i += 1) {
-      const k = WASM_WIRE_BINARY_KEYS[i];
-      if (Object.prototype.hasOwnProperty.call(node, k)) {
-        const path = prefix ? `${prefix}.${k}` : k;
-        if (!nullBinaryProp(node, k, path)) {
-          const child = node[k];
-          if (child && typeof child === 'object' && !isCompiledWasmModule(child, wasmNs)) {
-            walk(child, path);
-          }
-        }
-      }
-    }
-
-    for (let i = 0; i < WASM_WIRE_COLLECTION_KEYS.length; i += 1) {
-      const k = WASM_WIRE_COLLECTION_KEYS[i];
-      if (!Object.prototype.hasOwnProperty.call(node, k)) {
-        continue;
-      }
-      let child;
-      try {
-        child = node[k];
-      } catch {
-        continue;
-      }
-      if (!child || typeof child !== 'object' || isCompiledWasmModule(child, wasmNs)) {
-        continue;
-      }
-      const path = prefix ? `${prefix}.${k}` : k;
-      if (getBinaryWireInfo(child, wasmNs)) {
-        nullBinaryProp(node, k, path);
-      } else {
-        walk(child, path);
-      }
-    }
-
-    // For plain maps (e.g. `preloadedBuffers` / `guestModuleBytes`), also drop direct binary keys.
-    if (
-      prefix &&
-      /(?:preloadedBuffers|guestModuleBytes|sideModuleBytes|sidecars|modulesByName)$/i.test(prefix)
-    ) {
-      const keys = Object.keys(node);
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
-        const path = `${prefix}.${k}`;
-        if (!nullBinaryProp(node, k, path)) {
-          const child = node[k];
-          if (child && typeof child === 'object' && !isCompiledWasmModule(child, wasmNs)) {
-            walk(child, path);
-          }
-        }
-      }
-    }
-  };
-
-  walk(target, '');
-
-  if (recordTelemetry && (releasedBytes > 0 || droppedWasmCount > 0 || droppedPreloadCount > 0)) {
-    if (droppedWasmCount > 0) {
-      recordDroppedWasmWireBytes(releasedBytes, droppedWasmCount);
-      if (droppedPreloadCount > 0) {
-        wasmMemoryTelemetry.droppedPreloadBuffers += droppedPreloadCount;
-      }
-    } else if (droppedPreloadCount > 0) {
-      recordDroppedPreloadBytes(releasedBytes, droppedPreloadCount);
-    } else if (releasedBytes > 0) {
-      wasmMemoryTelemetry.wireBytesReleased += releasedBytes;
-    }
-  }
-
-  return {
-    releasedFields,
-    releasedBytes,
-    droppedWasmBuffers: droppedWasmCount,
-    droppedPreloadBuffers: droppedPreloadCount,
-  };
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.releaseWireBytesFromObject(target, options)
+    : { releasedFields: [], releasedBytes: 0, droppedWasmBuffers: 0, droppedPreloadBuffers: 0 };
 }
 
-/**
- * Strip any raw wire-byte `ArrayBuffer` / `Uint8Array` payloads from an Emscripten
- * `sharedModules` list, map, or object so compiled `WebAssembly.Module` instances are
- * shared across pthreads WITHOUT ever keeping or cloning raw `.wasm` wire bytes.
- */
 function stripWireBytesFromSharedModules(sharedModules, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const wasmNs = safeOpts.wasmApi || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
-  if (!sharedModules || typeof sharedModules !== 'object') {
-    return { releasedFields: [], releasedBytes: 0, droppedWasmBuffers: 0, droppedPreloadBuffers: 0 };
-  }
-  const result = releaseWireBytesFromObject(sharedModules, {
-    wasmApi: wasmNs,
-    assumeWasm: true,
-    recordTelemetry: safeOpts.recordTelemetry !== false,
-  });
-  return result;
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.stripWireBytesFromSharedModules(sharedModules, options)
+    : { releasedFields: [], releasedBytes: 0, droppedWasmBuffers: 0, droppedPreloadBuffers: 0 };
 }
 
-/**
- * Compile a WebAssembly module preferring `WebAssembly.compileStreaming` so large
- * `guest_part_*.wasm` binaries never materialize as 1 GB JS `ArrayBuffer`s.
- *
- * Falls back cleanly to `response.arrayBuffer()` + `WebAssembly.compile(bytes)` and
- * immediately drops all raw wire-byte references once compilation settles.
- */
 async function compileWasmModuleStreaming(source, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const wasmNs =
-    safeOpts.wasmApi && typeof safeOpts.wasmApi === 'object'
-      ? safeOpts.wasmApi
-      : typeof WebAssembly !== 'undefined'
-        ? WebAssembly
-        : null;
-  if (!wasmNs || typeof wasmNs.compile !== 'function') {
-    throw new Error('WebAssembly.compile is unavailable');
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.compileWasmModuleStreaming(source, options);
   }
-  const fetchFn =
-    typeof safeOpts.fetchFn === 'function'
-      ? safeOpts.fetchFn
-      : typeof fetch === 'function'
-        ? fetch
-        : null;
-
-  if (isCompiledWasmModule(source, wasmNs)) {
-    return { module: source, streaming: false, wireBytesReleased: 0 };
-  }
-
-  const releaseOwnerSlot = () => {
-    if (!safeOpts.owner || safeOpts.ownerKey === undefined) {
-      return;
-    }
-    try {
-      if (safeOpts.owner instanceof Map) {
-        safeOpts.owner.delete(safeOpts.ownerKey);
-      } else if (isWritableOwnProp(safeOpts.owner, safeOpts.ownerKey)) {
-        safeOpts.owner[safeOpts.ownerKey] = null;
-      }
-    } catch {
-      // Ignore release errors on frozen/exotic containers.
-    }
-  };
-
-  const directBinary = getBinaryWireInfo(source, wasmNs);
-  if (directBinary) {
-    let localBytes = source;
-    const byteLength = directBinary.byteLength;
-    const moduleNameHint =
-      typeof safeOpts.moduleName === 'string' && safeOpts.moduleName
-        ? safeOpts.moduleName
-        : typeof safeOpts.ownerKey === 'string'
-          ? safeOpts.ownerKey
-          : '';
-    releaseOwnerSlot();
-    if (byteLength > 0) {
-      trackWireBytesInFlightDelta(byteLength);
-      if (moduleNameHint) {
-        recordSideModuleByteSize(moduleNameHint, byteLength, safeOpts.reportFn);
-      }
-    }
-    let mod;
-    try {
-      const compilePromise = wasmNs.compile(localBytes);
-      localBytes = null;
-      mod = await compilePromise;
-    } finally {
-      localBytes = null;
-      releaseOwnerSlot();
-      if (byteLength > 0) {
-        trackWireBytesInFlightDelta(-byteLength);
-        recordDroppedWasmWireBytes(byteLength, 1);
-      }
-    }
-    wasmMemoryTelemetry.fallbackCompiles += 1;
-    return { module: mod, streaming: false, wireBytesReleased: byteLength, moduleByteLength: byteLength };
-  }
-
-  let resp = source;
-  const sourceUrlHint =
-    typeof source === 'string'
-      ? source
-      : typeof safeOpts.moduleName === 'string'
-        ? safeOpts.moduleName
-        : '';
-  if (typeof source === 'string') {
-    if (!fetchFn) {
-      throw new Error(`fetch unavailable while compiling ${source}`);
-    }
-    const fetchInit = { credentials: 'same-origin' };
-    if (safeOpts.signal) {
-      fetchInit.signal = safeOpts.signal;
-    }
-    resp = await fetchFn(source, fetchInit);
-  } else if (resp && typeof resp.then === 'function') {
-    resp = await resp;
-  }
-
-  if (!resp || resp.ok === false) {
-    const status = resp && resp.status !== undefined ? resp.status : 'unknown';
-    throw new Error(`Failed to fetch Wasm module (HTTP ${status})`);
-  }
-
-  const contentType =
-    resp.headers && typeof resp.headers.get === 'function'
-      ? String(resp.headers.get('content-type') || '')
-      : '';
-  const contentLengthHeader =
-    resp.headers && typeof resp.headers.get === 'function'
-      ? resp.headers.get('content-length')
-      : null;
-  const declaredByteLength = toOptionalNonNegativeInt(contentLengthHeader);
-  const effectiveModuleName =
-    (typeof safeOpts.moduleName === 'string' && safeOpts.moduleName) ||
-    (resp && typeof resp.url === 'string' && resp.url) ||
-    sourceUrlHint;
-  const isRealResponse = typeof Response === 'undefined' || resp instanceof Response;
-  const canStream =
-    typeof wasmNs.compileStreaming === 'function' &&
-    (isRealResponse || safeOpts.allowStreamingWithoutContentType === true) &&
-    (contentType.toLowerCase().includes('application/wasm') ||
-      safeOpts.allowStreamingWithoutContentType === true);
-
-  if (canStream) {
-    if (declaredByteLength !== null && declaredByteLength > 0 && effectiveModuleName) {
-      recordSideModuleByteSize(effectiveModuleName, declaredByteLength, safeOpts.reportFn);
-    }
-    try {
-      const mod = await wasmNs.compileStreaming(Promise.resolve(resp));
-      wasmMemoryTelemetry.streamingCompiles += 1;
-      return {
-        module: mod,
-        streaming: true,
-        wireBytesReleased: 0,
-        moduleByteLength: declaredByteLength !== null ? declaredByteLength : 0,
-      };
-    } catch (streamErr) {
-      if (resp.bodyUsed) {
-        throw streamErr;
-      }
-      // Fall back to arrayBuffer() + compile() when streaming was rejected before consuming body.
-    }
-  }
-
-  let wireBytes = await resp.arrayBuffer();
-  const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
-  if (byteLength > 0) {
-    trackWireBytesInFlightDelta(byteLength);
-    if (effectiveModuleName) {
-      recordSideModuleByteSize(effectiveModuleName, byteLength, safeOpts.reportFn);
-    }
-  }
-  let mod;
-  try {
-    const compilePromise = wasmNs.compile(wireBytes);
-    wireBytes = null;
-    mod = await compilePromise;
-  } finally {
-    wireBytes = null;
-    if (byteLength > 0) {
-      trackWireBytesInFlightDelta(-byteLength);
-      recordDroppedWasmWireBytes(byteLength, 1);
-    }
-  }
-  wasmMemoryTelemetry.fallbackCompiles += 1;
-  return { module: mod, streaming: false, wireBytesReleased: byteLength, moduleByteLength: byteLength };
+  throw new Error('loader_asset_manifest.js unavailable');
 }
 
-/**
- * Shared compiled `WebAssembly.Module` cache for Emscripten side modules (`guest_part_*.wasm`).
- * Compiles each module at most once, deduplicates concurrent requests, shares the compiled
- * `WebAssembly.Module` across all `em-pthread` workers, and NEVER retains raw wire bytes.
- */
 function createSharedWasmModuleCache(options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const modulesByKey = new Map();
-  const inFlightByKey = new Map();
-  const moduleSizesByKey = new Map();
-  const compileCountsByKey = new Map();
-  const trackGlobalCount = safeOpts.trackGlobalCount === true;
-  let totalCompileCount = 0;
-  let cacheHits = 0;
-
-  const normalizeKey = (rawKey) => {
-    if (typeof rawKey !== 'string') {
-      return '';
-    }
-    const base = extractWasmBasename(rawKey) || rawKey.trim();
-    return base.toLowerCase();
-  };
-
-  const syncGlobalCount = () => {
-    if (trackGlobalCount) {
-      activeSharedWasmModuleCount = modulesByKey.size;
-    }
-  };
-
-  const releaseDuplicateCallerWireBytes = (source, callOpts) => {
-    if (!callOpts || !callOpts.owner || callOpts.ownerKey === undefined) {
-      return;
-    }
-    const info = getBinaryWireInfo(source, callOpts.wasmApi || safeOpts.wasmApi);
-    if (callOpts.owner instanceof Map) {
-      callOpts.owner.delete(callOpts.ownerKey);
-    } else if (isWritableOwnProp(callOpts.owner, callOpts.ownerKey)) {
-      callOpts.owner[callOpts.ownerKey] = null;
-    }
-    if (info && info.byteLength > 0) {
-      recordDroppedWasmWireBytes(info.byteLength, 1);
-    }
-  };
-
-  function setModule(nameOrUrl, mod, byteLength = 0) {
-    const key = normalizeKey(nameOrUrl);
-    if (!key || !isCompiledWasmModule(mod, safeOpts.wasmApi)) {
-      return false;
-    }
-    modulesByKey.set(key, mod);
-    const bytes = toNonNegativeInt(byteLength, 0);
-    if (bytes > 0) {
-      moduleSizesByKey.set(key, bytes);
-    }
-    syncGlobalCount();
-    return true;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createSharedWasmModuleCache(options);
   }
-
-  function getModule(nameOrUrl) {
-    const key = normalizeKey(nameOrUrl);
-    return key ? modulesByKey.get(key) || null : null;
-  }
-
-  function hasModule(nameOrUrl) {
-    const key = normalizeKey(nameOrUrl);
-    return key ? modulesByKey.has(key) : false;
-  }
-
-  async function compileAndShare(nameOrUrl, source, callOpts = {}) {
-    const key = normalizeKey(nameOrUrl);
-    if (!key) {
-      throw new TypeError('Shared Wasm module key must be a non-empty string');
-    }
-    const existing = modulesByKey.get(key);
-    if (existing) {
-      cacheHits += 1;
-      // Even on cache hit, immediately release any raw wire bytes passed by caller.
-      releaseDuplicateCallerWireBytes(source, callOpts);
-      return existing;
-    }
-    const pending = inFlightByKey.get(key);
-    if (pending) {
-      cacheHits += 1;
-      releaseDuplicateCallerWireBytes(source, callOpts);
-      return pending;
-    }
-    totalCompileCount += 1;
-    compileCountsByKey.set(key, (compileCountsByKey.get(key) || 0) + 1);
-    const promise = compileWasmModuleStreaming(source, {
-      wasmApi: callOpts.wasmApi || safeOpts.wasmApi,
-      fetchFn: callOpts.fetchFn || safeOpts.fetchFn,
-      signal: callOpts.signal,
-      allowStreamingWithoutContentType: callOpts.allowStreamingWithoutContentType,
-      reportFn: callOpts.reportFn || safeOpts.reportFn,
-      moduleName: key,
-      owner: callOpts.owner,
-      ownerKey: callOpts.ownerKey,
-    })
-      .then((res) => {
-        if (res && res.module) {
-          modulesByKey.set(key, res.module);
-          if (typeof res.moduleByteLength === 'number' && res.moduleByteLength > 0) {
-            moduleSizesByKey.set(key, res.moduleByteLength);
-          }
-          syncGlobalCount();
-          return res.module;
-        }
-        return null;
-      })
-      .finally(() => {
-        inFlightByKey.delete(key);
-      });
-    inFlightByKey.set(key, promise);
-    return promise;
-  }
-
-  async function precompileSideModules(sideModuleUrls, callOpts = {}) {
-    if (!Array.isArray(sideModuleUrls) || sideModuleUrls.length === 0) {
-      return [];
-    }
-    const results = new Array(sideModuleUrls.length);
-    const orderedKeys = new Array(sideModuleUrls.length);
-    await Promise.all(
-      sideModuleUrls.map(async (entry, idx) => {
-        const url = extractSideModuleEntryUrl(entry);
-        if (!url) {
-          results[idx] = null;
-          orderedKeys[idx] = '';
-          return;
-        }
-        orderedKeys[idx] = normalizeKey(url);
-        const resolvedUrl =
-          typeof callOpts.resolveUrl === 'function' ? callOpts.resolveUrl(url) : url;
-        results[idx] = await compileAndShare(url, resolvedUrl, callOpts);
-      }),
-    );
-    // Re-order modulesByKey entries to match deterministic manifest order even when tiny
-    // asymmetric parts (e.g. 0.14 MiB guest_part_1) finish compiling before 890 MiB guest_part_0.
-    for (let i = 0; i < orderedKeys.length; i += 1) {
-      const k = orderedKeys[i];
-      if (k && modulesByKey.has(k)) {
-        const mod = modulesByKey.get(k);
-        modulesByKey.delete(k);
-        modulesByKey.set(k, mod);
-      }
-    }
-    return results.filter((m) => isCompiledWasmModule(m, callOpts.wasmApi || safeOpts.wasmApi));
-  }
-
-  async function ingestPreloadedBuffers(container, callOpts = {}) {
-    if (!container || typeof container !== 'object') {
-      return [];
-    }
-    const compiled = [];
-    const entries =
-      container instanceof Map
-        ? Array.from(container.entries())
-        : Object.keys(container).map((k) => [k, container[k]]);
-    for (let i = 0; i < entries.length; i += 1) {
-      const [key, raw] = entries[i];
-      if (!raw) {
-        continue;
-      }
-      const wasmNs = callOpts.wasmApi || safeOpts.wasmApi;
-      if (isCompiledWasmModule(raw, wasmNs)) {
-        setModule(key, raw);
-        compiled.push(raw);
-        continue;
-      }
-      let wireCandidate = raw;
-      if (!getBinaryWireInfo(raw, wasmNs) && typeof raw === 'object') {
-        if (isCompiledWasmModule(raw.module, wasmNs)) {
-          setModule(key, raw.module);
-          compiled.push(raw.module);
-          releaseWireBytesFromObject(raw, { wasmApi: wasmNs, assumeWasm: true });
-          continue;
-        }
-        wireCandidate =
-          raw.wasmBinary || raw.wireBytes || raw.bytes || raw.buffer || raw.arrayBuffer || null;
-      }
-      if (getBinaryWireInfo(wireCandidate, wasmNs)) {
-        const mod = await compileAndShare(key, wireCandidate, {
-          ...callOpts,
-          owner: container,
-          ownerKey: key,
-        });
-        if (mod) {
-          compiled.push(mod);
-        }
-        if (raw && typeof raw === 'object' && raw !== wireCandidate) {
-          releaseWireBytesFromObject(raw, { wasmApi: wasmNs, assumeWasm: true });
-        }
-      }
-    }
-    return compiled;
-  }
-
-  function getSharedModulesArray() {
-    return Array.from(modulesByKey.values());
-  }
-
-  function getSharedModuleNames() {
-    return Array.from(modulesByKey.keys());
-  }
-
-  function getSharedModulesEntries() {
-    const out = [];
-    modulesByKey.forEach((mod, name) => {
-      out.push({
-        name,
-        module: mod,
-        byteLength: moduleSizesByKey.get(name) || 0,
-      });
-    });
-    return out;
-  }
-
-  function getSharedModulesMap() {
-    return new Map(modulesByKey);
-  }
-
-  function getBudgetSummary(budgetOpts) {
-    return evaluateV8SideModuleBudget(moduleSizesByKey, budgetOpts);
-  }
-
-  function clear() {
-    modulesByKey.clear();
-    inFlightByKey.clear();
-    moduleSizesByKey.clear();
-    compileCountsByKey.clear();
-    syncGlobalCount();
-  }
-
+  const map = new Map();
   return {
-    setModule,
-    getModule,
-    hasModule,
-    compileAndShare,
-    precompileSideModules,
-    ingestPreloadedBuffers,
-    getSharedModulesArray,
-    getSharedModuleNames,
-    getSharedModulesEntries,
-    getSharedModulesMap,
-    getBudgetSummary,
-    clear,
-    get size() {
-      return modulesByKey.size;
-    },
-    getStats() {
-      const budget = evaluateV8SideModuleBudget(moduleSizesByKey);
-      return {
-        sharedModuleCount: modulesByKey.size,
-        inFlightCompiles: inFlightByKey.size,
-        compileCount: totalCompileCount,
-        cacheHits,
-        compileCountsByKey: Object.fromEntries(compileCountsByKey),
-        v8SideModuleCapBytes: budget.v8SideModuleCapBytes,
-        largestSideModuleBytes: budget.largestSideModuleBytes,
-        sideModuleHeadroomBytes: budget.sideModuleHeadroomBytes,
-      };
-    },
+    setModule: (k, m) => { map.set(String(k), m); return true; },
+    getModule: (k) => map.get(String(k)) || null,
+    hasModule: (k) => map.has(String(k)),
+    compileAndShare: async () => null,
+    precompileSideModules: async () => [],
+    ingestPreloadedBuffers: async () => [],
+    getSharedModulesArray: () => Array.from(map.values()),
+    getSharedModuleNames: () => Array.from(map.keys()),
+    getSharedModulesEntries: () => [],
+    getSharedModulesMap: () => new Map(map),
+    getBudgetSummary: () => null,
+    clear: () => map.clear(),
+    get size() { return map.size; },
+    getStats: () => ({ sharedModuleCount: map.size }),
   };
-}
-
-function createInstantiateWasmHandler(options = {}) {
-  const locateFile =
-    typeof options.locateFile === 'function' ? options.locateFile : (f) => `dist/${f}`;
-  const hostImports = options.hostImports || null;
-  const reportFn = typeof options.reportFn === 'function' ? options.reportFn : report;
-  const fetchFn =
-    typeof options.fetchFn === 'function'
-      ? options.fetchFn
-      : typeof fetch === 'function'
-        ? fetch
-        : null;
-  const wasmNs =
-    options.wasmApi && typeof options.wasmApi === 'object'
-      ? options.wasmApi
-      : typeof WebAssembly !== 'undefined'
-        ? WebAssembly
-        : null;
-  const precompiledModule = isCompiledWasmModule(options.wasmBinary, wasmNs)
-    ? options.wasmBinary
-    : null;
-  // Hold raw wire bytes in a mutable slot (never captured by `finish`) and clear immediately
-  // upon handing to `WebAssembly.instantiate` so the closure retains 0 wire bytes.
-  let pendingWireBytes = precompiledModule ? null : options.wasmBinary || null;
-  const onError = typeof options.onError === 'function' ? options.onError : null;
-  const onMemory = typeof options.onMemory === 'function' ? options.onMemory : null;
-  const manifestWasmMetrics =
-    options.wasmMetrics && typeof options.wasmMetrics === 'object' ? options.wasmMetrics : null;
-
-  function releasePendingWireBytes() {
-    if (!pendingWireBytes) {
-      return 0;
-    }
-    const info = getBinaryWireInfo(pendingWireBytes, wasmNs);
-    const len = info ? info.byteLength : 0;
-    pendingWireBytes = null;
-    if (len > 0) {
-      recordDroppedWasmWireBytes(len, 1);
-    }
-    return len;
-  }
-
-  function instantiateWasm(imports, receiveInstance) {
-    const importedMemory = extractMemoryFromImports(imports);
-    if (importedMemory) {
-      if (hostImports && typeof hostImports.setMemory === 'function') {
-        hostImports.setMemory(importedMemory);
-      }
-      if (onMemory) {
-        onMemory(importedMemory);
-      }
-    }
-
-    // W371 (#663): When manifest metrics declare a large __indirect_function_table (e.g. >= 5103
-    // with 384+ GOT.func dispatchers), grow an undersized imported table safely before linking.
-    if (
-      manifestWasmMetrics &&
-      typeof manifestWasmMetrics.totalTableSize === 'number' &&
-      manifestWasmMetrics.totalTableSize > 0 &&
-      imports &&
-      imports.env &&
-      imports.env.__indirect_function_table
-    ) {
-      ensureIndirectFunctionTableCapacity(imports, manifestWasmMetrics.totalTableSize, {
-        wasmMetrics: manifestWasmMetrics,
-      });
-    }
-
-    const mergedImports = mergeHostImportsIntoWasmImports(
-      imports,
-      hostImports && hostImports.env ? hostImports.env : null,
-    );
-
-    const finish = (result) => {
-      const instance = result && result.instance ? result.instance : result;
-      const mod =
-        result && result.module
-          ? result.module
-          : precompiledModule || undefined;
-      if (instance && instance.exports && instance.exports.memory) {
-        if (hostImports && typeof hostImports.setMemory === 'function') {
-          hostImports.setMemory(instance.exports.memory);
-        }
-        if (onMemory) {
-          onMemory(instance.exports.memory);
-        }
-      }
-      if (typeof receiveInstance === 'function') {
-        receiveInstance(instance, mod);
-      }
-    };
-
-    const handleFailure = (err) => {
-      try {
-        reportFn(`runtime wasm instantiation failed: ${err}`);
-      } catch {
-        // Progress channel failures must not mask instantiation errors.
-      }
-      if (onError) {
-        try {
-          onError(err);
-        } catch {
-          // Ignore secondary error hook exceptions.
-        }
-      }
-    };
-
-    const wasmUrl = locateFile('runtime.wasm');
-    let instantiatePromise;
-    if (precompiledModule) {
-      instantiatePromise = wasmNs.instantiate(precompiledModule, mergedImports);
-    } else if (pendingWireBytes) {
-      let localWireBytes = pendingWireBytes;
-      pendingWireBytes = null;
-      const wireInfo = getBinaryWireInfo(localWireBytes, wasmNs);
-      const wireLen = wireInfo ? wireInfo.byteLength : 0;
-      const rawPromise = wasmNs.instantiate(localWireBytes, mergedImports);
-      localWireBytes = null;
-      instantiatePromise = rawPromise.finally(() => {
-        if (wireLen > 0) {
-          recordDroppedWasmWireBytes(wireLen, 1);
-        }
-        wasmMemoryTelemetry.fallbackCompiles += 1;
-      });
-    } else if (!fetchFn) {
-      handleFailure(new Error(`fetch unavailable while loading ${wasmUrl}`));
-      return {};
-    } else {
-      instantiatePromise = Promise.resolve()
-        .then(() => fetchFn(wasmUrl, { credentials: 'same-origin' }))
-        .then((resp) => {
-          if (!resp || resp.ok === false) {
-            const status = resp && resp.status !== undefined ? resp.status : 'unknown';
-            throw new Error(`Failed to fetch ${wasmUrl} (HTTP ${status})`);
-          }
-          const contentType =
-            resp.headers && typeof resp.headers.get === 'function'
-              ? String(resp.headers.get('content-type') || '')
-              : '';
-          const isRealResponse = typeof Response === 'undefined' || resp instanceof Response;
-          const isWasmMime = contentType.toLowerCase().includes('application/wasm');
-          const canInstantiateStreaming =
-            typeof wasmNs.instantiateStreaming === 'function' && isRealResponse && isWasmMime;
-          if (canInstantiateStreaming) {
-            wasmMemoryTelemetry.streamingCompiles += 1;
-            return wasmNs.instantiateStreaming(Promise.resolve(resp), mergedImports);
-          }
-          const canCompileStreaming =
-            typeof wasmNs.compileStreaming === 'function' && isRealResponse && isWasmMime;
-          if (canCompileStreaming) {
-            wasmMemoryTelemetry.streamingCompiles += 1;
-            return wasmNs.compileStreaming(Promise.resolve(resp)).then((mod) =>
-              wasmNs.instantiate(mod, mergedImports).then((instance) => ({ instance, module: mod })),
-            );
-          }
-          return resp.arrayBuffer().then((bytes) => {
-            let localBytes = bytes;
-            const wireLen = localBytes && typeof localBytes.byteLength === 'number' ? localBytes.byteLength : 0;
-            const p = wasmNs.instantiate(localBytes, mergedImports);
-            localBytes = null;
-            return p.finally(() => {
-              if (wireLen > 0) {
-                recordDroppedWasmWireBytes(wireLen, 1);
-              }
-              wasmMemoryTelemetry.fallbackCompiles += 1;
-            });
-          });
-        });
-    }
-
-    instantiatePromise.then(finish, handleFailure);
-    return {};
-  }
-
-  instantiateWasm.releasePendingWireBytes = releasePendingWireBytes;
-  return instantiateWasm;
-}
-
-function isSharedArrayBufferValue(buf) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.isSharedArrayBufferValue(buf);
-  }
-  return typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer;
-}
-
-function isSupportedInputBuffer(buf) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.isSupportedInputBuffer(buf);
-  }
-  return Boolean(
-    buf &&
-      (buf instanceof ArrayBuffer || isSharedArrayBufferValue(buf)) &&
-      buf.byteLength >= INPUT_STATE_BYTES,
-  );
-}
-
-function canUseAtomicsOnInt32View(atomics, view, isShared) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.canUseAtomicsOnInt32View(atomics, view, isShared);
-  }
-  return Boolean(
-    atomics &&
-      typeof atomics.load === 'function' &&
-      typeof atomics.store === 'function' &&
-      typeof atomics.add === 'function' &&
-      isShared,
-  );
-}
-
-const attachedAudioRingByWorker = new WeakMap();
-
-function resolveAudioRingPointerGetter(mod, explicitGetter) {
-  if (typeof explicitGetter === 'function') {
-    return explicitGetter;
-  }
-  if (!mod || typeof mod !== 'object') {
-    return null;
-  }
-  if (typeof mod._playgta6_audio_ring === 'function') {
-    return () => mod._playgta6_audio_ring();
-  }
-  if (typeof mod.playgta6_audio_ring === 'function') {
-    return () => mod.playgta6_audio_ring();
-  }
-  if (mod.asm && typeof mod.asm._playgta6_audio_ring === 'function') {
-    return () => mod.asm._playgta6_audio_ring();
-  }
-  if (mod.asm && typeof mod.asm.playgta6_audio_ring === 'function') {
-    return () => mod.asm.playgta6_audio_ring();
-  }
-  if (mod.wasmExports && typeof mod.wasmExports._playgta6_audio_ring === 'function') {
-    return () => mod.wasmExports._playgta6_audio_ring();
-  }
-  if (mod.wasmExports && typeof mod.wasmExports.playgta6_audio_ring === 'function') {
-    return () => mod.wasmExports.playgta6_audio_ring();
-  }
-  return null;
-}
-
-function resolveRuntimeMemoryBuffer(mod, explicitMemoryOrBuffer) {
-  const explicitBuf = resolveBuffer(explicitMemoryOrBuffer);
-  if (explicitBuf && !explicitBuf.detached && explicitBuf.byteLength > 0) {
-    return explicitBuf;
-  }
-  if (!mod || typeof mod !== 'object') {
-    return null;
-  }
-  const candidates = [
-    mod.wasmMemory,
-    mod.memory,
-    mod.HEAPU8 && mod.HEAPU8.buffer,
-    mod.HEAP32 && mod.HEAP32.buffer,
-    mod.asm && mod.asm.memory,
-    mod.wasmExports && mod.wasmExports.memory,
-  ];
-  for (let i = 0; i < candidates.length; i += 1) {
-    const buf = resolveBuffer(candidates[i]);
-    if (buf && !buf.detached && buf.byteLength > 0) {
-      return buf;
-    }
-  }
-  return null;
 }
 
 function sanitizeAudioRingReason(reason) {
-  return loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.sanitizeAudioRingReason(reason)
-    : AUDIO_RING_REASON.INVALID_STRUCT;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioRingReason(reason) : 'invalid_struct';
 }
 
-function normalizeAudioRingRetryIntervalMs(value, fallback = DEFAULT_AUDIO_RING_RETRY_INTERVAL_MS) {
-  return loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeAudioRingRetryIntervalMs(value, fallback)
-    : fallback;
+function probePlaygta6AudioRingDescriptor(mod, options = {}) {
+  return loaderWasmImportsApi
+    ? loaderWasmImportsApi.probePlaygta6AudioRingDescriptor(mod, options)
+    : { ok: false, reason: AUDIO_RING_REASON.NO_EXPORT, descriptor: null };
 }
 
-function normalizeAudioRingMaxRetries(value, fallback = DEFAULT_AUDIO_RING_MAX_RETRIES) {
-  return loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeAudioRingMaxRetries(value, fallback)
-    : fallback;
-}
-
-/**
- * Probe `playgta6_audio_ring()` on a Wasm module or exports object and decode the
- * `Playgta6AudioRing` struct (`runtime/os/audio_downmix.h`) from linear memory.
- *
- * Returns `{ descriptor, reason }` where `reason` is one of the sanitized enum values:
- * `'ok' | 'no_export' | 'null_ptr' | 'invalid_struct'`.
- */
-function probePlaygta6AudioRingDescriptor(moduleOrExports, memoryBuffer, options) {
-  let explicitMem = memoryBuffer;
-  let opts = options;
-  if (
-    opts === undefined &&
-    memoryBuffer &&
-    typeof memoryBuffer === 'object' &&
-    resolveBuffer(memoryBuffer) === null
-  ) {
-    opts = memoryBuffer;
-    explicitMem = null;
-  }
-  const safeOpts = opts && typeof opts === 'object' ? opts : {};
-
-  const ptrGetter = resolveAudioRingPointerGetter(moduleOrExports, safeOpts.getAudioRingPtr);
-  if (!ptrGetter) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.NO_EXPORT };
-  }
-
-  let rawPtr;
-  try {
-    rawPtr = ptrGetter();
-  } catch {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (rawPtr === null || rawPtr === undefined || rawPtr === 0 || rawPtr === 0n) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.NULL_PTR };
-  }
-
-  const pointerSize =
-    safeOpts.pointerSize === 8 || safeOpts.pointerSize === 4
-      ? safeOpts.pointerSize
-      : typeof safeOpts.wasm64 === 'boolean'
-        ? safeOpts.wasm64
-          ? 8
-          : 4
-        : typeof rawPtr === 'bigint'
-          ? 8
-          : 4;
-  const structSize =
-    pointerSize === 8 ? AUDIO_RING_STRUCT_BYTES_WASM64 : AUDIO_RING_STRUCT_BYTES_WASM32;
-
-  let structOffset;
-  try {
-    structOffset = ptrToNumber(rawPtr, 'audioRingPtr');
-  } catch {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (structOffset <= 0 || structOffset % pointerSize !== 0) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  const memCandidate =
-    explicitMem ||
-    (typeof safeOpts.getMemory === 'function'
-      ? safeOpts.getMemory()
-      : safeOpts.memory || safeOpts.buffer || null);
-  const buf = resolveRuntimeMemoryBuffer(moduleOrExports, memCandidate);
-  if (!buf || structOffset + structSize > buf.byteLength) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  let view;
-  try {
-    view = new DataView(buf);
-  } catch {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  let rawBase;
-  let capacity;
-  let channels;
-  let sampleRate;
-  let rawReadIndexPtr;
-  let rawWriteIndexPtr;
-  try {
-    if (pointerSize === 8) {
-      rawBase = view.getBigUint64(structOffset + 0, true);
-      capacity = view.getUint32(structOffset + 8, true);
-      channels = view.getUint32(structOffset + 12, true);
-      sampleRate = view.getUint32(structOffset + 16, true);
-      // Bytes +20..+23 are 4-byte alignment padding before 8-byte read_index_ptr.
-      rawReadIndexPtr = view.getBigUint64(structOffset + 24, true);
-      rawWriteIndexPtr = view.getBigUint64(structOffset + 32, true);
-    } else {
-      rawBase = view.getUint32(structOffset + 0, true);
-      capacity = view.getUint32(structOffset + 4, true);
-      channels = view.getUint32(structOffset + 8, true);
-      sampleRate = view.getUint32(structOffset + 12, true);
-      rawReadIndexPtr = view.getUint32(structOffset + 16, true);
-      rawWriteIndexPtr = view.getUint32(structOffset + 20, true);
-    }
-  } catch {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  let baseOffset;
-  let readIndexOffset;
-  let writeIndexOffset;
-  try {
-    baseOffset = ptrToNumber(rawBase, 'audioRing.base');
-    readIndexOffset = ptrToNumber(rawReadIndexPtr, 'audioRing.read_index_ptr');
-    writeIndexOffset = ptrToNumber(rawWriteIndexPtr, 'audioRing.write_index_ptr');
-  } catch {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  if (
-    !Number.isInteger(capacity) ||
-    capacity < AUDIO_RING_MIN_CAPACITY_SAMPLES ||
-    capacity > AUDIO_RING_MAX_CAPACITY_SAMPLES ||
-    (capacity & (capacity - 1)) !== 0
-  ) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (!Number.isInteger(channels) || channels !== AUDIO_RING_CHANNELS) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (
-    !Number.isInteger(sampleRate) ||
-    sampleRate < AUDIO_RING_MIN_SAMPLE_RATE ||
-    sampleRate > AUDIO_RING_MAX_SAMPLE_RATE
-  ) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  if (baseOffset <= 0 || baseOffset % Float32Array.BYTES_PER_ELEMENT !== 0) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (readIndexOffset <= 0 || readIndexOffset % Uint32Array.BYTES_PER_ELEMENT !== 0) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (writeIndexOffset <= 0 || writeIndexOffset % Uint32Array.BYTES_PER_ELEMENT !== 0) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  const dataByteLength = capacity * Float32Array.BYTES_PER_ELEMENT;
-  const dataEnd = baseOffset + dataByteLength;
-  if (dataEnd > buf.byteLength) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (readIndexOffset + Uint32Array.BYTES_PER_ELEMENT > buf.byteLength) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (writeIndexOffset + Uint32Array.BYTES_PER_ELEMENT > buf.byteLength) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (readIndexOffset === writeIndexOffset) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (readIndexOffset >= baseOffset && readIndexOffset < dataEnd) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-  if (writeIndexOffset >= baseOffset && writeIndexOffset < dataEnd) {
-    return { descriptor: null, reason: AUDIO_RING_REASON.INVALID_STRUCT };
-  }
-
-  return {
-    descriptor: {
-      sab: buf,
-      buffer: buf,
-      base: baseOffset,
-      dataByteOffset: baseOffset,
-      capacity,
-      capacitySamples: capacity,
-      capacityFrames: capacity >>> 1,
-      channels,
-      sampleRate,
-      readIndexPtr: readIndexOffset,
-      readIndexByteOffset: readIndexOffset,
-      writeIndexPtr: writeIndexOffset,
-      writeIndexByteOffset: writeIndexOffset,
-      structOffset,
-      pointerSize,
-      isShared: isSharedArrayBufferValue(buf),
-    },
-    reason: AUDIO_RING_REASON.OK,
-  };
-}
-
-/**
- * Probe `playgta6_audio_ring()` on a Wasm module or exports object and decode the
- * `Playgta6AudioRing` struct (`runtime/os/audio_downmix.h`) from linear memory.
- *
- * Handles both Wasm64 (8-byte `uintptr_t`, 40-byte struct with 4-byte padding at +20,
- * `BigInt` return pointer) and Wasm32 (4-byte `uintptr_t`, 24-byte struct, `number`
- * return pointer). Returns a validated descriptor object compatible with
- * `audio_worker.js` (`GuestPcmRingReader`), or `null` on missing/invalid/out-of-bounds state.
- */
-function readPlaygta6AudioRingDescriptor(moduleOrExports, memoryBuffer, options) {
-  return probePlaygta6AudioRingDescriptor(moduleOrExports, memoryBuffer, options).descriptor;
+function readPlaygta6AudioRingDescriptor(mod, options = {}) {
+  return loaderWasmImportsApi
+    ? loaderWasmImportsApi.readPlaygta6AudioRingDescriptor(mod, options)
+    : null;
 }
 
 function resetAttachedRuntimeAudioRing(targetAudioWorker) {
-  if (targetAudioWorker && typeof targetAudioWorker === 'object') {
-    attachedAudioRingByWorker.delete(targetAudioWorker);
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.resetAttachedRuntimeAudioRing(targetAudioWorker);
   }
+  return false;
 }
 
-/**
- * Probe `playgta6_audio_ring()` from the Wasm runtime and post an `attach-guest-pcm-ring`
- * message to `targetAudioWorker` matching `web/workers/audio_worker.js`'s exact schema.
- *
- * - Deduplicates repeated attachments for the same `(buffer, baseOffset)` on the same worker
- *   unless `options.force === true` or `resetAttachedRuntimeAudioRing(worker)` was called.
- * - Never throws when `_playgta6_audio_ring` is absent, returns `0`/`0n`, or `audioWorker`
- *   is missing or unavailable.
- */
-function attachRuntimeAudioRing(moduleOrExports, targetAudioWorker, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  if (!targetAudioWorker || typeof targetAudioWorker.postMessage !== 'function') {
-    return {
-      attached: false,
-      alreadyAttached: false,
-      descriptor: null,
-      reason: 'no-audio-worker',
-      statusReason: AUDIO_RING_REASON.WORKER_NOT_READY,
-    };
-  }
-
-  const probe = probePlaygta6AudioRingDescriptor(
-    moduleOrExports,
-    safeOpts.memory || safeOpts.buffer || null,
-    safeOpts,
-  );
-  const descriptor = probe.descriptor;
-  if (!descriptor) {
-    return {
-      attached: false,
-      alreadyAttached: false,
-      descriptor: null,
-      reason: 'no-audio-ring',
-      statusReason: probe.reason,
-    };
-  }
-
-  if (safeOpts.requireShared === true && !descriptor.isShared) {
-    return {
-      attached: false,
-      alreadyAttached: false,
-      descriptor,
-      reason: 'non-shared-buffer',
-      statusReason: AUDIO_RING_REASON.INVALID_STRUCT,
-    };
-  }
-
-  const previous = attachedAudioRingByWorker.get(targetAudioWorker);
-  if (
-    !safeOpts.force &&
-    previous &&
-    previous.buffer === descriptor.buffer &&
-    previous.baseOffset === descriptor.dataByteOffset
-  ) {
-    return {
-      attached: true,
-      alreadyAttached: true,
-      descriptor: previous.descriptor,
-      statusReason: AUDIO_RING_REASON.OK,
-    };
-  }
-
-  const message = {
-    type: 'attach-guest-pcm-ring',
-    sab: descriptor.sab,
-    buffer: descriptor.buffer,
-    base: descriptor.base,
-    dataByteOffset: descriptor.dataByteOffset,
-    capacity: descriptor.capacity,
-    capacitySamples: descriptor.capacitySamples,
-    capacityFrames: descriptor.capacityFrames,
-    channels: descriptor.channels,
-    sampleRate: descriptor.sampleRate,
-    readIndexPtr: descriptor.readIndexPtr,
-    readIndexByteOffset: descriptor.readIndexByteOffset,
-    writeIndexPtr: descriptor.writeIndexPtr,
-    writeIndexByteOffset: descriptor.writeIndexByteOffset,
-    autoPump: safeOpts.autoPump !== undefined ? Boolean(safeOpts.autoPump) : true,
-  };
-  if (safeOpts.id !== undefined) {
-    message.id = safeOpts.id;
-  }
-  if (safeOpts.quantumFrames !== undefined) {
-    message.quantumFrames = safeOpts.quantumFrames;
-  }
-  if (safeOpts.softClip !== undefined) {
-    message.softClip = Boolean(safeOpts.softClip);
-  }
-  if (safeOpts.limiterKnee !== undefined) {
-    message.limiterKnee = safeOpts.limiterKnee;
-  }
-  if (safeOpts.resetStats !== undefined) {
-    message.resetStats = Boolean(safeOpts.resetStats);
-  }
-
-  try {
-    targetAudioWorker.postMessage(message);
-  } catch {
-    return {
-      attached: false,
-      alreadyAttached: false,
-      descriptor,
-      reason: 'post-message-error',
-      statusReason: AUDIO_RING_REASON.WORKER_NOT_READY,
-    };
-  }
-
-  attachedAudioRingByWorker.set(targetAudioWorker, {
-    buffer: descriptor.buffer,
-    baseOffset: descriptor.dataByteOffset,
-    descriptor,
-  });
-
-  return {
-    attached: true,
-    alreadyAttached: false,
-    descriptor,
-    statusReason: AUDIO_RING_REASON.OK,
-  };
+function attachRuntimeAudioRing(mod, targetAudioWorker, options = {}) {
+  return loaderWasmImportsApi
+    ? loaderWasmImportsApi.attachRuntimeAudioRing(mod, targetAudioWorker, options)
+    : { attached: false, reason: AUDIO_RING_REASON.NO_EXPORT, descriptor: null };
 }
 
-/**
- * Bounded auto-retry controller for lazy `_playgta6_audio_ring()` discovery and delayed
- * `audioWorker` readiness (W308 / #1259).
- *
- * - Polls at `retryIntervalMs` (default 250 ms) up to `maxRetries` (default 120 = 30 s).
- * - Stops immediately upon successful attachment, `reset()`, `stop()`, or `destroy()`/`dispose()`.
- * - Supports immediate probe triggers via `onAudioWorkerReady`, `setAudioWorker`, and
- *   `notifyGuestMilestone` / `onFirstPresent`.
- */
-function createAudioRingAttachmentController(options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  let retryIntervalMs = normalizeAudioRingRetryIntervalMs(
-    safeOpts.retryIntervalMs !== undefined ? safeOpts.retryIntervalMs : safeOpts.intervalMs,
-    DEFAULT_AUDIO_RING_RETRY_INTERVAL_MS,
-  );
-  let maxRetries = normalizeAudioRingMaxRetries(
-    safeOpts.maxRetries,
-    DEFAULT_AUDIO_RING_MAX_RETRIES,
-  );
-  const autoRetry = safeOpts.autoRetry !== false;
-  const retryOnNoExport = safeOpts.retryOnNoExport === true;
-  const setTimeoutFn =
-    typeof safeOpts.setTimeoutFn === 'function'
-      ? safeOpts.setTimeoutFn
-      : typeof setTimeout === 'function'
-        ? (fn, ms) => setTimeout(fn, ms)
-        : null;
-  const clearTimeoutFn =
-    typeof safeOpts.clearTimeoutFn === 'function'
-      ? safeOpts.clearTimeoutFn
-      : typeof clearTimeout === 'function'
-        ? (id) => clearTimeout(id)
-        : null;
-
-  let boundModule =
-    safeOpts.module && typeof safeOpts.module === 'object' ? safeOpts.module : null;
-  let pendingModule = null;
-  let dynamicWorker = undefined;
-  let dynamicWorkerReady = undefined;
-  let activeDescriptor = null;
-  let activeWorker = null;
-  let retryTimerId = null;
-  let retryCount = 0;
-  let scheduledRetries = 0;
-  let lastReason = null;
-  let hasAttempted = false;
-  let retryExhausted = false;
-  let destroyed = false;
-
-  function clearRetryTimer() {
-    if (retryTimerId !== null) {
-      const id = retryTimerId;
-      retryTimerId = null;
-      if (clearTimeoutFn) {
-        try {
-          clearTimeoutFn(id);
-        } catch {
-          // Ignore timer teardown errors.
-        }
-      }
-    }
+function scheduleAudioRingRetry(options = {}) {
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.scheduleAudioRingRetry(options);
   }
-
-  function resolveModule(modOverride) {
-    if (modOverride && typeof modOverride === 'object') {
-      boundModule = modOverride;
-      return modOverride;
-    }
-    if (typeof safeOpts.getModule === 'function') {
-      try {
-        const dynamicMod = safeOpts.getModule();
-        if (dynamicMod && typeof dynamicMod === 'object') {
-          boundModule = dynamicMod;
-          return dynamicMod;
-        }
-      } catch {
-        // Ignore dynamic module getter errors.
-      }
-    }
-    return boundModule || pendingModule || null;
-  }
-
-  function resolveWorker(workerOverride) {
-    if (workerOverride && typeof workerOverride.postMessage === 'function') {
-      return workerOverride;
-    }
-    if (dynamicWorker !== undefined) {
-      return dynamicWorker;
-    }
-    if (typeof safeOpts.getAudioWorker === 'function') {
-      try {
-        return safeOpts.getAudioWorker();
-      } catch {
-        return null;
-      }
-    }
-    if (safeOpts.audioWorker !== undefined) {
-      return safeOpts.audioWorker;
-    }
-    return null;
-  }
-
-  function isWorkerReady(workerOverride) {
-    if (workerOverride && typeof workerOverride.postMessage === 'function') {
-      return true;
-    }
-    if (dynamicWorkerReady !== undefined) {
-      return dynamicWorkerReady;
-    }
-    if (typeof safeOpts.isAudioWorkerReady === 'function') {
-      try {
-        return Boolean(safeOpts.isAudioWorkerReady());
-      } catch {
-        return false;
-      }
-    }
-    if (safeOpts.audioWorker !== undefined || typeof safeOpts.getAudioWorker === 'function') {
-      return true;
-    }
-    return false;
-  }
-
-  function buildAttachOptions(targetMod, attachOpts) {
-    const dynamicOpts =
-      typeof safeOpts.getAttachOptions === 'function' ? safeOpts.getAttachOptions(targetMod) : null;
-    const baseOpts =
-      safeOpts.attachOptions && typeof safeOpts.attachOptions === 'object'
-        ? safeOpts.attachOptions
-        : null;
-    const inlineOpts = {};
-    if (safeOpts.memory !== undefined) inlineOpts.memory = safeOpts.memory;
-    if (safeOpts.buffer !== undefined) inlineOpts.buffer = safeOpts.buffer;
-    if (typeof safeOpts.getMemory === 'function') inlineOpts.getMemory = safeOpts.getMemory;
-    if (typeof safeOpts.getAudioRingPtr === 'function') {
-      inlineOpts.getAudioRingPtr = safeOpts.getAudioRingPtr;
-    }
-    if (safeOpts.pointerSize !== undefined) inlineOpts.pointerSize = safeOpts.pointerSize;
-    if (safeOpts.wasm64 !== undefined) inlineOpts.wasm64 = safeOpts.wasm64;
-    if (safeOpts.autoPump !== undefined) inlineOpts.autoPump = safeOpts.autoPump;
-    if (safeOpts.requireShared !== undefined) inlineOpts.requireShared = safeOpts.requireShared;
-    return Object.assign(
-      inlineOpts,
-      dynamicOpts && typeof dynamicOpts === 'object' ? dynamicOpts : null,
-      baseOpts,
-      attachOpts && typeof attachOpts === 'object' ? attachOpts : null,
-    );
-  }
-
-  function getTelemetry() {
-    return {
-      audioRingAttached: activeDescriptor !== null,
-      audioRingRetryCount: retryCount,
-      audioRingLastReason: lastReason,
-      audioRingRetryPending: retryTimerId !== null,
-      audioRingRetryExhausted: retryExhausted,
-      audioRingMaxRetries: maxRetries,
-      audioRingRetryIntervalMs: retryIntervalMs,
-      destroyed,
-    };
-  }
-
-  function notifyAttempt(res) {
-    if (typeof safeOpts.onAttempt === 'function') {
-      try {
-        safeOpts.onAttempt(res, getTelemetry());
-      } catch {
-        // Ignore telemetry observer errors.
-      }
-    }
-  }
-
-  function markExhausted() {
-    if (retryExhausted) {
-      return;
-    }
-    retryExhausted = true;
-    if (typeof safeOpts.onExhausted === 'function') {
-      try {
-        safeOpts.onExhausted(getTelemetry());
-      } catch {
-        // Ignore observer errors.
-      }
-    }
-  }
-
-  function shouldRetryReason(statusReason, targetMod, mergedAttachOpts) {
-    if (statusReason === AUDIO_RING_REASON.OK) {
-      return false;
-    }
-    if (statusReason === AUDIO_RING_REASON.NO_EXPORT) {
-      return retryOnNoExport || (typeof safeOpts.getModule === 'function' && !targetMod);
-    }
-    if (statusReason === AUDIO_RING_REASON.WORKER_NOT_READY) {
-      if (!targetMod) {
-        return typeof safeOpts.getModule === 'function';
-      }
-      const hasExport = Boolean(
-        resolveAudioRingPointerGetter(
-          targetMod,
-          mergedAttachOpts && mergedAttachOpts.getAudioRingPtr,
-        ),
-      );
-      return hasExport || retryOnNoExport;
-    }
-    return true;
-  }
-
-  function scheduleNextTimer() {
-    if (destroyed || activeDescriptor !== null || retryTimerId !== null) {
-      return false;
-    }
-    if (!setTimeoutFn || maxRetries <= 0) {
-      markExhausted();
-      return false;
-    }
-    if (scheduledRetries >= maxRetries) {
-      markExhausted();
-      return false;
-    }
-    retryTimerId = setTimeoutFn(() => {
-      retryTimerId = null;
-      if (destroyed || activeDescriptor !== null) {
-        return;
-      }
-      scheduledRetries += 1;
-      const res = attemptAttach(null, null, null, { isRetry: true, allowSchedule: true });
-      if ((!res || !res.attached) && !destroyed && retryTimerId === null && scheduledRetries >= maxRetries) {
-        markExhausted();
-      }
-    }, retryIntervalMs);
-    return true;
-  }
-
-  function attemptAttach(modOverride, workerOverride, attachOpts, internalOpts = {}) {
-    if (destroyed) {
-      return {
-        attached: false,
-        alreadyAttached: false,
-        descriptor: null,
-        reason: 'destroyed',
-        statusReason: lastReason || AUDIO_RING_REASON.WORKER_NOT_READY,
-      };
-    }
-
-    const targetMod = resolveModule(modOverride);
-    if (!targetMod) {
-      if (internalOpts.isRetry) {
-        retryCount += 1;
-      }
-      hasAttempted = true;
-      lastReason = AUDIO_RING_REASON.NO_EXPORT;
-      if (
-        internalOpts.allowSchedule !== false &&
-        autoRetry &&
-        shouldRetryReason(lastReason, null, null)
-      ) {
-        scheduleNextTimer();
-      }
-      return null;
-    }
-
-    if (internalOpts.isRetry) {
-      retryCount += 1;
-    }
-    hasAttempted = true;
-
-    const mergedAttachOpts = buildAttachOptions(targetMod, attachOpts);
-    const targetWorker = resolveWorker(workerOverride);
-    if (!targetWorker || typeof targetWorker.postMessage !== 'function') {
-      pendingModule = targetMod;
-      lastReason = AUDIO_RING_REASON.WORKER_NOT_READY;
-      const res = {
-        attached: false,
-        alreadyAttached: false,
-        pending: true,
-        descriptor: null,
-        reason: 'no-audio-worker',
-        statusReason: AUDIO_RING_REASON.WORKER_NOT_READY,
-      };
-      if (
-        internalOpts.allowSchedule !== false &&
-        autoRetry &&
-        shouldRetryReason(lastReason, targetMod, mergedAttachOpts)
-      ) {
-        scheduleNextTimer();
-      }
-      notifyAttempt(res);
-      return res;
-    }
-
-    if (!workerOverride && !isWorkerReady(null)) {
-      pendingModule = targetMod;
-      lastReason = AUDIO_RING_REASON.WORKER_NOT_READY;
-      const res = {
-        attached: false,
-        alreadyAttached: false,
-        pending: true,
-        descriptor: null,
-        reason: 'audio-worker-not-ready',
-        statusReason: AUDIO_RING_REASON.WORKER_NOT_READY,
-      };
-      if (
-        internalOpts.allowSchedule !== false &&
-        autoRetry &&
-        shouldRetryReason(lastReason, targetMod, mergedAttachOpts)
-      ) {
-        scheduleNextTimer();
-      }
-      notifyAttempt(res);
-      return res;
-    }
-
-    const res = attachRuntimeAudioRing(targetMod, targetWorker, mergedAttachOpts);
-    const statusReason = sanitizeAudioRingReason(res && (res.statusReason || res.reason));
-    lastReason = res && res.attached ? AUDIO_RING_REASON.OK : statusReason;
-
-    if (res && res.attached && res.descriptor) {
-      clearRetryTimer();
-      pendingModule = null;
-      activeDescriptor = res.descriptor;
-      activeWorker = targetWorker;
-      retryExhausted = false;
-      notifyAttempt(res);
-      if (!res.alreadyAttached && typeof safeOpts.onAttached === 'function') {
-        try {
-          safeOpts.onAttached(res, getTelemetry());
-        } catch {
-          // Ignore callback errors.
-        }
-      }
-      return res;
-    }
-
-    pendingModule = targetMod;
-    if (
-      internalOpts.allowSchedule !== false &&
-      autoRetry &&
-      shouldRetryReason(lastReason, targetMod, mergedAttachOpts)
-    ) {
-      scheduleNextTimer();
-    } else if (lastReason === AUDIO_RING_REASON.NO_EXPORT && !retryOnNoExport) {
-      clearRetryTimer();
-    }
-    notifyAttempt(res);
-    return res;
-  }
-
-  function schedule(retryOpts) {
-    if (destroyed || activeDescriptor !== null) {
-      return getTelemetry();
-    }
-    if (retryOpts && typeof retryOpts === 'object') {
-      if (retryOpts.retryIntervalMs !== undefined || retryOpts.intervalMs !== undefined) {
-        retryIntervalMs = normalizeAudioRingRetryIntervalMs(
-          retryOpts.retryIntervalMs !== undefined
-            ? retryOpts.retryIntervalMs
-            : retryOpts.intervalMs,
-          retryIntervalMs,
-        );
-      }
-      if (retryOpts.maxRetries !== undefined) {
-        maxRetries = normalizeAudioRingMaxRetries(retryOpts.maxRetries, maxRetries);
-        if (scheduledRetries < maxRetries) {
-          retryExhausted = false;
-        }
-      }
-      if (retryOpts.immediate === true) {
-        clearRetryTimer();
-        attemptAttach(
-          retryOpts.module || null,
-          retryOpts.audioWorker || null,
-          retryOpts.attachOptions || null,
-          { isRetry: hasAttempted, allowSchedule: true },
-        );
-        return getTelemetry();
-      }
-    }
-    scheduleNextTimer();
-    return getTelemetry();
-  }
-
-  function onAudioWorkerReady(workerOverride) {
-    if (destroyed) {
-      return null;
-    }
-    if (workerOverride && typeof workerOverride.postMessage === 'function') {
-      dynamicWorker = workerOverride;
-    }
-    dynamicWorkerReady = true;
-    const targetWorker = resolveWorker(workerOverride);
-    if (targetWorker && typeof targetWorker.postMessage === 'function') {
-      resetAttachedRuntimeAudioRing(targetWorker);
-    }
-    if (activeWorker && targetWorker && activeWorker !== targetWorker) {
-      resetAttachedRuntimeAudioRing(activeWorker);
-    }
-    activeWorker = null;
-    activeDescriptor = null;
-    const targetMod = resolveModule(null);
-    if (!targetMod) {
-      return null;
-    }
-    clearRetryTimer();
-    return attemptAttach(targetMod, targetWorker, { force: true }, {
-      isRetry: hasAttempted,
-      allowSchedule: true,
-    });
-  }
-
-  function setAudioWorker(nextWorker, readyOverride) {
-    if (destroyed) {
-      return null;
-    }
-    if (activeWorker && activeWorker !== nextWorker) {
-      resetAttachedRuntimeAudioRing(activeWorker);
-      activeWorker = null;
-      activeDescriptor = null;
-    }
-    const hasPostMessage = Boolean(nextWorker && typeof nextWorker.postMessage === 'function');
-    dynamicWorker = hasPostMessage ? nextWorker : null;
-    dynamicWorkerReady =
-      readyOverride !== undefined ? Boolean(readyOverride) : hasPostMessage;
-
-    const targetMod = resolveModule(null);
-    if (!hasPostMessage || !dynamicWorkerReady) {
-      if (targetMod) {
-        pendingModule = targetMod;
-        lastReason = AUDIO_RING_REASON.WORKER_NOT_READY;
-        const mergedAttachOpts = buildAttachOptions(targetMod, null);
-        if (autoRetry && shouldRetryReason(lastReason, targetMod, mergedAttachOpts)) {
-          scheduleNextTimer();
-        }
-      }
-      return null;
-    }
-    resetAttachedRuntimeAudioRing(nextWorker);
-    if (!targetMod) {
-      return null;
-    }
-    clearRetryTimer();
-    return attemptAttach(targetMod, nextWorker, { force: true }, {
-      isRetry: hasAttempted,
-      allowSchedule: true,
-    });
-  }
-
-  function notifyGuestMilestone() {
-    if (destroyed || activeDescriptor !== null) {
-      return null;
-    }
-    const targetMod = resolveModule(null);
-    if (!targetMod) {
-      return null;
-    }
-    clearRetryTimer();
-    return attemptAttach(targetMod, null, null, {
-      isRetry: hasAttempted,
-      allowSchedule: true,
-    });
-  }
-
-  function stop() {
-    clearRetryTimer();
-  }
-
-  function reset() {
-    clearRetryTimer();
-    if (activeWorker) {
-      resetAttachedRuntimeAudioRing(activeWorker);
-    }
-    activeWorker = null;
-    activeDescriptor = null;
-    pendingModule = null;
-    boundModule =
-      typeof safeOpts.getModule === 'function'
-        ? null
-        : safeOpts.module && typeof safeOpts.module === 'object'
-          ? safeOpts.module
-          : null;
-    dynamicWorker = undefined;
-    dynamicWorkerReady = undefined;
-    retryCount = 0;
-    scheduledRetries = 0;
-    lastReason = null;
-    hasAttempted = false;
-    retryExhausted = false;
-    destroyed = false;
-  }
-
-  function destroy() {
-    clearRetryTimer();
-    if (activeWorker) {
-      resetAttachedRuntimeAudioRing(activeWorker);
-    }
-    activeWorker = null;
-    activeDescriptor = null;
-    pendingModule = null;
-    boundModule = null;
-    dynamicWorker = undefined;
-    dynamicWorkerReady = undefined;
-    destroyed = true;
-  }
-
-  return {
-    attach: (mod, workerOverride, attachOpts) =>
-      attemptAttach(mod, workerOverride, attachOpts, { isRetry: false, allowSchedule: true }),
-    probeNow: (attachOpts) => {
-      if (destroyed) {
-        return null;
-      }
-      clearRetryTimer();
-      return attemptAttach(null, null, attachOpts, {
-        isRetry: hasAttempted,
-        allowSchedule: true,
-      });
-    },
-    schedule,
-    stop,
-    reset,
-    destroy,
-    dispose: destroy,
-    onAudioWorkerReady,
-    notifyAudioWorkerReady: onAudioWorkerReady,
-    setAudioWorker,
-    notifyGuestMilestone,
-    onFirstPresent: () => notifyGuestMilestone('first_present'),
-    isAttached: () => activeDescriptor !== null,
-    getDescriptor: () => activeDescriptor,
-    getTelemetry,
-    getStats: getTelemetry,
-  };
+  return { stop() {}, reset() {}, destroy() {}, getTelemetry: () => ({ audioRingAttached: false, audioRingRetryCount: 0, audioRingLastReason: null }) };
 }
 
-/**
- * Start a bounded auto-retry poller for `_playgta6_audio_ring()` attachment (W308 / #1259).
- *
- * Accepts either `(options)` or `(moduleOrExports, targetAudioWorker, options)`.
- * Returns a controller handle with `probeNow()`, `onAudioWorkerReady()`, `setAudioWorker()`,
- * `notifyGuestMilestone()`, `getTelemetry()`, `reset()`, `stop()`, and `destroy()`/`dispose()`.
- */
-function scheduleAudioRingRetry(moduleOrOptions, targetAudioWorker, maybeOptions) {
-  let opts;
-  const looksLikeWasmMod = Boolean(
-    moduleOrOptions &&
-      typeof moduleOrOptions === 'object' &&
-      (typeof moduleOrOptions._playgta6_audio_ring === 'function' ||
-        typeof moduleOrOptions.playgta6_audio_ring === 'function' ||
-        (moduleOrOptions.asm &&
-          (typeof moduleOrOptions.asm._playgta6_audio_ring === 'function' ||
-            typeof moduleOrOptions.asm.playgta6_audio_ring === 'function')) ||
-        (moduleOrOptions.wasmExports &&
-          (typeof moduleOrOptions.wasmExports._playgta6_audio_ring === 'function' ||
-            typeof moduleOrOptions.wasmExports.playgta6_audio_ring === 'function'))),
-  );
-  if (
-    arguments.length <= 1 &&
-    moduleOrOptions &&
-    typeof moduleOrOptions === 'object' &&
-    !looksLikeWasmMod
-  ) {
-    opts = Object.assign({}, moduleOrOptions);
-  } else {
-    opts = Object.assign(
-      {},
-      maybeOptions && typeof maybeOptions === 'object' ? maybeOptions : null,
-    );
-    if (moduleOrOptions !== undefined) {
-      opts.module = moduleOrOptions;
-    }
-    if (targetAudioWorker !== undefined) {
-      opts.audioWorker = targetAudioWorker;
-    }
-  }
-  const controller = createAudioRingAttachmentController(opts);
-  if (opts.immediate !== false) {
-    controller.attach(opts.module || null, opts.audioWorker || null, opts.attachOptions || null);
-  } else {
-    controller.schedule();
-  }
-  return controller;
+function normalizeAudioContextStateValue(raw) {
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeAudioContextStateValue(raw) : null;
 }
 
-// W377 (#1028): Headed AudioWorklet SharedArrayBuffer & AudioContext state bridge helpers
-// (delegated to web/workers/loader_env_helpers.js).
-function normalizeAudioContextStateValue(value) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeAudioContextStateValue(value) : null;
-}
-
-function sanitizeAudioBridgeSampleRate(value) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioBridgeSampleRate(value) : null;
-}
-
-function sanitizeAudioBridgeChannels(value) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioBridgeChannels(value) : null;
-}
-
-function extractAudioRingSab(msg, options = {}) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.extractAudioRingSab(msg, options) : null;
-}
-
-function isGpuRingControlMessage(msg) {
-  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isGpuRingControlMessage(msg) : false;
+function extractAudioRingSab(msg) {
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.extractAudioRingSab(msg) : null;
 }
 
 function isAudioContextStateMessage(msg) {
@@ -6173,1003 +3651,39 @@ function isAudioRingSabMessage(msg) {
   return loaderEnvHelpersApi ? loaderEnvHelpersApi.isAudioRingSabMessage(msg) : false;
 }
 
-function createAudioWorkerInitPayload(msg = {}, pendingState = null) {
-  const safeMsg = msg && typeof msg === 'object' ? msg : {};
-  const pending = pendingState && typeof pendingState === 'object' ? pendingState : null;
-  const pendingAttach =
-    pending && pending.pendingRingAttach && typeof pending.pendingRingAttach === 'object'
-      ? pending.pendingRingAttach
-      : null;
-  const pendingCtx =
-    pending && pending.pendingContextState && typeof pending.pendingContextState === 'object'
-      ? pending.pendingContextState
-      : null;
-
-  const payload = { init: true };
-
-  const bootSab = extractAudioRingSab(safeMsg, { allowGenericSab: false });
-  const pendingSab =
-    (pendingAttach && isSharedArrayBuffer(pendingAttach.ringSab) ? pendingAttach.ringSab : null) ||
-    (pendingCtx && isSharedArrayBuffer(pendingCtx.ringSab) ? pendingCtx.ringSab : null);
-  const ringSab = bootSab || pendingSab;
-  if (ringSab) {
-    payload.ringSab = ringSab;
-  }
-
-  const bootSampleRate = sanitizeAudioBridgeSampleRate(
-    safeMsg.audioSampleRate !== undefined ? safeMsg.audioSampleRate : safeMsg.sampleRate,
-  );
-  const pendingSampleRate = sanitizeAudioBridgeSampleRate(
-    pendingCtx && pendingCtx.sampleRate !== undefined
-      ? pendingCtx.sampleRate
-      : pendingAttach && pendingAttach.sampleRate !== undefined
-        ? pendingAttach.sampleRate
-        : null,
-  );
-  const sampleRate = bootSampleRate !== null ? bootSampleRate : pendingSampleRate;
-  if (sampleRate !== null) {
-    payload.sampleRate = sampleRate;
-  }
-
-  const bootChannels = sanitizeAudioBridgeChannels(
-    safeMsg.audioChannels !== undefined ? safeMsg.audioChannels : safeMsg.channels,
-  );
-  const pendingChannels = sanitizeAudioBridgeChannels(
-    pendingCtx && pendingCtx.channels !== undefined
-      ? pendingCtx.channels
-      : pendingAttach && pendingAttach.channels !== undefined
-        ? pendingAttach.channels
-        : null,
-  );
-  const channels = bootChannels !== null ? bootChannels : pendingChannels;
-  if (channels !== null) {
-    payload.channels = channels;
-  }
-
-  const bootState = normalizeAudioContextStateValue(
-    safeMsg.audioOutputState !== undefined
-      ? safeMsg.audioOutputState
-      : safeMsg.audioContextState !== undefined
-        ? safeMsg.audioContextState
-        : safeMsg.outputState,
-  );
-  const pendingCtxState =
-    pendingCtx && typeof pendingCtx.outputState === 'string'
-      ? normalizeAudioContextStateValue(pendingCtx.outputState)
-      : null;
-  const pendingAttachState =
-    pendingAttach && typeof pendingAttach.outputState === 'string'
-      ? normalizeAudioContextStateValue(pendingAttach.outputState)
-      : null;
-  // Do not let a stale pre-boot `'closed'` state suppress a brand-new boot `audioSab`.
-  const usablePendingState =
-    pendingCtxState === 'closed' && bootSab !== null
-      ? null
-      : pendingCtxState || pendingAttachState;
-  const outputState = bootState || usablePendingState;
-  if (outputState !== null) {
-    payload.outputState = outputState;
-  }
-
-  if (typeof safeMsg.headless === 'boolean') {
-    payload.headless = safeMsg.headless;
-  } else if (pendingAttach && typeof pendingAttach.headless === 'boolean') {
-    payload.headless = pendingAttach.headless;
-  }
-
-  return payload;
+function createAudioWorkerInitPayload(msg = {}, extra = {}) {
+  return loaderWasmImportsApi
+    ? loaderWasmImportsApi.createAudioWorkerInitPayload(msg, extra)
+    : { init: true };
 }
 
-/**
- * Coordinates headed AudioWorklet SAB (`ringSab` / `attach-ring-sab`) and main-thread
- * `audio-context-state` forwarding from `web/loader.js` to its child `audioWorker`,
- * handling pre-boot/late-arrival ordering and teardown cleanup without steady-state
- * per-frame allocations.
- */
 function createAudioWorkerBridge(options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const onResetWorker =
-    typeof safeOpts.onResetWorker === 'function' ? safeOpts.onResetWorker : null;
-
-  let worker = null;
-  let workerReady = false;
-  let initPosted = false;
-  let destroyed = false;
-  let attachedRingSab = null;
-  let pendingRingAttach = null;
-  let pendingContextState = null;
-  let lastOutputState = null;
-  let lastSampleRate = null;
-
-  function canPostNow() {
-    return Boolean(!destroyed && worker && typeof worker.postMessage === 'function' && initPosted);
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.createAudioWorkerBridge(options);
   }
-
-  function safePost(targetWorker, payload) {
-    if (!targetWorker || typeof targetWorker.postMessage !== 'function') {
-      return false;
-    }
-    try {
-      targetWorker.postMessage(payload);
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  function buildAttachRingSabPayload(msg) {
-    const explicitAttach = Boolean(
-      msg.attachRingSab === true ||
-        msg.type === 'attach-ring-sab' ||
-        msg.type === 'attachRingSab' ||
-        msg.type === 'attach-sab' ||
-        msg.type === 'audio-sab' ||
-        msg.type === 'set-audio-sab',
-    );
-    const ringSab = extractAudioRingSab(msg, { allowGenericSab: explicitAttach });
-    if (!ringSab) {
-      return null;
-    }
-    const payload = {
-      type: 'attach-ring-sab',
-      attachRingSab: true,
-      ringSab,
-    };
-    const sampleRate = sanitizeAudioBridgeSampleRate(msg.sampleRate);
-    if (sampleRate !== null) {
-      payload.sampleRate = sampleRate;
-    }
-    const channels = sanitizeAudioBridgeChannels(msg.channels);
-    if (channels !== null) {
-      payload.channels = channels;
-    }
-    const state = normalizeAudioContextStateValue(
-      msg.outputState !== undefined
-        ? msg.outputState
-        : msg.state !== undefined
-          ? msg.state
-          : msg.audioContextState,
-    );
-    if (state !== null) {
-      payload.outputState = state;
-    }
-    if (typeof msg.headless === 'boolean') {
-      payload.headless = msg.headless;
-    }
-    if (msg.id !== undefined) {
-      payload.id = msg.id;
-    }
-    return payload;
-  }
-
-  function buildAudioContextStatePayload(msg) {
-    const rawState =
-      msg.outputState !== undefined
-        ? msg.outputState
-        : msg.state !== undefined
-          ? msg.state
-          : msg.audioContextState;
-    const outputState = normalizeAudioContextStateValue(rawState);
-    if (outputState === null) {
-      return null;
-    }
-    const payload = {
-      type: 'audio-context-state',
-      setOutputState: true,
-      outputState,
-    };
-    const sampleRate = sanitizeAudioBridgeSampleRate(msg.sampleRate);
-    if (sampleRate !== null) {
-      payload.sampleRate = sampleRate;
-    }
-    const channels = sanitizeAudioBridgeChannels(msg.channels);
-    if (channels !== null) {
-      payload.channels = channels;
-    }
-    if (outputState !== 'closed') {
-      const ringSab = extractAudioRingSab(msg, { allowGenericSab: false });
-      if (ringSab) {
-        payload.ringSab = ringSab;
-      }
-    }
-    if (typeof msg.unlockedOnGesture === 'boolean') {
-      payload.unlockedOnGesture = msg.unlockedOnGesture;
-    }
-    if (typeof msg.interrupted === 'boolean') {
-      payload.interrupted = msg.interrupted;
-    } else if (outputState === 'interrupted') {
-      payload.interrupted = true;
-    }
-    if (typeof msg.recoveredFromInterruption === 'boolean') {
-      payload.recoveredFromInterruption = msg.recoveredFromInterruption;
-    }
-    if (msg.id !== undefined) {
-      payload.id = msg.id;
-    }
-    return payload;
-  }
-
-  function applyAttachTracking(payload) {
-    attachedRingSab = payload.ringSab;
-    if (payload.sampleRate !== undefined) {
-      lastSampleRate = payload.sampleRate;
-    }
-    if (payload.outputState !== undefined) {
-      lastOutputState = payload.outputState;
-    } else if (payload.headless === true) {
-      lastOutputState = 'headless-drain';
-    } else if (!lastOutputState || lastOutputState === 'headless-drain') {
-      lastOutputState = 'active';
-    }
-  }
-
-  function applyContextStateTracking(payload) {
-    lastOutputState = payload.outputState;
-    if (payload.sampleRate !== undefined) {
-      lastSampleRate = payload.sampleRate;
-    }
-    if (payload.outputState === 'closed') {
-      attachedRingSab = null;
-      pendingRingAttach = null;
-    } else if (payload.ringSab) {
-      attachedRingSab = payload.ringSab;
-    }
-  }
-
-  function flushPendingToActiveWorker() {
-    if (!canPostNow()) {
-      return { flushedRingSab: false, flushedContextState: false };
-    }
-    let flushedRingSab = false;
-    let flushedContextState = false;
-    const queuedAttach = pendingRingAttach;
-    const queuedCtx = pendingContextState;
-    pendingRingAttach = null;
-    pendingContextState = null;
-
-    if (queuedAttach) {
-      const needsSend =
-        queuedAttach.ringSab !== attachedRingSab ||
-        queuedAttach.id !== undefined ||
-        queuedAttach.outputState !== undefined ||
-        queuedAttach.sampleRate !== undefined ||
-        queuedAttach.channels !== undefined ||
-        queuedAttach.headless !== undefined;
-      if (needsSend) {
-        if (safePost(worker, queuedAttach)) {
-          applyAttachTracking(queuedAttach);
-          flushedRingSab = true;
-        } else {
-          pendingRingAttach = queuedAttach;
-        }
-      }
-    }
-
-    if (queuedCtx) {
-      if (safePost(worker, queuedCtx)) {
-        applyContextStateTracking(queuedCtx);
-        flushedContextState = true;
-      } else {
-        pendingContextState = queuedCtx;
-      }
-    }
-
-    return { flushedRingSab, flushedContextState };
-  }
-
-  function handleAttachRingSab(msg) {
-    if (destroyed) {
-      return { forwarded: false, queued: false, reason: 'destroyed', payload: null };
-    }
-    if (!msg || typeof msg !== 'object') {
-      return { forwarded: false, queued: false, reason: 'invalid-message', payload: null };
-    }
-    const payload = buildAttachRingSabPayload(msg);
-    if (!payload) {
-      return { forwarded: false, queued: false, reason: 'invalid-ring-sab', payload: null };
-    }
-
-    if (!canPostNow()) {
-      pendingRingAttach = payload;
-      return { forwarded: false, queued: true, reason: 'worker-not-ready', payload };
-    }
-
-    const force = msg.force === true;
-    const isDuplicate =
-      !force &&
-      payload.ringSab === attachedRingSab &&
-      payload.id === undefined &&
-      payload.outputState === undefined &&
-      payload.sampleRate === undefined &&
-      payload.channels === undefined &&
-      payload.headless === undefined;
-    if (isDuplicate) {
-      return { forwarded: false, queued: false, deduplicated: true, payload };
-    }
-
-    if (!safePost(worker, payload)) {
-      pendingRingAttach = payload;
-      return { forwarded: false, queued: true, reason: 'post-message-error', payload };
-    }
-    pendingRingAttach = null;
-    applyAttachTracking(payload);
-    return { forwarded: true, queued: false, payload };
-  }
-
-  function handleAudioContextState(msg) {
-    if (destroyed) {
-      return { forwarded: false, queued: false, reason: 'destroyed', payload: null };
-    }
-    if (!msg || typeof msg !== 'object') {
-      return { forwarded: false, queued: false, reason: 'invalid-message', payload: null };
-    }
-    const payload = buildAudioContextStatePayload(msg);
-    if (!payload) {
-      const fallbackSab = extractAudioRingSab(msg, { allowGenericSab: false });
-      if (fallbackSab) {
-        return handleAttachRingSab(msg);
-      }
-      return { forwarded: false, queued: false, reason: 'invalid-state', payload: null };
-    }
-
-    if (!canPostNow()) {
-      pendingContextState = payload;
-      if (payload.outputState === 'closed') {
-        pendingRingAttach = null;
-      } else if (payload.ringSab) {
-        pendingRingAttach = {
-          type: 'attach-ring-sab',
-          attachRingSab: true,
-          ringSab: payload.ringSab,
-        };
-      }
-      lastOutputState = payload.outputState;
-      if (payload.sampleRate !== undefined) {
-        lastSampleRate = payload.sampleRate;
-      }
-      return { forwarded: false, queued: true, reason: 'worker-not-ready', payload };
-    }
-
-    if (!safePost(worker, payload)) {
-      pendingContextState = payload;
-      return { forwarded: false, queued: true, reason: 'post-message-error', payload };
-    }
-    pendingContextState = null;
-    applyContextStateTracking(payload);
-    return { forwarded: true, queued: false, payload };
-  }
-
-  function initWorker(nextWorker, bootMsg = {}) {
-    if (!nextWorker || typeof nextWorker.postMessage !== 'function') {
-      return null;
-    }
-    destroyed = false;
-    worker = nextWorker;
-    workerReady = false;
-    initPosted = false;
-    attachedRingSab = null;
-
-    const queuedAttach = pendingRingAttach;
-    const queuedCtx = pendingContextState;
-    const safeBootMsg = bootMsg && typeof bootMsg === 'object' ? bootMsg : {};
-    const bootSab = extractAudioRingSab(safeBootMsg, { allowGenericSab: false });
-    const bootExplicitState = normalizeAudioContextStateValue(
-      safeBootMsg.audioOutputState !== undefined
-        ? safeBootMsg.audioOutputState
-        : safeBootMsg.audioContextState !== undefined
-          ? safeBootMsg.audioContextState
-          : safeBootMsg.outputState,
-    );
-
-    const initPayload = createAudioWorkerInitPayload(safeBootMsg, {
-      pendingRingAttach: queuedAttach,
-      pendingContextState: queuedCtx,
-    });
-
-    // Clear pending slots and commit init state BEFORE calling postMessage so a
-    // synchronous `onmessage({ data: { ready: true } })` re-entry cannot double-flush.
-    initPosted = true;
-    pendingRingAttach = null;
-    pendingContextState = null;
-
-    if (initPayload.ringSab) {
-      attachedRingSab = initPayload.ringSab;
-    }
-    if (initPayload.outputState !== undefined) {
-      lastOutputState = initPayload.outputState;
-    } else if (initPayload.headless === true) {
-      lastOutputState = 'headless-drain';
-    } else if (initPayload.ringSab) {
-      lastOutputState = 'active';
-    } else {
-      lastOutputState = null;
-    }
-    if (initPayload.sampleRate !== undefined) {
-      lastSampleRate = initPayload.sampleRate;
-    }
-
-    const postedInit = safePost(nextWorker, initPayload);
-    if (!postedInit) {
-      initPosted = false;
-      attachedRingSab = null;
-      pendingRingAttach = queuedAttach;
-      pendingContextState = queuedCtx;
-      return null;
-    }
-
-    if (queuedAttach && queuedAttach.id !== undefined && queuedAttach.ringSab === initPayload.ringSab) {
-      safePost(nextWorker, queuedAttach);
-    }
-
-    if (
-      queuedCtx &&
-      bootExplicitState === null &&
-      !(queuedCtx.outputState === 'closed' && bootSab !== null)
-    ) {
-      const ctxToPost =
-        bootSab !== null && queuedCtx.ringSab && queuedCtx.ringSab !== bootSab
-          ? Object.assign({}, queuedCtx, { ringSab: bootSab })
-          : queuedCtx;
-      if (safePost(nextWorker, ctxToPost)) {
-        applyContextStateTracking(ctxToPost);
-      }
-    }
-
-    return initPayload;
-  }
-
-  function setWorker(nextWorker, readyOverride) {
-    if (destroyed) {
-      return false;
-    }
-    const prevWorker = worker;
-    if (prevWorker && prevWorker !== nextWorker && onResetWorker) {
-      try {
-        onResetWorker(prevWorker);
-      } catch {
-        // Ignore worker reset callback errors.
-      }
-    }
-    if (!nextWorker || typeof nextWorker.postMessage !== 'function') {
-      worker = null;
-      workerReady = false;
-      initPosted = false;
-      attachedRingSab = null;
-      return false;
-    }
-    worker = nextWorker;
-    attachedRingSab = null;
-    const isReady = readyOverride !== undefined ? Boolean(readyOverride) : true;
-    workerReady = isReady;
-    initPosted = isReady;
-    if (isReady) {
-      flushPendingToActiveWorker();
-    }
-    return true;
-  }
-
-  function onWorkerReady(readyWorker) {
-    if (destroyed) {
-      return { flushedRingSab: false, flushedContextState: false };
-    }
-    if (readyWorker && typeof readyWorker.postMessage === 'function') {
-      if (!worker) {
-        worker = readyWorker;
-      } else if (worker !== readyWorker) {
-        return { flushedRingSab: false, flushedContextState: false };
-      }
-    }
-    if (!worker) {
-      return { flushedRingSab: false, flushedContextState: false };
-    }
-    workerReady = true;
-    initPosted = true;
-    return flushPendingToActiveWorker();
-  }
-
-  function clearPending() {
-    pendingRingAttach = null;
-    pendingContextState = null;
-  }
-
-  function reset() {
-    const prevWorker = worker;
-    worker = null;
-    workerReady = false;
-    initPosted = false;
-    destroyed = false;
-    attachedRingSab = null;
-    pendingRingAttach = null;
-    pendingContextState = null;
-    lastOutputState = null;
-    lastSampleRate = null;
-    if (prevWorker && onResetWorker) {
-      try {
-        onResetWorker(prevWorker);
-      } catch {
-        // Ignore worker reset callback errors.
-      }
-    }
-  }
-
-  function destroy(destroyOpts = {}) {
-    const opts = destroyOpts && typeof destroyOpts === 'object' ? destroyOpts : {};
-    const prevWorker = worker;
-    if (opts.sendStop === true && prevWorker && typeof prevWorker.postMessage === 'function') {
-      safePost(prevWorker, { type: 'stop', stop: true });
-    }
-    reset();
-    destroyed = true;
-  }
-
-  function getState() {
-    return {
-      hasWorker: worker !== null,
-      workerReady,
-      initPosted,
-      ringSabAttached: attachedRingSab !== null,
-      outputState: lastOutputState,
-      sampleRate: lastSampleRate,
-      hasPendingRingSab: pendingRingAttach !== null,
-      hasPendingContextState: pendingContextState !== null,
-      destroyed,
-    };
-  }
-
   return {
-    initWorker,
-    setWorker,
-    onWorkerReady,
-    handleAttachRingSab,
-    handleAudioContextState,
-    flushPending: flushPendingToActiveWorker,
-    clearPending,
-    reset,
-    destroy,
-    dispose: destroy,
-    getState,
+    initWorker(worker) {
+      if (worker && typeof worker.postMessage === 'function') {
+        worker.postMessage({ init: true });
+      }
+    },
+    onWorkerReady() {},
+    handleWorkerMessage() { return false; },
+    handleAudioContextState() {},
+    handleAttachRingSab() {},
+    clearPending() {},
+    reset() {},
+    destroy() {},
+    teardown() {},
+    getState: () => ({ ringSabAttached: false, outputState: null }),
   };
 }
 
-function resolveInputStatePointerGetter(mod, explicitGetter) {
-  if (typeof explicitGetter === 'function') {
-    return explicitGetter;
-  }
-  if (!mod || typeof mod !== 'object') {
-    return null;
-  }
-  if (typeof mod._playgta6_get_input_state_ptr === 'function') {
-    return () => mod._playgta6_get_input_state_ptr();
-  }
-  if (mod.asm && typeof mod.asm.playgta6_get_input_state_ptr === 'function') {
-    return () => mod.asm.playgta6_get_input_state_ptr();
-  }
-  if (mod.wasmExports && typeof mod.wasmExports.playgta6_get_input_state_ptr === 'function') {
-    return () => mod.wasmExports.playgta6_get_input_state_ptr();
-  }
-  return null;
-}
-
-function makeInactiveInputBridgeHandle() {
-  return {
-    active: false,
-    inputStatePtr: 0,
-    syncNow() {
-      return false;
-    },
-    stop() {},
-    getStats() {
-      return {
-        active: false,
-        stopped: true,
-        inputStatePtr: 0,
-        syncCount: 0,
-        lastSrcSeq: 0,
-        lastDstSeq: 0,
-        bufferReacquires: 0,
-        waitAsyncWakeups: 0,
-        pollTicks: 0,
-      };
-    },
-  };
-}
-
-/**
- * Bridge browser `InputBridge` (`inputSab`, 40-byte `playgta6::InputState` seqlock) into the
- * Wasm64 runtime's static linear-memory `InputState` exported via `_playgta6_get_input_state_ptr`.
- *
- * - Degrades cleanly (returns an inactive no-op handle) when `inputSab` is absent or the `.wasm`
- *   build does not export `_playgta6_get_input_state_ptr` (or returns 0 / 0n).
- * - Re-acquires `Int32Array(wasmMemory.buffer, ptr, 10)` automatically whenever linear memory
- *   grows or its backing buffer is replaced.
- * - Uses `Atomics.waitAsync` (default 250 ms timeout, woken instantaneously via `Atomics.notify`)
- *   when available, paired with a lightweight periodic fallback interval (50 ms default when
- *   `waitAsync` is active, or `pollIntervalMs` when explicitly specified / `waitAsync` unavailable)
- *   so writers that omit `Atomics.notify` never miss an edge without burning loader CPU when idle.
- */
 function startInputSabBridge(options = {}) {
-  const srcBuf = options && options.inputSab ? options.inputSab : null;
-  if (!isSupportedInputBuffer(srcBuf)) {
-    return makeInactiveInputBridgeHandle();
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.startInputSabBridge(options);
   }
-
-  const mod = options && options.module && typeof options.module === 'object' ? options.module : null;
-  const ptrGetter = resolveInputStatePointerGetter(mod, options.getInputStatePtr);
-  if (!ptrGetter) {
-    return makeInactiveInputBridgeHandle();
-  }
-
-  let rawPtr;
-  try {
-    rawPtr = ptrGetter();
-  } catch {
-    return makeInactiveInputBridgeHandle();
-  }
-  if (rawPtr === null || rawPtr === undefined || rawPtr === 0 || rawPtr === 0n) {
-    return makeInactiveInputBridgeHandle();
-  }
-
-  let inputStatePtr = 0;
-  try {
-    inputStatePtr = ptrToNumber(rawPtr, 'inputStatePtr');
-  } catch {
-    return makeInactiveInputBridgeHandle();
-  }
-  if (inputStatePtr <= 0 || (inputStatePtr & 3) !== 0) {
-    return makeInactiveInputBridgeHandle();
-  }
-
-  const hasExplicitPollInterval =
-    typeof options.pollIntervalMs === 'number' &&
-    Number.isFinite(options.pollIntervalMs) &&
-    options.pollIntervalMs > 0;
-  const pollIntervalMs = hasExplicitPollInterval
-    ? Math.max(1, Math.floor(options.pollIntervalMs))
-    : DEFAULT_INPUT_BRIDGE_POLL_MS;
-  const waitAsyncTimeoutMs =
-    typeof options.waitAsyncTimeoutMs === 'number' &&
-    Number.isFinite(options.waitAsyncTimeoutMs) &&
-    options.waitAsyncTimeoutMs > 0
-      ? Math.max(1, Math.floor(options.waitAsyncTimeoutMs))
-      : Math.max(pollIntervalMs, DEFAULT_INPUT_BRIDGE_WAIT_ASYNC_TIMEOUT_MS);
-
-  const atomics =
-    options.atomicsObj !== undefined
-      ? options.atomicsObj
-      : typeof Atomics === 'object' && Atomics !== null
-        ? Atomics
-        : null;
-  const setIntervalFn =
-    options.setIntervalFn !== undefined
-      ? options.setIntervalFn
-      : typeof setInterval === 'function'
-        ? setInterval
-        : null;
-  const clearIntervalFn =
-    options.clearIntervalFn !== undefined
-      ? options.clearIntervalFn
-      : typeof clearInterval === 'function'
-        ? clearInterval
-        : null;
-
-  const isSharedSrc = isSharedArrayBufferValue(srcBuf);
-  const srcI32 = new Int32Array(srcBuf, 0, INPUT_STATE_WORDS);
-  const useSrcAtomics = canUseAtomicsOnInt32View(atomics, srcI32, isSharedSrc);
-
-  const loadSrc = (idx) => (useSrcAtomics ? atomics.load(srcI32, idx) : srcI32[idx]);
-  const exchangeSrc = (idx, val) => {
-    if (useSrcAtomics && typeof atomics.exchange === 'function') {
-      return atomics.exchange(srcI32, idx, val);
-    }
-    const prev = srcI32[idx];
-    srcI32[idx] = val | 0;
-    return prev;
-  };
-
-  function resolveWasmBuffer() {
-    const raw =
-      typeof options.getMemory === 'function'
-        ? options.getMemory()
-        : options.memory ||
-          (mod &&
-            (mod.wasmMemory ||
-              (mod.HEAPU8 && mod.HEAPU8.buffer) ||
-              (mod.HEAP32 && mod.HEAP32.buffer) ||
-              (mod.asm && mod.asm.memory) ||
-              (mod.wasmExports && mod.wasmExports.memory))) ||
-          null;
-    const buf = resolveBuffer(raw);
-    if (!buf || buf.detached || buf.byteLength < inputStatePtr + INPUT_STATE_BYTES) {
-      return null;
-    }
-    return buf;
-  }
-
-  let cachedDstBuf = null;
-  let cachedDstI32 = null;
-  let cachedDstUseAtomics = false;
-  let bufferReacquires = 0;
-
-  function acquireDstView() {
-    const buf = resolveWasmBuffer();
-    if (!buf) {
-      cachedDstBuf = null;
-      cachedDstI32 = null;
-      cachedDstUseAtomics = false;
-      return null;
-    }
-    if (buf !== cachedDstBuf || !cachedDstI32) {
-      if (cachedDstBuf !== null) {
-        bufferReacquires += 1;
-      }
-      cachedDstBuf = buf;
-      cachedDstI32 = new Int32Array(buf, inputStatePtr, INPUT_STATE_WORDS);
-      cachedDstUseAtomics = canUseAtomicsOnInt32View(
-        atomics,
-        cachedDstI32,
-        isSharedArrayBufferValue(buf),
-      );
-    }
-    return cachedDstI32;
-  }
-
-  const loadDst = (dst, idx) => (cachedDstUseAtomics ? atomics.load(dst, idx) : dst[idx]);
-  const storeDst = (dst, idx, val) => {
-    if (cachedDstUseAtomics) {
-      atomics.store(dst, idx, val | 0);
-    } else {
-      dst[idx] = val | 0;
-    }
-  };
-  const addDst = (dst, idx, delta) => {
-    if (cachedDstUseAtomics) {
-      atomics.add(dst, idx, delta | 0);
-    } else {
-      dst[idx] = (dst[idx] + delta) | 0;
-    }
-  };
-
-  // Pre-allocated 9-word payload scratch (buttons, mouse_dx, mouse_dy, 6 x f32 axes/triggers).
-  const payloadWords = new Int32Array(INPUT_STATE_WORDS - 1);
-
-  let stopped = false;
-  let hasSynced = false;
-  let lastSrcSeq = 0;
-  let dstSeq = 0;
-  let syncCount = 0;
-  let waitAsyncWakeups = 0;
-  let pollTicks = 0;
-  let waitAsyncEnabled =
-    options.useWaitAsync !== false &&
-    isSharedSrc &&
-    Boolean(atomics && typeof atomics.waitAsync === 'function');
-  let waitAsyncInFlight = false;
-  let intervalId = null;
-
-  function readConsistentSnapshot() {
-    for (let attempt = 0; attempt < INPUT_SNAPSHOT_MAX_RETRIES; attempt += 1) {
-      const seqBefore = loadSrc(0) >>> 0;
-      if ((seqBefore & 1) !== 0) {
-        continue;
-      }
-      for (let w = 1; w < INPUT_STATE_WORDS; w += 1) {
-        payloadWords[w - 1] = loadSrc(w);
-      }
-      const seqAfter = loadSrc(0) >>> 0;
-      if (seqBefore === seqAfter) {
-        return seqBefore;
-      }
-    }
-    return -1;
-  }
-
-  function hasNonZeroPayload() {
-    for (let i = 0; i < payloadWords.length; i += 1) {
-      if (payloadWords[i] !== 0) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function writeSnapshotToWasm() {
-    const dst = acquireDstView();
-    if (!dst) {
-      return false;
-    }
-
-    const existingDstSeq = loadDst(dst, 0) >>> 0;
-    const baseSeq = existingDstSeq > dstSeq ? existingDstSeq : dstSeq;
-    const oddSeq = ((baseSeq & 1) !== 0 ? baseSeq : baseSeq + 1) >>> 0;
-    const nextEvenSeq = (oddSeq + 1) >>> 0;
-
-    // Drain accumulated mouse deltas atomically from inputSab so we neither drop nor double-count.
-    const dx = payloadWords[1] !== 0 ? exchangeSrc(2, 0) : 0;
-    const dy = payloadWords[2] !== 0 ? exchangeSrc(3, 0) : 0;
-
-    // Seqlock write matching MonotonicSeq & EvenOddSeqlock in runtime/os/game_input.cpp:
-    // odd seq -> write 36-byte payload -> even seq.
-    storeDst(dst, 0, oddSeq | 0);
-    storeDst(dst, 1, payloadWords[0]);
-    if (dx !== 0) {
-      addDst(dst, 2, dx);
-    }
-    if (dy !== 0) {
-      addDst(dst, 3, dy);
-    }
-    for (let w = 4; w < INPUT_STATE_WORDS; w += 1) {
-      storeDst(dst, w, payloadWords[w - 1]);
-    }
-    storeDst(dst, 0, nextEvenSeq | 0);
-
-    dstSeq = nextEvenSeq;
-    return true;
-  }
-
-  function syncNow(force = false) {
-    if (stopped) {
-      return false;
-    }
-    const curSeq = loadSrc(0) >>> 0;
-    if (!force && hasSynced && (curSeq & 1) === 0 && curSeq === lastSrcSeq) {
-      return false;
-    }
-
-    const snapSeq = readConsistentSnapshot();
-    if (snapSeq < 0) {
-      return false;
-    }
-
-    if (!hasSynced) {
-      if (!force && snapSeq === 0 && !hasNonZeroPayload()) {
-        hasSynced = true;
-        lastSrcSeq = 0;
-        return false;
-      }
-      if (!writeSnapshotToWasm()) {
-        return false;
-      }
-      hasSynced = true;
-      lastSrcSeq = snapSeq;
-      syncCount += 1;
-      return true;
-    }
-
-    if (!force && snapSeq === lastSrcSeq) {
-      return false;
-    }
-
-    if (!writeSnapshotToWasm()) {
-      return false;
-    }
-    lastSrcSeq = snapSeq;
-    syncCount += 1;
-    return true;
-  }
-
-  function onWaitAsyncFulfilled(outcome) {
-    waitAsyncInFlight = false;
-    if (stopped) {
-      return;
-    }
-    if (outcome === 'ok') {
-      waitAsyncWakeups += 1;
-    }
-    const curSeq = (useSrcAtomics ? atomics.load(srcI32, 0) : srcI32[0]) >>> 0;
-    if (!hasSynced || curSeq !== lastSrcSeq || (curSeq & 1) !== 0) {
-      syncNow(false);
-    }
-    armWaitAsync(0);
-  }
-
-  function onWaitAsyncRejected() {
-    waitAsyncInFlight = false;
-    waitAsyncEnabled = false;
-  }
-
-  function armWaitAsync(syncDepth = 0) {
-    if (stopped || !waitAsyncEnabled || waitAsyncInFlight) {
-      return;
-    }
-    const expectedSeq = (hasSynced ? lastSrcSeq : 0) | 0;
-    let res;
-    try {
-      res = atomics.waitAsync(srcI32, 0, expectedSeq, waitAsyncTimeoutMs);
-    } catch {
-      waitAsyncEnabled = false;
-      return;
-    }
-    if (!res) {
-      return;
-    }
-    if (res.async === false) {
-      if (res.value === 'not-equal') {
-        const synced = syncNow(false);
-        if (synced && !stopped && syncDepth < 4) {
-          armWaitAsync(syncDepth + 1);
-        }
-      }
-      return;
-    }
-    if (res.value && typeof res.value.then === 'function') {
-      waitAsyncInFlight = true;
-      res.value.then(onWaitAsyncFulfilled, onWaitAsyncRejected);
-    }
-  }
-
-  // Immediate initial sync on attach, then reactive waitAsync + periodic fallback timer.
-  syncNow(false);
-  armWaitAsync(0);
-
-  const fallbackIntervalMs =
-    !hasExplicitPollInterval && waitAsyncEnabled
-      ? Math.max(pollIntervalMs, DEFAULT_INPUT_BRIDGE_WAIT_ASYNC_FALLBACK_POLL_MS)
-      : pollIntervalMs;
-
-  if (options.disableFallbackInterval !== true && typeof setIntervalFn === 'function') {
-    intervalId = setIntervalFn(() => {
-      if (stopped) {
-        return;
-      }
-      pollTicks += 1;
-      const curSeq = (useSrcAtomics ? atomics.load(srcI32, 0) : srcI32[0]) >>> 0;
-      if (hasSynced && curSeq === lastSrcSeq && (curSeq & 1) === 0) {
-        if (!waitAsyncInFlight && waitAsyncEnabled) {
-          armWaitAsync(0);
-        }
-        return;
-      }
-      syncNow(false);
-      if (!waitAsyncInFlight && waitAsyncEnabled) {
-        armWaitAsync(0);
-      }
-    }, fallbackIntervalMs);
-  }
-
-  function stop() {
-    if (stopped) {
-      return;
-    }
-    stopped = true;
-    if (intervalId !== null && typeof clearIntervalFn === 'function') {
-      try {
-        clearIntervalFn(intervalId);
-      } catch {
-        // Ignore timer cleanup errors.
-      }
-      intervalId = null;
-    }
-    if (waitAsyncInFlight && isSharedSrc && atomics && typeof atomics.notify === 'function') {
-      try {
-        atomics.notify(srcI32, 0, 1);
-      } catch {
-        // Ignore notify failures during teardown.
-      }
-    }
-    cachedDstBuf = null;
-    cachedDstI32 = null;
-    cachedDstUseAtomics = false;
-  }
-
-  return {
-    active: true,
-    inputStatePtr,
-    syncNow,
-    stop,
-    getStats() {
-      return {
-        active: !stopped,
-        stopped,
-        inputStatePtr,
-        syncCount,
-        lastSrcSeq,
-        lastDstSeq: dstSeq,
-        bufferReacquires,
-        waitAsyncWakeups,
-        pollTicks,
-      };
-    },
-  };
+  return { active: false, stop() {}, pump: () => false, getStats: () => ({ active: false }) };
 }
 
 function resolveDumpPipelinesEnabled(options = {}) {
@@ -7179,2484 +3693,168 @@ function resolveDumpPipelinesEnabled(options = {}) {
   return Boolean(options && options.dumpPipelines === true);
 }
 
-function hasControlChar(str) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.hasControlChar(str);
-  }
-  return /[\x00-\x1f\x7f]/.test(str);
-}
-
-function normalizeMemfsDumpDir(rawDir) {
-  return loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeMemfsDumpDir(rawDir)
-    : DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-}
-
-function normalizeDumpEndpoint(rawEndpoint) {
-  return loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeDumpEndpoint(rawEndpoint)
-    : DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-}
-
 function sanitizeDumpRelPath(relPath) {
   return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeDumpRelPath(relPath) : null;
 }
 
-function isFsExistsError(err) {
-  if (!err) return false;
-  if (err.code === 'EEXIST' || err.errno === 20) {
-    return true;
-  }
-  const msg = typeof err.message === 'string' ? err.message : String(err);
-  return /EEXIST|File exists/i.test(msg);
-}
-
-function isFsNotFoundError(err) {
-  if (!err) return false;
-  if (err.code === 'ENOENT' || err.errno === 44 || err.errno === 2) {
-    return true;
-  }
-  const msg = typeof err.message === 'string' ? err.message : String(err);
-  return /ENOENT|No such file/i.test(msg);
-}
-
-function toUint8ArrayCopy(raw) {
-  if (raw instanceof Uint8Array) {
-    const copy = new Uint8Array(raw.byteLength);
-    copy.set(raw);
-    return copy;
-  }
-  if (ArrayBuffer.isView(raw)) {
-    const copy = new Uint8Array(raw.byteLength);
-    copy.set(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
-    return copy;
-  }
-  if (raw instanceof ArrayBuffer) {
-    return new Uint8Array(raw.slice(0));
-  }
-  if (typeof raw === 'string') {
-    return utf8Encoder.encode(raw);
-  }
-  throw new TypeError('Unsupported FS.readFile return type');
-}
-
-function compareDumpCandidates(a, b) {
-  const aIsManifest = a.relpath === 'manifest.json';
-  const bIsManifest = b.relpath === 'manifest.json';
-  if (aIsManifest !== bIsManifest) {
-    return aIsManifest ? 1 : -1;
-  }
-  if (a.relpath < b.relpath) return -1;
-  if (a.relpath > b.relpath) return 1;
-  return 0;
-}
-
-/**
- * Opt-in Emscripten `Module.FS` `/pg6_dump` -> `POST /__pg6_dump/<relpath>` pipeline-dump syncer.
- *
- * - Disabled by default (zero overhead: no FS access, no timer, no fetch) unless
- *   `options.dumpPipelines === true` or URL search param `dumpPipelines=1|true` is present.
- * - Ensures `dumpDir` exists during `preRun` via `FS.mkdirTree` / `FS.mkdir` (ignoring `EEXIST`).
- * - Incrementally uploads new files and re-uploads updated files whose byte size changed
- *   (e.g. `manifest.json`), with bounded concurrency (`maxConcurrentUploads`).
- * - Never throws on HTTP 403/500 or network errors; increments `uploadErrors` and retries next flush.
- * - Exposes sanitized `getStats()` with zero host paths or raw shader bytes.
- */
 function createMemfsPipelineDumpSyncer(options = {}) {
-  const enabled = resolveDumpPipelinesEnabled(options);
-  const dumpDir = normalizeMemfsDumpDir(options.dumpDir);
-  const dumpEndpoint = normalizeDumpEndpoint(options.dumpEndpoint);
-  const intervalMs =
-    typeof options.intervalMs === 'number' &&
-    Number.isFinite(options.intervalMs) &&
-    options.intervalMs > 0
-      ? Math.max(10, Math.floor(options.intervalMs))
-      : DEFAULT_MEMFS_PIPELINE_DUMP_INTERVAL_MS;
-  const maxConcurrentUploads =
-    typeof options.maxConcurrentUploads === 'number' &&
-    Number.isFinite(options.maxConcurrentUploads) &&
-    options.maxConcurrentUploads >= 1
-      ? Math.floor(options.maxConcurrentUploads)
-      : DEFAULT_MEMFS_PIPELINE_DUMP_MAX_CONCURRENT_UPLOADS;
-
-  const fetchFn =
-    typeof options.fetchFn === 'function'
-      ? options.fetchFn
-      : typeof globalThis !== 'undefined' && typeof globalThis.fetch === 'function'
-        ? (url, init) => globalThis.fetch(url, init)
-        : typeof fetch === 'function'
-          ? (url, init) => fetch(url, init)
-          : null;
-  const setIntervalFn =
-    options.setIntervalFn !== undefined
-      ? options.setIntervalFn
-      : typeof setInterval === 'function'
-        ? (fn, ms) => setInterval(fn, ms)
-        : null;
-  const clearIntervalFn =
-    options.clearIntervalFn !== undefined
-      ? options.clearIntervalFn
-      : typeof clearInterval === 'function'
-        ? (id) => clearInterval(id)
-        : null;
-  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
-
-  let explicitFs = options.fs || options.FS || null;
-  const getFsFn = typeof options.getFS === 'function' ? options.getFS : null;
-  let attachedModule = options.module && typeof options.module === 'object' ? options.module : null;
-  const getModuleFn = typeof options.getModule === 'function' ? options.getModule : null;
-
-  const uploadedSizes = new Map();
-  let filesUploaded = 0;
-  let bytesUploaded = 0;
-  let uploadErrors = 0;
-  let lastFlushAtMs = null;
-  let pendingCount = 0;
-
-  let timerId = null;
-  let activeFlush = null;
-  let queuedFlush = null;
-
-  function resolveFs(fsOverride) {
-    if (fsOverride && typeof fsOverride === 'object') {
-      return fsOverride;
-    }
-    if (explicitFs && typeof explicitFs === 'object') {
-      return explicitFs;
-    }
-    if (getFsFn) {
-      try {
-        const res = getFsFn();
-        if (res && typeof res === 'object') {
-          return res;
-        }
-      } catch {
-        // Ignore getter errors.
-      }
-    }
-    if (attachedModule && attachedModule.FS && typeof attachedModule.FS === 'object') {
-      return attachedModule.FS;
-    }
-    if (getModuleFn) {
-      try {
-        const mod = getModuleFn();
-        if (mod && mod.FS && typeof mod.FS === 'object') {
-          return mod.FS;
-        }
-      } catch {
-        // Ignore getter errors.
-      }
-    }
-    return null;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createMemfsPipelineDumpSyncer(options);
   }
-
-  function getStats() {
-    return {
-      enabled,
-      filesUploaded,
-      bytesUploaded,
-      uploadErrors,
-      lastFlushAtMs,
-      pendingCount,
-    };
-  }
-
-  function setFS(fsObj) {
-    explicitFs = fsObj && typeof fsObj === 'object' ? fsObj : null;
-  }
-
-  function attachModule(mod) {
-    if (mod && typeof mod === 'object') {
-      attachedModule = mod;
-    }
-  }
-
-  function ensureDumpDir(fsOverride) {
-    if (!enabled) {
-      return false;
-    }
-    const fsObj = resolveFs(fsOverride);
-    if (!fsObj) {
-      return false;
-    }
-    try {
-      if (typeof fsObj.mkdirTree === 'function') {
-        fsObj.mkdirTree(dumpDir);
-        return true;
-      }
-      if (typeof fsObj.mkdir === 'function') {
-        const parts = dumpDir.split('/').filter(Boolean);
-        let cur = '';
-        for (let i = 0; i < parts.length; i += 1) {
-          cur += `/${parts[i]}`;
-          try {
-            fsObj.mkdir(cur);
-          } catch (err) {
-            if (!isFsExistsError(err)) {
-              throw err;
-            }
-          }
-        }
-        return true;
-      }
-    } catch (err) {
-      if (isFsExistsError(err)) {
-        return true;
-      }
-      // Directory creation failure must never crash runtime boot.
-    }
-    return false;
-  }
-
-  function isDirMode(fsObj, mode) {
-    if (typeof fsObj.isDir === 'function') {
-      return Boolean(fsObj.isDir(mode));
-    }
-    return typeof mode === 'number' && (mode & 0o170000) === 0o040000;
-  }
-
-  function isFileMode(fsObj, mode) {
-    if (typeof fsObj.isFile === 'function') {
-      return Boolean(fsObj.isFile(mode));
-    }
-    return typeof mode === 'number' && (mode & 0o170000) === 0o100000;
-  }
-
-  function collectDumpFiles(fsObj) {
-    if (
-      !fsObj ||
-      typeof fsObj.readdir !== 'function' ||
-      typeof fsObj.stat !== 'function' ||
-      typeof fsObj.readFile !== 'function'
-    ) {
-      return [];
-    }
-
-    const found = [];
-    const visitedDirs = new Set();
-
-    function walk(dirFullPath, relPrefix, depth) {
-      if (depth > MAX_MEMFS_DUMP_WALK_DEPTH) {
-        return;
-      }
-      if (visitedDirs.has(dirFullPath)) {
-        return;
-      }
-      visitedDirs.add(dirFullPath);
-
-      let entries;
-      try {
-        entries = fsObj.readdir(dirFullPath);
-      } catch (err) {
-        if (isFsNotFoundError(err)) {
-          return;
-        }
-        return;
-      }
-      if (!Array.isArray(entries)) {
-        return;
-      }
-
-      for (let i = 0; i < entries.length; i += 1) {
-        const name = entries[i];
-        if (typeof name !== 'string' || name === '.' || name === '..' || name.length === 0) {
-          continue;
-        }
-        if (
-          name.includes('/') ||
-          name.includes('\\') ||
-          name.includes('\0') ||
-          name.includes(':') ||
-          hasControlChar(name)
-        ) {
-          continue;
-        }
-        const candidateRel = relPrefix ? `${relPrefix}/${name}` : name;
-        const cleanRel = sanitizeDumpRelPath(candidateRel);
-        if (!cleanRel) {
-          continue;
-        }
-        const fullPath = `${dirFullPath}/${name}`;
-        let st;
-        try {
-          st = fsObj.stat(fullPath);
-        } catch {
-          continue;
-        }
-        if (!st || typeof st !== 'object') {
-          continue;
-        }
-        if (isDirMode(fsObj, st.mode)) {
-          walk(fullPath, cleanRel, depth + 1);
-        } else if (isFileMode(fsObj, st.mode)) {
-          const sizeBytes =
-            typeof st.size === 'number' && Number.isFinite(st.size) && st.size >= 0
-              ? Math.floor(st.size)
-              : null;
-          found.push({
-            relpath: cleanRel,
-            fullPath,
-            sizeBytes,
-          });
-        }
-      }
-    }
-
-    walk(dumpDir, '', 0);
-    found.sort(compareDumpCandidates);
-    return found;
-  }
-
-  function snapshotPendingFiles(fsObj) {
-    if (!fsObj) {
-      return [];
-    }
-    const allFiles = collectDumpFiles(fsObj);
-    const snapshotted = [];
-    for (let i = 0; i < allFiles.length; i += 1) {
-      const item = allFiles[i];
-      const prevSize = uploadedSizes.get(item.relpath);
-      if (prevSize !== undefined && item.sizeBytes !== null && prevSize === item.sizeBytes) {
-        continue;
-      }
-      const copy = {
-        relpath: item.relpath,
-        fullPath: item.fullPath,
-        sizeBytes: item.sizeBytes,
-      };
-      try {
-        const raw = fsObj.readFile(item.fullPath);
-        copy.prefetchedBytes = toUint8ArrayCopy(raw);
-      } catch {
-        copy.prefetchFailed = true;
-      }
-      snapshotted.push(copy);
-    }
-    return snapshotted;
-  }
-
-  async function runFlushPass(passOptions = {}) {
-    if (!enabled) {
-      return getStats();
-    }
-    const preSnapshotted =
-      passOptions && Array.isArray(passOptions.preSnapshottedItems)
-        ? passOptions.preSnapshottedItems
-        : null;
-    const fsObj = resolveFs();
-    if ((!fsObj && (!preSnapshotted || preSnapshotted.length === 0)) || !fetchFn) {
-      lastFlushAtMs = nowFn();
-      pendingCount = 0;
-      return getStats();
-    }
-
-    const toUpload = [];
-    const seenRelpaths = new Set();
-    if (fsObj) {
-      const allFiles = collectDumpFiles(fsObj);
-      for (let i = 0; i < allFiles.length; i += 1) {
-        const item = allFiles[i];
-        const prevSize = uploadedSizes.get(item.relpath);
-        if (prevSize !== undefined && item.sizeBytes !== null && prevSize === item.sizeBytes) {
-          continue;
-        }
-        seenRelpaths.add(item.relpath);
-        toUpload.push(item);
-      }
-    }
-    if (preSnapshotted) {
-      for (let i = 0; i < preSnapshotted.length; i += 1) {
-        const snap = preSnapshotted[i];
-        const snapSize =
-          snap.prefetchedBytes instanceof Uint8Array
-            ? snap.prefetchedBytes.byteLength
-            : snap.sizeBytes;
-        const prevSize = uploadedSizes.get(snap.relpath);
-        if (prevSize !== undefined && snapSize !== null && prevSize === snapSize) {
-          continue;
-        }
-        if (!seenRelpaths.has(snap.relpath)) {
-          seenRelpaths.add(snap.relpath);
-          toUpload.push(snap);
-        }
-      }
-      toUpload.sort(compareDumpCandidates);
-    }
-
-    if (toUpload.length === 0) {
-      pendingCount = 0;
-      lastFlushAtMs = nowFn();
-      return getStats();
-    }
-
-    const snapshotFiles = Boolean(passOptions && passOptions.snapshotFiles === true);
-    if (snapshotFiles && fsObj) {
-      // Synchronously read all pending MEMFS files before the first await so teardown/onAbort
-      // cannot lose queued files beyond maxConcurrentUploads.
-      for (let i = 0; i < toUpload.length; i += 1) {
-        const item = toUpload[i];
-        if (item.prefetchedBytes instanceof Uint8Array || item.prefetchFailed) {
-          continue;
-        }
-        try {
-          const raw = fsObj.readFile(item.fullPath);
-          item.prefetchedBytes = toUint8ArrayCopy(raw);
-        } catch {
-          item.prefetchFailed = true;
-        }
-      }
-    }
-
-    let remainingOrInFlight = toUpload.length;
-    let failedInPass = 0;
-    pendingCount = remainingOrInFlight;
-    let cursor = 0;
-
-    async function uploadOne(item) {
-      let bytes;
-      if (item.prefetchedBytes instanceof Uint8Array) {
-        bytes = item.prefetchedBytes;
-      } else if (item.prefetchFailed) {
-        uploadErrors += 1;
-        failedInPass += 1;
-        remainingOrInFlight = Math.max(0, remainingOrInFlight - 1);
-        pendingCount = remainingOrInFlight + failedInPass;
-        return;
-      } else {
-        try {
-          const raw = fsObj.readFile(item.fullPath);
-          bytes = toUint8ArrayCopy(raw);
-        } catch {
-          uploadErrors += 1;
-          failedInPass += 1;
-          remainingOrInFlight = Math.max(0, remainingOrInFlight - 1);
-          pendingCount = remainingOrInFlight + failedInPass;
-          return;
-        }
-      }
-
-      const actualSize = bytes.byteLength;
-      if (item.sizeBytes === null && uploadedSizes.get(item.relpath) === actualSize) {
-        remainingOrInFlight = Math.max(0, remainingOrInFlight - 1);
-        pendingCount = remainingOrInFlight + failedInPass;
-        return;
-      }
-
-      const encodedRel = item.relpath
-        .split('/')
-        .map((seg) => encodeURIComponent(seg))
-        .join('/');
-      const url = `${dumpEndpoint}${encodedRel}`;
-
-      try {
-        const resp = await fetchFn(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: bytes,
-        });
-        const ok = Boolean(
-          resp &&
-            resp.ok !== false &&
-            (typeof resp.status !== 'number' || (resp.status >= 200 && resp.status < 300)),
-        );
-        // Drain the small JSON response body to EOF so HTTP/1.1 keep-alive returns the TCP
-        // socket to Chrome's idle pool instead of tearing it down on GC and exhausting
-        // Windows's 16,384 ephemeral TCP ports during large pipeline dumps (#663, #1077).
-        if (resp && !resp.bodyUsed) {
-          try {
-            if (typeof resp.arrayBuffer === 'function') {
-              await resp.arrayBuffer();
-            } else if (typeof resp.text === 'function') {
-              await resp.text();
-            } else if (resp.body && typeof resp.body.cancel === 'function') {
-              await resp.body.cancel();
-            }
-          } catch {
-            try {
-              if (resp.body && typeof resp.body.cancel === 'function') {
-                await resp.body.cancel();
-              }
-            } catch {
-              // Ignore response body cleanup errors on aborted or mocked streams.
-            }
-          }
-        }
-        if (!ok) {
-          uploadErrors += 1;
-          failedInPass += 1;
-        } else {
-          uploadedSizes.set(item.relpath, actualSize);
-          filesUploaded += 1;
-          bytesUploaded += actualSize;
-        }
-      } catch {
-        uploadErrors += 1;
-        failedInPass += 1;
-      } finally {
-        remainingOrInFlight = Math.max(0, remainingOrInFlight - 1);
-        pendingCount = remainingOrInFlight + failedInPass;
-      }
-    }
-
-    const workerCount = Math.min(maxConcurrentUploads, toUpload.length);
-    const workers = [];
-    for (let w = 0; w < workerCount; w += 1) {
-      workers.push(
-        (async () => {
-          while (cursor < toUpload.length) {
-            const idx = cursor;
-            cursor += 1;
-            await uploadOne(toUpload[idx]);
-          }
-        })(),
-      );
-    }
-
-    await Promise.all(workers);
-    lastFlushAtMs = nowFn();
-    return getStats();
-  }
-
-  function startFlushPass(passOptions) {
-    const p = runFlushPass(passOptions).finally(() => {
-      if (activeFlush === p) {
-        activeFlush = null;
-      }
-    });
-    activeFlush = p;
-    return p;
-  }
-
-  let queuedSnapshotFiles = false;
-  let queuedPreSnapshottedByRelpath = null;
-
-  function mergePreSnapshottedItems(items) {
-    if (!Array.isArray(items) || items.length === 0) {
-      return;
-    }
-    if (!queuedPreSnapshottedByRelpath) {
-      queuedPreSnapshottedByRelpath = new Map();
-    }
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i];
-      if (!item || !item.relpath) {
-        continue;
-      }
-      const existing = queuedPreSnapshottedByRelpath.get(item.relpath);
-      if (
-        !existing ||
-        item.prefetchedBytes instanceof Uint8Array ||
-        !(existing.prefetchedBytes instanceof Uint8Array)
-      ) {
-        queuedPreSnapshottedByRelpath.set(item.relpath, item);
-      }
-    }
-  }
-
-  function flush(flushOptions) {
-    if (!enabled) {
-      return Promise.resolve(getStats());
-    }
-    const wantsSnapshot = Boolean(flushOptions && flushOptions.snapshotFiles === true);
-    if (!activeFlush) {
-      return startFlushPass(wantsSnapshot ? { snapshotFiles: true } : undefined);
-    }
-    if (wantsSnapshot) {
-      queuedSnapshotFiles = true;
-      const fsObj = resolveFs();
-      if (fsObj) {
-        mergePreSnapshottedItems(snapshotPendingFiles(fsObj));
-      }
-    }
-    if (!queuedFlush) {
-      queuedFlush = activeFlush.then(() => {
-        const nextSnapshot = queuedSnapshotFiles;
-        const nextPreSnapshotted = queuedPreSnapshottedByRelpath
-          ? Array.from(queuedPreSnapshottedByRelpath.values())
-          : null;
-        queuedSnapshotFiles = false;
-        queuedPreSnapshottedByRelpath = null;
-        queuedFlush = null;
-        return startFlushPass(
-          nextSnapshot || (nextPreSnapshotted && nextPreSnapshotted.length > 0)
-            ? {
-                snapshotFiles: nextSnapshot,
-                preSnapshottedItems: nextPreSnapshotted,
-              }
-            : undefined,
-        );
-      });
-    }
-    return queuedFlush;
-  }
-
-  function clearTimer() {
-    if (timerId !== null && typeof clearIntervalFn === 'function') {
-      try {
-        clearIntervalFn(timerId);
-      } catch {
-        // Ignore timer cleanup errors.
-      }
-      timerId = null;
-    }
-  }
-
-  function start(modOrFs) {
-    if (!enabled) {
-      return false;
-    }
-    if (modOrFs && typeof modOrFs === 'object') {
-      if (modOrFs.FS && typeof modOrFs.FS === 'object') {
-        attachModule(modOrFs);
-      } else if (typeof modOrFs.readdir === 'function' || typeof modOrFs.mkdir === 'function') {
-        setFS(modOrFs);
-      }
-    }
-    ensureDumpDir();
-    if (timerId === null && typeof setIntervalFn === 'function') {
-      timerId = setIntervalFn(() => {
-        flush().catch(() => {});
-      }, intervalMs);
-    }
-    return true;
-  }
-
-  function stop() {
-    clearTimer();
-    if (!enabled) {
-      return Promise.resolve(getStats());
-    }
-    return flush({ snapshotFiles: true });
-  }
-
+  const emptyStats = () => ({
+    enabled: false,
+    filesUploaded: 0,
+    bytesUploaded: 0,
+    uploadErrors: 0,
+    lastFlushAtMs: null,
+    pendingCount: 0,
+  });
   return {
-    enabled,
-    start,
-    stop,
-    flush,
-    ensureDumpDir,
-    attachModule,
-    setFS,
-    getStats,
+    enabled: false,
+    start: () => false,
+    stop: () => Promise.resolve(emptyStats()),
+    flush: () => Promise.resolve(emptyStats()),
+    ensureDumpDir: () => false,
+    attachModule() {},
+    setFS() {},
+    getStats: emptyStats,
   };
 }
 
-/**
- * Safely reads a NUL-terminated UTF-8 C string from Wasm linear memory.
- * Handles both Wasm64 (`BigInt`) and Wasm32 (`Number`) pointers as well as
- * `SharedArrayBuffer`-backed pthread heaps (copies out before `TextDecoder.decode`).
- */
 function readWasmCString(mod, rawPtr, maxBytes = MAX_WASM_CSTRING_BYTES) {
-  if (!mod || typeof mod !== 'object' || rawPtr === null || rawPtr === undefined) {
-    return '';
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.readWasmCString(mod, rawPtr, maxBytes);
   }
+  if (!mod || typeof mod !== 'object' || rawPtr === null || rawPtr === undefined) return '';
   let ptr;
   try {
     ptr = ptrToNumber(rawPtr, 'wasmCStringPtr');
   } catch {
     return '';
   }
-  if (!Number.isSafeInteger(ptr) || ptr <= 0) {
-    return '';
-  }
-  let heapU8 = null;
-  if (mod.HEAPU8 instanceof Uint8Array) {
-    heapU8 = mod.HEAPU8;
-  } else {
-    const buf = resolveBuffer(mod.wasmMemory || mod.memory);
-    if (buf) {
-      heapU8 = new Uint8Array(buf);
-    }
-  }
+  if (!Number.isSafeInteger(ptr) || ptr <= 0) return '';
+  const heapU8 =
+    mod.HEAPU8 instanceof Uint8Array
+      ? mod.HEAPU8
+      : (() => {
+          const b = resolveBuffer(mod.wasmMemory || mod.memory);
+          return b ? new Uint8Array(b) : null;
+        })();
   if (heapU8 && ptr < heapU8.byteLength) {
-    const cap =
-      typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
-        ? Math.floor(maxBytes)
-        : MAX_WASM_CSTRING_BYTES;
-    const limit = Math.min(heapU8.byteLength, ptr + cap);
+    const limit = Math.min(heapU8.byteLength, ptr + maxBytes);
     let end = ptr;
-    while (end < limit && heapU8[end] !== 0) {
-      end += 1;
-    }
-    if (end <= ptr) {
-      return '';
-    }
+    while (end < limit && heapU8[end] !== 0) end += 1;
+    if (end <= ptr) return '';
     const copy = new Uint8Array(end - ptr);
     copy.set(heapU8.subarray(ptr, end));
     return utf8Decoder.decode(copy);
   }
-  if (typeof mod.UTF8ToString === 'function') {
-    try {
-      const str = mod.UTF8ToString(ptr);
-      return typeof str === 'string' ? str : '';
-    } catch {
-      return '';
-    }
-  }
-  return '';
+  return typeof mod.UTF8ToString === 'function' ? String(mod.UTF8ToString(ptr) || '') : '';
 }
 
-function parseStorageGeneration(raw) {
-  if (typeof raw === 'bigint') {
-    return raw >= 0n ? raw : null;
-  }
-  if (typeof raw === 'number' && Number.isFinite(raw) && Number.isInteger(raw) && raw >= 0) {
-    return BigInt(raw);
-  }
-  return null;
-}
-
-function resolveStorageExports(mod) {
-  if (!mod || typeof mod !== 'object') {
-    return null;
-  }
-  const getGeneration =
-    typeof mod._playgta6_storage_generation === 'function'
-      ? mod._playgta6_storage_generation
-      : typeof mod.playgta6_storage_generation === 'function'
-        ? mod.playgta6_storage_generation
-        : mod.asm && typeof mod.asm.playgta6_storage_generation === 'function'
-          ? mod.asm.playgta6_storage_generation
-          : mod.asm && typeof mod.asm._playgta6_storage_generation === 'function'
-            ? mod.asm._playgta6_storage_generation
-            : null;
-  const takeChanged =
-    typeof mod._playgta6_storage_take_changed === 'function'
-      ? mod._playgta6_storage_take_changed
-      : typeof mod.playgta6_storage_take_changed === 'function'
-        ? mod.playgta6_storage_take_changed
-        : mod.asm && typeof mod.asm.playgta6_storage_take_changed === 'function'
-          ? mod.asm.playgta6_storage_take_changed
-          : mod.asm && typeof mod.asm._playgta6_storage_take_changed === 'function'
-            ? mod.asm._playgta6_storage_take_changed
-            : null;
-  if (!getGeneration || !takeChanged) {
-    return null;
-  }
-  return { getGeneration, takeChanged };
-}
-
-function normalizeSaveSyncPath(rawPath) {
-  if (typeof rawPath !== 'string') {
-    return null;
-  }
-  const trimmed = rawPath.trim();
-  if (!trimmed || trimmed.includes('\\') || trimmed.includes('\0') || hasControlChar(trimmed)) {
-    return null;
-  }
-  const withLeadingSlash = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  const rawSegments = withLeadingSlash.split('/');
-  const cleanSegments = [];
-  for (let i = 0; i < rawSegments.length; i += 1) {
-    const seg = rawSegments[i];
-    if (!seg) {
-      continue;
-    }
-    if (seg === '.' || seg === '..') {
-      return null;
-    }
-    cleanSegments.push(seg);
-  }
-  if (cleanSegments.length < 2 || cleanSegments[0] !== 'userdata') {
-    return null;
-  }
-  return `/${cleanSegments.join('/')}`;
-}
-
-function isTransientSaveEntryName(name) {
-  return (
-    name.startsWith('.tmp-') ||
-    name.startsWith('.new-') ||
-    name.startsWith('.old-')
-  );
-}
-
-function extractFsStatMtimeMs(st, fallbackNowMs) {
-  if (st && st.mtime instanceof Date) {
-    const t = st.mtime.getTime();
-    if (Number.isFinite(t) && t >= 0) {
-      return t;
-    }
-  } else if (st && typeof st.mtime === 'number' && Number.isFinite(st.mtime) && st.mtime >= 0) {
-    return st.mtime;
-  }
-  return fallbackNowMs;
-}
-
-/**
- * Non-blocking browser savegame persistence controller (#663 / #1605).
- *
- * Polls `playgta6_storage_generation()` on a timer and on explicit flush requests
- * (`visibilitychange` / `pagehide` / `beforeunload` / `onExit`), drains changed
- * container directories via `playgta6_storage_take_changed()`, snapshots Emscripten
- * MEMFS synchronously, and serializes writes/deletes into `UserdataStore` (IndexedDB).
- */
 function createSaveSyncController(options = {}) {
-  const store =
-    options.userdataStore && typeof options.userdataStore === 'object'
-      ? options.userdataStore
-      : null;
-  const intervalMs =
-    typeof options.intervalMs === 'number' &&
-    Number.isFinite(options.intervalMs) &&
-    options.intervalMs > 0
-      ? Math.max(10, Math.floor(options.intervalMs))
-      : DEFAULT_SAVE_SYNC_INTERVAL_MS;
-  const reportFn = typeof options.reportFn === 'function' ? options.reportFn : null;
-  const setIntervalFn =
-    options.setIntervalFn !== undefined
-      ? options.setIntervalFn
-      : typeof setInterval === 'function'
-        ? (fn, ms) => setInterval(fn, ms)
-        : null;
-  const clearIntervalFn =
-    options.clearIntervalFn !== undefined
-      ? options.clearIntervalFn
-      : typeof clearInterval === 'function'
-        ? (id) => clearInterval(id)
-        : null;
-  const nowFn = typeof options.nowFn === 'function' ? options.nowFn : () => Date.now();
-
-  let explicitFs = options.fs || options.FS || null;
-  const getFsFn = typeof options.getFS === 'function' ? options.getFS : null;
-  let attachedModule = options.module && typeof options.module === 'object' ? options.module : null;
-  const getModuleFn = typeof options.getModule === 'function' ? options.getModule : null;
-
-  let timerId = null;
-  let activeFlushPromise = null;
-  let lastPersistedGeneration = 0n;
-  let latestCapturedGeneration = 0n;
-  let queuedTargetGeneration = 0n;
-  const queuedSnapshots = new Map();
-  const retryPaths = new Set();
-
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.createSaveSyncController(options);
+  }
+  // Minimal bare-VM fallback when importScripts cannot load loader_asset_manifest.js.
+  const store = options.userdataStore && typeof options.userdataStore === 'object' ? options.userdataStore : null;
+  let attachedMod = options.module && typeof options.module === 'object' ? options.module : null;
+  let lastGen = 0n;
   let persistedFiles = 0;
-  let deletedFiles = 0;
   let flushCount = 0;
-  let errorCount = 0;
   let lastFlushAtMs = null;
-
-  function resolveModule(modOverride) {
-    if (modOverride && typeof modOverride === 'object') {
-      return modOverride;
-    }
-    if (attachedModule && typeof attachedModule === 'object') {
-      return attachedModule;
-    }
-    if (getModuleFn) {
-      try {
-        const mod = getModuleFn();
-        if (mod && typeof mod === 'object') {
-          return mod;
-        }
-      } catch {
-        // Ignore getter errors.
-      }
-    }
-    return null;
-  }
-
-  function resolveFs(mod) {
-    if (explicitFs && typeof explicitFs === 'object') {
-      return explicitFs;
-    }
-    if (getFsFn) {
-      try {
-        const res = getFsFn();
-        if (res && typeof res === 'object') {
-          return res;
-        }
-      } catch {
-        // Ignore getter errors.
-      }
-    }
-    if (mod && mod.FS && typeof mod.FS === 'object') {
-      return mod.FS;
-    }
-    return null;
-  }
-
-  function isDirMode(fsObj, mode) {
-    if (typeof fsObj.isDir === 'function') {
-      return Boolean(fsObj.isDir(mode));
-    }
-    return typeof mode === 'number' && (mode & 0o170000) === 0o040000;
-  }
-
-  function isFileMode(fsObj, mode) {
-    if (typeof fsObj.isFile === 'function') {
-      return Boolean(fsObj.isFile(mode));
-    }
-    return typeof mode === 'number' && (mode & 0o170000) === 0o100000;
-  }
-
-  function snapshotTargetPath(fsObj, targetPath, fallbackNowMs) {
+  const getStats = () => ({
+    active: false,
+    lastPersistedGeneration: lastGen.toString(),
+    persistedFiles,
+    deletedFiles: 0,
+    flushCount,
+    errorCount: 0,
+    pendingPaths: 0,
+    lastFlushAtMs,
+  });
+  const walkAndSave = async (fsObj, targetPath) => {
     let st;
-    try {
-      st = fsObj.stat(targetPath);
-    } catch (err) {
-      if (isFsNotFoundError(err)) {
-        return { kind: 'deleted', path: targetPath };
-      }
-      return { kind: 'error', path: targetPath };
+    try { st = fsObj.stat(targetPath); } catch { return; }
+    if (!st) return;
+    if (typeof fsObj.isFile === 'function' ? fsObj.isFile(st.mode) : (st.mode & 0o170000) === 0o100000) {
+      const raw = fsObj.readFile(targetPath);
+      const bytes = raw instanceof Uint8Array ? new Uint8Array(raw) : new Uint8Array(0);
+      await store.saveFile(targetPath, bytes, Date.now());
+      persistedFiles += 1;
+      return;
     }
-    if (!st || typeof st !== 'object') {
-      return { kind: 'error', path: targetPath };
+    const entries = fsObj.readdir(targetPath);
+    if (!Array.isArray(entries)) return;
+    for (let i = 0; i < entries.length; i += 1) {
+      const name = entries[i];
+      if (!name || name === '.' || name === '..') continue;
+      await walkAndSave(fsObj, `${targetPath}/${name}`);
     }
-    if (isFileMode(fsObj, st.mode)) {
-      try {
-        const raw = fsObj.readFile(targetPath);
-        return {
-          kind: 'file',
-          path: targetPath,
-          bytes: toUint8ArrayCopy(raw),
-          mtime: extractFsStatMtimeMs(st, fallbackNowMs),
-        };
-      } catch {
-        return { kind: 'error', path: targetPath };
-      }
+  };
+  const pollAndPersist = async (pollOpts = {}) => {
+    const mod = (pollOpts && pollOpts.module) || attachedMod;
+    if (!store || !mod || !mod.FS) return getStats();
+    const getGen = mod._playgta6_storage_generation || mod.playgta6_storage_generation;
+    const takeChanged = mod._playgta6_storage_take_changed || mod.playgta6_storage_take_changed;
+    if (typeof getGen !== 'function' || typeof takeChanged !== 'function') return getStats();
+    const rawGen = getGen();
+    const gen = typeof rawGen === 'bigint' ? rawGen : BigInt(rawGen || 0);
+    if (gen === lastGen) return getStats();
+    const text = readWasmCString(mod, takeChanged());
+    const paths = text ? text.split('\n').map((s) => s.trim()).filter(Boolean) : [];
+    for (let i = 0; i < paths.length; i += 1) {
+      await walkAndSave(mod.FS, paths[i]);
     }
-    if (!isDirMode(fsObj, st.mode)) {
-      return { kind: 'deleted', path: targetPath };
-    }
-
-    const files = [];
-    const visitedDirs = new Set();
-    let readErrors = 0;
-
-    function walk(dirPath, depth) {
-      if (depth > MAX_SAVE_SYNC_WALK_DEPTH || visitedDirs.has(dirPath)) {
-        return;
-      }
-      visitedDirs.add(dirPath);
-      let entries;
-      try {
-        entries = fsObj.readdir(dirPath);
-      } catch (err) {
-        if (!isFsNotFoundError(err)) {
-          readErrors += 1;
-        }
-        return;
-      }
-      if (!Array.isArray(entries)) {
-        return;
-      }
-      for (let i = 0; i < entries.length; i += 1) {
-        const name = entries[i];
-        if (
-          typeof name !== 'string' ||
-          name.length === 0 ||
-          name === '.' ||
-          name === '..' ||
-          isTransientSaveEntryName(name)
-        ) {
-          continue;
-        }
-        const candidatePath = normalizeSaveSyncPath(`${dirPath}/${name}`);
-        if (!candidatePath) {
-          continue;
-        }
-        let childStat;
-        try {
-          childStat = fsObj.stat(candidatePath);
-        } catch (err) {
-          if (!isFsNotFoundError(err)) {
-            readErrors += 1;
-          }
-          continue;
-        }
-        if (!childStat || typeof childStat !== 'object') {
-          continue;
-        }
-        if (isDirMode(fsObj, childStat.mode)) {
-          walk(candidatePath, depth + 1);
-        } else if (isFileMode(fsObj, childStat.mode)) {
-          try {
-            const raw = fsObj.readFile(candidatePath);
-            files.push({
-              path: candidatePath,
-              bytes: toUint8ArrayCopy(raw),
-              mtime: extractFsStatMtimeMs(childStat, fallbackNowMs),
-            });
-          } catch {
-            readErrors += 1;
-          }
-        }
-      }
-    }
-
-    walk(targetPath, 0);
-    files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-    return {
-      kind: 'dir',
-      path: targetPath,
-      files,
-      readErrors,
-    };
-  }
-
-  function captureDirtySnapshotFromModule(modOverride) {
-    if (!store) {
-      return { captured: false };
-    }
-    const mod = resolveModule(modOverride);
-    const fsObj = resolveFs(mod);
-    const storageExports = resolveStorageExports(mod);
-    if (!mod || !fsObj || !storageExports) {
-      return { captured: false };
-    }
-
-    let rawGen;
-    try {
-      rawGen = storageExports.getGeneration();
-    } catch {
-      return { captured: false };
-    }
-    const gen = parseStorageGeneration(rawGen);
-    if (gen === null) {
-      return { captured: false };
-    }
-
-    const genAdvanced = gen !== latestCapturedGeneration;
-    if (!genAdvanced && retryPaths.size === 0) {
-      return { captured: false, gen };
-    }
-
-    const pathsToSnapshot = new Set();
-    if (retryPaths.size > 0) {
-      for (const retryPath of retryPaths) {
-        pathsToSnapshot.add(retryPath);
-      }
-      retryPaths.clear();
-    }
-
-    if (genAdvanced) {
-      let rawChangedPtr;
-      try {
-        rawChangedPtr = storageExports.takeChanged();
-      } catch {
-        for (const p of pathsToSnapshot) {
-          retryPaths.add(p);
-        }
-        return { captured: false, gen };
-      }
-      const changedText = readWasmCString(mod, rawChangedPtr);
-      if (changedText) {
-        const lines = changedText.split('\n');
-        for (let i = 0; i < lines.length; i += 1) {
-          const normalized = normalizeSaveSyncPath(lines[i]);
-          if (normalized) {
-            pathsToSnapshot.add(normalized);
-          }
-        }
-      }
-      latestCapturedGeneration = gen;
-      if (gen > queuedTargetGeneration) {
-        queuedTargetGeneration = gen;
-      }
-    }
-
-    const fallbackNow = nowFn();
-    for (const targetPath of pathsToSnapshot) {
-      const snap = snapshotTargetPath(fsObj, targetPath, fallbackNow);
-      queuedSnapshots.set(targetPath, snap);
-    }
-
-    return { captured: true, gen };
-  }
-
-  async function listExistingKeysWithPrefix(prefix) {
-    if (typeof store.listByPrefix === 'function') {
-      const listed = await store.listByPrefix(prefix);
-      return Array.isArray(listed) ? listed : [];
-    }
-    if (typeof store.listFiles === 'function') {
-      const all = await store.listFiles();
-      if (!Array.isArray(all)) {
-        return [];
-      }
-      const out = [];
-      for (let i = 0; i < all.length; i += 1) {
-        const item = all[i];
-        const key = typeof item === 'string' ? item : item && typeof item.path === 'string' ? item.path : null;
-        if (key && key.startsWith(prefix)) {
-          out.push(key);
-        }
-      }
-      return out;
-    }
-    return [];
-  }
-
-  async function hasExactStoredFile(filePath) {
-    if (typeof store.getMetadata === 'function') {
-      const meta = await store.getMetadata(filePath);
-      return Boolean(meta);
-    }
-    if (typeof store.getFile === 'function') {
-      const file = await store.getFile(filePath);
-      return Boolean(file);
-    }
-    if (typeof store.listFiles === 'function') {
-      const all = await store.listFiles();
-      if (Array.isArray(all)) {
-        for (let i = 0; i < all.length; i += 1) {
-          const item = all[i];
-          const key = typeof item === 'string' ? item : item && typeof item.path === 'string' ? item.path : null;
-          if (key === filePath) {
-            return true;
-          }
-        }
-      }
-    }
-    return false;
-  }
-
-  async function persistSnapshotBatch(batch) {
-    let savedCount = 0;
-    let deletedCount = 0;
-    const failedPaths = [];
-
-    for (let i = 0; i < batch.length; i += 1) {
-      const entry = batch[i];
-      if (!entry || !entry.path) {
-        continue;
-      }
-      if (entry.kind === 'error') {
-        failedPaths.push(entry.path);
-        continue;
-      }
-
-      try {
-        if (entry.kind === 'file') {
-          await store.saveFile(entry.path, entry.bytes, entry.mtime);
-          savedCount += 1;
-        } else if (entry.kind === 'dir') {
-          let entryFailed = entry.readErrors > 0;
-          const livePaths = new Set();
-          for (let j = 0; j < entry.files.length; j += 1) {
-            const file = entry.files[j];
-            livePaths.add(file.path);
-            try {
-              await store.saveFile(file.path, file.bytes, file.mtime);
-              savedCount += 1;
-            } catch {
-              entryFailed = true;
-            }
-          }
-          if (!entryFailed && typeof store.deleteFile === 'function') {
-            const prefix = `${entry.path}/`;
-            const existingKeys = await listExistingKeysWithPrefix(prefix);
-            for (let j = 0; j < existingKeys.length; j += 1) {
-              const key = existingKeys[j];
-              if (!livePaths.has(key)) {
-                await store.deleteFile(key);
-                deletedCount += 1;
-              }
-            }
-          }
-          if (entryFailed) {
-            failedPaths.push(entry.path);
-          }
-        } else if (entry.kind === 'deleted') {
-          const prefix = `${entry.path}/`;
-          if (typeof store.deletePrefix === 'function') {
-            const removed = await store.deletePrefix(prefix);
-            if (typeof removed === 'number' && Number.isFinite(removed) && removed > 0) {
-              deletedCount += removed;
-            }
-          } else if (typeof store.deleteFile === 'function') {
-            const existingKeys = await listExistingKeysWithPrefix(prefix);
-            for (let j = 0; j < existingKeys.length; j += 1) {
-              await store.deleteFile(existingKeys[j]);
-              deletedCount += 1;
-            }
-          }
-          if (typeof store.deleteFile === 'function' && (await hasExactStoredFile(entry.path))) {
-            await store.deleteFile(entry.path);
-            deletedCount += 1;
-          }
-        }
-      } catch {
-        failedPaths.push(entry.path);
-      }
-    }
-
-    return { savedCount, deletedCount, failedPaths };
-  }
-
-  function getStats() {
-    return {
-      active: timerId !== null,
-      lastPersistedGeneration: lastPersistedGeneration.toString(),
-      persistedFiles,
-      deletedFiles,
-      flushCount,
-      errorCount,
-      pendingPaths: queuedSnapshots.size + retryPaths.size,
-      lastFlushAtMs,
-    };
-  }
-
-  async function drainUntilClean() {
-    try {
-      while (true) {
-        captureDirtySnapshotFromModule();
-        if (queuedSnapshots.size === 0) {
-          if (queuedTargetGeneration > lastPersistedGeneration && retryPaths.size === 0) {
-            lastPersistedGeneration = queuedTargetGeneration;
-          }
-          break;
-        }
-        const batch = Array.from(queuedSnapshots.values());
-        const batchGen = queuedTargetGeneration;
-        queuedSnapshots.clear();
-
-        const res = await persistSnapshotBatch(batch);
-        lastFlushAtMs = nowFn();
-        flushCount += 1;
-        persistedFiles += res.savedCount;
-        deletedFiles += res.deletedCount;
-
-        if (res.failedPaths.length > 0) {
-          errorCount += res.failedPaths.length;
-          for (let i = 0; i < res.failedPaths.length; i += 1) {
-            retryPaths.add(res.failedPaths[i]);
-          }
-          break;
-        }
-
-        if (batchGen > lastPersistedGeneration) {
-          lastPersistedGeneration = batchGen;
-        }
-
-        if (reportFn && (res.savedCount > 0 || res.deletedCount > 0)) {
-          try {
-            const detail =
-              res.deletedCount > 0
-                ? `userdata persisted ${res.savedCount} files (${res.deletedCount} deleted), generation ${lastPersistedGeneration}`
-                : `userdata persisted ${res.savedCount} files, generation ${lastPersistedGeneration}`;
-            reportFn(detail);
-          } catch {
-            // Save sync telemetry must never break persistence.
-          }
-        }
-      }
-    } finally {
-      activeFlushPromise = null;
-    }
+    lastGen = gen;
+    flushCount += 1;
+    lastFlushAtMs = Date.now();
     return getStats();
-  }
-
-  function pollAndPersist(pollOpts = {}) {
-    if (!store) {
-      return Promise.resolve(getStats());
-    }
-    if (pollOpts && pollOpts.module && typeof pollOpts.module === 'object') {
-      attachedModule = pollOpts.module;
-    }
-    // Always snapshot synchronously before awaiting so callers (including teardown/pagehide)
-    // capture the latest MEMFS bytes immediately and coalesce into the active drain loop.
-    captureDirtySnapshotFromModule(pollOpts && pollOpts.module);
-    if (activeFlushPromise) {
-      return activeFlushPromise;
-    }
-    if (
-      queuedSnapshots.size === 0 &&
-      retryPaths.size === 0 &&
-      queuedTargetGeneration <= lastPersistedGeneration
-    ) {
-      return Promise.resolve(getStats());
-    }
-    activeFlushPromise = drainUntilClean();
-    return activeFlushPromise;
-  }
-
-  function attachModule(mod) {
-    if (mod && typeof mod === 'object') {
-      attachedModule = mod;
-    }
-  }
-
-  function setFS(fsObj) {
-    explicitFs = fsObj && typeof fsObj === 'object' ? fsObj : null;
-  }
-
-  function clearTimer() {
-    if (timerId !== null) {
-      if (clearIntervalFn) {
-        try {
-          clearIntervalFn(timerId);
-        } catch {
-          // Ignore timer cleanup errors.
-        }
-      }
-      timerId = null;
-    }
-  }
-
-  function start(modOverride) {
-    if (!store) {
-      return false;
-    }
-    if (modOverride && typeof modOverride === 'object') {
-      attachedModule = modOverride;
-    }
-    if (timerId === null && setIntervalFn) {
-      timerId = setIntervalFn(() => {
-        pollAndPersist().catch(() => {});
-      }, intervalMs);
-    }
-    pollAndPersist().catch(() => {});
-    return true;
-  }
-
-  function stop() {
-    clearTimer();
-    if (!store) {
-      return Promise.resolve(getStats());
-    }
-    return pollAndPersist();
-  }
-
+  };
   return {
     enabled: Boolean(store),
-    start,
-    stop,
+    start(mod) { if (mod) attachedMod = mod; return Boolean(store); },
+    stop() { return pollAndPersist(); },
     flush: pollAndPersist,
     pollAndPersist,
-    attachModule,
-    setFS,
+    attachModule(mod) { if (mod) attachedMod = mod; },
+    setFS() {},
     getStats,
   };
 }
 
-/**
- * Build the Emscripten `createRuntimeModule(...)` configuration object with:
- * - `mainScriptUrlOrBlob` pinned to `dist/runtime.js` (never `loader.js`),
- * - `locateFile` resolving `runtime.wasm` / `runtime.worker.js` cleanly under `dist/`,
- * - `env` + `instantiateWasm` merging `host_log`, `host_httpfs_*`, and `host_wgpu_submit`.
- */
 function buildRuntimeModuleConfig(options = {}) {
-  let boundModule = null;
-  const activeReportFn =
-    typeof options.reportFn === 'function'
-      ? options.reportFn
-      : typeof options.report === 'function'
-        ? options.report
-        : report;
-  const activeHttpfsClient =
-    options.httpfsClient !== undefined ? options.httpfsClient : httpfsClient;
-  const activeUserdataStore =
-    options.userdataStore !== undefined ? options.userdataStore : userdataStore;
-  const resolveTargetGpuWorker = () =>
-    options.gpuWorker !== undefined ? options.gpuWorker : gpuWorker;
-
-  // G66 / W360 read-back: the GPU worker writes ReadbackBuffer / ReadbackTexture results straight
-  // into the runtime's shared memory, so it must receive the current SharedArrayBuffer on ALL live
-  // paths (including SPSC gpu_ring, instantiateWasm, preRun, onRuntimeInitialized, and after any
-  // WebAssembly.Memory.grow() — O(1) reference equality check when unchanged).
-  let instantiatedMemory = null;
-  let attachedGuestMemory = null;
-  let attachedGuestMemoryWorker = null;
-  const resolveRuntimeMemory = (modOverride, memoryOverride) => {
-    const targetMod =
-      modOverride && typeof modOverride === 'object' ? modOverride : boundModule;
-    return (
-      memoryOverride ||
-      options.memory ||
-      (targetMod &&
-        (targetMod.wasmMemory ||
-          (targetMod.HEAPU8 && targetMod.HEAPU8.buffer) ||
-          (targetMod.HEAP32 && targetMod.HEAP32.buffer) ||
-          (targetMod.asm && targetMod.asm.memory) ||
-          (targetMod.wasmExports && targetMod.wasmExports.memory))) ||
-      instantiatedMemory ||
-      null
-    );
-  };
-  const attachGuestMemoryToGpuWorker = (modOverride, memoryOverride) => {
-    const targetWorker = resolveTargetGpuWorker();
-    if (!targetWorker || typeof targetWorker.postMessage !== 'function') {
-      return false;
-    }
-    let buffer = null;
-    try {
-      buffer = resolveBuffer(resolveRuntimeMemory(modOverride, memoryOverride));
-    } catch {
-      buffer = null;
-    }
-    if (
-      !buffer ||
-      (buffer === attachedGuestMemory && targetWorker === attachedGuestMemoryWorker) ||
-      typeof SharedArrayBuffer === 'undefined' ||
-      !(buffer instanceof SharedArrayBuffer)
-    ) {
-      return false;
-    }
-    attachedGuestMemory = buffer;
-    attachedGuestMemoryWorker = targetWorker;
-    targetWorker.postMessage({ type: 'attach-guest-memory', buffer });
-    return true;
-  };
-  // Attach immediately when options.memory is already a SharedArrayBuffer / shared Wasm memory.
-  attachGuestMemoryToGpuWorker();
-
-  const wgpuSubmit =
-    typeof options.wgpuSubmit === 'function'
-      ? options.wgpuSubmit
-      : (bytes) => {
-          const targetWorker = resolveTargetGpuWorker();
-          if (!targetWorker || typeof targetWorker.postMessage !== 'function') return;
-          const cmdBuffer = toTransferableArrayBuffer(bytes);
-          if (!cmdBuffer) return;
-          attachGuestMemoryToGpuWorker();
-          targetWorker.postMessage({ cmdBuffer }, [cmdBuffer]);
-        };
-
-  const userLogFn =
-    typeof options.log === 'function' ? options.log : (msg) => activeReportFn(`[wasm] ${msg}`);
-  const userOnFirstPresent =
-    typeof options.onFirstPresent === 'function' ? options.onFirstPresent : null;
-  const userOnFaultRecord =
-    typeof options.onFaultRecord === 'function' ? options.onFaultRecord : null;
-  const userPrint = typeof options.print === 'function' ? options.print : null;
-  const userPrintErr = typeof options.printErr === 'function' ? options.printErr : null;
-  const configConsoleObj =
-    options.console && typeof options.console.error === 'function'
-      ? options.console
-      : typeof console !== 'undefined'
-        ? console
-        : null;
-  const configPostToMain =
-    typeof options.postToMain === 'function'
-      ? options.postToMain
-      : typeof coordinatorPostToMain === 'function'
-        ? coordinatorPostToMain
-        : null;
-  let audioRingController = null;
-  let lastModuleFaultRecord = null;
-  let lastModuleFaultRecordLine = null;
-  let lastModuleFaultRecordConsoleLine = null;
-  let flushPipelineDumpInternal = () => Promise.resolve(null);
-
-  const captureModuleFaultRecord = (rawText, meta = {}) => {
-    if (typeof rawText !== 'string' || !isFaultRecordLine(rawText)) {
-      return null;
-    }
-    const parsed = parseFaultRecordLine(rawText);
-    if (!parsed) {
-      return null;
-    }
-    const formattedLine = rawText.includes('[wasm]') ? rawText : `[wasm] ${rawText}`;
-    lastModuleFaultRecord = cloneFaultRecord(parsed);
-    lastModuleFaultRecordLine = formattedLine;
-
-    const alreadyEmittedConsole = lastModuleFaultRecordConsoleLine === formattedLine;
-    if (!alreadyEmittedConsole) {
-      lastModuleFaultRecordConsoleLine = formattedLine;
-      emitFaultRecordConsoleError(formattedLine, configConsoleObj);
-    }
-
-    if (userOnFaultRecord) {
-      try {
-        userOnFaultRecord(cloneFaultRecord(parsed), {
-          rawLine: formattedLine,
-          source: meta.source || 'wasm',
-          onAbort: meta.onAbort === true,
-        });
-      } catch {
-        // Fault-record observer errors must never interfere with capture.
-      }
-    }
-
-    recordCoordinatorFaultRecord(parsed, {
-      rawLine: formattedLine,
-      label: formattedLine,
-      source: meta.source || 'wasm',
-      onAbort: meta.onAbort === true,
-      console: configConsoleObj,
-      consoleEmitted: true,
-      postToMain: configPostToMain,
-      flushDumps: false,
-    });
-
-    try {
-      const p = flushPipelineDumpInternal({ snapshotFiles: true });
-      if (p && typeof p.catch === 'function') {
-        p.catch(() => {});
-      }
-    } catch {
-      // Dump flush must never disrupt fault-record delivery.
-    }
-
-    return cloneFaultRecord(parsed);
-  };
-
-  const logFn = (msg) => {
-    if (typeof msg === 'string' && isFaultRecordLine(msg)) {
-      captureModuleFaultRecord(msg, { source: 'host_log' });
-    }
-    if (
-      audioRingController &&
-      !audioRingController.isAttached() &&
-      typeof msg === 'string' &&
-      GUEST_AUDIO_MILESTONE_LOG_RE.test(msg)
-    ) {
-      try {
-        audioRingController.notifyGuestMilestone('guest_audio_log');
-      } catch {
-        // Audio ring milestone probe must never interfere with host_log.
-      }
-    }
-    return userLogFn(msg);
-  };
-
-  const handleFirstPresent = (detail) => {
-    if (audioRingController && !audioRingController.isAttached()) {
-      try {
-        audioRingController.notifyGuestMilestone('first_present');
-      } catch {
-        // Audio ring milestone probe must never interfere with FIRST_PRESENT.
-      }
-    }
-    if (userOnFirstPresent) {
-      return userOnFirstPresent(detail);
-    }
-    return undefined;
-  };
-
-  const activeHostImports =
-    options.hostImports && typeof options.hostImports === 'object'
-      ? options.hostImports
-      : createHostImports({
-          memory: options.memory || null,
-          getMemory: () => {
-            const mem = resolveRuntimeMemory();
-            attachGuestMemoryToGpuWorker(null, mem);
-            return mem;
-          },
-          log: logFn,
-          report: activeReportFn,
-          wgpuSubmit,
-          httpfsClient: activeHttpfsClient,
-          userdataStore: activeUserdataStore,
-          onFirstPresent: handleFirstPresent,
-          emitFirstPresentLog: options.emitFirstPresentLog === true,
-        });
-
-  const rawManifestInput =
-    options.guestManifest !== undefined ? options.guestManifest : options.manifest;
-  const manifestSummary =
-    rawManifestInput !== undefined && rawManifestInput !== null
-      ? parseGuestManifest(rawManifestInput)
-      : null;
-
-  const manifestRuntimeScriptUrl =
-    manifestSummary && manifestSummary.runtimeScriptUrl
-      ? resolveSideModuleUrl(
-          manifestSummary.runtimeScriptUrl,
-          DEFAULT_RUNTIME_SCRIPT_RELATIVE,
-          options.locateFileBase,
-        )
-      : undefined;
-  const resolvedRuntimeScriptUrl = resolveRuntimeScriptUrl(
-    options.runtimeScriptUrl || manifestRuntimeScriptUrl || undefined,
-    options.locationHref,
-  );
-  const rawDynamicLibraries = sanitizeSideModuleUrls(options.dynamicLibraries);
-  const rawSideModuleUrls = sanitizeSideModuleUrls(options.sideModuleUrls);
-  const manifestSideModules = manifestSummary ? manifestSummary.sideModules : [];
-  const combinedDynamicLibraries = [];
-  const seenSideModules = new Set();
-  const addSideModuleEntry = (entry) => {
-    const key = entry.toLowerCase();
-    const baseKey = extractWasmBasename(entry).toLowerCase();
-    if (seenSideModules.has(key) || (baseKey && seenSideModules.has(baseKey))) {
-      return;
-    }
-    seenSideModules.add(key);
-    if (baseKey) {
-      seenSideModules.add(baseKey);
-    }
-    combinedDynamicLibraries.push(entry);
-  };
-  for (let i = 0; i < rawDynamicLibraries.length; i += 1) {
-    addSideModuleEntry(rawDynamicLibraries[i]);
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.buildRuntimeModuleConfig(options);
   }
-  for (let i = 0; i < rawSideModuleUrls.length; i += 1) {
-    addSideModuleEntry(rawSideModuleUrls[i]);
-  }
-  if (combinedDynamicLibraries.length === 0 && manifestSideModules.length > 0) {
-    for (let i = 0; i < manifestSideModules.length; i += 1) {
-      addSideModuleEntry(manifestSideModules[i]);
-    }
-  }
-  const resolvedSideModuleUrls = combinedDynamicLibraries.map((entry) =>
-    resolveSideModuleUrl(entry, resolvedRuntimeScriptUrl, options.locateFileBase),
-  );
-
-  const locateFile = createRuntimeLocateFile(resolvedRuntimeScriptUrl, options.locateFileBase, {
-    reportFn: activeReportFn,
-    onProgress: typeof options.onProgress === 'function' ? options.onProgress : null,
-    sideModuleNames: combinedDynamicLibraries,
-    expectedSideModuleCount:
-      manifestSummary && combinedDynamicLibraries.length === 0
-        ? manifestSummary.sideModuleCount
-        : combinedDynamicLibraries.length,
-    indirectDispatch: manifestSummary ? manifestSummary.indirectDispatch : undefined,
-    wasmMetrics: manifestSummary ? manifestSummary.wasmMetrics : null,
-  });
-
-  const pipelineDumpSyncer =
-    options.pipelineDumpSyncer && typeof options.pipelineDumpSyncer === 'object'
-      ? options.pipelineDumpSyncer
-      : createMemfsPipelineDumpSyncer({
-          dumpPipelines: options.dumpPipelines,
-          dumpDir: options.dumpDir,
-          dumpEndpoint: options.dumpEndpoint,
-          intervalMs:
-            options.dumpIntervalMs !== undefined ? options.dumpIntervalMs : options.intervalMs,
-          maxConcurrentUploads:
-            options.dumpMaxConcurrentUploads !== undefined
-              ? options.dumpMaxConcurrentUploads
-              : options.maxConcurrentUploads,
-          fetchFn:
-            typeof options.dumpFetchFn === 'function'
-              ? options.dumpFetchFn
-              : typeof options.fetchFn === 'function'
-                ? options.fetchFn
-                : undefined,
-          locationHref: options.locationHref,
-          locationSearch: options.locationSearch,
-          setIntervalFn: options.dumpSetIntervalFn,
-          clearIntervalFn: options.dumpClearIntervalFn,
-          nowFn: options.dumpNowFn,
-          getModule: () => boundModule,
-        });
-
-  let pipelineDumpSyncerStarted = false;
-  const attachPipelineDumpSyncer = (mod) => {
-    if (!pipelineDumpSyncer || !pipelineDumpSyncer.enabled || pipelineDumpSyncerStarted) {
-      return;
-    }
-    const targetMod = mod && typeof mod === 'object' ? mod : boundModule;
-    if (!targetMod || !targetMod.FS) {
-      return;
-    }
-    pipelineDumpSyncerStarted = true;
-    try {
-      pipelineDumpSyncer.start(targetMod);
-    } catch {
-      // Pipeline dump sync setup must never block or crash boot.
-    }
-  };
-
-  const stopPipelineDumpSyncer = () => {
-    if (!pipelineDumpSyncer || !pipelineDumpSyncer.enabled) {
-      return Promise.resolve(pipelineDumpSyncer ? pipelineDumpSyncer.getStats() : null);
-    }
-    if (boundModule && boundModule.FS && typeof pipelineDumpSyncer.attachModule === 'function') {
-      try {
-        pipelineDumpSyncer.attachModule(boundModule);
-      } catch {
-        // Ignore attach failures during teardown flush.
-      }
-    }
-    try {
-      return pipelineDumpSyncer.stop();
-    } catch {
-      return Promise.resolve(pipelineDumpSyncer.getStats());
-    }
-  };
-
-  flushPipelineDumpInternal = (flushOpts) => {
-    if (!pipelineDumpSyncer || !pipelineDumpSyncer.enabled) {
-      return Promise.resolve(pipelineDumpSyncer ? pipelineDumpSyncer.getStats() : null);
-    }
-    if (boundModule && boundModule.FS && typeof pipelineDumpSyncer.attachModule === 'function') {
-      try {
-        pipelineDumpSyncer.attachModule(boundModule);
-      } catch {
-        // Ignore attach failures during explicit flush.
-      }
-    }
-    try {
-      return pipelineDumpSyncer.flush(flushOpts);
-    } catch {
-      return Promise.resolve(pipelineDumpSyncer.getStats());
-    }
-  };
-
-  const saveSyncController =
-    options.saveSyncController && typeof options.saveSyncController === 'object'
-      ? options.saveSyncController
-      : createSaveSyncController({
-          userdataStore: activeUserdataStore,
-          intervalMs: options.saveSyncIntervalMs,
-          reportFn: activeReportFn,
-          setIntervalFn: options.saveSyncSetIntervalFn,
-          clearIntervalFn: options.saveSyncClearIntervalFn,
-          nowFn: options.saveSyncNowFn,
-          getModule: () => boundModule,
-        });
-
-  let saveSyncControllerStarted = false;
-  const attachSaveSyncController = (mod) => {
-    if (!saveSyncController || !saveSyncController.enabled) {
-      return;
-    }
-    const targetMod = mod && typeof mod === 'object' ? mod : boundModule;
-    if (!targetMod || !targetMod.FS) {
-      return;
-    }
-    if (typeof saveSyncController.attachModule === 'function') {
-      try {
-        saveSyncController.attachModule(targetMod);
-      } catch {
-        // Ignore save sync attach errors.
-      }
-    }
-    if (saveSyncControllerStarted) {
-      return;
-    }
-    saveSyncControllerStarted = true;
-    try {
-      saveSyncController.start(targetMod);
-    } catch {
-      // Save sync startup must never block or crash runtime boot.
-    }
-  };
-
-  const stopSaveSyncController = () => {
-    if (!saveSyncController || !saveSyncController.enabled) {
-      return Promise.resolve(saveSyncController ? saveSyncController.getStats() : null);
-    }
-    if (boundModule && boundModule.FS && typeof saveSyncController.attachModule === 'function') {
-      try {
-        saveSyncController.attachModule(boundModule);
-      } catch {
-        // Ignore attach failures during teardown flush.
-      }
-    }
-    saveSyncControllerStarted = false;
-    try {
-      return saveSyncController.stop();
-    } catch {
-      return Promise.resolve(saveSyncController.getStats());
-    }
-  };
-
-  const flushUserdataInternal = (flushOpts) => {
-    if (!saveSyncController || !saveSyncController.enabled) {
-      return Promise.resolve(saveSyncController ? saveSyncController.getStats() : null);
-    }
-    if (boundModule && boundModule.FS && typeof saveSyncController.attachModule === 'function') {
-      try {
-        saveSyncController.attachModule(boundModule);
-      } catch {
-        // Ignore attach failures during explicit flush.
-      }
-    }
-    try {
-      return saveSyncController.flush(flushOpts);
-    } catch {
-      return Promise.resolve(saveSyncController.getStats());
-    }
-  };
-
-  const preRun = Array.isArray(options.preRun)
-    ? [
-        (mod) => {
-          if (mod && !boundModule) {
-            boundModule = mod;
-          }
-          attachGuestMemoryToGpuWorker(mod);
-          attachPipelineDumpSyncer(mod);
-        },
-        ...options.preRun,
-      ]
-    : [
-        (mod) => {
-          boundModule = mod || null;
-          if (typeof globalThis !== 'undefined') {
-            globalThis.__playgta6RuntimeModule = boundModule;
-          }
-          if (
-            mod &&
-            (mod.wasmMemory || (mod.HEAPU8 && mod.HEAPU8.buffer)) &&
-            typeof activeHostImports.setMemory === 'function'
-          ) {
-            activeHostImports.setMemory(mod.wasmMemory || mod.HEAPU8.buffer);
-          }
-          attachGuestMemoryToGpuWorker(mod);
-          attachPipelineDumpSyncer(mod);
-          if (!activeUserdataStore || !mod || !mod.FS) return;
-          const useRunDep =
-            typeof mod.addRunDependency === 'function' &&
-            typeof mod.removeRunDependency === 'function';
-          if (useRunDep) {
-            mod.addRunDependency('userdata-restore');
-          }
-          activeUserdataStore
-            .restoreAll(mod.FS, { timeoutMs: 8000 })
-            .then((res) => {
-              if (res.timedOut) {
-                activeReportFn(`userdata restore timed out (continuing boot): ${res.error}`);
-              } else if (res.error) {
-                activeReportFn(`userdata restore skipped: ${res.error}`);
-              } else {
-                activeReportFn(`userdata restored (${res.restored} files)`);
-              }
-            })
-            .catch((err) => {
-              activeReportFn(`userdata restore warning: ${err}`);
-            })
-            .finally(() => {
-              if (useRunDep) {
-                mod.removeRunDependency('userdata-restore');
-              }
-            });
-        },
-      ];
-
-  const activeInputSab = options.inputSab !== undefined ? options.inputSab : inputSab;
-  let activeInputBridge = null;
-
-  const stopInputBridge = () => {
-    if (activeInputBridge) {
-      try {
-        activeInputBridge.stop();
-      } catch {
-        // Ignore input bridge teardown errors.
-      }
-      activeInputBridge = null;
-    }
-  };
-
-  const attachInputBridge = (mod) => {
-    if (activeInputBridge && activeInputBridge.active) {
-      return activeInputBridge;
-    }
-    const targetMod = mod && typeof mod === 'object' ? mod : boundModule;
-    if (!activeInputSab || !targetMod) {
-      return null;
-    }
-    const bridge = startInputSabBridge({
-      inputSab: activeInputSab,
-      module: targetMod,
-      getMemory: () => {
-        const mem = resolveRuntimeMemory(targetMod);
-        attachGuestMemoryToGpuWorker(targetMod, mem);
-        return mem;
-      },
-      pollIntervalMs: options.inputPollIntervalMs,
-    });
-    if (bridge && bridge.active) {
-      activeInputBridge = bridge;
-      return bridge;
-    }
-    return null;
-  };
-
-  const audioRingRetryOpts =
-    options.audioRingRetry && typeof options.audioRingRetry === 'object'
-      ? options.audioRingRetry
-      : {};
-  const resolveConfiguredAudioWorker = () => {
-    if (typeof options.getAudioWorker === 'function') {
-      return options.getAudioWorker();
-    }
-    if (options.audioWorker !== undefined) {
-      return options.audioWorker;
-    }
-    return audioWorker;
-  };
-  const checkConfiguredAudioWorkerReady = () => {
-    if (typeof options.isAudioWorkerReady === 'function') {
-      try {
-        return Boolean(options.isAudioWorkerReady());
-      } catch {
-        return false;
-      }
-    }
-    if (options.audioWorker !== undefined || typeof options.getAudioWorker === 'function') {
-      return true;
-    }
-    return audioWorkerReady;
-  };
-
-  audioRingController = createAudioRingAttachmentController({
-    getModule: () => boundModule,
-    getAudioWorker: resolveConfiguredAudioWorker,
-    isAudioWorkerReady: checkConfiguredAudioWorkerReady,
-    getAttachOptions: (targetMod) => ({
-      getMemory: () =>
-        resolveRuntimeMemory() || resolveRuntimeMemoryBuffer(targetMod, null) || null,
-      pointerSize: options.audioRingPointerSize,
-      autoPump: options.audioRingAutoPump,
-    }),
-    retryIntervalMs:
-      options.audioRingRetryIntervalMs !== undefined
-        ? options.audioRingRetryIntervalMs
-        : audioRingRetryOpts.retryIntervalMs !== undefined
-          ? audioRingRetryOpts.retryIntervalMs
-          : options.retryIntervalMs,
-    maxRetries:
-      options.audioRingMaxRetries !== undefined
-        ? options.audioRingMaxRetries
-        : audioRingRetryOpts.maxRetries !== undefined
-          ? audioRingRetryOpts.maxRetries
-          : options.maxRetries,
-    autoRetry: options.audioRingAutoRetry !== false && audioRingRetryOpts.autoRetry !== false,
-    retryOnNoExport:
-      options.audioRingRetryOnNoExport === true || audioRingRetryOpts.retryOnNoExport === true,
-    setTimeoutFn:
-      typeof options.audioRingSetTimeoutFn === 'function'
-        ? options.audioRingSetTimeoutFn
-        : typeof audioRingRetryOpts.setTimeoutFn === 'function'
-          ? audioRingRetryOpts.setTimeoutFn
-          : undefined,
-    clearTimeoutFn:
-      typeof options.audioRingClearTimeoutFn === 'function'
-        ? options.audioRingClearTimeoutFn
-        : typeof audioRingRetryOpts.clearTimeoutFn === 'function'
-          ? audioRingRetryOpts.clearTimeoutFn
-          : undefined,
-    onAttached: (res, telemetry) => {
-      try {
-        if (res && res.descriptor) {
-          activeReportFn(
-            `[audio] audio_ring_attached=true sampleRate=${res.descriptor.sampleRate} channels=${res.descriptor.channels} capacity=${res.descriptor.capacity} retries=${telemetry.audioRingRetryCount}`,
-          );
-        }
-      } catch {
-        // Audio attach telemetry report must never break runtime execution.
-      }
+  // Minimal bare-VM fallback when importScripts cannot load loader_wasm_imports.js.
+  let boundMod = null;
+  const activeStore = options.userdataStore !== undefined ? options.userdataStore : userdataStore;
+  const saveSyncController = createSaveSyncController({ userdataStore: activeStore });
+  const pipelineDumpSyncer = createMemfsPipelineDumpSyncer(options);
+  return {
+    mainScriptUrlOrBlob: resolveRuntimeScriptUrl(options.runtimeScriptUrl, options.locationHref),
+    locateFile: createRuntimeLocateFile(resolveRuntimeScriptUrl(options.runtimeScriptUrl, options.locationHref)),
+    onRuntimeInitialized() {
+      boundMod = this || boundMod;
+      if (boundMod) saveSyncController.start(boundMod);
     },
-  });
-
-  const resetAudioRingAttachment = () => {
-    audioRingController.reset();
-  };
-
-  const attachAudioRing = (mod, workerOverride, attachOpts) => {
-    if (mod && typeof mod === 'object' && !boundModule) {
-      boundModule = mod;
-    }
-    return audioRingController.attach(mod, workerOverride, attachOpts);
-  };
-
-  const notifyAudioWorkerReady = (workerOverride) =>
-    audioRingController.onAudioWorkerReady(workerOverride);
-
-  const onAudioWorkerReady = notifyAudioWorkerReady;
-
-  const setAudioWorker = (nextWorker, readyOverride) =>
-    audioRingController.setAudioWorker(nextWorker, readyOverride);
-
-  const notifyGuestMilestone = (milestoneName) =>
-    audioRingController.notifyGuestMilestone(milestoneName);
-
-  const scheduleConfigAudioRingRetry = (retryOpts) =>
-    audioRingController.schedule(retryOpts);
-
-  const stopAudioRingRetry = () => {
-    audioRingController.stop();
-  };
-
-  const getAudioRingTelemetry = () => audioRingController.getTelemetry();
-
-  let activePrewarmBridge = null;
-
-  const stopPrewarmBridge = (stopOpts = {}) => {
-    const bridge = activePrewarmBridge;
-    if (!bridge) {
-      return Promise.resolve(null);
-    }
-    const shouldSave = Boolean(stopOpts && stopOpts.save);
-    if (shouldSave && typeof bridge.stop === 'function') {
-      try {
-        const p = bridge.stop({ save: true });
-        activePrewarmBridge = null;
-        return Promise.resolve(p).finally(() => {
-          try {
-            bridge.destroy();
-          } catch {
-            // Ignore secondary destroy errors.
-          }
-        });
-      } catch {
-        activePrewarmBridge = null;
-      }
-    }
-    activePrewarmBridge = null;
-    try {
-      bridge.destroy();
-    } catch {
-      // Ignore prewarm bridge teardown errors.
-    }
-    return Promise.resolve(null);
-  };
-
-  const attachPrewarmBridge = (mod, attachOpts = {}) => {
-    if (options.prewarmEnabled === false || !prewarmBridgeApi || !prewarmBridgeApi.PrewarmBridge) {
-      return null;
-    }
-    const targetMod = mod && typeof mod === 'object' ? mod : boundModule;
-    if (!targetMod) {
-      return null;
-    }
-    if (activePrewarmBridge && activePrewarmBridge.available) {
-      return activePrewarmBridge;
-    }
-    const mergedOpts = Object.assign(
-      {
-        module: targetMod,
-        getMemory: () =>
-          resolveRuntimeMemory(targetMod) || resolveRuntimeMemoryBuffer(targetMod, null) || null,
-        gpuWorker:
-          typeof options.getGpuWorker === 'function'
-            ? options.getGpuWorker()
-            : options.gpuWorker !== undefined
-              ? options.gpuWorker
-              : gpuWorker,
-        buildTask: options.prewarmBuildTask,
-        maxInFlight: options.prewarmMaxInFlight,
-        pollIntervalMs: options.prewarmPollIntervalMs,
-        store: options.prewarmStore,
-        storeOptions: options.prewarmStoreOptions,
-        storeKey: options.prewarmStoreKey,
-        isIdle:
-          typeof options.prewarmIsIdle === 'function'
-            ? options.prewarmIsIdle
-            : () =>
-                _inFlightGpuPresents === 0 &&
-                _pendingCoalescedPresent === null &&
-                pendingRecycleTxPorts.length === 0,
-        wasm64: options.prewarmWasm64,
-        pointerSize: options.prewarmPointerSize,
-        scratchOffset: options.prewarmScratchOffset,
-        scratchSize: options.prewarmScratchSize,
-        alloc: options.prewarmAlloc,
-        free: options.prewarmFree,
-        now: options.prewarmNow,
-        onProgress: options.onPrewarmProgress,
-      },
-      attachOpts && typeof attachOpts === 'object' ? attachOpts : {},
-    );
-    const bridge = createRuntimePrewarmBridge(targetMod, mergedOpts);
-    if (!bridge || !bridge.available) {
-      return null;
-    }
-    activePrewarmBridge = bridge;
-    if (options.prewarmAutoLoad !== false) {
-      Promise.resolve(bridge.loadPersistedList())
-        .then(() => {
-          if (activePrewarmBridge === bridge && options.prewarmAutoStart !== false) {
-            bridge.start();
-          }
-        })
-        .catch(() => {
-          if (activePrewarmBridge === bridge && options.prewarmAutoStart !== false) {
-            try {
-              bridge.start();
-            } catch {
-              // Non-fatal prewarm start failure.
-            }
-          }
-        });
-    } else if (options.prewarmAutoStart !== false) {
-      bridge.start();
-    }
-    return bridge;
-  };
-
-  const getPrewarmProgress = () => {
-    if (activePrewarmBridge) {
-      return activePrewarmBridge.readProgress();
-    }
-    return readPrewarmProgress(boundModule, {
-      getMemory: () =>
-        resolveRuntimeMemory(boundModule) || resolveRuntimeMemoryBuffer(boundModule, null) || null,
-      wasm64: options.prewarmWasm64,
-      pointerSize: options.prewarmPointerSize,
-      scratchOffset: options.prewarmScratchOffset,
-      scratchSize: options.prewarmScratchSize,
-      alloc: options.prewarmAlloc,
-      free: options.prewarmFree,
-    });
-  };
-
-  const getPrewarmDiagnostics = () =>
-    activePrewarmBridge ? activePrewarmBridge.getDiagnostics() : null;
-
-  const savePrewarmList = (saveOpts) => {
-    if (activePrewarmBridge) {
-      return activePrewarmBridge.saveWarmList(saveOpts);
-    }
-    const bytes = savePrewarmWarmList(boundModule, {
-      getMemory: () =>
-        resolveRuntimeMemory(boundModule) || resolveRuntimeMemoryBuffer(boundModule, null) || null,
-      wasm64: options.prewarmWasm64,
-      pointerSize: options.prewarmPointerSize,
-      scratchOffset: options.prewarmScratchOffset,
-      scratchSize: options.prewarmScratchSize,
-      alloc: options.prewarmAlloc,
-      free: options.prewarmFree,
-    });
-    return Promise.resolve({
-      ok: bytes !== null,
-      bytes,
-      byteLength: bytes ? bytes.byteLength : 0,
-      persisted: false,
-    });
-  };
-
-  const handlePrewarmMessage = (msg) =>
-    activePrewarmBridge ? activePrewarmBridge.handleWorkerMessage(msg) : false;
-
-  let runtimeExportsSummary = null;
-  let instantiatedWasmHandler = null;
-
-  const destroyRuntimeConfig = () => {
-    const drainPromise = stopPipelineDumpSyncer();
-    if (drainPromise && typeof drainPromise.catch === 'function') {
-      drainPromise.catch(() => {});
-    }
-    const saveDrainPromise = stopSaveSyncController();
-    if (saveDrainPromise && typeof saveDrainPromise.catch === 'function') {
-      saveDrainPromise.catch(() => {});
-    }
-    stopPrewarmBridge({ save: false });
-    stopInputBridge();
-    audioRingController.destroy();
-    if (
-      instantiatedWasmHandler &&
-      typeof instantiatedWasmHandler.releasePendingWireBytes === 'function'
-    ) {
-      instantiatedWasmHandler.releasePendingWireBytes();
-    }
-    boundModule = null;
-    instantiatedMemory = null;
-    attachedGuestMemory = null;
-    attachedGuestMemoryWorker = null;
-    runtimeExportsSummary = null;
-  };
-
-  const resetRuntimeConfig = () => {
-    stopPrewarmBridge({ save: false });
-    stopInputBridge();
-    audioRingController.reset();
-    attachedGuestMemory = null;
-    attachedGuestMemoryWorker = null;
-  };
-
-  const userOnRuntimeInitialized =
-    typeof options.onRuntimeInitialized === 'function' ? options.onRuntimeInitialized : null;
-  const userOnExit = typeof options.onExit === 'function' ? options.onExit : null;
-  const userOnAbort = typeof options.onAbort === 'function' ? options.onAbort : null;
-
-  const print = function onPlayGta6Print(text) {
-    const isFault = typeof text === 'string' && isFaultRecordLine(text);
-    if (isFault) {
-      const captured = captureModuleFaultRecord(text, { source: 'print' });
-      if (captured && !userPrint) {
-        try {
-          activeReportFn(text.includes('[wasm]') ? text : `[wasm] ${text}`);
-        } catch {
-          // Ignore progress report failures during print capture.
-        }
-      }
-    }
-    if (userPrint) {
-      return userPrint.apply(this, arguments);
-    }
-    if (!isFault && configConsoleObj && typeof configConsoleObj.log === 'function') {
-      try {
-        configConsoleObj.log(text);
-      } catch {
-        // Ignore console.log failures.
-      }
-    }
-    return undefined;
-  };
-
-  const printErr = function onPlayGta6PrintErr(text) {
-    const isFault = typeof text === 'string' && isFaultRecordLine(text);
-    if (isFault) {
-      captureModuleFaultRecord(text, { source: 'printErr' });
-      try {
-        activeReportFn(text.includes('[wasm]') ? text : `[wasm] ${text}`);
-      } catch {
-        // Ignore progress report failures during printErr capture.
-      }
-    }
-    if (userPrintErr) {
-      return userPrintErr.apply(this, arguments);
-    }
-    if (!isFault && configConsoleObj && typeof configConsoleObj.error === 'function') {
-      try {
-        configConsoleObj.error(text);
-      } catch {
-        // Ignore console.error failures.
-      }
-    }
-    return undefined;
-  };
-
-  const onRuntimeInitialized = function onPlayGta6RuntimeInitialized() {
-    const mod = this && typeof this === 'object' ? this : boundModule;
-    if (mod && !boundModule) {
-      boundModule = mod;
-    }
-    // W371 (#663): Inspect fast-boot exports cleanly without expecting or calling `_main`.
-    if (mod && typeof mod === 'object') {
-      runtimeExportsSummary = inspectRuntimeExports(mod);
-    }
-    // W351 (#1077): Drop raw Emscripten `Module.wasmBinary` wire bytes once compiled/initialized.
-    if (mod && typeof mod === 'object' && Object.prototype.hasOwnProperty.call(mod, 'wasmBinary')) {
-      const binInfo = getBinaryWireInfo(mod.wasmBinary);
-      if (binInfo && isWritableOwnProp(mod, 'wasmBinary')) {
-        mod.wasmBinary = null;
-        if (binInfo.byteLength > 0) {
-          recordDroppedWasmWireBytes(binInfo.byteLength, 1);
-        }
-      }
-    }
-    attachGuestMemoryToGpuWorker(mod);
-    attachPipelineDumpSyncer(mod);
-    attachSaveSyncController(mod);
-    attachInputBridge(mod);
-    attachAudioRing(mod);
-    try {
-      attachPrewarmBridge(mod);
-    } catch {
-      // Prewarm bridge initialization must never block runtime boot.
-    }
-    if (userOnRuntimeInitialized) {
-      return userOnRuntimeInitialized.apply(this, arguments);
-    }
-    return undefined;
-  };
-
-  const onExit = function onPlayGta6RuntimeExit() {
-    // Snapshot and flush any pending MEMFS /pg6_dump files, userdata saves, and warm list BEFORE clearing boundModule.
-    const drainPromise = stopPipelineDumpSyncer();
-    if (drainPromise && typeof drainPromise.catch === 'function') {
-      drainPromise.catch(() => {});
-    }
-    const saveDrainPromise = stopSaveSyncController();
-    if (saveDrainPromise && typeof saveDrainPromise.catch === 'function') {
-      saveDrainPromise.catch(() => {});
-    }
-    const prewarmSavePromise = stopPrewarmBridge({ save: true });
-    if (prewarmSavePromise && typeof prewarmSavePromise.catch === 'function') {
-      prewarmSavePromise.catch(() => {});
-    }
-    stopInputBridge();
-    resetAudioRingAttachment();
-    if (
-      instantiatedWasmHandler &&
-      typeof instantiatedWasmHandler.releasePendingWireBytes === 'function'
-    ) {
-      instantiatedWasmHandler.releasePendingWireBytes();
-    }
-    boundModule = null;
-    instantiatedMemory = null;
-    attachedGuestMemory = null;
-    attachedGuestMemoryWorker = null;
-    runtimeExportsSummary = null;
-    if (userOnExit) {
-      return userOnExit.apply(this, arguments);
-    }
-    return undefined;
-  };
-
-  const onAbort = function onPlayGta6RuntimeAbort(what) {
-    // Immediately flush MEMFS /pg6_dump and userdata saves BEFORE teardown clears boundModule.
-    const drainPromise = stopPipelineDumpSyncer();
-    if (drainPromise && typeof drainPromise.catch === 'function') {
-      drainPromise.catch(() => {});
-    }
-    const saveDrainPromise = stopSaveSyncController();
-    if (saveDrainPromise && typeof saveDrainPromise.catch === 'function') {
-      saveDrainPromise.catch(() => {});
-    }
-    const whatText = what !== undefined && what !== null ? String(what) : '';
-    if (whatText && isFaultRecordLine(whatText)) {
-      captureModuleFaultRecord(whatText, { source: 'onAbort', onAbort: true });
-      try {
-        activeReportFn(whatText.includes('[wasm]') ? whatText : `[wasm] ${whatText}`);
-      } catch {
-        // Ignore progress report failures during onAbort capture.
-      }
-    } else {
-      const latched = lastModuleFaultRecord || lastCoordinatorFaultRecord;
-      if (latched) {
-        const latchedLine =
-          lastModuleFaultRecordLine ||
-          lastCoordinatorFaultRecordLine ||
-          formatFaultRecordConsoleLine(null, latched);
-        recordCoordinatorFaultRecord(latched, {
-          rawLine: latchedLine,
-          label: latchedLine,
-          source: 'onAbort',
-          onAbort: true,
-          console: configConsoleObj,
-          postToMain: configPostToMain,
-          flushDumps: false,
-        });
-      }
-    }
-    stopPrewarmBridge({ save: false });
-    stopInputBridge();
-    resetAudioRingAttachment();
-    if (
-      instantiatedWasmHandler &&
-      typeof instantiatedWasmHandler.releasePendingWireBytes === 'function'
-    ) {
-      instantiatedWasmHandler.releasePendingWireBytes();
-    }
-    boundModule = null;
-    instantiatedMemory = null;
-    attachedGuestMemory = null;
-    attachedGuestMemoryWorker = null;
-    runtimeExportsSummary = null;
-    if (userOnAbort) {
-      return userOnAbort.apply(this, arguments);
-    }
-    return drainPromise;
-  };
-
-  const userdataApiObj = activeHostImports.userdata || {};
-  const config = {
-    mainScriptUrlOrBlob: resolvedRuntimeScriptUrl,
-    locateFile,
-    preRun,
-    print,
-    printErr,
-    onRuntimeInitialized,
-    onExit,
-    onAbort,
-    env: activeHostImports.env,
-    hostImports: activeHostImports,
-    httpfsMailboxSab:
-      options.httpfsMailboxSab !== undefined ? options.httpfsMailboxSab : httpfsMailboxSab,
-    httpfsMailboxSabs: Array.isArray(options.httpfsMailboxSabs)
-      ? options.httpfsMailboxSabs.slice()
-      : httpfsMailboxSabs.slice(),
-    inputSab: activeInputSab,
-    attachGuestMemory: attachGuestMemoryToGpuWorker,
-    attachInputBridge,
-    stopInputBridge,
-    getInputBridge: () => activeInputBridge,
-    attachAudioRing,
-    notifyAudioWorkerReady,
-    onAudioWorkerReady,
-    setAudioWorker,
-    notifyGuestMilestone,
-    scheduleAudioRingRetry: scheduleConfigAudioRingRetry,
-    stopAudioRingRetry,
-    resetAudioRingAttachment,
-    getAudioRingDescriptor: () => audioRingController.getDescriptor(),
-    getAudioRingTelemetry,
-    attachPrewarmBridge,
-    stopPrewarmBridge,
-    getPrewarmBridge: () => activePrewarmBridge,
-    getPrewarmProgress,
-    getPrewarmDiagnostics,
-    savePrewarmList,
-    handlePrewarmMessage,
-    getRuntimeExportsSummary: () =>
-      runtimeExportsSummary
-        ? {
-            hasMain: runtimeExportsSummary.hasMain,
-            hasCallMain: runtimeExportsSummary.hasCallMain,
-            fastBootExports: runtimeExportsSummary.fastBootExports.slice(),
-            mode: runtimeExportsSummary.mode,
-          }
-        : null,
-    reset: resetRuntimeConfig,
-    destroy: destroyRuntimeConfig,
-    dispose: destroyRuntimeConfig,
-    pipelineDumpSyncer,
-    getPipelineDumpSyncer: () => pipelineDumpSyncer,
-    flushPipelineDumps: (flushOpts) => flushPipelineDumpInternal(flushOpts),
-    flushPipelineDump: (flushOpts) => flushPipelineDumpInternal(flushOpts),
-    stopPipelineDumpSyncer,
-    saveSyncController,
+    attachGuestMemory: () => false,
+    attachSaveSyncController(mod) { if (mod) { boundMod = mod; saveSyncController.start(mod); } },
+    attachInputBridge: () => null,
+    attachAudioRing: () => null,
+    flushUserdata: (opts) => saveSyncController.flush(opts),
+    flushPipelineDumps: (opts) => pipelineDumpSyncer.flush(opts),
     getSaveSyncController: () => saveSyncController,
-    attachSaveSyncController,
-    flushUserdata: (flushOpts) => flushUserdataInternal(flushOpts),
-    stopSaveSyncController,
-    getLastFaultRecord: () =>
-      lastModuleFaultRecord ? cloneFaultRecord(lastModuleFaultRecord) : null,
-    hostCallbacks: options.hostCallbacks || {
-      log: logFn,
-      wgpuSubmit,
-      httpfsOpen: (relPath) => (activeHttpfsClient ? activeHttpfsClient.open(relPath) : -1),
-      httpfsRead: (handle, offset, dst, len) =>
-        activeHttpfsClient ? activeHttpfsClient.read(handle, offset, dst, len) : -1,
-      httpfsClose: (handle) => (activeHttpfsClient ? activeHttpfsClient.close(handle) : false),
-      userdataRestore: userdataApiObj.restore,
-      userdataSave: userdataApiObj.save,
-      userdataDelete: userdataApiObj.delete,
-    },
+    getPipelineDumpSyncer: () => pipelineDumpSyncer,
+    destroy() { saveSyncController.stop().catch(() => {}); },
   };
-
-  if (combinedDynamicLibraries.length > 0) {
-    config.dynamicLibraries = combinedDynamicLibraries.slice();
-    config.sideModuleUrls = resolvedSideModuleUrls.slice();
-  }
-  if (Array.isArray(options.sharedModules) && options.sharedModules.length > 0) {
-    stripWireBytesFromSharedModules(options.sharedModules);
-    const compiledOnly = options.sharedModules.filter((entry) => isCompiledWasmModule(entry));
-    if (compiledOnly.length > 0) {
-      config.sharedModules = compiledOnly;
-    }
-  }
-  if (manifestSummary) {
-    config.indirectDispatch = manifestSummary.indirectDispatch;
-    config.wasmMetrics = manifestSummary.wasmMetrics
-      ? Object.assign({}, manifestSummary.wasmMetrics)
-      : null;
-    config.manifestSummary = {
-      indirectDispatch: manifestSummary.indirectDispatch,
-      sideModules: manifestSummary.sideModules.slice(),
-      sideModuleCount: manifestSummary.sideModuleCount,
-      wasmMetrics: manifestSummary.wasmMetrics
-        ? Object.assign({}, manifestSummary.wasmMetrics)
-        : null,
-    };
-  }
-  if (typeof locateFile.getProgress === 'function') {
-    config.getSideModuleProgress = () => locateFile.getProgress();
-  }
-
-  if (typeof options.instantiateWasm === 'function') {
-    config.instantiateWasm = options.instantiateWasm;
-  } else if (options.instantiateWasm !== null && options.instantiateWasm !== false) {
-    instantiatedWasmHandler = createInstantiateWasmHandler({
-      locateFile,
-      hostImports: activeHostImports,
-      reportFn: activeReportFn,
-      fetchFn: options.fetchFn,
-      wasmBinary: options.wasmBinary,
-      wasmMetrics: manifestSummary ? manifestSummary.wasmMetrics : null,
-      onError: options.onWasmError,
-      onMemory: (mem) => {
-        instantiatedMemory = mem || null;
-        attachGuestMemoryToGpuWorker(null, mem);
-      },
-    });
-    config.instantiateWasm = instantiatedWasmHandler;
-  }
-
-  return config;
 }
 
 function createRuntimeModuleOptions(overrides = {}) {
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.createRuntimeModuleOptions(overrides);
+  }
   return buildRuntimeModuleConfig(overrides);
 }
 
@@ -9685,858 +3883,47 @@ function isPthreadBootstrapControlMessage(msg) {
   return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadBootstrapControlMessage(msg) : false;
 }
 
-function hookWorkerEventProperty(worker, propName, observer) {
-  let protoDesc = null;
-  let proto = Object.getPrototypeOf(worker);
-  while (proto && !protoDesc) {
-    try {
-      protoDesc = Object.getOwnPropertyDescriptor(proto, propName) || null;
-    } catch {
-      protoDesc = null;
-    }
-    proto = Object.getPrototypeOf(proto);
-  }
-  let ownDesc = null;
-  try {
-    ownDesc = Object.getOwnPropertyDescriptor(worker, propName) || null;
-  } catch {
-    return null;
-  }
-  if (ownDesc && !ownDesc.configurable) {
-    return null;
-  }
 
-  const hasProtoAccessor = Boolean(protoDesc && typeof protoDesc.set === 'function');
-  let userHandler =
-    !hasProtoAccessor && ownDesc && typeof ownDesc.value === 'function' ? ownDesc.value : null;
-  let wrappedHandler = null;
-
-  const makeWrapped = (fn) => {
-    if (typeof fn !== 'function') {
-      return null;
-    }
-    return function wrappedWorkerEventHandler(ev) {
-      observer(ev);
-      return fn.call(this, ev);
-    };
-  };
-
-  try {
-    if (hasProtoAccessor) {
-      const existing = protoDesc.get ? protoDesc.get.call(worker) : null;
-      if (typeof existing === 'function') {
-        userHandler = existing;
-        wrappedHandler = makeWrapped(existing);
-        protoDesc.set.call(worker, wrappedHandler);
-      }
-      Object.defineProperty(worker, propName, {
-        configurable: true,
-        enumerable: protoDesc.enumerable !== false,
-        get() {
-          return userHandler;
-        },
-        set(fn) {
-          userHandler = typeof fn === 'function' ? fn : null;
-          wrappedHandler = makeWrapped(userHandler);
-          protoDesc.set.call(worker, wrappedHandler);
-        },
-      });
-    } else {
-      wrappedHandler = makeWrapped(userHandler);
-      Object.defineProperty(worker, propName, {
-        configurable: true,
-        enumerable: ownDesc ? ownDesc.enumerable !== false : true,
-        get() {
-          return wrappedHandler;
-        },
-        set(fn) {
-          userHandler = typeof fn === 'function' ? fn : null;
-          wrappedHandler = makeWrapped(userHandler);
-        },
-      });
-    }
-  } catch {
-    return null;
-  }
-
-  let unhooked = false;
-  return function unhookWorkerEventProperty() {
-    if (unhooked) {
-      return;
-    }
-    unhooked = true;
-    const current = userHandler;
-    userHandler = null;
-    wrappedHandler = null;
-    try {
-      delete worker[propName];
-      if (hasProtoAccessor) {
-        if (typeof current === 'function') {
-          protoDesc.set.call(worker, current);
-        }
-      } else {
-        worker[propName] = current;
-      }
-    } catch {
-      // Ignore unhook errors on frozen or exotic worker mocks.
-    }
-  };
-}
-
-/**
- * Coordinates 52+ concurrent Emscripten `em-pthread` / `em-pthread-<N>` workers:
- * - Delivers `{ __playgta6_httpfs_sab }` immediately before `CMD_LOAD` when available.
- * - Throttles concurrent in-flight `CMD_LOAD` instantiations to `maxConcurrentPthreadLoads`
- *   (0 = unthrottled) so burst spawns do not starve `io_worker.js` / `wgpu_worker.js` or blow V8 memory.
- * - Buffers any `CMD_RUN`, `CMD_OBJECT_TRANSFER`, or interleaved post-load messages (even if posted
- *   before `CMD_LOAD` is dispatched or while `CMD_LOAD` is in flight) and flushes them in strict FIFO
- *   order only AFTER `CMD_LOADED` completes.
- * - Cleans up all worker tracking references on `terminate()` or `'error'` and frees load slots
- *   immediately so queued workers never deadlock or leak memory.
- * - Tracks clean numeric-only telemetry (`pthreadSpawnedCount`, `pthreadActiveCount`,
- *   `pthreadPeakCount`, `pthreadLoadQueueDepth`, `pthreadFailedCount`).
- */
 function createPthreadPoolCoordinator(options = {}) {
-  let maxConcurrentLoads = normalizeMaxConcurrentPthreadLoads(
-    options.maxConcurrentPthreadLoads,
-    DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
-  );
-  const hasExplicitSingleSabOption =
-    typeof options.getHttpfsMailboxSab === 'function' || options.httpfsMailboxSab !== undefined;
-  const getHttpfsMailboxSab =
-    typeof options.getHttpfsMailboxSab === 'function'
-      ? options.getHttpfsMailboxSab
-      : () => options.httpfsMailboxSab || null;
-  const getHttpfsMailboxSabs =
-    typeof options.getHttpfsMailboxSabs === 'function'
-      ? options.getHttpfsMailboxSabs
-      : Array.isArray(options.httpfsMailboxSabs)
-        ? () => options.httpfsMailboxSabs
-        : null;
-  const onPthreadTxMessage =
-    typeof options.onPthreadTxMessage === 'function' ? options.onPthreadTxMessage : null;
-  const getSharedModules =
-    typeof options.getSharedModules === 'function'
-      ? options.getSharedModules
-      : Array.isArray(options.sharedModules)
-        ? () => options.sharedModules
-        : null;
-  const getSharedModuleNames =
-    typeof options.getSharedModuleNames === 'function'
-      ? options.getSharedModuleNames
-      : Array.isArray(options.sharedModuleNames)
-        ? () => options.sharedModuleNames
-        : null;
-  const explicitMessageChannelCtor = options.MessageChannelCtor;
-  const onTelemetryChange =
-    typeof options.onTelemetryChange === 'function' ? options.onTelemetryChange : null;
-
-  const trackedWorkers = new Map();
-  const loadQueue = [];
-  let queueHead = 0;
-  let queuedCount = 0;
-  let activeLoads = 0;
-  let draining = false;
-  let nextHttpfsMailboxLane = 0;
-
-  let pthreadSpawnedCount = 0;
-  let pthreadActiveCount = 0;
-  let pthreadPeakCount = 0;
-  let pthreadFailedCount = 0;
-  let pthreadLoadedCount = 0;
-  let peakConcurrentLoads = 0;
-  let pthreadActiveTxPorts = 0;
-  let pthreadSharedModulesDelivered = 0;
-  const activeTxPorts = new Set();
-
-  function resolveHttpfsMailboxPool() {
-    const rawPool = getHttpfsMailboxSabs ? getHttpfsMailboxSabs() : null;
-    if (Array.isArray(rawPool) && rawPool.length > 0) {
-      return rawPool;
-    }
-    const single = getHttpfsMailboxSab();
-    return single ? [single] : [];
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.createPthreadPoolCoordinator(options);
   }
-
-  function assignNextHttpfsMailboxLane(meta) {
-    if (meta && meta.httpfsMailboxSab !== undefined) {
-      const explicitSab = meta.httpfsMailboxSab;
-      return {
-        primarySab: explicitSab,
-        laneSab: explicitSab,
-        laneIndex: explicitSab ? 0 : -1,
-        laneCount: explicitSab ? 1 : 0,
-      };
-    }
-    const pool = resolveHttpfsMailboxPool();
-    if (pool.length === 0) {
-      return { primarySab: null, laneSab: null, laneIndex: -1, laneCount: 0 };
-    }
-    const laneIndex = nextHttpfsMailboxLane % pool.length;
-    nextHttpfsMailboxLane += 1;
-    const laneSab = pool[laneIndex] || null;
-    // Preserve __playgta6_httpfs_sab pointing to lane 0 when a legacy single-SAB getter is
-    // supplied alongside the multi-lane pool; dedicated per-pthread lanes arrive via
-    // __playgta6_httpfs_lane_sab (preferred by bootstrapEmscriptenPthreadWorker).
-    const primarySab =
-      hasExplicitSingleSabOption && pool.length > 1
-        ? getHttpfsMailboxSab() || pool[0] || laneSab
-        : laneSab;
-    return {
-      primarySab,
-      laneSab,
-      laneIndex,
-      laneCount: pool.length,
-    };
-  }
-
-  function getTelemetry() {
-    return {
-      pthreadSpawnedCount,
-      pthreadActiveCount,
-      pthreadPeakCount,
-      pthreadLoadQueueDepth: queuedCount,
-      pthreadFailedCount,
-      pthreadLoadedCount,
-      pthreadActiveLoads: activeLoads,
-      pthreadPeakConcurrentLoads: peakConcurrentLoads,
-      maxConcurrentPthreadLoads: maxConcurrentLoads,
-      pthreadActiveTxPorts,
-      pthreadSharedModulesDelivered,
-      httpfsMailboxLanes: resolveHttpfsMailboxPool().length,
-    };
-  }
-
-  function emitTelemetry() {
-    if (!onTelemetryChange) {
-      return;
-    }
-    try {
-      onTelemetryChange(getTelemetry());
-    } catch {
-      // Telemetry callbacks must never interfere with pthread scheduling.
-    }
-  }
-
-  function compactQueueIfNeeded() {
-    if (queuedCount === 0 || queueHead >= loadQueue.length) {
-      loadQueue.length = 0;
-      queueHead = 0;
-      return;
-    }
-    if (queueHead >= 32 && queueHead * 2 >= loadQueue.length) {
-      let writeIdx = 0;
-      for (let i = queueHead; i < loadQueue.length; i += 1) {
-        const item = loadQueue[i];
-        if (item && !item.cleanedUp && item.state === 'queued') {
-          loadQueue[writeIdx] = item;
-          item.queueIndex = writeIdx;
-          writeIdx += 1;
-        }
-      }
-      loadQueue.length = writeIdx;
-      queueHead = 0;
-    }
-  }
-
-  function enqueueLoad(entry) {
-    entry.state = 'queued';
-    entry.queueIndex = loadQueue.length;
-    loadQueue.push(entry);
-    queuedCount += 1;
-  }
-
-  function removeFromLoadQueue(entry) {
-    if (entry.queueIndex >= 0 && entry.queueIndex < loadQueue.length) {
-      if (loadQueue[entry.queueIndex] === entry) {
-        loadQueue[entry.queueIndex] = null;
-        queuedCount = Math.max(0, queuedCount - 1);
-      }
-    }
-    entry.queueIndex = -1;
-    compactQueueIfNeeded();
-  }
-
-  function detachMessageObservers(entry) {
-    if (!entry.messageCleanupHooks || entry.messageCleanupHooks.length === 0) {
-      return;
-    }
-    const hooks = entry.messageCleanupHooks;
-    entry.messageCleanupHooks = [];
-    for (let i = 0; i < hooks.length; i += 1) {
-      try {
-        hooks[i]();
-      } catch {
-        // Ignore listener detach errors.
-      }
-    }
-  }
-
-  function detachEntryTxPort(entry) {
-    if (!entry || !entry.txPort) {
-      return;
-    }
-    const port = entry.txPort;
-    entry.txPort = null;
-    activeTxPorts.delete(port);
-    pthreadActiveTxPorts = Math.max(0, pthreadActiveTxPorts - 1);
-    closeMessagePort(port);
-  }
-
-  function cleanupEntry(entry, finalState) {
-    if (!entry || entry.cleanedUp) {
-      return;
-    }
-    entry.cleanedUp = true;
-
-    const prevState = entry.state;
-    if (prevState === 'queued') {
-      removeFromLoadQueue(entry);
-    } else if (prevState === 'loading') {
-      activeLoads = Math.max(0, activeLoads - 1);
-    }
-
-    entry.state = finalState;
-    if (finalState === 'failed') {
-      pthreadFailedCount += 1;
-    }
-    pthreadActiveCount = Math.max(0, pthreadActiveCount - 1);
-
-    entry.pendingMessages.length = 0;
-    entry.loadArgs = null;
-
-    detachEntryTxPort(entry);
-    detachMessageObservers(entry);
-    const hooks = entry.cleanupHooks;
-    entry.cleanupHooks = [];
-    for (let i = 0; i < hooks.length; i += 1) {
-      try {
-        hooks[i]();
-      } catch {
-        // Ignore worker hook restoration errors.
-      }
-    }
-
-    const worker = entry.worker;
-    entry.worker = null;
-    if (worker) {
-      trackedWorkers.delete(worker);
-    }
-
-    emitTelemetry();
-    drainLoadQueue();
-  }
-
-  function handleWorkerLoaded(entry) {
-    if (!entry || entry.cleanedUp) {
-      return;
-    }
-    if (entry.state !== 'loading' && entry.state !== 'queued' && entry.state !== 'spawned') {
-      return;
-    }
-    if (entry.state === 'queued') {
-      removeFromLoadQueue(entry);
-    } else if (entry.state === 'loading') {
-      activeLoads = Math.max(0, activeLoads - 1);
-    }
-
-    entry.state = 'loaded';
-    entry.loadArgs = null;
-    pthreadLoadedCount += 1;
-    detachMessageObservers(entry);
-
-    const worker = entry.worker;
-    const origPost = entry.origPostMessage;
-    const queued = entry.pendingMessages;
-    entry.pendingMessages = [];
-
-    if (worker && origPost) {
-      for (let i = 0; i < queued.length; i += 1) {
-        if (entry.cleanedUp || entry.state !== 'loaded') {
-          break;
-        }
-        try {
-          origPost.apply(worker, queued[i]);
-        } catch {
-          cleanupEntry(entry, 'failed');
-          return;
-        }
-      }
-    }
-
-    emitTelemetry();
-    drainLoadQueue();
-  }
-
-  function drainLoadQueue() {
-    if (draining) {
-      return;
-    }
-    draining = true;
-    try {
-      while (queuedCount > 0 && (maxConcurrentLoads === 0 || activeLoads < maxConcurrentLoads)) {
-        let nextEntry = null;
-        while (queueHead < loadQueue.length) {
-          const candidate = loadQueue[queueHead];
-          loadQueue[queueHead] = null;
-          queueHead += 1;
-          if (candidate && !candidate.cleanedUp && candidate.state === 'queued') {
-            nextEntry = candidate;
-            break;
-          }
-        }
-        if (!nextEntry) {
-          queuedCount = 0;
-          compactQueueIfNeeded();
-          break;
-        }
-
-        nextEntry.queueIndex = -1;
-        queuedCount = Math.max(0, queuedCount - 1);
-        compactQueueIfNeeded();
-
-        const loadArgs = nextEntry.loadArgs;
-        nextEntry.loadArgs = null;
-        if (!loadArgs || !nextEntry.worker || !nextEntry.origPostMessage) {
-          cleanupEntry(nextEntry, 'failed');
-          continue;
-        }
-
-        nextEntry.state = 'loading';
-        activeLoads += 1;
-        if (activeLoads > peakConcurrentLoads) {
-          peakConcurrentLoads = activeLoads;
-        }
-        emitTelemetry();
-
-        try {
-          nextEntry.origPostMessage.apply(nextEntry.worker, loadArgs);
-        } catch {
-          cleanupEntry(nextEntry, 'failed');
-        }
-      }
-    } finally {
-      draining = false;
-    }
-  }
-
-  function registerWorker(worker, meta = {}) {
-    if (!worker || typeof worker !== 'object') {
-      return worker;
-    }
-    if (trackedWorkers.has(worker)) {
-      return worker;
-    }
-
-    const origPostMessage = typeof worker.postMessage === 'function' ? worker.postMessage : null;
-    const hasOwnPostMessage = Object.prototype.hasOwnProperty.call(worker, 'postMessage');
-    const origTerminate = typeof worker.terminate === 'function' ? worker.terminate : null;
-    const hasOwnTerminate = Object.prototype.hasOwnProperty.call(worker, 'terminate');
-
-    const workerName =
-      meta && typeof meta.name === 'string' ? meta.name : EMSCRIPTEN_PTHREAD_WORKER_NAME;
-    const laneAssignment = assignNextHttpfsMailboxLane(meta);
-    const sab = laneAssignment.primarySab;
-    const laneSab = laneAssignment.laneSab;
-
-    let coordPort = null;
-    let pthreadPort = null;
-    if (onPthreadTxMessage && origPostMessage) {
-      const mcCtor = resolveMessageChannelCtor(explicitMessageChannelCtor);
-      if (mcCtor) {
-        try {
-          const mc = new mcCtor();
-          if (mc && mc.port1 && mc.port2 && typeof mc.port2.postMessage === 'function') {
-            coordPort = mc.port1;
-            pthreadPort = mc.port2;
-            coordPort.onmessage = (ev) => {
-              try {
-                onPthreadTxMessage(ev && ev.data !== undefined ? ev.data : ev, workerName, coordPort);
-              } catch {
-                // Pthread TX handler errors must never disrupt the coordinator worker loop.
-              }
-            };
-            if (typeof coordPort.unref === 'function') {
-              try {
-                coordPort.unref();
-              } catch {
-                // Ignore unref failures on non-Node MessagePort implementations.
-              }
-            }
-          } else {
-            closeMessagePort(mc && mc.port1);
-            closeMessagePort(mc && mc.port2);
-          }
-        } catch {
-          closeMessagePort(coordPort);
-          closeMessagePort(pthreadPort);
-          coordPort = null;
-          pthreadPort = null;
-        }
-      }
-    }
-
-    if (origPostMessage && (sab || laneSab || pthreadPort)) {
-      const bootstrapMsg = {};
-      const transferList = [];
-      if (sab) {
-        bootstrapMsg.__playgta6_httpfs_sab = sab;
-      }
-      if (laneSab) {
-        bootstrapMsg.__playgta6_httpfs_lane_sab = laneSab;
-        if (laneAssignment.laneIndex >= 0) {
-          bootstrapMsg.__playgta6_httpfs_lane = laneAssignment.laneIndex;
-        }
-      }
-      if (pthreadPort) {
-        bootstrapMsg.__playgta6_tx_port = pthreadPort;
-        transferList.push(pthreadPort);
-      }
-      try {
-        if (transferList.length > 0) {
-          origPostMessage.call(worker, bootstrapMsg, transferList);
-        } else {
-          origPostMessage.call(worker, bootstrapMsg);
-        }
-      } catch {
-        if (coordPort || pthreadPort) {
-          closeMessagePort(coordPort);
-          closeMessagePort(pthreadPort);
-          coordPort = null;
-          pthreadPort = null;
-          if (sab || laneSab) {
-            const fallbackMsg = {};
-            if (sab) {
-              fallbackMsg.__playgta6_httpfs_sab = sab;
-            }
-            if (laneSab) {
-              fallbackMsg.__playgta6_httpfs_lane_sab = laneSab;
-              if (laneAssignment.laneIndex >= 0) {
-                fallbackMsg.__playgta6_httpfs_lane = laneAssignment.laneIndex;
-              }
-            }
-            try {
-              origPostMessage.call(worker, fallbackMsg);
-            } catch {
-              // Non-fatal: BroadcastChannel handshake remains as fallback.
-            }
-          }
-        }
-      }
-    }
-
-    pthreadSpawnedCount += 1;
-    pthreadActiveCount += 1;
-    if (pthreadActiveCount > pthreadPeakCount) {
-      pthreadPeakCount = pthreadActiveCount;
-    }
-    if (coordPort) {
-      activeTxPorts.add(coordPort);
-      pthreadActiveTxPorts += 1;
-    }
-
-    const entry = {
-      worker,
-      name: workerName,
-      state: 'spawned',
-      cleanedUp: false,
-      queueIndex: -1,
-      loadArgs: null,
-      pendingMessages: [],
-      origPostMessage,
-      origTerminate,
-      txPort: coordPort,
-      httpfsLaneIndex: laneAssignment.laneIndex,
-      httpfsLaneSab: laneSab,
-      messageCleanupHooks: [],
-      cleanupHooks: [],
-    };
-    trackedWorkers.set(worker, entry);
-
-    const onWorkerMessage = (ev) => {
-      const data = ev && ev.data !== undefined ? ev.data : ev;
-      if (isPthreadLoadedMessage(data)) {
-        handleWorkerLoaded(entry);
-      }
-    };
-    const onWorkerError = () => {
-      cleanupEntry(entry, 'failed');
-    };
-
-    if (typeof worker.addEventListener === 'function') {
-      try {
-        worker.addEventListener('message', onWorkerMessage);
-        entry.messageCleanupHooks.push(() => {
-          if (typeof worker.removeEventListener === 'function') {
-            worker.removeEventListener('message', onWorkerMessage);
-          }
-        });
-      } catch {
-        // Ignore non-standard addEventListener failures.
-      }
-      try {
-        worker.addEventListener('error', onWorkerError);
-        entry.cleanupHooks.push(() => {
-          if (typeof worker.removeEventListener === 'function') {
-            worker.removeEventListener('error', onWorkerError);
-          }
-        });
-      } catch {
-        // Ignore non-standard addEventListener failures.
-      }
-    }
-
-    const unhookOnMessage = hookWorkerEventProperty(worker, 'onmessage', onWorkerMessage);
-    if (unhookOnMessage) {
-      entry.messageCleanupHooks.push(unhookOnMessage);
-    }
-    const unhookOnError = hookWorkerEventProperty(worker, 'onerror', onWorkerError);
-    if (unhookOnError) {
-      entry.cleanupHooks.push(unhookOnError);
-    }
-
-    if (origPostMessage) {
-      const wrappedPostMessage = function wrappedPthreadPostMessage(msg) {
-        const callArgs = Array.prototype.slice.call(arguments);
-        if (entry.cleanedUp || entry.state === 'terminated' || entry.state === 'failed') {
-          return undefined;
-        }
-        if (isPthreadBootstrapControlMessage(msg)) {
-          return origPostMessage.apply(worker, callArgs);
-        }
-        if (entry.state === 'loaded') {
-          return origPostMessage.apply(worker, callArgs);
-        }
-        if (isPthreadLoadMessage(msg)) {
-          if (entry.state === 'spawned') {
-            // W351 / W371 (#1077): Share compiled WebAssembly.Module objects across ALL 48+
-            // pthreads (even if Emscripten passes an empty `sharedModules: []`) and never carry
-            // or clone raw wire-byte ArrayBuffers alongside compiled modules in CMD_LOAD.
-            if (msg && typeof msg === 'object') {
-              const mergedModules = [];
-              const mergedNames = [];
-              const seenModules = new Set();
-              if (msg.sharedModules) {
-                stripWireBytesFromSharedModules(msg.sharedModules);
-                if (Array.isArray(msg.sharedModules)) {
-                  for (let i = 0; i < msg.sharedModules.length; i += 1) {
-                    const m = msg.sharedModules[i];
-                    if (isCompiledWasmModule(m) && !seenModules.has(m)) {
-                      seenModules.add(m);
-                      mergedModules.push(m);
-                      const existingName =
-                        Array.isArray(msg.__playgta6_shared_module_names) &&
-                        typeof msg.__playgta6_shared_module_names[i] === 'string'
-                          ? msg.__playgta6_shared_module_names[i]
-                          : '';
-                      mergedNames.push(existingName);
-                    }
-                  }
-                }
-              }
-              if (getSharedModules) {
-                const shared = getSharedModules();
-                const sharedNames = getSharedModuleNames ? getSharedModuleNames() : null;
-                if (Array.isArray(shared) && shared.length > 0) {
-                  for (let i = 0; i < shared.length; i += 1) {
-                    const m = shared[i];
-                    if (isCompiledWasmModule(m) && !seenModules.has(m)) {
-                      seenModules.add(m);
-                      mergedModules.push(m);
-                      const name =
-                        Array.isArray(sharedNames) && typeof sharedNames[i] === 'string'
-                          ? sharedNames[i]
-                          : '';
-                      mergedNames.push(name);
-                    }
-                  }
-                }
-              }
-              if (mergedModules.length > 0) {
-                msg.sharedModules = mergedModules;
-                if (mergedNames.some((n) => n.length > 0)) {
-                  msg.__playgta6_shared_module_names = mergedNames;
-                }
-                pthreadSharedModulesDelivered += mergedModules.length;
-                wasmMemoryTelemetry.sharedModulesDeliveredToPthreads += mergedModules.length;
-              }
-              if (isCompiledWasmModule(msg.wasmModule)) {
-                if (
-                  Object.prototype.hasOwnProperty.call(msg, 'wasmBinary') &&
-                  getBinaryWireInfo(msg.wasmBinary)
-                ) {
-                  const info = getBinaryWireInfo(msg.wasmBinary);
-                  if (isWritableOwnProp(msg, 'wasmBinary')) {
-                    msg.wasmBinary = null;
-                    if (info && info.byteLength > 0) {
-                      recordDroppedWasmWireBytes(info.byteLength, 1);
-                    }
-                  }
-                }
-                if (msg.guestModuleBytes) {
-                  releaseWireBytesFromObject(msg.guestModuleBytes, { assumeWasm: true });
-                }
-                if (msg.preloadedBuffers) {
-                  releaseWireBytesFromObject(msg.preloadedBuffers, { assumeWasm: true });
-                }
-              }
-            }
-            entry.loadArgs = callArgs;
-            enqueueLoad(entry);
-            emitTelemetry();
-            drainLoadQueue();
-          }
-          return undefined;
-        }
-        if (
-          entry.state === 'queued' ||
-          entry.state === 'loading' ||
-          isPthreadPostLoadMessage(msg)
-        ) {
-          entry.pendingMessages.push(callArgs);
-          return undefined;
-        }
-        return origPostMessage.apply(worker, callArgs);
-      };
-      try {
-        worker.postMessage = wrappedPostMessage;
-        entry.cleanupHooks.push(() => {
-          if (worker.postMessage === wrappedPostMessage) {
-            if (hasOwnPostMessage) {
-              worker.postMessage = origPostMessage;
-            } else {
-              delete worker.postMessage;
-            }
-          }
-        });
-      } catch {
-        // Ignore if worker.postMessage is non-writable.
-      }
-    }
-
-    if (origTerminate) {
-      const wrappedTerminate = function wrappedPthreadTerminate() {
-        cleanupEntry(entry, 'terminated');
-        return origTerminate.apply(worker, arguments);
-      };
-      try {
-        worker.terminate = wrappedTerminate;
-        entry.cleanupHooks.push(() => {
-          if (worker.terminate === wrappedTerminate) {
-            if (hasOwnTerminate) {
-              worker.terminate = origTerminate;
-            } else {
-              delete worker.terminate;
-            }
-          }
-        });
-      } catch {
-        // Ignore if worker.terminate is non-writable.
-      }
-    }
-
-    emitTelemetry();
-    return worker;
-  }
-
   return {
-    registerWorker,
-    getTelemetry,
-    getStats: getTelemetry,
-    getTrackedCount: () => trackedWorkers.size,
-    getMaxConcurrentPthreadLoads: () => maxConcurrentLoads,
-    setMaxConcurrentPthreadLoads(nextLimit) {
-      maxConcurrentLoads = normalizeMaxConcurrentPthreadLoads(nextLimit, maxConcurrentLoads);
-      emitTelemetry();
-      drainLoadQueue();
-      return maxConcurrentLoads;
-    },
-    notifyWorkerLoaded(worker) {
-      const entry = trackedWorkers.get(worker);
-      if (entry) {
-        handleWorkerLoaded(entry);
-      }
-    },
-    notifyWorkerError(worker) {
-      const entry = trackedWorkers.get(worker);
-      if (entry) {
-        cleanupEntry(entry, 'failed');
-      }
-    },
-    notifyWorkerTerminated(worker) {
-      const entry = trackedWorkers.get(worker);
-      if (entry) {
-        cleanupEntry(entry, 'terminated');
-      }
-    },
-    closeTxPorts() {
-      trackedWorkers.forEach((entry) => {
-        detachEntryTxPort(entry);
-      });
-      activeTxPorts.clear();
-      emitTelemetry();
-    },
-    isActiveTxPort(port) {
-      return Boolean(port && activeTxPorts.has(port));
-    },
-    getWorkerHttpfsLane(worker) {
-      const entry = trackedWorkers.get(worker);
-      if (!entry) {
-        return null;
-      }
-      return {
-        laneIndex: entry.httpfsLaneIndex,
-        sab: entry.httpfsLaneSab,
-      };
-    },
-    resetHttpfsLaneCursor() {
-      nextHttpfsMailboxLane = 0;
-    },
+    registerWorker: (w) => w,
+    getTelemetry: () => ({
+      pthreadSpawnedCount: 0,
+      pthreadActiveCount: 0,
+      pthreadPeakCount: 0,
+      pthreadLoadQueueDepth: 0,
+      pthreadFailedCount: 0,
+      pthreadLoadedCount: 0,
+      pthreadActiveLoads: 0,
+      pthreadPeakConcurrentLoads: 0,
+      maxConcurrentPthreadLoads: DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
+      pthreadActiveTxPorts: 0,
+      pthreadSharedModulesDelivered: 0,
+      httpfsMailboxLanes: 0,
+    }),
+    getStats() { return this.getTelemetry(); },
+    getTrackedCount: () => 0,
+    getMaxConcurrentPthreadLoads: () => DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS,
+    setMaxConcurrentPthreadLoads: (n) => n,
+    notifyWorkerLoaded() {},
+    notifyWorkerError() {},
+    notifyWorkerTerminated() {},
+    closeTxPorts() {},
+    isActiveTxPort: () => false,
+    getWorkerHttpfsLane: () => null,
+    resetHttpfsLaneCursor() {},
   };
 }
 
-/**
- * Wrap a `Worker` constructor so `em-pthread` / `em-pthread-<N>` workers redirect to
- * `getRedirectHref()` and register with `coordinator` for `httpfsMailboxSab` delivery,
- * bounded `CMD_LOAD` throttling, strict `CMD_LOAD`-before-`CMD_RUN`/`CMD_OBJECT_TRANSFER`
- * ordering, cleanup on error/terminate, and numeric pthread telemetry.
- */
 function installPthreadWorkerProxy(options = {}) {
-  const OriginalWorker = options.WorkerCtor || null;
-  if (typeof OriginalWorker !== 'function') {
-    return null;
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.installPthreadWorkerProxy(options);
   }
-  const coordinator = options.coordinator || createPthreadPoolCoordinator(options);
-  const getRedirectHref =
-    typeof options.getRedirectHref === 'function'
-      ? options.getRedirectHref
-      : () => (typeof options.redirectHref === 'string' ? options.redirectHref : '');
-
-  const WrappedWorker = new Proxy(OriginalWorker, {
-    construct(target, args, newTarget) {
-      const nextArgs = Array.prototype.slice.call(args);
-      const workerOpts = nextArgs.length >= 2 ? nextArgs[1] : undefined;
-      const isEmPthread = Boolean(
-        workerOpts &&
-          typeof workerOpts === 'object' &&
-          isEmscriptenPthreadWorkerName(workerOpts.name),
-      );
-      if (isEmPthread) {
-        const redirectHref = getRedirectHref();
-        if (typeof redirectHref === 'string' && redirectHref.length > 0) {
-          nextArgs[0] = redirectHref;
-        }
-      }
-      const targetNew = newTarget === WrappedWorker ? target : newTarget;
-      const instance = Reflect.construct(target, nextArgs, targetNew);
-      if (isEmPthread && instance) {
-        coordinator.registerWorker(instance, { name: workerOpts.name });
-      }
-      return instance;
-    },
-  });
-
-  return { WrappedWorker, coordinator };
+  if (!options || typeof options.WorkerCtor !== 'function') return null;
+  return { WrappedWorker: options.WorkerCtor, coordinator: options.coordinator || createPthreadPoolCoordinator(options) };
 }
 
 let coordinatorFirstPresentEmitted = false;
@@ -11080,85 +4467,29 @@ function buildCoordinatorIoWorkerStats() {
   });
 }
 
+
 function createRuntimePrewarmBridge(moduleOrExports, options = {}) {
-  if (!prewarmBridgeApi || typeof prewarmBridgeApi.PrewarmBridge !== 'function') {
-    return null;
-  }
-  const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
-  if (moduleOrExports && typeof moduleOrExports === 'object') {
-    opts.module = moduleOrExports;
-  }
-  if (typeof opts.getMemory !== 'function') {
-    opts.getMemory = () => resolveRuntimeMemoryBuffer(opts.module, opts.memory || null);
-  }
-  return new prewarmBridgeApi.PrewarmBridge(opts);
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.createRuntimePrewarmBridge(moduleOrExports, options)
+    : null;
 }
 
 function loadPrewarmWarmList(moduleOrExports, bytes, options = {}) {
-  if (!prewarmBridgeApi || typeof prewarmBridgeApi.resolvePrewarmWasmApi !== 'function') {
-    return -1;
-  }
-  const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
-  if (typeof opts.getMemory !== 'function') {
-    opts.getMemory = () => resolveRuntimeMemoryBuffer(moduleOrExports, opts.memory || null);
-  }
-  const api = prewarmBridgeApi.resolvePrewarmWasmApi(moduleOrExports, opts);
-  if (!api.hasLoadList) {
-    return -1;
-  }
-  const parsed = prewarmBridgeApi.parseWarmList(bytes);
-  if (!parsed.ok) {
-    return -1;
-  }
-  try {
-    return api.loadList(bytes);
-  } catch {
-    return -1;
-  }
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.loadPrewarmWarmList(moduleOrExports, bytes, options)
+    : -1;
 }
 
 function readPrewarmProgress(moduleOrExports, options = {}) {
-  if (!prewarmBridgeApi || typeof prewarmBridgeApi.resolvePrewarmWasmApi !== 'function') {
-    return null;
-  }
-  if (!moduleOrExports || typeof moduleOrExports !== 'object') {
-    return null;
-  }
-  const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
-  if (typeof opts.getMemory !== 'function') {
-    opts.getMemory = () => resolveRuntimeMemoryBuffer(moduleOrExports, opts.memory || null);
-  }
-  const api = prewarmBridgeApi.resolvePrewarmWasmApi(moduleOrExports, opts);
-  if (!api.hasProgress) {
-    return null;
-  }
-  try {
-    return api.progress();
-  } catch {
-    return null;
-  }
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.readPrewarmProgress(moduleOrExports, options)
+    : null;
 }
 
 function savePrewarmWarmList(moduleOrExports, options = {}) {
-  if (!prewarmBridgeApi || typeof prewarmBridgeApi.resolvePrewarmWasmApi !== 'function') {
-    return null;
-  }
-  if (!moduleOrExports || typeof moduleOrExports !== 'object') {
-    return null;
-  }
-  const opts = options && typeof options === 'object' ? Object.assign({}, options) : {};
-  if (typeof opts.getMemory !== 'function') {
-    opts.getMemory = () => resolveRuntimeMemoryBuffer(moduleOrExports, opts.memory || null);
-  }
-  const api = prewarmBridgeApi.resolvePrewarmWasmApi(moduleOrExports, opts);
-  if (!api.hasSaveList) {
-    return null;
-  }
-  try {
-    return api.saveList();
-  } catch {
-    return null;
-  }
+  return loaderAssetManifestApi
+    ? loaderAssetManifestApi.savePrewarmWarmList(moduleOrExports, options)
+    : null;
 }
 
 function readRuntimeDiagnostics(moduleOrExports) {
@@ -11168,133 +4499,12 @@ function readRuntimeDiagnostics(moduleOrExports) {
 }
 
 function handleIoWorkerMessage(data, hooks = {}) {
-  if (!data || typeof data !== 'object') {
-    return false;
+  if (loaderAssetManifestApi) {
+    return loaderAssetManifestApi.handleIoWorkerMessage(data, hooks);
   }
-  const state =
-    hooks.state && typeof hooks.state === 'object'
-      ? hooks.state
-      : {
-          get mailboxAttached() {
-            return ioWorkerMailboxAttached;
-          },
-          set mailboxAttached(v) {
-            ioWorkerMailboxAttached = Boolean(v);
-          },
-          get mailboxLanes() {
-            return ioWorkerMailboxLanes;
-          },
-          set mailboxLanes(v) {
-            ioWorkerMailboxLanes = toSafeIoNonNegInt(v, 0);
-          },
-          get lastStats() {
-            return lastIoWorkerStats;
-          },
-          set lastStats(v) {
-            lastIoWorkerStats = v;
-          },
-        };
-  const emitToMain =
-    typeof hooks.postToMain === 'function' ? hooks.postToMain : coordinatorPostToMain;
-  const emitProgress = typeof hooks.postProgress === 'function' ? hooks.postProgress : postProgress;
-  const onReady = typeof hooks.onWorkerReady === 'function' ? hooks.onWorkerReady : null;
-  const requestStats = typeof hooks.requestStats === 'function' ? hooks.requestStats : null;
-
-  if (data.ready) {
-    if (onReady) onReady('io_worker', data.summary);
-    return true;
-  }
-  if (data.mailboxAttached === true) {
-    state.mailboxAttached = true;
-    if (data.mailboxLanes !== undefined) {
-      state.mailboxLanes = toSafeIoNonNegInt(data.mailboxLanes, state.mailboxLanes);
-    }
-    const snapshot = sanitizeIoWorkerStats(state.lastStats, {
-      mailboxAttached: true,
-      mailboxLanes: state.mailboxLanes,
-    });
-    state.lastStats = snapshot;
-    if (emitToMain) {
-      try {
-        emitToMain({
-          type: 'io-stats',
-          mailboxAttached: true,
-          mailboxLanes: snapshot.mailboxLanes,
-          ioWorkerStats: snapshot,
-          timestamp: Date.now(),
-        });
-      } catch {
-        // Non-fatal IO telemetry forward error.
-      }
-    }
-    if (requestStats) {
-      try {
-        requestStats();
-      } catch {
-        // Non-fatal stats poll error.
-      }
-    }
-    return true;
-  }
-  if (data.mailboxDetached === true) {
-    state.mailboxAttached = false;
-    state.mailboxLanes = 0;
-    const snapshot = sanitizeIoWorkerStats(state.lastStats, {
-      mailboxAttached: false,
-      mailboxLanes: 0,
-    });
-    state.lastStats = snapshot;
-    if (emitToMain) {
-      try {
-        emitToMain({
-          type: 'io-stats',
-          mailboxAttached: false,
-          mailboxLanes: 0,
-          ioWorkerStats: snapshot,
-          timestamp: Date.now(),
-        });
-      } catch {
-        // Non-fatal IO telemetry forward error.
-      }
-    }
-    return true;
-  }
-  if (data.stats && typeof data.stats === 'object') {
-    const snapshot = sanitizeIoWorkerStats(data.stats, {
-      mailboxAttached:
-        typeof data.stats.mailboxAttached === 'boolean'
-          ? data.stats.mailboxAttached
-          : state.mailboxAttached,
-      mailboxLanes:
-        data.stats.mailboxLanes !== undefined ? data.stats.mailboxLanes : state.mailboxLanes,
-    });
-    state.mailboxAttached = snapshot.mailboxAttached;
-    if (snapshot.mailboxLanes > 0) {
-      state.mailboxLanes = snapshot.mailboxLanes;
-    }
-    state.lastStats = snapshot;
-    if (emitToMain) {
-      const payload = {
-        type: 'io-stats',
-        mailboxAttached: snapshot.mailboxAttached,
-        mailboxLanes: snapshot.mailboxLanes,
-        ioWorkerStats: snapshot,
-        stats: snapshot,
-        timestamp: Date.now(),
-      };
-      if (data.id !== undefined) {
-        payload.id = data.id;
-      }
-      try {
-        emitToMain(payload);
-      } catch {
-        // Non-fatal IO stats forward error.
-      }
-    }
-    return true;
-  }
-  if (data.error) {
-    emitProgress({ error: `io_worker: ${data.error}` });
+  if (!data || typeof data !== 'object') return false;
+  if (data.ready && typeof hooks.onWorkerReady === 'function') {
+    hooks.onWorkerReady('io_worker', data.summary);
     return true;
   }
   return false;
@@ -11322,6 +4532,7 @@ function getLoaderStatus() {
             ? activeGuestManifestSummary.sideModules.slice()
             : [],
         };
+  const wasmMem = getWasmMemoryTelemetry();
   const audioRingTelemetry =
     activeCoordinatorModuleConfig &&
     typeof activeCoordinatorModuleConfig.getAudioRingTelemetry === 'function'
@@ -11369,23 +4580,23 @@ function getLoaderStatus() {
     audioRingSabAttached: Boolean(audioBridgeState.ringSabAttached),
     audioContextState: audioBridgeState.outputState,
     renderStateStats: lastRenderStateStats ? Object.assign({}, lastRenderStateStats) : null,
-    wireBytesReleased: wasmMemoryTelemetry.wireBytesReleased,
-    droppedWasmBuffers: wasmMemoryTelemetry.droppedWasmBuffers,
-    droppedPreloadBuffers: wasmMemoryTelemetry.droppedPreloadBuffers,
-    transferredArrayBuffers: wasmMemoryTelemetry.transferredArrayBuffers,
-    streamingCompiles: wasmMemoryTelemetry.streamingCompiles,
-    fallbackCompiles: wasmMemoryTelemetry.fallbackCompiles,
+    wireBytesReleased: wasmMem.wireBytesReleased,
+    droppedWasmBuffers: wasmMem.droppedWasmBuffers,
+    droppedPreloadBuffers: wasmMem.droppedPreloadBuffers,
+    transferredArrayBuffers: wasmMem.transferredArrayBuffers,
+    streamingCompiles: wasmMem.streamingCompiles,
+    fallbackCompiles: wasmMem.fallbackCompiles,
     sharedModuleCount: coordinatorSharedWasmModules.size,
     v8SideModuleCapBytes: V8_SIDE_MODULE_CAP_BYTES,
-    largestSideModuleBytes: wasmMemoryTelemetry.largestSideModuleBytes,
-    largestSideModuleName: wasmMemoryTelemetry.largestSideModuleName,
+    largestSideModuleBytes: wasmMem.largestSideModuleBytes,
+    largestSideModuleName: wasmMem.largestSideModuleName,
     sideModuleHeadroomBytes: Math.max(
       0,
-      V8_SIDE_MODULE_CAP_BYTES - wasmMemoryTelemetry.largestSideModuleBytes,
+      V8_SIDE_MODULE_CAP_BYTES - wasmMem.largestSideModuleBytes,
     ),
-    sideModuleCapWarnings: wasmMemoryTelemetry.sideModuleCapWarnings,
-    peakWireBytesInFlight: wasmMemoryTelemetry.peakWireBytesInFlight,
-    sharedModulesDeliveredToPthreads: wasmMemoryTelemetry.sharedModulesDeliveredToPthreads,
+    sideModuleCapWarnings: wasmMem.sideModuleCapWarnings,
+    peakWireBytesInFlight: wasmMem.peakWireBytesInFlight,
+    sharedModulesDeliveredToPthreads: wasmMem.sharedModulesDeliveredToPthreads,
     lastFaultRecord: getLastFaultRecord(),
     pipelineDumpStats:
       activeCoordinatorPipelineDumpSyncer &&
@@ -12411,6 +5622,7 @@ if (typeof self !== 'undefined') {
   };
 }
 
+
 const exportedApi = {
   EMSCRIPTEN_PTHREAD_WORKER_NAME,
   PROGRESS_CHANNEL_NAME,
@@ -12440,12 +5652,18 @@ const exportedApi = {
   flushPipelineDump: flushActiveCoordinatorPipelineDumps,
   flushPipelineDumps: flushActiveCoordinatorPipelineDumps,
   flushUserdata: flushActiveCoordinatorUserdata,
-  readWasmCString,
-  createSaveSyncController,
+  readWasmCString: loaderAssetManifestApi
+    ? loaderAssetManifestApi.readWasmCString
+    : readWasmCString,
+  createSaveSyncController: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createSaveSyncController
+    : createSaveSyncController,
   WGPU_CMD_POOL_MIN_BYTES,
   WGPU_CMD_POOL_MAX_BYTES,
   WGPU_CMD_POOL_MAX_BUFFERS,
-  createWarmCmdBufferPool,
+  createWarmCmdBufferPool: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createWarmCmdBufferPool
+    : createWarmCmdBufferPool,
   PTHREAD_CMD_LOAD,
   PTHREAD_CMD_LOADED,
   PTHREAD_CMD_RUN,
@@ -12488,35 +5706,77 @@ const exportedApi = {
   normalizeHttpfsMailboxLanes: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.normalizeHttpfsMailboxLanes
     : normalizeHttpfsMailboxLanes,
-  allocateHttpfsMailboxPool,
-  createPatchedPthreadEnv,
-  buildSharedWasmModuleDylinkStub,
-  extractSharedWasmStubKey,
-  installSharedWasmModuleShim,
-  installPthreadHostImportShim,
-  bootstrapEmscriptenPthreadWorker,
-  createPthreadPoolCoordinator,
-  installPthreadWorkerProxy,
+  allocateHttpfsMailboxPool: loaderAssetManifestApi
+    ? loaderAssetManifestApi.allocateHttpfsMailboxPool
+    : allocateHttpfsMailboxPool,
+  createPatchedPthreadEnv: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createPatchedPthreadEnv
+    : createPatchedPthreadEnv,
+  buildSharedWasmModuleDylinkStub: loaderWasmImportsApi
+    ? loaderWasmImportsApi.buildSharedWasmModuleDylinkStub
+    : buildSharedWasmModuleDylinkStub,
+  extractSharedWasmStubKey: loaderWasmImportsApi
+    ? loaderWasmImportsApi.extractSharedWasmStubKey
+    : extractSharedWasmStubKey,
+  installSharedWasmModuleShim: loaderWasmImportsApi
+    ? loaderWasmImportsApi.installSharedWasmModuleShim
+    : installSharedWasmModuleShim,
+  installPthreadHostImportShim: loaderWasmImportsApi
+    ? loaderWasmImportsApi.installPthreadHostImportShim
+    : installPthreadHostImportShim,
+  bootstrapEmscriptenPthreadWorker: loaderWasmImportsApi
+    ? loaderWasmImportsApi.bootstrapEmscriptenPthreadWorker
+    : bootstrapEmscriptenPthreadWorker,
+  createPthreadPoolCoordinator: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createPthreadPoolCoordinator
+    : createPthreadPoolCoordinator,
+  installPthreadWorkerProxy: loaderWasmImportsApi
+    ? loaderWasmImportsApi.installPthreadWorkerProxy
+    : installPthreadWorkerProxy,
   getPthreadTelemetry,
   getLoaderStatus,
   sanitizeIoWorkerStats: loaderFaultDiagnosticsApi
     ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats
     : sanitizeIoWorkerStats,
-  createRuntimePrewarmBridge,
-  loadPrewarmWarmList,
-  readPrewarmProgress,
-  savePrewarmWarmList,
+  createRuntimePrewarmBridge: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createRuntimePrewarmBridge
+    : createRuntimePrewarmBridge,
+  loadPrewarmWarmList: loaderAssetManifestApi
+    ? loaderAssetManifestApi.loadPrewarmWarmList
+    : loadPrewarmWarmList,
+  readPrewarmProgress: loaderAssetManifestApi
+    ? loaderAssetManifestApi.readPrewarmProgress
+    : readPrewarmProgress,
+  savePrewarmWarmList: loaderAssetManifestApi
+    ? loaderAssetManifestApi.savePrewarmWarmList
+    : savePrewarmWarmList,
   readRuntimeDiagnostics: loaderFaultDiagnosticsApi
     ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics
     : readRuntimeDiagnostics,
-  handleIoWorkerMessage,
-  getWasmMemoryTelemetry,
-  resetWasmMemoryTelemetry,
-  collectTransferableArrayBuffers,
-  releaseWireBytesFromObject,
-  stripWireBytesFromSharedModules,
-  compileWasmModuleStreaming,
-  createSharedWasmModuleCache,
+  handleIoWorkerMessage: loaderAssetManifestApi
+    ? loaderAssetManifestApi.handleIoWorkerMessage
+    : handleIoWorkerMessage,
+  getWasmMemoryTelemetry: loaderAssetManifestApi
+    ? loaderAssetManifestApi.getWasmMemoryTelemetry
+    : getWasmMemoryTelemetry,
+  resetWasmMemoryTelemetry: loaderAssetManifestApi
+    ? loaderAssetManifestApi.resetWasmMemoryTelemetry
+    : resetWasmMemoryTelemetry,
+  collectTransferableArrayBuffers: loaderAssetManifestApi
+    ? loaderAssetManifestApi.collectTransferableArrayBuffers
+    : collectTransferableArrayBuffers,
+  releaseWireBytesFromObject: loaderAssetManifestApi
+    ? loaderAssetManifestApi.releaseWireBytesFromObject
+    : releaseWireBytesFromObject,
+  stripWireBytesFromSharedModules: loaderAssetManifestApi
+    ? loaderAssetManifestApi.stripWireBytesFromSharedModules
+    : stripWireBytesFromSharedModules,
+  compileWasmModuleStreaming: loaderAssetManifestApi
+    ? loaderAssetManifestApi.compileWasmModuleStreaming
+    : compileWasmModuleStreaming,
+  createSharedWasmModuleCache: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createSharedWasmModuleCache
+    : createSharedWasmModuleCache,
   parseGuestManifest: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.parseGuestManifest
     : parseGuestManifest,
@@ -12526,19 +5786,33 @@ const exportedApi = {
   evaluateV8SideModuleBudget: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.evaluateV8SideModuleBudget
     : evaluateV8SideModuleBudget,
-  inspectRuntimeExports,
-  auditIndirectTableAndGotFunc,
-  ensureIndirectFunctionTableCapacity,
-  loadGuestManifest,
-  inspectGpuPacketBatchForPresent,
+  inspectRuntimeExports: loaderWasmImportsApi
+    ? loaderWasmImportsApi.inspectRuntimeExports
+    : inspectRuntimeExports,
+  auditIndirectTableAndGotFunc: loaderWasmImportsApi
+    ? loaderWasmImportsApi.auditIndirectTableAndGotFunc
+    : auditIndirectTableAndGotFunc,
+  ensureIndirectFunctionTableCapacity: loaderWasmImportsApi
+    ? loaderWasmImportsApi.ensureIndirectFunctionTableCapacity
+    : ensureIndirectFunctionTableCapacity,
+  loadGuestManifest: loaderAssetManifestApi
+    ? loaderAssetManifestApi.loadGuestManifest
+    : loadGuestManifest,
+  inspectGpuPacketBatchForPresent: loaderWasmImportsApi
+    ? loaderWasmImportsApi.inspectGpuPacketBatchForPresent
+    : inspectGpuPacketBatchForPresent,
   normalizeBootHttpfsPath: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.normalizeBootHttpfsPath
     : normalizeBootHttpfsPath,
   collectBootBridgeInitFields: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.collectBootBridgeInitFields
     : collectBootBridgeInitFields,
-  createWorkerBootInitPayloads,
-  createWorkerBootInitPayloadsWithTransfers,
+  createWorkerBootInitPayloads: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createWorkerBootInitPayloads
+    : createWorkerBootInitPayloads,
+  createWorkerBootInitPayloadsWithTransfers: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers
+    : createWorkerBootInitPayloadsWithTransfers,
   forwardGpuWorkerMessage,
   sanitizeFrameStats: loaderFaultDiagnosticsApi
     ? loaderFaultDiagnosticsApi.sanitizeFrameStats
@@ -12549,15 +5823,27 @@ const exportedApi = {
   sanitizeRenderStateStats: loaderFaultDiagnosticsApi
     ? loaderFaultDiagnosticsApi.sanitizeRenderStateStats
     : sanitizeRenderStateStats,
-  createHostImports,
+  createHostImports: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createHostImports
+    : createHostImports,
   sanitizeAudioRingReason: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.sanitizeAudioRingReason
     : sanitizeAudioRingReason,
-  probePlaygta6AudioRingDescriptor,
-  readPlaygta6AudioRingDescriptor,
-  attachRuntimeAudioRing,
-  resetAttachedRuntimeAudioRing,
-  scheduleAudioRingRetry,
+  probePlaygta6AudioRingDescriptor: loaderWasmImportsApi
+    ? loaderWasmImportsApi.probePlaygta6AudioRingDescriptor
+    : probePlaygta6AudioRingDescriptor,
+  readPlaygta6AudioRingDescriptor: loaderWasmImportsApi
+    ? loaderWasmImportsApi.readPlaygta6AudioRingDescriptor
+    : readPlaygta6AudioRingDescriptor,
+  attachRuntimeAudioRing: loaderWasmImportsApi
+    ? loaderWasmImportsApi.attachRuntimeAudioRing
+    : attachRuntimeAudioRing,
+  resetAttachedRuntimeAudioRing: loaderWasmImportsApi
+    ? loaderWasmImportsApi.resetAttachedRuntimeAudioRing
+    : resetAttachedRuntimeAudioRing,
+  scheduleAudioRingRetry: loaderWasmImportsApi
+    ? loaderWasmImportsApi.scheduleAudioRingRetry
+    : scheduleAudioRingRetry,
   normalizeAudioContextStateValue: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.normalizeAudioContextStateValue
     : normalizeAudioContextStateValue,
@@ -12570,16 +5856,24 @@ const exportedApi = {
   isAudioRingSabMessage: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.isAudioRingSabMessage
     : isAudioRingSabMessage,
-  createAudioWorkerInitPayload,
-  createAudioWorkerBridge,
-  startInputSabBridge,
+  createAudioWorkerInitPayload: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createAudioWorkerInitPayload
+    : createAudioWorkerInitPayload,
+  createAudioWorkerBridge: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createAudioWorkerBridge
+    : createAudioWorkerBridge,
+  startInputSabBridge: loaderWasmImportsApi
+    ? loaderWasmImportsApi.startInputSabBridge
+    : startInputSabBridge,
   resolveDumpPipelinesEnabled: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.resolveDumpPipelinesEnabled
     : resolveDumpPipelinesEnabled,
   sanitizeDumpRelPath: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.sanitizeDumpRelPath
     : sanitizeDumpRelPath,
-  createMemfsPipelineDumpSyncer,
+  createMemfsPipelineDumpSyncer: loaderAssetManifestApi
+    ? loaderAssetManifestApi.createMemfsPipelineDumpSyncer
+    : createMemfsPipelineDumpSyncer,
   resolveRuntimeScriptUrl: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.resolveRuntimeScriptUrl
     : resolveRuntimeScriptUrl,
@@ -12589,13 +5883,21 @@ const exportedApi = {
   sanitizeSideModuleUrls: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.sanitizeSideModuleUrls
     : sanitizeSideModuleUrls,
-  buildRuntimeModuleConfig,
-  createRuntimeModuleOptions,
-  encodeTestFramePacket,
+  buildRuntimeModuleConfig: loaderWasmImportsApi
+    ? loaderWasmImportsApi.buildRuntimeModuleConfig
+    : buildRuntimeModuleConfig,
+  createRuntimeModuleOptions: loaderWasmImportsApi
+    ? loaderWasmImportsApi.createRuntimeModuleOptions
+    : createRuntimeModuleOptions,
+  encodeTestFramePacket: loaderWasmImportsApi
+    ? loaderWasmImportsApi.encodeTestFramePacket
+    : encodeTestFramePacket,
   postBroadcastOnce: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.postBroadcastOnce
     : postBroadcastOnce,
-  toTransferableArrayBuffer,
+  toTransferableArrayBuffer: loaderWasmImportsApi
+    ? loaderWasmImportsApi.toTransferableArrayBuffer
+    : toTransferableArrayBuffer,
   ptrToNumber: loaderEnvHelpersApi ? loaderEnvHelpersApi.ptrToNumber : ptrToNumber,
   RELAUNCH_SELF_EXIT_CODE,
   GUEST_RELAUNCH_MESSAGE_TYPE,
