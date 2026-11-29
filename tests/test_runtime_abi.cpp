@@ -1498,6 +1498,121 @@ void test_g76_high_draw_count_frame_stress() {
     }
 }
 
+void test_inline_pod_encoder_equivalence() {
+    using namespace playgta6;
+    using namespace playgta6::gpu;
+
+    // Reference stream written exclusively through emit_packet() must match our inline POD
+    // helpers and convenience methods byte-for-byte across fixed, empty, and tailed packets.
+    CommandEncoder ref;
+    CommandEncoder fast;
+
+    const std::array<uint8_t, 12> tail_bytes = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::string_view wgsl = "@compute @workgroup_size(1) fn cs() {}";
+
+    // Empty opcodes
+    ref.emit_packet(GpuOpcode::Nop, nullptr, 0);
+    ref.emit_packet(GpuOpcode::BeginFrame, nullptr, 0);
+    ref.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    ref.emit_packet(GpuOpcode::Present, nullptr, 0);
+    fast.nop();
+    fast.begin_frame();
+    fast.emit_empty(GpuOpcode::EndRenderPass);
+    fast.present();
+
+    // Fixed POD opcodes
+    const GpuClearColorPayload cc{0.1f, 0.2f, 0.3f, 0.4f};
+    ref.emit_packet(GpuOpcode::ClearColor, &cc, sizeof(cc));
+    fast.clear_color(0.1f, 0.2f, 0.3f, 0.4f);
+
+    const GpuCreateBufferPayload cb{7u, GpuBufferUsage::Vertex | GpuBufferUsage::CopyDst, 256u};
+    ref.emit_packet(GpuOpcode::CreateBuffer, &cb, sizeof(cb));
+    fast.create_buffer(7u, GpuBufferUsage::Vertex | GpuBufferUsage::CopyDst, 256u);
+
+    const GpuSetPipelinePayload sp{42u};
+    ref.emit_packet(GpuOpcode::SetPipeline, &sp, sizeof(sp));
+    fast.set_pipeline(42u);
+
+    const GpuSetVertexBufferPayload svb{2u, 7u, 64u};
+    ref.emit_packet(GpuOpcode::SetVertexBuffer, &svb, sizeof(svb));
+    fast.set_vertex_buffer(2u, 7u, 64u);
+
+    const GpuSetIndexBufferPayload sib{9u, static_cast<uint32_t>(GpuIndexFormat::Uint16), 32u};
+    ref.emit_packet(GpuOpcode::SetIndexBuffer, &sib, sizeof(sib));
+    fast.set_index_buffer(9u, GpuIndexFormat::Uint16, 32u);
+
+    const GpuDrawPayload dr{12u, 3u, 4u, 5u};
+    ref.emit_packet(GpuOpcode::Draw, &dr, sizeof(dr));
+    fast.draw(12u, 3u, 4u, 5u);
+
+    const GpuDrawIndexedPayload di{36u, 2u, 6u, -3, 1u};
+    ref.emit_packet(GpuOpcode::DrawIndexed, &di, sizeof(di));
+    fast.draw_indexed(36u, 2u, 6u, -3, 1u);
+
+    const GpuSetBindGroupPayload sbg{1u, 15u};
+    ref.emit_packet(GpuOpcode::SetBindGroup, &sbg, sizeof(sbg));
+    fast.set_bind_group(1u, 15u);
+
+    const GpuCreateComputePipelinePayload ccp{100u, 101u};
+    ref.emit_packet(GpuOpcode::CreateComputePipeline, &ccp, sizeof(ccp));
+    fast.create_compute_pipeline(100u, 101u);
+
+    const GpuSetComputePipelinePayload scp{100u};
+    ref.emit_packet(GpuOpcode::SetComputePipeline, &scp, sizeof(scp));
+    fast.set_compute_pipeline(100u);
+
+    const GpuDispatchComputePayload dc{8u, 4u, 2u};
+    ref.emit_packet(GpuOpcode::DispatchCompute, &dc, sizeof(dc));
+    fast.dispatch_compute(8u, 4u, 2u);
+
+    const GpuDestroyResourcePayload ds{7u};
+    ref.emit_packet(GpuOpcode::DestroyResource, &ds, sizeof(ds));
+    fast.destroy_resource(7u);
+
+    const GpuIndirectPayload ind{7u, 0u, 128u};
+    ref.emit_packet(GpuOpcode::DrawIndirect, &ind, sizeof(ind));
+    fast.indirect(GpuOpcode::DrawIndirect, 7u, 128u);
+
+    // POD + tail (both non-empty and zero-length tail)
+    {
+        const GpuWriteBufferPayload wb{7u, 16u, static_cast<uint32_t>(tail_bytes.size()), 0u};
+        std::vector<uint8_t> combined(sizeof(wb) + tail_bytes.size());
+        std::memcpy(combined.data(), &wb, sizeof(wb));
+        std::memcpy(combined.data() + sizeof(wb), tail_bytes.data(), tail_bytes.size());
+        ref.emit_packet(GpuOpcode::WriteBuffer, combined.data(), static_cast<uint32_t>(combined.size()));
+        fast.write_buffer(7u, 16u, tail_bytes.data(), static_cast<uint32_t>(tail_bytes.size()));
+
+        const GpuWriteBufferPayload wb0{7u, 32u, 0u, 0u};
+        ref.emit_packet(GpuOpcode::WriteBuffer, &wb0, sizeof(wb0));
+        fast.write_buffer(7u, 32u, nullptr, 0u);
+    }
+    {
+        const GpuCreateShaderModulePayload sm{55u, static_cast<uint32_t>(GpuShaderStage::Compute),
+                                              static_cast<uint32_t>(wgsl.size()), 0u};
+        std::vector<uint8_t> combined(sizeof(sm) + wgsl.size());
+        std::memcpy(combined.data(), &sm, sizeof(sm));
+        std::memcpy(combined.data() + sizeof(sm), wgsl.data(), wgsl.size());
+        ref.emit_packet(GpuOpcode::CreateShaderModule, combined.data(), static_cast<uint32_t>(combined.size()));
+        fast.create_shader_module(55u, GpuShaderStage::Compute, wgsl);
+    }
+    {
+        const GpuSetViewportPayload vp{1.0f, 2.0f, 640.0f, 360.0f, 0.0f, 1.0f};
+        ref.emit_packet(GpuOpcode::SetViewport, &vp, sizeof(vp));
+        fast.emit_pod(GpuOpcode::SetViewport, vp);
+
+        const GpuSetBindGroup2Payload bg2{2u, 99u, 3u};
+        const std::array<uint32_t, 3> dyn = {0u, 256u, 512u};
+        std::vector<uint8_t> combined(sizeof(bg2) + sizeof(dyn));
+        std::memcpy(combined.data(), &bg2, sizeof(bg2));
+        std::memcpy(combined.data() + sizeof(bg2), dyn.data(), sizeof(dyn));
+        ref.emit_packet(GpuOpcode::SetBindGroup2, combined.data(), static_cast<uint32_t>(combined.size()));
+        fast.emit_pod_with_tail(GpuOpcode::SetBindGroup2, bg2, dyn.data(), static_cast<uint32_t>(sizeof(dyn)));
+    }
+
+    CHECK(ref.size() == fast.size());
+    CHECK(std::memcmp(ref.data(), fast.data(), ref.size()) == 0);
+}
+
 }  // namespace
 
 void test_guest_state_layout() {
@@ -1576,5 +1691,6 @@ int main() {
     test_g76_append_raw_and_packet_safety();
     test_g76_rule_of_five_and_vector_storage();
     test_g76_high_draw_count_frame_stress();
+    test_inline_pod_encoder_equivalence();
     return 0;
 }

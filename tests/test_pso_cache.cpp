@@ -2331,6 +2331,155 @@ void test_ui_a8_blend_fidelity() {
     }
 }
 
+void test_tracker_pipeline_cache_and_dirty_flags() {
+    PipelineCache cache;
+    D3D12GraphicsPsoDesc d = basic_desc();
+    d.BlendState.RenderTarget[0].BlendEnable = true;
+    d.BlendState.RenderTarget[0].SrcBlend = D3D12Blend::BlendFactor;
+    d.BlendState.RenderTarget[0].DestBlend = D3D12Blend::InvBlendFactor;
+    d.DepthStencilState.DepthEnable = true;
+    d.DepthStencilState.StencilEnable = true;
+    GraphicsPso pso(d);
+
+    CommandListStateTracker t;
+    const RenderTargetViewInfo rt0 = rtv(60, 256, 128, D::R8G8B8A8_UNORM);
+    const RenderTargetViewInfo rt1 = rtv(61, 256, 128, D::R8G8B8A8_UNORM);
+    const DepthStencilViewInfo ds0 = dsv(62, 256, 128, D::D32_FLOAT);
+    const D3D12Viewport vp{10.0f, 12.0f, 200.0f, 100.0f, 0.1f, 0.9f};
+    const D3D12Rect sc{10, 12, 180, 90};
+    const float bf[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+    const uint32_t stride16 = 16;
+    const uint32_t stride32 = 32;
+
+    t.set_render_targets(std::span<const RenderTargetViewInfo>(&rt0, 1), &ds0);
+    t.RSSetViewports(1, &vp);
+    t.RSSetScissorRects(1, &sc);
+    t.OMSetBlendFactor(bf);
+    t.OMSetStencilRef(7);
+    t.IASetPrimitiveTopology(D3DPrimitiveTopology::TriangleList);
+    t.set_vertex_strides(0, 1, &stride16);
+    t.SetPipelineState(&pso);
+
+    // Draw 1: resolves pipeline and emits initial dynamic state.
+    CHECK(t.prepare_draw(&cache));
+    const uint64_t initial_lookups = cache.stats().lookups;
+    CHECK(initial_lookups == 1);
+    uint32_t first_pid = 0;
+    for (const StateEvent& e : t.events()) {
+        if (e.type == StateEventType::SetPipeline) {
+            first_pid = e.pipeline_id;
+        }
+    }
+    CHECK(first_pid != 0);
+
+    // Draw 2: identical re-sets (including identical vertex strides) must hit cached resolution
+    // and emit zero state events.
+    t.clear_events();
+    t.RSSetViewports(1, &vp);
+    t.RSSetScissorRects(1, &sc);
+    t.OMSetBlendFactor(bf);
+    t.OMSetStencilRef(7);
+    t.set_vertex_strides(0, 1, &stride16);
+    t.SetPipelineState(&pso);
+    CHECK(t.prepare_draw(&cache));
+    CHECK(t.events().empty());
+    CHECK(cache.stats().lookups == initial_lookups);
+
+    // Draw 3: changing stride on bound slot must invalidate cached resolution and resolve new variant.
+    t.clear_events();
+    t.set_vertex_strides(0, 1, &stride32);
+    CHECK(t.prepare_draw(&cache));
+    uint32_t second_pid = 0;
+    for (const StateEvent& e : t.events()) {
+        if (e.type == StateEventType::SetPipeline) {
+            second_pid = e.pipeline_id;
+        }
+    }
+    CHECK(second_pid != 0 && second_pid != first_pid);
+    CHECK(cache.stats().lookups == initial_lookups + 1);
+
+    // Draw 4: mutating individual dynamic states marks only those dirty and emits only them.
+    t.clear_events();
+    const D3D12Rect sc2{12, 14, 170, 88};
+    t.RSSetScissorRects(1, &sc2);
+    t.OMSetStencilRef(9);
+    CHECK(t.prepare_draw(&cache));
+    CHECK(t.events().size() == 2);
+    CHECK(t.events()[0].type == StateEventType::SetScissorRect && t.events()[0].scissor.x == 12);
+    CHECK(t.events()[1].type == StateEventType::SetStencilReference && t.events()[1].stencil_reference == 9);
+
+    // Draw 5: switching render target starts a new pass and must re-emit pipeline + all dynamic state.
+    t.clear_events();
+    t.set_render_targets(std::span<const RenderTargetViewInfo>(&rt1, 1), &ds0);
+    CHECK(t.prepare_draw(&cache));
+    bool saw_begin = false, saw_pipe = false, saw_vp = false, saw_sc = false, saw_bc = false, saw_sr = false;
+    for (const StateEvent& e : t.events()) {
+        saw_begin |= (e.type == StateEventType::BeginRenderPass);
+        saw_pipe |= (e.type == StateEventType::SetPipeline && e.pipeline_id == second_pid);
+        saw_vp |= (e.type == StateEventType::SetViewport);
+        saw_sc |= (e.type == StateEventType::SetScissorRect && e.scissor.x == 12);
+        saw_bc |= (e.type == StateEventType::SetBlendConstant);
+        saw_sr |= (e.type == StateEventType::SetStencilReference && e.stencil_reference == 9);
+    }
+    CHECK(saw_begin && saw_pipe && saw_vp && saw_sc && saw_bc && saw_sr);
+
+    // Draw 6: after reset(), setting the same state again must re-emit everything cleanly.
+    t.reset();
+    t.set_render_targets(std::span<const RenderTargetViewInfo>(&rt0, 1), &ds0);
+    t.RSSetViewports(1, &vp);
+    t.RSSetScissorRects(1, &sc);
+    t.OMSetBlendFactor(bf);
+    t.OMSetStencilRef(7);
+    t.IASetPrimitiveTopology(D3DPrimitiveTopology::TriangleList);
+    t.set_vertex_strides(0, 1, &stride16);
+    t.SetPipelineState(&pso);
+    CHECK(t.prepare_draw(&cache));
+    bool saw_reset_pipe = false;
+    for (const StateEvent& e : t.events()) {
+        if (e.type == StateEventType::SetPipeline) {
+            CHECK(e.pipeline_id == first_pid);
+            saw_reset_pipe = true;
+        }
+    }
+    CHECK(saw_reset_pipe);
+
+    // Zero-alloc lower_input_layout: multi-slot signature match + unmatched semantic diagnostic,
+    // plus vs_input_fetches constant-default slot allocation.
+    static const D3D12InputElementDesc elems[] = {
+        {"POSITION", 0, D::R32G32B32_FLOAT, 0, 0, D3D12InputClassification::PerVertexData, 0},
+        {"TEXCOORD", 0, D::R32G32_FLOAT, 1, 0, D3D12InputClassification::PerVertexData, 0},
+    };
+    static const VertexInputSignatureElement sig[] = {
+        {"POSITION", 0, 0},
+        {"TEXCOORD", 0, 2},
+        {"COLOR", 0, 5},  // missing from input layout -> VertexInputMissing diagnostic
+    };
+    D3D12GraphicsPsoDesc sig_desc = basic_desc();
+    sig_desc.pInputElementDescs = elems;
+    sig_desc.NumInputElements = 2;
+    sig_desc.vs_input_signature = sig;
+    sig_desc.vs_input_signature_count = 3;
+    const GraphicsPsoTranslation tr = translate_graphics_pso(sig_desc);
+    CHECK(!is_fatal(tr.diagnostics));
+    CHECK(tr.base.vertex_attribute_count == 2);
+    CHECK(has(tr.diagnostics, PipelineDiag::MissingVertexInput));
+
+    static const VertexInputFetch fetches[] = {
+        {0, 0, 0, WgpuVertexFormat::Float32x3, false},
+        {1, 0, 2, WgpuVertexFormat::Float32x2, false},
+        {0, 0, 5, WgpuVertexFormat::Float32x4, true},  // constant default -> spare slot
+    };
+    D3D12GraphicsPsoDesc fetch_desc = basic_desc();
+    fetch_desc.pInputElementDescs = elems;
+    fetch_desc.NumInputElements = 2;
+    fetch_desc.vs_input_fetches = fetches;
+    fetch_desc.vs_input_fetch_count = 3;
+    const GraphicsPsoTranslation tr2 = translate_graphics_pso(fetch_desc);
+    CHECK(!is_fatal(tr2.diagnostics));
+    CHECK(tr2.base.vertex_attribute_count == 3);
+    CHECK(tr2.default_vertex_slot_mask != 0);
+}
+
 }  // namespace
 
 int main() {
@@ -2357,6 +2506,7 @@ int main() {
     test_tracker_pipeline_failures();
     test_g77_pso_hotpath_stress();
     test_ui_a8_blend_fidelity();
+    test_tracker_pipeline_cache_and_dirty_flags();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_pso_cache failed with %d failure(s)\n", g_failures);
