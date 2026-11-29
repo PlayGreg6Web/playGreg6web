@@ -88,6 +88,7 @@ struct PrewarmUse {
 // Detailed diagnostics for prewarm queue efficiency and build latency distribution.
 struct PrewarmDiagnostics {
     uint32_t races_lost = 0;           // complete_lost() calls (title beat in-flight prewarm)
+    uint32_t layout_rebuilds = 0;      // built with another layout than the title's (warm list of another pack): built again
     uint32_t retired_queued = 0;       // queued entries retired because the title reached them first
     uint32_t pack_skipped = 0;         // warm-list entries skipped because the pack could not resolve them
     uint32_t priority_queued = 0;      // entries enqueued or promoted into the priority lane
@@ -123,6 +124,9 @@ public:
     // The title used a pipeline the host built ahead (task id from take()): counts as a hit and enters
     // the observed list (for the next run) like a title creation.
     bool note_task_used(uint32_t task_id);
+    // The title reached a pipeline the host built ahead with another layout than its own and creates it
+    // again (the build stays unused).
+    void note_layout_rebuild();
 
     // Detail of a taken task (null for module-only entries or an unknown id).
     PrewarmDetail detail_of(uint32_t task_id) const;
@@ -197,6 +201,7 @@ private:
     uint32_t full_done_ = 0;
     uint32_t full_used_ = 0;
     uint32_t races_lost_ = 0;
+    uint32_t layout_rebuilds_ = 0;
     uint32_t retired_queued_ = 0;
     uint32_t pack_skipped_ = 0;
     uint32_t priority_queued_ = 0;

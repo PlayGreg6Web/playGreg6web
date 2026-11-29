@@ -180,12 +180,12 @@ std::string prewarm_host_report_json() {
                   "\"skipped\": %u, \"observed\": %u, \"pipelines_prewarmed\": %u, "
                   "\"pipelines_hit_before_use\": %u, \"pipelines_wasted\": %u, \"build_ms\": %llu, "
                   "\"longest_build_ms\": %llu, \"races_lost\": %u, \"retired_queued\": %u, \"pack_skipped\": %u, "
-                  "\"priority_queued\": %u, \"yield_ms\": %llu}",
+                  "\"priority_queued\": %u, \"layout_rebuilds\": %u, \"yield_ms\": %llu}",
                   p.total, u.prewarmed, u.hit, u.wasted, p.failed, p.skipped, p.observed, u.pipelines_prewarmed,
                   u.pipelines_hit, u.pipelines_wasted,
                   static_cast<unsigned long long>(p.total_ns / 1000000),
                   static_cast<unsigned long long>(p.longest_ns / 1000000),
-                  d.races_lost, d.retired_queued, d.pack_skipped, d.priority_queued,
+                  d.races_lost, d.retired_queued, d.pack_skipped, d.priority_queued, d.layout_rebuilds,
                   static_cast<unsigned long long>(g_yield_ns.load() / 1000000));
     return buf;
 }

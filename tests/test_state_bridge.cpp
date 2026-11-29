@@ -5316,6 +5316,69 @@ void test_prewarm_pipeline_matches_on_demand() {
     gpu::pipeline_prewarm().reset();
 }
 
+// A warm list recorded with another shader pack: the prewarm builds the pipeline key with that pack's
+// layout (here one binding fewer), which the title's bind groups do not match. The title's draw creates
+// the pipeline again under the same id with its own layout, and the build counts as a layout rebuild.
+void test_prewarm_layout_mismatch_rebuilds() {
+    using O = GpuOpcode;
+    gpu::pipeline_prewarm().reset();
+    std::vector<Packet> on_demand;
+    {
+        Scene scene;
+        PrewarmFixture::attach(scene, false);
+        on_demand = PrewarmFixture::draw(scene);
+    }
+    uint32_t title_layout = 0;
+    for (const Packet& p : on_demand) {
+        if (p.opcode == O::CreateRenderPipeline2) title_layout = pod<GpuCreateRenderPipeline2Payload>(p).pipeline_layout_id;
+    }
+    CHECK(title_layout != 0);
+    const std::vector<uint8_t> warm = gpu::pipeline_prewarm().save_warm_list();
+    gpu::pipeline_prewarm().reset();
+    CHECK(gpu::pipeline_prewarm().load_warm_list(warm.data(), warm.size(), nullptr));
+    gpu::PrewarmTask task[2];
+    CHECK(gpu::pipeline_prewarm().take(task, 2) == 1);
+    const gpu::PrewarmDetail detail = gpu::pipeline_prewarm().detail_of(task[0].id);
+    gpu::PrewarmPipelineDesc desc;
+    CHECK(detail != nullptr && gpu::decode_prewarm_pipeline_desc(detail->data(), detail->size(), &desc));
+    CHECK(desc.has_layout && !desc.layout.groups.empty() && !desc.layout.groups[0].bindings.empty());
+    if (!desc.has_layout || desc.layout.groups.empty() || desc.layout.groups[0].bindings.empty()) return;
+    desc.layout.groups[0].bindings.pop_back();  // the other pack's shader references one binding fewer
+    desc.layout.groups[0].content_id ^= 1;
+    desc.layout.content_id ^= 1;
+
+    Scene scene;
+    PrewarmFixture::attach(scene, true);
+    std::vector<Packet> built;
+    CHECK(scene.device.prewarm_pipeline(desc, Scene::kVsModule, Scene::kFsModule, task[0].id,
+                                        [&](gpu::CommandEncoder& enc) { built = decode(enc); }) ==
+          bridge::PrewarmPipelineResult::Built);
+    uint32_t built_id = 0, built_layout = 0;
+    for (const Packet& p : built) {
+        if (p.opcode != O::CreateRenderPipeline2) continue;
+        built_id = pod<GpuCreateRenderPipeline2Payload>(p).id;
+        built_layout = pod<GpuCreateRenderPipeline2Payload>(p).pipeline_layout_id;
+    }
+    CHECK(built_id != 0 && built_layout != 0);
+    CHECK(gpu::pipeline_prewarm().complete(task[0].id, true, 1));
+
+    const std::vector<Packet> list = PrewarmFixture::draw(scene);
+    CHECK(PrewarmFixture::count(list, O::CreateRenderPipeline2) == 1);
+    uint32_t rebuilt_layout = 0;
+    for (const Packet& p : list) {
+        if (p.opcode == O::CreateRenderPipeline2) {
+            CHECK(pod<GpuCreateRenderPipeline2Payload>(p).id == built_id);
+            rebuilt_layout = pod<GpuCreateRenderPipeline2Payload>(p).pipeline_layout_id;
+        }
+        if (p.opcode == O::SetPipeline) CHECK(pod<uint32_t>(p) == built_id);
+    }
+    CHECK(rebuilt_layout != 0 && rebuilt_layout != built_layout);
+    CHECK(gpu::pipeline_prewarm().diagnostics().layout_rebuilds == 1);
+    // The second draw uses it as created: nothing new.
+    CHECK(PrewarmFixture::count(PrewarmFixture::draw(scene), O::CreateRenderPipeline2) == 0);
+    gpu::pipeline_prewarm().reset();
+}
+
 void test_prewarm_title_first_and_concurrent_single_build() {
     using O = GpuOpcode;
     gpu::pipeline_prewarm().reset();
@@ -8383,6 +8446,7 @@ int main() {
     test_norm16_address_texture_upload();
     test_fence_completion_and_ref_lifetime();
     test_prewarm_pipeline_matches_on_demand();
+    test_prewarm_layout_mismatch_rebuilds();
     test_prewarm_title_first_and_concurrent_single_build();
     test_mesh_pso_stall_fast_gate_and_packed_preservation();
     test_deferred_create_preserved_when_resource_released_before_execute();

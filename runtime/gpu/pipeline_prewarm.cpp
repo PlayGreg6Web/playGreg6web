@@ -337,6 +337,11 @@ bool PipelinePrewarm::complete(uint32_t id, bool ok, uint64_t build_ns) {
     return true;
 }
 
+void PipelinePrewarm::note_layout_rebuild() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++layout_rebuilds_;
+}
+
 bool PipelinePrewarm::complete_lost(uint32_t id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (id == 0 || id > slots_.size()) return false;
@@ -378,6 +383,7 @@ PrewarmDiagnostics PipelinePrewarm::diagnostics() const {
     std::lock_guard<std::mutex> lock(mu_);
     PrewarmDiagnostics d;
     d.races_lost = races_lost_;
+    d.layout_rebuilds = layout_rebuilds_;
     d.retired_queued = retired_queued_;
     d.pack_skipped = pack_skipped_;
     d.priority_queued = priority_queued_;
@@ -407,6 +413,7 @@ void PipelinePrewarm::reset() {
     full_done_ = 0;
     full_used_ = 0;
     races_lost_ = 0;
+    layout_rebuilds_ = 0;
     retired_queued_ = 0;
     pack_skipped_ = 0;
     priority_queued_ = 0;

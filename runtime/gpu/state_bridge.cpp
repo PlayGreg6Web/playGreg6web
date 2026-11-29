@@ -1934,21 +1934,30 @@ void StateBridgeDevice::prewarm_barrier() {
     }
 }
 
-void StateBridgeDevice::note_pipeline_reached(uint32_t pipeline_id) {
+bool StateBridgeDevice::note_pipeline_reached(uint32_t pipeline_id, const PipelineLayoutRecord* layout,
+                                              pso::GraphicsPipelineKey* graphics_key) {
     if (!prewarm_sync_.load(std::memory_order_acquire)) {
-        return;
+        return false;
     }
-    uint32_t task = 0;
+    PrewarmBuilt built;
     {
         std::lock_guard lock(prewarm_mutex_);  // also waits for a build in progress
         const auto it = prewarm_pipelines_.find(pipeline_id);
         if (it == prewarm_pipelines_.end()) {
-            return;
+            return false;
         }
-        task = it->second;
+        built = it->second;
         prewarm_pipelines_.erase(it);
     }
-    pipeline_prewarm().note_task_used(task);
+    if (built.layout != layout) {
+        if (graphics_key != nullptr) {
+            *graphics_key = built.graphics;
+        }
+        pipeline_prewarm().note_layout_rebuild();
+        return true;
+    }
+    pipeline_prewarm().note_task_used(built.task);
+    return false;
 }
 
 bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, PrewarmPipelineDesc* desc) {
@@ -2074,7 +2083,10 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
         enc.emit_packet(GpuOpcode::CreateRenderPipeline2, &payload, sizeof(payload));
     }
     submit(enc);
-    prewarm_pipelines_[pipeline_id] = task_id;
+    PrewarmBuilt& built = prewarm_pipelines_[pipeline_id];
+    built.task = task_id;
+    built.layout = layout;
+    built.graphics = desc.graphics;
     return PrewarmPipelineResult::Built;
 }
 
@@ -4390,8 +4402,15 @@ void CommandListBridge::drain_events() {
                 compute_pass_valid_ = false;
             }
             break;
-        case pso::StateEventType::SetPipeline:
-            if (e.pipeline_key != nullptr && graphics_pso_ != nullptr) {
+        case pso::StateEventType::SetPipeline: {
+            // A pipeline the prewarm built with another layout than this state's is created again.
+            pso::GraphicsPipelineKey rebuild_key{};
+            const pso::GraphicsPipelineKey* key = e.pipeline_key;
+            if (key == nullptr && graphics_pso_ != nullptr &&
+                device_.note_pipeline_reached(e.pipeline_id, graphics_pso_->layout_, &rebuild_key)) {
+                key = &rebuild_key;
+            }
+            if (key != nullptr && graphics_pso_ != nullptr) {
                 GpuCreateRenderPipeline2Payload payload{};
                 payload.id = e.pipeline_id;
                 payload.vs_module_id = graphics_pso_->vs_module_id_;
@@ -4400,20 +4419,19 @@ void CommandListBridge::drain_events() {
                     device_.ensure_layout_emitted(graphics_pso_->layout_, encoder_);
                     payload.pipeline_layout_id = graphics_pso_->layout_->id;
                 }
-                std::memcpy(&payload.key, e.pipeline_key, sizeof(payload.key));
+                std::memcpy(&payload.key, key, sizeof(payload.key));
                 sanitize_render_pipeline_key(&payload.key, device_.options().features);
                 device_.emit_device_object(payload.id, encoder_, [&](CommandEncoder& dst) {
                     dst.emit_packet(GpuOpcode::CreateRenderPipeline2, &payload, sizeof(payload));
                 });
                 ++stats_.pipelines_created;
                 diagnostics_ |= graphics_pso_->diagnostics_;
-                device_.record_graphics_pipeline(*e.pipeline_key, graphics_pso_->vs_module_id_,
+                device_.record_graphics_pipeline(*key, graphics_pso_->vs_module_id_,
                                                  graphics_pso_->fs_module_id_, graphics_pso_->layout_);
-            } else if (e.pipeline_key == nullptr) {
-                device_.note_pipeline_reached(e.pipeline_id);  // may be a pipeline the prewarm built
             }
             encoder_.set_pipeline(e.pipeline_id);
             break;
+        }
         case pso::StateEventType::SetViewport: {
             const GpuSetViewportPayload p{e.viewport.x, e.viewport.y, e.viewport.width,
                                           e.viewport.height, e.viewport.min_depth, e.viewport.max_depth};
@@ -6255,7 +6273,9 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         diagnostics_ |= BridgeDiag::NoComputePipeline;
         return nullptr;
     }
-    if (device_.claim_compute_creation(state->pipeline_id_)) {
+    // A pipeline the prewarm built (with another layout than this state's: created again) or a new one.
+    if (device_.claim_compute_creation(state->pipeline_id_) ||
+        device_.note_pipeline_reached(state->pipeline_id_, state->layout_)) {
         GpuCreateComputePipeline2Payload payload{};
         payload.id = state->pipeline_id_;
         payload.cs_module_id = state->cs_module_id_;
@@ -6270,8 +6290,6 @@ ComputePipelineState* CommandListBridge::prepare_compute_dispatch(ComputePipelin
         ++stats_.pipelines_created;
         diagnostics_ |= state->diagnostics_;
         device_.record_compute_pipeline(state->key_, state->cs_module_id_, state->layout_);
-    } else {
-        device_.note_pipeline_reached(state->pipeline_id_);  // may be a pipeline the prewarm built
     }
     if (!compute_pass_valid_ || compute_pipeline_bound_ != state->pipeline_id_) {
         encoder_.set_compute_pipeline(state->pipeline_id_);

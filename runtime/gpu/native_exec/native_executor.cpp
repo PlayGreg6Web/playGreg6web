@@ -4617,7 +4617,8 @@ struct NativeExecutor::Impl {
 
     // `pipelineCache.createBindGroupLayoutFromReflection(desc)` / `device.createBindGroupLayout`.
     // false: an entry Dawn cannot take (counted; the worker's createBindGroupLayout would throw).
-    bool make_bgl_from_entries(const std::vector<reflect::LayoutEntryDesc>& entries, wgpu::BindGroupLayout* out) {
+    bool make_bgl_from_entries(const std::vector<reflect::LayoutEntryDesc>& entries, wgpu::BindGroupLayout* out,
+                               const std::string& label = {}) {
         using K = reflect::LayoutEntryDesc::Kind;
         std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -4669,6 +4670,7 @@ struct NativeExecutor::Impl {
             }
         }
         wgpu::BindGroupLayoutDescriptor d{};
+        if (!label.empty()) d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
         *out = device.CreateBindGroupLayout(&d);
@@ -4709,9 +4711,16 @@ struct NativeExecutor::Impl {
         return true;
     }
 
+    // The label of a layout the executor builds itself, naming the path that built it: Dawn quotes labels
+    // in its validation messages ("bind group layout ... does not match"), and device_error_kinds folds
+    // digits, so the group index is a letter (group 0 = "ga").
+    static std::string path_label(const char* path, int group) {
+        return std::string(path) + "-g" + static_cast<char>('a' + group);
+    }
+
     // A bind group layout of WGSL bindings (a fitted group): buffers without a minimum size (checked
     // at the draw against the shader, like the title's own entries), the rest as the remap synthesizes.
-    wgpu::BindGroupLayout wgsl_bgl(const std::vector<FitBinding>& fb) {
+    wgpu::BindGroupLayout wgsl_bgl(const std::vector<FitBinding>& fb, const std::string& label) {
         std::vector<wgpu::BindGroupLayoutEntry> wes(fb.size());
         for (size_t i = 0; i < fb.size(); ++i) {
             const SynthLayoutEntry se = synth_layout_entry(fb[i].b);
@@ -4742,6 +4751,7 @@ struct NativeExecutor::Impl {
             }
         }
         wgpu::BindGroupLayoutDescriptor d{};
+        d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
         return device.CreateBindGroupLayout(&d);
@@ -4769,6 +4779,7 @@ struct NativeExecutor::Impl {
             wes[i].size = wgpu::kWholeSize;
         }
         wgpu::BindGroupDescriptor bd{};
+        bd.label = {"pg-fit-dummy", WGPU_STRLEN};
         bd.layout = bgl;
         bd.entryCount = wes.size();
         bd.entries = wes.data();
@@ -4852,6 +4863,7 @@ struct NativeExecutor::Impl {
             std::vector<wgpu::BindGroupLayoutEntry> wes(bb.size());
             for (size_t i = 0; i < bb.size(); ++i) to_wgpu_layout_entry(bb[i], &wes[i]);
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"pg-fit-bybinding", WGPU_STRLEN};
             d.entryCount = wes.size();
             d.entries = wes.data();
             bgls[0] = device.CreateBindGroupLayout(&d);
@@ -4864,7 +4876,7 @@ struct NativeExecutor::Impl {
             if (g == 0 && by_binding) continue;
             const std::vector<FitBinding> none;
             const std::vector<FitBinding>& fb = src[g] == FitSource::Wgsl ? wg[g] : none;
-            bgls[g] = fb.empty() ? empty_bgl() : wgsl_bgl(fb);
+            bgls[g] = fb.empty() ? empty_bgl() : wgsl_bgl(fb, path_label("pg-fit-wgsl", static_cast<int>(g)));
             if (g > 0 && src[g] == FitSource::Wgsl) ++stats.layout_fit_wgsl_groups;
             // Group 0 with bindings is the remap's; everything else the stream does not bind gets dummies.
             if (g == 0 && !fb.empty()) continue;
@@ -4872,6 +4884,7 @@ struct NativeExecutor::Impl {
             fd.groups[g] = fit_dummy_group(bgls[g], fb);
         }
         wgpu::PipelineLayoutDescriptor pd{};
+        pd.label = {"pg-fit", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
         wgpu::PipelineLayout fitted_pl = device.CreatePipelineLayout(&pd);
@@ -4918,10 +4931,11 @@ struct NativeExecutor::Impl {
         std::vector<wgpu::BindGroupLayout> bgls;
         for (auto& g : r.groups) {
             wgpu::BindGroupLayout bgl;
-            if (!make_bgl_from_entries(g, &bgl)) return {};
+            if (!make_bgl_from_entries(g, &bgl, path_label("pg-refl", static_cast<int>(bgls.size())))) return {};
             bgls.push_back(std::move(bgl));
         }
         wgpu::PipelineLayoutDescriptor pd{};
+        pd.label = {"pg-refl", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
         wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pd);
@@ -6137,6 +6151,7 @@ struct NativeExecutor::Impl {
     wgpu::BindGroupLayout empty_bgl() {
         if (!empty_layout) {
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"pg-empty", WGPU_STRLEN};
             empty_layout = device.CreateBindGroupLayout(&d);
         }
         return empty_layout;
@@ -6267,6 +6282,7 @@ struct NativeExecutor::Impl {
             std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
             for (size_t i = 0; i < entries.size(); ++i) to_wgpu_layout_entry(entries[i], &wes[i]);
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"t-bgl", WGPU_STRLEN};  // the title's (path_label names the executor's own)
             d.entryCount = wes.size();
             d.entries = wes.data();
             layout_valid = created_valid([&] { layout = device.CreateBindGroupLayout(&d); });
@@ -6346,6 +6362,7 @@ struct NativeExecutor::Impl {
             entry_groups.push_back(std::move(eg));
         }
         wgpu::PipelineLayoutDescriptor d{};
+        d.label = {"t-pl", WGPU_STRLEN};
         d.bindGroupLayoutCount = layouts.size();
         d.bindGroupLayouts = layouts.data();
         PlEntry e;
@@ -10483,6 +10500,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 }
             }
             wgpu::BindGroupDescriptor bd{};
+            bd.label = {"pg-remap", WGPU_STRLEN};
             bd.layout = auto_bgl;
             bd.entryCount = wes.size();
             bd.entries = wes.data();
@@ -10762,6 +10780,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 }
                 if (changed) {
                     wgpu::BindGroupDescriptor bd{};
+                    bd.label = {"pg-alias", WGPU_STRLEN};
                     bd.layout = info->layout;
                     bd.entryCount = wes.size();
                     bd.entries = wes.data();
@@ -11429,6 +11448,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 if (!any) continue;
                 if (!drops[g].empty()) ++stats.usage_unref_groups;
                 wgpu::BindGroupDescriptor bd{};
+                bd.label = {"pg-subst", WGPU_STRLEN};
                 bd.layout = u.layout;
                 bd.entryCount = entries.size();
                 bd.entries = entries.data();

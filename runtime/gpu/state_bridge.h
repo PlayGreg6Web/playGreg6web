@@ -872,8 +872,12 @@ private:
     // prewarm warm list).
     void prewarm_barrier();
     // The title reached pipeline `pipeline_id` without creating it: when the prewarm built it, counts the
-    // hit and enters it into the observed list.
-    void note_pipeline_reached(uint32_t pipeline_id);
+    // hit and enters it into the observed list. True when the prewarm built it with another layout than the
+    // title's `layout` (a warm list recorded with another shader pack: the pipeline key does not name the
+    // layout): the title's bind groups would not match it, so the caller creates the pipeline again with its
+    // own layout; `graphics_key` (graphics pipelines) then receives the key the prewarm built it with.
+    bool note_pipeline_reached(uint32_t pipeline_id, const PipelineLayoutRecord* layout,
+                               pso::GraphicsPipelineKey* graphics_key = nullptr);
     // The title created a pipeline: describes it into the warm list.
     void record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module, uint32_t fs_module,
                                   const PipelineLayoutRecord* layout);
@@ -1043,7 +1047,12 @@ private:
     std::function<uint64_t(uint32_t)> module_pack_key_;
     std::atomic<bool> prewarm_sync_{false};
     std::mutex prewarm_mutex_;
-    std::unordered_map<uint32_t, uint32_t> prewarm_pipelines_;  // pipeline id -> prewarm task id, until the title reaches it
+    struct PrewarmBuilt {
+        uint32_t task = 0;
+        const PipelineLayoutRecord* layout = nullptr;  // the layout the prewarm created it with
+        pso::GraphicsPipelineKey graphics{};
+    };
+    std::unordered_map<uint32_t, PrewarmBuilt> prewarm_pipelines_;  // pipeline id -> its prewarm build, until the title reaches it
     uint32_t ring_buffer_id_ = 0;
     std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
