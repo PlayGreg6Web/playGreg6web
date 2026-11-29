@@ -67,6 +67,11 @@ impl Rdna2PackSummary {
         let _ = writeln!(out, "  \"vertex_packed\": {},", self.vertex_packed);
         let _ = writeln!(out, "  \"fragment_packed\": {},", self.fragment_packed);
         let _ = writeln!(out, "  \"compute_packed\": {},", self.compute_packed);
+        let _ = writeln!(
+            out,
+            "  \"mesh_compute_packed\": {},",
+            self.mesh_compute_packed
+        );
         let _ = writeln!(out, "  \"pack_bytes\": {},", self.pack_bytes);
         out.push_str("  \"binding_limits\": ");
         self.binding_limits.write_json(&mut out, "  ");
@@ -212,6 +217,11 @@ impl Rdna2PackSummary {
         let _ = writeln!(out, "  vertex_packed:     {}", self.vertex_packed);
         let _ = writeln!(out, "  fragment_packed:   {}", self.fragment_packed);
         let _ = writeln!(out, "  compute_packed:    {}", self.compute_packed);
+        let _ = writeln!(
+            out,
+            "  mesh_compute_packed: {}",
+            self.mesh_compute_packed
+        );
         let _ = writeln!(out, "  largest_wgsl_bytes: {}", self.largest_wgsl_bytes);
         let _ = writeln!(out, "  total_wgsl_bytes:  {}", self.total_wgsl_bytes);
         let _ = writeln!(out, "  pack_bytes:        {}", self.pack_bytes);

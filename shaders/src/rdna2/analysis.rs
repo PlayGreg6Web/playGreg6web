@@ -11,8 +11,8 @@ use super::opcodes::{
     sopp_mnemonic, vop3_info, vop3_is_interp_f16, vop3p_num_srcs,
 };
 use super::operands::{
-    SENDMSG_ID_GS_ALLOC_REQ, sendmsg_id, sop1_src_is_pair_narrow_dst, sop2_src_pair_widths,
-    sopc_src_pair_widths,
+    SENDMSG_ID_GS, SENDMSG_ID_GS_ALLOC_REQ, SENDMSG_ID_GS_DONE, sendmsg_id,
+    sop1_src_is_pair_narrow_dst, sop2_src_pair_widths, sopc_src_pair_widths,
 };
 use super::types::{
     Rdna2BranchRef, Rdna2Detail, Rdna2Encoding, Rdna2ExportSummary, Rdna2ExportTarget,
@@ -121,7 +121,12 @@ pub fn analyze_instructions(
                 if *op == 0x0A {
                     has_barriers = true;
                 }
-                if matches!(op, 0x10 | 0x11) && sendmsg_id(*simm16) == SENDMSG_ID_GS_ALLOC_REQ {
+                if matches!(op, 0x10 | 0x11)
+                    && matches!(
+                        sendmsg_id(*simm16),
+                        SENDMSG_ID_GS_ALLOC_REQ | SENDMSG_ID_GS | SENDMSG_ID_GS_DONE
+                    )
+                {
                     has_mesh_signal = true;
                 }
                 if let Some(target_offset) = branch_target {

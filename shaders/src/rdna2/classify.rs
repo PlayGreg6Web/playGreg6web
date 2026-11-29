@@ -2,6 +2,7 @@
 
 use std::collections::BTreeSet;
 
+use super::operands::SENDMSG_ID_GS;
 use super::types::{
     Rdna2AtomicDomain, Rdna2AtomicInfo, Rdna2AtomicOp, Rdna2Detail, Rdna2DsOpInfo, Rdna2DsOpKind,
     Rdna2ExportTarget, Rdna2Instruction, Rdna2MeshMetadata, Rdna2WaitcntInfo, Rdna2WaveOpInfo,
@@ -14,6 +15,7 @@ pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMeta
     let mut meta = Rdna2MeshMetadata::default();
     let mut pos_slots = BTreeSet::new();
     let mut param_slots = BTreeSet::new();
+    let mut has_gs_msg = false;
 
     for inst in instructions {
         if let Some(msg) = inst.sendmsg_info() {
@@ -22,6 +24,10 @@ pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMeta
             }
             if msg.is_gs_done {
                 meta.gs_done_offsets.push(inst.offset);
+                has_gs_msg = true;
+            }
+            if msg.msg_id == SENDMSG_ID_GS {
+                has_gs_msg = true;
             }
         }
         if let Rdna2Detail::Exp { target, done, .. } = inst.detail {
@@ -62,8 +68,9 @@ pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMeta
     meta.done_export_offsets.sort_unstable();
     meta.pos_export_slots = pos_slots.into_iter().collect();
     meta.param_export_slots = param_slots.into_iter().collect();
-    meta.is_mesh_shader =
-        !meta.gs_alloc_req_offsets.is_empty() || !meta.prim_export_offsets.is_empty();
+    meta.is_mesh_shader = !meta.gs_alloc_req_offsets.is_empty()
+        || !meta.prim_export_offsets.is_empty()
+        || has_gs_msg;
     meta
 }
 

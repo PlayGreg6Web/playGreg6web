@@ -20,16 +20,16 @@ use crate::rdna2_to_wgsl::{
 };
 
 use super::manifest::{
-    collect_missing_vs_output_params, infer_manifest_ps_mrt_types, parse_pipeline_dump_manifest,
+    collect_missing_vs_output_params, failure_stage_from_error, infer_manifest_ps_mrt_types,
+    manifest_stage_pack_key, parse_pipeline_dump_manifest, prepare_manifest_stages,
     translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
 use super::types::{
-    BudgetOrder, MIN_RDNA2_BLOB_BYTES, PipelineDumpNativeStage, Rdna2BlobInput,
-    Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackOptions,
-    Rdna2PackResult, Rdna2PackSummary,
+    BudgetOrder, MIN_RDNA2_BLOB_BYTES, Rdna2BlobInput, Rdna2PackEntrySummary, Rdna2PackError,
+    Rdna2PackFailureSummary, Rdna2PackOptions, Rdna2PackResult, Rdna2PackSummary,
 };
 
 struct PackBuildState {
@@ -124,6 +124,22 @@ pub(super) fn validate_wgpk_size(
     Ok(layout.total_size)
 }
 
+pub(super) fn lookup_priority_rank(
+    priority_rank: &HashMap<u64, usize>,
+    hash: u64,
+    is_mesh_compute: bool,
+) -> Option<usize> {
+    let direct = priority_rank.get(&hash).copied();
+    let unsalted = is_mesh_compute
+        .then(|| priority_rank.get(&mesh_compute_pack_key(hash)).copied())
+        .flatten();
+    match (direct, unsalted) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    }
+}
+
 fn build_pack_result(
     mut state: PackBuildState,
     options: &Rdna2PackOptions,
@@ -175,7 +191,9 @@ fn build_pack_result(
                 Vec::with_capacity(state.candidates_by_hash.len());
 
             for (hash, (source_order, entry, summary)) in state.candidates_by_hash {
-                if let Some(&rank) = priority_rank.get(&hash) {
+                if let Some(rank) =
+                    lookup_priority_rank(&priority_rank, hash, summary.mesh_output.is_some())
+                {
                     priority_candidates.push((rank, hash, source_order, entry, summary));
                 } else {
                     regular_candidates.push((hash, source_order, entry, summary));
@@ -266,22 +284,31 @@ fn build_pack_result(
     let priority_hashes_packed = if priority_rank.is_empty() {
         0
     } else {
-        entries
+        entry_summaries
             .iter()
-            .filter(|entry| priority_rank.contains_key(&entry.hash))
+            .filter(|es| {
+                lookup_priority_rank(&priority_rank, es.hash_fnv1a64, es.mesh_output.is_some())
+                    .is_some()
+            })
             .count()
     };
 
     let mut vertex_count = 0usize;
     let mut pixel_count = 0usize;
     let mut compute_count = 0usize;
+    let mut mesh_compute_packed = 0usize;
     let mut largest_wgsl_bytes = 0usize;
     let mut total_wgsl_bytes = 0u64;
-    for entry in &entries {
+    for (entry, es) in entries.iter().zip(entry_summaries.iter()) {
         match entry.stage {
             ShaderStage::Vertex => vertex_count += 1,
             ShaderStage::Fragment => pixel_count += 1,
-            ShaderStage::Compute => compute_count += 1,
+            ShaderStage::Compute => {
+                compute_count += 1;
+                if es.mesh_output.is_some() {
+                    mesh_compute_packed += 1;
+                }
+            }
         }
         let wgsl_len = entry.wgsl.len();
         if wgsl_len > largest_wgsl_bytes {
@@ -344,6 +371,7 @@ fn build_pack_result(
         vertex_packed: vertex_count,
         fragment_packed: pixel_count,
         compute_packed: compute_count,
+        mesh_compute_packed,
         pack_bytes: written.bytes.len(),
         binding_limits,
         entries: entry_summaries,
@@ -884,47 +912,28 @@ fn pack_manifest_into_map(
 
     let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
 
-    // Deduplicate native_stages by `code_identity` (multiple PSO metadata blobs may share one
-    // code blob in `playgta6-pipeline-dump`), preserving original manifest appearance index for
-    // `BudgetOrder::ManifestOrder` while sorting by `code_identity` for deterministic translation
-    // and strict-mode failure reporting.
-    let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
-    let mut unique_stages: Vec<(usize, PipelineDumpNativeStage)> =
-        Vec::with_capacity(manifest.native_stages.len());
-    for entry in &manifest.native_stages {
-        let pack_key = if entry.is_mesh {
-            mesh_compute_pack_key(entry.code_identity)
-        } else {
-            entry.code_identity
-        };
-        if !seen_pack_keys.insert(pack_key) {
-            state.manifest_duplicates_skipped += 1;
-            continue;
-        }
-        let source_order = state.next_source_order;
-        state.next_source_order = state.next_source_order.saturating_add(1);
-        unique_stages.push((source_order, entry.clone()));
-    }
-    unique_stages.sort_by_key(|(_, entry)| {
-        if entry.is_mesh {
-            mesh_compute_pack_key(entry.code_identity)
-        } else {
-            entry.code_identity
-        }
-    });
-
+    let (unique_stages, duplicates_skipped) =
+        prepare_manifest_stages(&manifest, &mut state.next_source_order);
+    state.manifest_duplicates_skipped += duplicates_skipped;
     state.total_blobs += unique_stages.len();
 
     let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
         &unique_stages,
         options.effective_jobs(),
-        |_idx, (_, entry)| {
-            let ps_mrt = if entry.stage == ShaderStage::Fragment {
-                inferred_ps_mrt_map.get(&entry.code_identity)
+        |_idx, prepared| {
+            let ps_mrt = if prepared.entry.stage == ShaderStage::Fragment {
+                inferred_ps_mrt_map.get(&prepared.entry.code_identity)
             } else {
                 None
             };
-            translate_manifest_stage(entry, &canonical_parent, options, ps_mrt, None)
+            translate_manifest_stage(
+                &prepared.entry,
+                &canonical_parent,
+                options,
+                ps_mrt,
+                None,
+                prepared.allow_mesh_auto_promote,
+            )
         },
         |outcome| {
             !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
@@ -935,19 +944,24 @@ fn pack_manifest_into_map(
     // paired PS in `manifest.pipelines`, emitting zero-initialized `param_N: vec4<f32>` outputs.
     let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes);
     if !missing_vs_params.is_empty() {
-        for (idx, (_, entry)) in unique_stages.iter().enumerate() {
-            if entry.stage != ShaderStage::Vertex || entry.is_mesh {
+        for (idx, prepared) in unique_stages.iter().enumerate() {
+            if !matches!(
+                outcomes[idx].as_ref(),
+                Some(TranslatedStageOutcome::Translated(d))
+                    if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
+            ) {
                 continue;
             }
-            let Some(extra_params) = missing_vs_params.get(&entry.code_identity) else {
+            let Some(extra_params) = missing_vs_params.get(&prepared.entry.code_identity) else {
                 continue;
             };
             let patched = translate_manifest_stage(
-                entry,
+                &prepared.entry,
                 &canonical_parent,
                 options,
                 None,
                 Some(extra_params),
+                false,
             );
             if matches!(patched, TranslatedStageOutcome::Translated(_)) {
                 outcomes[idx] = Some(patched);
@@ -955,7 +969,9 @@ fn pack_manifest_into_map(
         }
     }
 
-    for ((source_order, entry), outcome_opt) in unique_stages.into_iter().zip(outcomes.into_iter()) {
+    for (prepared, outcome_opt) in unique_stages.into_iter().zip(outcomes.into_iter()) {
+        let source_order = prepared.source_order;
+        let entry = prepared.entry;
         match outcome_opt.expect("manifest stage before strict abort must have an outcome") {
             TranslatedStageOutcome::Failed { error, reason } => {
                 if options.best_effort {
@@ -963,7 +979,7 @@ fn pack_manifest_into_map(
                     state.failed += 1;
                     state.failures.push(Rdna2PackFailureSummary {
                         code_identity: Some(entry.code_identity),
-                        stage: Some(entry.stage),
+                        stage: Some(failure_stage_from_error(error.as_ref(), entry.stage)),
                         reason,
                     });
                 } else {
@@ -972,16 +988,22 @@ fn pack_manifest_into_map(
                     );
                 }
             }
-            TranslatedStageOutcome::Oversize { .. } => {
-                state.skipped_oversize += 1;
-                state.skipped_or_failed += 1;
+            TranslatedStageOutcome::Oversize { is_mesh } => {
+                let pack_key = manifest_stage_pack_key(&entry, is_mesh);
+                if state.candidates_by_hash.contains_key(&pack_key) {
+                    state.manifest_duplicates_skipped += 1;
+                } else {
+                    state.skipped_oversize += 1;
+                    state.skipped_or_failed += 1;
+                }
             }
             TranslatedStageOutcome::Translated(data) => {
-                let pack_key = if entry.is_mesh {
-                    mesh_compute_pack_key(entry.code_identity)
-                } else {
-                    entry.code_identity
-                };
+                let pack_key = manifest_stage_pack_key(&entry, data.mesh_output.is_some());
+                if let Some(existing) = state.candidates_by_hash.get_mut(&pack_key) {
+                    existing.0 = existing.0.min(source_order);
+                    state.manifest_duplicates_skipped += 1;
+                    continue;
+                }
                 let (pack_entry, entry_summary) = data.into_pack_parts(pack_key);
                 state.insert_translated(
                     pack_key,

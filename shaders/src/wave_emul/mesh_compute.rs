@@ -637,14 +637,21 @@ fn {p}vertex_slot(meshlet: u32, local_vertex: u32) -> u32 {{
 fn {p}allocate_primitives(local_index: u32, primitive_count: u32) -> u32 {{
     if (local_index == 0u) {{
         let count = min(primitive_count, {p}MAX_PRIMITIVES);
-        {p}primitive_base = atomicAdd(&{p}draw_args.index_count, count * {p}INDICES_PER_PRIMITIVE) / {p}INDICES_PER_PRIMITIVE;
+        if (count > 0u) {{
+            {p}primitive_base = atomicAdd(&{p}draw_args.index_count, count * {p}INDICES_PER_PRIMITIVE) / {p}INDICES_PER_PRIMITIVE;
+        }} else {{
+            {p}primitive_base = 0u;
+        }}
     }}
     return workgroupUniformLoad(&{p}primitive_base);
 }}
 
 fn {p}write_vertex(meshlet: u32, local_vertex: u32, vertex: {p}Vertex) {{
-    if (local_vertex < {p}MAX_VERTICES) {{
-        {p}vertices[meshlet * {p}MAX_VERTICES + local_vertex] = vertex;
+    if (meshlet != 0xffffffffu && local_vertex < {p}MAX_VERTICES && meshlet <= (0xffffffffu - local_vertex) / {p}MAX_VERTICES) {{
+        let slot = meshlet * {p}MAX_VERTICES + local_vertex;
+        if (slot < arrayLength(&{p}vertices)) {{
+            {p}vertices[slot] = vertex;
+        }}
     }}
 }}
 "
@@ -655,13 +662,16 @@ fn {p}write_vertex(meshlet: u32, local_vertex: u32, vertex: {p}Vertex) {{
                 out,
                 "// SV_CullPrimitive is lowered to a degenerate (zero-area) triangle.
 fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_indices: vec3<u32>, culled: bool) {{
-    if (primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
-        let first = (primitive_base + primitive) * 3u;
-        let slots = vec3<u32>({p}vertex_slot(meshlet, local_indices.x), {p}vertex_slot(meshlet, local_indices.y), {p}vertex_slot(meshlet, local_indices.z));
-        let written = select(slots, vec3<u32>(slots.x), culled);
-        {p}indices[first] = written.x;
-        {p}indices[first + 1u] = written.y;
-        {p}indices[first + 2u] = written.z;
+    if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
+        let prim_idx = primitive_base + primitive;
+        if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices) / 3u) {{
+            let first = prim_idx * 3u;
+            let slots = vec3<u32>({p}vertex_slot(meshlet, local_indices.x), {p}vertex_slot(meshlet, local_indices.y), {p}vertex_slot(meshlet, local_indices.z));
+            let written = select(slots, vec3<u32>(slots.x), culled);
+            {p}indices[first] = written.x;
+            {p}indices[first + 1u] = written.y;
+            {p}indices[first + 2u] = written.z;
+        }}
     }}
 }}
 "
@@ -671,10 +681,13 @@ fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitiv
             let _ = writeln!(
                 out,
                 "fn {p}write_line(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_indices: vec2<u32>) {{
-    if (primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
-        let first = (primitive_base + primitive) * 2u;
-        {p}indices[first] = {p}vertex_slot(meshlet, local_indices.x);
-        {p}indices[first + 1u] = {p}vertex_slot(meshlet, local_indices.y);
+    if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
+        let prim_idx = primitive_base + primitive;
+        if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices) / 2u) {{
+            let first = prim_idx * 2u;
+            {p}indices[first] = {p}vertex_slot(meshlet, local_indices.x);
+            {p}indices[first + 1u] = {p}vertex_slot(meshlet, local_indices.y);
+        }}
     }}
 }}
 "
@@ -684,8 +697,11 @@ fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitiv
             let _ = writeln!(
                 out,
                 "fn {p}write_point(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_index_value: u32) {{
-    if (primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
-        {p}indices[primitive_base + primitive] = {p}vertex_slot(meshlet, local_index_value);
+    if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
+        let prim_idx = primitive_base + primitive;
+        if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices)) {{
+            {p}indices[prim_idx] = {p}vertex_slot(meshlet, local_index_value);
+        }}
     }}
 }}
 "
@@ -697,7 +713,10 @@ fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitiv
             out,
             "fn {p}write_primitive(primitive_base: u32, primitive: u32, primitive_count: u32, value: {p}Primitive) {{
     if (primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
-        {p}primitives[primitive_base + primitive] = value;
+        let prim_idx = primitive_base + primitive;
+        if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}primitives)) {{
+            {p}primitives[prim_idx] = value;
+        }}
     }}
 }}
 "
@@ -740,9 +759,15 @@ const {p}MAX_MESH_GROUPS: u32 = {WEBGPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION}u;
 // DispatchMesh from an amplification workgroup: call from one invocation; appends `count` mesh
 // groups whose parent is `task_group` and returns the first mesh group index.
 fn {p}emit_mesh_tasks(task_group: u32, count: u32) -> u32 {{
-    let base = atomicAdd(&{p}mesh_tasks.count, count);
-    for (var i = 0u; i < count; i = i + 1u) {{
-        if (base + i < {p}MAX_MESH_GROUPS) {{
+    if (count == 0u) {{
+        return atomicLoad(&{p}mesh_tasks.count);
+    }}
+    let limit = min({p}MAX_MESH_GROUPS, arrayLength(&{p}mesh_tasks.parents));
+    let clamped = min(count, limit);
+    let base = atomicAdd(&{p}mesh_tasks.count, clamped);
+    if (base < limit) {{
+        let write_count = min(clamped, limit - base);
+        for (var i = 0u; i < write_count; i = i + 1u) {{
             {p}mesh_tasks.parents[base + i] = task_group;
         }}
     }}
@@ -750,13 +775,18 @@ fn {p}emit_mesh_tasks(task_group: u32, count: u32) -> u32 {{
 }}
 
 fn {p}mesh_task_parent(mesh_group: u32) -> u32 {{
-    return {p}mesh_tasks.parents[mesh_group];
+    let limit = arrayLength(&{p}mesh_tasks.parents);
+    if (limit == 0u) {{
+        return 0u;
+    }}
+    return {p}mesh_tasks.parents[min(mesh_group, limit - 1u)];
 }}
 
 // Run in a single invocation between the amplification and mesh passes; mesh groups beyond
 // {p}MAX_MESH_GROUPS are dropped.
 fn {p}finalize_mesh_dispatch() {{
-    let count = min(atomicLoad(&{p}mesh_tasks.count), {p}MAX_MESH_GROUPS);
+    let limit = min({p}MAX_MESH_GROUPS, arrayLength(&{p}mesh_tasks.parents));
+    let count = min(atomicLoad(&{p}mesh_tasks.count), limit);
     {p}mesh_dispatch = {p}DispatchIndirectArgs(count, 1u, 1u);
 }}"
         );

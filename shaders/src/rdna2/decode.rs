@@ -156,7 +156,10 @@ pub fn rdna2_code_start_offset(bytes: &[u8]) -> usize {
             .iter()
             .enumerate()
             .all(|(i, &word)| read_inst_word(bytes, 0x18, i) == Some(word));
-        if tail_matches
+        let three_records_match = is_xbox_preamble_record(bytes, 0)
+            && is_xbox_preamble_record(bytes, XBOX_PREAMBLE_RECORD_LEN)
+            && is_xbox_preamble_record(bytes, XBOX_PREAMBLE_RECORD_LEN * 2);
+        if (tail_matches || three_records_match)
             && read_u32_le(bytes, XBOX_SHADER_PREAMBLE_LEN) == Some(XBOX_SHADER_ENTRY_INST)
         {
             return XBOX_SHADER_PREAMBLE_LEN;

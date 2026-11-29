@@ -51,10 +51,12 @@ pub struct PipelineDumpStageRef {
     pub native_code_identity: Option<u64>,
 }
 
-/// One graphics pipeline entry in `manifest.json`'s optional `"pipelines"` array.
+/// One graphics or mesh pipeline entry in `manifest.json`'s optional `"pipelines"` array.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct PipelineDumpGraphicsPipeline {
     pub vs: Option<PipelineDumpStageRef>,
+    /// Optional mesh shader stage reference (`"ms"` / `"mesh"`).
+    pub ms: Option<PipelineDumpStageRef>,
     pub ps: Option<PipelineDumpStageRef>,
     /// Public `DXGI_FORMAT` enum values for color targets `0..8`.
     pub rtv_formats: Vec<u32>,
@@ -300,6 +302,8 @@ pub struct Rdna2PackSummary {
     pub vertex_packed: usize,
     pub fragment_packed: usize,
     pub compute_packed: usize,
+    /// Subset of `compute_packed` entries that are mesh-to-compute translations (`mesh_output.is_some()`).
+    pub mesh_compute_packed: usize,
     pub pack_bytes: usize,
     pub binding_limits: PackBindingLimitSummary,
     pub entries: Vec<Rdna2PackEntrySummary>,

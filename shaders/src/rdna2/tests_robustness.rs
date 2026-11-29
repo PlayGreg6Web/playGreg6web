@@ -875,4 +875,135 @@ fn decodes_mesh_exp_prim_and_s_sendmsg_gs_alloc_req_and_done() {
     assert_eq!(summary.exports[0].target, Rdna2ExportTarget::Pos(0));
     assert_eq!(summary.exports[1].target, Rdna2ExportTarget::Param(0));
     assert_eq!(summary.exports[2].target, Rdna2ExportTarget::Prim);
+    assert_eq!(summary.inferred_stage, Rdna2InferredStage::Mesh);
+}
+
+#[test]
+fn mesh_stage_inference_covers_all_rdna2_signals_without_misclassifying_vs_ps_cs() {
+    // 1) exp prim WITHOUT GS_ALLOC_REQ -> Mesh
+    let mut prim_only = Vec::new();
+    prim_only.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [0, 1, 2, 3]));
+    prim_only.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [4, 0, 0, 0]));
+    prim_only.push(enc_sopp(0x01, 0));
+    let prim_only_bytes = words_to_bytes(&prim_only);
+    assert_eq!(
+        analyze_program(&prim_only_bytes).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+    assert!(extract_mesh_metadata(&decode_program(&prim_only_bytes)).is_mesh_shader);
+
+    // 2) s_sendmsg(GS_ALLOC_REQ) WITHOUT exp prim (e.g. 0-prim culled mesh shader) -> Mesh
+    let alloc_only = words_to_bytes(&[
+        enc_sopp(0x10, u16::from(SENDMSG_ID_GS_ALLOC_REQ)),
+        enc_sopp(0x01, 0),
+    ]);
+    assert_eq!(
+        analyze_program(&alloc_only).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+    assert!(extract_mesh_metadata(&decode_program(&alloc_only)).is_mesh_shader);
+
+    // 3) s_sendmsghalt(GS_ALLOC_REQ) -> Mesh
+    let alloc_halt = words_to_bytes(&[
+        enc_sopp(0x11, u16::from(SENDMSG_ID_GS_ALLOC_REQ)),
+        enc_sopp(0x01, 0),
+    ]);
+    assert_eq!(
+        analyze_program(&alloc_halt).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+
+    // 4) s_sendmsg(MSG_GS, GS_OP_EMIT) + exp pos0 -> Mesh
+    let mut gs_emit = Vec::new();
+    gs_emit.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [0, 1, 2, 3]));
+    gs_emit.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS) | (2 << 4)));
+    gs_emit.push(enc_sopp(0x01, 0));
+    let gs_emit_bytes = words_to_bytes(&gs_emit);
+    assert_eq!(
+        analyze_program(&gs_emit_bytes).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+    assert!(extract_mesh_metadata(&decode_program(&gs_emit_bytes)).is_mesh_shader);
+
+    // 5) s_sendmsg(MSG_GS_DONE) + exp pos0 -> Mesh
+    let mut gs_done = Vec::new();
+    gs_done.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [0, 1, 2, 3]));
+    gs_done.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_DONE)));
+    gs_done.push(enc_sopp(0x01, 0));
+    let gs_done_bytes = words_to_bytes(&gs_done);
+    assert_eq!(
+        analyze_program(&gs_done_bytes).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+    assert!(extract_mesh_metadata(&decode_program(&gs_done_bytes)).is_mesh_shader);
+
+    // 6) 3-record Xbox Scarlett preamble with non-standard record-2 metadata literal + mesh body
+    let mut preambled_mesh = vec![
+        0xd580_0001, 0x03fe_0100, 0x1122_3344, // record 0
+        0xd580_0002, 0x03fe_0100, 0x5566_7788, // record 1
+        0xd580_0003, 0x03fe_0100, 0x99aa_bbcc, // record 2 (custom payload)
+        0xbfa0_0003, // s_inst_prefetch 0x3 at +0x24
+        enc_sopp(0x10, u16::from(SENDMSG_ID_GS_ALLOC_REQ)),
+    ];
+    preambled_mesh.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [4, 0, 0, 0]));
+    preambled_mesh.push(enc_sopp(0x01, 0));
+    let preambled_bytes = words_to_bytes(&preambled_mesh);
+    assert_eq!(rdna2_code_start_offset(&preambled_bytes), XBOX_SHADER_PREAMBLE_LEN);
+    assert_eq!(
+        analyze_program(&preambled_bytes).inferred_stage,
+        Rdna2InferredStage::Mesh
+    );
+
+    // Negative 1: Plain VS (pos0 + param0) must remain Vertex, never Mesh.
+    let mut plain_vs = Vec::new();
+    plain_vs.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [0, 1, 2, 3]));
+    plain_vs.extend_from_slice(&enc_exp(32, 0xF, false, true, false, [4, 5, 6, 7]));
+    plain_vs.push(enc_sopp(0x01, 0));
+    let plain_vs_bytes = words_to_bytes(&plain_vs);
+    assert_eq!(
+        analyze_program(&plain_vs_bytes).inferred_stage,
+        Rdna2InferredStage::Vertex
+    );
+    assert!(!extract_mesh_metadata(&decode_program(&plain_vs_bytes)).is_mesh_shader);
+
+    // Negative 2: SM 6.0 VS using DS wave swizzle + exp pos0 must remain Vertex.
+    let mut wave_vs = vec![
+        (0b110110u32 << 26) | (0x35u32 << 18) | 0x801B, // ds_swizzle_b32 w0
+        (1u32 << 24),                                    // ds_swizzle_b32 w1
+    ];
+    wave_vs.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [0, 1, 2, 3]));
+    wave_vs.push(enc_sopp(0x01, 0));
+    let wave_vs_bytes = words_to_bytes(&wave_vs);
+    assert_eq!(
+        analyze_program(&wave_vs_bytes).inferred_stage,
+        Rdna2InferredStage::Vertex
+    );
+    assert!(!extract_mesh_metadata(&decode_program(&wave_vs_bytes)).is_mesh_shader);
+
+    // Negative 3: Plain PS (v_interp + exp mrt0 + s_sendmsg(INTERRUPT)) must remain Pixel.
+    let mut plain_ps = vec![
+        enc_vintrp(0, 2, 0, 0, 0),
+        enc_sopp(0x10, u16::from(SENDMSG_ID_INTERRUPT)),
+    ];
+    plain_ps.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [2, 2, 2, 2]));
+    plain_ps.push(enc_sopp(0x01, 0));
+    let plain_ps_bytes = words_to_bytes(&plain_ps);
+    assert_eq!(
+        analyze_program(&plain_ps_bytes).inferred_stage,
+        Rdna2InferredStage::Pixel
+    );
+    assert!(!extract_mesh_metadata(&decode_program(&plain_ps_bytes)).is_mesh_shader);
+
+    // Negative 4: Plain CS (smem + barrier + s_sendmsg(GET_DOORBELL)) must remain Compute.
+    let mut plain_cs = Vec::new();
+    plain_cs.extend_from_slice(&enc_smem(0x00, 4, 0, 0x7D, 0, false, false));
+    plain_cs.push(enc_sopp(0x0A, 0));
+    plain_cs.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GET_DOORBELL)));
+    plain_cs.push(enc_sopp(0x01, 0));
+    let plain_cs_bytes = words_to_bytes(&plain_cs);
+    assert_eq!(
+        analyze_program(&plain_cs_bytes).inferred_stage,
+        Rdna2InferredStage::Compute
+    );
+    assert!(!extract_mesh_metadata(&decode_program(&plain_cs_bytes)).is_mesh_shader);
 }

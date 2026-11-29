@@ -7,9 +7,10 @@ use crate::dxbc::parse_dxbc_chunks;
 use crate::dxil_reflect::{
     SignatureComponentType, parse_signature_elements, sanitize_source_path,
 };
+use crate::rdna2::{Rdna2InferredStage, analyze_program};
 use crate::rdna2_to_wgsl::{
     MrtOutputType, Rdna2TranslateOptions, WgslStageParamInfo, dxgi_format_mrt_output_type,
-    parse_fssm_stage_metadata, translate_rdna2_to_wgsl,
+    mesh_compute_pack_key, parse_fssm_stage_metadata, translate_rdna2_to_wgsl,
 };
 
 use super::batch::{TranslatedStageData, TranslatedStageOutcome};
@@ -222,6 +223,7 @@ pub fn parse_pipeline_dump_manifest(
                 continue;
             }
             let vs = parse_stage_ref(item.get("vs"));
+            let ms = parse_stage_ref(item.get("ms")).or_else(|| parse_stage_ref(item.get("mesh")));
             let ps = parse_stage_ref(item.get("ps"));
             let mut rtv_formats = Vec::new();
             if let Some(arr) = item.get("rtv_formats").and_then(JsonValue::as_array) {
@@ -233,9 +235,10 @@ pub fn parse_pipeline_dump_manifest(
                     }
                 }
             }
-            if vs.is_some() || ps.is_some() || !rtv_formats.is_empty() {
+            if vs.is_some() || ms.is_some() || ps.is_some() || !rtv_formats.is_empty() {
                 pipelines.push(PipelineDumpGraphicsPipeline {
                     vs,
+                    ms,
                     ps,
                     rtv_formats,
                 });
@@ -484,9 +487,133 @@ pub(super) fn collect_missing_vs_output_params_from_meta(
     missing
 }
 
+/// Prepared unique stage extracted from `manifest.native_stages` and `manifest.pipelines`.
+#[derive(Debug, Clone)]
+pub(super) struct PreparedManifestStage {
+    pub(super) source_order: usize,
+    pub(super) entry: PipelineDumpNativeStage,
+    /// Allow promoting non-pixel stages whose decoded RDNA2 bytecode infers
+    /// [`Rdna2InferredStage::Mesh`] (e.g. slot-57 mesh stages dumped under `"vertex"`).
+    /// Disabled when `manifest.pipelines[].vs` explicitly binds `code_identity` as a graphics VS
+    /// so NGG vertex shaders stay `vs_main` under their unsalted `code_identity`.
+    pub(super) allow_mesh_auto_promote: bool,
+}
+
+#[inline]
+pub(super) fn manifest_stage_pack_key(
+    entry: &PipelineDumpNativeStage,
+    translated_is_mesh: bool,
+) -> u64 {
+    if entry.is_mesh || translated_is_mesh {
+        mesh_compute_pack_key(entry.code_identity)
+    } else {
+        entry.code_identity
+    }
+}
+
+#[inline]
+pub(super) fn failure_stage_from_error(
+    error: Option<&Rdna2PackError>,
+    fallback: ShaderStage,
+) -> ShaderStage {
+    match error {
+        Some(Rdna2PackError::ShaderFailed {
+            stage: Some(stage), ..
+        }) => *stage,
+        Some(Rdna2PackError::HashMismatch { stage, .. }) => *stage,
+        _ => fallback,
+    }
+}
+
+/// Deduplicate and classify `manifest.native_stages` into deterministic translation tasks,
+/// promoting stages referenced by `manifest.pipelines[].ms` / `"mesh"` and preserving both
+/// unsalted VS and salted mesh-compute entries when a stage is bound in both roles.
+pub(super) fn prepare_manifest_stages(
+    manifest: &PipelineDumpManifest,
+    next_source_order: &mut usize,
+) -> (Vec<PreparedManifestStage>, usize) {
+    let mut explicit_vs_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut explicit_mesh_ids: BTreeSet<u64> = BTreeSet::new();
+    for pipe in &manifest.pipelines {
+        if let Some(vs_id) = pipe.vs.and_then(|s| s.native_code_identity) {
+            explicit_vs_ids.insert(vs_id);
+        }
+        if let Some(ms_id) = pipe.ms.and_then(|s| s.native_code_identity) {
+            explicit_mesh_ids.insert(ms_id);
+        }
+    }
+    for entry in &manifest.native_stages {
+        if entry.is_mesh {
+            explicit_mesh_ids.insert(entry.code_identity);
+        }
+    }
+
+    let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
+    let mut unique_stages: Vec<PreparedManifestStage> =
+        Vec::with_capacity(manifest.native_stages.len());
+    let mut duplicates_skipped = 0usize;
+
+    for entry in &manifest.native_stages {
+        let code_id = entry.code_identity;
+        let in_vs = explicit_vs_ids.contains(&code_id);
+        let in_mesh = explicit_mesh_ids.contains(&code_id);
+
+        if entry.is_mesh || (entry.stage != ShaderStage::Fragment && in_mesh && !in_vs) {
+            let mut promoted = entry.clone();
+            promoted.stage = ShaderStage::Compute;
+            promoted.is_mesh = true;
+            let pack_key = mesh_compute_pack_key(code_id);
+            if !seen_pack_keys.insert(pack_key) {
+                duplicates_skipped += 1;
+                continue;
+            }
+            let source_order = *next_source_order;
+            *next_source_order = next_source_order.saturating_add(1);
+            unique_stages.push(PreparedManifestStage {
+                source_order,
+                entry: promoted,
+                allow_mesh_auto_promote: false,
+            });
+        } else {
+            let pack_key = code_id;
+            if !seen_pack_keys.insert(pack_key) {
+                duplicates_skipped += 1;
+            } else {
+                let source_order = *next_source_order;
+                *next_source_order = next_source_order.saturating_add(1);
+                unique_stages.push(PreparedManifestStage {
+                    source_order,
+                    entry: entry.clone(),
+                    allow_mesh_auto_promote: entry.stage != ShaderStage::Fragment && !in_vs,
+                });
+            }
+
+            if entry.stage != ShaderStage::Fragment && in_vs && in_mesh {
+                let mesh_key = mesh_compute_pack_key(code_id);
+                if seen_pack_keys.insert(mesh_key) {
+                    let mut mesh_entry = entry.clone();
+                    mesh_entry.stage = ShaderStage::Compute;
+                    mesh_entry.is_mesh = true;
+                    let source_order = *next_source_order;
+                    *next_source_order = next_source_order.saturating_add(1);
+                    unique_stages.push(PreparedManifestStage {
+                        source_order,
+                        entry: mesh_entry,
+                        allow_mesh_auto_promote: false,
+                    });
+                }
+            }
+        }
+    }
+
+    unique_stages.sort_by_key(|prepared| manifest_stage_pack_key(&prepared.entry, false));
+
+    (unique_stages, duplicates_skipped)
+}
+
 pub(super) fn collect_missing_vs_output_params(
     manifest: &PipelineDumpManifest,
-    unique_stages: &[(usize, PipelineDumpNativeStage)],
+    unique_stages: &[PreparedManifestStage],
     outcomes: &[Option<TranslatedStageOutcome>],
 ) -> BTreeMap<u64, BTreeSet<u8>> {
     if manifest.pipelines.is_empty() {
@@ -495,12 +622,12 @@ pub(super) fn collect_missing_vs_output_params(
 
     let mut vs_by_id: HashMap<u64, StageInterstageMeta> = HashMap::new();
     let mut ps_by_id: HashMap<u64, StageInterstageMeta> = HashMap::new();
-    for ((_, entry), outcome_opt) in unique_stages.iter().zip(outcomes.iter()) {
+    for (prepared, outcome_opt) in unique_stages.iter().zip(outcomes.iter()) {
         if let Some(TranslatedStageOutcome::Translated(data)) = outcome_opt.as_ref() {
-            match entry.stage {
-                ShaderStage::Vertex if !entry.is_mesh => {
+            match data.stage {
+                ShaderStage::Vertex if data.mesh_output.is_none() => {
                     vs_by_id.insert(
-                        entry.code_identity,
+                        prepared.entry.code_identity,
                         StageInterstageMeta {
                             locations: data.output_locations.clone(),
                             params: data.vs_outputs.clone(),
@@ -509,7 +636,7 @@ pub(super) fn collect_missing_vs_output_params(
                 }
                 ShaderStage::Fragment => {
                     ps_by_id.insert(
-                        entry.code_identity,
+                        prepared.entry.code_identity,
                         StageInterstageMeta {
                             locations: data.input_locations.clone(),
                             params: data.ps_inputs.clone(),
@@ -529,12 +656,13 @@ pub(super) fn translate_manifest_stage(
     options: &Rdna2PackOptions,
     inferred_ps_mrt_types: Option<&BTreeMap<u8, MrtOutputType>>,
     extra_vs_output_params: Option<&BTreeSet<u8>>,
+    allow_mesh_auto_promote: bool,
 ) -> TranslatedStageOutcome {
-    let make_shader_failure = |reason: String| -> TranslatedStageOutcome {
+    let make_shader_failure = |stage: ShaderStage, reason: String| -> TranslatedStageOutcome {
         TranslatedStageOutcome::Failed {
             error: Some(Rdna2PackError::ShaderFailed {
                 code_identity: Some(entry.code_identity),
-                stage: Some(entry.stage),
+                stage: Some(stage),
                 reason: reason.clone(),
             }),
             reason,
@@ -556,16 +684,20 @@ pub(super) fn translate_manifest_stage(
     let canonical_file = match fs::canonicalize(&joined) {
         Ok(target) => target,
         Err(err) => {
-            return make_shader_failure(format!(
-                "failed to locate code_file '{}': {}",
-                sanitize_source_path(&rel_path, None),
-                err.kind()
-            ));
+            return make_shader_failure(
+                entry.stage,
+                format!(
+                    "failed to locate code_file '{}': {}",
+                    sanitize_source_path(&rel_path, None),
+                    err.kind()
+                ),
+            );
         }
     };
 
     if !canonical_file.starts_with(canonical_parent) {
         return make_shader_failure(
+            entry.stage,
             "code_file resolves outside the manifest directory".to_string(),
         );
     }
@@ -573,14 +705,20 @@ pub(super) fn translate_manifest_stage(
     match fs::metadata(&canonical_file) {
         Ok(m) if m.is_file() => {}
         _ => {
-            return make_shader_failure("code_file is not a regular file".to_string());
+            return make_shader_failure(
+                entry.stage,
+                "code_file is not a regular file".to_string(),
+            );
         }
     }
 
     let bytes = match fs::read(&canonical_file) {
         Ok(b) => b,
         Err(err) => {
-            return make_shader_failure(format!("failed to read code_file: {}", err.kind()));
+            return make_shader_failure(
+                entry.stage,
+                format!("failed to read code_file: {}", err.kind()),
+            );
         }
     };
 
@@ -601,11 +739,23 @@ pub(super) fn translate_manifest_stage(
     }
 
     if bytes.len() < MIN_RDNA2_BLOB_BYTES {
-        return make_shader_failure(format!(
-            "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
-            bytes.len()
-        ));
+        return make_shader_failure(
+            entry.stage,
+            format!(
+                "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
+                bytes.len()
+            ),
+        );
     }
+
+    let effective_is_mesh = entry.is_mesh
+        || (allow_mesh_auto_promote
+            && analyze_program(&bytes).inferred_stage == Rdna2InferredStage::Mesh);
+    let effective_stage = if effective_is_mesh {
+        ShaderStage::Compute
+    } else {
+        entry.stage
+    };
 
     let fssm_meta = entry
         .metadata_file
@@ -633,7 +783,7 @@ pub(super) fn translate_manifest_stage(
     }
 
     let translate_opts = Rdna2TranslateOptions {
-        stage: stage_to_override(entry.stage, entry.is_mesh),
+        stage: stage_to_override(entry.stage, effective_is_mesh),
         entry_point: options.translate.entry_point.clone(),
         min_cbv_vec4_count: options.translate.min_cbv_vec4_count,
         workgroup_size: options.translate.workgroup_size,
@@ -651,13 +801,27 @@ pub(super) fn translate_manifest_stage(
                 && out.wgsl.len() > max_wgsl
             {
                 TranslatedStageOutcome::Oversize {
-                    is_mesh: out.mesh_output.is_some(),
+                    is_mesh: effective_is_mesh || out.mesh_output.is_some(),
                 }
             } else {
                 TranslatedStageOutcome::Translated(TranslatedStageData::from_output(out))
             }
         }
-        Ok(_) => make_shader_failure("translated WGSL did not pass Naga validation".to_string()),
-        Err(err) => make_shader_failure(format!("RDNA2->WGSL translation failed: {err}")),
+        Ok(_) => make_shader_failure(
+            effective_stage,
+            if effective_is_mesh {
+                "translated mesh-compute WGSL did not pass Naga validation".to_string()
+            } else {
+                "translated WGSL did not pass Naga validation".to_string()
+            },
+        ),
+        Err(err) => make_shader_failure(
+            effective_stage,
+            if effective_is_mesh {
+                format!("RDNA2->WGSL mesh-compute translation failed: {err}")
+            } else {
+                format!("RDNA2->WGSL translation failed: {err}")
+            },
+        ),
     }
 }

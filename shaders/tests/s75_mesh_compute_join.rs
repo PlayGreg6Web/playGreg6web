@@ -16,11 +16,14 @@ use playgta6_shaders::binding_pack::{
 use playgta6_shaders::convert::ShaderStage;
 use playgta6_shaders::pack::read_pack;
 use playgta6_shaders::rdna2::{
-    Rdna2InferredStage, SENDMSG_ID_GS_ALLOC_REQ, SENDMSG_ID_GS_DONE, analyze_program,
+    Rdna2InferredStage, SENDMSG_ID_GS, SENDMSG_ID_GS_ALLOC_REQ, SENDMSG_ID_GS_DONE,
+    analyze_program,
 };
 use playgta6_shaders::rdna2_pack::{
     Rdna2BlobInput, Rdna2PackOptions, Rdna2StreamingOptions, pack_rdna2_blobs,
-    pack_rdna2_blobs_streaming_to_file, pack_rdna2_manifest,
+    pack_rdna2_blobs_streaming_to_file, pack_rdna2_directory,
+    pack_rdna2_directory_streaming_to_file, pack_rdna2_manifest,
+    pack_rdna2_manifest_streaming_to_file, parse_filename_hint,
 };
 use playgta6_shaders::rdna2_to_wgsl::{
     MESH_OUTPUT_GROUP, MeshOutputLayout, Rdna2StageOverride, Rdna2TranslateOptions,
@@ -28,6 +31,10 @@ use playgta6_shaders::rdna2_to_wgsl::{
 };
 use playgta6_shaders::reflect::{
     SidecarBuildOptions, SidecarStageInput, StageReflectionSidecar,
+};
+use playgta6_shaders::wave_emul::{
+    MeshAttribute, MeshAttributeFormat, MeshBindings, MeshOutputSignature, MeshTopology,
+    mesh_output_wgsl,
 };
 
 // ---------------------------------------------------------------------------
@@ -724,10 +731,368 @@ fn s75_pack_rdna2_auto_mesh_blobs_streaming_and_manifest_roundtrip() {
     let manifest_res =
         pack_rdna2_manifest(&manifest_path, &pack_opts).expect("manifest mesh_shader pack must succeed");
     assert_eq!(manifest_res.summary.translated_ok, 1);
+    assert_eq!(manifest_res.summary.mesh_compute_packed, 1);
     assert_eq!(manifest_res.entries[0].hash, mesh_compute_pack_key(code_id));
     assert_eq!(manifest_res.entries[0].stage, ShaderStage::Compute);
     assert!(manifest_res.summary.entries[0].mesh_output.is_some());
     assert_naga_wgsl_valid(&manifest_res.entries[0].wgsl);
 
     let _ = fs::remove_dir_all(&temp_dir);
+}
+
+/// Build a plain non-mesh vertex shader (`exp pos0` + `exp param0` + `s_endpgm`).
+fn build_plain_vertex_blob() -> Vec<u8> {
+    let mut w = Vec::new();
+    w.push(enc_vop1(0x01, 4, 0xF2)); // v4 = 1.0
+    w.push(enc_vop1(0x01, 5, 128)); // v5 = 0.0
+    w.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [4, 5, 5, 4])); // pos0
+    w.extend_from_slice(&enc_exp(32, 0x3, false, true, false, [4, 5, 0, 0])); // param0 done
+    w.push(enc_sopp(0x01, 0));
+    words_to_bytes(&w)
+}
+
+/// Build a distinct mesh shader variant (`exp prim` without `GS_ALLOC_REQ`, distinct hash).
+fn build_prim_export_only_mesh_blob() -> Vec<u8> {
+    let mut w = Vec::new();
+    w.push(enc_vop1(0x01, 4, 0xF2)); // v4 = 1.0
+    w.push(enc_vop1(0x01, 5, 0xF2)); // v5 = 1.0
+    w.push(enc_vop1(0x01, 6, 128)); // v6 = 0.0
+    w.push(enc_vop1(0x01, 7, 0xF2)); // v7 = 1.0
+    w.push(enc_vop1(0x01, 8, 0xFF)); // v8 = packed tri (0, 1, 2)
+    w.push((2u32 << 20) | (1u32 << 10));
+    w.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [4, 5, 6, 7])); // pos0
+    w.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [8, 0, 0, 0])); // prim done
+    w.push(enc_sopp(0x01, 0));
+    words_to_bytes(&w)
+}
+
+/// Build a distinct mesh shader variant using `MSG_GS` + `MSG_GS_DONE` + `exp pos0`.
+fn build_gs_msg_mesh_blob() -> Vec<u8> {
+    let mut w = Vec::new();
+    w.push(enc_vop1(0x01, 4, 0xF4)); // v4 = 2.0
+    w.push(enc_vop1(0x01, 5, 128)); // v5 = 0.0
+    w.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [4, 5, 5, 4])); // pos0
+    w.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS) | (2 << 4)));
+    w.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_DONE)));
+    w.push(enc_sopp(0x01, 0));
+    words_to_bytes(&w)
+}
+
+/// Build a distinct mesh shader variant for NGG-VS vs dual-use testing (distinct hash).
+fn build_second_mesh_blob(verts: u32, prims: u32) -> Vec<u8> {
+    let mut w = Vec::new();
+    w.push(enc_sop1(0x03, 124, 0xFF)); // s_mov_b32 m0, (prims << 12) | verts
+    w.push((prims << 12) | verts);
+    w.push(enc_sopp(0x10, u16::from(SENDMSG_ID_GS_ALLOC_REQ)));
+    w.push(enc_vop1(0x01, 4, 0xF2));
+    w.push(enc_vop1(0x01, 8, 0xFF));
+    w.push((2u32 << 20) | (1u32 << 10));
+    w.extend_from_slice(&enc_exp(12, 0xF, false, false, false, [4, 4, 4, 4]));
+    w.extend_from_slice(&enc_exp(20, 0x1, false, true, false, [8, 0, 0, 0]));
+    w.push(enc_sopp(0x01, 0));
+    words_to_bytes(&w)
+}
+
+#[test]
+fn s75_manifest_auto_promotes_slot57_mesh_stages_preserves_vs_and_matches_streaming() {
+    let temp_dir = make_temp_dir("pg6_s75_manifest_mesh_coverage");
+    let native_dir = temp_dir.join("native");
+    fs::create_dir_all(&native_dir).expect("create native dir");
+
+    // 1) Slot-57 mesh shader dumped under `"stage": "vertex"` (NOT in pipelines[].vs) -> auto-promotes!
+    let slot57_mesh = build_s16_seeded_mesh_blob();
+    let slot57_id = playgta6_shaders::convert::fnv1a_64(&slot57_mesh);
+    fs::write(native_dir.join("slot57_mesh.bin"), &slot57_mesh).unwrap();
+
+    // 2) Mesh shader (`exp prim` only) dumped under `"stage": "compute"` -> auto-promotes!
+    let prim_only_mesh = build_prim_export_only_mesh_blob();
+    let prim_only_id = playgta6_shaders::convert::fnv1a_64(&prim_only_mesh);
+    fs::write(native_dir.join("prim_only_mesh.bin"), &prim_only_mesh).unwrap();
+
+    // 3) Mesh shader (`MSG_GS` / `MSG_GS_DONE`) dumped under `"stage": "ms"` alias -> mesh!
+    let gs_msg_mesh = build_gs_msg_mesh_blob();
+    let gs_msg_id = playgta6_shaders::convert::fnv1a_64(&gs_msg_mesh);
+    fs::write(native_dir.join("gs_msg_mesh.bin"), &gs_msg_mesh).unwrap();
+
+    // 4) Mesh shader dumped under `"stage": "vertex"` AND referenced by `pipelines[].ms` -> promoted!
+    let pipe_ms_mesh = build_second_mesh_blob(12, 4);
+    let pipe_ms_id = playgta6_shaders::convert::fnv1a_64(&pipe_ms_mesh);
+    fs::write(native_dir.join("pipe_ms_mesh.bin"), &pipe_ms_mesh).unwrap();
+
+    // 5) NGG vertex shader (contains GS_ALLOC_REQ + exp prim) explicitly bound in `pipelines[].vs` -> stays Vertex!
+    let ngg_vs = build_second_mesh_blob(9, 3);
+    let ngg_vs_id = playgta6_shaders::convert::fnv1a_64(&ngg_vs);
+    fs::write(native_dir.join("ngg_vs.bin"), &ngg_vs).unwrap();
+
+    // 6) Plain vertex shader dumped under `"stage": "vertex"` (not in pipelines) -> stays Vertex!
+    let plain_vs = build_plain_vertex_blob();
+    let plain_vs_id = playgta6_shaders::convert::fnv1a_64(&plain_vs);
+    fs::write(native_dir.join("plain_vs.bin"), &plain_vs).unwrap();
+
+    // 7) Dual-role stage referenced in BOTH `pipelines[].vs` AND `pipelines[].ms` -> emits BOTH keys!
+    let dual_stage = build_second_mesh_blob(6, 2);
+    let dual_id = playgta6_shaders::convert::fnv1a_64(&dual_stage);
+    fs::write(native_dir.join("dual_stage.bin"), &dual_stage).unwrap();
+
+    // 8) Duplicate stage: listed as `"vertex"` AND `"mesh-shader"` (same code_identity, not in pipelines.vs)
+    //    -> deduplicated cleanly to a single salted mesh-compute entry!
+    let dup_mesh = build_second_mesh_blob(15, 5);
+    let dup_id = playgta6_shaders::convert::fnv1a_64(&dup_mesh);
+    fs::write(native_dir.join("dup_mesh.bin"), &dup_mesh).unwrap();
+
+    let manifest_path = temp_dir.join("manifest.json");
+    let manifest_json = format!(
+        r#"{{
+  "schema": "playgta6-pipeline-dump",
+  "schema_version": 1,
+  "native_stages": [
+    {{"code_identity": "0x{slot57_id:016x}", "stage": "vertex", "code_file": "native/slot57_mesh.bin"}},
+    {{"code_identity": "0x{prim_only_id:016x}", "stage": "compute", "code_file": "native/prim_only_mesh.bin"}},
+    {{"code_identity": "0x{gs_msg_id:016x}", "stage": "ms", "code_file": "native/gs_msg_mesh.bin"}},
+    {{"code_identity": "0x{pipe_ms_id:016x}", "stage": "vertex", "code_file": "native/pipe_ms_mesh.bin"}},
+    {{"code_identity": "0x{ngg_vs_id:016x}", "stage": "vertex", "code_file": "native/ngg_vs.bin"}},
+    {{"code_identity": "0x{plain_vs_id:016x}", "stage": "vertex", "code_file": "native/plain_vs.bin"}},
+    {{"code_identity": "0x{dual_id:016x}", "stage": "vertex", "code_file": "native/dual_stage.bin"}},
+    {{"code_identity": "0x{dup_id:016x}", "stage": "vertex", "code_file": "native/dup_mesh.bin"}},
+    {{"code_identity": "0x{dup_id:016x}", "stage": "mesh-shader", "code_file": "native/dup_mesh.bin"}}
+  ],
+  "pipelines": [
+    {{"vs": {{"native_code_identity": "0x{ngg_vs_id:016x}"}}, "ps": null}},
+    {{"ms": {{"native_code_identity": "0x{pipe_ms_id:016x}"}}, "ps": null}},
+    {{"vs": {{"native_code_identity": "0x{dual_id:016x}"}}, "mesh": {{"native_code_identity": "0x{dual_id:016x}"}}}}
+  ]
+}}"#
+    );
+    fs::write(&manifest_path, manifest_json).expect("write manifest.json");
+
+    let pack_opts = Rdna2PackOptions::default();
+    let in_mem = pack_rdna2_manifest(&manifest_path, &pack_opts)
+        .expect("in-memory manifest pack must succeed");
+
+    // Expected packed stages:
+    // - 3 Vertex: plain_vs (unsalted), ngg_vs (unsalted), dual_stage (unsalted)
+    // - 6 Mesh-Compute: slot57, prim_only, gs_msg, pipe_ms, dual_stage (salted), dup_mesh (salted)
+    assert_eq!(in_mem.summary.translated_ok, 9);
+    assert_eq!(in_mem.summary.vertex_packed, 3);
+    assert_eq!(in_mem.summary.compute_packed, 6);
+    assert_eq!(in_mem.summary.mesh_compute_packed, 6);
+    assert_eq!(in_mem.summary.fragment_packed, 0);
+    assert_eq!(in_mem.summary.manifest_duplicates_skipped, 1);
+    assert_eq!(in_mem.summary.failed, 0);
+
+    let parsed = read_pack(&in_mem.pack_bytes).expect("read_pack must succeed");
+    assert_eq!(parsed.entries.len(), 9);
+    for entry in &parsed.entries {
+        assert_naga_wgsl_valid(&entry.wgsl);
+    }
+
+    // Verify all 6 mesh stages exist under their exact salted keys with PackStage::Compute + ms_out.
+    for raw_id in [slot57_id, prim_only_id, gs_msg_id, pipe_ms_id, dual_id, dup_id] {
+        let salted = mesh_compute_pack_key(raw_id);
+        let entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.hash == salted)
+            .unwrap_or_else(|| panic!("missing salted mesh entry 0x{salted:016x} for 0x{raw_id:016x}"));
+        assert_eq!(entry.stage, ShaderStage::Compute);
+        assert!(entry.wgsl.contains("@group(3) @binding(0)"));
+        let es = in_mem
+            .summary
+            .entries
+            .iter()
+            .find(|e| e.hash_fnv1a64 == salted)
+            .expect("summary entry for mesh stage");
+        assert!(
+            es.mesh_output.is_some(),
+            "mesh stage 0x{salted:016x} must carry non-null mesh_output"
+        );
+    }
+
+    // Verify all 3 vertex stages exist under their exact unsalted keys with PackStage::Vertex.
+    for raw_id in [plain_vs_id, ngg_vs_id, dual_id] {
+        let entry = parsed
+            .entries
+            .iter()
+            .find(|e| e.hash == raw_id)
+            .unwrap_or_else(|| panic!("missing unsalted vertex entry 0x{raw_id:016x}"));
+        assert_eq!(entry.stage, ShaderStage::Vertex);
+        assert!(entry.wgsl.contains("fn vs_main("));
+        let es = in_mem
+            .summary
+            .entries
+            .iter()
+            .find(|e| e.hash_fnv1a64 == raw_id)
+            .expect("summary entry for vertex stage");
+        assert_eq!(es.mesh_output, None);
+    }
+
+    // Verify reflection sidecar v3 reports all 6 mesh-compute stages cleanly with zero validation errors.
+    let sidecar = in_mem
+        .summary
+        .to_stage_reflection_sidecar(&SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.mesh_compute_stages, 6);
+    assert_eq!(sidecar.census.vertex_stages, 3);
+    assert!(sidecar.validate().is_empty(), "sidecar errors: {:?}", sidecar.validate());
+    let summary_json = in_mem.summary.to_json();
+    let summary_text = in_mem.summary.to_text();
+    assert!(
+        summary_json.contains("\"mesh_compute_packed\": 6"),
+        "JSON:\n{summary_json}"
+    );
+    assert!(
+        summary_text.contains("mesh_compute_packed: 6"),
+        "TEXT:\n{summary_text}"
+    );
+
+    // Verify streaming manifest packer produces byte-identical WGPK and identical summary & sidecar!
+    let stream_out_path = temp_dir.join("manifest_stream.wgsl.pack");
+    let stream_res = pack_rdna2_manifest_streaming_to_file(
+        &manifest_path,
+        &stream_out_path,
+        &Rdna2StreamingOptions {
+            batch_size: 2,
+            ..Rdna2StreamingOptions::default()
+        },
+    )
+    .expect("streaming manifest pack must succeed");
+    let streamed_bytes = fs::read(&stream_out_path).expect("read streamed manifest pack");
+    assert_eq!(
+        streamed_bytes, in_mem.pack_bytes,
+        "streaming and in-memory manifest packs must be byte-identical"
+    );
+    assert_eq!(stream_res.summary, in_mem.summary);
+    assert_eq!(stream_res.summary.to_json(), summary_json);
+
+    // Verify `--priority-hashes` accepts raw unsalted mesh `code_identity` under tight budget
+    // in both in-memory and streaming modes.
+    let single_mesh_cost = in_mem
+        .entries
+        .iter()
+        .find(|e| e.hash == mesh_compute_pack_key(slot57_id))
+        .unwrap()
+        .wgsl
+        .len() as u64
+        + 16 // PACK_HEADER_BYTES
+        + 20; // PACK_ENTRY_BYTES
+    let prio_opts = Rdna2PackOptions {
+        max_pack_bytes: Some(single_mesh_cost),
+        priority_hashes: vec![slot57_id],
+        ..Rdna2PackOptions::default()
+    };
+    let prio_mem = pack_rdna2_manifest(&manifest_path, &prio_opts)
+        .expect("priority-budgeted manifest pack must succeed");
+    assert_eq!(prio_mem.entries.len(), 1);
+    assert_eq!(prio_mem.entries[0].hash, mesh_compute_pack_key(slot57_id));
+    assert_eq!(prio_mem.summary.priority_hashes_packed, 1);
+    assert_eq!(prio_mem.summary.mesh_compute_packed, 1);
+
+    let prio_stream_path = temp_dir.join("prio_stream.wgsl.pack");
+    let prio_stream = pack_rdna2_manifest_streaming_to_file(
+        &manifest_path,
+        &prio_stream_path,
+        &Rdna2StreamingOptions {
+            pack: prio_opts,
+            batch_size: 2,
+            ..Rdna2StreamingOptions::default()
+        },
+    )
+    .expect("priority-budgeted streaming manifest pack must succeed");
+    assert_eq!(fs::read(&prio_stream_path).unwrap(), prio_mem.pack_bytes);
+    assert_eq!(prio_stream.summary, prio_mem.summary);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn s75_directory_mesh_packing_aliases_and_streaming_parity() {
+    assert_eq!(
+        parse_filename_hint("0000112233445566_mesh_shader.bin").stage,
+        Rdna2StageOverride::Mesh
+    );
+    assert_eq!(
+        parse_filename_hint("0000112233445566_mesh_shader.bin").hash,
+        Some(0x0000_1122_3344_5566)
+    );
+    assert_eq!(
+        parse_filename_hint("meshshader_0000112233445577.rdna2").stage,
+        Rdna2StageOverride::Mesh
+    );
+
+    let temp_dir = make_temp_dir("pg6_s75_dir_mesh");
+    let blob_a = build_s16_seeded_mesh_blob();
+    let blob_b = build_prim_export_only_mesh_blob();
+    let blob_c = build_plain_vertex_blob();
+    fs::write(temp_dir.join("000000000000aa01.bin"), &blob_a).unwrap();
+    fs::write(temp_dir.join("000000000000aa02_mesh_shader.bin"), &blob_b).unwrap();
+    fs::write(temp_dir.join("vs_000000000000aa03.bin"), &blob_c).unwrap();
+
+    let in_mem = pack_rdna2_directory(&temp_dir, &Rdna2PackOptions::default())
+        .expect("directory mesh pack must succeed");
+    assert_eq!(in_mem.summary.translated_ok, 3);
+    assert_eq!(in_mem.summary.mesh_compute_packed, 2);
+    assert_eq!(in_mem.summary.compute_packed, 2);
+    assert_eq!(in_mem.summary.vertex_packed, 1);
+
+    let sidecar = in_mem
+        .summary
+        .to_stage_reflection_sidecar(&SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.mesh_compute_stages, 2);
+    assert!(sidecar.stages.contains_key(&mesh_compute_pack_key(0xaa01)));
+    assert!(sidecar.stages.contains_key(&mesh_compute_pack_key(0xaa02)));
+    assert!(sidecar.stages.contains_key(&0xaa03));
+    assert!(sidecar.validate().is_empty());
+
+    let stream_path = temp_dir.join("dir_stream.wgsl.pack");
+    let stream = pack_rdna2_directory_streaming_to_file(
+        &temp_dir,
+        &stream_path,
+        &Rdna2StreamingOptions::default(),
+    )
+    .expect("streaming directory pack must succeed");
+    assert_eq!(fs::read(&stream_path).unwrap(), in_mem.pack_bytes);
+    assert_eq!(stream.summary, in_mem.summary);
+
+    let _ = fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn s75_mesh_compute_wgsl_helpers_validate_edge_cases_and_bounds_guards() {
+    for (threads, max_verts, max_prims, topology) in [
+        ([3, 5, 7], 1, 1, MeshTopology::Points),
+        ([96, 1, 1], 128, 128, MeshTopology::Lines),
+        ([127, 1, 1], 256, 256, MeshTopology::Triangles),
+    ] {
+        let sig = MeshOutputSignature {
+            max_vertices: max_verts,
+            max_primitives: max_prims,
+            topology,
+            vertex_attributes: vec![
+                MeshAttribute::new("position", MeshAttributeFormat::Vec4F32),
+                MeshAttribute::new("uv", MeshAttributeFormat::Vec2F32),
+            ],
+            primitive_attributes: vec![MeshAttribute::new("prim_id", MeshAttributeFormat::U32)],
+            threads_per_meshlet: threads,
+        };
+        let bindings = MeshBindings {
+            amplification: Some((4, 5)),
+            ..MeshBindings::default()
+        };
+        let wgsl = mesh_output_wgsl(&sig, &bindings, "pg6m_")
+            .expect("boundary mesh signature must emit valid WGSL");
+        assert!(
+            wgsl.contains("if (count > 0u)"),
+            "allocate_primitives must short-circuit zero-primitive atomicAdd:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("meshlet != 0xffffffffu"),
+            "vertex/index writers must reject padding sentinel 0xffffffffu:\n{wgsl}"
+        );
+        assert!(
+            wgsl.contains("arrayLength(&pg6m_vertices)")
+                && wgsl.contains("arrayLength(&pg6m_indices)")
+                && wgsl.contains("arrayLength(&pg6m_mesh_tasks.parents)"),
+            "mesh helpers must guard storage buffer bounds with arrayLength:\n{wgsl}"
+        );
+        assert_naga_wgsl_valid(&wgsl);
+    }
 }

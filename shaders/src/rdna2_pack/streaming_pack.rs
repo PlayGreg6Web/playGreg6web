@@ -1,6 +1,6 @@
 //! Zero-OOM spill-and-stream batch RDNA2 -> WGSL -> WGPK v1/v2 archive packer.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -12,23 +12,23 @@ use crate::pack::{
     PACK_ENTRY_BYTES, PACK_ENTRY_BYTES_V2, PACK_HEADER_BYTES, PACK_VERSION_V2, PackError,
     PackVersion, TocEntry,
 };
-use crate::rdna2_to_wgsl::{Rdna2StageOverride, mesh_compute_pack_key};
+use crate::rdna2_to_wgsl::Rdna2StageOverride;
 
 use super::batch::{
     BlobCandidate, BlobTranslateTask, TranslatedStageData, TranslatedStageOutcome,
-    run_parallel_indexed, translate_blob_task,
+    lookup_priority_rank, run_parallel_indexed, translate_blob_task,
 };
 use super::manifest::{
-    StageInterstageMeta, collect_missing_vs_output_params_from_meta, infer_manifest_ps_mrt_types,
-    parse_pipeline_dump_manifest, translate_manifest_stage,
+    StageInterstageMeta, collect_missing_vs_output_params_from_meta, failure_stage_from_error,
+    infer_manifest_ps_mrt_types, manifest_stage_pack_key, parse_pipeline_dump_manifest,
+    prepare_manifest_stages, translate_manifest_stage,
 };
 use super::scan::{
     collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
 };
 use super::types::{
-    BudgetOrder, MIN_RDNA2_BLOB_BYTES, PipelineDumpNativeStage, Rdna2BlobInput,
-    Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackOptions,
-    Rdna2PackSummary,
+    BudgetOrder, MIN_RDNA2_BLOB_BYTES, Rdna2BlobInput, Rdna2PackEntrySummary, Rdna2PackError,
+    Rdna2PackFailureSummary, Rdna2PackOptions, Rdna2PackSummary,
 };
 use super::wgpk_stream::{
     AutoVersionPolicy, STREAMING_COPY_BUF_BYTES, StreamingWgpkWriter, resolve_auto_pack_layout,
@@ -227,7 +227,11 @@ fn finalize_streaming_pack(
             let mut regular_candidates: Vec<(u64, SpilledCandidate)> =
                 Vec::with_capacity(state.candidates_by_hash.len());
             for (hash, cand) in state.candidates_by_hash {
-                if let Some(&rank) = priority_rank.get(&hash) {
+                if let Some(rank) = lookup_priority_rank(
+                    &priority_rank,
+                    hash,
+                    cand.entry_summary.mesh_output.is_some(),
+                ) {
                     priority_candidates.push((rank, hash, cand));
                 } else {
                     regular_candidates.push((hash, cand));
@@ -290,18 +294,30 @@ fn finalize_streaming_pack(
     let mut vertex_count = 0usize;
     let mut pixel_count = 0usize;
     let mut compute_count = 0usize;
+    let mut mesh_compute_packed = 0usize;
     let mut largest_wgsl_bytes = 0usize;
     let mut total_wgsl_bytes = 0u64;
     let mut priority_hashes_packed = 0usize;
 
     for (&hash, cand) in &selected_by_hash {
-        if priority_rank.contains_key(&hash) {
+        if lookup_priority_rank(
+            &priority_rank,
+            hash,
+            cand.entry_summary.mesh_output.is_some(),
+        )
+        .is_some()
+        {
             priority_hashes_packed += 1;
         }
         match cand.stage {
             ShaderStage::Vertex => vertex_count += 1,
             ShaderStage::Fragment => pixel_count += 1,
-            ShaderStage::Compute => compute_count += 1,
+            ShaderStage::Compute => {
+                compute_count += 1;
+                if cand.entry_summary.mesh_output.is_some() {
+                    mesh_compute_packed += 1;
+                }
+            }
         }
         let len = cand.wgsl_len as usize;
         largest_wgsl_bytes = largest_wgsl_bytes.max(len);
@@ -399,6 +415,7 @@ fn finalize_streaming_pack(
         vertex_packed: vertex_count,
         fragment_packed: pixel_count,
         compute_packed: compute_count,
+        mesh_compute_packed,
         pack_bytes: usize::try_from(write_summary.total_bytes).unwrap_or(usize::MAX),
         binding_limits,
         entries: entry_summaries,
@@ -649,30 +666,9 @@ fn stream_manifest_into_spill(
 
     let inferred_ps_mrt_map = infer_manifest_ps_mrt_types(&manifest, &canonical_parent);
 
-    let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
-    let mut unique_stages: Vec<(usize, PipelineDumpNativeStage)> =
-        Vec::with_capacity(manifest.native_stages.len());
-    for entry in &manifest.native_stages {
-        let pack_key = if entry.is_mesh {
-            mesh_compute_pack_key(entry.code_identity)
-        } else {
-            entry.code_identity
-        };
-        if !seen_pack_keys.insert(pack_key) {
-            state.manifest_duplicates_skipped += 1;
-            continue;
-        }
-        let source_order = state.next_source_order;
-        state.next_source_order = state.next_source_order.saturating_add(1);
-        unique_stages.push((source_order, entry.clone()));
-    }
-    unique_stages.sort_by_key(|(_, entry)| {
-        if entry.is_mesh {
-            mesh_compute_pack_key(entry.code_identity)
-        } else {
-            entry.code_identity
-        }
-    });
+    let (unique_stages, duplicates_skipped) =
+        prepare_manifest_stages(&manifest, &mut state.next_source_order);
+    state.manifest_duplicates_skipped += duplicates_skipped;
     state.total_blobs += unique_stages.len();
 
     let track_interstage = !manifest.pipelines.is_empty();
@@ -684,13 +680,20 @@ fn stream_manifest_into_spill(
         let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
             chunk,
             options.effective_jobs(),
-            |_idx, (_, entry)| {
-                let ps_mrt = if entry.stage == ShaderStage::Fragment {
-                    inferred_ps_mrt_map.get(&entry.code_identity)
+            |_idx, prepared| {
+                let ps_mrt = if prepared.entry.stage == ShaderStage::Fragment {
+                    inferred_ps_mrt_map.get(&prepared.entry.code_identity)
                 } else {
                     None
                 };
-                translate_manifest_stage(entry, &canonical_parent, options, ps_mrt, None)
+                translate_manifest_stage(
+                    &prepared.entry,
+                    &canonical_parent,
+                    options,
+                    ps_mrt,
+                    None,
+                    prepared.allow_mesh_auto_promote,
+                )
             },
             |outcome| {
                 !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
@@ -706,7 +709,9 @@ fn stream_manifest_into_spill(
             .sum();
         state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
 
-        for ((source_order, entry), outcome_opt) in chunk.iter().zip(outcomes.into_iter()) {
+        for (prepared, outcome_opt) in chunk.iter().zip(outcomes.into_iter()) {
+            let source_order = prepared.source_order;
+            let entry = &prepared.entry;
             match outcome_opt.expect("manifest stage before strict abort must have an outcome") {
                 TranslatedStageOutcome::Failed { error, reason } => {
                     if options.best_effort {
@@ -714,7 +719,7 @@ fn stream_manifest_into_spill(
                         state.failed += 1;
                         state.failures.push(Rdna2PackFailureSummary {
                             code_identity: Some(entry.code_identity),
-                            stage: Some(entry.stage),
+                            stage: Some(failure_stage_from_error(error.as_ref(), entry.stage)),
                             reason,
                         });
                     } else {
@@ -723,14 +728,19 @@ fn stream_manifest_into_spill(
                         );
                     }
                 }
-                TranslatedStageOutcome::Oversize { .. } => {
-                    state.skipped_oversize += 1;
-                    state.skipped_or_failed += 1;
+                TranslatedStageOutcome::Oversize { is_mesh } => {
+                    let pack_key = manifest_stage_pack_key(entry, is_mesh);
+                    if state.candidates_by_hash.contains_key(&pack_key) {
+                        state.manifest_duplicates_skipped += 1;
+                    } else {
+                        state.skipped_oversize += 1;
+                        state.skipped_or_failed += 1;
+                    }
                 }
                 TranslatedStageOutcome::Translated(data) => {
                     if track_interstage {
-                        match entry.stage {
-                            ShaderStage::Vertex if !entry.is_mesh => {
+                        match data.stage {
+                            ShaderStage::Vertex if data.mesh_output.is_none() => {
                                 vs_interstage.insert(
                                     entry.code_identity,
                                     StageInterstageMeta {
@@ -751,12 +761,13 @@ fn stream_manifest_into_spill(
                             _ => {}
                         }
                     }
-                    let pack_key = if entry.is_mesh {
-                        mesh_compute_pack_key(entry.code_identity)
-                    } else {
-                        entry.code_identity
-                    };
-                    state.record_spilled(pack_key, *source_order, data, options)?;
+                    let pack_key = manifest_stage_pack_key(entry, data.mesh_output.is_some());
+                    if let Some(existing) = state.candidates_by_hash.get_mut(&pack_key) {
+                        existing.source_order = existing.source_order.min(source_order);
+                        state.manifest_duplicates_skipped += 1;
+                        continue;
+                    }
+                    state.record_spilled(pack_key, source_order, data, options)?;
                 }
             }
         }
@@ -766,8 +777,12 @@ fn stream_manifest_into_spill(
         let missing_vs_params =
             collect_missing_vs_output_params_from_meta(&manifest, &vs_interstage, &ps_interstage);
         if !missing_vs_params.is_empty() {
-            for (source_order, entry) in &unique_stages {
-                if entry.stage != ShaderStage::Vertex || entry.is_mesh {
+            for prepared in &unique_stages {
+                let entry = &prepared.entry;
+                if entry.stage != ShaderStage::Vertex
+                    || entry.is_mesh
+                    || !vs_interstage.contains_key(&entry.code_identity)
+                {
                     continue;
                 }
                 let Some(extra_params) = missing_vs_params.get(&entry.code_identity) else {
@@ -779,8 +794,9 @@ fn stream_manifest_into_spill(
                     options,
                     None,
                     Some(extra_params),
+                    false,
                 ) {
-                    state.record_spilled(entry.code_identity, *source_order, data, options)?;
+                    state.record_spilled(entry.code_identity, prepared.source_order, data, options)?;
                 }
             }
         }

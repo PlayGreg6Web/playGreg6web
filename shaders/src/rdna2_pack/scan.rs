@@ -33,7 +33,10 @@ fn parse_stage_token(token: &str) -> Option<Rdna2StageOverride> {
         Some(Rdna2StageOverride::Pixel)
     } else if token.eq_ignore_ascii_case("cs") || token.eq_ignore_ascii_case("compute") {
         Some(Rdna2StageOverride::Compute)
-    } else if token.eq_ignore_ascii_case("ms") || token.eq_ignore_ascii_case("mesh") {
+    } else if token.eq_ignore_ascii_case("ms")
+        || token.eq_ignore_ascii_case("mesh")
+        || token.eq_ignore_ascii_case("meshshader")
+    {
         Some(Rdna2StageOverride::Mesh)
     } else {
         None
@@ -140,6 +143,11 @@ pub fn parse_filename_hint(name: &str) -> Rdna2FilenameHint {
     let (stage, remaining): (Rdna2StageOverride, &[&str]) =
         if let Some(s) = parse_stage_token(parts[0]) {
             (s, &parts[1..])
+        } else if parts.len() >= 2
+            && parts[parts.len() - 2].eq_ignore_ascii_case("mesh")
+            && parts[parts.len() - 1].eq_ignore_ascii_case("shader")
+        {
+            (Rdna2StageOverride::Mesh, &parts[..parts.len() - 2])
         } else if let Some(s) = parse_stage_token(parts[parts.len() - 1]) {
             (s, &parts[..parts.len() - 1])
         } else {
@@ -189,15 +197,21 @@ pub(super) const fn stage_override_key(stage: Rdna2StageOverride) -> u8 {
 }
 
 pub(super) fn parse_manifest_stage(value: &str) -> Option<(ShaderStage, bool)> {
-    if value.eq_ignore_ascii_case("vertex") {
+    if value.eq_ignore_ascii_case("vertex") || value.eq_ignore_ascii_case("vs") {
         Some((ShaderStage::Vertex, false))
-    } else if value.eq_ignore_ascii_case("pixel") || value.eq_ignore_ascii_case("fragment") {
+    } else if value.eq_ignore_ascii_case("pixel")
+        || value.eq_ignore_ascii_case("fragment")
+        || value.eq_ignore_ascii_case("ps")
+        || value.eq_ignore_ascii_case("fs")
+    {
         Some((ShaderStage::Fragment, false))
-    } else if value.eq_ignore_ascii_case("compute") {
+    } else if value.eq_ignore_ascii_case("compute") || value.eq_ignore_ascii_case("cs") {
         Some((ShaderStage::Compute, false))
     } else if value.eq_ignore_ascii_case("mesh")
         || value.eq_ignore_ascii_case("ms")
         || value.eq_ignore_ascii_case("mesh_shader")
+        || value.eq_ignore_ascii_case("mesh-shader")
+        || value.eq_ignore_ascii_case("meshshader")
     {
         Some((ShaderStage::Compute, true))
     } else {

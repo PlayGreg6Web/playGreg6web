@@ -792,6 +792,53 @@ fn parse_pipeline_dump_manifest_parses_stages_and_rejects_malformed_inputs() {
     // Deeply nested JSON must return a clean error rather than overflowing the stack.
     let deep = format!("{}{}", "[".repeat(128), "]".repeat(128));
     assert!(parse_pipeline_dump_manifest(&deep).is_err());
+
+    // Stage aliases (`vs`, `ps`, `fs`, `cs`, `mesh`, `ms`, `mesh_shader`, `mesh-shader`,
+    // `meshshader`) and `pipelines[].ms` / `pipelines[].mesh` must parse cleanly.
+    let alias_json = r#"{
+        "schema": "playgta6-pipeline-dump",
+        "schema_version": 1,
+        "native_stages": [
+            {"code_identity": "0x1", "stage": "vs", "code_file": "native/1.bin"},
+            {"code_identity": "0x2", "stage": "ps", "code_file": "native/2.bin"},
+            {"code_identity": "0x3", "stage": "fs", "code_file": "native/3.bin"},
+            {"code_identity": "0x4", "stage": "cs", "code_file": "native/4.bin"},
+            {"code_identity": "0x5", "stage": "ms", "code_file": "native/5.bin"},
+            {"code_identity": "0x6", "stage": "mesh_shader", "code_file": "native/6.bin"},
+            {"code_identity": "0x7", "stage": "mesh-shader", "code_file": "native/7.bin"},
+            {"code_identity": "0x8", "stage": "meshshader", "code_file": "native/8.bin"}
+        ],
+        "pipelines": [
+            {"ms": {"native_code_identity": "0x5"}, "ps": {"native_code_identity": "0x2"}},
+            {"mesh": {"native_code_identity": "0x6"}}
+        ]
+    }"#;
+    let alias_parsed =
+        parse_pipeline_dump_manifest(alias_json).expect("manifest aliases must parse");
+    assert_eq!(alias_parsed.native_stages.len(), 8);
+    assert_eq!(alias_parsed.native_stages[0].stage, ShaderStage::Vertex);
+    assert!(!alias_parsed.native_stages[0].is_mesh);
+    assert_eq!(alias_parsed.native_stages[1].stage, ShaderStage::Fragment);
+    assert_eq!(alias_parsed.native_stages[2].stage, ShaderStage::Fragment);
+    assert_eq!(alias_parsed.native_stages[3].stage, ShaderStage::Compute);
+    assert!(!alias_parsed.native_stages[3].is_mesh);
+    for idx in 4..8 {
+        assert_eq!(alias_parsed.native_stages[idx].stage, ShaderStage::Compute);
+        assert!(alias_parsed.native_stages[idx].is_mesh);
+    }
+    assert_eq!(alias_parsed.pipelines.len(), 2);
+    assert_eq!(
+        alias_parsed.pipelines[0]
+            .ms
+            .and_then(|s| s.native_code_identity),
+        Some(0x5)
+    );
+    assert_eq!(
+        alias_parsed.pipelines[1]
+            .ms
+            .and_then(|s| s.native_code_identity),
+        Some(0x6)
+    );
 }
 
 #[test]
