@@ -399,6 +399,8 @@ struct AutoLayoutMeta {
     // one gets a dummy of the title's entry.
     bool by_binding = false;
     std::vector<LayoutEntry> by_binding_entries;
+    // The reflection's layout (the WGSL's bindings) is over a per-stage limit: no valid group 0 exists.
+    bool reflected_over_limits = false;
     // Per entry of `bindings`: the WGSL binding's minimum size from the stages' reflection (0 = none
     // known). The remap binds a buffer range at least this big: extended within the buffer, else a
     // zero-padded copy of the range (a compacted stage can declare a block past the title's view).
@@ -4690,6 +4692,15 @@ struct NativeExecutor::Impl {
         std::vector<uint32_t> nums;
         for (const auto& e : r.groups[0]) nums.push_back(e.binding);
         if (!remap_bindings_match(nums, meta.bindings)) return {};
+        // Over a per-stage limit: every bind group built against this group 0 would be an error too. The
+        // pipeline stays on 'auto' and the remap marks group 0 invalid (nothing is created against it).
+        if (const std::string excess = reflected_limit_excess(r.groups, stage_limits); !excess.empty()) {
+            meta.reflected_over_limits = true;
+            if (++stats.remap_layouts_over_limits <= 8)
+                std::fprintf(stderr, "[native_exec] remap layout from reflection is over a per-stage limit: %s\n",
+                             excess.c_str());
+            return {};
+        }
         for (auto& e : r.groups[0])
             if (e.kind == reflect::LayoutEntryDesc::Kind::Texture)
                 e.sample_type = wgsl_texture_sample_code(meta.bindings, e.binding, e.sample_type);
@@ -9567,6 +9578,11 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (!has_pipeline) return out;  // 'unsupported': the original command stays
         out.status = RemapResult::Status::Empty;
         if (meta.bindings.empty()) return out;
+        if (meta.reflected_over_limits) {  // no group 0 layout within the limits: never bound
+            ++stats.remap_over_limit_skips;
+            out.status = RemapResult::Status::Invalid;
+            return out;
+        }
 
         static const std::vector<RemapResource> kNone;
         const std::vector<RemapResource>& av = desc ? desc->model : kNone;
@@ -12254,6 +12270,8 @@ std::string NativeExecutor::stats_json() const {
     num("async_pipeline_wait_ns", st.async_pipeline_wait_ns);
     num("pipeline_pending_skips", st.pipeline_pending_skips);
     num("remap_reflected_layouts", st.remap_reflected_layouts);
+    num("remap_layouts_over_limits", st.remap_layouts_over_limits);
+    num("remap_over_limit_skips", st.remap_over_limit_skips);
     num("layout_fit_pipelines", st.layout_fit_pipelines);
     num("layout_fit_wgsl_groups", st.layout_fit_wgsl_groups);
     num("layout_fit_over_limits", st.layout_fit_over_limits);

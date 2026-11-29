@@ -528,6 +528,8 @@ struct ExecutorStats {
     uint32_t limit_samplers_per_stage = 0;
     uint32_t limit_storage_textures_per_stage = 0;
     uint64_t remap_reflected_layouts = 0;  // v2 remap pipelines built with an explicit reflection layout (no wait for the compiled pipeline)
+    uint64_t remap_layouts_over_limits = 0;  // v2 remap pipelines whose reflection layout is over a per-stage limit (left on 'auto')
+    uint64_t remap_over_limit_skips = 0;     // remaps of such a pipeline: group 0 marked invalid, no bind group created
     uint64_t pipeline_failed_skips = 0;  // draws / dispatches dropped because their async pipeline failed to compile
     uint64_t write_masks_cleared = 0;  // color targets the fragment stage does not write: writeMask forced to 0
     uint64_t async_pipeline_failures = 0;  // creation failed: the pipeline became an error object

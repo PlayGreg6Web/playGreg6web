@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "gpu/native_exec/m1_model.h"
+#include "gpu/native_exec/reflection_model.h"
 
 namespace playgta6::gpu::native_exec {
 
@@ -924,6 +925,23 @@ inline std::string stage_limit_excess(const std::vector<LimitEntry>& entries, co
                        kStage[s] + ")";
     }
     return {};
+}
+
+// A reflected layout entry (reflection_model.h) as the per-stage counts see it; an external texture
+// counts as a sampled texture.
+inline LimitEntry limit_entry_of(const reflect::LayoutEntryDesc& le) {
+    using K = reflect::LayoutEntryDesc::Kind;
+    const uint8_t kind = le.kind == K::Buffer ? 0 : le.kind == K::Sampler ? 1 : le.kind == K::StorageTexture ? 3 : 2;
+    return LimitEntry{le.visibility, kind, static_cast<uint8_t>(le.kind == K::Buffer ? le.buffer_type : 0)};
+}
+
+// stage_limit_excess over every group of a layout built from the stages' reflection.
+inline std::string reflected_limit_excess(const std::vector<std::vector<reflect::LayoutEntryDesc>>& groups,
+                                          const StageLimits& lim) {
+    std::vector<LimitEntry> entries;
+    for (const auto& g : groups)
+        for (const reflect::LayoutEntryDesc& le : g) entries.push_back(limit_entry_of(le));
+    return stage_limit_excess(entries, lim);
 }
 
 // Where each group of a fitted layout comes from.

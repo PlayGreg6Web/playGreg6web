@@ -1264,6 +1264,44 @@ void test_fit_stage_limits() {
     CHECK(m2.size() == 1 && m2[0].visibility == kFitFragment);
 }
 
+// A v2 remap layout built from the stages' reflection is checked against the per-stage limits before
+// any bind group is created against its group 0 (a compute shader with 16 uniforms + 16 storage
+// buffers in group 0 is over Dawn D3D12's 12 uniform buffers).
+void test_reflected_remap_layout_limits() {
+    using namespace playgta6::gpu::native_exec;
+    using K = reflect::LayoutEntryDesc::Kind;
+    StageLimits lim;
+    lim.uniform_buffers = 12;
+    lim.storage_buffers = 16;
+    lim.storage_textures = 8;
+    auto entry = [](uint32_t binding, K kind, uint8_t buffer_type = 0) {
+        reflect::LayoutEntryDesc d;
+        d.binding = binding;
+        d.visibility = kFitCompute;
+        d.kind = kind;
+        d.buffer_type = buffer_type;
+        return d;
+    };
+    std::vector<std::vector<reflect::LayoutEntryDesc>> groups(1);
+    for (uint32_t b = 0; b < 16; ++b) groups[0].push_back(entry(b, K::Buffer, 0));
+    for (uint32_t b = 62; b < 78; ++b) groups[0].push_back(entry(b, K::Buffer, 2));
+    CHECK(reflected_limit_excess(groups, lim) == "uniform buffers 16 > 12 (compute)");
+    groups[0].erase(groups[0].begin() + 12, groups[0].begin() + 16);  // 12 uniforms: at the limit
+    CHECK(reflected_limit_excess(groups, lim).empty());
+    // The counts span every group of the layout; read-only storage counts as storage.
+    groups.push_back({entry(0, K::Buffer, 1)});
+    CHECK(reflected_limit_excess(groups, lim) == "storage buffers 17 > 16 (compute)");
+    groups.pop_back();
+    // Kinds map like LayoutEntry: sampler 1, texture 2, storage texture 3 (subtype 0).
+    const LimitEntry st = limit_entry_of(entry(1, K::StorageTexture));
+    CHECK(st.kind == 3 && st.subtype == 0 && st.visibility == kFitCompute);
+    CHECK(limit_entry_of(entry(1, K::Sampler)).kind == 1);
+    CHECK(limit_entry_of(entry(1, K::Texture)).kind == 2);
+    CHECK(limit_entry_of(entry(1, K::ExternalTexture)).kind == 2);
+    for (uint32_t b = 100; b < 109; ++b) groups[0].push_back(entry(b, K::StorageTexture));
+    CHECK(reflected_limit_excess(groups, lim) == "storage textures 9 > 8 (compute)");
+}
+
 void test_fit_failure_classes() {
     using namespace playgta6::gpu::native_exec;
     CHECK(classify_pipeline_failure("The entry-point uses bindings in group 3 but [PipelineLayout (unlabeled)] doesn't "
@@ -2154,6 +2192,7 @@ int main() {
     test_wgsl_group_bindings();
     test_fit_missing_groups();
     test_fit_stage_limits();
+    test_reflected_remap_layout_limits();
     test_fit_failure_classes();
     test_fragment_outputs();
     test_error_scope_model();
