@@ -3712,6 +3712,7 @@ void test_norm16_address_texture_upload() {
             const uint32_t id = device->ensure_address_texture(mem, 56, 4, 2, 1, 1, 0x100,
                                                                GpuTextureDimension::Dim2D, false);
             CHECK(id != 0);
+            device->submit(gpu::CommandEncoder{});  // the create goes out with the next submission
             bool created = false;
             for (const Packet& pk : decode_bytes(submitted)) {
                 if (pk.opcode == GpuOpcode::CreateTexture2) {

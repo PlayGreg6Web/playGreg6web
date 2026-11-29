@@ -2192,14 +2192,19 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             large_texture_pool().trim(UINT32_MAX, parked_large - std::min(parked_large, over), &ids, &bytes);
             for (size_t i = 0; i < ids.size(); ++i) {
                 texture_budget().note_destroyed(bytes[i]);
-                bridge_->unregister_resource(ids[i]);
-                bridge_->destroy_or_defer_resource(ids[i], drop);
+            }
+            bridge_->unregister_resources(ids);
+            for (const uint32_t id : ids) {
+                bridge_->destroy_or_defer_resource(id, drop);
             }
         }
     }
     if (const uint64_t reclaim_goal = texture_budget().bytes_to_reclaim(chain_bytes); reclaim_goal != 0u) {
         const std::vector<LruEvictCandidate> candidates =
             texture_budget().select_eviction_candidates(cur_frame, reclaim_goal);
+        // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
+        std::vector<uint32_t> victim_ids;
+        victim_ids.reserve(candidates.size());
         for (const LruEvictCandidate& cand : candidates) {
             if (bridge_->is_resource_used_in_frame(cand.resource_id)) {
                 continue;
@@ -2219,12 +2224,17 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             note_address_texture_evicted(victim_it->first);
             address_textures_.erase(victim_it);
             untrack_guest_texture(victim);
-            bridge_->unregister_resource(victim);
             if (victim_bytes != 0) {
                 texture_budget().note_destroyed(victim_bytes);
             }
             texture_budget().note_lru_evicted(victim, victim_bytes != 0 ? victim_bytes : cand.bytes);
-            bridge_->destroy_or_defer_resource(victim, drop);
+            victim_ids.push_back(victim);
+        }
+        if (!victim_ids.empty()) {
+            bridge_->unregister_resources(victim_ids);
+            for (const uint32_t victim : victim_ids) {
+                bridge_->destroy_or_defer_resource(victim, drop);
+            }
         }
     }
     if (address_textures_.size() >= kMaxAddressTextures) {
@@ -2306,9 +2316,6 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             }
         }
     }
-    if (drop.size() != 0) {
-        submit(drop);
-    }
     small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
 
     // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
@@ -2377,7 +2384,18 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             texture_budget().note_created(chain_bytes);
         }
     }
-    submit(enc);
+    // Not submit(): the sink can block (live pump backpressure), and this runs with
+    // address_textures_mutex_ held, so every thread creating a view at an address stalled behind
+    // it, and each miss was one or two tiny executor batches. The victims' destroys and the new
+    // texture's create / clear go out at the start of the next submission, queued before the
+    // texture is registered with the bridge (by id and by VA): any submission that can reference
+    // it emits them first.
+    {
+        std::lock_guard<std::mutex> queue(next_submission_mutex_);
+        for (const CommandEncoder* e : {&drop, &enc}) {
+            next_submission_.insert(next_submission_.end(), e->data(), e->data() + e->size());
+        }
+    }
 
     bridge::TextureInfo info{};
     info.format = static_cast<pso::DxgiFormat>(dxgi_format);

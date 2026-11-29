@@ -1947,6 +1947,7 @@ void test_pooled_a8_zero_fill_uses_host_format() {
     const uint32_t reused_id = dev->ensure_address_texture(
         va2, 65u /*A8_UNORM*/, 64u, 64u, 1u, 6u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(reused_id == first_id);
+    dev->submit(gpu::CommandEncoder{});  // the zero writes go out with the next submission
 
     const auto ps = packets_since(fx, mark);
     std::vector<GpuWriteTexturePayload> writes;
@@ -2009,6 +2010,7 @@ void test_pooled_texture_gpu_clear() {
         return s;
     };
     auto check_cleared = [&](size_t mark, uint32_t id) {
+        dev->submit(gpu::CommandEncoder{});  // the clear goes out with the next submission
         const auto ps = packets_since(fx, mark);
         size_t clears = 0;
         for (const Packet& p : ps) {
@@ -2026,6 +2028,7 @@ void test_pooled_texture_gpu_clear() {
     const uint32_t small_id = dev->ensure_address_texture(va1, 28u, 32u, 32u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(small_id != 0);
     CHECK(playgta6::gpu::texture_pool_for(4096).release(shape_of(32, 32, 1), small_id, 4096, nullptr, nullptr));
+    dev->submit(gpu::CommandEncoder{});  // its create
     size_t mark = fx.captured.size();
     CHECK(dev->ensure_address_texture(va2, 28u, 32u, 32u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false) == small_id);
     check_cleared(mark, small_id);
@@ -2037,6 +2040,7 @@ void test_pooled_texture_gpu_clear() {
     const uint32_t big_id = dev->ensure_address_texture(va1 + 4096, 28u, 256u, 256u, 1u, 9u, 0u, GpuTextureDimension::Dim2D, false);
     CHECK(big_id != 0);
     CHECK(playgta6::gpu::large_texture_pool().release(shape_of(256, 256, 9), big_id, big, nullptr, nullptr));
+    dev->submit(gpu::CommandEncoder{});  // its create
     mark = fx.captured.size();
     CHECK(dev->ensure_address_texture(va3, 28u, 256u, 256u, 1u, 9u, 0u, GpuTextureDimension::Dim2D, false) == big_id);
     check_cleared(mark, big_id);
@@ -2049,6 +2053,59 @@ void test_pooled_texture_gpu_clear() {
     std::vector<uint64_t> drained_bytes;
     playgta6::gpu::small_texture_pool().drain(reinterpret_cast<uintptr_t>(dev), &drained_ids, &drained_bytes);
     playgta6::gpu::large_texture_pool().drain(reinterpret_cast<uintptr_t>(dev), &drained_ids, &drained_bytes);
+    scene.release_all();
+}
+
+// An address texture's create never goes to the sink from inside ensure_address_texture (which holds
+// address_textures_mutex_: a sink blocked by the live pump's backpressure stalled every thread
+// creating a view at an address behind it, one or two tiny batches per miss). It is queued and
+// written at the start of the next submission, before that submission's own packets; a hit queues
+// nothing.
+void test_address_texture_create_goes_with_next_submission() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    CHECK(dev != nullptr);
+    if (dev == nullptr) {
+        return;
+    }
+    const uint64_t va = com::guest_alloc(65536);
+    CHECK(va != 0);
+    // The first packet of `ps` that creates or (pool reuse) zeroes texture `id`, else ps.size().
+    const auto first_of = [](const std::vector<Packet>& ps, uint32_t id) {
+        for (size_t i = 0; i < ps.size(); ++i) {
+            const Packet& p = ps[i];
+            if ((p.opcode == GpuOpcode::CreateTexture2 && payload_as<GpuCreateTexture2Payload>(p).id == id) ||
+                (p.opcode == kGpuOpcodeClearTexture && payload_as<GpuClearTexturePayload>(p).texture_id == id) ||
+                (p.opcode == GpuOpcode::WriteTexture && payload_as<GpuWriteTexturePayload>(p).texture_id == id)) {
+                return i;
+            }
+        }
+        return ps.size();
+    };
+    const size_t before = fx.captured.size();
+    const uint32_t id = dev->ensure_address_texture(va, 28u, 24u, 40u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false);
+    CHECK(id != 0);
+    CHECK(fx.captured.size() == before);  // nothing written from inside the lookup
+    gpu::CommandEncoder marker;
+    marker.present();
+    dev->submit(marker);
+    const std::vector<Packet> ps = packets_since(fx, before);
+    const size_t created = first_of(ps, id);
+    CHECK(created < ps.size());
+    size_t present = ps.size();
+    for (size_t i = 0; i < ps.size() && present == ps.size(); ++i) {
+        if (ps[i].opcode == GpuOpcode::Present) {
+            present = i;
+        }
+    }
+    CHECK(created < present && present < ps.size());  // ahead of the submission's own packets
+    // A hit: the same texture, nothing queued for the next submission.
+    CHECK(dev->ensure_address_texture(va, 28u, 24u, 40u, 1u, 1u, 0u, GpuTextureDimension::Dim2D, false) == id);
+    const size_t again = fx.captured.size();
+    dev->submit(marker);
+    const std::vector<Packet> ps2 = packets_since(fx, again);
+    CHECK(first_of(ps2, id) == ps2.size());
     scene.release_all();
 }
 
@@ -5294,6 +5351,7 @@ void test_g49c_slot70_address_texture_draw() {
     const size_t mark_create = fx.captured.size();
     fx.vcall(scene.device, XSlot::SrvAtAddress,
              {I(put(rd)), I(put_bytes(srv_buf, sizeof(srv_buf))), I(harness.heap_cpu0)});
+    dev->submit(gpu::CommandEncoder{});  // the create goes out with the next submission
     const auto create_pkts = packets_since(fx, mark_create);
     CHECK(count_op(create_pkts, GpuOpcode::CreateTexture2) == 1);
     const d3d::ViewDescriptor* v0 = harness.host_heap->view(0);
@@ -10564,6 +10622,7 @@ int main() {
     test_a8_upload_widened();
     test_pooled_a8_zero_fill_uses_host_format();
     test_pooled_texture_gpu_clear();
+    test_address_texture_create_goes_with_next_submission();
     test_gpu_va_watch_hooks();
     test_srgb_sibling_view_formats();
     test_bc_upload_needs_feature();
