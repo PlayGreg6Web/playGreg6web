@@ -352,6 +352,8 @@ struct ExecutorStats {
     uint64_t readbacks_failed = 0;     // counter advanced without data (copy / map failed, no memory, out of range)
     uint64_t readback_bytes = 0;
     uint64_t early_readback_flushes = 0;  // submits that ran the recorded work up to a read-back (no present)
+    uint64_t readbacks_deferred = 0;      // kReadbackTextureAsync read-backs left for the frame's present submit
+    uint64_t async_readback_timeout_flushes = 0;  // early flushes for async read-backs a frame held too long
     uint64_t command_buffers = 0;         // command buffers submitted by presents and read-back flushes (split_passes: one per pass)
     // Usage scopes (usage_scope_model.h): a resource written and read through bindings of one render pass /
     // one dispatch. Render passes split at a draw that conflicts with an earlier draw of the pass; passes

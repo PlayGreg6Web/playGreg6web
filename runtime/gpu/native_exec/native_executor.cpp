@@ -956,6 +956,15 @@ struct NativeExecutor::Impl {
     bool negotiated_limits_applied = false;  // the device was created with the raised limits
     std::vector<Impl_ReadbackEntry> recorded_readbacks;  // recorded into the encoder being built
     bool readback_flush_wanted = false;
+    // kReadbackTextureAsync read-backs (nothing waits on them) ride the frame's present submit instead of an
+    // early submit each; this is when the oldest one still queued was recorded (0 = none). A frame that does not
+    // present within kAsyncReadbackMaxWaitNs flushes them anyway. PG6_READBACK_DEFER=0: early flush as before.
+    uint64_t async_readback_since_ns = 0;
+    static constexpr uint64_t kAsyncReadbackMaxWaitNs = 1'000'000'000ull;
+    bool defer_async_readbacks = [] {
+        const char* v = std::getenv("PG6_READBACK_DEFER");
+        return !(v && v[0] == '0');
+    }();
     uint64_t pending_maps = 0;  // read-back / timer map callbacks not delivered yet
     bool early_flushed = false;  // a read-back flush already submitted work of this frame
     std::unordered_map<uint32_t, uint64_t> compute_hash;  // GPU-time key of a compute pipeline
@@ -3029,6 +3038,7 @@ struct NativeExecutor::Impl {
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
+        async_readback_since_ns = 0;
         frame_target.reset();
         early_flushed = false;
         remap = RemapState{};
@@ -3530,6 +3540,7 @@ struct NativeExecutor::Impl {
         if (!options.dump_targets_at.empty()) frame_start_counters = dump_counters_now();
         clear_color = kDefaultClearColor;
         pass_cmds.clear();
+        async_readback_since_ns = 0;
         remap = RemapState{};
     }
 
@@ -3892,6 +3903,9 @@ struct NativeExecutor::Impl {
             case GpuOpcode::Nop:
                 break;
             case GpuOpcode::BeginFrame:
+                // Read-backs still queued (a frame that did not present) are submitted, not dropped: their
+                // counters must advance.
+                if (readback_flush_wanted || async_readback_since_ns) flush_readbacks_now();
                 reset_frame_state();
                 break;
             case GpuOpcode::ClearColor:
@@ -4154,7 +4168,12 @@ struct NativeExecutor::Impl {
             case GpuOpcode::ReadbackTexture:
                 if (auto r = decode_readback(p)) {
                     ++stats.readbacks_requested;
-                    readback_flush_wanted = true;
+                    if (r->async && defer_async_readbacks) {
+                        ++stats.readbacks_deferred;
+                        if (!async_readback_since_ns) async_readback_since_ns = now_ns();
+                    } else {
+                        readback_flush_wanted = true;
+                    }
                     pass_cmds.emplace_back(ReadbackCmd{*r});
                 } else {
                     ++stats.op_errors;
@@ -11233,6 +11252,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     void flush_readbacks_now() {
         readback_flush_wanted = false;
         if (lost) return;
+        async_readback_since_ns = 0;  // every queued read-back goes with this submit (in stream order)
         size_t last = pass_cmds.size();
         for (size_t i = pass_cmds.size(); i-- > 0;) {
             if (std::get_if<ReadbackCmd>(&pass_cmds[i])) {
@@ -11761,7 +11781,14 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     if (r.truncated) ++s.stats.truncated_batches;
     if (s.lost) s.ensure_device();  // lost during this batch: rebuild before the read-back flush
     const uint64_t t1 = Impl::now_ns();
-    if (s.readback_flush_wanted) s.flush_readbacks_now();  // at the end of every batch, like the worker
+    // At the end of every batch with a read-back something may wait on, like the worker; async ones (Backlog 8
+    // compute-texture read-backs) wait for the present submit unless the frame has not presented for too long.
+    if (!s.readback_flush_wanted && s.async_readback_since_ns &&
+        Impl::now_ns() - s.async_readback_since_ns > Impl::kAsyncReadbackMaxWaitNs) {
+        s.readback_flush_wanted = true;
+        ++s.stats.async_readback_timeout_flushes;
+    }
+    if (s.readback_flush_wanted) s.flush_readbacks_now();
     const uint64_t t2 = Impl::now_ns();
     s.instance.ProcessEvents();
     if (s.lost) s.ensure_device();  // the loss callback arrives here
@@ -12084,6 +12111,8 @@ std::string NativeExecutor::stats_json() const {
     num("readbacks_failed", st.readbacks_failed);
     num("readback_bytes", st.readback_bytes);
     num("early_readback_flushes", st.early_readback_flushes);
+    num("readbacks_deferred", st.readbacks_deferred);
+    num("async_readback_timeout_flushes", st.async_readback_timeout_flushes);
     num("command_buffers", st.command_buffers);
     num("usage_scope_splits", st.usage_scope_splits);
     num("usage_snapshot_splits", st.usage_snapshot_splits);

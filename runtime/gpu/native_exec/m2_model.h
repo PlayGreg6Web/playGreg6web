@@ -31,6 +31,7 @@ struct ReadbackRequest {
     // texture
     uint32_t mip_level = 0, origin_x = 0, origin_y = 0, origin_z = 0;
     uint32_t width = 0, height = 0, depth_or_layers = 0, bytes_per_row = 0, rows_per_image = 0;
+    bool async = false;  // kReadbackTextureAsync: may wait for the frame's present submit
 };
 
 // decodeReadbackPayload: nullopt = the worker's "truncated payload" validation error.
@@ -66,6 +67,7 @@ inline std::optional<ReadbackRequest> decode_readback(const Packet& p) {
         r.dst_addr = v.dst_addr;
         r.done_addr = v.done_addr;
         r.size = v.dst_size;
+        r.async = v.reserved == kReadbackTextureAsync;
         return r;
     }
     return std::nullopt;

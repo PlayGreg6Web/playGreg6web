@@ -928,6 +928,10 @@ static_assert(sizeof(GpuReadbackBufferPayload) == 40, "GpuReadbackBufferPayload 
 // Texture region -> linear rows at dst_addr: `bytes_per_row` apart, `rows_per_image` block rows per
 // image (the D3D12 placed footprint); `dst_size` bytes in all. `origin_z` is the array layer of a 2D
 // texture or the depth slice of a 3D one.
+// `reserved` = kReadbackTextureAsync: nothing waits on this read-back (no fence is held behind it and no
+// CPU reader is synchronized to it), so the consumer may submit its copy with the frame's present instead
+// of an early submit at the end of the batch. Completions still arrive in stream order. 0 = as soon as possible.
+inline constexpr uint32_t kReadbackTextureAsync = 1;
 struct GpuReadbackTexturePayload {
     uint32_t seq;
     uint32_t texture_id;

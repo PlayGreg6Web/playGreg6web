@@ -1944,6 +1944,52 @@ void test_readbacks(NativeExecutor& ex) {
     CHECK(u32_at(mem, 8) == 1);
     CHECK(ex.stats().readbacks_delivered == before.readbacks_delivered + 3);
 
+    // kReadbackTextureAsync: no early submit; the copy goes with the frame's present submit. A later read-back
+    // that is not async flushes both, in stream order.
+    std::memset(mem.data() + 1024, 0xEE, 32);
+    const uint64_t flushes = ex.stats().early_readback_flushes;
+    rt.reserved = kReadbackTextureAsync;
+    gpu::CommandEncoder async_rb;
+    async_rb.begin_frame();
+    emit(async_rb, GpuOpcode::ReadbackTexture, bytes_of(rt));
+    CHECK(run(ex, async_rb) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().early_readback_flushes == flushes);
+    CHECK(ex.stats().readbacks_deferred == before.readbacks_deferred + 1);
+    CHECK(u32_at(mem, 8) == 1 && mem[1024] == 0xEE);
+    gpu::CommandEncoder present_rb;
+    present_rb.present();
+    CHECK(run(ex, present_rb) == 1);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().early_readback_flushes == flushes);
+    CHECK(u32_at(mem, 8) == 2);
+    for (int i = 0; i < 8; ++i) CHECK(mem[1024 + i] == 1 + i);
+    CHECK(ex.stats().readbacks_delivered == before.readbacks_delivered + 4);
+    std::memset(mem.data() + 1024, 0xEE, 32);
+    gpu::CommandEncoder mixed;
+    mixed.begin_frame();
+    emit(mixed, GpuOpcode::ReadbackTexture, bytes_of(rt));
+    emit(mixed, GpuOpcode::ReadbackBuffer, bytes_of(rb_buffer(100, 4, 8, 256, 8)));
+    CHECK(run(ex, mixed) == 0);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(ex.stats().early_readback_flushes == flushes + 1);
+    CHECK(u32_at(mem, 8) == 4 && mem[1024] == 1);
+    CHECK(ex.stats().readbacks_delivered == before.readbacks_delivered + 6);
+    // A BeginFrame with an async read-back still queued (no present) submits it instead of dropping it.
+    gpu::CommandEncoder restart;
+    restart.begin_frame();
+    emit(restart, GpuOpcode::ReadbackTexture, bytes_of(rt));
+    restart.begin_frame();
+    run(ex, restart);
+    ex.wait_idle();
+    ex.poll();
+    CHECK(u32_at(mem, 8) == 5);
+    CHECK(ex.stats().readbacks_delivered == before.readbacks_delivered + 7);
+    rt.reserved = 0;
+
     // Failed copies advance the counter without writing: an unknown buffer, and a destination that
     // does not fit in the memory. A counter address that is not 4-aligned is left alone (the data
     // still lands).

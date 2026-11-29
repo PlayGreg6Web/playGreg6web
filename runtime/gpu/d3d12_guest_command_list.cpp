@@ -3043,6 +3043,7 @@ void CommandList::emit_compute_texture_readbacks() {
         p.rows_per_image = plan.mip_height;
         p.dst_size = plan.linear_bytes;
         p.done_addr = device_->readbacks().done_address();
+        p.reserved = kReadbackTextureAsync;  // the title is never blocked on it: it may go with the present submit
         const size_t at = bridge_.Readback(GpuOpcode::ReadbackTexture, &p, sizeof(p), tt.resource_id);
         if (at == SIZE_MAX) {
             continue;
