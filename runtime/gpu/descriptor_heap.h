@@ -1204,8 +1204,28 @@ public:
     // CB-indexed bindings (HeapIndexSource) whose index could not be read: no constant buffer, an
     // unreadable one, or byte offset outside it (also counted in heap_index_misses).
     uint64_t cb_index_misses() const noexcept { return cb_index_misses_; }
+    // #663: why lookups missed. A miss under a new key is compared with the key of the previous
+    // lookup of the same layout_key: which root arguments it read moved (a table's heap / base index,
+    // a root view's GPU address, a heap-indexed binding's heap / offset). A miss whose key hit but
+    // whose descriptors changed (heap generations, descriptor-memory words) is `content`.
+    struct MissReasons {
+        uint64_t first = 0;        // no previous lookup of this layout_key (or it was dropped)
+        uint64_t plan = 0;         // the previous lookup used another plan
+        uint64_t table = 0;        // a descriptor table argument moved (maybe with others)
+        uint64_t root_view = 0;    // a root CBV / SRV / UAV address moved (maybe with others)
+        uint64_t heap_index = 0;   // a heap-indexed binding's heap or offset moved (maybe with others)
+        uint64_t only_table = 0;      // ... the table arguments alone
+        uint64_t only_root_view = 0;  // ... the root view addresses alone
+        uint64_t content = 0;
+    };
+    const MissReasons& miss_reasons() const noexcept { return miss_reasons_; }
 
 private:
+    // Counts a miss under a new key (scratch_key_) against the key hashed `prev_hash` (has_prev false: none).
+    void classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
+                               uint64_t prev_hash);
+    MissReasons miss_reasons_;
+    std::unordered_map<uint64_t, uint64_t> last_hash_by_layout_;  // layout_key -> key hash of its last lookup
     struct Slot {
         uint64_t hash = 0;
         std::unique_ptr<CachedBindGroup> entry;

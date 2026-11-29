@@ -271,6 +271,9 @@ struct BridgeOptions {
     std::function<uint32_t()> id_allocator;
     // Drop dispatches that have a null writable storage binding (counted, never faked as done).
     bool drop_null_storage_dispatch = true;
+    // #663: cache entries whose bind group would have the same GPU content as a live one of the same
+    // list bind that group instead of creating another (CommandListBridge::emit_bind_group).
+    bool share_bind_groups = true;
     uint32_t features = 0;  // pso::WgpuFeature bits enabled on the WebGPU device
     // Ray tracing (docs/RAYTRACING_DESIGN.md section 5): RT-class dispatches (layouts with the arena
     // group) run only when rt_enabled (off by default); otherwise they are skipped and counted
@@ -1148,6 +1151,32 @@ struct BridgeStats {
     uint64_t bind_group_cache_misses = 0;  // ... rebuilt (first use or changed descriptors)
     uint64_t memory_bind_groups = 0;            // bind groups over descriptor memory (recorded)
     uint64_t memory_bind_groups_refreshed = 0;  // ... rebuilt at ExecuteCommandLists (words changed)
+    // #663: why bind groups are created. Cache misses by what moved since the previous lookup of the
+    // same group layout (d3d::BindGroupCache::MissReasons, in the same order), empty groups, and the
+    // CreateBindGroup2 packets refresh_memory_bind_groups emits for groups an earlier recording made.
+    uint64_t bg_miss_first = 0;
+    uint64_t bg_miss_plan = 0;
+    uint64_t bg_miss_table = 0;
+    uint64_t bg_miss_root_view = 0;
+    uint64_t bg_miss_heap_index = 0;
+    uint64_t bg_miss_only_table = 0;
+    uint64_t bg_miss_only_root_view = 0;
+    uint64_t bg_miss_content = 0;
+    uint64_t bind_groups_empty_created = 0;
+    uint64_t bind_groups_refresh_created = 0;
+    // Created groups whose entries equal the previous group created for the same layout by this
+    // list, and those that differ from it only in buffer offsets (all of them root-view entries:
+    // `_root`).
+    uint64_t bind_groups_same_as_prev = 0;
+    uint64_t bind_groups_offsets_only = 0;
+    uint64_t bind_groups_offsets_only_root = 0;
+    uint64_t bind_groups_memory_created = 0;  // created groups over descriptor memory (refreshed at execution)
+    // Cache misses bound to a live group with the same GPU content instead of a new one (not counted
+    // in bind_groups_created; BridgeOptions::share_bind_groups).
+    uint64_t bind_groups_shared = 0;
+    // ... of them over descriptor memory whose words changed for one entry by execution: re-created
+    // for that entry under a new id (also counted in bind_groups_refresh_created).
+    uint64_t bind_groups_refresh_split = 0;
     uint64_t root_constant_uploads = 0;
     uint64_t clear_fallbacks_dropped = 0;
     uint64_t usage_conflicts = 0;
@@ -1367,6 +1396,10 @@ private:
         std::vector<uint32_t> dynamic_offsets;
         uint32_t null_write_entries = 0;  // writable storage bindings of the group bound null
         std::vector<WrittenTexture> written;  // textures a writable storage view of the group names
+        // #663: the cache entry bound (its key hash; 0 for an empty group). A group shared by several
+        // entries is bound again when the entry changes, so each entry's draws follow a SetBindGroup2
+        // of its own (MemoryBindGroup::set_offsets).
+        uint64_t member = 0;
     };
     struct VertexBinding {
         uint32_t buffer_id = 0;
@@ -1405,6 +1438,31 @@ private:
     std::vector<d3d::CachedBindGroup::Relocation> pending_relocations_;
     std::vector<uint32_t> pending_view_ids_;
     std::vector<GpuBindGroupEntry2> scratch_gpu_entries_;
+    // #663 accounting (BridgeStats::bind_groups_same_as_prev / _offsets_only): the entries of the last
+    // group created per group layout id.
+    void note_created_entries(const StateBridgeDevice::GroupLayoutRecord& group,
+                              const std::vector<GpuBindGroupEntry2>& entries, const d3d::BindGroupPlan* plan);
+    std::unordered_map<uint32_t, std::vector<GpuBindGroupEntry2>> last_created_entries_;
+    // #663 (BridgeOptions::share_bind_groups): bind groups named by several cache entries. Keys carry
+    // descriptor table bases and root view addresses, which ring allocators move per draw, so different
+    // keys often build the same entries. Such a miss binds the live group with the same layout, flags
+    // and entries instead of creating one; each group counts the cache entries naming it, and a retire
+    // destroys it only with the last (release_bind_group_locked). A shared group's content never
+    // changes: refresh_memory_bind_groups gives an entry whose descriptor words changed a group of its
+    // own (MemoryBindGroup::set_offsets), and drops an unshared group it rewrites from the registry.
+    // Groups with storage redirects are never shared. cache_mutex_.
+    struct SharedBindGroup {
+        uint64_t hash = 0;
+        uint32_t refs = 0;
+        uint32_t layout_id = 0;
+        uint32_t flags = 0;
+        std::vector<GpuBindGroupEntry2> entries;
+    };
+    std::unordered_map<uint32_t, SharedBindGroup> shared_groups_;  // gpu id -> group
+    std::unordered_map<uint64_t, uint32_t> shared_by_content_;     // content hash -> gpu id
+    // Drops one reference to bind group `id`: true when it may be destroyed now (not shared, or the
+    // last reference).
+    bool release_bind_group_locked(uint32_t id);
     void invalidate_resources_locked(std::span<const uint32_t> resource_ids,
                                      std::span<const uint32_t> view_ids,
                                      std::vector<uint32_t>* retired_bgs);
@@ -1526,8 +1584,18 @@ private:
         bool binds_home = false;
         uint64_t relocation_epoch = 0;
         std::vector<std::pair<uint32_t, uint64_t>> homes;  // the bound homes (buffer id, offset)
+        // #663: one per cache entry (key hash, gpu id): the encoder offsets of the bind_group_id field
+        // of every SetBindGroup2 that bound this entry. A shared group whose words changed for this
+        // entry only is re-created under a new id at execution and these packets are pointed at it.
+        uint64_t key_hash = 0;
+        std::vector<size_t> set_offsets;
     };
     std::vector<MemoryBindGroup> memory_groups_;
+    std::unordered_map<uint64_t, size_t> memory_group_index_;  // (key hash, gpu id) -> memory_groups_ index
+    size_t last_memory_group_ = ~size_t{0};  // memory_groups_ index the last note_memory_group returned
+    // Bind groups refresh_memory_bind_groups created for one entry of a shared group: destroyed at Reset.
+    std::vector<uint32_t> refresh_owned_ids_;
+    std::vector<uint32_t> refresh_member_ids_;  // refresh_memory_bind_groups scratch
     std::vector<uint32_t> used_ids_scratch_;  // note_bind_group_used_locked (cache_mutex_)
     // refresh_memory_bind_groups (cache_mutex_): every group's slot windows, read in one batch, and
     // each group's [begin, end) in it.
@@ -1593,8 +1661,9 @@ private:
     void note_memory_group_ids(const d3d::CachedBindGroup& built) noexcept;
     void note_redirect_ids(const std::vector<StorageRedirect>& redirects) noexcept;
     static constexpr size_t kNoPacket = ~size_t{0};  // created by an earlier recording
-    void note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::BindGroupPlan& plan,
-                           const d3d::CachedBindGroup& cached, size_t entries_offset);
+    // Returns the group's memory_groups_ index (also in last_memory_group_).
+    size_t note_memory_group(const StateBridgeDevice::GroupLayoutRecord& group, const d3d::BindGroupPlan& plan,
+                             const d3d::CachedBindGroup& cached, size_t entries_offset);
 
     // Input assembler state.
     std::array<VertexBinding, pso::kMaxVertexBuffers> vertex_buffers_{};

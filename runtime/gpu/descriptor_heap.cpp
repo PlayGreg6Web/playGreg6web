@@ -2683,6 +2683,16 @@ BindGroupLookup BindGroupCache::get_or_build(
         }
     }
     const uint64_t h = hash_key(scratch_key_);
+    bool has_prev = false;
+    uint64_t prev_hash = 0;
+    {
+        const auto [pit, inserted] = last_hash_by_layout_.try_emplace(layout_key, h);
+        if (!inserted) {
+            has_prev = true;
+            prev_hash = pit->second;
+            pit->second = h;
+        }
+    }
     CachedBindGroup* hit_entry = nullptr;
     Slot* existing_slot = nullptr;
     if (last_entry_ != nullptr && last_hash_ == h && last_entry_->key == scratch_key_) {
@@ -2725,6 +2735,7 @@ BindGroupLookup BindGroupCache::get_or_build(
             return result;
         }
         ++misses_;
+        ++miss_reasons_.content;
         result.rebuilt = true;
         result.retired_gpu_id = cached.gpu_id;
         cached.gpu_id = 0;
@@ -2733,6 +2744,7 @@ BindGroupLookup BindGroupCache::get_or_build(
         return result;
     }
     ++misses_;
+    classify_new_key_miss(*signature, plan, has_prev, prev_hash);
     if (existing_slot != nullptr) {
         // Hash collision with a different key: replace in-place.
         result.retired_gpu_id = existing_slot->entry->gpu_id;
@@ -2778,6 +2790,50 @@ BindGroupLookup BindGroupCache::get_or_build(
     raise_peak(peak_epoch_entries_);
     track_size();
     return result;
+}
+
+void BindGroupCache::classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
+                                           uint64_t prev_hash) {
+    const Slot* prev = has_prev ? find_slot(prev_hash) : nullptr;
+    if (prev == nullptr) {
+        ++miss_reasons_.first;
+        return;
+    }
+    const std::vector<uint64_t>& a = prev->entry->key;
+    const std::vector<uint64_t>& b = scratch_key_;
+    if (a.size() != b.size() || a.size() < 2 || a[1] != b[1]) {
+        ++miss_reasons_.plan;
+        return;
+    }
+    // Same plan: the same parameters in the same order (see get_or_build), then the heap-indexed pairs.
+    bool table = false, root_view = false, heap = false;
+    size_t k = 2;
+    uint64_t rem = plan.parameter_mask();
+    const uint32_t param_count = signature.parameter_count();
+    while (rem != 0 && k < b.size()) {
+        const uint32_t i = static_cast<uint32_t>(std::countr_zero(rem));
+        rem &= rem - 1;
+        if (i >= param_count) {
+            break;
+        }
+        if (a[k] != b[k]) {
+            const RootParameterType t = signature.parameter(i).type;
+            if (t == RootParameterType::DescriptorTable) {
+                table = true;
+            } else if (t != RootParameterType::Constants32Bit) {
+                root_view = true;
+            }
+        }
+        ++k;
+    }
+    for (; k < b.size(); ++k) {
+        heap |= a[k] != b[k];
+    }
+    miss_reasons_.table += table ? 1u : 0u;
+    miss_reasons_.root_view += root_view ? 1u : 0u;
+    miss_reasons_.heap_index += heap ? 1u : 0u;
+    miss_reasons_.only_table += table && !root_view && !heap ? 1u : 0u;
+    miss_reasons_.only_root_view += root_view && !table && !heap ? 1u : 0u;
 }
 
 bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind_point, const BindGroupPlan& plan,

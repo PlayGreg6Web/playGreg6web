@@ -2805,7 +2805,10 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (count != nullptr) {
         pinned_.push_back(com::Ref<com::ComObject>::share(count));
     }
-    if (!bridge_.ExecuteIndirect(e)) {
+    const bridge::BridgeStats reuse_before = bridge_.stats();
+    const bool executed = bridge_.ExecuteIndirect(e);
+    count_object_reuse(reuse_before, bridge_.stats());
+    if (!executed) {
         skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped
              : signature->work_type() == CommandSignature::kIndirectArgXbox105 ? xbox::Counter::IndirectType105Skipped
                                                                               : xbox::Counter::IndirectSkipped);

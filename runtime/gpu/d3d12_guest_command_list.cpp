@@ -73,6 +73,22 @@ const char* work_name(Work w) {
     case Work::BindGroupCacheHits: return "bind_group_cache_hits";
     case Work::BindGroupCacheMisses: return "bind_group_cache_misses";
     case Work::BindGroupsCreated: return "bind_groups_created";
+    case Work::BindGroupMissFirst: return "bind_group_miss_first";
+    case Work::BindGroupMissPlan: return "bind_group_miss_plan";
+    case Work::BindGroupMissTable: return "bind_group_miss_table";
+    case Work::BindGroupMissRootView: return "bind_group_miss_root_view";
+    case Work::BindGroupMissHeapIndex: return "bind_group_miss_heap_index";
+    case Work::BindGroupMissOnlyTable: return "bind_group_miss_only_table";
+    case Work::BindGroupMissOnlyRootView: return "bind_group_miss_only_root_view";
+    case Work::BindGroupMissContent: return "bind_group_miss_content";
+    case Work::BindGroupsEmptyCreated: return "bind_groups_empty_created";
+    case Work::BindGroupsRefreshCreated: return "bind_groups_refresh_created";
+    case Work::BindGroupsSameAsPrev: return "bind_groups_same_as_prev";
+    case Work::BindGroupsOffsetsOnly: return "bind_groups_offsets_only";
+    case Work::BindGroupsOffsetsOnlyRoot: return "bind_groups_offsets_only_root";
+    case Work::BindGroupsMemoryCreated: return "bind_groups_memory_created";
+    case Work::BindGroupsShared: return "bind_groups_shared";
+    case Work::BindGroupsRecreated: return "bind_groups_recreated";
     case Work::PipelinesCreated: return "pipelines_created";
     case Work::ReflectionRootDescriptorTables: return "reflection_root_descriptor_tables";
     case Work::ReflectionVertexInputsDefaulted: return "reflection_vertex_inputs_defaulted";
@@ -133,11 +149,32 @@ const char* work_name(Work w) {
     return "?";
 }
 
-namespace {
 void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats& b) {
     count_work(Work::BindGroupCacheHits, b.bind_group_cache_hits - a.bind_group_cache_hits);
     count_work(Work::BindGroupCacheMisses, b.bind_group_cache_misses - a.bind_group_cache_misses);
-    count_work(Work::BindGroupsCreated, b.bind_groups_created - a.bind_groups_created);
+    if (b.bind_groups_created != a.bind_groups_created || b.bind_groups_refresh_created != a.bind_groups_refresh_created ||
+        b.bind_groups_shared != a.bind_groups_shared) {
+        count_work(Work::BindGroupsShared, b.bind_groups_shared - a.bind_groups_shared);
+        count_work(Work::BindGroupsCreated, b.bind_groups_created - a.bind_groups_created);
+        count_work(Work::BindGroupMissFirst, b.bg_miss_first - a.bg_miss_first);
+        count_work(Work::BindGroupMissPlan, b.bg_miss_plan - a.bg_miss_plan);
+        count_work(Work::BindGroupMissTable, b.bg_miss_table - a.bg_miss_table);
+        count_work(Work::BindGroupMissRootView, b.bg_miss_root_view - a.bg_miss_root_view);
+        count_work(Work::BindGroupMissHeapIndex, b.bg_miss_heap_index - a.bg_miss_heap_index);
+        count_work(Work::BindGroupMissOnlyTable, b.bg_miss_only_table - a.bg_miss_only_table);
+        count_work(Work::BindGroupMissOnlyRootView, b.bg_miss_only_root_view - a.bg_miss_only_root_view);
+        count_work(Work::BindGroupMissContent, b.bg_miss_content - a.bg_miss_content);
+        count_work(Work::BindGroupsEmptyCreated, b.bind_groups_empty_created - a.bind_groups_empty_created);
+        count_work(Work::BindGroupsRefreshCreated, b.bind_groups_refresh_created - a.bind_groups_refresh_created);
+        count_work(Work::BindGroupsSameAsPrev, b.bind_groups_same_as_prev - a.bind_groups_same_as_prev);
+        count_work(Work::BindGroupsOffsetsOnly, b.bind_groups_offsets_only - a.bind_groups_offsets_only);
+        count_work(Work::BindGroupsOffsetsOnlyRoot, b.bind_groups_offsets_only_root - a.bind_groups_offsets_only_root);
+        count_work(Work::BindGroupsMemoryCreated, b.bind_groups_memory_created - a.bind_groups_memory_created);
+        count_work(Work::BindGroupsRecreated,
+                   (b.bind_groups_resource_retired - a.bind_groups_resource_retired) +
+                       (b.bind_groups_relocation_moved - a.bind_groups_relocation_moved) +
+                       (b.bind_groups_residency_changed - a.bind_groups_residency_changed));
+    }
     count_work(Work::PipelinesCreated, b.pipelines_created - a.pipelines_created);
     count_work(Work::MipClampedBinds, b.mip_clamped_binds - a.mip_clamped_binds);
     count_work(Work::StorageViewsDepthUntwinned, b.storage_views_depth_untwinned - a.storage_views_depth_untwinned);
@@ -149,6 +186,8 @@ void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats&
     count_work(Work::StencilTwinCopiesOut, b.stencil_twin_copies_out - a.stencil_twin_copies_out);
     count_work(Work::StencilTwinDraws, b.stencil_twin_draws - a.stencil_twin_draws);
 }
+
+namespace {
 
 // Counts the outcome of one recorded draw from the state bridge's statistics: emitted if the
 // bridge drew, dropped by the bridge if it skipped, otherwise `fallback` (set by the caller's own
@@ -3374,7 +3413,9 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
 void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateDiagnostic>* state_diagnostics) {
     // Root tables over descriptor memory: the GPU reads the slots when the list executes, so they are
     // read again now and the recorded bind groups are rewritten where the title changed them.
+    const bridge::BridgeStats refresh_before = bridge_.stats();
     bridge_.refresh_memory_bind_groups(out);
+    count_object_reuse(refresh_before, bridge_.stats());
     CommandListAux& aux = aux_of(this);
     for (size_t idx = 0; idx < deferred_.size(); ++idx) {
         const DeferredWrite& w = deferred_[idx];

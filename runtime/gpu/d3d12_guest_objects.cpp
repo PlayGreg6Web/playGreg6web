@@ -10,6 +10,7 @@
 #include <cinttypes>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "gpu/descriptor_words.h"
@@ -254,6 +255,10 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
     heaps_.set_cbv_alignment(16);
     bridge::BridgeOptions bo = options_.bridge;
     bo.id_allocator = [this] { return allocate_id(); };
+    // #663: PG6_BG_SHARE=0 creates a bind group per cache miss again (A/B runs).
+    if (const char* share = std::getenv("PG6_BG_SHARE"); share != nullptr && share[0] == '0') {
+        bo.share_bind_groups = false;
+    }
     bo.relocate_uniform = [this](uint64_t va, uint64_t size, uint64_t binding_size, uint32_t* id, uint64_t* offset) {
         return relocate_uniform(va, size, binding_size, id, offset);
     };

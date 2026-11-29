@@ -4293,6 +4293,8 @@ static void record_present() {
     }
     fs.texture_uploads = d3d::work_total(d3d::Work::TextureUploads);
     fs.resources_created = resources;
+    fs.bind_groups_created =
+        d3d::work_total(d3d::Work::BindGroupsCreated) + d3d::work_total(d3d::Work::BindGroupsRefreshCreated);
     fs.shadow_compared_bytes = d3d::work_total(d3d::Work::ShadowComparedBytes);
     fs.shadow_full_bytes = d3d::work_total(d3d::Work::ShadowFullCompareBytes);
     {

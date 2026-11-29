@@ -1957,6 +1957,23 @@ enum class Work : size_t {
     BindGroupCacheHits,
     BindGroupCacheMisses,
     BindGroupsCreated,
+    // #663: why (BridgeStats::bg_miss_* / bind_groups_*; see d3d::BindGroupCache::MissReasons).
+    BindGroupMissFirst,
+    BindGroupMissPlan,
+    BindGroupMissTable,
+    BindGroupMissRootView,
+    BindGroupMissHeapIndex,
+    BindGroupMissOnlyTable,
+    BindGroupMissOnlyRootView,
+    BindGroupMissContent,
+    BindGroupsEmptyCreated,
+    BindGroupsRefreshCreated,
+    BindGroupsSameAsPrev,
+    BindGroupsOffsetsOnly,
+    BindGroupsOffsetsOnlyRoot,
+    BindGroupsMemoryCreated,
+    BindGroupsShared,  // cache misses bound to a live group of the same content (no create)
+    BindGroupsRecreated,  // cache hits re-created: a bound resource retired, a relocation home moved, residency
     PipelinesCreated,
     // Reflected root-descriptor bindings whose user SGPR starts a descriptor table, joined as a
     // table slot (stage_reflection.h, G62 #482), per pipeline state created.
@@ -2053,6 +2070,8 @@ FlushMode flush_mode();
 // CrossCheck: only every n-th flush compares everything (default 1: all); the others run as Index.
 void set_flush_crosscheck_every(uint32_t n);
 void count_work(Work w, uint64_t n = 1);
+// The object-reuse counters (bind groups, pipelines, twins) between two snapshots of one bridge's stats.
+void count_object_reuse(const bridge::BridgeStats& a, const bridge::BridgeStats& b);
 uint64_t work_total(Work w);
 const char* work_name(Work w);
 // Bytes the console's D3D12 allocates for a committed resource: the 64 KiB-block surface size

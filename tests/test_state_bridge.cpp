@@ -95,11 +95,12 @@ std::vector<GpuOpcode> opcodes(const std::vector<Packet>& packets) {
     return ops;
 }
 
-bridge::BridgeOptions counting_options(uint32_t first_id) {
+bridge::BridgeOptions counting_options(uint32_t first_id, bool share_bind_groups = true) {
     bridge::BridgeOptions o;
     // Atomic: the concurrent-recording case calls the allocator from several threads.
     auto next = std::make_shared<std::atomic<uint32_t>>(first_id);
     o.id_allocator = [next] { return next->fetch_add(1); };
+    o.share_bind_groups = share_bind_groups;
     return o;
 }
 
@@ -159,7 +160,8 @@ struct Scene {
     d3d::RootSignature root_signature;
     std::unique_ptr<bridge::GraphicsPipelineState> pso;
 
-    explicit Scene(uint32_t first_id = 1000) : device(heaps, counting_options(first_id), &states) {
+    explicit Scene(uint32_t first_id = 1000, bool share_bind_groups = true)
+        : device(heaps, counting_options(first_id, share_bind_groups), &states) {
         rtv_heap = make_heap(heaps, d3d::DescriptorHeapType::Rtv, 4, false);
         dsv_heap = make_heap(heaps, d3d::DescriptorHeapType::Dsv, 2, false);
         srv_heap = make_heap(heaps, d3d::DescriptorHeapType::CbvSrvUav, 8, true);
@@ -1921,6 +1923,98 @@ void test_identical_draws_create_no_new_objects() {
     CHECK(many.stats.bind_group_cache_hits == one.stats.bind_group_cache_hits + 63);
 }
 
+// #663: a descriptor table moved to another heap slot holding the same descriptor (a ring-allocated
+// table) misses the cache under its new key but builds the same entries: it binds the live group
+// instead of creating another. The group is destroyed once, with the last cache entry naming it.
+void test_identical_tables_share_one_bind_group() {
+    const auto bind_groups = [](const std::vector<Packet>& p, GpuOpcode op) {
+        std::vector<uint32_t> ids;
+        for (const Packet& pk : p) {
+            if (pk.opcode == op) {
+                ids.push_back(op == GpuOpcode::CreateBindGroup2 ? pod<GpuCreateBindGroup2Payload>(pk).id
+                              : op == GpuOpcode::SetBindGroup2  ? pod<GpuSetBindGroup2Payload>(pk).bind_group_id
+                                                                : pod<GpuDestroyResourcePayload>(pk).id);
+            }
+        }
+        return ids;
+    };
+    for (const bool share : {true, false}) {
+        Scene scene(1000, share);
+        scene.write_albedo_srv(Scene::kAlbedo, 1);  // slot 1: the same descriptor as slot 0
+        scene.write_albedo_srv(Scene::kAlbedo2, 2);
+        gpu::CommandEncoder enc;
+        bridge::CommandListBridge list(scene.device, enc);
+        scene.bind_root(list);
+        const d3d::CpuDescriptorHandle rtv0 = scene.rtv(0);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        for (const uint32_t slot : {0u, 1u, 0u, 1u}) {
+            CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(slot)) == d3d::Status::Ok);
+            list.DrawInstanced(3, 1, 0, 0);
+        }
+        std::vector<Packet> p = decode(enc);
+        const std::vector<uint32_t> created = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(list.stats().draws == 4);
+        CHECK(list.stats().bind_group_cache_misses == 2);  // slots 0 and 1: two keys either way
+        if (share) {
+            CHECK(created.size() == 1);
+            CHECK(list.stats().bind_groups_created == 1 && list.stats().bind_groups_shared == 1);
+            // One SetBindGroup: every draw binds the same group (not over descriptor memory: the
+            // entries are not told apart).
+            CHECK(bind_groups(p, GpuOpcode::SetBindGroup2).size() == 1);
+        } else {
+            CHECK(created.size() == 2);
+            CHECK(list.stats().bind_groups_created == 2 && list.stats().bind_groups_shared == 0);
+        }
+        CHECK(list.cached_bind_group_count() == 2);
+
+        // Slot 1 rewritten to another texture: its entry rebuilds to new entries (a new group); the
+        // shared group stays for slot 0, which still hits.
+        scene.write_albedo_srv(Scene::kAlbedo2, 1);
+        size_t mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(1)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        const std::vector<uint32_t> rebuilt = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(rebuilt.size() == 1);
+        CHECK(bind_groups(p, GpuOpcode::DestroyResource).size() == (share ? 0u : 1u));
+        mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(0)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        CHECK(bind_groups(p, GpuOpcode::CreateBindGroup2).empty());
+        CHECK(bind_groups(p, GpuOpcode::SetBindGroup2) == std::vector<uint32_t>{created[0]});
+        // Slot 2 holds kAlbedo2 as slot 1 does now: shares the rebuilt group.
+        mark = enc.size();
+        CHECK(list.SetGraphicsRootDescriptorTable(0, scene.srv_heap->gpu_handle(2)) == d3d::Status::Ok);
+        list.DrawInstanced(3, 1, 0, 0);
+        p = decode(enc, mark);
+        CHECK(bind_groups(p, GpuOpcode::CreateBindGroup2).size() == (share ? 0u : 1u));
+        list.Close();
+
+        // Retiring kAlbedo evicts the one entry over it: the first group is destroyed exactly once.
+        // Retiring kAlbedo2 evicts both entries naming the rebuilt group: destroyed once too.
+        const size_t deferred = scene.device.deferred_destroy_count();
+        scene.device.unregister_resource(Scene::kAlbedo);
+        CHECK(scene.device.deferred_destroy_count() == deferred + 1);
+        scene.device.unregister_resource(Scene::kAlbedo2);
+        CHECK(scene.device.deferred_destroy_count() == deferred + (share ? 2u : 3u));
+        CHECK(list.cached_bind_group_count() == 0);
+
+        // A new recording re-creates what it needs (the retired ids are never bound again).
+        mark = enc.size();
+        list.Reset(nullptr);
+        scene.write_albedo_srv(Scene::kAlbedo, 0);
+        scene.bind_root(list);
+        list.OMSetRenderTargets(1, &rtv0, false, nullptr);
+        list.DrawInstanced(3, 1, 0, 0);
+        list.Close();
+        p = decode(enc, mark);
+        const std::vector<uint32_t> fresh = bind_groups(p, GpuOpcode::CreateBindGroup2);
+        CHECK(fresh.size() == 1 && std::find(created.begin(), created.end(), fresh[0]) == created.end() &&
+              fresh[0] != rebuilt[0]);
+    }
+}
+
 // Several recording threads share one device: pipelines, layouts, samplers and the root constant ring
 // are created exactly once across all streams.
 void test_concurrent_command_lists() {
@@ -2854,6 +2948,66 @@ void test_memory_backed_tables() {
     CHECK(list2.stats().bind_groups_created == 2 && list2.stats().memory_bind_groups == 2);
     e = last_bind_group_entry(enc2);
     CHECK(e.offset == 0x300);
+
+    // #663: two table slots holding the same words build one group (shared), each entry bound by a
+    // SetBindGroup2 of its own. One slot's words change before execution: that entry gets a group of
+    // its own, the other keeps the shared one.
+    bridge::constant_buffer_words(kCbVa + 0x500, 16, cb);
+    memory.write(5, cb, sizeof(cb));
+    memory.write(6, cb, sizeof(cb));
+    gpu::CommandEncoder enc3;
+    bridge::CommandListBridge list3(device, enc3);
+    CHECK(list3.SetDescriptorHeaps(1, visible) == d3d::Status::Ok);
+    CHECK(list3.SetGraphicsRootSignature(&root) == d3d::Status::Ok);
+    list3.SetPipelineState(state.get());
+    list3.IASetPrimitiveTopology(pso::D3DPrimitiveTopology::TriangleList);
+    list3.IASetVertexBuffers(0, 1, &vb);
+    list3.OMSetRenderTargets(1, &rtv0, false, nullptr);
+    for (const uint32_t slot : {5u, 6u, 6u}) {
+        CHECK(list3.SetGraphicsRootDescriptorTable(0, heap->gpu_handle(slot)) == d3d::Status::Ok);
+        list3.DrawInstanced(3, 1, 0, 0);
+    }
+    list3.Close();
+    CHECK(list3.stats().bind_groups_created == 1 && list3.stats().bind_groups_shared == 1);
+    CHECK(list3.stats().memory_bind_groups == 2);
+    const auto set_ids = [](const gpu::CommandEncoder& encoder) {
+        std::vector<uint32_t> ids;
+        for (const Packet& pk : decode(encoder)) {
+            if (pk.opcode == GpuOpcode::SetBindGroup2) {
+                ids.push_back(pod<GpuSetBindGroup2Payload>(pk).bind_group_id);
+            }
+        }
+        return ids;
+    };
+    uint32_t shared_id = 0;
+    last_bind_group_entry(enc3, &shared_id);
+    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, shared_id}));  // slot 5, slot 6 (third draw: bound)
+    gpu::CommandEncoder prelude3;
+    CHECK(list3.refresh_memory_bind_groups(prelude3) == 0);
+    bridge::constant_buffer_words(kCbVa + 0x600, 16, cb);
+    memory.write(6, cb, sizeof(cb));
+    CHECK(list3.refresh_memory_bind_groups(prelude3) == 1);
+    CHECK(list3.stats().bind_groups_refresh_split == 1);
+    uint32_t own_id = 0;
+    e = last_bind_group_entry(prelude3, &own_id);
+    CHECK(own_id != 0 && own_id != shared_id && e.offset == 0x600);
+    CHECK(set_ids(enc3) == (std::vector<uint32_t>{shared_id, own_id}));
+    e = last_bind_group_entry(enc3);
+    CHECK(e.offset == 0x500);  // the shared group is left as it was
+    // Executed again with slot 6 changed once more: its own group is now unshared, rewritten in place
+    // (created again under its id in the prelude).
+    bridge::constant_buffer_words(kCbVa + 0x700, 16, cb);
+    memory.write(6, cb, sizeof(cb));
+    gpu::CommandEncoder prelude4;
+    CHECK(list3.refresh_memory_bind_groups(prelude4) == 1);
+    uint32_t again_id = 0;
+    e = last_bind_group_entry(prelude4, &again_id);
+    CHECK(again_id == own_id && e.offset == 0x700);
+    CHECK(list3.stats().bind_groups_refresh_split == 1);
+    // Reset destroys the entry's own group (deferred past the frame that used it).
+    const size_t deferred = device.deferred_destroy_count();
+    list3.Reset(nullptr);
+    CHECK(device.deferred_destroy_count() >= deferred);
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -8076,6 +8230,7 @@ int main() {
     test_diagnostics_and_closed_list();
     test_indexed_draw_and_layout_dedup();
     test_identical_draws_create_no_new_objects();
+    test_identical_tables_share_one_bind_group();
     test_released_list_retires_bind_groups();
     test_concurrent_command_lists();
     test_dirty_texture_memory_upload();

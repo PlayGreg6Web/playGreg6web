@@ -33,6 +33,7 @@ struct FrameSample {
     uint64_t submitted_bytes = 0;  // GPU packet bytes handed to the executor
     uint64_t texture_uploads = 0;  // D3D12 layer texture uploads
     uint64_t resources_created = 0;
+    uint64_t bind_groups_created = 0;    // CreateBindGroup2 packets the D3D12 layer's recordings emitted
     uint64_t shadow_compared_bytes = 0;  // CPU-visible buffer flush: bytes compared with the shadow
     uint64_t shadow_full_bytes = 0;      // ... of them in whole-buffer comparisons (no write tracking)
 };
@@ -52,6 +53,7 @@ public:
         uint64_t submitted_bytes = 0;
         uint64_t texture_uploads = 0;
         uint64_t resources_created = 0;
+        uint64_t bind_groups_created = 0;
         uint64_t shadow_compared_bytes = 0;
         uint64_t shadow_full_bytes = 0;
     };
@@ -73,6 +75,7 @@ public:
             d.submitted_bytes = sub(s.submitted_bytes, prev_.submitted_bytes);
             d.texture_uploads = sub(s.texture_uploads, prev_.texture_uploads);
             d.resources_created = sub(s.resources_created, prev_.resources_created);
+            d.bind_groups_created = sub(s.bind_groups_created, prev_.bind_groups_created);
             d.shadow_compared_bytes = sub(s.shadow_compared_bytes, prev_.shadow_compared_bytes);
             d.shadow_full_bytes = sub(s.shadow_full_bytes, prev_.shadow_full_bytes);
             accumulate(phases_[FrameTimeStats::kAll], d);
@@ -143,6 +146,7 @@ public:
              ", \"submitted_kib\": " + num(static_cast<double>(s.submitted_bytes) / 1024.0 / n) +
              ", \"texture_uploads\": " + num(static_cast<double>(s.texture_uploads) / n) +
              ", \"resources_created\": " + num(static_cast<double>(s.resources_created) / n) +
+             ", \"bind_groups_created\": " + num(static_cast<double>(s.bind_groups_created) / n) +
              ", \"shadow_compared_mib\": " + num(static_cast<double>(s.shadow_compared_bytes) / 1048576.0 / n) +
              ", \"shadow_full_mib\": " + num(static_cast<double>(s.shadow_full_bytes) / 1048576.0 / n) + "}";
         return o;
@@ -168,6 +172,7 @@ private:
         p.submitted_bytes += d.submitted_bytes;
         p.texture_uploads += d.texture_uploads;
         p.resources_created += d.resources_created;
+        p.bind_groups_created += d.bind_groups_created;
         p.shadow_compared_bytes += d.shadow_compared_bytes;
         p.shadow_full_bytes += d.shadow_full_bytes;
     }
