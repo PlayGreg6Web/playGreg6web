@@ -1,0 +1,512 @@
+'use strict';
+
+// Bounded LRU CPU shadow-buffer storage for device-loss recovery replay
+// (Wave-10 Track 1 / Issue #2293, refs #1077).
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6WgpuReplayShadows) and Node.js CommonJS (module.exports).
+//
+// Keeps bounded CPU shadow copies of small/medium COPY_DST buffers so `replayRecordedResources()`
+// can restore buffer contents onto a recovered GPUDevice without retaining unbounded host RAM.
+// Evicting shadows is strictly lossless: live VRAM buffers are untouched; only redundant CPU
+// recovery copies are reclaimed under memory pressure.
+
+(function (root) {
+  const DEFAULT_MAX_ENTRY_BYTES = 2 * 1024 * 1024; // 2 MiB per buffer shadow
+  const DEFAULT_MAX_TOTAL_BYTES = 64 * 1024 * 1024; // 64 MiB total shadow budget
+
+  function assertPositiveInteger(value, name) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+      throw new RangeError(`${name} must be a positive integer, got ${value}`);
+    }
+    return value;
+  }
+
+  function sanitizeNonNegativeInteger(value, fallback = 0) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+      return fallback;
+    }
+    return Math.floor(value);
+  }
+
+  /**
+   * Measure the CPU byte footprint of a shadow entry.
+   * Supports both standard `{ data: Uint8Array, dirtyEnd: number }` entries and raw
+   * `Uint8Array` / `ArrayBufferView` entries for backward compatibility.
+   *
+   * @param {object | Uint8Array | null | undefined} entry
+   * @returns {number}
+   */
+  function getShadowEntryByteLength(entry) {
+    if (!entry) {
+      return 0;
+    }
+    if (entry instanceof Uint8Array) {
+      return entry.byteLength;
+    }
+    if (entry.data && typeof entry.data.byteLength === 'number') {
+      return entry.data.byteLength;
+    }
+    if (typeof entry.byteLength === 'number') {
+      return entry.byteLength;
+    }
+    return 0;
+  }
+
+  /**
+   * Compute the 4-byte-aligned replay write length for WebGPU `queue.writeBuffer()`.
+   *
+   * @param {{ data?: Uint8Array, dirtyEnd?: number } | Uint8Array | null | undefined} shadow
+   * @returns {number}
+   */
+  function computeShadowWriteLength(shadow) {
+    if (!shadow) {
+      return 0;
+    }
+    const data = shadow instanceof Uint8Array ? shadow : shadow.data;
+    if (!data || typeof data.byteLength !== 'number' || data.byteLength < 4) {
+      return 0;
+    }
+    const maxLen = data.byteLength - (data.byteLength % 4);
+    const dirtyEnd =
+      shadow instanceof Uint8Array
+        ? data.byteLength
+        : typeof shadow.dirtyEnd === 'number' && Number.isFinite(shadow.dirtyEnd)
+          ? Math.max(0, Math.min(data.byteLength, Math.floor(shadow.dirtyEnd)))
+          : data.byteLength;
+    if (dirtyEnd <= 0) {
+      return 0;
+    }
+    const aligned = dirtyEnd + ((4 - (dirtyEnd % 4)) % 4);
+    return Math.min(aligned, maxLen);
+  }
+
+  /**
+   * Extract a zero-copy `Uint8Array` view over `srcBytes` (`Uint8Array`, `ArrayBufferView`,
+   * or `ArrayBuffer`). Returns `null` for unsupported inputs.
+   *
+   * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
+   * @returns {Uint8Array | null}
+   */
+  function coerceUint8View(srcBytes) {
+    if (srcBytes instanceof Uint8Array) {
+      return srcBytes;
+    }
+    if (ArrayBuffer.isView(srcBytes)) {
+      return new Uint8Array(srcBytes.buffer, srcBytes.byteOffset, srcBytes.byteLength);
+    }
+    if (srcBytes instanceof ArrayBuffer) {
+      return new Uint8Array(srcBytes);
+    }
+    return null;
+  }
+
+  /**
+   * Bounded LRU CPU shadow-buffer store for device-loss recovery replay.
+   */
+  class WgpuReplayShadows {
+    /**
+     * @param {{
+     *   maxEntryBytes?: number,
+     *   maxTotalBytes?: number,
+     *   onBytesChanged?: (deltaBytes: number, totalBytes: number) => void,
+     * }} [options]
+     */
+    constructor(options = {}) {
+      if (options !== undefined && options !== null && typeof options !== 'object') {
+        throw new TypeError('WgpuReplayShadows options must be an object');
+      }
+      const opts = options || {};
+
+      const maxEntryBytes =
+        opts.maxEntryBytes !== undefined
+          ? assertPositiveInteger(opts.maxEntryBytes, 'maxEntryBytes')
+          : DEFAULT_MAX_ENTRY_BYTES;
+      const defaultTotal = Math.max(maxEntryBytes, DEFAULT_MAX_TOTAL_BYTES);
+      const maxTotalBytes =
+        opts.maxTotalBytes !== undefined
+          ? assertPositiveInteger(opts.maxTotalBytes, 'maxTotalBytes')
+          : defaultTotal;
+
+      this._maxEntryBytes = maxEntryBytes;
+      this._maxTotalBytes = maxTotalBytes;
+      this._onBytesChanged =
+        typeof opts.onBytesChanged === 'function' ? opts.onBytesChanged : null;
+
+      // Map insertion order implements O(1) LRU (oldest key first, MRU key last).
+      this._entries = new Map();
+      this._totalBytes = 0;
+      this._peakBytes = 0;
+      this._evictions = 0;
+      this._trimmedCount = 0;
+      this._trimmedBytes = 0;
+      this._writes = 0;
+      this._bytesWritten = 0;
+      this._skippedOversized = 0;
+    }
+
+    get size() {
+      return this._entries.size;
+    }
+
+    get totalBytes() {
+      return this._totalBytes;
+    }
+
+    get maxEntryBytes() {
+      return this._maxEntryBytes;
+    }
+
+    get maxTotalBytes() {
+      return this._maxTotalBytes;
+    }
+
+    get evictions() {
+      return this._evictions;
+    }
+
+    /**
+     * Backing LRU Map (`bufferId -> { data: Uint8Array, dirtyEnd: number }`).
+     */
+    get map() {
+      return this._entries;
+    }
+
+    has(bufferId) {
+      return this._entries.has(bufferId);
+    }
+
+    get(bufferId) {
+      return this._entries.get(bufferId);
+    }
+
+    entries() {
+      return this._entries.entries();
+    }
+
+    keys() {
+      return this._entries.keys();
+    }
+
+    values() {
+      return this._entries.values();
+    }
+
+    [Symbol.iterator]() {
+      return this._entries.entries();
+    }
+
+    /**
+     * Return the 4-byte-aligned replay write length for a shadow entry or buffer ID.
+     *
+     * @param {number | object} shadowOrId
+     * @returns {number}
+     */
+    getWriteLength(shadowOrId) {
+      if (shadowOrId && typeof shadowOrId === 'object') {
+        return computeShadowWriteLength(shadowOrId);
+      }
+      return computeShadowWriteLength(this._entries.get(shadowOrId));
+    }
+
+    /**
+     * Record a partial or full write to `bufferId` at byte `offset` from `srcBytes`.
+     *
+     * When `bufferByteSize` is supplied (known GPU buffer size), the shadow allocates up to
+     * `bufferByteSize` bytes and clamps the write to `bufferByteSize - offset`. When omitted,
+     * the shadow grows on demand up to `min(maxEntryBytes, maxTotalBytes)`.
+     *
+     * @param {number | string} bufferId
+     * @param {number} offset
+     * @param {Uint8Array | ArrayBufferView | ArrayBuffer} srcBytes
+     * @param {number} [bufferByteSize]
+     * @returns {boolean} True if recorded, false if skipped (empty, invalid, or oversized).
+     */
+    recordWrite(bufferId, offset, srcBytes, bufferByteSize) {
+      const srcView = coerceUint8View(srcBytes);
+      if (!srcView || srcView.byteLength === 0) {
+        return false;
+      }
+      return this._recordWriteSlice(
+        bufferId,
+        offset,
+        srcView.buffer,
+        srcView.byteOffset,
+        srcView.byteLength,
+        bufferByteSize
+      );
+    }
+
+    /**
+     * Fast path for recording directly from a command-stream `ArrayBuffer` slice without
+     * allocating an intermediate copy before range validation.
+     *
+     * @param {number | string} bufferId
+     * @param {number} offset
+     * @param {number} bufferByteSize
+     * @param {ArrayBufferLike} srcBuffer
+     * @param {number} srcByteOffset
+     * @param {number} srcByteLength
+     * @returns {boolean}
+     */
+    recordWriteView(bufferId, offset, bufferByteSize, srcBuffer, srcByteOffset, srcByteLength) {
+      if (!srcBuffer || typeof srcByteLength !== 'number' || srcByteLength <= 0) {
+        return false;
+      }
+      return this._recordWriteSlice(
+        bufferId,
+        offset,
+        srcBuffer,
+        srcByteOffset,
+        srcByteLength,
+        bufferByteSize
+      );
+    }
+
+    _recordWriteSlice(bufferId, offset, srcBuffer, srcByteOffset, srcByteLength, bufferByteSize) {
+      if (
+        bufferId === undefined ||
+        bufferId === null ||
+        typeof offset !== 'number' ||
+        !Number.isSafeInteger(offset) ||
+        offset < 0 ||
+        srcByteLength <= 0
+      ) {
+        return false;
+      }
+
+      const effectiveEntryCap = Math.min(this._maxEntryBytes, this._maxTotalBytes);
+      const hasExplicitSize = bufferByteSize !== undefined && bufferByteSize !== null;
+      let targetAllocSize = 0;
+      let copyLen = srcByteLength;
+
+      if (hasExplicitSize) {
+        if (
+          typeof bufferByteSize !== 'number' ||
+          !Number.isSafeInteger(bufferByteSize) ||
+          bufferByteSize < 4 ||
+          offset >= bufferByteSize
+        ) {
+          return false;
+        }
+        if (bufferByteSize > effectiveEntryCap) {
+          this._skippedOversized += 1;
+          return false;
+        }
+        targetAllocSize = bufferByteSize;
+        copyLen = Math.min(srcByteLength, bufferByteSize - offset);
+        if (copyLen <= 0) {
+          return false;
+        }
+      } else {
+        const requiredEnd = offset + srcByteLength;
+        if (!Number.isSafeInteger(requiredEnd) || requiredEnd > effectiveEntryCap) {
+          this._skippedOversized += 1;
+          return false;
+        }
+        targetAllocSize = requiredEnd;
+      }
+
+      let shadow = this._entries.get(bufferId);
+      let deltaBytes = 0;
+
+      if (shadow) {
+        // Normalize raw Uint8Array entries if inserted externally.
+        if (shadow instanceof Uint8Array) {
+          shadow = { data: shadow, dirtyEnd: shadow.byteLength };
+        }
+        // Promote to MRU position.
+        this._entries.delete(bufferId);
+
+        const prevByteLen = shadow.data.byteLength;
+        const neededSize = hasExplicitSize
+          ? targetAllocSize
+          : Math.max(prevByteLen, targetAllocSize);
+
+        if (neededSize > prevByteLen) {
+          const grown = new Uint8Array(neededSize);
+          grown.set(shadow.data, 0);
+          shadow.data = grown;
+          deltaBytes = neededSize - prevByteLen;
+          this._totalBytes += deltaBytes;
+        } else if (hasExplicitSize && targetAllocSize < prevByteLen) {
+          // Buffer was resized smaller without drop: reallocate to match exact bufferByteSize.
+          const shrunk = new Uint8Array(targetAllocSize);
+          shrunk.set(shadow.data.subarray(0, targetAllocSize), 0);
+          shadow.data = shrunk;
+          shadow.dirtyEnd = Math.min(shadow.dirtyEnd, targetAllocSize);
+          deltaBytes = targetAllocSize - prevByteLen;
+          this._totalBytes = Math.max(0, this._totalBytes + deltaBytes);
+        }
+      } else {
+        shadow = { data: new Uint8Array(targetAllocSize), dirtyEnd: 0 };
+        deltaBytes = targetAllocSize;
+        this._totalBytes += targetAllocSize;
+      }
+
+      this._entries.set(bufferId, shadow);
+      shadow.data.set(new Uint8Array(srcBuffer, srcByteOffset, copyLen), offset);
+      const writeEnd = offset + copyLen;
+      if (writeEnd > shadow.dirtyEnd) {
+        shadow.dirtyEnd = writeEnd;
+      }
+
+      this._writes += 1;
+      this._bytesWritten += copyLen;
+      if (this._totalBytes > this._peakBytes) {
+        this._peakBytes = this._totalBytes;
+      }
+
+      // Enforce total byte budget by evicting oldest (LRU) entries first.
+      while (this._totalBytes > this._maxTotalBytes && this._entries.size > 1) {
+        const oldestId = this._entries.keys().next().value;
+        if (!this.delete(oldestId)) {
+          break;
+        }
+        this._evictions += 1;
+      }
+
+      if (this._onBytesChanged !== null && deltaBytes > 0) {
+        try {
+          this._onBytesChanged(deltaBytes, this._totalBytes);
+        } catch (_) {
+          // Observer errors must never interrupt shadow recording.
+        }
+      }
+
+      return true;
+    }
+
+    /**
+     * Remove one shadow entry by `bufferId` and reclaim its byte accounting.
+     *
+     * @param {number | string} bufferId
+     * @returns {boolean}
+     */
+    delete(bufferId) {
+      const shadow = this._entries.get(bufferId);
+      if (!shadow) {
+        return false;
+      }
+      this._entries.delete(bufferId);
+      const byteLen = getShadowEntryByteLength(shadow);
+      this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+      return true;
+    }
+
+    /**
+     * Evict oldest (LRU) shadow entries until `totalBytes <= targetBytes`.
+     * Strictly lossless: drops only redundant CPU recovery copies already in VRAM.
+     *
+     * @param {number} [targetBytes=0]
+     * @returns {{
+     *   evictedCount: number,
+     *   reclaimedBytes: number,
+     *   remainingBytes: number,
+     *   remainingCount: number,
+     * }}
+     */
+    trimToBytes(targetBytes = 0) {
+      const target = sanitizeNonNegativeInteger(targetBytes, 0);
+      let evictedCount = 0;
+      let reclaimedBytes = 0;
+
+      while (this._totalBytes > target && this._entries.size > 0) {
+        const oldestId = this._entries.keys().next().value;
+        const oldest = this._entries.get(oldestId);
+        this._entries.delete(oldestId);
+        const byteLen = getShadowEntryByteLength(oldest);
+        this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+        evictedCount += 1;
+        reclaimedBytes += byteLen;
+      }
+
+      if (this._entries.size === 0 && this._totalBytes !== 0) {
+        this._totalBytes = 0;
+      }
+
+      if (evictedCount > 0) {
+        this._evictions += evictedCount;
+        this._trimmedCount += evictedCount;
+        this._trimmedBytes += reclaimedBytes;
+      }
+
+      return {
+        evictedCount,
+        reclaimedBytes,
+        remainingBytes: this._totalBytes,
+        remainingCount: this._entries.size,
+      };
+    }
+
+    /**
+     * Drop all stored shadow buffers immediately.
+     *
+     * @returns {{ clearedCount: number, clearedBytes: number }}
+     */
+    clear() {
+      const clearedCount = this._entries.size;
+      const clearedBytes = this._totalBytes;
+      this._entries.clear();
+      this._totalBytes = 0;
+      return { clearedCount, clearedBytes };
+    }
+
+    /**
+     * Reset telemetry counters while preserving currently stored shadow buffers.
+     */
+    resetStats() {
+      this._peakBytes = this._totalBytes;
+      this._evictions = 0;
+      this._trimmedCount = 0;
+      this._trimmedBytes = 0;
+      this._writes = 0;
+      this._bytesWritten = 0;
+      this._skippedOversized = 0;
+    }
+
+    /**
+     * Return a fresh sanitized telemetry snapshot.
+     */
+    getStats() {
+      return {
+        count: this._entries.size,
+        totalBytes: this._totalBytes,
+        peakBytes: this._peakBytes,
+        maxEntryBytes: this._maxEntryBytes,
+        maxTotalBytes: this._maxTotalBytes,
+        evictions: this._evictions,
+        trimmedCount: this._trimmedCount,
+        trimmedBytes: this._trimmedBytes,
+        writes: this._writes,
+        bytesWritten: this._bytesWritten,
+        skippedOversized: this._skippedOversized,
+      };
+    }
+  }
+
+  WgpuReplayShadows.computeWriteLength = computeShadowWriteLength;
+  WgpuReplayShadows.getEntryByteLength = getShadowEntryByteLength;
+
+  function createWgpuReplayShadows(options) {
+    return new WgpuReplayShadows(options);
+  }
+
+  const exportedApi = Object.freeze({
+    DEFAULT_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    computeShadowWriteLength,
+    getShadowEntryByteLength,
+    WgpuReplayShadows,
+    createWgpuReplayShadows,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6WgpuReplayShadows = exportedApi;
+  } else if (root) {
+    root.PlayGta6WgpuReplayShadows = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

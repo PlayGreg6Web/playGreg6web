@@ -1709,6 +1709,65 @@ function resolveGpuDetilerApi(injectedApi) {
   return null;
 }
 
+function resolveWorkerModuleApi(injectedApi, globalNamespace, primaryExport, factoryExport, scriptRelPath) {
+  if (typeof injectedApi === 'function') {
+    return { [primaryExport]: injectedApi };
+  }
+  const hasApi = (obj) =>
+    Boolean(
+      obj &&
+        typeof obj === 'object' &&
+        (typeof obj[primaryExport] === 'function' || typeof obj[factoryExport] === 'function')
+    );
+  if (hasApi(injectedApi)) {
+    return injectedApi;
+  }
+  if (typeof globalThis !== 'undefined' && hasApi(globalThis[globalNamespace])) {
+    return globalThis[globalNamespace];
+  }
+  if (typeof importScripts === 'function') {
+    try {
+      importScripts(scriptRelPath);
+      if (typeof globalThis !== 'undefined' && hasApi(globalThis[globalNamespace])) {
+        return globalThis[globalNamespace];
+      }
+    } catch (_) {
+      // Optional helper unavailable in this worker environment.
+    }
+  }
+  if (typeof require === 'function') {
+    try {
+      const mod = require(scriptRelPath);
+      if (hasApi(mod)) {
+        return mod;
+      }
+    } catch (_) {
+      // Optional helper unavailable.
+    }
+  }
+  return null;
+}
+
+function resolveMemoryPressureApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6MemoryPressure',
+    'MemoryPressureController',
+    'createMemoryPressureController',
+    './memory_pressure.js'
+  );
+}
+
+function resolveReplayShadowsApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6WgpuReplayShadows',
+    'WgpuReplayShadows',
+    'createWgpuReplayShadows',
+    './wgpu_replay_shadows.js'
+  );
+}
+
 function deviceSupportsComputeDetile(device) {
   if (!device || typeof device !== 'object') {
     return false;
@@ -4260,8 +4319,6 @@ class WgpuCommandProcessor {
     this._replayBindGroupEvictions = 0;
     this._replayEvictionWarnNext = 1;
     this._replayOverflowWarnNext = 1;
-    this._shadowBuffers = new Map(); // bufferId -> { data: Uint8Array, dirtyEnd } (LRU order)
-    this._shadowBufferBytes = 0;
     this._shadowBufferMaxBytes = resolvePositiveIntOption(
       options.shadowBufferMaxBytes,
       REPLAY_SHADOW_BUFFER_MAX_BYTES
@@ -4270,7 +4327,38 @@ class WgpuCommandProcessor {
       this._shadowBufferMaxBytes,
       resolvePositiveIntOption(options.shadowBufferTotalMaxBytes, REPLAY_SHADOW_TOTAL_MAX_BYTES)
     );
-    this._shadowBufferEvictions = 0;
+    this._ownsReplayShadows = false;
+    if (
+      options.replayShadows &&
+      typeof options.replayShadows === 'object' &&
+      typeof options.replayShadows.recordWrite === 'function'
+    ) {
+      this.replayShadows = options.replayShadows;
+    } else {
+      const shadowsApi = resolveReplayShadowsApi(
+        options.WgpuReplayShadows !== undefined
+          ? options.WgpuReplayShadows
+          : options.replayShadowsApi
+      );
+      if (shadowsApi && typeof shadowsApi.WgpuReplayShadows === 'function') {
+        this.replayShadows = new shadowsApi.WgpuReplayShadows({
+          maxEntryBytes: this._shadowBufferMaxBytes,
+          maxTotalBytes: this._shadowBufferTotalMaxBytes,
+        });
+        this._ownsReplayShadows = true;
+      } else if (shadowsApi && typeof shadowsApi.createWgpuReplayShadows === 'function') {
+        this.replayShadows = shadowsApi.createWgpuReplayShadows({
+          maxEntryBytes: this._shadowBufferMaxBytes,
+          maxTotalBytes: this._shadowBufferTotalMaxBytes,
+        });
+        this._ownsReplayShadows = true;
+      } else {
+        this.replayShadows = null;
+      }
+    }
+    this._shadowBuffers = this.replayShadows && this.replayShadows.map ? this.replayShadows.map : new Map();
+    this._fallbackShadowBufferBytes = 0;
+    this._fallbackShadowBufferEvictions = 0;
     this._replayedResourceCount = 0;
     this._replayedBufferWriteCount = 0;
     this._replayFailedCount = 0;
@@ -4768,6 +4856,64 @@ class WgpuCommandProcessor {
         this._ownsShaderFallbackRouter = true;
       }
     }
+
+    // 7b. Lossless MemoryPressureController (Wave-10 Track 1 / Issue #2293, refs #1077)
+    this._ownsMemoryPressure = false;
+    this.memoryPressure = null;
+    const injectedMemoryPressure =
+      options.memoryPressure && typeof options.memoryPressure === 'object'
+        ? options.memoryPressure
+        : options.memoryPressureController && typeof options.memoryPressureController === 'object'
+          ? options.memoryPressureController
+          : null;
+    if (injectedMemoryPressure && typeof injectedMemoryPressure.applyPressure === 'function') {
+      this.memoryPressure = injectedMemoryPressure;
+    } else {
+      const mpApi = resolveMemoryPressureApi(
+        options.MemoryPressureController !== undefined
+          ? options.MemoryPressureController
+          : options.memoryPressureApi
+      );
+      if (mpApi) {
+        const rawMpOpts =
+          options.memoryPressureOptions && typeof options.memoryPressureOptions === 'object'
+            ? { ...options.memoryPressureOptions }
+            : {};
+        if (
+          rawMpOpts.softLimitBytes === undefined &&
+          options.memoryPressureSoftLimitBytes !== undefined
+        ) {
+          rawMpOpts.softLimitBytes = options.memoryPressureSoftLimitBytes;
+        }
+        if (
+          rawMpOpts.hardLimitBytes === undefined &&
+          options.memoryPressureHardLimitBytes !== undefined
+        ) {
+          rawMpOpts.hardLimitBytes = options.memoryPressureHardLimitBytes;
+        }
+        if (
+          rawMpOpts.softLimitBytes === undefined &&
+          this._shadowBufferTotalMaxBytes > REPLAY_SHADOW_TOTAL_MAX_BYTES
+        ) {
+          rawMpOpts.softLimitBytes = this._shadowBufferTotalMaxBytes;
+        }
+        if (
+          rawMpOpts.hardLimitBytes === undefined &&
+          rawMpOpts.softLimitBytes !== undefined &&
+          rawMpOpts.softLimitBytes > 96 * 1024 * 1024
+        ) {
+          rawMpOpts.hardLimitBytes = rawMpOpts.softLimitBytes;
+        }
+        if (typeof mpApi.MemoryPressureController === 'function') {
+          this.memoryPressure = new mpApi.MemoryPressureController(rawMpOpts);
+          this._ownsMemoryPressure = true;
+        } else if (typeof mpApi.createMemoryPressureController === 'function') {
+          this.memoryPressure = mpApi.createMemoryPressureController(rawMpOpts);
+          this._ownsMemoryPressure = true;
+        }
+      }
+    }
+    this._registerMemoryPressurePools();
 
     // W282: Optional owned DrawExecutor configured with reuseDrawResult: true for zero-alloc draws.
     if (
@@ -9239,8 +9385,7 @@ class WgpuCommandProcessor {
       this._replayAsyncDeltaKeys.clear();
       this._replayAsyncDestroyedIds.clear();
       this._replayAsyncShadowIds.clear();
-      this._shadowBuffers.clear();
-      this._shadowBufferBytes = 0;
+      this._clearShadowBuffers();
     }
     return this._resourceReplayEnabled;
   }
@@ -9261,14 +9406,54 @@ class WgpuCommandProcessor {
   setEnableShadowBufferReplay(enabled, opts = null) {
     this._shadowBufferReplayEnabled = enabled !== false;
     if (!this._shadowBufferReplayEnabled && opts && opts.clear === true) {
-      this._shadowBuffers.clear();
-      this._shadowBufferBytes = 0;
+      this._clearShadowBuffers();
     }
     return this._shadowBufferReplayEnabled;
   }
 
   get shadowBufferReplayEnabled() {
     return this._shadowBufferReplayEnabled;
+  }
+
+  get _shadowBufferBytes() {
+    if (this.replayShadows) {
+      return this.replayShadows.totalBytes;
+    }
+    return this._fallbackShadowBufferBytes;
+  }
+
+  set _shadowBufferBytes(value) {
+    const next = typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    if (this.replayShadows) {
+      this.replayShadows._totalBytes = next;
+    } else {
+      this._fallbackShadowBufferBytes = next;
+    }
+  }
+
+  get _shadowBufferEvictions() {
+    if (this.replayShadows) {
+      return this.replayShadows.evictions;
+    }
+    return this._fallbackShadowBufferEvictions;
+  }
+
+  set _shadowBufferEvictions(value) {
+    const next = typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    if (this.replayShadows) {
+      this.replayShadows._evictions = next;
+    } else {
+      this._fallbackShadowBufferEvictions = next;
+    }
+  }
+
+  _clearShadowBuffers() {
+    if (this.replayShadows && typeof this.replayShadows.clear === 'function') {
+      this.replayShadows.clear();
+    } else {
+      this._shadowBuffers.clear();
+      this._fallbackShadowBufferBytes = 0;
+    }
   }
 
   _touchReplayBindGroup(id) {
@@ -9437,10 +9622,8 @@ class WgpuCommandProcessor {
   }
 
   _dropShadowBuffer(id) {
-    const shadow = this._shadowBuffers.get(id);
-    if (shadow) {
-      this._shadowBuffers.delete(id);
-      this._shadowBufferBytes -= shadow.data.byteLength;
+    if (this.replayShadows && typeof this.replayShadows.delete === 'function') {
+      this.replayShadows.delete(id);
     }
   }
 
@@ -9449,6 +9632,7 @@ class WgpuCommandProcessor {
       !this._resourceReplayEnabled ||
       !this._shadowBufferReplayEnabled ||
       this._replayingResources ||
+      !this.replayShadows ||
       payloadBytes < 16
     ) {
       return;
@@ -9479,37 +9663,47 @@ class WgpuCommandProcessor {
     ) {
       return;
     }
-    let shadow = this._shadowBuffers.get(id);
-    if (shadow) {
-      // LRU: move to the most-recently-written end.
-      this._shadowBuffers.delete(id);
-    } else {
-      shadow = { data: new Uint8Array(byteSize), dirtyEnd: 0 };
-      this._shadowBufferBytes += byteSize;
+
+    const bytesBefore = this._shadowBufferBytes;
+    const recorded =
+      typeof this.replayShadows.recordWriteView === 'function'
+        ? this.replayShadows.recordWriteView(
+            id,
+            dstOffset,
+            byteSize,
+            view.buffer,
+            view.byteOffset + payloadOffset + 16,
+            dataLen
+          )
+        : this.replayShadows.recordWrite(
+            id,
+            dstOffset,
+            new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen),
+            byteSize
+          );
+
+    if (!recorded) {
+      return;
     }
-    this._shadowBuffers.set(id, shadow);
-    const copyLen = Math.min(dataLen, byteSize - dstOffset);
-    shadow.data.set(
-      new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, copyLen),
-      dstOffset
-    );
-    shadow.dirtyEnd = Math.max(shadow.dirtyEnd, dstOffset + copyLen);
     if (this._replayAsyncActive && !this._replayingResources) {
       this._replayAsyncShadowIds.add(id);
     }
 
-    while (this._shadowBufferBytes > this._shadowBufferTotalMaxBytes && this._shadowBuffers.size > 1) {
-      const oldestId = this._shadowBuffers.keys().next().value;
-      this._dropShadowBuffer(oldestId);
-      this._shadowBufferEvictions += 1;
+    const deltaBytes = this._shadowBufferBytes - bytesBefore;
+    if (
+      deltaBytes > 0 &&
+      this.memoryPressure &&
+      typeof this.memoryPressure.notifyAllocation === 'function'
+    ) {
+      this.memoryPressure.notifyAllocation(deltaBytes);
     }
   }
 
   /** Total replayable bytes of a shadow (WebGPU writeBuffer sizes must be 4-byte multiples). */
   _shadowWriteLength(shadow) {
-    const maxLen = shadow.data.byteLength - (shadow.data.byteLength % 4);
-    const aligned = shadow.dirtyEnd + ((4 - (shadow.dirtyEnd % 4)) % 4);
-    return Math.min(aligned, maxLen);
+    return this.replayShadows && typeof this.replayShadows.getWriteLength === 'function'
+      ? this.replayShadows.getWriteLength(shadow)
+      : 0;
   }
 
   /**
@@ -9854,14 +10048,15 @@ class WgpuCommandProcessor {
     let written = 0;
     if (onlyIds) {
       for (const id of onlyIds) {
-        const shadow = this._shadowBuffers.get(id);
+        const shadow = this.replayShadows ? this.replayShadows.get(id) : this._shadowBuffers.get(id);
         const buffer = this.buffers.get(id);
         const writeLen = shadow ? this._shadowWriteLength(shadow) : 0;
-        if (!buffer || writeLen <= 0) {
+        const data = shadow instanceof Uint8Array ? shadow : shadow && shadow.data;
+        if (!buffer || !data || writeLen <= 0) {
           continue;
         }
         try {
-          queue.writeBuffer(buffer, 0, shadow.data, 0, writeLen);
+          queue.writeBuffer(buffer, 0, data, 0, writeLen);
           written += 1;
         } catch (_) {
           // A stale shadow never aborts the remaining replay.
@@ -9869,14 +10064,16 @@ class WgpuCommandProcessor {
       }
       return written;
     }
-    for (const [id, shadow] of this._shadowBuffers) {
+    const entries = this.replayShadows ? this.replayShadows.entries() : this._shadowBuffers.entries();
+    for (const [id, shadow] of entries) {
       const buffer = this.buffers.get(id);
       const writeLen = this._shadowWriteLength(shadow);
-      if (!buffer || writeLen <= 0) {
+      const data = shadow instanceof Uint8Array ? shadow : shadow && shadow.data;
+      if (!buffer || !data || writeLen <= 0) {
         continue;
       }
       try {
-        queue.writeBuffer(buffer, 0, shadow.data, 0, writeLen);
+        queue.writeBuffer(buffer, 0, data, 0, writeLen);
         written += 1;
       } catch (_) {
         // A stale shadow never aborts the remaining replay.
@@ -9889,19 +10086,173 @@ class WgpuCommandProcessor {
    * W104: replay-log / shadow-cache counters (sanitized integers only).
    */
   getResourceReplayStats() {
+    const shadowCount = this.replayShadows ? this.replayShadows.size : this._shadowBuffers.size;
     return {
       enabled: this._resourceReplayEnabled,
       recordedResourceCount: this._replayLog.size,
       recordedResourceBytes: this._replayLogBytes,
       replayLogOverflowCount: this._replayLogOverflowCount,
       replayBindGroupEvictions: this._replayBindGroupEvictions,
-      shadowBufferCount: this._shadowBuffers.size,
+      shadowBufferCount: shadowCount,
       shadowBufferBytes: this._shadowBufferBytes,
       shadowBufferEvictions: this._shadowBufferEvictions,
       replayedResourceCount: this._replayedResourceCount,
       replayedBufferWriteCount: this._replayedBufferWriteCount,
       replayFailedCount: this._replayFailedCount,
     };
+  }
+
+  /**
+   * Wave-10 Track 1 (#2293, refs #1077): return trimmable idle staging bytes with zero
+   * steady-state allocations when GpuStagingPool exposes internal counters.
+   *
+   * @returns {number}
+   */
+  _getTrimmableStagingBytes() {
+    const pool = this.stagingPool;
+    if (!pool || pool._destroyed) {
+      return 0;
+    }
+    if (typeof pool._recycledBytes === 'number' && Number.isFinite(pool._recycledBytes)) {
+      const recycled = pool._recycledBytes > 0 ? Math.floor(pool._recycledBytes) : 0;
+      const scratch =
+        pool._uploadScratch && typeof pool._uploadScratch.byteLength === 'number'
+          ? pool._uploadScratch.byteLength
+          : 0;
+      return recycled + scratch;
+    }
+    if (typeof pool.getStats === 'function') {
+      try {
+        const stats = pool.getStats();
+        const recycled = toNonNegativeInt(stats && stats.recycledBytes, 0);
+        const scratch = toNonNegativeInt(stats && stats.scratchBytes, 0);
+        return recycled + scratch;
+      } catch (_) {
+        return 0;
+      }
+    }
+    return 0;
+  }
+
+  /**
+   * Wave-10 Track 1 (#2293, refs #1077): reclaim only idle/recycled staging slabs and upload
+   * scratch already finished on the GPU. Never touches active/in-flight uploads or VRAM quality.
+   *
+   * @param {number} targetBytes
+   * @param {string} [level]
+   * @returns {number}
+   */
+  _trimIdleStagingToBytes(targetBytes, level) {
+    const pool = this.stagingPool;
+    if (!pool || pool._destroyed) {
+      return 0;
+    }
+    let reclaimedBytes = 0;
+    if (typeof pool.trimForSceneTransition === 'function') {
+      try {
+        const res = pool.trimForSceneTransition({
+          includeAllLargeSlabs: true,
+          keepOversizedSlabs: 0,
+        });
+        reclaimedBytes += toNonNegativeInt(res && res.reclaimedBytes, 0);
+      } catch (_) {
+        // Staging trim errors must never disrupt pressure handling.
+      }
+    }
+    const remaining = this._getTrimmableStagingBytes();
+    if (
+      (remaining > targetBytes || level === 'critical') &&
+      typeof pool.reclaimIdleChunks === 'function'
+    ) {
+      try {
+        const idleRes = pool.reclaimIdleChunks(0);
+        reclaimedBytes += toNonNegativeInt(idleRes && idleRes.reclaimedBytes, 0);
+      } catch (_) {
+        // Ignore idle chunk reclaim errors on custom staging mocks.
+      }
+    }
+    if (reclaimedBytes > 0) {
+      this._stagingSceneTransitionTrimBytes += reclaimedBytes;
+    }
+    return reclaimedBytes;
+  }
+
+  /**
+   * Register lossless CPU-trimmable pools with `this.memoryPressure`:
+   * 1. `replay-shadows` (priority 100): redundant CPU shadow copies already uploaded to VRAM.
+   * 2. `staging-pool-idle` (priority 50): idle/recycled staging slabs already completed on GPU.
+   */
+  _registerMemoryPressurePools() {
+    const mp = this.memoryPressure;
+    if (!mp || typeof mp.registerPool !== 'function') {
+      return;
+    }
+    mp.registerPool({
+      name: 'replay-shadows',
+      priority: 100,
+      getBytes: () => this._shadowBufferBytes,
+      trimToBytes: (targetBytes) => {
+        if (this.replayShadows && typeof this.replayShadows.trimToBytes === 'function') {
+          const res = this.replayShadows.trimToBytes(targetBytes);
+          return res ? res.reclaimedBytes : 0;
+        }
+        return 0;
+      },
+    });
+    mp.registerPool({
+      name: 'staging-pool-idle',
+      priority: 50,
+      getBytes: () => this._getTrimmableStagingBytes(),
+      trimToBytes: (targetBytes, level) => this._trimIdleStagingToBytes(targetBytes, level),
+    });
+  }
+
+  /**
+   * Wave-10 Track 1 (#2293, refs #1077): return sanitized lossless memory-pressure stats.
+   */
+  getMemoryPressureStats() {
+    if (this.memoryPressure && typeof this.memoryPressure.getStats === 'function') {
+      return this.memoryPressure.getStats();
+    }
+    const shadowBytes = this._shadowBufferBytes;
+    const stagingBytes = this._getTrimmableStagingBytes();
+    return {
+      totalBytes: shadowBytes + stagingBytes,
+      softLimitBytes: REPLAY_SHADOW_TOTAL_MAX_BYTES,
+      hardLimitBytes: 96 * 1024 * 1024,
+      level: 'normal',
+      trimPasses: 0,
+      bytesReclaimed: 0,
+      pressureEvents: 0,
+      hardLimitEvents: 0,
+      losslessOnly: true,
+      visualDowngradeAllowed: false,
+      poolCount: 0,
+      poolBreakdown: {},
+    };
+  }
+
+  /**
+   * Wave-10 Track 1 (#2293, refs #1077): apply a lossless CPU memory pressure level
+   * (`'normal' | 'moderate' | 'critical'`) across registered CPU pools.
+   *
+   * @param {'normal' | 'moderate' | 'critical'} level
+   * @param {{ targetBytes?: number }} [options]
+   */
+  applyMemoryPressure(level, options) {
+    if (this._destroyed || !this.memoryPressure || typeof this.memoryPressure.applyPressure !== 'function') {
+      return {
+        trimmed: false,
+        level: 'normal',
+        requestedLevel: typeof level === 'string' ? level : 'normal',
+        bytesBefore: 0,
+        bytesAfter: 0,
+        bytesReclaimed: 0,
+        targetBytes: 0,
+        poolsTrimmed: 0,
+      };
+    }
+    return this.memoryPressure.applyPressure(level, options);
   }
 
   /**
@@ -10522,6 +10873,16 @@ class WgpuCommandProcessor {
       configureCanvasContextWithCopySrc(this.ctx, cfg);
     }
     this._recreateOwnedSubsystems(newDevice);
+    if (options.clearReplayShadows === true) {
+      this._clearShadowBuffers();
+    }
+    if (this.memoryPressure && typeof this.memoryPressure.reset === 'function') {
+      try {
+        this.memoryPressure.reset();
+      } catch (_) {
+        // Ignore memory-pressure reset errors on custom injected controllers.
+      }
+    }
     this._hookDeviceLost(newDevice);
     const nextSubgroupCaps = extractSubgroupCapabilities({
       adapter: options.adapter,
@@ -11448,15 +11809,12 @@ class WgpuCommandProcessor {
 
     // #1077: Trim replay shadow buffer copies down to 16 MiB during scene transitions.
     const shadowTrimTargetBytes = 16 * 1024 * 1024;
-    if (this._shadowBuffers && this._shadowBufferBytes > shadowTrimTargetBytes) {
-      while (this._shadowBufferBytes > shadowTrimTargetBytes && this._shadowBuffers.size > 0) {
-        const oldestKey = this._shadowBuffers.keys().next().value;
-        const oldestBuf = this._shadowBuffers.get(oldestKey);
-        this._shadowBuffers.delete(oldestKey);
-        if (oldestBuf && typeof oldestBuf.byteLength === 'number') {
-          this._shadowBufferBytes = Math.max(0, this._shadowBufferBytes - oldestBuf.byteLength);
-        }
-      }
+    if (
+      this.replayShadows &&
+      typeof this.replayShadows.trimToBytes === 'function' &&
+      this._shadowBufferBytes > shadowTrimTargetBytes
+    ) {
+      this.replayShadows.trimToBytes(shadowTrimTargetBytes);
     }
 
     let deferredDestroysFlushed = 0;
@@ -19583,6 +19941,11 @@ class WgpuCommandProcessor {
       replayLogEntries: this._replayLog.size,
       replayBindGroupEvictions: this._replayBindGroupEvictions,
       replayLogOverflowCount: this._replayLogOverflowCount,
+      replayShadows:
+        this.replayShadows && typeof this.replayShadows.getStats === 'function'
+          ? this.replayShadows.getStats()
+          : null,
+      memoryPressure: this.getMemoryPressureStats(),
       clearTextureStats: { ...this._clearTextureStats },
       copyTextureStats: { ...this._copyTextureStats },
       perfProfile: this._perfProfileName,
@@ -19639,8 +20002,21 @@ class WgpuCommandProcessor {
     this._replayAsyncDeltaKeys.clear();
     this._replayAsyncDestroyedIds.clear();
     this._replayAsyncShadowIds.clear();
-    this._shadowBuffers.clear();
-    this._shadowBufferBytes = 0;
+    this._clearShadowBuffers();
+    if (this.memoryPressure) {
+      try {
+        if (this._ownsMemoryPressure && typeof this.memoryPressure.destroy === 'function') {
+          this.memoryPressure.destroy();
+        } else if (typeof this.memoryPressure.unregisterPool === 'function') {
+          this.memoryPressure.unregisterPool('replay-shadows');
+          this.memoryPressure.unregisterPool('staging-pool-idle');
+        } else if (typeof this.memoryPressure.clear === 'function') {
+          this.memoryPressure.clear();
+        }
+      } catch (_) {
+        // Ignore teardown errors on custom injected memory-pressure controllers.
+      }
+    }
 
     // 1. Resource registry destroys all registered active & pending-retirement resources.
     const destroyedByRegistry = new Set();
@@ -22913,6 +23289,20 @@ function createWgpuWorkerHandler(options = {}) {
         initPayload.enableShadowBufferReplay !== undefined
           ? initPayload.enableShadowBufferReplay
           : options.enableShadowBufferReplay,
+      shadowBufferMaxBytes:
+        initPayload.shadowBufferMaxBytes ?? options.shadowBufferMaxBytes,
+      shadowBufferTotalMaxBytes:
+        initPayload.shadowBufferTotalMaxBytes ?? options.shadowBufferTotalMaxBytes,
+      replayShadows: options.replayShadows,
+      WgpuReplayShadows: options.WgpuReplayShadows,
+      memoryPressure: options.memoryPressure ?? options.memoryPressureController,
+      MemoryPressureController: options.MemoryPressureController,
+      memoryPressureOptions:
+        initPayload.memoryPressureOptions ?? options.memoryPressureOptions,
+      memoryPressureSoftLimitBytes:
+        initPayload.memoryPressureSoftLimitBytes ?? options.memoryPressureSoftLimitBytes,
+      memoryPressureHardLimitBytes:
+        initPayload.memoryPressureHardLimitBytes ?? options.memoryPressureHardLimitBytes,
       enableSplashBridge:
         initPayload.enableSplashBridge ?? options.enableSplashBridge,
       fallbackShaderHashes:
@@ -23632,6 +24022,17 @@ function createWgpuWorkerHandler(options = {}) {
                   rtReclaimedCount: 0,
                   rtReclaimedBytes: 0,
                 };
+        let pressureResult = null;
+        if (
+          typeof payload.level === 'string' &&
+          typeof processor.applyMemoryPressure === 'function'
+        ) {
+          try {
+            pressureResult = processor.applyMemoryPressure(payload.level, payload);
+          } catch (_) {
+            // Invalid pressure level never crashes the worker message loop.
+          }
+        }
         const reply = {
           type: payload.type || 'trim-transient-memory',
           reclaimedCount: toNonNegativeInt(reclaimed && reclaimed.reclaimedCount, 0),
@@ -23641,6 +24042,13 @@ function createWgpuWorkerHandler(options = {}) {
           rtReclaimedCount: toNonNegativeInt(reclaimed && reclaimed.rtReclaimedCount, 0),
           rtReclaimedBytes: toNonNegativeInt(reclaimed && reclaimed.rtReclaimedBytes, 0),
         };
+        if (pressureResult !== null) {
+          reply.pressureResult = pressureResult;
+          reply.memoryPressure =
+            typeof processor.getMemoryPressureStats === 'function'
+              ? processor.getMemoryPressureStats()
+              : null;
+        }
         if (payload.id !== undefined) {
           reply.id = payload.id;
         }
@@ -24184,6 +24592,8 @@ const exportedApi = {
   sanitizeMissingShaderSummary,
   DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES,
   DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES,
+  REPLAY_SHADOW_BUFFER_MAX_BYTES,
+  REPLAY_SHADOW_TOTAL_MAX_BYTES,
   REPLAY_LOG_MAX_ENTRIES,
   REPLAY_LOG_MAX_BYTES,
   REPLAY_LOG_MAX_BIND_GROUPS,
@@ -24194,6 +24604,8 @@ const exportedApi = {
   parseHashOnlyShaderPayload,
   resolveGpuRingBuffer,
   resolveGpuDetilerApi,
+  resolveMemoryPressureApi,
+  resolveReplayShadowsApi,
   estimateTextureBytes,
   planClearTextureCopies,
   decodeReadbackPayload,
