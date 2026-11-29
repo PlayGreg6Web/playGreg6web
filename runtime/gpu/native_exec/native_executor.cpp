@@ -888,9 +888,26 @@ struct NativeExecutor::Impl {
     std::unordered_map<uint32_t, RenderPipelineEntry> render_pipelines;
     std::unordered_map<uint32_t, ComputePipelineEntry> compute_pipelines;
     std::unordered_map<uint32_t, wgpu::BindGroup> bind_groups;
-    std::unordered_map<std::string, wgpu::Buffer> dummy_buffers;
-    std::unordered_map<std::string, wgpu::Sampler> dummy_samplers;
-    std::unordered_map<std::string, wgpu::TextureView> dummy_views;
+    // Dummy resources by shape (dummy_resource): a = size / sampler kind / texture shape, owner + binding for
+    // the per-(owner, binding) writable ones. Built per bind group entry, so no string keys.
+    struct DummyKey {
+        uint64_t a = 0, owner = 0;
+        uint32_t binding = 0, per_binding = 0;
+        bool operator==(const DummyKey& o) const {
+            return a == o.a && owner == o.owner && binding == o.binding && per_binding == o.per_binding;
+        }
+    };
+    struct DummyKeyHash {
+        size_t operator()(const DummyKey& k) const {
+            uint64_t h = k.a * 0x9E3779B97F4A7C15ull;
+            h ^= k.owner + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            h ^= (uint64_t{k.binding} << 1 | k.per_binding) + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_map<DummyKey, wgpu::Buffer, DummyKeyHash> dummy_buffers;
+    std::unordered_map<DummyKey, wgpu::Sampler, DummyKeyHash> dummy_samplers;
+    std::unordered_map<DummyKey, wgpu::TextureView, DummyKeyHash> dummy_views;
     // Buffer aliasing (view_alias_model.h): bind group handle -> its buffer bindings; scratch copies by size class.
     std::unordered_map<const void*, std::shared_ptr<BgInfo>> bg_infos;
     std::unordered_map<const void*, TexViewMeta> view_meta;  // every created texture view -> its subresource range
@@ -909,6 +926,10 @@ struct NativeExecutor::Impl {
     std::vector<wgpu::Texture> dummy_textures;
     std::set<uint32_t> depth_twin_sources;  // texture ids that own a depth twin
     std::set<uint32_t> norm_twin_sources;   // texture ids that own a norm16 float twin
+    // Twin refresh gate: twin_epoch moves with every depth_gen bump and every new twin; refresh_depth_twins
+    // scans the twin sources only when it moved since the last scan that left every twin current (it runs
+    // before every pass, the sources rarely change).
+    uint64_t twin_epoch = 1, twin_epoch_synced = 0;
     std::unordered_map<uint32_t, wgpu::RenderPipeline> norm_copy_pipelines;  // source format * 2 + (f32 target)
     std::unordered_map<uint32_t, wgpu::RenderPipeline> depth_copy_pipelines;  // DepthRead * 256 + source format
     wgpu::BindGroupLayout empty_layout;
@@ -3049,6 +3070,7 @@ struct NativeExecutor::Impl {
         dummy_views.clear();
         dummy_textures.clear();
         depth_twin_sources.clear();
+        ++twin_epoch;
         depth_copy_pipelines.clear();
         norm_twin_sources.clear();
         norm_copy_pipelines.clear();
@@ -4281,6 +4303,12 @@ struct NativeExecutor::Impl {
         comparison_samplers.erase(id);
     }
 
+    // Every write to a texture (depth plane, norm16 contents) goes through here: its twins go stale.
+    void bump_depth_gen(TextureEntry& t) {
+        ++t.depth_gen;
+        ++twin_epoch;
+    }
+
     void retire_texture(const TextureEntry& t) {
         retired_tex.add(t.texture);
         for (const TwinSlot& s : t.twins) retired_tex.add(s.tex);
@@ -5282,7 +5310,7 @@ struct NativeExecutor::Impl {
         layout.rowsPerImage = plan.rows_per_image ? plan.rows_per_image : wgpu::kCopyStrideUndefined;
         const wgpu::Extent3D size{plan.width, plan.height, plan.depth};
         queue.WriteTexture(&dst, p.payload + 48, w.data_len, &layout, &size);
-        ++t.depth_gen;
+        bump_depth_gen(t);
         ++stats.texture_uploads;
         stats.texture_upload_bytes += w.data_len;
     }
@@ -5354,7 +5382,7 @@ struct NativeExecutor::Impl {
                 ++stats.clear_copies;
                 stats.clear_bytes += c.bytes;
             }
-            ++it->second.depth_gen;
+            bump_depth_gen(it->second);
         }
         pending_clears.clear();
     }
@@ -5399,6 +5427,7 @@ struct NativeExecutor::Impl {
         if (slot.tex) {
             depth_twin_sources.insert(id);
             slot.gen = 0;
+            ++twin_epoch;
             ++stats.depth_twins_created;
             if (k == DepthRead::TwinU32 || k == DepthRead::TwinS32) ++stats.depth_int_twins_created;
             if (k == DepthRead::TwinF16) ++stats.depth_half_twins_created;
@@ -5483,6 +5512,9 @@ struct NativeExecutor::Impl {
     // Before every pass begins (no pass open): re-copy the depth plane of each stale twin, one
     // fullscreen pass per mip/layer, so the pass about to run reads the depth written so far.
     void refresh_depth_twins(wgpu::CommandEncoder& enc) {
+        if (twin_epoch == twin_epoch_synced) return;  // no write and no new twin since every twin was current
+        const uint64_t epoch = twin_epoch;
+        bool all_current = true;
         for (auto sit = depth_twin_sources.begin(); sit != depth_twin_sources.end();) {
             auto tit = textures.find(*sit);
             if (tit == textures.end()) { sit = depth_twin_sources.erase(sit); continue; }
@@ -5493,7 +5525,10 @@ struct NativeExecutor::Impl {
                 if (!slot.tex || slot.gen == t.depth_gen) continue;
                 const DepthRead k = static_cast<DepthRead>(ki);
                 wgpu::RenderPipeline pipe = depth_copy_pipeline_for(k, t.geom.format);
-                if (!pipe) continue;
+                if (!pipe) {
+                    all_current = false;
+                    continue;
+                }
                 const wgpu::BindGroupLayout bgl = pipe.GetBindGroupLayout(0);
                 for (uint32_t m = 0; m < t.geom.mips; ++m) {
                     for (uint32_t l = 0; l < t.geom.depth_or_layers; ++l) {
@@ -5530,7 +5565,8 @@ struct NativeExecutor::Impl {
                 ++stats.depth_float_copies;
             }
         }
-        refresh_norm_twins(enc);
+        if (!refresh_norm_twins(enc)) all_current = false;
+        if (all_current) twin_epoch_synced = epoch;
     }
 
     // ---- norm16 twins ----
@@ -5562,6 +5598,7 @@ struct NativeExecutor::Impl {
         if (t.norm_twin.tex) {
             norm_twin_sources.insert(id);
             t.norm_twin.gen = 0;
+            ++twin_epoch;
             ++stats.norm16_twins_created;
         }
         return t.norm_twin.tex;
@@ -5622,7 +5659,9 @@ struct NativeExecutor::Impl {
     }
 
     // Before every pass begins (no pass open): re-copy each stale norm16 twin, one pass per mip/layer.
-    void refresh_norm_twins(wgpu::CommandEncoder& enc) {
+    // False: a stale twin could not be refreshed (no copy pipeline).
+    bool refresh_norm_twins(wgpu::CommandEncoder& enc) {
+        bool all_current = true;
         for (auto sit = norm_twin_sources.begin(); sit != norm_twin_sources.end();) {
             auto tit = textures.find(*sit);
             if (tit == textures.end()) { sit = norm_twin_sources.erase(sit); continue; }
@@ -5631,7 +5670,10 @@ struct NativeExecutor::Impl {
             if (!t.norm_twin.tex || t.norm_twin.gen == t.depth_gen) continue;
             const uint32_t comps = norm16_components(t.geom.format);
             wgpu::RenderPipeline pipe = norm_copy_pipeline_for(t.geom.format, comps, t.geom.dimension == 2);
-            if (!pipe) continue;
+            if (!pipe) {
+                all_current = false;
+                continue;
+            }
             const wgpu::BindGroupLayout bgl = pipe.GetBindGroupLayout(0);
             const bool vol = t.geom.dimension == 2;
             for (uint32_t m = 0; m < t.geom.mips; ++m) {
@@ -5669,6 +5711,7 @@ struct NativeExecutor::Impl {
             t.norm_twin.gen = t.depth_gen;
             ++stats.norm16_twin_copies;
         }
+        return all_current;
     }
 
     // TexturePackets / RenderStatePackets.getOrCreateTextureView (W347 1D promotion, 3D-BC fallback).
@@ -7098,8 +7141,13 @@ struct NativeExecutor::Impl {
             const uint64_t size = std::max<uint64_t>(256, (le.min_binding_size + 3) / 4 * 4);
             // A read-write storage dummy is its own buffer per (owner, binding): two bindings of one buffer, one
             // of them writable, are rejected inside a dispatch (Dawn: "Writable storage buffer binding aliasing").
-            std::string key = "buffer:" + std::to_string(size);
-            if (le.subtype == 1) key += ":o" + std::to_string(owner) + "b" + std::to_string(le.binding);
+            DummyKey key;
+            key.a = size;
+            if (le.subtype == 1) {
+                key.owner = owner;
+                key.binding = le.binding;
+                key.per_binding = 1;
+            }
             auto it = dummy_buffers.find(key);
             if (it == dummy_buffers.end()) {
                 wgpu::BufferDescriptor bd{};
@@ -7111,7 +7159,8 @@ struct NativeExecutor::Impl {
             return d;
         }
         if (le.kind == 1) {
-            const std::string key = "sampler:" + std::to_string(le.subtype);
+            DummyKey key;
+            key.a = le.subtype;
             auto it = dummy_samplers.find(key);
             if (it == dummy_samplers.end()) {
                 wgpu::SamplerDescriptor sd{};
@@ -7133,11 +7182,15 @@ struct NativeExecutor::Impl {
         const bool ms = !storage && le.multisampled;
         if (ms && (!render_attachment_supported(format, features) || format_is_float32(format) || format_is_integer(format)))
             format = 22;
-        std::string key = "tex:" + std::to_string(format) + ":" + std::to_string(le.view_dim) + ":" +
-                                std::to_string(ms) + ":" + std::to_string(storage);
+        DummyKey key;
+        key.a = uint64_t{format} | uint64_t{le.view_dim} << 8 | uint64_t{ms} << 16 | uint64_t{storage} << 17;
         // Writable storage textures must not alias inside one pass (Dawn: "writable storage texture
         // used twice"): each (owner, binding) gets its own dummy.
-        if (storage) key += ":o" + std::to_string(owner) + "b" + std::to_string(le.binding);
+        if (storage) {
+            key.owner = owner;
+            key.binding = le.binding;
+            key.per_binding = 1;
+        }
         auto it = dummy_views.find(key);
         if (it == dummy_views.end()) {
             const uint32_t layers = le.view_dim == 4 || le.view_dim == 5 ? 6 : 1;
@@ -8636,11 +8689,11 @@ struct NativeExecutor::Impl {
         refresh_depth_twins(e.enc);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
-            if (cit != textures.end() && cit->second.norm_twin.tex) ++cit->second.depth_gen;
+            if (cit != textures.end() && cit->second.norm_twin.tex) bump_depth_gen(cit->second);
         }
         if (b.has_ds && !b.ds.depth_read_only && b.ds.depth_load_op != 0) {
             auto wit = textures.find(b.ds.texture_id);
-            if (wit != textures.end()) ++wit->second.depth_gen;
+            if (wit != textures.end()) bump_depth_gen(wit->second);
         }
         std::array<AttachmentSize, kGpuMaxColorAttachments> sizes{};
         RenderPassPlan plan;
@@ -11055,7 +11108,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D dext{dw, dh, c.depth_or_layers};
         enc.CopyBufferToTexture(&mid, &dst, &dext);
-        ++dt.depth_gen;
+        bump_depth_gen(dt);
         ++stats.texture_copies;
     }
 
@@ -11127,7 +11180,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D extent{c.width, c.height, c.depth_or_layers};
         enc.CopyTextureToTexture(&src, &dst, &extent);
-        ++dt.depth_gen;
+        bump_depth_gen(dt);
         ++stats.texture_copies;
     }
 
