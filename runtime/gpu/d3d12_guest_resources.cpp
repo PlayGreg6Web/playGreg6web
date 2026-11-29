@@ -2736,7 +2736,19 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                     }
                 }
             }
-            write_batch.emplace(&flush_host_ranges_);
+            {
+                uint64_t calls0 = 0, bytes0 = 0, calls1 = 0, bytes1 = 0;
+                os::thread_write_watch_stats(&calls0, &bytes0);
+                const auto collect_t0 = std::chrono::steady_clock::now();
+                write_batch.emplace(&flush_host_ranges_);
+                count_work(Work::FlushPrecollectNs,
+                           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                     std::chrono::steady_clock::now() - collect_t0)
+                                                     .count()));
+                os::thread_write_watch_stats(&calls1, &bytes1);
+                count_work(Work::FlushPrecollectCalls, calls1 - calls0);
+                count_work(Work::FlushPrecollectBytes, bytes1 - bytes0);
+            }
             if (indexed) {
                 // One take over all ranges from the flush cursor (os::take_written_pages_ranges).
                 // Save `from` (the previous flush's take end) so any primed buffer skipped on prior

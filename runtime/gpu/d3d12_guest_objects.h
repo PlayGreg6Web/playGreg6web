@@ -2054,6 +2054,11 @@ enum class Work : size_t {
     FlushIndexedNs,
     FlushBufferNs,   // indexed flush time spent on buffers (take included) / on uniform ranges
     FlushUniformNs,
+    // The flush's up-front collect of the OS write bits (os::WriteBatch): resetting GetWriteWatch calls,
+    // the bytes of range they walked, and its wall time (ns).
+    FlushPrecollectCalls,
+    FlushPrecollectBytes,
+    FlushPrecollectNs,
     // Query heaps (BeginQuery / EndQuery / ResolveQueryData): calls are counted by D3D12_QUERY_TYPE group.
     // Occlusion and timestamp heaps run on the consumer's query sets (gpu_queries()); every other result
     // is left unwritten (never faked), so a title reading it sees whatever the buffer held before.

@@ -144,6 +144,9 @@ const char* work_name(Work w) {
     case Work::FlushIndexedNs: return "flush_indexed_ns";
     case Work::FlushBufferNs: return "flush_buffer_ns";
     case Work::FlushUniformNs: return "flush_uniform_ns";
+    case Work::FlushPrecollectCalls: return "flush_precollect_calls";
+    case Work::FlushPrecollectBytes: return "flush_precollect_bytes";
+    case Work::FlushPrecollectNs: return "flush_precollect_ns";
     case Work::Count: break;
     }
     return "?";

@@ -1442,6 +1442,12 @@ struct StampChunk {
 };
 std::mutex g_stamp_mutex;
 std::map<uintptr_t, std::unique_ptr<StampChunk>> g_stamp_chunks;  // address >> kStampChunkShift
+// GetWriteWatch(RESET) output entries per call (see written_pages_by_watch).
+constexpr size_t kWatchBatchPages = 4096;
+// This thread's resetting GetWriteWatch calls and the bytes they walked (the kernel's cost is ~0.5 us
+// per MiB of range, whether its pages are written, clean or only reserved).
+thread_local uint64_t t_watch_calls = 0;
+thread_local uint64_t t_watch_scanned_bytes = 0;
 uint64_t g_watch_epoch = 0;                                       // newest epoch handed out
 
 void drop_stamps(uintptr_t lo, uintptr_t hi) {
@@ -1592,7 +1598,9 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     }
     thread_local std::vector<PVOID> written;
     const uint64_t pages = (end - start + kWrittenPageSize - 1) / kWrittenPageSize;
-    const size_t cap = static_cast<size_t>(std::min<uint64_t>(pages, 65536));
+    // The output array costs the kernel per entry offered (65536 entries: ~7 us a call, 1 << 20:
+    // over 1 ms), so it stays small; a full array resumes after its last page (see below).
+    const size_t cap = static_cast<size_t>(std::min<uint64_t>(pages, kWatchBatchPages));
     if (written.size() < cap) {
         written.resize(cap);
     }
@@ -1607,13 +1615,16 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     bool consumed_any = false;
     bool ok = true;
     const bool collected_already = epoch != nullptr && precollected_covers(start, end);
+    uintptr_t scan_from = start;
     for (; !collected_already;) {
         ULONG_PTR count = cap;
         DWORD granularity = 0;
         // Each call resets what it reports (WRITE_WATCH_FLAG_RESET, no separate ResetWriteWatch);
         // a full buffer may leave more pages, so call again.
-        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<PVOID>(start), static_cast<SIZE_T>(end - start),
-                          written.data(), &count, &granularity) != 0 ||
+        ++t_watch_calls;
+        t_watch_scanned_bytes += end - scan_from;
+        if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, reinterpret_cast<PVOID>(scan_from),
+                          static_cast<SIZE_T>(end - scan_from), written.data(), &count, &granularity) != 0 ||
             granularity != kWrittenPageSize) {
             ok = false;
             break;
@@ -1645,6 +1656,18 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
             chunk->newest = mine;
         }
         if (count < cap) {
+            break;
+        }
+        // Full: the call walked the range in address order and stopped at its cap-th written page,
+        // so every page below the last one reported is consumed; the next call scans only the rest
+        // (a write behind it, after this call, is a later write: the next take reports it). Should
+        // the order ever not hold, the whole range is scanned again (the pages reported are reset).
+        bool ascending = true;
+        for (ULONG_PTR i = 1; i < count && ascending; ++i) {
+            ascending = written[i - 1] < written[i];
+        }
+        scan_from = ascending ? reinterpret_cast<uintptr_t>(written[count - 1]) + kWrittenPageSize : start;
+        if (scan_from >= end) {
             break;
         }
     }
@@ -1686,7 +1709,10 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
     if (ranges == nullptr || ranges->empty()) {
         return;
     }
-    constexpr uintptr_t kMergeGap = uintptr_t{8} << 20;
+    // A gap merged into a hull is walked by the kernel like the ranges (~0.5 us per MiB) while a call
+    // of its own costs about a microsecond, so only gaps up to 1 MiB are merged (8 MiB hulls walked
+    // whole stretches of untracked memory on every flush).
+    constexpr uintptr_t kMergeGap = uintptr_t{1} << 20;
     std::sort(ranges->begin(), ranges->end());
     // Merged only inside one watched reservation (#663): a hull reaching into a zone or another
     // reservation could not be collected at all, and its ranges would each pay their own call.
@@ -1726,6 +1752,11 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
 
 void precollect_end() {
     t_precollected.clear();
+}
+
+void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
+    *calls = t_watch_calls;
+    *scanned_bytes = t_watch_scanned_bytes;
 }
 
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t watch_epoch,
@@ -2378,6 +2409,10 @@ uint64_t shared_view_size(const uint8_t*) { return 0; }
 
 void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>*) {}
 void precollect_end() {}
+void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
+    *calls = 0;
+    *scanned_bytes = 0;
+}
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t, std::vector<uint8_t>* handled,
                              std::vector<uintptr_t>*) {
     handled->assign(ranges.size(), 0);
@@ -2516,6 +2551,10 @@ uint64_t shared_view_size(const uint8_t*) { return 0; }
 
 void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>*) {}
 void precollect_end() {}
+void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
+    *calls = 0;
+    *scanned_bytes = 0;
+}
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t, std::vector<uint8_t>* handled,
                              std::vector<uintptr_t>*) {
     handled->assign(ranges.size(), 0);

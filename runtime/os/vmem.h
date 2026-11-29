@@ -580,6 +580,9 @@ public:
     WriteBatch(const WriteBatch&) = delete;
     WriteBatch& operator=(const WriteBatch&) = delete;
 };
+// This thread's resetting OS write-bit collects so far (calls, and the bytes of range they walked:
+// the kernel's cost grows with the range, written or not).
+void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes);
 // Like the cursor form, but non-destructive for other readers: only for a range wholly covered by
 // tracked shared page views (never reads MEM_WRITE_WATCH). False when the range is not (or the
 // commit log was overrun): the caller must then treat everything as written. The cursor's commit

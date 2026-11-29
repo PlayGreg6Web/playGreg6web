@@ -759,6 +759,93 @@ void test_write_batch() {
     }
 }
 
+// The OS collect of written pages is exact however it is split: more written pages than one
+// GetWriteWatch output array holds are all reported (the next call resumes after the last page), a
+// batch walks its ranges and not the untracked gap between two far-apart ones, and a write in that
+// gap still reaches every reader that takes it later.
+void test_write_batch_exact_pages() {
+    set_write_tracking(true);
+    VirtualMemoryArena arena;
+    set_write_tracking(false);
+    constexpr uint64_t kSize = 32ull << 20;
+    const uint64_t a = arena.reserve(0, kSize);
+    CHECK(a != 0);
+    CHECK(arena.commit(a, kSize, PageProtect::ReadWrite));
+    uint8_t* p = arena.host_ptr(a, kSize);
+    CHECK(p != nullptr);
+    if (p == nullptr) {
+        return;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    WriteCursor x;
+    WriteCursor y;
+    std::vector<uint64_t> pages;
+    take_written_pages(p, kSize, &x, &pages);  // (a fresh cursor's first take only positions it)
+    take_written_pages(p, kSize, &y, &pages);
+    if (!take_written_pages(p, kSize, &x, &pages)) {
+        return;  // not a write-watched host
+    }
+    take_written_pages(p, kSize, &y, &pages);
+    const auto all_pages = [&](WriteCursor* c) {
+        std::vector<uint64_t> got;
+        CHECK(take_written_pages(p, kSize, c, &got));
+        std::sort(got.begin(), got.end());
+        got.erase(std::unique(got.begin(), got.end()), got.end());
+        return got;
+    };
+    all_pages(&x);
+    all_pages(&y);
+
+    // 6000 written pages in one range (more than one output array), with and without a batch.
+    std::vector<uint64_t> want;
+    for (uint64_t i = 0; i < 6000; ++i) {
+        const uint64_t page = i < 5000 ? i : 5000 + (i - 5000) * 3;
+        want.push_back(page * kWrittenPageSize);
+    }
+    for (int round = 0; round < 2; ++round) {
+        for (uint64_t off : want) {
+            p[off] = static_cast<uint8_t>(round + 1);
+        }
+        if (round == 0) {
+            std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + kSize}};
+            const WriteBatch batch(&ranges);
+            CHECK(all_pages(&x) == want);
+        } else {
+            CHECK(all_pages(&x) == want);  // the take's own collect
+        }
+        CHECK(all_pages(&y) == want);
+        CHECK(all_pages(&x).empty());
+    }
+
+    // Two small ranges 4 MiB apart: the batch walks 8 pages in 2 calls, not the gap.
+    const uintptr_t r2 = base + (4ull << 20);
+    std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + 4 * kWrittenPageSize},
+                                                        {r2, r2 + 4 * kWrittenPageSize}};
+    p[1 * kWrittenPageSize] = 3;
+    p[(2ull << 20) + 5 * kWrittenPageSize] = 3;  // in the gap
+    p[(r2 - base) + 2 * kWrittenPageSize] = 3;
+    {
+        std::vector<std::pair<uintptr_t, uintptr_t>> collect = ranges;
+        uint64_t calls0 = 0, bytes0 = 0, calls1 = 0, bytes1 = 0;
+        thread_write_watch_stats(&calls0, &bytes0);
+        const WriteBatch batch(&collect);
+        thread_write_watch_stats(&calls1, &bytes1);
+        CHECK(calls1 - calls0 == 2);
+        CHECK(bytes1 - bytes0 == 8 * kWrittenPageSize);
+        std::vector<uintptr_t> taken;
+        std::vector<uint8_t> ok;
+        take_written_pages_ranges(ranges, &x, &taken, &ok);
+        CHECK(ok == (std::vector<uint8_t>{1, 1}));
+        std::sort(taken.begin(), taken.end());
+        CHECK(taken == (std::vector<uintptr_t>{base + 1 * kWrittenPageSize, r2 + 2 * kWrittenPageSize}));
+    }
+    // The gap write was not consumed by the batch: both readers are told it.
+    const std::vector<uint64_t> gap{(2ull << 20) + 5 * kWrittenPageSize};
+    CHECK(all_pages(&x) == gap);
+    CHECK(all_pages(&y) == (std::vector<uint64_t>{1 * kWrittenPageSize, (2ull << 20) + 5 * kWrittenPageSize,
+                                                   (r2 - base) + 2 * kWrittenPageSize}));
+}
+
 void test_mem_reset_and_reclaim_telemetry() {
     VirtualMemoryArena arena;
     CHECK(arena.valid());
@@ -1263,6 +1350,7 @@ int main() {
     test_written_pages();
     test_written_pages_fanout();
     test_write_batch();
+    test_write_batch_exact_pages();
     test_mem_reset_and_reclaim_telemetry();
     test_lookup_cache_consistency();
     test_held_pointer_blocks_decommit();

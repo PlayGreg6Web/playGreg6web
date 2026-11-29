@@ -232,6 +232,10 @@ WriteBatch::~WriteBatch() {
     backing::precollect_end();
 }
 
+void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
+    backing::thread_watch_stats(calls, scanned_bytes);
+}
+
 bool take_written_pages(const void* host, uint64_t len, WriteCursor* cursor, std::vector<uint64_t>* offsets) {
     return take_written_pages_impl(host, len, cursor, offsets, false);
 }
