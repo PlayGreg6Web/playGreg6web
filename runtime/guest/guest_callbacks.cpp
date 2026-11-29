@@ -65,13 +65,26 @@ void task_queue_terminated_entry(void* context) {
     }
 }
 
+thread_local bool t_in_thread_start = false;
+
 uint32_t thread_start_entry(void* parameter) {
     const Trampoline t = consume(parameter);
     if (t.function == 0) {
         return 0;
     }
     playgta6::GuestState& state = com::current_guest_state(t.stack_size);
-    return com::GuestFunction<uint32_t(uint64_t)>(t.function).call_top_level(state, t.context);
+    t_in_thread_start = true;
+    uint32_t exit_code = 0;
+    try {
+        exit_code = com::GuestFunction<uint32_t(uint64_t)>(t.function).call_top_level(state, t.context);
+    } catch (const GuestThreadExit& exit) {
+        exit_code = exit.exit_code;  // _endthreadex
+    } catch (...) {
+        t_in_thread_start = false;
+        throw;
+    }
+    t_in_thread_start = false;
+    return exit_code;
 }
 
 // ---------------------------------------------------------------------------
@@ -164,6 +177,10 @@ HostCallback<Pg6XTaskQueueTerminatedCallback> adapt_task_queue_terminated_callba
                                                                                    uint64_t guest_context) {
     Trampoline* t = create_trampoline(guest_function, guest_context);
     return {&task_queue_terminated_entry, t, t};
+}
+
+bool in_guest_thread_start() {
+    return t_in_thread_start;
 }
 
 HostCallback<Pg6ThreadStartRoutine> adapt_thread_start(uint64_t guest_function,

@@ -451,6 +451,5 @@
 
 // Imports of the shipped guest DLLs (msvcp140 & co.) that knowingly have no shim yet.
 #define PG6_IMPORT_GAPS(X) \
-    X("api-ms-win-crt-runtime-l1-1-0.dll", "_endthreadex", "ends the calling guest thread; the runtime has no guest thread exit path yet (ExitThread)") \
     X("api-ms-win-crt-heap-l1-1-0.dll", "_aligned_offset_malloc", "no offset-aligned allocation in the guest heap (O24) yet")
 // clang-format on

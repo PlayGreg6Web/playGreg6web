@@ -24,6 +24,11 @@
 //                  arg, flags, thread_id)     thread starts through pg6_gthunk_create_thread (a
 //                                             guest thread with its own stack,
 //                                             guest/guest_callbacks.h); 0 on failure.
+//   _endthreadex(retval)                      ends the calling thread with exit code `retval`
+//                                             (throws guest::callbacks::GuestThreadExit, caught
+//                                             by the start entry of a thread started through
+//                                             _beginthreadex / CreateThread); faults on a thread
+//                                             the runtime did not start.
 //
 // The import bridge binds them by name key (pg6_gthunk_setusermatherr <- __setusermatherr) ahead
 // of the family shims.
@@ -46,5 +51,6 @@ void pg6_gthunk_set_invalid_parameter_handler(void* state);
 void pg6_gthunk_set_new_handler(void* state);
 void pg6_gthunk_callnewh(void* state);
 void pg6_gthunk_beginthreadex(void* state);
+void pg6_gthunk_endthreadex(void* state);
 
 }  // extern "C"

@@ -57,6 +57,12 @@
 //                                (merge sort on an index array, so an inconsistent guest
 //                                comparator cannot make the host read out of bounds)
 //   _initterm, _initterm_e       call the guest function-pointer table [first, last)
+//   _endthreadex(code)           ends the calling guest thread with exit code `code`: throws
+//                                GuestThreadExit, which the thread's start entry catches (the
+//                                thread then exits like a start routine that returned `code`).
+//                                On a thread the runtime did not start with CreateThread /
+//                                _beginthreadex it logs a diagnostic and raises
+//                                FaultKind::Unimplemented instead.
 //   GetProcAddress               reads the name (or MAKEINTRESOURCE ordinal: HIWORD == 0) from
 //                                guest memory, resolves it in the O7 module registry (API sets,
 //                                forwarders) and returns the export's address: a real guest VA
@@ -88,6 +94,15 @@ struct Trampoline {
 Trampoline* create_trampoline(uint64_t function, uint64_t context, uint64_t stack_size = 0);
 void destroy_trampoline(Trampoline* trampoline);
 uint64_t live_trampolines();
+
+// Thrown by _endthreadex on a thread started through adapt_thread_start; caught by that thread's
+// start entry. It unwinds through the guest frames like a fault handler's exception (see "Faults"
+// in guest_runtime.h).
+struct GuestThreadExit {
+    uint32_t exit_code;
+};
+// True while the calling thread runs a guest start routine started through adapt_thread_start.
+bool in_guest_thread_start();
 
 template <typename Fn>
 struct HostCallback {
@@ -130,6 +145,7 @@ void reset_callbacks();
 extern "C" {
 
 void pg6_gthunk_create_thread(void* state);
+void pg6_gthunk_endthreadex(void* state);
 void pg6_gthunk_xtask_queue_submit_callback(void* state);
 void pg6_gthunk_xtask_queue_terminate(void* state);
 void pg6_gthunk_qsort(void* state);

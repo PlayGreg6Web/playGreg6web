@@ -41,6 +41,17 @@ int32_t callnewh(gcom::CallContext& ctx, uint64_t size) {
     return result;
 }
 
+// _endthreadex(retval): ends the calling thread with exit code `retval`. The guest never expects
+// it to return, so a thread the runtime did not start (no GuestThreadExit catcher on its stack:
+// the main thread, a pool thread) faults instead of unwinding into nothing.
+void endthreadex(gcom::CallContext& ctx, uint32_t exit_code) {
+    if (!playgta6::guest::callbacks::in_guest_thread_start()) {
+        gcom::detail::diagnostic("_endthreadex: called on a thread that was not started by CreateThread/_beginthreadex");
+        playgta6::guest::raise_fault(playgta6::guest::FaultKind::Unimplemented, &ctx.state, 0);
+    }
+    throw playgta6::guest::callbacks::GuestThreadExit{exit_code};
+}
+
 }  // namespace
 
 uint64_t user_matherr_handler() {
@@ -88,6 +99,10 @@ void pg6_gthunk_beginthreadex(void* state) {
     // _beginthreadex(security, stack_size, start, arglist, initflag, thrdaddr) takes CreateThread's
     // arguments in CreateThread's order and returns the thread handle or 0.
     pg6_gthunk_create_thread(state);
+}
+
+void pg6_gthunk_endthreadex(void* state) {
+    gcom::function_thunk<&cg::endthreadex>()(state);
 }
 
 }  // extern "C"

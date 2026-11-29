@@ -113,6 +113,7 @@ constexpr uint64_t kGuestThreadStart = 0x140010700ULL;
 constexpr uint64_t kGuestObjMethod = 0x140010800ULL;
 constexpr uint64_t kGuestAsyncDone = 0x140010900ULL;
 constexpr uint64_t kGuestNested = 0x140010A00ULL;
+constexpr uint64_t kGuestThreadExit = 0x140010B00ULL;
 
 struct Arg {
     uint64_t bits;
@@ -253,6 +254,20 @@ void sub_guest_nested(GuestState* s) {
     ret(s);
 }
 
+// DWORD start(void* p): calls _endthreadex(p + 5); the code after the call must never run.
+uint64_t g_endthreadex_va = 0;
+std::atomic<bool> g_after_endthreadex{false};
+void sub_guest_thread_exit(GuestState* s) {
+    const uint64_t code = gpr(s, GuestReg::Rcx) + 5;
+    gpr(s, GuestReg::Rsp) -= 0x28;
+    gpr(s, GuestReg::Rcx) = code;
+    push(s, kGuestThreadExit + 0x20);
+    __playgta6_indirect_call(s, g_endthreadex_va);
+    g_after_endthreadex = true;
+    gpr(s, GuestReg::Rsp) += 0x28;
+    ret(s);
+}
+
 const LiftedFunctionEntry kFunctions[] = {
     {kVCall, sub_vcall},
     {kGuestAdd, sub_guest_add},
@@ -265,6 +280,7 @@ const LiftedFunctionEntry kFunctions[] = {
     {kGuestObjMethod, sub_guest_obj_method},
     {kGuestAsyncDone, sub_guest_async_done},
     {kGuestNested, sub_guest_nested},
+    {kGuestThreadExit, sub_guest_thread_exit},
 };
 
 // ---------------------------------------------------------------------------
@@ -1036,6 +1052,33 @@ void test_create_thread_trampoline() {
     CHECK(cbk::live_trampolines() == 0);
 }
 
+// _endthreadex ends a thread started through CreateThread with its exit code and never returns
+// into the guest; on a thread the runtime did not start it faults instead.
+void test_endthreadex() {
+    Fixture fx;
+    g_endthreadex_va = register_host_callable(&pg6_gthunk_endthreadex, "_endthreadex");
+    const uint64_t create = register_host_callable(&pg6_gthunk_create_thread, "CreateThread");
+    g_after_endthreadex = false;
+    const uint64_t handle = fx.dcall(create, {I(0), I(128 * 1024), I(kGuestThreadExit), I(37), I(0), I(0)});
+    CHECK(handle != 0);
+    CHECK(pg6_win32_wait_for_single_object(handle, 0xFFFFFFFFu) == 0);
+    uint32_t exit_code = 0;
+    CHECK(pg6_win32_get_exit_code_thread(handle, &exit_code) == 1);
+    CHECK(exit_code == 42);
+    CHECK(!g_after_endthreadex.load());
+    CHECK(cbk::live_trampolines() == 0);
+    pg6_win32_close_handle(handle);
+    CHECK(!cbk::in_guest_thread_start());
+
+    // The calling (test) thread is not a runtime-started guest thread: no unwind target.
+    GuestFault fault{};
+    com::clear_diagnostics();
+    CHECK(expect_fault([&] { fx.dcall(g_endthreadex_va, {I(1)}); }, &fault));
+    CHECK(fault.info.kind == static_cast<uint32_t>(FaultKind::Unimplemented));
+    CHECK(diag_contains("_endthreadex"));
+    fx.restore_stack();
+}
+
 void test_crt_callbacks() {
     Fixture fx;
     // qsort / bsearch with a guest comparator on guest memory.
@@ -1649,6 +1692,7 @@ int main() {
     test_leak_accounting();
     test_task_queue_trampolines();
     test_create_thread_trampoline();
+    test_endthreadex();
     test_crt_callbacks();
     test_async_shadow();
     test_get_proc_address_thunk();
