@@ -641,6 +641,46 @@
     };
 
     if (msg && typeof msg === 'object') {
+      if (Array.isArray(msg.preloadedPgimEntries) && msg.preloadedPgimEntries.length > 0) {
+        const forwardedPgimEntries = [];
+        for (let i = 0; i < msg.preloadedPgimEntries.length; i += 1) {
+          const entry = msg.preloadedPgimEntries[i];
+          if (
+            !entry ||
+            typeof entry !== 'object' ||
+            typeof entry.url !== 'string' ||
+            entry.url.length === 0 ||
+            entry.versionVerified !== true
+          ) {
+            continue;
+          }
+          const rawEntryBuf = entry.buffer !== undefined ? entry.buffer : entry.bytes;
+          if (!rawEntryBuf || isSharedArrayBuffer(rawEntryBuf) || (ArrayBuffer.isView(rawEntryBuf) && isSharedArrayBuffer(rawEntryBuf.buffer))) {
+            continue;
+          }
+          const entryBuf = toTransferableArrayBuffer(rawEntryBuf);
+          if (entryBuf && !entryBuf.detached && entryBuf.byteLength > 0 && tryQueueTransfer(entryBuf, ioTransferList)) {
+            forwardedPgimEntries.push({
+              url: entry.url,
+              buffer: entryBuf,
+              size: entryBuf.byteLength,
+              etag: typeof entry.etag === 'string' && entry.etag.length > 0 ? entry.etag : null,
+              lastModified:
+                typeof entry.lastModified === 'string' && entry.lastModified.length > 0
+                  ? entry.lastModified
+                  : null,
+              versionVerified: true,
+              validatorStrength: entry.validatorStrength ?? null,
+              versionProvenance: entry.versionProvenance ?? null,
+              createdAtMs: entry.createdAtMs ?? null,
+            });
+          }
+        }
+        if (forwardedPgimEntries.length > 0) {
+          base.ioInit.preloadedPgimEntries = forwardedPgimEntries;
+        }
+      }
+
       const rawPgim = msg.pgimBuffer !== undefined && msg.pgimBuffer !== null
         ? msg.pgimBuffer
         : msg.pgimBytes !== undefined && msg.pgimBytes !== null
@@ -904,6 +944,7 @@
   ]);
   const WASM_WIRE_COLLECTION_KEYS = Object.freeze([
     'preloadedBuffers',
+    'preloadedPgimEntries',
     'guestModuleBytes',
     'sideModuleBytes',
     'sideModules',

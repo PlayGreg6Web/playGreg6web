@@ -58,6 +58,7 @@
     importWorkerScript('./perf_profile.js', 'PlayGta6PerfProfile', false);
     importWorkerScript('./io_opfs_store.js', 'PlayGta6IoOpfsStore', false);
     importWorkerScript('./io_range_cache.js', 'PlayGta6IoRangeCache', false);
+    importWorkerScript('./io_pgim_handoff.js', 'PlayGta6IoPgimHandoff', false);
   }
 
   function tryRequire(modPath) {
@@ -107,6 +108,8 @@
 
   const ioOpfsStoreMod = resolveSiblingModule('PlayGta6IoOpfsStore', './io_opfs_store.js') || {};
   const ioRangeCacheMod = resolveSiblingModule('PlayGta6IoRangeCache', './io_range_cache.js') || {};
+  const ioPgimHandoffMod =
+    resolveSiblingModule('PlayGta6IoPgimHandoff', './io_pgim_handoff.js') || {};
 
   function resolveRangeCacheModule(override) {
     return (
@@ -340,6 +343,10 @@
     'PlayGta6IoRangeCache',
     'ImmutableHttpfsCache',
   );
+  const PreloadedPgimHandoffStore =
+    typeof ioPgimHandoffMod.PreloadedPgimHandoffStore === 'function'
+      ? ioPgimHandoffMod.PreloadedPgimHandoffStore
+      : null;
 
   function isWholeFileBufferedPath(cleanPath) {
     if (typeof cleanPath !== 'string' || cleanPath.length === 0) {
@@ -1072,6 +1079,14 @@
       this._nextHandle = 1;
       this._activeWholeFiles = new Map(); // url -> { bytes, size, refCount }
       this._inFlightWholeFiles = new Map(); // url -> Promise<...>
+      this._pgimHandoffStore = PreloadedPgimHandoffStore
+        ? new PreloadedPgimHandoffStore({
+            maxEntryBytes: this._wholeFileMaxBytes,
+            maxTotalBytes: this._wholeFileTotalMaxBytes,
+            ttlMs: options.pgimHandoffTtlMs,
+            nowFn: this._now,
+          })
+        : null;
       this._wholeFileStats = {
         pgimFullFetches: 0,
         wholeFileFetches: 0,
@@ -1293,6 +1308,9 @@
       if (this.rangeCache && typeof this.rangeCache.reclaimMemory === 'function') {
         rangeResult = this.rangeCache.reclaimMemory(opts);
         bytesFreed += rangeResult.bytesFreed || 0;
+      }
+      if (this._pgimHandoffStore) {
+        bytesFreed += this._pgimHandoffStore.clear();
       }
 
       return {
@@ -2506,6 +2524,17 @@
         }
       }
 
+      // 2b. Preloaded PGIM handoff store hit (0 network fetches, #2076).
+      if (this._pgimHandoffStore && isWholeFileBufferedPath(cleanPath)) {
+        const handoffSize = this._pgimHandoffStore.peekSize(route.url);
+        if (Number.isSafeInteger(handoffSize) && handoffSize >= 0) {
+          if (this._streamingStats) {
+            this._streamingStats.statHits = (this._streamingStats.statHits || 0) + 1;
+          }
+          return handoffSize;
+        }
+      }
+
       // 3. ImmutableHttpfsCache metadata / negative cache hit (0 network fetches).
       if (this.immutableCache) {
         const cachedMeta = this.immutableCache.getFileMetadata(route.url);
@@ -2751,31 +2780,51 @@
       let wholeFilePending = false;
       let alreadyProbed = false;
 
-      if (useWholeFileBuffer) {
+      if (useWholeFileBuffer || (this._pgimHandoffStore && this._wholeFileBufferEnabled && this._wholeFileMaxBytes > 0 && !route.isRpf && isWholeFileBufferedPath(cleanPath))) {
         const existingWhole = this._activeWholeFiles.get(route.url);
         if (existingWhole) {
           const rec = this._retainWholeFile(route.url, existingWhole.bytes, existingWhole.size);
           wholeFileBytes = rec.bytes;
           resolvedSize = rec.size;
           alreadyProbed = true;
-        } else if (probeOnOpen) {
-          const wfRes = await this._fetchWholeFile(route.url, cleanPath, resolvedSize);
-          if (!wfRes.ok) {
-            return typeof wfRes.errno === 'number' && wfRes.errno < 0 ? wfRes.errno : -2;
-          }
-          if (wfRes.buffered) {
-            const rec = this._retainWholeFile(route.url, wfRes.bytes, wfRes.size);
-            wholeFileBytes = rec.bytes;
-            resolvedSize = rec.size;
-            alreadyProbed = true;
-          } else {
-            if (Number.isSafeInteger(wfRes.size)) {
-              resolvedSize = wfRes.size;
+        } else if (this._pgimHandoffStore && isWholeFileBufferedPath(cleanPath)) {
+          const handoff = this._pgimHandoffStore.consume(route.url);
+          if (handoff) {
+            const activeTotal = this._getActiveWholeFileBytes();
+            if (
+              handoff.size <= this._wholeFileMaxBytes &&
+              activeTotal + handoff.size <= this._wholeFileTotalMaxBytes
+            ) {
+              const rec = this._retainWholeFile(route.url, handoff.bytes, handoff.size);
+              wholeFileBytes = rec.bytes;
+              resolvedSize = rec.size;
+              alreadyProbed = true;
+              if (this.immutableCache) {
+                this.immutableCache.setFileMetadata(route.url, handoff.size);
+              }
             }
-            alreadyProbed = Boolean(wfRes.probed);
           }
-        } else {
-          wholeFilePending = true;
+        }
+        if (wholeFileBytes === null && useWholeFileBuffer) {
+          if (probeOnOpen) {
+            const wfRes = await this._fetchWholeFile(route.url, cleanPath, resolvedSize);
+            if (!wfRes.ok) {
+              return typeof wfRes.errno === 'number' && wfRes.errno < 0 ? wfRes.errno : -2;
+            }
+            if (wfRes.buffered) {
+              const rec = this._retainWholeFile(route.url, wfRes.bytes, wfRes.size);
+              wholeFileBytes = rec.bytes;
+              resolvedSize = rec.size;
+              alreadyProbed = true;
+            } else {
+              if (Number.isSafeInteger(wfRes.size)) {
+                resolvedSize = wfRes.size;
+              }
+              alreadyProbed = Boolean(wfRes.probed);
+            }
+          } else {
+            wholeFilePending = true;
+          }
         }
       }
 
@@ -3421,6 +3470,9 @@
       this._handles.clear();
       this._activeWholeFiles.clear();
       this._inFlightWholeFiles.clear();
+      if (this._pgimHandoffStore) {
+        this._pgimHandoffStore.clear();
+      }
     }
 
     _createMailboxHostBinding(mailboxMod, options = {}) {
@@ -3869,6 +3921,7 @@
           activeWholeFileBytes += rec.bytes.byteLength;
         }
       }
+      const pgimHandoffStats = this._pgimHandoffStore ? this._pgimHandoffStore.getStats() : null;
       const wholeFileStats = {
         pgimFullFetches: this._wholeFileStats.pgimFullFetches,
         wholeFileFetches: this._wholeFileStats.wholeFileFetches,
@@ -3880,6 +3933,14 @@
         activeEntries: this._activeWholeFiles.size,
         activeBytes: activeWholeFileBytes,
         maxBytes: this._wholeFileMaxBytes,
+        handoffSeeded: pgimHandoffStats ? pgimHandoffStats.seeded : 0,
+        handoffHits: pgimHandoffStats ? pgimHandoffStats.hits : 0,
+        handoffMisses: pgimHandoffStats ? pgimHandoffStats.misses : 0,
+        handoffRejected: pgimHandoffStats ? pgimHandoffStats.rejected : 0,
+        handoffExpired: pgimHandoffStats ? pgimHandoffStats.expired : 0,
+        handoffActiveEntries: pgimHandoffStats ? pgimHandoffStats.activeEntries : 0,
+        handoffActiveBytes: pgimHandoffStats ? pgimHandoffStats.activeBytes : 0,
+        handoffBytesServed: pgimHandoffStats ? pgimHandoffStats.bytesServed : 0,
       };
       const schedulerStats = this.scheduler ? this.scheduler.getStats() : emptySchedulerStats();
       const mounts = this.rpfMountTable ? this.rpfMountTable.listMounts() : [];
@@ -4004,6 +4065,7 @@
         rangeCache: cacheStats,
         immutableCache: immutableCacheStats,
         wholeFileCache: wholeFileStats,
+        pgimHandoff: pgimHandoffStats,
         mailbox: mailboxStats,
         dumpWrites: dumpWriteStats,
         streaming: streamingStats,
@@ -4046,6 +4108,10 @@
       this._handles.clear();
       this._activeWholeFiles.clear();
       this._inFlightWholeFiles.clear();
+      if (this._pgimHandoffStore) {
+        this._pgimHandoffStore.clear();
+        this._pgimHandoffStore.resetStats();
+      }
       this._wholeFileStats = {
         pgimFullFetches: 0,
         wholeFileFetches: 0,
@@ -4135,6 +4201,37 @@
       }
       if (typeof opts.decompressEntry === 'function') {
         this.decompressEntry = opts.decompressEntry;
+      }
+
+      // Seed bounded, exact-URL-keyed preloaded PGIM handoff entries (#2076) before any
+      // async init awaits so immediate HTTPFS open/stat hits RAM without duplicate fetches.
+      if (this._pgimHandoffStore) {
+        this._pgimHandoffStore.configure({
+          maxEntryBytes: this._wholeFileMaxBytes,
+          maxTotalBytes: this._wholeFileTotalMaxBytes,
+          ttlMs: opts.pgimHandoffTtlMs,
+          nowFn: this._now,
+        });
+        if (this._wholeFileBufferEnabled && this._wholeFileMaxBytes > 0) {
+          const handoffBaseHref =
+            typeof opts.pgimHandoffBaseHref === 'string' ? opts.pgimHandoffBaseHref : null;
+          if (Array.isArray(opts.preloadedPgimEntries) && opts.preloadedPgimEntries.length > 0) {
+            this._pgimHandoffStore.seedEntries(opts.preloadedPgimEntries, {
+              baseHref: handoffBaseHref,
+              requireVersionVerified: true,
+            });
+          } else if (opts.pgimBuffer !== undefined && opts.pgimBuffer !== null && typeof opts.pgimUrl === 'string' && opts.pgimUrl.length > 0) {
+            this._pgimHandoffStore.seedExplicitBuffer(
+              {
+                url: opts.pgimUrl,
+                buffer: opts.pgimBuffer,
+                etag: opts.pgimEtag ?? null,
+                lastModified: opts.pgimLastModified ?? null,
+              },
+              { baseHref: handoffBaseHref },
+            );
+          }
+        }
       }
 
       this.manifest = opts.manifest || null;
@@ -4795,6 +4892,7 @@
     DEFAULT_OPFS_L2_MAX_BYTES,
     IoOpfsStore,
     ImmutableHttpfsCache,
+    PreloadedPgimHandoffStore,
     IoWorkerController,
     createIoWorkerHandler,
     coalesceBatchReadRequests,
