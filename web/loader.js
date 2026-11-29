@@ -13,14 +13,6 @@ const PTHREAD_TX_MSG_FAULT_RECORD = 'fault-record';
 const FAULT_RECORD_MESSAGE_TYPE = 'fault-record';
 const FAULT_RECORD_PREFIX = '[fault-record]';
 const FAULT_RECORD_LINE_RE = /\[fault-record\][ \t]*([^\r\n]*)/i;
-const FAULT_RECORD_FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const FAULT_RECORD_NUMERIC_KEYS = new Set([
-  'thread',
-  'elapsed_ms',
-  'slot',
-  'com_slot',
-  'unimplemented_com_slot',
-]);
 const FLUSH_PIPELINE_DUMPS_MESSAGE_TYPE = 'flush-pipeline-dumps';
 const FLUSH_PIPELINE_DUMP_MESSAGE_TYPE = 'flush-pipeline-dump';
 const PIPELINE_DUMPS_FLUSHED_MESSAGE_TYPE = 'pipeline-dumps-flushed';
@@ -42,7 +34,6 @@ const PTHREAD_CMD_OBJECT_TRANSFER = 'objectTransfer';
 const DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS = 2;
 const DEFAULT_HTTPFS_MAILBOX_LANES = 8;
 const DEFAULT_GUEST_MANIFEST_RELATIVE = './dist/guest_manifest.json';
-const INDIRECT_DISPATCH_MODES = new Set(['shard', 'table']);
 const V8_SIDE_MODULE_CAP_BYTES = 1024 * 1024 * 1024; // 1024 MiB V8 per-module Wasm cap (#663)
 const V8_SIDE_MODULE_WARN_RATIO = 0.85; // Emit headroom warning above 85% of 1 GiB
 const FAST_BOOT_EXPORT_NAMES = Object.freeze([
@@ -77,7 +68,6 @@ const ALL_HOST_ABI_IMPORT_SET = new Set(ALL_HOST_ABI_IMPORT_NAMES);
 const GUEST_SIDE_MODULE_BASENAME_RE = /^guest_part_\d+\.wasm$/i;
 const DEFAULT_RUNTIME_SCRIPT_RELATIVE = './dist/runtime.js';
 const DEFAULT_RUNTIME_SCRIPT_FALLBACK = 'dist/runtime.js';
-const ABSOLUTE_URL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 
 // GpuPacketHeader / GpuOpcode from runtime/abi/playgta6_abi.h and docs/gpu_commands.md.
 // Present is opcode 7 (ClearColor is 2). Detecting opcode 2 as Present would dismiss splash on clear.
@@ -109,7 +99,6 @@ const AUDIO_RING_REASON = Object.freeze({
   WORKER_NOT_READY: 'worker_not_ready',
   INVALID_STRUCT: 'invalid_struct',
 });
-const AUDIO_RING_REASON_SET = new Set(Object.values(AUDIO_RING_REASON));
 const GUEST_AUDIO_MILESTONE_LOG_RE =
   /(?:xaudio2|playgta6_audio_ring|audio[\s_-]*ring|spatial[\s_-]*audio|audio[\s_-]*downmix|wasapi|iaudiorenderclient)/i;
 const DEFAULT_MEMFS_PIPELINE_DUMP_DIR = '/pg6_dump';
@@ -122,6 +111,8 @@ const utf8Encoder = new TextEncoder();
 // Must stay above the em-pthread early-return bootstrap below so pthread workers never hit TDZ.
 const SHARED_WASM_STUB_CUSTOM_SECTION_NAME = 'pg6.shared.ref';
 const SHARED_WASM_STUB_MAX_BYTES = 16384;
+let loaderFaultDiagnosticsApi = null;
+let loaderEnvHelpersApi = null;
 
 // Emscripten 7.0.1 `-pthread` spawns `new Worker(pthreadMainJs, { name: "em-pthread-" + id })`
 // (or legacy `{ name: "em-pthread" }`), which our coordinator Worker Proxy redirects to `loader.js`.
@@ -155,6 +146,16 @@ if (typeof importScripts === 'function') {
   } catch {
     // Degrade safely if prewarm_bridge.js cannot be loaded in a custom harness.
   }
+  try {
+    importScripts('./workers/loader_fault_diagnostics.js');
+  } catch {
+    // Degrade safely if loader_fault_diagnostics.js cannot be loaded in a custom harness.
+  }
+  try {
+    importScripts('./workers/loader_env_helpers.js');
+  } catch {
+    // Degrade safely if loader_env_helpers.js cannot be loaded in a custom harness.
+  }
 }
 
 // kRelaunchSelfExitCode (runtime/os/win32_compat.h, ASCII "RELN"): the title called XLaunchNewGame
@@ -164,7 +165,9 @@ const GUEST_RELAUNCH_MESSAGE_TYPE = 'guest-relaunch';
 
 /** Progress payload asking the page to relaunch the guest, or null for any other exit status. */
 function guestRelaunchPayload(status) {
-  // Emscripten may report the int32 status sign-extended; compare as uint32.
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.guestRelaunchPayload(status);
+  }
   if (typeof status !== 'number' || !Number.isFinite(status)) {
     return null;
   }
@@ -196,84 +199,34 @@ const httpfsMailboxApi =
 const prewarmBridgeApi =
   (typeof globalThis !== 'undefined' && globalThis.PlayGta6PrewarmBridge) ||
   (typeof require === 'function' ? require('./workers/prewarm_bridge.js') : null);
+loaderFaultDiagnosticsApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderFaultDiagnostics) ||
+  (typeof require === 'function' ? require('./workers/loader_fault_diagnostics.js') : null);
+loaderEnvHelpersApi =
+  (typeof globalThis !== 'undefined' && globalThis.PlayGta6LoaderEnvHelpers) ||
+  (typeof require === 'function' ? require('./workers/loader_env_helpers.js') : null);
 
 const userdataStore = userdataApi ? new userdataApi.UserdataStore() : null;
-const BOOT_INIT_FORWARD_KEYS = Object.freeze([
-  'shaderPackUrl',
-  'reflectionManifestUrl',
-  'pgimUrl',
-  'bootBase',
-  'gameBase',
-  'programManifestUrl',
-  // #1077: opt-in `?opfsL2=0` bypass of the io_worker OPFS L2 hot-file cache.
-  'opfsL2Enabled',
-]);
+const BOOT_INIT_FORWARD_KEYS =
+  (loaderEnvHelpersApi && loaderEnvHelpersApi.BOOT_INIT_FORWARD_KEYS) ||
+  Object.freeze([
+    'shaderPackUrl',
+    'reflectionManifestUrl',
+    'pgimUrl',
+    'bootBase',
+    'gameBase',
+    'programManifestUrl',
+    // #1077: opt-in `?opfsL2=0` bypass of the io_worker OPFS L2 hot-file cache.
+    'opfsL2Enabled',
+  ]);
 const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
-const GAME_PACKAGE_HTTPFS_EXT_RE = /\.(?:rpf|ttpf|dll|png|xvd|xvc|bin|pri)$/i;
-const WIN32_DRIVE_PATH_RE = /^(?:\\\\[?.]\\|\/\/[?.]\/)?([A-Za-z]):(.*)$/;
-// W101: render_state_packets.js counters surfaced from wgpu_worker.js `renderStateStats` (W99).
-// The first four are always present (0 default); the rest are forwarded only when reported.
-const RENDER_STATE_STATS_CORE_KEYS = Object.freeze([
-  'computeDispatchCount',
-  'computePipelineCount',
-  'autoLayoutFallbacks',
-  'bindGroupKindMismatches',
-]);
-const RENDER_STATE_STATS_OPTIONAL_KEYS = Object.freeze([
-  'skippedComputeDispatchCount',
-  'clampedComputeDispatchCount',
-  'rootSigGroup0Layouts',
-  'dynamicOffsetRemaps',
-  'dynamicOffsetClamps',
-  'remappedBindGroupEvictions',
-]);
 let lastRenderStateStats = null;
-const GPU_TELEMETRY_MESSAGE_TYPES = new Set([
-  'gpu-stats',
-  'gpu-telemetry',
-  'missing-shaders',
-  'frame-presented',
-]);
 const DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS = 4;
 const DEFAULT_GPU_PRESENT_BACKPRESSURE_DECAY_MS = 5000;
 // Pure/keep-alive frame lifecycle opcodes (NOP=0, BeginFrame=1, ClearColor=2, Present=7).
 // Any batch containing other opcodes (resource creation, uploads, pipelines, draws, compute, state)
 // is NEVER dropped by Present backpressure.
 const GPU_PURE_PRESENT_OPCODES = new Set([0, 1, 2, GPU_OPCODE_PRESENT]);
-const GPU_MEMORY_CANONICAL_KEYS = Object.freeze([
-  'liveBufferBytes',
-  'liveTextureBytes',
-  'peakBufferBytes',
-  'peakTextureBytes',
-  'stagingPoolBytes',
-  'totalLiveGpuBytes',
-  'pendingDeferredDestroys',
-  'pendingDeferredDestroyBytes',
-  'deferredHighWaterFlushes',
-  'vramBytes',
-]);
-const GPU_SHADER_STAGE_NAMES = Object.freeze({
-  1: 'vertex',
-  2: 'fragment',
-  3: 'compute',
-});
-const GPU_SHADER_STAGE_ALIASES = Object.freeze({
-  vertex: 'vertex',
-  vs: 'vertex',
-  vert: 'vertex',
-  1: 'vertex',
-  fragment: 'fragment',
-  fs: 'fragment',
-  frag: 'fragment',
-  pixel: 'fragment',
-  ps: 'fragment',
-  2: 'fragment',
-  compute: 'compute',
-  cs: 'compute',
-  comp: 'compute',
-  3: 'compute',
-});
-const U64_MAX = 0xffffffffffffffffn;
 
 let gpuWorker = null;
 let ioWorker = null;
@@ -298,262 +251,70 @@ let lastIoStatsPollMs = 0;
 const IO_STATS_POLL_INTERVAL_MS = 1000;
 
 function isFaultRecordLine(line) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.isFaultRecordLine(line);
+  }
   return typeof line === 'string' && FAULT_RECORD_LINE_RE.test(line);
 }
 
-function normalizeFaultRecordHex(value) {
-  try {
-    if (typeof value === 'bigint') {
-      return value >= 0n ? `0x${value.toString(16)}` : null;
-    }
-    if (typeof value === 'number') {
-      return Number.isSafeInteger(value) && value >= 0 ? `0x${value.toString(16)}` : null;
-    }
-    if (typeof value === 'string') {
-      const m = /^\s*0x([0-9a-f]{1,16})\s*$/i.exec(value);
-      return m ? `0x${BigInt(`0x${m[1]}`).toString(16)}` : null;
-    }
-  } catch {
+function cloneFaultRecord(record) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.cloneFaultRecord(record);
+  }
+  if (!record || typeof record !== 'object' || Array.isArray(record)) {
     return null;
+  }
+  return Object.assign({}, record);
+}
+
+function normalizeFaultRecordPayload(raw) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.normalizeFaultRecordPayload(raw);
+  }
+  return raw && typeof raw === 'object' && !Array.isArray(raw) && typeof raw.kind === 'string'
+    ? Object.assign({}, raw)
+    : null;
+}
+
+function parseFaultRecordLine(line) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.parseFaultRecordLine(line);
+  }
+  if (typeof line !== 'string') return null;
+  const m = FAULT_RECORD_LINE_RE.exec(line);
+  if (!m) return null;
+  const payload = m[1].trim();
+  if (payload.startsWith('{')) {
+    try {
+      return normalizeFaultRecordPayload(JSON.parse(payload));
+    } catch {
+      return null;
+    }
   }
   return null;
 }
 
-function parseFaultRecordKvValue(key, rawValue) {
-  if (rawValue === 'null') {
-    return null;
-  }
-  if (rawValue === 'true') {
-    return true;
-  }
-  if (rawValue === 'false') {
-    return false;
-  }
-  if (
-    (rawValue.startsWith('{') && rawValue.endsWith('}')) ||
-    (rawValue.startsWith('[') && rawValue.endsWith(']'))
-  ) {
-    try {
-      return JSON.parse(rawValue);
-    } catch {
-      return rawValue;
-    }
-  }
-  if (FAULT_RECORD_NUMERIC_KEYS.has(key) && /^-?\d+$/.test(rawValue)) {
-    const parsedInt = Number.parseInt(rawValue, 10);
-    if (Number.isSafeInteger(parsedInt)) {
-      return parsedInt;
-    }
-  }
-  return rawValue;
-}
-
-function parseFaultRecordKv(rawPayload) {
-  const out = {};
-  let matchedAny = false;
-  let i = 0;
-  const len = rawPayload.length;
-
-  while (i < len) {
-    while (i < len && /\s/.test(rawPayload[i])) {
-      i += 1;
-    }
-    if (i >= len) {
-      break;
-    }
-    const keyStart = i;
-    while (i < len && /[A-Za-z0-9_.-]/.test(rawPayload[i])) {
-      i += 1;
-    }
-    const key = rawPayload.slice(keyStart, i);
-    if (!key || i >= len || rawPayload[i] !== '=') {
-      while (i < len && !/\s/.test(rawPayload[i])) {
-        i += 1;
-      }
-      continue;
-    }
-    const allowedKey = !FAULT_RECORD_FORBIDDEN_KEYS.has(key);
-    i += 1;
-    if (i >= len) {
-      if (allowedKey) {
-        out[key] = '';
-        matchedAny = true;
-      }
-      break;
-    }
-
-    const ch = rawPayload[i];
-    if (ch === '"' || ch === "'") {
-      const quote = ch;
-      const quotedStart = i;
-      i += 1;
-      let buf = '';
-      while (i < len && rawPayload[i] !== quote) {
-        if (rawPayload[i] === '\\' && i + 1 < len) {
-          i += 1;
-        }
-        buf += rawPayload[i];
-        i += 1;
-      }
-      const hasClosingQuote = i < len && rawPayload[i] === quote;
-      if (hasClosingQuote) {
-        i += 1;
-      }
-      let decoded = buf;
-      if (quote === '"' && hasClosingQuote) {
-        try {
-          decoded = JSON.parse(rawPayload.slice(quotedStart, i));
-        } catch {
-          decoded = buf;
-        }
-      }
-      if (allowedKey) {
-        out[key] = decoded;
-        matchedAny = true;
-      }
-      continue;
-    }
-
-    if (ch === '{' || ch === '[') {
-      const openCh = ch;
-      const closeCh = ch === '{' ? '}' : ']';
-      let depth = 0;
-      let inStr = false;
-      let escaped = false;
-      const valStart = i;
-      while (i < len) {
-        const c = rawPayload[i];
-        if (inStr) {
-          if (escaped) {
-            escaped = false;
-          } else if (c === '\\') {
-            escaped = true;
-          } else if (c === '"') {
-            inStr = false;
-          }
-        } else if (c === '"') {
-          inStr = true;
-        } else if (c === openCh) {
-          depth += 1;
-        } else if (c === closeCh) {
-          depth -= 1;
-          if (depth === 0) {
-            i += 1;
-            break;
-          }
-        }
-        i += 1;
-      }
-      if (allowedKey) {
-        out[key] = parseFaultRecordKvValue(key, rawPayload.slice(valStart, i));
-        matchedAny = true;
-      }
-      continue;
-    }
-
-    const valStart = i;
-    while (i < len && !/\s/.test(rawPayload[i])) {
-      i += 1;
-    }
-    if (allowedKey) {
-      out[key] = parseFaultRecordKvValue(key, rawPayload.slice(valStart, i));
-      matchedAny = true;
-    }
-  }
-
-  return matchedAny ? out : null;
-}
-
-function cloneFaultRecord(record) {
-  if (!record || typeof record !== 'object' || Array.isArray(record)) {
-    return null;
-  }
-  try {
-    return JSON.parse(JSON.stringify(record));
-  } catch {
-    return Object.assign({}, record);
-  }
-}
-
-function normalizeFaultRecordPayload(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return null;
-  }
-  const kind = typeof raw.kind === 'string' ? raw.kind.trim() : '';
-  if (!kind) {
-    return null;
-  }
-  const cloned = cloneFaultRecord(raw);
-  if (!cloned) {
-    return null;
-  }
-  cloned.kind = kind;
-  const normVa = normalizeFaultRecordHex(raw.va);
-  if (normVa !== null) {
-    cloned.va = normVa;
-  }
-  const normRip = normalizeFaultRecordHex(raw.rip);
-  if (normRip !== null) {
-    cloned.rip = normRip;
-  }
-  const normTarget = normalizeFaultRecordHex(raw.target);
-  if (normTarget !== null) {
-    cloned.target = normTarget;
-  } else if (cloned.target === undefined && typeof cloned.va === 'string' && cloned.va.length > 0) {
-    cloned.target = cloned.va;
-  }
-  return cloned;
-}
-
-function parseFaultRecordLine(line) {
-  if (typeof line !== 'string' || line.length === 0) {
-    return null;
-  }
-  const match = FAULT_RECORD_LINE_RE.exec(line);
-  if (!match) {
-    return null;
-  }
-  const payload = match[1].trim();
-  if (!payload) {
-    return null;
-  }
-  let parsed = null;
-  if (payload.startsWith('{')) {
-    try {
-      parsed = JSON.parse(payload);
-    } catch {
-      return null;
-    }
-  } else {
-    parsed = parseFaultRecordKv(payload);
-  }
-  return normalizeFaultRecordPayload(parsed);
-}
-
 function formatFaultRecordConsoleLine(rawLine, faultRecord) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.formatFaultRecordConsoleLine(rawLine, faultRecord);
+  }
   if (typeof rawLine === 'string' && isFaultRecordLine(rawLine)) {
     return rawLine;
-  }
-  if (faultRecord && typeof faultRecord === 'object') {
-    try {
-      return `[wasm] ${FAULT_RECORD_PREFIX} ${JSON.stringify(faultRecord)}`;
-    } catch {
-      return `[wasm] ${FAULT_RECORD_PREFIX} {"kind":"unknown"}`;
-    }
   }
   return `[wasm] ${FAULT_RECORD_PREFIX}`;
 }
 
 function emitFaultRecordConsoleError(line, consoleObj) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.emitFaultRecordConsoleError(line, consoleObj);
+  }
   const targetConsole =
     consoleObj && typeof consoleObj.error === 'function'
       ? consoleObj
       : typeof console !== 'undefined' && console && typeof console.error === 'function'
         ? console
         : null;
-  if (!targetConsole) {
-    return false;
-  }
+  if (!targetConsole) return false;
   try {
     targetConsole.error(line);
     return true;
@@ -681,16 +442,11 @@ function flushActiveCoordinatorPipelineDumps(options = {}) {
 }
 
 function normalizeHttpfsMailboxLanes(value, fallback = DEFAULT_HTTPFS_MAILBOX_LANES) {
-  const defaultLanes =
-    Number.isInteger(fallback) && fallback >= 1 ? fallback : DEFAULT_HTTPFS_MAILBOX_LANES;
-  if (value === undefined || value === null || value === '') {
-    return defaultLanes;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.normalizeHttpfsMailboxLanes(value, fallback);
   }
   const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 1) {
-    return defaultLanes;
-  }
-  return Math.floor(parsed);
+  return Number.isFinite(parsed) && parsed >= 1 ? Math.floor(parsed) : fallback;
 }
 
 function allocateHttpfsMailboxPool(
@@ -734,16 +490,16 @@ function report(label) {
 }
 
 function ptrToNumber(value, label = 'pointer') {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.ptrToNumber(value, label);
+  }
   if (typeof value === 'bigint') {
     if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
       throw new RangeError(`${label} out of addressable range: ${value}`);
     }
     return Number(value);
   }
-  if (typeof value === 'number') {
-    if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
-      throw new RangeError(`${label} must be a non-negative integer: ${value}`);
-    }
+  if (typeof value === 'number' && Number.isInteger(value) && value >= 0) {
     return value;
   }
   throw new TypeError(`${label} must be a BigInt or Number`);
@@ -775,22 +531,27 @@ function copyMemoryBytes(buf, ptr, len) {
 }
 
 function isSharedArrayBuffer(value) {
-  if (!value || typeof value !== 'object') {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isSharedArrayBuffer(value);
   }
-  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
-    return true;
-  }
-  return Object.prototype.toString.call(value) === '[object SharedArrayBuffer]';
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      ((typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
+        Object.prototype.toString.call(value) === '[object SharedArrayBuffer]'),
+  );
 }
 
 function isTransferableArrayBuffer(value) {
-  if (!value || typeof value !== 'object' || isSharedArrayBuffer(value)) {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isTransferableArrayBuffer(value);
   }
-  return (
-    value instanceof ArrayBuffer ||
-    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
+  return Boolean(
+    value &&
+      typeof value === 'object' &&
+      !isSharedArrayBuffer(value) &&
+      (value instanceof ArrayBuffer ||
+        Object.prototype.toString.call(value) === '[object ArrayBuffer]'),
   );
 }
 
@@ -1069,714 +830,95 @@ function inspectGpuPacketBatchForBackpressure(bytes, explicitByteLength) {
 }
 
 function ensureTrailingSlash(base) {
-  if (typeof base !== 'string' || base.length === 0) {
-    return '';
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.ensureTrailingSlash(base);
   }
-  return base.endsWith('/') ? base : `${base}/`;
-}
-
-function sanitizeHttpfsRelPath(relPath) {
-  if (typeof relPath !== 'string' || relPath.length === 0) {
-    throw new Error('HTTPFS path must be a non-empty string');
-  }
-  if (relPath.includes('\\') || relPath.includes('\0')) {
-    throw new Error(`Invalid HTTPFS path: ${relPath}`);
-  }
-  const stripped = relPath.replace(/^\/+/, '');
-  if (!stripped) {
-    throw new Error(`Invalid HTTPFS path: ${relPath}`);
-  }
-  const parts = stripped.split('/');
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    if (!part || part === '.' || part === '..') {
-      throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
-    }
-  }
-  return stripped;
+  return typeof base === 'string' && base.length > 0 ? (base.endsWith('/') ? base : `${base}/`) : '';
 }
 
 function basenameOfPath(posixPath) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.basenameOfPath(posixPath);
+  }
   const slash = posixPath.lastIndexOf('/');
   return slash < 0 ? posixPath : posixPath.slice(slash + 1);
 }
 
-function isDataPinnedHttpfsPath(cleanPath) {
-  const base = basenameOfPath(cleanPath).toLowerCase();
-  if (base === 'data-manifest.json' || base === 'bootset.json') {
-    return true;
-  }
-  return /\.rpf$/i.test(cleanPath);
-}
-
-function isManifestPinnedHttpfsPath(cleanPath) {
-  const base = basenameOfPath(cleanPath).toLowerCase();
-  return base === 'data-manifest.json' || base === 'bootset.json';
-}
-
-function isExplicitBootHttpfsPath(cleanPath) {
-  const lower = cleanPath.toLowerCase();
-  return lower === 'boot' || lower.startsWith('boot/');
-}
-
-function isBootRoutedHttpfsPath(cleanPath) {
-  const lower = cleanPath.toLowerCase();
-  if (isExplicitBootHttpfsPath(cleanPath)) {
-    return true;
-  }
-  if (basenameOfPath(lower) === 'program-manifest.json') {
-    return true;
-  }
-  return /\.pgim$/i.test(lower);
-}
-
-function isGamePrefixedHttpfsPath(cleanPath) {
-  const lower = cleanPath.toLowerCase();
-  return lower === 'game' || lower.startsWith('game/');
-}
-
-function isGamePackageHttpfsPath(cleanPath) {
-  const base = basenameOfPath(cleanPath).toLowerCase();
-  if (base === 'microsoftgame.config') {
-    return true;
-  }
-  return GAME_PACKAGE_HTTPFS_EXT_RE.test(cleanPath);
-}
-
-function stripBootPrefix(cleanPath) {
-  const lower = cleanPath.toLowerCase();
-  if (lower === 'boot') {
-    return '';
-  }
-  if (lower.startsWith('boot/')) {
-    return cleanPath.slice('boot/'.length);
-  }
-  return cleanPath;
-}
-
-function stripGamePrefix(cleanPath) {
-  const lower = cleanPath.toLowerCase();
-  if (lower === 'game') {
-    return '';
-  }
-  if (lower.startsWith('game/')) {
-    return cleanPath.slice('game/'.length);
-  }
-  return cleanPath;
-}
-
-function joinHttpfsBase(base, rel) {
-  const prefix = ensureTrailingSlash(base) || '/data/';
-  const tail = String(rel || '').replace(/^\/+/, '');
-  return tail ? `${prefix}${tail}` : prefix;
-}
-
-/**
- * Route guest HTTPFS paths: `boot/...`, `program-manifest.json`, and `*.pgim` go to
- * `bootBase` when configured; Xbox game package/drive paths (`G:\...`, `game/...`,
- * `*.rpf`, `*.dll`, `MicrosoftGame.Config`, etc.) go to `gameBase` when configured;
- * `data-manifest.json`, `bootset.json`, and fallback paths resolve on `dataBase`.
- */
 function normalizeBootHttpfsPath(relPath, options = {}) {
-  if (typeof relPath !== 'string' || relPath.length === 0) {
-    throw new Error('HTTPFS path must be a non-empty string');
-  }
-  if (relPath.includes('\0')) {
-    throw new Error(`Invalid HTTPFS path: ${relPath}`);
-  }
-
-  const dataBase = options && options.dataBase !== undefined ? options.dataBase : '/data/';
-  const bootBase =
-    options && typeof options.bootBase === 'string' ? options.bootBase.trim() : '';
-  const gameBase =
-    options && typeof options.gameBase === 'string' ? options.gameBase.trim() : '';
-
-  let hadDrivePrefix = false;
-  let pathToSanitize = relPath;
-  if (gameBase) {
-    const driveMatch = WIN32_DRIVE_PATH_RE.exec(relPath);
-    if (driveMatch) {
-      hadDrivePrefix = true;
-      pathToSanitize = driveMatch[2].replace(/\\/g, '/');
-    }
-  }
-
-  const clean = sanitizeHttpfsRelPath(pathToSanitize);
-
-  if (isManifestPinnedHttpfsPath(clean)) {
-    return joinHttpfsBase(dataBase, clean);
-  }
-  if (bootBase && isExplicitBootHttpfsPath(clean) && !isDataPinnedHttpfsPath(clean)) {
-    return joinHttpfsBase(bootBase, stripBootPrefix(clean));
-  }
-  if (gameBase && !hadDrivePrefix && isGamePrefixedHttpfsPath(clean)) {
-    return joinHttpfsBase(gameBase, stripGamePrefix(clean));
-  }
-  if (bootBase && isBootRoutedHttpfsPath(clean) && !isDataPinnedHttpfsPath(clean)) {
-    return joinHttpfsBase(bootBase, stripBootPrefix(clean));
-  }
-  if (gameBase && (hadDrivePrefix || isGamePackageHttpfsPath(clean))) {
-    return joinHttpfsBase(gameBase, clean);
-  }
-  return joinHttpfsBase(dataBase, clean);
+  return loaderEnvHelpersApi.normalizeBootHttpfsPath(relPath, options);
 }
 
 function toNonNegativeInt(value, fallback = 0) {
-  if (value === undefined || value === null || value === '') {
-    return fallback;
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.toNonNegativeInt(value, fallback);
   }
   const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return fallback;
-  }
-  return Math.floor(n);
-}
-
-function toNonNegativeFinite(value) {
-  if (value === undefined || value === null || value === '') {
-    return null;
-  }
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return null;
-  }
-  return n;
-}
-
-function clampPct(value) {
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n <= 0) return 0;
-  if (n >= 100) return 100;
-  return n;
-}
-
-function normalizeShaderHashHex(raw) {
-  if (typeof raw === 'bigint') {
-    if (raw < 0n || raw > U64_MAX) return null;
-    return `0x${raw.toString(16).padStart(16, '0')}`;
-  }
-  if (typeof raw === 'number') {
-    if (!Number.isSafeInteger(raw) || raw < 0) return null;
-    return `0x${BigInt(raw).toString(16).padStart(16, '0')}`;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    const hex =
-      trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-    if (!/^[0-9a-fA-F]{1,16}$/.test(hex)) {
-      return null;
-    }
-    return `0x${BigInt(`0x${hex}`).toString(16).padStart(16, '0')}`;
-  }
-  return null;
-}
-
-function normalizeShaderStageName(stage) {
-  if (typeof stage === 'number') {
-    return GPU_SHADER_STAGE_NAMES[stage] || 'unknown';
-  }
-  if (typeof stage === 'string') {
-    const key = stage.trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(GPU_SHADER_STAGE_ALIASES, key)) {
-      return GPU_SHADER_STAGE_ALIASES[key];
-    }
-  }
-  return 'unknown';
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 function sanitizeMissingShadersList(rawList) {
-  if (!rawList || typeof rawList === 'string') {
-    return [];
-  }
-  let items;
-  if (Array.isArray(rawList)) {
-    items = rawList;
-  } else if (typeof rawList[Symbol.iterator] === 'function') {
-    try {
-      items = Array.from(rawList);
-    } catch {
-      return [];
-    }
-  } else {
-    return [];
-  }
-
-  const out = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const entry = items[i];
-    if (!entry || typeof entry !== 'object') {
-      continue;
-    }
-    const rawHash =
-      entry.hash !== undefined
-        ? entry.hash
-        : entry.shaderHash !== undefined
-          ? entry.shaderHash
-          : entry.hashHex;
-    const hash = normalizeShaderHashHex(rawHash);
-    if (hash === null) {
-      continue;
-    }
-    const stage = normalizeShaderStageName(entry.stage);
-    const rawHits =
-      entry.hits !== undefined
-        ? entry.hits
-        : entry.hitCount !== undefined
-          ? entry.hitCount
-          : entry.drawCount !== undefined
-            ? entry.drawCount
-            : entry.count;
-    const hits = rawHits === undefined || rawHits === null ? 1 : toNonNegativeInt(rawHits, 0);
-    const sanitized = { hash, stage, hits };
-    const firstSeenMs = toNonNegativeFinite(entry.firstSeenMs);
-    const lastSeenMs = toNonNegativeFinite(entry.lastSeenMs);
-    if (firstSeenMs !== null) {
-      sanitized.firstSeenMs = firstSeenMs;
-    }
-    if (lastSeenMs !== null) {
-      sanitized.lastSeenMs = lastSeenMs;
-    }
-    out.push(sanitized);
-  }
-  return out;
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeMissingShadersList(rawList) : [];
 }
 
 function sanitizeFallbackStats(raw) {
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
-  const packHits = toNonNegativeInt(raw.packHits, 0);
-  const fallbackHits = toNonNegativeInt(raw.fallbackHits, 0);
-  const builtinHits = toNonNegativeInt(raw.builtinHits, 0);
-  const sumHits = packHits + fallbackHits + builtinHits;
-  const totalLookups =
-    raw.totalLookups !== undefined && raw.totalLookups !== null
-      ? toNonNegativeInt(raw.totalLookups, sumHits)
-      : sumHits;
-  const overflowMissingCount = toNonNegativeInt(raw.overflowMissingCount, 0);
-  let hitRatePct;
-  if (
-    raw.hitRatePct !== undefined &&
-    raw.hitRatePct !== null &&
-    Number.isFinite(Number(raw.hitRatePct))
-  ) {
-    hitRatePct = Math.round(clampPct(Number(raw.hitRatePct)) * 100) / 100;
-  } else {
-    hitRatePct = totalLookups > 0 ? Math.round((packHits / totalLookups) * 10000) / 100 : 0;
-  }
-  return {
-    totalLookups,
-    packHits,
-    fallbackHits,
-    builtinHits,
-    hitRatePct,
-    overflowMissingCount,
-  };
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeFallbackStats(raw) : null;
 }
 
-// Returns a numeric-only copy of a renderStateStats object, or null when absent/invalid.
 function sanitizeRenderStateStats(raw) {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    return null;
-  }
-  const out = {};
-  for (const key of RENDER_STATE_STATS_CORE_KEYS) {
-    out[key] = toNonNegativeInt(raw[key], 0);
-  }
-  for (const key of RENDER_STATE_STATS_OPTIONAL_KEYS) {
-    if (raw[key] !== undefined && raw[key] !== null) {
-      out[key] = toNonNegativeInt(raw[key], 0);
-    }
-  }
-  return out;
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeRenderStateStats(raw) : null;
 }
 
 function sanitizeGpuMemoryStats(rawObj, fallbackSources = null) {
-  const out = {};
-  const copyNumericFields = (src, allowAllOwnKeys) => {
-    if (!src || typeof src !== 'object' || Array.isArray(src)) {
-      return;
-    }
-    const keys = allowAllOwnKeys ? Object.keys(src) : GPU_MEMORY_CANONICAL_KEYS;
-    for (let i = 0; i < keys.length; i += 1) {
-      const key = keys[i];
-      if (out[key] !== undefined) {
-        continue;
-      }
-      const val = src[key];
-      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-        out[key] = Number.isInteger(val) ? val : val;
-      }
-    }
-  };
-
-  if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
-    copyNumericFields(rawObj, true);
-  }
-  if (Array.isArray(fallbackSources)) {
-    for (let i = 0; i < fallbackSources.length; i += 1) {
-      const src = fallbackSources[i];
-      if (!src || typeof src !== 'object' || Array.isArray(src)) {
-        continue;
-      }
-      if (src.gpuMemory && typeof src.gpuMemory === 'object' && !Array.isArray(src.gpuMemory)) {
-        copyNumericFields(src.gpuMemory, true);
-      }
-      copyNumericFields(src, false);
-    }
-  }
-
-  const keys = Object.keys(out);
-  if (keys.length === 0) {
-    return null;
-  }
-  if (
-    out.totalLiveGpuBytes === undefined &&
-    (out.liveBufferBytes !== undefined ||
-      out.liveTextureBytes !== undefined ||
-      out.stagingPoolBytes !== undefined)
-  ) {
-    out.totalLiveGpuBytes =
-      (out.liveBufferBytes || 0) + (out.liveTextureBytes || 0) + (out.stagingPoolBytes || 0);
-  }
-  return out;
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeGpuMemoryStats(rawObj, fallbackSources)
+    : null;
 }
 
 function sanitizeFrameStats(eventData) {
-  const rawFrameStats =
-    eventData.frameStats && typeof eventData.frameStats === 'object' ? eventData.frameStats : null;
-  const rawStats =
-    eventData.stats && typeof eventData.stats === 'object' ? eventData.stats : null;
-  const rawGpuMemory =
-    (rawFrameStats && rawFrameStats.gpuMemory && typeof rawFrameStats.gpuMemory === 'object'
-      ? rawFrameStats.gpuMemory
-      : null) ||
-    (rawStats && rawStats.gpuMemory && typeof rawStats.gpuMemory === 'object'
-      ? rawStats.gpuMemory
-      : null) ||
-    (eventData.gpuMemory && typeof eventData.gpuMemory === 'object' ? eventData.gpuMemory : null);
-
-  const hasFrameField =
-    Boolean(rawFrameStats) ||
-    Boolean(rawStats) ||
-    Boolean(rawGpuMemory) ||
-    typeof eventData.framesPresented === 'number' ||
-    typeof eventData.droppedFrames === 'number' ||
-    typeof eventData.frame === 'number' ||
-    typeof eventData.frameCount === 'number' ||
-    eventData.type === 'frame-presented' ||
-    eventData.type === 'gpu-stats';
-
-  if (!hasFrameField) {
-    return null;
-  }
-
-  const rawPresented =
-    rawFrameStats && rawFrameStats.framesPresented !== undefined
-      ? rawFrameStats.framesPresented
-      : rawFrameStats && rawFrameStats.frameCount !== undefined
-        ? rawFrameStats.frameCount
-        : eventData.framesPresented !== undefined
-          ? eventData.framesPresented
-          : rawStats && rawStats.framesPresented !== undefined
-            ? rawStats.framesPresented
-            : rawStats && rawStats.frameCount !== undefined
-              ? rawStats.frameCount
-              : eventData.frameCount !== undefined
-                ? eventData.frameCount
-                : eventData.frame;
-
-  const rawDropped =
-    rawFrameStats && rawFrameStats.droppedFrames !== undefined
-      ? rawFrameStats.droppedFrames
-      : eventData.droppedFrames !== undefined
-        ? eventData.droppedFrames
-        : rawStats && rawStats.droppedFrames !== undefined
-          ? rawStats.droppedFrames
-          : 0;
-
-  const frameStats = {
-    framesPresented: toNonNegativeInt(rawPresented, 0),
-    droppedFrames: toNonNegativeInt(rawDropped, 0),
-  };
-
-  const drawCallsSrc =
-    rawFrameStats && rawFrameStats.drawCalls !== undefined
-      ? rawFrameStats.drawCalls
-      : rawStats && rawStats.drawCalls !== undefined
-        ? rawStats.drawCalls
-        : eventData.drawCalls;
-  if (drawCallsSrc !== undefined && drawCallsSrc !== null) {
-    frameStats.drawCalls = toNonNegativeInt(drawCallsSrc, 0);
-  }
-
-  const realPackDrawCountSrc =
-    rawFrameStats &&
-    rawFrameStats.realPackDrawCount !== undefined &&
-    rawFrameStats.realPackDrawCount !== null
-      ? rawFrameStats.realPackDrawCount
-      : rawStats &&
-          rawStats.realPackDrawCount !== undefined &&
-          rawStats.realPackDrawCount !== null
-        ? rawStats.realPackDrawCount
-        : eventData.realPackDrawCount;
-  if (realPackDrawCountSrc !== undefined && realPackDrawCountSrc !== null) {
-    frameStats.realPackDrawCount = toNonNegativeInt(realPackDrawCountSrc, 0);
-  }
-
-  const fallbackDrawCountSrc =
-    rawFrameStats &&
-    rawFrameStats.fallbackDrawCount !== undefined &&
-    rawFrameStats.fallbackDrawCount !== null
-      ? rawFrameStats.fallbackDrawCount
-      : rawStats &&
-          rawStats.fallbackDrawCount !== undefined &&
-          rawStats.fallbackDrawCount !== null
-        ? rawStats.fallbackDrawCount
-        : eventData.fallbackDrawCount;
-  if (fallbackDrawCountSrc !== undefined && fallbackDrawCountSrc !== null) {
-    frameStats.fallbackDrawCount = toNonNegativeInt(fallbackDrawCountSrc, 0);
-  }
-
-  const computeSrc =
-    rawFrameStats && rawFrameStats.computeDispatches !== undefined
-      ? rawFrameStats.computeDispatches
-      : rawStats && rawStats.computeDispatches !== undefined
-        ? rawStats.computeDispatches
-        : eventData.computeDispatches;
-  if (computeSrc !== undefined && computeSrc !== null) {
-    frameStats.computeDispatches = toNonNegativeInt(computeSrc, 0);
-  }
-
-  const packetCountSrc =
-    rawFrameStats && rawFrameStats.packetCount !== undefined && rawFrameStats.packetCount !== null
-      ? rawFrameStats.packetCount
-      : rawStats && rawStats.packetCount !== undefined && rawStats.packetCount !== null
-        ? rawStats.packetCount
-        : eventData.packetCount !== undefined && eventData.packetCount !== null
-          ? eventData.packetCount
-          : undefined;
-  const packetsProcessedSrc =
-    rawFrameStats &&
-    rawFrameStats.packetsProcessed !== undefined &&
-    rawFrameStats.packetsProcessed !== null
-      ? rawFrameStats.packetsProcessed
-      : rawStats && rawStats.packetsProcessed !== undefined && rawStats.packetsProcessed !== null
-        ? rawStats.packetsProcessed
-        : eventData.packetsProcessed !== undefined && eventData.packetsProcessed !== null
-          ? eventData.packetsProcessed
-          : undefined;
-  const packetSrc = packetCountSrc !== undefined ? packetCountSrc : packetsProcessedSrc;
-  if (packetSrc !== undefined && packetSrc !== null) {
-    frameStats.packetCount = toNonNegativeInt(packetSrc, 0);
-  }
-  if (packetsProcessedSrc !== undefined) {
-    frameStats.packetsProcessed = toNonNegativeInt(packetsProcessedSrc, 0);
-  }
-
-  const vramSrc =
-    rawFrameStats && rawFrameStats.vramBytes !== undefined
-      ? rawFrameStats.vramBytes
-      : rawStats && rawStats.vramBytes !== undefined
-        ? rawStats.vramBytes
-        : eventData.vramBytes;
-  if (vramSrc !== undefined && vramSrc !== null) {
-    frameStats.vramBytes = toNonNegativeInt(vramSrc, 0);
-  }
-
-  // #1077: preserve structured WebGPU VRAM breakdown (`gpuMemory`) when reported by wgpu_worker.
-  const gpuMemoryFallbackSources = [rawFrameStats, rawStats, eventData].filter(Boolean);
-  const hasFlatGpuMemField = gpuMemoryFallbackSources.some(
-    (src) =>
-      typeof src.liveBufferBytes === 'number' ||
-      typeof src.liveTextureBytes === 'number' ||
-      typeof src.peakBufferBytes === 'number' ||
-      typeof src.peakTextureBytes === 'number' ||
-      typeof src.stagingPoolBytes === 'number' ||
-      typeof src.totalLiveGpuBytes === 'number',
-  );
-  if (rawGpuMemory || hasFlatGpuMemField) {
-    const sanitizedGpuMem = sanitizeGpuMemoryStats(rawGpuMemory, gpuMemoryFallbackSources);
-    if (sanitizedGpuMem) {
-      frameStats.gpuMemory = sanitizedGpuMem;
-      if (frameStats.vramBytes === undefined && sanitizedGpuMem.totalLiveGpuBytes !== undefined) {
-        frameStats.vramBytes = toNonNegativeInt(sanitizedGpuMem.totalLiveGpuBytes, 0);
-      }
-    }
-  }
-
-  return frameStats;
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeFrameStats(eventData) : null;
 }
 
 function isGpuTelemetryMessage(eventData) {
-  if (!eventData || typeof eventData !== 'object' || Array.isArray(eventData)) {
-    return false;
-  }
-  if (typeof eventData.type === 'string' && GPU_TELEMETRY_MESSAGE_TYPES.has(eventData.type)) {
-    return true;
-  }
-  if (Array.isArray(eventData.missingShaders)) {
-    return true;
-  }
-  if (
-    (eventData.shaderFallback && typeof eventData.shaderFallback === 'object') ||
-    (eventData.shaderFallbackStats && typeof eventData.shaderFallbackStats === 'object') ||
-    (eventData.fallbackStats && typeof eventData.fallbackStats === 'object') ||
-    (eventData.frameStats && typeof eventData.frameStats === 'object') ||
-    (eventData.stats && typeof eventData.stats === 'object') ||
-    (eventData.gpuMemory && typeof eventData.gpuMemory === 'object' && !Array.isArray(eventData.gpuMemory))
-  ) {
-    return true;
-  }
-  if (
-    (typeof eventData.framesPresented === 'number' && Number.isFinite(eventData.framesPresented)) ||
-    (typeof eventData.frame === 'number' && Number.isFinite(eventData.frame))
-  ) {
-    return true;
-  }
-  return false;
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.isGpuTelemetryMessage(eventData) : false;
 }
 
 function formatGpuWorkerError(err) {
-  if (err && typeof err === 'object') {
-    const prefix = typeof err.type === 'string' && err.type.length > 0 ? `[${err.type}] ` : '';
-    if (typeof err.message === 'string' && err.message.length > 0) {
-      return `${prefix}${err.message}`;
-    }
-    try {
-      return `${prefix}${JSON.stringify(err)}`;
-    } catch {
-      return `${prefix}${String(err)}`;
-    }
-  }
-  return String(err);
+  return loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.formatGpuWorkerError(err) : String(err);
 }
 
 function sanitizeGpuAdapterForTelemetry(raw) {
-  if (raw === undefined) {
-    return undefined;
-  }
-  if (raw === null) {
-    return null;
-  }
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim();
-    return trimmed.length > 0 ? trimmed : null;
-  }
-  if (typeof raw === 'object' && !Array.isArray(raw)) {
-    const out = {};
-    let hasField = false;
-    for (const key of ['vendor', 'architecture', 'device', 'description', 'label']) {
-      if (typeof raw[key] === 'string') {
-        out[key] = raw[key];
-        hasField = true;
-      }
-    }
-    if (typeof raw.isFallbackAdapter === 'boolean') {
-      out.isFallbackAdapter = raw.isFallbackAdapter;
-      hasField = true;
-    }
-    return hasField ? out : null;
-  }
-  return undefined;
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeGpuAdapterForTelemetry(raw)
+    : undefined;
 }
 
 function pickTelemetryBoolean(sources, keys) {
-  for (let i = 0; i < sources.length; i += 1) {
-    const src = sources[i];
-    if (!src || typeof src !== 'object') continue;
-    for (let j = 0; j < keys.length; j += 1) {
-      const val = src[keys[j]];
-      if (typeof val === 'boolean') {
-        return { found: true, value: val };
-      }
-    }
-  }
-  return { found: false, value: undefined };
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.pickTelemetryBoolean(sources, keys)
+    : { found: false, value: undefined };
 }
 
 function pickTelemetryBooleanOrNull(sources, keys) {
-  for (let i = 0; i < sources.length; i += 1) {
-    const src = sources[i];
-    if (!src || typeof src !== 'object') continue;
-    for (let j = 0; j < keys.length; j += 1) {
-      const val = src[keys[j]];
-      if (val === null || typeof val === 'boolean') {
-        return { found: true, value: val };
-      }
-    }
-  }
-  return { found: false, value: undefined };
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.pickTelemetryBooleanOrNull(sources, keys)
+    : { found: false, value: undefined };
 }
 
 function pickTelemetryNumberOrNull(sources, keys) {
-  for (let i = 0; i < sources.length; i += 1) {
-    const src = sources[i];
-    if (!src || typeof src !== 'object') continue;
-    for (let j = 0; j < keys.length; j += 1) {
-      const val = src[keys[j]];
-      if (val === null) {
-        return { found: true, value: null };
-      }
-      if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-        return { found: true, value: val };
-      }
-    }
-  }
-  return { found: false, value: undefined };
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.pickTelemetryNumberOrNull(sources, keys)
+    : { found: false, value: undefined };
 }
 
 function pickTelemetryFiniteNumber(sources, keys) {
-  for (let i = 0; i < sources.length; i += 1) {
-    const src = sources[i];
-    if (!src || typeof src !== 'object') continue;
-    for (let j = 0; j < keys.length; j += 1) {
-      const val = src[keys[j]];
-      if (typeof val === 'number' && Number.isFinite(val)) {
-        return { found: true, value: val };
-      }
-    }
-  }
-  return { found: false, value: undefined };
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.pickTelemetryFiniteNumber(sources, keys)
+    : { found: false, value: undefined };
 }
 
-// W358: forward swapchain luminance probe counters and capability flags across
-// first-visible-frame and gpu-telemetry payloads (camelCase, snake_case, nested stats/frameStats).
 function applySwapchainProbeTelemetryFields(target, sources) {
-  const probeCountField = pickTelemetryFiniteNumber(sources, [
-    'swapchainProbeCount',
-    'swapchain_probe_count',
-  ]);
-  if (probeCountField.found) {
-    target.swapchainProbeCount = toNonNegativeInt(probeCountField.value, 0);
-  }
-  const probeInFlightField = pickTelemetryBoolean(sources, [
-    'swapchainProbeInFlight',
-    'swapchain_probe_in_flight',
-  ]);
-  if (probeInFlightField.found) {
-    target.swapchainProbeInFlight = probeInFlightField.value;
-  }
-  const probeSupportedField = pickTelemetryBooleanOrNull(sources, [
-    'swapchainProbeSupported',
-    'swapchain_probe_supported',
-  ]);
-  if (probeSupportedField.found) {
-    target.swapchainProbeSupported = probeSupportedField.value;
-  }
-  const probeErrorCountField = pickTelemetryFiniteNumber(sources, [
-    'swapchainProbeErrorCount',
-    'swapchain_probe_error_count',
-  ]);
-  if (probeErrorCountField.found) {
-    target.swapchainProbeErrorCount = toNonNegativeInt(probeErrorCountField.value, 0);
-  }
-  const probeTimeoutCountField = pickTelemetryFiniteNumber(sources, [
-    'swapchainProbeTimeoutCount',
-    'swapchain_probe_timeout_count',
-  ]);
-  if (probeTimeoutCountField.found) {
-    target.swapchainProbeTimeoutCount = toNonNegativeInt(probeTimeoutCountField.value, 0);
+  if (loaderFaultDiagnosticsApi) {
+    loaderFaultDiagnosticsApi.applySwapchainProbeTelemetryFields(target, sources);
   }
 }
 
@@ -2207,14 +1349,14 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
 }
 
 function collectBootBridgeInitFields(src) {
-  const extra = {};
-  if (!src || typeof src !== 'object') {
-    return extra;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.collectBootBridgeInitFields(src);
   }
-  for (let i = 0; i < BOOT_INIT_FORWARD_KEYS.length; i += 1) {
-    const key = BOOT_INIT_FORWARD_KEYS[i];
-    if (src[key] !== undefined) {
-      extra[key] = src[key];
+  const extra = {};
+  if (src && typeof src === 'object') {
+    for (let i = 0; i < BOOT_INIT_FORWARD_KEYS.length; i += 1) {
+      const key = BOOT_INIT_FORWARD_KEYS[i];
+      if (src[key] !== undefined) extra[key] = src[key];
     }
   }
   return extra;
@@ -2663,9 +1805,10 @@ function encodeTestFramePacket(r, g, b, a) {
 }
 
 function tryOpenBroadcastChannel(BroadcastChannelCtor, channelName) {
-  if (typeof BroadcastChannelCtor !== 'function') {
-    return null;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.tryOpenBroadcastChannel(BroadcastChannelCtor, channelName);
   }
+  if (typeof BroadcastChannelCtor !== 'function') return null;
   try {
     return new BroadcastChannelCtor(channelName);
   } catch {
@@ -2674,36 +1817,39 @@ function tryOpenBroadcastChannel(BroadcastChannelCtor, channelName) {
 }
 
 function closeBroadcastChannel(ch) {
-  if (!ch || typeof ch.close !== 'function') {
+  if (loaderEnvHelpersApi) {
+    loaderEnvHelpersApi.closeBroadcastChannel(ch);
     return;
   }
-  try {
-    ch.close();
-  } catch {
-    // Ignore BroadcastChannel close errors.
+  if (ch && typeof ch.close === 'function') {
+    try {
+      ch.close();
+    } catch {
+      // Ignore BroadcastChannel close errors.
+    }
   }
 }
 
 function resolveMessageChannelCtor(explicitCtor, scope) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.resolveMessageChannelCtor(explicitCtor, scope);
+  }
   if (explicitCtor !== undefined) {
     return typeof explicitCtor === 'function' ? explicitCtor : null;
   }
-  if (scope && typeof scope.MessageChannel === 'function') {
-    return scope.MessageChannel;
-  }
+  if (scope && typeof scope.MessageChannel === 'function') return scope.MessageChannel;
   if (typeof self !== 'undefined' && self && typeof self.MessageChannel === 'function') {
     return self.MessageChannel;
   }
-  if (typeof MessageChannel === 'function') {
-    return MessageChannel;
-  }
-  return null;
+  return typeof MessageChannel === 'function' ? MessageChannel : null;
 }
 
 function closeMessagePort(port) {
-  if (!port || typeof port !== 'object') {
+  if (loaderEnvHelpersApi) {
+    loaderEnvHelpersApi.closeMessagePort(port);
     return;
   }
+  if (!port || typeof port !== 'object') return;
   try {
     port.onmessage = null;
   } catch {
@@ -2718,20 +1864,14 @@ function closeMessagePort(port) {
   }
 }
 
-/**
- * Send one payload on a short-lived BroadcastChannel and close it immediately in `finally`.
- * Keeps send-only threads (especially Emscripten pthreads running Wasm or `Atomics.wait`) from
- * holding open BroadcastChannel receive queues that never drain.
- */
 function postBroadcastOnce(BroadcastChannelCtor, channelName, payload) {
-  const ch = tryOpenBroadcastChannel(BroadcastChannelCtor, channelName);
-  if (!ch) {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.postBroadcastOnce(BroadcastChannelCtor, channelName, payload);
   }
+  const ch = tryOpenBroadcastChannel(BroadcastChannelCtor, channelName);
+  if (!ch) return false;
   try {
-    if (typeof ch.postMessage !== 'function') {
-      return false;
-    }
+    if (typeof ch.postMessage !== 'function') return false;
     ch.postMessage(payload);
     return true;
   } catch {
@@ -2742,16 +1882,20 @@ function postBroadcastOnce(BroadcastChannelCtor, channelName, payload) {
 }
 
 function isEmscriptenPthreadWorkerName(name) {
-  if (typeof name !== 'string') {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isEmscriptenPthreadWorkerName(name);
   }
   return (
-    name === EMSCRIPTEN_PTHREAD_WORKER_NAME ||
-    name.startsWith(`${EMSCRIPTEN_PTHREAD_WORKER_NAME}-`)
+    typeof name === 'string' &&
+    (name === EMSCRIPTEN_PTHREAD_WORKER_NAME ||
+      name.startsWith(`${EMSCRIPTEN_PTHREAD_WORKER_NAME}-`))
   );
 }
 
 function isEmscriptenPthreadWorker(scope) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isEmscriptenPthreadWorker(scope);
+  }
   return Boolean(scope && isEmscriptenPthreadWorkerName(scope.name));
 }
 
@@ -4327,680 +3471,110 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
 }
 
 function isAbsoluteUrl(value) {
-  return typeof value === 'string' && ABSOLUTE_URL_RE.test(value);
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isAbsoluteUrl(value);
+  }
+  return typeof value === 'string' && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(value);
 }
 
-function dirnameWithSlash(relPath) {
-  if (typeof relPath !== 'string' || relPath.length === 0) {
-    return 'dist/';
-  }
-  const clean = relPath.split(/[?#]/, 1)[0];
-  const slash = clean.lastIndexOf('/');
-  if (slash < 0) {
-    return 'dist/';
-  }
-  return clean.slice(0, slash + 1);
-}
-
-/**
- * Resolve the Emscripten main script URL (`dist/runtime.js`) relative to the
- * coordinator worker location so `-pthread` workers spawn `dist/runtime.js`
- * instead of recursively spawning `loader.js` via `self.location.href`.
- */
 function resolveRuntimeScriptUrl(runtimeScriptUrl, locationHref) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.resolveRuntimeScriptUrl(runtimeScriptUrl, locationHref);
+  }
   const rawScript =
     typeof runtimeScriptUrl === 'string' && runtimeScriptUrl.trim().length > 0
       ? runtimeScriptUrl.trim()
       : '';
-  if (rawScript && isAbsoluteUrl(rawScript)) {
-    return rawScript;
-  }
-
+  if (rawScript && isAbsoluteUrl(rawScript)) return rawScript;
   const baseHref =
     typeof locationHref === 'string' && locationHref.trim().length > 0
       ? locationHref.trim()
-      : typeof self !== 'undefined' &&
-          self &&
-          self.location &&
-          typeof self.location.href === 'string'
+      : typeof self !== 'undefined' && self && self.location && typeof self.location.href === 'string'
         ? self.location.href
         : '';
-
-  const relativeTarget = rawScript || DEFAULT_RUNTIME_SCRIPT_RELATIVE;
   if (baseHref && typeof URL === 'function') {
     try {
-      return new URL(relativeTarget, baseHref).href;
+      return new URL(rawScript || DEFAULT_RUNTIME_SCRIPT_RELATIVE, baseHref).href;
     } catch {
-      // Fall through to relative fallback when baseHref is not a valid URL.
+      // Fall through to relative fallback.
     }
   }
-
   return rawScript || DEFAULT_RUNTIME_SCRIPT_FALLBACK;
 }
 
 function extractWasmBasename(value) {
-  if (typeof value !== 'string' || value.length === 0) {
-    return '';
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.extractWasmBasename(value);
   }
-  const clean = value.split(/[?#]/, 1)[0];
-  return basenameOfPath(clean);
+  if (typeof value !== 'string' || value.length === 0) return '';
+  return basenameOfPath(value.split(/[?#]/, 1)[0]);
 }
 
 function sanitizeSideModuleUrl(raw) {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
-    return null;
-  }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
-  if (!/\.wasm$/i.test(withoutQuery)) {
-    return null;
-  }
-  if (isAbsoluteUrl(trimmed)) {
-    if (!/^https?:/i.test(trimmed)) {
-      return null;
-    }
-    if (typeof URL === 'function') {
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.pathname.split('/').includes('..')) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
-    return trimmed;
-  }
-  const segments = withoutQuery.replace(/^\/+/, '').split('/');
-  for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i] === '..') {
-      return null;
-    }
-  }
-  return trimmed;
-}
-
-function sanitizeSideModuleUrls(rawList) {
-  if (!Array.isArray(rawList)) {
-    return [];
-  }
-  const out = [];
-  const seen = new Set();
-  for (let i = 0; i < rawList.length; i += 1) {
-    const clean = sanitizeSideModuleUrl(rawList[i]);
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      out.push(clean);
-    }
-  }
-  return out;
-}
-
-/**
- * Resolve a runtime asset or Emscripten `SIDE_MODULE=1` (`guest_part_*.wasm`)
- * filename/URL relative to `locateFileBase` or the `dist/` directory of
- * `runtimeScriptUrl`, avoiding duplicate `dist/dist/` prefixes.
- */
-function resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase) {
-  if (typeof file !== 'string') {
-    return '';
-  }
-  const trimmed = file.trim();
-  if (trimmed.length === 0) {
-    return '';
-  }
-  if (isAbsoluteUrl(trimmed)) {
-    return trimmed;
-  }
-
-  const explicitBase =
-    typeof locateFileBase === 'string' && locateFileBase.trim().length > 0
-      ? ensureTrailingSlash(locateFileBase.trim())
-      : '';
-  const effectiveScriptUrl =
-    typeof runtimeScriptUrl === 'string' && runtimeScriptUrl.trim().length > 0
-      ? runtimeScriptUrl.trim()
-      : DEFAULT_RUNTIME_SCRIPT_FALLBACK;
-
-  if (trimmed.startsWith('/')) {
-    const absBase = isAbsoluteUrl(explicitBase)
-      ? explicitBase
-      : isAbsoluteUrl(effectiveScriptUrl)
-        ? effectiveScriptUrl
-        : '';
-    if (absBase && typeof URL === 'function') {
-      try {
-        return new URL(trimmed, absBase).href;
-      } catch {
-        // Fall through to returning root-relative path.
-      }
-    }
-    return trimmed;
-  }
-
-  const relNoDot = trimmed.replace(/^\.\//, '');
-
-  if (explicitBase) {
-    if (isAbsoluteUrl(explicitBase) && typeof URL === 'function') {
-      try {
-        return new URL(relNoDot, explicitBase).href;
-      } catch {
-        // Fall through to string join.
-      }
-    }
-    return `${explicitBase}${relNoDot}`;
-  }
-
-  const scriptDir = dirnameWithSlash(effectiveScriptUrl);
-  const effectiveRel =
-    (scriptDir === 'dist/' || scriptDir.endsWith('/dist/')) && relNoDot.startsWith('dist/')
-      ? relNoDot.slice('dist/'.length)
-      : relNoDot;
-
-  if (isAbsoluteUrl(effectiveScriptUrl) && typeof URL === 'function') {
-    try {
-      return new URL(effectiveRel, effectiveScriptUrl).href;
-    } catch {
-      // Fall through to relative dist/ join.
-    }
-  }
-  return `${scriptDir}${effectiveRel}`;
-}
-
-function normalizeIndirectDispatchMode(raw) {
-  if (typeof raw === 'string') {
-    const lower = raw.trim().toLowerCase();
-    if (INDIRECT_DISPATCH_MODES.has(lower)) {
-      return lower;
-    }
-  }
-  return 'table';
-}
-
-function sanitizeManifestScriptUrl(raw) {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  const trimmed = raw.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\')) {
-    return null;
-  }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
-  if (!/\.m?js$/i.test(withoutQuery)) {
-    return null;
-  }
-  if (isAbsoluteUrl(trimmed)) {
-    if (!/^https?:/i.test(trimmed)) {
-      return null;
-    }
-    if (typeof URL === 'function') {
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.pathname.split('/').includes('..')) {
-          return null;
-        }
-      } catch {
-        return null;
-      }
-    }
-    return trimmed;
-  }
-  const segments = withoutQuery.replace(/^\/+/, '').split('/');
-  for (let i = 0; i < segments.length; i += 1) {
-    if (segments[i] === '..') {
-      return null;
-    }
-  }
-  return trimmed;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeSideModuleUrl(raw) : null;
 }
 
 function extractSideModuleEntryUrl(entry) {
-  if (typeof entry === 'string') {
-    return sanitizeSideModuleUrl(entry);
-  }
-  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-    const candidate =
-      entry.url !== undefined
-        ? entry.url
-        : entry.path !== undefined
-          ? entry.path
-          : entry.name !== undefined
-            ? entry.name
-            : entry.file;
-    return sanitizeSideModuleUrl(candidate);
-  }
-  return null;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.extractSideModuleEntryUrl(entry) : null;
 }
 
-function sanitizeManifestSideModules(rawList) {
-  if (!Array.isArray(rawList)) {
-    return [];
+function sanitizeSideModuleUrls(rawList) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.sanitizeSideModuleUrls(rawList);
   }
-  const out = [];
-  const seen = new Set();
-  for (let i = 0; i < rawList.length; i += 1) {
-    const clean = extractSideModuleEntryUrl(rawList[i]);
-    if (clean && !seen.has(clean)) {
-      seen.add(clean);
-      out.push(clean);
-    }
+  return Array.isArray(rawList) ? rawList.filter((x) => typeof x === 'string') : [];
+}
+
+function resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
   }
-  return out;
+  return typeof file === 'string' ? file.trim() : '';
+}
+
+function normalizeIndirectDispatchMode(raw) {
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeIndirectDispatchMode(raw) : 'table';
 }
 
 function pickFirstDefined(obj, keys) {
-  if (!obj || typeof obj !== 'object') {
-    return undefined;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.pickFirstDefined(obj, keys);
   }
+  if (!obj || typeof obj !== 'object') return undefined;
   for (let i = 0; i < keys.length; i += 1) {
     const val = obj[keys[i]];
-    if (val !== undefined && val !== null && val !== '') {
-      return val;
-    }
+    if (val !== undefined && val !== null && val !== '') return val;
   }
   return undefined;
 }
 
 function toOptionalNonNegativeInt(value) {
-  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
-    return null;
-  }
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return null;
-  }
-  return Math.floor(n);
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.toOptionalNonNegativeInt(value) : null;
 }
 
-function sanitizeWasmMetrics(rawMetrics, fallbackSideModuleCount = 0, topLevelManifest = null) {
-  const src =
-    rawMetrics && typeof rawMetrics === 'object' && !Array.isArray(rawMetrics) ? rawMetrics : null;
-  const top =
-    topLevelManifest && typeof topLevelManifest === 'object' && !Array.isArray(topLevelManifest)
-      ? topLevelManifest
-      : null;
-
-  const totalTableSize = toOptionalNonNegativeInt(
-    pickFirstDefined(src, [
-      'totalTableSize',
-      'total_table_size',
-      'tableSize',
-      'table_size',
-      'wasmTableSize',
-      'wasm_table_size',
-    ]) !== undefined
-      ? pickFirstDefined(src, [
-          'totalTableSize',
-          'total_table_size',
-          'tableSize',
-          'table_size',
-          'wasmTableSize',
-          'wasm_table_size',
-        ])
-      : pickFirstDefined(top, [
-          'totalTableSize',
-          'total_table_size',
-          'wasmTableSize',
-          'wasm_table_size',
-        ]),
-  );
-  const totalGotFuncImports = toOptionalNonNegativeInt(
-    pickFirstDefined(src, [
-      'totalGotFuncImports',
-      'total_got_func_imports',
-      'gotFuncImports',
-      'got_func_imports',
-    ]) !== undefined
-      ? pickFirstDefined(src, [
-          'totalGotFuncImports',
-          'total_got_func_imports',
-          'gotFuncImports',
-          'got_func_imports',
-        ])
-      : pickFirstDefined(top, [
-          'totalGotFuncImports',
-          'total_got_func_imports',
-          'gotFuncImports',
-          'got_func_imports',
-        ]),
-  );
-  const explicitSideModuleCount = toOptionalNonNegativeInt(
-    pickFirstDefined(src, ['sideModuleCount', 'side_module_count']),
-  );
-
-  const optionalSpecs = [
-    [
-      'totalGotMemImports',
-      ['totalGotMemImports', 'total_got_mem_imports', 'gotMemImports', 'got_mem_imports'],
-    ],
-    ['totalWasmBytes', ['totalWasmBytes', 'total_wasm_bytes', 'wasmBytes', 'wasm_bytes']],
-    [
-      'mainWasmBytes',
-      ['mainWasmBytes', 'main_wasm_bytes', 'runtimeWasmBytes', 'runtime_wasm_bytes'],
-    ],
-    ['sideModulesTotalBytes', ['sideModulesTotalBytes', 'side_modules_total_bytes']],
-    ['shardCount', ['shardCount', 'shard_count']],
-    ['dispatchShardCount', ['dispatchShardCount', 'dispatch_shard_count']],
-    ['functionCount', ['functionCount', 'function_count']],
-    ['exportedFunctionCount', ['exportedFunctionCount', 'exported_function_count']],
-  ];
-
-  const extras = {};
-  let hasAnyOptional = false;
-  if (src) {
-    for (let i = 0; i < optionalSpecs.length; i += 1) {
-      const [outKey, aliases] = optionalSpecs[i];
-      const val = toOptionalNonNegativeInt(pickFirstDefined(src, aliases));
-      if (val !== null) {
-        extras[outKey] = val;
-        hasAnyOptional = true;
-      }
-    }
-  }
-
-  const hasMetricsSource =
-    Boolean(src) || totalTableSize !== null || totalGotFuncImports !== null || hasAnyOptional;
-  if (!hasMetricsSource) {
-    return null;
-  }
-
-  const baseCount = toNonNegativeInt(fallbackSideModuleCount, 0);
-  const sideModuleCount =
-    explicitSideModuleCount !== null ? Math.max(explicitSideModuleCount, baseCount) : baseCount;
-
-  const sanitized = {
-    sideModuleCount,
-  };
-  if (totalTableSize !== null) {
-    sanitized.totalTableSize = totalTableSize;
-  }
-  if (totalGotFuncImports !== null) {
-    sanitized.totalGotFuncImports = totalGotFuncImports;
-  }
-  const extraKeys = Object.keys(extras);
-  for (let i = 0; i < extraKeys.length; i += 1) {
-    sanitized[extraKeys[i]] = extras[extraKeys[i]];
-  }
-  return sanitized;
-}
-
-/**
- * Parse and sanitize `guest_manifest.json` while preserving backwards compatibility with
- * legacy `table`-dispatch manifests and surfacing optional `indirectDispatch` (`"shard"` | `"table"`)
- * and numeric-only `wasmMetrics` (`totalTableSize`, `totalGotFuncImports`, `sideModuleCount`, ...).
- */
 function parseGuestManifest(rawManifest) {
-  let manifest = rawManifest;
-  if (typeof manifest === 'string') {
-    try {
-      manifest = JSON.parse(manifest);
-    } catch {
-      return null;
-    }
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.parseGuestManifest(rawManifest);
   }
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
+  if (!rawManifest || typeof rawManifest !== 'object' || Array.isArray(rawManifest)) {
     return null;
   }
-
-  const rawSideList =
-    manifest.sideModules !== undefined
-      ? manifest.sideModules
-      : manifest.side_modules !== undefined
-        ? manifest.side_modules
-        : manifest.sideModuleUrls !== undefined
-          ? manifest.sideModuleUrls
-          : manifest.side_module_urls !== undefined
-            ? manifest.side_module_urls
-            : manifest.dynamicLibraries !== undefined
-              ? manifest.dynamicLibraries
-              : manifest.dynamic_libraries;
-  const sideModules = sanitizeManifestSideModules(rawSideList);
-
-  const explicitSideCount = toOptionalNonNegativeInt(
-    pickFirstDefined(manifest, ['sideModuleCount', 'side_module_count']),
-  );
-  const sideModuleCount =
-    explicitSideCount !== null ? Math.max(explicitSideCount, sideModules.length) : sideModules.length;
-
-  const rawMetrics =
-    manifest.wasmMetrics !== undefined ? manifest.wasmMetrics : manifest.wasm_metrics;
-  const rawDispatch =
-    pickFirstDefined(manifest, ['indirectDispatch', 'indirect_dispatch']) !== undefined
-      ? pickFirstDefined(manifest, ['indirectDispatch', 'indirect_dispatch'])
-      : pickFirstDefined(rawMetrics, ['indirectDispatch', 'indirect_dispatch']);
-  const indirectDispatch = normalizeIndirectDispatchMode(rawDispatch);
-
-  const wasmMetrics = sanitizeWasmMetrics(rawMetrics, sideModuleCount, manifest);
-  const maxConcurrentPthreadLoads = toOptionalNonNegativeInt(
-    pickFirstDefined(manifest, ['maxConcurrentPthreadLoads', 'max_concurrent_pthread_loads']),
-  );
-  const runtimeScriptUrl = sanitizeManifestScriptUrl(
-    pickFirstDefined(manifest, ['runtimeScriptUrl', 'runtimeJs', 'runtime_js']),
-  );
-
   return {
-    indirectDispatch,
-    sideModules,
-    sideModuleCount,
-    wasmMetrics,
-    maxConcurrentPthreadLoads,
-    runtimeScriptUrl,
+    indirectDispatch: 'table',
+    sideModules: [],
+    sideModuleCount: 0,
+    wasmMetrics: null,
+    maxConcurrentPthreadLoads: null,
+    runtimeScriptUrl: null,
   };
 }
 
 function extractSideModuleEntries(rawManifest) {
-  let manifest = rawManifest;
-  if (typeof manifest === 'string') {
-    try {
-      manifest = JSON.parse(manifest);
-    } catch {
-      return [];
-    }
-  }
-  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) {
-    return [];
-  }
-  const rawSideList =
-    manifest.sideModules !== undefined
-      ? manifest.sideModules
-      : manifest.side_modules !== undefined
-        ? manifest.side_modules
-        : manifest.sideModuleUrls !== undefined
-          ? manifest.sideModuleUrls
-          : manifest.side_module_urls !== undefined
-            ? manifest.side_module_urls
-            : manifest.dynamicLibraries !== undefined
-              ? manifest.dynamicLibraries
-              : manifest.dynamic_libraries;
-  if (!Array.isArray(rawSideList)) {
-    return [];
-  }
-  const entries = [];
-  const seen = new Set();
-  for (let i = 0; i < rawSideList.length; i += 1) {
-    const raw = rawSideList[i];
-    const url = extractSideModuleEntryUrl(raw);
-    if (!url || seen.has(url)) {
-      continue;
-    }
-    seen.add(url);
-    const name = extractWasmBasename(url) || url;
-    const obj = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
-    const byteLength = obj
-      ? toOptionalNonNegativeInt(
-          pickFirstDefined(obj, [
-            'wasmBytes',
-            'wasm_bytes',
-            'byteLength',
-            'byte_length',
-            'sizeBytes',
-            'size_bytes',
-            'size',
-            'bytes',
-          ]),
-        )
-      : null;
-    const shardCount = obj
-      ? toOptionalNonNegativeInt(pickFirstDefined(obj, ['shardCount', 'shard_count', 'shards']))
-      : null;
-    entries.push({
-      name,
-      url,
-      byteLength,
-      shardCount,
-    });
-  }
-  return entries;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.extractSideModuleEntries(rawManifest) : [];
 }
 
-/**
- * Evaluate V8 1024 MiB per-side-module size cap headroom and asymmetric/collapsed split shape
- * (#663). Accepts a raw manifest object/JSON, an array of `{ name, byteLength }` descriptors,
- * a `Map<name, byteLength>`, or a single numeric byte size. Never leaks host paths.
- */
 function evaluateV8SideModuleBudget(input, options = {}) {
-  const safeOpts = options && typeof options === 'object' ? options : {};
-  const capBytes =
-    typeof safeOpts.capBytes === 'number' && Number.isFinite(safeOpts.capBytes) && safeOpts.capBytes > 0
-      ? Math.floor(safeOpts.capBytes)
-      : V8_SIDE_MODULE_CAP_BYTES;
-  const warnRatio =
-    typeof safeOpts.warnRatio === 'number' &&
-    Number.isFinite(safeOpts.warnRatio) &&
-    safeOpts.warnRatio > 0 &&
-    safeOpts.warnRatio <= 1
-      ? safeOpts.warnRatio
-      : V8_SIDE_MODULE_WARN_RATIO;
-  const warnThresholdBytes = Math.floor(capBytes * warnRatio);
-
-  const normalized = [];
-  if (typeof input === 'number' && Number.isFinite(input) && input >= 0) {
-    normalized.push({ name: 'side_module.wasm', byteLength: Math.floor(input) });
-  } else if (input instanceof Map) {
-    input.forEach((val, key) => {
-      const len = toOptionalNonNegativeInt(val);
-      const base = extractWasmBasename(String(key || '')) || 'side_module.wasm';
-      normalized.push({ name: base, byteLength: len });
-    });
-  } else if (Array.isArray(input)) {
-    for (let i = 0; i < input.length; i += 1) {
-      const item = input[i];
-      if (typeof item === 'number' && Number.isFinite(item) && item >= 0) {
-        normalized.push({ name: `guest_part_${i}.wasm`, byteLength: Math.floor(item) });
-      } else if (item && typeof item === 'object') {
-        const rawName = item.name || item.url || item.path || item.file || `guest_part_${i}.wasm`;
-        const base = extractWasmBasename(String(rawName)) || `guest_part_${i}.wasm`;
-        const len = toOptionalNonNegativeInt(
-          pickFirstDefined(item, [
-            'byteLength',
-            'byte_length',
-            'wasmBytes',
-            'wasm_bytes',
-            'sizeBytes',
-            'size_bytes',
-            'size',
-            'bytes',
-          ]),
-        );
-        normalized.push({ name: base, byteLength: len });
-      }
-    }
-  } else if (input && typeof input === 'object') {
-    const extracted = extractSideModuleEntries(input);
-    for (let i = 0; i < extracted.length; i += 1) {
-      normalized.push({ name: extracted[i].name, byteLength: extracted[i].byteLength });
-    }
-    const rawMetrics = input.wasmMetrics || input.wasm_metrics || null;
-    const explicitLargest = toOptionalNonNegativeInt(
-      pickFirstDefined(rawMetrics, ['largestSideModuleBytes', 'largest_side_module_bytes']) ??
-        pickFirstDefined(input, ['largestSideModuleBytes', 'largest_side_module_bytes']),
-    );
-    if (explicitLargest !== null && normalized.every((e) => e.byteLength === null)) {
-      if (normalized.length > 0) {
-        normalized[0].byteLength = explicitLargest;
-      } else {
-        normalized.push({ name: 'guest_part_0.wasm', byteLength: explicitLargest });
-      }
-    }
-  }
-
-  let totalSideModuleBytes = 0;
-  let largestSideModuleBytes = 0;
-  let largestSideModuleName = null;
-  let smallestSideModuleBytes = null;
-  let sizedCount = 0;
-  const warnings = [];
-
-  for (let i = 0; i < normalized.length; i += 1) {
-    const entry = normalized[i];
-    const len = entry.byteLength;
-    if (len === null || len === undefined) {
-      continue;
-    }
-    sizedCount += 1;
-    totalSideModuleBytes += len;
-    if (len >= largestSideModuleBytes) {
-      largestSideModuleBytes = len;
-      largestSideModuleName = entry.name;
-    }
-    if (smallestSideModuleBytes === null || len < smallestSideModuleBytes) {
-      smallestSideModuleBytes = len;
-    }
-    const mib = (len / (1024 * 1024)).toFixed(1);
-    const capMib = (capBytes / (1024 * 1024)).toFixed(0);
-    if (len > capBytes) {
-      warnings.push(
-        `Wasm side module ${entry.name} (${mib} MiB) exceeds V8 ${capMib} MiB per-module cap`,
-      );
-    } else if (len >= warnThresholdBytes) {
-      const headroomMib = ((capBytes - len) / (1024 * 1024)).toFixed(1);
-      warnings.push(
-        `Wasm side module ${entry.name} (${mib} MiB) is within ${headroomMib} MiB of V8 ${capMib} MiB cap`,
-      );
-    }
-  }
-
-  const sideModuleCount = normalized.length;
-  const sideModuleHeadroomBytes = Math.max(0, capBytes - largestSideModuleBytes);
-  const utilizationRatio =
-    capBytes > 0 ? Math.round((largestSideModuleBytes / capBytes) * 10000) / 10000 : 0;
-  const exceedsCap = largestSideModuleBytes > capBytes;
-  const nearCapWarning = largestSideModuleBytes >= warnThresholdBytes;
-
-  let splitShape = 'none';
-  if (sideModuleCount === 1) {
-    splitShape = 'single-collapsed';
-  } else if (sideModuleCount >= 2) {
-    if (
-      sizedCount >= 2 &&
-      smallestSideModuleBytes !== null &&
-      (smallestSideModuleBytes === 0 || largestSideModuleBytes >= smallestSideModuleBytes * 10)
-    ) {
-      splitShape = 'asymmetric';
-    } else {
-      splitShape = 'balanced';
-    }
-  }
-
-  return {
-    v8SideModuleCapBytes: capBytes,
-    warnThresholdBytes,
-    warnRatio,
-    sideModuleCount,
-    totalSideModuleBytes,
-    largestSideModuleBytes,
-    largestSideModuleName,
-    smallestSideModuleBytes: smallestSideModuleBytes !== null ? smallestSideModuleBytes : 0,
-    sideModuleHeadroomBytes,
-    utilizationRatio,
-    nearCapWarning,
-    exceedsCap,
-    splitShape,
-    warnings,
-  };
+  return loaderEnvHelpersApi.evaluateV8SideModuleBudget(input, options);
 }
 
 /**
@@ -6557,35 +5131,34 @@ function createInstantiateWasmHandler(options = {}) {
 }
 
 function isSharedArrayBufferValue(buf) {
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isSharedArrayBufferValue(buf);
+  }
   return typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer;
 }
 
 function isSupportedInputBuffer(buf) {
-  if (!buf) {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isSupportedInputBuffer(buf);
   }
-  const validType = buf instanceof ArrayBuffer || isSharedArrayBufferValue(buf);
-  return validType && buf.byteLength >= INPUT_STATE_BYTES;
+  return Boolean(
+    buf &&
+      (buf instanceof ArrayBuffer || isSharedArrayBufferValue(buf)) &&
+      buf.byteLength >= INPUT_STATE_BYTES,
+  );
 }
 
 function canUseAtomicsOnInt32View(atomics, view, isShared) {
-  if (
-    !atomics ||
-    typeof atomics.load !== 'function' ||
-    typeof atomics.store !== 'function' ||
-    typeof atomics.add !== 'function'
-  ) {
-    return false;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.canUseAtomicsOnInt32View(atomics, view, isShared);
   }
-  if (isShared) {
-    return true;
-  }
-  try {
-    atomics.load(view, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return Boolean(
+    atomics &&
+      typeof atomics.load === 'function' &&
+      typeof atomics.store === 'function' &&
+      typeof atomics.add === 'function' &&
+      isShared,
+  );
 }
 
 const attachedAudioRingByWorker = new WeakMap();
@@ -6644,45 +5217,21 @@ function resolveRuntimeMemoryBuffer(mod, explicitMemoryOrBuffer) {
 }
 
 function sanitizeAudioRingReason(reason) {
-  if (typeof reason === 'string') {
-    const normalized = reason.trim().toLowerCase();
-    if (AUDIO_RING_REASON_SET.has(normalized)) {
-      return normalized;
-    }
-    if (
-      normalized === 'no-audio-worker' ||
-      normalized === 'audio-worker-not-ready' ||
-      normalized === 'post-message-error'
-    ) {
-      return AUDIO_RING_REASON.WORKER_NOT_READY;
-    }
-    if (normalized === 'non-shared-buffer' || normalized === 'no-audio-ring') {
-      return AUDIO_RING_REASON.INVALID_STRUCT;
-    }
-  }
-  return AUDIO_RING_REASON.INVALID_STRUCT;
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.sanitizeAudioRingReason(reason)
+    : AUDIO_RING_REASON.INVALID_STRUCT;
 }
 
 function normalizeAudioRingRetryIntervalMs(value, fallback = DEFAULT_AUDIO_RING_RETRY_INTERVAL_MS) {
-  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
-    return fallback;
-  }
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return fallback;
-  }
-  return Math.floor(n);
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeAudioRingRetryIntervalMs(value, fallback)
+    : fallback;
 }
 
 function normalizeAudioRingMaxRetries(value, fallback = DEFAULT_AUDIO_RING_MAX_RETRIES) {
-  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
-    return fallback;
-  }
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return fallback;
-  }
-  return Math.floor(n);
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeAudioRingMaxRetries(value, fallback)
+    : fallback;
 }
 
 /**
@@ -7594,108 +6143,34 @@ function scheduleAudioRingRetry(moduleOrOptions, targetAudioWorker, maybeOptions
   return controller;
 }
 
-// W377 (#1028): Headed AudioWorklet SharedArrayBuffer & AudioContext state bridge between
-// the main thread (`web/app_bootstrap.js` / `web/audio/audio_engine.js`) and `loader.js`'s
-// child `audioWorker` (`web/workers/audio_worker.js`).
-const AUDIO_CONTEXT_STATE_MAP = Object.freeze({
-  active: 'active',
-  running: 'running',
-  worklet: 'worklet',
-  live: 'live',
-  playing: 'playing',
-  suspended: 'suspended',
-  paused: 'suspended',
-  interrupted: 'interrupted',
-  closed: 'closed',
-  stopped: 'closed',
-  'headless-drain': 'headless-drain',
-  headless: 'headless',
-  unavailable: 'unavailable',
-  unsupported: 'unsupported',
-  error: 'error',
-});
-
+// W377 (#1028): Headed AudioWorklet SharedArrayBuffer & AudioContext state bridge helpers
+// (delegated to web/workers/loader_env_helpers.js).
 function normalizeAudioContextStateValue(value) {
-  if (typeof value !== 'string') {
-    return null;
-  }
-  const key = value.trim().toLowerCase();
-  if (!key) {
-    return null;
-  }
-  return Object.prototype.hasOwnProperty.call(AUDIO_CONTEXT_STATE_MAP, key)
-    ? AUDIO_CONTEXT_STATE_MAP[key]
-    : null;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeAudioContextStateValue(value) : null;
 }
 
 function sanitizeAudioBridgeSampleRate(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return null;
-  }
-  return Math.floor(value);
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioBridgeSampleRate(value) : null;
 }
 
 function sanitizeAudioBridgeChannels(value) {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 8) {
-    return null;
-  }
-  return value;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioBridgeChannels(value) : null;
 }
 
 function extractAudioRingSab(msg, options = {}) {
-  if (!msg || typeof msg !== 'object') {
-    return null;
-  }
-  const allowGenericSab = Boolean(options && options.allowGenericSab === true);
-  if (isSharedArrayBuffer(msg.ringSab)) {
-    return msg.ringSab;
-  }
-  if (isSharedArrayBuffer(msg.audioSab)) {
-    return msg.audioSab;
-  }
-  if (allowGenericSab && isSharedArrayBuffer(msg.sab)) {
-    return msg.sab;
-  }
-  return null;
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.extractAudioRingSab(msg, options) : null;
 }
 
 function isGpuRingControlMessage(msg) {
-  return Boolean(
-    msg &&
-      typeof msg === 'object' &&
-      (msg.attachRing ||
-        msg.drainRing ||
-        msg.type === 'attach-ring' ||
-        msg.type === 'drain-ring'),
-  );
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isGpuRingControlMessage(msg) : false;
 }
 
 function isAudioContextStateMessage(msg) {
-  if (!msg || typeof msg !== 'object') {
-    return false;
-  }
-  return (
-    msg.setOutputState === true ||
-    msg.type === 'audio-context-state' ||
-    msg.type === 'output-state'
-  );
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isAudioContextStateMessage(msg) : false;
 }
 
 function isAudioRingSabMessage(msg) {
-  if (!msg || typeof msg !== 'object' || isGpuRingControlMessage(msg)) {
-    return false;
-  }
-  if (
-    msg.attachRingSab === true ||
-    msg.type === 'attach-ring-sab' ||
-    msg.type === 'attachRingSab' ||
-    msg.type === 'attach-sab' ||
-    msg.type === 'audio-sab' ||
-    msg.type === 'set-audio-sab'
-  ) {
-    return true;
-  }
-  return isSharedArrayBuffer(msg.audioSab) || isSharedArrayBuffer(msg.ringSab);
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isAudioRingSabMessage(msg) : false;
 }
 
 function createAudioWorkerInitPayload(msg = {}, pendingState = null) {
@@ -8697,195 +7172,34 @@ function startInputSabBridge(options = {}) {
   };
 }
 
-function parseDumpPipelinesFromSearch(rawSearch) {
-  if (typeof rawSearch !== 'string' || rawSearch.length === 0) {
-    return false;
-  }
-  const withoutHash = rawSearch.split('#', 1)[0];
-  const query = withoutHash.startsWith('?') ? withoutHash.slice(1) : withoutHash;
-  if (!query) {
-    return false;
-  }
-  try {
-    if (typeof URLSearchParams === 'function') {
-      const params = new URLSearchParams(query);
-      const val = params.get('dumpPipelines');
-      if (val === null) {
-        return false;
-      }
-      const norm = val.trim().toLowerCase();
-      return norm === '1' || norm === 'true';
-    }
-  } catch {
-    // Fall through to simple query parser.
-  }
-  const pairs = query.split('&');
-  for (let i = 0; i < pairs.length; i += 1) {
-    const pair = pairs[i];
-    if (!pair) continue;
-    const eq = pair.indexOf('=');
-    const rawKey = eq >= 0 ? pair.slice(0, eq) : pair;
-    let key;
-    try {
-      key = decodeURIComponent(rawKey);
-    } catch {
-      key = rawKey;
-    }
-    if (key !== 'dumpPipelines') continue;
-    const rawVal = eq >= 0 ? pair.slice(eq + 1) : '';
-    let val;
-    try {
-      val = decodeURIComponent(rawVal);
-    } catch {
-      val = rawVal;
-    }
-    const norm = val.trim().toLowerCase();
-    return norm === '1' || norm === 'true';
-  }
-  return false;
-}
-
-function extractSearchFromHref(rawHref) {
-  if (typeof rawHref !== 'string' || rawHref.length === 0) {
-    return '';
-  }
-  try {
-    if (typeof URL === 'function' && isAbsoluteUrl(rawHref)) {
-      return new URL(rawHref).search || '';
-    }
-  } catch {
-    // Fall through to string extraction.
-  }
-  const qIdx = rawHref.indexOf('?');
-  if (qIdx < 0) {
-    return '';
-  }
-  const hashIdx = rawHref.indexOf('#', qIdx);
-  return hashIdx >= 0 ? rawHref.slice(qIdx, hashIdx) : rawHref.slice(qIdx);
-}
-
 function resolveDumpPipelinesEnabled(options = {}) {
-  if (options && options.dumpPipelines === true) {
-    return true;
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.resolveDumpPipelinesEnabled(options);
   }
-  if (options && options.dumpPipelines === false) {
-    return false;
-  }
-  if (options && typeof options.locationSearch === 'string') {
-    return parseDumpPipelinesFromSearch(options.locationSearch);
-  }
-  if (options && typeof options.locationHref === 'string') {
-    return parseDumpPipelinesFromSearch(extractSearchFromHref(options.locationHref));
-  }
-  try {
-    const loc =
-      typeof self !== 'undefined' && self && self.location
-        ? self.location
-        : typeof globalThis !== 'undefined' && globalThis && globalThis.location
-          ? globalThis.location
-          : null;
-    if (!loc || typeof loc !== 'object') {
-      return false;
-    }
-    if (typeof loc.search === 'string' && loc.search.length > 0) {
-      return parseDumpPipelinesFromSearch(loc.search);
-    }
-    if (typeof loc.href === 'string' && loc.href.length > 0) {
-      return parseDumpPipelinesFromSearch(extractSearchFromHref(loc.href));
-    }
-  } catch {
-    // Safe fallback in restricted/headless environments without location.
-  }
-  return false;
+  return Boolean(options && options.dumpPipelines === true);
 }
 
 function hasControlChar(str) {
-  for (let i = 0; i < str.length; i += 1) {
-    const code = str.charCodeAt(i);
-    if (code < 32 || code === 127) {
-      return true;
-    }
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.hasControlChar(str);
   }
-  return false;
+  return /[\x00-\x1f\x7f]/.test(str);
 }
 
 function normalizeMemfsDumpDir(rawDir) {
-  if (typeof rawDir !== 'string') {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-  }
-  const trimmed = rawDir.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || hasControlChar(trimmed)) {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-  }
-  const stripped = trimmed.replace(/^\/+/, '').replace(/\/+$/, '');
-  if (!stripped) {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-  }
-  const segments = stripped.split('/');
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    if (!seg || seg === '.' || seg === '..' || seg.includes(':')) {
-      return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-    }
-  }
-  return `/${segments.join('/')}`;
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeMemfsDumpDir(rawDir)
+    : DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
 }
 
 function normalizeDumpEndpoint(rawEndpoint) {
-  if (typeof rawEndpoint !== 'string') {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-  }
-  const trimmed = rawEndpoint.trim();
-  if (!trimmed || trimmed.includes('\0') || trimmed.includes('\\') || hasControlChar(trimmed)) {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-  }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
-  if (isAbsoluteUrl(trimmed)) {
-    if (!/^https?:/i.test(trimmed)) {
-      return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-    }
-    try {
-      if (typeof URL === 'function') {
-        const parsed = new URL(trimmed);
-        if (parsed.pathname.split('/').includes('..')) {
-          return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-        }
-      }
-    } catch {
-      return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-    }
-    return ensureTrailingSlash(withoutQuery);
-  }
-  if (withoutQuery.split('/').includes('..')) {
-    return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
-  }
-  return ensureTrailingSlash(withoutQuery);
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeDumpEndpoint(rawEndpoint)
+    : DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
 }
 
 function sanitizeDumpRelPath(relPath) {
-  if (typeof relPath !== 'string' || relPath.length === 0) {
-    return null;
-  }
-  if (
-    relPath.includes('\0') ||
-    relPath.includes('\\') ||
-    relPath.includes(':') ||
-    relPath.startsWith('/') ||
-    hasControlChar(relPath)
-  ) {
-    return null;
-  }
-  const segments = relPath.split('/');
-  if (segments.length === 0) {
-    return null;
-  }
-  for (let i = 0; i < segments.length; i += 1) {
-    const seg = segments[i];
-    if (!seg || seg === '.' || seg === '..') {
-      return null;
-    }
-  }
-  return segments.join('/');
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeDumpRelPath(relPath) : null;
 }
 
 function isFsExistsError(err) {
@@ -11347,49 +9661,28 @@ function createRuntimeModuleOptions(overrides = {}) {
 }
 
 function normalizeMaxConcurrentPthreadLoads(value, fallback = DEFAULT_MAX_CONCURRENT_PTHREAD_LOADS) {
-  if (value === undefined || value === null || value === '' || typeof value === 'boolean') {
-    return fallback;
-  }
-  const n = typeof value === 'number' ? value : Number(value);
-  if (!Number.isFinite(n) || n < 0) {
-    return fallback;
-  }
-  return Math.floor(n);
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeMaxConcurrentPthreadLoads(value, fallback)
+    : fallback;
 }
 
 function isPthreadLoadMessage(msg) {
-  return Boolean(
-    msg &&
-      typeof msg === 'object' &&
-      (msg.cmd === PTHREAD_CMD_LOAD || msg.cmd === 'CMD_LOAD'),
-  );
+  if (loaderEnvHelpersApi) {
+    return loaderEnvHelpersApi.isPthreadLoadMessage(msg);
+  }
+  return Boolean(msg && typeof msg === 'object' && (msg.cmd === PTHREAD_CMD_LOAD || msg.cmd === 'CMD_LOAD'));
 }
 
 function isPthreadLoadedMessage(msg) {
-  return Boolean(
-    msg &&
-      typeof msg === 'object' &&
-      (msg.cmd === PTHREAD_CMD_LOADED || msg.cmd === 'CMD_LOADED'),
-  );
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadLoadedMessage(msg) : false;
 }
 
 function isPthreadPostLoadMessage(msg) {
-  return Boolean(
-    msg &&
-      typeof msg === 'object' &&
-      (msg.cmd === PTHREAD_CMD_RUN ||
-        msg.cmd === 'CMD_RUN' ||
-        msg.cmd === PTHREAD_CMD_OBJECT_TRANSFER ||
-        msg.cmd === 'CMD_OBJECT_TRANSFER'),
-  );
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadPostLoadMessage(msg) : false;
 }
 
 function isPthreadBootstrapControlMessage(msg) {
-  return Boolean(
-    msg &&
-      typeof msg === 'object' &&
-      (msg.__playgta6_httpfs_sab || msg.__playgta6_tx_port),
-  );
+  return loaderEnvHelpersApi ? loaderEnvHelpersApi.isPthreadBootstrapControlMessage(msg) : false;
 }
 
 function hookWorkerEventProperty(worker, propName, observer) {
@@ -12388,10 +10681,9 @@ let _pendingCoalescedPresent = null;
 let _lastGpuPresentProgressAtMs = 0;
 
 function normalizeMaxInFlightGpuPresents(value, fallback = DEFAULT_MAX_IN_FLIGHT_GPU_PRESENTS) {
-  if (typeof value === 'number' && Number.isInteger(value) && value >= 1) {
-    return value;
-  }
-  return fallback;
+  return loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeMaxInFlightGpuPresents(value, fallback)
+    : fallback;
 }
 
 function recycleAbandonedCmdBufferToPort(entry) {
@@ -12760,112 +11052,17 @@ function getPthreadTelemetry() {
 }
 
 function toSafeIoNonNegInt(val, fallback = 0) {
+  if (loaderFaultDiagnosticsApi) {
+    return loaderFaultDiagnosticsApi.toSafeIoNonNegInt(val, fallback);
+  }
   const n = typeof val === 'bigint' ? Number(val) : Number(val);
-  if (!Number.isFinite(n) || n < 0) return fallback;
-  return Math.floor(n);
-}
-
-function toSafeIoNonNegNum(val, fallback = 0) {
-  const n = typeof val === 'bigint' ? Number(val) : Number(val);
-  if (!Number.isFinite(n) || n < 0) return fallback;
-  return n;
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : fallback;
 }
 
 function sanitizeIoWorkerStats(rawStats, mailboxState = null) {
-  const src = rawStats && typeof rawStats === 'object' ? rawStats : {};
-  const mailbox = src.mailbox && typeof src.mailbox === 'object' ? src.mailbox : {};
-  const streaming = src.streaming && typeof src.streaming === 'object' ? src.streaming : {};
-  const imm = src.immutableCache && typeof src.immutableCache === 'object' ? src.immutableCache : {};
-  const mState = mailboxState && typeof mailboxState === 'object' ? mailboxState : null;
-
-  const attached =
-    typeof src.mailboxAttached === 'boolean'
-      ? src.mailboxAttached
-      : mState && typeof mState.mailboxAttached === 'boolean'
-        ? mState.mailboxAttached
-        : false;
-  const rawLanes =
-    src.mailboxLanes !== undefined
-      ? src.mailboxLanes
-      : mState && mState.mailboxLanes !== undefined
-        ? mState.mailboxLanes
-        : 0;
-  const inFlightRequests = toSafeIoNonNegInt(
-    src.inFlightRequests !== undefined
-      ? src.inFlightRequests
-      : mailbox.activeLanes !== undefined
-        ? mailbox.activeLanes
-        : imm.inFlightRequests !== undefined
-          ? imm.inFlightRequests
-          : mailbox.activePendingSlots,
-    0,
-  );
-
-  return {
-    mailboxAttached: Boolean(attached),
-    mailboxLanes: toSafeIoNonNegInt(rawLanes, 0),
-    openHandles: toSafeIoNonNegInt(src.openHandles, 0),
-    readsCompleted: toSafeIoNonNegInt(
-      src.readsCompleted !== undefined ? src.readsCompleted : streaming.readsCompleted,
-      0,
-    ),
-    bytesTransferred: toSafeIoNonNegInt(
-      src.bytesTransferred !== undefined ? src.bytesTransferred : streaming.bytesTransferred,
-      0,
-    ),
-    inFlightRequests,
-    activeLanes: toSafeIoNonNegInt(
-      mailbox.activeLanes !== undefined ? mailbox.activeLanes : src.activeLanes,
-      0,
-    ),
-    peakActiveLanes: toSafeIoNonNegInt(
-      mailbox.peakActiveLanes !== undefined ? mailbox.peakActiveLanes : src.peakActiveLanes,
-      0,
-    ),
-    requests: toSafeIoNonNegInt(
-      mailbox.totalRequests !== undefined
-        ? mailbox.totalRequests
-        : mailbox.requests !== undefined
-          ? mailbox.requests
-          : src.requests,
-      0,
-    ),
-    syncFastPathHits: toSafeIoNonNegInt(
-      src.syncFastPathHits !== undefined ? src.syncFastPathHits : mailbox.syncFastPathHits,
-      0,
-    ),
-    asyncPathHits: toSafeIoNonNegInt(
-      mailbox.asyncPathHits !== undefined ? mailbox.asyncPathHits : src.asyncPathHits,
-      0,
-    ),
-    errorCount: toSafeIoNonNegInt(
-      src.errorCount !== undefined ? src.errorCount : streaming.errorCount,
-      0,
-    ),
-    cacheHits: toSafeIoNonNegInt(
-      src.cacheHits !== undefined ? src.cacheHits : streaming.cacheHits,
-      0,
-    ),
-    cacheMisses: toSafeIoNonNegInt(src.cacheMisses, 0),
-    bytesServedFromCache: toSafeIoNonNegInt(src.bytesServedFromCache, 0),
-    bytesFetched: toSafeIoNonNegInt(src.bytesFetched, 0),
-    slabCacheHits: toSafeIoNonNegInt(
-      src.slabCacheHits !== undefined ? src.slabCacheHits : imm.slabCacheHits,
-      0,
-    ),
-    slabCacheMisses: toSafeIoNonNegInt(
-      src.slabCacheMisses !== undefined ? src.slabCacheMisses : imm.slabCacheMisses,
-      0,
-    ),
-    opfsHits: toSafeIoNonNegInt(src.opfsHits, 0),
-    opfsMisses: toSafeIoNonNegInt(src.opfsMisses, 0),
-    avgReadMs: toSafeIoNonNegNum(
-      src.avgReadMs !== undefined ? src.avgReadMs : streaming.avgReadMs,
-      0,
-    ),
-    statHits: toSafeIoNonNegInt(src.statHits, 0),
-    statMisses: toSafeIoNonNegInt(src.statMisses, 0),
-  };
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats(rawStats, mailboxState)
+    : {};
 }
 
 function buildCoordinatorIoWorkerStats() {
@@ -12965,54 +11162,9 @@ function savePrewarmWarmList(moduleOrExports, options = {}) {
 }
 
 function readRuntimeDiagnostics(moduleOrExports) {
-  if (!moduleOrExports || typeof moduleOrExports !== 'object') {
-    return null;
-  }
-  const fn =
-    typeof moduleOrExports._playgta6_runtime_diagnostics_json === 'function'
-      ? moduleOrExports._playgta6_runtime_diagnostics_json
-      : typeof moduleOrExports.playgta6_runtime_diagnostics_json === 'function'
-        ? moduleOrExports.playgta6_runtime_diagnostics_json
-        : moduleOrExports.asm &&
-            typeof moduleOrExports.asm.playgta6_runtime_diagnostics_json === 'function'
-          ? moduleOrExports.asm.playgta6_runtime_diagnostics_json
-          : null;
-  if (!fn) {
-    return null;
-  }
-  try {
-    const rawPtr = fn();
-    const ptr = ptrToNumber(rawPtr, 'runtimeDiagnosticsPtr');
-    if (!Number.isSafeInteger(ptr) || ptr <= 0) {
-      return null;
-    }
-    let heapU8 = null;
-    if (moduleOrExports.HEAPU8 instanceof Uint8Array) {
-      heapU8 = moduleOrExports.HEAPU8;
-    } else if (moduleOrExports.wasmMemory && moduleOrExports.wasmMemory.buffer) {
-      heapU8 = new Uint8Array(moduleOrExports.wasmMemory.buffer);
-    } else if (moduleOrExports.memory && moduleOrExports.memory.buffer) {
-      heapU8 = new Uint8Array(moduleOrExports.memory.buffer);
-    }
-    if (!heapU8 || ptr >= heapU8.byteLength) {
-      return null;
-    }
-    const maxLen = Math.min(heapU8.byteLength - ptr, 256 * 1024);
-    let end = ptr;
-    const limit = ptr + maxLen;
-    while (end < limit && heapU8[end] !== 0) {
-      end += 1;
-    }
-    if (end <= ptr) {
-      return null;
-    }
-    const copy = new Uint8Array(end - ptr);
-    copy.set(heapU8.subarray(ptr, end));
-    const parsed = JSON.parse(utf8Decoder.decode(copy));
-    return parsed && typeof parsed === 'object' ? parsed : null;
-  } catch {
-    return null;
-  }
+  return loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics(moduleOrExports)
+    : null;
 }
 
 function handleIoWorkerMessage(data, hooks = {}) {
@@ -14277,8 +12429,12 @@ const exportedApi = {
   USERDATA_FLUSHED_MESSAGE_TYPE,
   DEFAULT_SAVE_SYNC_INTERVAL_MS,
   DEFAULT_SAVE_ROOT,
-  isFaultRecordLine,
-  parseFaultRecordLine,
+  isFaultRecordLine: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.isFaultRecordLine
+    : isFaultRecordLine,
+  parseFaultRecordLine: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.parseFaultRecordLine
+    : parseFaultRecordLine,
   getLastFaultRecord,
   resetLastFaultRecord,
   flushPipelineDump: flushActiveCoordinatorPipelineDumps,
@@ -14323,9 +12479,15 @@ const exportedApi = {
   DEFAULT_MEMFS_PIPELINE_DUMP_INTERVAL_MS,
   DEFAULT_MEMFS_PIPELINE_DUMP_MAX_CONCURRENT_UPLOADS,
   BOOT_INIT_FORWARD_KEYS,
-  isEmscriptenPthreadWorkerName,
-  isEmscriptenPthreadWorker,
-  normalizeHttpfsMailboxLanes,
+  isEmscriptenPthreadWorkerName: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.isEmscriptenPthreadWorkerName
+    : isEmscriptenPthreadWorkerName,
+  isEmscriptenPthreadWorker: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.isEmscriptenPthreadWorker
+    : isEmscriptenPthreadWorker,
+  normalizeHttpfsMailboxLanes: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeHttpfsMailboxLanes
+    : normalizeHttpfsMailboxLanes,
   allocateHttpfsMailboxPool,
   createPatchedPthreadEnv,
   buildSharedWasmModuleDylinkStub,
@@ -14337,12 +12499,16 @@ const exportedApi = {
   installPthreadWorkerProxy,
   getPthreadTelemetry,
   getLoaderStatus,
-  sanitizeIoWorkerStats,
+  sanitizeIoWorkerStats: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats
+    : sanitizeIoWorkerStats,
   createRuntimePrewarmBridge,
   loadPrewarmWarmList,
   readPrewarmProgress,
   savePrewarmWarmList,
-  readRuntimeDiagnostics,
+  readRuntimeDiagnostics: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics
+    : readRuntimeDiagnostics,
   handleIoWorkerMessage,
   getWasmMemoryTelemetry,
   resetWasmMemoryTelemetry,
@@ -14351,51 +12517,91 @@ const exportedApi = {
   stripWireBytesFromSharedModules,
   compileWasmModuleStreaming,
   createSharedWasmModuleCache,
-  parseGuestManifest,
-  extractSideModuleEntries,
-  evaluateV8SideModuleBudget,
+  parseGuestManifest: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.parseGuestManifest
+    : parseGuestManifest,
+  extractSideModuleEntries: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.extractSideModuleEntries
+    : extractSideModuleEntries,
+  evaluateV8SideModuleBudget: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.evaluateV8SideModuleBudget
+    : evaluateV8SideModuleBudget,
   inspectRuntimeExports,
   auditIndirectTableAndGotFunc,
   ensureIndirectFunctionTableCapacity,
   loadGuestManifest,
   inspectGpuPacketBatchForPresent,
-  normalizeBootHttpfsPath,
-  collectBootBridgeInitFields,
+  normalizeBootHttpfsPath: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeBootHttpfsPath
+    : normalizeBootHttpfsPath,
+  collectBootBridgeInitFields: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.collectBootBridgeInitFields
+    : collectBootBridgeInitFields,
   createWorkerBootInitPayloads,
   createWorkerBootInitPayloadsWithTransfers,
   forwardGpuWorkerMessage,
-  sanitizeFrameStats,
-  sanitizeGpuMemoryStats,
-  sanitizeRenderStateStats,
+  sanitizeFrameStats: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeFrameStats
+    : sanitizeFrameStats,
+  sanitizeGpuMemoryStats: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeGpuMemoryStats
+    : sanitizeGpuMemoryStats,
+  sanitizeRenderStateStats: loaderFaultDiagnosticsApi
+    ? loaderFaultDiagnosticsApi.sanitizeRenderStateStats
+    : sanitizeRenderStateStats,
   createHostImports,
-  sanitizeAudioRingReason,
+  sanitizeAudioRingReason: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.sanitizeAudioRingReason
+    : sanitizeAudioRingReason,
   probePlaygta6AudioRingDescriptor,
   readPlaygta6AudioRingDescriptor,
   attachRuntimeAudioRing,
   resetAttachedRuntimeAudioRing,
   scheduleAudioRingRetry,
-  normalizeAudioContextStateValue,
-  extractAudioRingSab,
-  isAudioContextStateMessage,
-  isAudioRingSabMessage,
+  normalizeAudioContextStateValue: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.normalizeAudioContextStateValue
+    : normalizeAudioContextStateValue,
+  extractAudioRingSab: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.extractAudioRingSab
+    : extractAudioRingSab,
+  isAudioContextStateMessage: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.isAudioContextStateMessage
+    : isAudioContextStateMessage,
+  isAudioRingSabMessage: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.isAudioRingSabMessage
+    : isAudioRingSabMessage,
   createAudioWorkerInitPayload,
   createAudioWorkerBridge,
   startInputSabBridge,
-  resolveDumpPipelinesEnabled,
-  sanitizeDumpRelPath,
+  resolveDumpPipelinesEnabled: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.resolveDumpPipelinesEnabled
+    : resolveDumpPipelinesEnabled,
+  sanitizeDumpRelPath: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.sanitizeDumpRelPath
+    : sanitizeDumpRelPath,
   createMemfsPipelineDumpSyncer,
-  resolveRuntimeScriptUrl,
-  resolveSideModuleUrl,
-  sanitizeSideModuleUrls,
+  resolveRuntimeScriptUrl: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.resolveRuntimeScriptUrl
+    : resolveRuntimeScriptUrl,
+  resolveSideModuleUrl: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.resolveSideModuleUrl
+    : resolveSideModuleUrl,
+  sanitizeSideModuleUrls: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.sanitizeSideModuleUrls
+    : sanitizeSideModuleUrls,
   buildRuntimeModuleConfig,
   createRuntimeModuleOptions,
   encodeTestFramePacket,
-  postBroadcastOnce,
+  postBroadcastOnce: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.postBroadcastOnce
+    : postBroadcastOnce,
   toTransferableArrayBuffer,
-  ptrToNumber,
+  ptrToNumber: loaderEnvHelpersApi ? loaderEnvHelpersApi.ptrToNumber : ptrToNumber,
   RELAUNCH_SELF_EXIT_CODE,
   GUEST_RELAUNCH_MESSAGE_TYPE,
-  guestRelaunchPayload,
+  guestRelaunchPayload: loaderEnvHelpersApi
+    ? loaderEnvHelpersApi.guestRelaunchPayload
+    : guestRelaunchPayload,
 };
 
 if (typeof globalThis !== 'undefined') {
