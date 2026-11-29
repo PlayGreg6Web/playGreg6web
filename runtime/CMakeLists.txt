@@ -687,32 +687,40 @@ else()
     add_test(NAME test_blob_cache COMMAND test_blob_cache)
 
     # Native WebGPU executor (docs/NATIVE_EXECUTOR_DESIGN.md): consumes the packet stream with Dawn,
-    # the WebGPU implementation inside Chrome (BSD-3-Clause). Off by default; when on, the official
-    # prebuilt Dawn release for the host is fetched at configure time (pinned by SHA-256, nothing
-    # is vendored). The prebuilt libraries are Release builds: use a Release or RelWithDebInfo
-    # configuration.
-    option(PLAYGTA6_NATIVE_EXECUTOR "Build the Dawn-backed native GPU executor (prebuilt Dawn fetched at configure time)" OFF)
+    # the WebGPU implementation inside Chrome (BSD-3-Clause). Off by default; when on, Dawn's source
+    # at the pinned commit is patched with third_party/dawn/*.patch and built once at configure time
+    # into a per-user cache (third_party/dawn/patched_dawn.cmake; pinned by SHA-256, nothing is
+    # vendored). PLAYGTA6_DAWN_PREBUILT=ON fetches the unpatched official prebuilt release instead.
+    # Both are Release builds: use a Release or RelWithDebInfo configuration.
+    option(PLAYGTA6_NATIVE_EXECUTOR "Build the Dawn-backed native GPU executor (Dawn built or fetched at configure time)" OFF)
+    option(PLAYGTA6_DAWN_PREBUILT "Use the unpatched prebuilt Dawn release instead of building the patched source" OFF)
     if(PLAYGTA6_NATIVE_EXECUTOR AND NOT EMSCRIPTEN)
         set(_pg6_dawn_release "https://github.com/google/dawn/releases/download/v20261109.214834")
         set(_pg6_dawn_commit "7435fd87c506828e9b119c0052bfa19a8ba589c5")
-        if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
-            set(_pg6_dawn_url "${_pg6_dawn_release}/Dawn-${_pg6_dawn_commit}-windows-latest-Release.tar.gz")
-            set(_pg6_dawn_sha256 "7570acce74fef379c477a634e8ff86f882ec9bb8f51218a9a1e0930393cb6196")
-        elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-            set(_pg6_dawn_url "${_pg6_dawn_release}/Dawn-${_pg6_dawn_commit}-ubuntu-latest-Release.tar.gz")
-            set(_pg6_dawn_sha256 "2125482707ba81132ecd356b78418f72d02b55007abc51d4335a91b8b4cae266")
-        else()
-            message(FATAL_ERROR "PLAYGTA6_NATIVE_EXECUTOR: no pinned prebuilt Dawn for this host")
-        endif()
         include(FetchContent)
-        FetchContent_Declare(dawn_prebuilt
-            URL "${_pg6_dawn_url}"
-            URL_HASH SHA256=${_pg6_dawn_sha256}
-            DOWNLOAD_EXTRACT_TIMESTAMP TRUE
-        )
-        FetchContent_MakeAvailable(dawn_prebuilt)
+        if(NOT PLAYGTA6_DAWN_PREBUILT)
+            include(${CMAKE_CURRENT_SOURCE_DIR}/../third_party/dawn/patched_dawn.cmake)
+            set(_pg6_dawn_dir "${PG6_PATCHED_DAWN_DIR}")
+        else()
+            if(WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+                set(_pg6_dawn_url "${_pg6_dawn_release}/Dawn-${_pg6_dawn_commit}-windows-latest-Release.tar.gz")
+                set(_pg6_dawn_sha256 "7570acce74fef379c477a634e8ff86f882ec9bb8f51218a9a1e0930393cb6196")
+            elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+                set(_pg6_dawn_url "${_pg6_dawn_release}/Dawn-${_pg6_dawn_commit}-ubuntu-latest-Release.tar.gz")
+                set(_pg6_dawn_sha256 "2125482707ba81132ecd356b78418f72d02b55007abc51d4335a91b8b4cae266")
+            else()
+                message(FATAL_ERROR "PLAYGTA6_DAWN_PREBUILT: no pinned prebuilt Dawn for this host")
+            endif()
+            FetchContent_Declare(dawn_prebuilt
+                URL "${_pg6_dawn_url}"
+                URL_HASH SHA256=${_pg6_dawn_sha256}
+                DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+            )
+            FetchContent_MakeAvailable(dawn_prebuilt)
+            set(_pg6_dawn_dir "${dawn_prebuilt_SOURCE_DIR}")
+        endif()
         find_package(Threads REQUIRED)
-        find_package(Dawn CONFIG REQUIRED PATHS "${dawn_prebuilt_SOURCE_DIR}" NO_DEFAULT_PATH)
+        find_package(Dawn CONFIG REQUIRED PATHS "${_pg6_dawn_dir}" NO_DEFAULT_PATH)
 
         add_library(playgta6_native_exec STATIC
             gpu/native_exec/native_executor.cpp

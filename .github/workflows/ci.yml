@@ -75,13 +75,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Cache pinned Dawn + DXC prebuilts
+      # The key covers the Dawn patches: a patch edit rebuilds the patched Dawn (third_party/dawn/patched_dawn.cmake).
+      - name: Cache patched Dawn build + DXC prebuilt
         uses: actions/cache@v4
         with:
           path: .fc-cache
-          key: fc-dawn-7435fd87c506-dxc-1.9.2609-${{ github.event.repository.name }}
+          key: fc-dawn-7435fd87c506-${{ hashFiles('third_party/dawn/**') }}-dxc-1.9.2609-${{ github.event.repository.name }}
       - name: Configure (PLAYGTA6_NATIVE_EXECUTOR=ON)
-        run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache"
+        run: cmake -S runtime -B build-native-exec -DCMAKE_BUILD_TYPE=Release -DPLAYGTA6_NATIVE_EXECUTOR=ON "-DFETCHCONTENT_BASE_DIR=${{ github.workspace }}/.fc-cache" "-DPLAYGTA6_DAWN_CACHE_DIR=${{ github.workspace }}/.fc-cache/dawn"
       - name: Build everything (boot harness, executor, and all runtime unit tests)
         run: cmake --build build-native-exec --config Release --parallel
       # The Linux job skips every Windows-only branch (lazy commit, write tracking, the D3D12 export
