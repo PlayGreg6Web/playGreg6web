@@ -37,6 +37,22 @@ class PacketBuilder {
     dv.setBigUint64(8, BigInt(byteSize), true);
     return this._push(OPCODES.CREATE_BUFFER, new Uint8Array(buf));
   }
+  writeBuffer(id, dstOffset, bytes) {
+    const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    const buf = new ArrayBuffer(16 + data.byteLength);
+    const dv = new DataView(buf);
+    dv.setUint32(0, id, true);
+    dv.setUint32(4, dstOffset, true);
+    dv.setUint32(8, data.byteLength, true);
+    dv.setUint32(12, 0, true);
+    new Uint8Array(buf, 16).set(data);
+    return this._push(OPCODES.WRITE_BUFFER, new Uint8Array(buf));
+  }
+  destroyResource(id) {
+    const buf = new ArrayBuffer(4);
+    new DataView(buf).setUint32(0, id, true);
+    return this._push(OPCODES.DESTROY_RESOURCE, new Uint8Array(buf));
+  }
   createShaderModule(id, stage, code) {
     const enc = new TextEncoder().encode(code);
     const buf = new ArrayBuffer(16 + enc.byteLength);
@@ -66,6 +82,7 @@ function createMockGpu() {
   const createdBuffers = [];
   const createdBindGroups = [];
   const bufferCopies = [];
+  const bufferWrites = [];
 
   const device = {
     features: new Set(),
@@ -138,7 +155,9 @@ function createMockGpu() {
       };
     },
     queue: {
-      writeBuffer() {},
+      writeBuffer(buffer, dstOffset, data) {
+        bufferWrites.push({ buffer, dstOffset, bytes: new Uint8Array(data) });
+      },
       writeTexture() {},
       submit() {},
     },
@@ -166,6 +185,7 @@ function createMockGpu() {
     createdBuffers,
     createdBindGroups,
     bufferCopies,
+    bufferWrites,
   };
 }
 
@@ -331,10 +351,26 @@ test('promoteStorageBufferUniform promotes STORAGE -> UNIFORM|COPY_SRC and Creat
   assert.equal(mock.bufferCopies.length, 1);
   assert.equal(mock.bufferCopies[0].src, bufObj);
   assert.equal(mock.bufferCopies[0].size, 64);
-  assert.ok(mock.bufferCopies[0].dst.size >= 256);
+  const paddedTwin = mock.bufferCopies[0].dst;
+  assert.ok(paddedTwin.size >= 256);
+
+  // Subsequent WriteBuffer updates to source buffer 100 must live-mirror into the cached zero-padded twin.
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  proc.executeCommandBuffer(new PacketBuilder().writeBuffer(100, 16, payload).finish());
+  assert.equal(rs.getTelemetry().paddedBufferWriteSyncs, 1);
+  const twinWrite = mock.bufferWrites.find((w) => w.buffer === paddedTwin);
+  assert.ok(twinWrite, 'WriteBuffer to source buffer must mirror into zero-padded twin buffer');
+  assert.equal(twinWrite.dstOffset, 16);
+  assert.deepEqual(Array.from(twinWrite.bytes), Array.from(payload));
+
+  // Destroying the source buffer must evict the twin immediately and retire/destroy it once submitted.
+  proc.executeCommandBuffer(new PacketBuilder().destroyResource(100).finish());
+  assert.equal(rs._paddedBufferCache.size, 0);
+  assert.equal(rs._paddedBuffersBySourceId.size, 0);
+  proc._flushPendingUploads();
+  assert.equal(paddedTwin.destroyed, true, 'zero-padded twin must be destroyed once pending uploads flush');
 
   rs.destroy();
-  assert.equal(mock.bufferCopies[0].dst.destroyed, true, 'cached zero-padded buffer must be destroyed on teardown');
   proc.destroy();
 });
 

@@ -2010,6 +2010,11 @@
         processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
         this._pruneBindGroupMetaForResource(processor, `buf:${id}`, existing);
         this._dropShadowBufferIfNotReplaying(processor, id);
+        const rsExt =
+          processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+        if (rsExt && typeof rsExt.invalidatePaddedBuffersForSource === 'function') {
+          rsExt.invalidatePaddedBuffersForSource(id);
+        }
         const meta = processor._bufferMeta.get(id);
         const trackedBytes =
           meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
@@ -2128,6 +2133,17 @@
         processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
       } else {
         this._writeBufferChunkedDirect(processor, buffer, dstOffset, data);
+      }
+      // Keep zero-padded CBV/storage twins live across per-frame WriteBuffer updates.
+      const rsExt =
+        processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+      if (
+        rsExt &&
+        rsExt._paddedBuffersBySourceId &&
+        rsExt._paddedBuffersBySourceId.size > 0 &&
+        typeof rsExt.syncPaddedBuffersForWrite === 'function'
+      ) {
+        rsExt.syncPaddedBuffersForWrite(id, dstOffset, data);
       }
     }
 

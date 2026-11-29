@@ -229,6 +229,8 @@
   const fallbackResourceForLayoutEntryCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'fallbackResourceForLayoutEntry');
   const buildAllDummyEntriesForLayoutCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'buildAllDummyEntriesForLayout');
   const createBindGroupCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'createBindGroup');
+  const evictPaddedBuffersForSourceCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'evictPaddedBuffersForSource');
+  const syncPaddedBuffersForWriteCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'syncPaddedBuffersForWrite');
   const sanitizeExplicitDynamicOffsetsCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'sanitizeExplicitDynamicOffsets');
   const setBindGroupCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'setBindGroup');
   const createSamplerCodec = bindExtractedFn(bindGroupCodec, 'PlayGta6BindGroupPacketCodec', 'createSampler');
@@ -803,6 +805,7 @@ class RenderStatePackets {
     this.dummies = new Map();
     this._interstageFsModules = new Map();
     this._paddedBufferCache = new Map();
+    this._paddedBuffersBySourceId = new Map();
     this.emptyLayout = null;
     this.emptyFragment = null;
     this.stats = { packets: 0, errors: 0 };
@@ -857,6 +860,7 @@ class RenderStatePackets {
       interstageLocationRemapFixes: 0,
       interstageRemapCacheHits: 0,
       undersizedBufferZeroPads: 0,
+      paddedBufferWriteSyncs: 0,
     };
     this._warningRing = new Array(MAX_TELEMETRY_WARNINGS);
     this._warningHead = 0;
@@ -1070,6 +1074,7 @@ class RenderStatePackets {
       interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
       interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
+      paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
     };
   }
 
@@ -1121,6 +1126,7 @@ class RenderStatePackets {
       interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
       interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
       undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
+      paddedBufferWriteSyncs: this.telemetry.paddedBufferWriteSyncs,
       warnings: this._snapshotWarnings(),
     };
   }
@@ -1604,8 +1610,12 @@ class RenderStatePackets {
   }
 
   _clearPaddedBufferCache() {
+    if (this._paddedBuffersBySourceId) {
+      this._paddedBuffersBySourceId.clear();
+    }
     if (!this._paddedBufferCache || this._paddedBufferCache.size === 0) return;
-    for (const buf of this._paddedBufferCache.values()) {
+    for (const rec of this._paddedBufferCache.values()) {
+      const buf = rec && rec.buffer ? rec.buffer : rec;
       if (buf && typeof buf.destroy === 'function') {
         try {
           buf.destroy();
@@ -1615,6 +1625,16 @@ class RenderStatePackets {
       }
     }
     this._paddedBufferCache.clear();
+  }
+
+  invalidatePaddedBuffersForSource(resourceId) {
+    if (!this._paddedBuffersBySourceId || this._paddedBuffersBySourceId.size === 0) return 0;
+    return evictPaddedBuffersForSourceCodec(this, resourceId);
+  }
+
+  syncPaddedBuffersForWrite(resourceId, dstOffset, data) {
+    if (!this._paddedBuffersBySourceId || this._paddedBuffersBySourceId.size === 0) return 0;
+    return syncPaddedBuffersForWriteCodec(this, this.processor, resourceId, dstOffset, data);
   }
 
   reset() {
@@ -1671,6 +1691,7 @@ class RenderStatePackets {
     this._invalidateRemappedBindGroupsForPipeline(id, true);
     this._invalidateRemappedBindGroupsForPipeline(id, false);
     this._invalidateRemappedBindGroupsForBindGroup(id);
+    this.invalidatePaddedBuffersForSource(id);
     const wasTrackedTexture =
       this.textureMeta.has(id) ||
       this.textureViews.has(id) ||
