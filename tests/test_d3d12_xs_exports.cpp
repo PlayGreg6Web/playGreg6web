@@ -8795,8 +8795,29 @@ void test_g84_xbox_3d_methods_hardening() {
         fx.vcall(list, XSlot::ExecuteIndirect, {I(sig), I(0), I(buf), I(0), I(0), I(0)});
         CHECK(counter(dev, xb::Counter::IndirectZeroCount) == 1);
         // Misaligned args_offset is skipped cleanly.
+        const uint64_t invalid0 = dg::work_total(dg::Work::IndirectSkipInvalidArgs);
         fx.vcall(list, XSlot::ExecuteIndirect, {I(sig), I(1), I(buf), I(2), I(0), I(0)});
         CHECK(counter(dev, xb::Counter::IndirectSkipped) == 1);
+        CHECK(dg::work_total(dg::Work::IndirectSkipInvalidArgs) == invalid0 + 1);
+
+        // Each skip is also counted by reason: no signature, and a mesh signature with no mesh pipeline bound.
+        CHECK(std::string(dg::work_name(dg::Work::IndirectSkipMeshNoPipeline)) == "indirect_skip_mesh_no_pipeline");
+        CHECK(std::string(dg::work_name(dg::Work::IndirectSkipBridgeRejected)) == "indirect_skip_bridge_rejected");
+        const uint32_t mesh_arg[4] = {dg::CommandSignature::kIndirectArgDispatchMesh, 0, 0, 0};
+        dg::GuestCommandSignatureDesc mesh_desc{12, 1, put_bytes(mesh_arg, sizeof(mesh_arg)), 0};
+        const uint64_t mesh_sig = fx.create(scene.device, Slot::CreateCommandSignature, {I(put(mesh_desc)), I(0)},
+                                            dg::IID_ID3D12CommandSignature, &result);
+        CHECK(mesh_sig != 0);
+        const uint64_t nosig0 = dg::work_total(dg::Work::IndirectSkipNoSignature);
+        const uint64_t mesh0 = dg::work_total(dg::Work::IndirectSkipMeshNoPipeline);
+        const uint64_t skipped0 = dg::work_total(dg::Work::IndirectExecutionsSkipped);
+        fx.vcall(list, XSlot::ExecuteIndirect, {I(0), I(1), I(buf), I(0), I(0), I(0)});
+        fx.vcall(list, XSlot::ExecuteIndirect, {I(mesh_sig), I(1), I(buf), I(0), I(0), I(0)});
+        CHECK(dg::work_total(dg::Work::IndirectSkipNoSignature) == nosig0 + 1);
+        CHECK(dg::work_total(dg::Work::IndirectSkipMeshNoPipeline) == mesh0 + 1);
+        CHECK(dg::work_total(dg::Work::IndirectExecutionsSkipped) == skipped0 + 2);
+        CHECK(counter(dev, xb::Counter::IndirectSkipped) == 2);
+        CHECK(counter(dev, xb::Counter::IndirectMeshSkipped) == 1);
 
         // Signatures that change views / root addresses per command are skipped and exported as work
         // counters (boot-report.json takes every Work name).
@@ -8844,7 +8865,7 @@ void test_g84_xbox_3d_methods_hardening() {
 
         xb::clear_command_list_xbox_state();
         CHECK(!xb::lookup_command_list_depth_bounds(list, &db));
-        scene.release_all({list, sig, view_sig, root_sig, buf, rt0, rt1});
+        scene.release_all({list, sig, mesh_sig, view_sig, root_sig, buf, rt0, rt1});
     }
 }
 

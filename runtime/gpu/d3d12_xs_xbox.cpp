@@ -2698,20 +2698,16 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (!usable()) {
         return;
     }
-    const auto skip = [&](xbox::Counter counter) {
+    const auto skip = [&](xbox::Counter counter, Work reason) {
         device_->count(counter);
         count_work(Work::IndirectExecutionsSkipped);
-        if (counter == xbox::Counter::IndirectVertexIndexArgsSkipped) {
-            count_work(Work::IndirectVertexIndexArgsSkipped);
-        } else if (counter == xbox::Counter::IndirectRootViewArgsSkipped) {
-            count_work(Work::IndirectRootViewArgsSkipped);
-        }
+        count_work(reason);
         device_->note_skipped_draw();
     };
     auto signature_arg = InterfaceArg<ICommandSignatureHost>::resolve(ctx.int_arg(1));
     const auto* signature = signature_arg ? static_cast<const CommandSignature*>(signature_arg.get()) : nullptr;
     if (signature == nullptr) {
-        skip(xbox::Counter::IndirectSkipped);
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipNoSignature);
         return;
     }
     bridge::IndirectExecution e;
@@ -2722,7 +2718,9 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     case CommandSignature::kIndirectArgDispatchMesh:
         // G66: the bound graphics pipeline must be an emulated mesh pipeline.
         if (graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr || !graphics_pso_->resolved()) {
-            skip(xbox::Counter::IndirectMeshSkipped);
+            skip(xbox::Counter::IndirectMeshSkipped, graphics_pso_ == nullptr || graphics_pso_->mesh() == nullptr
+                                                         ? Work::IndirectSkipMeshNoPipeline
+                                                         : Work::IndirectSkipMeshUnresolved);
             return;
         }
         e.kind = bridge::IndirectKind::DispatchMesh;
@@ -2736,12 +2734,12 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         } else if (compute_pso_ != nullptr) {
             e.kind = bridge::IndirectKind::Dispatch;
         } else {
-            skip(xbox::Counter::IndirectType105Skipped);
+            skip(xbox::Counter::IndirectType105Skipped, Work::IndirectSkipType105NoPipeline);
             return;
         }
         break;
     default:
-        skip(xbox::Counter::IndirectSkipped);
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipUnsupportedKind);
         return;
     }
     Resource* args = resource(InterfaceArg<IResourceHost>::resolve(ctx.int_arg(3)));
@@ -2764,18 +2762,20 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         for (size_t a = 0; a + 1 < sig_args.size(); ++a) {
             const CommandSignature::Arg& arg = sig_args[a];
             if (arg.type != CommandSignature::kIndirectArgConstant) {
-                skip(arg.type == CommandSignature::kIndirectArgVertexBufferView ||
-                             arg.type == CommandSignature::kIndirectArgIndexBufferView
-                         ? xbox::Counter::IndirectVertexIndexArgsSkipped
-                         : arg.type == CommandSignature::kIndirectArgCbv ||
-                                   arg.type == CommandSignature::kIndirectArgSrv ||
-                                   arg.type == CommandSignature::kIndirectArgUav
-                               ? xbox::Counter::IndirectRootViewArgsSkipped
-                               : xbox::Counter::IndirectSkipped);
+                if (arg.type == CommandSignature::kIndirectArgVertexBufferView ||
+                    arg.type == CommandSignature::kIndirectArgIndexBufferView) {
+                    skip(xbox::Counter::IndirectVertexIndexArgsSkipped, Work::IndirectVertexIndexArgsSkipped);
+                } else if (arg.type == CommandSignature::kIndirectArgCbv ||
+                           arg.type == CommandSignature::kIndirectArgSrv ||
+                           arg.type == CommandSignature::kIndirectArgUav) {
+                    skip(xbox::Counter::IndirectRootViewArgsSkipped, Work::IndirectRootViewArgsSkipped);
+                } else {
+                    skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipArgLayout);
+                }
                 return;
             }
             if (e.constant_count >= bridge::kMaxIndirectRootConstants || e.kind == bridge::IndirectKind::DispatchMesh) {
-                skip(xbox::Counter::IndirectSkipped);
+                skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipArgLayout);
                 return;
             }
             e.constants[e.constant_count++] = {arg.root_parameter, arg.dest_word, arg.num_words, work_word};
@@ -2783,12 +2783,22 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         }
         e.work_word = work_word;
     }
-    if ((signature->argument_count() != 1 && e.constant_count == 0) ||
-        signature->byte_stride() < min_stride + work_word * 4u || args == nullptr ||
-        !args->is_buffer() || (args_offset & 3u) != 0 ||
-        (count_pointer != 0 && (count == nullptr || !count->is_buffer() || (count_offset & 3u) != 0)) ||
-        (pso != nullptr && !pso->resolved()) || (graphics && rect_list_)) {
-        skip(xbox::Counter::IndirectSkipped);
+    if (signature->argument_count() != 1 && e.constant_count == 0) {
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipArgLayout);
+        return;
+    }
+    if (signature->byte_stride() < min_stride + work_word * 4u || args == nullptr || !args->is_buffer() ||
+        (args_offset & 3u) != 0 ||
+        (count_pointer != 0 && (count == nullptr || !count->is_buffer() || (count_offset & 3u) != 0))) {
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipInvalidArgs);
+        return;
+    }
+    if (pso != nullptr && !pso->resolved()) {
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipPipelineUnresolved);
+        return;
+    }
+    if (graphics && rect_list_) {
+        skip(xbox::Counter::IndirectSkipped, Work::IndirectSkipRectList);
         return;
     }
     e.max_count = static_cast<uint32_t>(ctx.int_arg(2));
@@ -2811,7 +2821,8 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (!executed) {
         skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped
              : signature->work_type() == CommandSignature::kIndirectArgXbox105 ? xbox::Counter::IndirectType105Skipped
-                                                                              : xbox::Counter::IndirectSkipped);
+                                                                              : xbox::Counter::IndirectSkipped,
+             Work::IndirectSkipBridgeRejected);
         return;
     }
     device_->count(xbox::Counter::IndirectExecuted);

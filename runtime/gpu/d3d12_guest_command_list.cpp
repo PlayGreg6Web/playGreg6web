@@ -47,6 +47,16 @@ const char* work_name(Work w) {
     case Work::IndirectExecutionsEmitted: return "indirect_executions_emitted";
     case Work::IndirectVertexIndexArgsSkipped: return "indirect_vertex_index_args_skipped";
     case Work::IndirectRootViewArgsSkipped: return "indirect_root_view_args_skipped";
+    case Work::IndirectSkipNoSignature: return "indirect_skip_no_signature";
+    case Work::IndirectSkipUnsupportedKind: return "indirect_skip_unsupported_kind";
+    case Work::IndirectSkipMeshNoPipeline: return "indirect_skip_mesh_no_pipeline";
+    case Work::IndirectSkipMeshUnresolved: return "indirect_skip_mesh_unresolved";
+    case Work::IndirectSkipType105NoPipeline: return "indirect_skip_type105_no_pipeline";
+    case Work::IndirectSkipArgLayout: return "indirect_skip_arg_layout";
+    case Work::IndirectSkipPipelineUnresolved: return "indirect_skip_pipeline_unresolved";
+    case Work::IndirectSkipRectList: return "indirect_skip_rect_list";
+    case Work::IndirectSkipInvalidArgs: return "indirect_skip_invalid_args";
+    case Work::IndirectSkipBridgeRejected: return "indirect_skip_bridge_rejected";
     case Work::TextureUploads: return "texture_uploads";
     case Work::TextureSyncViewSkips: return "texture_sync_view_skips";
     case Work::TextureSyncViewTracked: return "texture_sync_view_tracked";

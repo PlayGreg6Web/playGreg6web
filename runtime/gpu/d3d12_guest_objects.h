@@ -1928,6 +1928,18 @@ enum class Work : size_t {
     IndirectExecutionsEmitted,  // G66: draws / indexed draws / dispatches through the clamp pass
     IndirectVertexIndexArgsSkipped,  // ... signatures changing vertex / index buffer views per command (also counted in ...Skipped)
     IndirectRootViewArgsSkipped,     // ... signatures setting root CBV / SRV / UAV addresses per command (also counted in ...Skipped)
+    // Indirect executions skipped, by reason (each is also counted in IndirectExecutionsSkipped; the two arg
+    // counters above are the remaining reasons).
+    IndirectSkipNoSignature,         // no command signature object
+    IndirectSkipUnsupportedKind,     // signature work argument is not draw / indexed draw / dispatch / mesh / type 105
+    IndirectSkipMeshNoPipeline,      // mesh signature (or type 105) without an emulated mesh pipeline bound
+    IndirectSkipMeshUnresolved,      // ... with a mesh pipeline bound that did not resolve (no compute translation)
+    IndirectSkipType105NoPipeline,   // type 105 signature with neither a mesh nor a compute pipeline bound
+    IndirectSkipArgLayout,           // other per-command arguments, or too many / mesh root-constant arguments
+    IndirectSkipPipelineUnresolved,  // bound pipeline state did not resolve
+    IndirectSkipRectList,            // graphics execution with a rectangle-list topology
+    IndirectSkipInvalidArgs,         // stride, argument / count buffer or offset not usable
+    IndirectSkipBridgeRejected,      // the state bridge did not emit it (missing bindings, no shader module, ...)
     TextureUploads,
     TextureSyncViewSkips,    // sync skipped: view-backed range, no page written since the last full check
     TextureSyncViewTracked,  // sync of a wholly view-backed range (skipped or not)
