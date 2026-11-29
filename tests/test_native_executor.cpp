@@ -4222,6 +4222,177 @@ void test_destroyed_texture_leaves_caches() {
 
 // Over the bind group budget (PG6_BIND_GROUP_BUDGET), groups not bound for a few frames lose their Dawn object
 // and are rebuilt from the journal when the stream binds them again: the dispatches still see their buffers.
+// What CreateBindGroup2 resolves (Dawn entries, the aliasing registry, usage records, the remap descriptor),
+// pinned for representative groups: real and dummy buffers (dynamic, storage, past the end, under minBindingSize),
+// explicit / default / storage / sample-type-mismatched / depth views, plain and comparison samplers, entries out
+// of binding order, a binding above 255 and a duplicate binding. PG6_PRINT_BG_DIGESTS=1 prints the digests.
+void test_bind_group_resolution_unchanged(NativeExecutor& ex) {
+    using T = GpuBindingLayoutType;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(9201, GpuBufferUsage::Uniform | GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 4096);
+    setup.create_buffer(9202, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, 1024);
+    setup.create_buffer(9203, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 512);
+    auto tex = [&](uint32_t id, uint32_t usage, uint8_t format, uint32_t mips) {
+        GpuCreateTexture2Payload ct = texture2(id, 64, 64, usage, format);
+        ct.mip_levels = mips;
+        emit(setup, GpuOpcode::CreateTexture2, bytes_of(ct));
+    };
+    tex(9301, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22, 4);
+    tex(9302, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding, 16, 1);
+    tex(9303, GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment, 48, 1);
+    tex(9304, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding, 22, 2);
+    for (uint32_t i = 0; i < 2; ++i) {
+        GpuCreateSampler2Payload sp;
+        std::memset(&sp, 0, sizeof sp);
+        sp.id = 9401 + i;
+        sp.max_anisotropy = 1;
+        sp.lod_max_clamp = 32.0f;
+        sp.compare = static_cast<uint8_t>(i);  // 9402: a comparison sampler
+        emit(setup, GpuOpcode::CreateSampler2, bytes_of(sp));
+    }
+    const uint32_t fs = GpuShaderStageBits::Fragment, cs = GpuShaderStageBits::Compute;
+    std::vector<GpuBindGroupLayoutEntry> le = {
+        layout_entry(0, fs, T::Buffer, 0),       layout_entry(1, fs, T::Buffer, 0),
+        layout_entry(2, cs, T::Buffer, 1),       layout_entry(3, cs, T::Buffer, 2),
+        layout_entry(4, fs, T::Texture, 0, 2),   layout_entry(5, fs, T::Texture, 3, 2),
+        layout_entry(6, fs, T::Sampler, 0),      layout_entry(7, fs, T::Sampler, 2),
+        layout_entry(8, cs, T::StorageTexture, 0, 2), layout_entry(9, fs, T::Texture, 0, 2),
+        layout_entry(10, fs, T::Buffer, 0),      layout_entry(11, fs, T::Texture, 0, 2),
+        layout_entry(12, fs, T::Texture, 0, 2),  layout_entry(300, fs, T::Buffer, 0)};
+    le[0].min_binding_size = 64;
+    le[1].flags = GpuBindGroupLayoutEntryFlags::HasDynamicOffset;
+    le[8].storage_format = 16;
+    std::vector<uint8_t> bgl;
+    append(bgl, GpuCreateBindGroupLayoutPayload{9501, static_cast<uint32_t>(le.size()), 0, 0, 0});
+    for (const auto& e : le) append(bgl, e);
+    emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+    run(ex, setup);
+
+    using R = GpuBindResourceType;
+    auto buf = [](uint32_t binding, uint32_t id, uint64_t offset, uint64_t size) {
+        GpuBindGroupEntry2 e = bg_entry(binding, R::Buffer, id);
+        e.offset = offset;
+        e.size = size;
+        return e;
+    };
+    auto view = [](uint32_t binding, uint32_t id, uint8_t format, uint16_t base_mip, uint16_t mips) {
+        GpuBindGroupEntry2 e = bg_entry(binding, R::TextureView, id);
+        e.view.format = format;
+        e.view.dimension = format ? 2 : 0;
+        e.view.base_mip_level = base_mip;
+        e.view.mip_level_count = mips;
+        e.view.array_layer_count = format ? 1 : 0;
+        return e;
+    };
+    std::vector<GpuBindGroupEntry2> all = {
+        buf(0, 9202, 256, 128),          buf(1, 9201, 512, 256),       buf(2, 9201, 1024, 1024),
+        buf(3, 9203, 0, 0),              view(4, 9301, 22, 1, 2),      view(5, 9301, 22, 0, 1),
+        bg_entry(6, R::Sampler, 9401),   bg_entry(7, R::Sampler, 9402), view(8, 9302, 16, 0, 1),
+        view(9, 9301, 0, 0, 0),          bg_entry(10, R::Buffer, 0),   view(11, 9303, 0, 0, 0),
+        view(12, 9304, 22, 1, 1),        buf(300, 9202, 0, 0)};
+    gpu::CommandEncoder groups;
+    create_bind_group(groups, 9601, 9501, all);
+    std::vector<GpuBindGroupEntry2> rev(all.rbegin(), all.rend());
+    rev.back() = buf(0, 9202, 4096, 64);  // past the end: a dummy
+    rev[rev.size() - 2] = buf(1, 9202, 992, 0);
+    create_bind_group(groups, 9602, 9501, rev);
+    std::vector<GpuBindGroupEntry2> small = all;
+    small[0] = buf(0, 9202, 1000, 0);  // 24 bytes left under minBindingSize 64: a dummy
+    small[2] = buf(2, 9203, 256, 0);
+    create_bind_group(groups, 9603, 9501, small);
+    std::vector<GpuBindGroupEntry2> dup = all;
+    dup[1].binding = 0;  // duplicate binding: rejected
+    create_bind_group(groups, 9604, 9501, dup);
+    run(ex, groups);
+    ex.wait_idle();
+    const bool print = std::getenv("PG6_PRINT_BG_DIGESTS") != nullptr;
+    const char* const want[4] = {
+        "group\n"
+        "info: [0:b9202@256+128,-,-] [1:b9201@512+256,-,-] [2:b9201@1024+1024,-,-] [3:b9203@0+512,-,-] [4:-@0"
+        "+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s9401] [7:-@0+w"
+        "hole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+whole,-,-] [11"
+        ":-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@0+1024,-,-] bu"
+        "f(0 b9202 256+128 w0 d-1 e0) buf(1 b9201 512+256 w0 d0 e1) buf(2 b9201 1024+1024 w1 d-1 e2) buf(3 b9"
+        "203 0+512 w0 d-1 e3) buf(300 b9202 0+1024 w0 d-1 e13) tex(e4 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp"
+        "0) tex(e8 w1 t9302/default) tex(e9 w0 t9301/default) tex(e12 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp"
+        "0)\n"
+        "usage: any_writable 1 [0:b9202@256+128,-,-] [1:b9201@512+256,-,-] [2:b9201@1024+1024,-,-] [3:b9203@0"
+        "+512,-,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-"
+        ",s9401] [7:-@0+whole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@"
+        "0+whole,-,-] [11:-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b920"
+        "2@0+1024,-,-] use(e1 k0 tex0 512+256 d0 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e"
+        "2 k2 tex0 1024+1024 d-1 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e3 k1 tex0 0+512 "
+        "d-1 mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e8 k5 tex1 0+0 d-1 mip0+1 layer0+1 a3"
+        " min0)src(- 14/14 64x64x1 vd2 c1 t1) use(e12 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x"
+        "64x1 vd2 c1 t1)\n"
+        "desc: res(0 k0 bu72 tu- f- vd- ms- cmp- 256+128/1024 dyn0:0)h(b9202,-,-) res(1 k0 bu196 tu- f- vd- m"
+        "s- cmp- 512+256/4096 dyn1:0)h(b9201,-,-) res(2 k2 bu196 tu- f- vd- ms- cmp- 1024+1024/4096 dyn0:0)h("
+        "b9201,-,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-) res(4 k3 bu- tu6 f22 vd2 m"
+        "s0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-) res(6 k5 bu- tu- f- vd- ms- cmp0 0"
+        "+0/0 dyn0:0)h(-,-,s9401) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h(-,-,s9402) res(8 k4 bu- tu1"
+        "2 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/default,- tex_use) res(9 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0"
+        " dyn0:0)h(-,t9301/default,-) res(12 k3 bu- tu12 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9304/mip1+1/layer"
+        "0+1/dim2/fmt22/asp0,- tex_use) res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1024 dyn0:0)h(b9202,-,-) twin"
+        "(t9303)",
+        "group invalid\n"
+        "info: [300:b9202@0+1024,-,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [11:-@0+whole,ot"
+        "her,-] [10:other@0+whole,-,-] [9:-@0+whole,t9301/default,-] [8:-@0+whole,t9302/default,-] [7:-@0+who"
+        "le,-,s9402] [6:-@0+whole,-,s9401] [5:-@0+whole,other,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt2"
+        "2/asp0,-] [3:b9203@0+512,-,-] [2:b9201@1024+1024,-,-] [1:b9202@992+32,-,-] [0:other@0+whole,-,-] buf"
+        "(300 b9202 0+1024 w0 d-1 e0) buf(3 b9203 0+512 w0 d-1 e10) buf(2 b9201 1024+1024 w1 d-1 e11) buf(1 b"
+        "9202 992+32 w0 d0 e12) tex(e1 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp0) tex(e4 w0 t9301/default) tex"
+        "(e5 w1 t9302/default) tex(e9 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp0)\n"
+        "usage: any_writable 1 [300:b9202@0+1024,-,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] "
+        "[11:-@0+whole,other,-] [10:other@0+whole,-,-] [9:-@0+whole,t9301/default,-] [8:-@0+whole,t9302/defau"
+        "lt,-] [7:-@0+whole,-,s9402] [6:-@0+whole,-,s9401] [5:-@0+whole,other,-] [4:-@0+whole,t9301/mip1+2/la"
+        "yer0+1/dim2/fmt22/asp0,-] [3:b9203@0+512,-,-] [2:b9201@1024+1024,-,-] [1:b9202@992+32,-,-] [0:other@"
+        "0+whole,-,-] use(e1 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x64x1 vd2 c1 t1) use(e5 k5"
+        " tex1 0+0 d-1 mip0+1 layer0+1 a3 min0)src(- 14/14 64x64x1 vd2 c1 t1) use(e10 k1 tex0 0+512 d-1 mip0+"
+        "1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e11 k2 tex0 1024+1024 d-1 mip0+1 layer0+1 a1 m"
+        "in0)src(b9201 0/0 1x1x1 vd2 c1 t0)\n"
+        "desc: res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1024 dyn0:0)h(b9202,-,-) res(12 k3 bu- tu12 f22 vd2 ms"
+        "0 cmp- 0+0/0 dyn0:0)h(-,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,- tex_use) res(9 k3 bu- tu6 f22 vd2 ms"
+        "0 cmp- 0+0/0 dyn0:0)h(-,t9301/default,-) res(8 k4 bu- tu12 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/d"
+        "efault,- tex_use) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h(-,-,s9402) res(6 k5 bu- tu- f- vd-"
+        " ms- cmp0 0+0/0 dyn0:0)h(-,-,s9401) res(4 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/"
+        "layer0+1/dim2/fmt22/asp0,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-) res(2 k2 "
+        "bu196 tu- f- vd- ms- cmp- 1024+1024/4096 dyn0:0)h(b9201,-,-) res(1 k0 bu72 tu- f- vd- ms- cmp- 992+0"
+        "/1024 dyn1:0)h(b9202,-,-) twin(t9303)",
+        "group\n"
+        "info: [0:other@0+whole,-,-] [1:b9201@512+256,-,-] [2:b9203@256+256,-,-] [3:b9203@0+512,-,-] [4:-@0+w"
+        "hole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s9401] [7:-@0+who"
+        "le,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+whole,-,-] [11:-"
+        "@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@0+1024,-,-] buf("
+        "1 b9201 512+256 w0 d0 e1) buf(2 b9203 256+256 w1 d-1 e2) buf(3 b9203 0+512 w0 d-1 e3) buf(300 b9202 "
+        "0+1024 w0 d-1 e13) tex(e4 w0 t9301/mip1+2/layer0+1/dim2/fmt22/asp0) tex(e8 w1 t9302/default) tex(e9 "
+        "w0 t9301/default) tex(e12 w0 t9304/mip1+1/layer0+1/dim2/fmt22/asp0)\n"
+        "usage: any_writable 1 [0:other@0+whole,-,-] [1:b9201@512+256,-,-] [2:b9203@256+256,-,-] [3:b9203@0+5"
+        "12,-,-] [4:-@0+whole,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-] [5:-@0+whole,other,-] [6:-@0+whole,-,s"
+        "9401] [7:-@0+whole,-,s9402] [8:-@0+whole,t9302/default,-] [9:-@0+whole,t9301/default,-] [10:other@0+"
+        "whole,-,-] [11:-@0+whole,other,-] [12:-@0+whole,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,-] [300:b9202@"
+        "0+1024,-,-] use(e1 k0 tex0 512+256 d0 mip0+1 layer0+1 a1 min0)src(b9201 0/0 1x1x1 vd2 c1 t0) use(e2 "
+        "k2 tex0 256+256 d-1 mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e3 k1 tex0 0+512 d-1 "
+        "mip0+1 layer0+1 a1 min0)src(b9203 0/0 1x1x1 vd2 c1 t0) use(e8 k5 tex1 0+0 d-1 mip0+1 layer0+1 a3 min"
+        "0)src(- 14/14 64x64x1 vd2 c1 t1) use(e12 k3 tex1 0+0 d-1 mip1+1 layer0+1 a3 min0)src(- 22/22 64x64x1"
+        " vd2 c1 t1)\n"
+        "desc: res(1 k0 bu196 tu- f- vd- ms- cmp- 512+256/4096 dyn1:0)h(b9201,-,-) res(2 k2 bu132 tu- f- vd- "
+        "ms- cmp- 256+0/512 dyn0:0)h(b9203,-,-) res(3 k1 bu132 tu- f- vd- ms- cmp- 0+0/512 dyn0:0)h(b9203,-,-"
+        ") res(4 k3 bu- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/mip1+2/layer0+1/dim2/fmt22/asp0,-) res(6 "
+        "k5 bu- tu- f- vd- ms- cmp0 0+0/0 dyn0:0)h(-,-,s9401) res(7 k5 bu- tu- f- vd- ms- cmp1 0+0/0 dyn0:0)h"
+        "(-,-,s9402) res(8 k4 bu- tu12 f16 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9302/default,- tex_use) res(9 k3 bu"
+        "- tu6 f22 vd2 ms0 cmp- 0+0/0 dyn0:0)h(-,t9301/default,-) res(12 k3 bu- tu12 f22 vd2 ms0 cmp- 0+0/0 d"
+        "yn0:0)h(-,t9304/mip1+1/layer0+1/dim2/fmt22/asp0,- tex_use) res(300 k0 bu72 tu- f- vd- ms- cmp- 0+0/1"
+        "024 dyn0:0)h(b9202,-,-) twin(t9303)",
+        "none",
+    };
+    for (uint32_t i = 0; i < 4; ++i) {
+        const std::string got = ex.debug_describe_bind_group(9601 + i);
+        if (print) std::printf("digest %u:\n%s\n", 9601 + i, got.c_str());
+        if (got != want[i]) std::fprintf(stderr, "bind group %u resolved to:\n%s\n", 9601 + i, got.c_str());
+        CHECK(got == want[i]);
+    }
+}
+
 void test_bind_group_budget() {
 #ifdef _WIN32
     _putenv_s("PG6_BIND_GROUP_BUDGET", "4");
@@ -6392,6 +6563,7 @@ int main() {
     test_show_target_bad_option();
     test_destroyed_texture_leaves_caches();
     test_bind_group_budget();
+    test_bind_group_resolution_unchanged(*ex);
     test_dump_targets();
     test_present_plane_composition();
     test_dispatch_clamp_and_removed_reason();

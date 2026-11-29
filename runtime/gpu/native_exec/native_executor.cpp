@@ -553,7 +553,14 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
-    std::unordered_map<uint64_t, wgpu::TextureView> views;
+    std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
+    // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
+    struct TwinView {
+        uint32_t slot = 0;  // DepthRead index, or kDepthReadCount for the norm16 twin
+        wgpu::TextureViewDescriptor desc;
+        wgpu::TextureView view;
+    };
+    std::vector<TwinView> twin_views;
     // Depth twins (color copies of the depth plane bound where a layout entry cannot take a depth
     // view, see depth_twin below): each refreshed when depth_gen moved past its slot's gen.
     std::array<TwinSlot, kDepthReadCount> twins;  // indexed by DepthRead (Twin* kinds only)
@@ -894,6 +901,34 @@ struct NativeExecutor::Impl {
 
     std::unordered_map<uint32_t, BufferEntry> buffers;
     std::unordered_map<uint32_t, TextureEntry> textures;
+    // Bind group creation looks every entry's resource up by id: a direct-mapped cache of the map nodes
+    // (stable addresses until erased) skips the hash chain. Every erase / clear of the map drops the id.
+    template <class V>
+    struct IdCache {
+        struct Slot {
+            uint32_t id = 0;
+            V* entry = nullptr;
+        };
+        static constexpr uint32_t kSlots = 4096;
+        std::array<Slot, kSlots> slots{};
+        static uint32_t slot_of(uint32_t id) { return (id * 0x9E3779B1u) >> 20; }
+        V* find(std::unordered_map<uint32_t, V>& map, uint32_t id) {
+            Slot& s = slots[slot_of(id)];
+            if (s.entry && s.id == id) return s.entry;
+            auto it = map.find(id);
+            if (it == map.end()) return nullptr;
+            s.id = id;
+            s.entry = &it->second;
+            return s.entry;
+        }
+        void drop(uint32_t id) {
+            Slot& s = slots[slot_of(id)];
+            if (s.id == id) s = Slot{};
+        }
+        void clear() { slots.fill(Slot{}); }
+    };
+    IdCache<BufferEntry> buffer_ids;
+    IdCache<TextureEntry> texture_ids;
     // ClearTexture (clear_model.h): textures whose zeroing is encoded at the start of the next
     // encoder that is submitted (or flushed before a write that needs it).
     std::unordered_map<uint32_t, PendingClear> pending_clears;
@@ -3081,6 +3116,8 @@ struct NativeExecutor::Impl {
         remap = RemapState{};
         buffers.clear();
         textures.clear();
+        buffer_ids.clear();
+        texture_ids.clear();
         samplers.clear();
         shaders.clear();
         bgls.clear();
@@ -4295,11 +4332,13 @@ struct NativeExecutor::Impl {
             retired_buf.add(it->second.buffer);
             ++stats.buffers_destroyed;
             buffers.erase(it);
+            buffer_ids.drop(id);
         }
         if (auto it = textures.find(id); it != textures.end()) {
             retire_texture(it->second);
             ++stats.textures_destroyed;
             textures.erase(it);
+            texture_ids.drop(id);
         }
         pending_clears.erase(id);
         samplers.erase(id);
@@ -5229,6 +5268,7 @@ struct NativeExecutor::Impl {
                         uint32_t samples, uint32_t usage, uint8_t dimension, uint8_t format,
                         const std::vector<uint8_t>& requested_views) {
         textures.erase(id);
+        texture_ids.drop(id);
         pending_clears.erase(id);  // a new texture is zero already
         std::vector<uint8_t> view_formats;
         uint8_t eff_format = format;
@@ -5518,7 +5558,25 @@ struct NativeExecutor::Impl {
 
     wgpu::TextureView depth_twin_view(TextureEntry& t, DepthRead k, const GpuTextureViewDesc& d) {
         const wgpu::TextureViewDescriptor vd = twin_view_desc(t, twin_format(k), d, "depth twin view");
-        return t.twins[static_cast<size_t>(k)].tex.CreateView(&vd);
+        return twin_view(t, static_cast<uint32_t>(k), t.twins[static_cast<size_t>(k)].tex, vd);
+    }
+
+    // A twin's view for a bind group: made once per (twin, descriptor); a twin texture lives as long as its
+    // texture entry. No label (twin_view_desc sets none) and no chained structs, so the fields are the view.
+    wgpu::TextureView twin_view(TextureEntry& t, uint32_t slot, const wgpu::Texture& twin,
+                                const wgpu::TextureViewDescriptor& vd) {
+        auto same = [&](const wgpu::TextureViewDescriptor& a) {
+            return a.format == vd.format && a.dimension == vd.dimension && a.baseMipLevel == vd.baseMipLevel &&
+                   a.mipLevelCount == vd.mipLevelCount && a.baseArrayLayer == vd.baseArrayLayer &&
+                   a.arrayLayerCount == vd.arrayLayerCount && a.aspect == vd.aspect && a.usage == vd.usage;
+        };
+        for (const TextureEntry::TwinView& tv : t.twin_views)
+            if (tv.slot == slot && same(tv.desc)) return tv.view;
+        wgpu::TextureView v = twin.CreateView(&vd);
+        if (!v) return v;
+        if (t.twin_views.size() >= 64) t.twin_views.erase(t.twin_views.begin());
+        t.twin_views.push_back(TextureEntry::TwinView{slot, vd, v});
+        return v;
     }
 
     wgpu::RenderPipeline depth_copy_pipeline_for(DepthRead k, uint8_t src_format) {
@@ -5840,8 +5898,8 @@ struct NativeExecutor::Impl {
                              (uint64_t{base_layer & 0xff} << 56);
         const uint64_t key2 = key ^ (uint64_t{layer_count} * 0x9E3779B97F4A7C15ull) ^
                               (uint64_t{base_layer >> 8} * 0xC2B2AE3D27D4EB4Full);
-        auto vit = t.views.find(key2);
-        if (vit != t.views.end()) return vit->second;
+        for (const auto& [k, v] : t.views)
+            if (k == key2) return v;
         wgpu::TextureViewDescriptor vd{};
         if (fmt) vd.format = wgpu_format(fmt);
         if (dim) vd.dimension = wgpu_view_dim(dim);
@@ -5869,7 +5927,7 @@ struct NativeExecutor::Impl {
         wgpu::TextureView v = t.texture.CreateView(&vd);
         record_view_meta(v, t.texture, &vd);
         if (t.views.size() >= 64) t.views.erase(t.views.begin());
-        t.views[key2] = v;
+        t.views.emplace_back(key2, v);
         return v;
     }
 
@@ -7292,15 +7350,24 @@ struct NativeExecutor::Impl {
     // Records the buffer bindings of a created group (pick(i, info) fills the writable / dynamic facts and says
     // whether entry i is a real buffer binding).
     // tex_writable[i] != 0: entry i is a writable storage texture (empty: none known).
+    // `entries` by value: a caller that has no further use for its entries moves them in (no handle copies).
     template <class Pick>
     void register_bg_info(const wgpu::BindGroup& g, const wgpu::BindGroupLayout& layout,
-                          const std::vector<wgpu::BindGroupEntry>& wes, Pick pick,
+                          std::vector<wgpu::BindGroupEntry> entries, Pick pick,
                           const std::vector<uint8_t>& tex_writable = {}) {
         if (!g) return;
         auto info = std::make_shared<BgInfo>();
         info->group = g;
         info->layout = layout;
-        info->entries = wes;
+        info->entries = std::move(entries);
+        const std::vector<wgpu::BindGroupEntry>& wes = info->entries;
+        size_t buffer_entries = 0, view_entries = 0;
+        for (const wgpu::BindGroupEntry& e : wes) {
+            buffer_entries += e.buffer ? 1 : 0;
+            view_entries += e.textureView ? 1 : 0;
+        }
+        info->bufs.reserve(buffer_entries);
+        info->texs.reserve(view_entries);
         for (size_t i = 0; i < wes.size(); ++i) {
             if (wes[i].textureView) {
                 auto mit = view_meta.find(wes[i].textureView.Get());
@@ -7345,6 +7412,123 @@ struct NativeExecutor::Impl {
         return twin;
     }
 
+    // debug_describe_bind_group: what a v2 group resolved to, with every handle named by the stream id it
+    // belongs to (b/t/s<id>; a texture view adds its range and format) or `other` (a dummy, a twin).
+    std::string describe_bind_group(uint32_t id) const {
+        auto name_buffer = [&](WGPUBuffer b) -> std::string {
+            if (!b) return "-";
+            for (const auto& [bid, be] : buffers)
+                if (be.buffer.Get() == b) return "b" + std::to_string(bid);
+            return "other";
+        };
+        auto name_view = [&](WGPUTextureView v) -> std::string {
+            if (!v) return "-";
+            std::string tex = "other";
+            for (const auto& [tid, te] : textures) {
+                if (te.default_view.Get() == v) return "t" + std::to_string(tid) + "/default";
+                for (const auto& [k, tv] : te.views)
+                    if (tv.Get() == v) tex = "t" + std::to_string(tid);
+            }
+            auto mit = view_meta.find(v);
+            if (mit == view_meta.end()) return tex;
+            const TexViewMeta& m = mit->second;
+            return tex + "/mip" + std::to_string(m.base_mip) + "+" + std::to_string(m.mip_count) + "/layer" +
+                   std::to_string(m.base_layer) + "+" + std::to_string(m.layer_count) + "/dim" +
+                   std::to_string(static_cast<int>(m.dim)) + "/fmt" + std::to_string(static_cast<int>(m.fmt)) + "/asp" +
+                   std::to_string(static_cast<int>(m.aspect));
+        };
+        auto name_sampler = [&](WGPUSampler s) -> std::string {
+            if (!s) return "-";
+            for (const auto& [sid, sm] : samplers)
+                if (sm.Get() == s) return "s" + std::to_string(sid);
+            return "other";
+        };
+        auto entry_text = [&](const wgpu::BindGroupEntry& e) {
+            return std::to_string(e.binding) + ":" + name_buffer(e.buffer.Get()) + "@" + std::to_string(e.offset) + "+" +
+                   (e.size == wgpu::kWholeSize ? std::string("whole") : std::to_string(e.size)) + "," +
+                   name_view(e.textureView.Get()) + "," + name_sampler(e.sampler.Get());
+        };
+        std::string o;
+        auto git = bind_groups.find(id);
+        if (git == bind_groups.end()) return "none";
+        o += git->second ? "group" : "no-group";
+        if (invalid_bind_group_ids.count(id)) o += " invalid";
+        if (git->second) {
+            auto iit = bg_infos.find(git->second.Get());
+            if (iit != bg_infos.end() && iit->second) {
+                const BgInfo& bi = *iit->second;
+                o += "\ninfo:";
+                for (const auto& e : bi.entries) o += " [" + entry_text(e) + "]";
+                for (const auto& b : bi.bufs)
+                    o += " buf(" + std::to_string(b.binding) + " " + name_buffer(b.buffer.Get()) + " " + std::to_string(b.offset) +
+                         "+" + std::to_string(b.size) + " w" + std::to_string(b.writable) + " d" + std::to_string(b.dyn_rank) +
+                         " e" + std::to_string(b.entry) + ")";
+                for (const auto& t : bi.texs)
+                    o += " tex(e" + std::to_string(t.entry) + " w" + std::to_string(t.writable) + " " +
+                         name_view(t.meta.view.Get()) + ")";
+            }
+        }
+        if (auto uit = bg_usage.find(id); uit != bg_usage.end() && uit->second) {
+            const BgUsage& u = *uit->second;
+            o += "\nusage: any_writable " + std::to_string(u.m.any_writable);
+            for (const auto& e : u.entries) o += " [" + entry_text(e) + "]";
+            for (size_t i = 0; i < u.m.uses.size(); ++i) {
+                const ResUse& r = u.m.uses[i];
+                o += " use(e" + std::to_string(r.entry) + " k" + std::to_string(static_cast<int>(r.kind)) + " tex" +
+                     std::to_string(r.texture) + " " + std::to_string(r.offset) + "+" + std::to_string(r.size) + " d" +
+                     std::to_string(r.dyn_index) + " mip" + std::to_string(r.mip_base) + "+" + std::to_string(r.mip_count) +
+                     " layer" + std::to_string(r.layer_base) + "+" + std::to_string(r.layer_count) + " a" +
+                     std::to_string(r.aspects) + " min" + std::to_string(r.min_size) + ")";
+                if (i < u.src.size()) {
+                    const BgSnapSrc& s = u.src[i];
+                    o += "src(" + name_buffer(s.buffer.Get()) + " " + std::to_string(static_cast<int>(s.tex_format)) + "/" +
+                         std::to_string(static_cast<int>(s.view_format)) + " " + std::to_string(s.width) + "x" +
+                         std::to_string(s.height) + "x" + std::to_string(s.depth) + " vd" + std::to_string(s.view_dim) +
+                         " c" + std::to_string(s.copyable) + " t" + std::to_string(s.texture ? 1 : 0) + ")";
+                }
+            }
+        }
+        if (auto dit = bg_descs.find(id); dit != bg_descs.end() && dit->second) {
+            const BgDesc& d = *dit->second;
+            o += "\ndesc:";
+            for (size_t i = 0; i < d.model.size(); ++i) {
+                const RemapResource& r = d.model[i];
+                o += " res(" + std::to_string(r.binding) + " k" + std::to_string(static_cast<int>(r.kind)) + " bu" +
+                     (r.buffer_usage ? std::to_string(*r.buffer_usage) : "-") + " tu" +
+                     (r.texture_usage ? std::to_string(*r.texture_usage) : "-") + " f" +
+                     (r.format ? std::to_string(*r.format) : "-") + " vd" + (r.view_dim ? std::to_string(*r.view_dim) : "-") +
+                     " ms" + (r.multisampled ? std::to_string(*r.multisampled) : "-") + " cmp" +
+                     (r.comparison ? std::to_string(*r.comparison) : "-") + " " + std::to_string(r.buffer_offset) + "+" +
+                     std::to_string(r.buffer_size) + "/" + std::to_string(r.buffer_total) + " dyn" +
+                     std::to_string(r.has_dynamic_offset) + ":" + std::to_string(r.dynamic_offset_index) + ")";
+                if (i < d.handles.size()) {
+                    const BgHandles& hd = d.handles[i];
+                    o += "h(" + name_buffer(hd.buffer.Get()) + "," + name_view(hd.view.Get()) + "," +
+                         name_sampler(hd.sampler.Get()) + (hd.tex_use ? " tex_use" : "") + ")";
+                }
+            }
+            for (uint32_t t : d.twin_texs) o += " twin(t" + std::to_string(t) + ")";
+        }
+        return o;
+    }
+
+    // A bind group entry being resolved (create_bind_group2).
+    struct BgPending {
+        uint32_t binding = 0;
+        wgpu::Buffer buffer;
+        uint64_t offset = 0, size = wgpu::kWholeSize;
+        wgpu::Sampler sampler;
+        wgpu::TextureView view;
+        bool real_buffer = false, writable = false;  // a real (non-dummy) buffer, bound to a read-write storage entry
+        bool tex_writable = false;                   // a real texture view bound to a writable storage-texture entry
+        int dyn_rank = -1;
+    };
+    struct BgScratch {
+        std::vector<BgPending> entries;
+        std::vector<uint32_t> dyn_bindings;
+        std::vector<uint8_t> tex_w;
+    } bg_scratch;
+
     bool create_bind_group2(const Packet& p) {
         if (p.payload_bytes < 16) return false;
         const auto h = read_payload<GpuCreateBindGroup2Payload>(p);
@@ -7352,19 +7536,16 @@ struct NativeExecutor::Impl {
         auto lit = bgls.find(h.layout_id);
         if (lit == bgls.end()) return fail("bind group " + std::to_string(h.id) + ": unknown bind group layout");
         const BglEntry& rec = lit->second;
-        struct Pending {
-            uint32_t binding;
-            wgpu::Buffer buffer;
-            uint64_t offset = 0, size = wgpu::kWholeSize;
-            wgpu::Sampler sampler;
-            wgpu::TextureView view;
-            bool real_buffer = false, writable = false;  // a real (non-dummy) buffer, bound to a read-write storage entry
-            bool tex_writable = false;                   // a real texture view bound to a writable storage-texture entry
-            int dyn_rank = -1;
-        };
-        // Sized up front: no reallocation (and no copy of the entries' Dawn handles) while they are filled.
-        std::vector<Pending> entries;
+        // Scratch kept across groups (create_bind_group2 never runs nested): no per-group allocation for
+        // the pending entries, the dynamic bindings or the writable-texture flags.
+        std::vector<BgPending>& entries = bg_scratch.entries;
+        entries.clear();
         entries.reserve(h.entry_count);
+        // The handles leave the scratch with the call (a destroyed resource is not kept alive by it).
+        struct ClearOnExit {
+            std::vector<BgPending>& v;
+            ~ClearOnExit() { v.clear(); }
+        } clear_on_exit{entries};
         auto desc = std::make_shared<BgDesc>();
         desc->model.reserve(h.entry_count);
         desc->handles.reserve(h.entry_count);
@@ -7373,17 +7554,34 @@ struct NativeExecutor::Impl {
         std::vector<BgSnapSrc> use_src;
         use_src.reserve(h.entry_count);
         // dynamicOffsetIndicesForLayoutEntries: the rank of a dynamic-offset buffer binding
-        std::vector<uint32_t> dyn_bindings;
+        std::vector<uint32_t>& dyn_bindings = bg_scratch.dyn_bindings;
+        dyn_bindings.clear();
         for (const LayoutEntry& x : rec.entries)
             if (x.kind == 0 && x.dynamic) dyn_bindings.push_back(x.binding);
         std::sort(dyn_bindings.begin(), dyn_bindings.end());
+        // The layout's leading entries in strictly increasing binding order: entry i of that run is the first
+        // (the one a scan finds) with its binding.
+        size_t ordered = rec.entries.empty() ? 0 : 1;
+        while (ordered < rec.entries.size() && rec.entries[ordered].binding > rec.entries[ordered - 1].binding) ++ordered;
+        // Bindings seen so far (duplicates): a bit per binding below 256, a scan of the entries above.
+        uint64_t seen[4] = {};
         for (uint32_t i = 0; i < h.entry_count; ++i) {
             const auto e = read_payload<GpuBindGroupEntry2>(p, 16 + size_t{i} * 48);
-            for (const Pending& prev : entries)
-                if (prev.binding == e.binding) return fail("bind group: duplicate binding " + std::to_string(e.binding));
+            if (e.binding < 256) {
+                uint64_t& word = seen[e.binding >> 6];
+                const uint64_t bit = uint64_t{1} << (e.binding & 63);
+                if (word & bit) return fail("bind group: duplicate binding " + std::to_string(e.binding));
+                word |= bit;
+            } else {
+                for (const BgPending& prev : entries)
+                    if (prev.binding == e.binding) return fail("bind group: duplicate binding " + std::to_string(e.binding));
+            }
+            // The layout entry: usually the i-th (entries in binding order, like the layout's), else a scan.
             const LayoutEntry* le = nullptr;
-            for (const LayoutEntry& x : rec.entries)
-                if (x.binding == e.binding) { le = &x; break; }
+            if (i < ordered && rec.entries[i].binding == e.binding) le = &rec.entries[i];
+            else
+                for (const LayoutEntry& x : rec.entries)
+                    if (x.binding == e.binding) { le = &x; break; }
             // A manifest layout has no entry list but still its buffer entries' type and minBindingSize.
             const LayoutEntry* mle = nullptr;
             if (!le)
@@ -7395,7 +7593,7 @@ struct NativeExecutor::Impl {
             const bool kind_mismatch = e.resource_id != 0 && le &&
                                        ((expects_buffer && type != 0) || (expects_texture && type != 1) ||
                                         (expects_sampler && type != 2));
-            Pending pe;
+            BgPending pe;
             pe.binding = e.binding;
             bool have = false;
             // The descriptor entry the layout:'auto' remap matches on (`descriptorResources`): only
@@ -7452,9 +7650,8 @@ struct NativeExecutor::Impl {
             if (e.resource_id == 0) {
                 if (le) use_dummy(*le);
             } else if (type == 0) {
-                auto bit = buffers.find(e.resource_id);
-                if (bit != buffers.end()) {
-                    const BufferEntry& b = bit->second;
+                if (const BufferEntry* bp = buffer_ids.find(buffers, e.resource_id)) {
+                    const BufferEntry& b = *bp;
                     const uint64_t buf_offset = e.offset, requested = e.size;
                     const uint64_t buf_size = b.size > 0 ? b.size : 0;
                     uint32_t required_usage = 0;
@@ -7563,11 +7760,11 @@ struct NativeExecutor::Impl {
                     }
                 }
             } else if (type == 1) {
-                auto tit = textures.find(e.resource_id);
+                TextureEntry* tp = texture_ids.find(textures, e.resource_id);
                 GpuTextureViewDesc ev = e.view;
                 const GpuTextureViewDesc* vd = &ev;
-                if (tit != textures.end()) {
-                    TextureEntry& t = tit->second;
+                if (tp) {
+                    TextureEntry& t = *tp;
                     // The view must have the layout entry's viewDimension (Dawn: "Dimension (CubeArray) ... doesn't
                     // match the expected dimension"): a cube-array view of a BC texture meeting a 2d entry becomes a
                     // single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array view, ... (cached per
@@ -7624,7 +7821,7 @@ struct NativeExecutor::Impl {
                             // longer than the texture when the entry took a single slice of it)
                             const wgpu::TextureViewDescriptor vd2 =
                                 twin_view_desc(t, norm_twin_format(nc), ev, "norm16 twin view");
-                            pe.view = t.norm_twin.tex.CreateView(&vd2);
+                            pe.view = twin_view(t, static_cast<uint32_t>(kDepthReadCount), t.norm_twin.tex, vd2);
                             have = static_cast<bool>(pe.view);
                             if (have) ++stats.norm16_twin_binds;
                         }
@@ -7750,10 +7947,16 @@ struct NativeExecutor::Impl {
         bd.entries = wes.data();
         if (rec.over_limits) bind_groups[h.id] = nullptr;  // recorded (desc) for the remap only
         else {
-            bind_groups[h.id] = device.CreateBindGroup(&bd);
-            std::vector<uint8_t> tex_w(entries.size(), 0);
+            const uint64_t dawn0 = now_ns();
+            wgpu::BindGroup created = device.CreateBindGroup(&bd);
+            stats.bind_group_dawn_ns += now_ns() - dawn0;
+            bind_groups[h.id] = std::move(created);
+            std::vector<uint8_t>& tex_w = bg_scratch.tex_w;
+            tex_w.assign(entries.size(), 0);
             for (size_t i = 0; i < entries.size(); ++i) tex_w[i] = entries[i].tex_writable ? 1 : 0;
-            register_bg_info(bind_groups[h.id], rec.layout, wes, [&](size_t i, BgBufInfo& bi) {
+            // The usage record below keeps the entries too: a copy for it, else they move into the registry.
+            const bool keep_wes = !uses.uses.empty();
+            register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
                 if (!entries[i].real_buffer) return false;
                 bi.writable = entries[i].writable;
                 bi.dyn_rank = entries[i].dyn_rank;
@@ -11888,6 +12091,8 @@ NativeExecutor::~NativeExecutor() {
         impl_->pass_cmds.clear();
         impl_->buffers.clear();
         impl_->textures.clear();
+        impl_->buffer_ids.clear();
+        impl_->texture_ids.clear();
         impl_->device.Destroy();
         // Maps that were still pending complete (as failures) now: their read-backs still advance
         // the producer's counter and their callback state is freed.
@@ -12038,6 +12243,8 @@ void NativeExecutor::debug_fail_device_creations(int count) { impl_->debug_faile
 
 void NativeExecutor::debug_hang_gpu() { impl_->debug_hang_gpu(); }
 
+std::string NativeExecutor::debug_describe_bind_group(uint32_t id) const { return impl_->describe_bind_group(id); }
+
 void NativeExecutor::debug_force_device_lost(const std::string& message) {
     if (impl_->device) impl_->device.ForceLoss(wgpu::DeviceLostReason::Unknown, {message.data(), message.size()});
     impl_->instance.ProcessEvents();  // delivers the lost callback
@@ -12159,6 +12366,7 @@ std::string NativeExecutor::stats_json() const {
     num("bind_groups_recreated", st.bind_groups_recreated);
     num("bind_groups_recreate_failed", st.bind_groups_recreate_failed);
     num("bind_group_budget_passes", st.bind_group_budget_passes);
+    num("bind_group_dawn_ns", st.bind_group_dawn_ns);
     j += "\"bind_groups_by_layout\": " + impl_->bind_groups_by_layout_json() + ", ";
     j += "\"memory_timeline\": " + impl_->memory_timeline_json() + ", ";
     if (!st.device_lost_reason.empty()) {

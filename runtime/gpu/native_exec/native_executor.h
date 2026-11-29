@@ -564,6 +564,9 @@ struct ExecutorStats {
     uint64_t bind_groups_recreated = 0;
     uint64_t bind_groups_recreate_failed = 0;
     uint64_t bind_group_budget_passes = 0;
+    // Of opcode_ns[CreateBindGroup2]: the time inside Dawn's CreateBindGroup (the rest is resolving the entries
+    // and recording the group: resource lookups, views, dummies, usage records).
+    uint64_t bind_group_dawn_ns = 0;
 };
 
 struct ShowTargetCandidate {
@@ -676,6 +679,9 @@ public:
     // adapter after ~2 s, DXGI_ERROR_DEVICE_HUNG), so a recovery from a real TDR can be timed. Counted in
     // stats().debug_gpu_hangs. PG6_DEBUG_GPU_HANG_AT_FRAME=<n> does the same right after frame n is submitted.
     void debug_hang_gpu();
+    // Test hook: what v2 bind group `id` resolved to (its Dawn entries, aliasing registry, usage record and remap
+    // descriptor), each handle named by the stream id it belongs to; "none" for an unknown id.
+    std::string debug_describe_bind_group(uint32_t id) const;
     bool faulted() const;
 
     uint64_t frame_count() const;
