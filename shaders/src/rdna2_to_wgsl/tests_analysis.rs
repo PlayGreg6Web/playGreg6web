@@ -3013,7 +3013,8 @@ fn divergent_branch_sampler_desc_loads_do_not_leak_root_descriptor_in_mesh_compu
     //     branch 1: CBV load from s[10:11]+0 -> consumed by v_add_f32 (tainted!)
     //     branch 2: sampler load from s19+1040 (untainted!)
     //     after merge: image_sample_lz reads s[24:27]
-    vs_words.push(enc_sopc(0x06, 13, 128 + 2));
+    // Compare runtime CBV dword `s52` so both arms remain live after post-ir_opt compaction.
+    vs_words.push(enc_sopc(0x06, 52, 128 + 2));
     let vs_cbr_c = vs_words.len();
     vs_words.push(0);
     vs_words.extend_from_slice(&enc_smem(0x02, 24, 5, 0x7D, 0, false, false)); // s[10:11] + 0

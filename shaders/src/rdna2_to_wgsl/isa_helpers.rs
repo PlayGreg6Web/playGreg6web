@@ -817,6 +817,9 @@ pub(super) struct ProgramPlan {
     /// Storage-buffer keys whose only references in `plan_program` came from unlowered
     /// `buffer_atomic_*` instructions (kept when within D3D12 limits; pruned if over-limit).
     pub(super) atomic_only_storage_keys: BTreeSet<ResourceKey>,
+    /// Storage-texture keys introduced exclusively by speculative `StorageDispatch::BoundedIndexed`
+    /// fan-out (never referenced by direct or 2-way `image_store` instructions).
+    pub(super) bounded_only_storage_tex_keys: BTreeSet<ResourceKey>,
     /// Number of duplicate/aliased bindings folded during `plan_program` canonicalization.
     pub(super) duplicate_bindings_folded: usize,
 }

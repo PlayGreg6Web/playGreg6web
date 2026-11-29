@@ -8,7 +8,10 @@ use naga::valid::{
 };
 use naga::{Binding, BuiltIn, Module, Statement};
 
-use crate::binding_pack::{StageBindingLimits, compact_module_bindings};
+use crate::binding_pack::{
+    StageBindingLimits, compact_module_bindings, deduplicate_module_bindings,
+    trim_speculative_bounded_storage_textures,
+};
 use crate::convert::{ShaderStage, format_shader_hash};
 use crate::ir_opt::optimize_module;
 use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
@@ -789,31 +792,46 @@ pub fn translate_rdna2_to_wgsl(
         note_comments,
         mut bindings,
         atomic_only_slots,
+        bounded_only_stex_slots,
         cbv_merged_into_storage,
         uniform_promoted_to_storage,
     ) = emitter.finish(entry_point.clone());
 
-    // Post-lowering binding compaction (#2110): prune unreferenced globals (e.g. unreachable CFG
-    // branches or unused dispatch arms), fold any remaining duplicate canonical bindings, and keep
-    // reflection metadata 100% synchronized with the emitted WGSL.
+    // Pre-ir_opt duplicate-binding folding (#2382): collapse identical canonical globals before
+    // `optimize_module` so read-only global load CSE sees identical `GlobalVariable` handles
+    // without prematurely spilling uniforms or pruning preserve-slots before dead-branch folding.
+    let pre_opt_dedup = deduplicate_module_bindings(&mut module, &mut bindings);
+
+    // Post-lowering Naga IR optimization (#2137, #2164, #2178): cancel identity/round-trip
+    // bitcasts, fold pure constants/identities/dead branches, forward intra-block local loads,
+    // CSE pure expressions and read-only global loads, and trim dead temps/emits prior to
+    // post-opt binding compaction, Naga validation, and WGSL emission.
+    let ir_opt = optimize_module(&mut module);
+
+    // Post-ir_opt binding compaction (#2110, #2340, #2382): prune every `@group/@binding` global
+    // unreferenced after lowering OR after `ir_opt` dead-branch/dead-local/constant folding,
+    // fold any remaining duplicate canonical bindings, re-trigger uniform -> `read-only-storage`
+    // spillover using any freed storage-buffer headroom, and trim excess speculative
+    // `BoundedIndexed` storage-texture dispatch arms only if live storage textures still > 8.
+    let limits = StageBindingLimits::webgpu_d3d12();
     let mut binding_pack = compact_module_bindings(
         &mut module,
         &mut bindings,
         plan.rt_arena,
         plan.mesh_output.is_some(),
         &atomic_only_slots,
-        StageBindingLimits::webgpu_d3d12(),
+        limits,
     );
-    binding_pack.duplicate_bindings_folded += plan.duplicate_bindings_folded;
+    binding_pack.dead_bindings_pruned += trim_speculative_bounded_storage_textures(
+        &mut module,
+        &mut bindings,
+        &bounded_only_stex_slots,
+        limits,
+    );
+    binding_pack.duplicate_bindings_folded += plan.duplicate_bindings_folded + pre_opt_dedup;
     binding_pack.cbv_merged_into_storage += cbv_merged_into_storage;
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
-
-    // Post-lowering Naga IR optimization (#2137, #2164, #2178): cancel identity/round-trip
-    // bitcasts, fold pure constants/identities/dead branches, forward intra-block local loads,
-    // CSE pure expressions and read-only global loads, and trim dead temps/emits prior to Naga
-    // validation and WGSL emission.
-    let ir_opt = optimize_module(&mut module);
 
     let uses_subgroups = module_uses_subgroups(&module);
 

@@ -20,6 +20,34 @@ use super::types::{
     CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, WgslBindingSource,
 };
 
+#[inline]
+const fn tighten_bound(a: u8, b: u8) -> u8 {
+    match (a, b) {
+        (0, x) | (x, 0) => x,
+        (x, y) => {
+            if x < y {
+                x
+            } else {
+                y
+            }
+        }
+    }
+}
+
+/// Statically proven exclusive upper bound (`1..=MAX_BOUNDED_CBV_HEAP_ELEMS`, or `0` if unbounded)
+/// for scalar operand `src` from tracked `bounded_sgprs` or a small constant `< MAX_BOUNDED_CBV_HEAP_ELEMS`.
+fn operand_u32_bound(state: &OriginState, src: u8, literal: Option<u32>) -> u8 {
+    let from_reg = if src <= MAX_TRACKED_SGPR {
+        state.sgpr_bound(src)
+    } else {
+        0
+    };
+    let from_const = resolve_const_u32(src, literal, &state.origins)
+        .filter(|&v| v < u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS))
+        .map_or(0, |v| (v + 1) as u8);
+    tighten_bound(from_reg, from_const)
+}
+
 pub(super) fn step_origin_state(
     state: &mut OriginState,
     inst_idx: usize,
@@ -47,6 +75,10 @@ pub(super) fn step_origin_state(
                     && let Some(k) = c1
                 {
                     match *op {
+                        // s_cmp_eq_i32 / s_cmp_eq_u32: ssrc0 == 0 -> ssrc0 < 1 when scc == 1
+                        0x00 | 0x06 if k == 0 => Some((*ssrc0, 1, true)),
+                        // s_cmp_lg_i32 / s_cmp_lg_u32: !(ssrc0 != 0) => ssrc0 < 1 when scc == 0
+                        0x01 | 0x07 if k == 0 => Some((*ssrc0, 1, false)),
                         // s_cmp_lt_i32 / s_cmp_lt_u32: ssrc0 < K -> in-bounds when scc == 1
                         0x04 | 0x0A if (1..=max_cap).contains(&k) => Some((*ssrc0, k as u8, true)),
                         // s_cmp_le_i32 / s_cmp_le_u32: ssrc0 <= K -> in-bounds when scc == 1
@@ -61,6 +93,10 @@ pub(super) fn step_origin_state(
                     && let Some(k) = c0
                 {
                     match *op {
+                        // s_cmp_eq_i32 / s_cmp_eq_u32: 0 == ssrc1 -> ssrc1 < 1 when scc == 1
+                        0x00 | 0x06 if k == 0 => Some((*ssrc1, 1, true)),
+                        // s_cmp_lg_i32 / s_cmp_lg_u32: !(0 != ssrc1) => ssrc1 < 1 when scc == 0
+                        0x01 | 0x07 if k == 0 => Some((*ssrc1, 1, false)),
                         // s_cmp_gt_i32 / s_cmp_gt_u32: K > ssrc1 => ssrc1 < K when scc == 1
                         0x02 | 0x08 if (1..=max_cap).contains(&k) => Some((*ssrc1, k as u8, true)),
                         // s_cmp_ge_i32 / s_cmp_ge_u32: K >= ssrc1 => ssrc1 <= K when scc == 1
@@ -375,10 +411,18 @@ pub(super) fn step_origin_state(
                     }
                     _ => SgprOrigin::Unknown,
                 };
-                let propagated_bound = if *op == 0x03 && *ssrc0 <= MAX_TRACKED_SGPR {
-                    state.sgpr_bound(*ssrc0)
-                } else {
-                    0
+                let propagated_bound = match *op {
+                    0x03 => operand_u32_bound(state, *ssrc0, *literal),
+                    0x05 => {
+                        let b_prev = operand_u32_bound(state, *sdst, None);
+                        let b_src = operand_u32_bound(state, *ssrc0, *literal);
+                        if b_prev > 0 && b_src > 0 {
+                            b_prev.max(b_src)
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
                 };
                 state.set_sgpr_origin(*sdst, next);
                 if propagated_bound > 0 {
@@ -400,6 +444,12 @@ pub(super) fn step_origin_state(
                 let simm_u = i32::from(*simm16);
                 state.last_scc_bound = if *sdst <= MAX_TRACKED_SGPR {
                     match *op {
+                        // s_cmpk_eq_i32 (0x03) / s_cmpk_eq_u32 (0x09) against 0
+                        0x03 if simm_i == 0 => Some((*sdst, 1, true)),
+                        0x09 if simm_u == 0 => Some((*sdst, 1, true)),
+                        // s_cmpk_lg_i32 (0x04) / s_cmpk_lg_u32 (0x0A) against 0
+                        0x04 if simm_i == 0 => Some((*sdst, 1, false)),
+                        0x0A if simm_u == 0 => Some((*sdst, 1, false)),
                         // s_cmpk_lt_i32 (0x07) / s_cmpk_lt_u32 (0x0D)
                         0x07 if (1..=max_cap).contains(&simm_i) => {
                             Some((*sdst, simm_i as u8, true))
@@ -1511,7 +1561,70 @@ pub(super) fn step_origin_state(
                     }
                     _ => {}
                 }
+                let max_cap_u32 = u32::from(MAX_BOUNDED_CBV_HEAP_ELEMS);
+                let b0 = operand_u32_bound(state, *ssrc0, *literal);
+                let b1 = operand_u32_bound(state, *ssrc1, *literal);
+                let next_bound: u8 = match *op {
+                    // s_min_u32 / s_and_b32: unsigned result is <= both operands.
+                    0x07 | 0x0E => tighten_bound(b0, b1),
+                    // s_min_i32: preserve on self-min; tighten when one side already has a
+                    // non-negative bound and the other is a small non-negative constant.
+                    0x06 => {
+                        if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR {
+                            state.sgpr_bound(*ssrc0)
+                        } else if b0 > 0
+                            && let Some(k) = c1
+                            && (k as i32) >= 0
+                            && k < max_cap_u32
+                        {
+                            tighten_bound(b0, (k + 1) as u8)
+                        } else if b1 > 0
+                            && let Some(k) = c0
+                            && (k as i32) >= 0
+                            && k < max_cap_u32
+                        {
+                            tighten_bound(b1, (k + 1) as u8)
+                        } else {
+                            0
+                        }
+                    }
+                    // s_bfe_u32: unsigned bitfield extract of width 1..=3 => < (1 << width).
+                    0x27 => {
+                        if let Some(param) = c1 {
+                            let off = param & 31;
+                            let width = (param >> 16) & 0x7F;
+                            if (1..=3).contains(&width) {
+                                let bfe_b = 1u8 << width;
+                                if off == 0 {
+                                    tighten_bound(b0, bfe_b)
+                                } else {
+                                    bfe_b
+                                }
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
+                    }
+                    // s_cselect_b32: bounded when both arms have known upper bounds.
+                    0x0A => {
+                        if b0 > 0 && b1 > 0 {
+                            b0.max(b1)
+                        } else {
+                            0
+                        }
+                    }
+                    // Self-identity preserves an existing bound.
+                    0x08 | 0x09 | 0x10 if *ssrc0 == *ssrc1 && *ssrc0 <= MAX_TRACKED_SGPR => {
+                        state.sgpr_bound(*ssrc0)
+                    }
+                    _ => 0,
+                };
                 state.set_sgpr_origin(*sdst, next_origin);
+                if next_bound > 0 {
+                    state.set_sgpr_bound(*sdst, next_bound);
+                }
                 clear_pending_xor_if(state, *sdst);
                 state.pending_xor = next_pending_xor;
                 state.last_carry_lo_reg = next_carry_lo;
@@ -2811,25 +2924,39 @@ pub(super) fn step_origin_state(
                             && shift < 32 =>
                         {
                             col.direct_descriptor_defs.insert(def_inst_idx);
-                            let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr);
                             let stride = 1u32 << shift;
-                            let mut keys = Vec::with_capacity(usize::from(max_elems));
-                            for k in 0..u32::from(max_elems) {
-                                keys.push(ResourceKey::CbvIndexedResourceHeap(
-                                    CbvIndexedHeapSource {
+                            if max_elems == 1 {
+                                col.out.inst_storage_tex_keys.insert(
+                                    inst_idx,
+                                    ResourceKey::CbvIndexedResourceHeap(CbvIndexedHeapSource {
                                         cbv,
-                                        byte_offset: base_byte_offset.saturating_add(k * 4),
+                                        byte_offset: base_byte_offset,
                                         shift: u32::from(shift),
                                         bit_offset: 0,
                                         mask: u32::MAX,
                                         stride,
-                                    },
-                                ));
+                                    }),
+                                );
+                            } else {
+                                let choice_id = col.alloc_bounded_choice(load_inst_idx, idx_sgpr);
+                                let mut keys = Vec::with_capacity(usize::from(max_elems));
+                                for k in 0..u32::from(max_elems) {
+                                    keys.push(ResourceKey::CbvIndexedResourceHeap(
+                                        CbvIndexedHeapSource {
+                                            cbv,
+                                            byte_offset: base_byte_offset.saturating_add(k * 4),
+                                            shift: u32::from(shift),
+                                            bit_offset: 0,
+                                            mask: u32::MAX,
+                                            stride,
+                                        },
+                                    ));
+                                }
+                                col.out.inst_storage_tex_dispatches.insert(
+                                    inst_idx,
+                                    StorageDispatch::BoundedIndexed { choice_id, keys },
+                                );
                             }
-                            col.out.inst_storage_tex_dispatches.insert(
-                                inst_idx,
-                                StorageDispatch::BoundedIndexed { choice_id, keys },
-                            );
                         }
                         SgprOrigin::TableDescChoice { def_insts, .. } => {
                             col.raw_descriptor_defs.insert(def_insts[0]);

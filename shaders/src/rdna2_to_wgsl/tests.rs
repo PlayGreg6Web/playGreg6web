@@ -15,6 +15,8 @@ use super::wgsl_emit::*;
 mod alu_cfg;
 #[path = "tests_analysis.rs"]
 mod analysis;
+#[path = "tests_stage_limits.rs"]
+mod stage_limits;
 
 use crate::convert::fnv1a_64;
 

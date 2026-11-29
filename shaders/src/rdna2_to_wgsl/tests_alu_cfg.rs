@@ -2887,6 +2887,8 @@ fn s40_propagates_cmov_cselect_multi_lane_descriptor_spills_and_branch_isolation
     words.push(enc_sop1(0x03, 43, 128 + 0));
 
     // 4. Branch diamond: `then` clobbers s8 then jumps to MERGE; `else` loads T#1 @ s8+0x80!
+    // Compare runtime CBV dword `s4` so both branches stay live after post-ir_opt compaction.
+    words.push(enc_sopc(0x06, 4, 128 + 0)); // s_cmp_eq_u32 s4, 0
     let branch_pos = words.len() * 4;
     // Placeholder for s_cbranch_scc0 ELSE (patched below)
     let cbranch_idx = words.len();

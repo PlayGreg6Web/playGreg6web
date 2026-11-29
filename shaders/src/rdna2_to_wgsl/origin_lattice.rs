@@ -3057,13 +3057,50 @@ pub(super) fn resolve_tsharp_origin(
         }
         for wi in 0..word_count {
             for wj in (wi + 1)..word_count {
-                if let (
-                    SgprOrigin::DivergentDesc { def_inst_idx: di },
-                    SgprOrigin::DivergentDesc { def_inst_idx: dj },
-                ) = (origin_at(origins, idx + wi), origin_at(origins, idx + wj))
-                    && di == dj
-                {
-                    return SgprOrigin::DivergentDesc { def_inst_idx: di };
+                match (origin_at(origins, idx + wi), origin_at(origins, idx + wj)) {
+                    (
+                        SgprOrigin::TableDescChoice {
+                            user_sgpr: ui,
+                            offsets: oi,
+                            def_insts: di,
+                        },
+                        SgprOrigin::TableDescChoice {
+                            user_sgpr: uj,
+                            offsets: oj,
+                            def_insts: dj,
+                        },
+                    ) if ui == uj && di == dj => {
+                        let byte_delta_i = (wi * 4) as u32;
+                        let byte_delta_diff = ((wj - wi) * 4) as u32;
+                        if oi[0] >= byte_delta_i
+                            && oi[1] >= byte_delta_i
+                            && oj[0] == oi[0].saturating_add(byte_delta_diff)
+                            && oj[1] == oi[1].saturating_add(byte_delta_diff)
+                        {
+                            return SgprOrigin::TableDescChoice {
+                                user_sgpr: ui,
+                                offsets: [oi[0] - byte_delta_i, oi[1] - byte_delta_i],
+                                def_insts: di,
+                            };
+                        }
+                    }
+                    (
+                        orig @ SgprOrigin::BoundedCbvIndexedHeapDesc {
+                            def_inst_idx: di, ..
+                        },
+                        SgprOrigin::BoundedCbvIndexedHeapDesc {
+                            def_inst_idx: dj, ..
+                        },
+                    ) if di == dj => {
+                        return orig;
+                    }
+                    (
+                        SgprOrigin::DivergentDesc { def_inst_idx: di },
+                        SgprOrigin::DivergentDesc { def_inst_idx: dj },
+                    ) if di == dj => {
+                        return SgprOrigin::DivergentDesc { def_inst_idx: di };
+                    }
+                    _ => {}
                 }
             }
         }

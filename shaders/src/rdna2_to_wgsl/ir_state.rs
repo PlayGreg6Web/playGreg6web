@@ -13,7 +13,7 @@ use naga::{
 use crate::binding_pack::{
     MESH_OUTPUT_STORAGE_BUFFER_COUNT, RT_ARENA_STORAGE_BUFFER_COUNT,
     WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE, WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE,
-    canonicalize_binding_source,
+    canonicalize_binding_source, insert_known_table_sgpr,
 };
 use crate::convert::ShaderStage;
 use crate::wave_emul::WaveEmulMode;
@@ -98,6 +98,7 @@ pub(super) struct IrEmitter {
     pub(super) mesh_output: Option<MeshOutputLayout>,
     pub(super) emitted_bindings: Vec<WgslBindingInfo>,
     pub(super) atomic_only_slots: BTreeSet<(u32, u32)>,
+    pub(super) bounded_only_stex_slots: BTreeSet<(u32, u32)>,
     pub(super) cbv_merged_into_storage: usize,
     pub(super) uniform_promoted_to_storage: usize,
     pub(super) stage: ShaderStage,
@@ -305,6 +306,7 @@ impl IrEmitter {
         let mut used_group0_bindings: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut emitted_bindings: Vec<WgslBindingInfo> = Vec::new();
         let mut atomic_only_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut bounded_only_stex_slots: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut cbv_merged_into_storage: usize = 0;
         let mut uniform_promoted_to_storage: usize = 0;
         let mut u32_runtime_arr_ty_opt: Option<Handle<Type>> = None;
@@ -359,14 +361,18 @@ impl IrEmitter {
         // existing storage buffer directly into that storage buffer (zero extra storage buffer
         // slots consumed, keeping all under-limit stages' legacy cb+sbuf layout untouched).
         let mut known_table_sgprs: BTreeSet<u32> = BTreeSet::new();
-        for src in plan.cbv_sources.values() {
-            if let WgslBindingSource::Table { user_sgpr, .. } = *src {
-                known_table_sgprs.insert(user_sgpr);
-            }
+        for &src in plan.cbv_sources.values() {
+            insert_known_table_sgpr(src, &mut known_table_sgprs);
         }
-        for s in &plan.storage_buf_slots {
-            if let Some(WgslBindingSource::Table { user_sgpr, .. }) = s.key.to_source() {
-                known_table_sgprs.insert(user_sgpr);
+        for key in plan
+            .tex_slots
+            .iter()
+            .chain(plan.samp_slots.iter())
+            .chain(plan.storage_buf_slots.iter().map(|s| &s.key))
+            .chain(plan.storage_tex_slots.iter())
+        {
+            if let Some(src) = key.to_source() {
+                insert_known_table_sgpr(src, &mut known_table_sgprs);
             }
         }
         let mut storage_key_by_canon_src: BTreeMap<WgslBindingSource, ResourceKey> =
@@ -1001,6 +1007,9 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
                 storage_tex_globals.insert(key, (g, tex_dim));
+                if plan.bounded_only_storage_tex_keys.contains(&key) {
+                    bounded_only_stex_slots.insert((0, binding_num));
+                }
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -1567,6 +1576,7 @@ impl IrEmitter {
             mesh_output: plan.mesh_output,
             emitted_bindings,
             atomic_only_slots,
+            bounded_only_stex_slots,
             cbv_merged_into_storage,
             uniform_promoted_to_storage,
             stage: plan.stage,

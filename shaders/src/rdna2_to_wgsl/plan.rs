@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use naga::Interpolation;
 
-use crate::binding_pack::canonicalize_binding_source;
+use crate::binding_pack::{canonicalize_binding_source, insert_known_table_sgpr};
 use crate::convert::ShaderStage;
 use crate::rdna2::{
     Rdna2Detail, Rdna2ExportTarget, Rdna2InferredStage, Rdna2Instruction, Rdna2ProgramSummary,
@@ -2224,10 +2224,8 @@ pub(super) fn plan_program(
     //   when `user_sgpr` is proven to be a descriptor table in the same stage.
     // Preserves the first-seen key representation so canonical `stride` fields stay unchanged.
     let mut known_table_sgprs: BTreeSet<u32> = BTreeSet::new();
-    for src in desc_analysis.cbv_sources.values() {
-        if let WgslBindingSource::Table { user_sgpr, .. } = *src {
-            known_table_sgprs.insert(user_sgpr);
-        }
+    for &src in desc_analysis.cbv_sources.values() {
+        insert_known_table_sgpr(src, &mut known_table_sgprs);
     }
     for k in tex_dims
         .keys()
@@ -2235,8 +2233,8 @@ pub(super) fn plan_program(
         .chain(storage_buf_usage.keys())
         .chain(storage_tex_dims.keys())
     {
-        if let ResourceKey::Table { user_sgpr, .. } = *k {
-            known_table_sgprs.insert(user_sgpr);
+        if let Some(src) = k.to_source() {
+            insert_known_table_sgpr(src, &mut known_table_sgprs);
         }
     }
 
@@ -2452,6 +2450,31 @@ pub(super) fn plan_program(
         }
     }
 
+    let mut bounded_stex_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut non_bounded_stex_keys: BTreeSet<ResourceKey> = inst_storage_tex_keys
+        .values()
+        .copied()
+        .collect();
+    for &k in storage_tex_dims.keys() {
+        if matches!(k, ResourceKey::RawSlot(_)) {
+            non_bounded_stex_keys.insert(k);
+        }
+    }
+    for disp in inst_storage_tex_dispatches.values() {
+        match disp {
+            StorageDispatch::TwoWayChoice { keys, .. } => {
+                non_bounded_stex_keys.extend(keys.iter().copied());
+            }
+            StorageDispatch::BoundedIndexed { keys, .. } => {
+                bounded_stex_keys.extend(keys.iter().copied());
+            }
+        }
+    }
+    let bounded_only_storage_tex_keys: BTreeSet<ResourceKey> = bounded_stex_keys
+        .difference(&non_bounded_stex_keys)
+        .copied()
+        .collect();
+
     let atomic_storage_buf_keys = lowered_atomic_storage_buf_keys;
     let atomic_only_storage_keys: BTreeSet<ResourceKey> = unlowered_atomic_storage_buf_keys
         .difference(&non_atomic_storage_buf_keys)
@@ -2632,6 +2655,7 @@ pub(super) fn plan_program(
         atomic64,
         atomic_storage_buf_keys,
         atomic_only_storage_keys,
+        bounded_only_storage_tex_keys,
         duplicate_bindings_folded,
     }
 }

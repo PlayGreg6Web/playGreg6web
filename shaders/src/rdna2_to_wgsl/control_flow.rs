@@ -672,6 +672,7 @@ impl IrEmitter {
         Vec<String>,
         Vec<WgslBindingInfo>,
         BTreeSet<(u32, u32)>,
+        BTreeSet<(u32, u32)>,
         usize,
         usize,
     ) {
@@ -707,6 +708,7 @@ impl IrEmitter {
             self.note_comments,
             self.emitted_bindings,
             self.atomic_only_slots,
+            self.bounded_only_stex_slots,
             self.cbv_merged_into_storage,
             self.uniform_promoted_to_storage,
         )

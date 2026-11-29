@@ -27,7 +27,7 @@ use naga::{
 };
 
 use crate::rdna2_to_wgsl::{
-    CbvIndexedHeapSource, LaneIndexedHeapSource, WgslBindingInfo, WgslBindingSource,
+    CbvIndexedHeapSource, CbvRefSource, LaneIndexedHeapSource, WgslBindingInfo, WgslBindingSource,
 };
 use crate::reflect::{SidecarBinding, SidecarBindingKind};
 
@@ -540,10 +540,14 @@ impl PackBindingLimitSummary {
 
 /// Canonicalize a [`CbvIndexedHeapSource`] for alias comparison.
 ///
-/// Matches `runtime/gpu/stage_reflection.cpp`: when `stride == (1 << shift)` (with `shift < 32`),
-/// `stride` is equivalent to `0` (shift-only power-of-two scaling).
+/// Matches `runtime/gpu/stage_reflection.cpp`:
+/// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
+/// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
 pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIndexedHeapSource {
-    if h.shift < 32 && h.stride == (1u32 << h.shift) {
+    if h.shift == 0 && h.stride != 0 && h.stride.is_power_of_two() {
+        h.shift = h.stride.trailing_zeros();
+        h.stride = 0;
+    } else if h.shift < 32 && h.stride == (1u32 << h.shift) {
         h.stride = 0;
     }
     h
@@ -551,23 +555,40 @@ pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIn
 
 /// Canonicalize a [`LaneIndexedHeapSource`] for alias comparison.
 ///
-/// Matches `runtime/gpu/stage_reflection.cpp`: when `stride == (1 << shift)` (with `shift < 32`),
-/// `stride` is equivalent to `0` (shift-only power-of-two scaling).
+/// Matches `runtime/gpu/stage_reflection.cpp`:
+/// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
+/// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
 pub const fn canonicalize_lane_indexed_heap(mut h: LaneIndexedHeapSource) -> LaneIndexedHeapSource {
-    if h.shift < 32 && h.stride == (1u32 << h.shift) {
+    if h.shift == 0 && h.stride != 0 && h.stride.is_power_of_two() {
+        h.shift = h.stride.trailing_zeros();
+        h.stride = 0;
+    } else if h.shift < 32 && h.stride == (1u32 << h.shift) {
         h.stride = 0;
     }
     h
 }
 
+fn canonicalize_cbv_ref(cbv: CbvRefSource, known_table_sgprs: &BTreeSet<u32>) -> CbvRefSource {
+    match cbv {
+        CbvRefSource::RootDescriptor { user_sgpr } if known_table_sgprs.contains(&user_sgpr) => {
+            CbvRefSource::Table {
+                user_sgpr,
+                table_byte_offset: 0,
+            }
+        }
+        other => other,
+    }
+}
+
 /// Canonicalize a [`WgslBindingSource`] so semantically identical console descriptor origins
 /// compare equal for deduplication and cross-kind CBV/storage folding:
-/// * Power-of-two `stride == (1 << shift)` in `CbvIndexed*Heap` / `LaneIndexed*Heap` normalizes
-///   to `stride = 0` (exact runtime equivalence in `stage_reflection.cpp`).
+/// * Power-of-two `stride` in `CbvIndexed*Heap` / `LaneIndexed*Heap` normalizes to
+///   `(shift, stride = 0)` (exact runtime equivalence in `stage_reflection.cpp`).
 /// * `RootDescriptor { user_sgpr, table_byte_offset: Some(0) }` normalizes to
 ///   `RootDescriptor { user_sgpr, table_byte_offset: None }`.
 /// * When `user_sgpr` is proven to be a descriptor table pointer in the same stage (present in
-///   `known_table_sgprs`), `RootDescriptor { user_sgpr, table_byte_offset }` normalizes to
+///   `known_table_sgprs`), `RootDescriptor { user_sgpr, table_byte_offset }` (both top-level and
+///   nested `CbvRefSource::RootDescriptor`) normalizes to
 ///   `Table { user_sgpr, table_byte_offset: table_byte_offset.unwrap_or(0) }`.
 pub fn canonicalize_binding_source(
     src: WgslBindingSource,
@@ -592,18 +613,55 @@ pub fn canonicalize_binding_source(
             }
         }
         WgslBindingSource::CbvIndexedResourceHeap(h) => {
-            WgslBindingSource::CbvIndexedResourceHeap(canonicalize_cbv_indexed_heap(h))
+            let mut h = canonicalize_cbv_indexed_heap(h);
+            h.cbv = canonicalize_cbv_ref(h.cbv, known_table_sgprs);
+            WgslBindingSource::CbvIndexedResourceHeap(h)
         }
         WgslBindingSource::CbvIndexedSamplerHeap(h) => {
-            WgslBindingSource::CbvIndexedSamplerHeap(canonicalize_cbv_indexed_heap(h))
+            let mut h = canonicalize_cbv_indexed_heap(h);
+            h.cbv = canonicalize_cbv_ref(h.cbv, known_table_sgprs);
+            WgslBindingSource::CbvIndexedSamplerHeap(h)
         }
         WgslBindingSource::LaneIndexedResourceHeap(h) => {
-            WgslBindingSource::LaneIndexedResourceHeap(canonicalize_lane_indexed_heap(h))
+            let mut h = canonicalize_lane_indexed_heap(h);
+            if let Some(ref mut wb) = h.window_base {
+                wb.cbv = canonicalize_cbv_ref(wb.cbv, known_table_sgprs);
+            }
+            WgslBindingSource::LaneIndexedResourceHeap(h)
         }
         WgslBindingSource::LaneIndexedSamplerHeap(h) => {
-            WgslBindingSource::LaneIndexedSamplerHeap(canonicalize_lane_indexed_heap(h))
+            let mut h = canonicalize_lane_indexed_heap(h);
+            if let Some(ref mut wb) = h.window_base {
+                wb.cbv = canonicalize_cbv_ref(wb.cbv, known_table_sgprs);
+            }
+            WgslBindingSource::LaneIndexedSamplerHeap(h)
         }
         other => other,
+    }
+}
+
+/// Record any user-data SGPR proven to hold a descriptor-table pointer in `src` (both top-level
+/// [`WgslBindingSource::Table`] and nested [`CbvRefSource::Table`] inside CBV/lane-indexed heaps).
+pub fn insert_known_table_sgpr(src: WgslBindingSource, set: &mut BTreeSet<u32>) {
+    match src {
+        WgslBindingSource::Table { user_sgpr, .. } => {
+            set.insert(user_sgpr);
+        }
+        WgslBindingSource::CbvIndexedResourceHeap(h)
+        | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
+            if let CbvRefSource::Table { user_sgpr, .. } = h.cbv {
+                set.insert(user_sgpr);
+            }
+        }
+        WgslBindingSource::LaneIndexedResourceHeap(h)
+        | WgslBindingSource::LaneIndexedSamplerHeap(h) => {
+            if let Some(wb) = h.window_base
+                && let CbvRefSource::Table { user_sgpr, .. } = wb.cbv
+            {
+                set.insert(user_sgpr);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -611,8 +669,8 @@ pub fn canonicalize_binding_source(
 pub fn collect_known_table_sgprs(bindings: &[WgslBindingInfo]) -> BTreeSet<u32> {
     let mut set = BTreeSet::new();
     for b in bindings {
-        if let Some(WgslBindingSource::Table { user_sgpr, .. }) = b.source {
-            set.insert(user_sgpr);
+        if let Some(src) = b.source {
+            insert_known_table_sgpr(src, &mut set);
         }
     }
     set
@@ -1056,6 +1114,10 @@ fn rebuild_globals_with_remap(
             if let Expression::GlobalVariable(ref mut h) = *expr {
                 if let Some(&mapped) = full_map.get(h) {
                     *h = mapped;
+                } else if matches!(keep_or_redirect.get(h), Some(None)) {
+                    // Replace unreferenced expressions pointing at a pruned global with a benign
+                    // pre-emitted literal so `naga::valid::Validator` never sees a dangling handle.
+                    *expr = Expression::Literal(naga::Literal::U32(0));
                 }
             }
         }
@@ -1120,6 +1182,15 @@ pub fn prune_unused_module_bindings(
     pruned
 }
 
+/// Structural element-type key for deduplicating storage buffer bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StorageElemKey {
+    /// `struct Rdna2Cbv* { data: array<vec4<u32>, N> }` (promoted CBV layout).
+    CbvVec4U32Struct,
+    /// Exact Naga type handle (e.g. `array<u32>`, `array<atomic<u32>>`).
+    TypeHandle(Handle<naga::Type>),
+}
+
 /// Deduplication key for compatible bound [`GlobalVariable`] declarations in a [`naga::Module`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum ModuleDedupKey {
@@ -1129,7 +1200,7 @@ enum ModuleDedupKey {
     },
     Storage {
         source: WgslBindingSource,
-        elem_type: Handle<naga::Type>,
+        elem_key: StorageElemKey,
     },
     SampledImage {
         source: WgslBindingSource,
@@ -1237,10 +1308,17 @@ pub fn deduplicate_module_bindings(
                     None
                 }
             }
-            AddressSpace::Storage { .. } => Some(ModuleDedupKey::Storage {
-                source: canon_src,
-                elem_type: var.ty,
-            }),
+            AddressSpace::Storage { .. } => {
+                let elem_key = if is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_some() {
+                    StorageElemKey::CbvVec4U32Struct
+                } else {
+                    StorageElemKey::TypeHandle(var.ty)
+                };
+                Some(ModuleDedupKey::Storage {
+                    source: canon_src,
+                    elem_key,
+                })
+            }
             AddressSpace::Handle => match module.types[var.ty].inner {
                 TypeInner::Image {
                     dim,
@@ -1281,7 +1359,7 @@ pub fn deduplicate_module_bindings(
 
             // Merge metadata & type/access requirements onto the surviving primary binding.
             match key {
-                ModuleDedupKey::Storage { .. } => {
+                ModuleDedupKey::Storage { elem_key, .. } => {
                     let dup_access = match module.global_variables[handle].space {
                         AddressSpace::Storage { access } => access,
                         _ => StorageAccess::LOAD,
@@ -1296,6 +1374,17 @@ pub fn deduplicate_module_bindings(
                     upgrade_storage_access.insert(primary_h, merged);
                     if merged.contains(StorageAccess::STORE) {
                         bindings[primary_b_idx].kind = "storage";
+                    }
+                    if elem_key == StorageElemKey::CbvVec4U32Struct {
+                        let cur_ty = *upgrade_uniform_type
+                            .get(&primary_h)
+                            .unwrap_or(&module.global_variables[primary_h].ty);
+                        let cur_cnt = is_rdna2_cbv_vec4_u32_struct(module, cur_ty).unwrap_or(0);
+                        let dup_ty = module.global_variables[handle].ty;
+                        let dup_cnt = is_rdna2_cbv_vec4_u32_struct(module, dup_ty).unwrap_or(0);
+                        if dup_cnt > cur_cnt {
+                            upgrade_uniform_type.insert(primary_h, dup_ty);
+                        }
                     }
                 }
                 ModuleDedupKey::Uniform { .. } => {
@@ -1371,13 +1460,36 @@ pub fn compact_module_bindings(
 
     if !preserve_when_within_limits.is_empty() {
         let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
-        if counts.storage_buffers > limits.max_storage_buffers {
-            let excess = counts.storage_buffers - limits.max_storage_buffers;
+        let excess_sb = counts
+            .storage_buffers
+            .saturating_sub(limits.max_storage_buffers);
+        let promotable_excess_ub = if counts.uniform_buffers > limits.max_uniform_buffers {
+            let promotable_ub = bindings
+                .iter()
+                .filter(|b| {
+                    b.group != RUNTIME_OWNED_GROUP
+                        && b.kind == "uniform"
+                        && !matches!(b.source, Some(WgslBindingSource::RootConstants { .. }))
+                })
+                .count();
+            (counts.uniform_buffers - limits.max_uniform_buffers).min(promotable_ub)
+        } else {
+            0
+        };
+        let needed_for_spill = counts
+            .storage_buffers
+            .saturating_add(promotable_excess_ub)
+            .saturating_sub(limits.max_storage_buffers);
+        let needed_prune = excess_sb.max(needed_for_spill);
+        if needed_prune > 0 {
             let referenced = collect_referenced_globals(module);
             let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
                 .global_variables
                 .iter()
                 .filter_map(|(h, var)| {
+                    if !matches!(var.space, AddressSpace::Storage { .. }) {
+                        return None;
+                    }
                     let rb = var.binding?;
                     let slot = (rb.group, rb.binding);
                     if preserve_when_within_limits.contains(&slot) && !referenced.contains(&h) {
@@ -1393,7 +1505,7 @@ pub fn compact_module_bindings(
                 Handle<GlobalVariable>,
                 Option<Handle<GlobalVariable>>,
             > = HashMap::new();
-            for (_, h) in candidates.into_iter().take(excess) {
+            for (_, h) in candidates.into_iter().take(needed_prune) {
                 keep_or_redirect.insert(h, None);
                 stats.dead_bindings_pruned += 1;
             }
@@ -1456,4 +1568,912 @@ pub fn compact_module_bindings(
     }
 
     stats
+}
+
+fn mark_non_switch_image_store_globals(
+    block: &Block,
+    func: &Function,
+    inside_switch_case: bool,
+    visited_exprs: &mut HashSet<Handle<Expression>>,
+    non_switch_globals: &mut HashSet<Handle<GlobalVariable>>,
+) {
+    for stmt in block.iter() {
+        match stmt {
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } if inside_switch_case
+                && matches!(
+                    func.expressions.try_get(*image).ok(),
+                    Some(Expression::GlobalVariable(_))
+                ) =>
+            {
+                mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
+                if let Some(a) = array_index {
+                    mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
+                }
+                mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
+            }
+            Statement::Switch { selector, cases } => {
+                mark_expr_globals(*selector, func, visited_exprs, non_switch_globals);
+                for case in cases {
+                    mark_non_switch_image_store_globals(
+                        &case.body,
+                        func,
+                        true,
+                        visited_exprs,
+                        non_switch_globals,
+                    );
+                }
+            }
+            Statement::Block(inner) => {
+                mark_non_switch_image_store_globals(
+                    inner,
+                    func,
+                    inside_switch_case,
+                    visited_exprs,
+                    non_switch_globals,
+                );
+            }
+            Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                mark_expr_globals(*condition, func, visited_exprs, non_switch_globals);
+                mark_non_switch_image_store_globals(
+                    accept,
+                    func,
+                    inside_switch_case,
+                    visited_exprs,
+                    non_switch_globals,
+                );
+                mark_non_switch_image_store_globals(
+                    reject,
+                    func,
+                    inside_switch_case,
+                    visited_exprs,
+                    non_switch_globals,
+                );
+            }
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                mark_non_switch_image_store_globals(
+                    body,
+                    func,
+                    inside_switch_case,
+                    visited_exprs,
+                    non_switch_globals,
+                );
+                mark_non_switch_image_store_globals(
+                    continuing,
+                    func,
+                    inside_switch_case,
+                    visited_exprs,
+                    non_switch_globals,
+                );
+                if let Some(cond) = break_if {
+                    mark_expr_globals(*cond, func, visited_exprs, non_switch_globals);
+                }
+            }
+            other => {
+                // Delegate every other statement variant to `mark_block_globals` via a single-stmt
+                // check without allocating a new Block.
+                let mut ignored_calls = Vec::new();
+                match other {
+                    Statement::Emit(range) => {
+                        for h in range.clone() {
+                            mark_expr_globals(h, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::Return { value } => {
+                        if let Some(v) = value {
+                            mark_expr_globals(*v, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::Store { pointer, value } => {
+                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::ImageStore {
+                        image,
+                        coordinate,
+                        array_index,
+                        value,
+                    } => {
+                        mark_expr_globals(*image, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
+                        if let Some(a) = array_index {
+                            mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
+                        }
+                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::ImageAtomic {
+                        image,
+                        coordinate,
+                        array_index,
+                        value,
+                        ..
+                    } => {
+                        mark_expr_globals(*image, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(*coordinate, func, visited_exprs, non_switch_globals);
+                        if let Some(a) = array_index {
+                            mark_expr_globals(*a, func, visited_exprs, non_switch_globals);
+                        }
+                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::Atomic {
+                        pointer,
+                        fun,
+                        value,
+                        ..
+                    } => {
+                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(*value, func, visited_exprs, non_switch_globals);
+                        if let naga::AtomicFunction::Exchange {
+                            compare: Some(cmp),
+                        } = fun
+                        {
+                            mark_expr_globals(*cmp, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::WorkGroupUniformLoad { pointer, .. } => {
+                        mark_expr_globals(*pointer, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::Call {
+                        function,
+                        arguments,
+                        ..
+                    } => {
+                        ignored_calls.push(*function);
+                        for arg in arguments {
+                            mark_expr_globals(*arg, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::RayQuery { query, fun } => {
+                        mark_expr_globals(*query, func, visited_exprs, non_switch_globals);
+                        if let naga::RayQueryFunction::Initialize {
+                            acceleration_structure,
+                            descriptor,
+                        } = fun
+                        {
+                            mark_expr_globals(
+                                *acceleration_structure,
+                                func,
+                                visited_exprs,
+                                non_switch_globals,
+                            );
+                            mark_expr_globals(*descriptor, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::SubgroupBallot { predicate, .. } => {
+                        if let Some(p) = predicate {
+                            mark_expr_globals(*p, func, visited_exprs, non_switch_globals);
+                        }
+                    }
+                    Statement::SubgroupCollectiveOperation { argument, .. } => {
+                        mark_expr_globals(*argument, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::SubgroupGather { mode, argument, .. } => {
+                        mark_expr_globals(*argument, func, visited_exprs, non_switch_globals);
+                        match mode {
+                            naga::GatherMode::Broadcast(idx)
+                            | naga::GatherMode::Shuffle(idx)
+                            | naga::GatherMode::ShuffleDown(idx)
+                            | naga::GatherMode::ShuffleUp(idx)
+                            | naga::GatherMode::ShuffleXor(idx)
+                            | naga::GatherMode::QuadBroadcast(idx) => {
+                                mark_expr_globals(*idx, func, visited_exprs, non_switch_globals);
+                            }
+                            naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                        }
+                    }
+                    Statement::CooperativeStore { target, data } => {
+                        mark_expr_globals(*target, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(data.pointer, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(data.stride, func, visited_exprs, non_switch_globals);
+                    }
+                    Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                        acceleration_structure,
+                        descriptor,
+                        payload,
+                    }) => {
+                        mark_expr_globals(
+                            *acceleration_structure,
+                            func,
+                            visited_exprs,
+                            non_switch_globals,
+                        );
+                        mark_expr_globals(*descriptor, func, visited_exprs, non_switch_globals);
+                        mark_expr_globals(*payload, func, visited_exprs, non_switch_globals);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn prune_switch_image_stores_in_block(
+    block: &mut Block,
+    exprs: &Arena<Expression>,
+    inside_switch_case: bool,
+    trim_handles: &HashSet<Handle<GlobalVariable>>,
+) -> bool {
+    let old = std::mem::replace(block, Block::new());
+    let mut removed_any = false;
+    for (mut stmt, span) in old.span_into_iter() {
+        match &mut stmt {
+            Statement::ImageStore { image, .. }
+                if inside_switch_case
+                    && matches!(
+                        exprs.try_get(*image).ok(),
+                        Some(Expression::GlobalVariable(g)) if trim_handles.contains(g)
+                    ) =>
+            {
+                removed_any = true;
+                continue;
+            }
+            Statement::Switch { cases, .. } => {
+                let has_default = cases
+                    .iter()
+                    .any(|c| matches!(c.value, naga::SwitchValue::Default));
+                let mut new_cases = Vec::with_capacity(cases.len());
+                for mut case in cases.drain(..) {
+                    let removed_here =
+                        prune_switch_image_stores_in_block(&mut case.body, exprs, true, trim_handles);
+                    if has_default
+                        && removed_here
+                        && !case.fall_through
+                        && !matches!(case.value, naga::SwitchValue::Default)
+                        && case.body.is_empty()
+                    {
+                        removed_any = true;
+                        continue;
+                    }
+                    removed_any |= removed_here;
+                    new_cases.push(case);
+                }
+                *cases = new_cases;
+            }
+            Statement::Block(inner) => {
+                removed_any |=
+                    prune_switch_image_stores_in_block(inner, exprs, inside_switch_case, trim_handles);
+            }
+            Statement::If { accept, reject, .. } => {
+                removed_any |=
+                    prune_switch_image_stores_in_block(accept, exprs, inside_switch_case, trim_handles);
+                removed_any |=
+                    prune_switch_image_stores_in_block(reject, exprs, inside_switch_case, trim_handles);
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                removed_any |=
+                    prune_switch_image_stores_in_block(body, exprs, inside_switch_case, trim_handles);
+                removed_any |= prune_switch_image_stores_in_block(
+                    continuing,
+                    exprs,
+                    inside_switch_case,
+                    trim_handles,
+                );
+            }
+            _ => {}
+        }
+        block.push(stmt, span);
+    }
+    removed_any
+}
+
+/// Trim excess speculative `BoundedIndexed` storage-texture dispatch arms after `ir_opt` and
+/// dead-binding pruning ONLY when live `storage_textures` still exceed `limits.max_storage_textures`
+/// (`#2382`, Refs `#663`).
+///
+/// Never touches any shader within `limits.max_storage_textures` (8), never drops a direct or
+/// 2-way storage texture, and only trims highest-index `bounded_only_slots` whose sole references
+/// in the module are `Statement::ImageStore` inside `Statement::Switch` cases.
+pub fn trim_speculative_bounded_storage_textures(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    bounded_only_slots: &BTreeSet<(u32, u32)>,
+    limits: StageBindingLimits,
+) -> usize {
+    if bounded_only_slots.is_empty() {
+        return 0;
+    }
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, false, false);
+    if counts.storage_textures <= limits.max_storage_textures {
+        return 0;
+    }
+    let excess = counts.storage_textures - limits.max_storage_textures;
+
+    let mut non_switch_globals: HashSet<Handle<GlobalVariable>> = HashSet::new();
+    for ep in &module.entry_points {
+        let mut visited_exprs = HashSet::new();
+        mark_non_switch_image_store_globals(
+            &ep.function.body,
+            &ep.function,
+            false,
+            &mut visited_exprs,
+            &mut non_switch_globals,
+        );
+    }
+    for (_, func) in module.functions.iter() {
+        let mut visited_exprs = HashSet::new();
+        mark_non_switch_image_store_globals(
+            &func.body,
+            func,
+            false,
+            &mut visited_exprs,
+            &mut non_switch_globals,
+        );
+    }
+
+    let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
+        .global_variables
+        .iter()
+        .filter_map(|(h, var)| {
+            let rb = var.binding?;
+            if rb.group == RUNTIME_OWNED_GROUP {
+                return None;
+            }
+            if !matches!(
+                module.types[var.ty].inner,
+                TypeInner::Image {
+                    class: ImageClass::Storage { .. },
+                    ..
+                }
+            ) {
+                return None;
+            }
+            let slot = (rb.group, rb.binding);
+            if bounded_only_slots.contains(&slot) && !non_switch_globals.contains(&h) {
+                Some((slot, h))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // Trim highest binding indices first (highest `BoundedIndexed` array indices) for determinism.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    let trim_handles: HashSet<Handle<GlobalVariable>> = candidates
+        .into_iter()
+        .take(excess)
+        .map(|(_, h)| h)
+        .collect();
+
+    for ep in &mut module.entry_points {
+        prune_switch_image_stores_in_block(
+            &mut ep.function.body,
+            &ep.function.expressions,
+            false,
+            &trim_handles,
+        );
+    }
+    for (_, func) in module.functions.iter_mut() {
+        prune_switch_image_stores_in_block(
+            &mut func.body,
+            &func.expressions,
+            false,
+            &trim_handles,
+        );
+    }
+
+    let referenced = collect_referenced_globals(module);
+    let mut keep_or_redirect: HashMap<Handle<GlobalVariable>, Option<Handle<GlobalVariable>>> =
+        HashMap::new();
+    let mut trimmed = 0usize;
+    for h in trim_handles {
+        if !referenced.contains(&h) {
+            keep_or_redirect.insert(h, None);
+            trimmed += 1;
+        }
+    }
+    if trimmed > 0 {
+        rebuild_globals_with_remap(module, &keep_or_redirect);
+        sync_bindings_with_module(module, bindings);
+    }
+    trimmed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rdna2_to_wgsl::{CbvDwordSource, WGPU_STORAGE_FORMAT_RGBA8_UNORM};
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    fn validate_and_roundtrip(module: &Module) -> String {
+        let mut validator = Validator::new(ValidationFlags::all(), Capabilities::empty());
+        let info = validator
+            .validate(module)
+            .unwrap_or_else(|e| panic!("naga validate failed:\n{}", e.emit_to_string("")));
+        let wgsl = naga::back::wgsl::write_string(
+            module,
+            &info,
+            naga::back::wgsl::WriterFlags::empty(),
+        )
+        .expect("naga WGSL emit failed");
+        let reparsed = naga::front::wgsl::parse_str(&wgsl)
+            .unwrap_or_else(|e| panic!("WGSL reparse failed:\n{}\nWGSL:\n{wgsl}", e.emit_to_string(&wgsl)));
+        let mut rev = Validator::new(ValidationFlags::all(), Capabilities::empty());
+        rev.validate(&reparsed)
+            .unwrap_or_else(|e| panic!("WGSL revalidate failed:\n{}\nWGSL:\n{wgsl}", e.emit_to_string(&wgsl)));
+        wgsl
+    }
+
+    #[test]
+    fn canonicalizes_nested_cbv_ref_and_pow2_stride_aliases() {
+        let h_shift_only = CbvIndexedHeapSource {
+            cbv: CbvRefSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            },
+            byte_offset: 16,
+            shift: 5,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride: 0,
+        };
+        let h_mul_pow2 = CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+            byte_offset: 16,
+            shift: 0,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride: 32,
+        };
+        let h_redundant_stride = CbvIndexedHeapSource {
+            cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+            byte_offset: 16,
+            shift: 5,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride: 32,
+        };
+        let h_non_pow2 = CbvIndexedHeapSource {
+            cbv: CbvRefSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            },
+            byte_offset: 16,
+            shift: 0,
+            bit_offset: 0,
+            mask: u32::MAX,
+            stride: 24,
+        };
+
+        // Nested `CbvRefSource::Table` must populate `known_table_sgprs` even without a top-level Table binding.
+        let bindings = vec![WgslBindingInfo {
+            group: 0,
+            binding: 0,
+            kind: "storage-texture",
+            name: "uav_tex0".to_string(),
+            view_dimension: Some("2d"),
+            storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::CbvIndexedResourceHeap(h_shift_only)),
+        }];
+        let known = collect_known_table_sgprs(&bindings);
+        assert!(known.contains(&4));
+
+        let c_shift = canonicalize_binding_source(
+            WgslBindingSource::CbvIndexedResourceHeap(h_shift_only),
+            &known,
+        );
+        let c_mul = canonicalize_binding_source(
+            WgslBindingSource::CbvIndexedResourceHeap(h_mul_pow2),
+            &known,
+        );
+        let c_red = canonicalize_binding_source(
+            WgslBindingSource::CbvIndexedResourceHeap(h_redundant_stride),
+            &known,
+        );
+        assert_eq!(c_shift, c_mul);
+        assert_eq!(c_shift, c_red);
+
+        // Non-power-of-two stride must stay intact.
+        assert_eq!(
+            canonicalize_binding_source(
+                WgslBindingSource::CbvIndexedResourceHeap(h_non_pow2),
+                &known
+            ),
+            WgslBindingSource::CbvIndexedResourceHeap(h_non_pow2)
+        );
+
+        // Lane-indexed heap window_base + power-of-two stride canonicalization.
+        let l_a = LaneIndexedHeapSource {
+            max_count: 16,
+            shift: 5,
+            stride: 0,
+            window_base: Some(CbvDwordSource {
+                cbv: CbvRefSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0,
+                },
+                byte_offset: 8,
+                bit_offset: 0,
+                mask: u32::MAX,
+            }),
+        };
+        let l_b = LaneIndexedHeapSource {
+            max_count: 16,
+            shift: 0,
+            stride: 32,
+            window_base: Some(CbvDwordSource {
+                cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                byte_offset: 8,
+                bit_offset: 0,
+                mask: u32::MAX,
+            }),
+        };
+        assert_eq!(
+            canonicalize_binding_source(WgslBindingSource::LaneIndexedResourceHeap(l_a), &known),
+            canonicalize_binding_source(WgslBindingSource::LaneIndexedResourceHeap(l_b), &known)
+        );
+    }
+
+    #[test]
+    fn deduplicates_readonly_and_readwrite_storage_aliases_freeing_headroom_for_uniform_spillover() {
+        let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 4> }\n");
+        let mut bindings = Vec::new();
+        // 13 live uniform buffers (1 over D3D12 limit of 12).
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "uniform",
+                name: format!("cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(64),
+                highest_vec4_offset: Some(0),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }),
+            });
+        }
+        // 16 live storage buffers where binding 20 (read) and binding 21 (read_write) share the
+        // exact same canonical source (`RootDescriptor { 4, Some(0x400) }` vs `Table { 4, 0x400 }`).
+        for i in 0..16u32 {
+            let b = 20 + i;
+            let is_rw = i >= 1;
+            let access = if is_rw { "read_write" } else { "read" };
+            let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, {access}> sb{i}: array<u32>;");
+            let source = if i == 0 {
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr: 4,
+                    table_byte_offset: Some(0x400),
+                }
+            } else if i == 1 {
+                WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x400,
+                }
+            } else {
+                WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x400 + i * 32,
+                }
+            };
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: if is_rw { "storage" } else { "read-only-storage" },
+                name: format!("sb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(source),
+            });
+        }
+        wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+        }
+        for i in 0..16u32 {
+            let _ = writeln!(wgsl, "  acc = acc + sb{i}[0];");
+        }
+        wgsl.push_str("  sb1[0] = acc;\n}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input WGSL");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let stats = compact_module_bindings(
+            &mut module,
+            &mut bindings,
+            false,
+            false,
+            &BTreeSet::new(),
+            limits,
+        );
+
+        assert_eq!(stats.duplicate_bindings_folded, 1);
+        assert_eq!(stats.uniform_promoted_to_storage, 1);
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 12);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        // The surviving folded binding at slot (0, 20) must have been upgraded to writable `"storage"`.
+        let folded_sb = bindings
+            .iter()
+            .find(|b| b.group == 0 && b.binding == 20)
+            .expect("folded primary storage buffer must survive");
+        assert_eq!(folded_sb.kind, "storage");
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn compact_prunes_unreferenced_atomic_placeholder_to_open_uniform_spillover_headroom() {
+        let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 4> }\n");
+        let mut bindings = Vec::new();
+        let mut preserve = BTreeSet::new();
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "uniform",
+                name: format!("cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(64),
+                highest_vec4_offset: Some(0),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }),
+            });
+        }
+        // 15 live storage buffers + 1 unreferenced atomic-only placeholder in `preserve` = 16.
+        for i in 0..16u32 {
+            let b = 20 + i;
+            let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read_write> uav{i}: array<u32>;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: "storage",
+                name: format!("uav{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x400 + i * 32,
+                }),
+            });
+            if i == 15 {
+                preserve.insert((0, b));
+            }
+        }
+        wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+        }
+        for i in 0..15u32 {
+            let _ = writeln!(wgsl, "  uav{i}[0] = acc;");
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input WGSL");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let stats = compact_module_bindings(&mut module, &mut bindings, false, false, &preserve, limits);
+        assert_eq!(stats.dead_bindings_pruned, 1);
+        assert_eq!(stats.uniform_promoted_to_storage, 1);
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 12);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn deduplicates_storage_textures_with_pow2_stride_and_nested_table_aliases() {
+        let mut wgsl = String::new();
+        let mut bindings = Vec::new();
+        // 9 storage textures where slots 7 and 8 alias slots 0 and 1 via stride=32 / RootDescriptor.
+        for i in 0..9u32 {
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({i}) var uav_tex{i}: texture_storage_2d<rgba8unorm, write>;"
+            );
+            let source = match i {
+                0..=6 => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 4,
+                        table_byte_offset: 0,
+                    },
+                    byte_offset: i * 4,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 0,
+                }),
+                7 => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 0,
+                    shift: 0,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                }),
+                _ => WgslBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 4,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                }),
+            };
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "storage-texture",
+                name: format!("uav_tex{i}"),
+                view_dimension: Some("2d"),
+                storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(source),
+            });
+        }
+        wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n");
+        for i in 0..9u32 {
+            let _ = writeln!(
+                wgsl,
+                "  textureStore(uav_tex{i}, vec2<i32>(0, 0), vec4<f32>(1.0));"
+            );
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input WGSL");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let stats = compact_module_bindings(
+            &mut module,
+            &mut bindings,
+            false,
+            false,
+            &BTreeSet::new(),
+            limits,
+        );
+        assert_eq!(stats.duplicate_bindings_folded, 2);
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.storage_textures, 7);
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn trim_speculative_bounded_storage_textures_caps_only_over_limit_switch_arms() {
+        let build_case = |bounded_count: u32| -> (Module, Vec<WgslBindingInfo>, BTreeSet<(u32, u32)>) {
+            let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 1> }\n");
+            let mut bindings = Vec::new();
+            let mut bounded_slots = BTreeSet::new();
+            wgsl.push_str("@group(0) @binding(0) var<uniform> cb0: Rdna2Cbv;\n");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: 0,
+                kind: "uniform",
+                name: "cb0".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(16),
+                highest_vec4_offset: Some(0),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0,
+                }),
+            });
+            // 2 direct storage textures at bindings 1 and 2.
+            for d in 0..2u32 {
+                let b = 1 + d;
+                let _ = writeln!(
+                    wgsl,
+                    "@group(0) @binding({b}) var dir_tex{d}: texture_storage_2d<rgba8unorm, write>;"
+                );
+                bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: b,
+                    kind: "storage-texture",
+                    name: format!("dir_tex{d}"),
+                    view_dimension: Some("2d"),
+                    storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: Some(WgslBindingSource::Table {
+                        user_sgpr: 4,
+                        table_byte_offset: 32 + d * 32,
+                    }),
+                });
+            }
+            // `bounded_count` speculative BoundedIndexed storage textures at bindings 10..
+            for k in 0..bounded_count {
+                let b = 10 + k;
+                let _ = writeln!(
+                    wgsl,
+                    "@group(0) @binding({b}) var bnd_tex{k}: texture_storage_2d<rgba8unorm, write>;"
+                );
+                bounded_slots.insert((0, b));
+                bindings.push(WgslBindingInfo {
+                    group: 0,
+                    binding: b,
+                    kind: "storage-texture",
+                    name: format!("bnd_tex{k}"),
+                    view_dimension: Some("2d"),
+                    storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                    min_binding_size_bytes: None,
+                    highest_vec4_offset: None,
+                    source: Some(WgslBindingSource::CbvIndexedResourceHeap(
+                        CbvIndexedHeapSource {
+                            cbv: CbvRefSource::Table {
+                                user_sgpr: 4,
+                                table_byte_offset: 0,
+                            },
+                            byte_offset: k * 4,
+                            shift: 5,
+                            bit_offset: 0,
+                            mask: u32::MAX,
+                            stride: 32,
+                        },
+                    )),
+                });
+            }
+            wgsl.push_str(
+                "@compute @workgroup_size(1, 1, 1)\nfn main() {\n\
+                 textureStore(dir_tex0, vec2<i32>(0, 0), vec4<f32>(1.0));\n\
+                 textureStore(dir_tex1, vec2<i32>(1, 0), vec4<f32>(1.0));\n\
+                 switch (cb0.data[0].x) {\n",
+            );
+            for k in 0..bounded_count {
+                let _ = writeln!(
+                    wgsl,
+                    "  case {k}u: {{ textureStore(bnd_tex{k}, vec2<i32>(0, 0), vec4<f32>(1.0)); }}"
+                );
+            }
+            wgsl.push_str("  default: {}\n }\n}\n");
+            let module = naga::front::wgsl::parse_str(&wgsl).expect("parse switch WGSL");
+            (module, bindings, bounded_slots)
+        };
+
+        let limits = StageBindingLimits::webgpu_d3d12();
+
+        // Case A: 2 direct + 6 bounded = 8 (within limit) -> 0 trimmed!
+        let (mut m_ok, mut b_ok, slots_ok) = build_case(6);
+        let trimmed_ok =
+            trim_speculative_bounded_storage_textures(&mut m_ok, &mut b_ok, &slots_ok, limits);
+        assert_eq!(trimmed_ok, 0);
+        assert_eq!(
+            StageBindingCounts::from_wgsl_bindings(&b_ok, false, false).storage_textures,
+            8
+        );
+        validate_and_roundtrip(&m_ok);
+
+        // Case B: 2 direct + 8 bounded = 10 (over limit by 2) -> trims highest 2 bounded slots!
+        let (mut m_over, mut b_over, slots_over) = build_case(8);
+        let trimmed_over =
+            trim_speculative_bounded_storage_textures(&mut m_over, &mut b_over, &slots_over, limits);
+        assert_eq!(trimmed_over, 2);
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&b_over, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.storage_textures, 8);
+        assert!(b_over.iter().any(|b| b.name == "dir_tex0"));
+        assert!(b_over.iter().any(|b| b.name == "dir_tex1"));
+        assert!(b_over.iter().any(|b| b.name == "bnd_tex5"));
+        assert!(!b_over.iter().any(|b| b.name == "bnd_tex6"));
+        assert!(!b_over.iter().any(|b| b.name == "bnd_tex7"));
+        validate_and_roundtrip(&m_over);
+    }
 }
