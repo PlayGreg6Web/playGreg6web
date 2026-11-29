@@ -5354,6 +5354,35 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     ex.wait_idle();
     ex.poll();
     CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable + 1);
+
+    // A volume meeting 2d / 2d-array entries (the title's default SRV of a 3d texture, a texture_2d binding) and
+    // a 2d texture meeting a 3d entry: no view has the entry's dimension, so the entry is its dummy and the
+    // group stays valid (it used to be rejected and its draws skipped).
+    gpu::CommandEncoder vol;
+    GpuCreateTexture2Payload t3 = texture2(9660, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
+    t3.depth_or_layers = 4;
+    t3.dimension = 2;
+    emit(vol, GpuOpcode::CreateTexture2, bytes_of(t3));
+    const std::pair<uint32_t, uint8_t> vcases[] = {{9660, 2}, {9660, 3}, {9600, 6}};  // texture, entry dim
+    uint32_t vid = 9661;
+    for (const auto& [tex, entry_dim] : vcases) {
+        std::vector<uint8_t> vl;
+        append(vl, GpuCreateBindGroupLayoutPayload{vid, 1, 0, 0, 0});
+        append(vl, layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, entry_dim));
+        emit(vol, GpuOpcode::CreateBindGroupLayout, vl);
+        create_bind_group(vol, vid + 1, vid, {bg_entry(0, GpuBindResourceType::TextureView, tex)});
+        vid += 2;
+    }
+    run(ex, vol);
+    ex.wait_idle();
+    ex.poll();
+    const ExecutorStats& sv = ex.stats();
+    CHECK(sv.device_errors == before.device_errors);
+    CHECK(sv.invalid_bind_groups == before.invalid_bind_groups);
+    CHECK(sv.view_dim_unfixable == before.view_dim_unfixable + 4);
+    CHECK(sv.view_dim_unfixable_kinds.at("3d->2d") >= 1);
+    CHECK(sv.view_dim_unfixable_kinds.at("3d->2d-array") >= 1);
+    CHECK(sv.view_dim_unfixable_kinds.at("2d-array->3d") >= 1);
 }
 
 // A title view whose array layer / mip range runs past the texture (an array T# longer than the resource):
