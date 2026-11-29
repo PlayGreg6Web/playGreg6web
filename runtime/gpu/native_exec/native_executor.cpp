@@ -45,6 +45,7 @@
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
 #include "gpu/native_exec/blob_cache.h"
+#include "gpu/native_exec/journal_copier.h"
 #include "gpu/native_exec/clear_model.h"
 #include "gpu/native_exec/binding_fit_model.h"
 #include "gpu/native_exec/view_alias_model.h"
@@ -2705,7 +2706,7 @@ struct NativeExecutor::Impl {
         uint16_t opcode = 0;
         uint16_t flags = 0;
         uint32_t id = 0;
-        std::vector<uint8_t> payload;
+        JournalBytes payload;  // a texture write's bytes past its header may still be in journal_copier
         bool live = true;
         bool content = false;  // a texture write (else a creation)
     };
@@ -2713,7 +2714,7 @@ struct NativeExecutor::Impl {
     // it (the gap before a first write is zero, as in a fresh buffer). Replayed after the creations.
     static constexpr uint32_t kJournalPageBytes = 64u << 10;
     struct JournalBuffer {
-        std::map<uint32_t, std::vector<uint8_t>> pages;
+        std::map<uint32_t, JournalBytes> pages;  // filled through journal_copier
         uint64_t bytes = 0;
         uint16_t flags = 0;
     };
@@ -2732,6 +2733,9 @@ struct NativeExecutor::Impl {
     std::unordered_map<uint32_t, JournalRes> journal_res;
     size_t journal_dead = 0;
     bool journal_overflowed = false;  // creations alone outgrew the budget: a recovery is impossible
+    // The journal's byte copies on a worker (journal_copier.h); synced before execute() returns and before
+    // the journal is replayed. Declared after the journal: destroyed (drained) before its storage.
+    JournalCopier journal_copier;
     uint64_t journal_budget = 0;
     bool fatal = false;
     bool drop_next_present = false;
@@ -2831,13 +2835,17 @@ struct NativeExecutor::Impl {
         if (!e.live) return;
         stats.journal_bytes -= e.payload.size();
         if (!e.content) stats.journal_create_bytes -= e.payload.size();
-        std::vector<uint8_t>().swap(e.payload);
+        e.payload.release(journal_copier);
         e.live = false;
         ++journal_dead;
     }
 
     // Drops the journaled content of `id` (its buffer pages / texture writes); the resource is re-created
     // empty by a recovery. Later writes to it are not journaled until it is destroyed.
+    void journal_release_pages(JournalBuffer& jb) {
+        for (auto& kv : jb.pages) kv.second.release(journal_copier);
+    }
+
     void journal_drop_content(uint32_t id, JournalRes& r) {
         if (r.dropped) return;
         r.dropped = true;
@@ -2847,6 +2855,7 @@ struct NativeExecutor::Impl {
         r.tex_writes.clear();
         if (auto it = journal_buffers.find(id); it != journal_buffers.end()) {
             stats.journal_bytes -= it->second.bytes;
+            journal_release_pages(it->second);
             journal_buffers.erase(it);
         }
         r.content_bytes = 0;
@@ -2911,9 +2920,14 @@ struct NativeExecutor::Impl {
                     const uint32_t pi = static_cast<uint32_t>(off / kJournalPageBytes);
                     const uint64_t pstart = uint64_t{pi} * kJournalPageBytes;
                     const uint64_t pend = std::min<uint64_t>(end, pstart + kJournalPageBytes);
-                    std::vector<uint8_t>& pg = jb.pages[pi];
-                    if (pg.size() < pend - pstart) pg.resize(static_cast<size_t>(pend - pstart), 0);
-                    std::memcpy(pg.data() + (off - pstart), src + (off - w.dst_offset), static_cast<size_t>(pend - off));
+                    JournalBytes& pg = jb.pages[pi];
+                    const size_t at = static_cast<size_t>(off - pstart), want = static_cast<size_t>(pend - pstart);
+                    if (pg.size() < want) {
+                        const size_t old = pg.size();
+                        pg.grow(want, kJournalPageBytes, journal_copier);
+                        if (at > old) journal_copier.zero(pg.data() + old, at - old);  // the gap before the write
+                    }
+                    journal_copier.copy(pg.data() + at, src + (off - w.dst_offset), static_cast<size_t>(pend - off));
                     off = pend;
                 }
                 jb.bytes += grow;
@@ -2958,7 +2972,11 @@ struct NativeExecutor::Impl {
             e.flags = p.flags;
             e.id = id;
             e.content = true;
-            e.payload.assign(p.payload, p.payload + p.payload_bytes);
+            // The header inline (the box checks above read it), the texels by the copier.
+            e.payload.allocate(p.payload_bytes);
+            std::memcpy(e.payload.data(), p.payload, sizeof(GpuWriteTexturePayload));
+            journal_copier.copy(e.payload.data() + sizeof(GpuWriteTexturePayload), p.payload + sizeof(GpuWriteTexturePayload),
+                                p.payload_bytes - sizeof(GpuWriteTexturePayload));
             stats.journal_bytes += p.payload_bytes;
             r.content_bytes += p.payload_bytes;
             r.tex_writes.push_back(journal.size());
@@ -2987,7 +3005,8 @@ struct NativeExecutor::Impl {
         e.opcode = p.opcode;
         e.flags = p.flags;
         e.id = id;
-        e.payload.assign(p.payload, p.payload + p.payload_bytes);
+        e.payload.allocate(p.payload_bytes);  // a creation: copied inline (recreate_bind_group reads it any time)
+        std::memcpy(e.payload.data(), p.payload, p.payload_bytes);
         stats.journal_bytes += p.payload_bytes;
         stats.journal_create_bytes += p.payload_bytes;
         journal_by_id[id].push_back(journal.size());
@@ -3001,6 +3020,7 @@ struct NativeExecutor::Impl {
         }
         if (auto it = journal_buffers.find(id); it != journal_buffers.end()) {
             stats.journal_bytes -= it->second.bytes;
+            journal_release_pages(it->second);
             journal_buffers.erase(it);
         }
         journal_res.erase(id);
@@ -3025,6 +3045,7 @@ struct NativeExecutor::Impl {
     // Re-dispatches the journal onto the new device: the creations and texture writes in order, then
     // every buffer's pages. False: the device was lost again.
     bool journal_replay() {
+        journal_copier.sync();
         for (const JournalEntry& e : journal) {
             if (!e.live) continue;
             // Bind groups come back when the stream binds them (recreate_bind_group, like a group evicted for
@@ -7867,7 +7888,7 @@ struct NativeExecutor::Impl {
         if (!bg_evicted.erase(id)) return false;
         const JournalEntry* e = journaled_bind_group(id);
         if (!e) return false;
-        const std::vector<uint8_t> payload = e->payload;  // create_bind_group2 must not see the journal move
+        const std::vector<uint8_t> payload(e->payload.data(), e->payload.data() + e->payload.size());  // create_bind_group2 must not see the journal move
         Packet p;
         p.opcode = e->opcode;
         p.flags = e->flags;
@@ -11941,6 +11962,9 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
         s.purge_retired();
     }
     s.sample_memory();
+    s.journal_copier.sync();  // the journaled payloads point into this batch
+    s.stats.journal_offload_bytes = s.journal_copier.offloaded_bytes();
+    s.stats.journal_sync_wait_ns = s.journal_copier.sync_wait_ns();
     const uint64_t t3 = Impl::now_ns();
     s.stats.ns_execute += t1 - t0;
     s.stats.ns_flush_readbacks += t2 - t1;
@@ -12126,6 +12150,8 @@ std::string NativeExecutor::stats_json() const {
     num("journal_bytes", st.journal_bytes);
     num("journal_overflows", st.journal_overflows);
     num("journal_create_bytes", st.journal_create_bytes);
+    num("journal_offload_bytes", st.journal_offload_bytes);
+    num("journal_sync_wait_ns", st.journal_sync_wait_ns);
     num("journal_budget", st.journal_budget);
     num("journal_evicted_resources", st.journal_evicted_resources);
     num("journal_evicted_bytes", st.journal_evicted_bytes);

@@ -222,6 +222,8 @@ struct ExecutorStats {
     uint64_t recovery_gpu_resources_reset = 0;  // render-target / storage resources re-created empty (GPU-written)
     uint64_t journal_bytes = 0;               // live journal size (creations + content)
     uint64_t journal_create_bytes = 0;        // ... of it creations (shaders, pipelines, layouts, bind groups, ...)
+    uint64_t journal_offload_bytes = 0;       // journal bytes copied / zeroed on the copier thread (journal_copier.h)
+    uint64_t journal_sync_wait_ns = 0;        // executor time waiting for that thread at the end of a batch
     uint64_t journal_budget = 0;              // the effective budget (recovery_journal_bytes, raised by _auto)
     uint64_t journal_overflows = 0;           // writes that did not fit the budget (their resource's content dropped)
     uint64_t journal_evicted_resources = 0;   // resources whose journaled content was dropped for the budget
