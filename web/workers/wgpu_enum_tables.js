@@ -1,0 +1,1097 @@
+// Frozen WebGPU ABI enum lookup tables, opcode/payload constants, and pure enum/format
+// capability validators extracted from render_state_packets.js (Issue #2295).
+//
+// Dual classic Web Worker (importScripts -> globalThis.PlayGta6WgpuEnumTables) and
+// Node CommonJS (module.exports) compatible, with zero leaked top-level lexical bindings.
+
+(function (globalScope) {
+  'use strict';
+
+  // "WebGPU enum codes" (docs/gpu_commands.md): numbering of the pso::Wgpu* enums and the *_name()
+  // tables in runtime/gpu/pso_cache.{h,cpp}. tests/test_render_state_packets.mjs cross-checks them.
+  const TEXTURE_FORMAT_NAMES = Object.freeze([
+    'undefined', 'r8unorm', 'r8snorm', 'r8uint', 'r8sint', 'r16unorm', 'r16snorm', 'r16uint',
+    'r16sint', 'r16float', 'rg8unorm', 'rg8snorm', 'rg8uint', 'rg8sint', 'r32uint', 'r32sint',
+    'r32float', 'rg16unorm', 'rg16snorm', 'rg16uint', 'rg16sint', 'rg16float', 'rgba8unorm',
+    'rgba8unorm-srgb', 'rgba8snorm', 'rgba8uint', 'rgba8sint', 'bgra8unorm', 'bgra8unorm-srgb',
+    'rgb9e5ufloat', 'rgb10a2uint', 'rgb10a2unorm', 'rg11b10ufloat', 'rg32uint', 'rg32sint',
+    'rg32float', 'rgba16unorm', 'rgba16snorm', 'rgba16uint', 'rgba16sint', 'rgba16float',
+    'rgba32uint', 'rgba32sint', 'rgba32float', 'stencil8', 'depth16unorm', 'depth24plus',
+    'depth24plus-stencil8', 'depth32float', 'depth32float-stencil8', 'bc1-rgba-unorm',
+    'bc1-rgba-unorm-srgb', 'bc2-rgba-unorm', 'bc2-rgba-unorm-srgb', 'bc3-rgba-unorm',
+    'bc3-rgba-unorm-srgb', 'bc4-r-unorm', 'bc4-r-snorm', 'bc5-rg-unorm', 'bc5-rg-snorm',
+    'bc6h-rgb-ufloat', 'bc6h-rgb-float', 'bc7-rgba-unorm', 'bc7-rgba-unorm-srgb',
+  ]);
+  const VERTEX_FORMAT_NAMES = Object.freeze([
+    'undefined', 'uint8', 'uint8x2', 'uint8x4', 'sint8', 'sint8x2', 'sint8x4', 'unorm8', 'unorm8x2',
+    'unorm8x4', 'snorm8', 'snorm8x2', 'snorm8x4', 'uint16', 'uint16x2', 'uint16x4', 'sint16',
+    'sint16x2', 'sint16x4', 'unorm16', 'unorm16x2', 'unorm16x4', 'snorm16', 'snorm16x2', 'snorm16x4',
+    'float16', 'float16x2', 'float16x4', 'float32', 'float32x2', 'float32x3', 'float32x4', 'uint32',
+    'uint32x2', 'uint32x3', 'uint32x4', 'sint32', 'sint32x2', 'sint32x3', 'sint32x4',
+    'unorm10-10-10-2', 'unorm8x4-bgra',
+  ]);
+  const BLEND_FACTOR_NAMES = Object.freeze([
+    'zero', 'one', 'src', 'one-minus-src', 'src-alpha', 'one-minus-src-alpha', 'dst', 'one-minus-dst',
+    'dst-alpha', 'one-minus-dst-alpha', 'src-alpha-saturated', 'constant', 'one-minus-constant',
+    'src1', 'one-minus-src1', 'src1-alpha', 'one-minus-src1-alpha',
+  ]);
+  const BLEND_OPERATION_NAMES = Object.freeze(['add', 'subtract', 'reverse-subtract', 'min', 'max']);
+  const COMPARE_FUNCTION_NAMES = Object.freeze([
+    'undefined', 'never', 'less', 'equal', 'less-equal', 'greater', 'not-equal', 'greater-equal', 'always',
+  ]);
+  const STENCIL_OPERATION_NAMES = Object.freeze([
+    'keep', 'zero', 'replace', 'invert', 'increment-clamp', 'decrement-clamp', 'increment-wrap',
+    'decrement-wrap',
+  ]);
+  const CULL_MODE_NAMES = Object.freeze(['none', 'front', 'back']);
+  const FRONT_FACE_NAMES = Object.freeze(['ccw', 'cw']);
+  const PRIMITIVE_TOPOLOGY_NAMES = Object.freeze([
+    'triangle-list', 'triangle-strip', 'line-list', 'line-strip', 'point-list',
+  ]);
+  const INDEX_FORMAT_NAMES = Object.freeze(['undefined', 'uint16', 'uint32']);
+  const VERTEX_STEP_MODE_NAMES = Object.freeze(['unused', 'vertex', 'instance']);
+  const LOAD_OP_NAMES = Object.freeze(['undefined', 'load', 'clear']);
+  const STORE_OP_NAMES = Object.freeze(['undefined', 'store', 'discard']);
+  const TEXTURE_ASPECT_NAMES = Object.freeze(['all', 'depth-only', 'stencil-only']);
+
+  // Packet-level enums defined in runtime/abi/playgta6_abi.h.
+  const VIEW_DIMENSION_NAMES = Object.freeze([
+    'undefined', '1d', '2d', '2d-array', 'cube', 'cube-array', '3d',
+  ]);
+  const BINDING_LAYOUT_TYPE = Object.freeze({ BUFFER: 0, SAMPLER: 1, TEXTURE: 2, STORAGE_TEXTURE: 3 });
+  const BUFFER_BINDING_TYPE_NAMES = Object.freeze(['uniform', 'storage', 'read-only-storage']);
+  const SAMPLER_BINDING_TYPE_NAMES = Object.freeze(['filtering', 'non-filtering', 'comparison']);
+  const TEXTURE_SAMPLE_TYPE_NAMES = Object.freeze(['float', 'unfilterable-float', 'depth', 'sint', 'uint']);
+  const STORAGE_TEXTURE_ACCESS_NAMES = Object.freeze(['write-only', 'read-only', 'read-write']);
+  const ADDRESS_MODE_NAMES = Object.freeze(['clamp-to-edge', 'repeat', 'mirror-repeat']);
+  const FILTER_MODE_NAMES = Object.freeze(['nearest', 'linear']);
+  const BIND_RESOURCE_TYPE = Object.freeze({ BUFFER: 0, TEXTURE_VIEW: 1, SAMPLER: 2 });
+
+  const V2_OPCODES = Object.freeze({
+    CREATE_BIND_GROUP_LAYOUT: 22,
+    CREATE_PIPELINE_LAYOUT: 23,
+    CREATE_RENDER_PIPELINE2: 24,
+    CREATE_COMPUTE_PIPELINE2: 25,
+    BEGIN_RENDER_PASS: 26,
+    END_RENDER_PASS: 27,
+    SET_VIEWPORT: 28,
+    SET_SCISSOR_RECT: 29,
+    SET_BLEND_CONSTANT: 30,
+    SET_STENCIL_REFERENCE: 31,
+    CREATE_BIND_GROUP2: 32,
+    SET_BIND_GROUP2: 33,
+    CREATE_SAMPLER2: 34,
+    CREATE_TEXTURE2: 35,
+  });
+
+  // Native-executor extension opcodes outside GpuOpcode (runtime/abi/playgta6_abi.h
+  // kGpuOpcodeCopyTexture = 62, kGpuOpcodeClearTexture = 63).
+  // Kept separate from V2_OPCODES so enum parity tests against GpuOpcode stay exact.
+  const OPCODE_COPY_TEXTURE = 62;
+  const COPY_TEXTURE_PAYLOAD_BYTES = 56;
+  const OPCODE_CLEAR_TEXTURE = 63;
+  const CLEAR_TEXTURE_PAYLOAD_BYTES = 8;
+
+  const TEXTURE_DIMENSION_NAMES = Object.freeze(['1d', '2d', '3d']);
+
+  const SWAPCHAIN_TEXTURE_ID = 0xffffffff;
+  const MANIFEST_REFERENCE_FLAG = 0x1;
+  const BINDING_ARRAYS_LAYOUT_FLAG = 0x2;
+  const BINDING_ARRAYS_BG_FLAG = 0x1;
+  const RT_ARENA_GROUP_INDEX = 3;
+  const RT_ARENA_BINDING_MIN = 16;
+  const RT_ARENA_BINDING_MAX = 21;
+  const KEY_OFFSET = 16; // CreateRenderPipeline2: header, then the 376-byte key
+  const KEY_SIZE = 376;
+  const CREATE_TEXTURE2_BYTES = 40;
+  const MAX_TEXTURE_VIEW_FORMATS = 8;
+
+  // Fixed-size binary packet byte lengths for ABI v2 codecs.
+  const VIEWPORT_PACKET_BYTES = 24;
+  const SCISSOR_PACKET_BYTES = 16;
+  const BLEND_CONSTANTS_PACKET_BYTES = 16;
+  const STENCIL_REF_PACKET_BYTES = 4;
+  const PRIMITIVE_TOPOLOGY_PACKET_BYTES = 5;
+  const SAMPLER2_PACKET_BYTES = 24;
+  const TEXTURE_VIEW_DESC_BYTES = 16;
+  const BIND_GROUP_LAYOUT_ENTRY_BYTES = 24;
+  const BEGIN_RENDER_PASS_BYTES = 368;
+
+  const GPU_BUFFER_USAGE_INDEX = 0x0010;
+  const GPU_BUFFER_USAGE_UNIFORM = 0x0040;
+  const GPU_BUFFER_USAGE_STORAGE = 0x0080;
+  const GPU_BUFFER_USAGE_INDIRECT = 0x0100;
+  const GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST = GPU_BUFFER_USAGE_UNIFORM | GPU_BUFFER_USAGE_STORAGE | 0x0008;
+  const INDIRECT_DRAW_BYTES = 16;
+  const INDIRECT_DRAW_INDEXED_BYTES = 20;
+  const INDIRECT_DISPATCH_BYTES = 12;
+  const DEFAULT_MAX_VERTEX_BUFFER_ARRAY_STRIDE = 2048;
+  const DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION = 65535;
+  const DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT = 256;
+  const DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT = 256;
+  const DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE = 65536;
+  const DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE = 134217728;
+  const GPU_TEXTURE_USAGE_COPY_SRC = 0x0001;
+  const GPU_TEXTURE_USAGE_COPY_DST = 0x0002;
+  const GPU_TEXTURE_USAGE_TEXTURE_BINDING = 0x0004;
+  const GPU_TEXTURE_USAGE_STORAGE_BINDING = 0x0008;
+  const GPU_TEXTURE_USAGE_RENDER_ATTACHMENT = 0x0010;
+  const GPU_SHADER_STAGE_VERTEX = 0x1;
+  const GPU_SHADER_STAGE_ALL_MASK = 0x7;
+
+  const EMPTY_DYNAMIC_OFFSETS = Object.freeze([]);
+  const EMPTY_WARNINGS = Object.freeze([]);
+  const EMPTY_TEXTURE_VIEW_DESC = Object.freeze({});
+
+  const SRGB_SIBLING_FORMATS = Object.freeze({
+    rgba8unorm: 'rgba8unorm-srgb',
+    'rgba8unorm-srgb': 'rgba8unorm',
+    bgra8unorm: 'bgra8unorm-srgb',
+    'bgra8unorm-srgb': 'bgra8unorm',
+    'bc1-rgba-unorm': 'bc1-rgba-unorm-srgb',
+    'bc1-rgba-unorm-srgb': 'bc1-rgba-unorm',
+    'bc2-rgba-unorm': 'bc2-rgba-unorm-srgb',
+    'bc2-rgba-unorm-srgb': 'bc2-rgba-unorm',
+    'bc3-rgba-unorm': 'bc3-rgba-unorm-srgb',
+    'bc3-rgba-unorm-srgb': 'bc3-rgba-unorm',
+    'bc7-rgba-unorm': 'bc7-rgba-unorm-srgb',
+    'bc7-rgba-unorm-srgb': 'bc7-rgba-unorm',
+  });
+  // #1937/#1944 compute float-texture readback formats that may be read back via ReadbackTexture.
+  const FLOAT_READBACK_STORAGE_FORMATS = Object.freeze(
+    new Set(['r16float', 'rg16float', 'rgba16float', 'r32float', 'rg32float', 'rgba32float'])
+  );
+  const NORM16_TO_FLOAT16_FALLBACK = Object.freeze({
+    r16unorm: 'r16float',
+    r16snorm: 'r16float',
+    rg16unorm: 'rg16float',
+    rg16snorm: 'rg16float',
+    rgba16unorm: 'rgba16float',
+    rgba16snorm: 'rgba16float',
+  });
+  const DUAL_SOURCE_BLEND_FACTORS = Object.freeze(
+    new Set(['src1', 'one-minus-src1', 'src1-alpha', 'one-minus-src1-alpha'])
+  );
+  const ALPHA_LESS_COLOR_FORMATS = Object.freeze(
+    new Set([
+      'r8unorm',
+      'r8snorm',
+      'r8uint',
+      'r8sint',
+      'r16unorm',
+      'r16snorm',
+      'r16uint',
+      'r16sint',
+      'r16float',
+      'rg8unorm',
+      'rg8snorm',
+      'rg8uint',
+      'rg8sint',
+      'rg16unorm',
+      'rg16snorm',
+      'rg16uint',
+      'rg16sint',
+      'rg16float',
+      'r32uint',
+      'r32sint',
+      'r32float',
+      'rg32uint',
+      'rg32sint',
+      'rg32float',
+      'rg11b10ufloat',
+      'rgb9e5ufloat',
+    ])
+  );
+
+  const CORE_READ_WRITE_STORAGE_FORMATS = Object.freeze(new Set(['r32uint', 'r32sint', 'r32float']));
+  const TIER2_READ_WRITE_STORAGE_FORMATS = Object.freeze(
+    new Set([
+      'r8unorm',
+      'r8uint',
+      'r8sint',
+      'rgba8unorm',
+      'rgba8uint',
+      'rgba8sint',
+      'r16uint',
+      'r16sint',
+      'r16float',
+      'rgba16uint',
+      'rgba16sint',
+      'rgba16float',
+      'rgba32uint',
+      'rgba32sint',
+      'rgba32float',
+    ])
+  );
+
+  const DEFAULT_ENTRY_POINTS = Object.freeze({
+    vertex: 'vs_main',
+    fragment: 'fs_main',
+    compute: 'cs_main',
+  });
+
+  const DEPTH_TEXTURE_FORMATS = Object.freeze(
+    new Set([
+      'depth16unorm',
+      'depth24plus',
+      'depth24plus-stencil8',
+      'depth32float',
+      'depth32float-stencil8',
+    ])
+  );
+
+  const FLOAT32_TEXTURE_FORMATS = Object.freeze(
+    new Set(['r32float', 'rg32float', 'rgba32float'])
+  );
+
+  // Core WebGPU storage-compatible texture formats ("Texture Format Capabilities").
+  const CORE_STORAGE_TEXTURE_FORMATS = Object.freeze(
+    new Set([
+      'rgba8unorm',
+      'rgba8snorm',
+      'rgba8uint',
+      'rgba8sint',
+      'rgba16uint',
+      'rgba16sint',
+      'rgba16float',
+      'r32uint',
+      'r32sint',
+      'r32float',
+      'rg32uint',
+      'rg32sint',
+      'rg32float',
+      'rgba32uint',
+      'rgba32sint',
+      'rgba32float',
+    ])
+  );
+
+  const TIER1_STORAGE_TEXTURE_FORMATS = Object.freeze(
+    new Set([
+      'r8unorm',
+      'r8snorm',
+      'r8uint',
+      'r8sint',
+      'r16unorm',
+      'r16snorm',
+      'r16uint',
+      'r16sint',
+      'r16float',
+      'rg8unorm',
+      'rg8snorm',
+      'rg8uint',
+      'rg8sint',
+      'rg16unorm',
+      'rg16snorm',
+      'rg16uint',
+      'rg16sint',
+      'rg16float',
+      'rgb10a2uint',
+      'rgb10a2unorm',
+      'rg11b10ufloat',
+      'rgba16unorm',
+      'rgba16snorm',
+    ])
+  );
+
+  const NON_RENDERABLE_CORE_FORMATS = Object.freeze(
+    new Set(['rgb9e5ufloat', 'r8snorm', 'rg8snorm', 'rgba8snorm'])
+  );
+
+  const TIER1_RENDERABLE_FORMATS = Object.freeze(
+    new Set(['r16unorm', 'r16snorm', 'rg16unorm', 'rg16snorm', 'rgba16unorm', 'rgba16snorm'])
+  );
+
+  // Core WebGPU blendable color target formats ("Texture Format Capabilities").
+  const BLENDABLE_CORE_FORMATS = Object.freeze(
+    new Set([
+      'r8unorm',
+      'r16float',
+      'rg8unorm',
+      'rg16float',
+      'rgba8unorm',
+      'rgba8unorm-srgb',
+      'bgra8unorm',
+      'bgra8unorm-srgb',
+      'rgb10a2unorm',
+      'rgba16float',
+    ])
+  );
+
+  const NON_MULTISAMPLEABLE_CORE_FORMATS = Object.freeze(
+    new Set([
+      'r32uint',
+      'r32sint',
+      'r32float',
+      'rg32uint',
+      'rg32sint',
+      'rg32float',
+      'rgba32uint',
+      'rgba32sint',
+      'rgba32float',
+      'rgb10a2uint',
+    ])
+  );
+
+  const VERTEX_FORMAT_BYTE_SIZES = Object.freeze({
+    uint8: 1,
+    uint8x2: 2,
+    uint8x4: 4,
+    sint8: 1,
+    sint8x2: 2,
+    sint8x4: 4,
+    unorm8: 1,
+    unorm8x2: 2,
+    unorm8x4: 4,
+    snorm8: 1,
+    snorm8x2: 2,
+    snorm8x4: 4,
+    uint16: 2,
+    uint16x2: 4,
+    uint16x4: 8,
+    sint16: 2,
+    sint16x2: 4,
+    sint16x4: 8,
+    unorm16: 2,
+    unorm16x2: 4,
+    unorm16x4: 8,
+    snorm16: 2,
+    snorm16x2: 4,
+    snorm16x4: 8,
+    float16: 2,
+    float16x2: 4,
+    float16x4: 8,
+    float32: 4,
+    float32x2: 8,
+    float32x3: 12,
+    float32x4: 16,
+    uint32: 4,
+    uint32x2: 8,
+    uint32x3: 12,
+    uint32x4: 16,
+    sint32: 4,
+    sint32x2: 8,
+    sint32x3: 12,
+    sint32x4: 16,
+    'unorm10-10-10-2': 4,
+    'unorm8x4-bgra': 4,
+  });
+
+  // ---- Pure enum-decoding validators ----
+
+  function nameOf(table, code) {
+    return Array.isArray(table) && Number.isInteger(code) && code >= 0 && code < table.length
+      ? table[code]
+      : undefined;
+  }
+
+  function decodeEnumName(table, code, options = null) {
+    const val = nameOf(table, code);
+    if (val === undefined) return undefined;
+    if (val === 'undefined' && !(options && options.allowUndefinedZero)) {
+      return undefined;
+    }
+    return val;
+  }
+
+  function decodeTextureFormat(code) {
+    return decodeEnumName(TEXTURE_FORMAT_NAMES, code);
+  }
+
+  function decodeVertexFormat(code) {
+    return decodeEnumName(VERTEX_FORMAT_NAMES, code);
+  }
+
+  function decodeBlendFactor(code) {
+    return nameOf(BLEND_FACTOR_NAMES, code);
+  }
+
+  function decodeBlendOperation(code) {
+    return nameOf(BLEND_OPERATION_NAMES, code);
+  }
+
+  function decodeCompareFunction(code) {
+    return decodeEnumName(COMPARE_FUNCTION_NAMES, code);
+  }
+
+  function decodeStencilOperation(code) {
+    return nameOf(STENCIL_OPERATION_NAMES, code);
+  }
+
+  function decodeCullMode(code) {
+    return nameOf(CULL_MODE_NAMES, code);
+  }
+
+  function decodeFrontFace(code) {
+    return nameOf(FRONT_FACE_NAMES, code);
+  }
+
+  function decodePrimitiveTopology(code) {
+    return nameOf(PRIMITIVE_TOPOLOGY_NAMES, code);
+  }
+
+  function decodeIndexFormat(code) {
+    return decodeEnumName(INDEX_FORMAT_NAMES, code);
+  }
+
+  function decodeVertexStepMode(code) {
+    return nameOf(VERTEX_STEP_MODE_NAMES, code);
+  }
+
+  function decodeLoadOp(code) {
+    return decodeEnumName(LOAD_OP_NAMES, code);
+  }
+
+  function decodeStoreOp(code) {
+    return decodeEnumName(STORE_OP_NAMES, code);
+  }
+
+  function decodeTextureAspect(code) {
+    return nameOf(TEXTURE_ASPECT_NAMES, code);
+  }
+
+  function decodeViewDimension(code) {
+    return decodeEnumName(VIEW_DIMENSION_NAMES, code);
+  }
+
+  function decodeTextureDimension(code) {
+    return nameOf(TEXTURE_DIMENSION_NAMES, code);
+  }
+
+  function decodeAddressMode(code) {
+    return nameOf(ADDRESS_MODE_NAMES, code);
+  }
+
+  function decodeFilterMode(code) {
+    return nameOf(FILTER_MODE_NAMES, code);
+  }
+
+  function decodeBufferBindingType(code) {
+    return nameOf(BUFFER_BINDING_TYPE_NAMES, code);
+  }
+
+  function decodeSamplerBindingType(code) {
+    return nameOf(SAMPLER_BINDING_TYPE_NAMES, code);
+  }
+
+  function decodeTextureSampleType(code) {
+    return nameOf(TEXTURE_SAMPLE_TYPE_NAMES, code);
+  }
+
+  function decodeStorageTextureAccess(code) {
+    return nameOf(STORAGE_TEXTURE_ACCESS_NAMES, code);
+  }
+
+  // ---- Pure scalar / target dimension helpers ----
+
+  function finiteOr(value, fallback) {
+    return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+  }
+
+  function isValidTargetDims(width, height) {
+    return (
+      typeof width === 'number' &&
+      typeof height === 'number' &&
+      Number.isFinite(width) &&
+      Number.isFinite(height) &&
+      width > 0 &&
+      height > 0
+    );
+  }
+
+  function validTargetSize(width, height, out = null) {
+    if (isValidTargetDims(width, height)) {
+      if (out) {
+        out.width = width;
+        out.height = height;
+        return out;
+      }
+      return { width, height };
+    }
+    return null;
+  }
+
+  // ---- Pure format & device capability queries ----
+
+  let _cachedTextureFormatsModule = null;
+
+  function getResolveStorageCompatibleFormatFn(options) {
+    if (options && typeof options.resolveStorageCompatibleFormat === 'function') {
+      return options.resolveStorageCompatibleFormat;
+    }
+    if (
+      options &&
+      options.textureFormats &&
+      typeof options.textureFormats.resolveStorageCompatibleFormat === 'function'
+    ) {
+      return options.textureFormats.resolveStorageCompatibleFormat;
+    }
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.PlayGta6TextureFormats &&
+      typeof globalThis.PlayGta6TextureFormats.resolveStorageCompatibleFormat === 'function'
+    ) {
+      return globalThis.PlayGta6TextureFormats.resolveStorageCompatibleFormat;
+    }
+    if (
+      globalScope &&
+      globalScope.PlayGta6TextureFormats &&
+      typeof globalScope.PlayGta6TextureFormats.resolveStorageCompatibleFormat === 'function'
+    ) {
+      return globalScope.PlayGta6TextureFormats.resolveStorageCompatibleFormat;
+    }
+    if (_cachedTextureFormatsModule === null && typeof require === 'function') {
+      try {
+        _cachedTextureFormatsModule = require('./texture_formats.js') || false;
+      } catch (_) {
+        _cachedTextureFormatsModule = false;
+      }
+    }
+    if (
+      _cachedTextureFormatsModule &&
+      typeof _cachedTextureFormatsModule.resolveStorageCompatibleFormat === 'function'
+    ) {
+      return _cachedTextureFormatsModule.resolveStorageCompatibleFormat;
+    }
+    return null;
+  }
+
+  function deviceHasFeature(device, featureName) {
+    const features = device && device.features;
+    if (!features || !featureName) return false;
+    if (typeof features.has === 'function') return Boolean(features.has(featureName));
+    if (Array.isArray(features)) return features.includes(featureName);
+    if (typeof features[Symbol.iterator] === 'function') {
+      for (const item of features) {
+        if (item === featureName) return true;
+      }
+      return false;
+    }
+    if (typeof features === 'object') return Boolean(features[featureName]);
+    return false;
+  }
+
+  function getDeviceLimit(device, limitName, fallback) {
+    const limits = device && typeof device === 'object' ? device.limits : null;
+    const raw = limits && typeof limits === 'object' ? limits[limitName] : undefined;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw > 0) {
+      return Math.floor(raw);
+    }
+    return fallback;
+  }
+
+  function getMaxComputeWorkgroupsPerDimension(deviceOrLimits) {
+    const limits =
+      deviceOrLimits && typeof deviceOrLimits === 'object'
+        ? deviceOrLimits.limits && typeof deviceOrLimits.limits === 'object'
+          ? deviceOrLimits.limits
+          : deviceOrLimits
+        : null;
+    const raw = limits ? limits.maxComputeWorkgroupsPerDimension : undefined;
+    if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 1) {
+      return Math.floor(raw);
+    }
+    return DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION;
+  }
+
+  function isDepthTextureFormat(format) {
+    return typeof format === 'string' && DEPTH_TEXTURE_FORMATS.has(format);
+  }
+
+  function isCombinedDepthStencilFormat(format) {
+    return format === 'depth24plus-stencil8' || format === 'depth32float-stencil8';
+  }
+
+  function isDepthOrStencilTextureFormat(format) {
+    return typeof format === 'string' && (DEPTH_TEXTURE_FORMATS.has(format) || format === 'stencil8');
+  }
+
+  function hasDepthAspect(format) {
+    return isDepthTextureFormat(format);
+  }
+
+  function hasStencilAspect(format) {
+    return typeof format === 'string' && (format === 'stencil8' || isCombinedDepthStencilFormat(format));
+  }
+
+  function isBcCompressedFormat(format) {
+    return typeof format === 'string' && format.startsWith('bc');
+  }
+
+  function isSrgbTextureFormat(format) {
+    return typeof format === 'string' && format.endsWith('-srgb');
+  }
+
+  function getSrgbSiblingFormat(format) {
+    if (typeof format !== 'string' || format.length === 0) return null;
+    const normalized = format.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, normalized)
+      ? SRGB_SIBLING_FORMATS[normalized]
+      : null;
+  }
+
+  function isViewFormatCompatible(textureFormat, viewFormat) {
+    if (typeof textureFormat !== 'string' || typeof viewFormat !== 'string') return true;
+    const base = textureFormat.trim().toLowerCase();
+    const target = viewFormat.trim().toLowerCase();
+    if (!base || !target || base === 'undefined' || target === 'undefined') return true;
+    if (base === target) return true;
+    const sibling = getSrgbSiblingFormat(base);
+    return sibling !== null && target === sibling;
+  }
+
+  // Resolves Dawn-valid `viewFormats` for `effectiveFormat`, mapping any fallback formats, stripping
+  // incompatible formats that Dawn would reject (including `-srgb` entries on STORAGE_BINDING
+  // textures), and ensuring linear/sRGB siblings (#1896/#1904) are registered at texture creation time
+  // when compatible with the texture's usage.
+  function resolveCompatibleViewFormats(effectiveFormat, rawViewFormats, options = null) {
+    const bcFallback = Boolean(options && options.bcFallback);
+    const depthFallback = Boolean(options && options.depthFallback);
+    const norm16Fallback = Boolean(options && options.norm16Fallback);
+    const hasStorageBinding = Boolean(
+      options &&
+        (options.hasStorageBinding === true ||
+          (typeof options.usage === 'number' &&
+            (options.usage & GPU_TEXTURE_USAGE_STORAGE_BINDING) !== 0))
+    );
+    const sibling = getSrgbSiblingFormat(effectiveFormat);
+    const clean = [];
+    const dropped = [];
+    if (Array.isArray(rawViewFormats)) {
+      for (let i = 0; i < rawViewFormats.length; i += 1) {
+        let vf = rawViewFormats[i];
+        if (typeof vf !== 'string' || vf.length === 0 || vf === 'undefined') continue;
+        if (bcFallback && isBcCompressedFormat(vf)) {
+          vf = isSrgbTextureFormat(vf) ? 'rgba8unorm-srgb' : 'rgba8unorm';
+        } else if (depthFallback && vf === 'depth32float-stencil8' && effectiveFormat === 'depth24plus-stencil8') {
+          vf = 'depth24plus-stencil8';
+        } else if (norm16Fallback && Object.prototype.hasOwnProperty.call(NORM16_TO_FLOAT16_FALLBACK, vf)) {
+          vf = NORM16_TO_FLOAT16_FALLBACK[vf];
+        }
+        if (
+          !isViewFormatCompatible(effectiveFormat, vf) ||
+          (hasStorageBinding && isSrgbTextureFormat(vf))
+        ) {
+          dropped.push(vf);
+          continue;
+        }
+        if (!clean.includes(vf)) {
+          clean.push(vf);
+        }
+      }
+    }
+    if (
+      sibling !== null &&
+      !(hasStorageBinding && isSrgbTextureFormat(sibling)) &&
+      !clean.includes(sibling)
+    ) {
+      clean.push(sibling);
+    }
+    return { viewFormats: clean, dropped };
+  }
+
+  function isFloat32TextureFormat(format) {
+    return typeof format === 'string' && FLOAT32_TEXTURE_FORMATS.has(format);
+  }
+
+  function isIntegerTextureFormat(format) {
+    if (typeof format !== 'string' || format.length === 0) return false;
+    const normalized = format.trim().toLowerCase();
+    return normalized.endsWith('uint') || normalized.endsWith('sint');
+  }
+
+  // W266: WebGPU forbids blending on integer (*uint/*sint), depth/stencil, compressed, and
+  // non-blendable float32 formats (r32float/rg32float/rgba32float without 'float32-blendable').
+  function isBlendableTextureFormat(format, device) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
+    const normalized = format.trim().toLowerCase();
+    if (isIntegerTextureFormat(normalized)) return false;
+    if (isDepthOrStencilTextureFormat(normalized) || isBcCompressedFormat(normalized)) return false;
+    if (BLENDABLE_CORE_FORMATS.has(normalized)) return true;
+    if (FLOAT32_TEXTURE_FORMATS.has(normalized)) {
+      return deviceHasFeature(device, 'float32-blendable');
+    }
+    if (normalized === 'rg11b10ufloat') {
+      return deviceHasFeature(device, 'rg11b10ufloat-renderable');
+    }
+    if (TIER1_RENDERABLE_FORMATS.has(normalized)) {
+      return deviceHasFeature(device, 'texture-formats-tier1');
+    }
+    return false;
+  }
+
+  function blendComponentUsesDualSource(comp) {
+    return Boolean(
+      comp &&
+        (DUAL_SOURCE_BLEND_FACTORS.has(comp.srcFactor) || DUAL_SOURCE_BLEND_FACTORS.has(comp.dstFactor))
+    );
+  }
+
+  // W163/W186: resolves storage-texture compatibility using texture_formats.js's
+  // resolveStorageCompatibleFormat when loaded, falling back to built-in tables in isolated VMs.
+  function resolveStorageTextureFormat(format, device, options) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') {
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'invalid-format',
+      };
+    }
+    const helper = getResolveStorageCompatibleFormatFn(options);
+    if (helper) {
+      try {
+        const resolved = helper(format, { deviceFeatures: device && device.features });
+        if (resolved && typeof resolved === 'object') {
+          return {
+            storageFormat: typeof resolved.storageFormat === 'string' ? resolved.storageFormat : null,
+            supportsStorageBinding: Boolean(resolved.supportsStorageBinding),
+            needsLinearSiblingView: Boolean(resolved.needsLinearSiblingView),
+            reason: typeof resolved.reason === 'string' ? resolved.reason : null,
+          };
+        }
+      } catch (_) {
+        // Fall through to built-in format tables if an injected helper throws.
+      }
+    }
+    const normalized = format.trim().toLowerCase();
+    if (isDepthOrStencilTextureFormat(normalized)) {
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'depth-stencil-not-storage-compatible',
+      };
+    }
+    if (isBcCompressedFormat(normalized)) {
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'compressed-not-storage-compatible',
+      };
+    }
+    if (CORE_STORAGE_TEXTURE_FORMATS.has(normalized)) {
+      return {
+        storageFormat: normalized,
+        supportsStorageBinding: true,
+        needsLinearSiblingView: false,
+        reason: null,
+      };
+    }
+    if (normalized === 'bgra8unorm') {
+      if (deviceHasFeature(device, 'bgra8unorm-storage')) {
+        return {
+          storageFormat: 'bgra8unorm',
+          supportsStorageBinding: true,
+          needsLinearSiblingView: false,
+          reason: null,
+        };
+      }
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'missing-bgra8unorm-storage',
+      };
+    }
+    if (TIER1_STORAGE_TEXTURE_FORMATS.has(normalized)) {
+      if (deviceHasFeature(device, 'texture-formats-tier1')) {
+        return {
+          storageFormat: normalized,
+          supportsStorageBinding: true,
+          needsLinearSiblingView: false,
+          reason: null,
+        };
+      }
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'missing-texture-formats-tier1',
+      };
+    }
+    if (normalized === 'rgba8unorm-srgb') {
+      return {
+        storageFormat: 'rgba8unorm',
+        supportsStorageBinding: true,
+        needsLinearSiblingView: true,
+        reason: 'srgb-requires-linear-view',
+      };
+    }
+    if (normalized === 'bgra8unorm-srgb') {
+      if (deviceHasFeature(device, 'bgra8unorm-storage')) {
+        return {
+          storageFormat: 'bgra8unorm',
+          supportsStorageBinding: true,
+          needsLinearSiblingView: true,
+          reason: 'srgb-requires-linear-view',
+        };
+      }
+      return {
+        storageFormat: null,
+        supportsStorageBinding: false,
+        needsLinearSiblingView: false,
+        reason: 'missing-bgra8unorm-storage',
+      };
+    }
+    return {
+      storageFormat: null,
+      supportsStorageBinding: false,
+      needsLinearSiblingView: false,
+      reason: 'unsupported-storage-format',
+    };
+  }
+
+  function isStorageBindingSupported(format, device, options) {
+    const resolved = resolveStorageTextureFormat(format, device, options);
+    return Boolean(resolved.supportsStorageBinding && !resolved.needsLinearSiblingView);
+  }
+
+  function isRenderAttachmentSupported(format, device) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return false;
+    if (isBcCompressedFormat(format) || NON_RENDERABLE_CORE_FORMATS.has(format)) return false;
+    if (format === 'rg11b10ufloat') return deviceHasFeature(device, 'rg11b10ufloat-renderable');
+    if (TIER1_RENDERABLE_FORMATS.has(format)) {
+      return deviceHasFeature(device, 'texture-formats-tier1');
+    }
+    return true;
+  }
+
+  function isMultisampleSupported(format, device) {
+    if (!isRenderAttachmentSupported(format, device)) return false;
+    if (NON_MULTISAMPLEABLE_CORE_FORMATS.has(format)) return false;
+    return true;
+  }
+
+  // Resolves the WebGPU GPUTextureSampleType compatible with `format` on `device`.
+  // Notably maps rgba32float / rg32float / r32float to 'unfilterable-float' when 'float32-filterable' is absent.
+  function resolveTextureSampleType(format, device) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return 'float';
+    if (isDepthTextureFormat(format)) return 'depth';
+    if (format === 'stencil8' || format.endsWith('uint')) return 'uint';
+    if (format.endsWith('sint')) return 'sint';
+    if (isFloat32TextureFormat(format)) {
+      return deviceHasFeature(device, 'float32-filterable') ? 'float' : 'unfilterable-float';
+    }
+    return 'float';
+  }
+
+  function resolveEffectiveViewFormat(format, aspect) {
+    if (typeof format !== 'string' || format.length === 0) return format;
+    if (aspect === 'depth-only') {
+      if (format === 'depth32float-stencil8') return 'depth32float';
+      if (format === 'depth24plus-stencil8') return 'depth24plus';
+    } else if (aspect === 'stencil-only') {
+      if (format === 'depth32float-stencil8' || format === 'depth24plus-stencil8') return 'stencil8';
+    }
+    return format;
+  }
+
+  function isTextureSampleTypeCompatible(format, expectedSampleType, device) {
+    if (typeof format !== 'string' || format.length === 0 || format === 'undefined') return true;
+    const expected = expectedSampleType || 'float';
+    const actual = resolveTextureSampleType(format, device);
+    if (expected === 'unfilterable-float') {
+      return actual === 'float' || actual === 'unfilterable-float' || actual === 'depth';
+    }
+    return actual === expected;
+  }
+
+  function isStorageAccessCompatible(format, access, device) {
+    if (access !== 'read-write') return true;
+    if (typeof format !== 'string' || format.length === 0) return false;
+    const normalized = format.trim().toLowerCase();
+    if (CORE_READ_WRITE_STORAGE_FORMATS.has(normalized)) return true;
+    if (
+      deviceHasFeature(device, 'texture-formats-tier2') ||
+      deviceHasFeature(device, 'chromium-experimental-read-write-storage-texture')
+    ) {
+      return TIER2_READ_WRITE_STORAGE_FORMATS.has(normalized);
+    }
+    return false;
+  }
+
+  function isSamplerFilteringDesc(desc) {
+    if (!desc || typeof desc !== 'object') return false;
+    return (
+      desc.magFilter === 'linear' ||
+      desc.minFilter === 'linear' ||
+      desc.mipmapFilter === 'linear' ||
+      (typeof desc.maxAnisotropy === 'number' && desc.maxAnisotropy > 1)
+    );
+  }
+
+  function computeMaxMipLevels(width, height, depthOrArrayLayers = 1, dimension = '2d') {
+    if (dimension === '1d') return 1;
+    const w = Math.max(1, Math.floor(Number(width) || 1));
+    const h = Math.max(1, Math.floor(Number(height) || 1));
+    const d = Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
+    const maxDim = dimension === '3d' ? Math.max(w, h, d) : Math.max(w, h);
+    return Math.floor(Math.log2(maxDim)) + 1;
+  }
+
+  const exportedApi = Object.freeze({
+    // Frozen enum name tables
+    TEXTURE_FORMAT_NAMES,
+    TEXTURE_DIMENSION_NAMES,
+    VERTEX_FORMAT_NAMES,
+    BLEND_FACTOR_NAMES,
+    BLEND_OPERATION_NAMES,
+    COMPARE_FUNCTION_NAMES,
+    STENCIL_OPERATION_NAMES,
+    CULL_MODE_NAMES,
+    FRONT_FACE_NAMES,
+    PRIMITIVE_TOPOLOGY_NAMES,
+    INDEX_FORMAT_NAMES,
+    VERTEX_STEP_MODE_NAMES,
+    LOAD_OP_NAMES,
+    STORE_OP_NAMES,
+    TEXTURE_ASPECT_NAMES,
+    VIEW_DIMENSION_NAMES,
+    BINDING_LAYOUT_TYPE,
+    BUFFER_BINDING_TYPE_NAMES,
+    SAMPLER_BINDING_TYPE_NAMES,
+    TEXTURE_SAMPLE_TYPE_NAMES,
+    STORAGE_TEXTURE_ACCESS_NAMES,
+    ADDRESS_MODE_NAMES,
+    FILTER_MODE_NAMES,
+    BIND_RESOURCE_TYPE,
+    // Opcodes, flags, payload sizes & ABI constants
+    V2_OPCODES,
+    OPCODE_COPY_TEXTURE,
+    COPY_TEXTURE_PAYLOAD_BYTES,
+    OPCODE_CLEAR_TEXTURE,
+    CLEAR_TEXTURE_PAYLOAD_BYTES,
+    SWAPCHAIN_TEXTURE_ID,
+    MANIFEST_REFERENCE_FLAG,
+    BINDING_ARRAYS_LAYOUT_FLAG,
+    BINDING_ARRAYS_BG_FLAG,
+    RT_ARENA_GROUP_INDEX,
+    RT_ARENA_BINDING_MIN,
+    RT_ARENA_BINDING_MAX,
+    KEY_OFFSET,
+    KEY_SIZE,
+    CREATE_TEXTURE2_BYTES,
+    MAX_TEXTURE_VIEW_FORMATS,
+    VIEWPORT_PACKET_BYTES,
+    SCISSOR_PACKET_BYTES,
+    BLEND_CONSTANTS_PACKET_BYTES,
+    STENCIL_REF_PACKET_BYTES,
+    PRIMITIVE_TOPOLOGY_PACKET_BYTES,
+    SAMPLER2_PACKET_BYTES,
+    TEXTURE_VIEW_DESC_BYTES,
+    BIND_GROUP_LAYOUT_ENTRY_BYTES,
+    BEGIN_RENDER_PASS_BYTES,
+    // WebGPU usage flags & default limits
+    GPU_BUFFER_USAGE_INDEX,
+    GPU_BUFFER_USAGE_UNIFORM,
+    GPU_BUFFER_USAGE_STORAGE,
+    GPU_BUFFER_USAGE_INDIRECT,
+    GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
+    INDIRECT_DRAW_BYTES,
+    INDIRECT_DRAW_INDEXED_BYTES,
+    INDIRECT_DISPATCH_BYTES,
+    DEFAULT_MAX_VERTEX_BUFFER_ARRAY_STRIDE,
+    DEFAULT_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION,
+    DEFAULT_MIN_UNIFORM_BUFFER_OFFSET_ALIGNMENT,
+    DEFAULT_MIN_STORAGE_BUFFER_OFFSET_ALIGNMENT,
+    DEFAULT_MAX_UNIFORM_BUFFER_BINDING_SIZE,
+    DEFAULT_MAX_STORAGE_BUFFER_BINDING_SIZE,
+    GPU_TEXTURE_USAGE_COPY_SRC,
+    GPU_TEXTURE_USAGE_COPY_DST,
+    GPU_TEXTURE_USAGE_TEXTURE_BINDING,
+    GPU_TEXTURE_USAGE_STORAGE_BINDING,
+    GPU_TEXTURE_USAGE_RENDER_ATTACHMENT,
+    GPU_SHADER_STAGE_VERTEX,
+    GPU_SHADER_STAGE_ALL_MASK,
+    EMPTY_DYNAMIC_OFFSETS,
+    EMPTY_WARNINGS,
+    EMPTY_TEXTURE_VIEW_DESC,
+    // Format capability tables & maps
+    DEFAULT_ENTRY_POINTS,
+    SRGB_SIBLING_FORMATS,
+    FLOAT_READBACK_STORAGE_FORMATS,
+    NORM16_TO_FLOAT16_FALLBACK,
+    DUAL_SOURCE_BLEND_FACTORS,
+    ALPHA_LESS_COLOR_FORMATS,
+    CORE_READ_WRITE_STORAGE_FORMATS,
+    TIER2_READ_WRITE_STORAGE_FORMATS,
+    DEPTH_TEXTURE_FORMATS,
+    FLOAT32_TEXTURE_FORMATS,
+    CORE_STORAGE_TEXTURE_FORMATS,
+    TIER1_STORAGE_TEXTURE_FORMATS,
+    NON_RENDERABLE_CORE_FORMATS,
+    TIER1_RENDERABLE_FORMATS,
+    BLENDABLE_CORE_FORMATS,
+    NON_MULTISAMPLEABLE_CORE_FORMATS,
+    VERTEX_FORMAT_BYTE_SIZES,
+    // Pure enum-decoding validators
+    nameOf,
+    decodeEnumName,
+    decodeTextureFormat,
+    decodeVertexFormat,
+    decodeBlendFactor,
+    decodeBlendOperation,
+    decodeCompareFunction,
+    decodeStencilOperation,
+    decodeCullMode,
+    decodeFrontFace,
+    decodePrimitiveTopology,
+    decodeIndexFormat,
+    decodeVertexStepMode,
+    decodeLoadOp,
+    decodeStoreOp,
+    decodeTextureAspect,
+    decodeViewDimension,
+    decodeTextureDimension,
+    decodeAddressMode,
+    decodeFilterMode,
+    decodeBufferBindingType,
+    decodeSamplerBindingType,
+    decodeTextureSampleType,
+    decodeStorageTextureAccess,
+    // Pure scalar / format / device capability helpers
+    finiteOr,
+    isValidTargetDims,
+    validTargetSize,
+    getResolveStorageCompatibleFormatFn,
+    deviceHasFeature,
+    getDeviceLimit,
+    getMaxComputeWorkgroupsPerDimension,
+    isDepthTextureFormat,
+    isCombinedDepthStencilFormat,
+    isDepthOrStencilTextureFormat,
+    hasDepthAspect,
+    hasStencilAspect,
+    isBcCompressedFormat,
+    isSrgbTextureFormat,
+    getSrgbSiblingFormat,
+    isViewFormatCompatible,
+    resolveCompatibleViewFormats,
+    isFloat32TextureFormat,
+    isIntegerTextureFormat,
+    isBlendableTextureFormat,
+    blendComponentUsesDualSource,
+    resolveStorageTextureFormat,
+    isStorageBindingSupported,
+    isRenderAttachmentSupported,
+    isMultisampleSupported,
+    resolveTextureSampleType,
+    resolveEffectiveViewFormat,
+    isTextureSampleTypeCompatible,
+    isStorageAccessCompatible,
+    isSamplerFilteringDesc,
+    computeMaxMipLevels,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6WgpuEnumTables = exportedApi;
+  } else if (globalScope) {
+    globalScope.PlayGta6WgpuEnumTables = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
