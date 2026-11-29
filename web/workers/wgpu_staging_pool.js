@@ -16,10 +16,95 @@
   const CLEAR_TEXTURE_ZERO_BUFFER_BYTES = 4 * 1024 * 1024;
   const CLEAR_TEXTURE_ZERO_SCRATCH_MAX_BYTES = 4 * 1024 * 1024;
   const MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES = 4 * 1024 * 1024;
+  const MODERATE_PRESSURE_WRITE_BUFFER_CHUNK_BYTES = 2 * 1024 * 1024;
+  const LOW_RAM_WRITE_BUFFER_CHUNK_BYTES = 1 * 1024 * 1024;
   const MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES = 2 * 1024 * 1024;
+  const LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES = 1 * 1024 * 1024;
   const GPU_DETILE_SRC_BUFFER_GRANULARITY = 4096;
   const DEFAULT_MAX_STAGING_POOL_BYTES = 64 * 1024 * 1024;
+  const LOW_RAM_MAX_STAGING_POOL_BYTES = 16 * 1024 * 1024;
   const DEFAULT_MAX_IDLE_SLABS = 16;
+
+  const PRESSURE_BUDGET_RATIOS = Object.freeze({
+    normal: 1.0,
+    low: 1.0,
+    moderate: 0.5,
+    high: 0.25,
+    critical: 0.0,
+  });
+
+  const MEMORY_PROFILES = Object.freeze({
+    default: Object.freeze({
+      name: 'default',
+      maxWriteBufferChunkBytes: MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: DEFAULT_MAX_STAGING_POOL_BYTES,
+    }),
+    balanced: Object.freeze({
+      name: 'balanced',
+      maxWriteBufferChunkBytes: MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: DEFAULT_MAX_STAGING_POOL_BYTES,
+    }),
+    high: Object.freeze({
+      name: 'high',
+      maxWriteBufferChunkBytes: MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: DEFAULT_MAX_STAGING_POOL_BYTES,
+    }),
+    'low-ram': Object.freeze({
+      name: 'low-ram',
+      maxWriteBufferChunkBytes: LOW_RAM_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: LOW_RAM_MAX_STAGING_POOL_BYTES,
+    }),
+    low: Object.freeze({
+      name: 'low',
+      maxWriteBufferChunkBytes: LOW_RAM_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: LOW_RAM_MAX_STAGING_POOL_BYTES,
+    }),
+    '16gb': Object.freeze({
+      name: '16gb',
+      maxWriteBufferChunkBytes: LOW_RAM_WRITE_BUFFER_CHUNK_BYTES,
+      maxWriteTextureChunkBytes: LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES,
+      maxPoolBytes: LOW_RAM_MAX_STAGING_POOL_BYTES,
+    }),
+  });
+
+  function resolveMemoryProfile(profile) {
+    if (typeof profile !== 'string' || profile.trim().length === 0) {
+      return MEMORY_PROFILES.default;
+    }
+    const key = profile.trim().toLowerCase();
+    return Object.prototype.hasOwnProperty.call(MEMORY_PROFILES, key)
+      ? MEMORY_PROFILES[key]
+      : MEMORY_PROFILES.default;
+  }
+
+  function normalizePressureLevel(level) {
+    if (typeof level !== 'string') {
+      throw new RangeError(
+        `WgpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${String(level)}`
+      );
+    }
+    const normalized = level.trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(PRESSURE_BUDGET_RATIOS, normalized)) {
+      throw new RangeError(
+        `WgpuStagingPool pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${level}`
+      );
+    }
+    return normalized;
+  }
+
+  function alignChunkCapDown(value, fallback) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < WEBGPU_BUFFER_COPY_ALIGNMENT) {
+      return fallback;
+    }
+    const floored = Math.floor(value);
+    const aligned = floored - (floored % WEBGPU_BUFFER_COPY_ALIGNMENT);
+    return aligned >= WEBGPU_BUFFER_COPY_ALIGNMENT ? aligned : WEBGPU_BUFFER_COPY_ALIGNMENT;
+  }
 
   const CLEAR_TEXTURE_ZERO_COLOR = Object.freeze({ r: 0, g: 0, b: 0, a: 0 });
 
@@ -527,10 +612,20 @@
       } catch (_) {
         // Staging trim errors must never disrupt pressure handling.
       }
+    } else if (typeof pool.trimIdleSlabs === 'function') {
+      try {
+        const res = pool.trimIdleSlabs(targetBytes, { level });
+        reclaimedBytes += toNonNegativeInt(
+          res && (res.bytesReclaimed !== undefined ? res.bytesReclaimed : res.reclaimedBytes),
+          0
+        );
+      } catch (_) {
+        // Staging trim errors must never disrupt pressure handling.
+      }
     }
     const remaining = getTrimmableStagingBytes(pool, 0);
     if (
-      (remaining > targetBytes || level === 'critical') &&
+      (remaining > targetBytes || level === 'critical' || level === 'high') &&
       typeof pool.reclaimIdleChunks === 'function'
     ) {
       try {
@@ -569,8 +664,10 @@
      * @param {{
      *   device?: GPUDevice | null,
      *   backingPool?: object | null,
+     *   memoryProfile?: string,
      *   maxPoolBytes?: number,
      *   maxIdleSlabs?: number,
+     *   maxWriteBufferChunkBytes?: number,
      *   maxDirectWriteChunkBytes?: number,
      *   maxDirectWriteTextureChunkBytes?: number,
      * }} [options]
@@ -580,28 +677,36 @@
         throw new TypeError('WgpuStagingPool options must be an object');
       }
       const opts = options || {};
+      const profile = resolveMemoryProfile(opts.memoryProfile);
       this.device = opts.device || null;
       this.backingPool = opts.backingPool || null;
+      this._memoryProfile = profile.name;
+      this._pressureLevel = 'normal';
       this._maxPoolBytes =
         typeof opts.maxPoolBytes === 'number' && Number.isInteger(opts.maxPoolBytes) && opts.maxPoolBytes >= 256
           ? opts.maxPoolBytes
-          : DEFAULT_MAX_STAGING_POOL_BYTES;
+          : profile.maxPoolBytes;
+      this._effectiveMaxPoolBytes = this._maxPoolBytes;
       this._maxIdleSlabs =
         typeof opts.maxIdleSlabs === 'number' && Number.isInteger(opts.maxIdleSlabs) && opts.maxIdleSlabs >= 0
           ? opts.maxIdleSlabs
           : DEFAULT_MAX_IDLE_SLABS;
-      this._maxDirectWriteChunkBytes =
-        typeof opts.maxDirectWriteChunkBytes === 'number' &&
-        Number.isInteger(opts.maxDirectWriteChunkBytes) &&
-        opts.maxDirectWriteChunkBytes >= 4
-          ? opts.maxDirectWriteChunkBytes
-          : MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES;
-      this._maxDirectWriteTextureChunkBytes =
+      const rawWriteChunk =
+        opts.maxWriteBufferChunkBytes !== undefined
+          ? opts.maxWriteBufferChunkBytes
+          : opts.maxDirectWriteChunkBytes;
+      this._baseMaxDirectWriteChunkBytes =
+        rawWriteChunk !== undefined
+          ? alignChunkCapDown(rawWriteChunk, profile.maxWriteBufferChunkBytes)
+          : profile.maxWriteBufferChunkBytes;
+      this._maxDirectWriteChunkBytes = this._baseMaxDirectWriteChunkBytes;
+      this._baseMaxDirectWriteTextureChunkBytes =
         typeof opts.maxDirectWriteTextureChunkBytes === 'number' &&
         Number.isInteger(opts.maxDirectWriteTextureChunkBytes) &&
         opts.maxDirectWriteTextureChunkBytes >= 256
           ? opts.maxDirectWriteTextureChunkBytes
-          : MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES;
+          : profile.maxWriteTextureChunkBytes;
+      this._maxDirectWriteTextureChunkBytes = this._baseMaxDirectWriteTextureChunkBytes;
 
       this._destroyed = false;
 
@@ -617,7 +722,11 @@
       this._releaseCount = 0;
       this._evictionCount = 0;
       this._trimCount = 0;
+      this._slabsTrimmed = 0;
+      this._bytesReclaimed = 0;
       this._reclaimedBytesTotal = 0;
+      this._writeBufferChunkCalls = 0;
+      this._chunkedWriteBufferUploads = 0;
 
       // Worker-shared upload / clear / detile scratch resources.
       this._directWriteScratch = null;
@@ -660,6 +769,105 @@
 
     get totalBytes() {
       return this._idleBytes + this._activeBytes;
+    }
+
+    get maxWriteBufferChunkBytes() {
+      return this._maxDirectWriteChunkBytes;
+    }
+
+    get maxDirectWriteChunkBytes() {
+      return this._maxDirectWriteChunkBytes;
+    }
+
+    get effectiveMaxPoolBytes() {
+      return this._effectiveMaxPoolBytes;
+    }
+
+    get pressureLevel() {
+      return this._pressureLevel;
+    }
+
+    get memoryProfile() {
+      return this._memoryProfile;
+    }
+
+    /**
+     * Dynamically update the bounded `queue.writeBuffer` chunk ceiling (4-byte aligned, >= 4).
+     * Immediately drops any retained direct-write scratch larger than the new ceiling.
+     *
+     * @param {number} bytes
+     * @returns {number} Effective 4-byte-aligned chunk ceiling
+     */
+    setMaxWriteBufferChunkBytes(bytes) {
+      if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < WEBGPU_BUFFER_COPY_ALIGNMENT) {
+        throw new RangeError(
+          `maxWriteBufferChunkBytes must be a finite number >= ${WEBGPU_BUFFER_COPY_ALIGNMENT}, got ${bytes}`
+        );
+      }
+      const aligned = alignChunkCapDown(bytes, this._baseMaxDirectWriteChunkBytes);
+      this._baseMaxDirectWriteChunkBytes = aligned;
+      if (this._pressureLevel === 'high' || this._pressureLevel === 'critical') {
+        this._maxDirectWriteChunkBytes = Math.min(aligned, LOW_RAM_WRITE_BUFFER_CHUNK_BYTES);
+      } else if (this._pressureLevel === 'moderate') {
+        this._maxDirectWriteChunkBytes = Math.min(aligned, MODERATE_PRESSURE_WRITE_BUFFER_CHUNK_BYTES);
+      } else {
+        this._maxDirectWriteChunkBytes = aligned;
+      }
+      if (
+        this._directWriteScratch &&
+        this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
+      ) {
+        this._directWriteScratch = null;
+      }
+      return this._maxDirectWriteChunkBytes;
+    }
+
+    /**
+     * Switch memory profile (`'default'`, `'balanced'`, `'low-ram'`, `'low'`, `'16gb'`, `'high'`),
+     * updating chunk ceilings and trimming idle staging slabs exceeding the new budget.
+     *
+     * @param {string} profileName
+     */
+    setMemoryProfile(profileName) {
+      const profile = resolveMemoryProfile(profileName);
+      this._memoryProfile = profile.name;
+      this._maxPoolBytes = profile.maxPoolBytes;
+      this._baseMaxDirectWriteChunkBytes = profile.maxWriteBufferChunkBytes;
+      this._baseMaxDirectWriteTextureChunkBytes = profile.maxWriteTextureChunkBytes;
+      const ratio = PRESSURE_BUDGET_RATIOS[this._pressureLevel] ?? 1.0;
+      this._effectiveMaxPoolBytes = Math.floor(this._maxPoolBytes * ratio);
+      if (this._pressureLevel === 'high' || this._pressureLevel === 'critical') {
+        this._maxDirectWriteChunkBytes = Math.min(
+          this._baseMaxDirectWriteChunkBytes,
+          LOW_RAM_WRITE_BUFFER_CHUNK_BYTES
+        );
+        this._maxDirectWriteTextureChunkBytes = Math.min(
+          this._baseMaxDirectWriteTextureChunkBytes,
+          LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES
+        );
+      } else if (this._pressureLevel === 'moderate') {
+        this._maxDirectWriteChunkBytes = Math.min(
+          this._baseMaxDirectWriteChunkBytes,
+          MODERATE_PRESSURE_WRITE_BUFFER_CHUNK_BYTES
+        );
+        this._maxDirectWriteTextureChunkBytes = Math.min(
+          this._baseMaxDirectWriteTextureChunkBytes,
+          LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES
+        );
+      } else {
+        this._maxDirectWriteChunkBytes = this._baseMaxDirectWriteChunkBytes;
+        this._maxDirectWriteTextureChunkBytes = this._baseMaxDirectWriteTextureChunkBytes;
+      }
+      if (
+        this._directWriteScratch &&
+        this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
+      ) {
+        this._directWriteScratch = null;
+      }
+      if (this._idleBytes > this._effectiveMaxPoolBytes) {
+        this.trimIdleSlabs(this._effectiveMaxPoolBytes, { level: this._pressureLevel });
+      }
+      return this._memoryProfile;
     }
 
     setDevice(device) {
@@ -727,16 +935,18 @@
         const slab = this._idleSlabs.splice(bestIdx, 1)[0];
         this._idleBytes -= slab.size;
         slab.inUse = true;
+        slab.destroyOnRelease = this._effectiveMaxPoolBytes === 0;
         this._activeSlabs.add(slab);
         this._activeBytes += slab.size;
         this._hitCount += 1;
         return slab;
       }
 
-      // Evict oldest idle slabs if adding this slab would exceed maxPoolBytes.
+      // Evict oldest idle slabs if adding this slab would exceed effective pool budget.
+      const poolBudget = this._effectiveMaxPoolBytes;
       while (
         this._idleSlabs.length > 0 &&
-        this._activeBytes + this._idleBytes + alignedSize > this._maxPoolBytes
+        this._activeBytes + this._idleBytes + alignedSize > poolBudget
       ) {
         const evicted = this._idleSlabs.shift();
         this._idleBytes -= evicted.size;
@@ -755,6 +965,7 @@
         size: alignedSize,
         usage,
         inUse: true,
+        destroyOnRelease: poolBudget === 0,
       };
       this._activeSlabs.add(slab);
       this._activeBytes += alignedSize;
@@ -767,9 +978,10 @@
     }
 
     /**
-     * Return a previously acquired staging slab to the bounded idle pool.
+     * Return a previously acquired staging slab to the bounded idle pool, or destroy it
+     * immediately when marked `destroyOnRelease` by memory pressure / `trimIdleSlabs`.
      *
-     * @param {{ buffer: GPUBuffer, size: number, usage: number, inUse: boolean }} slab
+     * @param {{ buffer: GPUBuffer, size: number, usage: number, inUse: boolean, destroyOnRelease?: boolean }} slab
      * @returns {boolean}
      */
     release(slab) {
@@ -779,15 +991,26 @@
       this._activeSlabs.delete(slab);
       this._activeBytes = Math.max(0, this._activeBytes - slab.size);
       slab.inUse = false;
+      const markedDestroy = slab.destroyOnRelease === true;
+      slab.destroyOnRelease = false;
       this._releaseCount += 1;
 
+      const budget = this._effectiveMaxPoolBytes;
+      const bufferAlive = Boolean(slab.buffer && slab.buffer.destroyed !== true);
       if (
         this._destroyed ||
-        !slab.buffer ||
-        slab.buffer.destroyed === true ||
+        !bufferAlive ||
         this._maxIdleSlabs === 0 ||
-        slab.size > this._maxPoolBytes
+        markedDestroy ||
+        budget === 0 ||
+        slab.size > budget
       ) {
+        if (bufferAlive && !this._destroyed && (markedDestroy || budget === 0 || slab.size > budget)) {
+          this._slabsTrimmed += 1;
+          this._evictionCount += 1;
+          this._bytesReclaimed += slab.size;
+          this._reclaimedBytesTotal += slab.size;
+        }
         defaultSafeDestroy(slab.buffer);
         return true;
       }
@@ -795,10 +1018,10 @@
       this._idleSlabs.push(slab);
       this._idleBytes += slab.size;
 
-      // Enforce bounded idle slab count and pool byte cap (FIFO oldest eviction).
+      // Enforce bounded idle slab count and effective pool byte cap (FIFO oldest eviction).
       while (
         this._idleSlabs.length > this._maxIdleSlabs ||
-        (this._idleSlabs.length > 0 && this._activeBytes + this._idleBytes > this._maxPoolBytes)
+        (this._idleSlabs.length > 0 && this._activeBytes + this._idleBytes > budget)
       ) {
         const evicted = this._idleSlabs.shift();
         this._idleBytes -= evicted.size;
@@ -829,6 +1052,255 @@
     }
 
     /**
+     * Destroy idle staging `GPUBuffer` slabs exceeding `targetMaxBytes` (evicting largest idle
+     * slabs first so oversized spikes are freed before small reusable slabs).
+     *
+     * In-use slabs are NEVER destroyed early — any active slabs pushing total pool bytes above
+     * `targetMaxBytes` (or all active slabs when `targetMaxBytes === 0`) are marked
+     * `destroyOnRelease = true` so they are immediately destroyed when `release(slab)` runs.
+     *
+     * @param {number} [targetMaxBytes=0]
+     * @param {{
+     *   level?: string,
+     *   backingPool?: object | null,
+     *   reclaimAuxBuffers?: boolean,
+     *   hasPendingGpuDetile?: boolean,
+     * }} [options]
+     */
+    trimIdleSlabs(targetMaxBytes = 0, options = null) {
+      const target = toNonNegativeInt(targetMaxBytes, 0);
+      const opts = options && typeof options === 'object' ? options : null;
+      const level =
+        opts && typeof opts.level === 'string'
+          ? opts.level
+          : target === 0
+            ? 'critical'
+            : 'moderate';
+      const backing =
+        opts && opts.backingPool !== undefined ? opts.backingPool : this.backingPool;
+      let bytesReclaimed = 0;
+      let slabsTrimmed = 0;
+      let activeMarkedForDestroy = 0;
+
+      if (backing && !backing._destroyed) {
+        bytesReclaimed += trimIdleStagingPool(backing, target, level);
+      }
+
+      // Evict idle slabs exceeding targetMaxBytes (largest first, FIFO tie-break).
+      while (
+        this._idleSlabs.length > 0 &&
+        (this._idleBytes > target || target === 0 || level === 'critical')
+      ) {
+        let evictIdx = 0;
+        if (target > 0 && level !== 'critical' && this._idleSlabs.length > 1) {
+          let maxSize = this._idleSlabs[0].size;
+          for (let i = 1; i < this._idleSlabs.length; i += 1) {
+            if (this._idleSlabs[i].size > maxSize) {
+              maxSize = this._idleSlabs[i].size;
+              evictIdx = i;
+            }
+          }
+        }
+        const evicted = this._idleSlabs.splice(evictIdx, 1)[0];
+        this._idleBytes = Math.max(0, this._idleBytes - evicted.size);
+        bytesReclaimed += evicted.size;
+        slabsTrimmed += 1;
+        this._evictionCount += 1;
+        defaultSafeDestroy(evicted.buffer);
+        if (target > 0 && level !== 'critical' && this._idleBytes <= target) {
+          break;
+        }
+      }
+
+      // NEVER destroy in-use slabs early; mark excess active slabs for destroy-on-release.
+      if (this._activeSlabs.size > 0) {
+        if (target === 0 || level === 'critical') {
+          for (const slab of this._activeSlabs) {
+            if (!slab.destroyOnRelease) {
+              slab.destroyOnRelease = true;
+            }
+            activeMarkedForDestroy += 1;
+          }
+        } else if (this._activeBytes + this._idleBytes > target) {
+          let retainedBytes = this._idleBytes;
+          for (const slab of this._activeSlabs) {
+            if (retainedBytes + slab.size > target) {
+              slab.destroyOnRelease = true;
+              activeMarkedForDestroy += 1;
+            } else {
+              retainedBytes += slab.size;
+              if (slab.destroyOnRelease) {
+                activeMarkedForDestroy += 1;
+              }
+            }
+          }
+        }
+      }
+
+      // Trim CPU direct-write and clear-zero scratch when over target or critical.
+      const scratchBytes =
+        (this._directWriteScratch ? this._directWriteScratch.byteLength : 0) +
+        (this._clearZeroScratch ? this._clearZeroScratch.byteLength : 0);
+      if (
+        scratchBytes > 0 &&
+        (target === 0 || level === 'critical' || this._idleBytes + scratchBytes > target)
+      ) {
+        if (this._directWriteScratch) {
+          bytesReclaimed += this._directWriteScratch.byteLength;
+          this._directWriteScratch = null;
+        }
+        if (this._clearZeroScratch) {
+          bytesReclaimed += this._clearZeroScratch.byteLength;
+          this._clearZeroScratch = null;
+        }
+      }
+
+      // Optionally reclaim idle auxiliary GPU buffers (ClearTexture zero buffer & detile src)
+      // when explicitly requested (e.g. critical memory pressure with no pending GPU detile).
+      if (opts && opts.reclaimAuxBuffers === true) {
+        if (this._clearZeroBuffer) {
+          bytesReclaimed += this._clearZeroBufferBytes;
+          defaultSafeDestroy(this._clearZeroBuffer);
+          this._clearZeroBuffer = null;
+          this._clearZeroBufferBytes = 0;
+        }
+        if (this._gpuDetileSrcBuffer && opts.hasPendingGpuDetile !== true) {
+          bytesReclaimed += this._gpuDetileSrcBufferBytes;
+          defaultSafeDestroy(this._gpuDetileSrcBuffer);
+          this._gpuDetileSrcBuffer = null;
+          this._gpuDetileSrcBufferBytes = 0;
+        }
+      }
+
+      if (slabsTrimmed > 0) {
+        this._slabsTrimmed += slabsTrimmed;
+      }
+      if (bytesReclaimed > 0) {
+        this._trimCount += 1;
+        this._bytesReclaimed += bytesReclaimed;
+        this._reclaimedBytesTotal += bytesReclaimed;
+      }
+
+      const remainingIdleBytes = this.getTrimmableBytes(backing);
+      return {
+        slabsTrimmed,
+        bytesReclaimed,
+        reclaimedSlabs: slabsTrimmed,
+        reclaimedBytes: bytesReclaimed,
+        activeMarkedForDestroy,
+        remainingIdleBytes,
+        remainingActiveBytes: this._activeBytes,
+        targetMaxBytes: target,
+      };
+    }
+
+    /**
+     * React to memory pressure (`'normal'`, `'low'`, `'moderate'`, `'high'`, `'critical'`).
+     *
+     * Tightens the staging pool budget (`100%` normal/low, `50%` moderate, `25%` high, `0` critical)
+     * and lowers `maxWriteBufferChunkBytes` (`2 MiB` moderate, `1 MiB` high/critical) so Dawn's
+     * Chrome GPU-process internal upload ring never balloons on large uploads. In-use slabs are
+     * marked for destroy-on-release rather than destroyed while still referenced by GPU commands.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     * @param {{ targetMaxBytes?: number, backingPool?: object | null, hasPendingGpuDetile?: boolean }} [options]
+     */
+    onMemoryPressure(level, options = null) {
+      const normalized = normalizePressureLevel(level);
+      const opts = options && typeof options === 'object' ? options : null;
+      this._pressureLevel = normalized;
+
+      const ratio = PRESSURE_BUDGET_RATIOS[normalized];
+      const targetMaxBytes =
+        opts && typeof opts.targetMaxBytes === 'number'
+          ? toNonNegativeInt(opts.targetMaxBytes, 0)
+          : Math.floor(this._maxPoolBytes * ratio);
+      this._effectiveMaxPoolBytes = targetMaxBytes;
+
+      if (normalized === 'normal' || normalized === 'low') {
+        this._maxDirectWriteChunkBytes = this._baseMaxDirectWriteChunkBytes;
+        this._maxDirectWriteTextureChunkBytes = this._baseMaxDirectWriteTextureChunkBytes;
+        for (const slab of this._activeSlabs) {
+          slab.destroyOnRelease = false;
+        }
+        if (this._idleBytes > this._effectiveMaxPoolBytes) {
+          const trimRes = this.trimIdleSlabs(this._effectiveMaxPoolBytes, {
+            level: normalized,
+            backingPool: opts ? opts.backingPool : undefined,
+          });
+          return {
+            ...trimRes,
+            level: normalized,
+            maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
+          };
+        }
+        return {
+          level: normalized,
+          targetMaxBytes,
+          slabsTrimmed: 0,
+          bytesReclaimed: 0,
+          reclaimedSlabs: 0,
+          reclaimedBytes: 0,
+          activeMarkedForDestroy: 0,
+          remainingIdleBytes: this.getTrimmableBytes(opts ? opts.backingPool : undefined),
+          remainingActiveBytes: this._activeBytes,
+          maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
+        };
+      }
+
+      if (normalized === 'moderate') {
+        this._maxDirectWriteChunkBytes = Math.min(
+          this._baseMaxDirectWriteChunkBytes,
+          MODERATE_PRESSURE_WRITE_BUFFER_CHUNK_BYTES
+        );
+        this._maxDirectWriteTextureChunkBytes = Math.min(
+          this._baseMaxDirectWriteTextureChunkBytes,
+          LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES
+        );
+      } else {
+        // 'high' or 'critical'
+        this._maxDirectWriteChunkBytes = Math.min(
+          this._baseMaxDirectWriteChunkBytes,
+          LOW_RAM_WRITE_BUFFER_CHUNK_BYTES
+        );
+        this._maxDirectWriteTextureChunkBytes = Math.min(
+          this._baseMaxDirectWriteTextureChunkBytes,
+          LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES
+        );
+      }
+
+      let scratchShrunkBytes = 0;
+      if (
+        this._directWriteScratch &&
+        this._directWriteScratch.byteLength > this._maxDirectWriteChunkBytes
+      ) {
+        scratchShrunkBytes = this._directWriteScratch.byteLength;
+        this._directWriteScratch = null;
+      }
+
+      const trimRes = this.trimIdleSlabs(targetMaxBytes, {
+        level: normalized,
+        backingPool: opts ? opts.backingPool : undefined,
+        reclaimAuxBuffers: normalized === 'critical' && !(opts && opts.hasPendingGpuDetile === true),
+        hasPendingGpuDetile: Boolean(opts && opts.hasPendingGpuDetile === true),
+      });
+
+      if (scratchShrunkBytes > 0) {
+        this._bytesReclaimed += scratchShrunkBytes;
+        this._reclaimedBytesTotal += scratchShrunkBytes;
+        trimRes.bytesReclaimed += scratchShrunkBytes;
+        trimRes.reclaimedBytes += scratchShrunkBytes;
+        trimRes.remainingIdleBytes = this.getTrimmableBytes(opts ? opts.backingPool : undefined);
+      }
+
+      return {
+        ...trimRes,
+        level: normalized,
+        maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
+      };
+    }
+
+    /**
      * Trim idle staging slabs and scratch buffers down to `targetBytes` (never touches
      * active/in-flight slabs). Coordinates with an attached backing `GpuStagingPool` when present.
      *
@@ -838,51 +1310,11 @@
      * @returns {{ reclaimedBytes: number, reclaimedSlabs: number, remainingIdleBytes: number }}
      */
     trimIdleToBytes(targetBytes = 0, level = 'moderate', backingPoolOverride = undefined) {
-      const target = toNonNegativeInt(targetBytes, 0);
-      const backing = backingPoolOverride !== undefined ? backingPoolOverride : this.backingPool;
-      let reclaimedBytes = 0;
-      let reclaimedSlabs = 0;
-
-      if (backing && !backing._destroyed) {
-        reclaimedBytes += trimIdleStagingPool(backing, target, level);
-      }
-
-      while (
-        this._idleSlabs.length > 0 &&
-        (this._idleBytes > target || level === 'critical')
-      ) {
-        const evicted = this._idleSlabs.shift();
-        this._idleBytes -= evicted.size;
-        reclaimedBytes += evicted.size;
-        reclaimedSlabs += 1;
-        this._evictionCount += 1;
-        defaultSafeDestroy(evicted.buffer);
-        if (level !== 'critical' && this._idleBytes <= target) {
-          break;
-        }
-      }
-
-      if (level === 'critical' || this._idleBytes + (this._directWriteScratch ? this._directWriteScratch.byteLength : 0) > target) {
-        if (this._directWriteScratch) {
-          reclaimedBytes += this._directWriteScratch.byteLength;
-          this._directWriteScratch = null;
-        }
-        if (this._clearZeroScratch) {
-          reclaimedBytes += this._clearZeroScratch.byteLength;
-          this._clearZeroScratch = null;
-        }
-      }
-
-      if (reclaimedBytes > 0) {
-        this._trimCount += 1;
-        this._reclaimedBytesTotal += reclaimedBytes;
-      }
-
-      return {
-        reclaimedBytes,
-        reclaimedSlabs,
-        remainingIdleBytes: this.getTrimmableBytes(backing),
-      };
+      return this.trimIdleSlabs(targetBytes, {
+        level,
+        backingPool: backingPoolOverride,
+        reclaimAuxBuffers: false,
+      });
     }
 
     /**
@@ -1079,14 +1511,21 @@
       ) {
         host.stagingPool.endFrame();
       }
+      if (this._idleBytes > this._effectiveMaxPoolBytes) {
+        this.trimIdleSlabs(this._effectiveMaxPoolBytes, {
+          level: this._pressureLevel,
+          backingPool: retireStaging ? host.stagingPool : null,
+        });
+      }
       return true;
     }
 
     /**
      * Upload `data` into `buffer` at `dstOffset` via `host.stagingPool` when available,
-     * falling back cleanly to 4-byte-aligned `<= 4 MiB` chunked `queue.writeBuffer`.
+     * falling back cleanly to 4-byte-aligned bounded chunked `queue.writeBuffer` reusing
+     * a single bounded scratch `Uint8Array` (<= `maxWriteBufferChunkBytes`).
      *
-     * @param {object} host
+     * @param {object} host WgpuCommandProcessor, `{ device }`, or `GPUDevice`
      * @param {GPUBuffer} buffer
      * @param {number} dstOffset
      * @param {Uint8Array} data
@@ -1098,6 +1537,7 @@
       }
 
       if (
+        host &&
         host.stagingPool &&
         !host.stagingPool._destroyed &&
         typeof host.stagingPool.stageBufferUpload === 'function' &&
@@ -1115,7 +1555,7 @@
               return;
             } catch (err) {
               // If stagingPool budget is exhausted mid-frame (e.g. massive loading burst),
-              // flush pending uploads and fall back cleanly to <=4 MiB chunked queue.writeBuffer.
+              // flush pending uploads and fall back cleanly to bounded chunked queue.writeBuffer.
               if (err instanceof RangeError) {
                 host._flushPendingUploads(true);
               } else {
@@ -1128,6 +1568,18 @@
         }
       }
 
+      const queue =
+        host && host.device && host.device.queue
+          ? host.device.queue
+          : host && host.queue
+            ? host.queue
+            : this.device && this.device.queue
+              ? this.device.queue
+              : null;
+      if (!queue || typeof queue.writeBuffer !== 'function') {
+        return;
+      }
+
       const isShared =
         typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer;
       const chunkMax = this._maxDirectWriteChunkBytes;
@@ -1138,7 +1590,7 @@
           const alignedLen = rem === 0 ? rawLen : rawLen + (4 - rem);
           const srcSlice = data.subarray(off, off + rawLen);
           if (!isShared && rem === 0) {
-            host.device.queue.writeBuffer(buffer, dstOffset + off, srcSlice);
+            queue.writeBuffer(buffer, dstOffset + off, srcSlice);
           } else {
             const scratch = this.acquireDirectWriteScratch(alignedLen);
             const dst = scratch
@@ -1150,16 +1602,21 @@
             if (rem !== 0) {
               dst.fill(0, rawLen, alignedLen);
             }
-            host.device.queue.writeBuffer(buffer, dstOffset + off, dst);
+            queue.writeBuffer(buffer, dstOffset + off, dst);
           }
+          this._writeBufferChunkCalls += 1;
         }
-        host._chunkedWriteBufferUploads += 1;
+        this._chunkedWriteBufferUploads += 1;
+        if (host && typeof host._chunkedWriteBufferUploads === 'number') {
+          host._chunkedWriteBufferUploads += 1;
+        }
         return;
       }
 
       const rem = dataLen % 4;
       if (!isShared && rem === 0) {
-        host.device.queue.writeBuffer(buffer, dstOffset, data);
+        queue.writeBuffer(buffer, dstOffset, data);
+        this._writeBufferChunkCalls += 1;
         return;
       }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
@@ -1173,7 +1630,8 @@
       if (rem !== 0) {
         dst.fill(0, dataLen, alignedLen);
       }
-      host.device.queue.writeBuffer(buffer, dstOffset, dst);
+      queue.writeBuffer(buffer, dstOffset, dst);
+      this._writeBufferChunkCalls += 1;
     }
 
     /**
@@ -1286,65 +1744,115 @@
 
       const isShared =
         typeof SharedArrayBuffer !== 'undefined' && data.buffer instanceof SharedArrayBuffer;
-      let uploadData = data;
-      if (isShared && dataLen > 0) {
-        const scratch = this.acquireDirectWriteScratch(dataLen);
-        const copy = scratch
-          ? scratch.byteLength === dataLen
-            ? scratch
-            : scratch.subarray(0, dataLen)
-          : new Uint8Array(dataLen);
-        copy.set(data, 0);
-        uploadData = copy;
-      }
 
       try {
         let chunked = false;
-        const maxTexChunk = this._maxDirectWriteTextureChunkBytes;
+        const maxTexChunk = isShared
+          ? Math.min(this._maxDirectWriteTextureChunkBytes, this._maxDirectWriteChunkBytes)
+          : this._maxDirectWriteTextureChunkBytes;
+        const texMeta =
+          host && host._textureMeta && typeof host._textureMeta.get === 'function'
+            ? host._textureMeta.get(textureId)
+            : null;
+        const fmtKey =
+          texMeta && typeof texMeta.format === 'string'
+            ? texMeta.format.trim().toLowerCase()
+            : '';
+        const blockH = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] > 0 ? 4 : 1;
+
+        // Chunk 2D uploads BEFORE copying SAB payloads so a huge SAB texture never allocates
+        // an unbounded full-size temporary Uint8Array; each strip reuses _directWriteScratch.
         if (
-          uploadData.byteLength > maxTexChunk &&
+          dataLen > maxTexChunk &&
           bytesPerRow > 0 &&
           depthOrArrayLayers === 1 &&
-          height > 1
+          height > 1 &&
+          originY % blockH === 0
         ) {
-          const texMeta = host._textureMeta.get(textureId);
-          const fmtKey =
-            texMeta && typeof texMeta.format === 'string'
-              ? texMeta.format.trim().toLowerCase()
-              : '';
-          const blockH = TEXTURE_BLOCK_FORMAT_BYTES[fmtKey] > 0 ? 4 : 1;
-          if (originY % blockH === 0) {
-            const maxBlockRows = Math.max(1, Math.floor(maxTexChunk / bytesPerRow));
-            const chunkH = maxBlockRows * blockH;
-            if (chunkH < height) {
+          const maxBlockRows = Math.max(1, Math.floor(maxTexChunk / bytesPerRow));
+          const chunkH = maxBlockRows * blockH;
+          if (chunkH < height) {
+            chunked = true;
+            for (let yOff = 0; yOff < height; yOff += chunkH) {
+              const sliceH = Math.min(chunkH, height - yOff);
+              const sliceBlockRows = Math.ceil(sliceH / blockH);
+              const byteStart = (yOff / blockH) * bytesPerRow;
+              const byteEnd = Math.min(dataLen, byteStart + sliceBlockRows * bytesPerRow);
+              if (byteStart >= byteEnd) {
+                break;
+              }
+              const rawSlice = data.subarray(byteStart, byteEnd);
+              let stripUpload = rawSlice;
+              if (isShared) {
+                const stripLen = rawSlice.byteLength;
+                const scratch = this.acquireDirectWriteScratch(stripLen);
+                const copy = scratch
+                  ? scratch.byteLength === stripLen
+                    ? scratch
+                    : scratch.subarray(0, stripLen)
+                  : new Uint8Array(stripLen);
+                copy.set(rawSlice, 0);
+                stripUpload = copy;
+              }
+              origin.y = originY + yOff;
+              size.height = sliceH;
+              if (rowsPerImage > 0) {
+                dataLayout.rowsPerImage = Math.min(rowsPerImage, sliceBlockRows);
+              }
+              host.device.queue.writeTexture(dst, stripUpload, dataLayout, size);
+            }
+          }
+        } else if (
+          dataLen > maxTexChunk &&
+          bytesPerRow > 0 &&
+          depthOrArrayLayers > 1
+        ) {
+          const sliceBlockRows = rowsPerImage > 0 ? rowsPerImage : Math.ceil(height / blockH);
+          const sliceBytes = bytesPerRow * sliceBlockRows;
+          if (sliceBytes > 0) {
+            const slicesPerChunk = Math.max(1, Math.floor(maxTexChunk / sliceBytes));
+            if (slicesPerChunk < depthOrArrayLayers) {
               chunked = true;
-              for (let yOff = 0; yOff < height; yOff += chunkH) {
-                const sliceH = Math.min(chunkH, height - yOff);
-                const sliceBlockRows = Math.ceil(sliceH / blockH);
-                const byteStart = (yOff / blockH) * bytesPerRow;
-                const byteEnd = Math.min(
-                  uploadData.byteLength,
-                  byteStart + sliceBlockRows * bytesPerRow
-                );
+              for (let zOff = 0; zOff < depthOrArrayLayers; zOff += slicesPerChunk) {
+                const sliceCount = Math.min(slicesPerChunk, depthOrArrayLayers - zOff);
+                const byteStart = zOff * sliceBytes;
+                const byteEnd = Math.min(dataLen, byteStart + sliceCount * sliceBytes);
                 if (byteStart >= byteEnd) {
                   break;
                 }
-                origin.y = originY + yOff;
-                size.height = sliceH;
-                if (rowsPerImage > 0) {
-                  dataLayout.rowsPerImage = Math.min(rowsPerImage, sliceBlockRows);
+                const rawSlice = data.subarray(byteStart, byteEnd);
+                let sliceUpload = rawSlice;
+                if (isShared) {
+                  const sliceLen = rawSlice.byteLength;
+                  const scratch = this.acquireDirectWriteScratch(sliceLen);
+                  const copy = scratch
+                    ? scratch.byteLength === sliceLen
+                      ? scratch
+                      : scratch.subarray(0, sliceLen)
+                    : new Uint8Array(sliceLen);
+                  copy.set(rawSlice, 0);
+                  sliceUpload = copy;
                 }
-                host.device.queue.writeTexture(
-                  dst,
-                  uploadData.subarray(byteStart, byteEnd),
-                  dataLayout,
-                  size
-                );
+                origin.z = originZ + zOff;
+                size.depthOrArrayLayers = sliceCount;
+                host.device.queue.writeTexture(dst, sliceUpload, dataLayout, size);
               }
             }
           }
         }
+
         if (!chunked) {
+          let uploadData = data;
+          if (isShared && dataLen > 0) {
+            const scratch = this.acquireDirectWriteScratch(dataLen);
+            const copy = scratch
+              ? scratch.byteLength === dataLen
+                ? scratch
+                : scratch.subarray(0, dataLen)
+              : new Uint8Array(dataLen);
+            copy.set(data, 0);
+            uploadData = copy;
+          }
           host.device.queue.writeTexture(dst, uploadData, dataLayout, size);
         }
       } finally {
@@ -1754,12 +2262,25 @@
     }
 
     getStats() {
+      let pendingDestroyOnReleaseSlabs = 0;
+      for (const slab of this._activeSlabs) {
+        if (slab && slab.destroyOnRelease === true) {
+          pendingDestroyOnReleaseSlabs += 1;
+        }
+      }
       return {
         destroyed: this._destroyed,
+        memoryProfile: this._memoryProfile,
+        pressureLevel: this._pressureLevel,
         maxPoolBytes: this._maxPoolBytes,
+        effectiveMaxPoolBytes: this._effectiveMaxPoolBytes,
         maxIdleSlabs: this._maxIdleSlabs,
+        maxWriteBufferChunkBytes: this._maxDirectWriteChunkBytes,
+        maxDirectWriteChunkBytes: this._maxDirectWriteChunkBytes,
+        maxDirectWriteTextureChunkBytes: this._maxDirectWriteTextureChunkBytes,
         idleSlabs: this._idleSlabs.length,
         activeSlabs: this._activeSlabs.size,
+        pendingDestroyOnReleaseSlabs,
         idleBytes: this._idleBytes,
         activeBytes: this._activeBytes,
         totalBytes: this._idleBytes + this._activeBytes,
@@ -1770,7 +2291,11 @@
         releaseCount: this._releaseCount,
         evictionCount: this._evictionCount,
         trimCount: this._trimCount,
+        slabsTrimmed: this._slabsTrimmed,
+        bytesReclaimed: this._bytesReclaimed,
         reclaimedBytesTotal: this._reclaimedBytesTotal,
+        writeBufferChunkCalls: this._writeBufferChunkCalls,
+        chunkedWriteBufferUploads: this._chunkedWriteBufferUploads,
         directWriteScratchBytes: this._directWriteScratch ? this._directWriteScratch.byteLength : 0,
         clearZeroBufferBytes: this._clearZeroBufferBytes,
         clearZeroScratchBytes: this._clearZeroScratch ? this._clearZeroScratch.byteLength : 0,
@@ -1843,10 +2368,16 @@
     CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS,
     CLEAR_TEXTURE_NON_RENDERABLE_FORMATS,
     MAX_DIRECT_WRITE_BUFFER_CHUNK_BYTES,
+    MODERATE_PRESSURE_WRITE_BUFFER_CHUNK_BYTES,
+    LOW_RAM_WRITE_BUFFER_CHUNK_BYTES,
     MAX_DIRECT_WRITE_TEXTURE_CHUNK_BYTES,
+    LOW_RAM_WRITE_TEXTURE_CHUNK_BYTES,
     GPU_DETILE_SRC_BUFFER_GRANULARITY,
     DEFAULT_MAX_STAGING_POOL_BYTES,
+    LOW_RAM_MAX_STAGING_POOL_BYTES,
     DEFAULT_MAX_IDLE_SLABS,
+    PRESSURE_BUDGET_RATIOS,
+    MEMORY_PROFILES,
     TEXTURE_FORMAT_BPP,
     TEXTURE_BLOCK_FORMAT_BYTES,
     alignUp,

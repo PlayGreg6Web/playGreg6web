@@ -93,7 +93,33 @@
   const DEFAULT_MAX_WRITE_CHUNK_BYTES = codecMod
     ? codecMod.DEFAULT_MAX_WRITE_CHUNK_BYTES
     : 4 * 1024 * 1024;
+  const MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES = 2 * 1024 * 1024;
+  const LOW_RAM_MAX_WRITE_CHUNK_BYTES = 1 * 1024 * 1024;
   const DEFAULT_FAST_SLOT_CAPACITY = codecMod ? codecMod.DEFAULT_FAST_SLOT_CAPACITY : 1024;
+
+  function resolveTableMemoryProfile(profile) {
+    if (typeof profile !== 'string' || profile.trim().length === 0) {
+      return 'default';
+    }
+    const key = profile.trim().toLowerCase();
+    if (key === 'low-ram' || key === 'low' || key === '16gb') {
+      return key;
+    }
+    if (key === 'balanced' || key === 'high' || key === 'default') {
+      return key;
+    }
+    return 'default';
+  }
+
+  function isLowRamProfile(profileName) {
+    return profileName === 'low-ram' || profileName === 'low' || profileName === '16gb';
+  }
+
+  function alignWriteChunkBytesDown(bytes) {
+    const floored = Math.floor(bytes);
+    const aligned = floored - (floored % BUFFER_ALIGNMENT_BYTES);
+    return aligned >= BUFFER_ALIGNMENT_BYTES ? aligned : BUFFER_ALIGNMENT_BYTES;
+  }
   const DEFAULT_MAX_BIND_GROUPS = codecMod ? codecMod.DEFAULT_MAX_BIND_GROUPS : 4096;
   const DEFAULT_FAST_BIND_GROUP_BUCKETS = codecMod
     ? codecMod.DEFAULT_FAST_BIND_GROUP_BUCKETS
@@ -310,7 +336,60 @@
       this._totalInserts = 0;
       this._totalDeletes = 0;
 
-      getLru().initLruAndLifecycleState(this, options);
+      // Profile-aware bounded writeBuffer chunking & opt-in lazy buffer materialization (#2392).
+      const memoryProfile = resolveTableMemoryProfile(options.memoryProfile);
+      const explicitChunk =
+        options.maxWriteBufferChunkBytes !== undefined
+          ? options.maxWriteBufferChunkBytes
+          : options.maxWriteChunkBytes;
+      let resolvedChunkCap;
+      if (explicitChunk !== undefined) {
+        if (!Number.isInteger(explicitChunk) || explicitChunk < BUFFER_ALIGNMENT_BYTES) {
+          throw new RangeError(
+            `ResourceTable maxWriteBufferChunkBytes must be an integer >= ${BUFFER_ALIGNMENT_BYTES}, got ${explicitChunk}`
+          );
+        }
+        resolvedChunkCap = alignWriteChunkBytesDown(explicitChunk);
+      } else {
+        resolvedChunkCap = isLowRamProfile(memoryProfile)
+          ? LOW_RAM_MAX_WRITE_CHUNK_BYTES
+          : DEFAULT_MAX_WRITE_CHUNK_BYTES;
+      }
+
+      const rawMaxEager =
+        options.maxEagerBufferBytes !== undefined ? options.maxEagerBufferBytes : 0;
+      if (
+        typeof rawMaxEager !== 'number' ||
+        !Number.isFinite(rawMaxEager) ||
+        !Number.isInteger(rawMaxEager) ||
+        rawMaxEager < 0
+      ) {
+        throw new RangeError(
+          `ResourceTable maxEagerBufferBytes must be a non-negative integer, got ${rawMaxEager}`
+        );
+      }
+
+      const lruInitOpts =
+        explicitChunk !== undefined || isLowRamProfile(memoryProfile)
+          ? { ...options, maxWriteChunkBytes: resolvedChunkCap }
+          : options;
+      getLru().initLruAndLifecycleState(this, lruInitOpts);
+
+      this._memoryProfile = memoryProfile;
+      this._pressureLevel = 'normal';
+      this._baseMaxWriteChunkBytes = this._maxWriteChunkBytes;
+      this._writeChunkCalls = 0;
+      this._peakWriteBufferCallBytes = 0;
+
+      // Opt-in lazy GPUBuffer materialization when maxEagerBufferBytes > 0 (default 0 = eager).
+      this._maxEagerBufferBytes = rawMaxEager;
+      /** @type {Map<number, object>} */
+      this._deferredBuffers = new Map();
+      this._deferredBufferBytes = 0;
+      this._lazyBuffersCreated = 0;
+      this._lazyBuffersMaterialized = 0;
+      this._lazyBuffersDestroyedUnmaterialized = 0;
+      this._deferredBufferBytesSaved = 0;
     }
 
     // -------------------------------------------------------------------------
@@ -388,6 +467,7 @@
     _getLiveHandleCount() {
       return (
         this.buffers.size +
+        this._deferredBuffers.size +
         this.textures.size +
         this.samplers.size +
         this.shaderModules.size
@@ -421,8 +501,180 @@
     }
 
     // -------------------------------------------------------------------------
+    // Profile-aware writeBuffer chunk budget & memory pressure hooks (#2392)
+    // -------------------------------------------------------------------------
+
+    get maxWriteBufferChunkBytes() {
+      return this._maxWriteChunkBytes;
+    }
+
+    get maxWriteChunkBytes() {
+      return this._maxWriteChunkBytes;
+    }
+
+    get memoryProfile() {
+      return this._memoryProfile;
+    }
+
+    get pressureLevel() {
+      return this._pressureLevel;
+    }
+
+    get maxEagerBufferBytes() {
+      return this._maxEagerBufferBytes;
+    }
+
+    setMaxWriteBufferChunkBytes(bytes) {
+      if (
+        typeof bytes !== 'number' ||
+        !Number.isFinite(bytes) ||
+        bytes < BUFFER_ALIGNMENT_BYTES
+      ) {
+        throw new RangeError(
+          `ResourceTable maxWriteBufferChunkBytes must be a finite number >= ${BUFFER_ALIGNMENT_BYTES}, got ${bytes}`
+        );
+      }
+      const aligned = alignWriteChunkBytesDown(bytes);
+      this._baseMaxWriteChunkBytes = aligned;
+      if (this._pressureLevel === 'high' || this._pressureLevel === 'critical') {
+        this._maxWriteChunkBytes = Math.min(aligned, LOW_RAM_MAX_WRITE_CHUNK_BYTES);
+      } else if (this._pressureLevel === 'moderate') {
+        this._maxWriteChunkBytes = Math.min(aligned, MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES);
+      } else {
+        this._maxWriteChunkBytes = aligned;
+      }
+      if (this._writeScratch && this._writeScratch.byteLength > this._maxWriteChunkBytes) {
+        this._writeScratch = null;
+      }
+      return this._maxWriteChunkBytes;
+    }
+
+    setMemoryProfile(profile) {
+      const normalized = resolveTableMemoryProfile(profile);
+      this._memoryProfile = normalized;
+      const baseCap = isLowRamProfile(normalized)
+        ? LOW_RAM_MAX_WRITE_CHUNK_BYTES
+        : DEFAULT_MAX_WRITE_CHUNK_BYTES;
+      this.setMaxWriteBufferChunkBytes(baseCap);
+      return this._memoryProfile;
+    }
+
+    /**
+     * Adjust `queue.writeBuffer` chunk cap and release reusable scratch under memory pressure.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     */
+    onMemoryPressure(level) {
+      if (typeof level !== 'string') {
+        throw new RangeError(
+          `ResourceTable pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${String(level)}`
+        );
+      }
+      const normalized = level.trim().toLowerCase();
+      if (
+        normalized !== 'normal' &&
+        normalized !== 'low' &&
+        normalized !== 'moderate' &&
+        normalized !== 'high' &&
+        normalized !== 'critical'
+      ) {
+        throw new RangeError(
+          `ResourceTable pressure level must be 'normal', 'low', 'moderate', 'high', or 'critical', got ${level}`
+        );
+      }
+      this._pressureLevel = normalized;
+      let scratchBytesReclaimed = 0;
+      let deferredDestroysFlushed = 0;
+
+      if (normalized === 'normal' || normalized === 'low') {
+        this._maxWriteChunkBytes = this._baseMaxWriteChunkBytes;
+      } else if (normalized === 'moderate') {
+        this._maxWriteChunkBytes = Math.min(
+          this._baseMaxWriteChunkBytes,
+          MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES
+        );
+        if (this._writeScratch && this._writeScratch.byteLength > this._maxWriteChunkBytes) {
+          scratchBytesReclaimed = this.trimWriteScratch();
+        }
+      } else {
+        // 'high' or 'critical'
+        this._maxWriteChunkBytes = Math.min(
+          this._baseMaxWriteChunkBytes,
+          LOW_RAM_MAX_WRITE_CHUNK_BYTES
+        );
+        scratchBytesReclaimed = this.trimWriteScratch();
+        if (normalized === 'critical' && !this._inFrame) {
+          deferredDestroysFlushed = this.flushDeferredDestroys();
+        }
+      }
+
+      return {
+        level: normalized,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
+        scratchBytesReclaimed,
+        deferredDestroysFlushed,
+      };
+    }
+
+    // -------------------------------------------------------------------------
     // Buffer lifecycle & chunked 4-byte-aligned queue.writeBuffer
     // -------------------------------------------------------------------------
+
+    /**
+     * Materialize a lazily deferred buffer (when opt-in `maxEagerBufferBytes > 0`) on first
+     * actual write, lookup, or slot bind. Returns the live `GPUBuffer` or `undefined`.
+     *
+     * @param {number} id
+     * @returns {object | undefined}
+     */
+    materializeBuffer(id) {
+      const existing = this.buffers.get(id);
+      if (existing !== undefined) {
+        return existing;
+      }
+      const rec = this._deferredBuffers.get(id);
+      if (!rec) {
+        return undefined;
+      }
+      const buffer = this.device.createBuffer(rec.createDesc);
+      this._deferredBuffers.delete(id);
+      this._deferredBufferBytes = Math.max(0, this._deferredBufferBytes - rec.aligned.alignedSize);
+      this.buffers.set(id, buffer);
+      const meta = this._bufferMeta.get(id);
+      if (meta) {
+        meta.materialized = true;
+      } else {
+        this._bufferMeta.set(id, {
+          id,
+          requestedSize: rec.aligned.requestedSize,
+          alignedSize: rec.aligned.alignedSize,
+          usage: rec.usageFlags,
+          isUniform: rec.aligned.isUniform,
+          padded: rec.aligned.padded,
+          label: rec.label,
+          materialized: true,
+        });
+      }
+      this._liveBufferBytes += rec.aligned.alignedSize;
+      if (this._liveBufferBytes > this._peakBufferBytes) {
+        this._peakBufferBytes = this._liveBufferBytes;
+      }
+      if (this._deferredResourceBytes !== null && buffer && typeof buffer === 'object') {
+        this._deferredResourceBytes.set(buffer, rec.aligned.alignedSize);
+      }
+      if (this.resourceRegistry && typeof this.resourceRegistry.register === 'function') {
+        this.resourceRegistry.register('buffer', id, buffer, {
+          byteSize: rec.aligned.alignedSize,
+          label: rec.label,
+        });
+      }
+      const liveGen = this._liveResourceGenerations.buffer.get(id) || this.getResourceGeneration('buffer', id);
+      if (liveGen > 0) {
+        this._trackObjectOrigin(buffer, 'buffer', id, liveGen);
+      }
+      this._lazyBuffersMaterialized += 1;
+      return buffer;
+    }
 
     createBuffer(id, descOrSize, usageArg) {
       const { usageFlags, label, aligned, createDesc } = normalizeBufferCreateArgs(
@@ -439,9 +691,51 @@
         );
       }
 
-      const existed = this.buffers.has(id);
+      const existed = this.buffers.has(id) || this._deferredBuffers.has(id);
       if (existed) {
         this._destroyBufferInternal(id, false);
+      }
+
+      // Opt-in lazy GPUBuffer materialization for oversized buffers when maxEagerBufferBytes > 0.
+      const mappedAtCreation = Boolean(createDesc && createDesc.mappedAtCreation);
+      if (
+        this._maxEagerBufferBytes > 0 &&
+        !mappedAtCreation &&
+        aligned.alignedSize > this._maxEagerBufferBytes
+      ) {
+        const deferredHandle = {
+          __deferredBuffer: true,
+          id,
+          size: aligned.alignedSize,
+          usage: usageFlags,
+          label,
+        };
+        this._deferredBuffers.set(id, {
+          id,
+          createDesc,
+          usageFlags,
+          label,
+          aligned,
+        });
+        this._bufferMeta.set(id, {
+          id,
+          requestedSize: aligned.requestedSize,
+          alignedSize: aligned.alignedSize,
+          usage: usageFlags,
+          isUniform: aligned.isUniform,
+          padded: aligned.padded,
+          label,
+          materialized: false,
+        });
+        this._deferredBufferBytes += aligned.alignedSize;
+        this._lazyBuffersCreated += 1;
+        this._advanceResourceGeneration('buffer', id, true);
+        this._invalidateBindGroupsForBucketHandle('buffer', id);
+        const bufResVer = this._bumpResourceVersion('buffer', id);
+        this._invalidateSlotsForResource('buffer', id, bufResVer);
+        this._buffersCreated += 1;
+        this._recordInsert(existed);
+        return deferredHandle;
       }
 
       let buffer;
@@ -464,6 +758,7 @@
         isUniform: aligned.isUniform,
         padded: aligned.padded,
         label,
+        materialized: true,
       });
       this._liveBufferBytes += aligned.alignedSize;
       if (this._liveBufferBytes > this._peakBufferBytes) {
@@ -495,15 +790,20 @@
       if (requiredBytes <= 0) {
         return null;
       }
-      if (this._writeScratch && this._writeScratch.byteLength >= requiredBytes) {
+      if (
+        this._writeScratch &&
+        this._writeScratch.byteLength >= requiredBytes &&
+        this._writeScratch.byteLength <= this._maxWriteChunkBytes
+      ) {
         return this._writeScratch;
       }
       if (requiredBytes > this._maxWriteChunkBytes) {
         return null;
       }
-      const allocBytes = this._writeScratch
-        ? Math.min(this._maxWriteChunkBytes, Math.max(requiredBytes, this._writeScratch.byteLength * 2))
-        : requiredBytes;
+      const allocBytes =
+        this._writeScratch && this._writeScratch.byteLength <= this._maxWriteChunkBytes
+          ? Math.min(this._maxWriteChunkBytes, Math.max(requiredBytes, this._writeScratch.byteLength * 2))
+          : requiredBytes;
       this._writeScratch = new Uint8Array(allocBytes);
       return this._writeScratch;
     }
@@ -513,12 +813,17 @@
       let resourceId = -1;
       if (typeof idOrBuffer === 'number') {
         resourceId = idOrBuffer;
-        buffer = this.buffers.get(idOrBuffer) || null;
+        buffer = this.buffers.get(idOrBuffer) || this.materializeBuffer(idOrBuffer) || null;
         if (!buffer) {
           this._missingLookups += 1;
         }
       } else if (idOrBuffer && typeof idOrBuffer === 'object') {
-        buffer = idOrBuffer;
+        if (idOrBuffer.__deferredBuffer === true && typeof idOrBuffer.id === 'number') {
+          resourceId = idOrBuffer.id;
+          buffer = this.materializeBuffer(idOrBuffer.id) || null;
+        } else {
+          buffer = idOrBuffer;
+        }
       }
       if (!buffer) {
         return false;
@@ -566,6 +871,10 @@
           }
           this.device.queue.writeBuffer(buffer, dstOffset, dst);
         }
+        this._writeChunkCalls += 1;
+        if (alignedByteLength > this._peakWriteBufferCallBytes) {
+          this._peakWriteBufferCallBytes = alignedByteLength;
+        }
       } else {
         for (let off = 0; off < originalByteLength; off += chunkMax) {
           const rawLen = Math.min(chunkMax, originalByteLength - off);
@@ -587,6 +896,10 @@
               dst.fill(0, rawLen, chunkAlignedLen);
             }
             this.device.queue.writeBuffer(buffer, dstOffset + off, dst);
+          }
+          this._writeChunkCalls += 1;
+          if (chunkAlignedLen > this._peakWriteBufferCallBytes) {
+            this._peakWriteBufferCallBytes = chunkAlignedLen;
           }
         }
         this._chunkedWrites += 1;
@@ -633,7 +946,17 @@
     }
 
     getMemoryStats() {
-      return getLru().getMemoryStatsOnTable(this);
+      const base = getLru().getMemoryStatsOnTable(this);
+      return {
+        ...base,
+        deferredBuffersActive: this._deferredBuffers.size,
+        deferredBufferBytes: this._deferredBufferBytes,
+        deferredBufferBytesSaved: this._deferredBufferBytesSaved,
+        maxEagerBufferBytes: this._maxEagerBufferBytes,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
+        memoryProfile: this._memoryProfile,
+        pressureLevel: this._pressureLevel,
+      };
     }
 
     // -------------------------------------------------------------------------
@@ -1056,7 +1379,10 @@
     }
 
     getBuffer(id) {
-      const value = this.buffers.get(id);
+      let value = this.buffers.get(id);
+      if (value === undefined && this._deferredBuffers.has(id)) {
+        value = this.materializeBuffer(id);
+      }
       if (value === undefined) {
         this._missingLookups += 1;
       }
@@ -1077,11 +1403,12 @@
         isUniform: meta.isUniform,
         padded: meta.padded,
         label: meta.label,
+        materialized: meta.materialized !== false,
       };
     }
 
     hasBuffer(id) {
-      return this.buffers.has(id);
+      return this.buffers.has(id) || this._deferredBuffers.has(id);
     }
 
     getTexture(id) {
@@ -1150,7 +1477,25 @@
     _destroyBufferInternal(id, countDelete) {
       const existing = this.buffers.get(id);
       if (!existing) {
-        return false;
+        const deferred = this._deferredBuffers.get(id);
+        if (!deferred) {
+          return false;
+        }
+        this._deferredBuffers.delete(id);
+        this._bufferMeta.delete(id);
+        const savedBytes = deferred.aligned ? deferred.aligned.alignedSize : 0;
+        this._deferredBufferBytes = Math.max(0, this._deferredBufferBytes - savedBytes);
+        this._deferredBufferBytesSaved += savedBytes;
+        this._lazyBuffersDestroyedUnmaterialized += 1;
+        this._destroyCount += 1;
+        this._advanceResourceGeneration('buffer', id, false);
+        this._invalidateBindGroupsForBucketHandle('buffer', id);
+        if (countDelete) {
+          this._totalDeletes += 1;
+          this._resourceVersions.buffer.delete(id);
+          this._invalidateSlotsForResource('buffer', id, 0);
+        }
+        return true;
       }
       if (this.resourceRegistry && typeof this.resourceRegistry.retire === 'function') {
         const retired = this.resourceRegistry.retire('buffer', id);
@@ -1165,6 +1510,7 @@
         this._liveBufferBytes = Math.max(0, this._liveBufferBytes - prevMeta.alignedSize);
       }
       this.buffers.delete(id);
+      this._deferredBuffers.delete(id);
       this._bufferMeta.delete(id);
       this._destroyCount += 1;
       this._advanceResourceGeneration('buffer', id, false);
@@ -1564,7 +1910,7 @@
         return undefined;
       }
       if (entry.kind === 'buffer') {
-        return this.buffers.get(entry.handle);
+        return this.buffers.get(entry.handle) || this.materializeBuffer(entry.handle);
       }
       if (entry.kind === 'texture' || entry.kind === 'textureView') {
         const hasCustomView =
@@ -1601,6 +1947,7 @@
       }
       return (
         this.buffers.get(entry.handle) ||
+        this.materializeBuffer(entry.handle) ||
         this.textureViews.get(entry.handle) ||
         this.samplers.get(entry.handle) ||
         this.shaderModules.get(entry.handle)
@@ -1839,6 +2186,9 @@
         for (const id of Array.from(this.buffers.keys())) {
           this.destroyBuffer(id);
         }
+        for (const id of Array.from(this._deferredBuffers.keys())) {
+          this.destroyBuffer(id);
+        }
         for (const id of Array.from(this.textures.keys())) {
           this.destroyTexture(id);
         }
@@ -1854,6 +2204,7 @@
         this.flushDeferredDestroys();
         this._writeScratch = null;
         this._liveBufferBytes = 0;
+        this._deferredBufferBytes = 0;
         this._liveTextureBytes = 0;
       } finally {
         this._suppressDeferDestroys = prevSuppressDefer;
@@ -1899,12 +2250,19 @@
         shaderModulesCreated: this._shaderModulesCreated,
         bufferWrites: this._bufferWrites,
         buffersActive: this.buffers.size,
+        deferredBuffersActive: this._deferredBuffers.size,
         texturesActive: this.textures.size,
         textureViewsActive: this.textureViews.size,
         samplersActive: this.samplers.size,
         shaderModulesActive: this.shaderModules.size,
         liveBufferBytes: this._liveBufferBytes,
         peakBufferBytes: this._peakBufferBytes,
+        deferredBufferBytes: this._deferredBufferBytes,
+        deferredBufferBytesSaved: this._deferredBufferBytesSaved,
+        maxEagerBufferBytes: this._maxEagerBufferBytes,
+        lazyBuffersCreated: this._lazyBuffersCreated,
+        lazyBuffersMaterialized: this._lazyBuffersMaterialized,
+        lazyBuffersDestroyedUnmaterialized: this._lazyBuffersDestroyedUnmaterialized,
         liveTextureBytes: this._liveTextureBytes,
         peakTextureBytes: this._peakTextureBytes,
         writeScratchBytes,
@@ -1912,7 +2270,10 @@
         destroyedBuffers: this._destroyedBuffers,
         destroyedTextures: this._destroyedTextures,
         chunkedWrites: this._chunkedWrites,
+        writeChunkCalls: this._writeChunkCalls,
+        peakWriteBufferCallBytes: this._peakWriteBufferCallBytes,
         maxWriteChunkBytes: this._maxWriteChunkBytes,
+        maxWriteBufferChunkBytes: this._maxWriteChunkBytes,
         deferredDestroyCount: this._deferredDestroyCount,
         pendingDeferredDestroyCount: pendingDeferredDestroys,
         pendingDeferredDestroys,
@@ -1960,6 +2321,12 @@
       this._destroyedBuffers = 0;
       this._destroyedTextures = 0;
       this._chunkedWrites = 0;
+      this._writeChunkCalls = 0;
+      this._peakWriteBufferCallBytes = 0;
+      this._lazyBuffersCreated = 0;
+      this._lazyBuffersMaterialized = 0;
+      this._lazyBuffersDestroyedUnmaterialized = 0;
+      this._deferredBufferBytesSaved = 0;
       this._deferredDestroyCount = 0;
       this._viewDimensionGuardCount = 0;
       this._promoted1DTo2DCount = 0;
@@ -2006,6 +2373,8 @@
       BUFFER_ALIGNMENT_BYTES,
       UNIFORM_BUFFER_MIN_BYTES,
       DEFAULT_MAX_WRITE_CHUNK_BYTES,
+      MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
+      LOW_RAM_MAX_WRITE_CHUNK_BYTES,
       DEFAULT_FAST_SLOT_CAPACITY,
       DEFAULT_MAX_BIND_GROUPS,
       DEFAULT_FAST_BIND_GROUP_BUCKETS,
@@ -2044,6 +2413,8 @@
       BUFFER_ALIGNMENT_BYTES,
       UNIFORM_BUFFER_MIN_BYTES,
       DEFAULT_MAX_WRITE_CHUNK_BYTES,
+      MODERATE_PRESSURE_MAX_WRITE_CHUNK_BYTES,
+      LOW_RAM_MAX_WRITE_CHUNK_BYTES,
       DEFAULT_FAST_SLOT_CAPACITY,
       DEFAULT_MAX_BIND_GROUPS,
       DEFAULT_FAST_BIND_GROUP_BUCKETS,
