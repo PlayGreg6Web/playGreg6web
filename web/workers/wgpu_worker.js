@@ -9658,8 +9658,17 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = exportedApi;
 }
 
-if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
-  ensureRtBvhPreludeLoaded();
+// Auto-wire only inside a dedicated Web Worker scope (never on the main browser window,
+// where `window.postMessage` exists and importing wgpu_worker.js for Smoke Demo would
+// otherwise overwrite `window.onmessage` and trigger worker-only startup hooks).
+if (
+  typeof self !== 'undefined' &&
+  typeof self.postMessage === 'function' &&
+  typeof window === 'undefined'
+) {
+  if (typeof ensureRtBvhPreludeLoaded === 'function') {
+    ensureRtBvhPreludeLoaded();
+  }
   const workerHandler = createWgpuWorkerHandler({
     postMessage: (data, transfer) =>
       transfer && transfer.length > 0
