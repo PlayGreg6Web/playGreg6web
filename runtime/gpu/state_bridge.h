@@ -612,6 +612,8 @@ public:
     // Records that GPU resource `resource_id` (texture, buffer, intermediate, or bind group) is
     // referenced by commands in the current frame (since the last Present) and updates its LRU tick.
     void note_resource_used(uint32_t resource_id);
+    // note_resource_used for each id in order (zeros skipped), under one lock (#663).
+    void note_resources_used(std::span<const uint32_t> resource_ids);
     // Pins `resource_id` on the CommandListBridge owning `encoder` (if any) so an unexecuted list
     // protects it across advance_present_frame; falls back to note_resource_used otherwise.
     void note_encoder_resource_used(const CommandEncoder& encoder, uint32_t resource_id);
@@ -1412,6 +1414,8 @@ private:
     void queue_invalidation(std::span<const uint32_t> resource_ids, std::span<const uint32_t> view_ids);
     void drain_invalidations_locked();
     void note_recorded_resource(uint32_t resource_id);
+    // note_recorded_resource for each id in order (zeros skipped), each lock taken once (#663).
+    void note_recorded_resources(std::span<const uint32_t> resource_ids);
     bool has_recorded_resource(uint32_t resource_id) const;
     const CommandEncoder& encoder() const noexcept { return encoder_; }
     void clear_recorded_resources(bool executed);
@@ -1524,6 +1528,11 @@ private:
         std::vector<std::pair<uint32_t, uint64_t>> homes;  // the bound homes (buffer id, offset)
     };
     std::vector<MemoryBindGroup> memory_groups_;
+    std::vector<uint32_t> used_ids_scratch_;  // note_bind_group_used_locked (cache_mutex_)
+    // refresh_memory_bind_groups (cache_mutex_): every group's slot windows, read in one batch, and
+    // each group's [begin, end) in it.
+    d3d::SlotWindowBatch slot_batch_;
+    std::vector<std::pair<size_t, size_t>> slot_batch_spans_;
     mutable std::mutex cache_mutex_;
     mutable std::mutex pending_mutex_;
     mutable std::mutex recorded_mutex_;

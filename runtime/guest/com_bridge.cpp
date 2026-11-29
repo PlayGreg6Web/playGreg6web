@@ -570,6 +570,28 @@ bool read_guest(uint64_t va, void* dst, size_t len) {
     return va != 0 && guest_memory().read(va, dst, len);
 }
 
+void read_guest_many(os::VirtualMemoryArena::ReadRequest* requests, size_t count) {
+    thread_local std::vector<os::VirtualMemoryArena::ReadRequest> arena_reads;
+    thread_local std::vector<size_t> arena_index;
+    arena_reads.clear();
+    arena_index.clear();
+    for (size_t i = 0; i < count; ++i) {
+        os::VirtualMemoryArena::ReadRequest& r = requests[i];
+        if (os::guest_window::translated(r.addr)) [[unlikely]] {
+            r.ok = read_guest(r.addr, r.dst, r.len);
+        } else if (r.addr == 0) {
+            r.ok = false;
+        } else {
+            arena_reads.push_back(r);
+            arena_index.push_back(i);
+        }
+    }
+    guest_memory().read_many(arena_reads.data(), arena_reads.size());
+    for (size_t k = 0; k < arena_reads.size(); ++k) {
+        requests[arena_index[k]].ok = arena_reads[k].ok;
+    }
+}
+
 bool write_guest(uint64_t va, const void* src, size_t len) {
     if (os::guest_window::translated(va)) [[unlikely]] {
         const auto* in = static_cast<const uint8_t*>(src);

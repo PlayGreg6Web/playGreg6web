@@ -1493,6 +1493,33 @@ bool VirtualMemoryArena::read(uint64_t addr, void* dst, size_t len) const {
     return backing::read_backing(translate(addr), dst, len, DiagnosticReads::active());
 }
 
+void VirtualMemoryArena::read_many(ReadRequest* requests, size_t count) const {
+    if (count == 0) {
+        return;
+    }
+    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
+    const bool diagnostic = DiagnosticReads::active();
+    if (diagnostic) [[unlikely]] {
+        if (!try_lock_bounded(lock)) {
+            for (size_t i = 0; i < count; ++i) {
+                requests[i].ok = requests[i].len == 0;
+            }
+            return;
+        }
+    } else {
+        lock.lock();
+    }
+    for (size_t i = 0; i < count; ++i) {
+        ReadRequest& r = requests[i];
+        if (r.len == 0) {
+            r.ok = true;
+            continue;
+        }
+        r.ok = r.dst != nullptr && pages_allow_locked(r.addr, r.len, false) &&
+               backing::read_backing(translate(r.addr), r.dst, r.len, diagnostic);
+    }
+}
+
 bool VirtualMemoryArena::write(uint64_t addr, const void* src, size_t len) {
     if (len == 0) {
         return true;

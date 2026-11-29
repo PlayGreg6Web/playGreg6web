@@ -2815,28 +2815,39 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
     return any;
 }
 
-bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
-                           const DescriptorSlotSource& source,
-                           const BindGroupPlan& plan,
-                           GpuVaResolver resolver,
-                           void* resolver_user,
-                           CachedBindGroup* group,
-                           bool force_rebuild) {
-    if (!group->from_memory) {
-        return false;
-    }
-    // Resolve every table base again (the heap may be gone) and read the windows.
-    std::vector<std::pair<uint32_t, ResolvedDescriptor>> bases;
-    std::vector<uint8_t> words;
+void DescriptorSlotSource::snapshot_batch(SlotWindowBatch* batch) const {
     std::vector<uint8_t> window;
+    for (SlotWindowBatch::Read& r : batch->reads) {
+        r.ok = snapshot(*r.heap, r.first, r.count, &window) && window.size() == r.size;
+        if (r.ok && r.size != 0) {
+            std::memcpy(batch->bytes.data() + r.offset, window.data(), r.size);
+        }
+    }
+}
+
+namespace {
+
+// The windows refresh_table_entries reads for `group`, in its order: fn(heap, first, count) per
+// window (table windows by their re-resolved bases, then the heap-indexed slots). Also fills the
+// resolved bases / heap slots when asked.
+template <typename Fn>
+void for_each_table_read(const DescriptorHeapRegistry& heaps,
+                         const DescriptorSlotSource& source,
+                         const BindGroupPlan& plan,
+                         const CachedBindGroup& group,
+                         std::vector<std::pair<uint32_t, ResolvedDescriptor>>* bases,
+                         std::vector<std::pair<uint32_t, ResolvedDescriptor>>* heap_slots,
+                         Fn&& fn) {
     for (const BindGroupPlan::TableWindow& w : plan.table_windows()) {
-        auto it = std::find_if(group->table_bases.begin(), group->table_bases.end(),
+        auto it = std::find_if(group.table_bases.begin(), group.table_bases.end(),
                                [&](const auto& b) { return b.first == w.parameter_index; });
         ResolvedDescriptor r;
-        if (it == group->table_bases.end() || heaps.resolve_gpu(GpuDescriptorHandle{it->second}, &r) != Status::Ok) {
+        if (it == group.table_bases.end() || heaps.resolve_gpu(GpuDescriptorHandle{it->second}, &r) != Status::Ok) {
             continue;
         }
-        bases.emplace_back(w.parameter_index, r);
+        if (bases != nullptr) {
+            bases->emplace_back(w.parameter_index, r);
+        }
         if (!source.reads(*r.heap)) {
             continue;
         }
@@ -2845,26 +2856,94 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
             continue;
         }
         const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(w.count, r.heap->capacity() - first));
-        source.snapshot(*r.heap, static_cast<uint32_t>(first), count, &window);
-        words.insert(words.end(), window.begin(), window.end());
+        fn(*r.heap, static_cast<uint32_t>(first), count);
     }
     // Heap-indexed slots, by the handle read at the build (the root constants are part of the key).
-    std::vector<std::pair<uint32_t, ResolvedDescriptor>> heap_slots;
-    for (const CachedBindGroup::HeapSlot& s : group->heap_slots) {
+    for (const CachedBindGroup::HeapSlot& s : group.heap_slots) {
         ResolvedDescriptor r;
         if (s.gpu_handle == 0 || heaps.resolve_gpu(GpuDescriptorHandle{s.gpu_handle}, &r) != Status::Ok) {
             continue;
         }
-        heap_slots.emplace_back(s.entry, r);
+        if (heap_slots != nullptr) {
+            heap_slots->emplace_back(s.entry, r);
+        }
         if (source.reads(*r.heap)) {
-            source.snapshot(*r.heap, r.index, 1, &window);
-            words.insert(words.end(), window.begin(), window.end());
+            fn(*r.heap, r.index, 1u);
         }
     }
+}
+
+}  // namespace
+
+size_t list_table_reads(const DescriptorHeapRegistry& heaps,
+                        const DescriptorSlotSource& source,
+                        const BindGroupPlan& plan,
+                        const CachedBindGroup& group,
+                        SlotWindowBatch* batch) {
+    if (!group.from_memory) {
+        return 0;
+    }
+    size_t n = 0;
+    for_each_table_read(heaps, source, plan, group, nullptr, nullptr,
+                        [&](const DescriptorHeap& heap, uint32_t first, uint32_t count) {
+                            SlotWindowBatch::Read r;
+                            r.heap = &heap;
+                            r.first = first;
+                            r.count = count;
+                            r.offset = batch->bytes.size();
+                            r.size = size_t{count} * heap.increment();
+                            batch->bytes.resize(r.offset + r.size);
+                            batch->reads.push_back(r);
+                            ++n;
+                        });
+    return n;
+}
+
+bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
+                           const DescriptorSlotSource& source,
+                           const BindGroupPlan& plan,
+                           GpuVaResolver resolver,
+                           void* resolver_user,
+                           CachedBindGroup* group,
+                           bool force_rebuild,
+                           const SlotWindowBatch* batch,
+                           size_t batch_begin,
+                           size_t batch_end) {
+    if (!group->from_memory) {
+        return false;
+    }
+    // Resolve every table base again (the heap may be gone) and read the windows. Per-thread scratch:
+    // this runs for every memory bind group of every executed list (#663).
+    thread_local std::vector<std::pair<uint32_t, ResolvedDescriptor>> bases;
+    thread_local std::vector<uint8_t> words;
+    thread_local std::vector<uint8_t> window;
+    thread_local std::vector<std::pair<uint32_t, ResolvedDescriptor>> heap_slots;
+    bases.clear();
+    words.clear();
+    heap_slots.clear();
+    // Windows read ahead (list_table_reads) are taken in order; any other is read now.
+    size_t next = batch_begin;
+    if (batch != nullptr) {
+        batch_end = std::min(batch_end, batch->reads.size());
+    }
+    for_each_table_read(heaps, source, plan, *group, &bases, &heap_slots,
+                        [&](const DescriptorHeap& heap, uint32_t first, uint32_t count) {
+                            if (batch != nullptr && next < batch_end && batch->reads[next].heap == &heap &&
+                                batch->reads[next].first == first && batch->reads[next].count == count) {
+                                const SlotWindowBatch::Read& r = batch->reads[next++];
+                                if (r.ok) {
+                                    const auto at = batch->bytes.begin() + static_cast<std::ptrdiff_t>(r.offset);
+                                    words.insert(words.end(), at, at + static_cast<std::ptrdiff_t>(r.size));
+                                }
+                                return;
+                            }
+                            source.snapshot(heap, first, count, &window);
+                            words.insert(words.end(), window.begin(), window.end());
+                        });
     if (!force_rebuild && words == group->built_words) {
         return false;
     }
-    group->built_words = std::move(words);
+    group->built_words.swap(words);  // (the old words are dropped at the next call)
     group->null_entries = 0;
     for (size_t i = 0; i < group->entries.size() && i < plan.entries().size(); ++i) {
         const PlanEntry& p = plan.entries()[i];

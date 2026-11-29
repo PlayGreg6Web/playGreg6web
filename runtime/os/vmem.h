@@ -293,6 +293,15 @@ public:
 
     // Bounds- and protection-checked copies (thin wrappers over memcpy on the backing).
     bool read(uint64_t addr, void* dst, size_t len) const;
+    // #663: several read()s under one acquisition of the arena lock (many small reads from a thread
+    // that would otherwise wait for the contended lock once per read). `ok` is read()'s result.
+    struct ReadRequest {
+        uint64_t addr = 0;
+        void* dst = nullptr;
+        size_t len = 0;
+        bool ok = false;
+    };
+    void read_many(ReadRequest* requests, size_t count) const;
 
     // Fault reporting reads guest memory (backtraces, the report) on the faulting thread, and that
     // thread may hold this arena's lock: a host fault inside a GuestRangeView / host_ptr_const_held

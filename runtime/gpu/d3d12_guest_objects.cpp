@@ -1875,6 +1875,33 @@ bool Device::MemorySlotSource::snapshot(const d3d::DescriptorHeap& heap, uint32_
     return true;
 }
 
+void Device::MemorySlotSource::snapshot_batch(d3d::SlotWindowBatch* batch) const {
+    thread_local std::vector<os::VirtualMemoryArena::ReadRequest> requests;
+    thread_local std::vector<size_t> index;
+    requests.clear();
+    index.clear();
+    for (size_t i = 0; i < batch->reads.size(); ++i) {
+        d3d::SlotWindowBatch::Read& r = batch->reads[i];
+        const d3d::DescriptorHeap& heap = *r.heap;
+        // As snapshot(): an empty or out-of-range window is unreadable.
+        r.ok = false;
+        if (r.count == 0 || r.first >= heap.capacity() || r.count > heap.capacity() - r.first ||
+            r.size != size_t{r.count} * heap.increment()) {
+            continue;
+        }
+        os::VirtualMemoryArena::ReadRequest q;
+        q.addr = heap.desc().cpu_address + uint64_t{r.first} * heap.increment();
+        q.dst = batch->bytes.data() + r.offset;
+        q.len = r.size;
+        requests.push_back(q);
+        index.push_back(i);
+    }
+    com::read_guest_many(requests.data(), requests.size());
+    for (size_t k = 0; k < requests.size(); ++k) {
+        batch->reads[index[k]].ok = requests[k].ok;
+    }
+}
+
 bool Device::MemorySlotSource::read_gpu_memory(uint64_t gpu_address, void* out, size_t bytes) const {
     return gpu_address != 0 && com::read_guest(device_.cpu_address_for_gpu(gpu_address), out, bytes);
 }

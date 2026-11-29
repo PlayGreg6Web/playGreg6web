@@ -1013,9 +1013,32 @@ inline constexpr uint64_t kMaxUniformBindingSize = 65536;
 // between slots). A slot source reads table slots from that memory instead of the registry
 // records: a heap it `reads` is decoded slot by slot, and a cached bind group over it is
 // revalidated by comparing the words of the windows it read.
+// #663: slot windows read together (DescriptorSlotSource::snapshot_batch) ahead of the
+// refresh_table_entries calls that use them, so a submission reads every executed list's memory
+// tables in one go instead of one guest read (one wait for the guest memory lock) per window.
+struct SlotWindowBatch {
+    struct Read {
+        const DescriptorHeap* heap = nullptr;
+        uint32_t first = 0;
+        uint32_t count = 0;
+        size_t offset = 0;  // into bytes
+        size_t size = 0;
+        bool ok = false;  // snapshot()'s result
+    };
+    std::vector<Read> reads;
+    std::vector<uint8_t> bytes;
+    void clear() {
+        reads.clear();
+        bytes.clear();
+    }
+};
+
 class DescriptorSlotSource {
 public:
     virtual ~DescriptorSlotSource() = default;
+    // Fills every read of `batch` (its bytes sized already) as snapshot() would. Default: one
+    // snapshot() each.
+    virtual void snapshot_batch(SlotWindowBatch* batch) const;
     virtual bool reads(const DescriptorHeap& heap) const = 0;
     // Bytes of slots [first, first + count); false (and *out empty) when unreadable.
     virtual bool snapshot(const DescriptorHeap& heap, uint32_t first, uint32_t count, std::vector<uint8_t>* out) const = 0;
@@ -1097,7 +1120,19 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
                            GpuVaResolver resolver,
                            void* resolver_user,
                            CachedBindGroup* group,
-                           bool force_rebuild = false);
+                           bool force_rebuild = false,
+                           const SlotWindowBatch* batch = nullptr,
+                           size_t batch_begin = 0,
+                           size_t batch_end = 0);
+// Appends to `batch` the slot windows refresh_table_entries(heaps, source, plan, ..., group) reads,
+// in its order (sized in batch->bytes, unread); returns how many. refresh_table_entries given the
+// batch takes a window from [batch_begin, batch_end) when its heap, first slot and count match the
+// next one there, and reads any other itself (a heap looked up differently meanwhile costs a read).
+size_t list_table_reads(const DescriptorHeapRegistry& heaps,
+                        const DescriptorSlotSource& source,
+                        const BindGroupPlan& plan,
+                        const CachedBindGroup& group,
+                        SlotWindowBatch* batch);
 
 struct BindGroupLookup {
     Status status = Status::Ok;

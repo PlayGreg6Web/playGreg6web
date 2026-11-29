@@ -815,6 +815,19 @@ void StateBridgeDevice::note_resource_used(uint32_t resource_id) {
     resource_last_use_[resource_id] = ++resource_use_tick_;
 }
 
+void StateBridgeDevice::note_resources_used(std::span<const uint32_t> resource_ids) {
+    if (resource_ids.empty()) {
+        return;
+    }
+    std::lock_guard lock(retire_mutex_);
+    for (const uint32_t resource_id : resource_ids) {
+        if (resource_id != 0) {
+            frame_used_resources_.insert(resource_id);
+            resource_last_use_[resource_id] = ++resource_use_tick_;
+        }
+    }
+}
+
 void StateBridgeDevice::note_encoder_resource_used(const CommandEncoder& encoder, uint32_t resource_id) {
     if (resource_id == 0) {
         return;
@@ -3636,6 +3649,18 @@ void CommandListBridge::note_recorded_resource(uint32_t resource_id) {
     device_.note_resource_used(resource_id);
 }
 
+void CommandListBridge::note_recorded_resources(std::span<const uint32_t> resource_ids) {
+    {
+        std::lock_guard lock(recorded_mutex_);
+        for (const uint32_t resource_id : resource_ids) {
+            if (resource_id != 0) {
+                recorded_resources_.insert(resource_id);
+            }
+        }
+    }
+    device_.note_resources_used(resource_ids);
+}
+
 bool CommandListBridge::has_recorded_resource(uint32_t resource_id) const {
     if (resource_id == 0) {
         return false;
@@ -3665,35 +3690,38 @@ void CommandListBridge::mark_executed_and_pin_in_frame() {
         executed_ = true;
         snapshot.assign(recorded_resources_.begin(), recorded_resources_.end());
     }
-    for (const uint32_t id : snapshot) {
-        device_.note_resource_used(id);
-    }
+    device_.note_resources_used(snapshot);
 }
 
 void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& cached, uint32_t bind_group_id) {
-    note_recorded_resource(bind_group_id);
+    // The ids in the order note_recorded_resource used to see them one by one; noted in one batch
+    // (each lock once per group instead of twice per id, #663).
+    std::vector<uint32_t>& ids = used_ids_scratch_;
+    ids.clear();
+    ids.push_back(bind_group_id);
     for (const d3d::BindGroupEntry& e : cached.entries) {
         if (e.resource_id != 0) {
-            note_recorded_resource(e.resource_id);
+            ids.push_back(e.resource_id);
         }
         if (e.view.resource_id != 0 && e.view.resource_id != e.resource_id) {
-            note_recorded_resource(e.view.resource_id);
+            ids.push_back(e.view.resource_id);
         }
         if (e.view.counter_resource_id != 0) {
-            note_recorded_resource(e.view.counter_resource_id);
+            ids.push_back(e.view.counter_resource_id);
         }
     }
     for (const d3d::CachedBindGroup::Relocation& r : cached.relocations) {
         if (r.buffer_id != 0) {
-            note_recorded_resource(r.buffer_id);
+            ids.push_back(r.buffer_id);
         }
     }
     if (const auto it = redirects_.find(bind_group_id); it != redirects_.end()) {
         for (const StorageRedirect& r : it->second) {
-            note_recorded_resource(r.texture);
-            note_recorded_resource(r.intermediate);
+            ids.push_back(r.texture);
+            ids.push_back(r.intermediate);
         }
     }
+    note_recorded_resources(ids);
 }
 
 void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
@@ -4489,7 +4517,19 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
     // Read before any slot is decoded: a home handed to another range meanwhile is seen next time.
     const uint64_t relocation_epoch = options.relocation_epoch ? options.relocation_epoch() : 0;
     uint32_t refreshed = 0;
+    // #663: the slot windows of every group read up front in one batch (one guest memory lock
+    // acquisition for the list instead of one per window); each refresh below takes its own.
+    slot_batch_.clear();
+    slot_batch_spans_.clear();
+    for (const MemoryBindGroup& m : memory_groups_) {
+        const size_t begin = slot_batch_.reads.size();
+        d3d::list_table_reads(device_.heaps(), *source, m.plan, m.built, &slot_batch_);
+        slot_batch_spans_.emplace_back(begin, slot_batch_.reads.size());
+    }
+    source->snapshot_batch(&slot_batch_);
+    size_t group_index = 0;
     for (MemoryBindGroup& m : memory_groups_) {
+        const std::pair<size_t, size_t> span = slot_batch_spans_[group_index++];
         // #663: a home bound straight from descriptor memory may have been handed to another range
         // since these entries were resolved (unchanged slot words do not show it): resolve again.
         bool force_rebuild = m.invalidated;
@@ -4514,7 +4554,7 @@ uint32_t CommandListBridge::refresh_memory_bind_groups(CommandEncoder& prelude) 
             BuildingBridgeGuard guard(this);
             changed = d3d::refresh_table_entries(device_.heaps(), *source, m.plan,
                                                  &StateBridgeDevice::gpu_va_trampoline, &device_, &m.built,
-                                                 force_rebuild);
+                                                 force_rebuild, &slot_batch_, span.first, span.second);
         }
         m.relocation_epoch = relocation_epoch;
         if (changed) {

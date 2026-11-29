@@ -1583,6 +1583,8 @@ private:
         bool reads(const d3d::DescriptorHeap& heap) const override;
         bool snapshot(const d3d::DescriptorHeap& heap, uint32_t first, uint32_t count,
                       std::vector<uint8_t>* out) const override;
+        // All windows with one guest memory lock acquisition (com::read_guest_many, #663).
+        void snapshot_batch(d3d::SlotWindowBatch* batch) const override;
         d3d::ViewDescriptor view(const d3d::DescriptorHeap& heap, uint32_t index,
                                  d3d::DescriptorRangeType range) const override;
         bool sampler(const d3d::DescriptorHeap& heap, uint32_t index, d3d::SamplerDesc* out) const override;
