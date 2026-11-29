@@ -16,6 +16,7 @@
 
 mod alu_scalar;
 mod alu_vector;
+mod compute_tgid;
 mod control_flow;
 mod ir_helpers;
 mod ir_state;

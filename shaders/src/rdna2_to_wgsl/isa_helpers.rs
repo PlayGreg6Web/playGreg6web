@@ -471,6 +471,8 @@ pub(super) struct CbvKey {
 pub(super) struct CbvUsage {
     pub(super) max_vec4_index: u32,
     pub(super) has_dynamic_offset: bool,
+    pub(super) has_static_offset: bool,
+    pub(super) has_buffer_load: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -478,6 +480,9 @@ pub(super) struct CbvSlotPlan {
     pub(super) key: CbvKey,
     pub(super) vec4_count: u32,
     pub(super) highest_vec4_offset: u32,
+    pub(super) has_dynamic_offset: bool,
+    pub(super) has_static_offset: bool,
+    pub(super) has_buffer_load: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -806,6 +811,9 @@ pub(super) struct ProgramPlan {
     pub(super) raw_address: bool,
     /// `true` when the active program contains 64-bit FLAT/GLOBAL atomic instructions (`0x50..=0x5F`).
     pub(super) atomic64: bool,
+    /// Storage-buffer keys that execute at least one lowered 32-bit `buffer_atomic_*` op
+    /// and must therefore be declared as `var<storage, read_write> ...: array<atomic<u32>>`.
+    pub(super) atomic_storage_buf_keys: BTreeSet<ResourceKey>,
     /// Storage-buffer keys whose only references in `plan_program` came from unlowered
     /// `buffer_atomic_*` instructions (kept when within D3D12 limits; pruned if over-limit).
     pub(super) atomic_only_storage_keys: BTreeSet<ResourceKey>,
@@ -1295,8 +1303,49 @@ pub(super) fn mubuf_storage_op(op: u8) -> Option<StorageBufOpKind> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BufferAtomicOp {
+    Swap,
+    CmpSwap,
+    Add,
+    Sub,
+    UMin,
+    UMax,
+    And,
+    Or,
+    Xor,
+}
+
+impl BufferAtomicOp {
+    #[inline]
+    pub(super) const fn data_vgpr_count(self) -> u8 {
+        match self {
+            Self::CmpSwap => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Lowerable 32-bit integer MUBUF `buffer_atomic_*` operations that map 1-to-1 to standard
+/// WebGPU `atomic<u32>` intrinsics (`atomicExchange`, `atomicCompareExchangeWeak`, `atomicAdd`,
+/// `atomicSub`, `atomicMin`, `atomicMax`, `atomicAnd`, `atomicOr`, `atomicXor`).
+pub(super) const fn mubuf_atomic_op(op: u8) -> Option<BufferAtomicOp> {
+    match op {
+        0x30 => Some(BufferAtomicOp::Swap),
+        0x31 => Some(BufferAtomicOp::CmpSwap),
+        0x32 => Some(BufferAtomicOp::Add),
+        0x33 => Some(BufferAtomicOp::Sub),
+        0x36 => Some(BufferAtomicOp::UMin),
+        0x38 => Some(BufferAtomicOp::UMax),
+        0x39 => Some(BufferAtomicOp::And),
+        0x3A => Some(BufferAtomicOp::Or),
+        0x3B => Some(BufferAtomicOp::Xor),
+        _ => None,
+    }
+}
+
 pub(super) const fn mubuf_is_atomic(op: u8) -> bool {
-    matches!(op, 0x32..=0x3A)
+    matches!(op, 0x30..=0x3D)
 }
 
 pub(super) fn mtbuf_storage_op(op: u8) -> Option<StorageBufOpKind> {

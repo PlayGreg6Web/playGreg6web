@@ -13,6 +13,7 @@ use crate::rdna2::{
 use crate::rdna2_cfg::{BlockId, BranchKind, ControlFlowGraph, classify_exec_mask_op};
 use crate::wave_emul::WaveEmulMode;
 
+use super::compute_tgid::infer_compute_seed_wg_sgprs;
 use super::isa_helpers::*;
 use super::origin_analysis::analyze_vsharp_indirections;
 use super::origin_lattice::{
@@ -521,8 +522,10 @@ pub(super) fn plan_program(
     let mut compare_tex_samp_pairs: BTreeSet<(ResourceKey, ResourceKey)> = BTreeSet::new();
     let mut storage_buf_usage: BTreeMap<ResourceKey, bool> = BTreeMap::new();
     let mut non_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
-    let mut atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut lowered_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut unlowered_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut storage_tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+    let mut smem_rbw_base_sgprs: BTreeSet<u8> = BTreeSet::new();
     let mut uses_lds = false;
     let mut uses_lds_atomics = false;
     let mut uses_wave_lds = false;
@@ -795,11 +798,37 @@ pub(super) fn plan_program(
                 offset,
                 ..
             } => {
+                if smem_load_dword_count(*op).is_some() || matches!(*op, 0x10..=0x13 | 0x18..=0x1B)
+                {
+                    let base_count: u8 = if matches!(*op, 0x08..=0x0C | 0x18..=0x1B) {
+                        4
+                    } else {
+                        2
+                    };
+                    if let Some(base_reg) = checked_descriptor_sgpr(*sbase, 2) {
+                        for k in 0..base_count {
+                            if let Some(r) = checked_sgpr_reg(base_reg, k)
+                                && r < 32
+                                && !written_sgprs.contains(&r)
+                            {
+                                smem_rbw_base_sgprs.insert(r);
+                            }
+                        }
+                    }
+                }
                 if vsharp_fetch_insts.contains(&inst_idx) {
+                    if let Some(count) = smem_load_dword_count(*op) {
+                        for k in 0..count {
+                            if let Some(reg) = checked_sgpr_reg(*sdata, k) {
+                                written_sgprs.insert(reg);
+                            }
+                        }
+                    }
                     continue;
                 }
                 if let Some(count) = smem_load_dword_count(*op) {
                     let is_dynamic = *soffset != 0x7D && *soffset <= 105;
+                    let is_buffer_load = matches!(*op, 0x08..=0x0C);
                     if is_dynamic {
                         sgprs.insert(*soffset);
                         if !written_sgprs.contains(soffset) {
@@ -835,10 +864,14 @@ pub(super) fn plan_program(
                         .and_modify(|usage| {
                             usage.max_vec4_index = usage.max_vec4_index.max(highest_vec4);
                             usage.has_dynamic_offset |= is_dynamic;
+                            usage.has_static_offset |= !is_dynamic;
+                            usage.has_buffer_load |= is_buffer_load;
                         })
                         .or_insert(CbvUsage {
                             max_vec4_index: highest_vec4,
                             has_dynamic_offset: is_dynamic,
+                            has_static_offset: !is_dynamic,
+                            has_buffer_load: is_buffer_load,
                         });
                     for k in 0..count {
                         if let Some(reg) = checked_sgpr_reg(*sdata, k) {
@@ -1374,6 +1407,7 @@ pub(super) fn plan_program(
                 offset,
                 offen,
                 idxen,
+                glc,
                 vaddr,
                 vdata,
                 srsrc,
@@ -1486,7 +1520,9 @@ pub(super) fn plan_program(
                             }
                         }
                     }
-                } else if mubuf_is_atomic(*op) && stage != ShaderStage::Vertex {
+                } else if let Some(atomic_op) = mubuf_atomic_op(*op)
+                    && stage != ShaderStage::Vertex
+                {
                     if let Some(dispatch) =
                         desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
@@ -1494,13 +1530,13 @@ pub(super) fn plan_program(
                             StorageDispatch::TwoWayChoice { keys, .. } => {
                                 for &k in keys {
                                     storage_buf_usage.insert(k, true);
-                                    atomic_storage_buf_keys.insert(k);
+                                    lowered_atomic_storage_buf_keys.insert(k);
                                 }
                             }
                             StorageDispatch::BoundedIndexed { keys, .. } => {
                                 for &k in keys {
                                     storage_buf_usage.insert(k, true);
-                                    atomic_storage_buf_keys.insert(k);
+                                    lowered_atomic_storage_buf_keys.insert(k);
                                 }
                             }
                         }
@@ -1511,7 +1547,67 @@ pub(super) fn plan_program(
                             .copied()
                             .unwrap_or(ResourceKey::RawSlot(*srsrc));
                         storage_buf_usage.insert(key, true);
-                        atomic_storage_buf_keys.insert(key);
+                        lowered_atomic_storage_buf_keys.insert(key);
+                    }
+                    if *offen || *idxen {
+                        vgprs.insert(*vaddr);
+                        if !written_vgprs.contains(vaddr) {
+                            read_before_write_vgprs.insert(*vaddr);
+                        }
+                    }
+                    if *offen
+                        && *idxen
+                        && let Some(v1) = checked_vgpr_reg(*vaddr, 1)
+                    {
+                        vgprs.insert(v1);
+                        if !written_vgprs.contains(&v1) {
+                            read_before_write_vgprs.insert(v1);
+                        }
+                    }
+                    if *soffset <= 105 {
+                        sgprs.insert(*soffset);
+                        if !written_sgprs.contains(soffset) {
+                            read_before_write_sgprs.insert(*soffset);
+                        }
+                    }
+                    for d in 0..atomic_op.data_vgpr_count() {
+                        if let Some(reg) = checked_vgpr_reg(*vdata, d) {
+                            vgprs.insert(reg);
+                            if !written_vgprs.contains(&reg) {
+                                read_before_write_vgprs.insert(reg);
+                            }
+                        }
+                    }
+                    if *glc {
+                        vgprs.insert(*vdata);
+                        written_vgprs.insert(*vdata);
+                    }
+                } else if mubuf_is_atomic(*op) && stage != ShaderStage::Vertex {
+                    if let Some(dispatch) =
+                        desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
+                    {
+                        match dispatch {
+                            StorageDispatch::TwoWayChoice { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    unlowered_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                            StorageDispatch::BoundedIndexed { keys, .. } => {
+                                for &k in keys {
+                                    storage_buf_usage.insert(k, true);
+                                    unlowered_atomic_storage_buf_keys.insert(k);
+                                }
+                            }
+                        }
+                    } else {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        storage_buf_usage.insert(key, true);
+                        unlowered_atomic_storage_buf_keys.insert(key);
                     }
                 }
             }
@@ -2078,20 +2174,27 @@ pub(super) fn plan_program(
     } else {
         None
     };
-    let mut compute_seed_wg_sgprs: Vec<(u8, u32)> = Vec::new();
-    if stage == ShaderStage::Compute {
+    let compute_seed_wg_sgprs: Vec<(u8, u32)> = if stage == ShaderStage::Compute {
         vgprs.insert(0);
-        let wg_base = options.workgroup_id_sgpr_base.unwrap_or(0);
-        for c in 0..3u8 {
-            if let Some(reg) = checked_sgpr_reg(wg_base, c)
-                && sgprs.contains(&reg)
-                && (options.workgroup_id_sgpr_base.is_some()
-                    || read_before_write_sgprs.contains(&reg))
-            {
-                compute_seed_wg_sgprs.push((reg, u32::from(c)));
-            }
-        }
-    }
+        infer_compute_seed_wg_sgprs(
+            active,
+            is_mesh,
+            options.workgroup_id_sgpr_base,
+            &sgprs,
+            &read_before_write_sgprs,
+            &written_sgprs,
+            &smem_rbw_base_sgprs,
+            &desc_analysis.cbv_sources,
+            &desc_analysis.inst_tex_keys,
+            &desc_analysis.inst_samp_keys,
+            &desc_analysis.inst_storage_buf_keys,
+            &desc_analysis.inst_storage_tex_keys,
+            &desc_analysis.inst_storage_buf_dispatches,
+            &desc_analysis.inst_storage_tex_dispatches,
+        )
+    } else {
+        Vec::new()
+    };
 
     let mut ps_mrts: Vec<u8> = ps_mrt_set.into_iter().collect();
     if stage == ShaderStage::Fragment && ps_mrts.is_empty() && !ps_exports_depth {
@@ -2173,6 +2276,8 @@ pub(super) fn plan_program(
                 .and_modify(|u| {
                     u.max_vec4_index = u.max_vec4_index.max(usage.max_vec4_index);
                     u.has_dynamic_offset |= usage.has_dynamic_offset;
+                    u.has_static_offset |= usage.has_static_offset;
+                    u.has_buffer_load |= usage.has_buffer_load;
                 })
                 .or_insert(usage);
         }
@@ -2263,7 +2368,14 @@ pub(super) fn plan_program(
         }
         storage_buf_usage = new_usage;
         non_atomic_storage_buf_keys = non_atomic_storage_buf_keys.into_iter().map(map_sb).collect();
-        atomic_storage_buf_keys = atomic_storage_buf_keys.into_iter().map(map_sb).collect();
+        lowered_atomic_storage_buf_keys = lowered_atomic_storage_buf_keys
+            .into_iter()
+            .map(map_sb)
+            .collect();
+        unlowered_atomic_storage_buf_keys = unlowered_atomic_storage_buf_keys
+            .into_iter()
+            .map(map_sb)
+            .collect();
         for k in inst_storage_buf_keys.values_mut() {
             *k = map_sb(*k);
         }
@@ -2340,9 +2452,11 @@ pub(super) fn plan_program(
         }
     }
 
-    let atomic_only_storage_keys: BTreeSet<ResourceKey> = atomic_storage_buf_keys
+    let atomic_storage_buf_keys = lowered_atomic_storage_buf_keys;
+    let atomic_only_storage_keys: BTreeSet<ResourceKey> = unlowered_atomic_storage_buf_keys
         .difference(&non_atomic_storage_buf_keys)
         .copied()
+        .filter(|k| !atomic_storage_buf_keys.contains(k))
         .collect();
 
     // WGSL forbids `textureLoad` on cube/cube-array textures; downgrade any texture that
@@ -2404,6 +2518,9 @@ pub(super) fn plan_program(
                 key,
                 vec4_count,
                 highest_vec4_offset,
+                has_dynamic_offset: usage.has_dynamic_offset,
+                has_static_offset: usage.has_static_offset,
+                has_buffer_load: usage.has_buffer_load,
             }
         })
         .collect();
@@ -2513,6 +2630,7 @@ pub(super) fn plan_program(
         bvh_ops,
         raw_address,
         atomic64,
+        atomic_storage_buf_keys,
         atomic_only_storage_keys,
         duplicate_bindings_folded,
     }

@@ -186,13 +186,15 @@ impl IrEmitter {
                 offset,
                 offen,
                 idxen,
+                glc,
                 vaddr,
                 vdata,
                 srsrc,
                 soffset,
                 ..
             } => self.translate_mubuf_or_mtbuf(
-                inst_idx, false, *op, 0, *offset, *offen, *idxen, *vaddr, *vdata, *srsrc, *soffset,
+                inst_idx, false, *op, 0, *offset, *offen, *idxen, *glc, *vaddr, *vdata, *srsrc,
+                *soffset,
             ),
             Rdna2Detail::Mtbuf {
                 op,
@@ -206,7 +208,8 @@ impl IrEmitter {
                 soffset,
                 ..
             } => self.translate_mubuf_or_mtbuf(
-                inst_idx, true, *op, *format, *offset, *offen, *idxen, *vaddr, *vdata, *srsrc, *soffset,
+                inst_idx, true, *op, *format, *offset, *offen, *idxen, false, *vaddr, *vdata,
+                *srsrc, *soffset,
             ),
             Rdna2Detail::Ds {
                 op,

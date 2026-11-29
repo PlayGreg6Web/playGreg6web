@@ -81,9 +81,12 @@ pub(super) struct IrEmitter {
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
     pub(super) vertex_fetch_vb_slots: BTreeMap<usize, u32>,
     pub(super) cb_globals: BTreeMap<CbvKey, CbvGlobalTarget>,
+    /// Shared storage buffer target for dynamic-offset `s_buffer_load*` on a CBV that also has
+    /// static loads kept on a `uniform` `cbN` binding (`#2350`).
+    pub(super) cb_dynamic_storage_globals: BTreeMap<CbvKey, Handle<GlobalVariable>>,
     pub(super) tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)>,
     pub(super) samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
-    pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)>,
+    pub(super) storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)>,
     pub(super) storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)>,
     pub(super) lds_global: Option<Handle<GlobalVariable>>,
     pub(super) wave_lds_global: Option<Handle<GlobalVariable>>,
@@ -289,11 +292,13 @@ impl IrEmitter {
         //   samp0 -> @group(0) @binding(2)
         //   Additional cb1../tex1../samp1.. -> @group(0) @binding(3+)
         let mut cb_globals: BTreeMap<CbvKey, CbvGlobalTarget> = BTreeMap::new();
+        let mut cb_dynamic_storage_globals: BTreeMap<CbvKey, Handle<GlobalVariable>> =
+            BTreeMap::new();
         let mut tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim, bool)> =
             BTreeMap::new();
         let mut samp_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
             BTreeMap::new();
-        let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool)> =
+        let mut storage_buf_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, bool, bool)> =
             BTreeMap::new();
         let mut storage_tex_globals: BTreeMap<ResourceKey, (Handle<GlobalVariable>, TexDim)> =
             BTreeMap::new();
@@ -373,18 +378,46 @@ impl IrEmitter {
             }
         }
         let mut cbv_merged_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
+        let mut cbv_dynamic_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
         let mut standalone_cbv_slots: Vec<&CbvSlotPlan> = Vec::with_capacity(plan.cbv_slots.len());
         let needs_uniform_reduction =
             plan.cbv_slots.len() > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE;
+        let raw_storage_slots: BTreeSet<u8> = plan
+            .storage_buf_slots
+            .iter()
+            .filter_map(|s| match s.key {
+                ResourceKey::RawSlot(slot) => Some(slot),
+                _ => None,
+            })
+            .collect();
         for slot in &plan.cbv_slots {
-            if needs_uniform_reduction
-                && let Some(&raw_src) = plan.cbv_sources.get(&slot.key)
+            let matched_sbuf = if let Some(&raw_src) = plan.cbv_sources.get(&slot.key)
                 && !matches!(raw_src, WgslBindingSource::RootConstants { .. })
             {
                 let canon = canonicalize_binding_source(raw_src, &known_table_sgprs);
-                if let Some(&sbuf_key) = storage_key_by_canon_src.get(&canon) {
+                storage_key_by_canon_src.get(&canon).copied()
+            } else if slot.has_dynamic_offset
+                && slot.has_buffer_load
+                && !plan.cbv_sources.contains_key(&slot.key)
+                && slot.key.user_sgpr.is_none()
+                && slot.key.table_offset.is_none()
+                && slot.key.dynamic_heap.is_none()
+                && slot.key.cbv_indexed_heap.is_none()
+                && slot.key.lane_indexed_heap.is_none()
+                && slot.key.base_sbase.is_multiple_of(2)
+                && raw_storage_slots.contains(&(slot.key.base_sbase / 2))
+            {
+                Some(ResourceKey::RawSlot(slot.key.base_sbase / 2))
+            } else {
+                None
+            };
+            if let Some(sbuf_key) = matched_sbuf {
+                if needs_uniform_reduction || (slot.has_dynamic_offset && !slot.has_static_offset) {
                     cbv_merged_to_sbuf.push((slot.key, sbuf_key));
                     continue;
+                }
+                if slot.has_dynamic_offset {
+                    cbv_dynamic_to_sbuf.push((slot.key, sbuf_key));
                 }
             }
             standalone_cbv_slots.push(slot);
@@ -809,12 +842,31 @@ impl IrEmitter {
                     },
                 )
             });
+            let mut atomic_u32_runtime_arr_ty_opt: Option<Handle<Type>> = None;
             let mut srv_idx = 0u32;
             let mut uav_idx = 0u32;
             for slot in &plan.storage_buf_slots {
                 // WebGPU forbids writable storage buffers (`var<storage, read_write>`) in vertex
                 // shaders; clamp `writable` to `false` for `ShaderStage::Vertex`.
                 let writable = slot.writable && plan.stage != ShaderStage::Vertex;
+                let is_atomic = writable && plan.atomic_storage_buf_keys.contains(&slot.key);
+                let arr_ty = if is_atomic {
+                    *atomic_u32_runtime_arr_ty_opt.get_or_insert_with(|| {
+                        let atomic_u32_ty =
+                            insert_type(&mut module, None, TypeInner::Atomic(Scalar::U32));
+                        insert_type(
+                            &mut module,
+                            None,
+                            TypeInner::Array {
+                                base: atomic_u32_ty,
+                                size: ArraySize::Dynamic,
+                                stride: 4,
+                            },
+                        )
+                    })
+                } else {
+                    u32_runtime_arr_ty
+                };
                 let preferred_binding = binding_base.saturating_add(next_extra_binding);
                 next_extra_binding = next_extra_binding.saturating_add(1);
                 let binding_num = alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
@@ -839,13 +891,13 @@ impl IrEmitter {
                             group: 0,
                             binding: binding_num,
                         }),
-                        ty: u32_runtime_arr_ty,
+                        ty: arr_ty,
                         init: None,
                         memory_decorations: MemoryDecorations::empty(),
                     },
                     Span::UNDEFINED,
                 );
-                storage_buf_globals.insert(slot.key, (g, writable));
+                storage_buf_globals.insert(slot.key, (g, writable, is_atomic));
                 if plan.atomic_only_storage_keys.contains(&slot.key) {
                     atomic_only_slots.insert((0, binding_num));
                 }
@@ -866,9 +918,14 @@ impl IrEmitter {
         // Wire cross-kind CBVs that share the exact same canonical descriptor source as an
         // existing storage buffer directly to that storage buffer's `GlobalVariable`.
         for (cbv_key, sbuf_key) in cbv_merged_to_sbuf {
-            if let Some(&(g, _)) = storage_buf_globals.get(&sbuf_key) {
+            if let Some(&(g, _, _)) = storage_buf_globals.get(&sbuf_key) {
                 cb_globals.insert(cbv_key, CbvGlobalTarget::Storage { global: g });
                 cbv_merged_into_storage += 1;
+            }
+        }
+        for (cbv_key, sbuf_key) in cbv_dynamic_to_sbuf {
+            if let Some(&(g, _, _)) = storage_buf_globals.get(&sbuf_key) {
+                cb_dynamic_storage_globals.insert(cbv_key, g);
             }
         }
 
@@ -1495,6 +1552,7 @@ impl IrEmitter {
             vertex_storage_buf_insts: plan.vertex_storage_buf_insts.clone(),
             vertex_fetch_vb_slots: plan.vertex_fetch_vb_slots.clone(),
             cb_globals,
+            cb_dynamic_storage_globals,
             tex_globals,
             samp_globals,
             storage_buf_globals,

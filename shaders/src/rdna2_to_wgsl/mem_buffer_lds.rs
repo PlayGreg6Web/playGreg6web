@@ -1,7 +1,7 @@
 
 use naga::{
-    AtomicFunction, BinaryOperator, Expression, GlobalVariable, Handle, MathFunction, ScalarKind,
-    Span, Statement,
+    AtomicFunction, BinaryOperator, Expression, GlobalVariable, Handle, MathFunction,
+    PredeclaredType, Scalar, ScalarKind, Span, Statement,
 };
 
 use crate::convert::ShaderStage;
@@ -9,9 +9,10 @@ use crate::rdna2::{Rdna2SwizzleMode, decode_ds_swizzle_offset};
 
 use super::ir_state::{CbvGlobalTarget, IrEmitter};
 use super::isa_helpers::{
-    CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, ResourceKey, StorageBufOpKind, StorageDispatch,
-    VertexInputMode, checked_sgpr_reg, checked_vgpr_reg, ds_lds_op, mtbuf_load_components,
-    mtbuf_storage_op, mubuf_load_components, mubuf_storage_op, smem_load_dword_count,
+    BufferAtomicOp, CbvKey, ChoiceWrite, DsAtomicOp, DsLdsOp, ResourceKey, StorageBufOpKind,
+    StorageDispatch, VertexInputMode, checked_sgpr_reg, checked_vgpr_reg, ds_lds_op,
+    mtbuf_load_components, mtbuf_storage_op, mubuf_atomic_op, mubuf_load_components,
+    mubuf_storage_op, smem_load_dword_count,
 };
 use super::plan::vertex_fetch_slot;
 use super::types::LDS_WORKGROUP_INDEX_MASK;
@@ -59,11 +60,17 @@ impl IrEmitter {
                 cbv_indexed_heap: None,
                 lane_indexed_heap: None,
             });
-        let Some(&cb_target) = self.cb_globals.get(&cbv_key) else {
-            return false;
-        };
-
         let has_dynamic_offset = soffset != 0x7D && soffset <= 105;
+        let cb_target = if has_dynamic_offset
+            && let Some(&buf_global) = self.cb_dynamic_storage_globals.get(&cbv_key)
+        {
+            CbvGlobalTarget::Storage { global: buf_global }
+        } else {
+            let Some(&t) = self.cb_globals.get(&cbv_key) else {
+                return false;
+            };
+            t
+        };
         let base_word_dyn = if has_dynamic_offset {
             let s_off = self.load_sgpr_u32(soffset);
             let imm_off = self.lit_u32(byte_offset as u32);
@@ -200,6 +207,7 @@ impl IrEmitter {
                     } else {
                         self.lit_u32(static_base_word.saturating_add(u32::from(k)))
                     };
+                    let in_bounds = self.emit_bin(BinaryOperator::Less, word_idx, buf_len);
                     let safe_idx = self.emit_expr(Expression::Math {
                         fun: MathFunction::Min,
                         arg: word_idx,
@@ -211,7 +219,9 @@ impl IrEmitter {
                         base: buf_ptr,
                         index: safe_idx,
                     });
-                    let elem_val = self.emit_expr(Expression::Load { pointer: elem_ptr });
+                    let raw_val = self.emit_expr(Expression::Load { pointer: elem_ptr });
+                    let zero = self.lit_u32(0);
+                    let elem_val = self.emit_select(in_bounds, raw_val, zero);
                     self.store_sgpr_u32(dst_reg, elem_val);
                 }
             }
@@ -233,6 +243,7 @@ impl IrEmitter {
         byte_offset: u16,
         offen: bool,
         idxen: bool,
+        glc: bool,
         vaddr: u8,
         vdata: u8,
         srsrc: u8,
@@ -247,6 +258,20 @@ impl IrEmitter {
                 format,
                 byte_offset,
                 vdata,
+            );
+        }
+        if !is_mtbuf && mubuf_atomic_op(op).is_some() {
+            return self.translate_storage_buf_atomic(
+                inst_idx,
+                op,
+                byte_offset,
+                offen,
+                idxen,
+                glc,
+                vaddr,
+                vdata,
+                srsrc,
+                soffset,
             );
         }
         self.translate_storage_buf_op(
@@ -264,52 +289,17 @@ impl IrEmitter {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn translate_storage_buf_op(
+    fn emit_storage_buf_byte_addr(
         &mut self,
-        inst_idx: usize,
-        is_mtbuf: bool,
-        op: u8,
+        stride: u32,
         byte_offset: u16,
         offen: bool,
         idxen: bool,
         vaddr: u8,
-        vdata: u8,
-        srsrc: u8,
         soffset: u8,
-    ) -> bool {
-        let Some(buf_op) = (if is_mtbuf {
-            mtbuf_storage_op(op)
-        } else {
-            mubuf_storage_op(op)
-        }) else {
-            return false;
-        };
-        let buf_dispatch = if buf_op.is_store() {
-            self.inst_storage_buf_dispatches.get(&inst_idx).cloned()
-        } else {
-            None
-        };
-        let key = match &buf_dispatch {
-            Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
-            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
-            }
-            None => self
-                .inst_storage_buf_keys
-                .get(&inst_idx)
-                .copied()
-                .unwrap_or(ResourceKey::RawSlot(srsrc)),
-        };
-        let Some(&(buf_global, writable)) = self.storage_buf_globals.get(&key) else {
-            return false;
-        };
-        if buf_op.is_store() && !writable {
-            return false;
-        }
-
+    ) -> Handle<Expression> {
         // Compute effective byte address: vaddr_contrib + soffset + imm_offset
         let mut byte_addr: Option<Handle<Expression>> = None;
-        let stride = buf_op.elem_stride_bytes();
         if offen && idxen {
             let idx_f = self.load_vgpr_f32(vaddr);
             let idx_u = self.bitcast_f32_to_u32(idx_f);
@@ -375,7 +365,218 @@ impl IrEmitter {
             });
         }
 
-        let eff_byte_addr = byte_addr.unwrap_or_else(|| self.lit_u32(0));
+        byte_addr.unwrap_or_else(|| self.lit_u32(0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn translate_storage_buf_atomic(
+        &mut self,
+        inst_idx: usize,
+        op: u8,
+        byte_offset: u16,
+        offen: bool,
+        idxen: bool,
+        glc: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> bool {
+        if self.stage == ShaderStage::Vertex {
+            return false;
+        }
+        let Some(atomic_op) = mubuf_atomic_op(op) else {
+            return false;
+        };
+        let buf_dispatch = self.inst_storage_buf_dispatches.get(&inst_idx).cloned();
+        let key = match &buf_dispatch {
+            Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
+            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
+                keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
+            }
+            None => self
+                .inst_storage_buf_keys
+                .get(&inst_idx)
+                .copied()
+                .unwrap_or(ResourceKey::RawSlot(srsrc)),
+        };
+        let Some(&(buf_global, writable, is_atomic)) = self.storage_buf_globals.get(&key) else {
+            return false;
+        };
+        if !writable || !is_atomic {
+            return false;
+        }
+
+        let eff_byte_addr =
+            self.emit_storage_buf_byte_addr(4, byte_offset, offen, idxen, vaddr, soffset);
+        let two = self.lit_u32(2);
+        let base_dword = self.emit_expr(Expression::Binary {
+            op: BinaryOperator::ShiftRight,
+            left: eff_byte_addr,
+            right: two,
+        });
+
+        let src_f = self.load_vgpr_f32(vdata);
+        let src_val = self.bitcast_f32_to_u32(src_f);
+        let cmp_val = if atomic_op == BufferAtomicOp::CmpSwap {
+            let cmp_f = self.load_vgpr_offset_f32(vdata, 1);
+            Some(self.bitcast_f32_to_u32(cmp_f))
+        } else {
+            None
+        };
+
+        let emit_atomic_on_global = |s: &mut Self, g: Handle<GlobalVariable>| {
+            let ptr = s.raw_expr(Expression::GlobalVariable(g));
+            let len = s.emit_expr(Expression::ArrayLength(ptr));
+            let in_bounds = s.emit_bin(BinaryOperator::Less, base_dword, len);
+            let accept = s.lower_nested(|s| {
+                let elem_ptr = s.emit_expr(Expression::Access {
+                    base: ptr,
+                    index: base_dword,
+                });
+                match atomic_op {
+                    BufferAtomicOp::CmpSwap => {
+                        let cmp = cmp_val.unwrap_or_else(|| s.lit_u32(0));
+                        let cmp_ty = s.module.generate_predeclared_type(
+                            PredeclaredType::AtomicCompareExchangeWeakResult(Scalar::U32),
+                        );
+                        let res = s.raw_expr(Expression::AtomicResult {
+                            ty: cmp_ty,
+                            comparison: true,
+                        });
+                        s.push_stmt(Statement::Atomic {
+                            pointer: elem_ptr,
+                            fun: AtomicFunction::Exchange { compare: Some(cmp) },
+                            value: src_val,
+                            result: Some(res),
+                        });
+                        if glc {
+                            let old_val = s.emit_expr(Expression::AccessIndex {
+                                base: res,
+                                index: 0,
+                            });
+                            s.store_vgpr_u32(vdata, old_val);
+                        }
+                    }
+                    other => {
+                        let fun = match other {
+                            BufferAtomicOp::Swap => AtomicFunction::Exchange { compare: None },
+                            BufferAtomicOp::Add => AtomicFunction::Add,
+                            BufferAtomicOp::Sub => AtomicFunction::Subtract,
+                            BufferAtomicOp::UMin => AtomicFunction::Min,
+                            BufferAtomicOp::UMax => AtomicFunction::Max,
+                            BufferAtomicOp::And => AtomicFunction::And,
+                            BufferAtomicOp::Or => AtomicFunction::InclusiveOr,
+                            BufferAtomicOp::Xor => AtomicFunction::ExclusiveOr,
+                            BufferAtomicOp::CmpSwap => unreachable!(),
+                        };
+                        let res = s.raw_expr(Expression::AtomicResult {
+                            ty: s.types.u32_ty,
+                            comparison: false,
+                        });
+                        s.push_stmt(Statement::Atomic {
+                            pointer: elem_ptr,
+                            fun,
+                            value: src_val,
+                            result: Some(res),
+                        });
+                        if glc {
+                            s.store_vgpr_u32(vdata, res);
+                        }
+                    }
+                }
+            });
+            let reject = if glc {
+                s.lower_nested(|s| {
+                    let zero = s.lit_u32(0);
+                    s.store_vgpr_u32(vdata, zero);
+                })
+            } else {
+                naga::Block::new()
+            };
+            s.push_stmt(Statement::If {
+                condition: in_bounds,
+                accept,
+                reject,
+            });
+        };
+
+        if let Some(StorageDispatch::TwoWayChoice { choice_id, keys }) = buf_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+            && let (Some(&(g0, true, true)), Some(&(g1, true, true))) = (
+                self.storage_buf_globals.get(&keys[0]),
+                self.storage_buf_globals.get(&keys[1]),
+            )
+        {
+            let sel = self.load_local(sel_local);
+            let zero = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+            let accept = self.lower_nested(|s| emit_atomic_on_global(s, g0));
+            let reject = self.lower_nested(|s| emit_atomic_on_global(s, g1));
+            self.push_stmt(Statement::If {
+                condition: cond,
+                accept,
+                reject,
+            });
+            return true;
+        }
+
+        emit_atomic_on_global(self, buf_global);
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn translate_storage_buf_op(
+        &mut self,
+        inst_idx: usize,
+        is_mtbuf: bool,
+        op: u8,
+        byte_offset: u16,
+        offen: bool,
+        idxen: bool,
+        vaddr: u8,
+        vdata: u8,
+        srsrc: u8,
+        soffset: u8,
+    ) -> bool {
+        let Some(buf_op) = (if is_mtbuf {
+            mtbuf_storage_op(op)
+        } else {
+            mubuf_storage_op(op)
+        }) else {
+            return false;
+        };
+        let buf_dispatch = if buf_op.is_store() {
+            self.inst_storage_buf_dispatches.get(&inst_idx).cloned()
+        } else {
+            None
+        };
+        let key = match &buf_dispatch {
+            Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
+            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
+                keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
+            }
+            None => self
+                .inst_storage_buf_keys
+                .get(&inst_idx)
+                .copied()
+                .unwrap_or(ResourceKey::RawSlot(srsrc)),
+        };
+        let Some(&(buf_global, writable, _)) = self.storage_buf_globals.get(&key) else {
+            return false;
+        };
+        if buf_op.is_store() && !writable {
+            return false;
+        }
+
+        let eff_byte_addr = self.emit_storage_buf_byte_addr(
+            buf_op.elem_stride_bytes(),
+            byte_offset,
+            offen,
+            idxen,
+            vaddr,
+            soffset,
+        );
         let two = self.lit_u32(2);
         let base_dword = self.emit_expr(Expression::Binary {
             op: BinaryOperator::ShiftRight,
@@ -544,7 +745,7 @@ impl IrEmitter {
             StorageBufOpKind::StoreDwords(comps) => {
                 if let Some(StorageDispatch::TwoWayChoice { choice_id, keys }) = buf_dispatch
                     && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
-                    && let (Some(&(g0, true)), Some(&(g1, true))) = (
+                    && let (Some(&(g0, true, _)), Some(&(g1, true, _))) = (
                         self.storage_buf_globals.get(&keys[0]),
                         self.storage_buf_globals.get(&keys[1]),
                     )
