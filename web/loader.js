@@ -2363,9 +2363,12 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
     WrappedCompile = function wrappedSharedWasmCompile(bytes) {
       const cachedMod = resolveCachedModuleFromBytes(bytes);
       if (cachedMod) {
+        bytes = null;
         return Promise.resolve(cachedMod);
       }
-      return OriginalCompile.apply(wasmNs, arguments);
+      const p = OriginalCompile.apply(wasmNs, arguments);
+      bytes = null;
+      return p;
     };
     try {
       wasmNs.compile = WrappedCompile;
@@ -2379,13 +2382,16 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
     WrappedInstantiate = function wrappedSharedWasmInstantiate(moduleOrBytes, imports) {
       const cachedMod = resolveCachedModuleFromBytes(moduleOrBytes);
       if (cachedMod) {
+        moduleOrBytes = null;
         const instPromise =
           arguments.length >= 2
             ? OriginalInstantiate.call(wasmNs, cachedMod, imports)
             : OriginalInstantiate.call(wasmNs, cachedMod);
         return Promise.resolve(instPromise).then((instance) => ({ instance, module: cachedMod }));
       }
-      return OriginalInstantiate.apply(wasmNs, arguments);
+      const p = OriginalInstantiate.apply(wasmNs, arguments);
+      moduleOrBytes = null;
+      return p;
     };
     try {
       wasmNs.instantiate = WrappedInstantiate;
@@ -2403,13 +2409,16 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
           const cachedMod = resolveSharedModule(respUrl);
           if (isCompiledWasmModule(cachedMod, { Module: OriginalModule })) {
             cancelResponseBodyQuietly(resp);
+            resp = null;
             return cachedMod;
           }
         }
-        return OriginalCompileStreaming.call(wasmNs, Promise.resolve(resp)).then((compiledMod) => {
+        const streamPromise = OriginalCompileStreaming.call(wasmNs, Promise.resolve(resp));
+        resp = null;
+        return streamPromise.then((compiledMod) => {
           if (respUrl && onModuleCompiled && isCompiledWasmModule(compiledMod, { Module: OriginalModule })) {
             try {
-              onModuleCompiled(respUrl, compiledMod);
+              onModuleCompiled(respUrl, compiledMod, { streaming: true });
             } catch {
               // Capture hook failures must never break compilation.
             }
@@ -2438,6 +2447,7 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
           const cachedMod = resolveSharedModule(respUrl);
           if (isCompiledWasmModule(cachedMod, { Module: OriginalModule })) {
             cancelResponseBodyQuietly(resp);
+            resp = null;
             if (OriginalInstantiate) {
               return OriginalInstantiate.call(wasmNs, cachedMod, imports).then((instance) => ({
                 instance,
@@ -2449,23 +2459,27 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
             }
           }
         }
-        return OriginalInstantiateStreaming.call(wasmNs, Promise.resolve(resp), imports).then(
-          (instantiated) => {
-            const compiledMod = instantiated && instantiated.module ? instantiated.module : null;
-            if (
-              respUrl &&
-              onModuleCompiled &&
-              isCompiledWasmModule(compiledMod, { Module: OriginalModule })
-            ) {
-              try {
-                onModuleCompiled(respUrl, compiledMod);
-              } catch {
-                // Capture hook failures must never break instantiation.
-              }
-            }
-            return instantiated;
-          },
+        const instStreamPromise = OriginalInstantiateStreaming.call(
+          wasmNs,
+          Promise.resolve(resp),
+          imports,
         );
+        resp = null;
+        return instStreamPromise.then((instantiated) => {
+          const compiledMod = instantiated && instantiated.module ? instantiated.module : null;
+          if (
+            respUrl &&
+            onModuleCompiled &&
+            isCompiledWasmModule(compiledMod, { Module: OriginalModule })
+          ) {
+            try {
+              onModuleCompiled(respUrl, compiledMod, { streaming: true });
+            } catch {
+              // Capture hook failures must never break instantiation.
+            }
+          }
+          return instantiated;
+        });
       });
     };
     try {
@@ -3149,10 +3163,19 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
       );
       handled = true;
     }
-    // Passively observe CMD_LOAD sharedModules WITHOUT stopping propagation so Emscripten's
-    // own pthread message handler still receives CMD_LOAD intact.
-    if (isPthreadLoadMessage(msg) && msg.sharedModules) {
-      registerPthreadSharedModules(msg.sharedModules, msg.__playgta6_shared_module_names);
+    if (msg.__playgta6_shared_modules_by_name) {
+      registerPthreadSharedModules(msg.__playgta6_shared_modules_by_name);
+      handled = true;
+    }
+    // Passively observe CMD_LOAD sharedModules / sharedModulesByName WITHOUT stopping propagation
+    // so Emscripten's own pthread message handler still receives CMD_LOAD intact.
+    if (isPthreadLoadMessage(msg)) {
+      if (msg.sharedModules) {
+        registerPthreadSharedModules(msg.sharedModules, msg.__playgta6_shared_module_names);
+      }
+      if (msg.sharedModulesByName) {
+        registerPthreadSharedModules(msg.sharedModulesByName);
+      }
     }
     if (handled && typeof ev.stopImmediatePropagation === 'function') {
       ev.stopImmediatePropagation();
@@ -3569,6 +3592,18 @@ function stripWireBytesFromSharedModules(sharedModules, options = {}) {
     : { releasedFields: [], releasedBytes: 0, droppedWasmBuffers: 0, droppedPreloadBuffers: 0 };
 }
 
+function scrubEmscriptenModuleWireBytes(target, options = {}) {
+  if (loaderWasmImportsApi && typeof loaderWasmImportsApi.scrubEmscriptenModuleWireBytes === 'function') {
+    return loaderWasmImportsApi.scrubEmscriptenModuleWireBytes(target, options);
+  }
+  const res = releaseWireBytesFromObject(target, options);
+  return {
+    releasedFields: res.releasedFields || [],
+    releasedBytes: res.releasedBytes || 0,
+    droppedBuffers: (res.droppedWasmBuffers || 0) + (res.droppedPreloadBuffers || 0),
+  };
+}
+
 async function compileWasmModuleStreaming(source, options = {}) {
   if (loaderAssetManifestApi) {
     return loaderAssetManifestApi.compileWasmModuleStreaming(source, options);
@@ -3977,8 +4012,206 @@ let activeGuestManifestSummary = null;
 let activeSideModuleProgressGetter = null;
 let pendingPreloadedWasmBinary = null;
 let pendingPreloadedGuestBuffers = null;
+let coordinatorStreamingCompiledSideModules = 0;
+let lastObservedAssetStreamingCompiles = 0;
+let lastObservedAssetWireBytesReleased = 0;
 const coordinatorSharedWasmModules = createSharedWasmModuleCache({ trackGlobalCount: true });
 let activeCoordinatorSharedModuleShimRestore = null;
+
+function syncLocalMemoryCountersWithTelemetry(wasmMem) {
+  if (!wasmMem || typeof wasmMem !== 'object') {
+    return;
+  }
+  const curStream = toNonNegativeInt(wasmMem.streamingCompiles, 0);
+  const curReleased = toNonNegativeInt(wasmMem.wireBytesReleased, 0);
+  if (
+    curStream < lastObservedAssetStreamingCompiles ||
+    curReleased < lastObservedAssetWireBytesReleased ||
+    (curStream === 0 &&
+      curReleased === 0 &&
+      toNonNegativeInt(wasmMem.fallbackCompiles, 0) === 0 &&
+      (lastObservedAssetStreamingCompiles > 0 || lastObservedAssetWireBytesReleased > 0))
+  ) {
+    coordinatorStreamingCompiledSideModules = 0;
+    if (
+      loaderWasmImportsApi &&
+      typeof loaderWasmImportsApi.resetWasmImportsMemoryStats === 'function'
+    ) {
+      loaderWasmImportsApi.resetWasmImportsMemoryStats();
+    }
+  }
+  lastObservedAssetStreamingCompiles = curStream;
+  lastObservedAssetWireBytesReleased = curReleased;
+}
+
+function estimateRetainedWireBytes() {
+  const estimateFn =
+    loaderWasmImportsApi && typeof loaderWasmImportsApi.estimateObjectWireBytes === 'function'
+      ? loaderWasmImportsApi.estimateObjectWireBytes
+      : (val) => {
+          const info = getBinaryWireInfo(val);
+          return info && !info.isShared ? toNonNegativeInt(info.byteLength, 0) : 0;
+        };
+  let total = 0;
+  if (pendingPreloadedWasmBinary) {
+    total += estimateFn(pendingPreloadedWasmBinary);
+  }
+  if (pendingPreloadedGuestBuffers) {
+    total += estimateFn(pendingPreloadedGuestBuffers);
+  }
+  if (
+    loaderWasmImportsApi &&
+    typeof loaderWasmImportsApi.getRetainedWireBytesEstimate === 'function'
+  ) {
+    total += toNonNegativeInt(loaderWasmImportsApi.getRetainedWireBytesEstimate(), 0);
+  }
+  return toNonNegativeInt(total, 0);
+}
+
+function getLoaderMemoryStats() {
+  const wasmMem = getWasmMemoryTelemetry();
+  syncLocalMemoryCountersWithTelemetry(wasmMem);
+  const importsMem =
+    loaderWasmImportsApi && typeof loaderWasmImportsApi.getWasmImportsMemoryStats === 'function'
+      ? loaderWasmImportsApi.getWasmImportsMemoryStats()
+      : null;
+  const streamingSideModules = Math.max(
+    toNonNegativeInt(coordinatorStreamingCompiledSideModules, 0),
+    importsMem ? toNonNegativeInt(importsMem.streamingCompiledSideModules, 0) : 0,
+  );
+  const releasedWireBytesTotal = toNonNegativeInt(wasmMem.wireBytesReleased, 0);
+  const retainedWireBytesEstimate = estimateRetainedWireBytes();
+  return Object.assign({}, wasmMem, {
+    sharedModuleCount: Math.max(
+      toNonNegativeInt(wasmMem.sharedModuleCount, 0),
+      coordinatorSharedWasmModules.size,
+    ),
+    releasedWireBytesTotal,
+    retainedWireBytesEstimate,
+    streamingCompiledSideModules: streamingSideModules,
+    emscriptenCacheWireBytesReleased: importsMem
+      ? toNonNegativeInt(importsMem.emscriptenCacheWireBytesReleased, 0)
+      : 0,
+    emscriptenCacheBuffersReleased: importsMem
+      ? toNonNegativeInt(importsMem.emscriptenCacheBuffersReleased, 0)
+      : 0,
+    pthreadWireBytesStripped: importsMem
+      ? toNonNegativeInt(importsMem.pthreadWireBytesStripped, 0)
+      : 0,
+    pthreadWireBuffersStripped: importsMem
+      ? toNonNegativeInt(importsMem.pthreadWireBuffersStripped, 0)
+      : 0,
+  });
+}
+
+function releasePreloadedWireBytes(options = {}) {
+  const safeOpts = options && typeof options === 'object' ? options : {};
+  let releasedBytes = 0;
+  let droppedBuffers = 0;
+  const releasedFields = [];
+
+  if (pendingPreloadedWasmBinary) {
+    const binInfo = getBinaryWireInfo(pendingPreloadedWasmBinary);
+    pendingPreloadedWasmBinary = null;
+    if (binInfo && !binInfo.isShared && binInfo.byteLength > 0) {
+      recordDroppedWasmWireBytes(binInfo.byteLength, 1);
+      releasedBytes += binInfo.byteLength;
+      droppedBuffers += 1;
+      releasedFields.push('pendingPreloadedWasmBinary');
+    }
+  }
+
+  if (pendingPreloadedGuestBuffers) {
+    const leftover = pendingPreloadedGuestBuffers;
+    pendingPreloadedGuestBuffers = null;
+    const relA = releaseWireBytesFromObject(leftover, { assumeWasm: true });
+    const relB = scrubEmscriptenModuleWireBytes(leftover, { recordTelemetry: true, mapLike: true });
+    releasedBytes += toNonNegativeInt(relA.releasedBytes, 0) + toNonNegativeInt(relB.releasedBytes, 0);
+    droppedBuffers +=
+      toNonNegativeInt(relA.droppedWasmBuffers, 0) +
+      toNonNegativeInt(relA.droppedPreloadBuffers, 0) +
+      toNonNegativeInt(relB.droppedBuffers, 0);
+    if (Array.isArray(relA.releasedFields)) {
+      for (let i = 0; i < relA.releasedFields.length; i += 1) {
+        releasedFields.push(`pendingPreloadedGuestBuffers.${relA.releasedFields[i]}`);
+      }
+    }
+    if (Array.isArray(relB.releasedFields)) {
+      for (let i = 0; i < relB.releasedFields.length; i += 1) {
+        releasedFields.push(`pendingPreloadedGuestBuffers.${relB.releasedFields[i]}`);
+      }
+    }
+    if (leftover instanceof Map) {
+      leftover.clear();
+    }
+  }
+
+  if (
+    activeCoordinatorModuleConfig &&
+    typeof activeCoordinatorModuleConfig.releasePreloadedWireBytes === 'function'
+  ) {
+    try {
+      const cfgRel = activeCoordinatorModuleConfig.releasePreloadedWireBytes();
+      if (cfgRel) {
+        releasedBytes += toNonNegativeInt(cfgRel.releasedBytes, 0);
+        droppedBuffers += toNonNegativeInt(cfgRel.droppedBuffers, 0);
+        if (Array.isArray(cfgRel.releasedFields)) {
+          for (let i = 0; i < cfgRel.releasedFields.length; i += 1) {
+            releasedFields.push(cfgRel.releasedFields[i]);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal config wire-bytes release error.
+    }
+  }
+
+  if (activeCoordinatorRuntimeModule && typeof activeCoordinatorRuntimeModule === 'object') {
+    const modRel = scrubEmscriptenModuleWireBytes(activeCoordinatorRuntimeModule, {
+      recordTelemetry: true,
+    });
+    releasedBytes += toNonNegativeInt(modRel.releasedBytes, 0);
+    droppedBuffers += toNonNegativeInt(modRel.droppedBuffers, 0);
+    if (Array.isArray(modRel.releasedFields)) {
+      for (let i = 0; i < modRel.releasedFields.length; i += 1) {
+        releasedFields.push(`runtimeModule.${modRel.releasedFields[i]}`);
+      }
+    }
+  }
+
+  if (
+    coordinatorPthreadPool &&
+    typeof coordinatorPthreadPool.releasePreloadedWireBytes === 'function'
+  ) {
+    try {
+      const pRel = coordinatorPthreadPool.releasePreloadedWireBytes();
+      if (pRel) {
+        releasedBytes += toNonNegativeInt(pRel.releasedBytes, 0);
+        droppedBuffers += toNonNegativeInt(pRel.droppedBuffers, 0);
+      }
+    } catch {
+      // Non-fatal pthread pool wire-bytes release error.
+    }
+  }
+
+  if (safeOpts.target && typeof safeOpts.target === 'object') {
+    const targetRel = scrubEmscriptenModuleWireBytes(safeOpts.target, { recordTelemetry: true });
+    releasedBytes += toNonNegativeInt(targetRel.releasedBytes, 0);
+    droppedBuffers += toNonNegativeInt(targetRel.droppedBuffers, 0);
+    if (Array.isArray(targetRel.releasedFields)) {
+      for (let i = 0; i < targetRel.releasedFields.length; i += 1) {
+        releasedFields.push(targetRel.releasedFields[i]);
+      }
+    }
+  }
+
+  return {
+    releasedBytes,
+    droppedBuffers,
+    releasedFields,
+    retainedWireBytesEstimate: estimateRetainedWireBytes(),
+  };
+}
 
 function restoreCoordinatorSharedModuleShim() {
   const restore = activeCoordinatorSharedModuleShimRestore;
@@ -4387,6 +4620,9 @@ const coordinatorPthreadPool = createPthreadPoolCoordinator({
   getSharedModules: () => coordinatorSharedWasmModules.getSharedModulesArray(),
   getSharedModuleNames: () => coordinatorSharedWasmModules.getSharedModuleNames(),
   onPthreadTxMessage: handlePthreadTxMessage,
+  onInitialPthreadsHydrated: () => {
+    releasePreloadedWireBytes();
+  },
 });
 
 const coordinatorAudioBridge = createAudioWorkerBridge({
@@ -4532,7 +4768,7 @@ function getLoaderStatus() {
             ? activeGuestManifestSummary.sideModules.slice()
             : [],
         };
-  const wasmMem = getWasmMemoryTelemetry();
+  const wasmMem = getLoaderMemoryStats();
   const audioRingTelemetry =
     activeCoordinatorModuleConfig &&
     typeof activeCoordinatorModuleConfig.getAudioRingTelemetry === 'function'
@@ -4581,6 +4817,9 @@ function getLoaderStatus() {
     audioContextState: audioBridgeState.outputState,
     renderStateStats: lastRenderStateStats ? Object.assign({}, lastRenderStateStats) : null,
     wireBytesReleased: wasmMem.wireBytesReleased,
+    releasedWireBytesTotal: wasmMem.releasedWireBytesTotal,
+    retainedWireBytesEstimate: wasmMem.retainedWireBytesEstimate,
+    streamingCompiledSideModules: wasmMem.streamingCompiledSideModules,
     droppedWasmBuffers: wasmMem.droppedWasmBuffers,
     droppedPreloadBuffers: wasmMem.droppedPreloadBuffers,
     transferredArrayBuffers: wasmMem.transferredArrayBuffers,
@@ -4736,12 +4975,31 @@ async function tryBootWasmRuntime() {
         typeof WebAssembly !== 'undefined' &&
         typeof WebAssembly.compile === 'function'
       ) {
+        const beforeStreamingCount = toNonNegativeInt(
+          getWasmMemoryTelemetry().streamingCompiles,
+          0,
+        );
         try {
           await coordinatorSharedWasmModules.precompileSideModules(candidateSideModules, {
             fetchFn: fetch,
             reportFn: report,
             resolveUrl: (u) => resolveSideModuleUrl(u, resolvedRuntimeUrlForSide),
           });
+          const afterStreamingCount = toNonNegativeInt(
+            getWasmMemoryTelemetry().streamingCompiles,
+            0,
+          );
+          if (afterStreamingCount > beforeStreamingCount) {
+            coordinatorStreamingCompiledSideModules += afterStreamingCount - beforeStreamingCount;
+            if (
+              loaderWasmImportsApi &&
+              typeof loaderWasmImportsApi.recordStreamingSideModuleCompile === 'function'
+            ) {
+              loaderWasmImportsApi.recordStreamingSideModuleCompile(
+                afterStreamingCount - beforeStreamingCount,
+              );
+            }
+          }
         } catch (precompileErr) {
           report(
             `side-module streaming precompile skipped (falling back to Emscripten loader): ${precompileErr}`,
@@ -4752,10 +5010,13 @@ async function tryBootWasmRuntime() {
       restoreCoordinatorSharedModuleShim();
       activeCoordinatorSharedModuleShimRestore = installSharedWasmModuleShim(self, {
         resolveSharedModule: (urlOrName) => coordinatorSharedWasmModules.getModule(urlOrName),
-        onModuleCompiled: (urlOrName, compiledMod) => {
+        onModuleCompiled: (urlOrName, compiledMod, meta) => {
           const base = extractWasmBasename(urlOrName);
           if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) {
             coordinatorSharedWasmModules.setModule(base, compiledMod);
+            if (meta && meta.streaming === true) {
+              coordinatorStreamingCompiledSideModules += 1;
+            }
           }
         },
       });
@@ -4776,8 +5037,7 @@ async function tryBootWasmRuntime() {
           if (audioWorker) {
             resetAttachedRuntimeAudioRing(audioWorker);
           }
-          pendingPreloadedWasmBinary = null;
-          pendingPreloadedGuestBuffers = null;
+          releasePreloadedWireBytes();
           activeCoordinatorRuntimeModule = null;
           activeCoordinatorModuleConfig = null;
         },
@@ -4802,8 +5062,7 @@ async function tryBootWasmRuntime() {
           if (audioWorker) {
             resetAttachedRuntimeAudioRing(audioWorker);
           }
-          pendingPreloadedWasmBinary = null;
-          pendingPreloadedGuestBuffers = null;
+          releasePreloadedWireBytes();
           activeCoordinatorRuntimeModule = null;
           activeCoordinatorModuleConfig = null;
           postProgress({ error: `runtime abort: ${what}` });
@@ -4875,6 +5134,10 @@ async function tryBootWasmRuntime() {
         activeCoordinatorModuleConfig = null;
       }
       const moduleConfig = createRuntimeModuleOptions(runtimeOptions);
+      // Drop wire-byte references from the temporary runtimeOptions object immediately so this
+      // async frame retains zero raw ArrayBuffers while Emscripten initializes.
+      runtimeOptions.wasmBinary = null;
+      runtimeOptions.sharedModules = null;
       activeCoordinatorModuleConfig = moduleConfig;
       if (typeof moduleConfig.getPipelineDumpSyncer === 'function') {
         activeCoordinatorPipelineDumpSyncer = moduleConfig.getPipelineDumpSyncer();
@@ -4895,6 +5158,9 @@ async function tryBootWasmRuntime() {
       }
       const runtimeMod = await self.createRuntimeModule(moduleConfig);
       activeCoordinatorRuntimeModule = runtimeMod;
+      // Scrub any Emscripten Module wire-byte caches (wasmBinary, preloadedImages, sharedModulesByName)
+      // and any leftover staging buffers immediately after runtime boot completes (#2391).
+      releasePreloadedWireBytes();
       if (typeof moduleConfig.attachGuestMemory === 'function') {
         moduleConfig.attachGuestMemory(runtimeMod);
       }
@@ -4918,19 +5184,8 @@ async function tryBootWasmRuntime() {
     }
   } catch (err) {
     restoreCoordinatorSharedModuleShim();
-    // W371 (#1077): Release any unconsumed preloaded wire bytes on boot failure so nothing leaks.
-    if (pendingPreloadedWasmBinary) {
-      const binInfo = getBinaryWireInfo(pendingPreloadedWasmBinary);
-      pendingPreloadedWasmBinary = null;
-      if (binInfo && binInfo.byteLength > 0) {
-        recordDroppedWasmWireBytes(binInfo.byteLength, 1);
-      }
-    }
-    if (pendingPreloadedGuestBuffers) {
-      const leftover = pendingPreloadedGuestBuffers;
-      pendingPreloadedGuestBuffers = null;
-      releaseWireBytesFromObject(leftover, { assumeWasm: true });
-    }
+    // W371 / #2391 (#1077): Release any unconsumed preloaded wire bytes on boot failure so nothing leaks.
+    releasePreloadedWireBytes();
     postProgress({ error: `runtime boot: ${err}` });
   }
 }
@@ -5029,6 +5284,25 @@ if (typeof self !== 'undefined') {
 
   self.onmessage = (ev) => {
     const msg = ev.data || {};
+    if (msg.type === 'release-preloaded-wire-bytes' || msg.releasePreloadedWireBytes === true) {
+      const rel = releasePreloadedWireBytes();
+      if (postToMain) {
+        const payload = Object.assign(
+          { type: 'preloaded-wire-bytes-released' },
+          rel,
+          { memoryStats: getLoaderMemoryStats(), timestamp: Date.now() },
+        );
+        if (msg.id !== undefined) {
+          payload.id = msg.id;
+        }
+        try {
+          postToMain(payload);
+        } catch {
+          // Non-fatal wire-release reply failure.
+        }
+      }
+      return;
+    }
     if (msg.type === 'request-loader-status' || msg.type === 'request-pthread-telemetry') {
       if (ioWorker && typeof ioWorker.postMessage === 'function') {
         try {
@@ -5268,6 +5542,7 @@ if (typeof self !== 'undefined') {
           activeCoordinatorSaveSyncController = null;
         }
         coordinatorPthreadPool.closeTxPorts();
+        releasePreloadedWireBytes();
         coordinatorSharedWasmModules.clear();
         if (activeCoordinatorInputBridge) {
           try {
@@ -5575,10 +5850,52 @@ if (typeof self !== 'undefined') {
     }
     if (Array.isArray(msg.sharedModules)) {
       stripWireBytesFromSharedModules(msg.sharedModules);
+      scrubEmscriptenModuleWireBytes(msg.sharedModules, { recordTelemetry: true });
       for (let i = 0; i < msg.sharedModules.length; i += 1) {
-        if (isCompiledWasmModule(msg.sharedModules[i])) {
-          coordinatorSharedWasmModules.setModule(`shared_${i}.wasm`, msg.sharedModules[i]);
+        const entry = msg.sharedModules[i];
+        if (isCompiledWasmModule(entry)) {
+          coordinatorSharedWasmModules.setModule(`shared_${i}.wasm`, entry);
+        } else if (entry && typeof entry === 'object' && isCompiledWasmModule(entry.module)) {
+          const entryName =
+            typeof entry.name === 'string' && entry.name.trim()
+              ? entry.name.trim()
+              : `shared_${i}.wasm`;
+          coordinatorSharedWasmModules.setModule(entryName, entry.module);
         }
+      }
+      if (isWritableOwnProp(msg, 'sharedModules')) {
+        msg.sharedModules = null;
+      }
+    }
+    if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
+      scrubEmscriptenModuleWireBytes(msg.sharedModulesByName, { recordTelemetry: true, mapLike: true });
+      if (msg.sharedModulesByName instanceof Map) {
+        msg.sharedModulesByName.forEach((val, key) => {
+          const mod = isCompiledWasmModule(val)
+            ? val
+            : val && typeof val === 'object' && isCompiledWasmModule(val.module)
+              ? val.module
+              : null;
+          if (mod) {
+            coordinatorSharedWasmModules.setModule(String(key), mod);
+          }
+        });
+      } else {
+        const keys = Object.keys(msg.sharedModulesByName);
+        for (let i = 0; i < keys.length; i += 1) {
+          const val = msg.sharedModulesByName[keys[i]];
+          const mod = isCompiledWasmModule(val)
+            ? val
+            : val && typeof val === 'object' && isCompiledWasmModule(val.module)
+              ? val.module
+              : null;
+          if (mod) {
+            coordinatorSharedWasmModules.setModule(keys[i], mod);
+          }
+        }
+      }
+      if (isWritableOwnProp(msg, 'sharedModulesByName')) {
+        msg.sharedModulesByName = null;
       }
     }
     pendingPreloadedGuestBuffers = null;
@@ -5586,6 +5903,11 @@ if (typeof self !== 'undefined') {
       pendingPreloadedGuestBuffers = msg.guestModuleBytes;
       if (isWritableOwnProp(msg, 'guestModuleBytes')) {
         msg.guestModuleBytes = null;
+      }
+    } else if (msg.sideModuleBytes && typeof msg.sideModuleBytes === 'object') {
+      pendingPreloadedGuestBuffers = msg.sideModuleBytes;
+      if (isWritableOwnProp(msg, 'sideModuleBytes')) {
+        msg.sideModuleBytes = null;
       }
     } else if (msg.preloadedBuffers && typeof msg.preloadedBuffers === 'object') {
       pendingPreloadedGuestBuffers = msg.preloadedBuffers;
@@ -5615,6 +5937,7 @@ if (typeof self !== 'undefined') {
 
     // Clear all binary buffer references from `msg` and `workerInits` immediately after handoff.
     releaseWireBytesFromObject(msg, { recordTelemetry: false });
+    scrubEmscriptenModuleWireBytes(msg, { recordTelemetry: false });
     workerInits.ioInit = null;
     workerInits.gpuInit = null;
     workerInits.ioTransferList = null;
@@ -5762,6 +6085,12 @@ const exportedApi = {
   resetWasmMemoryTelemetry: loaderAssetManifestApi
     ? loaderAssetManifestApi.resetWasmMemoryTelemetry
     : resetWasmMemoryTelemetry,
+  getLoaderMemoryStats,
+  getRetainedWireBytesEstimate: estimateRetainedWireBytes,
+  releasePreloadedWireBytes,
+  scrubEmscriptenModuleWireBytes: loaderWasmImportsApi
+    ? loaderWasmImportsApi.scrubEmscriptenModuleWireBytes
+    : scrubEmscriptenModuleWireBytes,
   collectTransferableArrayBuffers: loaderAssetManifestApi
     ? loaderAssetManifestApi.collectTransferableArrayBuffers
     : collectTransferableArrayBuffers,

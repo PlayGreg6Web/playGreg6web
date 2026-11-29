@@ -434,6 +434,18 @@
     );
   }
 
+  function isDetachedArrayBuffer(value, expectedMinBytes = 0) {
+    let buf = value;
+    if (ArrayBuffer.isView(value)) {
+      buf = value.buffer;
+    }
+    if (!isTransferableArrayBuffer(buf)) return false;
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached === true;
+    }
+    return expectedMinBytes > 0 && buf.byteLength === 0;
+  }
+
   function getBinaryBufferInfo(value) {
     if (!value || typeof value !== 'object' || isCompiledWasmModule(value)) {
       return null;
@@ -741,6 +753,18 @@
     }
     if (Object.prototype.hasOwnProperty.call(bundle, 'preloadedBuffers')) {
       releaseCollection(bundle.preloadedBuffers, 'preloadedBuffers');
+    }
+    if (Object.prototype.hasOwnProperty.call(bundle, 'sharedModules')) {
+      releaseCollection(bundle.sharedModules, 'sharedModules');
+    }
+    if (Object.prototype.hasOwnProperty.call(bundle, 'sharedModulesByName')) {
+      releaseCollection(bundle.sharedModulesByName, 'sharedModulesByName');
+    }
+    if (Object.prototype.hasOwnProperty.call(bundle, 'preloadedImages')) {
+      releaseCollection(bundle.preloadedImages, 'preloadedImages');
+    }
+    if (Object.prototype.hasOwnProperty.call(bundle, 'preloadedAudios')) {
+      releaseCollection(bundle.preloadedAudios, 'preloadedAudios');
     }
     if (Object.prototype.hasOwnProperty.call(bundle, 'mainModule')) {
       releaseAssetSlot(bundle, 'mainModule', 'mainModule');
@@ -2578,6 +2602,322 @@
     this._droppedWasmBuffers = 0;
     this._streamingCompiles = 0;
     this._fallbackCompiles = 0;
+    this._pgimBuffersReleased = 0;
+    this._pgimBytesReleased = 0;
+    this._detachedBuffersCleared = 0;
+    this._trackedBufferRefs = [];
+    this._targetBufferInitialBytes =
+      targetBuffer && typeof targetBuffer.byteLength === 'number' && targetBuffer.byteLength > 0
+        ? targetBuffer.byteLength
+        : 0;
+    this._disposed = false;
+  }
+
+  _trackResultBuffer(result, byteLength = 0) {
+    this.pruneDetachedBuffers();
+    if (!result || typeof result !== 'object' || typeof WeakRef !== 'function') {
+      return result;
+    }
+    const recordedBytes = sanitizeNonNegativeInt(byteLength);
+    this._trackedBufferRefs.push({
+      ref: new WeakRef(result),
+      byteLength: recordedBytes,
+    });
+    return result;
+  }
+
+  _clearDetachedOnTarget(target, recordedBytes = 0, detachedSeen = null) {
+    if (!target || typeof target !== 'object') {
+      return { detachedCount: 0, clearedBytes: 0, clearedFields: [] };
+    }
+    const clearedFields = [];
+    const seen = detachedSeen instanceof Set ? detachedSeen : new Set();
+    let newlyDetachedCount = 0;
+    const minBytes = sanitizeNonNegativeInt(recordedBytes);
+
+    const checkSlot = (obj, key, path) => {
+      if (!isWritableOwnProperty(obj, key)) return;
+      let val;
+      try {
+        val = obj[key];
+      } catch {
+        return;
+      }
+      if (!val || typeof val !== 'object' || isCompiledWasmModule(val)) return;
+      const info = getBinaryBufferInfo(val);
+      if (!info || !info.backingBuffer) return;
+      if (isDetachedArrayBuffer(info.backingBuffer, minBytes)) {
+        try {
+          obj[key] = null;
+          clearedFields.push(path);
+          if (!seen.has(info.backingBuffer)) {
+            seen.add(info.backingBuffer);
+            newlyDetachedCount += 1;
+          }
+        } catch {
+          // Ignore non-writable slots.
+        }
+      }
+    };
+
+    const visitObj = (obj, prefix, visited) => {
+      if (!obj || typeof obj !== 'object' || isCompiledWasmModule(obj) || visited.has(obj)) return;
+      visited.add(obj);
+      const keys = ['buffer', 'bytes', 'pgimBytes', 'pgimBuffer', 'shaderPackBuffer', 'shaderPackBytes'];
+      for (let i = 0; i < keys.length; i += 1) {
+        const k = keys[i];
+        if (Object.prototype.hasOwnProperty.call(obj, k)) {
+          checkSlot(obj, k, prefix ? `${prefix}.${k}` : k);
+        }
+      }
+      if (obj.pgim && typeof obj.pgim === 'object') {
+        visitObj(obj.pgim, prefix ? `${prefix}.pgim` : 'pgim', visited);
+      }
+      if (Array.isArray(obj.modules)) {
+        for (let i = 0; i < obj.modules.length; i += 1) {
+          visitObj(obj.modules[i], prefix ? `${prefix}.modules[${i}]` : `modules[${i}]`, visited);
+        }
+      }
+      if (obj.mainModule && typeof obj.mainModule === 'object') {
+        visitObj(obj.mainModule, prefix ? `${prefix}.mainModule` : 'mainModule', visited);
+      }
+      if (obj.program && typeof obj.program === 'object') {
+        visitObj(obj.program, prefix ? `${prefix}.program` : 'program', visited);
+      }
+    };
+
+    visitObj(target, '', new Set());
+    const clearedBytes = newlyDetachedCount > 0 ? minBytes : 0;
+    return { detachedCount: newlyDetachedCount, clearedBytes, clearedFields };
+  }
+
+  /**
+   * Automatically detect transferred/detached `ArrayBuffer`s on `targetBuffer` and any still-live
+   * preload result objects (held only via `WeakRef` so GC is never delayed), clearing their stale
+   * references from `PgimPreloader` and returned result wrappers.
+   */
+  pruneDetachedBuffers() {
+    let detachedBuffersCleared = 0;
+    let releasedBytes = 0;
+    const detachedSeen = new Set();
+
+    if (
+      this.targetBuffer !== null &&
+      isDetachedArrayBuffer(this.targetBuffer, this._targetBufferInitialBytes)
+    ) {
+      detachedSeen.add(this.targetBuffer);
+      this.targetBuffer = null;
+      detachedBuffersCleared += 1;
+      releasedBytes += sanitizeNonNegativeInt(this._targetBufferInitialBytes);
+      this._targetBufferInitialBytes = 0;
+    }
+
+    if (this._trackedBufferRefs.length > 0) {
+      const survivors = [];
+      for (let i = 0; i < this._trackedBufferRefs.length; i += 1) {
+        const entry = this._trackedBufferRefs[i];
+        const obj = entry && entry.ref ? entry.ref.deref() : null;
+        if (!obj) {
+          continue;
+        }
+        const res = this._clearDetachedOnTarget(obj, entry.byteLength, detachedSeen);
+        if (res.detachedCount > 0) {
+          detachedBuffersCleared += res.detachedCount;
+          releasedBytes += res.clearedBytes;
+        }
+        // Keep tracking only if the object still holds at least one live non-detached buffer.
+        const stillHasLive = collectTransferableBuffers(obj).length > 0;
+        if (stillHasLive) {
+          survivors.push(entry);
+        }
+      }
+      this._trackedBufferRefs = survivors;
+    }
+
+    if (detachedBuffersCleared > 0) {
+      this._detachedBuffersCleared += detachedBuffersCleared;
+      this._pgimBuffersReleased += detachedBuffersCleared;
+      if (releasedBytes > 0) {
+        this._pgimBytesReleased += releasedBytes;
+        this._wireBytesReleased += releasedBytes;
+        if (this._telemetryRun) {
+          this._telemetryRun.recordWireBytesReleased(releasedBytes, detachedBuffersCleared);
+        }
+      }
+    }
+
+    return {
+      detachedBuffersCleared,
+      releasedBytes,
+      activeTrackedCount: this._trackedBufferRefs.length,
+    };
+  }
+
+  _estimateRetainedPgimBytes() {
+    const counted = new Map();
+    let total = 0;
+    const addBuf = (buf) => {
+      if (!buf || typeof buf !== 'object') return;
+      if (isDetachedArrayBuffer(buf)) return;
+      const len = typeof buf.byteLength === 'number' && buf.byteLength > 0 ? buf.byteLength : 0;
+      if (len <= 0) return;
+      const prev = counted.get(buf) || 0;
+      if (len > prev) {
+        total += len - prev;
+        counted.set(buf, len);
+      }
+    };
+    if (this.targetBuffer) {
+      addBuf(this.targetBuffer);
+    }
+    for (let i = 0; i < this._trackedBufferRefs.length; i += 1) {
+      const entry = this._trackedBufferRefs[i];
+      const obj = entry && entry.ref ? entry.ref.deref() : null;
+      if (!obj) continue;
+      const bufs = collectTransferableBuffers(obj);
+      for (let j = 0; j < bufs.length; j += 1) {
+        addBuf(bufs[j]);
+      }
+    }
+    return sanitizeNonNegativeInt(total);
+  }
+
+  /**
+   * Release PGIM / boot-bundle `ArrayBuffer` references from a specific preload result or from
+   * `PgimPreloader`'s own instance fields (`targetBuffer` and any tracked result wrappers) so
+   * large 122+ MB PGIM buffers are not retained on `Window` after handoff or transfer.
+   *
+   * @param {unknown} [target]
+   * @param {{ clearTargetBuffer?: boolean, releaseTracked?: boolean }} [options]
+   */
+  releaseBuffer(target = null, options = {}) {
+    const safeOpts = options && typeof options === 'object' ? options : {};
+    const pruned = this.pruneDetachedBuffers();
+    const releasedFields = [];
+    let releasedBytes = pruned.releasedBytes;
+    let droppedBuffers = pruned.detachedBuffersCleared;
+    let clearedTargetBuffer = false;
+
+    const releaseOneObject = (obj, recordedBytes = 0) => {
+      if (!obj || typeof obj !== 'object') return;
+      const detached = this._clearDetachedOnTarget(obj, recordedBytes);
+      if (detached.detachedCount > 0) {
+        droppedBuffers += detached.detachedCount;
+        releasedBytes += detached.clearedBytes;
+        this._detachedBuffersCleared += detached.detachedCount;
+        this._pgimBuffersReleased += detached.detachedCount;
+        this._pgimBytesReleased += detached.clearedBytes;
+        this._wireBytesReleased += detached.clearedBytes;
+        for (let i = 0; i < detached.clearedFields.length; i += 1) {
+          releasedFields.push(detached.clearedFields[i]);
+        }
+      }
+      const rel = releaseBootBundleBytes(obj);
+      if (rel.releasedFields.length > 0 || rel.releasedBytes > 0) {
+        for (let i = 0; i < rel.releasedFields.length; i += 1) {
+          releasedFields.push(rel.releasedFields[i]);
+        }
+        releasedBytes += rel.releasedBytes;
+        const count = rel.releasedBytes > 0 ? 1 : 0;
+        droppedBuffers += count;
+        this._pgimBuffersReleased += count;
+        this._pgimBytesReleased += rel.releasedBytes;
+        this._wireBytesReleased += rel.releasedBytes;
+        if (this._telemetryRun && rel.releasedBytes > 0) {
+          this._telemetryRun.recordWireBytesReleased(rel.releasedBytes, count);
+        }
+      }
+    };
+
+    if (target !== null && target !== undefined) {
+      if (isTransferableArrayBuffer(target) || isSharedArrayBuffer(target) || ArrayBuffer.isView(target)) {
+        const backing = ArrayBuffer.isView(target) ? target.buffer : target;
+        const info = getBinaryBufferInfo(target);
+        const len = info ? sanitizeNonNegativeInt(info.byteLength) : 0;
+        if (this.targetBuffer !== null && backing === this.targetBuffer) {
+          this.targetBuffer = null;
+          this._targetBufferInitialBytes = 0;
+          clearedTargetBuffer = true;
+          releasedFields.push('targetBuffer');
+        }
+        if (len > 0) {
+          releasedBytes += len;
+          droppedBuffers += 1;
+          this._pgimBuffersReleased += 1;
+          this._pgimBytesReleased += len;
+          this._wireBytesReleased += len;
+          if (this._telemetryRun) {
+            this._telemetryRun.recordWireBytesReleased(len, 1);
+          }
+        }
+      } else if (typeof target === 'object') {
+        const recorded =
+          typeof target.totalBytes === 'number'
+            ? target.totalBytes
+            : typeof target.bytesLoaded === 'number'
+              ? target.bytesLoaded
+              : 0;
+        releaseOneObject(target, recorded);
+      }
+    }
+
+    const shouldReleaseTracked =
+      safeOpts.releaseTracked !== undefined ? Boolean(safeOpts.releaseTracked) : target === null || target === undefined;
+    if (shouldReleaseTracked && this._trackedBufferRefs.length > 0) {
+      const refs = this._trackedBufferRefs;
+      this._trackedBufferRefs = [];
+      for (let i = 0; i < refs.length; i += 1) {
+        const obj = refs[i] && refs[i].ref ? refs[i].ref.deref() : null;
+        if (obj) {
+          releaseOneObject(obj, refs[i].byteLength);
+        }
+      }
+    }
+
+    const shouldClearTargetBuffer =
+      safeOpts.clearTargetBuffer !== undefined
+        ? Boolean(safeOpts.clearTargetBuffer)
+        : target === null || target === undefined;
+    if (shouldClearTargetBuffer && this.targetBuffer !== null) {
+      const len = isDetachedArrayBuffer(this.targetBuffer, this._targetBufferInitialBytes)
+        ? sanitizeNonNegativeInt(this._targetBufferInitialBytes)
+        : sanitizeNonNegativeInt(this.targetBuffer.byteLength);
+      this.targetBuffer = null;
+      this._targetBufferInitialBytes = 0;
+      clearedTargetBuffer = true;
+      releasedFields.push('targetBuffer');
+      if (len > 0) {
+        releasedBytes += len;
+        droppedBuffers += 1;
+        this._pgimBuffersReleased += 1;
+        this._pgimBytesReleased += len;
+        this._wireBytesReleased += len;
+        if (this._telemetryRun) {
+          this._telemetryRun.recordWireBytesReleased(len, 1);
+        }
+      }
+    }
+
+    return {
+      releasedFields,
+      releasedBytes,
+      droppedBuffers,
+      detachedBuffersCleared: pruned.detachedBuffersCleared,
+      clearedTargetBuffer,
+    };
+  }
+
+  /** Alias for `releaseBuffer()`. */
+  release(target = null, options = {}) {
+    return this.releaseBuffer(target, options);
+  }
+
+  /** Release all tracked buffers and clear instance buffer references. */
+  dispose() {
+    const res = this.releaseBuffer(null, { clearTargetBuffer: true, releaseTracked: true });
+    this._trackedBufferRefs.length = 0;
+    this._disposed = true;
+    return res;
   }
 
   /**
@@ -2627,9 +2967,14 @@
     const snap = this.getStats();
     return {
       wireBytesReleased: snap.wireBytesReleased,
+      releasedWireBytesTotal: snap.wireBytesReleased,
       droppedWasmBuffers: snap.droppedWasmBuffers,
       streamingCompiles: sanitizeNonNegativeInt(this._streamingCompiles),
       fallbackCompiles: sanitizeNonNegativeInt(this._fallbackCompiles),
+      pgimBuffersReleased: sanitizeNonNegativeInt(this._pgimBuffersReleased),
+      pgimBytesReleased: sanitizeNonNegativeInt(this._pgimBytesReleased),
+      detachedBuffersCleared: sanitizeNonNegativeInt(this._detachedBuffersCleared),
+      retainedPgimBytesEstimate: this._estimateRetainedPgimBytes(),
     };
   }
 
@@ -2649,6 +2994,9 @@
     this._droppedWasmBuffers = 0;
     this._streamingCompiles = 0;
     this._fallbackCompiles = 0;
+    this._pgimBuffersReleased = 0;
+    this._pgimBytesReleased = 0;
+    this._detachedBuffersCleared = 0;
     return this.getStats();
   }
 
@@ -2691,9 +3039,11 @@
       ownsTotalBytes: false,
       what: 'Wasm module',
     };
-    const response = await this._request(ctx, { method: 'GET', credentials: 'same-origin' });
+    let response = await this._request(ctx, { method: 'GET', credentials: 'same-origin' });
     if (!response || !response.ok) {
-      throw httpError(url, response ? response.status : 0, 'Wasm module');
+      const status = response ? response.status : 0;
+      response = null;
+      throw httpError(url, status, 'Wasm module');
     }
     const declaredBytes = contentLength(response);
     const contentType = String(headerValue(response, 'content-type') || '').toLowerCase();
@@ -2705,7 +3055,9 @@
 
     if (canStream) {
       try {
-        const mod = await raceAbort(wasmApi.compileStreaming(Promise.resolve(response)), signal);
+        const streamPromise = wasmApi.compileStreaming(Promise.resolve(response));
+        const mod = await raceAbort(streamPromise, signal);
+        response = null;
         this._streamingCompiles += 1;
         const bytesLoaded = declaredBytes !== null ? declaredBytes : 0;
         return {
@@ -2718,16 +3070,20 @@
         };
       } catch (streamErr) {
         if ((signal && signal.aborted) || isAbortError(streamErr)) {
+          response = null;
           throw streamErr;
         }
         // If body was already consumed by compileStreaming, re-throw; otherwise fall back to arrayBuffer().
-        if (response.bodyUsed) {
+        if (response && response.bodyUsed) {
+          response = null;
           throw streamErr;
         }
       }
     }
 
-    let wireBytes = await raceAbort(response.arrayBuffer(), signal);
+    const arrayBufferPromise = response.arrayBuffer();
+    response = null;
+    let wireBytes = await raceAbort(arrayBufferPromise, signal);
     throwIfAborted(signal);
     const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
     let mod;
@@ -2857,17 +3213,20 @@
       });
       run.complete(result.totalBytes);
       const stats = run.snapshot();
-      return {
-        ...result,
-        chunksFetched: stats.chunksFetched,
-        elapsedMs: stats.elapsedMs,
-        bytesPerSec: stats.bytesPerSec,
-        peakBytesPerSec: stats.peakBytesPerSec,
-        throughputMBps: stats.throughputMBps,
-        parallelMode: stats.parallelMode,
-        retryCount: stats.retryCount,
-        abortedCount: stats.abortedCount,
-      };
+      return this._trackResultBuffer(
+        {
+          ...result,
+          chunksFetched: stats.chunksFetched,
+          elapsedMs: stats.elapsedMs,
+          bytesPerSec: stats.bytesPerSec,
+          peakBytesPerSec: stats.peakBytesPerSec,
+          throughputMBps: stats.throughputMBps,
+          parallelMode: stats.parallelMode,
+          retryCount: stats.retryCount,
+          abortedCount: stats.abortedCount,
+        },
+        result.totalBytes,
+      );
     } catch (err) {
       this._finishTelemetryError(run, err, signal);
       throw err;
@@ -3045,8 +3404,10 @@
     }
     throwIfAborted(ctx.signal);
 
-    const cachedRawBytes = extractCachedBytes(rawData);
+    let cachedRawBytes = extractCachedBytes(rawData);
+    rawData = null;
     if (!cachedRawBytes || cachedRawBytes.byteLength < PGIM_HEADER_BYTES) {
+      cachedRawBytes = null;
       if (meta !== null) {
         await this._deleteOpfsKeys([candidateDataKey, baseFp.metaKey]);
         if (ctx.run) ctx.run.recordOpfsInvalidation();
@@ -3056,6 +3417,7 @@
     }
 
     if (probeSize !== null && cachedRawBytes.byteLength !== probeSize) {
+      cachedRawBytes = null;
       await this._deleteOpfsKeys([candidateDataKey, baseFp.metaKey]);
       if (ctx.run) {
         ctx.run.recordOpfsInvalidation();
@@ -3069,6 +3431,7 @@
     if (this.targetBuffer !== null || this.useSharedArrayBuffer) {
       const dest = this._allocate(cachedRawBytes.byteLength);
       dest.bytes.set(cachedRawBytes, 0);
+      cachedRawBytes = null;
       targetBytes = dest.bytes;
       shared = dest.shared;
     } else {
@@ -3077,6 +3440,7 @@
         cachedRawBytes.byteOffset === 0 &&
         cachedRawBytes.byteLength === cachedRawBytes.buffer.byteLength;
       targetBytes = isTightArrayBuffer ? cachedRawBytes : cachedRawBytes.slice();
+      cachedRawBytes = null;
       shared = false;
     }
 
@@ -3792,17 +4156,20 @@
       );
       run.complete(result.totalBytes);
       const stats = run.snapshot();
-      return {
-        ...result,
-        chunksFetched: stats.chunksFetched,
-        elapsedMs: stats.elapsedMs,
-        bytesPerSec: stats.bytesPerSec,
-        peakBytesPerSec: stats.peakBytesPerSec,
-        throughputMBps: stats.throughputMBps,
-        parallelMode: stats.parallelMode,
-        retryCount: stats.retryCount,
-        abortedCount: stats.abortedCount,
-      };
+      return this._trackResultBuffer(
+        {
+          ...result,
+          chunksFetched: stats.chunksFetched,
+          elapsedMs: stats.elapsedMs,
+          bytesPerSec: stats.bytesPerSec,
+          peakBytesPerSec: stats.peakBytesPerSec,
+          throughputMBps: stats.throughputMBps,
+          parallelMode: stats.parallelMode,
+          retryCount: stats.retryCount,
+          abortedCount: stats.abortedCount,
+        },
+        result.totalBytes,
+      );
     } catch (err) {
       this._finishTelemetryError(run, err, opts && opts.signal);
       throw err;
@@ -4255,33 +4622,36 @@
    */
   async preloadPgim(url, options = {}) {
     const result = await this.preloadGuestImage(url, options);
-    return {
-      header: result.header,
-      buffer: result.buffer,
-      bytesLoaded: result.bytesLoaded,
-      totalBytes: result.totalBytes,
-      durationMs: result.durationMs,
-      elapsedMs: result.elapsedMs,
-      layout: result.layout,
-      bytes: result.bytes,
-      shared: result.shared,
-      transport: result.transport,
-      opfsCacheHit: result.opfsCacheHit,
-      etag: result.etag,
-      versionVerified: result.versionVerified,
-      validatorStrength: result.validatorStrength,
-      versionProvenance: result.versionProvenance,
-      cacheKey: result.cacheKey,
-      cacheFingerprint: result.cacheFingerprint,
-      requests: result.requests,
-      chunksFetched: result.chunksFetched,
-      parallelMode: result.parallelMode,
-      bytesPerSec: result.bytesPerSec,
-      peakBytesPerSec: result.peakBytesPerSec,
-      throughputMBps: result.throughputMBps,
-      retryCount: result.retryCount,
-      abortedCount: result.abortedCount,
-    };
+    return this._trackResultBuffer(
+      {
+        header: result.header,
+        buffer: result.buffer,
+        bytesLoaded: result.bytesLoaded,
+        totalBytes: result.totalBytes,
+        durationMs: result.durationMs,
+        elapsedMs: result.elapsedMs,
+        layout: result.layout,
+        bytes: result.bytes,
+        shared: result.shared,
+        transport: result.transport,
+        opfsCacheHit: result.opfsCacheHit,
+        etag: result.etag,
+        versionVerified: result.versionVerified,
+        validatorStrength: result.validatorStrength,
+        versionProvenance: result.versionProvenance,
+        cacheKey: result.cacheKey,
+        cacheFingerprint: result.cacheFingerprint,
+        requests: result.requests,
+        chunksFetched: result.chunksFetched,
+        parallelMode: result.parallelMode,
+        bytesPerSec: result.bytesPerSec,
+        peakBytesPerSec: result.peakBytesPerSec,
+        throughputMBps: result.throughputMBps,
+        retryCount: result.retryCount,
+        abortedCount: result.abortedCount,
+      },
+      result.totalBytes,
+    );
   }
 
   /**
@@ -4378,28 +4748,32 @@
         };
       }
       const validated = validateWgslPackBytes(fetched.bytes, url);
+      fetched.bytes = null;
       const isExactBuffer =
         validated.byteOffset === 0 && validated.byteLength === validated.buffer.byteLength;
       const tightBuffer = isExactBuffer ? validated.buffer : validated.slice().buffer;
       const tightBytes = isExactBuffer ? validated : new Uint8Array(tightBuffer);
       run.complete(tightBytes.byteLength);
       const stats = run.snapshot();
-      return {
-        buffer: tightBuffer,
-        bytes: tightBytes,
-        bytesLoaded: tightBytes.byteLength,
-        totalBytes: tightBytes.byteLength,
-        transport: fetched.transport,
-        chunksFetched: stats.chunksFetched,
-        durationMs: this._elapsedSince(started),
-        elapsedMs: stats.elapsedMs,
-        bytesPerSec: stats.bytesPerSec,
-        peakBytesPerSec: stats.peakBytesPerSec,
-        throughputMBps: stats.throughputMBps,
-        parallelMode: stats.parallelMode,
-        retryCount: stats.retryCount,
-        abortedCount: stats.abortedCount,
-      };
+      return this._trackResultBuffer(
+        {
+          buffer: tightBuffer,
+          bytes: tightBytes,
+          bytesLoaded: tightBytes.byteLength,
+          totalBytes: tightBytes.byteLength,
+          transport: fetched.transport,
+          chunksFetched: stats.chunksFetched,
+          durationMs: this._elapsedSince(started),
+          elapsedMs: stats.elapsedMs,
+          bytesPerSec: stats.bytesPerSec,
+          peakBytesPerSec: stats.peakBytesPerSec,
+          throughputMBps: stats.throughputMBps,
+          parallelMode: stats.parallelMode,
+          retryCount: stats.retryCount,
+          abortedCount: stats.abortedCount,
+        },
+        tightBytes.byteLength,
+      );
     } catch (err) {
       this._finishTelemetryError(run, err, signal);
       throw err;
@@ -4662,42 +5036,45 @@
             ...(allOpfsHits ? { opfsCacheHit: true } : {}),
           });
         }
-        return {
-          pgim: primary,
-          pgimBytes: primary.bytes,
-          pgimHeader: primary.header,
-          pgimLayout: primary.layout,
-          buffer: primary.buffer,
-          header: primary.header,
-          shared: primary.shared,
-          opfsCacheHit: allOpfsHits,
-          manifestOpfsCacheHit: Boolean(pgimResult.manifestOpfsCacheHit),
-          program: pgimResult,
-          modules: pgimResult.modules,
-          modulesByName: pgimResult.modulesByName,
-          moduleCount: pgimResult.moduleCount,
-          shaderPackBytes,
-          ...(shaderPackSkipInfo
-            ? {
-                shaderPackSkipped: true,
-                shaderPackSkipReason: shaderPackSkipInfo.reason,
-                shaderPackStreamedBytes: shaderPackSkipInfo.totalBytes,
-              }
-            : {}),
-          reflectionManifest,
-          timingMs,
-          durationMs: timingMs.total,
-          elapsedMs: stats.elapsedMs,
-          bytesLoaded: pgimResult.bytesLoaded,
-          totalBytes: stats.totalBytes,
-          chunksFetched: stats.chunksFetched,
-          bytesPerSec: stats.bytesPerSec,
-          peakBytesPerSec: stats.peakBytesPerSec,
-          throughputMBps: stats.throughputMBps,
-          parallelMode: stats.parallelMode,
-          retryCount: stats.retryCount,
-          abortedCount: stats.abortedCount,
-        };
+        return this._trackResultBuffer(
+          {
+            pgim: primary,
+            pgimBytes: primary.bytes,
+            pgimHeader: primary.header,
+            pgimLayout: primary.layout,
+            buffer: primary.buffer,
+            header: primary.header,
+            shared: primary.shared,
+            opfsCacheHit: allOpfsHits,
+            manifestOpfsCacheHit: Boolean(pgimResult.manifestOpfsCacheHit),
+            program: pgimResult,
+            modules: pgimResult.modules,
+            modulesByName: pgimResult.modulesByName,
+            moduleCount: pgimResult.moduleCount,
+            shaderPackBytes,
+            ...(shaderPackSkipInfo
+              ? {
+                  shaderPackSkipped: true,
+                  shaderPackSkipReason: shaderPackSkipInfo.reason,
+                  shaderPackStreamedBytes: shaderPackSkipInfo.totalBytes,
+                }
+              : {}),
+            reflectionManifest,
+            timingMs,
+            durationMs: timingMs.total,
+            elapsedMs: stats.elapsedMs,
+            bytesLoaded: pgimResult.bytesLoaded,
+            totalBytes: stats.totalBytes,
+            chunksFetched: stats.chunksFetched,
+            bytesPerSec: stats.bytesPerSec,
+            peakBytesPerSec: stats.peakBytesPerSec,
+            throughputMBps: stats.throughputMBps,
+            parallelMode: stats.parallelMode,
+            retryCount: stats.retryCount,
+            abortedCount: stats.abortedCount,
+          },
+          pgimResult.bytesLoaded + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
+        );
       }
 
       const image = pgimResult;
@@ -4714,38 +5091,41 @@
         }
         onProgress(bundleCompleteEvent);
       }
-      return {
-        pgim: image,
-        pgimBytes: image.bytes,
-        pgimHeader: image.header,
-        pgimLayout: image.layout,
-        buffer: image.buffer,
-        header: image.header,
-        shared: image.shared,
-        opfsCacheHit: Boolean(image.opfsCacheHit),
-        etag: image.etag ?? null,
-        shaderPackBytes,
-        ...(shaderPackSkipInfo
-          ? {
-              shaderPackSkipped: true,
-              shaderPackSkipReason: shaderPackSkipInfo.reason,
-              shaderPackStreamedBytes: shaderPackSkipInfo.totalBytes,
-            }
-          : {}),
-        reflectionManifest,
-        timingMs,
-        durationMs: timingMs.total,
-        elapsedMs: stats.elapsedMs,
-        bytesLoaded: image.bytesLoaded,
-        totalBytes: stats.totalBytes,
-        chunksFetched: stats.chunksFetched,
-        bytesPerSec: stats.bytesPerSec,
-        peakBytesPerSec: stats.peakBytesPerSec,
-        throughputMBps: stats.throughputMBps,
-        parallelMode: stats.parallelMode,
-        retryCount: stats.retryCount,
-        abortedCount: stats.abortedCount,
-      };
+      return this._trackResultBuffer(
+        {
+          pgim: image,
+          pgimBytes: image.bytes,
+          pgimHeader: image.header,
+          pgimLayout: image.layout,
+          buffer: image.buffer,
+          header: image.header,
+          shared: image.shared,
+          opfsCacheHit: Boolean(image.opfsCacheHit),
+          etag: image.etag ?? null,
+          shaderPackBytes,
+          ...(shaderPackSkipInfo
+            ? {
+                shaderPackSkipped: true,
+                shaderPackSkipReason: shaderPackSkipInfo.reason,
+                shaderPackStreamedBytes: shaderPackSkipInfo.totalBytes,
+              }
+            : {}),
+          reflectionManifest,
+          timingMs,
+          durationMs: timingMs.total,
+          elapsedMs: stats.elapsedMs,
+          bytesLoaded: image.bytesLoaded,
+          totalBytes: stats.totalBytes,
+          chunksFetched: stats.chunksFetched,
+          bytesPerSec: stats.bytesPerSec,
+          peakBytesPerSec: stats.peakBytesPerSec,
+          throughputMBps: stats.throughputMBps,
+          parallelMode: stats.parallelMode,
+          retryCount: stats.retryCount,
+          abortedCount: stats.abortedCount,
+        },
+        image.bytesLoaded + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
+      );
     } catch (err) {
       this._finishTelemetryError(run, err, signal);
       throw err;
@@ -5294,10 +5674,11 @@
       let { bytes: first, range, etag: chunkEtag, lastModified: chunkLastModified } = firstRes;
       firstRes.bytes = null;
       if (range && (range.start !== 0 || range.end - range.start + 1 !== first.byteLength)) {
+        const receivedByteLength = first.byteLength;
         first = null;
         throw new PgimPreloadError(
           'RANGE_MISMATCH',
-          `PGIM first chunk Content-Range does not match the ${first.byteLength} received bytes`
+          `PGIM first chunk Content-Range does not match the ${receivedByteLength} received bytes`
         );
       }
       if (range && range.total !== null && probe.totalBytes !== null && range.total !== probe.totalBytes) {
@@ -5327,9 +5708,21 @@
 
       // Single-chunk download (entire file came from one coherent 206 response): no range stitching needed.
       if (firstByteLen === total) {
-        const dest = this._allocate(total);
-        dest.bytes.set(first, 0);
-        first = null;
+        let dest;
+        if (
+          this.targetBuffer === null &&
+          !this.useSharedArrayBuffer &&
+          first.buffer instanceof ArrayBuffer &&
+          first.byteOffset === 0 &&
+          first.byteLength === first.buffer.byteLength
+        ) {
+          dest = { bytes: first, shared: false };
+          first = null;
+        } else {
+          dest = this._allocate(total);
+          dest.bytes.set(first, 0);
+          first = null;
+        }
         if (ctx.run) {
           if (ctx.ownsTotalBytes) ctx.run.setTotalBytes(total);
           ctx.run.recordBytes(firstByteLen);
@@ -5554,16 +5947,22 @@
                 );
               }
             } else {
-              const data = await fetchChunk(start, end, workerSignal);
-              if (failure !== null) return;
+              let data = await fetchChunk(start, end, workerSignal);
+              if (failure !== null) {
+                data = null;
+                return;
+              }
               if (data.byteLength !== expectedLen) {
+                const actualLen = data.byteLength;
+                data = null;
                 throw new PgimPreloadError(
                   'RANGE_MISMATCH',
-                  `PGIM chunk bytes=${start}-${end - 1} returned ${data.byteLength} bytes, expected ${expectedLen}`
+                  `PGIM chunk bytes=${start}-${end - 1} returned ${actualLen} bytes, expected ${expectedLen}`
                 );
               }
               dest.set(data, start);
               written = data.byteLength;
+              data = null;
             }
             loaded += written;
             chunksCompleted += 1;
@@ -5590,6 +5989,7 @@
       try {
         await Promise.all(Array.from({ length: workerCount }, (_, idx) => worker(idx)));
       } finally {
+        chunks.length = 0;
         for (let k = 0; k < workerLinks.length; k += 1) {
           if (k === preserveWorkerIdx && failure !== null) {
             failure._unlinkWinner = workerLinks[k].unlink;
@@ -5619,11 +6019,14 @@
       const expected = declared !== null ? declared : knownTotal;
       const body = response.body;
       if (!body || typeof body.getReader !== 'function') {
-        let whole = new Uint8Array(await raceAbort(response.arrayBuffer(), ctx.signal));
+        const abPromise = response.arrayBuffer();
+        response = null;
+        let whole = new Uint8Array(await raceAbort(abPromise, ctx.signal));
         throwIfAborted(ctx.signal);
         const header = parsePgimHeader(whole, { totalBytes: expected });
         const wholeByteLen = whole.byteLength;
         if (wholeByteLen !== header.fileSize) {
+          whole = null;
           throw new PgimPreloadError('TRUNCATED', `truncated PGIM image: needed ${header.fileSize} bytes, only ${wholeByteLen} available`, {
             needed: header.fileSize,
             available: wholeByteLen,
@@ -5667,6 +6070,7 @@
       }
 
       const reader = body.getReader();
+      response = null;
       let pending = [];
       let pendingBytes = 0;
       let dest = null;
@@ -5683,14 +6087,16 @@
         for (;;) {
           const { done, value } = await raceAbort(reader.read(), ctx.signal);
           if (done) break;
-          const chunk = toBytes(value, 'response chunk');
+          let chunk = toBytes(value, 'response chunk');
           if (dest === null) {
             pending.push(chunk);
             pendingBytes += chunk.byteLength;
+            chunk = null;
             if (pendingBytes < PGIM_HEADER_BYTES) continue;
             const head = new Uint8Array(PGIM_HEADER_BYTES);
             let cursor = 0;
-            for (const part of pending) {
+            for (let i = 0; i < pending.length; i += 1) {
+              const part = pending[i];
               const take = Math.min(part.byteLength, PGIM_HEADER_BYTES - cursor);
               head.set(part.subarray(0, take), cursor);
               cursor += take;
@@ -5699,7 +6105,11 @@
             const header = parsePgimHeader(head, { totalBytes: expected });
             total = header.fileSize;
             dest = this._allocate(total);
-            for (const part of pending) write(part);
+            for (let i = 0; i < pending.length; i += 1) {
+              write(pending[i]);
+              pending[i] = null;
+            }
+            pending.length = 0;
             pending = null;
             if (ctx.run) {
               if (ctx.ownsTotalBytes) ctx.run.setTotalBytes(total);
@@ -5709,17 +6119,28 @@
             ctx.emit('header', loaded, total);
           } else {
             write(chunk);
+            const chunkLen = chunk.byteLength;
+            chunk = null;
             if (ctx.run) {
-              ctx.run.recordBytes(chunk.byteLength);
-              ctx.run.recordNetworkBytes(chunk.byteLength);
+              ctx.run.recordBytes(chunkLen);
+              ctx.run.recordNetworkBytes(chunkLen);
             }
             ctx.emit('download', loaded, total);
           }
         }
       } catch (err) {
+        if (pending) {
+          pending.length = 0;
+          pending = null;
+        }
         reader.cancel(err).catch(() => {});
         throwIfAborted(ctx.signal);
         throw err;
+      } finally {
+        if (pending) {
+          pending.length = 0;
+          pending = null;
+        }
       }
       throwIfAborted(ctx.signal);
       if (dest === null) {
@@ -5817,13 +6238,18 @@
         }
       }
 
-      const response = await this._request(ctx, { method: 'GET' });
-      if (!response.ok) throw httpError(url, response.status, what);
+      let response = await this._request(ctx, { method: 'GET' });
+      if (!response.ok) {
+        const status = response.status;
+        response = null;
+        throw httpError(url, status, what);
+      }
       const declared = contentLength(response);
       if (hasMaxPreloadBytes && declared !== null && declared >= maxPreloadBytes) {
         if (response.body && typeof response.body.cancel === 'function') {
           response.body.cancel().catch(() => {});
         }
+        response = null;
         return {
           bytes: null,
           skipped: true,
@@ -5839,6 +6265,7 @@
       const body = response.body;
       if (body && typeof body.getReader === 'function') {
         const reader = body.getReader();
+        response = null;
         let prealloc = declared !== null && declared > 0 ? new Uint8Array(declared) : null;
         let parts = prealloc === null ? [] : null;
         let loaded = 0;
@@ -5853,7 +6280,10 @@
             if (hasMaxPreloadBytes && loaded + part.byteLength >= maxPreloadBytes) {
               reader.cancel().catch(() => {});
               prealloc = null;
-              parts = null;
+              if (parts) {
+                parts.length = 0;
+                parts = null;
+              }
               return {
                 bytes: null,
                 skipped: true,
@@ -5882,6 +6312,11 @@
             emit('download', loaded, declared);
           }
         } catch (err) {
+          prealloc = null;
+          if (parts) {
+            parts.length = 0;
+            parts = null;
+          }
           reader.cancel(err).catch(() => {});
           throwIfAborted(signal);
           throw err;
@@ -5892,22 +6327,29 @@
           prealloc = null;
         } else if (parts.length === 1) {
           bytes = parts[0];
+          parts[0] = null;
           parts.length = 0;
+          parts = null;
         } else {
           bytes = new Uint8Array(loaded);
           let offset = 0;
-          for (const part of parts) {
+          for (let i = 0; i < parts.length; i += 1) {
+            const part = parts[i];
             bytes.set(part, offset);
             offset += part.byteLength;
+            parts[i] = null;
           }
           parts.length = 0;
+          parts = null;
         }
         if (telemetryRun) {
           if (ownsTotalBytes) telemetryRun.setTotalBytes(bytes.byteLength);
           telemetryRun.recordChunk(1);
         }
       } else {
-        bytes = new Uint8Array(await raceAbort(response.arrayBuffer(), signal));
+        const abPromise = response.arrayBuffer();
+        response = null;
+        bytes = new Uint8Array(await raceAbort(abPromise, signal));
         throwIfAborted(signal);
         if (telemetryRun) {
           if (ownsTotalBytes) telemetryRun.setTotalBytes(bytes.byteLength);
@@ -6023,6 +6465,7 @@
     parseBootManifest,
     preloadProgramModules,
     collectTransferableBuffers,
+    isDetachedArrayBuffer,
     releaseBootBundleBytes,
     PgimPreloader,
     default: PgimPreloader,
