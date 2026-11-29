@@ -78,6 +78,26 @@
   const DEFAULT_GPU_STALL_WARN_MS = 1000;
   const DEFAULT_GPU_STALL_WARN_MIN_INTERVAL_MS = 1000;
 
+  // Static opcode lookup table for device-loss replay filtering:
+  // 1 = always record (create/destroy), 2 = record only when shadow buffer replay is enabled.
+  const REPLAY_OPCODE_MASK = new Uint8Array(64);
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_BUFFER] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.WRITE_BUFFER] = 2;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_SHADER_MODULE] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_RENDER_PIPELINE] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.DESTROY_RESOURCE] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_TEXTURE] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_SAMPLER] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_BIND_GROUP] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_COMPUTE_PIPELINE] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_BIND_GROUP_LAYOUT] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_PIPELINE_LAYOUT] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_RENDER_PIPELINE2] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_COMPUTE_PIPELINE2] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_BIND_GROUP2] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_SAMPLER2] = 1;
+  REPLAY_OPCODE_MASK[OPCODES.CREATE_TEXTURE2] = 1;
+
   const WGPU_META_BEGIN_RENDER_PASS = Object.freeze({ kind: 'beginRenderPass' });
   const WGPU_META_END_RENDER_PASS = Object.freeze({ kind: 'endRenderPass' });
   const SENTINEL_BOUND_BIND_GROUP = Object.freeze({ bound: true });
@@ -2834,7 +2854,15 @@
       processor._pumpPrewarmBridge();
     }
 
-    executeCommandView(processor, view, startOffset, endOffset, coalescePresents = false, deferFinalPresent = false) {
+    executeCommandView(
+      processor,
+      view,
+      startOffset,
+      endOffset,
+      coalescePresents = false,
+      deferFinalPresent = false,
+      preScannedPresents = null
+    ) {
       if (processor._deviceRecovering) {
         // W100: drop submissions for the lost device while recovery is in flight.
         processor._droppedWhileRecoveringCount += 1;
@@ -2852,7 +2880,10 @@
       let lastPresentOffset = -1;
       let shouldCoalesceIntermediate = false;
       if (deferFinalPresent || coalescePresents) {
-        const scan = processor._scanCommandViewPresents(view, startOffset, endOffset);
+        const scan =
+          preScannedPresents !== null
+            ? preScannedPresents
+            : processor._scanCommandViewPresents(view, startOffset, endOffset);
         if (deferFinalPresent) {
           shouldCoalesceIntermediate = scan.count >= 1;
           lastPresentOffset = -1;
@@ -2909,7 +2940,10 @@
 
           const tPktStart = detailedTiming ? processor._getNowMs() : 0;
           if (processor._resourceReplayEnabled && !processor._replayingResources) {
-            processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+            const replayKind = opcode < 64 ? REPLAY_OPCODE_MASK[opcode] : 0;
+            if (replayKind === 1 || (replayKind === 2 && processor._shadowBufferReplayEnabled)) {
+              processor._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
+            }
           }
           if (
             opcode === OPCODES.PRESENT &&
@@ -3052,6 +3086,7 @@
 
       const deferFinalPresent = Boolean(options && options.deferFinalPresent === true);
       let coalescePresents = false;
+      let preScannedPresents = null;
       if (options && typeof options.coalescePresents === 'boolean') {
         coalescePresents = options.coalescePresents;
       } else if (options && typeof options.coalescePresent === 'boolean') {
@@ -3059,8 +3094,8 @@
       } else if (!deferFinalPresent && processor._coalescePresentsEnabled && view && endOffset - startOffset >= 24) {
         // Coalesce stall backlogs of >= 3 Presents packed into a single buffer while keeping
         // explicit 2-frame command-buffer unit tests intact.
-        const scan = processor._scanCommandViewPresents(view, startOffset, endOffset);
-        if (scan.count >= 3) {
+        preScannedPresents = processor._scanCommandViewPresents(view, startOffset, endOffset);
+        if (preScannedPresents.count >= 3) {
           coalescePresents = true;
         }
       }
@@ -3074,7 +3109,9 @@
       if (shouldProfileStall) {
         processor._resetStallProfileScratch();
         processor._stallProfileActive = true;
-        processor._stallProfileDetailed = endOffset - startOffset >= 512 * 1024;
+        // Never force per-packet performance.now() eagerly on >= 512 KiB Bink/render batches;
+        // rely on lazy slow-batch promotion (>= 250 ms elapsed) inside executeCommandView.
+        processor._stallProfileDetailed = false;
         processor._stallExecStartMs = execStartMs;
         processor._stallLastProgressMs = execStartMs;
       }
@@ -3085,7 +3122,8 @@
           startOffset,
           endOffset,
           coalescePresents,
-          deferFinalPresent
+          deferFinalPresent,
+          preScannedPresents
         );
       } finally {
         processor._stallProfileActive = prevProfileActive;

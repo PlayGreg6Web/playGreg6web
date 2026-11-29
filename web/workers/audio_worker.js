@@ -1152,7 +1152,8 @@
                   Math.floor(this.ring.capacityFrames * Math.min(1, guestRate / targetRate))
                 )
               : Math.max(1, this.ring.capacityFrames);
-          let remaining = guestBudget;
+          const availGuestFrames = this._guestRing.availableFrames();
+          let remaining = Math.min(guestBudget, availGuestFrames);
           while (remaining > 0) {
             const step = remaining <= chunkCap ? remaining : chunkCap;
             const pumpRes = this._drainGuestPcmRingInto(step, null, this._drainGuestOutResult);
