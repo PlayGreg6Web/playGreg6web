@@ -91,6 +91,8 @@ const wgpuDeviceRecoveryMod =
   resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
 const wgpuResourceOpsMod =
   resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
+const textureCopyTranscodeMod =
+  resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
 
@@ -1440,6 +1442,8 @@ class WgpuCommandProcessor {
               unwrapPackLookupResult,
               lookupFromPackCache,
               resolvePackCacheHasKey,
+              textureCopyTranscodeApi:
+                options.textureCopyTranscodeApi || textureCopyTranscodeMod,
             })
           : null;
     const PassDispatchCtor =
@@ -1942,10 +1946,12 @@ class WgpuCommandProcessor {
     };
     this._copyTextureStats = {
       copied: 0,
+      transcoded: 0,
       noop: 0,
       missing: 0,
       invalid: 0,
     };
+    this._transcodeScratchPool = null;
     this._promote1DTo2D = options.promote1DTo2D !== false;
     this._promoted1DTo2DCount = 0;
 
@@ -4874,7 +4880,7 @@ class WgpuCommandProcessor {
   }
 
   _encodeCopyTextureOnEncoder(encoder, copyParams) {
-    return this._resourceOps.encodeCopyTextureOnEncoder(encoder, copyParams);
+    return this._resourceOps.encodeCopyTextureOnEncoder(encoder, copyParams, this);
   }
 
   _copyTextureFromView(view, payloadOffset, extTextureMetaMap = null) {
@@ -5527,6 +5533,14 @@ class WgpuCommandProcessor {
 
     if (this._stagingHelper) {
       this._stagingHelper.destroy();
+    }
+    if (this._transcodeScratchPool && typeof this._transcodeScratchPool.destroy === 'function') {
+      try {
+        this._transcodeScratchPool.destroy();
+      } catch (_) {
+        // Ignore teardown errors on transcode scratch pool.
+      }
+      this._transcodeScratchPool = null;
     }
     this._hasPendingGpuDetile = false;
     if (this._gpuDetiler) {
@@ -9636,6 +9650,14 @@ const exportedApi = {
   OPCODES,
   OPCODE_COPY_TEXTURE,
   COPY_TEXTURE_PAYLOAD_BYTES,
+  COPY_TEXTURE_FLAG_TRANSCODE:
+    wgpuResourceOpsMod.COPY_TEXTURE_FLAG_TRANSCODE !== undefined
+      ? wgpuResourceOpsMod.COPY_TEXTURE_FLAG_TRANSCODE
+      : 1,
+  TextureCopyTranscodeScratchPool:
+    textureCopyTranscodeMod ? textureCopyTranscodeMod.TextureCopyTranscodeScratchPool : undefined,
+  planTextureCopyTranscode:
+    textureCopyTranscodeMod ? textureCopyTranscodeMod.planTextureCopyTranscode : undefined,
   OPCODE_CLEAR_TEXTURE,
   CLEAR_TEXTURE_PAYLOAD_BYTES,
   SHADER_STAGE,

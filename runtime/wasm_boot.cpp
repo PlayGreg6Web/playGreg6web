@@ -466,12 +466,20 @@ struct ScopedGpuTextureClear {
     ~ScopedGpuTextureClear() { gpu::set_gpu_texture_clear(previous); }
 };
 
-// The bundled browser worker implements CopyTexture (opcode 62). Enable its
-// producer path only for this boot, preserving the embedding host's prior mode.
+// The bundled browser worker implements CopyTexture (opcode 62), including
+// kCopyTextureTranscode (BCn <-> uncompressed via scratch buffer). Enable both
+// producer paths only for this boot, preserving the embedding host's prior mode.
 struct ScopedGpuTextureCopy {
     bool previous = gpu::gpu_texture_copy();
-    ScopedGpuTextureCopy() { gpu::set_gpu_texture_copy(true); }
-    ~ScopedGpuTextureCopy() { gpu::set_gpu_texture_copy(previous); }
+    bool previous_transcode = gpu::gpu_texture_copy_transcode();
+    ScopedGpuTextureCopy() {
+        gpu::set_gpu_texture_copy(true);
+        gpu::set_gpu_texture_copy_transcode(true);
+    }
+    ~ScopedGpuTextureCopy() {
+        gpu::set_gpu_texture_copy(previous);
+        gpu::set_gpu_texture_copy_transcode(previous_transcode);
+    }
 };
 
 struct ScopedDeviceOptions {

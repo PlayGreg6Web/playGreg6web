@@ -616,13 +616,17 @@ void test_program_boot_full_synthetic_execution() {
     g_test_entry_ran = false;
     const bool previous_gpu_clear = playgta6::gpu::gpu_texture_clear();
     const bool previous_gpu_copy = playgta6::gpu::gpu_texture_copy();
+    const bool previous_gpu_copy_transcode = playgta6::gpu::gpu_texture_copy_transcode();
     playgta6::gpu::set_gpu_texture_clear(false);
     playgta6::gpu::set_gpu_texture_copy(false);
+    playgta6::gpu::set_gpu_texture_copy_transcode(false);
     bool gpu_clear_enabled_in_guest = false;
     bool gpu_copy_enabled_in_guest = false;
+    bool gpu_copy_transcode_enabled_in_guest = false;
     g_test_entry_hook = [&]() {
         gpu_clear_enabled_in_guest = playgta6::gpu::gpu_texture_clear();
         gpu_copy_enabled_in_guest = playgta6::gpu::gpu_texture_copy();
+        gpu_copy_transcode_enabled_in_guest = playgta6::gpu::gpu_texture_copy_transcode();
     };
 
     playgta6::os::VirtualMemoryArena arena;
@@ -631,10 +635,13 @@ void test_program_boot_full_synthetic_execution() {
     g_test_entry_hook = nullptr;
     CHECK(gpu_clear_enabled_in_guest);
     CHECK(gpu_copy_enabled_in_guest);
+    CHECK(gpu_copy_transcode_enabled_in_guest);
     CHECK(!playgta6::gpu::gpu_texture_clear());
     CHECK(!playgta6::gpu::gpu_texture_copy());
+    CHECK(!playgta6::gpu::gpu_texture_copy_transcode());
     playgta6::gpu::set_gpu_texture_clear(previous_gpu_clear);
     playgta6::gpu::set_gpu_texture_copy(previous_gpu_copy);
+    playgta6::gpu::set_gpu_texture_copy_transcode(previous_gpu_copy_transcode);
     const bool dll_registered = playgta6::os::win32::GetModuleHandleA("helper.dll") == kTestDllBase;
     playgta6::guest::reset_boot();
     playgta6::os::win32::set_vmem_arena(nullptr);
