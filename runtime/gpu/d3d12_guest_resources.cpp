@@ -32,7 +32,9 @@
 #include "os/surface_blocks.h"
 #include "os/xbox_scarlett.h"
 
+namespace playgta6::gpu::bridge { extern std::atomic<uint64_t> g_diag_1d_skips; }
 namespace playgta6::gpu::d3d12_guest {
+std::atomic<uint64_t> g_diag_1d_sync_skips{0};
 
 namespace {
 
@@ -1881,9 +1883,8 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
             cap_floor = cur.host_floor;  // a partial pass cannot refill a shrunk host texture: keep it
         }
         if (cur.has_create && cap_eligible && cap_floor != cur.host_floor) {
-            // Only in a submission (a list's own packets may run later, or again), and only while no
-            // other submission in flight holds writes made for the current allocation.
-            bool change = t_submission != 0 && cur.inflight_writers == 0;
+            // Not while another submission in flight holds writes made for the current allocation.
+            bool change = cur.inflight_writers == 0;
             const auto chain = [&](uint32_t floor) {
                 return texture_chain_bytes(w, h, 1u, mips, l.block_width, l.block_height, l.block_bytes, floor, layers);
             };
@@ -2074,6 +2075,10 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
         if (st.sub.mip < host_floor_now) {
             continue;  // a level the capped host texture lacks
         }
+        if (tt.dimension == ResourceDimension::Texture1D && st.sub.mip != 0) {
+            ++g_diag_1d_sync_skips;
+            continue;  // a 1D texture is created with one level (WebGPU has no 1D mip chains)
+        }
         for (const DirtyBandRun& run : st.runs) {
             const uint32_t first = run.first;
             const uint32_t count = run.count;
@@ -2141,6 +2146,11 @@ bool Device::sync_bound_texture_memory(uint32_t resource_id, CommandEncoder& enc
     }
     return !staged.empty();
 }
+
+namespace {
+struct AddrDiag { uint64_t misses = 0, budget_ev = 0, count_ev = 0, protected_skips = 0, inframe_skips = 0, reclaim_calls = 0, cands = 0; };
+AddrDiag g_addr_diag;
+}  // namespace
 
 void Device::note_address_texture_evicted(const AddressTextureKey& key) {
     if (evicted_address_keys_.size() >= kMaxEvictedAddressKeys) {
@@ -2240,19 +2250,17 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         // One bind-group invalidation pass for all victims (unregister_resources), not one per victim.
         std::vector<uint32_t> victim_ids;
         victim_ids.reserve(candidates.size());
+        ++g_addr_diag.reclaim_calls;
+        g_addr_diag.cands += candidates.size();
         for (const LruEvictCandidate& cand : candidates) {
-            // Kept when used in the last frames, also at Critical pressure: the use is mostly guest
-            // textures this cannot evict, so the reclaim stays latched far above its target and
-            // dropped every address texture the frame had not reached yet on each miss; the same frame
-            // or the next one re-created and re-uploaded each of them.
-            if (cand.last_used_frame + kTextureLruDefaultProtectFrames > cur_frame ||
-                bridge_->is_resource_used_in_frame(cand.resource_id)) {
+            if (bridge_->is_resource_used_in_frame(cand.resource_id)) ++g_addr_diag.inframe_skips;
+            if (bridge_->is_resource_used_in_frame(cand.resource_id)) {
                 continue;
             }
             const auto key_it = address_texture_keys_.find(cand.resource_id);
             const auto victim_it =
                 key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second) : address_textures_.end();
-            if (victim_it == address_textures_.end()) {
+            if (victim_it == address_textures_.end() || victim_it->second.id != cand.resource_id) {
                 continue;
             }
             const uint32_t victim = victim_it->second.id;
@@ -2266,6 +2274,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             }
             texture_budget().note_lru_evicted(victim, victim_bytes != 0 ? victim_bytes : cand.bytes);
             victim_ids.push_back(victim);
+            ++g_addr_diag.budget_ev;
         }
         if (!victim_ids.empty()) {
             bridge_->unregister_resources(victim_ids);
@@ -2324,6 +2333,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
             untrack_guest_texture(victim.id);
             victims.push_back(victim);
             victim_ids.push_back(victim.id);
+            ++g_addr_diag.count_ev;
         }
         bridge_->unregister_resources(victim_ids);
         std::vector<uint32_t> pool_evicted;
@@ -2356,6 +2366,16 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         }
     }
     small_texture_pool().note_address_miss(evicted_address_keys_.erase(AddressTextureKeyHash{}(key)) != 0);
+    if ((++g_addr_diag.misses & 8191u) == 0) {
+        const TextureBudgetStats tb = texture_budget().stats();
+        os::log("addrdiag misses=" + std::to_string(g_addr_diag.misses) + " budget_ev=" + std::to_string(g_addr_diag.budget_ev) +
+                " count_ev=" + std::to_string(g_addr_diag.count_ev) + " protected=" + std::to_string(g_addr_diag.protected_skips) +
+                " inframe=" + std::to_string(g_addr_diag.inframe_skips) + " reclaims=" + std::to_string(g_addr_diag.reclaim_calls) +
+                " cands=" + std::to_string(g_addr_diag.cands) + " live=" + std::to_string(address_textures_.size()) +
+                " frame=" + std::to_string(cur_frame) + " used_mb=" + std::to_string(tb.used_bytes >> 20) +
+                " tier=" + std::to_string(tb.pressure_tier) + " skip1d_sync=" + std::to_string(g_diag_1d_sync_skips.load()) +
+                " skip1d_bridge=" + std::to_string(bridge::g_diag_1d_skips.load()));
+    }
 
     // Backlog 38: the host texture of a released texture of the same shape is reused; every texel of
     // every mip is zeroed below (on the GPU when the consumer can), so nothing of its previous

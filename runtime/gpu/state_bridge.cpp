@@ -1038,10 +1038,18 @@ bool StateBridgeDevice::set_host_mip_offset(uint32_t resource_id, uint32_t offse
     return true;
 }
 
+std::atomic<uint64_t> g_diag_1d_skips{0};
 bool StateBridgeDevice::translate_host_mip(uint32_t resource_id, uint32_t* mip) const {
     std::shared_lock lock(resources_mutex_);
     const auto it = textures_.find(resource_id);
-    if (it == textures_.end() || it->second.host_mip_offset == 0) {
+    if (it == textures_.end()) {
+        return true;
+    }
+    if (it->second.dimension == GpuTextureDimension::Dim1D && *mip != 0) {
+        g_diag_1d_skips.fetch_add(1, std::memory_order_relaxed);
+        return false;  // a 1D texture is created with one level (WebGPU has no 1D mip chains)
+    }
+    if (it->second.host_mip_offset == 0) {
         return true;
     }
     if (*mip < it->second.host_mip_offset) {
