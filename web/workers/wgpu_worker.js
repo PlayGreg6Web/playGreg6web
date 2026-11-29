@@ -85,6 +85,10 @@ const wgpuStagingPoolMod =
   resolveWgpuSiblingModule('PlayGta6WgpuStagingPool', './wgpu_staging_pool.js') || {};
 const wgpuPresentSurfaceMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPresentSurface', './wgpu_present_surface.js') || {};
+const wgpuFallbackShadersMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuFallbackShaders', './wgpu_fallback_shaders.js') || {};
+const wgpuDeviceRecoveryMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
 
 const {
   WgpuStagingPool,
@@ -126,6 +130,65 @@ const {
   deliverReadback,
   resolveSwapchainTelemetry,
 } = wgpuPresentSurfaceMod;
+
+const {
+  WgpuFallbackShaders,
+  FALLBACK_PROFILE,
+  TEXTURED_QUAD_24B_STRIDE,
+  FALLBACK_VERTEX_LAYOUT_24B,
+  FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B,
+  COMPACT_WGSL_THRESHOLD_CHARS,
+  U64_MASK,
+  INLINE_RT_BVH_PRELUDE_VERSION,
+  DEFAULT_MISSING_SUMMARY_LIMIT,
+  wgslDeclaresGroup0,
+  compactWgslForMetadata,
+  fnv1a64Hex,
+  extractWgslEntryPoint,
+  stageCodeToName,
+  normalizeFallbackProfileName,
+  selectFallbackShaderProfile,
+  callFallbackRouterResolve,
+  ensureRtBvhPreludeLoaded,
+  applyRtBvhPreludeIfNeeded,
+  sanitizeMissingShaderRecord,
+  sanitizeMissingShaderSummary,
+  resolveFallbackSamplerTelemetry,
+} = wgpuFallbackShadersMod;
+
+const {
+  WgpuDeviceRecovery,
+  DEFAULT_MAX_VALIDATION_ERROR_HISTORY,
+  DEFAULT_MAX_VALIDATION_ERROR_POSTS,
+  MAX_VALIDATION_ERROR_MESSAGE_LENGTH,
+  MAX_GPU_ADAPTER_FIELD_LENGTH,
+  OPTIONAL_ADAPTER_FEATURES,
+  OPTIONAL_ADAPTER_LIMIT_SPECS,
+  SUBGROUPS_FEATURE_NAME,
+  REPLAY_SHADOW_BUFFER_MAX_BYTES,
+  REPLAY_SHADOW_TOTAL_MAX_BYTES,
+  REPLAY_LOG_MAX_ENTRIES,
+  REPLAY_LOG_MAX_BYTES,
+  REPLAY_LOG_MAX_BIND_GROUPS,
+  MAX_DEVICE_RECOVERY_ATTEMPTS,
+  DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS,
+  normalizeValidationErrorType,
+  sanitizeValidationErrorMessage,
+  sanitizeGpuErrorDetail,
+  sanitizeGpuAdapterField,
+  sanitizeGpuAdapterInfo,
+  extractSanitizedGpuAdapter,
+  selectSupportedAdapterFeatures,
+  selectSupportedAdapterLimits,
+  deviceSupportsTimestampQuery,
+  adapterSupportsSubgroups,
+  sanitizeSubgroupSize,
+  extractSubgroupCapabilities,
+  requestNegotiatedDevice,
+  resolvePositiveIntOption,
+  resolveDeviceLossTelemetry,
+  recoverGpuDeviceWithAdapter,
+} = wgpuDeviceRecoveryMod;
 
 const SHADER_STAGE = Object.freeze({
   VERTEX: 0,
@@ -313,15 +376,8 @@ function readUint64AsNumber(view, offset) {
   return hi === 0 ? lo : hi * 4294967296 + lo;
 }
 
-const DEFAULT_MAX_VALIDATION_ERROR_HISTORY = 32;
-const DEFAULT_MAX_VALIDATION_ERROR_POSTS = 64;
-const MAX_VALIDATION_ERROR_MESSAGE_LENGTH = 512;
-const MAX_GPU_ADAPTER_FIELD_LENGTH = 96;
 const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
 const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
-const MAX_SPECIALIZED_FALLBACK_PIPELINES = 512;
-const MAX_SPECIALIZED_FALLBACK_BIND_GROUPS = 2048;
-const MAX_VALIDATION_ERROR_DEDUP_ENTRIES = 1024;
 const RECYCLE_CMD_BUFFER_MIN_BYTES = 256 * 1024;
 const RECYCLE_CMD_BUFFER_MAX_BYTES = 32 * 1024 * 1024;
 const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
@@ -336,7 +392,6 @@ const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
 const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
 const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
 const MAX_OVERSIZED_SHADER_HASHES = 8192;
-const WGSL_GROUP0_RE = /@group\(\s*0\s*\)/;
 
 const DEFAULT_GPU_STALL_WARN_MS = 1000;
 const DEFAULT_GPU_STALL_WARN_MIN_INTERVAL_MS = 1000;
@@ -396,852 +451,15 @@ const OPCODE_NAMES = Object.freeze({
   [OPCODE_CLEAR_TEXTURE]: 'ClearTexture',
 });
 
-function wgslDeclaresGroup0(code) {
-  return typeof code === 'string' && code.length > 0 && WGSL_GROUP0_RE.test(code);
-}
-
 function opcodeLabel(opcode) {
   return OPCODE_NAMES[opcode] || `Opcode(${opcode})`;
 }
-
-const FALLBACK_PROFILE = Object.freeze({
-  DEFAULT: 'default',
-  FULLSCREEN_TRIANGLE_CBV: 'fullscreen_triangle_cbv',
-  TEXTURED_QUAD_24B: 'textured_quad_24b',
-  SPLASH_RECT_24B: 'splash_rect_24b',
-});
-
-const FALLBACK_PROFILE_ALIASES = Object.freeze({
-  default: FALLBACK_PROFILE.DEFAULT,
-  minimal: FALLBACK_PROFILE.DEFAULT,
-  fullscreen_triangle_cbv: FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
-  fullscreen_cbv: FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
-  'fullscreen-triangle-cbv': FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
-  'fullscreen-cbv': FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV,
-  textured_quad_24b: FALLBACK_PROFILE.TEXTURED_QUAD_24B,
-  textured_24b: FALLBACK_PROFILE.TEXTURED_QUAD_24B,
-  'textured-quad-24b': FALLBACK_PROFILE.TEXTURED_QUAD_24B,
-  'textured-24b': FALLBACK_PROFILE.TEXTURED_QUAD_24B,
-  splash_rect_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
-  'splash-rect-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
-  rectlist_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
-  'rectlist-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
-  frame1_splash_24b: FALLBACK_PROFILE.SPLASH_RECT_24B,
-  'frame1-splash-24b': FALLBACK_PROFILE.SPLASH_RECT_24B,
-});
-
-const TEXTURED_QUAD_24B_STRIDE = 24;
-
-const FALLBACK_VERTEX_LAYOUT_24B = Object.freeze({
-  arrayStride: TEXTURED_QUAD_24B_STRIDE,
-  stepMode: 'vertex',
-  attributes: Object.freeze([
-    Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x4' }),
-    Object.freeze({ shaderLocation: 1, offset: 16, format: 'float32x2' }),
-  ]),
-});
-
-const FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B = Object.freeze({
-  arrayStride: TEXTURED_QUAD_24B_STRIDE,
-  stepMode: 'vertex',
-  attributes: Object.freeze([
-    Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x3' }),
-    Object.freeze({ shaderLocation: 1, offset: 12, format: 'unorm8x4' }),
-    Object.freeze({ shaderLocation: 2, offset: 16, format: 'float32x2' }),
-  ]),
-});
-
-const COMPACT_WGSL_THRESHOLD_CHARS = 2048;
-const COMPACT_WGSL_GROUP0_VAR_RE =
-  /(?:@group\s*\(\s*0[ui]?\s*\)\s*@binding\s*\(\s*\d+[ui]?\s*\)|@binding\s*\(\s*\d+[ui]?\s*\)\s*@group\s*\(\s*0[ui]?\s*\))\s*var(?:\s*<\s*[^>]+\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^;]+;/g;
-const COMPACT_WGSL_STAGE_ENTRY_RE =
-  /@(vertex|fragment|compute)\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)/g;
-
-function stripWgslCommentsCompact(code) {
-  if (code.indexOf('//') === -1 && code.indexOf('/*') === -1) {
-    return code;
-  }
-  const chunks = [];
-  let chunkStart = 0;
-  let blockDepth = 0;
-  const len = code.length;
-  for (let i = 0; i < len; i += 1) {
-    const ch = code.charCodeAt(i);
-    if (blockDepth > 0) {
-      if (ch === 47 /* '/' */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* '*' */) {
-        blockDepth += 1;
-        i += 1;
-      } else if (ch === 42 /* '*' */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* '/' */) {
-        blockDepth -= 1;
-        i += 1;
-        chunks.push(' ');
-        if (blockDepth === 0) {
-          chunkStart = i + 1;
-        }
-      } else if (ch === 10 /* '\n' */) {
-        chunks.push('\n');
-      }
-      continue;
-    }
-    if (ch === 47 /* '/' */ && i + 1 < len) {
-      const next = code.charCodeAt(i + 1);
-      if (next === 47 /* '/' */) {
-        if (i > chunkStart) {
-          chunks.push(code.slice(chunkStart, i));
-        }
-        i += 2;
-        while (i < len && code.charCodeAt(i) !== 10 /* '\n' */) i += 1;
-        if (i < len && code.charCodeAt(i) === 10 /* '\n' */) {
-          chunks.push('\n');
-        }
-        chunkStart = i + 1;
-        continue;
-      }
-      if (next === 42 /* '*' */) {
-        if (i > chunkStart) {
-          chunks.push(code.slice(chunkStart, i));
-        }
-        blockDepth = 1;
-        i += 1;
-        chunkStart = len;
-        continue;
-      }
-    }
-  }
-  if (blockDepth === 0 && chunkStart < len) {
-    chunks.push(code.slice(chunkStart));
-  }
-  return chunks.join('');
-}
-
-/**
- * #1077: Compact a compiled WGSL source string down to a minimal stub that preserves exact
- * `@group(0) @binding(N)` statically-referenced declarations and stage entry-point names so
- * `render_state_packets.js` (`parseWgslGroup0Bindings`, `findWgslStageEntryPoints`,
- * `wgslDeclaresGroup0`) yields identical metadata while freeing 95-99% of worker JS heap.
- */
-function compactWgslForMetadata(wgslSource) {
-  if (typeof wgslSource !== 'string' || wgslSource.length === 0) {
-    return wgslSource;
-  }
-  const cleaned = stripWgslCommentsCompact(wgslSource);
-  const cleanedLen = cleaned.length;
-  const fnRe = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/g;
-  const bodyChunks = [];
-  let hasFunction = false;
-  let match;
-  while ((match = fnRe.exec(cleaned)) !== null) {
-    let i = match.index + match[0].length;
-    let parenDepth = 1;
-    while (i < cleanedLen && parenDepth > 0) {
-      const cc = cleaned.charCodeAt(i);
-      if (cc === 40 /* '(' */) parenDepth += 1;
-      else if (cc === 41 /* ')' */) parenDepth -= 1;
-      i += 1;
-    }
-    while (i < cleanedLen && cleaned.charCodeAt(i) !== 123 /* '{' */) {
-      if (cleaned.charCodeAt(i) === 59 /* ';' */) break;
-      i += 1;
-    }
-    if (i >= cleanedLen || cleaned.charCodeAt(i) !== 123 /* '{' */) continue;
-    hasFunction = true;
-    const bodyStart = i + 1;
-    let braceDepth = 1;
-    i += 1;
-    while (i < cleanedLen && braceDepth > 0) {
-      const cc = cleaned.charCodeAt(i);
-      if (cc === 123 /* '{' */) braceDepth += 1;
-      else if (cc === 125 /* '}' */) braceDepth -= 1;
-      i += 1;
-    }
-    bodyChunks.push(cleaned.slice(bodyStart, Math.max(bodyStart, i - 1)));
-    fnRe.lastIndex = i;
-  }
-  const bodies = bodyChunks.length > 0 ? bodyChunks.join('\n') : '';
-
-  const declLines = [];
-  const usedVarNames = [];
-  COMPACT_WGSL_GROUP0_VAR_RE.lastIndex = 0;
-  // Batch the body scan only when enough declarations can amortize it. Bound
-  // the alternation and fall back to the original scan for unusual inputs.
-  let declarations = null;
-  if (hasFunction && bodies.length > 16384) {
-    declarations = [];
-    while ((match = COMPACT_WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
-      declarations.push([match[0], match[1]]);
-      if (declarations.length > 64) {
-        declarations = null;
-        break;
-      }
-    }
-  }
-  if (declarations === null) {
-    COMPACT_WGSL_GROUP0_VAR_RE.lastIndex = 0;
-    while ((match = COMPACT_WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
-      const varName = match[1];
-      if (hasFunction) {
-        const refRe = new RegExp(`(?:^|[^A-Za-z0-9_.])${varName}(?![A-Za-z0-9_])`);
-        if (!refRe.test(bodies)) {
-          continue;
-        }
-      }
-      declLines.push(match[0]);
-      usedVarNames.push(varName);
-    }
-  } else {
-    const names = [...new Set(declarations.map((entry) => entry[1]))];
-    const useBatch = declarations.length > 3 && names.reduce((sum, name) => sum + name.length, 0) <= 4096;
-    const foundNames = new Set();
-    if (useBatch) {
-      // Preserve the original fast path when bindings occur near the start.
-      const prefix = bodies.slice(0, 4096);
-      for (const name of names) {
-        const ref = new RegExp(`(?:^|[^A-Za-z0-9_.])${name}(?![A-Za-z0-9_])`).exec(prefix);
-        if (ref && (ref.index + ref[0].length < prefix.length ||
-            prefix.length === bodies.length || !/[A-Za-z0-9_]/.test(bodies[prefix.length]))) {
-          foundNames.add(name);
-        }
-      }
-      const missing = names.filter((name) => !foundNames.has(name));
-      if (missing.length) {
-        // Names are identifiers captured by COMPACT_WGSL_GROUP0_VAR_RE, so no
-        // regex metacharacters can be introduced into this bounded pattern.
-        const refs = new RegExp(`(?:^|[^A-Za-z0-9_.])(${missing.join('|')})(?![A-Za-z0-9_])`, 'g');
-        let ref;
-        while ((ref = refs.exec(bodies)) !== null) {
-          foundNames.add(ref[1]);
-          if (foundNames.size === names.length) break;
-        }
-      }
-    }
-    for (const [declaration, varName] of declarations) {
-      if (useBatch ? !foundNames.has(varName) :
-          !new RegExp(`(?:^|[^A-Za-z0-9_.])${varName}(?![A-Za-z0-9_])`).test(bodies)) {
-        continue;
-      }
-      declLines.push(declaration);
-      usedVarNames.push(varName);
-    }
-  }
-
-  const entryLines = [];
-  const seenEntries = new Set();
-  COMPACT_WGSL_STAGE_ENTRY_RE.lastIndex = 0;
-  const bodyRefLine = usedVarNames.length > 0 ? ` _ = ${usedVarNames.join('; _ = ')}; ` : '';
-  while ((match = COMPACT_WGSL_STAGE_ENTRY_RE.exec(cleaned)) !== null) {
-    const stageAttr = match[1];
-    const fnName = match[2];
-    const key = `${stageAttr}:${fnName}`;
-    if (seenEntries.has(key)) continue;
-    seenEntries.add(key);
-    const body = entryLines.length === 0 ? bodyRefLine : '';
-    entryLines.push(`@${stageAttr} fn ${fnName}() {${body}}`);
-  }
-
-  if (entryLines.length === 0 && usedVarNames.length > 0) {
-    entryLines.push(`fn _meta_ref() {${bodyRefLine}}`);
-  }
-
-  const parts = declLines.concat(entryLines);
-  if (parts.length === 0) {
-    // Preserve @group(0) signal if present in unusual syntax so wgslDeclaresGroup0 stays accurate.
-    return WGSL_GROUP0_RE.test(cleaned) ? '@group(0) // compacted' : '';
-  }
-  const stub = parts.join('\n');
-  return stub.length < wgslSource.length ? stub : wgslSource;
-}
-
-const FNV1A_64_OFFSET_BASIS = 0xcbf29ce484222325n;
-const FNV1A_64_PRIME = 0x00000100000001b3n;
-const U64_MASK = 0xffffffffffffffffn;
 
 function defaultNowMs() {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
     return performance.now();
   }
   return Date.now();
-}
-
-function classifyGpuErrorType(raw) {
-  if (typeof raw !== 'string') {
-    return null;
-  }
-  const normalized = raw.trim().toLowerCase();
-  if (!normalized) {
-    return null;
-  }
-  if (
-    normalized === 'out-of-memory' ||
-    normalized === 'out_of_memory' ||
-    normalized === 'outofmemory' ||
-    normalized === 'oom' ||
-    normalized.includes('outofmemory') ||
-    normalized.includes('out-of-memory') ||
-    normalized.includes('out_of_memory')
-  ) {
-    return 'out-of-memory';
-  }
-  if (normalized === 'validation' || normalized.includes('validation')) {
-    return 'validation';
-  }
-  if (normalized === 'internal' || normalized.includes('internal')) {
-    return 'internal';
-  }
-  return null;
-}
-
-function normalizeValidationErrorType(error, event) {
-  if (error && typeof error === 'object') {
-    if (typeof GPUOutOfMemoryError === 'function' && error instanceof GPUOutOfMemoryError) {
-      return 'out-of-memory';
-    }
-    if (typeof GPUValidationError === 'function' && error instanceof GPUValidationError) {
-      return 'validation';
-    }
-    if (typeof GPUInternalError === 'function' && error instanceof GPUInternalError) {
-      return 'internal';
-    }
-    const fromType = classifyGpuErrorType(error.type);
-    if (fromType) {
-      return fromType;
-    }
-    const fromName = classifyGpuErrorType(error.name);
-    if (fromName) {
-      return fromName;
-    }
-    if (error.constructor && typeof error.constructor.name === 'string') {
-      const fromCtor = classifyGpuErrorType(error.constructor.name);
-      if (fromCtor) {
-        return fromCtor;
-      }
-    }
-  }
-  if (event && typeof event === 'object') {
-    const fromEventType = classifyGpuErrorType(event.errorType);
-    if (fromEventType) {
-      return fromEventType;
-    }
-  }
-  return 'unknown';
-}
-
-function sanitizeValidationErrorMessage(rawMessage) {
-  let msg;
-  if (typeof rawMessage === 'string') {
-    msg = rawMessage;
-  } else if (rawMessage === null || rawMessage === undefined) {
-    return '';
-  } else {
-    msg = String(rawMessage);
-  }
-
-  msg = msg.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1F\x7F]+/g, '');
-
-  // Strip file:// URLs and host filesystem paths (Windows drive, UNC, and Unix paths).
-  msg = msg.replace(/\bfile:\/\/[^\s"'`<>)\]]+/gi, '<path>');
-  msg = msg.replace(/\\\\[^\s\\"'`<>)\]]+\\[^\s"'`<>)\]]+/g, '<path>');
-  msg = msg.replace(/(["'`])[A-Za-z]:[\\\/][^"'`\r\n]+\1/g, '$1<path>$1');
-  msg = msg.replace(/\b[A-Za-z]:[\\\/][^\s"'`<>)\],;]+/g, '<path>');
-  msg = msg.replace(
-    /(["'`])\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|mnt|root|Library|Applications|System)\/[^"'`\r\n]+\1/gi,
-    '$1<path>$1'
-  );
-  msg = msg.replace(
-    /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]+/g,
-    '$1<path>'
-  );
-
-  // Strip long embedded buffers (data URIs, byte arrays, hex dumps, base64 blobs).
-  msg = msg.replace(/\bdata:[^\s;,'"`<>]+;base64,[A-Za-z0-9+/=]{16,}/gi, '<buffer>');
-  msg = msg.replace(
-    /(?:\b(?:0x)?[0-9a-fA-F]{1,4}\s*,\s*){16,}(?:0x)?[0-9a-fA-F]{1,4}\b/g,
-    '<buffer>'
-  );
-  msg = msg.replace(/(?:\b[0-9a-fA-F]{2}\s+){16,}[0-9a-fA-F]{2}\b/g, '<buffer>');
-  msg = msg.replace(/\b(?:0x)?[0-9a-fA-F]{48,}\b/g, '<buffer>');
-  msg = msg.replace(
-    /(^|[\s"'`(\[=,:])[A-Za-z0-9+/]{64,}={0,2}(?=$|[\s"'`)\]=,.;:])/g,
-    '$1<buffer>'
-  );
-
-  msg = msg.replace(/\s{2,}/g, ' ').trim();
-
-  if (msg.length > MAX_VALIDATION_ERROR_MESSAGE_LENGTH) {
-    msg = `${msg.slice(0, MAX_VALIDATION_ERROR_MESSAGE_LENGTH - 3)}...`;
-  }
-  return msg;
-}
-
-function sanitizeGpuAdapterField(rawValue) {
-  if (typeof rawValue !== 'string') {
-    return '';
-  }
-  let str = rawValue
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/[\x00-\x1F\x7F]+/g, '');
-  // Strip file:// URLs and host filesystem paths (Windows drive, UNC, and Unix paths).
-  str = str.replace(/\bfile:\/\/[^\s"'`<>)\]]+/gi, '');
-  str = str.replace(/\\\\[^\s\\"'`<>)\]]+\\[^\s"'`<>)\]]+/g, '');
-  str = str.replace(/(["'`])[A-Za-z]:[\\\/][^"'`\r\n]+\1/g, '');
-  str = str.replace(/\b[A-Za-z]:[\\\/][^\s"'`<>)\],;]+/g, '');
-  str = str.replace(
-    /(["'`])\/(?:Users|home|var|tmp|private|etc|opt|usr|Volumes|mnt|root|Library|Applications|System)\/[^"'`\r\n]+\1/gi,
-    ''
-  );
-  str = str.replace(
-    /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]+/g,
-    '$1'
-  );
-  str = str.replace(/[^\x20-\x7E]/g, '');
-  str = str.replace(/\s{2,}/g, ' ').trim().toLowerCase();
-  if (str.length > MAX_GPU_ADAPTER_FIELD_LENGTH) {
-    str = str.slice(0, MAX_GPU_ADAPTER_FIELD_LENGTH).trimEnd();
-  }
-  return str;
-}
-
-function sanitizeGpuAdapterInfo(rawInfo, adapter = null) {
-  const src = rawInfo && typeof rawInfo === 'object' ? rawInfo : {};
-  const vendor = sanitizeGpuAdapterField(src.vendor);
-  const architecture = sanitizeGpuAdapterField(src.architecture);
-  const device = sanitizeGpuAdapterField(src.device);
-  const description = sanitizeGpuAdapterField(src.description);
-  let label = sanitizeGpuAdapterField(src.label);
-  if (!label) {
-    const parts = [];
-    for (const part of [vendor, architecture, device, description]) {
-      if (part && !parts.includes(part)) {
-        parts.push(part);
-      }
-    }
-    label = sanitizeGpuAdapterField(parts.join(' ')) || 'unknown';
-  }
-  const isFallbackAdapter = Boolean(
-    src.isFallbackAdapter === true ||
-      (adapter && typeof adapter === 'object' && adapter.isFallbackAdapter === true)
-  );
-  return {
-    vendor,
-    architecture,
-    device,
-    description,
-    label,
-    isFallbackAdapter,
-  };
-}
-
-/**
- * Extract and sanitize WebGPU adapter metadata from `adapter.info` or async
- * `adapter.requestAdapterInfo()` (W257), stripping host paths, control characters,
- * and bounding every string field to `MAX_GPU_ADAPTER_FIELD_LENGTH` (96) chars.
- *
- * @param {GPUAdapter | object | null | undefined} adapter
- * @returns {Promise<{
- *   vendor: string,
- *   architecture: string,
- *   device: string,
- *   description: string,
- *   label: string,
- *   isFallbackAdapter: boolean,
- * }>}
- */
-async function extractSanitizedGpuAdapter(adapter) {
-  if (!adapter || typeof adapter !== 'object') {
-    return sanitizeGpuAdapterInfo(null, null);
-  }
-  let rawInfo = null;
-  try {
-    if (adapter.info && typeof adapter.info === 'object') {
-      rawInfo = adapter.info;
-    }
-  } catch (_) {
-    rawInfo = null;
-  }
-  const hasPopulatedField = Boolean(
-    rawInfo &&
-      ((typeof rawInfo.vendor === 'string' && rawInfo.vendor.trim().length > 0) ||
-        (typeof rawInfo.architecture === 'string' && rawInfo.architecture.trim().length > 0) ||
-        (typeof rawInfo.device === 'string' && rawInfo.device.trim().length > 0) ||
-        (typeof rawInfo.description === 'string' && rawInfo.description.trim().length > 0) ||
-        (typeof rawInfo.label === 'string' && rawInfo.label.trim().length > 0))
-  );
-  if (!hasPopulatedField && typeof adapter.requestAdapterInfo === 'function') {
-    try {
-      const asyncInfo = await adapter.requestAdapterInfo();
-      if (asyncInfo && typeof asyncInfo === 'object') {
-        rawInfo = rawInfo ? { ...rawInfo, ...asyncInfo } : asyncInfo;
-      }
-    } catch (_) {
-      // Gracefully ignore requestAdapterInfo rejections or unsupported environments.
-    }
-  }
-  return sanitizeGpuAdapterInfo(rawInfo, adapter);
-}
-
-function normalizeFallbackProfileName(profile) {
-  if (typeof profile !== 'string') {
-    return FALLBACK_PROFILE.DEFAULT;
-  }
-  const key = profile.trim().toLowerCase();
-  if (key.length === 0) {
-    return FALLBACK_PROFILE.DEFAULT;
-  }
-  if (Object.prototype.hasOwnProperty.call(FALLBACK_PROFILE_ALIASES, key)) {
-    return FALLBACK_PROFILE_ALIASES[key];
-  }
-  return FALLBACK_PROFILE.DEFAULT;
-}
-
-function iterateDrawCollectionValues(collection) {
-  if (!collection) {
-    return [];
-  }
-  if (collection instanceof Map) {
-    return Array.from(collection.values());
-  }
-  if (Array.isArray(collection)) {
-    return collection;
-  }
-  if (typeof collection === 'object') {
-    return Object.values(collection);
-  }
-  return [];
-}
-
-function hasAnyTruthyResource(collection) {
-  const values = iterateDrawCollectionValues(collection);
-  for (let i = 0; i < values.length; i += 1) {
-    const item = values[i];
-    if (item !== null && item !== undefined && item !== false) {
-      if (typeof item === 'object') {
-        if (item.destroyed === true) continue;
-        if ('buffer' in item && item.buffer === null && item.present !== true) continue;
-        if ('texture' in item && item.texture === null && !item.textureView && item.present !== true) continue;
-        if ('sampler' in item && item.sampler === null && item.present !== true) continue;
-      }
-      return true;
-    }
-  }
-  return false;
-}
-
-function inspectBindGroupCollection(bindGroups) {
-  let hasCbv = false;
-  let hasTexture = false;
-  let hasSampler = false;
-
-  const groups = iterateDrawCollectionValues(bindGroups);
-  for (let i = 0; i < groups.length; i += 1) {
-    const group = groups[i];
-    if (!group || typeof group !== 'object') {
-      continue;
-    }
-    if (group.hasCbv === true || group.hasBoundCbv === true || group.cbv || group.cbvBuffer || group.uniformBuffer) {
-      hasCbv = true;
-    }
-    if (
-      group.hasTexture === true ||
-      group.hasBoundTexture === true ||
-      group.hasSampledTexture === true ||
-      group.hasSrv === true ||
-      group.texture ||
-      group.textureView ||
-      group.srv
-    ) {
-      hasTexture = true;
-    }
-    if (group.hasSampler === true || group.hasBoundSampler === true || group.sampler) {
-      hasSampler = true;
-    }
-    if (group.meta && typeof group.meta === 'object') {
-      if (group.meta.hasCbv === true) hasCbv = true;
-      if (group.meta.hasTexture === true) hasTexture = true;
-      if (group.meta.hasSampler === true) hasSampler = true;
-    }
-
-    const entries = Array.isArray(group.entries)
-      ? group.entries
-      : group.meta && Array.isArray(group.meta.entries)
-        ? group.meta.entries
-        : group.desc && Array.isArray(group.desc.entries)
-          ? group.desc.entries
-          : null;
-    if (!entries) {
-      continue;
-    }
-    for (let j = 0; j < entries.length; j += 1) {
-      const entry = entries[j];
-      if (!entry || typeof entry !== 'object') {
-        continue;
-      }
-      const type = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
-      const kind = typeof entry.kind === 'string' ? entry.kind.toLowerCase() : '';
-      const resourceType = entry.resourceType;
-      const resource = entry.resource;
-      const resKind =
-        resource && typeof resource === 'object' && typeof resource.kind === 'string'
-          ? resource.kind.toLowerCase()
-          : '';
-
-      if (
-        type === 'uniform' ||
-        type === 'cbv' ||
-        kind === 'cbv' ||
-        kind === 'uniform' ||
-        entry.isCbv === true ||
-        resourceType === BIND_RESOURCE_TYPE.BUFFER ||
-        resourceType === 'buffer' ||
-        (resource && typeof resource === 'object' && resource.buffer)
-      ) {
-        hasCbv = true;
-      }
-      if (
-        type === 'texture' ||
-        type === 'srv' ||
-        type === 'sampled-texture' ||
-        kind === 'srv' ||
-        kind === 'texture' ||
-        kind === 'gputextureview' ||
-        resKind === 'gputextureview' ||
-        resKind === 'gputexture' ||
-        entry.isTexture === true ||
-        resourceType === BIND_RESOURCE_TYPE.TEXTURE_VIEW ||
-        resourceType === 'textureView' ||
-        resourceType === 'texture' ||
-        entry.textureView ||
-        entry.texture
-      ) {
-        hasTexture = true;
-      }
-      if (
-        type === 'sampler' ||
-        kind === 'sampler' ||
-        kind === 'gpusampler' ||
-        resKind === 'gpusampler' ||
-        entry.isSampler === true ||
-        resourceType === BIND_RESOURCE_TYPE.SAMPLER ||
-        resourceType === 'sampler' ||
-        entry.sampler
-      ) {
-        hasSampler = true;
-      }
-    }
-  }
-
-  return { hasCbv, hasTexture, hasSampler };
-}
-
-function hasVertexStrideInState(drawState, targetStride) {
-  if (
-    drawState.vertexStride === targetStride ||
-    drawState.arrayStride === targetStride ||
-    drawState.vertexBufferStride === targetStride
-  ) {
-    return true;
-  }
-
-  const vbValues = iterateDrawCollectionValues(drawState.vertexBuffers);
-  for (let i = 0; i < vbValues.length; i += 1) {
-    const vb = vbValues[i];
-    if (!vb || typeof vb !== 'object') {
-      continue;
-    }
-    if (vb.stride === targetStride || vb.arrayStride === targetStride) {
-      return true;
-    }
-    if (
-      vb.buffer &&
-      typeof vb.buffer === 'object' &&
-      (vb.buffer.stride === targetStride || vb.buffer.arrayStride === targetStride)
-    ) {
-      return true;
-    }
-  }
-
-  const layoutValues = iterateDrawCollectionValues(
-    drawState.vertexBufferLayouts || drawState.vertexLayouts
-  );
-  for (let i = 0; i < layoutValues.length; i += 1) {
-    const layout = layoutValues[i];
-    if (!layout || typeof layout !== 'object') {
-      continue;
-    }
-    if (layout.arrayStride === targetStride || layout.stride === targetStride) {
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Detect the real Frame-1 draw pattern and select the matching G34 fallback WGSL profile:
- * - `vertexCount === 3` + bound CBV and no bound texture -> `'fullscreen_triangle_cbv'`
- * - 24-byte-stride VB + bound texture -> `'textured_quad_24b'`
- * - Otherwise -> `'default'`
- *
- * @param {object | null | undefined} drawState
- * @returns {'default' | 'fullscreen_triangle_cbv' | 'textured_quad_24b'}
- */
-function selectFallbackShaderProfile(drawState) {
-  if (!drawState || typeof drawState !== 'object') {
-    return FALLBACK_PROFILE.DEFAULT;
-  }
-
-  const rawVertexCount = drawState.vertexCount;
-  const vertexCount =
-    typeof rawVertexCount === 'number' && Number.isFinite(rawVertexCount) && rawVertexCount >= 0
-      ? Math.trunc(rawVertexCount)
-      : 0;
-  const bgInfo = inspectBindGroupCollection(drawState.bindGroups);
-
-  const hasBoundCbv =
-    drawState.hasBoundCbv === true ||
-    drawState.hasCbv === true ||
-    (typeof drawState.cbvCount === 'number' && drawState.cbvCount > 0) ||
-    Boolean(drawState.cbv || drawState.cbvBuffer || drawState.uniformBuffer) ||
-    hasAnyTruthyResource(drawState.cbvs) ||
-    hasAnyTruthyResource(drawState.uniformBuffers) ||
-    bgInfo.hasCbv;
-
-  const hasBoundTexture =
-    drawState.hasBoundTexture === true ||
-    drawState.hasTexture === true ||
-    drawState.hasSampledTexture === true ||
-    drawState.hasBoundSampledTexture === true ||
-    drawState.hasBoundSrv === true ||
-    (typeof drawState.textureCount === 'number' && drawState.textureCount > 0) ||
-    (typeof drawState.srvCount === 'number' && drawState.srvCount > 0) ||
-    Boolean(drawState.texture || drawState.textureView || drawState.srv) ||
-    hasAnyTruthyResource(drawState.textures) ||
-    hasAnyTruthyResource(drawState.textureViews) ||
-    hasAnyTruthyResource(drawState.srvs) ||
-    bgInfo.hasTexture;
-
-  if (vertexCount === 3 && hasBoundCbv && !hasBoundTexture) {
-    return FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV;
-  }
-
-  if (hasVertexStrideInState(drawState, TEXTURED_QUAD_24B_STRIDE) && hasBoundTexture) {
-    return FALLBACK_PROFILE.TEXTURED_QUAD_24B;
-  }
-
-  return FALLBACK_PROFILE.DEFAULT;
-}
-
-function normalizeFallbackRouterResult(raw, lookupHashHex, stageName) {
-  if (raw === null || raw === undefined) {
-    return null;
-  }
-  if (typeof raw === 'string' && raw.length > 0) {
-    return {
-      wgsl: raw,
-      source: 'builtin',
-      requestedHash: lookupHashHex,
-      resolvedHash: null,
-      stage: stageName,
-      entryPoint: null,
-      profile: null,
-    };
-  }
-  if (typeof raw === 'object') {
-    const wgsl =
-      typeof raw.wgsl === 'string'
-        ? raw.wgsl
-        : typeof raw.code === 'string'
-          ? raw.code
-          : typeof raw.source === 'string' && raw.source.includes('fn ')
-            ? raw.source
-            : null;
-    if (!wgsl || wgsl.length === 0) {
-      return null;
-    }
-    const source =
-      typeof raw.source === 'string' && !raw.source.includes('fn ') ? raw.source : 'fallback';
-    return {
-      wgsl,
-      source,
-      requestedHash: raw.requestedHash || lookupHashHex,
-      resolvedHash: raw.resolvedHash !== undefined ? raw.resolvedHash : null,
-      stage: raw.stage || stageName,
-      entryPoint: typeof raw.entryPoint === 'string' ? raw.entryPoint : null,
-      profile:
-        typeof raw.profile === 'string' && raw.profile.length > 0
-          ? normalizeFallbackProfileName(raw.profile)
-          : null,
-    };
-  }
-  return null;
-}
-
-/**
- * Call `shaderFallbackRouter.resolve(hash, stage, { profile })` while staying 100%
- * backwards-compatible with legacy 2-arg routers (including strict mocks that reject a 3rd arg).
- */
-function callFallbackRouterResolve(router, lookupHashHex, stageName, profile, extraOpts = null) {
-  if (!router || typeof router.resolve !== 'function') {
-    return null;
-  }
-  const canonicalProfile = normalizeFallbackProfileName(profile);
-  const hasRangedPending = Boolean(extraOpts && extraOpts.rangedPending === true);
-  if (canonicalProfile !== FALLBACK_PROFILE.DEFAULT || hasRangedPending) {
-    const resolveOpts = {};
-    if (canonicalProfile !== FALLBACK_PROFILE.DEFAULT) {
-      resolveOpts.profile = canonicalProfile;
-    }
-    if (hasRangedPending) {
-      resolveOpts.rangedPending = true;
-    }
-    try {
-      const withOpts = router.resolve(lookupHashHex, stageName, resolveOpts);
-      const normalized = normalizeFallbackRouterResult(withOpts, lookupHashHex, stageName);
-      if (normalized) {
-        return normalized;
-      }
-    } catch (_) {
-      // Legacy 2-arg router threw on the 3rd options argument — retry with 2 args.
-    }
-  }
-  const legacy = router.resolve(lookupHashHex, stageName);
-  return normalizeFallbackRouterResult(legacy, lookupHashHex, stageName);
-}
-
-function fnv1a64Hex(text) {
-  const bytes = new TextEncoder().encode(String(text));
-  let hash = FNV1A_64_OFFSET_BASIS;
-  for (let i = 0; i < bytes.length; i += 1) {
-    hash ^= BigInt(bytes[i]);
-    hash = (hash * FNV1A_64_PRIME) & U64_MASK;
-  }
-  return `0x${hash.toString(16).padStart(16, '0')}`;
-}
-
-function extractWgslEntryPoint(code, stage) {
-  if (typeof code !== 'string' || code.length === 0) {
-    return null;
-  }
-  const attr =
-    stage === SHADER_STAGE.VERTEX
-      ? 'vertex'
-      : stage === SHADER_STAGE.FRAGMENT
-        ? 'fragment'
-        : stage === SHADER_STAGE.COMPUTE
-          ? 'compute'
-          : null;
-  if (attr) {
-    const re = new RegExp(`@${attr}\\b[\\s\\S]*?\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)`);
-    const m = re.exec(code);
-    if (m) return m[1];
-  }
-  const fallback = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(code);
-  return fallback ? fallback[1] : null;
-}
-
-function stageCodeToName(stage) {
-  if (stage === SHADER_STAGE.VERTEX) return 'vertex';
-  if (stage === SHADER_STAGE.FRAGMENT) return 'fragment';
-  if (stage === SHADER_STAGE.COMPUTE) return 'compute';
-  return null;
 }
 
 function resolveSubsystemCtor(injectedCtor, globalNamespace, exportName, scriptRelPath) {
@@ -1494,6 +712,26 @@ function resolveWgpuPresentSurfaceApi(injectedApi) {
   );
 }
 
+function resolveWgpuFallbackShadersApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6WgpuFallbackShaders',
+    'WgpuFallbackShaders',
+    'createWgpuFallbackShaders',
+    './wgpu_fallback_shaders.js'
+  );
+}
+
+function resolveWgpuDeviceRecoveryApi(injectedApi) {
+  return resolveWorkerModuleApi(
+    injectedApi,
+    'PlayGta6WgpuDeviceRecovery',
+    'WgpuDeviceRecovery',
+    'createWgpuDeviceRecovery',
+    './wgpu_device_recovery.js'
+  );
+}
+
 function deviceSupportsComputeDetile(device) {
   if (!device || typeof device !== 'object') {
     return false;
@@ -1559,577 +797,6 @@ function resolvePipelineCacheHelper(exportName) {
     }
   }
   return null;
-}
-
-// Synchronous classic-worker fallback matching web/workers/rt_bvh_prelude.js
-// (and runtime/gpu/rt_bvh.cpp::prelude_wgsl()) byte-for-byte so RT shaders calling
-// pg6_bvh_intersect() / pg6_load32() can NEVER compile un-prefixed if dynamic
-// import('./rt_bvh_prelude.js') is still pending or unavailable.
-const INLINE_RT_BVH_PRELUDE_VERSION = 1;
-
-const INLINE_RT_BVH_PRELUDE_WGSL = `// pg6 runtime prelude, version 1 (rt_bvh.h kPreludeVersion). Group 3, bindings 16-21: contract C3.
-@group(3) @binding(16) var<storage, read_write> pg6_arena0: array<u32>;
-@group(3) @binding(17) var<storage, read_write> pg6_arena1: array<u32>;
-@group(3) @binding(18) var<storage, read_write> pg6_arena2: array<u32>;
-@group(3) @binding(19) var<storage, read_write> pg6_arena3: array<u32>;
-@group(3) @binding(20) var<storage, read> pg6_arena_dir: array<u32>;
-@group(3) @binding(21) var<storage, read_write> pg6_rt_stats: array<atomic<u32>>;
-
-// A non-resident access: bumps rt_fault (word 0) and logs the page for the runtime to make resident
-// (word 1 = log attempts, words 2..31 = faulting page + 1, first 30 only). rt_residency.h FaultTracker.
-fn pg6_fault(page: u32) {
-    atomicAdd(&pg6_rt_stats[0], 1u);
-    let i = atomicAdd(&pg6_rt_stats[1], 1u);
-    if (i < 30u) {
-        atomicStore(&pg6_rt_stats[2u + i], page + 1u);
-    }
-}
-
-// Resolves a 40-bit address through the two-level page directory once. Returns 0u on fault.
-fn pg6_resolve(addr: vec2<u32>) -> u32 {
-    let page = (addr.x >> 16u) | ((addr.y & 0xffu) << 16u);
-    let t = pg6_arena_dir[page >> 12u];
-    if (t == 0u) {
-        pg6_fault(page);
-        return 0u;
-    }
-    let e = pg6_arena_dir[4096u + (t - 1u) * 4096u + (page & 0xfffu)];
-    if ((e & 0x80000000u) == 0u) {
-        pg6_fault(page);
-        return 0u;
-    }
-    return e;
-}
-
-fn pg6_read_resolved(e: u32, page_byte_off: u32) -> u32 {
-    let w = (e & 0x1fffffffu) * 16384u + ((page_byte_off & 0xffffu) >> 2u);
-    switch ((e >> 29u) & 3u) {
-        case 0u: { return pg6_arena0[w]; }
-        case 1u: { return pg6_arena1[w]; }
-        case 2u: { return pg6_arena2[w]; }
-        default: { return pg6_arena3[w]; }
-    }
-}
-
-// Dword at a 40-bit address (x = low 32 bits, y = bits 39:32). Unmapped: counts a fault, reads 0.
-fn pg6_load32(addr: vec2<u32>) -> u32 {
-    let e = pg6_resolve(addr);
-    if (e == 0u) {
-        return 0u;
-    }
-    return pg6_read_resolved(e, addr.x);
-}
-
-fn pg6_add40(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
-    let lo = a.x + b.x;
-    var carry = 0u;
-    if (lo < a.x) { carry = 1u; }
-    return vec2<u32>(lo, (a.y + b.y + carry) & 0xffu);
-}
-
-fn pg6_addr_off(a: vec2<u32>, off: u32) -> vec2<u32> {
-    return pg6_add40(a, vec2<u32>(off, 0u));
-}
-
-fn pg6_f(a: vec2<u32>, off: u32) -> f32 {
-    return bitcast<f32>(pg6_load32(pg6_addr_off(a, off)));
-}
-
-fn pg6_f_resolved(e: u32, page_off: u32, off: u32) -> f32 {
-    return bitcast<f32>(pg6_read_resolved(e, page_off + off));
-}
-
-// Bit-exact IEEE-754 NaN test (immune to fast-math folding \`x != x\` to false on Metal/HLSL).
-fn pg6_isnan(x: f32) -> bool {
-    return (bitcast<u32>(x) & 0x7fffffffu) > 0x7f800000u;
-}
-
-// Slab test of one box: .x = 1.0 when entered, .y = the entry distance.
-fn pg6_slab(mn: vec3<f32>, mx: vec3<f32>, o: vec3<f32>, inv: vec3<f32>, extent: f32) -> vec2<f32> {
-    var lo = 0.0;
-    var hi = extent;
-    for (var a = 0u; a < 3u; a = a + 1u) {
-        if (pg6_isnan(mn[a]) || pg6_isnan(mx[a]) || mn[a] > mx[a]) {
-            return vec2<f32>(0.0, 0.0);
-        }
-        let t0 = (mn[a] - o[a]) * inv[a];
-        let t1 = (mx[a] - o[a]) * inv[a];
-        if (pg6_isnan(t0) || pg6_isnan(t1)) {
-            continue;
-        }
-        var a0 = t1;
-        var a1 = t0;
-        if (t0 < t1) {
-            a0 = t0;
-            a1 = t1;
-        }
-        if (a0 > lo) { lo = a0; }
-        if (a1 < hi) { hi = a1; }
-    }
-    if (lo <= hi) {
-        return vec2<f32>(1.0, lo);
-    }
-    return vec2<f32>(0.0, 0.0);
-}
-
-fn pg6_tri_miss() -> vec4<u32> {
-    return vec4<u32>(0x7f800000u, 0x3f800000u, 0u, 0u);
-}
-
-fn pg6_vec_nan(v: vec3<f32>) -> bool {
-    return pg6_isnan(v.x) || pg6_isnan(v.y) || pg6_isnan(v.z);
-}
-
-fn pg6_triangle(e: u32, page_off: u32, kind: u32, o: vec3<f32>, d: vec3<f32>) -> vec4<u32> {
-    var vi = vec3<u32>(0u, 1u, 2u);
-    if (kind == 1u) { vi = vec3<u32>(1u, 3u, 2u); }
-    if (kind == 2u) { vi = vec3<u32>(2u, 3u, 4u); }
-    if (kind == 3u) { vi = vec3<u32>(2u, 4u, 0u); }
-    var v: array<vec3<f32>, 3>;
-    for (var i = 0u; i < 3u; i = i + 1u) {
-        let b = vi[i] * 12u;
-        v[i] = vec3<f32>(pg6_f_resolved(e, page_off, b), pg6_f_resolved(e, page_off, b + 4u),
-                         pg6_f_resolved(e, page_off, b + 8u)) - o;
-    }
-    var kz = 0u;
-    var az = abs(d.x);
-    if (abs(d.y) > az) { kz = 1u; az = abs(d.y); }
-    if (abs(d.z) > az) { kz = 2u; }
-    let dz = d[kz];
-    if (dz == 0.0) {
-        return pg6_tri_miss();
-    }
-    var kx = (kz + 1u) % 3u;
-    var ky = (kx + 1u) % 3u;
-    if (dz < 0.0) {
-        let t = kx;
-        kx = ky;
-        ky = t;
-    }
-    let sx = d[kx] / dz;
-    let sy = d[ky] / dz;
-    let sz = 1.0 / dz;
-    var px: array<f32, 3>;
-    var py: array<f32, 3>;
-    var pz: array<f32, 3>;
-    for (var i = 0u; i < 3u; i = i + 1u) {
-        px[i] = v[i][kx] - sx * v[i][kz];
-        py[i] = v[i][ky] - sy * v[i][kz];
-        pz[i] = sz * v[i][kz];
-    }
-    let u = px[2] * py[1] - py[2] * px[1];
-    let vv = px[0] * py[2] - py[0] * px[2];
-    let w = px[1] * py[0] - py[1] * px[0];
-    if ((u < 0.0 || vv < 0.0 || w < 0.0) && (u > 0.0 || vv > 0.0 || w > 0.0)) {
-        return pg6_tri_miss();
-    }
-    let det = u + vv + w;
-    let t_num = u * pz[0] + vv * pz[1] + w * pz[2];
-    if (det == 0.0 || pg6_isnan(det) || pg6_isnan(t_num) || pg6_isnan(u) || pg6_isnan(vv) || pg6_isnan(w)) {
-        return pg6_tri_miss();
-    }
-    let sel = (pg6_read_resolved(e, page_off + 60u) >> (8u * kind)) & 0xffu;
-    var wt = array<f32, 4>(u, vv, w, 0.0);
-    return vec4<u32>(bitcast<u32>(t_num), bitcast<u32>(det), bitcast<u32>(wt[sel & 3u]),
-                     bitcast<u32>(wt[(sel >> 2u) & 3u]));
-}
-
-// C4: the console's image_bvh(64)_intersect_ray node test. desc = the 128-bit BVH descriptor,
-// node = the node pointer (x low, y high; high 0 for the 32-bit form).
-fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3<f32>, dir: vec3<f32>,
-                     inv_dir: vec3<f32>) -> vec4<u32> {
-    let kind = node.x & 7u;
-    if (kind >= 6u) {
-        return pg6_tri_miss();
-    }
-    let nan_ray = pg6_isnan(extent) || pg6_vec_nan(origin) || pg6_vec_nan(dir) || pg6_vec_nan(inv_dir);
-    // address = (base256 << 8) + ((ptr >> 3) << 6), 40 bits (guaranteed 64-byte aligned)
-    let base = vec2<u32>(desc.x << 8u, ((desc.y & 0xffu) << 8u) | (desc.x >> 24u));
-    let idx = vec2<u32>((node.x >> 3u) | (node.y << 29u), node.y >> 3u);
-    let off = vec2<u32>(idx.x << 6u, (idx.y << 6u) | (idx.x >> 26u));
-    let addr = pg6_add40(base, off);
-    let page_off = addr.x & 0xffffu;
-    if (kind < 4u) {
-        if (nan_ray) {
-            return pg6_tri_miss();
-        }
-        let e0 = pg6_resolve(addr);
-        if (e0 == 0u) {
-            return pg6_tri_miss();
-        }
-        return pg6_triangle(e0, page_off, kind, origin, dir);
-    }
-    if (nan_ray) {
-        return vec4<u32>(0xffffffffu);
-    }
-    let e0 = pg6_resolve(addr);
-    if (e0 == 0u) {
-        return vec4<u32>(0xffffffffu);
-    }
-    let single_page = kind == 4u || page_off <= 0xff80u;
-    var ptr: array<u32, 4>;
-    var key: array<f32, 4>;
-    var hit: array<bool, 4>;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        ptr[i] = pg6_read_resolved(e0, page_off + 4u * i);
-        key[i] = 0.0;
-        hit[i] = false;
-        if (ptr[i] == 0xffffffffu) {
-            continue;
-        }
-        var mn: vec3<f32>;
-        var mx: vec3<f32>;
-        if (kind == 5u) {
-            let b = 16u + 24u * i;
-            if (single_page) {
-                mn = vec3<f32>(pg6_f_resolved(e0, page_off, b), pg6_f_resolved(e0, page_off, b + 4u),
-                               pg6_f_resolved(e0, page_off, b + 8u));
-                mx = vec3<f32>(pg6_f_resolved(e0, page_off, b + 12u), pg6_f_resolved(e0, page_off, b + 16u),
-                               pg6_f_resolved(e0, page_off, b + 20u));
-            } else {
-                mn = vec3<f32>(pg6_f(addr, b), pg6_f(addr, b + 4u), pg6_f(addr, b + 8u));
-                mx = vec3<f32>(pg6_f(addr, b + 12u), pg6_f(addr, b + 16u), pg6_f(addr, b + 20u));
-            }
-        } else {
-            let b = 16u + 12u * i;
-            let a = unpack2x16float(pg6_read_resolved(e0, page_off + b));
-            let bb = unpack2x16float(pg6_read_resolved(e0, page_off + b + 4u));
-            let c = unpack2x16float(pg6_read_resolved(e0, page_off + b + 8u));
-            mn = vec3<f32>(a.x, a.y, bb.x);
-            mx = vec3<f32>(bb.y, c.x, c.y);
-        }
-        let s = pg6_slab(mn, mx, origin, inv_dir, extent);
-        hit[i] = s.x > 0.5;
-        key[i] = s.y;
-    }
-    var out = vec4<u32>(0xffffffffu);
-    let sort = (desc.y >> 31u) != 0u;
-    for (var i = 0u; i < 4u; i = i + 1u) {
-        if (!hit[i]) {
-            continue;
-        }
-        var rank = i;
-        if (sort) {
-            rank = 0u;
-            for (var j = 0u; j < 4u; j = j + 1u) {
-                if (hit[j] && (key[j] < key[i] || (key[j] == key[i] && j < i))) {
-                    rank = rank + 1u;
-                }
-            }
-        }
-        out[rank] = ptr[i];
-    }
-    return out;
-}
-`;
-
-const RT_BVH_HELPER_CALL_RE = /\b(?:pg6_bvh_intersect|pg6_load32)\s*\(/;
-const RT_BVH_HELPER_DEF_RE = /\bfn\s+(?:pg6_load32|pg6_bvh_intersect)\s*\(/;
-
-function isRtWgslWhitespaceCode(ch) {
-  return (
-    ch === 0x20 ||
-    ch === 0x09 ||
-    ch === 0x0a ||
-    ch === 0x0d ||
-    ch === 0x0b ||
-    ch === 0x0c ||
-    ch === 0xfeff
-  );
-}
-
-function skipRtWgslCommentAt(wgsl, pos) {
-  const len = wgsl.length;
-  if (pos + 1 >= len || wgsl.charCodeAt(pos) !== 0x2f) {
-    return pos;
-  }
-  const next = wgsl.charCodeAt(pos + 1);
-  if (next === 0x2f) {
-    let i = pos + 2;
-    while (i < len && wgsl.charCodeAt(i) !== 0x0a) {
-      i += 1;
-    }
-    return i;
-  }
-  if (next === 0x2a) {
-    let i = pos + 2;
-    let depth = 1;
-    while (i < len && depth > 0) {
-      const c = wgsl.charCodeAt(i);
-      if (c === 0x2f && i + 1 < len && wgsl.charCodeAt(i + 1) === 0x2a) {
-        depth += 1;
-        i += 2;
-      } else if (c === 0x2a && i + 1 < len && wgsl.charCodeAt(i + 1) === 0x2f) {
-        depth -= 1;
-        i += 2;
-      } else {
-        i += 1;
-      }
-    }
-    return i;
-  }
-  return pos;
-}
-
-function skipRtWgslLeadingTrivia(wgsl, start) {
-  const len = wgsl.length;
-  let i = start;
-  while (i < len) {
-    const ch = wgsl.charCodeAt(i);
-    if (isRtWgslWhitespaceCode(ch)) {
-      i += 1;
-      continue;
-    }
-    const afterComment = skipRtWgslCommentAt(wgsl, i);
-    if (afterComment !== i) {
-      i = afterComment;
-      continue;
-    }
-    break;
-  }
-  return i;
-}
-
-function matchRtWgslDirectiveKeyword(wgsl, pos) {
-  const len = wgsl.length;
-  if (wgsl.startsWith('enable', pos)) {
-    const after = pos + 6;
-    if (after < len) {
-      const ch = wgsl.charCodeAt(after);
-      if (isRtWgslWhitespaceCode(ch) || ch === 0x2f) {
-        return after;
-      }
-    }
-  } else if (wgsl.startsWith('requires', pos)) {
-    const after = pos + 8;
-    if (after < len) {
-      const ch = wgsl.charCodeAt(after);
-      if (isRtWgslWhitespaceCode(ch) || ch === 0x2f) {
-        return after;
-      }
-    }
-  } else if (wgsl.startsWith('diagnostic', pos)) {
-    const after = pos + 10;
-    if (after < len) {
-      const ch = wgsl.charCodeAt(after);
-      if (isRtWgslWhitespaceCode(ch) || ch === 0x2f || ch === 0x28) {
-        return after;
-      }
-    }
-  }
-  return -1;
-}
-
-function findRtWgslGlobalDirectivesEnd(wgsl) {
-  const len = wgsl.length;
-  let pos = 0;
-  let lastDirectiveEnd = 0;
-
-  while (pos < len) {
-    const kwStart = skipRtWgslLeadingTrivia(wgsl, pos);
-    if (kwStart >= len) {
-      break;
-    }
-    const afterKw = matchRtWgslDirectiveKeyword(wgsl, kwStart);
-    if (afterKw < 0) {
-      break;
-    }
-
-    let i = afterKw;
-    let parenDepth = 0;
-    let foundSemi = false;
-    while (i < len) {
-      const afterComment = skipRtWgslCommentAt(wgsl, i);
-      if (afterComment !== i) {
-        i = afterComment;
-        continue;
-      }
-      const ch = wgsl.charCodeAt(i);
-      if (ch === 0x28) {
-        parenDepth += 1;
-        i += 1;
-      } else if (ch === 0x29) {
-        if (parenDepth > 0) {
-          parenDepth -= 1;
-        }
-        i += 1;
-      } else if (ch === 0x3b && parenDepth === 0) {
-        i += 1;
-        foundSemi = true;
-        break;
-      } else {
-        i += 1;
-      }
-    }
-
-    if (!foundSemi) {
-      break;
-    }
-
-    let tail = i;
-    while (tail < len && (wgsl.charCodeAt(tail) === 0x20 || wgsl.charCodeAt(tail) === 0x09)) {
-      tail += 1;
-    }
-    if (
-      tail + 1 < len &&
-      wgsl.charCodeAt(tail) === 0x2f &&
-      wgsl.charCodeAt(tail + 1) === 0x2f
-    ) {
-      tail = skipRtWgslCommentAt(wgsl, tail);
-    }
-    if (tail < len && wgsl.charCodeAt(tail) === 0x0d) {
-      tail += 1;
-      if (tail < len && wgsl.charCodeAt(tail) === 0x0a) {
-        tail += 1;
-      }
-      i = tail;
-    } else if (tail < len && wgsl.charCodeAt(tail) === 0x0a) {
-      i = tail + 1;
-    }
-
-    lastDirectiveEnd = i;
-    pos = i;
-  }
-
-  return lastDirectiveEnd;
-}
-
-function stripRtWgslComments(wgsl) {
-  const len = wgsl.length;
-  let out = '';
-  let chunkStart = 0;
-  let i = 0;
-  while (i < len) {
-    if (wgsl.charCodeAt(i) === 0x2f && i + 1 < len) {
-      const next = wgsl.charCodeAt(i + 1);
-      if (next === 0x2f || next === 0x2a) {
-        if (i > chunkStart) {
-          out += wgsl.slice(chunkStart, i);
-        }
-        out += ' ';
-        i = skipRtWgslCommentAt(wgsl, i);
-        chunkStart = i;
-        continue;
-      }
-    }
-    i += 1;
-  }
-  if (chunkStart === 0) {
-    return wgsl;
-  }
-  if (chunkStart < len) {
-    out += wgsl.slice(chunkStart);
-  }
-  return out;
-}
-
-function needsRtBvhPreludeInline(wgsl) {
-  if (typeof wgsl !== 'string' || wgsl.length === 0) {
-    return false;
-  }
-  if (!RT_BVH_HELPER_CALL_RE.test(wgsl)) {
-    return false;
-  }
-  const code = stripRtWgslComments(wgsl);
-  return RT_BVH_HELPER_CALL_RE.test(code) && !RT_BVH_HELPER_DEF_RE.test(code);
-}
-
-function applyRtBvhPreludeInline(wgsl) {
-  if (!needsRtBvhPreludeInline(wgsl)) {
-    return wgsl;
-  }
-  const source = wgsl.charCodeAt(0) === 0xfeff ? wgsl.slice(1) : wgsl;
-  const insertAt = findRtWgslGlobalDirectivesEnd(source);
-  if (insertAt === 0) {
-    return `${INLINE_RT_BVH_PRELUDE_WGSL}\n${source}`;
-  }
-  const prefix = source.slice(0, insertAt);
-  const rest = source.slice(insertAt);
-  const sepBefore = prefix.endsWith('\n') ? '' : '\n';
-  const sepAfter = rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : '\n';
-  return `${prefix}${sepBefore}${INLINE_RT_BVH_PRELUDE_WGSL}${sepAfter}${rest}`;
-}
-
-const INLINE_RT_BVH_PRELUDE_API = Object.freeze({
-  RT_BVH_PRELUDE_VERSION: INLINE_RT_BVH_PRELUDE_VERSION,
-  RT_BVH_PRELUDE_WGSL: INLINE_RT_BVH_PRELUDE_WGSL,
-  needsRtBvhPrelude: needsRtBvhPreludeInline,
-  applyRtBvhPrelude: applyRtBvhPreludeInline,
-});
-
-const MAX_RT_BVH_PRELUDE_IMPORT_ATTEMPTS = 3;
-let cachedRtBvhPreludeApi = null;
-let pendingRtBvhPreludePromise = null;
-let rtBvhPreludeImportAttempts = 0;
-
-function resolveRtBvhPreludeApiSync() {
-  if (cachedRtBvhPreludeApi) {
-    return cachedRtBvhPreludeApi;
-  }
-  if (
-    typeof globalThis !== 'undefined' &&
-    globalThis.PlayGta6RtBvhPrelude &&
-    typeof globalThis.PlayGta6RtBvhPrelude.applyRtBvhPrelude === 'function'
-  ) {
-    cachedRtBvhPreludeApi = globalThis.PlayGta6RtBvhPrelude;
-    return cachedRtBvhPreludeApi;
-  }
-  if (typeof require === 'function') {
-    try {
-      const mod = require('./rt_bvh_prelude.js');
-      if (mod && typeof mod.applyRtBvhPrelude === 'function') {
-        cachedRtBvhPreludeApi = mod;
-        return cachedRtBvhPreludeApi;
-      }
-    } catch (_) {
-      // Optional ESM helper unavailable synchronously in this environment.
-    }
-  }
-  return null;
-}
-
-function ensureRtBvhPreludeLoaded() {
-  const syncApi = resolveRtBvhPreludeApiSync();
-  if (syncApi) {
-    return Promise.resolve(syncApi);
-  }
-  if (!pendingRtBvhPreludePromise) {
-    if (rtBvhPreludeImportAttempts >= MAX_RT_BVH_PRELUDE_IMPORT_ATTEMPTS) {
-      return Promise.resolve(INLINE_RT_BVH_PRELUDE_API);
-    }
-    rtBvhPreludeImportAttempts += 1;
-    pendingRtBvhPreludePromise = Promise.resolve()
-      .then(() => import('./rt_bvh_prelude.js'))
-      .then((mod) => {
-        if (mod && typeof mod.applyRtBvhPrelude === 'function') {
-          cachedRtBvhPreludeApi = mod;
-          return mod;
-        }
-        pendingRtBvhPreludePromise = null;
-        return INLINE_RT_BVH_PRELUDE_API;
-      })
-      .catch(() => {
-        pendingRtBvhPreludePromise = null;
-        return INLINE_RT_BVH_PRELUDE_API;
-      });
-  }
-  return pendingRtBvhPreludePromise;
-}
-
-function applyRtBvhPreludeIfNeeded(code) {
-  if (typeof code !== 'string' || code.length === 0) {
-    return code;
-  }
-  const api = resolveRtBvhPreludeApiSync();
-  if (api && typeof api.applyRtBvhPrelude === 'function') {
-    return api.applyRtBvhPrelude(code);
-  }
-  // Best-effort ESM preload while applying the byte-identical synchronous inline fallback
-  // immediately so no shader calling pg6_bvh_intersect/pg6_load32 ever compiles un-prefixed.
-  if (!pendingRtBvhPreludePromise && rtBvhPreludeImportAttempts === 0) {
-    ensureRtBvhPreludeLoaded();
-  }
-  return applyRtBvhPreludeInline(code);
 }
 
 const WGPK_MAGIC_BYTES = Object.freeze([0x57, 0x47, 0x50, 0x4b]);
@@ -2610,427 +1277,11 @@ class InlineWgslPackCache {
   }
 }
 
-const OPTIONAL_ADAPTER_FEATURES = Object.freeze([
-  'texture-compression-bc',
-  'depth32float-stencil8',
-  'float32-filterable',
-  'bgra8unorm-storage',
-  'rg11b10ufloat-renderable',
-  'texture-formats-tier1',
-  'float32-blendable',
-  'dual-source-blending',
-  'depth-clip-control',
-]);
-
-function selectSupportedAdapterFeatures(adapter) {
-  if (!adapter || !adapter.features || typeof adapter.features.has !== 'function') {
-    return [];
-  }
-  const supported = [];
-  for (let i = 0; i < OPTIONAL_ADAPTER_FEATURES.length; i += 1) {
-    const feature = OPTIONAL_ADAPTER_FEATURES[i];
-    try {
-      if (adapter.features.has(feature)) {
-        supported.push(feature);
-      }
-    } catch (_) {
-      // Ignore feature-probe errors from non-standard or mock adapter feature sets.
-    }
-  }
-  return supported;
-}
-
-const OPTIONAL_ADAPTER_LIMIT_SPECS = Object.freeze([
-  Object.freeze({ name: 'maxSampledTexturesPerShaderStage', defaultMin: 16, cap: 256 }),
-  Object.freeze({ name: 'maxSamplersPerShaderStage', defaultMin: 16, cap: 64 }),
-  Object.freeze({ name: 'maxStorageBuffersPerShaderStage', defaultMin: 8, cap: 32 }),
-  Object.freeze({ name: 'maxUniformBuffersPerShaderStage', defaultMin: 12, cap: 32 }),
-  Object.freeze({ name: 'maxStorageTexturesPerShaderStage', defaultMin: 4, cap: 16 }),
-  Object.freeze({ name: 'maxBindingsPerBindGroup', defaultMin: 1000, cap: 4096 }),
-  Object.freeze({ name: 'maxBufferSize', defaultMin: 256 * 1024 * 1024, cap: 1024 * 1024 * 1024 }),
-  Object.freeze({
-    name: 'maxStorageBufferBindingSize',
-    defaultMin: 128 * 1024 * 1024,
-    cap: 512 * 1024 * 1024,
-  }),
-  Object.freeze({ name: 'maxComputeWorkgroupStorageSize', defaultMin: 16384, cap: 65536 }),
-]);
-
-function selectSupportedAdapterLimits(adapter) {
-  if (!adapter || typeof adapter !== 'object') {
-    return {};
-  }
-  let limits;
-  try {
-    limits = adapter.limits;
-  } catch (_) {
-    return {};
-  }
-  if (!limits || typeof limits !== 'object') {
-    return {};
-  }
-  const requiredLimits = {};
-  for (let i = 0; i < OPTIONAL_ADAPTER_LIMIT_SPECS.length; i += 1) {
-    const { name, defaultMin, cap } = OPTIONAL_ADAPTER_LIMIT_SPECS[i];
-    let supported;
-    try {
-      supported = limits[name];
-    } catch (_) {
-      continue;
-    }
-    if (typeof supported !== 'number' || !Number.isFinite(supported)) {
-      continue;
-    }
-    const clamped = Math.min(Math.floor(supported), cap);
-    if (clamped > defaultMin) {
-      requiredLimits[name] = clamped;
-    }
-  }
-  return requiredLimits;
-}
-
-function deviceSupportsTimestampQuery(device) {
-  if (!device || typeof device !== 'object') {
-    return false;
-  }
-  const features = device.features;
-  if (!features || typeof features.has !== 'function') {
-    return false;
-  }
-  try {
-    if (!features.has('timestamp-query')) {
-      return false;
-    }
-  } catch (_) {
-    return false;
-  }
-  return typeof device.createQuerySet === 'function' && typeof device.createBuffer === 'function';
-}
-
-const SUBGROUPS_FEATURE_NAME = 'subgroups';
 const MAX_CACHED_VIEWS_PER_TEXTURE = 32;
 const MAX_CACHED_BIND_GROUPS = 512;
 
-function adapterSupportsSubgroups(adapterOrDevice) {
-  if (
-    !adapterOrDevice ||
-    typeof adapterOrDevice !== 'object' ||
-    !adapterOrDevice.features ||
-    typeof adapterOrDevice.features.has !== 'function'
-  ) {
-    return false;
-  }
-  try {
-    return Boolean(adapterOrDevice.features.has(SUBGROUPS_FEATURE_NAME));
-  } catch (_) {
-    return false;
-  }
-}
-
-function sanitizeSubgroupSize(value) {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
-    return null;
-  }
-  const floored = Math.floor(value);
-  return Number.isSafeInteger(floored) && floored > 0 ? floored : null;
-}
-
-function readSafeProp(obj, key) {
-  if (!obj || typeof obj !== 'object') {
-    return undefined;
-  }
-  try {
-    return obj[key];
-  } catch (_) {
-    return undefined;
-  }
-}
-
-function extractSubgroupCapabilities({
-  adapter = null,
-  device = null,
-  enabledFeatures = null,
-  gpuAdapter = null,
-  hasSubgroups = undefined,
-  subgroupMinSize = undefined,
-  subgroupMaxSize = undefined,
-} = {}) {
-  let resolvedHasSubgroups = false;
-  if (typeof hasSubgroups === 'boolean') {
-    resolvedHasSubgroups = hasSubgroups;
-  } else if (Array.isArray(enabledFeatures)) {
-    resolvedHasSubgroups = enabledFeatures.includes(SUBGROUPS_FEATURE_NAME);
-  } else if (adapterSupportsSubgroups(device)) {
-    resolvedHasSubgroups = true;
-  }
-
-  const deviceAdapterInfo = readSafeProp(device, 'adapterInfo');
-  const adapterInfo = readSafeProp(adapter, 'info');
-  const deviceLimits = readSafeProp(device, 'limits');
-  const adapterLimits = readSafeProp(adapter, 'limits');
-
-  const minCandidates = [
-    subgroupMinSize,
-    readSafeProp(deviceAdapterInfo, 'subgroupMinSize'),
-    readSafeProp(adapterInfo, 'subgroupMinSize'),
-    readSafeProp(gpuAdapter, 'subgroupMinSize'),
-    readSafeProp(deviceLimits, 'subgroupMinSize'),
-    readSafeProp(deviceLimits, 'minSubgroupSize'),
-    readSafeProp(adapterLimits, 'subgroupMinSize'),
-    readSafeProp(adapterLimits, 'minSubgroupSize'),
-  ];
-  let resolvedMinSize = null;
-  for (let i = 0; i < minCandidates.length; i += 1) {
-    const clean = sanitizeSubgroupSize(minCandidates[i]);
-    if (clean !== null) {
-      resolvedMinSize = clean;
-      break;
-    }
-  }
-
-  const maxCandidates = [
-    subgroupMaxSize,
-    readSafeProp(deviceAdapterInfo, 'subgroupMaxSize'),
-    readSafeProp(adapterInfo, 'subgroupMaxSize'),
-    readSafeProp(gpuAdapter, 'subgroupMaxSize'),
-    readSafeProp(deviceLimits, 'subgroupMaxSize'),
-    readSafeProp(deviceLimits, 'maxSubgroupSize'),
-    readSafeProp(adapterLimits, 'subgroupMaxSize'),
-    readSafeProp(adapterLimits, 'maxSubgroupSize'),
-  ];
-  let resolvedMaxSize = null;
-  for (let i = 0; i < maxCandidates.length; i += 1) {
-    const clean = sanitizeSubgroupSize(maxCandidates[i]);
-    if (clean !== null) {
-      resolvedMaxSize = clean;
-      break;
-    }
-  }
-
-  return {
-    hasSubgroups: Boolean(resolvedHasSubgroups),
-    subgroupMinSize: resolvedMinSize,
-    subgroupMaxSize: resolvedMaxSize,
-  };
-}
-
-/**
- * Request a GPUDevice from `adapter` using the optional feature / elevated limit negotiation
- * (including opportunistic `'subgroups'` when supported by `adapter.features`, with clean fallback
- * without `'subgroups'`, then features only, then a bare device). Shared by initial init and W100
- * device-loss recovery so a recovered device exposes the same capabilities.
- *
- * @param {GPUAdapter} adapter
- * @returns {Promise<{
- *   device: GPUDevice,
- *   enabledFeatures: string[],
- *   hasSubgroups: boolean,
- *   subgroupMinSize: number | null,
- *   subgroupMaxSize: number | null,
- * }>}
- */
-async function requestNegotiatedDevice(adapter) {
-  const baseFeatures = selectSupportedAdapterFeatures(adapter);
-  const adapterHasSubgroups = adapterSupportsSubgroups(adapter);
-  const requiredFeatures =
-    adapterHasSubgroups && !baseFeatures.includes(SUBGROUPS_FEATURE_NAME)
-      ? [...baseFeatures, SUBGROUPS_FEATURE_NAME]
-      : baseFeatures;
-  const requiredLimits = selectSupportedAdapterLimits(adapter);
-  const hasRequiredFeatures = requiredFeatures.length > 0;
-  const hasBaseFeatures = baseFeatures.length > 0;
-  const hasRequiredLimits = Object.keys(requiredLimits).length > 0;
-  let device;
-  let enabledFeatures = [];
-  if (hasRequiredFeatures || hasRequiredLimits) {
-    const deviceDesc = {};
-    if (hasRequiredFeatures) {
-      deviceDesc.requiredFeatures = requiredFeatures;
-    }
-    if (hasRequiredLimits) {
-      deviceDesc.requiredLimits = requiredLimits;
-    }
-    try {
-      device = await adapter.requestDevice(deviceDesc);
-      enabledFeatures = hasRequiredFeatures ? requiredFeatures.slice() : [];
-    } catch (_) {
-      let acquired = false;
-      if (adapterHasSubgroups) {
-        // Fallback 1: retry without `'subgroups'` while keeping all other negotiated features & limits.
-        const fallbackDesc = {};
-        if (hasBaseFeatures) {
-          fallbackDesc.requiredFeatures = baseFeatures;
-        }
-        if (hasRequiredLimits) {
-          fallbackDesc.requiredLimits = requiredLimits;
-        }
-        if (hasBaseFeatures || hasRequiredLimits) {
-          try {
-            device = await adapter.requestDevice(fallbackDesc);
-            enabledFeatures = hasBaseFeatures ? baseFeatures.slice() : [];
-            acquired = true;
-          } catch (_withoutSubgroupsErr) {
-            acquired = false;
-          }
-        }
-      }
-      if (!acquired) {
-        const retryFeatures = adapterHasSubgroups ? baseFeatures : requiredFeatures;
-        if (retryFeatures.length > 0 && hasRequiredLimits) {
-          try {
-            device = await adapter.requestDevice({ requiredFeatures: retryFeatures });
-            enabledFeatures = retryFeatures.slice();
-            acquired = true;
-          } catch (_featureErr) {
-            acquired = false;
-          }
-        }
-      }
-      if (!acquired) {
-        device = await adapter.requestDevice();
-        enabledFeatures = [];
-      }
-    }
-  } else {
-    device = await adapter.requestDevice();
-  }
-  if (device && device.features && typeof device.features.has === 'function') {
-    enabledFeatures = selectSupportedAdapterFeatures(device);
-    if (adapterSupportsSubgroups(device) && !enabledFeatures.includes(SUBGROUPS_FEATURE_NAME)) {
-      enabledFeatures.push(SUBGROUPS_FEATURE_NAME);
-    }
-  }
-  const subgroupCaps = extractSubgroupCapabilities({
-    adapter,
-    device,
-    enabledFeatures,
-  });
-  return {
-    device,
-    enabledFeatures,
-    hasSubgroups: subgroupCaps.hasSubgroups,
-    subgroupMinSize: subgroupCaps.subgroupMinSize,
-    subgroupMaxSize: subgroupCaps.subgroupMaxSize,
-  };
-}
-
 // W103 / Wave-5: concurrent create{Render,Compute}PipelineAsync compiles allowed in flight (async_pipeline_cache.js).
 const DEFAULT_MAX_CONCURRENT_PIPELINE_COMPILES = 2;
-
-// W104: live-resource replay log used to recreate guest GPU resources after device-loss recovery.
-// The guest never learns that the browser lost its GPUDevice, so every live resource creation
-// packet (and a bounded shadow of small/medium buffer contents) is kept and replayed in
-// dependency order on the recovered device.
-const REPLAY_SHADOW_BUFFER_MAX_BYTES = 2 * 1024 * 1024;
-const REPLAY_SHADOW_TOTAL_MAX_BYTES = 64 * 1024 * 1024;
-const REPLAY_LOG_MAX_ENTRIES = 262144;
-const REPLAY_LOG_MAX_BYTES = 256 * 1024 * 1024;
-const REPLAY_LOG_MAX_BIND_GROUPS = 65536;
-const REPLAY_ASYNC_CHUNK_SIZE = 24;
-const REPLAY_PHASE_COUNT = 5;
-
-// opcode -> [resource kind, replay phase (1 = leaf resources ... 5 = bind groups)]
-const REPLAY_CREATE_OPCODES = new Map([
-  [OPCODES.CREATE_BUFFER, ['buffer', 1]],
-  [OPCODES.CREATE_TEXTURE, ['texture', 1]],
-  [OPCODES.CREATE_TEXTURE2, ['texture', 1]],
-  [OPCODES.CREATE_SAMPLER, ['sampler', 1]],
-  [OPCODES.CREATE_SAMPLER2, ['sampler', 1]],
-  [OPCODES.CREATE_SHADER_MODULE, ['shaderModule', 1]],
-  [OPCODES.CREATE_BIND_GROUP_LAYOUT, ['bindGroupLayout', 2]],
-  [OPCODES.CREATE_PIPELINE_LAYOUT, ['pipelineLayout', 3]],
-  [OPCODES.CREATE_RENDER_PIPELINE, ['renderPipeline', 4]],
-  [OPCODES.CREATE_RENDER_PIPELINE2, ['renderPipeline', 4]],
-  [OPCODES.CREATE_COMPUTE_PIPELINE, ['computePipeline', 4]],
-  [OPCODES.CREATE_COMPUTE_PIPELINE2, ['computePipeline', 4]],
-  [OPCODES.CREATE_BIND_GROUP, ['bindGroup', 5]],
-  [OPCODES.CREATE_BIND_GROUP2, ['bindGroup', 5]],
-]);
-
-const REPLAY_RESOURCE_KINDS = Object.freeze([
-  'buffer',
-  'texture',
-  'sampler',
-  'shaderModule',
-  'bindGroupLayout',
-  'pipelineLayout',
-  'renderPipeline',
-  'computePipeline',
-  'bindGroup',
-]);
-
-// ABI v2 opcodes are only meaningful once the packet extension is installed.
-const REPLAY_EXTENSION_OPCODES = new Set([
-  OPCODES.CREATE_BIND_GROUP_LAYOUT,
-  OPCODES.CREATE_PIPELINE_LAYOUT,
-  OPCODES.CREATE_RENDER_PIPELINE2,
-  OPCODES.CREATE_COMPUTE_PIPELINE2,
-  OPCODES.CREATE_BIND_GROUP2,
-  OPCODES.CREATE_SAMPLER2,
-  OPCODES.CREATE_TEXTURE2,
-]);
-
-function resolvePositiveIntOption(value, fallback) {
-  return Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-// W100: bounded WebGPU device-loss recovery.
-const MAX_DEVICE_RECOVERY_ATTEMPTS = 3;
-const DEFAULT_DEVICE_RECOVERY_MIN_INTERVAL_MS = 1000;
-const DEVICE_LOST_ERROR_PATTERN =
-  /valid external instance reference no longer exists|instance (?:was |has been |is )?(?:lost|destroyed|dropped)|device (?:is |was |has been )?(?:lost|destroyed)/i;
-
-/**
- * True when `err` looks like a lost GPUDevice / torn-down WebGPU instance (`OperationError`,
- * `A valid external Instance reference no longer exists.`, `... device is lost`).
- *
- * @param {unknown} err
- * @returns {boolean}
- */
-function isDeviceLostError(err) {
-  if (err === null || err === undefined) {
-    return false;
-  }
-  let name = '';
-  let message = '';
-  try {
-    if (typeof err === 'object') {
-      name = typeof err.name === 'string' ? err.name : '';
-      message = typeof err.message === 'string' ? err.message : '';
-    } else if (typeof err === 'string') {
-      message = err;
-    }
-  } catch (_) {
-    return false;
-  }
-  return name === 'OperationError' || DEVICE_LOST_ERROR_PATTERN.test(message);
-}
-
-/**
- * Reduce a `GPUDeviceLostInfo` (`{ reason, message }`) to a sanitized single-line string.
- *
- * @param {unknown} info
- * @returns {string}
- */
-function sanitizeDeviceLostInfo(info) {
-  let reason = '';
-  let message = '';
-  try {
-    if (info && typeof info === 'object') {
-      reason = typeof info.reason === 'string' ? info.reason : '';
-      message = typeof info.message === 'string' ? info.message : '';
-    } else if (typeof info === 'string') {
-      message = info;
-    }
-  } catch (_) {
-    // Fall through with empty fields.
-  }
-  const safeReason = /^[A-Za-z_-]{1,32}$/.test(reason) ? reason : 'unknown';
-  return sanitizeGpuErrorDetail({
-    name: `DeviceLost(${safeReason})`,
-    message: message || 'device lost',
-  });
-}
 
 function resolveGpuRingBuffer(injectedCtor) {
   if (typeof injectedCtor === 'function') {
@@ -3060,66 +1311,6 @@ function resolveGpuRingBuffer(injectedCtor) {
     }
   }
   throw new Error('GpuRingBuffer unavailable; load ./gpu_ring.js or inject GpuRingBuffer');
-}
-
-const DEFAULT_FALLBACK_SAMPLER_DESCRIPTORS = Object.freeze({
-  filtering: Object.freeze({
-    label: 'fallback-sampler:filtering',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    addressModeW: 'clamp-to-edge',
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'linear',
-  }),
-  'non-filtering': Object.freeze({
-    label: 'fallback-sampler:non-filtering',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    addressModeW: 'clamp-to-edge',
-    magFilter: 'nearest',
-    minFilter: 'nearest',
-    mipmapFilter: 'nearest',
-  }),
-  comparison: Object.freeze({
-    label: 'fallback-sampler:comparison',
-    addressModeU: 'clamp-to-edge',
-    addressModeV: 'clamp-to-edge',
-    addressModeW: 'clamp-to-edge',
-    magFilter: 'linear',
-    minFilter: 'linear',
-    mipmapFilter: 'nearest',
-    compare: 'less-equal',
-  }),
-});
-
-function normalizeFallbackSamplerKind(kind) {
-  if (typeof kind !== 'string') {
-    return 'filtering';
-  }
-  const key = kind.trim().toLowerCase();
-  if (
-    key === 'non-filtering' ||
-    key === 'non_filtering' ||
-    key === 'nonfiltering' ||
-    key === 'point' ||
-    key === 'nearest' ||
-    key === 'nearest-clamp' ||
-    key === 'point-clamp'
-  ) {
-    return 'non-filtering';
-  }
-  if (
-    key === 'comparison' ||
-    key === 'compare' ||
-    key === 'shadow' ||
-    key === 'less-equal' ||
-    key === 'less_equal' ||
-    key === 'pcf'
-  ) {
-    return 'comparison';
-  }
-  return 'filtering';
 }
 
 function resolveMaxConcurrentCompilesOption(options) {
@@ -3381,6 +1572,29 @@ class WgpuCommandProcessor {
               format: this.format,
               width: this._viewportWidth,
               height: this._viewportHeight,
+            })
+          : null;
+    const FallbackShadersCtor =
+      typeof options.WgpuFallbackShaders === 'function'
+        ? options.WgpuFallbackShaders
+        : WgpuFallbackShaders;
+    this._fallbackShaders =
+      options.wgpuFallbackShaders && typeof options.wgpuFallbackShaders === 'object'
+        ? options.wgpuFallbackShaders
+        : typeof FallbackShadersCtor === 'function'
+          ? new FallbackShadersCtor()
+          : null;
+    const DeviceRecoveryCtor =
+      typeof options.WgpuDeviceRecovery === 'function'
+        ? options.WgpuDeviceRecovery
+        : WgpuDeviceRecovery;
+    this._deviceRecovery =
+      options.wgpuDeviceRecovery && typeof options.wgpuDeviceRecovery === 'object'
+        ? options.wgpuDeviceRecovery
+        : typeof DeviceRecoveryCtor === 'function'
+          ? new DeviceRecoveryCtor({
+              normalizeSwapchainAlphaMode,
+              configureCanvasContextWithCopySrc,
             })
           : null;
     this._wtParamsScratch = {
@@ -5076,361 +3290,47 @@ class WgpuCommandProcessor {
   }
 
   _ensureValidationErrorHooked() {
-    if (this._destroyed) {
-      return false;
-    }
-    if (this._swapchainValidationAttached) {
-      return true;
-    }
-    return this._hookDeviceUncapturedError(this.device);
+    return this._deviceRecovery.ensureValidationErrorHooked(this);
   }
 
-  /**
-   * Register a callback notified on every captured WebGPU validation/OOM/internal error.
-   * Returns an unsubscribe function.
-   *
-   * @param {(error: { seq: number, type: string, message: string, timestampMs: number }, totalCount: number) => void} callback
-   * @returns {() => void}
-   */
   addValidationErrorListener(callback) {
-    if (typeof callback !== 'function') {
-      throw new TypeError('addValidationErrorListener requires a callback function');
-    }
-    this._validationErrorCallbacks.add(callback);
-    this._ensureValidationErrorHooked();
-    return () => {
-      this._validationErrorCallbacks.delete(callback);
-      if (
-        this._validationErrorCallbacks.size === 0 &&
-        !this._captureValidationErrors &&
-        !this._swapchain
-      ) {
-        this._unhookDeviceUncapturedError();
-      }
-    };
+    return this._deviceRecovery.addValidationErrorListener(this, callback);
   }
 
-  /**
-   * Return shallow copies of captured sanitized WebGPU validation errors in the bounded history ring.
-   *
-   * @returns {Array<{ seq: number, type: string, message: string, timestampMs: number }>}
-   */
   getValidationErrors() {
-    return this._validationErrors.map((entry) => ({ ...entry }));
+    return this._deviceRecovery.getValidationErrors(this);
   }
 
-  /**
-   * Clear the bounded validation error history ring and deduplication table
-   * (monotonic counter stays intact).
-   */
   clearValidationErrors() {
-    this._validationErrors.length = 0;
-    this._validationErrorDedup.clear();
-    this._validationErrorPostedCount = 0;
+    return this._deviceRecovery.clearValidationErrors(this);
   }
 
   _unhookDeviceUncapturedError() {
-    const prevDevice = this._validationErrorHookedDevice;
-    const prevHandler = this._boundDeviceUncapturedErrorHandler;
-    this._validationErrorHookedDevice = null;
-    this._boundDeviceUncapturedErrorHandler = null;
-
-    if (
-      prevDevice &&
-      prevHandler &&
-      typeof prevDevice.removeEventListener === 'function'
-    ) {
-      try {
-        prevDevice.removeEventListener('uncapturederror', prevHandler);
-      } catch (_) {
-        // Ignore removal failures on torn-down or mock devices.
-      }
-    }
+    return this._deviceRecovery.unhookDeviceUncapturedError(this);
   }
 
   _hookDeviceUncapturedError(device) {
-    if (!device || typeof device !== 'object') {
-      this._unhookDeviceUncapturedError();
-      return false;
-    }
-    if (device === this._validationErrorHookedDevice && this._boundDeviceUncapturedErrorHandler) {
-      return true;
-    }
-    this._unhookDeviceUncapturedError();
-    if (typeof device.addEventListener !== 'function') {
-      return false;
-    }
-    const handler = (event) => {
-      if (this._destroyed || this.device !== device) {
-        return;
-      }
-      this._recordValidationError(event);
-    };
-    this._validationErrorHookedDevice = device;
-    this._boundDeviceUncapturedErrorHandler = handler;
-    device.addEventListener('uncapturederror', handler);
-    return true;
+    return this._deviceRecovery.hookDeviceUncapturedError(this, device);
   }
 
   _unhookSwapchainValidation() {
-    const prevSwapchain = this._swapchain;
-    if (prevSwapchain && this._swapchainValidationAttached) {
-      if (
-        '_onValidationError' in prevSwapchain &&
-        prevSwapchain._onValidationError === this._swapchainWrappedOnValidationError
-      ) {
-        prevSwapchain._onValidationError = this._swapchainOriginalOnValidationError;
-      }
-    }
-    this._swapchainValidationAttached = false;
-    this._swapchainOriginalOnValidationError = null;
-    this._swapchainWrappedOnValidationError = null;
+    return this._deviceRecovery.unhookSwapchainValidation(this);
   }
 
-  /**
-   * Bind a WgpuSwapchain to this processor and wire its `onValidationError` hook without
-   * double-hooking `device.addEventListener('uncapturederror', ...)`.
-   *
-   * @param {object | null | undefined} swapchain
-   * @param {{ owned?: boolean }} [opts]
-   */
   attachSwapchain(swapchain, opts = {}) {
-    this._unhookSwapchainValidation();
-    this._unhookDeviceUncapturedError();
-
-    if (!swapchain || typeof swapchain !== 'object') {
-      this._swapchain = null;
-      this._ownsSwapchain = false;
-      if (this._captureValidationErrors || this._validationErrorCallbacks.size > 0) {
-        this._hookDeviceUncapturedError(this.device);
-      }
-      return null;
-    }
-
-    this._swapchain = swapchain;
-    this._ownsSwapchain = Boolean(opts && opts.owned);
-
-    if (!this.device && swapchain.device) {
-      this.device = swapchain.device;
-    }
-    if (!this.ctx && swapchain.context) {
-      this.ctx = swapchain.context;
-    }
-
-    if ('_onValidationError' in swapchain) {
-      const prevCb =
-        typeof swapchain._onValidationError === 'function' ? swapchain._onValidationError : null;
-      const wrappedCb = (record) => {
-        if (prevCb) {
-          try {
-            prevCb(record);
-          } catch (_) {
-            // Isolate prior callback failures.
-          }
-        }
-        this._recordValidationError(record);
-      };
-      swapchain._onValidationError = wrappedCb;
-      this._swapchainOriginalOnValidationError = prevCb;
-      this._swapchainWrappedOnValidationError = wrappedCb;
-      this._swapchainValidationAttached = true;
-
-      // If a custom mock swapchain exposes `_onValidationError` without hooking the device itself,
-      // fall back to attaching directly on `device`.
-      const swapchainHookedDevice =
-        swapchain._errorHookedDevice === this.device ||
-        typeof swapchain._hookUncapturedError === 'function';
-      if (!swapchainHookedDevice) {
-        this._hookDeviceUncapturedError(this.device);
-      }
-    } else if (typeof swapchain.setOnValidationError === 'function') {
-      swapchain.setOnValidationError((record) => {
-        this._recordValidationError(record);
-      });
-      this._swapchainValidationAttached = true;
-    } else {
-      this._hookDeviceUncapturedError(this.device);
-    }
-
-    if (
-      this._displayBounds !== null &&
-      !swapchain.isDestroyed &&
-      typeof swapchain.setDisplayBounds === 'function'
-    ) {
-      try {
-        swapchain.setDisplayBounds(this._displayBounds);
-      } catch (_) {
-        // Non-fatal: ignore custom mock swapchain display bounds errors.
-      }
-    }
-
-    return this._swapchain;
+    return this._deviceRecovery.attachSwapchain(this, swapchain, opts);
   }
 
-  /**
-   * Bind a newly acquired or recovered GPUDevice and re-attach live validation error capture.
-   *
-   * @param {GPUDevice} newDevice
-   * @param {{ format?: string, recoverSwapchain?: boolean }} [opts]
-   */
   bindDevice(newDevice, opts = {}) {
-    if (this._destroyed) {
-      throw new Error('WgpuCommandProcessor has been destroyed');
-    }
-    this.device = newDevice;
-    if (opts && typeof opts.format === 'string' && opts.format.length > 0) {
-      this.format = opts.format;
-      this._syncBinkPresentationFormat(this.format);
-    }
-    if (this.asyncPipelineCache && this.asyncPipelineCache.device !== newDevice) {
-      this._resetAsyncPipelineCache(newDevice);
-    }
-    this._specializedFallbackPipelines.clear();
-    this._specializedFallbackBindGroups.clear();
-
-    if (
-      this._swapchain &&
-      !this._swapchain.isDestroyed &&
-      typeof this._swapchain.recover === 'function' &&
-      opts.recoverSwapchain !== false
-    ) {
-      this._swapchain.recover(newDevice, opts.format);
-      if (!this._swapchainValidationAttached && (this._captureValidationErrors || this._validationErrorCallbacks.size > 0)) {
-        this._hookDeviceUncapturedError(newDevice);
-      }
-    } else if (this._captureValidationErrors || this._validationErrorCallbacks.size > 0) {
-      this._hookDeviceUncapturedError(newDevice);
-    } else {
-      this._unhookDeviceUncapturedError();
-    }
+    return this._deviceRecovery.bindDevice(this, newDevice, opts);
   }
 
   _recordValidationError(eventOrRecord) {
-    if (this._destroyed) {
-      return null;
-    }
-    const rawError =
-      eventOrRecord && typeof eventOrRecord === 'object' && 'error' in eventOrRecord
-        ? eventOrRecord.error
-        : eventOrRecord;
-    const type = normalizeValidationErrorType(rawError, eventOrRecord);
-
-    let rawMessage = '';
-    if (rawError && typeof rawError === 'object' && typeof rawError.message === 'string') {
-      rawMessage = rawError.message;
-    } else if (
-      eventOrRecord &&
-      typeof eventOrRecord === 'object' &&
-      typeof eventOrRecord.message === 'string'
-    ) {
-      rawMessage = eventOrRecord.message;
-    } else if (typeof rawError === 'string') {
-      rawMessage = rawError;
-    } else if (rawError !== null && rawError !== undefined) {
-      rawMessage = String(rawError);
-    }
-
-    const message = sanitizeValidationErrorMessage(rawMessage);
-    let timestampMs;
-    if (
-      rawError &&
-      typeof rawError === 'object' &&
-      typeof rawError.timestampMs === 'number' &&
-      Number.isFinite(rawError.timestampMs)
-    ) {
-      timestampMs = rawError.timestampMs;
-    } else if (
-      eventOrRecord &&
-      typeof eventOrRecord === 'object' &&
-      typeof eventOrRecord.timestampMs === 'number' &&
-      Number.isFinite(eventOrRecord.timestampMs)
-    ) {
-      timestampMs = eventOrRecord.timestampMs;
-    } else {
-      const nowVal = this._validationNow();
-      timestampMs = typeof nowVal === 'number' && Number.isFinite(nowVal) ? nowVal : Date.now();
-    }
-
-    this._validationErrorCount += 1;
-
-    const dedupKey = `${type}|${message}`;
-    const existingDedup = this._validationErrorDedup.get(dedupKey);
-    if (existingDedup) {
-      existingDedup.count += 1;
-      this._validationErrorSuppressedCount += 1;
-      return null;
-    }
-
-    if (this._validationErrorPostedCount >= this._maxValidationErrorPosts) {
-      if (this._validationErrorDedup.size < MAX_VALIDATION_ERROR_DEDUP_ENTRIES) {
-        this._validationErrorDedup.set(dedupKey, { count: 1, seq: 0, capped: true });
-      }
-      this._validationErrorSuppressedCount += 1;
-      return null;
-    }
-
-    this._validationErrorSeq += 1;
-    this._validationErrorPostedCount += 1;
-    if (this._validationErrorDedup.size >= MAX_VALIDATION_ERROR_DEDUP_ENTRIES) {
-      const oldestKey = this._validationErrorDedup.keys().next().value;
-      if (oldestKey !== undefined) {
-        this._validationErrorDedup.delete(oldestKey);
-      }
-    }
-    this._validationErrorDedup.set(dedupKey, { count: 1, seq: this._validationErrorSeq });
-
-    const record = {
-      seq: this._validationErrorSeq,
-      type,
-      message,
-      timestampMs,
-    };
-
-    this._validationErrors.push(record);
-    if (this._validationErrors.length > this._maxValidationErrorHistory) {
-      this._validationErrors.shift();
-    }
-
-    const totalCount = this._validationErrorCount;
-    for (const cb of Array.from(this._validationErrorCallbacks)) {
-      try {
-        cb({ ...record }, totalCount);
-      } catch (_) {
-        // Isolate callback failures so validation error reporting never crashes the worker.
-      }
-    }
-
-    return { ...record };
+    return this._deviceRecovery.recordValidationError(this, eventOrRecord);
   }
 
   _recordOpValidationError(operation, errOrMessage, errorType = 'validation') {
-    if (this._destroyed) {
-      return null;
-    }
-    const opPrefix = typeof operation === 'string' && operation.length > 0 ? operation : 'WebGPU';
-    let detail;
-    if (errOrMessage && typeof errOrMessage === 'object' && typeof errOrMessage.message === 'string') {
-      detail = errOrMessage.message;
-    } else if (typeof errOrMessage === 'string') {
-      detail = errOrMessage;
-    } else if (errOrMessage !== null && errOrMessage !== undefined) {
-      detail = String(errOrMessage);
-    } else {
-      detail = 'operation failed';
-    }
-    const trimmed = detail.trim();
-    const message =
-      trimmed.length === 0
-        ? `${opPrefix}: operation failed`
-        : trimmed.toLowerCase().startsWith(`${opPrefix.toLowerCase()}:`)
-          ? trimmed
-          : `${opPrefix}: ${trimmed}`;
-    return this._recordValidationError({
-      error: {
-        type: errorType,
-        message,
-      },
-    });
+    return this._deviceRecovery.recordOpValidationError(this, operation, errOrMessage, errorType);
   }
 
   _getRenderStateExtension() {
@@ -5474,506 +3374,56 @@ class WgpuCommandProcessor {
     return this._swapchainViewFormat || this.format;
   }
 
-  /**
-   * Select a G34 fallback shader profile for a draw state (`fullscreen_triangle_cbv`,
-   * `textured_quad_24b`, or `default`).
-   */
   selectFallbackShaderProfile(drawState) {
     return selectFallbackShaderProfile(drawState);
   }
 
-  /**
-   * Set or clear an explicit draw-state hint used for subsequent missing-shader resolutions.
-   *
-   * @param {object | null | undefined} drawState
-   */
   setFallbackDrawContext(drawState) {
-    this._explicitFallbackDrawContext =
-      drawState && typeof drawState === 'object' ? { ...drawState } : null;
+    return this._fallbackShaders.setFallbackDrawContext(this, drawState);
   }
 
-  /**
-   * Resolve a missing/untranslatable shader hash via `shaderFallbackRouter` using the detected
-   * Frame-1 fallback profile, remaining 100% compatible with legacy 2-arg routers.
-   *
-   * @param {bigint | string | number} hash
-   * @param {number | string} stage
-   * @param {object | string | null | undefined} [drawStateOrOptions]
-   */
   resolveFallbackShader(hash, stage, drawStateOrOptions) {
-    if (!this.shaderFallbackRouter || typeof this.shaderFallbackRouter.resolve !== 'function') {
-      return null;
-    }
-    const stageName =
-      typeof stage === 'number' ? stageCodeToName(stage) || 'vertex' : String(stage || 'vertex');
-    let profile = this._defaultFallbackProfile;
-    if (typeof drawStateOrOptions === 'string') {
-      profile = normalizeFallbackProfileName(drawStateOrOptions);
-    } else if (drawStateOrOptions && typeof drawStateOrOptions === 'object') {
-      if (typeof drawStateOrOptions.profile === 'string') {
-        profile = normalizeFallbackProfileName(drawStateOrOptions.profile);
-      } else {
-        profile = selectFallbackShaderProfile(drawStateOrOptions);
-      }
-    } else if (this._explicitFallbackDrawContext) {
-      profile = selectFallbackShaderProfile(this._explicitFallbackDrawContext);
-    }
-
-    const big = normalizeShaderHashBigInt(hash);
-    const lookupHashHex = big !== null ? formatShaderHashHex(big) : String(hash);
-    const resolved = callFallbackRouterResolve(
-      this.shaderFallbackRouter,
-      lookupHashHex,
-      stageName,
-      profile
-    );
-    if (resolved && resolved.source === 'builtin') {
-      const effectiveProfile = normalizeFallbackProfileName(resolved.profile || profile);
-      this._recordFallbackProfileUsage(effectiveProfile);
-      resolved.profile = effectiveProfile;
-    }
-    return resolved;
+    return this._fallbackShaders.resolveFallbackShader(this, hash, stage, drawStateOrOptions);
   }
 
   _recordFallbackProfileUsage(profile) {
-    const canonical = normalizeFallbackProfileName(profile);
-    this._fallbackProfileCounts[canonical] = (this._fallbackProfileCounts[canonical] || 0) + 1;
-    this._lastFallbackProfile = canonical;
+    return this._fallbackShaders.recordFallbackProfileUsage(this, profile);
   }
 
   _invalidateSpecializedPipelinesFor(pipelineId) {
-    if (
-      this._specializedFallbackPipelines.size === 0 &&
-      this._specializedFallbackBindGroups.size === 0
-    ) {
-      return;
-    }
-    const prefix = `${pipelineId}|`;
-    if (this._specializedFallbackPipelines.size > 0) {
-      for (const key of this._specializedFallbackPipelines.keys()) {
-        if (key.startsWith(prefix)) {
-          this._specializedFallbackPipelines.delete(key);
-        }
-      }
-    }
-    if (this._specializedFallbackBindGroups.size > 0) {
-      for (const key of this._specializedFallbackBindGroups.keys()) {
-        if (key.startsWith(prefix)) {
-          this._specializedFallbackBindGroups.delete(key);
-        }
-      }
-    }
+    return this._fallbackShaders.invalidateSpecializedPipelinesFor(this, pipelineId);
   }
 
   _invalidateSpecializedBindGroupsFor(bindGroupId) {
-    if (this._specializedFallbackBindGroups.size === 0) {
-      return;
-    }
-    const suffix = `|${bindGroupId}`;
-    for (const key of this._specializedFallbackBindGroups.keys()) {
-      if (key.endsWith(suffix)) {
-        this._specializedFallbackBindGroups.delete(key);
-      }
-    }
+    return this._fallbackShaders.invalidateSpecializedBindGroupsFor(this, bindGroupId);
   }
 
-  /**
-   * W346: Lazily scan the active command buffer for fallback shader profile hints only when
-   * a `CreateShaderModule` packet actually misses the WGSL pack and needs fallback routing.
-   */
   _ensureCommandStreamFallbackProfiles() {
-    if (!this._pendingCommandStreamScanned) {
-      this._pendingCommandStreamScanned = true;
-      const view = this._pendingCommandStreamView;
-      if (view) {
-        this._pendingCommandStreamShaderProfiles = this._scanCommandBufferFallbackProfiles(
-          view,
-          this._pendingCommandStreamStartOffset,
-          this._pendingCommandStreamEndOffset
-        );
-      }
-    }
-    return this._pendingCommandStreamShaderProfiles;
+    return this._fallbackShaders.ensureCommandStreamFallbackProfiles(this);
   }
 
   _scanCommandBufferFallbackProfiles(view, startOffset = 0, endOffset = view.byteLength) {
-    if (!this.shaderFallbackRouter || typeof this.shaderFallbackRouter.resolve !== 'function') {
-      return null;
-    }
-    this._fallbackProfileScanCount += 1;
-
-    const localPipelines = new Map();
-    const localBindGroups = new Map();
-    const shaderProfileHints = new Map();
-
-    let activePipelineId = null;
-    const boundBindGroups = new Map();
-    const boundVertexBuffers = new Map();
-
-    const recordHint = (shaderId, profile) => {
-      if (!shaderId || profile === FALLBACK_PROFILE.DEFAULT) {
-        return;
-      }
-      const existing = shaderProfileHints.get(shaderId);
-      if (!existing || existing === FALLBACK_PROFILE.DEFAULT) {
-        shaderProfileHints.set(shaderId, profile);
-      }
-    };
-
-    const limit = Math.min(view.byteLength, endOffset);
-    let offset = startOffset;
-    while (offset + 8 <= limit) {
-      const opcode = view.getUint16(offset, true);
-      const payloadBytes = view.getUint32(offset + 4, true);
-      const payloadOffset = offset + 8;
-      if (payloadOffset + payloadBytes > limit) break;
-
-      switch (opcode) {
-        case OPCODES.BEGIN_FRAME:
-        case OPCODES.PRESENT:
-          activePipelineId = null;
-          boundBindGroups.clear();
-          boundVertexBuffers.clear();
-          break;
-        case OPCODES.CREATE_RENDER_PIPELINE:
-          if (payloadBytes >= 24) {
-            const pipeId = view.getUint32(payloadOffset, true);
-            const vsShaderId = view.getUint32(payloadOffset + 4, true);
-            const fsShaderId = view.getUint32(payloadOffset + 8, true);
-            const vertexStride = view.getUint32(payloadOffset + 12, true);
-            localPipelines.set(pipeId, { vsShaderId, fsShaderId, vertexStride });
-          }
-          break;
-        case OPCODES.CREATE_BIND_GROUP:
-          if (payloadBytes >= 16) {
-            const bgId = view.getUint32(payloadOffset, true);
-            const entryCount = view.getUint32(payloadOffset + 12, true);
-            if (16 + entryCount * 32 <= payloadBytes) {
-              let hasCbv = false;
-              let hasTexture = false;
-              let hasSampler = false;
-              for (let i = 0; i < entryCount; i += 1) {
-                const entryOffset = payloadOffset + 16 + i * 32;
-                const resourceType = view.getUint32(entryOffset + 4, true);
-                if (resourceType === BIND_RESOURCE_TYPE.BUFFER) {
-                  hasCbv = true;
-                } else if (resourceType === BIND_RESOURCE_TYPE.TEXTURE_VIEW) {
-                  hasTexture = true;
-                } else if (resourceType === BIND_RESOURCE_TYPE.SAMPLER) {
-                  hasSampler = true;
-                }
-              }
-              localBindGroups.set(bgId, { hasCbv, hasTexture, hasSampler });
-            }
-          }
-          break;
-        case OPCODES.SET_PIPELINE:
-          if (payloadBytes >= 4) {
-            activePipelineId = view.getUint32(payloadOffset, true);
-          }
-          break;
-        case OPCODES.SET_BIND_GROUP:
-          if (payloadBytes >= 8) {
-            const groupIndex = view.getUint32(payloadOffset, true);
-            const bgId = view.getUint32(payloadOffset + 4, true);
-            const bgMeta =
-              localBindGroups.get(bgId) ||
-              this._bindGroupMeta.get(bgId) ||
-              this.bindGroups.get(bgId) ||
-              null;
-            if (bgMeta) {
-              boundBindGroups.set(groupIndex, bgMeta);
-            }
-          }
-          break;
-        case OPCODES.SET_VERTEX_BUFFER:
-          if (payloadBytes >= 16) {
-            const slot = view.getUint32(payloadOffset, true);
-            const bufferId = view.getUint32(payloadOffset + 4, true);
-            const existingBuf = this.buffers.get(bufferId);
-            boundVertexBuffers.set(slot, {
-              bufferId,
-              stride:
-                existingBuf && typeof existingBuf.stride === 'number'
-                  ? existingBuf.stride
-                  : existingBuf && typeof existingBuf.arrayStride === 'number'
-                    ? existingBuf.arrayStride
-                    : undefined,
-            });
-          }
-          break;
-        case OPCODES.DRAW:
-        case OPCODES.DRAW_INDEXED: {
-          const minBytes = opcode === OPCODES.DRAW ? 16 : 20;
-          if (payloadBytes >= minBytes && activePipelineId !== null) {
-            const vertexCount = view.getUint32(payloadOffset, true);
-            const instanceCount = view.getUint32(payloadOffset + 4, true);
-            const pipeMeta =
-              localPipelines.get(activePipelineId) || this._pipelineMeta.get(activePipelineId);
-            if (pipeMeta) {
-              const profile = selectFallbackShaderProfile({
-                vertexCount,
-                instanceCount,
-                vertexStride: pipeMeta.vertexStride || 0,
-                bindGroups: boundBindGroups,
-                vertexBuffers: boundVertexBuffers,
-              });
-              if (profile !== FALLBACK_PROFILE.DEFAULT) {
-                recordHint(pipeMeta.vsShaderId, profile);
-                if (pipeMeta.fsShaderId) {
-                  recordHint(pipeMeta.fsShaderId, profile);
-                }
-              }
-            }
-          }
-          break;
-        }
-        default:
-          break;
-      }
-
-      offset = payloadOffset + payloadBytes;
-    }
-
-    return shaderProfileHints.size > 0 ? shaderProfileHints : null;
+    return this._fallbackShaders.scanCommandBufferFallbackProfiles(
+      this,
+      view,
+      startOffset,
+      endOffset
+    );
   }
 
   _getOrCreateSpecializedFallbackPipeline(pipeMeta, profile) {
-    if (
-      !pipeMeta ||
-      !this.device ||
-      !this.shaderFallbackRouter ||
-      typeof this.shaderFallbackRouter.resolve !== 'function'
-    ) {
-      return null;
-    }
-    const canonicalProfile = normalizeFallbackProfileName(profile);
-    if (
-      canonicalProfile === FALLBACK_PROFILE.DEFAULT ||
-      canonicalProfile === pipeMeta.fallbackProfile
-    ) {
-      return null;
-    }
-
-    const cacheKey = `${pipeMeta.id}|${canonicalProfile}`;
-    if (this._specializedFallbackPipelines.has(cacheKey)) {
-      const hit = this._specializedFallbackPipelines.get(cacheKey);
-      this._specializedFallbackPipelines.delete(cacheKey);
-      this._specializedFallbackPipelines.set(cacheKey, hit);
-      return hit;
-    }
-
-    const vsOrig = this.ensureShaderModule(pipeMeta.vsShaderId);
-    const fsOrig = pipeMeta.fsShaderId ? this.ensureShaderModule(pipeMeta.fsShaderId) : null;
-    if (!vsOrig) {
-      return null;
-    }
-
-    const getOrCreateFallbackStageModule = (stageKey, code) => {
-      const modKey = `${stageKey}:${canonicalProfile}`;
-      const cachedMod = this._specializedFallbackShaderModules.get(modKey);
-      if (cachedMod && cachedMod.code === code) {
-        return cachedMod.module;
-      }
-      const stallStartMs = this._gpuStallWarnMs > 0 ? this._getNowMs() : 0;
-      const mod = this.device.createShaderModule({ code });
-      if (this._gpuStallWarnMs > 0) {
-        this._maybeWarnGpuStall('createShaderModule', stallStartMs, modKey);
-      }
-      this._specializedFallbackShaderModules.set(modKey, { code, module: mod });
-      return mod;
-    };
-
-    let vsModule = vsOrig.module;
-    let vsEntryPoint = vsOrig.entryPoint || 'vs_main';
-    let changed = false;
-
-    if (vsOrig.source === 'builtin') {
-      const vsHash = vsOrig.requestedHash || vsOrig.hashHex || fnv1a64Hex(`empty:vertex:${pipeMeta.vsShaderId}`);
-      const resolvedVs = callFallbackRouterResolve(
-        this.shaderFallbackRouter,
-        vsHash,
-        'vertex',
-        canonicalProfile
-      );
-      if (resolvedVs && typeof resolvedVs.wgsl === 'string' && resolvedVs.wgsl.length > 0) {
-        if (resolvedVs.wgsl !== vsOrig.code) {
-          const vsCode = applyRtBvhPreludeIfNeeded(resolvedVs.wgsl);
-          vsModule = getOrCreateFallbackStageModule('vertex', vsCode);
-          vsEntryPoint = resolvedVs.entryPoint || extractWgslEntryPoint(vsCode, SHADER_STAGE.VERTEX) || 'vs_main';
-          changed = true;
-        }
-        this._recordFallbackProfileUsage(resolvedVs.profile || canonicalProfile);
-      }
-    }
-
-    let fsModule = fsOrig ? fsOrig.module : null;
-    let fsEntryPoint = fsOrig ? fsOrig.entryPoint || 'fs_main' : 'fs_main';
-
-    if (fsOrig && fsOrig.source === 'builtin') {
-      const fsHash = fsOrig.requestedHash || fsOrig.hashHex || fnv1a64Hex(`empty:fragment:${pipeMeta.fsShaderId}`);
-      const resolvedFs = callFallbackRouterResolve(
-        this.shaderFallbackRouter,
-        fsHash,
-        'fragment',
-        canonicalProfile
-      );
-      if (resolvedFs && typeof resolvedFs.wgsl === 'string' && resolvedFs.wgsl.length > 0) {
-        if (resolvedFs.wgsl !== fsOrig.code) {
-          const fsCode = applyRtBvhPreludeIfNeeded(resolvedFs.wgsl);
-          fsModule = getOrCreateFallbackStageModule('fragment', fsCode);
-          fsEntryPoint = resolvedFs.entryPoint || extractWgslEntryPoint(fsCode, SHADER_STAGE.FRAGMENT) || 'fs_main';
-          changed = true;
-        }
-        this._recordFallbackProfileUsage(resolvedFs.profile || canonicalProfile);
-      }
-    }
-
-    if (!changed) {
-      const existing = this.pipelines.get(pipeMeta.id) || null;
-      const entry = { pipeline: existing, profile: canonicalProfile, changed: false };
-      if (this._specializedFallbackPipelines.size >= MAX_SPECIALIZED_FALLBACK_PIPELINES) {
-        const oldestKey = this._specializedFallbackPipelines.keys().next().value;
-        if (oldestKey !== undefined) {
-          this._specializedFallbackPipelines.delete(oldestKey);
-        }
-      }
-      this._specializedFallbackPipelines.set(cacheKey, entry);
-      return entry;
-    }
-
-    let vertexBuffers = [];
-    if (canonicalProfile === FALLBACK_PROFILE.SPLASH_RECT_24B) {
-      vertexBuffers = [
-        {
-          arrayStride: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.arrayStride,
-          stepMode: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.stepMode,
-          attributes: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.attributes.map((a) => ({ ...a })),
-        },
-      ];
-    } else if (canonicalProfile === FALLBACK_PROFILE.TEXTURED_QUAD_24B) {
-      vertexBuffers = [
-        {
-          arrayStride: FALLBACK_VERTEX_LAYOUT_24B.arrayStride,
-          stepMode: FALLBACK_VERTEX_LAYOUT_24B.stepMode,
-          attributes: FALLBACK_VERTEX_LAYOUT_24B.attributes.map((a) => ({ ...a })),
-        },
-      ];
-    } else if (canonicalProfile === FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV) {
-      vertexBuffers = [];
-    }
-
-    const topology = pipeMeta.topology || 'triangle-list';
-    const targetFormat = this._getRenderTargetFormat();
-    const descriptor = {
-      layout: 'auto',
-      vertex: {
-        module: vsModule,
-        entryPoint: vsEntryPoint,
-        buffers: vertexBuffers,
-      },
-      primitive: {
-        topology,
-      },
-    };
-    if (fsOrig && fsModule) {
-      descriptor.fragment = {
-        module: fsModule,
-        entryPoint: fsEntryPoint,
-        targets: [{ format: targetFormat }],
-      };
-    }
-
-    const allBuiltinStages =
-      vsOrig.source === 'builtin' && (!fsOrig || fsOrig.source === 'builtin');
-    const specFastKey = allBuiltinStages
-      ? `spec:${canonicalProfile}:${topology}:${fsOrig ? targetFormat : 'none'}`
-      : `spec:${pipeMeta.id}:${canonicalProfile}:${topology}:${fsOrig ? targetFormat : 'none'}`;
-    let pipeline;
-    const pipeStallStartMs = this._gpuStallWarnMs > 0 ? this._getNowMs() : 0;
-    if (this.pipelineCache && typeof this.pipelineCache.getFastRenderPipeline === 'function') {
-      pipeline = this.pipelineCache.getFastRenderPipeline(specFastKey, descriptor);
-    } else if (
-      this.pipelineCache &&
-      typeof this.pipelineCache.getOrCreateRenderPipeline === 'function'
-    ) {
-      pipeline = this.pipelineCache.getOrCreateRenderPipeline(descriptor, specFastKey);
-    } else {
-      pipeline = this.device.createRenderPipeline(descriptor);
-    }
-    if (this._gpuStallWarnMs > 0) {
-      const shaderTag = vsOrig.requestedHash || vsOrig.hashHex || specFastKey;
-      this._maybeWarnGpuStall('createRenderPipeline', pipeStallStartMs, shaderTag);
-    }
-    if (!pipeline) {
-      return null;
-    }
-    const entry = { pipeline, profile: canonicalProfile, changed: true };
-    if (this._specializedFallbackPipelines.size >= MAX_SPECIALIZED_FALLBACK_PIPELINES) {
-      const oldestKey = this._specializedFallbackPipelines.keys().next().value;
-      if (oldestKey !== undefined) {
-        this._specializedFallbackPipelines.delete(oldestKey);
-      }
-    }
-    this._specializedFallbackPipelines.set(cacheKey, entry);
-    return entry;
+    return this._fallbackShaders.getOrCreateSpecializedFallbackPipeline(this, pipeMeta, profile);
   }
 
   _getOrCreateSpecializedBindGroup(pipeId, profile, specPipeline, groupIndex, bgMeta) {
-    if (
-      !specPipeline ||
-      !bgMeta ||
-      !Array.isArray(bgMeta.entries) ||
-      typeof specPipeline.getBindGroupLayout !== 'function' ||
-      !this.device ||
-      typeof this.device.createBindGroup !== 'function'
-    ) {
-      return null;
-    }
-    const key = `${pipeId}|${profile}|${bgMeta.id}`;
-    if (this._specializedFallbackBindGroups.has(key)) {
-      const hit = this._specializedFallbackBindGroups.get(key);
-      this._specializedFallbackBindGroups.delete(key);
-      this._specializedFallbackBindGroups.set(key, hit);
-      return hit;
-    }
-    try {
-      const layout = specPipeline.getBindGroupLayout(groupIndex);
-      if (!layout) {
-        return null;
-      }
-      let entries = bgMeta.entries;
-      if (
-        (profile === FALLBACK_PROFILE.TEXTURED_QUAD_24B ||
-          profile === FALLBACK_PROFILE.SPLASH_RECT_24B) &&
-        groupIndex === 0 &&
-        !bgMeta.hasSampler &&
-        typeof this.device.createSampler === 'function'
-      ) {
-        const samplerBinding = profile === FALLBACK_PROFILE.SPLASH_RECT_24B ? 2 : 1;
-        const synth = this.synthesizeFallbackSamplerEntries(
-          [{ binding: samplerBinding, sampler: { type: 'filtering' } }],
-          entries
-        );
-        if (synth && Array.isArray(synth.entries)) {
-          entries = synth.entries;
-        }
-      }
-      const bg = this.device.createBindGroup({
-        layout,
-        entries,
-      });
-      if (this._specializedFallbackBindGroups.size >= MAX_SPECIALIZED_FALLBACK_BIND_GROUPS) {
-        const oldestKey = this._specializedFallbackBindGroups.keys().next().value;
-        if (oldestKey !== undefined) {
-          this._specializedFallbackBindGroups.delete(oldestKey);
-        }
-      }
-      this._specializedFallbackBindGroups.set(key, bg);
-      return bg;
-    } catch (_) {
-      return null;
-    }
+    return this._fallbackShaders.getOrCreateSpecializedBindGroup(
+      this,
+      pipeId,
+      profile,
+      specPipeline,
+      groupIndex,
+      bgMeta
+    );
   }
 
   _getNowMs() {
@@ -6725,123 +4175,23 @@ class WgpuCommandProcessor {
    * @returns {boolean}
    */
   _hookDeviceLost(device) {
-    if (!device || typeof device !== 'object' || device === this._deviceLostHookedDevice) {
-      return false;
-    }
-    let lost;
-    try {
-      lost = device.lost;
-    } catch (_) {
-      return false;
-    }
-    if (!lost || typeof lost.then !== 'function') {
-      return false;
-    }
-    this._deviceLostHookedDevice = device;
-    const generation = this._deviceGeneration;
-    try {
-      Promise.resolve(lost).then(
-        (info) => {
-          this._handleDeviceLostInfo(info, device, generation);
-        },
-        () => {
-          // A rejected `lost` promise carries no actionable information.
-        }
-      );
-    } catch (_) {
-      return false;
-    }
-    return true;
+    return this._deviceRecovery.hookDeviceLost(this, device);
   }
 
   _handleDeviceLostInfo(info, device, generation) {
-    if (this._destroyed || generation !== this._deviceGeneration || this.device !== device) {
-      return;
-    }
-    let reason = null;
-    try {
-      reason = info && typeof info === 'object' ? info.reason : null;
-    } catch (_) {
-      reason = null;
-    }
-    if (reason === 'destroyed') {
-      // `device.destroy()` was called intentionally by the host; do not recover.
-      return;
-    }
-    this._signalDeviceLost(sanitizeDeviceLostInfo(info), 'device.lost');
+    return this._deviceRecovery.handleDeviceLostInfo(this, info, device, generation);
   }
 
-  /**
-   * W100: signal device loss when `err` is a torn-down instance / lost device error.
-   *
-   * @param {unknown} err
-   * @param {string} source
-   * @returns {boolean}
-   */
   _maybeSignalDeviceLostFromError(err, source) {
-    try {
-      if (!isDeviceLostError(err)) {
-        return false;
-      }
-      return this._signalDeviceLost(sanitizeGpuErrorDetail(err), source);
-    } catch (_) {
-      return false;
-    }
+    return this._deviceRecovery.maybeSignalDeviceLostFromError(this, err, source);
   }
 
-  /**
-   * W100: record a device loss (counted once per device generation) and notify the registered
-   * device-loss listener (the worker handler schedules bounded recovery). Never throws.
-   *
-   * @param {string} reason Sanitized reason string.
-   * @param {string} source
-   * @returns {boolean}
-   */
   _signalDeviceLost(reason, source) {
-    if (this._destroyed || this._deviceRecovering) {
-      return false;
-    }
-    const firstForGeneration = this._deviceLostGeneration !== this._deviceGeneration;
-    if (firstForGeneration) {
-      this._deviceLostGeneration = this._deviceGeneration;
-      this._deviceLost = true;
-      this._deviceLostCount += 1;
-      this._lastDeviceLostReason = typeof reason === 'string' && reason.length > 0 ? reason : null;
-      const pipeStats =
-        this.asyncPipelineCache && typeof this.asyncPipelineCache.getStats === 'function'
-          ? this.asyncPipelineCache.getStats()
-          : null;
-      const pipeDetail = pipeStats
-        ? `, asyncPipeInFlight=${pipeStats.inFlight || 0}, asyncPipeQueued=${pipeStats.queued || 0}, asyncPipeCompiled=${pipeStats.compiled || 0}, asyncPipeMaxMs=${Math.round(pipeStats.maxCompileMs || 0)}`
-        : '';
-      this._logDiagnostic(
-        'warn',
-        `[wgpu_worker] WebGPU device lost (${source}, gen=${this._deviceGeneration}, replayEntries=${this._replayLog.size}${pipeDetail}, rangedShaderActive=${this._activeRangedShaderCompiles}, rangedShaderQueued=${this._rangedShaderCompileQueue.length}): ${this._lastDeviceLostReason || 'unknown'}`
-      );
-    }
-    const listener = this._deviceLossListener;
-    if (listener) {
-      try {
-        listener({
-          reason: this._lastDeviceLostReason,
-          source,
-          generation: this._deviceGeneration,
-          firstForGeneration,
-        });
-      } catch (_) {
-        // Listener failures must not escape into the render loop.
-      }
-    }
-    return true;
+    return this._deviceRecovery.signalDeviceLost(this, reason, source);
   }
 
-  /**
-   * W100: register the device-loss listener (called synchronously on loss; `null` clears it).
-   *
-   * @param {((event: { reason: string | null, source: string, generation: number, firstForGeneration: boolean }) => void) | null} listener
-   */
   setDeviceLossListener(listener) {
-    this._deviceLossListener = typeof listener === 'function' ? listener : null;
+    return this._deviceRecovery.setDeviceLossListener(this, listener);
   }
 
   get isDeviceLost() {
@@ -6952,104 +4302,28 @@ class WgpuCommandProcessor {
     };
   }
 
-  /**
-   * W100: sanitized device-loss telemetry counters.
-   */
   getDeviceLossStats() {
-    return {
-      deviceLostCount: this._deviceLostCount,
-      deviceRecoveredCount: this._deviceRecoveredCount,
-      deviceRecoveryFailedCount: this._deviceRecoveryFailedCount,
-      lastDeviceLostReason: this._lastDeviceLostReason,
-      deviceRecovering: this._deviceRecovering,
-      deviceLost: this._deviceLost,
-      droppedWhileRecovering: this._droppedWhileRecoveringCount,
-      replayedResourceCount: this._replayedResourceCount,
-      replayedBufferWriteCount: this._replayedBufferWriteCount,
-      replayLogEntries: this._replayLog.size,
-      replayBindGroupEvictions: this._replayBindGroupEvictions,
-      replayLogOverflowCount: this._replayLogOverflowCount,
-    };
+    return this._deviceRecovery.getDeviceLossStats(this);
   }
 
-  /**
-   * W100: enter recovery mode. Submissions are dropped (no throw, no frameCount bump) until
-   * `endDeviceRecovery()` is called.
-   *
-   * @returns {boolean}
-   */
   beginDeviceRecovery() {
-    if (this._destroyed) {
-      return false;
-    }
-    this._deviceRecovering = true;
-    this._pendingEncoder = null;
-    this._hasPendingUploadCommands = false;
-    this._clearPassCommands();
-    return true;
+    return this._deviceRecovery.beginDeviceRecovery(this);
   }
 
-  /**
-   * W100: leave recovery mode and update recovered / failed counters.
-   *
-   * @param {boolean} success
-   */
   endDeviceRecovery(success) {
-    const wasRecovering = this._deviceRecovering;
-    this._deviceRecovering = false;
-    if (!wasRecovering) {
-      return;
-    }
-    if (success && !this._destroyed) {
-      this._deviceRecoveredCount += 1;
-      this._deviceLost = false;
-    } else {
-      this._deviceRecoveryFailedCount += 1;
-    }
+    return this._deviceRecovery.endDeviceRecovery(this, success);
   }
 
-  /**
-   * W346: toggle live-resource replay recording at runtime (or via worker `init`).
-   * Passing `{ clear: true }` while disabling also releases previously recorded packets
-   * and shadow buffers immediately.
-   *
-   * @param {boolean} enabled
-   * @param {{ clear?: boolean } | null} [opts]
-   * @returns {boolean}
-   */
   setEnableResourceReplay(enabled, opts = null) {
-    this._resourceReplayEnabled = enabled !== false;
-    if (!this._resourceReplayEnabled && opts && opts.clear === true) {
-      this._replayLog.clear();
-      this._replayBindGroupKeys.clear();
-      this._replayLogBytes = 0;
-      this._replayAsyncDeltaKeys.clear();
-      this._replayAsyncDestroyedIds.clear();
-      this._replayAsyncShadowIds.clear();
-      this._clearShadowBuffers();
-    }
-    return this._resourceReplayEnabled;
+    return this._deviceRecovery.setEnableResourceReplay(this, enabled, opts);
   }
 
   get resourceReplayEnabled() {
     return this._resourceReplayEnabled;
   }
 
-  /**
-   * Wave-5 (#663, #1077): toggle WriteBuffer shadow-copying independently from lightweight
-   * resource creation-packet replay. Passing `{ clear: true }` while disabling releases
-   * previously buffered shadow copies immediately.
-   *
-   * @param {boolean} enabled
-   * @param {{ clear?: boolean } | null} [opts]
-   * @returns {boolean}
-   */
   setEnableShadowBufferReplay(enabled, opts = null) {
-    this._shadowBufferReplayEnabled = enabled !== false;
-    if (!this._shadowBufferReplayEnabled && opts && opts.clear === true) {
-      this._clearShadowBuffers();
-    }
-    return this._shadowBufferReplayEnabled;
+    return this._deviceRecovery.setEnableShadowBufferReplay(this, enabled, opts);
   }
 
   get shadowBufferReplayEnabled() {
@@ -7064,7 +4338,8 @@ class WgpuCommandProcessor {
   }
 
   set _shadowBufferBytes(value) {
-    const next = typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    const next =
+      typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
     if (this.replayShadows) {
       this.replayShadows._totalBytes = next;
     } else {
@@ -7080,7 +4355,8 @@ class WgpuCommandProcessor {
   }
 
   set _shadowBufferEvictions(value) {
-    const next = typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    const next =
+      typeof value === 'number' && Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
     if (this.replayShadows) {
       this.replayShadows._evictions = next;
     } else {
@@ -7089,658 +4365,75 @@ class WgpuCommandProcessor {
   }
 
   _clearShadowBuffers() {
-    if (this.replayShadows && typeof this.replayShadows.clear === 'function') {
-      this.replayShadows.clear();
-    } else {
-      this._shadowBuffers.clear();
-      this._fallbackShadowBufferBytes = 0;
-    }
+    return this._deviceRecovery.clearShadowBuffers(this);
   }
 
   _touchReplayBindGroup(id) {
-    if (!this._resourceReplayEnabled || this._replayBindGroupKeys.size === 0) {
-      return;
-    }
-    const key = this._replayBindGroupKeys.get(id);
-    if (key !== undefined) {
-      this._replayBindGroupKeys.delete(id);
-      this._replayBindGroupKeys.set(id, key);
-    }
+    return this._deviceRecovery.touchReplayBindGroup(this, id);
   }
 
   _evictOldestReplayBindGroup() {
-    const first = this._replayBindGroupKeys.entries().next();
-    if (first.done) {
-      return false;
-    }
-    const [oldestId, oldestKey] = first.value;
-    this._replayBindGroupKeys.delete(oldestId);
-    const evicted = this._replayLog.get(oldestKey);
-    if (evicted) {
-      this._replayLog.delete(oldestKey);
-      this._replayLogBytes = Math.max(0, this._replayLogBytes - evicted.payload.byteLength);
-      this._replayBindGroupEvictions += 1;
-      if (this._replayAsyncActive && !this._replayingResources) {
-        this._replayAsyncDeltaKeys.delete(oldestKey);
-      }
-      if (this._replayBindGroupEvictions >= this._replayEvictionWarnNext) {
-        this._replayEvictionWarnNext =
-          this._replayEvictionWarnNext === 1 ? 64 : this._replayEvictionWarnNext * 8;
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] replay log evicted oldest bindGroup (evictions=${this._replayBindGroupEvictions}, liveBindGroups=${this._replayBindGroupKeys.size}/${this._replayLogMaxBindGroups}, replayEntries=${this._replayLog.size}/${this._replayLogMaxEntries})`
-        );
-      }
-      return true;
-    }
-    return false;
+    return this._deviceRecovery.evictOldestReplayBindGroup(this);
   }
 
-  /**
-   * W104: record one packet into the live-resource replay log. Creation packets are copied
-   * (latest creation of an id wins), DestroyResource forgets every record of the id, and
-   * WriteBuffer updates the bounded shadow copy of the buffer contents when
-   * `_shadowBufferReplayEnabled` is true. Never records while `replayRecordedResources()` runs.
-   */
   _recordReplayPacket(opcode, view, payloadOffset, payloadBytes) {
-    if (!this._resourceReplayEnabled || this._replayingResources || payloadBytes < 4) {
-      return;
-    }
-    if (opcode === OPCODES.WRITE_BUFFER) {
-      if (this._shadowBufferReplayEnabled) {
-        this._recordShadowBufferWrite(view, payloadOffset, payloadBytes);
-      }
-      return;
-    }
-    if (opcode === OPCODES.DESTROY_RESOURCE) {
-      this._forgetReplayResource(view.getUint32(payloadOffset, true));
-      return;
-    }
-    const spec = REPLAY_CREATE_OPCODES.get(opcode);
-    if (!spec) {
-      return;
-    }
-    const [kind, phase] = spec;
-    const id = view.getUint32(payloadOffset, true);
-    const key = `${kind}:${id}`;
-    const previous = this._replayLog.get(key);
-    if (previous) {
-      this._replayLog.delete(key);
-      this._replayLogBytes = Math.max(0, this._replayLogBytes - previous.payload.byteLength);
-      if (kind === 'bindGroup') {
-        this._replayBindGroupKeys.delete(id);
-      }
-    }
-    if (kind === 'buffer') {
-      // A re-created buffer starts zero-filled; its old contents must not be replayed.
-      this._dropShadowBuffer(id);
-    }
-    if (kind === 'bindGroup') {
-      while (this._replayBindGroupKeys.size >= this._replayLogMaxBindGroups) {
-        if (!this._evictOldestReplayBindGroup()) {
-          break;
-        }
-      }
-    }
-    if (payloadBytes <= this._replayLogMaxBytes) {
-      while (
-        this._replayBindGroupKeys.size > 0 &&
-        (this._replayLog.size >= this._replayLogMaxEntries ||
-          this._replayLogBytes + payloadBytes > this._replayLogMaxBytes)
-      ) {
-        if (!this._evictOldestReplayBindGroup()) {
-          break;
-        }
-      }
-    }
-    if (
-      this._replayLog.size >= this._replayLogMaxEntries ||
-      this._replayLogBytes + payloadBytes > this._replayLogMaxBytes
-    ) {
-      this._replayLogOverflowCount += 1;
-      if (this._replayLogOverflowCount >= this._replayOverflowWarnNext) {
-        this._replayOverflowWarnNext =
-          this._replayOverflowWarnNext === 1 ? 64 : this._replayOverflowWarnNext * 8;
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] replay log overflow dropped ${kind}:${id} (overflows=${this._replayLogOverflowCount}, entries=${this._replayLog.size}/${this._replayLogMaxEntries}, bytes=${this._replayLogBytes}/${this._replayLogMaxBytes})`
-        );
-      }
-      return;
-    }
-    const payload = new Uint8Array(view.buffer, view.byteOffset + payloadOffset, payloadBytes).slice();
-    this._replayLog.set(key, { kind, id, opcode, phase, payload });
-    this._replayLogBytes += payloadBytes;
-    if (kind === 'bindGroup') {
-      this._replayBindGroupKeys.set(id, key);
-    }
-    if (this._replayAsyncActive && !this._replayingResources) {
-      this._replayAsyncDeltaKeys.add(key);
-      this._replayAsyncDestroyedIds.delete(id);
-    }
+    return this._deviceRecovery.recordReplayPacket(this, opcode, view, payloadOffset, payloadBytes);
   }
 
-  /**
-   * W104: record the resource packets of `view` starting at `offset` without executing them
-   * (command buffers dropped while the device is lost / recovering).
-   */
   _recordReplayPacketsFrom(view, offset, endOffset = view.byteLength) {
-    if (!this._resourceReplayEnabled || this._replayingResources) {
-      return;
-    }
-    const limit = Math.min(view.byteLength, endOffset);
-    let cursor = offset;
-    while (cursor + 8 <= limit) {
-      const opcode = view.getUint16(cursor, true);
-      const payloadBytes = view.getUint32(cursor + 4, true);
-      const payloadOffset = cursor + 8;
-      if (payloadOffset + payloadBytes > limit) {
-        break;
-      }
-      this._recordReplayPacket(opcode, view, payloadOffset, payloadBytes);
-      cursor = payloadOffset + payloadBytes;
-    }
+    return this._deviceRecovery.recordReplayPacketsFrom(this, view, offset, endOffset);
   }
 
   _forgetReplayResource(id) {
-    for (let i = 0; i < REPLAY_RESOURCE_KINDS.length; i += 1) {
-      const key = `${REPLAY_RESOURCE_KINDS[i]}:${id}`;
-      const entry = this._replayLog.get(key);
-      if (entry) {
-        this._replayLog.delete(key);
-        this._replayLogBytes = Math.max(0, this._replayLogBytes - entry.payload.byteLength);
-      }
-      if (this._replayAsyncActive && !this._replayingResources) {
-        this._replayAsyncDeltaKeys.delete(key);
-      }
-    }
-    this._replayBindGroupKeys.delete(id);
-    this._dropShadowBuffer(id);
-    if (this._replayAsyncActive && !this._replayingResources) {
-      this._replayAsyncDestroyedIds.add(id);
-      this._replayAsyncShadowIds.delete(id);
-    }
+    return this._deviceRecovery.forgetReplayResource(this, id);
   }
 
   _dropShadowBuffer(id) {
-    if (this.replayShadows && typeof this.replayShadows.delete === 'function') {
-      this.replayShadows.delete(id);
-    }
+    return this._deviceRecovery.dropShadowBuffer(this, id);
   }
 
   _recordShadowBufferWrite(view, payloadOffset, payloadBytes) {
-    if (
-      !this._resourceReplayEnabled ||
-      !this._shadowBufferReplayEnabled ||
-      this._replayingResources ||
-      !this.replayShadows ||
-      payloadBytes < 16
-    ) {
-      return;
-    }
-    const id = view.getUint32(payloadOffset, true);
-    const dstOffset = view.getUint32(payloadOffset + 4, true);
-    const dataLen = view.getUint32(payloadOffset + 8, true);
-    if (16 + dataLen > payloadBytes || dataLen === 0) {
-      return;
-    }
-    const created = this._replayLog.get(`buffer:${id}`);
-    if (!created || created.payload.byteLength < 16) {
-      return;
-    }
-    const createView = new DataView(
-      created.payload.buffer,
-      created.payload.byteOffset,
-      created.payload.byteLength
-    );
-    const usage = createView.getUint32(4, true);
-    const byteSize = Number(createView.getBigUint64(8, true));
-    if (
-      (usage & BUFFER_USAGE.COPY_DST) === 0 ||
-      !Number.isSafeInteger(byteSize) ||
-      byteSize < 4 ||
-      byteSize > this._shadowBufferMaxBytes ||
-      dstOffset >= byteSize
-    ) {
-      return;
-    }
-
-    const bytesBefore = this._shadowBufferBytes;
-    const recorded =
-      typeof this.replayShadows.recordWriteView === 'function'
-        ? this.replayShadows.recordWriteView(
-            id,
-            dstOffset,
-            byteSize,
-            view.buffer,
-            view.byteOffset + payloadOffset + 16,
-            dataLen
-          )
-        : this.replayShadows.recordWrite(
-            id,
-            dstOffset,
-            new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen),
-            byteSize
-          );
-
-    if (!recorded) {
-      return;
-    }
-    if (this._replayAsyncActive && !this._replayingResources) {
-      this._replayAsyncShadowIds.add(id);
-    }
-
-    const deltaBytes = this._shadowBufferBytes - bytesBefore;
-    if (
-      deltaBytes > 0 &&
-      this.memoryPressure &&
-      typeof this.memoryPressure.notifyAllocation === 'function'
-    ) {
-      this.memoryPressure.notifyAllocation(deltaBytes);
-    }
+    return this._deviceRecovery.recordShadowBufferWrite(this, view, payloadOffset, payloadBytes);
   }
 
-  /** Total replayable bytes of a shadow (WebGPU writeBuffer sizes must be 4-byte multiples). */
   _shadowWriteLength(shadow) {
-    return this.replayShadows && typeof this.replayShadows.getWriteLength === 'function'
-      ? this.replayShadows.getWriteLength(shadow)
-      : 0;
+    return this._deviceRecovery.shadowWriteLength(this, shadow);
   }
 
-  /**
-   * W104: recreate every recorded live resource on the current (recovered) device in dependency
-   * order — leaf resources (buffers, textures, samplers, shader modules), shadowed buffer
-   * contents, bind group layouts, pipeline layouts, pipelines, then bind groups. Each packet is
-   * isolated so one stale or invalid record never aborts the rest of the replay. Must run after
-   * `rebindDevice()` and after the ABI v2 packet extensions were reinstalled on the new device.
-   *
-   * @returns {{ replayedResources: number, failedResources: number, replayedBufferWrites: number }}
-   */
   _collectOrderedReplayEntries() {
-    const phases = [];
-    for (let p = 0; p < REPLAY_PHASE_COUNT; p += 1) {
-      phases.push([]);
-    }
-    for (const entry of this._replayLog.values()) {
-      phases[entry.phase - 1].push(entry);
-    }
-    const ordered = [];
-    for (let p = 0; p < phases.length; p += 1) {
-      for (const entry of phases[p]) {
-        ordered.push(entry);
-      }
-    }
-    return ordered;
+    return this._deviceRecovery.collectOrderedReplayEntries(this);
   }
 
   replayRecordedResources() {
-    const summary = { replayedResources: 0, failedResources: 0, replayedBufferWrites: 0 };
-    if (
-      this._destroyed ||
-      this._replayingResources ||
-      !this.device ||
-      (this._replayLog.size === 0 && this._shadowBuffers.size === 0)
-    ) {
-      return summary;
-    }
-
-    const ordered = this._collectOrderedReplayEntries();
-    const prevPendingHints = this._pendingCommandStreamShaderProfiles;
-    const prevPendingView = this._pendingCommandStreamView;
-    const prevPendingScanned = this._pendingCommandStreamScanned;
-    const prevPassCommands = this._passCommands;
-    this._replayingResources = true;
-    try {
-      this._pendingCommandStreamShaderProfiles = null;
-      this._pendingCommandStreamView = null;
-      this._pendingCommandStreamScanned = true;
-      this._passCommands = [];
-      let shadowWritesDone = false;
-      for (let i = 0; i < ordered.length; i += 1) {
-        const entry = ordered[i];
-        if (!shadowWritesDone && entry.phase > 1) {
-          summary.replayedBufferWrites += this._replayShadowBufferWrites();
-          shadowWritesDone = true;
-        }
-        if (this._replayOneEntry(entry)) {
-          summary.replayedResources += 1;
-        } else {
-          summary.failedResources += 1;
-        }
-      }
-      if (!shadowWritesDone) {
-        summary.replayedBufferWrites += this._replayShadowBufferWrites();
-      }
-    } finally {
-      this._passCommands = prevPassCommands;
-      this._pendingCommandStreamShaderProfiles = prevPendingHints;
-      this._pendingCommandStreamView = prevPendingView;
-      this._pendingCommandStreamScanned = prevPendingScanned;
-      this._replayingResources = false;
-    }
-
-    this._replayedResourceCount += summary.replayedResources;
-    this._replayedBufferWriteCount += summary.replayedBufferWrites;
-    this._replayFailedCount += summary.failedResources;
-    this._lastResourceReplay = { ...summary, deviceGeneration: this._deviceGeneration };
-    this._logDiagnostic(
-      'info',
-      `[wgpu_worker] replayed ${summary.replayedResources} GPU resources and ${summary.replayedBufferWrites} buffer writes after device recovery` +
-        (summary.failedResources > 0 ? ` (${summary.failedResources} failed)` : '')
-    );
-    return summary;
+    return this._deviceRecovery.replayRecordedResources(this);
   }
 
   _collectOrderedReplayEntriesForKeys(keys) {
-    const phases = [];
-    for (let p = 0; p < REPLAY_PHASE_COUNT; p += 1) {
-      phases.push([]);
-    }
-    for (const key of keys) {
-      const entry = this._replayLog.get(key);
-      if (entry) {
-        phases[entry.phase - 1].push(entry);
-      }
-    }
-    const ordered = [];
-    for (let p = 0; p < phases.length; p += 1) {
-      for (const entry of phases[p]) {
-        ordered.push(entry);
-      }
-    }
-    return ordered;
+    return this._deviceRecovery.collectOrderedReplayEntriesForKeys(this, keys);
   }
 
   _hasAnyLiveReplayEntryForId(id) {
-    for (let i = 0; i < REPLAY_RESOURCE_KINDS.length; i += 1) {
-      if (this._replayLog.has(`${REPLAY_RESOURCE_KINDS[i]}:${id}`)) {
-        return true;
-      }
-    }
-    return false;
+    return this._deviceRecovery.hasAnyLiveReplayEntryForId(this, id);
   }
 
   _runSyncReplayChunk(fn) {
-    const prevPendingHints = this._pendingCommandStreamShaderProfiles;
-    const prevPendingView = this._pendingCommandStreamView;
-    const prevPendingScanned = this._pendingCommandStreamScanned;
-    const prevPassCommands = this._passCommands;
-    this._replayingResources = true;
-    try {
-      this._pendingCommandStreamShaderProfiles = null;
-      this._pendingCommandStreamView = null;
-      this._pendingCommandStreamScanned = true;
-      this._passCommands = [];
-      fn();
-    } finally {
-      this._passCommands = prevPassCommands;
-      this._pendingCommandStreamShaderProfiles = prevPendingHints;
-      this._pendingCommandStreamView = prevPendingView;
-      this._pendingCommandStreamScanned = prevPendingScanned;
-      this._replayingResources = false;
-    }
+    return this._deviceRecovery.runSyncReplayChunk(this, fn);
   }
 
-  /**
-   * W105: chunked async resource replay for live device recovery. Yields between small batches
-   * so Chrome's GPU IPC drains cleanly without stalling the worker or re-triggering TDR.
-   *
-   * Only holds `_replayingResources = true` during each synchronous chunk (never across `await`)
-   * so incoming guest Create/Destroy/WriteBuffer packets that arrive during async yields are
-   * still recorded into `_replayLog` and replayed in dependency order before recovery finishes.
-   */
   async replayRecordedResourcesAsync(opts = {}) {
-    const summary = { replayedResources: 0, failedResources: 0, replayedBufferWrites: 0, aborted: false };
-    if (
-      this._destroyed ||
-      this._replayingResources ||
-      this._replayAsyncActive ||
-      !this.device ||
-      (this._replayLog.size === 0 && this._shadowBuffers.size === 0)
-    ) {
-      return summary;
-    }
-
-    const chunkSize = resolvePositiveIntOption(opts && opts.chunkSize, REPLAY_ASYNC_CHUNK_SIZE);
-    const ordered = this._collectOrderedReplayEntries();
-    const startGen = this._deviceGeneration;
-    const startMs = Date.now();
-    const logMiB = (this._replayLogBytes / (1024 * 1024)).toFixed(1);
-    this._logDiagnostic(
-      'info',
-      `[wgpu_worker] starting GPU resource replay (${ordered.length} entries, ${logMiB} MiB, ${this._shadowBuffers.size} shadow buffers` +
-        (this._replayBindGroupEvictions > 0 ? `, bindGroupEvictions=${this._replayBindGroupEvictions}` : '') +
-        (this._replayLogOverflowCount > 0 ? `, overflows=${this._replayLogOverflowCount}` : '') +
-        ')'
-    );
-
-    this._replayAsyncActive = true;
-    this._replayAsyncDeltaKeys.clear();
-    this._replayAsyncDestroyedIds.clear();
-    this._replayAsyncShadowIds.clear();
-    let shadowWritesDone = false;
-    try {
-      for (let chunkStart = 0; chunkStart < ordered.length; chunkStart += chunkSize) {
-        if (this._destroyed || !this.device || this._deviceGeneration !== startGen) {
-          summary.aborted = true;
-          break;
-        }
-        const chunkEnd = Math.min(ordered.length, chunkStart + chunkSize);
-        this._runSyncReplayChunk(() => {
-          for (let i = chunkStart; i < chunkEnd; i += 1) {
-            if (this._destroyed || !this.device || this._deviceGeneration !== startGen) {
-              summary.aborted = true;
-              break;
-            }
-            const entry = ordered[i];
-            if (this._replayLog.get(`${entry.kind}:${entry.id}`) !== entry) {
-              continue;
-            }
-            if (!shadowWritesDone && entry.phase > 1) {
-              summary.replayedBufferWrites += this._replayShadowBufferWrites();
-              shadowWritesDone = true;
-            }
-            if (this._replayOneEntry(entry)) {
-              summary.replayedResources += 1;
-            } else {
-              summary.failedResources += 1;
-            }
-          }
-        });
-        if (summary.aborted) {
-          break;
-        }
-        if (chunkEnd < ordered.length) {
-          await new Promise((resolve) => setTimeout(resolve, 0));
-        }
-      }
-      if (!shadowWritesDone && !summary.aborted) {
-        this._runSyncReplayChunk(() => {
-          summary.replayedBufferWrites += this._replayShadowBufferWrites();
-        });
-        shadowWritesDone = true;
-      }
-
-      // Catch up any resource creations, destroys, or shadow writes that arrived from the guest
-      // while the async replay chunks above yielded. The final catch-up pass runs synchronously
-      // with zero trailing `await` so no macrotask can slip between catch-up and `endDeviceRecovery`.
-      const maxCatchUpPasses = 8;
-      for (let pass = 0; pass < maxCatchUpPasses && !summary.aborted; pass += 1) {
-        if (this._destroyed || !this.device || this._deviceGeneration !== startGen) {
-          summary.aborted = true;
-          break;
-        }
-        if (
-          this._replayAsyncDestroyedIds.size === 0 &&
-          this._replayAsyncDeltaKeys.size === 0 &&
-          this._replayAsyncShadowIds.size === 0
-        ) {
-          break;
-        }
-        const destroyedIds = Array.from(this._replayAsyncDestroyedIds);
-        const deltaKeys = Array.from(this._replayAsyncDeltaKeys);
-        const shadowIds =
-          this._replayAsyncShadowIds.size > 0 ? new Set(this._replayAsyncShadowIds) : null;
-        this._replayAsyncDestroyedIds.clear();
-        this._replayAsyncDeltaKeys.clear();
-        this._replayAsyncShadowIds.clear();
-
-        if (destroyedIds.length > 0) {
-          this._runSyncReplayChunk(() => {
-            for (let i = 0; i < destroyedIds.length; i += 1) {
-              const id = destroyedIds[i];
-              if (!this._hasAnyLiveReplayEntryForId(id)) {
-                this._handleDestroyResource(id);
-              }
-            }
-          });
-        }
-
-        const deltaOrdered = this._collectOrderedReplayEntriesForKeys(deltaKeys);
-        const allowYield = pass < maxCatchUpPasses - 1 && deltaOrdered.length > chunkSize;
-        let deltaShadowDone = !shadowIds || shadowIds.size === 0;
-        for (let start = 0; start < deltaOrdered.length; start += allowYield ? chunkSize : deltaOrdered.length) {
-          if (this._destroyed || !this.device || this._deviceGeneration !== startGen) {
-            summary.aborted = true;
-            break;
-          }
-          const end = allowYield ? Math.min(deltaOrdered.length, start + chunkSize) : deltaOrdered.length;
-          this._runSyncReplayChunk(() => {
-            for (let i = start; i < end; i += 1) {
-              if (this._destroyed || !this.device || this._deviceGeneration !== startGen) {
-                summary.aborted = true;
-                break;
-              }
-              const entry = deltaOrdered[i];
-              if (this._replayLog.get(`${entry.kind}:${entry.id}`) !== entry) {
-                continue;
-              }
-              if (!deltaShadowDone && entry.phase > 1) {
-                summary.replayedBufferWrites += this._replayShadowBufferWrites(shadowIds);
-                deltaShadowDone = true;
-              }
-              if (this._replayOneEntry(entry)) {
-                summary.replayedResources += 1;
-              } else {
-                summary.failedResources += 1;
-              }
-            }
-          });
-          if (summary.aborted) {
-            break;
-          }
-          if (allowYield && end < deltaOrdered.length) {
-            await new Promise((resolve) => setTimeout(resolve, 0));
-          }
-        }
-        if (!deltaShadowDone && !summary.aborted) {
-          this._runSyncReplayChunk(() => {
-            summary.replayedBufferWrites += this._replayShadowBufferWrites(shadowIds);
-          });
-        }
-      }
-    } finally {
-      this._replayAsyncActive = false;
-      this._replayAsyncDeltaKeys.clear();
-      this._replayAsyncDestroyedIds.clear();
-      this._replayAsyncShadowIds.clear();
-      this._replayingResources = false;
-    }
-
-    this._replayedResourceCount += summary.replayedResources;
-    this._replayedBufferWriteCount += summary.replayedBufferWrites;
-    this._replayFailedCount += summary.failedResources;
-    this._lastResourceReplay = { ...summary, deviceGeneration: this._deviceGeneration };
-    const elapsedMs = Math.max(0, Date.now() - startMs);
-    this._logDiagnostic(
-      'info',
-      `[wgpu_worker] replayed ${summary.replayedResources} GPU resources and ${summary.replayedBufferWrites} buffer writes in ${elapsedMs}ms after device recovery` +
-        (summary.failedResources > 0 ? ` (${summary.failedResources} failed)` : '') +
-        (this._replayBindGroupEvictions > 0 ? ` (bindGroupEvictions=${this._replayBindGroupEvictions})` : '') +
-        (this._replayLogOverflowCount > 0 ? ` (overflows=${this._replayLogOverflowCount})` : '') +
-        (summary.aborted ? ' (aborted)' : '')
-    );
-    return summary;
+    return this._deviceRecovery.replayRecordedResourcesAsync(this, opts);
   }
 
   _replayOneEntry(entry) {
-    if (REPLAY_EXTENSION_OPCODES.has(entry.opcode) && !this.extension) {
-      return false;
-    }
-    const entryView = new DataView(
-      entry.payload.buffer,
-      entry.payload.byteOffset,
-      entry.payload.byteLength
-    );
-    const errorsBefore = this._validationErrorCount;
-    try {
-      this._dispatchPacket(entry.opcode, entryView, 0, entry.payload.byteLength);
-    } catch (_) {
-      return false;
-    }
-    return this._validationErrorCount === errorsBefore;
+    return this._deviceRecovery.replayOneEntry(this, entry);
   }
 
   _replayShadowBufferWrites(onlyIds = null) {
-    const queue = this.device && this.device.queue;
-    if (!queue || typeof queue.writeBuffer !== 'function') {
-      return 0;
-    }
-    let written = 0;
-    if (onlyIds) {
-      for (const id of onlyIds) {
-        const shadow = this.replayShadows ? this.replayShadows.get(id) : this._shadowBuffers.get(id);
-        const buffer = this.buffers.get(id);
-        const writeLen = shadow ? this._shadowWriteLength(shadow) : 0;
-        const data = shadow instanceof Uint8Array ? shadow : shadow && shadow.data;
-        if (!buffer || !data || writeLen <= 0) {
-          continue;
-        }
-        try {
-          queue.writeBuffer(buffer, 0, data, 0, writeLen);
-          written += 1;
-        } catch (_) {
-          // A stale shadow never aborts the remaining replay.
-        }
-      }
-      return written;
-    }
-    const entries = this.replayShadows ? this.replayShadows.entries() : this._shadowBuffers.entries();
-    for (const [id, shadow] of entries) {
-      const buffer = this.buffers.get(id);
-      const writeLen = this._shadowWriteLength(shadow);
-      const data = shadow instanceof Uint8Array ? shadow : shadow && shadow.data;
-      if (!buffer || !data || writeLen <= 0) {
-        continue;
-      }
-      try {
-        queue.writeBuffer(buffer, 0, data, 0, writeLen);
-        written += 1;
-      } catch (_) {
-        // A stale shadow never aborts the remaining replay.
-      }
-    }
-    return written;
+    return this._deviceRecovery.replayShadowBufferWrites(this, onlyIds);
   }
 
-  /**
-   * W104: replay-log / shadow-cache counters (sanitized integers only).
-   */
   getResourceReplayStats() {
-    const shadowCount = this.replayShadows ? this.replayShadows.size : this._shadowBuffers.size;
-    return {
-      enabled: this._resourceReplayEnabled,
-      recordedResourceCount: this._replayLog.size,
-      recordedResourceBytes: this._replayLogBytes,
-      replayLogOverflowCount: this._replayLogOverflowCount,
-      replayBindGroupEvictions: this._replayBindGroupEvictions,
-      shadowBufferCount: shadowCount,
-      shadowBufferBytes: this._shadowBufferBytes,
-      shadowBufferEvictions: this._shadowBufferEvictions,
-      replayedResourceCount: this._replayedResourceCount,
-      replayedBufferWriteCount: this._replayedBufferWriteCount,
-      replayFailedCount: this._replayFailedCount,
-    };
+    return this._deviceRecovery.getResourceReplayStats(this);
   }
 
   /**
@@ -7847,173 +4540,12 @@ class WgpuCommandProcessor {
     return this.memoryPressure.applyPressure(level, options);
   }
 
-  /**
-   * W100: release every GPU resource handle that belongs to the (dead) current device. IDs that
-   * the guest references afterwards resolve to `null` and are skipped by the existing lookup
-   * paths instead of throwing. Shader WGSL sources in the pack cache are preserved.
-   */
   _resetDeviceResources() {
-    this._destroySwapchainProbeBuffer();
-    this._swapchainProbeSupported = null;
-    this._swapchainProbeLastStartMs = -Infinity;
-    this._swapchainProbeConsecutiveErrors = 0;
-    this._swapchainProbeFallbackWarned = false;
-    this._pendingEncoder = null;
-    this._hasPendingUploadCommands = false;
-    this._clearPassCommands();
-    this._clearPresentPassBindings();
-    this._frameBegunForIndex = -1;
-    this._flushAllDeferredGpuDestroysImmediate();
-
-    const safeDestroy = (resource) => {
-      if (resource && typeof resource.destroy === 'function') {
-        try {
-          resource.destroy();
-        } catch (_) {
-          // Destroying objects of a lost device may throw; they are released either way.
-        }
-      }
-    };
-
-    if (this.resourceRegistry && typeof this.resourceRegistry.destroyAll === 'function') {
-      try {
-        this.resourceRegistry.destroyAll();
-      } catch (_) {
-        // Ignore registry teardown failures on a lost device.
-      }
-    }
-    for (const buffer of this.buffers.values()) {
-      safeDestroy(buffer);
-    }
-    for (const texture of this.textures.values()) {
-      safeDestroy(texture);
-    }
-    if (this._presentSurface) {
-      this._presentSurface.resetForDeviceLoss(this, safeDestroy);
-    }
-    if (this._stagingHelper) {
-      this._stagingHelper.resetForDeviceLoss(safeDestroy);
-    }
-    this._hasPendingGpuDetile = false;
-    if (this._gpuDetiler) {
-      safeDestroy(this._gpuDetiler);
-      this._gpuDetiler = null;
-      this._ownsGpuDetiler = false;
-    }
-
-    this.buffers.clear();
-    this._bufferMeta.clear();
-    this.textures.clear();
-    this._textureMeta.clear();
-    this.textureViews.clear();
-    this._textureViewCache = new WeakMap();
-    this._clearBindGroupReuseCache();
-    this._liveBufferBytes = 0;
-    this._liveTextureBytes = 0;
-    this._directWriteScratch = null;
-    this.samplers.clear();
-    this.bindGroups.clear();
-    this._bindGroupKinds.clear();
-    this._bindGroupMeta.clear();
-    this._v2BindGroupLayouts.clear();
-    this._v2PipelineLayouts.clear();
-    this.shaderModules.clear();
-    this._liveDeferredRangedShaderCount = 0;
-    this._cachedBuiltinShaderModules.clear();
-    this._shaderModuleGenerations.clear();
-    this._inFlightRangedShaders.clear();
-    this._clearRangedShaderCompileQueue();
-    this._pendingRangedPipelines.clear();
-    this.pipelines.clear();
-    this._pipelineMeta.clear();
-    this._specializedFallbackPipelines.clear();
-    this._specializedFallbackBindGroups.clear();
-    this._specializedFallbackShaderModules.clear();
-    this._pendingCommandStreamShaderProfiles = null;
-    this._pendingCommandStreamView = null;
-    this._pendingCommandStreamStartOffset = 0;
-    this._pendingCommandStreamEndOffset = 0;
-    this._pendingCommandStreamScanned = true;
-    this._explicitFallbackDrawContext = null;
-    this.computePipelines.clear();
-    if (this._computePipelineMeta) {
-      this._computePipelineMeta.clear();
-    }
-    this._pipelineBindGroupLayouts.clear();
-    this._computePipelineBindGroupLayouts.clear();
-    this._pipelineReflectionGroups.clear();
-    this._computePipelineReflectionGroups.clear();
-    this._defaultFallbackSamplers.clear();
-    this._shaderReflectionKeys.clear();
-    this._pendingTimerReadbacks.clear();
-    this._lastPassTimings = null;
-
-    // Packet ABI v2 extensions own device objects too; the worker handler reinstalls them.
-    this.extension = null;
-    if (Object.prototype.hasOwnProperty.call(this, '__playgta6RsActiveHandler')) {
-      this.__playgta6RsActiveHandler = null;
-    }
-
-    // Owned splash/Bink presenters are rebuilt lazily by `_ensureSplashBridge()`.
-    if (this.splashFrameBridge && this._ownsSplashFrameBridge) {
-      safeDestroy(this.splashFrameBridge);
-      this.splashFrameBridge = null;
-      this._ownsSplashFrameBridge = false;
-    }
-    if (this.binkPresenter && this._ownsBinkPresenter) {
-      safeDestroy(this.binkPresenter);
-      this.binkPresenter = null;
-      this._ownsBinkPresenter = false;
-    }
+    return this._deviceRecovery.resetDeviceResources(this);
   }
 
-  /**
-   * W100: rebuild owned device-bound subsystems (staging pool, uniform ring, pass timer, RT pool)
-   * on `device`. A subsystem that fails to rebuild is disabled instead of throwing.
-   *
-   * @param {GPUDevice} device
-   */
   _recreateOwnedSubsystems(device) {
-    const specs = [
-      ['stagingPool', '_ownsStagingPool'],
-      ['uniformRing', '_ownsUniformRing'],
-      ['passTimer', '_ownsPassTimer'],
-      ['rtPool', '_ownsRtPool'],
-    ];
-    for (let i = 0; i < specs.length; i += 1) {
-      const [key, ownsKey] = specs[i];
-      const factory = this._ownedSubsystemFactories[key];
-      if (!this[ownsKey] || typeof factory !== 'function') {
-        continue;
-      }
-      const prev = this[key];
-      if (prev && typeof prev.destroy === 'function') {
-        try {
-          prev.destroy();
-        } catch (_) {
-          // Ignore teardown failures of subsystems bound to the lost device.
-        }
-      }
-      try {
-        this[key] = factory(device);
-        if (
-          key === 'rtPool' &&
-          this._perfProfile &&
-          this.rtPool &&
-          typeof this.rtPool.applyPerfProfile === 'function'
-        ) {
-          this.rtPool.applyPerfProfile(this._perfProfile);
-        }
-      } catch (err) {
-        this[key] = null;
-        this[ownsKey] = false;
-        this._logDiagnostic(
-          'warn',
-          `[wgpu_worker] ${key} unavailable after device recovery: ${sanitizeGpuErrorDetail(err)}`
-        );
-      }
-    }
-    this._uniformRingFrameIndex = -1;
+    return this._deviceRecovery.recreateOwnedSubsystems(this, device);
   }
 
   /**
@@ -8056,117 +4588,8 @@ class WgpuCommandProcessor {
     return this.setSwapchainFormat(declaredFormat);
   }
 
-  /**
-   * W100: bind a recovered GPUDevice (and re-acquired canvas context) after device loss. Clears
-   * every resource handle owned by the dead device, rebuilds owned subsystems, re-configures the
-   * swapchain (via `recover()`) or the raw canvas context, and re-hooks `device.lost`. Telemetry
-   * counters, frameCount, the ring and shader pack sources are preserved.
-   *
-   * @param {GPUDevice} newDevice
-   * @param {GPUCanvasContext | null | undefined} newCtx
-   * @param {{ format?: string, alphaMode?: string, recoverSwapchain?: boolean }} [opts]
-   */
   rebindDevice(newDevice, newCtx, opts = {}) {
-    if (this._destroyed) {
-      throw new Error('WgpuCommandProcessor has been destroyed');
-    }
-    if (!newDevice || typeof newDevice !== 'object') {
-      throw new TypeError('rebindDevice requires a GPUDevice');
-    }
-    const options = opts && typeof opts === 'object' ? opts : {};
-    this._deviceGeneration += 1;
-    this._resetDeviceResources();
-    // W167: update pipelineCache device so cached fallback samplers/layouts are invalidated cleanly.
-    if (this.pipelineCache && typeof this.pipelineCache.setDevice === 'function') {
-      try {
-        this.pipelineCache.setDevice(newDevice);
-      } catch (_) {
-        // Ignore pipelineCache device swap errors on custom mocks.
-      }
-    }
-    this._syncPipelineCacheReflectionRegistry();
-    this._syncPipelineCacheWgslSourceProvider();
-    // W103: drop in-flight compiles of the dead device; late results are discarded as stale.
-    this._resetAsyncPipelineCache(newDevice);
-    if (newCtx && typeof newCtx === 'object') {
-      this.ctx = newCtx;
-    }
-    const swapchainRecovers = Boolean(
-      this._swapchain &&
-        !this._swapchain.isDestroyed &&
-        typeof this._swapchain.recover === 'function' &&
-        options.recoverSwapchain !== false
-    );
-    const savedStreamFormat = this._streamSwapchainFormat;
-    const savedViewFormat = this._swapchainViewFormat;
-    const effectiveFormat = savedStreamFormat
-      ? swapchainRecovers
-        ? savedViewFormat
-          ? this.format
-          : savedStreamFormat
-        : this.format
-      : options.format;
-    this.bindDevice(newDevice, {
-      format: effectiveFormat,
-      recoverSwapchain: options.recoverSwapchain,
-    });
-    if (
-      swapchainRecovers &&
-      this._swapchain &&
-      typeof this._swapchain.format === 'string' &&
-      this._swapchain.format.length > 0
-    ) {
-      this.format = this._swapchain.format;
-    }
-    if (swapchainRecovers && savedStreamFormat) {
-      this.setSwapchainFormat(savedStreamFormat);
-    }
-    if (!swapchainRecovers && this.ctx && typeof this.ctx.configure === 'function') {
-      const cfg = {
-        device: newDevice,
-        format: this.format,
-        alphaMode:
-          typeof options.alphaMode === 'string'
-            ? normalizeSwapchainAlphaMode(options.alphaMode)
-            : this._alphaMode || 'opaque',
-      };
-      if (this._swapchainViewFormat) {
-        cfg.viewFormats = [this._swapchainViewFormat];
-      }
-      configureCanvasContextWithCopySrc(this.ctx, cfg);
-    }
-    this._recreateOwnedSubsystems(newDevice);
-    if (this._stagingHelper && typeof this._stagingHelper.setDevice === 'function') {
-      this._stagingHelper.setDevice(newDevice);
-    }
-    if (options.clearReplayShadows === true) {
-      this._clearShadowBuffers();
-    }
-    if (this.memoryPressure && typeof this.memoryPressure.reset === 'function') {
-      try {
-        this.memoryPressure.reset();
-      } catch (_) {
-        // Ignore memory-pressure reset errors on custom injected controllers.
-      }
-    }
-    this._hookDeviceLost(newDevice);
-    const nextSubgroupCaps = extractSubgroupCapabilities({
-      adapter: options.adapter,
-      device: newDevice,
-      enabledFeatures: options.enabledFeatures,
-      gpuAdapter: options.gpuAdapter || this._gpuAdapter,
-      hasSubgroups: options.hasSubgroups,
-      subgroupMinSize: options.subgroupMinSize,
-      subgroupMaxSize: options.subgroupMaxSize,
-    });
-    this._hasSubgroups = nextSubgroupCaps.hasSubgroups;
-    this._subgroupMinSize = nextSubgroupCaps.subgroupMinSize;
-    this._subgroupMaxSize = nextSubgroupCaps.subgroupMaxSize;
-    if (this.wgslPackCache && typeof this.wgslPackCache.setSubgroupsSupport === 'function') {
-      this.wgslPackCache.setSubgroupsSupport(this._hasSubgroups);
-    }
-    this._deviceLost = false;
-    return true;
+    return this._deviceRecovery.rebindDevice(this, newDevice, newCtx, opts);
   }
 
   /**
@@ -8647,162 +5070,26 @@ class WgpuCommandProcessor {
     }
   }
 
-  /**
-   * W167: Return a cached default fallback `GPUSampler` (`'filtering'`, `'non-filtering'`, or
-   * `'comparison'`), delegating to `pipelineCache.getOrCreateDefaultSampler()` when available.
-   *
-   * @param {'filtering' | 'non-filtering' | 'comparison' | string | null | undefined} [kind='filtering']
-   * @returns {GPUSampler | null}
-   */
   getOrCreateDefaultSampler(kind = 'filtering') {
-    if (this._destroyed || !this.device) {
-      return null;
-    }
-    if (
-      this.pipelineCache &&
-      typeof this.pipelineCache.getOrCreateDefaultSampler === 'function'
-    ) {
-      try {
-        return this.pipelineCache.getOrCreateDefaultSampler(kind);
-      } catch (_) {
-        return null;
-      }
-    }
-    if (typeof this.device.createSampler !== 'function') {
-      return null;
-    }
-    const canonical = normalizeFallbackSamplerKind(kind);
-    const cached = this._defaultFallbackSamplers.get(canonical);
-    if (cached !== undefined) {
-      return cached;
-    }
-    try {
-      const desc = { ...DEFAULT_FALLBACK_SAMPLER_DESCRIPTORS[canonical] };
-      const sampler = this.device.createSampler(desc);
-      if (!sampler || (typeof sampler !== 'object' && typeof sampler !== 'function')) {
-        return null;
-      }
-      this._defaultFallbackSamplers.set(canonical, sampler);
-      this._fallbackSamplersCreated += 1;
-      return sampler;
-    } catch (_) {
-      return null;
-    }
+    return this._fallbackShaders.getOrCreateDefaultSampler(this, kind);
   }
 
-  /**
-   * W167: Synthesize default fallback `GPUSampler` entries for any sampler slot declared in
-   * `reflectionGroupOrEntries` that is not already bound in `existingEntries`. Delegates to
-   * `pipelineCache.synthesizeFallbackSamplerEntries()` when present.
-   *
-   * @param {Array<object> | { entries?: Array<object>, bindings?: Array<object> }} reflectionGroupOrEntries
-   * @param {Iterable<{ binding: number, resource: unknown }>} [existingEntries=[]]
-   */
   synthesizeFallbackSamplerEntries(reflectionGroupOrEntries, existingEntries = []) {
-    if (
-      this.pipelineCache &&
-      typeof this.pipelineCache.synthesizeFallbackSamplerEntries === 'function'
-    ) {
-      try {
-        return this.pipelineCache.synthesizeFallbackSamplerEntries(
-          reflectionGroupOrEntries,
-          existingEntries
-        );
-      } catch (_) {
-        // Fall through to local safe fallback synthesis.
-      }
-    }
-
-    let layoutEntries = null;
-    if (Array.isArray(reflectionGroupOrEntries)) {
-      layoutEntries = reflectionGroupOrEntries;
-    } else if (reflectionGroupOrEntries && typeof reflectionGroupOrEntries === 'object') {
-      if (Array.isArray(reflectionGroupOrEntries.entries)) {
-        layoutEntries = reflectionGroupOrEntries.entries;
-      } else if (Array.isArray(reflectionGroupOrEntries.bindings)) {
-        layoutEntries = reflectionGroupOrEntries.bindings;
-      }
-    }
-    const byBinding = new Map();
-    const boundSet = new Set();
-    if (existingEntries !== null && existingEntries !== undefined) {
-      for (const item of existingEntries) {
-        if (!item || typeof item !== 'object') continue;
-        if (!Number.isInteger(item.binding) || item.binding < 0) continue;
-        if (item.resource !== undefined && item.resource !== null) {
-          byBinding.set(item.binding, { ...item });
-          boundSet.add(item.binding);
-        }
-      }
-    }
-    const synthesized = [];
-    if (layoutEntries) {
-      for (let i = 0; i < layoutEntries.length; i += 1) {
-        const entry = layoutEntries[i];
-        if (
-          !entry ||
-          typeof entry !== 'object' ||
-          !entry.sampler ||
-          typeof entry.sampler !== 'object' ||
-          !Number.isInteger(entry.binding) ||
-          entry.binding < 0 ||
-          boundSet.has(entry.binding)
-        ) {
-          continue;
-        }
-        const samplerKind = normalizeFallbackSamplerKind(entry.sampler.type);
-        const sampler = this.getOrCreateDefaultSampler(samplerKind);
-        if (!sampler) {
-          continue;
-        }
-        byBinding.set(entry.binding, { binding: entry.binding, resource: sampler });
-        boundSet.add(entry.binding);
-        synthesized.push({
-          binding: entry.binding,
-          kind: samplerKind,
-          resource: sampler,
-        });
-        this._fallbackSamplerBindingsSynthesized += 1;
-      }
-    }
-    const entries = Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
-    return {
-      entries,
-      synthesized,
-      synthesizedCount: synthesized.length,
-    };
+    return this._fallbackShaders.synthesizeFallbackSamplerEntries(
+      this,
+      reflectionGroupOrEntries,
+      existingEntries
+    );
   }
 
   _getBindGroupLayoutEntriesForSynthesis(pipelineId, groupIndex, pipeMeta, renderStateExt) {
-    const reflectedRender = this._pipelineReflectionGroups.get(pipelineId);
-    if (reflectedRender && reflectedRender[groupIndex]) {
-      return reflectedRender[groupIndex];
-    }
-    const reflectedCompute = this._computePipelineReflectionGroups.get(pipelineId);
-    if (reflectedCompute && reflectedCompute[groupIndex]) {
-      return reflectedCompute[groupIndex];
-    }
-    if (renderStateExt && renderStateExt.bindGroupLayouts) {
-      const bglRec = renderStateExt.bindGroupLayouts.get(pipelineId);
-      if (bglRec && Array.isArray(bglRec.entries) && bglRec.entries.length > 0) {
-        return bglRec.entries;
-      }
-    }
-    if (
-      pipeMeta &&
-      pipeMeta.fallbackProfile === FALLBACK_PROFILE.TEXTURED_QUAD_24B &&
-      groupIndex === 0
-    ) {
-      return [{ binding: 1, sampler: { type: 'filtering' } }];
-    }
-    if (
-      pipeMeta &&
-      pipeMeta.fallbackProfile === FALLBACK_PROFILE.SPLASH_RECT_24B &&
-      groupIndex === 0
-    ) {
-      return [{ binding: 2, sampler: { type: 'filtering' } }];
-    }
-    return null;
+    return this._fallbackShaders.getBindGroupLayoutEntriesForSynthesis(
+      this,
+      pipelineId,
+      groupIndex,
+      pipeMeta,
+      renderStateExt
+    );
   }
 
   /**
@@ -13993,49 +10280,12 @@ class WgpuCommandProcessor {
   }
 
   _maybeSpecializeFallbackPipeline(pass, vertexCount, instanceCount) {
-    const ps = this._presentState;
-    if (ps.activePipelineId === null || !this.shaderFallbackRouter) {
-      return;
-    }
-    const pipeMeta = this._pipelineMeta.get(ps.activePipelineId);
-    if (!pipeMeta || !pipeMeta.isFallback) {
-      return;
-    }
-    const scratch = this._fallbackProfileStateScratch;
-    scratch.vertexCount = vertexCount;
-    scratch.instanceCount = instanceCount;
-    scratch.vertexStride = pipeMeta.vertexStride || 0;
-    const desiredProfile = selectFallbackShaderProfile(scratch);
-    if (
-      desiredProfile === FALLBACK_PROFILE.DEFAULT ||
-      desiredProfile === pipeMeta.fallbackProfile
-    ) {
-      return;
-    }
-    const spec = this._getOrCreateSpecializedFallbackPipeline(pipeMeta, desiredProfile);
-    if (!spec || !spec.changed || !spec.pipeline) {
-      return;
-    }
-    const key = `${pipeMeta.id}|${desiredProfile}`;
-    if (ps.specializedActiveKey !== key) {
-      this._passSetPipeline(pass, spec.pipeline);
-      for (const [groupIndex, boundBg] of this._boundBindGroups.entries()) {
-        if (boundBg && boundBg.meta) {
-          const specBg = this._getOrCreateSpecializedBindGroup(
-            pipeMeta.id,
-            desiredProfile,
-            spec.pipeline,
-            groupIndex,
-            boundBg.meta
-          );
-          if (specBg) {
-            this._passSetBindGroup(pass, groupIndex, specBg);
-            boundBg.bindGroup = specBg;
-          }
-        }
-      }
-      ps.specializedActiveKey = key;
-    }
+    return this._fallbackShaders.maybeSpecializeFallbackPipeline(
+      this,
+      pass,
+      vertexCount,
+      instanceCount
+    );
   }
 
   _executePresentRenderDraw(drawOpName, cmd, isIndexed, indirectBuffer = null) {
@@ -16753,168 +13003,6 @@ class WgpuCommandProcessor {
 
 const DEFAULT_TELEMETRY_INTERVAL_MS = 250;
 const DEFAULT_TELEMETRY_MISSING_LIMIT = 64;
-const DEFAULT_MISSING_SUMMARY_LIMIT = 32;
-const VALID_MISSING_SHADER_REASONS = Object.freeze(
-  new Set(['not_in_pack', 'reflection_failed', 'compile_failed', 'other'])
-);
-
-function sanitizeMissingShaderReason(raw) {
-  if (typeof raw !== 'string') {
-    return 'other';
-  }
-  const key = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[\s-]+/g, '_');
-  return VALID_MISSING_SHADER_REASONS.has(key) ? key : 'other';
-}
-
-/**
- * W179: Sanitize and bound a categorized missing-shader summary so telemetry snapshots and
- * `getStats` responses never expose host paths, raw WGSL, raw buffers, or unbounded lists.
- *
- * @param {object | null | undefined} raw
- * @param {number} [limit=DEFAULT_MISSING_SUMMARY_LIMIT]
- */
-function sanitizeMissingShaderSummary(raw, limit = DEFAULT_MISSING_SUMMARY_LIMIT) {
-  if (!raw || typeof raw !== 'object') {
-    return null;
-  }
-  const maxTop =
-    Number.isInteger(limit) && limit >= 0 ? limit : DEFAULT_MISSING_SUMMARY_LIMIT;
-  const countsByReasonSrc =
-    raw.countsByReason && typeof raw.countsByReason === 'object' ? raw.countsByReason : {};
-  const countsByStageSrc =
-    raw.countsByStage && typeof raw.countsByStage === 'object' ? raw.countsByStage : {};
-  const uniqueByReasonSrc =
-    raw.uniqueCountsByReason && typeof raw.uniqueCountsByReason === 'object'
-      ? raw.uniqueCountsByReason
-      : {};
-  const uniqueByStageSrc =
-    raw.uniqueCountsByStage && typeof raw.uniqueCountsByStage === 'object'
-      ? raw.uniqueCountsByStage
-      : {};
-  const guardSrc =
-    raw.realShaderGuard && typeof raw.realShaderGuard === 'object' ? raw.realShaderGuard : {};
-  const rawTop = Array.isArray(raw.topMissing) ? raw.topMissing : [];
-  const topMissing = [];
-  for (let i = 0; i < rawTop.length && topMissing.length < maxTop; i += 1) {
-    const row = rawTop[i];
-    if (!row || typeof row !== 'object') {
-      continue;
-    }
-    const rawHash =
-      row.hashHex !== undefined
-        ? row.hashHex
-        : row.hash !== undefined
-          ? row.hash
-          : row.shaderHash;
-    const hashBigInt = normalizeShaderHashBigInt(rawHash);
-    if (hashBigInt === null) {
-      continue;
-    }
-    const rowReasons = row.reasons && typeof row.reasons === 'object' ? row.reasons : {};
-    const reason = sanitizeMissingShaderReason(row.reason);
-    const lastReason = sanitizeMissingShaderReason(
-      row.lastReason !== undefined ? row.lastReason : reason
-    );
-    const cleanRow = {
-      hashHex: formatShaderHashHex(hashBigInt),
-      stage: sanitizeTelemetryStage(row.stage),
-      reason,
-      lastReason,
-      hitCount: toNonNegativeInt(
-        row.hitCount !== undefined ? row.hitCount : row.hits !== undefined ? row.hits : row.count,
-        0
-      ),
-      reasons: {
-        not_in_pack: toNonNegativeInt(rowReasons.not_in_pack, 0),
-        reflection_failed: toNonNegativeInt(rowReasons.reflection_failed, 0),
-        compile_failed: toNonNegativeInt(rowReasons.compile_failed, 0),
-        other: toNonNegativeInt(rowReasons.other, 0),
-      },
-    };
-    const firstSeenMs = toNonNegativeFinite(row.firstSeenMs);
-    const lastSeenMs = toNonNegativeFinite(row.lastSeenMs);
-    if (firstSeenMs !== null) {
-      cleanRow.firstSeenMs = firstSeenMs;
-    }
-    if (lastSeenMs !== null) {
-      cleanRow.lastSeenMs = lastSeenMs;
-    }
-    topMissing.push(cleanRow);
-  }
-  return {
-    totalMissingEvents: toNonNegativeInt(raw.totalMissingEvents, 0),
-    uniqueMissingHashes: toNonNegativeInt(raw.uniqueMissingHashes, topMissing.length),
-    maxTrackedHashes: toNonNegativeInt(raw.maxTrackedHashes, 0),
-    overflowCount: toNonNegativeInt(raw.overflowCount, 0),
-    countsByReason: {
-      not_in_pack: toNonNegativeInt(countsByReasonSrc.not_in_pack, 0),
-      reflection_failed: toNonNegativeInt(countsByReasonSrc.reflection_failed, 0),
-      compile_failed: toNonNegativeInt(countsByReasonSrc.compile_failed, 0),
-      other: toNonNegativeInt(countsByReasonSrc.other, 0),
-    },
-    countsByStage: {
-      vertex: toNonNegativeInt(countsByStageSrc.vertex, 0),
-      fragment: toNonNegativeInt(countsByStageSrc.fragment, 0),
-      compute: toNonNegativeInt(countsByStageSrc.compute, 0),
-    },
-    uniqueCountsByReason: {
-      not_in_pack: toNonNegativeInt(uniqueByReasonSrc.not_in_pack, 0),
-      reflection_failed: toNonNegativeInt(uniqueByReasonSrc.reflection_failed, 0),
-      compile_failed: toNonNegativeInt(uniqueByReasonSrc.compile_failed, 0),
-      other: toNonNegativeInt(uniqueByReasonSrc.other, 0),
-    },
-    uniqueCountsByStage: {
-      vertex: toNonNegativeInt(uniqueByStageSrc.vertex, 0),
-      fragment: toNonNegativeInt(uniqueByStageSrc.fragment, 0),
-      compute: toNonNegativeInt(uniqueByStageSrc.compute, 0),
-    },
-    realShaderGuard: {
-      registeredRealShaders: toNonNegativeInt(guardSrc.registeredRealShaders, 0),
-      blockedOverrideCount: toNonNegativeInt(guardSrc.blockedOverrideCount, 0),
-      overflowBlockedCount: toNonNegativeInt(guardSrc.overflowBlockedCount, 0),
-    },
-    topMissing,
-  };
-}
-
-const MAX_GPU_ERROR_DETAIL_CHARS = 256;
-
-/**
- * Reduce a thrown/rejected WebGPU error to a single-line `Name: message` string with URLs
- * stripped and length capped, suitable for validation telemetry.
- *
- * @param {unknown} err
- * @returns {string}
- */
-function sanitizeGpuErrorDetail(err) {
-  let name = '';
-  let message = '';
-  try {
-    if (err && typeof err === 'object') {
-      name = typeof err.name === 'string' ? err.name : '';
-      message = typeof err.message === 'string' ? err.message : '';
-    } else if (err !== undefined && err !== null) {
-      message = String(err);
-    }
-  } catch (_) {
-    message = '';
-  }
-  message = message
-    .replace(/\b(?:https?|file|blob):\/\/\S+/gi, '<url>')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (message.length === 0) {
-    message = 'operation failed';
-  }
-  const detail = name && name !== 'Error' ? `${name}: ${message}` : message;
-  return detail.length > MAX_GPU_ERROR_DETAIL_CHARS
-    ? `${detail.slice(0, MAX_GPU_ERROR_DETAIL_CHARS - 3)}...`
-    : detail;
-}
-
 function toNonNegativeInt(value, fallback = 0) {
   if (value === undefined || value === null || value === '') {
     return fallback;
@@ -17307,75 +13395,6 @@ function resolveGpuRecorderTelemetry(processor, stats) {
     lastSpikeFrameMs: toNonNegativeFinite(raw.lastSpikeFrameMs) ?? 0,
     bypassedPackets: toNonNegativeInt(raw.bypassedPackets, 0),
   };
-}
-
-function sanitizeTelemetryStage(stage) {
-  if (typeof stage === 'number') {
-    return WGPK_STAGE_NAMES[stage] || 'unknown';
-  }
-  if (typeof stage === 'string') {
-    const key = stage.trim().toLowerCase();
-    if (key === 'vertex' || key === 'vs' || key === 'vert' || key === '1') {
-      return 'vertex';
-    }
-    if (
-      key === 'fragment' ||
-      key === 'fs' ||
-      key === 'frag' ||
-      key === 'pixel' ||
-      key === 'ps' ||
-      key === '2'
-    ) {
-      return 'fragment';
-    }
-    if (key === 'compute' || key === 'cs' || key === 'comp' || key === '3') {
-      return 'compute';
-    }
-  }
-  return 'unknown';
-}
-
-function sanitizeMissingShaderRecord(entry) {
-  if (!entry || typeof entry !== 'object') {
-    return null;
-  }
-  const rawHash =
-    entry.hash !== undefined
-      ? entry.hash
-      : entry.shaderHash !== undefined
-        ? entry.shaderHash
-        : entry.hashHex;
-  const hashBigInt = normalizeShaderHashBigInt(rawHash);
-  if (hashBigInt === null) {
-    return null;
-  }
-  const hash = formatShaderHashHex(hashBigInt);
-  const stage = sanitizeTelemetryStage(entry.stage);
-  const rawHits =
-    entry.hitCount !== undefined
-      ? entry.hitCount
-      : entry.hits !== undefined
-        ? entry.hits
-        : entry.drawCount !== undefined
-          ? entry.drawCount
-          : entry.count;
-  const hitCount = rawHits === undefined || rawHits === null ? 1 : toNonNegativeInt(rawHits, 0);
-  const firstSeenMs = toNonNegativeFinite(entry.firstSeenMs);
-  const lastSeenMs = toNonNegativeFinite(entry.lastSeenMs);
-
-  const sanitized = {
-    hash,
-    stage,
-    hits: hitCount,
-    hitCount,
-  };
-  if (firstSeenMs !== null) {
-    sanitized.firstSeenMs = firstSeenMs;
-  }
-  if (lastSeenMs !== null) {
-    sanitized.lastSeenMs = lastSeenMs;
-  }
-  return sanitized;
 }
 
 /**
@@ -18100,105 +14119,6 @@ function resolveMissingShaderSummaryTelemetry(processor, stats, limit = DEFAULT_
     raw = null;
   }
   return sanitizeMissingShaderSummary(raw, limit);
-}
-
-/**
- * W167: sanitized default fallback sampler synthesis counters.
- */
-function resolveFallbackSamplerTelemetry(processor, stats) {
-  let cacheStats = null;
-  try {
-    if (
-      processor &&
-      processor.pipelineCache &&
-      typeof processor.pipelineCache.getStats === 'function'
-    ) {
-      cacheStats = processor.pipelineCache.getStats();
-    } else if (stats && stats.pipelineCache && typeof stats.pipelineCache === 'object') {
-      cacheStats = stats.pipelineCache;
-    }
-  } catch (_) {
-    cacheStats = null;
-  }
-  const localCreated =
-    processor && typeof processor._fallbackSamplersCreated === 'number'
-      ? toNonNegativeInt(processor._fallbackSamplersCreated, 0)
-      : 0;
-  const localSynthesized =
-    processor && typeof processor._fallbackSamplerBindingsSynthesized === 'number'
-      ? toNonNegativeInt(processor._fallbackSamplerBindingsSynthesized, 0)
-      : 0;
-  const localCount =
-    processor &&
-    processor._defaultFallbackSamplers &&
-    typeof processor._defaultFallbackSamplers.size === 'number'
-      ? toNonNegativeInt(processor._defaultFallbackSamplers.size, 0)
-      : 0;
-  const cacheCreated = toNonNegativeInt(cacheStats && cacheStats.fallbackSamplersCreated, 0);
-  const cacheSynthesized = toNonNegativeInt(
-    cacheStats && cacheStats.fallbackSamplerBindingsSynthesized,
-    0
-  );
-  const cacheCount = toNonNegativeInt(cacheStats && cacheStats.fallbackSamplerCount, 0);
-  return {
-    fallbackSamplersCreated:
-      stats && stats.fallbackSamplersCreated !== undefined && cacheCreated + localCreated === 0
-        ? toNonNegativeInt(stats.fallbackSamplersCreated, 0)
-        : cacheCreated + localCreated,
-    fallbackSamplerBindingsSynthesized:
-      stats &&
-      stats.fallbackSamplerBindingsSynthesized !== undefined &&
-      cacheSynthesized + localSynthesized === 0
-        ? toNonNegativeInt(stats.fallbackSamplerBindingsSynthesized, 0)
-        : cacheSynthesized + localSynthesized,
-    fallbackSamplerCount: cacheCount + localCount,
-  };
-}
-
-/**
- * W100: read sanitized device-loss counters from `processor.getDeviceLossStats()` (or a
- * `stats.deviceLoss` object), defaulting to zeros / null / false.
- *
- * @returns {{ deviceLostCount: number, deviceRecoveredCount: number, lastDeviceLostReason: string | null, deviceRecovering: boolean }}
- */
-function resolveDeviceLossTelemetry(processor, stats) {
-  let raw = null;
-  if (processor && typeof processor.getDeviceLossStats === 'function') {
-    try {
-      raw = processor.getDeviceLossStats();
-    } catch (_) {
-      raw = null;
-    }
-  }
-  if (
-    (!raw || typeof raw !== 'object') &&
-    stats &&
-    stats.deviceLoss &&
-    typeof stats.deviceLoss === 'object'
-  ) {
-    raw = stats.deviceLoss;
-  }
-  const src = raw && typeof raw === 'object' ? raw : {};
-  let lastDeviceLostReason = null;
-  if (typeof src.lastDeviceLostReason === 'string' && src.lastDeviceLostReason.length > 0) {
-    lastDeviceLostReason = sanitizeGpuErrorDetail({ message: src.lastDeviceLostReason });
-  }
-  const deviceStats = {
-    deviceLostCount: toNonNegativeInt(src.deviceLostCount, 0),
-    deviceRecoveredCount: toNonNegativeInt(src.deviceRecoveredCount, 0),
-    lastDeviceLostReason,
-    deviceRecovering: src.deviceRecovering === true,
-  };
-  // W104: live-resource replay counters (only when the processor tracks replay).
-  if (src.replayedResourceCount !== undefined || src.replayedBufferWriteCount !== undefined) {
-    deviceStats.replayedResourceCount = toNonNegativeInt(src.replayedResourceCount, 0);
-    deviceStats.replayedBufferWriteCount = toNonNegativeInt(src.replayedBufferWriteCount, 0);
-  }
-  if (src.replayBindGroupEvictions !== undefined || src.replayLogOverflowCount !== undefined) {
-    deviceStats.replayBindGroupEvictions = toNonNegativeInt(src.replayBindGroupEvictions, 0);
-    deviceStats.replayLogOverflowCount = toNonNegativeInt(src.replayLogOverflowCount, 0);
-  }
-  return deviceStats;
 }
 
 const RENDER_STATE_TELEMETRY_KEYS = Object.freeze([
@@ -19083,55 +15003,7 @@ function createWgpuWorkerHandler(options = {}) {
    * @returns {Promise<{ device: GPUDevice, ctx: GPUCanvasContext | null, format: string }>}
    */
   async function defaultRecoverGpuDevice(targetProcessor) {
-    if (typeof navigator === 'undefined' || !navigator.gpu) {
-      throw new Error('navigator.gpu unavailable in worker');
-    }
-    const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-    if (!adapter) {
-      throw new Error('no WebGPU adapter available');
-    }
-    const gpuAdapter = await extractSanitizedGpuAdapter(adapter);
-    const {
-      device,
-      enabledFeatures,
-      hasSubgroups,
-      subgroupMinSize,
-      subgroupMaxSize,
-    } = await requestNegotiatedDevice(adapter);
-    if (!device || typeof device !== 'object') {
-      throw new Error('requestDevice returned no device');
-    }
-    let format = targetProcessor && targetProcessor.format ? targetProcessor.format : 'bgra8unorm';
-    try {
-      const preferred = navigator.gpu.getPreferredCanvasFormat();
-      if (typeof preferred === 'string' && preferred.length > 0) {
-        format = preferred;
-      }
-    } catch (_) {
-      // Keep the previous format.
-    }
-    let ctx = targetProcessor ? targetProcessor.ctx : null;
-    if (canvas && typeof canvas.getContext === 'function') {
-      try {
-        const nextCtx = canvas.getContext('webgpu');
-        if (nextCtx) {
-          ctx = nextCtx;
-        }
-      } catch (_) {
-        // Fall back to the existing context object.
-      }
-    }
-    return {
-      device,
-      ctx,
-      format,
-      gpuAdapter,
-      adapter,
-      enabledFeatures,
-      hasSubgroups,
-      subgroupMinSize,
-      subgroupMaxSize,
-    };
+    return recoverGpuDeviceWithAdapter(targetProcessor, { canvas });
   }
 
   /**
@@ -21064,8 +16936,12 @@ const exportedApi = {
   resolveReplayShadowsApi,
   resolveWgpuStagingPoolApi,
   resolveWgpuPresentSurfaceApi,
+  resolveWgpuFallbackShadersApi,
+  resolveWgpuDeviceRecoveryApi,
   WgpuStagingPool,
   WgpuPresentSurface,
+  WgpuFallbackShaders,
+  WgpuDeviceRecovery,
   estimateTextureBytes,
   planClearTextureCopies,
   decodeReadbackPayload,
