@@ -6190,6 +6190,147 @@ void test_pass_state_diff_elision() {
     CHECK(ex.stats_json().find("\"redundant_state_calls_skipped\": 20") != std::string::npos);
 }
 
+// #2348 (Refs #663): compute shaders translated with `rt_arena == true` call `pg6_bvh_intersect`
+// and `pg6_load32` without defining them, expecting the runtime to prepend `rt_bvh::prelude_wgsl()`.
+// Verify both inline WGSL and pack-backed (worker-thread) shader materialization compile and create
+// compute pipelines with zero Dawn validation errors, and execute cleanly with fitted group-3 dummies.
+void test_rt_bvh_prelude_compute() {
+    static const char* const kRtComputeWgsl = R"(
+diagnostic(off, derivative_uniformity);
+@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let loaded = pg6_load32(vec2<u32>(0u, 0u));
+    let hit = pg6_bvh_intersect(
+        vec4<u32>(0u, 0u, 0u, 0u),
+        vec2<u32>(4u, 0u),
+        100.0,
+        vec3<f32>(0.0, 0.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+        vec3<f32>(1e30, 1e30, 1.0));
+    out_buf[0] = loaded;
+    out_buf[1] = hit.x;
+    out_buf[2] = hit.y;
+    out_buf[3] = hit.z;
+}
+)";
+    const uint32_t sentinel[4] = {0x11223344u, 0x22334455u, 0x33445566u, 0x44556677u};
+    const uint32_t want[4] = {0u, 0xffffffffu, 0xffffffffu, 0xffffffffu};
+
+    // 1) Inline WGSL path (both fitted explicit group-0-only layout and layout:'auto').
+    {
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        if (!ex) {
+            CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+            return;
+        }
+        gpu::CommandEncoder setup;
+        setup.create_buffer(10, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+        setup.write_buffer(10, 0, sentinel, static_cast<uint32_t>(sizeof sentinel));
+        setup.create_shader_module(11, GpuShaderStage::Compute, kRtComputeWgsl);
+        create_layouts(setup, 12, 13, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = 14;
+        cp.cs_module_id = 11;
+        cp.pipeline_layout_id = 13;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        GpuCreateComputePipeline2Payload cp_auto{};
+        cp_auto.id = 15;
+        cp_auto.cs_module_id = 11;
+        cp_auto.pipeline_layout_id = 0;  // layout: 'auto'
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp_auto));
+        create_bind_group(setup, 16, 12, {bg_entry(0, GpuBindResourceType::Buffer, 10)});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(14);
+        set_bind_group2(frame, 0, 16);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        run(*ex, frame);
+        ex->wait_idle();
+        ex->poll();
+
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(10, 0, 16, &out, &err));
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        const ExecutorStats& s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.invalid_pipelines == 0);
+        CHECK(s.layout_fit_pipelines == 1);
+        CHECK(s.dispatches == 1);
+    }
+
+    // 2) Pack-backed shader-worker materialization path (std-pack boot path).
+    {
+        const std::string pack_path = "test_rt_bvh_prelude_compute.wgsl.pack";
+        const uint64_t hash = 0x00b16b00b5c02348ull;
+        CHECK(write_one_shader_pack(pack_path, hash, 3, kRtComputeWgsl));
+
+        ExecutorOptions opts;
+        opts.width = kW;
+        opts.height = kH;
+        opts.async_pipelines = true;
+        set_env("PG6_PIPELINE_WAIT_MS", "10000");
+        NativeExecutor::CreateStatus status;
+        std::string error;
+        auto ex = NativeExecutor::create(opts, &status, &error);
+        set_env("PG6_PIPELINE_WAIT_MS", "");
+        if (!ex) {
+            std::error_code ec;
+            std::filesystem::remove(pack_path, ec);
+            CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+            return;
+        }
+        CHECK(ex->load_wgsl_pack(pack_path, &error));
+
+        gpu::CommandEncoder setup;
+        setup.create_buffer(20, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc | GpuBufferUsage::CopyDst, 16);
+        setup.write_buffer(20, 0, sentinel, static_cast<uint32_t>(sizeof sentinel));
+        setup.create_shader_module(21, GpuShaderStage::Compute, "0x00b16b00b5c02348");
+        create_layouts(setup, 22, 23, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+        GpuCreateComputePipeline2Payload cp{};
+        cp.id = 24;
+        cp.cs_module_id = 21;
+        cp.pipeline_layout_id = 23;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+        create_bind_group(setup, 25, 22, {bg_entry(0, GpuBindResourceType::Buffer, 20)});
+        run(*ex, setup);
+
+        gpu::CommandEncoder frame;
+        frame.begin_frame();
+        frame.set_compute_pipeline(24);
+        set_bind_group2(frame, 0, 25);
+        frame.dispatch_compute(1, 1, 1);
+        frame.present();
+        run(*ex, frame);
+        ex->wait_idle();
+        ex->poll();
+
+        std::vector<uint8_t> out;
+        std::string err;
+        CHECK(ex->read_buffer(20, 0, 16, &out, &err));
+        CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+        const ExecutorStats& s = ex->stats();
+        CHECK(s.device_errors == 0);
+        CHECK(s.invalid_pipelines == 0);
+        CHECK(s.async_pipeline_failures == 0);
+        CHECK(s.dispatches == 1);
+        if (s.shader_workers > 0) {
+            CHECK(s.shader_async == 1);
+        }
+        ex.reset();
+        std::error_code ec;
+        std::filesystem::remove(pack_path, ec);
+    }
+}
+
 int main() {
     if (const char* v = std::getenv("PG6_TEST_REAL_TDR"); v && *v == '1') return test_real_tdr();
     ExecutorOptions opts;
@@ -6282,6 +6423,7 @@ int main() {
     test_split_passes(*ex);
     test_usage_snapshots(*ex);
     test_usage_scope_skips(*ex);
+    test_rt_bvh_prelude_compute();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

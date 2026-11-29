@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
+#include "gpu/rt_bvh.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/clear_model.h"
@@ -31,6 +32,7 @@
 #include "gpu/native_exec/m2_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/replay_frames.h"
+#include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
 #include "gpu/native_exec/stream_model.h"
@@ -2162,6 +2164,172 @@ void test_target_dump_model() {
     CHECK(show_target_wgsl(false).find("u.mode.y == 1u") != std::string::npos);
 }
 
+void test_rt_prelude_model() {
+    const std::string_view prelude = playgta6::gpu::rt_bvh::prelude_wgsl();
+    CHECK(!prelude.empty());
+    CHECK(prelude.find("fn pg6_load32(") != std::string_view::npos);
+    CHECK(prelude.find("fn pg6_bvh_intersect(") != std::string_view::npos);
+
+    // Empty and BOM-only inputs never trigger injection.
+    CHECK(!wgsl_needs_rt_bvh_prelude(""));
+    CHECK(!wgsl_needs_rt_bvh_prelude("", true));
+    CHECK(!wgsl_needs_rt_bvh_prelude("\xEF\xBB\xBF", true));
+
+    // Non-RT shader: zero-copy fast path leaves `out` untouched.
+    const std::string normal =
+        "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(64) fn cs_main() { out[0] = 42u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(normal));
+    std::string out = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(normal, prelude, false, &out));
+    CHECK(out == "untouched");
+    bool injected = true;
+    CHECK(inject_rt_bvh_prelude_if_needed(normal, prelude, false, &injected) == normal);
+    CHECK(!injected);
+
+    // Unrelated identifiers sharing a substring or non-call references must not trigger injection.
+    const std::string unrelated =
+        "@compute @workgroup_size(1) fn cs_main() {\n"
+        "  let a = pg6_load32_stub(vec2<u32>(0u));\n"
+        "  let b = my_pg6_bvh_intersect();\n"
+        "  let pg6_load32 = 1u;\n"
+        "  let pg6_bvh_intersect = pg6_load32;\n"
+        "}\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(unrelated));
+
+    // Comment-only mentions (line comments, block comments, nested WGSL block comments) must not trigger.
+    const std::string comments_only =
+        "// pg6_bvh_intersect(desc, node, extent, o, d, inv)\n"
+        "/* pg6_load32(vec2<u32>(0u, 0u)) */\n"
+        "/* outer /* pg6_bvh_intersect(a) */ pg6_bvh_trace_ray(r) */\n"
+        "@compute @workgroup_size(1) fn cs_main() { let x = 1u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(comments_only));
+    out = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(comments_only, prelude, false, &out));
+    CHECK(out == "untouched");
+
+    // Live calls to pg6_bvh_intersect, pg6_load32, and pg6_bvh_trace_ray trigger injection.
+    const std::string calls_intersect =
+        "@group(0) @binding(0) var<storage, read_write> out: array<u32>;\n"
+        "@compute @workgroup_size(1) fn cs_main() {\n"
+        "  let h = pg6_bvh_intersect(vec4<u32>(0u), vec2<u32>(4u, 0u), 10.0, vec3<f32>(0.0), vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0));\n"
+        "  out[0] = h.x;\n"
+        "}\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_intersect));
+    CHECK(maybe_inject_rt_bvh_prelude(calls_intersect, prelude, false, &out));
+    CHECK(out.find(prelude) == 0);
+    CHECK(out.find(calls_intersect) != std::string::npos);
+
+    // Group binding scan on the injected WGSL must see @group(3) @binding(16..21) for layout fitting.
+    const auto groups = parse_wgsl_group_bindings(out);
+    CHECK(groups.size() == 4);
+    CHECK(groups[0].size() == 1 && groups[0][0].binding == 0);
+    CHECK(groups[3].size() == 6);
+    if (groups[3].size() == 6) {
+        CHECK(groups[3][0].binding == 16 && groups[3][0].kind == WgslBindingKind::Storage);
+        CHECK(groups[3][4].binding == 20 && groups[3][4].kind == WgslBindingKind::ReadOnlyStorage);
+        CHECK(groups[3][5].binding == 21 && groups[3][5].kind == WgslBindingKind::Storage);
+    }
+
+    // Idempotence: a second pass over already-prepended WGSL returns false and leaves it unchanged.
+    CHECK(!wgsl_needs_rt_bvh_prelude(out));
+    CHECK(!wgsl_needs_rt_bvh_prelude(out, true));
+    std::string out2 = "untouched";
+    CHECK(!maybe_inject_rt_bvh_prelude(out, prelude, false, &out2));
+    CHECK(out2 == "untouched");
+    CHECK(!maybe_inject_rt_bvh_prelude(out, prelude, true, &out2));
+    CHECK(out2 == "untouched");
+
+    // Spaced/commented call syntax and pg6_bvh_trace_ray also trigger.
+    const std::string calls_load_spaced =
+        "@compute @workgroup_size(1) fn cs_main() { let w = pg6_load32 /*ok*/ (vec2<u32>(0u, 0u)); }\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_load_spaced));
+    // Alias-safe in-place injection when `wgsl` views `*out`.
+    std::string inplace = calls_load_spaced;
+    CHECK(maybe_inject_rt_bvh_prelude(inplace, prelude, false, &inplace));
+    CHECK(inplace.find("fn pg6_load32(") != std::string::npos);
+    CHECK(inplace.find(calls_load_spaced) != std::string::npos);
+    CHECK(!maybe_inject_rt_bvh_prelude(inplace, prelude, false, &inplace));
+
+    const std::string calls_trace =
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_bvh_trace_ray(vec3<f32>(0.0)); }\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(calls_trace));
+
+    // Leading WGSL global directives (`enable`, `requires`, `diagnostic`) stay BEFORE the injected prelude.
+    const std::string with_directives =
+        "\xEF\xBB\xBF// Header comment\n"
+        "/* outer /* nested */ comment */\n"
+        "enable f16; // half precision\n"
+        "enable subgroups;\n"
+        "requires readonly_and_readwrite_storage_textures;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "\n"
+        "@group(0) @binding(0) var<storage, read_write> out_buf: array<u32>;\n"
+        "@compute @workgroup_size(64) fn cs_main() { out_buf[0] = pg6_load32(vec2<u32>(0u, 0u)); }\n";
+    std::string dir_out = inject_rt_bvh_prelude_if_needed(with_directives, prelude, false, &injected);
+    CHECK(injected);
+    CHECK(dir_out.find("\xEF\xBB\xBF") == std::string::npos);  // BOM stripped, never embedded mid-file
+    const size_t p_f16 = dir_out.find("enable f16; // half precision\n");
+    const size_t p_sub = dir_out.find("enable subgroups;");
+    const size_t p_req = dir_out.find("requires readonly_and_readwrite_storage_textures;");
+    const size_t p_diag = dir_out.find("diagnostic(off, derivative_uniformity);");
+    const size_t p_prel = dir_out.find(prelude);
+    const size_t p_decl = dir_out.find("@group(0) @binding(0) var<storage, read_write> out_buf");
+    CHECK(p_f16 != std::string::npos && p_sub > p_f16 && p_req > p_sub && p_diag > p_req);
+    CHECK(p_prel != std::string::npos && p_prel > p_diag);
+    CHECK(p_decl != std::string::npos && p_decl > p_prel);
+    CHECK(inject_rt_bvh_prelude_if_needed(dir_out, prelude, false, &injected) == dir_out && !injected);
+
+    // Single-line directive followed immediately by a declaration splits cleanly.
+    const std::string inline_dir =
+        "enable subgroups; @compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }";
+    CHECK(maybe_inject_rt_bvh_prelude(inline_dir, prelude, false, &out));
+    CHECK(out.find("enable subgroups;\n") == 0);
+    CHECK(out.find(prelude) > out.find("enable subgroups;"));
+
+    // Commented directive and identifier starting with `enable` do not split the module.
+    const std::string commented_dir =
+        "// enable f16;\nconst enable_rt: u32 = 1u;\n@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(enable_rt, 0u)); }";
+    CHECK(maybe_inject_rt_bvh_prelude(commented_dir, prelude, false, &out));
+    CHECK(out.find(prelude) == 0);
+
+    // Deduplicate `enable` and `diagnostic` directives if a custom prelude also carries them.
+    const std::string custom_prelude =
+        "enable subgroups, f16;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "fn pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n";
+    const std::string wgsl_with_dup =
+        "enable subgroups;\n"
+        "diagnostic(off, derivative_uniformity);\n"
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }\n";
+    CHECK(maybe_inject_rt_bvh_prelude(wgsl_with_dup, custom_prelude, false, &out));
+    CHECK(out.find("enable subgroups;") != std::string::npos);
+    CHECK(out.find("enable subgroups;", out.find("enable subgroups;") + 1) == std::string::npos);
+    CHECK(out.find("enable f16;\n") != std::string::npos);
+    const size_t d1 = out.find("diagnostic(off, derivative_uniformity);");
+    CHECK(d1 != std::string::npos && out.find("diagnostic(off, derivative_uniformity);", d1 + 1) == std::string::npos);
+    CHECK(out.find("fn pg6_load32(") > out.find("enable f16;"));
+
+    // Already-defined helpers (even defined after the call or with comments between `fn` and name) never double-define.
+    const std::string already_defined =
+        "@compute @workgroup_size(1) fn cs_main() { _ = pg6_load32(vec2<u32>(0u)); }\n"
+        "fn /*comment*/ pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n";
+    CHECK(!wgsl_needs_rt_bvh_prelude(already_defined));
+    CHECK(!wgsl_needs_rt_bvh_prelude(already_defined, true));
+
+    // `reflection_rt_arena = true` injects even without a helper call in the body (unless already defined).
+    CHECK(wgsl_needs_rt_bvh_prelude(normal, true));
+    CHECK(maybe_inject_rt_bvh_prelude(normal, prelude, true, &out));
+    CHECK(out.find(prelude) == 0);
+    CHECK(!wgsl_needs_rt_bvh_prelude(out, true));
+
+    // Commented-out definition does not block `reflection_rt_arena = true`.
+    const std::string commented_def =
+        "// fn pg6_load32(addr: vec2<u32>) -> u32 { return 0u; }\n"
+        "@compute @workgroup_size(1) fn cs_main() {}\n";
+    CHECK(wgsl_needs_rt_bvh_prelude(commented_def, true));
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -2204,6 +2372,7 @@ int main() {
     test_adapter_model();
     test_usage_scope_model();
     test_binding_access_model();
+    test_rt_prelude_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

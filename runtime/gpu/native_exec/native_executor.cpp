@@ -39,6 +39,7 @@
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
 #include "gpu/present_pacing.h"
+#include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
@@ -61,6 +62,7 @@
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
 #include "gpu/native_exec/replay_frames.h"
+#include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/screenshot_model.h"
 #include "gpu/native_exec/shader_workers.h"
 #include "gpu/native_exec/show_target_model.h"
@@ -4793,6 +4795,7 @@ struct NativeExecutor::Impl {
         e->stage = h.stage;
         e->hash = shader_hash;
         e->reflect_hash = text_hash;
+        maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &code);
         e->explicit_ep = extract_wgsl_entry_point(code, stage_name);
         e->module = make_module(code);
         e->code = std::move(code);
@@ -4808,11 +4811,15 @@ struct NativeExecutor::Impl {
     // builders would do with the WGSL text, so the executor only picks up the results. Touches only
     // the entry (owned by the worker until `ready`), the pack (locked reads) and the device (thread-safe
     // with ImplicitDeviceSynchronization).
-    // A pack shader's WGSL text (renumbered when the entry asks for it), nullopt when the pack has none.
+    // A pack shader's WGSL text (renumbered when the entry asks for it, with the RT BVH prelude
+    // prepended when required), nullopt when the pack has none.
     static std::optional<std::string> pack_text(const std::shared_ptr<WgslPack>& pk, const ShaderEntry& e) {
         std::optional<std::string> hit = pk ? pk->get(e.hash) : std::nullopt;
-        if (hit && !hit->empty() && e.group0_binding_shift != 0) {
-            *hit = shift_wgsl_group0_bindings(*hit, e.group0_binding_shift);
+        if (hit && !hit->empty()) {
+            if (e.group0_binding_shift != 0) {
+                *hit = shift_wgsl_group0_bindings(*hit, e.group0_binding_shift);
+            }
+            maybe_inject_rt_bvh_prelude(*hit, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &*hit);
         }
         return hit;
     }
@@ -5040,7 +5047,7 @@ struct NativeExecutor::Impl {
     const std::vector<std::vector<WgslBinding>>& groups_of(const ShaderEntry& e) {
         if (!e.groups_cache) {
             const uint64_t t0 = now_ns();
-            e.groups_cache = parse_wgsl_group_bindings(e.code);
+            e.groups_cache = parse_wgsl_group_bindings(code_of(e));
             note_scan(now_ns() - t0);
         }
         return *e.groups_cache;
@@ -5099,8 +5106,11 @@ struct NativeExecutor::Impl {
     }
 
     wgpu::ShaderModule make_module(const std::string& code) {
+        std::string patched;
+        const std::string& src =
+            maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &patched) ? patched : code;
         wgpu::ShaderSourceWGSL wgsl{};
-        wgsl.code = {code.data(), code.size()};
+        wgsl.code = {src.data(), src.size()};
         wgpu::ShaderModuleDescriptor desc{};
         desc.nextInChain = &wgsl;
         return device.CreateShaderModule(&desc);
