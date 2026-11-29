@@ -2018,21 +2018,35 @@ bool take_views_logged(const HostRange* ranges, size_t n, uintptr_t origin, uint
     if (first_run != g_view_runs.begin() && std::prev(first_run)->second > lo_all) {
         --first_run;
     }
-    // The view bytes in the ranges: at least the number of views a walk would visit (x 64 KiB).
+    // The first run ending after `at`, from `r` (a run at or before it): a few steps, else a lookup (the
+    // ranges of a flush are spread over the address space, with many runs between them).
+    auto run_from = [](std::map<uintptr_t, uintptr_t>::iterator r, uintptr_t at) {
+        for (int k = 0; k < 8; ++k) {
+            if (r == g_view_runs.end() || r->second > at) {
+                return r;
+            }
+            ++r;
+        }
+        auto j = g_view_runs.upper_bound(at);
+        if (j != g_view_runs.begin() && std::prev(j)->second > at) {
+            --j;
+        }
+        return j;
+    };
+    // The view bytes in the ranges: at least the number of views a walk would visit (x 64 KiB). Only a
+    // single take asks (a batch always reads the log).
     uint64_t view_bytes = 0;
-    {
+    if (!batch) {
         auto r = first_run;
         for (size_t i = 0; i < n && r != g_view_runs.end(); ++i) {
-            while (r != g_view_runs.end() && r->second <= ranges[i].first) {
-                ++r;
-            }
+            r = run_from(r, ranges[i].first);
             for (auto q = r; q != g_view_runs.end() && q->first < ranges[i].second; ++q) {
                 view_bytes += std::min(q->second, ranges[i].second) - std::max(q->first, ranges[i].first);
             }
         }
-    }
-    if (!batch && (view_bytes >> kUnarmedGranuleShift) <= 8) {
-        return false;  // a few views: the walk is cheaper than reading the log
+        if ((view_bytes >> kUnarmedGranuleShift) <= 8) {
+            return false;  // a few views: the walk is cheaper than reading the log
+        }
     }
     thread_local std::vector<HostRange> written;
     uint64_t clock = 0;
@@ -2101,12 +2115,10 @@ bool take_views_logged(const HostRange* ranges, size_t n, uintptr_t origin, uint
         if (end <= start) {
             continue;
         }
-        while (run != g_view_runs.end() && run->second <= start) {
-            ++run;
-        }
-        while (w < written.size() && written[w].second <= start) {
-            ++w;
-        }
+        run = run_from(run, start);
+        w = static_cast<size_t>(std::partition_point(written.begin() + static_cast<std::ptrdiff_t>(w), written.end(),
+                                                     [&](const HostRange& x) { return x.second <= start; }) -
+                                written.begin());
         uintptr_t at = start;
         size_t wi = w;
         for (auto r = run; r != g_view_runs.end() && r->first < end; ++r) {

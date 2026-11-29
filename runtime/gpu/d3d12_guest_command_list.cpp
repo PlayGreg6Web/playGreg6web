@@ -1596,7 +1596,40 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         resolved.push_back(list);
     }
     // One submission: changed CPU-visible buffers, then each list's CPU-sourced copies and packets.
-    std::vector<CommandEncoder> parts(1 + resolved.size());
+    // The encoders are this thread's, kept between submissions: a fresh one regrew from 4 KiB by realloc
+    // in every flush (copying its uploads again at each doubling, ~11% of the flush). submit_parts hands
+    // the bytes on before returning. A nested execute on the thread gets encoders of its own.
+    thread_local std::vector<CommandEncoder> t_parts;
+    thread_local bool t_parts_busy = false;
+    std::vector<CommandEncoder> own_parts;
+    const bool reuse = !t_parts_busy;
+    std::vector<CommandEncoder>& parts = reuse ? t_parts : own_parts;
+    struct PartsRelease {
+        bool reuse;
+        std::vector<CommandEncoder>& parts;
+        ~PartsRelease() {
+            if (!reuse) {
+                return;
+            }
+            // Bounded: an encoder past kRetain (a load-time burst of uploads) gives its memory back.
+            constexpr size_t kRetain = size_t{32} << 20;
+            for (CommandEncoder& e : parts) {
+                if (e.capacity() > kRetain) {
+                    e.reset_and_shrink(kRetain);
+                }
+            }
+            t_parts_busy = false;
+        }
+    } parts_release{reuse, parts};
+    if (reuse) {
+        t_parts_busy = true;
+    }
+    if (parts.size() < 1 + resolved.size()) {
+        parts.resize(1 + resolved.size());
+    }
+    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
+        parts[i].clear();
+    }
     device_->begin_submission();
     for (CommandList* list : resolved) {
         list->issue_readbacks();  // G66: numbered (and counted) before any signal can follow them
@@ -1617,8 +1650,8 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
     }
     write_batch.reset();
     std::vector<std::pair<const uint8_t*, size_t>> spans;
-    for (const CommandEncoder& e : parts) {
-        spans.emplace_back(e.data(), e.size());
+    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
+        spans.emplace_back(parts[i].data(), parts[i].size());
     }
     for (CommandList* list : resolved) {
         spans.emplace_back(list->encoder().data(), list->encoder().size());
