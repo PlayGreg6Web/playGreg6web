@@ -4802,6 +4802,15 @@ struct NativeExecutor::Impl {
         }
     }
 
+    // A by-binding group 0's layout keeps the title's entries: its buffers' minBindingSize counts too.
+    static void fill_by_binding_min_sizes(AutoLayoutMeta& meta) {
+        if (!meta.by_binding) return;
+        std::vector<std::pair<uint32_t, uint64_t>> mins;
+        for (const LayoutEntry& le : meta.by_binding_entries)
+            if (le.kind == 0 && le.min_binding_size) mins.emplace_back(le.binding, le.min_binding_size);
+        raise_remap_min_sizes(meta.bindings, mins, &meta.min_sizes);
+    }
+
     void create_shader_module(const Packet& p) {
         const auto h = read_payload<GpuCreateShaderModulePayload>(p);
         if (uint64_t{16} + h.code_len > p.payload_bytes) {
@@ -6482,6 +6491,7 @@ struct NativeExecutor::Impl {
             if (fs) if (const auto* r = resolve_shader_reflection(*fs, "fragment")) rf.push_back(r);
             fill_remap_min_sizes(auto_meta, rf);
         }
+        fill_by_binding_min_sizes(auto_meta);
         rd.layout = fitted_pl ? fitted_pl : reflected_pl ? reflected_pl : auto_layout || auto_meta.remap ? nullptr : layout;
         // The title's own layout is invalid and nothing replaced it: the pipeline would be an error object.
         const bool layout_invalid = !fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl->invalid;
@@ -6915,6 +6925,7 @@ struct NativeExecutor::Impl {
             if (const auto* r = resolve_shader_reflection(cs, "compute")) rf.push_back(r);
             fill_remap_min_sizes(auto_meta, rf);
         }
+        fill_by_binding_min_sizes(auto_meta);
         cd.layout = fitted_pl ? fitted_pl : reflected_pl ? reflected_pl : auto_layout || auto_meta.remap ? nullptr : layout;
         const bool layout_invalid = !fitted_pl && !reflected_pl && !auto_layout && !auto_meta.remap && pl->invalid;
         cd.compute.module = cs.module;

@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "gpu/native_exec/m1_model.h"
@@ -742,6 +743,19 @@ inline bool remap_bindings_match(std::vector<uint32_t> layout_bindings, const st
     std::sort(layout_bindings.begin(), layout_bindings.end());
     std::sort(w.begin(), w.end());
     return layout_bindings == w;
+}
+
+// A by-binding group 0 (fit_pipeline_layout, a title layout over the per-stage limits) keeps the title's
+// buffer entries and their minBindingSize: the remap's minimum size per WGSL binding (`min_sizes`, from
+// the reflection) is raised to the entry's, else Dawn rejects every group whose range only covers the
+// WGSL's block ("Binding size ... is smaller than the minimum binding size").
+inline void raise_remap_min_sizes(const std::vector<WgslBinding>& bindings,
+                                  const std::vector<std::pair<uint32_t, uint64_t>>& entry_min_sizes,
+                                  std::vector<uint64_t>* min_sizes) {
+    if (min_sizes->size() < bindings.size()) min_sizes->resize(bindings.size(), 0);
+    for (size_t i = 0; i < bindings.size(); ++i)
+        for (const auto& [binding, min_size] : entry_min_sizes)
+            if (binding == bindings[i].binding) (*min_sizes)[i] = std::max((*min_sizes)[i], min_size);
 }
 
 // synthLayoutEntryForWgslBinding -> the executor's LayoutEntry fields (kind / subtype / format / dim)

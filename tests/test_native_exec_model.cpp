@@ -1150,6 +1150,23 @@ void test_remap_bindings_match() {
     CHECK(remap_bindings_match({}, {}));
 }
 
+void test_raise_remap_min_sizes() {
+    using namespace playgta6::gpu::native_exec;
+    WgslBinding cb, sb;
+    cb.binding = 8;
+    sb.binding = 50;
+    sb.kind = WgslBindingKind::ReadOnlyStorage;
+    // The reflection asks 80 bytes for the uniform; the title's entry the by-binding layout keeps asks 272.
+    std::vector<uint64_t> mins = {80, 0};
+    raise_remap_min_sizes({cb, sb}, {{8, 272}, {99, 4096}}, &mins);
+    CHECK(mins.size() == 2 && mins[0] == 272 && mins[1] == 0);  // an entry the WGSL does not bind changes nothing
+    raise_remap_min_sizes({cb, sb}, {{8, 16}}, &mins);
+    CHECK(mins[0] == 272);  // never lowered
+    std::vector<uint64_t> none;  // no reflection: the title's entries alone
+    raise_remap_min_sizes({cb, sb}, {{50, 64}}, &none);
+    CHECK(none.size() == 2 && none[0] == 0 && none[1] == 64);
+}
+
 // Layout fitting: every @group of a WGSL is parsed (group 0 exactly as the remap parses it).
 void test_wgsl_group_bindings() {
     using namespace playgta6::gpu::native_exec;
@@ -2394,6 +2411,7 @@ int main() {
     test_pipe_wait_budget();
     test_shader_workers();
     test_remap_bindings_match();
+    test_raise_remap_min_sizes();
     test_shifted_pack_shader();
     test_wgsl_group_bindings();
     test_fit_missing_groups();
