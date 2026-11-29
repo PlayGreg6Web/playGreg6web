@@ -801,6 +801,8 @@ class RenderStatePackets {
     };
     this.textureMeta = new Map(); // textureId -> { id, requestedFormat, format, bcFallback, usage, width, height }
     this.dummies = new Map();
+    this._interstageFsModules = new Map();
+    this._paddedBufferCache = new Map();
     this.emptyLayout = null;
     this.emptyFragment = null;
     this.stats = { packets: 0, errors: 0 };
@@ -851,6 +853,10 @@ class RenderStatePackets {
       unknownBindGroupErrors: 0,
       skippedUnboundPassOps: 0,
       skippedInvalidIndirectOps: 0,
+      interstagePatchedPipelines: 0,
+      interstageLocationRemapFixes: 0,
+      interstageRemapCacheHits: 0,
+      undersizedBufferZeroPads: 0,
     };
     this._warningRing = new Array(MAX_TELEMETRY_WARNINGS);
     this._warningHead = 0;
@@ -1060,6 +1066,10 @@ class RenderStatePackets {
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
       skippedUnboundPassOps: this.telemetry.skippedUnboundPassOps,
       skippedInvalidIndirectOps: this.telemetry.skippedInvalidIndirectOps,
+      interstagePatchedPipelines: this.telemetry.interstagePatchedPipelines,
+      interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
+      interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
+      undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
     };
   }
 
@@ -1107,6 +1117,10 @@ class RenderStatePackets {
       unknownBindGroupErrors: this.telemetry.unknownBindGroupErrors,
       skippedUnboundPassOps: this.telemetry.skippedUnboundPassOps,
       skippedInvalidIndirectOps: this.telemetry.skippedInvalidIndirectOps,
+      interstagePatchedPipelines: this.telemetry.interstagePatchedPipelines,
+      interstageLocationRemapFixes: this.telemetry.interstageLocationRemapFixes,
+      interstageRemapCacheHits: this.telemetry.interstageRemapCacheHits,
+      undersizedBufferZeroPads: this.telemetry.undersizedBufferZeroPads,
       warnings: this._snapshotWarnings(),
     };
   }
@@ -1490,6 +1504,8 @@ class RenderStatePackets {
       this._pipelineBglCache = new WeakMap();
       this._textureViewOwners.clear();
       this.dummies.clear();
+      this._interstageFsModules.clear();
+      this._clearPaddedBufferCache();
       this.layoutsByContent.clear();
       this.remappedBindGroups.clear();
       this._lastRemappedBgKey = null;
@@ -1587,6 +1603,20 @@ class RenderStatePackets {
     return getOrCreatePresentXPlaneBindGroupCodec(this, params, out);
   }
 
+  _clearPaddedBufferCache() {
+    if (!this._paddedBufferCache || this._paddedBufferCache.size === 0) return;
+    for (const buf of this._paddedBufferCache.values()) {
+      if (buf && typeof buf.destroy === 'function') {
+        try {
+          buf.destroy();
+        } catch (_) {
+          // Ignore teardown errors on lost/mock devices.
+        }
+      }
+    }
+    this._paddedBufferCache.clear();
+  }
+
   reset() {
     this.invalidatePresentXCache();
     this.textureViews.clear();
@@ -1599,6 +1629,8 @@ class RenderStatePackets {
     this._remappedBgByPipelineKey.clear();
     this._releaseFramePools();
     this.dummies.clear();
+    this._interstageFsModules.clear();
+    this._clearPaddedBufferCache();
     this.emptyLayout = null;
     this.emptyFragment = null;
     this._activePass = null;

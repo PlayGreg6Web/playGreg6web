@@ -1609,6 +1609,79 @@
     return fallbackEntries;
   }
 
+  const MAX_PADDED_BUFFER_CACHE_ENTRIES = 256;
+  const MAX_PADDED_BUFFER_BYTES = 1024 * 1024;
+  const GPU_BUFFER_USAGE_COPY_SRC = 0x0004;
+
+  function acquireZeroPaddedBufferCopy(handler, resourceId, srcBuffer, srcUsage, bufOffset, copyBytes, neededMin) {
+    if (!handler || !handler.device || typeof handler.device.createBuffer !== 'function') {
+      return null;
+    }
+    if (neededMin <= 0 || neededMin > MAX_PADDED_BUFFER_BYTES) {
+      return null;
+    }
+    if (typeof srcUsage === 'number' && (srcUsage & GPU_BUFFER_USAGE_COPY_SRC) === 0) {
+      return null;
+    }
+    const processor = handler.processor;
+    const encoder =
+      processor && typeof processor._ensurePendingEncoder === 'function'
+        ? processor._ensurePendingEncoder()
+        : null;
+    if (!encoder || typeof encoder.copyBufferToBuffer !== 'function') {
+      return null;
+    }
+    const alignedCopy = Math.floor(Math.max(0, copyBytes) / 4) * 4;
+    if (alignedCopy <= 0 || bufOffset % 4 !== 0) {
+      return null;
+    }
+    const paddedSize = Math.max(16, Math.ceil(neededMin / 16) * 16);
+    const cache = handler._paddedBufferCache;
+    const cacheKey = `${resourceId}:${bufOffset}:${paddedSize}`;
+    let paddedBuf = cache ? cache.get(cacheKey) : undefined;
+    if (paddedBuf && paddedBuf.destroyed !== true) {
+      if (cache && cache.size > 1) {
+        cache.delete(cacheKey);
+        cache.set(cacheKey, paddedBuf);
+      }
+    } else {
+      try {
+        paddedBuf = handler.device.createBuffer({
+          size: paddedSize,
+          usage: GPU_BUFFER_USAGE_UNIFORM_STORAGE_COPY_DST,
+        });
+      } catch (_) {
+        return null;
+      }
+      if (!paddedBuf) return null;
+      if (cache) {
+        cache.set(cacheKey, paddedBuf);
+        while (cache.size > MAX_PADDED_BUFFER_CACHE_ENTRIES) {
+          const oldestKey = cache.keys().next().value;
+          if (oldestKey === undefined) break;
+          const oldestBuf = cache.get(oldestKey);
+          cache.delete(oldestKey);
+          if (oldestBuf && typeof oldestBuf.destroy === 'function') {
+            try {
+              oldestBuf.destroy();
+            } catch (_) {
+              // Ignore teardown errors on evicted padded buffers.
+            }
+          }
+        }
+      }
+    }
+    try {
+      encoder.copyBufferToBuffer(srcBuffer, bufOffset, paddedBuf, 0, alignedCopy);
+      if (processor) {
+        processor._hasPendingUploadCommands = true;
+      }
+    } catch (_) {
+      return null;
+    }
+    return paddedBuf;
+  }
+
   // ---- CreateBindGroup2, SetBindGroup2, CreateSampler2 ----
 
   function createBindGroup(handler, view, offset, payloadBytes) {
@@ -1882,6 +1955,7 @@
                 }
               }
             }
+            let zeroPaddedBuffer = null;
             if (!undersizedForLayout && minBindingSize > 0) {
               const neededMin = isStorageBufLayout
                 ? Math.ceil(minBindingSize / 4) * 4
@@ -1899,11 +1973,35 @@
                     `bind group ${id}: binding ${binding} size widened to layout minBindingSize ${neededMin}`
                   );
                 } else if (layoutEntry) {
-                  handler._recordTelemetryWarningOnce(
-                    `bg-buffer-undersized:${layoutId}:${binding}:${neededMin}`,
-                    `bind group ${id}: binding ${binding} buffer smaller than minBindingSize ${neededMin}; using dummy buffer`
-                  );
-                  undersizedForLayout = true;
+                  // Mirror Native Dawn #2221/#2226: preserve real guest CBV/storage bytes in a
+                  // zero-padded GPU buffer instead of discarding them for an all-zero dummy buffer.
+                  const copyable = remaining !== null ? Math.min(boundSize, remaining) : boundSize;
+                  if (!kindMismatch && !bufferUsageMismatch && neededMin <= maxBindingSize) {
+                    zeroPaddedBuffer = acquireZeroPaddedBufferCopy(
+                      handler,
+                      resourceId,
+                      buffer,
+                      bufferUsage,
+                      bufOffset,
+                      copyable,
+                      neededMin
+                    );
+                  }
+                  if (zeroPaddedBuffer) {
+                    effectiveSize = neededMin;
+                    handler.telemetry.undersizedBufferZeroPads =
+                      (handler.telemetry.undersizedBufferZeroPads || 0) + 1;
+                    handler._recordTelemetryWarningOnce(
+                      `bg-buffer-zeropad:${layoutId}:${binding}:${neededMin}`,
+                      `bind group ${id}: binding ${binding} copied ${copyable}B into zero-padded ${neededMin}B buffer`
+                    );
+                  } else {
+                    handler._recordTelemetryWarningOnce(
+                      `bg-buffer-undersized:${layoutId}:${binding}:${neededMin}`,
+                      `bind group ${id}: binding ${binding} buffer smaller than minBindingSize ${neededMin}; using dummy buffer`
+                    );
+                    undersizedForLayout = true;
+                  }
                 }
               }
             }
@@ -1911,6 +2009,9 @@
               handler.telemetry.bindGroupValidationFallbacks += 1;
               entryResource = handler._dummyResource(layoutEntry);
               entryUsedDummy = true;
+            } else if (zeroPaddedBuffer) {
+              realResource = { buffer: zeroPaddedBuffer, offset: 0, size: effectiveSize };
+              entryResource = realResource;
             } else {
               realResource = { buffer, offset: bufOffset };
               if (effectiveSize > 0) realResource.size = effectiveSize;
