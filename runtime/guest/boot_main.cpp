@@ -1473,10 +1473,15 @@ bool start_live_window() {
     // Likewise query heaps: occlusion / timestamp queries run on the executor's query sets.
     playgta6::gpu::set_gpu_queries(g_options.gpu_capture.empty());
     // frame_breakdown: the executor's busy time and the packet bytes, sampled at every present.
-    guest::set_frame_counter_source([](uint64_t* executor_ns, uint64_t* submitted_bytes) {
+    guest::set_frame_counter_source([](guest::FrameCounters* out) {
         const ne::LivePumpStats st = g_live.stats();
-        *executor_ns = st.execute_ns;
-        *submitted_bytes = st.submitted_bytes;
+        out->executor_ns = st.execute_ns;
+        out->submitted_bytes = st.submitted_bytes;
+        const ne::ExecutorTimeSplit split = ne::executor_time_split();
+        out->executor_encode_ns = split.encode_ns;
+        out->executor_bind_groups_ns = split.bind_groups_ns;
+        out->executor_textures_ns = split.textures_ns;
+        out->executor_events_ns = split.events_ns;
     });
     // Every 5 s: where the frame time goes (so a run below 60 fps names its cap): presents/s, the share of
     // wall time the guest's submit() was blocked behind a full executor queue, and the share it slept in

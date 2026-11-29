@@ -11,6 +11,10 @@
 // off-CPU part of the D3D12 spans (`d3d_off_cpu_ms`: blocking inside our layer no span names) + the
 // rest (`off_cpu_other_ms`: preempted, or blocked somewhere no span covers, such as file reads). The
 // process CPU and the executor time are whole-process / executor-thread totals over the same gap.
+// `executor_split_ms` divides the executor time (encode = command encoding + queue submit, bind groups /
+// textures = their creation, events = callbacks after each batch, other = the rest of packet dispatch);
+// `gpu_ms` is the timestamp-query GPU time of the passes whose results arrived in the gap (it lags the
+// frame that ran them by the map latency, so it is exact as a mean over a phase, not per frame).
 
 #include <algorithm>
 #include <array>
@@ -30,6 +34,12 @@ struct FrameSample {
     os::ThreadSpanTotals spans;    // that thread's span totals
     uint64_t process_cpu_ns = 0;   // all threads of the process
     uint64_t executor_ns = 0;      // live executor: time inside execute() on its thread
+    uint64_t executor_encode_ns = 0;       // ... of it: command encoding + queue submit
+    uint64_t executor_bind_groups_ns = 0;  // ... bind group creation
+    uint64_t executor_textures_ns = 0;     // ... texture creation
+    uint64_t executor_events_ns = 0;       // ... callbacks / housekeeping after each batch
+    uint64_t gpu_ns = 0;           // GPU time of the measured passes (timestamp queries), cumulative
+    uint64_t gpu_frames = 0;       // submits whose GPU time was measured
     uint64_t submitted_bytes = 0;  // GPU packet bytes handed to the executor
     uint64_t texture_uploads = 0;  // D3D12 layer texture uploads
     uint64_t resources_created = 0;
@@ -50,6 +60,12 @@ public:
         std::array<uint64_t, kSpans> span_cpu_ns{};  // CPU kinds
         uint64_t process_cpu_ns = 0;
         uint64_t executor_ns = 0;
+        uint64_t executor_encode_ns = 0;
+        uint64_t executor_bind_groups_ns = 0;
+        uint64_t executor_textures_ns = 0;
+        uint64_t executor_events_ns = 0;
+        uint64_t gpu_ns = 0;
+        uint64_t gpu_frames = 0;
         uint64_t submitted_bytes = 0;
         uint64_t texture_uploads = 0;
         uint64_t resources_created = 0;
@@ -72,6 +88,12 @@ public:
             }
             d.process_cpu_ns = sub(s.process_cpu_ns, prev_.process_cpu_ns);
             d.executor_ns = sub(s.executor_ns, prev_.executor_ns);
+            d.executor_encode_ns = sub(s.executor_encode_ns, prev_.executor_encode_ns);
+            d.executor_bind_groups_ns = sub(s.executor_bind_groups_ns, prev_.executor_bind_groups_ns);
+            d.executor_textures_ns = sub(s.executor_textures_ns, prev_.executor_textures_ns);
+            d.executor_events_ns = sub(s.executor_events_ns, prev_.executor_events_ns);
+            d.gpu_ns = sub(s.gpu_ns, prev_.gpu_ns);
+            d.gpu_frames = sub(s.gpu_frames, prev_.gpu_frames);
             d.submitted_bytes = sub(s.submitted_bytes, prev_.submitted_bytes);
             d.texture_uploads = sub(s.texture_uploads, prev_.texture_uploads);
             d.resources_created = sub(s.resources_created, prev_.resources_created);
@@ -142,7 +164,14 @@ public:
                  "\": " + ms(s.span_cpu_ns[i]);
             first_cpu = false;
         }
+        const uint64_t split_sum =
+            s.executor_encode_ns + s.executor_bind_groups_ns + s.executor_textures_ns + s.executor_events_ns;
         o += "}, \"process_cpu_ms\": " + ms(s.process_cpu_ns) + ", \"executor_ms\": " + ms(s.executor_ns) +
+             ", \"executor_split_ms\": {\"encode\": " + ms(s.executor_encode_ns) +
+             ", \"bind_groups\": " + ms(s.executor_bind_groups_ns) + ", \"textures\": " + ms(s.executor_textures_ns) +
+             ", \"events\": " + ms(s.executor_events_ns) + ", \"other\": " + ms(sub(s.executor_ns, split_sum)) +
+             "}, \"gpu_ms\": " + ms(s.gpu_ns) + ", \"gpu_measured_submits\": " +
+             num(static_cast<double>(s.gpu_frames) / n) +
              ", \"submitted_kib\": " + num(static_cast<double>(s.submitted_bytes) / 1024.0 / n) +
              ", \"texture_uploads\": " + num(static_cast<double>(s.texture_uploads) / n) +
              ", \"resources_created\": " + num(static_cast<double>(s.resources_created) / n) +
@@ -169,6 +198,12 @@ private:
         }
         p.process_cpu_ns += d.process_cpu_ns;
         p.executor_ns += d.executor_ns;
+        p.executor_encode_ns += d.executor_encode_ns;
+        p.executor_bind_groups_ns += d.executor_bind_groups_ns;
+        p.executor_textures_ns += d.executor_textures_ns;
+        p.executor_events_ns += d.executor_events_ns;
+        p.gpu_ns += d.gpu_ns;
+        p.gpu_frames += d.gpu_frames;
         p.submitted_bytes += d.submitted_bytes;
         p.texture_uploads += d.texture_uploads;
         p.resources_created += d.resources_created;

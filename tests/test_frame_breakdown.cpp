@@ -151,6 +151,30 @@ void test_windows() {
     CHECK(b.to_json().find("{\"name\": \"t5000\", \"frames\": 1") != std::string::npos);
 }
 
+// The executor split and the GPU time are deltas like the rest; "other" is the executor time the split
+// does not name.
+void test_executor_split_and_gpu_time() {
+    FrameBreakdown b;
+    FrameSample s = sample(1, 0, 0, 0);
+    b.add(1000000u, 200, s);
+    s.executor_ns = 400000000u;
+    s.executor_encode_ns = 150000000u;
+    s.executor_bind_groups_ns = 60000000u;
+    s.executor_textures_ns = 30000000u;
+    s.executor_events_ns = 10000000u;
+    s.gpu_ns = 90000000u;
+    s.gpu_frames = 3;
+    b.add(500000000u, 200, s);
+    const auto& heavy = b.phase(FrameTimeStats::phase_for_draws(200));
+    CHECK(heavy.frames == 1);
+    CHECK(heavy.executor_encode_ns == 150000000u);
+    CHECK(heavy.gpu_ns == 90000000u);
+    const std::string j = b.to_json();
+    CHECK(j.find("\"executor_ms\": 400.000, \"executor_split_ms\": {\"encode\": 150.000, \"bind_groups\": 60.000, "
+                 "\"textures\": 30.000, \"events\": 10.000, \"other\": 150.000}, \"gpu_ms\": 90.000, "
+                 "\"gpu_measured_submits\": 3.000") != std::string::npos);
+}
+
 }  // namespace
 
 int main() {
@@ -162,6 +186,7 @@ int main() {
     test_spans_are_per_thread();
     test_breakdown_deltas_by_phase();
     test_thread_switch_rebases();
+    test_executor_split_and_gpu_time();
     if (g_failures == 0) std::printf("test_frame_breakdown: ok\n");
     return g_failures == 0 ? 0 : 1;
 }

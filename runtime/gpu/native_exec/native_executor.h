@@ -588,6 +588,17 @@ struct FrameImage {
     std::vector<uint8_t> pixels;
 };
 
+// frame_breakdown: where the executor thread's execute() time goes, cumulative over every executor of
+// the process, published at the end of each batch so another thread (the presenting one) can sample it.
+// The rest of execute() (packet dispatch outside these) is the LivePump's execute_ns minus their sum.
+struct ExecutorTimeSplit {
+    uint64_t encode_ns = 0;       // command encoding + queue submit: flush_readbacks_now and Present packets
+    uint64_t bind_groups_ns = 0;  // CreateBindGroup / CreateBindGroup2 packets
+    uint64_t textures_ns = 0;     // CreateTexture2 packets
+    uint64_t events_ns = 0;       // after the batch: ProcessEvents, budget / purge, memory sample
+};
+ExecutorTimeSplit executor_time_split();
+
 class NativeExecutor {
 public:
     enum class CreateStatus { Ok, NoAdapter, Failed };

@@ -636,9 +636,17 @@ uint64_t boot_present_count();
 using ReportExtension = std::string (*)();
 void set_report_extension(ReportExtension extension);
 // Whole-process counters the report's `frame_breakdown` samples at every present, from outside the
-// guest library (the live executor): time inside the executor, packet bytes handed to it. nullptr
-// (the default) samples zeros.
-using FrameCounterSource = void (*)(uint64_t* executor_ns, uint64_t* submitted_bytes);
+// guest library (the live executor): time inside the executor (and its split), packet bytes handed
+// to it. nullptr (the default) samples zeros.
+struct FrameCounters {
+    uint64_t executor_ns = 0;
+    uint64_t submitted_bytes = 0;
+    uint64_t executor_encode_ns = 0;       // of executor_ns: command encoding + queue submit
+    uint64_t executor_bind_groups_ns = 0;  // ... bind group creation
+    uint64_t executor_textures_ns = 0;     // ... texture creation
+    uint64_t executor_events_ns = 0;       // ... callbacks / housekeeping after each batch
+};
+using FrameCounterSource = void (*)(FrameCounters* out);
 void set_frame_counter_source(FrameCounterSource source);
 // Build metadata (a JSON object: source commit, dirty flag, recomp hash, profile, executor) the report
 // carries as `build`. Set once before boot by the harness / wasm entry; empty means no block.

@@ -11784,6 +11784,22 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     return ex;
 }
 
+namespace {
+struct AtomicTimeSplit {
+    std::atomic<uint64_t> encode_ns{0}, bind_groups_ns{0}, textures_ns{0}, events_ns{0};
+};
+AtomicTimeSplit g_time_split;
+}  // namespace
+
+ExecutorTimeSplit executor_time_split() {
+    ExecutorTimeSplit t;
+    t.encode_ns = g_time_split.encode_ns.load(std::memory_order_relaxed);
+    t.bind_groups_ns = g_time_split.bind_groups_ns.load(std::memory_order_relaxed);
+    t.textures_ns = g_time_split.textures_ns.load(std::memory_order_relaxed);
+    t.events_ns = g_time_split.events_ns.load(std::memory_order_relaxed);
+    return t;
+}
+
 NativeExecutor::NativeExecutor(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
 
 NativeExecutor::~NativeExecutor() {
@@ -11824,6 +11840,13 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
         return 0;
     }
     const uint64_t presents_before = s.stats.present_packets;
+    constexpr auto kPresentOp = static_cast<size_t>(GpuOpcode::Present);
+    constexpr auto kBindGroupOp = static_cast<size_t>(GpuOpcode::CreateBindGroup);
+    constexpr auto kBindGroup2Op = static_cast<size_t>(GpuOpcode::CreateBindGroup2);
+    constexpr auto kTextureOp = static_cast<size_t>(GpuOpcode::CreateTexture2);
+    const uint64_t present_ns0 = s.stats.opcode_ns[kPresentOp];
+    const uint64_t bind_ns0 = s.stats.opcode_ns[kBindGroupOp] + s.stats.opcode_ns[kBindGroup2Op];
+    const uint64_t texture_ns0 = s.stats.opcode_ns[kTextureOp];
     const uint64_t t0 = Impl::now_ns();
     const WalkResult r = walk_packets(data, len, [&](const Packet& p) { return s.dispatch(p); });
     s.stats.packets += r.packets;
@@ -11844,6 +11867,11 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     s.stats.ns_execute += t1 - t0;
     s.stats.ns_flush_readbacks += t2 - t1;
     s.stats.ns_process_events += t3 - t2;
+    g_time_split.encode_ns.fetch_add(t2 - t1 + (s.stats.opcode_ns[kPresentOp] - present_ns0), std::memory_order_relaxed);
+    g_time_split.bind_groups_ns.fetch_add(
+        s.stats.opcode_ns[kBindGroupOp] + s.stats.opcode_ns[kBindGroup2Op] - bind_ns0, std::memory_order_relaxed);
+    g_time_split.textures_ns.fetch_add(s.stats.opcode_ns[kTextureOp] - texture_ns0, std::memory_order_relaxed);
+    g_time_split.events_ns.fetch_add(t3 - t2, std::memory_order_relaxed);
     return static_cast<uint32_t>(s.stats.present_packets - presents_before);
 }
 

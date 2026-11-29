@@ -34,6 +34,7 @@
 #include "os/thread_name.h"
 #include "os/thread_spans.h"
 #include "gpu/frame_time_hist.h"
+#include "gpu/gpu_time.h"
 #include "gpu/phase_hash_counts.h"
 #include "gpu/present_pacing.h"
 #include "gpu/present_samples.h"
@@ -4291,8 +4292,16 @@ static void record_present() {
     fs.spans = os::this_thread_spans();
     fs.process_cpu_ns = os::process_cpu_ns();
     if (const FrameCounterSource src = g_frame_counter_source.load(std::memory_order_acquire)) {
-        src(&fs.executor_ns, &fs.submitted_bytes);
+        FrameCounters fc;
+        src(&fc);
+        fs.executor_ns = fc.executor_ns;
+        fs.submitted_bytes = fc.submitted_bytes;
+        fs.executor_encode_ns = fc.executor_encode_ns;
+        fs.executor_bind_groups_ns = fc.executor_bind_groups_ns;
+        fs.executor_textures_ns = fc.executor_textures_ns;
+        fs.executor_events_ns = fc.executor_events_ns;
     }
+    gpu::d3d12_guest::gpu_time_table().measured_totals(&fs.gpu_frames, &fs.gpu_ns);
     fs.texture_uploads = d3d::work_total(d3d::Work::TextureUploads);
     fs.resources_created = resources;
     fs.bind_groups_created =
