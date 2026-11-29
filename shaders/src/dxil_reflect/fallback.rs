@@ -505,6 +505,7 @@ fn signature_to_sidecar_vertex_inputs(sig: Option<&StageSignature>) -> Vec<WgslV
             components: comps,
             component_type,
             fetch_format,
+            positional: false,
         });
         byte_offset = byte_offset.saturating_add(u32::from(comps) * 4);
     }

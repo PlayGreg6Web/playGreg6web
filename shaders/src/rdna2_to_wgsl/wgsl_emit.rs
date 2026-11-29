@@ -1176,6 +1176,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
                     components: attr.components,
                     component_type: attr.component_type,
                     fetch_format: attr.fetch_format,
+                    positional: attr.positional,
                 })
             })
             .collect()

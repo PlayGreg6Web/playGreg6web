@@ -30,7 +30,8 @@
 // identity): {"schema": "playgta6-stage-reflection", "version": 1, "stages": {"0x<key>": {
 //   "stage": "vertex" | "fragment" | "compute",
 //   "vertex_inputs": [{"location", "vb_slot", "byte_offset", "components", "component_type":
-//                      "f32" | "u32" | "i32", "fetch_format": "<WebGPU vertex format>" (optional)}],
+//                      "f32" | "u32" | "i32", "fetch_format": "<WebGPU vertex format>" (optional),
+//                      "positional": true (optional, FSSM s_swappc_b64 positional IA element join)}],
 //   "bindings": [{"group", "binding", "kind": "uniform" | "storage" | "read_only_storage" | "texture" |
 //                 "storage_texture" | "sampler" | "comparison_sampler", "view_dimension" ("2d" ...),
 //                 "sample_type" ("float" | "unfilterable_float" | "depth" | "sint" | "uint"),
@@ -114,6 +115,9 @@ struct ReflectedVertexInput {
     uint32_t components = 4;
     ReflectedComponentType component_type = ReflectedComponentType::F32;
     pso::WgpuVertexFormat fetch_format = pso::WgpuVertexFormat::Undefined;  // Undefined: not given
+    // When true (unlinked Xbox Series FSSM s_swappc_b64 fetch shader), join positionally against
+    // D3D12_INPUT_ELEMENT_DESC[location] using that element's actual slot, offset, and format.
+    bool positional = false;
 };
 
 enum class ReflectedBindingKind : uint8_t {
