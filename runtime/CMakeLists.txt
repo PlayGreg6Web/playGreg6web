@@ -14,6 +14,7 @@ add_library(playgta6_core STATIC
     os/thread_name.cpp
     os/game_input.cpp
     os/httpfs_mailbox.cpp
+    os/httpfs_pgim_reader.cpp
     os/win32_kernel.cpp
     os/win32_sync.cpp
     os/win32_compat_file.cpp
@@ -638,6 +639,10 @@ else()
     add_executable(test_wasm_boot ../tests/test_wasm_boot.cpp)
     target_link_libraries(test_wasm_boot PRIVATE playgta6_core)
     add_test(NAME test_wasm_boot COMMAND test_wasm_boot)
+
+    add_executable(test_httpfs_pgim_reader ../tests/test_httpfs_pgim_reader.cpp)
+    target_link_libraries(test_httpfs_pgim_reader PRIVATE playgta6_core)
+    add_test(NAME playgta6_httpfs_pgim_reader_tests COMMAND test_httpfs_pgim_reader)
 
     add_executable(test_shard_dispatch ../tests/test_shard_dispatch.cpp)
     target_link_libraries(test_shard_dispatch PRIVATE playgta6_core)

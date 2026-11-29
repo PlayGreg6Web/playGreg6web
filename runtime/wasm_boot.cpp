@@ -7,6 +7,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <string>
 #include <utility>
 
@@ -21,6 +22,7 @@
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
 #include "os/httpfs_mailbox.h"
+#include "os/httpfs_pgim_reader.h"
 #include "os/image_loader.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
@@ -293,14 +295,36 @@ bool starts_with_boot_prefix(std::string_view path) {
     return true;
 }
 
-bool load_module_pgim(const WasmBootConfig& cfg,
-                      const std::string& resolved_path,
-                      std::vector<uint8_t>& out,
-                      std::string& loaded_path_out,
-                      std::string& error_out) {
-    if (load_file_via_httpfs(cfg, resolved_path, out, error_out)) {
+os::HttpfsReaderOps make_httpfs_ops(const WasmBootConfig& cfg) {
+    os::HttpfsReaderOps ops;
+    ops.open = [&cfg](std::string_view rel_path) { return open_path(cfg, rel_path); };
+    ops.read = [&cfg](int32_t handle, uint64_t offset, void* dst, size_t len) {
+        return read_path(cfg, handle, offset, dst, len);
+    };
+    ops.close = [&cfg](int32_t handle) { close_path(cfg, handle); };
+    ops.stat = [&cfg](std::string_view rel_path) { return stat_path(cfg, rel_path); };
+    return ops;
+}
+
+os::HttpfsLoadOptions make_httpfs_load_options(const WasmBootConfig& cfg) {
+    os::HttpfsLoadOptions opts;
+    opts.chunk_bytes = cfg.read_chunk_bytes == 0 ? 65536 : cfg.read_chunk_bytes;
+    opts.max_file_bytes = cfg.max_file_bytes;
+    return opts;
+}
+
+os::PgimOpenStatus open_module_pgim_reader(const WasmBootConfig& cfg,
+                                           const std::string& resolved_path,
+                                           os::HttpfsPgimReader& reader,
+                                           std::string& loaded_path_out,
+                                           std::string& error_out) {
+    const os::HttpfsReaderOps ops = make_httpfs_ops(cfg);
+    const os::HttpfsLoadOptions load_opts = make_httpfs_load_options(cfg);
+
+    const os::PgimOpenStatus status = reader.open(ops, resolved_path, load_opts, error_out);
+    if (status == os::PgimOpenStatus::Ok || status == os::PgimOpenStatus::BadMagic) {
         loaded_path_out = resolved_path;
-        return true;
+        return status;
     }
 
     const std::string alt = starts_with_boot_prefix(resolved_path)
@@ -308,17 +332,23 @@ bool load_module_pgim(const WasmBootConfig& cfg,
                                 : ("boot/" + resolved_path);
     if (!alt.empty() && alt != resolved_path) {
         std::string alt_error;
-        if (load_file_via_httpfs(cfg, alt, out, alt_error)) {
+        const os::PgimOpenStatus alt_status = reader.open(ops, alt, load_opts, alt_error);
+        if (alt_status == os::PgimOpenStatus::Ok || alt_status == os::PgimOpenStatus::BadMagic) {
             loaded_path_out = alt;
-            error_out.clear();
-            return true;
+            if (alt_status == os::PgimOpenStatus::Ok) {
+                error_out.clear();
+            } else {
+                error_out = std::move(alt_error);
+            }
+            return alt_status;
         }
         if (error_out.find("httpfs_open failed") != std::string::npos &&
             alt_error.find("httpfs_open failed") == std::string::npos) {
             error_out = std::move(alt_error);
+            return alt_status;
         }
     }
-    return false;
+    return status;
 }
 
 WasmBootResult fail_result(std::string stage, std::string error) {
@@ -779,44 +809,8 @@ bool load_file_via_httpfs(const WasmBootConfig& cfg,
                           const std::string& rel_path,
                           std::vector<uint8_t>& out,
                           std::string& error_out) {
-    out.clear();
-    error_out.clear();
-
-    const size_t chunk = cfg.read_chunk_bytes == 0 ? 65536 : cfg.read_chunk_bytes;
-    const int32_t handle = open_path(cfg, rel_path);
-    if (handle < 0) {
-        error_out = "httpfs_open failed for " + rel_path;
-        return false;
-    }
-
-    HandleCloser closer(cfg, handle);
-    uint64_t offset = 0;
-    std::vector<uint8_t> buf(chunk);
-    for (;;) {
-        const size_t want = buf.size();
-        const int64_t n = read_path(cfg, handle, offset, buf.data(), want);
-        if (n < 0) {
-            error_out = "httpfs_read failed for " + rel_path;
-            return false;
-        }
-        if (n == 0) {
-            return true;
-        }
-        const size_t got = static_cast<size_t>(n);
-        if (got > want) {
-            error_out = "httpfs_read returned more bytes than requested for " + rel_path;
-            return false;
-        }
-        if (cfg.max_file_bytes != 0 && got > cfg.max_file_bytes - out.size()) {
-            error_out = "file exceeds max_file_bytes: " + rel_path;
-            return false;
-        }
-        out.insert(out.end(), buf.begin(), buf.begin() + static_cast<std::ptrdiff_t>(got));
-        offset += static_cast<uint64_t>(got);
-        if (got < want) {
-            return true;
-        }
-    }
+    return os::load_httpfs_file_bounded(
+        make_httpfs_ops(cfg), rel_path, make_httpfs_load_options(cfg), out, error_out);
 }
 
 namespace {
@@ -884,51 +878,80 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
         }
     }
 
-    std::vector<std::vector<uint8_t>> images;
-    images.reserve(program.module_count);
+    struct OpenedModuleReader {
+        std::string module_name;
+        std::unique_ptr<os::HttpfsPgimReader> reader;
+    };
+    std::vector<OpenedModuleReader> opened_readers;
+    opened_readers.reserve(program.module_count);
+    std::vector<os::HttpfsPgimReader*> reader_ptrs;
+    reader_ptrs.reserve(program.module_count);
     for (uint32_t i = 0; i < program.module_count; ++i) {
         const Pg6ProgramModule& mod = program.modules[i];
         const std::string resolved_path =
             resolve_module_pgim_path(mod.module, manifest_pgim_paths);
-        std::vector<uint8_t> bytes;
-        std::string loaded_path;
-        std::string error;
-        if (!load_module_pgim(cfg, resolved_path, bytes, loaded_path, error)) {
+        std::unique_ptr<os::HttpfsPgimReader> reader(new (std::nothrow) os::HttpfsPgimReader());
+        if (!reader) {
             result.ok = false;
             result.stage = "httpfs";
+            result.error = "out of memory allocating PGIM reader for " + resolved_path;
+            return result;
+        }
+        std::string loaded_path;
+        std::string error;
+        const os::PgimOpenStatus status =
+            open_module_pgim_reader(cfg, resolved_path, *reader, loaded_path, error);
+        if (status != os::PgimOpenStatus::Ok) {
+            result.ok = false;
+            result.stage = (status == os::PgimOpenStatus::BadMagic) ? "pgim_magic" : "httpfs";
             result.error = std::move(error);
             return result;
         }
-        if (!has_pgim_magic(bytes)) {
-            result.ok = false;
-            result.stage = "pgim_magic";
-            result.error = "invalid PGIM magic for " + loaded_path;
-            return result;
-        }
-        result.total_bytes_loaded += bytes.size();
+        const uint64_t image_bytes = reader->size();
+        result.total_bytes_loaded += image_bytes;
         result.modules_loaded += 1;
         emit_boot_milestone(cfg, "PGIM_LOAD",
-                            loaded_path + " loaded (" + std::to_string(bytes.size()) + " bytes)");
-        images.push_back(std::move(bytes));
+                            loaded_path + " loaded (" + std::to_string(image_bytes) + " bytes)");
+        reader_ptrs.push_back(reader.get());
+        opened_readers.push_back(OpenedModuleReader{mod.module, std::move(reader)});
     }
 
-    std::vector<std::pair<std::string, std::span<const uint8_t>>> mem_images;
-    mem_images.reserve(program.module_count);
-    for (uint32_t i = 0; i < program.module_count; ++i) {
-        mem_images.emplace_back(program.modules[i].module, std::span<const uint8_t>(images[i]));
-    }
+    guest::ImageSource streaming_source =
+        [&opened_readers](const Pg6ProgramModule& module) -> std::unique_ptr<os::pgim::ImageReader> {
+        for (OpenedModuleReader& entry : opened_readers) {
+            if (entry.reader && entry.module_name == module.module) {
+                return std::move(entry.reader);
+            }
+        }
+        return nullptr;
+    };
 
     guest::ProgramLoadOptions load_opts;
     load_opts.module_directory = "G:\\";
     guest::ProgramBoot program_boot;
-    const guest::ProgramError err = guest::prepare_program_boot(
-        program, guest::memory_image_source(std::move(mem_images)), load_opts, program_boot);
+    const guest::ProgramError err =
+        guest::prepare_program_boot(program, streaming_source, load_opts, program_boot);
     if (!err.ok()) {
         result.ok = false;
         result.stage = "program_prepare";
         result.error = err.detail.empty() ? guest::program_error_name(err.code) : err.detail;
         return result;
     }
+
+    // Close all PGIM HTTPFS handles immediately after load_image() finishes streaming into
+    // VirtualMemoryArena so io_worker releases its whole-file buffers before guest entry.
+    auto prev_after_load = std::move(program_boot.config.after_load);
+    program_boot.config.after_load =
+        [prev = std::move(prev_after_load),
+         reader_ptrs = std::move(reader_ptrs)](os::VirtualMemoryArena& arena,
+                                               std::string& message) -> bool {
+            for (os::HttpfsPgimReader* reader : reader_ptrs) {
+                if (reader != nullptr) {
+                    reader->close();
+                }
+            }
+            return prev ? prev(arena, message) : true;
+        };
 
     program_boot.config.log_progress = true;
     program_boot.config.console_mode = guest::kConsoleModeSeriesX;
@@ -1064,40 +1087,50 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     result.linked_guest_available = kLinked;
     result.stage = "PGIM_LOAD";
 
-    std::vector<std::vector<uint8_t>> images;
-    images.reserve(pgim_paths.size());
+    const os::HttpfsReaderOps httpfs_ops = make_httpfs_ops(cfg);
+    const os::HttpfsLoadOptions httpfs_opts = make_httpfs_load_options(cfg);
+    std::unique_ptr<os::HttpfsPgimReader> primary_reader;
     for (const std::string& path : pgim_paths) {
-        std::vector<uint8_t> bytes;
-        if (!load_file_via_httpfs(cfg, path, bytes, error)) {
+        std::unique_ptr<os::HttpfsPgimReader> reader(new (std::nothrow) os::HttpfsPgimReader());
+        if (!reader) {
+            result.ok = false;
+            result.stage = "httpfs";
+            result.error = "out of memory allocating PGIM reader for " + path;
+            return result;
+        }
+        const os::PgimOpenStatus status = reader->open(httpfs_ops, path, httpfs_opts, error);
+        if (status != os::PgimOpenStatus::Ok) {
             result.ok = false;
             result.error = error;
-            result.stage = "httpfs";
+            result.stage = (status == os::PgimOpenStatus::BadMagic) ? "pgim_magic" : "httpfs";
             return result;
         }
-        if (!has_pgim_magic(bytes)) {
-            result.ok = false;
-            result.error = "invalid PGIM magic for " + path;
-            result.stage = "pgim_magic";
-            return result;
-        }
-        result.total_bytes_loaded += bytes.size();
+        const uint64_t image_bytes = reader->size();
+        result.total_bytes_loaded += image_bytes;
         result.modules_loaded += 1;
         emit_boot_milestone(cfg, "PGIM_LOAD",
-                            path + " loaded (" + std::to_string(bytes.size()) + " bytes)");
-        images.push_back(std::move(bytes));
+                            path + " loaded (" + std::to_string(image_bytes) + " bytes)");
+#ifdef PG6_BOOT_LINKED_GUEST
+        if (!primary_reader) {
+            primary_reader = std::move(reader);
+        } else {
+            reader->close();
+        }
+#else
+        reader->close();
+#endif
     }
 
 #ifdef PG6_BOOT_LINKED_GUEST
-    if (images.empty()) {
+    if (!primary_reader) {
         result.ok = false;
         result.error = "no PGIM modules loaded";
         result.stage = "pgim_magic";
         return result;
     }
-    os::pgim::MemoryImageReader reader(images.front().data(), images.front().size());
     guest::BootConfig boot_cfg;
     guest::BootModule exe;
-    exe.image = &reader;
+    exe.image = primary_reader.get();
     exe.name = "game.exe";
     exe.path = pgim_paths.front();
     const auto* table = PG6_CAT(__playgta6_lifted_functions_, PG6_BOOT_MODULE);
@@ -1106,6 +1139,12 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     exe.imports = std::span<const guest::BootImport>(
         reinterpret_cast<const guest::BootImport*>(pg6_import_thunks), pg6_import_thunk_count);
     boot_cfg.modules.push_back(std::move(exe));
+    boot_cfg.after_load = [reader_ptr = primary_reader.get()](os::VirtualMemoryArena&, std::string&) {
+        if (reader_ptr != nullptr) {
+            reader_ptr->close();
+        }
+        return true;
+    };
     boot_cfg.log_progress = true;
     if (playgta6::InputState* current_input = os::scarlett::get_game_input_state();
         current_input == nullptr || current_input == &g_wasm_input_state.state) {

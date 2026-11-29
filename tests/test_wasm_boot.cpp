@@ -2259,6 +2259,76 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     CHECK(fs.handles.empty());
 }
 
+void test_load_file_via_httpfs_stat_exact_capacity() {
+    FakeFs fs;
+    std::vector<uint8_t> payload(300 * 1024 + 777);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 41u + 7u) & 0xFFu);
+    }
+    put_bytes(fs, "boot/stat_exact.bin", payload);
+
+    WasmBootConfig cfg = make_cfg(fs);
+    cfg.read_chunk_bytes = 65536;
+    cfg.stat_fn = [&fs](std::string_view rel_path) -> int64_t {
+        auto it = fs.files.find(std::string(rel_path));
+        return it == fs.files.end() ? -2 : static_cast<int64_t>(it->second.bytes.size());
+    };
+
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(playgta6::boot::load_file_via_httpfs(cfg, "boot/stat_exact.bin", out, err));
+    CHECK(err.empty());
+    CHECK(out == payload);
+    CHECK(out.capacity() == payload.size());
+    CHECK(fs.handles.empty());
+}
+
+void test_program_boot_streaming_pgim_with_stat() {
+    FakeFs fs;
+    const std::vector<uint8_t> dll_pgim = make_valid_pgim(kTestDllBase, kTestTextRva);
+    const std::vector<uint8_t> exe_pgim = make_valid_pgim(kTestExeBase, kTestTextRva);
+    put_file(fs, "boot/program-manifest.json",
+             R"({"files":[{"path":"helper/image/guest.pgim"},{"path":"main/image/guest.pgim"}]})");
+    put_bytes(fs, "helper/image/guest.pgim", dll_pgim);
+    put_bytes(fs, "main/image/guest.pgim", exe_pgim);
+
+    int stat_calls = 0;
+    WasmBootConfig cfg = make_cfg(fs);
+    cfg.read_chunk_bytes = 4096;
+    cfg.stat_fn = [&fs, &stat_calls](std::string_view rel_path) -> int64_t {
+        ++stat_calls;
+        auto it = fs.files.find(std::string(rel_path));
+        return it == fs.files.end() ? -2 : static_cast<int64_t>(it->second.bytes.size());
+    };
+
+    const Pg6ProgramModule mods[] = {
+        {"helper.dll", "helper", kTestDllBase, kTestImageSize, kTestDllBase + kTestTextRva,
+         kPg6ProgramModuleDll, 0, kTestDllTable, &kTestDllTableCount, nullptr, nullptr},
+        {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+         kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable, &kTestExeTableCount,
+         nullptr, nullptr},
+    };
+    const Pg6Program prog{kPg6ProgramVersion, 2, mods, nullptr, nullptr};
+
+    bool handles_closed_at_entry = false;
+    g_test_entry_hook = [&]() { handles_closed_at_entry = fs.handles.empty(); };
+
+    playgta6::os::VirtualMemoryArena arena;
+    playgta6::os::win32::set_vmem_arena(&arena);
+    const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+    g_test_entry_hook = nullptr;
+    playgta6::guest::reset_boot();
+    playgta6::os::win32::set_vmem_arena(nullptr);
+
+    CHECK(r.ok);
+    CHECK(r.exit_code == 42);
+    CHECK(r.modules_loaded == 2);
+    CHECK(r.total_bytes_loaded == dll_pgim.size() + exe_pgim.size());
+    CHECK(stat_calls >= 2);
+    CHECK(handles_closed_at_entry);
+    CHECK(fs.handles.empty());
+}
+
 }  // namespace
 
 int main() {
@@ -2292,6 +2362,8 @@ int main() {
     test_program_boot_pipeline_dump_triggers();
     test_wgpu_features_and_dstorage_defaults();
     test_wasm_input_state_and_game_input_wiring();
+    test_load_file_via_httpfs_stat_exact_capacity();
+    test_program_boot_streaming_pgim_with_stat();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);
