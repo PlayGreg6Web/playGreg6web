@@ -15,10 +15,12 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -80,6 +82,171 @@ DWORD win_protect(PageProtect protect) {
         return PAGE_READWRITE;
     }
     return is_readable(protect) ? PAGE_READONLY : PAGE_NOACCESS;
+}
+
+// Cold granules: a flush's precollect walks every tracked range with GetWriteWatch, and the
+// kernel's cost grows with the range walked, written or not. A 64 KiB granule of the collected
+// ranges that no take found written for g_cold_collects precollects in a row is parked
+// (park_cold): made read-only, collected once more (a write made before the protection is stamped
+// like any other), then left out of later precollects while every take over it is served from the
+// stamps alone: nothing can write it without unparking it first. The first write faults into
+// cold_fault, which makes its run writable again before the write is retried (the OS write bit
+// then records it as usual). A kernel write cannot fault into a handler, so HostWriteScope
+// (pin_views) unparks its range and keeps it from being parked while it lives; guest protection,
+// commit, decommit, reset and release unpark their range and hold the lock across the OS call
+// (ColdGuard). So a run in the table is always committed and read-only, and a parked one has had
+// every write made before its protection stamped.
+// Lock order: g_cold_mutex before g_lazy_mutex and g_track_mutex (ColdGuard), never taken under
+// them or under g_stamp_mutex; nothing holding it writes guest memory.
+struct ColdRun {
+    uintptr_t hi = 0;
+    uint64_t ticket = 0;  // the park still collecting it; 0: parked
+};
+constexpr unsigned kColdGranuleShift = 16;
+constexpr uintptr_t kColdGranule = uintptr_t{1} << kColdGranuleShift;
+constexpr unsigned kColdRunShift = 21;  // a run never crosses a 2 MiB boundary: one fault unparks at most that
+std::shared_mutex g_cold_mutex;
+std::map<uintptr_t, ColdRun> g_cold_runs;                  // start -> run, disjoint
+std::vector<std::pair<uintptr_t, uintptr_t>> g_cold_pins;  // live HostWriteScopes
+std::atomic<size_t> g_cold_run_count{0};
+uint32_t cold_collects_default() {
+    const char* v = std::getenv("PLAYGTA6_COLD_PARK");
+    return v != nullptr && *v != 0 ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 64u;
+}
+std::atomic<uint32_t> g_cold_collects{cold_collects_default()};  // idle precollects before a granule parks; 0: never
+std::atomic<uint64_t> g_cold_parked_bytes{0};
+std::atomic<uint64_t> g_cold_faults{0};
+std::atomic<uint64_t> g_cold_unparks{0};  // by a host write or an OS call on the range
+std::once_flag g_cold_handler_once;
+
+bool cold_enabled() {
+    return g_cold_collects.load(std::memory_order_relaxed) != 0 || g_cold_run_count.load(std::memory_order_acquire) != 0;
+}
+
+// g_cold_mutex held exclusively. Drops the run at `it`, writable again (`force`: dropped even where
+// its protection could not be changed, for memory about to be released). False: kept.
+bool unpark_run_locked(std::map<uintptr_t, ColdRun>::iterator it, bool force) {
+    DWORD old = 0;
+    if (VirtualProtect(reinterpret_cast<void*>(it->first), static_cast<SIZE_T>(it->second.hi - it->first),
+                       PAGE_READWRITE, &old) == 0 &&
+        !force) {
+        return false;
+    }
+    if (it->second.ticket == 0) {
+        g_cold_parked_bytes.fetch_sub(it->second.hi - it->first, std::memory_order_relaxed);
+    }
+    g_cold_runs.erase(it);
+    g_cold_run_count.store(g_cold_runs.size(), std::memory_order_release);
+    return true;
+}
+
+// g_cold_mutex held exclusively: every run overlapping [lo, hi) unparked.
+void unpark_range_locked(uintptr_t lo, uintptr_t hi, bool force) {
+    auto it = g_cold_runs.upper_bound(lo);
+    if (it != g_cold_runs.begin() && std::prev(it)->second.hi > lo) {
+        --it;
+    }
+    while (it != g_cold_runs.end() && it->first < hi) {
+        auto next = std::next(it);
+        unpark_run_locked(it, force);
+        g_cold_unparks.fetch_add(1, std::memory_order_relaxed);
+        it = next;
+    }
+}
+
+// An OS call on [lo, hi) (protection, commit, decommit, reset, release): nothing there stays
+// parked, and nothing parks there until it is done.
+class ColdGuard {
+public:
+    ColdGuard(uintptr_t lo, uintptr_t hi, bool force = false) {
+        if (!cold_enabled()) {
+            return;
+        }
+        lock_ = std::unique_lock<std::shared_mutex>(g_cold_mutex);
+        if (!g_cold_runs.empty()) {
+            unpark_range_locked(lo, hi, force);
+        }
+    }
+
+private:
+    std::unique_lock<std::shared_mutex> lock_;
+};
+
+// A write to `addr`: unparks its run. True when the write can be retried.
+bool cold_unpark_at(uintptr_t addr) {
+    if (g_cold_run_count.load(std::memory_order_acquire) == 0 && g_cold_faults.load(std::memory_order_relaxed) == 0) {
+        return false;
+    }
+    {
+        std::unique_lock<std::shared_mutex> lock(g_cold_mutex);
+        auto it = g_cold_runs.upper_bound(addr);
+        if (it != g_cold_runs.begin() && addr < std::prev(it)->second.hi) {
+            if (!unpark_run_locked(std::prev(it), false)) {
+                return false;
+            }
+            g_cold_faults.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    // Another thread unparked it first: the write goes through when the page is writable now.
+    MEMORY_BASIC_INFORMATION mbi{};
+    return watched_covers(addr, addr + 1) && VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) != 0 &&
+           mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE;
+}
+
+LONG CALLBACK cold_fault(EXCEPTION_POINTERS* info) {
+    const EXCEPTION_RECORD* rec = info->ExceptionRecord;
+    if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2 ||
+        rec->ExceptionInformation[0] != 1) {  // a write
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    return cold_unpark_at(static_cast<uintptr_t>(rec->ExceptionInformation[1])) ? EXCEPTION_CONTINUE_EXECUTION
+                                                                                : EXCEPTION_CONTINUE_SEARCH;
+}
+
+// HostWriteScope: [lo, hi) is unparked and stays so until the scope ends.
+void cold_pin(uintptr_t lo, uintptr_t hi, bool pin) {
+    if (!cold_enabled()) {
+        return;
+    }
+    std::unique_lock<std::shared_mutex> lock(g_cold_mutex);
+    if (pin) {
+        g_cold_pins.emplace_back(lo, hi);
+        unpark_range_locked(lo, hi, false);
+    } else if (auto it = std::find(g_cold_pins.begin(), g_cold_pins.end(), std::make_pair(lo, hi));
+               it != g_cold_pins.end()) {
+        g_cold_pins.erase(it);
+    }
+}
+
+// Whether [lo, hi) lies wholly in parked runs and the sorted, disjoint `hulls` (this thread's
+// precollected ranges): a take there is answered by the stamps alone.
+bool collected_covers(uintptr_t lo, uintptr_t hi, const std::vector<std::pair<uintptr_t, uintptr_t>>& hulls) {
+    const auto hull_end = [&](uintptr_t at) -> uintptr_t {
+        auto it = std::upper_bound(hulls.begin(), hulls.end(), at,
+                                   [](uintptr_t v, const std::pair<uintptr_t, uintptr_t>& r) { return v < r.first; });
+        return it != hulls.begin() && at < std::prev(it)->second ? std::prev(it)->second : 0;
+    };
+    uintptr_t at = lo;
+    if (hull_end(at) >= hi) {
+        return true;
+    }
+    if (g_cold_run_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::shared_lock<std::shared_mutex> lock(g_cold_mutex);
+    while (at < hi) {
+        if (const uintptr_t e = hull_end(at); e != 0) {
+            at = e;
+            continue;
+        }
+        auto it = g_cold_runs.upper_bound(at);
+        if (it == g_cold_runs.begin() || at >= std::prev(it)->second.hi || std::prev(it)->second.ticket != 0) {
+            return false;
+        }
+        at = std::prev(it)->second.hi;
+    }
+    return true;
 }
 
 }  // namespace
@@ -735,6 +902,11 @@ LONG CALLBACK lazy_commit_fault(EXCEPTION_POINTERS* info) {
     if (access != 0 && access != 1) {  // read (0) or write (1) only; never DEP (8)
         return EXCEPTION_CONTINUE_SEARCH;
     }
+    // A parked cold granule first (this handler may run before cold_fault, and would retry a write
+    // to a materialized read-only page forever).
+    if (access == 1 && cold_unpark_at(static_cast<uintptr_t>(rec->ExceptionInformation[1]))) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
     if (g_lazy_range_count.load(std::memory_order_acquire) == 0) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -815,6 +987,7 @@ void pin_views(uintptr_t lo, uintptr_t hi, bool pin) {
     if (pin) {
         materialize_lazy_range(lo, hi);
     }
+    cold_pin(lo, hi, pin);  // and unpark parked cold granules
     std::shared_lock<std::shared_mutex> lock(g_track_mutex);
     if (g_views.empty()) {
         return;
@@ -848,6 +1021,14 @@ void drop_stamps_covered(uintptr_t lo, uintptr_t hi);  // #1077 (below)
 }  // namespace
 
 void release(uint8_t* base, uint64_t size) {
+    {
+        uintptr_t res_lo = 0;
+        uintptr_t res_hi = 0;
+        const uintptr_t b = reinterpret_cast<uintptr_t>(base);
+        if (base != nullptr && watched_covers(b, b + 1, &res_lo, &res_hi) && res_lo == b) {
+            const ColdGuard cold(b, res_hi, true);  // (the runs go with the reservation)
+        }
+    }
     if (base != nullptr && size != 0 && g_lazy_range_count.load(std::memory_order_acquire) != 0) {
         std::unique_lock<std::shared_mutex> lock(g_lazy_mutex);
         const uintptr_t lo = reinterpret_cast<uintptr_t>(base);
@@ -1018,6 +1199,7 @@ bool commit(uint8_t* p, uint64_t len, PageProtect protect) {
     }
     const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
     const uintptr_t hi = lo + static_cast<uintptr_t>(len);
+    const ColdGuard cold(lo, hi);
     if (g_lazy_commit.load(std::memory_order_relaxed) && len >= kLazyCommitThreshold &&
         protect != PageProtect::NoAccess) {
         std::call_once(g_lazy_handler_once, [] { AddVectoredExceptionHandler(1, &lazy_commit_fault); });
@@ -1044,6 +1226,7 @@ bool decommit(uint8_t* p, uint64_t len) {
     const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
     const uintptr_t hi = lo + static_cast<uintptr_t>(len);
     bool ok = true;
+    std::optional<ColdGuard> cold(std::in_place, lo, hi, true);
     if (g_lazy_range_count.load(std::memory_order_acquire) == 0) {
         ok = VirtualFree(p, static_cast<SIZE_T>(len), MEM_DECOMMIT) != 0;
     } else {
@@ -1076,6 +1259,7 @@ bool decommit(uint8_t* p, uint64_t len) {
             }
         }
     }
+    cold.reset();  // (before the stamp lock: see g_cold_mutex)
     drop_stamps_covered(lo, hi);
     return ok;
 }
@@ -1159,10 +1343,12 @@ bool reset_pages_impl(uint8_t* p, uint64_t len, bool undo) {
 }  // namespace
 
 bool reset_pages(uint8_t* p, uint64_t len) {
+    const ColdGuard cold(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(len));
     return reset_pages_impl(p, len, false);
 }
 
 bool reset_undo_pages(uint8_t* p, uint64_t len) {
+    const ColdGuard cold(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(len));
     return reset_pages_impl(p, len, true);
 }
 
@@ -1171,6 +1357,7 @@ bool protect(uint8_t* p, uint64_t len, PageProtect protect) {
         return false;
     }
     const DWORD win_prot = win_protect(protect);
+    const ColdGuard cold(reinterpret_cast<uintptr_t>(p), reinterpret_cast<uintptr_t>(p) + static_cast<uintptr_t>(len));
     track_protect(p, len, win_prot == PAGE_READWRITE);
     if (g_lazy_range_count.load(std::memory_order_acquire) == 0) {
         DWORD old = 0;
@@ -1538,14 +1725,27 @@ namespace {
 // 2 MiB chunks allocated on the first write (512 x u32 plus the newest stamp of the chunk); a
 // released reservation drops its chunks. Stamping, the GetWriteWatch call itself and the reader's
 // scan run under one mutex, so a reader's new epoch covers exactly what it was shown.
+using HostRangeW = std::pair<uintptr_t, uintptr_t>;
 constexpr uintptr_t kStampChunkShift = 21;
 constexpr size_t kStampChunkPages = size_t{1} << (kStampChunkShift - 12);
 struct StampChunk {
     uint32_t stamp[kStampChunkPages] = {};
     uint32_t newest = 0;
+    uint32_t granule_newest[size_t{1} << (kStampChunkShift - kColdGranuleShift)] = {};  // per cold granule (ColdIdle)
 };
 std::mutex g_stamp_mutex;
 std::map<uintptr_t, std::unique_ptr<StampChunk>> g_stamp_chunks;  // address >> kStampChunkShift
+// Cold granules (see ColdRun): per 2 MiB chunk of the precollected ranges, each granule's newest
+// stamp at the last sweep and how many sweeps in a row found it unchanged. A leaf lock, taken
+// under g_stamp_mutex.
+constexpr size_t kChunkGranules = size_t{1} << (kStampChunkShift - kColdGranuleShift);
+struct ColdIdle {
+    uint32_t seen[kChunkGranules] = {};
+    uint32_t idle[kChunkGranules] = {};
+};
+std::mutex g_cold_idle_mutex;
+std::map<uintptr_t, ColdIdle> g_cold_idle;  // address >> kStampChunkShift
+std::atomic<uint64_t> g_cold_ticket{0};
 // GetWriteWatch(RESET) output entries per call (see written_pages_by_watch).
 constexpr size_t kWatchBatchPages = 4096;
 // This thread's resetting GetWriteWatch calls and the bytes they walked (the kernel's cost is ~0.5 us
@@ -1558,6 +1758,9 @@ void drop_stamps(uintptr_t lo, uintptr_t hi) {
     std::lock_guard<std::mutex> lock(g_stamp_mutex);
     g_stamp_chunks.erase(g_stamp_chunks.lower_bound(lo >> kStampChunkShift),
                          g_stamp_chunks.lower_bound(((hi - 1) >> kStampChunkShift) + 1));
+    std::lock_guard<std::mutex> idle_lock(g_cold_idle_mutex);
+    g_cold_idle.erase(g_cold_idle.lower_bound(lo >> kStampChunkShift),
+                      g_cold_idle.lower_bound(((hi - 1) >> kStampChunkShift) + 1));
 }
 
 // #1077: Reclaim StampChunks wholly covered by a decommitted range (leaving partially covered
@@ -1585,10 +1788,9 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
 thread_local std::vector<std::pair<uintptr_t, uintptr_t>> t_precollected;
 
 // (Sorted and disjoint: precollect_begin builds them in address order.)
+// Parked cold granules count as collected too (see ColdRun).
 bool precollected_covers(uintptr_t lo, uintptr_t hi) {
-    auto it = std::upper_bound(t_precollected.begin(), t_precollected.end(), lo,
-                               [](uintptr_t v, const std::pair<uintptr_t, uintptr_t>& r) { return v < r.first; });
-    return it != t_precollected.begin() && hi <= std::prev(it)->second;
+    return collected_covers(lo, hi, t_precollected);
 }
 
 // Peek mode: GetWriteWatch without RESET over the range (no page protection change, no TLB
@@ -1697,7 +1899,10 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     // #663: inside this thread's precollect a peek reader is served from the stamps like any reader
     // (the collect consumed and stamped every bit set before it; one set after it is collected and
     // reported by the next batch), so a submission's bound textures cost no GetWriteWatch each.
-    if (peek && epoch != nullptr && !precollected_covers(start, end)) {
+    // (Before the stamp lock, which g_cold_mutex is never taken under. A run unparked after this
+    // check is written after it too: that write's bit waits for the next take.)
+    const bool collected_already = epoch != nullptr && precollected_covers(start, end);
+    if (peek && epoch != nullptr && !collected_already) {
         return written_pages_peek(start, end, origin, res_lo, res_hi, epoch, offsets);
     }
     thread_local std::vector<PVOID> written;
@@ -1718,7 +1923,6 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     const uint32_t mine = static_cast<uint32_t>(g_watch_epoch + 1);
     bool consumed_any = false;
     bool ok = true;
-    const bool collected_already = epoch != nullptr && precollected_covers(start, end);
     uintptr_t scan_from = start;
     for (; !collected_already;) {
         ULONG_PTR count = cap;
@@ -1758,6 +1962,8 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
             }
             chunk->stamp[(a >> 12) & (kStampChunkPages - 1)] = mine;
             chunk->newest = mine;
+            chunk->granule_newest[(a >> kColdGranuleShift) & ((uintptr_t{1} << (kStampChunkShift - kColdGranuleShift)) - 1)] =
+                mine;
         }
         if (count < cap) {
             break;
@@ -1806,6 +2012,103 @@ bool written_pages_by_watch(uintptr_t start, uintptr_t end, uintptr_t origin, ui
     return true;
 }
 
+// One precollect's sweep of the granules in `spans` (granule aligned, sorted, disjoint, collected):
+// the runs of those unchanged for `collects` sweeps (never crossing a 2 MiB boundary) go to `out`.
+void sweep_cold(const std::vector<HostRangeW>& spans, uint32_t collects, std::vector<HostRangeW>* out) {
+    std::lock_guard<std::mutex> stamp_lock(g_stamp_mutex);
+    std::lock_guard<std::mutex> idle_lock(g_cold_idle_mutex);
+    for (const auto& span : spans) {
+        for (uintptr_t g = span.first; g < span.second;) {
+            const uintptr_t key = g >> kStampChunkShift;
+            const uintptr_t chunk_end = std::min<uintptr_t>(span.second, (key + 1) << kStampChunkShift);
+            auto sit = g_stamp_chunks.find(key);
+            const StampChunk* stamps = sit != g_stamp_chunks.end() ? sit->second.get() : nullptr;
+            ColdIdle& idle = g_cold_idle[key];
+            for (; g < chunk_end; g += kColdGranule) {
+                const size_t i = static_cast<size_t>((g >> kColdGranuleShift) & (kChunkGranules - 1));
+                const uint32_t newest = stamps != nullptr ? stamps->granule_newest[i] : 0;
+                if (newest != idle.seen[i]) {
+                    idle.seen[i] = newest;
+                    idle.idle[i] = 0;
+                    continue;
+                }
+                if (idle.idle[i] < collects) {
+                    ++idle.idle[i];
+                }
+                if (idle.idle[i] < collects) {
+                    continue;
+                }
+                if (!out->empty() && out->back().second == g && (g & ((uintptr_t{1} << kColdRunShift) - 1)) != 0) {
+                    out->back().second = g + kColdGranule;
+                } else {
+                    out->emplace_back(g, g + kColdGranule);
+                }
+            }
+        }
+    }
+}
+
+// Parks the idle `runs` (see ColdRun). A run that is pinned, already in the table, not wholly
+// committed read/write (lazily committed pages not yet touched, a guest protection) or whose
+// collect fails is left as it is.
+void park_cold(const std::vector<HostRangeW>& runs) {
+    std::call_once(g_cold_handler_once, [] { AddVectoredExceptionHandler(1, &cold_fault); });
+    const uint64_t ticket = g_cold_ticket.fetch_add(1) + 1;
+    thread_local std::vector<HostRangeW> parking;
+    parking.clear();
+    {
+        std::unique_lock<std::shared_mutex> lock(g_cold_mutex);
+        for (const auto& run : runs) {
+            const uintptr_t lo = run.first;
+            const uintptr_t hi = run.second;
+            bool ok = std::none_of(g_cold_pins.begin(), g_cold_pins.end(),
+                                   [&](const HostRangeW& pin) { return pin.first < hi && lo < pin.second; });
+            auto it = g_cold_runs.upper_bound(lo);
+            ok = ok && (it == g_cold_runs.begin() || std::prev(it)->second.hi <= lo) &&
+                 (it == g_cold_runs.end() || it->first >= hi);
+            for (uintptr_t at = lo; ok && at < hi;) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                ok = VirtualQuery(reinterpret_cast<void*>(at), &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT &&
+                     mbi.Protect == PAGE_READWRITE;
+                at = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+            }
+            if (!ok) {
+                continue;
+            }
+            DWORD old = 0;
+            if (VirtualProtect(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo), PAGE_READONLY, &old) == 0) {
+                VirtualProtect(reinterpret_cast<void*>(lo), static_cast<SIZE_T>(hi - lo), PAGE_READWRITE, &old);
+                continue;
+            }
+            g_cold_runs.emplace(lo, ColdRun{hi, ticket});
+            parking.emplace_back(lo, hi);
+        }
+        g_cold_run_count.store(g_cold_runs.size(), std::memory_order_release);
+    }
+    // Every write made before the protection, collected and stamped for every reader.
+    thread_local std::vector<uint8_t> collected;
+    collected.assign(parking.size(), 0);
+    std::vector<uint64_t> none;
+    for (size_t i = 0; i < parking.size(); ++i) {
+        none.clear();
+        collected[i] =
+            written_pages_by_watch(parking[i].first, parking[i].second, parking[i].first, nullptr, false, &none) ? 1 : 0;
+    }
+    std::unique_lock<std::shared_mutex> lock(g_cold_mutex);
+    for (size_t i = 0; i < parking.size(); ++i) {
+        auto it = g_cold_runs.find(parking[i].first);
+        if (it == g_cold_runs.end() || it->second.ticket != ticket) {
+            continue;  // written (or unparked) meanwhile
+        }
+        if (collected[i] == 0) {
+            unpark_run_locked(it, false);
+            continue;
+        }
+        it->second.ticket = 0;
+        g_cold_parked_bytes.fetch_add(it->second.hi - it->first, std::memory_order_relaxed);
+    }
+}
+
 }  // namespace
 
 void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
@@ -1818,6 +2121,46 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
     // whole stretches of untracked memory on every flush).
     constexpr uintptr_t kMergeGap = uintptr_t{1} << 20;
     std::sort(ranges->begin(), ranges->end());
+    // The ranges merged, without the parked cold runs (their takes are answered by the stamps).
+    thread_local std::vector<HostRangeW> spans;
+    spans.clear();
+    for (const auto& r : *ranges) {
+        const uintptr_t lo = r.first & ~(uintptr_t{kWrittenPageSize} - 1);
+        const uintptr_t hi = (r.second + kWrittenPageSize - 1) & ~(uintptr_t{kWrittenPageSize} - 1);
+        if (hi <= lo) {
+            continue;
+        }
+        if (!spans.empty() && lo <= spans.back().second) {
+            spans.back().second = std::max(spans.back().second, hi);
+        } else {
+            spans.emplace_back(lo, hi);
+        }
+    }
+    if (g_cold_run_count.load(std::memory_order_acquire) != 0) {
+        thread_local std::vector<HostRangeW> cut;
+        cut.clear();
+        std::shared_lock<std::shared_mutex> lock(g_cold_mutex);
+        for (const auto& span : spans) {
+            uintptr_t lo = span.first;
+            auto it = g_cold_runs.upper_bound(lo);
+            if (it != g_cold_runs.begin() && std::prev(it)->second.hi > lo) {
+                --it;
+            }
+            for (; it != g_cold_runs.end() && it->first < span.second; ++it) {
+                if (it->second.ticket != 0) {
+                    continue;
+                }
+                if (it->first > lo) {
+                    cut.emplace_back(lo, it->first);
+                }
+                lo = std::max(lo, it->second.hi);
+            }
+            if (lo < span.second) {
+                cut.emplace_back(lo, span.second);
+            }
+        }
+        spans.swap(cut);
+    }
     // Merged only inside one watched reservation (#663): a hull reaching into a zone or another
     // reservation could not be collected at all, and its ranges would each pay their own call.
     thread_local std::vector<std::pair<uintptr_t, uintptr_t>> hulls;
@@ -1826,12 +2169,7 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
         std::shared_lock<std::shared_mutex> lock(g_watched_mutex);
         uintptr_t res_lo = 0;
         uintptr_t res_hi = 0;
-        for (const auto& r : *ranges) {
-            const uintptr_t lo = r.first & ~(uintptr_t{kWrittenPageSize} - 1);
-            const uintptr_t hi = (r.second + kWrittenPageSize - 1) & ~(uintptr_t{kWrittenPageSize} - 1);
-            if (hi <= lo) {
-                continue;
-            }
+        for (const auto& [lo, hi] : spans) {
             if (!hulls.empty() && lo >= res_lo && hi <= res_hi && lo <= hulls.back().second + kMergeGap) {
                 hulls.back().second = std::max(hulls.back().second, hi);
                 continue;
@@ -1852,6 +2190,26 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges) {
             t_precollected.push_back(h);
         }
     }
+    const uint32_t collects = g_cold_collects.load(std::memory_order_relaxed);
+    if (collects == 0 || t_precollected.empty()) {
+        return;
+    }
+    // The granules wholly inside a collected span, swept; the idle ones parked.
+    thread_local std::vector<HostRangeW> swept;
+    thread_local std::vector<HostRangeW> idle;
+    swept.clear();
+    idle.clear();
+    for (const auto& [lo, hi] : spans) {
+        const uintptr_t glo = (lo + kColdGranule - 1) & ~(kColdGranule - 1);
+        const uintptr_t ghi = hi & ~(kColdGranule - 1);
+        if (glo < ghi && collected_covers(glo, ghi, t_precollected)) {
+            swept.emplace_back(glo, ghi);
+        }
+    }
+    sweep_cold(swept, collects, &idle);
+    if (!idle.empty()) {
+        park_cold(idle);
+    }
 }
 
 void precollect_end() {
@@ -1861,6 +2219,16 @@ void precollect_end() {
 void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
     *calls = t_watch_calls;
     *scanned_bytes = t_watch_scanned_bytes;
+}
+
+void set_cold_parking(uint32_t idle_precollects) {
+    g_cold_collects.store(idle_precollects, std::memory_order_relaxed);
+}
+
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks) {
+    *parked_bytes = g_cold_parked_bytes.load(std::memory_order_relaxed);
+    *faults = g_cold_faults.load(std::memory_order_relaxed);
+    *unparks = g_cold_unparks.load(std::memory_order_relaxed);
 }
 
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t watch_epoch,
@@ -1873,14 +2241,19 @@ void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>&
     // in them, inside one watched reservation and one collected hull). The same checks a single
     // take makes, each lock taken once for the batch instead of once per range.
     size_t eligible = 0;
+    for (size_t i = 0; i < ranges.size(); ++i) {
+        const uintptr_t start = ranges[i].first & ~(uintptr_t{kWrittenPageSize} - 1);
+        (*handled)[i] = ranges[i].second > start && precollected_covers(start, ranges[i].second) ? 1 : 0;
+    }
     {
-        std::shared_lock<std::shared_mutex> lock(g_track_mutex);
+        std::shared_lock<std::shared_mutex> lock(g_track_mutex);  // (g_cold_mutex is never taken under it)
         for (size_t i = 0; i < ranges.size(); ++i) {
             const uintptr_t start = ranges[i].first & ~(uintptr_t{kWrittenPageSize} - 1);
             const uintptr_t end = ranges[i].second;
-            if (end <= start || !precollected_covers(start, end)) {
+            if ((*handled)[i] == 0) {
                 continue;
             }
+            (*handled)[i] = 0;
             auto it = g_views.upper_bound(start);
             if (it != g_views.begin() && std::prev(it)->first + std::prev(it)->second.size > start) {
                 continue;
@@ -2552,6 +2925,12 @@ void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
     *calls = 0;
     *scanned_bytes = 0;
 }
+void set_cold_parking(uint32_t) {}
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks) {
+    *parked_bytes = 0;
+    *faults = 0;
+    *unparks = 0;
+}
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t, std::vector<uint8_t>* handled,
                              std::vector<uintptr_t>*) {
     handled->assign(ranges.size(), 0);
@@ -2694,6 +3073,12 @@ void precollect_end() {}
 void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
     *calls = 0;
     *scanned_bytes = 0;
+}
+void set_cold_parking(uint32_t) {}
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks) {
+    *parked_bytes = 0;
+    *faults = 0;
+    *unparks = 0;
 }
 void take_precollected_pages(const std::vector<std::pair<uintptr_t, uintptr_t>>& ranges, uint64_t, std::vector<uint8_t>* handled,
                              std::vector<uintptr_t>*) {

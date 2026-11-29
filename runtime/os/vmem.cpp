@@ -240,6 +240,14 @@ void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes) {
     backing::thread_watch_stats(calls, scanned_bytes);
 }
 
+void set_cold_parking(uint32_t idle_precollects) {
+    backing::set_cold_parking(idle_precollects);
+}
+
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks) {
+    backing::cold_parking_stats(parked_bytes, faults, unparks);
+}
+
 bool take_written_pages(const void* host, uint64_t len, WriteCursor* cursor, std::vector<uint64_t>* offsets) {
     return take_written_pages_impl(host, len, cursor, offsets, false);
 }

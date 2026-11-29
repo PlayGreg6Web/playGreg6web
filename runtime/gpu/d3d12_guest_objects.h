@@ -1488,6 +1488,8 @@ private:
     std::vector<HostPageIndex::Range> flush_taken_failed_;
     std::vector<uintptr_t> flush_dirty_pages_;
     std::vector<std::pair<uintptr_t, uintptr_t>> flush_host_ranges_;
+    uint64_t cold_faults_seen_ = 0;  // os::cold_parking_stats at the previous collect
+    uint64_t cold_unparks_seen_ = 0;
     std::vector<uint8_t> flush_take_ok_flags_;
     std::vector<const void*> flush_visit_keys_;
     std::vector<Resource*> flush_buffer_candidates_;
@@ -2080,6 +2082,11 @@ enum class Work : size_t {
     FlushPrecollectCalls,
     FlushPrecollectBytes,
     FlushPrecollectNs,
+    // Cold granules (os::set_cold_parking): bytes parked at each such collect (summed), and the
+    // unparks by a write fault and by a host write / OS call since the previous one.
+    FlushColdParkedBytes,
+    FlushColdFaults,
+    FlushColdUnparks,
     // Query heaps (BeginQuery / EndQuery / ResolveQueryData): calls are counted by D3D12_QUERY_TYPE group.
     // Occlusion and timestamp heaps run on the consumer's query sets (gpu_queries()); every other result
     // is left unwritten (never faked), so a title reading it sees whatever the buffer held before.

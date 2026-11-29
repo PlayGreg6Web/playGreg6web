@@ -2800,6 +2800,13 @@ void Device::flush_cpu_buffers(CommandEncoder& encoder, std::optional<os::WriteB
                 os::thread_write_watch_stats(&calls1, &bytes1);
                 count_work(Work::FlushPrecollectCalls, calls1 - calls0);
                 count_work(Work::FlushPrecollectBytes, bytes1 - bytes0);
+                uint64_t parked = 0, faults = 0, unparks = 0;
+                os::cold_parking_stats(&parked, &faults, &unparks);
+                count_work(Work::FlushColdParkedBytes, parked);
+                count_work(Work::FlushColdFaults, faults - cold_faults_seen_);
+                count_work(Work::FlushColdUnparks, unparks - cold_unparks_seen_);
+                cold_faults_seen_ = faults;
+                cold_unparks_seen_ = unparks;
             }
             if (indexed) {
                 // One take over all ranges from the flush cursor (os::take_written_pages_ranges).

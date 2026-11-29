@@ -73,6 +73,9 @@ void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>* ranges);
 void precollect_end();
 // This thread's resetting MEM_WRITE_WATCH calls so far and the bytes of range they walked.
 void thread_watch_stats(uint64_t* calls, uint64_t* scanned_bytes);
+// Cold granules (Windows): see os::set_cold_parking.
+void set_cold_parking(uint32_t idle_precollects);
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks);
 // Inside a precollect: serves the takes of the sorted `ranges` that need no GetWriteWatch of their
 // own (no shared page view, wholly inside a collected range) in one pass, under each lock once.
 // handled[i] = 1: range i's pages stamped after `watch_epoch` were appended to `pages` (host

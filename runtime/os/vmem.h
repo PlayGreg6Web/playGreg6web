@@ -647,6 +647,15 @@ public:
 // This thread's resetting OS write-bit collects so far (calls, and the bytes of range they walked:
 // the kernel's cost grows with the range, written or not).
 void thread_write_watch_stats(uint64_t* calls, uint64_t* scanned_bytes);
+// Cold granules (Windows): a 64 KiB granule of a WriteBatch's ranges no take found written for
+// `idle_precollects` batches in a row is made read-only and left out of later batches' collects
+// (its takes are answered from what was collected, exactly); the first write to it faults and
+// makes it writable and collected again, and a HostWriteScope over it does so before the kernel
+// writes. 0 turns it off (parked granules unpark on their next write). Default 64, or the
+// PLAYGTA6_COLD_PARK environment variable.
+void set_cold_parking(uint32_t idle_precollects);
+// The bytes parked now, and the unparks so far by a write fault and by a host write or OS call.
+void cold_parking_stats(uint64_t* parked_bytes, uint64_t* faults, uint64_t* unparks);
 // Like the cursor form, but non-destructive for other readers: only for a range wholly covered by
 // tracked shared page views (never reads MEM_WRITE_WATCH). False when the range is not (or the
 // commit log was overrun): the caller must then treat everything as written. The cursor's commit

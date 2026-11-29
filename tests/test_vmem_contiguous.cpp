@@ -847,6 +847,151 @@ void test_write_batch_exact_pages() {
                                                    (r2 - base) + 2 * kWrittenPageSize}));
 }
 
+// Cold granules: a 64 KiB granule no batch found written for the threshold is parked (read-only,
+// left out of later batches' collects). A write to it by code faults it back and is reported to
+// every reader, a kernel write under a HostWriteScope is reported (and fails without one), a hot
+// granule never parks, and a protection change or a decommit unparks.
+void test_cold_parking() {
+#if defined(_WIN32)
+    set_write_tracking(true);
+    VirtualMemoryArena arena;
+    set_write_tracking(false);
+    constexpr uint64_t kGranule = 64 * 1024;
+    constexpr uint64_t kSize = 16 * kGranule;
+    const uint64_t a = arena.reserve(0, kSize);
+    CHECK(a != 0);
+    CHECK(arena.commit(a, kSize, PageProtect::ReadWrite));
+    uint8_t* p = arena.host_ptr(a, kSize);
+    CHECK(p != nullptr);
+    if (p == nullptr) {
+        return;
+    }
+    std::memset(p, 1, kSize);  // (lazily committed pages not yet touched never park)
+    const uintptr_t base = reinterpret_cast<uintptr_t>(p);
+    WriteCursor x;  // the flush: batched takes
+    WriteCursor y;  // another reader, taking on its own
+    std::vector<uint64_t> pages;
+    take_written_pages(p, kSize, &x, &pages);
+    take_written_pages(p, kSize, &y, &pages);
+    if (!take_written_pages(p, kSize, &x, &pages)) {
+        return;  // not a write-watched host
+    }
+    set_cold_parking(3);
+    const std::vector<std::pair<uintptr_t, uintptr_t>> ranges{{base, base + kSize}};
+    uint64_t calls = 0, scanned = 0;
+    const auto batch_take = [&] {
+        std::vector<std::pair<uintptr_t, uintptr_t>> collect = ranges;
+        uint64_t calls0 = 0, bytes0 = 0;
+        thread_write_watch_stats(&calls0, &bytes0);
+        const WriteBatch batch(&collect);
+        thread_write_watch_stats(&calls, &scanned);
+        calls -= calls0;
+        scanned -= bytes0;
+        std::vector<uintptr_t> taken;
+        std::vector<uint8_t> ok;
+        take_written_pages_ranges(ranges, &x, &taken, &ok);
+        CHECK(ok == (std::vector<uint8_t>{1}));
+        std::sort(taken.begin(), taken.end());
+        taken.erase(std::unique(taken.begin(), taken.end()), taken.end());
+        return taken;
+    };
+    const auto stats = [] {
+        uint64_t parked = 0, faults = 0, unparks = 0;
+        cold_parking_stats(&parked, &faults, &unparks);
+        return std::vector<uint64_t>{parked, faults, unparks};
+    };
+    const auto protection = [&](uint64_t off) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        VirtualQuery(p + off, &mbi, sizeof(mbi));
+        return mbi.Protect;
+    };
+    const auto keep_hot_until_parked = [&] {
+        for (int i = 0; i < 8; ++i) {
+            p[0] = static_cast<uint8_t>(i + 1);  // granule 0 stays hot
+            CHECK(batch_take() == (std::vector<uintptr_t>{base}));
+        }
+    };
+    const uint64_t parked0 = stats()[0];
+
+    // Hot / cold: granule 0 (written every batch) stays writable and collected; the 15 others park
+    // and the batch walks granule 0 only.
+    keep_hot_until_parked();
+    CHECK(stats()[0] - parked0 == 15 * kGranule);
+    CHECK(protection(0) == PAGE_READWRITE);
+    CHECK(protection(5 * kGranule) == PAGE_READONLY);
+    p[0] = 9;
+    CHECK(batch_take() == (std::vector<uintptr_t>{base}));
+    CHECK(calls == 1 && scanned == kGranule);
+
+    // Code writing a cold granule: one fault unparks it, and both readers are told the write.
+    const uint64_t faults0 = stats()[1];
+    p[5 * kGranule + 3 * kWrittenPageSize] = 7;
+    CHECK(stats()[1] == faults0 + 1);
+    CHECK(protection(5 * kGranule) == PAGE_READWRITE);
+    CHECK(batch_take() == (std::vector<uintptr_t>{base + 5 * kGranule + 3 * kWrittenPageSize}));
+    pages.clear();
+    CHECK(take_written_pages(p, kSize, &y, &pages));
+    CHECK(std::find(pages.begin(), pages.end(), 5 * kGranule + 3 * kWrittenPageSize) != pages.end());
+
+    // A kernel write: refused while parked (it cannot fault into a handler), reported under a
+    // HostWriteScope.
+    keep_hot_until_parked();
+    CHECK(protection(9 * kGranule) == PAGE_READONLY);
+    char path[MAX_PATH] = {};
+    char dir[MAX_PATH] = {};
+    GetTempPathA(MAX_PATH, dir);
+    GetTempFileNameA(dir, "pgc", 0, path);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                           FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    std::vector<uint8_t> bytes(kWrittenPageSize, 0x5A);
+    DWORD done = 0;
+    CHECK(WriteFile(f, bytes.data(), static_cast<DWORD>(bytes.size()), &done, nullptr) && done == bytes.size());
+    SetFilePointer(f, 0, nullptr, FILE_BEGIN);
+    CHECK(!ReadFile(f, p + 9 * kGranule, kWrittenPageSize, &done, nullptr));
+    SetFilePointer(f, 0, nullptr, FILE_BEGIN);
+    const uint64_t unparks0 = stats()[2];
+    {
+        const HostWriteScope host_write(p + 9 * kGranule, kWrittenPageSize);
+        CHECK(stats()[2] > unparks0);
+        p[0] = 1;
+        batch_take();  // (a batch while the scope lives parks nothing in it)
+        CHECK(protection(9 * kGranule) == PAGE_READWRITE);
+        CHECK(ReadFile(f, p + 9 * kGranule, kWrittenPageSize, &done, nullptr) && done == kWrittenPageSize);
+    }
+    CloseHandle(f);
+    CHECK(p[9 * kGranule] == 0x5A);
+    CHECK(batch_take() == (std::vector<uintptr_t>{base + 9 * kGranule}));
+    pages.clear();
+    CHECK(take_written_pages(p, kSize, &y, &pages));
+    CHECK(std::find(pages.begin(), pages.end(), 9 * kGranule) != pages.end());
+
+    // A guest protection and a decommit unpark what they touch, and the pages stay tracked.
+    keep_hot_until_parked();
+    CHECK(arena.protect(a + 12 * kGranule, kGranule, PageProtect::ReadWrite));
+    CHECK(protection(12 * kGranule) == PAGE_READWRITE);
+    p[12 * kGranule + kWrittenPageSize] = 3;  // (no fault: not parked any more)
+    CHECK(batch_take() == (std::vector<uintptr_t>{base + 12 * kGranule + kWrittenPageSize}));
+    keep_hot_until_parked();
+    CHECK(arena.decommit(a + 14 * kGranule, kGranule));
+    CHECK(arena.commit(a + 14 * kGranule, kGranule, PageProtect::ReadWrite));
+    p[14 * kGranule] = 4;  // (recommitted lazily: this write commits it)
+    CHECK(protection(14 * kGranule) == PAGE_READWRITE);
+    const std::vector<uintptr_t> after = batch_take();
+    CHECK(std::find(after.begin(), after.end(), base + 14 * kGranule) != after.end());
+
+    // Off: parked granules unpark at their next write, and nothing parks again.
+    set_cold_parking(0);
+    keep_hot_until_parked();
+    p[7 * kGranule] = 1;
+    CHECK(batch_take() == (std::vector<uintptr_t>{base + 7 * kGranule}));
+    CHECK(protection(7 * kGranule) == PAGE_READWRITE);
+    CHECK(arena.release(a));
+    CHECK(stats()[0] == parked0);
+    set_cold_parking(64);
+#endif
+}
+
 void test_mem_reset_and_reclaim_telemetry() {
     VirtualMemoryArena arena;
     CHECK(arena.valid());
@@ -1744,6 +1889,7 @@ int main() {
     test_written_pages_fanout();
     test_write_batch();
     test_write_batch_exact_pages();
+    test_cold_parking();
     test_mem_reset_and_reclaim_telemetry();
     test_lookup_cache_consistency();
     test_held_pointer_blocks_decommit();
