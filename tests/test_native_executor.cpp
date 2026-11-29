@@ -3393,6 +3393,7 @@ void test_depth_texture_float_layout(NativeExecutor& ex) {
     // of letting Dawn reject the bind group; the 'depth' layout entry takes the real view.
     const uint64_t before = ex.stats().bind_group_depth_layout_dummies;
     const uint64_t twins_before = ex.stats().depth_twins_created, copies_before = ex.stats().depth_float_copies;
+    const uint64_t deferred_before = ex.stats().depth_twin_refreshes_deferred;
     const uint64_t errors_before = ex.stats().device_errors;
     gpu::CommandEncoder e;
     e.begin_frame();
@@ -3402,7 +3403,7 @@ void test_depth_texture_float_layout(NativeExecutor& ex) {
     create_bind_group(e, 903, 901, {bg_entry(0, GpuBindResourceType::TextureView, 900)});
     create_layouts(e, 904, 905, {layout_entry(0, 2, GpuBindingLayoutType::Texture, 2, 2)});
     create_bind_group(e, 906, 904, {bg_entry(0, GpuBindResourceType::TextureView, 900)});
-    // A pass begins: a stale depth twin is re-copied into the encoder before it.
+    // A pass begins that binds neither group: the stale twin is not copied for it.
     GpuBeginRenderPassPayload bp = swapchain_pass(GpuLoadOp::Clear, 0.0f, 0.0f, 0.0f, 1.0f);
     e.emit_packet(GpuOpcode::BeginRenderPass, &bp, sizeof bp);
     e.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
@@ -3417,7 +3418,8 @@ void test_depth_texture_float_layout(NativeExecutor& ex) {
     // The float entry always reads a real twin: r32float, or r16float without float32-filterable.
     CHECK(st.depth_twins_created == twins_before + 1);
     CHECK(st.bind_group_depth_layout_dummies == before);
-    CHECK(st.depth_float_copies > copies_before);
+    CHECK(st.depth_float_copies == copies_before);
+    CHECK(st.depth_twin_refreshes_deferred > deferred_before);
 }
 
 // ---- depth read variants ----
@@ -3496,6 +3498,72 @@ bool depth_read_case(NativeExecutor& ex, const char* name, uint32_t base, uint8_
     ok = ok && after.device_errors == before.device_errors && after.packet_errors == before.packet_errors;
     CHECK(ok);
     return ok;
+}
+
+// A depth texture written by three depth-only passes, then read through a float entry (its twin) by one
+// pass: the twin is copied once, for the reading pass, and holds the last write. A frame that only writes
+// the depth copies nothing.
+void test_depth_twin_refresh_on_read(NativeExecutor& ex) {
+    const uint32_t base = 1100;
+    gpu::CommandEncoder setup;
+    emit(setup, GpuOpcode::CreateTexture2,
+         bytes_of(texture2(base, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment, 48)));
+    create_layouts(setup, base + 1, base + 2,
+                   {layout_entry(0, GpuShaderStageBits::Fragment, GpuBindingLayoutType::Texture, 0, 2)});
+    create_bind_group(setup, base + 3, base + 1, {bg_entry(0, GpuBindResourceType::TextureView, base)});
+    const std::string src = std::string(kDepthVs) +
+                            "@group(0) @binding(0) var t: texture_2d<f32>;\n@fragment fn fs_main() -> @location(0) vec4f {\n"
+                            "  return vec4f(textureLoad(t, vec2i(1, 1), 0).x, 0.0, 0.0, 1.0);\n}\n";
+    setup.create_shader_module(base + 4, GpuShaderStage::Vertex, src.c_str());
+    setup.create_shader_module(base + 5, GpuShaderStage::Fragment, src.c_str());
+    emit(setup, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(base + 6, base + 4, base + 5, base + 2)));
+    run(ex, setup);
+    auto depth_pass = [&](gpu::CommandEncoder& f, float depth) {
+        GpuBeginRenderPassPayload dp;
+        std::memset(&dp, 0, sizeof dp);
+        dp.depth_stencil.texture_id = base;
+        dp.depth_stencil.depth_load_op = static_cast<uint8_t>(GpuLoadOp::Clear);
+        dp.depth_stencil.depth_store_op = static_cast<uint8_t>(GpuStoreOp::Store);
+        dp.depth_stencil.depth_clear_value = depth;
+        f.emit_packet(GpuOpcode::BeginRenderPass, &dp, sizeof dp);
+        f.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    };
+    const ExecutorStats s0 = ex.stats();
+    gpu::CommandEncoder writes_only;
+    writes_only.begin_frame();
+    depth_pass(writes_only, 0.25f);
+    depth_pass(writes_only, 0.75f);
+    writes_only.present();
+    run(ex, writes_only);
+    ex.wait_idle();
+    CHECK(ex.stats().depth_float_copies == s0.depth_float_copies);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    depth_pass(frame, 0.25f);
+    depth_pass(frame, 0.75f);
+    depth_pass(frame, 0.5f);
+    GpuBeginRenderPassPayload pass = swapchain_pass(GpuLoadOp::Clear, 0, 0, 0, 1);
+    frame.emit_packet(GpuOpcode::BeginRenderPass, &pass, sizeof pass);
+    frame.set_pipeline(base + 6);
+    set_bind_group2(frame, 0, base + 3);
+    frame.draw(3);
+    frame.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+    FrameImage img;
+    std::string err;
+    CHECK(ex.read_last_frame(&img, &err));
+    CHECK(px_near(img, 1, 1, 0, 0, 128, 255, 2));
+    const ExecutorStats& s1 = ex.stats();
+    std::printf("depth twin on read: copies=%llu deferred=%llu\n",
+                (unsigned long long)(s1.depth_float_copies - s0.depth_float_copies),
+                (unsigned long long)(s1.depth_twin_refreshes_deferred - s0.depth_twin_refreshes_deferred));
+    CHECK(s1.depth_float_copies == s0.depth_float_copies + 1);
+    CHECK(s1.depth_twin_refreshes_deferred >= s0.depth_twin_refreshes_deferred + 4);
+    CHECK(s1.device_errors == s0.device_errors);
 }
 
 void test_depth_read_variants(NativeExecutor& ex) {
@@ -6171,6 +6239,7 @@ int main() {
     test_timer_split();
     test_blit();
     test_depth_texture_float_layout(*ex);
+    test_depth_twin_refresh_on_read(*ex);
     test_depth_read_variants(*ex);
     test_norm16_filtered_read(*ex);
     test_norm16_volume_filtered_read(*ex);

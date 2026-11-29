@@ -340,6 +340,7 @@ struct BgHandles {
 struct BgDesc {
     std::vector<RemapResource> model;
     std::vector<BgHandles> handles;  // parallel to `model`
+    std::vector<uint32_t> twin_texs;  // textures whose depth twin the group binds (refresh_depth_twins' look-ahead)
 };
 
 // What a created bind group binds, kept to resolve buffer aliasing at dispatch (a writable storage binding
@@ -558,6 +559,12 @@ struct TextureEntry {
     // A 16-bit normalized texture (r16unorm & co.) is unfilterable-float to Dawn: a float (filterable) layout
     // entry reads this float copy instead (norm16_twin below), refreshed when depth_gen moved past its gen.
     TwinSlot norm_twin;
+    // refresh_depth_twins' look-ahead found no read of the twins in [from, until) of encoder `enc` at depth_gen
+    // `gen`: a later pass boundary of that encoder before `until` skips the scan.
+    struct TwinLook {
+        uint64_t enc = 0, gen = 0;
+        size_t until = 0;
+    } twin_look;
 };
 
 // ---- pass commands (wgpu_worker.js `_passCommands`) ----
@@ -5523,14 +5530,62 @@ struct NativeExecutor::Impl {
         return p;
     }
 
-    // Before every pass begins (no pass open): re-copy the depth plane of each stale twin, one
-    // fullscreen pass per mip/layer, so the pass about to run reads the depth written so far.
-    void refresh_depth_twins(wgpu::CommandEncoder& enc) {
+    struct Encoder;
+    uint64_t encoder_serial = 0;  // Encoders made so far (Encoder::serial)
+    // Whether the pass beginning at e.idx, or a later one before the next pass that writes texture `id`'s depth,
+    // can read one of its twins: a bind group set in that span that binds a twin of it (or whose descriptor is
+    // unknown, or a v1 group), or the layout:'auto' remap's last group 0 (re-applied without a command ahead).
+    bool twin_read_ahead(const Encoder& e, uint32_t id, TextureEntry& t) {
+        auto binds_twin = [id](const std::shared_ptr<BgDesc>& d) {
+            return !d || std::find(d->twin_texs.begin(), d->twin_texs.end(), id) != d->twin_texs.end();
+        };
+        if ((remap.has_last_render && binds_twin(remap.last_render.desc)) ||
+            (remap.has_last_compute && binds_twin(remap.last_compute.desc))) {
+            return true;
+        }
+        TextureEntry::TwinLook& lk = t.twin_look;
+        if (lk.enc == e.serial && lk.gen == t.depth_gen && e.idx < lk.until) return false;
+        const std::vector<PassCmd>& cmds = *e.cmds;
+        auto writes = [id](const PassCmd& c) {
+            const auto* b = std::get_if<BeginPassCmd>(&c);
+            return b && b->has_ds && b->ds.texture_id == id && !b->ds.depth_read_only && b->ds.depth_load_op != 0;
+        };
+        // A pass that writes the depth itself: only its own reads see the depth before it.
+        const bool writer_here = writes(cmds[e.idx]);
+        size_t j = e.idx;
+        for (; j < cmds.size(); ++j) {
+            const PassCmd& c = cmds[j];
+            if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&c)) {
+                if (binds_twin(bg->desc)) return true;
+            } else if (std::get_if<SetBindGroup1Cmd>(&c)) {
+                return true;
+            } else if (writer_here ? std::holds_alternative<EndPassCmd>(c) : j > e.idx && writes(c)) {
+                break;  // the depth changes here before any read: a later boundary decides
+            }
+        }
+        lk = {e.serial, t.depth_gen, j};
+        return false;
+    }
+
+    // Before a pass begins (no pass open): re-copy the depth plane of each stale twin, one fullscreen pass
+    // per mip/layer, so the pass about to run reads the depth written so far. With the encoder (`e`, its
+    // command list known), a twin no pass reads before its texture's next depth write stays stale: it is
+    // copied at the boundary of a pass that reads it (the depth unchanged since), not after every write.
+    void refresh_depth_twins(wgpu::CommandEncoder& enc, const Encoder* e = nullptr) {
+        const bool look = e && e->cmds && e->idx < e->cmds->size();
         for (auto sit = depth_twin_sources.begin(); sit != depth_twin_sources.end();) {
-            auto tit = textures.find(*sit);
+            const uint32_t id = *sit;
+            auto tit = textures.find(id);
             if (tit == textures.end()) { sit = depth_twin_sources.erase(sit); continue; }
             ++sit;
             TextureEntry& t = tit->second;
+            bool stale = false;
+            for (const TwinSlot& slot : t.twins) stale = stale || (slot.tex && slot.gen != t.depth_gen);
+            if (!stale) continue;
+            if (look && !twin_read_ahead(*e, id, t)) {
+                ++stats.depth_twin_refreshes_deferred;
+                continue;
+            }
             for (size_t ki = 0; ki < t.twins.size(); ++ki) {
                 TwinSlot& slot = t.twins[ki];
                 if (!slot.tex || slot.gen == t.depth_gen) continue;
@@ -7583,6 +7638,7 @@ struct NativeExecutor::Impl {
                         } else if (dr != DepthRead::Dummy && depth_twin(e.resource_id, t, dr)) {
                             pe.view = depth_twin_view(t, dr, ev);
                             have = static_cast<bool>(pe.view);
+                            if (have) desc->twin_texs.push_back(e.resource_id);
                         }
                         if (!have) {
                             ++stats.bind_group_depth_layout_dummies;
@@ -8068,7 +8124,9 @@ struct NativeExecutor::Impl {
         uint64_t write_seq = 0;
         std::vector<SnapEntry> snap_cache;
         uint64_t snap_cache_bytes = 0;
-        Encoder(Impl& impl, FrameTarget& t, wgpu::CommandEncoder ce) : s(impl), target(t), enc(std::move(ce)) {}
+        const uint64_t serial;  // tells encoders apart for refresh_depth_twins' look-ahead cache
+        Encoder(Impl& impl, FrameTarget& t, wgpu::CommandEncoder ce)
+            : s(impl), target(t), enc(std::move(ce)), serial(++impl.encoder_serial) {}
         Encoder(const Encoder&) = delete;
         Encoder& operator=(const Encoder&) = delete;
         ~Encoder() { release_snaps(); }
@@ -8631,7 +8689,7 @@ struct NativeExecutor::Impl {
                 return;
             }
             end_active();
-            s.refresh_depth_twins(enc);
+            s.refresh_depth_twins(enc, this);
             wgpu::RenderPassColorAttachment a = s.swapchain_attachment(
                 target, render_pass_opened ? LoadOp::Load : LoadOp::Clear, StoreOp::Store, s.clear_color);
             wgpu::RenderPassDescriptor rp{};
@@ -8649,12 +8707,13 @@ struct NativeExecutor::Impl {
         }
         void ensure_compute() {
             if (cpass) return;
-            if (keep_kind == 2) {
+            const bool kept = keep_kind == 2;
+            if (kept) {
                 keep_kind = 0;  // the state kept across a copy stays; the pass restarts with no pipeline
             } else {
                 end_active();
             }
-            s.refresh_depth_twins(enc);
+            s.refresh_depth_twins(enc, kept ? nullptr : this);  // kept groups are bound without a command ahead
             wgpu::ComputePassDescriptor cd{};
             wgpu::PassTimestampWrites tw{};
             if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Compute, s.lookahead_hash(*this, idx, true), &tw))
@@ -8690,7 +8749,7 @@ struct NativeExecutor::Impl {
         }
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
         e.end_active();
-        refresh_depth_twins(e.enc);
+        refresh_depth_twins(e.enc, &e);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
             if (cit != textures.end() && cit->second.norm_twin.tex) ++cit->second.depth_gen;
@@ -12241,6 +12300,7 @@ std::string NativeExecutor::stats_json() const {
     num("remap_min_size_splits", st.remap_min_size_splits);
     num("remap_min_size_dummies", st.remap_min_size_dummies);
     num("depth_float_copies", st.depth_float_copies);
+    num("depth_twin_refreshes_deferred", st.depth_twin_refreshes_deferred);
     num("norm16_twins_created", st.norm16_twins_created);
     num("norm16_twin_copies", st.norm16_twin_copies);
     num("norm16_twin_binds", st.norm16_twin_binds);
