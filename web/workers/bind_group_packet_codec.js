@@ -2858,6 +2858,18 @@
       hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
       dynamicSlotMeta,
     });
+    if (
+      handler.processor._diagnosticsTracker &&
+      typeof handler.processor._diagnosticsTracker.recordBindGroupFlags === 'function'
+    ) {
+      let dummyCount = 0;
+      for (let dIdx = 0; dIdx < descriptorResources.length; dIdx += 1) {
+        if (descriptorResources[dIdx] && descriptorResources[dIdx].isDummy) {
+          dummyCount += 1;
+        }
+      }
+      handler.processor._diagnosticsTracker.recordBindGroupFlags(id, dummyCount, 0);
+    }
     if (isBindingArrayBg) handler.telemetry.bindingArrayBindGroups += 1;
     handler._invalidateRemappedBindGroupsForBindGroup(id);
     return true;

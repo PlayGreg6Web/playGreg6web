@@ -1560,6 +1560,9 @@
           return;
         }
         processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
         processor._recordOpValidationError(
           drawOpName,
           `skipped draw: render pipeline ${activePipelineId} is unavailable`
@@ -1571,6 +1574,9 @@
       if (pipeMeta && pipeMeta.expectsGroup0 && !hasLiveGroup0) {
         processor._unboundBindGroupCount += 1;
         processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
         processor._recordOpValidationError(
           drawOpName,
           `skipped draw on pipeline ${activePipelineId}: expected @group(0) bind group is not bound`
@@ -1597,6 +1603,9 @@
         }
       } catch (err) {
         processor._skippedDrawCount += 1;
+        if (processor._diagnosticsTracker) {
+          processor._diagnosticsTracker.recordDraw(activePipelineId, true, 0);
+        }
         if (/\b(?:group|bind\s*group)\b/i.test(String(err))) {
           processor._unboundBindGroupCount += 1;
         }
@@ -1605,6 +1614,11 @@
       }
       processor._drawCallCount += 1;
       processor._frameDrawsThisFrame += 1;
+      if (processor._diagnosticsTracker && activePipelineId !== null) {
+        const g0Id = group0Entry && typeof group0Entry.bindGroupId === 'number' ? group0Entry.bindGroupId : 0;
+        const g0Flags = g0Id > 0 ? processor._diagnosticsTracker.getBindGroupFlags(g0Id) : 0;
+        processor._diagnosticsTracker.recordDraw(activePipelineId, false, g0Flags);
+      }
       const isClearPipe = Boolean(pipeMeta && pipeMeta.isClear === true);
       if (pipeMeta && pipeMeta.isRealPack && ps.specializedActiveKey === null) {
         processor._realPackDrawCount += 1;

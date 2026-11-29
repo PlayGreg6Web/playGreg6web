@@ -93,6 +93,10 @@ const wgpuResourceOpsMod =
   resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+const wgpuDiagnosticsSummaryMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
+const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
+const extractFullRenderStateStats = wgpuDiagnosticsSummaryMod.extractFullRenderStateStats || null;
 
 const {
   WgpuStagingPool,
@@ -1404,6 +1408,8 @@ class WgpuCommandProcessor {
               configureCanvasContextWithCopySrc,
             })
           : null;
+    this._diagnosticsTracker =
+      typeof WgpuDiagnosticsTracker === 'function' ? new WgpuDiagnosticsTracker() : null;
     const ResourceOpsCtor =
       typeof options.WgpuResourceOps === 'function' ? options.WgpuResourceOps : WgpuResourceOps;
     this._resourceOps =
@@ -5567,6 +5573,9 @@ class WgpuCommandProcessor {
     this._pendingRangedPipelines.clear();
     this.pipelines.clear();
     this._pipelineMeta.clear();
+    if (this._diagnosticsTracker && typeof this._diagnosticsTracker.reset === 'function') {
+      this._diagnosticsTracker.reset();
+    }
     this._specializedFallbackPipelines.clear();
     this._specializedFallbackBindGroups.clear();
     this._specializedFallbackShaderModules.clear();
@@ -6232,6 +6241,16 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
       0
     ),
   };
+  const renderStateDiagnostics =
+    renderStateTelemetry && typeof extractFullRenderStateStats === 'function'
+      ? extractFullRenderStateStats(renderStateTelemetry)
+      : null;
+  const pipelineDiagnostics =
+    processor &&
+    processor._diagnosticsTracker &&
+    typeof processor._diagnosticsTracker.buildSummary === 'function'
+      ? processor._diagnosticsTracker.buildSummary()
+      : null;
 
   let timestamp;
   if (typeof opts.timestamp === 'number' && Number.isFinite(opts.timestamp)) {
@@ -6276,6 +6295,12 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
         ? limit
         : DEFAULT_MISSING_SUMMARY_LIMIT;
     snapshot.renderStateStats = renderStateStats;
+    if (renderStateDiagnostics !== null) {
+      snapshot.renderStateDiagnostics = renderStateDiagnostics;
+    }
+    if (pipelineDiagnostics !== null) {
+      snapshot.pipelineDiagnostics = pipelineDiagnostics;
+    }
     // W100: WebGPU device-loss / recovery counters (zeros when the processor lacks them).
     snapshot.deviceStats = resolveDeviceLossTelemetry(processor, stats);
     // W103: async pipeline compile queue counters (null when async compilation is disabled).

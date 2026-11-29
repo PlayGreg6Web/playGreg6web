@@ -1662,6 +1662,13 @@ class RenderStatePackets {
     this.textureMeta.delete(id);
     if (
       this.processor &&
+      this.processor._diagnosticsTracker &&
+      typeof this.processor._diagnosticsTracker.removeResource === 'function'
+    ) {
+      this.processor._diagnosticsTracker.removeResource(id);
+    }
+    if (
+      this.processor &&
       this.processor._pipelineMeta &&
       typeof this.processor._pipelineMeta.delete === 'function'
     ) {
@@ -2432,6 +2439,13 @@ class RenderStatePackets {
           continue;
         }
         this.telemetry.computeDispatchCount += 1;
+        if (
+          this.processor &&
+          this.processor._diagnosticsTracker &&
+          activeComputePipelineId
+        ) {
+          this.processor._diagnosticsTracker.recordComputeDispatch(activeComputePipelineId, false);
+        }
         if (injectedComputeCmd !== null) {
           if (scratchOut !== null) {
             scratchOut.push(injectedComputeCmd, cmd);
