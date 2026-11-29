@@ -43,6 +43,7 @@ mod memory_bench;
 mod memory_models;
 #[cfg(target_arch = "x86_64")]
 mod simd_diff;
+mod perf_wasm64_simd_arith_pack;
 
 use std::collections::BTreeMap;
 
