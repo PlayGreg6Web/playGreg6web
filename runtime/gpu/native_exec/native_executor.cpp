@@ -1491,7 +1491,12 @@ struct NativeExecutor::Impl {
                 adapter_limits.maxBufferSize,                    adapter_limits.maxStorageBufferBindingSize,
                 adapter_limits.maxComputeWorkgroupStorageSize,   adapter_limits.maxTextureDimension1D,
                 adapter_limits.maxTextureDimension2D,            adapter_limits.maxTextureDimension3D,
-                adapter_limits.maxTextureArrayLayers};
+                adapter_limits.maxTextureArrayLayers,            adapter_limits.maxColorAttachments,
+                adapter_limits.maxColorAttachmentBytesPerSample, adapter_limits.maxBindGroups,
+                adapter_limits.maxInterStageShaderVariables,     adapter_limits.maxVertexBuffers,
+                adapter_limits.maxVertexAttributes,              adapter_limits.maxDynamicUniformBuffersPerPipelineLayout,
+                adapter_limits.maxComputeInvocationsPerWorkgroup, adapter_limits.maxComputeWorkgroupSizeX,
+                adapter_limits.maxComputeWorkgroupSizeY};
             uint64_t want[kOptionalLimitCount];
             for (size_t i = 0; i < kOptionalLimitCount; ++i) {
                 const auto v = negotiated_limit(kOptionalLimitSpecs[i], supported[i]);
@@ -1511,12 +1516,17 @@ struct NativeExecutor::Impl {
             required_limits.maxTextureDimension2D = want[10] ? static_cast<uint32_t>(want[10]) : WGPU_LIMIT_U32_UNDEFINED;
             required_limits.maxTextureDimension3D = want[11] ? static_cast<uint32_t>(want[11]) : WGPU_LIMIT_U32_UNDEFINED;
             required_limits.maxTextureArrayLayers = want[12] ? static_cast<uint32_t>(want[12]) : WGPU_LIMIT_U32_UNDEFINED;
-            // Wide MRT sets (e.g. 5+ RGBA16F targets = 40 B/sample) exceed the 32 B WebGPU default; the
-            // adapter's own cap is a faithful superset, so ask for it (the D3D12 backend allows 64).
-            if (adapter_limits.maxColorAttachmentBytesPerSample > 32) {
-                required_limits.maxColorAttachmentBytesPerSample = adapter_limits.maxColorAttachmentBytesPerSample;
-                have_limits = true;
-            }
+            // Per-pass limits (wide MRT sets = 40 B/sample over the 32 B default, interpolants, vertex streams).
+            required_limits.maxColorAttachments = want[13] ? static_cast<uint32_t>(want[13]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxColorAttachmentBytesPerSample = want[14] ? static_cast<uint32_t>(want[14]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxBindGroups = want[15] ? static_cast<uint32_t>(want[15]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxInterStageShaderVariables = want[16] ? static_cast<uint32_t>(want[16]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxVertexBuffers = want[17] ? static_cast<uint32_t>(want[17]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxVertexAttributes = want[18] ? static_cast<uint32_t>(want[18]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxDynamicUniformBuffersPerPipelineLayout = want[19] ? static_cast<uint32_t>(want[19]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeInvocationsPerWorkgroup = want[20] ? static_cast<uint32_t>(want[20]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeWorkgroupSizeX = want[21] ? static_cast<uint32_t>(want[21]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeWorkgroupSizeY = want[22] ? static_cast<uint32_t>(want[22]) : WGPU_LIMIT_U32_UNDEFINED;
         }
         // Features + limits, then features only, then a bare device (the worker's order; the
         // timestamp feature rides along with the features and is dropped with them).
@@ -1644,6 +1654,15 @@ struct NativeExecutor::Impl {
                          adapter_limits.maxTextureDimension2D, limits.maxTextureDimension2D,
                          adapter_limits.maxTextureDimension3D, limits.maxTextureDimension3D,
                          adapter_limits.maxTextureArrayLayers, limits.maxTextureArrayLayers);
+            std::fprintf(stderr,
+                         "[native_exec] per-pass limits (adapter / device): color attachments %u / %u, color bytes per sample "
+                         "%u / %u, bind groups %u / %u, inter-stage variables %u / %u, vertex buffers %u / %u, vertex attributes %u / %u\n",
+                         adapter_limits.maxColorAttachments, limits.maxColorAttachments,
+                         adapter_limits.maxColorAttachmentBytesPerSample, limits.maxColorAttachmentBytesPerSample,
+                         adapter_limits.maxBindGroups, limits.maxBindGroups,
+                         adapter_limits.maxInterStageShaderVariables, limits.maxInterStageShaderVariables,
+                         adapter_limits.maxVertexBuffers, limits.maxVertexBuffers,
+                         adapter_limits.maxVertexAttributes, limits.maxVertexAttributes);
         }
         if (!surface) create_offscreen();
         if (options.gpu_timing) setup_timers(adapter_handle.HasFeature(wgpu::FeatureName::TimestampQuery));

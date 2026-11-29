@@ -725,7 +725,7 @@ static void test_negotiated_limits() {
     CHECK(!negotiated_limit(buf, 256ull << 20));
     CHECK(negotiated_limit(buf, 4ull << 30) == (1ull << 30));
     CHECK(negotiated_limit(buf, 512ull << 20) == (512ull << 20));
-    CHECK(kOptionalLimitCount == 13);
+    CHECK(kOptionalLimitCount == 23);
     const LimitSpec& t2d = kOptionalLimitSpecs[10];  // maxTextureDimension2D: 8192 / cap 16384
     CHECK(std::string(t2d.name) == "maxTextureDimension2D");
     CHECK(!negotiated_limit(t2d, 8192));
@@ -734,6 +734,29 @@ static void test_negotiated_limits() {
     CHECK(std::string(kOptionalLimitSpecs[9].name) == "maxTextureDimension1D");
     CHECK(std::string(kOptionalLimitSpecs[11].name) == "maxTextureDimension3D");
     CHECK(negotiated_limit(kOptionalLimitSpecs[12], 2048) == 2048u);  // maxTextureArrayLayers
+
+    // Per-pass limits: asked for only above the WebGPU default, at the adapter's value up to the cap.
+    const auto find = [](const char* name) -> const LimitSpec* {
+        for (const LimitSpec& s : kOptionalLimitSpecs)
+            if (std::string(s.name) == name) return &s;
+        return nullptr;
+    };
+    const LimitSpec* bytes = find("maxColorAttachmentBytesPerSample");
+    CHECK(bytes != nullptr);
+    CHECK(!negotiated_limit(*bytes, 32));            // an adapter at the default asks for nothing
+    CHECK(negotiated_limit(*bytes, 64) == 64u);      // the D3D12 cap: 5 x RGBA16F = 40 B/sample fits
+    CHECK(negotiated_limit(*bytes, 4096) == 128u);   // capped
+    const LimitSpec* att = find("maxColorAttachments");
+    CHECK(att != nullptr && !negotiated_limit(*att, 8) && negotiated_limit(*att, 10) == 10u);
+    const LimitSpec* groups = find("maxBindGroups");
+    CHECK(groups != nullptr && !negotiated_limit(*groups, 4) && negotiated_limit(*groups, 8) == 8u);
+    const LimitSpec* inter = find("maxInterStageShaderVariables");
+    CHECK(inter != nullptr && !negotiated_limit(*inter, 16) && negotiated_limit(*inter, 28) == 28u);
+    CHECK(find("maxVertexBuffers") && find("maxVertexAttributes") && find("maxDynamicUniformBuffersPerPipelineLayout"));
+    // Index order mirrors the supported[] / required_limits mapping in native_executor.cpp.
+    CHECK(std::string(kOptionalLimitSpecs[13].name) == "maxColorAttachments");
+    CHECK(std::string(kOptionalLimitSpecs[14].name) == "maxColorAttachmentBytesPerSample");
+    CHECK(std::string(kOptionalLimitSpecs[22].name) == "maxComputeWorkgroupSizeY");
 }
 
 
