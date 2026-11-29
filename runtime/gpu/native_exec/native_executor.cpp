@@ -1424,7 +1424,9 @@ struct NativeExecutor::Impl {
                 adapter_limits.maxStorageBuffersPerShaderStage,  adapter_limits.maxUniformBuffersPerShaderStage,
                 adapter_limits.maxStorageTexturesPerShaderStage, adapter_limits.maxBindingsPerBindGroup,
                 adapter_limits.maxBufferSize,                    adapter_limits.maxStorageBufferBindingSize,
-                adapter_limits.maxComputeWorkgroupStorageSize};
+                adapter_limits.maxComputeWorkgroupStorageSize,   adapter_limits.maxTextureDimension1D,
+                adapter_limits.maxTextureDimension2D,            adapter_limits.maxTextureDimension3D,
+                adapter_limits.maxTextureArrayLayers};
             uint64_t want[kOptionalLimitCount];
             for (size_t i = 0; i < kOptionalLimitCount; ++i) {
                 const auto v = negotiated_limit(kOptionalLimitSpecs[i], supported[i]);
@@ -1440,6 +1442,10 @@ struct NativeExecutor::Impl {
             required_limits.maxBufferSize = want[6] ? want[6] : WGPU_LIMIT_U64_UNDEFINED;
             required_limits.maxStorageBufferBindingSize = want[7] ? want[7] : WGPU_LIMIT_U64_UNDEFINED;
             required_limits.maxComputeWorkgroupStorageSize = want[8] ? static_cast<uint32_t>(want[8]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxTextureDimension1D = want[9] ? static_cast<uint32_t>(want[9]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxTextureDimension2D = want[10] ? static_cast<uint32_t>(want[10]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxTextureDimension3D = want[11] ? static_cast<uint32_t>(want[11]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxTextureArrayLayers = want[12] ? static_cast<uint32_t>(want[12]) : WGPU_LIMIT_U32_UNDEFINED;
             // Wide MRT sets (e.g. 5+ RGBA16F targets = 40 B/sample) exceed the 32 B WebGPU default; the
             // adapter's own cap is a faithful superset, so ask for it (the D3D12 backend allows 64).
             if (adapter_limits.maxColorAttachmentBytesPerSample > 32) {
@@ -1567,6 +1573,13 @@ struct NativeExecutor::Impl {
                          adapter_limits.maxSampledTexturesPerShaderStage, limits.maxSampledTexturesPerShaderStage,
                          adapter_limits.maxSamplersPerShaderStage, limits.maxSamplersPerShaderStage,
                          adapter_limits.maxStorageTexturesPerShaderStage, limits.maxStorageTexturesPerShaderStage);
+            std::fprintf(stderr,
+                         "[native_exec] texture limits (adapter / device): 1D %u / %u, 2D %u / %u, 3D %u / %u, array layers %u / %u
+",
+                         adapter_limits.maxTextureDimension1D, limits.maxTextureDimension1D,
+                         adapter_limits.maxTextureDimension2D, limits.maxTextureDimension2D,
+                         adapter_limits.maxTextureDimension3D, limits.maxTextureDimension3D,
+                         adapter_limits.maxTextureArrayLayers, limits.maxTextureArrayLayers);
         }
         if (!surface) create_offscreen();
         if (options.gpu_timing) setup_timers(adapter_handle.HasFeature(wgpu::FeatureName::TimestampQuery));
@@ -6584,7 +6597,9 @@ struct NativeExecutor::Impl {
         const std::string msg = std::string("async ") + what + " pipeline [vs=" + hash_hex(slot.vs_hash) +
                                 " fs=" + hash_hex(slot.fs_hash) + "]: " + st.message;
         stats.last_device_error = msg;
-        ++stats.async_failure_kinds[classify_pipeline_failure(st.message)];
+        const std::string kind = classify_pipeline_failure(st.message);
+        ++stats.async_failure_kinds[kind];
+        ++stats.async_failure_groups[failure_group_key(kind, slot.vs_hash, slot.fs_hash)];
         if (stats.device_error_log.size() < 20) stats.device_error_log.push_back(msg);
         if (stats.async_pipeline_failures <= 16) std::fprintf(stderr, "[native_exec] %s\n", msg.substr(0, 600).c_str());
     }
@@ -12271,6 +12286,21 @@ std::string NativeExecutor::stats_json() const {
         }
     }
     j += "}, ";
+    j += "\"async_failure_summary\": [";
+    {
+        bool first = true;
+        for (const auto& g : top_failure_groups(st.async_failure_groups, 20)) {
+            char b[128];
+            std::snprintf(b, sizeof b, "{\"vs\": \"0x%016llx\", \"fs\": \"0x%016llx\", \"count\": %llu, \"kind\": \"",
+                          static_cast<unsigned long long>(g.vs), static_cast<unsigned long long>(g.fs),
+                          static_cast<unsigned long long>(g.count));
+            j += first ? "" : ", ";
+            j += b;
+            j += g.kind + "\"}";
+            first = false;
+        }
+    }
+    j += "], ";
     num("limit_uniform_buffers_per_stage", st.limit_uniform_buffers_per_stage);
     num("limit_storage_buffers_per_stage", st.limit_storage_buffers_per_stage);
     num("limit_sampled_textures_per_stage", st.limit_sampled_textures_per_stage);

@@ -8,6 +8,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <map>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -984,6 +986,36 @@ inline std::string classify_pipeline_failure(std::string_view msg) {
         msg.find("doesn't match the type in the layout") != std::string_view::npos)
         return "binding_mismatch";
     return "other";
+}
+
+// Grouped summary of ALL async pipeline failures: key = kind + shader hashes, value = count.
+inline std::string failure_group_key(const std::string& kind, uint64_t vs, uint64_t fs) {
+    char b[48];
+    std::snprintf(b, sizeof b, "|%016llx|%016llx", static_cast<unsigned long long>(vs), static_cast<unsigned long long>(fs));
+    return kind + b;
+}
+struct FailureGroup {
+    std::string kind;
+    uint64_t vs = 0, fs = 0, count = 0;
+};
+// The `n` largest groups (count descending, then key ascending for stable output).
+inline std::vector<FailureGroup> top_failure_groups(const std::map<std::string, uint64_t>& groups, size_t n) {
+    std::vector<FailureGroup> out;
+    for (const auto& [key, count] : groups) {
+        FailureGroup g;
+        g.count = count;
+        const size_t a = key.find('|');
+        if (a == std::string::npos) continue;
+        g.kind = key.substr(0, a);
+        unsigned long long vs = 0, fs = 0;
+        std::sscanf(key.c_str() + a + 1, "%llx|%llx", &vs, &fs);
+        g.vs = vs;
+        g.fs = fs;
+        out.push_back(std::move(g));
+    }
+    std::stable_sort(out.begin(), out.end(), [](const FailureGroup& x, const FailureGroup& y) { return x.count > y.count; });
+    if (out.size() > n) out.resize(n);
+    return out;
 }
 
 // A layout still over the limits after the fit: the title's groups the WGSL does not bind at all

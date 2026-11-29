@@ -722,7 +722,15 @@ static void test_negotiated_limits() {
     CHECK(!negotiated_limit(buf, 256ull << 20));
     CHECK(negotiated_limit(buf, 4ull << 30) == (1ull << 30));
     CHECK(negotiated_limit(buf, 512ull << 20) == (512ull << 20));
-    CHECK(kOptionalLimitCount == 9);
+    CHECK(kOptionalLimitCount == 13);
+    const LimitSpec& t2d = kOptionalLimitSpecs[10];  // maxTextureDimension2D: 8192 / cap 16384
+    CHECK(std::string(t2d.name) == "maxTextureDimension2D");
+    CHECK(!negotiated_limit(t2d, 8192));
+    CHECK(negotiated_limit(t2d, 16384) == 16384u);
+    CHECK(negotiated_limit(t2d, 32768) == 16384u);
+    CHECK(std::string(kOptionalLimitSpecs[9].name) == "maxTextureDimension1D");
+    CHECK(std::string(kOptionalLimitSpecs[11].name) == "maxTextureDimension3D");
+    CHECK(negotiated_limit(kOptionalLimitSpecs[12], 2048) == 2048u);  // maxTextureArrayLayers
 }
 
 
@@ -1270,6 +1278,17 @@ void test_fit_failure_classes() {
                                     "compatible with the type in the layout (BufferBindingType::Storage).") ==
           "binding_mismatch");
     CHECK(classify_pipeline_failure("something else") == "other");
+    {
+        std::map<std::string, uint64_t> g;
+        ++g[failure_group_key("other", 0xAB, 0xCD)];
+        ++g[failure_group_key("other", 0xAB, 0xCD)];
+        ++g[failure_group_key("missing_group", 0x1, 0x2)];
+        ++g[failure_group_key("other", 0x5, 0x6)];
+        const auto top = top_failure_groups(g, 2);
+        CHECK(top.size() == 2);
+        CHECK(top[0].kind == "other" && top[0].vs == 0xABu && top[0].fs == 0xCDu && top[0].count == 2);
+        CHECK(top[1].count == 1);
+    }
 
     // Unused title groups become padding; used and WGSL-built ones stay.
     WgslBinding u;

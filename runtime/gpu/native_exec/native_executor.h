@@ -519,6 +519,7 @@ struct ExecutorStats {
     uint64_t over_limit_bind_group_layouts = 0;  // title bind group layouts over a per-stage limit on their own
     uint64_t over_limit_binds_skipped = 0;       // their bind groups set outside a fitted pipeline's remap: not encoded       // the stream's own group re-bound after a padded pipeline's draw
     std::map<std::string, uint64_t> async_failure_kinds;  // classify_pipeline_failure -> count
+    std::map<std::string, uint64_t> async_failure_groups;  // failure_group_key(kind, vs, fs) -> count (ALL failures)
     // The device's per-stage limits the layouts are checked against.
     uint32_t limit_uniform_buffers_per_stage = 0;
     uint32_t limit_storage_buffers_per_stage = 0;

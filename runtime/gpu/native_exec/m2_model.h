@@ -237,6 +237,10 @@ inline constexpr LimitSpec kOptionalLimitSpecs[] = {
     {"maxBufferSize", 256ull * 1024 * 1024, 1024ull * 1024 * 1024},
     {"maxStorageBufferBindingSize", 128ull * 1024 * 1024, 512ull * 1024 * 1024},
     {"maxComputeWorkgroupStorageSize", 16384, 65536},
+    {"maxTextureDimension1D", 8192, 16384},
+    {"maxTextureDimension2D", 8192, 16384},
+    {"maxTextureDimension3D", 2048, 16384},
+    {"maxTextureArrayLayers", 256, 2048},
 };
 inline constexpr size_t kOptionalLimitCount = sizeof(kOptionalLimitSpecs) / sizeof(kOptionalLimitSpecs[0]);
 
