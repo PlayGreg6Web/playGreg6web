@@ -1175,3 +1175,186 @@ if (li == 0u) {{
     let res = words_of(&gs_mem, &gs_mod, "results");
     assert_eq!(res, vec![40, 30, 0, 64, 100, 30]);
 }
+
+#[test]
+fn s86_selective_wave_helpers_reductions_and_edge_cases_execute_bit_exact() {
+    // 1. Compact ReadFirstLane (wave_bcast only) + WaveBallot32 (wave_ballot_lo only) in Wave64
+    //    and Wave32: verify lanes 32..63 do not corrupt wave_ballot32 in Wave64.
+    for (wave_size, threads) in [
+        (WaveSize::Wave64, 64u32),
+        (WaveSize::Wave32, 64u32),
+        (WaveSize::Wave64, 50u32),
+        (WaveSize::Wave64, 1u32),
+    ] {
+        let cfg = RdnaComputeWaveEmulConfig::new(wave_size, threads).with_prefix("s_");
+        let bcast_lib = rdna_compute_wave_emul_wgsl_selective(
+            &cfg,
+            &[
+                RdnaComputeWaveHelper::ReadFirstLane,
+                RdnaComputeWaveHelper::WaveBallot32,
+            ],
+        );
+        let bcast_shader = format!(
+            "{bcast_lib}
+@group(0) @binding(0) var<storage, read_write> out: array<u32, {}>;
+
+@compute @workgroup_size({threads})
+fn main(@builtin(local_invocation_index) li: u32) {{
+    let rf = s_v_readfirstlane_b32(li, li * 13u + 3u);
+    let b32 = s_wave_ballot32(li, (li & 1u) == 0u);
+    out[li * 2u + 0u] = rf;
+    out[li * 2u + 1u] = b32;
+}}
+",
+            threads * 2
+        );
+        let module = validate_wgsl_baseline(&bcast_shader);
+        let mem = Memory::new(&module);
+        run_compute(&module, &mem, "main", [1, 1, 1]);
+        let out = words_of(&mem, &module, "out");
+        let w = wave_size.lane_count();
+        for li in 0..threads {
+            let wbase = li & !(w - 1);
+            let wend = (wbase + w).min(threads);
+            let mut exp_b32 = 0u32;
+            for l in 0..(wend - wbase).min(32) {
+                if ((wbase + l) & 1) == 0 {
+                    exp_b32 |= 1u32 << l;
+                }
+            }
+            assert_eq!(out[(li * 2) as usize], wbase * 13 + 3, "{wave_size:?} t={threads} li={li} rfl");
+            assert_eq!(out[(li * 2 + 1) as usize], exp_b32, "{wave_size:?} t={threads} li={li} ballot32");
+        }
+
+        // 2. Reductions + exclusive add across full, partial, and 1-thread workgroups.
+        let red_lib = rdna_compute_wave_emul_wgsl_selective(
+            &cfg,
+            &[
+                RdnaComputeWaveHelper::WaveReduceAdd,
+                RdnaComputeWaveHelper::WaveReduceMin,
+                RdnaComputeWaveHelper::WaveReduceMax,
+                RdnaComputeWaveHelper::WaveReduceAnd,
+                RdnaComputeWaveHelper::WaveReduceOr,
+                RdnaComputeWaveHelper::WaveReduceXor,
+                RdnaComputeWaveHelper::WaveExclusiveAdd,
+            ],
+        );
+        let red_shader = format!(
+            "{red_lib}
+@group(0) @binding(0) var<storage, read_write> out: array<u32, {}>;
+
+@compute @workgroup_size({threads})
+fn main(@builtin(local_invocation_index) li: u32) {{
+    let v = (li * 17u + 5u) ^ 0x2au;
+    let o = li * 7u;
+    out[o + 0u] = s_wave_reduce_add_u32(li, v);
+    out[o + 1u] = s_wave_reduce_min_u32(li, v);
+    out[o + 2u] = s_wave_reduce_max_u32(li, v);
+    out[o + 3u] = s_wave_reduce_and_u32(li, v | 0xf0u);
+    out[o + 4u] = s_wave_reduce_or_u32(li, v);
+    out[o + 5u] = s_wave_reduce_xor_u32(li, v);
+    out[o + 6u] = s_wave_exclusive_add_u32(li, v);
+}}
+",
+            threads * 7
+        );
+        let rmod = validate_wgsl_baseline(&red_shader);
+        let rmem = Memory::new(&rmod);
+        run_compute(&rmod, &rmem, "main", [1, 1, 1]);
+        let rout = words_of(&rmem, &rmod, "out");
+        for li in 0..threads {
+            let wbase = li & !(w - 1);
+            let wend = (wbase + w).min(threads);
+            let vals: Vec<u32> = (wbase..wend).map(|i| (i * 17 + 5) ^ 0x2a).collect();
+            let lane = (li - wbase) as usize;
+            let o = (li * 7) as usize;
+            assert_eq!(rout[o], vals.iter().copied().fold(0u32, u32::wrapping_add));
+            assert_eq!(rout[o + 1], *vals.iter().min().unwrap());
+            assert_eq!(rout[o + 2], *vals.iter().max().unwrap());
+            assert_eq!(rout[o + 3], vals.iter().fold(u32::MAX, |a, &v| a & (v | 0xf0)));
+            assert_eq!(rout[o + 4], vals.iter().fold(0u32, |a, &v| a | v));
+            assert_eq!(rout[o + 5], vals.iter().fold(0u32, |a, &v| a ^ v));
+            assert_eq!(
+                rout[o + 6],
+                vals[..lane].iter().copied().fold(0u32, u32::wrapping_add)
+            );
+        }
+    }
+
+    // 3. Bit-exact NaN payload, -0.0, and INT_MIN preservation through unified bitcast IR scratch.
+    let edge_ir = r#"
+@group(0) @binding(0) var<storage, read_write> out: array<u32, 32>;
+
+@compute @workgroup_size(8)
+fn main(@builtin(local_invocation_index) li: u32) {
+    let f_val = bitcast<f32>(select(select(0x80000000u, 0x7fc01234u, li == 0u), 0x3f800000u, li > 1u));
+    let i_val = select(i32(li) + 10, -2147483648, li == 3u);
+    let o = li * 4u;
+    out[o + 0u] = bitcast<u32>(subgroupBroadcastFirst(f_val));
+    out[o + 1u] = bitcast<u32>(subgroupBroadcast(f_val, 1u));
+    out[o + 2u] = bitcast<u32>(subgroupShuffle(i_val, 3u));
+    out[o + 3u] = bitcast<u32>(subgroupMin(i_val));
+}
+"#;
+    let (lowered, report) = lower(edge_ir, &emulation());
+    assert!(report.applied, "{:?}", report.blockers);
+    let (_, reparsed) = emit_and_reparse(&lowered, &report);
+    let emem = Memory::new(&reparsed);
+    run_compute(&reparsed, &emem, "main", [1, 1, 1]);
+    let eout = words_of(&emem, &reparsed, "out");
+    for li in 0..8usize {
+        assert_eq!(eout[li * 4], 0x7fc0_1234, "NaN payload preserved bit-exact");
+        assert_eq!(eout[li * 4 + 1], 0x8000_0000, "-0.0 sign bit preserved bit-exact");
+        assert_eq!(eout[li * 4 + 2], 0x8000_0000, "INT_MIN preserved bit-exact");
+        assert_eq!(eout[li * 4 + 3], 0x8000_0000, "min with INT_MIN preserved bit-exact");
+    }
+
+    // 4. Mesh-compute OOB & zero-primitive safety (Points, Lines, Triangles + GS_ALLOC_REQ 0 prims).
+    let sig_lines = sample_signature(MeshTopology::Lines, false);
+    let mut line_src = mesh_output_wgsl(&sig_lines, &MeshBindings::default(), "ml_").expect("lines");
+    line_src.push_str(
+        r#"
+@compute @workgroup_size(4)
+fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
+    // wg 0 emits 0 prims; wg 1 requests 999 prims (clamped to MAX_PRIMITIVES = 2);
+    // also exercises OOB local_vertex and overflow meshlet = 0xfffffffeu.
+    let req = select(999u, 0u, wg.x == 0u);
+    let base = ml_allocate_primitives(li, req);
+    ml_write_vertex(0xfffffffeu, li, ml_Vertex(vec4<f32>(9.0), vec3<f32>(0.0), vec2<f32>(0.0), 999u));
+    ml_write_vertex(wg.x, li + 4u, ml_Vertex(vec4<f32>(9.0), vec3<f32>(0.0), vec2<f32>(0.0), 999u));
+    ml_write_vertex(wg.x, li, ml_Vertex(vec4<f32>(f32(wg.x), f32(li), 0.0, 1.0), vec3<f32>(0.0), vec2<f32>(0.0), wg.x * 4u + li));
+    ml_write_line(wg.x, base, li, req, vec2<u32>(li, li + 1u));
+}
+"#,
+    );
+    let lmod = validate_wgsl_baseline(&line_src);
+    let lmem = Memory::new(&lmod);
+    let reset: Vec<Val> = DRAW_INDEXED_INDIRECT_RESET
+        .iter()
+        .enumerate()
+        .map(|(i, &w)| if i == 3 { Val::I(w as i32) } else { Val::U(w) })
+        .collect();
+    lmem.set(&lmod, "ml_draw_args", Val::C(reset));
+    run_compute(&lmod, &lmem, "main", [2, 1, 1]);
+    let ldraw: Vec<u32> = lmem.get(&lmod, "ml_draw_args").comps().iter().map(Val::u).collect();
+    assert_eq!(ldraw, vec![4, 1, 0, 0, 0], "0 prims + clamped 2 lines = 4 indices");
+    let lidx = words_of(&lmem, &lmod, "ml_indices");
+    assert_eq!(&lidx[..4], [4, 5, 5, 6]);
+    assert!(lidx[4..].iter().all(|&x| x == 0));
+
+    // GS_ALLOC_REQ with 0 primitives leaves index_count untouched at 0.
+    let gs0 = rdna_gs_alloc_req_wgsl("z_", 0, 0, 64, 100, 3);
+    let gs0_src = format!(
+        "{gs0}
+@compute @workgroup_size(4)
+fn main(@builtin(local_invocation_index) li: u32) {{
+    _ = z_gs_alloc_req(li, 16u); // 16 verts, 0 prims
+}}
+"
+    );
+    let gs0_mod = validate_wgsl_baseline(&gs0_src);
+    let gs0_mem = Memory::new(&gs0_mod);
+    run_compute(&gs0_mod, &gs0_mem, "main", [2, 1, 1]);
+    let zdraw: Vec<u32> = gs0_mem.get(&gs0_mod, "z_gs_draw_args").comps().iter().map(Val::u).collect();
+    assert_eq!(zdraw[0], 0, "0-primitive gs_alloc_req must leave index_count == 0");
+}

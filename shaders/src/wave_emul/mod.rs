@@ -180,9 +180,10 @@ pub use self::mesh_compute::{
     D3D_MAX_MESH_OUTPUT_PRIMITIVES, D3D_MAX_MESH_OUTPUT_VERTICES, D3D_MAX_MESH_THREADS,
     DISPATCH_INDIRECT_ARGS_BYTES, DRAW_INDEXED_INDEX_COUNT_OFFSET,
     DRAW_INDEXED_INDIRECT_ARGS_BYTES, DRAW_INDEXED_INDIRECT_RESET, DRAW_INDIRECT_ARGS_BYTES,
-    MeshAttribute, MeshAttributeFormat, MeshBindings, MeshFieldLayout, MeshLoweringError,
-    MeshOutputLayout, MeshOutputSignature, MeshStructLayout, MeshTopology, mesh_dispatch_grid,
-    mesh_output_layout, mesh_output_wgsl,
+    MeshAttribute, MeshAttributeFormat, MeshBindings, MeshFieldLayout, MeshHelper,
+    MeshLoweringError, MeshOutputLayout, MeshOutputSignature, MeshStructLayout, MeshTopology,
+    mesh_dispatch_grid, mesh_output_layout, mesh_output_wgsl, mesh_output_wgsl_for_source,
+    mesh_output_wgsl_selective,
 };
 pub use self::spirv_canon::{CanonicalizedWaveSpirv, canonicalize_wave_spirv};
 pub use self::spirv_scan::{
@@ -196,7 +197,10 @@ pub use self::types::{
     WaveStrategy,
 };
 pub use self::wgsl_helpers::{
-    RdnaBitmaskHelper, RdnaComputeWaveEmulConfig, RdnaWaveHelper, U64Helper,
-    rdna_bitmask_helpers_wgsl, rdna_compute_wave_emul_wgsl, rdna_gs_alloc_req_wgsl,
-    rdna_native_subgroup_wave_wgsl, rdna_wave_emul_wgsl, rdna_wave_helpers_wgsl, u64_helpers_wgsl,
+    RdnaBitmaskHelper, RdnaComputeWaveEmulConfig, RdnaComputeWaveHelper, RdnaWaveHelper, U64Helper,
+    estimate_workgroup_shared_bytes, rdna_bitmask_helpers_wgsl, rdna_compute_wave_emul_wgsl,
+    rdna_compute_wave_emul_wgsl_selective, rdna_gs_alloc_req_wgsl,
+    rdna_native_subgroup_wave_wgsl, rdna_native_subgroup_wave_wgsl_selective, rdna_wave_emul_wgsl,
+    rdna_wave_emul_wgsl_for_source, rdna_wave_emul_wgsl_selective, rdna_wave_helpers_wgsl,
+    u64_helpers_wgsl,
 };
