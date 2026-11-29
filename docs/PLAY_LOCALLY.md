@@ -257,7 +257,19 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
 
 - **Shader pack.** `-ShaderPack` wins, then `$env:PLAYGTA6_NATIVE_SHADER_PACK`, then the newest `*.wgsl.pack` found under
   `work/` (and under `$env:PLAYGTA6_SHADER_PACK_DIR` if set). The chosen file is printed (`[play] shader pack: ...`).
-  With none, the run stops before building (nothing would be drawn).
+  With none, the run stops before building (nothing would be drawn). The env var beats the "newest" pick, so after
+  building a new pack update it (or pass `-ShaderPack`); `play_local.ps1` / `update_prebuilt.ps1 -Web` use
+  `PLAYGTA6_SHADER_PACK` / `-ShaderPack` instead.
+- **Rebuilding the pack from current `main`.** The translator keeps improving, so a pack built long ago misses fixes.
+  `.\tools\build_shader_pack.ps1 -Dump <pipeline-dump-dir> [-MergeWith <old merged.wgsl.pack>...] [-OutDir <new-dir>]` runs
+  `pack-rdna2` + `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
+  `work/shader-packs/<commit>/` (never overwrites an existing dir; the printed `merged.wgsl.pack` is the one to use).
+  Steps: (1) update the checkout (`-Update`), (2) make a **fresh** dump with a native boot
+  (`python tools/run_native_boot.py --preset long --dump-pipelines <dir> ...`; the pack only holds what the dump has),
+  (3) run the script, (4) `$env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed path>"; .\tools\play_native.ps1 -Prebuilt`.
+  Measured on a boot: a pack rebuilt from `main` with translator fixes #2345/#2349/#2363 (async pipeline failures
+  81 -> 41, skipped indirect dispatches 68% -> 17.5%, GPU hang later) beat the older std pack. The outputs derive from
+  the game's shaders: keep them outside git.
 - **Saves.** Persistent by default in `%LOCALAPPDATA%\playgta6\saves` (`$env:PLAYGTA6_SAVE_DIR` overrides, `-SaveDir`
   wins). `-FreshSetup` uses a new empty `%LOCALAPPDATA%\playgta6resh-<timestamp>` so the setup screens appear; the
   persistent saves are left alone.
