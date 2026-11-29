@@ -1,0 +1,788 @@
+//! Zero-OOM spill-and-stream batch RDNA2 -> WGSL -> WGPK v1/v2 archive packer.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{BufReader, BufWriter, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::binding_pack::{PackBindingLimitSummary, StageBindingLimits};
+use crate::convert::{ShaderStage, fnv1a_64, format_shader_hash};
+use crate::dxil_reflect::sanitize_source_path;
+use crate::pack::{
+    PACK_ENTRY_BYTES, PACK_ENTRY_BYTES_V2, PACK_HEADER_BYTES, PACK_VERSION_V2, PackError,
+    PackVersion, TocEntry,
+};
+use crate::rdna2_to_wgsl::{Rdna2StageOverride, mesh_compute_pack_key};
+
+use super::batch::{
+    BlobCandidate, BlobTranslateTask, TranslatedStageData, TranslatedStageOutcome,
+    run_parallel_indexed, translate_blob_task,
+};
+use super::manifest::{parse_pipeline_dump_manifest, translate_manifest_stage};
+use super::scan::{
+    collect_directory_blobs, override_to_stage, parse_filename_hint, stage_override_key,
+};
+use super::types::{
+    BudgetOrder, MIN_RDNA2_BLOB_BYTES, PipelineDumpNativeStage, Rdna2BlobInput,
+    Rdna2PackEntrySummary, Rdna2PackError, Rdna2PackFailureSummary, Rdna2PackOptions,
+    Rdna2PackSummary,
+};
+use super::wgpk_stream::{
+    AutoVersionPolicy, STREAMING_COPY_BUF_BYTES, StreamingWgpkWriter, resolve_auto_pack_layout,
+};
+
+/// Default maximum number of shaders translated concurrently in one streaming batch before
+/// spilling WGSL payloads to the temporary data file and freeing RAM.
+pub const DEFAULT_STREAMING_BATCH_SIZE: usize = 64;
+
+/// Options controlling zero-OOM streaming batch packing (`pack_rdna2_*_streaming_to_file`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rdna2StreamingOptions {
+    pub pack: Rdna2PackOptions,
+    /// Policy for automatic WGPK v1 -> v2 upgrade when `pack.pack_version == PackVersion::Auto`.
+    pub auto_version_policy: AutoVersionPolicy,
+    /// Maximum shaders translated per memory-bounded batch before spilling WGSL to disk.
+    pub batch_size: usize,
+}
+
+impl Default for Rdna2StreamingOptions {
+    fn default() -> Self {
+        Self {
+            pack: Rdna2PackOptions::default(),
+            auto_version_policy: AutoVersionPolicy::default(),
+            batch_size: DEFAULT_STREAMING_BATCH_SIZE,
+        }
+    }
+}
+
+/// Result of zero-OOM streaming batch packing to disk (holds ZERO WGSL payload bytes in RAM).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Rdna2StreamingPackSummary {
+    pub summary: Rdna2PackSummary,
+    /// Exact written `.wgsl.pack` file size in bytes (64-bit safe even on >4 GiB archives).
+    pub pack_bytes_u64: u64,
+    /// Finalized TOC entries written to the archive in canonical ascending hash order.
+    pub toc_entries: Vec<TocEntry>,
+    /// `true` when `PackVersion::Auto` upgraded this archive from WGPK v1 to WGPK v2.
+    pub auto_upgraded_to_v2: bool,
+    /// Peak WGSL bytes held in RAM during any single translation batch.
+    pub peak_batch_wgsl_bytes: usize,
+}
+
+/// RAII cleanup guard ensuring temporary payload spill files are always deleted on exit.
+struct TempSpillGuard {
+    path: PathBuf,
+}
+
+impl Drop for TempSpillGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+struct SpilledCandidate {
+    source_order: usize,
+    stage: ShaderStage,
+    spill_offset: u64,
+    wgsl_len: u32,
+    entry_summary: Rdna2PackEntrySummary,
+}
+
+struct StreamingSpillState {
+    spill_writer: BufWriter<File>,
+    spill_cursor: u64,
+    candidates_by_hash: BTreeMap<u64, SpilledCandidate>,
+    next_source_order: usize,
+    total_blobs: usize,
+    skipped_or_failed: usize,
+    failed: usize,
+    manifest_duplicates_skipped: usize,
+    skipped_oversize: usize,
+    skipped_budget: usize,
+    peak_batch_wgsl_bytes: usize,
+    failures: Vec<Rdna2PackFailureSummary>,
+}
+
+impl StreamingSpillState {
+    fn new(spill_file: File) -> Self {
+        Self {
+            spill_writer: BufWriter::with_capacity(STREAMING_COPY_BUF_BYTES, spill_file),
+            spill_cursor: 0,
+            candidates_by_hash: BTreeMap::new(),
+            next_source_order: 0,
+            total_blobs: 0,
+            skipped_or_failed: 0,
+            failed: 0,
+            manifest_duplicates_skipped: 0,
+            skipped_oversize: 0,
+            skipped_budget: 0,
+            peak_batch_wgsl_bytes: 0,
+            failures: Vec::new(),
+        }
+    }
+
+    fn record_spilled(
+        &mut self,
+        hash: u64,
+        source_order: usize,
+        data: TranslatedStageData,
+        options: &Rdna2PackOptions,
+    ) -> Result<(), Rdna2PackError> {
+        let wgsl_len_usize = data.wgsl.len();
+        if let Some(max_wgsl) = options.max_wgsl_bytes
+            && wgsl_len_usize > max_wgsl
+        {
+            self.skipped_oversize += 1;
+            self.skipped_or_failed += 1;
+            return Ok(());
+        }
+        let wgsl_len = u32::try_from(wgsl_len_usize).map_err(|_| {
+            Rdna2PackError::Pack(PackError::Overflow(format!(
+                "shader {} WGSL length {wgsl_len_usize} exceeds u32::MAX",
+                format_shader_hash(hash)
+            )))
+        })?;
+        let spill_offset = self.spill_cursor;
+        self.spill_writer
+            .write_all(data.wgsl.as_bytes())
+            .map_err(|e| {
+                Rdna2PackError::Io(format!("failed to write temporary spill file: {}", e.kind()))
+            })?;
+        self.spill_cursor = self
+            .spill_cursor
+            .checked_add(u64::from(wgsl_len))
+            .ok_or_else(|| {
+                Rdna2PackError::Pack(PackError::Overflow("spill offset overflow".to_string()))
+            })?;
+
+        let (_entry, entry_summary) = data.into_pack_parts(hash);
+        // `PackEntry` (and its `String` payload) is dropped immediately here -> zero payload RAM!
+        self.candidates_by_hash.insert(
+            hash,
+            SpilledCandidate {
+                source_order,
+                stage: entry_summary.stage,
+                spill_offset,
+                wgsl_len,
+                entry_summary,
+            },
+        );
+        Ok(())
+    }
+}
+
+fn finalize_streaming_pack(
+    mut state: StreamingSpillState,
+    spill_path: &Path,
+    out_path: &Path,
+    streaming_opts: &Rdna2StreamingOptions,
+) -> Result<Rdna2StreamingPackSummary, Rdna2PackError> {
+    state.spill_writer.flush().map_err(|e| {
+        Rdna2PackError::Io(format!("failed to flush temporary spill file: {}", e.kind()))
+    })?;
+    drop(state.spill_writer);
+
+    let options = &streaming_opts.pack;
+    let policy = streaming_opts.auto_version_policy;
+
+    let mut priority_rank: HashMap<u64, usize> =
+        HashMap::with_capacity(options.priority_hashes.len());
+    for &hash in &options.priority_hashes {
+        let rank = priority_rank.len();
+        priority_rank.entry(hash).or_insert(rank);
+    }
+    let priority_hashes_requested = priority_rank.len();
+
+    let selected_by_hash: BTreeMap<u64, SpilledCandidate> =
+        if let Some(max_pack) = options.max_pack_bytes {
+            let (effective_budget, entry_record_bytes) = match options.pack_version {
+                PackVersion::V1 => (max_pack.min(u64::from(u32::MAX)), PACK_ENTRY_BYTES as u64),
+                PackVersion::V2 => (max_pack, PACK_ENTRY_BYTES_V2 as u64),
+                PackVersion::Auto => {
+                    let v1_limit = policy.effective_v1_limit();
+                    let all_wgsl: u64 = state
+                        .candidates_by_hash
+                        .values()
+                        .fold(0u64, |acc, c| acc.saturating_add(u64::from(c.wgsl_len)));
+                    let all_v1_size = (PACK_HEADER_BYTES as u64)
+                        .saturating_add(
+                            (state.candidates_by_hash.len() as u64)
+                                .saturating_mul(PACK_ENTRY_BYTES as u64),
+                        )
+                        .saturating_add(all_wgsl);
+                    if max_pack <= v1_limit && all_v1_size <= v1_limit {
+                        (max_pack, PACK_ENTRY_BYTES as u64)
+                    } else if all_v1_size <= v1_limit {
+                        (max_pack, PACK_ENTRY_BYTES as u64)
+                    } else {
+                        (max_pack, PACK_ENTRY_BYTES_V2 as u64)
+                    }
+                }
+            };
+
+            let mut priority_candidates: Vec<(usize, u64, SpilledCandidate)> = Vec::new();
+            let mut regular_candidates: Vec<(u64, SpilledCandidate)> =
+                Vec::with_capacity(state.candidates_by_hash.len());
+            for (hash, cand) in state.candidates_by_hash {
+                if let Some(&rank) = priority_rank.get(&hash) {
+                    priority_candidates.push((rank, hash, cand));
+                } else {
+                    regular_candidates.push((hash, cand));
+                }
+            }
+
+            priority_candidates.sort_by_key(|(rank, ..)| *rank);
+            match options.budget_order {
+                BudgetOrder::HashOrder => {}
+                BudgetOrder::SmallestFirst => {
+                    regular_candidates
+                        .sort_by(|a, b| a.1.wgsl_len.cmp(&b.1.wgsl_len).then_with(|| a.0.cmp(&b.0)));
+                }
+                BudgetOrder::ManifestOrder => {
+                    regular_candidates.sort_by(|a, b| {
+                        a.1.source_order
+                            .cmp(&b.1.source_order)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                }
+            }
+
+            let mut current_pack_bytes = PACK_HEADER_BYTES as u64;
+            let mut selected: BTreeMap<u64, SpilledCandidate> = BTreeMap::new();
+            for (_rank, hash, cand) in priority_candidates {
+                let entry_cost = entry_record_bytes.saturating_add(u64::from(cand.wgsl_len));
+                let projected = current_pack_bytes.saturating_add(entry_cost);
+                if projected <= effective_budget {
+                    current_pack_bytes = projected;
+                    selected.insert(hash, cand);
+                } else {
+                    state.skipped_budget += 1;
+                    state.skipped_or_failed += 1;
+                }
+            }
+
+            let mut budget_exhausted = false;
+            for (hash, cand) in regular_candidates {
+                let entry_cost = entry_record_bytes.saturating_add(u64::from(cand.wgsl_len));
+                let projected = current_pack_bytes.saturating_add(entry_cost);
+                if !budget_exhausted && projected <= effective_budget {
+                    current_pack_bytes = projected;
+                    selected.insert(hash, cand);
+                } else {
+                    if matches!(
+                        options.budget_order,
+                        BudgetOrder::HashOrder | BudgetOrder::SmallestFirst
+                    ) {
+                        budget_exhausted = true;
+                    }
+                    state.skipped_budget += 1;
+                    state.skipped_or_failed += 1;
+                }
+            }
+            selected
+        } else {
+            state.candidates_by_hash
+        };
+
+    let mut vertex_count = 0usize;
+    let mut pixel_count = 0usize;
+    let mut compute_count = 0usize;
+    let mut largest_wgsl_bytes = 0usize;
+    let mut total_wgsl_bytes = 0u64;
+    let mut priority_hashes_packed = 0usize;
+
+    for (&hash, cand) in &selected_by_hash {
+        if priority_rank.contains_key(&hash) {
+            priority_hashes_packed += 1;
+        }
+        match cand.stage {
+            ShaderStage::Vertex => vertex_count += 1,
+            ShaderStage::Fragment => pixel_count += 1,
+            ShaderStage::Compute => compute_count += 1,
+        }
+        let len = cand.wgsl_len as usize;
+        largest_wgsl_bytes = largest_wgsl_bytes.max(len);
+        total_wgsl_bytes = total_wgsl_bytes.saturating_add(u64::from(cand.wgsl_len));
+    }
+
+    let layout = resolve_auto_pack_layout(
+        options.pack_version,
+        selected_by_hash.len(),
+        total_wgsl_bytes,
+        policy,
+    )
+    .map_err(Rdna2PackError::Pack)?;
+    let auto_upgraded_to_v2 =
+        options.pack_version == PackVersion::Auto && layout.version == PACK_VERSION_V2;
+
+    let out_label = sanitize_source_path(out_path, None);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to create output directory for '{out_label}': {}",
+                err.kind()
+            ))
+        })?;
+    }
+    let out_file = File::create(out_path).map_err(|err| {
+        Rdna2PackError::Io(format!(
+            "failed to create WGPK pack '{out_label}': {}",
+            err.kind()
+        ))
+    })?;
+    let out_writer = BufWriter::with_capacity(STREAMING_COPY_BUF_BYTES, out_file);
+    let mut spill_reader = BufReader::with_capacity(
+        STREAMING_COPY_BUF_BYTES,
+        File::open(spill_path).map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to reopen temporary spill file: {}",
+                err.kind()
+            ))
+        })?,
+    );
+
+    let mut stream = StreamingWgpkWriter::begin_with_layout(
+        out_writer,
+        options.pack_flags,
+        layout,
+        selected_by_hash.len(),
+    )?;
+
+    let mut entry_summaries = Vec::with_capacity(selected_by_hash.len());
+    for (hash, cand) in selected_by_hash {
+        spill_reader
+            .seek(SeekFrom::Start(cand.spill_offset))
+            .map_err(|e| {
+                Rdna2PackError::Io(format!("failed to seek spill payload: {}", e.kind()))
+            })?;
+        stream.write_entry_from_reader(hash, cand.stage, cand.wgsl_len, &mut spill_reader)?;
+        entry_summaries.push(cand.entry_summary);
+    }
+
+    let write_summary = stream.finish()?;
+
+    let mut binding_limits = PackBindingLimitSummary::default();
+    let d3d12_limits = StageBindingLimits::webgpu_d3d12();
+    for es in &entry_summaries {
+        binding_limits.record_wgsl_stage(
+            &es.bindings,
+            es.rt_arena,
+            es.mesh_output.is_some(),
+            es.binding_pack,
+            d3d12_limits,
+        );
+    }
+
+    let summary = Rdna2PackSummary {
+        pack_version: write_summary.version,
+        total_blobs: state.total_blobs,
+        translated_ok: entry_summaries.len(),
+        skipped_or_failed: state.skipped_or_failed,
+        failed: state.failed,
+        manifest_duplicates_skipped: state.manifest_duplicates_skipped,
+        budget_order: options.budget_order,
+        skipped_oversize: state.skipped_oversize,
+        skipped_budget: state.skipped_budget,
+        omitted_by_budget: state.skipped_budget,
+        priority_hashes_requested,
+        priority_hashes_packed,
+        largest_wgsl_bytes,
+        total_wgsl_bytes,
+        vertex_count,
+        pixel_count,
+        compute_count,
+        vertex_packed: vertex_count,
+        fragment_packed: pixel_count,
+        compute_packed: compute_count,
+        pack_bytes: usize::try_from(write_summary.total_bytes).unwrap_or(usize::MAX),
+        binding_limits,
+        entries: entry_summaries,
+        failures: state.failures,
+    };
+
+    Ok(Rdna2StreamingPackSummary {
+        summary,
+        pack_bytes_u64: write_summary.total_bytes,
+        toc_entries: write_summary.toc_entries,
+        auto_upgraded_to_v2,
+        peak_batch_wgsl_bytes: state.peak_batch_wgsl_bytes,
+    })
+}
+
+fn create_spill_file(out_path: &Path) -> Result<(PathBuf, File, TempSpillGuard), Rdna2PackError> {
+    let out_label = sanitize_source_path(out_path, None);
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            Rdna2PackError::Io(format!(
+                "failed to create output directory for '{out_label}': {}",
+                err.kind()
+            ))
+        })?;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = out_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("pack");
+    let spill_name = format!(".{file_name}.{}.{nanos}.wgpk_spill.tmp", std::process::id());
+    let spill_path = match out_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p.join(spill_name),
+        _ => PathBuf::from(spill_name),
+    };
+    let spill_file = File::create(&spill_path).map_err(|err| {
+        Rdna2PackError::Io(format!(
+            "failed to create temporary spill file: {}",
+            err.kind()
+        ))
+    })?;
+    let guard = TempSpillGuard {
+        path: spill_path.clone(),
+    };
+    Ok((spill_path, spill_file, guard))
+}
+
+fn stream_blobs_into_spill(
+    blobs: &[Rdna2BlobInput],
+    options: &Rdna2PackOptions,
+    batch_size: usize,
+    state: &mut StreamingSpillState,
+) -> Result<(), Rdna2PackError> {
+    let source_order_base = state.next_source_order;
+    state.next_source_order = state.next_source_order.saturating_add(blobs.len());
+
+    let mut order: Vec<usize> = (0..blobs.len()).collect();
+    order.sort_by(|&a, &b| {
+        blobs[a]
+            .name
+            .cmp(&blobs[b].name)
+            .then_with(|| blobs[a].bytes.len().cmp(&blobs[b].bytes.len()))
+            .then_with(|| blobs[a].bytes.cmp(&blobs[b].bytes))
+    });
+
+    let chunk_size = batch_size.max(1);
+    for chunk in order.chunks(chunk_size) {
+        let mut chunk_candidates: Vec<BlobCandidate<'_>> = Vec::with_capacity(chunk.len());
+        let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
+        let mut task_uses: Vec<usize> = Vec::new();
+        let mut dedup_map: BTreeMap<(u64, u8), Vec<usize>> = BTreeMap::new();
+
+        for &idx in chunk {
+            let blob = &blobs[idx];
+            let hint = parse_filename_hint(&blob.name);
+            let stage = if blob.stage_override != Rdna2StageOverride::Auto {
+                blob.stage_override
+            } else if hint.stage != Rdna2StageOverride::Auto {
+                hint.stage
+            } else {
+                options.translate.stage
+            };
+            let explicit_hash = blob.hash_override.or(hint.hash);
+            let content_hash = fnv1a_64(&blob.bytes);
+            let base_hash = explicit_hash.unwrap_or(content_hash);
+
+            let work_idx = if blob.bytes.len() < MIN_RDNA2_BLOB_BYTES {
+                None
+            } else {
+                let key = (content_hash, stage_override_key(stage));
+                let bucket = dedup_map.entry(key).or_default();
+                let existing = bucket.iter().copied().find(|&task_idx| {
+                    unique_tasks[task_idx].bytes == blob.bytes.as_slice()
+                        && unique_tasks[task_idx].fssm_meta == blob.fssm_meta.as_ref()
+                });
+                let assigned = match existing {
+                    Some(task_idx) => task_idx,
+                    None => {
+                        let task_idx = unique_tasks.len();
+                        unique_tasks.push(BlobTranslateTask {
+                            bytes: &blob.bytes,
+                            stage,
+                            fssm_meta: blob.fssm_meta.as_ref(),
+                        });
+                        task_uses.push(0);
+                        bucket.push(task_idx);
+                        task_idx
+                    }
+                };
+                task_uses[assigned] += 1;
+                Some(assigned)
+            };
+
+            chunk_candidates.push(BlobCandidate {
+                blob,
+                source_order: source_order_base.saturating_add(idx),
+                stage,
+                explicit_hash,
+                base_hash,
+                work_idx,
+            });
+        }
+
+        let mut outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
+            &unique_tasks,
+            options.effective_jobs(),
+            |_idx, task| translate_blob_task(task, options),
+            |_| false,
+        );
+
+        let batch_wgsl_bytes: usize = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                _ => None,
+            })
+            .sum();
+        state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+
+        for candidate in chunk_candidates {
+            let Some(work_idx) = candidate.work_idx else {
+                state.skipped_or_failed += 1;
+                state.failed += 1;
+                state.failures.push(Rdna2PackFailureSummary {
+                    code_identity: candidate.explicit_hash,
+                    stage: override_to_stage(candidate.stage),
+                    reason: format!(
+                        "RDNA2 blob too short ({} bytes, minimum {MIN_RDNA2_BLOB_BYTES})",
+                        candidate.blob.bytes.len()
+                    ),
+                });
+                continue;
+            };
+
+            task_uses[work_idx] = task_uses[work_idx].saturating_sub(1);
+            let remaining_uses = task_uses[work_idx];
+
+            match outcomes[work_idx].as_ref() {
+                Some(TranslatedStageOutcome::Failed { reason, .. }) => {
+                    state.skipped_or_failed += 1;
+                    state.failed += 1;
+                    state.failures.push(Rdna2PackFailureSummary {
+                        code_identity: Some(candidate.pack_key(false)),
+                        stage: override_to_stage(candidate.stage),
+                        reason: reason.clone(),
+                    });
+                }
+                Some(TranslatedStageOutcome::Oversize { is_mesh }) => {
+                    let final_hash = candidate.pack_key(*is_mesh);
+                    if state.candidates_by_hash.contains_key(&final_hash) {
+                        state.skipped_or_failed += 1;
+                    } else {
+                        state.skipped_oversize += 1;
+                        state.skipped_or_failed += 1;
+                    }
+                }
+                Some(TranslatedStageOutcome::Translated(peek)) => {
+                    let final_hash = candidate.pack_key(peek.mesh_output.is_some());
+                    if let Some(existing) = state.candidates_by_hash.get_mut(&final_hash) {
+                        existing.source_order = existing.source_order.min(candidate.source_order);
+                        state.skipped_or_failed += 1;
+                        continue;
+                    }
+                    let data = if remaining_uses == 0 {
+                        match outcomes[work_idx].take() {
+                            Some(TranslatedStageOutcome::Translated(d)) => d,
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match outcomes[work_idx].as_ref() {
+                            Some(TranslatedStageOutcome::Translated(d)) => d.clone(),
+                            _ => unreachable!(),
+                        }
+                    };
+                    state.record_spilled(final_hash, candidate.source_order, data, options)?;
+                }
+                None => unreachable!("all blob translation tasks must produce an outcome"),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stream_manifest_into_spill(
+    manifest_path: &Path,
+    options: &Rdna2PackOptions,
+    batch_size: usize,
+    state: &mut StreamingSpillState,
+) -> Result<(), Rdna2PackError> {
+    let manifest_label = sanitize_source_path(manifest_path, None);
+    let meta = fs::metadata(manifest_path).map_err(|_| {
+        Rdna2PackError::InvalidManifest(format!(
+            "manifest '{manifest_label}' does not exist or is unreadable"
+        ))
+    })?;
+    if !meta.is_file() {
+        return Err(Rdna2PackError::InvalidManifest(format!(
+            "'{manifest_label}' is not a regular file"
+        )));
+    }
+    let json_text = fs::read_to_string(manifest_path).map_err(|err| {
+        Rdna2PackError::Io(format!(
+            "failed to read manifest '{manifest_label}': {}",
+            err.kind()
+        ))
+    })?;
+    let manifest = parse_pipeline_dump_manifest(&json_text)?;
+
+    let parent_dir = match manifest_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canonical_parent = fs::canonicalize(parent_dir).map_err(|_| {
+        Rdna2PackError::Io(format!(
+            "failed to resolve parent directory of manifest '{manifest_label}'"
+        ))
+    })?;
+
+    let mut seen_pack_keys: BTreeSet<u64> = BTreeSet::new();
+    let mut unique_stages: Vec<(usize, PipelineDumpNativeStage)> =
+        Vec::with_capacity(manifest.native_stages.len());
+    for entry in manifest.native_stages {
+        let pack_key = if entry.is_mesh {
+            mesh_compute_pack_key(entry.code_identity)
+        } else {
+            entry.code_identity
+        };
+        if !seen_pack_keys.insert(pack_key) {
+            state.manifest_duplicates_skipped += 1;
+            continue;
+        }
+        let source_order = state.next_source_order;
+        state.next_source_order = state.next_source_order.saturating_add(1);
+        unique_stages.push((source_order, entry));
+    }
+    unique_stages.sort_by_key(|(_, entry)| {
+        if entry.is_mesh {
+            mesh_compute_pack_key(entry.code_identity)
+        } else {
+            entry.code_identity
+        }
+    });
+    state.total_blobs += unique_stages.len();
+
+    let chunk_size = batch_size.max(1);
+    for chunk in unique_stages.chunks(chunk_size) {
+        let outcomes: Vec<Option<TranslatedStageOutcome>> = run_parallel_indexed(
+            chunk,
+            options.effective_jobs(),
+            |_idx, (_, entry)| translate_manifest_stage(entry, &canonical_parent, options),
+            |outcome| {
+                !options.best_effort && matches!(outcome, TranslatedStageOutcome::Failed { .. })
+            },
+        );
+
+        let batch_wgsl_bytes: usize = outcomes
+            .iter()
+            .filter_map(|o| match o {
+                Some(TranslatedStageOutcome::Translated(d)) => Some(d.wgsl.len()),
+                _ => None,
+            })
+            .sum();
+        state.peak_batch_wgsl_bytes = state.peak_batch_wgsl_bytes.max(batch_wgsl_bytes);
+
+        for ((source_order, entry), outcome_opt) in chunk.iter().zip(outcomes.into_iter()) {
+            match outcome_opt.expect("manifest stage before strict abort must have an outcome") {
+                TranslatedStageOutcome::Failed { error, reason } => {
+                    if options.best_effort {
+                        state.skipped_or_failed += 1;
+                        state.failed += 1;
+                        state.failures.push(Rdna2PackFailureSummary {
+                            code_identity: Some(entry.code_identity),
+                            stage: Some(entry.stage),
+                            reason,
+                        });
+                    } else {
+                        return Err(
+                            error.expect("manifest stage failure must include Rdna2PackError")
+                        );
+                    }
+                }
+                TranslatedStageOutcome::Oversize { .. } => {
+                    state.skipped_oversize += 1;
+                    state.skipped_or_failed += 1;
+                }
+                TranslatedStageOutcome::Translated(data) => {
+                    let pack_key = if entry.is_mesh {
+                        mesh_compute_pack_key(entry.code_identity)
+                    } else {
+                        entry.code_identity
+                    };
+                    state.record_spilled(pack_key, *source_order, data, options)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Zero-OOM streaming batch packer for in-memory RDNA2 blobs, writing directly to `out_path` with
+/// automatic WGPK v1 -> v2 upgrade controlled by `options.auto_version_policy`.
+pub fn pack_rdna2_blobs_streaming_to_file(
+    blobs: &[Rdna2BlobInput],
+    out_path: &Path,
+    options: &Rdna2StreamingOptions,
+) -> Result<Rdna2StreamingPackSummary, Rdna2PackError> {
+    let (spill_path, spill_file, _guard) = create_spill_file(out_path)?;
+    let mut state = StreamingSpillState::new(spill_file);
+    state.total_blobs = blobs.len();
+    stream_blobs_into_spill(blobs, &options.pack, options.batch_size, &mut state)?;
+    finalize_streaming_pack(state, &spill_path, out_path, options)
+}
+
+/// Zero-OOM streaming batch packer for RDNA2 directories and/or `playgta6-pipeline-dump`
+/// manifests, translating in bounded batches, spilling WGSL to a temporary file, and streaming
+/// the finalized WGPK v1/v2 archive directly to `out_path`.
+pub fn pack_rdna2_sources_streaming_to_file(
+    input_dir: Option<&Path>,
+    manifest_path: Option<&Path>,
+    out_path: &Path,
+    options: &Rdna2StreamingOptions,
+) -> Result<Rdna2StreamingPackSummary, Rdna2PackError> {
+    if input_dir.is_none() && manifest_path.is_none() {
+        return Err(Rdna2PackError::InvalidInputDir(
+            "at least one input directory or manifest is required".to_string(),
+        ));
+    }
+
+    let (spill_path, spill_file, _guard) = create_spill_file(out_path)?;
+    let mut state = StreamingSpillState::new(spill_file);
+
+    if let Some(manifest) = manifest_path {
+        stream_manifest_into_spill(manifest, &options.pack, options.batch_size, &mut state)?;
+    }
+
+    if let Some(dir) = input_dir {
+        let (blobs, read_failures) = collect_directory_blobs(dir)?;
+        state.total_blobs += blobs.len() + read_failures;
+        state.skipped_or_failed += read_failures;
+        state.failed += read_failures;
+        stream_blobs_into_spill(&blobs, &options.pack, options.batch_size, &mut state)?;
+    }
+
+    finalize_streaming_pack(state, &spill_path, out_path, options)
+}
+
+/// Zero-OOM streaming convenience wrapper for packing a directory directly to `out_path`.
+pub fn pack_rdna2_directory_streaming_to_file(
+    input_dir: &Path,
+    out_path: &Path,
+    options: &Rdna2StreamingOptions,
+) -> Result<Rdna2StreamingPackSummary, Rdna2PackError> {
+    pack_rdna2_sources_streaming_to_file(Some(input_dir), None, out_path, options)
+}
+
+/// Zero-OOM streaming convenience wrapper for packing a `playgta6-pipeline-dump` manifest directly
+/// to `out_path`.
+pub fn pack_rdna2_manifest_streaming_to_file(
+    manifest_path: &Path,
+    out_path: &Path,
+    options: &Rdna2StreamingOptions,
+) -> Result<Rdna2StreamingPackSummary, Rdna2PackError> {
+    pack_rdna2_sources_streaming_to_file(None, Some(manifest_path), out_path, options)
+}
