@@ -394,7 +394,7 @@ inline std::vector<WgslBinding> merge_wgsl_group0_bindings(const std::vector<Wgs
 struct Group0LayoutEntry {
     uint32_t binding = 0;
     uint8_t kind = 0;     // 0 buffer, 1 sampler, 2 texture, 3 storage texture (LayoutEntry::kind)
-    uint8_t subtype = 0;  // buffer: 0 uniform, 1 storage, 2 read-only-storage
+    uint8_t subtype = 0;  // buffer: 0 uniform, 1 storage, 2 read-only-storage; texture: sample type code
 };
 
 // isExplicitLayoutCompatibleWithWgsl. `entries == nullptr` (manifest layout, no group 0) is compatible.
@@ -418,6 +418,15 @@ inline bool explicit_layout_compatible(const std::vector<Group0LayoutEntry>* ent
                 break;
             case WgslBindingKind::Texture:
                 if (e->kind != 2) return false;
+                // A sample type Dawn rejects at pipeline creation ("shader's texture sample type isn't
+                // compatible with the layout's"): depth/sint/uint need the same layout type; a float
+                // shader binding takes float, unfilterable-float and depth layouts.
+                switch (b.sample_type) {
+                    case WgslSampleType::Depth: if (e->subtype != 2) return false; break;
+                    case WgslSampleType::Sint: if (e->subtype != 3) return false; break;
+                    case WgslSampleType::Uint: if (e->subtype != 4) return false; break;
+                    default: if (e->subtype > 2) return false; break;
+                }
                 break;
             case WgslBindingKind::StorageTexture:
                 if (e->kind != 3) return false;

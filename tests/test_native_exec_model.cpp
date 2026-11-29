@@ -790,6 +790,24 @@ void test_layout_remap() {
     CHECK(explicit_layout_compatible(&have, {}));
     have = {{0, 0, 2}};
     CHECK(!explicit_layout_compatible(&have, need));  // binding 1 missing
+    {
+        // texture sample types: a depth shader binding on a float layout needs the remap path
+        std::vector<WgslBinding> tex(1);
+        tex[0].binding = 3; tex[0].kind = WgslBindingKind::Texture;
+        std::vector<Group0LayoutEntry> tl = {{3, 2, 0}};
+        tex[0].sample_type = WgslSampleType::Depth;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 2;
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tex[0].sample_type = WgslSampleType::Float;  // float shader binding accepts a depth layout
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 4;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+        tex[0].sample_type = WgslSampleType::Uint;
+        CHECK(explicit_layout_compatible(&tl, tex));
+        tl[0].subtype = 0;
+        CHECK(!explicit_layout_compatible(&tl, tex));
+    }
 
     // texture sample types
     CHECK(texture_sample_type(22, true) == WgslSampleType::Float);
