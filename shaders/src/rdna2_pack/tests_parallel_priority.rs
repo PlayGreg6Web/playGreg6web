@@ -7,8 +7,8 @@ use crate::rdna2_to_wgsl::Rdna2StageOverride;
 use super::super::*;
 use super::{
     assert_naga_wgsl_valid, build_fullscreen_triangle_vs_rdna2, build_minimal_compute_rdna2,
-    build_textured_splash_ps_rdna2, enc_exp, enc_sopp, enc_vop1, enc_vop2, make_temp_dir,
-    words_to_bytes,
+    build_textured_splash_ps_rdna2, enc_exp, enc_sopp, enc_vintrp, enc_vop1, enc_vop2,
+    make_temp_dir, words_to_bytes,
 };
 
 #[test]
@@ -48,10 +48,12 @@ fn pack_rdna2_blobs_parallel_jobs_4_matches_jobs_1_bit_for_bit() {
 
     // Build several distinct valid shaders of varying sizes plus one oversize shader.
     let make_alu_ps = |iters: usize, dst_reg: u8| -> Vec<u8> {
-        let mut words = Vec::with_capacity(iters * 2 + 4);
+        let mut words = Vec::with_capacity(iters * 2 + 6);
+        words.push(enc_vintrp(0, dst_reg, 0, 0, 0));
+        words.push(enc_vintrp(0, dst_reg + 1, 0, 1, 0));
         for _ in 0..iters {
-            words.push(enc_vop1(0x01, dst_reg, 242)); // v_mov_b32 v<dst>, 1.0
-            words.push(enc_vop2(0x18, dst_reg + 1, 128 + 1, dst_reg));
+            words.push(enc_vop2(0x03, dst_reg, 256 + u16::from(dst_reg), dst_reg + 1));
+            words.push(enc_vop2(0x08, dst_reg + 1, 256 + u16::from(dst_reg + 1), dst_reg));
         }
         words.extend_from_slice(&enc_exp(
             0,
@@ -168,10 +170,12 @@ fn pack_rdna2_manifest_parallel_jobs_4_matches_jobs_1_bit_for_bit() {
     let cs_bytes = build_minimal_compute_rdna2();
 
     let make_alu_ps = |iters: usize, dst_reg: u8| -> Vec<u8> {
-        let mut words = Vec::with_capacity(iters * 2 + 4);
+        let mut words = Vec::with_capacity(iters * 2 + 6);
+        words.push(enc_vintrp(0, dst_reg, 0, 0, 0));
+        words.push(enc_vintrp(0, dst_reg + 1, 0, 1, 0));
         for _ in 0..iters {
-            words.push(enc_vop1(0x01, dst_reg, 242));
-            words.push(enc_vop2(0x18, dst_reg + 1, 128 + 1, dst_reg));
+            words.push(enc_vop2(0x03, dst_reg, 256 + u16::from(dst_reg), dst_reg + 1));
+            words.push(enc_vop2(0x08, dst_reg + 1, 256 + u16::from(dst_reg + 1), dst_reg));
         }
         words.extend_from_slice(&enc_exp(
             0,
@@ -411,10 +415,13 @@ fedcba9876543210\n";
 #[test]
 fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_priority_under_tight_budget() {
     // Build one large high-hash shader (`0xf000...0001`) and three compact lower-hash shaders.
-    let mut large_words = Vec::new();
+    let mut large_words = vec![
+        enc_vintrp(0, 1, 0, 0, 0),
+        enc_vintrp(0, 2, 0, 1, 0),
+    ];
     for _ in 0..140 {
-        large_words.push(enc_vop1(0x01, 1, 242)); // v_mov_b32 v1, 1.0
-        large_words.push(enc_vop2(0x18, 2, 128 + 1, 1)); // v_lshlrev_b32 v2, 1, v1
+        large_words.push(enc_vop2(0x03, 1, 256 + 1, 2)); // v_add_f32 v1, v1, v2
+        large_words.push(enc_vop2(0x08, 2, 256 + 2, 1)); // v_mul_f32 v2, v2, v1
     }
     large_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [1, 2, 1, 2]));
     large_words.push(enc_sopp(0x01, 0));
@@ -560,10 +567,12 @@ fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_
 #[test]
 fn pack_rdna2_priority_hashes_respects_priority_order_and_skips_oversize_priority_cleanly() {
     let make_alu_ps = |iters: usize, dst_reg: u8| -> Vec<u8> {
-        let mut words = Vec::with_capacity(iters * 2 + 4);
+        let mut words = Vec::with_capacity(iters * 2 + 6);
+        words.push(enc_vintrp(0, dst_reg, 0, 0, 0));
+        words.push(enc_vintrp(0, dst_reg + 1, 0, 1, 0));
         for _ in 0..iters {
-            words.push(enc_vop1(0x01, dst_reg, 242));
-            words.push(enc_vop2(0x18, dst_reg + 1, 128 + 1, dst_reg));
+            words.push(enc_vop2(0x03, dst_reg, 256 + u16::from(dst_reg), dst_reg + 1));
+            words.push(enc_vop2(0x08, dst_reg + 1, 256 + u16::from(dst_reg + 1), dst_reg));
         }
         words.extend_from_slice(&enc_exp(
             0,

@@ -30,26 +30,29 @@
 //!    * `select(a, a, c)` -> `a`.
 //!    * `!!b` -> `b`.
 //!    * Never folds float `x * 0.0` or `x + 0.0` (`NaN` / `-0.0` preserved).
-//! 4. **Intra-block Store-to-Load local variable forwarding (`#2164`):**
+//! 4. **Cross-block & loop-invariant Store-to-Load local variable forwarding (`#2164`, `#2419`):**
 //!    * Tracks non-escaped `LocalVariable`s across straight-line `Block`s (including pre-emitted
-//!      `LocalVariable.init` values at function entry), resetting state inside `If`/`Loop`/`Switch`
-//!      sub-blocks and invalidating written locals and load-dependent values across intervening
-//!      stores, calls, atomics, barriers, and control flow.
+//!      `LocalVariable.init` values at function entry), propagates CF-safe known values into
+//!      `Block`/`If`/`Switch` branches and loop-invariant entries into `Loop` bodies/continuing,
+//!      invalidates written locals and load-dependent values across mutations/barriers/control flow,
+//!      and drops provably redundant identical stores (`v = v`).
 //!    * Forwards dominating SSA values directly into `Expression::Load { pointer: LocalVariable }`,
-//!      enabling dead-local pruning and further bitcast/constant simplification on the next pass.
-//! 5. **Intra-block Common Subexpression Elimination (CSE) for pure expressions (`#2164`):**
+//!      enabling dead-store elimination, dead-local pruning, and further bitcast/constant folding.
+//! 5. **Intra-block Common Subexpression Elimination (CSE) & post-CSE chained bitcast collapse:**
 //!    * Scoped dominance-respecting value numbering over pure value expressions (`Binary`, `Unary`,
 //!      `As`, `Splat`, `Compose`, `Swizzle`, value `Access`/`AccessIndex`, `Select`, `Math`,
-//!      `Relational`), normalizing commutative integer/boolean binary operators while never CSEing
-//!      memory loads, texture samples/loads, derivatives, or statement-result expressions.
-//! 6. **Dead local-variable pruning & unreferenced pure `Emit` trimming + arena compaction:**
+//!      `Relational`) and immutable read-only global `Load`s.
+//!    * Collapses single-use transitive bitcasts (`bitcast<T>(bitcast<U>(x)) -> bitcast<T>(x)`).
+//! 6. **Structured-CFG Dead Store Elimination (DSE), dead-local pruning & arena compaction:**
+//!    * Backward liveness analysis over `Block`/`If`/`Switch`/`Loop` drops overwritten or
+//!      dead-at-exit `Statement::Store` writes to non-escaped locals.
 //!    * Removes `LocalVariable`s that are never loaded and never escaped by pointer (`Call`,
 //!      `Atomic`, `WorkGroupUniformLoad`, `RayQuery`, etc.) and whose `Store`s have transitively
 //!      pure values/indices.
-//!    * Prunes unreferenced pure expressions from `Statement::Emit` ranges while strictly
-//!      preserving side-effecting / memory / derivative expressions (`Load`, `ImageSample`,
-//!      `ImageLoad`, `ImageQuery`, `Derivative`, `CallResult`, `AtomicResult`,
-//!      `WorkGroupUniformLoadResult`, `Subgroup*`, `RayQuery*`, `Cooperative*`).
+//!    * Prunes unreferenced pure expressions and unreferenced non-escaped local `Load`s from
+//!      `Statement::Emit` ranges while strictly preserving side-effecting / memory / derivative
+//!      expressions (`ImageSample`, `ImageLoad`, `ImageQuery`, `Derivative`, `CallResult`,
+//!      `AtomicResult`, `WorkGroupUniformLoadResult`, `Subgroup*`, `RayQuery*`, `Cooperative*`).
 //!    * Compacts the function expression arena in strictly order-preserving topological order so
 //!      no dead expressions or dangling `LocalVariable` handles survive into validation or WGSL.
 
@@ -58,6 +61,7 @@ mod compact;
 mod cse;
 mod dead_branch;
 mod dead_locals;
+mod dead_stores;
 mod ir_helpers;
 mod local_forward;
 mod math_casts;
@@ -72,11 +76,12 @@ use self::compact::compact_live_expressions_and_emits;
 use self::cse::eliminate_common_subexpressions;
 use self::dead_branch::fold_dead_branches_and_trim_unreachable;
 use self::dead_locals::prune_dead_locals;
+use self::dead_stores::eliminate_dead_stores;
 use self::local_forward::forward_local_loads;
-use self::simplify::simplify_expressions;
+use self::simplify::{collapse_single_use_chained_bitcasts, simplify_expressions};
 
 /// Maximum fixed-point optimization iterations per function.
-const MAX_OPT_PASSES: usize = 8;
+const MAX_OPT_PASSES: usize = 12;
 
 /// Sanitized counters summarizing Naga IR optimizations applied to a shader module.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -105,6 +110,8 @@ pub struct IrOptStats {
     pub readonly_loads_cse: usize,
     /// Dead `LocalVariable` declarations removed along with their pure stores.
     pub dead_locals_removed: usize,
+    /// Overwritten, unreachable-exit, or provably redundant `Statement::Store` writes to non-escaped locals eliminated.
+    pub dead_stores_eliminated: usize,
     /// Unreferenced pure expressions pruned from `Statement::Emit` ranges.
     pub dead_emits_trimmed: usize,
 }
@@ -124,6 +131,7 @@ impl IrOptStats {
             + self.cse_eliminated
             + self.readonly_loads_cse
             + self.dead_locals_removed
+            + self.dead_stores_eliminated
             + self.dead_emits_trimmed
     }
 
@@ -141,6 +149,7 @@ impl IrOptStats {
             && self.cse_eliminated == 0
             && self.readonly_loads_cse == 0
             && self.dead_locals_removed == 0
+            && self.dead_stores_eliminated == 0
             && self.dead_emits_trimmed == 0
     }
 
@@ -158,6 +167,7 @@ impl IrOptStats {
         self.cse_eliminated += other.cse_eliminated;
         self.readonly_loads_cse += other.readonly_loads_cse;
         self.dead_locals_removed += other.dead_locals_removed;
+        self.dead_stores_eliminated += other.dead_stores_eliminated;
         self.dead_emits_trimmed += other.dead_emits_trimmed;
     }
 }
@@ -247,11 +257,19 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         //    immutable read-only global loads (#2164, #2178).
         eliminate_common_subexpressions(ctx, func, &mut pass);
 
-        // 5. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
+        // 5. Post-CSE single-use transitive bitcast collapse (`bitcast<T>(bitcast<U>(x))` ->
+        //    `bitcast<T>(x)` when inner bitcast has a single use).
+        collapse_single_use_chained_bitcasts(ctx, func, &mut pass);
+
+        // 6. Structured-CFG Dead Store Elimination (DSE) for non-escaped locals.
+        eliminate_dead_stores(func, &mut pass);
+
+        // 7. Dead local-variable pruning (locals never loaded or escaped by pointer, whose
         //    stores have transitively pure values and indices).
         prune_dead_locals(func, &mut pass);
 
-        // 6. Dead pure-expression Emit trimming and order-preserving expression arena compaction.
+        // 8. Dead pure-expression & dead local-load Emit trimming and order-preserving
+        //    expression arena compaction.
         compact_live_expressions_and_emits(func, &mut pass);
 
         total.merge_from(pass);

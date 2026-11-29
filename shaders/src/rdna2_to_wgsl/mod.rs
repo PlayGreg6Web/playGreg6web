@@ -27,6 +27,7 @@ mod origin_analysis;
 mod origin_lattice;
 mod plan;
 mod types;
+mod wgsl_compact;
 mod wgsl_emit;
 
 #[cfg(test)]
@@ -49,4 +50,5 @@ pub(crate) use self::types::{
     write_mesh_output_json, write_wgsl_bindings_json, write_wgsl_stage_params_json,
     write_wgsl_vertex_inputs_json,
 };
+pub use self::wgsl_compact::compact_wgsl_temp_names;
 pub use self::wgsl_emit::{compact_wgsl_whitespace, translate_rdna2_to_wgsl};

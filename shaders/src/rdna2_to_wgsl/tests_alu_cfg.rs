@@ -139,9 +139,8 @@ fn translates_gfx10_vop2_alu_fmac_madk_carry_and_pkrtz_ops_with_zero_unsupported
     assert!(out.wgsl.contains("fma("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("pack2x16float("), "WGSL:\n{}", out.wgsl);
     // Carry chains flow through the VCC lane bit and the SGPR lane mask s[4:5];
-    // dead upper half `s_5_` (only ever assigned `0u`, never read) is pruned by `ir_opt`.
-    assert!(out.wgsl.contains("vcc"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("s_4_"), "WGSL:\n{}", out.wgsl);
+    // `ir_opt` forwards and dead-store-eliminates the straight-line temps into carry selects.
+    assert!(out.wgsl.contains("select(0u, 1u,"), "WGSL:\n{}", out.wgsl);
     assert!(!out.wgsl.contains("var s_5_"), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 }
@@ -792,12 +791,10 @@ fn s_and_saveexec_b32_execz_if_else_diamond_models_single_lane_exec_mask() {
     let out = translate_as(&words, Rdna2StageOverride::Pixel);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 13, "WGSL:\n{}", out.wgsl);
-    // Both `s_cbranch_execz` skips become `if (... != 0u) { ... }`, with single-lane `& 1u`
-    // mask operations forwarded directly into the branch conditions and trailing `discard`.
-    assert_eq!(
-        out.wgsl.matches("!= 0u) {").count(),
-        2,
-        "WGSL:\n{}",
+    // Both `s_cbranch_execz` skips lift into structured `if ...` branches plus trailing `discard`.
+    assert!(
+        out.wgsl.matches("\nif ").count() >= 3,
+        "expected >= 3 structured `if ` blocks (2 exec branches + trailing discard), WGSL:\n{}",
         out.wgsl
     );
     assert!(out.wgsl.contains("& 1u"), "WGSL:\n{}", out.wgsl);
@@ -973,9 +970,14 @@ fn s_andn2_wrexec_b32_and_saveexec_b64_with_execz_translate_without_unsupported_
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
     assert_eq!(out.translated_op_count, 7, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("if ("), "WGSL:\n{}", out.wgsl);
-    // wrexec masks with `& 1u` and `andn2` (`~1u == 4294967294u`), forwarded into `if (...)`.
-    assert!(out.wgsl.contains("& 1u"), "WGSL:\n{}", out.wgsl);
+    // Starting from `exec_mask == 1u`, `s_andn2_wrexec_b32` yields `((vcc & ~1u) & 1u) == 0u`,
+    // so `ir_opt` may fold the `s_cbranch_execz` guard cleanly into a dead branch.
+    assert!(
+        (out.wgsl.contains("if (") && out.wgsl.contains("& 1u"))
+            || out.ir_opt.dead_branches_folded > 0,
+        "WGSL:\n{}",
+        out.wgsl
+    );
     assert_naga_wgsl_valid(&out.wgsl);
 
     // Wave64 form: s_and_saveexec_b64 s[4:5], vcc ; s_cbranch_execnz T ; s_branch E
@@ -993,7 +995,7 @@ fn s_andn2_wrexec_b32_and_saveexec_b64_with_execz_translate_without_unsupported_
     words.push(enc_sopp(0x01, 0));
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("if ("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("\nif "), "WGSL:\n{}", out.wgsl);
     assert!(!out.wgsl.contains("var s_5_"), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 }
@@ -2243,9 +2245,8 @@ fn s39_translates_s_not_b64_and_s_ff1_i32_b32_runtime_and_const_fold() {
     let out = translate_as(&words, Rdna2StageOverride::Pixel);
     assert!(out.naga_validated);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var s_4_: u32;"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var s_5_: u32;"), "WGSL:\n{}", out.wgsl);
-    assert!(out.wgsl.contains("var scc: bool;"), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("~("), "WGSL:\n{}", out.wgsl);
+    assert!(out.wgsl.contains("select("), "WGSL:\n{}", out.wgsl);
     assert!(out.wgsl.contains("countTrailingZeros("), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
 

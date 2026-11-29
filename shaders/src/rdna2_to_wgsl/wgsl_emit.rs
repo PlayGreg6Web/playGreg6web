@@ -25,6 +25,7 @@ use super::types::{
     RT_PRELUDE_VERSION, Rdna2BindingSummary, Rdna2TranslateError, Rdna2TranslateOptions,
     Rdna2WgslOutput, WgslBindingInfo, WgslVertexInputInfo,
 };
+use super::wgsl_compact::compact_wgsl_temp_names;
 
 /// Semantic-preserving post-Naga WGSL whitespace compaction:
 /// - Normalizes `\r\n` / `\r` line endings to LF (`\n`).
@@ -888,9 +889,10 @@ pub fn translate_rdna2_to_wgsl(
     raw_wgsl.push('\n');
     raw_wgsl.push_str(&wgsl_body);
 
-    // Compact post-Naga indentation/blank lines, normalize line endings to LF, and enforce
+    // Compact post-Naga indentation/blank lines, normalize line endings to LF, compact Naga's
+    // anonymous `_e<digits>` temp names into shorter collision-free WGSL identifiers, and enforce
     // unconditional post-emit WGSL structural checks.
-    let wgsl = compact_wgsl_whitespace(&raw_wgsl);
+    let wgsl = compact_wgsl_temp_names(&compact_wgsl_whitespace(&raw_wgsl));
     validate_emitted_wgsl_structure_with_options(&wgsl, &entry_point, uses_subgroups)?;
 
     // When `naga/wgsl-in` is active (unit tests), additionally round-trip parse & validate the
