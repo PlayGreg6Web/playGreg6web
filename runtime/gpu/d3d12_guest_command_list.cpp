@@ -158,6 +158,9 @@ const char* work_name(Work w) {
     case Work::FlushPrecollectCalls: return "flush_precollect_calls";
     case Work::FlushPrecollectBytes: return "flush_precollect_bytes";
     case Work::FlushPrecollectNs: return "flush_precollect_ns";
+    case Work::FlushColdParkedBytes: return "flush_cold_parked_bytes";
+    case Work::FlushColdFaults: return "flush_cold_faults";
+    case Work::FlushColdUnparks: return "flush_cold_unparks";
     case Work::Count: break;
     }
     return "?";
