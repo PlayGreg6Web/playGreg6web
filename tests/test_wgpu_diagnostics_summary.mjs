@@ -167,3 +167,46 @@ test('buildGpuTelemetrySnapshot emits full renderStateStats and pipelineDiagnost
   rs.destroy();
   proc.destroy();
 });
+
+test('forwardGpuWorkerMessage preserves renderStateDiagnostics and pipelineDiagnostics alongside renderStateStats', () => {
+  const loaderMod = require('../web/loader.js');
+  const forwarded = [];
+  const sampleDiag = {
+    bindGroupValidationFallbacks: 7,
+    missingResourceFallbacks: 2,
+    undersizedBufferZeroPads: 3,
+    warnings: ['sample warning'],
+  };
+  const samplePipes = {
+    liveRenderPipelines: 4,
+    drawnRenderPipelines: 3,
+    pipelinesWithDummyDraws: 1,
+    topIssuePipelines: [{ id: 11, vsHash: '0x1111', fsHash: '0x2222', draws: 10, drawsWithDummyBindings: 10 }],
+  };
+  const res = loaderMod.forwardGpuWorkerMessage(
+    {
+      type: 'gpu-telemetry',
+      framesPresented: 10,
+      drawCalls: 50,
+      renderStateStats: {
+        computeDispatchCount: 5,
+        computePipelineCount: 2,
+        autoLayoutFallbacks: 1,
+        bindGroupKindMismatches: 0,
+      },
+      renderStateDiagnostics: sampleDiag,
+      pipelineDiagnostics: samplePipes,
+    },
+    (msg) => forwarded.push(msg),
+  );
+  assert.ok(res);
+  assert.equal(forwarded.length, 1);
+  assert.deepEqual(forwarded[0].renderStateStats, {
+    computeDispatchCount: 5,
+    computePipelineCount: 2,
+    autoLayoutFallbacks: 1,
+    bindGroupKindMismatches: 0,
+  });
+  assert.deepEqual(forwarded[0].renderStateDiagnostics, sampleDiag);
+  assert.deepEqual(forwarded[0].pipelineDiagnostics, samplePipes);
+});

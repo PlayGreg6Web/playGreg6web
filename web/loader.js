@@ -1138,6 +1138,36 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
     telemetry.renderStateStats = renderStateStats;
     lastRenderStateStats = renderStateStats;
   }
+  const rawRenderStateDiagnostics =
+    (eventData.renderStateDiagnostics &&
+      typeof eventData.renderStateDiagnostics === 'object' &&
+      !Array.isArray(eventData.renderStateDiagnostics)
+      ? eventData.renderStateDiagnostics
+      : null) ||
+    (rawStats &&
+      rawStats.renderStateDiagnostics &&
+      typeof rawStats.renderStateDiagnostics === 'object' &&
+      !Array.isArray(rawStats.renderStateDiagnostics)
+      ? rawStats.renderStateDiagnostics
+      : null);
+  if (rawRenderStateDiagnostics) {
+    telemetry.renderStateDiagnostics = rawRenderStateDiagnostics;
+  }
+  const rawPipelineDiagnostics =
+    (eventData.pipelineDiagnostics &&
+      typeof eventData.pipelineDiagnostics === 'object' &&
+      !Array.isArray(eventData.pipelineDiagnostics)
+      ? eventData.pipelineDiagnostics
+      : null) ||
+    (rawStats &&
+      rawStats.pipelineDiagnostics &&
+      typeof rawStats.pipelineDiagnostics === 'object' &&
+      !Array.isArray(rawStats.pipelineDiagnostics)
+      ? rawStats.pipelineDiagnostics
+      : null);
+  if (rawPipelineDiagnostics) {
+    telemetry.pipelineDiagnostics = rawPipelineDiagnostics;
+  }
   if (telemetry.frameStats && telemetry.frameStats.gpuMemory) {
     telemetry.gpuMemory = Object.assign({}, telemetry.frameStats.gpuMemory);
   }
