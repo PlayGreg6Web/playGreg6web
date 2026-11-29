@@ -696,10 +696,14 @@ struct GuestOcclusionQuery {
     bool lost = false;    // a segment found the pool full: the result is left as it was
     std::vector<uint32_t> slots;  // its pool slots in this encoder
 };
-using PassCmd = std::variant<BeginPassCmd, EndPassCmd, SetPipelineCmd, SetVertexBufferCmd, SetIndexBufferCmd,
+// BeginPassCmd (8 colour attachments, ~0.7 KiB) is kept out of line: a variant is as large as its largest
+// alternative, and a frame records thousands of draw / bind entries for a few hundred passes.
+using BeginPassBox = std::unique_ptr<const BeginPassCmd>;
+using PassCmd = std::variant<BeginPassBox, EndPassCmd, SetPipelineCmd, SetVertexBufferCmd, SetIndexBufferCmd,
                              DrawCmd, DrawIndexedCmd, IndirectCmd, SetComputePipelineCmd, DispatchCmd, ViewportCmd,
                              ScissorCmd, BlendConstantCmd, StencilRefCmd, SetBindGroup2Cmd, SetBindGroup1Cmd,
                              ReadbackCmd, CopyTextureCmd, QueryCmd, ResolveQueryCmd>;
+static_assert(sizeof(PassCmd) <= 128, "keep large pass commands out of line (see BeginPassBox)");
 
 // The occlusion pool: every render pass the stream opens carries it, and each run of an active guest
 // occlusion query's draws inside one pass segment takes the next slot. Slots restart at 0 with every
@@ -884,6 +888,9 @@ struct NativeExecutor::Impl {
     // Per-frame state (wgpu_worker.js _resetFrameState).
     ClearValue clear_color = kDefaultClearColor;
     std::vector<PassCmd> pass_cmds;
+    // flush_readbacks_now's head (the commands up to the last read-back). Both vectors keep their capacity
+    // across frames: Dawn handles do not move noexcept, so every regrowth copies the commands (AddRef / Release).
+    std::vector<PassCmd> flush_head;
 
     std::unordered_map<uint32_t, BufferEntry> buffers;
     std::unordered_map<uint32_t, TextureEntry> textures;
@@ -5557,7 +5564,8 @@ struct NativeExecutor::Impl {
         if (lk.enc == e.serial && lk.gen == t.depth_gen && e.idx < lk.until) return false;
         const std::vector<PassCmd>& cmds = *e.cmds;
         auto writes = [id](const PassCmd& c) {
-            const auto* b = std::get_if<BeginPassCmd>(&c);
+            const auto* bp = std::get_if<BeginPassBox>(&c);
+            const BeginPassCmd* b = bp ? bp->get() : nullptr;
             return b && b->has_ds && b->ds.texture_id == id && !b->ds.depth_read_only && b->ds.depth_load_op != 0;
         };
         // A pass that writes the depth itself: only its own reads see the depth before it.
@@ -7954,7 +7962,7 @@ struct NativeExecutor::Impl {
             cmd.ds_fmt = d.view.format != 0 ? d.view.format : it->second.geom.format;
             cmd.ds_samples = it->second.sample_count;
         }
-        pass_cmds.emplace_back(std::move(cmd));
+        pass_cmds.emplace_back(std::make_unique<const BeginPassCmd>(std::move(cmd)));
         return true;
     }
 
@@ -9037,9 +9045,9 @@ struct NativeExecutor::Impl {
     }
 
     void run_cmd(Encoder& e, const PassCmd& cmd) {
-        if (const auto* b = std::get_if<BeginPassCmd>(&cmd)) {
+        if (const auto* b = std::get_if<BeginPassBox>(&cmd)) {
             remap_pass_boundary(true);
-            begin_explicit_pass(e, *b);
+            begin_explicit_pass(e, **b);
         } else if (std::get_if<EndPassCmd>(&cmd)) {
             remap_pass_boundary(false);
             if (e.rpass || e.keep_kind == 1) e.end_active();  // EndRenderPass: `if (ctl.passKind === 'render') ctl.endPass()`
@@ -11011,7 +11019,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const std::vector<PassCmd>& cmds = *e.cmds;
         for (size_t j = from; j < cmds.size(); ++j) {
             const PassCmd& c = cmds[j];
-            if (std::get_if<BeginPassCmd>(&c) || std::get_if<EndPassCmd>(&c) || std::get_if<ReadbackCmd>(&c) ||
+            if (std::get_if<BeginPassBox>(&c) || std::get_if<EndPassCmd>(&c) || std::get_if<ReadbackCmd>(&c) ||
                 std::get_if<CopyTextureCmd>(&c) || std::get_if<ResolveQueryCmd>(&c))
                 break;
             const auto* ind = std::get_if<IndirectCmd>(&c);
@@ -11384,10 +11392,11 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             start_recorded_readbacks(false);
             return;
         }
-        std::vector<PassCmd> head(std::make_move_iterator(pass_cmds.begin()),
-                                  std::make_move_iterator(pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1)));
-        std::vector<PassCmd> tail(std::make_move_iterator(pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1)),
-                                  std::make_move_iterator(pass_cmds.end()));
+        const auto split = pass_cmds.begin() + static_cast<std::ptrdiff_t>(last + 1);
+        std::vector<PassCmd>& head = flush_head;
+        head.clear();
+        head.insert(head.end(), std::make_move_iterator(pass_cmds.begin()), std::make_move_iterator(split));
+        pass_cmds.erase(pass_cmds.begin(), split);  // the tail stays queued, in place
         Encoder e{*this, *frame_target, device.CreateCommandEncoder()};
         encode_pending_clears(e.enc);
         e.render_pass_opened = true;  // readbackOnly: the canvas already holds this frame's work
@@ -11404,7 +11413,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         start_recorded_readbacks(true);
         ++stats.early_readback_flushes;
         early_flushed = true;
-        pass_cmds = std::move(tail);
+        head.clear();
     }
 
     // _executePresentRenderDraw: opens the lazy render pass, then skips a draw whose pipeline is
