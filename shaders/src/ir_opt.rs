@@ -1198,17 +1198,26 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
     }
 
     // Track handles directly consumed by `As { kind: Float, convert: None }`, numeric int casts,
-    // float `Binary` ops, `Divide`/`Modulo` divisors, or domain-restricted `Math` ops so folding
-    // an expression to a bare `Literal` never creates a Tint-rejected const-eval expression
-    // (e.g., `bitcast<f32>(0x7f800000u)`, `1e38f * 10.0f`, `10u / 0u`, `u32(-1.0)`, `sqrt(-1.0)`).
+    // float `Binary` ops, `Divide`/`Modulo` operands, `ShiftLeft`/`ShiftRight` shift amounts,
+    // dynamic `Access` indices, or domain-restricted `Math` ops so folding an expression to a bare
+    // `Literal` never creates a Naga-invalid or Tint-rejected const-eval expression (e.g.,
+    // `bitcast<f32>(0x7f800000u)`, `1e38f * 100f`, `-16f / 0f`, `10u / 0u`, `i32::MIN / -1i`,
+    // `x << 32u`, `u32(-1.0)`, `sqrt(-1.0)`, `extractBits(x, 20u, 20u)`, `arr[5u]`).
     let mut used_by_float_bitcast = vec![false; n];
     let mut used_by_float_binary = vec![false; n];
     let mut used_as_divisor = vec![false; n];
+    let mut used_as_div_dividend = vec![false; n];
+    let mut used_as_shift_amount = vec![false; n];
+    let mut used_as_access_index = vec![false; n];
     let mut used_by_uint_convert = vec![false; n];
     let mut used_by_sint_convert = vec![false; n];
     let mut used_by_unsafe_math = vec![false; n];
+    let mut used_by_int_domain_math = vec![false; n];
     for (_, expr) in func.expressions.iter() {
         match expr {
+            Expression::Access { index, .. } => {
+                used_as_access_index[index.index()] = true;
+            }
             Expression::As {
                 expr: inner,
                 kind,
@@ -1238,10 +1247,30 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
                 used_by_float_binary[left.index()] = true;
                 used_by_float_binary[right.index()] = true;
                 if matches!(op, BinaryOperator::Divide | BinaryOperator::Modulo) {
+                    used_as_div_dividend[left.index()] = true;
                     used_as_divisor[right.index()] = true;
                 }
             }
-            Expression::Math { fun, .. }
+            Expression::Binary {
+                op: BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight,
+                right,
+                ..
+            } => {
+                used_as_shift_amount[right.index()] = true;
+            }
+            Expression::Math { fun, arg1, arg2, arg3, .. } => {
+                if matches!(fun, MathFunction::ExtractBits | MathFunction::InsertBits) {
+                    // `offset` / `count` operands must not fold to literals violating `offset + count <= 32`.
+                    if let Some(a1) = arg1 && matches!(fun, MathFunction::ExtractBits) {
+                        used_by_int_domain_math[a1.index()] = true;
+                    }
+                    if let Some(a2) = arg2 {
+                        used_by_int_domain_math[a2.index()] = true;
+                    }
+                    if let Some(a3) = arg3 {
+                        used_by_int_domain_math[a3.index()] = true;
+                    }
+                }
                 if !matches!(
                     fun,
                     MathFunction::Abs
@@ -1259,13 +1288,39 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
                         | MathFunction::FirstLeadingBit
                         | MathFunction::FirstTrailingBit
                         | MathFunction::ReverseBits
-                ) =>
-            {
-                visit_expr_children(expr, |c| {
-                    used_by_unsafe_math[c.index()] = true;
-                });
+                ) {
+                    visit_expr_children(expr, |c| {
+                        used_by_unsafe_math[c.index()] = true;
+                    });
+                }
             }
             _ => {}
+        }
+    }
+
+    // Propagate float-binary and shift-amount guards backward through `Splat`/`Compose`/`Swizzle`
+    // so folding a scalar inside `vec4(ceil(-16f)) / vec4(0f)` or `v << vec4(16u + 16u)` is
+    // equally guarded.
+    let pre_handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
+    for h in pre_handles.into_iter().rev() {
+        let idx = h.index();
+        let prop_fb = used_by_float_binary[idx];
+        let prop_sh = used_as_shift_amount[idx];
+        if !prop_fb && !prop_sh {
+            continue;
+        }
+        if matches!(
+            func.expressions[h],
+            Expression::Splat { .. } | Expression::Compose { .. } | Expression::Swizzle { .. }
+        ) {
+            visit_expr_children(&func.expressions[h], |c| {
+                if prop_fb {
+                    used_by_float_binary[c.index()] = true;
+                }
+                if prop_sh {
+                    used_as_shift_amount[c.index()] = true;
+                }
+            });
         }
     }
 
@@ -1291,8 +1346,8 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
         resolved[idx] = cur_ty.clone();
         pure[idx] = expr_is_transitively_pure(&func.expressions[h], &pure);
 
-        // Guard helper: check whether replacing `h` with a bare `Literal` could trigger an unsafe
-        // Tint const-eval in a direct consumer.
+        // Guard helper: check whether replacing `h` with a bare `Literal` could trigger a
+        // Naga validation error or unsafe WGSL/Tint const-eval in a direct consumer.
         let safe_to_become_literal = |lit: Literal| -> bool {
             if used_by_float_bitcast[idx] {
                 let bits = match lit {
@@ -1306,16 +1361,25 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
                     return false;
                 }
             }
-            if used_by_float_binary[idx]
-                && let Literal::F32(f) = lit
-                && !is_safe_wgsl_f32_literal(f)
-            {
+            if used_by_float_binary[idx] && matches!(lit, Literal::F32(_)) {
+                // Avoid turning a runtime float binary op (e.g. `ceil(-16f) / 0f`,
+                // `1e38f * f32(100u)`, `3.3e38f + abs(-3.3e38f)`) into an unchecked two-literal
+                // WGSL const-eval that overflows to `±Inf`/`NaN` in Naga/Tint.
                 return false;
             }
             if used_as_divisor[idx]
                 && (matches!(lit, Literal::U32(0) | Literal::I32(0 | -1))
                     || matches!(lit, Literal::F32(f) if f == 0.0))
             {
+                return false;
+            }
+            if used_as_div_dividend[idx] && matches!(lit, Literal::I32(i32::MIN)) {
+                return false;
+            }
+            if used_as_shift_amount[idx] && matches!(lit, Literal::U32(k) if k >= 32) {
+                return false;
+            }
+            if used_as_access_index[idx] && matches!(lit, Literal::U32(_) | Literal::I32(_)) {
                 return false;
             }
             if used_by_uint_convert[idx]
@@ -1333,23 +1397,27 @@ fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mu
             if used_by_unsafe_math[idx] && matches!(lit, Literal::F32(_)) {
                 return false;
             }
+            if used_by_int_domain_math[idx] && matches!(lit, Literal::U32(_)) {
+                return false;
+            }
             true
         };
 
         // Guard helper: check whether redirecting `h` to `target` (an existing handle) is safe
-        // against turning a float bitcast or float binary op into an unsafe Tint const-eval.
+        // against turning a float bitcast, float binary op, shift, or division into an invalid
+        // Naga expression or unsafe WGSL/Tint const-eval.
         let safe_to_redirect_to = |target: Handle<Expression>| -> bool {
-            if let Expression::Literal(lit) = func.expressions[target] {
-                if !safe_to_become_literal(lit) {
-                    return false;
+            match func.expressions[target] {
+                Expression::Literal(lit) => safe_to_become_literal(lit),
+                Expression::Splat { value, .. } => {
+                    if let Expression::Literal(lit) = func.expressions[value] {
+                        safe_to_become_literal(lit)
+                    } else {
+                        true
+                    }
                 }
-                if used_by_float_binary[idx] && matches!(lit, Literal::F32(_)) {
-                    // Avoid turning a runtime float binary op into an unchecked two-literal
-                    // float const-eval that could overflow to Inf/NaN in Tint.
-                    return false;
-                }
+                _ => true,
             }
-            true
         };
 
         let rewrite = match &func.expressions[h] {
@@ -3881,8 +3949,10 @@ fn compute_const_target_guards(
         }
     }
 
-    // Propagate `unsafe_for_const_target` backward through transparent value wrappers so a
-    // constant forwarded into e.g. `vec2(x, 1.0)` feeding `sqrt(...)` is also protected.
+    // Propagate `unsafe_for_const_target` backward through pure value-producing expressions so a
+    // constant forwarded into e.g. `vec2(x, 1.0)` feeding `sqrt(...)`, `v_sh + 16u` feeding `<<`,
+    // or `abs(-v_big)` feeding `3.3e38 + ...` never turns a runtime sub-expression into a rejected
+    // WGSL const-expression.
     let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
     for h in handles.into_iter().rev() {
         if !unsafe_for_const_target[h.index()] {
@@ -3894,7 +3964,11 @@ fn compute_const_target_guards(
             | Expression::Swizzle { .. }
             | Expression::AccessIndex { .. }
             | Expression::Select { .. }
-            | Expression::As { .. } => {
+            | Expression::As { .. }
+            | Expression::Binary { .. }
+            | Expression::Unary { .. }
+            | Expression::Math { .. }
+            | Expression::Relational { .. } => {
                 visit_expr_children(&func.expressions[h], |c| {
                     unsafe_for_const_target[c.index()] = true;
                 });
