@@ -343,7 +343,7 @@ struct ViewDescriptor {
     uint32_t resource_id = 0;
     uint32_t counter_resource_id = 0;
     uint64_t first_element_or_address = 0;  // buffer views: FirstElement; CBV: GPU VA
-    uint64_t counter_offset_in_bytes = 0;
+    uint64_t counter_offset_in_bytes = 0;  // CBV with resource_id != 0: offset of its relocated home
     uint32_t num_elements_or_size = 0;  // buffer views: NumElements; CBV: SizeInBytes
     uint32_t structure_byte_stride = 0;
     uint32_t component_mapping = 0;

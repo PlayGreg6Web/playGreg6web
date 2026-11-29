@@ -115,6 +115,8 @@ const char* work_name(Work w) {
     case Work::QueryResultsUnwritten: return "query_results_unwritten";
     case Work::QueryPackets: return "query_packets";
     case Work::QueryResultsWritten: return "query_results_written";
+    case Work::CbvSlotsUnresolved: return "cbv_slots_unresolved";
+    case Work::CbvSlotsRelocated: return "cbv_slots_relocated";
     case Work::ComputeTextureReadbacks: return "compute_texture_readbacks";
     case Work::ComputeTextureRetiled: return "compute_texture_retiled";
     case Work::ComputeTextureRetileDiscarded: return "compute_texture_retile_discarded";

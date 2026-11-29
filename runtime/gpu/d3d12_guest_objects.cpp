@@ -2028,6 +2028,26 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
                 }
             }
         }
+        // A constant-buffer V# whose address is in no ID3D12Resource (the title's own GPU-visible
+        // memory: the scene's camera / view constants) was bound null, so the 3D passes read zeros.
+        // Bind it as a relocated uniform home of its bytes instead (the SRV case above, as a uniform
+        // binding); the view keeps its GPU VA, the home is resource_id + counter_offset_in_bytes.
+        if (range == d3d::DescriptorRangeType::Cbv && status == bridge::DecodeStatus::UnresolvedAddress &&
+            v.first_element_or_address != 0) {
+            count_work(Work::CbvSlotsUnresolved);
+            const uint64_t size = std::clamp<uint64_t>(v.num_elements_or_size != 0 ? v.num_elements_or_size
+                                                                                    : bridge::kMaxUniformBindingSize,
+                                                       16u, bridge::kMaxUniformBindingSize);
+            uint32_t home_id = 0;
+            uint64_t home_offset = 0;
+            if (device_.relocate_uniform(v.first_element_or_address, size, 0, &home_id, &home_offset)) {
+                v.resource_id = home_id;
+                v.counter_offset_in_bytes = home_offset;
+                v.num_elements_or_size = static_cast<uint32_t>(size);
+                status = bridge::DecodeStatus::Ok;
+                count_work(Work::CbvSlotsRelocated);
+            }
+        }
     } else {
         v.kind = range == d3d::DescriptorRangeType::Cbv ? d3d::DescriptorKind::Cbv
                                                         : (range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav

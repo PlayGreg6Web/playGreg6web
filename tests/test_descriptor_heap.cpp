@@ -3121,6 +3121,72 @@ private:
     std::vector<uint8_t> mem_;
 };
 
+// Table CBVs read from descriptor memory whose GPU VA is in no buffer (the title's own GPU-visible
+// memory: the 3D scene's camera constants). The slot source relocates them to a uniform home
+// (resource_id + counter_offset_in_bytes, the VA kept): the bind group must bind that home, not
+// the null placeholder (which left every camera CBV of the visibility pass zero).
+class RelocatedCbvSource final : public DescriptorSlotSource {
+public:
+    explicit RelocatedCbvSource(const DescriptorHeap* heap) : heap_(heap) {}
+    bool reads(const DescriptorHeap& heap) const override { return &heap == heap_; }
+    bool snapshot(const DescriptorHeap& heap, uint32_t first, uint32_t count, std::vector<uint8_t>* out) const override {
+        out->assign(size_t{count} * heap.increment(), 0);
+        for (uint32_t i = 0; i < count; ++i) (*out)[size_t{i} * heap.increment()] = static_cast<uint8_t>(first + i);
+        return true;
+    }
+    ViewDescriptor view(const DescriptorHeap&, uint32_t index, DescriptorRangeType) const override {
+        ViewDescriptor v{};
+        v.kind = DescriptorKind::Cbv;
+        v.num_elements_or_size = 256;
+        if (index == 0) {
+            v.first_element_or_address = 0x10100;  // in a known buffer (test_resolver: resource 70)
+        } else if (index == 1) {
+            v.first_element_or_address = 0x7000'0040;  // in no buffer, relocated
+            v.resource_id = 33;
+            v.counter_offset_in_bytes = 0x300;
+        } else {
+            v.first_element_or_address = 0x7100'0000;  // in no buffer, not relocated (GPU-only)
+        }
+        return v;
+    }
+    bool sampler(const DescriptorHeap&, uint32_t, SamplerDesc*) const override { return false; }
+
+private:
+    const DescriptorHeap* heap_;
+};
+
+void test_table_cbv_in_no_buffer_binds_relocated_home() {
+    DescriptorHeapRegistry reg;
+    DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 16, true);
+    RootSignatureDesc rsd;
+    rsd.parameters.push_back(table({range(DescriptorRangeType::Cbv, 3, 0)}));
+    RootSignature rs;
+    CHECK(RootSignature::build(rsd, &rs).ok());
+    const ShaderBinding bindings[] = {
+        sb(3, DescriptorRangeType::Cbv, 0),
+        sb(4, DescriptorRangeType::Cbv, 1),
+        sb(5, DescriptorRangeType::Cbv, 2),
+    };
+    const BindGroupPlan plan = BindGroupPlan::build(rs, bindings, WebGpuStage::Vertex);
+    RootArgumentState st;
+    DescriptorHeap* bound[1] = {heap};
+    CHECK(st.set_descriptor_heaps(1, bound) == Status::Ok);
+    CHECK(st.set_root_signature(BindPoint::Graphics, &rs) == Status::Ok);
+    CHECK(st.set_descriptor_table(BindPoint::Graphics, 0, gpu_at(heap, 0)) == Status::Ok);
+
+    RelocatedCbvSource mem(heap);
+    BindGroupCache cache;
+    cache.set_slot_source(&mem);
+    BindGroupLookup g = cache.get_or_build(st, BindPoint::Graphics, plan, 1, test_resolver, nullptr);
+    CHECK(g.status == Status::Ok && g.bind_group != nullptr && g.bind_group->entries.size() == 3);
+    if (g.bind_group == nullptr || g.bind_group->entries.size() != 3) return;
+    const auto& e = g.bind_group->entries;
+    CHECK(e[0].kind == BindResourceKind::Buffer && e[0].resource_id == 70 && e[0].offset == 0x100 && e[0].size == 256);
+    CHECK(e[1].kind == BindResourceKind::Buffer && e[1].resource_id == 33 && e[1].offset == 0x300 && e[1].size == 256);
+    CHECK(e[1].view.first_element_or_address == 0x7000'0040);  // the VA stays (CB-indexed heap reads)
+    CHECK(e[2].kind == BindResourceKind::Null && e[2].resource_id == 0);
+}
+
 void test_sparse_table_runs_and_gap_isolation() {
     DescriptorHeapRegistry reg;
     DescriptorHeap* heap = make_heap(reg, DescriptorHeapType::CbvSrvUav, 64, true);
@@ -3654,6 +3720,7 @@ int main() {
     test_large_descriptor_range_intersections();
     test_large_sampler_range_intersections();
     test_sparse_table_runs_and_gap_isolation();
+    test_table_cbv_in_no_buffer_binds_relocated_home();
     test_content_equality_hit_promotion_and_non_dependent_slot_source();
     test_cb_indexed_indirection_key_dedup();
     test_end_epoch_lru_partial_eviction_and_entry_recycling();

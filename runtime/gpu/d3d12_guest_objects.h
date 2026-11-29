@@ -2074,6 +2074,10 @@ enum class Work : size_t {
     QueryResultsUnwritten,  // query results a resolve was asked for and could not write
     QueryPackets,           // begin / end / resolve packets for the consumer's query sets
     QueryResultsWritten,    // query results resolved into a buffer by the consumer
+    // Table CBV slots read from descriptor memory whose address is in no buffer, and those of them
+    // bound as a relocated uniform home (MemorySlotSource::view).
+    CbvSlotsUnresolved,
+    CbvSlotsRelocated,
     Count
 };
 // #1963: how flush_cpu_buffers picks what to compare on native builds. Index (default): only the

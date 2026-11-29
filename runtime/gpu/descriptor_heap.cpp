@@ -2026,6 +2026,12 @@ void translate_view(
             e->resource_id = res.resource_id;
             e->offset = res.offset;
             e->size = v.num_elements_or_size;
+        } else if (v.resource_id != 0) {
+            // A CBV at an address in no buffer, relocated by the slot source: its home.
+            e->kind = BindResourceKind::Buffer;
+            e->resource_id = v.resource_id;
+            e->offset = v.counter_offset_in_bytes;
+            e->size = v.num_elements_or_size;
         }
         return;
     }

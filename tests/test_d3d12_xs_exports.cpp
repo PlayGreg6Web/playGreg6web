@@ -6010,6 +6010,73 @@ void test_g51_slot70_address_only_buffer_view() {
     scene.release_all({heap});
 }
 
+// A table CBV V# whose address is in no ID3D12Resource (readable guest / GPU-alias memory: the 3D
+// scene's camera constants) reads from descriptor memory as a relocated uniform home holding its
+// bytes (it was bound null: the visibility pass read zero cameras); GPU-only memory stays null.
+void test_table_cbv_address_only_relocated() {
+    namespace hw = playgta6::gpu::gfx10;
+
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    const d3d::DescriptorSlotSource* source = dev->state_bridge().options().slot_source;
+    CHECK(source != nullptr);
+
+    std::vector<uint8_t> camera(256);
+    for (size_t i = 0; i < camera.size(); ++i) {
+        camera[i] = static_cast<uint8_t>(0x23u + i * 5u);
+    }
+    const uint64_t cpu_va = put_aligned(camera, 64);
+    const uint64_t gpu_alias_base = 0x0000'0001'D70A'0000ull;
+    const uint64_t gpu_va = gpu_alias_base + 0x40u;  // 16-byte aligned, as console CBVs are
+    dev->register_gpu_alias(gpu_alias_base, cpu_va - 0x40u, 0x10000u);
+
+    const uint64_t heap = fx.create(scene.device, Slot::CreateDescriptorHeap,
+                                    {I(put(dg::GuestDescriptorHeapDesc{0, 8, 1, 0}))}, dg::IID_ID3D12DescriptorHeap);
+    CHECK(heap != 0);
+    const auto* visible = host_object<dg::DescriptorHeap, dg::IDescriptorHeapHost>(heap)->heap();
+    const uint64_t cpu0 = visible->cpu_handle(0).ptr;
+
+    auto write_cbv = [&](uint32_t slot, uint64_t base) {
+        hw::BufferResource b{};
+        b.base = base;
+        b.stride = 16;
+        b.num_records = 16;  // 256 bytes
+        b.format = 77;       // a 32_32_32_32 buffer format (any valid one: classify_slot only needs a V#)
+        uint32_t words[8] = {};
+        hw::encode(b, words);
+        CHECK(hw::classify_slot(words) == hw::SlotContent::Buffer);
+        CHECK(com::write_guest(cpu0 + uint64_t{slot} * 32u, words, sizeof(words)));
+    };
+    write_cbv(2, gpu_va);
+    const size_t mark = fx.captured.size();
+    const d3d::ViewDescriptor v = source->view(*visible, 2, d3d::DescriptorRangeType::Cbv);
+    dev->submit(gpu::CommandEncoder{});
+    CHECK(v.kind == d3d::DescriptorKind::Cbv && v.first_element_or_address == gpu_va);
+    CHECK(v.resource_id != 0 && v.counter_offset_in_bytes % 256u == 0 && v.num_elements_or_size == camera.size());
+    const auto reads = dev->descriptor_slot_reads();
+    CHECK(reads[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::Ok)] == 1);
+    CHECK(reads[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::UnresolvedAddress)] == 0);
+    // The home is a uniform buffer and holds the CBV's bytes (refreshed at the next flush).
+    bool saw_uniform = false;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode == GpuOpcode::CreateBuffer) {
+            const auto cb = payload_as<GpuCreateBufferPayload>(p);
+            saw_uniform = saw_uniform || (cb.id == v.resource_id && (cb.usage_flags & GpuBufferUsage::Uniform) != 0);
+        }
+    }
+    CHECK(saw_uniform);
+
+    // GPU-only memory (no bytes to copy) still binds null and counts as unresolved.
+    write_cbv(3, 0x0000'0BAD'0000'0000ull);
+    const d3d::ViewDescriptor bad = source->view(*visible, 3, d3d::DescriptorRangeType::Cbv);
+    CHECK(bad.resource_id == 0);
+    CHECK(dev->descriptor_slot_reads()[0][static_cast<size_t>(playgta6::gpu::bridge::DecodeStatus::UnresolvedAddress)] == 1);
+
+    CHECK(t_balanced);
+    scene.release_all({heap});
+}
+
 // G53: Real Xbox Series compute .meta blobs store their 16-byte DXIL HASH digest at
 // meta.size() - 28 (e.g. offset 252 of 280, 316 of 344, 124 of 152), NOT on the graphics
 // kNativeDigestFirst + n * kNativeDigestStride grid. Verify Slot 67 and Slot 57 index the tail-28
@@ -10890,6 +10957,7 @@ int main() {
     test_texture_host_realloc_orders_with_other_submissions();
     test_g51_slot70_unaligned_buffer_views();
     test_g51_slot70_address_only_buffer_view();
+    test_table_cbv_address_only_relocated();
     test_g53_compute_meta_tail_28_digest_join();
     test_g54_copy_texture_region_x_slot85();
     test_g55_root_sig_layout_caps();
