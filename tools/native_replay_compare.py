@@ -94,7 +94,10 @@ def build_ref(ref, cache_dir, say=print):
     try:
         say(f"{ref} ({sha[:10]}): building pg6_native_exec (first time; Dawn is fetched at configure time)")
         tar = work / "src.tar"
-        tar.write_bytes(git("archive", "--format=tar", sha, "runtime", "tests"))
+        # third_party/dawn: the Dawn patches the runtime build applies (refs from before them have none).
+        has_patches = subprocess.run(["git", "-C", str(REPO_ROOT), "cat-file", "-e", f"{sha}:third_party/dawn"],
+                                     capture_output=True).returncode == 0
+        tar.write_bytes(git("archive", "--format=tar", sha, "runtime", "tests", *(["third_party/dawn"] if has_patches else [])))
         src = work / "src"
         src.mkdir()
         subprocess.run(["tar", "-xf", str(tar), "-C", str(src)], check=True)

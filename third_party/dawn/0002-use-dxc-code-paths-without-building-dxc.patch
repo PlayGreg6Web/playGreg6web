@@ -1,0 +1,49 @@
+Local patch to Dawn (BSD-3-Clause, https://dawn.googlesource.com/dawn) at the pinned commit
+7435fd87c506828e9b119c0052bfa19a8ba589c5; applied by third_party/dawn/patched_dawn.cmake.
+
+build: DAWN_USE_PREBUILT_DXC_RUNTIME keeps the DXC code paths without building DXC
+
+The official release packages are built with DAWN_USE_BUILT_DXC=ON, which turns on the D3D12
+DXC code paths (UseDXC by default, ShaderF16, Subgroups, ...) and builds DXC from source. Dawn
+only loads dxcompiler.dll at runtime (DynamicLib), and playgta6 ships the official DXC release
+DLLs next to every executable, so building DXC is not needed. With the new option the DXC
+subdirectory and the dxcompiler link are skipped; everything else matches DAWN_USE_BUILT_DXC=ON.
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3f89ef7d4..637257e80 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -162,6 +162,7 @@ option(DAWN_USE_X11 "Enable support for X11 surface" ${USE_X11})
+ option(DAWN_USE_GLFW "Enable compilation of the GLFW windowing utils" ${DAWN_SUPPORTS_GLFW_FOR_WINDOWING})
+ option(DAWN_USE_WINDOWS_UI "Enable support for Windows UI surface" ${USE_WINDOWS_UI})
+ option(DAWN_USE_BUILT_DXC "Enable building and using DXC by the D3D12 backend" OFF)
++option(DAWN_USE_PREBUILT_DXC_RUNTIME "With DAWN_USE_BUILT_DXC: keep the DXC code paths but do not build DXC; dxcompiler.dll is loaded at runtime from a DXC release" OFF)
+ option(DAWN_DXC_ENABLE_ASSERTS_IN_NDEBUG "Enable DXC asserts in non-debug builds" ON)
+ option(DAWN_USE_AGILITY_SDK "Enable building Dawn with the D3D12 Agility SDK" OFF)
+ option(DAWN_TARGET_MACOS "Manually link Apple core frameworks" ${TARGET_MACOS})
+diff --git a/src/dawn/native/CMakeLists.txt b/src/dawn/native/CMakeLists.txt
+index e0cb67c3c..e2f318568 100644
+--- a/src/dawn/native/CMakeLists.txt
++++ b/src/dawn/native/CMakeLists.txt
+@@ -1100,7 +1100,7 @@ endif ()
+ # doesn't see the dxcompiler and end up with unresolved linker errors.
+ # They happen because dxcompiler is declared a shared library and bundle_libraries
+ # doesn't work well with shared libs
+-if (DAWN_USE_BUILT_DXC)
++if (DAWN_USE_BUILT_DXC AND NOT DAWN_USE_PREBUILT_DXC_RUNTIME)
+     target_link_libraries(dawn_native PRIVATE dxcompiler)
+ endif()
+ 
+diff --git a/third_party/CMakeLists.txt b/third_party/CMakeLists.txt
+index bba2b8a43..29daa65b5 100644
+--- a/third_party/CMakeLists.txt
++++ b/third_party/CMakeLists.txt
+@@ -366,7 +366,7 @@ function(AddSubdirectoryDXC)
+     endif()
+ endfunction()
+ 
+-if (DAWN_USE_BUILT_DXC)
++if (DAWN_USE_BUILT_DXC AND NOT DAWN_USE_PREBUILT_DXC_RUNTIME)
+     AddSubdirectoryDXC()
+ endif()
+ 

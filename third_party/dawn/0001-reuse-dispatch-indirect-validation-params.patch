@@ -1,0 +1,70 @@
+Local patch to Dawn (BSD-3-Clause, https://dawn.googlesource.com/dawn) at the pinned commit
+7435fd87c506828e9b119c0052bfa19a8ba589c5; applied by runtime/CMakeLists.txt before Dawn is built.
+Could be upstreamed as is (upstream main has the same per-call allocation as of 2026-11).
+
+dawn::native: reuse the indirect dispatch validation params buffer
+
+ComputePassEncoder::TransformIndirectDispatchBuffer created a new 24-byte uniform buffer for
+every DispatchWorkgroupsIndirect (validation on, or @num_workgroups on D3D12). Uniform is not
+MapWrite, so mappedAtCreation also made a staging buffer: two placed resources plus a copy per
+dispatch. The params depend only on the device limit, the offset within the storage alignment
+and pipeline traits, and the buffer is never written after creation, so cache one buffer per
+distinct params value in the InternalPipelineStore. The validation dispatch, its bind group and
+the scratch output are unchanged, so validation behaviour is identical.
+
+diff --git a/src/dawn/native/ComputePassEncoder.cpp b/src/dawn/native/ComputePassEncoder.cpp
+index 963dfe388..e7ae9f62a 100644
+--- a/src/dawn/native/ComputePassEncoder.cpp
++++ b/src/dawn/native/ComputePassEncoder.cpp
+@@ -382,8 +382,24 @@ ComputePassEncoder::TransformIndirectDispatchBuffer(Ref<BufferBase> indirectBuff
+         params.linearIndexing = static_cast<uint32_t>(usesLinearIndexing);
+         params.overflowValue = overflowValue;
+ 
+-        DAWN_TRY_ASSIGN(uniformBuffer,
+-                        utils::CreateBufferFromData(device, wgpu::BufferUsage::Uniform, {params}));
++        const std::array<uint32_t, 6> key = {
++            params.maxComputeWorkgroupsPerDimension, params.clientOffsetInU32,
++            params.enableValidation,                 params.duplicateNumWorkgroups,
++            params.linearIndexing,                   params.overflowValue};
++        auto& cache = store->dispatchIndirectValidationParams;
++        auto it = cache.find(key);
++        if (it != cache.end()) {
++            uniformBuffer = it->second;
++        } else {
++            DAWN_TRY_ASSIGN(uniformBuffer, utils::CreateBufferFromData(
++                                               device, wgpu::BufferUsage::Uniform, {params}));
++            // The key space is small (offset within the alignment x pipeline traits); bound it
++            // anyway.
++            if (cache.size() >= 1024) {
++                cache.clear();
++            }
++            cache.emplace(key, uniformBuffer);
++        }
+     }
+ 
+     // Reserve space in the scratch buffer to hold the validated indirect params.
+diff --git a/src/dawn/native/InternalPipelineStore.h b/src/dawn/native/InternalPipelineStore.h
+index c95963f77..a03ef3df1 100644
+--- a/src/dawn/native/InternalPipelineStore.h
++++ b/src/dawn/native/InternalPipelineStore.h
+@@ -28,6 +28,8 @@
+ #ifndef SRC_DAWN_NATIVE_INTERNALPIPELINESTORE_H_
+ #define SRC_DAWN_NATIVE_INTERNALPIPELINESTORE_H_
+ 
++#include <array>
++#include <cstdint>
+ #include <utility>
+ 
+ #include "absl/container/flat_hash_map.h"
+@@ -78,6 +80,11 @@ struct InternalPipelineStore {
+     Ref<ComputePipelineBase> multiDrawValidationPipeline;
+     Ref<ComputePipelineBase> dispatchIndirectValidationPipeline;
+ 
++    // Uniform parameter buffers of the indirect dispatch validation, keyed by their contents.
++    // They are never written after creation, so every DispatchWorkgroupsIndirect with the same
++    // parameters shares one buffer instead of creating (and staging) a new one per call.
++    absl::flat_hash_map<std::array<uint32_t, 6>, Ref<BufferBase>> dispatchIndirectValidationParams;
++
+     // This is only for the metal backend.
+     // The object is a MultiDrawConverterPipeline that contains the pipeline and argument encoder
+     // for the metal backend's multi-draw converter compute pass.
