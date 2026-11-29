@@ -129,6 +129,29 @@ struct ArmTracker {
 };
 ArmTracker g_armed;
 
+// A thread that is already running its own code before the watch starts and waits for release()
+// before it runs `fn`. The watch arms a thread by setting its debug registers from outside; on a
+// thread that is still starting up (before its entry point ran) they do not stick even though the
+// arm job reports success, so the test threads are started first, armed while they wait, and
+// let go only once the watch reports them armed.
+class ParkedThread {
+public:
+    explicit ParkedThread(std::function<void()> fn)
+        : thread_([this, fn = std::move(fn)] {
+              state_ = 1;
+              while (state_.load() < 2) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+              fn();
+          }) {
+        while (state_.load() < 1) std::this_thread::yield();
+    }
+    void release() { state_ = 2; }
+    void join() { thread_.join(); }
+
+private:
+    std::atomic<int> state_{0};  // 1 = running, 2 = released
+    std::thread thread_;
+};
+
 uint64_t addr_of(volatile uint8_t* p) {
     return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
 }
@@ -148,24 +171,17 @@ void test_traps() {
     g_armed.reset();
     HwWatchTestHooks hooks;
     hooks.on_armed = g_armed.hook();
-    CHECK(start_hw_watch({lo, hi}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
-    std::thread writer([] {
-        const __m128i v = _mm_set_epi32(4, 3, 2, 1);
-        _mm_store_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(buf + 16)), v);  // one store, two slots
-        *reinterpret_cast<volatile uint64_t*>(buf + 16) = 5;  // two stores, one slot each
-        *reinterpret_cast<volatile uint64_t*>(buf + 24) = 6;
-        *reinterpret_cast<volatile uint64_t*>(buf + 32) = 7;  // not watched
-    });
-    // The writer may start before the re-arm thread saw it: give it a moment, then write again.
-    writer.join();
-    std::thread writer2([] {
+    ParkedThread writer([] {
         CHECK(g_armed.wait_armed(GetCurrentThreadId(), addr_of(buf + 16), addr_of(buf + 24)));
         const __m128i v = _mm_set_epi32(8, 7, 6, 5);
-        _mm_store_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(buf + 16)), v);
-        *reinterpret_cast<volatile uint64_t*>(buf + 16) = 9;
+        _mm_store_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(buf + 16)), v);  // one store, two slots
+        *reinterpret_cast<volatile uint64_t*>(buf + 16) = 9;  // two stores, one slot each
         *reinterpret_cast<volatile uint64_t*>(buf + 24) = 10;
+        *reinterpret_cast<volatile uint64_t*>(buf + 32) = 11;  // not watched
     });
-    writer2.join();
+    CHECK(start_hw_watch({lo, hi}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
+    writer.release();
+    writer.join();
     stop_hw_watch();
     std::ifstream in(path);
     std::stringstream ss;
@@ -198,8 +214,7 @@ void test_chain_moves() {
     g_armed.reset();
     HwWatchTestHooks hooks;
     hooks.on_armed = g_armed.hook();
-    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
-    std::thread worker([] {
+    ParkedThread worker([] {
         for (int i = 0; i < 3; ++i) {
             global = reinterpret_cast<uint64_t>(i == 0 ? obj_a : obj_b);
             // The store only traps once the watch has re-armed this thread onto the new object.
@@ -208,6 +223,8 @@ void test_chain_moves() {
             *reinterpret_cast<volatile uint64_t*>((i == 0 ? obj_b : obj_a) + 16) = 0x200 + i;  // not current
         }
     });
+    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
+    worker.release();
     worker.join();
     stop_hw_watch();
     std::ifstream in(path);
@@ -242,8 +259,7 @@ void test_chain_three_levels() {
     g_armed.reset();
     HwWatchTestHooks hooks;
     hooks.on_armed = g_armed.hook();
-    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
-    std::thread worker([] {
+    ParkedThread worker([] {
         global = reinterpret_cast<uint64_t>(manager);
         // manager + 0x910 still holds garbage: the slot sits on garbage + 0x50 until the frame is linked.
         CHECK(g_armed.wait_armed(GetCurrentThreadId(), (0x41821baac49ffab0ull + 0x50) & ~uint64_t{7}));
@@ -251,6 +267,8 @@ void test_chain_three_levels() {
         CHECK(g_armed.wait_armed(GetCurrentThreadId(), addr_of(frame + 0x50)));
         *reinterpret_cast<volatile uint64_t*>(frame + 0x50) = 0x77;
     });
+    CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
+    worker.release();
     worker.join();
     stop_hw_watch();
     std::ifstream in(path);
@@ -295,14 +313,15 @@ void test_slow_arm() {
     };
     g_armed.reset();
     hooks.on_armed = g_armed.hook();
+    ParkedThread fast([] {
+        CHECK(g_armed.wait_armed(GetCurrentThreadId(), addr_of(buf + 8)));
+        *reinterpret_cast<volatile uint64_t*>(buf + 8) = 0x52;
+    });
     CHECK(start_hw_watch({w}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
     // The slow job is in flight once the helper reached it; the fast thread must still get armed.
     for (int i = 0; i < 10000 && slow_jobs.load() == 0; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     CHECK(slow_jobs.load() == 1);
-    std::thread fast([] {
-        CHECK(g_armed.wait_armed(GetCurrentThreadId(), addr_of(buf + 8)));
-        *reinterpret_cast<volatile uint64_t*>(buf + 8) = 0x52;
-    });
+    fast.release();
     fast.join();
     CHECK(g_armed.wait_armed(slow_tid.load(), addr_of(buf + 8)));  // the slow job landed
     phase = 1;
