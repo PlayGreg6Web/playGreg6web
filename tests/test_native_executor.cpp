@@ -5916,9 +5916,12 @@ void test_dump_targets() {
 }
 
 // PresentX plane composition (gpu::d3d12_guest::emit_present_plane_blit, the canvas pass of Device::present):
-// a 4x-canvas-sized base plane under a smaller transparent overlay shows the base; a half-covering
-// premultiplied overlay blends over it; an opaque overlay (plane 0) is on top; a base texture re-created
-// under the same id at another size gets a fresh bind group, and the canvas shows the new contents.
+// in Xbox GDK PresentX Z-order, plane 0 is the bottom/base plane (drawn opaque first with canvas alpha
+// preserved at 1.0) and plane 1 is the top premultiplied-alpha overlay blended over it. Verifies:
+// transparent overlay shows base; premultiplied UI overlay (including over an opaque A=1.0 calibration base
+// and over a transparent-black A=0.0 menu base) is preserved on top with canvas A=1.0; opaque overlay covers
+// base; recreating the base texture under the same id at another size refreshes its bind group; skipped
+// plane 0 promotes plane 1 to the opaque base.
 // Every pixel of the last frame is (r, g, b, a) within tol, whichever 8-bit canvas format it has.
 bool canvas_near(NativeExecutor& ex, uint8_t r, uint8_t g, uint8_t b, uint8_t a, int tol = 1) {
     FrameImage img;
@@ -5960,51 +5963,73 @@ void test_present_plane_composition() {
     gpu::d3d12_guest::PresentBlitCache cache;
     uint32_t next_id = 9710;
     const std::function<uint32_t()> alloc = [&] { return next_id++; };
-    PresentPlaneSource planes[2];  // PresentX order: plane 0 (the overlay) on top of plane 1 (the base)
-    planes[0] = {kOverlay, Fmt::Rgba8Unorm, kW / 2, kH / 2};
-    planes[1] = {kBase, Fmt::Rgba8Unorm, kW * 4, kH * 4};
-    auto frame = [&](float br, float bg, float bb, float ov_r, float ov_a, std::vector<PresentPlaneDraw>* draws) {
+    PresentPlaneSource planes[2];  // Xbox GDK PresentX Z-order: plane 0 (base) under plane 1 (overlay)
+    planes[0] = {kBase, Fmt::Rgba8Unorm, kW * 4, kH * 4};
+    planes[1] = {kOverlay, Fmt::Rgba8Unorm, kW / 2, kH / 2};
+    auto frame_rgba = [&](float br, float bg, float bb, float ba, float ov_r, float ov_g, float ov_b, float ov_a,
+                          std::span<const PresentPlaneSource> src_planes, std::vector<PresentPlaneDraw>* draws) {
         gpu::CommandEncoder e;
         e.begin_frame();
-        end_pass(e, texture_pass(kBase, br, bg, bb, 1.0f));
-        end_pass(e, texture_pass(kOverlay, ov_r, 0.0f, 0.0f, ov_a));
-        const uint32_t n = gpu::d3d12_guest::emit_present_plane_blit(cache, planes, alloc, e, draws);
+        end_pass(e, texture_pass(kBase, br, bg, bb, ba));
+        end_pass(e, texture_pass(kOverlay, ov_r, ov_g, ov_b, ov_a));
+        const uint32_t n = gpu::d3d12_guest::emit_present_plane_blit(cache, src_planes, alloc, e, draws);
         e.present();
         run(ex, e);
         ex.wait_idle();
         return n;
+    };
+    auto frame = [&](float br, float bg, float bb, float ov_r, float ov_a, std::vector<PresentPlaneDraw>* draws) {
+        return frame_rgba(br, bg, bb, 1.0f, ov_r, 0.0f, 0.0f, ov_a, planes, draws);
     };
     gpu::CommandEncoder setup;
     emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(kBase, kW * 4, kH * 4, kUsage, 22)));      // rgba8unorm
     emit(setup, GpuOpcode::CreateTexture2, bytes_of(texture2(kOverlay, kW / 2, kH / 2, kUsage, 22)));  // rgba8unorm
     run(ex, setup);
 
-    // Transparent overlay: the base plane's colour (51, 102, 204), drawn opaque, then the overlay blended.
+    // Transparent overlay (plane 1): the base plane (plane 0) colour (51, 102, 204), drawn opaque, then overlay blended.
     std::vector<PresentPlaneDraw> draws;
     CHECK(frame(0.2f, 0.4f, 0.8f, 0.0f, 0.0f, &draws) == 2);
     CHECK(draws.size() == 2 && draws[0].texture_id == kBase && !draws[0].blended && draws[1].texture_id == kOverlay &&
           draws[1].blended && draws[0].width == kW * 4 && draws[0].format == Fmt::Rgba8Unorm);
     CHECK(canvas_near(ex, 51, 102, 204, 255));
-    // A premultiplied 40% red overlay: 0.4 + 0.2 * 0.6 = 0.52 red, the rest scaled by 0.6.
+    // A premultiplied 40% red overlay (plane 1): 0.4 + 0.2 * 0.6 = 0.52 red, the rest scaled by 0.6.
     CHECK(frame(0.2f, 0.4f, 0.8f, 0.4f, 0.4f, nullptr) == 2);
     CHECK(canvas_near(ex, 133, 61, 122, 255, 2));
-    // An opaque overlay covers the base.
+    // Brightness Calibration regression: opaque A=1.0 base scene on planes[0] + premultiplied UI text/slider on
+    // planes[1] must blend UI ON TOP of the opaque base (0.8 + 0.5*0.2 = 0.9, 0.6 + 0.1 = 0.7, 0.2 + 0.1 = 0.3),
+    // never erased by planes[0].
+    CHECK(frame_rgba(0.5f, 0.5f, 0.5f, 1.0f, 0.8f, 0.6f, 0.2f, 0.8f, planes, nullptr) == 2);
+    CHECK(canvas_near(ex, 230, 179, 77, 255, 2));
+    // Menu screen regression: cleared transparent black planes[0] (0,0,0,0) under premultiplied UI planes[1]
+    // preserves UI RGB and keeps canvas alpha at 255 via base-plane RGB write mask.
+    CHECK(frame_rgba(0.0f, 0.0f, 0.0f, 0.0f, 0.6f, 0.8f, 0.4f, 0.8f, planes, nullptr) == 2);
+    CHECK(canvas_near(ex, 153, 204, 102, 255, 2));
+    // Base plane with A=0.0 under transparent overlay keeps base RGB and forces canvas alpha to 255.
+    CHECK(frame_rgba(0.2f, 0.4f, 0.8f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, planes, nullptr) == 2);
+    CHECK(canvas_near(ex, 51, 102, 204, 255, 2));
+    // An opaque overlay (plane 1) covers the base (plane 0).
     CHECK(frame(0.2f, 0.4f, 0.8f, 1.0f, 1.0f, nullptr) == 2);
     CHECK(canvas_near(ex, 255, 0, 0, 255));
     const size_t groups = cache.groups.size();
 
-    // The base texture re-created under its id at another size: a new bind group, the new contents shown.
+    // The base texture (plane 0) re-created under its id at another size: a new bind group, the new contents shown.
     gpu::CommandEncoder recreate;
     emit(recreate, GpuOpcode::CreateTexture2, bytes_of(texture2(kBase, kW * 2, kH * 2, kUsage, 22)));
     run(ex, recreate);
-    planes[1].width = kW * 2;
-    planes[1].height = kH * 2;
+    planes[0].width = kW * 2;
+    planes[0].height = kH * 2;
     const uint32_t old_group = draws[0].bind_group;
     draws.clear();
     CHECK(frame(0.0f, 1.0f, 0.0f, 0.0f, 0.0f, &draws) == 2);
     CHECK(draws.size() == 2 && draws[0].bind_group != old_group && draws[0].width == kW * 2);
     CHECK(cache.retired.size() == 1 && cache.retired[0] == old_group && cache.groups.size() == groups);
     CHECK(canvas_near(ex, 0, 255, 0, 255));
+    // Empty/unblittable plane 0 promotes plane 1 to bottom opaque draw (still forces canvas alpha 255).
+    const PresentPlaneSource sparse[2] = {{0, Fmt::Rgba8Unorm, 1, 1}, planes[1]};
+    draws.clear();
+    CHECK(frame_rgba(0.0f, 0.0f, 0.0f, 0.0f, 0.6f, 0.2f, 0.8f, 0.5f, sparse, &draws) == 1);
+    CHECK(draws.size() == 1 && draws[0].texture_id == kOverlay && !draws[0].blended);
+    CHECK(canvas_near(ex, 153, 51, 204, 255, 2));
     // Not drawable (no texture, an unfilterable format): nothing composited, no packets.
     const PresentPlaneSource none[2] = {{0, Fmt::Rgba8Unorm, 1, 1}, {kBase, Fmt::R32Float, kW, kH}};
     gpu::CommandEncoder empty;

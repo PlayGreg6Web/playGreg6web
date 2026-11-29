@@ -7588,9 +7588,9 @@ void test_view_format_color_fidelity_and_bc_subresource_extents() {
                                                                 dg::Resource::Placement{}, 0u);
             CHECK(plane_srgb && plane_srgb->initialize() && plane_unorm && plane_unorm->initialize());
 
-            // Case 1: top = UNORM, bottom = sRGB -> canvas is sRGB, top UNORM plane viewed as Rgba8UnormSrgb.
+            // Case 1: bottom = sRGB (plane 0), top = UNORM (plane 1) -> canvas is sRGB, top UNORM plane viewed as Rgba8UnormSrgb.
             stream.clear();
-            const uint32_t planes1[2] = {plane_unorm->id(), plane_srgb->id()};
+            const uint32_t planes1[2] = {plane_srgb->id(), plane_unorm->id()};
             CHECK(device->present(planes1) == 2u);
             uint8_t top_unorm_view = 0xFFu, bottom_srgb_view = 0xFFu;
             for (const Packet& pk : decode_raw_stream(stream)) {
@@ -7603,9 +7603,9 @@ void test_view_format_color_fidelity_and_bc_subresource_extents() {
             CHECK(bottom_srgb_view == 0u);
             CHECK(top_unorm_view == static_cast<uint8_t>(F::Rgba8UnormSrgb));
 
-            // Case 2: top = sRGB, bottom = UNORM -> canvas is UNORM, top sRGB plane viewed as Rgba8Unorm.
+            // Case 2: bottom = UNORM (plane 0), top = sRGB (plane 1) -> canvas is UNORM, top sRGB plane viewed as Rgba8Unorm.
             stream.clear();
-            const uint32_t planes2[2] = {plane_srgb->id(), plane_unorm->id()};
+            const uint32_t planes2[2] = {plane_unorm->id(), plane_srgb->id()};
             CHECK(device->present(planes2) == 2u);
             uint8_t top_srgb_view = 0xFFu, bottom_unorm_view = 0xFFu;
             for (const Packet& pk : decode_raw_stream(stream)) {

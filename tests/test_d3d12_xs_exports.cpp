@@ -3026,13 +3026,13 @@ void test_present_alternating_back_buffers() {
     CHECK(counter(dev, dg::xbox::Counter::PresentPlanesDrawn) == 4);
     CHECK(!object_of<dg::Resource>(scene.rt)->is_back_buffer() && !object_of<dg::Resource>(rt2)->is_back_buffer());
 
-    // Two planes (this title: a 1080p overlay as plane 0 over the 4K scene as plane 1): one canvas
-    // pass in the bottom plane's format, the scene drawn opaque, then the overlay blended
-    // (premultiplied alpha) on top.
+    // Two planes in Xbox GDK PresentX Z-order (base scene as plane 0 under premultiplied UI overlay
+    // as plane 1): one canvas pass in plane 0's format, the scene drawn opaque (RGB write mask 0x7
+    // keeping canvas alpha 1.0), then the overlay blended (premultiplied alpha) on top.
     {
         const uint64_t overlay = committed(fx, scene.device, 1, texture_desc(32, 32, 28, 1), 4);  // R8G8B8A8_UNORM
         const uint32_t overlay_id = object_of<dg::Resource>(overlay)->id();
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{overlay, scene.rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{scene.rt, overlay}.data(), 16);
         dg::xbox::GuestPresentPlaneX planes[2] = {};
         for (uint32_t i = 0; i < 2; ++i) {
             planes[i].Token = 7;
@@ -3056,14 +3056,14 @@ void test_present_alternating_back_buffers() {
             }
             return 0u;
         };
-        auto blended = [&](const Packet* set_pipeline) {
+        auto color_target_of = [&](const Packet* set_pipeline) {
             const uint32_t id = payload_as<GpuSetPipelinePayload>(*set_pipeline).pipeline_id;
             for (const Packet& c : all) {
                 if (c.opcode == GpuOpcode::CreateRenderPipeline2 && payload_as<GpuCreateRenderPipeline2Payload>(c).id == id) {
-                    return payload_as<GpuCreateRenderPipeline2Payload>(c).key.color_targets[0].blend_enabled != 0;
+                    return payload_as<GpuCreateRenderPipeline2Payload>(c).key.color_targets[0];
                 }
             }
-            return false;
+            return GpuColorTargetKey{};
         };
         const Packet* set0 = find_op(ps2, GpuOpcode::SetBindGroup2, 0);
         const Packet* set1 = find_op(ps2, GpuOpcode::SetBindGroup2, 1);
@@ -3072,7 +3072,10 @@ void test_present_alternating_back_buffers() {
         CHECK(set0 != nullptr && set1 != nullptr && pipe0 != nullptr && pipe1 != nullptr);
         if (set0 != nullptr && set1 != nullptr && pipe0 != nullptr && pipe1 != nullptr) {
             CHECK(texture_of(set0) == ids[0] && texture_of(set1) == overlay_id);
-            CHECK(!blended(pipe0) && blended(pipe1));
+            const GpuColorTargetKey ct0 = color_target_of(pipe0);
+            const GpuColorTargetKey ct1 = color_target_of(pipe1);
+            CHECK(ct0.blend_enabled == 0 && ct0.write_mask == 0x7);
+            CHECK(ct1.blend_enabled != 0 && ct1.write_mask == 0xF);
         }
         CHECK(counter(dev, dg::xbox::Counter::PresentPlanesDrawn) == 6);
         fx.vcall(overlay, Slot::Release);
@@ -9674,9 +9677,9 @@ void test_xbox_presentx_color_space_and_planes() {
         CHECK(counter(dev, xb::Counter::PresentPlanesDrawn) == 1);
     }
 
-    // 2b) Multi-plane mixed sRGB overlay (plane 0) over B8G8R8A8_UNORM scene (plane 1):
+    // 2b) Multi-plane B8G8R8A8_UNORM scene base (plane 0) under mixed sRGB overlay (plane 1):
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{srgb_rt, scene.rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{scene.rt, srgb_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         for (uint32_t i = 0; i < 2; ++i) {
             planes[i].Token = 2;
@@ -9690,7 +9693,7 @@ void test_xbox_presentx_color_space_and_planes() {
         const Packet* pass = find_op(ps, GpuOpcode::BeginRenderPass);
         CHECK(pass != nullptr && count_op(ps, GpuOpcode::Draw) == 2);
         if (pass != nullptr) {
-            // Bottom plane (scene.rt, B8G8R8A8_UNORM) picks direct non-sRGB Bgra8Unorm canvas.
+            // Bottom plane (planes[0] = scene.rt, B8G8R8A8_UNORM) picks direct non-sRGB Bgra8Unorm canvas.
             CHECK(payload_as<GpuBeginRenderPassPayload>(*pass).color[0].view.format ==
                   static_cast<uint8_t>(F::Bgra8Unorm));
         }
@@ -9778,9 +9781,13 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
     const uint64_t hdr10_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 24, 1), 4);   // R10G10B10A2_UNORM
     const uint64_t rgba8_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 28, 1), 4);   // R8G8B8A8_UNORM
     const uint64_t bgrx8_rt = committed(fx, scene.device, 1, texture_desc(64, 64, 88, 1), 4);   // B8G8R8X8_UNORM
+    const uint64_t calib_rt = committed(fx, scene.device, 1, texture_desc(128, 72, 28, 1), 4);  // 1080p-aspect calibration base
+    const uint64_t ui_4k_rt = committed(fx, scene.device, 1, texture_desc(256, 144, 28, 1), 4); // 4K-aspect Scaleform UI overlay
+    const uint64_t calib_srgb_rt = committed(fx, scene.device, 1, texture_desc(128, 72, 29, 1), 4);  // R8G8B8A8_UNORM_SRGB
 
     std::unordered_map<uint32_t, std::string> shaders;
     std::unordered_map<uint32_t, GpuCreateRenderPipeline2Payload> pipelines;
+    std::unordered_map<uint32_t, uint32_t> bind_group_textures;
     auto ingest_packets = [&](const std::vector<Packet>& ps) {
         for (const Packet& p : ps) {
             if (p.opcode == GpuOpcode::CreateShaderModule && p.payload.size() > sizeof(GpuCreateShaderModulePayload)) {
@@ -9792,6 +9799,11 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
                        p.payload.size() >= sizeof(GpuCreateRenderPipeline2Payload)) {
                 const auto pl = payload_as<GpuCreateRenderPipeline2Payload>(p);
                 pipelines[pl.id] = pl;
+            } else if (p.opcode == GpuOpcode::CreateBindGroup2 &&
+                       p.payload.size() >= sizeof(GpuCreateBindGroup2Payload) + sizeof(GpuBindGroupEntry2)) {
+                const auto bg = payload_as<GpuCreateBindGroup2Payload>(p);
+                const auto entry0 = payload_as<GpuBindGroupEntry2>(p, sizeof(GpuCreateBindGroup2Payload));
+                bind_group_textures[bg.id] = entry0.resource_id;
             }
         }
     };
@@ -9807,10 +9819,23 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
         return out;
     };
+    auto draw_textures = [&](const std::vector<Packet>& ps) {
+        std::vector<uint32_t> out;
+        uint32_t current_bg = 0;
+        for (const Packet& p : ps) {
+            if (p.opcode == GpuOpcode::SetBindGroup2) {
+                current_bg = payload_as<GpuSetBindGroup2Payload>(p).bind_group_id;
+            } else if (p.opcode == GpuOpcode::Draw) {
+                const auto it = bind_group_textures.find(current_bg);
+                out.push_back(it != bind_group_textures.end() ? it->second : 0u);
+            }
+        }
+        return out;
+    };
 
-    // 1) Multi-plane: blended linear RGBA8 overlay (plane 0, k == 1) over scRGB FP16 base (plane 1, k == 0).
+    // 1) Multi-plane: scRGB FP16 base (plane 0, k == 0) under blended linear RGBA8 overlay (plane 1, k == 1).
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{rgba8_rt, fp16_rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{fp16_rt, rgba8_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 1;
         planes[0].ResourceCount = 1;
@@ -9827,38 +9852,41 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         const auto ps = packets_since(fx, mark);
         ingest_packets(ps);
         const auto draws = draw_pipelines(ps);
-        CHECK(draws.size() == 2);
-        if (draws.size() == 2) {
+        const auto texs = draw_textures(ps);
+        CHECK(draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(fp16_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(rgba8_rt)->id());
             const auto& base_pl = pipelines.at(draws[0]);
             const auto& overlay_pl = pipelines.at(draws[1]);
             const std::string& base_fs = shaders.at(base_pl.fs_module_id);
             const std::string& overlay_fs = shaders.at(overlay_pl.fs_module_id);
 
-            // Base plane (k == 0): unblended, opaque_alpha=true (no a <= 1e-5 blackout).
+            // Base plane (planes[0], k == 0): unblended, opaque_alpha=true (no a <= 1e-5 blackout).
             CHECK(base_pl.key.color_targets[0].blend_enabled == 0);
             CHECK(base_fs.find("return vec4<f32>(convert_rgb(c.rgb), 1.0);") != std::string::npos);
             CHECK(base_fs.find("a <= 1e-5") == std::string::npos);
 
-            // Overlay plane (k == 1): blended, opaque_alpha=false (preserves alpha compositing).
+            // Overlay plane (planes[1], k == 1): blended, opaque_alpha=false (preserves alpha compositing).
             CHECK(overlay_pl.key.color_targets[0].blend_enabled == 1);
             CHECK(overlay_fs.find("a <= 1e-5") != std::string::npos);
             CHECK(overlay_fs.find("convert_rgb(c.rgb / a) * a") != std::string::npos);
         }
     }
 
-    // 2) Multi-plane: blended XRGB overlay (plane 0, k == 1) over HDR10 PQ base (plane 1, k == 0).
+    // 2) Multi-plane: HDR10 PQ base (plane 0, k == 0) under blended XRGB overlay (plane 1, k == 1).
     //    Both must use opaque_alpha=true (base because k == 0, overlay because B8G8R8X8 has no alpha).
     {
-        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{bgrx8_rt, hdr10_rt}.data(), 16);
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{hdr10_rt, bgrx8_rt}.data(), 16);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 2;
         planes[0].ResourceCount = 1;
         planes[0].ppResources = slots;
-        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
+        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG2084NoneP2020);
         planes[1].Token = 2;
         planes[1].ResourceCount = 1;
         planes[1].ppResources = slots + 8;
-        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG2084NoneP2020);
+        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
 
         const size_t mark = fx.captured.size();
         CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
@@ -9866,8 +9894,11 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         const auto ps = packets_since(fx, mark);
         ingest_packets(ps);
         const auto draws = draw_pipelines(ps);
-        CHECK(draws.size() == 2);
-        if (draws.size() == 2) {
+        const auto texs = draw_textures(ps);
+        CHECK(draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(hdr10_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(bgrx8_rt)->id());
             const auto& base_pl = pipelines.at(draws[0]);
             const auto& overlay_pl = pipelines.at(draws[1]);
             const std::string& base_fs = shaders.at(base_pl.fs_module_id);
@@ -9884,18 +9915,18 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
     }
 
-    // 3) Defensive guard when a lower guest plane is missing/skipped: plane 0 was classified with
-    //    is_overlay=true (plan.opaque_alpha == false), yet becomes order[0] (k == 0, !blended) in
-    //    emit_color_managed_present_planes and must still force opaque_alpha=true.
+    // 3) Defensive guard when the lower guest plane (plane 0) is missing/skipped: plane 1 was
+    //    classified with is_overlay=true (plan.opaque_alpha == false), yet becomes order[0]
+    //    (k == 0, !blended) in emit_color_managed_present_planes and must still force opaque_alpha=true.
     {
         const uint64_t slot = put<uint64_t>(rgba8_rt);
         xb::GuestPresentPlaneX planes[2] = {};
         planes[0].Token = 3;
-        planes[0].ResourceCount = 1;
-        planes[0].ppResources = slot;
-        planes[0].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
+        planes[0].ResourceCount = 0;  // skipped lower base plane
         planes[1].Token = 3;
-        planes[1].ResourceCount = 0;  // skipped lower plane
+        planes[1].ResourceCount = 1;
+        planes[1].ppResources = slot;
+        planes[1].ColorSpace = static_cast<uint32_t>(CS::RgbFullG10NoneP709);
 
         const size_t mark = fx.captured.size();
         CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
@@ -9913,8 +9944,71 @@ void test_xbox_presentx_base_plane_opaque_alpha() {
         }
     }
 
+    // 4) Brightness Calibration + Scaleform UI regression:
+    //    4a) Plain 2-plane PresentX: planes[0] = 1080p calibration scene (R8G8B8A8_UNORM),
+    //        planes[1] = 4K Scaleform UI overlay (R8G8B8A8_UNORM). Calibration base draws first
+    //        (unblended, write_mask 0x7), then UI overlay blends premultiplied alpha ON TOP.
+    {
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{calib_rt, ui_4k_rt}.data(), 16);
+        xb::GuestPresentPlaneX planes[2] = {};
+        for (uint32_t i = 0; i < 2; ++i) {
+            planes[i].Token = 4;
+            planes[i].ResourceCount = 1;
+            planes[i].ppResources = slots + 8 * i;
+        }
+        const size_t mark = fx.captured.size();
+        CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
+                          {I(2), I(put_bytes(planes, sizeof(planes))), I(immediate_params)})) == 0);
+        const auto ps = packets_since(fx, mark);
+        ingest_packets(ps);
+        const auto draws = draw_pipelines(ps);
+        const auto texs = draw_textures(ps);
+        CHECK(count_op(ps, GpuOpcode::BeginRenderPass) == 1 && draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(calib_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(ui_4k_rt)->id());
+            const auto& base_ct = pipelines.at(draws[0]).key.color_targets[0];
+            const auto& ui_ct = pipelines.at(draws[1]).key.color_targets[0];
+            CHECK(base_ct.blend_enabled == 0 && base_ct.write_mask == 0x7);
+            CHECK(ui_ct.blend_enabled == 1 && ui_ct.write_mask == 0xF);
+            CHECK(ui_ct.color.src_factor == static_cast<uint8_t>(playgta6::gpu::pso::WgpuBlendFactor::One));
+            CHECK(ui_ct.color.dst_factor == static_cast<uint8_t>(playgta6::gpu::pso::WgpuBlendFactor::OneMinusSrcAlpha));
+        }
+    }
+
+    //    4b) Color-managed 2-plane PresentX: planes[0] = sRGB calibration base, planes[1] = RGBA8 UI overlay.
+    {
+        const uint64_t slots = put_bytes(std::array<uint64_t, 2>{calib_srgb_rt, ui_4k_rt}.data(), 16);
+        xb::GuestPresentPlaneX planes[2] = {};
+        for (uint32_t i = 0; i < 2; ++i) {
+            planes[i].Token = 5;
+            planes[i].ResourceCount = 1;
+            planes[i].ppResources = slots + 8 * i;
+        }
+        const size_t mark = fx.captured.size();
+        CHECK(hr(fx.vcall(scene.queue, Slot::PresentX,
+                          {I(2), I(put_bytes(planes, sizeof(planes))), I(immediate_params)})) == 0);
+        const auto ps = packets_since(fx, mark);
+        ingest_packets(ps);
+        const auto draws = draw_pipelines(ps);
+        const auto texs = draw_textures(ps);
+        CHECK(count_op(ps, GpuOpcode::BeginRenderPass) == 1 && draws.size() == 2 && texs.size() == 2);
+        if (draws.size() == 2 && texs.size() == 2) {
+            CHECK(texs[0] == object_of<dg::Resource>(calib_srgb_rt)->id());
+            CHECK(texs[1] == object_of<dg::Resource>(ui_4k_rt)->id());
+            const auto& base_pl = pipelines.at(draws[0]);
+            const auto& ui_pl = pipelines.at(draws[1]);
+            const std::string& base_fs = shaders.at(base_pl.fs_module_id);
+            const std::string& ui_fs = shaders.at(ui_pl.fs_module_id);
+            CHECK(base_pl.key.color_targets[0].blend_enabled == 0);
+            CHECK(base_fs.find("return vec4<f32>(c.rgb, 1.0);") != std::string::npos);
+            CHECK(ui_pl.key.color_targets[0].blend_enabled == 1);
+            CHECK(ui_fs.find("return textureSampleLevel(src, smp, uv, 0.0);") != std::string::npos);
+        }
+    }
+
     CHECK(t_balanced);
-    scene.release_all({fp16_rt, hdr10_rt, rgba8_rt, bgrx8_rt});
+    scene.release_all({fp16_rt, hdr10_rt, rgba8_rt, bgrx8_rt, calib_rt, ui_4k_rt, calib_srgb_rt});
 }
 
 // #1963: native CPU-visible buffers and relocated uniform ranges are flushed from the OS write
