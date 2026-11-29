@@ -18,6 +18,7 @@
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/clear_model.h"
+#include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/adapter_model.h"
 #include "gpu/native_exec/binding_fit_model.h"
 #include "gpu/native_exec/error_scope_model.h"
@@ -1755,6 +1756,35 @@ void test_gpu_stall_watch() {
     CHECK(gpu_stall_threshold_ns("x") == kDefaultGpuStallNs);
     CHECK(gpu_stall_threshold_ns("-1") == kDefaultGpuStallNs);
 }
+void test_dispatch_watch() {
+    std::string rest, err;
+    std::vector<uint64_t> hs;
+    CHECK(take_dispatch_watch("0x1000-0x2000, cs:0x694fe11e60e62233,textures:64x64,cs:ab", &rest, &hs, &err));
+    CHECK(rest == "0x1000-0x2000,textures:64x64");
+    CHECK(hs.size() == 2 && hs[0] == 0x694fe11e60e62233ull && hs[1] == 0xab);
+    hs.clear();
+    CHECK(take_dispatch_watch("cs:0x1", &rest, &hs, &err) && rest.empty() && hs.size() == 1);
+    CHECK(!take_dispatch_watch("cs:zz", &rest, &hs, &err) && !err.empty());
+    CHECK(!take_dispatch_watch("cs:", &rest, &hs, &err));
+    // A dynamic offset adds to the entry's offset; a static entry (or a missing rank) keeps it.
+    const std::vector<uint32_t> dyn = {256, 512};
+    CHECK(watch_bound_offset(64, -1, dyn) == 64);
+    CHECK(watch_bound_offset(64, 1, dyn) == 576);
+    CHECK(watch_bound_offset(64, 2, dyn) == 64);
+    // Copies stay inside the buffer, 4-byte aligned, at most the cap.
+    WatchCopy c;
+    CHECK(watch_copy_range(1024, 256, 80, 4096, &c) && c.offset == 256 && c.size == 80);
+    CHECK(watch_copy_range(1024, 1000, 80, 4096, &c) && c.offset == 1000 && c.size == 24);
+    CHECK(watch_copy_range(1 << 20, 0, 1 << 20, 4096, &c) && c.size == 4096);
+    CHECK(watch_copy_range(1024, 6, 10, 4096, &c) && c.offset == 4 && c.size == 12);
+    CHECK(!watch_copy_range(1024, 1024, 16, 4096, &c));
+    CHECK(!watch_copy_range(1024, 0, 0, 4096, &c));
+    CHECK(!watch_copy_range(2, 0, 2, 4096, &c));
+    const uint8_t words[12] = {4, 0, 0, 0, 1, 0, 0, 0, 0xff, 0xff, 0x3f, 0};
+    CHECK(watch_words(words, 12, 8) == " w=4 1 3fffff");
+    CHECK(watch_words(words, 12, 2) == " w=4 1 ...");
+    CHECK(watch_fnv1a(words, 12) != watch_fnv1a(words, 8));
+}
 void test_clear_model() {
     // 8x8 rgba8 with 4 mips, nothing written: every texel of every mip, one copy per mip.
     ClearGeometry g;
@@ -2377,6 +2407,7 @@ int main() {
     test_view_alias_model();
     test_clear_model();
     test_gpu_stall_watch();
+    test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();
     test_binding_access_model();

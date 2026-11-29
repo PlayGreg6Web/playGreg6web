@@ -46,6 +46,7 @@
 #include "gpu/native_exec/window_script.h"
 #include "gpu/native_exec/blob_cache.h"
 #include "gpu/native_exec/clear_model.h"
+#include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/binding_fit_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/error_scope_model.h"
@@ -8808,6 +8809,15 @@ struct NativeExecutor::Impl {
             s.track_submit(done.size());
             done.clear();
         }
+        // Outside a pass: everything encoded so far is submitted now; encoding goes on in a new encoder.
+        void submit_now() {
+            done.push_back(enc.Finish());
+            enc = s.device.CreateCommandEncoder();
+            for (wgpu::CommandBuffer& cb : done) s.queue.Submit(1, &cb);
+            s.stats.command_buffers += done.size();
+            s.track_submit(done.size());
+            done.clear();
+        }
         // Finishes the last command buffer and submits every one in encode order (one Submit each: Dawn
         // rejects a whole Submit when any buffer in it is invalid).
         void submit() {
@@ -9402,7 +9412,9 @@ struct NativeExecutor::Impl {
                 return;
             }
             if (in->kind == 2) {
-                if (dispatch_pipeline_skipped(e) || !prepare_dispatch(e)) return;
+                if (dispatch_pipeline_skipped(e)) return;
+                if (!options.watch_dispatch.empty()) watch_dispatch_call(e, &it->second.buffer, in->offset, nullptr, nullptr);
+                if (!prepare_dispatch(e)) return;
                 e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
                 ++stats.dispatches;
                 ++sub_indirect;
@@ -9466,6 +9478,10 @@ struct NativeExecutor::Impl {
                 z = std::min(z, max_workgroups_per_dim);
             }
             if (clamp_dispatch_groups(&x, &y, &z)) ++stats.dispatches_clamped;
+            if (!options.watch_dispatch.empty()) {
+                const uint32_t want[3] = {dc->x, dc->y, dc->z}, got[3] = {x, y, z};
+                watch_dispatch_call(e, nullptr, 0, want, got);
+            }
             if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
@@ -11272,6 +11288,112 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         return false;
     }
+    // Dispatch watch (dispatch_watch_model.h): logs a watched compute shader's dispatch with its arguments and
+    // the buffers its groups bind, read back right before it. The pass ends here, the copies follow in the same
+    // encoder, everything so far is submitted and waited for, and the pass continues with the same state.
+    std::unordered_map<uint64_t, uint64_t> watch_calls;       // compute hash -> dispatches seen
+    std::unordered_map<std::string, uint64_t> watch_digests;  // "<hash> <binding label>" -> last read-back digest
+    uint32_t watch_buffer_id(const wgpu::Buffer& b) const {
+        for (const auto& kv : buffers)
+            if (kv.second.buffer.Get() == b.Get()) return kv.first;
+        return 0;  // not a title buffer (a dummy, snapshot or scratch copy)
+    }
+    void watch_dispatch_call(Encoder& e, const wgpu::Buffer* indirect, uint64_t indirect_offset, const uint32_t* want,
+                             const uint32_t* got) {
+        const uint64_t hash = e.active_compute ? compute_hash_of(*e.active_compute) : 0;
+        if (std::find(options.watch_dispatch.begin(), options.watch_dispatch.end(), hash) == options.watch_dispatch.end())
+            return;
+        remap_before_dispatch(e);  // group 0 of a remapped pipeline is what the dispatch binds
+        const uint64_t call = ++watch_calls[hash];
+        char head[160];
+        std::snprintf(head, sizeof head, "[dispatch-watch] cs 0x%016llx call %llu present %llu",
+                      static_cast<unsigned long long>(hash), static_cast<unsigned long long>(call),
+                      static_cast<unsigned long long>(stats.present_packets));
+        std::string line = head;
+        struct Src {
+            wgpu::Buffer buf;
+            WatchCopy c;
+            uint64_t at = 0;  // in the staging buffer
+            std::string label;
+        };
+        std::vector<Src> srcs;
+        uint64_t staging_bytes = 0;
+        const auto add = [&](const wgpu::Buffer& b, uint64_t off, uint64_t size, std::string label) {
+            WatchCopy c;
+            if (!b || !(b.GetUsage() & wgpu::BufferUsage::CopySrc) ||
+                !watch_copy_range(b.GetSize(), off, size, kDispatchWatchCopyCap, &c)) {
+                line += "\n  " + label + " (not read)";
+                return;
+            }
+            srcs.push_back({b, c, staging_bytes, std::move(label)});
+            staging_bytes += (c.size + 255) & ~uint64_t{255};
+        };
+        if (indirect) {
+            line += " indirect buf " + std::to_string(watch_buffer_id(*indirect)) + " +" + std::to_string(indirect_offset) +
+                    " (size " + std::to_string(indirect->GetSize()) + ")";
+            add(*indirect, indirect_offset, 12, "args");
+        } else if (want && got) {
+            char d[96];
+            std::snprintf(d, sizeof d, " direct %u %u %u -> %u %u %u", want[0], want[1], want[2], got[0], got[1], got[2]);
+            line += d;
+        }
+        for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
+            if (!(e.want_mask & (1u << g))) continue;
+            const auto& w = e.want[g];
+            auto it = bg_infos.find(w.group.Get());
+            std::string dyn;
+            for (uint32_t o : w.offsets) dyn += (dyn.empty() ? "" : ",") + std::to_string(o);
+            line += " g" + std::to_string(g) + "[dyn " + (dyn.empty() ? std::string("-") : dyn) + "]";
+            if (it == bg_infos.end() || !it->second) {
+                line += "?";
+                continue;
+            }
+            for (const BgBufInfo& bi : it->second->bufs) {
+                const uint64_t off = watch_bound_offset(bi.offset, bi.dyn_rank, w.offsets);
+                const bool uni = static_cast<bool>(bi.buffer.GetUsage() & wgpu::BufferUsage::Uniform);
+                add(bi.buffer, off, bi.size,
+                    "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (uni ? " U" : " S") + " buf " +
+                        std::to_string(watch_buffer_id(bi.buffer)) + "/" + std::to_string(bi.buffer.GetSize()) + " +" +
+                        std::to_string(bi.offset) + (bi.dyn_rank >= 0 ? "+dyn" + std::to_string(off - bi.offset) : "") +
+                        " size " + std::to_string(bi.size) + (bi.writable ? " rw" : ""));
+            }
+        }
+        std::vector<uint8_t> data;
+        if (staging_bytes) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = staging_bytes;
+            bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+            wgpu::Buffer staging = device.CreateBuffer(&bd);
+            const bool open = static_cast<bool>(e.cpass);
+            if (open) e.end_segment();
+            for (const Src& sc : srcs) e.enc.CopyBufferToBuffer(sc.buf, sc.c.offset, staging, sc.at, sc.c.size);
+            e.submit_now();
+            std::string err;
+            if (map_read(staging, staging_bytes, &err)) {
+                const auto* m = static_cast<const uint8_t*>(staging.GetConstMappedRange(0, static_cast<size_t>(staging_bytes)));
+                data.assign(m, m + staging_bytes);
+                staging.Unmap();
+            } else {
+                line += " (read-back failed: " + err + ")";
+            }
+            if (open) e.resume_compute();
+        }
+        for (const Src& sc : srcs) {
+            if (data.empty()) break;
+            const uint8_t* p = data.data() + sc.at;
+            const uint64_t digest = watch_fnv1a(p, static_cast<size_t>(sc.c.size));
+            char d[40];
+            std::snprintf(d, sizeof d, " fnv %016llx", static_cast<unsigned long long>(digest));
+            line += "\n  " + sc.label + d;
+            uint64_t& last = watch_digests[std::to_string(hash) + " " + sc.label];
+            if (sc.label == "args" || last != digest) line += watch_words(p, static_cast<size_t>(sc.c.size), kDispatchWatchPrintWords);
+            else line += " (same)";
+            last = digest;
+        }
+        std::fprintf(stderr, "%s\n", line.c_str());
+        std::fflush(stderr);
+    }
+
     // The group 0 remap, then the bind groups and buffer aliases, in the order both dispatch kinds need them.
     // False = the dispatch is dropped (blocked binds or compute scope).
     bool prepare_dispatch(Encoder& e) {

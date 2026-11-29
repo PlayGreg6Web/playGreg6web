@@ -163,6 +163,9 @@ struct ExecutorOptions {
     std::vector<uint64_t> dump_targets_at;
     std::string dump_targets_dir;
     uint32_t dump_targets_max_dim = 640;
+    // Dispatch watch (dispatch_watch_model.h; --watch-gpu-va cs:0x<hash>): every dispatch of these compute
+    // shaders is logged with its arguments and its bound buffers, read back right before it. Diagnosis only.
+    std::vector<uint64_t> watch_dispatch;
     // On-screen stats overlay (overlay_model.h) at start; F3 toggles it in a window, set_overlay() at run time.
     // Drawn after every copy of the guest's frame: digests and screenshots are unchanged.
     bool overlay = false;

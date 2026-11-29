@@ -149,6 +149,7 @@
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/screenshot_model.h"
 #include "gpu/native_exec/show_target_model.h"
+#include "gpu/native_exec/dispatch_watch_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
 #include "gpu/native_exec/blob_cache.h"
@@ -325,6 +326,7 @@ struct Options {
     std::string record_input;       // --record-input: write the real --host-input readings (guest/input_record.h)
     std::string input_script;      // --input-script: timed controller buttons (guest/input_script.h)
     std::string watch_gpu_va;       // --watch-gpu-va: GPU address ranges to report references to (gpu/gpu_va_watch.h)
+    std::vector<uint64_t> watch_dispatch;  // its cs:0x<hash> entries: dispatches to log (native_exec/dispatch_watch_model.h)
     // --wgpu-features: pso::WgpuFeature bits of the WebGPU device that replays the run. The bridge
     // picks texture formats (and whether guest texels can be uploaded as they are) by them; the
     // default is the browser player's negotiated set (boot::kDefaultWasmWgpuFeatures).
@@ -380,7 +382,7 @@ void usage() {
                  "                     [--wgpu-features <mask>] [--audio-dump <file.wav>] [--audio-out]\n"
                  "                     [--audio-mmcss pro-audio|audio|off]\n"
                  "                     [--bcpack-tables <file>]\n"
-                 "                     [--watch-gpu-va <0xA-0xB|0xA+SIZE|textures:WxH[/WxH]>[,...]]\n");
+                 "                     [--watch-gpu-va <0xA-0xB|0xA+SIZE|textures:WxH[/WxH]|cs:0xHASH>[,...]]\n");
 }
 
 bool parse_u64(const char* text, uint64_t& out) {
@@ -699,6 +701,14 @@ bool parse(int argc, char** argv, Options& o) {
     }
     if (o.cwd.empty()) {
         o.cwd = o.game_dir;
+    }
+    if (!o.watch_gpu_va.empty()) {
+        std::string rest, err;
+        if (!playgta6::gpu::native_exec::take_dispatch_watch(o.watch_gpu_va, &rest, &o.watch_dispatch, &err)) {
+            std::fprintf(stderr, "--watch-gpu-va: %s\n", err.c_str());
+            return false;
+        }
+        o.watch_gpu_va = rest;
     }
     return true;
 }
@@ -1400,6 +1410,9 @@ bool start_live_window() {
     options.pipeline_wait_fullscreen_ns = g_options.pipeline_wait_fullscreen_ns;
     options.gpu_validation = g_options.gpu_validation;
     options.gpu_error_scopes = g_options.gpu_error_scopes;
+    options.watch_dispatch = g_options.watch_dispatch;
+    for (uint64_t h : options.watch_dispatch)
+        std::fprintf(stderr, "[harness] dispatch watch: cs 0x%016llx\n", static_cast<unsigned long long>(h));
     options.split_passes = g_options.split_passes;
     if (g_options.submit_budget_ms >= 0) options.submit_budget_ns = static_cast<uint64_t>(g_options.submit_budget_ms) * 1000000ull;
     options.usage_snapshots = g_options.usage_snapshots;
