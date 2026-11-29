@@ -430,7 +430,8 @@ struct ExecutorStats {
     uint64_t v1_min_size_twins = 0;
     uint64_t v1_min_size_unfit = 0;  // no fit (left as the title bound it)
     uint64_t view_dim_coerced = 0;         // texture views re-created with the layout entry's viewDimension (cube-array view meeting a 2d entry, ...)
-    uint64_t view_dim_unfixable = 0;       // view dimension mismatches the texture cannot satisfy (cube entry over < 6 layers)
+    uint64_t view_dim_unfixable = 0;       // view dimension mismatches the texture cannot satisfy (3d vs 2d, cube over < 6 layers / non-square, MSAA non-2d)
+    uint64_t bind_group_dim_dummies = 0;   // unfixable texture view dimension mismatches substituted with a matching-dimension dummy
     uint64_t view_layers_clamped = 0;      // texture views whose array layer range ran past the texture, cut to its layers
     uint64_t view_mips_clamped = 0;        // texture views whose mip range ran past the texture, cut to its mips
     uint64_t view_range_unfixable = 0;     // texture views starting past the texture (or a cube over < 6 layers): left to Dawn

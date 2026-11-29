@@ -285,8 +285,10 @@ struct BglEntry {
     std::vector<LayoutEntry> entries;
     bool entries_known = true;
     // A manifest layout (entries_known false) still has its buffer entries: their kind and minBindingSize
-    // size the buffer ranges its bind groups bind (the layout rejects a smaller binding).
+    // size the buffer ranges its bind groups bind (the layout rejects a smaller binding), and its texture
+    // entries so CreateBindGroup2 can adapt view dimensions and substitute typed dummies when needed.
     std::vector<LayoutEntry> manifest_buffers;
+    std::vector<LayoutEntry> manifest_textures;
     // Over a per-stage limit on its own (an invalid layout): its bind groups are recorded for the remap
     // but not created, and never bound (an invalid bind group in a pass invalidates the command buffer).
     bool over_limits = false;
@@ -334,6 +336,8 @@ struct BgHandles {
     wgpu::Buffer buffer;
     wgpu::TextureView view;
     wgpu::Sampler sampler;
+    uint32_t texture_id = 0;         // stream texture id for lossless view-dimension adaptation in remap
+    GpuTextureViewDesc view_desc{};  // view descriptor used to build `view`
     // A storage-capable texture's view: its usage-scope record (subresources; the kind is set by whatever
     // binding the remap puts it in) and snapshot source, so a remapped group is checked like any other.
     std::optional<ResUse> tex_use;
@@ -545,6 +549,18 @@ struct TwinSlot {
     uint64_t gen = 0;  // depth_gen the twin was last copied at
 };
 
+struct TextureViewKey {
+    uint8_t fmt = 0;
+    uint8_t dim = 0;
+    uint8_t aspect = 0;
+    uint8_t pad = 0;
+    uint32_t base_mip = 0;
+    uint32_t mip_count = 0;
+    uint32_t base_layer = 0;
+    uint32_t layer_count = 0;
+    bool operator==(const TextureViewKey& o) const = default;
+};
+
 struct TextureEntry {
     wgpu::Texture texture;
     wgpu::TextureView default_view;
@@ -553,7 +569,7 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
-    std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
+    std::vector<std::pair<TextureViewKey, wgpu::TextureView>> views;  // exact key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
         uint32_t slot = 0;  // DepthRead index, or kDepthReadCount for the norm16 twin
@@ -4691,6 +4707,12 @@ struct NativeExecutor::Impl {
                         // The title's storage entry for a WGSL read-only binding: Dawn wants the WGSL's access.
                         if (x.kind == 0)
                             x.subtype = f.b.kind == WgslBindingKind::Uniform ? 0 : f.b.kind == WgslBindingKind::Storage ? 1 : 2;
+                        else if (x.kind == 2 && f.b.kind == WgslBindingKind::Texture) {
+                            x.view_dim = f.b.view_dim;
+                            x.multisampled = f.b.multisampled;
+                        } else if (x.kind == 3 && f.b.kind == WgslBindingKind::StorageTexture) {
+                            x.view_dim = (f.b.view_dim == 4 || f.b.view_dim == 5) ? 3 : f.b.view_dim;
+                        }
                         bb.push_back(x);
                     }
             std::vector<wgpu::BindGroupLayoutEntry> wes(bb.size());
@@ -4756,9 +4778,23 @@ struct NativeExecutor::Impl {
                              excess.c_str());
             return {};
         }
-        for (auto& e : r.groups[0])
-            if (e.kind == reflect::LayoutEntryDesc::Kind::Texture)
+        for (auto& e : r.groups[0]) {
+            if (e.kind == reflect::LayoutEntryDesc::Kind::Texture) {
                 e.sample_type = wgsl_texture_sample_code(meta.bindings, e.binding, e.sample_type);
+                for (const WgslBinding& b : meta.bindings)
+                    if (b.binding == e.binding && b.kind == WgslBindingKind::Texture) {
+                        e.view_dim = b.view_dim;
+                        e.multisampled = b.multisampled;
+                        break;
+                    }
+            } else if (e.kind == reflect::LayoutEntryDesc::Kind::StorageTexture) {
+                for (const WgslBinding& b : meta.bindings)
+                    if (b.binding == e.binding && b.kind == WgslBindingKind::StorageTexture) {
+                        e.view_dim = (b.view_dim == 4 || b.view_dim == 5) ? 3 : b.view_dim;
+                        break;
+                    }
+            }
+        }
         std::vector<wgpu::BindGroupLayout> bgls;
         for (auto& g : r.groups) {
             wgpu::BindGroupLayout bgl;
@@ -5874,6 +5910,137 @@ struct NativeExecutor::Impl {
         view_meta[v.Get()] = std::move(m);
     }
 
+    // WebGPU-complete texture view dimension compatibility & adaptation for a TextureEntry meeting a
+    // layout entry's expected viewDimension (1: 1d, 2: 2d, 3: 2d-array, 4: cube, 5: cube-array, 6: 3d).
+    //  - ViewFit::Same      -> view already satisfies `entry_dim` on `t`
+    //  - ViewFit::Coerced   -> `t` is WebGPU-compatible with `entry_dim`; caller updates ev.dimension / layers
+    //  - ViewFit::Unfixable -> `t` is physically incompatible; caller substitutes a matching-dimension dummy
+    static EntryViewFit adapt_view_to_entry(const TextureEntry& t, const GpuTextureViewDesc& in,
+                                            uint8_t entry_dim, bool is_storage) {
+        EntryViewFit r;
+        r.dim = in.dimension;
+        r.base_layer = in.base_array_layer;
+        r.layer_count = in.array_layer_count;
+        if (entry_dim < 1 || entry_dim > 6) return r;
+        if (is_storage && (entry_dim == 4 || entry_dim == 5)) entry_dim = 3;
+        const uint8_t tex_dim = t.geom.dimension;  // 0 1d, 1 2d (incl. promoted_1d), 2 3d (incl. bc3d_fallback)
+        const uint32_t tex_layers = tex_dim == 2 ? 1u : std::max<uint32_t>(1u, t.geom.depth_or_layers);
+        const uint8_t eff =
+            in.dimension == 0
+                ? static_cast<uint8_t>(tex_dim == 0 ? 1 : tex_dim == 2 ? 6 : (tex_layers > 1 ? 3 : 2))
+                : static_cast<uint8_t>(in.dimension == 1 && (tex_dim == 1 || t.promoted_1d) ? 2 : in.dimension);
+        if (is_storage && t.sample_count > 1) {
+            r.fit = ViewFit::Unfixable;
+            return r;
+        }
+        if (t.sample_count > 1) {
+            if (tex_dim != 1 || entry_dim != 2 || in.base_array_layer != 0 || in.base_mip_level != 0) {
+                r.fit = ViewFit::Unfixable;
+                return r;
+            }
+            if (eff != 2 || in.array_layer_count > 1 || in.mip_level_count > 1) {
+                r.fit = ViewFit::Coerced;
+                r.dim = 2;
+                r.base_layer = 0;
+                r.layer_count = 1;
+            }
+            return r;
+        }
+        switch (entry_dim) {
+            case 1:
+                if (tex_dim != 0) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                if (eff != 1 || in.base_array_layer != 0 || in.array_layer_count > 1) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 1;
+                    r.base_layer = 0;
+                    r.layer_count = 1;
+                }
+                return r;
+            case 6:
+                if (tex_dim != 2) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                if (eff != 6 || in.base_array_layer != 0 || in.array_layer_count > 1) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 6;
+                    r.base_layer = 0;
+                    r.layer_count = 1;
+                }
+                return r;
+            case 2:
+                if (tex_dim != 1 || in.base_array_layer >= tex_layers) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                if (eff != 2 || in.array_layer_count > 1) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 2;
+                    r.base_layer = in.base_array_layer;
+                    r.layer_count = 1;
+                }
+                return r;
+            case 3: {
+                if (tex_dim != 1 || in.base_array_layer >= tex_layers) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                const uint32_t avail = tex_layers - in.base_array_layer;
+                const uint32_t want = in.array_layer_count ? std::min(in.array_layer_count, avail) : avail;
+                if (eff != 3) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 3;
+                    r.base_layer = in.base_array_layer;
+                    r.layer_count = want;
+                }
+                return r;
+            }
+            case 4: {
+                if (tex_dim != 1 || t.geom.width != t.geom.height || in.base_array_layer >= tex_layers ||
+                    (tex_layers - in.base_array_layer) < 6u) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                const uint32_t avail = tex_layers - in.base_array_layer;
+                if (eff != 4 || (in.array_layer_count != 0 && in.array_layer_count != 6u) ||
+                    (in.array_layer_count == 0 && avail != 6u)) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 4;
+                    r.base_layer = in.base_array_layer;
+                    r.layer_count = 6u;
+                }
+                return r;
+            }
+            case 5: {
+                if (tex_dim != 1 || t.geom.width != t.geom.height || in.base_array_layer >= tex_layers) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                const uint32_t avail = tex_layers - in.base_array_layer;
+                const uint32_t want = in.array_layer_count ? std::min(in.array_layer_count, avail) : avail;
+                if (want < 6u) {
+                    r.fit = ViewFit::Unfixable;
+                    return r;
+                }
+                const uint32_t cube_layers = (want / 6u) * 6u;
+                if (eff != 5 ||
+                    (in.array_layer_count != 0 && (in.array_layer_count % 6u != 0 || in.array_layer_count > avail)) ||
+                    (in.array_layer_count == 0 && (avail % 6u != 0))) {
+                    r.fit = ViewFit::Coerced;
+                    r.dim = 5;
+                    r.base_layer = in.base_array_layer;
+                    r.layer_count = cube_layers;
+                }
+                return r;
+            }
+            default:
+                return r;
+        }
+    }
+
     wgpu::TextureView texture_view(TextureEntry& t, const GpuTextureViewDesc* d) {
         uint8_t fmt = d ? d->format : 0, dim = d ? d->dimension : 0, aspect = d ? d->aspect : 0;
         uint32_t base_mip = d ? d->base_mip_level : 0, mip_count = d ? d->mip_level_count : 0;
@@ -5893,13 +6060,9 @@ struct NativeExecutor::Impl {
         // using it).
         fit_range_to_texture(t, dim, base_mip, mip_count, base_layer, layer_count, "view");
         if (!fmt && !dim && !aspect && !base_mip && !mip_count && !base_layer && !layer_count) return t.default_view;
-        const uint64_t key = uint64_t{fmt} | (uint64_t{dim} << 8) | (uint64_t{aspect} << 16) |
-                             (uint64_t{base_mip & 0xffff} << 24) | (uint64_t{mip_count & 0xffff} << 40) |
-                             (uint64_t{base_layer & 0xff} << 56);
-        const uint64_t key2 = key ^ (uint64_t{layer_count} * 0x9E3779B97F4A7C15ull) ^
-                              (uint64_t{base_layer >> 8} * 0xC2B2AE3D27D4EB4Full);
+        const TextureViewKey vkey{fmt, dim, aspect, 0, base_mip, mip_count, base_layer, layer_count};
         for (const auto& [k, v] : t.views)
-            if (k == key2) return v;
+            if (k == vkey) return v;
         wgpu::TextureViewDescriptor vd{};
         if (fmt) vd.format = wgpu_format(fmt);
         if (dim) vd.dimension = wgpu_view_dim(dim);
@@ -5927,7 +6090,7 @@ struct NativeExecutor::Impl {
         wgpu::TextureView v = t.texture.CreateView(&vd);
         record_view_meta(v, t.texture, &vd);
         if (t.views.size() >= 64) t.views.erase(t.views.begin());
-        t.views.emplace_back(key2, v);
+        t.views.emplace_back(vkey, v);
         return v;
     }
 
@@ -6041,14 +6204,38 @@ struct NativeExecutor::Impl {
             b.layout = layout;
             b.entries_known = false;  // `entries: null`
             for (const reflect::LayoutEntryDesc& d : *entries) {
-                if (d.kind != reflect::LayoutEntryDesc::Kind::Buffer) continue;
-                LayoutEntry me;
-                me.binding = d.binding;
-                me.kind = 0;
-                me.subtype = d.buffer_type;
-                me.dynamic = d.has_dynamic_offset;
-                me.min_binding_size = d.min_binding_size;
-                b.manifest_buffers.push_back(me);
+                if (d.kind == reflect::LayoutEntryDesc::Kind::Buffer) {
+                    LayoutEntry me;
+                    me.binding = d.binding;
+                    me.visibility = d.visibility;
+                    me.kind = 0;
+                    me.subtype = d.buffer_type;
+                    me.dynamic = d.has_dynamic_offset;
+                    me.min_binding_size = d.min_binding_size;
+                    b.manifest_buffers.push_back(me);
+                } else if (d.kind == reflect::LayoutEntryDesc::Kind::Texture) {
+                    LayoutEntry me;
+                    me.binding = d.binding;
+                    me.visibility = d.visibility;
+                    me.kind = 2;
+                    me.subtype = d.sample_type;
+                    me.view_dim = d.view_dim != 0 ? d.view_dim : 2;
+                    me.multisampled = d.multisampled;
+                    b.manifest_textures.push_back(me);
+                } else if (d.kind == reflect::LayoutEntryDesc::Kind::StorageTexture) {
+                    LayoutEntry me;
+                    me.binding = d.binding;
+                    me.visibility = d.visibility;
+                    me.kind = 3;
+                    me.subtype = d.access;
+                    uint8_t vd = d.view_dim != 0 ? d.view_dim : 2;
+                    if (vd == 4 || vd == 5) vd = 3;
+                    me.view_dim = vd;
+                    const auto fc = format_code_by_name(d.storage_format);
+                    const StorageResolution sr = fc ? resolve_storage_format(*fc, features) : StorageResolution{};
+                    me.storage_format = sr.supported && sr.storage_format ? sr.storage_format : 22;
+                    b.manifest_textures.push_back(me);
+                }
             }
             bgls[h.id] = std::move(b);
             ++stats.bind_group_layouts;
@@ -7194,7 +7381,73 @@ struct NativeExecutor::Impl {
                     ++stats.op_errors;  // unknown texture
                     return;
                 }
-                pe.view = it->second.default_view;
+                std::optional<LayoutEntry> expected;
+                if (synth_entries) {
+                    for (const reflect::LayoutEntryDesc& d : *synth_entries) {
+                        if (d.binding != e.binding) continue;
+                        if (d.kind == reflect::LayoutEntryDesc::Kind::Texture) {
+                            LayoutEntry le;
+                            le.binding = d.binding;
+                            le.kind = 2;
+                            le.subtype = d.sample_type;
+                            le.view_dim = d.view_dim != 0 ? d.view_dim : 2;
+                            le.multisampled = d.multisampled;
+                            expected = le;
+                            break;
+                        }
+                        if (d.kind == reflect::LayoutEntryDesc::Kind::StorageTexture) {
+                            LayoutEntry le;
+                            le.binding = d.binding;
+                            le.kind = 3;
+                            le.subtype = d.access;
+                            uint8_t vd = d.view_dim != 0 ? d.view_dim : 2;
+                            if (vd == 4 || vd == 5) vd = 3;
+                            le.view_dim = vd;
+                            const auto fc = format_code_by_name(d.storage_format);
+                            const StorageResolution sr = fc ? resolve_storage_format(*fc, features) : StorageResolution{};
+                            le.storage_format = sr.supported && sr.storage_format ? sr.storage_format : 22;
+                            expected = le;
+                            break;
+                        }
+                    }
+                } else if (rit == render_pipelines.end() && cit == compute_pipelines.end()) {
+                    auto bit = bgls.find(h.pipeline_id);
+                    if (bit != bgls.end()) {
+                        const auto& src = bit->second.entries_known ? bit->second.entries : bit->second.manifest_textures;
+                        for (const LayoutEntry& x : src) {
+                            if (x.binding == e.binding && (x.kind == 2 || x.kind == 3)) {
+                                expected = x;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (expected) {
+                    GpuTextureViewDesc ev{};
+                    const uint8_t entry_dim =
+                        expected->kind == 3 && (expected->view_dim == 4 || expected->view_dim == 5) ? 3 : expected->view_dim;
+                    const EntryViewFit vf = adapt_view_to_entry(it->second, ev, entry_dim, expected->kind == 3);
+                    if (vf.fit == ViewFit::Coerced) {
+                        ev.dimension = vf.dim;
+                        ev.base_array_layer = vf.base_layer;
+                        ev.array_layer_count = vf.layer_count;
+                        if (it->second.sample_count > 1) {
+                            ev.base_mip_level = 0;
+                            ev.mip_level_count = 1;
+                        }
+                        if (expected->kind == 3) ev.mip_level_count = 1;
+                        pe.view = texture_view(it->second, &ev);
+                        ++stats.view_dim_coerced;
+                    } else if (vf.fit == ViewFit::Unfixable) {
+                        ++stats.view_dim_unfixable;
+                        ++stats.bind_group_dim_dummies;
+                        pe.view = dummy_resource(*expected).view;
+                    } else {
+                        pe.view = it->second.default_view;
+                    }
+                } else {
+                    pe.view = it->second.default_view;
+                }
             } else if (e.resource_type == static_cast<uint32_t>(GpuBindResourceType::Sampler)) {
                 auto it = samplers.find(e.resource_id);
                 if (it != samplers.end()) {
@@ -7582,11 +7835,16 @@ struct NativeExecutor::Impl {
             else
                 for (const LayoutEntry& x : rec.entries)
                     if (x.binding == e.binding) { le = &x; break; }
-            // A manifest layout has no entry list but still its buffer entries' type and minBindingSize.
+            // A manifest layout has no entry list but still its buffer entries' type/minBindingSize and its
+            // texture entries' expected viewDimension/format for adaptation and typed dummy fallback.
             const LayoutEntry* mle = nullptr;
-            if (!le)
+            const LayoutEntry* mle_tex = nullptr;
+            if (!le) {
                 for (const LayoutEntry& x : rec.manifest_buffers)
                     if (x.binding == e.binding) { mle = &x; break; }
+                for (const LayoutEntry& x : rec.manifest_textures)
+                    if (x.binding == e.binding) { mle_tex = &x; break; }
+            }
             const bool expects_buffer = le && le->kind == 0, expects_texture = le && (le->kind == 2 || le->kind == 3),
                        expects_sampler = le && le->kind == 1;
             const uint32_t type = e.resource_type;
@@ -7765,55 +8023,66 @@ struct NativeExecutor::Impl {
                 const GpuTextureViewDesc* vd = &ev;
                 if (tp) {
                     TextureEntry& t = *tp;
-                    // The view must have the layout entry's viewDimension (Dawn: "Dimension (CubeArray) ... doesn't
-                    // match the expected dimension"): a cube-array view of a BC texture meeting a 2d entry becomes a
-                    // single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array view, ... (cached per
-                    // texture / dimension / range by texture_view).
-                    if (!kind_mismatch && le && (le->kind == 2 || le->kind == 3) && !t.promoted_1d && !t.bc3d_fallback) {
-                        const uint8_t entry_dim = le->kind == 3 && (le->view_dim == 4 || le->view_dim == 5) ? 3 : le->view_dim;
-                        const EntryViewFit vf = fit_view_to_entry(t.geom.dimension, t.geom.depth_or_layers, ev.dimension,
-                                                                  ev.base_array_layer, ev.array_layer_count, entry_dim);
+                    const LayoutEntry* tex_le = le ? le : mle_tex;
+                    // The view must have the layout entry's viewDimension (Dawn: "Dimension (...) doesn't match
+                    // the expected dimension"): adapt compatible textures (2D <-> 2DArray / Cube / CubeArray,
+                    // 3D, 1D, promoted 1D, MSAA 2D-only) with cached explicit views, and substitute a matching
+                    // typed dummy when physically incompatible so CreateBindGroup never fails validation.
+                    bool dim_unfixable = false;
+                    if (!kind_mismatch && tex_le && (tex_le->kind == 2 || tex_le->kind == 3)) {
+                        const uint8_t entry_dim =
+                            tex_le->kind == 3 && (tex_le->view_dim == 4 || tex_le->view_dim == 5) ? 3 : tex_le->view_dim;
+                        const EntryViewFit vf = adapt_view_to_entry(t, ev, entry_dim, tex_le->kind == 3);
                         if (vf.fit == ViewFit::Coerced) {
                             ev.dimension = vf.dim;
                             ev.base_array_layer = vf.base_layer;
                             ev.array_layer_count = vf.layer_count;
+                            if (t.sample_count > 1) {
+                                ev.base_mip_level = 0;
+                                ev.mip_level_count = 1;
+                            }
                             ++stats.view_dim_coerced;
                         } else if (vf.fit == ViewFit::Unfixable) {
                             ++stats.view_dim_unfixable;
+                            dim_unfixable = true;
                         }
                     }
                     uint8_t tex_format = ev.format ? ev.format : t.geom.format;
                     uint8_t rec_format = 0;  // the descriptor's textureFormat (0 = unknown)
                     if (ev.format && t.bc3d_fallback && format_is_bc(ev.format)) tex_format = t.geom.format;
                     rec_format = tex_format;
-                    if (!kind_mismatch && le && le->kind == 3 && tex_format) {
+                    GpuTextureViewDesc bound_view_desc = ev;
+                    if (dim_unfixable) {
+                        ++stats.bind_group_dim_dummies;
+                        use_dummy(*tex_le);
+                    } else if (!kind_mismatch && tex_le && tex_le->kind == 3 && tex_format) {
                         const StorageResolution sr = resolve_storage_format(tex_format, features);
                         if (!sr.supported || !sr.storage_format) {
-                            use_dummy(*le);
+                            use_dummy(*tex_le);
                         } else if (sr.linear_sibling) {
                             GpuTextureViewDesc lv = ev;
                             lv.format = sr.storage_format;
                             lv.mip_level_count = 1;
                             pe.view = texture_view(t, &lv);
                             have = static_cast<bool>(pe.view);
-                            if (!have) use_dummy(*le);
-                            else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; }
+                            if (!have) use_dummy(*tex_le);
+                            else { rec_real = true; rec_format = sr.storage_format; rh.view = pe.view; bound_view_desc = lv; }
                         } else {
                             GpuTextureViewDesc sv = ev;
                             sv.mip_level_count = 1;
                             pe.view = texture_view(t, ev.mip_level_count == 1 ? vd : &sv);
                             have = static_cast<bool>(pe.view);
-                            if (have) { rec_real = true; rh.view = pe.view; }
+                            if (have) { rec_real = true; rh.view = pe.view; bound_view_desc = ev.mip_level_count == 1 ? ev : sv; }
                         }
                         if (have && rec_real)
-                            tex_use(t, e.view, true, le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite,
-                                    rec_format);
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format &&
-                               integer_sample_type_mismatch(le->subtype, tex_format)) {
+                            tex_use(t, bound_view_desc, true,
+                                    tex_le->subtype == 1 ? UseKind::StorageTexRead : UseKind::StorageTexWrite, rec_format);
+                    } else if (!kind_mismatch && tex_le && tex_le->kind == 2 && tex_format &&
+                               integer_sample_type_mismatch(tex_le->subtype, tex_format)) {
                         ++stats.bind_group_sample_type_dummies;
-                        use_dummy(*le);
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format &&
-                               unfilterable_float_mismatch(le->subtype, tex_format, features.float32_filterable)) {
+                        use_dummy(*tex_le);
+                    } else if (!kind_mismatch && tex_le && tex_le->kind == 2 && tex_format &&
+                               unfilterable_float_mismatch(tex_le->subtype, tex_format, features.float32_filterable)) {
                         // norm16: a float copy (norm16_twin); the dummy only when no twin can exist
                         const uint32_t nc = norm16_components(tex_format);
                         if (nc != 0 && tex_format == t.geom.format && norm16_twin(e.resource_id, t)) {
@@ -7836,13 +8105,13 @@ struct NativeExecutor::Impl {
                                              (unsigned)e.view.dimension, t.geom.mips, t.geom.depth_or_layers, t.sample_count,
                                              (int)t.promoted_1d, (unsigned)e.view.base_mip_level, (unsigned)e.view.mip_level_count,
                                              (unsigned)e.view.base_array_layer, (unsigned)e.view.array_layer_count);
-                            use_dummy(*le);
+                            use_dummy(*tex_le);
                         }
-                    } else if (!kind_mismatch && le && le->kind == 2 && tex_format && format_is_depth(tex_format) &&
-                               pick_depth_read(le->subtype, le->multisampled, tex_format, ev.aspect,
+                    } else if (!kind_mismatch && tex_le && tex_le->kind == 2 && tex_format && format_is_depth(tex_format) &&
+                               pick_depth_read(tex_le->subtype, tex_le->multisampled, tex_format, ev.aspect,
                                                t.sample_count, t.geom.dimension, features.float32_filterable) !=
                                    DepthRead::Direct) {
-                        const DepthRead dr = pick_depth_read(le->subtype, le->multisampled, tex_format, ev.aspect,
+                        const DepthRead dr = pick_depth_read(tex_le->subtype, tex_le->multisampled, tex_format, ev.aspect,
                                                              t.sample_count, t.geom.dimension, features.float32_filterable);
                         if (dr == DepthRead::StencilDirect) {
                             GpuTextureViewDesc sv = ev;
@@ -7857,7 +8126,7 @@ struct NativeExecutor::Impl {
                         }
                         if (!have) {
                             ++stats.bind_group_depth_layout_dummies;
-                            use_dummy(*le);
+                            use_dummy(*tex_le);
                         }
                     } else {
                         pe.view = texture_view(t, vd);
@@ -7867,16 +8136,18 @@ struct NativeExecutor::Impl {
                             if (kind_mismatch) use_dummy(*le);
                             else have = true;
                             if (t.usage & 0x8u) {
-                                tex_use(t, e.view, false, UseKind::Sampled, tex_format);
+                                tex_use(t, ev, false, UseKind::Sampled, tex_format);
                                 // bound as a dummy here: the record only serves the remap (BgHandles::tex_use)
-                                remap_only_use = !(have && !kind_mismatch && le && le->kind == 2);
+                                remap_only_use = !(have && !kind_mismatch && tex_le && tex_le->kind == 2);
                             }
                         }
                     }
-                    pe.tex_writable = !kind_mismatch && le && le->kind == 3 && le->subtype != 1;
+                    pe.tex_writable = !kind_mismatch && !dim_unfixable && tex_le && tex_le->kind == 3 && tex_le->subtype != 1;
                     if (rec_real) {
-                        if (!kind_mismatch && le && le->kind == 3) rm.kind = WgslBindingKind::StorageTexture;
-                        else if (!kind_mismatch && le && le->kind == 2) rm.kind = WgslBindingKind::Texture;
+                        rh.texture_id = e.resource_id;
+                        rh.view_desc = bound_view_desc;
+                        if (!kind_mismatch && tex_le && tex_le->kind == 3) rm.kind = WgslBindingKind::StorageTexture;
+                        else if (!kind_mismatch && tex_le && tex_le->kind == 2) rm.kind = WgslBindingKind::Texture;
                         else
                             rm.kind = (t.usage & 0x8u) && !(t.usage & 0x4u) ? WgslBindingKind::StorageTexture
                                                                              : WgslBindingKind::Texture;
@@ -9923,6 +10194,42 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         bool twinned = false;  // a padded twin is bound: the group is not cached (the twin is refilled per bind)
         if (auto_bgl) {
             RemapPicker picker(av, dyn, features.float32_filterable);
+            std::vector<PickResult> picks(meta.bindings.size());
+            std::vector<uint8_t> used_av(av.size(), 0);
+            for (size_t i = 0; i < meta.bindings.size(); ++i) {
+                const WgslBinding& b = meta.bindings[i];
+                picks[i] = meta.by_binding ? picker.pick_binding(b) : picker.pick(b);
+                if (picks[i].kind == PickResult::Kind::Resource && picks[i].index < used_av.size())
+                    used_av[picks[i].index] = 1;
+            }
+            auto target_entry_for = [&](const WgslBinding& b, size_t idx) {
+                const SynthLayoutEntry se = synth_layout_entry(b);
+                LayoutEntry le;
+                le.binding = se.binding;
+                le.kind = se.kind;
+                le.subtype = se.subtype;
+                le.view_dim = se.view_dim;
+                le.storage_format = se.storage_format;
+                le.multisampled = se.multisampled;
+                le.min_binding_size = se.min_binding_size;
+                for (const LayoutEntry& x : meta.by_binding_entries)
+                    if (x.binding == b.binding) {
+                        le = x;
+                        le.min_binding_size = std::max<uint64_t>(x.min_binding_size, se.min_binding_size);
+                    }
+                if (le.kind == 0 && idx < meta.min_sizes.size())
+                    le.min_binding_size = std::max<uint64_t>(le.min_binding_size, meta.min_sizes[idx]);
+                return le;
+            };
+            auto live_texture_for = [&](const BgHandles& hnd) -> TextureEntry* {
+                if (!hnd.texture_id) return nullptr;
+                TextureEntry* tp = texture_ids.find(textures, hnd.texture_id);
+                if (!tp || !tp->texture) return nullptr;
+                if (hnd.view.Get() == tp->default_view.Get()) return tp;
+                auto mit = view_meta.find(hnd.view.Get());
+                if (mit != view_meta.end() && mit->second.tex.Get() == tp->texture.Get()) return tp;
+                return nullptr;
+            };
             std::vector<wgpu::BindGroupEntry> wes(meta.bindings.size());
             // The padded twins of this group (copied once, after every binding is picked).
             struct TwinCopy {
@@ -9934,9 +10241,47 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 const WgslBinding& b = meta.bindings[i];
                 wgpu::BindGroupEntry& w = wes[i];
                 w.binding = b.binding;
-                PickResult r = meta.by_binding ? picker.pick_binding(b) : picker.pick(b);
+                PickResult r = picks[i];
                 BufferBindingFit fit;
                 wgpu::Buffer twin;
+                wgpu::TextureView adapted_view;
+                std::optional<ViewRange> adapted_range;
+                // If exact-dimension matching missed a real texture at the same binding, adapt its view
+                // dimension to the reflected WGSL binding when physically compatible (lossless, cached).
+                if (!meta.by_binding && r.kind == PickResult::Kind::Dummy && desc &&
+                    (b.kind == WgslBindingKind::Texture || b.kind == WgslBindingKind::StorageTexture)) {
+                    const LayoutEntry tle = target_entry_for(b, i);
+                    const uint8_t target_dim =
+                        tle.kind == 3 && (tle.view_dim == 4 || tle.view_dim == 5) ? 3 : tle.view_dim;
+                    for (size_t ai = 0; ai < av.size(); ++ai) {
+                        if (used_av[ai]) continue;
+                        const RemapResource& rr = av[ai];
+                        if (rr.is_dummy || rr.binding != b.binding || rr.kind != b.kind) continue;
+                        if (b.kind == WgslBindingKind::Texture) {
+                            if (rr.texture_usage && (*rr.texture_usage & kRemapTextureUsageBinding) == 0) continue;
+                            if (rr.multisampled && *rr.multisampled != b.multisampled) continue;
+                            if (rr.format) {
+                                const WgslSampleType actual = texture_sample_type(*rr.format, features.float32_filterable);
+                                if (b.sample_type == WgslSampleType::UnfilterableFloat) {
+                                    if (actual != WgslSampleType::Float && actual != WgslSampleType::UnfilterableFloat) continue;
+                                } else if (actual != b.sample_type) {
+                                    continue;
+                                }
+                            }
+                        } else {
+                            if (rr.texture_usage && (*rr.texture_usage & kRemapTextureUsageStorage) == 0) continue;
+                            if (rr.format && !b.storage_format.empty() && format_info(*rr.format).name != b.storage_format) continue;
+                        }
+                        TextureEntry* tp = live_texture_for(desc->handles[ai]);
+                        if (!tp) continue;
+                        const EntryViewFit vf = adapt_view_to_entry(*tp, desc->handles[ai].view_desc, target_dim,
+                                                                    b.kind == WgslBindingKind::StorageTexture);
+                        if (vf.fit == ViewFit::Unfixable) continue;
+                        used_av[ai] = 1;
+                        r = PickResult{PickResult::Kind::Resource, ai};
+                        break;
+                    }
+                }
                 if (r.kind == PickResult::Kind::Resource && desc->handles[r.index].buffer) {
                     // The device's binding-size rules (binding_fit_model.h), at least the WGSL's minimum size:
                     // extended within the buffer, else a zero-padded twin; no range fits: a dummy.
@@ -9973,11 +10318,52 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                                          static_cast<unsigned long long>(min_size),
                                          fit.padded ? "zero-padded twin" : "extended in place");
                     }
+                } else if (r.kind == PickResult::Kind::Resource && desc->handles[r.index].view &&
+                           (b.kind == WgslBindingKind::Texture || b.kind == WgslBindingKind::StorageTexture)) {
+                    const LayoutEntry tle = target_entry_for(b, i);
+                    const uint8_t target_dim =
+                        tle.kind == 3 && (tle.view_dim == 4 || tle.view_dim == 5) ? 3 : tle.view_dim;
+                    const bool dim_mismatch = !av[r.index].view_dim || *av[r.index].view_dim != target_dim;
+                    if (dim_mismatch) {
+                        const BgHandles& hnd = desc->handles[r.index];
+                        TextureEntry* tp = live_texture_for(hnd);
+                        bool ok_adapt = false;
+                        if (tp) {
+                            GpuTextureViewDesc ev = hnd.view_desc;
+                            const EntryViewFit vf = adapt_view_to_entry(*tp, ev, target_dim, tle.kind == 3);
+                            if (vf.fit == ViewFit::Coerced) {
+                                ev.dimension = vf.dim;
+                                ev.base_array_layer = vf.base_layer;
+                                ev.array_layer_count = vf.layer_count;
+                                if (tp->sample_count > 1) {
+                                    ev.base_mip_level = 0;
+                                    ev.mip_level_count = 1;
+                                }
+                                if (tle.kind == 3) ev.mip_level_count = 1;
+                                adapted_view = texture_view(*tp, &ev);
+                                if (adapted_view) {
+                                    ++stats.view_dim_coerced;
+                                    adapted_range = resolve_view_range(
+                                        tp->geom.dimension, tp->geom.mips, tp->geom.depth_or_layers, ev.dimension,
+                                        ev.base_mip_level, tle.kind == 3 ? 1u : ev.mip_level_count,
+                                        ev.base_array_layer, ev.array_layer_count);
+                                    ok_adapt = true;
+                                }
+                            } else if (vf.fit == ViewFit::Same) {
+                                ok_adapt = true;
+                            }
+                        }
+                        if (!ok_adapt) {
+                            ++stats.view_dim_unfixable;
+                            ++stats.bind_group_dim_dummies;
+                            r = PickResult{PickResult::Kind::Dummy};
+                        }
+                    }
                 }
                 if (r.kind == PickResult::Kind::Resource) {
                     const BgHandles& hnd = desc->handles[r.index];
                     w.buffer = twin ? twin : hnd.buffer;
-                    w.textureView = hnd.view;
+                    w.textureView = adapted_view ? adapted_view : hnd.view;
                     w.sampler = hnd.sampler;
                     if (hnd.buffer) {
                         w.offset = twin ? 0 : r.offset;
@@ -10002,13 +10388,20 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                         u.min_size = i < meta.min_sizes.size() ? meta.min_sizes[i] : 0;
                         ru = u;
                         rs.buffer = hnd.buffer;
-                    } else if (hnd.view && hnd.tex_use &&
+                    } else if (w.textureView && hnd.tex_use &&
                                (b.kind == WgslBindingKind::Texture || b.kind == WgslBindingKind::StorageTexture)) {
                         ru = *hnd.tex_use;
                         // a remapped storage texture is write-only (synth_layout_entry) unless reflected otherwise:
                         // counted writable either way
                         ru->kind = b.kind == WgslBindingKind::StorageTexture ? UseKind::StorageTexWrite : UseKind::Sampled;
                         rs = hnd.tex_src;
+                        if (adapted_range) {
+                            ru->mip_base = adapted_range->mip_base;
+                            ru->mip_count = adapted_range->mip_count;
+                            ru->layer_base = adapted_range->layer_base;
+                            ru->layer_count = adapted_range->layer_count;
+                            rs.view_dim = adapted_range->view_dim;
+                        }
                     }
                     if (ru) {
                         if (!usage) usage = std::make_shared<BgUsage>();
@@ -10021,24 +10414,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                     ++stats.remap_fallback_samplers;
                 } else {
                     if (r.dyn_oob) ++stats.remap_dynamic_clamps;
-                    const SynthLayoutEntry se = synth_layout_entry(b);
-                    LayoutEntry le;
-                    le.binding = se.binding;
-                    le.kind = se.kind;
-                    le.subtype = se.subtype;
-                    le.view_dim = se.view_dim;
-                    le.storage_format = se.storage_format;
-                    le.multisampled = se.multisampled;
-                    le.min_binding_size = se.min_binding_size;
-                    for (const LayoutEntry& x : meta.by_binding_entries)
-                        if (x.binding == b.binding) {
-                            le = x;
-                            le.min_binding_size = std::max<uint64_t>(x.min_binding_size, se.min_binding_size);
-                        }
-                    // The dummy covers the WGSL binding's minimum size too (its reflection can ask for more than
-                    // the synthesized entry's default).
-                    if (le.kind == 0 && i < meta.min_sizes.size())
-                        le.min_binding_size = std::max<uint64_t>(le.min_binding_size, meta.min_sizes[i]);
+                    const LayoutEntry le = target_entry_for(b, i);
                     const Dummy d = dummy_resource(le);
                     w.buffer = d.buffer;
                     w.sampler = d.sampler;
@@ -12513,6 +12889,7 @@ std::string NativeExecutor::stats_json() const {
     num("bind_group_depth_layout_dummies", st.bind_group_depth_layout_dummies);
     num("view_dim_coerced", st.view_dim_coerced);
     num("view_dim_unfixable", st.view_dim_unfixable);
+    num("bind_group_dim_dummies", st.bind_group_dim_dummies);
     num("view_layers_clamped", st.view_layers_clamped);
     num("view_mips_clamped", st.view_mips_clamped);
     num("view_range_unfixable", st.view_range_unfixable);

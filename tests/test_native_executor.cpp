@@ -5271,7 +5271,7 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     CHECK(s.view_dim_coerced == before.view_dim_coerced + 6);
     CHECK(s.view_dim_unfixable == before.view_dim_unfixable);
 
-    // A cube entry over a 2-layer texture cannot be satisfied: counted, not coerced.
+    // A cube entry over a 2-layer texture cannot be satisfied: counted and substituted with a cube dummy (0 Dawn errors).
     gpu::CommandEncoder two;
     GpuCreateTexture2Payload t2 = texture2(9650, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 22);
     t2.depth_or_layers = 2;
@@ -5286,7 +5286,215 @@ void test_view_dimension_matches_entry(NativeExecutor& ex) {
     run(ex, two);
     ex.wait_idle();
     ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
     CHECK(ex.stats().view_dim_unfixable == before.view_dim_unfixable + 1);
+    CHECK(ex.stats().bind_group_dim_dummies == before.bind_group_dim_dummies + 1);
+}
+
+// #2394 / #663: Texture view dimension adaptation & incompatible-dimension dummy fallback across
+// CreateBindGroup2 (sampled & storage textures, Vertex|Fragment visibility, MSAA, non-square, 3D, 1D-promoted)
+// and reflected/auto-layout remapped bind groups — 100% lossless real-texture sampling, 0 Dawn device errors.
+void test_view_dimension_adaptation_and_fallback(NativeExecutor& ex) {
+    const ExecutorStats before = ex.stats();
+    const uint32_t vf_vis = GpuShaderStageBits::Vertex | GpuShaderStageBits::Fragment;
+    gpu::CommandEncoder setup;
+
+    // 1. 1-layer 2D rgba16float texture (default view is e2D): upload known half-float (1.0, 0.5, 0.25, 1.0) at (0,0).
+    GpuCreateTexture2Payload t_1layer =
+        texture2(99700, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding | GpuTextureUsage::CopyDst, 40);
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_1layer));
+    {
+        // RGBA16F (8 bytes/texel) row pitched to 256 bytes, 4 rows = 1024 bytes.
+        // IEEE 754 binary16: 1.0 = 0x3C00, 0.5 = 0x3800, 0.25 = 0x3400.
+        std::vector<uint8_t> texels(256 * 4, 0);
+        const uint16_t px[4] = {0x3C00u, 0x3800u, 0x3400u, 0x3C00u};
+        std::memcpy(texels.data(), px, sizeof px);
+        GpuWriteTexturePayload wt{};
+        wt.texture_id = 99700;
+        wt.width = 4;
+        wt.height = 4;
+        wt.depth_or_layers = 1;
+        wt.bytes_per_row = 256;
+        wt.rows_per_image = 4;
+        wt.data_len = static_cast<uint32_t>(texels.size());
+        std::vector<uint8_t> pkt = bytes_of(wt);
+        pkt.insert(pkt.end(), texels.begin(), texels.end());
+        emit(setup, GpuOpcode::WriteTexture, pkt);
+    }
+
+    // 2. 6-layer square 2D rgba16float texture (default view in Dawn is e2DArray).
+    GpuCreateTexture2Payload t_6layer =
+        texture2(99701, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 40);
+    t_6layer.depth_or_layers = 6;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_6layer));
+
+    // 3. 3D rgba16float texture (default view is e3D), also StorageBinding-capable.
+    GpuCreateTexture2Payload t_3d =
+        texture2(99702, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::StorageBinding | GpuTextureUsage::CopyDst, 40);
+    t_3d.dimension = 2;  // 3D
+    t_3d.depth_or_layers = 4;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_3d));
+
+    // 4. Non-square 6-layer 2D rgba16float texture (8x4x6 -> cannot be Cube/CubeArray in WebGPU).
+    GpuCreateTexture2Payload t_nonsq =
+        texture2(99703, 8, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 40);
+    t_nonsq.depth_or_layers = 6;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_nonsq));
+
+    // 5. 4x MSAA 2D rgba16float texture (can only have e2D view in WebGPU).
+    GpuCreateTexture2Payload t_msaa =
+        texture2(99704, 4, 4, GpuTextureUsage::TextureBinding | GpuTextureUsage::RenderAttachment, 40);
+    t_msaa.sample_count = 4;
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_msaa));
+
+    // 6. 1D texture (promoted to 2D 4x1x1 internally by NativeExecutor).
+    GpuCreateTexture2Payload t_1d =
+        texture2(99705, 4, 1, GpuTextureUsage::TextureBinding | GpuTextureUsage::CopyDst, 40);
+    t_1d.dimension = 0;  // 1D -> promoted_1d
+    emit(setup, GpuOpcode::CreateTexture2, bytes_of(t_1d));
+
+    auto make_tex_bgl_bg = [&](uint32_t bgl_id, uint32_t bg_id, uint32_t tex_id, uint32_t vis,
+                               GpuBindingLayoutType ltype, uint8_t subtype, uint8_t entry_dim,
+                               uint8_t view_dim = 0, uint8_t storage_fmt = 0) {
+        std::vector<uint8_t> bgl;
+        append(bgl, GpuCreateBindGroupLayoutPayload{bgl_id, 1, 0, 0, 0});
+        GpuBindGroupLayoutEntry le = layout_entry(0, vis, ltype, subtype, entry_dim);
+        le.storage_format = storage_fmt;
+        append(bgl, le);
+        emit(setup, GpuOpcode::CreateBindGroupLayout, bgl);
+        GpuBindGroupEntry2 be = bg_entry(0, GpuBindResourceType::TextureView, tex_id);
+        be.view.dimension = view_dim;
+        create_bind_group(setup, bg_id, bgl_id, {be});
+    };
+
+    // Compatible adaptations (default view.dimension == 0):
+    //   - 1-layer 2D -> e2DArray (Vertex|Fragment): coerced (+1)
+    //   - 1-layer 2D -> e2D (Vertex|Fragment): same (+0; checks view cache key isolation between e2D and e2DArray)
+    //   - 1-layer 2D -> e2DArray again (cache hit, coerced +1)
+    //   - 6-layer 2D -> e2D (Vertex|Fragment): coerced (+1)
+    //   - 6-layer 2D -> eCube (Vertex|Fragment): coerced (+1)
+    //   - 6-layer 2D -> eCubeArray (Vertex|Fragment): coerced (+1)
+    //   - promoted 1D -> e2DArray (Vertex|Fragment): coerced (+1)
+    //   - 3D texture with explicit view_dim=2 -> e3D (Vertex|Fragment): coerced (+1)
+    //   - 1-layer 2D storage texture -> StorageTexture e2DArray (Compute): coerced (+1)
+    make_tex_bgl_bg(99710, 99711, 99700, vf_vis, GpuBindingLayoutType::Texture, 0, 3, 0);
+    make_tex_bgl_bg(99712, 99713, 99700, vf_vis, GpuBindingLayoutType::Texture, 0, 2, 0);
+    make_tex_bgl_bg(99714, 99715, 99700, vf_vis, GpuBindingLayoutType::Texture, 0, 3, 0);
+    make_tex_bgl_bg(99716, 99717, 99701, vf_vis, GpuBindingLayoutType::Texture, 0, 2, 0);
+    make_tex_bgl_bg(99718, 99719, 99701, vf_vis, GpuBindingLayoutType::Texture, 0, 4, 0);
+    make_tex_bgl_bg(99720, 99721, 99701, vf_vis, GpuBindingLayoutType::Texture, 0, 5, 0);
+    make_tex_bgl_bg(99722, 99723, 99705, vf_vis, GpuBindingLayoutType::Texture, 0, 3, 0);
+    make_tex_bgl_bg(99724, 99725, 99702, vf_vis, GpuBindingLayoutType::Texture, 0, 6, 2);
+    make_tex_bgl_bg(99726, 99727, 99700, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture, 0, 3, 0, 40);
+
+    // Physically incompatible cases (each substitutes matching-dimension dummy -> 0 Dawn errors):
+    //   - 3D -> e2D (Vertex|Fragment): unfixable (+1)
+    //   - 3D -> e2DArray (Vertex|Fragment): unfixable (+1)
+    //   - 1-layer 2D -> eCube (Vertex|Fragment): unfixable (+1)
+    //   - 1-layer 2D -> e3D (Vertex|Fragment): unfixable (+1)
+    //   - Non-square 6-layer 2D -> eCube (Vertex|Fragment): unfixable (+1)
+    //   - 4x MSAA 2D -> e2DArray (Vertex|Fragment): unfixable (+1)
+    //   - promoted 1D (physical e2D) -> e1D (Vertex|Fragment): unfixable (+1)
+    //   - 3D storage texture -> StorageTexture e2D (Compute): unfixable (+1)
+    make_tex_bgl_bg(99730, 99731, 99702, vf_vis, GpuBindingLayoutType::Texture, 0, 2, 0);
+    make_tex_bgl_bg(99732, 99733, 99702, vf_vis, GpuBindingLayoutType::Texture, 0, 3, 0);
+    make_tex_bgl_bg(99734, 99735, 99700, vf_vis, GpuBindingLayoutType::Texture, 0, 4, 0);
+    make_tex_bgl_bg(99736, 99737, 99700, vf_vis, GpuBindingLayoutType::Texture, 0, 6, 0);
+    make_tex_bgl_bg(99738, 99739, 99703, vf_vis, GpuBindingLayoutType::Texture, 0, 4, 0);
+    make_tex_bgl_bg(99740, 99741, 99704, vf_vis, GpuBindingLayoutType::Texture, 0, 3, 0);
+    make_tex_bgl_bg(99742, 99743, 99705, vf_vis, GpuBindingLayoutType::Texture, 0, 1, 0);
+    make_tex_bgl_bg(99744, 99745, 99702, GpuShaderStageBits::Compute, GpuBindingLayoutType::StorageTexture, 0, 2, 0, 40);
+
+    run(ex, setup);
+    ex.wait_idle();
+    ex.poll();
+    {
+        const ExecutorStats& s = ex.stats();
+        CHECK(s.device_errors == before.device_errors);
+        CHECK(s.invalid_bind_groups == before.invalid_bind_groups);
+        CHECK(s.view_dim_coerced == before.view_dim_coerced + 8);
+        CHECK(s.view_dim_unfixable == before.view_dim_unfixable + 8);
+        CHECK(s.bind_group_dim_dummies == before.bind_group_dim_dummies + 8);
+        const std::string json = ex.stats_json();
+        CHECK(json.find("\"bind_group_dim_dummies\":") != std::string::npos);
+    }
+
+    // Real GPU readback check:
+    //   (A) Direct CreateBindGroup2: sample 1-layer 2D rgba16float (99700) through a texture_2d_array<f32> compute shader.
+    //   (B) Auto-layout remap: bind the 1-layer 2D texture in a 2D bind group, then dispatch a shader declaring
+    //       texture_2d_array<f32> at binding 0 (and output storage buffer at binding 3 to trigger remap).
+    const char* kRead2dArrayDirect = R"(
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+@group(0) @binding(1) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let v = textureLoad(t, vec2i(0, 0), 0, 0);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+)";
+    const char* kRead2dArrayRemap = R"(
+@group(0) @binding(0) var t: texture_2d_array<f32>;
+@group(0) @binding(3) var<storage, read_write> out: array<f32>;
+@compute @workgroup_size(1) fn cs_main() {
+    let v = textureLoad(t, vec2i(0, 0), 0, 0);
+    out[0] = v.x; out[1] = v.y; out[2] = v.z; out[3] = v.w;
+}
+)";
+    gpu::CommandEncoder gpu_setup;
+    gpu_setup.create_buffer(99750, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    gpu_setup.create_buffer(99751, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    gpu_setup.create_shader_module(99752, GpuShaderStage::Compute, kRead2dArrayDirect);
+    gpu_setup.create_shader_module(99753, GpuShaderStage::Compute, kRead2dArrayRemap);
+    create_layouts(gpu_setup, 99754, 99755,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 3),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    // Mismatched layout (texture 2d at binding 0, storage buffer at binding 1) -> forces remap for kRead2dArrayRemap (binding 3).
+    create_layouts(gpu_setup, 99756, 99757,
+                   {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Texture, 0, 2),
+                    layout_entry(1, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp1{};
+    cp1.id = 99758;
+    cp1.cs_module_id = 99752;
+    cp1.pipeline_layout_id = 99755;
+    emit(gpu_setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp1));
+    GpuCreateComputePipeline2Payload cp2{};
+    cp2.id = 99759;
+    cp2.cs_module_id = 99753;
+    cp2.pipeline_layout_id = 99757;
+    emit(gpu_setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp2));
+    create_bind_group(gpu_setup, 99760, 99754,
+                      {bg_entry(0, GpuBindResourceType::TextureView, 99700),
+                       bg_entry(1, GpuBindResourceType::Buffer, 99750)});
+    create_bind_group(gpu_setup, 99761, 99756,
+                      {bg_entry(0, GpuBindResourceType::TextureView, 99700),
+                       bg_entry(1, GpuBindResourceType::Buffer, 99751)});
+    run(ex, gpu_setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(99758);
+    set_bind_group2(frame, 0, 99760);
+    frame.dispatch_compute(1, 1, 1);
+    frame.set_compute_pipeline(99759);
+    set_bind_group2(frame, 0, 99761);
+    frame.dispatch_compute(1, 1, 1);
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    ex.poll();
+
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().invalid_bind_groups == before.invalid_bind_groups);
+    std::string err;
+    for (uint32_t buf_id : {99750u, 99751u}) {
+        std::vector<uint8_t> out;
+        CHECK(ex.read_buffer(buf_id, 0, 16, &out, &err));
+        CHECK(out.size() == 16);
+        if (out.size() == 16) {
+            float got[4]{};
+            std::memcpy(got, out.data(), 16);
+            CHECK(got[0] == 1.0f && got[1] == 0.5f && got[2] == 0.25f && got[3] == 1.0f);
+        }
+    }
 }
 
 // A title view whose array layer / mip range runs past the texture (an array T# longer than the resource):
@@ -6582,6 +6790,7 @@ int main() {
     test_bind_group_binding_fit(*ex);
     test_srgb_view_of_storage_texture(*ex);
     test_view_dimension_matches_entry(*ex);
+    test_view_dimension_adaptation_and_fallback(*ex);
     test_view_range_past_texture(*ex);
     test_storage_buffer_aliasing(*ex, false);
     test_storage_buffer_aliasing(*ex, true);
