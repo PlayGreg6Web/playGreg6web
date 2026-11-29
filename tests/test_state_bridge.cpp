@@ -7798,8 +7798,10 @@ void test_srgb_uav_hdr_storage_and_cpu_wideners() {
             CHECK(list.stats().storage_views_format_mismatch == 0);
             CHECK(list.stats().storage_views_converted == 0);
 
+            stream.clear();
+            device->submit(cs_enc);
             bool saw_bg = false;
-            for (const Packet& pk : decode(cs_enc)) {
+            for (const Packet& pk : decode_raw_stream(stream)) {
                 if (pk.opcode == GpuOpcode::CreateBindGroup2 &&
                     pk.payload.size() >= sizeof(GpuCreateBindGroup2Payload) + 3 * sizeof(GpuBindGroupEntry2)) {
                     const auto e0 = pod<GpuBindGroupEntry2>(pk, sizeof(GpuCreateBindGroup2Payload));
