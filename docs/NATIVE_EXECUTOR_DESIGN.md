@@ -41,6 +41,12 @@ Pinned versions: Dawn `v20261109.214834` (commit `7435fd87`), DXC `v1.9.2609`. M
 should track the Dawn revision of the Chrome stable used by `tools/replay_capture.py` (Chrome's
 `DEPS` names it), so the two sides run the same code.
 
+Local Dawn patches: `third_party/dawn/*.patch` are applied to that commit's source, which the
+first configure builds once into `%LOCALAPPDATA%/playgta6/cache/dawn` (`PLAYGTA6_DAWN_CACHE_DIR`;
+a few minutes on many cores, much longer on CI's 4). `-DPLAYGTA6_DAWN_PREBUILT=ON` uses the
+unpatched release tarball instead. Current patch: indirect-dispatch validation reuses its params
+buffer (one buffer per distinct params value instead of two placed resources per dispatch).
+
 ## Build
 
 ```

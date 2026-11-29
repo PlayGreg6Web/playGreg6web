@@ -2,3 +2,5 @@
 * text=auto
 # Shell scripts must keep LF endings even on Windows checkouts
 *.sh text eol=lf
+# Patches are applied with git apply and must keep LF endings
+*.patch text eol=lf

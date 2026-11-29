@@ -510,6 +510,74 @@ void test_compute(NativeExecutor& ex) {
     CHECK(ex.stats().device_errors == before.device_errors);
 }
 
+// Every workgroup adds 1 to out[num_workgroups.x]: a dispatch of (n, 1, 1) leaves out[n] == n.
+// num_workgroups also takes Dawn's duplicate-args path on D3D12.
+const char* kComputeCountWorkgroups = R"(
+@group(0) @binding(0) var<storage, read_write> out: array<atomic<u32>>;
+@compute @workgroup_size(1) fn cs_main(@builtin(num_workgroups) n: vec3u) { atomicAdd(&out[n.x], 1u); }
+)";
+
+// Many indirect dispatches in one pass, each at its own offset with its own args (two batches, the
+// second past one storage-offset alignment so offsets within the alignment repeat), plus one
+// over-limit dispatch that indirect validation must zero out. A params buffer shared with the wrong
+// offset reads another dispatch's args and fails the per-slot counts.
+void test_many_indirect_dispatches(NativeExecutor& ex) {
+    constexpr uint32_t kPerBatch = 16;
+    constexpr uint32_t kSecondBatch = 512;  // a multiple of every minStorageBufferOffsetAlignment
+    constexpr uint32_t kBad = kSecondBatch + 12 * kPerBatch;
+    constexpr uint32_t kSlots = 2 * kPerBatch + 1;
+    const ExecutorStats before = ex.stats();
+    gpu::CommandEncoder setup;
+    setup.create_buffer(470, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, kSlots * 4);
+    setup.create_buffer(471, GpuBufferUsage::Indirect | GpuBufferUsage::CopyDst, kBad + 12);
+    std::vector<uint32_t> args((kBad + 12) / 4, 0);
+    for (uint32_t k = 0; k < kPerBatch; ++k) {
+        args[3 * k] = k + 1;  // first batch: out[1..16]
+        args[3 * k + 1] = args[3 * k + 2] = 1;
+        args[kSecondBatch / 4 + 3 * k] = kPerBatch + k + 1;  // second batch: out[17..32]
+        args[kSecondBatch / 4 + 3 * k + 1] = args[kSecondBatch / 4 + 3 * k + 2] = 1;
+    }
+    args[kBad / 4] = 0x10000000u;  // over maxComputeWorkgroupsPerDimension
+    args[kBad / 4 + 1] = args[kBad / 4 + 2] = 1;
+    setup.write_buffer(471, 0, args.data(), static_cast<uint32_t>(args.size() * 4));
+    setup.create_shader_module(472, GpuShaderStage::Compute, kComputeCountWorkgroups);
+    create_layouts(setup, 473, 474, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    GpuCreateComputePipeline2Payload cp;
+    std::memset(&cp, 0, sizeof cp);
+    cp.id = 475;
+    cp.cs_module_id = 472;
+    cp.pipeline_layout_id = 474;
+    emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    create_bind_group(setup, 476, 473, {bg_entry(0, GpuBindResourceType::Buffer, 470)});
+    run(ex, setup);
+
+    gpu::CommandEncoder frame;
+    frame.begin_frame();
+    frame.set_compute_pipeline(475);
+    set_bind_group2(frame, 0, 476);
+    for (uint32_t k = 0; k < kPerBatch; ++k) {
+        frame.indirect(GpuOpcode::DispatchIndirect, 471, 12 * k);
+        if (k == kPerBatch / 2) frame.indirect(GpuOpcode::DispatchIndirect, 471, kBad);
+        frame.indirect(GpuOpcode::DispatchIndirect, 471, kSecondBatch + 12 * k);
+    }
+    frame.present();
+    run(ex, frame);
+    ex.wait_idle();
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex.read_buffer(470, 0, kSlots * 4, &out, &err));
+    CHECK(out.size() == kSlots * 4);
+    if (out.size() == kSlots * 4) {
+        for (uint32_t n = 0; n < kSlots; ++n) {
+            uint32_t got;
+            std::memcpy(&got, out.data() + 4 * n, 4);
+            CHECK(got == n);
+        }
+    }
+    CHECK(ex.stats().dispatches == before.dispatches + 2 * kPerBatch + 1);
+    CHECK(ex.stats().device_errors == before.device_errors);
+}
+
 // A texture copy ends the open compute pass; the title's compute pipeline is still current, so the dispatches after
 // the copy (direct and indirect) run on it instead of hitting Dawn's "No pipeline set".
 void test_compute_pipeline_survives_copy(NativeExecutor& ex) {
@@ -7064,6 +7132,7 @@ int main() {
     test_textured_draw(*ex);
     test_invalid_bind_group_skipped(*ex);
     test_compute(*ex);
+    test_many_indirect_dispatches(*ex);
     test_auto_layout_remap(*ex);
     test_indirect_dispatch_remaps_and_skips_invalid_pipeline(*ex);
     test_layout_fit_missing_group(*ex);
