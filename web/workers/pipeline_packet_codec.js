@@ -1,0 +1,1357 @@
+// Cohesive binary packet decoders, WGSL shader inspection/entry-point/binding analyzers,
+// and descriptor normalizers for CreateRenderPipeline2, CreateComputePipeline2, and v1/v2
+// async pipeline compilation extracted from web/workers/render_state_packets.js (Issue #2370).
+//
+// Dual classic Web Worker (importScripts -> globalThis.PlayGta6PipelinePacketCodec) and
+// Node CommonJS (module.exports) compatible, with zero leaked top-level lexical bindings.
+
+(function (globalScope) {
+  'use strict';
+
+  function resolveSiblingModule(globalKey, relPath) {
+    if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+      return globalThis[globalKey];
+    }
+    if (globalScope && globalScope[globalKey]) {
+      return globalScope[globalKey];
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts(relPath);
+      } catch (_) {
+        // Optional sibling unavailable in mocked worker context.
+      }
+      if (typeof globalThis !== 'undefined' && globalThis[globalKey]) {
+        return globalThis[globalKey];
+      }
+      if (globalScope && globalScope[globalKey]) {
+        return globalScope[globalKey];
+      }
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require(relPath);
+        if (mod) return mod;
+      } catch (_) {
+        // Optional sibling unavailable in Node context.
+      }
+    }
+    return null;
+  }
+
+  const enums = resolveSiblingModule('PlayGta6WgpuEnumTables', './wgpu_enum_tables.js');
+  if (!enums) {
+    throw new Error(
+      'pipeline_packet_codec.js requires wgpu_enum_tables.js (globalThis.PlayGta6WgpuEnumTables)'
+    );
+  }
+
+  const passCodec = resolveSiblingModule(
+    'PlayGta6RenderPassPacketCodec',
+    './render_pass_packet_codec.js'
+  );
+  if (!passCodec) {
+    throw new Error(
+      'pipeline_packet_codec.js requires render_pass_packet_codec.js (globalThis.PlayGta6RenderPassPacketCodec)'
+    );
+  }
+
+  const {
+    KEY_OFFSET,
+    KEY_SIZE,
+    DEFAULT_ENTRY_POINTS,
+    ALPHA_LESS_COLOR_FORMATS,
+    deviceHasFeature,
+    isDepthTextureFormat,
+    isDepthOrStencilTextureFormat,
+    hasStencilAspect,
+    isMultisampleSupported,
+  } = enums;
+
+  const {
+    decodeRenderPipelineKey,
+    sanitizeColorTargetBlendState,
+    validateVertexBufferLayouts,
+  } = passCodec;
+
+  const CREATE_RENDER_PIPELINE2_MIN_BYTES = KEY_OFFSET + KEY_SIZE;
+  const CREATE_COMPUTE_PIPELINE2_MIN_BYTES = 12;
+  const EMPTY_FRAGMENT_WGSL = '@fragment fn fs_main() {}\n';
+  const VALID_WGSL_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const WGSL_GROUP0_RE = /@group\(\s*0\s*\)/;
+  const WGSL_GROUP0_VAR_RE =
+    /(?:@group\s*\(\s*0[ui]?\s*\)\s*@binding\s*\(\s*(\d+)[ui]?\s*\)|@binding\s*\(\s*(\d+)[ui]?\s*\)\s*@group\s*\(\s*0[ui]?\s*\))\s*var(?:\s*<\s*([^>]+)\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^;]+);/g;
+
+  const MAX_PARSED_WGSL_CACHE_ENTRIES = 512;
+  const _parsedWgslGroup0Cache = new Map();
+  const _parsedWgslStageEntriesCache = new Map();
+
+  function _setBoundedCache(map, key, value) {
+    if (map.has(key)) {
+      map.delete(key);
+    } else if (map.size >= MAX_PARSED_WGSL_CACHE_ENTRIES) {
+      const oldest = map.keys().next().value;
+      if (oldest !== undefined) {
+        map.delete(oldest);
+      }
+    }
+    map.set(key, value);
+  }
+
+  // ---- Pure binary packet header decoders ----
+
+  function decodeCreateRenderPipeline2Header(view, offset = 0, out = null) {
+    if (
+      !view ||
+      typeof view.getUint32 !== 'function' ||
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      offset + CREATE_RENDER_PIPELINE2_MIN_BYTES > view.byteLength
+    ) {
+      return null;
+    }
+    const id = view.getUint32(offset, true);
+    const vsId = view.getUint32(offset + 4, true);
+    const fsId = view.getUint32(offset + 8, true);
+    const layoutId = view.getUint32(offset + 12, true);
+    const keyOffset = offset + KEY_OFFSET;
+    if (out) {
+      out.id = id;
+      out.vsId = vsId;
+      out.fsId = fsId;
+      out.layoutId = layoutId;
+      out.keyOffset = keyOffset;
+      return out;
+    }
+    return { id, vsId, fsId, layoutId, keyOffset };
+  }
+
+  function decodeCreateComputePipeline2Header(view, offset = 0, out = null) {
+    if (
+      !view ||
+      typeof view.getUint32 !== 'function' ||
+      !Number.isInteger(offset) ||
+      offset < 0 ||
+      offset + CREATE_COMPUTE_PIPELINE2_MIN_BYTES > view.byteLength
+    ) {
+      return null;
+    }
+    const id = view.getUint32(offset, true);
+    const csId = view.getUint32(offset + 4, true);
+    const layoutId = view.getUint32(offset + 8, true);
+    if (out) {
+      out.id = id;
+      out.csId = csId;
+      out.layoutId = layoutId;
+      return out;
+    }
+    return { id, csId, layoutId };
+  }
+
+  // ---- WGSL shader inspection & entry-point / @group(0) binding analyzers ----
+
+  // Strips WGSL line (//) and nestable block (/* ... */) comments so commented-out entry points are ignored.
+  function stripWgslComments(code) {
+    if (typeof code !== 'string' || code.length === 0) return '';
+    if (code.indexOf('//') === -1 && code.indexOf('/*') === -1) return code;
+    const chunks = [];
+    let chunkStart = 0;
+    let blockDepth = 0;
+    const len = code.length;
+    for (let i = 0; i < len; i += 1) {
+      const ch = code.charCodeAt(i);
+      if (blockDepth > 0) {
+        if (ch === 47 /* '/' */ && i + 1 < len && code.charCodeAt(i + 1) === 42 /* '*' */) {
+          blockDepth += 1;
+          i += 1;
+        } else if (ch === 42 /* '*' */ && i + 1 < len && code.charCodeAt(i + 1) === 47 /* '/' */) {
+          blockDepth -= 1;
+          i += 1;
+          chunks.push(' ');
+          if (blockDepth === 0) {
+            chunkStart = i + 1;
+          }
+        } else if (ch === 10 /* '\n' */) {
+          chunks.push('\n');
+        }
+        continue;
+      }
+      if (ch === 47 /* '/' */ && i + 1 < len) {
+        const next = code.charCodeAt(i + 1);
+        if (next === 47 /* '/' */) {
+          if (i > chunkStart) {
+            chunks.push(code.slice(chunkStart, i));
+          }
+          i += 2;
+          while (i < len && code.charCodeAt(i) !== 10 /* '\n' */) i += 1;
+          if (i < len && code.charCodeAt(i) === 10 /* '\n' */) {
+            chunks.push('\n');
+          }
+          chunkStart = i + 1;
+          continue;
+        }
+        if (next === 42 /* '*' */) {
+          if (i > chunkStart) {
+            chunks.push(code.slice(chunkStart, i));
+          }
+          blockDepth = 1;
+          i += 1;
+          chunkStart = len;
+          continue;
+        }
+      }
+    }
+    if (blockDepth === 0 && chunkStart < len) {
+      chunks.push(code.slice(chunkStart));
+    }
+    return chunks.join('');
+  }
+
+  function findWgslStageEntryPoints(code, stage) {
+    if (typeof code !== 'string' || code.length === 0) return [];
+    const stageAttr =
+      stage === 'vertex' || stage === 'fragment' || stage === 'compute' ? stage : null;
+    if (!stageAttr) return [];
+    const cacheKey = `${stageAttr}\0${code}`;
+    const cached = _parsedWgslStageEntriesCache.get(cacheKey);
+    if (cached !== undefined) return cached;
+    const cleaned = stripWgslComments(code);
+    const re = new RegExp(
+      `@${stageAttr}\\b(?:\\s*@[A-Za-z_][A-Za-z0-9_]*(?:\\s*\\([^)]*\\))?)*\\s*fn\\s+([A-Za-z_][A-Za-z0-9_]*)`,
+      'g'
+    );
+    const found = [];
+    let match;
+    while ((match = re.exec(cleaned)) !== null) {
+      if (!found.includes(match[1])) {
+        found.push(match[1]);
+      }
+    }
+    const frozen = Object.freeze(found);
+    _setBoundedCache(_parsedWgslStageEntriesCache, cacheKey, frozen);
+    return frozen;
+  }
+
+  // #1953 parity: extracts the set of `@location(N)` color output indices written by a WGSL
+  // `@fragment` entry point. Returns a Set<number> when the fragment return signature is complete
+  // and parseable, or `null` when unavailable/compacted/unparseable (fail-open to avoid false zeroes).
+  function parseWgslFragmentOutputLocations(wgslSource, entryPointName = null) {
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return null;
+    const cleaned = stripWgslComments(wgslSource);
+    if (cleaned.length === 0) return null;
+    const fragFnRe =
+      /@fragment\b(?:\s*@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?)*\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+    let chosenMatch = null;
+    let match;
+    while ((match = fragFnRe.exec(cleaned)) !== null) {
+      if (!entryPointName || match[1] === entryPointName) {
+        chosenMatch = match;
+        break;
+      }
+      if (!chosenMatch) chosenMatch = match;
+    }
+    if (!chosenMatch) return null;
+    let i = chosenMatch.index + chosenMatch[0].length;
+    let parenDepth = 1;
+    while (i < cleaned.length && parenDepth > 0) {
+      if (cleaned[i] === '(') parenDepth += 1;
+      else if (cleaned[i] === ')') parenDepth -= 1;
+      i += 1;
+    }
+    const braceIdx = cleaned.indexOf('{', i);
+    if (braceIdx < 0) return null;
+    const sigTail = cleaned.slice(i, braceIdx).trim();
+    if (!sigTail.startsWith('->')) {
+      // Void fragment shader writes zero color locations (e.g. depth-only or empty fs_main).
+      return new Set();
+    }
+    const retClause = sigTail.slice(2).trim();
+    const locations = new Set();
+    const directLocRe = /@location\s*\(\s*(\d+)[ui]?\s*\)/g;
+    let lm;
+    while ((lm = directLocRe.exec(retClause)) !== null) {
+      const idx = parseInt(lm[1], 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
+    }
+    if (locations.size > 0) return locations;
+    if (/@builtin\s*\(/.test(retClause)) {
+      // e.g. `-> @builtin(frag_depth) f32` writes no color targets.
+      return new Set();
+    }
+    // Check for a named return struct `-> FsOut`.
+    const strippedAttrs = retClause.replace(/@[A-Za-z_][A-Za-z0-9_]*(?:\s*\([^)]*\))?/g, '').trim();
+    const structNameMatch = /^([A-Za-z_][A-Za-z0-9_]*)$/.exec(strippedAttrs);
+    if (!structNameMatch) return null;
+    const structName = structNameMatch[1];
+    const structRe = new RegExp(`\\bstruct\\s+${structName}\\s*\\{([\\s\\S]*?)\\}`);
+    const sm = structRe.exec(cleaned);
+    if (!sm) return null;
+    directLocRe.lastIndex = 0;
+    while ((lm = directLocRe.exec(sm[1])) !== null) {
+      const idx = parseInt(lm[1], 10);
+      if (Number.isInteger(idx) && idx >= 0 && idx < 8) locations.add(idx);
+    }
+    return locations;
+  }
+
+  function normalizeEntryPointName(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || !VALID_WGSL_IDENT_RE.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  function getShaderSourceText(shaderEntry) {
+    if (!shaderEntry || typeof shaderEntry !== 'object') return null;
+    if (typeof shaderEntry.code === 'string' && shaderEntry.code.length > 0) return shaderEntry.code;
+    if (typeof shaderEntry.wgsl === 'string' && shaderEntry.wgsl.length > 0) return shaderEntry.wgsl;
+    if (
+      shaderEntry.module &&
+      typeof shaderEntry.module.code === 'string' &&
+      shaderEntry.module.code.length > 0
+    ) {
+      return shaderEntry.module.code;
+    }
+    return null;
+  }
+
+  function wgslDeclaresGroup0(code) {
+    return typeof code === 'string' && code.length > 0 && WGSL_GROUP0_RE.test(code);
+  }
+
+  function classifyWgslTextureDim(typePrefix) {
+    if (typePrefix.endsWith('_2d_array')) return '2d-array';
+    if (typePrefix.endsWith('_cube_array')) return 'cube-array';
+    if (typePrefix.endsWith('_cube')) return 'cube';
+    if (typePrefix.endsWith('_3d')) return '3d';
+    if (typePrefix.endsWith('_1d')) return '1d';
+    if (typePrefix.endsWith('_2d') || typePrefix === 'texture_external') return '2d';
+    return '2d';
+  }
+
+  function extractWgslFunctionBodies(cleaned) {
+    const fnRe = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/g;
+    let bodies = '';
+    let foundFn = false;
+    let match;
+    while ((match = fnRe.exec(cleaned)) !== null) {
+      let i = match.index + match[0].length;
+      let parenDepth = 1;
+      while (i < cleaned.length && parenDepth > 0) {
+        if (cleaned[i] === '(') parenDepth += 1;
+        else if (cleaned[i] === ')') parenDepth -= 1;
+        i += 1;
+      }
+      while (i < cleaned.length && cleaned[i] !== '{') {
+        if (cleaned[i] === ';') break;
+        i += 1;
+      }
+      if (i >= cleaned.length || cleaned[i] !== '{') continue;
+      foundFn = true;
+      const bodyStart = i + 1;
+      let braceDepth = 1;
+      i += 1;
+      while (i < cleaned.length && braceDepth > 0) {
+        if (cleaned[i] === '{') braceDepth += 1;
+        else if (cleaned[i] === '}') braceDepth -= 1;
+        i += 1;
+      }
+      bodies += cleaned.slice(bodyStart, Math.max(bodyStart, i - 1)) + '\n';
+      fnRe.lastIndex = i;
+    }
+    return { hasFunction: foundFn, bodies };
+  }
+
+  // Parses statically referenced @group(0) @binding(N) (or @binding(N) @group(0)) var declarations
+  // in WGSL source, returning entries sorted and deduplicated by binding index.
+  function parseWgslGroup0Bindings(wgslSource) {
+    if (typeof wgslSource !== 'string' || wgslSource.length === 0) return [];
+    const cached = _parsedWgslGroup0Cache.get(wgslSource);
+    if (cached !== undefined) return cached;
+    const cleaned = stripWgslComments(wgslSource);
+    if (cleaned.length === 0) return [];
+
+    const matches = [];
+    WGSL_GROUP0_VAR_RE.lastIndex = 0;
+    let match;
+    while ((match = WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
+      const bindingStr = match[1] !== undefined ? match[1] : match[2];
+      const binding = parseInt(bindingStr, 10);
+      if (!Number.isInteger(binding) || binding < 0) continue;
+      matches.push({
+        binding,
+        addrRaw: match[3] ? match[3].trim() : '',
+        varName: match[4],
+        typeRaw: match[5].trim(),
+      });
+    }
+    if (matches.length === 0) return [];
+
+    const { hasFunction, bodies: usageSource } = extractWgslFunctionBodies(cleaned);
+
+    const byBinding = new Map();
+    for (let i = 0; i < matches.length; i += 1) {
+      const m = matches[i];
+      if (byBinding.has(m.binding)) continue;
+      if (hasFunction) {
+        const refRe = new RegExp(`(?:^|[^A-Za-z0-9_.])${m.varName}(?![A-Za-z0-9_])`);
+        if (!refRe.test(usageSource)) continue;
+      }
+
+      let entry = null;
+      if (m.addrRaw.length > 0) {
+        const parts = m.addrRaw.split(',').map((s) => s.trim().toLowerCase());
+        if (parts[0] === 'uniform') {
+          entry = { binding: m.binding, kind: 'uniform' };
+        } else if (parts[0] === 'storage') {
+          entry = {
+            binding: m.binding,
+            kind: parts[1] === 'read' ? 'read-only-storage' : 'storage',
+          };
+        }
+      } else if (/^sampler_comparison\b/.test(m.typeRaw)) {
+        entry = { binding: m.binding, kind: 'sampler', comparison: true };
+      } else if (/^sampler\b/.test(m.typeRaw)) {
+        entry = { binding: m.binding, kind: 'sampler' };
+      } else if (/^texture_storage_/.test(m.typeRaw)) {
+        const prefixMatch = /^(texture_storage_[A-Za-z0-9_]+)/.exec(m.typeRaw);
+        const prefix = prefixMatch ? prefixMatch[1] : 'texture_storage_2d';
+        const fmtMatch = /^texture_storage_[A-Za-z0-9_]+\s*<\s*([A-Za-z0-9_-]+)/.exec(m.typeRaw);
+        entry = {
+          binding: m.binding,
+          kind: 'storage-texture',
+          viewDimension: classifyWgslTextureDim(prefix),
+        };
+        if (fmtMatch && fmtMatch[1]) {
+          entry.storageFormat = fmtMatch[1];
+        }
+      } else if (/^texture_/.test(m.typeRaw)) {
+        const prefixMatch = /^(texture_[A-Za-z0-9_]+)/.exec(m.typeRaw);
+        const prefix = prefixMatch ? prefixMatch[1] : 'texture_2d';
+        entry = {
+          binding: m.binding,
+          kind: 'texture',
+          viewDimension: classifyWgslTextureDim(prefix),
+        };
+        if (prefix.includes('_multisampled_')) {
+          entry.multisampled = true;
+        }
+        if (prefix.startsWith('texture_depth_')) {
+          entry.sampleType = 'depth';
+        } else {
+          const genericMatch = /<\s*(u32|i32|f32)\s*>/.exec(m.typeRaw);
+          if (genericMatch) {
+            if (genericMatch[1] === 'u32') entry.sampleType = 'uint';
+            else if (genericMatch[1] === 'i32') entry.sampleType = 'sint';
+          }
+        }
+      }
+
+      if (entry) {
+        byBinding.set(m.binding, entry);
+      }
+    }
+
+    const result = Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
+    _setBoundedCache(_parsedWgslGroup0Cache, wgslSource, result);
+    return result;
+  }
+
+  function mergeWgslGroup0Bindings(vsBindings, fsBindings) {
+    const byBinding = new Map();
+    if (Array.isArray(vsBindings)) {
+      for (let i = 0; i < vsBindings.length; i += 1) {
+        byBinding.set(vsBindings[i].binding, vsBindings[i]);
+      }
+    }
+    if (Array.isArray(fsBindings)) {
+      for (let i = 0; i < fsBindings.length; i += 1) {
+        const fb = fsBindings[i];
+        const existing = byBinding.get(fb.binding);
+        if (!existing) {
+          byBinding.set(fb.binding, fb);
+        } else if (existing.kind === 'read-only-storage' && fb.kind === 'storage') {
+          byBinding.set(fb.binding, fb);
+        }
+      }
+    }
+    return Array.from(byBinding.values()).sort((a, b) => a.binding - b.binding);
+  }
+
+  // Checks whether an explicit @group(0) BindGroupLayout's entries satisfy every binding declared
+  // and statically referenced by a WGSL shader (or VS+FS pair).
+  function isExplicitLayoutCompatibleWithWgsl(group0Entries, wgslBindings) {
+    if (!Array.isArray(wgslBindings) || wgslBindings.length === 0) return true;
+    if (!Array.isArray(group0Entries)) return true;
+
+    for (let i = 0; i < wgslBindings.length; i += 1) {
+      const b = wgslBindings[i];
+      const e = group0Entries.find((x) => x && x.binding === b.binding);
+      if (!e) return false;
+      switch (b.kind) {
+        case 'uniform':
+          if (!(e.buffer && (!e.buffer.type || e.buffer.type === 'uniform'))) return false;
+          break;
+        case 'read-only-storage':
+          if (!(e.buffer && (e.buffer.type === 'read-only-storage' || e.buffer.type === 'storage'))) {
+            return false;
+          }
+          break;
+        case 'storage':
+          if (!(e.buffer && e.buffer.type === 'storage')) return false;
+          break;
+        case 'texture':
+          if (!e.texture) return false;
+          break;
+        case 'storage-texture':
+          if (!e.storageTexture) return false;
+          break;
+        case 'sampler':
+          if (!e.sampler) return false;
+          break;
+        default:
+          return false;
+      }
+    }
+    return true;
+  }
+
+  // Resolves the WebGPU shader stage entry point: defaults to vs_main/fs_main/cs_main per
+  // docs/gpu_commands.md, while honoring explicit entryPoint metadata and WGSL source declarations
+  // (such as legacy `@fragment fn ps_main` from older packs).
+  function resolveShaderEntryPoint(shaderEntry, stage) {
+    const defaultEntryPoint = DEFAULT_ENTRY_POINTS[stage] || 'vs_main';
+    const explicit =
+      normalizeEntryPointName(shaderEntry && shaderEntry.entryPoint) ||
+      normalizeEntryPointName(shaderEntry && shaderEntry.entry_point);
+    const sourceText = getShaderSourceText(shaderEntry);
+    const declared = sourceText ? findWgslStageEntryPoints(sourceText, stage) : [];
+
+    let entryPoint = defaultEntryPoint;
+    let reason = 'default';
+
+    if (declared.length > 0) {
+      if (explicit && declared.includes(explicit)) {
+        entryPoint = explicit;
+        reason = explicit === defaultEntryPoint ? 'default' : 'metadata+source';
+      } else if (declared.includes(defaultEntryPoint)) {
+        entryPoint = defaultEntryPoint;
+        reason = 'default';
+      } else {
+        entryPoint = declared[0];
+        reason = explicit ? 'source-override' : 'source-inspect';
+      }
+    } else if (explicit) {
+      entryPoint = explicit;
+      reason = explicit === defaultEntryPoint ? 'default' : 'metadata';
+    }
+
+    return {
+      entryPoint,
+      defaultEntryPoint,
+      remapped: entryPoint !== defaultEntryPoint,
+      reason,
+    };
+  }
+
+  // ---- Pure render pipeline state normalizers ----
+
+  function sanitizeRenderPipelinePrimitive(primitive, device, pipeId, onWarning) {
+    if (primitive && primitive.unclippedDepth && !deviceHasFeature(device, 'depth-clip-control')) {
+      delete primitive.unclippedDepth;
+      if (typeof onWarning === 'function') {
+        onWarning(
+          'rp-unclipped-depth-unsupported',
+          `render pipeline ${pipeId}: stripped unclippedDepth without depth-clip-control feature`
+        );
+      }
+    }
+    return primitive;
+  }
+
+  function sanitizeRenderPipelineDepthStencil(depthStencil, topology, device, pipeId, onWarning) {
+    if (!depthStencil) return undefined;
+    if (!isDepthOrStencilTextureFormat(depthStencil.format)) {
+      if (typeof onWarning === 'function') {
+        onWarning(
+          `rp-invalid-ds-format:${depthStencil.format}`,
+          `render pipeline ${pipeId}: dropped non-depth-stencil format ${depthStencil.format}`
+        );
+      }
+      return undefined;
+    }
+    let out = depthStencil;
+    if (
+      out.format === 'depth32float-stencil8' &&
+      !deviceHasFeature(device, 'depth32float-stencil8')
+    ) {
+      out = { ...out, format: 'depth24plus-stencil8' };
+      if (typeof onWarning === 'function') {
+        onWarning(
+          'rp-depth32float-stencil8-fallback',
+          `render pipeline ${pipeId}: downgraded depth32float-stencil8 to depth24plus-stencil8`
+        );
+      }
+    }
+    const topo = topology || 'triangle-list';
+    if (
+      (topo === 'point-list' || topo === 'line-list' || topo === 'line-strip') &&
+      (out.depthBias !== 0 || out.depthBiasSlopeScale !== 0 || out.depthBiasClamp !== 0)
+    ) {
+      out = {
+        ...out,
+        depthBias: 0,
+        depthBiasSlopeScale: 0,
+        depthBiasClamp: 0,
+      };
+      if (typeof onWarning === 'function') {
+        onWarning(
+          `rp-depth-bias-nontriangle:${topo}`,
+          `render pipeline ${pipeId}: zeroed depthBias on non-triangle topology ${topo}`
+        );
+      }
+    }
+    if (!hasStencilAspect(out.format)) {
+      const sf = out.stencilFront;
+      const sb = out.stencilBack;
+      const nonDefaultStencil =
+        (sf &&
+          (sf.compare !== 'always' ||
+            sf.failOp !== 'keep' ||
+            sf.depthFailOp !== 'keep' ||
+            sf.passOp !== 'keep')) ||
+        (sb &&
+          (sb.compare !== 'always' ||
+            sb.failOp !== 'keep' ||
+            sb.depthFailOp !== 'keep' ||
+            sb.passOp !== 'keep'));
+      if (nonDefaultStencil) {
+        out = {
+          ...out,
+          stencilFront: { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+          stencilBack: { compare: 'always', failOp: 'keep', depthFailOp: 'keep', passOp: 'keep' },
+        };
+      }
+    }
+    return out;
+  }
+
+  function sanitizeRenderPipelineMultisample(multisample, targets, depthStencil, device) {
+    const out = multisample
+      ? { ...multisample }
+      : { count: 1, mask: 0xffffffff, alphaToCoverageEnabled: false };
+    if (out.count > 1) {
+      let msaaOk = out.count >= 4;
+      if (msaaOk && Array.isArray(targets)) {
+        for (let i = 0; i < targets.length; i += 1) {
+          if (targets[i] && !isMultisampleSupported(targets[i].format, device)) {
+            msaaOk = false;
+            break;
+          }
+        }
+      }
+      if (msaaOk && depthStencil && !isMultisampleSupported(depthStencil.format, device)) {
+        msaaOk = false;
+      }
+      out.count = msaaOk ? 4 : 1;
+    } else {
+      out.count = 1;
+    }
+    if (out.alphaToCoverageEnabled) {
+      const target0 = Array.isArray(targets) && targets.length > 0 ? targets[0] : null;
+      if (out.count <= 1 || !target0 || ALPHA_LESS_COLOR_FORMATS.has(target0.format)) {
+        out.alphaToCoverageEnabled = false;
+      }
+    }
+    return out;
+  }
+
+  // ---- Pipeline descriptor building, compilation, and installation ----
+
+  // W106: materialize lazy GPUShaderModule on first pipeline reference.
+  function ensureShaderModule(handler, id) {
+    if (handler.processor && typeof handler.processor.ensureShaderModule === 'function') {
+      return handler.processor.ensureShaderModule(id);
+    }
+    return handler.processor && handler.processor.shaderModules
+      ? handler.processor.shaderModules.get(id) || null
+      : null;
+  }
+
+  // The exact GPURenderPipelineDescriptor for a CreateRenderPipeline2 payload at `offset`.
+  function buildRenderPipelineDescriptor(handler, view, offset) {
+    handler._lastBuiltRenderPipelineAutoLayout = null;
+    const pipeId = view.getUint32(offset, true);
+    const vsId = view.getUint32(offset + 4, true);
+    const fsId = view.getUint32(offset + 8, true);
+    const layoutId = view.getUint32(offset + 12, true);
+    let layout = handler._layoutFor(layoutId);
+    const vs = handler._ensureShaderModule(vsId);
+    if (!vs || !layout) {
+      if (!vs) handler._packetError = `unknown vertex shader module ${vsId}`;
+      return null;
+    }
+    const keyBase = offset + KEY_OFFSET;
+    const key = decodeRenderPipelineKey(view, keyBase);
+    const vertexCheck = validateVertexBufferLayouts(key.buffers, handler.device);
+    if (!vertexCheck.valid) {
+      handler._packetError = `render pipeline vertex layout invalid: ${vertexCheck.error}`;
+      return null;
+    }
+    const expectedAttrs = Math.min(view.getUint32(keyBase + 176, true), 16);
+    let attachedAttrs = 0;
+    for (let i = 0; i < key.buffers.length; i += 1) {
+      const b = key.buffers[i];
+      if (b) attachedAttrs += b.attributes.length;
+    }
+    if (attachedAttrs !== expectedAttrs) {
+      handler._packetError = `render pipeline vertex layout dropped attributes (${attachedAttrs}/${expectedAttrs})`;
+      return null;
+    }
+    for (let i = 0; i < key.targets.length; i += 1) {
+      const target = key.targets[i];
+      if (target && (!target.format || target.format === 'undefined')) {
+        handler._packetError = `render pipeline target ${i}: invalid texture format`;
+        return null;
+      }
+    }
+    let fs = null;
+    let fragmentModule = null;
+    let targets = key.targets;
+    const fsEntryPoint = fsId !== 0 ? null : DEFAULT_ENTRY_POINTS.fragment;
+    let resolvedFsEntryPoint = fsEntryPoint;
+    if (fsId !== 0) {
+      fs = handler._ensureShaderModule(fsId);
+      if (!fs) {
+        handler._packetError = `unknown fragment shader module ${fsId}`;
+        return null;
+      }
+      fragmentModule = fs.module;
+      resolvedFsEntryPoint = handler._resolveEntryPoint(fs, 'fragment');
+      if (Array.isArray(targets) && targets.length > 0) {
+        const targetCount = targets.length;
+        const sanitizedTargets = new Array(targetCount);
+        for (let idx = 0; idx < targetCount; idx += 1) {
+          const t = targets[idx];
+          if (!t) {
+            sanitizedTargets[idx] = null;
+            continue;
+          }
+          const checked = sanitizeColorTargetBlendState(t, handler.device, targetCount);
+          if (checked.stripped) {
+            handler.telemetry.strippedNonBlendableBlends += 1;
+            handler._recordTelemetryWarningOnce(
+              `strip-blend:${t.format}:${idx}`,
+              `render pipeline ${pipeId} target ${idx}: stripped blend state on ${t.format} (${checked.reason})`
+            );
+          }
+          sanitizedTargets[idx] = checked.target;
+        }
+        targets = sanitizedTargets;
+      }
+    } else if (key.colorTargetCount > 0) {
+      // No pixel shader but color targets: an empty fragment stage that writes nothing.
+      if (!handler.emptyFragment) {
+        handler.emptyFragment = handler.device.createShaderModule({ code: EMPTY_FRAGMENT_WGSL });
+      }
+      fragmentModule = handler.emptyFragment;
+      const noWriteTargets = new Array(targets.length);
+      for (let i = 0; i < targets.length; i += 1) {
+        const t = targets[i];
+        noWriteTargets[i] = t ? { format: t.format, writeMask: 0 } : null;
+      }
+      targets = noWriteTargets;
+    }
+
+    const warnOnce = (warnKey, msg) => handler._recordTelemetryWarningOnce(warnKey, msg);
+
+    // Dawn-strict primitive sanitization: gate unclippedDepth on depth-clip-control.
+    sanitizeRenderPipelinePrimitive(key.primitive, handler.device, pipeId, warnOnce);
+
+    // Dawn-strict depthStencil sanitization (#1904/#1940 parity).
+    const depthStencil = sanitizeRenderPipelineDepthStencil(
+      key.depthStencil,
+      key.primitive ? key.primitive.topology : 'triangle-list',
+      handler.device,
+      pipeId,
+      warnOnce
+    );
+
+    // Dawn-strict multisample sanitization: count must be 1 or 4 (and all targets must support MSAA),
+    // and alphaToCoverageEnabled requires count > 1 plus an alpha-capable target 0.
+    const multisample = sanitizeRenderPipelineMultisample(
+      key.multisample,
+      targets,
+      depthStencil,
+      handler.device
+    );
+
+    const vsSource = getShaderSourceText(vs);
+    const fsSource = fs ? getShaderSourceText(fs) : null;
+    const wgslBindings = mergeWgslGroup0Bindings(
+      vsSource ? parseWgslGroup0Bindings(vsSource) : [],
+      fsSource ? parseWgslGroup0Bindings(fsSource) : []
+    );
+    let autoLayoutRemap = false;
+    const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
+    if (
+      layoutId !== 0 &&
+      layoutMeta &&
+      !isExplicitLayoutCompatibleWithWgsl(layoutMeta.group0Entries, wgslBindings)
+    ) {
+      layout = 'auto';
+      autoLayoutRemap = true;
+      handler._lastBuiltRenderPipelineAutoLayout = { autoLayoutRemap: true, wgslBindings };
+      handler._recordTelemetryWarningOnce(
+        `auto-layout-remap:render:${pipeId}:${layoutId}`,
+        `render pipeline ${pipeId}: explicit layout ${layoutId} incompatible with WGSL @group(0) bindings; falling back to layout:'auto'`
+      );
+    } else {
+      handler._lastBuiltRenderPipelineAutoLayout = { autoLayoutRemap: false, wgslBindings };
+    }
+
+    if (layoutId === 0 || autoLayoutRemap) {
+      handler.telemetry.autoLayoutFallbacks += 1;
+    } else if (layoutMeta && layoutMeta.isSingleGroup0) {
+      handler.telemetry.rootSigGroup0Layouts += 1;
+    }
+    if (depthStencil && isDepthTextureFormat(depthStencil.format) && view.getUint8(keyBase + 122) === 0) {
+      handler.telemetry.depthCompareDefaults += 1;
+    }
+
+    const vsEntryPoint = handler._resolveEntryPoint(vs, 'vertex');
+    const descriptor = {
+      layout,
+      vertex: { module: vs.module, entryPoint: vsEntryPoint, buffers: key.buffers },
+      primitive: key.primitive,
+      multisample,
+    };
+    if (depthStencil) descriptor.depthStencil = depthStencil;
+    if (fragmentModule) {
+      descriptor.fragment = {
+        module: fragmentModule,
+        entryPoint: resolvedFsEntryPoint || DEFAULT_ENTRY_POINTS.fragment,
+        targets,
+      };
+    }
+    return descriptor;
+  }
+
+  function createRenderPipeline(handler, view, offset) {
+    const descriptor = handler.buildRenderPipelineDescriptor(view, offset);
+    if (!descriptor) return false;
+    const autoLayoutInfo = handler._lastBuiltRenderPipelineAutoLayout;
+    handler._lastBuiltRenderPipelineAutoLayout = null;
+    const id = view.getUint32(offset, true);
+    const vsId = view.getUint32(offset + 4, true);
+    const fsId = view.getUint32(offset + 8, true);
+    const layoutId = view.getUint32(offset + 12, true);
+    const info = {
+      vsId,
+      fsId,
+      layoutId,
+      autoLayoutRemap: Boolean(autoLayoutInfo && autoLayoutInfo.autoLayoutRemap),
+      wgslBindings:
+        autoLayoutInfo && Array.isArray(autoLayoutInfo.wgslBindings) ? autoLayoutInfo.wgslBindings : [],
+    };
+    const asyncCache = handler._asyncPipelineCacheFor('render');
+    if (asyncCache) {
+      return handler._compileRenderPipelineAsync(asyncCache, id, descriptor, info);
+    }
+    let pipeline;
+    try {
+      pipeline = handler.device.createRenderPipeline(descriptor);
+    } catch (err) {
+      handler._packetError = `render pipeline ${id}: ${String(
+        err && err.message ? err.message : err
+      )}`;
+      return false;
+    }
+    handler._installRenderPipeline(id, pipeline, descriptor, info);
+    return true;
+  }
+
+  // ---- W103: async pipeline compilation (processor.asyncPipelineCache) ----
+
+  function asyncPipelineCacheFor(handler, kind) {
+    const cache = handler.processor && handler.processor.asyncPipelineCache;
+    if (
+      !cache ||
+      typeof cache.compileRenderPipeline !== 'function' ||
+      typeof cache.compileComputePipeline !== 'function'
+    ) {
+      return null;
+    }
+    const method = kind === 'compute' ? 'createComputePipelineAsync' : 'createRenderPipelineAsync';
+    return handler.device && typeof handler.device[method] === 'function' ? cache : null;
+  }
+
+  function isAsyncPipelinePending(handler, id, isCompute) {
+    if (
+      (isCompute ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines).has(id)
+    ) {
+      return true;
+    }
+    const proc = handler.processor;
+    if (proc && proc._pendingRangedPipelines && proc._pendingRangedPipelines.has(id)) {
+      const live = isCompute ? proc.computePipelines : proc.pipelines;
+      if (!live || !live.has(id)) {
+        const rec = proc._pendingRangedPipelines.get(id);
+        const recIsCompute = Boolean(rec && (rec.kind === 'compute' || rec.kind === 'compute2'));
+        if (!rec || recIsCompute === Boolean(isCompute)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  function compilePipelineAsync(handler, asyncCache, kind, id, descriptor, fallbackDescriptor, install) {
+    const isCompute = kind === 'compute';
+    const pending = isCompute ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
+    const live = isCompute ? handler.processor.computePipelines : handler.processor.pipelines;
+    // A re-created id must never draw with its previous pipeline or receive an older compile.
+    if (typeof asyncCache.delete === 'function') asyncCache.delete(id);
+    if (live && typeof live.delete === 'function') live.delete(id);
+    const token = {};
+    pending.set(id, token);
+    handler.telemetry.asyncPipelineCompiles += 1;
+    const compile = isCompute ? asyncCache.compileComputePipeline : asyncCache.compileRenderPipeline;
+    let promise;
+    try {
+      promise = Promise.resolve(compile.call(asyncCache, id, descriptor, { fallbackDescriptor }));
+    } catch (err) {
+      promise = Promise.resolve({ id, status: 'failed', error: err });
+    }
+    promise.then(
+      (result) => handler._onAsyncPipelineSettled(kind, id, token, result, install),
+      (err) => handler._onAsyncPipelineSettled(kind, id, token, { id, status: 'failed', error: err }, install)
+    );
+    return true;
+  }
+
+  function onAsyncPipelineSettled(handler, kind, id, token, result, install) {
+    const pending =
+      kind === 'compute' ? handler.pendingAsyncComputePipelines : handler.pendingAsyncRenderPipelines;
+    if (pending.get(id) !== token) return; // destroyed or re-created meanwhile
+    pending.delete(id);
+    const status = result && result.status;
+    if (status === 'stale' || status === 'deleted') return; // device reset / resource destroyed
+    if (status === 'ready' && result.pipeline) {
+      try {
+        install(result.pipeline, Boolean(result.retried));
+      } catch (err) {
+        handler._recordAsyncPipelineFailure(kind, id, err);
+      }
+      return;
+    }
+    if (
+      handler.processor &&
+      handler.processor._pendingRangedPipelines &&
+      handler.processor._pendingRangedPipelines.has(id)
+    ) {
+      // Temporary fallback compile failed while real ranged shaders are still streaming in;
+      // wait cleanly for the ranged shader settlement to materialize the real pipeline.
+      return;
+    }
+    handler._recordAsyncPipelineFailure(kind, id, result && result.error);
+  }
+
+  function recordAsyncPipelineFailure(handler, kind, id, err) {
+    const message = `${kind} pipeline ${id}: ${String(
+      err && err.message ? err.message : err || 'async compile failed'
+    )}`;
+    handler.telemetry.asyncPipelineFailures += 1;
+    handler.stats.errors += 1;
+    handler.lastError = message;
+    handler._recordTelemetryWarningOnce(`async-pipeline-failed:${kind}:${id}`, message);
+  }
+
+  function compileRenderPipelineAsync(handler, asyncCache, id, descriptor, info) {
+    // Explicit root-signature layout first; if Dawn rejects it asynchronously, retry with
+    // layout:'auto' and remap group 0 at flush time like the synchronous mismatch path does.
+    const fallbackDescriptor =
+      !info.autoLayoutRemap && descriptor.layout !== 'auto'
+        ? { ...descriptor, layout: 'auto' }
+        : null;
+    return handler._compilePipelineAsync(
+      asyncCache,
+      'render',
+      id,
+      descriptor,
+      fallbackDescriptor,
+      (pipeline, retried) => {
+        const usedFallback = retried && fallbackDescriptor !== null;
+        if (usedFallback) {
+          handler.telemetry.autoLayoutFallbacks += 1;
+          handler._recordTelemetryWarningOnce(
+            `async-auto-layout:render:${id}:${info.layoutId}`,
+            `render pipeline ${id}: explicit layout ${info.layoutId} rejected by async compile; using layout:'auto'`
+          );
+        }
+        handler._installRenderPipeline(id, pipeline, usedFallback ? fallbackDescriptor : descriptor, {
+          ...info,
+          autoLayoutRemap: info.autoLayoutRemap || usedFallback,
+        });
+      }
+    );
+  }
+
+  function installRenderPipeline(handler, id, pipeline, descriptor, info) {
+    const { vsId, fsId, layoutId } = info;
+    handler.processor.pipelines.set(id, pipeline);
+    handler._invalidateRemappedBindGroupsForPipeline(id, false);
+    handler._invalidatePresentXCacheForResource(id);
+    if (info.autoLayoutRemap) {
+      handler.renderPipelineAutoLayoutMeta.set(id, {
+        id,
+        layoutId,
+        autoLayoutRemap: true,
+        wgslBindings: info.wgslBindings,
+      });
+    } else {
+      handler.renderPipelineAutoLayoutMeta.delete(id);
+    }
+    if (handler.processor._pipelineMeta && typeof handler.processor._pipelineMeta.set === 'function') {
+      const vs = handler.processor.shaderModules.get(vsId) || null;
+      const fs = fsId !== 0 ? handler.processor.shaderModules.get(fsId) || null : null;
+      const isFallback = Boolean(
+        (vs && vs.source === 'builtin') || (fs && fs.source === 'builtin')
+      );
+      const usesFallbackShader = Boolean(
+        (vs && (vs.source === 'builtin' || vs.source === 'fallback')) ||
+          (fs && (fs.source === 'builtin' || fs.source === 'fallback'))
+      );
+      const isRealPack = Boolean(
+        vs && vs.source === 'pack' && (fsId === 0 || (fs && fs.source === 'pack'))
+      );
+      let expectsGroup0 = Boolean(
+        wgslDeclaresGroup0(getShaderSourceText(vs)) || wgslDeclaresGroup0(getShaderSourceText(fs))
+      );
+      if (!expectsGroup0 && layoutId !== 0) {
+        const layoutMeta = handler.pipelineLayoutMeta.get(layoutId);
+        if (layoutMeta && layoutMeta.group0HasEntries) {
+          expectsGroup0 = true;
+        }
+      }
+      const effectiveFallbackProfile =
+        vs && vs.fallbackProfile && vs.fallbackProfile !== 'default'
+          ? vs.fallbackProfile
+          : fs && fs.fallbackProfile && fs.fallbackProfile !== 'default'
+            ? fs.fallbackProfile
+            : isFallback
+              ? 'default'
+              : null;
+      const firstBuffer =
+        descriptor.vertex &&
+        Array.isArray(descriptor.vertex.buffers) &&
+        descriptor.vertex.buffers.length > 0
+          ? descriptor.vertex.buffers[0]
+          : null;
+      const vertexStride =
+        firstBuffer && typeof firstBuffer.arrayStride === 'number' ? firstBuffer.arrayStride : 0;
+      const topology =
+        (descriptor.primitive && descriptor.primitive.topology) || 'triangle-list';
+      handler.processor._pipelineMeta.set(id, {
+        id,
+        vsShaderId: vsId,
+        fsShaderId: fsId,
+        layoutId,
+        vertexStride,
+        topology,
+        isV2: true,
+        hasReflectedLayout: layoutId !== 0,
+        isRealPack,
+        isFallback,
+        usesFallbackShader,
+        expectsGroup0,
+        fallbackProfile: effectiveFallbackProfile,
+      });
+    }
+    if (typeof handler.processor._invalidateSpecializedPipelinesFor === 'function') {
+      handler.processor._invalidateSpecializedPipelinesFor(id);
+    }
+  }
+
+  function inspectComputeShaderEntryPoint(handler, cs, csId) {
+    const sourceText = getShaderSourceText(cs);
+    const declared = sourceText ? findWgslStageEntryPoints(sourceText, 'compute') : [];
+    const hasComputeAttr = declared.length > 0;
+    if (sourceText && !hasComputeAttr) {
+      handler._recordTelemetryWarningOnce(
+        `missing-compute-entry:${csId}`,
+        `compute shader module ${csId} lacks @compute / cs_main declaration; defaulting to ${DEFAULT_ENTRY_POINTS.compute}`
+      );
+      return { entryPoint: DEFAULT_ENTRY_POINTS.compute, hasComputeAttr: false };
+    }
+    const csEntryPoint = handler._resolveEntryPoint(cs, 'compute');
+    return { entryPoint: csEntryPoint, hasComputeAttr };
+  }
+
+  function createComputePipeline(handler, view, offset) {
+    const id = view.getUint32(offset, true);
+    const csId = view.getUint32(offset + 4, true);
+    const layoutId = view.getUint32(offset + 8, true);
+    let layout = handler._layoutFor(layoutId);
+    const cs = handler._ensureShaderModule(csId);
+    if (!cs || !layout) {
+      if (!cs) handler._packetError = `unknown compute shader module ${csId}`;
+      return false;
+    }
+    const { entryPoint: csEntryPoint, hasComputeAttr } = handler._inspectComputeShaderEntryPoint(cs, csId);
+    const csSource = getShaderSourceText(cs);
+    const wgslBindings = csSource ? parseWgslGroup0Bindings(csSource) : [];
+    let autoLayoutRemap = false;
+    const layoutMeta = layoutId !== 0 ? handler.pipelineLayoutMeta.get(layoutId) : null;
+    if (
+      layoutId !== 0 &&
+      layoutMeta &&
+      !isExplicitLayoutCompatibleWithWgsl(layoutMeta.group0Entries, wgslBindings)
+    ) {
+      layout = 'auto';
+      autoLayoutRemap = true;
+      handler._recordTelemetryWarningOnce(
+        `auto-layout-remap:compute:${id}:${layoutId}`,
+        `compute pipeline ${id}: explicit layout ${layoutId} incompatible with WGSL @group(0) bindings; falling back to layout:'auto'`
+      );
+    }
+    const descriptor = { layout, compute: { module: cs.module, entryPoint: csEntryPoint } };
+    const info = {
+      csId,
+      layoutId,
+      entryPoint: csEntryPoint,
+      hasComputeAttr,
+      autoLayoutRemap,
+      wgslBindings,
+      isSingleGroup0Layout: Boolean(layoutMeta && layoutMeta.isSingleGroup0),
+    };
+    const asyncCache = handler._asyncPipelineCacheFor('compute');
+    if (asyncCache) {
+      const fallbackDescriptor =
+        !autoLayoutRemap && layout !== 'auto'
+          ? { ...descriptor, layout: 'auto' }
+          : null;
+      return handler._compilePipelineAsync(
+        asyncCache,
+        'compute',
+        id,
+        descriptor,
+        fallbackDescriptor,
+        (pipeline, retried) => {
+          const usedFallback = retried && fallbackDescriptor !== null;
+          if (usedFallback) {
+            handler._recordTelemetryWarningOnce(
+              `async-auto-layout:compute:${id}:${layoutId}`,
+              `compute pipeline ${id}: explicit layout ${layoutId} rejected by async compile; using layout:'auto'`
+            );
+          }
+          handler._installComputePipeline(id, pipeline, {
+            ...info,
+            autoLayoutRemap: autoLayoutRemap || usedFallback,
+          });
+        }
+      );
+    }
+    let pipeline;
+    try {
+      pipeline = handler.device.createComputePipeline(descriptor);
+    } catch (err) {
+      handler._packetError = `compute pipeline ${id}: ${String(
+        err && err.message ? err.message : err
+      )}`;
+      return false;
+    }
+    handler._installComputePipeline(id, pipeline, info);
+    return true;
+  }
+
+  function installComputePipeline(handler, id, pipeline, info) {
+    if (info.layoutId === 0 || info.autoLayoutRemap) {
+      handler.telemetry.autoLayoutFallbacks += 1;
+    } else if (info.isSingleGroup0Layout) {
+      handler.telemetry.rootSigGroup0Layouts += 1;
+    }
+    handler.processor.computePipelines.set(id, pipeline);
+    handler._invalidateRemappedBindGroupsForPipeline(id, true);
+    handler.computePipelineMeta.set(id, {
+      id,
+      csId: info.csId,
+      layoutId: info.layoutId,
+      entryPoint: info.entryPoint,
+      hasComputeAttr: info.hasComputeAttr,
+      autoLayoutRemap: info.autoLayoutRemap,
+      wgslBindings: info.wgslBindings,
+    });
+    handler.telemetry.computePipelineCount += 1;
+  }
+
+  function handleV1CreateComputePipeline(handler, origHandler, view, payloadOffset) {
+    const id = view.getUint32(payloadOffset, true);
+    const csId = view.getUint32(payloadOffset + 4, true);
+    const cs = handler._ensureShaderModule(csId);
+    let inspected = null;
+    if (cs) {
+      inspected = handler._inspectComputeShaderEntryPoint(cs, csId);
+    }
+    if (
+      cs &&
+      handler._handleV1CreateComputePipelineAsync(id, csId, cs, inspected, view, payloadOffset)
+    ) {
+      return;
+    }
+    const prevPipeline =
+      handler.processor && handler.processor.computePipelines
+        ? handler.processor.computePipelines.get(id)
+        : undefined;
+    try {
+      origHandler.call(handler.processor, view, payloadOffset);
+    } catch (err) {
+      handler._packetError = `compute pipeline ${id}: ${String(
+        err && err.message ? err.message : err
+      )}`;
+      handler._recordTelemetryWarningOnce(
+        `v1-compute-create-fail:${id}`,
+        `compute pipeline ${id} creation failed`
+      );
+      return;
+    }
+    const nextPipeline =
+      handler.processor && handler.processor.computePipelines
+        ? handler.processor.computePipelines.get(id)
+        : undefined;
+    if (nextPipeline && nextPipeline !== prevPipeline) {
+      handler._invalidateRemappedBindGroupsForPipeline(id, true);
+      handler.computePipelineMeta.set(id, {
+        id,
+        csId,
+        layoutId: 0,
+        entryPoint: inspected ? inspected.entryPoint : DEFAULT_ENTRY_POINTS.compute,
+        hasComputeAttr: Boolean(inspected && inspected.hasComputeAttr),
+        autoLayoutRemap: false,
+        wgslBindings: [],
+      });
+      handler.telemetry.computePipelineCount += 1;
+    }
+  }
+
+  /**
+   * W103: compile a v1 CreateComputePipeline through the async cache. Only pipelines with a
+   * reflected explicit layout go async (v1 CreateBindGroup resolves their layouts while pending);
+   * 'auto'-layout ones stay synchronous. Returns true when the packet was handled here.
+   */
+  function handleV1CreateComputePipelineAsync(handler, id, csId, cs, inspected, view, payloadOffset) {
+    const proc = handler.processor;
+    const asyncCache = handler._asyncPipelineCacheFor('compute');
+    if (
+      !asyncCache ||
+      typeof proc._buildComputePipelineDescriptorV1 !== 'function' ||
+      typeof proc._registerComputePipelineV1 !== 'function'
+    ) {
+      return false;
+    }
+    let built;
+    try {
+      built = proc._buildComputePipelineDescriptorV1(view, payloadOffset);
+    } catch (err) {
+      handler._packetError = `compute pipeline ${id}: ${String(
+        err && err.message ? err.message : err
+      )}`;
+      handler._recordTelemetryWarningOnce(
+        `v1-compute-create-fail:${id}`,
+        `compute pipeline ${id} creation failed`
+      );
+      return true;
+    }
+    if (!built || !built.reflected) return false;
+    const csSource = getShaderSourceText(cs);
+    const wgslBindings = csSource ? parseWgslGroup0Bindings(csSource) : [];
+    const descriptor = built.descriptor;
+    const fallbackDescriptor = wgslBindings.length > 0 ? { ...descriptor, layout: 'auto' } : null;
+    handler._compilePipelineAsync(
+      asyncCache,
+      'compute',
+      id,
+      descriptor,
+      fallbackDescriptor,
+      (pipeline, retried) => {
+        const usedFallback = retried && fallbackDescriptor !== null;
+        if (usedFallback) {
+          // The reflected layouts no longer describe this pipeline; use its 'auto' layouts.
+          if (proc._computePipelineBindGroupLayouts) proc._computePipelineBindGroupLayouts.delete(id);
+          handler.telemetry.autoLayoutFallbacks += 1;
+          handler._recordTelemetryWarningOnce(
+            `async-auto-layout:compute:${id}:v1`,
+            `compute pipeline ${id}: reflected layout rejected by async compile; using layout:'auto'`
+          );
+        }
+        proc._registerComputePipelineV1(id, pipeline);
+        handler._invalidateRemappedBindGroupsForPipeline(id, true);
+        handler.computePipelineMeta.set(id, {
+          id,
+          csId,
+          layoutId: 0,
+          entryPoint: inspected ? inspected.entryPoint : DEFAULT_ENTRY_POINTS.compute,
+          hasComputeAttr: Boolean(inspected && inspected.hasComputeAttr),
+          autoLayoutRemap: usedFallback,
+          wgslBindings: usedFallback ? wgslBindings : [],
+        });
+        handler.telemetry.computePipelineCount += 1;
+      }
+    );
+    return true;
+  }
+
+  const exportedApi = Object.freeze({
+    KEY_OFFSET,
+    KEY_SIZE,
+    CREATE_RENDER_PIPELINE2_MIN_BYTES,
+    CREATE_COMPUTE_PIPELINE2_MIN_BYTES,
+    EMPTY_FRAGMENT_WGSL,
+    DEFAULT_ENTRY_POINTS,
+    decodeCreateRenderPipeline2Header,
+    decodeCreateComputePipeline2Header,
+    decodeRenderPipelineKey,
+    validateVertexBufferLayouts,
+    sanitizeColorTargetBlendState,
+    sanitizeRenderPipelinePrimitive,
+    sanitizeRenderPipelineDepthStencil,
+    sanitizeRenderPipelineMultisample,
+    stripWgslComments,
+    findWgslStageEntryPoints,
+    parseWgslFragmentOutputLocations,
+    normalizeEntryPointName,
+    getShaderSourceText,
+    wgslDeclaresGroup0,
+    classifyWgslTextureDim,
+    extractWgslFunctionBodies,
+    parseWgslGroup0Bindings,
+    mergeWgslGroup0Bindings,
+    isExplicitLayoutCompatibleWithWgsl,
+    resolveShaderEntryPoint,
+    ensureShaderModule,
+    buildRenderPipelineDescriptor,
+    createRenderPipeline,
+    asyncPipelineCacheFor,
+    isAsyncPipelinePending,
+    compilePipelineAsync,
+    onAsyncPipelineSettled,
+    recordAsyncPipelineFailure,
+    compileRenderPipelineAsync,
+    installRenderPipeline,
+    inspectComputeShaderEntryPoint,
+    createComputePipeline,
+    installComputePipeline,
+    handleV1CreateComputePipeline,
+    handleV1CreateComputePipelineAsync,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6PipelinePacketCodec = exportedApi;
+  } else if (globalScope) {
+    globalScope.PlayGta6PipelinePacketCodec = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
