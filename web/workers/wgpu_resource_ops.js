@@ -1,0 +1,5305 @@
+'use strict';
+
+// Buffer, texture, sampler, shader-module, pipeline, bind-group, texture-view caching,
+// copy-texture (opcode 62), clear-texture (opcode 63), GFX10 compute detiling, render-target
+// pool & transient memory trim, deferred GPU resource destruction, and GPU memory accounting
+// extracted from web/workers/wgpu_worker.js (Wave-13 Track 3 / Issue #2336).
+//
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6WgpuResourceOps) and Node.js CommonJS (module.exports).
+
+(function (root) {
+  const OPCODES = Object.freeze({
+    CREATE_BUFFER: 3,
+    WRITE_BUFFER: 4,
+    CREATE_SHADER_MODULE: 5,
+    CREATE_RENDER_PIPELINE: 8,
+    DESTROY_RESOURCE: 11,
+    CREATE_TEXTURE: 12,
+    WRITE_TEXTURE: 13,
+    CREATE_SAMPLER: 14,
+    CREATE_BIND_GROUP: 15,
+    CREATE_COMPUTE_PIPELINE: 19,
+    CREATE_BIND_GROUP_LAYOUT: 22,
+    CREATE_PIPELINE_LAYOUT: 23,
+    CREATE_RENDER_PIPELINE2: 24,
+    CREATE_COMPUTE_PIPELINE2: 25,
+    CREATE_BIND_GROUP2: 32,
+    CREATE_SAMPLER2: 34,
+    CREATE_TEXTURE2: 35,
+  });
+
+  const SHADER_STAGE = Object.freeze({
+    VERTEX: 0,
+    FRAGMENT: 1,
+    COMPUTE: 2,
+  });
+
+  const PRIMITIVE_TOPOLOGY = Object.freeze({
+    TRIANGLE_LIST: 0,
+    TRIANGLE_STRIP: 1,
+    LINE_LIST: 2,
+    LINE_STRIP: 3,
+    POINT_LIST: 4,
+  });
+
+  const TOPOLOGY_NAMES = Object.freeze([
+    'triangle-list',
+    'triangle-strip',
+    'line-list',
+    'line-strip',
+    'point-list',
+  ]);
+
+  const BUFFER_USAGE = Object.freeze({
+    MAP_READ: 0x0001,
+    MAP_WRITE: 0x0002,
+    COPY_SRC: 0x0004,
+    COPY_DST: 0x0008,
+    INDEX: 0x0010,
+    VERTEX: 0x0020,
+    UNIFORM: 0x0040,
+    STORAGE: 0x0080,
+    INDIRECT: 0x0100,
+    QUERY_RESOLVE: 0x0200,
+  });
+
+  const TEXTURE_USAGE = Object.freeze({
+    COPY_SRC: 0x0001,
+    COPY_DST: 0x0002,
+    TEXTURE_BINDING: 0x0004,
+    STORAGE_BINDING: 0x0008,
+    RENDER_ATTACHMENT: 0x0010,
+  });
+
+  const TEXTURE_FORMAT = Object.freeze({
+    RGBA8_UNORM: 0,
+    BGRA8_UNORM: 1,
+    RGBA16_FLOAT: 2,
+    DEPTH24_PLUS: 3,
+    DEPTH32_FLOAT: 4,
+    BC7_RGBA_UNORM: 5,
+  });
+
+  const TEXTURE_FORMAT_NAMES = Object.freeze([
+    'rgba8unorm',
+    'bgra8unorm',
+    'rgba16float',
+    'depth24plus',
+    'depth32float',
+    'bc7-rgba-unorm',
+  ]);
+
+  // ABI v2 CreateTexture2 WebGPU texture format codes (docs/gpu_commands.md).
+  const TEXTURE_FORMAT_NAMES_V2 = Object.freeze([
+    'undefined', 'r8unorm', 'r8snorm', 'r8uint', 'r8sint', 'r16unorm', 'r16snorm', 'r16uint',
+    'r16sint', 'r16float', 'rg8unorm', 'rg8snorm', 'rg8uint', 'rg8sint', 'r32uint', 'r32sint',
+    'r32float', 'rg16unorm', 'rg16snorm', 'rg16uint', 'rg16sint', 'rg16float', 'rgba8unorm',
+    'rgba8unorm-srgb', 'rgba8snorm', 'rgba8uint', 'rgba8sint', 'bgra8unorm', 'bgra8unorm-srgb',
+    'rgb9e5ufloat', 'rgb10a2uint', 'rgb10a2unorm', 'rg11b10ufloat', 'rg32uint', 'rg32sint',
+    'rg32float', 'rgba16unorm', 'rgba16snorm', 'rgba16uint', 'rgba16sint', 'rgba16float',
+    'rgba32uint', 'rgba32sint', 'rgba32float', 'stencil8', 'depth16unorm', 'depth24plus',
+    'depth24plus-stencil8', 'depth32float', 'depth32float-stencil8', 'bc1-rgba-unorm',
+    'bc1-rgba-unorm-srgb', 'bc2-rgba-unorm', 'bc2-rgba-unorm-srgb', 'bc3-rgba-unorm',
+    'bc3-rgba-unorm-srgb', 'bc4-r-unorm', 'bc4-r-snorm', 'bc5-rg-unorm', 'bc5-rg-snorm',
+    'bc6h-rgb-ufloat', 'bc6h-rgb-float', 'bc7-rgba-unorm', 'bc7-rgba-unorm-srgb',
+  ]);
+
+  const TEXTURE_DIMENSION = Object.freeze({
+    DIM_1D: 0,
+    DIM_2D: 1,
+    DIM_3D: 2,
+  });
+
+  const TEXTURE_DIMENSION_NAMES = Object.freeze(['1d', '2d', '3d']);
+
+  const ADDRESS_MODE = Object.freeze({
+    CLAMP_TO_EDGE: 0,
+    REPEAT: 1,
+    MIRROR_REPEAT: 2,
+  });
+
+  const ADDRESS_MODE_NAMES = Object.freeze(['clamp-to-edge', 'repeat', 'mirror-repeat']);
+
+  const FILTER_MODE = Object.freeze({
+    NEAREST: 0,
+    LINEAR: 1,
+  });
+
+  const FILTER_MODE_NAMES = Object.freeze(['nearest', 'linear']);
+
+  const BIND_RESOURCE_TYPE = Object.freeze({
+    BUFFER: 0,
+    TEXTURE_VIEW: 1,
+    SAMPLER: 2,
+  });
+
+  const TEXTURE_SRGB_TO_LINEAR = Object.freeze({
+    'rgba8unorm-srgb': 'rgba8unorm',
+    'bgra8unorm-srgb': 'bgra8unorm',
+    'bc1-rgba-unorm-srgb': 'bc1-rgba-unorm',
+    'bc2-rgba-unorm-srgb': 'bc2-rgba-unorm',
+    'bc3-rgba-unorm-srgb': 'bc3-rgba-unorm',
+    'bc7-rgba-unorm-srgb': 'bc7-rgba-unorm',
+  });
+
+  const MAX_CACHED_VIEWS_PER_TEXTURE = 32;
+  const MAX_CACHED_BIND_GROUPS = 512;
+  const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
+  const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
+  const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
+  const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
+  const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
+  const DEFAULT_MAX_CONCURRENT_SHADER_COMPILES = 1;
+  const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
+  const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 5000;
+  const DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS = 250;
+  const DEFAULT_MAX_PENDING_RANGED_PIPELINES = 2048;
+  const DEFAULT_HEAVY_SHADER_YIELD_BYTES = 64 * 1024;
+  const DEFAULT_HEAVY_SHADER_YIELD_MS = 4;
+  const MAX_OVERSIZED_SHADER_HASHES = 8192;
+
+  const DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS = new Set([
+    'stencil8',
+    'depth16unorm',
+    'depth24plus',
+    'depth24plus-stencil8',
+    'depth32float',
+    'depth32float-stencil8',
+  ]);
+
+  const DEFAULT_TEXTURE_FORMAT_BPP = Object.freeze({
+    r8unorm: 1, r8snorm: 1, r8uint: 1, r8sint: 1, stencil8: 1,
+    r16unorm: 2, r16snorm: 2, r16uint: 2, r16sint: 2, r16float: 2,
+    rg8unorm: 2, rg8snorm: 2, rg8uint: 2, rg8sint: 2, depth16unorm: 2,
+    r32uint: 4, r32sint: 4, r32float: 4,
+    rg16unorm: 4, rg16snorm: 4, rg16uint: 4, rg16sint: 4, rg16float: 4,
+    rgba8unorm: 4, 'rgba8unorm-srgb': 4, rgba8snorm: 4, rgba8uint: 4, rgba8sint: 4,
+    bgra8unorm: 4, 'bgra8unorm-srgb': 4, rgb9e5ufloat: 4, rgb10a2uint: 4, rgb10a2unorm: 4,
+    rg11b10ufloat: 4, depth24plus: 4, 'depth24plus-stencil8': 4, depth32float: 4,
+    rg32uint: 8, rg32sint: 8, rg32float: 8,
+    rgba16unorm: 8, rgba16snorm: 8, rgba16uint: 8, rgba16sint: 8, rgba16float: 8,
+    'depth32float-stencil8': 8,
+    rgba32uint: 16, rgba32sint: 16, rgba32float: 16,
+  });
+
+  const DEFAULT_TEXTURE_BLOCK_FORMAT_BYTES = Object.freeze({
+    'bc1-rgba-unorm': 8, 'bc1-rgba-unorm-srgb': 8,
+    'bc2-rgba-unorm': 16, 'bc2-rgba-unorm-srgb': 16,
+    'bc3-rgba-unorm': 16, 'bc3-rgba-unorm-srgb': 16,
+    'bc4-r-unorm': 8, 'bc4-r-snorm': 8,
+    'bc5-rg-unorm': 16, 'bc5-rg-snorm': 16,
+    'bc6h-rgb-ufloat': 16, 'bc6h-rgb-float': 16,
+    'bc7-rgba-unorm': 16, 'bc7-rgba-unorm-srgb': 16,
+  });
+
+  const DEFAULT_FALLBACK_PROFILE = Object.freeze({
+    DEFAULT: 'default',
+    FULLSCREEN_TRIANGLE_CBV: 'fullscreen_triangle_cbv',
+    TEXTURED_QUAD_24B: 'textured_quad_24b',
+    SPLASH_RECT_24B: 'splash_rect_24b',
+  });
+
+  const DEFAULT_TEXTURED_QUAD_24B_STRIDE = 24;
+  const DEFAULT_FALLBACK_VERTEX_LAYOUT_24B = Object.freeze({
+    arrayStride: 24,
+    stepMode: 'vertex',
+    attributes: Object.freeze([
+      Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x4' }),
+      Object.freeze({ shaderLocation: 1, offset: 16, format: 'float32x2' }),
+    ]),
+  });
+  const DEFAULT_FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B = Object.freeze({
+    arrayStride: 24,
+    stepMode: 'vertex',
+    attributes: Object.freeze([
+      Object.freeze({ shaderLocation: 0, offset: 0, format: 'float32x3' }),
+      Object.freeze({ shaderLocation: 1, offset: 12, format: 'unorm8x4' }),
+      Object.freeze({ shaderLocation: 2, offset: 16, format: 'float32x2' }),
+    ]),
+  });
+
+  const DEFAULT_DRAIN_OPTS_IMMEDIATE = Object.freeze({ immediate: true });
+  const DEFAULT_DRAIN_OPTS_DEFERRED = Object.freeze({ immediate: false });
+
+  function toNonNegativeInt(value, fallback = 0) {
+    if (value === undefined || value === null || value === '') {
+      return fallback;
+    }
+    const n = typeof value === 'number' ? value : Number(value);
+    if (!Number.isFinite(n) || n < 0) {
+      return fallback;
+    }
+    return Math.floor(n);
+  }
+
+  function deviceSupportsComputeDetile(device) {
+    if (!device || typeof device !== 'object') {
+      return false;
+    }
+    return (
+      typeof device.createShaderModule === 'function' &&
+      typeof device.createBindGroupLayout === 'function' &&
+      typeof device.createPipelineLayout === 'function' &&
+      typeof device.createComputePipeline === 'function' &&
+      typeof device.createBuffer === 'function' &&
+      typeof device.createBindGroup === 'function' &&
+      device.queue !== null &&
+      device.queue !== undefined &&
+      typeof device.queue.writeBuffer === 'function'
+    );
+  }
+
+  function toUint8ArrayView(buf) {
+    if (buf instanceof Uint8Array) {
+      return buf;
+    }
+    if (ArrayBuffer.isView(buf)) {
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    if (
+      buf instanceof ArrayBuffer ||
+      (typeof SharedArrayBuffer !== 'undefined' && buf instanceof SharedArrayBuffer)
+    ) {
+      return new Uint8Array(buf);
+    }
+    return null;
+  }
+
+  function defaultEstimateTextureBytes(
+    width,
+    height,
+    depthOrArrayLayers,
+    mipLevelCount,
+    format,
+    dimension,
+    sampleCount = 1
+  ) {
+    const baseW = Math.max(1, Math.floor(Number(width) || 1));
+    const baseH = Math.max(1, Math.floor(Number(height) || 1));
+    const baseD = Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
+    const mips = Math.max(1, Math.min(32, Math.floor(Number(mipLevelCount) || 1)));
+    const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
+    const fmt = typeof format === 'string' ? format.trim().toLowerCase() : 'rgba8unorm';
+    const is3D = dimension === '3d';
+    const blockBytes = DEFAULT_TEXTURE_BLOCK_FORMAT_BYTES[fmt] || 0;
+    const bpp = blockBytes > 0 ? 0 : DEFAULT_TEXTURE_FORMAT_BPP[fmt] || 4;
+    let total = 0;
+    for (let m = 0; m < mips; m += 1) {
+      const mw = Math.max(1, baseW >>> m);
+      const mh = Math.max(1, baseH >>> m);
+      const md = is3D ? Math.max(1, baseD >>> m) : baseD;
+      if (blockBytes > 0) {
+        total += Math.ceil(mw / 4) * Math.ceil(mh / 4) * blockBytes * md;
+      } else {
+        total += mw * mh * md * bpp * samples;
+      }
+    }
+    return total;
+  }
+
+  function defaultSanitizeGpuErrorDetail(err) {
+    const raw =
+      err && typeof err === 'object' && typeof err.message === 'string'
+        ? err.message
+        : String(err || 'unknown error');
+    return raw.slice(0, 256);
+  }
+
+  function defaultStageCodeToName(stage) {
+    if (stage === SHADER_STAGE.VERTEX) return 'vertex';
+    if (stage === SHADER_STAGE.FRAGMENT) return 'fragment';
+    if (stage === SHADER_STAGE.COMPUTE) return 'compute';
+    return null;
+  }
+
+  function defaultFnv1a64Hex(input) {
+    const str = String(input || '');
+    let hash = 0xcbf29ce484222325n;
+    const prime = 0x00000100000001b3n;
+    const mask = 0xffffffffffffffffn;
+    for (let i = 0; i < str.length; i += 1) {
+      hash ^= BigInt(str.charCodeAt(i) & 0xff);
+      hash = (hash * prime) & mask;
+    }
+    return `0x${hash.toString(16).padStart(16, '0')}`;
+  }
+
+  function defaultWgslDeclaresGroup0(code) {
+    return typeof code === 'string' && code.length > 0 && /@group\(\s*0\s*\)/.test(code);
+  }
+
+  function defaultExtractWgslEntryPoint(code, stage) {
+    if (typeof code === 'string') {
+      const stageName = defaultStageCodeToName(stage);
+      const re = stageName
+        ? new RegExp(`@${stageName}\\b[\\s\\S]*?fn\\s+([A-Za-z_][A-Za-z0-9_]*)`)
+        : /fn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+      const m = code.match(re);
+      if (m && m[1]) return m[1];
+    }
+    return stage === SHADER_STAGE.FRAGMENT
+      ? 'fs_main'
+      : stage === SHADER_STAGE.COMPUTE
+        ? 'cs_main'
+        : 'vs_main';
+  }
+
+  /**
+   * Decode a v1 CreateBuffer packet payload (16 bytes).
+   */
+  function decodeCreateBufferPayload(view, payloadOffset) {
+    const id = view.getUint32(payloadOffset, true);
+    const usage = view.getUint32(payloadOffset + 4, true);
+    const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
+    const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
+    return { id, usage, byteSize, safeBytes };
+  }
+
+  /**
+   * Decode a v1 CreateTexture packet payload (32 bytes) into a WebGPU texture descriptor.
+   */
+  function decodeCreateTexturePayload(view, payloadOffset) {
+    const id = view.getUint32(payloadOffset, true);
+    const width = view.getUint32(payloadOffset + 4, true);
+    const height = view.getUint32(payloadOffset + 8, true);
+    const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+    const mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+    const formatCode = view.getUint32(payloadOffset + 20, true);
+    const usage = view.getUint32(payloadOffset + 24, true);
+    const dimensionCode = view.getUint32(payloadOffset + 28, true);
+    const format = TEXTURE_FORMAT_NAMES[formatCode] || 'rgba8unorm';
+    const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode] || '2d';
+    return {
+      id,
+      was1D: dimension === '1d',
+      descriptor: {
+        size: { width, height, depthOrArrayLayers },
+        mipLevelCount,
+        format,
+        usage,
+        dimension,
+      },
+    };
+  }
+
+  /**
+   * Decode an ABI v2 CreateTexture2 packet payload (40 bytes) into a WebGPU texture descriptor.
+   */
+  function decodeCreateTexture2Payload(view, payloadOffset) {
+    const id = view.getUint32(payloadOffset, true);
+    const width = Math.max(1, view.getUint32(payloadOffset + 4, true));
+    const height = Math.max(1, view.getUint32(payloadOffset + 8, true));
+    const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+    const mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+    const sampleCount = Math.max(1, view.getUint32(payloadOffset + 20, true));
+    const usage = view.getUint32(payloadOffset + 24, true);
+    const dimensionCode = view.getUint8(payloadOffset + 28);
+    const formatCode = view.getUint8(payloadOffset + 29);
+    const viewFormatCount = Math.min(8, view.getUint8(payloadOffset + 30));
+    const format = (formatCode > 0 && TEXTURE_FORMAT_NAMES_V2[formatCode]) || 'rgba8unorm';
+    const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode] || '2d';
+    const descriptor = {
+      size: { width, height, depthOrArrayLayers },
+      mipLevelCount,
+      sampleCount,
+      format,
+      usage,
+      dimension,
+    };
+    if (viewFormatCount > 0) {
+      const viewFormats = [];
+      for (let i = 0; i < viewFormatCount; i += 1) {
+        const code = view.getUint8(payloadOffset + 32 + i);
+        const name = code > 0 ? TEXTURE_FORMAT_NAMES_V2[code] : undefined;
+        if (name) {
+          viewFormats.push(name);
+        }
+      }
+      if (viewFormats.length > 0) {
+        descriptor.viewFormats = viewFormats;
+      }
+    }
+    return { id, was1D: dimension === '1d', descriptor };
+  }
+
+  /**
+   * Decode a v1 CreateSampler packet payload (32 bytes).
+   */
+  function decodeCreateSamplerPayload(view, payloadOffset) {
+    const id = view.getUint32(payloadOffset, true);
+    const addressModeU = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 4, true)] || 'clamp-to-edge';
+    const addressModeV = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 8, true)] || 'clamp-to-edge';
+    const addressModeW = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 12, true)] || 'clamp-to-edge';
+    const magFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 16, true)] || 'nearest';
+    const minFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 20, true)] || 'nearest';
+    const mipmapFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 24, true)] || 'nearest';
+    const maxAnisotropy = Math.max(1, view.getUint32(payloadOffset + 28, true));
+    return {
+      id,
+      descriptor: {
+        addressModeU,
+        addressModeV,
+        addressModeW,
+        magFilter,
+        minFilter,
+        mipmapFilter,
+        maxAnisotropy,
+      },
+    };
+  }
+
+  /**
+   * Decode a CopyTexture (opcode 62, 56 bytes) packet payload.
+   */
+  function decodeCopyTexturePayload(view, payloadOffset) {
+    return {
+      dstId: view.getUint32(payloadOffset, true),
+      srcId: view.getUint32(payloadOffset + 4, true),
+      dstMip: view.getUint32(payloadOffset + 8, true),
+      srcMip: view.getUint32(payloadOffset + 12, true),
+      dstX: view.getUint32(payloadOffset + 16, true),
+      dstY: view.getUint32(payloadOffset + 20, true),
+      dstZ: view.getUint32(payloadOffset + 24, true),
+      srcX: view.getUint32(payloadOffset + 28, true),
+      srcY: view.getUint32(payloadOffset + 32, true),
+      srcZ: view.getUint32(payloadOffset + 36, true),
+      width: view.getUint32(payloadOffset + 40, true),
+      height: view.getUint32(payloadOffset + 44, true),
+      depthOrArrayLayers: view.getUint32(payloadOffset + 48, true),
+    };
+  }
+
+  /**
+   * Build the deterministic texture-view cache key for a view descriptor.
+   */
+  function buildTextureViewCacheKey(viewDescriptor, effFormat, effDimension) {
+    if (!viewDescriptor || typeof viewDescriptor !== 'object') {
+      return '__default__';
+    }
+    const fmt = effFormat !== undefined && effFormat !== null ? effFormat : (viewDescriptor.format ?? '');
+    const dim = effDimension !== undefined && effDimension !== null ? effDimension : (viewDescriptor.dimension ?? '');
+    const effAspect = viewDescriptor.aspect ?? '';
+    const effBaseMip = viewDescriptor.baseMipLevel ?? '';
+    const effMipCount = viewDescriptor.mipLevelCount ?? '';
+    const effBaseLayer = viewDescriptor.baseArrayLayer ?? '';
+    const effLayerCount = viewDescriptor.arrayLayerCount ?? '';
+    const effUsage = viewDescriptor.usage ?? '';
+    return `${fmt}|${dim}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
+  }
+
+  /**
+   * Normalize a WebGPU texture descriptor (1D->2D promotion, COPY_SRC guarantee, and sRGB
+   * STORAGE_BINDING sanitization) without requiring a WgpuCommandProcessor instance.
+   */
+  function normalizeTextureDescriptorStandalone(descriptor, opts = null) {
+    if (!descriptor || typeof descriptor !== 'object') {
+      return { descriptor, promoted1DTo2D: false };
+    }
+    const promote1DTo2D = !opts || opts.promote1DTo2D !== false;
+    const rawDimension = descriptor.dimension || '2d';
+    const is1D = rawDimension === '1d';
+    const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
+    const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
+    const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
+    const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
+    const stripStorageForSrgbFormat = hasStorageBinding && rawFormat.endsWith('-srgb');
+    const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
+    let hasIncompatibleSrgbViewFormat = false;
+    if (hasStorageBinding && !stripStorageForSrgbFormat && rawViewFormats !== null) {
+      for (let i = 0; i < rawViewFormats.length; i += 1) {
+        const vf = rawViewFormats[i];
+        if (typeof vf === 'string' && vf.endsWith('-srgb')) {
+          hasIncompatibleSrgbViewFormat = true;
+          break;
+        }
+      }
+    }
+    if (!is1D && !ensureCopySrc && !stripStorageForSrgbFormat && !hasIncompatibleSrgbViewFormat) {
+      return { descriptor, promoted1DTo2D: false };
+    }
+    const out = { ...descriptor };
+    let promoted = false;
+    if (is1D) {
+      const size = descriptor.size;
+      let width = 1;
+      if (Array.isArray(size)) {
+        width = Math.max(1, Math.floor(Number(size[0]) || 1));
+      } else if (size && typeof size === 'object') {
+        width = Math.max(1, Math.floor(Number(size.width) || 1));
+      }
+      if (promote1DTo2D) {
+        promoted = true;
+        out.dimension = '2d';
+      } else {
+        out.dimension = '1d';
+      }
+      out.size = { width, height: 1, depthOrArrayLayers: 1 };
+      out.mipLevelCount = 1;
+    }
+    if (stripStorageForSrgbFormat) {
+      let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
+      if (sanitizedUsage === 0) {
+        sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
+      }
+      out.usage = sanitizedUsage | TEXTURE_USAGE.COPY_SRC;
+    } else {
+      if (ensureCopySrc) {
+        out.usage = rawUsage | TEXTURE_USAGE.COPY_SRC;
+      }
+      if (hasIncompatibleSrgbViewFormat) {
+        const filtered = [];
+        for (let i = 0; i < rawViewFormats.length; i += 1) {
+          const vf = rawViewFormats[i];
+          if (typeof vf !== 'string' || !vf.endsWith('-srgb')) {
+            filtered.push(vf);
+          }
+        }
+        if (filtered.length > 0) {
+          out.viewFormats = filtered;
+        } else {
+          delete out.viewFormats;
+        }
+      }
+    }
+    return { descriptor: out, promoted1DTo2D: promoted };
+  }
+
+  /**
+   * Pure validation helper for CopyTexture (opcode 62) geometry, format compatibility,
+   * block alignment, and whole-only depth/stencil/MSAA rules.
+   */
+  function validateCopyTextureRegion(dstInfo, srcInfo, params) {
+    if (!dstInfo || !srcInfo) {
+      return {
+        status: 'missing',
+        error: `CopyTexture: unknown texture ${!dstInfo ? params.dstId : params.srcId}`,
+      };
+    }
+    if (
+      dstInfo.dimension !== srcInfo.dimension ||
+      (dstInfo.dimension !== '2d' && dstInfo.dimension !== '3d') ||
+      dstInfo.promoted1D ||
+      srcInfo.promoted1D ||
+      dstInfo.bc3dFallback ||
+      srcInfo.bc3dFallback
+    ) {
+      return { status: 'invalid', error: 'CopyTexture: textures are not both 2D or both 3D' };
+    }
+    const dstBaseFmt = TEXTURE_SRGB_TO_LINEAR[dstInfo.format] || dstInfo.format;
+    const srcBaseFmt = TEXTURE_SRGB_TO_LINEAR[srcInfo.format] || srcInfo.format;
+    if (!dstBaseFmt || dstBaseFmt !== srcBaseFmt || dstInfo.sampleCount !== srcInfo.sampleCount) {
+      return {
+        status: 'invalid',
+        error: 'CopyTexture: formats or sample counts are not copy-compatible',
+      };
+    }
+    if (
+      typeof srcInfo.usage === 'number' &&
+      srcInfo.usage !== 0 &&
+      (srcInfo.usage & TEXTURE_USAGE.COPY_SRC) === 0
+    ) {
+      return {
+        status: 'invalid',
+        error: `CopyTexture: source texture ${params.srcId} lacks COPY_SRC usage`,
+      };
+    }
+    if (
+      typeof dstInfo.usage === 'number' &&
+      dstInfo.usage !== 0 &&
+      (dstInfo.usage & TEXTURE_USAGE.COPY_DST) === 0
+    ) {
+      return {
+        status: 'invalid',
+        error: `CopyTexture: destination texture ${params.dstId} lacks COPY_DST usage`,
+      };
+    }
+    if (params.srcMip >= srcInfo.mipLevelCount || params.dstMip >= dstInfo.mipLevelCount) {
+      return { status: 'invalid', error: 'CopyTexture: mip level out of range' };
+    }
+    if (params.width === 0 || params.height === 0 || params.depthOrArrayLayers === 0) {
+      return { status: 'noop' };
+    }
+    const isCompressed = (DEFAULT_TEXTURE_BLOCK_FORMAT_BYTES[dstInfo.format] || 0) > 0;
+    const bw = isCompressed ? 4 : 1;
+    const bh = isCompressed ? 4 : 1;
+    const is3D = dstInfo.dimension === '3d';
+    const mipDim = (v, m) => Math.max(1, v >>> m);
+    const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
+    const sw = roundUpBlock(mipDim(srcInfo.width, params.srcMip), bw);
+    const sh = roundUpBlock(mipDim(srcInfo.height, params.srcMip), bh);
+    const dw = roundUpBlock(mipDim(dstInfo.width, params.dstMip), bw);
+    const dh = roundUpBlock(mipDim(dstInfo.height, params.dstMip), bh);
+    const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, params.srcMip) : srcInfo.depthOrArrayLayers;
+    const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, params.dstMip) : dstInfo.depthOrArrayLayers;
+    if (
+      params.srcX + params.width > sw ||
+      params.srcY + params.height > sh ||
+      params.srcZ + params.depthOrArrayLayers > sd ||
+      params.dstX + params.width > dw ||
+      params.dstY + params.height > dh ||
+      params.dstZ + params.depthOrArrayLayers > dd
+    ) {
+      return { status: 'invalid', error: 'CopyTexture: region out of range' };
+    }
+    if (
+      (bw > 1 && (params.srcX % bw !== 0 || params.dstX % bw !== 0 || params.width % bw !== 0)) ||
+      (bh > 1 && (params.srcY % bh !== 0 || params.dstY % bh !== 0 || params.height % bh !== 0))
+    ) {
+      return { status: 'invalid', error: 'CopyTexture: compressed region is not block aligned' };
+    }
+    const wholeOnly =
+      DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS.has(dstInfo.format) || dstInfo.sampleCount > 1;
+    if (
+      wholeOnly &&
+      (params.width !== sw ||
+        params.height !== sh ||
+        params.depthOrArrayLayers !== sd ||
+        sw !== dw ||
+        sh !== dh ||
+        sd !== dd ||
+        params.srcX !== 0 ||
+        params.srcY !== 0 ||
+        params.srcZ !== 0 ||
+        params.dstX !== 0 ||
+        params.dstY !== 0 ||
+        params.dstZ !== 0)
+    ) {
+      return {
+        status: 'invalid',
+        error: 'CopyTexture: depth/stencil or multisampled textures are copied whole',
+      };
+    }
+    return { status: 'valid' };
+  }
+
+  class WgpuResourceOps {
+    constructor(options = {}) {
+      const opts = options && typeof options === 'object' ? options : {};
+      this._estimateTextureBytes =
+        typeof opts.estimateTextureBytes === 'function'
+          ? opts.estimateTextureBytes
+          : defaultEstimateTextureBytes;
+      this._sanitizeGpuErrorDetail =
+        typeof opts.sanitizeGpuErrorDetail === 'function'
+          ? opts.sanitizeGpuErrorDetail
+          : defaultSanitizeGpuErrorDetail;
+      this._applyRtBvhPreludeIfNeeded =
+        typeof opts.applyRtBvhPreludeIfNeeded === 'function'
+          ? opts.applyRtBvhPreludeIfNeeded
+          : (code) => code;
+      this._compactWgslForMetadata =
+        typeof opts.compactWgslForMetadata === 'function'
+          ? opts.compactWgslForMetadata
+          : (code) => code;
+      this._fnv1a64Hex =
+        typeof opts.fnv1a64Hex === 'function' ? opts.fnv1a64Hex : defaultFnv1a64Hex;
+      this._extractWgslEntryPoint =
+        typeof opts.extractWgslEntryPoint === 'function'
+          ? opts.extractWgslEntryPoint
+          : defaultExtractWgslEntryPoint;
+      this._stageCodeToName =
+        typeof opts.stageCodeToName === 'function' ? opts.stageCodeToName : defaultStageCodeToName;
+      this._normalizeFallbackProfileName =
+        typeof opts.normalizeFallbackProfileName === 'function'
+          ? opts.normalizeFallbackProfileName
+          : (p) => (typeof p === 'string' && p.length > 0 ? p : DEFAULT_FALLBACK_PROFILE.DEFAULT);
+      this._selectFallbackShaderProfile =
+        typeof opts.selectFallbackShaderProfile === 'function'
+          ? opts.selectFallbackShaderProfile
+          : () => DEFAULT_FALLBACK_PROFILE.DEFAULT;
+      this._callFallbackRouterResolve =
+        typeof opts.callFallbackRouterResolve === 'function'
+          ? opts.callFallbackRouterResolve
+          : (router, hash, stageName, hintProfile, resolveOpts) =>
+              router && typeof router.resolve === 'function'
+                ? router.resolve(hash, stageName, hintProfile, resolveOpts)
+                : null;
+      this._wgslDeclaresGroup0 =
+        typeof opts.wgslDeclaresGroup0 === 'function'
+          ? opts.wgslDeclaresGroup0
+          : defaultWgslDeclaresGroup0;
+      this._resolveSubsystemCtor =
+        typeof opts.resolveSubsystemCtor === 'function'
+          ? opts.resolveSubsystemCtor
+          : (injected) => (typeof injected === 'function' ? injected : null);
+      this._resolveGpuDetilerApi =
+        typeof opts.resolveGpuDetilerApi === 'function' ? opts.resolveGpuDetilerApi : () => null;
+      this._normalizeShaderHashBigInt =
+        typeof opts.normalizeShaderHashBigInt === 'function'
+          ? opts.normalizeShaderHashBigInt
+          : () => null;
+      this._formatShaderHashHex =
+        typeof opts.formatShaderHashHex === 'function'
+          ? opts.formatShaderHashHex
+          : (v) => `0x${BigInt(v).toString(16).padStart(16, '0')}`;
+      this._parseHashOnlyShaderPayload =
+        typeof opts.parseHashOnlyShaderPayload === 'function'
+          ? opts.parseHashOnlyShaderPayload
+          : () => null;
+      this._unwrapPackLookupResult =
+        typeof opts.unwrapPackLookupResult === 'function'
+          ? opts.unwrapPackLookupResult
+          : (raw) => (typeof raw === 'string' ? { wgsl: raw } : raw);
+      this._lookupFromPackCache =
+        typeof opts.lookupFromPackCache === 'function' ? opts.lookupFromPackCache : () => null;
+      this._resolvePackCacheHasKey =
+        typeof opts.resolvePackCacheHasKey === 'function'
+          ? opts.resolvePackCacheHasKey
+          : () => ({ matched: false, key: null });
+
+      this._clearTextureDepthStencilFormats =
+        opts.CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS || DEFAULT_CLEAR_TEXTURE_DEPTH_STENCIL_FORMATS;
+      this._textureFormatBpp = opts.TEXTURE_FORMAT_BPP || DEFAULT_TEXTURE_FORMAT_BPP;
+      this._textureBlockFormatBytes =
+        opts.TEXTURE_BLOCK_FORMAT_BYTES || DEFAULT_TEXTURE_BLOCK_FORMAT_BYTES;
+      this._fallbackProfile = opts.FALLBACK_PROFILE || DEFAULT_FALLBACK_PROFILE;
+      this._texturedQuad24bStride =
+        typeof opts.TEXTURED_QUAD_24B_STRIDE === 'number'
+          ? opts.TEXTURED_QUAD_24B_STRIDE
+          : DEFAULT_TEXTURED_QUAD_24B_STRIDE;
+      this._fallbackVertexLayout24b =
+        opts.FALLBACK_VERTEX_LAYOUT_24B || DEFAULT_FALLBACK_VERTEX_LAYOUT_24B;
+      this._fallbackVertexLayoutSplashRect24b =
+        opts.FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B || DEFAULT_FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B;
+      this._compactWgslThresholdChars =
+        typeof opts.COMPACT_WGSL_THRESHOLD_CHARS === 'number'
+          ? opts.COMPACT_WGSL_THRESHOLD_CHARS
+          : 2048;
+      this._drainDeferredOptsImmediate =
+        opts.DRAIN_DEFERRED_OPTS_IMMEDIATE || DEFAULT_DRAIN_OPTS_IMMEDIATE;
+      this._drainDeferredOptsDeferred =
+        opts.DRAIN_DEFERRED_OPTS_DEFERRED || DEFAULT_DRAIN_OPTS_DEFERRED;
+    }
+
+    getBindGroupLayout(processor, pipelineId, groupIndex) {
+      const reflectedRender = processor._pipelineBindGroupLayouts.get(pipelineId);
+      if (reflectedRender && reflectedRender[groupIndex]) {
+        return reflectedRender[groupIndex];
+      }
+      const reflectedCompute = processor._computePipelineBindGroupLayouts.get(pipelineId);
+      if (reflectedCompute && reflectedCompute[groupIndex]) {
+        return reflectedCompute[groupIndex];
+      }
+      const pipeline = processor.pipelines.get(pipelineId) || processor.computePipelines.get(pipelineId);
+      if (pipeline && typeof pipeline.getBindGroupLayout === 'function') {
+        return pipeline.getBindGroupLayout(groupIndex);
+      }
+      return null;
+    }
+
+    /**
+     * Acquire a transient render-target texture + view from RenderTargetPool.
+     *
+     * @param {object} desc
+     * @param {string} [label]
+     */
+    acquireRenderTarget(processor, desc, label) {
+      if (processor._destroyed) {
+        throw new Error('WgpuCommandProcessor has been destroyed');
+      }
+      if (!processor.rtPool) {
+        if (processor._rtPoolExplicitlyDisabled) {
+          throw new Error('RenderTargetPool is disabled on this WgpuCommandProcessor');
+        }
+        const RtPoolCtor = this._resolveSubsystemCtor(
+          processor._RenderTargetPoolCtor,
+          'PlayGta6RenderTargetPool',
+          'RenderTargetPool',
+          './rt_pool.js'
+        );
+        if (!RtPoolCtor || !processor.device || typeof processor.device.createTexture !== 'function') {
+          throw new Error(
+            'RenderTargetPool unavailable; load ./rt_pool.js or inject rtPool'
+          );
+        }
+        processor.rtPool = new RtPoolCtor({
+          ...(processor._rtPoolOptions || {}),
+          device: processor.device,
+        });
+        processor._ownsRtPool = true;
+      }
+      return processor.rtPool.acquire(desc, label);
+    }
+
+    /**
+     * Release a previously acquired transient render-target back into RenderTargetPool
+     * for same-frame aliasing or cross-frame reuse.
+     *
+     * @param {object | number} entry
+     * @returns {boolean}
+     */
+    releaseRenderTarget(processor, entry) {
+      if (processor._destroyed || !processor.rtPool || processor.rtPool.isDestroyed) {
+        return false;
+      }
+      return processor.rtPool.release(entry);
+    }
+
+    /**
+     * W285: Aggressively reclaim idle oversized render targets (e.g. 4K Bink2 targets before
+     * Main Menu / In-Game) when `rtPool.reclaimOversizedIdle` is supported.
+     *
+     * @param {number} [maxIdleFrames=2]
+     * @returns {{ reclaimedCount: number, reclaimedBytes: number }}
+     */
+    reclaimOversizedRenderTargets(processor, maxIdleFrames = processor._oversizedRtReclaimIdleFrames) {
+      if (
+        processor._destroyed ||
+        !processor.rtPool ||
+        processor.rtPool.isDestroyed ||
+        typeof processor.rtPool.reclaimOversizedIdle !== 'function'
+      ) {
+        return { reclaimedCount: 0, reclaimedBytes: 0 };
+      }
+      try {
+        const result = processor.rtPool.reclaimOversizedIdle(maxIdleFrames);
+        const reclaimedCount = toNonNegativeInt(result && result.reclaimedCount, 0);
+        const reclaimedBytes = toNonNegativeInt(result && result.reclaimedBytes, 0);
+        if (reclaimedBytes > 0) {
+          processor._reclaimedOversizedBytes += reclaimedBytes;
+        }
+        return { reclaimedCount, reclaimedBytes };
+      } catch (_) {
+        return { reclaimedCount: 0, reclaimedBytes: 0 };
+      }
+    }
+
+    /**
+     * W332 / W319 / W285: Soft memory pressure & scene-transition transient memory trim.
+     * Safely trims oversized idle staging slabs via `stagingPool.trimForSceneTransition?.()`
+     * and reclaims unused / oversized idle render targets via `rtPool.reclaimUnused?.()` or
+     * `rtPool.reclaimOversizedIdle?.()`, returning combined and per-subsystem reclaimed stats.
+     *
+     * @param {number | { maxIdleFrames?: number, stagingOptions?: object }} [options]
+     * @returns {{
+     *   reclaimedCount: number,
+     *   reclaimedBytes: number,
+     *   stagingReclaimedSlabs: number,
+     *   stagingReclaimedBytes: number,
+     *   rtReclaimedCount: number,
+     *   rtReclaimedBytes: number,
+     * }}
+     */
+    trimTransientMemory(processor, options = {}) {
+      if (processor._destroyed) {
+        return {
+          reclaimedCount: 0,
+          reclaimedBytes: 0,
+          stagingReclaimedSlabs: 0,
+          stagingReclaimedBytes: 0,
+          rtReclaimedCount: 0,
+          rtReclaimedBytes: 0,
+        };
+      }
+
+      const opts =
+        options && typeof options === 'object'
+          ? options
+          : typeof options === 'number' && Number.isFinite(options) && options >= 0
+            ? { maxIdleFrames: Math.floor(options) }
+            : {};
+      const maxIdleFrames =
+        opts.maxIdleFrames !== undefined &&
+        typeof opts.maxIdleFrames === 'number' &&
+        Number.isFinite(opts.maxIdleFrames) &&
+        opts.maxIdleFrames >= 0
+          ? Math.floor(opts.maxIdleFrames)
+          : processor._oversizedRtReclaimIdleFrames;
+
+      let stagingReclaimedSlabs = 0;
+      let stagingReclaimedBytes = 0;
+      if (
+        processor.stagingPool &&
+        !processor.stagingPool._destroyed &&
+        typeof processor.stagingPool.trimForSceneTransition === 'function'
+      ) {
+        try {
+          const trimRes =
+            opts.stagingOptions && typeof opts.stagingOptions === 'object'
+              ? processor.stagingPool.trimForSceneTransition(opts.stagingOptions)
+              : processor.stagingPool.trimForSceneTransition();
+          stagingReclaimedSlabs = toNonNegativeInt(
+            trimRes &&
+              (trimRes.reclaimedSlabs !== undefined ? trimRes.reclaimedSlabs : trimRes.reclaimedCount),
+            0
+          );
+          stagingReclaimedBytes = toNonNegativeInt(trimRes && trimRes.reclaimedBytes, 0);
+          if (stagingReclaimedBytes > 0) {
+            processor._stagingSceneTransitionTrimBytes += stagingReclaimedBytes;
+          }
+        } catch (_) {
+          // Staging pool trim errors must never break scene transitions.
+        }
+      }
+
+      let rtReclaimedCount = 0;
+      let rtReclaimedBytes = 0;
+      if (processor.rtPool && !processor.rtPool.isDestroyed) {
+        if (typeof processor.rtPool.reclaimUnused === 'function') {
+          try {
+            const rtRes = processor.rtPool.reclaimUnused(maxIdleFrames);
+            rtReclaimedCount = toNonNegativeInt(
+              rtRes && (rtRes.reclaimedCount !== undefined ? rtRes.reclaimedCount : rtRes.evictedCount),
+              0
+            );
+            rtReclaimedBytes = toNonNegativeInt(
+              rtRes && (rtRes.reclaimedBytes !== undefined ? rtRes.reclaimedBytes : rtRes.evictedBytes),
+              0
+            );
+            if (rtReclaimedBytes > 0) {
+              processor._reclaimedOversizedBytes += rtReclaimedBytes;
+            }
+          } catch (_) {
+            // RT pool reclaimUnused errors must never break scene transitions.
+          }
+        } else if (typeof processor.rtPool.reclaimOversizedIdle === 'function') {
+          const rtRes = processor.reclaimOversizedRenderTargets(maxIdleFrames);
+          rtReclaimedCount = rtRes.reclaimedCount;
+          rtReclaimedBytes = rtRes.reclaimedBytes;
+        }
+      }
+
+      let scratchBytesReleased = 0;
+      if (processor._directWriteScratch) {
+        scratchBytesReleased += processor._directWriteScratch.byteLength;
+        processor._directWriteScratch = null;
+      }
+      if (processor._cachedCmdBuffer && processor._cachedCmdBuffer.byteLength > 4 * 1024 * 1024) {
+        scratchBytesReleased += processor._cachedCmdBuffer.byteLength;
+        processor._cachedCmdBuffer = null;
+        processor._cachedCmdView = null;
+      }
+      if (
+        processor.resourceTable &&
+        !processor.resourceTable._destroyed &&
+        typeof processor.resourceTable.trimWriteScratch === 'function'
+      ) {
+        try {
+          scratchBytesReleased += toNonNegativeInt(processor.resourceTable.trimWriteScratch(), 0);
+        } catch (_) {
+          // Ignore scratch trim errors.
+        }
+      }
+
+      // #1077: Reclaim evicted low-priority (and optionally stale) pipelines on scene transitions.
+      if (processor.pipelineCache) {
+        try {
+          if (typeof processor.pipelineCache.evictLowPriority === 'function') {
+            processor.pipelineCache.evictLowPriority();
+          }
+          if (
+            typeof opts.pipelineMaxAgeMs === 'number' &&
+            Number.isFinite(opts.pipelineMaxAgeMs) &&
+            opts.pipelineMaxAgeMs >= 0 &&
+            typeof processor.pipelineCache.evictOlderThan === 'function'
+          ) {
+            processor.pipelineCache.evictOlderThan(opts.pipelineMaxAgeMs);
+          }
+        } catch (_) {
+          // Pipeline cache trimming must never disrupt scene transitions.
+        }
+      }
+
+      // #1077: Trim replay shadow buffer copies down to 16 MiB during scene transitions.
+      const shadowTrimTargetBytes = 16 * 1024 * 1024;
+      if (
+        processor.replayShadows &&
+        typeof processor.replayShadows.trimToBytes === 'function' &&
+        processor._shadowBufferBytes > shadowTrimTargetBytes
+      ) {
+        processor.replayShadows.trimToBytes(shadowTrimTargetBytes);
+      }
+
+      let deferredDestroysFlushed = 0;
+      if (!processor._isFrameOrBatchActive()) {
+        deferredDestroysFlushed += processor._drainDeferredGpuDestroys(null, this._drainDeferredOptsImmediate);
+        if (
+          processor.resourceTable &&
+          !processor.resourceTable._destroyed &&
+          typeof processor.resourceTable.flushDeferredDestroys === 'function'
+        ) {
+          try {
+            deferredDestroysFlushed += toNonNegativeInt(processor.resourceTable.flushDeferredDestroys(), 0);
+          } catch (_) {
+            // Ignore resource table deferred destroy flush errors.
+          }
+        }
+      }
+
+      return {
+        reclaimedCount: rtReclaimedCount + stagingReclaimedSlabs,
+        reclaimedBytes: rtReclaimedBytes + stagingReclaimedBytes,
+        stagingReclaimedSlabs,
+        stagingReclaimedBytes,
+        rtReclaimedCount,
+        rtReclaimedBytes,
+      };
+    }
+
+    /**
+     * W285 / W332: Mark an explicit scene transition (e.g. Intro Video -> Main Menu -> In-Game)
+     * and immediately trim transient staging slabs & idle oversized render targets.
+     *
+     * @param {number} [maxIdleFrames=2]
+     * @returns {{
+     *   reclaimedCount: number,
+     *   reclaimedBytes: number,
+     *   stagingReclaimedSlabs: number,
+     *   stagingReclaimedBytes: number,
+     *   rtReclaimedCount: number,
+     *   rtReclaimedBytes: number,
+     * }}
+     */
+    notifySceneTransition(processor, maxIdleFrames = processor._oversizedRtReclaimIdleFrames) {
+      processor._pendingSceneTransition = true;
+      return processor.trimTransientMemory({ maxIdleFrames });
+    }
+
+    resolveShaderReflection(processor, shaderId, shaderEntry, stageName) {
+      if (
+        !processor.reflectionRegistry ||
+        typeof processor.reflectionRegistry.getShaderReflection !== 'function'
+      ) {
+        return null;
+      }
+      if (typeof processor.reflectionRegistry.getStats === 'function') {
+        const stats = processor.reflectionRegistry.getStats();
+        if (stats && stats.shaderCount === 0) {
+          return null;
+        }
+      }
+
+      const explicitKey = processor._shaderReflectionKeys.get(shaderId);
+      if (explicitKey !== undefined) {
+        const hit = processor.reflectionRegistry.getShaderReflection(explicitKey);
+        if (hit) return hit;
+      }
+
+      if (shaderEntry && shaderEntry.hashHex) {
+        const byHash = processor.reflectionRegistry.getShaderReflection(shaderEntry.hashHex);
+        if (byHash) return byHash;
+      }
+
+      if (shaderEntry && shaderEntry.entryPoint && stageName) {
+        const byStageName = processor.reflectionRegistry.getShaderReflection(
+          `${stageName}:${shaderEntry.entryPoint}`
+        );
+        if (byStageName) return byStageName;
+      }
+
+      return null;
+    }
+
+    buildReflectedPipelineLayout(processor, reflections, label) {
+      if (
+        !processor.reflectionRegistry ||
+        !Array.isArray(reflections) ||
+        reflections.length === 0 ||
+        !processor.device ||
+        typeof processor.device.createPipelineLayout !== 'function'
+      ) {
+        return null;
+      }
+
+      const cache = processor.pipelineCache;
+      const hasCacheBgl =
+        Boolean(cache) &&
+        (typeof cache.createBindGroupLayoutFromReflection === 'function' ||
+          typeof cache.getOrCreateBindGroupLayout === 'function');
+      if (!hasCacheBgl && typeof processor.device.createBindGroupLayout !== 'function') {
+        return null;
+      }
+
+      const capturedBgls = [];
+      const capturedGroupDescs = [];
+      const collectorCache = {
+        createBindGroupLayoutFromReflection: (desc) => {
+          let bgl;
+          if (cache && typeof cache.createBindGroupLayoutFromReflection === 'function') {
+            bgl = cache.createBindGroupLayoutFromReflection(desc);
+          } else if (cache && typeof cache.getOrCreateBindGroupLayout === 'function') {
+            bgl = cache.getOrCreateBindGroupLayout(desc);
+          } else {
+            bgl = processor.device.createBindGroupLayout(desc);
+          }
+          capturedBgls.push(bgl);
+          capturedGroupDescs.push(desc);
+          return bgl;
+        },
+      };
+
+      const layoutOptions = label ? { label } : {};
+      const pipelineLayout = processor.reflectionRegistry.buildPipelineLayout(
+        processor.device,
+        collectorCache,
+        reflections,
+        layoutOptions
+      );
+      return {
+        pipelineLayout,
+        bindGroupLayouts: capturedBgls,
+        groupDescriptors: capturedGroupDescs,
+      };
+    }
+
+    isFrameOrBatchActive(processor) {
+      return Boolean(
+        processor._pendingEncoder !== null ||
+          (Array.isArray(processor._passCommands) && processor._passCommands.length > 0) ||
+          processor._frameBegunForIndex >= 0
+      );
+    }
+
+    retireOrDestroyGpuResource(processor, resource, byteSize = 0) {
+      if (!resource || typeof resource.destroy !== 'function') {
+        return;
+      }
+      const recordedBytes =
+        byteSize > 0
+          ? byteSize
+          : processor._deferredResourceBytes !== null
+            ? processor._deferredResourceBytes.get(resource) || 0
+            : 0;
+      if (recordedBytes > 0 && processor._deferredResourceBytes !== null) {
+        processor._deferredResourceBytes.set(resource, recordedBytes);
+      }
+      if (processor._isFrameOrBatchActive()) {
+        if (
+          !processor._inFlightDeferredDestroys.has(resource) &&
+          !processor._deferredGpuDestroysSet.has(resource)
+        ) {
+          processor._deferredGpuDestroysSet.add(resource);
+          processor._deferredGpuDestroys.push(resource);
+          if (recordedBytes > 0) {
+            processor._pendingDeferredDestroyBytes += recordedBytes;
+          }
+          // W371 (#1077): Prevent unbounded pre-present deferred-destroy accumulation during
+          // long loading bursts where many buffers/textures are overwritten before Present.
+          if (
+            processor._deferredGpuDestroys.length >= processor._maxDeferredGpuDestroys ||
+            processor._pendingDeferredDestroyBytes >= processor._maxDeferredGpuDestroyBytes
+          ) {
+            if (processor._pendingEncoder !== null && !processor._hasPendingUploadCommands) {
+              processor._pendingEncoder = null;
+            }
+            if (processor._pendingEncoder !== null && processor._hasPendingUploadCommands) {
+              processor._deferredHighWaterFlushes += 1;
+              processor._flushPendingUploads(false);
+            } else if (
+              processor._pendingEncoder === null &&
+              (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0)
+            ) {
+              processor._deferredHighWaterFlushes += 1;
+              processor._drainDeferredGpuDestroys();
+            }
+          }
+        }
+        return;
+      }
+      try {
+        resource.destroy();
+      } catch (_) {
+        // Ignore teardown errors on already-destroyed or lost-device resources.
+      }
+    }
+
+    decrementDeferredDestroyBytes(processor, res) {
+      if (!res || processor._deferredResourceBytes === null) {
+        return;
+      }
+      const bytes = processor._deferredResourceBytes.get(res) || 0;
+      if (bytes > 0) {
+        processor._pendingDeferredDestroyBytes = Math.max(0, processor._pendingDeferredDestroyBytes - bytes);
+      }
+    }
+
+    drainDeferredGpuDestroys(processor, workDoneFence = null, { immediate = false } = {}) {
+      if (!Array.isArray(processor._deferredGpuDestroys) || processor._deferredGpuDestroys.length === 0) {
+        return 0;
+      }
+      const batch = processor._deferredGpuDestroys;
+      processor._deferredGpuDestroys = [];
+      processor._deferredGpuDestroysSet.clear();
+
+      if (immediate) {
+        for (let i = 0; i < batch.length; i += 1) {
+          const res = batch[i];
+          processor._inFlightDeferredDestroys.delete(res);
+          processor._decrementDeferredDestroyBytes(res);
+          if (res && typeof res.destroy === 'function') {
+            try {
+              res.destroy();
+            } catch (_) {
+              // Destroying objects on a lost or torn-down device is safe to ignore.
+            }
+          }
+          processor._deferredDestroyCount += 1;
+        }
+        if (processor._inFlightDeferredDestroys.size === 0 && processor._deferredGpuDestroys.length === 0) {
+          processor._pendingDeferredDestroyBytes = 0;
+        }
+        return batch.length;
+      }
+
+      let fence = workDoneFence;
+      if (!fence || typeof fence.then !== 'function') {
+        fence = processor._getWorkDoneFence();
+      }
+      if (fence && typeof fence.then === 'function') {
+        for (let i = 0; i < batch.length; i += 1) {
+          const res = batch[i];
+          if (res) {
+            processor._inFlightDeferredDestroys.add(res);
+          }
+        }
+        const finalize = () => {
+          for (let i = 0; i < batch.length; i += 1) {
+            const res = batch[i];
+            if (!processor._inFlightDeferredDestroys.delete(res)) {
+              continue;
+            }
+            processor._decrementDeferredDestroyBytes(res);
+            if (res && typeof res.destroy === 'function') {
+              try {
+                res.destroy();
+              } catch (_) {
+                // Ignore teardown errors after device loss or duplicate destroy.
+              }
+            }
+            processor._deferredDestroyCount += 1;
+          }
+          if (processor._inFlightDeferredDestroys.size === 0 && processor._deferredGpuDestroys.length === 0) {
+            processor._pendingDeferredDestroyBytes = 0;
+          }
+        };
+        Promise.resolve(fence)
+          .then(finalize, finalize)
+          .catch(() => {});
+        return batch.length;
+      }
+
+      for (let i = 0; i < batch.length; i += 1) {
+        const res = batch[i];
+        processor._inFlightDeferredDestroys.delete(res);
+        processor._decrementDeferredDestroyBytes(res);
+        if (res && typeof res.destroy === 'function') {
+          try {
+            res.destroy();
+          } catch (_) {
+            // Ignore teardown errors after device loss or duplicate destroy.
+          }
+        }
+        processor._deferredDestroyCount += 1;
+      }
+      if (processor._inFlightDeferredDestroys.size === 0 && processor._deferredGpuDestroys.length === 0) {
+        processor._pendingDeferredDestroyBytes = 0;
+      }
+      return batch.length;
+    }
+
+    /**
+     * Publicly flush deferred GPU destroys (fence-gated by default, or immediate when requested).
+     */
+    flushDeferredDestroys(processor, options = {}) {
+      const immediate = Boolean(options && options.immediate === true);
+      let count = 0;
+      if (immediate) {
+        const before = processor._deferredDestroyCount;
+        processor._flushAllDeferredGpuDestroysImmediate();
+        count += Math.max(0, processor._deferredDestroyCount - before);
+        if (
+          processor.resourceTable &&
+          !processor.resourceTable._destroyed &&
+          typeof processor.resourceTable.flushDeferredDestroys === 'function'
+        ) {
+          count += toNonNegativeInt(processor.resourceTable.flushDeferredDestroys(), 0);
+        }
+        return count;
+      }
+      count += processor._drainDeferredGpuDestroys(null, this._drainDeferredOptsDeferred);
+      if (
+        processor.resourceTable &&
+        !processor.resourceTable._destroyed &&
+        typeof processor.resourceTable.endFrame === 'function' &&
+        !processor._isFrameOrBatchActive()
+      ) {
+        processor.resourceTable.endFrame(processor.device ? processor.device.queue : undefined);
+      }
+      return count;
+    }
+
+    flushAllDeferredGpuDestroysImmediate(processor, alreadyDestroyed = null) {
+      const seen = alreadyDestroyed instanceof Set ? alreadyDestroyed : new Set();
+      const pending = Array.isArray(processor._deferredGpuDestroys) ? processor._deferredGpuDestroys : [];
+      processor._deferredGpuDestroys = [];
+      processor._deferredGpuDestroysSet.clear();
+      for (let i = 0; i < pending.length; i += 1) {
+        const res = pending[i];
+        if (!res) continue;
+        processor._inFlightDeferredDestroys.delete(res);
+        processor._decrementDeferredDestroyBytes(res);
+        if (seen.has(res)) continue;
+        seen.add(res);
+        if (typeof res.destroy === 'function') {
+          try {
+            res.destroy();
+          } catch (_) {
+            // Destroying objects of a lost or torn-down device may throw; safe to ignore.
+          }
+        }
+        processor._deferredDestroyCount += 1;
+      }
+      if (processor._inFlightDeferredDestroys && processor._inFlightDeferredDestroys.size > 0) {
+        const inFlight = Array.from(processor._inFlightDeferredDestroys);
+        processor._inFlightDeferredDestroys.clear();
+        for (let i = 0; i < inFlight.length; i += 1) {
+          const res = inFlight[i];
+          if (!res || seen.has(res)) continue;
+          seen.add(res);
+          processor._decrementDeferredDestroyBytes(res);
+          if (typeof res.destroy === 'function') {
+            try {
+              res.destroy();
+            } catch (_) {
+              // Destroying objects of a lost or torn-down device may throw; safe to ignore.
+            }
+          }
+          processor._deferredDestroyCount += 1;
+        }
+      }
+      processor._pendingDeferredDestroyBytes = 0;
+    }
+
+    getGpuObjectId(processor, obj) {
+      if (!obj || typeof obj !== 'object') {
+        return 0;
+      }
+      let id = processor._gpuObjectIds.get(obj);
+      if (id === undefined) {
+        id = processor._nextGpuObjectId;
+        processor._nextGpuObjectId += 1;
+        processor._gpuObjectIds.set(obj, id);
+      }
+      return id;
+    }
+
+    clearBindGroupReuseCache(processor) {
+      if (processor._bindGroupReuseCache) {
+        processor._bindGroupReuseCache.clear();
+      }
+      if (processor._bindGroupDeps) {
+        processor._bindGroupDeps.clear();
+      }
+      processor._gpuObjectIds = new WeakMap();
+    }
+
+    evictBindGroupReuseKey(processor, sigKey) {
+      const rec = processor._bindGroupReuseCache.get(sigKey);
+      if (!rec) {
+        return;
+      }
+      processor._bindGroupReuseCache.delete(sigKey);
+      const deps = rec.depKeys;
+      for (let i = 0; i < deps.length; i += 1) {
+        const dk = deps[i];
+        const set = processor._bindGroupDeps.get(dk);
+        if (set) {
+          set.delete(sigKey);
+          if (set.size === 0) {
+            processor._bindGroupDeps.delete(dk);
+          }
+        }
+      }
+    }
+
+    invalidateBindGroupReuseFor(processor, depKey, obj = null) {
+      if (depKey && processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+        const set = processor._bindGroupDeps.get(depKey);
+        if (set) {
+          const keys = Array.from(set);
+          for (let i = 0; i < keys.length; i += 1) {
+            processor._evictBindGroupReuseKey(keys[i]);
+          }
+        }
+      }
+      if (obj && typeof obj === 'object' && processor._gpuObjectIds) {
+        const objId = processor._gpuObjectIds.get(obj);
+        if (objId !== undefined) {
+          const objDepKey = `obj:${objId}`;
+          const objSet = processor._bindGroupDeps.get(objDepKey);
+          if (objSet) {
+            const keys = Array.from(objSet);
+            for (let i = 0; i < keys.length; i += 1) {
+              processor._evictBindGroupReuseKey(keys[i]);
+            }
+          }
+          processor._gpuObjectIds.delete(obj);
+        }
+      }
+    }
+
+    buildBindGroupReuseSignature(processor, layout, finalEntries) {
+      if (!layout || typeof layout !== 'object' || !Array.isArray(finalEntries)) {
+        return null;
+      }
+      if (layout.destroyed === true) {
+        return null;
+      }
+      const layoutObjId = processor._getGpuObjectId(layout);
+      if (layoutObjId === 0) {
+        return null;
+      }
+      let key = `${layoutObjId}|${finalEntries.length}`;
+      const objIds = [layoutObjId];
+      const entriesSnapshot = new Array(finalEntries.length);
+      for (let i = 0; i < finalEntries.length; i += 1) {
+        const entry = finalEntries[i];
+        if (!entry || typeof entry !== 'object') {
+          return null;
+        }
+        const res = entry.resource;
+        if (!res || typeof res !== 'object') {
+          return null;
+        }
+        if (res.buffer && typeof res.buffer === 'object') {
+          if (res.buffer.destroyed === true) {
+            return null;
+          }
+          const bufObjId = processor._getGpuObjectId(res.buffer);
+          if (bufObjId === 0) {
+            return null;
+          }
+          const off = res.offset !== undefined ? res.offset : 0;
+          const sz = res.size !== undefined ? res.size : '';
+          key += `|${entry.binding}:B:${bufObjId}:${off}:${sz}`;
+          objIds.push(bufObjId);
+          entriesSnapshot[i] = {
+            binding: entry.binding,
+            isBuffer: true,
+            obj: res.buffer,
+            offset: off,
+            size: res.size,
+          };
+        } else {
+          if (res.destroyed === true) {
+            return null;
+          }
+          const resObjId = processor._getGpuObjectId(res);
+          if (resObjId === 0) {
+            return null;
+          }
+          key += `|${entry.binding}:O:${resObjId}`;
+          objIds.push(resObjId);
+          entriesSnapshot[i] = {
+            binding: entry.binding,
+            isBuffer: false,
+            obj: res,
+            offset: 0,
+            size: undefined,
+          };
+        }
+      }
+      return { sigKey: key, objIds, entriesSnapshot };
+    }
+
+    isBindGroupCacheEntryLive(processor, cached, layout, finalEntries) {
+      if (!cached || !cached.bindGroup || cached.layout !== layout || layout.destroyed === true) {
+        return false;
+      }
+      const snap = cached.entriesSnapshot;
+      if (!Array.isArray(snap) || !Array.isArray(finalEntries) || snap.length !== finalEntries.length) {
+        return false;
+      }
+      for (let i = 0; i < snap.length; i += 1) {
+        const prev = snap[i];
+        const cur = finalEntries[i];
+        if (!cur || cur.binding !== prev.binding) {
+          return false;
+        }
+        const res = cur.resource;
+        if (!res || typeof res !== 'object') {
+          return false;
+        }
+        if (prev.isBuffer) {
+          if (
+            res.buffer !== prev.obj ||
+            res.buffer.destroyed === true ||
+            (res.offset !== undefined ? res.offset : 0) !== prev.offset ||
+            res.size !== prev.size
+          ) {
+            return false;
+          }
+        } else if (res !== prev.obj || res.destroyed === true) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    storeBindGroupReuseEntry(processor, sigKey, bindGroup, layout, entriesSnapshot, depKeys) {
+      if (processor._bindGroupReuseCache.has(sigKey)) {
+        processor._evictBindGroupReuseKey(sigKey);
+      } else if (processor._bindGroupReuseCache.size >= MAX_CACHED_BIND_GROUPS) {
+        const oldestKey = processor._bindGroupReuseCache.keys().next().value;
+        if (oldestKey !== undefined) {
+          processor._evictBindGroupReuseKey(oldestKey);
+        }
+      }
+      const uniqueDeps = [];
+      const seen = new Set();
+      for (let i = 0; i < depKeys.length; i += 1) {
+        const dk = depKeys[i];
+        if (dk && !seen.has(dk)) {
+          seen.add(dk);
+          uniqueDeps.push(dk);
+          let set = processor._bindGroupDeps.get(dk);
+          if (!set) {
+            set = new Set();
+            processor._bindGroupDeps.set(dk, set);
+          }
+          set.add(sigKey);
+        }
+      }
+      processor._bindGroupReuseCache.set(sigKey, {
+        bindGroup,
+        layout,
+        entriesSnapshot,
+        depKeys: uniqueDeps,
+      });
+    }
+
+    destroyBufferIfPresent(processor, id) {
+      const existing = processor.buffers.get(id);
+      if (existing) {
+        processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
+        const meta = processor._bufferMeta.get(id);
+        const trackedBytes =
+          meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
+        const deferredBytes =
+          trackedBytes > 0
+            ? trackedBytes
+            : typeof existing.size === 'number' && existing.size > 0
+              ? existing.size
+              : 0;
+        if (trackedBytes > 0) {
+          processor._liveBufferBytes = Math.max(0, processor._liveBufferBytes - trackedBytes);
+        }
+        let retired = false;
+        if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
+          retired = Boolean(processor.resourceRegistry.retire('buffer', id));
+        }
+        if (!retired) {
+          processor._retireOrDestroyGpuResource(existing, deferredBytes);
+        }
+        processor.buffers.delete(id);
+        processor._bufferMeta.delete(id);
+      }
+    }
+
+    destroyTextureIfPresent(processor, id) {
+      const existing = processor.textures.get(id);
+      const existingView = processor.textureViews.get(id) || null;
+      if (existing) {
+        if (processor._textureViewCache) {
+          processor._textureViewCache.delete(existing);
+        }
+        processor._invalidateBindGroupReuseFor(`tex:${id}`, existing);
+        const meta = processor._textureMeta.get(id);
+        const byteSize =
+          meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
+        if (byteSize > 0) {
+          processor._liveTextureBytes = Math.max(0, processor._liveTextureBytes - byteSize);
+        }
+        let retiredTex = false;
+        if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
+          retiredTex = Boolean(processor.resourceRegistry.retire('texture', id));
+          processor.resourceRegistry.retire('textureView', id);
+        }
+        if (!retiredTex) {
+          processor._retireOrDestroyGpuResource(existing, byteSize);
+        }
+        processor.textures.delete(id);
+        processor._textureMeta.delete(id);
+        if (processor._textureObjMeta) {
+          processor._textureObjMeta.delete(existing);
+        }
+      }
+      if (existingView) {
+        processor._invalidateBindGroupReuseFor(`texv:${id}`, existingView);
+      }
+      processor.textureViews.delete(id);
+    }
+
+    handleCreateBuffer(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const usage = view.getUint32(payloadOffset + 4, true);
+      const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
+      const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
+      processor._destroyBufferIfPresent(id);
+      const buffer = processor.device.createBuffer({
+        size: byteSize,
+        usage,
+      });
+      processor.buffers.set(id, buffer);
+      processor._bufferMeta.set(id, { usage, byteSize: safeBytes });
+      processor._liveBufferBytes += safeBytes;
+      if (processor._liveBufferBytes > processor._peakBufferBytes) {
+        processor._peakBufferBytes = processor._liveBufferBytes;
+      }
+      if (processor._deferredResourceBytes !== null && buffer && typeof buffer === 'object') {
+        processor._deferredResourceBytes.set(buffer, safeBytes);
+      }
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('buffer', id, buffer, {
+          byteSize: safeBytes,
+          label: `buffer:${id}`,
+        });
+      }
+    }
+
+    handleWriteBuffer(processor, view, payloadOffset, payloadBytes) {
+      const id = view.getUint32(payloadOffset, true);
+      const dstOffset = view.getUint32(payloadOffset + 4, true);
+      const dataLen = view.getUint32(payloadOffset + 8, true);
+      if (16 + dataLen > payloadBytes) return;
+
+      const buffer = processor.buffers.get(id);
+      if (!buffer) return;
+
+      const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, dataLen);
+      if (dataLen === 0) return;
+
+      processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
+    }
+
+    resolveShaderPayload(processor, id, stage, rawCode, trimmed, hashOnlyHex) {
+      const stageName = this._stageCodeToName(stage) || 'vertex';
+      let code = rawCode;
+      let hashHex = null;
+      let entryPoint = null;
+      let source = 'inline';
+      let requestedHash = null;
+      let resolvedHash = null;
+      let fallbackProfile = null;
+      let lookupHashHex = null;
+
+      if (trimmed.length === 0 || hashOnlyHex !== null) {
+        lookupHashHex = hashOnlyHex;
+        if (!lookupHashHex) {
+          const explicitKey = processor._shaderReflectionKeys.get(id);
+          const explicitBigInt =
+            explicitKey !== undefined ? this._normalizeShaderHashBigInt(explicitKey) : null;
+          lookupHashHex =
+            explicitBigInt !== null
+              ? this._formatShaderHashHex(explicitBigInt)
+              : this._fnv1a64Hex(`empty:${stageName}:${id}`);
+        }
+        requestedHash = lookupHashHex;
+
+        if (
+          processor.shaderFallbackRouter &&
+          typeof processor.shaderFallbackRouter.resolve === 'function'
+        ) {
+          let hintProfile = processor._defaultFallbackProfile;
+          // W346: Skip lookahead fallback-profile command-buffer scan when the requested hash
+          // is already present in the router's WGSL pack (100% of live pack-backed shaders) or
+          // indexed in a ranged WGSL pack TOC that defers fallback pipeline compilation.
+          const routerPackLoader = processor.shaderFallbackRouter._packLoader;
+          const knownCompileFailure =
+            typeof processor.shaderFallbackRouter.hasCompileFailure === 'function' &&
+            processor.shaderFallbackRouter.hasCompileFailure(lookupHashHex);
+          const isPackHit =
+            !knownCompileFailure &&
+            Boolean(routerPackLoader && this._lookupFromPackCache(routerPackLoader, lookupHashHex));
+          const rangedCandidate = processor.wgslPackCache || routerPackLoader || null;
+          const isRangedTocHit =
+            !isPackHit &&
+            !knownCompileFailure &&
+            !processor._oversizedShaderHashes.has(lookupHashHex) &&
+            Boolean(
+              rangedCandidate &&
+                typeof rangedCandidate.getWgslAsync === 'function' &&
+                this._resolvePackCacheHasKey(rangedCandidate, lookupHashHex).matched
+            );
+          if (!isPackHit && !(isRangedTocHit && processor._deferRangedFallbackPipelines)) {
+            const pendingHints = processor._ensureCommandStreamFallbackProfiles();
+            if (pendingHints && pendingHints.has(id)) {
+              hintProfile = pendingHints.get(id);
+            } else if (processor._explicitFallbackDrawContext) {
+              hintProfile = this._selectFallbackShaderProfile(processor._explicitFallbackDrawContext);
+            }
+          }
+          const resolved = this._callFallbackRouterResolve(
+            processor.shaderFallbackRouter,
+            lookupHashHex,
+            stageName,
+            hintProfile,
+            isRangedTocHit ? { rangedPending: true } : null
+          );
+          if (resolved && typeof resolved.wgsl === 'string' && resolved.wgsl.length > 0) {
+            code = resolved.wgsl;
+            source = resolved.source || 'fallback';
+            requestedHash = resolved.requestedHash || lookupHashHex;
+            resolvedHash = resolved.resolvedHash !== undefined ? resolved.resolvedHash : null;
+            hashHex = resolvedHash || this._fnv1a64Hex(code);
+            entryPoint = resolved.entryPoint || this._extractWgslEntryPoint(code, stage);
+            if (source === 'builtin' && !isRangedTocHit) {
+              fallbackProfile = this._normalizeFallbackProfileName(resolved.profile || hintProfile);
+              processor._recordFallbackProfileUsage(fallbackProfile);
+            }
+          }
+        } else if (processor.wgslPackCache) {
+          const packHit = this._lookupFromPackCache(processor.wgslPackCache, lookupHashHex);
+          if (packHit && typeof packHit.wgsl === 'string' && packHit.wgsl.length > 0) {
+            code = packHit.wgsl;
+            source = 'pack';
+            resolvedHash = lookupHashHex;
+            hashHex = lookupHashHex;
+            entryPoint = packHit.entryPoint || this._extractWgslEntryPoint(code, stage);
+          }
+        }
+      }
+
+      if (hashHex === null) {
+        hashHex = this._fnv1a64Hex(code);
+      }
+      if (entryPoint === null) {
+        entryPoint = this._extractWgslEntryPoint(code, stage);
+      }
+      if (requestedHash === null) {
+        requestedHash = hashHex;
+      }
+      if (resolvedHash === null && source === 'inline') {
+        resolvedHash = hashHex;
+      }
+      return { code, hashHex, entryPoint, source, requestedHash, resolvedHash, fallbackProfile, lookupHashHex };
+    }
+
+    recordOversizedShaderHash(processor, hashHex) {
+      if (typeof hashHex !== 'string' || hashHex.length === 0) {
+        return;
+      }
+      if (processor._oversizedShaderHashes.has(hashHex)) {
+        return;
+      }
+      if (processor._oversizedShaderHashes.size >= MAX_OVERSIZED_SHADER_HASHES) {
+        const oldest = processor._oversizedShaderHashes.values().next().value;
+        if (oldest !== undefined) {
+          processor._oversizedShaderHashes.delete(oldest);
+        }
+      }
+      processor._oversizedShaderHashes.add(hashHex);
+    }
+
+    clearRangedShaderCompileQueue(processor) {
+      processor._rangedShaderCompileQueueGen += 1;
+      if (processor._rangedShaderCompilePumpTimer !== null) {
+        clearTimeout(processor._rangedShaderCompilePumpTimer);
+        processor._rangedShaderCompilePumpTimer = null;
+      }
+      if (processor._rangedShaderCompileActiveTimers && processor._rangedShaderCompileActiveTimers.size > 0) {
+        for (const timerId of processor._rangedShaderCompileActiveTimers) {
+          clearTimeout(timerId);
+        }
+        processor._rangedShaderCompileActiveTimers.clear();
+      }
+      processor._rangedShaderCompileMicrotaskPending = false;
+      processor._rangedShaderWaitingForPipelineIdle = false;
+      processor._rangedShaderPipelineYieldStartMs = 0;
+      processor._activeRangedShaderCompiles = 0;
+      if (Array.isArray(processor._rangedShaderCompileQueue) && processor._rangedShaderCompileQueue.length > 0) {
+        const queued = processor._rangedShaderCompileQueue;
+        processor._rangedShaderCompileQueue = [];
+        for (let i = 0; i < queued.length; i += 1) {
+          const job = queued[i];
+          if (job && typeof job.resolve === 'function') {
+            try {
+              job.resolve(null);
+            } catch (_) {
+              // Ignore teardown resolver errors.
+            }
+          }
+        }
+      }
+    }
+
+    isAsyncPipelineCacheAtCapacity(processor) {
+      const cache = processor.asyncPipelineCache;
+      if (!cache) {
+        return false;
+      }
+      let inFlight = 0;
+      let limit = 0;
+      if (typeof cache._inFlight === 'number' && typeof cache.maxConcurrentCompiles === 'number') {
+        inFlight = cache._inFlight;
+        limit = cache.maxConcurrentCompiles;
+      } else if (typeof cache.getStats === 'function') {
+        try {
+          const st = cache.getStats();
+          if (st && typeof st === 'object') {
+            inFlight =
+              typeof st.activeCompiles === 'number'
+                ? st.activeCompiles
+                : typeof st.inFlight === 'number'
+                  ? st.inFlight
+                  : 0;
+            limit =
+              typeof st.maxConcurrentCompiles === 'number'
+                ? st.maxConcurrentCompiles
+                : typeof st.maxConcurrent === 'number'
+                  ? st.maxConcurrent
+                  : 0;
+          }
+        } catch (_) {
+          return false;
+        }
+      }
+      return limit > 0 && inFlight >= limit;
+    }
+
+    scheduleRangedShaderCompilePump(processor, useMacrotask, delayMs = 0) {
+      if (processor._destroyed || processor._deviceLost || processor._deviceRecovering) {
+        return;
+      }
+      if (useMacrotask) {
+        if (processor._rangedShaderCompilePumpTimer !== null) {
+          return;
+        }
+        processor._rangedShaderCompileYields += 1;
+        const waitMs = typeof delayMs === 'number' && delayMs > 0 ? delayMs : 0;
+        processor._rangedShaderCompilePumpTimer = setTimeout(() => {
+          processor._rangedShaderCompilePumpTimer = null;
+          processor._pumpRangedShaderCompileQueue();
+        }, waitMs);
+        return;
+      }
+      if (processor._rangedShaderCompileMicrotaskPending || processor._rangedShaderCompilePumpTimer !== null) {
+        return;
+      }
+      processor._rangedShaderCompileMicrotaskPending = true;
+      Promise.resolve().then(() => {
+        processor._rangedShaderCompileMicrotaskPending = false;
+        processor._pumpRangedShaderCompileQueue();
+      });
+    }
+
+    enqueueRangedShaderCompile(processor, runCompile, meta = null) {
+      const stage = meta && meta.stage !== undefined ? meta.stage : null;
+      const isGraphics =
+        stage === SHADER_STAGE.COMPUTE
+          ? false
+          : typeof stage === 'string'
+            ? stage.trim().toLowerCase() !== 'compute'
+            : true;
+      const rawBytes =
+        meta && typeof meta.byteLength === 'number'
+          ? meta.byteLength
+          : meta && typeof meta.wgslBytes === 'number'
+            ? meta.wgslBytes
+            : Number.MAX_SAFE_INTEGER;
+      const byteLength = Number.isFinite(rawBytes) && rawBytes >= 0 ? rawBytes : Number.MAX_SAFE_INTEGER;
+      return new Promise((resolve) => {
+        processor._rangedShaderCompileQueue.push({
+          runCompile,
+          resolve,
+          stage,
+          isGraphics,
+          byteLength,
+          seq: ++processor._rangedShaderCompileSeq,
+        });
+        processor._pumpRangedShaderCompileQueue();
+      });
+    }
+
+    dequeueNextRangedShaderCompileJob(processor) {
+      const q = processor._rangedShaderCompileQueue;
+      const len = q.length;
+      if (len === 0) {
+        return null;
+      }
+      if (len === 1) {
+        return q.pop();
+      }
+      let bestIdx = 0;
+      let best = q[0];
+      for (let i = 1; i < len; i += 1) {
+        const cand = q[i];
+        const candGraphics = cand && cand.isGraphics !== false;
+        const bestGraphics = best && best.isGraphics !== false;
+        const candBytes =
+          cand && typeof cand.byteLength === 'number' ? cand.byteLength : Number.MAX_SAFE_INTEGER;
+        const bestBytes =
+          best && typeof best.byteLength === 'number' ? best.byteLength : Number.MAX_SAFE_INTEGER;
+        const candSeq = cand && typeof cand.seq === 'number' ? cand.seq : i;
+        const bestSeq = best && typeof best.seq === 'number' ? best.seq : bestIdx;
+        if (
+          (candGraphics && !bestGraphics) ||
+          (candGraphics === bestGraphics &&
+            (candBytes < bestBytes || (candBytes === bestBytes && candSeq < bestSeq)))
+        ) {
+          bestIdx = i;
+          best = cand;
+        }
+      }
+      const last = q.pop();
+      if (bestIdx < q.length) {
+        q[bestIdx] = last;
+      }
+      return best;
+    }
+
+    drainRangedShaderCompileQueue(processor) {
+      return processor._pumpRangedShaderCompileQueue();
+    }
+
+    pumpRangedShaderCompileQueue(processor) {
+      if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
+        processor._clearRangedShaderCompileQueue();
+        return;
+      }
+      const queueGen = processor._rangedShaderCompileQueueGen;
+      const maxConc = processor._maxConcurrentShaderCompiles;
+      const budgetMs = processor._shaderCompileSliceBudgetMs;
+      const sliceStartMs = processor._getNowMs();
+      let startedInSlice = 0;
+
+      while (
+        processor._rangedShaderCompileQueue.length > 0 &&
+        (maxConc === 0 || processor._activeRangedShaderCompiles < maxConc)
+      ) {
+        // Wave-5 (#663, #1077): Yield shader compilation when AsyncPipelineCache is already at
+        // capacity so shader compiles and pipeline compiles never pile up on Dawn simultaneously,
+        // bounded by `_maxPipelineCapacityYieldMs` so a slow/stalled pipeline can never starve shaders.
+        if (processor._isAsyncPipelineCacheAtCapacity()) {
+          const nowMs = processor._getNowMs();
+          if (processor._rangedShaderPipelineYieldStartMs === 0) {
+            processor._rangedShaderPipelineYieldStartMs = nowMs;
+          }
+          const yieldElapsedMs = nowMs - processor._rangedShaderPipelineYieldStartMs;
+          const canStillYield =
+            processor._maxPipelineCapacityYieldMs === 0 ||
+            yieldElapsedMs < processor._maxPipelineCapacityYieldMs;
+          if (canStillYield) {
+            processor._scheduleRangedShaderCompilePump(true, DEFAULT_HEAVY_SHADER_YIELD_MS);
+            if (
+              !processor._rangedShaderWaitingForPipelineIdle &&
+              processor.asyncPipelineCache &&
+              typeof processor.asyncPipelineCache.whenIdle === 'function'
+            ) {
+              processor._rangedShaderWaitingForPipelineIdle = true;
+              Promise.resolve(processor.asyncPipelineCache.whenIdle()).then(
+                () => {
+                  processor._rangedShaderWaitingForPipelineIdle = false;
+                  processor._rangedShaderPipelineYieldStartMs = 0;
+                  if (processor._destroyed || processor._deviceLost || processor._deviceRecovering) {
+                    return;
+                  }
+                  if (processor._rangedShaderCompileQueue.length > 0) {
+                    if (processor._rangedShaderCompilePumpTimer !== null) {
+                      clearTimeout(processor._rangedShaderCompilePumpTimer);
+                      processor._rangedShaderCompilePumpTimer = null;
+                    }
+                    processor._pumpRangedShaderCompileQueue();
+                  }
+                },
+                () => {
+                  processor._rangedShaderWaitingForPipelineIdle = false;
+                  processor._rangedShaderPipelineYieldStartMs = 0;
+                }
+              );
+            }
+            return;
+          }
+          // Pipeline capacity yield cap reached: allow forward progress for one shader compile.
+          processor._rangedShaderPipelineYieldStartMs = 0;
+        } else {
+          processor._rangedShaderPipelineYieldStartMs = 0;
+        }
+
+        if (startedInSlice > 0 && budgetMs > 0) {
+          const elapsed = processor._getNowMs() - sliceStartMs;
+          if (elapsed >= budgetMs) {
+            processor._scheduleRangedShaderCompilePump(true);
+            return;
+          }
+        }
+
+        const job = processor._dequeueNextRangedShaderCompileJob();
+        if (!job) {
+          continue;
+        }
+        const isHeavyShader =
+          typeof job.byteLength === 'number' &&
+          Number.isFinite(job.byteLength) &&
+          job.byteLength > DEFAULT_HEAVY_SHADER_YIELD_BYTES;
+        startedInSlice += 1;
+        processor._activeRangedShaderCompiles += 1;
+        if (processor._activeRangedShaderCompiles > processor._peakConcurrentRangedShaderCompiles) {
+          processor._peakConcurrentRangedShaderCompiles = processor._activeRangedShaderCompiles;
+        }
+
+        let outcome = null;
+        try {
+          outcome = job.runCompile();
+        } catch (_) {
+          outcome = null;
+        }
+
+        if (!outcome || typeof outcome !== 'object') {
+          // Job was superseded, oversized, or threw before creating a shader module — release slot immediately.
+          if (processor._rangedShaderCompileQueueGen === queueGen) {
+            processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
+          }
+          job.resolve(null);
+          continue;
+        }
+
+        const compilationPromise =
+          outcome.compilationPromise && typeof outcome.compilationPromise.then === 'function'
+            ? outcome.compilationPromise
+            : null;
+        const finalize = typeof outcome.finalize === 'function' ? outcome.finalize : null;
+
+        if (compilationPromise) {
+          let settled = false;
+          let timeoutId = null;
+          const onSettled = (timedOut) => {
+            if (settled) {
+              return;
+            }
+            settled = true;
+            if (timeoutId !== null) {
+              clearTimeout(timeoutId);
+              processor._rangedShaderCompileActiveTimers.delete(timeoutId);
+              timeoutId = null;
+            }
+            if (processor._rangedShaderCompileQueueGen !== queueGen) {
+              job.resolve(null);
+              return;
+            }
+            processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
+            if (timedOut) {
+              processor._rangedShaderCompileTimeouts += 1;
+              processor._logDiagnostic(
+                'warn',
+                `[wgpu_worker] ranged shader getCompilationInfo() timed out after ${processor._shaderCompileInfoTimeoutMs}ms (queued=${processor._rangedShaderCompileQueue.length}, frame=${processor.frameCount}); releasing compile slot`
+              );
+            }
+            let result = null;
+            if (finalize) {
+              try {
+                result = finalize();
+              } catch (_) {
+                result = null;
+              }
+            }
+            job.resolve(result);
+            if (
+              !processor._destroyed &&
+              !processor._deviceLost &&
+              !processor._deviceRecovering &&
+              processor._rangedShaderCompileQueue.length > 0
+            ) {
+              const elapsedAfter = processor._getNowMs() - sliceStartMs;
+              const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
+              processor._scheduleRangedShaderCompilePump(
+                needMacrotaskYield,
+                isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0
+              );
+            }
+          };
+          if (processor._shaderCompileInfoTimeoutMs > 0) {
+            timeoutId = setTimeout(() => {
+              onSettled(true);
+            }, processor._shaderCompileInfoTimeoutMs);
+            processor._rangedShaderCompileActiveTimers.add(timeoutId);
+          }
+          compilationPromise.then(
+            () => onSettled(false),
+            () => onSettled(false)
+          );
+        } else {
+          let result = null;
+          if (finalize) {
+            try {
+              result = finalize();
+            } catch (_) {
+              result = null;
+            }
+          }
+          job.resolve(result);
+          const elapsedAfter = processor._getNowMs() - sliceStartMs;
+          const needMacrotaskYield = isHeavyShader || (budgetMs > 0 && elapsedAfter >= budgetMs);
+          let slotReleased = false;
+          const releaseSlot = () => {
+            if (slotReleased) {
+              return;
+            }
+            slotReleased = true;
+            if (processor._rangedShaderCompileQueueGen !== queueGen) {
+              return;
+            }
+            processor._activeRangedShaderCompiles = Math.max(0, processor._activeRangedShaderCompiles - 1);
+            if (
+              !processor._destroyed &&
+              !processor._deviceLost &&
+              !processor._deviceRecovering &&
+              processor._rangedShaderCompileQueue.length > 0
+            ) {
+              processor._pumpRangedShaderCompileQueue();
+            }
+          };
+          if (needMacrotaskYield) {
+            processor._rangedShaderCompileYields += 1;
+            const yieldDelay = isHeavyShader ? DEFAULT_HEAVY_SHADER_YIELD_MS : 0;
+            const timerId = setTimeout(() => {
+              processor._rangedShaderCompileActiveTimers.delete(timerId);
+              if (processor._rangedShaderCompilePumpTimer === timerId) {
+                processor._rangedShaderCompilePumpTimer = null;
+              }
+              releaseSlot();
+            }, yieldDelay);
+            processor._rangedShaderCompileActiveTimers.add(timerId);
+            if (processor._rangedShaderCompilePumpTimer === null) {
+              processor._rangedShaderCompilePumpTimer = timerId;
+            }
+            return;
+          }
+          Promise.resolve().then(releaseSlot);
+        }
+      }
+    }
+
+    compileShaderModuleEntry(processor, id, entry, allowDirectThrowOnEmpty) {
+      if (!processor.device) {
+        return null;
+      }
+      if (entry.oversizedRejected === true) {
+        return null;
+      }
+      const stageName = this._stageCodeToName(entry.stage) || 'vertex';
+      const recordCompileFailure = () => {
+        if (
+          !processor.shaderFallbackRouter ||
+          typeof processor.shaderFallbackRouter.recordMissingShader !== 'function'
+        ) {
+          return;
+        }
+        const failHash = entry.requestedHash || entry.hashHex;
+        if (!failHash) {
+          return;
+        }
+        try {
+          processor.shaderFallbackRouter.recordMissingShader(
+            failHash,
+            stageName,
+            'compile_failed'
+          );
+        } catch (_) {
+          // Never allow telemetry tracking errors to interrupt shader compilation.
+        }
+      };
+
+      const maxBytes = processor._maxWgslCompileBytes;
+      const rawCodeLen = typeof entry.code === 'string' ? entry.code.length : 0;
+      let code =
+        maxBytes > 0 && rawCodeLen > maxBytes
+          ? entry.code
+          : this._applyRtBvhPreludeIfNeeded(entry.code);
+      let codeBytes = typeof code === 'string' ? code.length : 0;
+
+      // Wave-4 (#663, #1077): Hard WGSL single-shader byte-size cap.
+      // Never pass multi-MB WGSL (2-15.9 MB) to device.createShaderModule(), which hung Dawn/Tint/DXC.
+      if (maxBytes > 0 && codeBytes > maxBytes) {
+        processor._oversizedWgslFallbacks += 1;
+        const failHash = entry.requestedHash || entry.hashHex;
+        if (failHash) {
+          processor._recordOversizedShaderHash(failHash);
+        }
+        recordCompileFailure();
+        if (
+          processor.shaderFallbackRouter &&
+          typeof processor.shaderFallbackRouter.resolve === 'function' &&
+          entry.source !== 'builtin'
+        ) {
+          const hintProfile = entry.fallbackProfile || processor._defaultFallbackProfile;
+          const lookupKey = failHash || this._fnv1a64Hex(`oversized:${stageName}:${id}`);
+          const fb = this._callFallbackRouterResolve(
+            processor.shaderFallbackRouter,
+            lookupKey,
+            stageName,
+            hintProfile
+          );
+          if (
+            fb &&
+            typeof fb.wgsl === 'string' &&
+            fb.wgsl.length > 0 &&
+            fb.wgsl.length <= maxBytes &&
+            fb.source !== 'pack'
+          ) {
+            const fbCode = this._applyRtBvhPreludeIfNeeded(fb.wgsl);
+            if (typeof fbCode === 'string' && fbCode.length > 0 && fbCode.length <= maxBytes) {
+              entry.code = fb.wgsl;
+              entry.codeLen = fb.wgsl.length;
+              entry.isInlineCode = false;
+              entry.source = fb.source || 'builtin';
+              entry.entryPoint = fb.entryPoint || this._extractWgslEntryPoint(fb.wgsl, entry.stage);
+              entry.fallbackProfile = this._normalizeFallbackProfileName(fb.profile || hintProfile);
+              entry.oversizedFallback = true;
+              processor._recordFallbackProfileUsage(entry.fallbackProfile);
+              code = fbCode;
+              codeBytes = fbCode.length;
+            } else {
+              entry.oversizedRejected = true;
+              return null;
+            }
+          } else {
+            entry.oversizedRejected = true;
+            return null;
+          }
+        } else {
+          entry.oversizedRejected = true;
+          return null;
+        }
+      }
+
+      let module = null;
+      let compilationInfoPromise = null;
+      const canReuseBuiltinModule =
+        entry.source === 'builtin' &&
+        !allowDirectThrowOnEmpty &&
+        typeof code === 'string' &&
+        code.length > 0;
+      const builtinCacheKey = canReuseBuiltinModule ? `${entry.stage}:${code}` : null;
+      const cachedBuiltin =
+        builtinCacheKey !== null ? processor._cachedBuiltinShaderModules.get(builtinCacheKey) || null : null;
+
+      if (cachedBuiltin && cachedBuiltin.module) {
+        module = cachedBuiltin.module;
+        compilationInfoPromise = cachedBuiltin.compilationInfoPromise || null;
+      } else {
+        const shaderStallStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
+        const shaderStallHash = entry.requestedHash || entry.hashHex || null;
+        if (allowDirectThrowOnEmpty && !entry.oversizedFallback) {
+          module = processor.device.createShaderModule({ code });
+        } else {
+          try {
+            module = processor.device.createShaderModule({ code });
+          } catch (err) {
+            if (processor._gpuStallWarnMs > 0) {
+              processor._maybeWarnGpuStall('createShaderModule', shaderStallStartMs, shaderStallHash);
+            }
+            recordCompileFailure();
+            if (!entry.oversizedFallback) {
+              processor._recordOpValidationError('CreateShaderModule', err);
+            }
+            return null;
+          }
+        }
+        if (processor._gpuStallWarnMs > 0) {
+          processor._maybeWarnGpuStall('createShaderModule', shaderStallStartMs, shaderStallHash);
+        }
+        if (module && typeof module.getCompilationInfo === 'function') {
+          try {
+            compilationInfoPromise = Promise.resolve(module.getCompilationInfo()).then(
+              (info) => {
+                if (processor._gpuStallWarnMs > 0) {
+                  const infoMs = processor._getNowMs() - shaderStallStartMs;
+                  if (infoMs > processor._gpuStallWarnMs) {
+                    processor._logDiagnostic(
+                      'warn',
+                      `[wgpu_worker] GPU stall: op=shaderCompilationInfo durationMs=${Math.round(infoMs)} id=${id} stage=${stageName} shader=${shaderStallHash || 'inline'} bytes=${codeBytes} frame=${processor.frameCount}`
+                    );
+                  }
+                }
+                if (processor._destroyed || !info || !Array.isArray(info.messages)) {
+                  return;
+                }
+                let hadError = false;
+                for (let i = 0; i < info.messages.length; i += 1) {
+                  const m = info.messages[i];
+                  if (m && m.type === 'error') {
+                    hadError = true;
+                    const loc =
+                      typeof m.lineNum === 'number' && m.lineNum > 0 ? ` (line ${m.lineNum})` : '';
+                    processor._recordOpValidationError(
+                      'CreateShaderModule',
+                      `shader ${id}${loc}: ${m.message || 'WGSL compilation error'}`
+                    );
+                  }
+                }
+                if (hadError) {
+                  recordCompileFailure();
+                }
+              },
+              () => {}
+            );
+          } catch (_) {
+            compilationInfoPromise = null;
+            // Non-fatal: ignore compilation info inspection errors on mock devices.
+          }
+        }
+        if (builtinCacheKey !== null && module) {
+          processor._cachedBuiltinShaderModules.set(builtinCacheKey, {
+            module,
+            compilationInfoPromise,
+          });
+        }
+      }
+      entry.module = module;
+      entry._compilationInfoPromise = compilationInfoPromise;
+      processor._materializedShaderCount += 1;
+      processor._registerShaderModuleWithPipelineCache(id, entry, code);
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        const byteSize =
+          entry.isInlineCode && code === entry.code
+            ? Math.max(0, Math.trunc(entry.codeLen || 0))
+            : codeBytes;
+        processor.resourceRegistry.register('shaderModule', id, module, {
+          byteSize,
+          label: `shaderModule:${id}`,
+        });
+      }
+      // #1077: Release full WGSL text after GPUShaderModule compilation, retaining only a compact
+      // metadata stub (@group(0) bindings + stage entry points) for downstream pipeline creation.
+      if (
+        entry.source !== 'builtin' &&
+        typeof entry.code === 'string' &&
+        entry.code.length > this._compactWgslThresholdChars
+      ) {
+        entry.code = this._compactWgslForMetadata(entry.code);
+      }
+      return entry;
+    }
+
+    triggerLazyRangedShaderResolve(processor, id, entry) {
+      if (!entry || !entry.lazyRanged) {
+        return null;
+      }
+      const lazy = entry.lazyRanged;
+      entry.lazyRanged = null;
+      processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+      if (processor._shaderModuleGenerations.get(id) !== lazy.shaderGen) {
+        return null;
+      }
+      return processor._scheduleRangedShaderResolve(
+        id,
+        lazy.stage,
+        lazy.lookupHashHex,
+        lazy.shaderGen,
+        lazy.packCache,
+        lazy.lookupKey
+      );
+    }
+
+    /**
+     * W106: return the shader module entry for `id`, materializing the underlying GPUShaderModule
+     * on first pipeline reference when `lazyShaderCompile` is enabled.
+     */
+    ensureShaderModule(processor, id) {
+      const entry = processor.shaderModules.get(id);
+      if (!entry) {
+        return null;
+      }
+      if (entry.module) {
+        return entry;
+      }
+      if (entry.lazyRanged) {
+        processor._triggerLazyRangedShaderResolve(id, entry);
+        return null;
+      }
+      if (entry.pendingRanged || entry.oversizedRejected) {
+        return null;
+      }
+      return processor._compileShaderModuleEntry(id, entry, false);
+    }
+
+    /**
+     * W136: await settlement of all currently in-flight ranged shader fetches and queued compiles.
+     */
+    async flushPendingRangedShaders(processor) {
+      while (processor._inFlightRangedShaders.size > 0) {
+        const pending = Array.from(processor._inFlightRangedShaders.values(), (r) => r.promise).filter(Boolean);
+        if (pending.length === 0) {
+          break;
+        }
+        await Promise.allSettled(pending);
+      }
+    }
+
+    isRangedShaderPending(processor, shaderId) {
+      if (!shaderId) {
+        return false;
+      }
+      if (processor._inFlightRangedShaders.has(shaderId)) {
+        return true;
+      }
+      const entry = processor.shaderModules.get(shaderId);
+      return Boolean(entry && entry.pendingRanged === true);
+    }
+
+    copyPacketPayload(view, payloadOffset, payloadBytes) {
+      const raw = new Uint8Array(view.buffer, view.byteOffset + payloadOffset, payloadBytes);
+      return raw.slice();
+    }
+
+    registerPendingRangedPipeline(processor, id, kind, opcode, shaderIds, view, payloadOffset, payloadBytes) {
+      const uniqueShaderIds = [];
+      let anyPending = false;
+      let deferredOnly = false;
+      for (let i = 0; i < shaderIds.length; i += 1) {
+        const sid = shaderIds[i];
+        if (!sid) {
+          continue;
+        }
+        if (!uniqueShaderIds.includes(sid)) {
+          uniqueShaderIds.push(sid);
+        }
+        const entry = processor.shaderModules.get(sid);
+        if (entry && entry.lazyRanged) {
+          processor._triggerLazyRangedShaderResolve(sid, entry);
+        }
+        const sidPending = processor._isRangedShaderPending(sid);
+        if (sidPending) {
+          anyPending = true;
+        }
+        if (
+          (entry && entry.pendingRanged === true) ||
+          (sidPending && (!entry || entry.rangedFailed === true || (!entry.module && !entry.code)))
+        ) {
+          deferredOnly = true;
+        }
+      }
+      if (!anyPending) {
+        processor._pendingRangedPipelines.delete(id);
+        return { pending: false, deferredOnly: false };
+      }
+      if (
+        !processor._pendingRangedPipelines.has(id) &&
+        processor._pendingRangedPipelines.size >= processor._maxPendingRangedPipelines
+      ) {
+        const oldestId = processor._pendingRangedPipelines.keys().next().value;
+        if (oldestId !== undefined) {
+          processor._pendingRangedPipelines.delete(oldestId);
+        }
+      }
+      processor._pendingRangedPipelines.set(id, {
+        id,
+        kind,
+        opcode,
+        shaderIds: uniqueShaderIds,
+        payload: processor._copyPacketPayload(view, payloadOffset, payloadBytes),
+        deviceGeneration: processor._deviceGeneration,
+        deferredOnly,
+        hadReadyShader: false,
+      });
+      return { pending: true, deferredOnly };
+    }
+
+    onRangedShaderSettled(processor, shaderId, succeeded) {
+      if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
+        return;
+      }
+      if (processor._pendingRangedPipelines.size === 0) {
+        return;
+      }
+      const readyToBuild = [];
+      for (const [pipeId, rec] of processor._pendingRangedPipelines.entries()) {
+        if (!rec || rec.deviceGeneration !== processor._deviceGeneration) {
+          processor._pendingRangedPipelines.delete(pipeId);
+          continue;
+        }
+        if (!rec.shaderIds.includes(shaderId)) {
+          continue;
+        }
+        if (succeeded) {
+          rec.hadReadyShader = true;
+        }
+        let stillPending = false;
+        for (let i = 0; i < rec.shaderIds.length; i += 1) {
+          if (processor._isRangedShaderPending(rec.shaderIds[i])) {
+            stillPending = true;
+            break;
+          }
+        }
+        if (!stillPending) {
+          processor._pendingRangedPipelines.delete(pipeId);
+          if (rec.hadReadyShader) {
+            readyToBuild.push(rec);
+          }
+        }
+      }
+
+      for (let i = 0; i < readyToBuild.length; i += 1) {
+        const rec = readyToBuild[i];
+        if (processor._destroyed || processor._deviceLost || processor._deviceRecovering || !processor.device) {
+          break;
+        }
+        if (rec.deviceGeneration !== processor._deviceGeneration) {
+          continue;
+        }
+        let allShadersReady = true;
+        for (let j = 0; j < rec.shaderIds.length; j += 1) {
+          const entry = processor.shaderModules.get(rec.shaderIds[j]);
+          if (!entry || entry.pendingRanged || entry.rangedFailed || entry.oversizedRejected) {
+            allShadersReady = false;
+            break;
+          }
+        }
+        if (!allShadersReady) {
+          continue;
+        }
+        const view = new DataView(rec.payload.buffer, rec.payload.byteOffset, rec.payload.byteLength);
+        if (rec.opcode === OPCODES.CREATE_RENDER_PIPELINE) {
+          processor._handleCreateRenderPipeline(view, 0);
+        } else if (rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE) {
+          processor._handleCreateComputePipeline(view, 0);
+        } else if (
+          rec.opcode === OPCODES.CREATE_RENDER_PIPELINE2 ||
+          rec.opcode === OPCODES.CREATE_COMPUTE_PIPELINE2
+        ) {
+          processor._dispatchExtensionPacket(rec.opcode, view, 0, rec.payload.byteLength);
+        }
+      }
+    }
+
+    invalidatePipelinesReferencingShader(processor, shaderId) {
+      for (const [pipeId, pipeMeta] of processor._pipelineMeta.entries()) {
+        if (pipeMeta && (pipeMeta.vsShaderId === shaderId || pipeMeta.fsShaderId === shaderId)) {
+          processor._invalidateSpecializedPipelinesFor(pipeId);
+        }
+      }
+    }
+
+    scheduleRangedShaderResolve(processor, id, stage, lookupHashHex, shaderGen, packCache, lookupKey) {
+      const existing = processor._inFlightRangedShaders.get(id);
+      if (
+        existing &&
+        existing.hashHex === lookupHashHex &&
+        existing.stage === stage &&
+        existing.deviceGeneration === processor._deviceGeneration &&
+        existing.packCache === packCache
+      ) {
+        existing.gen = shaderGen;
+        return existing.promise;
+      }
+
+      const deviceGeneration = processor._deviceGeneration;
+      const record = {
+        id,
+        stage,
+        hashHex: lookupHashHex,
+        gen: shaderGen,
+        deviceGeneration,
+        packCache,
+        promise: null,
+      };
+      processor._inFlightRangedShaders.set(id, record);
+      processor._rangedShaderFetches += 1;
+
+      const isStillCurrent = () =>
+        !processor._destroyed &&
+        !processor._deviceLost &&
+        !processor._deviceRecovering &&
+        Boolean(processor.device) &&
+        processor._deviceGeneration === deviceGeneration &&
+        processor._shaderModuleGenerations.get(id) === record.gen;
+
+      const cleanup = () => {
+        if (processor._inFlightRangedShaders.get(id) === record) {
+          processor._inFlightRangedShaders.delete(id);
+        }
+      };
+
+      const stageName = this._stageCodeToName(stage) || 'vertex';
+
+      const recordRangedPackHit = () => {
+        if (
+          processor.shaderFallbackRouter &&
+          typeof processor.shaderFallbackRouter.recordPackHit === 'function'
+        ) {
+          try {
+            processor.shaderFallbackRouter.recordPackHit(lookupHashHex, stageName);
+          } catch (_) {
+            // Never allow telemetry tracking errors to interrupt shader resolution.
+          }
+        }
+      };
+
+      const failCurrent = (errMsg) => {
+        const cur = processor.shaderModules.get(id);
+        if (cur && cur.lazyRanged) {
+          cur.lazyRanged = null;
+          processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+        }
+        if (cur && cur.pendingRanged) {
+          cur.pendingRanged = false;
+          cur.rangedFailed = true;
+          if (
+            !cur.module &&
+            cur.source !== 'pack' &&
+            cur.source !== 'builtin' &&
+            cur.source !== 'fallback'
+          ) {
+            processor.shaderModules.delete(id);
+          }
+        }
+        processor._rangedShaderErrors += 1;
+        if (errMsg !== undefined && errMsg !== null) {
+          processor._recordOpValidationError('CreateShaderModule', errMsg);
+          if (
+            processor.shaderFallbackRouter &&
+            typeof processor.shaderFallbackRouter.recordMissingShader === 'function' &&
+            lookupHashHex
+          ) {
+            try {
+              processor.shaderFallbackRouter.recordMissingShader(lookupHashHex, stageName, 'not_in_pack');
+            } catch (_) {
+              // Never allow telemetry tracking errors to interrupt shader resolution.
+            }
+          }
+        }
+        processor._onRangedShaderSettled(id, false);
+      };
+
+      const commitCompiledEntry = (compiled) => {
+        const prev = processor.shaderModules.get(id);
+        if (prev && prev.lazyRanged) {
+          prev.lazyRanged = null;
+          processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+        }
+        processor.shaderModules.set(id, compiled);
+        processor._shaderModuleGenerations.set(id, ++processor._nextShaderModuleGen);
+        processor._invalidatePipelinesReferencingShader(id);
+        processor._rangedShaderReady += 1;
+        if (compiled && compiled.source === 'pack') {
+          recordRangedPackHit();
+        }
+        processor._onRangedShaderSettled(id, true);
+        return compiled;
+      };
+
+      let fetchPromise;
+      try {
+        fetchPromise = Promise.resolve(packCache.getWgslAsync(lookupKey));
+      } catch (err) {
+        cleanup();
+        if (isStillCurrent()) {
+          failCurrent(err);
+        }
+        return Promise.resolve(null);
+      }
+
+      const settledPromise = fetchPromise
+        .then(
+          (rawResult) => {
+            if (!isStillCurrent()) {
+              cleanup();
+              return null;
+            }
+            const hit = this._unwrapPackLookupResult(rawResult);
+            const wgsl = hit && typeof hit.wgsl === 'string' ? hit.wgsl : null;
+            if (!wgsl || wgsl.length === 0) {
+              cleanup();
+              failCurrent(`shader ${id}: ranged WGSL fetch for ${lookupHashHex} returned empty payload`);
+              return null;
+            }
+            let metaEntryPoint = hit && hit.entryPoint ? hit.entryPoint : null;
+            if (!metaEntryPoint && typeof packCache.getShaderMetadata === 'function') {
+              try {
+                const meta = packCache.getShaderMetadata(lookupKey);
+                if (meta && typeof meta.entryPoint === 'string' && meta.entryPoint.length > 0) {
+                  metaEntryPoint = meta.entryPoint;
+                }
+              } catch (_) {
+                // Optional metadata lookup failure is non-fatal.
+              }
+            }
+            const realEntry = {
+              module: null,
+              stage,
+              code: wgsl,
+              codeLen: wgsl.length,
+              isInlineCode: false,
+              hashHex: lookupHashHex,
+              entryPoint: metaEntryPoint || this._extractWgslEntryPoint(wgsl, stage),
+              source: 'pack',
+              requestedHash: lookupHashHex,
+              resolvedHash: lookupHashHex,
+              fallbackProfile: null,
+            };
+            // Wave-5 (#663, #1077): Quarantine oversized ranged WGSL immediately BEFORE ever
+            // entering _rangedShaderCompileQueue or calling device.createShaderModule().
+            const maxBytes = processor._maxWgslCompileBytes;
+            if (maxBytes > 0 && wgsl.length > maxBytes) {
+              const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
+              cleanup();
+              if (!isStillCurrent()) {
+                return null;
+              }
+              if (!compiled) {
+                if (realEntry.oversizedRejected) {
+                  const cur = processor.shaderModules.get(id);
+                  if (cur && cur.pendingRanged) {
+                    cur.pendingRanged = false;
+                    cur.oversizedRejected = true;
+                  }
+                  processor._onRangedShaderSettled(id, false);
+                  return null;
+                }
+                failCurrent(null);
+                return null;
+              }
+              return commitCompiledEntry(compiled);
+            }
+            return processor._enqueueRangedShaderCompile(
+              () => {
+                if (!isStillCurrent()) {
+                  cleanup();
+                  return null;
+                }
+                const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
+                return {
+                  compilationPromise: compiled ? compiled._compilationInfoPromise || null : null,
+                  finalize: () => {
+                    cleanup();
+                    if (!isStillCurrent()) {
+                      return null;
+                    }
+                    if (!compiled) {
+                      if (realEntry.oversizedRejected) {
+                        const cur = processor.shaderModules.get(id);
+                        if (cur && cur.pendingRanged) {
+                          cur.pendingRanged = false;
+                          cur.oversizedRejected = true;
+                        }
+                        processor._onRangedShaderSettled(id, false);
+                        return null;
+                      }
+                      failCurrent(null);
+                      return null;
+                    }
+                    return commitCompiledEntry(compiled);
+                  },
+                };
+              },
+              { stage, byteLength: wgsl.length }
+            );
+          },
+          (err) => {
+            cleanup();
+            if (
+              !processor._destroyed &&
+              processor._deviceGeneration === deviceGeneration &&
+              processor._shaderModuleGenerations.get(id) === record.gen
+            ) {
+              failCurrent(err);
+            }
+            return null;
+          }
+        )
+        .then(
+          (res) => {
+            cleanup();
+            return res;
+          },
+          () => {
+            cleanup();
+            return null;
+          }
+        );
+
+      record.promise = settledPromise;
+      return settledPromise;
+    }
+
+    handleCreateShaderModule(processor, view, payloadOffset, payloadBytes) {
+      const id = view.getUint32(payloadOffset, true);
+      const stage = view.getUint32(payloadOffset + 4, true);
+      const codeLen = view.getUint32(payloadOffset + 8, true);
+      if (16 + codeLen > payloadBytes) {
+        processor._recordOpValidationError(
+          'CreateShaderModule',
+          `shader ${id}: truncated payload (${payloadBytes}B < ${16 + codeLen}B)`
+        );
+        return;
+      }
+
+      const rawBytes = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 16, codeLen);
+      const isShared = typeof SharedArrayBuffer !== 'undefined' && view.buffer instanceof SharedArrayBuffer;
+      const rawCode = processor._decoder.decode(isShared ? rawBytes.slice() : rawBytes);
+      const trimmed = rawCode.trim();
+      const hashOnlyHex = this._parseHashOnlyShaderPayload(trimmed);
+
+      const prevShaderEntry = processor.shaderModules.get(id);
+      if (prevShaderEntry && prevShaderEntry.lazyRanged) {
+        prevShaderEntry.lazyRanged = null;
+        processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+      }
+
+      const shaderGen = ++processor._nextShaderModuleGen;
+      processor._shaderModuleGenerations.set(id, shaderGen);
+
+      const resolved = processor._resolveShaderPayload(id, stage, rawCode, trimmed, hashOnlyHex);
+
+      // W136: On sync miss for a hash lookup, check whether a ranged pack cache indexes this hash
+      // and supports on-demand HTTP 206 Range resolution via `getWgslAsync(hash)`.
+      let rangedPackCache = null;
+      let rangedLookupKey = null;
+      const isQuarantinedOversized =
+        resolved.lookupHashHex !== null && processor._oversizedShaderHashes.has(resolved.lookupHashHex);
+      if (resolved.source !== 'pack' && resolved.lookupHashHex !== null && !isQuarantinedOversized) {
+        const candidatePackCache =
+          processor.wgslPackCache ||
+          (processor.shaderFallbackRouter && processor.shaderFallbackRouter._packLoader) ||
+          null;
+        if (candidatePackCache && typeof candidatePackCache.getWgslAsync === 'function') {
+          const alreadyInMemory =
+            processor.shaderFallbackRouter &&
+            processor.shaderFallbackRouter._packLoader !== candidatePackCache
+              ? this._lookupFromPackCache(candidatePackCache, resolved.lookupHashHex)
+              : null;
+          if (!alreadyInMemory) {
+            const hasCheck = this._resolvePackCacheHasKey(candidatePackCache, resolved.lookupHashHex);
+            if (hasCheck.matched) {
+              rangedPackCache = candidatePackCache;
+              rangedLookupKey = hasCheck.key;
+            }
+          }
+        }
+      }
+
+      const wasInFlightRanged = processor._inFlightRangedShaders.has(id);
+      if (rangedPackCache && processor._maxWgslCompileBytes > 0 && typeof rangedPackCache.getShaderMetadata === 'function') {
+        let rangedKnownBytes = null;
+        try {
+          const meta = rangedPackCache.getShaderMetadata(rangedLookupKey);
+          if (meta && typeof meta.length === 'number' && Number.isFinite(meta.length) && meta.length > 0) {
+            rangedKnownBytes = meta.length;
+          }
+        } catch (_) {
+          // Optional metadata lookup failure is non-fatal.
+        }
+        if (rangedKnownBytes !== null && rangedKnownBytes > processor._maxWgslCompileBytes) {
+          // Wave-5 (#663, #1077): Quarantine oversized ranged shaders immediately from index metadata
+          // BEFORE HTTP 206 fetch, _rangedShaderCompileQueue, or device.createShaderModule().
+          processor._inFlightRangedShaders.delete(id);
+          processor._oversizedWgslFallbacks += 1;
+          if (resolved.lookupHashHex) {
+            processor._recordOversizedShaderHash(resolved.lookupHashHex);
+          }
+          if (
+            processor.shaderFallbackRouter &&
+            typeof processor.shaderFallbackRouter.recordMissingShader === 'function' &&
+            resolved.lookupHashHex
+          ) {
+            try {
+              processor.shaderFallbackRouter.recordMissingShader(
+                resolved.lookupHashHex,
+                this._stageCodeToName(stage) || 'vertex',
+                'compile_failed'
+              );
+            } catch (_) {
+              // Never allow telemetry tracking errors to interrupt shader compilation.
+            }
+          }
+          if (
+            processor.shaderFallbackRouter &&
+            resolved.source === 'builtin' &&
+            typeof resolved.code === 'string' &&
+            resolved.code.length > 0 &&
+            resolved.code.length <= processor._maxWgslCompileBytes
+          ) {
+            const fbEntry = {
+              module: null,
+              stage,
+              code: resolved.code,
+              codeLen: resolved.code.length,
+              isInlineCode: false,
+              hashHex: resolved.hashHex,
+              entryPoint: resolved.entryPoint,
+              source: resolved.source,
+              requestedHash: resolved.requestedHash,
+              resolvedHash: resolved.resolvedHash,
+              fallbackProfile: resolved.fallbackProfile,
+              oversizedFallback: true,
+            };
+            const compiledFb = processor._compileShaderModuleEntry(id, fbEntry, false);
+            if (compiledFb) {
+              processor.shaderModules.set(id, compiledFb);
+            }
+            if (wasInFlightRanged || processor._pendingRangedPipelines.size > 0) {
+              processor._onRangedShaderSettled(id, Boolean(compiledFb));
+            }
+            return;
+          }
+          if (wasInFlightRanged) {
+            processor.shaderModules.delete(id);
+          }
+          if (wasInFlightRanged || processor._pendingRangedPipelines.size > 0) {
+            processor._onRangedShaderSettled(id, false);
+          }
+          return;
+        }
+      }
+      if (!rangedPackCache) {
+        processor._inFlightRangedShaders.delete(id);
+      }
+
+      const entry = {
+        module: null,
+        stage,
+        code: resolved.code,
+        codeLen,
+        isInlineCode: resolved.code === rawCode,
+        hashHex: resolved.hashHex,
+        entryPoint: resolved.entryPoint,
+        source: resolved.source,
+        requestedHash: resolved.requestedHash,
+        resolvedHash: resolved.resolvedHash,
+        fallbackProfile: resolved.fallbackProfile,
+      };
+
+      // Wave-4 (#663, #1077): Defer throwaway builtin fallback shader & pipeline compilation when
+      // a ranged shader-pack index match exists so we compile 1 real pipeline instead of 2 per PSO.
+      if (
+        rangedPackCache &&
+        (processor.shaderFallbackRouter === null || processor._deferRangedFallbackPipelines)
+      ) {
+        entry.pendingRanged = true;
+        if (processor._lazyRangedShaderCompile) {
+          processor._inFlightRangedShaders.delete(id);
+          entry.lazyRanged = {
+            stage,
+            lookupHashHex: resolved.lookupHashHex,
+            shaderGen,
+            packCache: rangedPackCache,
+            lookupKey: rangedLookupKey,
+          };
+          processor._deferredShaderCount += 1;
+          processor._liveDeferredRangedShaderCount += 1;
+          processor.shaderModules.set(id, entry);
+          if (processor._pendingRangedPipelines.size > 0) {
+            for (const rec of processor._pendingRangedPipelines.values()) {
+              if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) {
+                processor._triggerLazyRangedShaderResolve(id, entry);
+                break;
+              }
+            }
+          }
+          return;
+        }
+        processor.shaderModules.set(id, entry);
+        processor._scheduleRangedShaderResolve(
+          id,
+          stage,
+          resolved.lookupHashHex,
+          shaderGen,
+          rangedPackCache,
+          rangedLookupKey
+        );
+        return;
+      }
+
+      const isEntryOversized =
+        processor._maxWgslCompileBytes > 0 &&
+        typeof entry.code === 'string' &&
+        entry.code.length > processor._maxWgslCompileBytes;
+      const shouldDefer =
+        !isEntryOversized &&
+        (processor._lazyShaderCompile === true ||
+          (processor._lazyShaderCompile === 'pack' && entry.source === 'pack'));
+      if (shouldDefer) {
+        processor._deferredShaderCount += 1;
+        processor.shaderModules.set(id, entry);
+        if (rangedPackCache) {
+          processor._scheduleRangedShaderResolve(
+            id,
+            stage,
+            resolved.lookupHashHex,
+            shaderGen,
+            rangedPackCache,
+            rangedLookupKey
+          );
+        } else if (wasInFlightRanged || processor._pendingRangedPipelines.size > 0) {
+          processor._onRangedShaderSettled(id, true);
+        }
+        return;
+      }
+
+      const allowDirectThrowOnEmpty =
+        processor.shaderFallbackRouter === null &&
+        !processor._captureValidationErrors &&
+        processor._validationErrorCallbacks.size === 0 &&
+        trimmed.length === 0;
+      const compiled = processor._compileShaderModuleEntry(id, entry, allowDirectThrowOnEmpty);
+      if (compiled) {
+        processor.shaderModules.set(id, compiled);
+      }
+      if (rangedPackCache) {
+        processor._scheduleRangedShaderResolve(
+          id,
+          stage,
+          resolved.lookupHashHex,
+          shaderGen,
+          rangedPackCache,
+          rangedLookupKey
+        );
+      } else if (wasInFlightRanged || processor._pendingRangedPipelines.size > 0) {
+        processor._onRangedShaderSettled(id, Boolean(compiled));
+      }
+    }
+
+    handleCreateRenderPipeline(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const vsShaderId = view.getUint32(payloadOffset + 4, true);
+      const fsShaderId = view.getUint32(payloadOffset + 8, true);
+      const vertexStride = view.getUint32(payloadOffset + 12, true);
+      const topologyCode = view.getUint32(payloadOffset + 16, true);
+      // Reserved pipeline flags at payloadOffset + 20 for future blend/depth state.
+
+      const pendingRanged = processor._registerPendingRangedPipeline(
+        id,
+        'render',
+        OPCODES.CREATE_RENDER_PIPELINE,
+        fsShaderId !== 0 ? [vsShaderId, fsShaderId] : [vsShaderId],
+        view,
+        payloadOffset,
+        24
+      );
+      if (pendingRanged.deferredOnly) {
+        return;
+      }
+
+      const vsEntry = processor.ensureShaderModule(vsShaderId);
+      if (!vsEntry) {
+        processor._recordOpValidationError(
+          'CreateRenderPipeline',
+          `pipeline ${id}: unknown vertex shader module ${vsShaderId}`
+        );
+        return;
+      }
+      const fsEntry = fsShaderId !== 0 ? processor.ensureShaderModule(fsShaderId) : null;
+      if (fsShaderId !== 0 && !fsEntry) {
+        processor._recordOpValidationError(
+          'CreateRenderPipeline',
+          `pipeline ${id}: unknown fragment shader module ${fsShaderId}`
+        );
+        return;
+      }
+
+      const isFallback = Boolean(
+        (vsEntry && vsEntry.source === 'builtin') || (fsEntry && fsEntry.source === 'builtin')
+      );
+      const usesFallbackShader = Boolean(
+        (vsEntry && (vsEntry.source === 'builtin' || vsEntry.source === 'fallback')) ||
+          (fsEntry && (fsEntry.source === 'builtin' || fsEntry.source === 'fallback'))
+      );
+      const isRealPack = Boolean(
+        vsEntry && vsEntry.source === 'pack' && (fsShaderId === 0 || (fsEntry && fsEntry.source === 'pack'))
+      );
+      const expectsGroup0 = Boolean(
+        this._wgslDeclaresGroup0(vsEntry && vsEntry.code) || this._wgslDeclaresGroup0(fsEntry && fsEntry.code)
+      );
+      const effectiveFallbackProfile =
+        vsEntry && vsEntry.fallbackProfile && vsEntry.fallbackProfile !== this._fallbackProfile.DEFAULT
+          ? vsEntry.fallbackProfile
+          : fsEntry && fsEntry.fallbackProfile && fsEntry.fallbackProfile !== this._fallbackProfile.DEFAULT
+            ? fsEntry.fallbackProfile
+            : isFallback
+              ? this._fallbackProfile.DEFAULT
+              : null;
+
+      const vsRefl = processor._resolveShaderReflection(vsShaderId, vsEntry, 'vertex');
+      const fsRefl = fsEntry ? processor._resolveShaderReflection(fsShaderId, fsEntry, 'fragment') : null;
+      if (processor.pipelineCache && typeof processor.pipelineCache.registerShaderModuleReflection === 'function') {
+        if (vsRefl && vsEntry && vsEntry.module) {
+          try {
+            processor.pipelineCache.registerShaderModuleReflection(vsEntry.module, vsRefl);
+          } catch (_) {
+            // Non-fatal: ignore custom mock registration errors.
+          }
+        }
+        if (fsRefl && fsEntry && fsEntry.module) {
+          try {
+            processor.pipelineCache.registerShaderModuleReflection(fsEntry.module, fsRefl);
+          } catch (_) {
+            // Non-fatal: ignore custom mock registration errors.
+          }
+        }
+      }
+      const matchedRefls = [];
+      if (vsRefl) matchedRefls.push(vsRefl);
+      if (fsRefl) matchedRefls.push(fsRefl);
+
+      const reflected = processor._buildReflectedPipelineLayout(matchedRefls, `render-pipeline-${id}`);
+      if (reflected) {
+        processor._pipelineBindGroupLayouts.set(id, reflected.bindGroupLayouts);
+        processor._pipelineReflectionGroups.set(id, reflected.groupDescriptors || []);
+      } else {
+        processor._pipelineBindGroupLayouts.delete(id);
+        processor._pipelineReflectionGroups.delete(id);
+      }
+
+      const topology = TOPOLOGY_NAMES[topologyCode] || 'triangle-list';
+      let vertexBuffers;
+      if (effectiveFallbackProfile === this._fallbackProfile.FULLSCREEN_TRIANGLE_CBV && !vsRefl) {
+        vertexBuffers = [];
+      } else if (
+        effectiveFallbackProfile === this._fallbackProfile.SPLASH_RECT_24B &&
+        vertexStride === this._texturedQuad24bStride &&
+        !vsRefl
+      ) {
+        vertexBuffers = [
+          {
+            arrayStride: this._fallbackVertexLayoutSplashRect24b.arrayStride,
+            stepMode: this._fallbackVertexLayoutSplashRect24b.stepMode,
+            attributes: this._fallbackVertexLayoutSplashRect24b.attributes.map((a) => ({ ...a })),
+          },
+        ];
+      } else if (
+        effectiveFallbackProfile === this._fallbackProfile.TEXTURED_QUAD_24B &&
+        vertexStride === this._texturedQuad24bStride &&
+        !vsRefl
+      ) {
+        vertexBuffers = [
+          {
+            arrayStride: this._fallbackVertexLayout24b.arrayStride,
+            stepMode: this._fallbackVertexLayout24b.stepMode,
+            attributes: this._fallbackVertexLayout24b.attributes.map((a) => ({ ...a })),
+          },
+        ];
+      } else {
+        vertexBuffers =
+          vertexStride > 0
+            ? [
+                {
+                  arrayStride: vertexStride,
+                  attributes: [
+                    {
+                      shaderLocation: 0,
+                      offset: 0,
+                      format: vertexStride >= 12 ? 'float32x3' : vertexStride >= 8 ? 'float32x2' : 'float32',
+                    },
+                  ],
+                },
+              ]
+            : [];
+      }
+
+      if (
+        vsRefl &&
+        vertexStride > 0 &&
+        Array.isArray(vsRefl.vertexInputs) &&
+        vsRefl.vertexInputs.length > 0 &&
+        processor.reflectionRegistry &&
+        typeof processor.reflectionRegistry.buildVertexBufferLayouts === 'function'
+      ) {
+        try {
+          const reflectedVbl = processor.reflectionRegistry.buildVertexBufferLayouts(vsRefl, vertexStride);
+          if (Array.isArray(reflectedVbl) && reflectedVbl.length > 0) {
+            vertexBuffers = reflectedVbl;
+          }
+        } catch (_) {
+          // Keep default single-attribute vertex layout when stride/format overrides don't match.
+        }
+      }
+
+      const descriptor = {
+        layout: reflected ? reflected.pipelineLayout : 'auto',
+        vertex: {
+          module: vsEntry.module,
+          entryPoint: vsRefl && vsRefl.entryPoint ? vsRefl.entryPoint : 'vs_main',
+          buffers: vertexBuffers,
+        },
+        primitive: {
+          topology,
+        },
+      };
+
+      if (fsEntry) {
+        descriptor.fragment = {
+          module: fsEntry.module,
+          entryPoint: fsRefl && fsRefl.entryPoint ? fsRefl.entryPoint : 'fs_main',
+          targets: [{ format: processor._getRenderTargetFormat() }],
+        };
+      }
+
+      const vsGen = processor._shaderModuleGenerations.get(vsShaderId) || 0;
+      const fsGen = fsShaderId !== 0 ? processor._shaderModuleGenerations.get(fsShaderId) || 0 : 0;
+      const rtFormat = fsEntry ? processor._getRenderTargetFormat() : 'none';
+      const renderFastKey = `v1r:${vsGen}:${fsGen}:${vertexStride}:${topology}:${rtFormat}:${reflected ? 'r' : 'a'}:${effectiveFallbackProfile || ''}`;
+
+      let pipeline;
+      const pipeStallStartMs = processor._gpuStallWarnMs > 0 ? processor._getNowMs() : 0;
+      const pipeStallShaderHash =
+        (vsEntry && (vsEntry.requestedHash || vsEntry.hashHex)) ||
+        (fsEntry && (fsEntry.requestedHash || fsEntry.hashHex)) ||
+        null;
+      try {
+        if (processor.pipelineCache && typeof processor.pipelineCache.getFastRenderPipeline === 'function') {
+          pipeline = processor.pipelineCache.getFastRenderPipeline(renderFastKey, descriptor);
+        } else if (
+          processor.pipelineCache &&
+          typeof processor.pipelineCache.getOrCreateRenderPipeline === 'function'
+        ) {
+          pipeline = processor.pipelineCache.getOrCreateRenderPipeline(descriptor, renderFastKey);
+        } else {
+          pipeline = processor.device.createRenderPipeline(descriptor);
+        }
+      } catch (err) {
+        if (processor._gpuStallWarnMs > 0) {
+          processor._maybeWarnGpuStall('createRenderPipeline', pipeStallStartMs, pipeStallShaderHash);
+        }
+        if (!pendingRanged.pending) {
+          processor._recordOpValidationError('CreateRenderPipeline', err);
+        }
+        return;
+      }
+      if (processor._gpuStallWarnMs > 0) {
+        processor._maybeWarnGpuStall('createRenderPipeline', pipeStallStartMs, pipeStallShaderHash);
+      }
+      if (!pipeline) {
+        // W268 negative-cached (quarantined) or failed pipeline compile — skip cleanly.
+        return;
+      }
+      const prevPipeline = processor.pipelines.get(id);
+      if (prevPipeline && prevPipeline !== pipeline) {
+        processor._invalidateBindGroupReuseFor(`pipe:${id}`, prevPipeline);
+      }
+      processor.pipelines.set(id, pipeline);
+      processor._pipelineMeta.set(id, {
+        id,
+        vsShaderId,
+        fsShaderId,
+        vertexStride,
+        topology,
+        isV2: false,
+        hasReflectedLayout: Boolean(reflected),
+        isRealPack,
+        isFallback,
+        usesFallbackShader,
+        expectsGroup0,
+        fallbackProfile: effectiveFallbackProfile,
+      });
+      processor._invalidateSpecializedPipelinesFor(id);
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('renderPipeline', id, pipeline, {
+          byteSize: 0,
+          label: `renderPipeline:${id}`,
+        });
+      }
+    }
+
+    normalizeTextureDescriptor(processor, descriptor) {
+      if (!descriptor || typeof descriptor !== 'object') {
+        return descriptor;
+      }
+      const rawDimension = descriptor.dimension || '2d';
+      const is1D = rawDimension === '1d';
+      const rawUsage = typeof descriptor.usage === 'number' ? descriptor.usage >>> 0 : 0;
+      const ensureCopySrc = (rawUsage & TEXTURE_USAGE.COPY_SRC) === 0;
+      const hasStorageBinding = (rawUsage & TEXTURE_USAGE.STORAGE_BINDING) !== 0;
+      const rawFormat = typeof descriptor.format === 'string' ? descriptor.format : '';
+      const stripStorageForSrgbFormat = hasStorageBinding && rawFormat.endsWith('-srgb');
+      const rawViewFormats = Array.isArray(descriptor.viewFormats) ? descriptor.viewFormats : null;
+      let hasIncompatibleSrgbViewFormat = false;
+      if (hasStorageBinding && !stripStorageForSrgbFormat && rawViewFormats !== null) {
+        for (let i = 0; i < rawViewFormats.length; i += 1) {
+          const vf = rawViewFormats[i];
+          if (typeof vf === 'string' && vf.endsWith('-srgb')) {
+            hasIncompatibleSrgbViewFormat = true;
+            break;
+          }
+        }
+      }
+      if (!is1D && !ensureCopySrc && !stripStorageForSrgbFormat && !hasIncompatibleSrgbViewFormat) {
+        return descriptor;
+      }
+      const out = { ...descriptor };
+      if (is1D) {
+        const size = descriptor.size;
+        let width = 1;
+        if (Array.isArray(size)) {
+          width = Math.max(1, Math.floor(Number(size[0]) || 1));
+        } else if (size && typeof size === 'object') {
+          width = Math.max(1, Math.floor(Number(size.width) || 1));
+        }
+        if (processor._promote1DTo2D !== false) {
+          processor._promoted1DTo2DCount += 1;
+          out.dimension = '2d';
+        } else {
+          out.dimension = '1d';
+        }
+        out.size = {
+          width,
+          height: 1,
+          depthOrArrayLayers: 1,
+        };
+        out.mipLevelCount = 1;
+      }
+      if (stripStorageForSrgbFormat) {
+        let sanitizedUsage = rawUsage & ~TEXTURE_USAGE.STORAGE_BINDING;
+        if (sanitizedUsage === 0) {
+          sanitizedUsage = TEXTURE_USAGE.TEXTURE_BINDING;
+        }
+        out.usage = sanitizedUsage | TEXTURE_USAGE.COPY_SRC;
+      } else {
+        if (ensureCopySrc) {
+          out.usage = rawUsage | TEXTURE_USAGE.COPY_SRC;
+        }
+        if (hasIncompatibleSrgbViewFormat) {
+          const filtered = [];
+          for (let i = 0; i < rawViewFormats.length; i += 1) {
+            const vf = rawViewFormats[i];
+            if (typeof vf !== 'string' || !vf.endsWith('-srgb')) {
+              filtered.push(vf);
+            }
+          }
+          if (filtered.length > 0) {
+            out.viewFormats = filtered;
+          } else {
+            delete out.viewFormats;
+          }
+        }
+      }
+      return out;
+    }
+
+    createSafeTextureView(processor, texture, viewDescriptor = null, textureId = null) {
+      if (!texture || typeof texture.createView !== 'function') {
+        return null;
+      }
+      if (!viewDescriptor || typeof viewDescriptor !== 'object') {
+        let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
+        if (perTex) {
+          const cachedDefault = perTex.get('__default__');
+          if (cachedDefault !== undefined) {
+            processor._textureViewCacheHits += 1;
+            return cachedDefault;
+          }
+        }
+        processor._textureViewCacheMisses += 1;
+        const defaultView = texture.createView();
+        if (defaultView && processor._textureViewCache) {
+          if (!perTex) {
+            perTex = new Map();
+            processor._textureViewCache.set(texture, perTex);
+          } else if (perTex.size >= MAX_CACHED_VIEWS_PER_TEXTURE) {
+            const oldestKey = perTex.keys().next().value;
+            if (oldestKey !== undefined) {
+              perTex.delete(oldestKey);
+            }
+          }
+          perTex.set('__default__', defaultView);
+        }
+        return defaultView;
+      }
+      const texDim =
+        typeof texture.dimension === 'string' && texture.dimension
+          ? texture.dimension
+          : texture.desc && typeof texture.desc.dimension === 'string' && texture.desc.dimension
+            ? texture.desc.dimension
+            : null;
+      const coerce1D = Boolean(
+        texDim === '1d' && viewDescriptor.dimension && viewDescriptor.dimension !== '1d'
+      );
+
+      let rewrittenFormat = null;
+      const reqFormat = viewDescriptor.format;
+      if (typeof reqFormat === 'string' && reqFormat.endsWith('-srgb')) {
+        const linearSibling = Object.prototype.hasOwnProperty.call(TEXTURE_SRGB_TO_LINEAR, reqFormat)
+          ? TEXTURE_SRGB_TO_LINEAR[reqFormat]
+          : null;
+        if (linearSibling) {
+          const meta =
+            (textureId !== null && textureId !== undefined ? processor._textureMeta.get(textureId) || null : null) ||
+            (processor._textureObjMeta ? processor._textureObjMeta.get(texture) || null : null);
+          let rsMeta = null;
+          if (textureId !== null && textureId !== undefined) {
+            const renderStateExt = processor._getRenderStateExtension();
+            if (
+              renderStateExt &&
+              renderStateExt.textureMeta &&
+              typeof renderStateExt.textureMeta.get === 'function'
+            ) {
+              rsMeta = renderStateExt.textureMeta.get(textureId) || null;
+            }
+          }
+          const texDesc = texture.desc && typeof texture.desc === 'object' ? texture.desc : null;
+          const hasStorageBinding =
+            (typeof texture.usage === 'number' &&
+              (texture.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
+            (meta !== null &&
+              typeof meta.usage === 'number' &&
+              (meta.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
+            (rsMeta !== null &&
+              typeof rsMeta.usage === 'number' &&
+              (rsMeta.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0) ||
+            (texDesc !== null &&
+              typeof texDesc.usage === 'number' &&
+              (texDesc.usage & TEXTURE_USAGE.STORAGE_BINDING) !== 0);
+
+          let missingSrgbViewFormat = false;
+          if (!hasStorageBinding) {
+            const texFormat =
+              (typeof texture.format === 'string' && texture.format) ||
+              (rsMeta && typeof rsMeta.format === 'string' && rsMeta.format) ||
+              (meta && typeof meta.format === 'string' && meta.format) ||
+              (texDesc && typeof texDesc.format === 'string' && texDesc.format) ||
+              null;
+            if (texFormat && !texFormat.endsWith('-srgb')) {
+              if (Array.isArray(texture.viewFormats)) {
+                missingSrgbViewFormat = !texture.viewFormats.includes(reqFormat);
+              } else if (texDesc && Array.isArray(texDesc.viewFormats)) {
+                missingSrgbViewFormat = !texDesc.viewFormats.includes(reqFormat);
+              } else if (rsMeta && 'viewFormats' in rsMeta) {
+                missingSrgbViewFormat = !(
+                  Array.isArray(rsMeta.viewFormats) && rsMeta.viewFormats.includes(reqFormat)
+                );
+              } else if (meta && 'viewFormats' in meta) {
+                missingSrgbViewFormat = !(
+                  Array.isArray(meta.viewFormats) && meta.viewFormats.includes(reqFormat)
+                );
+              } else if (texDesc && typeof texDesc.format === 'string' && !Array.isArray(texDesc.viewFormats)) {
+                missingSrgbViewFormat = true;
+              }
+            }
+          }
+          if (hasStorageBinding || missingSrgbViewFormat) {
+            rewrittenFormat = linearSibling;
+          }
+        }
+      }
+
+      const effFormat = rewrittenFormat !== null ? rewrittenFormat : (viewDescriptor.format ?? '');
+      const effDimension = coerce1D ? '1d' : (viewDescriptor.dimension ?? '');
+      const effAspect = viewDescriptor.aspect ?? '';
+      const effBaseMip = viewDescriptor.baseMipLevel ?? '';
+      const effMipCount = viewDescriptor.mipLevelCount ?? '';
+      const effBaseLayer = viewDescriptor.baseArrayLayer ?? '';
+      const effLayerCount = viewDescriptor.arrayLayerCount ?? '';
+      const effUsage = viewDescriptor.usage ?? '';
+      const cacheKey = `${effFormat}|${effDimension}|${effAspect}|${effBaseMip}|${effMipCount}|${effBaseLayer}|${effLayerCount}|${effUsage}`;
+
+      let perTex = processor._textureViewCache ? processor._textureViewCache.get(texture) : null;
+      if (perTex) {
+        const cached = perTex.get(cacheKey);
+        if (cached !== undefined) {
+          processor._textureViewCacheHits += 1;
+          return cached;
+        }
+      }
+
+      processor._textureViewCacheMisses += 1;
+      let createdView;
+      if (!coerce1D && rewrittenFormat === null) {
+        createdView = texture.createView(viewDescriptor);
+      } else {
+        const safeDesc = { ...viewDescriptor };
+        if (coerce1D) safeDesc.dimension = '1d';
+        if (rewrittenFormat !== null) safeDesc.format = rewrittenFormat;
+        createdView = texture.createView(safeDesc);
+      }
+      if (createdView && processor._textureViewCache) {
+        if (!perTex) {
+          perTex = new Map();
+          processor._textureViewCache.set(texture, perTex);
+        } else if (perTex.size >= MAX_CACHED_VIEWS_PER_TEXTURE) {
+          const oldestKey = perTex.keys().next().value;
+          if (oldestKey !== undefined) {
+            perTex.delete(oldestKey);
+          }
+        }
+        perTex.set(cacheKey, createdView);
+      }
+      return createdView;
+    }
+
+    createTrackedTexture(processor, id, descriptor, was1D = false) {
+      const effectiveDescriptor = processor._normalizeTextureDescriptor(descriptor);
+      const promotedFrom1D = Boolean(was1D && effectiveDescriptor.dimension === '2d');
+
+      processor._destroyTextureIfPresent(id);
+      const texture = processor.device.createTexture(effectiveDescriptor);
+      if (texture && processor._textureViewCache) {
+        processor._textureViewCache.delete(texture);
+      }
+      processor.textures.set(id, texture);
+      let textureView = null;
+      if (texture && typeof texture.createView === 'function') {
+        textureView = promotedFrom1D
+          ? processor._createSafeTextureView(texture, { dimension: '2d' }, id)
+          : processor._createSafeTextureView(texture, null, id);
+        processor.textureViews.set(id, textureView);
+      }
+      const size = effectiveDescriptor.size || {};
+      const sampleCount = Math.max(1, Math.floor(Number(effectiveDescriptor.sampleCount) || 1));
+      const byteSize = this._estimateTextureBytes(
+        size.width || 1,
+        size.height || 1,
+        size.depthOrArrayLayers || 1,
+        effectiveDescriptor.mipLevelCount || 1,
+        effectiveDescriptor.format,
+        effectiveDescriptor.dimension,
+        sampleCount
+      );
+      processor._recordTextureByteAccounting(id, texture, {
+        byteSize,
+        width: size.width || 1,
+        height: size.height || 1,
+        depthOrArrayLayers: size.depthOrArrayLayers || 1,
+        mipLevelCount: effectiveDescriptor.mipLevelCount || 1,
+        sampleCount,
+        format: effectiveDescriptor.format || 'rgba8unorm',
+        dimension: effectiveDescriptor.dimension || '2d',
+        promoted1DTo2D: promotedFrom1D,
+        usage: typeof effectiveDescriptor.usage === 'number' ? effectiveDescriptor.usage : 0,
+        viewFormats: Array.isArray(effectiveDescriptor.viewFormats)
+          ? effectiveDescriptor.viewFormats
+          : null,
+      });
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('texture', id, texture, {
+          byteSize,
+          label: `texture:${id}`,
+        });
+        if (textureView) {
+          processor.resourceRegistry.register('textureView', id, textureView, {
+            byteSize: 0,
+            label: `textureView:${id}`,
+          });
+        }
+      }
+    }
+
+    recordTextureByteAccounting(processor, id, texture, meta) {
+      const safeBytes =
+        meta && typeof meta.byteSize === 'number' && Number.isFinite(meta.byteSize) && meta.byteSize > 0
+          ? Math.trunc(meta.byteSize)
+          : 0;
+      const prev = processor._textureMeta.get(id);
+      if (prev && prev.texture === texture) {
+        return;
+      }
+      if (prev && typeof prev.byteSize === 'number' && prev.byteSize > 0) {
+        processor._liveTextureBytes = Math.max(0, processor._liveTextureBytes - prev.byteSize);
+      }
+      const entry = {
+        texture,
+        byteSize: safeBytes,
+        width: meta.width || 1,
+        height: meta.height || 1,
+        depthOrArrayLayers: meta.depthOrArrayLayers || 1,
+        mipLevelCount: meta.mipLevelCount || 1,
+        sampleCount: meta.sampleCount || 1,
+        format: meta.format || 'rgba8unorm',
+        dimension: meta.dimension || '2d',
+        promoted1DTo2D: Boolean(meta.promoted1DTo2D),
+        usage: typeof meta.usage === 'number' ? meta.usage : 0,
+      };
+      if (meta && 'viewFormats' in meta) {
+        entry.viewFormats = Array.isArray(meta.viewFormats) ? meta.viewFormats : null;
+      }
+      processor._textureMeta.set(id, entry);
+      if (processor._textureObjMeta && texture && typeof texture === 'object') {
+        processor._textureObjMeta.set(texture, entry);
+      }
+      processor._liveTextureBytes += safeBytes;
+      if (processor._liveTextureBytes > processor._peakTextureBytes) {
+        processor._peakTextureBytes = processor._liveTextureBytes;
+      }
+      if (processor._deferredResourceBytes !== null && texture && typeof texture === 'object') {
+        processor._deferredResourceBytes.set(texture, safeBytes);
+      }
+    }
+
+    /**
+     * #1077: Reconcile live/peak GPU texture byte accounting for textures created by packet ABI
+     * extensions (`TexturePackets` / `RenderStatePackets`), which register directly into
+     * `this.textures` without going through `_createTrackedTexture`. O(1) no-op when already
+     * accounted for the same `GPUTexture` instance.
+     */
+    reconcileTrackedTextureAfterExternalCreate(processor, id, view, payloadOffset, isV2) {
+      const texture = processor.textures.get(id);
+      if (!texture) {
+        return;
+      }
+      const existing = processor._textureMeta.get(id);
+      if (existing && existing.texture === texture) {
+        return;
+      }
+      if (existing && existing.texture && existing.texture !== texture) {
+        if (processor._textureViewCache) {
+          processor._textureViewCache.delete(existing.texture);
+        }
+        processor._invalidateBindGroupReuseFor(`tex:${id}`, existing.texture);
+      }
+      if (processor._textureViewCache) {
+        processor._textureViewCache.delete(texture);
+      }
+      const renderStateExt = processor._getRenderStateExtension();
+      const rsMeta =
+        renderStateExt &&
+        renderStateExt.textureMeta &&
+        typeof renderStateExt.textureMeta.get === 'function'
+          ? renderStateExt.textureMeta.get(id)
+          : null;
+      const texDesc = texture && typeof texture.desc === 'object' ? texture.desc : null;
+      const texDescSize = texDesc && typeof texDesc.size === 'object' ? texDesc.size : null;
+
+      let width =
+        (rsMeta && rsMeta.width > 0 ? rsMeta.width : 0) ||
+        (typeof texture.width === 'number' && texture.width > 0 ? texture.width : 0) ||
+        (texDescSize && texDescSize.width > 0 ? texDescSize.width : 0);
+      let height =
+        (rsMeta && rsMeta.height > 0 ? rsMeta.height : 0) ||
+        (typeof texture.height === 'number' && texture.height > 0 ? texture.height : 0) ||
+        (texDescSize && texDescSize.height > 0 ? texDescSize.height : 0);
+      let depthOrArrayLayers =
+        (rsMeta && rsMeta.depthOrArrayLayers > 0 ? rsMeta.depthOrArrayLayers : 0) ||
+        (typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 0
+          ? texture.depthOrArrayLayers
+          : 0) ||
+        (texDescSize && texDescSize.depthOrArrayLayers > 0 ? texDescSize.depthOrArrayLayers : 0);
+      let mipLevelCount =
+        (typeof texture.mipLevelCount === 'number' && texture.mipLevelCount > 0
+          ? texture.mipLevelCount
+          : 0) ||
+        (texDesc && texDesc.mipLevelCount > 0 ? texDesc.mipLevelCount : 0);
+      let sampleCount =
+        (rsMeta && rsMeta.sampleCount > 0 ? rsMeta.sampleCount : 0) ||
+        (typeof texture.sampleCount === 'number' && texture.sampleCount > 0
+          ? texture.sampleCount
+          : 0) ||
+        (texDesc && texDesc.sampleCount > 0 ? texDesc.sampleCount : 0);
+      let format =
+        (rsMeta && typeof rsMeta.format === 'string' && rsMeta.format.length > 0
+          ? rsMeta.format
+          : null) ||
+        (typeof texture.format === 'string' && texture.format.length > 0 ? texture.format : null) ||
+        (texDesc && typeof texDesc.format === 'string' && texDesc.format.length > 0
+          ? texDesc.format
+          : null);
+      let dimension =
+        (rsMeta && typeof rsMeta.dimension === 'string' && rsMeta.dimension.length > 0
+          ? rsMeta.dimension
+          : null) ||
+        (typeof texture.dimension === 'string' && texture.dimension.length > 0
+          ? texture.dimension
+          : null) ||
+        (texDesc && typeof texDesc.dimension === 'string' && texDesc.dimension.length > 0
+          ? texDesc.dimension
+          : null);
+      let usage =
+        rsMeta && typeof rsMeta.usage === 'number'
+          ? rsMeta.usage
+          : typeof texture.usage === 'number'
+            ? texture.usage
+            : texDesc && typeof texDesc.usage === 'number'
+              ? texDesc.usage
+              : null;
+
+      if (view && typeof payloadOffset === 'number') {
+        if (isV2 && payloadOffset + 32 <= view.byteLength) {
+          if (!width) width = Math.max(1, view.getUint32(payloadOffset + 4, true));
+          if (!height) height = Math.max(1, view.getUint32(payloadOffset + 8, true));
+          if (!depthOrArrayLayers) {
+            depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+          }
+          if (!mipLevelCount) mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+          if (!sampleCount) sampleCount = Math.max(1, view.getUint32(payloadOffset + 20, true));
+          if (usage === null) usage = view.getUint32(payloadOffset + 24, true);
+          if (!dimension) {
+            dimension = TEXTURE_DIMENSION_NAMES[view.getUint8(payloadOffset + 28)] || '2d';
+          }
+          if (!format) {
+            const fmtCode = view.getUint8(payloadOffset + 29);
+            format = (fmtCode > 0 && TEXTURE_FORMAT_NAMES_V2[fmtCode]) || 'rgba8unorm';
+          }
+        } else if (!isV2 && payloadOffset + 32 <= view.byteLength) {
+          if (!width) width = Math.max(1, view.getUint32(payloadOffset + 4, true));
+          if (!height) height = Math.max(1, view.getUint32(payloadOffset + 8, true));
+          if (!depthOrArrayLayers) {
+            depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+          }
+          if (!mipLevelCount) mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+          if (!format) {
+            format = TEXTURE_FORMAT_NAMES[view.getUint32(payloadOffset + 20, true)] || 'rgba8unorm';
+          }
+          if (usage === null) usage = view.getUint32(payloadOffset + 24, true);
+          if (!dimension) {
+            dimension = TEXTURE_DIMENSION_NAMES[view.getUint32(payloadOffset + 28, true)] || '2d';
+          }
+        }
+      }
+
+      width = Math.max(1, width || 1);
+      height = Math.max(1, height || 1);
+      depthOrArrayLayers = Math.max(1, depthOrArrayLayers || 1);
+      mipLevelCount = Math.max(1, mipLevelCount || 1);
+      sampleCount = Math.max(1, sampleCount || 1);
+      format = format || 'rgba8unorm';
+      dimension = dimension || '2d';
+      usage = typeof usage === 'number' ? usage : 0;
+
+      const byteSize = this._estimateTextureBytes(
+        width,
+        height,
+        depthOrArrayLayers,
+        mipLevelCount,
+        format,
+        dimension,
+        sampleCount
+      );
+      const accountedMeta = {
+        byteSize,
+        width,
+        height,
+        depthOrArrayLayers,
+        mipLevelCount,
+        sampleCount,
+        format,
+        dimension,
+        usage,
+      };
+      if (rsMeta && 'viewFormats' in rsMeta) {
+        accountedMeta.viewFormats = Array.isArray(rsMeta.viewFormats) ? rsMeta.viewFormats : null;
+      } else if (Array.isArray(texture.viewFormats)) {
+        accountedMeta.viewFormats = texture.viewFormats;
+      } else if (texDesc && Array.isArray(texDesc.viewFormats)) {
+        accountedMeta.viewFormats = texDesc.viewFormats;
+      }
+      processor._recordTextureByteAccounting(id, texture, accountedMeta);
+    }
+
+    handleCreateTexture(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const width = view.getUint32(payloadOffset + 4, true);
+      const height = view.getUint32(payloadOffset + 8, true);
+      const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+      const mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+      const formatCode = view.getUint32(payloadOffset + 20, true);
+      const usage = view.getUint32(payloadOffset + 24, true);
+      const dimensionCode = view.getUint32(payloadOffset + 28, true);
+
+      const format = TEXTURE_FORMAT_NAMES[formatCode] || 'rgba8unorm';
+      const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode] || '2d';
+
+      processor._createTrackedTexture(
+        id,
+        {
+          size: {
+            width,
+            height,
+            depthOrArrayLayers,
+          },
+          mipLevelCount,
+          format,
+          usage,
+          dimension,
+        },
+        dimension === '1d'
+      );
+    }
+
+    handleCreateTexture2(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const width = Math.max(1, view.getUint32(payloadOffset + 4, true));
+      const height = Math.max(1, view.getUint32(payloadOffset + 8, true));
+      const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 12, true));
+      const mipLevelCount = Math.max(1, view.getUint32(payloadOffset + 16, true));
+      const sampleCount = Math.max(1, view.getUint32(payloadOffset + 20, true));
+      const usage = view.getUint32(payloadOffset + 24, true);
+      const dimensionCode = view.getUint8(payloadOffset + 28);
+      const formatCode = view.getUint8(payloadOffset + 29);
+      const viewFormatCount = Math.min(8, view.getUint8(payloadOffset + 30));
+
+      const format = (formatCode > 0 && TEXTURE_FORMAT_NAMES_V2[formatCode]) || 'rgba8unorm';
+      const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode] || '2d';
+      const descriptor = {
+        size: {
+          width,
+          height,
+          depthOrArrayLayers,
+        },
+        mipLevelCount,
+        sampleCount,
+        format,
+        usage,
+        dimension,
+      };
+      if (viewFormatCount > 0) {
+        const viewFormats = [];
+        for (let i = 0; i < viewFormatCount; i += 1) {
+          const code = view.getUint8(payloadOffset + 32 + i);
+          const name = code > 0 ? TEXTURE_FORMAT_NAMES_V2[code] : undefined;
+          if (name) {
+            viewFormats.push(name);
+          }
+        }
+        if (viewFormats.length > 0) {
+          descriptor.viewFormats = viewFormats;
+        }
+      }
+      processor._createTrackedTexture(id, descriptor, dimension === '1d');
+    }
+
+    handleWriteTexture(processor, view, payloadOffset, payloadBytes) {
+      const textureId = view.getUint32(payloadOffset, true);
+      const mipLevel = view.getUint32(payloadOffset + 4, true);
+      const originX = view.getUint32(payloadOffset + 8, true);
+      const originY = view.getUint32(payloadOffset + 12, true);
+      const originZ = view.getUint32(payloadOffset + 16, true);
+      const width = view.getUint32(payloadOffset + 20, true);
+      const height = view.getUint32(payloadOffset + 24, true);
+      const depthOrArrayLayers = Math.max(1, view.getUint32(payloadOffset + 28, true));
+      const bytesPerRow = view.getUint32(payloadOffset + 32, true);
+      const rowsPerImage = view.getUint32(payloadOffset + 36, true);
+      const dataLen = view.getUint32(payloadOffset + 40, true);
+      if (48 + dataLen > payloadBytes) return;
+
+      const texture = processor.textures.get(textureId);
+      if (!texture) return;
+
+      const data = new Uint8Array(view.buffer, view.byteOffset + payloadOffset + 48, dataLen);
+      const params = processor._wtParamsScratch;
+      params.mipLevel = mipLevel;
+      params.originX = originX;
+      params.originY = originY;
+      params.originZ = originZ;
+      params.width = width;
+      params.height = height;
+      params.depthOrArrayLayers = depthOrArrayLayers;
+      params.bytesPerRow = bytesPerRow;
+      params.rowsPerImage = rowsPerImage;
+      processor._stagingHelper.writeTexture(processor, texture, textureId, data, params);
+    }
+
+    getGpuDetilerApi(processor) {
+      if (processor._gpuDetilerApi) {
+        return processor._gpuDetilerApi;
+      }
+      const resolved = this._resolveGpuDetilerApi(null);
+      if (resolved) {
+        processor._gpuDetilerApi = resolved;
+      }
+      return resolved;
+    }
+
+    resolveGpuDetilerCtor(processor) {
+      if (typeof processor._GpuTextureDetilerCtor === 'function') {
+        return processor._GpuTextureDetilerCtor;
+      }
+      const api = processor._getGpuDetilerApi();
+      return api && typeof api.GpuTextureDetiler === 'function' ? api.GpuTextureDetiler : null;
+    }
+
+    isGpuDetilerAvailable(processor) {
+      if (processor._destroyed || !processor._gpuDetilerEnabled) {
+        return false;
+      }
+      if (processor._gpuDetiler) {
+        return processor._gpuDetiler.isDestroyed !== true;
+      }
+      return deviceSupportsComputeDetile(processor.device) && processor._resolveGpuDetilerCtor() !== null;
+    }
+
+    ensureGpuDetiler(processor) {
+      if (processor._destroyed || !processor._gpuDetilerEnabled) {
+        return null;
+      }
+      if (processor._gpuDetiler) {
+        if (processor._gpuDetiler.isDestroyed !== true) {
+          return processor._gpuDetiler;
+        }
+        processor._gpuDetiler = null;
+        processor._ownsGpuDetiler = false;
+      }
+      if (!deviceSupportsComputeDetile(processor.device)) {
+        return null;
+      }
+      const Ctor = processor._resolveGpuDetilerCtor();
+      if (!Ctor) {
+        return null;
+      }
+      try {
+        const detiler = processor._gpuDetilerOptions
+          ? new Ctor({ ...processor._gpuDetilerOptions, device: processor.device })
+          : new Ctor(processor.device);
+        if (!detiler || typeof detiler !== 'object') {
+          return null;
+        }
+        processor._gpuDetiler = detiler;
+        processor._ownsGpuDetiler = true;
+        return detiler;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    /**
+     * #2269: Upload a GFX10-tiled 2D texture onto the GPU via the cross-GPU standard WebGPU
+     * compute-shader detiler (`gpu_detiler.js`), falling back automatically to bit-exact CPU
+     * `detile2DReference` + `queue.writeTexture` whenever the layout is unsupported, GPU detiling
+     * is disabled/unavailable, or compute dispatch throws.
+     *
+     * @param {number} texId
+     * @param {Uint8Array | ArrayBufferView | ArrayBuffer} tiledBytes
+     * @param {object} [layoutDesc]
+     * @param {object} [options]
+     */
+    writeTiledTextureToGpu(processor, texId, tiledBytes, layoutDesc = {}, options = {}) {
+      if (processor._destroyed) {
+        return { ok: false, usedGpu: false, fallback: false, error: 'processor destroyed' };
+      }
+      if (!processor.device || !processor.device.queue) {
+        return { ok: false, usedGpu: false, fallback: false, error: 'missing GPUDevice' };
+      }
+      const texture = processor.textures.get(texId);
+      if (!texture || texture.destroyed === true) {
+        return { ok: false, usedGpu: false, fallback: false, error: 'unknown texture id' };
+      }
+      const srcView = toUint8ArrayView(tiledBytes);
+      if (!srcView || srcView.byteLength === 0) {
+        return { ok: false, usedGpu: false, fallback: false, error: 'invalid tiledBytes' };
+      }
+
+      const layout = layoutDesc && typeof layoutDesc === 'object' ? layoutDesc : {};
+      const opts = options && typeof options === 'object' ? options : {};
+      const texMeta = processor._textureMeta.get(texId) || null;
+      const format =
+        (typeof layout.format === 'string' && layout.format.length > 0 ? layout.format : null) ||
+        (typeof opts.format === 'string' && opts.format.length > 0 ? opts.format : null) ||
+        (texMeta && typeof texMeta.format === 'string' && texMeta.format.length > 0
+          ? texMeta.format
+          : null) ||
+        (typeof texture.format === 'string' && texture.format.length > 0 ? texture.format : null) ||
+        'rgba8unorm';
+      const fmtKey = format.trim().toLowerCase();
+      const bcBlockBytes = this._textureBlockFormatBytes[fmtKey] || 0;
+      const defaultBlockW = bcBlockBytes > 0 ? 4 : 1;
+      const defaultBlockH = bcBlockBytes > 0 ? 4 : 1;
+      const defaultBytesPerBlock = bcBlockBytes > 0 ? bcBlockBytes : this._textureFormatBpp[fmtKey] || 4;
+
+      const blockWidth =
+        Number.isInteger(layout.blockWidth) && layout.blockWidth > 0
+          ? layout.blockWidth
+          : Number.isInteger(opts.blockWidth) && opts.blockWidth > 0
+            ? opts.blockWidth
+            : defaultBlockW;
+      const blockHeight =
+        Number.isInteger(layout.blockHeight) && layout.blockHeight > 0
+          ? layout.blockHeight
+          : Number.isInteger(opts.blockHeight) && opts.blockHeight > 0
+            ? opts.blockHeight
+            : defaultBlockH;
+      const bytesPerBlock =
+        Number.isInteger(layout.bytesPerBlock) && layout.bytesPerBlock > 0
+          ? layout.bytesPerBlock
+          : Number.isInteger(opts.bytesPerBlock) && opts.bytesPerBlock > 0
+            ? opts.bytesPerBlock
+            : defaultBytesPerBlock;
+
+      const mipLevel =
+        Number.isInteger(opts.mipLevel) && opts.mipLevel >= 0
+          ? opts.mipLevel
+          : Number.isInteger(layout.mipLevel) && layout.mipLevel >= 0
+            ? layout.mipLevel
+            : 0;
+      const originObj =
+        opts.origin && typeof opts.origin === 'object'
+          ? opts.origin
+          : layout.origin && typeof layout.origin === 'object'
+            ? layout.origin
+            : null;
+      const originX =
+        originObj && Number.isInteger(originObj.x) && originObj.x >= 0 ? originObj.x : 0;
+      const originY =
+        originObj && Number.isInteger(originObj.y) && originObj.y >= 0 ? originObj.y : 0;
+      const arrayLayer =
+        Number.isInteger(opts.arrayLayer) && opts.arrayLayer >= 0
+          ? opts.arrayLayer
+          : Number.isInteger(layout.arrayLayer) && layout.arrayLayer >= 0
+            ? layout.arrayLayer
+            : originObj && Number.isInteger(originObj.z) && originObj.z >= 0
+              ? originObj.z
+              : 0;
+      const originZ =
+        originObj && Number.isInteger(originObj.z) && originObj.z >= 0 ? originObj.z : arrayLayer;
+
+      const dimension =
+        opts.dimension !== undefined
+          ? opts.dimension
+          : layout.dimension !== undefined
+            ? layout.dimension
+            : (texMeta && texMeta.dimension) || texture.dimension || '2d';
+      const depth =
+        opts.depth !== undefined
+          ? opts.depth
+          : layout.depth !== undefined
+            ? layout.depth
+            : opts.depthOrArrayLayers !== undefined
+              ? opts.depthOrArrayLayers
+              : layout.depthOrArrayLayers !== undefined
+                ? layout.depthOrArrayLayers
+                : dimension === '3d'
+                  ? (texMeta && texMeta.depthOrArrayLayers) || texture.depthOrArrayLayers || 1
+                  : 1;
+
+      const baseWidth = Math.max(1, (texMeta && texMeta.width) || texture.width || 1);
+      const baseHeight = Math.max(1, (texMeta && texMeta.height) || texture.height || 1);
+      const mipBaseW = mipLevel >= 31 ? 1 : Math.max(1, baseWidth >>> mipLevel);
+      const mipBaseH = mipLevel >= 31 ? 1 : Math.max(1, baseHeight >>> mipLevel);
+      const explicitW =
+        Number.isInteger(layout.width) && layout.width > 0
+          ? layout.width
+          : Number.isInteger(opts.width) && opts.width > 0
+            ? opts.width
+            : 0;
+      const explicitH =
+        Number.isInteger(layout.height) && layout.height > 0
+          ? layout.height
+          : Number.isInteger(opts.height) && opts.height > 0
+            ? opts.height
+            : 0;
+
+      const blocksX =
+        Number.isInteger(layout.blocksX) && layout.blocksX > 0
+          ? layout.blocksX
+          : Number.isInteger(opts.blocksX) && opts.blocksX > 0
+            ? opts.blocksX
+            : Math.ceil((explicitW || mipBaseW) / blockWidth);
+      const blocksY =
+        Number.isInteger(layout.blocksY) && layout.blocksY > 0
+          ? layout.blocksY
+          : Number.isInteger(opts.blocksY) && opts.blocksY > 0
+            ? opts.blocksY
+            : Math.ceil((explicitH || mipBaseH) / blockHeight);
+      const copyWidth =
+        Number.isInteger(opts.copyWidth) && opts.copyWidth > 0
+          ? opts.copyWidth
+          : Number.isInteger(layout.copyWidth) && layout.copyWidth > 0
+            ? layout.copyWidth
+            : explicitW > 0
+              ? Math.ceil(explicitW / blockWidth) * blockWidth
+              : blocksX * blockWidth;
+      const copyHeight =
+        Number.isInteger(opts.copyHeight) && opts.copyHeight > 0
+          ? opts.copyHeight
+          : Number.isInteger(layout.copyHeight) && layout.copyHeight > 0
+            ? layout.copyHeight
+            : explicitH > 0
+              ? Math.ceil(explicitH / blockHeight) * blockHeight
+              : blocksY * blockHeight;
+      const pitchInBlocks =
+        Number.isInteger(layout.pitchInBlocks) && layout.pitchInBlocks > 0
+          ? layout.pitchInBlocks
+          : Number.isInteger(opts.pitchInBlocks) && opts.pitchInBlocks > 0
+            ? opts.pitchInBlocks
+            : blocksX;
+      const pipeBankXor =
+        layout.pipeBankXor !== undefined
+          ? layout.pipeBankXor
+          : opts.pipeBankXor !== undefined
+            ? opts.pipeBankXor
+            : 0;
+      const srcByteOffset =
+        Number.isInteger(layout.srcByteOffset) && layout.srcByteOffset >= 0
+          ? layout.srcByteOffset
+          : Number.isInteger(opts.srcByteOffset) && opts.srcByteOffset >= 0
+            ? opts.srcByteOffset
+            : 0;
+      const dstByteOffset =
+        Number.isInteger(layout.dstByteOffset) && layout.dstByteOffset >= 0
+          ? layout.dstByteOffset
+          : Number.isInteger(opts.dstByteOffset) && opts.dstByteOffset >= 0
+            ? opts.dstByteOffset
+            : 0;
+      const rawSrcByteLimit =
+        layout.srcByteLimit !== undefined ? layout.srcByteLimit : opts.srcByteLimit;
+      const srcByteLimit =
+        Number.isInteger(rawSrcByteLimit) && rawSrcByteLimit >= 0
+          ? Math.min(rawSrcByteLimit, srcView.byteLength)
+          : srcView.byteLength;
+      const dstRowPitchBytes =
+        layout.dstRowPitchBytes !== undefined ? layout.dstRowPitchBytes : opts.dstRowPitchBytes;
+      const aspect =
+        typeof opts.aspect === 'string'
+          ? opts.aspect
+          : typeof layout.aspect === 'string'
+            ? layout.aspect
+            : 'all';
+      const swizzleMode =
+        layout.swizzleMode !== undefined ? layout.swizzleMode : opts.swizzleMode;
+      const d3d12Layout =
+        layout.d3d12Layout !== undefined ? layout.d3d12Layout : opts.d3d12Layout;
+
+      const detileDesc = {
+        ...(swizzleMode !== undefined ? { swizzleMode } : {}),
+        ...(d3d12Layout !== undefined ? { d3d12Layout } : {}),
+        blocksX,
+        blocksY,
+        bytesPerBlock,
+        blockWidth,
+        blockHeight,
+        copyWidth,
+        copyHeight,
+        pitchInBlocks,
+        pipeBankXor,
+        srcByteOffset,
+        srcByteLimit,
+        dstByteOffset,
+        ...(dstRowPitchBytes !== undefined ? { dstRowPitchBytes } : {}),
+        mipLevel,
+        arrayLayer,
+        origin: { x: originX, y: originY, z: originZ },
+        aspect,
+        dimension,
+        depth,
+      };
+
+      let fallbackReason = null;
+      const detiler = processor._ensureGpuDetiler();
+      if (!detiler) {
+        fallbackReason = !processor._gpuDetilerEnabled
+          ? 'gpu detiler disabled'
+          : 'gpu detiler unavailable';
+      } else if (typeof detiler.canDetile === 'function' && !detiler.canDetile(detileDesc)) {
+        fallbackReason = 'layout unsupported by gpu detiler';
+      } else if (typeof detiler.detileToTexture !== 'function') {
+        fallbackReason = 'gpu detiler missing detileToTexture';
+      } else {
+        try {
+          const uploadBytes = (srcView.byteLength + 3) & ~3;
+          const srcBuffer = processor._acquireGpuDetileSrcBuffer(uploadBytes);
+          if (!srcBuffer) {
+            fallbackReason = 'failed to allocate tiled staging buffer';
+          } else {
+            const isShared =
+              typeof SharedArrayBuffer !== 'undefined' &&
+              srcView.buffer instanceof SharedArrayBuffer;
+            let uploadView = srcView;
+            if (isShared || srcView.byteLength !== uploadBytes) {
+              const scratch = processor._acquireDirectWriteScratch(uploadBytes);
+              const copy = scratch
+                ? scratch.byteLength === uploadBytes
+                  ? scratch
+                  : scratch.subarray(0, uploadBytes)
+                : new Uint8Array(uploadBytes);
+              copy.set(srcView, 0);
+              if (uploadBytes > srcView.byteLength) {
+                copy.fill(0, srcView.byteLength, uploadBytes);
+              }
+              uploadView = copy;
+            }
+
+            let encoder = opts.encoder || null;
+            let ownsEncoder = false;
+            let usedPendingEncoder = false;
+            if (!encoder) {
+              if (processor._pendingEncoder) {
+                if (processor._hasPendingGpuDetile) {
+                  processor._flushPendingUploads(false);
+                  encoder = processor._ensurePendingEncoder();
+                } else {
+                  encoder = processor._pendingEncoder;
+                }
+                usedPendingEncoder = Boolean(encoder);
+              } else if (typeof processor.device.createCommandEncoder === 'function') {
+                encoder = processor.device.createCommandEncoder();
+                ownsEncoder = true;
+              }
+            }
+
+            if (!encoder) {
+              fallbackReason = 'unable to acquire GPUCommandEncoder';
+            } else {
+              processor.device.queue.writeBuffer(srcBuffer, 0, uploadView);
+              const dispatchRes = detiler.detileToTexture(encoder, {
+                ...detileDesc,
+                srcBuffer,
+                dstTexture: texture,
+              });
+              if (dispatchRes && dispatchRes.ok) {
+                if (ownsEncoder) {
+                  if (typeof processor.device.queue.submit === 'function') {
+                    processor.device.queue.submit([encoder.finish()]);
+                  }
+                } else if (usedPendingEncoder) {
+                  processor._hasPendingUploadCommands = true;
+                  processor._hasPendingGpuDetile = true;
+                }
+                const bytesDetiled =
+                  typeof dispatchRes.bytesDetiled === 'number' &&
+                  Number.isFinite(dispatchRes.bytesDetiled) &&
+                  dispatchRes.bytesDetiled >= 0
+                    ? dispatchRes.bytesDetiled
+                    : blocksX * blocksY * bytesPerBlock;
+                processor._gpuDetileDispatches += 1;
+                processor._gpuDetileBytes += bytesDetiled;
+                return {
+                  ok: true,
+                  usedGpu: true,
+                  fallback: false,
+                  bytesDetiled,
+                  bytesPerRow: dispatchRes.bytesPerRow,
+                  rowsPerImage: dispatchRes.rowsPerImage,
+                  workgroupsX: dispatchRes.workgroupsX,
+                  workgroupsY: dispatchRes.workgroupsY,
+                  copiedToTexture: dispatchRes.copiedToTexture !== false,
+                  srcBuffer,
+                };
+              }
+              fallbackReason =
+                (dispatchRes && dispatchRes.reason) || 'gpu detile dispatch returned not ok';
+            }
+          }
+        } catch (err) {
+          fallbackReason = this._sanitizeGpuErrorDetail(err) || 'gpu detile dispatch threw';
+        }
+      }
+
+      // Graceful bit-exact CPU fallback via detile2DReference + queue.writeTexture (never throws).
+      processor._gpuDetileFallbackCount += 1;
+      const api = processor._getGpuDetilerApi();
+      const detileRef =
+        typeof opts.detile2DReference === 'function'
+          ? opts.detile2DReference
+          : api && typeof api.detile2DReference === 'function'
+            ? api.detile2DReference
+            : null;
+      if (!detileRef) {
+        return {
+          ok: false,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason || 'gpu detiler unavailable',
+          error: 'detile2DReference unavailable',
+        };
+      }
+
+      const effectiveDepth = Number.isInteger(depth) && depth > 1 ? depth : 1;
+      const tightRowBytes = blocksX * bytesPerBlock;
+      const cpuRowPitchBytes =
+        Number.isInteger(dstRowPitchBytes) && dstRowPitchBytes >= tightRowBytes
+          ? dstRowPitchBytes
+          : tightRowBytes;
+      const sliceDstBytes = cpuRowPitchBytes * blocksY;
+      let linearOut = null;
+      let bytesWritten = 0;
+
+      if (effectiveDepth === 1) {
+        const refRes = detileRef(
+          {
+            ...(swizzleMode !== undefined ? { swizzleMode } : {}),
+            ...(d3d12Layout !== undefined ? { d3d12Layout } : {}),
+            blocksX,
+            blocksY,
+            bytesPerBlock,
+            pitchInBlocks,
+            pipeBankXor,
+            srcByteOffset,
+            srcByteLimit,
+            dstByteOffset: 0,
+            dstRowPitchBytes: cpuRowPitchBytes,
+          },
+          srcView
+        );
+        if (!refRes || !refRes.ok || !refRes.dstBytes) {
+          return {
+            ok: false,
+            usedGpu: false,
+            fallback: true,
+            reason: fallbackReason || 'cpu fallback failed',
+            error: (refRes && refRes.error) || 'detile2DReference failed',
+          };
+        }
+        linearOut = refRes.dstBytes;
+        bytesWritten = refRes.bytesWritten;
+      } else {
+        const footprintFn =
+          api && typeof api.computeGfx10TiledFootprint2D === 'function'
+            ? api.computeGfx10TiledFootprint2D
+            : null;
+        const decodeFn =
+          api && typeof api.decodeD3d12Layout === 'function' ? api.decodeD3d12Layout : null;
+        const resolvedMode =
+          swizzleMode !== undefined
+            ? swizzleMode
+            : d3d12Layout !== undefined && decodeFn
+              ? decodeFn(d3d12Layout)
+              : 255;
+        const sliceSrcFootprint = footprintFn
+          ? footprintFn(resolvedMode, blocksX, blocksY, bytesPerBlock, pitchInBlocks)
+          : 0;
+        if (sliceSrcFootprint <= 0) {
+          return {
+            ok: false,
+            usedGpu: false,
+            fallback: true,
+            reason: fallbackReason || 'unsupported 3d tiled layout',
+            error: 'unsupported swizzleMode or bytesPerBlock',
+          };
+        }
+        linearOut = new Uint8Array(sliceDstBytes * effectiveDepth);
+        for (let z = 0; z < effectiveDepth; z += 1) {
+          const refRes = detileRef(
+            {
+              swizzleMode: resolvedMode,
+              blocksX,
+              blocksY,
+              bytesPerBlock,
+              pitchInBlocks,
+              pipeBankXor,
+              srcByteOffset: srcByteOffset + z * sliceSrcFootprint,
+              srcByteLimit,
+              dstByteOffset: z * sliceDstBytes,
+              dstRowPitchBytes: cpuRowPitchBytes,
+            },
+            srcView,
+            linearOut
+          );
+          if (!refRes || !refRes.ok) {
+            return {
+              ok: false,
+              usedGpu: false,
+              fallback: true,
+              reason: fallbackReason || 'cpu 3d fallback failed',
+              error: (refRes && refRes.error) || 'detile2DReference failed',
+            };
+          }
+          bytesWritten += refRes.bytesWritten;
+        }
+      }
+
+      if (typeof processor.device.queue.writeTexture !== 'function') {
+        return {
+          ok: false,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason || 'queue.writeTexture unavailable',
+          error: 'device.queue.writeTexture unavailable',
+        };
+      }
+
+      try {
+        processor.device.queue.writeTexture(
+          {
+            texture,
+            mipLevel,
+            origin: { x: originX, y: originY, z: originZ },
+            aspect,
+          },
+          linearOut,
+          {
+            offset: 0,
+            bytesPerRow: cpuRowPitchBytes,
+            rowsPerImage: blocksY,
+          },
+          {
+            width: copyWidth,
+            height: copyHeight,
+            depthOrArrayLayers: effectiveDepth,
+          }
+        );
+        return {
+          ok: true,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason,
+          bytesDetiled: bytesWritten,
+          bytesPerRow: cpuRowPitchBytes,
+          rowsPerImage: blocksY,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          usedGpu: false,
+          fallback: true,
+          reason: fallbackReason,
+          error: this._sanitizeGpuErrorDetail(err) || 'queue.writeTexture failed',
+        };
+      }
+    }
+
+    /**
+     * #2269: Object-argument wrapper around `writeTiledTextureToGpu`.
+     *
+     * @param {object} params
+     */
+    detileTiledTextureUpload(processor, params) {
+      if (!params || typeof params !== 'object') {
+        return { ok: false, usedGpu: false, fallback: false, error: 'missing params' };
+      }
+      const texId = params.textureId !== undefined ? params.textureId : params.texId;
+      const tiledBytes =
+        params.tiledBytes !== undefined
+          ? params.tiledBytes
+          : params.data !== undefined
+            ? params.data
+            : params.bytes;
+      const layoutDesc =
+        params.layoutDesc && typeof params.layoutDesc === 'object'
+          ? params.layoutDesc
+          : params.layout && typeof params.layout === 'object'
+            ? params.layout
+            : params;
+      const opts =
+        params.options && typeof params.options === 'object' ? params.options : params;
+      return processor.writeTiledTextureToGpu(texId, tiledBytes, layoutDesc, opts);
+    }
+
+    handleClearTexture(processor, view, payloadOffset) {
+      const textureId = view.getUint32(payloadOffset, true);
+      const result = processor._clearTextureById(textureId);
+      if (result.status === 'invalid' && result.error) {
+        processor._recordOpValidationError('ClearTexture', result.error);
+      }
+    }
+
+    resolveCopyTextureInfo(processor, textureId, extTextureMetaMap = null) {
+      const extMeta =
+        extTextureMetaMap && typeof extTextureMetaMap.get === 'function'
+          ? extTextureMetaMap.get(textureId) || null
+          : null;
+      const base = processor._resolveClearTextureInfo(textureId, extMeta);
+      if (!base) {
+        return null;
+      }
+      let tpMeta = null;
+      let bc3dFallback = Boolean(extMeta && extMeta.bcFallback && base.dimension === '3d');
+      let promoted1D = Boolean(extMeta && extMeta.promoted1DTo2D);
+      let ext = processor.extension;
+      while (ext) {
+        if (!tpMeta && ext._textureMeta && typeof ext._textureMeta.get === 'function') {
+          tpMeta = ext._textureMeta.get(textureId) || null;
+        }
+        if (
+          !bc3dFallback &&
+          ext._bc3dFallbackTextures &&
+          typeof ext._bc3dFallbackTextures.has === 'function' &&
+          ext._bc3dFallbackTextures.has(textureId)
+        ) {
+          bc3dFallback = true;
+        }
+        if (
+          !bc3dFallback &&
+          ext.textureMeta &&
+          typeof ext.textureMeta.get === 'function'
+        ) {
+          const rm = ext.textureMeta.get(textureId);
+          if (rm) {
+            if (rm.bcFallback && base.dimension === '3d') bc3dFallback = true;
+            if (rm.promoted1DTo2D) promoted1D = true;
+          }
+        }
+        ext = ext.next || null;
+      }
+      const localMeta = processor._textureMeta.get(textureId) || null;
+      if (tpMeta && tpMeta.promoted1DTo2D) promoted1D = true;
+      if (localMeta && localMeta.promoted1DTo2D) promoted1D = true;
+      return {
+        ...base,
+        promoted1D,
+        bc3dFallback,
+      };
+    }
+
+    encodeCopyTextureOnEncoder(encoder, copyParams) {
+      if (!encoder || typeof encoder.copyTextureToTexture !== 'function') {
+        throw new Error('encoder lacks copyTextureToTexture');
+      }
+      encoder.copyTextureToTexture(
+        {
+          texture: copyParams.srcTexture,
+          mipLevel: copyParams.srcMip,
+          origin: { x: copyParams.srcX, y: copyParams.srcY, z: copyParams.srcZ },
+          aspect: 'all',
+        },
+        {
+          texture: copyParams.dstTexture,
+          mipLevel: copyParams.dstMip,
+          origin: { x: copyParams.dstX, y: copyParams.dstY, z: copyParams.dstZ },
+          aspect: 'all',
+        },
+        {
+          width: copyParams.width,
+          height: copyParams.height,
+          depthOrArrayLayers: copyParams.depthOrArrayLayers,
+        }
+      );
+    }
+
+    /**
+     * CopyTexture (opcode 62, kGpuOpcodeCopyTexture): validate against tracked texture geometry
+     * (mirroring native_executor.cpp record_texture_copy) and encode WebGPU copyTextureToTexture
+     * in stream order, ending any active render/compute pass and flushing pending staged uploads.
+     */
+    copyTextureFromView(processor, view, payloadOffset, extTextureMetaMap = null) {
+      const dstId = view.getUint32(payloadOffset, true);
+      const srcId = view.getUint32(payloadOffset + 4, true);
+      const dstMip = view.getUint32(payloadOffset + 8, true);
+      const srcMip = view.getUint32(payloadOffset + 12, true);
+      const dstX = view.getUint32(payloadOffset + 16, true);
+      const dstY = view.getUint32(payloadOffset + 20, true);
+      const dstZ = view.getUint32(payloadOffset + 24, true);
+      const srcX = view.getUint32(payloadOffset + 28, true);
+      const srcY = view.getUint32(payloadOffset + 32, true);
+      const srcZ = view.getUint32(payloadOffset + 36, true);
+      const width = view.getUint32(payloadOffset + 40, true);
+      const height = view.getUint32(payloadOffset + 44, true);
+      const depthOrArrayLayers = view.getUint32(payloadOffset + 48, true);
+      // payloadOffset + 52 is u32 reserved.
+
+      const dstInfo = processor._resolveCopyTextureInfo(dstId, extTextureMetaMap);
+      const srcInfo = processor._resolveCopyTextureInfo(srcId, extTextureMetaMap);
+      if (!dstInfo || !srcInfo) {
+        processor._copyTextureStats.missing += 1;
+        return {
+          status: 'missing',
+          error: `CopyTexture: unknown texture ${!dstInfo ? dstId : srcId}`,
+        };
+      }
+
+      if (
+        dstInfo.dimension !== srcInfo.dimension ||
+        (dstInfo.dimension !== '2d' && dstInfo.dimension !== '3d') ||
+        dstInfo.promoted1D ||
+        srcInfo.promoted1D ||
+        dstInfo.bc3dFallback ||
+        srcInfo.bc3dFallback
+      ) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: textures are not both 2D or both 3D',
+        };
+      }
+
+      const dstBaseFmt = TEXTURE_SRGB_TO_LINEAR[dstInfo.format] || dstInfo.format;
+      const srcBaseFmt = TEXTURE_SRGB_TO_LINEAR[srcInfo.format] || srcInfo.format;
+      if (!dstBaseFmt || dstBaseFmt !== srcBaseFmt || dstInfo.sampleCount !== srcInfo.sampleCount) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: formats or sample counts are not copy-compatible',
+        };
+      }
+
+      if (typeof srcInfo.usage === 'number' && srcInfo.usage !== 0 && (srcInfo.usage & TEXTURE_USAGE.COPY_SRC) === 0) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: `CopyTexture: source texture ${srcId} lacks COPY_SRC usage`,
+        };
+      }
+      if (typeof dstInfo.usage === 'number' && dstInfo.usage !== 0 && (dstInfo.usage & TEXTURE_USAGE.COPY_DST) === 0) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: `CopyTexture: destination texture ${dstId} lacks COPY_DST usage`,
+        };
+      }
+
+      if (srcMip >= srcInfo.mipLevelCount || dstMip >= dstInfo.mipLevelCount) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: mip level out of range',
+        };
+      }
+
+      if (width === 0 || height === 0 || depthOrArrayLayers === 0) {
+        processor._copyTextureStats.noop += 1;
+        return { status: 'noop' };
+      }
+
+      const isCompressed = (this._textureBlockFormatBytes[dstInfo.format] || 0) > 0;
+      const bw = isCompressed ? 4 : 1;
+      const bh = isCompressed ? 4 : 1;
+      const is3D = dstInfo.dimension === '3d';
+      const mipDim = (v, m) => Math.max(1, v >>> m);
+      const roundUpBlock = (v, b) => (b <= 1 ? v : Math.ceil(v / b) * b);
+
+      const sw = roundUpBlock(mipDim(srcInfo.width, srcMip), bw);
+      const sh = roundUpBlock(mipDim(srcInfo.height, srcMip), bh);
+      const dw = roundUpBlock(mipDim(dstInfo.width, dstMip), bw);
+      const dh = roundUpBlock(mipDim(dstInfo.height, dstMip), bh);
+      const sd = is3D ? mipDim(srcInfo.depthOrArrayLayers, srcMip) : srcInfo.depthOrArrayLayers;
+      const dd = is3D ? mipDim(dstInfo.depthOrArrayLayers, dstMip) : dstInfo.depthOrArrayLayers;
+
+      if (
+        srcX + width > sw ||
+        srcY + height > sh ||
+        srcZ + depthOrArrayLayers > sd ||
+        dstX + width > dw ||
+        dstY + height > dh ||
+        dstZ + depthOrArrayLayers > dd
+      ) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: region out of range',
+        };
+      }
+
+      if (
+        (bw > 1 && (srcX % bw !== 0 || dstX % bw !== 0 || width % bw !== 0)) ||
+        (bh > 1 && (srcY % bh !== 0 || dstY % bh !== 0 || height % bh !== 0))
+      ) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: compressed region is not block aligned',
+        };
+      }
+
+      const wholeOnly = this._clearTextureDepthStencilFormats.has(dstInfo.format) || dstInfo.sampleCount > 1;
+      if (
+        wholeOnly &&
+        (width !== sw ||
+          height !== sh ||
+          depthOrArrayLayers !== sd ||
+          sw !== dw ||
+          sh !== dh ||
+          sd !== dd ||
+          srcX !== 0 ||
+          srcY !== 0 ||
+          srcZ !== 0 ||
+          dstX !== 0 ||
+          dstY !== 0 ||
+          dstZ !== 0)
+      ) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: depth/stencil or multisampled textures are copied whole',
+        };
+      }
+
+      // Flush any earlier staged texture/buffer uploads so they land before this texture copy.
+      if (processor._pendingEncoder && processor._hasPendingUploadCommands) {
+        processor._flushPendingUploads(false);
+      }
+
+      const copyParams = {
+        srcTexture: srcInfo.texture,
+        dstTexture: dstInfo.texture,
+        srcMip,
+        dstMip,
+        srcX,
+        srcY,
+        srcZ,
+        dstX,
+        dstY,
+        dstZ,
+        width,
+        height,
+        depthOrArrayLayers,
+      };
+
+      // If pass commands are already queued in this frame, enqueue the copy in stream order so any
+      // open render/compute pass finishes before copyTextureToTexture runs on the frame's encoder.
+      if (processor._passCommands.length > 0) {
+        processor._passCommands.push({
+          type: 'copyTexture',
+          copyParams,
+          _wgpuMeta: { kind: 'CopyTexture' },
+          run: (pc) => {
+            if (pc && typeof pc.endPass === 'function') {
+              pc.endPass();
+            }
+            processor._encodeCopyTextureOnEncoder(pc ? pc.encoder : null, copyParams);
+          },
+        });
+        processor._copyTextureStats.copied += 1;
+        return { status: 'copied', queued: true };
+      }
+
+      // No prior pass commands in this frame: encode and submit immediately so copy-only streams
+      // and upload -> copy -> overwrite-src sequences execute in strict stream order without Present.
+      if (
+        !processor.device ||
+        typeof processor.device.createCommandEncoder !== 'function' ||
+        !processor.device.queue ||
+        typeof processor.device.queue.submit !== 'function'
+      ) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: 'CopyTexture: device lacks createCommandEncoder or queue.submit',
+        };
+      }
+      try {
+        const encoder = processor.device.createCommandEncoder();
+        processor._encodeCopyTextureOnEncoder(encoder, copyParams);
+        processor.device.queue.submit([encoder.finish()]);
+        processor._copyTextureStats.copied += 1;
+        return { status: 'copied', queued: false };
+      } catch (err) {
+        processor._copyTextureStats.invalid += 1;
+        return {
+          status: 'invalid',
+          error: `CopyTexture: ${String(err && err.message ? err.message : err)}`,
+        };
+      }
+    }
+
+    handleCopyTexture(processor, view, payloadOffset) {
+      const result = processor._copyTextureFromView(view, payloadOffset);
+      if ((result.status === 'invalid' || result.status === 'missing') && result.error) {
+        processor._recordOpValidationError('CopyTexture', result.error);
+      }
+    }
+
+    handleCreateSampler(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const addressModeU = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 4, true)] || 'clamp-to-edge';
+      const addressModeV = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 8, true)] || 'clamp-to-edge';
+      const addressModeW = ADDRESS_MODE_NAMES[view.getUint32(payloadOffset + 12, true)] || 'clamp-to-edge';
+      const magFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 16, true)] || 'nearest';
+      const minFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 20, true)] || 'nearest';
+      const mipmapFilter = FILTER_MODE_NAMES[view.getUint32(payloadOffset + 24, true)] || 'nearest';
+      const maxAnisotropy = Math.max(1, view.getUint32(payloadOffset + 28, true));
+
+      const prevSampler = processor.samplers.get(id);
+      if (prevSampler) {
+        processor._invalidateBindGroupReuseFor(`smp:${id}`, prevSampler);
+      }
+      const sampler = processor.device.createSampler({
+        addressModeU,
+        addressModeV,
+        addressModeW,
+        magFilter,
+        minFilter,
+        mipmapFilter,
+        maxAnisotropy,
+      });
+      processor.samplers.set(id, sampler);
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('sampler', id, sampler, {
+          byteSize: 0,
+          label: `sampler:${id}`,
+        });
+      }
+    }
+
+    handleCreateComputePipeline(processor, view, payloadOffset) {
+      const built = processor._buildComputePipelineDescriptorV1(view, payloadOffset);
+      if (!built) return;
+      const csGen = processor._shaderModuleGenerations.get(built.csShaderId) || 0;
+      const computeFastKey = `v1c:${csGen}:${built.reflected ? 'r' : 'a'}`;
+      let pipeline;
+      try {
+        if (processor.pipelineCache && typeof processor.pipelineCache.getFastComputePipeline === 'function') {
+          pipeline = processor.pipelineCache.getFastComputePipeline(computeFastKey, built.descriptor);
+        } else if (
+          processor.pipelineCache &&
+          typeof processor.pipelineCache.getOrCreateComputePipeline === 'function'
+        ) {
+          pipeline = processor.pipelineCache.getOrCreateComputePipeline(built.descriptor, computeFastKey);
+        } else {
+          pipeline = processor.device.createComputePipeline(built.descriptor);
+        }
+      } catch (err) {
+        if (!processor._pendingRangedPipelines.has(built.id)) {
+          processor._recordOpValidationError('CreateComputePipeline', err);
+        }
+        return;
+      }
+      if (!pipeline) {
+        // W268 negative-cached (quarantined) or failed compute pipeline compile — skip cleanly.
+        return;
+      }
+      processor._computePipelineMeta.set(built.id, { csShaderId: built.csShaderId });
+      processor._registerComputePipelineV1(built.id, pipeline);
+    }
+
+    /**
+     * Decode a v1 CreateComputePipeline payload into a descriptor (reflected explicit layout when
+     * available, else 'auto'). Records the reflected bind group layouts for getBindGroupLayout().
+     *
+     * @returns {{ id: number, csShaderId: number, reflected: boolean, descriptor: GPUComputePipelineDescriptor } | null}
+     */
+    buildComputePipelineDescriptorV1(processor, view, payloadOffset) {
+      const id = view.getUint32(payloadOffset, true);
+      const csShaderId = view.getUint32(payloadOffset + 4, true);
+      // Reserved flags at payloadOffset + 8 and reserved at payloadOffset + 12.
+
+      const csEntry = processor.ensureShaderModule(csShaderId);
+      if (!csEntry) return null;
+
+      const csRefl = processor._resolveShaderReflection(csShaderId, csEntry, 'compute');
+      const reflected = csRefl
+        ? processor._buildReflectedPipelineLayout([csRefl], `compute-pipeline-${id}`)
+        : null;
+      if (reflected) {
+        processor._computePipelineBindGroupLayouts.set(id, reflected.bindGroupLayouts);
+        processor._computePipelineReflectionGroups.set(id, reflected.groupDescriptors || []);
+      } else {
+        processor._computePipelineBindGroupLayouts.delete(id);
+        processor._computePipelineReflectionGroups.delete(id);
+      }
+
+      return {
+        id,
+        csShaderId,
+        reflected: Boolean(reflected),
+        descriptor: {
+          layout: reflected ? reflected.pipelineLayout : 'auto',
+          compute: {
+            module: csEntry.module,
+            entryPoint: csRefl && csRefl.entryPoint ? csRefl.entryPoint : 'cs_main',
+          },
+        },
+      };
+    }
+
+    registerComputePipelineV1(processor, id, pipeline) {
+      const prevCompute = processor.computePipelines.get(id);
+      if (prevCompute && prevCompute !== pipeline) {
+        processor._invalidateBindGroupReuseFor(`pipe:${id}`, prevCompute);
+      }
+      processor.computePipelines.set(id, pipeline);
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('computePipeline', id, pipeline, {
+          byteSize: 0,
+          label: `computePipeline:${id}`,
+        });
+      }
+    }
+
+    handleCreateBindGroup(processor, view, payloadOffset, payloadBytes) {
+      const id = view.getUint32(payloadOffset, true);
+      const pipelineId = view.getUint32(payloadOffset + 4, true);
+      const groupIndex = view.getUint32(payloadOffset + 8, true);
+      const entryCount = view.getUint32(payloadOffset + 12, true);
+      if (16 + entryCount * 32 > payloadBytes) {
+        processor._recordOpValidationError(
+          'CreateBindGroup',
+          `bind group ${id}: truncated payload (${payloadBytes}B < ${16 + entryCount * 32}B)`
+        );
+        return;
+      }
+
+      const renderPipeline = processor.pipelines.get(pipelineId);
+      const computePipeline = processor.computePipelines.get(pipelineId);
+      const pipeline = renderPipeline || computePipeline;
+      const pipeMeta = processor._pipelineMeta.get(pipelineId) || null;
+      const renderStateExt = processor._getRenderStateExtension();
+
+      let layout = null;
+      let layoutDepKey = pipeline ? `pipe:${pipelineId}` : `bgl:${pipelineId}`;
+      if (!pipeline) {
+        const bglRec =
+          renderStateExt && renderStateExt.bindGroupLayouts
+            ? renderStateExt.bindGroupLayouts.get(pipelineId)
+            : null;
+        const pendingLayout =
+          bglRec && bglRec.layout
+            ? null
+            : processor._pendingAsyncPipelineBindGroupLayout(pipelineId, groupIndex);
+        if (bglRec && bglRec.layout) {
+          layout = bglRec.layout;
+        } else if (pendingLayout) {
+          layout = pendingLayout;
+          layoutDepKey = `pipe:${pipelineId}`;
+        } else {
+          processor._recordOpValidationError(
+            'CreateBindGroup',
+            `bind group ${id}: unknown pipeline or bind group layout ${pipelineId}`
+          );
+          return;
+        }
+      } else if (pipeMeta && pipeMeta.isFallback) {
+        try {
+          layout = processor.getBindGroupLayout(pipelineId, groupIndex);
+        } catch (_) {
+          layout = null;
+        }
+      } else {
+        try {
+          layout = processor.getBindGroupLayout(pipelineId, groupIndex);
+        } catch (err) {
+          processor._recordOpValidationError('CreateBindGroup', err);
+          return;
+        }
+        if (!layout) {
+          processor._recordOpValidationError(
+            'CreateBindGroup',
+            `bind group ${id}: pipeline ${pipelineId} has no bind group layout for @group(${groupIndex})`
+          );
+          return;
+        }
+      }
+
+      const entries = [];
+      const depKeys = [`bg:${id}`, layoutDepKey];
+      let hasCbv = false;
+      let hasTexture = false;
+      let hasSampler = false;
+      for (let i = 0; i < entryCount; i++) {
+        const entryOffset = payloadOffset + 16 + i * 32;
+        const binding = view.getUint32(entryOffset, true);
+        const resourceType = view.getUint32(entryOffset + 4, true);
+        const resourceId = view.getUint32(entryOffset + 8, true);
+        const offset = Number(view.getBigUint64(entryOffset + 16, true));
+        const size = Number(view.getBigUint64(entryOffset + 24, true));
+
+        if (resourceType === BIND_RESOURCE_TYPE.BUFFER) {
+          const buffer = processor.buffers.get(resourceId);
+          if (!buffer) {
+            processor._recordOpValidationError(
+              'CreateBindGroup',
+              `bind group ${id}: binding ${binding} unknown buffer ${resourceId}`
+            );
+            return;
+          }
+          const resource = { buffer, offset };
+          if (size > 0) {
+            resource.size = size;
+          }
+          hasCbv = true;
+          depKeys.push(`buf:${resourceId}`);
+          entries.push({ binding, resource });
+        } else if (resourceType === BIND_RESOURCE_TYPE.TEXTURE_VIEW) {
+          let textureView = processor.textureViews.get(resourceId);
+          if (!textureView) {
+            const texture = processor.textures.get(resourceId);
+            if (texture && typeof texture.createView === 'function') {
+              textureView = processor._createSafeTextureView(texture, null, resourceId);
+              processor.textureViews.set(resourceId, textureView);
+              if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+                processor.resourceRegistry.register('textureView', resourceId, textureView, {
+                  byteSize: 0,
+                  label: `textureView:${resourceId}`,
+                });
+              }
+            }
+          }
+          if (!textureView) {
+            processor._recordOpValidationError(
+              'CreateBindGroup',
+              `bind group ${id}: binding ${binding} unknown texture ${resourceId}`
+            );
+            return;
+          }
+          hasTexture = true;
+          depKeys.push(`tex:${resourceId}`, `texv:${resourceId}`);
+          entries.push({ binding, resource: textureView });
+        } else if (resourceType === BIND_RESOURCE_TYPE.SAMPLER) {
+          let sampler = processor.samplers.get(resourceId);
+          if (!sampler && resourceId === 0 && typeof processor.device.createSampler === 'function') {
+            sampler = processor.getOrCreateDefaultSampler('filtering');
+            if (sampler) {
+              processor._fallbackSamplerBindingsSynthesized += 1;
+            }
+          }
+          if (!sampler) {
+            processor._recordOpValidationError(
+              'CreateBindGroup',
+              `bind group ${id}: binding ${binding} unknown sampler ${resourceId}`
+            );
+            return;
+          }
+          hasSampler = true;
+          depKeys.push(`smp:${resourceId}`);
+          entries.push({ binding, resource: sampler });
+        } else {
+          processor._recordOpValidationError(
+            'CreateBindGroup',
+            `bind group ${id}: binding ${binding} invalid resourceType ${resourceType}`
+          );
+          return;
+        }
+      }
+
+      let finalEntries = entries;
+      const layoutGroupForSynth = processor._getBindGroupLayoutEntriesForSynthesis(
+        pipelineId,
+        groupIndex,
+        pipeMeta,
+        renderStateExt
+      );
+      if (
+        layoutGroupForSynth &&
+        processor.device &&
+        typeof processor.device.createSampler === 'function'
+      ) {
+        const synth = processor.synthesizeFallbackSamplerEntries(layoutGroupForSynth, finalEntries);
+        if (synth && synth.synthesizedCount > 0 && Array.isArray(synth.entries)) {
+          finalEntries = synth.entries;
+          hasSampler = true;
+        }
+      }
+
+      processor._bindGroupMeta.set(id, {
+        id,
+        pipelineId,
+        groupIndex,
+        hasCbv,
+        hasTexture,
+        hasSampler,
+        entries: finalEntries,
+      });
+      processor._invalidateSpecializedBindGroupsFor(id);
+
+      if (!layout) {
+        return;
+      }
+
+      const bgKind = computePipeline && !renderPipeline ? 'compute' : 'render';
+      const sigInfo = processor._buildBindGroupReuseSignature(layout, finalEntries);
+      if (sigInfo && processor._bindGroupReuseCache) {
+        const cached = processor._bindGroupReuseCache.get(sigInfo.sigKey);
+        if (cached && processor._isBindGroupCacheEntryLive(cached, layout, finalEntries)) {
+          processor._bindGroupReuseHits += 1;
+          // Track this bind group ID as also referencing the cached entry so DestroyResource(id) invalidates it.
+          const bgDep = `bg:${id}`;
+          if (!cached.depKeys.includes(bgDep)) {
+            cached.depKeys.push(bgDep);
+            let set = processor._bindGroupDeps.get(bgDep);
+            if (!set) {
+              set = new Set();
+              processor._bindGroupDeps.set(bgDep, set);
+            }
+            set.add(sigInfo.sigKey);
+          }
+          processor.bindGroups.set(id, cached.bindGroup);
+          processor._bindGroupKinds.set(id, bgKind);
+          if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+            processor.resourceRegistry.register('bindGroup', id, cached.bindGroup, {
+              byteSize: 0,
+              label: `bindGroup:${id}`,
+            });
+          }
+          return;
+        }
+      }
+
+      let bindGroup;
+      try {
+        bindGroup = processor.device.createBindGroup({
+          layout,
+          entries: finalEntries,
+        });
+      } catch (err) {
+        processor._recordOpValidationError('CreateBindGroup', err);
+        return;
+      }
+      processor.bindGroups.set(id, bindGroup);
+      processor._bindGroupKinds.set(id, bgKind);
+      if (sigInfo && bindGroup && processor._bindGroupReuseCache) {
+        for (let i = 0; i < sigInfo.objIds.length; i += 1) {
+          depKeys.push(`obj:${sigInfo.objIds[i]}`);
+        }
+        processor._storeBindGroupReuseEntry(
+          sigInfo.sigKey,
+          bindGroup,
+          layout,
+          sigInfo.entriesSnapshot,
+          depKeys
+        );
+      }
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.register === 'function') {
+        processor.resourceRegistry.register('bindGroup', id, bindGroup, {
+          byteSize: 0,
+          label: `bindGroup:${id}`,
+        });
+      }
+    }
+
+    handleDestroyResource(processor, id) {
+      processor._destroyBufferIfPresent(id);
+      processor._destroyTextureIfPresent(id);
+      processor._invalidateBindGroupReuseFor(`smp:${id}`, processor.samplers.get(id) || null);
+      processor._invalidateBindGroupReuseFor(`bg:${id}`, processor.bindGroups.get(id) || null);
+      processor._invalidateBindGroupReuseFor(
+        `pipe:${id}`,
+        processor.pipelines.get(id) || processor.computePipelines.get(id) || null
+      );
+      processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+      if (processor.resourceRegistry && typeof processor.resourceRegistry.retireHandle === 'function') {
+        processor.resourceRegistry.retireHandle(id);
+      }
+      processor._bufferMeta.delete(id);
+      processor.samplers.delete(id);
+      processor.bindGroups.delete(id);
+      processor._bindGroupKinds.delete(id);
+      processor._bindGroupMeta.delete(id);
+      processor._v2BindGroupLayouts.delete(id);
+      processor._v2PipelineLayouts.delete(id);
+      processor._invalidateSpecializedBindGroupsFor(id);
+      const destroyedShader = processor.shaderModules.get(id);
+      if (destroyedShader && destroyedShader.lazyRanged) {
+        destroyedShader.lazyRanged = null;
+        processor._liveDeferredRangedShaderCount = Math.max(0, processor._liveDeferredRangedShaderCount - 1);
+      }
+      processor.shaderModules.delete(id);
+      processor._shaderModuleGenerations.delete(id);
+      processor._inFlightRangedShaders.delete(id);
+      if (processor._pendingRangedPipelines.size > 0) {
+        processor._pendingRangedPipelines.delete(id);
+        for (const [pipeId, rec] of processor._pendingRangedPipelines.entries()) {
+          if (rec && Array.isArray(rec.shaderIds) && rec.shaderIds.includes(id)) {
+            processor._pendingRangedPipelines.delete(pipeId);
+          }
+        }
+      }
+      processor.pipelines.delete(id);
+      processor._pipelineMeta.delete(id);
+      processor._invalidateSpecializedPipelinesFor(id);
+      processor.computePipelines.delete(id);
+      processor._pipelineBindGroupLayouts.delete(id);
+      processor._computePipelineBindGroupLayouts.delete(id);
+      processor._pipelineReflectionGroups.delete(id);
+      processor._computePipelineReflectionGroups.delete(id);
+      processor._shaderReflectionKeys.delete(id);
+      if (processor.asyncPipelineCache && typeof processor.asyncPipelineCache.delete === 'function') {
+        processor.asyncPipelineCache.delete(id);
+      }
+      if (processor.extension) processor.extension.destroyResource(id);
+    }
+
+    /**
+     * W371 (#1077): Accurate live GPU buffer, texture, staging-pool, scratch, and
+     * deferred-destroy byte accounting across the processor and wired subsystems.
+     */
+    getGpuMemoryStats(processor, precomputed = null) {
+      const stagingStats =
+        precomputed && precomputed.stagingPool !== undefined
+          ? precomputed.stagingPool
+          : processor.stagingPool && typeof processor.stagingPool.getStats === 'function'
+            ? processor.stagingPool.getStats()
+            : null;
+      const rtStats =
+        precomputed && precomputed.resourceTable !== undefined
+          ? precomputed.resourceTable
+          : processor.resourceTable && typeof processor.resourceTable.getStats === 'function'
+            ? processor.resourceTable.getStats()
+            : null;
+
+      const resourceTableBufferBytes = toNonNegativeInt(rtStats && rtStats.liveBufferBytes, 0);
+      const resourceTableTextureBytes = toNonNegativeInt(rtStats && rtStats.liveTextureBytes, 0);
+      const resourceTablePeakBufferBytes = toNonNegativeInt(rtStats && rtStats.peakBufferBytes, 0);
+      const resourceTablePeakTextureBytes = toNonNegativeInt(rtStats && rtStats.peakTextureBytes, 0);
+      const resourceTableScratchBytes = toNonNegativeInt(rtStats && rtStats.writeScratchBytes, 0);
+      const resourceTablePendingDestroys = toNonNegativeInt(
+        rtStats && (rtStats.pendingDeferredDestroys ?? rtStats.pendingDeferredDestroyCount),
+        0
+      );
+      const resourceTablePendingBytes = toNonNegativeInt(
+        rtStats && rtStats.pendingDeferredDestroyBytes,
+        0
+      );
+
+      const liveBufferBytes = processor._liveBufferBytes + resourceTableBufferBytes;
+      const peakBufferBytes = Math.max(
+        processor._peakBufferBytes + resourceTablePeakBufferBytes,
+        liveBufferBytes
+      );
+      const liveTextureBytes = processor._liveTextureBytes + resourceTableTextureBytes;
+      const peakTextureBytes = Math.max(
+        processor._peakTextureBytes + resourceTablePeakTextureBytes,
+        liveTextureBytes
+      );
+      const stagingPoolBytes = toNonNegativeInt(
+        stagingStats && (stagingStats.stagingPoolBytes ?? stagingStats.allocatedBytes),
+        0
+      );
+      const stagingPoolPeakBytes = toNonNegativeInt(
+        stagingStats && (stagingStats.peakAllocatedBytes ?? stagingStats.peakBytes),
+        0
+      );
+      const stagingScratchBytes = toNonNegativeInt(stagingStats && stagingStats.scratchBytes, 0);
+      const directWriteScratchBytes =
+        processor._directWriteScratch && typeof processor._directWriteScratch.byteLength === 'number'
+          ? processor._directWriteScratch.byteLength
+          : 0;
+      const pendingDeferredDestroys =
+        processor._deferredGpuDestroys.length +
+        processor._inFlightDeferredDestroys.size +
+        resourceTablePendingDestroys;
+      const pendingDeferredDestroyBytes =
+        processor._pendingDeferredDestroyBytes + resourceTablePendingBytes;
+      const totalLiveGpuBytes = liveBufferBytes + liveTextureBytes + stagingPoolBytes;
+
+      return {
+        liveBufferBytes,
+        peakBufferBytes,
+        liveTextureBytes,
+        peakTextureBytes,
+        stagingPoolBytes,
+        stagingPoolPeakBytes,
+        stagingScratchBytes,
+        directWriteScratchBytes,
+        resourceTableBufferBytes,
+        resourceTableTextureBytes,
+        resourceTableScratchBytes,
+        pendingDeferredDestroys,
+        pendingDeferredDestroyBytes,
+        deferredHighWaterFlushes: processor._deferredHighWaterFlushes,
+        totalLiveGpuBytes,
+      };
+    }
+  }
+
+  function createWgpuResourceOps(options) {
+    return new WgpuResourceOps(options);
+  }
+
+  const api = {
+    WgpuResourceOps,
+    createWgpuResourceOps,
+    SHADER_STAGE,
+    PRIMITIVE_TOPOLOGY,
+    TOPOLOGY_NAMES,
+    BUFFER_USAGE,
+    TEXTURE_USAGE,
+    TEXTURE_FORMAT,
+    TEXTURE_FORMAT_NAMES,
+    TEXTURE_FORMAT_NAMES_V2,
+    TEXTURE_DIMENSION,
+    TEXTURE_DIMENSION_NAMES,
+    ADDRESS_MODE,
+    ADDRESS_MODE_NAMES,
+    FILTER_MODE,
+    FILTER_MODE_NAMES,
+    BIND_RESOURCE_TYPE,
+    TEXTURE_SRGB_TO_LINEAR,
+    MAX_CACHED_VIEWS_PER_TEXTURE,
+    MAX_CACHED_BIND_GROUPS,
+    DEFAULT_MAX_DEFERRED_GPU_DESTROYS,
+    DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES,
+    DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
+    DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
+    DEFAULT_MAX_WGSL_COMPILE_BYTES,
+    DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
+    DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
+    DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,
+    DEFAULT_MAX_PIPELINE_CAPACITY_YIELD_MS,
+    DEFAULT_MAX_PENDING_RANGED_PIPELINES,
+    DEFAULT_HEAVY_SHADER_YIELD_BYTES,
+    DEFAULT_HEAVY_SHADER_YIELD_MS,
+    MAX_OVERSIZED_SHADER_HASHES,
+    deviceSupportsComputeDetile,
+    toUint8ArrayView,
+    decodeCreateBufferPayload,
+    decodeCreateTexturePayload,
+    decodeCreateTexture2Payload,
+    decodeCreateSamplerPayload,
+    decodeCopyTexturePayload,
+    buildTextureViewCacheKey,
+    normalizeTextureDescriptorStandalone,
+    validateCopyTextureRegion,
+  };
+
+  if (root && typeof root === 'object') {
+    root.PlayGta6WgpuResourceOps = api;
+  }
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = api;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
