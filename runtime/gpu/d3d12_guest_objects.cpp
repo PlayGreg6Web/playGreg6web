@@ -450,6 +450,7 @@ Device::~Device() {
                 }
             }
             address_textures_.clear();
+            address_texture_keys_.clear();
         }
         {
             // Backlog 38: textures parked for reuse go with the device.

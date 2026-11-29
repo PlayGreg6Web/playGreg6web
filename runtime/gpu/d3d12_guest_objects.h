@@ -1576,6 +1576,7 @@ private:
         SmallTextureShape shape;    // the small texture pool key (gpu/small_texture_pool.h)
     };
     std::unordered_map<AddressTextureKey, AddressTextureEntry, AddressTextureKeyHash> address_textures_;
+    std::unordered_map<uint32_t, AddressTextureKey> address_texture_keys_;  // by id, as address_textures_
     uint64_t address_texture_tick_ = 0;  // under address_textures_mutex_
     // Key hashes of address textures dropped by the LRU (under address_textures_mutex_; cleared when
     // large): a later miss on one of them counts as a re-creation (small_texture_pool stats).

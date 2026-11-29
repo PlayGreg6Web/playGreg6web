@@ -2241,22 +2241,24 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
         std::vector<uint32_t> victim_ids;
         victim_ids.reserve(candidates.size());
         for (const LruEvictCandidate& cand : candidates) {
-            if (bridge_->is_resource_used_in_frame(cand.resource_id)) {
+            // Kept when used in the last frames, also at Critical pressure: the use is mostly guest
+            // textures this cannot evict, so the reclaim stays latched far above its target and
+            // dropped every address texture the frame had not reached yet on each miss; the same frame
+            // or the next one re-created and re-uploaded each of them.
+            if (cand.last_used_frame + kTextureLruDefaultProtectFrames > cur_frame ||
+                bridge_->is_resource_used_in_frame(cand.resource_id)) {
                 continue;
             }
-            auto victim_it = address_textures_.end();
-            for (auto i = address_textures_.begin(); i != address_textures_.end(); ++i) {
-                if (i->second.id == cand.resource_id) {
-                    victim_it = i;
-                    break;
-                }
-            }
+            const auto key_it = address_texture_keys_.find(cand.resource_id);
+            const auto victim_it =
+                key_it != address_texture_keys_.end() ? address_textures_.find(key_it->second) : address_textures_.end();
             if (victim_it == address_textures_.end()) {
                 continue;
             }
             const uint32_t victim = victim_it->second.id;
             const uint64_t victim_bytes = victim_it->second.budget_bytes;
             note_address_texture_evicted(victim_it->first);
+            address_texture_keys_.erase(victim);
             address_textures_.erase(victim_it);
             untrack_guest_texture(victim);
             if (victim_bytes != 0) {
@@ -2317,6 +2319,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
                                                      t->second.recreate_submission != 0);
             }
             note_address_texture_evicted(oldest->first);
+            address_texture_keys_.erase(victim.id);
             address_textures_.erase(oldest);
             untrack_guest_texture(victim.id);
             victims.push_back(victim);
@@ -2488,6 +2491,7 @@ uint32_t Device::ensure_address_texture(uint64_t gpu_va, uint32_t dxgi_format, u
     }
 
     address_textures_.emplace(key, AddressTextureEntry{id, ++address_texture_tick_, chain_bytes, shape});
+    address_texture_keys_[id] = key;
     texture_budget().register_texture(id, chain_bytes, cur_frame, /*pinned=*/false, /*evictable=*/true);
     return id;
 }
