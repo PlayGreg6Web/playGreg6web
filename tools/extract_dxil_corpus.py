@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mmap
 import os
 import re
 import struct
@@ -139,6 +140,16 @@ KNOWN_DXBC_FOURCCS: frozenset[str] = frozenset(
 
 DXIL_FOURCCS: frozenset[str] = frozenset({"DXIL", "ILDB", "PSV0"})
 DXBC_SM5_FOURCCS: frozenset[str] = frozenset({"SHEX", "SHDR"})
+_SIGNATURE_FOURCCS: frozenset[str] = frozenset({"ISG1", "OSG1", "ISGN", "OSGN", "PSG1", "PCSG"})
+
+_U32_STRUCT = struct.Struct("<I")
+_U32X2_STRUCT = struct.Struct("<2I")
+_U32X5_STRUCT = struct.Struct("<5I")
+_U32X6_STRUCT = struct.Struct("<6I")
+_CHUNK_OFFSET_STRUCTS: tuple[struct.Struct | None, ...] = tuple(
+    None if count == 0 else struct.Struct(f"<{count}I")
+    for count in range(DXBC_MAX_CHUNKS + 1)
+)
 
 _WINDOWS_PATH_RE = re.compile(r"[A-Za-z]:[\\/][^\s\"'<>|,;()\[\]]*")
 _UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|,;()\[\]]+")
@@ -146,6 +157,21 @@ _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes)/[^\s\"'<>|,;()\[\]]*"
 )
 _SIZE_SUFFIX_RE = re.compile(r"^\s*(\d+)\s*([kKmMgG](?:i?[bB])?|[bB])?\s*$")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_SIZE_MULTIPLIERS: dict[str, int] = {
+    "": 1,
+    "b": 1,
+    "k": 1024,
+    "kb": 1024,
+    "kib": 1024,
+    "m": 1024 * 1024,
+    "mb": 1024 * 1024,
+    "mib": 1024 * 1024,
+    "g": 1024 * 1024 * 1024,
+    "gb": 1024 * 1024 * 1024,
+    "gib": 1024 * 1024 * 1024,
+}
+_USERNAME_RE_CACHE: tuple[tuple[str, ...], re.Pattern[str] | None] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -224,17 +250,33 @@ def _current_usernames() -> list[str]:
     return names
 
 
+def _get_username_regex() -> re.Pattern[str] | None:
+    """Return a cached combined regex for current OS usernames, invalidated on env change."""
+    global _USERNAME_RE_CACHE
+    names = tuple(_current_usernames())
+    cache = _USERNAME_RE_CACHE
+    if cache is not None and cache[0] == names:
+        return cache[1]
+    if not names:
+        pattern = None
+    else:
+        # Sort longest-first so shorter prefixes do not shadow longer usernames.
+        alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        pattern = re.compile(rf"(?<![A-Za-z0-9_])(?:{alts})(?![A-Za-z0-9_])", re.IGNORECASE)
+    _USERNAME_RE_CACHE = (names, pattern)
+    return pattern
+
+
 def _scrub_sensitive_text(text: str) -> str:
     """Remove host absolute paths and current OS usernames from arbitrary text."""
+    if not text:
+        return text
     sanitized = _WINDOWS_PATH_RE.sub("<path>", text)
     sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
     sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        sanitized = pattern.sub("<user>", sanitized)
+    user_re = _get_username_regex()
+    if user_re is not None:
+        sanitized = user_re.sub("<user>", sanitized)
     return sanitized
 
 
@@ -251,18 +293,24 @@ def sanitize_source_label(source: str | Path | None) -> str:
     if not stripped:
         return "<unknown>"
     # Normalize BOTH Windows `\` and POSIX `/` separators before taking basename.
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
     return _scrub_sensitive_text(base)
 
 
-def sanitize_relative_path(path: Path, base_dir: Path | None) -> str:
+def sanitize_relative_path(
+    path: Path,
+    base_dir: Path | None,
+    *,
+    _resolved_base: Path | None = None,
+) -> str:
     """Return a strictly sanitized POSIX relative path under `base_dir` or basename."""
-    if base_dir is not None:
+    if base_dir is not None or _resolved_base is not None:
         try:
-            rel = path.resolve().relative_to(base_dir.resolve())
+            resolved_base = _resolved_base if _resolved_base is not None else base_dir.resolve()  # type: ignore[union-attr]
+            rel = path.resolve().relative_to(resolved_base)
             parts = [p for p in rel.parts if p not in ("", ".", "..")]
             if parts and not (len(parts[0]) == 2 and parts[0][1] == ":"):
                 # Always emit POSIX `/` separators regardless of host OS.
@@ -295,20 +343,7 @@ def parse_byte_size(raw: str | int) -> int:
         raise ValueError(f"invalid byte size: {raw!r}")
     value = int(match.group(1))
     suffix = (match.group(2) or "").lower()
-    multipliers = {
-        "": 1,
-        "b": 1,
-        "k": 1024,
-        "kb": 1024,
-        "kib": 1024,
-        "m": 1024 * 1024,
-        "mb": 1024 * 1024,
-        "mib": 1024 * 1024,
-        "g": 1024 * 1024 * 1024,
-        "gb": 1024 * 1024 * 1024,
-        "gib": 1024 * 1024 * 1024,
-    }
-    result = value * multipliers[suffix]
+    result = value * _SIZE_MULTIPLIERS[suffix]
     if result <= 0:
         raise ValueError("byte size must be > 0")
     return result
@@ -658,15 +693,24 @@ class CorpusReport:
 # ---------------------------------------------------------------------------
 
 
-def _is_printable_fourcc(raw: bytes) -> bool:
-    return len(raw) == 4 and all(0x20 <= b <= 0x7E for b in raw)
+def _is_printable_fourcc(raw: bytes | memoryview) -> bool:
+    return (
+        len(raw) == 4
+        and 0x20 <= raw[0] <= 0x7E
+        and 0x20 <= raw[1] <= 0x7E
+        and 0x20 <= raw[2] <= 0x7E
+        and 0x20 <= raw[3] <= 0x7E
+    )
 
 
-def _read_c_string(payload: bytes, offset: int, max_len: int = SIGNATURE_NAME_MAX) -> str | None:
-    if offset <= 0 or offset >= len(payload):
+def _read_c_string(
+    payload: bytes | memoryview, offset: int, max_len: int = SIGNATURE_NAME_MAX
+) -> str | None:
+    payload_len = len(payload)
+    if offset <= 0 or offset >= payload_len:
         return None
-    end = min(len(payload), offset + max_len)
-    chunk = payload[offset:end]
+    end = min(payload_len, offset + max_len)
+    chunk = bytes(payload[offset:end]) if isinstance(payload, memoryview) else payload[offset:end]
     nul = chunk.find(b"\x00")
     if nul <= 0:
         return None
@@ -694,16 +738,12 @@ def _shader_kind_prefix(raw: int) -> str:
 
 def decode_dxil_program_header(payload: bytes | memoryview) -> DxilProgramSummary | None:
     """Decode a `DXIL` chunk `DxilProgramHeader` (+ LLVM bitcode magic check)."""
-    if len(payload) < DXIL_PROGRAM_HEADER_BYTES:
+    payload_len = len(payload)
+    if payload_len < DXIL_PROGRAM_HEADER_BYTES:
         return None
-    program_version, size_u32, dxil_magic, dxil_ver, bitcode_offset, bitcode_size = struct.unpack_from(
-        "<6I", payload, 0
+    program_version, size_u32, _dxil_magic, dxil_ver, bitcode_offset, bitcode_size = (
+        _U32X6_STRUCT.unpack_from(payload, 0)
     )
-    # dxil_magic is stored as u32 little-endian "DXIL"
-    magic_bytes = struct.pack("<I", dxil_magic)
-    if magic_bytes != b"DXIL":
-        # Still accept containers whose magic field is non-standard but structurally sound.
-        pass
 
     kind_raw = (program_version >> 16) & 0xFFFF
     sm_major = (program_version >> 4) & 0xF
@@ -715,9 +755,9 @@ def decode_dxil_program_header(payload: bytes | memoryview) -> DxilProgramSummar
     bc_start = 8 + bitcode_offset
     has_llvm = (
         bitcode_size >= 4
-        and bc_start + 4 <= len(payload)
-        and bc_start + bitcode_size <= len(payload)
-        and bytes(payload[bc_start : bc_start + 4]) == LLVM_BITCODE_MAGIC
+        and bc_start + 4 <= payload_len
+        and bc_start + bitcode_size <= payload_len
+        and payload[bc_start : bc_start + 4] == LLVM_BITCODE_MAGIC
     )
     return DxilProgramSummary(
         shader_kind=_shader_kind_name(kind_raw),
@@ -736,13 +776,14 @@ def decode_dxil_program_header(payload: bytes | memoryview) -> DxilProgramSummar
 
 def decode_psv0(payload: bytes | memoryview) -> Psv0Summary | None:
     """Decode a `PSV0` Pipeline State Validation summary."""
-    data = bytes(payload)
-    if len(data) < 4:
+    payload_len = len(payload)
+    if payload_len < 4:
         return None
-    runtime_info_size = struct.unpack_from("<I", data, 0)[0]
+    runtime_info_size = _U32_STRUCT.unpack_from(payload, 0)[0]
     if runtime_info_size < PSV0_MIN_RUNTIME_INFO:
         return None
-    if 4 + runtime_info_size > len(data):
+    res_pos = 4 + runtime_info_size
+    if res_pos > payload_len:
         return None
 
     stage: str | None = None
@@ -752,21 +793,20 @@ def decode_psv0(payload: bytes | memoryview) -> Psv0Summary | None:
     patch_count: int | None = None
     uses_view_id: bool | None = None
 
-    if runtime_info_size >= 36 and 4 + 36 <= len(data):
+    if runtime_info_size >= 36 and 40 <= payload_len:
         # PSVRuntimeInfo1 fields start at offset 24 within the RuntimeInfo struct
         # (absolute offset 4+24 = 28 in the chunk payload).
-        stage_raw = data[4 + 24]
-        uses_view_id = data[4 + 25] != 0
-        input_count = data[4 + 28]
-        output_count = data[4 + 29]
-        patch_count = data[4 + 30]
-        stage = _shader_kind_name(stage_raw) if stage_raw in DXIL_SHADER_KIND_NAMES else f"unknown({stage_raw})"
+        stage_raw = payload[28]
+        uses_view_id = payload[29] != 0
+        input_count = payload[32]
+        output_count = payload[33]
+        patch_count = payload[34]
+        stage = _shader_kind_name(stage_raw)
 
     # Resource count immediately follows RuntimeInfo.
     resource_count = 0
-    res_pos = 4 + runtime_info_size
-    if res_pos + 4 <= len(data):
-        resource_count = struct.unpack_from("<I", data, res_pos)[0]
+    if res_pos + 4 <= payload_len:
+        resource_count = _U32_STRUCT.unpack_from(payload, res_pos)[0]
         # Sanity clamp: refuse absurd counts that would imply OOB.
         if resource_count > 1_000_000:
             resource_count = 0
@@ -785,11 +825,11 @@ def decode_psv0(payload: bytes | memoryview) -> Psv0Summary | None:
 
 def decode_rts0(payload: bytes | memoryview) -> Rts0Summary | None:
     """Decode a `RTS0` root signature v1.0 / v1.1 header summary."""
-    data = bytes(payload)
-    if len(data) < RTS0_HEADER_BYTES:
+    payload_len = len(payload)
+    if payload_len < RTS0_HEADER_BYTES:
         return None
-    version, num_params, params_off, num_samplers, sampler_off, flags = struct.unpack_from(
-        "<6I", data, 0
+    version, num_params, params_off, num_samplers, sampler_off, flags = _U32X6_STRUCT.unpack_from(
+        payload, 0
     )
     if version == 1:
         version_label = "1.0"
@@ -801,9 +841,9 @@ def decode_rts0(payload: bytes | memoryview) -> Rts0Summary | None:
         version_label = f"unknown({version})"
 
     # Bound-check offsets when non-zero / counts non-zero.
-    if num_params > 0 and (params_off < RTS0_HEADER_BYTES or params_off >= len(data)):
+    if num_params > 0 and (params_off < RTS0_HEADER_BYTES or params_off >= payload_len):
         return None
-    if num_samplers > 0 and (sampler_off < RTS0_HEADER_BYTES or sampler_off >= len(data)):
+    if num_samplers > 0 and (sampler_off < RTS0_HEADER_BYTES or sampler_off >= payload_len):
         return None
     if num_params > 100_000 or num_samplers > 100_000:
         return None
@@ -821,21 +861,20 @@ def decode_rts0(payload: bytes | memoryview) -> Rts0Summary | None:
 
 def decode_signature_chunk(fourcc: str, payload: bytes | memoryview) -> SignatureSummary | None:
     """Decode `ISG1`/`OSG1` (and legacy `ISGN`/`OSGN`) element count + semantic names."""
-    data = bytes(payload)
-    if len(data) < 8:
+    payload_len = len(payload)
+    if payload_len < 8:
         return None
-    element_count, first_element_offset = struct.unpack_from("<II", data, 0)
+    element_count, first_element_offset = _U32X2_STRUCT.unpack_from(payload, 0)
     if element_count > SIGNATURE_ELEMENT_MAX:
         return None
-    if first_element_offset < 8 or first_element_offset > len(data):
+    if first_element_offset < 8 or first_element_offset > payload_len:
         return None
 
-    elements: list[SignatureElementSummary] = []
     if element_count == 0:
         return SignatureSummary(fourcc=fourcc, element_count=0, elements=())
 
     # Infer element stride from remaining payload (24 = legacy ISGN, 32 = ISG1/OSG1).
-    remaining = len(data) - first_element_offset
+    remaining = payload_len - first_element_offset
     if remaining < element_count * 24:
         # Still report element_count even if we cannot safely enumerate names.
         return SignatureSummary(fourcc=fourcc, element_count=element_count, elements=())
@@ -847,20 +886,21 @@ def decode_signature_chunk(fourcc: str, payload: bytes | memoryview) -> Signatur
         stride = 24
         is_dxil_style = False
 
+    elements: list[SignatureElementSummary] = []
     limit = min(element_count, MAX_SEMANTIC_NAMES)
     for idx in range(limit):
         base = first_element_offset + idx * stride
-        if base + stride > len(data):
+        if base + stride > payload_len:
             break
         if is_dxil_style:
-            stream, name_off, sem_index, _sys, _comp, register = struct.unpack_from(
-                "<6I", data, base
+            stream, name_off, sem_index, _sys, _comp, register = _U32X6_STRUCT.unpack_from(
+                payload, base
             )
         else:
             stream = None
-            name_off, sem_index, _sys, _comp, register = struct.unpack_from("<5I", data, base)
+            name_off, sem_index, _sys, _comp, register = _U32X5_STRUCT.unpack_from(payload, base)
 
-        name = _read_c_string(data, name_off) or f"<unnamed:{idx}>"
+        name = _read_c_string(payload, name_off) or f"<unnamed:{idx}>"
         elements.append(
             SignatureElementSummary(
                 semantic_name=name,
@@ -882,7 +922,7 @@ def decode_signature_chunk(fourcc: str, payload: bytes | memoryview) -> Signatur
 # ---------------------------------------------------------------------------
 
 
-def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
+def parse_dxbc_container(data: bytes | bytearray | memoryview) -> DxbcContainerInfo:
     """Validate and summarize a DXBC / DXIL container.
 
     Validates `DXBC` magic, declared total size, chunk count, and the chunk
@@ -891,22 +931,23 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
     """
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError(f"expected bytes-like, got {type(data).__name__}")
-    buf = bytes(data)
+    mv = data if (isinstance(data, memoryview) and data.format == "B") else memoryview(data).cast("B")
+    buf_len = len(mv)
 
-    if len(buf) < DXBC_HEADER_BYTES:
+    if buf_len < DXBC_HEADER_BYTES:
         raise DxbcParseError(
-            f"DXBC container truncated: {len(buf)} bytes (minimum required: {DXBC_HEADER_BYTES})"
+            f"DXBC container truncated: {buf_len} bytes (minimum required: {DXBC_HEADER_BYTES})"
         )
 
     magic, digest, ver_major, ver_minor, total_size, chunk_count = DXBC_HEADER_STRUCT.unpack_from(
-        buf, 0
+        mv, 0
     )
     if magic != DXBC_MAGIC:
         raise DxbcParseError(f"invalid DXBC magic {magic!r}")
 
-    if total_size < DXBC_HEADER_BYTES or total_size > len(buf):
+    if total_size < DXBC_HEADER_BYTES or total_size > buf_len:
         raise DxbcParseError(
-            f"invalid DXBC total size {total_size} bytes (input buffer has {len(buf)} bytes)"
+            f"invalid DXBC total size {total_size} bytes (input buffer has {buf_len} bytes)"
         )
     if total_size > DXBC_MAX_CONTAINER_BYTES:
         raise DxbcParseError(f"DXBC total size {total_size} exceeds sanity bound")
@@ -921,8 +962,10 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
             f"exceeds container size {total_size}"
         )
 
-    offsets = struct.unpack_from(f"<{chunk_count}I", buf, DXBC_HEADER_BYTES)
-    container = buf[:total_size]
+    offset_struct = _CHUNK_OFFSET_STRUCTS[chunk_count]
+    assert offset_struct is not None
+    offsets = offset_struct.unpack_from(mv, DXBC_HEADER_BYTES)
+    container = mv[:total_size]
 
     chunks: list[DxbcChunkInfo] = []
     dxil: DxilProgramSummary | None = None
@@ -932,6 +975,8 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
     has_accc = False
     has_stat = False
     has_hash = False
+    has_dxil_fourcc = False
+    has_sm5_fourcc = False
     known_tag_count = 0
 
     seen_offsets: set[int] = set()
@@ -961,6 +1006,10 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
         chunks.append(DxbcChunkInfo(fourcc=tag, offset=off, size=chunk_size))
         if tag in KNOWN_DXBC_FOURCCS:
             known_tag_count += 1
+        if tag in DXIL_FOURCCS:
+            has_dxil_fourcc = True
+        elif tag in DXBC_SM5_FOURCCS:
+            has_sm5_fourcc = True
 
         payload = container[payload_start:payload_end]
         if tag == "DXIL" and dxil is None:
@@ -969,7 +1018,7 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
             psv0 = decode_psv0(payload)
         elif tag == "RTS0" and rts0 is None:
             rts0 = decode_rts0(payload)
-        elif tag in ("ISG1", "OSG1", "ISGN", "OSGN", "PSG1", "PCSG"):
+        elif tag in _SIGNATURE_FOURCCS:
             sig = decode_signature_chunk(tag, payload)
             if sig is not None:
                 signatures.append(sig)
@@ -983,10 +1032,9 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
     if known_tag_count == 0:
         raise DxbcParseError("DXBC container has no recognized FourCC tags")
 
-    tag_set = {c.fourcc for c in chunks}
-    if tag_set & DXIL_FOURCCS:
+    if has_dxil_fourcc:
         container_format = "DXIL_SM6"
-    elif tag_set & DXBC_SM5_FOURCCS:
+    elif has_sm5_fourcc:
         container_format = "DXBC_SM5"
     else:
         container_format = "DXBC"
@@ -999,7 +1047,7 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
         version_major=ver_major,
         version_minor=ver_minor,
         total_size=total_size,
-        actual_bytes=len(buf),
+        actual_bytes=buf_len,
         chunks=tuple(chunks),
         format=container_format,
         dxil=dxil,
@@ -1013,19 +1061,21 @@ def parse_dxbc_container(data: bytes) -> DxbcContainerInfo:
     )
 
 
-def try_parse_dxbc_at(
-    buf: bytes,
+def _try_parse_dxbc_view(
+    mv: memoryview,
     rel_offset: int,
     *,
     file_size: int | None = None,
+    materialize_blob: bool = True,
+    skip_blob_shas: set[str] | None = None,
 ) -> tuple[DxbcContainerInfo, bytes] | None:
-    """Validate a candidate DXBC container at `rel_offset` and return (info, blob)."""
-    buf_len = len(buf)
+    """Validate a candidate DXBC container in `mv` at `rel_offset` with zero-copy slicing."""
+    buf_len = len(mv)
     if rel_offset + DXBC_HEADER_BYTES > buf_len:
         return None
 
     magic, _digest, ver_major, ver_minor, total_size, chunk_count = DXBC_HEADER_STRUCT.unpack_from(
-        buf, rel_offset
+        mv, rel_offset
     )
     if magic != DXBC_MAGIC:
         return None
@@ -1038,18 +1088,28 @@ def try_parse_dxbc_at(
     min_valid_size = table_end + DXBC_CHUNK_HEADER_BYTES
     if total_size < min_valid_size or total_size > DXBC_MAX_CONTAINER_BYTES:
         return None
-    if file_size is not None and rel_offset + total_size > file_size and file_size == buf_len:
-        # When scanning an in-memory slice whose length == file_size, enforce bound.
-        pass
     if rel_offset + total_size > buf_len:
         return None
 
-    blob = buf[rel_offset : rel_offset + total_size]
+    container_view = mv[rel_offset : rel_offset + total_size]
     try:
-        info = parse_dxbc_container(blob)
+        info = parse_dxbc_container(container_view)
     except DxbcParseError:
         return None
-    return info, blob
+    if not materialize_blob or (skip_blob_shas is not None and info.sha256_hex in skip_blob_shas):
+        return info, b""
+    return info, bytes(container_view)
+
+
+def try_parse_dxbc_at(
+    buf: bytes | bytearray | memoryview,
+    rel_offset: int,
+    *,
+    file_size: int | None = None,
+) -> tuple[DxbcContainerInfo, bytes] | None:
+    """Validate a candidate DXBC container at `rel_offset` and return (info, blob)."""
+    mv = buf if (isinstance(buf, memoryview) and buf.format == "B") else memoryview(buf).cast("B")
+    return _try_parse_dxbc_view(mv, rel_offset, file_size=file_size, materialize_blob=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1070,7 +1130,7 @@ def _validate_chunk_params(chunk_size: int, overlap: int) -> tuple[int, int]:
 
 
 def _scan_window_for_dxbc(
-    window: bytes,
+    window: bytes | bytearray | mmap.mmap,
     *,
     window_file_offset: int,
     scan_limit: int,
@@ -1078,27 +1138,45 @@ def _scan_window_for_dxbc(
     source_path: str,
     seen_offsets: set[int],
     hits: list[tuple[ContainerHit, bytes]],
+    materialize_blobs: bool = True,
+    skip_blob_shas: set[str] | None = None,
 ) -> None:
-    if scan_limit <= 0 or not window:
+    window_len = len(window)
+    if scan_limit <= 0 or window_len == 0:
         return
 
-    pos = window.find(DXBC_MAGIC, 0, scan_limit + len(DXBC_MAGIC) - 1)
-    while pos != -1 and pos < scan_limit:
-        abs_offset = window_file_offset + pos
-        if abs_offset not in seen_offsets:
-            parsed = try_parse_dxbc_at(window, pos, file_size=file_size)
-            if parsed is not None:
-                info, blob = parsed
-                # When window is a sliding overlap view, ensure total_size fits.
-                if pos + info.total_size <= len(window):
-                    seen_offsets.add(abs_offset)
-                    hits.append(
-                        (
-                            ContainerHit(offset=abs_offset, info=info, source_path=source_path),
-                            blob,
+    search_end = min(window_len, scan_limit + len(DXBC_MAGIC) - 1)
+    pos = window.find(DXBC_MAGIC, 0, search_end)
+    if pos == -1:
+        return
+
+    mv = memoryview(window).cast("B")
+    try:
+        while pos != -1 and pos < scan_limit:
+            abs_offset = window_file_offset + pos
+            if abs_offset not in seen_offsets:
+                parsed = _try_parse_dxbc_view(
+                    mv,
+                    pos,
+                    file_size=file_size,
+                    materialize_blob=materialize_blobs,
+                    skip_blob_shas=skip_blob_shas,
+                )
+                if parsed is not None:
+                    info, blob = parsed
+                    if pos + info.total_size <= window_len:
+                        seen_offsets.add(abs_offset)
+                        if skip_blob_shas is not None and blob:
+                            skip_blob_shas.add(info.sha256_hex)
+                        hits.append(
+                            (
+                                ContainerHit(offset=abs_offset, info=info, source_path=source_path),
+                                blob,
+                            )
                         )
-                    )
-        pos = window.find(DXBC_MAGIC, pos + 1, scan_limit + len(DXBC_MAGIC) - 1)
+            pos = window.find(DXBC_MAGIC, pos + 1, search_end)
+    finally:
+        mv.release()
 
 
 def scan_bytes_for_dxbc(
@@ -1118,8 +1196,7 @@ def scan_bytes_for_dxbc(
         raise ValueError(f"max_bytes must be a positive integer or None, got {max_bytes!r}")
 
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
-    view = memoryview(data)
-    total_len = len(view)
+    total_len = len(data)
     limit = total_len if max_bytes is None else min(total_len, max_bytes)
 
     hits: list[tuple[ContainerHit, bytes]] = []
@@ -1127,13 +1204,12 @@ def scan_bytes_for_dxbc(
     if limit == 0:
         return hits
 
-    # For small buffers, parse in one shot to avoid overlap edge cases.
-    if limit <= chunk_size + overlap:
-        window = bytes(view[:limit])
+    # Zero-copy direct scan when `data` supports C-level `.find()` directly.
+    if isinstance(data, (bytes, bytearray)):
         _scan_window_for_dxbc(
-            window,
+            data if limit == total_len else data[:limit],
             window_file_offset=0,
-            scan_limit=len(window),
+            scan_limit=limit,
             file_size=total_len,
             source_path=source_path,
             seen_offsets=seen,
@@ -1141,33 +1217,51 @@ def scan_bytes_for_dxbc(
         )
         return hits
 
-    tail = b""
-    window_file_offset = 0
-    cursor = 0
-    while cursor < limit:
-        end = min(cursor + chunk_size, limit)
-        chunk = bytes(view[cursor:end])
-        cursor = end
-        is_final = cursor >= limit
-        window = tail + chunk if tail else chunk
-        scan_limit = len(window) if is_final else max(0, len(window) - overlap)
-        _scan_window_for_dxbc(
-            window,
-            window_file_offset=window_file_offset,
-            scan_limit=scan_limit,
-            file_size=total_len,
-            source_path=source_path,
-            seen_offsets=seen,
-            hits=hits,
-        )
-        if is_final:
-            break
-        if overlap > 0:
-            tail = window[scan_limit:]
-            window_file_offset += scan_limit
-        else:
-            tail = b""
-            window_file_offset += len(window)
+    view = memoryview(data).cast("B")
+    try:
+        # For small buffers, parse in one shot to avoid overlap edge cases.
+        if limit <= chunk_size + overlap:
+            window = bytes(view[:limit])
+            _scan_window_for_dxbc(
+                window,
+                window_file_offset=0,
+                scan_limit=len(window),
+                file_size=total_len,
+                source_path=source_path,
+                seen_offsets=seen,
+                hits=hits,
+            )
+            return hits
+
+        tail = b""
+        window_file_offset = 0
+        cursor = 0
+        while cursor < limit:
+            end = min(cursor + chunk_size, limit)
+            chunk = bytes(view[cursor:end])
+            cursor = end
+            is_final = cursor >= limit
+            window = tail + chunk if tail else chunk
+            scan_limit = len(window) if is_final else max(0, len(window) - overlap)
+            _scan_window_for_dxbc(
+                window,
+                window_file_offset=window_file_offset,
+                scan_limit=scan_limit,
+                file_size=total_len,
+                source_path=source_path,
+                seen_offsets=seen,
+                hits=hits,
+            )
+            if is_final:
+                break
+            if overlap > 0:
+                tail = window[scan_limit:]
+                window_file_offset += scan_limit
+            else:
+                tail = b""
+                window_file_offset += len(window)
+    finally:
+        view.release()
     return hits
 
 
@@ -1178,11 +1272,14 @@ def scan_file_for_dxbc(
     max_bytes: int | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
     overlap: int = DEFAULT_OVERLAP_BYTES,
+    _rel_label: str | None = None,
+    _materialize_blobs: bool = True,
+    _skip_blob_shas: set[str] | None = None,
 ) -> tuple[FileExtractResult, list[tuple[ContainerHit, bytes]]]:
-    """Stream-scan a single file for DXBC/DXIL containers."""
+    """Stream-scan a single file for DXBC/DXIL containers (using mmap when available)."""
     file_path = Path(path)
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
-    rel_label = sanitize_relative_path(file_path, base_dir)
+    rel_label = _rel_label if _rel_label is not None else sanitize_relative_path(file_path, base_dir)
 
     try:
         st = file_path.stat()
@@ -1202,49 +1299,93 @@ def scan_file_for_dxbc(
     hits: list[tuple[ContainerHit, bytes]] = []
     seen: set[int] = set()
     bytes_scanned = 0
-    tail = b""
-    window_file_offset = 0
+
+    if file_size == 0:
+        return (
+            FileExtractResult(
+                path=rel_label,
+                file_size=0,
+                bytes_scanned=0,
+                truncated=False,
+                containers=(),
+            ),
+            hits,
+        )
+
+    target_scan_bytes = file_size if max_bytes is None else min(file_size, max_bytes)
 
     try:
         with file_path.open("rb") as fp:
-            while True:
-                if max_bytes is not None:
-                    remaining = max_bytes - bytes_scanned
-                    if remaining <= 0:
+            used_mmap = False
+            if target_scan_bytes > 0:
+                map_length = 0 if target_scan_bytes == file_size else target_scan_bytes
+                try:
+                    mm = mmap.mmap(fp.fileno(), map_length, access=mmap.ACCESS_READ)
+                except (OSError, ValueError, OverflowError):
+                    mm = None
+                if mm is not None:
+                    used_mmap = True
+                    try:
+                        mapped_len = len(mm)
+                        scan_len = min(mapped_len, target_scan_bytes)
+                        bytes_scanned = scan_len
+                        _scan_window_for_dxbc(
+                            mm,
+                            window_file_offset=0,
+                            scan_limit=scan_len,
+                            file_size=file_size,
+                            source_path=rel_label,
+                            seen_offsets=seen,
+                            hits=hits,
+                            materialize_blobs=_materialize_blobs,
+                            skip_blob_shas=_skip_blob_shas,
+                        )
+                    finally:
+                        mm.close()
+
+            if not used_mmap:
+                tail = b""
+                window_file_offset = 0
+                while True:
+                    if max_bytes is not None:
+                        remaining = max_bytes - bytes_scanned
+                        if remaining <= 0:
+                            break
+                        to_read = min(chunk_size, remaining)
+                    else:
+                        to_read = chunk_size
+
+                    chunk = fp.read(to_read)
+                    bytes_scanned += len(chunk)
+                    reached_limit = max_bytes is not None and bytes_scanned >= max_bytes
+                    eof = len(chunk) < to_read
+                    is_final = eof or reached_limit
+
+                    window = tail + chunk if tail else chunk
+                    if not window:
                         break
-                    to_read = min(chunk_size, remaining)
-                else:
-                    to_read = chunk_size
 
-                chunk = fp.read(to_read)
-                bytes_scanned += len(chunk)
-                reached_limit = max_bytes is not None and bytes_scanned >= max_bytes
-                eof = len(chunk) < to_read
-                is_final = eof or reached_limit
+                    scan_limit = len(window) if is_final else max(0, len(window) - overlap)
+                    _scan_window_for_dxbc(
+                        window,
+                        window_file_offset=window_file_offset,
+                        scan_limit=scan_limit,
+                        file_size=file_size,
+                        source_path=rel_label,
+                        seen_offsets=seen,
+                        hits=hits,
+                        materialize_blobs=_materialize_blobs,
+                        skip_blob_shas=_skip_blob_shas,
+                    )
 
-                window = tail + chunk if tail else chunk
-                if not window:
-                    break
-
-                scan_limit = len(window) if is_final else max(0, len(window) - overlap)
-                _scan_window_for_dxbc(
-                    window,
-                    window_file_offset=window_file_offset,
-                    scan_limit=scan_limit,
-                    file_size=file_size,
-                    source_path=rel_label,
-                    seen_offsets=seen,
-                    hits=hits,
-                )
-
-                if is_final:
-                    break
-                if overlap > 0:
-                    tail = window[scan_limit:]
-                    window_file_offset += scan_limit
-                else:
-                    tail = b""
-                    window_file_offset += len(window)
+                    if is_final:
+                        break
+                    if overlap > 0:
+                        tail = window[scan_limit:]
+                        window_file_offset += scan_limit
+                    else:
+                        tail = b""
+                        window_file_offset += len(window)
     except OSError as exc:
         return (
             FileExtractResult(
@@ -1292,6 +1433,49 @@ def _aggregate_counts(
     )
 
 
+def _write_or_verify_blob(
+    destination: Path,
+    sha: str,
+    hit: ContainerHit,
+    blob: bytes,
+) -> dict[str, Any]:
+    """Write a deduplicated container blob unless an identical file already exists."""
+    filename = hit.info.corpus_filename()
+    out_path = destination / filename
+    status = "written"
+    blob_len = len(blob)
+
+    # Fast-path: skip full read/hash if existing file size differs.
+    try:
+        st = out_path.stat()
+        if st.st_size == blob_len:
+            with out_path.open("rb") as existing_fp:
+                existing_sha = hashlib.file_digest(existing_fp, "sha256").hexdigest()
+            if existing_sha == sha:
+                status = "already_present"
+    except OSError:
+        pass
+
+    if status == "written":
+        out_path.write_bytes(blob)
+
+    return {
+        "filename": filename,
+        "sha256": sha,
+        "size": blob_len,
+        "format": hit.info.format,
+        "shader_kind": hit.info.shader_kind,
+        "shader_model": (
+            f"{hit.info.sm_major}.{hit.info.sm_minor}"
+            if hit.info.sm_major is not None
+            else None
+        ),
+        "has_accc": hit.info.has_accc,
+        "fourccs": list(hit.info.fourccs),
+        "status": status,
+    }
+
+
 def extract_corpus(
     target: str | Path,
     *,
@@ -1318,20 +1502,23 @@ def extract_corpus(
     if target_path.is_dir():
         target_kind = "directory"
         label = sanitize_source_label(target_label if target_label is not None else target_path)
-        base_dir = target_path
-        discovered: list[Path] = []
+        base_dir: Path | None = target_path
+        resolved_base = target_path.resolve()
+        discovered_labeled: list[tuple[str, Path]] = []
         for dirpath, dirnames, filenames in os.walk(target_path):
             dirnames.sort()
             filenames.sort()
             base = Path(dirpath)
             for fname in filenames:
-                discovered.append(base / fname)
-        discovered.sort(key=lambda p: sanitize_relative_path(p, base_dir))
+                fpath = base / fname
+                rel = sanitize_relative_path(fpath, base_dir, _resolved_base=resolved_base)
+                discovered_labeled.append((rel, fpath))
+        discovered_labeled.sort(key=lambda item: item[0])
     elif target_path.is_file():
         target_kind = "file"
         label = sanitize_source_label(target_label if target_label is not None else target_path)
         base_dir = None
-        discovered = [target_path]
+        discovered_labeled = [(sanitize_source_label(target_path), target_path)]
     else:
         raise FileNotFoundError(f"target does not exist: {sanitize_source_label(target_path)}")
 
@@ -1344,16 +1531,28 @@ def extract_corpus(
         out_dir_label=out_dir_label,
     )
 
-    all_hits: list[tuple[ContainerHit, bytes]] = []
-    file_results: list[FileExtractResult] = []
+    if write_enabled and destination is not None:
+        destination.mkdir(parents=True, exist_ok=True)
 
-    for fpath in discovered:
+    file_results: list[FileExtractResult] = []
+    format_counts: Counter[str] = Counter()
+    kind_counts: Counter[str] = Counter()
+    fourcc_counts: Counter[str] = Counter()
+    seen_shas: set[str] = set()
+    written_shas: set[str] = set()
+    written: list[dict[str, Any]] = []
+    containers_found = 0
+
+    for rel_label, fpath in discovered_labeled:
         fres, hits = scan_file_for_dxbc(
             fpath,
             base_dir=base_dir,
             max_bytes=max_bytes_per_file,
             chunk_size=chunk_size,
             overlap=overlap,
+            _rel_label=rel_label,
+            _materialize_blobs=write_enabled,
+            _skip_blob_shas=written_shas if write_enabled else None,
         )
         file_results.append(fres)
         report.files_scanned += 1
@@ -1363,74 +1562,29 @@ def extract_corpus(
             report.files_errored += 1
         if fres.containers:
             report.files_with_containers += 1
-            all_hits.extend(hits)
+            for hit, blob in hits:
+                containers_found += 1
+                info = hit.info
+                format_counts[info.format] += 1
+                kind_counts[info.shader_kind or "unknown"] += 1
+                for tag in info.fourccs:
+                    fourcc_counts[tag] += 1
+                sha = info.sha256_hex
+                if sha not in seen_shas:
+                    seen_shas.add(sha)
+                    if write_enabled and destination is not None:
+                        written.append(_write_or_verify_blob(destination, sha, hit, blob))
 
-    report.containers_found = len(all_hits)
+    report.containers_found = containers_found
     report.files = file_results
-    fmt, kinds, fourccs = _aggregate_counts(all_hits)
-    report.format_counts = fmt
-    report.kind_counts = kinds
-    report.fourcc_counts = fourccs
-
-    # Deduplicate by SHA-256 of the exact container blob.
-    unique: dict[str, tuple[ContainerHit, bytes]] = {}
-    for hit, blob in all_hits:
-        key = hit.info.sha256_hex
-        if key not in unique:
-            unique[key] = (hit, blob)
-    report.containers_unique = len(unique)
-    report.containers_deduplicated = report.containers_found - report.containers_unique
+    report.format_counts = dict(sorted(format_counts.items()))
+    report.kind_counts = dict(sorted(kind_counts.items()))
+    report.fourcc_counts = dict(sorted(fourcc_counts.items()))
+    report.containers_unique = len(seen_shas)
+    report.containers_deduplicated = containers_found - report.containers_unique
 
     if write_enabled and destination is not None:
-        destination.mkdir(parents=True, exist_ok=True)
-        written: list[dict[str, Any]] = []
-        for sha, (hit, blob) in sorted(unique.items()):
-            filename = hit.info.corpus_filename()
-            out_path = destination / filename
-            # Skip rewrite if identical content already present.
-            if out_path.is_file():
-                try:
-                    existing = out_path.read_bytes()
-                    if hashlib.sha256(existing).hexdigest() == sha:
-                        written.append(
-                            {
-                                "filename": filename,
-                                "sha256": sha,
-                                "size": len(blob),
-                                "format": hit.info.format,
-                                "shader_kind": hit.info.shader_kind,
-                                "shader_model": (
-                                    f"{hit.info.sm_major}.{hit.info.sm_minor}"
-                                    if hit.info.sm_major is not None
-                                    else None
-                                ),
-                                "has_accc": hit.info.has_accc,
-                                "fourccs": list(hit.info.fourccs),
-                                "status": "already_present",
-                            }
-                        )
-                        continue
-                except OSError:
-                    pass
-            out_path.write_bytes(blob)
-            written.append(
-                {
-                    "filename": filename,
-                    "sha256": sha,
-                    "size": len(blob),
-                    "format": hit.info.format,
-                    "shader_kind": hit.info.shader_kind,
-                    "shader_model": (
-                        f"{hit.info.sm_major}.{hit.info.sm_minor}"
-                        if hit.info.sm_major is not None
-                        else None
-                    ),
-                    "has_accc": hit.info.has_accc,
-                    "fourccs": list(hit.info.fourccs),
-                    "status": "written",
-                }
-            )
-
+        written.sort(key=lambda entry: entry["sha256"])
         report.containers_written = sum(1 for w in written if w["status"] == "written")
         report.written_blobs = written
 

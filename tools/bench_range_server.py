@@ -26,6 +26,7 @@ import http.client
 from http import HTTPStatus
 from http.server import ThreadingHTTPServer
 import importlib.util
+import itertools
 import json
 import math
 from pathlib import Path
@@ -62,6 +63,10 @@ REQUIRED_ISOLATION_HEADERS: dict[str, str] = {
     "cross-origin-resource-policy": "same-origin",
     "accept-ranges": "bytes",
 }
+
+_DRAIN_BUF_BYTES = 256 * 1024  # Reusable per-worker scratch buffer for zero-alloc body draining
+_SERVE_LOCAL_CACHE: dict[Path, Any] = {}
+_SERVE_LOCAL_CACHE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -101,7 +106,7 @@ class BenchmarkResult:
         }
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class BootRangeRequest:
     """One scheduled byte-range read belonging to a specific parallel HTTP/1.1 lane."""
 
@@ -233,11 +238,82 @@ def compute_percentiles(samples_ms: Sequence[float]) -> dict[str, float]:
 
 def validate_isolation_headers(headers: Mapping[str, str]) -> bool:
     """Verify COOP, COEP, CORP, and Accept-Ranges headers (case-insensitive names)."""
-    normalized = {k.lower(): v.strip().lower() for k, v in headers.items()}
-    for name, expected in REQUIRED_ISOLATION_HEADERS.items():
-        if normalized.get(name) != expected:
-            return False
-    return True
+    coop: str | None = None
+    coep: str | None = None
+    corp: str | None = None
+    accept_ranges: str | None = None
+    for k, v in headers.items():
+        kl = k.lower()
+        if kl == "cross-origin-opener-policy":
+            coop = v
+        elif kl == "cross-origin-embedder-policy":
+            coep = v
+        elif kl == "cross-origin-resource-policy":
+            corp = v
+        elif kl == "accept-ranges":
+            accept_ranges = v
+    return (
+        coop is not None
+        and coop.strip().lower() == "same-origin"
+        and coep is not None
+        and coep.strip().lower() == "require-corp"
+        and corp is not None
+        and corp.strip().lower() == "same-origin"
+        and accept_ranges is not None
+        and accept_ranges.strip().lower() == "bytes"
+    )
+
+
+def _inspect_response_headers(
+    resp: http.client.HTTPResponse,
+) -> tuple[bool, str | None, str]:
+    """Single-pass, zero-dict inspection of isolation headers, ETag, and Content-Range."""
+    coop: str | None = None
+    coep: str | None = None
+    corp: str | None = None
+    accept_ranges: str | None = None
+    etag: str | None = None
+    content_range = ""
+    for k, v in resp.headers.items():
+        kl = k.lower()
+        if kl == "cross-origin-opener-policy":
+            coop = v
+        elif kl == "cross-origin-embedder-policy":
+            coep = v
+        elif kl == "cross-origin-resource-policy":
+            corp = v
+        elif kl == "accept-ranges":
+            accept_ranges = v
+        elif kl == "etag":
+            etag = v
+        elif kl == "content-range":
+            content_range = v
+    headers_ok = (
+        coop is not None
+        and coop.strip().lower() == "same-origin"
+        and coep is not None
+        and coep.strip().lower() == "require-corp"
+        and corp is not None
+        and corp.strip().lower() == "same-origin"
+        and accept_ranges is not None
+        and accept_ranges.strip().lower() == "bytes"
+    )
+    return headers_ok, etag, content_range.strip() if content_range else ""
+
+
+def _drain_response(resp: http.client.HTTPResponse, scratch_mv: memoryview) -> int:
+    """Drain an HTTP response body into a reusable scratch buffer and return byte count."""
+    readinto = resp.readinto
+    isclosed = resp.isclosed
+    total = 0
+    while True:
+        n = readinto(scratch_mv)
+        if not n:
+            break
+        total += n
+        if isclosed():
+            break
+    return total
 
 
 def plan_range_offsets(
@@ -365,13 +441,20 @@ def load_serve_local_module(repo_root: Path = DEFAULT_REPO_ROOT) -> Any:
     if not server_file.is_file():
         raise FileNotFoundError("server/serve_local.py not found")
 
-    spec = importlib.util.spec_from_file_location("_playgta6_bench_serve_local", server_file)
-    if spec is None or spec.loader is None:
-        raise ImportError("failed to create module spec for server/serve_local.py")
+    cache_key = server_file.resolve()
+    with _SERVE_LOCAL_CACHE_LOCK:
+        cached = _SERVE_LOCAL_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
 
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+        spec = importlib.util.spec_from_file_location("_playgta6_bench_serve_local", server_file)
+        if spec is None or spec.loader is None:
+            raise ImportError("failed to create module spec for server/serve_local.py")
+
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _SERVE_LOCAL_CACHE[cache_key] = module
+        return module
 
 
 def _write_deterministic_payload(target: Path, file_bytes: int, seed: int) -> None:
@@ -386,7 +469,7 @@ def _write_deterministic_payload(target: Path, file_bytes: int, seed: int) -> No
             remaining -= size
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _ParsedTarget:
     scheme: str
     host: str
@@ -640,7 +723,7 @@ def _probe_if_match_mismatch(
         conn.close()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _RangeOutcome:
     ok: bool
     bytes_read: int
@@ -655,19 +738,24 @@ def _execute_range_request(
     start: int,
     end: int,
     expected_file_size: int,
+    *,
+    scratch_mv: memoryview | None = None,
 ) -> _RangeOutcome:
     expected_len = end - start + 1
     req_headers = {"Range": f"bytes={start}-{end}"}
     expected_prefix = f"bytes {start}-{end}/"
+    mv = scratch_mv if scratch_mv is not None else memoryview(bytearray(min(expected_len, _DRAIN_BUF_BYTES)))
+    perf_counter = time.perf_counter
+    partial_status = HTTPStatus.PARTIAL_CONTENT
 
     for attempt in range(2):
         conn = pool.get() if attempt == 0 else pool.reset()
-        t0 = time.perf_counter()
+        t0 = perf_counter()
         try:
             conn.request("GET", target.request_path, headers=req_headers)
             resp = conn.getresponse()
-            body = resp.read()
-            latency_ms = (time.perf_counter() - t0) * 1000.0
+            bytes_read = _drain_response(resp, mv)
+            latency_ms = (perf_counter() - t0) * 1000.0
         except (http.client.HTTPException, OSError):
             if attempt == 0:
                 continue
@@ -679,20 +767,13 @@ def _execute_range_request(
                 etag=None,
             )
 
-        headers = dict(resp.getheaders())
-        headers_lower = {k.lower(): v for k, v in headers.items()}
-        headers_ok = validate_isolation_headers(headers)
-        etag = headers_lower.get("etag")
-        content_range = headers_lower.get("content-range", "").strip()
-        range_matches = (
-            content_range == f"bytes {start}-{end}/{expected_file_size}"
-            or content_range.startswith(expected_prefix)
-        )
+        headers_ok, etag, content_range = _inspect_response_headers(resp)
+        range_matches = content_range.startswith(expected_prefix)
 
-        if resp.status == HTTPStatus.PARTIAL_CONTENT and len(body) == expected_len and range_matches:
+        if resp.status == partial_status and bytes_read == expected_len and range_matches:
             return _RangeOutcome(
                 ok=True,
-                bytes_read=len(body),
+                bytes_read=bytes_read,
                 latency_ms=latency_ms,
                 headers_ok=headers_ok,
                 etag=etag,
@@ -706,6 +787,92 @@ def _execute_range_request(
         )
 
     return _RangeOutcome(ok=False, bytes_read=0, latency_ms=0.0, headers_ok=False, etag=None)
+
+
+def _run_range_worker(
+    specs: Sequence[tuple[int, str, str]],
+    next_index: Any,
+    target: _ParsedTarget,
+    timeout: float,
+    scratch_size: int,
+) -> list[_RangeOutcome]:
+    """Pull pre-formatted Range specs from a shared counter on one persistent HTTP/1.1 connection."""
+    outcomes: list[_RangeOutcome] = []
+    conn: http.client.HTTPConnection | None = None
+    scratch = bytearray(scratch_size)
+    scratch_mv = memoryview(scratch)
+    req_headers: dict[str, str] = {"Range": ""}
+    request_path = target.request_path
+    perf_counter = time.perf_counter
+    partial_status = HTTPStatus.PARTIAL_CONTENT
+    total_specs = len(specs)
+
+    try:
+        while True:
+            idx = next(next_index)
+            if idx >= total_specs:
+                break
+            expected_len, range_hdr, expected_prefix = specs[idx]
+            req_headers["Range"] = range_hdr
+
+            outcome: _RangeOutcome | None = None
+            for attempt in range(2):
+                if conn is None:
+                    conn = _open_connection(target, timeout)
+                t0 = perf_counter()
+                try:
+                    conn.request("GET", request_path, headers=req_headers)
+                    resp = conn.getresponse()
+                    bytes_read = _drain_response(resp, scratch_mv)
+                    latency_ms = (perf_counter() - t0) * 1000.0
+                except (http.client.HTTPException, OSError):
+                    _close_connection_quietly(conn)
+                    conn = None
+                    if attempt == 0:
+                        continue
+                    outcome = _RangeOutcome(
+                        ok=False,
+                        bytes_read=0,
+                        latency_ms=0.0,
+                        headers_ok=False,
+                        etag=None,
+                    )
+                    break
+
+                headers_ok, etag, content_range = _inspect_response_headers(resp)
+                if resp.will_close:
+                    _close_connection_quietly(conn)
+                    conn = None
+
+                if (
+                    resp.status == partial_status
+                    and bytes_read == expected_len
+                    and content_range.startswith(expected_prefix)
+                ):
+                    outcome = _RangeOutcome(
+                        ok=True,
+                        bytes_read=bytes_read,
+                        latency_ms=latency_ms,
+                        headers_ok=headers_ok,
+                        etag=etag,
+                    )
+                else:
+                    outcome = _RangeOutcome(
+                        ok=False,
+                        bytes_read=0,
+                        latency_ms=latency_ms,
+                        headers_ok=headers_ok,
+                        etag=etag,
+                    )
+                break
+
+            assert outcome is not None
+            outcomes.append(outcome)
+    finally:
+        scratch_mv.release()
+        _close_connection_quietly(conn)
+
+    return outcomes
 
 
 def run_benchmark(
@@ -735,29 +902,34 @@ def run_benchmark(
         num_requests=num_requests,
         seed=seed,
     )
-
-    pool = _ThreadLocalConnections(target, timeout)
+    # Pre-format headers and prefixes outside the timed benchmark window.
+    planned_specs = [
+        (end - start + 1, f"bytes={start}-{end}", f"bytes {start}-{end}/")
+        for start, end in planned_ranges
+    ]
+    scratch_size = max(1, min(chunk_bytes, file_size, _DRAIN_BUF_BYTES))
+    worker_count = min(concurrency, num_requests)
+    next_index = itertools.count()
     outcomes: list[_RangeOutcome] = []
 
     batch_start = time.perf_counter()
-    try:
-        worker_count = min(concurrency, num_requests)
+    if worker_count == 1:
+        outcomes = _run_range_worker(planned_specs, next_index, target, timeout, scratch_size)
+    else:
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = [
                 executor.submit(
-                    _execute_range_request,
-                    pool,
+                    _run_range_worker,
+                    planned_specs,
+                    next_index,
                     target,
-                    start,
-                    end,
-                    file_size,
+                    timeout,
+                    scratch_size,
                 )
-                for start, end in planned_ranges
+                for _ in range(worker_count)
             ]
             for fut in futures:
-                outcomes.append(fut.result())
-    finally:
-        pool.close_all()
+                outcomes.extend(fut.result())
     elapsed_sec = max(time.perf_counter() - batch_start, 1e-9)
 
     successful = 0
@@ -863,7 +1035,7 @@ def run_self_test(
             server_thread.join(timeout=3.0)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _BootRangeOutcome:
     kind: str
     ok: bool
@@ -896,26 +1068,48 @@ def _execute_lane_worker(
     start_barrier: threading.Barrier | None,
 ) -> list[_BootRangeOutcome]:
     """Execute one lane's sequential Range requests over a persistent (or per-request) socket."""
+    # Pre-format request headers/prefixes and allocate one reusable scratch buffer
+    # before releasing the start barrier so Python-side setup never skews measurements.
+    max_req_len = 1
+    req_specs: list[tuple[str, int, str, str]] = []
+    for req in lane_requests:
+        expected_len = req.end - req.start + 1
+        if expected_len > max_req_len:
+            max_req_len = expected_len
+        req_specs.append(
+            (
+                req.kind,
+                expected_len,
+                f"bytes={req.start}-{req.end}",
+                f"bytes {req.start}-{req.end}/",
+            )
+        )
+
+    scratch = bytearray(min(max_req_len, _DRAIN_BUF_BYTES))
+    scratch_mv = memoryview(scratch)
+    req_headers: dict[str, str] = {
+        "Range": "",
+        "Connection": "keep-alive" if keep_alive else "close",
+    }
+    if verify_etag and expected_etag:
+        req_headers["If-Match"] = expected_etag
+
+    outcomes: list[_BootRangeOutcome] = []
+    conn: http.client.HTTPConnection | None = None
+    strong_expected_etag = _is_strong_etag(expected_etag)
+    request_path = target.request_path
+    perf_counter = time.perf_counter
+    partial_status = HTTPStatus.PARTIAL_CONTENT
+
     if start_barrier is not None:
         try:
             start_barrier.wait()
         except threading.BrokenBarrierError:
             pass
 
-    outcomes: list[_BootRangeOutcome] = []
-    conn: http.client.HTTPConnection | None = None
-    strong_expected_etag = _is_strong_etag(expected_etag)
-
     try:
-        for req in lane_requests:
-            expected_len = req.end - req.start + 1
-            expected_prefix = f"bytes {req.start}-{req.end}/"
-            req_headers: dict[str, str] = {
-                "Range": f"bytes={req.start}-{req.end}",
-                "Connection": "keep-alive" if keep_alive else "close",
-            }
-            if verify_etag and expected_etag:
-                req_headers["If-Match"] = expected_etag
+        for req_kind, expected_len, range_hdr, expected_prefix in req_specs:
+            req_headers["Range"] = range_hdr
 
             outcome: _BootRangeOutcome | None = None
             for attempt in range(2):
@@ -925,19 +1119,19 @@ def _execute_lane_worker(
                 else:
                     reused_socket = conn.sock is not None
 
-                t0 = time.perf_counter()
+                t0 = perf_counter()
                 try:
-                    conn.request("GET", target.request_path, headers=req_headers)
+                    conn.request("GET", request_path, headers=req_headers)
                     resp = conn.getresponse()
-                    body = resp.read()
-                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    bytes_read = _drain_response(resp, scratch_mv)
+                    latency_ms = (perf_counter() - t0) * 1000.0
                 except (http.client.HTTPException, OSError):
                     _close_connection_quietly(conn)
                     conn = None
                     if attempt == 0 and (reused_socket or keep_alive):
                         continue
                     outcome = _BootRangeOutcome(
-                        kind=req.kind,
+                        kind=req_kind,
                         ok=False,
                         bytes_read=0,
                         latency_ms=0.0,
@@ -947,30 +1141,22 @@ def _execute_lane_worker(
                     )
                     break
 
-                headers = dict(resp.getheaders())
-                headers_lower = {k.lower(): v for k, v in headers.items()}
-                headers_ok = validate_isolation_headers(headers)
-                resp_etag = headers_lower.get("etag")
-                content_range = headers_lower.get("content-range", "").strip()
-                range_matches = (
-                    content_range == f"bytes {req.start}-{req.end}/{file_size}"
-                    or content_range.startswith(expected_prefix)
-                )
+                headers_ok, resp_etag, content_range = _inspect_response_headers(resp)
 
                 if not keep_alive or resp.will_close:
                     _close_connection_quietly(conn)
                     conn = None
 
                 range_ok = (
-                    resp.status == HTTPStatus.PARTIAL_CONTENT
-                    and len(body) == expected_len
-                    and range_matches
+                    resp.status == partial_status
+                    and bytes_read == expected_len
+                    and content_range.startswith(expected_prefix)
                 )
                 if verify_etag:
                     etag_ok = (
                         strong_expected_etag
-                        and _is_strong_etag(resp_etag)
                         and resp_etag == expected_etag
+                        and _is_strong_etag(resp_etag)
                     )
                     ok = range_ok and etag_ok
                     etag_validated = ok
@@ -979,9 +1165,9 @@ def _execute_lane_worker(
                     etag_validated = False
 
                 outcome = _BootRangeOutcome(
-                    kind=req.kind,
+                    kind=req_kind,
                     ok=ok,
-                    bytes_read=len(body) if ok else 0,
+                    bytes_read=bytes_read if ok else 0,
                     latency_ms=latency_ms,
                     headers_ok=headers_ok,
                     etag=resp_etag,
@@ -992,6 +1178,7 @@ def _execute_lane_worker(
             assert outcome is not None
             outcomes.append(outcome)
     finally:
+        scratch_mv.release()
         _close_connection_quietly(conn)
 
     return outcomes

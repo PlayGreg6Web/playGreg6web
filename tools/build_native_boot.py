@@ -60,10 +60,12 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import functools
 import hashlib
 import inspect
 import json
 import os
+import re
 import secrets
 import shutil
 import socket
@@ -150,6 +152,18 @@ NATIVE_SWIZZLE_IR = (
 )
 
 
+_RETARGET_LINE_RE = re.compile(
+    r"^(?:target (?:datalayout|triple) = |attributes #0 = |@[^\r\n]*? = linkonce_odr )[^\r\n]*(?:\r?\n|$)",
+    re.MULTILINE,
+)
+_RETARGET_SWIZZLE_LINE_RE = re.compile(
+    r"^(?:(?:target (?:datalayout|triple) = |attributes #0 = |@[^\r\n]*? = linkonce_odr )[^\r\n]*|[^\r\n]*@llvm\.wasm\.swizzle\([^\r\n]*)(?:\r?\n|$)",
+    re.MULTILINE,
+)
+_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{64}$")
+_HOSTNAME = socket.gethostname()
+
+
 def _linkonce_global_with_comdat(body: str) -> str | None:
     """`@x = linkonce_odr ...` globals get their own COMDAT (COFF cannot merge them otherwise)."""
     if not body.startswith("@") or " = " not in body:
@@ -166,28 +180,28 @@ def retarget_ir(text: str, triple: str, cpu: str) -> str:
     """Rewrites the target lines of a lifted module (mirrors `LiftTarget::retarget`, including
     the native replacement of the wasm-only `llvm.wasm.swizzle` intrinsic)."""
     swizzle = WASM_SWIZZLE_CALL in text
-    out: list[str] = []
-    for line in text.splitlines(keepends=True):
-        body = line.rstrip("\r\n")
-        if body.startswith("target datalayout = "):
-            continue
-        if swizzle and WASM_SWIZZLE_CALL in body:
-            if body.startswith("declare "):
-                out.append(NATIVE_SWIZZLE_IR)
-            else:
-                out.append(line.replace(WASM_SWIZZLE_CALL, NATIVE_SWIZZLE_CALL))
-            continue
-        comdat = _linkonce_global_with_comdat(body)
-        if comdat is not None:
-            out.append(comdat)
-            continue
-        if body.startswith("target triple = "):
-            out.append(f'target triple = "{triple}"\n')
-        elif body.startswith("attributes #0 = "):
-            out.append(f'attributes #0 = {{ uwtable "target-cpu"="{cpu}" }}\n')
-        else:
-            out.append(line)
-    return "".join(out)
+    triple_line = f'target triple = "{triple}"\n'
+    attr_line = f'attributes #0 = {{ uwtable "target-cpu"="{cpu}" }}\n'
+    pattern = _RETARGET_SWIZZLE_LINE_RE if swizzle else _RETARGET_LINE_RE
+
+    def _replace(match: re.Match[str]) -> str:
+        line = match.group(0)
+        if line.startswith("target datalayout = "):
+            return ""
+        if swizzle and WASM_SWIZZLE_CALL in line:
+            if line.startswith("declare "):
+                return NATIVE_SWIZZLE_IR
+            return line.replace(WASM_SWIZZLE_CALL, NATIVE_SWIZZLE_CALL)
+        if line.startswith("@"):
+            comdat = _linkonce_global_with_comdat(line.rstrip("\r\n"))
+            return comdat if comdat is not None else line
+        if line.startswith("target triple = "):
+            return triple_line
+        if line.startswith("attributes #0 = "):
+            return attr_line
+        return line
+
+    return pattern.sub(_replace, text)
 
 
 # ---------------------------------------------------------------------------
@@ -277,32 +291,44 @@ def _exe(name: str) -> str:
     return name + (".exe" if sys.platform == "win32" else "")
 
 
+def _try_llvm_dir(directory: Path, runner: CommandRunner) -> LlvmTools | None:
+    opt = directory / _exe("opt")
+    llc = directory / _exe("llc")
+    if opt.is_file() and llc.is_file():
+        res = runner([str(llc), "--version"], None)
+        version = next(
+            (l.strip() for l in res.stdout.splitlines() if "version" in l.lower()), "unknown"
+        )
+        return LlvmTools(opt, llc, version)
+    return None
+
+
 def find_llvm_tools(llvm_bin: Path | None, runner: CommandRunner = run_command) -> LlvmTools:
-    candidates: list[Path] = []
+    """Locate LLVM `opt` and `llc` lazily, avoiding `rustc` subprocess probes unless needed."""
     if llvm_bin is not None:
-        candidates.append(llvm_bin)
-    if os.environ.get("PLAYGTA6_LLVM_BIN"):
-        candidates.append(Path(os.environ["PLAYGTA6_LLVM_BIN"]))
+        found = _try_llvm_dir(llvm_bin, runner)
+        if found is not None:
+            return found
+    env_bin = os.environ.get("PLAYGTA6_LLVM_BIN")
+    if env_bin:
+        found = _try_llvm_dir(Path(env_bin), runner)
+        if found is not None:
+            return found
     on_path = shutil.which("llc")
     if on_path:
-        candidates.append(Path(on_path).parent)
+        found = _try_llvm_dir(Path(on_path).parent, runner)
+        if found is not None:
+            return found
     try:
         sysroot = subprocess.run(
             ["rustc", "--print", "sysroot"], capture_output=True, text=True, check=False
         ).stdout.strip()
         if sysroot:
-            candidates.append(Path(sysroot) / "lib" / "rustlib" / host_triple() / "bin")
+            found = _try_llvm_dir(Path(sysroot) / "lib" / "rustlib" / host_triple() / "bin", runner)
+            if found is not None:
+                return found
     except OSError:
         pass
-    for directory in candidates:
-        opt = directory / _exe("opt")
-        llc = directory / _exe("llc")
-        if opt.is_file() and llc.is_file():
-            res = runner([str(llc), "--version"], None)
-            version = next(
-                (l.strip() for l in res.stdout.splitlines() if "version" in l.lower()), "unknown"
-            )
-            return LlvmTools(opt, llc, version)
     raise NativeBootError(
         "no LLVM opt/llc found (pass --llvm-bin, set PLAYGTA6_LLVM_BIN, put llc on PATH or run "
         "`rustup component add llvm-tools`)"
@@ -346,7 +372,7 @@ def default_cache_max_gb(env: Mapping[str, str] | None = None) -> float:
 
 def cache_entry_path(cache_dir: Path, key: str, suffix: str) -> Path:
     """The cache file of `key` (a SHA-256 hex digest) with an object suffix."""
-    if len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+    if not _CACHE_KEY_RE.fullmatch(key):
         raise ValueError(f"not a cache key: {key!r}")
     if suffix not in OBJ_SUFFIXES:
         raise ValueError(f"not an object suffix: {suffix!r}")
@@ -369,12 +395,19 @@ def publish(tmp: Path, dest: Path) -> bool:
     return False
 
 
+def _mark_used_and_size(path: Path) -> int | None:
+    """Refresh access time (keeping mtime) and return `st_size` from the single `stat()`."""
+    try:
+        st = path.stat()
+        os.utime(path, (time.time(), st.st_mtime))
+        return st.st_size
+    except OSError:
+        return None
+
+
 def mark_used(path: Path) -> None:
     """Refreshes the access time (the LRU clock); the mtime, which link steps watch, is kept."""
-    try:
-        os.utime(path, (time.time(), path.stat().st_mtime))
-    except OSError:
-        pass
+    _mark_used_and_size(path)
 
 
 class _LockHeartbeat:
@@ -431,7 +464,7 @@ def try_lock(lock: Path, stale_s: float | None = None) -> bool:
     except PermissionError:  # Windows: the previous lock file is still being deleted
         return False
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(f"{os.getpid()} {socket.gethostname()}\n")
+        fh.write(f"{os.getpid()} {_HOSTNAME}\n")
     _HEARTBEAT.add(lock)
     return True
 
@@ -466,35 +499,41 @@ def trim_cache(
     now = time.time() if now is None else now
     if not cache_dir.is_dir():
         return TrimResult(0, 0, 0, 0, 0)
-    entries: list[tuple[float, int, Path]] = []
-    for entry in os.scandir(cache_dir):
-        try:
-            if not entry.is_file(follow_symlinks=False):
+    entries: list[tuple[float, int, str]] = []
+    before = 0
+    with os.scandir(cache_dir) as it:
+        for entry in it:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
                 continue
-            st = entry.stat(follow_symlinks=False)
-        except OSError:
-            continue
-        name = entry.name
-        if name.endswith(LOCK_SUFFIX) or TMP_MARK in name:
-            if now - st.st_mtime > (LOCK_STALE_S if name.endswith(LOCK_SUFFIX) else TMP_STALE_S):
-                try:
-                    os.unlink(entry.path)
-                except OSError:
-                    pass
-            continue
-        if name.endswith(OBJ_SUFFIXES):
-            entries.append((max(st.st_atime, st.st_mtime), st.st_size, Path(entry.path)))
+            name = entry.name
+            if name.endswith(LOCK_SUFFIX) or TMP_MARK in name:
+                if now - st.st_mtime > (LOCK_STALE_S if name.endswith(LOCK_SUFFIX) else TMP_STALE_S):
+                    try:
+                        os.unlink(entry.path)
+                    except OSError:
+                        pass
+                continue
+            if name.endswith(OBJ_SUFFIXES):
+                size = st.st_size
+                before += size
+                entries.append((max(st.st_atime, st.st_mtime), size, entry.path))
+    if before <= max_bytes:
+        return TrimResult(len(entries), before, 0, 0, 0)
     entries.sort(key=lambda e: e[0])
-    before = total = sum(size for _, size, _ in entries)
+    total = before
     removed = bytes_removed = recent = 0
-    for i, (used, size, path) in enumerate(entries):
+    for i, (used, size, path_str) in enumerate(entries):
         if total <= max_bytes:
             break
         if now - used < grace_s:
             recent = len(entries) - i  # oldest first: all the rest is newer still
             break
         try:
-            path.unlink()
+            os.unlink(path_str)
         except OSError:
             continue  # in use (being linked) or already removed by another trim
         total -= size
@@ -537,9 +576,12 @@ class UnitResult:
     cached: bool
     seconds: float
     error: str | None = None
+    _obj_size: int | None = field(default=None, repr=False, compare=False)
 
     @property
     def obj_bytes(self) -> int:
+        if self._obj_size is not None:
+            return self._obj_size
         return self.obj.stat().st_size if self.obj is not None and self.obj.is_file() else 0
 
 
@@ -555,14 +597,19 @@ def _retarget_fingerprint() -> str:
 
 
 RETARGET_FINGERPRINT = _retarget_fingerprint()
+_CACHE_KEY_HEADER = (
+    f"playgta6-native-obj v{SCHEMA_VERSION} retarget {RETARGET_VERSION} {RETARGET_FINGERPRINT}\n"
+).encode()
+
+
+@functools.lru_cache(maxsize=64)
+def _cache_key_prefix(triple: str, cpu: str, opt_level: str, tool_version: str) -> bytes:
+    pic = "pic" if "windows" not in triple else "static"
+    return _CACHE_KEY_HEADER + f"{triple}\n{cpu}\nO{opt_level}\n{pic}\n{tool_version}\n".encode()
 
 
 def cache_key(unit: Unit, cfg: CompileConfig, content: bytes | None) -> str:
-    h = hashlib.sha256()
-    h.update(
-        f"playgta6-native-obj v{SCHEMA_VERSION} retarget {RETARGET_VERSION} {RETARGET_FINGERPRINT}\n".encode()
-    )
-    h.update(("\n".join(cfg.flags()) + "\n" + cfg.tools.version + "\n").encode())
+    h = hashlib.sha256(_cache_key_prefix(cfg.triple, cfg.cpu, cfg.opt_level, cfg.tools.version))
     if content is not None:
         h.update(hashlib.sha256(content).digest())
     elif unit.manifest_hash is not None:
@@ -580,7 +627,7 @@ def compile_unit(unit: Unit, cfg: CompileConfig, runner: CommandRunner = run_com
     # Units with the same content share a cache key (identical shards in different modules): one
     # compiles, the others wait for it and take the cached object.
     with _key_lock(key):
-        return _compile_keyed(unit, cfg, runner, key, start)
+        return _compile_keyed(unit, cfg, runner, key, start, content)
 
 
 _KEY_LOCKS: dict[str, threading.Lock] = {}
@@ -592,7 +639,14 @@ def _key_lock(key: str) -> threading.Lock:
         return _KEY_LOCKS.setdefault(key, threading.Lock())
 
 
-def _compile_keyed(unit: Unit, cfg: CompileConfig, runner: CommandRunner, key: str, start: float) -> UnitResult:
+def _compile_keyed(
+    unit: Unit,
+    cfg: CompileConfig,
+    runner: CommandRunner,
+    key: str,
+    start: float,
+    content: bytes | None = None,
+) -> UnitResult:
     obj = cache_entry_path(cfg.cache_dir, key, cfg.obj_suffix)
     lock = obj.with_name(obj.name + LOCK_SUFFIX)
     # Another process (another checkout) may be compiling the same key: wait for its object.
@@ -600,29 +654,40 @@ def _compile_keyed(unit: Unit, cfg: CompileConfig, runner: CommandRunner, key: s
         if try_lock(lock):
             try:
                 if not obj.is_file():  # not published between the check and the lock
-                    return _compile_locked(unit, cfg, runner, key, obj, start)
+                    return _compile_locked(unit, cfg, runner, key, obj, start, content)
             finally:
                 release_lock(lock)
             break
         time.sleep(LOCK_POLL_S)
-    mark_used(obj)
+    obj_size = _mark_used_and_size(obj)
     # --delete-ir also on a hit: the object is cached, the IR (GiBs per program) is dead weight.
     if cfg.delete_ir and unit.manifest_hash is not None:
         unit.ll.unlink(missing_ok=True)
-    return UnitResult(unit, obj, True, time.monotonic() - start)
+    return UnitResult(unit, obj, True, time.monotonic() - start, _obj_size=obj_size)
 
 
 def _compile_locked(
-    unit: Unit, cfg: CompileConfig, runner: CommandRunner, key: str, obj: Path, start: float
+    unit: Unit,
+    cfg: CompileConfig,
+    runner: CommandRunner,
+    key: str,
+    obj: Path,
+    start: float,
+    content: bytes | None = None,
 ) -> UnitResult:
-    if not unit.ll.is_file():
-        return UnitResult(
-            unit, None, False, 0.0,
-            f"{unit.ll.name} is missing and its object is not cached (IR deleted by --delete-ir and the "
-            "object trimmed from the cache?): regenerate the program (run_native_boot.py --rebuild)",
-        )
+    if content is None:
+        if not unit.ll.is_file():
+            return UnitResult(
+                unit, None, False, 0.0,
+                f"{unit.ll.name} is missing and its object is not cached (IR deleted by --delete-ir and the "
+                "object trimmed from the cache?): regenerate the program (run_native_boot.py --rebuild)",
+            )
+        raw_ir = _read(unit.ll)
+    else:
+        raw_ir = content
     # Idempotent: wasm64 IR is retargeted, native IR gets the requested CPU.
-    text = retarget_ir(_read(unit.ll).decode("utf-8"), cfg.triple, cfg.cpu)
+    text = retarget_ir(raw_ir.decode("utf-8"), cfg.triple, cfg.cpu)
+    del raw_ir, content
     # Unique temporaries: a writer in another process never shares them.
     token = secrets.token_hex(6)
     bc = cfg.cache_dir / f"{key}.{token}{TMP_MARK}.bc"
@@ -648,10 +713,10 @@ def _compile_locked(
         return _failed(unit, cfg, start, "llc", llc, bc, tmp_obj)
     bc.unlink(missing_ok=True)
     publish(tmp_obj, obj)
-    mark_used(obj)
+    obj_size = _mark_used_and_size(obj)
     if cfg.delete_ir and unit.manifest_hash is not None:
         unit.ll.unlink(missing_ok=True)
-    return UnitResult(unit, obj, False, time.monotonic() - start)
+    return UnitResult(unit, obj, False, time.monotonic() - start, _obj_size=obj_size)
 
 
 def _read(path: Path) -> bytes:
@@ -685,11 +750,10 @@ def compile_all(
     progress: Callable[[str], None] | None = None,
 ) -> list[UnitResult]:
     cfg.cache_dir.mkdir(parents=True, exist_ok=True)
-    results: list[UnitResult] = []
-    lock = threading.Lock()
+    total = len(units)
+    ordered: list[UnitResult | None] = [None] * total
     stop = threading.Event()
     start = time.monotonic()
-    total = len(units)
 
     def work(unit: Unit) -> UnitResult:
         if stop.is_set():
@@ -699,13 +763,13 @@ def compile_all(
             stop.set()
         return res
 
+    done = 0
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        futures = [pool.submit(work, u) for u in units]
-        for fut in as_completed(futures):
+        future_to_idx = {pool.submit(work, u): idx for idx, u in enumerate(units)}
+        for fut in as_completed(future_to_idx):
             res = fut.result()
-            with lock:
-                results.append(res)
-                done = len(results)
+            ordered[future_to_idx[fut]] = res
+            done += 1
             if progress is not None:
                 elapsed = time.monotonic() - start
                 eta = elapsed / done * (total - done) if done else 0.0
@@ -714,9 +778,7 @@ def compile_all(
                     f"[{done}/{total}] {res.unit.name} {state} "
                     f"(elapsed {elapsed:.0f}s, eta {eta:.0f}s)"
                 )
-    order = {u.name: i for i, u in enumerate(units)}
-    results.sort(key=lambda r: order[r.unit.name])
-    return results
+    return [r for r in ordered if r is not None]
 
 
 def sample_units(units: Sequence[Unit], count: int) -> list[Unit]:
@@ -808,6 +870,24 @@ def load_inputs(path: Path) -> BuildInputs:
     return module_inputs(load_module(path))
 
 
+def _cmake_paths(paths: Sequence[Path]) -> list[str]:
+    """Resolve paths to POSIX strings, caching resolved parent directories for large object sets."""
+    resolved_parents: dict[Path, str] = {}
+    out: list[str] = []
+    for p in paths:
+        parent = p.parent
+        name = p.name
+        if name and name not in (".", "..") and not os.path.islink(p):
+            parent_str = resolved_parents.get(parent)
+            if parent_str is None:
+                parent_str = parent.resolve().as_posix().rstrip("/")
+                resolved_parents[parent] = parent_str
+            out.append(f"{parent_str}/{name}")
+        else:
+            out.append(p.resolve().as_posix())
+    return out
+
+
 def harness_cmakelists(
     repo_root: Path,
     inputs: BuildInputs,
@@ -815,11 +895,13 @@ def harness_cmakelists(
     bin_dir: Path,
     debug_info: bool,
 ) -> str:
-    objs = "\n".join(f'    "{_cmake_path(o)}"' for o in objects)
-    sources = "\n".join(f'    "{_cmake_path(s)}"' for s in inputs.sources)
-    includes = " ".join(f'"{_cmake_path(d)}"' for d in inputs.include_dirs)
+    objs = "\n".join(f'    "{p}"' for p in _cmake_paths(objects))
+    sources = "\n".join(f'    "{p}"' for p in _cmake_paths(inputs.sources))
+    includes = " ".join(f'"{p}"' for p in _cmake_paths(inputs.include_dirs))
     defines = " ".join(inputs.defines)
     msvc_debug = "/DEBUG" if debug_info else "/DEBUG:NONE"
+    bin_dir_cmake = _cmake_path(bin_dir)
+    runtime_dir_cmake = _cmake_path(repo_root / "runtime")
     return f"""# Generated by tools/build_native_boot.py. Do not edit.
 cmake_minimum_required(VERSION 3.24)
 project(playgta6_native_boot LANGUAGES CXX)
@@ -831,11 +913,11 @@ if(MSVC)
     add_compile_options(/MP)
 endif()
 
-add_subdirectory("{_cmake_path(repo_root / 'runtime')}" runtime EXCLUDE_FROM_ALL)
+add_subdirectory("{runtime_dir_cmake}" runtime EXCLUDE_FROM_ALL)
 
 add_executable({HARNESS_TARGET}
-    "{_cmake_path(repo_root / 'runtime' / 'guest' / 'boot_main.cpp')}"
-    "{_cmake_path(repo_root / 'runtime' / 'os' / 'audio_out_wasapi.cpp')}"
+    "{runtime_dir_cmake}/guest/boot_main.cpp"
+    "{runtime_dir_cmake}/os/audio_out_wasapi.cpp"
 {sources}
 {objs}
 )
@@ -866,9 +948,9 @@ if(TARGET playgta6_native_exec)
 endif()
 set_target_properties({HARNESS_TARGET} PROPERTIES
     OUTPUT_NAME {HARNESS_OUTPUT}
-    RUNTIME_OUTPUT_DIRECTORY "{_cmake_path(bin_dir)}"
-    RUNTIME_OUTPUT_DIRECTORY_RELEASE "{_cmake_path(bin_dir)}"
-    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "{_cmake_path(bin_dir)}")
+    RUNTIME_OUTPUT_DIRECTORY "{bin_dir_cmake}"
+    RUNTIME_OUTPUT_DIRECTORY_RELEASE "{bin_dir_cmake}"
+    RUNTIME_OUTPUT_DIRECTORY_RELWITHDEBINFO "{bin_dir_cmake}")
 if(MSVC)
     target_compile_options({HARNESS_TARGET} PRIVATE /bigobj)
     target_link_options({HARNESS_TARGET} PRIVATE
@@ -946,30 +1028,61 @@ def _git(repo_root: Path, *args: str) -> str | None:
 
 def recomp_hash(inputs: BuildInputs) -> str | None:
     """sha256 (first 16 hex) over the recompiler build manifests the harness links: identifies the lift."""
-    files = [inputs.root / PROGRAM_MANIFEST_FILE, inputs.root / MANIFEST_FILE]
-    manifest = files[0]
-    if manifest.is_file():
-        try:
-            for m in json.loads(manifest.read_text(encoding="utf-8")).get("modules", []):
-                files.append(inputs.root / str(m["module"]) / MANIFEST_FILE)
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
     h = hashlib.sha256()
     found = False
-    for f in files:
+    program_manifest = inputs.root / PROGRAM_MANIFEST_FILE
+    extra_files: list[Path] = [inputs.root / MANIFEST_FILE]
+
+    if program_manifest.is_file():
+        try:
+            raw = program_manifest.read_bytes()
+        except OSError:
+            raw = None
+        if raw is not None:
+            h.update(raw)
+            found = True
+            try:
+                for m in json.loads(raw.decode("utf-8")).get("modules", []):
+                    extra_files.append(inputs.root / str(m["module"]) / MANIFEST_FILE)
+            except (UnicodeDecodeError, ValueError, KeyError, TypeError):
+                pass
+
+    for f in extra_files:
         if f.is_file():
-            h.update(f.read_bytes())
+            with f.open("rb") as fh:
+                while chunk := fh.read(1 << 20):
+                    h.update(chunk)
             found = True
     return h.hexdigest()[:16] if found else None
 
 
-def build_info(repo_root: Path, inputs: BuildInputs, debug_info: bool, native_executor: bool) -> dict:
-    """Metadata the harness embeds into boot-report.json's `build` block (tools/run_history.py groups by it)."""
+def _git_head_and_dirty(repo_root: Path) -> tuple[str | None, bool | None]:
+    """Read HEAD commit SHA and tracked-file dirty state in a single `git` invocation."""
+    raw = _git(repo_root, "status", "--porcelain=v2", "--branch", "--untracked-files=no")
+    if raw is not None:
+        commit: str | None = None
+        dirty = False
+        for line in raw.splitlines():
+            if line.startswith("# branch.oid "):
+                oid = line[13:].strip()
+                if oid and oid != "(initial)":
+                    commit = oid
+            elif line and not line.startswith("#"):
+                dirty = True
+        if commit is not None:
+            return commit, dirty
+        return None, None
     commit = _git(repo_root, "rev-parse", "HEAD")
     status = _git(repo_root, "status", "--porcelain", "--untracked-files=no") if commit else None
+    return commit, (bool(status) if status is not None else None)
+
+
+def build_info(repo_root: Path, inputs: BuildInputs, debug_info: bool, native_executor: bool) -> dict:
+    """Metadata the harness embeds into boot-report.json's `build` block (tools/run_history.py groups by it)."""
+    commit, dirty = _git_head_and_dirty(repo_root)
     return {
         "source_commit": commit,
-        "dirty": bool(status) if status is not None else None,
+        "dirty": dirty,
         "recomp_hash": recomp_hash(inputs),
         "profile": "RelWithDebInfo" if debug_info else "Release",
         "executor": bool(native_executor),
@@ -1206,9 +1319,10 @@ def main(argv: Sequence[str] | None = None, runner: CommandRunner = run_command)
             exe = build_harness(out_dir, REPO_ROOT, inputs, objects, args.debug_info, args.jobs, runner, say,
                                  native_executor=args.native_executor)
             summary["link_seconds"] = round(time.monotonic() - t1, 1)
+            harness_bytes = exe.stat().st_size
             summary["harness"] = str(exe)
-            summary["harness_bytes"] = exe.stat().st_size
-            say(f"linked {exe} ({_mib(exe.stat().st_size)}) in {summary['link_seconds']:.0f}s")
+            summary["harness_bytes"] = harness_bytes
+            say(f"linked {exe} ({_mib(harness_bytes)}) in {summary['link_seconds']:.0f}s")
             say(f"run: {exe} {inputs.run_args} --name <exe name> --game-dir <game dir> --report boot-report.json")
         if args.json:
             print(json.dumps(summary, indent=2))

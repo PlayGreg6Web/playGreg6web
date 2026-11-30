@@ -33,6 +33,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -94,6 +95,38 @@ _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes)/[^\s\"'<>|,;()\[\]]*"
 )
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_WS_RE = re.compile(r"[ \t]+")
+_ASCII_NON_PRINTABLE_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+_USERNAME_RE_CACHE: tuple[tuple[str, ...], re.Pattern[str] | None] | None = None
+
+_MISSING_TOOL_RE = re.compile(
+    r"missing_tool|not found|no such file|is not recognized|cannot find the file"
+)
+_SPIRV_VAL_TOKEN_RE = re.compile(
+    r"spirv-val|spv_error|spir-v validation|spirv validation"
+)
+_RDNA2_RE = re.compile(
+    r"rdna2|rdna 2|precompiled isa|scarlett isa|gcn isa|shader isa|rdna2_precompiled"
+)
+_UNSUPPORTED_SM_RE = re.compile(
+    r"unsupported shader model|unsupported sm|shader model|sm_5|sm5\.|sm_4|dxbc sm5|unsupported_sm"
+)
+_DXIL_PARSE_RE = re.compile(
+    r"dxil parse|dxbc parse|invalid dxbc|invalid dxil|failed to parse dx|not a dxbc|truncated dxbc|dxil_parse"
+)
+_NAGA_CAP_RE = re.compile(
+    r"naga|unsupported capability|unsupported cap|capability not supported|unimplemented cap|opcapability"
+)
+_BIND_GROUP_RE = re.compile(
+    r"bind group|bindgroup|maxbindgroups|max_bind_groups|descriptor set|too many bind"
+)
+_WORKGROUP_RE = re.compile(
+    r"workgroup|local_size|localsize|invocations per workgroup|workgroup_size"
+)
+_SPIRV_ERR_RE = re.compile(
+    r"spirv-val|spv_error|invalid spir-v|invalid spirv"
+)
 
 
 class ConvertError(ValueError):
@@ -129,12 +162,26 @@ def _current_usernames() -> list[str]:
     return names
 
 
+def _get_username_regex() -> re.Pattern[str] | None:
+    """Return a cached combined regex for active usernames, invalidated on env change."""
+    global _USERNAME_RE_CACHE
+    names = tuple(_current_usernames())
+    cache = _USERNAME_RE_CACHE
+    if cache is not None and cache[0] == names:
+        return cache[1]
+    if not names:
+        pattern = None
+    else:
+        alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+        pattern = re.compile(rf"(?<![A-Za-z0-9_])(?:{alts})(?![A-Za-z0-9_])", re.IGNORECASE)
+    _USERNAME_RE_CACHE = (names, pattern)
+    return pattern
+
+
 def posix_rel_key(raw: str | Path) -> str:
     """Normalize mixed Windows/POSIX path text to a `/`-separated relative key."""
     text = str(raw).strip().replace("\\", "/")
-    if _DRIVE_PREFIX_RE.match(text.replace("/", "\\")) or (
-        len(text) >= 2 and text[1] == ":" and (len(text) == 2 or text[2] == "/")
-    ):
+    if len(text) >= 2 and text[1] == ":" and (len(text) == 2 or text[2] == "/"):
         text = text[2:].lstrip("/")
     text = text.lstrip("/")
     parts = [p for p in text.split("/") if p not in ("", ".", "..")]
@@ -155,20 +202,26 @@ def sanitize_source_label(source: str | Path | None) -> str:
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
     return scrub_sensitive_text(base)
 
 
-def sanitize_relative_path(path: str | Path, base_dir: Path | None = None) -> str:
+def sanitize_relative_path(
+    path: str | Path,
+    base_dir: Path | None = None,
+    *,
+    _resolved_base: Path | None = None,
+) -> str:
     """POSIX relative path under `base_dir`, else basename. Host-OS independent."""
     raw = str(path)
-    if base_dir is not None:
+    if base_dir is not None or _resolved_base is not None:
         try:
+            resolved_base = _resolved_base if _resolved_base is not None else Path(base_dir).resolve()  # type: ignore[arg-type]
             resolved = Path(path)
-            rel = resolved.resolve().relative_to(Path(base_dir).resolve())
+            rel = resolved.resolve().relative_to(resolved_base)
             key = posix_rel_key(rel.as_posix())
             if key:
                 return scrub_sensitive_text(key)
@@ -178,7 +231,7 @@ def sanitize_relative_path(path: str | Path, base_dir: Path | None = None) -> st
         if key:
             # Drop absolute host prefixes that survived Path() on POSIX
             # (e.g. `C:/Users/alice/corpus/foo.dxil` while tests run on Linux).
-            base_name = Path(base_dir).name
+            base_name = Path(base_dir).name if base_dir is not None else _resolved_base.name  # type: ignore[union-attr]
             parts = key.split("/")
             if base_name in parts:
                 idx = parts.index(base_name)
@@ -191,15 +244,14 @@ def sanitize_relative_path(path: str | Path, base_dir: Path | None = None) -> st
 
 def scrub_sensitive_text(text: str) -> str:
     """Strip Windows/POSIX host paths and the current username from arbitrary text."""
+    if not text:
+        return text
     sanitized = _WINDOWS_PATH_RE.sub("<path>", text)
     sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
     sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        sanitized = pattern.sub("<user>", sanitized)
+    user_re = _get_username_regex()
+    if user_re is not None:
+        sanitized = user_re.sub("<user>", sanitized)
     return sanitized
 
 
@@ -207,8 +259,11 @@ def sanitize_message(text: str | None, *, limit: int = 500) -> str:
     """Sanitize a tool stderr/stdout snippet: no host paths, usernames, or raw bytes."""
     if not text:
         return ""
-    printable = "".join(ch if (ch.isprintable() or ch in "\n\t") else " " for ch in text)
-    collapsed = re.sub(r"[ \t]+", " ", printable).strip()
+    if text.isascii():
+        printable = _ASCII_NON_PRINTABLE_RE.sub(" ", text)
+    else:
+        printable = "".join(ch if (ch.isprintable() or ch in "\n\t") else " " for ch in text)
+    collapsed = _WS_RE.sub(" ", printable).strip()
     collapsed = scrub_sensitive_text(collapsed)
     if len(collapsed) > limit:
         collapsed = collapsed[: limit - 3] + "..."
@@ -377,113 +432,33 @@ def classify_failure(stderr: str, returncode: int, stage: str) -> str:
     text = f"{stage}\n{stderr or ''}".lower()
     combined = sanitize_message(text, limit=4000).lower()
 
-    if (
-        returncode in (127, 126)
-        or "missing_tool" in combined
-        or "not found" in combined
-        or "no such file" in combined
-        or "is not recognized" in combined
-        or "cannot find the file" in combined
-    ):
+    if returncode in (127, 126) or _MISSING_TOOL_RE.search(combined):
         return "missing_tool"
 
-    if stage == STAGE_SPIRV_VAL or any(
-        token in combined
-        for token in ("spirv-val", "spv_error", "spir-v validation", "spirv validation")
-    ):
-        if returncode != 0 and stage == STAGE_SPIRV_VAL:
-            return "spirv_validation_error"
-
-    if any(
-        token in combined
-        for token in (
-            "rdna2",
-            "rdna 2",
-            "precompiled isa",
-            "scarlett isa",
-            "gcn isa",
-            "shader isa",
-            "rdna2_precompiled",
-        )
-    ):
-        return "rdna2_precompiled_only"
-
-    if any(
-        token in combined
-        for token in (
-            "unsupported shader model",
-            "unsupported sm",
-            "shader model",
-            "sm_5",
-            "sm5.",
-            "sm_4",
-            "dxbc sm5",
-            "unsupported_sm",
-        )
-    ):
-        return "unsupported_sm"
-
-    if any(
-        token in combined
-        for token in (
-            "dxil parse",
-            "dxbc parse",
-            "invalid dxbc",
-            "invalid dxil",
-            "failed to parse dx",
-            "not a dxbc",
-            "truncated dxbc",
-            "dxil_parse",
-        )
-    ):
-        return "dxil_parse_error"
-
-    if any(
-        token in combined
-        for token in (
-            "naga",
-            "unsupported capability",
-            "unsupported cap",
-            "capability not supported",
-            "unimplemented cap",
-            "opcapability",
-        )
-    ):
-        return "naga_unsupported_cap"
-
-    if any(
-        token in combined
-        for token in (
-            "bind group",
-            "bindgroup",
-            "maxbindgroups",
-            "max_bind_groups",
-            "descriptor set",
-            "too many bind",
-        )
-    ):
-        return "bind_group_limit"
-
-    if any(
-        token in combined
-        for token in (
-            "workgroup",
-            "local_size",
-            "localsize",
-            "invocations per workgroup",
-            "workgroup_size",
-        )
-    ):
-        return "workgroup_limit"
-
-    if any(
-        token in combined
-        for token in ("spirv-val", "spv_error", "invalid spir-v", "invalid spirv")
-    ):
+    if stage == STAGE_SPIRV_VAL and returncode != 0:
         return "spirv_validation_error"
 
-    if returncode != 0:
-        return "unknown_error"
+    if _RDNA2_RE.search(combined):
+        return "rdna2_precompiled_only"
+
+    if _UNSUPPORTED_SM_RE.search(combined):
+        return "unsupported_sm"
+
+    if _DXIL_PARSE_RE.search(combined):
+        return "dxil_parse_error"
+
+    if _NAGA_CAP_RE.search(combined):
+        return "naga_unsupported_cap"
+
+    if _BIND_GROUP_RE.search(combined):
+        return "bind_group_limit"
+
+    if _WORKGROUP_RE.search(combined):
+        return "workgroup_limit"
+
+    if _SPIRV_ERR_RE.search(combined):
+        return "spirv_validation_error"
+
     return "unknown_error"
 
 
@@ -507,20 +482,19 @@ def _is_shader_blob(path: Path) -> bool:
     return path.suffix.lower() in SHADER_EXTENSIONS
 
 
+def _is_shader_name(name: str) -> bool:
+    dot = name.rfind(".")
+    return dot != -1 and name[dot:].lower() in SHADER_EXTENSIONS
+
+
 def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as handle:
-        while True:
-            chunk = handle.read(1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
 def _manifest_path_fields(item: Mapping[str, Any]) -> list[str]:
     fields: list[str] = []
-    for key in ("path", "relative_path", "rel_path", "file", "source", "name"):
+    for key in ("path", "relative_path", "rel_path", "filename", "file", "source", "name"):
         value = item.get(key)
         if isinstance(value, str) and value.strip():
             fields.append(value.strip())
@@ -544,15 +518,18 @@ def _resolve_under_corpus(raw: str, corpus_dir: Path) -> Path | None:
     key = posix_rel_key(raw)
     if not key:
         return None
-    direct = corpus_dir / Path(*key.split("/"))
+    parts = key.split("/")
+    base = parts[-1]
+    if not _is_shader_name(base):
+        return None
+    direct = corpus_dir.joinpath(*parts)
     try:
-        if direct.is_file() and _is_shader_blob(direct):
+        if direct.is_file():
             return direct
     except OSError:
         return None
     # Basename fallback (absolute host paths recorded by S10 on another OS).
-    base = key.split("/")[-1]
-    if base and _is_shader_blob(Path(base)):
+    if len(parts) > 1:
         fallback = corpus_dir / base
         try:
             if fallback.is_file():
@@ -562,20 +539,26 @@ def _resolve_under_corpus(raw: str, corpus_dir: Path) -> Path | None:
     return None
 
 
-def load_corpus_manifest(manifest_path: Path, corpus_dir: Path) -> list[CorpusEntry]:
+def load_corpus_manifest(
+    manifest_path: Path,
+    corpus_dir: Path,
+    *,
+    _resolved_base: Path | None = None,
+) -> list[CorpusEntry]:
     """Parse S10 `corpus-manifest.json` (flexible entries/files list)."""
     try:
         payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return []
 
+    resolved_base = _resolved_base if _resolved_base is not None else corpus_dir.resolve()
     entries: list[CorpusEntry] = []
     for item in _iter_manifest_items(payload):
         if isinstance(item, str):
             resolved = _resolve_under_corpus(item, corpus_dir)
             if resolved is None:
                 continue
-            rel = sanitize_relative_path(resolved, corpus_dir)
+            rel = sanitize_relative_path(resolved, corpus_dir, _resolved_base=resolved_base)
             if not rel or rel == "<unknown>":
                 rel = posix_rel_key(item) or sanitize_source_label(item)
             entries.append(CorpusEntry(path=resolved, rel_path=rel, source="manifest"))
@@ -590,13 +573,13 @@ def load_corpus_manifest(manifest_path: Path, corpus_dir: Path) -> list[CorpusEn
                 # Keep a record if the file exists as written (POSIX hosts).
                 try:
                     as_path = Path(field_value)
-                    if as_path.is_file() and _is_shader_blob(as_path):
+                    if _is_shader_blob(as_path) and as_path.is_file():
                         resolved = as_path
                 except OSError:
                     resolved = None
             if resolved is None:
                 continue
-            rel = sanitize_relative_path(resolved, corpus_dir)
+            rel = sanitize_relative_path(resolved, corpus_dir, _resolved_base=resolved_base)
             if not rel or rel.startswith("<"):
                 rel = posix_rel_key(field_value) or sanitize_source_label(field_value)
             entries.append(
@@ -606,25 +589,41 @@ def load_corpus_manifest(manifest_path: Path, corpus_dir: Path) -> list[CorpusEn
     return entries
 
 
-def glob_shader_blobs(corpus_dir: Path) -> list[CorpusEntry]:
+def glob_shader_blobs(
+    corpus_dir: Path,
+    *,
+    _resolved_base: Path | None = None,
+) -> list[CorpusEntry]:
     found: list[CorpusEntry] = []
     try:
-        stack = [corpus_dir]
+        resolved_base = _resolved_base if _resolved_base is not None else corpus_dir.resolve()
+        stack: list[tuple[Path, str]] = [(corpus_dir, "")]
         while stack:
-            current = stack.pop()
+            current, rel_prefix = stack.pop()
             try:
-                children = list(current.iterdir())
+                with os.scandir(current) as it:
+                    children = list(it)
             except OSError:
                 continue
-            for child in children:
+            for entry in children:
                 try:
-                    if child.is_dir():
-                        stack.append(child)
-                    elif child.is_file() and _is_shader_blob(child):
+                    name = entry.name
+                    if entry.is_dir():
+                        sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                        stack.append((Path(entry.path), sub_rel))
+                    elif _is_shader_name(name) and entry.is_file():
+                        child_path = Path(entry.path)
+                        if entry.is_symlink():
+                            rel = sanitize_relative_path(
+                                child_path, corpus_dir, _resolved_base=resolved_base
+                            )
+                        else:
+                            raw_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                            rel = scrub_sensitive_text(raw_rel)
                         found.append(
                             CorpusEntry(
-                                path=child,
-                                rel_path=sanitize_relative_path(child, corpus_dir),
+                                path=child_path,
+                                rel_path=rel,
                                 source="glob",
                             )
                         )
@@ -639,15 +638,16 @@ def glob_shader_blobs(corpus_dir: Path) -> list[CorpusEntry]:
 def discover_corpus(corpus_dir: Path | str) -> list[CorpusEntry]:
     """Discover `.dxbc`/`.dxil` blobs via S10 manifest and/or directory globbing."""
     root = Path(corpus_dir)
+    resolved_base = root.resolve()
     by_resolved: dict[str, CorpusEntry] = {}
 
     manifest = root / CORPUS_MANIFEST_NAME
     if manifest.is_file():
-        for entry in load_corpus_manifest(manifest, root):
+        for entry in load_corpus_manifest(manifest, root, _resolved_base=resolved_base):
             key = str(entry.path)
             by_resolved[key] = entry
 
-    for entry in glob_shader_blobs(root):
+    for entry in glob_shader_blobs(root, _resolved_base=resolved_base):
         key = str(entry.path)
         if key not in by_resolved:
             by_resolved[key] = entry
@@ -706,6 +706,24 @@ class CoverageReport:
     dry_run: bool = False
     check_only: bool = False
 
+    def _summarize_results(self) -> tuple[int, int, int, dict[str, int]]:
+        converted = 0
+        cached = 0
+        failed = 0
+        counts = {name: 0 for name in FAILURE_BUCKETS}
+        for item in self.results:
+            st = item.status
+            if st == "converted":
+                converted += 1
+            elif st == "cached":
+                cached += 1
+            elif st == "failed":
+                failed += 1
+            code = item.failure_code
+            if code in counts:
+                counts[code] += 1
+        return converted, cached, failed, counts
+
     @property
     def converted(self) -> int:
         return sum(1 for item in self.results if item.status == "converted")
@@ -726,18 +744,19 @@ class CoverageReport:
         return counts
 
     def to_dict(self) -> dict[str, Any]:
+        converted, cached, failed, counts = self._summarize_results()
         return {
-            "ok": self.failed == 0 or self.dry_run or self.check_only,
+            "ok": failed == 0 or self.dry_run or self.check_only,
             "schema_version": SCHEMA_VERSION,
             "corpus": self.corpus_label,
             "discovered": self.discovered,
-            "converted": self.converted,
-            "cached": self.cached_count,
-            "failed": self.failed,
+            "converted": converted,
+            "cached": cached,
+            "failed": failed,
             "dryRun": self.dry_run,
             "checkOnly": self.check_only,
             "tools": self.tools.to_dict(),
-            "buckets": self.buckets(),
+            "buckets": counts,
             "results": [item.to_dict() for item in self.results],
         }
 
@@ -840,38 +859,48 @@ def _playgta6_argv_reflect(binary: str, spv_dir: Path, out_dir: Path) -> list[st
     ]
 
 
+_KNOWN_ARTIFACT_ORDER: tuple[str, ...] = (
+    SPV_FILE_NAME,
+    PACK_FILE_NAME,
+    SHADER_INDEX_NAME,
+    REFLECTION_MANIFEST_NAME,
+    LAYOUT_MANIFEST_NAME,
+)
+_KNOWN_ARTIFACT_SET: frozenset[str] = frozenset(_KNOWN_ARTIFACT_ORDER)
+
+
 def _collect_artifacts(cache_dir: Path) -> list[str]:
-    names: list[str] = []
-    for name in (
-        SPV_FILE_NAME,
-        PACK_FILE_NAME,
-        SHADER_INDEX_NAME,
-        REFLECTION_MANIFEST_NAME,
-        LAYOUT_MANIFEST_NAME,
-    ):
-        if (cache_dir / name).is_file():
-            names.append(name)
-    for child in sorted(cache_dir.glob("*.wgsl")):
-        names.append(child.name)
-    # Deduplicate while preserving order.
-    seen: set[str] = set()
-    unique: list[str] = []
-    for name in names:
-        if name not in seen:
-            seen.add(name)
-            unique.append(name)
-    return unique
+    present_known: set[str] = set()
+    wgsl_names: list[str] = []
+    try:
+        with os.scandir(cache_dir) as it:
+            for entry in it:
+                name = entry.name
+                try:
+                    if not entry.is_file():
+                        continue
+                except OSError:
+                    continue
+                if name in _KNOWN_ARTIFACT_SET:
+                    present_known.add(name)
+                elif name.endswith(".wgsl"):
+                    wgsl_names.append(name)
+    except OSError:
+        return []
+    names = [name for name in _KNOWN_ARTIFACT_ORDER if name in present_known]
+    wgsl_names.sort()
+    names.extend(wgsl_names)
+    return names
 
 
-def convert_one(
+def _convert_one_locked(
     entry: CorpusEntry,
+    digest: str,
+    cache_dir: Path,
     *,
-    out_dir: Path,
     tools: Toolset,
     command_runner: CommandRunner,
 ) -> ShaderResult:
-    digest = entry.sha256 or _sha256_file(entry.path)
-    cache_dir = _cache_dir(out_dir, digest)
     cached = _read_cached(entry, digest, cache_dir)
     if cached is not None:
         return cached
@@ -937,8 +966,7 @@ def convert_one(
     spv_dir.mkdir(parents=True, exist_ok=True)
     wgsl_dir.mkdir(parents=True, exist_ok=True)
     staged_spv = spv_dir / "shader.spv"
-    if staged_spv.resolve() != spv_path.resolve():
-        shutil.copyfile(spv_path, staged_spv)
+    shutil.copyfile(spv_path, staged_spv)
 
     pack_path = cache_dir / PACK_FILE_NAME
     convert_argv = _playgta6_argv_convert(
@@ -976,7 +1004,7 @@ def convert_one(
     layout_src = wgsl_dir / LAYOUT_MANIFEST_NAME
     reflection_src = wgsl_dir / REFLECTION_MANIFEST_NAME
     if layout_src.is_file() and not reflection_src.is_file():
-        shutil.copyfile(layout_src, wgsl_dir / REFLECTION_MANIFEST_NAME)
+        shutil.copyfile(layout_src, reflection_src)
         shutil.copyfile(layout_src, cache_dir / REFLECTION_MANIFEST_NAME)
     elif reflection_src.is_file():
         shutil.copyfile(reflection_src, cache_dir / REFLECTION_MANIFEST_NAME)
@@ -989,10 +1017,13 @@ def convert_one(
         if nested_pack.is_file():
             shutil.copyfile(nested_pack, pack_path)
 
-    for wgsl_file in wgsl_dir.glob("*.wgsl"):
-        dest = cache_dir / wgsl_file.name
-        if dest.resolve() != wgsl_file.resolve():
-            shutil.copyfile(wgsl_file, dest)
+    try:
+        with os.scandir(wgsl_dir) as it:
+            for item in it:
+                if item.name.endswith(".wgsl") and item.is_file():
+                    shutil.copyfile(item.path, cache_dir / item.name)
+    except OSError:
+        pass
 
     artifacts = _collect_artifacts(cache_dir)
     result = ShaderResult(
@@ -1005,6 +1036,32 @@ def convert_one(
     )
     _write_status(cache_dir, result)
     return result
+
+
+def convert_one(
+    entry: CorpusEntry,
+    *,
+    out_dir: Path,
+    tools: Toolset,
+    command_runner: CommandRunner,
+    _digest_locks: dict[str, threading.Lock] | None = None,
+    _digest_locks_guard: threading.Lock | None = None,
+) -> ShaderResult:
+    digest = entry.sha256 or _sha256_file(entry.path)
+    cache_dir = _cache_dir(out_dir, digest)
+    if _digest_locks is not None and _digest_locks_guard is not None:
+        with _digest_locks_guard:
+            lock = _digest_locks.get(digest)
+            if lock is None:
+                lock = threading.Lock()
+                _digest_locks[digest] = lock
+        with lock:
+            return _convert_one_locked(
+                entry, digest, cache_dir, tools=tools, command_runner=command_runner
+            )
+    return _convert_one_locked(
+        entry, digest, cache_dir, tools=tools, command_runner=command_runner
+    )
 
 
 def convert_corpus(
@@ -1079,6 +1136,8 @@ def convert_corpus(
             discovered=len(discovered),
         )
     else:
+        digest_locks: dict[str, threading.Lock] = {}
+        digest_locks_guard = threading.Lock()
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
                 pool.submit(
@@ -1087,6 +1146,8 @@ def convert_corpus(
                     out_dir=destination,
                     tools=tools,
                     command_runner=command_runner,
+                    _digest_locks=digest_locks,
+                    _digest_locks_guard=digest_locks_guard,
                 ): entry
                 for entry in discovered
             }
@@ -1108,14 +1169,15 @@ def convert_corpus(
 
 def format_coverage_markdown(report: CoverageReport) -> str:
     tools = report.tools.to_dict()
+    converted, cached, failed, buckets = report._summarize_results()
     lines = [
         "# DXIL Corpus Conversion Coverage",
         "",
         f"- Corpus: `{report.corpus_label}`",
         f"- Discovered: {report.discovered}",
-        f"- Converted: {report.converted}",
-        f"- Cached: {report.cached_count}",
-        f"- Failed: {report.failed}",
+        f"- Converted: {converted}",
+        f"- Cached: {cached}",
+        f"- Failed: {failed}",
         "",
         "## Tools",
         "",
@@ -1128,7 +1190,7 @@ def format_coverage_markdown(report: CoverageReport) -> str:
         "| Bucket | Count |",
         "| --- | --- |",
     ]
-    for name, count in report.buckets().items():
+    for name, count in buckets.items():
         lines.append(f"| `{name}` | {count} |")
     lines.extend(["", "## Results", "", "| Source | Status | SHA-256 | Detail |", "| --- | --- | --- | --- |"])
     for item in report.results:
@@ -1252,8 +1314,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Error: {message}", file=sys.stderr)
         return 1
 
-    payload = sanitize_value(report.to_dict())
     if args.as_json:
+        payload = sanitize_value(report.to_dict())
         print(json.dumps(payload, indent=2))
     else:
         print(format_coverage_markdown(report), end="")

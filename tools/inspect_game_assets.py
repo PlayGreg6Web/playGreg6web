@@ -60,6 +60,9 @@ _POSIX_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes|proc|run|srv|media|cygdrive)/[^\s\"'<>|,;()\[\]]*"
 )
 _TILDE_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])~[A-Za-z0-9._-]*/[^\s\"'<>|,;()\[\]]*")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_ZERO_HEADER_PROBE = b"\x00" * HEADER_PROBE_BYTES
+_USERNAME_PATTERNS_CACHE: tuple[tuple[str, ...], list[re.Pattern[str]]] | None = None
 
 
 class GameConfigError(ValueError):
@@ -91,7 +94,7 @@ def _current_usernames() -> list[str]:
     for env_home_var in ("USERPROFILE", "HOME"):
         env_home = os.environ.get(env_home_var, "").strip().rstrip("\\/")
         if env_home:
-            tail = re.split(r"[/\\]+", env_home)[-1]
+            tail = _PATH_SEP_RE.split(env_home)[-1]
             candidates.append(tail)
     try:
         candidates.append(getpass.getuser())
@@ -135,12 +138,13 @@ def _sensitive_host_paths(extra_paths: Sequence[Path | str] = ()) -> list[str]:
 
     variants: list[str] = []
     seen: set[str] = set()
+    is_nt = os.name == "nt"
     for raw in raw_candidates:
         for text in (raw, raw.replace("\\", "/"), raw.replace("/", "\\")):
             cleaned = text.rstrip("\\/")
             if len(cleaned) < 4:
                 continue
-            key = cleaned.lower() if (os.name == "nt" or _WINDOWS_DRIVE_PREFIX_RE.match(cleaned)) else cleaned
+            key = cleaned.lower() if (is_nt or _WINDOWS_DRIVE_PREFIX_RE.match(cleaned)) else cleaned
             if key not in seen:
                 seen.add(key)
                 variants.append(cleaned)
@@ -149,26 +153,48 @@ def _sensitive_host_paths(extra_paths: Sequence[Path | str] = ()) -> list[str]:
 
 
 def _compile_host_prefix_patterns(extra_paths: Sequence[Path | str] = ()) -> list[re.Pattern[str]]:
-    patterns: list[re.Pattern[str]] = []
+    ci_prefixes: list[str] = []
+    cs_prefixes: list[str] = []
+    is_nt = os.name == "nt"
     for host_prefix in _sensitive_host_paths(extra_paths):
-        flags = re.IGNORECASE if (os.name == "nt" or _WINDOWS_DRIVE_PREFIX_RE.match(host_prefix)) else 0
+        escaped = re.escape(host_prefix)
+        if is_nt or _WINDOWS_DRIVE_PREFIX_RE.match(host_prefix):
+            ci_prefixes.append(escaped)
+        else:
+            cs_prefixes.append(escaped)
+
+    patterns: list[re.Pattern[str]] = []
+    if ci_prefixes:
         patterns.append(
             re.compile(
-                rf"{re.escape(host_prefix)}(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
-                flags,
+                rf"(?:{'|'.join(ci_prefixes)})(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
+                re.IGNORECASE,
+            )
+        )
+    if cs_prefixes:
+        patterns.append(
+            re.compile(
+                rf"(?:{'|'.join(cs_prefixes)})(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
             )
         )
     return patterns
 
 
 def _compile_username_patterns() -> list[re.Pattern[str]]:
-    return [
-        re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        for username in _current_usernames()
-    ]
+    global _USERNAME_PATTERNS_CACHE
+    names = tuple(_current_usernames())
+    cache = _USERNAME_PATTERNS_CACHE
+    if cache is not None and cache[0] == names:
+        return cache[1]
+    if not names:
+        patterns: list[re.Pattern[str]] = []
+    else:
+        alts = "|".join(re.escape(u) for u in sorted(names, key=len, reverse=True))
+        patterns = [
+            re.compile(rf"(?<![A-Za-z0-9_])(?:{alts})(?![A-Za-z0-9_])", re.IGNORECASE)
+        ]
+    _USERNAME_PATTERNS_CACHE = (names, patterns)
+    return patterns
 
 
 def _sanitize_text_with_patterns(
@@ -176,6 +202,8 @@ def _sanitize_text_with_patterns(
     prefix_patterns: Sequence[re.Pattern[str]],
     username_patterns: Sequence[re.Pattern[str]],
 ) -> str:
+    if not text:
+        return text
     sanitized = _FILE_URL_RE.sub("<path>", text)
     for prefix_re in prefix_patterns:
         sanitized = prefix_re.sub("<path>", sanitized)
@@ -206,20 +234,12 @@ def sanitize_text(
     )
 
 
-def sanitize_report(
+def _sanitize_report_with_patterns(
     value: Any,
-    *,
-    extra_paths: Sequence[Path | str] = (),
+    prefix_patterns: Sequence[re.Pattern[str]],
+    username_patterns: Sequence[re.Pattern[str]],
 ) -> Any:
-    """Recursively sanitize every string, path, key, and raw byte blob in a report."""
-    prefix_patterns = _compile_host_prefix_patterns(extra_paths)
-    username_patterns = _compile_username_patterns()
-
     def _walk(node: Any) -> Any:
-        if isinstance(node, (bytes, bytearray, memoryview)):
-            return f"<bytes:{len(node)}>"
-        if isinstance(node, Path):
-            return _sanitize_text_with_patterns(node.name, prefix_patterns, username_patterns)
         if isinstance(node, str):
             return _sanitize_text_with_patterns(node, prefix_patterns, username_patterns)
         if isinstance(node, Mapping):
@@ -229,9 +249,26 @@ def sanitize_report(
             }
         if isinstance(node, (list, tuple)):
             return [_walk(item) for item in node]
+        if isinstance(node, (bytes, bytearray, memoryview)):
+            return f"<bytes:{len(node)}>"
+        if isinstance(node, Path):
+            return _sanitize_text_with_patterns(node.name, prefix_patterns, username_patterns)
         return node
 
     return _walk(value)
+
+
+def sanitize_report(
+    value: Any,
+    *,
+    extra_paths: Sequence[Path | str] = (),
+) -> Any:
+    """Recursively sanitize every string, path, key, and raw byte blob in a report."""
+    return _sanitize_report_with_patterns(
+        value,
+        _compile_host_prefix_patterns(extra_paths),
+        _compile_username_patterns(),
+    )
 
 
 def load_dotenv(env_path: Path) -> dict[str, str]:
@@ -334,7 +371,12 @@ def _is_unsafe_absolute_path(raw: str) -> bool:
     return False
 
 
-def _normalize_declared_path(raw: str | None) -> str | None:
+def _normalize_declared_path(
+    raw: str | None,
+    *,
+    _prefix_patterns: Sequence[re.Pattern[str]] | None = None,
+    _username_patterns: Sequence[re.Pattern[str]] | None = None,
+) -> str | None:
     """Normalize a package-relative path declared in `MicrosoftGame.Config`."""
     if raw is None:
         return None
@@ -351,7 +393,11 @@ def _normalize_declared_path(raw: str | None) -> str | None:
     parts = [part for part in cleaned.replace("\\", "/").split("/") if part and part != "."]
     if not parts:
         return None
-    sanitized = sanitize_text("/".join(parts))
+    joined = "/".join(parts)
+    if _prefix_patterns is not None and _username_patterns is not None:
+        sanitized = _sanitize_text_with_patterns(joined, _prefix_patterns, _username_patterns)
+    else:
+        sanitized = sanitize_text(joined)
     return sanitized if sanitized else "<path>"
 
 
@@ -470,11 +516,26 @@ def parse_microsoft_game_config(
     if _local_name(root.tag).lower() != "game":
         raise GameConfigError("Expected <Game> root element in MicrosoftGame.Config")
 
+    prefix_patterns = _compile_host_prefix_patterns()
+    username_patterns = _compile_username_patterns()
+
+    def _clean(val: str | None) -> str | None:
+        if val is None:
+            return None
+        return _sanitize_text_with_patterns(val, prefix_patterns, username_patterns)
+
+    def _clean_path(val: str | None) -> str | None:
+        return _normalize_declared_path(
+            val,
+            _prefix_patterns=prefix_patterns,
+            _username_patterns=username_patterns,
+        )
+
     identity_el = _find_child(root, "Identity")
     identity: dict[str, str | None] = {
-        "name": sanitize_text(_get_attr(identity_el, "Name")),
-        "publisher": sanitize_text(_get_attr(identity_el, "Publisher")),
-        "version": sanitize_text(_get_attr(identity_el, "Version")),
+        "name": _clean(_get_attr(identity_el, "Name")),
+        "publisher": _clean(_get_attr(identity_el, "Publisher")),
+        "version": _clean(_get_attr(identity_el, "Version")),
     }
 
     executables: list[dict[str, str | None]] = []
@@ -483,30 +544,32 @@ def parse_microsoft_game_config(
         for exe_el in _iter_children(exe_list_el, "Executable"):
             executables.append(
                 {
-                    "name": _normalize_declared_path(_get_attr(exe_el, "Name")),
-                    "id": sanitize_text(_get_attr(exe_el, "Id")),
-                    "targetDeviceFamily": sanitize_text(_get_attr(exe_el, "TargetDeviceFamily")),
-                    "alias": sanitize_text(_get_attr(exe_el, "Alias")),
+                    "name": _clean_path(_get_attr(exe_el, "Name")),
+                    "id": _clean(_get_attr(exe_el, "Id")),
+                    "targetDeviceFamily": _clean(_get_attr(exe_el, "TargetDeviceFamily")),
+                    "alias": _clean(_get_attr(exe_el, "Alias")),
                 }
             )
 
     sv_el = _find_child(root, "ShellVisuals")
     shell_visuals: dict[str, str | None] = {
-        "defaultDisplayName": sanitize_text(_get_attr(sv_el, "DefaultDisplayName")),
-        "splashScreenImage": _normalize_declared_path(_get_attr(sv_el, "SplashScreenImage")),
-        "storeLogo": _normalize_declared_path(_get_attr(sv_el, "StoreLogo")),
-        "square150x150Logo": _normalize_declared_path(_get_attr(sv_el, "Square150x150Logo")),
-        "square44x44Logo": _normalize_declared_path(_get_attr(sv_el, "Square44x44Logo")),
-        "square480x480Logo": _normalize_declared_path(_get_attr(sv_el, "Square480x480Logo")),
-        "backgroundColor": sanitize_text(_get_attr(sv_el, "BackgroundColor")),
+        "defaultDisplayName": _clean(_get_attr(sv_el, "DefaultDisplayName")),
+        "splashScreenImage": _clean_path(_get_attr(sv_el, "SplashScreenImage")),
+        "storeLogo": _clean_path(_get_attr(sv_el, "StoreLogo")),
+        "square150x150Logo": _clean_path(_get_attr(sv_el, "Square150x150Logo")),
+        "square44x44Logo": _clean_path(_get_attr(sv_el, "Square44x44Logo")),
+        "square480x480Logo": _clean_path(_get_attr(sv_el, "Square480x480Logo")),
+        "backgroundColor": _clean(_get_attr(sv_el, "BackgroundColor")),
     }
 
     languages: list[str] = []
+    seen_langs: set[str] = set()
     resources_el = _find_child(root, "Resources")
     if resources_el is not None:
         for res_el in _iter_children(resources_el, "Resource"):
-            lang = sanitize_text(_get_attr(res_el, "Language"))
-            if lang and lang not in languages:
+            lang = _clean(_get_attr(res_el, "Language"))
+            if lang and lang not in seen_langs:
+                seen_langs.add(lang)
                 languages.append(lang)
 
     vm_el = _find_child(root, "VirtualMachine")
@@ -514,13 +577,13 @@ def parse_microsoft_game_config(
     if vm_el is not None:
         virtual_machine = {"present": True}
         for key, val in vm_el.attrib.items():
-            cleaned = sanitize_text(val.strip())
+            cleaned = _clean(val.strip())
             if cleaned is not None and cleaned != "":
-                virtual_machine[_local_name(key)] = cleaned
+                virtual_machine[_sanitize_text_with_patterns(_local_name(key), prefix_patterns, username_patterns)] = cleaned
         for child in vm_el:
-            txt = sanitize_text(_get_text(child))
+            txt = _clean(_get_text(child))
             if txt is not None:
-                virtual_machine[_local_name(child.tag)] = txt
+                virtual_machine[_sanitize_text_with_patterns(_local_name(child.tag), prefix_patterns, username_patterns)] = txt
 
     dr_el = _find_child(root, "DesktopRegistration")
     dr_mod_folder_el = _find_child(dr_el, "ModFolder") if dr_el is not None else None
@@ -529,7 +592,12 @@ def parse_microsoft_game_config(
         desktop_registration = {
             "present": True,
             "hasModFolder": dr_mod_folder_el is not None,
-            "childTags": sorted({_local_name(child.tag) for child in dr_el}),
+            "childTags": sorted(
+                {
+                    _sanitize_text_with_patterns(_local_name(child.tag), prefix_patterns, username_patterns)
+                    for child in dr_el
+                }
+            ),
         }
 
     root_mod_folder_el = _find_child(root, "ModFolder")
@@ -537,54 +605,54 @@ def parse_microsoft_game_config(
     mod_folder: dict[str, Any] | None = None
     if mod_folder_el is not None:
         mod_folder = {
-            "name": _normalize_declared_path(
+            "name": _clean_path(
                 _get_attr(mod_folder_el, "Name") or _get_text(mod_folder_el)
             ),
             "readOnly": _parse_optional_bool(_get_attr(mod_folder_el, "ReadOnly")),
         }
 
-    return sanitize_report(
-        {
-            "configVersion": sanitize_text(_get_attr(root, "configVersion")),
-            "identity": identity,
-            "titleId": sanitize_text(_get_text(_find_child(root, "TitleId"))),
-            "storeId": sanitize_text(_get_text(_find_child(root, "StoreId"))),
-            "msaAppId": sanitize_text(_get_text(_find_child(root, "MSAAppId"))),
-            "executables": executables,
-            "shellVisuals": shell_visuals,
-            "resources": {"languages": languages},
-            "virtualMachine": virtual_machine,
-            "modFolder": mod_folder,
-            "desktopRegistration": desktop_registration,
-        }
-    )
+    return {
+        "configVersion": _clean(_get_attr(root, "configVersion")),
+        "identity": identity,
+        "titleId": _clean(_get_text(_find_child(root, "TitleId"))),
+        "storeId": _clean(_get_text(_find_child(root, "StoreId"))),
+        "msaAppId": _clean(_get_text(_find_child(root, "MSAAppId"))),
+        "executables": executables,
+        "shellVisuals": shell_visuals,
+        "resources": {"languages": languages},
+        "virtualMachine": virtual_machine,
+        "modFolder": mod_folder,
+        "desktopRegistration": desktop_registration,
+    }
 
 
 def _locate_microsoft_game_config(game_dir: Path) -> Path | None:
     """Locate `MicrosoftGame.Config` case-insensitively at root or 1 level deep."""
     try:
-        root_entries = sorted(game_dir.iterdir(), key=lambda p: (p.name.lower(), p.name))
+        with os.scandir(game_dir) as it:
+            root_entries = sorted(it, key=lambda e: (e.name.lower(), e.name))
     except OSError:
         return None
 
     for entry in root_entries:
         try:
-            if entry.is_file() and entry.name.lower() == "microsoftgame.config":
-                return entry
+            if entry.name.lower() == "microsoftgame.config" and entry.is_file():
+                return Path(entry.path)
         except OSError:
             continue
 
     for entry in root_entries:
         try:
-            if not entry.is_dir() or entry.is_symlink():
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                 continue
-            sub_entries = sorted(entry.iterdir(), key=lambda p: (p.name.lower(), p.name))
+            with os.scandir(entry.path) as sub_it:
+                sub_entries = sorted(sub_it, key=lambda e: (e.name.lower(), e.name))
         except OSError:
             continue
         for sub in sub_entries:
             try:
-                if sub.is_file() and sub.name.lower() == "microsoftgame.config":
-                    return sub
+                if sub.name.lower() == "microsoftgame.config" and sub.is_file():
+                    return Path(sub.path)
             except OSError:
                 continue
 
@@ -606,10 +674,13 @@ def _resolve_case_insensitive_in_root(root: Path, root_resolved: Path, parts: li
         if matched is None:
             try:
                 target_lower = part.lower()
-                for entry in sorted(current.iterdir(), key=lambda p: (p.name.lower(), p.name)):
-                    if entry.name.lower() == target_lower:
-                        matched = entry
-                        break
+                with os.scandir(current) as it:
+                    candidates = sorted(
+                        (e.name for e in it if e.name.lower() == target_lower),
+                        key=lambda n: (n.lower(), n),
+                    )
+                if candidates:
+                    matched = current / candidates[0]
             except OSError:
                 return None
 
@@ -654,30 +725,33 @@ def _classify_header_format(header: bytes, size_bytes: int, non_zero: bool) -> s
     return "binary"
 
 
-def _probe_file_completeness(path: Path) -> dict[str, Any]:
-    """Inspect a file's size and leading header completeness without returning raw bytes."""
-    try:
-        if not path.is_file():
+def _probe_file_completeness(path: Path, *, known_size: int | None = None) -> dict[str, Any]:
+    """Inspect a file's size and leading header completeness without full-file reads."""
+    if known_size is None:
+        try:
+            if not path.is_file():
+                return {
+                    "present": False,
+                    "sizeBytes": 0,
+                    "nonZeroHeader": False,
+                    "headerFormat": None,
+                    "partialDownloadSuspected": False,
+                    "complete": False,
+                    "status": "missing",
+                }
+            size_bytes = path.stat().st_size
+        except OSError:
             return {
-                "present": False,
+                "present": True,
                 "sizeBytes": 0,
                 "nonZeroHeader": False,
                 "headerFormat": None,
                 "partialDownloadSuspected": False,
                 "complete": False,
-                "status": "missing",
+                "status": "unreadable",
             }
-        size_bytes = path.stat().st_size
-    except OSError:
-        return {
-            "present": True,
-            "sizeBytes": 0,
-            "nonZeroHeader": False,
-            "headerFormat": None,
-            "partialDownloadSuspected": False,
-            "complete": False,
-            "status": "unreadable",
-        }
+    else:
+        size_bytes = known_size
 
     if size_bytes == 0:
         return {
@@ -690,9 +764,11 @@ def _probe_file_completeness(path: Path) -> dict[str, Any]:
             "status": "empty",
         }
 
+    probe_len = min(size_bytes, HEADER_PROBE_BYTES)
     try:
-        with path.open("rb") as fh:
-            header = fh.read(HEADER_PROBE_BYTES)
+        # Unbuffered read of only the leading header avoids 8 KiB read-ahead per archive.
+        with path.open("rb", buffering=0) as fh:
+            header = fh.read(probe_len)
     except OSError:
         return {
             "present": True,
@@ -704,7 +780,7 @@ def _probe_file_completeness(path: Path) -> dict[str, Any]:
             "status": "unreadable",
         }
 
-    non_zero = any(byte != 0 for byte in header)
+    non_zero = header != _ZERO_HEADER_PROBE[: len(header)]
     header_format = _classify_header_format(header, size_bytes, non_zero)
     if not non_zero:
         return {
@@ -840,14 +916,18 @@ def summarize_archive_inventory(archives: Sequence[Mapping[str, Any]]) -> dict[s
     total_bytes = 0
     complete_bytes = 0
     incomplete_bytes = 0
-    sizes: list[int] = []
+    min_bytes: int | None = None
+    max_bytes = 0
     status_counts: dict[str, int] = {}
     format_counts: dict[str, int] = {}
 
     for item in archives:
         size_bytes = max(0, int(item.get("sizeBytes", 0)))
-        sizes.append(size_bytes)
         total_bytes += size_bytes
+        if min_bytes is None or size_bytes < min_bytes:
+            min_bytes = size_bytes
+        if size_bytes > max_bytes:
+            max_bytes = size_bytes
 
         complete = bool(item.get("complete", False))
         if complete:
@@ -869,9 +949,6 @@ def summarize_archive_inventory(archives: Sequence[Mapping[str, Any]]) -> dict[s
         header_fmt = str(item.get("headerFormat") or "unknown")
         format_counts[header_fmt] = format_counts.get(header_fmt, 0) + 1
 
-    min_bytes = min(sizes) if sizes else 0
-    max_bytes = max(sizes) if sizes else 0
-
     return {
         "archiveCount": archive_count,
         "completeCount": complete_count,
@@ -882,7 +959,7 @@ def summarize_archive_inventory(archives: Sequence[Mapping[str, Any]]) -> dict[s
         "totalBytes": total_bytes,
         "completeBytes": complete_bytes,
         "incompleteBytes": incomplete_bytes,
-        "minBytes": min_bytes,
+        "minBytes": min_bytes if min_bytes is not None else 0,
         "maxBytes": max_bytes,
         "avgBytes": safe_ratio(total_bytes, archive_count, digits=2),
         "completeCountRatio": safe_ratio(complete_count, archive_count),
@@ -937,50 +1014,70 @@ def _catalog_package_files(game_dir: Path, game_dir_resolved: Path) -> dict[str,
     """Catalog bundled `.dll` files and sanitized `.rpf` archive inventory/summary."""
     dlls: list[dict[str, Any]] = []
     raw_archives: list[dict[str, Any]] = []
+    dll_complete_count = 0
+    dll_incomplete_count = 0
+    dll_total_bytes = 0
     rpf_count = 0
     rpf_complete_count = 0
     rpf_incomplete_count = 0
     rpf_total_bytes = 0
 
-    stack: list[tuple[Path, int]] = [(game_dir, 0)]
+    stack: list[tuple[Path, int, str]] = [(game_dir, 0, "")]
     visited_dirs: set[Path] = {game_dir_resolved}
 
     while stack:
-        current_dir, depth = stack.pop()
+        current_dir, depth, current_rel = stack.pop()
         try:
-            entries = sorted(current_dir.iterdir(), key=lambda p: (p.name.lower(), p.name))
+            with os.scandir(current_dir) as it:
+                entries = sorted(it, key=lambda e: (e.name.lower(), e.name))
         except OSError:
             continue
 
-        subdirs: list[tuple[Path, int]] = []
+        subdirs: list[tuple[Path, int, str]] = []
         for entry in entries:
             try:
                 if entry.is_symlink():
                     continue
-                if entry.is_dir():
+                if entry.is_dir(follow_symlinks=False):
                     if depth < MAX_WALK_DEPTH:
-                        resolved_sub = entry.resolve()
+                        entry_path = Path(entry.path)
+                        resolved_sub = entry_path.resolve()
                         if resolved_sub.is_relative_to(game_dir_resolved) and resolved_sub not in visited_dirs:
                             visited_dirs.add(resolved_sub)
-                            subdirs.append((entry, depth + 1))
+                            sub_rel = f"{current_rel}/{entry.name}" if current_rel else entry.name
+                            subdirs.append((entry_path, depth + 1, sub_rel))
                     continue
-                if not entry.is_file():
+                if not entry.is_file(follow_symlinks=False):
                     continue
             except OSError:
                 continue
 
-            lower_name = entry.name.lower()
+            name = entry.name
+            lower_name = name.lower()
+            if not (lower_name.endswith(".dll") or lower_name.endswith(".rpf")):
+                continue
+
+            try:
+                known_size: int | None = entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                known_size = None
+
+            entry_path = Path(entry.path)
+            rel_path = f"{current_rel}/{name}" if current_rel else name
+
             if lower_name.endswith(".dll"):
-                probe = _probe_file_completeness(entry)
-                try:
-                    rel_path = _relative_posix(entry.resolve(), game_dir_resolved)
-                except (OSError, ValueError):
-                    rel_path = entry.name
+                probe = _probe_file_completeness(entry_path, known_size=known_size)
+                size_bytes = int(probe["sizeBytes"])
+                dll_total_bytes += size_bytes
+                if probe["complete"]:
+                    dll_complete_count += 1
+                else:
+                    dll_incomplete_count += 1
                 dlls.append(
                     {
-                        "basename": entry.name,
+                        "basename": name,
                         "relativePath": rel_path,
-                        "sizeBytes": probe["sizeBytes"],
+                        "sizeBytes": size_bytes,
                         "nonZeroHeader": probe["nonZeroHeader"],
                         "headerFormat": probe["headerFormat"],
                         "partialDownloadSuspected": probe["partialDownloadSuspected"],
@@ -988,19 +1085,15 @@ def _catalog_package_files(game_dir: Path, game_dir_resolved: Path) -> dict[str,
                         "status": probe["status"],
                     }
                 )
-            elif lower_name.endswith(".rpf"):
+            else:
                 rpf_count += 1
-                probe = _probe_file_completeness(entry)
+                probe = _probe_file_completeness(entry_path, known_size=known_size)
                 size_bytes = int(probe["sizeBytes"])
                 rpf_total_bytes += size_bytes
                 if probe["complete"]:
                     rpf_complete_count += 1
                 else:
                     rpf_incomplete_count += 1
-                try:
-                    rel_path = _relative_posix(entry.resolve(), game_dir_resolved)
-                except (OSError, ValueError):
-                    rel_path = entry.name
                 raw_archives.append(
                     {
                         "pathHash": _archive_path_hash(rel_path),
@@ -1028,9 +1121,9 @@ def _catalog_package_files(game_dir: Path, game_dir_resolved: Path) -> dict[str,
     return {
         "dlls": dlls,
         "dllCount": len(dlls),
-        "dllCompleteCount": sum(1 for item in dlls if item["complete"]),
-        "dllIncompleteCount": sum(1 for item in dlls if not item["complete"]),
-        "dllTotalBytes": sum(int(item["sizeBytes"]) for item in dlls),
+        "dllCompleteCount": dll_complete_count,
+        "dllIncompleteCount": dll_incomplete_count,
+        "dllTotalBytes": dll_total_bytes,
         "rpfCount": rpf_count,
         "rpfCompleteCount": rpf_complete_count,
         "rpfIncompleteCount": rpf_incomplete_count,
@@ -1040,7 +1133,11 @@ def _catalog_package_files(game_dir: Path, game_dir_resolved: Path) -> dict[str,
     }
 
 
-def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
+def inspect_game_directory(
+    game_dir: str | os.PathLike[str],
+    *,
+    _extra_paths: Sequence[Path | str] = (),
+) -> dict[str, Any]:
     """Inspect a local Xbox Series game directory and return a sanitized readiness report.
 
     Never emits host absolute paths, UNC paths, usernames, copyrighted archive names,
@@ -1066,11 +1163,11 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
                 "inventory": empty_inventory,
                 "readiness": empty_readiness,
             },
-            extra_paths=(base_path,),
+            extra_paths=(base_path, *_extra_paths),
         )
 
     game_dir_resolved = base_path.resolve()
-    extra_paths = (base_path, game_dir_resolved)
+    extra_paths = (base_path, game_dir_resolved, *_extra_paths)
     inventory = _catalog_package_files(base_path, game_dir_resolved)
     dll_complete_ratio = safe_ratio(inventory["dllCompleteCount"], inventory["dllCount"])
     archive_complete_ratio = safe_ratio(inventory["rpfCompleteCount"], inventory["rpfCount"])
@@ -1142,6 +1239,8 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
     package_root_resolved = package_root.resolve()
 
     executable_checks: list[dict[str, Any]] = []
+    present_exes = complete_exes = missing_exes = incomplete_exes = 0
+    partial_detected = inventory["dllIncompleteCount"] > 0 or inventory["rpfIncompleteCount"] > 0
     for exe in parsed_config["executables"]:
         asset_check = _check_declared_asset(
             exe.get("name"),
@@ -1149,6 +1248,16 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
             package_root_resolved=package_root_resolved,
             game_dir_resolved=game_dir_resolved,
         )
+        if asset_check["present"]:
+            present_exes += 1
+            if asset_check["complete"]:
+                complete_exes += 1
+            else:
+                incomplete_exes += 1
+        else:
+            missing_exes += 1
+        if asset_check["partialDownloadSuspected"]:
+            partial_detected = True
         executable_checks.append(
             {
                 "id": exe.get("id"),
@@ -1159,6 +1268,7 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
         )
 
     visual_checks: list[dict[str, Any]] = []
+    present_visuals = complete_visuals = missing_visuals = incomplete_visuals = 0
     sv_cfg = parsed_config["shellVisuals"]
     for field_key, xml_attr in SHELL_VISUAL_IMAGE_FIELDS:
         declared = sv_cfg.get(field_key)
@@ -1170,6 +1280,16 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
             package_root_resolved=package_root_resolved,
             game_dir_resolved=game_dir_resolved,
         )
+        if asset_check["present"]:
+            present_visuals += 1
+            if asset_check["complete"]:
+                complete_visuals += 1
+            else:
+                incomplete_visuals += 1
+        else:
+            missing_visuals += 1
+        if asset_check["partialDownloadSuspected"]:
+            partial_detected = True
         visual_checks.append(
             {
                 "field": field_key,
@@ -1178,26 +1298,6 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
             }
         )
 
-    present_exes = sum(1 for item in executable_checks if item["present"])
-    complete_exes = sum(1 for item in executable_checks if item["complete"])
-    missing_exes = sum(1 for item in executable_checks if not item["present"])
-    incomplete_exes = sum(
-        1 for item in executable_checks if item["present"] and not item["complete"]
-    )
-
-    present_visuals = sum(1 for item in visual_checks if item["present"])
-    complete_visuals = sum(1 for item in visual_checks if item["complete"])
-    missing_visuals = sum(1 for item in visual_checks if not item["present"])
-    incomplete_visuals = sum(
-        1 for item in visual_checks if item["present"] and not item["complete"]
-    )
-
-    has_partial_downloads = bool(
-        any(item["partialDownloadSuspected"] for item in executable_checks)
-        or any(item["partialDownloadSuspected"] for item in visual_checks)
-        or inventory["dllIncompleteCount"] > 0
-        or inventory["rpfIncompleteCount"] > 0
-    )
     all_declared_complete = bool(
         complete_exes == len(executable_checks)
         and complete_visuals == len(visual_checks)
@@ -1218,7 +1318,7 @@ def inspect_game_directory(game_dir: str | os.PathLike[str]) -> dict[str, Any]:
             "inventory": inventory,
             "readiness": {
                 "allDeclaredAssetsComplete": all_declared_complete,
-                "hasPartialDownloads": has_partial_downloads,
+                "hasPartialDownloads": partial_detected,
                 "declaredExecutableCount": len(executable_checks),
                 "presentExecutableCount": present_exes,
                 "completeExecutableCount": complete_exes,
@@ -1426,12 +1526,12 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(format_report_text(report))
             return 1
-        extra_paths: tuple[Path, ...] = (args.repo_root, repo_root_resolved, target_dir)
+        extra_paths: tuple[Path, ...] = (args.repo_root, repo_root_resolved)
     else:
         target_dir = args.game_dir
-        extra_paths = (target_dir,)
+        extra_paths = ()
 
-    report = sanitize_report(inspect_game_directory(target_dir), extra_paths=extra_paths)
+    report = inspect_game_directory(target_dir, _extra_paths=extra_paths)
     if args.json:
         print(json.dumps(report, indent=2))
     else:
