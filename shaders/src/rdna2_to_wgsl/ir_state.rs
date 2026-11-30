@@ -385,6 +385,7 @@ impl IrEmitter {
         }
         let mut cbv_merged_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
         let mut cbv_dynamic_to_sbuf: Vec<(CbvKey, ResourceKey)> = Vec::new();
+        let mut cbv_dynamic_to_sbuf_keys: BTreeSet<CbvKey> = BTreeSet::new();
         let mut standalone_cbv_slots: Vec<&CbvSlotPlan> = Vec::with_capacity(plan.cbv_slots.len());
         let needs_uniform_reduction =
             plan.cbv_slots.len() > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE;
@@ -418,23 +419,43 @@ impl IrEmitter {
                 None
             };
             if let Some(sbuf_key) = matched_sbuf {
-                if needs_uniform_reduction || (slot.has_dynamic_offset && !slot.has_static_offset) {
+                if needs_uniform_reduction
+                    || (slot.has_dynamic_offset
+                        && (!slot.has_static_offset
+                            || (slot.has_buffer_load && plan.stage == ShaderStage::Compute)))
+                {
                     cbv_merged_to_sbuf.push((slot.key, sbuf_key));
                     continue;
                 }
                 if slot.has_dynamic_offset {
                     cbv_dynamic_to_sbuf.push((slot.key, sbuf_key));
+                    cbv_dynamic_to_sbuf_keys.insert(slot.key);
                 }
             }
             standalone_cbv_slots.push(slot);
         }
 
-        // Excess uniform buffer spillover (#2110):
-        // If standalone CBVs still exceed D3D12's 12-uniform-buffer-per-stage hardware ceiling
-        // and the stage has storage-buffer headroom (< 16 including runtime-owned `rt_arena` and
-        // `ms_out`), promote highest-index non-RootConstants CBVs to `var<storage, read>`
-        // (`stage_reflection.cpp` accepts CBV/SRV/UAV for `read_only_storage`, and all guest
-        // D3D12 buffers carry `GpuBufferUsage::Storage`).
+        // Standalone dynamic-offset `s_buffer_load*` storage promotion (#663) + excess uniform
+        // buffer spillover (#2110):
+        //
+        // 1. Any standalone non-RootConstants buffer V# read via `s_buffer_load*` with a dynamic
+        //    SGPR `soffset` can index records far past the 256 B default uniform view (and may
+        //    also be bound smaller than 256 B). Keeping it as a fixed 256 B `var<uniform>`
+        //    clamps or wraps offsets at 64 dwords, corrupting loop-bound / record loads and
+        //    causing compute GPU hangs. Promote reflected standalone dynamic `s_buffer_load*` CBVs
+        //    (and any compute dynamic `s_buffer_load*` CBV) to runtime-sized `var<storage, read>:
+        //    array<u32>` whenever storage-buffer headroom permits
+        //    (`< WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE`), so `translate_smem` emits exact
+        //    `arrayLength` bounds-checked loads returning `0u` OOB. Slots already routed to a
+        //    shared storage buffer via `cbv_dynamic_to_sbuf` are skipped so we never emit a
+        //    duplicate aliasing storage binding for the same descriptor.
+        //    (`stage_reflection.cpp` and `web/workers/reflection_loader.js` accept CBV/SRV/UAV
+        //    for `read-only-storage`, and all guest D3D12 buffers carry `GpuBufferUsage::Storage`.)
+        //
+        // 2. If remaining standalone uniforms still exceed D3D12's 12-uniform-buffer-per-stage
+        //    hardware ceiling and storage-buffer headroom remains (< 16 including runtime-owned
+        //    `rt_arena` and `ms_out`), promote highest-index remaining non-RootConstants CBVs to
+        //    `var<storage, read>`.
         let mut promoted_cbv_keys: BTreeSet<CbvKey> = BTreeSet::new();
         let mut remaining_uniforms = standalone_cbv_slots.len();
         let mut effective_storage_buffers = plan.storage_buf_slots.len()
@@ -448,6 +469,38 @@ impl IrEmitter {
             } else {
                 0
             };
+        for pass in 0..2u8 {
+            for slot in &standalone_cbv_slots {
+                if effective_storage_buffers >= WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE {
+                    break;
+                }
+                if !slot.has_dynamic_offset
+                    || !slot.has_buffer_load
+                    || cbv_dynamic_to_sbuf_keys.contains(&slot.key)
+                    || promoted_cbv_keys.contains(&slot.key)
+                {
+                    continue;
+                }
+                let src = plan.cbv_sources.get(&slot.key).copied();
+                if matches!(src, Some(WgslBindingSource::RootConstants { .. })) {
+                    continue;
+                }
+                // Pass 0 prioritizes reflected descriptors across all stages; Pass 1 also covers
+                // unreflected compute `s_buffer_load*` V# slots while preserving legacy raw-slot
+                // graphics uniform-sizing behavior.
+                let eligible = match pass {
+                    0 => src.is_some(),
+                    _ => src.is_none() && plan.stage == ShaderStage::Compute,
+                };
+                if !eligible {
+                    continue;
+                }
+                if promoted_cbv_keys.insert(slot.key) {
+                    remaining_uniforms -= 1;
+                    effective_storage_buffers += 1;
+                }
+            }
+        }
         if remaining_uniforms > WEBGPU_D3D12_MAX_UNIFORM_BUFFERS_PER_STAGE
             && effective_storage_buffers < WEBGPU_D3D12_MAX_STORAGE_BUFFERS_PER_STAGE
         {
@@ -457,10 +510,12 @@ impl IrEmitter {
                 {
                     break;
                 }
-                if matches!(
-                    plan.cbv_sources.get(&slot.key),
-                    Some(WgslBindingSource::RootConstants { .. })
-                ) {
+                if promoted_cbv_keys.contains(&slot.key)
+                    || matches!(
+                        plan.cbv_sources.get(&slot.key),
+                        Some(WgslBindingSource::RootConstants { .. })
+                    )
+                {
                     continue;
                 }
                 promoted_cbv_keys.insert(slot.key);
@@ -472,7 +527,8 @@ impl IrEmitter {
         if !standalone_cbv_slots.is_empty() {
             let mut cbv_struct_by_count: BTreeMap<u32, Handle<Type>> = BTreeMap::new();
             let mut uniform_idx = 0usize;
-            for (idx, slot) in standalone_cbv_slots.iter().enumerate() {
+            let mut promoted_idx = 0usize;
+            for slot in &standalone_cbv_slots {
                 if promoted_cbv_keys.contains(&slot.key) {
                     let arr_ty = *u32_runtime_arr_ty_opt.get_or_insert_with(|| {
                         insert_type(
@@ -489,7 +545,8 @@ impl IrEmitter {
                     next_extra_binding = next_extra_binding.saturating_add(1);
                     let binding_num =
                         alloc_group0_binding(&mut used_group0_bindings, preferred_binding);
-                    let name = format!("cb{idx}");
+                    let name = format!("cb_buf{promoted_idx}");
+                    promoted_idx += 1;
                     let g = module.global_variables.append(
                         GlobalVariable {
                             name: Some(name.clone()),

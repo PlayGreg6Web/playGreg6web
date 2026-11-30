@@ -3074,3 +3074,87 @@ fn divergent_branch_sampler_desc_loads_do_not_leak_root_descriptor_in_mesh_compu
     );
     assert_naga_wgsl_valid(&vs_out.wgsl);
 }
+
+#[test]
+fn right_shifted_2level_cbv_ptr_is_not_tainted_and_patched_two_way_vsharp_recovers() {
+    // 1. 2-level CBV pointer loaded from Table(s4, 0x20), packed via `s_lshr_b64 ..., 8` and
+    //    restored via `s_lshl_b64 ..., 8` -> inner `s_load_dwordx4` resolves to Table(s4, 0x20)
+    //    AND the outer pointer load is suppressed (zero leaked RootDescriptor(s4) CBV!).
+    // 2. Two-way diamond loading Table(s4, 0x40) vs Table(s4, 0x60) into s[24:27], followed by
+    //    dynamic base offset `s_add_u32 s24, s24, s0` on word 0 -> `resolve_vsharp_origin`
+    //    recovers `TableDescChoice` from intact words 2..3 so `buffer_store_dword` emits both
+    //    static Table UAV bindings with zero unresolved bindings.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 10, 4)); // s10 = s4
+    words.push(enc_sop1(0x03, 11, 128)); // s11 = 0
+    // 1) 2-level CBV pointer -> s[16:17], pack/unpack via s_lshr_b64/s_lshl_b64 by 8
+    words.extend_from_slice(&enc_smem(0x01, 16, 5, 0x7D, 0x20, false, false));
+    words.push(enc_sop2(0x21, 16, 16, 128 + 8)); // s_lshr_b64 s[16:17], s[16:17], 8
+    words.push(enc_sop1(0x03, 17, 128)); // s17 = 0
+    words.push(enc_sop2(0x1F, 16, 16, 128 + 8)); // s_lshl_b64 s[16:17], s[16:17], 8
+    words.extend_from_slice(&enc_smem(0x02, 20, 8, 0x7D, 0, false, false)); // CBV data -> s[20:23]
+
+    // 2) Two-way TableDescChoice on s[24:27]: s4+0x40 vs s4+0x60
+    words.push(enc_sopc(0x06, 20, 128)); // compare runtime CBV dword s20 == 0
+    let cbr = words.len();
+    words.push(0); // s_cbranch_scc0 L_ELSE
+    words.extend_from_slice(&enc_smem(0x02, 24, 5, 0x7D, 0x40, false, false));
+    let br = words.len();
+    words.push(0); // s_branch L_MERGE
+    let else_off = words.len() * 4;
+    words.extend_from_slice(&enc_smem(0x02, 24, 5, 0x7D, 0x60, false, false));
+    let merge_off = words.len() * 4;
+    words[cbr] = enc_sopp(0x04, branch_simm(cbr * 4, else_off));
+    words[br] = enc_sopp(0x02, branch_simm(br * 4, merge_off));
+    // Dynamically offset word 0 of s[24:27] -> forces TableDescChoice word-pair recovery!
+    words.push(enc_sop2(0x00, 24, 24, 0));
+    words.push(enc_vop1(0x01, 4, 20));
+    let st_w0 = (0b111000u32 << 26) | (0x1Cu32 << 18) | (1u32 << 12);
+    let st_w1 = (0x80u32 << 24) | (6u32 << 16) | (4u32 << 8); // srsrc=6 (s[24:27])
+    words.extend_from_slice(&[st_w0, st_w1]);
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_as(&words, Rdna2StageOverride::Compute);
+    assert!(out.naga_validated);
+    assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
+    assert!(
+        out.bindings.iter().all(|b| b.source.is_some()),
+        "all bindings must resolve cleanly: {:?}",
+        out.bindings
+    );
+    assert!(
+        !out.bindings.iter().any(|b| {
+            matches!(
+                b.source,
+                Some(WgslBindingSource::RootDescriptor { user_sgpr: 4, .. })
+            )
+        }),
+        "RightShiftedPtr outer pointer load must be suppressed (no leaked RootDescriptor(s4)): {:?}",
+        out.bindings
+    );
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "uniform"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x20,
+                })
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x40,
+                })
+    }));
+    assert!(out.bindings.iter().any(|b| {
+        b.kind == "storage"
+            && b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x60,
+                })
+    }));
+    assert_naga_wgsl_valid(&out.wgsl);
+}

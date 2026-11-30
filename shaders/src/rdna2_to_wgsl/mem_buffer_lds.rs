@@ -1,7 +1,7 @@
 
 use naga::{
     AtomicFunction, BinaryOperator, Expression, GlobalVariable, Handle, MathFunction,
-    PredeclaredType, Scalar, ScalarKind, Span, Statement,
+    PredeclaredType, Scalar, ScalarKind, Span, Statement, SwitchCase, SwitchValue,
 };
 
 use crate::convert::ShaderStage;
@@ -102,6 +102,7 @@ impl IrEmitter {
                 vec4_count: cb_vec4_count,
             } => {
                 let total_dwords = cb_vec4_count.max(1).saturating_mul(4);
+                let is_buffer_load = matches!(op, 0x08..=0x0C);
                 let cb_ptr = self.raw_expr(Expression::GlobalVariable(cb_global));
                 let data_ptr = self.emit_expr(Expression::AccessIndex {
                     base: cb_ptr,
@@ -111,6 +112,8 @@ impl IrEmitter {
                 let dyn_lits = base_word_dyn.map(|_| {
                     (
                         self.lit_u32(total_dwords),
+                        self.lit_u32(total_dwords - 1),
+                        self.lit_u32(0),
                         self.lit_u32(2),
                         self.lit_u32(3),
                     )
@@ -120,8 +123,10 @@ impl IrEmitter {
                     let Some(dst_reg) = checked_sgpr_reg(sdata, k) else {
                         break;
                     };
-                    let elem_val = if let (Some(base_w), Some((total_lit, two, three))) =
-                        (base_word_dyn, dyn_lits)
+                    let elem_val = if let (
+                        Some(base_w),
+                        Some((total_lit, max_word_lit, zero, two, three)),
+                    ) = (base_word_dyn, dyn_lits)
                     {
                         let raw_word = if k == 0 {
                             base_w
@@ -129,18 +134,47 @@ impl IrEmitter {
                             let k_lit = self.lit_u32(u32::from(k));
                             self.emit_bin(BinaryOperator::Add, base_w, k_lit)
                         };
-                        let bounded_word = self.emit_bin(BinaryOperator::Modulo, raw_word, total_lit);
-                        let vec_idx = self.emit_bin(BinaryOperator::ShiftRight, bounded_word, two);
-                        let comp_idx = self.emit_bin(BinaryOperator::And, bounded_word, three);
-                        let vec_ptr = self.emit_expr(Expression::Access {
-                            base: data_ptr,
-                            index: vec_idx,
-                        });
-                        let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
-                        self.emit_expr(Expression::Access {
-                            base: vec_val,
-                            index: comp_idx,
-                        })
+                        if is_buffer_load {
+                            // Exact RDNA2 V# OOB-zero semantics when a dynamic `s_buffer_load*`
+                            // remains on a fixed-size uniform fallback (e.g. stage at the
+                            // 16-storage-buffer ceiling): never wrap modulo `total_dwords`, which
+                            // aliases out-of-range offsets back to dword 0 and corrupts loop bounds.
+                            let in_bounds = self.emit_bin(BinaryOperator::Less, raw_word, total_lit);
+                            let safe_word = self.emit_expr(Expression::Math {
+                                fun: MathFunction::Min,
+                                arg: raw_word,
+                                arg1: Some(max_word_lit),
+                                arg2: None,
+                                arg3: None,
+                            });
+                            let vec_idx = self.emit_bin(BinaryOperator::ShiftRight, safe_word, two);
+                            let comp_idx = self.emit_bin(BinaryOperator::And, safe_word, three);
+                            let vec_ptr = self.emit_expr(Expression::Access {
+                                base: data_ptr,
+                                index: vec_idx,
+                            });
+                            let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
+                            let loaded = self.emit_expr(Expression::Access {
+                                base: vec_val,
+                                index: comp_idx,
+                            });
+                            self.emit_select(in_bounds, loaded, zero)
+                        } else {
+                            let bounded_word =
+                                self.emit_bin(BinaryOperator::Modulo, raw_word, total_lit);
+                            let vec_idx =
+                                self.emit_bin(BinaryOperator::ShiftRight, bounded_word, two);
+                            let comp_idx = self.emit_bin(BinaryOperator::And, bounded_word, three);
+                            let vec_ptr = self.emit_expr(Expression::Access {
+                                base: data_ptr,
+                                index: vec_idx,
+                            });
+                            let vec_val = self.emit_expr(Expression::Load { pointer: vec_ptr });
+                            self.emit_expr(Expression::Access {
+                                base: vec_val,
+                                index: comp_idx,
+                            })
+                        }
                     } else {
                         let word_idx =
                             (static_base_word.saturating_add(u32::from(k))) % total_dwords;
@@ -383,21 +417,25 @@ impl IrEmitter {
         let Some(atomic_op) = mubuf_atomic_op(op) else {
             return false;
         };
-        let (two_way_dispatch, key) = match self.inst_storage_buf_dispatches.get(&inst_idx) {
-            Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
-                (Some((*choice_id, *keys)), keys[0])
-            }
-            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                (None, keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)))
-            }
-            None => (
-                None,
-                self.inst_storage_buf_keys
-                    .get(&inst_idx)
-                    .copied()
-                    .unwrap_or(ResourceKey::RawSlot(srsrc)),
-            ),
-        };
+        let (two_way_dispatch, bounded_dispatch, key) =
+            match self.inst_storage_buf_dispatches.get(&inst_idx) {
+                Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
+                    (Some((*choice_id, *keys)), None, keys[0])
+                }
+                Some(StorageDispatch::BoundedIndexed { choice_id, keys }) => (
+                    None,
+                    (!keys.is_empty()).then_some((*choice_id, keys.len())),
+                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)),
+                ),
+                None => (
+                    None,
+                    None,
+                    self.inst_storage_buf_keys
+                        .get(&inst_idx)
+                        .copied()
+                        .unwrap_or(ResourceKey::RawSlot(srsrc)),
+                ),
+            };
         let Some(&(buf_global, writable, is_atomic)) = self.storage_buf_globals.get(&key) else {
             return false;
         };
@@ -518,6 +556,43 @@ impl IrEmitter {
             });
             return true;
         }
+        if let Some((choice_id, len)) = bounded_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+        {
+            let selector = self.load_local(sel_local);
+            let mut cases = Vec::with_capacity(len + 1);
+            for k in 0..len {
+                let arm_key = match &self.inst_storage_buf_dispatches[&inst_idx] {
+                    StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                    _ => unreachable!(),
+                };
+                let body = if let Some(&(g, true, true)) = self.storage_buf_globals.get(&arm_key) {
+                    self.lower_nested(|s| emit_atomic_on_global(s, g))
+                } else {
+                    naga::Block::new()
+                };
+                cases.push(SwitchCase {
+                    value: SwitchValue::U32(k as u32),
+                    body,
+                    fall_through: false,
+                });
+            }
+            let default_body = if glc {
+                self.lower_nested(|s| {
+                    let zero = s.lit_u32(0);
+                    s.store_vgpr_u32(vdata, zero);
+                })
+            } else {
+                naga::Block::new()
+            };
+            cases.push(SwitchCase {
+                value: SwitchValue::Default,
+                body: default_body,
+                fall_through: false,
+            });
+            self.push_stmt(Statement::Switch { selector, cases });
+            return true;
+        }
 
         emit_atomic_on_global(self, buf_global);
         true
@@ -544,15 +619,18 @@ impl IrEmitter {
         }) else {
             return false;
         };
-        let (two_way_dispatch, key) = if buf_op.is_store() {
+        let (two_way_dispatch, bounded_dispatch, key) = if buf_op.is_store() {
             match self.inst_storage_buf_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
-                    (Some((*choice_id, *keys)), keys[0])
+                    (Some((*choice_id, *keys)), None, keys[0])
                 }
-                Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                    (None, keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)))
-                }
+                Some(StorageDispatch::BoundedIndexed { choice_id, keys }) => (
+                    None,
+                    (!keys.is_empty()).then_some((*choice_id, keys.len())),
+                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)),
+                ),
                 None => (
+                    None,
                     None,
                     self.inst_storage_buf_keys
                         .get(&inst_idx)
@@ -562,6 +640,7 @@ impl IrEmitter {
             }
         } else {
             (
+                None,
                 None,
                 self.inst_storage_buf_keys
                     .get(&inst_idx)
@@ -591,26 +670,14 @@ impl IrEmitter {
             right: two,
         });
 
-        // Emit TwoWayChoice stores before computing `buf_global` length so we never emit a dead
-        // `arrayLength` expression for `buf_global`.
+        // Emit TwoWayChoice / BoundedIndexed stores before computing `buf_global` length so we
+        // never emit a dead `arrayLength` expression for `buf_global`.
         if let StorageBufOpKind::StoreDwords(comps) = buf_op
-            && let Some((choice_id, keys)) = two_way_dispatch
-            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
-            && let (Some(&(g0, true, _)), Some(&(g1, true, _))) = (
-                self.storage_buf_globals.get(&keys[0]),
-                self.storage_buf_globals.get(&keys[1]),
-            )
+            && (two_way_dispatch.is_some() || bounded_dispatch.is_some())
         {
             let mut vals = [None; 4];
             let n = usize::from(comps.min(4));
-            for (k, slot) in vals.iter_mut().enumerate().take(n) {
-                let vf = self.load_vgpr_offset_f32(vdata, k as u8);
-                *slot = Some(self.bitcast_f32_to_u32(vf));
-            }
-            let sel = self.load_local(sel_local);
-            let zero = self.lit_u32(0);
-            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-            let emit_arm = |s: &mut Self, g: Handle<GlobalVariable>| {
+            let emit_arm = |s: &mut Self, g: Handle<GlobalVariable>, vals: &[Option<Handle<Expression>>; 4]| {
                 let ptr = s.raw_expr(Expression::GlobalVariable(g));
                 let len = s.emit_expr(Expression::ArrayLength(ptr));
                 let one_l = s.lit_u32(1);
@@ -626,7 +693,7 @@ impl IrEmitter {
                     left: cl,
                     right: one_l,
                 });
-                for (k, vu) in vals.into_iter().take(n).enumerate() {
+                for (k, &vu) in vals.iter().take(n).enumerate() {
                     let Some(vu) = vu else { continue };
                     let idx_k = if k == 0 {
                         base_dword
@@ -658,17 +725,68 @@ impl IrEmitter {
                     );
                 }
             };
-            let accept = self.lower_nested(|s| emit_arm(s, g0));
-            let reject = self.lower_nested(|s| emit_arm(s, g1));
-            self.func.body.push(
-                Statement::If {
-                    condition: cond,
-                    accept,
-                    reject,
-                },
-                Span::UNDEFINED,
-            );
-            return true;
+            if let Some((choice_id, keys)) = two_way_dispatch
+                && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+                && let (Some(&(g0, true, _)), Some(&(g1, true, _))) = (
+                    self.storage_buf_globals.get(&keys[0]),
+                    self.storage_buf_globals.get(&keys[1]),
+                )
+            {
+                for (k, slot) in vals.iter_mut().enumerate().take(n) {
+                    let vf = self.load_vgpr_offset_f32(vdata, k as u8);
+                    *slot = Some(self.bitcast_f32_to_u32(vf));
+                }
+                let sel = self.load_local(sel_local);
+                let zero = self.lit_u32(0);
+                let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+                let accept = self.lower_nested(|s| emit_arm(s, g0, &vals));
+                let reject = self.lower_nested(|s| emit_arm(s, g1, &vals));
+                self.func.body.push(
+                    Statement::If {
+                        condition: cond,
+                        accept,
+                        reject,
+                    },
+                    Span::UNDEFINED,
+                );
+                return true;
+            }
+            if let Some((choice_id, len)) = bounded_dispatch
+                && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+            {
+                for (k, slot) in vals.iter_mut().enumerate().take(n) {
+                    let vf = self.load_vgpr_offset_f32(vdata, k as u8);
+                    *slot = Some(self.bitcast_f32_to_u32(vf));
+                }
+                let selector = self.load_local(sel_local);
+                let mut cases = Vec::with_capacity(len + 1);
+                for k in 0..len {
+                    let arm_key = match &self.inst_storage_buf_dispatches[&inst_idx] {
+                        StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                        _ => unreachable!(),
+                    };
+                    let body = if let Some(&(g, true, _)) = self.storage_buf_globals.get(&arm_key) {
+                        self.lower_nested(|s| emit_arm(s, g, &vals))
+                    } else {
+                        naga::Block::new()
+                    };
+                    cases.push(SwitchCase {
+                        value: SwitchValue::U32(k as u32),
+                        body,
+                        fall_through: false,
+                    });
+                }
+                cases.push(SwitchCase {
+                    value: SwitchValue::Default,
+                    body: naga::Block::new(),
+                    fall_through: false,
+                });
+                self.func.body.push(
+                    Statement::Switch { selector, cases },
+                    Span::UNDEFINED,
+                );
+                return true;
+            }
         }
 
         let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
