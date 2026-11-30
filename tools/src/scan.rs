@@ -1,12 +1,14 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use crate::rpf9::{
-    RPF7_MAGIC, RPF7_MAGIC_LE, RPF8_MAGIC, RPF8_MAGIC_LE, RPF9_MAGIC, RPF9_MAGIC_LE, json_escape,
+    RPF7_MAGIC, RPF7_MAGIC_LE, RPF8_MAGIC, RPF8_MAGIC_LE, RPF9_MAGIC, RPF9_MAGIC_LE,
+    push_json_escaped,
 };
 
 const ABI_VERSION: u32 = 1;
@@ -75,6 +77,17 @@ impl FileCategory {
             FileCategory::ShaderOrAudio => "ShaderOrAudio",
             FileCategory::MetadataOrConfig => "MetadataOrConfig",
             FileCategory::Other => "Other",
+        }
+    }
+
+    fn index(self) -> usize {
+        match self {
+            FileCategory::PeExecutable => 0,
+            FileCategory::RpfArchive => 1,
+            FileCategory::XboxContainer => 2,
+            FileCategory::ShaderOrAudio => 3,
+            FileCategory::MetadataOrConfig => 4,
+            FileCategory::Other => 5,
         }
     }
 }
@@ -293,26 +306,129 @@ pub fn resolve_game_dir_from_env() -> Option<PathBuf> {
     resolve_env_key("GTA6_GAME_DIR").map(PathBuf::from)
 }
 
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
+}
+
 /// Returns the matching temporary download suffix (lowercased) if `path` looks like an in-progress download.
 pub fn matching_incomplete_suffix(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
-    let lower = name.to_ascii_lowercase();
     INCOMPLETE_SUFFIXES
         .iter()
         .copied()
-        .find(|suffix| lower.ends_with(suffix))
+        .find(|suffix| ends_with_ignore_ascii_case(name, suffix))
 }
 
-fn lower_extension(path: &Path) -> Option<String> {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .map(|ext| ext.to_ascii_lowercase())
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KnownExt {
+    Exe,
+    Dll,
+    Rpf,
+    Xvd,
+    Xvc,
+    Msixvc,
+    Spv,
+    Cso,
+    Dxil,
+    Awc,
+    Opus,
+    Wem,
+    Xml,
+    Json,
+    Meta,
+    Txt,
+    Ini,
+    Config,
 }
 
-fn read_prefix(file: &mut fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; max_bytes];
+impl KnownExt {
+    fn from_path(path: &Path) -> Option<Self> {
+        let ext = path.extension()?.to_str()?;
+        match ext.len() {
+            3 => {
+                if ext.eq_ignore_ascii_case("rpf") {
+                    Some(Self::Rpf)
+                } else if ext.eq_ignore_ascii_case("exe") {
+                    Some(Self::Exe)
+                } else if ext.eq_ignore_ascii_case("dll") {
+                    Some(Self::Dll)
+                } else if ext.eq_ignore_ascii_case("xvd") {
+                    Some(Self::Xvd)
+                } else if ext.eq_ignore_ascii_case("xvc") {
+                    Some(Self::Xvc)
+                } else if ext.eq_ignore_ascii_case("spv") {
+                    Some(Self::Spv)
+                } else if ext.eq_ignore_ascii_case("cso") {
+                    Some(Self::Cso)
+                } else if ext.eq_ignore_ascii_case("awc") {
+                    Some(Self::Awc)
+                } else if ext.eq_ignore_ascii_case("wem") {
+                    Some(Self::Wem)
+                } else if ext.eq_ignore_ascii_case("xml") {
+                    Some(Self::Xml)
+                } else if ext.eq_ignore_ascii_case("txt") {
+                    Some(Self::Txt)
+                } else if ext.eq_ignore_ascii_case("ini") {
+                    Some(Self::Ini)
+                } else {
+                    None
+                }
+            }
+            4 => {
+                if ext.eq_ignore_ascii_case("meta") {
+                    Some(Self::Meta)
+                } else if ext.eq_ignore_ascii_case("json") {
+                    Some(Self::Json)
+                } else if ext.eq_ignore_ascii_case("dxil") {
+                    Some(Self::Dxil)
+                } else if ext.eq_ignore_ascii_case("opus") {
+                    Some(Self::Opus)
+                } else {
+                    None
+                }
+            }
+            6 => {
+                if ext.eq_ignore_ascii_case("config") {
+                    Some(Self::Config)
+                } else if ext.eq_ignore_ascii_case("msixvc") {
+                    Some(Self::Msixvc)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_tag(self) -> &'static str {
+        match self {
+            Self::Exe => "exe",
+            Self::Dll => "dll",
+            Self::Rpf => "rpf",
+            Self::Xvd => "xvd",
+            Self::Xvc => "xvc",
+            Self::Msixvc => "msixvc",
+            Self::Spv => "spv",
+            Self::Cso => "cso",
+            Self::Dxil => "dxil",
+            Self::Awc => "awc",
+            Self::Opus => "opus",
+            Self::Wem => "wem",
+            Self::Xml => "xml",
+            Self::Json => "json",
+            Self::Meta => "meta",
+            Self::Txt => "txt",
+            Self::Ini => "ini",
+            Self::Config => "config",
+        }
+    }
+}
+
+fn read_prefix_into(file: &mut fs::File, buf: &mut [u8]) -> io::Result<usize> {
     let mut total = 0;
-    while total < max_bytes {
+    while total < buf.len() {
         match file.read(&mut buf[total..]) {
             Ok(0) => break,
             Ok(n) => total += n,
@@ -320,23 +436,21 @@ fn read_prefix(file: &mut fs::File, max_bytes: usize) -> io::Result<Vec<u8>> {
             Err(err) => return Err(err),
         }
     }
-    buf.truncate(total);
-    Ok(buf)
+    Ok(total)
 }
 
-fn read_exact_at(file: &mut fs::File, offset: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
+fn read_exact_at_into(file: &mut fs::File, offset: u64, buf: &mut [u8]) -> io::Result<bool> {
     file.seek(SeekFrom::Start(offset))?;
-    let mut buf = vec![0u8; len];
     let mut total = 0;
-    while total < len {
+    while total < buf.len() {
         match file.read(&mut buf[total..]) {
-            Ok(0) => return Ok(None),
+            Ok(0) => return Ok(false),
             Ok(n) => total += n,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(err),
         }
     }
-    Ok(Some(buf))
+    Ok(true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -362,20 +476,16 @@ fn inspect_pe_header(file: &mut fs::File, prefix: &[u8], file_size: u64) -> io::
         return Ok(PeKind::NotPe);
     }
 
-    let pe_slice_owned;
+    let mut pe_stack = [0u8; 26];
     let pe_bytes: &[u8] = if let Ok(end_usize) = usize::try_from(min_pe_end)
         && end_usize <= prefix.len()
     {
         let start_usize = e_lfanew as usize;
         &prefix[start_usize..end_usize]
+    } else if read_exact_at_into(file, e_lfanew, &mut pe_stack)? {
+        &pe_stack
     } else {
-        match read_exact_at(file, e_lfanew, 26)? {
-            Some(bytes) => {
-                pe_slice_owned = bytes;
-                &pe_slice_owned
-            }
-            None => return Ok(PeKind::NotPe),
-        }
+        return Ok(PeKind::NotPe);
     };
 
     if &pe_bytes[0..4] != b"PE\0\0" {
@@ -413,32 +523,49 @@ fn has_xvd_magic(prefix: &[u8]) -> bool {
 }
 
 fn is_all_zero(bytes: &[u8]) -> bool {
-    !bytes.is_empty() && bytes.iter().all(|&b| b == 0)
+    if bytes.is_empty() {
+        return false;
+    }
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        if u64::from_ne_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]) != 0
+        {
+            return false;
+        }
+    }
+    rem.iter().all(|&b| b == 0)
 }
 
-fn sanitized_io_kind(err: &io::Error) -> String {
+fn sanitized_io_kind_str(err: &io::Error) -> &'static str {
     match err.kind() {
-        io::ErrorKind::NotFound => "not_found".to_string(),
-        io::ErrorKind::PermissionDenied => "permission_denied".to_string(),
-        io::ErrorKind::InvalidInput => "invalid_input".to_string(),
-        io::ErrorKind::InvalidData => "invalid_data".to_string(),
-        io::ErrorKind::TimedOut => "timed_out".to_string(),
-        io::ErrorKind::WouldBlock => "would_block".to_string(),
-        io::ErrorKind::Interrupted => "interrupted".to_string(),
-        io::ErrorKind::UnexpectedEof => "unexpected_eof".to_string(),
-        _ => "io_error".to_string(),
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::InvalidData => "invalid_data",
+        io::ErrorKind::TimedOut => "timed_out",
+        io::ErrorKind::WouldBlock => "would_block",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        _ => "io_error",
     }
 }
 
-fn strip_control_chars(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+fn strip_control_chars_cow(s: &str) -> Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.chars().filter(|c| !c.is_control()).collect())
+    }
 }
 
 /// Extracts a sanitized basename label from a path string, stripping all host directory
 /// prefixes (Unix roots, Windows drive letters, UNC paths, extended-length prefixes)
 /// and ASCII control characters.
 pub fn sanitize_basename_str(raw: &str) -> String {
-    let cleaned = strip_control_chars(raw);
+    let cleaned = strip_control_chars_cow(raw);
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         return "<root>".to_string();
@@ -480,6 +607,57 @@ pub fn sanitize_basename(path: &Path) -> String {
     sanitize_basename_str(&path.to_string_lossy())
 }
 
+fn is_already_clean_relative_label(raw: &str) -> bool {
+    if raw.is_empty() || raw.trim() != raw {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return false;
+    }
+    if bytes[0] == b'/' || raw.contains('\\') || raw.chars().any(char::is_control) {
+        return false;
+    }
+    raw.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+fn sanitize_relative_label_cow(raw: &str) -> Cow<'_, str> {
+    if is_already_clean_relative_label(raw) {
+        return Cow::Borrowed(raw);
+    }
+    let cleaned = strip_control_chars_cow(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Cow::Borrowed("<root>");
+    }
+
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    let is_absolute = trimmed.starts_with('/') || trimmed.starts_with('\\') || has_drive_prefix;
+
+    if is_absolute || trimmed.split(['/', '\\']).any(|seg| seg == "..") {
+        return Cow::Owned(sanitize_basename_str(trimmed));
+    }
+
+    let mut out = String::with_capacity(trimmed.len());
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+
+    if out.is_empty() {
+        Cow::Borrowed("<root>")
+    } else {
+        Cow::Owned(out)
+    }
+}
+
 /// Normalizes and sanitizes a relative path label for serialized outputs.
 ///
 /// - Converts backslashes to forward slashes and strips ASCII control characters.
@@ -487,38 +665,7 @@ pub fn sanitize_basename(path: &Path) -> String {
 ///   containing parent traversal (`..`) down to only their sanitized basename so host directory
 ///   structures never leak into JSON or human reports.
 pub fn sanitize_relative_label(raw: &str) -> String {
-    let cleaned = strip_control_chars(raw);
-    let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        return "<root>".to_string();
-    }
-
-    let bytes = trimmed.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
-    let is_absolute = trimmed.starts_with('/') || trimmed.starts_with('\\') || has_drive_prefix;
-
-    let mut segments: Vec<&str> = Vec::new();
-    let mut has_parent_dir = false;
-    for seg in trimmed.split(['/', '\\']) {
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg == ".." {
-            has_parent_dir = true;
-            continue;
-        }
-        segments.push(seg);
-    }
-
-    if is_absolute || has_parent_dir {
-        return sanitize_basename_str(trimmed);
-    }
-
-    if segments.is_empty() {
-        "<root>".to_string()
-    } else {
-        segments.join("/")
-    }
+    sanitize_relative_label_cow(raw).into_owned()
 }
 
 fn looks_like_host_path(token: &str) -> bool {
@@ -537,12 +684,15 @@ fn looks_like_host_path(token: &str) -> bool {
     trimmed.split('/').any(|seg| seg == "..")
 }
 
-fn sanitize_single_word(word: &str) -> String {
+fn push_sanitized_single_word(out: &mut String, word: &str) {
     if let Some((lhs, rhs)) = word.split_once('=')
         && looks_like_host_path(rhs)
     {
         let rhs_clean = rhs.trim_end_matches(':');
-        return format!("{lhs}={}", sanitize_basename_str(rhs_clean));
+        out.push_str(lhs);
+        out.push('=');
+        out.push_str(&sanitize_basename_str(rhs_clean));
+        return;
     }
     if looks_like_host_path(word) {
         let stripped = word.trim_matches(|c: char| {
@@ -553,48 +703,91 @@ fn sanitize_single_word(word: &str) -> String {
         } else {
             stripped
         };
-        return sanitize_basename_str(stripped);
+        out.push_str(&sanitize_basename_str(stripped));
+        return;
     }
-    word.to_string()
+    out.push_str(word);
+}
+
+fn is_already_clean_diagnostic_text(raw: &str) -> bool {
+    if raw.is_empty() || raw.starts_with(' ') || raw.ends_with(' ') {
+        return false;
+    }
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() || (ch != ' ' && ch.is_whitespace()) {
+            return false;
+        }
+        if ch == ' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+    }
+    for word in raw.split(' ') {
+        if let Some((_, rhs)) = word.split_once('=')
+            && looks_like_host_path(rhs)
+        {
+            return false;
+        }
+        if looks_like_host_path(word) {
+            return false;
+        }
+    }
+    true
+}
+
+fn sanitize_diagnostic_text_cow(raw: &str) -> Cow<'_, str> {
+    if is_already_clean_diagnostic_text(raw) {
+        return Cow::Borrowed(raw);
+    }
+
+    let normalized: Cow<'_, str> = if raw.chars().any(char::is_control) {
+        let mut buf = String::with_capacity(raw.len());
+        for c in raw.chars() {
+            if c.is_control() {
+                if matches!(c, '\n' | '\r' | '\t') {
+                    buf.push(' ');
+                }
+            } else {
+                buf.push(c);
+            }
+        }
+        Cow::Owned(buf)
+    } else {
+        Cow::Borrowed(raw)
+    };
+
+    let mut out = String::with_capacity(normalized.len());
+    for word in normalized.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        push_sanitized_single_word(&mut out, word);
+    }
+
+    if out.is_empty() {
+        Cow::Borrowed("unknown")
+    } else {
+        Cow::Owned(out)
+    }
 }
 
 /// Sanitizes diagnostic text so embedded host-absolute paths and control characters
 /// never leak into serialized reports or error summaries.
 pub fn sanitize_diagnostic_text(raw: &str) -> String {
-    let normalized: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() {
-                if matches!(c, '\n' | '\r' | '\t') {
-                    ' '
-                } else {
-                    '\0'
-                }
-            } else {
-                c
-            }
-        })
-        .filter(|&c| c != '\0')
-        .collect();
-
-    let words: Vec<String> = normalized
-        .split_whitespace()
-        .map(sanitize_single_word)
-        .collect();
-
-    if words.is_empty() {
-        "unknown".to_string()
-    } else {
-        words.join(" ")
-    }
+    sanitize_diagnostic_text_cow(raw).into_owned()
 }
 
 /// Formats an `io::Error` for diagnostics using only the sanitized basename of `target`
 /// and a fixed error-kind code (never exposing host directory paths or raw OS strings).
 pub fn format_sanitized_io_error(context: &str, target: &Path, err: &io::Error) -> String {
-    let safe_context = sanitize_diagnostic_text(context);
+    let safe_context = sanitize_diagnostic_text_cow(context);
     let label = sanitize_basename(target);
-    let kind = sanitized_io_kind(err);
+    let kind = sanitized_io_kind_str(err);
     format!("{safe_context} ({label}): {kind}")
 }
 
@@ -621,69 +814,98 @@ where
         .fold(0u64, |acc, size| acc.saturating_add(size))
 }
 
-/// Probes a single file read-only to determine whether it is incomplete or completed
-/// (and if completed, its [`FileCategory`] and optional format tag).
-pub fn probe_file(path: &Path, size: u64) -> FileProbe {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawIncompleteReason {
+    TempSuffix(&'static str),
+    EmptyFile,
+    SparseOrZeroHeader,
+    Unreadable(&'static str),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawFileProbe {
+    Complete {
+        category: FileCategory,
+        format_tag: Option<&'static str>,
+    },
+    Incomplete(RawIncompleteReason),
+}
+
+fn probe_file_raw(path: &Path, size: u64) -> RawFileProbe {
     if let Some(suffix) = matching_incomplete_suffix(path) {
-        return FileProbe::Incomplete(IncompleteReason::TempSuffix(suffix.to_string()));
+        return RawFileProbe::Incomplete(RawIncompleteReason::TempSuffix(suffix));
     }
 
     if size == 0 {
-        return FileProbe::Incomplete(IncompleteReason::EmptyFile);
+        return RawFileProbe::Incomplete(RawIncompleteReason::EmptyFile);
     }
 
     let mut file = match fs::File::open(path) {
         Ok(f) => f,
         Err(err) => {
-            return FileProbe::Incomplete(IncompleteReason::Unreadable(sanitized_io_kind(&err)));
+            return RawFileProbe::Incomplete(RawIncompleteReason::Unreadable(
+                sanitized_io_kind_str(&err),
+            ));
         }
     };
 
     let to_read =
         usize::try_from(size.min(HEADER_PROBE_BYTES as u64)).unwrap_or(HEADER_PROBE_BYTES);
-    let prefix = match read_prefix(&mut file, to_read) {
-        Ok(buf) => buf,
+    let mut prefix_buf = [0u8; HEADER_PROBE_BYTES];
+    let read_len = match read_prefix_into(&mut file, &mut prefix_buf[..to_read]) {
+        Ok(n) => n,
         Err(err) => {
-            return FileProbe::Incomplete(IncompleteReason::Unreadable(sanitized_io_kind(&err)));
+            return RawFileProbe::Incomplete(RawIncompleteReason::Unreadable(
+                sanitized_io_kind_str(&err),
+            ));
         }
     };
 
-    if prefix.is_empty() {
-        return FileProbe::Incomplete(IncompleteReason::EmptyFile);
+    if read_len == 0 {
+        return RawFileProbe::Incomplete(RawIncompleteReason::EmptyFile);
     }
-
-    let ext = lower_extension(path);
+    let prefix = &prefix_buf[..read_len];
+    let ext = KnownExt::from_path(path);
 
     // 1. Sparse / zero-filled header checks for known binary formats.
-    if let Some(ext_str) = ext.as_deref() {
-        match ext_str {
-            "exe" | "dll" => {
+    if let Some(known_ext) = ext {
+        match known_ext {
+            KnownExt::Exe | KnownExt::Dll => {
                 if prefix.len() < 2 || (prefix[0] == 0x00 && prefix[1] == 0x00) {
-                    return FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader);
+                    return RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader);
                 }
             }
-            "rpf" => {
+            KnownExt::Rpf => {
                 if prefix.len() < 4 || prefix[0..4] == [0x00, 0x00, 0x00, 0x00] {
-                    return FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader);
+                    return RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader);
                 }
             }
-            "xvd" | "xvc" | "msixvc" => {
-                if !has_xvd_magic(&prefix) && is_all_zero(&prefix) {
-                    return FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader);
+            KnownExt::Xvd | KnownExt::Xvc | KnownExt::Msixvc => {
+                if !has_xvd_magic(prefix) && is_all_zero(prefix) {
+                    return RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader);
                 }
             }
-            "spv" | "cso" | "dxil" | "awc" | "opus" | "wem" => {
+            KnownExt::Spv
+            | KnownExt::Cso
+            | KnownExt::Dxil
+            | KnownExt::Awc
+            | KnownExt::Opus
+            | KnownExt::Wem => {
                 let check_len = prefix.len().min(4);
                 if is_all_zero(&prefix[..check_len]) {
-                    return FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader);
+                    return RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader);
                 }
             }
-            "xml" | "json" | "meta" | "txt" | "ini" | "config" => {
-                if is_all_zero(&prefix) {
-                    return FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader);
+            KnownExt::Xml
+            | KnownExt::Json
+            | KnownExt::Meta
+            | KnownExt::Txt
+            | KnownExt::Ini
+            | KnownExt::Config => {
+                if is_all_zero(prefix) {
+                    return RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader);
                 }
             }
-            _ => {}
         }
     }
 
@@ -691,112 +913,152 @@ pub fn probe_file(path: &Path, size: u64) -> FileProbe {
     if prefix.len() >= 4 {
         let magic4 = [prefix[0], prefix[1], prefix[2], prefix[3]];
         if magic4 == RPF9_MAGIC || magic4 == RPF9_MAGIC_LE {
-            return FileProbe::Complete {
+            return RawFileProbe::Complete {
                 category: FileCategory::RpfArchive,
-                format_tag: Some("RPF9".to_string()),
+                format_tag: Some("RPF9"),
             };
         }
         if magic4 == RPF8_MAGIC || magic4 == RPF8_MAGIC_LE {
-            return FileProbe::Complete {
+            return RawFileProbe::Complete {
                 category: FileCategory::RpfArchive,
-                format_tag: Some("RPF8".to_string()),
+                format_tag: Some("RPF8"),
             };
         }
         if magic4 == RPF7_MAGIC || magic4 == RPF7_MAGIC_LE {
-            return FileProbe::Complete {
+            return RawFileProbe::Complete {
                 category: FileCategory::RpfArchive,
-                format_tag: Some("RPF7".to_string()),
+                format_tag: Some("RPF7"),
             };
         }
     }
 
-    if matches!(ext.as_deref(), Some("exe" | "dll")) {
-        match inspect_pe_header(&mut file, &prefix, size) {
+    if matches!(ext, Some(KnownExt::Exe | KnownExt::Dll)) {
+        match inspect_pe_header(&mut file, prefix, size) {
             Ok(PeKind::Pe64X86_64) => {
-                return FileProbe::Complete {
+                return RawFileProbe::Complete {
                     category: FileCategory::PeExecutable,
-                    format_tag: Some("PE64/x86-64".to_string()),
+                    format_tag: Some("PE64/x86-64"),
                 };
             }
             Ok(PeKind::Pe64Arm64) => {
-                return FileProbe::Complete {
+                return RawFileProbe::Complete {
                     category: FileCategory::PeExecutable,
-                    format_tag: Some("PE64/ARM64".to_string()),
+                    format_tag: Some("PE64/ARM64"),
                 };
             }
             Ok(PeKind::Pe64Other) => {
-                return FileProbe::Complete {
+                return RawFileProbe::Complete {
                     category: FileCategory::PeExecutable,
-                    format_tag: Some("PE64".to_string()),
+                    format_tag: Some("PE64"),
                 };
             }
             Ok(PeKind::Pe32) => {
-                return FileProbe::Complete {
+                return RawFileProbe::Complete {
                     category: FileCategory::Other,
-                    format_tag: Some("PE32".to_string()),
+                    format_tag: Some("PE32"),
                 };
             }
             Ok(PeKind::NotPe) => {}
             Err(err) => {
-                return FileProbe::Incomplete(IncompleteReason::Unreadable(sanitized_io_kind(
-                    &err,
-                )));
+                return RawFileProbe::Incomplete(RawIncompleteReason::Unreadable(
+                    sanitized_io_kind_str(&err),
+                ));
             }
         }
     }
 
-    if has_xvd_magic(&prefix) {
-        return FileProbe::Complete {
+    if has_xvd_magic(prefix) {
+        return RawFileProbe::Complete {
             category: FileCategory::XboxContainer,
-            format_tag: Some("msft-xvd".to_string()),
+            format_tag: Some("msft-xvd"),
         };
     }
 
     // 3. Extension-based classification for completed files.
-    if let Some(ext_str) = ext.as_deref() {
-        match ext_str {
-            "xvd" | "xvc" | "msixvc" => {
-                return FileProbe::Complete {
+    if let Some(known_ext) = ext {
+        match known_ext {
+            KnownExt::Xvd | KnownExt::Xvc | KnownExt::Msixvc => {
+                return RawFileProbe::Complete {
                     category: FileCategory::XboxContainer,
-                    format_tag: Some(ext_str.to_string()),
+                    format_tag: Some(known_ext.lower_tag()),
                 };
             }
-            "spv" | "cso" | "dxil" | "awc" | "opus" | "wem" => {
-                return FileProbe::Complete {
+            KnownExt::Spv
+            | KnownExt::Cso
+            | KnownExt::Dxil
+            | KnownExt::Awc
+            | KnownExt::Opus
+            | KnownExt::Wem => {
+                return RawFileProbe::Complete {
                     category: FileCategory::ShaderOrAudio,
-                    format_tag: Some(ext_str.to_string()),
+                    format_tag: Some(known_ext.lower_tag()),
                 };
             }
-            "xml" | "json" | "meta" | "txt" | "ini" | "config" => {
-                return FileProbe::Complete {
+            KnownExt::Xml
+            | KnownExt::Json
+            | KnownExt::Meta
+            | KnownExt::Txt
+            | KnownExt::Ini
+            | KnownExt::Config => {
+                return RawFileProbe::Complete {
                     category: FileCategory::MetadataOrConfig,
-                    format_tag: Some(ext_str.to_string()),
+                    format_tag: Some(known_ext.lower_tag()),
                 };
             }
-            _ => {}
+            KnownExt::Exe | KnownExt::Dll | KnownExt::Rpf => {}
         }
     }
 
-    FileProbe::Complete {
+    RawFileProbe::Complete {
         category: FileCategory::Other,
         format_tag: None,
     }
 }
 
+/// Probes a single file read-only to determine whether it is incomplete or completed
+/// (and if completed, its [`FileCategory`] and optional format tag).
+pub fn probe_file(path: &Path, size: u64) -> FileProbe {
+    match probe_file_raw(path, size) {
+        RawFileProbe::Complete {
+            category,
+            format_tag,
+        } => FileProbe::Complete {
+            category,
+            format_tag: format_tag.map(str::to_string),
+        },
+        RawFileProbe::Incomplete(RawIncompleteReason::TempSuffix(s)) => {
+            FileProbe::Incomplete(IncompleteReason::TempSuffix(s.to_string()))
+        }
+        RawFileProbe::Incomplete(RawIncompleteReason::EmptyFile) => {
+            FileProbe::Incomplete(IncompleteReason::EmptyFile)
+        }
+        RawFileProbe::Incomplete(RawIncompleteReason::SparseOrZeroHeader) => {
+            FileProbe::Incomplete(IncompleteReason::SparseOrZeroHeader)
+        }
+        RawFileProbe::Incomplete(RawIncompleteReason::Unreadable(k)) => {
+            FileProbe::Incomplete(IncompleteReason::Unreadable(k.to_string()))
+        }
+    }
+}
+
 /// Returns `true` if `path` appears complete and safe to include in an incremental manifest/bootset.
 pub fn is_file_complete(path: &Path, size: u64) -> bool {
-    matches!(probe_file(path, size), FileProbe::Complete { .. })
+    matches!(probe_file_raw(path, size), RawFileProbe::Complete { .. })
 }
 
 fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
     let rel = path.strip_prefix(root).ok()?;
-    let mut parts: Vec<String> = Vec::new();
+    let mut out = String::new();
     for component in rel.components() {
         match component {
             Component::Normal(seg) => {
-                let cleaned = strip_control_chars(&seg.to_string_lossy());
+                let lossy = seg.to_string_lossy();
+                let cleaned = strip_control_chars_cow(&lossy);
                 if !cleaned.is_empty() {
-                    parts.push(cleaned);
+                    if !out.is_empty() {
+                        out.push('/');
+                    }
+                    out.push_str(&cleaned);
                 }
             }
             Component::CurDir => {}
@@ -805,11 +1067,7 @@ fn normalize_rel_path(root: &Path, path: &Path) -> Option<String> {
             }
         }
     }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 fn canonical_dir_key(dir: &Path) -> PathBuf {
@@ -819,6 +1077,31 @@ fn canonical_dir_key(dir: &Path) -> PathBuf {
 fn scan_dir_recursive(
     root: &Path,
     dir: &Path,
+    depth: usize,
+    visited_dirs: &mut BTreeSet<PathBuf>,
+    completed: &mut BTreeMap<String, ScannedFile>,
+    incomplete: &mut BTreeMap<String, IncompleteFile>,
+    skipped_dirs: &mut usize,
+) {
+    let initial_prefix = if root == dir {
+        String::new()
+    } else {
+        normalize_rel_path(root, dir).unwrap_or_default()
+    };
+    scan_dir_recursive_with_prefix(
+        dir,
+        &initial_prefix,
+        depth,
+        visited_dirs,
+        completed,
+        incomplete,
+        skipped_dirs,
+    );
+}
+
+fn scan_dir_recursive_with_prefix(
+    dir: &Path,
+    rel_prefix: &str,
     depth: usize,
     visited_dirs: &mut BTreeSet<PathBuf>,
     completed: &mut BTreeMap<String, ScannedFile>,
@@ -835,20 +1118,47 @@ fn scan_dir_recursive(
 
     // Collect immediate directory children in deterministic lexicographical order
     // before inspecting metadata or recursing.
-    let mut sorted_entries: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut sorted_entries: Vec<(String, fs::DirEntry)> = Vec::new();
     for entry_res in entries {
         let Ok(entry) = entry_res else {
             continue;
         };
-        let path = entry.path();
-        let Some(rel_path) = normalize_rel_path(root, &path) else {
-            continue;
+        let file_name = entry.file_name();
+        let lossy = file_name.to_string_lossy();
+        let cleaned = strip_control_chars_cow(&lossy);
+        let rel_path = if cleaned.is_empty() {
+            if rel_prefix.is_empty() {
+                continue;
+            }
+            rel_prefix.to_string()
+        } else if rel_prefix.is_empty() {
+            cleaned.into_owned()
+        } else {
+            let mut s = String::with_capacity(rel_prefix.len() + 1 + cleaned.len());
+            s.push_str(rel_prefix);
+            s.push('/');
+            s.push_str(&cleaned);
+            s
         };
-        sorted_entries.insert(rel_path, path);
+        sorted_entries.push((rel_path, entry));
     }
+    sorted_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for (rel_path, path) in sorted_entries {
-        let sym_meta = match fs::symlink_metadata(&path) {
+    // Match BTreeMap deduplication semantics (keep last entry for identical normalized rel_path).
+    let mut idx = 0usize;
+    while idx < sorted_entries.len() {
+        while idx + 1 < sorted_entries.len() && sorted_entries[idx].0 == sorted_entries[idx + 1].0
+        {
+            idx += 1;
+        }
+        let (rel_path, entry) = {
+            let mut tmp = (String::new(), idx);
+            std::mem::swap(&mut tmp.0, &mut sorted_entries[idx].0);
+            (tmp.0, &sorted_entries[tmp.1].1)
+        };
+        idx += 1;
+
+        let sym_meta = match entry.metadata() {
             Ok(m) => m,
             Err(err) => {
                 incomplete.insert(
@@ -856,7 +1166,7 @@ fn scan_dir_recursive(
                     IncompleteFile {
                         rel_path,
                         size: 0,
-                        reason: IncompleteReason::Unreadable(sanitized_io_kind(&err)),
+                        reason: IncompleteReason::Unreadable(sanitized_io_kind_str(&err).to_string()),
                     },
                 );
                 continue;
@@ -866,7 +1176,7 @@ fn scan_dir_recursive(
         // Never follow symlinks: prevents symlink cycles and host-filesystem escapes.
         if sym_meta.file_type().is_symlink() {
             let points_to_dir_or_loop = sym_meta.is_dir()
-                || match fs::metadata(&path) {
+                || match fs::metadata(entry.path()) {
                     Ok(target_meta) => target_meta.is_dir(),
                     Err(_) => true,
                 };
@@ -881,14 +1191,15 @@ fn scan_dir_recursive(
                 *skipped_dirs = skipped_dirs.saturating_add(1);
                 continue;
             }
+            let path = entry.path();
             let dir_key = canonical_dir_key(&path);
             if !visited_dirs.insert(dir_key) {
                 *skipped_dirs = skipped_dirs.saturating_add(1);
                 continue;
             }
-            scan_dir_recursive(
-                root,
+            scan_dir_recursive_with_prefix(
                 &path,
+                &rel_path,
                 depth.saturating_add(1),
                 visited_dirs,
                 completed,
@@ -897,6 +1208,7 @@ fn scan_dir_recursive(
             );
         } else if sym_meta.is_file() {
             let size = sym_meta.len();
+            let path = entry.path();
             match probe_file(&path, size) {
                 FileProbe::Complete {
                     category,
@@ -928,16 +1240,32 @@ fn scan_dir_recursive(
 }
 
 fn build_next_steps(completed: &[ScannedFile], incomplete: &[IncompleteFile]) -> Vec<NextStep> {
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(5);
+    let mut pe_files: Vec<&ScannedFile> = Vec::new();
+    let mut rpf_files: Vec<&ScannedFile> = Vec::new();
+    let mut bootset_ready: Vec<String> = Vec::new();
+    let mut spv_ready: Vec<String> = Vec::new();
+
+    for f in completed {
+        match f.category {
+            FileCategory::PeExecutable => pe_files.push(f),
+            FileCategory::RpfArchive => rpf_files.push(f),
+            FileCategory::ShaderOrAudio if f.format_tag.as_deref() == Some("spv") => {
+                spv_ready.push(f.rel_path.clone());
+            }
+            _ => {}
+        }
+        if ends_with_ignore_ascii_case(&f.rel_path, ".rpf")
+            || ends_with_ignore_ascii_case(&f.rel_path, ".config")
+        {
+            bootset_ready.push(f.rel_path.clone());
+        }
+    }
 
     // 1. PE64 executables ready for Track 1 (R1) import inspection.
-    let mut pe_files: Vec<&ScannedFile> = completed
-        .iter()
-        .filter(|f| f.category == FileCategory::PeExecutable)
-        .collect();
     pe_files.sort_by(|a, b| {
-        let a_is_exe = a.rel_path.to_ascii_lowercase().ends_with(".exe");
-        let b_is_exe = b.rel_path.to_ascii_lowercase().ends_with(".exe");
+        let a_is_exe = ends_with_ignore_ascii_case(&a.rel_path, ".exe");
+        let b_is_exe = ends_with_ignore_ascii_case(&b.rel_path, ".exe");
         b_is_exe
             .cmp(&a_is_exe)
             .then_with(|| a.rel_path.cmp(&b.rel_path))
@@ -956,10 +1284,6 @@ fn build_next_steps(completed: &[ScannedFile], incomplete: &[IncompleteFile]) ->
     }
 
     // 2. RPF archives ready for header inspection & bootset generation.
-    let rpf_files: Vec<&ScannedFile> = completed
-        .iter()
-        .filter(|f| f.category == FileCategory::RpfArchive)
-        .collect();
     if !rpf_files.is_empty() {
         let first_rpf = rpf_files
             .iter()
@@ -978,14 +1302,6 @@ fn build_next_steps(completed: &[ScannedFile], incomplete: &[IncompleteFile]) ->
     }
 
     // 3. Bootset generation if any completed .rpf or .config file exists.
-    let bootset_ready: Vec<String> = completed
-        .iter()
-        .filter(|f| {
-            let lower = f.rel_path.to_ascii_lowercase();
-            lower.ends_with(".rpf") || lower.ends_with(".config")
-        })
-        .map(|f| f.rel_path.clone())
-        .collect();
     if !bootset_ready.is_empty() {
         let flag = if incomplete.is_empty() {
             ""
@@ -1006,13 +1322,6 @@ fn build_next_steps(completed: &[ScannedFile], incomplete: &[IncompleteFile]) ->
     }
 
     // 4. SPIR-V shaders ready for Track 4 (S1) WGSL conversion.
-    let spv_ready: Vec<String> = completed
-        .iter()
-        .filter(|f| {
-            f.category == FileCategory::ShaderOrAudio && f.format_tag.as_deref() == Some("spv")
-        })
-        .map(|f| f.rel_path.clone())
-        .collect();
     if !spv_ready.is_empty() {
         steps.push(NextStep {
             id: "shader-convert".to_string(),
@@ -1128,20 +1437,28 @@ pub fn scan_directory(root: &Path) -> io::Result<ScanReport> {
     ))
 }
 
-pub fn format_bytes(bytes: u64) -> String {
+pub(crate) fn write_bytes(out: &mut String, bytes: u64) {
     const KIB: f64 = 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-    if bytes as f64 >= GIB {
-        format!("{:.2} GiB", bytes as f64 / GIB)
-    } else if bytes as f64 >= MIB {
-        format!("{:.2} MiB", bytes as f64 / MIB)
-    } else if bytes as f64 >= KIB {
-        format!("{:.2} KiB", bytes as f64 / KIB)
+    let f = bytes as f64;
+    if f >= GIB {
+        let _ = write!(out, "{:.2} GiB", f / GIB);
+    } else if f >= MIB {
+        let _ = write!(out, "{:.2} MiB", f / MIB);
+    } else if f >= KIB {
+        let _ = write!(out, "{:.2} KiB", f / KIB);
     } else {
-        format!("{bytes} B")
+        let _ = write!(out, "{bytes} B");
     }
+}
+
+#[allow(dead_code)]
+pub fn format_bytes(bytes: u64) -> String {
+    let mut out = String::with_capacity(20);
+    write_bytes(&mut out, bytes);
+    out
 }
 
 impl ScanReport {
@@ -1181,6 +1498,7 @@ impl ScanReport {
         completed.checked_add(incomplete)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn category_stats(&self, category: FileCategory) -> (usize, u64) {
         let mut count = 0usize;
         let mut bytes = 0u64;
@@ -1193,48 +1511,52 @@ impl ScanReport {
         (count, bytes)
     }
 
+    fn all_category_stats(&self) -> [(usize, u64); 6] {
+        let mut stats = [(0usize, 0u64); 6];
+        for f in &self.completed {
+            let slot = &mut stats[f.category.index()];
+            slot.0 = slot.0.saturating_add(1);
+            slot.1 = slot.1.saturating_add(f.size);
+        }
+        stats
+    }
+
     /// Formats a sanitized JSON report using normalized relative paths only (never host paths or raw bytes).
     pub fn to_json(&self) -> String {
-        let mut out = String::new();
+        let cat_stats = self.all_category_stats();
+        let estimated_cap = 768
+            + self.completed.len() * 112
+            + self.incomplete.len() * 128
+            + self.next_steps.len() * 256;
+        let mut out = String::with_capacity(estimated_cap);
         out.push_str("{\n");
-        out.push_str(&format!("  \"abi_version\": {ABI_VERSION},\n"));
+        let _ = writeln!(out, "  \"abi_version\": {ABI_VERSION},");
         out.push_str("  \"summary\": {\n");
-        out.push_str(&format!("    \"total_files\": {},\n", self.total_files));
-        out.push_str(&format!("    \"total_bytes\": {},\n", self.total_bytes));
-        out.push_str(&format!(
-            "    \"completed_files\": {},\n",
-            self.completed_count
-        ));
-        out.push_str(&format!(
-            "    \"completed_bytes\": {},\n",
-            self.completed_bytes
-        ));
-        out.push_str(&format!(
-            "    \"incomplete_files\": {},\n",
-            self.incomplete_count
-        ));
-        out.push_str(&format!(
-            "    \"incomplete_bytes\": {},\n",
-            self.incomplete_bytes
-        ));
-        out.push_str(&format!("    \"skipped_dirs\": {}\n", self.skipped_dirs));
+        let _ = writeln!(out, "    \"total_files\": {},", self.total_files);
+        let _ = writeln!(out, "    \"total_bytes\": {},", self.total_bytes);
+        let _ = writeln!(out, "    \"completed_files\": {},", self.completed_count);
+        let _ = writeln!(out, "    \"completed_bytes\": {},", self.completed_bytes);
+        let _ = writeln!(out, "    \"incomplete_files\": {},", self.incomplete_count);
+        let _ = writeln!(out, "    \"incomplete_bytes\": {},", self.incomplete_bytes);
+        let _ = writeln!(out, "    \"skipped_dirs\": {}", self.skipped_dirs);
         out.push_str("  },\n");
 
         out.push_str("  \"categories\": {\n");
         for (idx, cat) in FileCategory::ALL.iter().enumerate() {
-            let (count, bytes) = self.category_stats(*cat);
+            let (count, bytes) = cat_stats[cat.index()];
             let comma = if idx + 1 == FileCategory::ALL.len() {
                 ""
             } else {
                 ","
             };
-            out.push_str(&format!(
-                "    \"{}\": {{\"count\": {}, \"bytes\": {}}}{}\n",
+            let _ = writeln!(
+                out,
+                "    \"{}\": {{\"count\": {}, \"bytes\": {}}}{}",
                 cat.json_key(),
                 count,
                 bytes,
                 comma
-            ));
+            );
         }
         out.push_str("  },\n");
 
@@ -1247,19 +1569,25 @@ impl ScanReport {
                 } else {
                     ","
                 };
-                let safe_path = sanitize_relative_label(&file.rel_path);
-                let format_field = match &file.format_tag {
-                    Some(tag) => format!("\"{}\"", json_escape(&sanitize_diagnostic_text(tag))),
-                    None => "null".to_string(),
-                };
-                out.push_str(&format!(
-                    "    {{\"path\": \"{}\", \"size\": {}, \"category\": \"{}\", \"format\": {}}}{}\n",
-                    json_escape(&safe_path),
+                let safe_path = sanitize_relative_label_cow(&file.rel_path);
+                out.push_str("    {\"path\": \"");
+                push_json_escaped(&mut out, &safe_path);
+                let _ = write!(
+                    out,
+                    "\", \"size\": {}, \"category\": \"{}\", \"format\": ",
                     file.size,
-                    file.category.json_key(),
-                    format_field,
-                    comma
-                ));
+                    file.category.json_key()
+                );
+                match &file.format_tag {
+                    Some(tag) => {
+                        let safe_tag = sanitize_diagnostic_text_cow(tag);
+                        out.push('"');
+                        push_json_escaped(&mut out, &safe_tag);
+                        out.push('"');
+                    }
+                    None => out.push_str("null"),
+                }
+                let _ = writeln!(out, "}}{comma}");
             }
             out.push_str("  ");
         }
@@ -1274,15 +1602,23 @@ impl ScanReport {
                 } else {
                     ","
                 };
-                let safe_path = sanitize_relative_label(&file.rel_path);
-                out.push_str(&format!(
-                    "    {{\"path\": \"{}\", \"size\": {}, \"reason\": \"{}\", \"detail\": \"{}\"}}{}\n",
-                    json_escape(&safe_path),
+                let safe_path = sanitize_relative_label_cow(&file.rel_path);
+                out.push_str("    {\"path\": \"");
+                push_json_escaped(&mut out, &safe_path);
+                let _ = write!(
+                    out,
+                    "\", \"size\": {}, \"reason\": \"{}\", \"detail\": \"",
                     file.size,
-                    file.reason.json_code(),
-                    json_escape(&file.reason.detail()),
-                    comma
-                ));
+                    file.reason.json_code()
+                );
+                match &file.reason {
+                    IncompleteReason::EmptyFile => out.push_str("zero-byte file"),
+                    IncompleteReason::SparseOrZeroHeader => {
+                        out.push_str("unallocated/zero-filled header bytes")
+                    }
+                    _ => push_json_escaped(&mut out, &file.reason.detail()),
+                }
+                let _ = writeln!(out, "\"}}{comma}");
             }
             out.push_str("  ");
         }
@@ -1298,24 +1634,24 @@ impl ScanReport {
                     ","
                 };
                 out.push_str("    {\n");
-                out.push_str(&format!("      \"id\": \"{}\",\n", json_escape(&step.id)));
-                out.push_str(&format!(
-                    "      \"title\": \"{}\",\n",
-                    json_escape(&step.title)
-                ));
-                out.push_str(&format!(
-                    "      \"command\": \"{}\",\n",
-                    json_escape(&sanitize_diagnostic_text(&step.command))
-                ));
-                out.push_str("      \"ready_files\": [");
+                out.push_str("      \"id\": \"");
+                push_json_escaped(&mut out, &step.id);
+                out.push_str("\",\n      \"title\": \"");
+                push_json_escaped(&mut out, &step.title);
+                out.push_str("\",\n      \"command\": \"");
+                let safe_cmd = sanitize_diagnostic_text_cow(&step.command);
+                push_json_escaped(&mut out, &safe_cmd);
+                out.push_str("\",\n      \"ready_files\": [");
                 for (f_idx, rel) in step.ready_files.iter().enumerate() {
                     if f_idx > 0 {
                         out.push_str(", ");
                     }
-                    out.push_str(&format!("\"{}\"", json_escape(&sanitize_relative_label(rel))));
+                    let safe_rel = sanitize_relative_label_cow(rel);
+                    out.push('"');
+                    push_json_escaped(&mut out, &safe_rel);
+                    out.push('"');
                 }
-                out.push_str("]\n");
-                out.push_str(&format!("    }}{comma}\n"));
+                let _ = writeln!(out, "]\n    }}{comma}");
             }
             out.push_str("  ");
         }
@@ -1327,43 +1663,34 @@ impl ScanReport {
     /// Formats a clean human-readable terminal summary using normalized relative paths only.
     pub fn format_human(&self) -> String {
         const MAX_LISTED: usize = 20;
-        let mut out = String::new();
+        let cat_stats = self.all_category_stats();
+        let mut out = String::with_capacity(
+            512 + self.incomplete.len().min(MAX_LISTED) * 80 + self.next_steps.len() * 140,
+        );
         out.push_str("=== playgta6web Game Folder Scan ===\n");
-        out.push_str(&format!(
-            "Total files      : {} ({} / {} bytes)\n",
-            self.total_files,
-            format_bytes(self.total_bytes),
-            self.total_bytes
-        ));
-        out.push_str(&format!(
-            "Completed        : {} ({} / {} bytes)\n",
-            self.completed_count,
-            format_bytes(self.completed_bytes),
-            self.completed_bytes
-        ));
-        out.push_str(&format!(
-            "Incomplete       : {} ({} / {} bytes)\n",
-            self.incomplete_count,
-            format_bytes(self.incomplete_bytes),
-            self.incomplete_bytes
-        ));
+        let _ = write!(out, "Total files      : {} (", self.total_files);
+        write_bytes(&mut out, self.total_bytes);
+        let _ = writeln!(out, " / {} bytes)", self.total_bytes);
+
+        let _ = write!(out, "Completed        : {} (", self.completed_count);
+        write_bytes(&mut out, self.completed_bytes);
+        let _ = writeln!(out, " / {} bytes)", self.completed_bytes);
+
+        let _ = write!(out, "Incomplete       : {} (", self.incomplete_count);
+        write_bytes(&mut out, self.incomplete_bytes);
+        let _ = writeln!(out, " / {} bytes)", self.incomplete_bytes);
+
         if self.skipped_dirs > 0 {
-            out.push_str(&format!(
-                "Skipped dirs     : {} (unreadable)\n",
-                self.skipped_dirs
-            ));
+            let _ = writeln!(out, "Skipped dirs     : {} (unreadable)", self.skipped_dirs);
         }
 
         out.push_str("\nCompleted by category:\n");
         for cat in FileCategory::ALL {
-            let (count, bytes) = self.category_stats(cat);
+            let (count, bytes) = cat_stats[cat.index()];
             if count > 0 {
-                out.push_str(&format!(
-                    "  {:<18} {:>5} file(s)  ({})\n",
-                    cat.display_label(),
-                    count,
-                    format_bytes(bytes)
-                ));
+                let _ = write!(out, "  {:<18} {:>5} file(s)  (", cat.display_label(), count);
+                write_bytes(&mut out, bytes);
+                out.push_str(")\n");
             }
         }
         if self.completed_count == 0 {
@@ -1373,42 +1700,39 @@ impl ScanReport {
         if !self.incomplete.is_empty() {
             out.push_str("\nIncomplete / downloading files:\n");
             for file in self.incomplete.iter().take(MAX_LISTED) {
-                out.push_str(&format!(
-                    "  [incomplete] {} ({}) - {}\n",
-                    sanitize_relative_label(&file.rel_path),
-                    format_bytes(file.size),
-                    file.reason
-                ));
+                let safe_path = sanitize_relative_label_cow(&file.rel_path);
+                let _ = write!(out, "  [incomplete] {safe_path} (");
+                write_bytes(&mut out, file.size);
+                let _ = writeln!(out, ") - {}", file.reason);
             }
             if self.incomplete.len() > MAX_LISTED {
-                out.push_str(&format!(
-                    "  ... and {} more incomplete file(s)\n",
+                let _ = writeln!(
+                    out,
+                    "  ... and {} more incomplete file(s)",
                     self.incomplete.len() - MAX_LISTED
-                ));
+                );
             }
         }
 
         out.push_str("\nActionable next steps:\n");
         for (idx, step) in self.next_steps.iter().enumerate() {
-            out.push_str(&format!("  {}. {}\n", idx + 1, step.title));
+            let _ = writeln!(out, "  {}. {}", idx + 1, step.title);
             if !step.ready_files.is_empty() {
-                let shown: Vec<String> = step
-                    .ready_files
-                    .iter()
-                    .take(5)
-                    .map(|rel| sanitize_relative_label(rel))
-                    .collect();
-                let suffix = if step.ready_files.len() > 5 {
-                    format!(" (+{} more)", step.ready_files.len() - 5)
-                } else {
-                    String::new()
-                };
-                out.push_str(&format!("     Ready: {}{}\n", shown.join(", "), suffix));
+                out.push_str("     Ready: ");
+                for (r_idx, rel) in step.ready_files.iter().take(5).enumerate() {
+                    if r_idx > 0 {
+                        out.push_str(", ");
+                    }
+                    let safe_rel = sanitize_relative_label_cow(rel);
+                    out.push_str(&safe_rel);
+                }
+                if step.ready_files.len() > 5 {
+                    let _ = write!(out, " (+{} more)", step.ready_files.len() - 5);
+                }
+                out.push('\n');
             }
-            out.push_str(&format!(
-                "     Run  : {}\n",
-                sanitize_diagnostic_text(&step.command)
-            ));
+            let safe_cmd = sanitize_diagnostic_text_cow(&step.command);
+            let _ = writeln!(out, "     Run  : {safe_cmd}");
         }
 
         out
@@ -2210,5 +2534,96 @@ mod tests {
             .map(|f| f.rel_path.as_str())
             .collect();
         assert_eq!(paths, vec!["a/alpha.meta", "b/beta.rpf", "z/zeta.exe"]);
+    }
+
+    #[test]
+    fn cow_sanitizers_fast_and_slow_paths_preserve_exact_semantics() {
+        // Clean relative paths borrow without allocation.
+        assert!(matches!(
+            sanitize_relative_label_cow("x64/audio/sfx.awc"),
+            Cow::Borrowed("x64/audio/sfx.awc")
+        ));
+        assert!(matches!(
+            sanitize_relative_label_cow("GTA6.exe"),
+            Cow::Borrowed("GTA6.exe")
+        ));
+        // Dirty relative paths normalize identically.
+        assert_eq!(sanitize_relative_label("  x64/./sub//a.rpf "), "x64/sub/a.rpf");
+        assert_eq!(sanitize_relative_label("   "), "<root>");
+        assert_eq!(sanitize_relative_label("./."), "<root>");
+
+        // Clean diagnostic strings borrow without allocation.
+        assert!(matches!(
+            sanitize_diagnostic_text_cow("PE64/x86-64"),
+            Cow::Borrowed("PE64/x86-64")
+        ));
+        assert!(matches!(
+            sanitize_diagnostic_text_cow("cargo run -p playgta6-tools -- bootset"),
+            Cow::Borrowed("cargo run -p playgta6-tools -- bootset")
+        ));
+        // Dirty diagnostic strings collapse whitespace, strip controls, and redact host paths.
+        assert_eq!(
+            sanitize_diagnostic_text("  open\t\nC:\\Users\\bob\\secret.rpf  key=/home/bob/a.bin "),
+            "open secret.rpf key=a.bin"
+        );
+        assert_eq!(sanitize_diagnostic_text("\x00\x01\t\n"), "unknown");
+    }
+
+    #[test]
+    fn is_all_zero_checks_all_lengths_and_byte_positions() {
+        assert!(!is_all_zero(&[]));
+        for len in 1..=25 {
+            let zeros = vec![0u8; len];
+            assert!(is_all_zero(&zeros), "len={len} should be all zero");
+            for pos in 0..len {
+                let mut non_zero = zeros.clone();
+                non_zero[pos] = 1;
+                assert!(
+                    !is_all_zero(&non_zero),
+                    "len={len} pos={pos} should not be all zero"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn format_bytes_and_all_category_stats_match_exact_boundaries() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.00 KiB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MiB");
+        assert_eq!(format_bytes(1024 * 1024 * 1024), "1.00 GiB");
+
+        let report = ScanReport::from_entries(
+            vec![
+                ScannedFile {
+                    rel_path: "a.exe".to_string(),
+                    size: 100,
+                    category: FileCategory::PeExecutable,
+                    format_tag: Some("PE64/x86-64".to_string()),
+                },
+                ScannedFile {
+                    rel_path: "b.rpf".to_string(),
+                    size: 200,
+                    category: FileCategory::RpfArchive,
+                    format_tag: Some("RPF9".to_string()),
+                },
+                ScannedFile {
+                    rel_path: "c.bin".to_string(),
+                    size: 50,
+                    category: FileCategory::Other,
+                    format_tag: None,
+                },
+            ],
+            vec![],
+            0,
+        );
+        let all = report.all_category_stats();
+        for cat in FileCategory::ALL {
+            assert_eq!(all[cat.index()], report.category_stats(cat));
+        }
+        let json = report.to_json();
+        assert!(json.contains("\"format\": null"));
+        assert!(json.contains("\"format\": \"PE64/x86-64\""));
     }
 }

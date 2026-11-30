@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "gpu/cmd_encoder.h"
@@ -14,6 +15,7 @@
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/descriptor_words.h"
 #include "gpu/gfx10_descriptors.h"
+#include "gpu/gpu_ring.h"
 #include "gpu/pso_cache.h"
 #include "gpu/state_bridge.h"
 #include "guest/com_bridge.h"
@@ -1364,6 +1366,201 @@ void test_console_color_and_gfx103_fidelity() {
     }
 }
 
+void test_format_lut_and_plausibility_parity() {
+    // Out-of-range DXGI / HW format lookups must cleanly return false / 0 without crashing.
+    HardwareFormat hf{};
+    for (uint32_t dxgi : {0u, 191u, 192u, 255u, 1000u, 0xFFFFFFFFu}) {
+        CHECK(!hardware_format(dxgi, &hf));
+    }
+    for (uint32_t hw_fmt : {0u, 78u, 127u, 155u, 293u, 294u, 511u, 1000u}) {
+        bool exact = true;
+        CHECK(dxgi_format(hw_fmt, kIdentitySwizzle, &exact) == 0u && !exact);
+    }
+    // Out-of-range swizzle component (>= 8) must NEVER falsely alias mod-8 against valid selects!
+    {
+        bool exact = true;
+        // hw=56 default swizzle is {4, 5, 6, 7}; {12, 5, 6, 7} aliases 12&7 == 4 if unchecked.
+        const uint32_t got = dxgi_format(56u, Swizzle{12u, Sel::Y, Sel::Z, Sel::W}, &exact);
+        CHECK(got == 28u && !exact);
+        // hw=1 alt swizzle is {0, 0, 0, 4} (A8_UNORM); {8, 0, 0, 4} must NOT be marked exact.
+        exact = true;
+        const uint32_t got_a8 = dxgi_format(1u, Swizzle{8u, Sel::Zero, Sel::Zero, Sel::X}, &exact);
+        CHECK(got_a8 == 65u && !exact);
+    }
+    // Exhaustive buffer_format_bytes parity over [0..128].
+    for (uint32_t f = 0; f <= 128u; ++f) {
+        uint32_t want = 0u;
+        if (f >= 1u && f <= 6u) want = 1u;
+        else if (f >= 7u && f <= 19u) want = 2u;
+        else if (f >= 20u && f <= 61u) want = 4u;
+        else if (f >= 62u && f <= 71u) want = 8u;
+        else if (f >= 72u && f <= 74u) want = 12u;
+        else if (f >= 75u && f <= 77u) want = 16u;
+        CHECK(buffer_format_bytes(f) == want);
+    }
+    // plausible_buffer / plausible_image bitmask checks across reserved & valid bits.
+    {
+        BufferResource b{};
+        b.format = Fmt::F32;
+        uint32_t bw[8] = {};
+        encode(b, bw);
+        CHECK(plausible_buffer(bw));
+        CHECK(classify_slot(bw) == SlotContent::Buffer);
+        // Reserved bits 19, 20, 25 and non-zero type bits 30..31 must fail.
+        for (uint32_t bit : {19u, 20u, 25u, 30u, 31u}) {
+            uint32_t bad[4] = {bw[0], bw[1], bw[2], bw[3] | (1u << bit)};
+            CHECK(!plausible_buffer(bad));
+        }
+        // Invalid sel values 2 and 3 in any of the 4 channel lanes must fail.
+        for (uint32_t lane = 0; lane < 4u; ++lane) {
+            for (uint32_t bad_sel : {2u, 3u}) {
+                uint32_t bad[4] = {bw[0], bw[1], bw[2], (bw[3] & ~(7u << (lane * 3u))) | (bad_sel << (lane * 3u))};
+                CHECK(!plausible_buffer(bad));
+            }
+        }
+        // LLC_NOALLOC bits 26..27 are valid on GFX10.3.
+        uint32_t llc[4] = {bw[0], bw[1], bw[2], bw[3] | (3u << 26)};
+        CHECK(plausible_buffer(llc));
+    }
+    {
+        ImageResource img{};
+        img.format = 56u;
+        img.type = ImageType::Tex2D;
+        img.resource_level = true;
+        uint32_t iw[8] = {};
+        encode(img, iw);
+        CHECK(plausible_image(iw));
+        CHECK(classify_slot(iw) == SlotContent::Image);
+        // Bit 30 of w[2] set, bit 31 of w[2] clear, or bit 29 of w[1] set must fail.
+        uint32_t bad[8];
+        std::memcpy(bad, iw, sizeof(bad));
+        bad[2] |= (1u << 30);
+        CHECK(!plausible_image(bad));
+        std::memcpy(bad, iw, sizeof(bad));
+        bad[2] &= ~(1u << 31);
+        CHECK(!plausible_image(bad));
+        std::memcpy(bad, iw, sizeof(bad));
+        bad[1] |= (1u << 29);
+        CHECK(!plausible_image(bad));
+    }
+    // classify_slot single-bit non-zero across every dword must not classify as Zero.
+    for (int i = 0; i < 8; ++i) {
+        uint32_t w[8] = {};
+        w[i] = 1u;
+        CHECK(classify_slot(w) != SlotContent::Zero);
+    }
+}
+
+void test_gpu_ring_spsc_cached_cursors_and_wraparound() {
+    using namespace playgta6;
+    using namespace playgta6::gpu;
+
+    constexpr uint32_t kCap = 256u;
+    std::vector<uint8_t> mem(gpu_ring_total_bytes(kCap), 0u);
+    auto writer = GpuRingWriter::init_in_place(mem.data(), mem.size());
+    auto reader = GpuRingReader::attach(mem.data(), mem.size());
+    CHECK(writer.valid() && reader.valid());
+
+    // 1. Batch write_packet + packet-by-packet read_packet across many wrap-arounds
+    //    (exercises cached_read_pos_ / cached_write_pos_ and boundary-straddling headers/payloads).
+    std::vector<uint8_t> payload_out;
+    for (uint32_t round = 0; round < 32u; ++round) {
+        const uint32_t batch = 8u;
+        for (uint32_t i = 0; i < batch; ++i) {
+            const uint32_t seq = round * batch + i;
+            const uint32_t plen = (seq % 17u) + 1u;  // 1..17 bytes -> unaligned wrap boundaries
+            std::vector<uint8_t> pin(plen);
+            for (uint32_t b = 0; b < plen; ++b) {
+                pin[b] = static_cast<uint8_t>((seq * 31u + b * 7u) & 0xFFu);
+            }
+            CHECK(writer.write_packet(GpuOpcode::WriteBuffer, pin.data(), plen, static_cast<uint16_t>(seq & 0xFFFFu)));
+        }
+        for (uint32_t i = 0; i < batch; ++i) {
+            const uint32_t seq = round * batch + i;
+            const uint32_t plen = (seq % 17u) + 1u;
+            GpuPacketHeader hdr{};
+            CHECK(reader.read_packet(hdr, payload_out));
+            CHECK(hdr.opcode == static_cast<uint16_t>(GpuOpcode::WriteBuffer));
+            CHECK(hdr.flags == static_cast<uint16_t>(seq & 0xFFFFu));
+            CHECK(hdr.payload_bytes == plen);
+            CHECK(payload_out.size() == plen);
+            for (uint32_t b = 0; b < plen; ++b) {
+                CHECK(payload_out[b] == static_cast<uint8_t>((seq * 31u + b * 7u) & 0xFFu));
+            }
+        }
+        GpuPacketHeader empty_hdr{};
+        CHECK(!reader.read_packet(empty_hdr, payload_out));
+    }
+
+    // 2. External header jump across uint32 wraparound AND small rewind resyncs cached cursors.
+    for (uint32_t start_pos : {0xFFFFFFF4u, 0x00000010u}) {
+        writer.header()->write_pos.store(start_pos, std::memory_order_relaxed);
+        writer.header()->read_pos.store(start_pos, std::memory_order_relaxed);
+        const uint32_t val = 0xCAFEBABEu ^ start_pos;
+        CHECK(writer.write_packet(GpuOpcode::Draw, &val, sizeof(val), 0x1234u));
+        GpuPacketHeader hdr{};
+        CHECK(reader.read_packet(hdr, payload_out));
+        CHECK(hdr.opcode == static_cast<uint16_t>(GpuOpcode::Draw) && hdr.flags == 0x1234u);
+        CHECK(payload_out.size() == sizeof(val));
+        uint32_t got = 0;
+        std::memcpy(&got, payload_out.data(), sizeof(got));
+        CHECK(got == val);
+    }
+
+    // 3. Concurrent 2-thread SPSC stress across 512-byte ring (4,000 variable-sized packets).
+    constexpr uint32_t kStressCap = 512u;
+    constexpr uint32_t kPackets = 4000u;
+    std::vector<uint8_t> smem(gpu_ring_total_bytes(kStressCap), 0u);
+    auto swriter = GpuRingWriter::init_in_place(smem.data(), smem.size());
+    auto sreader = GpuRingReader::attach(smem.data(), smem.size());
+    CHECK(swriter.valid() && sreader.valid());
+
+    std::atomic<uint32_t> consumer_errors{0};
+    std::thread consumer([&]() {
+        std::vector<uint8_t> buf;
+        uint32_t prev_seq = 0;
+        for (uint32_t i = 0; i < kPackets; ++i) {
+            GpuPacketHeader hdr{};
+            while (!sreader.read_packet(hdr, buf)) {
+                std::this_thread::yield();
+            }
+            const uint32_t cur_seq = sreader.notify_seq();
+            if (static_cast<int32_t>(cur_seq - prev_seq) < 0) {
+                consumer_errors.fetch_add(1u, std::memory_order_relaxed);
+            }
+            prev_seq = cur_seq;
+            const uint32_t plen = (i % 29u) + 1u;
+            if (hdr.opcode != static_cast<uint16_t>(GpuOpcode::WriteBuffer) ||
+                hdr.flags != static_cast<uint16_t>(i & 0xFFFFu) ||
+                hdr.payload_bytes != plen || buf.size() != plen) {
+                consumer_errors.fetch_add(1u, std::memory_order_relaxed);
+                continue;
+            }
+            for (uint32_t b = 0; b < plen; ++b) {
+                if (buf[b] != static_cast<uint8_t>((i * 13u + b * 5u) & 0xFFu)) {
+                    consumer_errors.fetch_add(1u, std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+    });
+
+    uint8_t pbuf[32]{};
+    for (uint32_t i = 0; i < kPackets; ++i) {
+        const uint32_t plen = (i % 29u) + 1u;
+        for (uint32_t b = 0; b < plen; ++b) {
+            pbuf[b] = static_cast<uint8_t>((i * 13u + b * 5u) & 0xFFu);
+        }
+        while (!swriter.write_packet(GpuOpcode::WriteBuffer, pbuf, plen, static_cast<uint16_t>(i & 0xFFFFu))) {
+            std::this_thread::yield();
+        }
+    }
+    consumer.join();
+    CHECK(consumer_errors.load() == 0u);
+    CHECK(swriter.notify_seq() == kPackets);
+    CHECK(sreader.available_bytes() == 0u);
+}
+
 }  // namespace
 
 int main() {
@@ -1380,6 +1577,8 @@ int main() {
     test_g83_formats_depth_srgb_and_swizzles();
     test_g83_buffers_and_samplers();
     test_console_color_and_gfx103_fidelity();
+    test_format_lut_and_plausibility_parity();
+    test_gpu_ring_spsc_cached_cursors_and_wraparound();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gfx10_descriptors failed with %d failure(s)\n", g_failures);
         return 1;

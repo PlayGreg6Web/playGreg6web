@@ -1,6 +1,6 @@
 //! RDEF (Resource Definition) and STAT (Shader Statistics) chunk parsing and slot extraction.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use crate::convert::ShaderStage;
 use crate::reflect::{
@@ -400,7 +400,7 @@ pub fn parse_stat_chunk(payload: &[u8]) -> Result<StatInfo, DxilReflectError> {
 
 pub(super) fn rdef_resource_layout(
     res: &RdefResourceBinding,
-    cbuffer_sizes: &BTreeMap<String, u32>,
+    cbuffer_sizes: &HashMap<&str, u32>,
 ) -> (ResourceKind, Option<BindingLayout>, Option<u32>, bool) {
     let sample_type_for_return = |ret: u32, multisampled: bool| -> TextureSampleType {
         match ret {
@@ -412,7 +412,7 @@ pub(super) fn rdef_resource_layout(
     };
     match res.input_type {
         RdefInputType::CBuffer => {
-            let min_size = cbuffer_sizes.get(&res.name).copied().unwrap_or(0);
+            let min_size = cbuffer_sizes.get(res.name.as_str()).copied().unwrap_or(0);
             (
                 ResourceKind::Buffer,
                 Some(BindingLayout::Buffer {
@@ -515,13 +515,12 @@ pub(super) fn extract_slots_from_rdef(
         ShaderStage::Fragment => (VISIBILITY_FRAGMENT, D3dShaderVisibility::Pixel.d3d_stage_mask()),
         ShaderStage::Compute => (VISIBILITY_COMPUTE, D3dShaderVisibility::All.d3d_stage_mask()),
     };
-    let cbuffer_sizes: BTreeMap<String, u32> = rdef
-        .cbuffers
-        .iter()
-        .map(|cb| (cb.name.clone(), cb.size_bytes))
-        .collect();
+    let mut cbuffer_sizes: HashMap<&str, u32> = HashMap::with_capacity(rdef.cbuffers.len());
+    for cb in &rdef.cbuffers {
+        cbuffer_sizes.insert(cb.name.as_str(), cb.size_bytes);
+    }
 
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(rdef.resources.len());
     for res in &rdef.resources {
         let Some(class) = res.input_type.register_class() else {
             continue;

@@ -22,6 +22,97 @@
     AVAILABLE: 'available',
   });
   const U64_MASK = 0xffffffffffffffffn;
+  const HEX_0X_RE = /^0x[0-9a-f]{1,16}$/i;
+  const HEX_16_RE = /^[0-9a-f]{16}$/i;
+  const MAX_PERCENTILES_SCRATCH = 4096;
+  let _percentilesScratch = new Float64Array(DEFAULT_HISTORY_SIZE);
+
+  /**
+   * Zero-allocation in-place ascending sort of `buf[0..count-1]` for finite Float64 values.
+   * Uses insertion sort for small ranges (`<= 24`), native `buf.sort()` when sorting the full
+   * typed array, and iterative heapsort for partial ranges (`> 24`) to avoid `subarray()` views.
+   */
+  function sortFloat64Range(buf, count) {
+    if (count <= 1) {
+      return;
+    }
+    if (count === 2) {
+      if (buf[0] > buf[1]) {
+        const t = buf[0];
+        buf[0] = buf[1];
+        buf[1] = t;
+      }
+      return;
+    }
+    if (count <= 24) {
+      for (let i = 1; i < count; i += 1) {
+        const key = buf[i];
+        let j = i - 1;
+        while (j >= 0 && buf[j] > key) {
+          buf[j + 1] = buf[j];
+          j -= 1;
+        }
+        buf[j + 1] = key;
+      }
+      return;
+    }
+    if (count === buf.length) {
+      buf.sort();
+      return;
+    }
+    // Iterative in-place heapsort over [0..count-1] — O(n log n) worst case, zero allocations.
+    for (let start = (count >> 1) - 1; start >= 0; start -= 1) {
+      let rootIdx = start;
+      while (true) {
+        const left = (rootIdx << 1) + 1;
+        if (left >= count) {
+          break;
+        }
+        const right = left + 1;
+        let largest = rootIdx;
+        if (buf[left] > buf[largest]) {
+          largest = left;
+        }
+        if (right < count && buf[right] > buf[largest]) {
+          largest = right;
+        }
+        if (largest === rootIdx) {
+          break;
+        }
+        const tmp = buf[rootIdx];
+        buf[rootIdx] = buf[largest];
+        buf[largest] = tmp;
+        rootIdx = largest;
+      }
+    }
+    for (let end = count - 1; end > 0; end -= 1) {
+      const tmp = buf[0];
+      buf[0] = buf[end];
+      buf[end] = tmp;
+      let rootIdx = 0;
+      while (true) {
+        const left = (rootIdx << 1) + 1;
+        if (left >= end) {
+          break;
+        }
+        const right = left + 1;
+        let largest = rootIdx;
+        if (buf[left] > buf[largest]) {
+          largest = left;
+        }
+        if (right < end && buf[right] > buf[largest]) {
+          largest = right;
+        }
+        if (largest === rootIdx) {
+          break;
+        }
+        const swap = buf[rootIdx];
+        buf[rootIdx] = buf[largest];
+        buf[largest] = swap;
+        rootIdx = largest;
+      }
+    }
+  }
 
   function normalizePassKindCode(kind) {
     if (kind === 'render' || kind === PASS_KIND_RENDER) {
@@ -73,14 +164,14 @@
     }
     if (typeof value === 'string') {
       const trimmed = value.trim();
-      if (/^0x[0-9a-f]{1,16}$/i.test(trimmed)) {
+      if (HEX_0X_RE.test(trimmed)) {
         try {
           return BigInt(trimmed) & U64_MASK;
         } catch (_) {
           return 0n;
         }
       }
-      if (/^[0-9a-f]{16}$/i.test(trimmed)) {
+      if (HEX_16_RE.test(trimmed)) {
         try {
           return BigInt(`0x${trimmed}`) & U64_MASK;
         } catch (_) {
@@ -107,7 +198,9 @@
       this._maxKeys = normalizePositiveInt(opts.maxKeys, GPU_TIME_MAX_KEYS, 'maxKeys');
       this._support = GPU_TIME_SUPPORT.UNKNOWN;
       this._reason = '';
-      this._map = new Map();
+      // Per-kind Map<bigint, Entry> eliminates per-pass `${hash}:${kind}` string allocations.
+      this._byKind = [new Map(), new Map(), new Map(), new Map()];
+      this._entries = [];
       this._other = { passes: 0, total_ns: 0, max_ns: 0 };
       this._framesMeasured = 0;
       this._framesSkipped = 0;
@@ -135,7 +228,7 @@
     }
 
     get tracked() {
-      return this._map.size;
+      return this._entries.length;
     }
 
     record(hash, kind, durationNs) {
@@ -146,22 +239,28 @@
             ? Math.round(durationNs)
             : 0;
       this._support = GPU_TIME_SUPPORT.AVAILABLE;
-      const hashBig = normalizeShaderHash(hash);
-      const kindStr = typeof kind === 'number' ? passKindCodeToString(kind) : passKindCodeToString(normalizePassKindCode(kind));
-      const key = `${hashBig.toString(16)}:${kindStr}`;
+      const hashBig = typeof hash === 'bigint' ? (hash >= 0n ? hash & U64_MASK : 0n) : normalizeShaderHash(hash);
+      const kindCode =
+        typeof kind === 'number'
+          ? kind >= PASS_KIND_UNKNOWN && kind <= PASS_KIND_COPY
+            ? kind
+            : PASS_KIND_UNKNOWN
+          : normalizePassKindCode(kind);
+      const kindMap = this._byKind[kindCode];
 
-      let entry = this._map.get(key);
-      if (!entry) {
-        if (this._map.size < this._maxKeys) {
+      let entry = kindMap.get(hashBig);
+      if (entry === undefined) {
+        if (this._entries.length < this._maxKeys) {
           entry = {
             hashBig,
-            hash: formatHashHex16(hashBig),
-            kind: kindStr,
+            hash: `0x${hashBig.toString(16).padStart(16, '0')}`,
+            kind: passKindCodeToString(kindCode),
             passes: 0,
             total_ns: 0,
             max_ns: 0,
           };
-          this._map.set(key, entry);
+          kindMap.set(hashBig, entry);
+          this._entries.push(entry);
         } else {
           entry = this._other;
         }
@@ -203,36 +302,37 @@
 
     top(n = 32) {
       const limit = typeof n === 'number' && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 32;
-      if (limit === 0 || this._map.size === 0) {
+      if (limit === 0 || this._entries.length === 0) {
         return [];
       }
-      const list = Array.from(this._map.values());
+      const list = this._entries.slice();
       list.sort((a, b) => {
         if (a.total_ns !== b.total_ns) return b.total_ns - a.total_ns;
         if (a.hashBig !== b.hashBig) return a.hashBig < b.hashBig ? -1 : 1;
         if (a.kind !== b.kind) return a.kind < b.kind ? -1 : 1;
         return 0;
       });
-      const out = [];
       const count = Math.min(limit, list.length);
+      const out = new Array(count);
       for (let i = 0; i < count; i += 1) {
         const e = list[i];
-        out.push({
+        out[i] = {
           hash: e.hash,
           kind: e.kind,
           passes: e.passes,
           total_ns: e.total_ns,
           max_ns: e.max_ns,
           avg_ns: e.passes > 0 ? Math.floor(e.total_ns / e.passes) : 0,
-        });
+        };
       }
       return out;
     }
 
     getSnapshot(topN = 32) {
       let totalNs = this._other.total_ns;
-      for (const e of this._map.values()) {
-        totalNs += e.total_ns;
+      const entries = this._entries;
+      for (let i = 0; i < entries.length; i += 1) {
+        totalNs += entries[i].total_ns;
       }
       const available = this._support === GPU_TIME_SUPPORT.AVAILABLE;
       const snapshot = {
@@ -249,7 +349,7 @@
       snapshot.passes_skipped = this._passesSkipped;
       snapshot.frame_gpu_ns = this._frameGpuNs;
       snapshot.total_ns = totalNs;
-      snapshot.tracked = this._map.size;
+      snapshot.tracked = entries.length;
       snapshot.other = {
         passes: this._other.passes,
         total_ns: this._other.total_ns,
@@ -267,12 +367,21 @@
         this._support = GPU_TIME_SUPPORT.UNKNOWN;
         this._reason = '';
       }
-      this._map.clear();
-      this._other = { passes: 0, total_ns: 0, max_ns: 0 };
+      for (let i = 0; i < this._byKind.length; i += 1) {
+        this._byKind[i].clear();
+      }
+      this._entries.length = 0;
+      this._other.passes = 0;
+      this._other.total_ns = 0;
+      this._other.max_ns = 0;
       this._framesMeasured = 0;
       this._framesSkipped = 0;
       this._passesSkipped = 0;
       this._frameGpuNs = 0;
+    }
+
+    destroy() {
+      this.reset({ preserveSupport: false });
     }
   }
 
@@ -338,8 +447,19 @@
    * @param {ArrayLike<number> | Iterable<number> | null | undefined} samples
    * @returns {{ count: number, avgMs: number, minMs: number, p50Ms: number, p95Ms: number, p99Ms: number, maxMs: number }}
    */
-  function computePercentiles(samples) {
+  function computePercentiles(samples, out) {
+    const target = out && typeof out === 'object' ? out : null;
     if (!samples || typeof samples !== 'object') {
+      if (target) {
+        target.count = 0;
+        target.avgMs = 0;
+        target.minMs = 0;
+        target.p50Ms = 0;
+        target.p95Ms = 0;
+        target.p99Ms = 0;
+        target.maxMs = 0;
+        return target;
+      }
       return {
         count: 0,
         avgMs: 0,
@@ -351,24 +471,55 @@
       };
     }
 
-    const values = [];
+    let scratch = _percentilesScratch;
+    let count = 0;
+    let sum = 0;
     if (typeof samples.length === 'number') {
-      for (let i = 0; i < samples.length; i += 1) {
+      const len = samples.length;
+      if (len > scratch.length) {
+        const nextLen = len <= MAX_PERCENTILES_SCRATCH ? Math.min(MAX_PERCENTILES_SCRATCH, Math.max(len, scratch.length * 2)) : len;
+        scratch = new Float64Array(nextLen);
+        if (nextLen <= MAX_PERCENTILES_SCRATCH) {
+          _percentilesScratch = scratch;
+        }
+      }
+      for (let i = 0; i < len; i += 1) {
         const v = samples[i];
         if (typeof v === 'number' && Number.isFinite(v)) {
-          values.push(v);
+          scratch[count] = v;
+          sum += v;
+          count += 1;
         }
       }
     } else if (typeof samples[Symbol.iterator] === 'function') {
       for (const v of samples) {
         if (typeof v === 'number' && Number.isFinite(v)) {
-          values.push(v);
+          if (count >= scratch.length) {
+            const grown = new Float64Array(scratch.length * 2);
+            grown.set(scratch);
+            scratch = grown;
+            if (grown.length <= MAX_PERCENTILES_SCRATCH) {
+              _percentilesScratch = grown;
+            }
+          }
+          scratch[count] = v;
+          sum += v;
+          count += 1;
         }
       }
     }
 
-    const count = values.length;
     if (count === 0) {
+      if (target) {
+        target.count = 0;
+        target.avgMs = 0;
+        target.minMs = 0;
+        target.p50Ms = 0;
+        target.p95Ms = 0;
+        target.p99Ms = 0;
+        target.maxMs = 0;
+        return target;
+      }
       return {
         count: 0,
         avgMs: 0,
@@ -380,21 +531,34 @@
       };
     }
 
-    values.sort((a, b) => a - b);
+    sortFloat64Range(scratch, count);
 
-    let sum = 0;
-    for (let i = 0; i < count; i += 1) {
-      sum += values[i];
+    const avgMs = sum / count;
+    const minMs = scratch[0];
+    const p50Ms = percentileFromSorted(scratch, count, 0.5);
+    const p95Ms = percentileFromSorted(scratch, count, 0.95);
+    const p99Ms = percentileFromSorted(scratch, count, 0.99);
+    const maxMs = scratch[count - 1];
+
+    if (target) {
+      target.count = count;
+      target.avgMs = avgMs;
+      target.minMs = minMs;
+      target.p50Ms = p50Ms;
+      target.p95Ms = p95Ms;
+      target.p99Ms = p99Ms;
+      target.maxMs = maxMs;
+      return target;
     }
 
     return {
       count,
-      avgMs: sum / count,
-      minMs: values[0],
-      p50Ms: percentileFromSorted(values, count, 0.5),
-      p95Ms: percentileFromSorted(values, count, 0.95),
-      p99Ms: percentileFromSorted(values, count, 0.99),
-      maxMs: values[count - 1],
+      avgMs,
+      minMs,
+      p50Ms,
+      p95Ms,
+      p99Ms,
+      maxMs,
     };
   }
 
@@ -640,6 +804,7 @@
       this._lastFrameGpuMs = 0;
       this._resetGeneration = 0;
       this._passHistories = new Map();
+      this._passEntries = [];
 
       if (hasTimestampQueryFeature(device)) {
         this._initGpuResources(device);
@@ -875,26 +1040,35 @@
         return target;
       }
 
-      const scratch = this._sortScratch;
-      for (let i = 0; i < count; i += 1) {
-        scratch[i] = ring[i];
+      if (count === 1) {
+        const v0 = ring[0];
+        target.count = 1;
+        target.avgMs = v0;
+        target.minMs = v0;
+        target.p50Ms = v0;
+        target.p95Ms = v0;
+        target.p99Ms = v0;
+        target.maxMs = v0;
+        return target;
       }
 
-      const view = count === scratch.length ? scratch : scratch.subarray(0, count);
-      view.sort();
-
+      const scratch = this._sortScratch;
       let sum = 0;
       for (let i = 0; i < count; i += 1) {
-        sum += view[i];
+        const v = ring[i];
+        scratch[i] = v;
+        sum += v;
       }
+
+      sortFloat64Range(scratch, count);
 
       target.count = count;
       target.avgMs = sum / count;
-      target.minMs = view[0];
-      target.p50Ms = percentileFromSorted(view, count, 0.5);
-      target.p95Ms = percentileFromSorted(view, count, 0.95);
-      target.p99Ms = percentileFromSorted(view, count, 0.99);
-      target.maxMs = view[count - 1];
+      target.minMs = scratch[0];
+      target.p50Ms = percentileFromSorted(scratch, count, 0.5);
+      target.p95Ms = percentileFromSorted(scratch, count, 0.95);
+      target.p99Ms = percentileFromSorted(scratch, count, 0.99);
+      target.maxMs = scratch[count - 1];
       return target;
     }
 
@@ -1313,6 +1487,7 @@
       let entry = this._passHistories.get(name);
       if (!entry) {
         entry = {
+          name,
           samples: new Float64Array(this._historySize),
           writeIdx: 0,
           windowCount: 0,
@@ -1329,6 +1504,7 @@
           lastFrameSlotIdx: -1,
         };
         this._passHistories.set(name, entry);
+        this._passEntries.push(entry);
       } else if (kindCode !== PASS_KIND_UNKNOWN) {
         entry.kind = kindCode;
       }
@@ -1437,8 +1613,9 @@
         let computeMs = 0;
         let otherMs = 0;
         let skippedPasses = 0;
+        const hasListeners = this._completeListeners.size > 0;
         const passes = new Array(passCount);
-        const detailedPasses = new Array(passCount);
+        const detailedPasses = hasListeners ? new Array(passCount) : null;
         const periodNs = this._timestampPeriodNs;
 
         for (let i = 0; i < passCount; i += 1) {
@@ -1471,13 +1648,15 @@
             skippedPasses += 1;
           }
           passes[i] = { name: passName, durationMs };
-          detailedPasses[i] = {
-            name: passName,
-            kind: passKindCodeToString(kindCode),
-            hash: formatHashHex16(shaderHash),
-            durationNs,
-            durationMs,
-          };
+          if (detailedPasses !== null) {
+            detailedPasses[i] = {
+              name: passName,
+              kind: passKindCodeToString(kindCode),
+              hash: formatHashHex16(shaderHash),
+              durationNs,
+              durationMs,
+            };
+          }
         }
 
         if (typeof buffer.unmap === 'function') {
@@ -1508,15 +1687,17 @@
         this._lastFrameOtherMs = otherMs;
         this._lastFramePassCount = passCount;
 
-        this._emitComplete({
-          mode: 'gpu',
-          supported: true,
-          frameSeq,
-          totalGpuMs,
-          totalGpuNs,
-          skippedPasses,
-          passes: detailedPasses,
-        });
+        if (detailedPasses !== null) {
+          this._emitComplete({
+            mode: 'gpu',
+            supported: true,
+            frameSeq,
+            totalGpuMs,
+            totalGpuNs,
+            skippedPasses,
+            passes: detailedPasses,
+          });
+        }
 
         return { totalGpuMs, passes };
       } catch (_) {
@@ -1542,10 +1723,12 @@
         }
         if (!this._destroyed && slot.buffer === buffer) {
           slot.state = 'idle';
+          for (let i = 0; i < passCount; i += 1) {
+            slot.passNames[i] = undefined;
+            slot.passKinds[i] = PASS_KIND_UNKNOWN;
+            slot.passHashes[i] = 0n;
+          }
           slot.passCount = 0;
-          slot.passNames.fill(undefined);
-          slot.passKinds.fill(PASS_KIND_UNKNOWN);
-          slot.passHashes.fill(0n);
           slot.queryCount = 0;
           slot.copyBytes = 0;
           slot.generation = this._resetGeneration;
@@ -1737,7 +1920,11 @@
       if (!entry || entry.windowCount === 0) {
         return null;
       }
-      const percentiles = this._computeWindowStats(entry.samples, entry.windowCount);
+      const percentiles = this._fillWindowStats(
+        entry.samples,
+        entry.windowCount,
+        this._windowStatsScratch
+      );
       return {
         count: percentiles.count,
         totalCount: entry.count,
@@ -1782,13 +1969,28 @@
     getSummary() {
       const passes = {};
       let budgetExceedCount = 0;
+      const entries = this._passEntries;
+      const scratch = this._windowStatsScratch;
 
-      for (const name of this._passHistories.keys()) {
-        const passStats = this.getPassPercentiles(name);
-        if (passStats) {
-          passes[name] = passStats;
-          budgetExceedCount += passStats.budgetExceedCount;
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
+        if (entry.windowCount === 0) {
+          continue;
         }
+        this._fillWindowStats(entry.samples, entry.windowCount, scratch);
+        passes[entry.name] = {
+          count: scratch.count,
+          totalCount: entry.count,
+          lastMs: entry.lastMs,
+          avgMs: scratch.avgMs,
+          minMs: scratch.minMs,
+          p50Ms: scratch.p50Ms,
+          p95Ms: scratch.p95Ms,
+          p99Ms: scratch.p99Ms,
+          maxMs: scratch.maxMs,
+          budgetExceedCount: entry.budgetExceedCount,
+        };
+        budgetExceedCount += entry.budgetExceedCount;
       }
 
       return {
@@ -1866,8 +2068,11 @@
 
       const mode = this._supported ? 'gpu' : 'cpu';
       const ranked = [];
+      const entries = this._passEntries;
 
-      for (const [label, entry] of this._passHistories.entries()) {
+      for (let eIdx = 0; eIdx < entries.length; eIdx += 1) {
+        const entry = entries[eIdx];
+        const label = entry.name;
         let activeCount = 0;
         let sum = 0;
         let maxMs = 0;
@@ -1958,10 +2163,18 @@
       this._computePassCount = 0;
       this._otherPassCount = 0;
       this._passHistories.clear();
+      this._passEntries.length = 0;
       this._passDurations.fill(0);
       this._passDurationWriteIdx = 0;
       this._passDurationWindowCount = 0;
       this._sortScratch.fill(0);
+      this._windowStatsScratch.count = 0;
+      this._windowStatsScratch.avgMs = 0;
+      this._windowStatsScratch.minMs = 0;
+      this._windowStatsScratch.p50Ms = 0;
+      this._windowStatsScratch.p95Ms = 0;
+      this._windowStatsScratch.p99Ms = 0;
+      this._windowStatsScratch.maxMs = 0;
       this._activeQueryRingSlice = 0;
       this._queryRingSliceUsed.fill(0);
       this._querySlotRecycles = 0;
@@ -2047,6 +2260,7 @@
      * } | null}
      */
     getPassStats(label) {
+      const scratch = this._windowStatsScratch;
       if (label !== undefined) {
         if (typeof label !== 'string' || label.length === 0) {
           return null;
@@ -2055,31 +2269,33 @@
         if (!entry || entry.windowCount === 0) {
           return null;
         }
-        const hist = this._computeWindowStats(entry.samples, entry.windowCount);
+        this._fillWindowStats(entry.samples, entry.windowCount, scratch);
         return {
           count: entry.count,
           lastMs: entry.lastMs,
-          avgMs: hist.avgMs,
-          p50Ms: hist.p50Ms,
-          p95Ms: hist.p95Ms,
-          maxMs: hist.maxMs,
+          avgMs: scratch.avgMs,
+          p50Ms: scratch.p50Ms,
+          p95Ms: scratch.p95Ms,
+          maxMs: scratch.maxMs,
           passesOverBudget: entry.passesOverBudget,
         };
       }
 
       const passStats = {};
-      for (const [name, entry] of this._passHistories.entries()) {
+      const entries = this._passEntries;
+      for (let i = 0; i < entries.length; i += 1) {
+        const entry = entries[i];
         if (entry.windowCount === 0) {
           continue;
         }
-        const hist = this._computeWindowStats(entry.samples, entry.windowCount);
-        passStats[name] = {
+        this._fillWindowStats(entry.samples, entry.windowCount, scratch);
+        passStats[entry.name] = {
           count: entry.count,
           lastMs: entry.lastMs,
-          avgMs: hist.avgMs,
-          p50Ms: hist.p50Ms,
-          p95Ms: hist.p95Ms,
-          maxMs: hist.maxMs,
+          avgMs: scratch.avgMs,
+          p50Ms: scratch.p50Ms,
+          p95Ms: scratch.p95Ms,
+          maxMs: scratch.maxMs,
           passesOverBudget: entry.passesOverBudget,
         };
       }
@@ -2238,10 +2454,13 @@
             delete passStats[existingKey];
           }
         }
-        for (const [name, entry] of this._passHistories.entries()) {
+        const entries = this._passEntries;
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
           if (entry.windowCount === 0) {
             continue;
           }
+          const name = entry.name;
           this._fillWindowStats(entry.samples, entry.windowCount, scratch);
           let slot = passStats[name];
           if (!slot || typeof slot !== 'object') {
@@ -2331,6 +2550,7 @@
       this._pendingCount = 0;
       this._completeListeners.clear();
       this.reset();
+      this._gpuTimeTable.destroy();
       this._device = null;
     }
   }

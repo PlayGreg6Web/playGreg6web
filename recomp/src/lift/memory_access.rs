@@ -121,7 +121,7 @@ pub(super) struct LastAccess {
 /// allocas (`%rax`, `%cf`, ...) or the guest state (`%state.*`, never guest memory) qualify;
 /// labels, terminators, calls, fences, atomics and every other store do not.
 fn keeps_memory(line: &str) -> bool {
-    const PURE_INTRINSICS: [&str; 12] = [
+    const PURE_INTRINSICS: &[&str] = &[
         "@llvm.ctpop.",
         "@llvm.ctlz.",
         "@llvm.cttz.",
@@ -134,6 +134,25 @@ fn keeps_memory(line: &str) -> bool {
         "@llvm.umax.",
         "@llvm.umin.",
         ".with.overflow.",
+        "@llvm.sqrt.",
+        "@llvm.rint.",
+        "@llvm.floor.",
+        "@llvm.ceil.",
+        "@llvm.trunc.",
+        "@llvm.sadd.sat.",
+        "@llvm.uadd.sat.",
+        "@llvm.ssub.sat.",
+        "@llvm.usub.sat.",
+        "@llvm.fptosi.sat.",
+        "@llvm.wasm.swizzle",
+        "@llvm.wasm.narrow.",
+        "@llvm.wasm.dot",
+        "@llvm.wasm.avgr.",
+        "@llvm.wasm.bitmask.",
+        "@llvm.wasm.extadd.pairwise.",
+        "@llvm.wasm.bitselect.",
+        "@llvm.wasm.q15mulr.",
+        "@llvm.wasm.anytrue.",
     ];
     let Some(code) = line.strip_prefix("  ") else {
         return false;
@@ -857,6 +876,12 @@ impl FunctionLifter<'_> {
         });
     }
 
+    /// True if `ty` is a first-class non-pointer, non-aggregate LLVM value type that can be
+    /// `bitcast` to another equal-size type of the same kind (scalars/floats/SIMD vectors).
+    fn is_bitcastable_val_ty(ty: &str) -> bool {
+        !ty.is_empty() && ty != "ptr" && !ty.starts_with('{') && !ty.starts_with('[')
+    }
+
     /// Loads `ty` (`bytes` wide, `align 1`) from guest address `addr`.
     pub(super) fn guest_load(&mut self, addr: &str, ty: &str, bytes: u64) -> String {
         self.prune_mem_cache();
@@ -868,6 +893,18 @@ impl FunctionLifter<'_> {
             .find(|e| e.addr == addr && e.ty == ty && e.bytes == bytes)
         {
             return entry.value.clone();
+        }
+        // Same-size bitcast match (e.g. `<2 x i64>` <-> `<4 x float>`, `i32` <-> `float`).
+        if Self::is_bitcastable_val_ty(ty)
+            && let Some((src_ty, src_val)) = self.mem_cache.iter().rev().find_map(|e| {
+                (e.addr == addr && e.bytes == bytes && Self::is_bitcastable_val_ty(&e.ty))
+                    .then(|| (e.ty.clone(), e.value.clone()))
+            })
+        {
+            if src_val == "zeroinitializer" && ty.starts_with('<') {
+                return "zeroinitializer".to_string();
+            }
+            return self.val(&format!("bitcast {src_ty} {src_val} to {ty}"));
         }
         // Little-endian narrow scalar integer prefix match from a wider cached access at `addr`.
         if let Some(dst_bits) = Self::scalar_int_bits(ty)

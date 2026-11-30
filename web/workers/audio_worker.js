@@ -100,6 +100,7 @@
         return s;
       }
       resetStats() { this._allocations = 0; this._reuses = 0; }
+      clear() { this._slots = Object.create(null); this._allocations = 0; this._reuses = 0; }
       getStats() { return { allocations: this._allocations, reuses: this._reuses, planarChannels: 0, planarCapacityFrames: 0, slotCount: 0 }; }
     }
     function bareExtract(samples, opts = {}) {
@@ -366,6 +367,10 @@
   const GuestPcmRingReader = ringMod ? ringMod.GuestPcmRingReader : fb.GuestPcmRingReader;
   const AudioRingBuffer = ringMod ? ringMod.AudioRingBuffer : fb.AudioRingBuffer;
 
+  const DRAIN_FORCE_TRUE = Object.freeze({ force: true });
+  const DRAIN_FORCE_FALSE = Object.freeze({ force: false });
+  const EMPTY_CHANNELS_ARRAY = Object.freeze([]);
+
   /**
    * Audio mixer worker controller managing initialization, SAB ring buffer I/O,
    * bounded headless/autoplay-suspended draining, payload hardening, master
@@ -568,6 +573,10 @@
       this._guestRecoveryFadeCount = 0;
       this._guestTrimmedFrames = 0;
       this._guestTrimCount = 0;
+      this._guestHighWatermarkFrames = 0;
+      this._guestTargetWatermarkFrames = 0;
+      this._guestResumeHighWatermarkFrames = 0;
+      this._guestResumeTargetWatermarkFrames = 0;
       this._directResampleLastFrame = new Float32Array(GUEST_PCM_RING_CHANNELS);
       this._directResampleHasActive = false;
       this._directResampleInUnderrun = false;
@@ -603,6 +612,10 @@
       this._telemetryChannelCtor = null;
       this._telemetryChannelName = null;
       this._snapshotOpts = { timestamp: 0 };
+      this._nowOpts = { now: this._now };
+      this._stateOptsScratch = { sampleRate: undefined, resyncBacklog: false };
+      this._broadcastStatsScratch = {};
+      this._statsScratch = null;
       this._drainGuestOutResult = {
         framesDrained: 0,
         requestedFrames: 0,
@@ -670,15 +683,16 @@
     }
 
     _safePostMessage(payload, transfer) {
-      const safeTransfer = sanitizeTransferList(transfer);
+      const hasTransfer = Array.isArray(transfer) && transfer.length > 0;
+      const safeTransfer = hasTransfer ? sanitizeTransferList(transfer) : null;
       try {
-        if (safeTransfer.length > 0) {
+        if (safeTransfer !== null && safeTransfer.length > 0) {
           this._postMessage(payload, safeTransfer);
         } else {
           this._postMessage(payload);
         }
       } catch (_err) {
-        if (safeTransfer.length > 0) {
+        if (safeTransfer !== null && safeTransfer.length > 0) {
           try {
             this._postMessage(payload);
           } catch (_fallbackErr) {
@@ -811,7 +825,10 @@
         return false;
       }
       this._snapshotOpts.timestamp = nowMs;
-      const snapshot = buildAudioTelemetrySnapshot(this, this._snapshotOpts);
+      const snapshot = buildAudioTelemetrySnapshot(
+        this._fillStatsInto(this._broadcastStatsScratch),
+        this._snapshotOpts
+      );
       const sent = this._postTelemetryMessage(snapshot);
       if (!sent) {
         return false;
@@ -833,7 +850,7 @@
       return true;
     }
 
-    _publishAudioStats(options = {}) {
+    _publishAudioStats(options) {
       if (!this._telemetryBroadcast) {
         return false;
       }
@@ -936,6 +953,28 @@
         this._guestResamplerState.phase = 0.0;
         this._resamplerState.phase = 0.0;
         this._lastResampleSrcRate = null;
+        if (this._guestRing && this._guestRing.sampleRate !== nextRate) {
+          const maxScratchFrames = Math.max(
+            1,
+            Math.floor(this._scratchPool._maxSamples / GUEST_PCM_RING_CHANNELS)
+          );
+          const quantumCap = Math.min(GUEST_PCM_RING_MAX_QUANTUM_FRAMES, maxScratchFrames);
+          const basePrewarmFrames = Math.min(
+            Math.max(this._guestRingQuantumFrames, GUEST_PCM_RING_ACTIVE_BURST_CHUNK_FRAMES),
+            quantumCap
+          );
+          const resampledPrewarmFrames = Math.min(
+            Math.max(
+              basePrewarmFrames,
+              Math.ceil((basePrewarmFrames * nextRate) / this._guestRing.sampleRate) + 4
+            ),
+            quantumCap
+          );
+          this._scratchPool.acquireFloat32Backing(
+            'resample',
+            resampledPrewarmFrames * GUEST_PCM_RING_CHANNELS
+          );
+        }
       }
       return this.sampleRate;
     }
@@ -959,16 +998,32 @@
         1,
         MAX_CHANNELS
       );
-      const nextRing = new AudioRingBuffer(ringSab, {
-        channels: nextChannels,
-        volume: this.volume,
-        muted: this.muted,
-        declickFrames: this._declickFrames,
-        fadeCurve: this._fadeCurve,
-        overflowPolicy: this._overflowPolicy,
-        maxFillRatio: this._maxFillRatio,
-        underrunRecoveryFrames: this._underrunRecoveryFrames,
-      });
+      let nextRing;
+      if (
+        this.ring &&
+        this.ring.sab === ringSab &&
+        this.ring.channels === nextChannels
+      ) {
+        nextRing = this.ring;
+        nextRing.setVolume(this.volume);
+        nextRing.setMuted(this.muted);
+        nextRing.setDeclickFrames(this._declickFrames);
+        nextRing.setFadeCurve(this._fadeCurve);
+        nextRing.setOverflowPolicy(this._overflowPolicy);
+        nextRing.setMaxFillRatio(this._maxFillRatio);
+        nextRing.setUnderrunRecoveryFrames(this._underrunRecoveryFrames);
+      } else {
+        nextRing = new AudioRingBuffer(ringSab, {
+          channels: nextChannels,
+          volume: this.volume,
+          muted: this.muted,
+          declickFrames: this._declickFrames,
+          fadeCurve: this._fadeCurve,
+          overflowPolicy: this._overflowPolicy,
+          maxFillRatio: this._maxFillRatio,
+          underrunRecoveryFrames: this._underrunRecoveryFrames,
+        });
+      }
 
       if (opts.sampleRate !== undefined) {
         this.setSampleRate(opts.sampleRate);
@@ -1001,10 +1056,9 @@
         this._guestRing
       ) {
         this._guestResamplerState.phase = 0.0;
-        const guestRate = this._guestRing.sampleRate;
         this._trimGuestBacklog(
-          Math.round((guestRate * GUEST_RESUME_HIGH_WATERMARK_MS) / 1000),
-          Math.round((guestRate * GUEST_RESUME_TARGET_WATERMARK_MS) / 1000),
+          this._guestResumeHighWatermarkFrames,
+          this._guestResumeTargetWatermarkFrames,
           false
         );
       }
@@ -1069,10 +1123,9 @@
         this._guestRing
       ) {
         this._guestResamplerState.phase = 0.0;
-        const guestRate = this._guestRing.sampleRate;
         this._trimGuestBacklog(
-          Math.round((guestRate * GUEST_RESUME_HIGH_WATERMARK_MS) / 1000),
-          Math.round((guestRate * GUEST_RESUME_TARGET_WATERMARK_MS) / 1000),
+          this._guestResumeHighWatermarkFrames,
+          this._guestResumeTargetWatermarkFrames,
           false
         );
       }
@@ -1152,7 +1205,8 @@
                   Math.floor(this.ring.capacityFrames * Math.min(1, guestRate / targetRate))
                 )
               : Math.max(1, this.ring.capacityFrames);
-          let remaining = guestBudget;
+          const availGuestFrames = this._guestRing.availableFrames();
+          let remaining = Math.min(guestBudget, availGuestFrames);
           while (remaining > 0) {
             const step = remaining <= chunkCap ? remaining : chunkCap;
             const pumpRes = this._drainGuestPcmRingInto(step, null, this._drainGuestOutResult);
@@ -1207,15 +1261,11 @@
       this._lastDrainMs = now;
 
       const guestRate = this._guestRing.sampleRate;
-      const guestHighWatermark = Math.max(
-        1,
-        Math.round((guestRate * GUEST_HIGH_WATERMARK_MS) / 1000)
+      this._trimGuestBacklog(
+        this._guestHighWatermarkFrames,
+        this._guestTargetWatermarkFrames,
+        true
       );
-      const guestTargetWatermark = Math.max(
-        1,
-        Math.round((guestRate * GUEST_TARGET_WATERMARK_MS) / 1000)
-      );
-      this._trimGuestBacklog(guestHighWatermark, guestTargetWatermark, true);
 
       const availGuestFrames = this._guestRing.availableFrames();
       if (availGuestFrames <= 0) {
@@ -1345,7 +1395,7 @@
      * @param {{ force?: boolean }} [options]
      * @returns {number} Number of frames drained.
      */
-    drain(maxFrames, options = {}) {
+    drain(maxFrames, options) {
       if (!this.ring) {
         return 0;
       }
@@ -1631,6 +1681,20 @@
       );
 
       this._guestRing = reader;
+      this._guestHighWatermarkFrames = Math.max(
+        1,
+        Math.round((reader.sampleRate * GUEST_HIGH_WATERMARK_MS) / 1000)
+      );
+      this._guestTargetWatermarkFrames = Math.max(
+        1,
+        Math.round((reader.sampleRate * GUEST_TARGET_WATERMARK_MS) / 1000)
+      );
+      this._guestResumeHighWatermarkFrames = Math.round(
+        (reader.sampleRate * GUEST_RESUME_HIGH_WATERMARK_MS) / 1000
+      );
+      this._guestResumeTargetWatermarkFrames = Math.round(
+        (reader.sampleRate * GUEST_RESUME_TARGET_WATERMARK_MS) / 1000
+      );
       this._guestRingSoftClip = softClip;
       this._guestRingLimiterKnee = rawKnee;
       this._guestRingQuantumFrames = quantumFrames;
@@ -1703,6 +1767,10 @@
     detachGuestPcmRing() {
       const wasAttached = this._guestRing !== null;
       this._guestRing = null;
+      this._guestHighWatermarkFrames = 0;
+      this._guestTargetWatermarkFrames = 0;
+      this._guestResumeHighWatermarkFrames = 0;
+      this._guestResumeTargetWatermarkFrames = 0;
       this._guestRingExplicitQuantum = false;
       this._guestRingAutoPump = false;
       this._guestResamplerState.phase = 0.0;
@@ -1725,7 +1793,23 @@
      * graceful underrun silence fill, and overrun drop accounting.
      */
     drainGuestPcmRing(targetOrOptions, maybeOptions) {
-      return this._drainGuestPcmRingInto(targetOrOptions, maybeOptions, null);
+      let outResult = null;
+      const optSrc =
+        maybeOptions && typeof maybeOptions === 'object'
+          ? maybeOptions
+          : targetOrOptions &&
+              typeof targetOrOptions === 'object' &&
+              !(targetOrOptions instanceof Float32Array)
+            ? targetOrOptions
+            : null;
+      if (optSrc) {
+        if (optSrc.out && typeof optSrc.out === 'object') {
+          outResult = optSrc.out;
+        } else if (optSrc.reuse === true) {
+          outResult = this._drainGuestOutResult;
+        }
+      }
+      return this._drainGuestPcmRingInto(targetOrOptions, maybeOptions, outResult);
     }
 
     _drainGuestPcmRingInto(targetOrOptions, maybeOptions, outResult) {
@@ -2390,6 +2474,13 @@
       }
       this.detachGuestPcmRing();
       this._closeTelemetryChannel();
+      this._extractResult.pcm = null;
+      this._pullPlanarResult.framesRead = 0;
+      this._pullPlanarResult.frameCount = 0;
+      this._pullPlanarResult.channels = EMPTY_CHANNELS_ARRAY;
+      if (this._scratchPool && typeof this._scratchPool.clear === 'function') {
+        this._scratchPool.clear();
+      }
     }
 
     effectiveGain() {
@@ -2412,79 +2503,162 @@
       return framesRead;
     }
 
-    getStats() {
-      const ringStats = this.ring ? this.ring.getStats() : buildEmptyRingStats(this);
-      const overruns = ringStats.overflows + this._overruns;
+    _fillStatsInto(out) {
+      const ring = this.ring;
+      let capacityFrames = 0;
+      let availableFrames = 0;
+      let freeFrames = 0;
+      let bufferFillPct = 0.0;
+      let underruns = 0;
+      let underrunCount = 0;
+      let underrunFrames = 0;
+      let underrunRecoveries = 0;
+      let fadeOutCount = 0;
+      let fadeInCount = 0;
+      let peakFillFrames = 0;
+      let minFillFrames = 0;
+      let avgFillRatio = 0.0;
+      let overflows = 0;
+      let droppedFrames = 0;
+      let ringScratchReuses = 0;
+      let ringFastCosineRamps = 0;
 
-      return {
-        initialized: this.initialized,
-        outputState: this.outputState,
-        sampleRate: this.sampleRate,
-        channels: this.channels,
-        capacityFrames: ringStats.capacityFrames,
-        availableFrames: ringStats.availableFrames,
-        freeFrames: ringStats.freeFrames,
-        bufferFillPct: ringStats.bufferFillPct,
-        volume: this.volume,
-        muted: this.muted,
-        effectiveGain: this.effectiveGain(),
-        declickFrames: this._declickFrames,
-        fadeCurve: this._fadeCurve,
-        overflowPolicy: this._overflowPolicy,
-        maxFillRatio: this._maxFillRatio,
-        targetLatencyMs: this._targetLatencyMs,
-        underrunRecoveryFrames: this._underrunRecoveryFrames,
-        framesDrained: this.framesDrained,
-        packetsReceived: this._packetsReceived,
-        framesDecoded: this._framesDecoded,
-        droppedPackets: this._droppedPackets,
-        underruns: ringStats.underruns,
-        underrunCount: ringStats.underrunCount,
-        underrunFrames: ringStats.underrunFrames,
-        underrunRecoveries: ringStats.underrunRecoveries,
-        fadeOutCount: ringStats.fadeOutCount,
-        fadeInCount: ringStats.fadeInCount,
-        underrunFadeCount: ringStats.fadeOutCount + this._guestUnderrunFadeCount,
-        recoveryFadeCount: ringStats.fadeInCount + this._guestRecoveryFadeCount,
-        peakFillFrames: ringStats.peakFillFrames,
-        minFillFrames: ringStats.minFillFrames,
-        avgFillRatio: ringStats.avgFillRatio,
-        overruns,
-        overflows: ringStats.overflows,
-        droppedFrames: ringStats.droppedFrames,
-        totalPushedFrames: this.totalPushedFrames,
-        totalPulledFrames: this.totalPulledFrames,
-        drainTicks: this._drainTicks,
-        rejectedPackets: this._rejectedPackets,
-        sabCopiedPackets: this._sabCopiedPackets,
-        sanitizedSamples: this._sanitizedSamples,
-        nanSanitizedSamples: this._sanitizedSamples,
-        sanitizedNonFiniteSamples: this._sanitizedSamples,
-        downmixedFrames: this._downmixedFrames,
-        resampledFrames: this._resampledFrames,
-        clippedSamples: this._clippedSamples,
-        softClippedSamples: this._softClippedSamples,
-        activeVoicePeak: this._activeVoicePeak,
-        scratchAllocations: this._scratchPool.allocations,
-        scratchReuses: this._scratchPool.reuses,
-        scratchBufferReuses: this._scratchPool.reuses + (ringStats.scratchBufferReuses || 0),
-        fastCosineRamps:
-          (ringStats.fastCosineRamps || 0) +
-          (this._guestRing ? this._guestRing.fastCosineRamps : 0) +
-          this._fastCosineRamps,
-        zeroAllocDrains: this._zeroAllocDrains,
-        guestRingAttached: this._guestRing !== null,
-        guestFramesDrained: this._guestFramesDrained,
-        guestUnderruns: this._guestUnderruns,
-        guestOverruns: this._guestOverruns,
-        guestPeakLevel: this._guestPeakLevel,
-        guestTrimmedFrames: this._guestTrimmedFrames,
-        guestTrimCount: this._guestTrimCount,
-      };
+      if (ring) {
+        if (ringMod && ring instanceof AudioRingBuffer) {
+          capacityFrames = ring._capacityFrames;
+          availableFrames = ring.availableFrames();
+          freeFrames = capacityFrames - availableFrames;
+          bufferFillPct =
+            capacityFrames > 0
+              ? Math.min(100, Math.max(0, (availableFrames / capacityFrames) * 100))
+              : 0.0;
+          overflows = ring.overflows;
+          underruns = ring.underruns;
+          underrunCount = underruns;
+          underrunFrames = ring.underrunFrames;
+          underrunRecoveries = ring._underrunRecoveries;
+          fadeOutCount = ring._fadeOutCount;
+          fadeInCount = ring._fadeInCount;
+          peakFillFrames = ring.peakFillFrames;
+          minFillFrames = ring.minFillFrames;
+          avgFillRatio = ring.avgFillRatio;
+          droppedFrames = ring.droppedFrames;
+          ringScratchReuses =
+            ring._pullScratchReuses + (ring._pushScratch ? ring._pushScratch.reuses : 0);
+          ringFastCosineRamps = ring._fastCosineRamps;
+        } else {
+          const ringStats = ring.getStats();
+          capacityFrames = ringStats.capacityFrames;
+          availableFrames = ringStats.availableFrames;
+          freeFrames = ringStats.freeFrames;
+          bufferFillPct = ringStats.bufferFillPct;
+          overflows = ringStats.overflows;
+          underruns = ringStats.underruns;
+          underrunCount = ringStats.underrunCount;
+          underrunFrames = ringStats.underrunFrames;
+          underrunRecoveries = ringStats.underrunRecoveries;
+          fadeOutCount = ringStats.fadeOutCount;
+          fadeInCount = ringStats.fadeInCount;
+          peakFillFrames = ringStats.peakFillFrames;
+          minFillFrames = ringStats.minFillFrames;
+          avgFillRatio = ringStats.avgFillRatio;
+          droppedFrames = ringStats.droppedFrames;
+          ringScratchReuses = ringStats.scratchBufferReuses || 0;
+          ringFastCosineRamps = ringStats.fastCosineRamps || 0;
+        }
+      }
+
+      const overruns = overflows + this._overruns;
+      out.initialized = this.initialized;
+      out.outputState = this.outputState;
+      out.sampleRate = this.sampleRate;
+      out.channels = this.channels;
+      out.capacityFrames = capacityFrames;
+      out.availableFrames = availableFrames;
+      out.freeFrames = freeFrames;
+      out.bufferFillPct = bufferFillPct;
+      out.volume = this.volume;
+      out.muted = this.muted;
+      out.effectiveGain = this.effectiveGain();
+      out.declickFrames = this._declickFrames;
+      out.fadeCurve = this._fadeCurve;
+      out.overflowPolicy = this._overflowPolicy;
+      out.maxFillRatio = this._maxFillRatio;
+      out.targetLatencyMs = this._targetLatencyMs;
+      out.underrunRecoveryFrames = this._underrunRecoveryFrames;
+      out.framesDrained = this.framesDrained;
+      out.packetsReceived = this._packetsReceived;
+      out.framesDecoded = this._framesDecoded;
+      out.droppedPackets = this._droppedPackets;
+      out.underruns = underruns;
+      out.underrunCount = underrunCount;
+      out.underrunFrames = underrunFrames;
+      out.underrunRecoveries = underrunRecoveries;
+      out.fadeOutCount = fadeOutCount;
+      out.fadeInCount = fadeInCount;
+      out.underrunFadeCount = fadeOutCount + this._guestUnderrunFadeCount;
+      out.recoveryFadeCount = fadeInCount + this._guestRecoveryFadeCount;
+      out.peakFillFrames = peakFillFrames;
+      out.minFillFrames = minFillFrames;
+      out.avgFillRatio = avgFillRatio;
+      out.overruns = overruns;
+      out.overflows = overflows;
+      out.droppedFrames = droppedFrames;
+      out.totalPushedFrames = this.totalPushedFrames;
+      out.totalPulledFrames = this.totalPulledFrames;
+      out.drainTicks = this._drainTicks;
+      out.rejectedPackets = this._rejectedPackets;
+      out.sabCopiedPackets = this._sabCopiedPackets;
+      out.sanitizedSamples = this._sanitizedSamples;
+      out.nanSanitizedSamples = this._sanitizedSamples;
+      out.sanitizedNonFiniteSamples = this._sanitizedSamples;
+      out.downmixedFrames = this._downmixedFrames;
+      out.resampledFrames = this._resampledFrames;
+      out.clippedSamples = this._clippedSamples;
+      out.softClippedSamples = this._softClippedSamples;
+      out.activeVoicePeak = this._activeVoicePeak;
+      out.scratchAllocations = this._scratchPool.allocations;
+      out.scratchReuses = this._scratchPool.reuses;
+      out.scratchBufferReuses = this._scratchPool.reuses + ringScratchReuses;
+      out.fastCosineRamps =
+        ringFastCosineRamps +
+        (this._guestRing ? this._guestRing.fastCosineRamps : 0) +
+        this._fastCosineRamps;
+      out.zeroAllocDrains = this._zeroAllocDrains;
+      out.guestRingAttached = this._guestRing !== null;
+      out.guestFramesDrained = this._guestFramesDrained;
+      out.guestUnderruns = this._guestUnderruns;
+      out.guestOverruns = this._guestOverruns;
+      out.guestPeakLevel = this._guestPeakLevel;
+      out.guestTrimmedFrames = this._guestTrimmedFrames;
+      out.guestTrimCount = this._guestTrimCount;
+      return out;
+    }
+
+    getStats(optionsOrOut = null) {
+      let target = null;
+      if (optionsOrOut && typeof optionsOrOut === 'object') {
+        if (typeof optionsOrOut.reuse === 'boolean' || 'out' in optionsOrOut) {
+          if (optionsOrOut.out && typeof optionsOrOut.out === 'object') {
+            target = optionsOrOut.out;
+          } else if (optionsOrOut.reuse === true) {
+            if (!this._statsScratch) {
+              this._statsScratch = {};
+            }
+            target = this._statsScratch;
+          }
+        } else {
+          target = optionsOrOut;
+        }
+      }
+      return this._fillStatsInto(target || {});
     }
 
     getSanitizedStats() {
-      return buildAudioTelemetrySnapshot(this, { now: this._now }).stats;
+      return buildAudioTelemetrySnapshot(
+        this._fillStatsInto(this._broadcastStatsScratch),
+        this._nowOpts
+      ).stats;
     }
 
     _resolveInitOutputState(msg) {
@@ -2842,6 +3016,7 @@
           }
 
           let pcm = extractedPcm;
+          let pcmFrames = Math.floor(pcm.length / srcChannels);
 
           // Step 1: ITU-R BS.775 multi-channel (5.1 / 7.1 / 4ch) or mono -> stereo downmix/adapt.
           if (srcChannels !== this.channels) {
@@ -2864,6 +3039,7 @@
             dmOpts.softClip = dmSoftClip;
             dmOpts.limiterKnee = dmKnee;
             pcm = downmixToStereo(pcm, srcChannels, dmOpts);
+            pcmFrames = Math.floor(pcm.length / this.channels);
             this._downmixedFrames += dmStats.downmixedFrames;
             this._clippedSamples += dmStats.clippedSamples;
             if (dmSoftClip) {
@@ -2877,9 +3053,10 @@
                 : msg.softClipKnee !== undefined
                   ? msg.softClipKnee
                   : this._limiterKnee;
-            const limited = this._scratchPool.acquireFloat32('limit', pcm.length);
+            const sampleCount = pcmFrames * this.channels;
+            const limited = this._scratchPool.acquireFloat32Backing('limit', sampleCount);
             let clipped = 0;
-            for (let i = 0; i < pcm.length; i++) {
+            for (let i = 0; i < sampleCount; i++) {
               const v = pcm[i];
               if (v > knee || v < -knee) {
                 clipped += 1;
@@ -2906,7 +3083,7 @@
             rsStats.nanSanitizedSamples = 0;
             rsStats.clippedSamples = 0;
             const rsOpts = this._resampleOpts;
-            rsOpts.srcFrames = undefined;
+            rsOpts.srcFrames = pcmFrames;
             rsOpts.state = this._resamplerState;
             rsOpts.maxOutputFrames = maxOutputFrames;
             rsOpts.scratch = this._scratchPool;
@@ -2914,6 +3091,7 @@
             rsOpts.softClip = false;
             rsOpts.limiterKnee = this._limiterKnee;
             pcm = resampleLinear(pcm, this.channels, srcSampleRate, this.sampleRate, rsOpts);
+            pcmFrames = Math.floor(pcm.length / this.channels);
             this._resampledFrames += rsStats.resampledFrames;
             this._sanitizedSamples += rsStats.nanSanitizedSamples;
             this._clippedSamples += rsStats.clippedSamples;
@@ -2922,7 +3100,7 @@
             this._lastResampleSrcRate = null;
           }
 
-          const inputFrames = Math.floor(pcm.length / this.channels);
+          const inputFrames = pcmFrames;
           this._framesDecoded += inputFrames;
 
           if (msg.convertToPlanar === true && inputFrames > 0) {
@@ -3086,9 +3264,10 @@
         }
 
         if (msg.drain || msg.drainRing) {
-          const drainedFrames = this.drain(msg.maxFrames, {
-            force: Boolean(msg.force),
-          });
+          const drainedFrames = this.drain(
+            msg.maxFrames,
+            msg.force ? DRAIN_FORCE_TRUE : DRAIN_FORCE_FALSE
+          );
           if (safeId !== undefined) {
             this._safePostMessage({
               id: safeId,
@@ -3172,7 +3351,9 @@
           if (isSharedArrayBuffer(attachedSab) && (!this.ring || this.ring.sab !== attachedSab)) {
             this.attachRingSab(attachedSab, msg);
           }
-          const stateOpts = {};
+          const stateOpts = this._stateOptsScratch;
+          stateOpts.sampleRate = undefined;
+          stateOpts.resyncBacklog = false;
           let hasStateOpts = false;
           if (msg.sampleRate !== undefined) {
             stateOpts.sampleRate = msg.sampleRate;
@@ -3267,7 +3448,10 @@
           msg.type === 'audio-stats' ||
           msg.type === 'request-audio-stats'
         ) {
-          const snapshot = buildAudioTelemetrySnapshot(this, { now: this._now });
+          const snapshot = buildAudioTelemetrySnapshot(
+            this._fillStatsInto(this._broadcastStatsScratch),
+            this._nowOpts
+          );
           const reply = {
             type: 'audio-stats',
             id: safeId,
@@ -3362,12 +3546,14 @@
   if (isDedicatedWorker) {
     const worker = new AudioMixerWorker(
       (payload, transfer) => {
-        const safeTransfer = sanitizeTransferList(transfer);
-        if (safeTransfer.length > 0) {
-          self.postMessage(payload, safeTransfer);
-        } else {
-          self.postMessage(payload);
+        if (Array.isArray(transfer) && transfer.length > 0) {
+          const safeTransfer = sanitizeTransferList(transfer);
+          if (safeTransfer.length > 0) {
+            self.postMessage(payload, safeTransfer);
+            return;
+          }
         }
+        self.postMessage(payload);
       },
       { telemetryBroadcast: true }
     );

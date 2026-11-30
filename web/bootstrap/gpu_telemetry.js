@@ -1601,6 +1601,20 @@ export function createGpuTelemetryController({
     if (data.deviceStats !== undefined) {
       patch.deviceStats = data.deviceStats;
     }
+    const rsDiag =
+      data.renderStateDiagnostics && typeof data.renderStateDiagnostics === 'object'
+        ? data.renderStateDiagnostics
+        : data.renderStateStats && typeof data.renderStateStats === 'object'
+          ? data.renderStateStats
+          : null;
+    if (rsDiag) {
+      state.latestPanelRenderStateStats = rsDiag;
+      patch.renderStateStats = rsDiag;
+    }
+    if (data.pipelineDiagnostics && typeof data.pipelineDiagnostics === 'object') {
+      state.latestPanelPipelineDiagnostics = data.pipelineDiagnostics;
+      patch.pipelineDiagnostics = data.pipelineDiagnostics;
+    }
     const sources = collectGpuStatsSources(data);
     const hadDrawOrBindFields = applyGpuStatsFields(data, sources);
     const perfRes = actions.ingestPerfAndIoTelemetry(data, { notifyHud: true, updatePanel: false });

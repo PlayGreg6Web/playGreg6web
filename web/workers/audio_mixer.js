@@ -104,6 +104,10 @@
     throw new TypeError('Voice samples must be a Float32Array, TypedArray, ArrayBuffer, or number[]');
   }
 
+  const INV_32768 = 1.0 / 32768.0;
+  const COS_RECURRENCE_RESYNC_MASK = 4095;
+  const MAX_SCRATCH_VIEW_CACHE = 16;
+
   /**
    * Decodes signed 16-bit little-endian PCM data into normalized Float32 samples in [-1, 1].
    *
@@ -120,7 +124,7 @@
       const sampleCount = Math.floor(bytesOrInt16.length / channels) * channels;
       const out = new Float32Array(sampleCount);
       for (let i = 0; i < sampleCount; i++) {
-        out[i] = bytesOrInt16[i] / 32768.0;
+        out[i] = bytesOrInt16[i] * INV_32768;
       }
       return out;
     }
@@ -130,16 +134,18 @@
       const out = new Float32Array(sampleCount);
       for (let i = 0; i < sampleCount; i++) {
         const clamped = clamp(bytesOrInt16[i] | 0, -32768, 32767);
-        out[i] = clamped / 32768.0;
+        out[i] = clamped * INV_32768;
       }
       return out;
     }
 
-    let view;
-    if (bytesOrInt16 instanceof ArrayBuffer) {
-      view = new DataView(bytesOrInt16);
+    let bytes;
+    if (bytesOrInt16 instanceof Uint8Array) {
+      bytes = bytesOrInt16;
+    } else if (bytesOrInt16 instanceof ArrayBuffer) {
+      bytes = new Uint8Array(bytesOrInt16);
     } else if (ArrayBuffer.isView(bytesOrInt16)) {
-      view = new DataView(
+      bytes = new Uint8Array(
         bytesOrInt16.buffer,
         bytesOrInt16.byteOffset,
         bytesOrInt16.byteLength
@@ -148,11 +154,12 @@
       throw new TypeError('decodePcm16 expects Int16Array, Uint8Array, ArrayBuffer, DataView, or number[]');
     }
 
-    const totalSamples = Math.floor(view.byteLength / 2);
+    const totalSamples = bytes.byteLength >>> 1;
     const sampleCount = Math.floor(totalSamples / channels) * channels;
     const out = new Float32Array(sampleCount);
-    for (let i = 0; i < sampleCount; i++) {
-      out[i] = view.getInt16(i * 2, true) / 32768.0;
+    for (let i = 0, off = 0; i < sampleCount; i++, off += 2) {
+      const s = ((bytes[off] | (bytes[off + 1] << 8)) << 16) >> 16;
+      out[i] = s * INV_32768;
     }
     return out;
   }
@@ -226,27 +233,21 @@
         );
       }
 
-      const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
-      const blocks = [];
-      let totalFrames = 0;
-
-      for (let offset = 0; offset < data.byteLength; offset += blockAlign) {
-        const blockLen = Math.min(blockAlign, data.byteLength - offset);
-        if (blockLen < headerBytes) {
-          break;
-        }
-        const payloadBytes = blockLen - headerBytes;
-        let blockFrames;
-        if (channels === 1) {
-          blockFrames = 1 + payloadBytes * 2;
-        } else {
-          // 4-byte (8-sample) word per channel per interleaved chunk.
-          const chunkBytes = 4 * channels;
-          const fullChunks = Math.floor(payloadBytes / chunkBytes);
-          blockFrames = 1 + fullChunks * 8;
-        }
-        blocks.push({ offset, blockLen, blockFrames });
-        totalFrames += blockFrames;
+      const fullBlocks = Math.floor(data.byteLength / blockAlign);
+      const remBytes = data.byteLength - fullBlocks * blockAlign;
+      const chunkBytes = 4 * channels;
+      const fullBlockPayload = blockAlign - headerBytes;
+      const fullBlockFrames =
+        channels === 1
+          ? 1 + fullBlockPayload * 2
+          : 1 + Math.floor(fullBlockPayload / chunkBytes) * 8;
+      let totalFrames = fullBlocks * fullBlockFrames;
+      if (remBytes >= headerBytes) {
+        const tailPayload = remBytes - headerBytes;
+        totalFrames +=
+          channels === 1
+            ? 1 + tailPayload * 2
+            : 1 + Math.floor(tailPayload / chunkBytes) * 8;
       }
 
       const out = new Float32Array(totalFrames * channels);
@@ -256,13 +257,17 @@
       }
 
       let outFrame = 0;
-      for (let b = 0; b < blocks.length; b++) {
-        const { offset, blockLen } = blocks[b];
+      for (let offset = 0; offset < data.byteLength; offset += blockAlign) {
+        const blockLen =
+          offset + blockAlign <= data.byteLength ? blockAlign : data.byteLength - offset;
+        if (blockLen < headerBytes) {
+          break;
+        }
 
-        // Read 4-byte header per channel and emit initial predictor frame.
+        // Read 4-byte header per channel directly from bytes (no DataView allocation).
         for (let ch = 0; ch < channels; ch++) {
-          const hdrOff = offset + ch * 4;
-          const predictor = view.getInt16(hdrOff, true);
+          const hdrOff = offset + (ch << 2);
+          const predictor = ((data[hdrOff] | (data[hdrOff + 1] << 8)) << 16) >> 16;
           const stepIndex = clamp(data[hdrOff + 2], 0, 88);
           states[ch].predictor = predictor;
           states[ch].stepIndex = stepIndex;
@@ -281,7 +286,6 @@
             out[outFrame++] = decodeImaNibble((byte >> 4) & 0x0f, st) * scale;
           }
         } else {
-          const chunkBytes = 4 * channels;
           while (pos + chunkBytes <= blockEnd) {
             for (let ch = 0; ch < channels; ch++) {
               const st = states[ch];
@@ -620,17 +624,33 @@
     }
 
     const gDiff = g1 - g0;
+    const halfGDiff = 0.5 * gDiff;
     const lastIdx = n - 1;
-    const invDenom = Math.PI / lastIdx;
+    const step = Math.PI / lastIdx;
+    const sinHalf = Math.sin(0.5 * step);
+    const k = 4.0 * sinHalf * sinHalf;
+    let cosVal = 1.0;
+    let cosDelta = -2.0 * sinHalf * sinHalf;
 
     if (channels === 2) {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      if (g0 === 0.0) {
+        samples[0] = 0.0;
+        samples[1] = 0.0;
+      } else {
+        const s0 = samples[0];
+        const s1 = samples[1];
+        samples[0] = s0 - s0 !== 0 ? 0.0 : s0 * g0;
+        samples[1] = s1 - s1 !== 0 ? 0.0 : s1 * g0;
+      }
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const base = f * 2;
         if (gain === 0.0) {
           samples[base] = 0.0;
@@ -642,25 +662,51 @@
           samples[base + 1] = s1 - s1 !== 0 ? 0.0 : s1 * gain;
         }
       }
+      const lastBase = lastIdx * 2;
+      if (g1 === 0.0) {
+        samples[lastBase] = 0.0;
+        samples[lastBase + 1] = 0.0;
+      } else {
+        const s0 = samples[lastBase];
+        const s1 = samples[lastBase + 1];
+        samples[lastBase] = s0 - s0 !== 0 ? 0.0 : s0 * g1;
+        samples[lastBase + 1] = s1 - s1 !== 0 ? 0.0 : s1 * g1;
+      }
     } else if (channels === 1) {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      const first = samples[0];
+      samples[0] = g0 === 0.0 || first - first !== 0 ? 0.0 : first * g0;
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const s = samples[f];
         samples[f] = gain === 0.0 || s - s !== 0 ? 0.0 : s * gain;
       }
+      const last = samples[lastIdx];
+      samples[lastIdx] = g1 === 0.0 || last - last !== 0 ? 0.0 : last * g1;
     } else {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      if (g0 === 0.0) {
+        for (let c = 0; c < channels; c++) samples[c] = 0.0;
+      } else {
+        for (let c = 0; c < channels; c++) {
+          const s = samples[c];
+          samples[c] = s - s !== 0 ? 0.0 : s * g0;
+        }
+      }
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const base = f * channels;
         if (gain === 0.0) {
           for (let c = 0; c < channels; c++) {
@@ -671,6 +717,15 @@
             const s = samples[base + c];
             samples[base + c] = s - s !== 0 ? 0.0 : s * gain;
           }
+        }
+      }
+      const lastBase = lastIdx * channels;
+      if (g1 === 0.0) {
+        for (let c = 0; c < channels; c++) samples[lastBase + c] = 0.0;
+      } else {
+        for (let c = 0; c < channels; c++) {
+          const s = samples[lastBase + c];
+          samples[lastBase + c] = s - s !== 0 ? 0.0 : s * g1;
         }
       }
     }
@@ -886,12 +941,90 @@
           `interleavedStereo length (${interleavedStereo.length}) is smaller than required ${frames * 2} samples`
         );
       }
+      if (frames === 0) {
+        return 0;
+      }
+      const knee = this.knee;
+      const ceiling = this.ceiling;
+      const headroom = this._headroom;
+      const attackCoeff = this._attackCoeff;
+      const releaseCoeff = this._releaseCoeff;
+      let g = this._gain;
+      let minGain = this._minGain;
+      let engagedCount = this._engagedCount;
+      let clippedSamples = this._clippedSamples;
+      let nonFiniteSanitized = this._nonFiniteSanitized;
+      let peakOutputLevel = this._peakOutputLevel;
+      let lastOutL = this._frameOutL;
+      let lastOutR = this._frameOutR;
+
       for (let f = 0; f < frames; f++) {
         const base = f * 2;
-        this.processFrame(interleavedStereo[base], interleavedStereo[base + 1]);
-        interleavedStereo[base] = this._frameOutL;
-        interleavedStereo[base + 1] = this._frameOutR;
+        let l = interleavedStereo[base];
+        let r = interleavedStereo[base + 1];
+        if (l - l !== 0) {
+          l = 0.0;
+          nonFiniteSanitized += 1;
+        }
+        if (r - r !== 0) {
+          r = 0.0;
+          nonFiniteSanitized += 1;
+        }
+
+        const absL = l < 0 ? -l : l;
+        const absR = r < 0 ? -r : r;
+        const peak = absL > absR ? absL : absR;
+
+        let targetGain = 1.0;
+        if (peak > knee) {
+          const targetLevel = knee + headroom * Math.tanh((peak - knee) / headroom);
+          const boundedLevel = targetLevel > ceiling ? ceiling : targetLevel;
+          targetGain = boundedLevel / peak;
+        }
+
+        if (targetGain < g) {
+          g = attackCoeff === 0.0 ? targetGain : targetGain + attackCoeff * (g - targetGain);
+          if (peak > ceiling && peak * g > ceiling) {
+            g = targetGain;
+          }
+        } else if (targetGain > g) {
+          g = releaseCoeff === 0.0 ? targetGain : targetGain + releaseCoeff * (g - targetGain);
+          if (targetGain === 1.0 && 1.0 - g < 1e-6) {
+            g = 1.0;
+          }
+        }
+        if (g > 1.0) g = 1.0;
+        else if (g <= 0.0 || g - g !== 0) g = 0.0;
+
+        const outL = g === 1.0 ? l : l * g;
+        const outR = g === 1.0 ? r : r * g;
+
+        if (g < 1.0 || peak > knee) {
+          engagedCount += 1;
+          if (g < minGain) minGain = g;
+        }
+        if (absL > knee) clippedSamples += 1;
+        if (absR > knee) clippedSamples += 1;
+
+        const oAbsL = outL < 0 ? -outL : outL;
+        const oAbsR = outR < 0 ? -outR : outR;
+        const outPeak = oAbsL > oAbsR ? oAbsL : oAbsR;
+        if (outPeak > peakOutputLevel) peakOutputLevel = outPeak;
+
+        interleavedStereo[base] = outL;
+        interleavedStereo[base + 1] = outR;
+        lastOutL = outL;
+        lastOutR = outR;
       }
+
+      this._gain = g;
+      this._minGain = minGain;
+      this._engagedCount = engagedCount;
+      this._clippedSamples = clippedSamples;
+      this._nonFiniteSanitized = nonFiniteSanitized;
+      this._peakOutputLevel = peakOutputLevel;
+      this._frameOutL = lastOutL;
+      this._frameOutR = lastOutR;
       return frames;
     }
 
@@ -919,11 +1052,89 @@
           `Planar buffers (${leftBuffer.length}, ${rightBuffer.length}) are smaller than required ${frames} frames`
         );
       }
-      for (let f = 0; f < frames; f++) {
-        this.processFrame(leftBuffer[f], rightBuffer[f]);
-        leftBuffer[f] = this._frameOutL;
-        rightBuffer[f] = this._frameOutR;
+      if (frames === 0) {
+        return 0;
       }
+      const knee = this.knee;
+      const ceiling = this.ceiling;
+      const headroom = this._headroom;
+      const attackCoeff = this._attackCoeff;
+      const releaseCoeff = this._releaseCoeff;
+      let g = this._gain;
+      let minGain = this._minGain;
+      let engagedCount = this._engagedCount;
+      let clippedSamples = this._clippedSamples;
+      let nonFiniteSanitized = this._nonFiniteSanitized;
+      let peakOutputLevel = this._peakOutputLevel;
+      let lastOutL = this._frameOutL;
+      let lastOutR = this._frameOutR;
+
+      for (let f = 0; f < frames; f++) {
+        let l = leftBuffer[f];
+        let r = rightBuffer[f];
+        if (l - l !== 0) {
+          l = 0.0;
+          nonFiniteSanitized += 1;
+        }
+        if (r - r !== 0) {
+          r = 0.0;
+          nonFiniteSanitized += 1;
+        }
+
+        const absL = l < 0 ? -l : l;
+        const absR = r < 0 ? -r : r;
+        const peak = absL > absR ? absL : absR;
+
+        let targetGain = 1.0;
+        if (peak > knee) {
+          const targetLevel = knee + headroom * Math.tanh((peak - knee) / headroom);
+          const boundedLevel = targetLevel > ceiling ? ceiling : targetLevel;
+          targetGain = boundedLevel / peak;
+        }
+
+        if (targetGain < g) {
+          g = attackCoeff === 0.0 ? targetGain : targetGain + attackCoeff * (g - targetGain);
+          if (peak > ceiling && peak * g > ceiling) {
+            g = targetGain;
+          }
+        } else if (targetGain > g) {
+          g = releaseCoeff === 0.0 ? targetGain : targetGain + releaseCoeff * (g - targetGain);
+          if (targetGain === 1.0 && 1.0 - g < 1e-6) {
+            g = 1.0;
+          }
+        }
+        if (g > 1.0) g = 1.0;
+        else if (g <= 0.0 || g - g !== 0) g = 0.0;
+
+        const outL = g === 1.0 ? l : l * g;
+        const outR = g === 1.0 ? r : r * g;
+
+        if (g < 1.0 || peak > knee) {
+          engagedCount += 1;
+          if (g < minGain) minGain = g;
+        }
+        if (absL > knee) clippedSamples += 1;
+        if (absR > knee) clippedSamples += 1;
+
+        const oAbsL = outL < 0 ? -outL : outL;
+        const oAbsR = outR < 0 ? -outR : outR;
+        const outPeak = oAbsL > oAbsR ? oAbsL : oAbsR;
+        if (outPeak > peakOutputLevel) peakOutputLevel = outPeak;
+
+        leftBuffer[f] = outL;
+        rightBuffer[f] = outR;
+        lastOutL = outL;
+        lastOutR = outR;
+      }
+
+      this._gain = g;
+      this._minGain = minGain;
+      this._engagedCount = engagedCount;
+      this._clippedSamples = clippedSamples;
+      this._nonFiniteSanitized = nonFiniteSanitized;
+      this._peakOutputLevel = peakOutputLevel;
+      this._frameOutL = lastOutL;
+      this._frameOutR = lastOutR;
       return frames;
     }
 
@@ -1061,12 +1272,10 @@
     let minLimiterGain = 1.0;
     let limiterEngaged = 0;
 
-    for (let f = 0; f < frames; f++) {
-      const base = f * channels;
-      let rawL;
-      let rawR;
-
-      if (channels === 6) {
+    // Pass 1: hoist channel layout dispatch outside the frame loop and downmix
+    // directly into `outStereo` (zero temporary buffers).
+    if (channels === 6) {
+      for (let f = 0, base = 0, outIdx = 0; f < frames; f++, base += 6, outIdx += 2) {
         let fl = src[base];
         let fr = src[base + 1];
         let fc = src[base + 2];
@@ -1081,9 +1290,15 @@
         if (bl - bl !== 0) { bl = 0.0; nanSanitized += 1; }
         if (br - br !== 0) { br = 0.0; nanSanitized += 1; }
 
-        rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
-        rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
-      } else if (channels === 8) {
+        let rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
+        let rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+        outStereo[outIdx] = rawL;
+        outStereo[outIdx + 1] = rawR;
+      }
+    } else if (channels === 8) {
+      for (let f = 0, base = 0, outIdx = 0; f < frames; f++, base += 8, outIdx += 2) {
         let fl = src[base];
         let fr = src[base + 1];
         let fc = src[base + 2];
@@ -1102,9 +1317,15 @@
         if (sl - sl !== 0) { sl = 0.0; nanSanitized += 1; }
         if (sr - sr !== 0) { sr = 0.0; nanSanitized += 1; }
 
-        rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
-        rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
-      } else if (channels === 4) {
+        let rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
+        let rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+        outStereo[outIdx] = rawL;
+        outStereo[outIdx + 1] = rawR;
+      }
+    } else if (channels === 4) {
+      for (let f = 0, base = 0, outIdx = 0; f < frames; f++, base += 4, outIdx += 2) {
         let fl = src[base];
         let fr = src[base + 1];
         let bl = src[base + 2];
@@ -1115,38 +1336,117 @@
         if (bl - bl !== 0) { bl = 0.0; nanSanitized += 1; }
         if (br - br !== 0) { br = 0.0; nanSanitized += 1; }
 
-        rawL = fl + bl * surroundGain;
-        rawR = fr + br * surroundGain;
-      } else if (channels === 2) {
-        let fl = src[base];
-        let fr = src[base + 1];
+        let rawL = fl + bl * surroundGain;
+        let rawR = fr + br * surroundGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+        outStereo[outIdx] = rawL;
+        outStereo[outIdx + 1] = rawR;
+      }
+    } else if (channels === 2) {
+      for (let f = 0, outIdx = 0; f < frames; f++, outIdx += 2) {
+        let fl = src[outIdx];
+        let fr = src[outIdx + 1];
         if (fl - fl !== 0) { fl = 0.0; nanSanitized += 1; }
         if (fr - fr !== 0) { fr = 0.0; nanSanitized += 1; }
-        rawL = fl;
-        rawR = fr;
-      } else {
-        let m = src[base];
-        if (m - m !== 0) { m = 0.0; nanSanitized += 1; }
-        rawL = m;
-        rawR = m;
+        outStereo[outIdx] = fl;
+        outStereo[outIdx + 1] = fr;
       }
+    } else {
+      for (let f = 0, outIdx = 0; f < frames; f++, outIdx += 2) {
+        let m = src[f];
+        if (m - m !== 0) { m = 0.0; nanSanitized += 1; }
+        outStereo[outIdx] = m;
+        outStereo[outIdx + 1] = m;
+      }
+    }
 
-      if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
-      if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+    // Pass 2: hoist limiter / soft-clip / hard-clip dispatch outside the loop.
+    if (limiter) {
+      const limKnee = limiter.knee;
+      const negLimKnee = -limKnee;
+      const limCeiling = limiter.ceiling;
+      const limHeadroom = limiter._headroom;
+      const attackCoeff = limiter._attackCoeff;
+      const releaseCoeff = limiter._releaseCoeff;
+      let g = limiter._gain;
+      let limMinGain = limiter._minGain;
+      let limEngaged = limiter._engagedCount;
+      let limClipped = limiter._clippedSamples;
+      let limPeakOut = limiter._peakOutputLevel;
+      let lastOutL = limiter._frameOutL;
+      let lastOutR = limiter._frameOutR;
 
-      let outL;
-      let outR;
-      if (limiter) {
-        const g = limiter.processFrame(rawL, rawR);
-        outL = limiter._frameOutL;
-        outR = limiter._frameOutR;
-        if (rawL > limiter.knee || rawL < -limiter.knee) clipped += 1;
-        if (rawR > limiter.knee || rawR < -limiter.knee) clipped += 1;
+      for (let f = 0, outIdx = 0; f < frames; f++, outIdx += 2) {
+        const rawL = outStereo[outIdx];
+        const rawR = outStereo[outIdx + 1];
+        const absRawL = rawL < 0 ? -rawL : rawL;
+        const absRawR = rawR < 0 ? -rawR : rawR;
+        const framePeak = absRawL > absRawR ? absRawL : absRawR;
+
+        let targetGain = 1.0;
+        if (framePeak > limKnee) {
+          const targetLevel = limKnee + limHeadroom * Math.tanh((framePeak - limKnee) / limHeadroom);
+          const boundedLevel = targetLevel > limCeiling ? limCeiling : targetLevel;
+          targetGain = boundedLevel / framePeak;
+        }
+        if (targetGain < g) {
+          g = attackCoeff === 0.0 ? targetGain : targetGain + attackCoeff * (g - targetGain);
+          if (framePeak > limCeiling && framePeak * g > limCeiling) {
+            g = targetGain;
+          }
+        } else if (targetGain > g) {
+          g = releaseCoeff === 0.0 ? targetGain : targetGain + releaseCoeff * (g - targetGain);
+          if (targetGain === 1.0 && 1.0 - g < 1e-6) {
+            g = 1.0;
+          }
+        }
+        if (g > 1.0) g = 1.0;
+        else if (g <= 0.0 || g - g !== 0) g = 0.0;
+
+        const outL = g === 1.0 ? rawL : rawL * g;
+        const outR = g === 1.0 ? rawR : rawR * g;
+
+        if (g < 1.0 || framePeak > limKnee) {
+          limEngaged += 1;
+          if (g < limMinGain) limMinGain = g;
+        }
+        if (rawL > limKnee || rawL < negLimKnee) {
+          clipped += 1;
+          limClipped += 1;
+        }
+        if (rawR > limKnee || rawR < negLimKnee) {
+          clipped += 1;
+          limClipped += 1;
+        }
         if (g < 1.0) {
           limiterEngaged += 1;
           if (g < minLimiterGain) minLimiterGain = g;
         }
-      } else if (softClip) {
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        const outPeak = absL > absR ? absL : absR;
+        if (outPeak > limPeakOut) limPeakOut = outPeak;
+        if (outPeak > peak) peak = outPeak;
+        outStereo[outIdx] = outL;
+        outStereo[outIdx + 1] = outR;
+        lastOutL = outL;
+        lastOutR = outR;
+      }
+
+      limiter._gain = g;
+      limiter._minGain = limMinGain;
+      limiter._engagedCount = limEngaged;
+      limiter._clippedSamples = limClipped;
+      limiter._peakOutputLevel = limPeakOut;
+      limiter._frameOutL = lastOutL;
+      limiter._frameOutR = lastOutR;
+    } else if (softClip) {
+      for (let f = 0, outIdx = 0; f < frames; f++, outIdx += 2) {
+        const rawL = outStereo[outIdx];
+        const rawR = outStereo[outIdx + 1];
+        let outL;
+        let outR;
         let frameEngaged = false;
         if (rawL > knee) {
           clipped += 1;
@@ -1187,7 +1487,19 @@
         if (frameEngaged) {
           limiterEngaged += 1;
         }
-      } else {
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        outStereo[outIdx] = outL;
+        outStereo[outIdx + 1] = outR;
+      }
+    } else {
+      for (let f = 0, outIdx = 0; f < frames; f++, outIdx += 2) {
+        const rawL = outStereo[outIdx];
+        const rawR = outStereo[outIdx + 1];
+        let outL;
+        let outR;
         if (rawL > 1.0) { clipped += 1; outL = 1.0; }
         else if (rawL < -1.0) { clipped += 1; outL = -1.0; }
         else { outL = rawL; }
@@ -1195,16 +1507,14 @@
         if (rawR > 1.0) { clipped += 1; outR = 1.0; }
         else if (rawR < -1.0) { clipped += 1; outR = -1.0; }
         else { outR = rawR; }
+
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        outStereo[outIdx] = outL;
+        outStereo[outIdx + 1] = outR;
       }
-
-      const absL = outL < 0 ? -outL : outL;
-      const absR = outR < 0 ? -outR : outR;
-      if (absL > peak) peak = absL;
-      if (absR > peak) peak = absR;
-
-      const outIdx = f * 2;
-      outStereo[outIdx] = outL;
-      outStereo[outIdx + 1] = outR;
     }
 
     if (opts && opts.stats && typeof opts.stats === 'object') {
@@ -1362,6 +1672,9 @@
         ? state.phase
         : 0.0;
 
+    const negKnee = -knee;
+    const headroom = 1.0 - knee;
+
     if (srcSampleRate === dstSampleRate && startPhase < EPS) {
       if (srcFrames > maxOutputFrames) {
         throw new RangeError(
@@ -1370,17 +1683,32 @@
       }
       const totalSamples = srcFrames * channels;
       const out = new Float32Array(totalSamples);
-      for (let i = 0; i < totalSamples; i++) {
-        let v = src[i];
-        if (!Number.isFinite(v)) {
-          v = 0.0;
-          nanSanitized += 1;
+      if (softClip) {
+        for (let i = 0; i < totalSamples; i++) {
+          let v = src[i];
+          if (v - v !== 0) {
+            v = 0.0;
+            nanSanitized += 1;
+          } else if (v > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((v - knee) / headroom);
+            v = c > 1.0 ? 1.0 : c;
+          } else if (v < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-v - knee) / headroom);
+            v = c > 1.0 ? -1.0 : -c;
+          }
+          out[i] = v;
         }
-        if (softClip) {
-          if (v > knee || v < -knee) clipped += 1;
-          v = softClipSample(v, knee);
+      } else {
+        for (let i = 0; i < totalSamples; i++) {
+          let v = src[i];
+          if (v - v !== 0) {
+            v = 0.0;
+            nanSanitized += 1;
+          }
+          out[i] = v;
         }
-        out[i] = v;
       }
       if (state) {
         state.phase = 0.0;
@@ -1411,43 +1739,185 @@
     const out = new Float32Array(outFrames * channels);
     const lastFrame = srcFrames - 1;
 
-    for (let f = 0; f < outFrames; f++) {
-      const pos = startPhase + f * step;
-      let i0 = Math.floor(pos);
-      if (i0 < 0) i0 = 0;
-      else if (i0 > lastFrame) i0 = lastFrame;
-      const frac = pos - i0;
-      const i1 = i0 < lastFrame ? i0 + 1 : lastFrame;
-      const base0 = i0 * channels;
-      const base1 = i1 * channels;
-      const outBase = f * channels;
+    if (channels === 2) {
+      if (softClip) {
+        for (let f = 0; f < outFrames; f++) {
+          const pos = startPhase + f * step;
+          let i0 = Math.floor(pos);
+          if (i0 < 0) i0 = 0;
+          else if (i0 > lastFrame) i0 = lastFrame;
+          const frac = pos - i0;
+          const base0 = i0 * 2;
+          const outBase = f * 2;
 
-      for (let c = 0; c < channels; c++) {
-        let s0 = src[base0 + c];
-        if (!Number.isFinite(s0)) {
-          s0 = 0.0;
-          nanSanitized += 1;
+          let s0L = src[base0];
+          let s0R = src[base0 + 1];
+          if (s0L - s0L !== 0) { s0L = 0.0; nanSanitized += 1; }
+          if (s0R - s0R !== 0) { s0R = 0.0; nanSanitized += 1; }
+
+          let vL = s0L;
+          let vR = s0R;
+          if (frac > 0 && i0 < lastFrame) {
+            const base1 = base0 + 2;
+            let s1L = src[base1];
+            let s1R = src[base1 + 1];
+            if (s1L - s1L !== 0) { s1L = 0.0; nanSanitized += 1; }
+            if (s1R - s1R !== 0) { s1R = 0.0; nanSanitized += 1; }
+            vL = s0L + (s1L - s0L) * frac;
+            vR = s0R + (s1R - s0R) * frac;
+            if (vL - vL !== 0) { vL = 0.0; nanSanitized += 1; }
+            if (vR - vR !== 0) { vR = 0.0; nanSanitized += 1; }
+          }
+          if (vL > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((vL - knee) / headroom);
+            vL = c > 1.0 ? 1.0 : c;
+          } else if (vL < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-vL - knee) / headroom);
+            vL = c > 1.0 ? -1.0 : -c;
+          }
+          if (vR > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((vR - knee) / headroom);
+            vR = c > 1.0 ? 1.0 : c;
+          } else if (vR < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-vR - knee) / headroom);
+            vR = c > 1.0 ? -1.0 : -c;
+          }
+          out[outBase] = vL;
+          out[outBase + 1] = vR;
         }
-        let val;
-        if (frac <= 0 || i1 === i0) {
-          val = s0;
-        } else {
-          let s1 = src[base1 + c];
-          if (!Number.isFinite(s1)) {
-            s1 = 0.0;
+      } else {
+        for (let f = 0; f < outFrames; f++) {
+          const pos = startPhase + f * step;
+          let i0 = Math.floor(pos);
+          if (i0 < 0) i0 = 0;
+          else if (i0 > lastFrame) i0 = lastFrame;
+          const frac = pos - i0;
+          const base0 = i0 * 2;
+          const outBase = f * 2;
+
+          let s0L = src[base0];
+          let s0R = src[base0 + 1];
+          if (s0L - s0L !== 0) { s0L = 0.0; nanSanitized += 1; }
+          if (s0R - s0R !== 0) { s0R = 0.0; nanSanitized += 1; }
+
+          let vL = s0L;
+          let vR = s0R;
+          if (frac > 0 && i0 < lastFrame) {
+            const base1 = base0 + 2;
+            let s1L = src[base1];
+            let s1R = src[base1 + 1];
+            if (s1L - s1L !== 0) { s1L = 0.0; nanSanitized += 1; }
+            if (s1R - s1R !== 0) { s1R = 0.0; nanSanitized += 1; }
+            vL = s0L + (s1L - s0L) * frac;
+            vR = s0R + (s1R - s0R) * frac;
+            if (vL - vL !== 0) { vL = 0.0; nanSanitized += 1; }
+            if (vR - vR !== 0) { vR = 0.0; nanSanitized += 1; }
+          }
+          out[outBase] = vL;
+          out[outBase + 1] = vR;
+        }
+      }
+    } else if (channels === 1) {
+      if (softClip) {
+        for (let f = 0; f < outFrames; f++) {
+          const pos = startPhase + f * step;
+          let i0 = Math.floor(pos);
+          if (i0 < 0) i0 = 0;
+          else if (i0 > lastFrame) i0 = lastFrame;
+          const frac = pos - i0;
+
+          let s0 = src[i0];
+          if (s0 - s0 !== 0) { s0 = 0.0; nanSanitized += 1; }
+
+          let val = s0;
+          if (frac > 0 && i0 < lastFrame) {
+            let s1 = src[i0 + 1];
+            if (s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
+            val = s0 + (s1 - s0) * frac;
+            if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
+          }
+          if (val > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((val - knee) / headroom);
+            val = c > 1.0 ? 1.0 : c;
+          } else if (val < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-val - knee) / headroom);
+            val = c > 1.0 ? -1.0 : -c;
+          }
+          out[f] = val;
+        }
+      } else {
+        for (let f = 0; f < outFrames; f++) {
+          const pos = startPhase + f * step;
+          let i0 = Math.floor(pos);
+          if (i0 < 0) i0 = 0;
+          else if (i0 > lastFrame) i0 = lastFrame;
+          const frac = pos - i0;
+
+          let s0 = src[i0];
+          if (s0 - s0 !== 0) { s0 = 0.0; nanSanitized += 1; }
+
+          let val = s0;
+          if (frac > 0 && i0 < lastFrame) {
+            let s1 = src[i0 + 1];
+            if (s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
+            val = s0 + (s1 - s0) * frac;
+            if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
+          }
+          out[f] = val;
+        }
+      }
+    } else {
+      for (let f = 0; f < outFrames; f++) {
+        const pos = startPhase + f * step;
+        let i0 = Math.floor(pos);
+        if (i0 < 0) i0 = 0;
+        else if (i0 > lastFrame) i0 = lastFrame;
+        const frac = pos - i0;
+        const i1 = i0 < lastFrame ? i0 + 1 : lastFrame;
+        const base0 = i0 * channels;
+        const base1 = i1 * channels;
+        const outBase = f * channels;
+
+        for (let c = 0; c < channels; c++) {
+          let s0 = src[base0 + c];
+          if (s0 - s0 !== 0) {
+            s0 = 0.0;
             nanSanitized += 1;
           }
-          val = s0 + (s1 - s0) * frac;
-          if (!Number.isFinite(val)) {
-            val = 0.0;
-            nanSanitized += 1;
+          let val;
+          if (frac <= 0 || i1 === i0) {
+            val = s0;
+          } else {
+            let s1 = src[base1 + c];
+            if (s1 - s1 !== 0) {
+              s1 = 0.0;
+              nanSanitized += 1;
+            }
+            val = s0 + (s1 - s0) * frac;
+            if (val - val !== 0) {
+              val = 0.0;
+              nanSanitized += 1;
+            }
           }
+          if (softClip) {
+            if (val > knee) {
+              clipped += 1;
+              const comp = knee + headroom * Math.tanh((val - knee) / headroom);
+              val = comp > 1.0 ? 1.0 : comp;
+            } else if (val < negKnee) {
+              clipped += 1;
+              const comp = knee + headroom * Math.tanh((-val - knee) / headroom);
+              val = comp > 1.0 ? -1.0 : -comp;
+            }
+          }
+          out[outBase + c] = val;
         }
-        if (softClip) {
-          if (val > knee || val < -knee) clipped += 1;
-          val = softClipSample(val, knee);
-        }
-        out[outBase + c] = val;
       }
     }
 
@@ -1634,9 +2104,15 @@
       this._outputScratch = new Float32Array(initialSamples);
       this._outputScratchView = this._outputScratch;
       this._outputScratchViewLen = initialSamples;
+      this._outputScratchViewCache = Object.create(null);
+      this._outputScratchViewCache[initialSamples] = this._outputScratch;
+      this._outputScratchViewCacheSize = 1;
       this._monoScratch = new Float32Array(initialBufferFrames);
       this._monoScratchView = this._monoScratch;
       this._monoScratchViewLen = initialBufferFrames;
+      this._monoScratchViewCache = Object.create(null);
+      this._monoScratchViewCache[initialBufferFrames] = this._monoScratch;
+      this._monoScratchViewCacheSize = 1;
       this._emptyFloat32 = new Float32Array(0);
       this._scratchReallocations = 0;
 
@@ -1699,6 +2175,9 @@
       this._outputScratch = new Float32Array(nextSamples);
       this._outputScratchView = this._outputScratch;
       this._outputScratchViewLen = nextSamples;
+      this._outputScratchViewCache = Object.create(null);
+      this._outputScratchViewCache[nextSamples] = this._outputScratch;
+      this._outputScratchViewCacheSize = 1;
       this._scratchReallocations += 1;
     }
 
@@ -1708,16 +2187,28 @@
       }
       this._ensureScratchCapacity(sampleCount);
       if (
-        this._outputScratchViewLen !== sampleCount ||
-        this._outputScratchView.buffer !== this._outputScratch.buffer
+        this._outputScratchViewLen === sampleCount &&
+        this._outputScratchView.buffer === this._outputScratch.buffer
       ) {
-        this._outputScratchView =
+        return this._outputScratchView;
+      }
+      const cache = this._outputScratchViewCache;
+      let view = cache[sampleCount];
+      if (!view || view.buffer !== this._outputScratch.buffer) {
+        view =
           sampleCount === this._outputScratch.length
             ? this._outputScratch
             : this._outputScratch.subarray(0, sampleCount);
-        this._outputScratchViewLen = sampleCount;
+        if (this._outputScratchViewCacheSize >= MAX_SCRATCH_VIEW_CACHE) {
+          this._outputScratchViewCache = Object.create(null);
+          this._outputScratchViewCacheSize = 0;
+        }
+        this._outputScratchViewCache[sampleCount] = view;
+        this._outputScratchViewCacheSize += 1;
       }
-      return this._outputScratchView;
+      this._outputScratchView = view;
+      this._outputScratchViewLen = sampleCount;
+      return view;
     }
 
     _getMonoScratchView(frameCount) {
@@ -1733,19 +2224,34 @@
         this._monoScratch = new Float32Array(nextFrames);
         this._monoScratchView = this._monoScratch;
         this._monoScratchViewLen = nextFrames;
+        this._monoScratchViewCache = Object.create(null);
+        this._monoScratchViewCache[nextFrames] = this._monoScratch;
+        this._monoScratchViewCacheSize = 1;
         this._scratchReallocations += 1;
       }
       if (
-        this._monoScratchViewLen !== frameCount ||
-        this._monoScratchView.buffer !== this._monoScratch.buffer
+        this._monoScratchViewLen === frameCount &&
+        this._monoScratchView.buffer === this._monoScratch.buffer
       ) {
-        this._monoScratchView =
+        return this._monoScratchView;
+      }
+      const cache = this._monoScratchViewCache;
+      let view = cache[frameCount];
+      if (!view || view.buffer !== this._monoScratch.buffer) {
+        view =
           frameCount === this._monoScratch.length
             ? this._monoScratch
             : this._monoScratch.subarray(0, frameCount);
-        this._monoScratchViewLen = frameCount;
+        if (this._monoScratchViewCacheSize >= MAX_SCRATCH_VIEW_CACHE) {
+          this._monoScratchViewCache = Object.create(null);
+          this._monoScratchViewCacheSize = 0;
+        }
+        this._monoScratchViewCache[frameCount] = view;
+        this._monoScratchViewCacheSize += 1;
       }
-      return this._monoScratchView;
+      this._monoScratchView = view;
+      this._monoScratchViewLen = frameCount;
+      return view;
     }
 
     _countActiveVoices() {
@@ -2433,15 +2939,24 @@
         return rampCount;
       }
       const lastIdx = total - 1;
-      const invDenom = lastIdx > 0 ? Math.PI / lastIdx : 0.0;
+      if (lastIdx <= 0) {
+        return rampCount;
+      }
+      const step = Math.PI / lastIdx;
+      const sinHalf = Math.sin(0.5 * step);
+      const k = 4.0 * sinHalf * sinHalf;
+      let cosVal = Math.cos(startPos * step);
+      let cosDelta = Math.cos((startPos + 1) * step) - cosVal;
       for (let f = 0; f < rampCount; f++) {
         const idx = startPos + f;
-        const gain =
-          idx === 0
-            ? 0.0
-            : idx >= lastIdx
-              ? 1.0
-              : 0.5 * (1.0 - Math.cos(idx * invDenom));
+        let gain;
+        if (idx === 0) {
+          gain = 0.0;
+        } else if (idx >= lastIdx) {
+          gain = 1.0;
+        } else {
+          gain = 0.5 * (1.0 - cosVal);
+        }
         const base = f * 2;
         if (gain === 0.0) {
           output[base] = 0.0;
@@ -2449,6 +2964,13 @@
         } else if (gain !== 1.0) {
           output[base] *= gain;
           output[base + 1] *= gain;
+        }
+        if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos((idx + 1) * step);
+          cosDelta = Math.cos((idx + 2) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
         }
       }
       return rampCount;
@@ -2468,23 +2990,37 @@
         return 0;
       }
       const lastIdx = total - 1;
-      const invDenom = lastIdx > 0 ? Math.PI / lastIdx : 0.0;
+      if (lastIdx <= 0) {
+        return rampCount;
+      }
+      const step = Math.PI / lastIdx;
+      const sinHalf = Math.sin(0.5 * step);
+      const k = 4.0 * sinHalf * sinHalf;
+      let cosVal = Math.cos(startPos * step);
+      let cosDelta = Math.cos((startPos + 1) * step) - cosVal;
       for (let f = 0; f < rampCount; f++) {
         const idx = startPos + f;
-        const gain =
-          total === 1
-            ? 1.0
-            : idx === 0
-              ? 0.0
-              : idx >= lastIdx
-                ? 1.0
-                : 0.5 * (1.0 - Math.cos(idx * invDenom));
+        let gain;
+        if (idx === 0) {
+          gain = 0.0;
+        } else if (idx >= lastIdx) {
+          gain = 1.0;
+        } else {
+          gain = 0.5 * (1.0 - cosVal);
+        }
         if (gain === 0.0) {
           leftOut[f] = 0.0;
           rightOut[f] = 0.0;
         } else if (gain !== 1.0) {
           leftOut[f] *= gain;
           rightOut[f] *= gain;
+        }
+        if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos((idx + 1) * step);
+          cosDelta = Math.cos((idx + 2) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
         }
       }
       return rampCount;
@@ -2513,11 +3049,13 @@
       let downmixed = 0;
       let resampled = 0;
       let anyVoiceRendered = false;
-
-      this._updateActiveVoicePeak();
+      let activeVoices = 0;
 
       for (let v = 0; v < voiceCount; v++) {
         const voice = voiceList[v];
+        if (!voice.stopped && !voice.finished) {
+          activeVoices += 1;
+        }
         if (voice.paused || voice.stopped || voice.finished) {
           continue;
         }
@@ -2546,38 +3084,114 @@
           const panL = voice.panL;
           const panR = voice.panR;
 
-          if (!isResampling && rampRem === 0 && pos === Math.floor(pos)) {
-            // Fast 1:1 steady-gain mono path (no per-sample floor/frac/ramp checks).
+          if (!isResampling && pos === Math.floor(pos)) {
+            if (rampRem === 0) {
+              // Fast 1:1 steady-gain mono path (no per-sample floor/frac/ramp checks).
+              const gL = curGain * panL;
+              const gR = curGain * panR;
+              let f = 0;
+              let idx = pos;
+              while (f < frameCount) {
+                if (idx >= srcFrames) {
+                  if (loop) {
+                    idx %= srcFrames;
+                  } else {
+                    voice.finished = true;
+                    finishedIds.push(voice.id);
+                    break;
+                  }
+                }
+                const avail = srcFrames - idx;
+                const rem = frameCount - f;
+                const chunk = rem < avail ? rem : avail;
+                const fEnd = f + chunk;
+                for (; f < fEnd; f++, idx++) {
+                  let sample = src[idx];
+                  if (sample - sample !== 0) {
+                    sample = 0.0;
+                    sanitized += 1;
+                  }
+                  busL[f] += sample * gL;
+                  busR[f] += sample * gR;
+                }
+                voiceRendered += chunk;
+              }
+              pos = idx;
+            } else {
+              // Fast 1:1 ramping mono path (no per-sample floor/frac/interpolation checks).
+              let f = 0;
+              let idx = pos;
+              while (f < frameCount) {
+                if (idx >= srcFrames) {
+                  if (loop) {
+                    idx %= srcFrames;
+                  } else {
+                    voice.finished = true;
+                    finishedIds.push(voice.id);
+                    break;
+                  }
+                }
+                const avail = srcFrames - idx;
+                const rem = frameCount - f;
+                const chunk = rem < avail ? rem : avail;
+                const fEnd = f + chunk;
+                for (; f < fEnd; f++, idx++) {
+                  if (rampRem > 0) {
+                    if (rampRem === 1) {
+                      curGain = targetGain;
+                      rampRem = 0;
+                    } else {
+                      curGain += rampStep;
+                      rampRem -= 1;
+                    }
+                  }
+                  let sample = src[idx];
+                  if (sample - sample !== 0) {
+                    sample = 0.0;
+                    sanitized += 1;
+                  }
+                  const scaled = sample * curGain;
+                  busL[f] += scaled * panL;
+                  busR[f] += scaled * panR;
+                }
+                voiceRendered += chunk;
+              }
+              pos = idx;
+            }
+          } else if (rampRem === 0) {
+            // Steady-gain resampled mono path (precomputed pan gains, no ramp branch).
             const gL = curGain * panL;
             const gR = curGain * panR;
-            let f = 0;
-            let idx = pos;
-            while (f < frameCount) {
-              if (idx >= srcFrames) {
+            const lastSrcFrame = srcFrames - 1;
+            for (let f = 0; f < frameCount; f++) {
+              if (pos >= srcFrames) {
                 if (loop) {
-                  idx %= srcFrames;
+                  pos %= srcFrames;
                 } else {
                   voice.finished = true;
                   finishedIds.push(voice.id);
                   break;
                 }
               }
-              const avail = srcFrames - idx;
-              const rem = frameCount - f;
-              const chunk = rem < avail ? rem : avail;
-              const fEnd = f + chunk;
-              for (; f < fEnd; f++, idx++) {
-                let sample = src[idx];
-                if (sample - sample !== 0) {
-                  sample = 0.0;
-                  sanitized += 1;
-                }
-                busL[f] += sample * gL;
-                busR[f] += sample * gR;
+              const i0 = Math.floor(pos);
+              const frac = pos - i0;
+              let sample;
+              if (frac === 0) {
+                sample = src[i0];
+              } else {
+                const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                const s0 = src[i0];
+                sample = s0 + (src[i1] - s0) * frac;
               }
-              voiceRendered += chunk;
+              if (sample - sample !== 0) {
+                sample = 0.0;
+                sanitized += 1;
+              }
+              busL[f] += sample * gL;
+              busR[f] += sample * gR;
+              voiceRendered += 1;
+              pos += step;
             }
-            pos = idx;
           } else {
             for (let f = 0; f < frameCount; f++) {
               if (pos >= srcFrames) {
@@ -2648,11 +3262,83 @@
           const rl = voice.panRL;
           const rr = voice.panRR;
 
-          if (!isResampling && rampRem === 0 && pos === Math.floor(pos)) {
+          if (!isResampling && pos === Math.floor(pos)) {
             let f = 0;
             let idx = pos;
-            if (voice.pan === 0.0) {
-              // Fast center-panned 1:1 stereo passthrough path.
+            if (rampRem === 0) {
+              if (voice.pan === 0.0) {
+                // Fast center-panned 1:1 stereo passthrough path.
+                while (f < frameCount) {
+                  if (idx >= srcFrames) {
+                    if (loop) {
+                      idx %= srcFrames;
+                    } else {
+                      voice.finished = true;
+                      finishedIds.push(voice.id);
+                      break;
+                    }
+                  }
+                  const avail = srcFrames - idx;
+                  const rem = frameCount - f;
+                  const chunk = rem < avail ? rem : avail;
+                  const fEnd = f + chunk;
+                  for (; f < fEnd; f++, idx++) {
+                    const base0 = idx * 2;
+                    let rawL = src[base0];
+                    let rawR = src[base0 + 1];
+                    if (rawL - rawL !== 0) {
+                      rawL = 0.0;
+                      sanitized += 1;
+                    }
+                    if (rawR - rawR !== 0) {
+                      rawR = 0.0;
+                      sanitized += 1;
+                    }
+                    busL[f] += rawL * curGain;
+                    busR[f] += rawR * curGain;
+                  }
+                  voiceRendered += chunk;
+                }
+              } else {
+                const gLL = curGain * ll;
+                const gLR = curGain * lr;
+                const gRL = curGain * rl;
+                const gRR = curGain * rr;
+                while (f < frameCount) {
+                  if (idx >= srcFrames) {
+                    if (loop) {
+                      idx %= srcFrames;
+                    } else {
+                      voice.finished = true;
+                      finishedIds.push(voice.id);
+                      break;
+                    }
+                  }
+                  const avail = srcFrames - idx;
+                  const rem = frameCount - f;
+                  const chunk = rem < avail ? rem : avail;
+                  const fEnd = f + chunk;
+                  for (; f < fEnd; f++, idx++) {
+                    const base0 = idx * 2;
+                    let rawL = src[base0];
+                    let rawR = src[base0 + 1];
+                    if (rawL - rawL !== 0) {
+                      rawL = 0.0;
+                      sanitized += 1;
+                    }
+                    if (rawR - rawR !== 0) {
+                      rawR = 0.0;
+                      sanitized += 1;
+                    }
+                    busL[f] += rawL * gLL + rawR * gLR;
+                    busR[f] += rawL * gRL + rawR * gRR;
+                  }
+                  voiceRendered += chunk;
+                }
+              }
+            } else {
+              // Fast 1:1 ramping stereo path (no per-sample floor/frac/interpolation).
+              const centerPan = voice.pan === 0.0;
               while (f < frameCount) {
                 if (idx >= srcFrames) {
                   if (loop) {
@@ -2667,61 +3353,123 @@
                 const rem = frameCount - f;
                 const chunk = rem < avail ? rem : avail;
                 const fEnd = f + chunk;
-                for (; f < fEnd; f++, idx++) {
-                  const base0 = idx * 2;
-                  let rawL = src[base0];
-                  let rawR = src[base0 + 1];
-                  if (rawL - rawL !== 0) {
-                    rawL = 0.0;
-                    sanitized += 1;
+                if (centerPan) {
+                  for (; f < fEnd; f++, idx++) {
+                    if (rampRem > 0) {
+                      if (rampRem === 1) {
+                        curGain = targetGain;
+                        rampRem = 0;
+                      } else {
+                        curGain += rampStep;
+                        rampRem -= 1;
+                      }
+                    }
+                    const base0 = idx * 2;
+                    let rawL = src[base0];
+                    let rawR = src[base0 + 1];
+                    if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                    if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                    busL[f] += rawL * curGain;
+                    busR[f] += rawR * curGain;
                   }
-                  if (rawR - rawR !== 0) {
-                    rawR = 0.0;
-                    sanitized += 1;
+                } else {
+                  for (; f < fEnd; f++, idx++) {
+                    if (rampRem > 0) {
+                      if (rampRem === 1) {
+                        curGain = targetGain;
+                        rampRem = 0;
+                      } else {
+                        curGain += rampStep;
+                        rampRem -= 1;
+                      }
+                    }
+                    const base0 = idx * 2;
+                    let rawL = src[base0];
+                    let rawR = src[base0 + 1];
+                    if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                    if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                    const sL = rawL * curGain;
+                    const sR = rawR * curGain;
+                    busL[f] += sL * ll + sR * lr;
+                    busR[f] += sL * rl + sR * rr;
                   }
-                  busL[f] += rawL * curGain;
-                  busR[f] += rawR * curGain;
                 }
                 voiceRendered += chunk;
+              }
+            }
+            pos = idx;
+          } else if (rampRem === 0) {
+            // Steady-gain resampled stereo path (precomputed pan gains, no ramp branch).
+            const lastSrcFrame = srcFrames - 1;
+            if (voice.pan === 0.0) {
+              for (let f = 0; f < frameCount; f++) {
+                if (pos >= srcFrames) {
+                  if (loop) {
+                    pos %= srcFrames;
+                  } else {
+                    voice.finished = true;
+                    finishedIds.push(voice.id);
+                    break;
+                  }
+                }
+                const i0 = Math.floor(pos);
+                const frac = pos - i0;
+                const base0 = i0 * 2;
+                let rawL;
+                let rawR;
+                if (frac === 0) {
+                  rawL = src[base0];
+                  rawR = src[base0 + 1];
+                } else {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 2;
+                  rawL = src[base0] + (src[base1] - src[base0]) * frac;
+                  rawR = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                }
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                busL[f] += rawL * curGain;
+                busR[f] += rawR * curGain;
+                voiceRendered += 1;
+                pos += step;
               }
             } else {
               const gLL = curGain * ll;
               const gLR = curGain * lr;
               const gRL = curGain * rl;
               const gRR = curGain * rr;
-              while (f < frameCount) {
-                if (idx >= srcFrames) {
+              for (let f = 0; f < frameCount; f++) {
+                if (pos >= srcFrames) {
                   if (loop) {
-                    idx %= srcFrames;
+                    pos %= srcFrames;
                   } else {
                     voice.finished = true;
                     finishedIds.push(voice.id);
                     break;
                   }
                 }
-                const avail = srcFrames - idx;
-                const rem = frameCount - f;
-                const chunk = rem < avail ? rem : avail;
-                const fEnd = f + chunk;
-                for (; f < fEnd; f++, idx++) {
-                  const base0 = idx * 2;
-                  let rawL = src[base0];
-                  let rawR = src[base0 + 1];
-                  if (rawL - rawL !== 0) {
-                    rawL = 0.0;
-                    sanitized += 1;
-                  }
-                  if (rawR - rawR !== 0) {
-                    rawR = 0.0;
-                    sanitized += 1;
-                  }
-                  busL[f] += rawL * gLL + rawR * gLR;
-                  busR[f] += rawL * gRL + rawR * gRR;
+                const i0 = Math.floor(pos);
+                const frac = pos - i0;
+                const base0 = i0 * 2;
+                let rawL;
+                let rawR;
+                if (frac === 0) {
+                  rawL = src[base0];
+                  rawR = src[base0 + 1];
+                } else {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 2;
+                  rawL = src[base0] + (src[base1] - src[base0]) * frac;
+                  rawR = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
                 }
-                voiceRendered += chunk;
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                busL[f] += rawL * gLL + rawR * gLR;
+                busR[f] += rawL * gRL + rawR * gRR;
+                voiceRendered += 1;
+                pos += step;
               }
             }
-            pos = idx;
           } else {
             for (let f = 0; f < frameCount; f++) {
               if (pos >= srcFrames) {
@@ -2805,110 +3553,254 @@
           const rl = voice.panRL;
           const rr = voice.panRR;
 
-          for (let f = 0; f < frameCount; f++) {
-            if (pos >= srcFrames) {
-              if (loop) {
-                pos %= srcFrames;
+          if (!isResampling && rampRem === 0 && pos === Math.floor(pos)) {
+            // Chunked 1:1 steady-gain surround fast path with hoisted channel dispatch.
+            const gLL = curGain * ll;
+            const gLR = curGain * lr;
+            const gRL = curGain * rl;
+            const gRR = curGain * rr;
+            const centerPan = voice.pan === 0.0;
+            let f = 0;
+            let idx = pos;
+            while (f < frameCount) {
+              if (idx >= srcFrames) {
+                if (loop) {
+                  idx %= srcFrames;
+                } else {
+                  voice.finished = true;
+                  finishedIds.push(voice.id);
+                  break;
+                }
+              }
+              const avail = srcFrames - idx;
+              const rem = frameCount - f;
+              const chunk = rem < avail ? rem : avail;
+              const fEnd = f + chunk;
+              if (chCount === 6) {
+                let base0 = idx * 6;
+                for (; f < fEnd; f++, idx++, base0 += 6) {
+                  let fl = src[base0];
+                  let fr = src[base0 + 1];
+                  let fc = src[base0 + 2];
+                  let lfe = src[base0 + 3];
+                  let bl = src[base0 + 4];
+                  let br = src[base0 + 5];
+                  if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                  if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                  if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
+                  if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
+                  if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                  if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                  let rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
+                  let rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
+                  if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                  if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                  if (centerPan) {
+                    busL[f] += rawL * curGain;
+                    busR[f] += rawR * curGain;
+                  } else {
+                    busL[f] += rawL * gLL + rawR * gLR;
+                    busR[f] += rawL * gRL + rawR * gRR;
+                  }
+                }
+              } else if (chCount === 8) {
+                let base0 = idx * 8;
+                for (; f < fEnd; f++, idx++, base0 += 8) {
+                  let fl = src[base0];
+                  let fr = src[base0 + 1];
+                  let fc = src[base0 + 2];
+                  let lfe = src[base0 + 3];
+                  let bl = src[base0 + 4];
+                  let br = src[base0 + 5];
+                  let sl = src[base0 + 6];
+                  let sr = src[base0 + 7];
+                  if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                  if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                  if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
+                  if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
+                  if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                  if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                  if (sl - sl !== 0) { sl = 0.0; sanitized += 1; }
+                  if (sr - sr !== 0) { sr = 0.0; sanitized += 1; }
+                  let rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
+                  let rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
+                  if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                  if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                  if (centerPan) {
+                    busL[f] += rawL * curGain;
+                    busR[f] += rawR * curGain;
+                  } else {
+                    busL[f] += rawL * gLL + rawR * gLR;
+                    busR[f] += rawL * gRL + rawR * gRR;
+                  }
+                }
               } else {
-                voice.finished = true;
-                finishedIds.push(voice.id);
-                break;
+                let base0 = idx * 4;
+                for (; f < fEnd; f++, idx++, base0 += 4) {
+                  let fl = src[base0];
+                  let fr = src[base0 + 1];
+                  let bl = src[base0 + 2];
+                  let br = src[base0 + 3];
+                  if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                  if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                  if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                  if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                  let rawL = fl + bl * surroundGain;
+                  let rawR = fr + br * surroundGain;
+                  if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                  if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                  if (centerPan) {
+                    busL[f] += rawL * curGain;
+                    busR[f] += rawR * curGain;
+                  } else {
+                    busL[f] += rawL * gLL + rawR * gLR;
+                    busR[f] += rawL * gRL + rawR * gRR;
+                  }
+                }
               }
+              downmixed += chunk;
+              voiceRendered += chunk;
             }
-
-            if (rampRem > 0) {
-              if (rampRem === 1) {
-                curGain = targetGain;
-                rampRem = 0;
-              } else {
-                curGain += rampStep;
-                rampRem -= 1;
-              }
-            }
-
-            const i0 = Math.floor(pos);
-            const frac = pos - i0;
-            const base0 = i0 * chCount;
-            let base1 = base0;
-            if (frac !== 0) {
-              let i1 = i0 + 1;
-              if (i1 >= srcFrames) {
-                i1 = loop ? 0 : srcFrames - 1;
-              }
-              base1 = i1 * chCount;
-            }
-
-            let rawL;
-            let rawR;
-
+            pos = idx;
+          } else {
+            // Resampling or ramping surround path with hoisted channel dispatch.
+            const lastSrcFrame = srcFrames - 1;
             if (chCount === 6) {
-              // 5.1: FL, FR, FC, LFE, BL, BR
-              let fl = frac === 0 ? src[base0] : src[base0] + (src[base1] - src[base0]) * frac;
-              let fr = frac === 0 ? src[base0 + 1] : src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-              let fc = frac === 0 ? src[base0 + 2] : src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-              let lfe = frac === 0 ? src[base0 + 3] : src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-              let bl = frac === 0 ? src[base0 + 4] : src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
-              let br = frac === 0 ? src[base0 + 5] : src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
-
-              if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
-              if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
-              if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
-              if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
-              if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
-              if (br - br !== 0) { br = 0.0; sanitized += 1; }
-
-              rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
-              rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
+              for (let f = 0; f < frameCount; f++) {
+                if (pos >= srcFrames) {
+                  if (loop) { pos %= srcFrames; }
+                  else { voice.finished = true; finishedIds.push(voice.id); break; }
+                }
+                if (rampRem > 0) {
+                  if (rampRem === 1) { curGain = targetGain; rampRem = 0; }
+                  else { curGain += rampStep; rampRem -= 1; }
+                }
+                const i0 = Math.floor(pos);
+                const frac = pos - i0;
+                const base0 = i0 * 6;
+                let fl, fr, fc, lfe, bl, br;
+                if (frac === 0) {
+                  fl = src[base0]; fr = src[base0 + 1]; fc = src[base0 + 2];
+                  lfe = src[base0 + 3]; bl = src[base0 + 4]; br = src[base0 + 5];
+                } else {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 6;
+                  fl = src[base0] + (src[base1] - src[base0]) * frac;
+                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                  fc = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
+                  lfe = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
+                  bl = src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
+                  br = src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
+                }
+                if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
+                if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
+                if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                let rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
+                let rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                const sL = rawL * curGain;
+                const sR = rawR * curGain;
+                busL[f] += sL * ll + sR * lr;
+                busR[f] += sL * rl + sR * rr;
+                downmixed += 1;
+                voiceRendered += 1;
+                pos += step;
+              }
             } else if (chCount === 8) {
-              // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
-              let fl = frac === 0 ? src[base0] : src[base0] + (src[base1] - src[base0]) * frac;
-              let fr = frac === 0 ? src[base0 + 1] : src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-              let fc = frac === 0 ? src[base0 + 2] : src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-              let lfe = frac === 0 ? src[base0 + 3] : src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-              let bl = frac === 0 ? src[base0 + 4] : src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
-              let br = frac === 0 ? src[base0 + 5] : src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
-              let sl = frac === 0 ? src[base0 + 6] : src[base0 + 6] + (src[base1 + 6] - src[base0 + 6]) * frac;
-              let sr = frac === 0 ? src[base0 + 7] : src[base0 + 7] + (src[base1 + 7] - src[base0 + 7]) * frac;
-
-              if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
-              if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
-              if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
-              if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
-              if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
-              if (br - br !== 0) { br = 0.0; sanitized += 1; }
-              if (sl - sl !== 0) { sl = 0.0; sanitized += 1; }
-              if (sr - sr !== 0) { sr = 0.0; sanitized += 1; }
-
-              rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
-              rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
+              for (let f = 0; f < frameCount; f++) {
+                if (pos >= srcFrames) {
+                  if (loop) { pos %= srcFrames; }
+                  else { voice.finished = true; finishedIds.push(voice.id); break; }
+                }
+                if (rampRem > 0) {
+                  if (rampRem === 1) { curGain = targetGain; rampRem = 0; }
+                  else { curGain += rampStep; rampRem -= 1; }
+                }
+                const i0 = Math.floor(pos);
+                const frac = pos - i0;
+                const base0 = i0 * 8;
+                let fl, fr, fc, lfe, bl, br, sl, sr;
+                if (frac === 0) {
+                  fl = src[base0]; fr = src[base0 + 1]; fc = src[base0 + 2];
+                  lfe = src[base0 + 3]; bl = src[base0 + 4]; br = src[base0 + 5];
+                  sl = src[base0 + 6]; sr = src[base0 + 7];
+                } else {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 8;
+                  fl = src[base0] + (src[base1] - src[base0]) * frac;
+                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                  fc = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
+                  lfe = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
+                  bl = src[base0 + 4] + (src[base1 + 4] - src[base0 + 4]) * frac;
+                  br = src[base0 + 5] + (src[base1 + 5] - src[base0 + 5]) * frac;
+                  sl = src[base0 + 6] + (src[base1 + 6] - src[base0 + 6]) * frac;
+                  sr = src[base0 + 7] + (src[base1 + 7] - src[base0 + 7]) * frac;
+                }
+                if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                if (fc - fc !== 0) { fc = 0.0; sanitized += 1; }
+                if (lfe - lfe !== 0) { lfe = 0.0; sanitized += 1; }
+                if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                if (sl - sl !== 0) { sl = 0.0; sanitized += 1; }
+                if (sr - sr !== 0) { sr = 0.0; sanitized += 1; }
+                let rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
+                let rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                const sL = rawL * curGain;
+                const sR = rawR * curGain;
+                busL[f] += sL * ll + sR * lr;
+                busR[f] += sL * rl + sR * rr;
+                downmixed += 1;
+                voiceRendered += 1;
+                pos += step;
+              }
             } else {
-              // Quad (4ch): FL, FR, BL, BR
-              let fl = frac === 0 ? src[base0] : src[base0] + (src[base1] - src[base0]) * frac;
-              let fr = frac === 0 ? src[base0 + 1] : src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
-              let bl = frac === 0 ? src[base0 + 2] : src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
-              let br = frac === 0 ? src[base0 + 3] : src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
-
-              if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
-              if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
-              if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
-              if (br - br !== 0) { br = 0.0; sanitized += 1; }
-
-              rawL = fl + bl * surroundGain;
-              rawR = fr + br * surroundGain;
+              for (let f = 0; f < frameCount; f++) {
+                if (pos >= srcFrames) {
+                  if (loop) { pos %= srcFrames; }
+                  else { voice.finished = true; finishedIds.push(voice.id); break; }
+                }
+                if (rampRem > 0) {
+                  if (rampRem === 1) { curGain = targetGain; rampRem = 0; }
+                  else { curGain += rampStep; rampRem -= 1; }
+                }
+                const i0 = Math.floor(pos);
+                const frac = pos - i0;
+                const base0 = i0 * 4;
+                let fl, fr, bl, br;
+                if (frac === 0) {
+                  fl = src[base0]; fr = src[base0 + 1]; bl = src[base0 + 2]; br = src[base0 + 3];
+                } else {
+                  const i1 = i0 + 1 < srcFrames ? i0 + 1 : loop ? 0 : lastSrcFrame;
+                  const base1 = i1 * 4;
+                  fl = src[base0] + (src[base1] - src[base0]) * frac;
+                  fr = src[base0 + 1] + (src[base1 + 1] - src[base0 + 1]) * frac;
+                  bl = src[base0 + 2] + (src[base1 + 2] - src[base0 + 2]) * frac;
+                  br = src[base0 + 3] + (src[base1 + 3] - src[base0 + 3]) * frac;
+                }
+                if (fl - fl !== 0) { fl = 0.0; sanitized += 1; }
+                if (fr - fr !== 0) { fr = 0.0; sanitized += 1; }
+                if (bl - bl !== 0) { bl = 0.0; sanitized += 1; }
+                if (br - br !== 0) { br = 0.0; sanitized += 1; }
+                let rawL = fl + bl * surroundGain;
+                let rawR = fr + br * surroundGain;
+                if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+                if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+                const sL = rawL * curGain;
+                const sR = rawR * curGain;
+                busL[f] += sL * ll + sR * lr;
+                busR[f] += sL * rl + sR * rr;
+                downmixed += 1;
+                voiceRendered += 1;
+                pos += step;
+              }
             }
-
-            if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
-            if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
-
-            const sL = rawL * curGain;
-            const sR = rawR * curGain;
-
-            busL[f] += sL * ll + sR * lr;
-            busR[f] += sL * rl + sR * rr;
-
-            downmixed += 1;
-            voiceRendered += 1;
-            pos += step;
           }
 
           if (!voice.finished && !loop && pos >= srcFrames) {
@@ -2931,6 +3823,10 @@
         if (isResampling && voiceRendered > 0) {
           resampled += voiceRendered;
         }
+      }
+
+      if (activeVoices > this._activeVoicePeak) {
+        this._activeVoicePeak = activeVoices;
       }
 
       // Automatically reap finished non-looping voices without allocating.
@@ -3006,128 +3902,326 @@
       const mgStep = this._masterGainRampStep;
       const rampingMaster = mgRem > 0;
 
-      for (let f = 0; f < frameCount; f++) {
-        if (rampingMaster && mgRem > 0) {
-          if (mgRem === 1) {
-            mg = mgTarget;
-            mgRem = 0;
-          } else {
-            mg += mgStep;
-            mgRem -= 1;
+      if (!rampingMaster && !hasRecoveryFade && mg > 0.0 && softClip && !useEnvelopeLimiter) {
+        // Dominant 375 Hz steady-gain soft-clip hot path (hoisted branches).
+        if (isPlanar) {
+          for (let f = 0; f < frameCount; f++) {
+            let rawL = busL[f] * mg;
+            if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+            let rawR = busR[f] * mg;
+            if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+
+            let outL = rawL;
+            let outR = rawR;
+            let frameGain = 1.0;
+            let frameEngaged = false;
+            if (rawL > knee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawL - knee) / headroom);
+              outL = compressed > 1.0 ? 1.0 : compressed;
+              const gL = outL / rawL;
+              if (gL < frameGain) frameGain = gL;
+            } else if (rawL < negKnee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+              outL = compressed > 1.0 ? -1.0 : -compressed;
+              const gL = -outL / -rawL;
+              if (gL < frameGain) frameGain = gL;
+            }
+            if (rawR > knee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawR - knee) / headroom);
+              outR = compressed > 1.0 ? 1.0 : compressed;
+              const gR = outR / rawR;
+              if (gR < frameGain) frameGain = gR;
+            } else if (rawR < negKnee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+              outR = compressed > 1.0 ? -1.0 : -compressed;
+              const gR = -outR / -rawR;
+              if (gR < frameGain) frameGain = gR;
+            }
+            curLimiterGain = frameGain;
+            if (frameEngaged) {
+              limiterEngaged += 1;
+              if (frameGain < minLimiterGain) minLimiterGain = frameGain;
+            }
+            leftOut[f] = outL;
+            rightOut[f] = outR;
+            const absL = outL < 0 ? -outL : outL;
+            const absR = outR < 0 ? -outR : outR;
+            if (absL > peakL) peakL = absL;
+            if (absR > peakR) peakR = absR;
+            sumSqL += outL * outL;
+            sumSqR += outR * outR;
+          }
+        } else {
+          for (let f = 0, outIdx = 0; f < frameCount; f++, outIdx += 2) {
+            let rawL = busL[f] * mg;
+            if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+            let rawR = busR[f] * mg;
+            if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
+
+            let outL = rawL;
+            let outR = rawR;
+            let frameGain = 1.0;
+            let frameEngaged = false;
+            if (rawL > knee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawL - knee) / headroom);
+              outL = compressed > 1.0 ? 1.0 : compressed;
+              const gL = outL / rawL;
+              if (gL < frameGain) frameGain = gL;
+            } else if (rawL < negKnee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+              outL = compressed > 1.0 ? -1.0 : -compressed;
+              const gL = -outL / -rawL;
+              if (gL < frameGain) frameGain = gL;
+            }
+            if (rawR > knee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawR - knee) / headroom);
+              outR = compressed > 1.0 ? 1.0 : compressed;
+              const gR = outR / rawR;
+              if (gR < frameGain) frameGain = gR;
+            } else if (rawR < negKnee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+              outR = compressed > 1.0 ? -1.0 : -compressed;
+              const gR = -outR / -rawR;
+              if (gR < frameGain) frameGain = gR;
+            }
+            curLimiterGain = frameGain;
+            if (frameEngaged) {
+              limiterEngaged += 1;
+              if (frameGain < minLimiterGain) minLimiterGain = frameGain;
+            }
+            interleavedOut[outIdx] = outL;
+            interleavedOut[outIdx + 1] = outR;
+            const absL = outL < 0 ? -outL : outL;
+            const absR = outR < 0 ? -outR : outR;
+            if (absL > peakL) peakL = absL;
+            if (absR > peakR) peakR = absR;
+            sumSqL += outL * outL;
+            sumSqR += outR * outR;
           }
         }
+      } else if (!rampingMaster && !hasRecoveryFade && mg > 0.0 && useEnvelopeLimiter) {
+        // Steady-gain SoftKneePeakLimiter hot path with inlined limiter state.
+        const limCeiling = limiter.ceiling;
+        const limHeadroom = limiter._headroom;
+        const attackCoeff = limiter._attackCoeff;
+        const releaseCoeff = limiter._releaseCoeff;
+        let g = limiter._gain;
+        let limMinGain = limiter._minGain;
+        let limEngagedCount = limiter._engagedCount;
+        let limClippedSamples = limiter._clippedSamples;
+        let limPeakOut = limiter._peakOutputLevel;
+        let lastOutL = limiter._frameOutL;
+        let lastOutR = limiter._frameOutR;
 
-        let rawL = busL[f] * mg;
-        if (rawL - rawL !== 0) {
-          rawL = 0.0;
-          sanitized += 1;
-        } else if (mg === 0.0) {
-          rawL = 0.0;
-        }
+        for (let f = 0; f < frameCount; f++) {
+          let rawL = busL[f] * mg;
+          if (rawL - rawL !== 0) { rawL = 0.0; sanitized += 1; }
+          let rawR = busR[f] * mg;
+          if (rawR - rawR !== 0) { rawR = 0.0; sanitized += 1; }
 
-        let rawR = busR[f] * mg;
-        if (rawR - rawR !== 0) {
-          rawR = 0.0;
-          sanitized += 1;
-        } else if (mg === 0.0) {
-          rawR = 0.0;
-        }
+          const absRawL = rawL < 0 ? -rawL : rawL;
+          const absRawR = rawR < 0 ? -rawR : rawR;
+          const framePeak = absRawL > absRawR ? absRawL : absRawR;
+          if (absRawL > knee) { clippedL += 1; limClippedSamples += 1; }
+          if (absRawR > knee) { clippedR += 1; limClippedSamples += 1; }
 
-        let outL;
-        let outR;
-        if (useEnvelopeLimiter) {
-          if (rawL > knee || rawL < negKnee) clippedL += 1;
-          if (rawR > knee || rawR < negKnee) clippedR += 1;
-          const g = limiter.processFrame(rawL, rawR);
-          outL = limiter._frameOutL;
-          outR = limiter._frameOutR;
+          let targetGain = 1.0;
+          if (framePeak > knee) {
+            const targetLevel = knee + limHeadroom * Math.tanh((framePeak - knee) / limHeadroom);
+            const boundedLevel = targetLevel > limCeiling ? limCeiling : targetLevel;
+            targetGain = boundedLevel / framePeak;
+          }
+          if (targetGain < g) {
+            g = attackCoeff === 0.0 ? targetGain : targetGain + attackCoeff * (g - targetGain);
+            if (framePeak > limCeiling && framePeak * g > limCeiling) {
+              g = targetGain;
+            }
+          } else if (targetGain > g) {
+            g = releaseCoeff === 0.0 ? targetGain : targetGain + releaseCoeff * (g - targetGain);
+            if (targetGain === 1.0 && 1.0 - g < 1e-6) {
+              g = 1.0;
+            }
+          }
+          if (g > 1.0) g = 1.0;
+          else if (g <= 0.0 || g - g !== 0) g = 0.0;
+
+          const outL = g === 1.0 ? rawL : rawL * g;
+          const outR = g === 1.0 ? rawR : rawR * g;
           curLimiterGain = g;
-          if (g < 1.0 || rawL > knee || rawL < negKnee || rawR > knee || rawR < negKnee) {
+          if (g < 1.0 || framePeak > knee) {
+            limEngagedCount += 1;
             limiterEngaged += 1;
+            if (g < limMinGain) limMinGain = g;
             if (g < minLimiterGain) minLimiterGain = g;
           }
-        } else if (softClip) {
-          let frameGain = 1.0;
-          let frameEngaged = false;
-          if (rawL > knee) {
-            clippedL += 1;
-            frameEngaged = true;
-            const compressed = knee + headroom * Math.tanh((rawL - knee) / headroom);
-            outL = compressed > 1.0 ? 1.0 : compressed;
-            const gL = outL / rawL;
-            if (gL < frameGain) frameGain = gL;
-          } else if (rawL < negKnee) {
-            clippedL += 1;
-            frameEngaged = true;
-            const compressed = knee + headroom * Math.tanh((-rawL - knee) / headroom);
-            outL = compressed > 1.0 ? -1.0 : -compressed;
-            const gL = -outL / -rawL;
-            if (gL < frameGain) frameGain = gL;
+
+          if (isPlanar) {
+            leftOut[f] = outL;
+            rightOut[f] = outR;
           } else {
-            outL = rawL;
+            const outIdx = f * 2;
+            interleavedOut[outIdx] = outL;
+            interleavedOut[outIdx + 1] = outR;
           }
-
-          if (rawR > knee) {
-            clippedR += 1;
-            frameEngaged = true;
-            const compressed = knee + headroom * Math.tanh((rawR - knee) / headroom);
-            outR = compressed > 1.0 ? 1.0 : compressed;
-            const gR = outR / rawR;
-            if (gR < frameGain) frameGain = gR;
-          } else if (rawR < negKnee) {
-            clippedR += 1;
-            frameEngaged = true;
-            const compressed = knee + headroom * Math.tanh((-rawR - knee) / headroom);
-            outR = compressed > 1.0 ? -1.0 : -compressed;
-            const gR = -outR / -rawR;
-            if (gR < frameGain) frameGain = gR;
-          } else {
-            outR = rawR;
-          }
-
-          curLimiterGain = frameGain;
-          if (frameEngaged) {
-            limiterEngaged += 1;
-            if (frameGain < minLimiterGain) minLimiterGain = frameGain;
-          }
-        } else {
-          if (rawL > 1.0) {
-            clippedL += 1;
-            outL = 1.0;
-          } else if (rawL < -1.0) {
-            clippedL += 1;
-            outL = -1.0;
-          } else {
-            outL = rawL;
-          }
-
-          if (rawR > 1.0) {
-            clippedR += 1;
-            outR = 1.0;
-          } else if (rawR < -1.0) {
-            clippedR += 1;
-            outR = -1.0;
-          } else {
-            outR = rawR;
-          }
-        }
-
-        if (isPlanar) {
-          leftOut[f] = outL;
-          rightOut[f] = outR;
-        } else {
-          const outIdx = f * 2;
-          interleavedOut[outIdx] = outL;
-          interleavedOut[outIdx + 1] = outR;
-        }
-
-        if (!hasRecoveryFade) {
           const absL = outL < 0 ? -outL : outL;
           const absR = outR < 0 ? -outR : outR;
+          const outPeak = absL > absR ? absL : absR;
+          if (outPeak > limPeakOut) limPeakOut = outPeak;
           if (absL > peakL) peakL = absL;
           if (absR > peakR) peakR = absR;
           sumSqL += outL * outL;
           sumSqR += outR * outR;
+          lastOutL = outL;
+          lastOutR = outR;
+        }
+
+        limiter._gain = g;
+        limiter._minGain = limMinGain;
+        limiter._engagedCount = limEngagedCount;
+        limiter._clippedSamples = limClippedSamples;
+        limiter._peakOutputLevel = limPeakOut;
+        limiter._frameOutL = lastOutL;
+        limiter._frameOutR = lastOutR;
+      } else {
+        for (let f = 0; f < frameCount; f++) {
+          if (rampingMaster && mgRem > 0) {
+            if (mgRem === 1) {
+              mg = mgTarget;
+              mgRem = 0;
+            } else {
+              mg += mgStep;
+              mgRem -= 1;
+            }
+          }
+
+          let rawL = busL[f] * mg;
+          if (rawL - rawL !== 0) {
+            rawL = 0.0;
+            sanitized += 1;
+          } else if (mg === 0.0) {
+            rawL = 0.0;
+          }
+
+          let rawR = busR[f] * mg;
+          if (rawR - rawR !== 0) {
+            rawR = 0.0;
+            sanitized += 1;
+          } else if (mg === 0.0) {
+            rawR = 0.0;
+          }
+
+          let outL;
+          let outR;
+          if (useEnvelopeLimiter) {
+            if (rawL > knee || rawL < negKnee) clippedL += 1;
+            if (rawR > knee || rawR < negKnee) clippedR += 1;
+            const g = limiter.processFrame(rawL, rawR);
+            outL = limiter._frameOutL;
+            outR = limiter._frameOutR;
+            curLimiterGain = g;
+            if (g < 1.0 || rawL > knee || rawL < negKnee || rawR > knee || rawR < negKnee) {
+              limiterEngaged += 1;
+              if (g < minLimiterGain) minLimiterGain = g;
+            }
+          } else if (softClip) {
+            let frameGain = 1.0;
+            let frameEngaged = false;
+            if (rawL > knee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawL - knee) / headroom);
+              outL = compressed > 1.0 ? 1.0 : compressed;
+              const gL = outL / rawL;
+              if (gL < frameGain) frameGain = gL;
+            } else if (rawL < negKnee) {
+              clippedL += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+              outL = compressed > 1.0 ? -1.0 : -compressed;
+              const gL = -outL / -rawL;
+              if (gL < frameGain) frameGain = gL;
+            } else {
+              outL = rawL;
+            }
+
+            if (rawR > knee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((rawR - knee) / headroom);
+              outR = compressed > 1.0 ? 1.0 : compressed;
+              const gR = outR / rawR;
+              if (gR < frameGain) frameGain = gR;
+            } else if (rawR < negKnee) {
+              clippedR += 1;
+              frameEngaged = true;
+              const compressed = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+              outR = compressed > 1.0 ? -1.0 : -compressed;
+              const gR = -outR / -rawR;
+              if (gR < frameGain) frameGain = gR;
+            } else {
+              outR = rawR;
+            }
+
+            curLimiterGain = frameGain;
+            if (frameEngaged) {
+              limiterEngaged += 1;
+              if (frameGain < minLimiterGain) minLimiterGain = frameGain;
+            }
+          } else {
+            if (rawL > 1.0) {
+              clippedL += 1;
+              outL = 1.0;
+            } else if (rawL < -1.0) {
+              clippedL += 1;
+              outL = -1.0;
+            } else {
+              outL = rawL;
+            }
+
+            if (rawR > 1.0) {
+              clippedR += 1;
+              outR = 1.0;
+            } else if (rawR < -1.0) {
+              clippedR += 1;
+              outR = -1.0;
+            } else {
+              outR = rawR;
+            }
+          }
+
+          if (isPlanar) {
+            leftOut[f] = outL;
+            rightOut[f] = outR;
+          } else {
+            const outIdx = f * 2;
+            interleavedOut[outIdx] = outL;
+            interleavedOut[outIdx + 1] = outR;
+          }
+
+          if (!hasRecoveryFade) {
+            const absL = outL < 0 ? -outL : outL;
+            const absR = outR < 0 ? -outR : outR;
+            if (absL > peakL) peakL = absL;
+            if (absR > peakR) peakR = absR;
+            sumSqL += outL * outL;
+            sumSqR += outR * outR;
+          }
         }
       }
 
@@ -3535,6 +4629,32 @@
       this._lastOutR = 0.0;
       this._peakLimiter.reset();
       this.resetStats();
+    }
+
+    /**
+     * Tears down voices, cached scratch subarray views, and limiter/ramp state.
+     * Safe to call multiple times (idempotent) on worker shutdown or device loss.
+     */
+    destroy() {
+      this.reset({ clearVoices: true });
+      this._outputScratchViewCache = Object.create(null);
+      if (this._outputScratch.length > 0) {
+        this._outputScratchViewCache[this._outputScratch.length] = this._outputScratch;
+        this._outputScratchViewCacheSize = 1;
+      } else {
+        this._outputScratchViewCacheSize = 0;
+      }
+      this._outputScratchView = this._outputScratch;
+      this._outputScratchViewLen = this._outputScratch.length;
+      this._monoScratchViewCache = Object.create(null);
+      if (this._monoScratch.length > 0) {
+        this._monoScratchViewCache[this._monoScratch.length] = this._monoScratch;
+        this._monoScratchViewCacheSize = 1;
+      } else {
+        this._monoScratchViewCacheSize = 0;
+      }
+      this._monoScratchView = this._monoScratch;
+      this._monoScratchViewLen = this._monoScratch.length;
     }
 
     /**

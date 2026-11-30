@@ -4,11 +4,12 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::convert::{fnv1a_64, format_shader_hash};
+use crate::convert::write_shader_hash;
 use crate::pack::write_json_string;
 use crate::reflect::{
-    BindingArraySize, LAYOUT_MANIFEST_SCHEMA_VERSION, LayoutEntry, LayoutManifest, LimitViolation,
-    LoweringNeed, ReflectedBinding, RegisterConvention, ShaderIo, ShaderLayoutRecord,
+    LAYOUT_MANIFEST_SCHEMA_VERSION, LayoutManifest, RegisterConvention, ShaderLayoutRecord,
+    pipeline_layout_hash, write_compact_array_with, write_hash_object, write_id_list,
+    write_io_json,
 };
 
 use super::types::{
@@ -154,7 +155,7 @@ impl DxilReflectionManifest {
         let mut shaders = BTreeMap::new();
         for (&hash, refl) in &self.shaders {
             let bind_group_layouts = refl.pipeline_layout.bind_group_layout_ids();
-            let pipeline_layout = refl.pipeline_layout.content_hash();
+            let pipeline_layout = pipeline_layout_hash(&bind_group_layouts);
             shaders.insert(
                 hash,
                 ShaderLayoutRecord {
@@ -179,7 +180,12 @@ impl DxilReflectionManifest {
     /// Directly compatible with `web/workers/reflection_loader.js` (`parseReflectionManifest`)
     /// and [`crate::reflect::LayoutManifest`], plus sanitized DXIL `RTS0`/`ISG1`/`OSG1` metadata.
     pub fn render_json(&self) -> String {
-        let mut out = String::new();
+        let estimated = 256
+            + self.bind_group_layouts.len().saturating_mul(160)
+            + self.pipeline_layouts.len().saturating_mul(96)
+            + self.shaders.len().saturating_mul(768)
+            + self.errors.len().saturating_mul(96);
+        let mut out = String::with_capacity(estimated);
         out.push_str("{\n");
         let _ = writeln!(
             out,
@@ -197,15 +203,18 @@ impl DxilReflectionManifest {
         out.push_str("  \"bind_group_layouts\": ");
         write_hash_object(&mut out, "  ", &self.bind_group_layouts, |out, bgl| {
             out.push_str("{\n      \"entries\": ");
-            let items: Vec<String> = bgl.entries.iter().map(LayoutEntry::to_json).collect();
-            write_compact_array(out, "      ", &items);
+            write_compact_array_with(out, "      ", &bgl.entries, |out, entry| {
+                entry.write_json(out);
+            });
             out.push_str("\n    }");
         });
         out.push_str(",\n");
 
         out.push_str("  \"pipeline_layouts\": ");
         write_hash_object(&mut out, "  ", &self.pipeline_layouts, |out, ids| {
-            let _ = write!(out, "{{\"bindGroupLayouts\": {}}}", format_id_list(ids));
+            out.push_str("{\"bindGroupLayouts\": ");
+            write_id_list(out, ids);
+            out.push('}');
         });
         out.push_str(",\n");
 
@@ -213,7 +222,7 @@ impl DxilReflectionManifest {
         write_hash_object(&mut out, "  ", &self.shaders, |out, refl| {
             let ep = &refl.entry;
             let bgl_ids = refl.pipeline_layout.bind_group_layout_ids();
-            let pl_id = refl.pipeline_layout.content_hash();
+            let pl_id = pipeline_layout_hash(&bgl_ids);
 
             out.push_str("{\n");
             if let Some(src) = &refl.source {
@@ -224,201 +233,59 @@ impl DxilReflectionManifest {
             let _ = writeln!(out, "      \"stage\": \"{}\",", ep.stage.as_str());
             out.push_str("      \"entry_point\": ");
             write_json_string(out, &ep.name);
+            out.push_str(",\n      \"pipeline_layout\": \"");
+            write_shader_hash(out, pl_id);
+            out.push_str("\",\n      \"bind_group_layouts\": ");
+            write_id_list(out, &bgl_ids);
             out.push_str(",\n");
-            let _ = writeln!(
-                out,
-                "      \"pipeline_layout\": \"{}\",",
-                format_shader_hash(pl_id)
-            );
-            let _ = writeln!(
-                out,
-                "      \"bind_group_layouts\": {},",
-                format_id_list(&bgl_ids)
-            );
             let _ = writeln!(out, "      \"layout_complete\": {},", ep.layout_complete());
-            let _ = writeln!(
-                out,
-                "      \"workgroup_size\": {},",
-                match ep.workgroup_size {
-                    Some([x, y, z]) => format!("[{x}, {y}, {z}]"),
-                    None => "null".to_string(),
+            out.push_str("      \"workgroup_size\": ");
+            match ep.workgroup_size {
+                Some([x, y, z]) => {
+                    let _ = write!(out, "[{x}, {y}, {z}]");
                 }
-            );
-
-            let binding_items: Vec<String> =
-                ep.bindings.iter().map(format_reflected_binding_json).collect();
-            out.push_str("      \"bindings\": ");
-            write_compact_array(out, "      ", &binding_items);
-            out.push_str(",\n");
-
-            let vi_items: Vec<String> = ep
-                .vertex_inputs
-                .iter()
-                .map(|io| format_shader_io_json(io, true))
-                .collect();
-            out.push_str("      \"vertex_inputs\": ");
-            write_compact_array(out, "      ", &vi_items);
-            out.push_str(",\n");
-
-            let fo_items: Vec<String> = ep
-                .fragment_outputs
-                .iter()
-                .map(|io| format_shader_io_json(io, false))
-                .collect();
-            out.push_str("      \"fragment_outputs\": ");
-            write_compact_array(out, "      ", &fo_items);
-            out.push_str(",\n");
-
-            let lower_items: Vec<String> = ep
-                .requires_lowering
-                .iter()
-                .map(format_lowering_need_json)
-                .collect();
-            out.push_str("      \"requires_lowering\": ");
-            write_compact_array(out, "      ", &lower_items);
-            out.push_str(",\n");
-
-            let limit_items: Vec<String> = refl
-                .limit_violations
-                .iter()
-                .map(format_limit_violation_json)
-                .collect();
-            out.push_str("      \"limit_violations\": ");
-            write_compact_array(out, "      ", &limit_items);
-            out.push_str(",\n");
-
-            out.push_str("      \"dxil\": ");
+                None => out.push_str("null"),
+            }
+            out.push_str(",\n      \"bindings\": ");
+            write_compact_array_with(out, "      ", &ep.bindings, |out, b| b.write_json(out));
+            out.push_str(",\n      \"vertex_inputs\": ");
+            write_compact_array_with(out, "      ", &ep.vertex_inputs, |out, io| {
+                write_io_json(out, io, true);
+            });
+            out.push_str(",\n      \"fragment_outputs\": ");
+            write_compact_array_with(out, "      ", &ep.fragment_outputs, |out, io| {
+                write_io_json(out, io, false);
+            });
+            out.push_str(",\n      \"requires_lowering\": ");
+            write_compact_array_with(out, "      ", &ep.requires_lowering, |out, need| {
+                need.write_json(out);
+            });
+            out.push_str(",\n      \"limit_violations\": ");
+            write_compact_array_with(out, "      ", &refl.limit_violations, |out, v| {
+                v.write_json(out);
+            });
+            out.push_str(",\n      \"dxil\": ");
             write_dxil_metadata_json(out, refl);
             out.push_str("\n    }");
         });
         out.push_str(",\n");
 
-        out.push_str("  \"pipelines\": {},\n");
-
-        let error_items: Vec<String> = self
-            .errors
-            .iter()
-            .map(|e| {
-                let mut item = String::from("{\"source\":");
-                write_json_string(&mut item, &e.source);
-                item.push_str(",\"error\":");
-                write_json_string(&mut item, &e.error);
-                item.push('}');
-                item
-            })
-            .collect();
-        out.push_str("  \"errors\": ");
-        write_compact_array(&mut out, "  ", &error_items);
+        out.push_str("  \"pipelines\": {},\n  \"errors\": ");
+        write_compact_array_with(&mut out, "  ", &self.errors, |out, e| {
+            out.push_str("{\"source\":");
+            write_json_string(out, &e.source);
+            out.push_str(",\"error\":");
+            write_json_string(out, &e.error);
+            out.push('}');
+        });
         out.push_str("\n}\n");
         out
     }
 }
 
-fn pipeline_layout_hash(bgl_ids: &[u64]) -> u64 {
-    let ids: Vec<String> = bgl_ids.iter().map(|&id| format_shader_hash(id)).collect();
-    fnv1a_64(format!("pl:[{}]", ids.join(",")).as_bytes())
-}
-
-fn format_id_list(ids: &[u64]) -> String {
-    let items: Vec<String> = ids
-        .iter()
-        .map(|&id| format!("\"{}\"", format_shader_hash(id)))
-        .collect();
-    format!("[{}]", items.join(", "))
-}
-
-fn format_reflected_binding_json(b: &ReflectedBinding) -> String {
-    let mut out = format!("{{\"group\":{},\"binding\":{},\"name\":", b.group, b.binding);
-    match &b.name {
-        Some(name) => write_json_string(&mut out, name),
-        None => out.push_str("null"),
-    }
-    let _ = write!(
-        out,
-        ",\"resource\":\"{}\",\"in_layout\":{},\"register\":",
-        b.resource.as_str(),
-        b.layout.is_some()
-    );
-    match b.register {
-        Some(reg) => {
-            let _ = write!(
-                out,
-                "{{\"class\":\"{}\",\"index\":{},\"space\":{}}}",
-                reg.class.as_str(),
-                reg.index,
-                reg.space
-            );
-        }
-        None => out.push_str("null"),
-    }
-    out.push_str(",\"spirv\":");
-    match b.spirv {
-        Some(s) => {
-            let _ = write!(out, "{{\"set\":{},\"binding\":{}}}", s.set, s.binding);
-        }
-        None => out.push_str("null"),
-    }
-    let _ = write!(
-        out,
-        ",\"root_constants\":{},\"binding_array\":",
-        b.root_constants
-    );
-    match b.binding_array {
-        Some(BindingArraySize::Fixed(n)) => {
-            let _ = write!(out, "{{\"count\":{n}}}");
-        }
-        Some(BindingArraySize::Unbounded) => out.push_str("{\"count\":null}"),
-        None => out.push_str("null"),
-    }
-    out.push('}');
-    out
-}
-
-fn format_shader_io_json(io: &ShaderIo, with_format: bool) -> String {
-    let mut out = format!("{{\"location\":{},\"type\":", io.location);
-    write_json_string(&mut out, &io.wgsl_type);
-    if with_format {
-        out.push_str(",\"format\":");
-        match io.vertex_format {
-            Some(fmt) => {
-                let _ = write!(out, "\"{fmt}\"");
-            }
-            None => out.push_str("null"),
-        }
-    }
-    out.push('}');
-    out
-}
-
-fn format_lowering_need_json(need: &LoweringNeed) -> String {
-    let mut out = format!(
-        "{{\"kind\":\"{}\",\"group\":{},\"binding\":{},\"detail\":",
-        need.kind.as_str(),
-        need.group.map_or_else(|| "null".to_string(), |v| v.to_string()),
-        need.binding
-            .map_or_else(|| "null".to_string(), |v| v.to_string())
-    );
-    write_json_string(&mut out, &need.detail);
-    out.push('}');
-    out
-}
-
-fn format_limit_violation_json(v: &LimitViolation) -> String {
-    format!(
-        "{{\"limit\":\"{}\",\"stage\":{},\"count\":{},\"max\":{}}}",
-        v.limit,
-        match v.stage {
-            Some(s) => format!("\"{}\"", s.as_str()),
-            None => "null".to_string(),
-        },
-        v.count,
-        v.max
-    )
-}
-
-fn format_sig_element_json(e: &SignatureElement) -> String {
-    let mut out = String::from("{\"semantic_name\":");
-    write_json_string(&mut out, &e.semantic_name);
+fn write_sig_element_json(out: &mut String, e: &SignatureElement) {
+    out.push_str("{\"semantic_name\":");
+    write_json_string(out, &e.semantic_name);
     let _ = write!(
         out,
         ",\"semantic_index\":{},\"system_value_type\":{},\"component_type\":\"{}\",\"register\":{},\"mask\":{},\"rw_mask\":{},\"stream\":{}}}",
@@ -430,11 +297,11 @@ fn format_sig_element_json(e: &SignatureElement) -> String {
         e.rw_mask,
         e.stream
     );
-    out
 }
 
-fn format_remap_json(r: &DxilBindGroupRemap) -> String {
-    format!(
+fn write_remap_json(out: &mut String, r: &DxilBindGroupRemap) {
+    let _ = write!(
+        out,
         "{{\"register\":{{\"class\":\"{}\",\"index\":{},\"space\":{}}},\"original_space\":{},\"webgpu_group\":{},\"webgpu_binding\":{}}}",
         r.register.class.as_str(),
         r.register.index,
@@ -442,44 +309,39 @@ fn format_remap_json(r: &DxilBindGroupRemap) -> String {
         r.original_space,
         r.webgpu_group,
         r.webgpu_binding
-    )
+    );
 }
 
 fn write_dxil_metadata_json(out: &mut String, refl: &DxilShaderReflection) {
-    out.push_str("{\n");
-    out.push_str("        \"source\": ");
+    out.push_str("{\n        \"source\": ");
     match &refl.source {
         Some(s) => write_json_string(out, s),
         None => out.push_str("null"),
     }
-    out.push_str(",\n");
-    let _ = writeln!(
-        out,
-        "        \"fnv1a_hash\": \"{}\",",
-        format_shader_hash(refl.hash)
-    );
-    out.push_str("        \"container_digest\": ");
+    out.push_str(",\n        \"fnv1a_hash\": \"");
+    write_shader_hash(out, refl.hash);
+    out.push_str("\",\n        \"container_digest\": ");
     write_json_string(out, &refl.container_digest);
-    out.push_str(",\n");
-    out.push_str("        \"shader_hash_digest\": ");
+    out.push_str(",\n        \"shader_hash_digest\": ");
     match &refl.shader_hash_digest {
         Some(h) => write_json_string(out, h),
         None => out.push_str("null"),
     }
-    out.push_str(",\n");
-    out.push_str("        \"shader_kind\": ");
+    out.push_str(",\n        \"shader_kind\": ");
     match refl.shader_kind {
-        Some(kind) => write_json_string(out, &kind.to_string()),
+        Some(kind) => {
+            let _ = write!(out, "\"{kind}\"");
+        }
         None => out.push_str("null"),
     }
-    out.push_str(",\n");
-    out.push_str("        \"shader_model\": ");
+    out.push_str(",\n        \"shader_model\": ");
     match refl.shader_model {
-        Some((maj, min)) => write_json_string(out, &format!("{maj}.{min}")),
+        Some((maj, min)) => {
+            let _ = write!(out, "\"{maj}.{min}\"");
+        }
         None => out.push_str("null"),
     }
-    out.push_str(",\n");
-    out.push_str("        \"rts0_version\": ");
+    out.push_str(",\n        \"rts0_version\": ");
     match &refl.root_signature {
         Some(rs) => write_json_string(out, rs.version.as_str()),
         None => out.push_str("null"),
@@ -491,62 +353,21 @@ fn write_dxil_metadata_json(out: &mut String, refl: &DxilShaderReflection) {
         refl.root_signature.as_ref().map_or(0, |rs| rs.flags)
     );
 
-    let remap_items: Vec<String> = refl.bind_group_remaps.iter().map(format_remap_json).collect();
     out.push_str("        \"bind_group_remaps\": ");
-    write_compact_array(out, "        ", &remap_items);
-    out.push_str(",\n");
-
-    let in_items: Vec<String> = refl
+    write_compact_array_with(out, "        ", &refl.bind_group_remaps, write_remap_json);
+    out.push_str(",\n        \"stage_inputs\": ");
+    let stage_inputs = refl
         .input_signature
         .as_ref()
-        .map(|s| s.elements.iter().map(format_sig_element_json).collect())
-        .unwrap_or_default();
-    out.push_str("        \"stage_inputs\": ");
-    write_compact_array(out, "        ", &in_items);
-    out.push_str(",\n");
-
-    let out_items: Vec<String> = refl
+        .map(|s| s.elements.as_slice())
+        .unwrap_or(&[]);
+    write_compact_array_with(out, "        ", stage_inputs, write_sig_element_json);
+    out.push_str(",\n        \"stage_outputs\": ");
+    let stage_outputs = refl
         .output_signature
         .as_ref()
-        .map(|s| s.elements.iter().map(format_sig_element_json).collect())
-        .unwrap_or_default();
-    out.push_str("        \"stage_outputs\": ");
-    write_compact_array(out, "        ", &out_items);
+        .map(|s| s.elements.as_slice())
+        .unwrap_or(&[]);
+    write_compact_array_with(out, "        ", stage_outputs, write_sig_element_json);
     out.push_str("\n      }");
-}
-
-fn write_compact_array(out: &mut String, indent: &str, items: &[String]) {
-    if items.is_empty() {
-        out.push_str("[]");
-        return;
-    }
-    out.push_str("[\n");
-    for (i, item) in items.iter().enumerate() {
-        let _ = write!(out, "{indent}  {item}");
-        out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" });
-    }
-    out.push_str(indent);
-    out.push(']');
-}
-
-fn write_hash_object<V>(
-    out: &mut String,
-    indent: &str,
-    map: &BTreeMap<u64, V>,
-    mut write_value: impl FnMut(&mut String, &V),
-) {
-    if map.is_empty() {
-        out.push_str("{}");
-        return;
-    }
-    out.push_str("{\n");
-    for (i, (&key, value)) in map.iter().enumerate() {
-        let _ = write!(out, "{indent}  ");
-        write_json_string(out, &format_shader_hash(key));
-        out.push_str(": ");
-        write_value(out, value);
-        out.push_str(if i + 1 < map.len() { ",\n" } else { "\n" });
-    }
-    out.push_str(indent);
-    out.push('}');
 }

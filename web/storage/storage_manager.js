@@ -58,6 +58,27 @@ const BASE64_LOOKUP = (() => {
   }
   return table;
 })();
+const BASE64_CHAR_CODES = (() => {
+  const codes = new Uint8Array(64);
+  for (let i = 0; i < 64; i += 1) {
+    codes[i] = BASE64_ALPHABET.charCodeAt(i);
+  }
+  return codes;
+})();
+const BASE64_WHITESPACE_RE = /[\r\n\t ]/;
+const BASE64_WHITESPACE_GLOBAL_RE = /[\r\n\t ]+/g;
+const QUOTA_ERROR_MSG_RE = /quota/i;
+const RANGE_CHUNK_LEAF_RE = /^c_\d+_\d+_.*\.bin$/;
+const SHARED_TEXT_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+const SHARED_TEXT_DECODER = typeof TextDecoder === 'function' ? new TextDecoder() : null;
+
+function encodeUtf8(text) {
+  return SHARED_TEXT_ENCODER ? SHARED_TEXT_ENCODER.encode(text) : new TextEncoder().encode(text);
+}
+
+function decodeUtf8(bytes) {
+  return SHARED_TEXT_DECODER ? SHARED_TEXT_DECODER.decode(bytes) : new TextDecoder().decode(bytes);
+}
 
 /**
  * Formats a byte count into a human-readable IEC string (B, KiB, MiB, GiB, ...).
@@ -127,10 +148,29 @@ function toUint8Array(data) {
     return new Uint8Array(data.slice(0));
   }
   if (typeof data === 'string') {
-    return new TextEncoder().encode(data);
+    return encodeUtf8(data);
   }
   throw new TypeError('Userdata payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
 }
+
+function toUint8ArrayView(data) {
+  if (data instanceof Uint8Array) {
+    return data;
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data instanceof ArrayBuffer) {
+    return new Uint8Array(data);
+  }
+  if (typeof data === 'string') {
+    return encodeUtf8(data);
+  }
+  throw new TypeError('Userdata payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
+}
+
+const BASE64_ENCODE_BLOCK_TRIPLETS = 8192; // 24 KiB input -> 32 KiB base64 chars per chunk
+const BASE64_ENCODE_CODE_SCRATCH = new Uint16Array(BASE64_ENCODE_BLOCK_TRIPLETS * 4);
 
 /**
  * Pure RFC 4648 base64 encoder safe for arbitrarily large Uint8Arrays in
@@ -140,22 +180,32 @@ function toUint8Array(data) {
  * @returns {string}
  */
 export function encodeBase64(input) {
-  const bytes = toUint8Array(input);
+  const bytes = toUint8ArrayView(input);
   const len = bytes.byteLength;
   if (len === 0) {
     return '';
   }
 
+  const fullTripletEnd = len - (len % 3);
   const chunks = [];
   let i = 0;
-  for (; i + 2 < len; i += 3) {
-    const triplet = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    chunks.push(
-      BASE64_ALPHABET[(triplet >>> 18) & 0x3f] +
-        BASE64_ALPHABET[(triplet >>> 12) & 0x3f] +
-        BASE64_ALPHABET[(triplet >>> 6) & 0x3f] +
-        BASE64_ALPHABET[triplet & 0x3f]
-    );
+
+  while (i < fullTripletEnd) {
+    const blockEnd = Math.min(fullTripletEnd, i + BASE64_ENCODE_BLOCK_TRIPLETS * 3);
+    let outIdx = 0;
+    for (; i < blockEnd; i += 3) {
+      const triplet = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      BASE64_ENCODE_CODE_SCRATCH[outIdx] = BASE64_CHAR_CODES[(triplet >>> 18) & 0x3f];
+      BASE64_ENCODE_CODE_SCRATCH[outIdx + 1] = BASE64_CHAR_CODES[(triplet >>> 12) & 0x3f];
+      BASE64_ENCODE_CODE_SCRATCH[outIdx + 2] = BASE64_CHAR_CODES[(triplet >>> 6) & 0x3f];
+      BASE64_ENCODE_CODE_SCRATCH[outIdx + 3] = BASE64_CHAR_CODES[triplet & 0x3f];
+      outIdx += 4;
+    }
+    const slice =
+      outIdx === BASE64_ENCODE_CODE_SCRATCH.length
+        ? BASE64_ENCODE_CODE_SCRATCH
+        : BASE64_ENCODE_CODE_SCRATCH.subarray(0, outIdx);
+    chunks.push(String.fromCharCode.apply(null, slice));
   }
 
   const rem = len - i;
@@ -177,7 +227,7 @@ export function encodeBase64(input) {
     );
   }
 
-  return chunks.join('');
+  return chunks.length === 1 ? chunks[0] : chunks.join('');
 }
 
 /**
@@ -190,7 +240,9 @@ export function decodeBase64(base64) {
   if (typeof base64 !== 'string') {
     throw new TypeError('Base64 payload must be a string');
   }
-  const clean = base64.replace(/[\r\n\t ]+/g, '');
+  const clean = BASE64_WHITESPACE_RE.test(base64)
+    ? base64.replace(BASE64_WHITESPACE_GLOBAL_RE, '')
+    : base64;
   if (clean.length === 0) {
     return new Uint8Array(0);
   }
@@ -403,7 +455,7 @@ function isQuotaExceededError(err) {
     err.name === 'QuotaExceededError' ||
     err.code === 22 ||
     err.code === 1014 ||
-    /quota/i.test(String(err.message || ''))
+    QUOTA_ERROR_MSG_RE.test(String(err.message || ''))
   );
 }
 
@@ -464,7 +516,7 @@ export function inferCacheEntryKind(key) {
     return CACHE_ENTRY_KINDS.SHADER_PACK;
   }
   const leaf = key.includes('/') ? key.slice(key.lastIndexOf('/') + 1) : key;
-  if (/^c_\d+_\d+_.*\.bin$/.test(leaf)) {
+  if (RANGE_CHUNK_LEAF_RE.test(leaf)) {
     return CACHE_ENTRY_KINDS.RANGE_CHUNK;
   }
   return CACHE_ENTRY_KINDS.GENERIC;
@@ -520,7 +572,7 @@ async function readFileHandleBytes(handle) {
     return new Uint8Array(buf);
   }
   if (typeof file.text === 'function') {
-    return new TextEncoder().encode(await file.text());
+    return encodeUtf8(await file.text());
   }
   return new Uint8Array(0);
 }
@@ -803,6 +855,10 @@ export class BrowserStorageManager {
     const thresholds = normalizeQuotaThresholds(options);
     this.warnThresholdRatio = thresholds.warnThresholdRatio;
     this.criticalThresholdRatio = thresholds.criticalThresholdRatio;
+    this._defaultThresholds = Object.freeze({
+      warnThresholdRatio: this.warnThresholdRatio,
+      criticalThresholdRatio: this.criticalThresholdRatio,
+    });
 
     this.maxCacheBytes =
       typeof options.maxCacheBytes === 'number' &&
@@ -848,6 +904,25 @@ export class BrowserStorageManager {
     this._cacheHits = 0;
     this._cacheMisses = 0;
     this._cacheInvalidations = 0;
+    this._cachedOpfsRoot = null;
+    this._cachedOpfsStorageObj = null;
+    this._inFlightQuotaPromise = null;
+    this._destroyed = false;
+  }
+
+  /**
+   * Releases cached OPFS handles, in-flight quota references, metadata index entries,
+   * and attached external cache references cleanly so session restarts leak zero state.
+   * Safe to call multiple times (idempotent).
+   */
+  destroy() {
+    this._destroyed = true;
+    this._cachedOpfsRoot = null;
+    this._cachedOpfsStorageObj = null;
+    this._inFlightQuotaPromise = null;
+    this._cacheEntries.clear();
+    this._cacheIndexLoaded = false;
+    this.opfsCache = null;
   }
 
   _nextAccessOrder() {
@@ -911,33 +986,50 @@ export class BrowserStorageManager {
    * @returns {'ok'|'warn'|'critical'|'unknown'}
    */
   classifyQuotaPressure(estimateOrUsage, quotaOrOptions, maybeOptions) {
-    const defaultThresholds = {
-      warnThresholdRatio: this.warnThresholdRatio,
-      criticalThresholdRatio: this.criticalThresholdRatio,
-    };
+    const useCachedDefaults =
+      this._defaultThresholds.warnThresholdRatio === this.warnThresholdRatio &&
+      this._defaultThresholds.criticalThresholdRatio === this.criticalThresholdRatio;
 
     if (estimateOrUsage !== null && typeof estimateOrUsage === 'object') {
-      const mergedOptions = { ...defaultThresholds };
-      if (quotaOrOptions && typeof quotaOrOptions === 'object') {
-        if (quotaOrOptions.warnThresholdRatio !== undefined) {
-          mergedOptions.warnThresholdRatio = quotaOrOptions.warnThresholdRatio;
-        }
-        if (quotaOrOptions.criticalThresholdRatio !== undefined) {
-          mergedOptions.criticalThresholdRatio = quotaOrOptions.criticalThresholdRatio;
-        }
+      const hasOverride =
+        quotaOrOptions &&
+        typeof quotaOrOptions === 'object' &&
+        (quotaOrOptions.warnThresholdRatio !== undefined ||
+          quotaOrOptions.criticalThresholdRatio !== undefined);
+      if (!hasOverride && useCachedDefaults) {
+        return classifyQuotaPressure(estimateOrUsage, this._defaultThresholds);
       }
+      const mergedOptions = {
+        warnThresholdRatio:
+          hasOverride && quotaOrOptions.warnThresholdRatio !== undefined
+            ? quotaOrOptions.warnThresholdRatio
+            : this.warnThresholdRatio,
+        criticalThresholdRatio:
+          hasOverride && quotaOrOptions.criticalThresholdRatio !== undefined
+            ? quotaOrOptions.criticalThresholdRatio
+            : this.criticalThresholdRatio,
+      };
       return classifyQuotaPressure(estimateOrUsage, mergedOptions);
     }
 
-    const mergedOptions = { ...defaultThresholds };
-    if (maybeOptions && typeof maybeOptions === 'object') {
-      if (maybeOptions.warnThresholdRatio !== undefined) {
-        mergedOptions.warnThresholdRatio = maybeOptions.warnThresholdRatio;
-      }
-      if (maybeOptions.criticalThresholdRatio !== undefined) {
-        mergedOptions.criticalThresholdRatio = maybeOptions.criticalThresholdRatio;
-      }
+    const hasOverride =
+      maybeOptions &&
+      typeof maybeOptions === 'object' &&
+      (maybeOptions.warnThresholdRatio !== undefined ||
+        maybeOptions.criticalThresholdRatio !== undefined);
+    if (!hasOverride && useCachedDefaults) {
+      return classifyQuotaPressure(estimateOrUsage, quotaOrOptions, this._defaultThresholds);
     }
+    const mergedOptions = {
+      warnThresholdRatio:
+        hasOverride && maybeOptions.warnThresholdRatio !== undefined
+          ? maybeOptions.warnThresholdRatio
+          : this.warnThresholdRatio,
+      criticalThresholdRatio:
+        hasOverride && maybeOptions.criticalThresholdRatio !== undefined
+          ? maybeOptions.criticalThresholdRatio
+          : this.criticalThresholdRatio,
+    };
     return classifyQuotaPressure(estimateOrUsage, quotaOrOptions, mergedOptions);
   }
 
@@ -985,58 +1077,81 @@ export class BrowserStorageManager {
   // --- Storage Quota & Persistence ---
 
   async getQuotaEstimate() {
-    const fallback = {
-      supported: false,
-      usageBytes: 0,
-      quotaBytes: 0,
-      availableBytes: 0,
-      percentUsed: 0,
-      persisted: false,
-    };
-
-    if (!this.storageObj || typeof this.storageObj.estimate !== 'function') {
-      this._recordQuotaSample(fallback);
-      return fallback;
+    if (this._inFlightQuotaPromise) {
+      const shared = await this._inFlightQuotaPromise;
+      return { ...shared };
     }
 
-    try {
-      const estimate = await this.storageObj.estimate();
-      const usageBytes =
-        estimate && Number.isFinite(estimate.usage) && estimate.usage >= 0
-          ? Math.floor(estimate.usage)
-          : 0;
-      const quotaBytes =
-        estimate && Number.isFinite(estimate.quota) && estimate.quota >= 0
-          ? Math.floor(estimate.quota)
-          : 0;
-      const availableBytes = Math.max(0, quotaBytes - usageBytes);
-      const percentUsed =
-        quotaBytes > 0
-          ? Math.min(100, Math.round((usageBytes / quotaBytes) * 10000) / 100)
-          : 0;
+    const run = async () => {
+      const fallback = {
+        supported: false,
+        usageBytes: 0,
+        quotaBytes: 0,
+        availableBytes: 0,
+        percentUsed: 0,
+        persisted: false,
+      };
 
-      let persisted = false;
-      if (typeof this.storageObj.persisted === 'function') {
-        try {
-          persisted = Boolean(await this.storageObj.persisted());
-        } catch {
-          persisted = false;
-        }
+      if (!this.storageObj || typeof this.storageObj.estimate !== 'function') {
+        this._recordQuotaSample(fallback);
+        return fallback;
       }
 
-      const result = {
-        supported: true,
-        usageBytes,
-        quotaBytes,
-        availableBytes,
-        percentUsed,
-        persisted,
-      };
-      this._recordQuotaSample(result);
-      return result;
-    } catch {
-      this._recordQuotaSample(fallback);
-      return fallback;
+      try {
+        const estimatePromise = Promise.resolve(this.storageObj.estimate());
+        let persistedPromise;
+        if (typeof this.storageObj.persisted === 'function') {
+          try {
+            persistedPromise = Promise.resolve(this.storageObj.persisted())
+              .then((val) => Boolean(val))
+              .catch(() => false);
+          } catch {
+            persistedPromise = Promise.resolve(false);
+          }
+        } else {
+          persistedPromise = Promise.resolve(false);
+        }
+
+        const [estimate, persisted] = await Promise.all([estimatePromise, persistedPromise]);
+        const usageBytes =
+          estimate && Number.isFinite(estimate.usage) && estimate.usage >= 0
+            ? Math.floor(estimate.usage)
+            : 0;
+        const quotaBytes =
+          estimate && Number.isFinite(estimate.quota) && estimate.quota >= 0
+            ? Math.floor(estimate.quota)
+            : 0;
+        const availableBytes = Math.max(0, quotaBytes - usageBytes);
+        const percentUsed =
+          quotaBytes > 0
+            ? Math.min(100, Math.round((usageBytes / quotaBytes) * 10000) / 100)
+            : 0;
+
+        const result = {
+          supported: true,
+          usageBytes,
+          quotaBytes,
+          availableBytes,
+          percentUsed,
+          persisted,
+        };
+        this._recordQuotaSample(result);
+        return result;
+      } catch {
+        this._recordQuotaSample(fallback);
+        return fallback;
+      }
+    };
+
+    const promise = run();
+    this._inFlightQuotaPromise = promise;
+    try {
+      const result = await promise;
+      return { ...result };
+    } finally {
+      if (this._inFlightQuotaPromise === promise) {
+        this._inFlightQuotaPromise = null;
+      }
     }
   }
 
@@ -1061,10 +1176,18 @@ export class BrowserStorageManager {
     if (this.opfsRoot && typeof this.opfsRoot.getDirectoryHandle === 'function') {
       return this.opfsRoot;
     }
+    if (this._cachedOpfsRoot && this._cachedOpfsStorageObj === this.storageObj) {
+      return this._cachedOpfsRoot;
+    }
     if (this.storageObj && typeof this.storageObj.getDirectory === 'function') {
+      const targetStorageObj = this.storageObj;
       try {
-        const root = await this.storageObj.getDirectory();
+        const root = await targetStorageObj.getDirectory();
         if (root && typeof root.getDirectoryHandle === 'function') {
+          if (!this._destroyed && this.storageObj === targetStorageObj) {
+            this._cachedOpfsRoot = root;
+            this._cachedOpfsStorageObj = targetStorageObj;
+          }
           return root;
         }
       } catch {
@@ -1230,7 +1353,7 @@ export class BrowserStorageManager {
       if (!bytes || bytes.byteLength === 0) {
         return null;
       }
-      const parsed = JSON.parse(new TextDecoder().decode(bytes));
+      const parsed = JSON.parse(decodeUtf8(bytes));
       if (!parsed || typeof parsed !== 'object' || parsed.version !== CACHE_INDEX_VERSION) {
         return null;
       }
@@ -1261,7 +1384,7 @@ export class BrowserStorageManager {
           kind: e.kind,
           accessOrder: e.accessOrder,
         }));
-      const payload = new TextEncoder().encode(
+      const payload = encodeUtf8(
         JSON.stringify({
           version: CACHE_INDEX_VERSION,
           entries,
@@ -1546,7 +1669,7 @@ export class BrowserStorageManager {
     }
 
     let prunedCount = 0;
-    for (const key of Array.from(this._cacheEntries.keys())) {
+    for (const key of this._cacheEntries.keys()) {
       if (!presentKeys.has(key)) {
         this._cacheEntries.delete(key);
         prunedCount += 1;
@@ -2290,10 +2413,11 @@ export class BrowserStorageManager {
       await this.syncCacheIndex({ force: options.sync === true });
     }
 
-    const excludeSet = new Set();
+    let excludeSet = null;
     if (options.excludeKeys && typeof options.excludeKeys[Symbol.iterator] === 'function') {
       for (const k of options.excludeKeys) {
         if (typeof k === 'string') {
+          if (!excludeSet) excludeSet = new Set();
           excludeSet.add(k);
         }
       }
@@ -2311,7 +2435,7 @@ export class BrowserStorageManager {
         skippedPinnedBytes += entry.sizeBytes;
         continue;
       }
-      if (excludeSet.has(entry.key)) {
+      if (excludeSet && excludeSet.has(entry.key)) {
         continue;
       }
       candidates.push(entry);
@@ -2577,6 +2701,15 @@ export class BrowserStorageManager {
         return;
       }
 
+      let settled = false;
+      const detach = () => {
+        if (!req) return;
+        req.onupgradeneeded = null;
+        req.onsuccess = null;
+        req.onerror = null;
+        req.onblocked = null;
+      };
+
       req.onupgradeneeded = () => {
         const db = req.result;
         const hasStore =
@@ -2590,11 +2723,26 @@ export class BrowserStorageManager {
       };
 
       req.onsuccess = () => {
-        resolve(req.result);
+        if (settled) return;
+        settled = true;
+        const db = req.result;
+        detach();
+        resolve(db);
       };
 
       req.onerror = () => {
-        reject(req.error || new Error(`Failed to open IndexedDB database "${this.dbName}"`));
+        if (settled) return;
+        settled = true;
+        const err = req.error || new Error(`Failed to open IndexedDB database "${this.dbName}"`);
+        detach();
+        reject(err);
+      };
+
+      req.onblocked = () => {
+        if (settled) return;
+        settled = true;
+        detach();
+        reject(new Error(`IndexedDB database "${this.dbName}" open blocked`));
       };
     });
   }
@@ -2602,21 +2750,34 @@ export class BrowserStorageManager {
   async _runUserdataTransaction(db, mode, operation) {
     return new Promise((resolve, reject) => {
       let settled = false;
+      let tx = null;
+      let req = null;
+      const detach = () => {
+        if (req) {
+          req.onsuccess = null;
+          req.onerror = null;
+        }
+        if (tx) {
+          tx.oncomplete = null;
+          tx.onerror = null;
+          tx.onabort = null;
+        }
+      };
       const finishResolve = (value) => {
         if (!settled) {
           settled = true;
+          detach();
           resolve(value);
         }
       };
       const finishReject = (err) => {
         if (!settled) {
           settled = true;
+          detach();
           reject(err);
         }
       };
 
-      let tx;
-      let req;
       try {
         tx = db.transaction(this.storeName, mode);
         const store = tx.objectStore(this.storeName);
@@ -2651,6 +2812,101 @@ export class BrowserStorageManager {
         };
         tx.onabort = () => {
           finishReject(tx.error || new Error(`IndexedDB transaction aborted (${mode})`));
+        };
+      }
+    });
+  }
+
+  async _runUserdataBatchTransaction(db, mode, buildRequests) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let tx = null;
+      let reqs = null;
+      const detach = () => {
+        if (reqs) {
+          for (let i = 0; i < reqs.length; i += 1) {
+            const r = reqs[i];
+            if (r) {
+              r.onsuccess = null;
+              r.onerror = null;
+            }
+          }
+        }
+        if (tx) {
+          tx.oncomplete = null;
+          tx.onerror = null;
+          tx.onabort = null;
+        }
+      };
+      const finishResolve = () => {
+        if (!settled) {
+          settled = true;
+          detach();
+          resolve();
+        }
+      };
+      const finishReject = (err) => {
+        if (!settled) {
+          settled = true;
+          detach();
+          reject(err);
+        }
+      };
+
+      try {
+        tx = db.transaction(this.storeName, mode);
+        const store = tx.objectStore(this.storeName);
+        reqs = buildRequests(store);
+      } catch (err) {
+        finishReject(err);
+        return;
+      }
+
+      if (!Array.isArray(reqs) || reqs.length === 0) {
+        finishResolve();
+        return;
+      }
+
+      let remaining = reqs.length;
+      let txComplete = false;
+      const waitForTxComplete = Boolean(tx && 'oncomplete' in tx);
+
+      for (let i = 0; i < reqs.length; i += 1) {
+        const r = reqs[i];
+        if (!r || typeof r !== 'object') {
+          remaining -= 1;
+          continue;
+        }
+        r.onsuccess = () => {
+          r.onsuccess = null;
+          r.onerror = null;
+          remaining -= 1;
+          if (remaining <= 0 && (!waitForTxComplete || txComplete)) {
+            finishResolve();
+          }
+        };
+        r.onerror = () => {
+          finishReject(r.error || new Error(`IndexedDB batch request failed (${mode})`));
+        };
+      }
+
+      if (remaining <= 0 && !waitForTxComplete) {
+        finishResolve();
+        return;
+      }
+
+      if (tx) {
+        tx.oncomplete = () => {
+          txComplete = true;
+          if (remaining <= 0) {
+            finishResolve();
+          }
+        };
+        tx.onerror = () => {
+          finishReject(tx.error || new Error(`IndexedDB batch transaction failed (${mode})`));
+        };
+        tx.onabort = () => {
+          finishReject(tx.error || new Error(`IndexedDB batch transaction aborted (${mode})`));
         };
       }
     });
@@ -2709,7 +2965,7 @@ export class BrowserStorageManager {
       let payload;
       try {
         validPath = validateUserdataPath(rec.path);
-        payload = toUint8Array(rec.data);
+        payload = toUint8ArrayView(rec.data);
       } catch {
         continue;
       }
@@ -2771,7 +3027,7 @@ export class BrowserStorageManager {
       let payload;
       try {
         validPath = validateUserdataPath(rec.path);
-        payload = toUint8Array(rec.data);
+        payload = toUint8ArrayView(rec.data);
       } catch {
         continue;
       }
@@ -2881,15 +3137,28 @@ export class BrowserStorageManager {
       let importedCount = 0;
       let skippedCount = 0;
       let importedBytes = 0;
+      const toImport = [];
 
       for (const record of validatedRecords) {
         if (existingPaths && existingPaths.has(record.path)) {
           skippedCount += 1;
           continue;
         }
-        await this._runUserdataTransaction(db, 'readwrite', (store) => store.put(record));
+        toImport.push(record);
         importedCount += 1;
         importedBytes += record.data.byteLength;
+      }
+
+      if (toImport.length === 1) {
+        await this._runUserdataTransaction(db, 'readwrite', (store) => store.put(toImport[0]));
+      } else if (toImport.length > 1) {
+        await this._runUserdataBatchTransaction(db, 'readwrite', (store) => {
+          const reqs = new Array(toImport.length);
+          for (let i = 0; i < toImport.length; i += 1) {
+            reqs[i] = store.put(toImport[i]);
+          }
+          return reqs;
+        });
       }
 
       return { importedCount, skippedCount, importedBytes };
@@ -2930,7 +3199,7 @@ export class BrowserStorageManager {
           keys.push(rec.path);
           clearedCount += 1;
           try {
-            freedBytes += toUint8Array(rec.data).byteLength;
+            freedBytes += toUint8ArrayView(rec.data).byteLength;
           } catch {
             // Ignore malformed payload sizes while clearing.
           }
@@ -2950,8 +3219,16 @@ export class BrowserStorageManager {
             if (usedClear || (err && err.message !== 'NO_STORE_CLEAR')) {
               throw err;
             }
-            for (const key of keys) {
-              await this._runUserdataTransaction(db, 'readwrite', (store) => store.delete(key));
+            if (keys.length === 1) {
+              await this._runUserdataTransaction(db, 'readwrite', (store) => store.delete(keys[0]));
+            } else {
+              await this._runUserdataBatchTransaction(db, 'readwrite', (store) => {
+                const reqs = new Array(keys.length);
+                for (let i = 0; i < keys.length; i += 1) {
+                  reqs[i] = store.delete(keys[i]);
+                }
+                return reqs;
+              });
             }
           }
         }

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import mmap
 import os
 import re
 import struct
@@ -195,6 +196,31 @@ _POSIX_PATH_RE = re.compile(
 )
 _TILDE_HOME_RE = re.compile(r"(?<![A-Za-z0-9_])~[A-Za-z0-9._-]*/[^\s\"'<>|,;()\[\]]*")
 _SIZE_SUFFIX_RE = re.compile(r"^\s*(\d+)\s*([kKmMgG](?:i?[bB])?|[bB])?\s*$")
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_STEM_SPLIT_RE = re.compile(r"[_-]+")
+_HEX_16_RE = re.compile(r"^[0-9a-fA-F]{16}$")
+
+_EXP_TARGET_NAMES: tuple[str, ...] = tuple(
+    f"mrt{tid}"
+    if 0 <= tid <= 7
+    else (
+        "mrtz"
+        if tid == 8
+        else (
+            "null"
+            if tid == 9
+            else (
+                f"pos{tid - 12}"
+                if 12 <= tid <= 16
+                else (f"param{tid - 32}" if 32 <= tid <= 63 else f"unknown({tid})")
+            )
+        )
+    )
+    for tid in range(64)
+)
+
+_USERNAME_CACHE_KEY: tuple[str, ...] | None = None
+_USERNAME_CACHE_RE: re.Pattern[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -202,15 +228,20 @@ _SIZE_SUFFIX_RE = re.compile(r"^\s*(\d+)\s*([kKmMgG](?:i?[bB])?|[bB])?\s*$")
 # ---------------------------------------------------------------------------
 
 
+def _fnv1a_64_update(digest: int, data: bytes | bytearray | memoryview | mmap.mmap) -> int:
+    """Continue a 64-bit FNV-1a hash over `data` without copying."""
+    prime = FNV1A_64_PRIME
+    mask = U64_MAX
+    for byte in data:
+        digest = ((digest ^ byte) * prime) & mask
+    return digest
+
+
 def fnv1a_64(data: bytes | bytearray | memoryview) -> int:
     """Compute deterministic 64-bit FNV-1a hash matching `shaders/src/convert.rs`."""
-    if not isinstance(data, (bytes, bytearray, memoryview)):
+    if not isinstance(data, (bytes, bytearray, memoryview, mmap.mmap)):
         raise TypeError(f"expected bytes-like buffer, got {type(data).__name__}")
-    digest = FNV1A_64_OFFSET_BASIS
-    for byte in bytes(data):
-        digest ^= byte
-        digest = (digest * FNV1A_64_PRIME) & U64_MAX
-    return digest
+    return _fnv1a_64_update(FNV1A_64_OFFSET_BASIS, data)
 
 
 def format_hash_64(digest: int) -> str:
@@ -221,9 +252,9 @@ def format_hash_64(digest: int) -> str:
 def _parse_exact_hex_u64(token: str) -> int | None:
     """Parse an exact 16-hex-digit 64-bit hash token (with optional `0x` prefix)."""
     raw = token.strip()
-    if raw.lower().startswith("0x"):
+    if raw[:2] in ("0x", "0X"):
         raw = raw[2:]
-    if len(raw) != 16 or not all(ch in "0123456789abcdefABCDEF" for ch in raw):
+    if len(raw) != 16 or _HEX_16_RE.match(raw) is None:
         return None
     return int(raw, 16)
 
@@ -278,7 +309,7 @@ def parse_filename_identity_hint(source: str | Path) -> FilenameIdentityHint:
     else:
         stem = basename
 
-    parts = [part for part in re.split(r"[_-]+", stem) if part]
+    parts = [part for part in _STEM_SPLIT_RE.split(stem) if part]
     if not parts:
         return FilenameIdentityHint()
 
@@ -504,7 +535,7 @@ def _current_usernames() -> list[str]:
         raw_home = os.environ.get(env_path_var, "").strip().rstrip("/\\")
         if not raw_home:
             continue
-        parts = [p for p in re.split(r"[/\\]+", raw_home) if p]
+        parts = [p for p in _PATH_SEP_RE.split(raw_home) if p]
         if len(parts) >= 2 and parts[-2].lower() in ("users", "home"):
             leaf = parts[-1].strip()
             if len(leaf) >= 3 and leaf not in names:
@@ -518,21 +549,49 @@ def _current_usernames() -> list[str]:
     return names
 
 
-def _scrub_sensitive_text(text: str) -> str:
-    """Remove host absolute paths (Windows, UNC, POSIX, MSYS, file://, tilde) and active OS usernames."""
-    sanitized = _FILE_URI_RE.sub("<path>", text)
-    sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
-    sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
-    sanitized = _UNC_FS_PATH_RE.sub("<path>", sanitized)
-    sanitized = _MSYS_PATH_RE.sub("<path>", sanitized)
-    sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
-    sanitized = _TILDE_HOME_RE.sub("<path>", sanitized)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9]){re.escape(username)}(?![A-Za-z0-9])",
+def _cached_username_pattern() -> re.Pattern[str] | None:
+    """Return a compiled combined username regex cached against the active env variables."""
+    global _USERNAME_CACHE_KEY, _USERNAME_CACHE_RE
+    env_key = (
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("HOME", ""),
+    )
+    if env_key == _USERNAME_CACHE_KEY:
+        return _USERNAME_CACHE_RE
+    names = _current_usernames()
+    if names:
+        ordered = sorted(names, key=len, reverse=True)
+        alt = "|".join(re.escape(u) for u in ordered)
+        compiled: re.Pattern[str] | None = re.compile(
+            rf"(?<![A-Za-z0-9])(?:{alt})(?![A-Za-z0-9])",
             re.IGNORECASE,
         )
-        sanitized = pattern.sub("<user>", sanitized)
+    else:
+        compiled = None
+    _USERNAME_CACHE_KEY = env_key
+    _USERNAME_CACHE_RE = compiled
+    return compiled
+
+
+def _scrub_sensitive_text(text: str) -> str:
+    """Remove host absolute paths (Windows, UNC, POSIX, MSYS, file://, tilde) and active OS usernames."""
+    if not text:
+        return text
+    sanitized = text
+    if "/" in sanitized or "\\" in sanitized:
+        sanitized = _FILE_URI_RE.sub("<path>", sanitized)
+        sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
+        sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
+        sanitized = _UNC_FS_PATH_RE.sub("<path>", sanitized)
+        sanitized = _MSYS_PATH_RE.sub("<path>", sanitized)
+        sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
+        sanitized = _TILDE_HOME_RE.sub("<path>", sanitized)
+    user_re = _cached_username_pattern()
+    if user_re is not None:
+        sanitized = user_re.sub("<user>", sanitized)
     return sanitized
 
 
@@ -594,7 +653,7 @@ def sanitize_source_label(source: str | Path | None) -> str:
         return "<unknown>"
     if stripped.startswith("~") and "/" not in stripped and "\\" not in stripped:
         return "<user>"
-    parts = [p for p in re.split(r"[/\\]+", stripped) if p]
+    parts = [p for p in _PATH_SEP_RE.split(stripped) if p]
     if not parts:
         return "<unknown>"
     base = parts[-1]
@@ -643,11 +702,17 @@ def sanitize_json_value(value: Any) -> Any:
     return value
 
 
-def sanitize_relative_path(path: Path, base_dir: Path | None) -> str:
+def sanitize_relative_path(
+    path: Path,
+    base_dir: Path | None,
+    *,
+    _resolved_base: Path | None = None,
+) -> str:
     """Return a strictly sanitized POSIX relative path under `base_dir` or basename."""
-    if base_dir is not None:
+    if base_dir is not None or _resolved_base is not None:
         try:
-            rel = path.resolve().relative_to(base_dir.resolve())
+            resolved_base = _resolved_base if _resolved_base is not None else base_dir.resolve()  # type: ignore[union-attr]
+            rel = path.resolve().relative_to(resolved_base)
             parts = [p for p in rel.parts if p not in ("", ".", "..")]
             if parts and not (len(parts[0]) == 2 and parts[0][1] == ":"):
                 return _scrub_sensitive_text("/".join(parts))
@@ -942,9 +1007,7 @@ def build_canonical_shader_summary(
                     "dword_count": shader.dword_count,
                     "instruction_count": shader.instruction_count,
                     "terminator": _scrub_sensitive_text(shader.terminator),
-                    "export_targets": sorted(
-                        {_scrub_sensitive_text(t) for t in shader.export_targets}
-                    ),
+                    "export_targets": {_scrub_sensitive_text(t) for t in shader.export_targets},
                     "occurrences": 1,
                     "paths": {safe_path},
                 }
@@ -955,10 +1018,10 @@ def build_canonical_shader_summary(
                     entry["byte_size"] = shader.byte_size
                     entry["dword_count"] = shader.dword_count
                     entry["instruction_count"] = shader.instruction_count
-                entry["export_targets"] = sorted(
-                    set(entry["export_targets"])
-                    | {_scrub_sensitive_text(t) for t in shader.export_targets}
-                )
+                if shader.export_targets:
+                    entry["export_targets"].update(
+                        _scrub_sensitive_text(t) for t in shader.export_targets
+                    )
 
     summary_rows: list[dict[str, Any]] = []
     for (_stage, _digest), entry in sorted(
@@ -973,7 +1036,7 @@ def build_canonical_shader_summary(
                 "dword_count": entry["dword_count"],
                 "instruction_count": entry["instruction_count"],
                 "terminator": entry["terminator"],
-                "export_targets": list(entry["export_targets"]),
+                "export_targets": sorted(entry["export_targets"]),
                 "occurrences": entry["occurrences"],
                 "paths": sorted(entry["paths"]),
             }
@@ -1034,7 +1097,7 @@ class FileInspectResult:
                 counts[exp.target] += 1
         return dict(sorted(counts.items()))
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self, *, _sanitize: bool = True) -> dict[str, Any]:
         sorted_shaders = sorted(self.shaders, key=_shader_hit_sort_key)
         sorted_records = sorted(self.pipeline_records, key=_pipeline_record_sort_key)
         payload: dict[str, Any] = {
@@ -1057,7 +1120,7 @@ class FileInspectResult:
             payload["file_hash_fnv1a64"] = format_hash_64(self.file_hash_fnv1a64)
         if self.error is not None:
             payload["error"] = _scrub_sensitive_text(self.error)
-        return sanitize_json_value(payload)
+        return sanitize_json_value(payload) if _sanitize else payload
 
 
 @dataclass(frozen=True)
@@ -1147,7 +1210,7 @@ class InspectReport:
                 "pipeline_record_counts": dict(sorted(self.pipeline_record_counts.items())),
                 "shader_summary": canonical_shaders,
             },
-            "files": [f.to_dict() for f in sorted_files],
+            "files": [f.to_dict(_sanitize=False) for f in sorted_files],
         }
         return sanitize_json_value(payload)
 
@@ -1159,18 +1222,7 @@ class InspectReport:
 
 def decode_exp_target(target_id: int) -> str:
     """Decode GFX10.3 `EXP` target bits `[9:4]` into a symbolic target name."""
-    tid = target_id & 0x3F
-    if 0 <= tid <= 7:
-        return f"mrt{tid}"
-    if tid == 8:
-        return "mrtz"
-    if tid == 9:
-        return "null"
-    if 12 <= tid <= 16:
-        return f"pos{tid - 12}"
-    if 32 <= tid <= 63:
-        return f"param{tid - 32}"
-    return f"unknown({tid})"
+    return _EXP_TARGET_NAMES[target_id & 0x3F]
 
 
 def decode_exp_instruction(word0: int) -> ExportInstruction | None:
@@ -1344,11 +1396,19 @@ def analyze_shader_region(
     *,
     abs_offset: int,
     terminator_word: int,
+    _words: Sequence[int] | None = None,
 ) -> Rdna2ShaderHit:
     """Decode a contiguous GFX10.3 shader region (including trailing terminator)."""
-    blob = bytes(raw_bytes)
-    dword_count = len(blob) // 4
-    words = struct.unpack(f"<{dword_count}I", blob[: dword_count * 4])
+    with memoryview(raw_bytes) as view:
+        dword_count = len(view) // 4
+        aligned_len = dword_count * 4
+        with view[:aligned_len] as shader_view:
+            words = (
+                _words
+                if _words is not None
+                else struct.unpack_from(f"<{dword_count}I", shader_view, 0)
+            )
+            digest = fnv1a_64(shader_view)
 
     body_len = max(0, dword_count - 1)
     exports: list[ExportInstruction] = []
@@ -1399,15 +1459,14 @@ def analyze_shader_region(
         valu_count=counts["valu"],
     )
     terminator_name = "s_endpgm" if terminator_word == S_ENDPGM_WORD else "s_endpgm_saved"
-    shader_bytes = blob[: dword_count * 4]
 
     return Rdna2ShaderHit(
         offset=abs_offset,
-        end_offset=abs_offset + len(shader_bytes),
-        byte_size=len(shader_bytes),
+        end_offset=abs_offset + aligned_len,
+        byte_size=aligned_len,
         dword_count=dword_count,
         instruction_count=instruction_count,
-        fnv1a_64=fnv1a_64(shader_bytes),
+        fnv1a_64=digest,
         stage=stage,
         terminator=terminator_name,
         exports=tuple(exports),
@@ -1424,8 +1483,8 @@ def analyze_shader_region(
         ds_count=counts["ds"],
         flat_count=counts["flat"],
         hash_scope="region",
-        trimmed_hash_fnv1a64=fnv1a_64(shader_bytes),
-        trimmed_byte_size=len(shader_bytes),
+        trimmed_hash_fnv1a64=digest,
+        trimmed_byte_size=aligned_len,
         terminator_count=1,
     )
 
@@ -1487,92 +1546,97 @@ def analyze_standalone_shader(
         `s_endpgm` / `s_endpgm_saved`, skipping padding words (`0x00000000`,
         `s_code_end`, `0xFFFFFFFF`, `0xCCCCCCCC`).
     """
-    blob = bytes(raw_bytes)
-    if len(blob) < 4 or _starts_with_container_magic(blob):
-        return None
+    with memoryview(raw_bytes) as view:
+        total_len = len(view)
+        if total_len < 4 or _starts_with_container_magic(view):
+            return None
 
-    dword_count = len(blob) // 4
-    words = struct.unpack(f"<{dword_count}I", blob[: dword_count * 4])
+        dword_count = total_len // 4
+        words = struct.unpack_from(f"<{dword_count}I", view, 0)
 
-    # Pass 1: locate all instruction-aligned `s_endpgm` / `s_endpgm_saved` terminators.
-    endpgm_positions: list[tuple[int, int]] = []
-    i = 0
-    while i < dword_count:
-        w0 = words[i]
-        if w0 in (S_ENDPGM_WORD, S_ENDPGM_SAVED_WORD):
-            endpgm_positions.append((i, w0))
-            i += 1
-            continue
-        if w0 in _PADDING_WORDS:
-            i += 1
-            continue
-        cat, inst_dwords = _classify_word0(w0)
-        if cat == "mimg":
-            step = inst_dwords if (i + inst_dwords <= dword_count) else (2 if i + 2 <= dword_count else 1)
-        elif cat in ("exp", "smem", "vintrp", "valu", "salu", "sopp", "vmem", "ds", "flat"):
-            step = inst_dwords if (i + inst_dwords <= dword_count) else 1
+        # Single-pass instruction/export decode + terminator tracking:
+        # Snapshot decoded metrics at each aligned terminator so only code up to
+        # the final terminator is counted (exact match with two-pass decode).
+        exports: list[ExportInstruction] = []
+        counts: dict[str, int] = {
+            "exp": 0,
+            "smem": 0,
+            "vintrp": 0,
+            "mimg": 0,
+            "valu": 0,
+            "salu": 0,
+            "sopp": 0,
+            "vmem": 0,
+            "ds": 0,
+            "flat": 0,
+        }
+        instruction_count = 0
+        terminator_count = 0
+        first_endpgm_idx = -1
+        last_endpgm_idx = -1
+        last_term_word = S_ENDPGM_WORD
+        snap_counts: dict[str, int] | None = None
+        snap_export_len = 0
+        snap_inst_count = 0
+
+        i = 0
+        while i < dword_count:
+            w0 = words[i]
+            if w0 == S_ENDPGM_WORD or w0 == S_ENDPGM_SAVED_WORD:
+                counts["sopp"] += 1
+                instruction_count += 1
+                if first_endpgm_idx < 0:
+                    first_endpgm_idx = i
+                last_endpgm_idx = i
+                last_term_word = w0
+                terminator_count += 1
+                snap_counts = counts.copy()
+                snap_export_len = len(exports)
+                snap_inst_count = instruction_count
+                i += 1
+                continue
+            if w0 in _PADDING_WORDS:
+                i += 1
+                continue
+            cat, inst_dwords = _classify_word0(w0)
+            if cat == "exp":
+                exp = decode_exp_instruction(w0)
+                if exp is not None:
+                    exports.append(exp)
+                counts["exp"] += 1
+                instruction_count += 1
+                step = 2 if (i + 2 <= dword_count) else 1
+            elif cat == "mimg":
+                counts["mimg"] += 1
+                instruction_count += 1
+                step = inst_dwords if (i + inst_dwords <= dword_count) else (2 if i + 2 <= dword_count else 1)
+            elif cat in counts:
+                counts[cat] += 1
+                instruction_count += 1
+                step = inst_dwords if (i + inst_dwords <= dword_count) else 1
+            else:
+                step = 1
+            i += step
+
+        if terminator_count == 0 or (last_endpgm_idx + 1) < min_dwords:
+            return None
+
+        assert snap_counts is not None
+        final_exports = exports[:snap_export_len]
+        counts = snap_counts
+        instruction_count = snap_inst_count
+
+        trimmed_byte_size = (first_endpgm_idx + 1) * 4
+        with view[:trimmed_byte_size] as prefix_view:
+            trimmed_hash = _fnv1a_64_update(FNV1A_64_OFFSET_BASIS, prefix_view)
+        if trimmed_byte_size < total_len:
+            with view[trimmed_byte_size:] as tail_view:
+                whole_hash = _fnv1a_64_update(trimmed_hash, tail_view)
         else:
-            step = 1
-        i += step
+            whole_hash = trimmed_hash
 
-    if not endpgm_positions:
-        return None
-
-    first_endpgm_idx, _first_term_word = endpgm_positions[0]
-    last_endpgm_idx, last_term_word = endpgm_positions[-1]
-    if (last_endpgm_idx + 1) < min_dwords:
-        return None
-
-    # Pass 2: decode all instructions & exports across `[0 .. last_endpgm_idx]`.
-    exports: list[ExportInstruction] = []
-    counts: dict[str, int] = {
-        "exp": 0,
-        "smem": 0,
-        "vintrp": 0,
-        "mimg": 0,
-        "valu": 0,
-        "salu": 0,
-        "sopp": 0,
-        "vmem": 0,
-        "ds": 0,
-        "flat": 0,
-    }
-    instruction_count = 0
-
-    i = 0
-    code_limit = last_endpgm_idx + 1
-    while i < code_limit:
-        w0 = words[i]
-        if w0 in (S_ENDPGM_WORD, S_ENDPGM_SAVED_WORD):
-            counts["sopp"] += 1
-            instruction_count += 1
-            i += 1
-            continue
-        if w0 in _PADDING_WORDS:
-            i += 1
-            continue
-        cat, inst_dwords = _classify_word0(w0)
-        if cat == "exp":
-            exp = decode_exp_instruction(w0)
-            if exp is not None:
-                exports.append(exp)
-            counts["exp"] += 1
-            instruction_count += 1
-            step = 2 if (i + 2 <= code_limit) else 1
-        elif cat == "mimg":
-            counts["mimg"] += 1
-            instruction_count += 1
-            step = inst_dwords if (i + inst_dwords <= code_limit) else (2 if i + 2 <= code_limit else 1)
-        elif cat in counts:
-            counts[cat] += 1
-            instruction_count += 1
-            step = inst_dwords if (i + inst_dwords <= code_limit) else 1
-        else:
-            step = 1
-        i += step
-
-    export_targets = tuple(sorted({e.target for e in exports}))
-    has_done_export = any(e.done for e in exports)
+    export_targets = tuple(sorted({e.target for e in final_exports}))
+    has_done_export = any(e.done for e in final_exports)
     stage = infer_shader_stage(
         export_targets=export_targets,
         exp_count=counts["exp"],
@@ -1587,9 +1651,6 @@ def analyze_standalone_shader(
             stage = filename_hint.stage
 
     terminator_name = "s_endpgm" if last_term_word == S_ENDPGM_WORD else "s_endpgm_saved"
-    whole_hash = fnv1a_64(blob)
-    trimmed_byte_size = (first_endpgm_idx + 1) * 4
-    trimmed_hash = fnv1a_64(blob[:trimmed_byte_size])
 
     filename_hash_hint = filename_hint.hash_fnv1a64 if filename_hint is not None else None
     filename_hash_matches = (
@@ -1608,14 +1669,14 @@ def analyze_standalone_shader(
 
     return Rdna2ShaderHit(
         offset=0,
-        end_offset=len(blob),
-        byte_size=len(blob),
+        end_offset=total_len,
+        byte_size=total_len,
         dword_count=dword_count,
         instruction_count=instruction_count,
         fnv1a_64=whole_hash,
         stage=stage,
         terminator=terminator_name,
-        exports=tuple(exports),
+        exports=tuple(final_exports),
         export_targets=export_targets,
         has_done_export=has_done_export,
         exp_count=counts["exp"],
@@ -1631,7 +1692,7 @@ def analyze_standalone_shader(
         hash_scope="whole_file",
         trimmed_hash_fnv1a64=trimmed_hash,
         trimmed_byte_size=trimmed_byte_size,
-        terminator_count=len(endpgm_positions),
+        terminator_count=terminator_count,
         filename_hash_hint=filename_hash_hint,
         filename_hash_matches=filename_hash_matches,
         manifest_code_identity=manifest_code_identity,
@@ -1647,19 +1708,20 @@ def analyze_standalone_shader(
 
 
 def _detect_pipeline_records_in_window(
-    window: bytes,
+    window: bytes | bytearray | mmap.mmap,
     *,
     window_file_offset: int,
     search_start: int,
     file_size: int | None,
     seen_records: set[tuple[int, str]],
     records: list[PipelineRecordHit],
+    window_end: int | None = None,
 ) -> None:
     """Detect validated AMDGPU ELF and Xbox Scarlett ACCC pipeline records."""
-    win_len = len(window)
+    win_len = len(window) if window_end is None else window_end
 
     # 1. AMDGPU 64-bit LE ELF (`\x7fELF`, class=2, data=1, ver=1, e_machine=224)
-    pos = window.find(ELF_MAGIC, search_start)
+    pos = window.find(ELF_MAGIC, search_start, win_len)
     while pos != -1:
         if pos + 64 <= win_len:
             ei_class = window[pos + 4]
@@ -1683,10 +1745,10 @@ def _detect_pipeline_records_in_window(
                                 detail=detail,
                             )
                         )
-        pos = window.find(ELF_MAGIC, pos + 1)
+        pos = window.find(ELF_MAGIC, pos + 1, win_len)
 
     # 2. Xbox Scarlett `ACCC` precompiled RDNA2 chunk (`b"ACCC"` + u32 LE size)
-    pos = window.find(ACCC_MAGIC, search_start)
+    pos = window.find(ACCC_MAGIC, search_start, win_len)
     while pos != -1:
         if pos + 8 <= win_len:
             chunk_size = struct.unpack_from("<I", window, pos + 4)[0]
@@ -1712,7 +1774,7 @@ def _detect_pipeline_records_in_window(
                                 detail="scarlett_accc",
                             )
                         )
-        pos = window.find(ACCC_MAGIC, pos + 1)
+        pos = window.find(ACCC_MAGIC, pos + 1, win_len)
 
 
 # ---------------------------------------------------------------------------
@@ -1733,7 +1795,7 @@ def _validate_chunk_params(chunk_size: int, overlap: int) -> tuple[int, int]:
 
 
 def _scan_window(
-    window: bytes,
+    window: bytes | bytearray | mmap.mmap,
     *,
     window_file_offset: int,
     search_start: int,
@@ -1746,12 +1808,15 @@ def _scan_window(
     last_shader_end: int,
     shaders: list[Rdna2ShaderHit],
     records: list[PipelineRecordHit],
+    window_end: int | None = None,
+    min_floor_override: int | None = None,
 ) -> tuple[int, bool]:
-    """Scan `window` from `search_start` onward for GFX10.3 terminators & pipeline records.
+    """Scan `window` from `search_start` to `window_end` for GFX10.3 terminators & pipeline records.
 
     Returns `(updated_last_shader_end, hit_limit_reached)`.
     """
-    if not window or search_start >= len(window):
+    win_end = len(window) if window_end is None else window_end
+    if not window or search_start >= win_end:
         return last_shader_end, False
 
     _detect_pipeline_records_in_window(
@@ -1761,6 +1826,7 @@ def _scan_window(
         file_size=file_size,
         seen_records=seen_records,
         records=records,
+        window_end=win_end,
     )
 
     if max_hits is not None and len(shaders) >= max_hits:
@@ -1772,71 +1838,147 @@ def _scan_window(
         (S_ENDPGM_BYTES, S_ENDPGM_WORD),
         (S_ENDPGM_SAVED_BYTES, S_ENDPGM_SAVED_WORD),
     ):
-        pos = window.find(needle, search_start)
+        pos = window.find(needle, search_start, win_end)
         while pos != -1:
             terminators.append((pos, word))
-            pos = window.find(needle, pos + 1)
+            pos = window.find(needle, pos + 1, win_end)
 
     if not terminators:
         return last_shader_end, False
 
     terminators.sort(key=lambda item: item[0])
     hit_limit_reached = False
+    floor_base = window_file_offset if min_floor_override is None else min_floor_override
 
-    for rel_end_pos, term_word in terminators:
-        if max_hits is not None and len(shaders) >= max_hits:
-            hit_limit_reached = True
-            break
+    with memoryview(window) as win_view:
+        for rel_end_pos, term_word in terminators:
+            if max_hits is not None and len(shaders) >= max_hits:
+                hit_limit_reached = True
+                break
 
-        abs_end_pos = window_file_offset + rel_end_pos
-        if abs_end_pos in seen_end_offsets:
-            continue
-        if abs_end_pos < last_shader_end:
-            # Overlaps an already emitted shader (can happen only on unaligned collisions).
-            continue
+            abs_end_pos = window_file_offset + rel_end_pos
+            if abs_end_pos in seen_end_offsets:
+                continue
+            if abs_end_pos < last_shader_end:
+                # Overlaps an already emitted shader (can happen only on unaligned collisions).
+                continue
 
-        # Compute aligned backward floor within this window.
-        min_abs_floor = max(window_file_offset, last_shader_end, abs_end_pos - max_shader_bytes)
-        align_delta = (abs_end_pos - min_abs_floor) % 4
-        if align_delta != 0:
-            min_abs_floor += align_delta
-        if min_abs_floor > abs_end_pos:
-            min_abs_floor = abs_end_pos
+            # Compute aligned backward floor within this window.
+            min_abs_floor = max(floor_base, last_shader_end, abs_end_pos - max_shader_bytes)
+            align_delta = (abs_end_pos - min_abs_floor) % 4
+            if align_delta != 0:
+                min_abs_floor += align_delta
+            if min_abs_floor > abs_end_pos:
+                min_abs_floor = abs_end_pos
 
-        rel_floor = min_abs_floor - window_file_offset
-        body_byte_len = rel_end_pos - rel_floor
-        body_dword_count = body_byte_len // 4
-        if body_dword_count > 0:
-            body_words = struct.unpack_from(f"<{body_dword_count}I", window, rel_floor)
-            start_word_idx = _find_shader_start_index(body_words)
-        else:
-            start_word_idx = 0
+            rel_floor = min_abs_floor - window_file_offset
+            body_byte_len = rel_end_pos - rel_floor
+            body_dword_count = body_byte_len // 4
+            if body_dword_count > 0:
+                body_words = struct.unpack_from(f"<{body_dword_count}I", window, rel_floor)
+                start_word_idx = _find_shader_start_index(body_words)
+            else:
+                body_words = ()
+                start_word_idx = 0
 
-        rel_start = rel_floor + start_word_idx * 4
-        abs_start = window_file_offset + rel_start
-        region = window[rel_start : rel_end_pos + 4]
-        dword_count = len(region) // 4
+            rel_start = rel_floor + start_word_idx * 4
+            abs_start = window_file_offset + rel_start
+            dword_count = (rel_end_pos + 4 - rel_start) // 4
 
-        seen_end_offsets.add(abs_end_pos)
+            seen_end_offsets.add(abs_end_pos)
 
-        if dword_count < min_dwords:
-            # Still advance last_shader_end so subsequent shaders do not swallow this terminator.
-            last_shader_end = max(last_shader_end, abs_end_pos + 4)
-            continue
+            if dword_count < min_dwords:
+                # Still advance last_shader_end so subsequent shaders do not swallow this terminator.
+                last_shader_end = max(last_shader_end, abs_end_pos + 4)
+                continue
 
-        hit = analyze_shader_region(
-            region,
-            abs_offset=abs_start,
-            terminator_word=term_word,
-        )
-        shaders.append(hit)
-        last_shader_end = max(last_shader_end, hit.end_offset)
+            region_words = (
+                body_words[start_word_idx:] + (term_word,)
+                if body_dword_count > 0
+                else (term_word,)
+            )
+            with win_view[rel_start : rel_end_pos + 4] as region_view:
+                hit = analyze_shader_region(
+                    region_view,
+                    abs_offset=abs_start,
+                    terminator_word=term_word,
+                    _words=region_words,
+                )
+            shaders.append(hit)
+            last_shader_end = max(last_shader_end, hit.end_offset)
 
-        if max_hits is not None and len(shaders) >= max_hits:
-            hit_limit_reached = True
-            break
+            if max_hits is not None and len(shaders) >= max_hits:
+                hit_limit_reached = True
+                break
 
     return last_shader_end, hit_limit_reached
+
+
+def _scan_direct_buffer(
+    buf: bytes | bytearray | mmap.mmap,
+    *,
+    total_len: int,
+    limit: int,
+    min_dwords: int,
+    max_shader_bytes: int,
+    max_hits: int | None,
+    chunk_size: int,
+    overlap: int,
+) -> tuple[list[Rdna2ShaderHit], list[PipelineRecordHit], int, bool]:
+    """Zero-copy windowed scan directly over `bytes`/`bytearray`/`mmap` without chunk concatenation."""
+    shaders: list[Rdna2ShaderHit] = []
+    records: list[PipelineRecordHit] = []
+    seen_end_offsets: set[int] = set()
+    seen_records: set[tuple[int, str]] = set()
+    last_shader_end = 0
+    hit_limit_reached = False
+
+    win_floor = 0
+    prev_scanned_end = 0
+    cursor = 0
+
+    while cursor < limit:
+        end = min(cursor + chunk_size, limit)
+        cursor = end
+        if end <= 0:
+            break
+
+        if prev_scanned_end == 0:
+            search_start = 0
+        else:
+            # Step back 3 bytes before the previous chunk end to catch split 4-byte magics.
+            search_start = max(win_floor, prev_scanned_end - 3)
+
+        last_shader_end, reached = _scan_window(
+            buf,
+            window_file_offset=0,
+            search_start=search_start,
+            file_size=total_len,
+            min_dwords=min_dwords,
+            max_shader_bytes=max_shader_bytes,
+            max_hits=max_hits,
+            seen_end_offsets=seen_end_offsets,
+            seen_records=seen_records,
+            last_shader_end=last_shader_end,
+            shaders=shaders,
+            records=records,
+            window_end=end,
+            min_floor_override=win_floor,
+        )
+        prev_scanned_end = end
+
+        if reached:
+            hit_limit_reached = True
+            break
+        if cursor >= limit:
+            break
+
+        if overlap > 0:
+            win_floor = max(win_floor, prev_scanned_end - overlap)
+        else:
+            win_floor = prev_scanned_end
+
+    return shaders, records, prev_scanned_end, hit_limit_reached
 
 
 def scan_bytes(
@@ -1910,66 +2052,79 @@ def scan_bytes(
                 file_hash_fnv1a64=standalone_hit.fnv1a_64,
             )
 
-    shaders: list[Rdna2ShaderHit] = []
-    records: list[PipelineRecordHit] = []
-    seen_end_offsets: set[int] = set()
-    seen_records: set[tuple[int, str]] = set()
-    last_shader_end = 0
-    hit_limit_reached = False
-
-    tail = b""
-    window_file_offset = 0
-    prev_scanned_end = 0
-    cursor = 0
-
-    while cursor < limit:
-        end = min(cursor + chunk_size, limit)
-        chunk = bytes(view[cursor:end])
-        cursor = end
-
-        window = tail + chunk if tail else chunk
-        if not window:
-            break
-
-        if prev_scanned_end == 0:
-            search_start = 0
-        else:
-            # Step back 3 bytes before the previous chunk end to catch split 4-byte magics.
-            search_start = max(0, (prev_scanned_end - 3) - window_file_offset)
-
-        last_shader_end, reached = _scan_window(
-            window,
-            window_file_offset=window_file_offset,
-            search_start=search_start,
-            file_size=total_len,
+    if isinstance(data, (bytes, bytearray, mmap.mmap)):
+        shaders, records, bytes_scanned, hit_limit_reached = _scan_direct_buffer(
+            data,
+            total_len=total_len,
+            limit=limit,
             min_dwords=min_dwords,
             max_shader_bytes=max_shader_bytes,
             max_hits=max_hits,
-            seen_end_offsets=seen_end_offsets,
-            seen_records=seen_records,
-            last_shader_end=last_shader_end,
-            shaders=shaders,
-            records=records,
+            chunk_size=chunk_size,
+            overlap=overlap,
         )
-        prev_scanned_end = window_file_offset + len(window)
+    else:
+        shaders = []
+        records = []
+        seen_end_offsets: set[int] = set()
+        seen_records: set[tuple[int, str]] = set()
+        last_shader_end = 0
+        hit_limit_reached = False
 
-        if reached:
-            hit_limit_reached = True
-            break
-        if cursor >= limit:
-            break
+        tail = b""
+        window_file_offset = 0
+        prev_scanned_end = 0
+        cursor = 0
 
-        if overlap > 0 and len(window) > overlap:
-            keep = overlap
-            tail = window[-keep:]
-            window_file_offset = prev_scanned_end - keep
-        elif overlap > 0:
-            tail = window
-        else:
-            tail = b""
-            window_file_offset = prev_scanned_end
+        while cursor < limit:
+            end = min(cursor + chunk_size, limit)
+            chunk = bytes(view[cursor:end])
+            cursor = end
 
-    bytes_scanned = prev_scanned_end
+            window = tail + chunk if tail else chunk
+            if not window:
+                break
+
+            if prev_scanned_end == 0:
+                search_start = 0
+            else:
+                # Step back 3 bytes before the previous chunk end to catch split 4-byte magics.
+                search_start = max(0, (prev_scanned_end - 3) - window_file_offset)
+
+            last_shader_end, reached = _scan_window(
+                window,
+                window_file_offset=window_file_offset,
+                search_start=search_start,
+                file_size=total_len,
+                min_dwords=min_dwords,
+                max_shader_bytes=max_shader_bytes,
+                max_hits=max_hits,
+                seen_end_offsets=seen_end_offsets,
+                seen_records=seen_records,
+                last_shader_end=last_shader_end,
+                shaders=shaders,
+                records=records,
+            )
+            prev_scanned_end = window_file_offset + len(window)
+
+            if reached:
+                hit_limit_reached = True
+                break
+            if cursor >= limit:
+                break
+
+            if overlap > 0 and len(window) > overlap:
+                keep = overlap
+                tail = window[-keep:]
+                window_file_offset = prev_scanned_end - keep
+            elif overlap > 0:
+                tail = window
+            else:
+                tail = b""
+                window_file_offset = prev_scanned_end
+
+        bytes_scanned = prev_scanned_end
+    view.release()
     shaders.sort(key=_shader_hit_sort_key)
     records.sort(key=_pipeline_record_sort_key)
     return FileInspectResult(
@@ -1996,6 +2151,7 @@ def scan_file(
     overlap: int = DEFAULT_OVERLAP_BYTES,
     whole_file: bool | None = None,
     manifest_hint: ManifestStageHint | None = None,
+    _rel_label: str | None = None,
 ) -> FileInspectResult:
     """Stream-scan a single file on disk in bounded memory (`chunk_size + overlap`).
 
@@ -2025,7 +2181,7 @@ def scan_file(
         raise ValueError(f"max_shader_bytes must be >= 4, got {max_shader_bytes!r}")
 
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
-    rel_label = sanitize_relative_path(file_path, base_dir)
+    rel_label = _rel_label if _rel_label is not None else sanitize_relative_path(file_path, base_dir)
 
     try:
         file_size = file_path.stat().st_size
@@ -2044,108 +2200,238 @@ def scan_file(
     if resolved_manifest_hint is None and base_dir is None and has_standalone_ext:
         resolved_manifest_hint = _find_manifest_hint_for_file(file_path)
 
+    if file_size == 0:
+        return FileInspectResult(
+            path=rel_label,
+            file_size=0,
+            bytes_scanned=0,
+            truncated=False,
+            hit_limit_reached=False,
+            unaligned_tail_bytes=0,
+            shaders=(),
+            pipeline_records=(),
+            hash_scope="region",
+        )
+
     # Fast path for explicitly requested whole-file mode or manifest-verified native stages.
     whole_file_cap = max(max_shader_bytes, STANDALONE_MANIFEST_MAX_SHADER_BYTES)
-    if (
-        whole_file is True or (whole_file is None and resolved_manifest_hint is not None)
-    ) and (max_bytes is None or max_bytes >= file_size) and (min_dwords * 4 <= file_size <= whole_file_cap):
-        try:
-            raw_bytes = file_path.read_bytes()
-        except OSError as exc:
-            return FileInspectResult(
-                path=rel_label,
-                file_size=file_size,
-                bytes_scanned=0,
-                truncated=file_size > 0,
-                error=sanitize_error_message(file_path, exc),
-            )
-        standalone_hit = analyze_standalone_shader(
-            raw_bytes,
-            min_dwords=min_dwords,
-            filename_hint=filename_hint,
-            manifest_hint=resolved_manifest_hint,
-        )
-        if standalone_hit is not None:
-            return FileInspectResult(
-                path=rel_label,
-                file_size=file_size,
-                bytes_scanned=len(raw_bytes),
-                truncated=False,
-                hit_limit_reached=False,
-                unaligned_tail_bytes=len(raw_bytes) % 4,
-                shaders=(standalone_hit,),
-                pipeline_records=(),
-                hash_scope="whole_file",
-                file_hash_fnv1a64=standalone_hit.fnv1a_64,
-            )
+    try_fast_whole_file = (
+        (whole_file is True or (whole_file is None and resolved_manifest_hint is not None))
+        and (max_bytes is None or max_bytes >= file_size)
+        and (min_dwords * 4 <= file_size <= whole_file_cap)
+    )
 
     shaders: list[Rdna2ShaderHit] = []
     records: list[PipelineRecordHit] = []
-    seen_end_offsets: set[int] = set()
-    seen_records: set[tuple[int, str]] = set()
-    last_shader_end = 0
     hit_limit_reached = False
-
     bytes_read = 0
-    tail = b""
-    window_file_offset = 0
-    prev_scanned_end = 0
+    cached_single_chunk: bytes | None = None
 
     try:
         with file_path.open("rb") as fp:
-            while True:
-                if max_bytes is not None:
-                    remaining = max_bytes - bytes_read
-                    if remaining <= 0:
+            mm: mmap.mmap | None = None
+            try:
+                mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
+            except (OSError, ValueError):
+                mm = None
+
+            if mm is not None:
+                try:
+                    if try_fast_whole_file:
+                        standalone_hit = analyze_standalone_shader(
+                            mm,
+                            min_dwords=min_dwords,
+                            filename_hint=filename_hint,
+                            manifest_hint=resolved_manifest_hint,
+                        )
+                        if standalone_hit is not None:
+                            return FileInspectResult(
+                                path=rel_label,
+                                file_size=file_size,
+                                bytes_scanned=file_size,
+                                truncated=False,
+                                hit_limit_reached=False,
+                                unaligned_tail_bytes=file_size % 4,
+                                shaders=(standalone_hit,),
+                                pipeline_records=(),
+                                hash_scope="whole_file",
+                                file_hash_fnv1a64=standalone_hit.fnv1a_64,
+                            )
+
+                    limit = file_size if max_bytes is None else min(file_size, max_bytes)
+                    shaders, records, bytes_read, hit_limit_reached = _scan_direct_buffer(
+                        mm,
+                        total_len=file_size,
+                        limit=limit,
+                        min_dwords=min_dwords,
+                        max_shader_bytes=max_shader_bytes,
+                        max_hits=max_hits,
+                        chunk_size=chunk_size,
+                        overlap=overlap,
+                    )
+
+                    truncated = file_size > bytes_read
+                    if (
+                        whole_file is None
+                        and has_standalone_ext
+                        and not truncated
+                        and not hit_limit_reached
+                        and not records
+                        and shaders
+                        and file_size <= max_shader_bytes
+                        and shaders[0].offset == 0
+                        and (
+                            filename_hint.hash_fnv1a64 is not None
+                            or len(shaders) == 1
+                            or _is_standalone_multi_endpgm_stage(shaders)
+                        )
+                        and not _starts_with_container_magic(mm)
+                    ):
+                        standalone_hit = analyze_standalone_shader(
+                            mm,
+                            min_dwords=min_dwords,
+                            filename_hint=filename_hint,
+                            manifest_hint=resolved_manifest_hint,
+                        )
+                        if standalone_hit is not None:
+                            return FileInspectResult(
+                                path=rel_label,
+                                file_size=file_size,
+                                bytes_scanned=bytes_read,
+                                truncated=False,
+                                hit_limit_reached=False,
+                                unaligned_tail_bytes=bytes_read % 4,
+                                shaders=(standalone_hit,),
+                                pipeline_records=(),
+                                hash_scope="whole_file",
+                                file_hash_fnv1a64=standalone_hit.fnv1a_64,
+                            )
+                finally:
+                    mm.close()
+            else:
+                if try_fast_whole_file:
+                    raw_bytes = fp.read()
+                    standalone_hit = analyze_standalone_shader(
+                        raw_bytes,
+                        min_dwords=min_dwords,
+                        filename_hint=filename_hint,
+                        manifest_hint=resolved_manifest_hint,
+                    )
+                    if standalone_hit is not None:
+                        return FileInspectResult(
+                            path=rel_label,
+                            file_size=file_size,
+                            bytes_scanned=len(raw_bytes),
+                            truncated=False,
+                            hit_limit_reached=False,
+                            unaligned_tail_bytes=len(raw_bytes) % 4,
+                            shaders=(standalone_hit,),
+                            pipeline_records=(),
+                            hash_scope="whole_file",
+                            file_hash_fnv1a64=standalone_hit.fnv1a_64,
+                        )
+                    fp.seek(0)
+
+                seen_end_offsets: set[int] = set()
+                seen_records: set[tuple[int, str]] = set()
+                last_shader_end = 0
+                tail = b""
+                window_file_offset = 0
+                prev_scanned_end = 0
+
+                while True:
+                    if max_bytes is not None:
+                        remaining = max_bytes - bytes_read
+                        if remaining <= 0:
+                            break
+                        to_read = min(chunk_size, remaining)
+                    else:
+                        to_read = chunk_size
+
+                    chunk = fp.read(to_read)
+                    if not chunk:
                         break
-                    to_read = min(chunk_size, remaining)
-                else:
-                    to_read = chunk_size
+                    bytes_read += len(chunk)
 
-                chunk = fp.read(to_read)
-                if not chunk:
-                    break
-                bytes_read += len(chunk)
+                    window = tail + chunk if tail else chunk
+                    if window_file_offset == 0 and len(window) == file_size:
+                        cached_single_chunk = window
+                    if prev_scanned_end == 0:
+                        search_start = 0
+                    else:
+                        search_start = max(0, (prev_scanned_end - 3) - window_file_offset)
 
-                window = tail + chunk if tail else chunk
-                if prev_scanned_end == 0:
-                    search_start = 0
-                else:
-                    search_start = max(0, (prev_scanned_end - 3) - window_file_offset)
+                    last_shader_end, reached = _scan_window(
+                        window,
+                        window_file_offset=window_file_offset,
+                        search_start=search_start,
+                        file_size=file_size,
+                        min_dwords=min_dwords,
+                        max_shader_bytes=max_shader_bytes,
+                        max_hits=max_hits,
+                        seen_end_offsets=seen_end_offsets,
+                        seen_records=seen_records,
+                        last_shader_end=last_shader_end,
+                        shaders=shaders,
+                        records=records,
+                    )
+                    prev_scanned_end = window_file_offset + len(window)
 
-                last_shader_end, reached = _scan_window(
-                    window,
-                    window_file_offset=window_file_offset,
-                    search_start=search_start,
-                    file_size=file_size,
-                    min_dwords=min_dwords,
-                    max_shader_bytes=max_shader_bytes,
-                    max_hits=max_hits,
-                    seen_end_offsets=seen_end_offsets,
-                    seen_records=seen_records,
-                    last_shader_end=last_shader_end,
-                    shaders=shaders,
-                    records=records,
-                )
-                prev_scanned_end = window_file_offset + len(window)
+                    if reached:
+                        hit_limit_reached = True
+                        break
 
-                if reached:
-                    hit_limit_reached = True
-                    break
+                    reached_byte_limit = max_bytes is not None and bytes_read >= max_bytes
+                    eof = len(chunk) < to_read
+                    if eof or reached_byte_limit:
+                        break
 
-                reached_byte_limit = max_bytes is not None and bytes_read >= max_bytes
-                eof = len(chunk) < to_read
-                if eof or reached_byte_limit:
-                    break
+                    if overlap > 0 and len(window) > overlap:
+                        tail = window[-overlap:]
+                        window_file_offset = prev_scanned_end - overlap
+                    elif overlap > 0:
+                        tail = window
+                    else:
+                        tail = b""
+                        window_file_offset = prev_scanned_end
 
-                if overlap > 0 and len(window) > overlap:
-                    tail = window[-overlap:]
-                    window_file_offset = prev_scanned_end - overlap
-                elif overlap > 0:
-                    tail = window
-                else:
-                    tail = b""
-                    window_file_offset = prev_scanned_end
+                truncated = file_size > bytes_read
+                if (
+                    whole_file is None
+                    and has_standalone_ext
+                    and not truncated
+                    and not hit_limit_reached
+                    and not records
+                    and shaders
+                    and file_size <= max_shader_bytes
+                    and shaders[0].offset == 0
+                    and (
+                        filename_hint.hash_fnv1a64 is not None
+                        or len(shaders) == 1
+                        or _is_standalone_multi_endpgm_stage(shaders)
+                    )
+                ):
+                    raw_bytes = cached_single_chunk if cached_single_chunk is not None else file_path.read_bytes()
+                    if raw_bytes and not _starts_with_container_magic(raw_bytes):
+                        standalone_hit = analyze_standalone_shader(
+                            raw_bytes,
+                            min_dwords=min_dwords,
+                            filename_hint=filename_hint,
+                            manifest_hint=resolved_manifest_hint,
+                        )
+                        if standalone_hit is not None:
+                            return FileInspectResult(
+                                path=rel_label,
+                                file_size=file_size,
+                                bytes_scanned=bytes_read,
+                                truncated=False,
+                                hit_limit_reached=False,
+                                unaligned_tail_bytes=bytes_read % 4,
+                                shaders=(standalone_hit,),
+                                pipeline_records=(),
+                                hash_scope="whole_file",
+                                file_hash_fnv1a64=standalone_hit.fnv1a_64,
+                            )
     except OSError as exc:
         return FileInspectResult(
             path=rel_label,
@@ -2160,47 +2446,6 @@ def scan_file(
         )
 
     truncated = file_size > bytes_read
-    # Auto-promote standalone native RDNA2 stage files to whole-file FNV-1a 64 identity.
-    if (
-        whole_file is None
-        and has_standalone_ext
-        and not truncated
-        and not hit_limit_reached
-        and not records
-        and shaders
-        and file_size <= max_shader_bytes
-        and shaders[0].offset == 0
-        and (
-            filename_hint.hash_fnv1a64 is not None
-            or len(shaders) == 1
-            or _is_standalone_multi_endpgm_stage(shaders)
-        )
-    ):
-        try:
-            raw_bytes = file_path.read_bytes()
-        except OSError:
-            raw_bytes = b""
-        if raw_bytes and not _starts_with_container_magic(raw_bytes):
-            standalone_hit = analyze_standalone_shader(
-                raw_bytes,
-                min_dwords=min_dwords,
-                filename_hint=filename_hint,
-                manifest_hint=resolved_manifest_hint,
-            )
-            if standalone_hit is not None:
-                return FileInspectResult(
-                    path=rel_label,
-                    file_size=file_size,
-                    bytes_scanned=bytes_read,
-                    truncated=False,
-                    hit_limit_reached=False,
-                    unaligned_tail_bytes=bytes_read % 4,
-                    shaders=(standalone_hit,),
-                    pipeline_records=(),
-                    hash_scope="whole_file",
-                    file_hash_fnv1a64=standalone_hit.fnv1a_64,
-                )
-
     shaders.sort(key=_shader_hit_sort_key)
     records.sort(key=_pipeline_record_sort_key)
     return FileInspectResult(
@@ -2369,21 +2614,24 @@ def scan_directory(
     chunk_size, overlap = _validate_chunk_params(chunk_size, overlap)
     label = sanitize_source_label(target_label if target_label is not None else root)
     manifest_ctx = _find_manifest_for_directory(root)
+    resolved_root = root.resolve()
 
-    discovered: list[Path] = []
+    discovered_items: list[tuple[str, Path]] = []
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames.sort()
         filenames.sort()
         base = Path(dirpath)
         for fname in filenames:
-            discovered.append(base / fname)
-    discovered.sort(key=lambda p: sanitize_relative_path(p, root))
+            fpath = base / fname
+            rel_label = sanitize_relative_path(fpath, root, _resolved_base=resolved_root)
+            discovered_items.append((rel_label, fpath))
+    discovered_items.sort(key=lambda item: item[0])
 
     all_results: list[FileInspectResult] = []
     total_hits = 0
     hit_limit_reached = False
 
-    for fpath in discovered:
+    for rel_label, fpath in discovered_items:
         if max_hits is not None and total_hits >= max_hits:
             hit_limit_reached = True
             break
@@ -2400,6 +2648,7 @@ def scan_directory(
             overlap=overlap,
             whole_file=whole_file,
             manifest_hint=file_manifest_hint,
+            _rel_label=rel_label,
         )
         all_results.append(res)
         total_hits += len(res.shaders)
@@ -2483,7 +2732,7 @@ def _escape_md_cell(text: str) -> str:
 
 def render_json(report: InspectReport) -> str:
     """Render a strictly sanitized deterministic JSON report (zero raw shader bytes)."""
-    payload = sanitize_json_value(report.to_dict())
+    payload = report.to_dict()
     return json.dumps(payload, indent=2, allow_nan=False) + "\n"
 
 

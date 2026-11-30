@@ -87,7 +87,13 @@ impl FunctionLifter<'_> {
         self.emit(&format!(
             "br i1 {taken}, label %{UNWIND_LABEL}, label %{next}, {UNLIKELY}"
         ));
+        // `after_call` has this block as its sole predecessor, so immutable pure SSA definitions
+        // in `cse` and `affine_cse` strictly dominate it (mirroring `cold_trap_branch`).
+        let cse = std::mem::take(&mut self.cse);
+        let affine_cse = std::mem::take(&mut self.affine_cse);
         self.start_block(&next);
+        self.cse = cse;
+        self.affine_cse = affine_cse;
         self.unwind_sites += 1;
     }
 

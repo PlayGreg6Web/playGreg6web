@@ -1414,6 +1414,120 @@ int benchmark_wmapro(int argc, char** argv) {
     return g_failures == 0 ? 0 : 1;
 }
 
+void test_xma_zero_alloc_hotpath_and_bit_parity() {
+    // 1. read_frame_into() across all 8 bit alignments & multi-packet spans: exact bit parity
+    //    and zero heap reallocations once the reusable Frame buffer is warmed up.
+    const std::vector<uint32_t> lengths = {
+        33u, 101u, 203u, 507u, 1111u, 2049u, 4099u, 3001u, 1503u, 777u, 255u, 64u, 513u,
+    };
+    const Stream s = build(lengths, 7, {0, 1, 3, 4, 6});
+    x::Frame reused;
+    reused.bits.reserve(4096u);
+    const uint8_t* const stable_buf = reused.bits.data();
+    const size_t stable_cap = reused.bits.capacity();
+
+    uint32_t pos = 0u;
+    for (uint32_t i = 0u; i < lengths.size(); ++i) {
+        CHECK(x::read_frame_into(s.data.data(), s.packets, pos, reused));
+        CHECK(reused.complete);
+        CHECK(reused.length == lengths[i]);
+        CHECK(reused.start == s.starts[i]);
+        CHECK(frame_bits_match(reused, i));
+        // Exact same bit buffer as one-shot read_frame().
+        const auto ref = x::read_frame(s.data.data(), s.packets, pos);
+        CHECK(ref.has_value() && ref->bits == reused.bits && ref->next == reused.next &&
+              ref->has_next == reused.has_next && ref->end == reused.end);
+        // Zero reallocation in steady state.
+        CHECK(reused.bits.data() == stable_buf);
+        CHECK(reused.bits.capacity() == stable_cap);
+        if (i + 1u < lengths.size()) {
+            CHECK(reused.has_next);
+            pos = reused.next;
+        } else {
+            CHECK(!reused.has_next);
+        }
+    }
+
+    // 2. PcmQueue wrap-around byte parity across 500 alternating push/pop cycles.
+    x::PcmQueue q;
+    std::vector<int16_t> expected;
+    std::vector<int16_t> actual;
+    int16_t seq = -20000;
+    for (uint32_t iter = 0; iter < 500u; ++iter) {
+        const size_t push_n = 100u + (iter * 73u) % 600u;
+        std::vector<int16_t> in(push_n);
+        for (size_t k = 0; k < push_n; ++k) {
+            in[k] = (k == 0 && iter == 17) ? INT16_MIN : seq++;
+        }
+        q.push_range(in.data(), in.size());
+        expected.insert(expected.end(), in.begin(), in.end());
+        while (q.size() >= x::kBlockSamples) {
+            int16_t block[x::kBlockSamples];
+            const size_t got = q.pop_padded(block, x::kBlockSamples);
+            CHECK(got == x::kBlockSamples);
+            actual.insert(actual.end(), block, block + got);
+        }
+    }
+    if (!q.empty()) {
+        int16_t tail[x::kBlockSamples];
+        const size_t rem = q.size();
+        const size_t got = q.pop_padded(tail, x::kBlockSamples);
+        CHECK(got == rem);
+        for (size_t k = rem; k < x::kBlockSamples; ++k) {
+            CHECK(tail[k] == 0);
+        }
+        actual.insert(actual.end(), tail, tail + got);
+    }
+    CHECK(q.empty());
+    CHECK(actual == expected);
+
+    // 3. pump() hoists output-ring & input-buffer APU mappings and produces exact stereo PCM + INT16_MIN peak.
+    class EdgePeakDecoder final : public x::FrameDecoder {
+    public:
+        bool decode(const x::Frame&, uint32_t channels, uint32_t, int16_t* pcm) override {
+            for (uint32_t i = 0; i < x::kFrameSamples; ++i) {
+                for (uint32_t c = 0; c < channels; ++c) {
+                    if (frame_ == 0 && i == 3 && c == 1) {
+                        pcm[i * channels + c] = INT16_MIN;
+                    } else {
+                        pcm[i * channels + c] = static_cast<int16_t>((frame_ * 31u + i + c * 7u) & 0x3FFFu);
+                    }
+                }
+            }
+            ++frame_;
+            return true;
+        }
+    private:
+        uint32_t frame_ = 0;
+    };
+
+    const Stream s2 = build({1200u, 1200u, 1200u, 1200u}, 1);
+    std::vector<uint8_t> out(16u * x::kBlockBytes, 0xCCu);
+    uint32_t w[x::kContextWords] = {};
+    w[0] = s2.packets | (1u << 20) | (16u << 22);       // buf0 valid, 16-block output ring
+    w[1] = (3u << 27) | (1u << 29) | (1u << 31);        // 48 kHz, stereo, writable
+    w[5] = 0x20000000u;
+    w[7] = 0x21000000u;
+    uint32_t map_calls = 0u;
+    auto map = [&](uint32_t apu, size_t bytes) -> uint8_t* {
+        ++map_calls;
+        if (apu >= 0x20000000u && apu + bytes <= 0x20000000u + s2.data.size()) {
+            return const_cast<uint8_t*>(s2.data.data() + (apu - 0x20000000u));
+        }
+        if (apu >= 0x21000000u && apu + bytes <= 0x21000000u + out.size()) {
+            return out.data() + (apu - 0x21000000u);
+        }
+        return nullptr;
+    };
+    x::Voice v;
+    x::enable(x::Context(w), v, std::make_unique<EdgePeakDecoder>());
+    const uint32_t written = x::pump(x::Context(w), v, map);
+    CHECK(written == 16u);
+    CHECK(map_calls == 2u);  // 1 whole-ring output map + 1 hoisted input buffer map for all 16 blocks!
+    CHECK(v.stats.peak == INT16_MAX);  // abs(INT16_MIN) saturates cleanly to INT16_MAX
+    CHECK(sample_at(out, 0, 7) == INT16_MIN);  // frame 0, sample 3, channel 1
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--bench-wmapro") return benchmark_wmapro(argc, argv);
     test_wmapro_concurrent_first_decode();
@@ -1429,6 +1543,7 @@ int main(int argc, char** argv) {
     test_wmapro_stereo_decorrelation_and_pump();
     test_wmapro_malformed_fuzz_and_overflow_safety();
     test_xapu_opus_lifecycle_and_mixing();
+    test_xma_zero_alloc_hotpath_and_bit_parity();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -67,9 +67,11 @@ impl IrEmitter {
             let eff_mask = if dmask == 0 { 0xF } else { dmask };
             let comp_cnt = eff_mask.count_ones();
             let reg_cnt = if d16 { comp_cnt.div_ceil(2) } else { comp_cnt } as u8;
-            for dst_offset in 0..reg_cnt {
+            if reg_cnt > 0 {
                 let zero = self.lit_f32(0.0);
-                self.store_vgpr_offset_f32(vdata, dst_offset, zero);
+                for dst_offset in 0..reg_cnt {
+                    self.store_vgpr_offset_f32(vdata, dst_offset, zero);
+                }
             }
             return true;
         }
@@ -96,8 +98,7 @@ impl IrEmitter {
             if self.stage == ShaderStage::Vertex {
                 return false;
             }
-            let dispatch = self.inst_storage_tex_dispatches.get(&inst_idx).cloned();
-            let first_key = match &dispatch {
+            let first_key = match self.inst_storage_tex_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
                 Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
                     keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
@@ -199,97 +200,109 @@ impl IrEmitter {
                 ty: self.types.vec4_f32_ty,
                 components: comps,
             });
-            match dispatch {
-                Some(StorageDispatch::TwoWayChoice { choice_id, keys })
+            let stex_two_way = match self.inst_storage_tex_dispatches.get(&inst_idx) {
+                Some(&StorageDispatch::TwoWayChoice { choice_id, keys })
                     if self.choice_sel_locals.get(choice_id).is_some()
                         && self.storage_tex_globals.contains_key(&keys[0])
                         && self.storage_tex_globals.contains_key(&keys[1]) =>
                 {
-                    let sel_local = self.choice_sel_locals[choice_id];
-                    let sel = self.load_local(sel_local);
-                    let zero = self.lit_u32(0);
-                    let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-                    let g0 = self.storage_tex_globals[&keys[0]].0;
-                    let g1 = self.storage_tex_globals[&keys[1]].0;
-                    let img0 = self.raw_expr(Expression::GlobalVariable(g0));
-                    let img1 = self.raw_expr(Expression::GlobalVariable(g1));
-                    let mut accept = naga::Block::new();
-                    accept.push(
-                        Statement::ImageStore {
-                            image: img0,
-                            coordinate: coord,
-                            array_index,
-                            value: val,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    let mut reject = naga::Block::new();
-                    reject.push(
-                        Statement::ImageStore {
-                            image: img1,
-                            coordinate: coord,
-                            array_index,
-                            value: val,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    self.func.body.push(
-                        Statement::If {
-                            condition: cond,
-                            accept,
-                            reject,
-                        },
-                        Span::UNDEFINED,
-                    );
+                    Some((choice_id, keys))
                 }
+                _ => None,
+            };
+            let stex_bounded = match self.inst_storage_tex_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::BoundedIndexed { choice_id, keys })
-                    if self.choice_sel_locals.get(choice_id).is_some() && !keys.is_empty() =>
+                    if self.choice_sel_locals.get(*choice_id).is_some() && !keys.is_empty() =>
                 {
-                    let sel_local = self.choice_sel_locals[choice_id];
-                    let selector = self.load_local(sel_local);
-                    let mut cases = Vec::with_capacity(keys.len() + 1);
-                    for (k, key) in keys.iter().enumerate() {
-                        let mut case_body = naga::Block::new();
-                        if let Some(&(g, _)) = self.storage_tex_globals.get(key) {
-                            let img = self.raw_expr(Expression::GlobalVariable(g));
-                            case_body.push(
-                                Statement::ImageStore {
-                                    image: img,
-                                    coordinate: coord,
-                                    array_index,
-                                    value: val,
-                                },
-                                Span::UNDEFINED,
-                            );
-                        }
-                        cases.push(SwitchCase {
-                            value: SwitchValue::U32(k as u32),
-                            body: case_body,
-                            fall_through: false,
-                        });
+                    Some((*choice_id, keys.len()))
+                }
+                _ => None,
+            };
+            if let Some((choice_id, keys)) = stex_two_way {
+                let sel_local = self.choice_sel_locals[choice_id];
+                let sel = self.load_local(sel_local);
+                let zero = self.lit_u32(0);
+                let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+                let g0 = self.storage_tex_globals[&keys[0]].0;
+                let g1 = self.storage_tex_globals[&keys[1]].0;
+                let img0 = self.raw_expr(Expression::GlobalVariable(g0));
+                let img1 = self.raw_expr(Expression::GlobalVariable(g1));
+                let mut accept = naga::Block::new();
+                accept.push(
+                    Statement::ImageStore {
+                        image: img0,
+                        coordinate: coord,
+                        array_index,
+                        value: val,
+                    },
+                    Span::UNDEFINED,
+                );
+                let mut reject = naga::Block::new();
+                reject.push(
+                    Statement::ImageStore {
+                        image: img1,
+                        coordinate: coord,
+                        array_index,
+                        value: val,
+                    },
+                    Span::UNDEFINED,
+                );
+                self.func.body.push(
+                    Statement::If {
+                        condition: cond,
+                        accept,
+                        reject,
+                    },
+                    Span::UNDEFINED,
+                );
+            } else if let Some((choice_id, len)) = stex_bounded {
+                let sel_local = self.choice_sel_locals[choice_id];
+                let selector = self.load_local(sel_local);
+                let mut cases = Vec::with_capacity(len + 1);
+                for k in 0..len {
+                    let key = match &self.inst_storage_tex_dispatches[&inst_idx] {
+                        StorageDispatch::BoundedIndexed { keys, .. } => keys[k],
+                        _ => unreachable!(),
+                    };
+                    let mut case_body = naga::Block::new();
+                    if let Some(&(g, _)) = self.storage_tex_globals.get(&key) {
+                        let img = self.raw_expr(Expression::GlobalVariable(g));
+                        case_body.push(
+                            Statement::ImageStore {
+                                image: img,
+                                coordinate: coord,
+                                array_index,
+                                value: val,
+                            },
+                            Span::UNDEFINED,
+                        );
                     }
                     cases.push(SwitchCase {
-                        value: SwitchValue::Default,
-                        body: naga::Block::new(),
+                        value: SwitchValue::U32(k as u32),
+                        body: case_body,
                         fall_through: false,
                     });
-                    self.func.body.push(
-                        Statement::Switch { selector, cases },
-                        Span::UNDEFINED,
-                    );
                 }
-                _ => {
-                    let image = self.raw_expr(Expression::GlobalVariable(uav_tex_global));
-                    self.func.body.push(
-                        Statement::ImageStore {
-                            image,
-                            coordinate: coord,
-                            array_index,
-                            value: val,
-                        },
-                        Span::UNDEFINED,
-                    );
-                }
+                cases.push(SwitchCase {
+                    value: SwitchValue::Default,
+                    body: naga::Block::new(),
+                    fall_through: false,
+                });
+                self.func.body.push(
+                    Statement::Switch { selector, cases },
+                    Span::UNDEFINED,
+                );
+            } else {
+                let image = self.raw_expr(Expression::GlobalVariable(uav_tex_global));
+                self.func.body.push(
+                    Statement::ImageStore {
+                        image,
+                        coordinate: coord,
+                        array_index,
+                        value: val,
+                    },
+                    Span::UNDEFINED,
+                );
             }
             return true;
         }
@@ -859,13 +872,13 @@ impl IrEmitter {
 
     // -- EXP (Vertex position/param & Pixel MRT/depth exports) --
 
-    pub(super) fn build_export_vec4(
+    pub(super) fn build_export_components(
         &mut self,
         en: u8,
         compr: bool,
         vsrc: [u8; 4],
         default_w: f32,
-    ) -> Handle<Expression> {
+    ) -> [Handle<Expression>; 4] {
         if compr {
             // GFX10.3 compressed EXP (`compr = 1`): `en[0]` enables both R and G packed as fp16x2
             // in `vsrc[0]`; `en[2]` enables both B and A packed as fp16x2 in `vsrc[1]`.
@@ -890,7 +903,8 @@ impl IrEmitter {
                 });
                 (c0, c1)
             } else {
-                (self.lit_f32(0.0), self.lit_f32(0.0))
+                let z = self.lit_f32(0.0);
+                (z, z)
             };
             let (c2, c3) = if (en & 0b0100) != 0 {
                 let vf = self.load_vgpr_f32(vsrc[1]);
@@ -914,24 +928,44 @@ impl IrEmitter {
             } else {
                 (self.lit_f32(0.0), self.lit_f32(default_w))
             };
-            self.emit_expr(Expression::Compose {
-                ty: self.types.vec4_f32_ty,
-                components: vec![c0, c1, c2, c3],
-            })
+            [c0, c1, c2, c3]
         } else {
-            let mut comps = Vec::with_capacity(4);
-            for i in 0..4usize {
-                if (en & (1 << i)) != 0 {
-                    comps.push(self.load_vgpr_f32(vsrc[i]));
-                } else {
-                    comps.push(self.lit_f32(if i == 3 { default_w } else { 0.0 }));
-                }
-            }
-            self.emit_expr(Expression::Compose {
-                ty: self.types.vec4_f32_ty,
-                components: comps,
-            })
+            let c0 = if (en & 1) != 0 {
+                self.load_vgpr_f32(vsrc[0])
+            } else {
+                self.lit_f32(0.0)
+            };
+            let c1 = if (en & 2) != 0 {
+                self.load_vgpr_f32(vsrc[1])
+            } else {
+                self.lit_f32(0.0)
+            };
+            let c2 = if (en & 4) != 0 {
+                self.load_vgpr_f32(vsrc[2])
+            } else {
+                self.lit_f32(0.0)
+            };
+            let c3 = if (en & 8) != 0 {
+                self.load_vgpr_f32(vsrc[3])
+            } else {
+                self.lit_f32(default_w)
+            };
+            [c0, c1, c2, c3]
         }
+    }
+
+    pub(super) fn build_export_vec4(
+        &mut self,
+        en: u8,
+        compr: bool,
+        vsrc: [u8; 4],
+        default_w: f32,
+    ) -> Handle<Expression> {
+        let [c0, c1, c2, c3] = self.build_export_components(en, compr, vsrc, default_w);
+        self.emit_expr(Expression::Compose {
+            ty: self.types.vec4_f32_ty,
+            components: vec![c0, c1, c2, c3],
+        })
     }
 
     pub(super) fn build_export_vec4_typed(
@@ -994,33 +1028,34 @@ impl IrEmitter {
                 if compr {
                     // GFX10.3 `SPI_SHADER_COL_FORMAT = SINT16_ABGR` compressed export:
                     // `en[0]` packs signed (R, G) as i16x2 in `vsrc[0]`; `en[2]` packs (B, A) in `vsrc[1]`.
+                    let sh16 = if (en & 0b0101) != 0 {
+                        Some(self.lit_u32(16))
+                    } else {
+                        None
+                    };
                     let (c0, c1) = if (en & 0b0001) != 0 {
                         let vf = self.load_vgpr_f32(vsrc[0]);
-                        let vu = self.bitcast_f32_to_u32(vf);
-                        let vi = self.bitcast_u32_to_i32(vu);
-                        let sh16_l = self.lit_u32(16);
-                        let sh16_r = self.lit_u32(16);
-                        let sh16_hi = self.lit_u32(16);
-                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh16_l);
-                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16_r);
-                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh16_hi);
+                        let vi = self.bitcast_f32_to_i32(vf);
+                        let sh = sh16.unwrap();
+                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh);
+                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh);
                         (lo, hi)
                     } else {
-                        (self.lit_i32(0), self.lit_i32(0))
+                        let z = self.lit_i32(0);
+                        (z, z)
                     };
                     let (c2, c3) = if (en & 0b0100) != 0 {
                         let vf = self.load_vgpr_f32(vsrc[1]);
-                        let vu = self.bitcast_f32_to_u32(vf);
-                        let vi = self.bitcast_u32_to_i32(vu);
-                        let sh16_l = self.lit_u32(16);
-                        let sh16_r = self.lit_u32(16);
-                        let sh16_hi = self.lit_u32(16);
-                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh16_l);
-                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh16_r);
-                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh16_hi);
+                        let vi = self.bitcast_f32_to_i32(vf);
+                        let sh = sh16.unwrap();
+                        let lo_shl = self.emit_bin(BinaryOperator::ShiftLeft, vi, sh);
+                        let lo = self.emit_bin(BinaryOperator::ShiftRight, lo_shl, sh);
+                        let hi = self.emit_bin(BinaryOperator::ShiftRight, vi, sh);
                         (lo, hi)
                     } else {
-                        (self.lit_i32(0), self.lit_i32(0))
+                        let z = self.lit_i32(0);
+                        (z, z)
                     };
                     self.emit_expr(Expression::Compose {
                         ty: self.types.vec4_i32_ty,
@@ -1031,8 +1066,7 @@ impl IrEmitter {
                     for (i, &src_reg) in vsrc.iter().enumerate() {
                         if (en & (1 << i)) != 0 {
                             let vf = self.load_vgpr_f32(src_reg);
-                            let vu = self.bitcast_f32_to_u32(vf);
-                            comps.push(self.bitcast_u32_to_i32(vu));
+                            comps.push(self.bitcast_f32_to_i32(vf));
                         } else {
                             comps.push(self.lit_i32(0));
                         }
@@ -1065,13 +1099,12 @@ impl IrEmitter {
         (rec, rec_ok)
     }
 
-    pub(super) fn emit_mesh_store_u32(
+    pub(super) fn emit_mesh_store_u32_ptr(
         &mut self,
-        ms_global: Handle<GlobalVariable>,
+        buf_ptr: Handle<Expression>,
         index: Handle<Expression>,
         value: Handle<Expression>,
     ) {
-        let buf_ptr = self.raw_expr(Expression::GlobalVariable(ms_global));
         let elem_ptr = self.emit_expr(Expression::Access {
             base: buf_ptr,
             index,
@@ -1080,6 +1113,16 @@ impl IrEmitter {
             pointer: elem_ptr,
             value,
         });
+    }
+
+    pub(super) fn emit_mesh_store_u32(
+        &mut self,
+        ms_global: Handle<GlobalVariable>,
+        index: Handle<Expression>,
+        value: Handle<Expression>,
+    ) {
+        let buf_ptr = self.raw_expr(Expression::GlobalVariable(ms_global));
+        self.emit_mesh_store_u32_ptr(buf_ptr, index, value);
     }
 
     pub(super) fn mesh_lane_write_guard(
@@ -1133,25 +1176,26 @@ impl IrEmitter {
             return match target {
                 Rdna2ExportTarget::Null | Rdna2ExportTarget::Pos(1..=4) => true,
                 Rdna2ExportTarget::Pos(0) => {
-                    let val = self.build_export_vec4(en, compr, vsrc, 1.0);
+                    let comps = self.build_export_components(en, compr, vsrc, 1.0);
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
                     let (vert_idx, cond) =
                         self.mesh_lane_write_guard(layout.max_vertices, rec_ok);
                     let accept = self.lower_nested(|s| {
+                        let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
                         let c4 = s.lit_u32(4);
                         let vwords = s.lit_u32(layout.vertex_words);
                         let voff = s.emit_bin(BinaryOperator::Multiply, vert_idx, vwords);
                         let rec4 = s.emit_bin(BinaryOperator::Add, rec, c4);
                         let vbase = s.emit_bin(BinaryOperator::Add, rec4, voff);
-                        for c in 0..4u32 {
-                            let comp = s.emit_expr(Expression::AccessIndex {
-                                base: val,
-                                index: c,
-                            });
+                        for (c, comp) in comps.into_iter().enumerate() {
                             let bits = s.bitcast_f32_to_u32(comp);
-                            let coff = s.lit_u32(c);
-                            let idx = s.emit_bin(BinaryOperator::Add, vbase, coff);
-                            s.emit_mesh_store_u32(ms_global, idx, bits);
+                            let idx = if c == 0 {
+                                vbase
+                            } else {
+                                let coff = s.lit_u32(c as u32);
+                                s.emit_bin(BinaryOperator::Add, vbase, coff)
+                            };
+                            s.emit_mesh_store_u32_ptr(buf_ptr, idx, bits);
                         }
                     });
                     self.push_stmt(Statement::If {
@@ -1166,28 +1210,27 @@ impl IrEmitter {
                     if attr_idx >= layout.attribute_count() {
                         return true;
                     }
-                    let val = self.build_export_vec4(en, compr, vsrc, 0.0);
+                    let comps = self.build_export_components(en, compr, vsrc, 0.0);
                     let (rec, rec_ok) = self.mesh_record_base_and_ok(layout, ms_global);
                     let (vert_idx, cond) =
                         self.mesh_lane_write_guard(layout.max_vertices, rec_ok);
-                    let attr_word_off = 4 + 4 * attr_idx;
+                    let total_attr_off = 8 + 4 * attr_idx;
                     let accept = self.lower_nested(|s| {
-                        let c4 = s.lit_u32(4);
+                        let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
                         let vwords = s.lit_u32(layout.vertex_words);
                         let voff = s.emit_bin(BinaryOperator::Multiply, vert_idx, vwords);
-                        let rec4 = s.emit_bin(BinaryOperator::Add, rec, c4);
-                        let vbase = s.emit_bin(BinaryOperator::Add, rec4, voff);
-                        let aoff = s.lit_u32(attr_word_off);
-                        let abase = s.emit_bin(BinaryOperator::Add, vbase, aoff);
-                        for c in 0..4u32 {
-                            let comp = s.emit_expr(Expression::AccessIndex {
-                                base: val,
-                                index: c,
-                            });
+                        let rec_v = s.emit_bin(BinaryOperator::Add, rec, voff);
+                        let aoff = s.lit_u32(total_attr_off);
+                        let abase = s.emit_bin(BinaryOperator::Add, rec_v, aoff);
+                        for (c, comp) in comps.into_iter().enumerate() {
                             let bits = s.bitcast_f32_to_u32(comp);
-                            let coff = s.lit_u32(c);
-                            let idx = s.emit_bin(BinaryOperator::Add, abase, coff);
-                            s.emit_mesh_store_u32(ms_global, idx, bits);
+                            let idx = if c == 0 {
+                                abase
+                            } else {
+                                let coff = s.lit_u32(c as u32);
+                                s.emit_bin(BinaryOperator::Add, abase, coff)
+                            };
+                            s.emit_mesh_store_u32_ptr(buf_ptr, idx, bits);
                         }
                     });
                     self.push_stmt(Statement::If {
@@ -1208,6 +1251,7 @@ impl IrEmitter {
                     let (prim_idx, cond) =
                         self.mesh_lane_write_guard(layout.max_primitives, rec_ok);
                     let accept = self.lower_nested(|s| {
+                        let buf_ptr = s.raw_expr(Expression::GlobalVariable(ms_global));
                         let idx_base = s.lit_u32(layout.index_base_words());
                         let c3 = s.lit_u32(3);
                         let poff = s.emit_bin(BinaryOperator::Multiply, prim_idx, c3);
@@ -1222,9 +1266,13 @@ impl IrEmitter {
                         let t2 = s.emit_bin(BinaryOperator::ShiftRight, prim_word, sh20);
                         let i2 = s.emit_bin(BinaryOperator::And, t2, mask10);
                         for (c, idx_val) in [(0u32, i0), (1u32, i1), (2u32, i2)] {
-                            let coff = s.lit_u32(c);
-                            let dst = s.emit_bin(BinaryOperator::Add, pbase, coff);
-                            s.emit_mesh_store_u32(ms_global, dst, idx_val);
+                            let dst = if c == 0 {
+                                pbase
+                            } else {
+                                let coff = s.lit_u32(c);
+                                s.emit_bin(BinaryOperator::Add, pbase, coff)
+                            };
+                            s.emit_mesh_store_u32_ptr(buf_ptr, dst, idx_val);
                         }
                     });
                     self.push_stmt(Statement::If {

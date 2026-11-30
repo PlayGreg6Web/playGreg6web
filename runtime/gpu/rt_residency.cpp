@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
-#include <set>
+#include <unordered_set>
 
 #include "gpu/gfx10_descriptors.h"
 #include "gpu/rt_bvh.h"
@@ -54,7 +54,7 @@ public:
 
     void walk(uint64_t addr, uint32_t depth) {
         addr &= rt_bvh::kAddressMask;
-        if (depth > kMaxDepth || !visited_.insert(addr).second) return;
+        if (depth > kMaxDepth || !mark_visited(addr)) return;
         uint32_t h[16];
         if (!read(addr, h, sizeof h) || gpu_owned(addr, sizeof h)) {
             plan_->structures_unavailable = true;
@@ -75,23 +75,42 @@ public:
             ++plan_->bad_headers;
             return;
         }
-        std::vector<uint32_t> words;
+        uint32_t words[kInstanceChunk * 16u];
         for (uint32_t first = 0; first < count; first += kInstanceChunk) {
             const uint32_t n = std::min(kInstanceChunk, count - first);
             const uint64_t at = addr + offset + static_cast<uint64_t>(first) * 64u;
-            words.resize(static_cast<size_t>(n) * 16u);
-            if (!read(at, words.data(), words.size() * 4) || gpu_owned(at, words.size() * 4)) {
+            const size_t bytes = static_cast<size_t>(n) * 64u;
+            if (!read(at, words, bytes) || gpu_owned(at, bytes)) {
                 plan_->structures_unavailable = true;
                 return;
             }
             for (uint32_t i = 0; i < n; ++i) {
-                const rt_bvh::PackedInstanceView v = rt_bvh::unpack_instance_node(&words[i * 16]);
+                const rt_bvh::PackedInstanceView v = rt_bvh::unpack_instance_node(&words[i * 16u]);
                 if (v.blas_address != 0 && v.blas_root_node != rt_bvh::kNoChild) walk(v.blas_address, depth + 1);
             }
         }
     }
 
 private:
+    static constexpr size_t kInlineVisitedCap = 16;
+
+    bool mark_visited(uint64_t addr) {
+        if (overflow_visited_.empty()) {
+            for (size_t i = 0; i < inline_visited_count_; ++i) {
+                if (inline_visited_[i] == addr) return false;
+            }
+            if (inline_visited_count_ < kInlineVisitedCap) {
+                inline_visited_[inline_visited_count_++] = addr;
+                return true;
+            }
+            overflow_visited_.reserve(kInlineVisitedCap * 2u);
+            for (size_t i = 0; i < inline_visited_count_; ++i) {
+                overflow_visited_.insert(inline_visited_[i]);
+            }
+        }
+        return overflow_visited_.insert(addr).second;
+    }
+
     bool read(uint64_t addr, void* dst, size_t bytes) const { return in_.read_guest && in_.read_guest(addr, dst, bytes); }
     bool gpu_owned(uint64_t addr, uint64_t size) const {
         if (arena_ == nullptr || size == 0) return false;
@@ -104,7 +123,9 @@ private:
     const DispatchInputs& in_;
     const rt_arena::Arena* arena_;
     Plan* plan_;
-    std::set<uint64_t> visited_;
+    uint64_t inline_visited_[kInlineVisitedCap]{};
+    size_t inline_visited_count_ = 0;
+    std::unordered_set<uint64_t> overflow_visited_;
 };
 
 Unresolved resolve(const AddressSource& s, const DispatchInputs& in, uint64_t* addr) {
@@ -256,13 +277,21 @@ bool FaultTracker::consume(const uint32_t* words, size_t count, rt_arena::Arena&
 
     const uint32_t attempts = words[1];
     const uint32_t logged = std::min(attempts, kFaultLogEntries);
-    std::vector<uint64_t> seen;
+    uint64_t seen[kFaultLogEntries];
+    size_t seen_count = 0;
     for (uint32_t i = 0; i < logged; ++i) {
         const uint32_t v = words[2 + i];
         if (v == 0) continue;  // slot reserved but not yet visible: counted as unlogged below
         const uint64_t page = static_cast<uint64_t>(v - 1);
-        if (std::find(seen.begin(), seen.end(), page) != seen.end()) continue;
-        seen.push_back(page);
+        bool dup = false;
+        for (size_t s = 0; s < seen_count; ++s) {
+            if (seen[s] == page) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        seen[seen_count++] = page;
         if (arena.is_resident(page)) {
             ++stats_.pages_already_resident;
             continue;

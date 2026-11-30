@@ -1067,6 +1067,28 @@
         expectsGroup0,
         fallbackProfile: effectiveFallbackProfile,
       });
+      if (
+        handler.processor._diagnosticsTracker &&
+        typeof handler.processor._diagnosticsTracker.recordRenderPipeline === 'function'
+      ) {
+        const targets = descriptor.fragment && Array.isArray(descriptor.fragment.targets)
+          ? descriptor.fragment.targets
+          : null;
+        const format0 = targets && targets[0] && targets[0].format ? targets[0].format : null;
+        handler.processor._diagnosticsTracker.recordRenderPipeline(id, {
+          vsHash: (vs && (vs.requestedHash || vs.hashHex)) || null,
+          fsHash: (fs && (fs.requestedHash || fs.hashHex)) || null,
+          isRealPack,
+          isFallback,
+          fallbackProfile: effectiveFallbackProfile,
+          autoLayoutRemap: Boolean(info.autoLayoutRemap),
+          interstagePatched: Boolean(info.interstagePatched),
+          colorTargetCount: targets ? targets.length : 0,
+          format: format0,
+          hasDepth: Boolean(descriptor.depthStencil),
+          topology,
+        });
+      }
     }
     if (typeof handler.processor._invalidateSpecializedPipelinesFor === 'function') {
       handler.processor._invalidateSpecializedPipelinesFor(id);
@@ -1183,6 +1205,16 @@
       wgslBindings: info.wgslBindings,
     });
     handler.telemetry.computePipelineCount += 1;
+    if (
+      handler.processor._diagnosticsTracker &&
+      typeof handler.processor._diagnosticsTracker.recordComputePipeline === 'function'
+    ) {
+      const cs = handler.processor.shaderModules.get(info.csId) || null;
+      handler.processor._diagnosticsTracker.recordComputePipeline(id, {
+        csHash: (cs && (cs.requestedHash || cs.hashHex)) || null,
+        autoLayoutRemap: Boolean(info.autoLayoutRemap),
+      });
+    }
   }
 
   function handleV1CreateComputePipeline(handler, origHandler, view, payloadOffset) {

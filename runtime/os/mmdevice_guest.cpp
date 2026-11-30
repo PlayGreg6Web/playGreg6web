@@ -810,9 +810,9 @@ public:
             buffer = silent ? 0 : buffer_;
         }
         if (silent) {
-            g_render_silent_releases.fetch_add(1);
+            g_render_silent_releases.fetch_add(1, std::memory_order_relaxed);
         }
-        g_render_frames.fetch_add(frames);
+        g_render_frames.fetch_add(frames, std::memory_order_relaxed);
         if (frames != 0) {
             const size_t samples = static_cast<size_t>(frames) * 2;
             float stack_stereo[kRenderBufferFrames * 2];
@@ -834,7 +834,7 @@ public:
                 forward_samples(0, stereo, frames, 2);
                 const bool nonzero = any_nonzero(stereo, samples, nullptr);
                 if (nonzero) {
-                    g_render_nonzero_frames.fetch_add(frames);
+                    g_render_nonzero_frames.fetch_add(frames, std::memory_order_relaxed);
                 }
                 audio_report::windows().record(frames, nonzero);
                 audio_downmix::push_render_stereo(stereo, frames);
@@ -966,14 +966,12 @@ public:
         return kPeriodFrames;
     }
     void detach() {
-        std::lock_guard<std::mutex> lock(detached_mutex_);
-        detached_ = true;
+        detached_.store(true, std::memory_order_release);
     }
 
 private:
     std::shared_ptr<SpatialStreamGuard> guard_;
-    std::mutex detached_mutex_;
-    bool detached_ = false;
+    std::atomic<bool> detached_{false};
     uint32_t type_;
     std::atomic<bool> active_{true};
     std::atomic<bool> eos_pending_{false};
@@ -1037,17 +1035,27 @@ public:
             clock_->frames_played.store(0, std::memory_order_release);
             clock_->pending_passes.store(0, std::memory_order_release);
             updating_ = false;
+            bool deferred_any = false;
             for (auto& o : objects_) {
                 to_detach.push_back(std::move(o.object));
                 if (o.buffer != 0) {
-                    if (active_reads_ > 0) {
+                    if (active_reads_.load(std::memory_order_acquire) > 0) {
                         deferred_frees_.push_back(o.buffer);
+                        deferred_any = true;
                     } else {
                         to_free.push_back(o.buffer);
                     }
                 }
             }
             objects_.clear();
+            if (deferred_any) {
+                has_deferred_frees_.store(true, std::memory_order_seq_cst);
+                if (active_reads_.load(std::memory_order_seq_cst) == 0 && !deferred_frees_.empty()) {
+                    to_free.insert(to_free.end(), deferred_frees_.begin(), deferred_frees_.end());
+                    deferred_frees_.clear();
+                    has_deferred_frees_.store(false, std::memory_order_release);
+                }
+            }
         }
         for (auto& obj : to_detach) {
             obj->detach();
@@ -1104,16 +1112,22 @@ public:
                 }
                 o.handed_out = false;
             }
-            ++active_reads_;  // prevent guest_free() of any snapshotted buffer while we read it
+            active_reads_.fetch_add(1u, std::memory_order_acq_rel);  // prevent guest_free() while we read buffers
         }
         struct ReadGuard {
             SpatialStreamObj* self;
             ~ReadGuard() {
+                if (self->active_reads_.fetch_sub(1u, std::memory_order_seq_cst) != 1u ||
+                    !self->has_deferred_frees_.load(std::memory_order_seq_cst)) {
+                    return;
+                }
                 std::vector<uint64_t> to_free;
                 {
                     std::lock_guard<std::mutex> lock(self->mutex_);
-                    if (--self->active_reads_ == 0 && !self->deferred_frees_.empty()) {
+                    if (self->active_reads_.load(std::memory_order_acquire) == 0u &&
+                        !self->deferred_frees_.empty()) {
                         to_free.swap(self->deferred_frees_);
+                        self->has_deferred_frees_.store(false, std::memory_order_release);
                     }
                 }
                 for (uint64_t buf : to_free) {
@@ -1122,7 +1136,7 @@ public:
             }
         } read_guard{this};
         const Written* written_data = written_overflow.empty() ? written_inline.data() : written_overflow.data();
-        g_spatial_passes.fetch_add(1);
+        g_spatial_passes.fetch_add(1, std::memory_order_relaxed);
 
         std::array<uint32_t, kMaxInlineObjects> types_inline{};
         std::array<const float*, kMaxInlineObjects> ptrs_inline{};
@@ -1160,9 +1174,9 @@ public:
                         }
                     }
                     forward_samples(type, mono, kPeriodFrames, 1);
-                    g_spatial_object_buffers.fetch_add(1);
+                    g_spatial_object_buffers.fetch_add(1, std::memory_order_relaxed);
                     if (any_nonzero(mono, kPeriodFrames, trace_on ? &pass_peak : nullptr)) {
-                        g_spatial_nonzero_buffers.fetch_add(1);
+                        g_spatial_nonzero_buffers.fetch_add(1, std::memory_order_relaxed);
                         pass_nonzero = true;
                     }
                     types_data[valid_count] = type;
@@ -1173,7 +1187,7 @@ public:
             // The report's non-silent fraction and windows count spatial passes like render frames:
             // a title that only renders through static objects otherwise reports 0 frames.
             if (pass_nonzero) {
-                g_spatial_nonzero_passes.fetch_add(1);
+                g_spatial_nonzero_passes.fetch_add(1, std::memory_order_relaxed);
             }
             audio_report::windows().record(kPeriodFrames, pass_nonzero);
             if (valid_count != 0) {
@@ -1237,17 +1251,15 @@ private:
     std::shared_ptr<StreamClock> clock_;
     uint32_t mask_;
     bool updating_ = false;
-    uint32_t active_reads_ = 0;
+    std::atomic<uint32_t> active_reads_{0};
+    std::atomic<bool> has_deferred_frees_{false};
     std::vector<uint64_t> deferred_frees_;
     std::vector<Object> objects_;
 };
 
 HResult SpatialObjectObj::GetBuffer(OutPtr buffer, GuestPtr<uint32_t> length) {
-    {
-        std::lock_guard<std::mutex> lock(detached_mutex_);
-        if (detached_) {
-            return kOutOfOrder;
-        }
+    if (detached_.load(std::memory_order_acquire)) {
+        return kOutOfOrder;
     }
     std::lock_guard<std::mutex> glock(guard_->mutex);
     if (guard_->stream == nullptr) {
@@ -1385,6 +1397,7 @@ HResult SpatialStreamObj::ActivateSpatialAudioObject(uint32_t type, OutPtr out) 
             }
         }
         // Objects that reached their end of stream are done: forget them and defer/free their buffers.
+        bool deferred_any = false;
         objects_.erase(std::remove_if(objects_.begin(), objects_.end(),
                                       [&](Object& o) {
                                           if (o.object->active()) {
@@ -1392,8 +1405,9 @@ HResult SpatialStreamObj::ActivateSpatialAudioObject(uint32_t type, OutPtr out) 
                                           }
                                           to_detach.push_back(std::move(o.object));
                                           if (o.buffer != 0) {
-                                              if (active_reads_ > 0) {
+                                              if (active_reads_.load(std::memory_order_acquire) > 0) {
                                                   deferred_frees_.push_back(o.buffer);
+                                                  deferred_any = true;
                                               } else {
                                                   to_free.push_back(o.buffer);
                                               }
@@ -1401,6 +1415,14 @@ HResult SpatialStreamObj::ActivateSpatialAudioObject(uint32_t type, OutPtr out) 
                                           return true;
                                       }),
                        objects_.end());
+        if (deferred_any) {
+            has_deferred_frees_.store(true, std::memory_order_seq_cst);
+            if (active_reads_.load(std::memory_order_seq_cst) == 0 && !deferred_frees_.empty()) {
+                to_free.insert(to_free.end(), deferred_frees_.begin(), deferred_frees_.end());
+                deferred_frees_.clear();
+                has_deferred_frees_.store(false, std::memory_order_release);
+            }
+        }
         obj = com::create_object<SpatialObjectObj>(com::implements(kISpatialAudioObject), guard_, type);
         if (!obj) {
             return com::E_OUTOFMEMORY_HR;

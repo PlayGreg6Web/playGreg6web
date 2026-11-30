@@ -100,7 +100,7 @@
 //! boot turns the translated window and its XMem placement on, or refuses the program with the
 //! reason when the runtime build cannot serve the model. The default writes none of this.
 
-use super::GuestBase;
+use super::{GuestBase, TBAA_GUEST_TAG};
 
 /// Size of one translation slot (the title's 64 KiB physical page).
 pub const SLOT_BYTES: u64 = 64 << 10;
@@ -425,13 +425,14 @@ fn outlined(store: bool, bytes: u64, base: u64) -> String {
     } else {
         format!("{vty} @{name}(i64 noundef %va)")
     };
-    let access = |ptr: &str, tag: &str| {
+    let access = |ptr: &str, tag: &str, tbaa: &str| {
         if store {
-            format!("  store {vty} %v, ptr {ptr}, align 1\n  ret void\n")
+            format!("  store {vty} %v, ptr {ptr}, align 1{tbaa}\n  ret void\n")
         } else {
-            format!("  %v{tag} = load {vty}, ptr {ptr}, align 1\n  ret {vty} %v{tag}\n")
+            format!("  %v{tag} = load {vty}, ptr {ptr}, align 1{tbaa}\n  ret {vty} %v{tag}\n")
         }
     };
+    let guest_tbaa = format!(", !tbaa {TBAA_GUEST_TAG}");
     let mut out = format!("define internal {sig} unnamed_addr noinline cold #0 {{\nentry:\n");
     if bytes > 1 {
         out.push_str(&format!(
@@ -440,16 +441,20 @@ fn outlined(store: bool, bytes: u64, base: u64) -> String {
             SLOT_BYTES - bytes
         ));
     }
+    // Short-mask table byte offset `(rel >>a (SLOT_SHIFT - 3)) & -8` matches
+    // `memory_access::window_offset`, avoiding a 9-byte `i64.const` mask in wasm64 codegen.
     out.push_str(&format!(
-        "  %rel = sub i64 %va, {}\n  %idx = lshr i64 %rel, {SLOT_SHIFT}\n  %e = getelementptr i64, ptr @{WINDOW_TABLE_SYMBOL}, i64 %idx\n  %d = load i64, ptr %e, align 8\n  %h = add i64 %va, %d\n  %p = inttoptr i64 %h to ptr\n",
-        base as i64
+        "  %rel = sub i64 %va, {}\n  %sh = ashr i64 %rel, {}\n  %bo = and i64 %sh, -8\n  %e = getelementptr i8, ptr @{WINDOW_TABLE_SYMBOL}, i64 %bo\n  %d = load i64, ptr %e, align 8\n  %h = add i64 %va, %d\n  %p = inttoptr i64 %h to ptr\n",
+        base as i64,
+        SLOT_SHIFT - 3
     ));
     if store {
         // O37/R57: check-before-atomic-store mark after the store (the slow path's runtime helper
         // marks itself). On wasm64 this avoids a serializing `LOCK XCHG` whenever the slot is
         // already dirty.
         out.push_str(&format!(
-            "  store {vty} %v, ptr %p, align 1\n\
+            "  store {vty} %v, ptr %p, align 1{guest_tbaa}\n\
+             \x20 %idx = lshr i64 %rel, {SLOT_SHIFT}\n\
              \x20 %m = getelementptr i8, ptr @{WINDOW_DIRTY_SYMBOL}, i64 %idx\n\
              \x20 %cur = load atomic i8, ptr %m monotonic, align 1\n\
              \x20 %clean = icmp eq i8 %cur, 0\n\
@@ -461,7 +466,7 @@ fn outlined(store: bool, bytes: u64, base: u64) -> String {
              \x20 ret void\n"
         ));
     } else {
-        out.push_str(&access("%p", "f"));
+        out.push_str(&access("%p", "f", &guest_tbaa));
     }
     if bytes > 1 {
         out.push_str("slow:\n");
@@ -472,7 +477,7 @@ fn outlined(store: bool, bytes: u64, base: u64) -> String {
         } else {
             out.push_str(&format!(
                 "  %s = call ptr @{HELPER_GUEST_READ}(i64 %va, i64 {bytes})\n{}",
-                access("%s", "s")
+                access("%s", "s", "")
             ));
         }
     }

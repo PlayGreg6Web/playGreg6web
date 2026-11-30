@@ -88,6 +88,8 @@ BINK2_MODULE_KEY = "bink2scarlett"
 WASM_MAGIC = b"\x00asm"
 WASM_VERSION = 1
 WASM_HEADER_BYTES = 8
+_WASM_VERSION_STRUCT = struct.Struct("<I")
+_PGIM_VERSION_STRUCT = struct.Struct("<III")
 WASM_SECTION_EXPORT = 7
 WASM_EXPORT_KIND_FUNC = 0x00
 WASM_EXPORT_VALID_KINDS: frozenset[int] = frozenset({0x00, 0x01, 0x02, 0x03, 0x04})
@@ -174,6 +176,10 @@ _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes|proc|run|srv)/[^\s\"'<>|,;()\[\]]*"
 )
 
+_SANITIZE_CACHE_KEY: tuple[str, ...] | None = None
+_SANITIZE_HOME_PATTERNS: tuple[re.Pattern[str], ...] = ()
+_SANITIZE_USER_PATTERNS: tuple[re.Pattern[str], ...] = ()
+
 
 # ---------------------------------------------------------------------------
 # Cross-platform sanitization
@@ -218,27 +224,51 @@ def _home_path_variants() -> list[str]:
     return variants
 
 
+def _get_sanitize_patterns() -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    global _SANITIZE_CACHE_KEY, _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
+    env_key = (
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+        os.environ.get("HOME", ""),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("HOMEDRIVE", ""),
+        os.environ.get("HOMEPATH", ""),
+    )
+    if env_key != _SANITIZE_CACHE_KEY:
+        _SANITIZE_HOME_PATTERNS = tuple(
+            re.compile(re.escape(home_str), re.IGNORECASE)
+            for home_str in _home_path_variants()
+            if home_str
+        )
+        _SANITIZE_USER_PATTERNS = tuple(
+            re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            for username in _current_usernames()
+        )
+        _SANITIZE_CACHE_KEY = env_key
+    return _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
+
+
 def sanitize_text(raw: str | None) -> str:
     """Strip host paths, drive letters, UNC paths, POSIX roots, and active usernames."""
     if raw is None:
         return ""
     text = str(raw)
+    home_patterns, user_patterns = _get_sanitize_patterns()
     # Redact concrete home directory strings first (handles spaces in home paths).
-    for home_str in _home_path_variants():
-        if home_str:
-            text = re.sub(re.escape(home_str), "<path>", text, flags=re.IGNORECASE)
+    for home_pattern in home_patterns:
+        text = home_pattern.sub("<path>", text)
     # Strip Windows UNC/device backslash paths before normalizing separators.
     text = _UNC_BS_PATH_RE.sub("<path>", text)
     text = text.replace("\\", "/")
     text = _WINDOWS_PATH_RE.sub("<path>", text)
     text = _UNC_FS_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        text = pattern.sub("<user>", text)
+    for user_pattern in user_patterns:
+        text = user_pattern.sub("<user>", text)
     return text
 
 
@@ -340,7 +370,12 @@ def get_file_size(path: Path) -> int:
     return int(path.stat().st_size)
 
 
-def _check_file_within_root(path: Path, root: Path) -> tuple[str, Path | None]:
+def _check_file_within_root(
+    path: Path,
+    root: Path,
+    *,
+    resolved_root: Path | None = None,
+) -> tuple[str, Path | None]:
     """Verify `path` exists as a regular file whose resolved target stays inside `root`.
 
     Returns `(status, resolved_path)` where `status` is one of:
@@ -349,7 +384,7 @@ def _check_file_within_root(path: Path, root: Path) -> tuple[str, Path | None]:
     - `"escaping_symlink"`: symlink pointing outside `root` or broken symlink
     - `"not_file"`: exists inside `root` but is not a regular file (e.g. directory)
     """
-    resolved_root = root.resolve()
+    effective_root = root.resolve() if resolved_root is None else resolved_root
     is_link = path.is_symlink()
     exists = path.exists()
 
@@ -361,7 +396,7 @@ def _check_file_within_root(path: Path, root: Path) -> tuple[str, Path | None]:
     except OSError:
         return ("escaping_symlink" if is_link else "missing"), None
 
-    if not resolved.is_relative_to(resolved_root):
+    if not resolved.is_relative_to(effective_root):
         return "escaping_symlink", None
 
     if not resolved.is_file():
@@ -501,7 +536,7 @@ def inspect_side_module_wasm(
         )
     else:
         magic = header[:4]
-        (version,) = struct.unpack("<I", header[4:8])
+        (version,) = _WASM_VERSION_STRUCT.unpack_from(header, 4)
         wasm_version = int(version)
         if magic != WASM_MAGIC:
             errors.append(
@@ -815,9 +850,15 @@ def _read_uleb128_u32(
     context: str,
 ) -> tuple[int, int]:
     """Decode an unsigned 32-bit LEB128 integer from `buf[pos:end]`."""
-    result = 0
-    shift = 0
-    for byte_idx in range(5):
+    if pos >= end:
+        raise ValueError(f"truncated ULEB128 while reading {context}")
+    byte = buf[pos]
+    pos += 1
+    if byte < 0x80:
+        return byte, pos
+    result = byte & 0x7F
+    shift = 7
+    for byte_idx in range(1, 5):
         if pos >= end:
             raise ValueError(f"truncated ULEB128 while reading {context}")
         byte = buf[pos]
@@ -851,7 +892,7 @@ def parse_wasm_export_section(
         )
     if bytes(view[0:4]) != WASM_MAGIC:
         raise ValueError("invalid Wasm magic (expected \\x00asm)")
-    (version,) = struct.unpack_from("<I", view, 4)
+    (version,) = _WASM_VERSION_STRUCT.unpack_from(view, 4)
     if version != WASM_VERSION:
         raise ValueError(f"unsupported Wasm version {version} (expected {WASM_VERSION})")
 
@@ -1005,8 +1046,12 @@ def verify_web_dist(
         errors.append("web-dist directory does not exist or is not a directory")
         return section, errors, warnings
 
+    resolved_web_dist = web_dist.resolve()
+
     # ---- runtime.js ----
-    js_status, resolved_js = _check_file_within_root(web_dist / RUNTIME_JS_NAME, web_dist)
+    js_status, resolved_js = _check_file_within_root(
+        web_dist / RUNTIME_JS_NAME, web_dist, resolved_root=resolved_web_dist
+    )
     if js_status == "escaping_symlink":
         msg = "runtime.js is an escaping or broken symlink outside web-dist"
         runtime_js_info["errors"].append(msg)
@@ -1032,7 +1077,9 @@ def verify_web_dist(
             errors.append(msg)
 
     # ---- runtime.wasm ----
-    wasm_status, resolved_wasm = _check_file_within_root(web_dist / RUNTIME_WASM_NAME, web_dist)
+    wasm_status, resolved_wasm = _check_file_within_root(
+        web_dist / RUNTIME_WASM_NAME, web_dist, resolved_root=resolved_web_dist
+    )
     if wasm_status == "escaping_symlink":
         msg = "runtime.wasm is an escaping or broken symlink outside web-dist"
         runtime_wasm_info["errors"].append(msg)
@@ -1071,7 +1118,7 @@ def verify_web_dist(
                     header = _read_header_bytes(resolved_wasm, WASM_HEADER_BYTES)
                     if len(header) >= WASM_HEADER_BYTES:
                         magic = header[:4]
-                        (version,) = struct.unpack("<I", header[4:8])
+                        (version,) = _WASM_VERSION_STRUCT.unpack_from(header, 4)
                         runtime_wasm_info["wasm_version"] = int(version)
                         runtime_wasm_info["magic_ok"] = (
                             magic == WASM_MAGIC and version == WASM_VERSION
@@ -1091,8 +1138,7 @@ def verify_web_dist(
                     )
                     expected_total = len(getattr(wasm_mod, "REQUIRED_HOST_IMPORTS", ()))
                     runtime_wasm_info["host_imports_total"] = expected_total
-                    raw_bytes = resolved_wasm.read_bytes()
-                    module = wasm_mod.parse_wasm_module(raw_bytes)
+                    module = wasm_mod.parse_wasm_file(resolved_wasm)
                     report = wasm_mod.validate_runtime_wasm(
                         module,
                         require_memory64=True,
@@ -1128,69 +1174,66 @@ def verify_web_dist(
                     errors.extend(val_errors)
                     warnings.extend(val_warnings)
 
-                    try:
-                        export_probe = inspect_wasm_runtime_exports(raw_bytes)
-                    except ValueError as exc:
-                        msg = sanitize_text(
-                            f"runtime.wasm export section parse error: {exc}"
-                        )
-                        runtime_wasm_info["errors"].append(msg)
-                        errors.append(msg)
-                    else:
-                        has_input = bool(export_probe["has_input_state_export"])
-                        has_audio = bool(export_probe["has_audio_ring_export"])
-                        has_main = bool(export_probe["has_main_export"])
-                        runtime_wasm_info["has_input_state_export"] = has_input
-                        runtime_wasm_info["input_state_export_name"] = export_probe[
-                            "input_state_export_name"
-                        ]
-                        runtime_wasm_info["has_audio_ring_export"] = has_audio
-                        runtime_wasm_info["audio_ring_export_name"] = export_probe[
-                            "audio_ring_export_name"
-                        ]
-                        # Treat linked guest binaries (exporting main/_main or at
-                        # least one interactive ABI accessor) as expecting both
-                        # playgta6_get_input_state_ptr and playgta6_audio_ring;
-                        # minimal smoke fixtures remain warning-free unless
-                        # explicitly required via --require-input-state /
-                        # --require-audio-ring.
-                        expects_linked_exports = has_main or has_input or has_audio
+                    func_exports = {
+                        exp.name for exp in module.exports if exp.kind == "func"
+                    }
+                    main_name = _match_func_export(func_exports, MAIN_EXPORT_NAMES)
+                    input_name = _match_func_export(
+                        func_exports, INPUT_STATE_EXPORT_NAMES
+                    )
+                    audio_name = _match_func_export(
+                        func_exports, AUDIO_RING_EXPORT_NAMES
+                    )
+                    has_input = input_name is not None
+                    has_audio = audio_name is not None
+                    has_main = main_name is not None
+                    runtime_wasm_info["has_input_state_export"] = has_input
+                    runtime_wasm_info["input_state_export_name"] = input_name
+                    runtime_wasm_info["has_audio_ring_export"] = has_audio
+                    runtime_wasm_info["audio_ring_export_name"] = audio_name
+                    # Treat linked guest binaries (exporting main/_main or at
+                    # least one interactive ABI accessor) as expecting both
+                    # playgta6_get_input_state_ptr and playgta6_audio_ring;
+                    # minimal smoke fixtures remain warning-free unless
+                    # explicitly required via --require-input-state /
+                    # --require-audio-ring.
+                    expects_linked_exports = has_main or has_input or has_audio
 
-                        if not has_input:
-                            if require_input_state:
-                                msg = (
-                                    "runtime.wasm missing required function export "
-                                    "'playgta6_get_input_state_ptr' / "
-                                    "'_playgta6_get_input_state_ptr'"
-                                )
-                                runtime_wasm_info["errors"].append(msg)
-                                errors.append(msg)
-                            elif expects_linked_exports:
-                                msg = (
-                                    "runtime.wasm missing function export "
-                                    "'playgta6_get_input_state_ptr' / "
-                                    "'_playgta6_get_input_state_ptr' "
-                                    "(input SAB bridge disabled)"
-                                )
-                                runtime_wasm_info["warnings"].append(msg)
-                                warnings.append(msg)
+                    if not has_input:
+                        if require_input_state:
+                            msg = (
+                                "runtime.wasm missing required function export "
+                                "'playgta6_get_input_state_ptr' / "
+                                "'_playgta6_get_input_state_ptr'"
+                            )
+                            runtime_wasm_info["errors"].append(msg)
+                            errors.append(msg)
+                        elif expects_linked_exports:
+                            msg = (
+                                "runtime.wasm missing function export "
+                                "'playgta6_get_input_state_ptr' / "
+                                "'_playgta6_get_input_state_ptr' "
+                                "(input SAB bridge disabled)"
+                            )
+                            runtime_wasm_info["warnings"].append(msg)
+                            warnings.append(msg)
 
-                        if not has_audio:
-                            if require_audio_ring:
-                                msg = (
-                                    "runtime.wasm missing required function export "
-                                    "'playgta6_audio_ring' / '_playgta6_audio_ring' (#1028)"
-                                )
-                                runtime_wasm_info["errors"].append(msg)
-                                errors.append(msg)
-                            elif expects_linked_exports:
-                                msg = (
-                                    "runtime.wasm missing function export "
-                                    "'playgta6_audio_ring' / '_playgta6_audio_ring' "
-                                    "(#1028 guest PCM audio ring disabled)"
-                                )
-                                runtime_wasm_info["warnings"].append(msg)
-                                warnings.append(msg)
+                    if not has_audio:
+                        if require_audio_ring:
+                            msg = (
+                                "runtime.wasm missing required function export "
+                                "'playgta6_audio_ring' / '_playgta6_audio_ring' (#1028)"
+                            )
+                            runtime_wasm_info["errors"].append(msg)
+                            errors.append(msg)
+                        elif expects_linked_exports:
+                            msg = (
+                                "runtime.wasm missing function export "
+                                "'playgta6_audio_ring' / '_playgta6_audio_ring' "
+                                "(#1028 guest PCM audio ring disabled)"
+                            )
+                            runtime_wasm_info["warnings"].append(msg)
+                            warnings.append(msg)
 
             runtime_wasm_info["ok"] = bool(
                 runtime_wasm_info["v8_limit_ok"]
@@ -1538,6 +1581,8 @@ def _inspect_pgim_file(
     boot_dir: Path,
     module_name: str | None,
     rel_path: str,
+    *,
+    resolved_boot: Path | None = None,
 ) -> dict[str, Any]:
     """Verify one manifest-referenced `.pgim` file stays inside `boot_dir` and has `PGIM` magic."""
     errors: list[str] = []
@@ -1546,7 +1591,7 @@ def _inspect_pgim_file(
     size_bytes = 0
     pgim_version: int | None = None
 
-    resolved_boot = boot_dir.resolve()
+    effective_boot = boot_dir.resolve() if resolved_boot is None else resolved_boot
     parts = rel_path.split("/")
     candidate = boot_dir.joinpath(*parts)
 
@@ -1561,7 +1606,7 @@ def _inspect_pgim_file(
             except OSError:
                 escaped = True
                 break
-            if not resolved_step.is_relative_to(resolved_boot):
+            if not resolved_step.is_relative_to(effective_boot):
                 escaped = True
                 break
 
@@ -1578,7 +1623,9 @@ def _inspect_pgim_file(
             "errors": errors,
         }
 
-    status, resolved = _check_file_within_root(candidate, boot_dir)
+    status, resolved = _check_file_within_root(
+        candidate, boot_dir, resolved_root=effective_boot
+    )
     if status == "escaping_symlink":
         errors.append(f"referenced PGIM '{rel_path}' escapes boot-dir via symlink")
     elif status != "ok" or resolved is None:
@@ -1601,7 +1648,7 @@ def _inspect_pgim_file(
         else:
             magic_ok = True
             if len(header) >= PGIM_HEADER_BYTES:
-                version, hdr_bytes, sec_entry_bytes = struct.unpack_from("<III", header, 4)
+                version, hdr_bytes, sec_entry_bytes = _PGIM_VERSION_STRUCT.unpack_from(header, 4)
                 if hdr_bytes == PGIM_HEADER_BYTES and sec_entry_bytes == PGIM_SECTION_ENTRY_BYTES:
                     pgim_version = int(version)
                     if version != PGIM_VERSION:
@@ -1645,12 +1692,13 @@ def verify_boot_dir(boot_dir: Path) -> tuple[dict[str, Any], list[str], list[str
         errors.append("boot-dir does not exist or is not a directory")
         return section, errors, warnings
 
+    resolved_boot = boot_dir.resolve()
     manifest_path: Path | None = None
     manifest_name: str | None = None
     manifest_kind: str | None = None
 
     prog_status, prog_resolved = _check_file_within_root(
-        boot_dir / PROGRAM_MANIFEST_NAME, boot_dir
+        boot_dir / PROGRAM_MANIFEST_NAME, boot_dir, resolved_root=resolved_boot
     )
     if prog_status == "escaping_symlink":
         errors.append(f"{PROGRAM_MANIFEST_NAME} is an escaping or broken symlink outside boot-dir")
@@ -1661,7 +1709,7 @@ def verify_boot_dir(boot_dir: Path) -> tuple[dict[str, Any], list[str], list[str
         manifest_kind = "program"
     else:
         boot_status, boot_resolved = _check_file_within_root(
-            boot_dir / BOOT_MANIFEST_NAME, boot_dir
+            boot_dir / BOOT_MANIFEST_NAME, boot_dir, resolved_root=resolved_boot
         )
         if boot_status == "escaping_symlink":
             errors.append(
@@ -1699,7 +1747,9 @@ def verify_boot_dir(boot_dir: Path) -> tuple[dict[str, Any], list[str], list[str
     valid_count = 0
     total_bytes = 0
     for mod_name, rel_path in refs:
-        info = _inspect_pgim_file(boot_dir, mod_name, rel_path)
+        info = _inspect_pgim_file(
+            boot_dir, mod_name, rel_path, resolved_boot=resolved_boot
+        )
         pgim_entries.append(info)
         total_bytes += int(info["size_bytes"])
         if info["ok"]:
@@ -1839,6 +1889,10 @@ def inspect_wgsl_pack_file(pack_name: str, pack_path: Path) -> tuple[dict[str, A
                                 processed = 0
                                 table_truncated = False
 
+                                entry_struct = (
+                                    WGPK_ENTRY_STRUCT_V2 if is_v2 else WGPK_ENTRY_STRUCT_V1
+                                )
+                                valid_stages = WGPK_VALID_STAGES
                                 while processed < count:
                                     batch = min(WGPK_TOC_CHUNK_ENTRIES, count - processed)
                                     chunk_len = batch * entry_bytes
@@ -1850,62 +1904,99 @@ def inspect_wgsl_pack_file(pack_name: str, pack_path: Path) -> tuple[dict[str, A
                                         table_truncated = True
                                         break
 
-                                    for rel_idx in range(batch):
-                                        idx = processed + rel_idx
-                                        base = rel_idx * entry_bytes
-                                        if is_v2:
-                                            _h, stage_raw, _res, length, offset = (
-                                                WGPK_ENTRY_STRUCT_V2.unpack_from(chunk, base)
-                                            )
-                                        else:
-                                            _h, stage_raw, _res, offset, length = (
-                                                WGPK_ENTRY_STRUCT_V1.unpack_from(chunk, base)
-                                            )
-
-                                        if stage_raw not in WGPK_VALID_STAGES:
-                                            invalid_stage_entries += 1
-                                            if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
-                                                errors.append(
-                                                    f"{safe_name} entry {idx} has "
-                                                    f"invalid shader stage {stage_raw}"
-                                                )
-                                                entry_errors_reported += 1
-                                            else:
-                                                suppressed_entry_errors += 1
-
-                                        payload_end = offset + length
-                                        if (
-                                            offset < data_start
-                                            or payload_end > max_offset_limit
-                                            or payload_end > size_bytes
-                                        ):
-                                            out_of_bounds_entries += 1
-                                            if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
-                                                if offset < data_start:
-                                                    reason = (
-                                                        f"overlaps header/entry table "
-                                                        f"(offset {offset} < data_start {data_start})"
+                                    idx = processed
+                                    if is_v2:
+                                        for _h, stage_raw, _res, length, offset in entry_struct.iter_unpack(chunk):
+                                            if stage_raw not in valid_stages:
+                                                invalid_stage_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(
+                                                        f"{safe_name} entry {idx} has "
+                                                        f"invalid shader stage {stage_raw}"
                                                     )
-                                                elif payload_end > max_offset_limit:
-                                                    bits = 64 if is_v2 else 32
-                                                    reason = (
-                                                        f"range overflows uint{bits} "
-                                                        f"[{offset}..+{length}]"
-                                                    )
+                                                    entry_errors_reported += 1
                                                 else:
-                                                    reason = (
-                                                        f"exceeds pack bounds "
-                                                        f"[{data_start}..{size_bytes}]"
+                                                    suppressed_entry_errors += 1
+
+                                            payload_end = offset + length
+                                            if (
+                                                offset < data_start
+                                                or payload_end > max_offset_limit
+                                                or payload_end > size_bytes
+                                            ):
+                                                out_of_bounds_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    if offset < data_start:
+                                                        reason = (
+                                                            f"overlaps header/entry table "
+                                                            f"(offset {offset} < data_start {data_start})"
+                                                        )
+                                                    elif payload_end > max_offset_limit:
+                                                        reason = (
+                                                            f"range overflows uint64 "
+                                                            f"[{offset}..+{length}]"
+                                                        )
+                                                    else:
+                                                        reason = (
+                                                            f"exceeds pack bounds "
+                                                            f"[{data_start}..{size_bytes}]"
+                                                        )
+                                                    errors.append(
+                                                        f"{safe_name} entry {idx} payload "
+                                                        f"[{offset}..+{length}] {reason}"
                                                     )
-                                                errors.append(
-                                                    f"{safe_name} entry {idx} payload "
-                                                    f"[{offset}..+{length}] {reason}"
-                                                )
-                                                entry_errors_reported += 1
-                                            else:
-                                                suppressed_entry_errors += 1
-                                        elif payload_end > highest_end:
-                                            highest_end = payload_end
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+                                            elif payload_end > highest_end:
+                                                highest_end = payload_end
+                                            idx += 1
+                                    else:
+                                        for _h, stage_raw, _res, offset, length in entry_struct.iter_unpack(chunk):
+                                            if stage_raw not in valid_stages:
+                                                invalid_stage_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    errors.append(
+                                                        f"{safe_name} entry {idx} has "
+                                                        f"invalid shader stage {stage_raw}"
+                                                    )
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+
+                                            payload_end = offset + length
+                                            if (
+                                                offset < data_start
+                                                or payload_end > max_offset_limit
+                                                or payload_end > size_bytes
+                                            ):
+                                                out_of_bounds_entries += 1
+                                                if entry_errors_reported < WGPK_MAX_ENTRY_ERRORS:
+                                                    if offset < data_start:
+                                                        reason = (
+                                                            f"overlaps header/entry table "
+                                                            f"(offset {offset} < data_start {data_start})"
+                                                        )
+                                                    elif payload_end > max_offset_limit:
+                                                        reason = (
+                                                            f"range overflows uint32 "
+                                                            f"[{offset}..+{length}]"
+                                                        )
+                                                    else:
+                                                        reason = (
+                                                            f"exceeds pack bounds "
+                                                            f"[{data_start}..{size_bytes}]"
+                                                        )
+                                                    errors.append(
+                                                        f"{safe_name} entry {idx} payload "
+                                                        f"[{offset}..+{length}] {reason}"
+                                                    )
+                                                    entry_errors_reported += 1
+                                                else:
+                                                    suppressed_entry_errors += 1
+                                            elif payload_end > highest_end:
+                                                highest_end = payload_end
+                                            idx += 1
 
                                     processed += batch
 

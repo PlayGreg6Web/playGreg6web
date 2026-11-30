@@ -1,14 +1,17 @@
 #include "os/win32_loader.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <new>
-#include <set>
 #include <shared_mutex>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -18,14 +21,175 @@ namespace playgta6::os::win32 {
 namespace {
 
 // ---------------------------------------------------------------------------
-// Heap implementation
+// Heap implementation (64 segregated size-class bins + flat live block table)
 // ---------------------------------------------------------------------------
 
 constexpr uint64_t kHeapAlignment = 16;
+constexpr size_t kNumHeapBins = 64;
 
 struct HeapBlock {
     uint64_t size = 0;      // Requested size (HeapSize).
     uint64_t capacity = 0;  // 16-byte rounded footprint inside the segment.
+};
+
+struct HeapSegment {
+    uint64_t base = 0;
+    uint64_t size = 0;
+};
+
+struct HeapFreeRange {
+    uint64_t size = 0;
+    uint8_t bin = 0;
+    size_t bin_index = 0;
+};
+
+using HeapFreeAddrMap = std::map<uint64_t, HeapFreeRange>;
+
+struct HeapBinEntry {
+    uint64_t addr = 0;
+    uint64_t size = 0;
+    HeapFreeAddrMap::iterator addr_it;
+};
+
+// Flat open-addressed hash table for live Win32 heap blocks (power-of-2, backward-shift delete).
+class FlatHeapBlockMap {
+public:
+    static constexpr size_t kInitialCapacity = 256;
+
+    HeapBlock* find(uint64_t key) noexcept {
+        if (key == 0 || slots_.empty()) {
+            return nullptr;
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            Entry& e = slots_[idx];
+            if (e.key == key) {
+                return &e.value;
+            }
+            if (e.key == 0) {
+                return nullptr;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    const HeapBlock* find(uint64_t key) const noexcept {
+        return const_cast<FlatHeapBlockMap*>(this)->find(key);
+    }
+
+    void insert(uint64_t key, const HeapBlock& value) {
+        if (key == 0) {
+            return;
+        }
+        if (slots_.empty()) {
+            rehash(kInitialCapacity);
+        } else if ((size_ + 1) * 3 > slots_.size() * 2) {
+            rehash(slots_.size() * 2);
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            Entry& e = slots_[idx];
+            if (e.key == 0) {
+                e.key = key;
+                e.value = value;
+                ++size_;
+                return;
+            }
+            if (e.key == key) {
+                e.value = value;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    bool erase(uint64_t key, HeapBlock* removed_out = nullptr) noexcept {
+        if (key == 0 || slots_.empty()) {
+            return false;
+        }
+        const size_t mask = mask_;
+        size_t idx = hash_key(key, mask);
+        for (;;) {
+            const uint64_t k = slots_[idx].key;
+            if (k == 0) {
+                return false;
+            }
+            if (k == key) {
+                break;
+            }
+            idx = (idx + 1) & mask;
+        }
+        if (removed_out != nullptr) {
+            *removed_out = slots_[idx].value;
+        }
+        size_t hole = idx;
+        size_t cur = (hole + 1) & mask;
+        while (slots_[cur].key != 0) {
+            const size_t home = hash_key(slots_[cur].key, mask);
+            if (((hole - home) & mask) < ((cur - home) & mask)) {
+                slots_[hole] = slots_[cur];
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots_[hole].key = 0;
+        --size_;
+        return true;
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) const {
+        for (const Entry& e : slots_) {
+            if (e.key != 0) {
+                fn(e.key, e.value);
+            }
+        }
+    }
+
+    void clear() noexcept {
+        slots_.clear();
+        mask_ = 0;
+        size_ = 0;
+    }
+
+private:
+    struct Entry {
+        uint64_t key = 0;
+        HeapBlock value{};
+    };
+
+    static inline size_t hash_key(uint64_t key, size_t mask) noexcept {
+        uint64_t x = key >> 4;
+        x ^= x >> 30;
+        x *= 0xbf58476d1ce4e5b9ULL;
+        x ^= x >> 27;
+        x *= 0x94d049bb133111ebULL;
+        x ^= x >> 31;
+        return static_cast<size_t>(x) & mask;
+    }
+
+    void rehash(size_t new_cap) {
+        std::vector<Entry> next(new_cap);
+        const size_t new_mask = new_cap - 1;
+        for (const Entry& old : slots_) {
+            if (old.key == 0) {
+                continue;
+            }
+            size_t idx = hash_key(old.key, new_mask);
+            while (next[idx].key != 0) {
+                idx = (idx + 1) & new_mask;
+            }
+            next[idx] = old;
+        }
+        slots_.swap(next);
+        mask_ = new_mask;
+    }
+
+    std::vector<Entry> slots_;
+    size_t mask_ = 0;
+    size_t size_ = 0;
 };
 
 struct Heap {
@@ -36,10 +200,11 @@ struct Heap {
     bool destroyed = false;
     Handle handle = 0;  // Guest VA of the first segment; never released before HeapDestroy.
 
-    std::map<uint64_t, uint64_t> segments;                 // base -> size
-    std::map<uint64_t, uint64_t> free_by_addr;             // addr -> size (maximally coalesced)
-    std::set<std::pair<uint64_t, uint64_t>> free_by_size;  // (size, addr) for best fit
-    std::unordered_map<uint64_t, HeapBlock> live;          // addr -> block
+    std::vector<HeapSegment> segments;                          // sorted by base
+    HeapFreeAddrMap free_by_addr;                               // addr -> range (maximally coalesced)
+    std::array<std::vector<HeapBinEntry>, kNumHeapBins> bins;   // segregated size-class bins
+    uint64_t free_bin_mask = 0;
+    FlatHeapBlockMap live;                                      // addr -> block
 };
 
 uint64_t block_capacity(uint64_t bytes) {
@@ -49,49 +214,107 @@ uint64_t block_capacity(uint64_t bytes) {
     return (bytes + (kHeapAlignment - 1u)) & ~(kHeapAlignment - 1u);
 }
 
+// 64 segregated size-class bins (same layout as GuestHeap):
+//   0..14: exact 16-byte classes [16, 32, ..., 240]
+//  15..62: 4 sub-bins per power of two from 256 B up to < 1 MiB
+//      63: >= 1 MiB
+uint8_t heap_bin_for_size(uint64_t size) {
+    if (size < 256) {
+        return static_cast<uint8_t>((size >> 4) - 1);
+    }
+    if (size >= (uint64_t{1} << 20)) {
+        return 63;
+    }
+    const unsigned exp = 63u - static_cast<unsigned>(std::countl_zero(size));
+    const unsigned sub = static_cast<unsigned>((size >> (exp - 2u)) & 3u);
+    return static_cast<uint8_t>(15u + (exp - 8u) * 4u + sub);
+}
+
+uint64_t heap_bin_min_size(uint8_t bin) {
+    if (bin < 15) {
+        return (uint64_t{bin} + 1u) << 4;
+    }
+    if (bin >= 63) {
+        return uint64_t{1} << 20;
+    }
+    const unsigned off = static_cast<unsigned>(bin) - 15u;
+    const unsigned exp = 8u + (off >> 2);
+    const unsigned sub = off & 3u;
+    return uint64_t{4u + sub} << (exp - 2u);
+}
+
 uint64_t arena_alloc(VirtualMemoryArena* arena, uint64_t size, PageProtect protect) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
         return arena->virtual_alloc(0, size, kMemReserve | kMemCommit, protect);
     } catch (const std::bad_alloc&) {
         return 0;
     }
+#else
+    return arena->virtual_alloc(0, size, kMemReserve | kMemCommit, protect);
+#endif
+}
+
+std::vector<HeapSegment>::iterator find_segment_base_locked(Heap& heap, uint64_t base) {
+    auto it = std::lower_bound(heap.segments.begin(), heap.segments.end(), base,
+                               [](const HeapSegment& s, uint64_t a) { return s.base < a; });
+    return (it != heap.segments.end() && it->base == base) ? it : heap.segments.end();
+}
+
+void insert_segment_locked(Heap& heap, uint64_t base, uint64_t size) {
+    auto it = std::lower_bound(heap.segments.begin(), heap.segments.end(), base,
+                               [](const HeapSegment& s, uint64_t a) { return s.base < a; });
+    heap.segments.insert(it, HeapSegment{base, size});
 }
 
 void insert_free_locked(Heap& heap, uint64_t addr, uint64_t size) {
-    heap.free_by_addr.emplace(addr, size);
-    heap.free_by_size.emplace(size, addr);
+    const uint8_t b = heap_bin_for_size(size);
+    auto& vec = heap.bins[b];
+    const size_t idx = vec.size();
+    auto [it, inserted] = heap.free_by_addr.emplace(addr, HeapFreeRange{size, b, idx});
+    (void)inserted;
+    vec.push_back(HeapBinEntry{addr, size, it});
+    heap.free_bin_mask |= (uint64_t{1} << b);
 }
 
-void erase_free_locked(Heap& heap, std::map<uint64_t, uint64_t>::iterator it) {
-    heap.free_by_size.erase({it->second, it->first});
-    heap.free_by_addr.erase(it);
+HeapFreeAddrMap::iterator erase_free_locked(Heap& heap, HeapFreeAddrMap::iterator it) {
+    const uint8_t b = it->second.bin;
+    const size_t idx = it->second.bin_index;
+    auto& vec = heap.bins[b];
+    if (idx + 1 < vec.size()) {
+        const HeapBinEntry moved = vec.back();
+        vec[idx] = moved;
+        moved.addr_it->second.bin_index = idx;
+    }
+    vec.pop_back();
+    if (vec.empty()) {
+        heap.free_bin_mask &= ~(uint64_t{1} << b);
+    }
+    return heap.free_by_addr.erase(it);
 }
 
 // Returns a free range to the heap, coalescing with free neighbours inside the same segment.
 // Releases the whole segment back to the arena when it becomes empty (except the first one).
 void add_free_locked(Heap& heap, uint64_t addr, uint64_t size) {
     const uint64_t end = addr + size;
-    if (heap.segments.find(end) == heap.segments.end()) {
-        auto next = heap.free_by_addr.find(end);
-        if (next != heap.free_by_addr.end()) {
-            size += next->second;
-            erase_free_locked(heap, next);
-        }
+    auto it = heap.free_by_addr.lower_bound(addr);
+    if (it != heap.free_by_addr.end() && it->first == end &&
+        find_segment_base_locked(heap, end) == heap.segments.end()) {
+        size += it->second.size;
+        it = erase_free_locked(heap, it);
     }
-    if (heap.segments.find(addr) == heap.segments.end()) {
-        auto prev = heap.free_by_addr.lower_bound(addr);
-        if (prev != heap.free_by_addr.begin()) {
-            --prev;
-            if (prev->first + prev->second == addr) {
-                addr = prev->first;
-                size += prev->second;
-                erase_free_locked(heap, prev);
-            }
+    if (it != heap.free_by_addr.begin() &&
+        find_segment_base_locked(heap, addr) == heap.segments.end()) {
+        auto prev = std::prev(it);
+        if (prev->first + prev->second.size == addr) {
+            addr = prev->first;
+            size += prev->second.size;
+            erase_free_locked(heap, prev);
         }
     }
 
-    auto seg = heap.segments.find(addr);
-    if (seg != heap.segments.end() && seg->second == size && addr != heap.handle) {
+    auto seg = find_segment_base_locked(heap, addr);
+    if (seg != heap.segments.end() && seg->size == size && addr != heap.handle) {
         heap.segments.erase(seg);
         heap.arena->release(addr);
         return;
@@ -100,19 +323,66 @@ void add_free_locked(Heap& heap, uint64_t addr, uint64_t size) {
 }
 
 uint64_t take_free_locked(Heap& heap, uint64_t capacity) {
-    auto it = heap.free_by_size.lower_bound({capacity, 0});
-    if (it == heap.free_by_size.end()) {
+    if (heap.free_bin_mask == 0) {
         return 0;
     }
-    const uint64_t size = it->first;
-    const uint64_t addr = it->second;
-    heap.free_by_size.erase(it);
-    heap.free_by_addr.erase(addr);
-    if (size > capacity) {
-        // The neighbour after a maximal free range is live or a segment end: no coalescing needed.
-        insert_free_locked(heap, addr + capacity, size - capacity);
+    auto try_take_from_bin = [&](uint8_t b, size_t max_scan) -> uint64_t {
+        auto& vec = heap.bins[b];
+        const size_t n = vec.size();
+        const size_t limit = max_scan == 0 ? n : std::min(n, max_scan);
+        for (size_t k = 0; k < limit; ++k) {
+            const HeapBinEntry& e = vec[n - 1 - k];
+            if (e.size < capacity) {
+                continue;
+            }
+            const uint64_t addr = e.addr;
+            const uint64_t size = e.size;
+            const auto addr_it = e.addr_it;
+            erase_free_locked(heap, addr_it);
+            if (size > capacity) {
+                // The neighbour after a maximal free range is live or a segment end: no coalescing needed.
+                insert_free_locked(heap, addr + capacity, size - capacity);
+            }
+            return addr;
+        }
+        return 0;
+    };
+
+    const uint8_t start_bin = heap_bin_for_size(capacity);
+    const uint8_t first_always_fit =
+        capacity <= heap_bin_min_size(start_bin)
+            ? start_bin
+            : static_cast<uint8_t>(std::min<unsigned>(start_bin + 1u, kNumHeapBins));
+
+    // Probe a few entries in the exact starting bin first when it may contain ranges < capacity.
+    if (start_bin < first_always_fit && ((heap.free_bin_mask >> start_bin) & 1u) != 0u) {
+        if (const uint64_t got = try_take_from_bin(start_bin, 16); got != 0) {
+            return got;
+        }
     }
-    return addr;
+
+    // O(1) bitmask jump to the smallest non-empty bin guaranteed to fit `capacity` (or bin 63).
+    if (first_always_fit < kNumHeapBins) {
+        const uint64_t guar_mask = heap.free_bin_mask & (~uint64_t{0} << first_always_fit);
+        if (guar_mask != 0) {
+            const uint8_t b = static_cast<uint8_t>(std::countr_zero(guar_mask));
+            if (const uint64_t got = try_take_from_bin(b, 1); got != 0) {
+                return got;
+            }
+            // Bin 63 can hold ranges >= 1 MiB when `capacity` > 1 MiB: scan exhaustively.
+            if (const uint64_t got = try_take_from_bin(b, 0); got != 0) {
+                return got;
+            }
+        }
+    }
+
+    // Exhaustively check remaining entries in `start_bin` before growing a new segment.
+    if (start_bin < first_always_fit && ((heap.free_bin_mask >> start_bin) & 1u) != 0u) {
+        if (const uint64_t got = try_take_from_bin(start_bin, 0); got != 0) {
+            return got;
+        }
+    }
+    return 0;
 }
 
 bool grow_locked(Heap& heap, uint64_t capacity) {
@@ -125,7 +395,7 @@ bool grow_locked(Heap& heap, uint64_t capacity) {
     if (base == 0) {
         return false;
     }
-    heap.segments.emplace(base, seg_size);
+    insert_segment_locked(heap, base, seg_size);
     insert_free_locked(heap, base, seg_size);
     return true;
 }
@@ -149,7 +419,7 @@ uint64_t alloc_locked(Heap& heap, uint32_t flags, uint64_t bytes) {
     if (addr == 0) {
         return 0;
     }
-    heap.live.emplace(addr, HeapBlock{bytes, capacity});
+    heap.live.insert(addr, HeapBlock{bytes, capacity});
     if ((flags & HEAP_ZERO_MEMORY) != 0) {
         zero_range_locked(heap, addr, bytes);
     }
@@ -157,24 +427,24 @@ uint64_t alloc_locked(Heap& heap, uint32_t flags, uint64_t bytes) {
 }
 
 bool free_locked(Heap& heap, uint64_t addr) {
-    auto it = heap.live.find(addr);
-    if (it == heap.live.end()) {
+    HeapBlock block;
+    if (!heap.live.erase(addr, &block)) {
         return false;
     }
-    const uint64_t capacity = it->second.capacity;
-    heap.live.erase(it);
-    add_free_locked(heap, addr, capacity);
+    add_free_locked(heap, addr, block.capacity);
     return true;
 }
 
 void release_all_locked(Heap& heap) {
-    for (const auto& [base, size] : heap.segments) {
-        (void)size;
-        heap.arena->release(base);
+    for (const HeapSegment& seg : heap.segments) {
+        heap.arena->release(seg.base);
     }
     heap.segments.clear();
     heap.free_by_addr.clear();
-    heap.free_by_size.clear();
+    for (auto& b : heap.bins) {
+        b.clear();
+    }
+    heap.free_bin_mask = 0;
     heap.live.clear();
     heap.destroyed = true;
 }
@@ -213,7 +483,7 @@ std::shared_ptr<Heap> create_heap(uint32_t options, uint64_t initial_size, uint6
         return nullptr;
     }
     heap->handle = base;
-    heap->segments.emplace(base, seg_size);
+    insert_segment_locked(*heap, base, seg_size);
     insert_free_locked(*heap, base, seg_size);
     return heap;
 }
@@ -223,6 +493,9 @@ struct HeapRegistry {
     std::unordered_map<Handle, std::shared_ptr<Heap>> heaps;
     std::mutex process_heap_init;
     std::atomic<Handle> process_heap{0};
+    // The process heap is immortal (HeapDestroy rejects it), so hot calls on GetProcessHeap()
+    // can bypass HeapRegistry::mutex and shared_ptr refcount churn entirely.
+    std::atomic<Heap*> process_heap_ptr{nullptr};
 };
 
 HeapRegistry& heap_registry() {
@@ -230,19 +503,49 @@ HeapRegistry& heap_registry() {
     return registry;
 }
 
-std::shared_ptr<Heap> find_heap(Handle handle) {
+struct HeapRef {
+    Heap* ptr = nullptr;
+    std::shared_ptr<Heap> owned;
+    bool is_process = false;
+    explicit operator bool() const noexcept { return ptr != nullptr; }
+    Heap* operator->() const noexcept { return ptr; }
+    Heap& operator*() const noexcept { return *ptr; }
+};
+
+HeapRef find_heap(Handle handle) {
     if (handle == kNullHandle) {
-        return nullptr;
+        return {};
     }
     auto& reg = heap_registry();
+    if (handle == reg.process_heap.load(std::memory_order_acquire)) [[likely]] {
+        Heap* raw = reg.process_heap_ptr.load(std::memory_order_relaxed);
+        if (raw != nullptr) {
+            return HeapRef{raw, {}, true};
+        }
+    }
     std::shared_lock<std::shared_mutex> lock(reg.mutex);
     auto it = reg.heaps.find(handle);
-    return it != reg.heaps.end() ? it->second : nullptr;
+    if (it == reg.heaps.end()) {
+        return {};
+    }
+    return HeapRef{it->second.get(), it->second, false};
 }
 
 // ---------------------------------------------------------------------------
 // Module registry implementation
 // ---------------------------------------------------------------------------
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view sv) const noexcept {
+        return std::hash<std::string_view>{}(sv);
+    }
+};
+
+struct TransparentStringEq {
+    using is_transparent = void;
+    bool operator()(std::string_view a, std::string_view b) const noexcept { return a == b; }
+};
 
 struct Module {
     std::string canonical;
@@ -253,9 +556,9 @@ struct Module {
     bool guest = false;  // a recompiled guest DLL: exports are guest VAs
     uint64_t image_size = 0;  // guest modules / main image: SizeOfImage (0 = unknown)
     uint32_t load_count = 0;
-    std::unordered_map<std::string, ProcAddress> by_name;
+    std::unordered_map<std::string, ProcAddress, TransparentStringHash, TransparentStringEq> by_name;
     std::unordered_map<uint32_t, ProcAddress> by_ordinal;
-    std::unordered_map<std::string, std::string> forward_by_name;
+    std::unordered_map<std::string, std::string, TransparentStringHash, TransparentStringEq> forward_by_name;
     std::unordered_map<uint32_t, std::string> forward_by_ordinal;
 
     bool visible() const { return pinned || load_count > 0; }
@@ -355,9 +658,46 @@ std::u16string utf16_from_utf8(std::string_view s) {
     return out;
 }
 
+// Writes canonical module name (basename + default ".dll", ASCII lowercase) into a caller-supplied
+// stack buffer when it fits, avoiding heap allocations on hot GetModuleHandle / resolve_import calls.
+std::string_view canonical_module_name_into(std::string_view name,
+                                            char* stack_buf,
+                                            size_t stack_cap,
+                                            std::string& overflow) {
+    const size_t sep = name.find_last_of("\\/");
+    std::string_view base = sep == std::string_view::npos ? name : name.substr(sep + 1);
+    if (base.empty()) {
+        return {};
+    }
+    bool add_dll = false;
+    if (base.back() == '.') {
+        base.remove_suffix(1);
+    } else if (base.find('.') == std::string_view::npos) {
+        add_dll = true;
+    }
+    if (base.empty()) {
+        return {};
+    }
+    const size_t total = base.size() + (add_dll ? 4u : 0u);
+    char* dst = nullptr;
+    if (total <= stack_cap) {
+        dst = stack_buf;
+    } else {
+        overflow.resize(total);
+        dst = overflow.data();
+    }
+    for (size_t i = 0; i < base.size(); ++i) {
+        dst[i] = ascii_lower(base[i]);
+    }
+    if (add_dll) {
+        std::memcpy(dst + base.size(), ".dll", 4);
+    }
+    return std::string_view(dst, total);
+}
+
 struct ModuleRegistry {
     std::shared_mutex mutex;
-    std::unordered_map<std::string, std::unique_ptr<Module>> by_name;
+    std::unordered_map<std::string, std::unique_ptr<Module>, TransparentStringHash, TransparentStringEq> by_name;
     std::unordered_map<Handle, Module*> by_handle;
     std::vector<ApiSetRule> api_set_rules;
     // Virtual modules whose name a guest module took over (still reachable by handle).
@@ -367,7 +707,7 @@ struct ModuleRegistry {
 
     ModuleRegistry();
 
-    Module* find_locked(const std::string& canonical) const {
+    Module* find_locked(std::string_view canonical) const {
         auto it = by_name.find(canonical);
         if (it != by_name.end()) {
             return it->second.get();
@@ -377,7 +717,8 @@ struct ModuleRegistry {
         }
         const ApiSetRule* best = nullptr;
         for (const auto& rule : api_set_rules) {
-            if (canonical.compare(0, rule.prefix.size(), rule.prefix) == 0 &&
+            if (canonical.size() >= rule.prefix.size() &&
+                canonical.compare(0, rule.prefix.size(), rule.prefix) == 0 &&
                 (best == nullptr || rule.prefix.size() > best->prefix.size())) {
                 best = &rule;
             }
@@ -480,10 +821,12 @@ struct ModuleRegistry {
     // `guest` (optional) is set to whether the export was found in a guest module (the address is
     // then a guest VA, not a host proc address).
     ProcAddress lookup_locked(const Module* m,
-                              std::string name,
+                              std::string_view name,
                               uint32_t ordinal,
                               bool* guest = nullptr) const {
         static constexpr int kMaxForwards = 16;
+        char mod_buf[128];
+        std::string mod_overflow;
         for (int hop = 0; m != nullptr && hop <= kMaxForwards; ++hop) {
             const std::string* forward = nullptr;
             if (ordinal == 0) {
@@ -511,20 +854,29 @@ struct ModuleRegistry {
             if (forward == nullptr) {
                 return 0;
             }
-            const size_t dot = forward->rfind('.');
-            if (dot == std::string::npos || dot == 0 || dot + 1 == forward->size()) {
+            const std::string_view fwd_sv(*forward);
+            const size_t dot = fwd_sv.rfind('.');
+            if (dot == std::string_view::npos || dot == 0 || dot + 1 == fwd_sv.size()) {
                 return 0;
             }
-            const std::string symbol = forward->substr(dot + 1);
-            m = find_locked(canonical_module_name(std::string_view(*forward).substr(0, dot)));
+            const std::string_view symbol = fwd_sv.substr(dot + 1);
+            const std::string_view target_mod =
+                canonical_module_name_into(fwd_sv.substr(0, dot), mod_buf, sizeof(mod_buf), mod_overflow);
+            m = find_locked(target_mod);
             if (symbol[0] == '#') {
-                const std::string digits = symbol.substr(1);
-                if (digits.empty() || digits.size() > 5 ||
-                    digits.find_first_not_of("0123456789") != std::string::npos) {
+                const std::string_view digits = symbol.substr(1);
+                if (digits.empty() || digits.size() > 5) {
                     return 0;
                 }
-                ordinal = static_cast<uint32_t>(std::stoul(digits));
-                name.clear();
+                uint32_t parsed = 0;
+                for (char ch : digits) {
+                    if (ch < '0' || ch > '9') {
+                        return 0;
+                    }
+                    parsed = parsed * 10u + static_cast<uint32_t>(ch - '0');
+                }
+                ordinal = parsed;
+                name = {};
                 if (ordinal == 0 || ordinal > 0xFFFFu) {
                     return 0;
                 }
@@ -592,6 +944,12 @@ ModuleRegistry::ModuleRegistry() {
 }
 
 Handle get_module_handle_impl(const char* utf8_name, bool is_null) {
+    char stack_buf[128];
+    std::string overflow;
+    std::string_view canonical;
+    if (!is_null) {
+        canonical = canonical_module_name_into(utf8_name, stack_buf, sizeof(stack_buf), overflow);
+    }
     auto& reg = module_registry();
     std::shared_lock<std::shared_mutex> lock(reg.mutex);
     if (is_null) {
@@ -601,7 +959,7 @@ Handle get_module_handle_impl(const char* utf8_name, bool is_null) {
         }
         return reg.main_module->handle;
     }
-    const Module* m = reg.find_locked(canonical_module_name(utf8_name));
+    const Module* m = reg.find_locked(canonical);
     if (m == nullptr || !m->visible()) {
         SetLastError(ERROR_MOD_NOT_FOUND);
         return kNullHandle;
@@ -679,10 +1037,12 @@ Handle GetProcessHeap() {
         return kNullHandle;
     }
     handle = heap->handle;
+    Heap* raw = heap.get();
     {
         std::unique_lock<std::shared_mutex> lock(reg.mutex);
         reg.heaps.emplace(handle, std::move(heap));
     }
+    reg.process_heap_ptr.store(raw, std::memory_order_release);
     reg.process_heap.store(handle, std::memory_order_release);
     return handle;
 }
@@ -732,14 +1092,25 @@ uint64_t HeapAlloc(Handle heap_handle, uint32_t flags, uint64_t bytes) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
         return 0;
     }
-    std::lock_guard<std::mutex> lock(heap->mutex);
-    if (heap->destroyed) {
-        SetLastError(ERROR_INVALID_HANDLE);
-        return 0;
+    const bool zero = (flags & HEAP_ZERO_MEMORY) != 0;
+    const bool zero_unlocked = zero && heap.is_process;
+    uint64_t addr = 0;
+    {
+        std::lock_guard<std::mutex> lock(heap->mutex);
+        if (heap->destroyed) {
+            SetLastError(ERROR_INVALID_HANDLE);
+            return 0;
+        }
+        addr = alloc_locked(*heap, zero_unlocked ? (flags & ~HEAP_ZERO_MEMORY) : flags, bytes);
     }
-    const uint64_t addr = alloc_locked(*heap, flags, bytes);
     if (addr == 0) {
         SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    if (zero_unlocked) {
+        // The process heap is immortal (never HeapDestroy'd), so zeroing outside heap->mutex
+        // is safe and avoids blocking concurrent threads during large memset calls.
+        zero_range_locked(*heap, addr, bytes);
     }
     return addr;
 }
@@ -759,18 +1130,18 @@ uint64_t HeapReAlloc(Handle heap_handle, uint32_t flags, uint64_t mem, uint64_t 
         SetLastError(ERROR_INVALID_HANDLE);
         return 0;
     }
-    auto it = heap->live.find(mem);
-    if (mem == 0 || it == heap->live.end()) {
+    HeapBlock* live_block = mem == 0 ? nullptr : heap->live.find(mem);
+    if (live_block == nullptr) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return 0;
     }
 
-    const HeapBlock old = it->second;
+    const HeapBlock old = *live_block;
     const uint64_t new_capacity = block_capacity(bytes);
     const bool zero = (flags & HEAP_ZERO_MEMORY) != 0;
 
     auto finish_in_place = [&](uint64_t capacity) {
-        it->second = HeapBlock{bytes, capacity};
+        *live_block = HeapBlock{bytes, capacity};
         if (zero && bytes > old.size) {
             zero_range_locked(*heap, mem + old.size, bytes - old.size);
         }
@@ -786,10 +1157,10 @@ uint64_t HeapReAlloc(Handle heap_handle, uint32_t flags, uint64_t mem, uint64_t 
 
     // Try to grow into the free range directly after the block (same segment only).
     const uint64_t next = mem + old.capacity;
-    if (heap->segments.find(next) == heap->segments.end()) {
+    if (find_segment_base_locked(*heap, next) == heap->segments.end()) {
         auto nf = heap->free_by_addr.find(next);
-        if (nf != heap->free_by_addr.end() && old.capacity + nf->second >= new_capacity) {
-            const uint64_t remainder = old.capacity + nf->second - new_capacity;
+        if (nf != heap->free_by_addr.end() && old.capacity + nf->second.size >= new_capacity) {
+            const uint64_t remainder = old.capacity + nf->second.size - new_capacity;
             erase_free_locked(*heap, nf);
             if (remainder != 0) {
                 insert_free_locked(*heap, mem + new_capacity, remainder);
@@ -853,12 +1224,12 @@ uint64_t HeapSize(Handle heap_handle, uint32_t flags, uint64_t mem) {
         return kHeapSizeError;
     }
     std::lock_guard<std::mutex> lock(heap->mutex);
-    auto it = heap->live.find(mem);
-    if (heap->destroyed || it == heap->live.end()) {
+    const HeapBlock* block = heap->live.find(mem);
+    if (heap->destroyed || block == nullptr) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return kHeapSizeError;
     }
-    return it->second.size;
+    return block->size;
 }
 
 bool HeapValidate(Handle heap_handle, uint32_t flags, uint64_t mem) {
@@ -872,25 +1243,31 @@ bool HeapValidate(Handle heap_handle, uint32_t flags, uint64_t mem) {
         return false;
     }
     if (mem != 0) {
-        return heap->live.find(mem) != heap->live.end();
+        return heap->live.find(mem) != nullptr;
     }
     // Whole-heap accounting check: live + free footprints exactly tile the segments.
-    if (heap->free_by_addr.size() != heap->free_by_size.size()) {
+    size_t bin_entries = 0;
+    for (size_t b = 0; b < kNumHeapBins; ++b) {
+        const bool non_empty = !heap->bins[b].empty();
+        if (non_empty != (((heap->free_bin_mask >> b) & 1u) != 0u)) {
+            return false;
+        }
+        bin_entries += heap->bins[b].size();
+    }
+    if (heap->free_by_addr.size() != bin_entries) {
         return false;
     }
     uint64_t segment_bytes = 0;
-    for (const auto& [base, size] : heap->segments) {
-        (void)base;
-        segment_bytes += size;
+    for (const HeapSegment& seg : heap->segments) {
+        segment_bytes += seg.size;
     }
     uint64_t used_bytes = 0;
-    for (const auto& [addr, block] : heap->live) {
-        (void)addr;
+    heap->live.for_each([&used_bytes](uint64_t, const HeapBlock& block) {
         used_bytes += block.capacity;
-    }
-    for (const auto& [addr, size] : heap->free_by_addr) {
+    });
+    for (const auto& [addr, range] : heap->free_by_addr) {
         (void)addr;
-        used_bytes += size;
+        used_bytes += range.size;
     }
     return used_bytes == segment_bytes;
 }
@@ -983,7 +1360,7 @@ ProcAddress GetProcAddressByName(Handle module, std::string_view name) {
         SetLastError(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    const ProcAddress address = name.empty() ? 0 : reg.lookup_locked(m, std::string(name), 0);
+    const ProcAddress address = name.empty() ? 0 : reg.lookup_locked(m, name, 0);
     if (address == 0) {
         SetLastError(ERROR_PROC_NOT_FOUND);
     }
@@ -1016,7 +1393,7 @@ ExportLookup LookupExport(Handle module, std::string_view name, uint32_t ordinal
     ExportLookup found;
     const bool by_ordinal = ordinal != 0;
     if (by_ordinal || !name.empty()) {
-        found.address = reg.lookup_locked(m, by_ordinal ? std::string() : std::string(name),
+        found.address = reg.lookup_locked(m, by_ordinal ? std::string_view{} : name,
                                           by_ordinal ? ordinal : 0, &found.guest);
     }
     if (found.address == 0) {
@@ -1241,14 +1618,18 @@ bool register_api_set_rule(std::string_view contract_prefix, std::string_view ho
 }
 
 ProcAddress resolve_import(std::string_view module, std::string_view name) {
+    char stack_buf[128];
+    std::string overflow;
+    const std::string_view canonical =
+        canonical_module_name_into(module, stack_buf, sizeof(stack_buf), overflow);
     auto& reg = module_registry();
     std::shared_lock<std::shared_mutex> lock(reg.mutex);
-    const Module* m = reg.find_locked(canonical_module_name(module));
+    const Module* m = reg.find_locked(canonical);
     if (m == nullptr) {
         SetLastError(ERROR_MOD_NOT_FOUND);
         return 0;
     }
-    const ProcAddress address = name.empty() ? 0 : reg.lookup_locked(m, std::string(name), 0);
+    const ProcAddress address = name.empty() ? 0 : reg.lookup_locked(m, name, 0);
     if (address == 0) {
         SetLastError(ERROR_PROC_NOT_FOUND);
     }
@@ -1256,9 +1637,13 @@ ProcAddress resolve_import(std::string_view module, std::string_view name) {
 }
 
 ProcAddress resolve_import_ordinal(std::string_view module, uint32_t ordinal) {
+    char stack_buf[128];
+    std::string overflow;
+    const std::string_view canonical =
+        canonical_module_name_into(module, stack_buf, sizeof(stack_buf), overflow);
     auto& reg = module_registry();
     std::shared_lock<std::shared_mutex> lock(reg.mutex);
-    const Module* m = reg.find_locked(canonical_module_name(module));
+    const Module* m = reg.find_locked(canonical);
     if (m == nullptr) {
         SetLastError(ERROR_MOD_NOT_FOUND);
         return 0;

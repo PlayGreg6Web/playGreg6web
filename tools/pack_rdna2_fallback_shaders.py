@@ -61,6 +61,7 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from enum import IntEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -333,6 +334,21 @@ _TILDE_PATH_RE = re.compile(r"(?<![A-Za-z0-9._-])~[A-Za-z0-9._-]*/[^\s\"'<>|,;()
 _POSIX_PATH_RE = re.compile(
     r"/(?:[A-Za-z]/(?:Users|Program|Windows)|Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes|cygdrive|srv|media|run)/[^\s\"'<>|,;()\[\]]*"
 )
+_PATH_SEP_RE = re.compile(r"[/\\]+")
+_HEX_DIGITS_RE = re.compile(r"[0-9a-fA-F]+")
+_WGSL_COMMENT_TOKEN_RE = re.compile(r"//|/\*|\*/|\n")
+_STAGE_ATTR_RES: tuple[tuple[ShaderStage, re.Pattern[str]], ...] = (
+    (ShaderStage.VERTEX, re.compile(r"@vertex\b")),
+    (ShaderStage.FRAGMENT, re.compile(r"@fragment\b")),
+    (ShaderStage.COMPUTE, re.compile(r"@compute\b")),
+)
+_ENTRY_POINT_RES: dict[ShaderStage, re.Pattern[str]] = {
+    ShaderStage.VERTEX: re.compile(r"@vertex\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ShaderStage.FRAGMENT: re.compile(r"@fragment\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)"),
+    ShaderStage.COMPUTE: re.compile(r"@compute\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)"),
+}
+_FALLBACK_FN_RE = re.compile(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)")
+_FS_MAIN_RE = re.compile(r"\bfn\s+fs_main\b")
 
 
 class PackerError(ValueError):
@@ -357,7 +373,7 @@ def _add_username_candidate(names: list[str], raw: str) -> None:
         return
     parts = [cleaned]
     if "\\" in cleaned or "/" in cleaned:
-        leaf = re.split(r"[/\\]+", cleaned.rstrip("/\\"))[-1].strip()
+        leaf = _PATH_SEP_RE.split(cleaned.rstrip("/\\"))[-1].strip()
         if leaf and leaf not in parts:
             parts.append(leaf)
     for item in parts:
@@ -372,7 +388,7 @@ def _current_usernames() -> list[str]:
     for home_key in ("HOME", "USERPROFILE"):
         home_raw = os.environ.get(home_key, "").strip().rstrip("/\\")
         if home_raw:
-            leaf = re.split(r"[/\\]+", home_raw)[-1]
+            leaf = _PATH_SEP_RE.split(home_raw)[-1]
             _add_username_candidate(names, leaf)
     try:
         _add_username_candidate(names, Path.home().name)
@@ -382,8 +398,27 @@ def _current_usernames() -> list[str]:
     return names
 
 
-def sanitize_text(raw: str | None) -> str:
-    """Strip file URIs, Windows/UNC/POSIX/tilde host paths, and active OS usernames from text."""
+@lru_cache(maxsize=32)
+def _compile_username_patterns_cached(
+    usernames: tuple[str, ...],
+) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(
+            rf"(?<![A-Za-z0-9]){re.escape(username)}(?![A-Za-z0-9])",
+            re.IGNORECASE,
+        )
+        for username in usernames
+    )
+
+
+def _compile_username_patterns() -> tuple[re.Pattern[str], ...]:
+    return _compile_username_patterns_cached(tuple(_current_usernames()))
+
+
+def _sanitize_text_with_patterns(
+    raw: str | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if raw is None:
         return ""
     text = str(raw)
@@ -394,47 +429,71 @@ def sanitize_text(raw: str | None) -> str:
     text = _UNC_FS_PATH_RE.sub("<path>", text)
     text = _TILDE_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9]){re.escape(username)}(?![A-Za-z0-9])",
-            re.IGNORECASE,
-        )
+    for pattern in username_patterns:
         text = pattern.sub("<user>", text)
     return text
 
 
-def sanitize_label(source: str | Path | None) -> str:
-    """Return a strictly sanitized basename-only label (zero host paths/usernames)."""
+def sanitize_text(raw: str | None) -> str:
+    """Strip file URIs, Windows/UNC/POSIX/tilde host paths, and active OS usernames from text."""
+    if raw is None:
+        return ""
+    return _sanitize_text_with_patterns(raw, _compile_username_patterns())
+
+
+def _sanitize_label_with_patterns(
+    source: str | Path | None,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if source is None:
         return "<none>"
     raw = str(source).strip()
     if not raw:
         return "<unknown>"
     if raw.startswith("<") and raw.endswith(">"):
-        return sanitize_text(raw)
+        return _sanitize_text_with_patterns(raw, username_patterns)
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or base in (".", "..") or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
-    return sanitize_text(base)
+    return _sanitize_text_with_patterns(base, username_patterns)
+
+
+def sanitize_label(source: str | Path | None) -> str:
+    """Return a strictly sanitized basename-only label (zero host paths/usernames)."""
+    if source is None:
+        return "<none>"
+    return _sanitize_label_with_patterns(source, _compile_username_patterns())
+
+
+def _sanitize_value_with_patterns(
+    value: Any,
+    username_patterns: Sequence[re.Pattern[str]],
+) -> Any:
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return f"<bytes:{len(value)}>"
+    if isinstance(value, str):
+        return _sanitize_text_with_patterns(value, username_patterns)
+    if isinstance(value, Path):
+        return _sanitize_label_with_patterns(value, username_patterns)
+    if isinstance(value, Mapping):
+        return {
+            _sanitize_text_with_patterns(str(k), username_patterns): _sanitize_value_with_patterns(
+                v, username_patterns
+            )
+            for k, v in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value_with_patterns(v, username_patterns) for v in value]
+    return value
 
 
 def sanitize_value(value: Any) -> Any:
     """Recursively sanitize strings/paths and strip raw binary payloads."""
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<bytes:{len(value)}>"
-    if isinstance(value, str):
-        return sanitize_text(value)
-    if isinstance(value, Path):
-        return sanitize_label(value)
-    if isinstance(value, Mapping):
-        return {sanitize_text(str(k)): sanitize_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [sanitize_value(v) for v in value]
-    return value
+    return _sanitize_value_with_patterns(value, _compile_username_patterns())
 
 
 def render_json_summary(report: Mapping[str, Any]) -> str:
@@ -444,14 +503,22 @@ def render_json_summary(report: Mapping[str, Any]) -> str:
 
 def sanitize_os_error(source: str | Path, exc: OSError) -> str:
     """Format an OSError without ever leaking host paths or usernames."""
-    label = sanitize_label(source)
-    reason = sanitize_text(exc.strerror or type(exc).__name__)
+    patterns = _compile_username_patterns()
+    label = _sanitize_label_with_patterns(source, patterns)
+    reason = _sanitize_text_with_patterns(exc.strerror or type(exc).__name__, patterns)
     return f"failed to access {label}: {reason}"
 
 
 # ---------------------------------------------------------------------------
 # Output path safety guard (no generated packs/reports in tracked repo dirs)
 # ---------------------------------------------------------------------------
+
+
+def _is_under_resolved(target: Path, root: Path) -> bool:
+    try:
+        return target.is_relative_to(root)
+    except (OSError, ValueError):
+        return False
 
 
 def _is_under(path: Path, root: Path) -> bool:
@@ -465,9 +532,9 @@ def is_safe_output_path(path: Path | str, *, repo_root: Path | str = REPO_ROOT) 
     """Return True iff `path` is under gitignored `work/`/`local-data/` or outside repo."""
     target = Path(path).expanduser().resolve()
     root = Path(repo_root).resolve()
-    if not _is_under(target, root):
+    if not _is_under_resolved(target, root):
         return True
-    return any(_is_under(target, root / name) for name in ALLOWED_REPO_OUTPUT_DIR_NAMES)
+    return any(_is_under_resolved(target, (root / name).resolve()) for name in ALLOWED_REPO_OUTPUT_DIR_NAMES)
 
 
 def validate_output_path(
@@ -478,7 +545,10 @@ def validate_output_path(
 ) -> Path:
     """Resolve and validate that an output file path is not inside a tracked repo directory."""
     target = Path(path).expanduser().resolve()
-    if not is_safe_output_path(target, repo_root=repo_root):
+    root = Path(repo_root).resolve()
+    if _is_under_resolved(target, root) and not any(
+        _is_under_resolved(target, (root / name).resolve()) for name in ALLOWED_REPO_OUTPUT_DIR_NAMES
+    ):
         raise UnsafeOutputPathError(
             f"refusing to write {flag_name} into a tracked repository directory "
             "(must be under gitignored work/, local-data/, or outside the repository)"
@@ -501,8 +571,8 @@ def normalize_shader_hash(value: int | str) -> int:
         return value
     if isinstance(value, str):
         trimmed = value.strip()
-        raw_hex = trimmed[2:] if trimmed.lower().startswith("0x") else trimmed
-        if not raw_hex or len(raw_hex) > 16 or not re.fullmatch(r"[0-9a-fA-F]+", raw_hex):
+        raw_hex = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
+        if not raw_hex or len(raw_hex) > 16 or _HEX_DIGITS_RE.fullmatch(raw_hex) is None:
             raise PackerError(f"invalid hex shader hash: {sanitize_text(trimmed)!r}", code="invalid_hash")
         return int(raw_hex, 16)
     raise PackerError(f"unsupported shader hash type: {type(value).__name__}", code="invalid_hash")
@@ -560,43 +630,56 @@ def normalize_profile(profile: str | None) -> str:
 
 def strip_wgsl_comments(source: str) -> str:
     """Strip WGSL `//` line comments and nested `/* ... */` block comments."""
+    if "//" not in source and "/*" not in source:
+        return source
     out: list[str] = []
-    i = 0
-    n = len(source)
+    last = 0
     block_depth = 0
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
+    in_line_comment = False
+    for match in _WGSL_COMMENT_TOKEN_RE.finditer(source):
+        start, end = match.span()
+        tok = match.group(0)
+        if in_line_comment:
+            if tok == "\n":
+                if start > last:
+                    out.append(" " * (start - last))
+                out.append("\n")
+                in_line_comment = False
+                last = end
+            continue
         if block_depth > 0:
-            if ch == "/" and nxt == "*":
+            if start > last:
+                out.append(" " * (start - last))
+            if tok == "/*":
                 block_depth += 1
                 out.append("  ")
-                i += 2
-            elif ch == "*" and nxt == "/":
+            elif tok == "*/":
                 block_depth -= 1
                 out.append("  ")
-                i += 2
-            elif ch == "\n":
+            elif tok == "\n":
                 out.append("\n")
-                i += 1
             else:
-                out.append(" ")
-                i += 1
+                out.append("  ")
+            last = end
             continue
-        if ch == "/" and nxt == "/":
+        if tok == "//":
+            if start > last:
+                out.append(source[last:start])
             out.append("  ")
-            i += 2
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
+            in_line_comment = True
+            last = end
+        elif tok == "/*":
+            if start > last:
+                out.append(source[last:start])
+            out.append("  ")
             block_depth = 1
-            out.append("  ")
-            i += 2
-            continue
-        out.append(ch)
-        i += 1
+            last = end
+    tail_len = len(source) - last
+    if tail_len > 0:
+        if in_line_comment or block_depth > 0:
+            out.append(" " * tail_len)
+        else:
+            out.append(source[last:])
     return "".join(out)
 
 
@@ -604,12 +687,8 @@ def detect_wgsl_stages(wgsl: str) -> tuple[ShaderStage, ...]:
     """Detect `@vertex`, `@fragment`, and `@compute` entry-point stages in WGSL source."""
     stripped = strip_wgsl_comments(wgsl)
     found: list[ShaderStage] = []
-    for stage, attr in (
-        (ShaderStage.VERTEX, "vertex"),
-        (ShaderStage.FRAGMENT, "fragment"),
-        (ShaderStage.COMPUTE, "compute"),
-    ):
-        if re.search(rf"@{attr}\b", stripped):
+    for stage, pattern in _STAGE_ATTR_RES:
+        if pattern.search(stripped):
             found.append(stage)
     return tuple(found)
 
@@ -617,11 +696,10 @@ def detect_wgsl_stages(wgsl: str) -> tuple[ShaderStage, ...]:
 def extract_entry_point(wgsl: str, stage: ShaderStage) -> str:
     """Extract the WGSL entry-point function name for `stage`, matching G34."""
     stripped = strip_wgsl_comments(wgsl)
-    stage_name = stage.as_str()
-    match = re.search(rf"@{stage_name}\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+    match = _ENTRY_POINT_RES[stage].search(stripped)
     if match:
         return match.group(1)
-    fallback = re.search(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+    fallback = _FALLBACK_FN_RE.search(stripped)
     if fallback:
         return fallback.group(1)
     return DEFAULT_ENTRY_POINTS[stage]
@@ -637,9 +715,9 @@ def normalize_fragment_entry_point(wgsl: str) -> tuple[str, bool]:
     comment-safely to `fs_main` while leaving custom entry names untouched.
     """
     stripped = strip_wgsl_comments(wgsl)
-    if re.search(r"\bfn\s+fs_main\b", stripped):
+    if _FS_MAIN_RE.search(stripped):
         return wgsl, False
-    match = re.search(r"@fragment\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)", stripped)
+    match = _ENTRY_POINT_RES[ShaderStage.FRAGMENT].search(stripped)
     if not match or match.group(1) != "ps_main":
         return wgsl, False
     updated = wgsl[: match.start(1)] + "fs_main" + wgsl[match.end(1) :]
@@ -940,7 +1018,12 @@ class WgslOverrideIndex:
                 return hit
         return None
 
-    def infer_stage_for_unknown(self, shader_hash: int) -> tuple[ShaderStage, WgslOverrideFile] | None:
+    def infer_stage_for_unknown(
+        self,
+        shader_hash: int,
+        *,
+        _raw_wgsl_cache: dict[Path, str] | None = None,
+    ) -> tuple[ShaderStage, WgslOverrideFile] | None:
         """Attempt to infer a stage for an `'unknown'` scan hit from `--wgsl-dir` overrides."""
         bare = format_hash_bare(shader_hash)
         prefixed = format_shader_hash(shader_hash)
@@ -964,7 +1047,12 @@ class WgslOverrideIndex:
         for candidate in (f"{bare}.wgsl", f"{prefixed}.wgsl"):
             hit = self.files_by_lower_name.get(candidate.lower())
             if hit is not None:
-                wgsl = read_override_wgsl(hit)
+                if _raw_wgsl_cache is not None and hit.path in _raw_wgsl_cache:
+                    wgsl = _raw_wgsl_cache[hit.path]
+                else:
+                    wgsl = read_override_wgsl(hit)
+                    if _raw_wgsl_cache is not None:
+                        _raw_wgsl_cache[hit.path] = wgsl
                 detected = detect_wgsl_stages(wgsl)
                 if len(detected) == 1:
                     return detected[0], hit
@@ -1223,8 +1311,8 @@ def verify_wgpk_pack(
             code="wgpk_invalid_buffer",
         )
 
-    raw = bytes(data)
-    total_len = len(raw)
+    mv = memoryview(data)
+    total_len = len(mv)
 
     if total_len < PACK_HEADER_BYTES:
         raise PackerError(
@@ -1232,7 +1320,7 @@ def verify_wgpk_pack(
             code="wgpk_truncated_header",
         )
 
-    magic, version, entry_count, flags = PACK_HEADER_STRUCT.unpack_from(raw, 0)
+    magic, version, entry_count, flags = PACK_HEADER_STRUCT.unpack_from(mv, 0)
     if magic != PACK_MAGIC:
         raise PackerError(
             f"invalid WGPK magic {magic!r} (expected {PACK_MAGIC!r})",
@@ -1257,10 +1345,11 @@ def verify_wgpk_pack(
     seen_hashes: dict[int, int] = {}
     non_empty_ranges: list[tuple[int, int, int]] = []
     stage_counts = {"vertex": 0, "fragment": 0, "compute": 0}
+    raw_bytes_like = data if isinstance(data, (bytes, bytearray)) else None
 
     for idx in range(entry_count):
         base = PACK_HEADER_BYTES + idx * PACK_ENTRY_BYTES
-        shader_hash, stage_raw, _reserved, offset, length = PACK_ENTRY_STRUCT.unpack_from(raw, base)
+        shader_hash, stage_raw, _reserved, offset, length = PACK_ENTRY_STRUCT.unpack_from(mv, base)
 
         try:
             stage = ShaderStage(stage_raw)
@@ -1294,7 +1383,10 @@ def verify_wgpk_pack(
         wgsl_text = ""
         if verify_utf8:
             try:
-                wgsl_text = raw[start:end].decode("utf-8")
+                if raw_bytes_like is not None:
+                    wgsl_text = raw_bytes_like[start:end].decode("utf-8")
+                else:
+                    wgsl_text = bytes(mv[start:end]).decode("utf-8")
             except UnicodeDecodeError as exc:
                 raise PackerError(
                     f"entry {idx} payload is not valid UTF-8",
@@ -1314,13 +1406,16 @@ def verify_wgpk_pack(
 
     if len(non_empty_ranges) > 1:
         non_empty_ranges.sort(key=lambda item: (item[0], item[1], item[2]))
-        for prev, curr in zip(non_empty_ranges, non_empty_ranges[1:]):
+        it = iter(non_empty_ranges)
+        prev = next(it)
+        for curr in it:
             if curr[0] < prev[1]:
                 raise PackerError(
                     f"overlapping payload ranges between entry {prev[2]} [{prev[0]}..{prev[1]}) "
                     f"and entry {curr[2]} [{curr[0]}..{curr[1]})",
                     code="wgpk_overlapping_payloads",
                 )
+            prev = curr
 
     canonical_hash_order = all(
         entries[i].shader_hash > entries[i - 1].shader_hash for i in range(1, len(entries))
@@ -1364,7 +1459,7 @@ def verify_wgpk_pack(
         canonical_hash_order=canonical_hash_order,
         canonical_pair_order=canonical_pair_order,
         stage_counts=stage_counts,
-        pack_sha256=hashlib.sha256(raw).hexdigest(),
+        pack_sha256=hashlib.sha256(mv).hexdigest(),
         entries=tuple(entries),
     )
 
@@ -1645,13 +1740,16 @@ def build_fallback_pack(
 
     skipped_unknown_stage = 0
     seen_unresolved_unknown: set[int] = set()
+    raw_override_cache: dict[Path, str] = {}
     for shader_hash in unknown_hashes_seen:
         if shader_hash in known_hashes:
             # Resolved by another record with a known stage.
             duplicate_collapsed += 1
             continue
         if override_index is not None:
-            inferred = override_index.infer_stage_for_unknown(shader_hash)
+            inferred = override_index.infer_stage_for_unknown(
+                shader_hash, _raw_wgsl_cache=raw_override_cache
+            )
             if inferred is not None:
                 inferred_stage, _override_file = inferred
                 pair = (shader_hash, inferred_stage)
@@ -1692,8 +1790,11 @@ def build_fallback_pack(
             f"{stage_conflict_hashes} shader hash(es) appear under multiple stages"
         )
 
-    resolved_specs: list[tuple[int, ShaderStage, str, str, str | None, str | None]] = []
-    wgsl_cache: dict[tuple[Path, ShaderStage], tuple[str, bool]] = {}
+    resolved_specs: list[tuple[int, ShaderStage, str, str, str | None, str | None, str]] = []
+    wgsl_cache: dict[tuple[Path, ShaderStage], tuple[str, bool, str]] = {}
+    profile_entry_points: dict[ShaderStage, str] = {
+        st: extract_entry_point(tpl, st) for st, tpl in profile_templates.items()
+    }
 
     for shader_hash, stage in sorted_pairs:
         override_hit = override_index.lookup(shader_hash, stage) if override_index is not None else None
@@ -1701,29 +1802,41 @@ def build_fallback_pack(
             cache_key = (override_hit.path, stage)
             cached = wgsl_cache.get(cache_key)
             if cached is None:
-                raw_wgsl = read_override_wgsl(override_hit)
+                raw_wgsl = raw_override_cache.get(override_hit.path)
+                if raw_wgsl is None:
+                    raw_wgsl = read_override_wgsl(override_hit)
+                    raw_override_cache[override_hit.path] = raw_wgsl
                 if stage == ShaderStage.FRAGMENT:
                     wgsl, renamed = normalize_fragment_entry_point(raw_wgsl)
                 else:
                     wgsl, renamed = raw_wgsl, False
-                wgsl_cache[cache_key] = (wgsl, renamed)
+                entry_point = extract_entry_point(wgsl, stage)
+                wgsl_cache[cache_key] = (wgsl, renamed, entry_point)
             else:
-                wgsl, renamed = cached
+                wgsl, renamed, entry_point = cached
             if renamed:
                 warnings.append(
                     f"normalized fragment entry point 'ps_main' -> 'fs_main' for {format_shader_hash(shader_hash)}"
                 )
             resolved_specs.append(
-                (shader_hash, stage, wgsl, "override", None, override_hit.filename)
+                (shader_hash, stage, wgsl, "override", None, override_hit.filename, entry_point)
             )
         else:
             wgsl = profile_templates[stage]
             resolved_specs.append(
-                (shader_hash, stage, wgsl, "profile", canonical_profile, None)
+                (
+                    shader_hash,
+                    stage,
+                    wgsl,
+                    "profile",
+                    canonical_profile,
+                    None,
+                    profile_entry_points[stage],
+                )
             )
 
     pack_bytes, ranges = serialize_wgpk(
-        [(h, st, wgsl) for h, st, wgsl, _src, _prof, _ov in resolved_specs],
+        [(h, st, wgsl) for h, st, wgsl, _src, _prof, _ov, _ep in resolved_specs],
         flags=flags,
         canonical_sort=True,
         reject_duplicate_hashes=reject_duplicate_hashes,
@@ -1738,7 +1851,7 @@ def build_fallback_pack(
     pack_sha256 = verification.pack_sha256
 
     packed_entries: list[PackedShaderEntry] = []
-    for (shader_hash, stage, wgsl, source, prof, override_file), (offset, length) in zip(
+    for (shader_hash, stage, wgsl, source, prof, override_file, entry_point), (offset, length) in zip(
         resolved_specs, ranges, strict=True
     ):
         packed_entries.append(
@@ -1749,7 +1862,7 @@ def build_fallback_pack(
                 source=source,
                 profile=prof,
                 override_file=override_file,
-                entry_point=extract_entry_point(wgsl, stage),
+                entry_point=entry_point,
                 pack_offset=offset,
                 pack_length=length,
             )
@@ -1957,8 +2070,13 @@ def main(
                     **summary.to_summary_dict(),
                 }
             )
-            if report_path is not None:
-                atomic_write_text(report_path, render_json_summary(verify_report))
+            rendered_verify_json = (
+                json.dumps(verify_report, indent=2) + "\n"
+                if (report_path is not None or args.json)
+                else None
+            )
+            if report_path is not None and rendered_verify_json is not None:
+                atomic_write_text(report_path, rendered_verify_json)
         except PackerError as exc:
             print(f"Error: {sanitize_text(exc.message)}", file=sys.stderr)
             return 1
@@ -1966,8 +2084,8 @@ def main(
             print(f"Error: {sanitize_os_error(args.verify_pack, exc)}", file=sys.stderr)
             return 1
 
-        if args.json:
-            sys.stdout.write(render_json_summary(verify_report))
+        if args.json and rendered_verify_json is not None:
+            sys.stdout.write(rendered_verify_json)
         else:
             sys.stdout.write(render_verification_text_summary(verify_report))
         return 0
@@ -2024,8 +2142,13 @@ def main(
         )
 
         atomic_write_bytes(out_path, result.pack_bytes)
-        if report_path is not None:
-            atomic_write_text(report_path, render_json_summary(report))
+        rendered_report_json = (
+            json.dumps(report, indent=2) + "\n"
+            if (report_path is not None or args.json)
+            else None
+        )
+        if report_path is not None and rendered_report_json is not None:
+            atomic_write_text(report_path, rendered_report_json)
 
     except PackerError as exc:
         print(f"Error: {sanitize_text(exc.message)}", file=sys.stderr)
@@ -2034,8 +2157,8 @@ def main(
         print(f"Error: {sanitize_os_error(args.out, exc)}", file=sys.stderr)
         return 1
 
-    if args.json:
-        sys.stdout.write(render_json_summary(report))
+    if args.json and rendered_report_json is not None:
+        sys.stdout.write(rendered_report_json)
     else:
         sys.stdout.write(render_text_summary(report))
     return 0

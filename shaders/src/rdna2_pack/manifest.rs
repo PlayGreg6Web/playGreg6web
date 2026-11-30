@@ -804,7 +804,7 @@ pub(super) fn translate_manifest_stage(
                     is_mesh: effective_is_mesh || out.mesh_output.is_some(),
                 }
             } else {
-                TranslatedStageOutcome::Translated(TranslatedStageData::from_output(out))
+                TranslatedStageOutcome::Translated(Box::new(TranslatedStageData::from_output(out)))
             }
         }
         Ok(_) => make_shader_failure(

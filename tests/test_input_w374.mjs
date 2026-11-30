@@ -14,6 +14,8 @@ import {
   MIN_SCRIPT_HOLD_MS,
   CHROME_MENU_FLOW_4_HOLD_MS,
   CHROME_LEGAL_TERMS_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS,
+  CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS,
   FIRST_VISIBLE_FRAME_ANCHOR_PRESETS,
   INTERACTIVE_YIELD_PRESETS,
   INPUT_SCRIPT_PRESETS,
@@ -474,8 +476,8 @@ test('W374 chrome-menu-flow-6 preset schedule, FIRST_VISIBLE_FRAME anchor, inter
   assert.equal(spec.yieldOnUserInput, true);
   assert.equal(spec.events.length, 30);
   assert.equal(spec.loop.startMs, 85000);
-  assert.equal(spec.loop.periodMs, 16000);
-  assert.equal(spec.loop.events, CHROME_LEGAL_TERMS_ACCEPT_OFFSETS);
+  assert.equal(spec.loop.periodMs, CHROME_LEGAL_TERMS_FULL_SCROLL_PERIOD_MS);
+  assert.equal(spec.loop.events, CHROME_LEGAL_TERMS_FULL_SCROLL_ACCEPT_OFFSETS);
 
   for (const ev of spec.events) {
     assert.ok(ev.holdMs >= MIN_SCRIPT_HOLD_MS);
@@ -491,8 +493,8 @@ test('W374 chrome-menu-flow-6 preset schedule, FIRST_VISIBLE_FRAME anchor, inter
   assert.equal(player.sampleAt(2000).buttonsMask, INPUT_BUTTONS.A);
   assert.equal(player.sampleAt(35000).buttonsMask, INPUT_BUTTONS.DPAD_UP);
   assert.equal(player.sampleAt(85000).buttonsMask, INPUT_BUTTONS.DPAD_UP);
-  assert.ok(player.sampleAt(87700).sticks.ry < -0.9);
-  assert.equal(player.sampleAt(89000).buttonsMask, INPUT_BUTTONS.A);
+  assert.ok(player.sampleAt(87700).sticks.ry === -1.0);
+  assert.equal(player.sampleAt(96600).buttonsMask, INPUT_BUTTONS.A);
 
   // Full 160 s sweep: never presses B.
   for (let t = 0; t <= 160000; t += 100) {
@@ -587,8 +589,8 @@ test('W374 interactive scripted-input yield guard pauses on keyboard, Pointer Lo
     setTimeoutFn: clock2.setTimeoutFn,
     clearTimeoutFn: clock2.clearTimeoutFn,
   });
-  clock2.advanceTo(87700); // Legal Terms right-stick scroll ry = -0.95
-  approxEqual(bridge2.getSnapshot().ry, -0.95);
+  clock2.advanceTo(87700); // Legal Terms right-stick scroll ry = -1.0
+  approxEqual(bridge2.getSnapshot().ry, -1.0);
 
   env2.lockPointer();
   env2.win.dispatch('mousemove', { movementX: 15, movementY: -6 });

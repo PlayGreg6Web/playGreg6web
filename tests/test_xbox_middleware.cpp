@@ -919,6 +919,122 @@ void test_xma_census_wrap_and_xapu_loopback_cap() {
     CHECK(pg6_mw_xapu_disconnect(xapu) == S_OK_HR);
 }
 
+void test_bink_apu_xapu_concurrency_and_wrap() {
+    // 1. Bink2 multi-movie steady-state flat live table, swap-and-pop close, pacing, and goto/loop.
+    auto make_kb2_header = [](uint32_t w, uint32_t h, uint32_t frames, uint32_t fps) {
+        std::vector<uint8_t> img(64u, 0u);
+        img[0] = 'K';
+        img[1] = 'B';
+        img[2] = '2';
+        img[3] = 'j';
+        const uint32_t words[9] = {0u, 56u, frames, 1024u, 0u, w, h, fps, 1u};
+        std::memcpy(img.data() + 4u, words + 1u, 8u * sizeof(uint32_t));
+        return img;
+    };
+    const std::vector<uint8_t> hdr_a = make_kb2_header(3840u, 2160u, 10u, 60u);
+    const std::vector<uint8_t> hdr_b = make_kb2_header(1920u, 1080u, 8u, 30u);
+    constexpr uint32_t kBinkFromMemory = 0x04000000u;
+    Pg6HBink a = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(hdr_a.data()), nullptr, kBinkFromMemory);
+    Pg6HBink b = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(hdr_b.data()), nullptr, kBinkFromMemory);
+    CHECK(a != nullptr && b != nullptr);
+    CHECK(a->width == 3840u && a->height == 2160u);
+    CHECK(b->width == 1920u && b->height == 1080u);
+    // Close first handle so swap-and-pop moves `b` to slot 0, then exercise `b` thoroughly.
+    pg6_mw_bink_close(a);
+    CHECK(pg6_mw_bink_do_frame(a) == 0);  // stale handle safely ignored
+    for (uint32_t f = 1u; f <= 16u; ++f) {
+        CHECK(pg6_mw_bink_do_frame(b) == 0);
+        CHECK(b->frame_buffers.frame_num == ((b->frame_num - 1u) % 2u));
+        pg6_mw_bink_next_frame(b);
+    }
+    CHECK(b->frame_num == 1u);  // 1 + 16 mod 8 wraps cleanly back to frame 1
+    CHECK(pg6_mw_bink_pause(b, 1) == 1);
+    CHECK(pg6_mw_bink_wait(b) == 1);
+    CHECK(pg6_mw_bink_pause(b, 0) == 0);
+    pg6_mw_bink_goto(b, 5u, 0);
+    CHECK(b->frame_num == 5u);
+    pg6_mw_bink_close(b);
+
+    // 2. APU shared_mutex concurrent readers + writer stress test.
+    auto& guest_heap = playgta6::os::default_guest_heap();
+    struct Pinned {
+        void* va = nullptr;
+        void* host = nullptr;
+        Pg6ApuAddress phys = 0u;
+        uint32_t size = 0u;
+    };
+    Pinned pinned[4]{};
+    for (int i = 0; i < 4; ++i) {
+        pinned[i].size = 4096u;
+        CHECK(pg6_mw_apu_alloc(&pinned[i].va, &pinned[i].phys, pinned[i].size, 256u, 0u) == S_OK_HR);
+        pinned[i].host = guest_heap.to_host(reinterpret_cast<uintptr_t>(pinned[i].va));
+        CHECK(pinned[i].host != nullptr);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> reader_errors{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            while (!stop.load(std::memory_order_acquire)) {
+                const auto& p = pinned[t];
+                void* mapped = pg6_mw_apu_map_apu_range(p.phys + 128u, 512u);
+                if (mapped != static_cast<uint8_t*>(p.host) + 128u) {
+                    reader_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (pg6_mw_apu_map_virtual_address(static_cast<uint8_t*>(p.host) + 64u) != p.phys + 64u) {
+                    reader_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (pg6_mw_apu_is_virtual_address_valid(p.host, p.size) != 1) {
+                    reader_errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (uint32_t iter = 0; iter < 200u; ++iter) {
+        void* va = nullptr;
+        Pg6ApuAddress phys = 0u;
+        CHECK(pg6_mw_apu_alloc(&va, &phys, 1024u, 64u, 0u) == S_OK_HR);
+        void* host = guest_heap.to_host(reinterpret_cast<uintptr_t>(va));
+        CHECK(pg6_mw_apu_map_apu_range(phys, 1024u) == host);
+        CHECK(pg6_mw_apu_free(host) == S_OK_HR);
+    }
+    stop.store(true, std::memory_order_release);
+    for (auto& th : readers) {
+        th.join();
+    }
+    CHECK(reader_errors.load() == 0u);
+    for (int i = 0; i < 4; ++i) {
+        CHECK(pg6_mw_apu_free(pinned[i].host) == S_OK_HR);
+    }
+
+    // 3. XApu loopback ring wrap-around with mixed inline (<= 128 B) and large (> 128 B) payloads.
+    Pg6XApuHandle xapu = nullptr;
+    CHECK(pg6_mw_xapu_connect(nullptr, &xapu) == S_OK_HR);
+    std::vector<uint8_t> out_buf(512u, 0u);
+    for (uint32_t iter = 0; iter < 600u; ++iter) {
+        const uint32_t sz = (iter % 3u == 0u) ? 256u : ((iter % 3u == 1u) ? 64u : 128u);
+        std::vector<uint8_t> payload(sz);
+        for (uint32_t k = 0; k < sz; ++k) {
+            payload[k] = static_cast<uint8_t>((iter * 13u + k * 7u) & 0xFFu);
+        }
+        CHECK(pg6_mw_xapu_enqueue_command(xapu, payload.data(), sz) == S_OK_HR);
+        if (iter >= 10u) {
+            const uint32_t expected_iter = iter - 10u;
+            const uint32_t expected_sz = (expected_iter % 3u == 0u) ? 256u : ((expected_iter % 3u == 1u) ? 64u : 128u);
+            uint32_t got = 0u;
+            CHECK(pg6_mw_xapu_dequeue_result(xapu, out_buf.data(), static_cast<uint32_t>(out_buf.size()), &got) == S_OK_HR);
+            CHECK(got == expected_sz);
+            for (uint32_t k = 0; k < expected_sz; ++k) {
+                CHECK(out_buf[k] == static_cast<uint8_t>((expected_iter * 13u + k * 7u) & 0xFFu));
+            }
+        }
+    }
+    uint32_t remaining = 0u;
+    CHECK(pg6_mw_xapu_get_result_count(xapu, &remaining) == S_OK_HR);
+    CHECK(remaining == 10u);
+    CHECK(pg6_mw_xapu_disconnect(xapu) == S_OK_HR);
+}
+
 }  // namespace
 
 int main() {
@@ -929,6 +1045,7 @@ int main() {
     test_ffx_bvh_mf();
     test_apu_heap_reuse_and_lookup_stress();
     test_xma_census_wrap_and_xapu_loopback_cap();
+    test_bink_apu_xapu_concurrency_and_wrap();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xbox_middleware FAILED with %d failure(s).\n", g_failures);

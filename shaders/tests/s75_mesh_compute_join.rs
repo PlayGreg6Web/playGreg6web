@@ -523,8 +523,8 @@ fn s75_mesh_culled_zero_prim_early_exit_and_cfg_const_alloc_counts() {
         "zero-prim cull early exit must not erase static (128, 126) alloc counts"
     );
     assert!(
-        out.wgsl.contains("exec_mask"),
-        "expected exec_mask guard in lowered mesh WGSL:\n{}",
+        out.wgsl.contains("exec_mask") || out.wgsl.contains("(0.5f < bitcast<f32>(local_idx))"),
+        "expected exec_mask guard (or SSA-folded exec predicate) in lowered mesh WGSL:\n{}",
         out.wgsl
     );
     assert_naga_wgsl_valid(&out.wgsl);

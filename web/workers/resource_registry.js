@@ -50,13 +50,20 @@
     }),
   });
 
+  const EMPTY_OBJ = Object.freeze({});
+  let _cachedPerfProfileMod = null;
+
   function _resolvePerfProfileModule() {
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6PerfProfile) {
       return globalThis.PlayGta6PerfProfile;
     }
+    if (_cachedPerfProfileMod !== null) {
+      return _cachedPerfProfileMod;
+    }
     if (typeof require === 'function') {
       try {
-        return require('./perf_profile.js');
+        _cachedPerfProfileMod = require('./perf_profile.js');
+        return _cachedPerfProfileMod;
       } catch {
         return null;
       }
@@ -357,6 +364,29 @@
     rgba32float: 16,
   });
 
+  const TEXTURE_FORMAT_LOOKUP = Object.create(null);
+  for (let _fi = 1; _fi < TEXTURE_FORMAT_NAMES.length; _fi += 1) {
+    TEXTURE_FORMAT_LOOKUP[TEXTURE_FORMAT_NAMES[_fi]] = TEXTURE_FORMAT_NAMES[_fi];
+  }
+  const SRGB_SIBLING_LOOKUP = Object.create(null);
+  for (const _sk in SRGB_SIBLING_FORMATS) {
+    if (Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, _sk)) {
+      SRGB_SIBLING_LOOKUP[_sk] = SRGB_SIBLING_FORMATS[_sk];
+    }
+  }
+  const DEPTH_STENCIL_ASPECT_LOOKUP = Object.create(null);
+  for (const _dk in DEPTH_STENCIL_ASPECT_FORMATS) {
+    if (Object.prototype.hasOwnProperty.call(DEPTH_STENCIL_ASPECT_FORMATS, _dk)) {
+      DEPTH_STENCIL_ASPECT_LOOKUP[_dk] = DEPTH_STENCIL_ASPECT_FORMATS[_dk];
+    }
+  }
+  const UNCOMPRESSED_BPP_LOOKUP = Object.create(null);
+  for (const _uk in UNCOMPRESSED_FORMAT_BPP) {
+    if (Object.prototype.hasOwnProperty.call(UNCOMPRESSED_FORMAT_BPP, _uk)) {
+      UNCOMPRESSED_BPP_LOOKUP[_uk] = UNCOMPRESSED_FORMAT_BPP[_uk];
+    }
+  }
+
   const RESOURCE_KIND = Object.freeze({
     BUFFER: 'buffer',
     TEXTURE: 'texture',
@@ -510,7 +540,15 @@
   }
 
   function isBcFormat(format) {
-    return typeof format === 'string' && BC_FORMAT_SET.has(format.toLowerCase());
+    if (typeof format !== 'string' || format.length < 10) {
+      return false;
+    }
+    const c0 = format.charCodeAt(0);
+    const c1 = format.charCodeAt(1);
+    if ((c0 !== 98 && c0 !== 66) || (c1 !== 99 && c1 !== 67)) {
+      return false;
+    }
+    return BC_FORMAT_SET.has(format) || BC_FORMAT_SET.has(format.toLowerCase());
   }
 
   /**
@@ -520,7 +558,13 @@
    * @returns {boolean}
    */
   function isSrgbFormat(format) {
-    return typeof format === 'string' && format.trim().toLowerCase().endsWith('-srgb');
+    if (typeof format !== 'string' || format.length < 5) {
+      return false;
+    }
+    if (format.endsWith('-srgb')) {
+      return true;
+    }
+    return format.trim().toLowerCase().endsWith('-srgb');
   }
 
   /**
@@ -532,14 +576,19 @@
    * @returns {string | null}
    */
   function getSrgbSiblingFormat(format) {
-    if (typeof format !== 'string') {
+    if (typeof format !== 'string' || format.length === 0) {
+      return null;
+    }
+    const direct = SRGB_SIBLING_LOOKUP[format];
+    if (direct !== undefined) {
+      return direct;
+    }
+    if (TEXTURE_FORMAT_LOOKUP[format] !== undefined) {
       return null;
     }
     const normalized = format.trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, normalized)) {
-      return SRGB_SIBLING_FORMATS[normalized];
-    }
-    return null;
+    const mapped = SRGB_SIBLING_LOOKUP[normalized];
+    return mapped !== undefined ? mapped : null;
   }
 
   /**
@@ -555,16 +604,19 @@
     if (typeof textureFormat !== 'string' || typeof viewFormat !== 'string') {
       return false;
     }
-    const texFmt = textureFormat.trim().toLowerCase();
-    const vf = viewFormat.trim().toLowerCase();
+    const texFmt = TEXTURE_FORMAT_LOOKUP[textureFormat] || textureFormat.trim().toLowerCase();
+    const vf = TEXTURE_FORMAT_LOOKUP[viewFormat] || viewFormat.trim().toLowerCase();
     if (!texFmt || !vf) {
       return false;
     }
-    const normalizedAspect = typeof aspect === 'string' ? aspect.trim().toLowerCase() : 'all';
+    const normalizedAspect =
+      aspect === 'all' || aspect === 'depth-only' || aspect === 'stencil-only'
+        ? aspect
+        : typeof aspect === 'string'
+          ? aspect.trim().toLowerCase()
+          : 'all';
     if (normalizedAspect === 'depth-only' || normalizedAspect === 'stencil-only') {
-      const aspectMap = Object.prototype.hasOwnProperty.call(DEPTH_STENCIL_ASPECT_FORMATS, texFmt)
-        ? DEPTH_STENCIL_ASPECT_FORMATS[texFmt]
-        : null;
+      const aspectMap = DEPTH_STENCIL_ASPECT_LOOKUP[texFmt];
       if (!aspectMap || !Object.prototype.hasOwnProperty.call(aspectMap, normalizedAspect)) {
         return false;
       }
@@ -667,32 +719,34 @@
     return `${textureId}|${normalized.format}|${normalized.dimension}|${normalized.baseMipLevel}|${normalized.mipLevelCount}|${normalized.baseArrayLayer}|${normalized.arrayLayerCount}|${normalized.aspect}`;
   }
 
-  /**
-   * Normalize a `GPUTextureViewDescriptor` (with optional texture metadata) into
-   * the canonical 8-tuple fields, cache key, and WebGPU `createView()` descriptor.
-   *
-   * @param {number} textureId
-   * @param {object | null | undefined} rawViewDesc
-   * @param {object | null | undefined} [textureMeta]
-   * @returns {{
-   *   textureId: number,
-   *   format: string,
-   *   dimension: string,
-   *   baseMipLevel: number,
-   *   mipLevelCount: number | string,
-   *   baseArrayLayer: number,
-   *   arrayLayerCount: number | string,
-   *   aspect: string,
-   *   key: string,
-   *   gpuViewDescriptor: object,
-   * }}
-   */
-  function normalizeTextureViewDescriptor(textureId, rawViewDesc, textureMeta = null) {
+  function buildGpuViewDescriptorFromNormalized(normalized, rawLabel) {
+    const gpuViewDescriptor = {
+      dimension: normalized.dimension,
+      baseMipLevel: normalized.baseMipLevel,
+      baseArrayLayer: normalized.baseArrayLayer,
+      aspect: normalized.aspect,
+    };
+    if (normalized.format) {
+      gpuViewDescriptor.format = normalized.format;
+    }
+    if (typeof normalized.mipLevelCount === 'number') {
+      gpuViewDescriptor.mipLevelCount = normalized.mipLevelCount;
+    }
+    if (typeof normalized.arrayLayerCount === 'number') {
+      gpuViewDescriptor.arrayLayerCount = normalized.arrayLayerCount;
+    }
+    if (typeof rawLabel === 'string' && rawLabel.length > 0) {
+      gpuViewDescriptor.label = rawLabel;
+    }
+    return gpuViewDescriptor;
+  }
+
+  function normalizeTextureViewDescriptorInto(out, textureId, rawViewDesc, textureMeta, buildGpuDesc) {
     assertValidHandle(textureId);
     if (rawViewDesc !== undefined && rawViewDesc !== null && typeof rawViewDesc !== 'object') {
       throw new TypeError('texture view descriptor must be an object, null, or undefined');
     }
-    const desc = rawViewDesc || {};
+    const desc = rawViewDesc || EMPTY_OBJ;
     const meta = textureMeta && typeof textureMeta === 'object' ? textureMeta : null;
 
     // 1. Aspect
@@ -701,20 +755,34 @@
       if (typeof desc.aspect !== 'string') {
         throw new RangeError(`Invalid texture view aspect: ${String(desc.aspect)}`);
       }
-      const lowerAspect = desc.aspect.trim().toLowerCase();
-      if (!TEXTURE_VIEW_ASPECT_SET.has(lowerAspect)) {
-        throw new RangeError(
-          `Invalid texture view aspect: ${JSON.stringify(desc.aspect)} (expected one of ${TEXTURE_VIEW_ASPECTS.join(', ')})`
-        );
+      if (TEXTURE_VIEW_ASPECT_SET.has(desc.aspect)) {
+        aspect = desc.aspect;
+      } else {
+        const lowerAspect = desc.aspect.trim().toLowerCase();
+        if (!TEXTURE_VIEW_ASPECT_SET.has(lowerAspect)) {
+          throw new RangeError(
+            `Invalid texture view aspect: ${JSON.stringify(desc.aspect)} (expected one of ${TEXTURE_VIEW_ASPECTS.join(', ')})`
+          );
+        }
+        aspect = lowerAspect;
       }
-      aspect = lowerAspect;
     }
 
     // 2. Format
     let format = '';
     if (desc.format !== undefined && desc.format !== null && desc.format !== 'undefined') {
-      if (typeof desc.format === 'string' && desc.format.trim().length > 0) {
-        format = desc.format.trim().toLowerCase();
+      if (typeof desc.format === 'string') {
+        const directFmt = TEXTURE_FORMAT_LOOKUP[desc.format];
+        if (directFmt !== undefined) {
+          format = directFmt;
+        } else {
+          const trimmedFmt = desc.format.trim();
+          if (trimmedFmt.length > 0) {
+            format = trimmedFmt.toLowerCase();
+          } else {
+            throw new RangeError(`Invalid texture view format: ${String(desc.format)}`);
+          }
+        }
       } else if (
         typeof desc.format === 'number' &&
         Number.isInteger(desc.format) &&
@@ -730,12 +798,7 @@
       }
     } else if (meta && typeof meta.format === 'string' && meta.format.length > 0) {
       if (aspect === 'depth-only' || aspect === 'stencil-only') {
-        const aspectMap = Object.prototype.hasOwnProperty.call(
-          DEPTH_STENCIL_ASPECT_FORMATS,
-          meta.format
-        )
-          ? DEPTH_STENCIL_ASPECT_FORMATS[meta.format]
-          : null;
+        const aspectMap = DEPTH_STENCIL_ASPECT_LOOKUP[meta.format];
         if (!aspectMap || !Object.prototype.hasOwnProperty.call(aspectMap, aspect)) {
           throw new RangeError(
             `Texture ${textureId} (${meta.format}) does not support aspect "${aspect}"`
@@ -803,13 +866,17 @@
       if (typeof desc.dimension !== 'string') {
         throw new RangeError(`Invalid texture view dimension: ${String(desc.dimension)}`);
       }
-      const lowerDim = desc.dimension.trim().toLowerCase();
-      if (!TEXTURE_VIEW_DIMENSION_SET.has(lowerDim)) {
-        throw new RangeError(
-          `Invalid texture view dimension: ${JSON.stringify(desc.dimension)} (expected one of ${TEXTURE_VIEW_DIMENSIONS.join(', ')})`
-        );
+      if (TEXTURE_VIEW_DIMENSION_SET.has(desc.dimension)) {
+        dimension = desc.dimension;
+      } else {
+        const lowerDim = desc.dimension.trim().toLowerCase();
+        if (!TEXTURE_VIEW_DIMENSION_SET.has(lowerDim)) {
+          throw new RangeError(
+            `Invalid texture view dimension: ${JSON.stringify(desc.dimension)} (expected one of ${TEXTURE_VIEW_DIMENSIONS.join(', ')})`
+          );
+        }
+        dimension = lowerDim;
       }
-      dimension = lowerDim;
     } else if (texDimension === '1d') {
       dimension = '1d';
     } else if (texDimension === '3d') {
@@ -861,42 +928,60 @@
       }
     }
 
-    const gpuViewDescriptor = {
-      dimension,
-      baseMipLevel,
-      baseArrayLayer,
-      aspect,
-    };
-    if (format) {
-      gpuViewDescriptor.format = format;
+    out.textureId = textureId;
+    out.format = format;
+    out.dimension = dimension;
+    out.baseMipLevel = baseMipLevel;
+    out.mipLevelCount = mipLevelCount;
+    out.baseArrayLayer = baseArrayLayer;
+    out.arrayLayerCount = arrayLayerCount;
+    out.aspect = aspect;
+    out.key = `${textureId}|${format}|${dimension}|${baseMipLevel}|${mipLevelCount}|${baseArrayLayer}|${arrayLayerCount}|${aspect}`;
+    if (buildGpuDesc) {
+      out.gpuViewDescriptor = buildGpuViewDescriptorFromNormalized(out, desc.label);
     }
-    if (typeof mipLevelCount === 'number') {
-      gpuViewDescriptor.mipLevelCount = mipLevelCount;
-    }
-    if (typeof arrayLayerCount === 'number') {
-      gpuViewDescriptor.arrayLayerCount = arrayLayerCount;
-    }
-    if (typeof desc.label === 'string' && desc.label.length > 0) {
-      gpuViewDescriptor.label = desc.label;
-    }
+    return out;
+  }
 
-    const normalized = {
+  /**
+   * Normalize a `GPUTextureViewDescriptor` (with optional texture metadata) into
+   * the canonical 8-tuple fields, cache key, and WebGPU `createView()` descriptor.
+   *
+   * @param {number} textureId
+   * @param {object | null | undefined} rawViewDesc
+   * @param {object | null | undefined} [textureMeta]
+   * @returns {{
+   *   textureId: number,
+   *   format: string,
+   *   dimension: string,
+   *   baseMipLevel: number,
+   *   mipLevelCount: number | string,
+   *   baseArrayLayer: number,
+   *   arrayLayerCount: number | string,
+   *   aspect: string,
+   *   key: string,
+   *   gpuViewDescriptor: object,
+   * }}
+   */
+  function normalizeTextureViewDescriptor(textureId, rawViewDesc, textureMeta = null) {
+    return normalizeTextureViewDescriptorInto(
+      {
+        textureId: 0,
+        format: '',
+        dimension: '2d',
+        baseMipLevel: 0,
+        mipLevelCount: 'all',
+        baseArrayLayer: 0,
+        arrayLayerCount: 1,
+        aspect: 'all',
+        key: '',
+        gpuViewDescriptor: null,
+      },
       textureId,
-      format,
-      dimension,
-      baseMipLevel,
-      mipLevelCount,
-      baseArrayLayer,
-      arrayLayerCount,
-      aspect,
-    };
-    const key = buildTextureViewCacheKey(textureId, normalized);
-
-    return {
-      ...normalized,
-      key,
-      gpuViewDescriptor,
-    };
+      rawViewDesc,
+      textureMeta,
+      true
+    );
   }
 
   /**
@@ -934,7 +1019,7 @@
 
   function resolveTextureFormat(format, useV1Table = false) {
     if (typeof format === 'string' && format.length > 0 && format !== 'undefined') {
-      return format.toLowerCase();
+      return TEXTURE_FORMAT_LOOKUP[format] || format.toLowerCase();
     }
     if (typeof format === 'number' && Number.isInteger(format)) {
       if (useV1Table) {
@@ -950,6 +1035,9 @@
 
   function resolveTextureDimension(dimension) {
     if (typeof dimension === 'string') {
+      if (dimension === '2d' || dimension === '1d' || dimension === '3d') {
+        return dimension;
+      }
       const lower = dimension.toLowerCase();
       if (lower === '1d' || lower === '2d' || lower === '3d') {
         return lower;
@@ -1041,7 +1129,8 @@
     }
 
     const mipLevelCount = context.mipLevelCount !== undefined ? context.mipLevelCount : 1;
-    const format = (context.format || BC_FALLBACK_FORMAT).toLowerCase();
+    const rawFormat = context.format || BC_FALLBACK_FORMAT;
+    const format = TEXTURE_FORMAT_LOOKUP[rawFormat] || rawFormat.toLowerCase();
     const dimension = context.dimension || '2d';
     const depthOrArrayLayers =
       context.depthOrArrayLayers !== undefined ? context.depthOrArrayLayers : 1;
@@ -1226,28 +1315,33 @@
     sampleCount = 1
   ) {
     const w0 = Math.max(1, Math.floor(Number(width) || 1));
-    const h0 = Math.max(1, Math.floor(Number(height) || 1));
+    const is1D = dimension === '1d';
+    const is3D = dimension === '3d';
+    const h0 = is1D ? 1 : Math.max(1, Math.floor(Number(height) || 1));
     const d0 = Math.max(1, Math.floor(Number(depthOrArrayLayers) || 1));
     const mips = Math.max(1, Math.floor(Number(mipLevelCount) || 1));
     const samples = Math.max(1, Math.floor(Number(sampleCount) || 1));
-    const fmt = typeof format === 'string' ? format.toLowerCase() : BC_FALLBACK_FORMAT;
-    const is1D = dimension === '1d';
-    const is3D = dimension === '3d';
+    const fmt =
+      typeof format === 'string'
+        ? TEXTURE_FORMAT_LOOKUP[format] || format.toLowerCase()
+        : BC_FALLBACK_FORMAT;
     const compressed = isBcFormat(fmt);
     const bytesPerBlock = compressed ? (BC_8BYTE_BLOCK_FORMATS.has(fmt) ? 8 : 16) : 0;
-    const bpp = UNCOMPRESSED_FORMAT_BPP[fmt] || 4;
+    const bpp = UNCOMPRESSED_BPP_LOOKUP[fmt] || 4;
 
     let total = 0;
+    let mw = w0;
+    let mh = h0;
+    let md = d0;
     for (let mip = 0; mip < mips; mip += 1) {
-      const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
-      const mw = scale === Infinity ? 1 : Math.max(1, Math.floor(w0 / scale));
-      const mh = is1D ? 1 : scale === Infinity ? 1 : Math.max(1, Math.floor(h0 / scale));
-      const md = is3D ? (scale === Infinity ? 1 : Math.max(1, Math.floor(d0 / scale))) : d0;
       if (compressed) {
         total += Math.ceil(mw / 4) * Math.ceil(mh / 4) * bytesPerBlock * md;
       } else {
         total += mw * mh * md * bpp * samples;
       }
+      if (mw > 1) mw = Math.floor(mw / 2);
+      if (!is1D && mh > 1) mh = Math.floor(mh / 2);
+      if (is3D && md > 1) md = Math.floor(md / 2);
     }
     return total;
   }
@@ -1728,10 +1822,24 @@
       this._activeTextureGeneration = new Map();
       /** @type {Map<number, Map<string, object>>} */
       this._textureViewCache = new Map();
+      /** @type {Map<number, object>} */
+      this._defaultTextureViews = new Map();
       /** @type {Map<number, Set<number>>} */
       this._linkedViewHandlesByTexture = new Map();
       /** @type {WeakMap<object, object>} */
       this._viewMetadata = new WeakMap();
+      this._viewNormScratch = {
+        textureId: 0,
+        format: '',
+        dimension: '2d',
+        baseMipLevel: 0,
+        mipLevelCount: 'all',
+        baseArrayLayer: 0,
+        arrayLayerCount: 1,
+        aspect: 'all',
+        key: '',
+        gpuViewDescriptor: null,
+      };
 
       /** @type {Array<object>} */
       this._pendingRetire = [];
@@ -1906,7 +2014,7 @@
       if (this.framesInFlight < prevFramesInFlight && this._pendingRetire.length > 0) {
         collected = this.collect(false);
       } else {
-        this._checkBudget(null);
+        this._checkBudget();
       }
 
       return {
@@ -2068,7 +2176,7 @@
       this._totalDestroyed += 1;
       this._evictedCount += 1;
       this._evictedBytes += byteSize;
-      this._checkBudget(null);
+      this._checkBudget();
       return byteSize;
     }
 
@@ -2102,12 +2210,12 @@
 
     _updatePeakLiveCounts(kind) {
       if (kind === RESOURCE_KIND.TEXTURE) {
-        const liveTextures = this._tables.get(RESOURCE_KIND.TEXTURE).size;
+        const liveTextures = this._textureTable.size;
         if (liveTextures > this._peakLiveTextures) {
           this._peakLiveTextures = liveTextures;
         }
       } else if (kind === RESOURCE_KIND.BUFFER) {
-        const liveBuffers = this._tables.get(RESOURCE_KIND.BUFFER).size;
+        const liveBuffers = this._bufferTable.size;
         if (liveBuffers > this._peakLiveBuffers) {
           this._peakLiveBuffers = liveBuffers;
         }
@@ -2118,6 +2226,17 @@
       if (typeof format !== 'string') {
         return;
       }
+      if (format === 'r8unorm') {
+        this._r8unormTextures += 1;
+        return;
+      }
+      if (format === 'rgba8unorm') {
+        this._rgba8unormTextures += 1;
+        return;
+      }
+      if (TEXTURE_FORMAT_LOOKUP[format] !== undefined) {
+        return;
+      }
       const normalized = format.trim().toLowerCase();
       if (normalized === 'r8unorm') {
         this._r8unormTextures += 1;
@@ -2126,14 +2245,15 @@
       }
     }
 
-    _checkBudget(context) {
+    _checkBudget(kind = '', handle = -1, label = '') {
       const totalBytes = this._activeBytes + this._pendingRetireBytes;
-      if (this.softBudgetBytes === null) {
+      const budget = this.softBudgetBytes;
+      if (budget === null) {
         this._budgetExceeded = false;
         return;
       }
 
-      if (totalBytes > this.softBudgetBytes) {
+      if (totalBytes > budget) {
         if (!this._budgetExceeded) {
           this._budgetExceeded = true;
           this._budgetWarningCount += 1;
@@ -2142,11 +2262,11 @@
               activeBytes: this._activeBytes,
               pendingRetireBytes: this._pendingRetireBytes,
               totalBytes,
-              softBudgetBytes: this.softBudgetBytes,
+              softBudgetBytes: budget,
               currentFrame: this._currentFrame,
-              kind: context ? context.kind : '',
-              handle: context ? context.handle : -1,
-              label: context ? context.label : '',
+              kind,
+              handle,
+              label,
             });
           }
         }
@@ -2155,8 +2275,16 @@
       }
 
       if (this._onPressureChange) {
-        const pressure = this.getVramPressure();
-        if (pressure.tier !== this._lastPressureTier) {
+        let tier = VRAM_PRESSURE_TIER.NORMAL;
+        if (budget > 0) {
+          if (totalBytes >= budget) {
+            tier = VRAM_PRESSURE_TIER.HARD;
+          } else if (totalBytes > 0 && totalBytes / budget >= this.vramReclaimTriggerRatio) {
+            tier = VRAM_PRESSURE_TIER.SOFT;
+          }
+        }
+        if (tier !== this._lastPressureTier) {
+          const pressure = this.getVramPressure();
           const previousTier = this._lastPressureTier;
           this._lastPressureTier = pressure.tier;
           this._onPressureChange({
@@ -2168,10 +2296,20 @@
       }
     }
 
+    _sealUnsealedRetirementsInPlace() {
+      const pending = this._pendingRetire;
+      for (let i = 0; i < pending.length; i += 1) {
+        if (!pending[i].sealed) {
+          pending[i].sealed = true;
+        }
+      }
+    }
+
     _sealUnsealedRetirements() {
+      const pending = this._pendingRetire;
       const batch = [];
-      for (let i = 0; i < this._pendingRetire.length; i += 1) {
-        const entry = this._pendingRetire[i];
+      for (let i = 0; i < pending.length; i += 1) {
+        const entry = pending[i];
         if (!entry.sealed) {
           entry.sealed = true;
           batch.push(entry);
@@ -2213,19 +2351,34 @@
       return true;
     }
 
-    _invalidateTextureViews(textureId, { retireLinkedTableViews = true } = {}) {
-      let invalidatedCount = 0;
-      const countedViews = new Set();
-
+    _invalidateTextureViews(textureId, options = EMPTY_OBJ) {
+      const retireLinkedTableViews =
+        options === undefined || options === null || options.retireLinkedTableViews !== false;
+      this._defaultTextureViews.delete(textureId);
       const perTexCache = this._textureViewCache.get(textureId);
-      if (perTexCache) {
+      const linkedHandles = retireLinkedTableViews
+        ? this._linkedViewHandlesByTexture.get(textureId)
+        : undefined;
+      if (perTexCache === undefined && (linkedHandles === undefined || linkedHandles.size === 0)) {
+        return 0;
+      }
+
+      let invalidatedCount = 0;
+      const countedViews =
+        perTexCache !== undefined && linkedHandles !== undefined && linkedHandles.size > 0
+          ? new Set()
+          : null;
+
+      if (perTexCache !== undefined) {
         for (const cached of perTexCache.values()) {
           if (cached && cached.view && typeof cached.view === 'object') {
             const viewMeta = this._viewMetadata.get(cached.view);
             if (viewMeta) {
               viewMeta.invalidated = true;
             }
-            if (!countedViews.has(cached.view)) {
+            if (countedViews === null) {
+              invalidatedCount += 1;
+            } else if (!countedViews.has(cached.view)) {
               countedViews.add(cached.view);
               invalidatedCount += 1;
             }
@@ -2236,31 +2389,28 @@
         this._textureViewCache.delete(textureId);
       }
 
-      if (retireLinkedTableViews) {
-        const linkedHandles = this._linkedViewHandlesByTexture.get(textureId);
-        if (linkedHandles && linkedHandles.size > 0) {
-          const handlesCopy = Array.from(linkedHandles);
-          this._linkedViewHandlesByTexture.delete(textureId);
-          const viewTable = this._tables.get(RESOURCE_KIND.TEXTURE_VIEW);
-          for (let i = 0; i < handlesCopy.length; i += 1) {
-            const viewHandle = handlesCopy[i];
-            const viewEntry = viewTable.get(viewHandle);
-            if (viewEntry && viewEntry.textureId === textureId) {
-              const viewObj = viewEntry.resource;
-              if (viewObj && typeof viewObj === 'object') {
-                const viewMeta = this._viewMetadata.get(viewObj);
-                if (viewMeta) {
-                  viewMeta.invalidated = true;
-                }
-                if (!countedViews.has(viewObj)) {
-                  countedViews.add(viewObj);
-                  invalidatedCount += 1;
-                }
-              } else {
+      if (linkedHandles !== undefined && linkedHandles.size > 0) {
+        this._linkedViewHandlesByTexture.delete(textureId);
+        const viewTable = this._textureViewTable;
+        for (const viewHandle of linkedHandles) {
+          const viewEntry = viewTable.get(viewHandle);
+          if (viewEntry && viewEntry.textureId === textureId) {
+            const viewObj = viewEntry.resource;
+            if (viewObj && typeof viewObj === 'object') {
+              const viewMeta = this._viewMetadata.get(viewObj);
+              if (viewMeta) {
+                viewMeta.invalidated = true;
+              }
+              if (countedViews === null) {
+                invalidatedCount += 1;
+              } else if (!countedViews.has(viewObj)) {
+                countedViews.add(viewObj);
                 invalidatedCount += 1;
               }
-              this.retire(RESOURCE_KIND.TEXTURE_VIEW, viewHandle);
+            } else {
+              invalidatedCount += 1;
             }
+            this.retire(RESOURCE_KIND.TEXTURE_VIEW, viewHandle);
           }
         }
       }
@@ -2441,7 +2591,7 @@
      * }} [meta]
      * @returns {object} The registered resource
      */
-    register(kind, handle, resource, meta = {}) {
+    register(kind, handle, resource, meta = EMPTY_OBJ) {
       assertValidKind(kind);
       assertValidHandle(handle);
 
@@ -2516,7 +2666,7 @@
 
           this._updateVramPeaks(vramKind);
           this._updatePeakBytes();
-          this._checkBudget({ kind, handle, label });
+          this._checkBudget(kind, handle, label);
           return resource;
         }
         // Cleanly retire the previous resource on handle overwrite so it is never leaked.
@@ -2534,7 +2684,7 @@
           this._textureRecreations += 1;
         }
         // Defense-in-depth: ensure zero stale cached views exist for this handle.
-        this._invalidateTextureViews(handle, { retireLinkedTableViews: true });
+        this._invalidateTextureViews(handle);
       } else if (kind === RESOURCE_KIND.TEXTURE_VIEW && linkedTextureId !== null) {
         textureGeneration = this._activeTextureGeneration.get(linkedTextureId) || 0;
       }
@@ -2602,7 +2752,7 @@
 
       this._updateVramPeaks(vramKind);
       this._updatePeakBytes();
-      this._checkBudget({ kind, handle, label });
+      this._checkBudget(kind, handle, label);
 
       return resource;
     }
@@ -3060,19 +3210,40 @@
      * @param {{ allowUndeclaredSibling?: boolean }} [options]
      * @returns {object | undefined}
      */
-    getTextureView(textureId, viewDesc = {}, options = {}) {
+    getTextureView(textureId, viewDesc = undefined, options = EMPTY_OBJ) {
       assertValidHandle(textureId);
       const texture = this.get(RESOURCE_KIND.TEXTURE, textureId);
       const currentGeneration = this._activeTextureGeneration.get(textureId) || 0;
       if (!texture || currentGeneration === 0) {
-        if (this._textureViewCache.has(textureId)) {
-          this._invalidateTextureViews(textureId, { retireLinkedTableViews: true });
+        if (this._textureViewCache.has(textureId) || this._defaultTextureViews.has(textureId)) {
+          this._invalidateTextureViews(textureId);
         }
         return undefined;
       }
 
+      const isExplicitDefault = viewDesc === undefined || viewDesc === null;
+      if (isExplicitDefault) {
+        const defCached = this._defaultTextureViews.get(textureId);
+        if (defCached !== undefined && defCached.textureGeneration === currentGeneration) {
+          const perTexCache = this._textureViewCache.get(textureId);
+          if (perTexCache && perTexCache.size > 1 && perTexCache._mruKey !== defCached.key) {
+            perTexCache.delete(defCached.key);
+            perTexCache.set(defCached.key, defCached);
+            perTexCache._mruKey = defCached.key;
+          }
+          this._viewCacheHits += 1;
+          return defCached.view;
+        }
+      }
+
       const texMeta = this._textureMeta.get(textureId) || null;
-      const normalized = normalizeTextureViewDescriptor(textureId, viewDesc, texMeta);
+      const normalized = normalizeTextureViewDescriptorInto(
+        this._viewNormScratch,
+        textureId,
+        viewDesc,
+        texMeta,
+        false
+      );
 
       if (texMeta && texMeta.format && normalized.format) {
         if (normalized.aspect === 'all') {
@@ -3102,27 +3273,36 @@
 
       const cacheKey = normalized.key;
       let perTexCache = this._textureViewCache.get(textureId);
-      if (perTexCache && perTexCache.has(cacheKey)) {
+      if (perTexCache !== undefined) {
         const cached = perTexCache.get(cacheKey);
-        if (cached && cached.textureGeneration === currentGeneration) {
-          // Maintain LRU order so frequently bound default/subresource views stay resident.
-          if (perTexCache.size > 1) {
-            perTexCache.delete(cacheKey);
-            perTexCache.set(cacheKey, cached);
+        if (cached !== undefined) {
+          if (cached.textureGeneration === currentGeneration) {
+            // Maintain LRU order so frequently bound default/subresource views stay resident.
+            if (perTexCache.size > 1 && perTexCache._mruKey !== cacheKey) {
+              perTexCache.delete(cacheKey);
+              perTexCache.set(cacheKey, cached);
+              perTexCache._mruKey = cacheKey;
+            }
+            this._viewCacheHits += 1;
+            return cached.view;
           }
-          this._viewCacheHits += 1;
-          return cached.view;
-        }
-        // Defense-in-depth: evict any generation-mismatched entry.
-        if (cached && cached.view && typeof cached.view === 'object') {
-          const vm = this._viewMetadata.get(cached.view);
-          if (vm) {
-            vm.invalidated = true;
+          // Defense-in-depth: evict any generation-mismatched entry.
+          if (cached.view && typeof cached.view === 'object') {
+            const vm = this._viewMetadata.get(cached.view);
+            if (vm) {
+              vm.invalidated = true;
+            }
           }
+          if (this._defaultTextureViews.get(textureId) === cached) {
+            this._defaultTextureViews.delete(textureId);
+          }
+          perTexCache.delete(cacheKey);
+          if (perTexCache._mruKey === cacheKey) {
+            perTexCache._mruKey = null;
+          }
+          this._staleViewsInvalidated += 1;
+          this._viewCacheInvalidations += 1;
         }
-        perTexCache.delete(cacheKey);
-        this._staleViewsInvalidated += 1;
-        this._viewCacheInvalidations += 1;
       }
 
       this._viewCacheMisses += 1;
@@ -3131,13 +3311,16 @@
         throw new TypeError(`Texture ${textureId} does not implement createView()`);
       }
 
-      const view = texture.createView(normalized.gpuViewDescriptor);
+      const rawLabel = viewDesc && typeof viewDesc === 'object' ? viewDesc.label : undefined;
+      const gpuViewDescriptor = buildGpuViewDescriptorFromNormalized(normalized, rawLabel);
+      const view = texture.createView(gpuViewDescriptor);
       if (view === null || typeof view !== 'object') {
         throw new TypeError(`Texture ${textureId} createView() returned a non-object value`);
       }
 
-      if (!perTexCache) {
+      if (perTexCache === undefined) {
         perTexCache = new Map();
+        perTexCache._mruKey = null;
         this._textureViewCache.set(textureId, perTexCache);
       }
 
@@ -3147,13 +3330,19 @@
         if (oldestKey === undefined) {
           break;
         }
+        const oldestEntry = perTexCache.get(oldestKey);
+        if (oldestEntry !== undefined && this._defaultTextureViews.get(textureId) === oldestEntry) {
+          this._defaultTextureViews.delete(textureId);
+        }
         perTexCache.delete(oldestKey);
+        if (perTexCache._mruKey === oldestKey) {
+          perTexCache._mruKey = null;
+        }
         this._viewCacheEvictions += 1;
       }
 
       const isDefaultView =
-        viewDesc === undefined ||
-        viewDesc === null ||
+        isExplicitDefault ||
         (viewDesc.format === undefined &&
           viewDesc.dimension === undefined &&
           viewDesc.baseMipLevel === undefined &&
@@ -3172,7 +3361,7 @@
         aspect: normalized.aspect,
       };
 
-      perTexCache.set(cacheKey, {
+      const record = {
         view,
         key: cacheKey,
         textureId,
@@ -3180,7 +3369,13 @@
         descriptor: descriptorSnapshot,
         createdAtFrame: this._currentFrame,
         isDefaultView,
-      });
+      };
+
+      perTexCache.set(cacheKey, record);
+      perTexCache._mruKey = cacheKey;
+      if (isDefaultView) {
+        this._defaultTextureViews.set(textureId, record);
+      }
 
       this._viewMetadata.set(view, {
         textureId,
@@ -3680,7 +3875,7 @@
     list(kind) {
       if (kind !== undefined) {
         assertValidKind(kind);
-        const table = this._tables.get(kind);
+        const table = this._tablesByKind[kind];
         const result = [];
         for (const entry of table.values()) {
           result.push(snapshotEntry(entry));
@@ -3690,7 +3885,7 @@
 
       const result = [];
       for (let i = 0; i < RESOURCE_KINDS.length; i += 1) {
-        const table = this._tables.get(RESOURCE_KINDS[i]);
+        const table = this._tablesByKind[RESOURCE_KINDS[i]];
         for (const entry of table.values()) {
           result.push(snapshotEntry(entry));
         }
@@ -3793,7 +3988,7 @@
         this._evictedBytes += byteSize;
       }
 
-      this._checkBudget(null);
+      this._checkBudget();
       return true;
     }
 
@@ -3814,7 +4009,7 @@
         if (table.size === 0) {
           continue;
         }
-        const staleHandles = [];
+        let staleHandles = null;
         for (const [handle, entry] of table.entries()) {
           const res = entry.resource;
           if (
@@ -3822,13 +4017,19 @@
             res.destroyed === true ||
             (this._hasDestroyedResources && this._destroyedResources.has(res))
           ) {
-            staleHandles.push(handle);
+            if (staleHandles === null) {
+              staleHandles = [handle];
+            } else {
+              staleHandles.push(handle);
+            }
           }
         }
-        for (let j = 0; j < staleHandles.length; j += 1) {
-          const freed = this._evictDestroyedEntry(kind, staleHandles[j]);
-          evictedCount += 1;
-          evictedBytes += freed;
+        if (staleHandles !== null) {
+          for (let j = 0; j < staleHandles.length; j += 1) {
+            const freed = this._evictDestroyedEntry(kind, staleHandles[j]);
+            evictedCount += 1;
+            evictedBytes += freed;
+          }
         }
       }
 
@@ -3863,7 +4064,9 @@
     beginFrame(frameIndex) {
       // Seal any unsealed retirements from the prior frame as epoch-based so a
       // future endFrame(fence) in this frame does not retroactively attach to them.
-      this._sealUnsealedRetirements();
+      if (this._pendingRetire.length > 0) {
+        this._sealUnsealedRetirementsInPlace();
+      }
 
       let nextFrame;
       if (frameIndex === undefined) {
@@ -3968,13 +4171,24 @@
      * @returns {{ destroyedCount: number, freedBytes: number, remainingCount: number, pendingRetireBytes: number }}
      */
     collect(force = false) {
+      const pending = this._pendingRetire;
+      const len = pending.length;
+      if (len === 0) {
+        return {
+          destroyedCount: 0,
+          freedBytes: 0,
+          remainingCount: 0,
+          pendingRetireBytes: this._pendingRetireBytes,
+        };
+      }
+
       const forceAll = Boolean(force);
       let destroyedCount = 0;
       let freedBytes = 0;
-      const remaining = [];
+      let writeIdx = 0;
 
-      for (let i = 0; i < this._pendingRetire.length; i += 1) {
-        const entry = this._pendingRetire[i];
+      for (let i = 0; i < len; i += 1) {
+        const entry = pending[i];
         const epochElapsed = this._currentFrame - entry.retiredAtFrame >= this.framesInFlight;
 
         let eligible;
@@ -4001,17 +4215,22 @@
             this._evictedBytes += byteSize;
           }
         } else {
-          remaining.push(entry);
+          if (writeIdx !== i) {
+            pending[writeIdx] = entry;
+          }
+          writeIdx += 1;
         }
       }
 
-      this._pendingRetire = remaining;
-      this._checkBudget(null);
+      pending.length = writeIdx;
+      if (destroyedCount > 0 || freedBytes > 0) {
+        this._checkBudget();
+      }
 
       return {
         destroyedCount,
         freedBytes,
-        remainingCount: this._pendingRetire.length,
+        remainingCount: writeIdx,
         pendingRetireBytes: this._pendingRetireBytes,
       };
     }
@@ -4042,7 +4261,7 @@
 
       const live = [];
       for (let i = 0; i < RESOURCE_KINDS.length; i += 1) {
-        const table = this._tables.get(RESOURCE_KINDS[i]);
+        const table = this._tablesByKind[RESOURCE_KINDS[i]];
         for (const entry of table.values()) {
           live.push(entry);
         }
@@ -4305,38 +4524,40 @@
 
       // Invalidate all cached views and linked TEXTURE_VIEW handles prior to clearing.
       let invalidatedViews = 0;
-      const countedViews = new Set();
-      for (const perTexCache of this._textureViewCache.values()) {
-        for (const cached of perTexCache.values()) {
-          if (cached && cached.view && typeof cached.view === 'object') {
-            const viewMeta = this._viewMetadata.get(cached.view);
-            if (viewMeta) {
-              viewMeta.invalidated = true;
-            }
-            if (!countedViews.has(cached.view)) {
-              countedViews.add(cached.view);
+      const activeViewTable = this._textureViewTable;
+      if (this._textureViewCache.size > 0 || activeViewTable.size > 0) {
+        const countedViews = new Set();
+        for (const perTexCache of this._textureViewCache.values()) {
+          for (const cached of perTexCache.values()) {
+            if (cached && cached.view && typeof cached.view === 'object') {
+              const viewMeta = this._viewMetadata.get(cached.view);
+              if (viewMeta) {
+                viewMeta.invalidated = true;
+              }
+              if (!countedViews.has(cached.view)) {
+                countedViews.add(cached.view);
+                invalidatedViews += 1;
+              }
+            } else {
               invalidatedViews += 1;
             }
-          } else {
-            invalidatedViews += 1;
           }
         }
-      }
-      const activeViewTable = this._tablesByKind[RESOURCE_KIND.TEXTURE_VIEW];
-      for (const viewEntry of activeViewTable.values()) {
-        if (viewEntry && viewEntry.textureId !== undefined && viewEntry.textureId !== null) {
-          const viewObj = viewEntry.resource;
-          if (viewObj && typeof viewObj === 'object') {
-            const viewMeta = this._viewMetadata.get(viewObj);
-            if (viewMeta) {
-              viewMeta.invalidated = true;
-            }
-            if (!countedViews.has(viewObj)) {
-              countedViews.add(viewObj);
+        for (const viewEntry of activeViewTable.values()) {
+          if (viewEntry && viewEntry.textureId !== undefined && viewEntry.textureId !== null) {
+            const viewObj = viewEntry.resource;
+            if (viewObj && typeof viewObj === 'object') {
+              const viewMeta = this._viewMetadata.get(viewObj);
+              if (viewMeta) {
+                viewMeta.invalidated = true;
+              }
+              if (!countedViews.has(viewObj)) {
+                countedViews.add(viewObj);
+                invalidatedViews += 1;
+              }
+            } else {
               invalidatedViews += 1;
             }
-          } else {
-            invalidatedViews += 1;
           }
         }
       }
@@ -4345,6 +4566,7 @@
         this._viewCacheInvalidations += invalidatedViews;
       }
       this._textureViewCache.clear();
+      this._defaultTextureViews.clear();
       this._linkedViewHandlesByTexture.clear();
       this._activeTextureGeneration.clear();
 
@@ -4405,6 +4627,16 @@
      * @returns {{ destroyedCount: number, freedBytes: number }}
      */
     clear() {
+      return this.destroyAll();
+    }
+
+    /**
+     * Alias for `destroyAll()` for device-lost / session reset teardown while
+     * preserving monotonic texture generation counters so stale views never alias.
+     *
+     * @returns {{ destroyedCount: number, freedBytes: number }}
+     */
+    reset() {
       return this.destroyAll();
     }
   }
