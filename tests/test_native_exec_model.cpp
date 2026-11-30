@@ -1984,6 +1984,30 @@ void test_inflight_record() {
     CHECK(small.empty() && small.dropped_total() == 0);
 }
 
+// The in-flight record's compute shader list: inline WGSL modules (the runtime's helpers, no pack hash) are
+// told apart by their text hash instead of lumped under "cs": 0; pack shaders print as before.
+void test_inflight_sub_pipes() {
+    using namespace playgta6::gpu::native_exec;
+    SubPipeTally t;
+    const SubPipeKey pack{0x71a0ed0b8583b7faull, 0}, clamp{0, 0x1111ull}, copy{0, 0x2222ull}, unknown{};
+    t.note(pack, 3600, false);
+    t.note(clamp, 1, false);
+    t.note(clamp, 2, false);
+    t.note(copy, 14400, false);
+    t.note(unknown, 0, true);
+    const std::string j = t.json();
+    // Indirect first, then by dispatch count; equal counts by hash, then text hash.
+    CHECK(j == "[{\"cs\": \"0x0000000000000000\", \"dispatches\": 1, \"indirect\": 1, \"direct_groups\": 0, \"max_groups\": 0}, "
+               "{\"cs\": \"0x0000000000000000\", \"inline\": \"0x0000000000001111\", \"dispatches\": 2, \"indirect\": 0, \"direct_groups\": 3, \"max_groups\": 2}, "
+               "{\"cs\": \"0x0000000000000000\", \"inline\": \"0x0000000000002222\", \"dispatches\": 1, \"indirect\": 0, \"direct_groups\": 14400, \"max_groups\": 14400}, "
+               "{\"cs\": \"0x71a0ed0b8583b7fa\", \"dispatches\": 1, \"indirect\": 0, \"direct_groups\": 3600, \"max_groups\": 3600}]");
+    t.clear();
+    CHECK(t.json() == "[]");
+    // Past kMaxListed shaders the rest is summarised.
+    for (uint64_t i = 1; i <= SubPipeTally::kMaxListed + 2; ++i) t.note(SubPipeKey{i, 0}, 1, false);
+    CHECK(t.json().find("{\"more\": 2, \"more_dispatches\": 2}]") != std::string::npos);
+}
+
 void test_gpu_stall_watch() {
     constexpr uint64_t ms = 1000000ull;
     GpuStallWatch w(8000 * ms);
@@ -2733,6 +2757,7 @@ int main() {
     test_clear_model();
     test_gpu_stall_watch();
     test_inflight_record();
+    test_inflight_sub_pipes();
     test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();

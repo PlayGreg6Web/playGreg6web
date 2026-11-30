@@ -5,9 +5,15 @@
 // oldest first lost exactly the submit that hung). Pure logic, no GPU.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
+#include <map>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace playgta6::gpu::native_exec {
 
@@ -84,6 +90,70 @@ private:
     std::deque<T> kept_;
     std::deque<Dropped> dropped_;
     uint64_t dropped_untracked_ = 0, dropped_total_ = 0;
+};
+
+// A compute shader's label in the in-flight record: its pack hash, or 0 for an inline WGSL module (one the
+// runtime generates: copy / clear / conversion / indirect-clamp helpers), which has no pack hash. Those carry
+// the FNV-1a 64 of their text instead, so each helper is its own entry, not one lump under hash 0.
+struct SubPipeKey {
+    uint64_t hash = 0, inline_hash = 0;
+    bool operator<(const SubPipeKey& o) const { return hash != o.hash ? hash < o.hash : inline_hash < o.inline_hash; }
+};
+
+inline std::string inflight_hash_hex(uint64_t h) {
+    char b[24];
+    std::snprintf(b, sizeof b, "0x%016llx", static_cast<unsigned long long>(h));
+    return b;
+}
+
+// Per compute shader of the submit being built: its dispatches (direct / indirect) and largest direct
+// dispatch. A pass's timing key is only its first pipeline; a hang record names every shader instead.
+class SubPipeTally {
+public:
+    struct Pipe {
+        uint64_t dispatches = 0, indirect = 0, max_groups = 0, groups = 0;
+    };
+    // At most this many listed (and how many more, with their dispatches).
+    static constexpr size_t kMaxListed = 96;
+
+    void note(const SubPipeKey& key, uint64_t groups, bool indirect) {
+        Pipe& p = pipes_[key];
+        ++p.dispatches;
+        if (indirect) ++p.indirect;
+        p.max_groups = std::max(p.max_groups, groups);
+        p.groups += groups;
+    }
+    void clear() { pipes_.clear(); }
+
+    // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count.
+    // An inline module's entry has "cs": 0 plus "inline": the hash of its WGSL text.
+    std::string json() const {
+        std::vector<std::pair<SubPipeKey, Pipe>> v(pipes_.begin(), pipes_.end());
+        std::stable_sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            if ((a.second.indirect != 0) != (b.second.indirect != 0)) return a.second.indirect != 0;
+            return a.second.dispatches > b.second.dispatches;
+        });
+        std::string o = "[";
+        for (size_t i = 0; i < v.size() && i < kMaxListed; ++i) {
+            if (i) o += ", ";
+            o += "{\"cs\": \"" + inflight_hash_hex(v[i].first.hash) + "\"";
+            if (!v[i].first.hash && v[i].first.inline_hash)
+                o += ", \"inline\": \"" + inflight_hash_hex(v[i].first.inline_hash) + "\"";
+            o += ", \"dispatches\": " + std::to_string(v[i].second.dispatches) +
+                 ", \"indirect\": " + std::to_string(v[i].second.indirect) + ", \"direct_groups\": " +
+                 std::to_string(v[i].second.groups) + ", \"max_groups\": " + std::to_string(v[i].second.max_groups) + "}";
+        }
+        if (v.size() > kMaxListed) {
+            uint64_t rest = 0;
+            for (size_t i = kMaxListed; i < v.size(); ++i) rest += v[i].second.dispatches;
+            o += ", {\"more\": " + std::to_string(v.size() - kMaxListed) + ", \"more_dispatches\": " +
+                 std::to_string(rest) + "}";
+        }
+        return o + "]";
+    }
+
+private:
+    std::map<SubPipeKey, Pipe> pipes_;  // ordered: equal counts list by hash, then inline hash
 };
 
 }  // namespace playgta6::gpu::native_exec
