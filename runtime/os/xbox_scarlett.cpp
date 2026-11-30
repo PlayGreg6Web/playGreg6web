@@ -28,6 +28,7 @@
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
 #include "os/surface_blocks.h"
+#include "os/xmem_lazy_commit.h"
 #include "os/xmem_windows.h"
 #include "guest/com_bridge.h"
 
@@ -204,6 +205,7 @@ struct VirtualRegion {
     void* base = nullptr;
     size_t size = 0;
     size_t alignment = static_cast<size_t>(kXMemPageSize64K);
+    uint64_t committed_bytes = 0;  // bytes committed via XMemVirtualAlloc (excluding per-slot physical maps)
     uint32_t allocation_type = 0;
     uint32_t protect = win32::PAGE_READWRITE;
     bool committed = false;
@@ -379,45 +381,11 @@ VirtualRegion* XMemState::region_containing_locked(uint64_t va, uint64_t len) {
     return &r;
 }
 
-// A store block holding a copy of `n` bytes (0 when they are all zero: no store needed). Needs no
-// XMem lock.
+// A store block holding a copy of `n` bytes (0 when they are all zero or still lazily deferred:
+// no store needed, and untouched lazy pages are never fault-materialized). Needs no XMem lock.
 uint64_t copy_to_store(const uint8_t* bytes, uint64_t n) {
     const size_t len = static_cast<size_t>(n);
-    size_t i = 0;
-    uint64_t acc = 0;
-    for (; i + 32 <= len; i += 32) {
-        uint64_t w0 = 0;
-        uint64_t w1 = 0;
-        uint64_t w2 = 0;
-        uint64_t w3 = 0;
-        std::memcpy(&w0, bytes + i, 8);
-        std::memcpy(&w1, bytes + i + 8, 8);
-        std::memcpy(&w2, bytes + i + 16, 8);
-        std::memcpy(&w3, bytes + i + 24, 8);
-        acc |= w0 | w1 | w2 | w3;
-        if (acc != 0) {
-            break;
-        }
-    }
-    if (acc == 0) {
-        for (; i + 8 <= len; i += 8) {
-            uint64_t w = 0;
-            std::memcpy(&w, bytes + i, 8);
-            if (w != 0) {
-                acc = w;
-                break;
-            }
-        }
-    }
-    if (acc == 0) {
-        for (; i < len; ++i) {
-            if (bytes[i] != 0) {
-                acc = bytes[i];
-                break;
-            }
-        }
-    }
-    if (acc == 0) {
+    if (xmem_lazy::is_all_zero_or_unmaterialized(bytes, len)) {
         return 0;
     }
     GuestHeap& heap = default_guest_heap();
@@ -662,7 +630,12 @@ void unmap_slot_locked(XMemState& st, uint64_t va, bool keep_committed = false) 
         const auto still = back != 0 && back != va ? st.page_slots.find(back) : st.page_slots.end();
         if (still != st.page_slots.end() && still->second == owner->handle &&
             home_owner_locked(st, back) == nullptr && st.retired_frames.count(back) == 0) {
-            std::memcpy(host_of(back), host_of(va), static_cast<size_t>(owner->page_size));
+            if (xmem_lazy::is_all_zero_or_unmaterialized(static_cast<const uint8_t*>(host_of(va)),
+                                                         static_cast<size_t>(owner->page_size))) {
+                zero_host_range(host_of(back), owner->page_size);
+            } else {
+                std::memcpy(host_of(back), host_of(va), static_cast<size_t>(owner->page_size));
+            }
             mark_mirror_locked(st, back, owner->page_size);
             owner->home_va = back;
         } else {
@@ -1372,7 +1345,7 @@ MapResult map_slot_locked(XMemState& st,
         page.store_va = 0;
     } else if (page.home_va == 0 && !fresh_zero) {
         if (!in_place || !xmem_arena().fill_committed(va, nullptr, static_cast<size_t>(ps))) {
-            std::memset(dst, 0, static_cast<size_t>(ps));
+            zero_host_range(dst, ps);
         }
         ++st.zero_fills;
     }
@@ -1526,7 +1499,7 @@ FastResult map_slot_fast(XMemState& st, std::unique_lock<std::mutex>& lock, uint
                 std::memcpy(dst, host_of(store), static_cast<size_t>(ps));
                 default_guest_heap().free(store);
             } else if (!fresh_zero) {
-                std::memset(dst, 0, static_cast<size_t>(ps));
+                zero_host_range(dst, ps);
                 zero_filled = true;
             }
         }
@@ -3270,6 +3243,161 @@ bool xmem_get_allocation_info(const void* address, XMemAllocInfo* out_info) {
     return true;
 }
 
+namespace {
+
+void release_virtual_region_entry_locked(XMemState& st,
+                                         std::unordered_map<void*, VirtualRegion>::iterator it,
+                                         bool release_arena) {
+    // Unmap every physical page mapped inside this reservation (their bytes go back to the store).
+    const uint64_t base_va = guest_of(it->first);
+    unmap_range_locked(st, base_va, it->second.size);
+
+    const uint64_t sub_committed = std::min(st.virtual_committed_bytes, it->second.committed_bytes);
+    st.virtual_committed_bytes -= sub_committed;
+    if (!it->second.phantom && !it->second.translated) {
+        const uint64_t sub_reserved =
+            std::min(st.virtual_reserved_bytes, static_cast<uint64_t>(it->second.size));
+        st.virtual_reserved_bytes -= sub_reserved;
+    }
+    if (it->second.translated) {
+        st.translated_window_live = false;
+    }
+    xmem_windows::forget_window(base_va);
+    const auto mit = st.mirrors.find(base_va);
+    if (mit != st.mirrors.end() &&
+        mit->second.bytes == align_up_u64(it->second.size, kXMemPageSize64K)) {
+        guest_window::unmap_runtime_range(mit->second.window_va, mit->second.bytes);  // O37
+        st.mirrors.erase(mit);
+    }
+    if (release_arena) {
+        release_virtual_region(it->second);
+    }
+    st.region_index.erase(base_va);
+    st.virtual_regions.erase(it);
+}
+
+bool xmem_on_virtual_free(uint64_t arena_va, uint64_t size, uint32_t free_type, bool* handled) {
+    *handled = false;
+    if (free_type == win32::MEM_RELEASE) {
+        if (size != 0) {
+            return false;
+        }
+        auto& st = xmem_state();
+        std::unique_lock<std::mutex> lock(st.mutex);
+        wait_idle_locked(st, lock);
+        const auto idx_it = st.region_index.find(arena_va);
+        if (idx_it == st.region_index.end()) {
+            return false;
+        }
+        const auto rit = st.virtual_regions.find(idx_it->second);
+        if (rit == st.virtual_regions.end()) {
+            return false;
+        }
+        release_virtual_region_entry_locked(st, rit, /*release_arena=*/true);
+        *handled = true;
+        return true;
+    }
+    if (free_type == (win32::MEM_RELEASE | kMemPreservePlaceholder)) {
+        auto& st = xmem_state();
+        std::unique_lock<std::mutex> lock(st.mutex);
+        wait_idle_locked(st, lock);
+        const auto idx_it = st.region_index.find(arena_va);
+        if (idx_it != st.region_index.end()) {
+            const auto rit = st.virtual_regions.find(idx_it->second);
+            if (rit != st.virtual_regions.end() &&
+                (rit->second.allocation_type & kMemReplacePlaceholder) != 0 &&
+                rit->second.size == size) {
+                // Reservation that replaced a placeholder is reverting to a placeholder; drop XMem
+                // bookkeeping and let win32::VirtualFree perform the arena placeholder revert.
+                release_virtual_region_entry_locked(st, rit, /*release_arena=*/false);
+            }
+        }
+        return false;
+    }
+    if (free_type == win32::MEM_DECOMMIT) {
+        auto& st = xmem_state();
+        std::unique_lock<std::mutex> lock(st.mutex);
+        wait_idle_locked(st, lock);
+        auto idx_it = st.region_index.upper_bound(arena_va);
+        if (idx_it == st.region_index.begin()) {
+            return false;
+        }
+        --idx_it;
+        const auto rit = st.virtual_regions.find(idx_it->second);
+        if (rit == st.virtual_regions.end()) {
+            return false;
+        }
+        const uint64_t base_va = idx_it->first;
+        VirtualRegion& region = rit->second;
+        if (arena_va - base_va >= region.size) {
+            return false;
+        }
+        *handled = true;
+        if (region.phantom || region.translated || region.shared) {
+            return false;
+        }
+        uint64_t dec_start = 0;
+        uint64_t dec_end = 0;
+        if (size == 0) {
+            if (arena_va != base_va) {
+                return false;
+            }
+            dec_start = base_va;
+            dec_end = base_va + region.size;
+        } else {
+            if (arena_va > UINT64_MAX - size) {
+                return false;
+            }
+            dec_start = align_down(arena_va, kPageSize);
+            if (!align_up_checked(arena_va + size, kPageSize, dec_end)) {
+                return false;
+            }
+            if (dec_start < base_va || dec_end > base_va + region.size) {
+                return false;
+            }
+        }
+        unmap_range_locked(st, dec_start, dec_end - dec_start);
+        uint64_t freed = 0;
+        if (!xmem_arena().decommit(dec_start, dec_end - dec_start, &freed)) {
+            return false;
+        }
+        region.committed_bytes -= std::min(region.committed_bytes, freed);
+        st.virtual_committed_bytes -= std::min(st.virtual_committed_bytes, freed);
+        const auto first_slot = st.page_slots.lower_bound(base_va);
+        const bool has_mapped_slots =
+            first_slot != st.page_slots.end() && first_slot->first < base_va + region.size;
+        if (!has_mapped_slots) {
+            region.committed = (region.committed_bytes >= region.size);
+        }
+        if (mirror_window_va_locked(st, base_va) != 0) {
+            const uint64_t slot_lo = align_down(dec_start, kXMemPageSize64K);
+            const uint64_t slot_hi = align_up_u64(dec_end, kXMemPageSize64K);
+            for (uint64_t slot_va = slot_lo; slot_va < slot_hi; slot_va += kXMemPageSize64K) {
+                if (st.page_slots.find(slot_va) != st.page_slots.end()) {
+                    continue;
+                }
+                const uint64_t check_len =
+                    std::min<uint64_t>(kXMemPageSize64K, base_va + region.size - slot_va);
+                const MemoryBasicInfo q = xmem_arena().query(slot_va);
+                if (q.state != MemState::Commit && q.region_size >= check_len) {
+                    if (const uint64_t w = mirror_window_va_locked(st, slot_va)) {
+                        guest_window::unmap_slot(w);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+void ensure_virtual_free_hook_installed() {
+    static std::once_flag once;
+    std::call_once(once, [] { win32::set_virtual_free_hook(&xmem_on_virtual_free); });
+}
+
+}  // namespace
+
 bool xmem_virtual_free(void* address) {
     if (address == nullptr) {
         return false;
@@ -3287,28 +3415,7 @@ bool xmem_virtual_free(void* address) {
     if (it == st.virtual_regions.end()) {
         return false;
     }
-    // Unmap every physical page mapped inside this reservation (their bytes go back to the store).
-    const uint64_t base_va = guest_of(address);
-    unmap_range_locked(st, base_va, it->second.size);
-
-    if (it->second.committed) {
-        st.virtual_committed_bytes -= it->second.size;
-    }
-    if (!it->second.phantom && !it->second.translated) {
-        st.virtual_reserved_bytes -= it->second.size;
-    }
-    if (it->second.translated) {
-        st.translated_window_live = false;
-    }
-    xmem_windows::forget_window(base_va);
-    const auto mit = st.mirrors.find(base_va);
-    if (mit != st.mirrors.end() && mit->second.bytes == align_up_u64(it->second.size, kXMemPageSize64K)) {
-        guest_window::unmap_runtime_range(mit->second.window_va, mit->second.bytes);  // O37
-        st.mirrors.erase(mit);
-    }
-    release_virtual_region(it->second);
-    st.region_index.erase(base_va);
-    st.virtual_regions.erase(it);
+    release_virtual_region_entry_locked(st, it, /*release_arena=*/true);
     return true;
 }
 
@@ -3465,6 +3572,21 @@ XMemMemorySummary xmem_memory_summary() {
     m.mapped_physical_bytes = st.mapped_physical_bytes;
     m.peak_working_set_bytes = st.peak_working_set_bytes;
     m.pages = st.physical_pages.size();
+    const VirtualMemoryArena& arena = xmem_arena();
+    uint64_t deferred = 0;
+    for (const auto& [base_va, key] : st.region_index) {
+        const auto rit = st.virtual_regions.find(key);
+        if (rit == st.virtual_regions.end()) {
+            continue;
+        }
+        const VirtualRegion& r = rit->second;
+        if (r.phantom || r.translated || r.shared || r.size == 0) {
+            continue;
+        }
+        deferred += arena.lazy_deferred_bytes_in_range(base_va, r.size);
+    }
+    m.virtual_lazy_deferred_bytes = std::min(deferred, m.virtual_committed_bytes);
+    m.virtual_host_committed_bytes = m.virtual_committed_bytes - m.virtual_lazy_deferred_bytes;
     for (const auto& [handle, page] : st.physical_pages) {
         if (page->shared != nullptr) {
             ++m.pages_shared;
@@ -3956,6 +4078,7 @@ void* pg6_xbox_XMemVirtualAlloc(void* address,
         return nullptr;
     }
 
+    ensure_virtual_free_hook_installed();
     auto& st = xmem_state();
     std::unique_lock<std::mutex> lock(st.mutex);
     wait_idle_locked(st, lock);  // R40: commits in place, replaces placeholders under mapped slots
@@ -3969,41 +4092,66 @@ void* pg6_xbox_XMemVirtualAlloc(void* address,
         }
     }
 
-    // Committing an existing XMemVirtualAlloc reservation in place.
+    // Committing an existing XMemVirtualAlloc reservation (whole or sub-range) in place.
     if (address != nullptr && !want_reserve && want_commit) {
-        VirtualRegion* existing =
-            st.find_virtual_region_locked(address, static_cast<size_t>(aligned_size));
+        const uint64_t raw_va = guest_of(address);
+        if (raw_va > UINT64_MAX - size) {
+            os::win32::SetLastError(os::win32::ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        const uint64_t req_start = os::align_down(raw_va, os::kPageSize);
+        uint64_t req_end = 0;
+        if (!os::align_up_checked(raw_va + size, page_align, req_end)) {
+            os::win32::SetLastError(os::win32::ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+        const uint64_t req_size = req_end - req_start;
+        VirtualRegion* existing = st.region_containing_locked(req_start, req_size);
         if (existing != nullptr) {
-            if (!existing->committed) {
-                if (!arena.commit(guest_of(existing->base), existing->size, pp)) {
-                    os::win32::SetLastError(os::win32::ERROR_NOT_ENOUGH_MEMORY);
-                    return nullptr;
-                }
+            if (existing->phantom || existing->translated || existing->shared) {
+                os::win32::SetLastError(os::win32::ERROR_INVALID_PARAMETER);
+                return nullptr;
+            }
+            uint64_t newly = 0;
+            if (!arena.commit(req_start, req_size, pp, &newly)) {
+                os::win32::SetLastError(os::win32::ERROR_NOT_ENOUGH_MEMORY);
+                return nullptr;
+            }
+            existing->committed_bytes += newly;
+            if (existing->committed_bytes >= existing->size) {
                 existing->committed = true;
-                existing->protect = protect;
-                st.virtual_committed_bytes += existing->size;
+            }
+            existing->protect = protect;
+            st.virtual_committed_bytes += newly;
+            if (newly != 0) {
                 st.update_peak_locked();
             }
-            if (const uint64_t w = mirror_window_va_locked(st, guest_of(existing->base))) {
-                const uint64_t bytes = align_up_u64(existing->size, kXMemPageSize64K);
-                for (uint64_t off = 0; off < bytes; off += kXMemPageSize64K) {
-                    os::guest_window::map_slot(w + off, static_cast<uint8_t*>(existing->base) + off);
+            if (const uint64_t w = mirror_window_va_locked(st, req_start)) {
+                const uint64_t slot_lo = os::align_down(req_start, kXMemPageSize64K);
+                const uint64_t slot_hi = align_up_u64(req_end, kXMemPageSize64K);
+                if (const uint64_t w_lo = mirror_window_va_locked(st, slot_lo)) {
+                    for (uint64_t off = 0; off < slot_hi - slot_lo; off += kXMemPageSize64K) {
+                        os::guest_window::map_slot(w_lo + off, static_cast<uint8_t*>(host_of(slot_lo)) + off);
+                    }
                 }
                 return host_of(w);  // O37: a mirrored region, in the title's form
             }
-            return existing->base;
+            return host_of(req_start);
         }
         // Not one of ours: plain VirtualAlloc semantics on whatever the arena has reserved there.
         const uint64_t committed =
-            arena.virtual_alloc(guest_of(address), aligned_size, os::kMemCommit, pp);
+            arena.virtual_alloc(raw_va, aligned_size, os::kMemCommit, pp);
         if (committed == 0) {
             os::win32::SetLastError(os::win32::ERROR_INVALID_PARAMETER);
             return nullptr;
         }
         if (const uint64_t w = mirror_window_va_locked(st, committed)) {
-            const uint64_t bytes = align_up_u64(aligned_size, kXMemPageSize64K);
-            for (uint64_t off = 0; off < bytes; off += kXMemPageSize64K) {
-                os::guest_window::map_slot(w + off, static_cast<uint8_t*>(host_of(committed)) + off);
+            const uint64_t slot_lo = os::align_down(committed, kXMemPageSize64K);
+            const uint64_t slot_hi = align_up_u64(committed + aligned_size, kXMemPageSize64K);
+            if (const uint64_t w_lo = mirror_window_va_locked(st, slot_lo)) {
+                for (uint64_t off = 0; off < slot_hi - slot_lo; off += kXMemPageSize64K) {
+                    os::guest_window::map_slot(w_lo + off, static_cast<uint8_t*>(host_of(slot_lo)) + off);
+                }
             }
             return host_of(w);
         }
@@ -4116,6 +4264,7 @@ void* pg6_xbox_XMemVirtualAlloc(void* address,
     region.base = host_of(va);
     region.size = static_cast<size_t>(aligned_size);
     region.alignment = static_cast<size_t>(kXMemPageSize64K);
+    region.committed_bytes = want_commit ? aligned_size : 0;
     region.allocation_type = allocation_type;
     region.protect = protect;
     region.committed = want_commit;
@@ -4130,7 +4279,7 @@ void* pg6_xbox_XMemVirtualAlloc(void* address,
     if (want_commit) {
         st.virtual_committed_bytes += aligned_size;
     }
-    st.virtual_regions.emplace(region.base, region);
+    st.virtual_regions[region.base] = region;
     st.region_index[va] = region.base;
     st.update_peak_locked();
     if (window) {
@@ -4166,7 +4315,7 @@ Pg6HResult pg6_xbox_XMemTransferMemory(void* dst, const void* src, size_t size, 
         playgta6::os::win32::SetLastError(playgta6::os::win32::ERROR_INVALID_PARAMETER);
         return playgta6::os::gdk::E_INVALIDARG_HR;
     }
-    std::memmove(dst, src, size);
+    playgta6::os::xmem_lazy::transfer_lazy_aware(dst, src, size);
     return playgta6::os::gdk::S_OK_HR;
 }
 

@@ -248,7 +248,8 @@ public:
 
     // Decommit a 4 KiB page-aligned sub-range, releasing its host backing storage.
     // If size == 0 and addr == reservation base, decommits the entire reservation.
-    bool decommit(uint64_t addr, uint64_t size);
+    // `newly_decommitted` (optional) receives how many previously-committed bytes were freed.
+    bool decommit(uint64_t addr, uint64_t size, uint64_t* newly_decommitted = nullptr);
 
     // Change protection on a committed 4 KiB page-aligned sub-range.
     // Fails if any page in the range is uncommitted.
@@ -378,6 +379,8 @@ public:
     uint64_t host_committed_bytes() const;
     // Logically committed bytes in this arena whose host OS commit is currently deferred.
     uint64_t lazy_deferred_bytes() const;
+    // Deferred (lazy or NoAccess) committed bytes overlapping guest range [addr, addr + size).
+    uint64_t lazy_deferred_bytes_in_range(uint64_t addr, uint64_t size) const;
     uint64_t peak_committed_bytes() const;
     uint64_t decommitted_bytes_total() const;
     uint64_t reclaimed_pages_reused() const;
@@ -512,7 +515,7 @@ private:
                             PageProtect allocation_protect,
                             bool placeholder = false);
     bool commit_locked(uint64_t addr, uint64_t size, PageProtect protect, uint64_t* newly_committed = nullptr);
-    bool decommit_locked(uint64_t addr, uint64_t size);
+    bool decommit_locked(uint64_t addr, uint64_t size, uint64_t* newly_decommitted = nullptr);
     bool release_locked(uint64_t base_addr);
 
     void invalidate_lookup_cache_locked() const;
@@ -656,6 +659,11 @@ uint64_t shared_view_write_faults();
 // of a page not yet committed fails (ERROR_NOACCESS) instead of faulting into the commit handler.
 // Unlike HostWriteScope it does not mark anything written. False when a commit failed.
 bool materialize_host_range(const void* p, uint64_t len);
+// #1077: returns true iff every page overlapping [p, p + len) is currently in a deferred
+// lazy-commit range and not yet materialized (guaranteed all-zero without faulting).
+bool is_host_range_unmaterialized(const void* p, uint64_t len);
+// #1077: zeroes [p, p + len), skipping unmaterialized lazy pages (already logically zero).
+void zero_host_range(void* p, uint64_t len);
 // R40: a host or kernel call about to write [p, p + len) itself (ReadFile/fread into a guest
 // buffer, DirectStorage destinations). A kernel write to an armed (read-only) view fails instead
 // of faulting into the tracker, so while the scope lives the views it covers stay writable and are

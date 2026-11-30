@@ -111,6 +111,7 @@ int64_t guest_clock_ns() {
 // ---------------------------------------------------------------------------
 
 std::atomic<VirtualMemoryArena*> g_vmem_arena{nullptr};
+std::atomic<VirtualFreeHook> g_virtual_free_hook{nullptr};
 std::atomic<TlsTable*> g_tls_table{nullptr};
 std::atomic<HttpfsMailboxClient*> g_httpfs_client{nullptr};
 // Even = stable, odd = set_httpfs_client() transition in progress.
@@ -1494,6 +1495,10 @@ bool VirtualProtect(uint64_t address,
     return true;
 }
 
+void set_virtual_free_hook(VirtualFreeHook hook) {
+    g_virtual_free_hook.store(hook, std::memory_order_release);
+}
+
 bool VirtualFree(uint64_t address, uint64_t size, uint32_t free_type) {
     // MEM_RELEASE may carry MEM_PRESERVE_PLACEHOLDER (split / back to a placeholder) or
     // MEM_COALESCE_PLACEHOLDERS; the arena implements both.
@@ -1507,6 +1512,16 @@ bool VirtualFree(uint64_t address, uint64_t size, uint32_t free_type) {
     if (touches_translated_window(address, size)) {
         SetLastError(ERROR_INVALID_ADDRESS);
         return false;
+    }
+    if (VirtualFreeHook hook = g_virtual_free_hook.load(std::memory_order_acquire)) {
+        bool handled = false;
+        const bool hook_ok = hook(address, size, free_type, &handled);
+        if (handled) {
+            if (!hook_ok) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+            }
+            return hook_ok;
+        }
     }
     const bool ok = get_vmem_arena()->virtual_free(address, size, free_type);
     if (!ok) {

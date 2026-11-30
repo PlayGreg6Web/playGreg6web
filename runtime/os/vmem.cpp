@@ -259,6 +259,20 @@ bool materialize_host_range(const void* p, uint64_t len) {
     return backing::materialize_for_write(static_cast<uint8_t*>(const_cast<void*>(p)), static_cast<size_t>(len));
 }
 
+bool is_host_range_unmaterialized(const void* p, uint64_t len) {
+    if (p == nullptr || len == 0) {
+        return false;
+    }
+    return backing::is_range_unmaterialized(static_cast<const uint8_t*>(p), static_cast<size_t>(len));
+}
+
+void zero_host_range(void* p, uint64_t len) {
+    if (p == nullptr || len == 0) {
+        return;
+    }
+    backing::zero_backing(static_cast<uint8_t*>(p), static_cast<size_t>(len));
+}
+
 HostWriteScope::HostWriteScope(const void* p, uint64_t len) {
     if (p != nullptr && len != 0) {
         lo_ = reinterpret_cast<uintptr_t>(p);
@@ -899,7 +913,10 @@ bool VirtualMemoryArena::commit_locked(uint64_t addr, uint64_t size, PageProtect
     return true;
 }
 
-bool VirtualMemoryArena::decommit_locked(uint64_t addr, uint64_t size) {
+bool VirtualMemoryArena::decommit_locked(uint64_t addr, uint64_t size, uint64_t* newly_decommitted) {
+    if (newly_decommitted != nullptr) {
+        *newly_decommitted = 0;
+    }
     Reservation* res = find_reservation_locked(addr);
     if (!res || res->shared) {
         return false;  // shared-zone pages are views: unmap_shared
@@ -984,6 +1001,9 @@ bool VirtualMemoryArena::decommit_locked(uint64_t addr, uint64_t size) {
     committed_bytes_.store(
         committed_bytes_.load(std::memory_order_relaxed) - freed_bytes,
         std::memory_order_release);
+    if (newly_decommitted != nullptr) {
+        *newly_decommitted = freed_bytes;
+    }
     return true;
 }
 
@@ -1241,9 +1261,9 @@ bool VirtualMemoryArena::commit(uint64_t addr, uint64_t size, PageProtect protec
     return ok;
 }
 
-bool VirtualMemoryArena::decommit(uint64_t addr, uint64_t size) {
+bool VirtualMemoryArena::decommit(uint64_t addr, uint64_t size, uint64_t* newly_decommitted) {
     ExclusiveLockGuard lock(*this);
-    const bool ok = decommit_locked(addr, size);
+    const bool ok = decommit_locked(addr, size, newly_decommitted);
     notify(*this, ArenaEvent::Decommit, addr, size, PageProtect::NoAccess, ok);
     return ok;
 }
@@ -1856,6 +1876,65 @@ uint64_t VirtualMemoryArena::lazy_deferred_bytes() const {
     const uint64_t backing_deferred =
         backing_ != nullptr ? backing::lazy_deferred_bytes_in_range(backing_, backing_size_) : 0;
     return deferred_noaccess_bytes_.load(std::memory_order_relaxed) + backing_deferred;
+}
+
+uint64_t VirtualMemoryArena::lazy_deferred_bytes_in_range(uint64_t addr, uint64_t size) const {
+    if (size == 0 || !valid() || addr > UINT64_MAX - size) {
+        return 0;
+    }
+    const uint64_t space_end = space_base_ + space_size_;
+    const uint64_t raw_lo = std::max(addr, space_base_);
+    const uint64_t raw_hi = std::min(addr + size, space_end);
+    if (raw_lo >= raw_hi) {
+        return 0;
+    }
+    const uint64_t range_lo = align_down(raw_lo, kPageSize);
+    uint64_t range_hi = 0;
+    if (!align_up_checked(raw_hi, kPageSize, range_hi) || range_hi > space_end) {
+        range_hi = space_end;
+    }
+    SharedLockGuard lock(*this);
+    uint64_t deferred_noaccess = 0;
+    if (deferred_noaccess_bytes_.load(std::memory_order_relaxed) != 0 && !res_bases_.empty()) {
+        auto it = std::upper_bound(res_bases_.begin(), res_bases_.end(), range_lo);
+        size_t idx = static_cast<size_t>(it - res_bases_.begin());
+        if (idx > 0) {
+            --idx;
+        }
+        for (; idx < reservations_.size(); ++idx) {
+            const Reservation& res = *reservations_[idx];
+            if (res.base >= range_hi) {
+                break;
+            }
+            const uint64_t res_end = res.base + res.size;
+            if (res_end <= range_lo || res.shared || res.page_chunks.empty()) {
+                continue;
+            }
+            const uint64_t ov_lo = std::max(range_lo, res.base);
+            const uint64_t ov_hi = std::min(range_hi, res_end);
+            const size_t first_page = static_cast<size_t>((ov_lo - res.base) / kPageSize);
+            const size_t last_page = static_cast<size_t>((ov_hi - res.base) / kPageSize);
+            for (size_t p = first_page; p < last_page;) {
+                const size_t c = p / kMetaChunkPages;
+                const PageMetaChunk* chunk = res.page_chunks[c].get();
+                if (chunk == nullptr) {
+                    p = std::min(last_page, (c + 1) * kMetaChunkPages);
+                    continue;
+                }
+                const size_t chunk_end = std::min(last_page, (c + 1) * kMetaChunkPages);
+                const size_t base_off = c * kMetaChunkPages;
+                const PageMeta* pages = chunk->pages.data();
+                for (; p < chunk_end; ++p) {
+                    if (pages[p - base_off].is_deferred_noaccess()) {
+                        deferred_noaccess += kPageSize;
+                    }
+                }
+            }
+        }
+    }
+    const uint64_t backing_deferred =
+        backing_ != nullptr ? backing::lazy_deferred_bytes_in_range(translate(range_lo), range_hi - range_lo) : 0;
+    return deferred_noaccess + backing_deferred;
 }
 
 uint64_t VirtualMemoryArena::host_committed_bytes() const {

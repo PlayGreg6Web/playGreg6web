@@ -56,6 +56,10 @@ struct MemoryBudgetInput {
     uint64_t arena_peak_committed = 0;
     uint64_t arena_reclaimed_bytes = 0;
     uint64_t guest_heap_reclaimed_bytes = 0;
+    // #1077: lazy-commit (commit-on-first-touch) telemetry (default 0 for backward compatibility).
+    uint64_t arena_lazy_deferred = 0;
+    uint64_t arena_lazy_commit_faults = 0;
+    uint64_t xmem_virtual_lazy_deferred = 0;
     // Process-level view (0 when the platform call is unavailable): private commit and working
     // set of the whole process, and the estimated size of the shader pack index tables.
     uint64_t process_private_bytes = 0;
@@ -78,6 +82,12 @@ struct MemoryBudgetTotals {
     uint64_t arena_peak_committed = 0;
     uint64_t arena_reclaimed_bytes = 0;
     uint64_t guest_heap_reclaimed_bytes = 0;
+    // #1077: lazy-commit savings (committed vs actually host-backed/materialized).
+    uint64_t arena_host_committed = 0;
+    uint64_t arena_lazy_deferred = 0;
+    uint64_t arena_lazy_commit_faults = 0;
+    uint64_t xmem_virtual_host_committed = 0;
+    uint64_t xmem_virtual_lazy_deferred = 0;
     // Private commit outside the arena that the named host tables (resident shadows, shader pack
     // index, stage reflection) do not explain: CRT heap, Dawn, staging, decode buffers, stacks.
     uint64_t host_unattributed = 0;
@@ -85,7 +95,14 @@ struct MemoryBudgetTotals {
 
 inline MemoryBudgetTotals memory_budget_totals(const MemoryBudgetInput& in) {
     MemoryBudgetTotals t;
-    t.host_private = in.arena_committed + in.shadow_resident;
+    t.arena_lazy_deferred = in.arena_lazy_deferred <= in.arena_committed ? in.arena_lazy_deferred : in.arena_committed;
+    t.arena_host_committed = in.arena_committed - t.arena_lazy_deferred;
+    t.arena_lazy_commit_faults = in.arena_lazy_commit_faults;
+    t.xmem_virtual_lazy_deferred =
+        in.xmem_virtual_lazy_deferred <= in.xmem_virtual_committed ? in.xmem_virtual_lazy_deferred
+                                                                   : in.xmem_virtual_committed;
+    t.xmem_virtual_host_committed = in.xmem_virtual_committed - t.xmem_virtual_lazy_deferred;
+    t.host_private = t.arena_host_committed + in.shadow_resident;
     t.gpu_visible = in.gpu_texture_bytes;  // parked textures stay counted in the budget
     t.wasm_heap = t.host_private;
     t.wasm_headroom = static_cast<int64_t>(kWasmLinearMemoryLimit) - static_cast<int64_t>(t.wasm_heap);
@@ -114,8 +131,13 @@ inline std::string memory_budget_json(const MemoryBudgetInput& in) {
                     ", \"arena_peak_committed\": " + n(t.arena_peak_committed) +
                     ", \"arena_reclaimed_bytes\": " + n(t.arena_reclaimed_bytes) +
                     ", \"guest_heap_reclaimed_bytes\": " + n(t.guest_heap_reclaimed_bytes) +
+                    ", \"host_committed\": " + n(t.arena_host_committed) +
+                    ", \"lazy_deferred\": " + n(t.arena_lazy_deferred) +
+                    ", \"lazy_commit_faults\": " + n(t.arena_lazy_commit_faults) +
                     "}, \"xmem\": {\"heap_bytes\": " + n(in.xmem_heap_bytes) +
                     ", \"virtual_committed\": " + n(in.xmem_virtual_committed) +
+                    ", \"virtual_host_committed\": " + n(t.xmem_virtual_host_committed) +
+                    ", \"virtual_lazy_deferred\": " + n(t.xmem_virtual_lazy_deferred) +
                     ", \"pages_nominal\": " + n(in.xmem_pages_nominal) +
                     ", \"pages_resident\": " + n(in.xmem_pages_resident) +
                     ", \"pages_in_store\": " + n(in.xmem_pages_store) +

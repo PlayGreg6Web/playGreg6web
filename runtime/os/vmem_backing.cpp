@@ -754,11 +754,26 @@ LONG CALLBACK lazy_commit_fault(EXCEPTION_POINTERS* info) {
     if (access == 1 ? !is_writable(r.protect) : !is_readable(r.protect)) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    std::lock_guard<std::mutex> range_lock(r.mutex);
+    std::unique_lock<std::mutex> range_lock(r.mutex);
     const size_t page_idx = static_cast<size_t>((addr - r.lo) / kPageSize);
     if (lazy_bit_get(r, page_idx)) {
-        // Another thread concurrently materialized this page first; retry the faulting access.
-        return EXCEPTION_CONTINUE_EXECUTION;
+        // Another thread may have concurrently materialized this page; only retry when the OS
+        // mapping actually permits this access (otherwise pass to the next handler so cold-parked,
+        // guard, or externally re-protected pages do not livelock).
+        range_lock.unlock();
+        table_lock.unlock();
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<void*>(addr), &mbi, sizeof(mbi)) == sizeof(mbi) &&
+            mbi.State == MEM_COMMIT) {
+            const DWORD prot = mbi.Protect;
+            const bool write_ok = (prot == PAGE_READWRITE || prot == PAGE_EXECUTE_READWRITE);
+            const bool read_ok = write_ok || prot == PAGE_READONLY || prot == PAGE_WRITECOPY ||
+                                 prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_WRITECOPY;
+            if (access == 1 ? write_ok : read_ok) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     const uintptr_t page_addr = addr & ~(uintptr_t{kPageSize} - 1);
     const uintptr_t gran_base = page_addr & ~(uintptr_t{kLazyFaultGranule} - 1);
@@ -1464,6 +1479,41 @@ void zero_backing(uint8_t* dst, size_t len) {
             std::memset(reinterpret_cast<void*>(s.addr), 0, s.len);
         }
     }
+}
+
+bool is_range_unmaterialized(const uint8_t* p, size_t len) {
+    if (p == nullptr || len == 0 || g_lazy_range_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    const uintptr_t lo = reinterpret_cast<uintptr_t>(p);
+    if (len > UINTPTR_MAX - lo) {
+        return false;
+    }
+    const uintptr_t hi = lo + len;
+    std::shared_lock<std::shared_mutex> lock(g_lazy_mutex);
+    uintptr_t cursor = lo;
+    auto it = g_lazy_ranges.upper_bound(lo);
+    if (it != g_lazy_ranges.begin() && std::prev(it)->second->hi > lo) {
+        --it;
+    }
+    for (; cursor < hi && it != g_lazy_ranges.end(); ++it) {
+        LazyRange& r = *it->second;
+        if (r.lo > cursor) {
+            return false;
+        }
+        const uintptr_t ov_hi = std::min<uintptr_t>(hi, r.hi);
+        std::lock_guard<std::mutex> range_lock(r.mutex);
+        if (r.fully_materialized) {
+            return false;
+        }
+        const size_t first = static_cast<size_t>((cursor - r.lo) / kPageSize);
+        const size_t last = static_cast<size_t>((ov_hi - 1u - r.lo) / kPageSize) + 1u;
+        if (lazy_count_unmaterialized(r, first, last) != (last - first)) {
+            return false;
+        }
+        cursor = ov_hi;
+    }
+    return cursor >= hi;
 }
 
 uint64_t shared_view_size(const uint8_t* at) {
@@ -2493,6 +2543,7 @@ bool read_backing(const uint8_t* src, void* dst, size_t len, bool) {
 }
 bool materialize_for_write(uint8_t*, size_t) { return true; }
 void zero_backing(uint8_t* dst, size_t len) { std::memset(dst, 0, len); }
+bool is_range_unmaterialized(const uint8_t*, size_t) { return false; }
 uint64_t shared_view_size(const uint8_t*) { return 0; }
 
 void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>*) {}
@@ -2635,6 +2686,7 @@ bool read_backing(const uint8_t* src, void* dst, size_t len, bool) {
 }
 bool materialize_for_write(uint8_t*, size_t) { return true; }
 void zero_backing(uint8_t* dst, size_t len) { std::memset(dst, 0, len); }
+bool is_range_unmaterialized(const uint8_t*, size_t) { return false; }
 uint64_t shared_view_size(const uint8_t*) { return 0; }
 
 void precollect_begin(std::vector<std::pair<uintptr_t, uintptr_t>>*) {}
