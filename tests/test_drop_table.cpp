@@ -84,6 +84,30 @@ int main() {
     CHECK(kept == recorded);
     CHECK(bc.evictions() > 0);
 
+    // The flat priority index picks the same victim as a scan of the entries (lowest priority, ties by
+    // lowest hash), also after take() swap-removes slots.
+    Bounded ref_check;
+    bool same_victims = true;
+    for (uint64_t i = 0; i < 20000 && same_victims; ++i) {
+        const uint64_t hash = (i * 2654435761u) % 1500 + 1;
+        if (i % 97 == 0) {
+            Bounded::Entry gone;
+            (void)ref_check.take(hash, &gone);
+            continue;
+        }
+        const bool full = ref_check.tracked() == Bounded::kMaxHashes && !ref_check.entries().contains(hash);
+        uint64_t want = 0, want_prio = ~uint64_t{0};
+        if (full) {
+            for (const auto& e : ref_check.entries()) {
+                const uint64_t p = e.second.priority();
+                if (p < want_prio || (p == want_prio && e.first < want)) want = e.first, want_prio = p;
+            }
+        }
+        ref_check.add(hash, 0, false, 1 + i % 3);
+        if (full) same_victims = !ref_check.entries().contains(want) && ref_check.entries().at(hash).floor == want_prio;
+    }
+    CHECK(same_victims);
+
     b.reset();
     CHECK(b.tracked() == 0 && b.by_program_json() == "{}");
     if (g_failures == 0) {

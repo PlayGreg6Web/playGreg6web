@@ -62,7 +62,10 @@ struct HashCounts {
 // newcomer takes over its slot with that priority as a floor. The floor only ranks the eviction (a
 // newcomer is not the next victim just because it starts at 1, so a heavy hitter that first appears
 // after the table filled still climbs into the top); the counts reported per entry are exact since it
-// entered, `floor` is the most it can be missing. Not thread safe: the owner holds its own mutex.
+// entered, `floor` is the most it can be missing. The priorities are mirrored in a flat array (prio_), so
+// finding the victim scans contiguous memory instead of every map node and its counters: the executor's
+// per-draw tables evict on almost every new hash once >512 shaders are live. Not thread safe: the owner
+// holds its own mutex.
 template <size_t N>
 class BoundedHashCounts {
 public:
@@ -73,6 +76,7 @@ public:
         Counts counts;
         uint64_t floor = 0;  // priority inherited from the evicted entry; upper bound of the undercount
         uint64_t first_tick = kNoTick, last_tick = kNoTick;  // optional add() tick (e.g. present index) since tracked
+        uint32_t slot = 0;  // index in prio_
         uint64_t priority() const { return counts.total() + floor; }
     };
 
@@ -81,13 +85,14 @@ public:
         auto it = map_.find(hash);
         if (it == map_.end()) {
             if (map_.size() < kMaxHashes) {
-                it = map_.emplace(hash, Entry{}).first;
+                it = insert(hash, Entry{});
             } else {
                 it = replace_lowest(hash);
             }
         }
         Entry& e = it->second;
         (dispatch ? e.counts.dispatches : e.counts.draws)[reason] += n;
+        prio_[e.slot].first += n;
         if (tick != kNoTick) {
             e.first_tick = e.first_tick == kNoTick ? tick : std::min(e.first_tick, tick);
             e.last_tick = e.last_tick == kNoTick ? tick : std::max(e.last_tick, tick);
@@ -95,6 +100,7 @@ public:
     }
     void clear() {
         map_.clear();
+        prio_.clear();
         other_ = {};
         evictions_ = 0;
     }
@@ -103,7 +109,7 @@ public:
         const auto it = map_.find(hash);
         if (it == map_.end()) return false;
         *out = it->second;
-        map_.erase(it);
+        erase(it);
         return true;
     }
     size_t tracked() const { return map_.size(); }
@@ -122,25 +128,43 @@ public:
     }
 
 private:
-    typename std::unordered_map<uint64_t, Entry>::iterator replace_lowest(uint64_t hash) {
-        auto victim = map_.begin();
-        for (auto it = map_.begin(); it != map_.end(); ++it) {
-            const uint64_t pv = victim->second.priority(), pi = it->second.priority();
-            if (pi < pv || (pi == pv && it->first < victim->first)) victim = it;
+    using Iter = typename std::unordered_map<uint64_t, Entry>::iterator;
+
+    Iter insert(uint64_t hash, Entry e) {
+        e.slot = static_cast<uint32_t>(prio_.size());
+        prio_.emplace_back(e.priority(), hash);
+        return map_.emplace(hash, e).first;
+    }
+    // Swap-removes the entry's prio_ slot (the moved entry gets its new slot) and drops it from the map.
+    void erase(Iter it) {
+        const uint32_t slot = it->second.slot;
+        if (slot + 1 != prio_.size()) {
+            prio_[slot] = prio_.back();
+            map_.find(prio_[slot].second)->second.slot = slot;
         }
+        prio_.pop_back();
+        map_.erase(it);
+    }
+    Iter replace_lowest(uint64_t hash) {
+        size_t v = 0;  // lowest priority, ties by lowest hash (as std::pair orders them)
+        for (size_t i = 1; i < prio_.size(); ++i) {
+            if (prio_[i] < prio_[v]) v = i;
+        }
+        const auto victim = map_.find(prio_[v].second);
         const uint64_t floor = victim->second.priority();
         for (size_t i = 0; i < N; ++i) {
             other_.draws[i] += victim->second.counts.draws[i];
             other_.dispatches[i] += victim->second.counts.dispatches[i];
         }
-        map_.erase(victim);
+        erase(victim);
         ++evictions_;
         Entry e;
         e.floor = floor;
-        return map_.emplace(hash, e).first;
+        return insert(hash, e);
     }
 
     std::unordered_map<uint64_t, Entry> map_;
+    std::vector<std::pair<uint64_t, uint64_t>> prio_;  // {priority, hash} of every tracked entry
     Counts other_;
     uint64_t evictions_ = 0;
 };
