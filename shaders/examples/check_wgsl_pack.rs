@@ -167,19 +167,54 @@ fn check_module(wgsl: &str) -> Result<(), String> {
     check_module_detail(wgsl).map_err(|(class, _)| class)
 }
 
+/// naga's front-end message. An internal error (parser recursion limit, stray rule stack) carries its cause only in a
+/// note, so the bare message ("internal WGSL front end error") would hide it; append the note.
+fn parse_message(err: &naga::front::wgsl::ParseError) -> String {
+    let msg = err.message();
+    match err.notes().next() {
+        Some(note) if msg.starts_with("internal") => format!("{msg}: {note}"),
+        _ => msg.to_string(),
+    }
+}
+
+/// Tint (Dawn) stops parsing at a recursion depth of 128 ("maximum parser recursive depth reached"); naga's limit is
+/// about twice that, so a deeply folded expression can pass here and still be an `invalid_module` in a boot. Measured
+/// with Dawn's `tint.exe`: `min(s[1], min(s[1], ... s[0]))` inside `fn main() {}` fails at 126 calls and passes at 125,
+/// i.e. when the open `(`/`[`/`{` nesting reaches 128.
+const TINT_MAX_NESTING: usize = 128;
+
+/// Deepest open `(`, `[` and `{` nesting in `wgsl`, ignoring `//` comments.
+fn nesting_depth(wgsl: &str) -> usize {
+    let (mut depth, mut deepest) = (0usize, 0usize);
+    for line in wgsl.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        for c in code.chars() {
+            match c {
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    deepest = deepest.max(depth);
+                }
+                ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    deepest
+}
+
 /// Like `check_module`, plus the unmasked first line of the front-end message (identifier names, no source) on a parse
 /// failure, for `--detail-out`. Other failures repeat the class.
 fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
     let wgsl = with_rt_prelude(wgsl);
     let run = || -> Result<(), (String, String)> {
+        let nesting = nesting_depth(&wgsl);
         let module = naga::front::wgsl::parse_str(&wgsl).map_err(|e| {
-            let msg = e.message().to_string();
+            let msg = parse_message(&e);
             let detail = msg.lines().next().unwrap_or("").trim().replace('\t', " ");
             (classify("parse", &msg), detail)
         })?;
         Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
-            .map(|_| ())
             .map_err(|e| {
                 // The Debug of the inner error starts with the variant path; keep the first few tokens.
                 let dbg = format!("{:?}", e.as_inner());
@@ -190,7 +225,14 @@ fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
                     .collect();
                 let class = format!("validate: {}", head.join("::"));
                 (class.clone(), class)
-            })
+            })?;
+        if nesting >= TINT_MAX_NESTING {
+            let class = format!(
+                "tint: nesting depth >= {TINT_MAX_NESTING} (Dawn's parser rejects it, naga does not)"
+            );
+            return Err((class, format!("nesting depth {nesting}")));
+        }
+        Ok(())
     };
     match panic::catch_unwind(AssertUnwindSafe(run)) {
         Ok(r) => r,
@@ -279,7 +321,7 @@ fn main() -> ExitCode {
                     "{} ({}): parse: {}",
                     format_shader_hash(hash),
                     e.stage.as_str(),
-                    err.message()
+                    parse_message(&err)
                 );
                 ExitCode::from(1)
             }
@@ -547,6 +589,51 @@ mod tests {
             "{detail}"
         );
         assert!(check_module_detail(GOOD).is_ok());
+    }
+
+    // Nesting past the front end's recursion limit (the translator folds a long single-use v_min3/v_max3 chain into one
+    // expression): naga reports only "internal WGSL front end error", the cause is in its note.
+    fn deeply_nested(levels: usize) -> String {
+        nested_module(levels, "min(min(s[1], s[2]), {})")
+    }
+
+    // One call per level (a naga-accepted depth that Tint rejects).
+    fn deeply_nested_calls(levels: usize) -> String {
+        nested_module(levels, "min(s[1], {})")
+    }
+
+    fn nested_module(levels: usize, wrap: &str) -> String {
+        let mut e = String::from("s[0]");
+        for _ in 0..levels {
+            e = wrap.replace("{}", &e);
+        }
+        format!(
+            "@group(0) @binding(0) var<storage, read_write> o: array<f32>;
+             @group(0) @binding(1) var<storage, read> s: array<f32>;
+             @compute @workgroup_size(1) fn main() {{ o[0] = {e}; }}"
+        )
+    }
+
+    #[test]
+    fn nesting_past_tints_limit_fails_even_when_naga_accepts() {
+        // 125 nested calls pass Tint, 126 do not (measured with tint.exe); naga accepts both.
+        assert_eq!(check_module(&deeply_nested(100)), Ok(()));
+        let (class, detail) = check_module_detail(&deeply_nested_calls(130)).unwrap_err();
+        assert!(class.starts_with("tint: nesting depth >= 128"), "{class}");
+        assert!(detail.starts_with("nesting depth 13"), "{detail}");
+        assert_eq!(nesting_depth("fn f() { x[(a + (b))]; } // ((((("), 4);
+    }
+
+    #[test]
+    fn internal_front_end_error_names_its_cause() {
+        assert_eq!(check_module(&deeply_nested(20)), Ok(()));
+        let src = deeply_nested(400);
+        let (class, detail) = check_module_detail(&src).unwrap_err();
+        assert_eq!(
+            class,
+            "parse: internal WGSL front end error: Parser recursion limit exceeded"
+        );
+        assert_eq!(detail, class.trim_start_matches("parse: "));
     }
 
     #[test]

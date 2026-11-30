@@ -80,7 +80,7 @@ Run these on the new `merged.wgsl.pack` and compare with the table (the numbers 
    stdpack4 0 of 41,650 fail (an earlier run without the RT prelude reported 218: 178 `pg6_load32`, 40 `pg6_bvh_intersect`, all
    false positives, the runtime defines them at load time); pack7 before the prelude fix: 7,469 of 49,148 fail (7,196 use an
    identifier that is never declared, 219 `pg6_load32`, 52 `pg6_bvh_intersect`, 2 internal front-end errors; the 271 helper
-   ones are the same false positive, not re-measured). The 7,196 undeclared identifiers are all mesh-as-compute modules whose `let` fell out of scope when a barrier was split; #2578 fixed it, and pack9 (`270309d4`) has 0 of them (49,146 of 49,148 ok, the 2 left are the same naga internal front-end errors as in pack7).
+   ones are the same false positive, not re-measured). The 7,196 undeclared identifiers are all mesh-as-compute modules whose `let` fell out of scope when a barrier was split; #2578 fixed it, and pack9 (`270309d4`) has 0 of them (49,146 of 49,148 ok before the nesting gate below). The 2 internal front-end errors are naga's parser recursion limit (200): a long single-use `v_min3`/`v_max3` chain folds into one nested `min(min(a, b), min(min(...)))` expression (`alu_vector.rs`, `0x151 | 0x154`), 216 and 429 levels deep; Dawn's Tint rejects them too (`maximum parser recursive depth reached`, its limit is 128 open `(`/`[`/`{`), so they are real `invalid_module` pipelines. The checker now reports that cause, and gates the Tint limit as well: pack9 has 2 more modules (fragment, depth 179 and 180) that naga accepts and Tint rejects.
 5. **A boot** (`python tools/boot_summary.py --compare A B`): async pipeline failures, device errors, skipped
    draws/dispatches, hang point, screenshots.
 
