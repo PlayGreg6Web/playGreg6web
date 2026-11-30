@@ -19,6 +19,10 @@
                Without it the translator sees only loose blobs and cannot type fragment MRT outputs from the pipelines'
                rtv_formats (uint/sint render targets then come out as Float and the pipeline fails to create), nor
                pair stages; a dump without a manifest warns.
+  -Verify      after building, run the offline WGSL gate on the final pack (tools/check_shader_pack.py: naga parses and
+               validates every module; counts by error class + sample hashes, no source) and write the report to
+               <OutDir>\wgsl-check.json. Failing modules do not delete the pack; the script exits 1 so it is not mistaken for
+               a clean one. Adds a release build of the check_wgsl_pack example and a few minutes on a multi-GiB pack.
   -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   build-info.json  written next to the output (<OutDir>\build-info.json): the lineage of this pack (translator commit and
                dirty flag, dump, manifest, merge inputs with size and mtime, flags, output paths). status is "started" until
@@ -32,6 +36,7 @@ param(
     [string[]]$MergeWith = @(),
     [string]$Manifest = "",
     [int]$Jobs = 0,
+    [switch]$Verify,
     [switch]$DryRun,
     [switch]$Help
 )
@@ -76,13 +81,15 @@ function Get-BuildInfo([string]$Status, [string]$Final) {
         dump = [IO.Path]::GetFullPath($Dump)
         manifest = $(if ($Manifest) { [IO.Path]::GetFullPath($Manifest) } else { $null })
         merge_with = @($MergeWith | ForEach-Object { $f = Get-Item -LiteralPath $_; [ordered]@{ path = $f.FullName; bytes = $f.Length; modified_utc = $f.LastWriteTimeUtc.ToString("yyyy-MM-ddTHH:mm:ssZ") } })
-        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $Jobs; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst }
+        flags = [ordered]@{ best_effort = [bool]$Manifest; manifest = [bool]$Manifest; jobs = $Jobs; unresolved_sources = $true; unresolved_reasons = $true; prefer_first = $preferFirst; verify = [bool]$Verify }
         pack = $pack
         merged = $(if ($MergeWith.Count -gt 0) { Join-Path $OutDir "merged.wgsl.pack" } else { $null })
+        wgsl_check = $(if ($Verify) { $wgslCheck } else { $null })
         final = $(if ($Final) { $Final } else { $null })
     } | ConvertTo-Json -Depth 5
 }
 $buildInfo = Join-Path $OutDir "build-info.json"
+$wgslCheck = Join-Path $OutDir "wgsl-check.json"
 
 Push-Location $repo
 try {
@@ -101,6 +108,7 @@ try {
             Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
             Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
         }
+        if ($Verify) { Write-Host "[dry-run] python tools/check_shader_pack.py <final pack> --json-out $wgslCheck" }
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
@@ -123,7 +131,16 @@ try {
         if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
+    if ($Verify) {
+        Write-Host "[pack] verify: naga parse + validate of every module in $final"
+        & python tools/check_shader_pack.py $final --json-out $wgslCheck
+        $verifyExit = $LASTEXITCODE
+    }
 } finally { Pop-Location }
 Write-Host "[pack] done: $final"
 Write-Host "[pack] use it:  `$env:PLAYGTA6_NATIVE_SHADER_PACK = '$final'; .\tools\play_native.ps1 -Prebuilt"
 Write-Host "[pack] or once: .\tools\play_native.ps1 -Prebuilt -ShaderPack '$final'   (browser build: PLAYGTA6_SHADER_PACK / play_local.ps1 -ShaderPack)"
+if ($Verify -and $verifyExit -ne 0) {
+    Write-Warning "wgsl check failed (exit $verifyExit): see $wgslCheck; do not switch to this pack before a boot compares it with the play pack (docs/SHADER_PACKS.md)"
+    exit 1
+}

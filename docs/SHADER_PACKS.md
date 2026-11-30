@@ -24,7 +24,7 @@ $env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_na
 
 It writes `work/shader-packs/<short commit>[-N]/` (never overwrites; `-OutDir` picks another) with `merged.wgsl.pack`
 (+ `.reflect.json`), `parts/` (the plain new pack and `pack.json`) and `build-info.json` (the lineage record,
-below). Cost: a release build of the translator, a few minutes of translation, ~4 GB of output. `-DryRun` prints the plan,
+below). Cost: a release build of the translator, a few minutes of translation, ~4 GB of output. `-Verify` runs the offline WGSL check on the result (below); `-DryRun` prints the plan,
 the resolved manifest and the `build-info.json` it would write.
 
 **Which dump.** `-Dump` is a directory of stage blobs written by a native boot (`python tools/run_native_boot.py --preset
@@ -47,6 +47,7 @@ hides a translator fix. The old pack must have its `.reflect.json` next to it.
 | translate | `cargo run --release -p playgta6-shaders -- pack-rdna2` | `--manifest <dump>/manifest.json` pairs stages and gives the render-target formats (`rtv_formats`); without it every uint/sint fragment output is typed Float and the pipeline fails (pack6). `--best-effort` records a vertex shader that lacks outputs a paired fragment shader reads as a failure and packs the rest; without it one such pair fails the whole pack (16 failures in pack7/8). `--json` writes the ~145 MB per-stage summary including each unresolved binding's `unresolved_reason` (redirected to `pack.json`), `--jobs N` threads |
 | sidecar | `tools/stage_reflection_sidecar.py` | `--unresolved-sources` keeps stages with unresolved bindings (otherwise they get no entry) and reads each binding's `unresolved_reason` directly from `pack.json` into `{"unresolved": "<reason>"}`, `--verify-pack` checks TOC against sidecar |
 | merge | `tools/merge_wgsl_packs.py` | `--prefer-first` (above), `--verify` streams the written pack back (UTF-8, SHA-256, TOC vs sidecar), stage conflicts (same hash, different stage) are counted in the report; WGPK v1 while offsets fit in u32, else v2 |
+| check | `tools/check_shader_pack.py` (`-Verify` in the script) | naga parse + validate of every module, errors by class with sample hashes; `--samples N`, `--json-out`; exit 1 on any failure (step 4 below) |
 
 `-Manifest` overrides the dump's `manifest.json`, `-Jobs` limits threads. The script warns when the dump has no manifest.
 
@@ -61,11 +62,18 @@ Run these on the new `merged.wgsl.pack` and compare with the table (the numbers 
 3. **Unresolved bindings by reason** (`sidecar_unresolved_by_reason`; all `unspecified` means the reasons were not passed):
    `python tools/program_census.py --pack <pack> --reflect <pack>.reflect.json --json-out census.json` (the markdown on stdout
    has the table "Sidecar unresolved bindings by reason").
-4. **WGSL parse errors.** There is no offline gate: the translator's own `naga_validated` is true for every stage and the
-   errors only appear when Dawn builds the pipeline. Boot with the pack and read `boot-report.json`:
-   `async_failure_kinds.invalid_module` (stdpack4: 0, pack7: 238 more), `async_pipeline_failures` (stdpack4: 41) and
-   `failed_pipeline_hashes`. `python tools/inspect_wgsl_pack.py inspect <pack> --verify-wgsl-syntax` only catches known lexical
-   violations, not these.
+4. **WGSL parse errors, offline.** The translator's own `naga_validated` checks the IR before it writes WGSL, so text the
+   WGSL parser rejects used to show up only as `invalid_module` async failures in a boot. `python tools/check_shader_pack.py
+   <pack>` (or `build_shader_pack.ps1 -Verify`, which writes `<OutDir>\wgsl-check.json`) streams the pack (WGPK v1/v2),
+   parses and validates every module with naga and prints the counts by stage and by error class with sample hashes
+   (`--samples N`, default 5; no shader source is printed). Exit 1 if any module fails, 2 on a bad pack or build. Cost: a
+   release build of the `check_wgsl_pack` example (`shaders/examples/`), then ~10-25 minutes on all cores for a 4-9 GB pack
+   (one run per pack; do not repeat it needlessly). `check_wgsl_pack <pack> --explain <0xhash>` prints one module's unmasked
+   front-end message (an identifier name, no source).
+   naga is not Tint: Dawn may reject a few modules naga accepts and the reverse, so read it as a gate and a lead (look a
+   sample hash up with `inspect_wgsl_pack.py`), and confirm against `boot-report.json` (`async_failure_kinds.invalid_module`
+   (stdpack4: 0, pack7: 238 more), `async_pipeline_failures` (stdpack4: 41), `failed_pipeline_hashes`).
+   `inspect_wgsl_pack.py inspect <pack> --verify-wgsl-syntax` only catches known lexical violations, not these.
 5. **A boot** (`python tools/boot_summary.py --compare A B`): async pipeline failures, device errors, skipped
    draws/dispatches, hang point, screenshots.
 

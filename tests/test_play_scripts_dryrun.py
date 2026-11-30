@@ -176,5 +176,17 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertEqual(info["merged"], str(out_dir / "merged.wgsl.pack"))
         self.assertFalse(out_dir.exists(), "dry run must not write build-info.json")
 
+    def test_build_shader_pack_verify_plans_the_wgsl_check(self) -> None:
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        out_dir = self.tmp / "out"
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir))
+        self.assertNotIn("check_shader_pack.py", out)
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(out_dir), "-Verify")
+        self.assertIn(f"python tools/check_shader_pack.py <final pack> --json-out {out_dir / 'wgsl-check.json'}", out)
+        info = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        self.assertTrue(info["flags"]["verify"])
+        self.assertEqual(info["wgsl_check"], str(out_dir / "wgsl-check.json"))
+
 if __name__ == "__main__":
     unittest.main()
