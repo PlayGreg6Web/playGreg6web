@@ -1803,6 +1803,91 @@ void test_capture_stack_back_trace() {
     }
 }
 
+void test_guest_rtl_hotpath_stress() {
+    Fixture fx;
+    // 1. TrySubmitThreadpoolCallback burst > 64 (covers lock-free 64-slot pool + overflow).
+    g_simple_calls = 0;
+    constexpr int kSimpleBurst = 128;
+    for (int i = 0; i < kSimpleBurst; ++i) {
+        CHECK(fx.call(&pg6_gthunk_try_submit_threadpool_callback, {kSimpleCb, static_cast<uint64_t>(i + 1), 0}) == 1);
+    }
+    CHECK(wait_for([&] { return g_simple_calls.load() == kSimpleBurst; }));
+    CHECK(wait_for([] { return rtl::live_pool_records() == 0; }));
+
+    // 2. Concurrent SubmitThreadpoolWork from multiple threads sharing a single work object.
+    {
+        std::lock_guard<std::mutex> lock(g_work_mutex);
+        g_works.clear();
+    }
+    const uint64_t shared_work = fx.call(&pg6_gthunk_create_threadpool_work, {kWorkCb, 0x7777, 0});
+    CHECK(shared_work != 0);
+    constexpr int kSubmitThreads = 4;
+    constexpr int kPerThread = 25;
+    std::vector<std::thread> submitters;
+    for (int t = 0; t < kSubmitThreads; ++t) {
+        submitters.emplace_back([&] {
+            GuestThread gt{};
+            CHECK(create_guest_thread(fx.arena, 128 * 1024, gt));
+            for (int i = 0; i < kPerThread; ++i) {
+                const uint64_t rsp = gt.stack_top - 0x200;
+                gpr(&gt.state, GuestReg::Rsp) = rsp;
+                const uint64_t ret_va = 0x140020FF0ULL;
+                fx.arena.write(rsp, &ret_va, sizeof(ret_va));
+                gpr(&gt.state, GuestReg::Rcx) = shared_work;
+                pg6_gthunk_submit_threadpool_work(&gt.state);
+            }
+            destroy_guest_thread(fx.arena, gt);
+        });
+    }
+    for (auto& th : submitters) {
+        th.join();
+    }
+    fx.call(&pg6_gthunk_wait_for_threadpool_work_callbacks, {shared_work, 0});
+    {
+        std::lock_guard<std::mutex> lock(g_work_mutex);
+        CHECK(g_works.size() == static_cast<size_t>(kSubmitThreads * kPerThread));
+    }
+    fx.call(&pg6_gthunk_close_threadpool_work, {shared_work});
+    CHECK(rtl::live_pool_records() == 0);
+    win32::shutdown_thread_pool();
+
+    // 3. RtlCaptureStackBackTrace > 128 frames (exercises heap fallback past inline 128-frame buffer).
+    reset_guest_exceptions();
+    constexpr uint64_t kImgSize = 0x10000;
+    const uint64_t kImg = fx.arena.reserve(0, kImgSize, PageProtect::ReadWrite);
+    CHECK(kImg != 0 && fx.arena.commit(kImg, kImgSize, PageProtect::ReadWrite));
+    const uint32_t dummy_fn[3] = {0x8000, 0x8100, 0x9000};
+    const uint8_t dummy_uw[4] = {1, 0, 0, 0};
+    CHECK(fx.arena.write(kImg + 0xA000, dummy_fn, sizeof(dummy_fn)));
+    CHECK(fx.arena.write(kImg + 0x9000, dummy_uw, sizeof(dummy_uw)));
+    CHECK(register_image_function_table(fx.arena, kImg, kImgSize, kImg + 0xA000, 1));
+
+    constexpr uint32_t kDeepFrames = 160;
+    const uint64_t out_buf = fx.alloc(0x2000);
+    const uint64_t out_hash = out_buf + 0x1800;
+    std::vector<uint64_t> deep_stack(kDeepFrames + 2, 0);
+    uint32_t expected_hash = 0;
+    for (uint32_t i = 0; i < kDeepFrames; ++i) {
+        deep_stack[i] = kImg + 0x1000 + i * 4;
+        expected_hash += static_cast<uint32_t>(deep_stack[i]);
+    }
+    deep_stack[kDeepFrames] = 0x12345;  // outside image -> stops walk
+    GuestState& s = fx.state();
+    const uint64_t entry_rsp = fx.thread.stack_top - 0x2000;
+    gpr(&s, GuestReg::Rsp) = entry_rsp;
+    CHECK(fx.arena.write(entry_rsp, deep_stack.data(), deep_stack.size() * sizeof(uint64_t)));
+    gpr(&s, GuestReg::Rcx) = 0;
+    gpr(&s, GuestReg::Rdx) = kDeepFrames + 10;
+    gpr(&s, GuestReg::R8) = out_buf;
+    gpr(&s, GuestReg::R9) = out_hash;
+    pg6_gthunk_rtl_capture_stack_back_trace(&s);
+    CHECK((gpr(&s, GuestReg::Rax) & 0xFFFFu) == kDeepFrames);
+    CHECK(fx.read<uint64_t>(out_buf) == deep_stack[0]);
+    CHECK(fx.read<uint64_t>(out_buf + (kDeepFrames - 1) * 8) == deep_stack[kDeepFrames - 1]);
+    CHECK(fx.read<uint32_t>(out_hash) == expected_hash);
+    reset_guest_exceptions();
+}
+
 void test_text_fastpaths_exhaustive() {
     // 1. Exhaustive GetStringTypeW across all 128 ASCII code points (CT_CTYPE1, CT_CTYPE2, CT_CTYPE3).
     char16_t ascii[128];
@@ -1927,6 +2012,7 @@ int main() {
     RUN(test_thread_pool_guest);
     RUN(test_thread_pool_close_races_last_callback);
     RUN(test_capture_stack_back_trace);
+    RUN(test_guest_rtl_hotpath_stress);
     RUN(test_text_fastpaths_exhaustive);
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);

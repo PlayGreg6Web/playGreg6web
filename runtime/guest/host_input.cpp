@@ -4,10 +4,12 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <cwchar>
+#include <utility>
 
 #include "os/game_input.h"
 #include "os/raw_mouse.h"
@@ -36,14 +38,82 @@ namespace button = playgta6::os::input_button;
 
 namespace {
 
+constexpr float kInv32767 = 1.0f / 32767.0f;
+constexpr float kInv255 = 1.0f / 255.0f;
+
 float stick(int16_t v) {
-    const float f = static_cast<float>(v) / 32767.0f;
+    const float f = static_cast<float>(v) * kInv32767;
     return f < -1.0f ? -1.0f : f;
 }
 
 float axis(bool positive, bool negative) {
     return (positive ? 1.0f : 0.0f) - (negative ? 1.0f : 0.0f);
 }
+
+template <typename OutT, size_t N, size_t M>
+constexpr std::array<OutT, N> build_bit_lut(const std::pair<uint32_t, OutT> (&entries)[M]) {
+    std::array<OutT, N> lut{};
+    for (size_t mask = 0; mask < N; ++mask) {
+        OutT out = 0;
+        for (size_t i = 0; i < M; ++i) {
+            if ((mask & entries[i].first) != 0) {
+                out = static_cast<OutT>(out | entries[i].second);
+            }
+        }
+        lut[mask] = out;
+    }
+    return lut;
+}
+
+constexpr auto kWgiLoLut = build_bit_lut<uint16_t, 256>({
+    {0x01u, kXStart},   {0x02u, kXBack},     {0x04u, kXA},       {0x08u, kXB},
+    {0x10u, kXX},       {0x20u, kXY},        {0x40u, kXDpadUp},  {0x80u, kXDpadDown},
+});
+constexpr auto kWgiHiLut = build_bit_lut<uint16_t, 64>({
+    {0x01u, kXDpadLeft}, {0x02u, kXDpadRight}, {0x04u, kXLeftShoulder}, {0x08u, kXRightShoulder},
+    {0x10u, kXLeftThumb}, {0x20u, kXRightThumb},
+});
+
+constexpr auto kBleLoLut = build_bit_lut<uint16_t, 256>({
+    {1u << 0, kXA}, {1u << 1, kXB}, {1u << 3, kXX}, {1u << 4, kXY},
+    {1u << 6, kXLeftShoulder}, {1u << 7, kXRightShoulder},
+});
+constexpr auto kBleHiLut = build_bit_lut<uint16_t, 128>({
+    {1u << 2, kXBack}, {1u << 3, kXStart}, {1u << 5, kXLeftThumb}, {1u << 6, kXRightThumb},
+});
+
+constexpr auto kHidLoLut = build_bit_lut<uint16_t, 256>({
+    {1u << 0, kXA}, {1u << 1, kXB}, {1u << 2, kXX}, {1u << 3, kXY},
+    {1u << 4, kXLeftShoulder}, {1u << 5, kXRightShoulder}, {1u << 6, kXBack}, {1u << 7, kXStart},
+});
+constexpr auto kHidHiLut = build_bit_lut<uint16_t, 4>({
+    {1u << 0, kXLeftThumb}, {1u << 1, kXRightThumb},
+});
+
+constexpr auto kPadLoLut = build_bit_lut<uint32_t, 256>({
+    {kXDpadUp, button::kDPadUp},         {kXDpadDown, button::kDPadDown},
+    {kXDpadLeft, button::kDPadLeft},     {kXDpadRight, button::kDPadRight},
+    {kXStart, button::kMenu},            {kXBack, button::kView},
+    {kXLeftThumb, button::kLeftStickPress}, {kXRightThumb, button::kRightStickPress},
+});
+constexpr auto kPadHiLut = build_bit_lut<uint32_t, 256>({
+    {kXLeftShoulder >> 8, button::kLeftBumper}, {kXRightShoulder >> 8, button::kRightBumper},
+    {kXA >> 8, button::kGamepadA},              {kXB >> 8, button::kGamepadB},
+    {kXX >> 8, button::kGamepadX},              {kXY >> 8, button::kGamepadY},
+});
+
+constexpr auto kKbLoLut = build_bit_lut<uint32_t, 256>({
+    {kKeyUp >> 8, button::kDPadUp},         {kKeyDown >> 8, button::kDPadDown},
+    {kKeyLeft >> 8, button::kDPadLeft},     {kKeyRight >> 8, button::kDPadRight},
+    {kKeySpace >> 8, button::kGamepadA},    {kKeyEnter >> 8, button::kGamepadA},
+    {kKeyBackspace >> 8, button::kGamepadB},{kKeyF >> 8, button::kGamepadY},
+});
+constexpr auto kKbHiLut = build_bit_lut<uint32_t, 128>({
+    {kKeyR >> 16, button::kGamepadX},       {kKeyQ >> 16, button::kLeftBumper},
+    {kKeyE >> 16, button::kRightBumper},    {kKeyEscape >> 16, button::kMenu},
+    {kKeyTab >> 16, button::kView},         {kKeyShift >> 16, button::kLeftStickPress},
+    {kKeyCtrl >> 16, button::kRightStickPress},
+});
 
 int16_t double_to_stick(double v) {
     if (!std::isfinite(v)) return 0;
@@ -80,31 +150,9 @@ uint8_t joy_axis_to_trigger(uint32_t raw) {
 
 XPadSample convert_wgi_reading(const WgiReading& reading) {
     XPadSample out{};
-    // ABI::Windows::Gaming::Input::GamepadButtons bit positions.
-    struct Map {
-        uint32_t wgi;
-        uint16_t x;
-    };
-    static constexpr Map kMap[] = {
-        {0x00000001u, kXStart},         // Menu
-        {0x00000002u, kXBack},          // View
-        {0x00000004u, kXA},             // A
-        {0x00000008u, kXB},             // B
-        {0x00000010u, kXX},             // X
-        {0x00000020u, kXY},             // Y
-        {0x00000040u, kXDpadUp},        // DPadUp
-        {0x00000080u, kXDpadDown},      // DPadDown
-        {0x00000100u, kXDpadLeft},      // DPadLeft
-        {0x00000200u, kXDpadRight},     // DPadRight
-        {0x00000400u, kXLeftShoulder},  // LeftShoulder
-        {0x00000800u, kXRightShoulder}, // RightShoulder
-        {0x00001000u, kXLeftThumb},     // LeftThumbstick
-        {0x00002000u, kXRightThumb},    // RightThumbstick
-    };
-    for (const Map& m : kMap) {
-        if ((reading.buttons & m.wgi) != 0) {
-            out.buttons |= m.x;
-        }
+    if (reading.buttons != 0) {
+        out.buttons = static_cast<uint16_t>(
+            kWgiLoLut[reading.buttons & 0xFFu] | kWgiHiLut[(reading.buttons >> 8) & 0x3Fu]);
     }
     out.left_trigger = double_to_trigger(reading.left_trigger);
     out.right_trigger = double_to_trigger(reading.right_trigger);
@@ -119,42 +167,14 @@ XPadSample convert_winmm_joy(const WinmmJoySample& joy) {
     XPadSample out{};
     // Microsoft Xbox Series/One S Bluetooth LE HID exposes a sparse 15-button layout
     // (0=A, 1=B, 3=X, 4=Y, 6=LB, 7=RB, 10=View, 11=Menu, 13=L3, 14=R3); compact HID pads use 0..9.
-    const bool xbox_ble_sparse = (joy.vendor_id == 0x045Eu && joy.num_buttons >= 14u);
-    struct Map {
-        uint32_t bit;
-        uint16_t x;
-    };
-    static constexpr Map kXboxBleMap[] = {
-        {1u << 0, kXA},
-        {1u << 1, kXB},
-        {1u << 3, kXX},
-        {1u << 4, kXY},
-        {1u << 6, kXLeftShoulder},
-        {1u << 7, kXRightShoulder},
-        {1u << 10, kXBack},
-        {1u << 11, kXStart},
-        {1u << 13, kXLeftThumb},
-        {1u << 14, kXRightThumb},
-    };
-    static constexpr Map kStandardHidMap[] = {
-        {1u << 0, kXA},
-        {1u << 1, kXB},
-        {1u << 2, kXX},
-        {1u << 3, kXY},
-        {1u << 4, kXLeftShoulder},
-        {1u << 5, kXRightShoulder},
-        {1u << 6, kXBack},
-        {1u << 7, kXStart},
-        {1u << 8, kXLeftThumb},
-        {1u << 9, kXRightThumb},
-    };
-    if (xbox_ble_sparse) {
-        for (const Map& m : kXboxBleMap) {
-            if ((joy.buttons & m.bit) != 0) out.buttons |= m.x;
-        }
-    } else {
-        for (const Map& m : kStandardHidMap) {
-            if ((joy.buttons & m.bit) != 0) out.buttons |= m.x;
+    if (joy.buttons != 0) {
+        const bool xbox_ble_sparse = (joy.vendor_id == 0x045Eu && joy.num_buttons >= 14u);
+        if (xbox_ble_sparse) {
+            out.buttons = static_cast<uint16_t>(
+                kBleLoLut[joy.buttons & 0xFFu] | kBleHiLut[(joy.buttons >> 8) & 0x7Fu]);
+        } else {
+            out.buttons = static_cast<uint16_t>(
+                kHidLoLut[joy.buttons & 0xFFu] | kHidHiLut[(joy.buttons >> 8) & 0x03u]);
         }
     }
     // POV hat (JOYCAPS_HASPOV = 0x10; centered = 65535; clockwise hundredths of a degree 0..35999).
@@ -183,52 +203,27 @@ XPadSample convert_winmm_joy(const WinmmJoySample& joy) {
 
 InputState convert_pad(const XPadSample& p) {
     InputState s{};
-    struct Map {
-        uint16_t x;
-        uint32_t bit;
-    };
-    static const Map map[] = {
-        {kXA, button::kGamepadA}, {kXB, button::kGamepadB}, {kXX, button::kGamepadX}, {kXY, button::kGamepadY},
-        {kXLeftShoulder, button::kLeftBumper}, {kXRightShoulder, button::kRightBumper},
-        {kXStart, button::kMenu}, {kXBack, button::kView},
-        {kXLeftThumb, button::kLeftStickPress}, {kXRightThumb, button::kRightStickPress},
-        {kXDpadUp, button::kDPadUp}, {kXDpadDown, button::kDPadDown},
-        {kXDpadLeft, button::kDPadLeft}, {kXDpadRight, button::kDPadRight},
-    };
-    for (const Map& m : map) {
-        if ((p.buttons & m.x) != 0) {
-            s.buttons |= m.bit;
-        }
+    if (p.buttons != 0) {
+        s.buttons = kPadLoLut[p.buttons & 0xFFu] | kPadHiLut[p.buttons >> 8];
     }
     s.left_stick_x = stick(p.thumb_lx);
     s.left_stick_y = stick(p.thumb_ly);
     s.right_stick_x = stick(p.thumb_rx);
     s.right_stick_y = stick(p.thumb_ry);
-    s.left_trigger = static_cast<float>(p.left_trigger) / 255.0f;
-    s.right_trigger = static_cast<float>(p.right_trigger) / 255.0f;
+    s.left_trigger = static_cast<float>(p.left_trigger) * kInv255;
+    s.right_trigger = static_cast<float>(p.right_trigger) * kInv255;
     return s;
 }
 
 InputState convert_keyboard(uint32_t k) {
     InputState s{};
+    if (k == 0) {
+        return s;
+    }
     auto has = [&](uint32_t key) { return (k & key) != 0; };
-    struct Map {
-        uint32_t key;
-        uint32_t bit;
-    };
-    static const Map map[] = {
-        {kKeySpace, button::kGamepadA}, {kKeyEnter, button::kGamepadA}, {kKeyBackspace, button::kGamepadB},
-        {kKeyR, button::kGamepadX}, {kKeyF, button::kGamepadY},
-        {kKeyQ, button::kLeftBumper}, {kKeyE, button::kRightBumper},
-        {kKeyEscape, button::kMenu}, {kKeyTab, button::kView},
-        {kKeyShift, button::kLeftStickPress}, {kKeyCtrl, button::kRightStickPress},
-        {kKeyUp, button::kDPadUp}, {kKeyDown, button::kDPadDown},
-        {kKeyLeft, button::kDPadLeft}, {kKeyRight, button::kDPadRight},
-    };
-    for (const Map& m : map) {
-        if (has(m.key)) {
-            s.buttons |= m.bit;
-        }
+    const uint32_t btn_bits = (k >> 8) & 0x7FFFu;
+    if (btn_bits != 0) {
+        s.buttons = kKbLoLut[btn_bits & 0xFFu] | kKbHiLut[btn_bits >> 8];
     }
     s.left_stick_x = axis(has(kKeyD), has(kKeyA));
     s.left_stick_y = axis(has(kKeyW), has(kKeyS));
@@ -244,10 +239,10 @@ InputState merge(const InputState& pad, const InputState& kb) {
     auto pick_stick = [&](float px, float py, float kx, float ky, float& ox, float& oy) {
         // Prevent sub-deadzone pad resting drift (|pad| <= 0.15) from bleeding into an active
         // keyboard/mouse stick axis and defeating radial deadzone downstream.
-        constexpr float kPadDriftEps = 0.15f;
-        const float pad_mag = std::hypot(px, py);
-        const float kb_mag = std::hypot(kx, ky);
-        if (kb_mag > 0.0f && pad_mag <= kPadDriftEps) {
+        constexpr float kPadDriftEps2 = 0.15f * 0.15f;
+        const float kb_mag2 = kx * kx + ky * ky;
+        const float pad_mag2 = px * px + py * py;
+        if (kb_mag2 > 0.0f && pad_mag2 <= kPadDriftEps2) {
             ox = kx;
             oy = ky;
             return;
@@ -454,6 +449,7 @@ public:
 
     void reset() {
         prev_raw_ = 0;
+        active_latches_ = 0;
         pressed_at_.fill(0);
         latch_until_.fill(0);
     }
@@ -461,12 +457,20 @@ public:
     uint32_t apply(uint32_t raw_buttons, uint64_t now_ms) {
         if (hold_ms_ == 0) {
             prev_raw_ = raw_buttons;
+            active_latches_ = 0;
             return raw_buttons;
         }
         const uint32_t discrete_raw = raw_buttons & ~kMovementMask;
         const uint32_t discrete_prev = prev_raw_ & ~kMovementMask;
+        uint32_t interesting = discrete_raw | discrete_prev | active_latches_;
+        if (interesting == 0) {
+            prev_raw_ = raw_buttons;
+            return raw_buttons;
+        }
         uint32_t latched = 0;
-        for (uint32_t bit = 0; bit < 32; ++bit) {
+        while (interesting != 0) {
+            const uint32_t bit = static_cast<uint32_t>(std::countr_zero(interesting));
+            interesting &= interesting - 1u;
             const uint32_t mask = 1u << bit;
             const bool is_down = (discrete_raw & mask) != 0;
             const bool was_down = (discrete_prev & mask) != 0;
@@ -475,15 +479,18 @@ public:
                     pressed_at_[bit] = now_ms;
                 }
                 latch_until_[bit] = 0;
+                active_latches_ &= ~mask;
             } else {
                 if (was_down && now_ms >= pressed_at_[bit] && (now_ms - pressed_at_[bit]) < hold_ms_) {
                     latch_until_[bit] = pressed_at_[bit] + hold_ms_;
+                    active_latches_ |= mask;
                 }
                 if (latch_until_[bit] != 0) {
                     if (now_ms < latch_until_[bit]) {
                         latched |= mask;
                     } else {
                         latch_until_[bit] = 0;
+                        active_latches_ &= ~mask;
                     }
                 }
             }
@@ -495,6 +502,7 @@ public:
 private:
     uint64_t hold_ms_;
     uint32_t prev_raw_ = 0;
+    uint32_t active_latches_ = 0;
     std::array<uint64_t, 32> pressed_at_{};
     std::array<uint64_t, 32> latch_until_{};
 };
@@ -505,7 +513,11 @@ void clamp_look_unit_disk(float& x, float& y) {
         y = 0.0f;
         return;
     }
-    const float mag = std::hypot(x, y);
+    const float mag2 = x * x + y * y;
+    if (mag2 <= 1.0f) {
+        return;
+    }
+    const float mag = std::isfinite(mag2) ? std::sqrt(mag2) : std::hypot(x, y);
     if (mag > 1.0f && std::isfinite(mag)) {
         x /= mag;
         y /= mag;
@@ -547,6 +559,7 @@ public:
     }
 
     void shutdown() {
+        end_poll();
         stop_rumble();
         if (statics_) {
             statics_->Release();
@@ -564,13 +577,42 @@ public:
 
     bool available() const { return statics_ != nullptr; }
 
+    void begin_poll() {
+        end_poll();
+        if (!statics_) return;
+        if (SUCCEEDED(statics_->get_Gamepads(&poll_list_)) && poll_list_ != nullptr) {
+            if (FAILED(poll_list_->get_Size(&poll_count_))) {
+                poll_count_ = 0;
+            }
+        } else {
+            poll_list_ = nullptr;
+            poll_count_ = 0;
+        }
+    }
+
+    void end_poll() {
+        if (poll_list_) {
+            poll_list_->Release();
+            poll_list_ = nullptr;
+        }
+        poll_count_ = 0;
+    }
+
     bool read_slot(int slot, XPadSample* out) {
         if (!statics_ || slot < 0 || slot >= 4 || out == nullptr) return false;
-        ABI::Windows::Foundation::Collections::IVectorView<ABI::Windows::Gaming::Input::Gamepad*>* list = nullptr;
-        if (FAILED(statics_->get_Gamepads(&list)) || list == nullptr) return false;
-        UINT32 count = 0;
+        ABI::Windows::Foundation::Collections::IVectorView<ABI::Windows::Gaming::Input::Gamepad*>* list = poll_list_;
+        UINT32 count = poll_count_;
+        bool own_list = false;
+        if (list == nullptr) {
+            if (FAILED(statics_->get_Gamepads(&list)) || list == nullptr) return false;
+            own_list = true;
+            if (FAILED(list->get_Size(&count))) {
+                list->Release();
+                return false;
+            }
+        }
         bool ok = false;
-        if (SUCCEEDED(list->get_Size(&count)) && static_cast<UINT32>(slot) < count) {
+        if (static_cast<UINT32>(slot) < count) {
             ABI::Windows::Gaming::Input::IGamepad* gp = nullptr;
             if (SUCCEEDED(list->GetAt(static_cast<UINT32>(slot), &gp)) && gp != nullptr) {
                 ABI::Windows::Gaming::Input::GamepadReading r{};
@@ -589,7 +631,9 @@ public:
                 gp->Release();
             }
         }
-        list->Release();
+        if (own_list) {
+            list->Release();
+        }
         return ok;
     }
 
@@ -643,6 +687,8 @@ private:
     void(WINAPI* ro_uninit_)() = nullptr;
     bool ro_initialized_ = false;
     ABI::Windows::Gaming::Input::IGamepadStatics* statics_ = nullptr;
+    ABI::Windows::Foundation::Collections::IVectorView<ABI::Windows::Gaming::Input::Gamepad*>* poll_list_ = nullptr;
+    UINT32 poll_count_ = 0;
     int rumble_slot_ = -1;
     double last_lm_ = 0.0, last_rm_ = 0.0, last_lt_ = 0.0, last_rt_ = 0.0;
 };
@@ -756,12 +802,12 @@ void HostInputSource::run() {
     PadSelector winmm_selector([&](int slot, XPadSample* out) { return winmm.read_slot(slot, out); });
     POINT last_cursor{};
     bool have_cursor = false;
-    bool prev_kb_enabled = keyboard_enabled_.load();
+    bool prev_kb_enabled = keyboard_enabled_.load(std::memory_order_relaxed);
     ButtonHoldLatch tap_latch;
     ChordKeyFilter chord_filter;
     bool has_published = false;
     InputState last_published{};
-    while (!stop_.load()) {
+    while (!stop_.load(std::memory_order_relaxed)) {
         const uint64_t now_ms = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
                 .count());
@@ -781,7 +827,9 @@ void HostInputSource::run() {
         }
 #ifdef PG6_HAVE_WGI
         if (!have_pad && wgi.available()) {
+            wgi.begin_poll();
             have_pad = wgi_selector.poll(now_ms, &wgi_slot, &sample);
+            wgi.end_poll();
             if (!have_pad) wgi_slot = -1;
         }
 #endif
@@ -789,17 +837,26 @@ void HostInputSource::run() {
             int joy_slot = -1;
             have_pad = winmm_selector.poll(now_ms, &joy_slot, &sample);
         }
-        const bool kb = keyboard_enabled_.load();
-        if (g_set_state.load(std::memory_order_acquire) != nullptr) {
-            // Rumble only while the window has focus (the same gate as the keyboard).
-            rumble.update(playgta6::os::game_input_rumble_telemetry(), using_xinput ? pad_index : -1, kb, now_ms);
-            g_silence_pad.store(using_xinput ? pad_index : -1);
-        }
+        const bool kb = keyboard_enabled_.load(std::memory_order_relaxed);
+        const bool have_xinput_rumble = g_set_state.load(std::memory_order_acquire) != nullptr;
 #ifdef PG6_HAVE_WGI
-        if (wgi.available()) {
-            wgi.update_rumble(playgta6::os::game_input_rumble_telemetry(), (!using_xinput && wgi_slot >= 0) ? wgi_slot : -1, kb);
-        }
+        const bool have_wgi_rumble = wgi.available();
+#else
+        const bool have_wgi_rumble = false;
 #endif
+        if (have_xinput_rumble || have_wgi_rumble) {
+            const playgta6::os::RumbleTelemetry tel = playgta6::os::game_input_rumble_telemetry();
+            if (have_xinput_rumble) {
+                // Rumble only while the window has focus (the same gate as the keyboard).
+                rumble.update(tel, using_xinput ? pad_index : -1, kb, now_ms);
+                g_silence_pad.store(using_xinput ? pad_index : -1, std::memory_order_relaxed);
+            }
+#ifdef PG6_HAVE_WGI
+            if (have_wgi_rumble) {
+                wgi.update_rumble(tel, (!using_xinput && wgi_slot >= 0) ? wgi_slot : -1, kb);
+            }
+#endif
+        }
         if (!kb && prev_kb_enabled) {
             tap_latch.reset();
         }
@@ -845,10 +902,14 @@ void HostInputSource::run() {
                 look_y_ = look_y;
             }
         }
-        if (!kb) chord_filter.reset();
-        const bool alt_now = key_down(0x12);
-        auto chord_down = [&](int vk) { return chord_filter.down(vk, key_down(vk), alt_now); };
-        const InputState keys = kb ? keymap::evaluate_look(keymap_, chord_down, look_x, look_y) : InputState{};
+        InputState keys{};
+        if (!kb) {
+            chord_filter.reset();
+        } else {
+            const bool alt_now = key_down(0x12);
+            auto chord_down = [&](int vk) { return chord_filter.down(vk, key_down(vk), alt_now); };
+            keys = keymap::evaluate_look(keymap_, chord_down, look_x, look_y);
+        }
         InputState values = compose_input(have_pad, sample, kb, keys);
         values.buttons = tap_latch.apply(values.buttons, now_ms);
         if (recorder_ != nullptr) {
@@ -858,7 +919,7 @@ void HostInputSource::run() {
             playgta6::os::GameInputReader::write_seqlock(*state_, values);
             last_published = values;
             has_published = true;
-            writes_.fetch_add(1);
+            writes_.fetch_add(1, std::memory_order_relaxed);
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(8));
     }
@@ -866,11 +927,11 @@ void HostInputSource::run() {
 #ifdef PG6_HAVE_WGI
     wgi.stop_rumble();
 #endif
-    g_silence_pad.store(-1);
+    g_silence_pad.store(-1, std::memory_order_relaxed);
     const InputState zero{};
     if (!has_published || !input_state_payload_equal(zero, last_published)) {
         playgta6::os::GameInputReader::write_seqlock(*state_, zero);
-        writes_.fetch_add(1);
+        writes_.fetch_add(1, std::memory_order_relaxed);
     }
 #endif
 }

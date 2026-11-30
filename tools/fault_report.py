@@ -19,7 +19,9 @@ was off), 2 = unreadable input. Output contains guest addresses and symbol names
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
+import re
 import struct
 import sys
 from pathlib import Path
@@ -30,6 +32,17 @@ import guest_symbols as gs  # noqa: E402
 
 HARD_STOPS = Path(__file__).resolve().parent.parent / "docs" / "HARD_STOPS.md"
 RECOMP = "cargo run -p playgta6-recomp --release --"
+_UNIMPL_NEEDLE = "com bridge: unimplemented "
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home|tmp|var|private)/[^/\s]+)[^\s\"'|,;)]*"
+)
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip local host paths and usernames from diagnostic outputs."""
+    if "\\" in text or ":/" in text or any(p in text for p in ("/Users/", "/home/", "/tmp/", "/var/", "/private/")):
+        return _HOST_PATH_RE.sub("<path>", text)
+    return text
 
 
 def _hex(value: Any) -> int | None:
@@ -53,11 +66,11 @@ def _loc(loc: Any) -> str:
     sym = loc.get("symbol")
     if isinstance(sym, dict):
         sym_off = _hex(sym.get("offset")) or 0
-        parts.append(f"[{sym.get('module')}!{sym.get('name')}+0x{sym_off:x}]")
+        parts.append(f"[{_sanitize_text(str(sym.get('module')))}!{sym.get('name')}+0x{sym_off:x}]")
     return " ".join(parts) if parts else "(no lifted function)"
 
 
-_SYMS: "gs.PeSymbols | None" = None  # set by render(); names come from the PE tables only
+_SYMS: "gs.PeSymbols | None" = None  # legacy fallback only; render() passes syms explicitly
 
 
 def _addr(value: Any) -> str:
@@ -65,12 +78,15 @@ def _addr(value: Any) -> str:
     return "-" if v is None else f"0x{v:016x}"
 
 
-def _named(value: Any) -> str:
+def _named(value: Any, syms: "gs.PeSymbols | None" = None) -> str:
     """`0x... (module fn 0x..+0x.. export Name+0x..)` when the address lies in the supplied PE."""
     v = _hex(value)
-    text = _addr(value)
-    if v is not None and _SYMS is not None:
-        d = _SYMS.describe(v)
+    if v is None:
+        return "-"
+    text = f"0x{v:016x}"
+    active_syms = syms if syms is not None else _SYMS
+    if active_syms is not None:
+        d = active_syms.describe(v)
         if d:
             text += f" ({d})"
     return text
@@ -131,28 +147,28 @@ def suggestions(rec: dict[str, Any]) -> list[str]:
 
 def render(report: dict[str, Any], entries: int = 16, syms: "gs.PeSymbols | None" = None,
            hard_stops: str | None = None, log_lines: Any = ()) -> str:
-    global _SYMS
-    _SYMS = syms
     rec = report.get("fault_record")
     if not isinstance(rec, dict):
         return ""
     lines: list[str] = []
-    kind = rec.get("kind", "?")
+    kind = _sanitize_text(str(rec.get("kind", "?")))
     flag = "  [recompiler gap]" if rec.get("code_miss") else ""
-    lines.append(f"FAULT {kind}{flag}  status={report.get('status')}  phase={report.get('phase')}")
+    status_text = _sanitize_text(str(report.get("status")))
+    phase_text = _sanitize_text(str(report.get("phase")))
+    lines.append(f"FAULT {kind}{flag}  status={status_text}  phase={phase_text}")
     if report.get("message"):
-        lines.append(f"  message : {report['message']}")
-    lines.append(f"  rip     : {_named(rec.get('rip'))}")
-    lines.append(f"  target  : {_named(rec.get('target'))}  detail={_addr(rec.get('detail'))}")
+        lines.append(f"  message : {_sanitize_text(str(report['message']))}")
+    lines.append(f"  rip     : {_named(rec.get('rip'), syms)}")
+    lines.append(f"  target  : {_named(rec.get('target'), syms)}  detail={_addr(rec.get('detail'))}")
     lines.append(f"  function: {_loc(rec.get('function'))}")
     src = rec.get("source")
     if isinstance(src, dict):
         if "return_address" in src:
             lines.append(
-                f"  source  : indirect call, return address {_named(src['return_address'])} in {_loc(src.get('location'))}"
+                f"  source  : indirect call, return address {_named(src['return_address'], syms)} in {_loc(src.get('location'))}"
             )
         elif "resume_rip" in src:
-            lines.append(f"  source  : resume rip {_named(src['resume_rip'])} in {_loc(src.get('location'))}")
+            lines.append(f"  source  : resume rip {_named(src['resume_rip'], syms)} in {_loc(src.get('location'))}")
     lines.append(f"  thread  : {rec.get('thread')}   elapsed: {rec.get('elapsed_ms')} ms")
     present = rec.get("present")
     if isinstance(present, dict):
@@ -166,19 +182,19 @@ def render(report: dict[str, Any], entries: int = 16, syms: "gs.PeSymbols | None
         for i in range(0, len(names), 4):
             lines.append("    " + "  ".join(f"{n:<3}={_addr(regs[n])[2:]}" for n in names[i : i + 4]))
     stack = rec.get("call_stack") if isinstance(rec.get("call_stack"), dict) else {}
-    frames = stack.get("frames") or []
+    frames = stack.get("frames") or ()
     lines.append(f"  call stack ({stack.get('method', 'none')}), innermost caller first:")
     for i, fr in enumerate(frames):
-        addr = _named(fr.get("address")) if isinstance(fr, dict) else "-"
+        addr = _named(fr.get("address"), syms) if isinstance(fr, dict) else "-"
         lines.append(f"    #{i:<2} {addr} {_loc(fr)}")
     if not frames:
         lines.append("    (none)")
-    recent = rec.get("recent_entries") or []
-    shown = recent[-entries:] if entries > 0 else []
+    recent = rec.get("recent_entries") or ()
+    shown = recent[-entries:] if entries > 0 else ()
     lines.append(f"  last {len(shown)} of {len(recent)} dispatched entries on the faulting thread (oldest first):")
     for e in shown:
-        name = f" {e['name']}" if e.get("name") else ""
-        lines.append(f"    -> {_named(e.get('target'))}{name}  from {_named(e.get('from'))}")
+        name = f" {_sanitize_text(str(e['name']))}" if e.get("name") else ""
+        lines.append(f"    -> {_named(e.get('target'), syms)}{name}  from {_named(e.get('from'), syms)}")
     slot = gs.find_unimplemented(report, log_lines)
     if slot is not None:
         lines.append(f"  com slot: {slot['iface']} {slot['guid']} slot {slot['slot']}"
@@ -198,6 +214,21 @@ def render(report: dict[str, Any], entries: int = 16, syms: "gs.PeSymbols | None
     return "\n".join(lines) + "\n"
 
 
+def _sanitize_json_obj(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return _sanitize_text(obj)
+    if isinstance(obj, list):
+        return [_sanitize_json_obj(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_obj(v) for k, v in obj.items()}
+    return obj
+
+
+def _has_structured_unimplemented_slot(rec: dict[str, Any]) -> bool:
+    st = rec.get("unimplemented_slot")
+    return isinstance(st, dict) and isinstance(st.get("slot"), int) and bool(st.get("interface"))
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Print the fault record of a playgta6_boot report.")
     ap.add_argument("report", help="boot report JSON ('-' for stdin)")
@@ -207,29 +238,39 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--json", action="store_true", help="print the raw fault_record object instead")
     args = ap.parse_args(argv)
     try:
-        text = sys.stdin.read() if args.report == "-" else open(args.report, encoding="utf-8").read()
-        report = json.loads(text)
+        if args.report == "-":
+            report = json.load(sys.stdin)
+        else:
+            with open(args.report, encoding="utf-8") as fh:
+                report = json.load(fh)
     except (OSError, ValueError) as err:
-        print(f"fault_report: cannot read report: {err}", file=sys.stderr)
+        print(f"fault_report: cannot read report: {_sanitize_text(str(err))}", file=sys.stderr)
         return 2
     if not isinstance(report, dict) or not isinstance(report.get("fault_record"), dict):
         print("fault_report: no fault_record in this report (no fault, or the boot ran with --no-fault-record)")
         return 1
     if args.json:
-        print(json.dumps(report["fault_record"], indent=2))
+        print(json.dumps(_sanitize_json_obj(report["fault_record"]), indent=2))
     else:
         syms = None
         if args.pe:
             try:
                 syms = gs.PeSymbols.from_path(args.pe)
             except (OSError, ValueError, struct.error) as err:
-                print(f"fault_report: cannot read PE symbols: {err}", file=sys.stderr)
+                print(f"fault_report: cannot read PE symbols: {_sanitize_text(str(err))}", file=sys.stderr)
         try:
             hs = HARD_STOPS.read_text(encoding="utf-8")
-            log = open(args.log, encoding="utf-8", errors="replace").read().splitlines() if args.log else ()
         except OSError:
-            hs, log = None, ()
-        sys.stdout.write(render(report, args.entries, syms, hs, log))
+            hs = None
+        with contextlib.ExitStack() as stack:
+            log: Any = ()
+            if args.log and not _has_structured_unimplemented_slot(report["fault_record"]):
+                try:
+                    log_fh = stack.enter_context(open(args.log, encoding="utf-8", errors="replace"))
+                    log = (line for line in log_fh if _UNIMPL_NEEDLE in line)
+                except OSError:
+                    log = ()
+            sys.stdout.write(render(report, args.entries, syms, hs, log))
     return 0
 
 

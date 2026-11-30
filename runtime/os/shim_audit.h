@@ -20,11 +20,12 @@
 //
 // Recurring caveats in the notes:
 //   identity  the shim stores a host pointer into guest memory (an out-parameter such as
-//             strtol's endptr, or a pointer field of a returned struct). The guest reads it as a
-//             guest VA, which is the same address only while __playgta6_guest_base == 0 (the
-//             browser build and the default native arena, docs/wasm_abi.md "Guest Address
-//             Space"). Returned pointers are always fine: the thunk translates them, and the
-//             host -> VA -> host round trip is lossless on every arena.
+//             libHttpClient's string out-pointers, or a pointer field of a returned struct). The
+//             guest reads it as a guest VA, which is the same address only while
+//             __playgta6_guest_base == 0 (the browser build and the default native arena,
+//             docs/wasm_abi.md "Guest Address Space"). Returned pointers are always fine: the
+//             thunk translates them, and the host -> VA -> host round trip is lossless on every
+//             arena.
 //   gthunk    a guest-state thunk (pg6_gthunk_*, guest/guest_callbacks.h, guest_crt_exit.h,
 //             xbox_scarlett_guest.h) implements the import for guest callers and takes
 //             precedence in the bridge; the host shim stays for host callers and GetProcAddress
@@ -43,17 +44,17 @@
 #define PG6_SHIM_AUDIT(X) \
     /* ---- api-ms-win-crt-convert (O13) ---- */ \
     X(pg6_crt_itoa, ok, "radix 2..36, sign only for radix 10 (MSVC)") \
-    X(pg6_crt_strtoi64, ok, "identity: endptr") \
-    X(pg6_crt_strtoui64, ok, "identity: endptr") \
+    X(pg6_crt_strtoi64, ok, "endptr translated to canonical guest VA under guest_window") \
+    X(pg6_crt_strtoui64, ok, "endptr translated to canonical guest VA under guest_window") \
     X(pg6_crt_atof, ok, "") \
     X(pg6_crt_atoi, ok, "") \
     X(pg6_crt_atoll, ok, "") \
-    X(pg6_crt_strtod, ok, "identity: endptr; ERANGE/EINVAL share MSVC numbering") \
-    X(pg6_crt_strtof, ok, "identity: endptr; float result in xmm0") \
-    X(pg6_crt_strtol, ok, "Win64 long = int32 with ERANGE clamping; identity: endptr") \
-    X(pg6_crt_strtoll, ok, "identity: endptr") \
-    X(pg6_crt_strtoul, ok, "Win64 unsigned long = uint32; identity: endptr") \
-    X(pg6_crt_strtoull, ok, "identity: endptr") \
+    X(pg6_crt_strtod, ok, "endptr translated to canonical guest VA under guest_window; ERANGE/EINVAL share MSVC numbering") \
+    X(pg6_crt_strtof, ok, "endptr translated to canonical guest VA under guest_window; float result in xmm0") \
+    X(pg6_crt_strtol, ok, "Win64 long = int32 with ERANGE clamping; endptr translated to canonical guest VA under guest_window") \
+    X(pg6_crt_strtoll, ok, "endptr translated to canonical guest VA under guest_window") \
+    X(pg6_crt_strtoul, ok, "Win64 unsigned long = uint32; endptr translated to canonical guest VA under guest_window") \
+    X(pg6_crt_strtoull, ok, "endptr translated to canonical guest VA under guest_window") \
     /* ---- api-ms-win-crt-filesystem ---- */ \
     X(pg6_crt_lock_file, ok, "FILE* is an opaque host or sandboxed virtual stream handle") \
     X(pg6_crt_unlock_file, ok, "FILE* is an opaque host or sandboxed virtual stream handle") \
@@ -189,8 +190,8 @@
     X(pg6_crt_strncpy, ok, "") \
     X(pg6_crt_strncpy_s, ok, "_TRUNCATE -> STRUNCATE") \
     X(pg6_crt_strpbrk, ok, "") \
-    X(pg6_crt_strtok, ok, "per-thread host state") \
-    X(pg6_crt_strtok_s, ok, "identity: the context out-pointer") \
+    X(pg6_crt_strtok, ok, "per-thread state; canonical guest VA and slot-boundary-safe scanning under guest_window") \
+    X(pg6_crt_strtok_s, ok, "context out-pointer holds canonical guest VA and scans safely across guest_window slot boundaries") \
     X(pg6_crt_tolower, ok, "C locale") \
     X(pg6_crt_toupper, ok, "C locale") \
     X(pg6_crt_wcscat_s, ok, "UTF-16") \
@@ -293,7 +294,7 @@
     X(pg6_crt_log1p, ok, "") \
     X(pg6_crt_wcsncpy_s, ok, "UTF-16; _TRUNCATE -> STRUNCATE") \
     X(pg6_crt_wcsncat_s, ok, "UTF-16; _TRUNCATE -> STRUNCATE") \
-    X(pg6_crt_wcstoul, ok, "Win64 unsigned long = uint32; ASCII digits; identity: endptr") \
+    X(pg6_crt_wcstoul, ok, "Win64 unsigned long = uint32; ASCII digits; endptr translated to canonical guest VA under guest_window") \
     X(pg6_crt_itow_s, ok, "UTF-16") \
     X(pg6_crt_p___wargv, ok, "wide argv table and string are guest heap blocks holding guest addresses") \
     X(pg6_crt_configure_wide_argv, ok, "returns 0") \

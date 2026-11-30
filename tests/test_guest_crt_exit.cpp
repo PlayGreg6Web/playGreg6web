@@ -466,6 +466,52 @@ void test_concurrent_registration() {
     CHECK(order().size() == static_cast<size_t>(kThreads * kPerThread));
 }
 
+void test_large_chunked_growth_overflow_buffers_and_corrupt_exec() {
+    Fixture fx;
+    // Register > 600 entries into one table so growth crosses kCopyChunkEntries (256) multiple times.
+    constexpr int kCount = 600;
+    const uint64_t big_table = com::guest_alloc(sizeof(ce::GuestOnexitTable));
+    CHECK(fx.call32(fx.t.initialize_onexit, {big_table}) == 0);
+    std::string expected;
+    expected.reserve(kCount);
+    for (int i = 0; i < kCount; ++i) {
+        const uint64_t fn = (i % 3 == 0) ? kHandlerA : ((i % 3 == 1) ? kHandlerB : kHandlerC);
+        CHECK(fx.call32(fx.t.register_onexit, {big_table, fn}) == 0);
+    }
+    for (int i = kCount - 1; i >= 0; --i) {
+        expected.push_back((i % 3 == 0) ? 'A' : ((i % 3 == 1) ? 'B' : 'C'));
+    }
+    CHECK(fx.call32(fx.t.execute_onexit, {big_table}) == 0);
+    CHECK(order() == expected);
+    com::guest_free(big_table);
+
+    // > 16 simultaneous tables exercises both inline_buffers[16] and overflow_buffers tracking.
+    constexpr int kTables = 24;
+    std::vector<uint64_t> tables(kTables);
+    for (int i = 0; i < kTables; ++i) {
+        tables[i] = com::guest_alloc(sizeof(ce::GuestOnexitTable));
+        CHECK(fx.call32(fx.t.register_onexit, {tables[i], kHandlerA}) == 0);
+    }
+    g_count = 0;
+    for (int i = 0; i < kTables; ++i) {
+        CHECK(fx.call32(fx.t.execute_onexit, {tables[i]}) == 0);
+        com::guest_free(tables[i]);
+    }
+    CHECK(g_count == kTables);
+
+    // Corrupt table passed to _execute_onexit_table is rejected cleanly without wraparound.
+    const uint64_t bad = com::guest_alloc(sizeof(ce::GuestOnexitTable));
+    com::clear_diagnostics();
+    CHECK(com::write_guest(bad, ce::GuestOnexitTable{0x2000, 0x1000, 0x3000}));
+    CHECK(fx.call32(fx.t.execute_onexit, {bad}) == -1);
+    CHECK(diag_contains("corrupt _onexit_table_t"));
+    com::clear_diagnostics();
+    CHECK(com::write_guest(bad, ce::GuestOnexitTable{0x1000, 0x1004, 0x2000}));
+    CHECK(fx.call32(fx.t.execute_onexit, {bad}) == -1);
+    CHECK(diag_contains("corrupt _onexit_table_t"));
+    com::guest_free(bad);
+}
+
 }  // namespace
 
 int main() {
@@ -476,6 +522,7 @@ int main() {
     test_thread_local_callback();
     test_quick_exit_and_no_cleanup_exits();
     test_concurrent_registration();
+    test_large_chunked_growth_overflow_buffers_and_corrupt_exec();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_crt_exit: %d failure(s)\n", g_failures);
         return 1;

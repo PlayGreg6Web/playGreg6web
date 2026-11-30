@@ -3934,6 +3934,175 @@ int benchmark_texture_mip(int argc, char** argv) {
     return g_failures == 0 ? 0 : 1;
 }
 
+void test_game_input_hotpath_and_xg_fastpaths() {
+    InputFixture fx;
+    const uint64_t gi = fx.game_input();
+
+    // 1. Stick sanitization fast paths: inside unit disk preserved (direction + deadzone-remapped magnitude),
+    //    diagonal clamped to unit circle, NaN / Inf sanitized to 0.0f.
+    fx.set_input(os::input_button::kGamepadA, 0.3f, -0.4f, 0.25f);
+    bool ok = false;
+    const uint64_t r_inside = fx.reading(gi, ga::kGameInputKindGamepad);
+    ga::GameInputGamepadState s = fx.gamepad(r_inside, &ok);
+    CHECK(ok);
+    const float inside_len = std::hypot(s.left_thumbstick_x, s.left_thumbstick_y);
+    CHECK(inside_len > 0.4f && inside_len <= 0.51f);
+    CHECK(s.left_thumbstick_x > 0.0f && s.left_thumbstick_y < 0.0f);
+    CHECK(std::fabs(s.left_thumbstick_x / (-s.left_thumbstick_y) - 0.75f) < 1e-4f);
+    const uint64_t seq_inside = fx.vcall(r_inside, 4, {I(ga::kGameInputKindGamepad)});
+    CHECK(fx.vcall(r_inside, 2) == 0);
+
+    // Unchanged frame polling fast path: repeated GetCurrentReading returns the same sequence
+    // with zero live-object or guest-heap growth (reusing a single output slot).
+    const uint64_t frame_out = fx.out_slot();
+    const com::BridgeStats stats_before = com::bridge_stats();
+    for (int i = 0; i < 64; ++i) {
+        CHECK(as_hr(fx.vcall(gi, 4, {I(ga::kGameInputKindGamepad), I(0), I(frame_out)})) == 0);
+        const uint64_t r_same = load64(frame_out);
+        CHECK(fx.vcall(r_same, 4, {I(ga::kGameInputKindGamepad)}) == seq_inside);
+        CHECK(fx.vcall(r_same, 2) == 0);
+    }
+    const com::BridgeStats stats_after = com::bridge_stats();
+    CHECK(stats_after.live_objects == stats_before.live_objects);
+    CHECK(stats_after.guest_bytes_in_use == stats_before.guest_bytes_in_use);
+
+    // Outside unit disk (1.0, 1.0) -> normalized to (~0.7071, ~0.7071).
+    fx.set_input(0, 1.0f, 1.0f, 0.0f);
+    const uint64_t r_diag = fx.reading(gi, ga::kGameInputKindGamepad);
+    s = fx.gamepad(r_diag, &ok);
+    CHECK(ok);
+    const float diag_len = std::hypot(s.left_thumbstick_x, s.left_thumbstick_y);
+    CHECK(std::fabs(diag_len - 1.0f) < 1e-4f);
+    CHECK(std::fabs(s.left_thumbstick_x - s.left_thumbstick_y) < 1e-5f);
+    CHECK(fx.vcall(r_diag, 2) == 0);
+
+    // Non-finite stick components sanitized to 0.0f.
+    fx.set_input(0, std::nanf(""), HUGE_VALF, 0.0f);
+    const uint64_t r_nan = fx.reading(gi, ga::kGameInputKindGamepad);
+    s = fx.gamepad(r_nan, &ok);
+    CHECK(ok);
+    CHECK(s.left_thumbstick_x == 0.0f && s.left_thumbstick_y == 0.0f);
+    CHECK(fx.vcall(r_nan, 2) == 0);
+
+    // 2. Lock-free GetCurrentTimestamp() monotonicity under rapid polling.
+    uint64_t prev_ts = fx.vcall(gi, 3);
+    for (int i = 0; i < 200; ++i) {
+        const uint64_t ts = fx.vcall(gi, 3);
+        CHECK(ts >= prev_ts);
+        prev_ts = ts;
+    }
+
+    // 3. Lock-free seqlock RumbleStore: concurrent reader observes consistent motor quadruples.
+    const uint64_t r_dev = fx.reading(gi, ga::kGameInputKindGamepad);
+    const uint64_t dev_out = fx.out_slot();
+    fx.vcall(r_dev, 6, {I(dev_out)});
+    const uint64_t pad = load64(dev_out);
+    CHECK(pad != 0);
+    CHECK(fx.vcall(r_dev, 2) == 0);
+
+    const uint64_t rumble_va = com::guest_alloc(sizeof(ga::GameInputRumbleParams));
+    std::atomic<bool> stop{false};
+    std::atomic<int> torn_reads{0};
+    std::thread reader([&] {
+        while (!stop.load(std::memory_order_acquire)) {
+            const ga::GameInputRumbleParams p = ga::virtual_gamepad_rumble();
+            if (p.low_frequency != p.high_frequency || p.low_frequency != p.left_trigger ||
+                p.low_frequency != p.right_trigger) {
+                torn_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+            const os::RumbleTelemetry t = os::game_input_rumble_telemetry();
+            if (t.last_low_frequency != t.last_high_frequency ||
+                t.last_low_frequency != t.last_left_trigger ||
+                t.last_low_frequency != t.last_right_trigger) {
+                torn_reads.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    for (int i = 0; i < 400; ++i) {
+        const float v = static_cast<float>(i % 101) / 100.0f;
+        const ga::GameInputRumbleParams rp{v, v, v, v};
+        CHECK(com::write_guest(rumble_va, rp));
+        fx.vcall(pad, 10, {I(rumble_va)});
+    }
+    stop.store(true, std::memory_order_release);
+    reader.join();
+    CHECK(torn_reads.load() == 0);
+    CHECK(os::game_input_rumble_telemetry().set_calls >= 400u);
+    CHECK(fx.vcall(pad, 2) >= 1);
+
+    // 4. XgComputer tight-packed & strided copy round-trip + large batched GetResourceTiling (>64 subresources).
+    const uint64_t create = fx.export_address("xg_xs.dll", "XGCreateTextureComputer");
+    const uint64_t tdesc = xg_desc(3, 256, 256, 16, 9, 98);  // 16 slices * 9 mips = 144 subresources (>64 batch)
+    CHECK(com::write_guest(tdesc + 0x2C, uint32_t{0x10A}));
+    const uint64_t tout = fx.out_slot();
+    CHECK(as_hr(fx.dcall(create, {I(tdesc), I(tout)})) == 0);
+    const uint64_t comp = load64(tout);
+    const uint64_t num_tiles = com::guest_alloc(4);
+    const uint64_t packed = com::guest_alloc(sizeof(ga::XgPackedMipInfo));
+    const uint64_t shape = com::guest_alloc(sizeof(ga::XgTileShape));
+    const uint64_t count = com::guest_alloc(4);
+    const uint64_t tilings = com::guest_alloc(144 * sizeof(ga::XgSubresourceTiling));
+    uint32_t cap = 144;
+    CHECK(com::write_guest(count, cap));
+    fx.vcall(comp, 10, {I(num_tiles), I(packed), I(shape), I(count), I(0), I(tilings)});
+    uint32_t written = 0;
+    CHECK(com::read_guest(count, written));
+    CHECK(written == 144u);
+    ga::XgSubresourceTiling first_s{};
+    ga::XgSubresourceTiling last_s{};
+    CHECK(com::read_guest(tilings, first_s));
+    CHECK(com::read_guest(tilings + 143ull * sizeof(ga::XgSubresourceTiling), last_s));
+    CHECK(first_s.width_in_tiles >= 1);
+    CHECK(last_s.start_tile_index_in_overall_resource == ga::kXgPackedTile);
+    CHECK(fx.vcall(comp, 1) == 0);
+
+    // Tight-packed (pitch == row_bytes) and strided (pitch > row_bytes) copy_into_tiled / copy_from_tiled.
+    const uint64_t rdesc = xg_desc(3, 64, 64, 1, 1, 28);  // RGBA8 64x64
+    CHECK(com::write_guest(rdesc + 0x2C, uint32_t{0x10A}));
+    const uint64_t rout = fx.out_slot();
+    CHECK(as_hr(fx.dcall(create, {I(rdesc), I(rout)})) == 0);
+    const uint64_t rcomp = load64(rout);
+    const uint64_t layout_va = com::guest_alloc(ga::kXgResourceLayoutSize);
+    CHECK(as_hr(fx.vcall(rcomp, 2, {I(layout_va)})) == 0);
+    uint64_t surface_size = 0;
+    CHECK(com::read_guest(layout_va, surface_size));
+    CHECK(surface_size > 0);
+    const uint64_t tiled_va = com::guest_alloc(surface_size);
+    const uint32_t row_bytes = 64u * 4u;
+    const auto linear_src = pattern_data(size_t{row_bytes} * 64u);
+    const uint64_t tight_src_va = com::guest_alloc(linear_src.size());
+    const uint64_t tight_dst_va = com::guest_alloc(linear_src.size());
+    CHECK(com::write_guest(tight_src_va, linear_src.data(), linear_src.size()));
+    CHECK(as_hr(fx.vcall(rcomp, 8, {I(tiled_va), I(0), I(0), I(tight_src_va), I(row_bytes),
+                                    I(linear_src.size())})) == 0);
+    CHECK(as_hr(fx.vcall(rcomp, 9, {I(tight_dst_va), I(0), I(0), I(0), I(tiled_va), I(row_bytes),
+                                    I(linear_src.size())})) == 0);
+    CHECK(guest_bytes(tight_dst_va, linear_src.size()) == linear_src);
+
+    // Strided path (pitch = row_bytes + 64).
+    const uint32_t strided_pitch = row_bytes + 64u;
+    std::vector<uint8_t> strided_src(size_t{strided_pitch} * 64u, 0xA5);
+    for (uint32_t y = 0; y < 64u; ++y) {
+        std::memcpy(strided_src.data() + size_t{y} * strided_pitch,
+                    linear_src.data() + size_t{y} * row_bytes, row_bytes);
+    }
+    const uint64_t strided_src_va = com::guest_alloc(strided_src.size());
+    const uint64_t strided_dst_va = com::guest_alloc(strided_src.size());
+    CHECK(com::write_guest(strided_src_va, strided_src.data(), strided_src.size()));
+    CHECK(com::write_guest(strided_dst_va, std::vector<uint8_t>(strided_src.size(), 0x5A).data(),
+                           strided_src.size()));
+    CHECK(as_hr(fx.vcall(rcomp, 8, {I(tiled_va), I(0), I(0), I(strided_src_va), I(strided_pitch),
+                                    I(strided_src.size())})) == 0);
+    CHECK(as_hr(fx.vcall(rcomp, 9, {I(strided_dst_va), I(0), I(0), I(0), I(tiled_va), I(strided_pitch),
+                                    I(strided_src.size())})) == 0);
+    const auto strided_out = guest_bytes(strided_dst_va, strided_src.size());
+    for (uint32_t y = 0; y < 64u; ++y) {
+        CHECK(std::memcmp(strided_out.data() + size_t{y} * strided_pitch,
+                          linear_src.data() + size_t{y} * row_bytes, row_bytes) == 0);
+    }
+    CHECK(fx.vcall(rcomp, 1) == 0);
+}
+
 void test_media_hotpaths_steady_state_and_concurrency() {
     // 1. DirectStorage guest queue: CircularRing wrap-around, UninitByteBuffer reuse across
     //    varying sizes, disjoint zero-copy source_memory fast path AND overlapping fallback!
@@ -4172,6 +4341,7 @@ int main(int argc, char** argv) {
     test_game_input_devices();
     test_game_input_stable_pad();
     test_game_input_battery_ffb_and_callbacks();
+    test_game_input_hotpath_and_xg_fastpaths();
     test_xg();
     test_xg_selected_mip_spans();
     test_xg_mip_span_thresholds();

@@ -20,6 +20,8 @@ markdown. Pure stdlib.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import heapq
 import json
 import re
 import struct
@@ -34,6 +36,21 @@ MESH_RECORD_LIMIT_BYTES = 32 * 1024  # the host's per-mesh-group output limit na
 MESH_MAX_DIM = 256
 STAGES = ("vertex", "fragment", "compute")
 STAGE_CODES = {1: "vertex", 2: "fragment", 3: "compute"}
+_WRITABLE_KINDS = frozenset(("storage", "storage_texture"))
+_PHASE_ORDER = {"draws_0": 0, "draws_1_9": 1, "draws_10_99": 2, "draws_100_999": 3, "draws_1000_plus": 4}
+
+# Pre-compiled patterns for hot parsing and sanitization paths.
+_HASH_RE = re.compile(r"0x[0-9a-fA-F]{1,16}")
+_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_SGPR_RE = re.compile(r"\bs\d+\b")
+_INT_RE = re.compile(r"\b\d+\b")
+_FAIL_BVH_ADDR_RE = re.compile(r"bvh|address", re.IGNORECASE)
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
+)
+_PACK_HEADER_STRUCT = struct.Struct("<4sIII")
+_PACK_ENTRY_V1 = struct.Struct("<QB11x")
+_PACK_ENTRY_V2 = struct.Struct("<QB15x")
 
 # A packed stage is attributed to the first of these that applies (every reason is also counted as a tag).
 PRIMARY_ORDER = (
@@ -60,44 +77,65 @@ def _norm_kind(kind: str) -> str:
     return kind.replace("-", "_")
 
 
+def _sanitize_text(text: str) -> str:
+    """Strip local host paths and usernames from diagnostic strings."""
+    if "\\" in text or ":/" in text or "/Users/" in text or "/home/" in text:
+        return _HOST_PATH_RE.sub("<path>", text)
+    return text
+
+
 def _is_hash(h: Any) -> bool:
-    return isinstance(h, str) and re.fullmatch(r"0x[0-9a-fA-F]{1,16}", h) is not None
+    return isinstance(h, str) and _HASH_RE.fullmatch(h) is not None
 
 
 def _canon(h: str) -> str:
+    if len(h) == 18 and h[0] == "0" and h[1] == "x":
+        return h.lower()
     return "0x%016x" % int(h, 16)
 
 
 def read_pack_toc(path: Path) -> dict[str, str]:
     """hash -> stage name, from the WGPK header and entry table only (v1 20 B, v2 24 B entries)."""
     with path.open("rb") as f:
-        magic, version, count, _flags = struct.unpack("<4sIII", f.read(16))
+        hdr = f.read(16)
+        if len(hdr) != 16:
+            raise ValueError(f"{path.name}: not a WGPK v1/v2 pack")
+        magic, version, count, _flags = _PACK_HEADER_STRUCT.unpack(hdr)
         if magic != b"WGPK" or version not in (1, 2):
-            raise ValueError(f"{path}: not a WGPK v1/v2 pack")
-        size = 24 if version == 2 else 20
-        table = f.read(count * size)
-    if len(table) != count * size:
-        raise ValueError(f"{path}: truncated entry table")
-    out: dict[str, str] = {}
-    for i in range(count):
-        h = struct.unpack_from("<Q", table, i * size)[0]
-        out["0x%016x" % h] = STAGE_CODES.get(table[i * size + 8], "unknown")
-    return out
+            raise ValueError(f"{path.name}: not a WGPK v1/v2 pack")
+        entry_struct = _PACK_ENTRY_V2 if version == 2 else _PACK_ENTRY_V1
+        need = count * entry_struct.size
+        table = f.read(need)
+    if len(table) != need:
+        raise ValueError(f"{path.name}: truncated entry table")
+    stage_get = STAGE_CODES.get
+    return {"0x%016x" % h: stage_get(code, "unknown") for h, code in entry_struct.iter_unpack(table)}
 
 
 def mesh_record_bytes(m: dict[str, Any]) -> int:
     return 4 * (4 + int(m["max_vertices"]) * int(m["vertex_words"]) + int(m["max_primitives"]) * 3)
 
 
+def _mesh_bytes_if_valid(m: dict[str, Any]) -> int | None:
+    try:
+        mv = int(m["max_vertices"])
+        mp = int(m["max_primitives"])
+        vw = int(m["vertex_words"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (1 <= mv <= MESH_MAX_DIM and 1 <= mp <= MESH_MAX_DIM):
+        return None
+    return 4 * (4 + mv * vw + mp * 3)
+
+
 def mesh_problem(m: dict[str, Any], limit: int) -> str | None:
     try:
-        mv, mp = int(m["max_vertices"]), int(m["max_primitives"])
-        int(m["vertex_words"])
+        mv, mp, vw = int(m["max_vertices"]), int(m["max_primitives"]), int(m["vertex_words"])
     except (KeyError, TypeError, ValueError):
         return "mesh_output malformed"
     if not (1 <= mv <= MESH_MAX_DIM and 1 <= mp <= MESH_MAX_DIM):
         return "mesh dimensions outside 1..256"
-    if mesh_record_bytes(m) > limit:
+    if 4 * (4 + mv * vw + mp * 3) > limit:
         return "mesh record over output limit"
     return None
 
@@ -110,9 +148,10 @@ def collect_stages(
 ) -> dict[str, dict[str, Any]]:
     """Per-hash facts: stage, reasons (set), unresolved binding kinds, mesh flag."""
     stages: dict[str, dict[str, Any]] = {}
+    hash_match = _HASH_RE.fullmatch
     for e in entries:
         h = e.get("hash_fnv1a64")
-        if not _is_hash(h):
+        if not isinstance(h, str) or hash_match(h) is None:
             continue
         reasons: set[str] = set()
         unresolved: Counter[str] = Counter()
@@ -120,39 +159,61 @@ def collect_stages(
             reasons.add("not_naga_validated")
         if int(e.get("unsupported_op_count") or 0) > 0:
             reasons.add("unsupported_ops")
-        for b in e.get("bindings", []):
+        for b in e.get("bindings", ()):
             if "source" in b:
                 continue
-            kind = _norm_kind(str(b.get("kind", "unknown")))
+            kind = str(b.get("kind", "unknown")).replace("-", "_")
             unresolved[kind] += 1
-            reasons.add("writable_binding_without_source" if kind in ("storage", "storage_texture") else "binding_without_source")
+            reasons.add("writable_binding_without_source" if kind in _WRITABLE_KINDS else "binding_without_source")
         mesh = e.get("mesh_output")
-        if isinstance(mesh, dict) and mesh_problem(mesh, limit):
+        is_mesh = isinstance(mesh, dict)
+        if is_mesh and mesh_problem(mesh, limit):
             reasons.add("mesh_oversize")
-        stages[_canon(h)] = {"stage": e.get("stage", "unknown"), "reasons": reasons, "unresolved": unresolved,
-                             "mesh": isinstance(mesh, dict), "mesh_output": mesh if isinstance(mesh, dict) else None}
+        stages[_canon(h)] = {
+            "stage": e.get("stage", "unknown"),
+            "reasons": reasons,
+            "unresolved": unresolved,
+            "mesh": is_mesh,
+            "mesh_output": mesh if is_mesh else None,
+        }
     reflect_keys: set[str] = set()
     if reflect_stages is not None:
         for key, s in reflect_stages.items():
-            if not _is_hash(key):
+            if not isinstance(key, str) or hash_match(key) is None:
                 continue
             h = _canon(key)
             reflect_keys.add(h)
-            st = stages.setdefault(h, {"stage": s.get("stage", "unknown"), "reasons": set(), "unresolved": Counter(),
-                                       "mesh": False, "mesh_output": None})
-            st["sc_unresolved"] = Counter()
-            st["sc_heap"] = Counter()
-            for sb in s.get("bindings", []) or []:
+            st = stages.get(h)
+            if st is None:
+                st = {
+                    "stage": s.get("stage", "unknown"),
+                    "reasons": set(),
+                    "unresolved": Counter(),
+                    "mesh": False,
+                    "mesh_output": None,
+                }
+                stages[h] = st
+            sc_unresolved: Counter[str] | None = None
+            sc_heap: Counter[str] | None = None
+            for sb in s.get("bindings") or ():
                 src = sb.get("source")
                 if not isinstance(src, dict):
                     continue
-                kind = _norm_kind(str(sb.get("kind", "unknown")))
+                kind = str(sb.get("kind", "unknown")).replace("-", "_")
                 if "unresolved" in src:
-                    st["sc_unresolved"][kind] += 1
+                    if sc_unresolved is None:
+                        sc_unresolved = Counter()
+                    sc_unresolved[kind] += 1
                 else:
                     for sk in src:
                         if sk.endswith("_heap"):
-                            st["sc_heap"][f"{kind}:{sk}"] += 1
+                            if sc_heap is None:
+                                sc_heap = Counter()
+                            sc_heap[f"{kind}:{sk}"] += 1
+            if sc_unresolved is not None:
+                st["sc_unresolved"] = sc_unresolved
+            if sc_heap is not None:
+                st["sc_heap"] = sc_heap
             mesh = s.get("mesh_output")
             if isinstance(mesh, dict):
                 st["mesh"] = True
@@ -161,7 +222,8 @@ def collect_stages(
                     st["reasons"].add("mesh_oversize")
     if pack_toc is not None:
         for h, name in pack_toc.items():
-            stages.setdefault(h, {"stage": name, "reasons": set(), "unresolved": Counter(), "mesh": False, "mesh_output": None})
+            if h not in stages:
+                stages[h] = {"stage": name, "reasons": set(), "unresolved": Counter(), "mesh": False, "mesh_output": None}
     if reflect_stages is not None:
         for h, st in stages.items():
             if h not in reflect_keys:
@@ -175,9 +237,10 @@ NO_MODULE = re.compile(r"no shader module for DXIL identity (0x[0-9a-fA-F]+) \((
 
 
 def normalize_why(why: str) -> str:
-    why = re.sub(r"0x[0-9a-fA-F]+", "0xH", why)
-    why = re.sub(r"\bs\d+\b", "sN", why)
-    why = re.sub(r"\b\d+\b", "N", why)
+    why = _sanitize_text(why)
+    why = _HEX_RE.sub("0xH", why)
+    why = _SGPR_RE.sub("sN", why)
+    why = _INT_RE.sub("N", why)
     return why.strip()
 
 
@@ -187,22 +250,30 @@ def parse_boot_log(lines: Iterable[str]) -> dict[str, Any]:
     heads = {"reflection_join": 0, "mesh_layout_join": 0}
     no_module: dict[str, set[str]] = defaultdict(set)
     current: list[str] | None = None
+    no_mod_search = NO_MODULE.search
+    join_search = JOIN_HEAD.search
+    mesh_search = MESH_HEAD.search
     for raw in lines:
-        line = raw.rstrip("\n")
-        m = NO_MODULE.search(line)
-        if m:
-            no_module[m.group(2)].add(_canon(m.group(1)))
-            current = None
-            continue
-        j, mm = JOIN_HEAD.search(line), MESH_HEAD.search(line)
-        if j:
-            heads["reflection_join"] += 1
-            current = [_canon(j.group(2))] + ([_canon(j.group(3))] if j.group(3) else [])
-            continue
-        if mm:
-            heads["mesh_layout_join"] += 1
-            current = [_canon(mm.group(1))]
-            continue
+        line = raw.rstrip("\r\n")
+        if "no shader module" in line:
+            m = no_mod_search(line)
+            if m:
+                no_module[m.group(2)].add(_canon(m.group(1)))
+                current = None
+                continue
+        if "reflection join failed (" in line:
+            j = join_search(line)
+            if j:
+                heads["reflection_join"] += 1
+                g3 = j.group(3)
+                current = [_canon(j.group(2)), _canon(g3)] if g3 else [_canon(j.group(2))]
+                continue
+        if "mesh pipeline layout join failed (" in line:
+            mm = mesh_search(line)
+            if mm:
+                heads["mesh_layout_join"] += 1
+                current = [_canon(mm.group(1))]
+                continue
         if current is not None:
             if not line.strip() or "d3d12_xs:" in line:
                 current = None
@@ -231,28 +302,31 @@ DROP_COUNTER_KEYS = (
 def _read_phases(table: dict[str, Any]) -> dict[str, dict[str, Any]]:
     """{phase: {draws, dispatches, entries: {hash: draws+dispatches}}} from a gpu_drop_table / binding_fallbacks block."""
     out: dict[str, dict[str, Any]] = {}
-    for p in table.get("phases") or []:
+    for p in table.get("phases") or ():
         if isinstance(p, dict) and p.get("name"):
             out[str(p["name"])] = {
                 "draws": int(p.get("draws") or 0), "dispatches": int(p.get("dispatches") or 0),
                 "entries": {_canon(e["hash"]): int(e.get("draws") or 0) + int(e.get("dispatches") or 0)
-                            for e in p.get("entries") or [] if isinstance(e, dict) and _is_hash(e.get("hash"))}}
+                            for e in p.get("entries") or () if isinstance(e, dict) and _is_hash(e.get("hash"))}}
     return out
 
 
 def _merge_phases(into: dict[str, dict[str, Any]], add: dict[str, dict[str, Any]]) -> None:
     for name, p in add.items():
-        d = into.setdefault(name, {"draws": 0, "dispatches": 0, "hashes": Counter()})
+        d = into.get(name)
+        if d is None:
+            d = {"draws": 0, "dispatches": 0, "hashes": Counter()}
+            into[name] = d
         d["draws"] += p["draws"]
         d["dispatches"] += p["dispatches"]
         d["hashes"].update(p["entries"])
 
 
 def _phase_rows(merged: dict[str, dict[str, Any]], top: int) -> list[dict[str, Any]]:
-    order = ["draws_0", "draws_1_9", "draws_10_99", "draws_100_999", "draws_1000_plus"]
+    default_ord = len(_PHASE_ORDER)
     return [{"phase": n, "draws": merged[n]["draws"], "dispatches": merged[n]["dispatches"],
              "top_hashes": [{"hash": h, "count": c} for h, c in merged[n]["hashes"].most_common(top)]}
-            for n in sorted(merged, key=lambda k: order.index(k) if k in order else len(order))]
+            for n in sorted(merged, key=lambda k: _PHASE_ORDER.get(k, default_ord))]
 
 
 def read_boot_report(doc: dict[str, Any]) -> dict[str, Any]:
@@ -307,67 +381,78 @@ def read_boot_report(doc: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def build_impact(census_args: dict[str, Any], reports: list[dict[str, Any]], top: int = 20) -> dict[str, Any]:
+def build_impact(census_args: dict[str, Any], reports: Iterable[dict[str, Any]], top: int = 20) -> dict[str, Any]:
     """Join the gpu_drop_table of several boot reports with the pack/sidecar census: per hash draws lost by
     reason, stage, unresolved binding kinds weighted by draws, and how many runs / draws are affected."""
     stages: dict[str, Any] = {}
     build_census(**census_args, top=top, stages_out=stages)
     per: dict[str, dict[str, Any]] = {}
-    issued = lost = presents_hit = presents = runs_hit = 0
+    drop_phases: dict[str, dict[str, Any]] = {}
+    fb_phases: dict[str, dict[str, Any]] = {}
+    fb_per: dict[str, dict[str, Any]] = {}
+    report_count = issued = lost = presents_hit = presents = runs_hit = fb_total = 0
     for doc in reports:
+        report_count += 1
         rb = read_boot_report(doc)
         issued += rb["draws_issued"]
         presents += rb["presents"]
-        dt = rb.get("drop_table") or {}
+        dt = rb.get("drop_table")
         run_lost = 0
-        for h, r in dt.items():
-            p = per.setdefault(h, {"draws": 0, "dispatches": 0, "reasons": {}, "runs": 0})
-            p["draws"] += r["draws"]
-            p["dispatches"] += r["dispatches"]
-            p["runs"] += 1
-            for k, v in r["reasons"].items():
-                p["reasons"][k] = p["reasons"].get(k, 0) + v
-            run_lost += r["draws"]
+        if dt:
+            for h, r in dt.items():
+                p = per.get(h)
+                if p is None:
+                    p = {"draws": 0, "dispatches": 0, "reasons": {}, "runs": 0}
+                    per[h] = p
+                p["draws"] += r["draws"]
+                p["dispatches"] += r["dispatches"]
+                p["runs"] += 1
+                p_reasons = p["reasons"]
+                for k, v in r["reasons"].items():
+                    p_reasons[k] = p_reasons.get(k, 0) + v
+                run_lost += r["draws"]
         run_lost += rb["drop_table_other"]["draws"]
         lost += run_lost
         if run_lost or rb["draws_lost_total"]:
             runs_hit += 1
             presents_hit += rb["presents"]
-    drop_phases: dict[str, dict[str, Any]] = {}
-    fb_phases: dict[str, dict[str, Any]] = {}
-    fb_per: dict[str, dict[str, Any]] = {}
-    fb_total = 0
-    for doc in reports:
-        rb = read_boot_report(doc)
         _merge_phases(drop_phases, rb["drop_table_phases"])
         _merge_phases(fb_phases, rb["binding_fallbacks_phases"])
         for h, r in rb["binding_fallbacks"].items():
-            p = fb_per.setdefault(h, {"draws": 0, "dispatches": 0, "reasons": {}, "runs": 0})
+            p = fb_per.get(h)
+            if p is None:
+                p = {"draws": 0, "dispatches": 0, "reasons": {}, "runs": 0}
+                fb_per[h] = p
             p["draws"] += r["draws"]
             p["dispatches"] += r["dispatches"]
             p["runs"] += 1
+            p_reasons = p["reasons"]
             for k, v in r["reasons"].items():
-                p["reasons"][k] = p["reasons"].get(k, 0) + v
+                p_reasons[k] = p_reasons.get(k, 0) + v
             fb_total += r["draws"]
         fb_total += rb["binding_fallbacks_other"]["draws"]
     for h, p in fb_per.items():
-        st = stages.get(h) or {}
-        p["stage"] = st.get("stage")
+        st = stages.get(h)
+        p["stage"] = st.get("stage") if st else None
         p["pack_reason"] = st.get("primary", "not_in_pack") if st else "not_in_pack"
     by_reason: Counter[str] = Counter()
     by_kind: Counter[str] = Counter()
     by_stage: Counter[str] = Counter()
     for h, p in per.items():
-        st = stages.get(h) or {}
+        st = stages.get(h)
         for k, v in p["reasons"].items():
             by_reason[k] += v
-        by_stage[st.get("stage") or "not_in_pack"] += p["draws"] + p["dispatches"]
-        for k in st.get("sc_unresolved", {}):
-            by_kind[k] += p["draws"]
-        p["stage"] = st.get("stage")
-        p["pack_reason"] = st.get("primary", "not_in_pack") if st else "not_in_pack"
+        by_stage[(st.get("stage") if st else None) or "not_in_pack"] += p["draws"] + p["dispatches"]
+        if st:
+            for k in st.get("sc_unresolved", ()):
+                by_kind[k] += p["draws"]
+            p["stage"] = st.get("stage")
+            p["pack_reason"] = st.get("primary", "not_in_pack")
+        else:
+            p["stage"] = None
+            p["pack_reason"] = "not_in_pack"
     return {
-        "reports": len(reports), "reports_with_drops": runs_hit,
+        "reports": report_count, "reports_with_drops": runs_hit,
         "draws_issued": issued, "draws_lost": lost,
         "lost_pct_of_draws": round(100.0 * lost / issued, 4) if issued else 0.0,
         "presents": presents, "presents_in_runs_with_drops": presents_hit,
@@ -398,7 +483,7 @@ def build_census(
     top: int = 20,
     stages_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    entries = (pack_report or {}).get("entries", [])
+    entries = (pack_report or {}).get("entries", ())
     stages = collect_stages(entries, (reflect or {}).get("stages"), pack_toc, mesh_limit)
     census: dict[str, Any] = {"schema": SCHEMA, "version": VERSION, "mesh_record_limit_bytes": mesh_limit}
 
@@ -414,9 +499,10 @@ def build_census(
             nip.append({"reason": "not_in_pack_other", "count": other, "explain": EXPLAIN["not_in_pack_other"]})
         census["not_in_pack"] = nip
         fails: Counter[str] = Counter()
-        for f in pack_report.get("failures", []) or []:
-            text = (f if isinstance(f, str) else json.dumps(f)).lower()
-            fails["raw_address_or_bvh" if re.search(r"bvh|address", text) else "other"] += 1
+        fail_search = _FAIL_BVH_ADDR_RE.search
+        for f in pack_report.get("failures") or ():
+            text = f if isinstance(f, str) else json.dumps(f)
+            fails["raw_address_or_bvh" if fail_search(text) else "other"] += 1
         census["translator_failures_by_class"] = dict(fails)
 
     by_stage: dict[str, dict[str, int]] = {s: {"programs": 0, "with_reason": 0} for s in STAGES}
@@ -425,22 +511,59 @@ def build_census(
     primary_by_stage: dict[str, Counter[str]] = defaultdict(Counter)
     unresolved_kinds: Counter[str] = Counter()
     unresolved_programs: Counter[str] = Counter()
+    has_reflect = reflect is not None
+    sc_kinds: Counter[str] = Counter()
+    sc_progs: Counter[str] = Counter()
+    sc_heap: Counter[str] = Counter()
+    sc_heap_progs: Counter[str] = Counter()
+    missing: Counter[str] = Counter()
+    missing_writable = 0
+    mesh_programs = 0
+    mesh_sizes: list[int] = []
+
     for st in stages.values():
-        s = st["stage"] if st["stage"] in by_stage else None
-        if s:
-            by_stage[s]["programs"] += 1
+        stage_name = st["stage"]
+        stage_bucket = by_stage.get(stage_name)
+        if stage_bucket is not None:
+            stage_bucket["programs"] += 1
         for k, n in st["unresolved"].items():
             unresolved_kinds[k] += n
             unresolved_programs[k] += 1
-        if not st["reasons"]:
+        if has_reflect:
+            sc_u = st.get("sc_unresolved")
+            if sc_u:
+                for k, n in sc_u.items():
+                    sc_kinds[k] += n
+                    sc_progs[k] += 1
+            sc_h = st.get("sc_heap")
+            if sc_h:
+                for k, n in sc_h.items():
+                    sc_heap[k] += n
+                    sc_heap_progs[k] += 1
+        if st["mesh"]:
+            mesh_programs += 1
+            mo = st["mesh_output"]
+            if mo:
+                mb = _mesh_bytes_if_valid(mo)
+                if mb is not None and mb <= (1 << 62):
+                    mesh_sizes.append(mb)
+        reasons = st["reasons"]
+        if not reasons:
             continue
-        if s:
-            by_stage[s]["with_reason"] += 1
-        tagged.update(st["reasons"])
-        p = next(r for r in PRIMARY_ORDER if r in st["reasons"])
-        st["primary"] = p
-        primary[p] += 1
-        primary_by_stage[p][st["stage"]] += 1
+        if stage_bucket is not None:
+            stage_bucket["with_reason"] += 1
+        tagged.update(reasons)
+        for r in PRIMARY_ORDER:
+            if r in reasons:
+                st["primary"] = r
+                primary[r] += 1
+                primary_by_stage[r][stage_name] += 1
+                break
+        if has_reflect and "no_reflection_entry" in reasons:
+            missing[stage_name] += 1
+            if "writable_binding_without_source" in reasons:
+                missing_writable += 1
+
     if stages_out is not None:
         stages_out.update(stages)
     census["packed_programs"] = {"total": len(stages), "by_stage": by_stage}
@@ -451,34 +574,19 @@ def build_census(
     census["unresolved_bindings_by_kind"] = [
         {"kind": k, "bindings": n, "programs": unresolved_programs[k]} for k, n in unresolved_kinds.most_common()
     ]
-    sc_kinds: Counter[str] = Counter()
-    sc_progs: Counter[str] = Counter()
-    sc_heap: Counter[str] = Counter()
-    sc_heap_progs: Counter[str] = Counter()
-    for st in stages.values():
-        for k, n in st.get("sc_unresolved", {}).items():
-            sc_kinds[k] += n
-            sc_progs[k] += 1
-        for k, n in st.get("sc_heap", {}).items():
-            sc_heap[k] += n
-            sc_heap_progs[k] += 1
-    if reflect is not None:
+    if has_reflect:
         census["sidecar_unresolved_by_kind"] = [
             {"kind": k, "bindings": n, "programs": sc_progs[k]} for k, n in sc_kinds.most_common()]
         census["sidecar_heap_sourced_by_kind"] = [
             {"kind": k, "bindings": n, "programs": sc_heap_progs[k]} for k, n in sc_heap.most_common()]
-        missing = Counter(st["stage"] for st in stages.values() if "no_reflection_entry" in st["reasons"])
         census["sidecar_missing_stages"] = {
             "total": sum(missing.values()), "by_stage": dict(missing),
-            "writable_binding_without_source": sum(
-                1 for st in stages.values()
-                if "no_reflection_entry" in st["reasons"] and "writable_binding_without_source" in st["reasons"]),
+            "writable_binding_without_source": missing_writable,
         }
-    meshes = [s["mesh_output"] for s in stages.values() if s["mesh_output"] and mesh_problem(s["mesh_output"], 1 << 62) is None]
     census["mesh"] = {
-        "programs": sum(1 for s in stages.values() if s["mesh"]),
+        "programs": mesh_programs,
         "over_limit": tagged["mesh_oversize"],
-        "largest_record_bytes": sorted((mesh_record_bytes(m) for m in meshes), reverse=True)[:5],
+        "largest_record_bytes": heapq.nlargest(5, mesh_sizes),
     }
 
     runtime: dict[str, Any] = {}
@@ -487,34 +595,50 @@ def build_census(
     if boot_log is not None:
         log = parse_boot_log(boot_log)
         failed = log.pop("join_failed_hashes")
-        known = [h for h in failed if h in stages]
-        log["join_failed_programs_in_pack"] = len(known)
-        log["join_failed_programs_not_in_pack"] = len(failed) - len(known)
-        log["join_failed_mesh_programs"] = sum(1 for h in known if stages[h]["mesh"])
+        known_count = 0
+        known_mesh = 0
+        for h in failed:
+            st = stages.get(h)
+            if st is not None:
+                known_count += 1
+                if st["mesh"]:
+                    known_mesh += 1
+        log["join_failed_programs_in_pack"] = known_count
+        log["join_failed_programs_not_in_pack"] = len(failed) - known_count
+        log["join_failed_mesh_programs"] = known_mesh
         runtime["boot_log"] = log
     drops = dict(runtime.pop("per_program_drops", {}) or {})
     for k, v in (drop_counts or {}).items():
         if _is_hash(k):
-            drops[_canon(k)] = drops.get(_canon(k), 0) + int(v)
+            ck = _canon(k)
+            drops[ck] = drops.get(ck, 0) + int(v)
     if drops:
-        def reason_of(h: str) -> str:
+        weighted: Counter[str] = Counter()
+        wk: Counter[str] | None = Counter() if has_reflect else None
+        for h, n in drops.items():
             st = stages.get(h)
             if st is None:
-                return "not_in_pack"
-            return st.get("primary", "packed_no_static_reason")
-        weighted: Counter[str] = Counter()
-        for h, n in drops.items():
-            weighted[reason_of(h)] += n
-        if reflect is not None:
-            wk: Counter[str] = Counter()
-            for h, n in drops.items():
-                for k in (stages.get(h) or {}).get("sc_unresolved", {}):
-                    wk[k] += n
+                weighted["not_in_pack"] += n
+            else:
+                weighted[st.get("primary", "packed_no_static_reason")] += n
+                if wk is not None:
+                    sc_u = st.get("sc_unresolved")
+                    if sc_u:
+                        for k in sc_u:
+                            wk[k] += n
+        if wk is not None:
             runtime["drops_weighted_by_sidecar_unresolved_kind"] = [{"kind": k, "draws_lost": n} for k, n in wk.most_common()]
         runtime["drops_weighted_by_reason"] = [{"reason": r, "draws_lost": n} for r, n in weighted.most_common()]
+        top_items = sorted(drops.items(), key=lambda kv: -kv[1])[:top]
         runtime["top_dropped_programs"] = [
-            {"hash": h, "draws_lost": n, "stage": (stages.get(h) or {}).get("stage"), "reason": reason_of(h)}
-            for h, n in sorted(drops.items(), key=lambda kv: -kv[1])[:top]
+            {
+                "hash": h,
+                "draws_lost": n,
+                "stage": st.get("stage") if st is not None else None,
+                "reason": "not_in_pack" if st is None else st.get("primary", "packed_no_static_reason"),
+            }
+            for h, n in top_items
+            for st in (stages.get(h),)
         ]
     else:
         runtime["per_program_drop_counts"] = "unavailable: the boot report only has aggregate drop counters; pass --drop-counts to weight programs"
@@ -595,7 +719,8 @@ def main(argv: list[str] | None = None) -> int:
         ap.error("need at least one of --pack-report, --pack, --reflect")
 
     def load(p: Path) -> Any:
-        return json.loads(p.read_text(encoding="utf-8"))
+        with p.open("r", encoding="utf-8") as fh:
+            return json.load(fh)
 
     if a.impact:
         imp = build_impact(
@@ -603,27 +728,28 @@ def main(argv: list[str] | None = None) -> int:
                  reflect=load(a.reflect) if a.reflect else None,
                  pack_toc=read_pack_toc(a.pack) if a.pack else None,
                  mesh_limit=a.mesh_limit_bytes),
-            [load(p) for p in a.impact], a.top)
-        text = json.dumps(imp, indent=1) + chr(10)
+            (load(p) for p in a.impact), a.top)
+        text = json.dumps(imp, indent=1) + "\n"
         if a.json_out:
             a.json_out.write_text(text, encoding="utf-8")
         else:
             sys.stdout.write(text)
         return 0
-    log_lines = None
-    if a.boot_log:
-        with a.boot_log.open("r", encoding="utf-8", errors="replace") as f:
-            log_lines = list(f)
-    census = build_census(
-        pack_report=load(a.pack_report) if a.pack_report else None,
-        reflect=load(a.reflect) if a.reflect else None,
-        pack_toc=read_pack_toc(a.pack) if a.pack else None,
-        boot_report=load(a.boot_report) if a.boot_report else None,
-        boot_log=log_lines,
-        drop_counts=load(a.drop_counts) if a.drop_counts else None,
-        mesh_limit=a.mesh_limit_bytes,
-        top=a.top,
-    )
+    with contextlib.ExitStack() as stack:
+        log_lines = (
+            stack.enter_context(a.boot_log.open("r", encoding="utf-8", errors="replace"))
+            if a.boot_log else None
+        )
+        census = build_census(
+            pack_report=load(a.pack_report) if a.pack_report else None,
+            reflect=load(a.reflect) if a.reflect else None,
+            pack_toc=read_pack_toc(a.pack) if a.pack else None,
+            boot_report=load(a.boot_report) if a.boot_report else None,
+            boot_log=log_lines,
+            drop_counts=load(a.drop_counts) if a.drop_counts else None,
+            mesh_limit=a.mesh_limit_bytes,
+            top=a.top,
+        )
     if a.json_out:
         a.json_out.write_text(json.dumps(census, indent=1) + "\n", encoding="utf-8")
     md = render_markdown(census)

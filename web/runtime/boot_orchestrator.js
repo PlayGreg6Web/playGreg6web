@@ -210,8 +210,10 @@
     }
     if (typeof response.headers === 'object') {
       const lower = name.toLowerCase();
-      for (const [k, v] of Object.entries(response.headers)) {
-        if (String(k).toLowerCase() === lower && v !== null && v !== undefined) {
+      for (const k in response.headers) {
+        if (!Object.prototype.hasOwnProperty.call(response.headers, k)) continue;
+        const v = response.headers[k];
+        if (k.toLowerCase() === lower && v !== null && v !== undefined) {
           return String(v);
         }
       }
@@ -766,13 +768,15 @@
     const src = stats || emptyPreloadStats(DEFAULT_PARALLEL_PRELOAD, DEFAULT_PRELOAD_CONCURRENCY);
     const taskTimingsMs = {};
     if (src.taskTimingsMs && typeof src.taskTimingsMs === 'object') {
-      for (const key of Object.keys(src.taskTimingsMs)) {
+      for (const key in src.taskTimingsMs) {
+        if (!Object.prototype.hasOwnProperty.call(src.taskTimingsMs, key)) continue;
         taskTimingsMs[key] = clampNonNegativeFinite(src.taskTimingsMs[key]);
       }
     }
     const tasks = {};
     if (src.tasks && typeof src.tasks === 'object') {
-      for (const key of Object.keys(src.tasks)) {
+      for (const key in src.tasks) {
+        if (!Object.prototype.hasOwnProperty.call(src.tasks, key)) continue;
         const entry = src.tasks[key];
         if (entry && typeof entry === 'object') {
           tasks[key] = {
@@ -1169,11 +1173,10 @@
     }
 
     const clonedStats = clonePreloadStats(stats);
-    const results = Object.create(null);
+    const plainResults = {};
     for (const [key, val] of resultsMap.entries()) {
-      results[key] = val;
+      plainResults[key] = val;
     }
-    const plainResults = { ...results };
     const compactedSettled = settled.filter(Boolean);
 
     if (fatalError !== null) {
@@ -1269,15 +1272,19 @@
   }
 
   const FILE_URL_RE = /\bfile:\/\/[^\s"'`<>)\]}]+/gi;
-  const URL_USERINFO_RE = /\b((?:https?|wss?|ftp):\/\/)([^\s/@"'`<>]+):([^\s/@"'`<>]*)@/gi;
+  const URL_USERINFO_RE = /\b((?:https?|wss?|ftp):\/\/)([^\s/@"'`<>]+)@/gi;
   const URL_QUERY_RE = /((?:https?|wss?):\/\/[^\s"'`<>?#]+)\?(?!\[REDACTED\])[^\s"'`<>#)\]}]+/gi;
   const AUTH_SCHEME_RE = /\b(Bearer|Basic)\s+(?!\[REDACTED\])[A-Za-z0-9\-._~+/=:]+/gi;
   const SECRET_KV_RE =
     /\b(authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|client[_-]?secret|x-api-key|x-auth-token|cookie|set-cookie|password|passwd|secret|token)(\s*[:=]\s*)(?!(?:(?:Bearer|Basic)\s+)?\[REDACTED\])(?:"[^"]*"|'[^']*'|[^\s,;}\])]+)/gi;
   const WIN_DRIVE_PATH_RE = /(?<![A-Za-z0-9_])[A-Za-z]:(?:\\|\/(?!\/))[^\s"'`<>|*?)\]},;]+/g;
   const WIN_UNC_PATH_RE = /(^|[\s"'`(\[={<,:;])\\\\[^\s\\"'`<>|*?)\]},;]+\\[^\s"'`<>|*?)\]},;]+/g;
+  const FWD_UNC_PATH_RE =
+    /(^|[\s"'`(\[={<,;|])(?<![A-Za-z0-9_:/])\/\/[A-Za-z0-9._-]+\/[^\s/"'`<>)\]},;]+(?:\/[^\s"'`<>)\]},;]+)*/g;
   const POSIX_ABS_PATH_RE =
     /(^|[\s(\[={<,:;`"'])\/(?:home|Users|root|tmp|var|etc|opt|usr|mnt|media|Volumes|private|srv)\/[^\s"'`<>)\]},;]+/g;
+  const TILDE_HOME_PATH_RE =
+    /(^|[\s"'`(\[={<,:;|])~[A-Za-z0-9._-]*(?:\/|\\)[^\s"'`<>)\]},;]+/g;
 
   function sanitizeDiagnosticText(value, maxLen = MAX_DIAGNOSTIC_TEXT_LENGTH) {
     if (value == null) return null;
@@ -1289,7 +1296,9 @@
     text = text.replace(SECRET_KV_RE, '$1$2[REDACTED]');
     text = text.replace(WIN_DRIVE_PATH_RE, '[REDACTED_PATH]');
     text = text.replace(WIN_UNC_PATH_RE, '$1[REDACTED_PATH]');
+    text = text.replace(FWD_UNC_PATH_RE, '$1[REDACTED_PATH]');
     text = text.replace(POSIX_ABS_PATH_RE, '$1[REDACTED_PATH]');
+    text = text.replace(TILDE_HOME_PATH_RE, '$1[REDACTED_PATH]');
     if (text.length > maxLen) {
       return `${text.slice(0, maxLen - 3)}...`;
     }
@@ -1715,10 +1724,27 @@
 
     _cloneStageDurations() {
       const out = {};
-      for (const phase of Object.keys(this._stageDurationsMs)) {
+      for (const phase in this._stageDurationsMs) {
         out[phase] = clampNonNegativeFinite(this._stageDurationsMs[phase]);
       }
       return out;
+    }
+
+    _cloneStageDurationsPairAndSum(currentStageElapsedMs) {
+      const stageDurationsMs = {};
+      const phaseTimingsMs = {};
+      let total = clampNonNegativeFinite(currentStageElapsedMs);
+      for (const phase in this._stageDurationsMs) {
+        const val = clampNonNegativeFinite(this._stageDurationsMs[phase]);
+        stageDurationsMs[phase] = val;
+        phaseTimingsMs[phase] = val;
+        total += val;
+      }
+      return {
+        stageDurationsMs,
+        phaseTimingsMs,
+        totalStageDurationMs: clampNonNegativeFinite(total),
+      };
     }
 
     _resetTimingTelemetry(now = this._readNow()) {
@@ -1737,9 +1763,8 @@
 
     _buildTimingSnapshot(now = this._readNow()) {
       const watchdog = this._evaluateWatchdog(now);
-      const stageDurationsMs = this._cloneStageDurations();
-      const phaseTimingsMs = this._cloneStageDurations();
-      const totalStageDurationMs = sumStageDurations(stageDurationsMs, watchdog.currentStageElapsedMs);
+      const { stageDurationsMs, phaseTimingsMs, totalStageDurationMs } =
+        this._cloneStageDurationsPairAndSum(watchdog.currentStageElapsedMs);
       const totalBootMs = totalStageDurationMs;
       const preloadStats = clonePreloadStats(this._preloadStats);
       const preloadTaskTimingsMs = { ...preloadStats.taskTimingsMs };
@@ -2218,9 +2243,8 @@
       this._stalledStage = null;
       this._stalledMs = 0;
 
-      const stageDurationsMs = this._cloneStageDurations();
-      const phaseTimingsMs = this._cloneStageDurations();
-      const totalBootMs = sumStageDurations(stageDurationsMs, 0);
+      const { stageDurationsMs, phaseTimingsMs, totalStageDurationMs: totalBootMs } =
+        this._cloneStageDurationsPairAndSum(0);
       const parallelPreloadSavedMs = clampNonNegativeFinite(this._preloadStats.parallelPreloadSavedMs);
       const serialEstimateMs = clampNonNegativeFinite(this._preloadStats.serialEstimateMs);
       const parallelWallMs = clampNonNegativeFinite(this._preloadStats.parallelWallMs);
@@ -2255,8 +2279,11 @@
         ...(detail && typeof detail === 'object' ? detail : {}),
       };
       invokeQuiet(this._onPhaseChange, event);
-      // Never pass raw binary preload bundles into the splash overlay DOM controller.
-      this._pushOverlay({ phase: nextPhase, ...event, bundle: null });
+      // Never pass raw binary preload bundles into the splash overlay DOM controller,
+      // and never push updates to an already-destroyed overlay.
+      if (nextPhase !== BOOT_PHASE.DESTROYED) {
+        this._pushOverlay({ phase: nextPhase, ...event, bundle: null });
+      }
     }
 
     _pushOverlay(payload) {
@@ -2983,16 +3010,21 @@
 
       const token = ++this._sessionToken;
       const linked = linkSignal(outerSignal);
+      const unlink = linked.unlink;
       this._controller = linked.controller;
-      this._abortUnlink = linked.unlink;
+      this._abortUnlink = unlink;
       const signal = this._controller.signal;
 
       const promise = this._startInternal(signal, token).finally(() => {
         if (this._startPromise === promise) {
           this._startPromise = null;
         }
-        if (typeof this._abortUnlink === 'function') {
-          this._abortUnlink();
+        try {
+          unlink();
+        } catch {
+          // Ignore unlink errors.
+        }
+        if (this._abortUnlink === unlink) {
           this._abortUnlink = null;
         }
       });
@@ -3092,6 +3124,13 @@
           } finally {
             this._discardPgimHandoffChannel();
           }
+          if (this._destroyed) {
+            this.releasePreloadBuffers();
+            return { ok: false, destroyed: true, phase: BOOT_PHASE.DESTROYED, bootMode: this._bootMode };
+          }
+          if (token !== this._sessionToken) {
+            return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
+          }
           if (this._releasePreloadBuffers && this._onLaunchRuntime) {
             this.releasePreloadBuffers();
           }
@@ -3126,6 +3165,13 @@
           bootTracer: this._bootTracer,
         };
         await invokeQuietAsync(this._onFallbackSmokeDemo, fallbackPayload);
+        if (this._destroyed) {
+          this.releasePreloadBuffers();
+          return { ok: false, destroyed: true, phase: BOOT_PHASE.DESTROYED, bootMode: this._bootMode };
+        }
+        if (token !== this._sessionToken) {
+          return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
+        }
         if (this._releasePreloadBuffers && this._onFallbackSmokeDemo) {
           this.releasePreloadBuffers();
         }
@@ -3353,6 +3399,8 @@
       this._firstPresentSource = null;
       this._aborted = false;
       this._pgimLoadMarked = false;
+      this._activeStartStreamConfig = null;
+      this._statusResponseHasHeaders = false;
       this._resetTimingTelemetry();
       return {
         ok: true,
@@ -3372,6 +3420,7 @@
       this._destroyed = true;
       this._sessionToken += 1;
       this._startPromise = null;
+      this._activeStartStreamConfig = null;
       this.releasePreloadBuffers();
       try {
         if (this._controller && typeof this._controller.abort === 'function' && !this._controller.signal.aborted) {

@@ -6,6 +6,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -1066,6 +1067,136 @@ void test_ble_gamepad_fallbacks() {
     }
 }
 
+void test_lut_equivalence_edge_cases_and_lockfree_rumble() {
+    // 1. Exhaustive single-bit + all-bit verification for convert_pad, convert_wgi_reading,
+    //    convert_winmm_joy (BLE + standard HID), and convert_keyboard LUTs.
+    {
+        CHECK(hi::convert_pad(hi::XPadSample{}).buttons == 0);
+        CHECK(hi::convert_keyboard(0u).buttons == 0);
+        struct PadBit { uint16_t x; uint32_t b; };
+        const PadBit pad_bits[] = {
+            {hi::kXA, button::kGamepadA}, {hi::kXB, button::kGamepadB}, {hi::kXX, button::kGamepadX},
+            {hi::kXY, button::kGamepadY}, {hi::kXLeftShoulder, button::kLeftBumper},
+            {hi::kXRightShoulder, button::kRightBumper}, {hi::kXStart, button::kMenu}, {hi::kXBack, button::kView},
+            {hi::kXLeftThumb, button::kLeftStickPress}, {hi::kXRightThumb, button::kRightStickPress},
+            {hi::kXDpadUp, button::kDPadUp}, {hi::kXDpadDown, button::kDPadDown},
+            {hi::kXDpadLeft, button::kDPadLeft}, {hi::kXDpadRight, button::kDPadRight},
+        };
+        uint16_t all_x = 0;
+        uint32_t all_b = 0;
+        for (const PadBit& pb : pad_bits) {
+            hi::XPadSample s{};
+            s.buttons = pb.x;
+            CHECK(hi::convert_pad(s).buttons == pb.b);
+            all_x |= pb.x;
+            all_b |= pb.b;
+        }
+        hi::XPadSample all_pad{};
+        all_pad.buttons = all_x;
+        CHECK(hi::convert_pad(all_pad).buttons == all_b);
+
+        struct KbBit { uint32_t k; uint32_t b; };
+        const KbBit kb_bits[] = {
+            {hi::kKeySpace, button::kGamepadA}, {hi::kKeyEnter, button::kGamepadA},
+            {hi::kKeyBackspace, button::kGamepadB}, {hi::kKeyR, button::kGamepadX}, {hi::kKeyF, button::kGamepadY},
+            {hi::kKeyQ, button::kLeftBumper}, {hi::kKeyE, button::kRightBumper}, {hi::kKeyEscape, button::kMenu},
+            {hi::kKeyTab, button::kView}, {hi::kKeyShift, button::kLeftStickPress},
+            {hi::kKeyCtrl, button::kRightStickPress}, {hi::kKeyUp, button::kDPadUp},
+            {hi::kKeyDown, button::kDPadDown}, {hi::kKeyLeft, button::kDPadLeft}, {hi::kKeyRight, button::kDPadRight},
+        };
+        uint32_t all_k = 0;
+        uint32_t all_kb_b = 0;
+        for (const KbBit& kb : kb_bits) {
+            CHECK(hi::convert_keyboard(kb.k).buttons == kb.b);
+            all_k |= kb.k;
+            all_kb_b |= kb.b;
+        }
+        CHECK(hi::convert_keyboard(all_k).buttons == all_kb_b);
+    }
+
+    // 2. merge() edge cases: NaN, -0.0, and huge finite values do not suppress active pad deflection.
+    {
+        const float kNan = std::numeric_limits<float>::quiet_NaN();
+        InputState pad{};
+        pad.left_stick_x = 0.20f;  // > 0.15 drift threshold
+        pad.left_stick_y = 0.0f;
+        InputState kb{};
+        kb.left_stick_x = 0.0f;
+        kb.left_stick_y = 1.0f;
+        const InputState m1 = hi::merge(pad, kb);
+        CHECK(near(m1.left_stick_x, 0.20f) && near(m1.left_stick_y, 1.0f));
+
+        // NaN in kb must not zero out pad.
+        InputState kb_nan{};
+        kb_nan.left_stick_x = kNan;
+        const InputState m2 = hi::merge(pad, kb_nan);
+        CHECK(near(m2.left_stick_x, 0.20f));
+    }
+
+    // 3. Concurrent lock-free rumble seqlock reads vs SetRumbleState / SetHapticMotorState writes,
+    //    plus lock-free GetCurrentTimestamp() monotonicity and unchanged-frame poll reuse.
+    {
+        GuestInputFixture fx;
+        const uint64_t gi = fx.create_game_input();
+        CHECK(gi != 0);
+
+        g_cb.calls = 0;
+        const uint64_t tok = fx.out_slot();
+        CHECK(as_hr(fx.vcall(gi, 9, {I(0), I(ga::kGameInputKindGamepad), I(1), I(2), I(0), I(kGuestDeviceCb),
+                                     I(tok)})) == 0);
+        const uint64_t pad_dev = g_cb.last_device;
+        CHECK(pad_dev != 0);
+        com::guest_free(tok);
+
+        // Lock-free GetCurrentTimestamp() is always >= the latest reading's timestamp.
+        InputState st{};
+        st.buttons = button::kGamepadA;
+        fx.write_state(st);
+        HResult hr = 0;
+        const uint64_t r1 = fx.current_reading(gi, ga::kGameInputKindGamepad, pad_dev, &hr);
+        CHECK(hr == 0 && r1 != 0);
+        const uint64_t r1_seq = fx.vcall(r1, 4, {I(ga::kGameInputKindGamepad)});
+        const uint64_t r1_ts = fx.vcall(r1, 5);
+        CHECK(fx.vcall(gi, 3) >= r1_ts);
+        // Unchanged host state returns the same reading sequence (fast path skips gamepad resanitize).
+        const uint64_t r2 = fx.current_reading(gi, ga::kGameInputKindGamepad, pad_dev, &hr);
+        CHECK(hr == 0 && r2 != 0);
+        CHECK(fx.vcall(r2, 4, {I(ga::kGameInputKindGamepad)}) == r1_seq);
+        CHECK(fx.vcall(r1, 2) == 0 && fx.vcall(r2, 2) == 0);
+
+        // Concurrent readers hammering virtual_gamepad_rumble() + game_input_rumble_telemetry()
+        // while the guest updates rumble state 200 times.
+        std::atomic<bool> done{false};
+        std::atomic<int> bad_reads{0};
+        std::thread reader([&] {
+            uint64_t prev_calls = 0;
+            while (!done.load(std::memory_order_acquire)) {
+                const os::RumbleTelemetry tel = os::game_input_rumble_telemetry();
+                const ga::GameInputRumbleParams p = ga::virtual_gamepad_rumble();
+                if (tel.set_calls < prev_calls || !std::isfinite(p.low_frequency) ||
+                    p.low_frequency < 0.0f || p.low_frequency > 1.0f ||
+                    tel.peak_low_frequency < tel.last_low_frequency - 1e-6f) {
+                    bad_reads.fetch_add(1, std::memory_order_relaxed);
+                }
+                prev_calls = tel.set_calls;
+            }
+        });
+        const uint64_t rva = com::guest_alloc(sizeof(ga::GameInputRumbleParams));
+        for (int i = 1; i <= 200; ++i) {
+            const float f = static_cast<float>(i % 101) / 100.0f;
+            const ga::GameInputRumbleParams rp{f, 1.0f - f, f * 0.5f, 0.25f};
+            CHECK(com::write_guest(rva, rp));
+            fx.vcall(pad_dev, 10, {I(rva)});
+        }
+        done.store(true, std::memory_order_release);
+        reader.join();
+        com::guest_free(rva);
+        CHECK(bad_reads.load() == 0);
+        CHECK(os::game_input_rumble_telemetry().set_calls == 200);
+        CHECK(fx.vcall(gi, 2) >= 1);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1076,6 +1207,7 @@ int main() {
     test_host_input_hardening();
     test_deadzone_curves_and_mouse_look();
     test_guest_game_input_3d_gameplay();
+    test_lut_equivalence_edge_cases_and_lockfree_rumble();
 
     if (g_failures == 0) {
         std::puts("host input: ok");

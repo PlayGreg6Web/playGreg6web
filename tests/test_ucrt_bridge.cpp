@@ -16,9 +16,11 @@
 #include <vector>
 
 #include "os/guest_heap.h"
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/ucrt_bridge.h"
 #include "os/ucrt_ext.h"
+#include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
 
@@ -795,7 +797,312 @@ void test_time_and_utility() {
 }
 
 // ---------------------------------------------------------------------------
-// 8. Buffered VirtualFile I/O, cached _wstat64, stack-buffered format/scan, and concurrency
+// 8. Browser Wasm64 guest_window ([16 GiB, 40 GiB)): strto* / wcstoul endptr & strtok*
+// ---------------------------------------------------------------------------
+
+void test_guest_window_strto_and_strtok() {
+    namespace gw = playgta6::os::guest_window;
+    using playgta6::os::PageProtect;
+    using playgta6::os::kMemCommit;
+    using playgta6::os::kMemReserve;
+
+    constexpr uint64_t k64K = gw::kSlotBytes;
+    constexpr uint64_t kWin = gw::kWindowBase;
+
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+
+    playgta6::os::VirtualMemoryArena& arena = *get_vmem_arena();
+    const uint64_t backing_va =
+        arena.virtual_alloc(0, 8 * k64K, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+    CHECK(backing_va != 0);
+    uint8_t* backing_host = backing_va != 0 ? arena.translate(backing_va) : nullptr;
+    CHECK(backing_host != nullptr);
+    if (backing_host == nullptr) {
+        gw::reset_for_testing();
+        return;
+    }
+    auto page = [&](size_t idx) -> uint8_t* { return backing_host + idx * k64K; };
+
+    // Slot 0 -> page 0, Slot 1 -> page 1 (contiguous with slot 0), Slot 2 -> page 5 (non-adjacent!).
+    CHECK(gw::map_slot(kWin + 0 * k64K, page(0)));
+    CHECK(gw::map_slot(kWin + 1 * k64K, page(1)));
+    CHECK(gw::map_slot(kWin + 2 * k64K, page(5)));
+
+    auto write_cstr = [&](uint64_t va, const char* s) -> const char* {
+        CHECK(gw::copy_to_guest(va, s, std::strlen(s) + 1));
+        return static_cast<const char*>(gw::translate(va));
+    };
+    auto ptr_va = [](const void* p) -> uint64_t {
+        return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(p));
+    };
+
+    // 1. All 9 strto* / wcstoul shims store the exact canonical [16 GiB, 40 GiB) guest VA in *endptr.
+    {
+        const uint64_t va = kWin + 0x100;
+        char* end = nullptr;
+
+        const char* p = write_cstr(va, "2.5e2,tail");
+        CHECK(std::fabs(pg6_crt_strtod(p, &end) - 250.0) < 1e-9);
+        CHECK(ptr_va(end) == va + 5);
+        CHECK(gw::in_window(ptr_va(end)));
+        CHECK(std::fabs(pg6_crt_strtod(p, nullptr) - 250.0) < 1e-9);
+
+        p = write_cstr(va, "1.25f");
+        CHECK(std::fabs(pg6_crt_strtof(p, &end) - 1.25f) < 1e-6f);
+        CHECK(ptr_va(end) == va + 4);
+        CHECK(std::fabs(pg6_crt_strtof(p, nullptr) - 1.25f) < 1e-6f);
+
+        p = write_cstr(va, "-1234xyz");
+        CHECK(pg6_crt_strtol(p, &end, 10) == -1234);
+        CHECK(ptr_va(end) == va + 5);
+        CHECK(pg6_crt_strtol(p, nullptr, 10) == -1234);
+
+        p = write_cstr(va, "-9223372036854775807!");
+        CHECK(pg6_crt_strtoll(p, &end, 10) == -9223372036854775807LL);
+        CHECK(ptr_va(end) == va + 20);
+        CHECK(pg6_crt_strtoll(p, nullptr, 10) == -9223372036854775807LL);
+
+        p = write_cstr(va, "0xDEADBEEF!");
+        CHECK(pg6_crt_strtoul(p, &end, 16) == 0xDEADBEEFu);
+        CHECK(ptr_va(end) == va + 10);
+        CHECK(pg6_crt_strtoul(p, nullptr, 16) == 0xDEADBEEFu);
+
+        p = write_cstr(va, "18446744073709551615!");
+        CHECK(pg6_crt_strtoull(p, &end, 10) == 18446744073709551615ULL);
+        CHECK(ptr_va(end) == va + 20);
+        CHECK(pg6_crt_strtoull(p, nullptr, 10) == 18446744073709551615ULL);
+
+        p = write_cstr(va, "-10000000000!");
+        CHECK(pg6_crt_strtoi64(p, &end, 10) == -10000000000LL);
+        CHECK(ptr_va(end) == va + 12);
+
+        p = write_cstr(va, "10000000000!");
+        CHECK(pg6_crt_strtoui64(p, &end, 10) == 10000000000ULL);
+        CHECK(ptr_va(end) == va + 11);
+
+        // Wide wcstoul (short stack path and >128-unit heap path).
+        const uint64_t wva = kWin + 0x400;
+        const auto wshort = u16_lit("4294967295!");
+        CHECK(gw::copy_to_guest(wva, wshort.data(), wshort.size() * sizeof(uint16_t)));
+        uint16_t* wend = nullptr;
+        const auto* wp = static_cast<const uint16_t*>(gw::translate(wva));
+        CHECK(pg6_crt_wcstoul(wp, &wend, 10) == 4294967295u);
+        CHECK(ptr_va(wend) == wva + 10 * sizeof(uint16_t));
+        CHECK(pg6_crt_wcstoul(wp, nullptr, 10) == 4294967295u);
+
+        std::string long_ascii(140, ' ');
+        long_ascii += "0x1234?";
+        const auto wlong = u16_lit(long_ascii.c_str());
+        CHECK(gw::copy_to_guest(wva, wlong.data(), wlong.size() * sizeof(uint16_t)));
+        wend = nullptr;
+        CHECK(pg6_crt_wcstoul(wp, &wend, 16) == 0x1234u);
+        CHECK(ptr_va(wend) == wva + 146 * sizeof(uint16_t));
+
+        // Edge cases: empty, non-numeric, bare '-', overflow / ERANGE, null input, slot-end NUL.
+        p = write_cstr(va, "");
+        CHECK(pg6_crt_strtoul(p, &end, 10) == 0u && ptr_va(end) == va);
+
+        p = write_cstr(va, "abc");
+        CHECK(pg6_crt_strtoul(p, &end, 10) == 0u && ptr_va(end) == va);
+        CHECK(pg6_crt_strtol(p, &end, 10) == 0 && ptr_va(end) == va);
+        CHECK(pg6_crt_strtod(p, &end) == 0.0 && ptr_va(end) == va);
+
+        p = write_cstr(va, "  -abc");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(p, &end, 10) == 0u);
+        CHECK(*pg6_crt_errno() == 0);
+        CHECK(ptr_va(end) == va);
+
+        p = write_cstr(va, "-");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(p, &end, 10) == 0u);
+        CHECK(*pg6_crt_errno() == 0);
+        CHECK(ptr_va(end) == va);
+
+        p = write_cstr(va, "-1!");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(p, &end, 10) == UINT32_MAX);
+        CHECK(*pg6_crt_errno() == 0);
+        CHECK(ptr_va(end) == va + 2);
+
+        p = write_cstr(va, "4294967296!");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(p, &end, 10) == UINT32_MAX);
+        CHECK(*pg6_crt_errno() == PG6_CRT_ERANGE);
+        CHECK(ptr_va(end) == va + 10);
+
+        p = write_cstr(va, "-4294967296!");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(p, &end, 10) == UINT32_MAX);
+        CHECK(*pg6_crt_errno() == PG6_CRT_ERANGE);
+        CHECK(ptr_va(end) == va + 11);
+
+        p = write_cstr(va, "4294967296!");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtol(p, &end, 10) == INT32_MAX);
+        CHECK(*pg6_crt_errno() == PG6_CRT_ERANGE);
+        CHECK(ptr_va(end) == va + 10);
+
+        p = write_cstr(va, "-4294967296!");
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtol(p, &end, 10) == INT32_MIN);
+        CHECK(*pg6_crt_errno() == PG6_CRT_ERANGE);
+        CHECK(ptr_va(end) == va + 11);
+
+        end = reinterpret_cast<char*>(static_cast<uintptr_t>(va));
+        pg6_crt_set_errno(0);
+        CHECK(pg6_crt_strtoul(nullptr, &end, 10) == 0u);
+        CHECK(*pg6_crt_errno() == PG6_CRT_EINVAL && end == nullptr);
+
+        // String whose NUL terminator sits at the final byte of slot 0 (offset 0xFFFF).
+        const uint64_t tail_va = kWin + k64K - 3;
+        p = write_cstr(tail_va, "42");
+        CHECK(pg6_crt_strtoul(p, &end, 10) == 42u);
+        CHECK(ptr_va(end) == kWin + k64K - 1);
+    }
+
+    // 2. Repeated guest loop parsing `while (p < buf_end) { v = strtoul(p, &end, 10); p = end; }`
+    //    (the exact pattern that spun forever when *endptr received a < 16 GiB host pointer).
+    {
+        const char* list = "10 20 30 40 50";
+        const uint64_t list_va = kWin + 0x800;
+        const uint64_t list_end = list_va + std::strlen(list);
+        CHECK(gw::copy_to_guest(list_va, list, std::strlen(list) + 1));
+
+        uint64_t cur_va = list_va;
+        uint32_t sum = 0;
+        int iters = 0;
+        while (cur_va < list_end && iters < 16) {
+            char* end = nullptr;
+            const auto* host_p = static_cast<const char*>(gw::translate(cur_va));
+            sum += pg6_crt_strtoul(host_p, &end, 10);
+            const uint64_t next_va = ptr_va(end);
+            CHECK(next_va > cur_va && next_va <= list_end);
+            cur_va = next_va;
+            ++iters;
+        }
+        CHECK(iters == 5);
+        CHECK(sum == 150u);
+        CHECK(cur_va == list_end);
+    }
+
+    // 3. strtok_s across a non-contiguous 64 KiB guest_window slot boundary + slot relocation.
+    {
+        // Slot 1 -> page 1, Slot 2 -> page 5 (non-adjacent).
+        // Place ",,ab,cdEF,gh;ij," at slot2_base - 6 so:
+        //   slot 1 [0xFFFA..0xFFFF]: ",,ab,c"
+        //   slot 2 [0x0000..0x000A]: "dEF,gh;ij,\0"
+        // Token "cdEF" straddles the non-contiguous 64 KiB boundary!
+        const char initial[] = ",,ab,cdEF,gh;ij,";
+        const uint64_t start_va = kWin + 2 * k64K - 6;
+        CHECK(gw::copy_to_guest(start_va, initial, sizeof(initial)));
+
+        // Clear write marks on slots 1 and 2 so we verify copy_to_guest marks both when writing NUL.
+        std::vector<uint64_t> cleared;
+        CHECK(gw::take_written(kWin + 1 * k64K, 2 * k64K, &cleared));
+        CHECK(!gw::write_marked(kWin + 1 * k64K));
+        CHECK(!gw::write_marked(kWin + 2 * k64K));
+
+        auto read_guest_cstr = [&](uint64_t va) -> std::string {
+            std::string s;
+            for (size_t i = 0; i < 64; ++i) {
+                uint8_t b = 0;
+                if (!gw::copy_from_guest(&b, va + i, 1) || b == 0) {
+                    break;
+                }
+                s.push_back(static_cast<char>(b));
+            }
+            return s;
+        };
+
+        char* ctx = nullptr;
+        char* tok1 = pg6_crt_strtok_s(static_cast<char*>(gw::translate(start_va)), ",;", &ctx);
+        CHECK(tok1 != nullptr);
+        CHECK(gw::guest_address(tok1) == start_va + 2);
+        CHECK(ptr_va(ctx) == start_va + 5);
+        CHECK(read_guest_cstr(gw::guest_address(tok1)) == "ab");
+        CHECK(gw::write_marked(kWin + 1 * k64K));
+
+        // Token 2 ("cdEF") crosses from slot 1 (page 1) into slot 2 (page 5).
+        char* tok2 = pg6_crt_strtok_s(nullptr, ",;", &ctx);
+        CHECK(tok2 != nullptr);
+        CHECK(gw::guest_address(tok2) == start_va + 5);
+        CHECK(ptr_va(ctx) == start_va + 10);
+        CHECK(read_guest_cstr(gw::guest_address(tok2)) == "cdEF");
+        CHECK(gw::write_marked(kWin + 2 * k64K));
+
+        // Relocate slot 2 from page 5 to page 6 between strtok_s calls!
+        std::memcpy(page(6), page(5), k64K);
+        std::memset(page(5), 0xCC, k64K);
+        CHECK(gw::map_slot(kWin + 2 * k64K, page(6)));
+
+        char* tok3 = pg6_crt_strtok_s(nullptr, ",;", &ctx);
+        CHECK(tok3 != nullptr);
+        CHECK(gw::guest_address(tok3) == start_va + 10);
+        CHECK(ptr_va(ctx) == start_va + 13);
+        CHECK(read_guest_cstr(gw::guest_address(tok3)) == "gh");
+
+        char* tok4 = pg6_crt_strtok_s(nullptr, ",;", &ctx);
+        CHECK(tok4 != nullptr);
+        CHECK(gw::guest_address(tok4) == start_va + 13);
+        CHECK(ptr_va(ctx) == start_va + 16);
+        CHECK(read_guest_cstr(gw::guest_address(tok4)) == "ij");
+
+        // Trailing NUL reached -> returns nullptr and *context points at the NUL VA.
+        CHECK(pg6_crt_strtok_s(nullptr, ",;", &ctx) == nullptr);
+        CHECK(ptr_va(ctx) == start_va + 16);
+        CHECK(pg6_crt_strtok_s(nullptr, ",;", &ctx) == nullptr);
+        CHECK(ptr_va(ctx) == start_va + 16);
+    }
+
+    // 4. strtok (per-thread g_strtok_state) across the non-contiguous 64 KiB slot boundary + relocation.
+    {
+        CHECK(gw::map_slot(kWin + 2 * k64K, page(5)));
+        const char initial[] = ";;x1/y234/z5";
+        const uint64_t start_va = kWin + 2 * k64K - 7;
+        // slot 1 [0xFFF9..0xFFFF]: ";;x1/y2"
+        // slot 2 [0x0000..0x0005]: "34/z5\0"
+        CHECK(gw::copy_to_guest(start_va, initial, sizeof(initial)));
+
+        auto read_guest_cstr = [&](uint64_t va) -> std::string {
+            std::string s;
+            for (size_t i = 0; i < 64; ++i) {
+                uint8_t b = 0;
+                if (!gw::copy_from_guest(&b, va + i, 1) || b == 0) {
+                    break;
+                }
+                s.push_back(static_cast<char>(b));
+            }
+            return s;
+        };
+
+        char* t1 = pg6_crt_strtok(static_cast<char*>(gw::translate(start_va)), ";/");
+        CHECK(t1 != nullptr && gw::guest_address(t1) == start_va + 2);
+        CHECK(read_guest_cstr(gw::guest_address(t1)) == "x1");
+
+        char* t2 = pg6_crt_strtok(nullptr, ";/");
+        CHECK(t2 != nullptr && gw::guest_address(t2) == start_va + 5);
+        CHECK(read_guest_cstr(gw::guest_address(t2)) == "y234");
+
+        // Relocate slot 2 before reading the final token via per-thread g_strtok_state.
+        std::memcpy(page(7), page(5), k64K);
+        std::memset(page(5), 0xDD, k64K);
+        CHECK(gw::map_slot(kWin + 2 * k64K, page(7)));
+
+        char* t3 = pg6_crt_strtok(nullptr, ";/");
+        CHECK(t3 != nullptr && gw::guest_address(t3) == start_va + 10);
+        CHECK(read_guest_cstr(gw::guest_address(t3)) == "z5");
+
+        CHECK(pg6_crt_strtok(nullptr, ";/") == nullptr);
+    }
+
+    gw::reset_for_testing();
+    arena.release(backing_va);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Buffered VirtualFile I/O, cached _wstat64, stack-buffered format/scan, and concurrency
 // ---------------------------------------------------------------------------
 
 void test_buffered_virtual_file_and_concurrency() {
@@ -1060,6 +1367,7 @@ int main() {
     test_stdio();
     test_sandboxed_stdio_and_fs();
     test_time_and_utility();
+    test_guest_window_strto_and_strtok();
     test_buffered_virtual_file_and_concurrency();
 
     if (g_failures != 0) {

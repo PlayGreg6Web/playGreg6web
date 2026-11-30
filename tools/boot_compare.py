@@ -31,6 +31,18 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import boot_summary as bs  # noqa: E402
 
 SPLIT_KEYS = ("encode", "bind_groups", "textures", "events", "other")
+_DRAWS_RE = re.compile(r"(\d+)-(\d+|inf)")
+_WINDOW_NAME_RE = re.compile(r"t(\d+)")
+_HOST_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:Users|home)/[^/\s]+)[^\s\"'|,;)]*"
+)
+
+
+def _sanitize_text(text: str) -> str:
+    """Strip local host paths and usernames from diagnostic outputs."""
+    if "\\" in text or ":/" in text or "/Users/" in text or "/home/" in text:
+        return _HOST_PATH_RE.sub("<path>", text)
+    return text
 
 
 def _n(v: Any) -> float:
@@ -41,8 +53,22 @@ def _d(v: Any) -> dict[str, Any]:
     return bs._d(v)
 
 
+def _is_num(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _percentile_sorted(sorted_vals: list[float], q: float) -> float:
+    n = len(sorted_vals)
+    if not n:
+        return 0.0
+    k = (n - 1) * q
+    lo = int(k)
+    hi = lo + 1 if lo + 1 < n else n - 1
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
 def parse_draws(text: str) -> tuple[int, int]:
-    m = re.fullmatch(r"(\d+)-(\d+|inf)", text.strip())
+    m = _DRAWS_RE.fullmatch(text.strip())
     if not m:
         raise ValueError(f"--draws wants LO-HI (e.g. 100-999), got {text!r}")
     lo, hi = int(m.group(1)), (10 ** 12 if m.group(2) == "inf" else int(m.group(2)))
@@ -53,17 +79,31 @@ def parse_draws(text: str) -> tuple[int, int]:
 
 def frame_ms(report: dict[str, Any], lo: int, hi: int, cutoff_ms: float | None) -> list[float] | None:
     """ms between each present and the one before it, for presents with lo..hi draws (None: no usable samples)."""
-    s = [x for x in report.get("present_samples") or [] if isinstance(x, dict)]
+    raw = report.get("present_samples")
+    if not raw:
+        return None
     total = _n(report.get("present_samples_total"))
-    if len(s) < 2 or any("draws" not in x or "wall_ms" not in x for x in s) or (total and len(s) < 0.9 * total):
-        return None  # browser reports keep sparse samples: no per-frame series
     out: list[float] = []
-    for prev, cur in zip(s, s[1:]):
-        w = _n(cur["wall_ms"])
-        if cutoff_ms is not None and w > cutoff_ms:
-            break
-        if lo <= _n(cur["draws"]) <= hi and w > _n(prev["wall_ms"]):
-            out.append(w - _n(prev["wall_ms"]))
+    n_dict = 0
+    prev_w: float | None = None
+    past_cutoff = False
+    for x in raw:
+        if not isinstance(x, dict):
+            continue
+        if "draws" not in x or "wall_ms" not in x:
+            return None
+        n_dict += 1
+        if past_cutoff:
+            continue
+        w = _n(x["wall_ms"])
+        if prev_w is not None:
+            if cutoff_ms is not None and w > cutoff_ms:
+                past_cutoff = True
+            elif lo <= _n(x["draws"]) <= hi and w > prev_w:
+                out.append(w - prev_w)
+        prev_w = w
+    if n_dict < 2 or (total and n_dict < 0.9 * total):
+        return None  # browser reports keep sparse samples: no per-frame series
     return out
 
 
@@ -76,18 +116,48 @@ def _bucket_name(lo: int, hi: int) -> str:
 def _merge(rows: list[dict[str, Any]]) -> dict[str, float]:
     """Frame-weighted mean of the executor / flush / gpu fields of several frame_breakdown rows (a field
     that no row reports, e.g. the executor split in older reports, is left out)."""
-    frames = sum(_n(r.get("frames")) for r in rows)
+    frames = 0.0
+    w_exec = f_exec = 0.0
+    w_flush = f_flush = 0.0
+    w_gpu = f_gpu = 0.0
+    w_split = [0.0] * len(SPLIT_KEYS)
+    f_split = [0.0] * len(SPLIT_KEYS)
+    for r in rows:
+        fr = _n(r.get("frames"))
+        frames += fr
+        ev = r.get("executor_ms")
+        if _is_num(ev):
+            w_exec += float(ev) * fr
+            f_exec += fr
+        spans = r.get("spans_ms")
+        if isinstance(spans, dict):
+            fv = spans.get("d3d_flush")
+            if _is_num(fv):
+                w_flush += float(fv) * fr
+                f_flush += fr
+        gv = r.get("gpu_ms")
+        if _is_num(gv):
+            w_gpu += float(gv) * fr
+            f_gpu += fr
+        es = r.get("executor_split_ms")
+        if isinstance(es, dict):
+            for idx, k in enumerate(SPLIT_KEYS):
+                sv = es.get(k)
+                if _is_num(sv):
+                    w_split[idx] += float(sv) * fr
+                    f_split[idx] += fr
     if not frames:
         return {}
-    fields = {"executor": lambda r: r.get("executor_ms"), "flush": lambda r: _d(r.get("spans_ms")).get("d3d_flush"),
-              "gpu": lambda r: r.get("gpu_ms")}
-    for k in SPLIT_KEYS:
-        fields[f"split_{k}"] = lambda r, k=k: _d(r.get("executor_split_ms")).get(k)
-    out = {"frames": frames}
-    for name, get in fields.items():
-        have = [r for r in rows if isinstance(get(r), (int, float)) and not isinstance(get(r), bool)]
-        if have:
-            out[name] = sum(_n(get(r)) * _n(r.get("frames")) for r in have) / sum(_n(r.get("frames")) for r in have)
+    out: dict[str, float] = {"frames": frames}
+    if f_exec:
+        out["executor"] = w_exec / f_exec
+    if f_flush:
+        out["flush"] = w_flush / f_flush
+    if f_gpu:
+        out["gpu"] = w_gpu / f_gpu
+    for idx, k in enumerate(SPLIT_KEYS):
+        if f_split[idx]:
+            out[f"split_{k}"] = w_split[idx] / f_split[idx]
     return out
 
 
@@ -97,22 +167,29 @@ def breakdown(report: dict[str, Any], lo: int, hi: int, cutoff_ms: float | None)
     if not fb:
         return {}, "no frame_breakdown"
     if cutoff_ms is None:
-        phases = {p.get("name"): p for p in fb.get("phases") or [] if isinstance(p, dict)}
+        phases = {p.get("name"): p for p in fb.get("phases") or () if isinstance(p, dict)}
         name = _bucket_name(lo, hi)
         if name in phases:
             return _merge([phases[name]]), f"{name}, whole run"
         return _merge([phases["all"]]) if "all" in phases else {}, "all draws, whole run"
     width = _n(fb.get("window_ms")) or 5000.0
     wins = []
-    for w in fb.get("windows") or []:
-        m = re.fullmatch(r"t(\d+)", str(_d(w).get("name")))
-        if m and int(m.group(1)) + width <= cutoff_ms:
-            wins.append((int(m.group(1)) + width, w))
+    covered = 0.0
+    win_match = _WINDOW_NAME_RE.fullmatch
+    for w in fb.get("windows") or ():
+        if not isinstance(w, dict):
+            continue
+        m = win_match(str(w.get("name")))
+        if m:
+            end = int(m.group(1)) + width
+            if end <= cutoff_ms:
+                wins.append(w)
+                if end > covered:
+                    covered = end
     if not wins:
         return {}, "no window inside the cutoff"
-    covered = max(end for end, _ in wins)
     note = "" if covered >= cutoff_ms - width else f" (windows end at {covered / 1000:.0f}s)"
-    return _merge([w for _, w in wins]), f"all draws, windows to {cutoff_ms / 1000:.0f}s{note}"
+    return _merge(wins), f"all draws, windows to {cutoff_ms / 1000:.0f}s{note}"
 
 
 def error_split(report: dict[str, Any]) -> tuple[float, float | None, float]:
@@ -141,7 +218,7 @@ def report_file(path: str | Path) -> Path:
 
 def label_of(path: str | Path) -> str:
     p = Path(path)
-    return p.name if p.is_dir() else p.parent.name
+    return _sanitize_text(p.name if p.is_dir() else p.parent.name)
 
 
 def analyze(runs: list[tuple[str, Path, dict[str, Any]]], lo: int, hi: int, first_s: float | None) -> list[dict[str, Any]]:
@@ -154,7 +231,7 @@ def analyze(runs: list[tuple[str, Path, dict[str, Any]]], lo: int, hi: int, firs
         lock = _d(rep.get("boot_lock"))
         pc_ns, presents = _n(_d(rep.get("gpu_work")).get("flush_precollect_ns")), _n(rep.get("present_samples_total"))
         out.append({
-            "label": label, "elapsed_s": _n(rep.get("elapsed_ms")) / 1000,
+            "label": _sanitize_text(label), "elapsed_s": _n(rep.get("elapsed_ms")) / 1000,
             "frames": frames, "bd": bd, "basis": basis, "root": root, "follow": follow, "lost": lost,
             "precollect": pc_ns / 1e6 / presents if pc_ns and presents else None,
             "lock": lock, "span": span_ms(path, rep), "suspect": [],
@@ -162,8 +239,12 @@ def analyze(runs: list[tuple[str, Path, dict[str, Any]]], lo: int, hi: int, firs
     for i, r in enumerate(out):
         if r["lock"].get("enabled") is False:
             r["suspect"].append("boot lock off")
+        r_span = r["span"]
+        if r_span is None:
+            continue
+        r0, r1 = r_span
         for j, o in enumerate(out):
-            if i != j and r["span"] and o["span"] and r["span"][0] < o["span"][1] and o["span"][0] < r["span"][1]:
+            if i != j and o["span"] and r0 < o["span"][1] and o["span"][0] < r1:
                 r["suspect"].append(f"overlaps {o['label']}")
     return out
 
@@ -176,15 +257,21 @@ def table(results: list[dict[str, Any]]) -> list[tuple[str, list[str]]]:
     def col(get, digits=1):
         return [_f(get(r), digits) for r in results]
 
-    def fr(r, fn):
-        return fn(r["frames"]) if r["frames"] else None
+    frame_stats: list[tuple[float | None, float | None, float | None]] = []
+    for r in results:
+        fr = r["frames"]
+        if fr:
+            sv = sorted(fr)
+            frame_stats.append((sum(sv) / len(sv), _percentile_sorted(sv, 0.5), _percentile_sorted(sv, 0.9)))
+        else:
+            frame_stats.append((None, None, None))
 
     rows: list[tuple[str, list[str]]] = [
         ("run length s", col(lambda r: r["elapsed_s"], 0)),
         ("frames", col(lambda r: len(r["frames"]) if r["frames"] is not None else None, 0)),
-        ("mean ms/frame", col(lambda r: fr(r, lambda f: sum(f) / len(f)))),
-        ("median ms/frame", col(lambda r: fr(r, lambda f: bs.percentile(f, 0.5)))),
-        ("p90 ms/frame", col(lambda r: fr(r, lambda f: bs.percentile(f, 0.9)))),
+        ("mean ms/frame", [_f(st[0]) for st in frame_stats]),
+        ("median ms/frame", [_f(st[1]) for st in frame_stats]),
+        ("p90 ms/frame", [_f(st[2]) for st in frame_stats]),
         ("exec/gpu basis", [r["basis"] for r in results]),
         ("executor ms/frame", col(lambda r: r["bd"].get("executor"))),
     ]
@@ -238,13 +325,16 @@ def main(argv: list[str] | None = None) -> int:
         lo, hi = parse_draws(args.draws)
         runs = []
         seen: dict[str, int] = {}
-        for p in args.runs:
-            label = label_of(p)
+        for raw_p in args.runs:
+            p = Path(raw_p)
+            is_dir = p.is_dir()
+            label = _sanitize_text(p.name if is_dir else p.parent.name)
+            rf = p / "boot-report.json" if is_dir else p
             seen[label] = seen.get(label, 0) + 1
-            runs.append((label if seen[label] == 1 else f"{label}#{seen[label]}", report_file(p), bs.load(p)))
+            runs.append((label if seen[label] == 1 else f"{label}#{seen[label]}", rf, bs.load(rf)))
         print(render(analyze(runs, lo, hi, args.first_seconds), lo, hi, args.first_seconds))
     except (OSError, ValueError) as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {_sanitize_text(str(exc))}", file=sys.stderr)
         return 2
     return 0
 

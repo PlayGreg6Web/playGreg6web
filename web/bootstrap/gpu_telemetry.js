@@ -36,6 +36,191 @@ const GPU_MEM_FLAT_KEYS = Object.freeze([
   'deferredHighWaterFlushes',
 ]);
 
+const DRAW_CALLS_FIELD_KEYS = Object.freeze(['drawCalls', 'totalDrawCalls', 'draws']);
+const REAL_PACK_PERF_KEYS = Object.freeze([
+  'realPackDrawCount',
+  'real_pack_draw_count',
+  'realPackDraws',
+]);
+const REAL_PACK_ALL_KEYS = Object.freeze([
+  'realPackDrawCount',
+  'real_pack_draw_count',
+  'realPackDraws',
+  'packDrawCount',
+  'packDraws',
+]);
+const FALLBACK_DRAW_KEYS = Object.freeze(['fallbackDrawCount', 'fallbackDraws']);
+const PACKETS_FIELD_KEYS = Object.freeze([
+  'packetsProcessed',
+  'packetCount',
+  'totalGpuPackets',
+  'gpuPackets',
+  'packets',
+]);
+const COMPUTE_FIELD_KEYS = Object.freeze(['computeDispatches', 'totalComputeDispatches']);
+const FRAMES_PRESENTED_PERF_KEYS = Object.freeze([
+  'framesPresented',
+  'presentCount',
+  'frameCount',
+  'frame',
+]);
+const PRESENT_COUNT_KEYS = Object.freeze([
+  'presentCount',
+  'presents',
+  'framesPresented',
+  'frameCount',
+]);
+const UNBOUND_BG_KEYS = Object.freeze([
+  'unboundBindGroupCount',
+  'unboundBindGroups',
+  'missingBindGroupCount',
+]);
+const SKIPPED_DRAW_KEYS = Object.freeze(['skippedDrawCount', 'skippedDraws']);
+const VALIDATION_COUNT_KEYS = Object.freeze(['validationErrorCount', 'validationErrors']);
+const VALIDATION_CODE_KEYS = Object.freeze(['lastValidationErrorCode', 'validationErrorCode']);
+const VALIDATION_MSG_KEYS = Object.freeze(['lastValidationErrorMessage', 'validationErrorMessage']);
+const PROBE_COUNT_KEYS = Object.freeze(['swapchainProbeCount', 'swapchain_probe_count']);
+const PROBE_IN_FLIGHT_KEYS = Object.freeze(['swapchainProbeInFlight', 'swapchain_probe_in_flight']);
+const PROBE_SUPPORTED_KEYS = Object.freeze(['swapchainProbeSupported', 'swapchain_probe_supported']);
+const PROBE_ERROR_COUNT_KEYS = Object.freeze([
+  'swapchainProbeErrorCount',
+  'swapchain_probe_error_count',
+]);
+const MAX_LUMA_KEYS = Object.freeze([
+  'lastSampledMaxLuma',
+  'last_sampled_max_luma',
+  'maxLuma',
+  'max_luma',
+]);
+const SUPPRESSED_BLACK_KEYS = Object.freeze(['suppressedBlackFrames', 'suppressed_black_frames']);
+const PROBE_TIMEOUT_COUNT_KEYS = Object.freeze([
+  'swapchainProbeTimeoutCount',
+  'swapchain_probe_timeout_count',
+]);
+const COALESCED_PRESENTS_KEYS = Object.freeze(['coalescedPresents', 'coalesced_presents']);
+const OVERSIZED_WGSL_KEYS = Object.freeze(['oversizedWgslFallbacks', 'oversized_wgsl_fallbacks']);
+const DEVICE_LOST_KEYS = Object.freeze(['deviceLostCount', 'device_lost_count']);
+const DEVICE_RECOVERED_KEYS = Object.freeze(['deviceRecoveredCount', 'device_recovered_count']);
+const GPU_STALL_WARN_KEYS = Object.freeze(['gpuStallWarnCount', 'gpu_stall_warn_count']);
+const RANGED_PACK_ACTIVE_KEYS = Object.freeze(['rangedPackActive', 'ranged_pack_active']);
+const RANGED_SHADER_READY_KEYS = Object.freeze(['rangedShaderReady', 'ranged_shader_ready']);
+const RANGED_SHADER_FETCHES_KEYS = Object.freeze(['rangedShaderFetches', 'ranged_shader_fetches']);
+const RANGED_SHADER_ERRORS_KEYS = Object.freeze(['rangedShaderErrors', 'ranged_shader_errors']);
+const ASYNC_SHADER_PENDING_KEYS = Object.freeze([
+  'asyncShaderPendingCount',
+  'async_shader_pending_count',
+]);
+const HAS_SUBGROUPS_KEYS = Object.freeze(['hasSubgroups', 'has_subgroups']);
+const SUBGROUP_MIN_KEYS = Object.freeze(['subgroupMinSize', 'subgroup_min_size']);
+const SUBGROUP_MAX_KEYS = Object.freeze(['subgroupMaxSize', 'subgroup_max_size']);
+const GPU_ADAPTER_KEYS = Object.freeze([
+  'gpuAdapter',
+  'gpu_adapter',
+  'adapterLabel',
+  'adapter_label',
+  'adapterInfo',
+  'adapter_info',
+  'adapter',
+]);
+const EXPLICIT_VISIBLE_KEYS = Object.freeze([
+  'firstVisibleFrame',
+  'first_visible_frame',
+  'hasVisibleContent',
+  'has_visible_content',
+]);
+const VISIBLE_PRESENTS_KEYS = Object.freeze(['visiblePresentsTotal', 'visible_presents_total']);
+const BLACK_LOADING_MS_KEYS = Object.freeze(['blackLoadingMs', 'black_loading_ms']);
+const FIRST_VISIBLE_MS_KEYS = Object.freeze(['firstVisibleFrameMs', 'first_visible_frame_ms']);
+
+const SESSION_VALIDATION_HOOKS = Object.freeze([
+  'onGpuValidationError',
+  'recordGpuValidationError',
+  'handleGpuValidationError',
+  'handleWorkerMessage',
+]);
+const HUD_VALIDATION_HOOKS = Object.freeze([
+  'onGpuValidationError',
+  'recordGpuValidationError',
+  'handleGpuValidationError',
+  'reportValidationError',
+]);
+const PANEL_VALIDATION_HOOKS = Object.freeze([
+  'onGpuValidationError',
+  'recordGpuValidationError',
+  'handleGpuValidationError',
+]);
+const HUD_ADAPTER_HOOKS = Object.freeze([
+  'setGpuAdapter',
+  'updateGpuAdapter',
+  'recordGpuAdapter',
+  'onGpuAdapter',
+]);
+const PANEL_ADAPTER_HOOKS = Object.freeze([
+  'setGpuAdapter',
+  'updateGpuAdapter',
+  'recordGpuAdapter',
+]);
+const SESSION_SPLASH_HOOKS = Object.freeze([
+  'onSplashFramePresented',
+  'recordSplashFramePresented',
+  'handleSplashFramePresented',
+  'handleWorkerMessage',
+]);
+const HUD_SPLASH_HOOKS = Object.freeze([
+  'onSplashFramePresented',
+  'recordSplashFramePresented',
+  'handleSplashFramePresented',
+]);
+const PANEL_SPLASH_HOOKS = Object.freeze([
+  'onSplashFramePresented',
+  'handleSplashFramePresented',
+]);
+const SESSION_GPU_STATS_HOOKS = Object.freeze([
+  'updateGpuStats',
+  'setGpuStats',
+  'onGpuStats',
+  'recordGpuStats',
+]);
+const HUD_GPU_STATS_HOOKS = Object.freeze([
+  'updateGpuStats',
+  'setGpuStats',
+  'onGpuStats',
+  'recordGpuStats',
+  'updateStats',
+]);
+const PANEL_GPU_STATS_HOOKS = Object.freeze(['updateGpuStats', 'setGpuStats', 'onGpuStats']);
+
+function isPlainCandidate(val) {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
+function pushUniquePlainSource(out, candidate) {
+  if (candidate && typeof candidate === 'object' && !Array.isArray(candidate) && !out.includes(candidate)) {
+    out.push(candidate);
+  }
+}
+
+function collectGpuStatsSources(data) {
+  if (!isPlainCandidate(data)) {
+    return [];
+  }
+  const out = [data];
+  pushUniquePlainSource(out, data.stats);
+  pushUniquePlainSource(out, data.gpuStats);
+  pushUniquePlainSource(out, data.drawStats);
+  pushUniquePlainSource(out, data.frameStats);
+  pushUniquePlainSource(out, data.swapchainStats);
+  pushUniquePlainSource(out, data.swapchain);
+  pushUniquePlainSource(out, data.deviceStats);
+  if (data.stats && typeof data.stats === 'object') {
+    pushUniquePlainSource(out, data.stats.deviceStats);
+    pushUniquePlainSource(out, data.stats.shaderPackStats);
+  }
+  pushUniquePlainSource(out, data.shaderPackStats);
+  pushUniquePlainSource(out, data.shaderStreaming);
+  return out;
+}
+
 /**
  * Creates the GPU telemetry, validation error, visible-frame, and GpuBootPanel
  * controller for a `bootstrapPlayGta6App` instance.
@@ -73,6 +258,7 @@ export function createGpuTelemetryController({
   let wasmPerfLastPackets = 0;
   let wasmPerfLastComputeDispatches = 0;
   let wasmPerfLastFrameNowMs = null;
+  const flatSourceScratch = [null];
 
   function safeUpdateGpuBootPanel(patch = {}) {
     if (state.destroyed) {
@@ -156,46 +342,54 @@ export function createGpuTelemetryController({
 
   function recordRealWasmPerfUpdate(
     sourceData,
-    { framesPresented = null, detailedFrameRecorded = false } = {}
+    { framesPresented = null, detailedFrameRecorded = false, precollectedSources = null } = {}
   ) {
     if (state.destroyed || !perfMonitor) {
       return false;
     }
-    const sources =
-      sourceData && typeof sourceData === 'object'
-        ? collectPlainSources([
-            sourceData,
-            sourceData.frameStats,
-            sourceData.stats,
-            sourceData.gpuStats,
-            sourceData.drawStats,
-            sourceData.renderStateStats,
-            sourceData.swapchainStats,
-            sourceData.swapchain,
-          ])
-        : [];
+    let sources;
+    let usedFlatScratch = false;
+    if (Array.isArray(precollectedSources)) {
+      sources = precollectedSources;
+    } else if (isPlainCandidate(sourceData)) {
+      if (
+        !isPlainCandidate(sourceData.frameStats) &&
+        !isPlainCandidate(sourceData.stats) &&
+        !isPlainCandidate(sourceData.gpuStats) &&
+        !isPlainCandidate(sourceData.drawStats) &&
+        !isPlainCandidate(sourceData.renderStateStats) &&
+        !isPlainCandidate(sourceData.swapchainStats) &&
+        !isPlainCandidate(sourceData.swapchain)
+      ) {
+        flatSourceScratch[0] = sourceData;
+        sources = flatSourceScratch;
+        usedFlatScratch = true;
+      } else {
+        sources = collectPlainSources([
+          sourceData,
+          sourceData.frameStats,
+          sourceData.stats,
+          sourceData.gpuStats,
+          sourceData.drawStats,
+          sourceData.renderStateStats,
+          sourceData.swapchainStats,
+          sourceData.swapchain,
+        ]);
+      }
+    } else {
+      sources = [];
+    }
 
     const nowMs = now();
 
     // 1. Record monotonic GPU batch deltas before committing frames so drawCallsPerFrame stays accurate.
-    const drawCallsField = pickFirstDefinedField(sources, [
-      'drawCalls',
-      'totalDrawCalls',
-      'draws',
-    ]);
+    const drawCallsField = pickFirstDefinedField(sources, DRAW_CALLS_FIELD_KEYS);
     let cumulativeDrawCalls = drawCallsField.found
       ? toNonNegativeInt(drawCallsField.value, null)
       : null;
     if (cumulativeDrawCalls === null) {
-      const realPackField = pickFirstDefinedField(sources, [
-        'realPackDrawCount',
-        'real_pack_draw_count',
-        'realPackDraws',
-      ]);
-      const fallbackField = pickFirstDefinedField(sources, [
-        'fallbackDrawCount',
-        'fallbackDraws',
-      ]);
+      const realPackField = pickFirstDefinedField(sources, REAL_PACK_PERF_KEYS);
+      const fallbackField = pickFirstDefinedField(sources, FALLBACK_DRAW_KEYS);
       if (realPackField.found || fallbackField.found) {
         cumulativeDrawCalls =
           (realPackField.found ? toSafeNonNegativeInt(realPackField.value, 0) : 0) +
@@ -203,21 +397,12 @@ export function createGpuTelemetryController({
       }
     }
 
-    const packetsField = pickFirstDefinedField(sources, [
-      'packetsProcessed',
-      'packetCount',
-      'totalGpuPackets',
-      'gpuPackets',
-      'packets',
-    ]);
+    const packetsField = pickFirstDefinedField(sources, PACKETS_FIELD_KEYS);
     const cumulativePackets = packetsField.found
       ? toNonNegativeInt(packetsField.value, null)
       : null;
 
-    const computeField = pickFirstDefinedField(sources, [
-      'computeDispatches',
-      'totalComputeDispatches',
-    ]);
+    const computeField = pickFirstDefinedField(sources, COMPUTE_FIELD_KEYS);
     const cumulativeCompute = computeField.found
       ? toNonNegativeInt(computeField.value, null)
       : null;
@@ -238,6 +423,18 @@ export function createGpuTelemetryController({
       wasmPerfLastComputeDispatches = cumulativeCompute;
     }
 
+    // 2. Resolve presented frame count before invoking perfMonitor callbacks (clearing flat scratch first).
+    let resolvedFrames = toNonNegativeInt(framesPresented, null);
+    if (resolvedFrames === null && sources.length > 0) {
+      const framesField = pickFirstDefinedField(sources, FRAMES_PRESENTED_PERF_KEYS);
+      if (framesField.found) {
+        resolvedFrames = toNonNegativeInt(framesField.value, null);
+      }
+    }
+    if (usedFlatScratch) {
+      flatSourceScratch[0] = null;
+    }
+
     let recorded = false;
     if (
       (deltaDraws > 0 || deltaPackets > 0 || deltaCompute > 0) &&
@@ -253,20 +450,6 @@ export function createGpuTelemetryController({
         recorded = true;
       } catch {
         // PerfMonitor errors must never interrupt worker telemetry.
-      }
-    }
-
-    // 2. Record monotonic presented frame deltas (skipping if recordDetailedFrame already logged this frame).
-    let resolvedFrames = toNonNegativeInt(framesPresented, null);
-    if (resolvedFrames === null && sources.length > 0) {
-      const framesField = pickFirstDefinedField(sources, [
-        'framesPresented',
-        'presentCount',
-        'frameCount',
-        'frame',
-      ]);
-      if (framesField.found) {
-        resolvedFrames = toNonNegativeInt(framesField.value, null);
       }
     }
 
@@ -387,42 +570,42 @@ export function createGpuTelemetryController({
     state.gpuTelemetry.lastValidationErrorCode = errorCode;
     state.gpuTelemetry.lastValidationErrorMessage = message || null;
 
-    const record = Object.freeze({
+    const recordObj = {
       seq: validationErrorSeq,
-      ...(parsedSeq !== null && parsedSeq > 0 ? { workerSeq: parsedSeq } : {}),
       errorType,
       message,
       timestampMs,
       source,
-    });
+    };
+    if (parsedSeq !== null && parsedSeq > 0) {
+      recordObj.workerSeq = parsedSeq;
+    }
+    const record = Object.freeze(recordObj);
 
     state.recentValidationErrors.push(record);
     while (state.recentValidationErrors.length > maxValidationErrors) {
       state.recentValidationErrors.shift();
     }
 
-    const eventPayload = Object.freeze({
+    const eventObj = {
       type: 'gpu-validation-error',
       seq: record.seq,
-      ...(record.workerSeq !== undefined ? { workerSeq: record.workerSeq } : {}),
       errorType: record.errorType,
       message: record.message,
       timestampMs: record.timestampMs,
       source: record.source,
       validationErrorCount: state.validationErrorCount,
-    });
+    };
+    if (record.workerSeq !== undefined) {
+      eventObj.workerSeq = record.workerSeq;
+    }
+    const eventPayload = Object.freeze(eventObj);
 
     const session = state.session;
     let sessionHandledViaRecordMethod = false;
     if (session) {
-      const sessionMethodNames = [
-        'onGpuValidationError',
-        'recordGpuValidationError',
-        'handleGpuValidationError',
-        'handleWorkerMessage',
-      ];
-      for (let i = 0; i < sessionMethodNames.length; i += 1) {
-        const name = sessionMethodNames[i];
+      for (let i = 0; i < SESSION_VALIDATION_HOOKS.length; i += 1) {
+        const name = SESSION_VALIDATION_HOOKS[i];
         const fn = session[name];
         if (typeof fn === 'function') {
           if (name === 'recordGpuValidationError') {
@@ -473,16 +656,7 @@ export function createGpuTelemetryController({
       if (sessionNotifiedHud && target === hud) {
         continue;
       }
-      const handled = invokeFirstHook(
-        target,
-        [
-          'onGpuValidationError',
-          'recordGpuValidationError',
-          'handleGpuValidationError',
-          'reportValidationError',
-        ],
-        eventPayload
-      );
+      const handled = invokeFirstHook(target, HUD_VALIDATION_HOOKS, eventPayload);
       if (
         !handled &&
         target === hud &&
@@ -501,11 +675,7 @@ export function createGpuTelemetryController({
     }
 
     if (gpuBootPanel) {
-      invokeFirstHook(
-        gpuBootPanel,
-        ['onGpuValidationError', 'recordGpuValidationError', 'handleGpuValidationError'],
-        eventPayload
-      );
+      invokeFirstHook(gpuBootPanel, PANEL_VALIDATION_HOOKS, eventPayload);
     }
 
     return record;
@@ -568,11 +738,7 @@ export function createGpuTelemetryController({
       const hudTargets = resolveHudTargets();
       for (let i = 0; i < hudTargets.length; i += 1) {
         const target = hudTargets[i];
-        const handled = invokeFirstHook(
-          target,
-          ['setGpuAdapter', 'updateGpuAdapter', 'recordGpuAdapter', 'onGpuAdapter'],
-          sanitized
-        );
+        const handled = invokeFirstHook(target, HUD_ADAPTER_HOOKS, sanitized);
         if (!handled && target === hud && typeof target.updateMetrics === 'function') {
           try {
             target.updateMetrics({ gpuAdapter: sanitized });
@@ -583,11 +749,7 @@ export function createGpuTelemetryController({
       }
 
       if (gpuBootPanel) {
-        invokeFirstHook(
-          gpuBootPanel,
-          ['setGpuAdapter', 'updateGpuAdapter', 'recordGpuAdapter'],
-          sanitized
-        );
+        invokeFirstHook(gpuBootPanel, PANEL_ADAPTER_HOOKS, sanitized);
         safeUpdateGpuBootPanel();
       }
     }
@@ -595,55 +757,54 @@ export function createGpuTelemetryController({
     return sanitized;
   }
 
-  function ingestGpuAdapterFromPayload(data) {
+  function ingestGpuAdapterFromPayload(data, precollectedSources = null) {
     if (!data || typeof data !== 'object') {
       return null;
     }
-    const sources = collectPlainSources([
-      data,
-      data.stats,
-      data.gpuStats,
-      data.drawStats,
-      data.frameStats,
-      data.swapchainStats,
-      data.swapchain,
-      data.metrics,
-    ]);
-    const adapterField = pickFirstDefinedField(sources, [
-      'gpuAdapter',
-      'gpu_adapter',
-      'adapterLabel',
-      'adapter_label',
-      'adapterInfo',
-      'adapter_info',
-      'adapter',
-    ]);
+    let sources;
+    if (Array.isArray(precollectedSources)) {
+      sources = precollectedSources;
+    } else {
+      sources = collectPlainSources([
+        data,
+        data.stats,
+        data.gpuStats,
+        data.drawStats,
+        data.frameStats,
+        data.swapchainStats,
+        data.swapchain,
+        data.metrics,
+      ]);
+    }
+    let adapterField = pickFirstDefinedField(sources, GPU_ADAPTER_KEYS);
+    if ((!adapterField.found || adapterField.value === null) && Array.isArray(precollectedSources) && isPlainCandidate(data.metrics)) {
+      flatSourceScratch[0] = data.metrics;
+      adapterField = pickFirstDefinedField(flatSourceScratch, GPU_ADAPTER_KEYS);
+      flatSourceScratch[0] = null;
+    }
     if (!adapterField.found || adapterField.value === null) {
       return null;
     }
     return recordGpuAdapter(adapterField.value);
   }
 
-  function detectVisibleFrameSignal(data) {
-    const sources = collectPlainSources([
-      data,
-      data && data.stats,
-      data && data.gpuStats,
-      data && data.drawStats,
-      data && data.frameStats,
-      data && data.swapchainStats,
-      data && data.swapchain,
-    ]);
+  function detectVisibleFrameSignal(data, precollectedSources = null) {
+    const sources = Array.isArray(precollectedSources)
+      ? precollectedSources
+      : collectPlainSources([
+          data,
+          data && data.stats,
+          data && data.gpuStats,
+          data && data.drawStats,
+          data && data.frameStats,
+          data && data.swapchainStats,
+          data && data.swapchain,
+        ]);
     // W349: check explicit boolean non-black pixel probe flags first (ignoring null/non-boolean
     // placeholders). When the worker explicitly reports `firstVisibleFrame === false` (or
     // `hasVisibleContent === false`), NEVER fall back to firing FIRST_VISIBLE_FRAME on
     // `realPackDrawCount > 0` or `hasNonClearDraw`.
-    const explicitVisible = pickFirstBooleanField(sources, [
-      'firstVisibleFrame',
-      'first_visible_frame',
-      'hasVisibleContent',
-      'has_visible_content',
-    ]);
+    const explicitVisible = pickFirstBooleanField(sources, EXPLICIT_VISIBLE_KEYS);
     if (explicitVisible.found) {
       if (explicitVisible.value === false) {
         state.sawExplicitVisibleFrameGate = true;
@@ -657,10 +818,7 @@ export function createGpuTelemetryController({
         isVisible: true,
       };
     }
-    const visiblePresents = pickFirstDefinedField(sources, [
-      'visiblePresentsTotal',
-      'visible_presents_total',
-    ]);
+    const visiblePresents = pickFirstDefinedField(sources, VISIBLE_PRESENTS_KEYS);
     if (visiblePresents.found) {
       const visibleCount = toSafeNonNegativeInt(visiblePresents.value, null);
       if (visibleCount !== null) {
@@ -686,13 +844,7 @@ export function createGpuTelemetryController({
         isVisible: false,
       };
     }
-    const realPackField = pickFirstDefinedField(sources, [
-      'realPackDrawCount',
-      'real_pack_draw_count',
-      'realPackDraws',
-      'packDrawCount',
-      'packDraws',
-    ]);
+    const realPackField = pickFirstDefinedField(sources, REAL_PACK_ALL_KEYS);
     if (realPackField.found && toSafeNonNegativeInt(realPackField.value, 0) > 0) {
       return {
         hasExplicitFlag: false,
@@ -746,48 +898,53 @@ export function createGpuTelemetryController({
 
   function syncVisibleFrameFromTelemetry(
     data,
-    { source = 'gpu-stats', deferObserverForward = true } = {}
+    { source = 'gpu-stats', deferObserverForward = true, precollectedSources = null } = {}
   ) {
     if (state.destroyed) {
       return false;
     }
-    const signal = detectVisibleFrameSignal(data);
+    const sources = Array.isArray(precollectedSources)
+      ? precollectedSources
+      : collectPlainSources([
+          data,
+          data && data.stats,
+          data && data.gpuStats,
+          data && data.drawStats,
+          data && data.frameStats,
+          data && data.swapchainStats,
+          data && data.swapchain,
+        ]);
+    const signal = detectVisibleFrameSignal(data, sources);
     if (signal.isVisible) {
       const effectivePresentCount = Math.max(
         state.gpuTelemetry.presentCount,
         actions.resolveFramesPresented()
       );
-      const sources = collectPlainSources([
-        data,
-        data && data.stats,
-        data && data.gpuStats,
-        data && data.frameStats,
-        data && data.swapchainStats,
-        data && data.swapchain,
-      ]);
-      const blackField = pickFirstDefinedField(sources, ['blackLoadingMs', 'black_loading_ms']);
-      const visibleMsField = pickFirstDefinedField(sources, [
-        'firstVisibleFrameMs',
-        'first_visible_frame_ms',
-      ]);
-      actions.notifyFirstVisibleFrame({
+      const blackField = pickFirstDefinedField(sources, BLACK_LOADING_MS_KEYS);
+      const visibleMsField = pickFirstDefinedField(sources, FIRST_VISIBLE_MS_KEYS);
+      const visiblePayload = {
         source,
         presents: effectivePresentCount,
         realPackDraws: state.gpuTelemetry.realPackDrawCount,
-        ...(blackField.found &&
+        _deferObserverForward: deferObserverForward,
+      };
+      if (
+        blackField.found &&
         typeof blackField.value === 'number' &&
         Number.isFinite(blackField.value) &&
         blackField.value >= 0
-          ? { blackLoadingMs: blackField.value }
-          : {}),
-        ...(visibleMsField.found &&
+      ) {
+        visiblePayload.blackLoadingMs = blackField.value;
+      }
+      if (
+        visibleMsField.found &&
         typeof visibleMsField.value === 'number' &&
         Number.isFinite(visibleMsField.value) &&
         visibleMsField.value >= 0
-          ? { firstVisibleFrameMs: visibleMsField.value }
-          : {}),
-        _deferObserverForward: deferObserverForward,
-      });
+      ) {
+        visiblePayload.firstVisibleFrameMs = visibleMsField.value;
+      }
+      actions.notifyFirstVisibleFrame(visiblePayload);
       return true;
     }
     if (isSplashOverlayHolding()) {
@@ -818,11 +975,9 @@ export function createGpuTelemetryController({
     const timestampMs =
       typeof rawTs === 'number' && Number.isFinite(rawTs) ? rawTs : epochNow();
 
-    const realPackField = pickFirstDefinedField([data], [
-      'realPackDrawCount',
-      'real_pack_draw_count',
-      'realPackDraws',
-    ]);
+    flatSourceScratch[0] = data;
+    const realPackField = pickFirstDefinedField(flatSourceScratch, REAL_PACK_PERF_KEYS);
+    flatSourceScratch[0] = null;
     if (realPackField.found) {
       state.gpuTelemetry.realPackDrawCount = Math.max(
         state.gpuTelemetry.realPackDrawCount,
@@ -880,7 +1035,7 @@ export function createGpuTelemetryController({
     }
 
     const loadingAssets = isSplashOverlayHolding();
-    const eventPayload = Object.freeze({
+    const splashEventObj = {
       type: 'splash-frame-presented',
       ok,
       frameIndex,
@@ -888,52 +1043,36 @@ export function createGpuTelemetryController({
       splashFramesPresented: state.splashFramesPresented,
       firstPresent,
       loadingAssets,
-      ...(state.gpuTelemetry.gpuAdapter !== null
-        ? { gpuAdapter: state.gpuTelemetry.gpuAdapter }
-        : {}),
-      ...(state.gpuTelemetry.firstVisibleFrameMs !== null
-        ? { firstVisibleFrameMs: state.gpuTelemetry.firstVisibleFrameMs }
-        : {}),
-      ...(state.gpuTelemetry.blackLoadingMs !== null
-        ? { blackLoadingMs: state.gpuTelemetry.blackLoadingMs }
-        : {}),
-      ...(error ? { error } : {}),
-      ...(reason ? { reason } : {}),
       timestampMs,
-    });
+    };
+    if (state.gpuTelemetry.gpuAdapter !== null) {
+      splashEventObj.gpuAdapter = state.gpuTelemetry.gpuAdapter;
+    }
+    if (state.gpuTelemetry.firstVisibleFrameMs !== null) {
+      splashEventObj.firstVisibleFrameMs = state.gpuTelemetry.firstVisibleFrameMs;
+    }
+    if (state.gpuTelemetry.blackLoadingMs !== null) {
+      splashEventObj.blackLoadingMs = state.gpuTelemetry.blackLoadingMs;
+    }
+    if (error) {
+      splashEventObj.error = error;
+    }
+    if (reason) {
+      splashEventObj.reason = reason;
+    }
+    const eventPayload = Object.freeze(splashEventObj);
 
     if (state.session) {
-      invokeFirstHook(
-        state.session,
-        [
-          'onSplashFramePresented',
-          'recordSplashFramePresented',
-          'handleSplashFramePresented',
-          'handleWorkerMessage',
-        ],
-        eventPayload
-      );
+      invokeFirstHook(state.session, SESSION_SPLASH_HOOKS, eventPayload);
     }
 
     const hudTargets = resolveHudTargets();
     for (let i = 0; i < hudTargets.length; i += 1) {
-      invokeFirstHook(
-        hudTargets[i],
-        [
-          'onSplashFramePresented',
-          'recordSplashFramePresented',
-          'handleSplashFramePresented',
-        ],
-        eventPayload
-      );
+      invokeFirstHook(hudTargets[i], HUD_SPLASH_HOOKS, eventPayload);
     }
 
     if (gpuBootPanel) {
-      invokeFirstHook(
-        gpuBootPanel,
-        ['onSplashFramePresented', 'handleSplashFramePresented'],
-        eventPayload
-      );
+      invokeFirstHook(gpuBootPanel, PANEL_SPLASH_HOOKS, eventPayload);
     }
 
     return true;
@@ -989,7 +1128,9 @@ export function createGpuTelemetryController({
       payload.blackLoadingMs = gpuTelemetry.blackLoadingMs;
     }
     if (gpuTelemetry.gpuMemory !== null) {
-      payload.gpuMemory = Object.freeze({ ...gpuTelemetry.gpuMemory });
+      payload.gpuMemory = Object.isFrozen(gpuTelemetry.gpuMemory)
+        ? gpuTelemetry.gpuMemory
+        : Object.freeze({ ...gpuTelemetry.gpuMemory });
     }
     return Object.freeze(payload);
   }
@@ -1000,21 +1141,13 @@ export function createGpuTelemetryController({
     }
     const perfTelemetry = state.perfTelemetry;
     if (state.session) {
-      invokeFirstHook(
-        state.session,
-        ['updateGpuStats', 'setGpuStats', 'onGpuStats', 'recordGpuStats'],
-        gpuStatsPayload
-      );
+      invokeFirstHook(state.session, SESSION_GPU_STATS_HOOKS, gpuStatsPayload);
     }
 
     const hudTargets = resolveHudTargets();
     for (let i = 0; i < hudTargets.length; i += 1) {
       const target = hudTargets[i];
-      const handled = invokeFirstHook(
-        target,
-        ['updateGpuStats', 'setGpuStats', 'onGpuStats', 'recordGpuStats', 'updateStats'],
-        gpuStatsPayload
-      );
+      const handled = invokeFirstHook(target, HUD_GPU_STATS_HOOKS, gpuStatsPayload);
       if (
         !handled &&
         allowHudMetricsFallback &&
@@ -1022,7 +1155,7 @@ export function createGpuTelemetryController({
         typeof target.updateMetrics === 'function'
       ) {
         try {
-          target.updateMetrics({
+          const metricsUpdate = {
             gpuStats: gpuStatsPayload,
             realPackDrawCount: gpuStatsPayload.realPackDrawCount,
             fallbackDrawCount: gpuStatsPayload.fallbackDrawCount,
@@ -1030,37 +1163,38 @@ export function createGpuTelemetryController({
             unboundBindGroupCount: gpuStatsPayload.unboundBindGroupCount,
             skippedDrawCount: gpuStatsPayload.skippedDrawCount,
             validationErrorCount: gpuStatsPayload.validationErrorCount,
-            ...(gpuStatsPayload.gpuAdapter !== undefined
-              ? { gpuAdapter: gpuStatsPayload.gpuAdapter }
-              : {}),
-            ...(gpuStatsPayload.firstVisibleFrameMs !== undefined
-              ? { firstVisibleFrameMs: gpuStatsPayload.firstVisibleFrameMs }
-              : {}),
-            ...(gpuStatsPayload.blackLoadingMs !== undefined
-              ? { blackLoadingMs: gpuStatsPayload.blackLoadingMs }
-              : {}),
-            ...(perfTelemetry.fps30ComplianceRate !== null
-              ? { fps30ComplianceRate: perfTelemetry.fps30ComplianceRate }
-              : {}),
-            ...(perfTelemetry.dominantBottleneck !== null
-              ? { dominantBottleneck: perfTelemetry.dominantBottleneck }
-              : {}),
-            ...(perfTelemetry.frameJitterMs !== null
-              ? { frameJitterMs: perfTelemetry.frameJitterMs }
-              : {}),
-            ...(perfTelemetry.jsHeapUsedMb !== null
-              ? { jsHeapUsedMb: perfTelemetry.jsHeapUsedMb }
-              : {}),
-            ...(perfTelemetry.vramBudgetUtilization !== null
-              ? { vramBudgetUtilization: perfTelemetry.vramBudgetUtilization }
-              : {}),
-            ...(perfTelemetry.bindGroupHitRate !== null
-              ? { bindGroupHitRate: perfTelemetry.bindGroupHitRate }
-              : {}),
-            ...(perfTelemetry.mailboxLanes !== null
-              ? { mailboxLanes: perfTelemetry.mailboxLanes }
-              : {}),
-          });
+          };
+          if (gpuStatsPayload.gpuAdapter !== undefined) {
+            metricsUpdate.gpuAdapter = gpuStatsPayload.gpuAdapter;
+          }
+          if (gpuStatsPayload.firstVisibleFrameMs !== undefined) {
+            metricsUpdate.firstVisibleFrameMs = gpuStatsPayload.firstVisibleFrameMs;
+          }
+          if (gpuStatsPayload.blackLoadingMs !== undefined) {
+            metricsUpdate.blackLoadingMs = gpuStatsPayload.blackLoadingMs;
+          }
+          if (perfTelemetry.fps30ComplianceRate !== null) {
+            metricsUpdate.fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
+          }
+          if (perfTelemetry.dominantBottleneck !== null) {
+            metricsUpdate.dominantBottleneck = perfTelemetry.dominantBottleneck;
+          }
+          if (perfTelemetry.frameJitterMs !== null) {
+            metricsUpdate.frameJitterMs = perfTelemetry.frameJitterMs;
+          }
+          if (perfTelemetry.jsHeapUsedMb !== null) {
+            metricsUpdate.jsHeapUsedMb = perfTelemetry.jsHeapUsedMb;
+          }
+          if (perfTelemetry.vramBudgetUtilization !== null) {
+            metricsUpdate.vramBudgetUtilization = perfTelemetry.vramBudgetUtilization;
+          }
+          if (perfTelemetry.bindGroupHitRate !== null) {
+            metricsUpdate.bindGroupHitRate = perfTelemetry.bindGroupHitRate;
+          }
+          if (perfTelemetry.mailboxLanes !== null) {
+            metricsUpdate.mailboxLanes = perfTelemetry.mailboxLanes;
+          }
+          target.updateMetrics(metricsUpdate);
         } catch {
           // Ignore HUD metrics errors.
         }
@@ -1068,64 +1202,35 @@ export function createGpuTelemetryController({
     }
 
     if (gpuBootPanel) {
-      invokeFirstHook(
-        gpuBootPanel,
-        ['updateGpuStats', 'setGpuStats', 'onGpuStats'],
-        gpuStatsPayload
-      );
+      invokeFirstHook(gpuBootPanel, PANEL_GPU_STATS_HOOKS, gpuStatsPayload);
     }
   }
 
-  function applyGpuStatsFields(data) {
+  function applyGpuStatsFields(data, precollectedSources = null) {
     const gpuTelemetry = state.gpuTelemetry;
-    const sources = collectPlainSources([
-      data,
-      data.stats,
-      data.gpuStats,
-      data.drawStats,
-      data.frameStats,
-      data.swapchainStats,
-      data.swapchain,
-      data.deviceStats,
-      data.stats && data.stats.deviceStats,
-      data.shaderPackStats,
-      data.stats && data.stats.shaderPackStats,
-      data.shaderStreaming,
-    ]);
+    const sources = Array.isArray(precollectedSources)
+      ? precollectedSources
+      : collectGpuStatsSources(data);
     let matchedW83Field = false;
 
-    const adapterLabel = ingestGpuAdapterFromPayload(data);
+    const adapterLabel = ingestGpuAdapterFromPayload(data, sources);
     if (adapterLabel !== null) {
       matchedW83Field = true;
     }
 
-    const realPackField = pickFirstDefinedField(sources, [
-      'realPackDrawCount',
-      'real_pack_draw_count',
-      'realPackDraws',
-      'packDrawCount',
-      'packDraws',
-    ]);
+    const realPackField = pickFirstDefinedField(sources, REAL_PACK_ALL_KEYS);
     if (realPackField.found) {
       gpuTelemetry.realPackDrawCount = toSafeNonNegativeInt(realPackField.value, 0);
       matchedW83Field = true;
     }
 
-    const fallbackField = pickFirstDefinedField(sources, [
-      'fallbackDrawCount',
-      'fallbackDraws',
-    ]);
+    const fallbackField = pickFirstDefinedField(sources, FALLBACK_DRAW_KEYS);
     if (fallbackField.found) {
       gpuTelemetry.fallbackDrawCount = toSafeNonNegativeInt(fallbackField.value, 0);
       matchedW83Field = true;
     }
 
-    const presentField = pickFirstDefinedField(sources, [
-      'presentCount',
-      'presents',
-      'framesPresented',
-      'frameCount',
-    ]);
+    const presentField = pickFirstDefinedField(sources, PRESENT_COUNT_KEYS);
     if (presentField.found) {
       const parsedPresent = toSafeNonNegativeInt(presentField.value, 0);
       gpuTelemetry.presentCount = parsedPresent;
@@ -1135,36 +1240,26 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const unboundField = pickFirstDefinedField(sources, [
-      'unboundBindGroupCount',
-      'unboundBindGroups',
-      'missingBindGroupCount',
-    ]);
+    const unboundField = pickFirstDefinedField(sources, UNBOUND_BG_KEYS);
     if (unboundField.found) {
       gpuTelemetry.unboundBindGroupCount = toSafeNonNegativeInt(unboundField.value, 0);
       matchedW83Field = true;
     }
 
-    const skippedField = pickFirstDefinedField(sources, ['skippedDrawCount', 'skippedDraws']);
+    const skippedField = pickFirstDefinedField(sources, SKIPPED_DRAW_KEYS);
     if (skippedField.found) {
       gpuTelemetry.skippedDrawCount = toSafeNonNegativeInt(skippedField.value, 0);
       matchedW83Field = true;
     }
 
-    const validationCountField = pickFirstDefinedField(sources, [
-      'validationErrorCount',
-      'validationErrors',
-    ]);
+    const validationCountField = pickFirstDefinedField(sources, VALIDATION_COUNT_KEYS);
     if (validationCountField.found) {
       const parsedCount = toSafeNonNegativeInt(validationCountField.value, 0);
       state.validationErrorCount = Math.max(state.validationErrorCount, parsedCount);
       matchedW83Field = true;
     }
 
-    const validationCodeField = pickFirstDefinedField(sources, [
-      'lastValidationErrorCode',
-      'validationErrorCode',
-    ]);
+    const validationCodeField = pickFirstDefinedField(sources, VALIDATION_CODE_KEYS);
     if (validationCodeField.found && validationCodeField.value !== null) {
       gpuTelemetry.lastValidationErrorCode = sanitizeValidationErrorCode(
         validationCodeField.value,
@@ -1173,10 +1268,7 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const validationMsgField = pickFirstDefinedField(sources, [
-      'lastValidationErrorMessage',
-      'validationErrorMessage',
-    ]);
+    const validationMsgField = pickFirstDefinedField(sources, VALIDATION_MSG_KEYS);
     if (validationMsgField.found && validationMsgField.value !== null) {
       const sanitizedMsg = sanitizeDiagnosticText(
         validationMsgField.value,
@@ -1186,28 +1278,19 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const probeCountField = pickFirstDefinedField(sources, [
-      'swapchainProbeCount',
-      'swapchain_probe_count',
-    ]);
+    const probeCountField = pickFirstDefinedField(sources, PROBE_COUNT_KEYS);
     if (probeCountField.found && probeCountField.value !== null) {
       gpuTelemetry.swapchainProbeCount = toSafeNonNegativeInt(probeCountField.value, 0);
       matchedW83Field = true;
     }
 
-    const probeInFlightField = pickFirstDefinedField(sources, [
-      'swapchainProbeInFlight',
-      'swapchain_probe_in_flight',
-    ]);
+    const probeInFlightField = pickFirstDefinedField(sources, PROBE_IN_FLIGHT_KEYS);
     if (probeInFlightField.found && typeof probeInFlightField.value === 'boolean') {
       gpuTelemetry.swapchainProbeInFlight = probeInFlightField.value;
       matchedW83Field = true;
     }
 
-    const probeSupportedField = pickFirstDefinedField(sources, [
-      'swapchainProbeSupported',
-      'swapchain_probe_supported',
-    ]);
+    const probeSupportedField = pickFirstDefinedField(sources, PROBE_SUPPORTED_KEYS);
     if (probeSupportedField.found) {
       if (typeof probeSupportedField.value === 'boolean') {
         gpuTelemetry.swapchainProbeSupported = probeSupportedField.value;
@@ -1224,21 +1307,13 @@ export function createGpuTelemetryController({
       }
     }
 
-    const probeErrorCountField = pickFirstDefinedField(sources, [
-      'swapchainProbeErrorCount',
-      'swapchain_probe_error_count',
-    ]);
+    const probeErrorCountField = pickFirstDefinedField(sources, PROBE_ERROR_COUNT_KEYS);
     if (probeErrorCountField.found && probeErrorCountField.value !== null) {
       gpuTelemetry.swapchainProbeErrorCount = toSafeNonNegativeInt(probeErrorCountField.value, 0);
       matchedW83Field = true;
     }
 
-    const maxLumaField = pickFirstDefinedField(sources, [
-      'lastSampledMaxLuma',
-      'last_sampled_max_luma',
-      'maxLuma',
-      'max_luma',
-    ]);
+    const maxLumaField = pickFirstDefinedField(sources, MAX_LUMA_KEYS);
     if (
       maxLumaField.found &&
       typeof maxLumaField.value === 'number' &&
@@ -1249,19 +1324,13 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const suppressedBlackField = pickFirstDefinedField(sources, [
-      'suppressedBlackFrames',
-      'suppressed_black_frames',
-    ]);
+    const suppressedBlackField = pickFirstDefinedField(sources, SUPPRESSED_BLACK_KEYS);
     if (suppressedBlackField.found && suppressedBlackField.value !== null) {
       gpuTelemetry.suppressedBlackFrames = toSafeNonNegativeInt(suppressedBlackField.value, 0);
       matchedW83Field = true;
     }
 
-    const probeTimeoutCountField = pickFirstDefinedField(sources, [
-      'swapchainProbeTimeoutCount',
-      'swapchain_probe_timeout_count',
-    ]);
+    const probeTimeoutCountField = pickFirstDefinedField(sources, PROBE_TIMEOUT_COUNT_KEYS);
     if (probeTimeoutCountField.found && probeTimeoutCountField.value !== null) {
       gpuTelemetry.swapchainProbeTimeoutCount = toSafeNonNegativeInt(
         probeTimeoutCountField.value,
@@ -1270,91 +1339,61 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const coalescedPresentsField = pickFirstDefinedField(sources, [
-      'coalescedPresents',
-      'coalesced_presents',
-    ]);
+    const coalescedPresentsField = pickFirstDefinedField(sources, COALESCED_PRESENTS_KEYS);
     if (coalescedPresentsField.found && coalescedPresentsField.value !== null) {
       gpuTelemetry.coalescedPresents = toSafeNonNegativeInt(coalescedPresentsField.value, 0);
       matchedW83Field = true;
     }
 
-    const oversizedWgslField = pickFirstDefinedField(sources, [
-      'oversizedWgslFallbacks',
-      'oversized_wgsl_fallbacks',
-    ]);
+    const oversizedWgslField = pickFirstDefinedField(sources, OVERSIZED_WGSL_KEYS);
     if (oversizedWgslField.found && oversizedWgslField.value !== null) {
       gpuTelemetry.oversizedWgslFallbacks = toSafeNonNegativeInt(oversizedWgslField.value, 0);
       matchedW83Field = true;
     }
 
-    const deviceLostField = pickFirstDefinedField(sources, [
-      'deviceLostCount',
-      'device_lost_count',
-    ]);
+    const deviceLostField = pickFirstDefinedField(sources, DEVICE_LOST_KEYS);
     if (deviceLostField.found && deviceLostField.value !== null) {
       gpuTelemetry.deviceLostCount = toSafeNonNegativeInt(deviceLostField.value, 0);
       matchedW83Field = true;
     }
 
-    const deviceRecoveredField = pickFirstDefinedField(sources, [
-      'deviceRecoveredCount',
-      'device_recovered_count',
-    ]);
+    const deviceRecoveredField = pickFirstDefinedField(sources, DEVICE_RECOVERED_KEYS);
     if (deviceRecoveredField.found && deviceRecoveredField.value !== null) {
       gpuTelemetry.deviceRecoveredCount = toSafeNonNegativeInt(deviceRecoveredField.value, 0);
       matchedW83Field = true;
     }
 
-    const gpuStallWarnField = pickFirstDefinedField(sources, [
-      'gpuStallWarnCount',
-      'gpu_stall_warn_count',
-    ]);
+    const gpuStallWarnField = pickFirstDefinedField(sources, GPU_STALL_WARN_KEYS);
     if (gpuStallWarnField.found && gpuStallWarnField.value !== null) {
       gpuTelemetry.gpuStallWarnCount = toSafeNonNegativeInt(gpuStallWarnField.value, 0);
       matchedW83Field = true;
     }
 
-    const rangedPackActiveField = pickFirstDefinedField(sources, [
-      'rangedPackActive',
-      'ranged_pack_active',
-    ]);
+    const rangedPackActiveField = pickFirstDefinedField(sources, RANGED_PACK_ACTIVE_KEYS);
     if (rangedPackActiveField.found && typeof rangedPackActiveField.value === 'boolean') {
       gpuTelemetry.rangedPackActive = rangedPackActiveField.value;
       matchedW83Field = true;
     }
 
-    const rangedShaderReadyField = pickFirstDefinedField(sources, [
-      'rangedShaderReady',
-      'ranged_shader_ready',
-    ]);
+    const rangedShaderReadyField = pickFirstDefinedField(sources, RANGED_SHADER_READY_KEYS);
     if (rangedShaderReadyField.found && rangedShaderReadyField.value !== null) {
       gpuTelemetry.rangedShaderReady = toSafeNonNegativeInt(rangedShaderReadyField.value, 0);
       matchedW83Field = true;
     }
 
-    const rangedShaderFetchesField = pickFirstDefinedField(sources, [
-      'rangedShaderFetches',
-      'ranged_shader_fetches',
-    ]);
+    const rangedShaderFetchesField = pickFirstDefinedField(sources, RANGED_SHADER_FETCHES_KEYS);
     if (rangedShaderFetchesField.found && rangedShaderFetchesField.value !== null) {
       gpuTelemetry.rangedShaderFetches = toSafeNonNegativeInt(rangedShaderFetchesField.value, 0);
       matchedW83Field = true;
     }
 
-    const rangedShaderErrorsField = pickFirstDefinedField(sources, [
-      'rangedShaderErrors',
-      'ranged_shader_errors',
-    ]);
+    const rangedShaderErrorsField = pickFirstDefinedField(sources, RANGED_SHADER_ERRORS_KEYS);
     if (rangedShaderErrorsField.found && rangedShaderErrorsField.value !== null) {
       gpuTelemetry.rangedShaderErrors = toSafeNonNegativeInt(rangedShaderErrorsField.value, 0);
       matchedW83Field = true;
     }
 
-    const asyncShaderPendingField = pickFirstDefinedField(sources, [
-      'asyncShaderPendingCount',
-      'async_shader_pending_count',
-    ]);
+    const asyncShaderPendingField = pickFirstDefinedField(sources, ASYNC_SHADER_PENDING_KEYS);
     if (asyncShaderPendingField.found && asyncShaderPendingField.value !== null) {
       gpuTelemetry.asyncShaderPendingCount = toSafeNonNegativeInt(
         asyncShaderPendingField.value,
@@ -1363,10 +1402,7 @@ export function createGpuTelemetryController({
       matchedW83Field = true;
     }
 
-    const hasSubgroupsField = pickFirstDefinedField(sources, [
-      'hasSubgroups',
-      'has_subgroups',
-    ]);
+    const hasSubgroupsField = pickFirstDefinedField(sources, HAS_SUBGROUPS_KEYS);
     if (hasSubgroupsField.found && typeof hasSubgroupsField.value === 'boolean') {
       gpuTelemetry.hasSubgroups = hasSubgroupsField.value;
       matchedW83Field = true;
@@ -1381,10 +1417,7 @@ export function createGpuTelemetryController({
       }
     }
 
-    const subgroupMinSizeField = pickFirstDefinedField(sources, [
-      'subgroupMinSize',
-      'subgroup_min_size',
-    ]);
+    const subgroupMinSizeField = pickFirstDefinedField(sources, SUBGROUP_MIN_KEYS);
     if (subgroupMinSizeField.found) {
       const parsedMin = sanitizePositiveInt(subgroupMinSizeField.value);
       if (parsedMin !== null) {
@@ -1395,10 +1428,7 @@ export function createGpuTelemetryController({
       }
     }
 
-    const subgroupMaxSizeField = pickFirstDefinedField(sources, [
-      'subgroupMaxSize',
-      'subgroup_max_size',
-    ]);
+    const subgroupMaxSizeField = pickFirstDefinedField(sources, SUBGROUP_MAX_KEYS);
     if (subgroupMaxSizeField.found) {
       const parsedMax = sanitizePositiveInt(subgroupMaxSizeField.value);
       if (parsedMax !== null) {
@@ -1410,23 +1440,24 @@ export function createGpuTelemetryController({
     }
 
     // #1077: ingest structured WebGPU VRAM counters (`gpuMemory`) from wgpu_worker / loader.
-    const rawGpuMemoryObj = (() => {
-      for (let i = 0; i < sources.length; i += 1) {
-        const candidate = sources[i] && sources[i].gpuMemory;
-        if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
-          return candidate;
-        }
+    let rawGpuMemoryObj = null;
+    for (let i = 0; i < sources.length; i += 1) {
+      const candidate = sources[i] && sources[i].gpuMemory;
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        rawGpuMemoryObj = candidate;
+        break;
       }
-      return null;
-    })();
-    const extractedGpuMem = {};
-    let sawGpuMemField = false;
+    }
+    let extractedGpuMem = null;
     if (rawGpuMemoryObj) {
-      for (const key of Object.keys(rawGpuMemoryObj)) {
+      for (const key in rawGpuMemoryObj) {
+        if (!Object.prototype.hasOwnProperty.call(rawGpuMemoryObj, key)) {
+          continue;
+        }
         const val = rawGpuMemoryObj[key];
         if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+          if (extractedGpuMem === null) extractedGpuMem = {};
           extractedGpuMem[key] = val;
-          sawGpuMemField = true;
         }
       }
     }
@@ -1435,21 +1466,21 @@ export function createGpuTelemetryController({
       if (!src) continue;
       for (let j = 0; j < GPU_MEM_FLAT_KEYS.length; j += 1) {
         const key = GPU_MEM_FLAT_KEYS[j];
-        if (extractedGpuMem[key] !== undefined) continue;
+        if (extractedGpuMem !== null && extractedGpuMem[key] !== undefined) continue;
         const val = src[key];
         if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+          if (extractedGpuMem === null) extractedGpuMem = {};
           extractedGpuMem[key] = val;
-          sawGpuMemField = true;
         }
       }
     }
-    if (sawGpuMemField) {
+    if (extractedGpuMem !== null) {
       const prev =
         gpuTelemetry.gpuMemory && typeof gpuTelemetry.gpuMemory === 'object'
           ? gpuTelemetry.gpuMemory
-          : {};
-      const merged = { ...prev, ...extractedGpuMem };
-      if (typeof prev.peakBufferBytes === 'number' && typeof merged.peakBufferBytes === 'number') {
+          : null;
+      const merged = prev ? { ...prev, ...extractedGpuMem } : extractedGpuMem;
+      if (prev && typeof prev.peakBufferBytes === 'number' && typeof merged.peakBufferBytes === 'number') {
         merged.peakBufferBytes = Math.max(prev.peakBufferBytes, merged.peakBufferBytes);
       }
       if (typeof merged.liveBufferBytes === 'number') {
@@ -1458,7 +1489,7 @@ export function createGpuTelemetryController({
           merged.liveBufferBytes
         );
       }
-      if (typeof prev.peakTextureBytes === 'number' && typeof merged.peakTextureBytes === 'number') {
+      if (prev && typeof prev.peakTextureBytes === 'number' && typeof merged.peakTextureBytes === 'number') {
         merged.peakTextureBytes = Math.max(prev.peakTextureBytes, merged.peakTextureBytes);
       }
       if (typeof merged.liveTextureBytes === 'number') {
@@ -1468,6 +1499,7 @@ export function createGpuTelemetryController({
         );
       }
       if (
+        prev &&
         typeof prev.deferredHighWaterFlushes === 'number' &&
         typeof merged.deferredHighWaterFlushes === 'number'
       ) {
@@ -1487,7 +1519,7 @@ export function createGpuTelemetryController({
           (merged.liveTextureBytes || 0) +
           (merged.stagingPoolBytes || 0);
       }
-      gpuTelemetry.gpuMemory = merged;
+      gpuTelemetry.gpuMemory = Object.freeze(merged);
       matchedW83Field = true;
     }
 
@@ -1498,13 +1530,19 @@ export function createGpuTelemetryController({
     if (!data || typeof data !== 'object' || state.destroyed) {
       return false;
     }
-    applyGpuStatsFields(data);
+    const sources = collectGpuStatsSources(data);
+    applyGpuStatsFields(data, sources);
     const perfRes = actions.ingestPerfAndIoTelemetry(data, { notifyHud: true, updatePanel: false });
     recordRealWasmPerfUpdate(data, {
       framesPresented: state.gpuTelemetry.presentCount > 0 ? state.gpuTelemetry.presentCount : null,
       detailedFrameRecorded: Boolean(perfRes && perfRes.recordedDetailedFrame),
+      precollectedSources: sources,
     });
-    syncVisibleFrameFromTelemetry(data, { source: 'gpu-stats', deferObserverForward: true });
+    syncVisibleFrameFromTelemetry(data, {
+      source: 'gpu-stats',
+      deferObserverForward: true,
+      precollectedSources: sources,
+    });
     const gpuStatsPayload = buildGpuStatsPayload();
     forwardGpuStatsToObservers(gpuStatsPayload, { allowHudMetricsFallback: true });
     if (gpuStatsPayload.presentCount > 0 || perfRes.panelFieldUpdated) {
@@ -1577,11 +1615,13 @@ export function createGpuTelemetryController({
       state.latestPanelPipelineDiagnostics = data.pipelineDiagnostics;
       patch.pipelineDiagnostics = data.pipelineDiagnostics;
     }
-    const hadDrawOrBindFields = applyGpuStatsFields(data);
+    const sources = collectGpuStatsSources(data);
+    const hadDrawOrBindFields = applyGpuStatsFields(data, sources);
     const perfRes = actions.ingestPerfAndIoTelemetry(data, { notifyHud: true, updatePanel: false });
     recordRealWasmPerfUpdate(data, {
       framesPresented: state.wgpuFramesPresented > 0 ? state.wgpuFramesPresented : null,
       detailedFrameRecorded: Boolean(perfRes && perfRes.recordedDetailedFrame),
+      precollectedSources: sources,
     });
     Object.assign(patch, perfRes.panelPatch);
     if (data.fastBootMilestone !== undefined) {
@@ -1590,6 +1630,7 @@ export function createGpuTelemetryController({
     const triggeredVisible = syncVisibleFrameFromTelemetry(data, {
       source: 'gpu-telemetry',
       deferObserverForward: true,
+      precollectedSources: sources,
     });
     safeUpdateGpuBootPanel(patch);
     if (hadDrawOrBindFields || triggeredVisible) {

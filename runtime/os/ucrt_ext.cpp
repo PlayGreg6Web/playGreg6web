@@ -1,6 +1,7 @@
 #include "os/ucrt_ext.h"
 
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <climits>
@@ -13,6 +14,7 @@
 #include <string_view>
 
 #include "os/guest_heap.h"
+#include "os/guest_window.h"
 #include "os/win32_loader.h"
 
 namespace {
@@ -172,6 +174,52 @@ int32_t clamp_long(long long value) {
         return INT32_MIN;
     }
     return static_cast<int32_t>(value);
+}
+
+inline void write_guest_wide_endptr(uint16_t** endptr, uint16_t* host_end) {
+    if (endptr == nullptr) {
+        return;
+    }
+    if (host_end == nullptr) {
+        *endptr = nullptr;
+        return;
+    }
+    if (playgta6::os::guest_window::enabled()) {
+        const uint64_t guest_va = playgta6::os::guest_window::guest_address(host_end);
+        *endptr = reinterpret_cast<uint16_t*>(static_cast<uintptr_t>(guest_va));
+        return;
+    }
+    *endptr = host_end;
+}
+
+uint32_t parse_u32_narrow(const char* str, char** host_end, int32_t base) {
+    const char* s = str;
+    while (std::isspace(static_cast<unsigned char>(*s))) {
+        ++s;
+    }
+    const bool neg = (*s == '-');
+    errno = 0;
+    const unsigned long long val = std::strtoull(str, host_end, base);
+    if (errno == ERANGE) {
+        *pg6_crt_errno() = PG6_CRT_ERANGE;
+        return UINT32_MAX;
+    }
+    if (neg) {
+        const unsigned long long abs_val = 0ull - val;
+        if (abs_val > UINT32_MAX) {
+            *pg6_crt_errno() = PG6_CRT_ERANGE;
+            return UINT32_MAX;
+        }
+        return static_cast<uint32_t>(0u - static_cast<uint32_t>(abs_val));
+    }
+    if (val > UINT32_MAX) {
+        *pg6_crt_errno() = PG6_CRT_ERANGE;
+        return UINT32_MAX;
+    }
+    if (errno != 0) {
+        *pg6_crt_errno() = pg6_crt_errno_from_host(errno);
+    }
+    return static_cast<uint32_t>(val);
 }
 
 }  // namespace
@@ -793,10 +841,12 @@ uint32_t pg6_crt_wcstoul(const uint16_t* str, uint16_t** end, int32_t base) {
     }
     if (str[len] == 0) {
         stack_narrow[len] = '\0';
-        char* narrow_end = nullptr;
-        const uint32_t value = pg6_crt_strtoul(stack_narrow, &narrow_end, base);
+        char* narrow_end = stack_narrow;
+        const uint32_t value =
+            parse_u32_narrow(stack_narrow, end != nullptr ? &narrow_end : nullptr, base);
         if (end != nullptr) {
-            *end = const_cast<uint16_t*>(str) + (narrow_end - stack_narrow);
+            uint16_t* host_end = const_cast<uint16_t*>(str) + (narrow_end - stack_narrow);
+            write_guest_wide_endptr(end, host_end);
         }
         return value;
     }
@@ -804,10 +854,12 @@ uint32_t pg6_crt_wcstoul(const uint16_t* str, uint16_t** end, int32_t base) {
     for (size_t i = len; str[i] != 0; ++i) {
         narrow.push_back(str[i] < 0x80 ? static_cast<char>(str[i]) : '\x01');
     }
-    char* narrow_end = nullptr;
-    const uint32_t value = pg6_crt_strtoul(narrow.c_str(), &narrow_end, base);
+    char* narrow_end = const_cast<char*>(narrow.c_str());
+    const uint32_t value =
+        parse_u32_narrow(narrow.c_str(), end != nullptr ? &narrow_end : nullptr, base);
     if (end != nullptr) {
-        *end = const_cast<uint16_t*>(str) + (narrow_end - narrow.c_str());
+        uint16_t* host_end = const_cast<uint16_t*>(str) + (narrow_end - narrow.c_str());
+        write_guest_wide_endptr(end, host_end);
     }
     return value;
 }
