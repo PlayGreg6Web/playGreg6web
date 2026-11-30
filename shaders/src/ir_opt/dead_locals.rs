@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use naga::{
-    Arena, AtomicFunction, Block, Expression, Function, GatherMode, Handle, LocalVariable,
+    Arena, AtomicFunction, Block, Expression, Function, GatherMode, Handle, Literal, LocalVariable,
     RayPipelineFunction, RayQueryFunction, Span, Statement,
 };
 
@@ -52,6 +52,7 @@ fn compute_drop_safe_exprs(
 fn collect_live_locals(
     func: &Function,
     local_origins: &[Option<Handle<LocalVariable>>],
+    escaped_locals: &HashSet<Handle<LocalVariable>>,
     transitively_pure: &[bool],
 ) -> HashSet<Handle<LocalVariable>> {
     let mut live_locals: HashSet<Handle<LocalVariable>> = HashSet::new();
@@ -117,6 +118,7 @@ fn collect_live_locals(
         block: &Block,
         func: &Function,
         local_origins: &[Option<Handle<LocalVariable>>],
+        escaped_locals: &HashSet<Handle<LocalVariable>>,
         transitively_pure: &[bool],
         visited: &mut [bool],
         live_locals: &mut HashSet<Handle<LocalVariable>>,
@@ -124,14 +126,23 @@ fn collect_live_locals(
         for stmt in block.iter() {
             match stmt {
                 Statement::Emit(range) => {
-                    // Emitted `Load` / non-pure expressions will stay emitted, so any local
-                    // pointer they use MUST remain alive. Pure `Access`/`AccessIndex` on a local
-                    // pointer does not by itself read the local unless consumed elsewhere.
+                    // Emitted non-pure expressions stay emitted unless they are unreferenced
+                    // `Load`s of non-escaped locals (which `compact_live_expressions_and_emits`
+                    // trims when dead). Any live consumer still reaches such `Load`s via
+                    // `mark_expr_value_use`.
                     for h in range.clone() {
                         if let Ok(expr) = func.expressions.try_get(h)
                             && !is_pure_expr_node(expr)
                         {
-                            mark_expr_value_use(h, func, local_origins, visited, live_locals);
+                            let is_droppable_local_load = matches!(
+                                expr,
+                                Expression::Load { pointer }
+                                    if local_origins[pointer.index()]
+                                        .is_some_and(|lv| !escaped_locals.contains(&lv))
+                            );
+                            if !is_droppable_local_load {
+                                mark_expr_value_use(h, func, local_origins, visited, live_locals);
+                            }
                         }
                     }
                 }
@@ -140,6 +151,7 @@ fn collect_live_locals(
                         inner,
                         func,
                         local_origins,
+                        escaped_locals,
                         transitively_pure,
                         visited,
                         live_locals,
@@ -155,6 +167,7 @@ fn collect_live_locals(
                         accept,
                         func,
                         local_origins,
+                        escaped_locals,
                         transitively_pure,
                         visited,
                         live_locals,
@@ -163,6 +176,7 @@ fn collect_live_locals(
                         reject,
                         func,
                         local_origins,
+                        escaped_locals,
                         transitively_pure,
                         visited,
                         live_locals,
@@ -175,6 +189,7 @@ fn collect_live_locals(
                             &case.body,
                             func,
                             local_origins,
+                            escaped_locals,
                             transitively_pure,
                             visited,
                             live_locals,
@@ -190,6 +205,7 @@ fn collect_live_locals(
                         body,
                         func,
                         local_origins,
+                        escaped_locals,
                         transitively_pure,
                         visited,
                         live_locals,
@@ -198,6 +214,7 @@ fn collect_live_locals(
                         continuing,
                         func,
                         local_origins,
+                        escaped_locals,
                         transitively_pure,
                         visited,
                         live_locals,
@@ -365,6 +382,7 @@ fn collect_live_locals(
         &func.body,
         func,
         local_origins,
+        escaped_locals,
         transitively_pure,
         &mut visited_exprs,
         &mut live_locals,
@@ -454,7 +472,7 @@ pub(super) fn prune_dead_locals(func: &mut Function, stats: &mut IrOptStats) {
     let local_origins = compute_local_ptr_origins(func);
     let escaped_locals = compute_escaped_locals(func, &local_origins);
     let drop_safe = compute_drop_safe_exprs(func, &local_origins, &escaped_locals);
-    let live_locals = collect_live_locals(func, &local_origins, &drop_safe);
+    let live_locals = collect_live_locals(func, &local_origins, &escaped_locals, &drop_safe);
 
     if live_locals.len() == func.local_variables.len() {
         return;
@@ -473,10 +491,9 @@ pub(super) fn prune_dead_locals(func: &mut Function, stats: &mut IrOptStats) {
     // Remove all `Store` statements targeting dead locals first.
     strip_dead_local_stores(&mut func.body, &local_origins, &dead_locals);
 
-    // Rebuild `func.local_variables` with only live locals and remap surviving
-    // `Expression::LocalVariable` handles. (Any dead `Expression::LocalVariable` /
-    // `Access`/`AccessIndex` expressions are unreachable and will be dropped immediately in
-    // `compact_live_expressions_and_emits`, after which no dangling local handles exist.)
+    // Rebuild `func.local_variables` with only live locals, remap surviving
+    // `Expression::LocalVariable` handles, and neutralize dead `LocalVariable` / dead local `Load`
+    // handles so zero dangling local handles survive into `compact_live_expressions_and_emits`.
     let mut new_locals: Arena<LocalVariable> = Arena::new();
     let mut local_remap: HashMap<Handle<LocalVariable>, Handle<LocalVariable>> = HashMap::new();
     for (old_lv, var) in func.local_variables.iter() {
@@ -486,12 +503,29 @@ pub(super) fn prune_dead_locals(func: &mut Function, stats: &mut IrOptStats) {
         }
     }
 
-    for (_, expr) in func.expressions.iter_mut() {
-        if let Expression::LocalVariable(ref mut lv) = *expr
-            && let Some(&mapped) = local_remap.get(lv)
-        {
-            *lv = mapped;
+    let mut dead_exprs: Vec<Handle<Expression>> = Vec::new();
+    for (h, expr) in func.expressions.iter_mut() {
+        match *expr {
+            Expression::LocalVariable(ref mut lv) => {
+                if let Some(&mapped) = local_remap.get(lv) {
+                    *lv = mapped;
+                } else {
+                    *expr = Expression::Literal(Literal::Bool(false));
+                    dead_exprs.push(h);
+                }
+            }
+            Expression::Load { pointer }
+                if local_origins[pointer.index()]
+                    .is_some_and(|lv| dead_locals.contains(&lv)) =>
+            {
+                *expr = Expression::Literal(Literal::Bool(false));
+                dead_exprs.push(h);
+            }
+            _ => {}
         }
+    }
+    for h in dead_exprs {
+        func.named_expressions.shift_remove(&h);
     }
 
     stats.dead_locals_removed += dead_locals.len();

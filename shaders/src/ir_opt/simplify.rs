@@ -8,7 +8,7 @@ use naga::{
 };
 
 use super::algebraic::{
-    IntIdentity, fold_literal_binary, simplify_integer_binary_identity,
+    IntIdentity, fold_literal_binary, fold_literal_pair, simplify_integer_binary_identity,
     try_strength_reduce_unsigned_pow2,
 };
 use super::ir_helpers::{
@@ -62,6 +62,7 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
     for (h, expr) in func.expressions.iter() {
         pre_const[h.index()] = expr_is_wgsl_const(expr, &pre_const);
     }
+    let pre_resolved = infer_all_expr_types(ctx, func);
 
     let mut used_by_float_bitcast = vec![false; n];
     let mut used_inside_float_bitcast = vec![false; n];
@@ -69,15 +70,34 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
     let mut used_as_divisor = vec![false; n];
     let mut used_as_div_dividend = vec![false; n];
     let mut used_as_shift_amount = vec![false; n];
-    let mut used_as_access_index = vec![false; n];
+    let mut used_as_fixed_access_index = vec![false; n];
+    let mut used_as_dynamic_access_index = vec![false; n];
     let mut used_by_uint_convert = vec![false; n];
     let mut used_by_sint_convert = vec![false; n];
     let mut used_by_unsafe_math = vec![false; n];
     let mut used_by_int_domain_math = vec![false; n];
     for (_, expr) in func.expressions.iter() {
         match expr {
-            Expression::Access { index, .. } => {
-                used_as_access_index[index.index()] = true;
+            Expression::Access { base, index } => {
+                let is_dynamic_array = match pre_resolved[base.index()].as_ref() {
+                    Some(TypeInner::Array {
+                        size: ArraySize::Dynamic,
+                        ..
+                    }) => true,
+                    Some(TypeInner::Pointer { base: elem_ty, .. }) => matches!(
+                        ctx.types[*elem_ty].inner,
+                        TypeInner::Array {
+                            size: ArraySize::Dynamic,
+                            ..
+                        }
+                    ),
+                    _ => false,
+                };
+                if is_dynamic_array {
+                    used_as_dynamic_access_index[index.index()] = true;
+                } else {
+                    used_as_fixed_access_index[index.index()] = true;
+                }
             }
             Expression::As {
                 expr: inner,
@@ -290,7 +310,10 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
             if used_as_shift_amount[idx] && matches!(lit, Literal::U32(k) if k >= 32) {
                 return false;
             }
-            if used_as_access_index[idx] && matches!(lit, Literal::U32(_) | Literal::I32(_)) {
+            if used_as_fixed_access_index[idx] && matches!(lit, Literal::U32(_) | Literal::I32(_)) {
+                return false;
+            }
+            if used_as_dynamic_access_index[idx] && matches!(lit, Literal::I32(i) if i < 0) {
                 return false;
             }
             if used_by_uint_convert[idx]
@@ -322,7 +345,8 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
             || used_as_divisor[idx]
             || used_as_div_dividend[idx]
             || used_as_shift_amount[idx]
-            || used_as_access_index[idx]
+            || used_as_fixed_access_index[idx]
+            || used_as_dynamic_access_index[idx]
             || used_by_uint_convert[idx]
             || used_by_sint_convert[idx]
             || used_by_unsafe_math[idx]
@@ -372,27 +396,58 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         safe_to_redirect_to(inner)
                             .then_some(Rewrite::Redirect(inner, RewriteKind::CastFold))
                     }
-                    // (c) Bitcast round-trip cancellation, bitcast-through-`Select` cancellation,
-                    //     and literal bitcast folding (`convert: None`).
+                    // (c) Bitcast round-trip cancellation, bitcast-through-`Select`/`Splat`
+                    //     cancellation, and literal bitcast folding (`convert: None`).
                     (_, None) => {
                         if let Expression::As {
                             expr: orig,
-                            kind: _mid_kind,
-                            convert: None,
+                            kind: mid_kind,
+                            convert: mid_convert,
                         } = func.expressions[inner]
                         {
+                            // Exact round-trip: `bitcast<T>(bitcast<U>(x)) -> x`, plus
+                            // bit-preserving 32-bit `u32 <-> i32` numeric conversions:
+                            // `bitcast<u32>(i32(x_u32)) -> x_u32` and `bitcast<i32>(u32(x_i32)) -> x_i32`.
+                            let is_bit_preserving_mid = mid_convert.is_none()
+                                || (mid_convert == Some(4)
+                                    && matches!(mid_kind, ScalarKind::Uint | ScalarKind::Sint)
+                                    && matches!(kind, ScalarKind::Uint | ScalarKind::Sint));
                             let orig_shape = resolved[orig.index()].as_ref().and_then(value_shape);
                             match (orig_shape, inner_shape) {
                                 (Some((orig_vec, orig_s)), Some((mid_vec, mid_s)))
-                                    if orig_vec == mid_vec
+                                    if is_bit_preserving_mid
+                                        && orig_vec == mid_vec
                                         && orig_s.kind == kind
                                         && orig_s.width == mid_s.width
+                                        && (mid_convert.is_none() || orig_s.width == 4)
                                         && safe_to_redirect_to(orig) =>
                                 {
                                     Some(Rewrite::Redirect(orig, RewriteKind::Bitcast))
                                 }
                                 _ => None,
                             }
+                        } else if let Expression::Splat { size, value } = func.expressions[inner]
+                            && let Expression::As {
+                                expr: orig,
+                                convert: None,
+                                ..
+                            } = func.expressions[value]
+                            && let Some((Some(mid_vec), mid_s)) = inner_shape
+                            && mid_vec == size
+                            && resolved[orig.index()].as_ref().and_then(value_shape)
+                                == Some((
+                                    None,
+                                    Scalar {
+                                        kind,
+                                        width: mid_s.width,
+                                    },
+                                ))
+                            && (!is_const[orig.index()] || !has_const_eval_guard)
+                        {
+                            Some(Rewrite::ReplaceExpr(
+                                Expression::Splat { size, value: orig },
+                                RewriteKind::Bitcast,
+                            ))
                         } else if let Expression::Select {
                             condition,
                             accept,
@@ -448,8 +503,32 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                             None
                         }
                     }
-                    // (d) Bit-exact literal & constant `Splat(Literal)` numeric conversion folding.
+                    // (d) Bit-preserving 32-bit `u32 <-> i32` round-trip cancellation and
+                    //     bit-exact literal / constant `Splat(Literal)` numeric conversion folding.
                     (_, Some(width)) => match func.expressions[inner] {
+                        Expression::As {
+                            expr: orig,
+                            kind: mid_kind,
+                            convert: mid_convert,
+                        } if width == 4
+                            && matches!(kind, ScalarKind::Uint | ScalarKind::Sint)
+                            && matches!(mid_kind, ScalarKind::Uint | ScalarKind::Sint)
+                            && matches!(mid_convert, None | Some(4)) =>
+                        {
+                            let orig_shape = resolved[orig.index()].as_ref().and_then(value_shape);
+                            match (orig_shape, inner_shape) {
+                                (Some((orig_vec, orig_s)), Some((mid_vec, mid_s)))
+                                    if orig_vec == mid_vec
+                                        && orig_s.kind == kind
+                                        && orig_s.width == 4
+                                        && mid_s.width == 4
+                                        && safe_to_redirect_to(orig) =>
+                                {
+                                    Some(Rewrite::Redirect(orig, RewriteKind::CastFold))
+                                }
+                                _ => None,
+                            }
+                        }
                         Expression::Literal(lit) => fold_literal_as_convert(lit, kind, width)
                             .filter(|&out_lit| safe_to_become_literal(out_lit))
                             .map(|out_lit| Rewrite::Literal(out_lit, RewriteKind::CastFold)),
@@ -616,12 +695,33 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 let left = *left;
                 let right = *right;
 
-                // (a) Constant folding on literal scalar operands (`u32`, `i32`, `bool`).
+                // (a) Constant folding on literal scalar or uniform `Splat(Literal)` operands (`u32`, `i32`, `bool`).
                 if let Some(folded) =
-                    fold_literal_binary(op, &func.expressions[left], &func.expressions[right])
+                    fold_literal_binary(ctx, op, &func.expressions[left], &func.expressions[right])
                 {
                     safe_to_become_literal(folded)
                         .then_some(Rewrite::Literal(folded, RewriteKind::ConstFold))
+                } else if let (
+                    Expression::Splat {
+                        size: l_size,
+                        value: l_val,
+                    },
+                    Expression::Splat {
+                        size: r_size,
+                        value: r_val,
+                    },
+                ) = (&func.expressions[left], &func.expressions[right])
+                    && l_size == r_size
+                    && let (&Expression::Literal(ll), &Expression::Literal(rl)) =
+                        (&func.expressions[*l_val], &func.expressions[*r_val])
+                    && let Some(folded) = fold_literal_pair(op, ll, rl)
+                    && safe_to_become_literal(folded)
+                {
+                    Some(Rewrite::SplatLiteral {
+                        size: *l_size,
+                        lit: folded,
+                        kind: RewriteKind::ConstFold,
+                    })
                 } else if let Some(id_rew) = simplify_integer_binary_identity(
                     ctx,
                     op,
@@ -681,7 +781,8 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
             }
 
             // 4. Select constant folding (guarding purity of discarded arm!), `select(a, a, c) -> a`
-            //    (guarding purity of `c`), and `select(reject, accept, !c) -> select(accept, reject, c)`.
+            //    (guarding purity of `c`), nested same-condition `select`, and
+            //    `select(reject, accept, !c) -> select(accept, reject, c)`.
             Expression::Select {
                 condition,
                 accept,
@@ -690,25 +791,32 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 let condition = *condition;
                 let accept = *accept;
                 let reject = *reject;
-                if let Some(b) = const_uniform_bool(&func.expressions, condition) {
+                if let Some(b) = const_uniform_bool(ctx, &func.expressions, condition) {
                     let (target, discarded) = if b { (accept, reject) } else { (reject, accept) };
                     (pure[discarded.index()] && safe_to_redirect_to(target))
                         .then_some(Rewrite::Redirect(target, RewriteKind::ConstFold))
                 } else if accept == reject && pure[condition.index()] && safe_to_redirect_to(accept)
                 {
                     Some(Rewrite::Redirect(accept, RewriteKind::Identity))
-                } else if matches!(
-                    (
-                        &func.expressions[accept],
-                        &func.expressions[reject],
-                        resolved[condition.index()].as_ref(),
-                    ),
-                    (
-                        Expression::Literal(Literal::Bool(true)),
-                        Expression::Literal(Literal::Bool(false)),
-                        Some(TypeInner::Scalar(Scalar::BOOL)),
-                    )
-                ) && safe_to_redirect_to(condition)
+                } else if resolved[condition.index()].as_ref()
+                    == Some(&TypeInner::Scalar(Scalar::BOOL))
+                    && ((matches!(
+                        (&func.expressions[accept], &func.expressions[reject]),
+                        (
+                            Expression::Literal(Literal::Bool(true)),
+                            Expression::Literal(Literal::Bool(false)),
+                        )
+                    )) || (accept == condition
+                        && matches!(
+                            func.expressions[reject],
+                            Expression::Literal(Literal::Bool(false))
+                        ))
+                        || (reject == condition
+                            && matches!(
+                                func.expressions[accept],
+                                Expression::Literal(Literal::Bool(true))
+                            )))
+                    && safe_to_redirect_to(condition)
                 {
                     Some(Rewrite::Redirect(condition, RewriteKind::Identity))
                 } else if matches!(
@@ -727,6 +835,46 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         Expression::Unary {
                             op: UnaryOperator::LogicalNot,
                             expr: condition,
+                        },
+                        RewriteKind::Identity,
+                    ))
+                } else if let Expression::Select {
+                    condition: inner_cond,
+                    accept: inner_acc,
+                    reject: inner_rej,
+                } = func.expressions[accept]
+                    && inner_cond == condition
+                    && pure[inner_rej.index()]
+                    && !(has_const_eval_guard
+                        && is_const[condition.index()]
+                        && is_const[inner_acc.index()]
+                        && is_const[reject.index()])
+                {
+                    Some(Rewrite::ReplaceExpr(
+                        Expression::Select {
+                            condition,
+                            accept: inner_acc,
+                            reject,
+                        },
+                        RewriteKind::Identity,
+                    ))
+                } else if let Expression::Select {
+                    condition: inner_cond,
+                    accept: inner_acc,
+                    reject: inner_rej,
+                } = func.expressions[reject]
+                    && inner_cond == condition
+                    && pure[inner_acc.index()]
+                    && !(has_const_eval_guard
+                        && is_const[condition.index()]
+                        && is_const[accept.index()]
+                        && is_const[inner_rej.index()])
+                {
+                    Some(Rewrite::ReplaceExpr(
+                        Expression::Select {
+                            condition,
+                            accept,
+                            reject: inner_rej,
                         },
                         RewriteKind::Identity,
                     ))
@@ -824,7 +972,8 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 }
             }
 
-            // 6. `Swizzle` folding through `Splat` and identity swizzle elimination (`.xy`/`.xyz`/`.xyzw`).
+            // 6. `Swizzle` folding through `Splat`, chained `Swizzle` composition, and identity
+            //    swizzle elimination (`.xy`/`.xyz`/`.xyzw`).
             Expression::Swizzle {
                 size,
                 vector,
@@ -844,6 +993,27 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                     {
                         Some(Rewrite::ReplaceExpr(
                             Expression::Splat { size, value },
+                            RewriteKind::VectorExtract,
+                        ))
+                    }
+                    Expression::Swizzle {
+                        size: inner_size,
+                        vector: orig,
+                        pattern: inner_pat,
+                    } if pattern[..count]
+                        .iter()
+                        .all(|&c| swizzle_component_index(c) < inner_size as u32) =>
+                    {
+                        let mut composed = [SwizzleComponent::X; 4];
+                        for i in 0..count {
+                            composed[i] = inner_pat[swizzle_component_index(pattern[i]) as usize];
+                        }
+                        Some(Rewrite::ReplaceExpr(
+                            Expression::Swizzle {
+                                size,
+                                vector: orig,
+                                pattern: composed,
+                            },
                             RewriteKind::VectorExtract,
                         ))
                     }
@@ -1465,9 +1635,16 @@ fn swizzle_component_index(c: SwizzleComponent) -> u32 {
 }
 
 #[inline]
-fn const_uniform_bool(exprs: &Arena<Expression>, h: Handle<Expression>) -> Option<bool> {
+fn const_uniform_bool(
+    ctx: &ModuleContext<'_>,
+    exprs: &Arena<Expression>,
+    h: Handle<Expression>,
+) -> Option<bool> {
     match exprs[h] {
         Expression::Literal(Literal::Bool(b)) => Some(b),
+        Expression::ZeroValue(ty) if ctx.types[ty].inner == TypeInner::Scalar(Scalar::BOOL) => {
+            Some(false)
+        }
         Expression::Splat { value, .. } => match exprs[value] {
             Expression::Literal(Literal::Bool(b)) => Some(b),
             _ => None,
