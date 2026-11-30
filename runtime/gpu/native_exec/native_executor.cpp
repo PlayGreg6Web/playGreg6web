@@ -52,6 +52,7 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -3670,7 +3671,7 @@ struct NativeExecutor::Impl {
         if (v.size() > 12) o += ", {\"more\": " + std::to_string(v.size() - 12) + "}";
         return o + "]";
     }
-    std::deque<InflightSubmit> inflight;
+    InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
@@ -3718,8 +3719,7 @@ struct NativeExecutor::Impl {
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
-        if (inflight.size() >= 64) inflight.pop_front();
-        inflight.push_back(f);
+        inflight.track(f);
         ++stats.submits_tracked;
         stall_signal();
         struct Done {
@@ -3741,27 +3741,28 @@ struct NativeExecutor::Impl {
         if (lost) return;
         const uint64_t seq = submits_done++;
         const uint64_t t = now_ns();
-        while (!inflight.empty() && inflight.front().seq <= seq) {
-            if (inflight.front().seq == seq) {
-                const uint64_t dt = t - inflight.front().t_ns;
-                if (dt > stats.submit_gpu_max_ns) {
-                    stats.submit_gpu_max_ns = dt;
-                    stats.submit_gpu_max_frame = inflight.front().frame;
-                }
+        if (const InflightSubmit* f = inflight.oldest(); f && f->seq == seq) {
+            const uint64_t dt = t - f->t_ns;
+            if (dt > stats.submit_gpu_max_ns) {
+                stats.submit_gpu_max_ns = dt;
+                stats.submit_gpu_max_frame = f->frame;
             }
-            inflight.pop_front();
         }
+        inflight.complete(seq);
     }
 
     // The submits the GPU had not finished (JSON, oldest first) into stats.device_lost_inflight; kept when
-    // nothing is in flight any more (a second call for the same loss).
+    // nothing is in flight any more (a second call for the same loss). The first entry is the oldest
+    // incomplete submit ("oldest_incomplete": true), the one a DEVICE_HUNG most likely is; submits beyond the
+    // record's capacity were newer and are summarised by a trailing {"dropped_newer": ...} entry.
     void note_lost_inflight() {
         if (inflight.empty()) return;
         const uint64_t t = now_ns();
         std::string o = "[";
-        for (const InflightSubmit& f : inflight) {
+        for (const InflightSubmit& f : inflight.kept()) {
             if (o.size() > 1) o += ", ";
-            o += "{\"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
+            o += "{\"seq\": " + std::to_string(f.seq) + ", \"oldest_incomplete\": " +
+                 (&f == inflight.oldest() ? "true" : "false") + ", \"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
                  ", \"command_buffers\": " + std::to_string(f.command_buffers) + ", \"draws\": " + std::to_string(f.draws) +
                  ", \"dispatches\": " + std::to_string(f.dispatches) + ", \"indirect\": " + std::to_string(f.indirect) +
                  ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
@@ -3772,6 +3773,13 @@ struct NativeExecutor::Impl {
                  hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
                  "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
                  std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
+        }
+        if (const auto d = inflight.dropped_summary(); d.count) {
+            if (o.size() > 1) o += ", ";
+            o += "{\"dropped_newer\": " + std::to_string(d.count) + ", \"first_seq\": " + std::to_string(d.first_seq) +
+                 ", \"last_seq\": " + std::to_string(d.last_seq) + ", \"first_frame\": " + std::to_string(d.first_frame) +
+                 ", \"last_frame\": " + std::to_string(d.last_frame) + ", \"draws\": " + std::to_string(d.draws) +
+                 ", \"dispatches\": " + std::to_string(d.dispatches) + "}";
         }
         o += "]";
         stats.device_lost_inflight = o;

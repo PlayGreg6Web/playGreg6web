@@ -377,7 +377,10 @@ one step further, it rebuilds.
 - **Why it was lost.** Dawn's lost reason and message (`device_lost_reason`, `device_lost_message`; a TDR
   shows `DXGI_ERROR_DEVICE_HUNG`) and the submits the GPU had not finished (`device_lost_inflight`: age,
   frame, command buffers, draws, dispatches, indirect calls, usage-snapshot bytes, the largest direct draw
-  (vertices x instances) and dispatch (workgroups)). Every frame / read-back submit is watched with
+  (vertices x instances) and dispatch (workgroups)). The record is `InflightRecord` (`inflight_model.h`):
+  completions prune it, the first entry is the oldest incomplete submit (`oldest_incomplete`, the one a hang
+  most likely is) and when more than 64 are in flight the NEWER ones are dropped and summarised by a trailing
+  `dropped_newer` entry. Every frame / read-back submit is watched with
   `OnSubmittedWorkDone` (`submits_tracked`, `submit_gpu_max_ms`, `submit_gpu_max_frame`).
 - **TDR guards.** A direct draw is cut to 2^26 vertices (indices) x instances (`draws_clamped`); the
   ExecuteIndirect clamp pass (`bridge::indirect_clamp_wgsl`) cuts every indirect draw to the same work and

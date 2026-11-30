@@ -24,6 +24,7 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -1770,6 +1771,51 @@ void test_adapter_model() {
     CHECK(!same_adapter(gpu, other));
     CHECK(same_adapter(warp, warp));  // --adapter warp runs stay on WARP
 }
+// The in-flight record of a device loss keeps the OLDEST incomplete submits: a hang is the oldest one, so a
+// full record drops the newer submits (summarised) and completions prune the finished ones.
+void test_inflight_record() {
+    using namespace playgta6::gpu::native_exec;
+    struct Sub {
+        uint64_t seq = 0, frame = 0, draws = 0, dispatches = 0;
+    };
+    const auto sub = [](uint64_t seq) { return Sub{seq, 100 + seq, 2, 3}; };
+
+    // More than 64 in flight, none finished: the oldest 64 stay, the 36 newer ones are summarised.
+    InflightRecord<Sub> rec;
+    for (uint64_t i = 0; i < 100; ++i) rec.track(sub(i));
+    CHECK(rec.kept().size() == kInflightRecordCapacity);
+    CHECK(rec.oldest() && rec.oldest()->seq == 0 && rec.kept().back().seq == 63);
+    CHECK(rec.dropped_total() == 36);
+    auto d = rec.dropped_summary();
+    CHECK(d.count == 36 && d.first_seq == 64 && d.last_seq == 99 && d.first_frame == 164 && d.last_frame == 199);
+    CHECK(d.draws == 72 && d.dispatches == 108);
+
+    // Completions prune finished submits (and everything older); the dropped ones that finished leave the summary.
+    rec.complete(9);
+    CHECK(rec.kept().size() == 54 && rec.oldest()->seq == 10);
+    CHECK(rec.dropped_summary().count == 36);
+    rec.complete(69);
+    CHECK(rec.kept().empty() && !rec.oldest());
+    d = rec.dropped_summary();
+    CHECK(d.count == 30 && d.first_seq == 70 && d.last_seq == 99);
+    CHECK(!rec.empty());  // dropped work still in flight: the loss record is not empty
+    rec.complete(99);
+    CHECK(rec.empty() && rec.dropped_summary().count == 0);
+
+    // Room freed by a completion is used again by the next submit; the incomplete older ones keep their place.
+    InflightRecord<Sub> small(3);
+    for (uint64_t i = 0; i < 5; ++i) small.track(sub(i));  // kept 0..2, dropped 3, 4
+    small.complete(0);
+    small.track(sub(5));  // kept 1, 2, 5
+    CHECK(small.kept().size() == 3 && small.oldest()->seq == 1 && small.kept().back().seq == 5);
+    small.complete(3);  // 1, 2 and the dropped 3 are done; 5 stays, the dropped 4 is still in flight
+    CHECK(small.kept().size() == 1 && small.oldest()->seq == 5);
+    d = small.dropped_summary();
+    CHECK(d.count == 1 && d.first_seq == 4 && d.last_seq == 4);
+    small.clear();
+    CHECK(small.empty() && small.dropped_total() == 0);
+}
+
 void test_gpu_stall_watch() {
     constexpr uint64_t ms = 1000000ull;
     GpuStallWatch w(8000 * ms);
@@ -2515,6 +2561,7 @@ int main() {
     test_view_alias_model();
     test_clear_model();
     test_gpu_stall_watch();
+    test_inflight_record();
     test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();
