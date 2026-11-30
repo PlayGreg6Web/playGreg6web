@@ -602,6 +602,13 @@ bool request_exit(int32_t exit_code);
 // terminates the process: execution cannot resume after a host fault.
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc);
 
+// True when the calling thread is a guest thread other than the boot's main thread and the boot
+// has already ended (run bound, stop request, exit, fault): the outcome is decided, so a fault of
+// a thread that outlives it (e.g. the title's frame watchdog firing because the main thread was
+// stopped while the harness tears down) is logged and must not replace it. The caller parks the
+// thread instead of reporting the fault. False otherwise (report as usual).
+bool late_guest_fault(const char* kind);
+
 // Asks the running boot to stop cleanly (thread-safe, any thread, e.g. the live window's close):
 // the boot thread stops at its next dispatch like a bound (status limit, kind "stop_requested")
 // and the harness writes the normal report. Sticky until the process ends.
