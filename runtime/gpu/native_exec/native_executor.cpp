@@ -44,6 +44,7 @@
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
 #include "gpu/native_exec/bind_group_dedup.h"
+#include "gpu/native_exec/bind_group_shape_probe.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
@@ -1683,6 +1684,9 @@ struct NativeExecutor::Impl {
             max_uniform_binding = limits.maxUniformBufferBindingSize;
             max_storage_binding = limits.maxStorageBufferBindingSize;
             stage_limits.uniform_buffers = limits.maxUniformBuffersPerShaderStage;
+            std::fprintf(stderr, "[bg_shape] limits: maxDynamicUniformBuffersPerPipelineLayout %u maxDynamicStorageBuffersPerPipelineLayout %u minUniformBufferOffsetAlignment %u minStorageBufferOffsetAlignment %u\n",
+                         limits.maxDynamicUniformBuffersPerPipelineLayout, limits.maxDynamicStorageBuffersPerPipelineLayout,
+                         limits.minUniformBufferOffsetAlignment, limits.minStorageBufferOffsetAlignment);
             stage_limits.storage_buffers = limits.maxStorageBuffersPerShaderStage;
             stage_limits.sampled_textures = limits.maxSampledTexturesPerShaderStage;
             stage_limits.samplers = limits.maxSamplersPerShaderStage;
@@ -8138,6 +8142,31 @@ struct NativeExecutor::Impl {
         std::vector<uint32_t> dyn_bindings;
         std::vector<uint8_t> tex_w;
     } bg_scratch;
+    // Temporary measurement (bind_group_shape_probe.h): PG6_BG_SHAPE_PROBE=1.
+    const bool bg_shape_on = [] {
+        const char* v = std::getenv("PG6_BG_SHAPE_PROBE");
+        return v && *v && *v != '0';
+    }();
+    BgShapeProbe bg_shape;
+    std::vector<BgShapeEntry> bg_shape_scratch;
+    uint64_t bg_shape_last_log_ns = 0;
+    void bg_shape_log() {
+        const BgShapeProbe::Stats& s = bg_shape.stats();
+        auto u = [](uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::fprintf(stderr,
+                     "[bg_shape] present=%llu groups=%llu first=%llu ident=%llu offset=%llu size=%llu buffer=%llu texture=%llu "
+                     "ent_uniform=%llu ent_storage=%llu ent_ro_storage=%llu ent_other=%llu ent_dynamic=%llu "
+                     "off_uniform=%llu off_storage=%llu off_already_dyn=%llu off_unaligned=%llu off_fit=%llu "
+                     "off_n=%llu/%llu/%llu/%llu/%llu/%llu frames=%llu dbuf_sum=%llu dbuf_max=%llu doff_sum=%llu doff_max=%llu\n",
+                     u(stats.present_packets), u(s.groups), u(s.cls[0]), u(s.cls[1]), u(s.cls[2]), u(s.cls[3]), u(s.cls[4]),
+                     u(s.cls[5]), u(s.uniform_entries), u(s.storage_entries), u(s.ro_storage_entries), u(s.other_entries),
+                     u(s.already_dynamic_entries), u(s.off_uniform), u(s.off_storage), u(s.off_already_dynamic),
+                     u(s.off_unaligned), u(s.off_fit_all_buffers), u(s.off_per_group[0]), u(s.off_per_group[1]),
+                     u(s.off_per_group[2]), u(s.off_per_group[3]), u(s.off_per_group[4]), u(s.off_per_group[5]), u(s.frames),
+                     u(s.distinct_buffers_sum), u(s.distinct_buffers_max), u(s.distinct_off_buffers_sum),
+                     u(s.distinct_off_buffers_max));
+        std::fflush(stderr);
+    }
 
     bool create_bind_group2(const Packet& p) {
         if (p.payload_bytes < 16) return false;
@@ -8579,6 +8608,34 @@ struct NativeExecutor::Impl {
         else {
             // The same layout and entry objects as a cached group: that group (--dump-inputs keeps per-id
             // dummy records in bg_infos, so it creates every group).
+            if (bg_shape_on) {
+                bg_shape.frame(stats.present_packets);
+                bg_shape_scratch.clear();
+                for (size_t i = 0; i < wes.size(); ++i) {
+                    BgShapeEntry k;
+                    k.binding = wes[i].binding;
+                    k.buffer = wes[i].buffer.Get();
+                    k.offset = wes[i].offset;
+                    k.size = wes[i].size;
+                    k.sampler = wes[i].sampler.Get();
+                    k.view = wes[i].textureView.Get();
+                    for (const LayoutEntry& x : rec.entries)
+                        if (x.binding == k.binding) {
+                            if (x.kind == 0) k.buffer_type = x.subtype, k.dynamic = x.dynamic;
+                            break;
+                        }
+                    if (k.buffer_type == 0xff && k.buffer)
+                        for (const LayoutEntry& x : rec.manifest_buffers)
+                            if (x.binding == k.binding) { k.buffer_type = x.subtype; break; }
+                    bg_shape_scratch.push_back(k);
+                }
+                bg_shape.add(rec.layout.Get(), bg_shape_scratch);
+                const uint64_t t = now_ns();
+                if (t - bg_shape_last_log_ns > 2'000'000'000ull) {
+                    bg_shape_last_log_ns = t;
+                    bg_shape_log();
+                }
+            }
             const bool dedup = bg_dedup.enabled() && options.dump_inputs.empty();
             wgpu::BindGroup created;
             if (dedup) {
