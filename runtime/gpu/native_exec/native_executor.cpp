@@ -69,6 +69,7 @@
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
+#include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/screenshot_model.h"
@@ -4001,6 +4002,280 @@ struct NativeExecutor::Impl {
                     if (auto it = inline_sigs.find(h); it != inline_sigs.end())
                         std::fprintf(stderr, "[native_exec] in-flight inline cs %s: %s\n", hash_hex(h).c_str(), it->second.c_str());
         inflight.clear();
+    }
+
+    // ---- --reorder-measure (reorder_window_model.h, #663): how many passes a reordering window would save.
+    // Measurement only: the recorded commands are read, never changed. Fed one packet at a time from
+    // execute(), so the commands are seen before either encode path (present / early read-back flush) runs.
+    struct ReorderBind {
+        std::vector<RwAccess> acc;
+        bool known = true;
+    };
+    std::vector<ReorderWindow> reorder_models;
+    std::vector<ReorderBind> reorder_binds;  // by group index, as set since the pass began
+    std::array<std::optional<RwAccess>, kGpuMaxVertexBuffers> reorder_vbs;
+    std::optional<RwAccess> reorder_ib;
+    enum class ReorderMode : uint8_t { None, Render, Compute } reorder_mode = ReorderMode::None;
+    size_t reorder_scanned = 0;  // pass_cmds already fed
+    uint64_t reorder_seen_presents = 0, reorder_seen_flushes = 0;
+    std::unordered_set<const void*> reorder_dummy_views;
+    size_t reorder_dummy_count = SIZE_MAX;
+    std::vector<RwAccess> reorder_scratch;
+    int reorder_swapchain = 0;  // the swapchain's identity in access sets
+
+    template <typename F>
+    void reorder_each(F f) {
+        for (ReorderWindow& m : reorder_models) f(m);
+    }
+    void reorder_clear_binds() {
+        reorder_binds.clear();
+        for (auto& v : reorder_vbs) v.reset();
+        reorder_ib.reset();
+    }
+    // Before a packet: an early read-back flush (end of the previous batch) took the head of pass_cmds; the
+    // tail it left was already fed.
+    void reorder_sync() {
+        if (reorder_models.empty()) {
+            reorder_models.emplace_back(0, true);  // upper bound: attachments / load ops only, whole segment
+            reorder_models.emplace_back(8);
+            reorder_models.emplace_back(64);
+        }
+        if (stats.early_readback_flushes != reorder_seen_flushes || pass_cmds.size() < reorder_scanned) {
+            reorder_seen_flushes = stats.early_readback_flushes;
+            reorder_each([](ReorderWindow& m) { m.barrier(); });
+            reorder_scanned = pass_cmds.size();
+        }
+    }
+    // After a packet: feeds the commands it recorded; a present ends the frame.
+    void reorder_feed() {
+        if (stats.present_packets != reorder_seen_presents) {
+            reorder_seen_presents = stats.present_packets;
+            reorder_each([](ReorderWindow& m) { m.end_frame(); });
+            reorder_clear_binds();
+            reorder_mode = ReorderMode::None;
+            reorder_scanned = pass_cmds.size();
+            return;
+        }
+        if (pass_cmds.size() < reorder_scanned) {  // BeginFrame / a dropped frame
+            reorder_each([](ReorderWindow& m) { m.barrier(); });
+            reorder_scanned = 0;
+        }
+        for (; reorder_scanned < pass_cmds.size(); ++reorder_scanned) reorder_cmd(pass_cmds[reorder_scanned]);
+    }
+
+    static RwAccess reorder_buffer(const wgpu::Buffer& b, uint64_t offset, bool write) {
+        RwAccess a;
+        a.res = b.Get();
+        a.write = write;
+        // to the end of the buffer: covers every size fix the executor applies (min-size extension, the remap)
+        a.lo = offset;
+        a.hi = b.GetSize();
+        return a;
+    }
+    std::optional<RwAccess> reorder_buffer_id(uint32_t id, uint64_t offset) {
+        auto it = buffers.find(id);
+        if (it == buffers.end() || !it->second.buffer) return std::nullopt;
+        return reorder_buffer(it->second.buffer, offset, false);
+    }
+    static RwAccess reorder_texture(const void* tex, uint32_t mip, uint32_t mips, uint32_t layer, uint32_t layers,
+                                    uint8_t aspects, bool write, bool attachment) {
+        RwAccess a;
+        a.res = tex;
+        a.texture = true;
+        a.write = write;
+        a.attachment = attachment;
+        a.mip_base = mip;
+        a.mip_count = mips;
+        a.layer_base = layer;
+        a.layer_count = layers;
+        a.aspects = aspects;
+        return a;
+    }
+    static uint8_t reorder_aspects(wgpu::TextureAspect a) {
+        return a == wgpu::TextureAspect::StencilOnly ? 2 : a == wgpu::TextureAspect::DepthOnly ? 1 : 3;
+    }
+
+    // Everything a group set by the stream can reach: the descriptor's real resources (the remap binds from
+    // them too), the created group's buffers / views, the textures behind its depth twins. A view the executor
+    // cannot trace to a texture (another twin, a copy) makes the group unknown.
+    ReorderBind reorder_resolve(const SetBindGroup2Cmd& c) {
+        ReorderBind r;
+        if (c.invalid || !c.desc || !c.bind_group) {
+            r.known = false;
+            return r;
+        }
+        if (dummy_views.size() != reorder_dummy_count) {
+            reorder_dummy_count = dummy_views.size();
+            reorder_dummy_views.clear();
+            for (const auto& kv : dummy_views) reorder_dummy_views.insert(kv.second.Get());
+        }
+        const BgDesc& d = *c.desc;
+        for (size_t i = 0; i < d.model.size() && i < d.handles.size(); ++i) {
+            const RemapResource& m = d.model[i];
+            const BgHandles& h = d.handles[i];
+            if (h.buffer) {
+                uint64_t off = m.buffer_offset;
+                if (m.has_dynamic_offset) {
+                    if (m.dynamic_offset_index < c.offsets.size()) off += c.offsets[m.dynamic_offset_index];
+                    else off = 0;
+                }
+                r.acc.push_back(reorder_buffer(h.buffer, off, m.kind == WgslBindingKind::Storage));
+            } else if (h.view) {
+                auto it = view_meta.find(h.view.Get());
+                if (it == view_meta.end() || !it->second.tex) {
+                    r.known = false;
+                    continue;
+                }
+                const TexViewMeta& vm = it->second;
+                r.acc.push_back(reorder_texture(vm.tex.Get(), vm.base_mip, vm.mip_count, vm.base_layer, vm.layer_count,
+                                                reorder_aspects(vm.aspect), m.kind == WgslBindingKind::StorageTexture,
+                                                false));
+            }
+        }
+        for (uint32_t id : d.twin_texs) {
+            auto it = textures.find(id);
+            if (it == textures.end() || !it->second.texture) r.known = false;
+            else r.acc.push_back(reorder_texture(it->second.texture.Get(), 0, UINT32_MAX, 0, UINT32_MAX, 3, false, false));
+        }
+        auto bit = bg_infos.find(c.bind_group.Get());
+        if (bit == bg_infos.end() || !bit->second) {
+            if (!r.acc.empty()) r.known = false;  // the created group's entries cannot be checked
+            return r;
+        }
+        const BgInfo& info = *bit->second;
+        for (const BgBufInfo& b : info.bufs) {
+            uint64_t off = b.offset;
+            if (b.dyn_rank >= 0) {
+                if (static_cast<size_t>(b.dyn_rank) < c.offsets.size()) off += c.offsets[static_cast<size_t>(b.dyn_rank)];
+                else off = 0;
+            }
+            r.acc.push_back(reorder_buffer(b.buffer, off, b.writable));
+        }
+        for (const wgpu::BindGroupEntry& e : info.entries) {
+            if (!e.textureView) continue;
+            auto it = view_meta.find(e.textureView.Get());
+            if (it != view_meta.end() && it->second.tex) continue;  // a real view: in the descriptor or `texs`
+            if (reorder_dummy_views.count(e.textureView.Get())) continue;
+            if (d.twin_texs.empty()) r.known = false;
+        }
+        for (const BgTexInfo& t : info.texs)
+            r.acc.push_back(reorder_texture(t.meta.tex.Get(), t.meta.base_mip, t.meta.mip_count, t.meta.base_layer,
+                                            t.meta.layer_count, reorder_aspects(t.meta.aspect), t.writable, false));
+        return r;
+    }
+
+    // The accesses of a draw / dispatch with the current bindings, into reorder_scratch; false: unknown.
+    bool reorder_gather(std::optional<std::pair<uint32_t, uint64_t>> indirect, bool draw) {
+        reorder_scratch.clear();
+        bool known = true;
+        for (const ReorderBind& b : reorder_binds) {
+            known = known && b.known;
+            reorder_scratch.insert(reorder_scratch.end(), b.acc.begin(), b.acc.end());
+        }
+        if (draw) {
+            for (const auto& v : reorder_vbs)
+                if (v) reorder_scratch.push_back(*v);
+            if (reorder_ib) reorder_scratch.push_back(*reorder_ib);
+        }
+        if (indirect) {
+            if (auto a = reorder_buffer_id(indirect->first, indirect->second)) reorder_scratch.push_back(*a);
+            else known = false;
+        }
+        return known;
+    }
+
+    void reorder_begin_pass(const BeginPassCmd& b) {
+        uint64_t key = 1469598103934665603ull;
+        auto mix = [&](uint64_t v) { key = (key ^ v) * 1099511628211ull; };
+        bool loads = true, stores = true;
+        std::vector<RwAccess> atts;
+        mix(b.color_count);
+        for (uint32_t i = 0; i < b.color_count && i < b.colors.size(); ++i) {
+            const ColorAtt& a = b.colors[i];
+            mix(a.texture_id);
+            mix(a.base_mip);
+            mix(a.base_layer);
+            mix(a.fmt);
+            mix(a.samples);
+            if (a.texture_id == 0) continue;
+            loads = loads && a.load == LoadOp::Load;
+            stores = stores && a.store == StoreOp::Store;
+            const void* tex = &reorder_swapchain;
+            bool vol = false;
+            if (!a.swapchain) {
+                auto it = textures.find(a.texture_id);
+                if (it == textures.end() || !it->second.texture) continue;
+                tex = it->second.texture.Get();
+                vol = it->second.geom.dimension == 2;
+            }
+            atts.push_back(reorder_texture(tex, a.base_mip, 1, vol ? 0 : a.base_layer, vol ? UINT32_MAX : 1, 3, true, true));
+        }
+        mix(b.has_ds);
+        if (b.has_ds) {
+            const GpuRenderPassDepthStencilAttachment& d = b.ds;
+            mix(d.texture_id);
+            mix(d.view.base_mip_level);
+            mix(d.view.base_array_layer);
+            mix(b.ds_fmt);
+            mix(d.depth_read_only);
+            mix(d.stencil_read_only);
+            constexpr auto kLoad = static_cast<uint8_t>(GpuLoadOp::Load);
+            constexpr auto kDiscard = static_cast<uint8_t>(GpuStoreOp::Discard);
+            loads = loads && (d.depth_read_only || d.depth_load_op == 0 || d.depth_load_op == kLoad) &&
+                    (d.stencil_read_only || d.stencil_load_op == 0 || d.stencil_load_op == kLoad);
+            stores = stores && d.depth_store_op != kDiscard && d.stencil_store_op != kDiscard;
+            auto it = textures.find(d.texture_id);
+            if (it != textures.end() && it->second.texture)
+                atts.push_back(reorder_texture(it->second.texture.Get(), d.view.base_mip_level, 1, d.view.base_array_layer,
+                                               1, 3, !(d.depth_read_only && d.stencil_read_only), true));
+        }
+        reorder_each([&](ReorderWindow& m) { m.begin_render(key, loads, stores, atts); });
+    }
+
+    void reorder_cmd(const PassCmd& c) {
+        if (const auto* bp = std::get_if<BeginPassBox>(&c)) {
+            reorder_clear_binds();
+            reorder_mode = ReorderMode::Render;
+            if (*bp) reorder_begin_pass(**bp);
+        } else if (std::get_if<EndPassCmd>(&c)) {
+            if (reorder_mode == ReorderMode::Render) {
+                reorder_each([](ReorderWindow& m) { m.end_render(); });
+                reorder_clear_binds();
+                reorder_mode = ReorderMode::None;
+            }
+        } else if (std::get_if<SetComputePipelineCmd>(&c)) {
+            if (reorder_mode != ReorderMode::Compute) {
+                reorder_clear_binds();
+                reorder_mode = ReorderMode::Compute;
+            }
+        } else if (const auto* bg = std::get_if<SetBindGroup2Cmd>(&c)) {
+            if (bg->group >= 32) return;
+            if (reorder_binds.size() <= bg->group) reorder_binds.resize(bg->group + 1);
+            reorder_binds[bg->group] = reorder_resolve(*bg);
+        } else if (const auto* b1 = std::get_if<SetBindGroup1Cmd>(&c)) {
+            if (b1->group >= 32) return;
+            if (reorder_binds.size() <= b1->group) reorder_binds.resize(b1->group + 1);
+            reorder_binds[b1->group] = ReorderBind{{}, false};
+        } else if (const auto* vb = std::get_if<SetVertexBufferCmd>(&c)) {
+            if (vb->slot < reorder_vbs.size()) reorder_vbs[vb->slot] = reorder_buffer_id(vb->id, vb->offset);
+        } else if (const auto* ib = std::get_if<SetIndexBufferCmd>(&c)) {
+            reorder_ib = reorder_buffer_id(ib->id, ib->offset);
+        } else if (std::get_if<DrawCmd>(&c) || std::get_if<DrawIndexedCmd>(&c)) {
+            const bool known = reorder_gather(std::nullopt, true);
+            reorder_each([&](ReorderWindow& m) { m.draw(reorder_scratch, known); });
+        } else if (std::get_if<DispatchCmd>(&c)) {
+            const bool known = reorder_gather(std::nullopt, false);
+            reorder_each([&](ReorderWindow& m) { m.dispatch(reorder_scratch, known); });
+        } else if (const auto* in = std::get_if<IndirectCmd>(&c)) {
+            const bool known = reorder_gather(std::make_pair(in->id, in->offset), in->kind != 2);
+            if (in->kind == 2) reorder_each([&](ReorderWindow& m) { m.dispatch(reorder_scratch, known); });
+            else reorder_each([&](ReorderWindow& m) { m.draw(reorder_scratch, known); });
+        } else if (std::get_if<QueryCmd>(&c)) {
+            if (reorder_mode == ReorderMode::Render) reorder_each([](ReorderWindow& m) { m.pin(); });
+            else reorder_each([](ReorderWindow& m) { m.barrier(); });
+        } else if (std::get_if<ReadbackCmd>(&c) || std::get_if<CopyTextureCmd>(&c) || std::get_if<ResolveQueryCmd>(&c)) {
+            reorder_each([](ReorderWindow& m) { m.barrier(); });  // the title's bindings survive (end_for_copy)
+        }
     }
 
     // ---- packets ----
@@ -13540,7 +13815,13 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     const uint64_t bind_ns0 = s.stats.opcode_ns[kBindGroupOp] + s.stats.opcode_ns[kBindGroup2Op];
     const uint64_t texture_ns0 = s.stats.opcode_ns[kTextureOp];
     const uint64_t t0 = Impl::now_ns();
-    const WalkResult r = walk_packets(data, len, [&](const Packet& p) { return s.dispatch(p); });
+    const WalkResult r = walk_packets(data, len, [&](const Packet& p) {
+        if (!s.options.reorder_measure) return s.dispatch(p);
+        s.reorder_sync();
+        const bool ok = s.dispatch(p);
+        s.reorder_feed();
+        return ok;
+    });
     s.stats.packets += r.packets;
     s.stats.bytes += r.bytes;
     if (r.truncated) ++s.stats.truncated_batches;
@@ -14157,6 +14438,38 @@ std::string NativeExecutor::stats_json() const {
     num("ns_flush_encode", st.ns_flush_encode);
     num("ns_flush_submit", st.ns_flush_submit);
     num("ns_flush_collect", st.ns_flush_collect);
+    if (!impl_->reorder_models.empty()) {
+        auto rs = [](const ReorderStats& r) {
+            std::string o = "{";
+            auto f = [&](const char* k, uint64_t v) { o += (o.size() > 1 ? ", \"" : "\"") + std::string(k) + "\": " + std::to_string(v); };
+            f("frames", r.frames);
+            f("segments", r.segments);
+            f("draws", r.draws);
+            f("dispatches", r.dispatches);
+            f("render_units", r.render_units);
+            f("compute_units", r.compute_units);
+            f("render_joined", r.render_joined);
+            f("render_joined_adjacent", r.render_joined_adjacent);
+            f("compute_joined", r.compute_joined);
+            f("passes_removed", r.passes_removed());
+            f("unknown_units", r.unknown_units);
+            f("stop_dependency", r.stop_dependency);
+            f("stop_unknown", r.stop_unknown);
+            f("stop_window", r.stop_window);
+            f("stop_segment", r.stop_segment);
+            f("switches_before", r.switches_before);
+            f("switches_after", r.switches_after);
+            return o + "}";
+        };
+        j += "\"reorder_window\": [";
+        for (size_t i = 0; i < impl_->reorder_models.size(); ++i) {
+            const ReorderWindow& m = impl_->reorder_models[i];
+            j += (i ? ", " : "") + std::string("{\"window\": ") + std::to_string(m.window()) +
+                 ", \"ignore_hazards\": " + (m.ignore_hazards() ? "1" : "0") + ", \"total\": " + rs(m.total()) +
+                 ", \"heavy\": " + rs(m.heavy()) + "}";
+        }
+        j += "], ";
+    }
     j += "\"pass_cmd_ns\": {";
     for (size_t i = 0, n = 0; i < kPassCmdKinds; ++i) {
         if (!st.pass_cmd_count[i]) continue;

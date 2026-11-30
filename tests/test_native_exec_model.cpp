@@ -38,6 +38,7 @@
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
 #include "gpu/native_exec/present_model.h"
+#include "gpu/native_exec/reorder_window_model.h"
 #include "gpu/native_exec/replay_frames.h"
 #include "gpu/native_exec/rt_prelude_model.h"
 #include "gpu/native_exec/shader_workers.h"
@@ -2941,6 +2942,176 @@ void test_rt_prelude_model() {
     CHECK(wgsl_needs_rt_bvh_prelude(commented_def, true));
 }
 
+void test_reorder_window_model() {
+    int bufs[4], texs[2];
+    auto buf = [&](int i, bool w, uint64_t lo = 0, uint64_t hi = UINT64_MAX) {
+        RwAccess a;
+        a.res = &bufs[i];
+        a.write = w;
+        a.lo = lo;
+        a.hi = hi;
+        return a;
+    };
+    auto att = [&](int i) {
+        RwAccess a;
+        a.res = &texs[i];
+        a.texture = true;
+        a.write = true;
+        a.attachment = true;
+        a.mip_count = a.layer_count = 1;
+        return a;
+    };
+    auto sampled = [&](int i) {
+        RwAccess a;
+        a.res = &texs[i];
+        a.texture = true;
+        return a;
+    };
+    // R C R C R on one target, the dispatches write a buffer no draw touches: both render passes join the
+    // first, both compute runs join into one: 5 passes -> 2, 4 switches -> 1.
+    {
+        ReorderWindow w(16);
+        for (int i = 0; i < 3; ++i) {
+            w.begin_render(7, i > 0, true, {att(0)});
+            w.draw({buf(0, false)}, true);
+            w.end_render();
+            if (i < 2) w.dispatch({buf(1, true)}, true);
+        }
+        w.end_frame(1, 999);
+        const ReorderStats& t = w.total();
+        CHECK(t.render_units == 3 && t.compute_units == 2 && t.draws == 3 && t.dispatches == 2);
+        CHECK(t.render_joined == 2 && t.render_joined_adjacent == 0 && t.compute_joined == 1);
+        CHECK(t.passes_removed() == 3 && t.switches_before == 4 && t.switches_after == 1);
+        CHECK(w.heavy().frames == 1 && w.heavy().passes_removed() == 3);
+    }
+    // The dispatch writes what the next pass reads: nothing moves (read-after-write).
+    {
+        ReorderWindow w(16);
+        w.begin_render(7, false, true, {att(0)});
+        w.draw({}, true);
+        w.end_render();
+        w.dispatch({buf(1, true)}, true);
+        w.begin_render(7, true, true, {att(0)});
+        w.draw({buf(1, false)}, true);
+        w.end_render();
+        w.end_frame();
+        CHECK(w.total().passes_removed() == 0 && w.total().stop_dependency == 1 && w.total().switches_after == 2);
+        CHECK(w.heavy().frames == 0);
+    }
+    // Disjoint byte ranges of one buffer are independent; overlapping ones are not.
+    {
+        ReorderWindow w(16);
+        w.begin_render(7, false, true, {att(0)});
+        w.draw({buf(2, false, 0, 256)}, true);
+        w.end_render();
+        w.dispatch({buf(2, true, 256, 512)}, true);
+        w.begin_render(7, true, true, {att(0)});
+        w.draw({buf(2, false, 512, 768)}, true);
+        w.end_render();
+        w.end_frame();
+        CHECK(w.total().render_joined == 1);
+        ReorderWindow v(16);
+        v.begin_render(7, false, true, {att(0)});
+        v.draw({}, true);
+        v.end_render();
+        v.dispatch({buf(2, true, 256, 512)}, true);
+        v.begin_render(7, true, true, {att(0)});
+        v.draw({buf(2, false, 500, 768)}, true);
+        v.end_render();
+        v.end_frame();
+        CHECK(v.total().render_joined == 0 && v.total().stop_dependency == 1);
+    }
+    // The dispatch samples the previous pass's target (it must stay after it); the next pass can still not
+    // move before the dispatch (it writes the texture the dispatch reads: write-after-read).
+    {
+        ReorderWindow w(16);
+        w.begin_render(7, false, true, {att(0)});
+        w.end_render();
+        w.dispatch({sampled(0)}, true);
+        w.begin_render(7, true, true, {att(0)});
+        w.end_render();
+        w.end_frame();
+        CHECK(w.total().passes_removed() == 0 && w.total().stop_dependency == 2);
+    }
+    // A cleared target, another target, or a discarded store cannot join; an unknown unit neither moves
+    // nor is passed; a barrier ends the segment.
+    {
+        ReorderWindow w(16);
+        w.begin_render(7, false, true, {att(0)});
+        w.end_render();
+        w.dispatch({buf(1, true)}, true);
+        w.begin_render(7, false, true, {att(0)});  // clears
+        w.end_render();
+        w.dispatch({buf(1, true)}, false);  // unknown
+        w.begin_render(7, true, true, {att(0)});
+        w.end_render();
+        w.barrier();
+        w.dispatch({buf(1, true)}, true);
+        w.begin_render(7, true, true, {att(0)});
+        w.end_render();
+        w.end_frame();
+        const ReorderStats& t = w.total();
+        // The clearing pass stays (it writes the target the first pass wrote), the unknown run cannot pass it
+        // and the third pass cannot pass the unknown run. After the barrier nothing joins across it.
+        CHECK(t.compute_joined == 0 && t.render_joined == 0 && t.unknown_units == 1 && t.segments == 2);
+        CHECK(t.stop_unknown == 2 && t.stop_dependency == 1);
+        ReorderWindow d(16);
+        d.begin_render(7, false, false, {att(0)});  // discarded
+        d.end_render();
+        d.begin_render(7, true, true, {att(0)});
+        d.end_render();
+        d.begin_render(8, true, true, {att(1)});
+        d.end_render();
+        d.end_frame();
+        CHECK(d.total().render_joined == 0);
+    }
+    // A pass whose draws write a storage buffer that the earlier pass reads cannot share its usage scope.
+    {
+        ReorderWindow w(16);
+        w.begin_render(7, false, true, {att(0)});
+        w.draw({buf(3, false)}, true);
+        w.end_render();
+        w.begin_render(7, true, true, {att(0)});
+        w.draw({buf(3, true, 0, 16)}, true);
+        w.end_render();
+        w.end_frame();
+        CHECK(w.total().render_joined == 0);
+    }
+    // The window bounds the scan; the upper bound ignores dependencies.
+    {
+        auto run = [&](ReorderWindow& w) {
+            w.begin_render(7, false, true, {att(0)});
+            w.end_render();
+            for (int i = 0; i < 4; ++i) {
+                w.begin_render(8 + static_cast<uint64_t>(i), false, true, {att(1)});
+                w.end_render();
+            }
+            w.dispatch({sampled(0)}, true);
+            w.begin_render(7, true, true, {att(0)});
+            w.end_render();
+            w.end_frame();
+        };
+        ReorderWindow small(2), whole(0), ideal(0, true);
+        run(small);
+        run(whole);
+        run(ideal);
+        CHECK(small.total().render_joined == 0 && small.total().stop_window == 1);
+        CHECK(whole.total().render_joined == 0 && whole.total().stop_window == 0);
+        CHECK(ideal.total().render_joined == 1);
+    }
+    // A draw outside an explicit pass is pinned; pin() pins the open unit.
+    {
+        ReorderWindow w(16);
+        w.draw({}, true);
+        w.dispatch({buf(1, true)}, true);
+        w.pin();
+        w.begin_render(7, false, true, {att(0)});
+        w.end_render();
+        w.end_frame();
+        CHECK(w.total().unknown_units == 2 && w.total().render_units == 2 && w.total().compute_units == 1);
+    }
+}
+
 int main() {
     test_memory_model();
     test_present_model();
@@ -2994,6 +3165,7 @@ int main() {
     test_usage_scope_model();
     test_binding_access_model();
     test_rt_prelude_model();
+    test_reorder_window_model();
     if (g_failures) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

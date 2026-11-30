@@ -73,6 +73,10 @@ struct ExecutorOptions {
     // top / top_by_max). Slow, for diagnosis only (tracking down a TDR); the output is unchanged. Needs gpu_timing
     // and the adapter's timestamp-query.
     bool gpu_time_per_dispatch = false;
+    // Reordering window census (--reorder-measure, reorder_window_model.h, #663): counts the compute / render
+    // passes a dependency-checked reordering window would remove (the stats' "reorder_window" block).
+    // Measurement only: nothing is reordered; costs executor time per packet.
+    bool reorder_measure = false;
     d3d12_guest::GpuTimeTable* gpu_time = nullptr;
     // Persistent Dawn blob cache (blob_cache.h): compiled shaders / pipelines are stored under
     // <blob_cache_root>/<blob_cache_title>/<Dawn build>-<adapter>/ and loaded by later runs, so DXC and
