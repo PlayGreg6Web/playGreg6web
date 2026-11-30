@@ -2,6 +2,20 @@
 // Manages AudioContext lifecycle, AudioWorklet registration & wiring, SharedArrayBuffer
 // ring allocation/attachment, user-gesture unlock, volume/mute controls, and live telemetry.
 
+import {
+  CancellableTimerTracker,
+  VisibilityAudioController,
+  WorkletRecoveryController,
+  DEFAULT_MAX_WORKLET_RECOVERIES,
+} from './audio_lifecycle.js';
+
+export {
+  CancellableTimerTracker,
+  VisibilityAudioController,
+  WorkletRecoveryController,
+  DEFAULT_MAX_WORKLET_RECOVERIES,
+};
+
 export const PROCESSOR_NAME = 'playgta6-audio-processor';
 export const DEFAULT_SAMPLE_RATE = 48000;
 export const DEFAULT_CHANNELS = 2;
@@ -993,7 +1007,9 @@ export class AudioEngine {
     const rawPrebufFrames =
       opts.prebufferFrames !== undefined
         ? opts.prebufferFrames
-        : opts.underrunRecoveryFrames;
+        : opts.minPrefillFrames !== undefined
+          ? opts.minPrefillFrames
+          : opts.underrunRecoveryFrames;
     this._workletPrebufferFrames =
       rawPrebufFrames !== undefined ? sanitizeFiniteNonNegInt(rawPrebufFrames, 0) : null;
     this._workletPrebufferMs =
@@ -1075,6 +1091,35 @@ export class AudioEngine {
       DEFAULT_TARGET_LATENCY_MS
     );
     this._autoRecoverOnInterruption = opts.autoRecoverOnInterruption !== false;
+    this._suspendOnHidden =
+      opts.suspendOnHidden !== undefined
+        ? Boolean(opts.suspendOnHidden)
+        : opts.autoSuspendOnHidden !== undefined
+          ? Boolean(opts.autoSuspendOnHidden)
+          : opts.visibilityTarget !== undefined;
+    this._visibilityTarget = opts.visibilityTarget;
+    this._timerTracker = new CancellableTimerTracker({
+      setTimeoutFn: opts.setTimeoutFn,
+      clearTimeoutFn: opts.clearTimeoutFn,
+    });
+    this._workletRecovery = new WorkletRecoveryController({
+      autoRecoverWorklet: opts.autoRecoverWorklet,
+      maxWorkletRecoveries: opts.maxWorkletRecoveries,
+    });
+    this._visibilityController = new VisibilityAudioController({
+      isDestroyed: () => this._destroyed,
+      getContextState: () => this.outputState,
+      suspend: () => this.suspend(),
+      resume: () => this.resume(),
+      recoverFromInterruption: () => this.recoverFromInterruption(),
+      armGestureFallback: () => {
+        this._armInterruptionRecovery();
+      },
+      onWorkerState: (state, extra) => {
+        this._forwardOutputStateToAudioWorker(state, extra);
+      },
+    });
+    this._lastWorkletProcessorOptions = null;
 
     this._sab = null;
     this._ctrl = null;
@@ -1293,6 +1338,26 @@ export class AudioEngine {
 
   get pendingAutoRecovery() {
     return this._pendingAutoRecovery;
+  }
+
+  get workletErrors() {
+    return this._workletRecovery.errorCount;
+  }
+
+  get workletRecoveries() {
+    return this._workletRecovery.recoveryCount;
+  }
+
+  get workletFallbackActive() {
+    return this._workletRecovery.fallbackActive;
+  }
+
+  get visibilitySuspends() {
+    return this._visibilityController.suspendCount;
+  }
+
+  get visibilityResumes() {
+    return this._visibilityController.resumeCount;
   }
 
   get error() {
@@ -1535,6 +1600,11 @@ export class AudioEngine {
     }
     this._status = status;
     this._error = err;
+    if (status === 'unsupported' || status === 'error') {
+      this._forwardOutputStateToAudioWorker('headless-drain', {
+        fallbackReason: status,
+      });
+    }
     if (this._onError) {
       try {
         this._onError(err);
@@ -1791,6 +1861,8 @@ export class AudioEngine {
       processorOptions.smoothingFrames = this._smoothingFrames;
     }
 
+    this._lastWorkletProcessorOptions = processorOptions;
+
     let node;
     try {
       node = new AudioWorkletNodeCtor(ctx, this._processorName, {
@@ -1808,34 +1880,7 @@ export class AudioEngine {
       );
     }
 
-    if (node.port) {
-      node.port.onmessage = (event) => {
-        const data = event ? event.data : null;
-        if (data && data.type === 'error') {
-          const workletErr = new Error(data.error || 'AudioWorklet processor error');
-          this._error = workletErr;
-          if (this._onError) {
-            try {
-              this._onError(workletErr);
-            } catch {
-              // Ignore callback errors.
-            }
-          }
-        } else if (
-          data &&
-          (data.type === 'guest-audio-telemetry' || data.type === 'audio-stats')
-        ) {
-          this._applyGuestAudioTelemetry(data.stats || data);
-        }
-        if (this._onWorkletMessage) {
-          try {
-            this._onWorkletMessage(data);
-          } catch {
-            // Ignore callback errors.
-          }
-        }
-      };
-    }
+    this._attachWorkletNodeHandlers(node);
 
     try {
       if (masterGainNode && typeof node.connect === 'function' && ctx.destination) {
@@ -1859,6 +1904,7 @@ export class AudioEngine {
         node.connect(ctx.destination);
       }
     } catch (err) {
+      this._workletRecovery.detachNode();
       try {
         if (typeof node.disconnect === 'function') node.disconnect();
       } catch {
@@ -1972,6 +2018,10 @@ export class AudioEngine {
       this.resumeOnUserGesture(this._gestureTarget);
     }
 
+    if (this._suspendOnHidden) {
+      this.attachVisibilityLifecycle(this._visibilityTarget);
+    }
+
     return {
       ok: true,
       state: this.state,
@@ -1979,6 +2029,197 @@ export class AudioEngine {
       sab: this._sab,
       error: null,
     };
+  }
+
+  _attachWorkletNodeHandlers(node) {
+    if (!node) {
+      return;
+    }
+    if (node.port) {
+      node.port.onmessage = (event) => {
+        if (this._destroyed) {
+          return;
+        }
+        const data = event ? event.data : null;
+        if (data && data.type === 'error') {
+          const workletErr = new Error(data.error || 'AudioWorklet processor error');
+          this._error = workletErr;
+          if (this._onError) {
+            try {
+              this._onError(workletErr);
+            } catch {
+              // Ignore callback errors.
+            }
+          }
+        } else if (
+          data &&
+          (data.type === 'guest-audio-telemetry' || data.type === 'audio-stats')
+        ) {
+          this._applyGuestAudioTelemetry(data.stats || data);
+        }
+        if (this._onWorkletMessage) {
+          try {
+            this._onWorkletMessage(data);
+          } catch {
+            // Ignore callback errors.
+          }
+        }
+      };
+    }
+
+    this._workletRecovery.attachNode(node, (err) => {
+      this._handleWorkletProcessorError(err, node);
+    });
+  }
+
+  _handleWorkletProcessorError(err, failedNode) {
+    if (this._destroyed || (failedNode && this._node && failedNode !== this._node)) {
+      return;
+    }
+    const workletErr =
+      err instanceof Error ? err : new Error(sanitizeResumeError(err) || 'AudioWorklet processorerror');
+    this._error = workletErr;
+    if (this._onError) {
+      try {
+        this._onError(workletErr);
+      } catch {
+        // Ignore callback exceptions.
+      }
+    }
+
+    this._workletRecovery.handleError(
+      () => this._recreateWorkletNode(),
+      () => {
+        this._teardownWorkletNodeOnly(this._node);
+        this._node = null;
+        this._forwardOutputStateToAudioWorker('headless-drain', {
+          fallbackReason: 'processorerror',
+        });
+      }
+    );
+  }
+
+  _teardownWorkletNodeOnly(node) {
+    this._workletRecovery.detachNode();
+    if (!node) {
+      return;
+    }
+    try {
+      if (node.port) {
+        if (typeof node.port.postMessage === 'function') {
+          node.port.postMessage({ type: 'stop' });
+        }
+        node.port.onmessage = null;
+        if (typeof node.port.close === 'function') {
+          node.port.close();
+        }
+      }
+    } catch {
+      // Ignore teardown errors on faulted node port.
+    }
+    try {
+      if (typeof node.disconnect === 'function') {
+        node.disconnect();
+      }
+    } catch {
+      // Ignore teardown errors on faulted node disconnect.
+    }
+  }
+
+  _recreateWorkletNode() {
+    if (this._destroyed || !this._context || !this._sab) {
+      return false;
+    }
+    const AudioWorkletNodeCtor = this._AudioWorkletNodeCtor;
+    if (typeof AudioWorkletNodeCtor !== 'function') {
+      return false;
+    }
+
+    const oldNode = this._node;
+    this._node = null;
+    this._teardownWorkletNodeOnly(oldNode);
+
+    const ctx = this._context;
+    const masterGainNode = this._masterGainNode;
+    const baseOpts = this._lastWorkletProcessorOptions || {};
+    const processorOptions = {
+      ...baseOpts,
+      sab: this._sab,
+      gain: masterGainNode ? 1.0 : this._volume,
+      muted: masterGainNode ? false : this._muted,
+    };
+
+    let nextNode;
+    try {
+      nextNode = new AudioWorkletNodeCtor(ctx, this._processorName, {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [this._channels],
+        processorOptions,
+      });
+    } catch {
+      return false;
+    }
+
+    try {
+      if (masterGainNode && typeof nextNode.connect === 'function') {
+        if (this.outputState === 'running') {
+          this._scheduleMasterGainRamp(this._muted ? 0.0 : this._volume, this._unlockFadeInMs, 0.0);
+        }
+        nextNode.connect(masterGainNode);
+      } else if (typeof nextNode.connect === 'function' && ctx.destination) {
+        nextNode.connect(ctx.destination);
+      }
+    } catch {
+      try {
+        if (typeof nextNode.disconnect === 'function') nextNode.disconnect();
+      } catch {
+        // Ignore.
+      }
+      return false;
+    }
+
+    this._node = nextNode;
+    this._attachWorkletNodeHandlers(nextNode);
+    this._forwardOutputStateToAudioWorker('active', {
+      recoveredFromWorkletError: true,
+      resyncBacklog: true,
+    });
+    return true;
+  }
+
+  /**
+   * Attaches tab `visibilitychange` suspend/resume handling to `target`
+   * (defaults to `document`) without leaking listeners. Automatically detached
+   * on `destroy()`.
+   *
+   * @param {EventTarget} [target]
+   * @returns {() => void} Cleanup function.
+   */
+  attachVisibilityLifecycle(target = undefined) {
+    if (this._destroyed) {
+      return () => {};
+    }
+    this._visibilityTarget = target !== undefined ? target : this._visibilityTarget;
+    return this._visibilityController.attach(this._visibilityTarget);
+  }
+
+  /**
+   * Detaches any active `visibilitychange` listener cleanly.
+   */
+  detachVisibilityLifecycle() {
+    this._visibilityController.detach();
+  }
+
+  /**
+   * Handles an explicit visibility state transition (`hidden === true` suspends
+   * a running AudioContext and switches the audio worker to background drain;
+   * `hidden === false` resumes with backlog resync and click-free fade-in).
+   *
+   * @param {boolean} hidden
+   */
+  handleVisibilityChange(hidden) {
+    return this._visibilityController.handleVisibilityChange(hidden);
   }
 
   _clearGestureListeners() {
@@ -2167,7 +2408,10 @@ export class AudioEngine {
 
       if (attempt + 1 < totalAttempts && !this._destroyed && this._context) {
         if (retryDelayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+          const waited = await this._timerTracker.wait(retryDelayMs);
+          if (!waited || this._destroyed || !this._context) {
+            return false;
+          }
         }
       }
     }
@@ -2491,8 +2735,11 @@ export class AudioEngine {
         }
         const recovering = this._pendingAutoRecovery;
         const prevInAutoRecovery = this._inAutoRecovery;
+        const prevInUnlockGesture = this._inUnlockGesture;
         if (recovering) {
           this._inAutoRecovery = true;
+        } else {
+          this._inUnlockGesture = true;
         }
         let resumePromise;
         try {
@@ -2505,6 +2752,8 @@ export class AudioEngine {
           .then((resumed) => {
             if (recovering) {
               this._inAutoRecovery = prevInAutoRecovery;
+            } else {
+              this._inUnlockGesture = prevInUnlockGesture;
             }
             const postState = this._readContextState();
             if (resumed) {
@@ -3041,6 +3290,7 @@ export class AudioEngine {
 
     this._forwardOutputStateToAudioWorker('active', {
       unlockedOnGesture: true,
+      resyncBacklog: true,
     });
 
     return {
@@ -3787,6 +4037,8 @@ export class AudioEngine {
       this._guestUnderruns = 0;
       this._guestOverruns = 0;
       this._guestPeakLevel = 0;
+      this._visibilityController.resetStats();
+      this._workletRecovery.resetStats();
     }
 
     if (opts.detachGuestRing) {
@@ -3801,6 +4053,10 @@ export class AudioEngine {
     if (opts.clearGestureListeners && this._gestureCleanup) {
       this._gestureCleanup();
       this._gestureCleanup = null;
+    }
+
+    if (opts.clearVisibilityListeners) {
+      this._visibilityController.detach();
     }
 
     return this.getAudioStats();
@@ -3873,6 +4129,11 @@ export class AudioEngine {
     const guestOverruns = sanitizeFiniteNonNegInt(this._guestOverruns, 0);
     const guestPeakLevel = clampPeakLevel(this._guestPeakLevel, 0);
     const unlockedOnGesture = Boolean(this._unlockedOnGesture);
+    const visibilitySuspends = sanitizeFiniteNonNegInt(this._visibilityController.suspendCount, 0);
+    const visibilityResumes = sanitizeFiniteNonNegInt(this._visibilityController.resumeCount, 0);
+    const workletErrors = sanitizeFiniteNonNegInt(this._workletRecovery.errorCount, 0);
+    const workletRecoveries = sanitizeFiniteNonNegInt(this._workletRecovery.recoveryCount, 0);
+    const workletFallbackActive = Boolean(this._workletRecovery.fallbackActive);
 
     if (mode === 'audioStats') {
       out.submittedFrames = submittedFrames;
@@ -3906,6 +4167,11 @@ export class AudioEngine {
       out.guestOverruns = guestOverruns;
       out.guestPeakLevel = guestPeakLevel;
       out.unlockedOnGesture = unlockedOnGesture;
+      out.visibilitySuspends = visibilitySuspends;
+      out.visibilityResumes = visibilityResumes;
+      out.workletErrors = workletErrors;
+      out.workletRecoveries = workletRecoveries;
+      out.workletFallbackActive = workletFallbackActive;
       return out;
     }
 
@@ -3954,6 +4220,11 @@ export class AudioEngine {
       out.guestOverruns = guestOverruns;
       out.guestPeakLevel = guestPeakLevel;
       out.unlockedOnGesture = unlockedOnGesture;
+      out.visibilitySuspends = visibilitySuspends;
+      out.visibilityResumes = visibilityResumes;
+      out.workletErrors = workletErrors;
+      out.workletRecoveries = workletRecoveries;
+      out.workletFallbackActive = workletFallbackActive;
       return out;
     }
 
@@ -3996,6 +4267,11 @@ export class AudioEngine {
     out.guestOverruns = guestOverruns;
     out.guestPeakLevel = guestPeakLevel;
     out.unlockedOnGesture = unlockedOnGesture;
+    out.visibilitySuspends = visibilitySuspends;
+    out.visibilityResumes = visibilityResumes;
+    out.workletErrors = workletErrors;
+    out.workletRecoveries = workletRecoveries;
+    out.workletFallbackActive = workletFallbackActive;
     return out;
   }
 
@@ -4074,6 +4350,9 @@ export class AudioEngine {
     this._pendingAutoRecovery = false;
     this._wasPlaying = false;
     this._explicitlySuspended = false;
+    this._timerTracker.cancelAll();
+    this._visibilityController.detach();
+    this._workletRecovery.destroy();
     this._clearInputCaches();
 
     if (this._telemetryChannel) {

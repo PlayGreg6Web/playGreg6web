@@ -2137,6 +2137,10 @@
       this._recoveryFadeTotal = 0;
       this._pumpRecoveryFadeRemaining = 0;
       this._pumpRecoveryFadeTotal = 0;
+      this._underrunFadeOutPos = 0;
+      this._underrunFadeOutTotal = 0;
+      this._underrunFadeStartL = 0.0;
+      this._underrunFadeStartR = 0.0;
       this._lastOutL = 0.0;
       this._lastOutR = 0.0;
       this._peakLeft = 0.0;
@@ -2589,6 +2593,7 @@
         paused: false,
         stopped: false,
         finished: false,
+        pendingAction: null,
       };
       updateVoicePanGains(voice);
 
@@ -2726,29 +2731,65 @@
       return true;
     }
 
-    pauseVoice(voiceId) {
+    pauseVoice(voiceId, rampFrames = 0) {
       const voice = this._voices.get(voiceId);
       if (!voice) return false;
+      const frames = resolveRampFrames(rampFrames, this.sampleRate, 0);
+      if (frames > 0 && !voice.paused && !voice.stopped && !voice.finished && voice.currentGain > 0.0) {
+        voice.pendingAction = 'pause';
+        voice.targetGain = 0.0;
+        voice.gainRampRemaining = frames;
+        voice.gainRampStep = (0.0 - voice.currentGain) / frames;
+        this._gainRampsStarted += 1;
+        return true;
+      }
+      voice.pendingAction = null;
       voice.paused = true;
       return true;
     }
 
-    resumeVoice(voiceId) {
+    resumeVoice(voiceId, rampFrames = 0) {
       const voice = this._voices.get(voiceId);
       if (!voice) return false;
+      const frames = resolveRampFrames(rampFrames, this.sampleRate, 0);
+      const wasFadingOut = voice.pendingAction !== null || (voice.paused && voice.currentGain === 0.0 && !voice.muted && voice.unmutedGain > 0.0);
+      voice.pendingAction = null;
       voice.paused = false;
       voice.stopped = false;
       voice.finished = false;
+      const target = voice.muted ? 0.0 : voice.unmutedGain;
+      if (frames > 0 && target !== voice.currentGain) {
+        voice.targetGain = target;
+        voice.gainRampRemaining = frames;
+        voice.gainRampStep = (target - voice.currentGain) / frames;
+        this._gainRampsStarted += 1;
+      } else if (wasFadingOut) {
+        voice.targetGain = target;
+        voice.currentGain = target;
+        voice.gainRampRemaining = 0;
+        voice.gainRampStep = 0.0;
+      }
       this._updateActiveVoicePeak();
       return true;
     }
 
-    stopVoice(voiceId) {
+    stopVoice(voiceId, rampFrames = 0) {
       const voice = this._voices.get(voiceId);
       if (!voice) return false;
+      const frames = resolveRampFrames(rampFrames, this.sampleRate, 0);
+      if (frames > 0 && !voice.stopped && !voice.paused && !voice.finished && voice.currentGain > 0.0) {
+        voice.pendingAction = 'stop';
+        voice.targetGain = 0.0;
+        voice.gainRampRemaining = frames;
+        voice.gainRampStep = (0.0 - voice.currentGain) / frames;
+        this._gainRampsStarted += 1;
+        return true;
+      }
+      voice.pendingAction = null;
       voice.stopped = true;
       voice.paused = false;
       voice.position = 0.0;
+      voice.targetGain = voice.muted ? 0.0 : voice.unmutedGain;
       voice.currentGain = voice.targetGain;
       voice.gainRampRemaining = 0;
       voice.gainRampStep = 0.0;
@@ -2890,35 +2931,94 @@
         return returnBuffer ? target : 0;
       }
 
-      const lastL = this._lastOutL;
-      const lastR = this._lastOutR;
-      const fadeFrames =
-        this._underrunRampFrames > 0
-          ? frames < this._underrunRampFrames
-            ? frames
-            : this._underrunRampFrames
-          : 0;
-
-      if (fadeFrames > 0 && (lastL !== 0.0 || lastR !== 0.0)) {
-        for (let f = 0; f < fadeFrames; f++) {
-          const base = f * 2;
-          target[base] = lastL;
-          target[base + 1] = lastR;
-        }
-        applyFadeRamp(target, 2, fadeFrames, 1.0, 0.0);
-        if (fadeFrames < frames) {
-          target.fill(0.0, fadeFrames * 2, frames * 2);
-        }
+      const rampTotal = this._underrunRampFrames;
+      if (
+        this._underrunFadeOutTotal === 0 &&
+        rampTotal > 0 &&
+        (this._lastOutL !== 0.0 || this._lastOutR !== 0.0)
+      ) {
+        this._underrunFadeStartL = this._lastOutL;
+        this._underrunFadeStartR = this._lastOutR;
+        this._underrunFadeOutPos = 0;
+        this._underrunFadeOutTotal = rampTotal;
         this._underrunFadeOuts += 1;
-        this._lastOutL = 0.0;
-        this._lastOutR = 0.0;
+      }
+
+      if (this._underrunFadeOutTotal > 0) {
+        const total = this._underrunFadeOutTotal;
+        const startPos = this._underrunFadeOutPos;
+        const remaining = total - startPos;
+        const fadeCount = frames < remaining ? frames : remaining;
+        const startL = this._underrunFadeStartL;
+        const startR = this._underrunFadeStartR;
+
+        if (startPos === 0 && fadeCount === total) {
+          for (let f = 0; f < fadeCount; f++) {
+            const base = f * 2;
+            target[base] = startL;
+            target[base + 1] = startR;
+          }
+          applyFadeRamp(target, 2, fadeCount, 1.0, 0.0);
+        } else {
+          const lastIdx = total - 1;
+          const step = lastIdx > 0 ? Math.PI / lastIdx : 0.0;
+          const sinHalf = Math.sin(0.5 * step);
+          const k = 4.0 * sinHalf * sinHalf;
+          let cosVal = startPos === 0 ? 1.0 : Math.cos(startPos * step);
+          let cosDelta =
+            startPos === 0
+              ? -2.0 * sinHalf * sinHalf
+              : Math.cos((startPos + 1) * step) - cosVal;
+          for (let f = 0; f < fadeCount; f++) {
+            const idx = startPos + f;
+            let gain;
+            if (lastIdx <= 0 || idx >= lastIdx) {
+              gain = 0.0;
+            } else if (idx === 0) {
+              gain = 1.0;
+            } else {
+              gain = 0.5 * (1.0 + cosVal);
+            }
+            const base = f * 2;
+            target[base] = gain === 0.0 ? 0.0 : startL * gain;
+            target[base + 1] = gain === 0.0 ? 0.0 : startR * gain;
+            if (f + 1 < fadeCount) {
+              if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+                cosVal = Math.cos((idx + 1) * step);
+                cosDelta = Math.cos((idx + 2) * step) - cosVal;
+              } else {
+                cosVal += cosDelta;
+                cosDelta -= k * cosVal;
+              }
+            }
+          }
+        }
+
+        if (fadeCount < frames) {
+          target.fill(0.0, fadeCount * 2, frames * 2);
+        }
+
+        this._underrunFadeOutPos = startPos + fadeCount;
+        if (this._underrunFadeOutPos >= total) {
+          this._underrunFadeOutPos = 0;
+          this._underrunFadeOutTotal = 0;
+          this._underrunFadeStartL = 0.0;
+          this._underrunFadeStartR = 0.0;
+          this._lastOutL = 0.0;
+          this._lastOutR = 0.0;
+          this.armRecoveryFadeIn();
+        } else {
+          const lastBase = (fadeCount - 1) * 2;
+          this._lastOutL = target[lastBase];
+          this._lastOutR = target[lastBase + 1];
+        }
       } else {
         target.fill(0.0, 0, frames * 2);
+        this.armRecoveryFadeIn();
       }
 
       this._peakLimiter._gain = 1.0;
       this._peakLimiterCurrentGain = 1.0;
-      this.armRecoveryFadeIn();
       return returnBuffer ? target : frames;
     }
 
@@ -3817,6 +3917,19 @@
           }
         }
 
+        if (voice.pendingAction !== null && voice.gainRampRemaining === 0) {
+          if (voice.pendingAction === 'stop') {
+            voice.stopped = true;
+            voice.paused = false;
+            voice.position = 0.0;
+            voice.targetGain = voice.muted ? 0.0 : voice.unmutedGain;
+            voice.currentGain = voice.targetGain;
+          } else if (voice.pendingAction === 'pause') {
+            voice.paused = true;
+          }
+          voice.pendingAction = null;
+        }
+
         if (voiceRendered > 0) {
           anyVoiceRendered = true;
         }
@@ -3864,6 +3977,16 @@
     _mixIntoCore(interleavedOut, leftOut, rightOut, frameCount, reallocsBefore) {
       if (frameCount === 0) {
         return 0;
+      }
+
+      if (this._underrunFadeOutTotal > 0) {
+        this._underrunFadeOutPos = 0;
+        this._underrunFadeOutTotal = 0;
+        this._underrunFadeStartL = 0.0;
+        this._underrunFadeStartR = 0.0;
+        if (this._recoveryFadeRemaining === 0 && this._underrunRampFrames > 0) {
+          this.armRecoveryFadeIn();
+        }
       }
 
       const baselineReallocs =
@@ -4369,6 +4492,17 @@
     }
 
     /**
+     * Alias for `mixInto(targetBuffer, frameCount)` for per-block mixing callers.
+     *
+     * @param {Float32Array} targetBuffer
+     * @param {number} [frameCount]
+     * @returns {number}
+     */
+    mixBlock(targetBuffer, frameCount) {
+      return this.mixInto(targetBuffer, frameCount);
+    }
+
+    /**
      * Alias for `mixInto(targetBuffer, frameCount)`.
      *
      * @param {Float32Array} targetBuffer
@@ -4625,6 +4759,10 @@
       this._recoveryFadeTotal = 0;
       this._pumpRecoveryFadeRemaining = 0;
       this._pumpRecoveryFadeTotal = 0;
+      this._underrunFadeOutPos = 0;
+      this._underrunFadeOutTotal = 0;
+      this._underrunFadeStartL = 0.0;
+      this._underrunFadeStartR = 0.0;
       this._lastOutL = 0.0;
       this._lastOutR = 0.0;
       this._peakLimiter.reset();

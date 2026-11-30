@@ -11,6 +11,7 @@
   const DEFAULT_SAMPLE_CLAMP_LIMIT = 1.0;
   const DEFAULT_SOFT_LIMIT_KNEE = 0.9;
   const MAX_TRACKED_CHANNELS = 32;
+  const COS_RECURRENCE_RESYNC_MASK = 4095;
 
   // W327: Overrun drift guard & lock-free watermark telemetry defaults (48 kHz stereo).
   const DEFAULT_MAX_BUFFERED_FRAMES = 0; // 0 = disabled unless explicitly configured
@@ -170,17 +171,33 @@
     }
 
     const gDiff = g1 - g0;
+    const halfGDiff = 0.5 * gDiff;
     const lastIdx = n - 1;
-    const invDenom = Math.PI / lastIdx;
+    const step = Math.PI / lastIdx;
+    const sinHalf = Math.sin(0.5 * step);
+    const k = 4.0 * sinHalf * sinHalf;
+    let cosVal = 1.0;
+    let cosDelta = -2.0 * sinHalf * sinHalf;
 
     if (channels === 2) {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      if (g0 === 0.0) {
+        samples[0] = 0.0;
+        samples[1] = 0.0;
+      } else {
+        const s0 = samples[0];
+        const s1 = samples[1];
+        samples[0] = s0 - s0 !== 0 ? 0.0 : s0 * g0;
+        samples[1] = s1 - s1 !== 0 ? 0.0 : s1 * g0;
+      }
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const base = f * 2;
         if (gain === 0.0) {
           samples[base] = 0.0;
@@ -192,25 +209,51 @@
           samples[base + 1] = s1 - s1 !== 0 ? 0.0 : s1 * gain;
         }
       }
+      const lastBase = lastIdx * 2;
+      if (g1 === 0.0) {
+        samples[lastBase] = 0.0;
+        samples[lastBase + 1] = 0.0;
+      } else {
+        const s0 = samples[lastBase];
+        const s1 = samples[lastBase + 1];
+        samples[lastBase] = s0 - s0 !== 0 ? 0.0 : s0 * g1;
+        samples[lastBase + 1] = s1 - s1 !== 0 ? 0.0 : s1 * g1;
+      }
     } else if (channels === 1) {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      const first = samples[0];
+      samples[0] = g0 === 0.0 || first - first !== 0 ? 0.0 : first * g0;
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const s = samples[f];
         samples[f] = gain === 0.0 || s - s !== 0 ? 0.0 : s * gain;
       }
+      const last = samples[lastIdx];
+      samples[lastIdx] = g1 === 0.0 || last - last !== 0 ? 0.0 : last * g1;
     } else {
-      for (let f = 0; f < n; f++) {
-        const gain =
-          f === 0
-            ? g0
-            : f === lastIdx
-              ? g1
-              : g0 + gDiff * (0.5 * (1.0 - Math.cos(f * invDenom)));
+      if (g0 === 0.0) {
+        for (let c = 0; c < channels; c++) samples[c] = 0.0;
+      } else {
+        for (let c = 0; c < channels; c++) {
+          const s = samples[c];
+          samples[c] = s - s !== 0 ? 0.0 : s * g0;
+        }
+      }
+      for (let f = 1; f < lastIdx; f++) {
+        if ((f & COS_RECURRENCE_RESYNC_MASK) === 0) {
+          cosVal = Math.cos(f * step);
+          cosDelta = Math.cos((f + 1) * step) - cosVal;
+        } else {
+          cosVal += cosDelta;
+          cosDelta -= k * cosVal;
+        }
+        const gain = g0 + halfGDiff * (1.0 - cosVal);
         const base = f * channels;
         if (gain === 0.0) {
           for (let c = 0; c < channels; c++) {
@@ -221,6 +264,15 @@
             const s = samples[base + c];
             samples[base + c] = s - s !== 0 ? 0.0 : s * gain;
           }
+        }
+      }
+      const lastBase = lastIdx * channels;
+      if (g1 === 0.0) {
+        for (let c = 0; c < channels; c++) samples[lastBase + c] = 0.0;
+      } else {
+        for (let c = 0; c < channels; c++) {
+          const s = samples[lastBase + c];
+          samples[lastBase + c] = s - s !== 0 ? 0.0 : s * g1;
         }
       }
     }
@@ -460,6 +512,7 @@
       this._fadeInCount = 0;
 
       this._stopped = false;
+      this._stoppingGracefully = false;
       this._processedQuanta = 0;
       this._processedFrames = 0;
       this._sanitizedSamples = 0;
@@ -529,9 +582,11 @@
       const rawPrebuffer =
         procOpts.prebufferFrames !== undefined
           ? procOpts.prebufferFrames
-          : procOpts.underrunRecoveryFrames !== undefined
-            ? procOpts.underrunRecoveryFrames
-            : procOpts.recoveryWatermarkFrames;
+          : procOpts.minPrefillFrames !== undefined
+            ? procOpts.minPrefillFrames
+            : procOpts.underrunRecoveryFrames !== undefined
+              ? procOpts.underrunRecoveryFrames
+              : procOpts.recoveryWatermarkFrames;
       let prebufferFrames = DEFAULT_PREBUFFER_FRAMES;
       if (rawPrebuffer === true) {
         prebufferFrames = DEFAULT_RECOVERY_PREBUFFER_FRAMES;
@@ -558,6 +613,7 @@
         targetWatermarkFrames: this.targetWatermarkFrames,
         trimCrossfadeFrames: this._trimCrossfadeFrames,
         prebufferFrames: this._prebufferFrames,
+        minPrefillFrames: this._prebufferFrames,
         underrunRecoveryFrames: this._prebufferFrames,
         inRebuffer: this._rebufferHold,
         rebufferCount: 0,
@@ -734,6 +790,10 @@
       return this._prebufferFrames;
     }
 
+    get minPrefillFrames() {
+      return this._prebufferFrames;
+    }
+
     get underrunRecoveryFrames() {
       return this._prebufferFrames;
     }
@@ -767,6 +827,10 @@
         }
       }
       return this._prebufferFrames;
+    }
+
+    setMinPrefillFrames(frames) {
+      return this.setPrebufferFrames(frames);
     }
 
     setUnderrunRecoveryFrames(frames) {
@@ -1037,6 +1101,7 @@
       target.targetWatermarkFrames = this.targetWatermarkFrames;
       target.trimCrossfadeFrames = this._trimCrossfadeFrames;
       target.prebufferFrames = this._prebufferFrames;
+      target.minPrefillFrames = this._prebufferFrames;
       target.underrunRecoveryFrames = this._prebufferFrames;
       target.inRebuffer = this._rebufferHold;
       target.rebufferCount = this._rebufferCount;
@@ -1080,6 +1145,7 @@
       p.targetWatermarkFrames = this.targetWatermarkFrames;
       p.trimCrossfadeFrames = this._trimCrossfadeFrames;
       p.prebufferFrames = this._prebufferFrames;
+      p.minPrefillFrames = this._prebufferFrames;
       p.underrunRecoveryFrames = this._prebufferFrames;
       p.inRebuffer = this._rebufferHold;
       p.rebufferCount = this._rebufferCount;
@@ -1110,7 +1176,11 @@
 
     _post(payload) {
       if (this.port && typeof this.port.postMessage === 'function') {
-        this.port.postMessage(payload);
+        try {
+          this.port.postMessage(payload);
+        } catch (_err) {
+          // Never allow detached/closing MessagePort errors to crash the audio render thread.
+        }
       }
     }
 
@@ -1296,16 +1366,19 @@
         }
 
         case 'setPrebufferFrames':
+        case 'setMinPrefillFrames':
         case 'setUnderrunRecoveryFrames':
         case 'setRecoveryWatermark': {
           const rawPrebuf =
             msg.prebufferFrames !== undefined
               ? msg.prebufferFrames
-              : msg.underrunRecoveryFrames !== undefined
-                ? msg.underrunRecoveryFrames
-                : msg.recoveryWatermarkFrames !== undefined
-                  ? msg.recoveryWatermarkFrames
-                  : msg.frames;
+              : msg.minPrefillFrames !== undefined
+                ? msg.minPrefillFrames
+                : msg.underrunRecoveryFrames !== undefined
+                  ? msg.underrunRecoveryFrames
+                  : msg.recoveryWatermarkFrames !== undefined
+                    ? msg.recoveryWatermarkFrames
+                    : msg.frames;
           if (rawPrebuf !== undefined) {
             this.setPrebufferFrames(rawPrebuf);
           }
@@ -1313,11 +1386,19 @@
             this._prebufferOnStart = Boolean(msg.prebufferOnStart);
           }
           if (msg.id !== undefined) {
-            this._post({
-              type: 'prebufferFrames',
-              prebufferFrames: this._prebufferFrames,
-              id: msg.id,
-            });
+            if (msg.type === 'setMinPrefillFrames') {
+              this._post({
+                type: 'minPrefillFrames',
+                minPrefillFrames: this._prebufferFrames,
+                id: msg.id,
+              });
+            } else {
+              this._post({
+                type: 'prebufferFrames',
+                prebufferFrames: this._prebufferFrames,
+                id: msg.id,
+              });
+            }
           }
           break;
         }
@@ -1360,7 +1441,18 @@
         }
 
         case 'stop': {
-          this._stopped = true;
+          if (msg.graceful === true && this._hasActiveAudio && this._declickFrames > 0) {
+            this._stoppingGracefully = true;
+            if (this._declickTotal === 0) {
+              this._declickPos = 0;
+              this._declickTotal = this._declickFrames;
+              this._declickFadeOuts++;
+              this._hasActiveAudio = false;
+            }
+          } else {
+            this._stopped = true;
+            this._stoppingGracefully = false;
+          }
           const reply = { type: 'stopped' };
           if (msg.id !== undefined) reply.id = msg.id;
           this._post(reply);
@@ -1405,7 +1497,11 @@
       let rem = preLoopRampRemaining;
       const step = this._rampStep;
       const target = this._targetGain;
-      const invXfade = xfadeCount > 1 ? Math.PI / xfadeCount : 0.0;
+      const xfadeStep = xfadeCount > 1 ? Math.PI / xfadeCount : 0.0;
+      const sinHalf = xfadeCount > 1 ? Math.sin(0.5 * xfadeStep) : 0.0;
+      const k = 4.0 * sinHalf * sinHalf;
+      let cosVal = 1.0;
+      let cosDelta = -2.0 * sinHalf * sinHalf;
 
       if (inChannels === 2 && outChannels === 2) {
         const outL = output[0];
@@ -1417,7 +1513,7 @@
             if (rem === 0) gain = target;
           }
           const alpha =
-            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - Math.cos(f * invXfade));
+            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - cosVal);
           const invAlpha = 1.0 - alpha;
 
           const src = oldSlot * 2;
@@ -1460,6 +1556,10 @@
 
           oldSlot++;
           if (oldSlot >= cap) oldSlot = 0;
+          if (xfadeCount > 1) {
+            cosVal += cosDelta;
+            cosDelta -= k * cosVal;
+          }
         }
       } else if (inChannels === 1) {
         for (let f = 0; f < xfadeCount; f++) {
@@ -1469,7 +1569,7 @@
             if (rem === 0) gain = target;
           }
           const alpha =
-            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - Math.cos(f * invXfade));
+            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - cosVal);
           const invAlpha = 1.0 - alpha;
 
           let s = samples[oldSlot];
@@ -1492,6 +1592,10 @@
 
           oldSlot++;
           if (oldSlot >= cap) oldSlot = 0;
+          if (xfadeCount > 1) {
+            cosVal += cosDelta;
+            cosDelta -= k * cosVal;
+          }
         }
       } else {
         for (let f = 0; f < xfadeCount; f++) {
@@ -1501,7 +1605,7 @@
             if (rem === 0) gain = target;
           }
           const alpha =
-            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - Math.cos(f * invXfade));
+            xfadeCount === 1 ? 0.5 : f === 0 ? 0.0 : 0.5 * (1.0 - cosVal);
           const invAlpha = 1.0 - alpha;
 
           const srcBase = oldSlot * inChannels;
@@ -1528,6 +1632,10 @@
 
           oldSlot++;
           if (oldSlot >= cap) oldSlot = 0;
+          if (xfadeCount > 1) {
+            cosVal += cosDelta;
+            cosDelta -= k * cosVal;
+          }
         }
       }
     }
@@ -1569,6 +1677,89 @@
       const quantumFrames = firstChannel.length;
       if (quantumFrames <= 0) {
         return true;
+      }
+
+      if (this._stoppingGracefully) {
+        const lastSamples = this._lastSamples;
+        const trackedChannels =
+          outChannels < lastSamples.length ? outChannels : lastSamples.length;
+        if (this._declickTotal > 0) {
+          const total = this._declickTotal;
+          const startPos = this._declickPos;
+          const remainingFade = total - startPos;
+          const fadeCount = quantumFrames < remainingFade ? quantumFrames : remainingFade;
+          const useCosine = this._fadeCurve === 'cosine';
+          let cosVal = 1.0;
+          let cosDelta = 0.0;
+          let k = 0.0;
+          let fadeStep = 0.0;
+          if (useCosine && total > 0) {
+            fadeStep = Math.PI / total;
+            const sinHalf = Math.sin(0.5 * fadeStep);
+            const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+            k = 2.0 * twoSinHalfSq;
+            if (startPos === 0) {
+              cosVal = 1.0 - twoSinHalfSq;
+              cosDelta = -twoSinHalfSq - k * cosVal;
+            } else {
+              cosVal = Math.cos((startPos + 1) * fadeStep);
+              cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
+            }
+          }
+          for (let i = 0; i < fadeCount; i++) {
+            const stepIdx = startPos + i;
+            const scale = useCosine
+              ? stepIdx === total - 1
+                ? 0.0
+                : 0.5 * (1.0 + cosVal)
+              : (total - 1 - stepIdx) / total;
+            if (scale === 0.0) {
+              for (let c = 0; c < outChannels; c++) {
+                output[c][i] = 0.0;
+              }
+            } else {
+              for (let c = 0; c < trackedChannels; c++) {
+                output[c][i] = lastSamples[c] * scale;
+              }
+              for (let c = trackedChannels; c < outChannels; c++) {
+                output[c][i] = 0.0;
+              }
+            }
+            if (useCosine && i + 1 < fadeCount) {
+              if (((i + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+                cosVal = Math.cos((startPos + i + 2) * fadeStep);
+                cosDelta = Math.cos((startPos + i + 3) * fadeStep) - cosVal;
+              } else {
+                cosVal += cosDelta;
+                cosDelta -= k * cosVal;
+              }
+            }
+          }
+          this._declickPos = startPos + fadeCount;
+          if (fadeCount < quantumFrames) {
+            for (let c = 0; c < outChannels; c++) {
+              output[c].fill(0, fadeCount, quantumFrames);
+            }
+          }
+          if (this._declickPos >= total) {
+            this._declickPos = 0;
+            this._declickTotal = 0;
+            if (this._lastTrackedChannels > 0) {
+              lastSamples.fill(0, 0, this._lastTrackedChannels);
+              this._lastTrackedChannels = 0;
+            }
+            this._stoppingGracefully = false;
+            this._stopped = true;
+            return false;
+          }
+          return true;
+        }
+        for (let c = 0; c < outChannels; c++) {
+          output[c].fill(0);
+        }
+        this._stoppingGracefully = false;
+        this._stopped = true;
+        return false;
       }
 
       const ctrl = this._ctrl;
@@ -1663,6 +1854,7 @@
       // prebufferOnStart is enabled), wait until `used >= effectivePrebuffer` before
       // resuming playback so bursty/jittery producers cannot trigger stop-start stutter.
       let holdingForPrebuffer = false;
+      let exitedInitialPrebufferHold = false;
       if (effectivePrebuffer > 0 && (this._rebufferHold || this._inUnderrun)) {
         if (used < effectivePrebuffer) {
           this._rebufferHold = true;
@@ -1671,6 +1863,9 @@
         } else if (this._rebufferHold) {
           this._rebufferHold = false;
           this._rebufferCount++;
+          if (!this._inUnderrun && !this._hasActiveAudio && this._processedFrames === 0) {
+            exitedInitialPrebufferHold = true;
+          }
         }
       } else if (this._rebufferHold) {
         this._rebufferHold = false;
@@ -1730,6 +1925,11 @@
             this._fadeInTotal = 0;
             this._fadeInHasOffset = false;
           }
+        } else if (exitedInitialPrebufferHold && fadeInFrames > 0) {
+          this._fadeInHasOffset = false;
+          this._fadeInPos = 0;
+          this._fadeInTotal = fadeInFrames;
+          this._fadeInCount++;
         }
 
         // Fresh audio arrived: cancel any in-flight cross-quantum underrun fade-out.
@@ -2682,6 +2882,23 @@
           const startPos = this._fadeInPos;
           const remaining = total - startPos;
           const rampCount = framesToRead < remaining ? framesToRead : remaining;
+          let cosVal = 1.0;
+          let cosDelta = 0.0;
+          let k = 0.0;
+          let fadeStep = 0.0;
+          if (useCosine && rampCount > 0) {
+            fadeStep = Math.PI / total;
+            const sinHalf = Math.sin(0.5 * fadeStep);
+            const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+            k = 2.0 * twoSinHalfSq;
+            if (startPos === 0) {
+              cosVal = 1.0;
+              cosDelta = -twoSinHalfSq;
+            } else {
+              cosVal = Math.cos(startPos * fadeStep);
+              cosDelta = Math.cos((startPos + 1) * fadeStep) - cosVal;
+            }
+          }
 
           if (this._fadeInHasOffset) {
             const fadeInFrom = this._fadeInFrom;
@@ -2690,7 +2907,7 @@
               const alpha = useCosine
                 ? stepIdx === 0
                   ? 0.0
-                  : 0.5 * (1.0 - Math.cos(Math.PI * (stepIdx / total)))
+                  : 0.5 * (1.0 - cosVal)
                 : stepIdx / total;
               if (alpha === 0.0) {
                 for (let c = 0; c < trackedChannels; c++) {
@@ -2708,6 +2925,15 @@
                   output[c][f] *= alpha;
                 }
               }
+              if (useCosine && f + 1 < rampCount) {
+                if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+                  cosVal = Math.cos((stepIdx + 1) * fadeStep);
+                  cosDelta = Math.cos((stepIdx + 2) * fadeStep) - cosVal;
+                } else {
+                  cosVal += cosDelta;
+                  cosDelta -= k * cosVal;
+                }
+              }
             }
           } else {
             for (let f = 0; f < rampCount; f++) {
@@ -2715,7 +2941,7 @@
               const alpha = useCosine
                 ? stepIdx === 0
                   ? 0.0
-                  : 0.5 * (1.0 - Math.cos(Math.PI * (stepIdx / total)))
+                  : 0.5 * (1.0 - cosVal)
                 : stepIdx / total;
               if (alpha === 0.0) {
                 for (let c = 0; c < outChannels; c++) {
@@ -2724,6 +2950,15 @@
               } else {
                 for (let c = 0; c < outChannels; c++) {
                   output[c][f] *= alpha;
+                }
+              }
+              if (useCosine && f + 1 < rampCount) {
+                if (((f + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+                  cosVal = Math.cos((stepIdx + 1) * fadeStep);
+                  cosDelta = Math.cos((stepIdx + 2) * fadeStep) - cosVal;
+                } else {
+                  cosVal += cosDelta;
+                  cosDelta -= k * cosVal;
                 }
               }
             }
@@ -2777,13 +3012,30 @@
             const startPos = this._declickPos;
             const remainingFade = total - startPos;
             const fadeCount = missingFrames < remainingFade ? missingFrames : remainingFade;
+            let cosVal = 1.0;
+            let cosDelta = 0.0;
+            let k = 0.0;
+            let fadeStep = 0.0;
+            if (useCosine && fadeCount > 0) {
+              fadeStep = Math.PI / total;
+              const sinHalf = Math.sin(0.5 * fadeStep);
+              const twoSinHalfSq = 2.0 * sinHalf * sinHalf;
+              k = 2.0 * twoSinHalfSq;
+              if (startPos === 0) {
+                cosVal = 1.0 - twoSinHalfSq;
+                cosDelta = -twoSinHalfSq - k * cosVal;
+              } else {
+                cosVal = Math.cos((startPos + 1) * fadeStep);
+                cosDelta = Math.cos((startPos + 2) * fadeStep) - cosVal;
+              }
+            }
 
             for (let i = 0; i < fadeCount; i++) {
               const stepIdx = startPos + i;
               const scale = useCosine
                 ? stepIdx === total - 1
                   ? 0.0
-                  : 0.5 * (1.0 + Math.cos(Math.PI * ((stepIdx + 1) / total)))
+                  : 0.5 * (1.0 + cosVal)
                 : (total - 1 - stepIdx) / total;
               const dst = framesToRead + i;
               if (scale === 0.0) {
@@ -2796,6 +3048,15 @@
                 }
                 for (let c = trackedChannels; c < outChannels; c++) {
                   output[c][dst] = 0.0;
+                }
+              }
+              if (useCosine && i + 1 < fadeCount) {
+                if (((i + 1) & COS_RECURRENCE_RESYNC_MASK) === 0) {
+                  cosVal = Math.cos((startPos + i + 2) * fadeStep);
+                  cosDelta = Math.cos((startPos + i + 3) * fadeStep) - cosVal;
+                } else {
+                  cosVal += cosDelta;
+                  cosDelta -= k * cosVal;
                 }
               }
             }
