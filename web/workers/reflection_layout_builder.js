@@ -54,6 +54,169 @@
 
   const parser = resolveParserModule();
 
+  // Lazy sibling resolver for bind_group_layout_guards.js so loading reflection_layout_builder.js
+  // never triggers unexpected importScripts() calls during module initialization.
+  let cachedLayoutGuards = null;
+  function resolveLayoutGuards() {
+    if (cachedLayoutGuards !== null) {
+      return cachedLayoutGuards;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (root && root.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./bind_group_layout_guards.js');
+        if (mod) {
+          cachedLayoutGuards = mod;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling CommonJS module unavailable in isolated environments.
+      }
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./bind_group_layout_guards.js');
+        if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+        if (root && root.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
+
+  const _scratchStageLimitResult = {
+    ok: true,
+    stage: null,
+    category: null,
+    count: 0,
+    limit: 0,
+    reason: null,
+  };
+
+  /**
+   * Check built `GPUBindGroupLayoutDescriptor[]` against active `GPUDevice.limits` per-stage caps
+   * (`maxStorageBuffersPerShaderStage`, `maxStorageTexturesPerShaderStage`,
+   * `maxUniformBuffersPerShaderStage`, `maxSampledTexturesPerShaderStage`,
+   * `maxSamplersPerShaderStage`) before calling WebGPU layout/pipeline creation (#2331).
+   */
+  function checkBindGroupLayoutDescriptorsLimits(descriptors, deviceOrLimits, options = null, out = null) {
+    const guards = resolveLayoutGuards();
+    if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
+      return guards.checkPerStageBindingLimits(descriptors, deviceOrLimits, options, out);
+    }
+    const target = out || {
+      ok: true,
+      stage: null,
+      category: null,
+      count: 0,
+      limit: 0,
+      reason: null,
+    };
+    target.ok = true;
+    target.stage = null;
+    target.category = null;
+    target.count = 0;
+    target.limit = 0;
+    target.reason = null;
+    return target;
+  }
+
+  /**
+   * Validate a texture + view descriptor against a reflected `GPUBindGroupLayoutEntry` for BOTH
+   * viewDimension (`1d`/`2d`/`2d-array`/`3d`/`cube`/`cube-array`) and sampleType
+   * (`float`/`unfilterable-float`/`uint`/`sint`/`depth`) compatibility (#2401).
+   */
+  function validateBindGroupLayoutEntryTexture(
+    textureInfo,
+    viewDesc,
+    layoutEntry,
+    deviceOrFeatures = null,
+    out = null
+  ) {
+    const guards = resolveLayoutGuards();
+    if (guards && typeof guards.evaluateTextureBindingCompatibility === 'function') {
+      return guards.evaluateTextureBindingCompatibility(
+        textureInfo,
+        viewDesc,
+        layoutEntry,
+        deviceOrFeatures,
+        out
+      );
+    }
+    const target = out || {};
+    target.fit = 'same';
+    target.compatible = true;
+    target.useDummy = false;
+    target.sampleTypeCompatible = true;
+    target.mismatchKind = null;
+    return target;
+  }
+
+  function applyStageLimitGuardToDescriptors(descriptors, options) {
+    if (
+      !options ||
+      typeof options !== 'object' ||
+      (!options.device && !options.limits && options.enforceStageLimits !== true)
+    ) {
+      return descriptors;
+    }
+    const deviceOrLimits = options.device || options.limits || null;
+    const limitCheck = checkBindGroupLayoutDescriptorsLimits(
+      descriptors,
+      deviceOrLimits,
+      options,
+      _scratchStageLimitResult
+    );
+    if (limitCheck.ok) {
+      return descriptors;
+    }
+    const guards = resolveLayoutGuards();
+    if (options.stageLimitTracker && guards && typeof guards.recordStageLimitOverflow === 'function') {
+      guards.recordStageLimitOverflow(options.stageLimitTracker, limitCheck);
+    }
+    if (typeof options.onStageLimitExceeded === 'function') {
+      try {
+        options.onStageLimitExceeded({
+          stage: limitCheck.stage,
+          category: limitCheck.category,
+          count: limitCheck.count,
+          limit: limitCheck.limit,
+          reason: limitCheck.reason,
+        });
+      } catch (_err) {
+        // Never allow telemetry hooks to crash layout validation.
+      }
+    }
+    if (options.throwOnStageLimitExceeded === true) {
+      throw new ReflectionError(
+        `Bind group layout exceeds WebGPU per-stage limit: ${limitCheck.reason}`,
+        'STAGE_BINDING_LIMIT_EXCEEDED',
+        {
+          stage: limitCheck.stage,
+          category: limitCheck.category,
+          count: limitCheck.count,
+          limit: limitCheck.limit,
+          reason: limitCheck.reason,
+        }
+      );
+    }
+    return null;
+  }
+
   /** Default bounded LRU cache size for immutable GPUBindGroupLayoutDescriptor[] builds. */
   const DEFAULT_LAYOUT_DESCRIPTOR_CACHE_SIZE = 1024;
 
@@ -722,7 +885,8 @@
               descriptors[g] = { entries: cloned };
             }
           }
-          return freezeMode ? Object.freeze(descriptors) : descriptors;
+          const builtFast = freezeMode ? Object.freeze(descriptors) : descriptors;
+          return applyStageLimitGuardToDescriptors(builtFast, options);
         }
       }
     }
@@ -989,7 +1153,8 @@
       }
     }
 
-    return freezeMode ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
+    const built = freezeMode ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
+    return applyStageLimitGuardToDescriptors(built, options);
   }
 
   // ---------------------------------------------------------------------------
@@ -1229,6 +1394,8 @@
     findReflectionBindingName,
     buildBindingConflictSide,
     buildBindGroupLayoutDescriptors,
+    checkBindGroupLayoutDescriptorsLimits,
+    validateBindGroupLayoutEntryTexture,
     buildVertexBufferLayouts,
   };
 

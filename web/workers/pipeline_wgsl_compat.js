@@ -2426,53 +2426,35 @@
   }
 
   /**
-   * Rewrite fragment shader input `@location(psLoc)` attributes to `@location(vsLoc)` according
-   * to a semantic remap table (`SPI_PS_INPUT_CNTL`, #2085).
+   * Compute a deterministic FSSM `@location` remap plan purely from a parsed `psInterface`
+   * without touching or retaining raw WGSL source text (enabling zero-WGSL-fetch cache hits).
    *
-   * Applies all edits in a single descending-offset pass so swaps/cycles (`0->1, 1->0`) never
-   * clobber each other, never touches fragment outputs (`PsOut`) or comments, and leaves identity
-   * mappings untouched. If a remapped input would collide with an unmapped PS input, the unmapped
-   * input is relocated to the lowest unused location so the resulting WGSL stays valid.
-   *
-   * @param {string} psWgsl
+   * @param {object | null | undefined} psInterface
    * @param {Array<object> | Map<number, number>} remaps
-   * @param {{ psEntryPoint?: string, psInterface?: object, vsInterface?: object, vsOutputs?: Array<object> }} [options]
+   * @param {{ vsInterface?: object, vsOutputs?: Array<object> }} [options]
    * @returns {{
-   *   patched: boolean,
-   *   psCode: string,
-   *   locationRemapFixes: number,
+   *   applicable: boolean,
+   *   psLocKeys: Array<number>,
+   *   assignedTargets: Map<number, { targetLoc: number, semanticReg: number | null }> | null,
    *   remapsApplied: Array<{ semanticReg: number | null, psLocation: number, vsLocation: number }>,
    *   remapSignature: string | null,
    * }}
    */
-  function remapPsInputLocationsWgsl(psWgsl, remaps, options = {}) {
-    const noop = {
-      patched: false,
-      psCode: psWgsl,
-      locationRemapFixes: 0,
+  function computePsRemapPlanFromInterface(psInterface, remaps, options = {}) {
+    const empty = {
+      applicable: false,
+      psLocKeys: [],
+      assignedTargets: null,
       remapsApplied: [],
       remapSignature: null,
     };
-    if (typeof psWgsl !== 'string' || psWgsl.length === 0 || !remaps) {
-      return noop;
+    if (!psInterface || !(psInterface.locations instanceof Map) || psInterface.locations.size === 0 || !remaps) {
+      return empty;
     }
     const opts = options && typeof options === 'object' ? options : {};
     const remapList = resolveSemanticRemapsFromOptions({ locationRemaps: remaps });
     if (remapList.length === 0) {
-      return noop;
-    }
-
-    const hasPreparsedPsInterface =
-      opts.psInterface && opts.psInterface.locations instanceof Map;
-    if (!hasPreparsedPsInterface && psWgsl.indexOf('@location') === -1) {
-      return noop;
-    }
-
-    const psInterface = hasPreparsedPsInterface
-      ? opts.psInterface
-      : parseInterstageInterface(psWgsl, 'fragment', opts.psEntryPoint);
-    if (!psInterface || psInterface.locations.size === 0) {
-      return noop;
+      return empty;
     }
 
     const rawRemapByPsLoc = new Map();
@@ -2483,7 +2465,7 @@
       }
     }
     if (rawRemapByPsLoc.size === 0) {
-      return noop;
+      return empty;
     }
 
     const psLocKeys = Array.from(psInterface.locations.keys()).sort((a, b) => a - b);
@@ -2545,7 +2527,6 @@
       }
     }
 
-    const edits = [];
     const remapsApplied = [];
     for (let i = 0; i < psLocKeys.length; i += 1) {
       const psLoc = psLocKeys[i];
@@ -2557,15 +2538,87 @@
       if (!entry || !entry.locationAttrSpan) {
         continue;
       }
-      edits.push({
-        start: entry.locationAttrSpan.start,
-        end: entry.locationAttrSpan.end,
-        text: `@location(${assignment.targetLoc})`,
-      });
       remapsApplied.push({
         semanticReg: assignment.semanticReg,
         psLocation: psLoc,
         vsLocation: assignment.targetLoc,
+      });
+    }
+
+    if (remapsApplied.length === 0) {
+      return empty;
+    }
+    const remapSignature = `r:${remapsApplied.map((r) => `${r.psLocation}->${r.vsLocation}`).join(';')}`;
+    return {
+      applicable: true,
+      psLocKeys,
+      assignedTargets,
+      remapsApplied,
+      remapSignature,
+    };
+  }
+
+  /**
+   * Rewrite fragment shader input `@location(psLoc)` attributes to `@location(vsLoc)` according
+   * to a semantic remap table (`SPI_PS_INPUT_CNTL`, #2085).
+   *
+   * Applies all edits in a single descending-offset pass so swaps/cycles (`0->1, 1->0`) never
+   * clobber each other, never touches fragment outputs (`PsOut`) or comments, and leaves identity
+   * mappings untouched. If a remapped input would collide with an unmapped PS input, the unmapped
+   * input is relocated to the lowest unused location so the resulting WGSL stays valid.
+   *
+   * @param {string} psWgsl
+   * @param {Array<object> | Map<number, number>} remaps
+   * @param {{ psEntryPoint?: string, psInterface?: object, vsInterface?: object, vsOutputs?: Array<object> }} [options]
+   * @returns {{
+   *   patched: boolean,
+   *   psCode: string,
+   *   locationRemapFixes: number,
+   *   remapsApplied: Array<{ semanticReg: number | null, psLocation: number, vsLocation: number }>,
+   *   remapSignature: string | null,
+   * }}
+   */
+  function remapPsInputLocationsWgsl(psWgsl, remaps, options = {}) {
+    const noop = {
+      patched: false,
+      psCode: psWgsl,
+      locationRemapFixes: 0,
+      remapsApplied: [],
+      remapSignature: null,
+    };
+    if (typeof psWgsl !== 'string' || psWgsl.length === 0 || !remaps) {
+      return noop;
+    }
+    const opts = options && typeof options === 'object' ? options : {};
+    const hasPreparsedPsInterface =
+      opts.psInterface && opts.psInterface.locations instanceof Map;
+    if (!hasPreparsedPsInterface && psWgsl.indexOf('@location') === -1) {
+      return noop;
+    }
+
+    const psInterface = hasPreparsedPsInterface
+      ? opts.psInterface
+      : parseInterstageInterface(psWgsl, 'fragment', opts.psEntryPoint);
+    if (!psInterface || psInterface.locations.size === 0) {
+      return noop;
+    }
+
+    const plan = computePsRemapPlanFromInterface(psInterface, remaps, opts);
+    if (!plan.applicable || plan.remapsApplied.length === 0) {
+      return noop;
+    }
+
+    const edits = [];
+    for (let i = 0; i < plan.remapsApplied.length; i += 1) {
+      const r = plan.remapsApplied[i];
+      const entry = psInterface.locations.get(r.psLocation);
+      if (!entry || !entry.locationAttrSpan) {
+        continue;
+      }
+      edits.push({
+        start: entry.locationAttrSpan.start,
+        end: entry.locationAttrSpan.end,
+        text: `@location(${r.vsLocation})`,
       });
     }
 
@@ -2578,13 +2631,128 @@
       return noop;
     }
 
-    const remapSignature = `r:${remapsApplied.map((r) => `${r.psLocation}->${r.vsLocation}`).join(';')}`;
     return {
       patched: true,
       psCode: patchedPsCode,
-      locationRemapFixes: remapsApplied.length,
-      remapsApplied,
-      remapSignature,
+      locationRemapFixes: plan.remapsApplied.length,
+      remapsApplied: plan.remapsApplied,
+      remapSignature: plan.remapSignature,
+    };
+  }
+
+  /**
+   * Build a valid fullscreen-triangle synthetic `@vertex` WGSL shader whose `@location(N)` outputs,
+   * WGSL types, and `@interpolate(...)` qualifiers exactly match a paired fragment shader's inputs
+   * (`#2405` null-VS fullscreen/UI/calibration pass compatibility).
+   *
+   * Never replaces real valid vertex shaders — intended strictly for pipelines where the VS is
+   * null/missing (`vs: 0x0000000000000000`) or explicitly synthesized.
+   *
+   * @param {object | string | null | undefined} psInterfaceOrWgsl
+   * @param {{ entryPoint?: string, psEntryPoint?: string, zeroFillLocations?: boolean }} [options]
+   * @returns {{
+   *   wgsl: string,
+   *   entryPoint: string,
+   *   locationsSynthesized: number,
+   *   patchSignature: string,
+   *   hasF16: boolean,
+   * }}
+   */
+  function buildSyntheticFullscreenVertexWgsl(psInterfaceOrWgsl, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const entryPoint =
+      typeof opts.entryPoint === 'string' && RE_WGSL_IDENT.test(opts.entryPoint)
+        ? opts.entryPoint
+        : 'vs_main';
+    const zeroFillLocations = opts.zeroFillLocations === true;
+
+    let psInterface = null;
+    if (psInterfaceOrWgsl && typeof psInterfaceOrWgsl === 'object' && psInterfaceOrWgsl.locations instanceof Map) {
+      psInterface = psInterfaceOrWgsl;
+    } else if (typeof psInterfaceOrWgsl === 'string' && psInterfaceOrWgsl.length > 0) {
+      psInterface = parseInterstageInterface(psInterfaceOrWgsl, 'fragment', opts.psEntryPoint);
+    }
+
+    const psLocKeys =
+      psInterface && psInterface.locations instanceof Map
+        ? Array.from(psInterface.locations.keys()).sort((a, b) => a - b)
+        : [];
+
+    const structLines = ['    @builtin(position) position: vec4<f32>,'];
+    const assignLines = ['    out.position = vec4<f32>(pos, 0.0, 1.0);'];
+    const sigParts = [];
+    let hasF16 = false;
+    let usesUv = false;
+
+    for (let i = 0; i < psLocKeys.length; i += 1) {
+      const loc = psLocKeys[i];
+      if (!Number.isInteger(loc) || loc < 0) continue;
+      const psLoc = psInterface.locations.get(loc);
+      if (!psLoc) continue;
+      const typeInfo = psLoc.typeInfo || parseWgslIoType(psLoc.rawType);
+      const typeStr = typeInfo ? typeInfo.canonical : psLoc.rawType || 'vec4<f32>';
+      if (typeInfo && typeInfo.scalar === 'f16') {
+        hasF16 = true;
+      }
+      const targetInterp = resolveEffectiveTargetInterpolate(psLoc);
+      const interpAttr = targetInterp && targetInterp.wgslAttr ? targetInterp.wgslAttr : null;
+      const attrPart = interpAttr ? `@location(${loc}) ${interpAttr}` : `@location(${loc})`;
+      const fieldName = `_pg6_synth_loc_${loc}`;
+      structLines.push(`    ${attrPart} ${fieldName}: ${typeStr},`);
+
+      let expr;
+      if (!zeroFillLocations && typeInfo && typeInfo.scalar === 'f32' && typeInfo.components >= 2) {
+        usesUv = true;
+        if (typeInfo.components === 2) {
+          expr = 'uv';
+        } else if (typeInfo.components === 3) {
+          expr = 'vec3<f32>(uv, 0.0)';
+        } else {
+          expr = 'vec4<f32>(uv.x, uv.y, 0.0, 1.0)';
+        }
+      } else {
+        expr = wgslZeroLiteral(typeInfo);
+      }
+      assignLines.push(`    out.${fieldName} = ${expr};`);
+      sigParts.push(`${loc}=${typeStr}:${interpAttr || 'default'}`);
+    }
+
+    const lines = [];
+    if (hasF16) {
+      lines.push('enable f16;');
+    }
+    lines.push('struct _Pg6SynthVsOut {');
+    for (let i = 0; i < structLines.length; i += 1) {
+      lines.push(structLines[i]);
+    }
+    lines.push('}');
+    lines.push('');
+    lines.push('@vertex');
+    lines.push(`fn ${entryPoint}(@builtin(vertex_index) vid: u32) -> _Pg6SynthVsOut {`);
+    lines.push('    var positions = array<vec2<f32>, 3>(');
+    lines.push('        vec2<f32>(-1.0, -1.0),');
+    lines.push('        vec2<f32>(3.0, -1.0),');
+    lines.push('        vec2<f32>(-1.0, 3.0),');
+    lines.push('    );');
+    lines.push('    let pos = positions[vid % 3u];');
+    if (usesUv) {
+      lines.push('    let uv = vec2<f32>(pos.x * 0.5 + 0.5, 0.5 - pos.y * 0.5);');
+    }
+    lines.push('    var out: _Pg6SynthVsOut;');
+    for (let i = 0; i < assignLines.length; i += 1) {
+      lines.push(assignLines[i]);
+    }
+    lines.push('    return out;');
+    lines.push('}');
+    lines.push('');
+
+    const patchSignature = `synth:${zeroFillLocations ? 'z:' : ''}${sigParts.join(';') || 'pos_only'}`;
+    return {
+      wgsl: lines.join('\n'),
+      entryPoint,
+      locationsSynthesized: sigParts.length,
+      patchSignature,
+      hasF16,
     };
   }
 
@@ -2997,6 +3165,62 @@
   function patchInterstageWgsl(vsWgsl, psWgsl, options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const semanticRemaps = resolveSemanticRemapsFromOptions(opts);
+
+    // Null / missing VS fullscreen synthesis path (#2405) when explicitly requested.
+    if (
+      opts.allowSyntheticNullVs === true &&
+      (typeof vsWgsl !== 'string' || vsWgsl.length === 0) &&
+      typeof psWgsl === 'string' &&
+      psWgsl.length > 0
+    ) {
+      const parsedPs = opts.psInterface || parseInterstageInterface(psWgsl, 'fragment', opts.psEntryPoint);
+      if (parsedPs) {
+        const psRemap =
+          semanticRemaps.length > 0
+            ? remapPsInputLocationsWgsl(psWgsl, semanticRemaps, {
+                psEntryPoint: opts.psEntryPoint,
+                psInterface: parsedPs,
+                vsOutputs: opts.vsOutputs || opts.vs_outputs || opts.vsReflection,
+              })
+            : {
+                patched: false,
+                psCode: psWgsl,
+                locationRemapFixes: 0,
+                remapsApplied: [],
+                remapSignature: null,
+              };
+        const effectivePsCode = psRemap.patched ? psRemap.psCode : psWgsl;
+        const effectivePsInterface = psRemap.patched
+          ? parseInterstageInterface(effectivePsCode, 'fragment', opts.psEntryPoint) || parsedPs
+          : parsedPs;
+        const synth = buildSyntheticFullscreenVertexWgsl(effectivePsInterface, {
+          entryPoint: opts.vsEntryPoint || 'vs_main',
+          zeroFillLocations: opts.zeroFillLocations === true,
+        });
+        const synthVsIface = parseInterstageInterface(synth.wgsl, 'vertex', synth.entryPoint);
+        const analysis = analyzeInterstageCompatibilityFromInterfaces(synthVsIface, effectivePsInterface);
+        const combinedSignature = psRemap.patched
+          ? `${psRemap.remapSignature}|${synth.patchSignature}`
+          : synth.patchSignature;
+        return {
+          patched: true,
+          syntheticVs: true,
+          vsCode: synth.wgsl,
+          psCode: effectivePsCode,
+          patchedStage: psRemap.patched ? 'both' : 'vertex',
+          flatFixes: 0,
+          interpolateFixes: 0,
+          missingLocationFixes: synth.locationsSynthesized,
+          typeFixes: 0,
+          integerFlatFixes: 0,
+          locationRemapFixes: psRemap.locationRemapFixes,
+          locationRemaps: psRemap.remapsApplied,
+          patchSignature: combinedSignature,
+          analysis,
+        };
+      }
+    }
+
     // Fast-path: if neither VS nor PS contains `@location` and no precomputed analysis is passed,
     // no interstage location/interpolate/type patch or remap is possible.
     if (
@@ -3212,7 +3436,9 @@
     extractStageParamArray,
     computeInterstageLocationRemaps,
     resolveSemanticRemapsFromOptions,
+    computePsRemapPlanFromInterface,
     remapPsInputLocationsWgsl,
+    buildSyntheticFullscreenVertexWgsl,
     analyzeInterstageCompatibility,
     patchInterstageWgsl,
     resetCompatCaches,

@@ -45,6 +45,57 @@
   const passStateMod = resolveSiblingModule('PlayGta6DrawPassState', './draw_pass_state.js');
   const meshIndirectMod = resolveSiblingModule('PlayGta6DrawMeshIndirect', './draw_mesh_indirect.js');
 
+  // Lazy resolver for bind_group_layout_guards.js (avoids load-time importScripts side effects).
+  let cachedLayoutGuards = null;
+  function resolveLayoutGuards() {
+    if (cachedLayoutGuards !== null) {
+      return cachedLayoutGuards;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (root && root.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./bind_group_layout_guards.js');
+        if (mod) {
+          cachedLayoutGuards = mod;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling module unavailable in isolated environments.
+      }
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./bind_group_layout_guards.js');
+        if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+        if (root && root.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
+
+  const FALLBACK_2D_FLOAT_TEXTURE_ENTRY = Object.freeze({
+    texture: Object.freeze({
+      viewDimension: '2d',
+      sampleType: 'float',
+      multisampled: false,
+    }),
+  });
+
   // Minimal bare-VM fallback helpers used ONLY when draw_executor.js is evaluated in an
   // isolated vm sandbox with neither require(), importScripts() for sibling modules, nor
   // preloaded PlayGta6DrawPassState / PlayGta6DrawMeshIndirect globals.
@@ -653,6 +704,36 @@
       this._fallbackCbvBuffer = null;
       this._fallbackTexture = null;
       this._fallbackTextureView = null;
+      this._dummyViewCache = null;
+      this._viewDimGuardTracker = {
+        viewDimDummySubstitutions: 0,
+        viewDimCoercions: 0,
+        sampleTypeDummySubstitutions: 0,
+        viewDimUnfixableKinds: new Map(),
+        maxKinds: 64,
+      };
+      this._scratchTexCompat = {
+        fit: 'same',
+        compatible: true,
+        useDummy: false,
+        coercedDimension: null,
+        coercedBaseArrayLayer: null,
+        coercedArrayLayerCount: null,
+        sourceViewDim: '2d',
+        targetViewDim: '2d',
+        mismatchKind: null,
+        sampleTypeCompatible: true,
+        actualSampleType: null,
+        expectedSampleType: null,
+        sampleTypeMismatchKind: null,
+      };
+      this._scratchCoercedViewDesc = {
+        dimension: '2d',
+        baseArrayLayer: 0,
+        arrayLayerCount: 1,
+      };
+      this._lastResolvedTextureSubstituted = false;
+      this._lastResolvedTextureSource = null;
       this._fallbackSampler = null;
       this._fallbackVertexBuffer24B = null;
       this._fallbackSplashVertexBuffer24B = null;
@@ -843,6 +924,54 @@
           if (effBaseMip !== '' && effBaseMip !== 0) effBaseMip = 0;
           if (effMipCount !== '' && effMipCount !== 1) effMipCount = 1;
           coerced = true;
+        } else if (actualTexDim !== null) {
+          // Guard unfixable cross-dimension or invalid cube view descriptors before createView()
+          // so mismatched views fall back cleanly instead of triggering WebGPU validation errors (#2401).
+          const guards = resolveLayoutGuards();
+          if (guards && typeof guards.evaluateViewDimensionCompatibility === 'function') {
+            const texLayers =
+              (typeof texture.depthOrArrayLayers === 'number' && texture.depthOrArrayLayers > 0
+                ? texture.depthOrArrayLayers
+                : texture.desc &&
+                    texture.desc.size &&
+                    typeof texture.desc.size.depthOrArrayLayers === 'number'
+                  ? texture.desc.size.depthOrArrayLayers
+                  : 1);
+            const texW =
+              typeof texture.width === 'number'
+                ? texture.width
+                : texture.desc && texture.desc.size && typeof texture.desc.size.width === 'number'
+                  ? texture.desc.size.width
+                  : null;
+            const texH =
+              typeof texture.height === 'number'
+                ? texture.height
+                : texture.desc && texture.desc.size && typeof texture.desc.size.height === 'number'
+                  ? texture.desc.size.height
+                  : null;
+            const check = guards.evaluateViewDimensionCompatibility(
+              {
+                textureDimension: actualTexDim,
+                depthOrArrayLayers: texLayers,
+                width: texW,
+                height: texH,
+                viewDimension: effDim,
+                baseArrayLayer: typeof effBaseLayer === 'number' ? effBaseLayer : 0,
+                arrayLayerCount: typeof effLayerCount === 'number' ? effLayerCount : 0,
+                entryViewDimension: effDim,
+                isStorageTexture: false,
+                multisampled:
+                  typeof texture.sampleCount === 'number' && texture.sampleCount > 1,
+              },
+              this._scratchTexCompat
+            );
+            if (check.useDummy) {
+              if (typeof guards.recordViewDimUnfixable === 'function') {
+                guards.recordViewDimUnfixable(this._viewDimGuardTracker, check.mismatchKind);
+              }
+              return null;
+            }
+          }
         }
       }
 
@@ -1003,6 +1132,136 @@
       } catch (_err) {
         return null;
       }
+    }
+
+    _getDummyViewCache() {
+      if (this._dummyViewCache !== null) {
+        return this._dummyViewCache;
+      }
+      const guards = resolveLayoutGuards();
+      if (guards && typeof guards.createDummyTextureViewCache === 'function') {
+        this._dummyViewCache = guards.createDummyTextureViewCache({
+          device: this._device,
+          maxEntries: 64,
+        });
+      }
+      return this._dummyViewCache;
+    }
+
+    _ensureCompatibleDummyTextureView(layoutEntry) {
+      const cache = this._getDummyViewCache();
+      if (cache !== null) {
+        const view = cache.getOrCreateViewForEntry(layoutEntry);
+        if (view) {
+          this._lastResolvedTextureSource = cache.getTextureForView(view);
+          return view;
+        }
+      }
+      const fallbackView = this._ensureFallbackTextureView();
+      this._lastResolvedTextureSource = this._fallbackTexture;
+      return fallbackView;
+    }
+
+    /**
+     * Resolve a texture/view candidate against `layoutEntry` checking BOTH viewDimension
+     * (`1d`/`2d`/`2d-array`/`3d`/`cube`/`cube-array`) and sampleType (`float`/`unfilterable-float`/
+     * `uint`/`sint`/`depth`). Coerces compatible 2D-family slices when valid, or substitutes a
+     * cached dimension- and sampleType-matched dummy view on unfixable mismatch (#2401 parity).
+     */
+    resolveCompatibleTextureView(rawTexture, layoutEntry, viewDescriptor) {
+      this._lastResolvedTextureSubstituted = false;
+      this._lastResolvedTextureSource = null;
+
+      if (!rawTexture || typeof rawTexture !== 'object') {
+        return null;
+      }
+
+      const guards = resolveLayoutGuards();
+      if (!layoutEntry || !guards || typeof guards.evaluateTextureBindingCompatibility !== 'function') {
+        const v = this._resolveTextureViewCached(rawTexture, viewDescriptor);
+        this._lastResolvedTextureSource = rawTexture.texture ? rawTexture.texture : rawTexture;
+        return v;
+      }
+
+      const effDesc =
+        viewDescriptor !== undefined
+          ? viewDescriptor
+          : rawTexture.viewDescriptor !== undefined
+            ? rawTexture.viewDescriptor
+            : rawTexture.viewDesc;
+      const texObj = rawTexture.texture ? rawTexture.texture : rawTexture;
+      const compat = guards.evaluateTextureBindingCompatibility(
+        texObj,
+        effDesc,
+        layoutEntry,
+        this._device,
+        this._scratchTexCompat
+      );
+
+      if (compat.useDummy) {
+        if (typeof guards.recordViewDimUnfixable === 'function') {
+          guards.recordViewDimUnfixable(this._viewDimGuardTracker, compat.mismatchKind);
+        } else {
+          this._viewDimGuardTracker.viewDimDummySubstitutions += 1;
+        }
+        if (compat.sampleTypeCompatible === false) {
+          this._viewDimGuardTracker.sampleTypeDummySubstitutions += 1;
+        }
+        this._lastResolvedTextureSubstituted = true;
+        return this._ensureCompatibleDummyTextureView(layoutEntry);
+      }
+
+      if (compat.fit === guards.VIEW_FIT.COERCED && typeof texObj.createView === 'function') {
+        let coercedDesc;
+        if (
+          effDesc &&
+          typeof effDesc === 'object' &&
+          (effDesc.format !== undefined ||
+            effDesc.aspect !== undefined ||
+            effDesc.baseMipLevel !== undefined ||
+            effDesc.mipLevelCount !== undefined ||
+            effDesc.usage !== undefined)
+        ) {
+          coercedDesc = {
+            ...effDesc,
+            dimension: compat.coercedDimension || effDesc.dimension,
+          };
+          if (compat.coercedBaseArrayLayer !== null) {
+            coercedDesc.baseArrayLayer = compat.coercedBaseArrayLayer;
+          }
+          if (compat.coercedArrayLayerCount !== null) {
+            coercedDesc.arrayLayerCount = compat.coercedArrayLayerCount;
+          }
+        } else {
+          coercedDesc = this._scratchCoercedViewDesc;
+          coercedDesc.dimension = compat.coercedDimension || '2d';
+          coercedDesc.baseArrayLayer =
+            compat.coercedBaseArrayLayer !== null ? compat.coercedBaseArrayLayer : 0;
+          coercedDesc.arrayLayerCount =
+            compat.coercedArrayLayerCount !== null ? compat.coercedArrayLayerCount : undefined;
+        }
+        const coercedView = this.getOrCreateTextureView(texObj, coercedDesc);
+        if (coercedView) {
+          this._viewDimGuardTracker.viewDimCoercions += 1;
+          this._lastResolvedTextureSource = texObj;
+          return coercedView;
+        }
+        if (typeof guards.recordViewDimUnfixable === 'function') {
+          guards.recordViewDimUnfixable(
+            this._viewDimGuardTracker,
+            `${compat.sourceViewDim}->${compat.targetViewDim}`
+          );
+        }
+        this._lastResolvedTextureSubstituted = true;
+        return this._ensureCompatibleDummyTextureView(layoutEntry);
+      }
+
+      const resolved = this._resolveTextureViewCached(rawTexture, effDesc);
+      if (resolved) {
+        this._lastResolvedTextureSource = texObj;
+        return resolved;
+      }
+      return null;
     }
 
     _resolveTextureViewCached(resource, viewDescriptor) {
@@ -1610,6 +1869,9 @@
         clearBoundPassStateFn(this);
       }
       this._device = next;
+      if (this._dummyViewCache !== null) {
+        this._dummyViewCache.setDevice(next);
+      }
     }
 
     /**
@@ -2765,8 +3027,15 @@
       let substitutedSampler = false;
 
       const rawTexture = this._findBoundTextureCandidate(drawState);
-      let textureView = this._resolveTextureViewCached(rawTexture);
-      let sourceTexture = rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture;
+      let textureView = rawTexture
+        ? this.resolveCompatibleTextureView(rawTexture, FALLBACK_2D_FLOAT_TEXTURE_ENTRY)
+        : null;
+      let sourceTexture = this._lastResolvedTextureSource || (rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture);
+      if (this._lastResolvedTextureSubstituted) {
+        this._stats.bindGroupGuards += 1;
+        this._stats.invalidTextureSubstitutions += 1;
+        substitutedTexture = true;
+      }
       if (!textureView) {
         this._stats.bindGroupGuards += 1;
         this._stats.invalidTextureSubstitutions += 1;
@@ -2968,8 +3237,15 @@
       }
 
       const rawTexture = this._findBoundTextureCandidate(drawState);
-      let textureView = this._resolveTextureViewCached(rawTexture);
-      let sourceTexture = rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture;
+      let textureView = rawTexture
+        ? this.resolveCompatibleTextureView(rawTexture, FALLBACK_2D_FLOAT_TEXTURE_ENTRY)
+        : null;
+      let sourceTexture = this._lastResolvedTextureSource || (rawTexture && rawTexture.texture ? rawTexture.texture : rawTexture);
+      if (this._lastResolvedTextureSubstituted) {
+        this._stats.bindGroupGuards += 1;
+        this._stats.invalidTextureSubstitutions += 1;
+        substitutedTexture = true;
+      }
       if (!textureView) {
         this._stats.bindGroupGuards += 1;
         this._stats.invalidTextureSubstitutions += 1;
@@ -3767,6 +4043,16 @@
         meshZeroCountElided: this._stats.meshZeroCountElided,
         multiPassInstancedDraws: this._stats.multiPassInstancedDraws,
         multiPassInstancedSubDraws: this._stats.multiPassInstancedSubDraws,
+        viewDimDummySubstitutions: this._viewDimGuardTracker.viewDimDummySubstitutions,
+        viewDimCoercions: this._viewDimGuardTracker.viewDimCoercions,
+        sampleTypeDummySubstitutions: this._viewDimGuardTracker.sampleTypeDummySubstitutions,
+        viewDimUnfixableKinds: (() => {
+          const out = {};
+          this._viewDimGuardTracker.viewDimUnfixableKinds.forEach((v, k) => {
+            out[k] = v;
+          });
+          return out;
+        })(),
       };
     }
 
@@ -3776,6 +4062,13 @@
     resetStats() {
       this._stats = createZeroedStats();
       this._totalStateCalls = 0;
+      this._viewDimGuardTracker.viewDimDummySubstitutions = 0;
+      this._viewDimGuardTracker.viewDimCoercions = 0;
+      this._viewDimGuardTracker.sampleTypeDummySubstitutions = 0;
+      this._viewDimGuardTracker.viewDimUnfixableKinds.clear();
+      if (this._dummyViewCache !== null && typeof this._dummyViewCache.resetStats === 'function') {
+        this._dummyViewCache.resetStats();
+      }
       if (
         this._ownsBindGroupCache &&
         this._bindGroupCache !== null &&
@@ -3791,9 +4084,14 @@
       destroyResourceSafe(this._fallbackTexture);
       destroyResourceSafe(this._fallbackVertexBuffer24B);
       destroyResourceSafe(this._fallbackSplashVertexBuffer24B);
+      if (this._dummyViewCache !== null) {
+        this._dummyViewCache.clear();
+      }
       this._fallbackCbvBuffer = null;
       this._fallbackTexture = null;
       this._fallbackTextureView = null;
+      this._lastResolvedTextureSubstituted = false;
+      this._lastResolvedTextureSource = null;
       this._fallbackSampler = null;
       this._fallbackVertexBuffer24B = null;
       this._fallbackSplashVertexBuffer24B = null;
@@ -3805,6 +4103,10 @@
     destroy() {
       this._destroyed = true;
       this._destroySyntheticResources();
+      if (this._dummyViewCache !== null) {
+        this._dummyViewCache.destroy();
+        this._dummyViewCache = null;
+      }
       if (this._ownsIndirectClampExecutor && this._indirectClampExecutor) {
         try {
           this._indirectClampExecutor.destroy();

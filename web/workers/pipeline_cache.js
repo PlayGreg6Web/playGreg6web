@@ -185,6 +185,49 @@
   const keyCodec = resolveSiblingModule('PlayGta6PipelineKeyCodec', './pipeline_key_codec.js');
   const wgslCompat = resolveSiblingModule('PlayGta6PipelineWgslCompat', './pipeline_wgsl_compat.js');
 
+  // Lazy resolver for bind_group_layout_guards.js (avoids load-time importScripts side effects).
+  let cachedLayoutGuards = null;
+  function resolveLayoutGuards() {
+    if (cachedLayoutGuards !== null) {
+      return cachedLayoutGuards;
+    }
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (root && root.PlayGta6BindGroupLayoutGuards) {
+      cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+      return cachedLayoutGuards;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./bind_group_layout_guards.js');
+        if (mod) {
+          cachedLayoutGuards = mod;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling CommonJS module unavailable in isolated environments.
+      }
+    }
+    if (typeof importScripts === 'function') {
+      try {
+        importScripts('./bind_group_layout_guards.js');
+        if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+        if (root && root.PlayGta6BindGroupLayoutGuards) {
+          cachedLayoutGuards = root.PlayGta6BindGroupLayoutGuards;
+          return cachedLayoutGuards;
+        }
+      } catch (_err) {
+        // Optional sibling worker script unavailable in isolated environments.
+      }
+    }
+    return null;
+  }
+
   // Cache & orchestration defaults owned by pipeline_cache.js
   const DEFAULT_MAX_RENDER_PIPELINES = 2048;
   const DEFAULT_MAX_COMPUTE_PIPELINES = 1024;
@@ -308,7 +351,9 @@
   const extractStageParamArray = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'extractStageParamArray');
   const computeInterstageLocationRemaps = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'computeInterstageLocationRemaps');
   const resolveSemanticRemapsFromOptions = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'resolveSemanticRemapsFromOptions');
+  const computePsRemapPlanFromInterface = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'computePsRemapPlanFromInterface');
   const remapPsInputLocationsWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'remapPsInputLocationsWgsl');
+  const buildSyntheticFullscreenVertexWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'buildSyntheticFullscreenVertexWgsl');
   const analyzeInterstageCompatibility = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'analyzeInterstageCompatibility');
   const patchInterstageWgsl = bindExtractedFn(wgslCompat, 'PlayGta6PipelineWgslCompat', 'patchInterstageWgsl');
 
@@ -721,6 +766,33 @@
       this._renderDescriptorMemo = new WeakMap();
       this._computeDescriptorMemo = new WeakMap();
       this._mruMapKeys = new WeakMap();
+      this._layoutEntriesByObject = new WeakMap();
+      this._stageLimitTracker = {
+        totalSkips: 0,
+        byCategory: {
+          uniformBuffers: 0,
+          storageBuffers: 0,
+          sampledTextures: 0,
+          samplers: 0,
+          storageTextures: 0,
+        },
+        byStage: {
+          vertex: 0,
+          fragment: 0,
+          compute: 0,
+        },
+        overflowKinds: new Map(),
+        maxKinds: 64,
+      };
+      this._scratchStageLimitResult = {
+        ok: true,
+        stage: null,
+        category: null,
+        count: 0,
+        limit: 0,
+        reason: null,
+      };
+      this._scratchLimitGroups = [];
       this._fallbackPipelineLayouts = new Map();
       this._defaultSamplers = new Map();
       this._inFlightRender = new Map();
@@ -791,6 +863,7 @@
         interstageTypeFixes: 0,
         interstageIntegerFlatFixes: 0,
         interstageLocationRemapFixes: 0,
+        interstageSyntheticVsFixes: 0,
         interstageModuleCacheHits: 0,
         interstageModuleCacheMisses: 0,
         interstageModuleEvictions: 0,
@@ -1384,17 +1457,131 @@
       }
     }
 
+    _isNullOrPlaceholderVertexModule(vsModule, vsResolved) {
+      if (!vsModule) return true;
+      if (vsModule.isNullVertexModule === true || vsModule.isSyntheticNullVs === true) {
+        return true;
+      }
+      if (vsResolved && (vsResolved.iface !== null || vsResolved.code !== null)) {
+        return false;
+      }
+      const hashKey = this._extractShaderHashForReflectionLookup(vsModule);
+      if (hashKey === 0 || hashKey === 0n) {
+        return true;
+      }
+      if (typeof hashKey === 'string') {
+        const cleaned = hashKey.trim().toLowerCase();
+        if (cleaned === '0x0' || cleaned === '0x0000000000000000' || cleaned === '0000000000000000') {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    _synthesizeNullVertexForFragment(effectiveDescriptor, rawDescriptor, opts) {
+      if (!effectiveDescriptor || !effectiveDescriptor.fragment || !effectiveDescriptor.fragment.module) {
+        return { descriptor: effectiveDescriptor, patched: false };
+      }
+      const fsModule = effectiveDescriptor.fragment.module;
+      const fsEntryPoint = effectiveDescriptor.fragment.entryPoint;
+      const vsEntryPoint =
+        (effectiveDescriptor.vertex &&
+          typeof effectiveDescriptor.vertex.entryPoint === 'string' &&
+          effectiveDescriptor.vertex.entryPoint.length > 0 &&
+          effectiveDescriptor.vertex.entryPoint) ||
+        'vs_main';
+      const inlineFsCode = this._resolveInlineStageWgslSource('fragment', rawDescriptor, opts);
+      const psResolved = this._resolveStageInterstageInterface(
+        'fragment',
+        fsModule,
+        inlineFsCode,
+        fsEntryPoint,
+        rawDescriptor,
+        opts
+      );
+      if (!psResolved || !psResolved.iface) {
+        return { descriptor: effectiveDescriptor, patched: false };
+      }
+      const psIface = psResolved.iface;
+      const synth = buildSyntheticFullscreenVertexWgsl(psIface, {
+        entryPoint: vsEntryPoint,
+        zeroFillLocations: Boolean(opts && opts.zeroFillLocations === true),
+      });
+      const patchKey = `null-vs|${synth.entryPoint}|${synth.patchSignature}`;
+      let cachedMod = this._interstagePatchedModules.get(patchKey);
+      if (cachedMod !== undefined) {
+        this._interstagePatchedModules.delete(patchKey);
+        this._interstagePatchedModules.set(patchKey, cachedMod);
+        this._stats.interstageModuleCacheHits += 1;
+      } else if (typeof this._device.createShaderModule === 'function') {
+        let synthModule = null;
+        try {
+          synthModule = this._device.createShaderModule({
+            label: `synthetic:null-vs:${synth.patchSignature}`,
+            code: synth.wgsl,
+          });
+        } catch (_compileErr) {
+          synthModule = null;
+        }
+        if (synthModule && (typeof synthModule === 'object' || typeof synthModule === 'function')) {
+          setRegisteredObjectIdDirect(synthModule, `interstage:${patchKey}`);
+          const synthSummary = extractShaderInterstageSummary(synth.wgsl, 'vertex');
+          if (synthSummary) {
+            setShaderModuleSummaryDirect(synthModule, synthSummary);
+          }
+          cachedMod = {
+            module: synthModule,
+            flatFixes: 0,
+            interpolateFixes: 0,
+            missingLocationFixes: synth.locationsSynthesized,
+            typeFixes: 0,
+            integerFlatFixes: 0,
+            syntheticVs: true,
+            patchSignature: synth.patchSignature,
+          };
+          this._cachePatchedInterstageModule(patchKey, cachedMod);
+        }
+      }
+      if (!cachedMod) {
+        return { descriptor: effectiveDescriptor, patched: false };
+      }
+      this._stats.interstagePatchedPipelines += 1;
+      this._stats.interstageSyntheticVsFixes += 1;
+      this._stats.interstageMissingLocationFixes += cachedMod.missingLocationFixes;
+      const patchedDescriptor = {
+        ...effectiveDescriptor,
+        vertex: {
+          ...(effectiveDescriptor.vertex && typeof effectiveDescriptor.vertex === 'object'
+            ? effectiveDescriptor.vertex
+            : {}),
+          module: cachedMod.module,
+          entryPoint: synth.entryPoint,
+          buffers: [],
+        },
+      };
+      return {
+        descriptor: patchedDescriptor,
+        patched: true,
+        syntheticVs: true,
+        patchSummary: cachedMod,
+      };
+    }
+
     _applyInterstageCompatibility(effectiveDescriptor, rawDescriptor, opts) {
       if (
         !this._enableInterstagePatching ||
         (opts && opts.enableInterstagePatching === false) ||
         !effectiveDescriptor ||
-        !effectiveDescriptor.vertex ||
-        !effectiveDescriptor.vertex.module ||
         !effectiveDescriptor.fragment ||
         !effectiveDescriptor.fragment.module
       ) {
         return { descriptor: effectiveDescriptor, patched: false };
+      }
+
+      // Null / missing VS module (#2405 fullscreen/UI/calibration pass compatibility):
+      // synthesize a matching fullscreen-triangle VS instead of failing ValidateInterStageMatching.
+      if (!effectiveDescriptor.vertex || !effectiveDescriptor.vertex.module) {
+        return this._synthesizeNullVertexForFragment(effectiveDescriptor, rawDescriptor, opts);
       }
 
       const vsModule = effectiveDescriptor.vertex.module;
@@ -1413,6 +1600,9 @@
         rawDescriptor,
         opts
       );
+      if (!vsResolved.iface && this._isNullOrPlaceholderVertexModule(vsModule, vsResolved)) {
+        return this._synthesizeNullVertexForFragment(effectiveDescriptor, rawDescriptor, opts);
+      }
       const psResolved = this._resolveStageInterstageInterface(
         'fragment',
         fsModule,
@@ -1453,70 +1643,94 @@
           : computeInterstageLocationRemaps(vsOutputsMeta, psInputsMeta);
 
       if (semanticRemaps.length > 0) {
-        let hasApplicableRemap = false;
-        for (let i = 0; i < semanticRemaps.length; i += 1) {
-          const r = semanticRemaps[i];
-          if (psIface.locations.has(r.psLocation) && r.psLocation !== r.vsLocation) {
-            hasApplicableRemap = true;
-            break;
-          }
-        }
-        if (hasApplicableRemap) {
-          if (!fsCode) {
-            fsCode = this._resolveStageWgslSource('fragment', fsModule, rawDescriptor, opts, {
-              allowLazyProvider: true,
-            });
-          }
-          if (fsCode) {
-            const psRemap = remapPsInputLocationsWgsl(fsCode, semanticRemaps, {
-              psEntryPoint: fsEntryPoint,
-              psInterface: psIface,
-              vsInterface: vsIface,
-              vsOutputs: vsOutputsMeta,
-            });
-            if (psRemap.patched) {
-              const fsToken = resolveGpuHandleToken(fsModule) || `wgsl:${fnv1a64Hex(fsCode)}`;
-              const psPatchKey = `ps:${fsToken}|${psIface.entryPoint || 'fs_main'}|${psRemap.remapSignature}`;
-              let cachedPsMod = this._interstagePatchedModules.get(psPatchKey);
-              if (cachedPsMod !== undefined) {
-                this._interstagePatchedModules.delete(psPatchKey);
-                this._interstagePatchedModules.set(psPatchKey, cachedPsMod);
-                this._stats.interstageModuleCacheHits += 1;
-              } else if (typeof this._device.createShaderModule === 'function') {
-                const baseFsLabel =
-                  typeof fsModule.label === 'string' && fsModule.label.length > 0
-                    ? fsModule.label
-                    : fsToken;
-                let patchedPsModule = null;
-                try {
-                  patchedPsModule = this._device.createShaderModule({
-                    label: `${baseFsLabel}:interstage-remap`,
-                    code: psRemap.psCode,
-                  });
-                } catch (_psCompileErr) {
-                  patchedPsModule = null;
+        const remapPlan = computePsRemapPlanFromInterface(psIface, semanticRemaps, {
+          vsInterface: vsIface,
+          vsOutputs: vsOutputsMeta,
+        });
+        if (remapPlan && remapPlan.applicable && remapPlan.remapSignature) {
+          const fsSummary = getRegisteredShaderModuleSummary(fsModule);
+          const fsToken =
+            resolveGpuHandleToken(fsModule) ||
+            (fsSummary && fsSummary.wgslHash ? `wgsl:${fsSummary.wgslHash}` : null) ||
+            (fsCode ? `wgsl:${fnv1a64Hex(fsCode)}` : null);
+          const psPatchKey = fsToken
+            ? `ps:${fsToken}|${psIface.entryPoint || 'fs_main'}|${remapPlan.remapSignature}`
+            : null;
+          let cachedPsMod = psPatchKey ? this._interstagePatchedModules.get(psPatchKey) : undefined;
+          if (cachedPsMod !== undefined) {
+            this._interstagePatchedModules.delete(psPatchKey);
+            this._interstagePatchedModules.set(psPatchKey, cachedPsMod);
+            this._stats.interstageModuleCacheHits += 1;
+            nextFsModule = cachedPsMod.module;
+            if (cachedPsMod.remappedPsIface) {
+              effectivePsIface = cachedPsMod.remappedPsIface;
+            }
+            psPatched = true;
+            locationRemapFixes = cachedPsMod.locationRemapFixes;
+          } else {
+            if (!fsCode) {
+              fsCode = this._resolveStageWgslSource('fragment', fsModule, rawDescriptor, opts, {
+                allowLazyProvider: true,
+              });
+            }
+            if (fsCode) {
+              const psRemap = remapPsInputLocationsWgsl(fsCode, semanticRemaps, {
+                psEntryPoint: fsEntryPoint,
+                psInterface: psIface,
+                vsInterface: vsIface,
+                vsOutputs: vsOutputsMeta,
+              });
+              if (psRemap.patched) {
+                const finalFsToken = fsToken || `wgsl:${fnv1a64Hex(fsCode)}`;
+                const finalPsPatchKey =
+                  psPatchKey ||
+                  `ps:${finalFsToken}|${psIface.entryPoint || 'fs_main'}|${psRemap.remapSignature}`;
+                cachedPsMod = this._interstagePatchedModules.get(finalPsPatchKey);
+                if (cachedPsMod !== undefined) {
+                  this._interstagePatchedModules.delete(finalPsPatchKey);
+                  this._interstagePatchedModules.set(finalPsPatchKey, cachedPsMod);
+                  this._stats.interstageModuleCacheHits += 1;
+                } else if (typeof this._device.createShaderModule === 'function') {
+                  const baseFsLabel =
+                    typeof fsModule.label === 'string' && fsModule.label.length > 0
+                      ? fsModule.label
+                      : finalFsToken;
+                  let patchedPsModule = null;
+                  try {
+                    patchedPsModule = this._device.createShaderModule({
+                      label: `${baseFsLabel}:interstage-remap`,
+                      code: psRemap.psCode,
+                    });
+                  } catch (_psCompileErr) {
+                    patchedPsModule = null;
+                  }
+                  if (
+                    patchedPsModule &&
+                    (typeof patchedPsModule === 'object' || typeof patchedPsModule === 'function')
+                  ) {
+                    setRegisteredObjectIdDirect(patchedPsModule, `interstage:${finalPsPatchKey}`);
+                    const remappedPsIface =
+                      this._getCachedInterstageInterface(null, psRemap.psCode, 'fragment', fsEntryPoint) ||
+                      psIface;
+                    cachedPsMod = {
+                      module: patchedPsModule,
+                      locationRemapFixes: psRemap.locationRemapFixes,
+                      patchSignature: psRemap.remapSignature,
+                      remappedPsIface,
+                    };
+                    this._cachePatchedInterstageModule(finalPsPatchKey, cachedPsMod);
+                  }
                 }
-                if (
-                  patchedPsModule &&
-                  (typeof patchedPsModule === 'object' || typeof patchedPsModule === 'function')
-                ) {
-                  setRegisteredObjectIdDirect(patchedPsModule, `interstage:${psPatchKey}`);
-                  cachedPsMod = {
-                    module: patchedPsModule,
-                    locationRemapFixes: psRemap.locationRemapFixes,
-                    patchSignature: psRemap.remapSignature,
-                  };
-                  this._cachePatchedInterstageModule(psPatchKey, cachedPsMod);
+                if (cachedPsMod !== undefined) {
+                  nextFsModule = cachedPsMod.module;
+                  effectivePsCode = psRemap.psCode;
+                  effectivePsIface =
+                    cachedPsMod.remappedPsIface ||
+                    this._getCachedInterstageInterface(null, effectivePsCode, 'fragment', fsEntryPoint) ||
+                    psIface;
+                  psPatched = true;
+                  locationRemapFixes = cachedPsMod.locationRemapFixes;
                 }
-              }
-              if (cachedPsMod !== undefined) {
-                nextFsModule = cachedPsMod.module;
-                effectivePsCode = psRemap.psCode;
-                effectivePsIface =
-                  this._getCachedInterstageInterface(null, effectivePsCode, 'fragment', fsEntryPoint) ||
-                  psIface;
-                psPatched = true;
-                locationRemapFixes = cachedPsMod.locationRemapFixes;
               }
             }
           }
@@ -1664,6 +1878,7 @@
         typeFixes: this._stats.interstageTypeFixes,
         integerFlatFixes: this._stats.interstageIntegerFlatFixes,
         locationRemapFixes: this._stats.interstageLocationRemapFixes,
+        syntheticVsFixes: this._stats.interstageSyntheticVsFixes,
         patchedModuleCacheSize: this._interstagePatchedModules.size,
         maxPatchedModules: this._maxInterstageModules,
         moduleCacheHits: this._stats.interstageModuleCacheHits,
@@ -3147,7 +3362,202 @@
       };
     }
 
-    _getOrCreateBindGroupLayout(descriptor, keyHint, hasInlineSamplerMeta, priority = null) {
+    _recordStageLimitSkip(kind, key, limitCheck, quarantine = true) {
+      const guards = resolveLayoutGuards();
+      if (guards && typeof guards.recordStageLimitOverflow === 'function') {
+        guards.recordStageLimitOverflow(this._stageLimitTracker, limitCheck);
+      } else {
+        this._stageLimitTracker.totalSkips += 1;
+        if (
+          limitCheck &&
+          limitCheck.category &&
+          Object.prototype.hasOwnProperty.call(this._stageLimitTracker.byCategory, limitCheck.category)
+        ) {
+          this._stageLimitTracker.byCategory[limitCheck.category] += 1;
+        }
+        if (
+          limitCheck &&
+          limitCheck.stage &&
+          Object.prototype.hasOwnProperty.call(this._stageLimitTracker.byStage, limitCheck.stage)
+        ) {
+          this._stageLimitTracker.byStage[limitCheck.stage] += 1;
+        }
+      }
+      const reason = (limitCheck && limitCheck.reason) || 'per-stage binding limit exceeded';
+      const err = new Error(`Per-stage binding limit exceeded: ${reason}`);
+      this._recordPipelineError(kind, err, { key });
+      if (quarantine && key) {
+        this._quarantineKey(key, kind, err);
+      }
+      return err;
+    }
+
+    _pushLayoutObjectEntriesForLimitCheck(obj, outGroups) {
+      if (!obj || typeof obj !== 'object') return false;
+      const tracked = this._layoutEntriesByObject.get(obj);
+      if (tracked !== undefined) {
+        outGroups.push(tracked);
+        return true;
+      }
+      if (Array.isArray(obj.entries)) {
+        outGroups.push(obj.entries);
+        return true;
+      }
+      if (Array.isArray(obj.bindGroupLayouts)) {
+        let added = false;
+        for (let i = 0; i < obj.bindGroupLayouts.length; i += 1) {
+          if (this._pushLayoutObjectEntriesForLimitCheck(obj.bindGroupLayouts[i], outGroups)) {
+            added = true;
+          }
+        }
+        return added;
+      }
+      if (obj.desc && typeof obj.desc === 'object') {
+        return this._pushLayoutObjectEntriesForLimitCheck(obj.desc, outGroups);
+      }
+      return false;
+    }
+
+    _pushStageReflectionEntriesForLimitCheck(refl, stageVisibility, outGroups) {
+      if (!refl || typeof refl !== 'object') return false;
+      let added = false;
+      if (Array.isArray(refl.bindGroupLayouts) && refl.bindGroupLayouts.length > 0) {
+        for (let i = 0; i < refl.bindGroupLayouts.length; i += 1) {
+          const bgl = refl.bindGroupLayouts[i];
+          if (bgl && Array.isArray(bgl.entries) && bgl.entries.length > 0) {
+            outGroups.push(bgl.entries);
+            added = true;
+          }
+        }
+      } else if (Array.isArray(refl.bindings) && refl.bindings.length > 0) {
+        for (let i = 0; i < refl.bindings.length; i += 1) {
+          const b = refl.bindings[i];
+          if (!b || typeof b !== 'object' || b.in_layout === false || b.inLayout === false) continue;
+          const entry = b.layoutEntry && typeof b.layoutEntry === 'object' ? b.layoutEntry : b;
+          if (entry.visibility === undefined && stageVisibility) {
+            outGroups.push({
+              ...entry,
+              visibility: stageVisibility,
+            });
+          } else {
+            outGroups.push(entry);
+          }
+          added = true;
+        }
+      }
+      return added;
+    }
+
+    _checkPipelineStageLimits(kind, effectiveDescriptor, rawDescriptor, opts) {
+      if (opts && opts.bypassStageLimitGuard === true) {
+        return null;
+      }
+      const guards = resolveLayoutGuards();
+      if (!guards || typeof guards.checkPerStageBindingLimits !== 'function') {
+        return null;
+      }
+
+      const layout = effectiveDescriptor && effectiveDescriptor.layout;
+      if (layout && typeof layout === 'object' && layout.overLimits === true) {
+        const res = this._scratchStageLimitResult;
+        res.ok = false;
+        res.stage = kind === 'compute' ? 'compute' : 'fragment';
+        res.category = 'unknown';
+        res.count = 0;
+        res.limit = 0;
+        res.reason = layout.overLimitsReason || 'pipeline layout exceeds per-stage binding limits';
+        return res;
+      }
+
+      const groups = this._scratchLimitGroups;
+      groups.length = 0;
+
+      if (opts && Array.isArray(opts.bindGroupLayoutDescriptors) && opts.bindGroupLayoutDescriptors.length > 0) {
+        for (let i = 0; i < opts.bindGroupLayoutDescriptors.length; i += 1) {
+          const g = opts.bindGroupLayoutDescriptors[i];
+          if (g) groups.push(g);
+        }
+      } else if (layout && typeof layout === 'object') {
+        this._pushLayoutObjectEntriesForLimitCheck(layout, groups);
+      }
+
+      if (groups.length === 0) {
+        if (kind === 'compute') {
+          const csMod = effectiveDescriptor && effectiveDescriptor.compute && effectiveDescriptor.compute.module;
+          const csRefl =
+            (opts && (opts.csReflection || opts.computeReflection)) ||
+            (rawDescriptor && (rawDescriptor.csReflection || rawDescriptor.computeReflection)) ||
+            getRegisteredShaderModuleReflection(csMod);
+          if (csRefl) {
+            this._pushStageReflectionEntriesForLimitCheck(
+              csRefl,
+              guards.SHADER_STAGE.COMPUTE,
+              groups
+            );
+          }
+        } else {
+          const vsMod = effectiveDescriptor && effectiveDescriptor.vertex && effectiveDescriptor.vertex.module;
+          const fsMod = effectiveDescriptor && effectiveDescriptor.fragment && effectiveDescriptor.fragment.module;
+          const vsRefl =
+            (opts && opts.vsReflection) ||
+            (rawDescriptor && rawDescriptor.vsReflection) ||
+            getRegisteredShaderModuleReflection(vsMod);
+          const fsRefl =
+            (opts && (opts.psReflection || opts.fsReflection)) ||
+            (rawDescriptor && (rawDescriptor.psReflection || rawDescriptor.fsReflection)) ||
+            getRegisteredShaderModuleReflection(fsMod);
+          if (vsRefl) {
+            this._pushStageReflectionEntriesForLimitCheck(
+              vsRefl,
+              guards.SHADER_STAGE.VERTEX,
+              groups
+            );
+          }
+          if (fsRefl) {
+            this._pushStageReflectionEntriesForLimitCheck(
+              fsRefl,
+              guards.SHADER_STAGE.FRAGMENT,
+              groups
+            );
+          }
+        }
+      }
+
+      if (groups.length === 0) {
+        return null;
+      }
+
+      const defaultVisibility =
+        kind === 'compute' ? guards.SHADER_STAGE.COMPUTE : guards.SHADER_STAGE.ALL_RENDER;
+      const check = guards.checkPerStageBindingLimits(
+        groups,
+        this._device,
+        { defaultVisibility },
+        this._scratchStageLimitResult
+      );
+      groups.length = 0;
+      return check.ok ? null : check;
+    }
+
+    getStageLimitStats() {
+      const guards = resolveLayoutGuards();
+      if (guards && typeof guards.snapshotStageLimitTracker === 'function') {
+        return guards.snapshotStageLimitTracker(this._stageLimitTracker);
+      }
+      const overflowKinds = {};
+      this._stageLimitTracker.overflowKinds.forEach((v, k) => {
+        overflowKinds[k] = v;
+      });
+      return {
+        totalSkips: this._stageLimitTracker.totalSkips,
+        byCategory: { ...this._stageLimitTracker.byCategory },
+        byStage: { ...this._stageLimitTracker.byStage },
+        overflowKinds,
+        maxKinds: this._stageLimitTracker.maxKinds,
+      };
+    }
+
+    _getOrCreateBindGroupLayout(descriptor, keyHint, hasInlineSamplerMeta, priority = null, options = null) {
       if (!descriptor || typeof descriptor !== 'object') {
         throw new TypeError('getOrCreateBindGroupLayout requires a descriptor object');
       }
@@ -3160,6 +3570,23 @@
       if (cached !== undefined) {
         this._stats.layoutHits += 1;
         return cached;
+      }
+
+      if (!(options && options.bypassStageLimitGuard === true) && Array.isArray(descriptor.entries)) {
+        const guards = resolveLayoutGuards();
+        if (guards && typeof guards.checkPerStageBindingLimits === 'function') {
+          const check = guards.checkPerStageBindingLimits(
+            descriptor.entries,
+            this._device,
+            null,
+            this._scratchStageLimitResult
+          );
+          if (!check.ok) {
+            this._stats.layoutMisses += 1;
+            this._recordStageLimitSkip('bind-group-layout', key, check, false);
+            return null;
+          }
+        }
       }
 
       this._stats.layoutMisses += 1;
@@ -3179,6 +3606,9 @@
 
       if (layout && (typeof layout === 'object' || typeof layout === 'function')) {
         setRegisteredObjectId(layout, `bgl:${key}`);
+        if (Array.isArray(descriptor.entries)) {
+          this._layoutEntriesByObject.set(layout, descriptor.entries);
+        }
       }
       this._setLru(
         this._bindGroupLayouts,
@@ -3196,15 +3626,16 @@
      *
      * @param {GPUBindGroupLayoutDescriptor} descriptor
      * @param {string | bigint | number | object} [keyHint]
-     * @param {{ priority?: 'critical' | 'high' | 'normal' | 'low' }} [options]
-     * @returns {GPUBindGroupLayout}
+     * @param {{ priority?: 'critical' | 'high' | 'normal' | 'low', bypassStageLimitGuard?: boolean }} [options]
+     * @returns {GPUBindGroupLayout | null}
      */
     getOrCreateBindGroupLayout(descriptor, keyHint, options) {
       return this._getOrCreateBindGroupLayout(
         descriptor,
         keyHint,
         false,
-        extractPriorityOption(options)
+        extractPriorityOption(options),
+        options
       );
     }
 
@@ -3285,7 +3716,8 @@
         descriptor,
         keyHint,
         hasInlineSampler,
-        extractPriorityOption(options)
+        extractPriorityOption(options),
+        options
       );
     }
 
@@ -3455,6 +3887,12 @@
 
       this._stats.renderMisses += 1;
       this._recordNormalizationStats(norm);
+
+      const renderLimitFailure = this._checkPipelineStageLimits('render', effectiveDescriptor, descriptor, opts);
+      if (renderLimitFailure !== null) {
+        this._recordStageLimitSkip('render', key, renderLimitFailure, true);
+        return null;
+      }
 
       const interstage = this._applyInterstageCompatibility(effectiveDescriptor, descriptor, opts);
       const compileDescriptor = interstage.descriptor;
@@ -3646,6 +4084,12 @@
 
       this._stats.renderMisses += 1;
       this._recordNormalizationStats(norm);
+
+      const renderLimitFailure = this._checkPipelineStageLimits('render', effectiveDescriptor, descriptor, opts);
+      if (renderLimitFailure !== null) {
+        this._recordStageLimitSkip('render', key, renderLimitFailure, true);
+        return Promise.resolve(null);
+      }
 
       const interstage = this._applyInterstageCompatibility(effectiveDescriptor, descriptor, opts);
       const compileDescriptor = interstage.descriptor;
@@ -3957,6 +4401,17 @@
       this._stats.computeMisses += 1;
       this._recordNormalizationStats(norm);
 
+      const computeLimitFailure = this._checkPipelineStageLimits(
+        'compute',
+        effectiveDescriptor,
+        descriptor,
+        options && typeof options === 'object' ? options : null
+      );
+      if (computeLimitFailure !== null) {
+        this._recordStageLimitSkip('compute', key, computeLimitFailure, true);
+        return null;
+      }
+
       const t0 = this._now();
       let pipeline;
       try {
@@ -4116,6 +4571,18 @@
 
       this._stats.computeMisses += 1;
       this._recordNormalizationStats(norm);
+
+      const computeLimitFailure = this._checkPipelineStageLimits(
+        'compute',
+        effectiveDescriptor,
+        descriptor,
+        options && typeof options === 'object' ? options : null
+      );
+      if (computeLimitFailure !== null) {
+        this._recordStageLimitSkip('compute', key, computeLimitFailure, true);
+        return Promise.resolve(null);
+      }
+
       const t0 = this._now();
 
       if (!hasAsync) {
@@ -4834,12 +5301,23 @@
       this._stats.interstageTypeFixes = 0;
       this._stats.interstageIntegerFlatFixes = 0;
       this._stats.interstageLocationRemapFixes = 0;
+      this._stats.interstageSyntheticVsFixes = 0;
       this._stats.interstageModuleCacheHits = 0;
       this._stats.interstageModuleCacheMisses = 0;
       this._stats.interstageModuleEvictions = 0;
       this._stats.wgslSourceBytesReleased = 0;
       this._stats.wgslSourceEvictions = 0;
       this._stats.wgslSourceLazyFetches = 0;
+      this._stageLimitTracker.totalSkips = 0;
+      this._stageLimitTracker.byCategory.uniformBuffers = 0;
+      this._stageLimitTracker.byCategory.storageBuffers = 0;
+      this._stageLimitTracker.byCategory.sampledTextures = 0;
+      this._stageLimitTracker.byCategory.samplers = 0;
+      this._stageLimitTracker.byCategory.storageTextures = 0;
+      this._stageLimitTracker.byStage.vertex = 0;
+      this._stageLimitTracker.byStage.fragment = 0;
+      this._stageLimitTracker.byStage.compute = 0;
+      this._stageLimitTracker.overflowKinds.clear();
       this._compileLatencyHead = 0;
       this._compileLatencyCount = 0;
       this._pipelineErrors.length = 0;
@@ -5115,6 +5593,21 @@
           enumerable: false,
           configurable: true,
         },
+        interstageSyntheticVsFixes: {
+          value: this._stats.interstageSyntheticVsFixes,
+          enumerable: false,
+          configurable: true,
+        },
+        stageLimitSkips: {
+          value: this._stageLimitTracker.totalSkips,
+          enumerable: false,
+          configurable: true,
+        },
+        stageLimitByCategory: {
+          value: { ...this._stageLimitTracker.byCategory },
+          enumerable: false,
+          configurable: true,
+        },
         wgslSourceBytesRetained: {
           value: this._wgslSourceBytesRetained,
           enumerable: false,
@@ -5191,7 +5684,9 @@
     getRegisteredShaderModuleReflection,
     parseInterstageInterface,
     computeInterstageLocationRemaps,
+    computePsRemapPlanFromInterface,
     remapPsInputLocationsWgsl,
+    buildSyntheticFullscreenVertexWgsl,
     analyzeInterstageCompatibility,
     patchInterstageWgsl,
     normalizeVisibility,
