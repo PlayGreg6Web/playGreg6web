@@ -1,7 +1,10 @@
 #include "os/shim_exports.h"
 
+#include <array>
+#include <atomic>
 #include <mutex>
 #include <string_view>
+#include <utility>
 
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
@@ -363,12 +366,129 @@ constexpr const char kXblAliasModule[] = "Microsoft.Xbox.Services.GDK.C.Thunks.d
     E(D3D, "D3D12SerializeVersionedRootSignature", pg6_d3d12_d3d12_serialize_versioned_root_signature) \
     E(D3D, "D3D12ConfigureVirtualMemoryX", pg6_d3d12_d3d12_configure_virtual_memory_x)
 
-#define PG6_SHIM_ENTRY(mod, name, fn) \
-    Pg6ShimExport{PG6_MOD_##mod, name, #fn, playgta6::os::win32::proc_address(&fn)},
+struct ShimMeta {
+    const char* module;
+    const char* name;
+    const char* symbol;
+    uint16_t orig_index;
+};
 
-const Pg6ShimExport kTable[] = {PG6_SHIM_EXPORTS(PG6_SHIM_ENTRY)};
+constexpr int cmp_sv(std::string_view a, std::string_view b) noexcept {
+    const size_t n = a.size() < b.size() ? a.size() : b.size();
+    for (size_t i = 0; i < n; ++i) {
+        if (a[i] != b[i]) {
+            return static_cast<unsigned char>(a[i]) < static_cast<unsigned char>(b[i]) ? -1 : 1;
+        }
+    }
+    return a.size() < b.size() ? -1 : (a.size() > b.size() ? 1 : 0);
+}
 
-constexpr size_t kTableCount = sizeof(kTable) / sizeof(kTable[0]);
+constexpr bool meta_less(const ShimMeta& a, const ShimMeta& b) noexcept {
+    const int mc = cmp_sv(a.module, b.module);
+    if (mc != 0) {
+        return mc < 0;
+    }
+    return cmp_sv(a.name, b.name) < 0;
+}
+
+#define PG6_SHIM_META(mod, name, fn) ShimMeta{PG6_MOD_##mod, name, #fn, 0},
+constexpr ShimMeta kRawMetaInit[] = {PG6_SHIM_EXPORTS(PG6_SHIM_META)};
+#undef PG6_SHIM_META
+
+constexpr size_t kTableCount = sizeof(kRawMetaInit) / sizeof(kRawMetaInit[0]);
+
+constexpr std::array<ShimMeta, kTableCount> build_sorted_meta() noexcept {
+    std::array<ShimMeta, kTableCount> arr{};
+    for (size_t i = 0; i < kTableCount; ++i) {
+        arr[i] = kRawMetaInit[i];
+        arr[i].orig_index = static_cast<uint16_t>(i);
+    }
+    // Compile-time Shell sort (Ciura gaps): O(N log^2 N) with minimal constexpr step count.
+    constexpr size_t kGaps[] = {132, 57, 23, 10, 4, 1};
+    for (size_t gap : kGaps) {
+        for (size_t i = gap; i < kTableCount; ++i) {
+            const ShimMeta key = arr[i];
+            size_t j = i;
+            while (j >= gap && meta_less(key, arr[j - gap])) {
+                arr[j] = arr[j - gap];
+                j -= gap;
+            }
+            arr[j] = key;
+        }
+    }
+    return arr;
+}
+
+constexpr std::array<ShimMeta, kTableCount> kSortedMeta = build_sorted_meta();
+
+constexpr bool verify_sorted_unique() noexcept {
+    for (size_t i = 1; i < kTableCount; ++i) {
+        if (!meta_less(kSortedMeta[i - 1], kSortedMeta[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(verify_sorted_unique(), "PG6_SHIM_EXPORTS must have strictly unique (module, name) keys");
+
+struct ModuleSlice {
+    const char* module = nullptr;
+    uint16_t begin = 0;
+    uint16_t count = 0;
+    bool is_xbl = false;
+};
+
+constexpr size_t kMaxModuleSlices = 32;
+
+struct ModuleSlices {
+    std::array<ModuleSlice, kMaxModuleSlices> slices{};
+    size_t slice_count = 0;
+    size_t max_exports_per_module = 0;
+};
+
+constexpr ModuleSlices build_module_slices() noexcept {
+    ModuleSlices out{};
+    size_t i = 0;
+    while (i < kTableCount) {
+        const char* mod = kSortedMeta[i].module;
+        const std::string_view mod_sv(mod);
+        size_t j = i + 1;
+        while (j < kTableCount && std::string_view(kSortedMeta[j].module) == mod_sv) {
+            ++j;
+        }
+        const size_t cnt = j - i;
+        out.slices[out.slice_count++] = ModuleSlice{
+            mod,
+            static_cast<uint16_t>(i),
+            static_cast<uint16_t>(cnt),
+            mod_sv == std::string_view(PG6_MOD_XBL),
+        };
+        if (cnt > out.max_exports_per_module) {
+            out.max_exports_per_module = cnt;
+        }
+        i = j;
+    }
+    return out;
+}
+
+constexpr ModuleSlices kModuleSlices = build_module_slices();
+static_assert(kModuleSlices.slice_count <= kMaxModuleSlices, "increase kMaxModuleSlices");
+
+#define PG6_SHIM_ADDR(mod, name, fn) playgta6::os::win32::proc_address(&fn),
+
+const std::array<Pg6ShimExport, kTableCount>& sorted_table() {
+    static const std::array<Pg6ShimExport, kTableCount> table = [] {
+        const Pg6ProcAddress raw_addrs[kTableCount] = {PG6_SHIM_EXPORTS(PG6_SHIM_ADDR)};
+        std::array<Pg6ShimExport, kTableCount> out{};
+        for (size_t i = 0; i < kTableCount; ++i) {
+            const ShimMeta& m = kSortedMeta[i];
+            out[i] = Pg6ShimExport{m.module, m.name, m.symbol, raw_addrs[m.orig_index]};
+        }
+        return out;
+    }();
+    return table;
+}
+#undef PG6_SHIM_ADDR
 
 size_t register_all_once() {
     using namespace playgta6::os::win32;
@@ -377,24 +497,36 @@ size_t register_all_once() {
     register_api_set_rule("api-ms-win-eventing-", "advapi32.dll");
     register_api_set_rule("ext-ms-win-rtcore-ntuser-", "user32.dll");
 
-    for (const Pg6ShimExport& e : kTable) {
-        register_export(e.module, e.name, 0, e.address);
-        if (std::string_view(e.module) == PG6_MOD_XBL) {
-            register_export(kXblAliasModule, e.name, 0, e.address);
+    const auto& table = sorted_table();
+    // Register one batched ExportEntry slice per module (11 lock acquisitions instead of 343, zero heap allocs).
+    std::array<ExportEntry, kModuleSlices.max_exports_per_module> batch{};
+    for (size_t s = 0; s < kModuleSlices.slice_count; ++s) {
+        const ModuleSlice& slice = kModuleSlices.slices[s];
+        for (size_t k = 0; k < slice.count; ++k) {
+            const Pg6ShimExport& e = table[slice.begin + k];
+            batch[k] = ExportEntry{e.name, 0u, e.address};
+        }
+        register_exports(slice.module, batch.data(), slice.count);
+        if (slice.is_xbl) {
+            register_exports(kXblAliasModule, batch.data(), slice.count);
         }
     }
     return kTableCount;
 }
+
+std::atomic<size_t> g_registered_count{0};
 
 }  // namespace
 
 namespace playgta6::os::win32 {
 
 size_t register_all_shim_exports() {
+    if (const size_t n = g_registered_count.load(std::memory_order_acquire); n != 0) {
+        return n;
+    }
     static std::once_flag once;
-    static size_t registered = 0;
     std::call_once(once, [] {
-        registered = register_all_once();
+        const size_t registered = register_all_once();
         // The other shim families (O17), in the import bridge's priority order: the registry keeps
         // the last registration of a name, so a family registered later wins where two export the
         // same name (the WS2_32 ordinal family over the O5 Winsock names, as in the bridge).
@@ -411,15 +543,16 @@ size_t register_all_shim_exports() {
         scarlett::guest_api::register_xbox_scarlett_guest_exports();
         // Guest-callable thunks for the d3d12_xs.dll exports (GetProcAddress hands those out).
         playgta6::gpu::d3d12_xs_exports::register_d3d12_xs_exports();
+        g_registered_count.store(registered, std::memory_order_release);
     });
-    return registered;
+    return g_registered_count.load(std::memory_order_acquire);
 }
 
 const Pg6ShimExport* shim_export_table(size_t* count) {
     if (count != nullptr) {
         *count = kTableCount;
     }
-    return kTable;
+    return sorted_table().data();
 }
 
 }  // namespace playgta6::os::win32

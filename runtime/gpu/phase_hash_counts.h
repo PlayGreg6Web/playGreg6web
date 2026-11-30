@@ -3,8 +3,8 @@
 // boot report's frame_times): the present path publishes the regime of the frame that just ended with
 // set_current_gpu_phase(), and records made during the next frame are attributed to it (so a record
 // lands in the regime of the PREVIOUS frame; at phase boundaries this is off by one frame, which does
-// not matter for "which stage of the boot"). Bounded: at most kMaxHashes distinct hashes per phase;
-// the rest accumulate in that phase's "other".
+// not matter for "which stage of the boot"). Bounded: at most kMaxHashes distinct hashes per phase,
+// kept as a top-K (BoundedHashCounts); the rest accumulate in that phase's "other".
 #pragma once
 
 #include <algorithm>
@@ -56,31 +56,95 @@ struct HashCounts {
     }
 };
 
+// Bounded per-hash counters that keep the heaviest hashes (space-saving). Up to kMaxHashes hashes are
+// tracked; when a new hash arrives with the table full, the entry with the lowest priority is evicted
+// and its counts move to `other` (so entries + other always add up to everything recorded), and the
+// newcomer takes over its slot with that priority as a floor. The floor only ranks the eviction (a
+// newcomer is not the next victim just because it starts at 1, so a heavy hitter that first appears
+// after the table filled still climbs into the top); the counts reported per entry are exact since it
+// entered, `floor` is the most it can be missing. Not thread safe: the owner holds its own mutex.
+template <size_t N>
+class BoundedHashCounts {
+public:
+    static constexpr size_t kMaxHashes = 512;
+    using Counts = HashCounts<N>;
+    struct Entry {
+        Counts counts;
+        uint64_t floor = 0;  // priority inherited from the evicted entry; upper bound of the undercount
+        uint64_t priority() const { return counts.total() + floor; }
+    };
+
+    void add(uint64_t hash, size_t reason, bool dispatch, uint64_t n) {
+        auto it = map_.find(hash);
+        if (it == map_.end()) {
+            if (map_.size() < kMaxHashes) {
+                it = map_.emplace(hash, Entry{}).first;
+            } else {
+                it = replace_lowest(hash);
+            }
+        }
+        (dispatch ? it->second.counts.dispatches : it->second.counts.draws)[reason] += n;
+    }
+    void clear() {
+        map_.clear();
+        other_ = {};
+        evictions_ = 0;
+    }
+    size_t tracked() const { return map_.size(); }
+    uint64_t evictions() const { return evictions_; }
+    const Counts& other() const { return other_; }
+    const std::unordered_map<uint64_t, Entry>& entries() const { return map_; }
+
+    // The tracked entries, heaviest first (ties by hash).
+    std::vector<std::pair<uint64_t, Entry>> sorted() const {
+        std::vector<std::pair<uint64_t, Entry>> v(map_.begin(), map_.end());
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            const uint64_t ta = a.second.counts.total(), tb = b.second.counts.total();
+            return ta != tb ? ta > tb : a.first < b.first;
+        });
+        return v;
+    }
+
+private:
+    typename std::unordered_map<uint64_t, Entry>::iterator replace_lowest(uint64_t hash) {
+        auto victim = map_.begin();
+        for (auto it = map_.begin(); it != map_.end(); ++it) {
+            const uint64_t pv = victim->second.priority(), pi = it->second.priority();
+            if (pi < pv || (pi == pv && it->first < victim->first)) victim = it;
+        }
+        const uint64_t floor = victim->second.priority();
+        for (size_t i = 0; i < N; ++i) {
+            other_.draws[i] += victim->second.counts.draws[i];
+            other_.dispatches[i] += victim->second.counts.dispatches[i];
+        }
+        map_.erase(victim);
+        ++evictions_;
+        Entry e;
+        e.floor = floor;
+        return map_.emplace(hash, e).first;
+    }
+
+    std::unordered_map<uint64_t, Entry> map_;
+    Counts other_;
+    uint64_t evictions_ = 0;
+};
+
 // Not thread safe: the owner holds its own mutex.
 template <size_t N>
 class PhaseHashMaps {
 public:
-    static constexpr size_t kMaxHashes = 512;
+    static constexpr size_t kMaxHashes = BoundedHashCounts<N>::kMaxHashes;
     static constexpr size_t kTopPerPhase = 32;
     using Counts = HashCounts<N>;
 
     void add(size_t phase, uint64_t hash, size_t reason, bool dispatch, uint64_t n) {
         if (phase >= kGpuPhases) phase = kGpuPhases - 1;
-        auto& m = maps_[phase];
-        Counts* c = &other_[phase];
-        auto it = m.find(hash);
-        if (it != m.end()) {
-            c = &it->second;
-        } else if (m.size() < kMaxHashes) {
-            c = &m[hash];
-        }
-        (dispatch ? c->dispatches : c->draws)[reason] += n;
+        maps_[phase].add(hash, reason, dispatch, n);
     }
     void clear() {
         for (auto& m : maps_) m.clear();
-        other_ = {};
     }
-    size_t tracked(size_t phase) const { return maps_[phase].size(); }
+    size_t tracked(size_t phase) const { return maps_[phase].tracked(); }
 
     // [{"name","tracked","draws","dispatches","other":{draws,dispatches},"entries":[top N by total]}, ...]
     // for the non-empty phases. `reason_name(i)` names reason i.
@@ -89,34 +153,32 @@ public:
         std::string o = "[";
         bool firstp = true;
         for (size_t p = 0; p < kGpuPhases; ++p) {
-            if (maps_[p].empty() && other_[p].total() == 0) continue;
-            std::vector<std::pair<uint64_t, Counts>> v(maps_[p].begin(), maps_[p].end());
-            std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-                const uint64_t ta = a.second.total(), tb = b.second.total();
-                return ta != tb ? ta > tb : a.first < b.first;
-            });
-            uint64_t draws = other_[p].sum_draws(), disp = other_[p].sum_dispatches();
+            const Counts& other = maps_[p].other();
+            if (maps_[p].tracked() == 0 && other.total() == 0) continue;
+            const auto v = maps_[p].sorted();
+            uint64_t draws = other.sum_draws(), disp = other.sum_dispatches();
             for (const auto& e : v) {
-                draws += e.second.sum_draws();
-                disp += e.second.sum_dispatches();
+                draws += e.second.counts.sum_draws();
+                disp += e.second.counts.sum_dispatches();
             }
             o += std::string(firstp ? "" : ",") + "\n    {\"name\": \"" + gpu_phase_name(p) +
-                 "\", \"tracked\": " + std::to_string(maps_[p].size()) + ", \"draws\": " + std::to_string(draws) +
-                 ", \"dispatches\": " + std::to_string(disp) + ", \"other\": {\"draws\": " +
-                 std::to_string(other_[p].sum_draws()) + ", \"dispatches\": " +
-                 std::to_string(other_[p].sum_dispatches()) + "}, \"entries\": [";
+                 "\", \"tracked\": " + std::to_string(maps_[p].tracked()) + ", \"draws\": " + std::to_string(draws) +
+                 ", \"dispatches\": " + std::to_string(disp) + ", \"evicted\": " +
+                 std::to_string(maps_[p].evictions()) + ", \"other\": {\"draws\": " +
+                 std::to_string(other.sum_draws()) + ", \"dispatches\": " + std::to_string(other.sum_dispatches()) +
+                 "}, \"entries\": [";
             firstp = false;
             bool first = true;
             for (size_t i = 0; i < v.size() && i < kTopPerPhase; ++i) {
                 char h[24];
                 std::snprintf(h, sizeof h, "0x%016" PRIx64, v[i].first);
                 o += std::string(first ? "" : ", ") + "{\"hash\": \"" + h + "\", \"draws\": " +
-                     std::to_string(v[i].second.sum_draws()) + ", \"dispatches\": " +
-                     std::to_string(v[i].second.sum_dispatches()) + ", \"reasons\": {";
+                     std::to_string(v[i].second.counts.sum_draws()) + ", \"dispatches\": " +
+                     std::to_string(v[i].second.counts.sum_dispatches()) + ", \"reasons\": {";
                 first = false;
                 bool fr = true;
                 for (size_t r = 0; r < N; ++r) {
-                    const uint64_t c = v[i].second.draws[r] + v[i].second.dispatches[r];
+                    const uint64_t c = v[i].second.counts.draws[r] + v[i].second.counts.dispatches[r];
                     if (c == 0) continue;
                     o += std::string(fr ? "" : ",") + "\"" + reason_name(r) + "\":" + std::to_string(c);
                     fr = false;
@@ -129,8 +191,7 @@ public:
     }
 
 private:
-    std::array<std::unordered_map<uint64_t, Counts>, kGpuPhases> maps_{};
-    std::array<Counts, kGpuPhases> other_{};
+    std::array<BoundedHashCounts<N>, kGpuPhases> maps_{};
 };
 
 }  // namespace playgta6::gpu::d3d12_guest

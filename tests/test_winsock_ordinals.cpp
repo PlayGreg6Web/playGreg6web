@@ -389,6 +389,47 @@ void test_thread_local_last_error() {
     CHECK(last_error() == 0);
 }
 
+void test_inet_ntoa_exhaustive_and_concurrent() {
+    // Verify direct decimal formatter across every octet digit boundary (1, 2, and 3 digits).
+    const uint8_t octets[] = {0, 1, 9, 10, 19, 99, 100, 109, 199, 200, 249, 250, 254, 255};
+    for (uint8_t a : octets) {
+        for (uint8_t b : {uint8_t{0}, uint8_t{9}, uint8_t{10}, uint8_t{99}, uint8_t{100}, uint8_t{255}}) {
+            const uint8_t c = static_cast<uint8_t>(255u - a);
+            const uint8_t d = static_cast<uint8_t>((a + b) & 0xFFu);
+            const uint32_t net = static_cast<uint32_t>(a) | (static_cast<uint32_t>(b) << 8) |
+                                 (static_cast<uint32_t>(c) << 16) | (static_cast<uint32_t>(d) << 24);
+            const char* formatted = pg6_ws2_inet_ntoa(Pg6InAddr{net});
+            char expected[32];
+            std::snprintf(expected, sizeof(expected), "%u.%u.%u.%u", a, b, c, d);
+            CHECK(formatted != nullptr && std::strcmp(formatted, expected) == 0);
+            if (net != ws::kInetAddrNone) {
+                CHECK(pg6_ws2_inet_addr(formatted) == net);
+            }
+        }
+    }
+    // 4-thread concurrent inet_ntoa isolation stress.
+    std::thread threads[4];
+    bool ok[4] = {};
+    for (int t = 0; t < 4; ++t) {
+        threads[t] = std::thread([t, &ok] {
+            bool all = true;
+            for (uint32_t i = 0; i < 256; ++i) {
+                const uint32_t net = static_cast<uint32_t>(10 + t) | (i << 8) | (uint32_t{1} << 24);
+                const char* s = pg6_ws2_inet_ntoa(Pg6InAddr{net});
+                if (s == nullptr || pg6_ws2_inet_addr(s) != net) {
+                    all = false;
+                    break;
+                }
+            }
+            ok[t] = all;
+        });
+    }
+    for (int t = 0; t < 4; ++t) {
+        threads[t].join();
+        CHECK(ok[t]);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -396,6 +437,7 @@ int main() {
     test_htons();
     test_inet_addr();
     test_inet_ntoa();
+    test_inet_ntoa_exhaustive_and_concurrent();
     test_gethostname();
     test_wsa_startup();
     test_offline_network();

@@ -41,7 +41,19 @@ const DEFAULT_MAX_QUOTA_CLEANUP_STEPS = 64;
 const MAX_QUARANTINE_RECORD_BYTES = 256 * 1024;
 const DEFAULT_MAX_COALESCED_PER_KEY = 256;
 const DEFAULT_MAX_PENDING_COALESCED_KEYS = 256;
+const DEFAULT_WRITE_DEBOUNCE_MS = 0;
 const MAX_CONTAINER_LIST_CACHE_ENTRIES = 64;
+
+const TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+const TEXT_DECODER = typeof TextDecoder !== 'undefined' ? new TextDecoder() : null;
+
+function encodeUtf8(str) {
+  return TEXT_ENCODER ? TEXT_ENCODER.encode(str) : new TextEncoder().encode(str);
+}
+
+function decodeUtf8(bytes) {
+  return TEXT_DECODER ? TEXT_DECODER.decode(bytes) : new TextDecoder().decode(bytes);
+}
 
 const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
 const BASE64_LOOKUP = (() => {
@@ -107,6 +119,22 @@ function validateUserdataPrefix(prefix) {
   return `${USERDATA_PREFIX}${segments.join('/')}/`;
 }
 
+function toUint8ArrayView(bytes) {
+  if (bytes instanceof Uint8Array) {
+    return bytes;
+  }
+  if (ArrayBuffer.isView(bytes)) {
+    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  }
+  if (bytes instanceof ArrayBuffer) {
+    return new Uint8Array(bytes);
+  }
+  if (typeof bytes === 'string') {
+    return encodeUtf8(bytes);
+  }
+  throw new TypeError('Userdata file payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
+}
+
 function toUint8Array(bytes) {
   if (bytes instanceof Uint8Array) {
     return bytes.slice();
@@ -118,28 +146,35 @@ function toUint8Array(bytes) {
     return new Uint8Array(bytes.slice(0));
   }
   if (typeof bytes === 'string') {
-    return new TextEncoder().encode(bytes);
+    return encodeUtf8(bytes);
   }
   throw new TypeError('Userdata file payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
 }
 
 function encodeBase64(input) {
-  const bytes = toUint8Array(input);
+  const bytes = toUint8ArrayView(input);
   const len = bytes.byteLength;
   if (len === 0) {
     return '';
   }
 
+  // Batch into 3072-byte (4096-char) chunks to avoid allocating hundreds of thousands
+  // of tiny 4-char strings on multi-megabyte save archives.
+  const CHUNK_BYTES = 3072;
   const chunks = [];
   let i = 0;
-  for (; i + 2 < len; i += 3) {
-    const triplet = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
-    chunks.push(
-      BASE64_ALPHABET[(triplet >>> 18) & 0x3f] +
+  while (i + 2 < len) {
+    const end = Math.min(len - ((len - i) % 3), i + CHUNK_BYTES);
+    let chunk = '';
+    for (; i < end; i += 3) {
+      const triplet = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      chunk +=
+        BASE64_ALPHABET[(triplet >>> 18) & 0x3f] +
         BASE64_ALPHABET[(triplet >>> 12) & 0x3f] +
         BASE64_ALPHABET[(triplet >>> 6) & 0x3f] +
-        BASE64_ALPHABET[triplet & 0x3f],
-    );
+        BASE64_ALPHABET[triplet & 0x3f];
+    }
+    chunks.push(chunk);
   }
 
   const rem = len - i;
@@ -161,7 +196,7 @@ function encodeBase64(input) {
     );
   }
 
-  return chunks.join('');
+  return chunks.length === 1 ? chunks[0] : chunks.join('');
 }
 
 function decodeBase64(base64) {
@@ -314,7 +349,7 @@ function normalizeQuotaError(err, fallbackMessage) {
 }
 
 function computeChecksum(input) {
-  const bytes = input instanceof Uint8Array ? input : toUint8Array(input);
+  const bytes = input instanceof Uint8Array ? input : toUint8ArrayView(input);
   let hash = 0x811c9dc5;
   for (let i = 0; i < bytes.byteLength; i += 1) {
     hash ^= bytes[i];
@@ -389,7 +424,7 @@ function parseQuarantineMetadata(rec) {
   };
 }
 
-function validateStoredRecord(rec) {
+function validateStoredRecord(rec, copyPayload = true) {
   if (!rec || typeof rec !== 'object') {
     return { ok: false, reason: 'invalid_record' };
   }
@@ -410,7 +445,7 @@ function validateStoredRecord(rec) {
   }
   let data;
   try {
-    data = toUint8Array(rec.data);
+    data = copyPayload ? toUint8Array(rec.data) : toUint8ArrayView(rec.data);
   } catch {
     return { ok: false, reason: 'invalid_payload', path: validPath };
   }
@@ -448,7 +483,7 @@ function getRecordByteLength(data) {
     return data.byteLength;
   }
   if (typeof data === 'string') {
-    return new TextEncoder().encode(data).byteLength;
+    return encodeUtf8(data).byteLength;
   }
   throw new TypeError('Userdata file payload must be a Uint8Array, ArrayBufferView, ArrayBuffer, or string');
 }
@@ -495,7 +530,7 @@ function cloneMetadataEntry(meta) {
 }
 
 function fnv1a128Hex(str) {
-  const bytes = new TextEncoder().encode(str);
+  const bytes = encodeUtf8(str);
   let h1 = 0x811c9dc5;
   let h2 = 0x811c9dc5 ^ 0x9e3779b9;
   let h3 = 0x811c9dc5 ^ 0x85ebca6b;
@@ -691,7 +726,7 @@ function encodeOpfsRecord(record) {
     }
   }
 
-  const metaBytes = new TextEncoder().encode(JSON.stringify(meta));
+  const metaBytes = encodeUtf8(JSON.stringify(meta));
   const totalBytes = OPFS_RECORD_HEADER_SIZE + metaBytes.byteLength + payloadLen;
   const out = new Uint8Array(totalBytes);
   out[0] = 0x50; // 'P'
@@ -751,7 +786,7 @@ function decodeOpfsRecord(bytes) {
 
   let meta;
   try {
-    meta = JSON.parse(new TextDecoder().decode(metaBytes));
+    meta = JSON.parse(decodeUtf8(metaBytes));
   } catch {
     return { ok: false, reason: 'invalid_metadata_json', rawBytes: u8 };
   }
@@ -1519,10 +1554,27 @@ class UserdataStore {
       DEFAULT_MAX_PENDING_COALESCED_KEYS,
       'maxPendingCoalescedKeys',
     );
+    this.writeDebounceMs = parseQuotaLimit(
+      opts.writeDebounceMs,
+      DEFAULT_WRITE_DEBOUNCE_MS,
+      'writeDebounceMs',
+    );
+    if (this.writeDebounceMs === Infinity) {
+      throw new RangeError('writeDebounceMs must be a finite non-negative number');
+    }
+    this._setTimeout =
+      typeof opts.setTimeoutFn === 'function'
+        ? opts.setTimeoutFn
+        : (fn, ms) => setTimeout(fn, ms);
+    this._clearTimeout =
+      typeof opts.clearTimeoutFn === 'function'
+        ? opts.clearTimeoutFn
+        : (id) => clearTimeout(id);
     this.storageEstimate = typeof opts.storageEstimate === 'function' ? opts.storageEstimate : null;
 
     this._db = null;
     this._dbPromise = null;
+    this._dbOpenGeneration = 0;
 
     // In-memory container/blob metadata index (never stores raw Uint8Array payloads).
     this._metaIndex = new Map();
@@ -1543,6 +1595,7 @@ class UserdataStore {
     this._mutationTail = Promise.resolve();
     this._activeMutations = 0;
     this._pendingWrites = new Map();
+    this._debouncedWrites = new Map();
 
     // Lightweight operational telemetry.
     this._stats = {
@@ -1554,6 +1607,8 @@ class UserdataStore {
       indexCacheHits: 0,
       indexCacheMisses: 0,
       coalescedWrites: 0,
+      debouncedFlushes: 0,
+      batchedTransactions: 0,
       bytesWritten: 0,
       bytesRead: 0,
       quotaRejections: 0,
@@ -1639,11 +1694,77 @@ class UserdataStore {
     return run;
   }
 
+  _clearDebounceTimer(entry) {
+    if (entry && entry.debounceTimer !== null && entry.debounceTimer !== undefined) {
+      this._clearTimeout(entry.debounceTimer);
+      entry.debounceTimer = null;
+    }
+  }
+
+  _enqueueDebouncedEntry(entry) {
+    if (!entry || entry.enqueued) {
+      return;
+    }
+    this._clearDebounceTimer(entry);
+    entry.enqueued = true;
+    if (this._debouncedWrites.get(entry.path) === entry) {
+      this._debouncedWrites.delete(entry.path);
+    }
+    this._stats.debouncedFlushes += 1;
+    this._withMutationLock(() => this._flushPendingWrite(entry));
+  }
+
+  _flushAllDebouncedEntries() {
+    if (this._debouncedWrites.size === 0) {
+      return;
+    }
+    const entries = Array.from(this._debouncedWrites.values());
+    this._debouncedWrites.clear();
+    for (let i = 0; i < entries.length; i += 1) {
+      this._enqueueDebouncedEntry(entries[i]);
+    }
+  }
+
+  _cancelAllDebouncedOnClose() {
+    if (this._debouncedWrites.size === 0) {
+      return;
+    }
+    const err = new Error('UserdataStore closed before debounced write could flush');
+    err.code = 'STORE_CLOSED';
+    const entries = Array.from(this._debouncedWrites.values());
+    this._debouncedWrites.clear();
+    for (let i = 0; i < entries.length; i += 1) {
+      const entry = entries[i];
+      this._clearDebounceTimer(entry);
+      entry.enqueued = true;
+      if (this._pendingWrites.get(entry.path) === entry) {
+        this._pendingWrites.delete(entry.path);
+      }
+      const waiters = entry.waiters;
+      entry.data = null;
+      entry.waiters = [];
+      for (let j = 0; j < waiters.length; j += 1) {
+        waiters[j].reject(err);
+      }
+    }
+  }
+
   _sealPendingWrite(validPath) {
+    const debounced = this._debouncedWrites.get(validPath);
+    if (debounced) {
+      this._enqueueDebouncedEntry(debounced);
+    }
     this._pendingWrites.delete(validPath);
   }
 
   _sealPendingWritesByPrefix(normalizedPrefix) {
+    if (this._debouncedWrites.size > 0) {
+      for (const [key, entry] of Array.from(this._debouncedWrites.entries())) {
+        if (key.startsWith(normalizedPrefix)) {
+          this._enqueueDebouncedEntry(entry);
+        }
+      }
+    }
     if (this._pendingWrites.size === 0) {
       return;
     }
@@ -1655,10 +1776,15 @@ class UserdataStore {
   }
 
   _sealAllPendingWrites() {
+    this._flushAllDebouncedEntries();
     this._pendingWrites.clear();
   }
 
   async _flushPendingWrite(entry) {
+    this._clearDebounceTimer(entry);
+    if (this._debouncedWrites.get(entry.path) === entry) {
+      this._debouncedWrites.delete(entry.path);
+    }
     if (this._pendingWrites.get(entry.path) === entry) {
       this._pendingWrites.delete(entry.path);
     }
@@ -1682,7 +1808,11 @@ class UserdataStore {
   }
 
   async flushPendingWrites() {
-    while (this._activeMutations > 0 || this._pendingWrites.size > 0) {
+    this._flushAllDebouncedEntries();
+    while (this._activeMutations > 0 || this._pendingWrites.size > 0 || this._debouncedWrites.size > 0) {
+      if (this._debouncedWrites.size > 0) {
+        this._flushAllDebouncedEntries();
+      }
       await this._mutationTail;
     }
   }
@@ -1808,7 +1938,7 @@ class UserdataStore {
         this._stats.corruptRecoveries += 1;
         continue;
       }
-      const checked = validateStoredRecord(rec);
+      const checked = validateStoredRecord(rec, false);
       if (!checked.ok) {
         if (checked.reason !== 'invalid_path' && checked.path) {
           await this._quarantineCorruptRecord(checked.path, rec, checked.reason);
@@ -1988,6 +2118,7 @@ class UserdataStore {
       return Promise.resolve(null);
     }
 
+    const openGen = this._dbOpenGeneration;
     this._dbPromise = new Promise((resolve, reject) => {
       let req;
       try {
@@ -1997,6 +2128,17 @@ class UserdataStore {
         reject(err);
         return;
       }
+
+      const cleanupReqHandlers = () => {
+        try {
+          req.onupgradeneeded = null;
+          req.onsuccess = null;
+          req.onerror = null;
+          req.onblocked = null;
+        } catch {
+          // Ignore read-only mock request properties.
+        }
+      };
 
       req.onupgradeneeded = () => {
         const db = req.result;
@@ -2012,6 +2154,23 @@ class UserdataStore {
 
       req.onsuccess = () => {
         const db = req.result;
+        cleanupReqHandlers();
+        // Guard against close() called while indexedDB.open() was still in flight:
+        // close the late-arriving connection immediately so zero IDB handles leak.
+        if (openGen !== this._dbOpenGeneration) {
+          if (db && typeof db.close === 'function') {
+            try {
+              db.close();
+            } catch {
+              // Ignore close errors on stale connection.
+            }
+          }
+          if (this._dbPromise) {
+            this._dbPromise = null;
+          }
+          reject(new Error(`IndexedDB database "${this.dbName}" closed during open`));
+          return;
+        }
         this._db = db;
         if (db && typeof db === 'object') {
           db.onversionchange = () => {
@@ -2040,8 +2199,19 @@ class UserdataStore {
       };
 
       req.onerror = () => {
-        this._dbPromise = null;
+        cleanupReqHandlers();
+        if (openGen === this._dbOpenGeneration) {
+          this._dbPromise = null;
+        }
         reject(req.error || new Error(`Failed to open IndexedDB database "${this.dbName}"`));
+      };
+
+      req.onblocked = () => {
+        cleanupReqHandlers();
+        if (openGen === this._dbOpenGeneration) {
+          this._dbPromise = null;
+        }
+        reject(new Error(`IndexedDB database "${this.dbName}" open blocked by another connection`));
       };
     });
 
@@ -2056,21 +2226,44 @@ class UserdataStore {
 
     return new Promise((resolve, reject) => {
       let settled = false;
+      let tx = null;
+      let req = null;
+
+      const detachHandlers = () => {
+        if (req) {
+          try {
+            req.onsuccess = null;
+            req.onerror = null;
+          } catch {
+            // Ignore read-only mock request properties.
+          }
+        }
+        if (tx) {
+          try {
+            tx.oncomplete = null;
+            tx.onerror = null;
+            tx.onabort = null;
+          } catch {
+            // Ignore read-only mock transaction properties.
+          }
+        }
+      };
+
       const finishResolve = (value) => {
         if (!settled) {
           settled = true;
+          detachHandlers();
           resolve(value);
         }
       };
       const finishReject = (err) => {
         if (!settled) {
           settled = true;
+          detachHandlers();
           reject(err);
         }
       };
 
-      let tx;
-      let req;
       try {
         tx = db.transaction(this.storeName, mode);
         const store = tx.objectStore(this.storeName);
@@ -2108,6 +2301,139 @@ class UserdataStore {
         };
       }
     });
+  }
+
+  async _runBatchTransaction(mode, batchOperation) {
+    const db = await this._openDb();
+    if (!db) {
+      throw new Error('IndexedDB is unavailable');
+    }
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let tx = null;
+      const reqs = [];
+
+      const detachHandlers = () => {
+        for (let i = 0; i < reqs.length; i += 1) {
+          try {
+            reqs[i].onsuccess = null;
+            reqs[i].onerror = null;
+          } catch {
+            // Ignore read-only mock request properties.
+          }
+        }
+        if (tx) {
+          try {
+            tx.oncomplete = null;
+            tx.onerror = null;
+            tx.onabort = null;
+          } catch {
+            // Ignore read-only mock transaction properties.
+          }
+        }
+      };
+
+      const finishResolve = (value) => {
+        if (!settled) {
+          settled = true;
+          detachHandlers();
+          resolve(value);
+        }
+      };
+      const finishReject = (err) => {
+        if (!settled) {
+          settled = true;
+          detachHandlers();
+          reject(err);
+        }
+      };
+
+      try {
+        tx = db.transaction(this.storeName, mode);
+        const store = tx.objectStore(this.storeName);
+        const issued = batchOperation(store);
+        if (Array.isArray(issued)) {
+          for (let i = 0; i < issued.length; i += 1) {
+            if (issued[i]) reqs.push(issued[i]);
+          }
+        } else if (issued) {
+          reqs.push(issued);
+        }
+      } catch (err) {
+        finishReject(err);
+        return;
+      }
+
+      if (reqs.length === 0) {
+        finishResolve(undefined);
+        return;
+      }
+
+      let completedReqs = 0;
+      const waitForTxComplete = tx && 'oncomplete' in tx;
+
+      for (let i = 0; i < reqs.length; i += 1) {
+        const req = reqs[i];
+        req.onsuccess = () => {
+          completedReqs += 1;
+          if (!waitForTxComplete && completedReqs >= reqs.length) {
+            finishResolve(undefined);
+          }
+        };
+        req.onerror = () => {
+          finishReject(req.error || new Error(`IndexedDB batch request failed (${mode})`));
+        };
+      }
+
+      if (tx) {
+        tx.oncomplete = () => {
+          finishResolve(undefined);
+        };
+        tx.onerror = () => {
+          finishReject(tx.error || new Error(`IndexedDB batch transaction failed (${mode})`));
+        };
+        tx.onabort = () => {
+          finishReject(tx.error || new Error(`IndexedDB batch transaction aborted (${mode})`));
+        };
+      }
+    });
+  }
+
+  async _commitLiveAndCleanupTmpIndexedDb(liveRecord, tmpPath) {
+    await this._ensureBackendReady();
+    await this._runBatchTransaction('readwrite', (store) => [
+      store.put(liveRecord),
+      store.delete(tmpPath),
+    ]);
+    this._stats.batchedTransactions += 1;
+  }
+
+  async _deleteRawRecordsBatch(keys) {
+    if (!Array.isArray(keys) || keys.length === 0) {
+      return;
+    }
+    await this._ensureBackendReady();
+    if (this.backend) {
+      if (typeof this.backend.delete === 'function') {
+        for (let i = 0; i < keys.length; i += 1) {
+          await this.backend.delete(keys[i]);
+        }
+      }
+      return;
+    }
+    if (keys.length === 1) {
+      await this._runTransaction('readwrite', (store) => store.delete(keys[0]));
+      return;
+    }
+    await this._runBatchTransaction('readwrite', (store) => {
+      const reqs = new Array(keys.length);
+      for (let i = 0; i < keys.length; i += 1) {
+        reqs[i] = store.delete(keys[i]);
+      }
+      return reqs;
+    });
+    this._stats.batchedTransactions += 1;
   }
 
   async _getAllRecords() {
@@ -2178,7 +2504,7 @@ class UserdataStore {
     }
     let verifyData;
     try {
-      verifyData = toUint8Array(staged.data);
+      verifyData = toUint8ArrayView(staged.data);
     } catch {
       return { ok: false, reason: 'invalid_staged_payload' };
     }
@@ -2472,6 +2798,9 @@ class UserdataStore {
           }
         }
 
+        const createdDirs = new Set();
+        createdDirs.add('/userdata');
+
         for (const rec of records) {
           if (timedOut) break;
           if (!rec || typeof rec.path !== 'string') {
@@ -2496,7 +2825,12 @@ class UserdataStore {
             continue;
           }
 
-          await ensureParentDirs(fsAdapter, checked.path);
+          const lastSlash = checked.path.lastIndexOf('/');
+          const parentDir = lastSlash > 0 ? checked.path.slice(0, lastSlash) : '/userdata';
+          if (!createdDirs.has(parentDir)) {
+            await ensureParentDirs(fsAdapter, checked.path);
+            createdDirs.add(parentDir);
+          }
           await fsAdapter.writeFile(checked.path, checked.data, checked.mtime);
           if (typeof fsAdapter.utime === 'function' && Number.isFinite(checked.mtime)) {
             try {
@@ -2615,34 +2949,42 @@ class UserdataStore {
     }
 
     // Phase 3: Commit verified record to live key, then remove .tmp sibling.
+    // On IndexedDB, combine put(liveRecord) + delete(tmpPath) into one atomic readwrite transaction
+    // so live commit and staging cleanup commit together with one fewer IDB fsync.
+    await this._ensureBackendReady();
+    let tmpAlreadyCleaned = false;
     try {
-      await this._putRawRecord(liveRecord);
+      if (!this.backend) {
+        await this._commitLiveAndCleanupTmpIndexedDb(liveRecord, tmpPath);
+        tmpAlreadyCleaned = true;
+      } else {
+        await this._putRawRecord(liveRecord);
+      }
     } catch (err) {
       await this._cleanupTempPath(tmpPath);
+      tmpAlreadyCleaned = true;
       if (isQuotaExceededError(err)) {
-        const reclaimed = await this._reclaimStorageOnQuotaPressure(expectedSize, null);
-        if (reclaimed.removed > 0) {
-          try {
-            await this._putRawRecord(liveRecord);
-          } catch (retryErr) {
-            if (isQuotaExceededError(retryErr)) {
-              this._stats.quotaRejections += 1;
-              this._stats.quotaErrors += 1;
-              throw normalizeQuotaError(retryErr);
-            }
-            throw retryErr;
+        // Removing tmpPath above already reclaimed expectedSize bytes; also reclaim
+        // any additional orphaned temp/quarantine artifacts before retrying live commit.
+        await this._reclaimStorageOnQuotaPressure(expectedSize, null);
+        try {
+          await this._putRawRecord(liveRecord);
+        } catch (retryErr) {
+          if (isQuotaExceededError(retryErr)) {
+            this._stats.quotaRejections += 1;
+            this._stats.quotaErrors += 1;
+            throw normalizeQuotaError(retryErr);
           }
-        } else {
-          this._stats.quotaRejections += 1;
-          this._stats.quotaErrors += 1;
-          throw normalizeQuotaError(err);
+          throw retryErr;
         }
       } else {
         throw err;
       }
     }
 
-    await this._cleanupTempPath(tmpPath);
+    if (!tmpAlreadyCleaned) {
+      await this._cleanupTempPath(tmpPath);
+    }
 
     this._indexEpoch += 1;
     if (this._indexReady) {
@@ -2686,6 +3028,13 @@ class UserdataStore {
       existing.ts = ts;
       existing.coalescedCount += 1;
       this._stats.coalescedWrites += 1;
+      if (this.writeDebounceMs > 0 && !existing.enqueued) {
+        this._clearDebounceTimer(existing);
+        existing.debounceTimer = this._setTimeout(() => {
+          existing.debounceTimer = null;
+          this._enqueueDebouncedEntry(existing);
+        }, this.writeDebounceMs);
+      }
       return new Promise((resolve, reject) => {
         existing.waiters.push({ resolve, reject });
       });
@@ -2694,6 +3043,9 @@ class UserdataStore {
     // If this path hit its per-key coalescing bound, seal the full wave so the
     // new write begins a fresh bounded flush wave after it.
     if (existing) {
+      if (!existing.enqueued) {
+        this._enqueueDebouncedEntry(existing);
+      }
       this._pendingWrites.delete(validPath);
     }
 
@@ -2708,15 +3060,31 @@ class UserdataStore {
         data,
         ts,
         coalescedCount: 0,
+        enqueued: false,
+        debounceTimer: null,
         waiters: [{ resolve, reject }],
       };
       this._pendingWrites.set(validPath, entry);
-      this._withMutationLock(() => this._flushPendingWrite(entry));
+      if (this.writeDebounceMs > 0) {
+        this._debouncedWrites.set(validPath, entry);
+        entry.debounceTimer = this._setTimeout(() => {
+          entry.debounceTimer = null;
+          this._enqueueDebouncedEntry(entry);
+        }, this.writeDebounceMs);
+      } else {
+        entry.enqueued = true;
+        this._withMutationLock(() => this._flushPendingWrite(entry));
+      }
     });
   }
 
   async getFile(path) {
     const validPath = validateUserdataPath(path);
+    const debounced = this._debouncedWrites.get(validPath);
+    if (debounced) {
+      this._enqueueDebouncedEntry(debounced);
+      await this._mutationTail;
+    }
     this._stats.reads += 1;
 
     if (this._indexReady && !this._metaIndex.has(validPath)) {
@@ -2753,8 +3121,13 @@ class UserdataStore {
     const prevSize = this._indexReady && this._metaIndex.has(validPath)
       ? this._metaIndex.get(validPath).size
       : 0;
-    await this._deleteRawRecord(validPath);
-    await this._cleanupTempPath(makeTempPath(validPath));
+    await this._ensureBackendReady();
+    if (!this.backend) {
+      await this._deleteRawRecordsBatch([validPath, makeTempPath(validPath)]);
+    } else {
+      await this._deleteRawRecord(validPath);
+      await this._cleanupTempPath(makeTempPath(validPath));
+    }
 
     this._indexEpoch += 1;
     if (this._indexReady) {
@@ -2778,6 +3151,9 @@ class UserdataStore {
   }
 
   async listFiles() {
+    if (this._debouncedWrites.size > 0) {
+      await this.flushPendingWrites();
+    }
     const startEpoch = this._indexEpoch;
     const records = await this._getAllRecords();
     const out = [];
@@ -2835,6 +3211,18 @@ class UserdataStore {
 
   async listByPrefix(prefix) {
     const normalizedPrefix = validateUserdataPrefix(prefix);
+    if (this._debouncedWrites.size > 0) {
+      let needsFlush = false;
+      for (const [key, entry] of Array.from(this._debouncedWrites.entries())) {
+        if (key.startsWith(normalizedPrefix)) {
+          this._enqueueDebouncedEntry(entry);
+          needsFlush = true;
+        }
+      }
+      if (needsFlush) {
+        await this._mutationTail;
+      }
+    }
     return this._listByPrefixUnlocked(normalizedPrefix);
   }
 
@@ -2844,6 +3232,31 @@ class UserdataStore {
 
   async _deletePrefixUnlocked(normalizedPrefix) {
     const paths = await this._listByPrefixUnlocked(normalizedPrefix);
+    if (paths.length === 0) {
+      return 0;
+    }
+    await this._ensureBackendReady();
+    if (!this.backend) {
+      const keysToDelete = new Array(paths.length * 2);
+      for (let i = 0; i < paths.length; i += 1) {
+        keysToDelete[i * 2] = paths[i];
+        keysToDelete[i * 2 + 1] = makeTempPath(paths[i]);
+      }
+      await this._deleteRawRecordsBatch(keysToDelete);
+      this._indexEpoch += 1;
+      for (let i = 0; i < paths.length; i += 1) {
+        const validPath = paths[i];
+        if (this._indexReady) {
+          this._indexDelete(validPath);
+        } else if (this._fallbackSizes.has(validPath)) {
+          const prevFallbackSize = this._fallbackSizes.get(validPath) || 0;
+          this._fallbackSizes.delete(validPath);
+          this._fallbackStoredBytes = Math.max(0, this._fallbackStoredBytes - prevFallbackSize);
+        }
+        this._stats.deletes += 1;
+      }
+      return paths.length;
+    }
     for (const filePath of paths) {
       await this._deleteFileUnlocked(filePath);
     }
@@ -2880,6 +3293,11 @@ class UserdataStore {
 
   async getMetadata(path) {
     const validPath = validateUserdataPath(path);
+    const debounced = this._debouncedWrites.get(validPath);
+    if (debounced) {
+      this._enqueueDebouncedEntry(debounced);
+      await this._mutationTail;
+    }
     const indexed = await this._ensureIndex({ countHit: true });
     if (indexed) {
       const meta = this._metaIndex.get(validPath);
@@ -3175,6 +3593,9 @@ class UserdataStore {
       indexCacheHits: this._stats.indexCacheHits,
       indexCacheMisses: this._stats.indexCacheMisses,
       coalescedWrites: this._stats.coalescedWrites,
+      debouncedFlushes: this._stats.debouncedFlushes,
+      batchedTransactions: this._stats.batchedTransactions,
+      pendingDebouncedWrites: this._debouncedWrites.size,
       bytesWritten: this._stats.bytesWritten,
       bytesRead: this._stats.bytesRead,
       quotaRejections: this._stats.quotaRejections,
@@ -3205,6 +3626,8 @@ class UserdataStore {
     this._stats.indexCacheHits = 0;
     this._stats.indexCacheMisses = 0;
     this._stats.coalescedWrites = 0;
+    this._stats.debouncedFlushes = 0;
+    this._stats.batchedTransactions = 0;
     this._stats.bytesWritten = 0;
     this._stats.bytesRead = 0;
     this._stats.quotaRejections = 0;
@@ -3405,7 +3828,9 @@ class UserdataStore {
   }
 
   close() {
-    this._sealAllPendingWrites();
+    this._cancelAllDebouncedOnClose();
+    this._pendingWrites.clear();
+    this._dbOpenGeneration += 1;
     if (this._db && typeof this._db.close === 'function') {
       try {
         this._db.close();
@@ -3421,6 +3846,10 @@ class UserdataStore {
     if (this.backend && typeof this.backend.close === 'function') {
       this.backend.close();
     }
+  }
+
+  destroy() {
+    this.close();
   }
 }
 
@@ -3443,6 +3872,7 @@ const exportedApi = {
   DEFAULT_MAX_QUOTA_CLEANUP_STEPS,
   DEFAULT_MAX_COALESCED_PER_KEY,
   DEFAULT_MAX_PENDING_COALESCED_KEYS,
+  DEFAULT_WRITE_DEBOUNCE_MS,
   TEMP_SUFFIX,
   QUARANTINE_PREFIX,
   USERDATA_PREFIX,

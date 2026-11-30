@@ -233,6 +233,11 @@ struct PipelineLayoutDesc {
     // Reflection `address_sources` of the RT stage (rt_residency.h): which root params / constants hold
     // guest addresses; the bridge plans residency from them before each dispatch.
     std::vector<rt_residency::AddressSource> rt_address_sources;
+    // Warm-list replay only (interning ignores them): the layout is the G66 mesh extension of the
+    // pipeline layout `groups` describes (mesh_layout(base, mesh_visibility, mesh_binding_type)).
+    bool mesh = false;
+    uint32_t mesh_visibility = 0;
+    uint8_t mesh_binding_type = 0;
 };
 
 // =====================================================================================================
@@ -320,6 +325,15 @@ struct BridgeOptions {
     // Root tables in heaps this source reads are built from descriptor memory (G48): at recording,
     // and again at ExecuteCommandLists (CommandListBridge::refresh_memory_bind_groups). Not owned.
     const d3d::DescriptorSlotSource* slot_source = nullptr;
+    // --dump-inputs diagnosis: draws of graphics pipelines whose VS or FS pack key is listed log how
+    // each bind group entry was resolved (table base, slot, raw descriptor words, decode status,
+    // what was bound) to stderr as "[slot-trace]" lines, for the first draws recorded while the
+    // present count is one of `slot_trace_presents` or the one before it, and in the first 8
+    // 100-present windows the pipeline draws in; and again at ExecuteCommandLists whether the slot
+    // words or CBV contents changed since.
+    std::vector<uint64_t> slot_trace_keys;
+    std::vector<uint64_t> slot_trace_presents;
+    std::function<uint64_t()> present_count;  // the host's Present count (slot_trace_presents)
     // Guest texture-memory sync hook (G49b): invoked when a texture SRV is bound in a root
     // descriptor table at draw/dispatch or submission refresh time. Inspects guest memory backing
     // `resource_id` and emits WriteTexture into `encoder` for each subresource whose texels
@@ -701,6 +715,10 @@ private:
         bool emitted_by_prewarm = false;
         bool rt_arena = false;  // group 3 is the runtime's arena group (rt_arena bindings 16-21)
         std::vector<rt_residency::AddressSource> rt_address_sources;
+        // G66 mesh layout (mesh_layout()): the layout it extends and the output group's visibility << 8 |
+        // binding type, so a warm-list entry can rebuild it from the base.
+        const PipelineLayoutRecord* mesh_base = nullptr;
+        uint32_t mesh_spec = 0;
     };
 
     // Zero-alloc deterministic POD keys for hot-path hash maps (G81).
@@ -872,11 +890,17 @@ private:
     // prewarm warm list).
     void prewarm_barrier();
     // The title reached pipeline `pipeline_id` without creating it: when the prewarm built it, counts the
-    // hit and enters it into the observed list.
-    void note_pipeline_reached(uint32_t pipeline_id);
+    // hit and enters it into the observed list. True when the prewarm built it with another layout than the
+    // title's `layout` (a warm list recorded with another shader pack: the pipeline key does not name the
+    // layout): the title's bind groups would not match it, so the caller creates the pipeline again with its
+    // own layout; `graphics_key` (graphics pipelines) then receives the key the prewarm built it with.
+    bool note_pipeline_reached(uint32_t pipeline_id, const PipelineLayoutRecord* layout,
+                               pso::GraphicsPipelineKey* graphics_key = nullptr);
     // The title created a pipeline: describes it into the warm list.
     void record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module, uint32_t fs_module,
                                   const PipelineLayoutRecord* layout);
+    // A stage of a title pipeline has no pack key: counts it with what the module is (prewarm report).
+    void note_stage_without_pack_key(uint32_t module);
     void record_compute_pipeline(const pso::ComputePipelineKey& key, uint32_t cs_module,
                                  const PipelineLayoutRecord* layout);
     bool describe_layout(const PipelineLayoutRecord* layout, PrewarmPipelineDesc* desc);
@@ -1003,6 +1027,7 @@ private:
             fn(fallback);
         }
     }
+    void erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id);  // resources_mutex_ held
 
     d3d::DescriptorHeapRegistry& heaps_;
     BridgeOptions options_;
@@ -1011,7 +1036,9 @@ private:
 
     mutable std::shared_mutex resources_mutex_;
     std::unordered_map<uint32_t, TextureInfo> textures_;
-    std::map<uint64_t, std::pair<uint32_t, uint64_t>> buffers_by_va_;  // va -> (id, size)
+    // va -> (id, size) of every live buffer placed there, oldest first: placed buffers alias one heap
+    // range, the newest owns the address, and retiring one leaves the others' entries.
+    std::map<uint64_t, std::vector<std::pair<uint32_t, uint64_t>>> buffers_by_va_;
     std::unordered_map<uint32_t, uint64_t> buffer_va_;                  // id -> va
     std::unordered_map<uint32_t, uint64_t> buffer_allocated_;           // id -> WebGPU buffer size
     std::unordered_map<uint64_t, uint32_t> textures_by_va_;             // descriptor address -> id
@@ -1019,6 +1046,7 @@ private:
     std::atomic<uint64_t> retire_epoch_{0};
     std::atomic<uint64_t> residency_epoch_{0};
     std::unordered_map<uint64_t, uint32_t> shader_modules_;
+    std::unordered_set<uint64_t> mesh_draw_identities_;  // vertex stages generated for emulated mesh draws
 
     mutable std::mutex views_mutex_;
     mutable std::deque<ViewRecord> views_;  // index = view_id - 1 (stable addresses)
@@ -1041,9 +1069,17 @@ private:
     std::unordered_set<uint32_t, SplitMix32Hash> emitted_compute_;
     // Pipeline prewarm hand-off. Lock order: prewarm_mutex_, then objects_mutex_.
     std::function<uint64_t(uint32_t)> module_pack_key_;
+    // BridgeOptions::slot_trace_keys: draws traced per (pack key, present window).
+    std::mutex slot_trace_mutex_;
+    std::map<std::pair<uint64_t, uint64_t>, uint32_t> slot_trace_taken_;
     std::atomic<bool> prewarm_sync_{false};
     std::mutex prewarm_mutex_;
-    std::unordered_map<uint32_t, uint32_t> prewarm_pipelines_;  // pipeline id -> prewarm task id, until the title reaches it
+    struct PrewarmBuilt {
+        uint32_t task = 0;
+        const PipelineLayoutRecord* layout = nullptr;  // the layout the prewarm created it with
+        pso::GraphicsPipelineKey graphics{};
+    };
+    std::unordered_map<uint32_t, PrewarmBuilt> prewarm_pipelines_;  // pipeline id -> its prewarm build, until the title reaches it
     uint32_t ring_buffer_id_ = 0;
     std::atomic<uint32_t> ring_buffer_id_cached_{0};
     uint32_t default_vertex_buffer_id_ = 0;
@@ -1432,6 +1468,8 @@ public:
     const std::vector<d3d::UsageConflict>& usage_conflicts() const noexcept { return usage_conflicts_; }
     const d3d::CommandListStateTracker& resource_states() const noexcept { return resource_states_; }
     const BridgeStats& stats() const noexcept { return stats_; }
+    // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
+    const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
 
 private:
@@ -1670,6 +1708,22 @@ private:
     std::unordered_set<uint32_t> null_storage_pipelines_;  // compute pipelines already counted
     // True (and counted) when a bound group has a null writable storage binding: the dispatch is dropped.
     bool drop_null_storage_dispatch(uint32_t pipeline_id);
+    // BridgeOptions::slot_trace_keys: set by prepare_render_draw for a traced draw; trace_slots logs
+    // one bind group of it and keeps its table slots, compared again at refresh_memory_bind_groups.
+    struct SlotTrace {
+        const d3d::DescriptorHeap* heap = nullptr;
+        uint32_t index = 0;
+        uint32_t binding = 0;
+        std::vector<uint8_t> words;
+        uint64_t cb_va = 0;  // a CBV slot's address (its contents are compared too)
+        std::vector<uint8_t> cb_bytes;
+    };
+    bool slot_trace_draw_ = false;
+    std::vector<SlotTrace> slot_traces_;
+    bool slot_trace_wanted();
+    void trace_slots(d3d::BindPoint bind_point, size_t group, const d3d::BindGroupPlan& plan,
+                     const d3d::CachedBindGroup& built);
+    void trace_slots_at_execute();
     std::array<uint32_t, pso::kMaxColorTargets + 1> om_attachments_{};  // texture ids of the bound RTVs + DSV
     std::unordered_map<uint32_t, std::vector<StorageRedirect>> redirects_;
     // Superset filters of the ids memory_groups_ (entry resources, view resources, counters, view ids)
@@ -1749,6 +1803,7 @@ private:
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};
+    const std::string* last_unresolved_detail_ = nullptr;
 };
 
 }  // namespace playgta6::gpu::bridge

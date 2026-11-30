@@ -4,14 +4,15 @@ mod scan;
 mod xvd;
 
 use std::env;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use rpf9::{
-    BootsetEntry, DEFAULT_BOOTSET_HEAD_BYTES, inspect_rpf_file, json_escape, render_bootset_json,
-    write_bootset,
+    BootsetEntry, DEFAULT_BOOTSET_HEAD_BYTES, append_rel_component, inspect_rpf_file,
+    is_bootset_candidate_name, push_json_escaped, render_bootset_json, write_bootset,
 };
 use awc::{
     DEFAULT_MAX_LISTED_STREAMS, dir_format_human, dir_to_json, inspect_awc_dir, inspect_awc_file,
@@ -28,8 +29,8 @@ struct FileEntry {
 }
 
 fn collect_files(
-    root: &Path,
     dir: &Path,
+    rel_buf: &mut String,
     skip_incomplete: bool,
     out: &mut Vec<FileEntry>,
     skipped: &mut usize,
@@ -52,7 +53,6 @@ fn collect_files(
             }
             Err(err) => return Err(err),
         };
-        let path = entry.path();
         let meta = match entry.metadata() {
             Ok(m) => m,
             Err(_) if skip_incomplete => {
@@ -61,44 +61,57 @@ fn collect_files(
             }
             Err(err) => return Err(err),
         };
+        let file_name = entry.file_name();
         if meta.is_dir() {
-            collect_files(root, &path, skip_incomplete, out, skipped)?;
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
+            let path = entry.path();
+            let res = collect_files(&path, rel_buf, skip_incomplete, out, skipped);
+            rel_buf.truncate(prev_len);
+            res?;
         } else if meta.is_file() {
             let size = meta.len();
-            if skip_incomplete && !is_file_complete(&path, size) {
-                *skipped += 1;
-                continue;
+            if skip_incomplete {
+                if size == 0 {
+                    *skipped += 1;
+                    continue;
+                }
+                let path = entry.path();
+                if !is_file_complete(&path, size) {
+                    *skipped += 1;
+                    continue;
+                }
             }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
             out.push(FileEntry {
-                rel_path: rel,
+                rel_path: rel_buf.clone(),
                 size,
             });
+            rel_buf.truncate(prev_len);
         }
     }
     Ok(())
 }
 
 fn render_manifest_json(entries: &[FileEntry]) -> String {
-    let total_bytes: u64 = entries.iter().map(|e| e.size).sum();
-    let mut out = String::new();
+    let mut total_bytes: u64 = 0;
+    let mut path_bytes: usize = 0;
+    for e in entries {
+        total_bytes += e.size;
+        path_bytes += e.rel_path.len();
+    }
+    let mut out = String::with_capacity(128 + path_bytes + entries.len() * 44);
     out.push_str("{\n");
-    out.push_str(&format!("  \"abi_version\": {ABI_VERSION},\n"));
-    out.push_str(&format!("  \"file_count\": {},\n", entries.len()));
-    out.push_str(&format!("  \"total_bytes\": {},\n", total_bytes));
+    let _ = writeln!(out, "  \"abi_version\": {ABI_VERSION},");
+    let _ = writeln!(out, "  \"file_count\": {},", entries.len());
+    let _ = writeln!(out, "  \"total_bytes\": {total_bytes},");
     out.push_str("  \"files\": [\n");
     for (idx, e) in entries.iter().enumerate() {
+        out.push_str("    {\"path\": \"");
+        push_json_escaped(&mut out, &e.rel_path);
         let comma = if idx + 1 == entries.len() { "" } else { "," };
-        out.push_str(&format!(
-            "    {{\"path\": \"{}\", \"size\": {}}}{}\n",
-            json_escape(&e.rel_path),
-            e.size,
-            comma
-        ));
+        let _ = writeln!(out, "\", \"size\": {}}}{}", e.size, comma);
     }
     out.push_str("  ]\n");
     out.push_str("}\n");
@@ -119,10 +132,11 @@ fn build_manifest_with_options(
     }
 
     let mut entries = Vec::new();
+    let mut rel_buf = String::with_capacity(128);
     let mut skipped = 0usize;
     collect_files(
         game_dir,
-        game_dir,
+        &mut rel_buf,
         skip_incomplete,
         &mut entries,
         &mut skipped,
@@ -143,15 +157,9 @@ fn build_manifest(game_dir: &Path, out_file: &Path) -> io::Result<usize> {
     build_manifest_with_options(game_dir, out_file, false).map(|(count, _)| count)
 }
 
-fn is_bootset_candidate(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("rpf") || ext.eq_ignore_ascii_case("config"))
-}
-
 fn collect_complete_bootset_entries(
-    root: &Path,
     dir: &Path,
+    rel_buf: &mut String,
     max_header_bytes: u64,
     out: &mut Vec<BootsetEntry>,
     skipped: &mut usize,
@@ -169,34 +177,39 @@ fn collect_complete_bootset_entries(
             *skipped += 1;
             continue;
         };
-        let path = entry.path();
         let Ok(meta) = entry.metadata() else {
             *skipped += 1;
             continue;
         };
+        let file_name = entry.file_name();
         if meta.is_dir() {
-            collect_complete_bootset_entries(root, &path, max_header_bytes, out, skipped)?;
-        } else if meta.is_file() && is_bootset_candidate(&path) {
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
+            let path = entry.path();
+            let res =
+                collect_complete_bootset_entries(&path, rel_buf, max_header_bytes, out, skipped);
+            rel_buf.truncate(prev_len);
+            res?;
+        } else if meta.is_file() && is_bootset_candidate_name(&file_name) {
             let size = meta.len();
-            if !is_file_complete(&path, size) {
-                *skipped += 1;
-                continue;
-            }
             let clamped_len = size.min(max_header_bytes);
             if clamped_len == 0 {
                 *skipped += 1;
                 continue;
             }
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let path = entry.path();
+            if !is_file_complete(&path, size) {
+                *skipped += 1;
+                continue;
+            }
+            let prev_len = rel_buf.len();
+            append_rel_component(rel_buf, &file_name);
             out.push(BootsetEntry {
-                path: rel,
+                path: rel_buf.clone(),
                 offset: 0,
                 length: clamped_len,
             });
+            rel_buf.truncate(prev_len);
         }
     }
     Ok(())
@@ -222,8 +235,15 @@ fn build_bootset_with_options(
     }
 
     let mut entries = Vec::new();
+    let mut rel_buf = String::with_capacity(128);
     let mut skipped = 0usize;
-    collect_complete_bootset_entries(game_dir, game_dir, head_bytes, &mut entries, &mut skipped)?;
+    collect_complete_bootset_entries(
+        game_dir,
+        &mut rel_buf,
+        head_bytes,
+        &mut entries,
+        &mut skipped,
+    )?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     if let Some(parent) = out_file.parent()
         && !parent.as_os_str().is_empty()

@@ -113,6 +113,26 @@ class MergeTests(unittest.TestCase):
             self.assertEqual(wgpk.parse_wgpk(o1.read_bytes()).entries[0].wgsl, "// A")
             self.assertFalse((d / "o1.wgsl.pack.reflect.json").exists())
 
+    def test_prefer_first_beats_more_resolved_bindings_and_stage_mismatch_loses(self):
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t)
+            fresh = write_pack(d, "fresh.wgsl.pack", [(1, "compute", "// new1"), (2, "compute", "// new2"), (3, "compute", "// new3")],
+                               {"0x0000000000000001": stage(1, stage_name="compute"),
+                                "0x0000000000000002": stage(1, stage_name="compute")})
+            old = write_pack(d, "old.wgsl.pack", [(1, "compute", "// old1"), (2, "fragment", "// old2"), (3, "compute", "// old3")],
+                             {"0x0000000000000001": stage(3, stage_name="compute"),
+                              "0x0000000000000002": stage(3, stage_name="compute"),
+                              "0x0000000000000003": stage(2, stage_name="compute")})
+            plain = d / "plain.wgsl.pack"
+            mp.merge([fresh, old], plain)
+            texts = {e.hash: e.wgsl for e in wgpk.parse_wgpk(plain.read_bytes()).entries}
+            self.assertEqual(texts[1], "// old1")
+            out = d / "out.wgsl.pack"
+            mp.merge([fresh, old], out, verify=True, prefer_first=True)
+            texts = {e.hash: e.wgsl for e in wgpk.parse_wgpk(out.read_bytes()).entries}
+            # 1: fresh wins despite fewer bindings; 2: old has a stage-inconsistent entry, fresh wins; 3: fresh has no entry
+            self.assertEqual(texts, {1: "// new1", 2: "// new2", 3: "// old3"})
+
     def test_reads_v2_input_and_cli(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)

@@ -1,6 +1,6 @@
 //! Naga IR wave lowering entry point, global/helper materialization, and AST rewriting.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use naga::valid::{Capabilities, ShaderStages, SubgroupOperationSet, ValidationFlags, Validator};
@@ -11,10 +11,10 @@ use naga::{
 };
 
 use super::ir_analysis::{FnRef, module_has_wave_ops};
-use super::ir_helpers::{build_helper, is_bool_type};
+use super::ir_helpers::build_helper;
 use super::ir_plan::{
-    ArgSource, BuiltinAction, HelperKey, Plan, ScratchElement, SiteAction, plan_lowering,
-    scratch_lanes, scratch_stride, type_tag, unique_ir_prefix, workgroup_invocations,
+    ArgSource, BuiltinAction, HelperKey, Plan, ScratchBucket, SiteAction, plan_lowering,
+    scratch_lanes, unique_ir_prefix, workgroup_invocations,
 };
 use super::types::{WaveBlocker, WaveLoweringOptions, WaveLoweringReport, WaveSize};
 /// Lower every naga IR subgroup operation and subgroup built-in of `module` under
@@ -108,7 +108,11 @@ pub(super) struct LoweringGlobals {
     pub(super) vec4_u32_ty: Handle<Type>,
     pub(super) local_index: Option<Handle<GlobalVariable>>,
     pub(super) workgroup_invocations: Option<Handle<GlobalVariable>>,
-    pub(super) scratch: BTreeMap<ScratchElement, Handle<GlobalVariable>>,
+    /// Present when every prologue entry point has the exact same workgroup invocation count,
+    /// avoiding a `var<private>` global load and enabling full-wave constant folding.
+    pub(super) uniform_workgroup_total: Option<u32>,
+    /// Unified `u32`/`vecN<u32>` workgroup scratch arrays: `(global, per_lane)`.
+    pub(super) scratch: BTreeMap<ScratchBucket, (Handle<GlobalVariable>, bool)>,
 }
 
 fn insert_type(module: &mut Module, inner: TypeInner) -> Handle<Type> {
@@ -173,60 +177,84 @@ fn materialize(
     );
 
     let lanes = scratch_lanes(module, &prologue_entries);
+    let uniform_workgroup_total: Option<u32> = {
+        let mut iter = prologue_entries
+            .iter()
+            .map(|&i| workgroup_invocations(module.entry_points[i].workgroup_size));
+        iter.next()
+            .filter(|&first| iter.all(|other| other == first))
+    };
     let (local_index, workgroup_invocations_g) = if prologue_entries.is_empty() {
         (None, None)
     } else {
-        (
-            Some(append_global(
-                module,
-                format!("{prefix}local_invocation_index"),
-                AddressSpace::Private,
-                u32_ty,
-            )),
-            Some(append_global(
+        let local_g = append_global(
+            module,
+            format!("{prefix}local_invocation_index"),
+            AddressSpace::Private,
+            u32_ty,
+        );
+        let total_g = uniform_workgroup_total.is_none().then(|| {
+            append_global(
                 module,
                 format!("{prefix}workgroup_invocations"),
                 AddressSpace::Private,
                 u32_ty,
-            )),
-        )
+            )
+        });
+        (Some(local_g), total_g)
     };
 
-    // One `var<workgroup>` array per storage element type; `bool` values and ballot bits share
-    // the `u32` array.
-    let scratch_elements: BTreeSet<ScratchElement> = helpers
-        .iter()
-        .filter_map(|key| key.scratch_element())
-        .collect();
-    let mut arrays: BTreeMap<Handle<Type>, Handle<GlobalVariable>> = BTreeMap::new();
+    // Unified `u32`/`vecN<u32>` workgroup scratch arrays shared across scalar/vector element kinds
+    // via zero-cost bit-exact `bitcast`. BroadcastFirst-only buckets allocate only `num_waves`
+    // elements instead of `lanes`.
+    let mut bucket_modes: BTreeMap<ScratchBucket, bool> = BTreeMap::new();
+    for key in &helpers {
+        if let Some((bucket, per_lane)) = key.scratch_requirement(&module.types) {
+            bucket_modes
+                .entry(bucket)
+                .and_modify(|existing| *existing |= per_lane)
+                .or_insert(per_lane);
+        }
+    }
+    let wave_lanes = options.wave_size.lane_count();
     let mut scratch = BTreeMap::new();
-    for element in scratch_elements {
-        let (base, stride) = match element {
-            ScratchElement::Of(ty) if !is_bool_type(&module.types, ty) => {
-                (ty, scratch_stride(&module.types, ty))
-            }
-            _ => (u32_ty, 4),
+    for (bucket, per_lane) in bucket_modes {
+        let base = match bucket {
+            ScratchBucket::U32 => u32_ty,
+            ScratchBucket::Vec2U32 => insert_type(
+                module,
+                TypeInner::Vector {
+                    size: VectorSize::Bi,
+                    scalar: Scalar::U32,
+                },
+            ),
+            ScratchBucket::Vec3U32 => insert_type(
+                module,
+                TypeInner::Vector {
+                    size: VectorSize::Tri,
+                    scalar: Scalar::U32,
+                },
+            ),
+            ScratchBucket::Vec4U32 => vec4_u32_ty,
         };
-        let global = match arrays.get(&base) {
-            Some(&global) => global,
-            None => {
-                let array_ty = insert_type(
-                    module,
-                    TypeInner::Array {
-                        base,
-                        size: ArraySize::Constant(
-                            std::num::NonZeroU32::new(lanes).unwrap_or(std::num::NonZeroU32::MIN),
-                        ),
-                        stride,
-                    },
-                );
-                let name = format!("{prefix}scratch_{}", type_tag(&module.types, base));
-                let global = append_global(module, name, AddressSpace::WorkGroup, array_ty);
-                arrays.insert(base, global);
-                global
-            }
+        let count = if per_lane {
+            lanes
+        } else {
+            lanes.div_ceil(wave_lanes).max(1)
         };
-        scratch.insert(element, global);
+        let array_ty = insert_type(
+            module,
+            TypeInner::Array {
+                base,
+                size: ArraySize::Constant(
+                    std::num::NonZeroU32::new(count).unwrap_or(std::num::NonZeroU32::MIN),
+                ),
+                stride: bucket.stride(),
+            },
+        );
+        let name = format!("{prefix}scratch_{}", bucket.tag());
+        let global = append_global(module, name, AddressSpace::WorkGroup, array_ty);
+        scratch.insert(bucket, (global, per_lane));
     }
 
     let globals = LoweringGlobals {
@@ -238,6 +266,7 @@ fn materialize(
         vec4_u32_ty,
         local_index,
         workgroup_invocations: workgroup_invocations_g,
+        uniform_workgroup_total,
         scratch,
     };
 
@@ -426,10 +455,7 @@ fn rewrite_entry_arguments(
     }
 
     let mut prologue = Block::new();
-    if needs_prologue
-        && let (Some(local_index_g), Some(total_g)) =
-            (globals.local_index, globals.workgroup_invocations)
-    {
+    if needs_prologue && let Some(local_index_g) = globals.local_index {
         let local_index = local_invocation_index_expr(function, types, globals, &mut prologue);
         let pointer = function
             .expressions
@@ -441,14 +467,16 @@ fn rewrite_entry_arguments(
             },
             Span::UNDEFINED,
         );
-        let pointer = function
-            .expressions
-            .append(Expression::GlobalVariable(total_g), Span::UNDEFINED);
-        let value = function.expressions.append(
-            Expression::Literal(Literal::U32(workgroup_total)),
-            Span::UNDEFINED,
-        );
-        prologue.push(Statement::Store { pointer, value }, Span::UNDEFINED);
+        if let Some(total_g) = globals.workgroup_invocations {
+            let pointer = function
+                .expressions
+                .append(Expression::GlobalVariable(total_g), Span::UNDEFINED);
+            let value = function.expressions.append(
+                Expression::Literal(Literal::U32(workgroup_total)),
+                Span::UNDEFINED,
+            );
+            prologue.push(Statement::Store { pointer, value }, Span::UNDEFINED);
+        }
     }
     for (helper, result) in lane_calls {
         prologue.push(

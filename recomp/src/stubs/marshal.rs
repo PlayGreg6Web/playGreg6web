@@ -190,6 +190,13 @@ P pg6_seam_string(Pg6SeamBuffers& buffers, uint64_t guest_va) {
     return static_cast<P>(buffers.string(guest_va, sizeof(std::remove_pointer_t<P>)));
 }
 
+// A numeric string parsed by strto*/atoi*/atof/wcstoul at guest_va: scans only leading whitespace
+// and the numeric token body so calls into multi-MB text buffers stay O(token_len).
+template <typename P>
+P pg6_seam_numeric_string(Pg6SeamBuffers& buffers, uint64_t guest_va) {
+    return static_cast<P>(buffers.numeric_string(guest_va, sizeof(std::remove_pointer_t<P>)));
+}
+
 // A writable string at dst_va that the callee extends with the string at src_va.
 template <typename P>
 P pg6_seam_string_out(Pg6SeamBuffers& buffers, uint64_t dst_va, uint64_t src_va) {
@@ -298,6 +305,9 @@ pub enum ParamMarshal {
     Range { len: usize, elements: bool },
     /// A NUL-terminated string (`const char*`, `const char16_t*`, `const wchar_t*`).
     CString,
+    /// A numeric string read by a CRT conversion shim (`strto*`, `atoi*`, `atof`, `wcstoul`):
+    /// only leading whitespace and the numeric token body are scanned across the window.
+    NumericString,
     /// One pointee (`T*`, `sizeof(T)` bytes; a pointer to an incomplete type stays plain).
     Pointee,
     /// A writable NUL-terminated string the callee extends with the read-only string parameter
@@ -335,6 +345,34 @@ fn is_const_c_string(ty: &CType) -> bool {
         ty.spelling.as_str(),
         "const char*" | "const char16_t*" | "const wchar_t*" | "char const*" | "char16_t const*"
     )
+}
+
+/// Whether `name` is a CRT numeric-conversion shim whose first parameter is a read-only numeric
+/// string parsed only up to the end of the numeric token (`strto*`, `atoi*`, `atof`, `wcstoul`).
+fn is_numeric_string_shim(name: &str) -> bool {
+    matches!(
+        name,
+        "pg6_crt_atof"
+            | "pg6_crt_atoi"
+            | "pg6_crt_atol"
+            | "pg6_crt_atoll"
+            | "pg6_crt_strtod"
+            | "pg6_crt_strtof"
+            | "pg6_crt_strtol"
+            | "pg6_crt_strtoll"
+            | "pg6_crt_strtoul"
+            | "pg6_crt_strtoull"
+            | "pg6_crt_strtoi64"
+            | "pg6_crt_strtoui64"
+            | "pg6_crt_wcstoul"
+    )
+}
+
+/// Whether `ty` is a read-only character pointer accepted as the input string of a numeric
+/// conversion shim (including `const uint16_t*` used by `pg6_crt_wcstoul`).
+fn is_const_numeric_string(ty: &CType) -> bool {
+    is_const_c_string(ty)
+        || matches!(ty.spelling.as_str(), "const uint16_t*" | "uint16_t const*")
 }
 
 /// The marshaling of every parameter of `shim` for code lifted with the translated CPU window:
@@ -420,6 +458,12 @@ pub fn param_marshal(shim: &ShimDecl) -> Vec<ParamMarshal> {
             .and_then(|j| length_at(j).map(|elements| (j, elements)));
         plan[i] = match backward {
             Some((len, elements)) => ParamMarshal::Range { len, elements },
+            None if i == 0
+                && is_numeric_string_shim(shim.name.as_str())
+                && is_const_numeric_string(&shim.params[i]) =>
+            {
+                ParamMarshal::NumericString
+            }
             None if is_const_c_string(&shim.params[i]) => ParamMarshal::CString,
             None => match string_source(i) {
                 Some(src) => ParamMarshal::StringOut { src },
@@ -460,6 +504,9 @@ fn marshaled_arg_expr(shim: &ShimDecl, plan: &[ParamMarshal], i: usize) -> Strin
             }
         }
         ParamMarshal::CString => format!("pg6_seam_string<{spelling}>(pg6_buffers, {raw})"),
+        ParamMarshal::NumericString => {
+            format!("pg6_seam_numeric_string<{spelling}>(pg6_buffers, {raw})")
+        }
         ParamMarshal::StringOut { src } => format!(
             "pg6_seam_string_out<{spelling}>(pg6_buffers, {raw}, {})",
             raw_arg(src, &shim.params[src])

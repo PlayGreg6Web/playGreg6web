@@ -334,6 +334,78 @@
    * @param {string[] | null | undefined} [requestedViewFormats]
    * @returns {{ viewFormats: string[] | undefined, siblingAdded: boolean }}
    */
+  /**
+   * Zero-allocation variant of `resolveCompatibleViewFormats` that writes
+   * `{ viewFormats, siblingAdded }` into `out` and reuses `outArr` for the
+   * resulting format list.
+   *
+   * @private
+   */
+  function resolveCompatibleViewFormatsInto(out, outArr, format, requestedViewFormats, hasStorageBinding) {
+    outArr.length = 0;
+    if (typeof format !== 'string' || !format) {
+      out.viewFormats = undefined;
+      out.siblingAdded = false;
+      return out;
+    }
+    const baseFormat = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_BLOCK_INFO, format)
+      ? format
+      : format.trim().toLowerCase();
+    const sibling = getSrgbSiblingFormat(baseFormat);
+    const allowSibling = sibling !== null && !(hasStorageBinding && sibling.endsWith('-srgb'));
+    if (!Array.isArray(requestedViewFormats) || requestedViewFormats.length === 0) {
+      if (allowSibling) {
+        outArr[0] = sibling;
+        out.viewFormats = outArr;
+        out.siblingAdded = true;
+      } else {
+        out.viewFormats = undefined;
+        out.siblingAdded = false;
+      }
+      return out;
+    }
+    let hasBase = false;
+    let hasSibling = false;
+
+    for (let i = 0; i < requestedViewFormats.length; i += 1) {
+      const raw = requestedViewFormats[i];
+      if (typeof raw !== 'string') {
+        continue;
+      }
+      const vf = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_BLOCK_INFO, raw)
+        ? raw
+        : raw.trim().toLowerCase();
+      if (!vf) {
+        continue;
+      }
+      if (hasStorageBinding && vf.endsWith('-srgb')) {
+        continue;
+      }
+      if (vf === baseFormat) {
+        if (!hasBase) {
+          hasBase = true;
+          outArr.push(vf);
+        }
+      } else if (sibling !== null && vf === sibling) {
+        if (!hasSibling) {
+          hasSibling = true;
+          outArr.push(vf);
+        }
+      }
+    }
+
+    let siblingAdded = false;
+    if (allowSibling && !hasSibling) {
+      hasSibling = true;
+      outArr.push(sibling);
+      siblingAdded = true;
+    }
+
+    out.viewFormats = outArr.length > 0 ? outArr : undefined;
+    out.siblingAdded = siblingAdded;
+    return out;
+  }
+
   function resolveCompatibleViewFormats(format, requestedViewFormats, options = null) {
     if (typeof format !== 'string' || !format) {
       return { viewFormats: undefined, siblingAdded: false };
@@ -728,16 +800,19 @@
     }
 
     acquire(requiredBytes, options) {
+      const tmp = _tmpScratchPoolAcquire;
+      this.acquireInto(tmp, requiredBytes, options);
       const res = {
-        buffer: EMPTY_UINT8,
-        view: EMPTY_UINT8,
-        reused: false,
-        pooled: false,
-        oversized: false,
-        copied: false,
+        buffer: tmp.buffer,
+        view: tmp.view,
+        reused: tmp.reused,
+        pooled: tmp.pooled,
+        oversized: tmp.oversized,
+        copied: tmp.copied,
       };
-      this.acquireInto(res, requiredBytes, options);
-      delete res.u32;
+      tmp.buffer = EMPTY_UINT8;
+      tmp.view = EMPTY_UINT8;
+      tmp.u32 = null;
       return res;
     }
 
@@ -873,6 +948,16 @@
     oversized: false,
     copied: false,
   };
+  const _tmpScratchPoolAcquire = {
+    buffer: EMPTY_UINT8,
+    view: EMPTY_UINT8,
+    u32: null,
+    reused: false,
+    pooled: false,
+    oversized: false,
+    copied: false,
+  };
+  const MAX_SCRATCH_VIEW_CACHE = 16;
   const _tmpPoolSlotOpts = { slot: 0 };
 
   function resolveScratchDestinationInto(out, requiredBytes, scratchOrOptions) {
@@ -1457,6 +1542,7 @@
     const outTarget = opts.out && typeof opts.out === 'object' ? opts.out : null;
     const dest = resolveScratchDestinationInto(_tmpScratchDest, totalBytes, opts);
     const dst = dest.view;
+    const dstU32Pool = dest.u32;
     const usingScratch = dest.usingScratch;
     const reusedScratch = dest.reusedScratch;
     const pooledScratch = dest.pooledScratch;
@@ -1465,21 +1551,53 @@
     dest.u32 = null;
     const hasTrailingPad = bytesPerRow > unalignedBytesPerRow;
 
-    for (let z = 0; z < depthOrLayers; z += 1) {
-      const srcSliceBase = z * srcSliceBytes;
-      const dstSliceBase = z * rowsPerImage * bytesPerRow;
-      for (let y = 0; y < height; y += 1) {
-        const srcRow = srcSliceBase + y * srcBytesPerRow;
-        const dstRow = dstSliceBase + y * bytesPerRow;
-        for (let x = 0; x < width; x += 1) {
-          const outOff = dstRow + (x << 2);
-          dst[outOff] = 0;
-          dst[outOff + 1] = 0;
-          dst[outOff + 2] = 0;
-          dst[outOff + 3] = src[srcRow + x];
+    const canUseU32 =
+      IS_LITTLE_ENDIAN &&
+      (dst.byteOffset & 3) === 0 &&
+      (bytesPerRow & 3) === 0 &&
+      (dstU32Pool !== null || width * height >= 16);
+
+    if (canUseU32) {
+      const dstU32 =
+        dstU32Pool !== null && dst.byteOffset === 0
+          ? dstU32Pool
+          : new Uint32Array(dst.buffer, dst.byteOffset, totalBytes >>> 2);
+      const strideU32 = bytesPerRow >>> 2;
+      const sliceStrideU32 = rowsPerImage * strideU32;
+      const clearPad = usingScratch && reusedScratch && hasTrailingPad;
+      for (let z = 0; z < depthOrLayers; z += 1) {
+        const srcSliceBase = z * srcSliceBytes;
+        const dstSliceU32 = z * sliceStrideU32;
+        const dstSliceBytes = z * rowsPerImage * bytesPerRow;
+        for (let y = 0; y < height; y += 1) {
+          const srcRow = srcSliceBase + y * srcBytesPerRow;
+          const dstRowU32 = dstSliceU32 + y * strideU32;
+          for (let x = 0; x < width; x += 1) {
+            dstU32[dstRowU32 + x] = (src[srcRow + x] << 24) >>> 0;
+          }
+          if (clearPad) {
+            const dstRow = dstSliceBytes + y * bytesPerRow;
+            dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+          }
         }
-        if (usingScratch && reusedScratch && hasTrailingPad) {
-          dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+      }
+    } else {
+      for (let z = 0; z < depthOrLayers; z += 1) {
+        const srcSliceBase = z * srcSliceBytes;
+        const dstSliceBase = z * rowsPerImage * bytesPerRow;
+        for (let y = 0; y < height; y += 1) {
+          const srcRow = srcSliceBase + y * srcBytesPerRow;
+          const dstRow = dstSliceBase + y * bytesPerRow;
+          for (let x = 0; x < width; x += 1) {
+            const outOff = dstRow + (x << 2);
+            dst[outOff] = 0;
+            dst[outOff + 1] = 0;
+            dst[outOff + 2] = 0;
+            dst[outOff + 3] = src[srcRow + x];
+          }
+          if (usingScratch && reusedScratch && hasTrailingPad) {
+            dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+          }
         }
       }
     }
@@ -1629,13 +1747,25 @@
     return out;
   }
 
+  function readPacketU32LE(bytes, off) {
+    return (
+      (bytes[off] |
+        (bytes[off + 1] << 8) |
+        (bytes[off + 2] << 16) |
+        (bytes[off + 3] << 24)) >>>
+      0
+    );
+  }
+
   /**
    * Decodes a v1 `CreateTexture` (opcode 12, 32-byte `GpuCreateTexturePayload`)
    * into `{ id, descriptor }` with safely clamped dimensions and `mipLevelCount`,
    * or `{ id, error }` when truncated. Supports an optional pre-allocated `out`
    * scratch object (4th arg, or 3rd arg when `payloadBytes` is omitted).
+   * Accepts either a `DataView` or a `Uint8Array` directly (avoiding per-packet
+   * `new DataView(...)` allocations).
    *
-   * @param {DataView} view
+   * @param {DataView | Uint8Array} view
    * @param {number} [offset=0]
    * @param {number} [payloadBytes]
    * @param {object | null} [out=null]
@@ -1659,14 +1789,33 @@
       return { id: 0, error };
     }
 
-    const id = view.getUint32(offset, true);
-    const rawWidth = view.getUint32(offset + 4, true);
-    const rawHeight = view.getUint32(offset + 8, true);
-    const rawDepth = view.getUint32(offset + 12, true);
-    const rawMipLevels = view.getUint32(offset + 16, true);
-    const formatCode = view.getUint32(offset + 20, true);
-    const usage = view.getUint32(offset + 24, true);
-    const dimensionCode = view.getUint32(offset + 28, true);
+    let id;
+    let rawWidth;
+    let rawHeight;
+    let rawDepth;
+    let rawMipLevels;
+    let formatCode;
+    let usage;
+    let dimensionCode;
+    if (view instanceof Uint8Array) {
+      id = readPacketU32LE(view, offset);
+      rawWidth = readPacketU32LE(view, offset + 4);
+      rawHeight = readPacketU32LE(view, offset + 8);
+      rawDepth = readPacketU32LE(view, offset + 12);
+      rawMipLevels = readPacketU32LE(view, offset + 16);
+      formatCode = readPacketU32LE(view, offset + 20);
+      usage = readPacketU32LE(view, offset + 24);
+      dimensionCode = readPacketU32LE(view, offset + 28);
+    } else {
+      id = view.getUint32(offset, true);
+      rawWidth = view.getUint32(offset + 4, true);
+      rawHeight = view.getUint32(offset + 8, true);
+      rawDepth = view.getUint32(offset + 12, true);
+      rawMipLevels = view.getUint32(offset + 16, true);
+      formatCode = view.getUint32(offset + 20, true);
+      usage = view.getUint32(offset + 24, true);
+      dimensionCode = view.getUint32(offset + 28, true);
+    }
 
     const format = V1_TEXTURE_FORMAT_NAMES[formatCode] || 'rgba8unorm';
     const dimension = TEXTURE_DIMENSION_NAMES[dimensionCode] || '2d';
@@ -1780,16 +1929,40 @@
       return { id: 0, error };
     }
 
-    const id = view.getUint32(offset, true);
-    const rawWidth = view.getUint32(offset + 4, true);
-    const rawHeight = view.getUint32(offset + 8, true);
-    const rawDepth = view.getUint32(offset + 12, true);
-    const rawMipLevels = view.getUint32(offset + 16, true);
-    const rawSampleCount = view.getUint32(offset + 20, true);
-    const usage = view.getUint32(offset + 24, true);
-    const dimensionCode = view.getUint8(offset + 28);
-    const formatCode = view.getUint8(offset + 29);
-    const viewFormatCount = view.getUint8(offset + 30);
+    const isBytes = view instanceof Uint8Array;
+    let id;
+    let rawWidth;
+    let rawHeight;
+    let rawDepth;
+    let rawMipLevels;
+    let rawSampleCount;
+    let usage;
+    let dimensionCode;
+    let formatCode;
+    let viewFormatCount;
+    if (isBytes) {
+      id = readPacketU32LE(view, offset);
+      rawWidth = readPacketU32LE(view, offset + 4);
+      rawHeight = readPacketU32LE(view, offset + 8);
+      rawDepth = readPacketU32LE(view, offset + 12);
+      rawMipLevels = readPacketU32LE(view, offset + 16);
+      rawSampleCount = readPacketU32LE(view, offset + 20);
+      usage = readPacketU32LE(view, offset + 24);
+      dimensionCode = view[offset + 28];
+      formatCode = view[offset + 29];
+      viewFormatCount = view[offset + 30];
+    } else {
+      id = view.getUint32(offset, true);
+      rawWidth = view.getUint32(offset + 4, true);
+      rawHeight = view.getUint32(offset + 8, true);
+      rawDepth = view.getUint32(offset + 12, true);
+      rawMipLevels = view.getUint32(offset + 16, true);
+      rawSampleCount = view.getUint32(offset + 20, true);
+      usage = view.getUint32(offset + 24, true);
+      dimensionCode = view.getUint8(offset + 28);
+      formatCode = view.getUint8(offset + 29);
+      viewFormatCount = view.getUint8(offset + 30);
+    }
 
     const format = TEXTURE_FORMAT_NAMES[formatCode];
     if (formatCode === 0 || format === undefined) {
@@ -1852,7 +2025,7 @@
     const viewFormats = pool ? pool.viewFormats : [];
     viewFormats.length = 0;
     for (let i = 0; i < viewFormatCount; i += 1) {
-      const code = view.getUint8(offset + 32 + i);
+      const code = isBytes ? view[offset + 32 + i] : view.getUint8(offset + 32 + i);
       const name = TEXTURE_FORMAT_NAMES[code];
       if (code === 0 || name === undefined) {
         viewFormats.length = 0;
@@ -2451,11 +2624,19 @@
       this._cachedScratchBacking = null;
       this._cachedScratchLen = 0;
       this._cachedScratchView = null;
+      this._cachedScratchViewMap = Object.create(null);
+      this._cachedScratchViewMapSize = 0;
+      this._lastRawSliceBuffer = null;
+      this._lastRawSliceOffset = -1;
+      this._lastRawSliceLen = -1;
+      this._lastRawSliceView = null;
       this._lastViewBuffer = null;
       this._lastViewBytes = null;
       this._lastViewU32 = null;
       this._reusableDecodeCreate1 = createTextureDecodeScratch(false);
       this._reusableDecodeCreate2 = createTextureDecodeScratch(true);
+      this._reusableViewFormatsResult = { viewFormats: undefined, siblingAdded: false };
+      this._reusableViewFormatsArr = [];
       this._pendingStagedTextures = new Set();
       this._sharedDirectQueue = null;
       this._sharedDirectSupported = null;
@@ -2473,6 +2654,8 @@
       this._cachedScratchBacking = null;
       this._cachedScratchLen = 0;
       this._cachedScratchView = null;
+      this._cachedScratchViewMap = Object.create(null);
+      this._cachedScratchViewMapSize = 0;
     }
 
     _createEmptyStats() {
@@ -2571,6 +2754,12 @@
       this._cachedScratchBacking = null;
       this._cachedScratchLen = 0;
       this._cachedScratchView = null;
+      this._cachedScratchViewMap = Object.create(null);
+      this._cachedScratchViewMapSize = 0;
+      this._lastRawSliceBuffer = null;
+      this._lastRawSliceOffset = -1;
+      this._lastRawSliceLen = -1;
+      this._lastRawSliceView = null;
       this._lastViewBuffer = null;
       this._lastViewBytes = null;
       this._lastViewU32 = null;
@@ -2580,6 +2769,9 @@
       this._reusableDecodeCreate2.id = 0;
       if ('error' in this._reusableDecodeCreate2) delete this._reusableDecodeCreate2.error;
       this._reusableDecodeCreate2._pool.viewFormats.length = 0;
+      this._reusableViewFormatsResult.viewFormats = undefined;
+      this._reusableViewFormatsResult.siblingAdded = false;
+      this._reusableViewFormatsArr.length = 0;
     }
 
     _fillCopyTexture(texture, mipLevel, originX, originY, originZ, aspect) {
@@ -2701,6 +2893,8 @@
         this._cachedScratchBacking = null;
         this._cachedScratchLen = 0;
         this._cachedScratchView = null;
+        this._cachedScratchViewMap = Object.create(null);
+        this._cachedScratchViewMapSize = 0;
       }
       return res;
     }
@@ -2788,17 +2982,47 @@
       if (scratchBuf.byteLength === requiredBytes) {
         return scratchBuf;
       }
-      if (
-        this._cachedScratchBacking === scratchBuf &&
-        this._cachedScratchLen === requiredBytes &&
-        this._cachedScratchView !== null
-      ) {
+      if (this._cachedScratchBacking !== scratchBuf) {
+        this._cachedScratchBacking = scratchBuf;
+        this._cachedScratchLen = 0;
+        this._cachedScratchView = null;
+        this._cachedScratchViewMap = Object.create(null);
+        this._cachedScratchViewMapSize = 0;
+      } else if (this._cachedScratchLen === requiredBytes && this._cachedScratchView !== null) {
         return this._cachedScratchView;
       }
-      const view = scratchBuf.subarray(0, requiredBytes);
-      this._cachedScratchBacking = scratchBuf;
+      let view = this._cachedScratchViewMap[requiredBytes];
+      if (!view) {
+        view = scratchBuf.subarray(0, requiredBytes);
+        if (this._cachedScratchViewMapSize >= MAX_SCRATCH_VIEW_CACHE) {
+          this._cachedScratchViewMap = Object.create(null);
+          this._cachedScratchViewMapSize = 0;
+        }
+        this._cachedScratchViewMap[requiredBytes] = view;
+        this._cachedScratchViewMapSize += 1;
+      }
       this._cachedScratchLen = requiredBytes;
       this._cachedScratchView = view;
+      return view;
+    }
+
+    _acquireRawPacketSlice(buffer, byteOffset, byteLength) {
+      if (byteLength <= 0) {
+        return EMPTY_UINT8;
+      }
+      if (
+        this._lastRawSliceBuffer === buffer &&
+        this._lastRawSliceOffset === byteOffset &&
+        this._lastRawSliceLen === byteLength &&
+        this._lastRawSliceView !== null
+      ) {
+        return this._lastRawSliceView;
+      }
+      const view = new Uint8Array(buffer, byteOffset, byteLength);
+      this._lastRawSliceBuffer = buffer;
+      this._lastRawSliceOffset = byteOffset;
+      this._lastRawSliceLen = byteLength;
+      this._lastRawSliceView = view;
       return view;
     }
 
@@ -4721,7 +4945,7 @@
       if (isRowAligned256 && hasDirectQueueWrite && copyWidth > 0 && copyHeight > 0 && dataLen > 0) {
         const directRpi =
           rowsPerImage > 0 || totalRows > 1 ? effectiveRowsPerImage : undefined;
-        const rawData = new Uint8Array(view.buffer, rawDataOffset, dataLen);
+        const rawData = this._acquireRawPacketSlice(view.buffer, rawDataOffset, dataLen);
         this._writeTextureDirectPreclamped(
           texture,
           textureFormat,
@@ -4836,7 +5060,8 @@
           : effDepth > 1 && effectiveRowsPerImage > 0
             ? effectiveRowsPerImage
             : undefined;
-      const rawData = dataLen > 0 ? new Uint8Array(view.buffer, rawDataOffset, dataLen) : EMPTY_UINT8;
+      const rawData =
+        dataLen > 0 ? this._acquireRawPacketSlice(view.buffer, rawDataOffset, dataLen) : EMPTY_UINT8;
 
       this._writeTextureDirectPreclamped(
         texture,
@@ -4980,10 +5205,12 @@
           }
         }
       } else if (effectiveDescriptor && typeof effectiveDescriptor.format === 'string') {
-        const resolved = resolveCompatibleViewFormats(
+        const resolved = resolveCompatibleViewFormatsInto(
+          this._reusableViewFormatsResult,
+          this._reusableViewFormatsArr,
           effectiveDescriptor.format,
           effectiveDescriptor.viewFormats,
-          hasStorageBinding ? { hasStorageBinding: true } : null
+          hasStorageBinding
         );
         const origViewFormats = Array.isArray(effectiveDescriptor.viewFormats)
           ? effectiveDescriptor.viewFormats
@@ -5075,7 +5302,8 @@
         if (Array.isArray(effectiveDescriptor.viewFormats) && effectiveDescriptor.viewFormats.length > 0) {
           copy.viewFormats =
             effectiveDescriptor.viewFormats === this._reusableDecodeCreate1._pool.viewFormats ||
-            effectiveDescriptor.viewFormats === this._reusableDecodeCreate2._pool.viewFormats
+            effectiveDescriptor.viewFormats === this._reusableDecodeCreate2._pool.viewFormats ||
+            effectiveDescriptor.viewFormats === this._reusableViewFormatsArr
               ? effectiveDescriptor.viewFormats.slice()
               : effectiveDescriptor.viewFormats;
         }
@@ -5084,7 +5312,8 @@
         effectiveDescriptor &&
         Array.isArray(effectiveDescriptor.viewFormats) &&
         (effectiveDescriptor.viewFormats === this._reusableDecodeCreate1._pool.viewFormats ||
-          effectiveDescriptor.viewFormats === this._reusableDecodeCreate2._pool.viewFormats)
+          effectiveDescriptor.viewFormats === this._reusableDecodeCreate2._pool.viewFormats ||
+          effectiveDescriptor.viewFormats === this._reusableViewFormatsArr)
       ) {
         effectiveDescriptor.viewFormats = effectiveDescriptor.viewFormats.slice();
       }

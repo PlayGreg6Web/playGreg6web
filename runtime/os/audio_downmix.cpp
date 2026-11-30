@@ -425,8 +425,13 @@ void push_render_stereo(const float* interleaved, uint32_t frames) {
 
 namespace {
 
-// Caller must hold `s.flush_mutex`.
-uint32_t flush_period_locked(Staged& s, uint32_t period_frames) {
+// Caller must hold `s.flush_mutex`. When `require_full_period` is true, pops a period only if
+// enough staged samples are ready without desynchronizing simultaneous spatial + render sources.
+uint32_t flush_period_locked(Staged& s,
+                             uint32_t period_frames,
+                             bool require_full_period = false,
+                             bool both_active_guard = false,
+                             bool* out_both_active = nullptr) {
     if (period_frames == 0) {
         return 0;
     }
@@ -437,9 +442,22 @@ uint32_t flush_period_locked(Staged& s, uint32_t period_frames) {
     void* user = nullptr;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
+        const size_t sp = s.spatial.size();
+        const size_t rd = s.render.size();
+        if (out_both_active != nullptr) {
+            *out_both_active = (sp > 0 && rd > 0);
+        }
         const size_t want = static_cast<size_t>(period_frames) * kChannels;
-        const size_t a = std::min(want, s.spatial.size());
-        const size_t b = std::min(want, s.render.size());
+        if (require_full_period) {
+            const bool ready =
+                (sp >= want && rd >= want) ||
+                (!both_active_guard && ((sp >= want && rd == 0) || (rd >= want && sp == 0)));
+            if (!ready) {
+                return 0;
+            }
+        }
+        const size_t a = std::min(want, sp);
+        const size_t b = std::min(want, rd);
         n = std::max(a, b);
         if (n == 0) {
             return 0;
@@ -512,15 +530,10 @@ uint32_t flush_pending(uint32_t period_frames, uint32_t max_periods) {
     Staged& s = staged();
     std::lock_guard<std::mutex> flush_lock(s.flush_mutex);
     bool both_active = false;
-    {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        both_active = (s.spatial.size() > 0 && s.render.size() > 0);
-    }
-    uint32_t total_frames = flush_period_locked(s, period_frames);
+    uint32_t total_frames = flush_period_locked(s, period_frames, false, false, &both_active);
     if (total_frames == 0 || max_periods == 1) {
         return total_frames;
     }
-    const size_t period_samples = static_cast<size_t>(period_frames) * kChannels;
     const PcmRing& ring = runtime_ring();
     for (uint32_t p = 1; p < max_periods; ++p) {
         const size_t readable = ring_readable(ring);
@@ -528,23 +541,7 @@ uint32_t flush_pending(uint32_t period_frames, uint32_t max_periods) {
         if (free_frames < period_frames) {
             break;
         }
-        bool ready = false;
-        {
-            std::lock_guard<std::mutex> lock(s.mutex);
-            const size_t sp = s.spatial.size();
-            const size_t rd = s.render.size();
-            // Flush an extra catch-up period only if a full period is ready and we will not
-            // desynchronize simultaneous spatial + render sources.
-            if (sp >= period_samples && rd >= period_samples) {
-                ready = true;
-            } else if (!both_active && ((sp >= period_samples && rd == 0) || (rd >= period_samples && sp == 0))) {
-                ready = true;
-            }
-        }
-        if (!ready) {
-            break;
-        }
-        const uint32_t f = flush_period_locked(s, period_frames);
+        const uint32_t f = flush_period_locked(s, period_frames, true, both_active, nullptr);
         if (f == 0) {
             break;
         }

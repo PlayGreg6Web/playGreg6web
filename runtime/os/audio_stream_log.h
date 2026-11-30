@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace playgta6::os::audio_stream_log {
@@ -37,10 +39,18 @@ public:
         present_ = present_index;
     }
     void record(const char* kind, uint64_t a = 0, uint64_t b = 0, uint64_t c = 0) {
+        if (kind == nullptr) {
+            return;
+        }
         const uint64_t t = now_ms();
         const uint64_t p = present_ != nullptr ? present_() : 0;
+        const std::string_view sv(kind);
         std::lock_guard<std::mutex> lock(mutex_);
-        Kind& k = kinds_[kind];
+        auto it = kinds_.find(sv);
+        if (it == kinds_.end()) {
+            it = kinds_.emplace(std::string(sv), Kind{}).first;
+        }
+        Kind& k = it->second;
         if (k.count++ == 0) {
             k.first_ms = t;
             k.first_present = p;
@@ -49,7 +59,7 @@ public:
         k.last_present = p;
         if (k.kept < kMaxPerKind && events_.size() < kMaxEvents) {
             ++k.kept;
-            events_.push_back(Event{t, p, kind, a, b, c});
+            events_.push_back(Event{t, p, std::string(sv), a, b, c});
         }
     }
     uint64_t count(const std::string& kind) const {
@@ -99,14 +109,21 @@ private:
         }
         const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
-        int64_t expected = -1;
-        start_ms_.compare_exchange_strong(expected, now);
-        return static_cast<uint64_t>(now - start_ms_.load());
+        int64_t start = start_ms_.load(std::memory_order_acquire);
+        if (start < 0) {
+            int64_t expected = -1;
+            if (start_ms_.compare_exchange_strong(expected, now, std::memory_order_acq_rel)) {
+                start = now;
+            } else {
+                start = expected;
+            }
+        }
+        return now > start ? static_cast<uint64_t>(now - start) : 0u;
     }
 
     mutable std::mutex mutex_;
     std::vector<Event> events_;
-    std::map<std::string, Kind> kinds_;
+    std::map<std::string, Kind, std::less<>> kinds_;
     Source elapsed_ = nullptr;
     Source present_ = nullptr;
     std::atomic<int64_t> start_ms_{-1};

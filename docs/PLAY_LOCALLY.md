@@ -29,6 +29,14 @@ build succeeded, so your playable copy is never broken; it records the source co
 `.\tools\play_native.ps1 -Prebuilt` starts it with `-TrustBuild` semantics (never builds) and prints the build's commit and
 how many commits it is behind `origin/main`. If commits since then touched `runtime/`, `recomp/`, `shaders/` or the boot harness, it also prints one "Prebuilt is N runtime commits behind" line plus the 3 newest subjects (`tools/prebuilt_stale.py`; informational only, never blocks or rebuilds). To use another folder: `$env:PLAYGTA6_PREBUILT_DIR = "D:\pg6-play"`.
 
+**Skipping shaders that hang the GPU.** `-SafeSkips` skips the known hang shader `0x1d5ef96dc60f41ea` (until the translator fix #2435
+lands); `-SkipShader h1,h2` adds your own (each becomes a `--skip-shader`), and `-ExtraArgs` passes any other
+`playgta6_boot` option through:
+
+```powershell
+.\tools\play_native.ps1 -Prebuilt -ShaderPack <pack> -SafeSkips
+```
+
 **A prebuilt is read-only for the runners.** Runs from a prebuilt (any directory holding `prebuilt.json`, native or web) go to
 `%LOCALAPPDATA%\playgta6
 uns\<prebuilt-name>\<run>\` (else the sibling `<dir>-runs`); `-DryRun` and the run print that path. Nothing is created inside
@@ -55,7 +63,7 @@ error, and `lift_cache.clear_program`, `clean_build_dirs` and its `remove_tree` 
 | F3 | Stats overlay on / off (fps, frame-time graph, present mode, draws, GPU ms, audio underruns, fault text); `--overlay` starts with it on |
 | Ctrl+F7 / F8 / F9 / F10 | `--show-target` only: next mip / next layer / previous target / next target |
 
-Window focus loss releases every key, button, stick and the pad too (and stops rumble), so nothing sticks; F-key hotkeys are consumed by the window and never reach the game. Real input is never mixed with `--input-script` (the script wins). The most recently active XInput pad (any button, trigger or stick past the deadzone) drives the single local user and switches on activity, so a second controller or a pad that reconnects in another slot just works; empty slots are re-scanned about once a second. No extra users or sign-in.
+Window focus loss releases every key, button, stick and the pad too (and stops rumble), so nothing sticks; F-key hotkeys are consumed by the window and never reach the game. Real input is never mixed with `--input-script`: the script drives first, then host input takes over for good (see `--host-input` below). The most recently active XInput pad (any button, trigger or stick past the deadzone) drives the single local user and switches on activity, so a second controller or a pad that reconnects in another slot just works; empty slots are re-scanned about once a second. No extra users or sign-in.
 
 These window hotkeys live in one table (`runtime/os/window_hotkeys.h`) and are rebindable in `keymap.ini` `[hotkeys]`
 (see "Rebinding keys"); `play_native.ps1 -Help` lists them. Esc stays the pad Menu button.
@@ -77,7 +85,7 @@ waits interval x vblank between presents, so those menus run at 30 fps like the 
 The active mode shows in the window title (`interval honor|min1`), the overlay (`HONOR` after the present mode) and the boot report
 (`present_pacing.present_interval`).
 
-**Screenshots:** F12 saves the presented frame as a PNG; `--screenshot-at` does it at a chosen time in scripted runs.
+**Screenshots:** F12 saves the presented frame as a PNG; `--screenshot-at N,N,...` does it at chosen present indices (frame numbers, not milliseconds; see `present_pacing.presents` in the boot report) in scripted runs, into `--screenshot-dir` (`tools/run_native_boot.py` defaults it to `<run>/screenshots`; otherwise the folder above). The report's `screenshots_unreached` counts indices the run never got to.
 
 **Saves tools:** `python tools/saves.py list|export|import` lists native saves or moves them as a zip (format in
 [SAVE_ZIP_FORMAT.md](SAVE_ZIP_FORMAT.md)); it reads `%LOCALAPPDATA%\playgta6\saves` by default (older builds used `...\playgta6web\saves`;
@@ -86,6 +94,7 @@ The active mode shows in the window title (`interval honor|min1`), the overlay (
 
 **Useful switches:** `-PresentMode auto|fifo|mailbox|immediate`, `-MaxFps N` (cap the window present rate, 0 = off),
 `-ConsoleTiming` (honor the title's present sync interval, `--present-interval honor`), `-Record` (save your real input to `%LOCALAPPDATA%\playgta6\recordings\`), `-Keymap <file>`, `-FreshSetup`, `-NoBuild`,
+`-BcpackTables <file>` (your own BCPack table file, default env `PLAYGTA6_BCPACK_TABLES`; without it BCPack textures fail `E_NOTIMPL`, see `docs/BCPACK.md` "How to enable"),
 `-DryRun`, `-Name <run name>`.
 
 **Ray tracing** is wired in the runtime (residency, BVH helper, fault readback) but stays off until the translator
@@ -209,7 +218,13 @@ First frame about 30 s after load; the intro follows later. The first build take
 `playgta6_boot --host-input` feeds the host's first connected XInput pad and the keyboard into GameInput. The harness has
 no window of its own, so the flag is opt-in and keys are read globally. It uses the table above plus I J K L (right
 stick), Shift / Ctrl (L3 / R3) and Z / C (LT / RT). Raw values pass through; the title's adapter applies the deadzones;
-the pad wins per axis when it is deflected more. `--input-script` takes precedence when both are given.
+the pad wins per axis when it is deflected more.
+
+With `--input-script` too, the script drives until it finishes or until your first real key/pad event (any button, a
+stick or trigger past a drift deadzone, window focused), whichever comes first; the script then releases what it holds,
+and from there on only your keyboard/pad is read. This happens once per run and is logged:
+`[harness] input: script finished, host input active` (or `input: host key/pad event, script stopped, host input active`).
+`play_native.ps1 -InputScript <preset>` does exactly this.
 
 ### Rebinding keys and mouse look: `keymap.ini`
 `--host-input` loads `%LOCALAPPDATA%\playgta6\keymap.ini` (written with the documented defaults on the first run) or the
@@ -257,7 +272,19 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
 
 - **Shader pack.** `-ShaderPack` wins, then `$env:PLAYGTA6_NATIVE_SHADER_PACK`, then the newest `*.wgsl.pack` found under
   `work/` (and under `$env:PLAYGTA6_SHADER_PACK_DIR` if set). The chosen file is printed (`[play] shader pack: ...`).
-  With none, the run stops before building (nothing would be drawn).
+  With none, the run stops before building (nothing would be drawn). The env var beats the "newest" pick, so after
+  building a new pack update it (or pass `-ShaderPack`); `play_local.ps1` / `update_prebuilt.ps1 -Web` use
+  `PLAYGTA6_SHADER_PACK` / `-ShaderPack` instead.
+- **Rebuilding the pack from current `main`.** The translator keeps improving, so a pack built long ago misses fixes.
+  `.\tools\build_shader_pack.ps1 -Dump <pipeline-dump-dir> [-MergeWith <old merged.wgsl.pack>...] [-OutDir <new-dir>]` runs
+  `pack-rdna2` + `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
+  `work/shader-packs/<commit>/` (never overwrites an existing dir; the printed `merged.wgsl.pack` is the one to use).
+  Steps: (1) update the checkout (`-Update`), (2) make a **fresh** dump with a native boot
+  (`python tools/run_native_boot.py --preset long --dump-pipelines <dir> ...`; the pack only holds what the dump has),
+  (3) run the script, (4) `$env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed path>"; .\tools\play_native.ps1 -Prebuilt`.
+  Measured on a boot: a pack rebuilt from `main` with translator fixes #2345/#2349/#2363 (async pipeline failures
+  81 -> 41, skipped indirect dispatches 68% -> 17.5%, GPU hang later) beat the older std pack. The outputs derive from
+  the game's shaders: keep them outside git.
 - **Saves.** Persistent by default in `%LOCALAPPDATA%\playgta6\saves` (`$env:PLAYGTA6_SAVE_DIR` overrides, `-SaveDir`
   wins). `-FreshSetup` uses a new empty `%LOCALAPPDATA%\playgta6resh-<timestamp>` so the setup screens appear; the
   persistent saves are left alone.
@@ -265,6 +292,10 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   handled by the window: it reaches the title as Menu (see the keyboard table).
 - **Guest fault.** The window stays open on the last frame with the title `GUEST FAULT ...`; the console prints the
   `tools/fault_report.py` output right away. Close the window to exit (the report is then finalised as usual).
+
+Skip the menus, then play yourself: `.\tools\play_native.ps1 -InputScript menu-to-ingame` presses through the account
+picker and menus, and your keyboard/pad takes over when the script ends or at your first press (e.g. Enter on the picker
+if you are faster than the script). `-InputScript none` (the default) leaves everything to you.
 
 Other options: `-InputScript none|start-screen|menu-flow|menu-flow-2|menu-flow-3|menu-flow-4|menu-to-ingame|menu-to-ingame-setup`
 (scripted setup input instead of waiting for you; default `none`), `-MaxMs` (default 2 h; closes the window

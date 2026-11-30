@@ -35,9 +35,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -135,6 +137,8 @@ struct Frame {
 // means "the buffer's first frame". nullopt: no frame starts at or after `at` in this buffer, or
 // the length is invalid.
 std::optional<Frame> read_frame(const uint8_t* data, uint32_t packets, uint32_t at);
+// Same as read_frame(), reusing `out.bits` capacity to avoid per-frame heap allocations.
+bool read_frame_into(const uint8_t* data, uint32_t packets, uint32_t at, Frame& out);
 // The bit position of the first frame starting in packet `packet` or a later one; nullopt if none.
 std::optional<uint32_t> first_frame_from(const uint8_t* data, uint32_t packets, uint32_t packet);
 // Gathers `count` more bits from the start of the buffer's payload into `frame` (the head of a
@@ -168,13 +172,73 @@ struct VoiceStats {
 // Maps an APU address range to host memory (nullptr: unmapped).
 using ApuMap = std::function<uint8_t*(uint32_t apu, size_t bytes)>;
 
+// Inline fixed-capacity ring buffer for decoded int16 PCM samples waiting to be emitted into
+// 256-byte output ring blocks (zero heap allocations; holds up to two full stereo frames).
+class PcmQueue {
+public:
+    static constexpr size_t kCapacity = 2048u;  // power of two (> 127 + 1024 max occupancy)
+    static constexpr size_t kMask = kCapacity - 1u;
+
+    size_t size() const { return count_; }
+    bool empty() const { return count_ == 0u; }
+    void clear() {
+        head_ = 0u;
+        count_ = 0u;
+    }
+
+    void push_range(const int16_t* src, size_t n) {
+        if (src == nullptr || n == 0u) {
+            return;
+        }
+        const size_t room = kCapacity - count_;
+        const size_t take = std::min(n, room);
+        if (take == 0u) {
+            return;
+        }
+        const size_t tail = (head_ + count_) & kMask;
+        const size_t first = std::min(take, kCapacity - tail);
+        std::memcpy(buf_.data() + tail, src, first * sizeof(int16_t));
+        const size_t second = take - first;
+        if (second != 0u) {
+            std::memcpy(buf_.data(), src + first, second * sizeof(int16_t));
+        }
+        count_ += take;
+    }
+
+    // Pops up to `want` samples into `dst`, zero-padding any remainder if fewer are queued.
+    // Returns the number of real samples popped.
+    size_t pop_padded(int16_t* dst, size_t want) {
+        const size_t n = std::min(want, count_);
+        if (n != 0u) {
+            const size_t first = std::min(n, kCapacity - head_);
+            std::memcpy(dst, buf_.data() + head_, first * sizeof(int16_t));
+            const size_t second = n - first;
+            if (second != 0u) {
+                std::memcpy(dst + first, buf_.data(), second * sizeof(int16_t));
+            }
+            head_ = (head_ + n) & kMask;
+            count_ -= n;
+        }
+        if (n < want) {
+            std::memset(dst + n, 0, (want - n) * sizeof(int16_t));
+        }
+        return n;
+    }
+
+private:
+    std::array<int16_t, kCapacity> buf_{};
+    size_t head_ = 0u;
+    size_t count_ = 0u;
+};
+
 // The decoder side of one enabled context.
 struct Voice {
     std::unique_ptr<FrameDecoder> decoder;
-    std::deque<int16_t> pcm;  // decoded, not yet in the ring
-    uint32_t skip = 0;        // samples per channel still to drop
-    bool ended = false;       // both inputs ran out
+    PcmQueue pcm;                 // decoded, not yet in the ring (inline zero-alloc ring)
+    uint32_t skip = 0;            // samples per channel still to drop
+    bool ended = false;           // both inputs ran out
     std::optional<Frame> partial;  // a frame that runs on into the other input buffer
+    Frame frame_scratch;          // reusable frame bit buffer (zero-alloc steady-state decode)
     VoiceStats stats;
 };
 

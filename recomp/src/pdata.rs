@@ -26,6 +26,7 @@
 //! chunk to its primary function and answer "which function owns this address" in `O(log n)`.
 //! Everything is `O(n log n)` in the number of records.
 
+use std::cell::Cell;
 use std::fmt;
 
 use crate::code_image::{CodeImage, Region};
@@ -146,9 +147,7 @@ impl UnwindInfo {
         let flags = header[0] >> 3;
         let count = usize::from(header[2]);
         let padded_slots = count.checked_add(count & 1).ok_or(UnwindError::Truncated)?;
-        let codes_bytes = padded_slots
-            .checked_mul(2)
-            .ok_or(UnwindError::Truncated)?;
+        let codes_bytes = padded_slots.checked_mul(2).ok_or(UnwindError::Truncated)?;
         let trailer_len = if flags & UNW_FLAG_CHAININFO != 0 {
             RUNTIME_FUNCTION_LEN
         } else if flags & (UNW_FLAG_EHANDLER | UNW_FLAG_UHANDLER) != 0 {
@@ -257,9 +256,7 @@ fn decode_codes(slots: &[u8], version: u8) -> Result<Vec<UnwindCode>, UnwindErro
         let op = match op {
             0 => UnwindOp::PushNonVolatile { register: info },
             1 if info == 0 => UnwindOp::Alloc {
-                size: u32::from(read_slot(i + 1)?)
-                    .checked_mul(8)
-                    .ok_or(invalid)?,
+                size: u32::from(read_slot(i + 1)?).checked_mul(8).ok_or(invalid)?,
             },
             1 => UnwindOp::Alloc { size: far()? },
             2 => UnwindOp::Alloc {
@@ -271,9 +268,7 @@ fn decode_codes(slots: &[u8], version: u8) -> Result<Vec<UnwindCode>, UnwindErro
             3 => UnwindOp::SetFramePointer,
             4 => UnwindOp::SaveNonVolatile {
                 register: info,
-                offset: u32::from(read_slot(i + 1)?)
-                    .checked_mul(8)
-                    .ok_or(invalid)?,
+                offset: u32::from(read_slot(i + 1)?).checked_mul(8).ok_or(invalid)?,
             },
             5 => UnwindOp::SaveNonVolatile {
                 register: info,
@@ -392,18 +387,135 @@ pub struct ExceptionDirectory {
     pub diagnostics: Vec<PdataDiagnostic>,
 }
 
+#[derive(Clone, Copy)]
+struct SectionSpan {
+    va: u32,
+    virt_extent: u32,
+    mapped_extent: u32,
+    raw_offset: usize,
+}
+
 /// Bounds-checked RVA reads through R1's section table.
 struct Reader<'p, 'f> {
     pe: &'p Pe64,
     file: &'f [u8],
+    file_limit: usize,
+    /// Sorted non-empty section spans when disjoint and above `size_of_headers`.
+    fast_spans: Vec<SectionSpan>,
+    /// Executable section spans (compact, avoids scanning non-executable sections).
+    exec_spans: Vec<(u32, u32)>,
+    last_mapped: Cell<usize>,
+    last_exec: Cell<usize>,
 }
 
-impl<'f> Reader<'_, 'f> {
+impl<'p, 'f> Reader<'p, 'f> {
+    fn new(pe: &'p Pe64, file: &'f [u8]) -> Self {
+        let file_limit = file.len().min(pe.file_size);
+        let mut spans = Vec::with_capacity(pe.sections.len());
+        let mut exec_spans = Vec::new();
+        let mut all_valid = true;
+        for s in &pe.sections {
+            let virt_extent = if s.virtual_size == 0 {
+                s.raw_size
+            } else {
+                s.virtual_size
+            };
+            if virt_extent == 0 {
+                continue;
+            }
+            let executable = s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0;
+            if executable {
+                exec_spans.push((s.virtual_address, virt_extent));
+            }
+            let Ok(raw_offset) = usize::try_from(s.raw_offset) else {
+                all_valid = false;
+                continue;
+            };
+            if s.virtual_address.checked_add(virt_extent).is_none() {
+                all_valid = false;
+                continue;
+            }
+            spans.push(SectionSpan {
+                va: s.virtual_address,
+                virt_extent,
+                mapped_extent: virt_extent.min(s.raw_size),
+                raw_offset,
+            });
+        }
+        spans.sort_unstable_by_key(|s| s.va);
+        let disjoint = all_valid
+            && spans
+                .first()
+                .is_none_or(|s| s.va >= pe.optional.size_of_headers)
+            && spans
+                .windows(2)
+                .all(|w| w[0].va + w[0].virt_extent <= w[1].va);
+        if !disjoint {
+            spans.clear();
+        }
+        Self {
+            pe,
+            file,
+            file_limit,
+            fast_spans: spans,
+            exec_spans,
+            last_mapped: Cell::new(0),
+            last_exec: Cell::new(0),
+        }
+    }
+
+    #[inline]
+    fn resolve_span(&self, span: SectionSpan, rva: u32, max_rva_span: u64) -> Option<&'f [u8]> {
+        let delta = rva - span.va;
+        if delta >= span.mapped_extent {
+            return None;
+        }
+        let delta_usize = usize::try_from(delta).ok()?;
+        let start = span.raw_offset.checked_add(delta_usize)?;
+        if start >= self.file_limit {
+            return None;
+        }
+        let remaining = usize::try_from(u64::from(span.mapped_extent - delta).min(max_rva_span))
+            .unwrap_or(usize::MAX);
+        let end = start.saturating_add(remaining).min(self.file_limit);
+        self.file.get(start..end)
+    }
+
     /// Contiguous initialized file bytes mapped from `rva` within a single PE section (or the
     /// PE headers), clamped to the file length and to non-wrapping `u32` RVAs.
     fn mapped_slice_from(&self, rva: u32) -> Option<&'f [u8]> {
-        let file_limit = self.file.len().min(self.pe.file_size);
         let max_rva_span = u64::from(u32::MAX - rva) + 1;
+        if !self.fast_spans.is_empty() {
+            if let Some(&cached) = self.fast_spans.get(self.last_mapped.get())
+                && rva
+                    .checked_sub(cached.va)
+                    .is_some_and(|d| d < cached.virt_extent)
+            {
+                return self.resolve_span(cached, rva, max_rva_span);
+            }
+            let idx = self.fast_spans.partition_point(|s| s.va <= rva);
+            if let Some(hit) = idx.checked_sub(1) {
+                let span = self.fast_spans[hit];
+                if rva - span.va < span.virt_extent {
+                    self.last_mapped.set(hit);
+                    return self.resolve_span(span, rva, max_rva_span);
+                }
+            }
+            if rva < self.pe.optional.size_of_headers {
+                let start = usize::try_from(rva).ok()?;
+                if start >= self.file_limit {
+                    return None;
+                }
+                let remaining = usize::try_from(
+                    u64::from(self.pe.optional.size_of_headers - rva).min(max_rva_span),
+                )
+                .unwrap_or(usize::MAX);
+                let end = start.saturating_add(remaining).min(self.file_limit);
+                return self.file.get(start..end);
+            }
+            return None;
+        }
+        let file_limit = self.file_limit;
         for section in &self.pe.sections {
             let virt_extent = if section.virtual_size == 0 {
                 section.raw_size
@@ -420,9 +532,8 @@ impl<'f> Reader<'_, 'f> {
                 if start >= file_limit {
                     return None;
                 }
-                let remaining =
-                    usize::try_from(u64::from(mapped_extent - delta).min(max_rva_span))
-                        .unwrap_or(usize::MAX);
+                let remaining = usize::try_from(u64::from(mapped_extent - delta).min(max_rva_span))
+                    .unwrap_or(usize::MAX);
                 let end = start.saturating_add(remaining).min(file_limit);
                 return self.file.get(start..end);
             }
@@ -432,9 +543,10 @@ impl<'f> Reader<'_, 'f> {
             if start >= file_limit {
                 return None;
             }
-            let remaining =
-                usize::try_from(u64::from(self.pe.optional.size_of_headers - rva).min(max_rva_span))
-                    .unwrap_or(usize::MAX);
+            let remaining = usize::try_from(
+                u64::from(self.pe.optional.size_of_headers - rva).min(max_rva_span),
+            )
+            .unwrap_or(usize::MAX);
             let end = start.saturating_add(remaining).min(file_limit);
             return self.file.get(start..end);
         }
@@ -454,11 +566,18 @@ impl<'f> Reader<'_, 'f> {
         if rva == 0 {
             return Err(UnwindError::Unmapped);
         }
-        let header = self
-            .read(rva, UNWIND_HEADER_LEN)
+        rva.checked_add((UNWIND_HEADER_LEN - 1) as u32)
+            .ok_or(UnwindError::Unmapped)?;
+        let mapped = self.mapped_slice_from(rva).ok_or(UnwindError::Unmapped)?;
+        let header = mapped
+            .get(..UNWIND_HEADER_LEN)
             .ok_or(UnwindError::Unmapped)?;
         let len = UnwindInfo::encoded_len(header)?;
-        let bytes = self.read(rva, len).ok_or(UnwindError::Truncated)?;
+        if len > 0 {
+            let last_off = u32::try_from(len - 1).map_err(|_| UnwindError::Truncated)?;
+            rva.checked_add(last_off).ok_or(UnwindError::Truncated)?;
+        }
+        let bytes = mapped.get(..len).ok_or(UnwindError::Truncated)?;
         UnwindInfo::parse(bytes, rva)
     }
 
@@ -472,17 +591,18 @@ impl<'f> Reader<'_, 'f> {
     }
 
     fn is_executable(&self, rva: u32) -> bool {
-        self.pe.sections.iter().any(|s| {
-            let extent = if s.virtual_size == 0 {
-                s.raw_size
-            } else {
-                s.virtual_size
-            };
-            s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
-                && rva
-                    .checked_sub(s.virtual_address)
-                    .is_some_and(|delta| delta < extent)
-        })
+        if let Some(&(va, extent)) = self.exec_spans.get(self.last_exec.get())
+            && rva.checked_sub(va).is_some_and(|delta| delta < extent)
+        {
+            return true;
+        }
+        for (i, &(va, extent)) in self.exec_spans.iter().enumerate() {
+            if rva.checked_sub(va).is_some_and(|delta| delta < extent) {
+                self.last_exec.set(i);
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `[begin, end)` is non-empty and contained within one executable section.
@@ -493,17 +613,23 @@ impl<'f> Reader<'_, 'f> {
         if len == 0 {
             return false;
         }
-        self.pe.sections.iter().any(|s| {
-            let extent = if s.virtual_size == 0 {
-                s.raw_size
-            } else {
-                s.virtual_size
-            };
-            s.characteristics & IMAGE_SCN_MEM_EXECUTE != 0
-                && begin
-                    .checked_sub(s.virtual_address)
-                    .is_some_and(|delta| delta < extent && len <= extent - delta)
-        })
+        if let Some(&(va, extent)) = self.exec_spans.get(self.last_exec.get())
+            && begin
+                .checked_sub(va)
+                .is_some_and(|delta| delta < extent && len <= extent - delta)
+        {
+            return true;
+        }
+        for (i, &(va, extent)) in self.exec_spans.iter().enumerate() {
+            if begin
+                .checked_sub(va)
+                .is_some_and(|delta| delta < extent && len <= extent - delta)
+            {
+                self.last_exec.set(i);
+                return true;
+            }
+        }
+        false
     }
 
     /// Follow the parent links starting at `link` to the record with plain unwind info.
@@ -538,53 +664,77 @@ impl ExceptionDirectory {
         let Some(dir) = pe.optional.data_directory(DIR_EXCEPTION) else {
             return out;
         };
-        let reader = Reader { pe, file };
-        let mut diag = |rva, kind| out.diagnostics.push(PdataDiagnostic { rva, kind });
+        let reader = Reader::new(pe, file);
 
         let size = usize::try_from(dir.size).unwrap_or(usize::MAX);
         if !size.is_multiple_of(RUNTIME_FUNCTION_LEN) {
-            diag(dir.virtual_address, PdataDiagnosticKind::TrailingBytes);
+            out.diagnostics.push(PdataDiagnostic {
+                rva: dir.virtual_address,
+                kind: PdataDiagnosticKind::TrailingBytes,
+            });
         }
         let Some(mapped) = reader.mapped_slice_from(dir.virtual_address) else {
-            diag(dir.virtual_address, PdataDiagnosticKind::DirectoryUnmapped);
+            out.diagnostics.push(PdataDiagnostic {
+                rva: dir.virtual_address,
+                kind: PdataDiagnosticKind::DirectoryUnmapped,
+            });
             return out;
         };
         if mapped.len() < size {
-            diag(dir.virtual_address, PdataDiagnosticKind::DirectoryTruncated);
+            out.diagnostics.push(PdataDiagnostic {
+                rva: dir.virtual_address,
+                kind: PdataDiagnosticKind::DirectoryTruncated,
+            });
         }
         let readable = mapped.len().min(size);
         let full_records = readable / RUNTIME_FUNCTION_LEN;
         let record_bytes = full_records.saturating_mul(RUNTIME_FUNCTION_LEN);
-        let mut records = Vec::with_capacity(full_records);
+
+        // Stream range validation without materialising an intermediate `records` buffer;
+        // insert `Unsorted` at `unsorted_pos` to preserve exact diagnostic ordering.
+        let unsorted_pos = out.diagnostics.len();
+        let mut valid = Vec::with_capacity(full_records);
+        let mut record_count = 0usize;
+        let mut prev_begin: Option<u32> = None;
+        let mut unsorted = false;
         for chunk in mapped
             .get(..record_bytes)
             .unwrap_or(&[])
             .chunks_exact(RUNTIME_FUNCTION_LEN)
         {
             if let Some(record) = RuntimeFunction::parse(chunk) {
-                records.push(record);
+                record_count += 1;
+                if prev_begin.is_some_and(|prev| record.begin < prev) {
+                    unsorted = true;
+                }
+                prev_begin = Some(record.begin);
+                let kind = if record.begin >= record.end {
+                    PdataDiagnosticKind::EmptyRange
+                } else if record.end > pe.optional.size_of_image {
+                    PdataDiagnosticKind::OutsideImage
+                } else if !reader.is_executable_range(record.begin, record.end) {
+                    PdataDiagnosticKind::NotExecutable
+                } else {
+                    valid.push(record);
+                    continue;
+                };
+                out.diagnostics.push(PdataDiagnostic {
+                    rva: record.begin,
+                    kind,
+                });
             }
         }
-        out.record_count = records.len();
-        if records.windows(2).any(|w| w[1].begin < w[0].begin) {
-            diag(dir.virtual_address, PdataDiagnosticKind::Unsorted);
+        out.record_count = record_count;
+        if unsorted {
+            out.diagnostics.insert(
+                unsorted_pos,
+                PdataDiagnostic {
+                    rva: dir.virtual_address,
+                    kind: PdataDiagnosticKind::Unsorted,
+                },
+            );
         }
-
-        // Range validation, then sort / dedup / drop overlaps.
-        let mut valid = Vec::with_capacity(records.len());
-        for record in records {
-            let kind = if record.begin >= record.end {
-                PdataDiagnosticKind::EmptyRange
-            } else if record.end > pe.optional.size_of_image {
-                PdataDiagnosticKind::OutsideImage
-            } else if !reader.is_executable_range(record.begin, record.end) {
-                PdataDiagnosticKind::NotExecutable
-            } else {
-                valid.push(record);
-                continue;
-            };
-            diag(record.begin, kind);
-        }
+        let mut diag = |rva, kind| out.diagnostics.push(PdataDiagnostic { rva, kind });
         valid.sort_unstable();
         valid.dedup();
         let mut kept: Vec<RuntimeFunction> = Vec::with_capacity(valid.len());
@@ -632,13 +782,16 @@ impl ExceptionDirectory {
         }
 
         // A primary must itself be a record of this directory.
-        let begins: Vec<u32> = entries.iter().map(|e| e.function.begin).collect();
-        for entry in &mut entries {
-            if entry.primary != entry.function.begin
-                && begins.binary_search(&entry.primary).is_err()
+        for i in 0..entries.len() {
+            let begin = entries[i].function.begin;
+            let primary = entries[i].primary;
+            if primary != begin
+                && entries
+                    .binary_search_by_key(&primary, |e| e.function.begin)
+                    .is_err()
             {
-                diag(entry.function.begin, PdataDiagnosticKind::ChainBroken);
-                entry.primary = entry.function.begin;
+                diag(begin, PdataDiagnosticKind::ChainBroken);
+                entries[i].primary = begin;
             }
         }
         out.entries = entries;

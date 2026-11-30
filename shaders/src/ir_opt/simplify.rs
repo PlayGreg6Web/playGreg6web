@@ -16,7 +16,7 @@ use super::ir_helpers::{
     remap_expr_children, resolve_remap, visit_expr_children,
 };
 use super::math_casts::{fold_literal_as_convert, fold_literal_bitcast, simplify_math_expr};
-use super::type_infer::{infer_single_expr_type, value_shape};
+use super::type_infer::{infer_all_expr_types, infer_single_expr_type, value_shape};
 use super::{IrOptStats, ModuleContext};
 
 pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mut IrOptStats) {
@@ -275,7 +275,8 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         safe_to_redirect_to(inner)
                             .then_some(Rewrite::Redirect(inner, RewriteKind::CastFold))
                     }
-                    // (c) Bitcast round-trip cancellation & literal bitcast folding (`convert: None`).
+                    // (c) Bitcast round-trip cancellation, bitcast-through-`Select` cancellation,
+                    //     and literal bitcast folding (`convert: None`).
                     (_, None) => {
                         if let Expression::As {
                             expr: orig,
@@ -294,6 +295,53 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                                     Some(Rewrite::Redirect(orig, RewriteKind::Bitcast))
                                 }
                                 _ => None,
+                            }
+                        } else if let Expression::Select {
+                            condition,
+                            accept,
+                            reject,
+                        } = func.expressions[inner]
+                            && let Some((mid_vec, mid_s)) = inner_shape
+                        {
+                            let target_shape = (
+                                mid_vec,
+                                Scalar {
+                                    kind,
+                                    width: mid_s.width,
+                                },
+                            );
+                            let unwrap_arm = |arm: Handle<Expression>| -> Option<(SelectArm, bool)> {
+                                match func.expressions[arm] {
+                                    Expression::As {
+                                        expr: orig,
+                                        convert: None,
+                                        ..
+                                    } if resolved[orig.index()]
+                                        .as_ref()
+                                        .and_then(value_shape)
+                                        == Some(target_shape) =>
+                                    {
+                                        Some((SelectArm::Existing(orig), true))
+                                    }
+                                    Expression::Literal(lit) if mid_vec.is_none() => {
+                                        fold_literal_bitcast(lit, kind)
+                                            .map(|l| (SelectArm::NewLiteral(l), false))
+                                    }
+                                    _ => None,
+                                }
+                            };
+                            if let (Some((acc_arm, acc_was_bc)), Some((rej_arm, rej_was_bc))) =
+                                (unwrap_arm(accept), unwrap_arm(reject))
+                                && (acc_was_bc || rej_was_bc)
+                            {
+                                Some(Rewrite::SelectArms {
+                                    condition,
+                                    accept: acc_arm,
+                                    reject: rej_arm,
+                                    kind: RewriteKind::Bitcast,
+                                })
+                            } else {
+                                None
                             }
                         } else if let Expression::Literal(lit) = func.expressions[inner] {
                             fold_literal_bitcast(lit, kind)
@@ -503,11 +551,11 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                         lit,
                         kind: RewriteKind::Identity,
                     }),
-                    IntIdentity::BinaryWithU32Const { op, left, rhs_u32 } => {
-                        Some(Rewrite::BinaryWithU32Const {
+                    IntIdentity::BinaryWithLiteral { op, left, rhs } => {
+                        Some(Rewrite::BinaryWithLiteral {
                             op,
                             left,
-                            rhs_u32,
+                            rhs,
                             vec_size: None,
                             kind: RewriteKind::Identity,
                         })
@@ -546,6 +594,39 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                 } else if accept == reject && pure[condition.index()] && safe_to_redirect_to(accept)
                 {
                     Some(Rewrite::Redirect(accept, RewriteKind::Identity))
+                } else if matches!(
+                    (
+                        &func.expressions[accept],
+                        &func.expressions[reject],
+                        resolved[condition.index()].as_ref(),
+                    ),
+                    (
+                        Expression::Literal(Literal::Bool(true)),
+                        Expression::Literal(Literal::Bool(false)),
+                        Some(TypeInner::Scalar(Scalar::BOOL)),
+                    )
+                ) && safe_to_redirect_to(condition)
+                {
+                    Some(Rewrite::Redirect(condition, RewriteKind::Identity))
+                } else if matches!(
+                    (
+                        &func.expressions[accept],
+                        &func.expressions[reject],
+                        resolved[condition.index()].as_ref(),
+                    ),
+                    (
+                        Expression::Literal(Literal::Bool(false)),
+                        Expression::Literal(Literal::Bool(true)),
+                        Some(TypeInner::Scalar(Scalar::BOOL)),
+                    )
+                ) {
+                    Some(Rewrite::ReplaceExpr(
+                        Expression::Unary {
+                            op: UnaryOperator::LogicalNot,
+                            expr: condition,
+                        },
+                        RewriteKind::Identity,
+                    ))
                 } else if let Expression::Unary {
                     op: UnaryOperator::LogicalNot,
                     expr: inner,
@@ -781,6 +862,94 @@ pub(super) fn simplify_expressions(ctx: &ModuleContext<'_>, func: &mut Function,
                     func.named_expressions.shift_remove(&h);
                     record_stat(kind, stats);
                 }
+                Rewrite::BinaryWithLiteral {
+                    op,
+                    left,
+                    rhs,
+                    vec_size,
+                    kind,
+                } => {
+                    let span = func.expressions.get_span(h);
+                    let lit_h = func.expressions.append(Expression::Literal(rhs), span);
+                    remap.push(lit_h);
+                    let lit_ty =
+                        infer_single_expr_type(ctx, func, &resolved, &func.expressions[lit_h]);
+                    resolved.push(lit_ty.clone());
+                    pure.push(true);
+                    inserted_before[idx].push(lit_h);
+
+                    let rhs_h = if let Some(size) = vec_size {
+                        let splat_h = func
+                            .expressions
+                            .append(Expression::Splat { size, value: lit_h }, span);
+                        remap.push(splat_h);
+                        let splat_ty = infer_single_expr_type(
+                            ctx,
+                            func,
+                            &resolved,
+                            &func.expressions[splat_h],
+                        );
+                        resolved.push(splat_ty);
+                        pure.push(true);
+                        inserted_before[idx].push(splat_h);
+                        splat_h
+                    } else {
+                        lit_h
+                    };
+
+                    any_inserted = true;
+                    func.expressions[h] = Expression::Binary {
+                        op,
+                        left,
+                        right: rhs_h,
+                    };
+                    resolved[idx] =
+                        infer_single_expr_type(ctx, func, &resolved, &func.expressions[h]);
+                    pure[idx] = pure[left.index()];
+                    func.named_expressions.shift_remove(&h);
+                    record_stat(kind, stats);
+                }
+                Rewrite::SelectArms {
+                    condition,
+                    accept,
+                    reject,
+                    kind,
+                } => {
+                    let span = func.expressions.get_span(h);
+                    let mut materialize = |arm: SelectArm| -> Handle<Expression> {
+                        match arm {
+                            SelectArm::Existing(eh) => eh,
+                            SelectArm::NewLiteral(lit) => {
+                                let lit_h =
+                                    func.expressions.append(Expression::Literal(lit), span);
+                                remap.push(lit_h);
+                                let lit_ty = infer_single_expr_type(
+                                    ctx,
+                                    func,
+                                    &resolved,
+                                    &func.expressions[lit_h],
+                                );
+                                resolved.push(lit_ty);
+                                pure.push(true);
+                                inserted_before[idx].push(lit_h);
+                                any_inserted = true;
+                                lit_h
+                            }
+                        }
+                    };
+                    let acc_h = materialize(accept);
+                    let rej_h = materialize(reject);
+                    func.expressions[h] = Expression::Select {
+                        condition,
+                        accept: acc_h,
+                        reject: rej_h,
+                    };
+                    resolved[idx] =
+                        infer_single_expr_type(ctx, func, &resolved, &func.expressions[h]);
+                    pure[idx] = pure[condition.index()] && pure[acc_h.index()] && pure[rej_h.index()];
+                    func.named_expressions.shift_remove(&h);
+                    record_stat(kind, stats);
+                }
                 Rewrite::SplatLiteral { size, lit, kind } => {
                     let span = func.expressions.get_span(h);
                     let lit_h = func.expressions.append(Expression::Literal(lit), span);
@@ -890,6 +1059,11 @@ pub(super) enum RewriteKind {
     VectorExtract,
 }
 
+pub(super) enum SelectArm {
+    Existing(Handle<Expression>),
+    NewLiteral(Literal),
+}
+
 pub(super) enum Rewrite {
     Redirect(Handle<Expression>, RewriteKind),
     Literal(Literal, RewriteKind),
@@ -901,11 +1075,264 @@ pub(super) enum Rewrite {
         vec_size: Option<VectorSize>,
         kind: RewriteKind,
     },
+    BinaryWithLiteral {
+        op: BinaryOperator,
+        left: Handle<Expression>,
+        rhs: Literal,
+        vec_size: Option<VectorSize>,
+        kind: RewriteKind,
+    },
+    SelectArms {
+        condition: Handle<Expression>,
+        accept: SelectArm,
+        reject: SelectArm,
+        kind: RewriteKind,
+    },
     SplatLiteral {
         size: VectorSize,
         lit: Literal,
         kind: RewriteKind,
     },
+}
+
+/// Post-CSE single-use transitive bitcast collapse:
+/// `bitcast<T>(bitcast<U>(x))` -> `bitcast<T>(x)` strictly when the intermediate `bitcast<U>(x)`
+/// has `use_count == 1`, `x` and `U` share the same vector shape and scalar bitwidth, and the
+/// resulting `bitcast<T>(x)` cannot trigger an unsafe WGSL/Tint float const-eval.
+///
+/// Running after CSE guarantees shared intermediate bitcasts (used by multiple consumers) remain
+/// deduplicated, while collapsing single-use chains like `bitcast<i32>(bitcast<u32>(f32_x))`.
+pub(super) fn collapse_single_use_chained_bitcasts(
+    ctx: &ModuleContext<'_>,
+    func: &mut Function,
+    stats: &mut IrOptStats,
+) {
+    let n = func.expressions.len();
+    if n == 0 {
+        return;
+    }
+
+    let mut use_counts = vec![0u32; n];
+    for (_, expr) in func.expressions.iter() {
+        visit_expr_children(expr, |c| {
+            use_counts[c.index()] = use_counts[c.index()].saturating_add(1);
+        });
+    }
+    count_block_expr_uses(&func.body, &mut use_counts);
+    for (_, local) in func.local_variables.iter() {
+        if let Some(init_h) = local.init {
+            use_counts[init_h.index()] = use_counts[init_h.index()].saturating_add(1);
+        }
+    }
+
+    let resolved = infer_all_expr_types(ctx, func);
+    let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
+
+    for h in handles {
+        let Expression::As {
+            expr: mid,
+            kind: outer_kind,
+            convert: None,
+        } = func.expressions[h]
+        else {
+            continue;
+        };
+        if use_counts[mid.index()] != 1 {
+            continue;
+        }
+        let Expression::As {
+            expr: orig,
+            kind: _mid_kind,
+            convert: None,
+        } = func.expressions[mid]
+        else {
+            continue;
+        };
+        let (Some((orig_vec, orig_s)), Some((mid_vec, mid_s))) = (
+            resolved[orig.index()].as_ref().and_then(value_shape),
+            resolved[mid.index()].as_ref().and_then(value_shape),
+        ) else {
+            continue;
+        };
+        if orig_vec != mid_vec || orig_s.width != mid_s.width || orig_s.kind == outer_kind {
+            continue;
+        }
+        // Guard against producing `bitcast<f32>(const_expr)` which Tint const-eval may reject on
+        // NaN/Inf/subnormal/-0.0 bit patterns.
+        if outer_kind == ScalarKind::Float {
+            let safe_float_src = match func.expressions[orig] {
+                Expression::Literal(Literal::U32(u)) => is_safe_wgsl_f32_literal(f32::from_bits(u)),
+                Expression::Literal(Literal::I32(i)) => {
+                    is_safe_wgsl_f32_literal(f32::from_bits(i as u32))
+                }
+                Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_) => {
+                    false
+                }
+                _ => true,
+            };
+            if !safe_float_src {
+                continue;
+            }
+        }
+        func.expressions[h] = Expression::As {
+            expr: orig,
+            kind: outer_kind,
+            convert: None,
+        };
+        func.named_expressions.shift_remove(&h);
+        use_counts[mid.index()] = 0;
+        use_counts[orig.index()] = use_counts[orig.index()].saturating_add(1);
+        stats.bitcasts_cancelled += 1;
+    }
+}
+
+fn count_block_expr_uses(block: &Block, counts: &mut [u32]) {
+    #[inline]
+    fn bump(counts: &mut [u32], h: Handle<Expression>) {
+        counts[h.index()] = counts[h.index()].saturating_add(1);
+    }
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Emit(_)
+            | Statement::Break
+            | Statement::Continue
+            | Statement::Kill
+            | Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_) => {}
+            Statement::Block(inner) => count_block_expr_uses(inner, counts),
+            Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                bump(counts, *condition);
+                count_block_expr_uses(accept, counts);
+                count_block_expr_uses(reject, counts);
+            }
+            Statement::Switch { selector, cases } => {
+                bump(counts, *selector);
+                for c in cases {
+                    count_block_expr_uses(&c.body, counts);
+                }
+            }
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                count_block_expr_uses(body, counts);
+                count_block_expr_uses(continuing, counts);
+                if let Some(cond) = break_if {
+                    bump(counts, *cond);
+                }
+            }
+            Statement::Return { value } => {
+                if let Some(v) = value {
+                    bump(counts, *v);
+                }
+            }
+            Statement::Store { pointer, value } => {
+                bump(counts, *pointer);
+                bump(counts, *value);
+            }
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => {
+                bump(counts, *image);
+                bump(counts, *coordinate);
+                if let Some(a) = array_index {
+                    bump(counts, *a);
+                }
+                bump(counts, *value);
+            }
+            Statement::ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                value,
+                ..
+            } => {
+                bump(counts, *image);
+                bump(counts, *coordinate);
+                if let Some(a) = array_index {
+                    bump(counts, *a);
+                }
+                bump(counts, *value);
+            }
+            Statement::Atomic {
+                pointer,
+                fun,
+                value,
+                ..
+            } => {
+                bump(counts, *pointer);
+                if let naga::AtomicFunction::Exchange {
+                    compare: Some(cmp),
+                } = fun
+                {
+                    bump(counts, *cmp);
+                }
+                bump(counts, *value);
+            }
+            Statement::WorkGroupUniformLoad { pointer, .. } => bump(counts, *pointer),
+            Statement::Call { arguments, .. } => {
+                for arg in arguments {
+                    bump(counts, *arg);
+                }
+            }
+            Statement::RayQuery { query, fun } => {
+                bump(counts, *query);
+                match fun {
+                    naga::RayQueryFunction::Initialize {
+                        acceleration_structure,
+                        descriptor,
+                    } => {
+                        bump(counts, *acceleration_structure);
+                        bump(counts, *descriptor);
+                    }
+                    naga::RayQueryFunction::GenerateIntersection { hit_t } => bump(counts, *hit_t),
+                    naga::RayQueryFunction::Proceed { .. }
+                    | naga::RayQueryFunction::ConfirmIntersection
+                    | naga::RayQueryFunction::Terminate => {}
+                }
+            }
+            Statement::SubgroupBallot { predicate, .. } => {
+                if let Some(p) = predicate {
+                    bump(counts, *p);
+                }
+            }
+            Statement::SubgroupCollectiveOperation { argument, .. } => bump(counts, *argument),
+            Statement::SubgroupGather { mode, argument, .. } => {
+                bump(counts, *argument);
+                match mode {
+                    naga::GatherMode::Broadcast(idx)
+                    | naga::GatherMode::Shuffle(idx)
+                    | naga::GatherMode::ShuffleDown(idx)
+                    | naga::GatherMode::ShuffleUp(idx)
+                    | naga::GatherMode::ShuffleXor(idx)
+                    | naga::GatherMode::QuadBroadcast(idx) => bump(counts, *idx),
+                    naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                }
+            }
+            Statement::CooperativeStore { target, data } => {
+                bump(counts, *target);
+                bump(counts, data.pointer);
+                bump(counts, data.stride);
+            }
+            Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                acceleration_structure,
+                descriptor,
+                payload,
+            }) => {
+                bump(counts, *acceleration_structure);
+                bump(counts, *descriptor);
+                bump(counts, *payload);
+            }
+        }
+    }
 }
 
 #[inline]

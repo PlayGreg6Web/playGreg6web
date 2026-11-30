@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -296,6 +297,26 @@ void test_unknown_names_fail() {
     CHECK(pg6_win32_get_last_error() == ERROR_MOD_NOT_FOUND);
 }
 
+void test_table_is_sorted_for_binary_search() {
+    size_t count = 0;
+    const Pg6ShimExport* table = shim_export_table(&count);
+    CHECK(table != nullptr && count > 0);
+    auto less = [](const Pg6ShimExport& a, const Pg6ShimExport& b) {
+        const int mc = std::strcmp(a.module, b.module);
+        return mc != 0 ? mc < 0 : std::strcmp(a.name, b.name) < 0;
+    };
+    for (size_t i = 1; i < count; ++i) {
+        CHECK(less(table[i - 1], table[i]));
+    }
+    // Every single entry is findable in O(log N) via std::lower_bound with zero allocations.
+    for (size_t i = 0; i < count; ++i) {
+        const Pg6ShimExport key{table[i].module, table[i].name, nullptr, 0};
+        const Pg6ShimExport* it = std::lower_bound(table, table + count, key, less);
+        CHECK(it == table + i);
+        CHECK(it->address == table[i].address);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -306,6 +327,7 @@ int main() {
     test_exports_are_callable();
     test_families_and_guest_callable_precedence();
     test_unknown_names_fail();
+    test_table_is_sorted_for_binary_search();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_shim_exports failed with %d failure(s)\n", g_failures);

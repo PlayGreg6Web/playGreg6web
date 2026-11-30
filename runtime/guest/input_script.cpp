@@ -603,6 +603,31 @@ bool parse_input_script_or_preset(const std::string& name_or_text,
     return parse_input_script(name_or_text, out, error);
 }
 
+bool host_input_active(const playgta6::InputState& host) {
+    // Wide enough that a worn pad's stick drift or a half-pulled trigger rest does not take over.
+    constexpr float kAxis = 0.3f;
+    return host.buttons != 0 || std::fabs(host.left_stick_x) > kAxis || std::fabs(host.left_stick_y) > kAxis ||
+           std::fabs(host.right_stick_x) > kAxis || std::fabs(host.right_stick_y) > kAxis ||
+           host.left_trigger > kAxis || host.right_trigger > kAxis;
+}
+
+bool InputHandover::engage(HandoverReason reason) {
+    if (reason == HandoverReason::None) {
+        return false;
+    }
+    uint8_t expected = static_cast<uint8_t>(HandoverReason::None);
+    return reason_.compare_exchange_strong(expected, static_cast<uint8_t>(reason));
+}
+
+const char* InputHandover::message(HandoverReason reason) {
+    switch (reason) {
+        case HandoverReason::ScriptFinished: return "input: script finished, host input active";
+        case HandoverReason::HostInput: return "input: host key/pad event, script stopped, host input active";
+        case HandoverReason::None: break;
+    }
+    return "input: script active";
+}
+
 InputScriptPlayer::InputScriptPlayer(std::vector<InputScriptEvent> events, playgta6::InputState* state)
     : events_(std::move(events)), state_(state) {}
 
@@ -618,7 +643,12 @@ void InputScriptPlayer::start() {
     writes_.store(0);
     waits_done_.store(0);
     waits_timed_out_.store(0);
-    thread_ = std::thread([this] { run(); });
+    thread_ = std::thread([this] {
+        run();
+        if (on_done_ && (finished_.load() || yielded_.load())) {
+            on_done_(yielded_.load());
+        }
+    });
 }
 
 void InputScriptPlayer::stop() {

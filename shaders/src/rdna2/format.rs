@@ -2,11 +2,12 @@
 
 use std::fmt::Write as _;
 
-use crate::convert::format_shader_hash;
+use crate::convert::write_shader_hash;
 use crate::pack::write_json_string;
 
 use super::analysis::analyze_instructions;
 use super::decode::decode_program;
+use super::operands::push_u8;
 use super::types::{Rdna2Instruction, Rdna2ProgramSummary};
 
 // ---------------------------------------------------------------------------
@@ -27,9 +28,12 @@ pub fn format_disasm_with_summary(
     instructions: &[Rdna2Instruction],
     max_instructions: Option<usize>,
 ) -> String {
-    let mut out = String::new();
-    let _ = writeln!(out, "; RDNA2 (GFX10.3) Disassembly Summary");
-    let _ = writeln!(out, "; hash:         {}", format_shader_hash(summary.fnv1a_hash));
+    let limit = max_instructions.unwrap_or(instructions.len());
+    let shown = instructions.len().min(limit);
+    let mut out = String::with_capacity(512 + shown.saturating_mul(56));
+    out.push_str("; RDNA2 (GFX10.3) Disassembly Summary\n; hash:         ");
+    write_shader_hash(&mut out, summary.fnv1a_hash);
+    out.push('\n');
     let _ = writeln!(out, "; stage:        {}", summary.inferred_stage);
     let _ = writeln!(
         out,
@@ -51,36 +55,51 @@ pub fn format_disasm_with_summary(
         summary.truncated_instructions,
         summary.unknown_instructions
     );
-    let sgpr_label = summary
-        .max_sgpr
-        .map_or_else(|| "none".to_string(), |r| format!("s0..s{r}"));
-    let vgpr_label = summary
-        .max_vgpr
-        .map_or_else(|| "none".to_string(), |r| format!("v0..v{r}"));
-    let _ = writeln!(out, "; registers:    sgpr={sgpr_label}, vgpr={vgpr_label}");
+    out.push_str("; registers:    sgpr=");
+    match summary.max_sgpr {
+        Some(r) => {
+            out.push_str("s0..s");
+            push_u8(&mut out, r);
+        }
+        None => out.push_str("none"),
+    }
+    out.push_str(", vgpr=");
+    match summary.max_vgpr {
+        Some(r) => {
+            out.push_str("v0..v");
+            push_u8(&mut out, r);
+        }
+        None => out.push_str("none"),
+    }
+    out.push('\n');
 
     if !summary.exports.is_empty() {
-        let targets: Vec<String> = summary
-            .exports
-            .iter()
-            .map(|e| {
-                if e.done {
-                    format!("{}(done)", e.target)
-                } else {
-                    e.target.name()
-                }
-            })
-            .collect();
-        let _ = writeln!(out, "; exports:      {}", targets.join(", "));
+        out.push_str("; exports:      ");
+        for (i, e) in summary.exports.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            e.target.write_name(&mut out);
+            if e.done {
+                out.push_str("(done)");
+            }
+        }
+        out.push('\n');
     }
 
     if !summary.smem_base_sgprs.is_empty() {
-        let bases: Vec<String> = summary
-            .smem_base_sgprs
-            .iter()
-            .map(|b| format!("s[{}:{}]", b, b.saturating_add(1)))
-            .collect();
-        let _ = writeln!(out, "; smem_bases:   {}", bases.join(", "));
+        out.push_str("; smem_bases:   ");
+        for (i, &b) in summary.smem_base_sgprs.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str("s[");
+            push_u8(&mut out, b);
+            out.push(':');
+            push_u8(&mut out, b.saturating_add(1));
+            out.push(']');
+        }
+        out.push('\n');
     }
 
     if !summary.resource_refs.is_empty() {
@@ -93,16 +112,10 @@ pub fn format_disasm_with_summary(
 
     out.push('\n');
 
-    let limit = max_instructions.unwrap_or(instructions.len());
-    let shown = instructions.len().min(limit);
     for inst in &instructions[..shown] {
-        let _ = writeln!(
-            out,
-            "  0x{:04x}  [{:<6}]  {}",
-            inst.offset,
-            inst.encoding.as_str(),
-            inst.format_text()
-        );
+        let _ = write!(out, "  0x{:04x}  [{:<6}]  ", inst.offset, inst.encoding.as_str());
+        inst.write_text(&mut out);
+        out.push('\n');
     }
     if shown < instructions.len() {
         let _ = writeln!(
@@ -136,12 +149,19 @@ fn to_json_inner(
     instructions: Option<&[Rdna2Instruction]>,
     max_instructions: Option<usize>,
 ) -> String {
-    let mut out = String::new();
-    out.push_str("{\n");
-    out.push_str("  \"isa\": \"rdna2_gfx10_3\",\n");
-    out.push_str("  \"fnv1a_hash\": ");
-    write_json_string(&mut out, &format_shader_hash(summary.fnv1a_hash));
-    out.push_str(",\n");
+    let shown_est = instructions
+        .map(|insts| insts.len().min(max_instructions.unwrap_or(insts.len())))
+        .unwrap_or(0);
+    let cap = 768
+        + summary.exports.len().saturating_mul(96)
+        + summary.smem_refs.len().saturating_mul(128)
+        + summary.resource_refs.len().saturating_mul(144)
+        + summary.branches.len().saturating_mul(96)
+        + shown_est.saturating_mul(128);
+    let mut out = String::with_capacity(cap);
+    out.push_str("{\n  \"isa\": \"rdna2_gfx10_3\",\n  \"fnv1a_hash\": \"");
+    write_shader_hash(&mut out, summary.fnv1a_hash);
+    out.push_str("\",\n");
     let _ = writeln!(out, "  \"byte_len\": {},", summary.byte_len);
     let _ = writeln!(out, "  \"trailing_bytes\": {},", summary.trailing_bytes);
     let _ = writeln!(out, "  \"code_start_offset\": {},", summary.code_start_offset);
@@ -214,8 +234,9 @@ fn to_json_inner(
         out.push_str("  \"exports\": [\n");
         for (i, exp) in summary.exports.iter().enumerate() {
             out.push_str("    {\"offset\": ");
-            let _ = write!(out, "{}, \"target\": ", exp.offset);
-            write_json_string(&mut out, &exp.target.name());
+            let _ = write!(out, "{}, \"target\": \"", exp.offset);
+            exp.target.write_name(&mut out);
+            out.push('"');
             let comma = if i + 1 < summary.exports.len() {
                 ","
             } else {
@@ -232,11 +253,11 @@ fn to_json_inner(
 
     // smem_base_sgprs
     out.push_str("  \"smem_base_sgprs\": [");
-    for (i, sgpr) in summary.smem_base_sgprs.iter().enumerate() {
+    for (i, &sgpr) in summary.smem_base_sgprs.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{sgpr}");
+        push_u8(&mut out, sgpr);
     }
     out.push_str("],\n");
 
@@ -276,16 +297,12 @@ fn to_json_inner(
             write_json_string(&mut out, &rref.mnemonic);
             let _ = write!(out, ", \"srsrc_sgpr\": {}, \"ssamp_sgpr\": ", rref.srsrc_sgpr);
             match rref.ssamp_sgpr {
-                Some(s) => {
-                    let _ = write!(out, "{s}");
-                }
+                Some(s) => push_u8(&mut out, s),
                 None => out.push_str("null"),
             }
             out.push_str(", \"dmask\": ");
             match rref.dmask {
-                Some(dm) => {
-                    let _ = write!(out, "{dm}");
-                }
+                Some(dm) => push_u8(&mut out, dm),
                 None => out.push_str("null"),
             }
             let comma = if i + 1 < summary.resource_refs.len() {
@@ -335,6 +352,7 @@ fn to_json_inner(
             out.push_str("  \"instructions\": []\n");
         } else {
             out.push_str("  \"instructions\": [\n");
+            let mut text_scratch = String::with_capacity(64);
             for (i, inst) in insts[..shown].iter().enumerate() {
                 out.push_str("    {\"offset\": ");
                 let _ = write!(out, "{}, \"size\": {}, \"encoding\": ", inst.offset, inst.size);
@@ -342,7 +360,9 @@ fn to_json_inner(
                 out.push_str(", \"mnemonic\": ");
                 write_json_string(&mut out, &inst.mnemonic);
                 out.push_str(", \"text\": ");
-                write_json_string(&mut out, &inst.format_text());
+                text_scratch.clear();
+                inst.write_text(&mut text_scratch);
+                write_json_string(&mut out, &text_scratch);
                 let comma = if i + 1 < shown { "," } else { "" };
                 let _ = writeln!(out, ", \"truncated\": {}}}{comma}", inst.truncated);
             }

@@ -1,7 +1,7 @@
 //! SPIR-V word framing, entry-point call graph, and wave/mesh usage detection.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::{self, Write as _};
 
 use crate::compat::{CompatAudit, CompatIssue, CompatIssueKind, CompatSeverity, SpirvStreamError};
 use crate::convert::SPIRV_MAGIC;
@@ -100,7 +100,8 @@ pub(super) fn spirv_instructions(words: &[u32]) -> Result<Vec<&[u32]>, SpirvStre
         });
     }
 
-    let mut instructions = Vec::new();
+    let body_words = words.len() - SPIRV_HEADER_WORDS;
+    let mut instructions = Vec::with_capacity(body_words / 4 + 1);
     let mut offset = SPIRV_HEADER_WORDS;
     while offset < words.len() {
         let header = words[offset];
@@ -112,7 +113,7 @@ pub(super) fn spirv_instructions(words: &[u32]) -> Result<Vec<&[u32]>, SpirvStre
                 opcode,
             });
         }
-        let end = offset + word_count;
+        let end = offset.saturating_add(word_count);
         if end > words.len() {
             return Err(SpirvStreamError::TruncatedInstruction {
                 word_offset: offset,
@@ -127,6 +128,7 @@ pub(super) fn spirv_instructions(words: &[u32]) -> Result<Vec<&[u32]>, SpirvStre
     Ok(instructions)
 }
 
+#[inline]
 pub(super) fn inst_opcode(inst: &[u32]) -> u16 {
     (inst[0] & 0xffff) as u16
 }
@@ -140,46 +142,71 @@ pub(super) fn make_inst(opcode: u16, operands: &[u32]) -> Vec<u32> {
 
 /// Decode a literal string operand; returns the string and the number of words it occupies.
 pub(super) fn decode_literal_string(operands: &[u32]) -> (String, usize) {
-    let mut bytes = Vec::new();
-    for (index, word) in operands.iter().enumerate() {
+    let mut byte_len = 0usize;
+    let mut consumed = operands.len();
+    'scan: for (index, &word) in operands.iter().enumerate() {
         for byte in word.to_le_bytes() {
             if byte == 0 {
-                return (String::from_utf8_lossy(&bytes).into_owned(), index + 1);
+                consumed = index + 1;
+                break 'scan;
+            }
+            byte_len += 1;
+        }
+    }
+    if byte_len == 0 {
+        return (String::new(), consumed);
+    }
+    let mut bytes = Vec::with_capacity(byte_len);
+    'fill: for &word in &operands[..consumed] {
+        for byte in word.to_le_bytes() {
+            if byte == 0 {
+                break 'fill;
             }
             bytes.push(byte);
         }
     }
-    (String::from_utf8_lossy(&bytes).into_owned(), operands.len())
+    let text = match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    };
+    (text, consumed)
+}
+
+/// Count how many operand words a NUL-terminated literal string occupies without allocating.
+#[inline]
+fn skip_literal_string(operands: &[u32]) -> usize {
+    for (index, &word) in operands.iter().enumerate() {
+        if word.to_le_bytes().contains(&0) {
+            return index + 1;
+        }
+    }
+    operands.len()
 }
 
 pub(super) struct SpirvEntryPoint {
     pub(super) inst_index: usize,
-    pub(super) model: u32,
     pub(super) function: u32,
-    pub(super) name: String,
     pub(super) interface: Vec<u32>,
 }
 
 /// Entry points and the `OpFunctionCall` graph of a SPIR-V module.
 pub(super) struct SpirvCallGraph {
     pub(super) entry_points: Vec<SpirvEntryPoint>,
-    pub(super) calls: HashMap<u32, BTreeSet<u32>>,
+    calls: HashMap<u32, Vec<u32>>,
 }
 
 impl SpirvCallGraph {
     pub(super) fn build(instructions: &[&[u32]]) -> Self {
         let mut entry_points = Vec::new();
-        let mut calls: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        let mut calls: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut current_function = None;
         for (inst_index, inst) in instructions.iter().enumerate() {
             match inst_opcode(inst) {
                 OP_ENTRY_POINT if inst.len() >= 4 => {
-                    let (name, consumed) = decode_literal_string(&inst[3..]);
+                    let consumed = skip_literal_string(&inst[3..]);
                     entry_points.push(SpirvEntryPoint {
                         inst_index,
-                        model: inst[1],
                         function: inst[2],
-                        name,
                         interface: inst[(3 + consumed).min(inst.len())..].to_vec(),
                     });
                 }
@@ -187,7 +214,7 @@ impl SpirvCallGraph {
                 OP_FUNCTION_END => current_function = None,
                 OP_FUNCTION_CALL if inst.len() >= 4 => {
                     if let Some(caller) = current_function {
-                        calls.entry(caller).or_default().insert(inst[3]);
+                        calls.entry(caller).or_default().push(inst[3]);
                     }
                 }
                 _ => {}
@@ -328,39 +355,54 @@ impl WaveUsageReport {
     pub fn to_compat_audit(&self) -> CompatAudit {
         let mut audit = CompatAudit::default();
         for wave_use in &self.uses {
-            let spelling = match wave_use.spirv_opcode {
-                Some(opcode) => format!("opcode {opcode}"),
-                None => "built-in".to_string(),
-            };
-            let scope = if wave_use.entry_points.is_empty() {
-                "no entry point".to_string()
-            } else {
-                wave_use.entry_points.join(", ")
-            };
-            let headline = format!(
-                "{} [{}] ({spelling}, {}) x{} in {scope}",
+            let mut message = String::with_capacity(160);
+            let _ = write!(
+                message,
+                "{} [{}] (",
                 wave_use.intrinsic,
                 wave_use.intrinsic.hlsl_name(),
+            );
+            match wave_use.spirv_opcode {
+                Some(opcode) => {
+                    let _ = write!(message, "opcode {opcode}");
+                }
+                None => message.push_str("built-in"),
+            }
+            let _ = write!(
+                message,
+                ", {}) x{} in ",
                 wave_use.lane_dependency().as_str(),
                 wave_use.occurrences,
             );
+            if wave_use.entry_points.is_empty() {
+                message.push_str("no entry point");
+            } else {
+                for (i, ep) in wave_use.entry_points.iter().enumerate() {
+                    if i > 0 {
+                        message.push_str(", ");
+                    }
+                    message.push_str(ep);
+                }
+            }
             if wave_use.reaches_ir_lowering() {
+                message.push_str(" requires wave lowering");
                 audit.push_unique(CompatIssue {
                     severity: CompatSeverity::Warning,
                     kind: CompatIssueKind::SubgroupWave64,
-                    message: format!("{headline} requires wave lowering"),
+                    message,
                     hint: Some(
                         "lower with wave_emul::lower_wave_ops (SingleLane / NativeSubgroups / WorkgroupEmulation)"
                             .to_string(),
                     ),
                 });
             } else {
+                message.push_str(
+                    " has no WebGPU lowering: naga's SPIR-V front end rejects it and wave_emul does not canonicalize it",
+                );
                 audit.push_unique(CompatIssue {
                     severity: CompatSeverity::Blocker,
                     kind: CompatIssueKind::SubgroupWave64,
-                    message: format!(
-                        "{headline} has no WebGPU lowering: naga's SPIR-V front end rejects it and wave_emul does not canonicalize it"
-                    ),
+                    message,
                     hint: Some(
                         "rewrite upstream to supported wave intrinsics or extend wave_emul canonicalization"
                             .to_string(),
@@ -380,29 +422,35 @@ impl WaveUsageReport {
             });
         }
         for mesh in &self.mesh {
-            let mut detail = Vec::new();
+            let mut message = String::with_capacity(96 + mesh.entry_point.len());
+            let _ = write!(message, "entry point '{}' is a {} shader (", mesh.entry_point, mesh.stage);
+            let mut has_detail = false;
             if let Some(v) = mesh.max_vertices {
-                detail.push(format!("max_vertices={v}"));
+                let _ = write!(message, "max_vertices={v}");
+                has_detail = true;
             }
             if let Some(p) = mesh.max_primitives {
-                detail.push(format!("max_primitives={p}"));
+                if has_detail {
+                    message.push_str(", ");
+                }
+                let _ = write!(message, "max_primitives={p}");
+                has_detail = true;
             }
             if let Some(t) = mesh.topology {
-                detail.push(format!("topology={}", t.webgpu_topology()));
+                if has_detail {
+                    message.push_str(", ");
+                }
+                let _ = write!(message, "topology={}", t.webgpu_topology());
+                has_detail = true;
             }
+            if !has_detail {
+                message.push_str("no output limits declared");
+            }
+            message.push(')');
             audit.push_unique(CompatIssue {
                 severity: CompatSeverity::Blocker,
                 kind: CompatIssueKind::MeshShader,
-                message: format!(
-                    "entry point '{}' is a {} shader ({})",
-                    mesh.entry_point,
-                    mesh.stage,
-                    if detail.is_empty() {
-                        "no output limits declared".to_string()
-                    } else {
-                        detail.join(", ")
-                    }
-                ),
+                message,
                 hint: Some(
                     "lower to compute (--mesh-compute) and declare outputs with wave_emul::mesh_output_wgsl"
                         .to_string(),
@@ -490,32 +538,192 @@ const fn canonicalization_supports(intrinsic: WaveIntrinsic, opcode: Option<u16>
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct MeshExecModes {
+    max_vertices: Option<u32>,
+    max_primitives: Option<u32>,
+    topology: Option<MeshTopology>,
+    workgroup_size: Option<[u32; 3]>,
+}
+
+struct ScannedEntryPoint {
+    stage: WaveShaderStage,
+    function: u32,
+    name: String,
+}
+
+enum EpIndexSet {
+    Mask(u64),
+    Large(BTreeSet<usize>),
+}
+
+impl Default for EpIndexSet {
+    fn default() -> Self {
+        Self::Mask(0)
+    }
+}
+
+impl EpIndexSet {
+    #[inline]
+    fn insert(&mut self, index: usize) {
+        match self {
+            Self::Mask(mask) if index < 64 => {
+                *mask |= 1u64 << index;
+            }
+            Self::Mask(mask) => {
+                let mut set = BTreeSet::new();
+                let mut m = *mask;
+                while m != 0 {
+                    let bit = m.trailing_zeros() as usize;
+                    set.insert(bit);
+                    m &= m - 1;
+                }
+                set.insert(index);
+                *self = Self::Large(set);
+            }
+            Self::Large(set) => {
+                set.insert(index);
+            }
+        }
+    }
+
+    fn collect_eps_and_stages(
+        &self,
+        entry_points: &[ScannedEntryPoint],
+    ) -> (Vec<String>, Vec<WaveShaderStage>) {
+        let mut names = Vec::new();
+        let mut stages = Vec::new();
+        match self {
+            Self::Mask(mask) => {
+                let count = mask.count_ones() as usize;
+                names.reserve(count);
+                stages.reserve(count);
+                let mut m = *mask;
+                while m != 0 {
+                    let i = m.trailing_zeros() as usize;
+                    let ep = &entry_points[i];
+                    names.push(ep.name.clone());
+                    stages.push(ep.stage);
+                    m &= m - 1;
+                }
+            }
+            Self::Large(set) => {
+                names.reserve(set.len());
+                stages.reserve(set.len());
+                for &i in set {
+                    let ep = &entry_points[i];
+                    names.push(ep.name.clone());
+                    stages.push(ep.stage);
+                }
+            }
+        }
+        stages.sort_unstable();
+        stages.dedup();
+        (names, stages)
+    }
+}
+
 /// Scan a SPIR-V word stream for wave/subgroup intrinsics and mesh/task constructs.
 ///
 /// Uses are attributed to entry points through the static `OpFunctionCall` graph; built-ins are
 /// counted per `OpLoad` of the decorated variable.
 pub fn scan_wave_usage_spirv(words: &[u32]) -> Result<WaveUsageReport, SpirvStreamError> {
-    let instructions = spirv_instructions(words)?;
-    let graph = SpirvCallGraph::build(&instructions);
+    if words.len() < SPIRV_HEADER_WORDS {
+        return Err(SpirvStreamError::TooShort {
+            actual_words: words.len(),
+            min_words: SPIRV_HEADER_WORDS,
+        });
+    }
+    if words[0] != SPIRV_MAGIC {
+        return Err(SpirvStreamError::InvalidMagic {
+            magic: words[0],
+            is_big_endian: words[0] == SPIRV_MAGIC.swap_bytes(),
+        });
+    }
 
-    let mut builtin_vars: HashMap<u32, u32> = HashMap::new();
-    let mut exec_modes: HashMap<u32, Vec<&[u32]>> = HashMap::new();
+    let mut entry_points: Vec<ScannedEntryPoint> = Vec::new();
+    let mut has_mesh_ep = false;
+    let mut calls: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut builtin_vars: HashMap<u32, WaveIntrinsic> = HashMap::new();
+    let mut mesh_modes: HashMap<u32, MeshExecModes> = HashMap::new();
     let mut raw_uses: Vec<(u32, WaveIntrinsic, Option<u16>)> = Vec::new();
     let mut mesh_ops: HashMap<u32, (bool, bool)> = HashMap::new();
     let mut report = WaveUsageReport::default();
     let mut current_function = None;
 
-    for inst in &instructions {
-        let opcode = inst_opcode(inst);
+    // Single pass directly over the SPIR-V word stream: validates framing, builds the call graph,
+    // collects entry points, execution modes, subgroup built-in decorations, and wave/mesh uses.
+    let mut offset = SPIRV_HEADER_WORDS;
+    while offset < words.len() {
+        let header = words[offset];
+        let word_count = (header >> 16) as usize;
+        let opcode = (header & 0xffff) as u16;
+        if word_count == 0 {
+            return Err(SpirvStreamError::InvalidWordCount {
+                word_offset: offset,
+                opcode,
+            });
+        }
+        let end = offset.saturating_add(word_count);
+        if end > words.len() {
+            return Err(SpirvStreamError::TruncatedInstruction {
+                word_offset: offset,
+                opcode,
+                declared_words: word_count,
+                available_words: words.len() - offset,
+            });
+        }
+        let inst = &words[offset..end];
+        offset = end;
+
         match opcode {
+            OP_ENTRY_POINT if inst.len() >= 4 => {
+                let (name, _) = decode_literal_string(&inst[3..]);
+                let stage = WaveShaderStage::from_execution_model(inst[1]);
+                if matches!(stage, WaveShaderStage::Mesh | WaveShaderStage::Task) {
+                    has_mesh_ep = true;
+                }
+                entry_points.push(ScannedEntryPoint {
+                    stage,
+                    function: inst[2],
+                    name,
+                });
+            }
             OP_EXECUTION_MODE if inst.len() >= 3 => {
-                exec_modes.entry(inst[1]).or_default().push(inst);
-                if inst[2] == EXEC_MODE_SUBGROUP_SIZE {
-                    report.requested_subgroup_size = inst.get(3).copied();
+                let mode = inst[2];
+                match mode {
+                    EXEC_MODE_SUBGROUP_SIZE => {
+                        report.requested_subgroup_size = inst.get(3).copied();
+                    }
+                    EXEC_MODE_OUTPUT_VERTICES => {
+                        mesh_modes.entry(inst[1]).or_default().max_vertices = inst.get(3).copied();
+                    }
+                    EXEC_MODE_OUTPUT_PRIMITIVES_EXT => {
+                        mesh_modes.entry(inst[1]).or_default().max_primitives =
+                            inst.get(3).copied();
+                    }
+                    EXEC_MODE_OUTPUT_POINTS => {
+                        mesh_modes.entry(inst[1]).or_default().topology =
+                            Some(MeshTopology::Points);
+                    }
+                    EXEC_MODE_OUTPUT_LINES_EXT => {
+                        mesh_modes.entry(inst[1]).or_default().topology = Some(MeshTopology::Lines);
+                    }
+                    EXEC_MODE_OUTPUT_TRIANGLES_EXT => {
+                        mesh_modes.entry(inst[1]).or_default().topology =
+                            Some(MeshTopology::Triangles);
+                    }
+                    EXEC_MODE_LOCAL_SIZE if inst.len() >= 6 => {
+                        mesh_modes.entry(inst[1]).or_default().workgroup_size =
+                            Some([inst[3], inst[4], inst[5]]);
+                    }
+                    _ => {}
                 }
             }
             OP_DECORATE if inst.len() >= 4 && inst[2] == DECORATION_BUILTIN => {
-                builtin_vars.insert(inst[1], inst[3]);
+                if let Some(intrinsic) = builtin_intrinsic(inst[3]) {
+                    builtin_vars.insert(inst[1], intrinsic);
+                }
             }
             OP_VARIABLE
                 if inst.len() >= 4 && inst[3] == STORAGE_CLASS_TASK_PAYLOAD_WORKGROUP_EXT =>
@@ -524,100 +732,203 @@ pub fn scan_wave_usage_spirv(words: &[u32]) -> Result<WaveUsageReport, SpirvStre
             }
             OP_FUNCTION if inst.len() >= 3 => current_function = Some(inst[2]),
             OP_FUNCTION_END => current_function = None,
-            _ => {}
-        }
-        let Some(function) = current_function else {
-            continue;
-        };
-        if opcode == OP_LOAD && inst.len() >= 4 {
-            if let Some(intrinsic) = builtin_vars
-                .get(&inst[3])
-                .copied()
-                .and_then(builtin_intrinsic)
-            {
-                raw_uses.push((function, intrinsic, None));
-            }
-        } else if opcode == OP_SET_MESH_OUTPUTS_EXT {
-            mesh_ops.entry(function).or_default().0 = true;
-        } else if opcode == OP_EMIT_MESH_TASKS_EXT {
-            mesh_ops.entry(function).or_default().1 = true;
-        } else if let Some(intrinsic) = classify_wave_instruction(inst) {
-            raw_uses.push((function, intrinsic, Some(opcode)));
-        }
-    }
-
-    let reach: Vec<BTreeSet<u32>> = graph
-        .entry_points
-        .iter()
-        .map(|ep| graph.reachable_from(ep.function))
-        .collect();
-
-    let mut aggregated: BTreeMap<(WaveIntrinsic, Option<u16>), (usize, BTreeSet<usize>)> =
-        BTreeMap::new();
-    for (function, intrinsic, opcode) in raw_uses {
-        let entry = aggregated.entry((intrinsic, opcode)).or_default();
-        entry.0 += 1;
-        for (index, reached) in reach.iter().enumerate() {
-            if reached.contains(&function) {
-                entry.1.insert(index);
-            }
-        }
-    }
-    for ((intrinsic, opcode), (occurrences, eps)) in aggregated {
-        let stages: BTreeSet<WaveShaderStage> = eps
-            .iter()
-            .map(|&i| WaveShaderStage::from_execution_model(graph.entry_points[i].model))
-            .collect();
-        report.uses.push(WaveUse {
-            intrinsic,
-            spirv_opcode: opcode,
-            occurrences,
-            entry_points: eps
-                .iter()
-                .map(|&i| graph.entry_points[i].name.clone())
-                .collect(),
-            stages: stages.into_iter().collect(),
-            naga_front_end: naga_spv_front_end_supports(intrinsic, opcode),
-            canonicalizable: canonicalization_supports(intrinsic, opcode),
-        });
-    }
-
-    for (index, ep) in graph.entry_points.iter().enumerate() {
-        let stage = WaveShaderStage::from_execution_model(ep.model);
-        if !matches!(stage, WaveShaderStage::Mesh | WaveShaderStage::Task) {
-            continue;
-        }
-        let mut usage = MeshUsage {
-            entry_point: ep.name.clone(),
-            stage,
-            max_vertices: None,
-            max_primitives: None,
-            topology: None,
-            workgroup_size: None,
-            sets_mesh_outputs: false,
-            emits_mesh_tasks: false,
-        };
-        for mode in exec_modes.get(&ep.function).into_iter().flatten() {
-            match mode[2] {
-                EXEC_MODE_OUTPUT_VERTICES => usage.max_vertices = mode.get(3).copied(),
-                EXEC_MODE_OUTPUT_PRIMITIVES_EXT => usage.max_primitives = mode.get(3).copied(),
-                EXEC_MODE_OUTPUT_POINTS => usage.topology = Some(MeshTopology::Points),
-                EXEC_MODE_OUTPUT_LINES_EXT => usage.topology = Some(MeshTopology::Lines),
-                EXEC_MODE_OUTPUT_TRIANGLES_EXT => usage.topology = Some(MeshTopology::Triangles),
-                EXEC_MODE_LOCAL_SIZE if mode.len() >= 6 => {
-                    usage.workgroup_size = Some([mode[3], mode[4], mode[5]]);
+            OP_FUNCTION_CALL if inst.len() >= 4 => {
+                if let Some(caller) = current_function {
+                    calls.entry(caller).or_default().push(inst[3]);
                 }
-                _ => {}
+            }
+            OP_LOAD if inst.len() >= 4 => {
+                if let Some(function) = current_function
+                    && !builtin_vars.is_empty()
+                    && let Some(&intrinsic) = builtin_vars.get(&inst[3])
+                {
+                    raw_uses.push((function, intrinsic, None));
+                }
+            }
+            OP_SET_MESH_OUTPUTS_EXT => {
+                if let Some(function) = current_function {
+                    mesh_ops.entry(function).or_default().0 = true;
+                }
+            }
+            OP_EMIT_MESH_TASKS_EXT => {
+                if let Some(function) = current_function {
+                    mesh_ops.entry(function).or_default().1 = true;
+                }
+            }
+            _ => {
+                if let Some(function) = current_function
+                    && let Some(intrinsic) = classify_wave_instruction(inst)
+                {
+                    raw_uses.push((function, intrinsic, Some(opcode)));
+                }
             }
         }
-        for function in &reach[index] {
-            if let Some(&(sets, emits)) = mesh_ops.get(function) {
-                usage.sets_mesh_outputs |= sets;
-                usage.emits_mesh_tasks |= emits;
+    }
+
+    // Fast path: wave-free and mesh-free modules skip reachability construction entirely.
+    if raw_uses.is_empty() && !has_mesh_ep {
+        return Ok(report);
+    }
+
+    // Build per-entry-point reachability only when helper function calls exist.
+    let reach: Vec<HashSet<u32>> = if calls.is_empty() {
+        Vec::new()
+    } else {
+        let mut pending = Vec::new();
+        entry_points
+            .iter()
+            .map(|ep| {
+                let mut seen = HashSet::new();
+                pending.push(ep.function);
+                while let Some(function) = pending.pop() {
+                    if seen.insert(function)
+                        && let Some(callees) = calls.get(&function)
+                    {
+                        pending.extend(callees.iter().copied());
+                    }
+                }
+                seen
+            })
+            .collect()
+    };
+
+    if !raw_uses.is_empty() {
+        let mut aggregated: BTreeMap<(WaveIntrinsic, Option<u16>), (usize, EpIndexSet)> =
+            BTreeMap::new();
+        for (function, intrinsic, opcode) in raw_uses {
+            let entry = aggregated.entry((intrinsic, opcode)).or_default();
+            entry.0 += 1;
+            if calls.is_empty() {
+                for (index, ep) in entry_points.iter().enumerate() {
+                    if ep.function == function {
+                        entry.1.insert(index);
+                    }
+                }
+            } else {
+                for (index, reached) in reach.iter().enumerate() {
+                    if reached.contains(&function) {
+                        entry.1.insert(index);
+                    }
+                }
             }
         }
-        report.mesh.push(usage);
+        report.uses.reserve(aggregated.len());
+        for ((intrinsic, opcode), (occurrences, eps)) in aggregated {
+            let (ep_names, stages) = eps.collect_eps_and_stages(&entry_points);
+            report.uses.push(WaveUse {
+                intrinsic,
+                spirv_opcode: opcode,
+                occurrences,
+                entry_points: ep_names,
+                stages,
+                naga_front_end: naga_spv_front_end_supports(intrinsic, opcode),
+                canonicalizable: canonicalization_supports(intrinsic, opcode),
+            });
+        }
+    }
+
+    if has_mesh_ep {
+        for (index, ep) in entry_points.iter().enumerate() {
+            if !matches!(ep.stage, WaveShaderStage::Mesh | WaveShaderStage::Task) {
+                continue;
+            }
+            let modes = mesh_modes.get(&ep.function).copied().unwrap_or_default();
+            let mut usage = MeshUsage {
+                entry_point: ep.name.clone(),
+                stage: ep.stage,
+                max_vertices: modes.max_vertices,
+                max_primitives: modes.max_primitives,
+                topology: modes.topology,
+                workgroup_size: modes.workgroup_size,
+                sets_mesh_outputs: false,
+                emits_mesh_tasks: false,
+            };
+            if calls.is_empty() {
+                if let Some(&(sets, emits)) = mesh_ops.get(&ep.function) {
+                    usage.sets_mesh_outputs = sets;
+                    usage.emits_mesh_tasks = emits;
+                }
+            } else {
+                for function in &reach[index] {
+                    if let Some(&(sets, emits)) = mesh_ops.get(function) {
+                        usage.sets_mesh_outputs |= sets;
+                        usage.emits_mesh_tasks |= emits;
+                    }
+                }
+            }
+            report.mesh.push(usage);
+        }
     }
 
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_literal_string(s: &str) -> Vec<u32> {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        while !bytes.len().is_multiple_of(4) {
+            bytes.push(0);
+        }
+        bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect()
+    }
+
+    #[test]
+    fn decode_literal_string_handles_empty_aligned_unaligned_and_unterminated() {
+        assert_eq!(decode_literal_string(&[0]), (String::new(), 1));
+        let main_words = encode_literal_string("main");
+        assert_eq!(decode_literal_string(&main_words), ("main".to_string(), 2));
+        let abc_words = encode_literal_string("abc");
+        assert_eq!(decode_literal_string(&abc_words), ("abc".to_string(), 1));
+        // Unterminated fallback consumes all operand words.
+        let unterminated = [u32::from_le_bytes(*b"ABCD")];
+        assert_eq!(decode_literal_string(&unterminated), ("ABCD".to_string(), 1));
+        // Invalid UTF-8 falls back to lossy decoding without panicking.
+        let bad_utf8 = [u32::from_le_bytes([0xff, 0xfe, 0x00, 0x00])];
+        let (decoded, consumed) = decode_literal_string(&bad_utf8);
+        assert_eq!(consumed, 1);
+        assert_eq!(decoded, "\u{fffd}\u{fffd}");
+    }
+
+    #[test]
+    fn single_pass_scan_handles_cyclic_calls_and_over_64_entry_points() {
+        let mut words = vec![SPIRV_MAGIC, 0x0001_0500, 0, 200, 0];
+        // Declare 66 compute entry points sharing helper function %100 which uses Elect + calls itself.
+        for ep_idx in 0..66u32 {
+            let fn_id = 10 + ep_idx;
+            let mut ops = vec![EXEC_MODEL_GL_COMPUTE, fn_id];
+            ops.extend(encode_literal_string(&format!("ep_{ep_idx:02}")));
+            words.extend(make_inst(OP_ENTRY_POINT, &ops));
+        }
+        for ep_idx in 0..66u32 {
+            let fn_id = 10 + ep_idx;
+            words.extend(make_inst(OP_FUNCTION, &[1, fn_id, 0, 2]));
+            words.extend(make_inst(OP_FUNCTION_CALL, &[1, 150 + ep_idx, 100]));
+            words.extend(make_inst(OP_FUNCTION_END, &[]));
+        }
+        // Helper %100 with self-cycle + OpGroupNonUniformElect.
+        words.extend(make_inst(OP_FUNCTION, &[1, 100, 0, 2]));
+        words.extend(make_inst(OP_FUNCTION_CALL, &[1, 199, 100]));
+        words.extend(make_inst(OP_GROUP_NON_UNIFORM_ELECT, &[3, 198, 3]));
+        words.extend(make_inst(OP_FUNCTION_END, &[]));
+
+        let report = scan_wave_usage_spirv(&words).expect("valid spirv");
+        assert_eq!(report.uses.len(), 1);
+        assert_eq!(report.uses[0].intrinsic, WaveIntrinsic::IsFirstLane);
+        assert_eq!(report.uses[0].entry_points.len(), 66);
+        assert_eq!(report.uses[0].entry_points[0], "ep_00");
+        assert_eq!(report.uses[0].entry_points[65], "ep_65");
+        assert_eq!(report.uses[0].stages, vec![WaveShaderStage::Compute]);
+
+        let audit = report.to_compat_audit();
+        assert_eq!(audit.warning_count(), 1);
+        assert!(audit.issues[0].message.contains("ep_00"));
+        assert!(audit.issues[0].message.contains("ep_65"));
+    }
 }

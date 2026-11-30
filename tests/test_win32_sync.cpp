@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -7,9 +8,11 @@
 #include <deque>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 #include <vector>
 
+#include "os/host_sleep.h"
 #include "os/win32_compat.h"
 #include "os/win32_kernel.h"
 #include "os/win32_sync.h"
@@ -2074,14 +2077,110 @@ void test_job_counter_wait_pattern_stress() {
     CHECK(CloseHandle(jobs) && CloseHandle(done));
 }
 
+// ---------------------------------------------------------------------------
+// Timer precision and signal -> wake latency (the paced loops of a loading screen)
+// ---------------------------------------------------------------------------
+
+double median_ms(std::vector<double> samples) {
+    std::sort(samples.begin(), samples.end());
+    return samples[samples.size() / 2];
+}
+
+// A guest Sleep(1) poll must not stretch to the 15.6 ms host timer tick. Bounds are loose (shared
+// CI runners); the regression they catch is an order of magnitude.
+void test_sleep_precision() {
+    playgta6::os::host_sleep::raise_timer_resolution();
+    std::vector<double> took;
+    for (int i = 0; i < 25; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        pg6_win32_sleep(1);
+        took.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    CHECK(*std::min_element(took.begin(), took.end()) >= 1.0);  // never early
+    CHECK(median_ms(took) < 6.0);
+}
+
+// A waiter parked on an event (past the spin phase) runs again soon after SetEvent, and a timed
+// wait that times out is not stretched to a timer tick either.
+void test_wake_latency() {
+    playgta6::os::host_sleep::raise_timer_resolution();
+    const Handle ev = CreateEventW(nullptr, false, false, nullptr);
+    const Handle back = CreateEventW(nullptr, false, false, nullptr);
+    std::atomic<int64_t> signaled_ns{0};
+    std::vector<double> latency;
+    std::thread waiter([&]() {
+        for (int i = 0; i < 20; ++i) {
+            if (WaitForSingleObject(ev, kLongWait) != WAIT_OBJECT_0) {
+                break;
+            }
+            const int64_t now = std::chrono::steady_clock::now().time_since_epoch().count();
+            latency.push_back(static_cast<double>(now - signaled_ns.load()) / 1e6);
+            SetEvent(back);
+        }
+    });
+    for (int i = 0; i < 20; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));  // let the waiter park
+        signaled_ns.store(std::chrono::steady_clock::now().time_since_epoch().count());
+        CHECK(SetEvent(ev));
+        CHECK(WaitForSingleObject(back, kLongWait) == WAIT_OBJECT_0);
+    }
+    waiter.join();
+    CHECK(latency.size() == 20);
+    if (!latency.empty()) {
+        CHECK(median_ms(latency) < 2.0);
+    }
+
+    std::vector<double> timed;
+    for (int i = 0; i < 15; ++i) {
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(WaitForSingleObject(ev, 2) == WAIT_TIMEOUT);
+        timed.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+    }
+    CHECK(*std::min_element(timed.begin(), timed.end()) >= 2.0);
+    CHECK(median_ms(timed) < 7.0);
+    CHECK(CloseHandle(ev));
+    CHECK(CloseHandle(back));
+}
+
+// PG6_WAIT_PROFILE (enabled in main): sleeps report their request and overshoot, parked waits
+// their signal -> wake latency; each report starts a new window.
+void test_wait_profile() {
+    CHECK(wait_profile_enabled());
+    (void)wait_profile_take_report();
+    for (int i = 0; i < 3; ++i) {
+        pg6_win32_sleep(2);
+    }
+    const Handle ev = CreateEventW(nullptr, false, false, nullptr);
+    std::thread waiter([&]() { CHECK(WaitForSingleObject(ev, kLongWait) == WAIT_OBJECT_0); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    CHECK(SetEvent(ev));
+    waiter.join();
+    CHECK(WaitForSingleObject(ev, 1) == WAIT_TIMEOUT);
+    const std::string report = wait_profile_take_report();
+    CHECK(report.find("[wait-profile] window") == 0);
+    CHECK(report.find("sleep site=0x0 signaler=0x0 calls=3 ") != std::string::npos);
+    CHECK(report.find("requested_avg=2.000 ms") != std::string::npos);
+    CHECK(report.find("parked=1 wake_avg=") != std::string::npos);
+    CHECK(report.find("timeouts=1") != std::string::npos);
+    CHECK(wait_profile_take_report().find(", 0 sites") != std::string::npos);
+    CHECK(CloseHandle(ev));
+}
+
 int main() {
 #if defined(_WIN32)
     _putenv_s("PG6_EVENT_TRACE", "1");
     _putenv_s("PG6_EVENT_TRACE_HANDLES", "0x7ffff001,0x7ffff002");
+    _putenv_s("PG6_WAIT_PROFILE", "1");
+    _putenv_s("PG6_WAIT_PROFILE_MS", "3600000");
 #else
     setenv("PG6_EVENT_TRACE", "1", 1);
     setenv("PG6_EVENT_TRACE_HANDLES", "0x7ffff001,0x7ffff002", 1);
+    setenv("PG6_WAIT_PROFILE", "1", 1);
+    setenv("PG6_WAIT_PROFILE_MS", "3600000", 1);
 #endif
+    test_wait_profile();
+    test_sleep_precision();
+    test_wake_latency();
     test_event_trace_selection();
     test_critical_section_guest_storage();
     test_cs_owning_thread_lock_count_and_recursive_cv();

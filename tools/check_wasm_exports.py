@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import importlib.util
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, BinaryIO, Sequence
 
 ABI_VERSION = 1
 WASM_MAGIC = b"\x00asm"
@@ -119,12 +120,79 @@ IMPORT_EXPORT_KINDS: dict[int, str] = {
 
 KIND_TO_CODE: dict[str, int] = {name: code for code, name in IMPORT_EXPORT_KINDS.items()}
 
+_U32_STRUCT = struct.Struct("<I")
+
 _UNC_BS_PATH_RE = re.compile(r"\\\\[^\s\"'<>|,;()\[\]]+")
 _UNC_FS_PATH_RE = re.compile(r"(?<!:)//[^\s\"'<>|,;()\[\]]+")
 _WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|,;()\[\]]*")
 _POSIX_PATH_RE = re.compile(
     r"/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes|proc|run|srv)/[^\s\"'<>|,;()\[\]]*"
 )
+
+_SANITIZE_CACHE_KEY: tuple[str, ...] | None = None
+_SANITIZE_HOME_PATTERNS: tuple[re.Pattern[str], ...] = ()
+_SANITIZE_USER_PATTERNS: tuple[re.Pattern[str], ...] = ()
+_WASM_SCAN_MOD: Any = None
+
+
+def _load_wasm_section_scan() -> Any:
+    """Load sibling `tools/wasm_section_scan.py` without requiring `tools/` on `sys.path`."""
+    global _WASM_SCAN_MOD
+    if _WASM_SCAN_MOD is not None:
+        return _WASM_SCAN_MOD
+    for key in ("wasm_section_scan", "tools.wasm_section_scan", "_playgta6_wasm_section_scan"):
+        existing = sys.modules.get(key)
+        if existing is not None:
+            _WASM_SCAN_MOD = existing
+            return existing
+    path = Path(__file__).resolve().parent / "wasm_section_scan.py"
+    spec = importlib.util.spec_from_file_location("_playgta6_wasm_section_scan", path)
+    if spec is None or spec.loader is None:
+        raise ImportError("failed to load tools/wasm_section_scan.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["_playgta6_wasm_section_scan"] = module
+    try:
+        spec.loader.exec_module(module)
+    except Exception:
+        sys.modules.pop("_playgta6_wasm_section_scan", None)
+        raise
+    _WASM_SCAN_MOD = module
+    return module
+
+
+def _sanitize_env_key() -> tuple[str, ...]:
+    return (
+        os.environ.get("USERNAME", ""),
+        os.environ.get("USER", ""),
+        os.environ.get("LOGNAME", ""),
+        os.environ.get("HOME", ""),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("HOMEDRIVE", ""),
+        os.environ.get("HOMEPATH", ""),
+    )
+
+
+def _get_sanitize_patterns() -> tuple[tuple[re.Pattern[str], ...], tuple[re.Pattern[str], ...]]:
+    global _SANITIZE_CACHE_KEY, _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
+    env_key = _sanitize_env_key()
+    if env_key != _SANITIZE_CACHE_KEY:
+        _SANITIZE_HOME_PATTERNS = tuple(
+            re.compile(
+                rf"{re.escape(home_str)}(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
+                re.IGNORECASE,
+            )
+            for home_str in _home_path_variants()
+            if home_str
+        )
+        _SANITIZE_USER_PATTERNS = tuple(
+            re.compile(
+                rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
+                re.IGNORECASE,
+            )
+            for username in _current_usernames()
+        )
+        _SANITIZE_CACHE_KEY = env_key
+    return _SANITIZE_HOME_PATTERNS, _SANITIZE_USER_PATTERNS
 
 
 def _current_usernames() -> list[str]:
@@ -170,25 +238,16 @@ def sanitize_text(raw: str | None) -> str:
     if raw is None:
         return ""
     text = str(raw)
-    for home_str in _home_path_variants():
-        if home_str:
-            text = re.sub(
-                rf"{re.escape(home_str)}(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
-                "<path>",
-                text,
-                flags=re.IGNORECASE,
-            )
+    home_patterns, user_patterns = _get_sanitize_patterns()
+    for home_pattern in home_patterns:
+        text = home_pattern.sub("<path>", text)
     text = _UNC_BS_PATH_RE.sub("<path>", text)
     text = text.replace("\\", "/")
     text = _WINDOWS_PATH_RE.sub("<path>", text)
     text = _UNC_FS_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
-    for username in _current_usernames():
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        text = pattern.sub("<user>", text)
+    for user_pattern in user_patterns:
+        text = user_pattern.sub("<user>", text)
     return text
 
 
@@ -450,20 +509,28 @@ class WasmModule:
 class _BinaryReader:
     """Bounds-checked cursor over a slice of a WebAssembly binary."""
 
-    __slots__ = ("_buf", "_pos", "_end")
+    __slots__ = ("_buf", "_pos", "_end", "_base_offset")
 
-    def __init__(self, data: bytes | bytearray | memoryview, start: int = 0, end: int | None = None) -> None:
+    def __init__(
+        self,
+        data: bytes | bytearray | memoryview,
+        start: int = 0,
+        end: int | None = None,
+        *,
+        base_offset: int = 0,
+    ) -> None:
         self._buf = memoryview(data)
         self._pos = start
         self._end = len(self._buf) if end is None else end
+        self._base_offset = base_offset
 
     @property
     def pos(self) -> int:
-        return self._pos
+        return self._base_offset + self._pos
 
     @property
     def end(self) -> int:
-        return self._end
+        return self._base_offset + self._end
 
     @property
     def remaining(self) -> int:
@@ -473,47 +540,66 @@ class _BinaryReader:
         if length < 0 or self._pos + length > self._end:
             raise WasmParseError(
                 f"truncated {context}: need {length} bytes, only {self.remaining} available",
-                offset=self._pos,
+                offset=self.pos,
             )
         start = self._pos
         self._pos += length
-        return _BinaryReader(self._buf, start, start + length)
+        return _BinaryReader(
+            self._buf, start, start + length, base_offset=self._base_offset
+        )
 
     def read_bytes(self, count: int, *, context: str = "data") -> bytes:
         if count < 0 or self._pos + count > self._end:
             raise WasmParseError(
                 f"unexpected EOF reading {context}: need {count} bytes, only {self.remaining} available",
-                offset=self._pos,
+                offset=self.pos,
             )
         start = self._pos
         self._pos += count
         return bytes(self._buf[start : self._pos])
 
     def read_u8(self, *, context: str = "byte") -> int:
-        if self._pos >= self._end:
-            raise WasmParseError(f"unexpected EOF reading {context}", offset=self._pos)
-        value = self._buf[self._pos]
-        self._pos += 1
+        pos = self._pos
+        if pos >= self._end:
+            raise WasmParseError(f"unexpected EOF reading {context}", offset=self.pos)
+        value = self._buf[pos]
+        self._pos = pos + 1
         return value
 
     def read_uleb128(self, *, max_bits: int, context: str = "u32") -> int:
-        start_offset = self._pos
-        result = 0
-        shift = 0
-        max_bytes = (max_bits + 6) // 7
+        buf = self._buf
+        pos = self._pos
+        end = self._end
+        start_offset = self._base_offset + pos
+        if pos >= end:
+            raise WasmParseError(
+                f"unexpected EOF while decoding LEB128 {context}",
+                offset=start_offset,
+            )
+        byte = buf[pos]
+        pos += 1
+        if byte < 0x80:
+            self._pos = pos
+            return byte
 
-        for byte_index in range(max_bytes):
-            if self._pos >= self._end:
+        result = byte & 0x7F
+        shift = 7
+        max_bytes = (max_bits + 6) // 7
+        last_allowed = max_bytes - 1
+
+        for byte_index in range(1, max_bytes):
+            if pos >= end:
+                self._pos = pos
                 raise WasmParseError(
                     f"unexpected EOF while decoding LEB128 {context}",
                     offset=start_offset,
                 )
-            byte = self._buf[self._pos]
-            self._pos += 1
+            byte = buf[pos]
+            pos += 1
 
-            is_last_allowed = byte_index == max_bytes - 1
-            if is_last_allowed:
+            if byte_index == last_allowed:
                 if byte & 0x80:
+                    self._pos = pos
                     raise WasmParseError(
                         f"overlong LEB128 {context} (exceeds {max_bytes} bytes)",
                         offset=start_offset,
@@ -521,6 +607,7 @@ class _BinaryReader:
                 remaining_bits = max_bits - shift
                 overflow_mask = ~((1 << remaining_bits) - 1) & 0x7F
                 if byte & overflow_mask:
+                    self._pos = pos
                     raise WasmParseError(
                         f"LEB128 {context} overflows {max_bits} bits",
                         offset=start_offset,
@@ -528,28 +615,35 @@ class _BinaryReader:
 
             result |= (byte & 0x7F) << shift
             if (byte & 0x80) == 0:
+                self._pos = pos
                 return result
             shift += 7
 
+        self._pos = pos
         raise WasmParseError(f"overlong LEB128 {context}", offset=start_offset)
 
     def read_sleb128(self, *, max_bits: int, context: str = "s33") -> int:
-        start_offset = self._pos
+        buf = self._buf
+        pos = self._pos
+        end = self._end
+        start_offset = self._base_offset + pos
         result = 0
         shift = 0
         max_bytes = (max_bits + 6) // 7
+        last_allowed = max_bytes - 1
 
         for byte_index in range(max_bytes):
-            if self._pos >= self._end:
+            if pos >= end:
+                self._pos = pos
                 raise WasmParseError(
                     f"unexpected EOF while decoding signed LEB128 {context}",
                     offset=start_offset,
                 )
-            byte = self._buf[self._pos]
-            self._pos += 1
+            byte = buf[pos]
+            pos += 1
 
-            is_last_allowed = byte_index == max_bytes - 1
-            if is_last_allowed and (byte & 0x80):
+            if byte_index == last_allowed and (byte & 0x80):
+                self._pos = pos
                 raise WasmParseError(
                     f"overlong signed LEB128 {context}",
                     offset=start_offset,
@@ -558,12 +652,14 @@ class _BinaryReader:
             result |= (byte & 0x7F) << shift
             shift += 7
             if (byte & 0x80) == 0:
+                self._pos = pos
                 if shift < max_bits and (byte & 0x40):
                     result |= -(1 << shift)
                 elif byte & 0x40:
                     result -= 1 << shift
                 return result
 
+        self._pos = pos
         raise WasmParseError(f"overlong signed LEB128 {context}", offset=start_offset)
 
     def read_u32(self, *, context: str = "u32") -> int:
@@ -573,7 +669,7 @@ class _BinaryReader:
         return self.read_uleb128(max_bits=64, context=context)
 
     def read_name(self, *, context: str = "UTF-8 name") -> str:
-        start_offset = self._pos
+        start_offset = self.pos
         length = self.read_u32(context=f"{context} length")
         raw = self.read_bytes(length, context=context)
         try:
@@ -585,7 +681,7 @@ class _BinaryReader:
             ) from exc
 
     def read_valtype(self, *, context: str = "valtype") -> str:
-        start_offset = self._pos
+        start_offset = self.pos
         code = self.read_u8(context=context)
         if code in VALTYPE_NAMES:
             return VALTYPE_NAMES[code]
@@ -600,7 +696,7 @@ class _BinaryReader:
         raise WasmParseError(f"unknown {context} byte 0x{code:02x}", offset=start_offset)
 
     def read_reftype(self, *, context: str = "reftype") -> str:
-        start_offset = self._pos
+        start_offset = self.pos
         if self._pos >= self._end:
             raise WasmParseError(f"unexpected EOF reading {context}", offset=start_offset)
         peek = self._buf[self._pos]
@@ -615,7 +711,7 @@ class _BinaryReader:
         module: str | None = None,
         name: str | None = None,
     ) -> MemoryLimits:
-        start_offset = self._pos
+        start_offset = self.pos
         flags = self.read_u8(context="memory limits flags")
         if flags & ~MEMORY_FLAGS_KNOWN_MASK:
             raise WasmParseError(
@@ -647,7 +743,7 @@ class _BinaryReader:
 
     def read_table_limits(self) -> TableLimits:
         elem_type = self.read_reftype(context="table element type")
-        start_offset = self._pos
+        start_offset = self.pos
         flags = self.read_u8(context="table limits flags")
         if flags & ~TABLE_FLAGS_KNOWN_MASK:
             raise WasmParseError(
@@ -845,6 +941,33 @@ def _try_parse_target_features(reader: _BinaryReader) -> list[str]:
         return []
 
 
+def _resolve_imports(
+    types: Sequence[FuncType], raw_imports: Sequence[WasmImport]
+) -> tuple[WasmImport, ...]:
+    """Resolve function/tag import signatures against the Type section."""
+    type_count = len(types)
+    resolved: list[WasmImport] = []
+    for imp in raw_imports:
+        if imp.kind in ("func", "tag") and imp.type_index is not None:
+            resolved_type = types[imp.type_index] if 0 <= imp.type_index < type_count else None
+            resolved.append(
+                WasmImport(
+                    module=imp.module,
+                    name=imp.name,
+                    kind=imp.kind,
+                    type_index=imp.type_index,
+                    func_type=resolved_type,
+                    memory=imp.memory,
+                    table=imp.table,
+                    global_type=imp.global_type,
+                    tag_attribute=imp.tag_attribute,
+                )
+            )
+        else:
+            resolved.append(imp)
+    return tuple(resolved)
+
+
 def parse_wasm_module(data: bytes | bytearray | memoryview) -> WasmModule:
     """Parse a binary WebAssembly module without external tools.
 
@@ -869,7 +992,7 @@ def parse_wasm_module(data: bytes | bytearray | memoryview) -> WasmModule:
             offset=0,
         )
 
-    (version,) = struct.unpack("<I", reader.read_bytes(4, context="Wasm version"))
+    (version,) = _U32_STRUCT.unpack_from(reader.read_bytes(4, context="Wasm version"), 0)
     if version != WASM_VERSION:
         raise WasmParseError(
             f"unsupported Wasm version {version} (expected {WASM_VERSION})",
@@ -924,32 +1047,11 @@ def parse_wasm_module(data: bytes | bytearray | memoryview) -> WasmModule:
             )
         )
 
-    # Resolve function/tag import signatures against the Type section.
-    resolved_imports: list[WasmImport] = []
-    for imp in raw_imports:
-        if imp.kind in ("func", "tag") and imp.type_index is not None:
-            resolved_type = types[imp.type_index] if 0 <= imp.type_index < len(types) else None
-            resolved_imports.append(
-                WasmImport(
-                    module=imp.module,
-                    name=imp.name,
-                    kind=imp.kind,
-                    type_index=imp.type_index,
-                    func_type=resolved_type,
-                    memory=imp.memory,
-                    table=imp.table,
-                    global_type=imp.global_type,
-                    tag_attribute=imp.tag_attribute,
-                )
-            )
-        else:
-            resolved_imports.append(imp)
-
     return WasmModule(
         version=version,
         byte_size=total_len,
         types=tuple(types),
-        imports=tuple(resolved_imports),
+        imports=_resolve_imports(types, raw_imports),
         function_type_indices=tuple(func_type_indices),
         memories=tuple(memories),
         exports=tuple(exports),
@@ -957,6 +1059,121 @@ def parse_wasm_module(data: bytes | bytearray | memoryview) -> WasmModule:
         target_features=tuple(target_features),
         sections=tuple(sections),
     )
+
+
+def parse_wasm_stream(fh: BinaryIO, *, byte_size: int | None = None) -> WasmModule:
+    """Parse a WebAssembly binary from a seekable binary stream in O(1) RAM.
+
+    Seeks directly past `CODE`, `DATA`, `ELEMENT`, `GLOBAL`, `TABLE`, `START`,
+    `DATA_COUNT`, `TAG`, and non-`target_features` custom sections without
+    reading their payload bytes into memory.
+    """
+    if byte_size is None:
+        if fh.seekable():
+            cur = fh.tell()
+            fh.seek(0, os.SEEK_END)
+            byte_size = fh.tell()
+            fh.seek(cur, os.SEEK_SET)
+        else:
+            return parse_wasm_module(fh.read())
+
+    if not fh.seekable():
+        return parse_wasm_module(fh.read())
+
+    scan = _load_wasm_section_scan()
+    version = scan.read_wasm_header_stream(fh, byte_size, error_cls=WasmParseError)
+
+    types: list[FuncType] = []
+    raw_imports: list[WasmImport] = []
+    func_type_indices: list[int] = []
+    memories: list[MemoryLimits] = []
+    exports: list[WasmExport] = []
+    custom_sections: list[str] = []
+    target_features: list[str] = []
+    sections: list[SectionInfo] = []
+
+    for section in scan.iter_wasm_sections_stream(fh, byte_size, error_cls=WasmParseError):
+        sec_id = section.id
+        custom_name: str | None = None
+        if sec_id == SECTION_CUSTOM:
+            custom_name, body_offset, body_len = scan.read_custom_section_name_stream(
+                fh,
+                payload_offset=section.payload_offset,
+                section_size=section.size,
+                error_cls=WasmParseError,
+            )
+            custom_sections.append(custom_name)
+            if custom_name == "target_features":
+                body_raw = scan.read_exact_stream(
+                    fh,
+                    body_len,
+                    offset=body_offset,
+                    context="target_features custom section",
+                    error_cls=WasmParseError,
+                )
+                target_features.extend(
+                    _try_parse_target_features(
+                        _BinaryReader(body_raw, base_offset=body_offset)
+                    )
+                )
+        elif sec_id in (
+            SECTION_TYPE,
+            SECTION_IMPORT,
+            SECTION_FUNCTION,
+            SECTION_MEMORY,
+            SECTION_EXPORT,
+        ):
+            payload = scan.read_exact_stream(
+                fh,
+                section.size,
+                offset=section.payload_offset,
+                context=f"{section.name} section (id={sec_id})",
+                error_cls=WasmParseError,
+            )
+            sec_reader = _BinaryReader(payload, base_offset=section.payload_offset)
+            if sec_id == SECTION_TYPE:
+                types.extend(_parse_type_section(sec_reader))
+            elif sec_id == SECTION_IMPORT:
+                raw_imports.extend(_parse_import_section(sec_reader))
+            elif sec_id == SECTION_FUNCTION:
+                func_type_indices.extend(_parse_function_section(sec_reader))
+            elif sec_id == SECTION_MEMORY:
+                memories.extend(_parse_memory_section(sec_reader))
+            elif sec_id == SECTION_EXPORT:
+                exports.extend(_parse_export_section(sec_reader))
+        # Large non-metadata sections (code, data, element, global, table,
+        # start, data_count, tag) are skipped via fh.seek() by the iterator.
+
+        sections.append(
+            SectionInfo(
+                id=sec_id,
+                name=section.name,
+                offset=section.offset,
+                size=section.size,
+                custom_name=custom_name,
+            )
+        )
+
+    return WasmModule(
+        version=version,
+        byte_size=byte_size,
+        types=tuple(types),
+        imports=_resolve_imports(types, raw_imports),
+        function_type_indices=tuple(func_type_indices),
+        memories=tuple(memories),
+        exports=tuple(exports),
+        custom_sections=tuple(custom_sections),
+        target_features=tuple(target_features),
+        sections=tuple(sections),
+    )
+
+
+def parse_wasm_file(path: str | Path) -> WasmModule:
+    """Stream-parse a `.wasm` file from disk in O(1) RAM without loading CODE/DATA sections."""
+    file_path = Path(path)
+    with file_path.open("rb") as fh:
+        byte_size = int(os.fstat(fh.fileno()).st_size)
+        return parse_wasm_stream(fh, byte_size=byte_size)
 
 
 # ---------------------------------------------------------------------------
@@ -1500,10 +1717,9 @@ def validate_wasm_file(
     require_host_imports: bool = False,
     require_browser_boot: bool = False,
 ) -> ValidationReport:
-    """Read, parse, and validate a `.wasm` file from disk."""
+    """Stream-parse and validate a `.wasm` file from disk in O(1) RAM."""
     file_path = Path(path)
-    data = file_path.read_bytes()
-    module = parse_wasm_module(data)
+    module = parse_wasm_file(file_path)
     return validate_runtime_wasm(
         module,
         require_memory64=require_memory64,
@@ -1941,6 +2157,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.wasm_file == "-":
         raw_bytes = sys.stdin.buffer.read()
         source_label = "<stdin>"
+        byte_size = len(raw_bytes)
+        try:
+            module = parse_wasm_module(raw_bytes)
+        except WasmParseError as exc:
+            err_msg = sanitize_text(str(exc))
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "abi_version": ABI_VERSION,
+                            "byte_size": byte_size,
+                            "parse_error": err_msg,
+                            "offset": exc.offset,
+                            "errors": [err_msg],
+                        },
+                        indent=2,
+                    )
+                )
+            else:
+                print(f"Error: failed to parse {source_label}: {err_msg}", file=sys.stderr)
+            return 1
     else:
         path = Path(args.wasm_file)
         source_label = sanitize_source_label(path)
@@ -1961,8 +2199,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"Error: wasm file not found: {source_label}", file=sys.stderr)
             return 2
+        byte_size = 0
         try:
-            raw_bytes = path.read_bytes()
+            with path.open("rb") as fh:
+                byte_size = int(os.fstat(fh.fileno()).st_size)
+                module = parse_wasm_stream(fh, byte_size=byte_size)
         except OSError as exc:
             err_msg = sanitize_text(
                 f"unable to read wasm file ({exc.strerror or type(exc).__name__})"
@@ -1982,28 +2223,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 print(f"Error: {err_msg}", file=sys.stderr)
             return 2
-
-    try:
-        module = parse_wasm_module(raw_bytes)
-    except WasmParseError as exc:
-        err_msg = sanitize_text(str(exc))
-        if args.as_json:
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "abi_version": ABI_VERSION,
-                        "byte_size": len(raw_bytes),
-                        "parse_error": err_msg,
-                        "offset": exc.offset,
-                        "errors": [err_msg],
-                    },
-                    indent=2,
+        except WasmParseError as exc:
+            err_msg = sanitize_text(str(exc))
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "abi_version": ABI_VERSION,
+                            "byte_size": byte_size,
+                            "parse_error": err_msg,
+                            "offset": exc.offset,
+                            "errors": [err_msg],
+                        },
+                        indent=2,
+                    )
                 )
-            )
-        else:
-            print(f"Error: failed to parse {source_label}: {err_msg}", file=sys.stderr)
-        return 1
+            else:
+                print(f"Error: failed to parse {source_label}: {err_msg}", file=sys.stderr)
+            return 1
 
     report = validate_runtime_wasm(
         module,

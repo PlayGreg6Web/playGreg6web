@@ -39,6 +39,13 @@
         `pressure level must be 'normal', 'moderate', or 'critical', got ${String(level)}`
       );
     }
+    if (
+      level === PRESSURE_LEVEL.NORMAL ||
+      level === PRESSURE_LEVEL.MODERATE ||
+      level === PRESSURE_LEVEL.CRITICAL
+    ) {
+      return level;
+    }
     const normalized = level.trim().toLowerCase();
     if (
       normalized !== PRESSURE_LEVEL.NORMAL &&
@@ -126,6 +133,8 @@
       this._bytesReclaimed = 0;
       this._pressureEvents = 0;
       this._hardLimitEvents = 0;
+      this._lastTrimPoolsTrimmed = 0;
+      this._lastTrimFinalTotal = 0;
       this._destroyed = false;
     }
 
@@ -378,6 +387,8 @@
       const pools = this._pools;
       let currentTotal = initialTotal;
       if (currentTotal <= targetBytes || pools.length === 0) {
+        this._lastTrimPoolsTrimmed = 0;
+        this._lastTrimFinalTotal = currentTotal;
         return 0;
       }
 
@@ -438,6 +449,9 @@
       this._bytesReclaimed += reclaimedTotal;
 
       const finalTotal = this.getTotalBytes();
+      this._lastTrimPoolsTrimmed = poolsTrimmed;
+      this._lastTrimFinalTotal = finalTotal;
+
       if (finalTotal <= this._softLimitBytes) {
         this._level = PRESSURE_LEVEL.NORMAL;
       } else if (finalTotal > this._hardLimitBytes) {
@@ -538,10 +552,9 @@
         };
       }
 
-      const prevTrimCalls = this._countTrimmedPoolsSnapshot();
       const bytesReclaimed = this._trimPoolsToTargetRaw(bytesBefore, targetBytes, effectiveLevel);
-      const bytesAfter = this.getTotalBytes();
-      const poolsTrimmed = this._countTrimmedPoolsDelta(prevTrimCalls);
+      const bytesAfter = this._lastTrimFinalTotal;
+      const poolsTrimmed = this._lastTrimPoolsTrimmed;
 
       return {
         trimmed: bytesReclaimed > 0,
@@ -552,27 +565,6 @@
         targetBytes,
         poolsTrimmed,
       };
-    }
-
-    _countTrimmedPoolsSnapshot() {
-      const pools = this._pools;
-      const snap = new Array(pools.length);
-      for (let i = 0; i < pools.length; i += 1) {
-        snap[i] = pools[i].reclaimedBytes;
-      }
-      return snap;
-    }
-
-    _countTrimmedPoolsDelta(prevReclaimed) {
-      const pools = this._pools;
-      let count = 0;
-      const len = Math.min(pools.length, prevReclaimed.length);
-      for (let i = 0; i < len; i += 1) {
-        if (pools[i].reclaimedBytes > prevReclaimed[i]) {
-          count += 1;
-        }
-      }
-      return count;
     }
 
     /**
@@ -637,10 +629,9 @@
         };
       }
 
-      const prevReclaimed = this._countTrimmedPoolsSnapshot();
       const bytesReclaimed = this._trimPoolsToTargetRaw(bytesBefore, targetBytes, normalized);
-      const bytesAfter = this.getTotalBytes();
-      const poolsTrimmed = this._countTrimmedPoolsDelta(prevReclaimed);
+      const bytesAfter = this._lastTrimFinalTotal;
+      const poolsTrimmed = this._lastTrimPoolsTrimmed;
 
       if (normalized === PRESSURE_LEVEL.NORMAL && bytesAfter <= this._softLimitBytes) {
         this._level = PRESSURE_LEVEL.NORMAL;
@@ -703,6 +694,8 @@
      */
     reset(options) {
       this._level = PRESSURE_LEVEL.NORMAL;
+      this._lastTrimPoolsTrimmed = 0;
+      this._lastTrimFinalTotal = 0;
       if (options && typeof options === 'object' && options.resetCounters === true) {
         this._trimPasses = 0;
         this._bytesReclaimed = 0;
@@ -722,6 +715,8 @@
       this._pools.length = 0;
       this._poolByName.clear();
       this._level = PRESSURE_LEVEL.NORMAL;
+      this._lastTrimPoolsTrimmed = 0;
+      this._lastTrimFinalTotal = 0;
     }
 
     /**

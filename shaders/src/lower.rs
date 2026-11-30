@@ -610,24 +610,37 @@ pub fn lower_pbr_sampling_and_interpolation(module: &mut naga::Module) -> PbrLow
     let mut summary = PbrLoweringSummary::default();
 
     // 1. Normalize `Expression::ImageSample` across helper functions and entry points.
-    let stage_reachability = compute_function_stage_reachability(module).unwrap_or_default();
-    let img_dims = collect_global_image_dims(module);
-
-    let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
-    for h in fn_handles {
-        let non_fragment = stage_reachability
-            .get(&FnRef::Function(h))
-            .is_some_and(|st| st.iter().any(|&s| s != ShaderStage::Fragment));
-        normalize_function_pbr_sampling(
-            &mut module.functions[h],
-            &img_dims,
-            non_fragment,
-            &mut summary,
-        );
-    }
-    for ep in &mut module.entry_points {
-        let non_fragment = ep.stage != ShaderStage::Fragment;
-        normalize_function_pbr_sampling(&mut ep.function, &img_dims, non_fragment, &mut summary);
+    let has_any_image_sample = module.functions.iter().any(|(_, f)| {
+        f.expressions
+            .iter()
+            .any(|(_, e)| matches!(e, Expression::ImageSample { .. }))
+    }) || module.entry_points.iter().any(|ep| {
+        ep.function
+            .expressions
+            .iter()
+            .any(|(_, e)| matches!(e, Expression::ImageSample { .. }))
+    });
+    if has_any_image_sample {
+        let img_dims = collect_global_image_dims(module);
+        if !module.functions.is_empty() {
+            let stage_reachability = compute_function_stage_reachability(module).unwrap_or_default();
+            let fn_handles: Vec<Handle<Function>> = module.functions.iter().map(|(h, _)| h).collect();
+            for h in fn_handles {
+                let non_fragment = stage_reachability
+                    .get(&FnRef::Function(h))
+                    .is_some_and(|st| st.iter().any(|&s| s != ShaderStage::Fragment));
+                normalize_function_pbr_sampling(
+                    &mut module.functions[h],
+                    &img_dims,
+                    non_fragment,
+                    &mut summary,
+                );
+            }
+        }
+        for ep in &mut module.entry_points {
+            let non_fragment = ep.stage != ShaderStage::Fragment;
+            normalize_function_pbr_sampling(&mut ep.function, &img_dims, non_fragment, &mut summary);
+        }
     }
 
     // 2. Normalize inter-stage interpolation qualifiers on vertex outputs and fragment inputs.
@@ -963,19 +976,31 @@ pub fn validate_module_for_lowering(module: &naga::Module) -> Result<(), Lowerin
     }
 
     // 2. Validate constants and overrides type/init handles.
-    for (handle, constant) in module.constants.iter() {
-        let ctx = format!(
-            "constant '{}'",
-            constant.name.as_deref().unwrap_or("<unnamed>")
-        );
-        ensure_type_handle(module, constant.ty, &ctx)?;
-        ensure_global_expr_handle(module, constant.init, &ctx)?;
-        let _ = handle;
+    for (_, constant) in module.constants.iter() {
+        if constant.ty.index() >= module.types.len() {
+            let ctx = format!(
+                "constant '{}'",
+                constant.name.as_deref().unwrap_or("<unnamed>")
+            );
+            ensure_type_handle(module, constant.ty, &ctx)?;
+        }
+        if constant.init.index() >= module.global_expressions.len() {
+            let ctx = format!(
+                "constant '{}'",
+                constant.name.as_deref().unwrap_or("<unnamed>")
+            );
+            ensure_global_expr_handle(module, constant.init, &ctx)?;
+        }
     }
     for (_, ov) in module.overrides.iter() {
-        let ctx = format!("override '{}'", ov.name.as_deref().unwrap_or("<unnamed>"));
-        ensure_type_handle(module, ov.ty, &ctx)?;
-        if let Some(init) = ov.init {
+        if ov.ty.index() >= module.types.len() {
+            let ctx = format!("override '{}'", ov.name.as_deref().unwrap_or("<unnamed>"));
+            ensure_type_handle(module, ov.ty, &ctx)?;
+        }
+        if let Some(init) = ov.init
+            && init.index() >= module.global_expressions.len()
+        {
+            let ctx = format!("override '{}'", ov.name.as_deref().unwrap_or("<unnamed>"));
             ensure_global_expr_handle(module, init, &ctx)?;
         }
     }

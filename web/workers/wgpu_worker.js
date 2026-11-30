@@ -91,8 +91,14 @@ const wgpuDeviceRecoveryMod =
   resolveWgpuSiblingModule('PlayGta6WgpuDeviceRecovery', './wgpu_device_recovery.js') || {};
 const wgpuResourceOpsMod =
   resolveWgpuSiblingModule('PlayGta6WgpuResourceOps', './wgpu_resource_ops.js') || {};
+const textureCopyTranscodeMod =
+  resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+const wgpuDiagnosticsSummaryMod =
+  resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
+const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
+const extractFullRenderStateStats = wgpuDiagnosticsSummaryMod.extractFullRenderStateStats || null;
 
 const {
   WgpuStagingPool,
@@ -1404,6 +1410,8 @@ class WgpuCommandProcessor {
               configureCanvasContextWithCopySrc,
             })
           : null;
+    this._diagnosticsTracker =
+      typeof WgpuDiagnosticsTracker === 'function' ? new WgpuDiagnosticsTracker() : null;
     const ResourceOpsCtor =
       typeof options.WgpuResourceOps === 'function' ? options.WgpuResourceOps : WgpuResourceOps;
     this._resourceOps =
@@ -1440,6 +1448,8 @@ class WgpuCommandProcessor {
               unwrapPackLookupResult,
               lookupFromPackCache,
               resolvePackCacheHasKey,
+              textureCopyTranscodeApi:
+                options.textureCopyTranscodeApi || textureCopyTranscodeMod,
             })
           : null;
     const PassDispatchCtor =
@@ -1942,10 +1952,12 @@ class WgpuCommandProcessor {
     };
     this._copyTextureStats = {
       copied: 0,
+      transcoded: 0,
       noop: 0,
       missing: 0,
       invalid: 0,
     };
+    this._transcodeScratchPool = null;
     this._promote1DTo2D = options.promote1DTo2D !== false;
     this._promoted1DTo2DCount = 0;
 
@@ -4874,7 +4886,7 @@ class WgpuCommandProcessor {
   }
 
   _encodeCopyTextureOnEncoder(encoder, copyParams) {
-    return this._resourceOps.encodeCopyTextureOnEncoder(encoder, copyParams);
+    return this._resourceOps.encodeCopyTextureOnEncoder(encoder, copyParams, this);
   }
 
   _copyTextureFromView(view, payloadOffset, extTextureMetaMap = null) {
@@ -5027,14 +5039,22 @@ class WgpuCommandProcessor {
     return this._passDispatch.coalesceIntermediatePresent(this);
   }
 
-  _executeCommandView(view, startOffset, endOffset, coalescePresents = false, deferFinalPresent = false) {
+  _executeCommandView(
+    view,
+    startOffset,
+    endOffset,
+    coalescePresents = false,
+    deferFinalPresent = false,
+    preScannedPresents = null
+  ) {
     return this._passDispatch.executeCommandView(
       this,
       view,
       startOffset,
       endOffset,
       coalescePresents,
-      deferFinalPresent
+      deferFinalPresent,
+      preScannedPresents
     );
   }
 
@@ -5528,6 +5548,14 @@ class WgpuCommandProcessor {
     if (this._stagingHelper) {
       this._stagingHelper.destroy();
     }
+    if (this._transcodeScratchPool && typeof this._transcodeScratchPool.destroy === 'function') {
+      try {
+        this._transcodeScratchPool.destroy();
+      } catch (_) {
+        // Ignore teardown errors on transcode scratch pool.
+      }
+      this._transcodeScratchPool = null;
+    }
     this._hasPendingGpuDetile = false;
     if (this._gpuDetiler) {
       if (typeof this._gpuDetiler.destroy === 'function') {
@@ -5567,6 +5595,9 @@ class WgpuCommandProcessor {
     this._pendingRangedPipelines.clear();
     this.pipelines.clear();
     this._pipelineMeta.clear();
+    if (this._diagnosticsTracker && typeof this._diagnosticsTracker.reset === 'function') {
+      this._diagnosticsTracker.reset();
+    }
     this._specializedFallbackPipelines.clear();
     this._specializedFallbackBindGroups.clear();
     this._specializedFallbackShaderModules.clear();
@@ -6232,6 +6263,16 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
       0
     ),
   };
+  const renderStateDiagnostics =
+    renderStateTelemetry && typeof extractFullRenderStateStats === 'function'
+      ? extractFullRenderStateStats(renderStateTelemetry)
+      : null;
+  const pipelineDiagnostics =
+    processor &&
+    processor._diagnosticsTracker &&
+    typeof processor._diagnosticsTracker.buildSummary === 'function'
+      ? processor._diagnosticsTracker.buildSummary()
+      : null;
 
   let timestamp;
   if (typeof opts.timestamp === 'number' && Number.isFinite(opts.timestamp)) {
@@ -6276,6 +6317,12 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
         ? limit
         : DEFAULT_MISSING_SUMMARY_LIMIT;
     snapshot.renderStateStats = renderStateStats;
+    if (renderStateDiagnostics !== null) {
+      snapshot.renderStateDiagnostics = renderStateDiagnostics;
+    }
+    if (pipelineDiagnostics !== null) {
+      snapshot.pipelineDiagnostics = pipelineDiagnostics;
+    }
     // W100: WebGPU device-loss / recovery counters (zeros when the processor lacks them).
     snapshot.deviceStats = resolveDeviceLossTelemetry(processor, stats);
     // W103: async pipeline compile queue counters (null when async compilation is disabled).
@@ -8256,7 +8303,14 @@ function createWgpuWorkerHandler(options = {}) {
           (!initPayload.binkPresenterOptions ||
             initPayload.binkPresenterOptions.allowUnalignedDirectUpload === undefined)
             ? { allowUnalignedDirectUpload: Boolean(initPayload.allowUnalignedDirectUpload) }
-            : {}),
+            : options.allowUnalignedDirectUpload === undefined &&
+                (!options.binkPresenterOptions ||
+                  options.binkPresenterOptions.allowUnalignedDirectUpload === undefined) &&
+                (!initPayload.binkPresenterOptions ||
+                  initPayload.binkPresenterOptions.allowUnalignedDirectUpload === undefined) &&
+                !(initPayload.enableStagingPool ?? options.enableStagingPool)
+              ? { allowUnalignedDirectUpload: true }
+              : {}),
         }
       ),
       binkChromaOrder:
@@ -9636,6 +9690,14 @@ const exportedApi = {
   OPCODES,
   OPCODE_COPY_TEXTURE,
   COPY_TEXTURE_PAYLOAD_BYTES,
+  COPY_TEXTURE_FLAG_TRANSCODE:
+    wgpuResourceOpsMod.COPY_TEXTURE_FLAG_TRANSCODE !== undefined
+      ? wgpuResourceOpsMod.COPY_TEXTURE_FLAG_TRANSCODE
+      : 1,
+  TextureCopyTranscodeScratchPool:
+    textureCopyTranscodeMod ? textureCopyTranscodeMod.TextureCopyTranscodeScratchPool : undefined,
+  planTextureCopyTranscode:
+    textureCopyTranscodeMod ? textureCopyTranscodeMod.planTextureCopyTranscode : undefined,
   OPCODE_CLEAR_TEXTURE,
   CLEAR_TEXTURE_PAYLOAD_BYTES,
   SHADER_STAGE,
@@ -9658,8 +9720,17 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = exportedApi;
 }
 
-if (typeof self !== 'undefined' && typeof self.postMessage === 'function') {
-  ensureRtBvhPreludeLoaded();
+// Auto-wire only inside a dedicated Web Worker scope (never on the main browser window,
+// where `window.postMessage` exists and importing wgpu_worker.js for Smoke Demo would
+// otherwise overwrite `window.onmessage` and trigger worker-only startup hooks).
+if (
+  typeof self !== 'undefined' &&
+  typeof self.postMessage === 'function' &&
+  typeof window === 'undefined'
+) {
+  if (typeof ensureRtBvhPreludeLoaded === 'function') {
+    ensureRtBvhPreludeLoaded();
+  }
   const workerHandler = createWgpuWorkerHandler({
     postMessage: (data, transfer) =>
       transfer && transfer.length > 0

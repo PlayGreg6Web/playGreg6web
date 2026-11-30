@@ -80,8 +80,7 @@ if ($Prebuilt) {
         throw "No prebuilt build in $PrebuiltDir. Create it with: .\tools\update_prebuilt.ps1 -Web"
     }
     $TrustBuild = $true
-    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6
-uns\$(Split-Path -Leaf $PrebuiltDir)" } else { "$($PrebuiltDir.TrimEnd(''))-runs" }
+    $RunsDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA "playgta6\runs\$(Split-Path -Leaf $PrebuiltDir)" } else { "$($PrebuiltDir.TrimEnd('\/'))-runs" }
     Write-Host "[prebuilt] runs go to $RunsDir (the prebuilt itself is never written)"
     & python (Join-Path $PSScriptRoot "prebuilt_web.py") info --prebuilt $PrebuiltDir --repo $repo
     if ($DryRun) { Write-Host "[dry-run] python tools/prebuilt_stale.py --prebuilt $PrebuiltDir --repo $repo --web" }

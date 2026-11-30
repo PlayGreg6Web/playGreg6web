@@ -35,6 +35,7 @@
   // Preserves guest virtual paths (/data/..., /userdata/..., /pg6_dump/...),
   // http(s) URLs, hex addresses (0x...), and instruction/interface identifiers.
   const FILE_URL_RE = /\bfile:\/\/[^\s"'`<>)\]}]+/gi;
+  const FILE_URL_TEST_RE = /\bfile:\/\//i;
   const WIN_DEVICE_PATH_RE = /(?:\\{2,}|\/\/)[?.](?:\\+|\/+)[^\s"'`<>|)\]},;]+/g;
   const WIN_DRIVE_PATH_RE = /(?<![A-Za-z0-9_])([A-Za-z]:(?:\\{1,2}|\/(?!\/))[^\s"'`<>|*?)\]},;]+)/g;
   const WIN_UNC_PATH_RE = /(?<![A-Za-z0-9_:\\])\\{2,}[^\s\\"'`<>|*?)\]},;]+\\+[^\s"'`<>|*?)\]},;]+/g;
@@ -46,6 +47,37 @@
   );
   const TILDE_HOME_PATH_RE = /(?<![A-Za-z0-9_./])~[A-Za-z0-9._-]*\/[^\s"'`<>)\]},;]+/g;
   const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+  const EMPTY_OBJ = Object.freeze({});
+  const EMPTY_MISSING_SHADERS = Object.freeze([]);
+  const ZERO_PAD_16 = '0000000000000000';
+  const GPU_ADAPTER_TELEMETRY_KEYS = Object.freeze([
+    'vendor',
+    'architecture',
+    'device',
+    'description',
+    'label',
+  ]);
+  const TELEMETRY_NOT_FOUND = Object.freeze({ found: false, value: undefined });
+  const TELEMETRY_FOUND_TRUE = Object.freeze({ found: true, value: true });
+  const TELEMETRY_FOUND_FALSE = Object.freeze({ found: true, value: false });
+  const TELEMETRY_FOUND_NULL = Object.freeze({ found: true, value: null });
+  const SWAPCHAIN_PROBE_COUNT_KEYS = Object.freeze(['swapchainProbeCount', 'swapchain_probe_count']);
+  const SWAPCHAIN_PROBE_IN_FLIGHT_KEYS = Object.freeze([
+    'swapchainProbeInFlight',
+    'swapchain_probe_in_flight',
+  ]);
+  const SWAPCHAIN_PROBE_SUPPORTED_KEYS = Object.freeze([
+    'swapchainProbeSupported',
+    'swapchain_probe_supported',
+  ]);
+  const SWAPCHAIN_PROBE_ERROR_COUNT_KEYS = Object.freeze([
+    'swapchainProbeErrorCount',
+    'swapchain_probe_error_count',
+  ]);
+  const SWAPCHAIN_PROBE_TIMEOUT_COUNT_KEYS = Object.freeze([
+    'swapchainProbeTimeoutCount',
+    'swapchain_probe_timeout_count',
+  ]);
 
   const RENDER_STATE_STATS_CORE_KEYS = Object.freeze([
     'computeDispatchCount',
@@ -133,28 +165,65 @@
       return '';
     }
     let out = typeof text === 'string' ? text : String(text);
-    if (out.length === 0) {
+    const len = out.length;
+    if (len === 0) {
       return '';
     }
+    // Single-pass char-code pre-scan skips all 6 redaction RegExps on clean strings.
+    let hasCtrl = false;
+    let hasColon = false;
+    let hasSlash = false;
+    let hasBackslash = false;
+    let hasTilde = false;
+    for (let i = 0; i < len; i += 1) {
+      const c = out.charCodeAt(i);
+      if (c < 32) {
+        if (c !== 9 && c !== 10 && c !== 13) {
+          hasCtrl = true;
+        }
+      } else if (c === 47) {
+        hasSlash = true;
+      } else if (c === 58) {
+        hasColon = true;
+      } else if (c === 92) {
+        hasBackslash = true;
+      } else if (c === 126) {
+        hasTilde = true;
+      } else if (c === 127) {
+        hasCtrl = true;
+      }
+    }
+    if (!hasCtrl && !hasSlash && !hasBackslash) {
+      return boundStringLength(out, maxChars);
+    }
     // Strip NUL and non-whitespace control characters first.
-    if (CONTROL_CHARS_RE.test(out)) {
+    if (hasCtrl) {
       CONTROL_CHARS_RE.lastIndex = 0;
       out = out.replace(CONTROL_CHARS_RE, '');
     }
     // Redact file:// URLs, Windows device/UNC/drive paths, POSIX host roots, and ~ home paths.
-    if (out.indexOf('file:') !== -1 || out.indexOf('FILE:') !== -1) {
+    if (hasColon && hasSlash && out.indexOf('://') !== -1 && FILE_URL_TEST_RE.test(out)) {
+      FILE_URL_RE.lastIndex = 0;
       out = out.replace(FILE_URL_RE, HOST_PATH_REDACTION_TOKEN);
     }
-    if (out.indexOf('\\') !== -1 || out.indexOf('//') !== -1) {
+    if (hasBackslash) {
+      WIN_DEVICE_PATH_RE.lastIndex = 0;
       out = out.replace(WIN_DEVICE_PATH_RE, HOST_PATH_REDACTION_TOKEN);
+      WIN_UNC_PATH_RE.lastIndex = 0;
       out = out.replace(WIN_UNC_PATH_RE, HOST_PATH_REDACTION_TOKEN);
+    } else if (hasSlash && out.indexOf('//') !== -1) {
+      WIN_DEVICE_PATH_RE.lastIndex = 0;
+      out = out.replace(WIN_DEVICE_PATH_RE, HOST_PATH_REDACTION_TOKEN);
     }
-    if (out.indexOf(':') !== -1) {
+    if (hasColon && (hasBackslash || hasSlash)) {
+      WIN_DRIVE_PATH_RE.lastIndex = 0;
       out = out.replace(WIN_DRIVE_PATH_RE, HOST_PATH_REDACTION_TOKEN);
     }
-    if (out.indexOf('/') !== -1) {
+    if (hasSlash) {
+      POSIX_HOST_PATH_RE.lastIndex = 0;
       out = out.replace(POSIX_HOST_PATH_RE, HOST_PATH_REDACTION_TOKEN);
-      if (out.indexOf('~') !== -1) {
+      if (hasTilde) {
+        TILDE_HOME_PATH_RE.lastIndex = 0;
         out = out.replace(TILDE_HOME_PATH_RE, HOST_PATH_REDACTION_TOKEN);
       }
     }
@@ -162,7 +231,16 @@
   }
 
   function isFaultRecordLine(line) {
-    return typeof line === 'string' && FAULT_RECORD_LINE_RE.test(line);
+    if (typeof line !== 'string' || line.length < 14 || line.indexOf('[') === -1) {
+      return false;
+    }
+    if (line.indexOf(FAULT_RECORD_PREFIX) !== -1) {
+      return true;
+    }
+    if (line.indexOf('-r') === -1 && line.indexOf('-R') === -1) {
+      return false;
+    }
+    return FAULT_RECORD_LINE_RE.test(line);
   }
 
   function normalizeFaultRecordHex(value) {
@@ -212,6 +290,21 @@
     return rawValue;
   }
 
+  function isKvWhitespaceCode(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 160;
+  }
+
+  function isKvKeyCharCode(c) {
+    return (
+      (c >= 97 && c <= 122) ||
+      (c >= 65 && c <= 90) ||
+      (c >= 48 && c <= 57) ||
+      c === 95 ||
+      c === 46 ||
+      c === 45
+    );
+  }
+
   function parseFaultRecordKv(rawPayload) {
     if (typeof rawPayload !== 'string' || rawPayload.length === 0) {
       return null;
@@ -227,19 +320,19 @@
     const len = payload.length;
 
     while (i < len && keyCount < FAULT_RECORD_MAX_KEYS) {
-      while (i < len && /\s/.test(payload[i])) {
+      while (i < len && isKvWhitespaceCode(payload.charCodeAt(i))) {
         i += 1;
       }
       if (i >= len) {
         break;
       }
       const keyStart = i;
-      while (i < len && /[A-Za-z0-9_.-]/.test(payload[i])) {
+      while (i < len && isKvKeyCharCode(payload.charCodeAt(i))) {
         i += 1;
       }
       const key = payload.slice(keyStart, i);
-      if (!key || i >= len || payload[i] !== '=') {
-        while (i < len && !/\s/.test(payload[i])) {
+      if (!key || i >= len || payload.charCodeAt(i) !== 61 /* '=' */) {
+        while (i < len && !isKvWhitespaceCode(payload.charCodeAt(i))) {
           i += 1;
         }
         continue;
@@ -327,7 +420,7 @@
       }
 
       const valStart = i;
-      while (i < len && !/\s/.test(payload[i])) {
+      while (i < len && !isKvWhitespaceCode(payload.charCodeAt(i))) {
         i += 1;
       }
       if (allowedKey) {
@@ -545,22 +638,63 @@
   }
 
   function normalizeShaderHashHex(raw) {
-    if (typeof raw === 'bigint') {
-      if (raw < 0n || raw > U64_MAX) return null;
-      return `0x${raw.toString(16).padStart(16, '0')}`;
+    if (typeof raw === 'string') {
+      const rawLen = raw.length;
+      // Zero-alloc fast path for already-canonical `0x` + 16 lowercase hex digits.
+      if (rawLen === 18 && raw.charCodeAt(0) === 48 && raw.charCodeAt(1) === 120) {
+        let canonical = true;
+        for (let i = 2; i < 18; i += 1) {
+          const c = raw.charCodeAt(i);
+          if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) {
+            canonical = false;
+            break;
+          }
+        }
+        if (canonical) {
+          return raw;
+        }
+      }
+      const trimmed = raw.trim();
+      const tLen = trimmed.length;
+      let start = 0;
+      if (
+        tLen >= 2 &&
+        trimmed.charCodeAt(0) === 48 &&
+        (trimmed.charCodeAt(1) === 120 || trimmed.charCodeAt(1) === 88)
+      ) {
+        start = 2;
+      }
+      const hexLen = tLen - start;
+      if (hexLen < 1 || hexLen > 16) {
+        return null;
+      }
+      let hasUpper = false;
+      for (let i = start; i < tLen; i += 1) {
+        const c = trimmed.charCodeAt(i);
+        if ((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) {
+          continue;
+        }
+        if (c >= 65 && c <= 70) {
+          hasUpper = true;
+          continue;
+        }
+        return null;
+      }
+      let hex = start === 0 ? trimmed : trimmed.slice(start);
+      if (hasUpper) {
+        hex = hex.toLowerCase();
+      }
+      return hexLen === 16 ? `0x${hex}` : `0x${ZERO_PAD_16.slice(hexLen)}${hex}`;
     }
     if (typeof raw === 'number') {
       if (!Number.isSafeInteger(raw) || raw < 0) return null;
-      return `0x${BigInt(raw).toString(16).padStart(16, '0')}`;
+      const hex = raw.toString(16);
+      return hex.length === 16 ? `0x${hex}` : `0x${ZERO_PAD_16.slice(hex.length)}${hex}`;
     }
-    if (typeof raw === 'string') {
-      const trimmed = raw.trim();
-      const hex =
-        trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-      if (!/^[0-9a-fA-F]{1,16}$/.test(hex)) {
-        return null;
-      }
-      return `0x${BigInt(`0x${hex}`).toString(16).padStart(16, '0')}`;
+    if (typeof raw === 'bigint') {
+      if (raw < 0n || raw > U64_MAX) return null;
+      const hex = raw.toString(16);
+      return hex.length === 16 ? `0x${hex}` : `0x${ZERO_PAD_16.slice(hex.length)}${hex}`;
     }
     return null;
   }
@@ -570,6 +704,9 @@
       return GPU_SHADER_STAGE_NAMES[stage] || 'unknown';
     }
     if (typeof stage === 'string') {
+      if (Object.prototype.hasOwnProperty.call(GPU_SHADER_STAGE_ALIASES, stage)) {
+        return GPU_SHADER_STAGE_ALIASES[stage];
+      }
       const key = stage.trim().toLowerCase();
       if (Object.prototype.hasOwnProperty.call(GPU_SHADER_STAGE_ALIASES, key)) {
         return GPU_SHADER_STAGE_ALIASES[key];
@@ -578,61 +715,81 @@
     return 'unknown';
   }
 
+  function sanitizeMissingShaderEntry(entry) {
+    if (!entry || typeof entry !== 'object') {
+      return null;
+    }
+    const rawHash =
+      entry.hash !== undefined
+        ? entry.hash
+        : entry.shaderHash !== undefined
+          ? entry.shaderHash
+          : entry.hashHex;
+    const hash = normalizeShaderHashHex(rawHash);
+    if (hash === null) {
+      return null;
+    }
+    const stage = normalizeShaderStageName(entry.stage);
+    const rawHits =
+      entry.hits !== undefined
+        ? entry.hits
+        : entry.hitCount !== undefined
+          ? entry.hitCount
+          : entry.drawCount !== undefined
+            ? entry.drawCount
+            : entry.count;
+    const hits = rawHits === undefined || rawHits === null ? 1 : toNonNegativeInt(rawHits, 0);
+    const sanitized = { hash, stage, hits };
+    const firstSeenMs = toNonNegativeFinite(entry.firstSeenMs);
+    const lastSeenMs = toNonNegativeFinite(entry.lastSeenMs);
+    if (firstSeenMs !== null) {
+      sanitized.firstSeenMs = firstSeenMs;
+    }
+    if (lastSeenMs !== null) {
+      sanitized.lastSeenMs = lastSeenMs;
+    }
+    return sanitized;
+  }
+
   function sanitizeMissingShadersList(rawList) {
     if (!rawList || typeof rawList === 'string') {
-      return [];
+      return EMPTY_MISSING_SHADERS;
     }
-    let items;
     if (Array.isArray(rawList)) {
-      items = rawList;
-    } else if (typeof rawList[Symbol.iterator] === 'function') {
+      const len = rawList.length;
+      if (len === 0) {
+        return EMPTY_MISSING_SHADERS;
+      }
+      let out = null;
+      for (let i = 0; i < len; i += 1) {
+        const sanitized = sanitizeMissingShaderEntry(rawList[i]);
+        if (sanitized !== null) {
+          if (out === null) {
+            out = [];
+          }
+          out.push(sanitized);
+        }
+      }
+      return out === null ? EMPTY_MISSING_SHADERS : out;
+    }
+    if (typeof rawList[Symbol.iterator] === 'function') {
+      let out = null;
       try {
-        items = Array.from(rawList);
+        for (const entry of rawList) {
+          const sanitized = sanitizeMissingShaderEntry(entry);
+          if (sanitized !== null) {
+            if (out === null) {
+              out = [];
+            }
+            out.push(sanitized);
+          }
+        }
       } catch {
-        return [];
+        return EMPTY_MISSING_SHADERS;
       }
-    } else {
-      return [];
+      return out === null ? EMPTY_MISSING_SHADERS : out;
     }
-
-    const out = [];
-    for (let i = 0; i < items.length; i += 1) {
-      const entry = items[i];
-      if (!entry || typeof entry !== 'object') {
-        continue;
-      }
-      const rawHash =
-        entry.hash !== undefined
-          ? entry.hash
-          : entry.shaderHash !== undefined
-            ? entry.shaderHash
-            : entry.hashHex;
-      const hash = normalizeShaderHashHex(rawHash);
-      if (hash === null) {
-        continue;
-      }
-      const stage = normalizeShaderStageName(entry.stage);
-      const rawHits =
-        entry.hits !== undefined
-          ? entry.hits
-          : entry.hitCount !== undefined
-            ? entry.hitCount
-            : entry.drawCount !== undefined
-              ? entry.drawCount
-              : entry.count;
-      const hits = rawHits === undefined || rawHits === null ? 1 : toNonNegativeInt(rawHits, 0);
-      const sanitized = { hash, stage, hits };
-      const firstSeenMs = toNonNegativeFinite(entry.firstSeenMs);
-      const lastSeenMs = toNonNegativeFinite(entry.lastSeenMs);
-      if (firstSeenMs !== null) {
-        sanitized.firstSeenMs = firstSeenMs;
-      }
-      if (lastSeenMs !== null) {
-        sanitized.lastSeenMs = lastSeenMs;
-      }
-      out.push(sanitized);
-    }
-    return out;
+    return EMPTY_MISSING_SHADERS;
   }
 
   function sanitizeFallbackStats(raw) {
@@ -673,11 +830,12 @@
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       return null;
     }
-    const out = {};
-    for (let i = 0; i < RENDER_STATE_STATS_CORE_KEYS.length; i += 1) {
-      const key = RENDER_STATE_STATS_CORE_KEYS[i];
-      out[key] = toNonNegativeInt(raw[key], 0);
-    }
+    const out = {
+      computeDispatchCount: toNonNegativeInt(raw.computeDispatchCount, 0),
+      computePipelineCount: toNonNegativeInt(raw.computePipelineCount, 0),
+      autoLayoutFallbacks: toNonNegativeInt(raw.autoLayoutFallbacks, 0),
+      bindGroupKindMismatches: toNonNegativeInt(raw.bindGroupKindMismatches, 0),
+    };
     for (let i = 0; i < RENDER_STATE_STATS_OPTIONAL_KEYS.length; i += 1) {
       const key = RENDER_STATE_STATS_OPTIONAL_KEYS[i];
       if (raw[key] !== undefined && raw[key] !== null) {
@@ -687,43 +845,54 @@
     return out;
   }
 
-  function sanitizeGpuMemoryStats(rawObj, fallbackSources = null) {
-    const out = {};
-    const copyNumericFields = (src, allowAllOwnKeys) => {
-      if (!src || typeof src !== 'object' || Array.isArray(src)) {
-        return;
+  function copyGpuMemoryNumericFields(out, src, allowAllOwnKeys) {
+    if (!src || typeof src !== 'object' || Array.isArray(src)) {
+      return 0;
+    }
+    let written = 0;
+    if (allowAllOwnKeys) {
+      for (const key in src) {
+        if (!Object.prototype.hasOwnProperty.call(src, key) || out[key] !== undefined) {
+          continue;
+        }
+        const val = src[key];
+        if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+          out[key] = val;
+          written += 1;
+        }
       }
-      const keys = allowAllOwnKeys ? Object.keys(src) : GPU_MEMORY_CANONICAL_KEYS;
-      for (let i = 0; i < keys.length; i += 1) {
-        const key = keys[i];
+    } else {
+      for (let i = 0; i < GPU_MEMORY_CANONICAL_KEYS.length; i += 1) {
+        const key = GPU_MEMORY_CANONICAL_KEYS[i];
         if (out[key] !== undefined) {
           continue;
         }
         const val = src[key];
         if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
           out[key] = val;
+          written += 1;
         }
       }
-    };
-
-    if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
-      copyNumericFields(rawObj, true);
     }
-    if (Array.isArray(fallbackSources)) {
-      for (let i = 0; i < fallbackSources.length; i += 1) {
-        const src = fallbackSources[i];
-        if (!src || typeof src !== 'object' || Array.isArray(src)) {
-          continue;
-        }
-        if (src.gpuMemory && typeof src.gpuMemory === 'object' && !Array.isArray(src.gpuMemory)) {
-          copyNumericFields(src.gpuMemory, true);
-        }
-        copyNumericFields(src, false);
-      }
-    }
+    return written;
+  }
 
-    const keys = Object.keys(out);
-    if (keys.length === 0) {
+  function hasFlatGpuMemoryFields(src) {
+    if (!src || typeof src !== 'object') {
+      return false;
+    }
+    return (
+      typeof src.liveBufferBytes === 'number' ||
+      typeof src.liveTextureBytes === 'number' ||
+      typeof src.peakBufferBytes === 'number' ||
+      typeof src.peakTextureBytes === 'number' ||
+      typeof src.stagingPoolBytes === 'number' ||
+      typeof src.totalLiveGpuBytes === 'number'
+    );
+  }
+
+  function finalizeGpuMemoryStats(out, written) {
+    if (written === 0) {
       return null;
     }
     if (
@@ -736,6 +905,54 @@
         (out.liveBufferBytes || 0) + (out.liveTextureBytes || 0) + (out.stagingPoolBytes || 0);
     }
     return out;
+  }
+
+  function sanitizeGpuMemoryStats(rawObj, fallbackSources = null) {
+    const out = {};
+    let written = 0;
+    if (rawObj && typeof rawObj === 'object' && !Array.isArray(rawObj)) {
+      written += copyGpuMemoryNumericFields(out, rawObj, true);
+    }
+    if (Array.isArray(fallbackSources)) {
+      for (let i = 0; i < fallbackSources.length; i += 1) {
+        const src = fallbackSources[i];
+        if (!src || typeof src !== 'object' || Array.isArray(src)) {
+          continue;
+        }
+        if (src.gpuMemory && typeof src.gpuMemory === 'object' && !Array.isArray(src.gpuMemory)) {
+          written += copyGpuMemoryNumericFields(out, src.gpuMemory, true);
+        }
+        written += copyGpuMemoryNumericFields(out, src, false);
+      }
+    }
+    return finalizeGpuMemoryStats(out, written);
+  }
+
+  function sanitizeGpuMemoryFromFrameSources(rawGpuMemory, src0, src1, src2) {
+    const out = {};
+    let written = 0;
+    if (rawGpuMemory && typeof rawGpuMemory === 'object' && !Array.isArray(rawGpuMemory)) {
+      written += copyGpuMemoryNumericFields(out, rawGpuMemory, true);
+    }
+    if (src0 && !Array.isArray(src0)) {
+      if (src0.gpuMemory && typeof src0.gpuMemory === 'object' && !Array.isArray(src0.gpuMemory)) {
+        written += copyGpuMemoryNumericFields(out, src0.gpuMemory, true);
+      }
+      written += copyGpuMemoryNumericFields(out, src0, false);
+    }
+    if (src1 && !Array.isArray(src1)) {
+      if (src1.gpuMemory && typeof src1.gpuMemory === 'object' && !Array.isArray(src1.gpuMemory)) {
+        written += copyGpuMemoryNumericFields(out, src1.gpuMemory, true);
+      }
+      written += copyGpuMemoryNumericFields(out, src1, false);
+    }
+    if (src2 && !Array.isArray(src2)) {
+      if (src2.gpuMemory && typeof src2.gpuMemory === 'object' && !Array.isArray(src2.gpuMemory)) {
+        written += copyGpuMemoryNumericFields(out, src2.gpuMemory, true);
+      }
+      written += copyGpuMemoryNumericFields(out, src2, false);
+    }
+    return finalizeGpuMemoryStats(out, written);
   }
 
   function sanitizeFrameStats(eventData) {
@@ -883,18 +1100,18 @@
       frameStats.vramBytes = toNonNegativeInt(vramSrc, 0);
     }
 
-    const gpuMemoryFallbackSources = [rawFrameStats, rawStats, eventData].filter(Boolean);
-    const hasFlatGpuMemField = gpuMemoryFallbackSources.some(
-      (src) =>
-        typeof src.liveBufferBytes === 'number' ||
-        typeof src.liveTextureBytes === 'number' ||
-        typeof src.peakBufferBytes === 'number' ||
-        typeof src.peakTextureBytes === 'number' ||
-        typeof src.stagingPoolBytes === 'number' ||
-        typeof src.totalLiveGpuBytes === 'number',
-    );
-    if (rawGpuMemory || hasFlatGpuMemField) {
-      const sanitizedGpuMem = sanitizeGpuMemoryStats(rawGpuMemory, gpuMemoryFallbackSources);
+    if (
+      rawGpuMemory ||
+      hasFlatGpuMemoryFields(rawFrameStats) ||
+      hasFlatGpuMemoryFields(rawStats) ||
+      hasFlatGpuMemoryFields(eventData)
+    ) {
+      const sanitizedGpuMem = sanitizeGpuMemoryFromFrameSources(
+        rawGpuMemory,
+        rawFrameStats,
+        rawStats,
+        eventData,
+      );
       if (sanitizedGpuMem) {
         frameStats.gpuMemory = sanitizedGpuMem;
         if (frameStats.vramBytes === undefined && sanitizedGpuMem.totalLiveGpuBytes !== undefined) {
@@ -967,9 +1184,8 @@
     if (typeof raw === 'object' && !Array.isArray(raw)) {
       const out = {};
       let hasField = false;
-      const adapterKeys = ['vendor', 'architecture', 'device', 'description', 'label'];
-      for (let i = 0; i < adapterKeys.length; i += 1) {
-        const key = adapterKeys[i];
+      for (let i = 0; i < GPU_ADAPTER_TELEMETRY_KEYS.length; i += 1) {
+        const key = GPU_ADAPTER_TELEMETRY_KEYS[i];
         if (typeof raw[key] === 'string') {
           out[key] = raw[key];
           hasField = true;
@@ -991,11 +1207,11 @@
       for (let j = 0; j < keys.length; j += 1) {
         const val = src[keys[j]];
         if (typeof val === 'boolean') {
-          return { found: true, value: val };
+          return val ? TELEMETRY_FOUND_TRUE : TELEMETRY_FOUND_FALSE;
         }
       }
     }
-    return { found: false, value: undefined };
+    return TELEMETRY_NOT_FOUND;
   }
 
   function pickTelemetryBooleanOrNull(sources, keys) {
@@ -1004,12 +1220,15 @@
       if (!src || typeof src !== 'object') continue;
       for (let j = 0; j < keys.length; j += 1) {
         const val = src[keys[j]];
-        if (val === null || typeof val === 'boolean') {
-          return { found: true, value: val };
+        if (val === null) {
+          return TELEMETRY_FOUND_NULL;
+        }
+        if (typeof val === 'boolean') {
+          return val ? TELEMETRY_FOUND_TRUE : TELEMETRY_FOUND_FALSE;
         }
       }
     }
-    return { found: false, value: undefined };
+    return TELEMETRY_NOT_FOUND;
   }
 
   function pickTelemetryNumberOrNull(sources, keys) {
@@ -1019,14 +1238,14 @@
       for (let j = 0; j < keys.length; j += 1) {
         const val = src[keys[j]];
         if (val === null) {
-          return { found: true, value: null };
+          return TELEMETRY_FOUND_NULL;
         }
         if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
           return { found: true, value: val };
         }
       }
     }
-    return { found: false, value: undefined };
+    return TELEMETRY_NOT_FOUND;
   }
 
   function pickTelemetryFiniteNumber(sources, keys) {
@@ -1040,46 +1259,48 @@
         }
       }
     }
-    return { found: false, value: undefined };
+    return TELEMETRY_NOT_FOUND;
+  }
+
+  function findTelemetryFiniteNumberValue(sources, keys) {
+    for (let i = 0; i < sources.length; i += 1) {
+      const src = sources[i];
+      if (!src || typeof src !== 'object') continue;
+      for (let j = 0; j < keys.length; j += 1) {
+        const val = src[keys[j]];
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          return val;
+        }
+      }
+    }
+    return undefined;
   }
 
   // W358: forward swapchain luminance probe counters and capability flags across
   // first-visible-frame and gpu-telemetry payloads (camelCase, snake_case, nested stats/frameStats).
   function applySwapchainProbeTelemetryFields(target, sources) {
-    const probeCountField = pickTelemetryFiniteNumber(sources, [
-      'swapchainProbeCount',
-      'swapchain_probe_count',
-    ]);
-    if (probeCountField.found) {
-      target.swapchainProbeCount = toNonNegativeInt(probeCountField.value, 0);
+    const probeCount = findTelemetryFiniteNumberValue(sources, SWAPCHAIN_PROBE_COUNT_KEYS);
+    if (probeCount !== undefined) {
+      target.swapchainProbeCount = toNonNegativeInt(probeCount, 0);
     }
-    const probeInFlightField = pickTelemetryBoolean(sources, [
-      'swapchainProbeInFlight',
-      'swapchain_probe_in_flight',
-    ]);
+    const probeInFlightField = pickTelemetryBoolean(sources, SWAPCHAIN_PROBE_IN_FLIGHT_KEYS);
     if (probeInFlightField.found) {
       target.swapchainProbeInFlight = probeInFlightField.value;
     }
-    const probeSupportedField = pickTelemetryBooleanOrNull(sources, [
-      'swapchainProbeSupported',
-      'swapchain_probe_supported',
-    ]);
+    const probeSupportedField = pickTelemetryBooleanOrNull(sources, SWAPCHAIN_PROBE_SUPPORTED_KEYS);
     if (probeSupportedField.found) {
       target.swapchainProbeSupported = probeSupportedField.value;
     }
-    const probeErrorCountField = pickTelemetryFiniteNumber(sources, [
-      'swapchainProbeErrorCount',
-      'swapchain_probe_error_count',
-    ]);
-    if (probeErrorCountField.found) {
-      target.swapchainProbeErrorCount = toNonNegativeInt(probeErrorCountField.value, 0);
+    const probeErrorCount = findTelemetryFiniteNumberValue(sources, SWAPCHAIN_PROBE_ERROR_COUNT_KEYS);
+    if (probeErrorCount !== undefined) {
+      target.swapchainProbeErrorCount = toNonNegativeInt(probeErrorCount, 0);
     }
-    const probeTimeoutCountField = pickTelemetryFiniteNumber(sources, [
-      'swapchainProbeTimeoutCount',
-      'swapchain_probe_timeout_count',
-    ]);
-    if (probeTimeoutCountField.found) {
-      target.swapchainProbeTimeoutCount = toNonNegativeInt(probeTimeoutCountField.value, 0);
+    const probeTimeoutCount = findTelemetryFiniteNumberValue(
+      sources,
+      SWAPCHAIN_PROBE_TIMEOUT_COUNT_KEYS,
+    );
+    if (probeTimeoutCount !== undefined) {
+      target.swapchainProbeTimeoutCount = toNonNegativeInt(probeTimeoutCount, 0);
     }
   }
 
@@ -1096,11 +1317,11 @@
   }
 
   function sanitizeIoWorkerStats(rawStats, mailboxState = null) {
-    const src = rawStats && typeof rawStats === 'object' ? rawStats : {};
-    const mailbox = src.mailbox && typeof src.mailbox === 'object' ? src.mailbox : {};
-    const streaming = src.streaming && typeof src.streaming === 'object' ? src.streaming : {};
+    const src = rawStats && typeof rawStats === 'object' ? rawStats : EMPTY_OBJ;
+    const mailbox = src.mailbox && typeof src.mailbox === 'object' ? src.mailbox : EMPTY_OBJ;
+    const streaming = src.streaming && typeof src.streaming === 'object' ? src.streaming : EMPTY_OBJ;
     const imm =
-      src.immutableCache && typeof src.immutableCache === 'object' ? src.immutableCache : {};
+      src.immutableCache && typeof src.immutableCache === 'object' ? src.immutableCache : EMPTY_OBJ;
     const mState = mailboxState && typeof mailboxState === 'object' ? mailboxState : null;
 
     const attached =

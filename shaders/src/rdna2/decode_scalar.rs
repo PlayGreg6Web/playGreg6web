@@ -6,9 +6,9 @@ use super::opcodes::{
     smem_info, sop1_mnemonic, sop2_mnemonic, sopc_mnemonic, sopk_mnemonic, sopp_mnemonic,
 };
 use super::operands::{
-    compute_branch_target, format_sdst, format_sdst_pair, format_sendmsg, format_sgpr_range,
-    format_src_operand, format_ssrc_maybe_pair, format_waitcnt, read_inst_word, sign_extend_21,
-    sop2_src_pair_widths, sopc_src_pair_widths,
+    compute_branch_target, push_hex_u16_04, push_hex_u32_08, push_i16, read_inst_word,
+    sign_extend_21, sop2_src_pair_widths, sopc_src_pair_widths, write_sdst, write_sdst_pair,
+    write_sendmsg, write_sgpr_range, write_src_operand, write_ssrc_maybe_pair, write_waitcnt,
 };
 use super::sop1_src_is_pair_narrow_dst;
 use super::types::{Rdna2Detail, Rdna2Encoding, Rdna2Instruction};
@@ -25,19 +25,27 @@ pub(super) fn decode_sopp(offset: usize, w0: u32) -> Rdna2Instruction {
 
     let operands = if let Some(target) = branch_target {
         let rel = simm16 as i16;
+        let mut s = String::with_capacity(20);
         if target >= 0 {
-            format!("0x{target:04x} ({rel:+})")
+            let _ = write!(s, "0x{target:04x} ({rel:+})");
         } else {
-            format!("{target} ({rel:+})")
+            let _ = write!(s, "{target} ({rel:+})");
         }
+        s
     } else if op == 0x0C {
-        format_waitcnt(simm16)
+        let mut s = String::with_capacity(28);
+        write_waitcnt(&mut s, simm16);
+        s
     } else if matches!(op, 0x10 | 0x11) {
-        format_sendmsg(simm16)
+        let mut s = String::with_capacity(32);
+        write_sendmsg(&mut s, simm16);
+        s
     } else if matches!(op, 0x01 | 0x03 | 0x0A | 0x13 | 0x1B | 0x1C | 0x1E | 0x1F | 0x22) {
         String::new()
     } else {
-        format!("0x{simm16:04x}")
+        let mut s = String::with_capacity(6);
+        push_hex_u16_04(&mut s, simm16);
+        s
     };
 
     Rdna2Instruction {
@@ -71,11 +79,10 @@ pub(super) fn decode_sopc(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
 
     let mnemonic = sopc_mnemonic(op);
     let (src0_is_64, src1_is_64) = sopc_src_pair_widths(op);
-    let operands = format!(
-        "{}, {}",
-        format_ssrc_maybe_pair(ssrc0, literal, src0_is_64),
-        format_ssrc_maybe_pair(ssrc1, literal, src1_is_64)
-    );
+    let mut operands = String::with_capacity(20);
+    write_ssrc_maybe_pair(&mut operands, ssrc0, literal, src0_is_64);
+    operands.push_str(", ");
+    write_ssrc_maybe_pair(&mut operands, ssrc1, literal, src1_is_64);
 
     Rdna2Instruction {
         offset,
@@ -108,24 +115,27 @@ pub(super) fn decode_sop1(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     };
 
     let (mnemonic, is_64) = sop1_mnemonic(op);
-    let dst_str = if is_64 {
-        format_sdst_pair(sdst)
-    } else {
-        format_sdst(sdst)
-    };
     let src_is_pair = sop1_src_is_pair_narrow_dst(op);
-    let operands = if op == 0x1F {
+    let mut operands = String::with_capacity(20);
+    if op == 0x1F {
         // s_getpc_b64 sdst
-        dst_str
+        if is_64 {
+            write_sdst_pair(&mut operands, sdst);
+        } else {
+            write_sdst(&mut operands, sdst);
+        }
     } else if op == 0x20 || op == 0x22 {
         // s_setpc_b64 ssrc0 / s_rfe_b64 ssrc0
-        format_src_operand(u16::from(ssrc0), literal)
+        write_src_operand(&mut operands, u16::from(ssrc0), literal);
     } else {
-        format!(
-            "{dst_str}, {}",
-            format_ssrc_maybe_pair(ssrc0, literal, src_is_pair)
-        )
-    };
+        if is_64 {
+            write_sdst_pair(&mut operands, sdst);
+        } else {
+            write_sdst(&mut operands, sdst);
+        }
+        operands.push_str(", ");
+        write_ssrc_maybe_pair(&mut operands, ssrc0, literal, src_is_pair);
+    }
 
     Rdna2Instruction {
         offset,
@@ -164,29 +174,35 @@ pub(super) fn decode_sopk(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
         None
     };
 
-    let dst_str = if op == 0x16 {
-        format_sdst_pair(sdst)
-    } else {
-        format_sdst(sdst)
-    };
-
-    let operands = if has_imm32 {
+    let mut operands = String::with_capacity(24);
+    if has_imm32 {
+        operands.push_str("hwreg(");
+        push_hex_u16_04(&mut operands, simm16);
+        operands.push_str("), ");
         match literal {
-            Some(lit) => format!("hwreg(0x{simm16:04x}), 0x{lit:08x}"),
-            None => format!("hwreg(0x{simm16:04x}), <lit>"),
+            Some(lit) => push_hex_u32_08(&mut operands, lit),
+            None => operands.push_str("<lit>"),
         }
-    } else if let Some(target) = branch_target {
-        let rel = simm16 as i16;
-        if target >= 0 {
-            format!("{dst_str}, 0x{target:04x} ({rel:+})")
-        } else {
-            format!("{dst_str}, {target} ({rel:+})")
-        }
-    } else if matches!(op, 0x17..=0x1A) {
-        format!("{dst_str}, 0x{simm16:04x}")
     } else {
-        format!("{dst_str}, {}", simm16 as i16)
-    };
+        if op == 0x16 {
+            write_sdst_pair(&mut operands, sdst);
+        } else {
+            write_sdst(&mut operands, sdst);
+        }
+        operands.push_str(", ");
+        if let Some(target) = branch_target {
+            let rel = simm16 as i16;
+            if target >= 0 {
+                let _ = write!(operands, "0x{target:04x} ({rel:+})");
+            } else {
+                let _ = write!(operands, "{target} ({rel:+})");
+            }
+        } else if matches!(op, 0x17..=0x1A) {
+            push_hex_u16_04(&mut operands, simm16);
+        } else {
+            push_i16(&mut operands, simm16 as i16);
+        }
+    }
 
     Rdna2Instruction {
         offset,
@@ -221,17 +237,17 @@ pub(super) fn decode_sop2(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     };
 
     let (mnemonic, is_64) = sop2_mnemonic(op);
-    let dst_str = if is_64 {
-        format_sdst_pair(sdst)
-    } else {
-        format_sdst(sdst)
-    };
     let (src0_is_64, src1_is_64) = sop2_src_pair_widths(op);
-    let operands = format!(
-        "{dst_str}, {}, {}",
-        format_ssrc_maybe_pair(ssrc0, literal, src0_is_64),
-        format_ssrc_maybe_pair(ssrc1, literal, src1_is_64)
-    );
+    let mut operands = String::with_capacity(28);
+    if is_64 {
+        write_sdst_pair(&mut operands, sdst);
+    } else {
+        write_sdst(&mut operands, sdst);
+    }
+    operands.push_str(", ");
+    write_ssrc_maybe_pair(&mut operands, ssrc0, literal, src0_is_64);
+    operands.push_str(", ");
+    write_ssrc_maybe_pair(&mut operands, ssrc1, literal, src1_is_64);
 
     Rdna2Instruction {
         offset,
@@ -271,13 +287,13 @@ pub(super) fn decode_smem(bytes: &[u8], offset: usize, w0: u32) -> Rdna2Instruct
     let operands = if sdata_count == 0 {
         String::new()
     } else {
-        let mut s = format!(
-            "{}, {}",
-            format_sgpr_range(sdata, sdata_count),
-            format_sgpr_range(base_reg, base_count)
-        );
+        let mut s = String::with_capacity(32);
+        write_sgpr_range(&mut s, sdata, sdata_count);
+        s.push_str(", ");
+        write_sgpr_range(&mut s, base_reg, base_count);
         if soffset != 0x7D && !truncated {
-            let _ = write!(s, ", {}", format_sdst(soffset));
+            s.push_str(", ");
+            write_sdst(&mut s, soffset);
         }
         if byte_offset != 0 || soffset == 0x7D {
             let _ = write!(s, ", {byte_offset:#x}");

@@ -93,6 +93,71 @@ void test_probes() {
     CHECK(!p.active() && p.hit(0x5000, opus) == -1);
 }
 
+// The bloom pre-filter must never hide a probe: every configured address hits (dispatch and entry
+// counters), and a sweep of other addresses (near misses, the whole range, random 64-bit values)
+// matches a plain sorted-array reference.
+void test_prefilter() {
+    std::vector<AudioProbe> defs;
+    std::vector<uint64_t> addrs;
+    uint64_t x = 0x243F6A8885A308D3ull;
+    auto next = [&] {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        return x;
+    };
+    for (int i = 0; i < 6; ++i) {
+        const uint64_t a = 0x140000000ull + (next() % 0xb06d000ull);
+        addrs.push_back(a);
+        defs.push_back({"p" + std::to_string(i), a});
+    }
+    AudioProbes p;
+    p.configure(defs);
+    CHECK(p.size() == addrs.size());
+    const uint64_t args[4] = {1, 2, 3, 4};
+    for (uint64_t a : addrs) {
+        CHECK(p.may_hit(a));
+        CHECK(p.hit(a, args) >= 0 && p.entry_hit(a, args) >= 0);
+    }
+    auto is_probe = [&](uint64_t t) {
+        for (uint64_t a : addrs) {
+            if (a == t) return true;
+        }
+        return false;
+    };
+    uint64_t hits = 0;
+    uint64_t maybe = 0;
+    auto probe = [&](uint64_t t) {
+        const bool want = is_probe(t);
+        const bool may = p.may_hit(t);
+        CHECK(!want || may);
+        maybe += may ? 1 : 0;
+        const long got = p.hit(t, args);
+        CHECK((got >= 0) == want);
+        CHECK((p.entry_hit(t, args) >= 0) == want);
+        hits += got >= 0 ? 1 : 0;
+    };
+    for (uint64_t a : addrs) {
+        for (int64_t d = -3; d <= 3; ++d) probe(a + static_cast<uint64_t>(d));
+    }
+    for (uint64_t t = 0x140000000ull; t < 0x140000000ull + 0x40000; ++t) probe(t);
+    for (int i = 0; i < 200000; ++i) probe(0x140000000ull + (next() % 0xb06d000ull));
+    for (int i = 0; i < 20000; ++i) probe(next());
+    CHECK(hits >= addrs.size());
+    CHECK(maybe < 3000);  // the filter rejects nearly everything (about 6 of 1024 bits are set)
+    for (uint64_t a : addrs) {
+        const size_t i = static_cast<size_t>(p.hit(a, args));
+        CHECK(p.address(i) == a);
+        CHECK(p.calls(i) >= 2 && p.entry_calls(i) >= 2);
+        CHECK(p.small_value(i, 0, 1) == p.calls(i) && p.small_value(i, 3, 4) == p.calls(i));
+    }
+    p.configure({});
+    CHECK(!p.active() && !p.may_hit(addrs[0]) && p.hit(addrs[0], args) == -1);
+    p.configure(defs);
+    p.clear();
+    CHECK(!p.may_hit(addrs[0]) && p.hit(addrs[0], args) == -1 && p.entry_hit(addrs[0], args) == -1);
+}
+
 void test_files() {
     namespace af = playgta6::os::audio_files;
     CHECK(af::path_names_audio("x:/Game/Audio/sfx.rpf"));
@@ -184,6 +249,7 @@ int main() {
     test_probes();
     test_stream_log();
     test_hash_registry_scan();
+    test_prefilter();
     test_files();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_audio_probes FAILED with %d failure(s).\n", g_failures);
