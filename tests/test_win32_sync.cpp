@@ -2151,8 +2151,23 @@ void test_wait_profile() {
         pg6_win32_sleep(2);
     }
     const Handle ev = CreateEventW(nullptr, false, false, nullptr);
-    std::thread waiter([&]() { CHECK(WaitForSingleObject(ev, kLongWait) == WAIT_OBJECT_0); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    std::atomic<uint32_t> waiter_tid{0};
+    std::thread waiter([&]() {
+        waiter_tid.store(GetCurrentThreadId());
+        CHECK(WaitForSingleObject(ev, kLongWait) == WAIT_OBJECT_0);
+    });
+    // Signal only once the waiter is in the census (parked): on a loaded runner a fixed sleep
+    // could signal before the thread even reached WaitForSingleObject (a fast-path acquire).
+    while (waiter_tid.load() == 0) {
+        std::this_thread::yield();
+    }
+    const std::string tid_key = "\"thread_id\": " + std::to_string(waiter_tid.load()) + ",";
+    bool parked = false;
+    for (int i = 0; i < 2500 && !parked; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        parked = blocked_waits_json(0).find(tid_key) != std::string::npos;
+    }
+    CHECK(parked);
     CHECK(SetEvent(ev));
     waiter.join();
     CHECK(WaitForSingleObject(ev, 1) == WAIT_TIMEOUT);

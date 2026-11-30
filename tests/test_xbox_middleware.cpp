@@ -439,6 +439,13 @@ void test_bink2() {
     header[6] = 180;       // height
     header[7] = 10;        // frame rate
     header[8] = 1;         // frame rate divisor
+    // "Not due yet" holds only while the movie clock is short of the frame time; a starved runner
+    // can pass it, so those checks apply only when real time since the open is still below it
+    // (the movie clock never runs ahead of real time).
+    const auto opened = std::chrono::steady_clock::now();
+    const auto before_due = [&](int64_t due_ms) {
+        return std::chrono::steady_clock::now() - opened < std::chrono::milliseconds(due_ms);
+    };
     Pg6HBink bink = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(header), nullptr, 0x04000000u);
     CHECK(bink != nullptr);
     if (bink != nullptr) {
@@ -450,7 +457,10 @@ void test_bink2() {
         pg6_mw_bink_set_will_loop(bink, 0);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 2u);
-        CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 2 is due 100 ms after frame 1
+        {
+            const int32_t waiting = pg6_mw_bink_wait(bink);
+            CHECK(waiting == 1 || !before_due(100));  // frame 2 is due 100 ms after frame 1
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(130));
         CHECK(pg6_mw_bink_wait(bink) == 0);
         // Paused time does not count.
@@ -461,7 +471,10 @@ void test_bink2() {
         CHECK(pg6_mw_bink_pause(bink, 0) == 0);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u);
-        CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 3 is due 200 ms after the start
+        {
+            const int32_t waiting = pg6_mw_bink_wait(bink);
+            CHECK(waiting == 1 || !before_due(200));  // frame 3 is due 200 ms after the start
+        }
         // Not looping: the movie ends at its last frame.
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u && bink->finished == 1);
