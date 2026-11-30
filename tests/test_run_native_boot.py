@@ -995,6 +995,18 @@ class PlayConvenienceTests(unittest.TestCase):
             done.set()
             self.assertIn("guest faulted", out.getvalue())
 
+    def test_watch_for_fault_ignores_intentional_stop(self):
+        import threading
+        with tempfile.TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "boot-report.json").write_text(json.dumps({"fault_record": {"kind": "stop_requested"}}))
+            out = io.StringIO()
+            done = threading.Event()
+            threading.Timer(0.3, done.set).start()
+            rnb.watch_for_fault(run, done, out=out, poll_s=0.01)
+            done.set()
+            self.assertEqual(out.getvalue(), "")
+
 
 class AnnotateReportTests(unittest.TestCase):
     def test_run_block_build_fallback_and_hard_stop(self):

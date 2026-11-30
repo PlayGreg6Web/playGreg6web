@@ -64,7 +64,7 @@ play_native.ps1: build (if stale) and play natively.
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
   -SafeSkips     skip the 4 known GPU-hang shaders (until the translator fix #2435 lands)
-  -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay')
+  -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
   Keys: WASD stick, Enter/Space A, Backspace B, Tab View, Esc Menu, F11 fullscreen, F12 screenshot (PNG).
   Mouse look: keymap.ini [mouse] look = on; F8 releases/re-captures the cursor, a click re-captures.
@@ -125,6 +125,18 @@ foreach ($h in (@($SkipShader) + $(if ($SafeSkips) { $SafeSkipShaders } else { @
 }
 $tail = @()
 foreach ($h in $skips) { $tail += @("--skip-shader", $h) }
+# `powershell -File ... -ExtraArgs 'a','b'` hands the script the single string "a,b" (only -Command builds the array):
+# a lone string is split at whitespace (quotes group) and at a comma after an option name or before the next --option,
+# so `--screenshot-at,600,1200` becomes `--screenshot-at` `600,1200`. A real array is passed through verbatim.
+if (@($ExtraArgs).Count -eq 1 -and "$($ExtraArgs[0])" -match '\s|["'']|^-{1,2}[A-Za-z][\w-]*,|,--') {
+    $split = @()
+    foreach ($m in [regex]::Matches("$($ExtraArgs[0])", '(?:"[^"]*"|''[^'']*''|[^\s"''])+')) {
+        $t = $m.Value -replace '"([^"]*)"', '$1' -replace "'([^']*)'", '$1'
+        while ($t -match '^(-{1,2}[A-Za-z][\w-]*),(.+)$') { $split += $Matches[1]; $t = $Matches[2] }
+        $split += @($t -split ',(?=--)')
+    }
+    $ExtraArgs = $split
+}
 $tail += $ExtraArgs
 if ($tail.Count) { $argv += "--"; $argv += $tail }
 if ($DryRun) {

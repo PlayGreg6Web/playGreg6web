@@ -42,6 +42,18 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertIn(f"--build-dir {self.tmp}", out)
         self.assertIn(f"--shader-pack {self.pack}", out)
 
+    def test_play_native_extra_args_single_string(self) -> None:
+        # `powershell -File ... -ExtraArgs 'a','b'` delivers one string "a,b"; it must still become two args.
+        base = ("-Prebuilt", "-Name", "dry3", "-ShaderPack", str(self.pack))
+        for raw in ("--screenshot-at,600,1200", "--screenshot-at 600,1200", "--screenshot-at '600,1200'"):
+            out = self.run_script("play_native.ps1", *base, "-ExtraArgs", raw, PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+            self.assertIn("-- --screenshot-at 600,1200", out, raw)
+        out = self.run_script("play_native.ps1", *base, "-ExtraArgs", "--overlay,--show-target",
+                              PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+        self.assertIn("-- --overlay --show-target", out)
+        out = self.run_script("play_native.ps1", *base, "-ExtraArgs", "--overlay", PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+        self.assertTrue(out.rstrip().endswith("-- --overlay"), out)
+
     def test_play_local_prebuilt(self) -> None:
         out = self.run_script("play_local.ps1", "-Prebuilt", "-Name", "dry2", "-PrebuiltDir", str(self.tmp))
         self.assertIn("prebuilt_stale.py --prebuilt", out)

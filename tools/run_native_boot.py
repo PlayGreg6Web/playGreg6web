@@ -229,7 +229,10 @@ def watch_for_fault(run_dir: Path, done, out=None, poll_s: float = 0.5) -> None:
     report = run_dir / "boot-report.json"
     while not done.wait(poll_s):
         data = load_report(report)
-        if data and isinstance(data.get("fault_record"), dict):
+        rec = data.get("fault_record") if data else None
+        if isinstance(rec, dict) and rec.get("kind") in boot_summary.LIMIT_KINDS:
+            return  # an intentional stop (--max-ms, closing the window); the summary says how it ended
+        if isinstance(rec, dict):
             print("[play] the guest faulted; the window stays open on the last frame (close it to exit)",
                   file=out, flush=True)
             stop_message.emit(stop_message.select(data, hard_stops_text(), run_dir) or "", out)
