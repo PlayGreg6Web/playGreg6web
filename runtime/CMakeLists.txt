@@ -492,6 +492,9 @@ else()
         add_test(NAME playgta6_minidump_fault_tests COMMAND test_minidump_fault)
         set_tests_properties(playgta6_minidump_fault_tests PROPERTIES
             ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")
+        # Guest memory in the dump: present with the provider, absent without it (--no-dump-guest-memory).
+        add_test(NAME playgta6_minidump_guest_memory_tests COMMAND test_minidump_fault --region)
+        add_test(NAME playgta6_minidump_no_guest_memory_tests COMMAND test_minidump_fault --region-optout)
         add_test(NAME playgta6_minidump_guest_fault_tests COMMAND test_minidump_fault --guest)
         set_tests_properties(playgta6_minidump_guest_fault_tests PROPERTIES
             ENVIRONMENT "PG6_MINIDUMP_STACK_PY=${CMAKE_CURRENT_SOURCE_DIR}/../tools/minidump_stack.py;PG6_MINIDUMP_NO_CDB=1")

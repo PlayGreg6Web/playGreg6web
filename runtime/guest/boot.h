@@ -625,6 +625,21 @@ void request_boot_stop_fault(const char* kind, const std::string& message);
 using FaultHookFn = void (*)(const std::string& fault_record_json);
 void set_fault_hook(FaultHookFn hook);
 
+// Saved CPU state and stack of one guest thread, for crash dumps (guest/minidump.h).
+struct GuestThreadSnapshot {
+    uint32_t thread_id = 0;
+    uint64_t rsp = 0;
+    uint64_t stack_limit = 0;
+    uint64_t stack_top = 0;
+    uint64_t gpr[16] = {};
+};
+// Snapshots the boot's guest threads (best effort: racy reads of running threads, and it gives up
+// on a lock another thread holds instead of blocking in a fault path). Returns the count written.
+size_t snapshot_guest_threads(GuestThreadSnapshot* out, size_t max);
+// The boot arena's geometry: host address = guest_base + guest VA, valid VAs are
+// [space_base, space_base + space_size). False without a valid arena.
+bool guest_address_space(uint64_t* guest_base, uint64_t* space_base, uint64_t* space_size);
+
 // Report / summary of the last boot (also after report_host_fault).
 std::string last_report_json();
 

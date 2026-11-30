@@ -3998,6 +3998,50 @@ std::string last_report_json() {
     return boot().last_report;
 }
 
+size_t snapshot_guest_threads(GuestThreadSnapshot* out, size_t max) {
+    BootState& b = boot();
+    std::unique_lock<std::mutex> lock(b.mutex, std::try_to_lock);
+    for (int attempt = 0; !lock.owns_lock() && attempt < 50; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (lock.try_lock()) break;
+    }
+    if (!lock.owns_lock()) return 0;
+    size_t n = 0;
+    for (const auto& owned : b.threads) {
+        if (n >= max) break;
+        const GuestThreadContext* t = owned.get();
+        GuestState state = t->thread.state;
+        const auto slot_it = b.thread_state_slots.find(t);
+        if (slot_it != b.thread_state_slots.end()) {
+            const auto& slot = slot_it->second;
+            std::unique_lock<std::mutex> slock(slot->exit_mutex, std::try_to_lock);
+            if (slock.owns_lock()) {
+                if (slot->live_state != nullptr) {
+                    state = *slot->live_state;
+                } else if (slot->has_exited_state) {
+                    state = slot->exited_state;
+                }
+            }
+        }
+        GuestThreadSnapshot& s = out[n++];
+        s.thread_id = t->thread_id;
+        s.rsp = state.gpr[GuestReg::Rsp];
+        s.stack_limit = t->thread.stack_limit;
+        s.stack_top = t->thread.stack_top;
+        std::memcpy(s.gpr, state.gpr, sizeof(s.gpr));
+    }
+    return n;
+}
+
+bool guest_address_space(uint64_t* guest_base, uint64_t* space_base, uint64_t* space_size) {
+    const VirtualMemoryArena* arena = boot().arena;
+    if (arena == nullptr || !arena->valid()) return false;
+    *guest_base = arena->guest_base();
+    *space_base = arena->space_base();
+    *space_size = arena->space_size();
+    return true;
+}
+
 namespace {
 
 // The value after `"key":` in a flat JSON object; empty if absent.

@@ -96,6 +96,11 @@
 //                        Only in builds with -DPLAYGTA6_NATIVE_EXECUTOR=ON. Works together with
 //                        --gpu-capture and --host-input (keyboard only while the window has focus).
 //                        Closing the window stops the boot cleanly (normal report, stop_requested).
+//   --dump-on-fault      also write a minidump (<report dir>/guest-fault-*.dmp) on a guest fault; host faults and
+//                        the watchdog always write one (Windows). With --watchdog-ms this is the hang dump.
+//   --no-dump-guest-memory  minidumps hold host threads only. Default: every guest thread's stack from rsp up
+//                        (max 1 MiB each) and +-64 KiB around each saved register that points into the arena
+//                        (max 256 MiB in all) are added, so guest frames and heap objects can be read back
 //   --arena-log-limit <n>     address-space events kept in the report log (default 4096)
 //   --no-tls-callbacks / --no-entry / --quiet
 //
@@ -346,6 +351,7 @@ struct Options {
     bool quiet = false;
     std::string record_indirect_targets;  // --record-indirect-targets <file>
     bool dump_on_fault = false;  // --dump-on-fault: also write a minidump on a guest fault
+    bool dump_guest_memory = true;  // --no-dump-guest-memory: host-only minidumps
     bool fault_record = true;    // --no-fault-record: no fault_record / entry ring (benchmarks)
     std::vector<std::string> probe_specs;  // --probe SPEC (repeatable), --probe-file FILE (one spec per line)
     std::string probe_out;                 // --probe-out FILE (default <report>.probe.jsonl)
@@ -379,7 +385,7 @@ void usage() {
                  "                     [--cmdline <text>] [--survey] [--max-calls N] [--max-ms N]\n"
                  "                     [--watchdog-ms N] [--stack BYTES] [--host-stack-mb N]\n"
                  "                     [--report <file>] [--summary <file>] [--no-tls-callbacks]\n"
-                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
+                 "                     [--no-entry] [--quiet] [--no-fault-record] [--dump-on-fault] [--no-dump-guest-memory] [--watch-guest-va <addr>[:len]] [--probe ADDR[:name][:args=N][:ret][:mem=REG+OFF,LEN][:when=REG+OFF,MIN][:caller=ADDR]] [--probe-file FILE] [--probe-out FILE] [--hw-watch [name=]ADDR[,OFF...][:LEN]] [--hw-watch-out FILE] [--record-indirect-targets <file>] [--no-present-pacing] [--no-xmem-shared-pages] [--flush-full|--flush-crosscheck [n]]\n"
                  "                     [--gpu-capture <file> [--gpu-capture-frames N] [--gpu-capture-payloads]\n"
                  "                      [--gpu-capture-start-ms N | --gpu-capture-start-at-script]]\n"
                  "                     [--native-pipelines] [--fence-lag] [--eager-gpu-objects]\n"
@@ -423,6 +429,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.quiet = true;
         } else if (a == "--dump-on-fault") {
             o.dump_on_fault = true;
+        } else if (a == "--no-dump-guest-memory") {
+            o.dump_guest_memory = false;
         } else if (a == "--no-fault-record") {
             o.fault_record = false;
         } else if (a == "--watch-guest-va" && i + 1 < argc) {
@@ -1915,8 +1923,33 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
     host_fault(kind, address, pc, kExitHostFault);
 }
 
+// Dump memory provider (guest/minidump_writer.h set_memory_provider; runs on the requesting thread,
+// possibly in a fault handler, so no heap): guest stacks and register-referenced guest memory as
+// host address ranges, planned by guest::minidump::plan_guest_memory. Serialized by the writer.
+size_t guest_dump_ranges(guest::minidump::Writer::MemoryRange* out, size_t max) {
+    constexpr size_t kThreads = 256, kPlanned = 1024;
+    uint64_t guest_base = 0, space_base = 0, space_size = 0;
+    if (!guest::guest_address_space(&guest_base, &space_base, &space_size)) return 0;
+    static guest::GuestThreadSnapshot snapshots[kThreads];
+    static guest::minidump::GuestThreadRegs regs[kThreads];
+    static guest::minidump::VaRange plan[kPlanned];
+    const size_t threads = guest::snapshot_guest_threads(snapshots, kThreads);
+    for (size_t i = 0; i < threads; ++i) {
+        regs[i].rsp = snapshots[i].rsp;
+        regs[i].stack_limit = snapshots[i].stack_limit;
+        regs[i].stack_top = snapshots[i].stack_top;
+        std::memcpy(regs[i].gpr, snapshots[i].gpr, sizeof(regs[i].gpr));
+    }
+    const size_t planned = guest::minidump::plan_guest_memory(regs, threads, space_base, space_size,
+                                                              guest::minidump::GuestMemoryLimits{}, plan, kPlanned);
+    size_t n = 0;
+    for (size_t i = 0; i < planned && n < max; ++i) out[n++] = {guest_base + plan[i].base, plan[i].size};
+    return n;
+}
+
 void install_host_fault_handlers() {
-    guest::minidump::Writer::init();  // dbghelp + dumper thread before any fault
+    guest::minidump::Writer::init();  // the dump helper process before any fault
+    if (g_options.dump_guest_memory) guest::minidump::Writer::set_memory_provider(&guest_dump_ranges);
     guest::set_fault_hook(&guest_fault_hook);
     // Last in the vectored chain: the os layer's handlers (lazy commit-on-first-touch, #1077, and
     // shared-view write tracking) resolve their faults and resume; they are registered on first
