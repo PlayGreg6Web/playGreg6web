@@ -961,6 +961,79 @@ void test_module_registry_resolution() {
           win32::proc_address(&pg6_xbox_GameInputCreate));
 }
 
+void test_dstorage_queue_steady_state_and_concurrency() {
+    clear_dstorage_virtual_files();
+    std::vector<uint8_t> payload(64u * 1024u);
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<uint8_t>((i * 29u + 7u) & 0xFFu);
+    }
+    register_dstorage_virtual_file("steady/audio_bank.awc", payload);
+
+    Pg6IDStorageFactory* factory = nullptr;
+    CHECK(pg6_xbox_DStorageGetFactory(&kIidIDStorageFactory, reinterpret_cast<void**>(&factory)) == S_OK_HR);
+    CHECK(factory != nullptr);
+
+    Pg6IDStorageFile* file = nullptr;
+    CHECK(factory->OpenFileA("steady/audio_bank.awc", kIidIDStorageFile, reinterpret_cast<void**>(&file)) == S_OK_HR);
+    CHECK(file != nullptr);
+
+    Pg6DStorageQueueDesc qdesc{};
+    qdesc.capacity = 128u;
+    Pg6IDStorageQueue* queue = nullptr;
+    CHECK(factory->CreateQueue(&qdesc, kIidIDStorageQueue, reinterpret_cast<void**>(&queue)) == S_OK_HR);
+    CHECK(queue != nullptr);
+
+    Pg6IDStorageStatusArray* status = nullptr;
+    CHECK(factory->CreateStatusArray(8u, "steady", kIidIDStorageStatusArray, reinterpret_cast<void**>(&status)) ==
+          S_OK_HR);
+    CHECK(status != nullptr);
+
+    // 1. 200 steady-state batches verifying recycled batch capacity & exact byte parity.
+    std::vector<uint8_t> out(4096u, 0u);
+    for (uint32_t iter = 0; iter < 200u; ++iter) {
+        const uint32_t off = (iter * 257u) % (static_cast<uint32_t>(payload.size()) - 4096u);
+        const uint32_t slot = iter & 7u;
+        queue->EnqueueRead(file, off, out.data(), 4096u);
+        queue->EnqueueStatus(status, slot);
+        queue->Submit();
+        CHECK(status->IsComplete(slot));
+        CHECK(status->GetHResult(slot) == S_OK_HR);
+        CHECK(std::memcmp(out.data(), payload.data() + off, 4096u) == 0);
+    }
+
+    // 2. Concurrent producer/submitter threads hammering the same queue safely.
+    constexpr int kThreads = 4;
+    constexpr int kIters = 50;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&, t] {
+            std::vector<uint8_t> local_buf(1024u, 0u);
+            for (int i = 0; i < kIters; ++i) {
+                const uint32_t off = static_cast<uint32_t>((t * 131 + i * 97) % (payload.size() - 1024u));
+                queue->EnqueueRead(file, off, local_buf.data(), 1024u);
+                queue->Submit();
+            }
+            // Verify last read landed validly (all submits completed synchronously).
+            Pg6DStorageErrorRecord err{};
+            if (queue->RetrieveErrorRecord(&err) != 0u) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(failures.load() == 0);
+
+    queue->Close();
+    status->Release();
+    queue->Release();
+    file->Release();
+    factory->Release();
+    clear_dstorage_virtual_files();
+}
+
 }  // namespace
 
 int main() {
@@ -969,6 +1042,7 @@ int main() {
     test_xmem_concurrent_map_unmap();
     test_xmem_fast_map_skips_fresh_zero_fill();
     test_dstorage_virtual_and_httpfs();
+    test_dstorage_queue_steady_state_and_concurrency();
     test_surface_blocks();
     test_xg_xs_texture_computer();
     test_game_input_bridge();

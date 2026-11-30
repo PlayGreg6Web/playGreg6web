@@ -602,6 +602,13 @@ bool request_exit(int32_t exit_code);
 // terminates the process: execution cannot resume after a host fault.
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc);
 
+// True when the calling thread is a guest thread other than the boot's main thread and the boot
+// has already ended (run bound, stop request, exit, fault): the outcome is decided, so a fault of
+// a thread that outlives it (e.g. the title's frame watchdog firing because the main thread was
+// stopped while the harness tears down) is logged and must not replace it. The caller parks the
+// thread instead of reporting the fault. False otherwise (report as usual).
+bool late_guest_fault(const char* kind);
+
 // Asks the running boot to stop cleanly (thread-safe, any thread, e.g. the live window's close):
 // the boot thread stops at its next dispatch like a bound (status limit, kind "stop_requested")
 // and the harness writes the normal report. Sticky until the process ends.
@@ -617,6 +624,21 @@ void request_boot_stop_fault(const char* kind, const std::string& message);
 // minidump while that thread's stack is still live. Null clears it.
 using FaultHookFn = void (*)(const std::string& fault_record_json);
 void set_fault_hook(FaultHookFn hook);
+
+// Saved CPU state and stack of one guest thread, for crash dumps (guest/minidump.h).
+struct GuestThreadSnapshot {
+    uint32_t thread_id = 0;
+    uint64_t rsp = 0;
+    uint64_t stack_limit = 0;
+    uint64_t stack_top = 0;
+    uint64_t gpr[16] = {};
+};
+// Snapshots the boot's guest threads (best effort: racy reads of running threads, and it gives up
+// on a lock another thread holds instead of blocking in a fault path). Returns the count written.
+size_t snapshot_guest_threads(GuestThreadSnapshot* out, size_t max);
+// The boot arena's geometry: host address = guest_base + guest VA, valid VAs are
+// [space_base, space_base + space_size). False without a valid arena.
+bool guest_address_space(uint64_t* guest_base, uint64_t* space_base, uint64_t* space_size);
 
 // Report / summary of the last boot (also after report_host_fault).
 std::string last_report_json();

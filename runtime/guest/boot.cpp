@@ -411,6 +411,9 @@ struct BootState {
     std::function<void(std::string_view)> report_sink;  // O36
     GuestThreadStartedFn guest_thread_started = nullptr;
     FaultGate fault_gate;  // first faulting thread owns capture_fault + the report; others park
+    // The boot thread left the guest: the outcome is decided. Guest threads that outlive it (the
+    // harness tears the GPU executor down before exiting) must not replace it with their faults.
+    std::atomic<bool> outcome_final{false};
     bool log_progress = true;
     std::chrono::steady_clock::time_point start;
 
@@ -534,6 +537,7 @@ BootState& boot() {
 
 thread_local GuestThreadContext* t_active = nullptr;
 thread_local bool t_running_boot = false;
+thread_local bool t_boot_thread = false;  // ran a boot's main thread (stays set after it returns)
 // Import call (index into BootState::imports, sequence number) running on this thread, for
 // attributing arena events to the API that caused them.
 thread_local long t_last_import = -1;
@@ -1646,13 +1650,18 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     if (!b.running.load(std::memory_order_relaxed)) {
         return;
     }
-    const uint64_t gen = b.generation.load(std::memory_order_acquire);
-    if (t_observer.generation != gen) {
+    // Per-call path (a sort loop dispatches a comparator per element): every thread_local is read
+    // once into a local, the probe checks are filtered before their arguments are gathered.
+    ThreadLocalObserver& obs = t_observer;
+    GuestThreadContext* const active = t_active;
+    uint64_t& dispatch_count = t_dispatch_count;
+    if (obs.generation != b.generation.load(std::memory_order_acquire)) {
         bind_thread_observer(b);
     }
-    if (++t_observer.dispatch_pending >= kDispatchBatchSize) {
-        t_observer.flush_dispatches();
+    if (++obs.dispatch_pending >= kDispatchBatchSize) {
+        obs.flush_dispatches();
     }
+    const bool synthetic = is_synthetic_address(target);
     if (b.bink.active()) {
         bool first = false;
         const long bink_index = b.bink.hit(target, &first);
@@ -1663,7 +1672,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     if (b.guest_probes.active()) {
         guest_probe_hit(b, state, b.guest_probes.find(target), target, false);
     }
-    if (b.audio_probes.active()) {
+    if (b.audio_probes.active() && b.audio_probes.may_hit(target)) {
         const uint64_t args[AudioProbes::kArgs] = {state->gpr[GuestReg::Rcx], state->gpr[GuestReg::Rdx],
                                                    state->gpr[GuestReg::R8], state->gpr[GuestReg::R9]};
         bool first = false;
@@ -1679,15 +1688,15 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         // With the fault record off only the latest slot is kept (event-trace caller / import
         // return address), so the write cost stays one slot.
         if (!b.fault_record) {
-            t_dispatch_count = 1;
+            dispatch_count = 1;
         }
-        DispatchRecord& d = b.fault_record ? t_dispatch_ring[t_dispatch_count++ % kDispatchRing]
+        DispatchRecord& d = b.fault_record ? t_dispatch_ring[dispatch_count++ % kDispatchRing]
                                            : t_dispatch_ring[0];
         d.target = target;
         d.rcx = state->gpr[GuestReg::Rcx];
         d.rdx = state->gpr[GuestReg::Rdx];
-        if (t_active != nullptr && b.arena != nullptr && rsp >= t_active->thread.stack_limit &&
-            rsp <= t_active->thread.stack_top - 8) {
+        if (active != nullptr && b.arena != nullptr && rsp >= active->thread.stack_limit &&
+            rsp <= active->thread.stack_top - 8) {
             // The thread's own stack is committed read/write for its whole life: read it like
             // lifted code does, without the arena lock (taken on every dispatch, it serialized
             // all guest threads).
@@ -1696,11 +1705,11 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             read_u64(*b.arena, rsp, return_address);
         }
         d.return_address = return_address;
-        if (t_observer.indirect_log && !is_synthetic_address(target)) {
-            t_observer.indirect_targets.note(return_address, target);
+        if (obs.indirect_log && !synthetic) {
+            obs.indirect_targets.note(return_address, target);
         }
     }
-    if (is_synthetic_address(target)) {
+    if (synthetic) {
         // Fast O(1) lookup for statically bound IAT slots; only fall back to describe_synthetic
         // once for host callables or dynamically bound slots.
         long index = -1;
@@ -1730,15 +1739,15 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             entry.args[1] = state->gpr[GuestReg::Rdx];
             entry.args[2] = state->gpr[GuestReg::R8];
             entry.args[3] = state->gpr[GuestReg::R9];
-            if (t_active != nullptr && b.arena != nullptr && rsp >= t_active->thread.stack_limit &&
-                t_active->thread.stack_top >= 0x30 && rsp <= t_active->thread.stack_top - 0x30) {
+            if (active != nullptr && b.arena != nullptr && rsp >= active->thread.stack_limit &&
+                active->thread.stack_top >= 0x30 && rsp <= active->thread.stack_top - 0x30) {
                 std::memcpy(&entry.args[4], b.arena->translate(rsp + 0x28), sizeof(entry.args[4]));
             } else if (b.arena != nullptr) {
                 read_u64(*b.arena, rsp + 0x28, entry.args[4]);
             }
-            entry.thread = t_active != nullptr ? t_active->thread_id : 0;
+            entry.thread = active != nullptr ? active->thread_id : 0;
             entry.return_address = return_address;
-            entry.ctx = t_active;
+            entry.ctx = active;
             const BootImport& imp = b.imports[static_cast<size_t>(index)].import;
             const char* first_call_milestone = nullptr;
             bool first_call = false;
@@ -1752,7 +1761,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
             }
             if (b.present_seen_atomic.load(std::memory_order_relaxed) && b.trace_limit == 0 && !first_call) {
                 // Steady-state post-present fast path: zero global mutex, zero map lookup.
-                t_observer.slot->record(entry);
+                obs.slot->record(entry);
             } else {
                 std::string strings;
                 if (b.trace_limit != 0) {
@@ -1775,8 +1784,8 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                         b.trace_truncated = true;
                     }
                 }
-                if (t_active != nullptr) {
-                    b.thread_last[t_active] = entry;
+                if (active != nullptr) {
+                    b.thread_last[active] = entry;
                 }
                 if (!b.present_seen) {
                     ++b.pre_present_counts[(static_cast<uint64_t>(entry.thread) << 32) | static_cast<uint32_t>(index)];
@@ -1814,7 +1823,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
                                                   [&](const FirstCall& f) { return f.name == info.name; });
                     if (!seen) {
                         b.first_calls.push_back(FirstCall{info.name, 0, elapsed_ms(),
-                                                          t_active != nullptr ? t_active->thread_id : 0});
+                                                          active != nullptr ? active->thread_id : 0});
                     }
                     break;
                 }
@@ -1825,7 +1834,7 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
         return;  // bounds can only stop the boot's own thread
     }
     if (g_stop_requested.load(std::memory_order_relaxed)) {
-        t_observer.flush_dispatches();
+        obs.flush_dispatches();
         if (const char* kind = g_stop_fault_kind.load(std::memory_order_acquire)) {
             stop_on_host_failure(state, kind, target);
         }
@@ -1833,14 +1842,14 @@ void boot_dispatch_observer(GuestState* state, uint64_t target) {
     }
     if (b.max_dispatches != 0) {
         const uint64_t total =
-            t_observer.dispatch_target->dispatches.load(std::memory_order_relaxed) + t_observer.dispatch_pending;
+            obs.dispatch_target->dispatches.load(std::memory_order_relaxed) + obs.dispatch_pending;
         if (total > b.max_dispatches) {
-            t_observer.flush_dispatches();
+            obs.flush_dispatches();
             stop_on_limit(state, "dispatch_limit", target);
         }
     }
-    if (b.max_wall_ms != 0 && (t_dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
-        t_observer.flush_dispatches();
+    if (b.max_wall_ms != 0 && (dispatch_count & kWallCheckMask) == 0 && elapsed_ms() > b.max_wall_ms) {
+        obs.flush_dispatches();
         stop_on_limit(state, "wall_time_limit", target);
     }
 }
@@ -4030,6 +4039,20 @@ void request_boot_stop_fault(const char* kind, const std::string& message) {
     g_stop_requested.store(true, std::memory_order_release);
 }
 
+bool late_guest_fault(const char* kind) {
+    BootState& b = boot();
+    if (!b.outcome_final.load(std::memory_order_acquire) || t_boot_thread || t_active == nullptr) {
+        return false;
+    }
+    t_observer.flush_dispatches();
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "[harness] guest thread %u: %s after the boot ended; the boot's outcome stays, thread parked",
+                  t_active->thread_id, kind != nullptr ? kind : "fault");
+    os::log(message);
+    return true;
+}
+
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc) {
     BootState& b = boot();
     if (!b.active) {
@@ -4083,6 +4106,50 @@ void set_fault_hook(FaultHookFn hook) {
 
 std::string last_report_json() {
     return boot().last_report;
+}
+
+size_t snapshot_guest_threads(GuestThreadSnapshot* out, size_t max) {
+    BootState& b = boot();
+    std::unique_lock<std::mutex> lock(b.mutex, std::try_to_lock);
+    for (int attempt = 0; !lock.owns_lock() && attempt < 50; ++attempt) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        if (lock.try_lock()) break;
+    }
+    if (!lock.owns_lock()) return 0;
+    size_t n = 0;
+    for (const auto& owned : b.threads) {
+        if (n >= max) break;
+        const GuestThreadContext* t = owned.get();
+        GuestState state = t->thread.state;
+        const auto slot_it = b.thread_state_slots.find(t);
+        if (slot_it != b.thread_state_slots.end()) {
+            const auto& slot = slot_it->second;
+            std::unique_lock<std::mutex> slock(slot->exit_mutex, std::try_to_lock);
+            if (slock.owns_lock()) {
+                if (slot->live_state != nullptr) {
+                    state = *slot->live_state;
+                } else if (slot->has_exited_state) {
+                    state = slot->exited_state;
+                }
+            }
+        }
+        GuestThreadSnapshot& s = out[n++];
+        s.thread_id = t->thread_id;
+        s.rsp = state.gpr[GuestReg::Rsp];
+        s.stack_limit = t->thread.stack_limit;
+        s.stack_top = t->thread.stack_top;
+        std::memcpy(s.gpr, state.gpr, sizeof(s.gpr));
+    }
+    return n;
+}
+
+bool guest_address_space(uint64_t* guest_base, uint64_t* space_base, uint64_t* space_size) {
+    const VirtualMemoryArena* arena = boot().arena;
+    if (arena == nullptr || !arena->valid()) return false;
+    *guest_base = arena->guest_base();
+    *space_base = arena->space_base();
+    *space_size = arena->space_size();
+    return true;
 }
 
 namespace {
@@ -4575,6 +4642,7 @@ void reset_boot() {
     b.tls_modules.clear();
     b.threads.clear();
     b.main_thread = nullptr;
+    b.outcome_final = false;
     {
         std::lock_guard<std::mutex> lock(b.mutex);
         if (b.dispatch_target) {
@@ -4733,6 +4801,7 @@ BootResult run_boot(const BootConfig& config) {
         b.arena_log_limit = config.arena_log_limit;
     }
     b.fault_gate.reset();
+    b.outcome_final = false;
     b.arena = config.arena != nullptr ? config.arena : os::win32::get_vmem_arena();
     // One arena everywhere: O16 bridge objects and lazily created guest threads live in it too.
     com::set_guest_memory(config.arena);
@@ -5023,6 +5092,7 @@ BootResult run_boot(const BootConfig& config) {
     install_hooks();
     b.running.store(true, std::memory_order_release);
     t_running_boot = true;
+    t_boot_thread = true;
 #if PG6_BOOT_HAS_EXCEPTIONS
     try {
         run_guest(config);
@@ -5033,6 +5103,7 @@ BootResult run_boot(const BootConfig& config) {
     run_guest(config);
 #endif
     t_running_boot = false;
+    b.outcome_final.store(true, std::memory_order_release);
     b.running.store(false, std::memory_order_release);
     remove_hooks();
     log_trap();

@@ -43,7 +43,7 @@
 //! serially in that order, so the analysis is identical for every thread count.
 //! [`discover`] uses [`default_threads`]; [`discover_with_threads`] takes an explicit count.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -185,13 +185,17 @@ fn check_continued_rounds(image: &CodeImage<'_>, threads: usize, fresh: &Analysi
         let first = session.round(&mut t);
         session.reclaim(first.clone());
         let again = session.round(&mut t);
-        assert_eq!(first, again, "a reclaimed session's round is not repeatable");
+        assert_eq!(
+            first, again,
+            "a reclaimed session's round is not repeatable"
+        );
         session.reclaim(again);
         session.add_entries(entries[split..].iter().copied());
         let continued = session.round(&mut t);
         if !session.diverged() {
             assert_eq!(
-                &continued, fresh,
+                &continued,
+                fresh,
                 "continued discovery ({split} of {} entries first) differs from a fresh run",
                 entries.len()
             );
@@ -303,7 +307,10 @@ impl<'i, 'a> Session<'i, 'a> {
     /// targets), or when a pointer-slot jump's slice starts at a block that loses an edge. The
     /// state is then unchanged but the session must not be continued (the caller starts over).
     pub fn add_no_return(&mut self, thunks: &BTreeSet<u64>) -> bool {
-        assert!(self.state.reclaimed.is_none(), "add_no_return before reclaim");
+        assert!(
+            self.state.reclaimed.is_none(),
+            "add_no_return before reclaim"
+        );
         let state = &mut self.state;
         if thunks.iter().any(|&t| state.is_setjmp_thunk(t)) {
             return false;
@@ -421,8 +428,9 @@ impl<'i, 'a> Session<'i, 'a> {
             state.diverged = true;
         }
         let demoted = t.time(Phase::VerifyJumpTables, || state.verify_jump_tables());
-        let unresolved_jumps =
-            t.time(Phase::ClassifyUnresolved, || state.classify_unresolved_jumps());
+        let unresolved_jumps = t.time(Phase::ClassifyUnresolved, || {
+            state.classify_unresolved_jumps()
+        });
         let pointer_slots = std::mem::take(&mut state.pointer_slots);
 
         let relocations = t.time(Phase::Relocations, || {
@@ -479,7 +487,8 @@ impl Session<'_, '_> {
         drop_in_background((shells, relocations, unresolved_jumps));
         // `(start, function, position)` of every copy, sorted: the first of each start is the
         // copy of the first function in entry order.
-        let mut order: Vec<(u64, u32, u32)> = Vec::new();
+        let total_copies: usize = parts.iter().map(Vec::len).sum();
+        let mut order: Vec<(u64, u32, u32)> = Vec::with_capacity(total_copies);
         for (part, blocks) in parts.iter().enumerate() {
             for (position, &(start, _)) in blocks.iter().enumerate() {
                 order.push((start, part as u32, position as u32));
@@ -547,7 +556,10 @@ impl Discovery<'_, '_> {
             return Cut::Keep;
         };
         if !matches!(call.target, CallTarget::Direct(_))
-            || block.calls.last().is_some_and(|last| last.site != call.site)
+            || block
+                .calls
+                .last()
+                .is_some_and(|last| last.site != call.site)
             || block
                 .diagnostics
                 .iter()
@@ -581,9 +593,7 @@ impl Discovery<'_, '_> {
                 let table = &self.image.function_table;
                 let entry = !table.is_empty()
                     && table.function_at(target) == Some(target)
-                    && table
-                        .function_at(jmp.ip())
-                        .is_some_and(|src| src != target);
+                    && table.function_at(jmp.ip()).is_some_and(|src| src != target);
                 if entry && !self.seeds.contains(&target) {
                     return Cut::Refuse;
                 }
@@ -802,7 +812,11 @@ fn par_map<T: Sync, R: Send>(threads: usize, items: &[T], f: impl Fn(&T) -> R + 
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     parts.sort_unstable_by_key(|(start, _)| *start);
-    parts.into_iter().flat_map(|(_, part)| part).collect()
+    let mut out = Vec::with_capacity(items.len());
+    for (_, part) in parts {
+        out.extend(part);
+    }
+    out
 }
 
 /// [`par_map`] for scans that find few results per item: `f` pushes the results of an item to
@@ -814,16 +828,19 @@ fn par_flat_map<T: Sync, R: Send>(
 ) -> Vec<R> {
     let chunk = (items.len() / (threads.max(1) * 64)).max(1);
     let chunks: Vec<&[T]> = items.chunks(chunk).collect();
-    par_map(threads, &chunks, |chunk| {
+    let nested = par_map(threads, &chunks, |chunk| {
         let mut out = Vec::new();
         for item in *chunk {
             f(item, &mut out);
         }
         out
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+    });
+    let total: usize = nested.iter().map(Vec::len).sum();
+    let mut out = Vec::with_capacity(total);
+    for part in nested {
+        out.extend(part);
+    }
+    out
 }
 
 /// Relocations of a resolved table: the table and index-table reads plus one per entry.
@@ -1601,16 +1618,14 @@ impl<'i, 'a> Discovery<'i, 'a> {
         if live.is_empty() {
             return None;
         }
-        let preds_of = |b: u64| -> Vec<u64> {
-            preds.get(&b).map_or_else(Vec::new, |p| p.sources())
-        };
+        let preds_of =
+            |b: u64| -> Vec<u64> { preds.get(&b).map_or_else(Vec::new, |p| p.sources()) };
         let is_entry = |b: u64| {
             self.entries.contains(&b)
                 || self.return_sites.contains(&b)
                 || self.resume_targets.contains(&b)
         };
-        let facts =
-            reach::reaching_facts(&self.blocks, &preds_of, &is_entry, first_block, &live)?;
+        let facts = reach::reaching_facts(&self.blocks, &preds_of, &is_entry, first_block, &live)?;
         let contains = |va: u64| self.image.contains(va);
         let constants: Vec<(Instruction, bool)> = facts
             .values
@@ -1749,13 +1764,12 @@ impl<'i, 'a> Discovery<'i, 'a> {
                     .then(|| self.entries.range(..=site).next_back().copied())
                     .flatten()
             })?;
-        let mut resumes = self.resume_targets.clone();
-        resumes.extend(self.return_sites.iter().copied());
         jump_table::resolve_in_subgraph(
             self.image,
             &self.blocks,
             &self.entries,
-            &resumes,
+            &self.resume_targets,
+            &self.return_sites,
             owner,
             jmp_block,
             leaf,
@@ -1781,9 +1795,8 @@ impl<'i, 'a> Discovery<'i, 'a> {
         if live.is_empty() {
             return None;
         }
-        let preds_of = |b: u64| -> Vec<u64> {
-            preds.get(&b).map_or_else(Vec::new, |p| p.sources())
-        };
+        let preds_of =
+            |b: u64| -> Vec<u64> { preds.get(&b).map_or_else(Vec::new, |p| p.sources()) };
         let is_entry = |b: u64| {
             self.entries.contains(&b)
                 || self.return_sites.contains(&b)
@@ -1895,6 +1908,7 @@ impl<'i, 'a> Discovery<'i, 'a> {
     fn seed_pointer_slots(&mut self) -> bool {
         self.check_preds();
         let preds = &self.preds;
+        let has_relocs = !self.image.data_relocs.is_empty();
         let blocks: Vec<&BasicBlock> = self.blocks.values().collect();
         let jumps: Vec<u64> = par_flat_map(self.threads, &blocks, |block, out| {
             if block.terminator == Terminator::IndirectJump
@@ -1914,26 +1928,9 @@ impl<'i, 'a> Discovery<'i, 'a> {
             });
             (site, hit)
         });
-        let mut progress = false;
-        for (site, hit) in found {
-            if let Some((slot, target)) = hit {
-                self.slot_checked.insert(site);
-                self.pointer_slots.insert(site, (slot, target));
-                if !self.entries.contains(&target) {
-                    self.add_function(target);
-                    progress = true;
-                }
-            }
-        }
-
-        if self.image.data_relocs.is_empty() {
-            return progress;
-        }
-
-        // `(is call, site, slot, relocated code target of the slot)`, read-only and in block
-        // order; jumps are applied before calls, as before.
-        let blocks: Vec<&BasicBlock> = self.blocks.values().collect();
-        let found: Vec<(bool, u64, u64, Option<u64>)> =
+        let rip_found: Vec<(bool, u64, u64, Option<u64>)> = if has_relocs {
+            // `(is call, site, slot, relocated code target of the slot)`, read-only and in block
+            // order; jumps are applied before calls, as before.
             par_flat_map(self.threads, &blocks, |block, out| {
                 if block.terminator == Terminator::IndirectJump
                     && let Some(site) = block.instructions.last().map(Instruction::ip)
@@ -1952,10 +1949,27 @@ impl<'i, 'a> Discovery<'i, 'a> {
                         out.push((true, call.site, slot, self.relocated_code_target(slot)));
                     }
                 }
-            });
+            })
+        } else {
+            Vec::new()
+        };
         drop(blocks);
+        let mut progress = false;
+        for (site, hit) in found {
+            if let Some((slot, target)) = hit {
+                self.slot_checked.insert(site);
+                self.pointer_slots.insert(site, (slot, target));
+                if !self.entries.contains(&target) {
+                    self.add_function(target);
+                    progress = true;
+                }
+            }
+        }
+        if !has_relocs {
+            return progress;
+        }
         let (rip_calls, rip_jumps): (Vec<_>, Vec<_>) =
-            found.into_iter().partition(|&(call, ..)| call);
+            rip_found.into_iter().partition(|&(call, ..)| call);
         for (_, site, slot, target) in rip_jumps {
             self.slot_checked.insert(site);
             if let Some(target) = target {
@@ -2115,12 +2129,19 @@ impl<'i, 'a> Discovery<'i, 'a> {
             }
         }
         for table in resolved {
+            let unique_targets = table.unique_targets();
             if let Some(start) = self.jump_block(table.site) {
-                let targets: BTreeSet<u64> = table.all_targets().collect();
-                self.set_successors(start, targets.into_iter().map(Edge::JumpTable).collect());
+                self.set_successors(
+                    start,
+                    unique_targets
+                        .iter()
+                        .copied()
+                        .map(Edge::JumpTable)
+                        .collect(),
+                );
             }
             let tail_calls = jump_table::is_fn_table(self.image, &table);
-            for target in table.unique_targets() {
+            for target in unique_targets {
                 // A function-pointer table's cases are other functions' entries (tail calls).
                 if tail_calls {
                     self.add_function(target);
@@ -2155,7 +2176,9 @@ impl<'i, 'a> Discovery<'i, 'a> {
             .filter(|(site, shape)| {
                 !self.jump_tables.contains_key(site)
                     && self.jump_retries.get(site).copied().unwrap_or(0) < MAX_TABLE_REVISIONS
-                    && self.jump_shape(**site, preds).is_some_and(|now| now != **shape)
+                    && self
+                        .jump_shape(**site, preds)
+                        .is_some_and(|now| now != **shape)
             })
             .map(|(&site, _)| site)
             .collect();
@@ -2215,12 +2238,19 @@ impl<'i, 'a> Discovery<'i, 'a> {
             if self.warm && *revisions >= MAX_TABLE_REVISIONS {
                 self.diverged = true;
             }
+            let unique_targets = table.unique_targets();
             if let Some(start) = self.jump_block(table.site) {
-                let targets: BTreeSet<u64> = table.all_targets().collect();
-                self.set_successors(start, targets.into_iter().map(Edge::JumpTable).collect());
+                self.set_successors(
+                    start,
+                    unique_targets
+                        .iter()
+                        .copied()
+                        .map(Edge::JumpTable)
+                        .collect(),
+                );
             }
             let tail_calls = jump_table::is_fn_table(self.image, &table);
-            for target in table.unique_targets() {
+            for target in unique_targets {
                 // A function-pointer table's cases are other functions' entries (tail calls).
                 if tail_calls {
                     self.add_function(target);
@@ -2300,7 +2330,7 @@ impl<'i, 'a> Discovery<'i, 'a> {
         // Membership: blocks reachable from each entry through intra-function edges (one
         // independent walk per entry, run as a parallel wave).
         let members: Vec<Vec<usize>> = par_map(self.threads, &entries, |&entry| {
-            let mut seen: BTreeSet<u64> = BTreeSet::new();
+            let mut seen: HashSet<u64> = HashSet::new();
             let mut stack: Vec<u64> = vec![entry];
             stack.extend(roots.get(&entry).into_iter().flatten().rev());
             let mut list = Vec::new();
@@ -2314,7 +2344,7 @@ impl<'i, 'a> Discovery<'i, 'a> {
                 list.push(index);
                 for edge in &blocks[index].1.successors {
                     if let Some(target) = edge.intra_target()
-                        && (target == entry || !self.entries.contains(&target))
+                        && (target == entry || entries.binary_search(&target).is_err())
                     {
                         stack.push(target);
                     }
@@ -2368,7 +2398,7 @@ impl<'i, 'a> Discovery<'i, 'a> {
             let mut callees = BTreeSet::new();
             let tail_call = |edge: &Edge| {
                 edge.intra_target()
-                    .is_some_and(|target| target != entry && self.entries.contains(&target))
+                    .is_some_and(|target| target != entry && entries.binary_search(&target).is_ok())
             };
             let blocks: BTreeMap<u64, BasicBlock> = own
                 .into_iter()
@@ -2386,7 +2416,7 @@ impl<'i, 'a> Discovery<'i, 'a> {
                     }
                     for call in &block.calls {
                         if let CallTarget::Direct(target) = call.target
-                            && self.entries.contains(&target)
+                            && entries.binary_search(&target).is_ok()
                         {
                             callees.insert(target);
                         }
@@ -2394,12 +2424,24 @@ impl<'i, 'a> Discovery<'i, 'a> {
                     (va, block)
                 })
                 .collect();
-            let owned = roots.get(&entry).into_iter().flatten();
-            let resume_targets = owned
-                .chain(self.return_sites.iter())
-                .copied()
-                .filter(|va| blocks.contains_key(va))
-                .collect();
+            let mut resume_targets = BTreeSet::new();
+            if let Some(owned) = roots.get(&entry) {
+                for &va in owned {
+                    if blocks.contains_key(&va) {
+                        resume_targets.insert(va);
+                    }
+                }
+            }
+            if !self.return_sites.is_empty()
+                && let (Some((&min_va, _)), Some((&max_va, _))) =
+                    (blocks.first_key_value(), blocks.last_key_value())
+            {
+                for &va in self.return_sites.range(min_va..=max_va) {
+                    if blocks.contains_key(&va) {
+                        resume_targets.insert(va);
+                    }
+                }
+            }
             let function = Function {
                 entry,
                 blocks,
@@ -2422,13 +2464,11 @@ impl<'i, 'a> Discovery<'i, 'a> {
 
 /// `prefix` (synthetic instructions, `true` = a branch known not taken) followed by `trace`.
 fn prefixed<'a>(prefix: &'a [(Instruction, bool)], trace: &[Step<'a>]) -> Vec<Step<'a>> {
-    let mut out: Vec<Step<'a>> = prefix
-        .iter()
-        .map(|(instr, not_taken)| Step {
-            instr,
-            taken: not_taken.then_some(false),
-        })
-        .collect();
+    let mut out: Vec<Step<'a>> = Vec::with_capacity(prefix.len() + trace.len());
+    out.extend(prefix.iter().map(|(instr, not_taken)| Step {
+        instr,
+        taken: not_taken.then_some(false),
+    }));
     out.extend(trace.iter().copied());
     out
 }
@@ -2437,11 +2477,12 @@ fn prefixed<'a>(prefix: &'a [(Instruction, bool)], trace: &[Step<'a>]) -> Vec<St
 fn live_in_registers(trace: &[Step<'_>]) -> Vec<iced_x86::Register> {
     use iced_x86::OpAccess;
     let mut info = iced_x86::InstructionInfoFactory::new();
-    let mut written: Vec<iced_x86::Register> = Vec::new();
+    let mut written_mask: u16 = 0;
+    let mut live_mask: u16 = 0;
     let mut live: Vec<iced_x86::Register> = Vec::new();
     for step in trace {
-        let used = info.info(step.instr).used_registers().to_vec();
-        for u in &used {
+        let used = info.info(step.instr).used_registers();
+        for u in used {
             let full = u.register().full_register();
             if !full.is_gpr64() || full == iced_x86::Register::RSP {
                 continue;
@@ -2450,17 +2491,16 @@ fn live_in_registers(trace: &[Step<'_>]) -> Vec<iced_x86::Register> {
                 u.access(),
                 OpAccess::Read | OpAccess::CondRead | OpAccess::ReadWrite | OpAccess::ReadCondWrite
             );
-            if reads && !written.contains(&full) && !live.contains(&full) {
+            let bit = 1u16 << full.number();
+            if reads && (written_mask & bit) == 0 && (live_mask & bit) == 0 {
+                live_mask |= bit;
                 live.push(full);
             }
         }
-        for u in &used {
+        for u in used {
             let full = u.register().full_register();
-            if full.is_gpr64()
-                && matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite)
-                && !written.contains(&full)
-            {
-                written.push(full);
+            if full.is_gpr64() && matches!(u.access(), OpAccess::Write | OpAccess::ReadWrite) {
+                written_mask |= 1u16 << full.number();
             }
         }
     }
@@ -2933,9 +2973,15 @@ mod tests {
                 let fresh = discover(&image_with(entries, &[0x60]));
                 assert_eq!(continued, fresh);
                 let b = block(func(&fresh, 7), 7);
-                assert_eq!((b.terminator, b.end), (Terminator::NoReturnCall, TEXT + 0xc));
+                assert_eq!(
+                    (b.terminator, b.end),
+                    (Terminator::NoReturnCall, TEXT + 0xc)
+                );
                 let b = block(func(&fresh, 0xd), 0x11);
-                assert_eq!((b.terminator, b.end), (Terminator::NoReturnCall, TEXT + 0x16));
+                assert_eq!(
+                    (b.terminator, b.end),
+                    (Terminator::NoReturnCall, TEXT + 0x16)
+                );
             }
         }
     }
@@ -3490,14 +3536,14 @@ mod tests {
         let valid_deferred = (TEXT + 0x10, TEXT + 0x18);
         let seeds_a = vec![
             valid_deferred,
-            (TEXT, DATA),                  // non-executable target
-            (TEXT, 0),                     // unmapped target
-            (TEXT, u64::MAX),              // max VA target
-            (TEXT, TEXT + 0x40),           // zero-fill executable tail
-            (DATA, TEXT + 0x11),           // non-executable owner
-            (u64::MAX, TEXT + 0x11),       // unmapped owner
-            (TEXT + 0x13, TEXT + 0x18),    // uncalled code owner (never a function)
-            valid_deferred,                // duplicate
+            (TEXT, DATA),               // non-executable target
+            (TEXT, 0),                  // unmapped target
+            (TEXT, u64::MAX),           // max VA target
+            (TEXT, TEXT + 0x40),        // zero-fill executable tail
+            (DATA, TEXT + 0x11),        // non-executable owner
+            (u64::MAX, TEXT + 0x11),    // unmapped owner
+            (TEXT + 0x13, TEXT + 0x18), // uncalled code owner (never a function)
+            valid_deferred,             // duplicate
         ];
         let mut seeds_b = seeds_a.clone();
         seeds_b.reverse();
@@ -3540,11 +3586,12 @@ mod tests {
             setjmp_slots: vec![DATA],
             ..Default::default()
         };
-        image.function_table = crate::pdata::FunctionTable::new(vec![crate::pdata::FunctionRange {
-            start: TEXT,
-            end: TEXT + 0x100,
-            function: TEXT,
-        }]);
+        image.function_table =
+            crate::pdata::FunctionTable::new(vec![crate::pdata::FunctionRange {
+                start: TEXT,
+                end: TEXT + 0x100,
+                function: TEXT,
+            }]);
 
         let analysis = discover(&image);
         let f = func(&analysis, 0);

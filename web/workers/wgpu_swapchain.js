@@ -61,6 +61,8 @@
   });
 
   const DEFAULT_CLEAR_COLOR = Object.freeze({ r: 0.05, g: 0.07, b: 0.11, a: 1.0 });
+  const EMPTY_OBJECT = Object.freeze({});
+  const NO_DISPLAY_BOUNDS_UPDATE = Object.freeze({ provided: false, bounds: null });
   const DEFAULT_FORMAT = 'bgra8unorm';
   const DEFAULT_ALPHA_MODE = 'opaque';
   const DEFAULT_MAX_DIMENSION = 8192;
@@ -272,11 +274,28 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     if (typeof format !== 'string' || format.length === 0) {
       return false;
     }
+    if (format === 'bgra8unorm' || format === 'rgba8unorm' || format === 'rgba16float') {
+      return false;
+    }
+    if (format === 'bgra8unorm-srgb' || format === 'rgba8unorm-srgb' || format.endsWith('-srgb')) {
+      return true;
+    }
     return format.trim().toLowerCase().endsWith('-srgb');
   }
 
   function isHdrStreamFormat(format) {
     if (typeof format !== 'string' || format.length === 0) {
+      return false;
+    }
+    if (HDR_STREAM_FORMAT_SET.has(format)) {
+      return true;
+    }
+    if (
+      format === 'bgra8unorm' ||
+      format === 'rgba8unorm' ||
+      format === 'bgra8unorm-srgb' ||
+      format === 'rgba8unorm-srgb'
+    ) {
       return false;
     }
     return HDR_STREAM_FORMAT_SET.has(format.trim().toLowerCase());
@@ -654,7 +673,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
    * @param {number} [maxDimension]
    * @returns {{ width: number, height: number, clamped: boolean }}
    */
-  function clampToDisplayBounds(requestedWidth, requestedHeight, displayBounds, maxDimension) {
+  function clampToDisplayBoundsInto(requestedWidth, requestedHeight, displayBounds, maxDimension, out) {
     const reqW = Math.max(1, Math.round(requestedWidth));
     const reqH = Math.max(1, Math.round(requestedHeight));
     if (
@@ -665,7 +684,10 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       displayBounds.maxDisplayWidth < 1 ||
       displayBounds.maxDisplayHeight < 1
     ) {
-      return { width: reqW, height: reqH, clamped: false };
+      out.width = reqW;
+      out.height = reqH;
+      out.clamped = false;
+      return out;
     }
 
     let limitW = Math.floor(displayBounds.maxDisplayWidth);
@@ -677,37 +699,53 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     }
 
     if (reqW <= limitW && reqH <= limitH) {
-      return { width: reqW, height: reqH, clamped: false };
+      out.width = reqW;
+      out.height = reqH;
+      out.clamped = false;
+      return out;
     }
 
     const scale = Math.min(limitW / reqW, limitH / reqH);
     const width = Math.max(1, Math.min(limitW, Math.round(reqW * scale)));
     const height = Math.max(1, Math.min(limitH, Math.round(reqH * scale)));
-    return {
-      width,
-      height,
-      clamped: width < reqW || height < reqH,
-    };
+    out.width = width;
+    out.height = height;
+    out.clamped = width < reqW || height < reqH;
+    return out;
+  }
+
+  function clampToDisplayBounds(requestedWidth, requestedHeight, displayBounds, maxDimension) {
+    return clampToDisplayBoundsInto(requestedWidth, requestedHeight, displayBounds, maxDimension, {
+      width: 0,
+      height: 0,
+      clamped: false,
+    });
+  }
+
+  function writeClearColor(clearColor, out) {
+    if (!clearColor) {
+      out.r = DEFAULT_CLEAR_COLOR.r;
+      out.g = DEFAULT_CLEAR_COLOR.g;
+      out.b = DEFAULT_CLEAR_COLOR.b;
+      out.a = DEFAULT_CLEAR_COLOR.a;
+      return out;
+    }
+    if (Array.isArray(clearColor) && clearColor.length >= 4) {
+      out.r = clearColor[0];
+      out.g = clearColor[1];
+      out.b = clearColor[2];
+      out.a = clearColor[3];
+      return out;
+    }
+    out.r = typeof clearColor.r === 'number' ? clearColor.r : DEFAULT_CLEAR_COLOR.r;
+    out.g = typeof clearColor.g === 'number' ? clearColor.g : DEFAULT_CLEAR_COLOR.g;
+    out.b = typeof clearColor.b === 'number' ? clearColor.b : DEFAULT_CLEAR_COLOR.b;
+    out.a = typeof clearColor.a === 'number' ? clearColor.a : DEFAULT_CLEAR_COLOR.a;
+    return out;
   }
 
   function normalizeClearColor(clearColor) {
-    if (!clearColor) {
-      return { ...DEFAULT_CLEAR_COLOR };
-    }
-    if (Array.isArray(clearColor) && clearColor.length >= 4) {
-      return {
-        r: clearColor[0],
-        g: clearColor[1],
-        b: clearColor[2],
-        a: clearColor[3],
-      };
-    }
-    return {
-      r: typeof clearColor.r === 'number' ? clearColor.r : DEFAULT_CLEAR_COLOR.r,
-      g: typeof clearColor.g === 'number' ? clearColor.g : DEFAULT_CLEAR_COLOR.g,
-      b: typeof clearColor.b === 'number' ? clearColor.b : DEFAULT_CLEAR_COLOR.b,
-      a: typeof clearColor.a === 'number' ? clearColor.a : DEFAULT_CLEAR_COLOR.a,
-    };
+    return writeClearColor(clearColor, { r: 0, g: 0, b: 0, a: 1 });
   }
 
   function classifyGpuErrorType(raw) {
@@ -1006,6 +1044,93 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._depthTextureView = null;
       this._depthTextureMeta = null;
 
+      // Single-frame cached canvas GPUTextureView keyed by GPUTexture identity.
+      this._cachedCurrentTexture = null;
+      this._cachedCurrentTextureView = null;
+      this._cachedCurrentViewFormat = null;
+      this._cachedCurrentTextureFormattedView = null;
+
+      // Pre-allocated monomorphic GPURenderPassDescriptor scratch shells for zero-alloc acquireRenderPassDescriptor().
+      this._rpColorClearValue = {
+        r: DEFAULT_CLEAR_COLOR.r,
+        g: DEFAULT_CLEAR_COLOR.g,
+        b: DEFAULT_CLEAR_COLOR.b,
+        a: DEFAULT_CLEAR_COLOR.a,
+      };
+      this._rpColorAttachmentClear = {
+        view: null,
+        loadOp: 'clear',
+        storeOp: 'store',
+        clearValue: this._rpColorClearValue,
+      };
+      this._rpColorAttachmentLoad = {
+        view: null,
+        loadOp: 'load',
+        storeOp: 'store',
+      };
+      this._rpColorAttachmentsClear = [this._rpColorAttachmentClear];
+      this._rpColorAttachmentsLoad = [this._rpColorAttachmentLoad];
+      this._rpDepthClear = {
+        view: null,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+        depthClearValue: 1.0,
+      };
+      this._rpDepthLoad = {
+        view: null,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+      };
+      this._rpDepthStencilCC = {
+        view: null,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+        depthClearValue: 1.0,
+        stencilLoadOp: 'clear',
+        stencilStoreOp: 'store',
+        stencilClearValue: 0,
+      };
+      this._rpDepthStencilCL = {
+        view: null,
+        depthLoadOp: 'clear',
+        depthStoreOp: 'store',
+        depthClearValue: 1.0,
+        stencilLoadOp: 'load',
+        stencilStoreOp: 'store',
+      };
+      this._rpDepthStencilLC = {
+        view: null,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+        stencilLoadOp: 'clear',
+        stencilStoreOp: 'store',
+        stencilClearValue: 0,
+      };
+      this._rpDepthStencilLL = {
+        view: null,
+        depthLoadOp: 'load',
+        depthStoreOp: 'store',
+        stencilLoadOp: 'load',
+        stencilStoreOp: 'store',
+      };
+      this._rpDescColorOnly = {
+        colorAttachments: this._rpColorAttachmentsClear,
+      };
+      this._rpDescColorOnlyLabeled = {
+        colorAttachments: this._rpColorAttachmentsClear,
+        label: '',
+      };
+      this._rpDescColorDepth = {
+        colorAttachments: this._rpColorAttachmentsClear,
+        depthStencilAttachment: this._rpDepthClear,
+      };
+      this._rpDescColorDepthLabeled = {
+        colorAttachments: this._rpColorAttachmentsClear,
+        depthStencilAttachment: this._rpDepthClear,
+        label: '',
+      };
+      this._clampScratch = { width: 0, height: 0, clamped: false };
+
       this._intermediateTexture = null;
       this._intermediateTextureView = null;
       this._intermediateTextureMeta = null;
@@ -1023,6 +1148,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         device: null,
       };
       this._blitBindGroupCache = new Map();
+      this._blitBindGroupCacheCount = 0;
       this._blitBindGroupEntry0 = { binding: 0, resource: null };
       this._blitBindGroupEntry1 = { binding: 1, resource: null };
       this._blitBindGroupDescriptor = {
@@ -1069,6 +1195,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         device: null,
       };
       this._toneMapBindGroupCache = new Map();
+      this._toneMapBindGroupCacheCount = 0;
       this._toneMapBindGroupEntry0 = { binding: 0, resource: null };
       this._toneMapBindGroupEntry1 = { binding: 1, resource: null };
       this._toneMapBindGroupBufferBinding = {
@@ -1361,6 +1488,24 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       return Math.min(this._maxDimension, deviceLimit);
     }
 
+    _clearCurrentTextureViewCache() {
+      this._cachedCurrentTexture = null;
+      this._cachedCurrentTextureView = null;
+      this._cachedCurrentViewFormat = null;
+      this._cachedCurrentTextureFormattedView = null;
+      this._rpColorAttachmentClear.view = null;
+      this._rpColorAttachmentLoad.view = null;
+    }
+
+    _clearRenderPassDepthViews() {
+      this._rpDepthClear.view = null;
+      this._rpDepthLoad.view = null;
+      this._rpDepthStencilCC.view = null;
+      this._rpDepthStencilCL.view = null;
+      this._rpDepthStencilLC.view = null;
+      this._rpDepthStencilLL.view = null;
+    }
+
     _destroyDepthTexture() {
       if (this._depthTexture) {
         if (typeof this._depthTexture.destroy === 'function') {
@@ -1370,6 +1515,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       }
       this._depthTextureView = null;
       this._depthTextureMeta = null;
+      this._clearRenderPassDepthViews();
     }
 
     _ensureDepthTexture() {
@@ -1434,6 +1580,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         }
         this._blitBindGroupCache.clear();
       }
+      this._blitBindGroupCacheCount = 0;
       this._blitBindGroupDescriptor.layout = undefined;
       this._blitBindGroupEntry0.resource = null;
       this._blitBindGroupEntry1.resource = null;
@@ -1452,6 +1599,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         }
         this._toneMapBindGroupCache.clear();
       }
+      this._toneMapBindGroupCacheCount = 0;
       this._toneMapBindGroupDescriptor.layout = undefined;
       this._toneMapBindGroupEntry0.resource = null;
       this._toneMapBindGroupEntry1.resource = null;
@@ -1748,22 +1896,23 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
       const bindGroup = device.createBindGroup(this._toneMapBindGroupDescriptor);
 
-      let totalCached = 0;
-      for (const map of this._toneMapBindGroupCache.values()) {
-        totalCached += map.size;
-      }
-      if (totalCached >= MAX_BLIT_BIND_GROUP_CACHE) {
+      if (this._toneMapBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
         for (const map of this._toneMapBindGroupCache.values()) {
           map.clear();
         }
         this._toneMapBindGroupCache.clear();
+        this._toneMapBindGroupCacheCount = 0;
         bySampler = undefined;
       }
       if (!bySampler) {
         bySampler = new Map();
         this._toneMapBindGroupCache.set(sourceView, bySampler);
       }
+      const hadExisting = bySampler.has(sampler);
       bySampler.set(sampler, { pipeline, device, buffer: uniformBuffer, bindGroup });
+      if (!hadExisting) {
+        this._toneMapBindGroupCacheCount += 1;
+      }
 
       this._toneMapBindGroup = bindGroup;
       meta.texture = texture;
@@ -1948,22 +2097,23 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
       const bindGroup = device.createBindGroup(this._blitBindGroupDescriptor);
 
-      let totalCached = 0;
-      for (const map of this._blitBindGroupCache.values()) {
-        totalCached += map.size;
-      }
-      if (totalCached >= MAX_BLIT_BIND_GROUP_CACHE) {
+      if (this._blitBindGroupCacheCount >= MAX_BLIT_BIND_GROUP_CACHE) {
         for (const map of this._blitBindGroupCache.values()) {
           map.clear();
         }
         this._blitBindGroupCache.clear();
+        this._blitBindGroupCacheCount = 0;
         bySampler = undefined;
       }
       if (!bySampler) {
         bySampler = new Map();
         this._blitBindGroupCache.set(sourceView, bySampler);
       }
+      const hadExisting = bySampler.has(sampler);
       bySampler.set(sampler, { pipeline, device, bindGroup });
+      if (!hadExisting) {
+        this._blitBindGroupCacheCount += 1;
+      }
 
       this._blitBindGroup = bindGroup;
       meta.texture = texture;
@@ -1996,6 +2146,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         }
         this._isDeviceLost = true;
         this._lastDeviceLostInfo = info || { reason: 'unknown', message: '' };
+        this._clearCurrentTextureViewCache();
         this._destroyDepthTexture();
         this._destroyBlitResources();
 
@@ -2137,6 +2288,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
     _replaceDevice(newDevice) {
       this._deviceLostGeneration += 1;
       this._unhookUncapturedError();
+      this._clearCurrentTextureViewCache();
       this._destroyDepthTexture();
       this._destroyBlitResources();
 
@@ -2359,6 +2511,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       applied.viewFormatsKey = effectiveViewFormatsKey;
       this._hasAppliedConfig = true;
       this._reconfigureCount += 1;
+      this._clearCurrentTextureViewCache();
       this._invalidateBlitBindGroup();
       this._ensureDepthTexture();
       if (this._usesBlitFallback) {
@@ -2882,7 +3035,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const displayBoundsUpdate =
         displayOptions !== undefined
           ? extractDisplayBoundsOption(displayOptions, true)
-          : { provided: false, bounds: null };
+          : NO_DISPLAY_BOUNDS_UPDATE;
       const effectiveDisplayBounds = displayBoundsUpdate.provided
         ? displayBoundsUpdate.bounds
         : this._displayBounds;
@@ -2896,11 +3049,12 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       const maxDim = this._effectiveMaxDimension();
       const requestedWidth = clampDimension(cssWidth, effectiveDpr, maxDim);
       const requestedHeight = clampDimension(cssHeight, effectiveDpr, maxDim);
-      const clamped = clampToDisplayBounds(
+      const clamped = clampToDisplayBoundsInto(
         requestedWidth,
         requestedHeight,
         effectiveDisplayBounds,
-        maxDim
+        maxDim,
+        this._clampScratch
       );
       const nextWidth = clamped.width;
       const nextHeight = clamped.height;
@@ -3001,6 +3155,57 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       return true;
     }
 
+    _getCurrentCanvasTextureView(viewDescriptor) {
+      const currentTexture = this._context.getCurrentTexture();
+      if (viewDescriptor === undefined) {
+        if (
+          currentTexture === this._cachedCurrentTexture &&
+          this._cachedCurrentTextureView !== null
+        ) {
+          return this._cachedCurrentTextureView;
+        }
+        const view = currentTexture.createView();
+        if (currentTexture !== this._cachedCurrentTexture) {
+          this._cachedCurrentTexture = currentTexture;
+          this._cachedCurrentViewFormat = null;
+          this._cachedCurrentTextureFormattedView = null;
+        }
+        this._cachedCurrentTextureView = view;
+        return view;
+      }
+
+      if (
+        viewDescriptor !== null &&
+        typeof viewDescriptor === 'object' &&
+        typeof viewDescriptor.format === 'string' &&
+        viewDescriptor.baseMipLevel === undefined &&
+        viewDescriptor.mipLevelCount === undefined &&
+        viewDescriptor.baseArrayLayer === undefined &&
+        viewDescriptor.arrayLayerCount === undefined &&
+        viewDescriptor.dimension === undefined &&
+        viewDescriptor.aspect === undefined &&
+        viewDescriptor.label === undefined
+      ) {
+        if (
+          currentTexture === this._cachedCurrentTexture &&
+          this._cachedCurrentViewFormat === viewDescriptor.format &&
+          this._cachedCurrentTextureFormattedView !== null
+        ) {
+          return this._cachedCurrentTextureFormattedView;
+        }
+        const view = currentTexture.createView(viewDescriptor);
+        if (currentTexture !== this._cachedCurrentTexture) {
+          this._cachedCurrentTexture = currentTexture;
+          this._cachedCurrentTextureView = null;
+        }
+        this._cachedCurrentViewFormat = viewDescriptor.format;
+        this._cachedCurrentTextureFormattedView = view;
+        return view;
+      }
+
+      return currentTexture.createView(viewDescriptor);
+    }
+
     /**
      * Return the active render-target color GPUTextureView for the current frame.
      *
@@ -3028,17 +3233,14 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         return this._intermediateTextureView;
       }
 
-      const currentTexture = this._context.getCurrentTexture();
-      return viewDescriptor !== undefined
-        ? currentTexture.createView(viewDescriptor)
-        : currentTexture.createView();
+      return this._getCurrentCanvasTextureView(viewDescriptor);
     }
 
     _recordBlitPass(commandEncoder, sourceView, canvasTextureView, sourceFormat) {
       const targetView =
         canvasTextureView !== undefined && canvasTextureView !== null
           ? canvasTextureView
-          : this._context.getCurrentTexture().createView();
+          : this._getCurrentCanvasTextureView(undefined);
 
       const useToneMap = this._shouldUseToneMapPipeline(sourceFormat);
       let pipeline;
@@ -3213,7 +3415,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
      * }} [options]
      * @returns {GPURenderPassDescriptor}
      */
-    acquireRenderPassDescriptor(options = {}) {
+    acquireRenderPassDescriptor(options = null) {
       if (this._destroyed) {
         throw new Error('Cannot acquire render pass descriptor from a destroyed WgpuSwapchain');
       }
@@ -3224,59 +3426,89 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
         throw new Error('WgpuSwapchain must be configured before calling acquireRenderPassDescriptor()');
       }
 
-      const {
-        clearColor,
-        loadOp = 'clear',
-        storeOp = 'store',
-        depthClearValue = 1.0,
-        depthLoadOp = 'clear',
-        depthStoreOp = 'store',
-        stencilClearValue = 0,
-        stencilLoadOp = 'clear',
-        stencilStoreOp = 'store',
-        label,
-      } = options || {};
+      const opts = options && typeof options === 'object' ? options : EMPTY_OBJECT;
+      const clearColor = opts.clearColor;
+      const loadOp = opts.loadOp !== undefined ? opts.loadOp : 'clear';
+      const storeOp = opts.storeOp !== undefined ? opts.storeOp : 'store';
+      const depthClearValue = opts.depthClearValue !== undefined ? opts.depthClearValue : 1.0;
+      const depthLoadOp = opts.depthLoadOp !== undefined ? opts.depthLoadOp : 'clear';
+      const depthStoreOp = opts.depthStoreOp !== undefined ? opts.depthStoreOp : 'store';
+      const stencilClearValue = opts.stencilClearValue !== undefined ? opts.stencilClearValue : 0;
+      const stencilLoadOp = opts.stencilLoadOp !== undefined ? opts.stencilLoadOp : 'clear';
+      const stencilStoreOp = opts.stencilStoreOp !== undefined ? opts.stencilStoreOp : 'store';
+      const label = opts.label;
 
       const colorView = this.getRenderTargetView();
 
-      const colorAttachment = {
-        view: colorView,
-        loadOp,
-        storeOp,
-      };
+      let colorAttachments;
       if (loadOp === 'clear') {
-        colorAttachment.clearValue = normalizeClearColor(clearColor);
+        writeClearColor(clearColor, this._rpColorClearValue);
+        this._rpColorAttachmentClear.view = colorView;
+        this._rpColorAttachmentClear.loadOp = loadOp;
+        this._rpColorAttachmentClear.storeOp = storeOp;
+        colorAttachments = this._rpColorAttachmentsClear;
+      } else {
+        this._rpColorAttachmentLoad.view = colorView;
+        this._rpColorAttachmentLoad.loadOp = loadOp;
+        this._rpColorAttachmentLoad.storeOp = storeOp;
+        colorAttachments = this._rpColorAttachmentsLoad;
       }
-
-      const descriptor = {
-        colorAttachments: [colorAttachment],
-      };
 
       if (this._enableDepth) {
         this._ensureDepthTexture();
-        const depthStencilAttachment = {
-          view: this._depthTextureView,
-          depthLoadOp,
-          depthStoreOp,
-        };
-        if (depthLoadOp === 'clear') {
-          depthStencilAttachment.depthClearValue = depthClearValue;
-        }
+        let depthStencilAttachment;
         if (isStencilFormat(this._depthFormat)) {
+          if (depthLoadOp === 'clear') {
+            if (stencilLoadOp === 'clear') {
+              depthStencilAttachment = this._rpDepthStencilCC;
+              depthStencilAttachment.depthClearValue = depthClearValue;
+              depthStencilAttachment.stencilClearValue = stencilClearValue;
+            } else {
+              depthStencilAttachment = this._rpDepthStencilCL;
+              depthStencilAttachment.depthClearValue = depthClearValue;
+            }
+          } else if (stencilLoadOp === 'clear') {
+            depthStencilAttachment = this._rpDepthStencilLC;
+            depthStencilAttachment.stencilClearValue = stencilClearValue;
+          } else {
+            depthStencilAttachment = this._rpDepthStencilLL;
+          }
+          depthStencilAttachment.view = this._depthTextureView;
+          depthStencilAttachment.depthLoadOp = depthLoadOp;
+          depthStencilAttachment.depthStoreOp = depthStoreOp;
           depthStencilAttachment.stencilLoadOp = stencilLoadOp;
           depthStencilAttachment.stencilStoreOp = stencilStoreOp;
-          if (stencilLoadOp === 'clear') {
-            depthStencilAttachment.stencilClearValue = stencilClearValue;
-          }
+        } else if (depthLoadOp === 'clear') {
+          depthStencilAttachment = this._rpDepthClear;
+          depthStencilAttachment.view = this._depthTextureView;
+          depthStencilAttachment.depthLoadOp = depthLoadOp;
+          depthStencilAttachment.depthStoreOp = depthStoreOp;
+          depthStencilAttachment.depthClearValue = depthClearValue;
+        } else {
+          depthStencilAttachment = this._rpDepthLoad;
+          depthStencilAttachment.view = this._depthTextureView;
+          depthStencilAttachment.depthLoadOp = depthLoadOp;
+          depthStencilAttachment.depthStoreOp = depthStoreOp;
         }
-        descriptor.depthStencilAttachment = depthStencilAttachment;
+
+        if (label !== undefined) {
+          this._rpDescColorDepthLabeled.colorAttachments = colorAttachments;
+          this._rpDescColorDepthLabeled.depthStencilAttachment = depthStencilAttachment;
+          this._rpDescColorDepthLabeled.label = label;
+          return this._rpDescColorDepthLabeled;
+        }
+        this._rpDescColorDepth.colorAttachments = colorAttachments;
+        this._rpDescColorDepth.depthStencilAttachment = depthStencilAttachment;
+        return this._rpDescColorDepth;
       }
 
       if (label !== undefined) {
-        descriptor.label = label;
+        this._rpDescColorOnlyLabeled.colorAttachments = colorAttachments;
+        this._rpDescColorOnlyLabeled.label = label;
+        return this._rpDescColorOnlyLabeled;
       }
-
-      return descriptor;
+      this._rpDescColorOnly.colorAttachments = colorAttachments;
+      return this._rpDescColorOnly;
     }
 
     /**
@@ -3425,11 +3657,11 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
      * @param {{ timestampMs?: number, realPackDraws?: number | boolean }} [meta]
      * @returns {boolean} True if this call transitioned the swapchain into its first visible frame.
      */
-    confirmVisibleFrame(meta = {}) {
+    confirmVisibleFrame(meta = null) {
       if (this._destroyed) {
         return false;
       }
-      const opts = meta && typeof meta === 'object' ? meta : {};
+      const opts = meta && typeof meta === 'object' ? meta : EMPTY_OBJECT;
       const nowMs =
         typeof opts.timestampMs === 'number' && Number.isFinite(opts.timestampMs)
           ? opts.timestampMs
@@ -3751,38 +3983,61 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
 
     /**
      * Return swapchain telemetry plus WebGPU validation-error and blit-fallback counters.
+     * Pass an optional reusable `out` object for zero-allocation reads.
+     *
+     * @param {object} [out]
      */
-    getStats() {
-      return {
-        ...this.getTelemetry(),
-        usage: this._usage,
-        validationErrorCount: this._validationErrorCount,
-        validationErrorHistorySize: this._validationErrors.length,
-        maxErrorHistory: this._maxErrorHistory,
-        isDestroyed: this._destroyed,
-        usesBlitFallback: this._usesBlitFallback,
-        streamFormat: this._streamFormat,
-        canvasFormat: this._format,
-        viewFormats: this._activeViewFormats.slice(),
-        viewFormatsFallbackCount: this._viewFormatsFallbackCount,
-        blitCount: this._blitCount,
-        toneMapMode: this._toneMapMode,
-        exposure: this._exposure,
-        applySrgbEncode: this._resolveEffectiveApplySrgbEncode(this._streamFormat),
-        isHdrStream: isHdrStreamFormat(this._streamFormat),
-        toneMapActive: this._shouldUseToneMapPipeline(this._streamFormat),
-        toneMapBlitCount: this._toneMapBlitCount,
-        toneMapUniformUploads: this._toneMapUniformUploads,
-        fps30ComplianceRate: this._fps30ComplianceRate,
-        frameJitterMs: this._frameJitterMs,
-        longestStallMs: this._longestStallMs,
-        clampedToDisplayCount: this._clampedToDisplayCount,
-        displayBounds: this._displayBounds ? { ...this._displayBounds } : null,
-        requestedWidth: this._requestedWidth,
-        requestedHeight: this._requestedHeight,
-        backingWidth: this._width,
-        backingHeight: this._height,
-      };
+    getStats(out = null) {
+      const reuseOut = out !== null && out !== undefined && typeof out === 'object';
+      const target = reuseOut ? out : {};
+      this._fillTelemetry(target);
+      target.usage = this._usage;
+      target.validationErrorCount = this._validationErrorCount;
+      target.validationErrorHistorySize = this._validationErrors.length;
+      target.maxErrorHistory = this._maxErrorHistory;
+      target.isDestroyed = this._destroyed;
+      target.usesBlitFallback = this._usesBlitFallback;
+      target.streamFormat = this._streamFormat;
+      target.canvasFormat = this._format;
+      if (reuseOut && Array.isArray(target.viewFormats)) {
+        target.viewFormats.length = this._activeViewFormats.length;
+        for (let i = 0; i < this._activeViewFormats.length; i += 1) {
+          target.viewFormats[i] = this._activeViewFormats[i];
+        }
+      } else {
+        target.viewFormats = this._activeViewFormats.slice();
+      }
+      target.viewFormatsFallbackCount = this._viewFormatsFallbackCount;
+      target.blitCount = this._blitCount;
+      target.toneMapMode = this._toneMapMode;
+      target.exposure = this._exposure;
+      target.applySrgbEncode = this._resolveEffectiveApplySrgbEncode(this._streamFormat);
+      target.isHdrStream = isHdrStreamFormat(this._streamFormat);
+      target.toneMapActive = this._shouldUseToneMapPipeline(this._streamFormat);
+      target.toneMapBlitCount = this._toneMapBlitCount;
+      target.toneMapUniformUploads = this._toneMapUniformUploads;
+      target.fps30ComplianceRate = this._fps30ComplianceRate;
+      target.frameJitterMs = this._frameJitterMs;
+      target.longestStallMs = this._longestStallMs;
+      target.clampedToDisplayCount = this._clampedToDisplayCount;
+      if (this._displayBounds) {
+        if (reuseOut && target.displayBounds && typeof target.displayBounds === 'object') {
+          target.displayBounds.maxDisplayWidth = this._displayBounds.maxDisplayWidth;
+          target.displayBounds.maxDisplayHeight = this._displayBounds.maxDisplayHeight;
+          target.displayBounds.screenWidth = this._displayBounds.screenWidth;
+          target.displayBounds.screenHeight = this._displayBounds.screenHeight;
+          target.displayBounds.devicePixelRatio = this._displayBounds.devicePixelRatio;
+        } else {
+          target.displayBounds = { ...this._displayBounds };
+        }
+      } else {
+        target.displayBounds = null;
+      }
+      target.requestedWidth = this._requestedWidth;
+      target.requestedHeight = this._requestedHeight;
+      target.backingWidth = this._width;
+      target.backingHeight = this._height;
+      return target;
     }
 
     /**
@@ -3958,6 +4213,7 @@ fn fs_main(in: BlitVsOut) -> @location(0) vec4<f32> {
       this._destroyed = true;
       this._deviceLostGeneration += 1;
       this._unhookUncapturedError();
+      this._clearCurrentTextureViewCache();
       this._destroyDepthTexture();
       this._destroyBlitResources();
 

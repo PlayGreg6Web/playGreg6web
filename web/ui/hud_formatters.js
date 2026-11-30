@@ -20,6 +20,169 @@ import {
   SCRIPTED_INPUT_PRESET_RE,
 } from './hud_constants.js';
 
+const WS_OR_UNDERSCORE_RE = /[\s_]+/g;
+const WS_OR_HYPHEN_RE = /[\s-]+/g;
+const CRLF_TAB_RE = /[\r\n\t]+/g;
+const CONTROL_CHAR_RE = /[\x00-\x1F\x7F]/;
+const CONTROL_CHARS_STRIP_RE = /[\x00-\x1F\x7F]+/g;
+const MULTI_SPACE_RE = /\s{2,}/g;
+const QUERY_OR_HASH_RE = /[?#]/;
+const SIDE_MODULE_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const DATA_URI_BASE64_RE = /\bdata:[^\s;,'"`<>]+;base64,[A-Za-z0-9+/=]{16,}/gi;
+const BYTE_CSV_DUMP_RE = /(?:\b(?:0x)?[0-9a-fA-F]{1,4}\s*,\s*){16,}(?:0x)?[0-9a-fA-F]{1,4}\b/g;
+const HEX_SPACED_DUMP_RE = /(?:\b[0-9a-fA-F]{2}\s+){16,}[0-9a-fA-F]{2}\b/g;
+const HEX_LONG_DUMP_RE = /\b(?:0x)?[0-9a-fA-F]{48,}\b/g;
+const BASE64_BLOB_RE =
+  /(^|[\s"'`(\[=,:])[A-Za-z0-9+/]{64,}={0,2}(?=$|[\s"'`)\]=,.;:])/g;
+const MULTI_SEG_POSIX_PATH_RE =
+  /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._~+-]+/g;
+const TILDE_HOST_PATH_RE = /(^|[\s"'`(\[=,:])~\/[^\s"'`)\]]+/g;
+const SCRIPT_TAG_RE = /<script\b[\s\S]*?<\/script>/gi;
+const HTML_TAG_RE = /<[^>]*>/g;
+const INLINE_URL_RE = /\b(?:https?|file|data|javascript|ftp|wss?):\/\/[^\s"'`<>)\]},;]*/gi;
+const INLINE_SCHEME_RE = /\b(?:javascript|data):[^\s"'`<>)\]},;]*/gi;
+const REDACTED_TOKEN_RE = /\??\[REDACTED(?:_[A-Z0-9_]+)?\]/gi;
+const WIN_BACKSLASH_TOKEN_RE = /(?:^|\s)[^\s]*\\[^\s]*/g;
+const PATH_TRAVERSAL_RE = /\.\.(?:[\\/][^\s]*)?/g;
+const POSIX_MULTI_SEG_RE = /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]*/g;
+const POSIX_TWO_SEG_RE = /(^|[\s"'`(\[=,:])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._~+-]+/g;
+const QUERY_FRAGMENT_TOKEN_RE = /[?#][^\s]*/g;
+const EMPTY_BRACKETS_RE = /\(\s*\)|\[\s*\]/g;
+const ADAPTER_DISALLOWED_CHARS_RE = /[^a-z0-9 /._:+(),-]+/g;
+const SLASH_SPACING_RE = /\s*\/\s*/g;
+const MULTI_SLASH_RE = /(?:\s*\/\s*){2,}/g;
+const EDGE_PUNCT_RE = /^[\/\s,;:-]+|[\/\s,;:-]+$/g;
+const TRAILING_PUNCT_RE = /[\/\s,;:-]+$/g;
+
+const FRAME_BUDGET_RATE_KEYS = Object.freeze([
+  'fps30ComplianceRate',
+  'fps30_compliance_rate',
+  'complianceRate30Fps',
+  'compliance_rate_30fps',
+  'fps30Compliance',
+  'fps30_compliance',
+]);
+const FRAME_BUDGET_BOTTLENECK_KEYS = Object.freeze([
+  'dominantBottleneck',
+  'dominant_bottleneck',
+  'bottleneck',
+]);
+const MEMORY_USED_MB_KEYS = Object.freeze([
+  'jsHeapUsedMb',
+  'js_heap_used_mb',
+  'heapUsedMb',
+  'heap_used_mb',
+]);
+const MEMORY_TOTAL_MB_KEYS = Object.freeze([
+  'jsHeapTotalMb',
+  'js_heap_total_mb',
+  'heapTotalMb',
+  'heap_total_mb',
+]);
+const IO_LANES_KEYS = Object.freeze([
+  'mailboxLanes',
+  'mailbox_lanes',
+  'ioMailboxLanes',
+  'io_mailbox_lanes',
+  'lanes',
+]);
+const IO_ACTIVE_KEYS = Object.freeze([
+  'activeMailboxLanes',
+  'active_mailbox_lanes',
+  'activeLanes',
+  'active_lanes',
+  'httpfsActiveConcurrency',
+  'httpfs_active_concurrency',
+]);
+const IO_PEAK_KEYS = Object.freeze([
+  'peakMailboxLanes',
+  'peak_mailbox_lanes',
+  'peakLanes',
+  'peak_lanes',
+  'httpfsPeakConcurrency',
+  'httpfs_peak_concurrency',
+  'maxMailboxLanes',
+  'max_mailbox_lanes',
+]);
+const IO_HIT_PCT_KEYS = Object.freeze([
+  'rangeCacheHitRatePct',
+  'range_cache_hit_rate_pct',
+  'slabHitRatePct',
+  'slab_hit_rate_pct',
+  'httpfsHitRatePct',
+  'httpfs_hit_rate_pct',
+]);
+const IO_HIT_RATIO_KEYS = Object.freeze([
+  'rangeCacheHitRate',
+  'range_cache_hit_rate',
+  'slabHitRate',
+  'slab_hit_rate',
+]);
+const OPFS_HITS_KEYS = Object.freeze([
+  'opfsHits',
+  'opfs_hits',
+  'opfsCacheHits',
+  'opfs_cache_hits',
+]);
+const OPFS_MISSES_KEYS = Object.freeze([
+  'opfsMisses',
+  'opfs_misses',
+  'opfsCacheMisses',
+  'opfs_cache_misses',
+]);
+const OPFS_WRITES_KEYS = Object.freeze(['opfsWrites', 'opfs_writes']);
+const OPFS_BYTES_KEYS = Object.freeze(['bytesFromOpfs', 'bytes_from_opfs']);
+const OPFS_NET_BYTES_KEYS = Object.freeze(['bytesFromNetwork', 'bytes_from_network']);
+const OPFS_HIT_PCT_KEYS = Object.freeze([
+  'opfsHitRatePct',
+  'opfs_hit_rate_pct',
+  'warmBootHitRatePct',
+  'warm_boot_hit_rate_pct',
+]);
+const OPFS_HIT_RATIO_KEYS = Object.freeze(['opfsHitRate', 'opfs_hit_rate']);
+const GPU_ADAPTER_FALLBACK_KEYS = Object.freeze([
+  'gpuAdapter',
+  'gpu_adapter',
+  'adapterLabel',
+  'adapter_label',
+  'label',
+  'description',
+  'device',
+  'name',
+]);
+const PERF_ONE_PCT_LOW_KEYS = Object.freeze([
+  'onePercentLowFps',
+  'one_percent_low_fps',
+  'fps1PercentLow',
+  'low1PercentFps',
+]);
+const PERF_P99_KEYS = Object.freeze([
+  'p99FrameMs',
+  'p99_frame_ms',
+  'p99FrameTimeMs',
+  'p99_frame_time_ms',
+]);
+const PERF_ZERO_COPY_KEYS = Object.freeze([
+  'zeroCopyUploads',
+  'zero_copy_uploads',
+  'binkZeroCopyUploads',
+  'bink_zero_copy_uploads',
+  'zeroCopyFramesForwarded',
+  'zero_copy_frames_forwarded',
+  'zeroCopyFrames',
+  'binkZeroCopyFrames',
+]);
+const BOOT_STAGE_WORD_RE_CACHE = new Map();
+
+function getBootStageWordRegExp(stage) {
+  let re = BOOT_STAGE_WORD_RE_CACHE.get(stage);
+  if (!re) {
+    re = new RegExp(`\\b${stage}\\b`, 'i');
+    BOOT_STAGE_WORD_RE_CACHE.set(stage, re);
+  }
+  return re;
+}
+
 export function toErrorMessage(err, fallback = 'Unknown error') {
   if (err instanceof Error && typeof err.message === 'string' && err.message.length > 0) {
     return err.message;
@@ -133,6 +296,7 @@ export function toUnitIntervalNumber(value, fallback = 0) {
 
 export function sanitizeSwapchainFormatToken(raw) {
   if (typeof raw !== 'string') return null;
+  if (ALLOWED_SWAPCHAIN_FORMATS.has(raw)) return raw;
   const token = raw.trim().toLowerCase();
   return token.length > 0 && token.length <= 32 && ALLOWED_SWAPCHAIN_FORMATS.has(token)
     ? token
@@ -141,6 +305,7 @@ export function sanitizeSwapchainFormatToken(raw) {
 
 export function sanitizeToneMapModeToken(raw) {
   if (typeof raw !== 'string') return null;
+  if (ALLOWED_TONE_MAP_MODES.has(raw)) return raw;
   const token = raw.trim().toLowerCase();
   return ALLOWED_TONE_MAP_MODES.has(token) ? token : null;
 }
@@ -155,10 +320,13 @@ export function sanitizeToneMapModeToken(raw) {
  */
 export function normalizeSwapchainColorMode(raw, ctx = null) {
   if (typeof raw === 'string') {
+    if (ALLOWED_SWAPCHAIN_COLOR_MODES.has(raw)) {
+      return raw;
+    }
     const token = raw
       .trim()
       .toLowerCase()
-      .replace(/[\s_]+/g, '-');
+      .replace(WS_OR_UNDERSCORE_RE, '-');
     if (token.length > 0 && token.length <= 32 && ALLOWED_SWAPCHAIN_COLOR_MODES.has(token)) {
       return token;
     }
@@ -319,29 +487,23 @@ export function sanitizeValidationErrorMessage(
   }
 
   // Normalize whitespace and remove control characters before path/token redaction.
-  text = text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1F\x7F]+/g, '');
+  text = text.replace(CRLF_TAB_RE, ' ').replace(CONTROL_CHARS_STRIP_RE, '');
   text = sanitizeString(text);
 
   // Strip embedded data URIs, byte arrays, long hex dumps, and base64 blobs.
-  text = text.replace(/\bdata:[^\s;,'"`<>]+;base64,[A-Za-z0-9+/=]{16,}/gi, '[REDACTED_BUFFER]');
-  text = text.replace(
-    /(?:\b(?:0x)?[0-9a-fA-F]{1,4}\s*,\s*){16,}(?:0x)?[0-9a-fA-F]{1,4}\b/g,
-    '[REDACTED_BUFFER]'
-  );
-  text = text.replace(/(?:\b[0-9a-fA-F]{2}\s+){16,}[0-9a-fA-F]{2}\b/g, '[REDACTED_BUFFER]');
-  text = text.replace(/\b(?:0x)?[0-9a-fA-F]{48,}\b/g, '[REDACTED_BUFFER]');
-  text = text.replace(
-    /(^|[\s"'`(\[=,:])[A-Za-z0-9+/]{64,}={0,2}(?=$|[\s"'`)\]=,.;:])/g,
-    '$1[REDACTED_BUFFER]'
-  );
+  text = text.replace(DATA_URI_BASE64_RE, '[REDACTED_BUFFER]');
+  text = text.replace(BYTE_CSV_DUMP_RE, '[REDACTED_BUFFER]');
+  text = text.replace(HEX_SPACED_DUMP_RE, '[REDACTED_BUFFER]');
+  text = text.replace(HEX_LONG_DUMP_RE, '[REDACTED_BUFFER]');
+  text = text.replace(BASE64_BLOB_RE, '$1[REDACTED_BUFFER]');
 
-  // Also strip any remaining multi-segment POSIX host paths missed by known root lists.
-  text = text.replace(
-    /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/){2,}[A-Za-z0-9._~+-]+/g,
-    '$1[REDACTED_PATH]'
-  );
+  // Also strip any remaining multi-segment POSIX host paths or tilde home paths missed by known root lists.
+  text = text.replace(MULTI_SEG_POSIX_PATH_RE, '$1[REDACTED_PATH]');
+  if (text.indexOf('~/') !== -1) {
+    text = text.replace(TILDE_HOST_PATH_RE, '$1[REDACTED_PATH]');
+  }
 
-  text = text.replace(/\s{2,}/g, ' ').trim();
+  text = text.replace(MULTI_SPACE_RE, ' ').trim();
   if (!text) {
     text = 'WebGPU validation error';
   }
@@ -449,7 +611,7 @@ export function sanitizeSideModuleName(raw) {
     return null;
   }
   // Strip query strings / fragments before extracting basename.
-  const qIdx = candidate.search(/[?#]/);
+  const qIdx = candidate.search(QUERY_OR_HASH_RE);
   if (qIdx !== -1) {
     candidate = candidate.slice(0, qIdx);
   }
@@ -462,7 +624,7 @@ export function sanitizeSideModuleName(raw) {
   if (!candidate || candidate === '.' || candidate === '..') {
     return null;
   }
-  if (!/^[A-Za-z0-9._-]{1,64}$/.test(candidate)) {
+  if (!SIDE_MODULE_NAME_RE.test(candidate)) {
     return null;
   }
   return candidate;
@@ -481,7 +643,7 @@ export function sanitizeScriptedInputPreset(raw) {
     return null;
   }
   const trimmed = raw.trim();
-  if (!trimmed || /[\x00-\x1F\x7F]/.test(trimmed)) {
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) {
     return null;
   }
   if (!SCRIPTED_INPUT_PRESET_RE.test(trimmed)) {
@@ -494,7 +656,10 @@ function allowlistBottleneckToken(raw) {
   if (typeof raw !== 'string') {
     return null;
   }
-  const normalized = raw.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (DOMINANT_BOTTLENECK_SET.has(raw)) {
+    return raw;
+  }
+  const normalized = raw.trim().toLowerCase().replace(WS_OR_HYPHEN_RE, '_');
   if (!normalized || !DOMINANT_BOTTLENECK_SET.has(normalized)) {
     return null;
   }
@@ -504,6 +669,9 @@ function allowlistBottleneckToken(raw) {
 function resolveAudioOutputToken(raw) {
   if (typeof raw !== 'string') {
     return AUDIO_OUTPUT_STATE.SUSPENDED;
+  }
+  if (Object.prototype.hasOwnProperty.call(AUDIO_OUTPUT_STATE_ALIASES, raw)) {
+    return AUDIO_OUTPUT_STATE_ALIASES[raw];
   }
   const normalized = raw.trim().toLowerCase();
   if (!normalized) {
@@ -637,18 +805,9 @@ export function formatFrameBudgetStatus(input) {
   const source = isPlainObject(safeGet(input, 'frameBudget'))
     ? safeGet(input, 'frameBudget')
     : input;
-  const rate = sanitizeFps30ComplianceRate(
-    pickFirstDefined(source, [
-      'fps30ComplianceRate',
-      'fps30_compliance_rate',
-      'complianceRate30Fps',
-      'compliance_rate_30fps',
-      'fps30Compliance',
-      'fps30_compliance',
-    ])
-  );
+  const rate = sanitizeFps30ComplianceRate(pickFirstDefined(source, FRAME_BUDGET_RATE_KEYS));
   const bottleneck = allowlistBottleneckToken(
-    pickFirstDefined(source, ['dominantBottleneck', 'dominant_bottleneck', 'bottleneck'])
+    pickFirstDefined(source, FRAME_BUDGET_BOTTLENECK_KEYS)
   );
   const valueText = formatFrameBudgetValueText(rate, bottleneck);
   return valueText ? `30 FPS budget: ${valueText}` : '';
@@ -666,14 +825,8 @@ export function formatMemoryStats(input) {
     return '';
   }
   const source = isPlainObject(safeGet(input, 'memory')) ? safeGet(input, 'memory') : input;
-  const usedMb = toNonNegativeFiniteNumber(
-    pickFirstDefined(source, ['jsHeapUsedMb', 'js_heap_used_mb', 'heapUsedMb', 'heap_used_mb']),
-    null
-  );
-  const totalMb = toNonNegativeFiniteNumber(
-    pickFirstDefined(source, ['jsHeapTotalMb', 'js_heap_total_mb', 'heapTotalMb', 'heap_total_mb']),
-    null
-  );
+  const usedMb = toNonNegativeFiniteNumber(pickFirstDefined(source, MEMORY_USED_MB_KEYS), null);
+  const totalMb = toNonNegativeFiniteNumber(pickFirstDefined(source, MEMORY_TOTAL_MB_KEYS), null);
   const valueText = formatMemoryValueText(usedMb, totalMb);
   return valueText ? `JS heap: ${valueText}` : '';
 }
@@ -692,53 +845,11 @@ export function formatIoMailboxLanes(lanes) {
     return count !== null ? `I/O lanes: ${count}` : '';
   }
   const source = isPlainObject(safeGet(lanes, 'io')) ? safeGet(lanes, 'io') : lanes;
-  const count = sanitizeMailboxLanes(
-    pickFirstDefined(source, [
-      'mailboxLanes',
-      'mailbox_lanes',
-      'ioMailboxLanes',
-      'io_mailbox_lanes',
-      'lanes',
-    ])
-  );
-  const active = toNonNegativeInt(
-    pickFirstDefined(source, [
-      'activeMailboxLanes',
-      'active_mailbox_lanes',
-      'activeLanes',
-      'active_lanes',
-      'httpfsActiveConcurrency',
-      'httpfs_active_concurrency',
-    ]),
-    null
-  );
-  const peak = toNonNegativeInt(
-    pickFirstDefined(source, [
-      'peakMailboxLanes',
-      'peak_mailbox_lanes',
-      'peakLanes',
-      'peak_lanes',
-      'httpfsPeakConcurrency',
-      'httpfs_peak_concurrency',
-      'maxMailboxLanes',
-      'max_mailbox_lanes',
-    ]),
-    null
-  );
-  const rawHitPct = pickFirstDefined(source, [
-    'rangeCacheHitRatePct',
-    'range_cache_hit_rate_pct',
-    'slabHitRatePct',
-    'slab_hit_rate_pct',
-    'httpfsHitRatePct',
-    'httpfs_hit_rate_pct',
-  ]);
-  const rawHitRatio = pickFirstDefined(source, [
-    'rangeCacheHitRate',
-    'range_cache_hit_rate',
-    'slabHitRate',
-    'slab_hit_rate',
-  ]);
+  const count = sanitizeMailboxLanes(pickFirstDefined(source, IO_LANES_KEYS));
+  const active = toNonNegativeInt(pickFirstDefined(source, IO_ACTIVE_KEYS), null);
+  const peak = toNonNegativeInt(pickFirstDefined(source, IO_PEAK_KEYS), null);
+  const rawHitPct = pickFirstDefined(source, IO_HIT_PCT_KEYS);
+  const rawHitRatio = pickFirstDefined(source, IO_HIT_RATIO_KEYS);
   const hitRatePct =
     rawHitPct !== undefined
       ? sanitizePercentage(rawHitPct, false)
@@ -838,33 +949,13 @@ export function formatOpfsWarmBootStatus(input) {
     (isPlainObject(safeGet(input, 'preloadTelemetry')) && safeGet(input, 'preloadTelemetry')) ||
     input;
 
-  const hits = toNonNegativeInt(
-    pickFirstDefined(nested, ['opfsHits', 'opfs_hits', 'opfsCacheHits', 'opfs_cache_hits']),
-    0
-  );
-  const misses = toNonNegativeInt(
-    pickFirstDefined(nested, ['opfsMisses', 'opfs_misses', 'opfsCacheMisses', 'opfs_cache_misses']),
-    0
-  );
-  const writes = toNonNegativeInt(
-    pickFirstDefined(nested, ['opfsWrites', 'opfs_writes']),
-    0
-  );
-  const bytesFromOpfs = toNonNegativeInt(
-    pickFirstDefined(nested, ['bytesFromOpfs', 'bytes_from_opfs']),
-    0
-  );
-  const bytesFromNetwork = toNonNegativeInt(
-    pickFirstDefined(nested, ['bytesFromNetwork', 'bytes_from_network']),
-    0
-  );
-  const rawPct = pickFirstDefined(nested, [
-    'opfsHitRatePct',
-    'opfs_hit_rate_pct',
-    'warmBootHitRatePct',
-    'warm_boot_hit_rate_pct',
-  ]);
-  const rawRatio = pickFirstDefined(nested, ['opfsHitRate', 'opfs_hit_rate']);
+  const hits = toNonNegativeInt(pickFirstDefined(nested, OPFS_HITS_KEYS), 0);
+  const misses = toNonNegativeInt(pickFirstDefined(nested, OPFS_MISSES_KEYS), 0);
+  const writes = toNonNegativeInt(pickFirstDefined(nested, OPFS_WRITES_KEYS), 0);
+  const bytesFromOpfs = toNonNegativeInt(pickFirstDefined(nested, OPFS_BYTES_KEYS), 0);
+  const bytesFromNetwork = toNonNegativeInt(pickFirstDefined(nested, OPFS_NET_BYTES_KEYS), 0);
+  const rawPct = pickFirstDefined(nested, OPFS_HIT_PCT_KEYS);
+  const rawRatio = pickFirstDefined(nested, OPFS_HIT_RATIO_KEYS);
   const explicitPct =
     rawPct !== undefined
       ? sanitizePercentage(rawPct, false)
@@ -995,16 +1086,7 @@ export function sanitizeGpuAdapterLabel(raw, maxLength = MAX_GPU_ADAPTER_LABEL_L
     if (parts.length > 0) {
       text = parts.join(' / ');
     } else {
-      const fallback = pickFirstDefined(source, [
-        'gpuAdapter',
-        'gpu_adapter',
-        'adapterLabel',
-        'adapter_label',
-        'label',
-        'description',
-        'device',
-        'name',
-      ]);
+      const fallback = pickFirstDefined(source, GPU_ADAPTER_FALLBACK_KEYS);
       if (typeof fallback === 'string') {
         text = fallback;
       } else {
@@ -1016,35 +1098,40 @@ export function sanitizeGpuAdapterLabel(raw, maxLength = MAX_GPU_ADAPTER_LABEL_L
   }
 
   // Strip control characters and collapse whitespace before redaction.
-  text = text.replace(/[\r\n\t]+/g, ' ').replace(/[\x00-\x1F\x7F]+/g, '');
+  text = text.replace(CRLF_TAB_RE, ' ').replace(CONTROL_CHARS_STRIP_RE, '');
   if (!text.trim()) {
     return null;
   }
 
   // Strip HTML/script blocks, URLs, and inline query/secret tokens.
-  text = text.replace(/<script\b[\s\S]*?<\/script>/gi, ' ');
-  text = text.replace(/<[^>]*>/g, ' ');
-  text = text.replace(/\b(?:https?|file|data|javascript|ftp|wss?):\/\/[^\s"'`<>)\]},;]*/gi, ' ');
-  text = text.replace(/\b(?:javascript|data):[^\s"'`<>)\]},;]*/gi, ' ');
+  if (text.indexOf('<') !== -1 || text.indexOf(':') !== -1) {
+    text = text.replace(SCRIPT_TAG_RE, ' ');
+    text = text.replace(HTML_TAG_RE, ' ');
+    text = text.replace(INLINE_URL_RE, ' ');
+    text = text.replace(INLINE_SCHEME_RE, ' ');
+  }
 
   // Redact host filesystem paths, file:// URLs, tokens, and binary blobs.
   text = sanitizeString(text);
-  text = text.replace(/\??\[REDACTED(?:_[A-Z0-9_]+)?\]/gi, ' ');
+  text = text.replace(REDACTED_TOKEN_RE, ' ');
 
-  // Strip any remaining Windows backslash paths, path traversal, or multi-segment POSIX paths.
-  text = text.replace(/(?:^|\s)[^\s]*\\[^\s]*/g, ' ');
-  text = text.replace(/\.\.(?:[\\/][^\s]*)?/g, ' ');
-  text = text.replace(/(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]*/g, '$1 ');
-  text = text.replace(/(^|[\s"'`(\[=,:])\/[A-Za-z0-9._-]+\/[A-Za-z0-9._~+-]+/g, '$1 ');
-  text = text.replace(/[?#][^\s]*/g, ' ');
+  // Strip any remaining Windows backslash paths, path traversal, tilde paths, or multi-segment POSIX paths.
+  text = text.replace(WIN_BACKSLASH_TOKEN_RE, ' ');
+  text = text.replace(PATH_TRAVERSAL_RE, ' ');
+  if (text.indexOf('~/') !== -1) {
+    text = text.replace(TILDE_HOST_PATH_RE, '$1 ');
+  }
+  text = text.replace(POSIX_MULTI_SEG_RE, '$1 ');
+  text = text.replace(POSIX_TWO_SEG_RE, '$1 ');
+  text = text.replace(QUERY_FRAGMENT_TOKEN_RE, ' ');
 
   text = text.toLowerCase();
-  text = text.replace(/\(\s*\)|\[\s*\]/g, ' ');
-  text = text.replace(/[^a-z0-9 /._:+(),-]+/g, ' ');
-  text = text.replace(/\s*\/\s*/g, ' / ');
-  text = text.replace(/(?:\s*\/\s*){2,}/g, ' / ');
-  text = text.replace(/\s{2,}/g, ' ').trim();
-  text = text.replace(/^[\/\s,;:-]+|[\/\s,;:-]+$/g, '').trim();
+  text = text.replace(EMPTY_BRACKETS_RE, ' ');
+  text = text.replace(ADAPTER_DISALLOWED_CHARS_RE, ' ');
+  text = text.replace(SLASH_SPACING_RE, ' / ');
+  text = text.replace(MULTI_SLASH_RE, ' / ');
+  text = text.replace(MULTI_SPACE_RE, ' ').trim();
+  text = text.replace(EDGE_PUNCT_RE, '').trim();
 
   if (!text) {
     return null;
@@ -1053,7 +1140,7 @@ export function sanitizeGpuAdapterLabel(raw, maxLength = MAX_GPU_ADAPTER_LABEL_L
   if (text.length > limit) {
     text = text
       .slice(0, limit)
-      .replace(/[\/\s,;:-]+$/g, '')
+      .replace(TRAILING_PUNCT_RE, '')
       .trim();
   }
 
@@ -1382,35 +1469,15 @@ export function formatPerfMetricsSummary(metrics) {
   }
   const source = isPlainObject(safeGet(metrics, 'gpu')) ? safeGet(metrics, 'gpu') : metrics;
   const parts = [];
-  const lowText = formatOnePercentLowFps(
-    pickFirstDefined(source, [
-      'onePercentLowFps',
-      'one_percent_low_fps',
-      'fps1PercentLow',
-      'low1PercentFps',
-    ])
-  );
+  const lowText = formatOnePercentLowFps(pickFirstDefined(source, PERF_ONE_PCT_LOW_KEYS));
   if (lowText) {
     parts.push(lowText);
   }
-  const p99Text = formatP99FrameMs(
-    pickFirstDefined(source, ['p99FrameMs', 'p99_frame_ms', 'p99FrameTimeMs', 'p99_frame_time_ms'])
-  );
+  const p99Text = formatP99FrameMs(pickFirstDefined(source, PERF_P99_KEYS));
   if (p99Text) {
     parts.push(p99Text);
   }
-  const zeroCopyText = formatZeroCopyUploads(
-    pickFirstDefined(source, [
-      'zeroCopyUploads',
-      'zero_copy_uploads',
-      'binkZeroCopyUploads',
-      'bink_zero_copy_uploads',
-      'zeroCopyFramesForwarded',
-      'zero_copy_frames_forwarded',
-      'zeroCopyFrames',
-      'binkZeroCopyFrames',
-    ])
-  );
+  const zeroCopyText = formatZeroCopyUploads(pickFirstDefined(source, PERF_ZERO_COPY_KEYS));
   if (zeroCopyText) {
     parts.push(zeroCopyText);
   }
@@ -1496,10 +1563,7 @@ export function formatConciseHudStatus({
     POST_PRESENT_BOOT_MILESTONE_SET.has(bootStage)
   ) {
     const text = `Boot 100%: ${bootStage}`;
-    if (
-      lastExternalHudStatus &&
-      new RegExp(`\\b${bootStage}\\b`, 'i').test(lastExternalHudStatus)
-    ) {
+    if (lastExternalHudStatus && getBootStageWordRegExp(bootStage).test(lastExternalHudStatus)) {
       return null;
     }
     return { text, level };

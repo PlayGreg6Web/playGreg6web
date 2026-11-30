@@ -44,6 +44,7 @@ pub use self::report::{ShaderAuditRecord, render_compat_audit_report_md};
 pub use self::spirv::{
     sanitize_spirv_bytes, sanitize_spirv_words, spirv_bytes_to_words, spirv_words_to_bytes,
 };
+pub(crate) use self::spirv::sanitize_spirv_bytes_to_words;
 pub use self::types::{
     CompatAudit, CompatIssue, CompatIssueKind, CompatSeverity, SanitizeOptions, SanitizedSpirv,
     SpirvStreamError, WEBGPU_MAX_BIND_GROUPS, WEBGPU_MAX_BINDINGS_PER_BIND_GROUP,

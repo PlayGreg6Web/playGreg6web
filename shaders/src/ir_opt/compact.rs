@@ -1,15 +1,17 @@
 //! Pass 6: Expression liveness, `Statement::Emit` trimming, and order-preserving expression
 //! arena compaction.
 
+use std::collections::HashSet;
+
 use naga::{
-    Arena, AtomicFunction, Block, Expression, Function, GatherMode, Handle, Range,
+    Arena, AtomicFunction, Block, Expression, Function, GatherMode, Handle, LocalVariable, Range,
     RayPipelineFunction, RayQueryFunction, Statement, SwitchCase,
 };
 
 use super::IrOptStats;
 use super::ir_helpers::{
-    is_emittable_expr, is_pure_expr_node, remap_block_exprs, remap_expr_children,
-    visit_expr_children,
+    compute_escaped_locals, compute_local_ptr_origins, is_emittable_expr, is_pure_expr_node,
+    remap_block_exprs, remap_expr_children, visit_expr_children,
 };
 
 fn mark_live_expr(
@@ -27,41 +29,68 @@ fn collect_live_expressions(func: &Function) -> Vec<bool> {
     let n = func.expressions.len();
     let mut live = vec![false; n];
     let mut worklist: Vec<Handle<Expression>> = Vec::new();
+    let local_origins = compute_local_ptr_origins(func);
+    let escaped_locals = compute_escaped_locals(func, &local_origins);
 
     fn collect_block_roots(
         block: &Block,
         func: &Function,
+        local_origins: &[Option<Handle<LocalVariable>>],
+        escaped_locals: &HashSet<Handle<LocalVariable>>,
         live: &mut [bool],
         worklist: &mut Vec<Handle<Expression>>,
     ) {
         for stmt in block.iter() {
             match stmt {
                 Statement::Emit(range) => {
-                    // Keep every non-pure expression emitted in `range` (`Load`, `ImageSample`,
-                    // `ImageLoad`, `ImageQuery`, `Derivative`, etc.). Pure expressions in `Emit`
-                    // are kept ONLY if transitively referenced by a live root.
+                    // Keep every non-pure expression emitted in `range` (`ImageSample`,
+                    // `ImageLoad`, `ImageQuery`, `Derivative`, mutable/global `Load`, etc.).
+                    // Pure expressions AND `Load`s of non-escaped `LocalVariable`s are
+                    // side-effect-free and kept ONLY if transitively referenced by a live root.
                     for h in range.clone() {
                         if let Ok(expr) = func.expressions.try_get(h)
                             && !is_pure_expr_node(expr)
                         {
-                            mark_live_expr(h, live, worklist);
+                            let is_droppable_local_load = matches!(
+                                expr,
+                                Expression::Load { pointer }
+                                    if local_origins[pointer.index()]
+                                        .is_some_and(|lv| !escaped_locals.contains(&lv))
+                            );
+                            if !is_droppable_local_load {
+                                mark_live_expr(h, live, worklist);
+                            }
                         }
                     }
                 }
-                Statement::Block(inner) => collect_block_roots(inner, func, live, worklist),
+                Statement::Block(inner) => collect_block_roots(
+                    inner,
+                    func,
+                    local_origins,
+                    escaped_locals,
+                    live,
+                    worklist,
+                ),
                 Statement::If {
                     condition,
                     accept,
                     reject,
                 } => {
                     mark_live_expr(*condition, live, worklist);
-                    collect_block_roots(accept, func, live, worklist);
-                    collect_block_roots(reject, func, live, worklist);
+                    collect_block_roots(accept, func, local_origins, escaped_locals, live, worklist);
+                    collect_block_roots(reject, func, local_origins, escaped_locals, live, worklist);
                 }
                 Statement::Switch { selector, cases } => {
                     mark_live_expr(*selector, live, worklist);
                     for case in cases {
-                        collect_block_roots(&case.body, func, live, worklist);
+                        collect_block_roots(
+                            &case.body,
+                            func,
+                            local_origins,
+                            escaped_locals,
+                            live,
+                            worklist,
+                        );
                     }
                 }
                 Statement::Loop {
@@ -69,8 +98,15 @@ fn collect_live_expressions(func: &Function) -> Vec<bool> {
                     continuing,
                     break_if,
                 } => {
-                    collect_block_roots(body, func, live, worklist);
-                    collect_block_roots(continuing, func, live, worklist);
+                    collect_block_roots(body, func, local_origins, escaped_locals, live, worklist);
+                    collect_block_roots(
+                        continuing,
+                        func,
+                        local_origins,
+                        escaped_locals,
+                        live,
+                        worklist,
+                    );
                     if let Some(cond) = break_if {
                         mark_live_expr(*cond, live, worklist);
                     }
@@ -214,7 +250,14 @@ fn collect_live_expressions(func: &Function) -> Vec<bool> {
         }
     }
 
-    collect_block_roots(&func.body, func, &mut live, &mut worklist);
+    collect_block_roots(
+        &func.body,
+        func,
+        &local_origins,
+        &escaped_locals,
+        &mut live,
+        &mut worklist,
+    );
     for (_, local) in func.local_variables.iter() {
         if let Some(init_h) = local.init {
             mark_live_expr(init_h, &mut live, &mut worklist);

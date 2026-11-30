@@ -10,8 +10,10 @@
 // scripts below, locale independent: Basic Latin, Latin-1, Latin Extended-A/B subsets, Greek,
 // Cyrillic, Armenian, Latin Extended Additional, circled and fullwidth Latin letters.
 
+#include <array>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "os/win32_compat.h"
@@ -300,6 +302,24 @@ uint16_t ctype3(char16_t c) {
     return r;
 }
 
+struct AsciiCtypeTables {
+    std::array<uint16_t, 128> c1{};
+    std::array<uint16_t, 128> c2{};
+    std::array<uint16_t, 128> c3{};
+    AsciiCtypeTables() {
+        for (uint16_t c = 0; c < 128; ++c) {
+            c1[c] = ctype1(static_cast<char16_t>(c));
+            c2[c] = ctype2(static_cast<char16_t>(c));
+            c3[c] = ctype3(static_cast<char16_t>(c));
+        }
+    }
+};
+
+const AsciiCtypeTables& ascii_ctype_tables() {
+    static const AsciiCtypeTables tables;
+    return tables;
+}
+
 // ---- locale names -------------------------------------------------------------------------
 
 bool name_equals_ci(const char16_t* name, const char16_t* lower_ascii) {
@@ -315,16 +335,7 @@ bool name_equals_ci(const char16_t* name, const char16_t* lower_ascii) {
     return name[i] == 0;
 }
 
-std::u16string active_user_locale_name() {
-    char16_t buf[85]{};
-    const int32_t n = pg6_win32_get_user_default_locale_name(buf, 85);
-    if (n > 1) {
-        return std::u16string(buf, static_cast<size_t>(n - 1));
-    }
-    return u"en-US";
-}
-
-bool u16_equals_ci(const char16_t* a, const std::u16string& b) {
+bool u16_equals_ci(const char16_t* a, std::u16string_view b) {
     size_t i = 0;
     for (; i < b.size(); ++i) {
         if (a[i] == 0 || cd::fold_char(a[i]) != cd::fold_char(b[i])) {
@@ -332,6 +343,14 @@ bool u16_equals_ci(const char16_t* a, const std::u16string& b) {
         }
     }
     return a[i] == 0;
+}
+
+std::u16string_view active_user_locale_name_into(char16_t (&buf)[85]) {
+    const int32_t n = pg6_win32_get_user_default_locale_name(buf, 85);
+    if (n > 1) {
+        return std::u16string_view(buf, static_cast<size_t>(n - 1));
+    }
+    return u"en-US";
 }
 
 // The locales GetLocaleInfoEx has data for: en-US, invariant/default, and the active host locale
@@ -344,7 +363,8 @@ bool locale_has_data(const char16_t* name) {
         name_equals_ci(name, u"!x-sys-default-locale")) {
         return true;
     }
-    return u16_equals_ci(name, active_user_locale_name());
+    char16_t buf[85]{};
+    return u16_equals_ci(name, active_user_locale_name_into(buf));
 }
 
 // A locale name LCMapStringEx / CompareStringEx accept: the served ones plus the names of the
@@ -357,7 +377,7 @@ bool locale_known(const char16_t* name) {
 }
 
 // The shared "write a string result" protocol: cch == 0 queries the size (including the NUL).
-int32_t return_text(const std::u16string& text, char16_t* dst, int32_t cch) {
+int32_t return_text(std::u16string_view text, char16_t* dst, int32_t cch) {
     if (cch < 0 || (cch > 0 && dst == nullptr)) {
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
@@ -371,7 +391,9 @@ int32_t return_text(const std::u16string& text, char16_t* dst, int32_t cch) {
         win32::SetLastError(kErrorInsufficientBuffer);
         return 0;
     }
-    std::memcpy(dst, text.data(), text.size() * sizeof(char16_t));
+    if (!text.empty()) {
+        std::memcpy(dst, text.data(), text.size() * sizeof(char16_t));
+    }
     dst[text.size()] = 0;
     win32::SetLastError(win32::ERROR_SUCCESS);
     return needed;
@@ -473,7 +495,7 @@ constexpr LocaleItem kItems[] = {
     {0x1013, u"Default", -1},                       // SSORTNAME
 };
 
-bool locale_item(uint32_t type, std::u16string* text, int32_t* number) {
+bool locale_item(uint32_t type, std::u16string_view* text, int32_t* number) {
     if (type >= 0x2A && type <= 0x30) {
         *text = kDayNames[type - 0x2A];
         *number = -1;
@@ -507,21 +529,26 @@ bool locale_item(uint32_t type, std::u16string* text, int32_t* number) {
 // Case-insensitive sort key bytes consistent with compare_string_w: big-endian (fold + 1) per
 // character, a 0x0000 terminator, then (unless ignoring case) one case byte per character
 // (1 = lowercase/caseless, 2 = uppercase) and a 0x00 terminator.
-void append_sort_key(const char16_t* s, size_t n, bool ignore_case, std::vector<uint8_t>* out) {
+size_t sort_key_byte_size(size_t n, bool ignore_case) noexcept {
+    return n * 2 + 2 + (ignore_case ? 0 : n) + 1;
+}
+
+void write_sort_key(const char16_t* s, size_t n, bool ignore_case, uint8_t* out) noexcept {
+    size_t pos = 0;
     for (size_t i = 0; i < n; ++i) {
         const char16_t folded = cd::fold_char(s[i]);
         const uint16_t weight = folded == 0xFFFF ? uint16_t{0xFFFF} : static_cast<uint16_t>(folded + 1);
-        out->push_back(static_cast<uint8_t>(weight >> 8));
-        out->push_back(static_cast<uint8_t>(weight & 0xFF));
+        out[pos++] = static_cast<uint8_t>(weight >> 8);
+        out[pos++] = static_cast<uint8_t>(weight & 0xFF);
     }
-    out->push_back(0);
-    out->push_back(0);
+    out[pos++] = 0;
+    out[pos++] = 0;
     if (!ignore_case) {
         for (size_t i = 0; i < n; ++i) {
-            out->push_back(s[i] == cd::fold_char(s[i]) ? uint8_t{1} : uint8_t{2});
+            out[pos++] = s[i] == cd::fold_char(s[i]) ? uint8_t{1} : uint8_t{2};
         }
     }
-    out->push_back(0);
+    out[pos++] = 0;
 }
 
 }  // namespace
@@ -564,20 +591,32 @@ int32_t pg6_win32_lc_map_string_ex(const char16_t* locale_name,
     const size_t n = null_terminated ? u16_len(src_str) : static_cast<size_t>(cch_src);
 
     if (op == win32::LCMAP_SORTKEY) {
-        std::vector<uint8_t> key;
         // The 1-byte-per-char case weights are skipped by the NORM_IGNORECASE flag.
-        append_sort_key(src_str, n, (map_flags & (0x1u | 0x10u)) != 0, &key);
+        const bool ignore_case = (map_flags & (0x1u | 0x10u)) != 0;
+        const size_t key_bytes = sort_key_byte_size(n, ignore_case);
         if (cch_dest == 0) {
             win32::SetLastError(win32::ERROR_SUCCESS);
-            return static_cast<int32_t>(key.size());  // bytes
+            return static_cast<int32_t>(key_bytes);  // bytes
         }
-        if (static_cast<size_t>(cch_dest) * sizeof(char16_t) < key.size()) {
+        const size_t dest_bytes = static_cast<size_t>(cch_dest) * sizeof(char16_t);
+        if (dest_bytes < key_bytes) {
             win32::SetLastError(kErrorInsufficientBuffer);
             return 0;
         }
-        std::memcpy(dest_str, key.data(), key.size());
+        auto* dst_bytes = reinterpret_cast<uint8_t*>(dest_str);
+        const auto* src_bytes = reinterpret_cast<const uint8_t*>(src_str);
+        const size_t src_byte_len = n * sizeof(char16_t);
+        const bool overlaps =
+            (dst_bytes < src_bytes + src_byte_len) && (src_bytes < dst_bytes + key_bytes);
+        if (overlaps) {
+            std::vector<uint8_t> tmp(key_bytes);
+            write_sort_key(src_str, n, ignore_case, tmp.data());
+            std::memcpy(dst_bytes, tmp.data(), key_bytes);
+        } else {
+            write_sort_key(src_str, n, ignore_case, dst_bytes);
+        }
         win32::SetLastError(win32::ERROR_SUCCESS);
-        return static_cast<int32_t>(key.size());
+        return static_cast<int32_t>(key_bytes);
     }
 
     const int32_t needed = static_cast<int32_t>(null_terminated ? n + 1 : n);
@@ -635,14 +674,15 @@ int32_t pg6_win32_get_locale_info_ex(const char16_t* locale_name,
     const bool return_number = (lc_type & win32::LOCALE_RETURN_NUMBER) != 0;
     const uint32_t type = lc_type & ~(kNoUserOverride | kUseCpAcp | win32::LOCALE_RETURN_NUMBER |
                                       kReturnGenitive | kAllowNeutral);
-    std::u16string text;
+    std::u16string_view text;
     int32_t number = -1;
     if (!locale_item(type, &text, &number)) {
         win32::SetLastError(kErrorInvalidFlags);
         return 0;
     }
+    char16_t host_buf[85]{};
     if (type == win32::LOCALE_SNAME && locale_name != nullptr && locale_name[0] != 0) {
-        const std::u16string host_name = active_user_locale_name();
+        const std::u16string_view host_name = active_user_locale_name_into(host_buf);
         if (u16_equals_ci(locale_name, host_name) && !name_equals_ci(locale_name, u"en-us")) {
             text = host_name;
         }
@@ -682,11 +722,22 @@ int32_t pg6_win32_get_string_type_w(uint32_t info_type,
         return 0;
     }
     const size_t n = cch_src == -1 ? u16_len(src_str) + 1 : static_cast<size_t>(cch_src);
-    for (size_t i = 0; i < n; ++i) {
-        const char16_t c = src_str[i];
-        char_type[i] = info_type == win32::CT_CTYPE1   ? ctype1(c)
-                       : info_type == win32::CT_CTYPE2 ? ctype2(c)
-                                                       : ctype3(c);
+    const AsciiCtypeTables& ascii = ascii_ctype_tables();
+    if (info_type == win32::CT_CTYPE1) {
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t c = src_str[i];
+            char_type[i] = c < 0x80 ? ascii.c1[c] : ctype1(c);
+        }
+    } else if (info_type == win32::CT_CTYPE2) {
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t c = src_str[i];
+            char_type[i] = c < 0x80 ? ascii.c2[c] : ctype2(c);
+        }
+    } else {
+        for (size_t i = 0; i < n; ++i) {
+            const char16_t c = src_str[i];
+            char_type[i] = c < 0x80 ? ascii.c3[c] : ctype3(c);
+        }
     }
     win32::SetLastError(win32::ERROR_SUCCESS);
     return 1;

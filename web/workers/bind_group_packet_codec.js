@@ -57,6 +57,24 @@
     );
   }
 
+  let layoutGuards = resolveSiblingModule(
+    'PlayGta6BindGroupLayoutGuards',
+    './bind_group_layout_guards.js'
+  );
+
+  function getLayoutGuards() {
+    if (layoutGuards) return layoutGuards;
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6BindGroupLayoutGuards) {
+      layoutGuards = globalThis.PlayGta6BindGroupLayoutGuards;
+      return layoutGuards;
+    }
+    if (globalScope && globalScope.PlayGta6BindGroupLayoutGuards) {
+      layoutGuards = globalScope.PlayGta6BindGroupLayoutGuards;
+      return layoutGuards;
+    }
+    return null;
+  }
+
   const {
     BIND_RESOURCE_TYPE,
     SWAPCHAIN_TEXTURE_ID,
@@ -107,6 +125,41 @@
   const CREATE_BIND_GROUP2_ENTRY_BYTES = 48;
   const SET_BIND_GROUP2_HEADER_BYTES = 16;
   const MAX_LAYOUTS_BY_CONTENT = 4096;
+  const OVER_LIMIT_REMAP_SENTINEL = Object.freeze({ overLimit: true });
+  const _COMPUTE_STAGE_LIMIT_OPTS = Object.freeze({ defaultVisibility: 0x4 });
+  const _RENDER_STAGE_LIMIT_OPTS = Object.freeze({ defaultVisibility: 0x3 });
+  const _scratchLimitCheck = {
+    ok: true,
+    stage: null,
+    category: null,
+    count: 0,
+    limit: 0,
+    reason: null,
+  };
+  const _scratchViewDimParams = {
+    textureDimension: '2d',
+    depthOrArrayLayers: 1,
+    width: null,
+    height: null,
+    viewDimension: null,
+    baseArrayLayer: 0,
+    arrayLayerCount: 0,
+    entryViewDimension: '2d',
+    isStorageTexture: false,
+    multisampled: false,
+  };
+  const _scratchViewDimResult = {
+    fit: 'same',
+    compatible: true,
+    useDummy: false,
+    coercedDimension: null,
+    coercedBaseArrayLayer: null,
+    coercedArrayLayerCount: null,
+    sourceViewDim: '2d',
+    targetViewDim: '2d',
+    mismatchKind: null,
+  };
+  const _scratchPipelineGroupEntries = [];
 
   const _gpuObjectIds = new WeakMap();
   let _nextGpuObjectId = 1;
@@ -782,6 +835,38 @@
       if (isRtArenaBinding(entry.binding)) hasRtArenaBindings = true;
       entries.push(entry);
     }
+    const guards = getLayoutGuards();
+    if (guards) {
+      const limitCheck = guards.checkPerStageBindingLimits(
+        entries,
+        handler.device,
+        null,
+        _scratchLimitCheck
+      );
+      if (!limitCheck.ok) {
+        if (handler.telemetry) {
+          handler.telemetry.stageLimitLayoutSkips =
+            (handler.telemetry.stageLimitLayoutSkips || 0) + 1;
+        }
+        handler._recordTelemetryWarningOnce(
+          `bgl-over-limit:${id}:${limitCheck.stage}:${limitCheck.category}`,
+          `bind group layout ${id}: exceeds device per-stage limit (${limitCheck.reason}); skipping createBindGroupLayout`
+        );
+        handler.bindGroupLayouts.set(id, {
+          layout: null,
+          overLimits: true,
+          overLimitsReason: limitCheck.reason,
+          entries,
+          entryByBinding,
+          hasBindingArrays,
+          hasRtArenaBindings,
+          sequentialBindings,
+          dynamicOffsetIndices: dynamicOffsetIndicesForLayoutEntries(entries),
+        });
+        if (hasBindingArrays && handler.telemetry) handler.telemetry.bindingArrayLayouts += 1;
+        return true;
+      }
+    }
     const contentKey = contentId !== 0n ? `bgl:${contentId.toString(16)}` : null;
     let layout = contentKey ? handler.layoutsByContent.get(contentKey) : undefined;
     if (!layout) {
@@ -872,10 +957,14 @@
       let requiredGroupsMask = 0;
       let group0Record = null;
       let group3Record = null;
+      let anyGroupOverLimits = false;
+      let overLimitsReason = null;
+      _scratchPipelineGroupEntries.length = 0;
       for (let g = 0; g < effectiveGroupCount; g++) {
         const bglId = view.getUint32(offset + CREATE_PIPELINE_LAYOUT_HEADER_BYTES + g * 4, true);
         const record = bglId !== 0 ? handler.bindGroupLayouts.get(bglId) : null;
         if (bglId !== 0 && !record) {
+          _scratchPipelineGroupEntries.length = 0;
           handler._packetError = `pipeline layout ${id}: unknown bind group layout ${bglId}`;
           return false;
         }
@@ -889,7 +978,66 @@
         }
         if (g === 0) group0Record = record;
         else if (g === RT_ARENA_GROUP_INDEX) group3Record = record;
-        bindGroupLayouts.push(record ? record.layout : handler._emptyBindGroupLayout());
+        if (record && (record.overLimits || !record.layout)) {
+          anyGroupOverLimits = true;
+          if (!overLimitsReason) {
+            overLimitsReason = record.overLimitsReason || 'per-stage binding limit exceeded';
+          }
+        } else if (record && Array.isArray(record.entries) && record.entries.length > 0) {
+          _scratchPipelineGroupEntries.push(record.entries);
+        }
+        if (!anyGroupOverLimits) {
+          bindGroupLayouts.push(record ? record.layout : handler._emptyBindGroupLayout());
+        }
+      }
+      const guards = getLayoutGuards();
+      if (!anyGroupOverLimits && guards && _scratchPipelineGroupEntries.length > 0) {
+        const limitCheck = guards.checkPerStageBindingLimits(
+          _scratchPipelineGroupEntries,
+          handler.device,
+          null,
+          _scratchLimitCheck
+        );
+        if (!limitCheck.ok) {
+          anyGroupOverLimits = true;
+          overLimitsReason = limitCheck.reason;
+          if (handler.telemetry) {
+            handler.telemetry.stageLimitLayoutSkips =
+              (handler.telemetry.stageLimitLayoutSkips || 0) + 1;
+          }
+          handler._recordTelemetryWarningOnce(
+            `pl-over-limit:${id}:${limitCheck.stage}:${limitCheck.category}`,
+            `pipeline layout ${id}: combined groups exceed device per-stage limit (${limitCheck.reason}); falling back to auto layout`
+          );
+        }
+      }
+      _scratchPipelineGroupEntries.length = 0;
+      if (anyGroupOverLimits) {
+        layout = 'auto';
+        meta = {
+          groupCount: effectiveGroupCount,
+          isSingleGroup0: false,
+          sequentialGroup0: false,
+          group0HasEntries: Boolean(
+            group0Record &&
+              (group0Record.entries === null ||
+                (Array.isArray(group0Record.entries) && group0Record.entries.length > 0))
+          ),
+          group0Entries: [],
+          group3HasEntries: Boolean(
+            group3Record &&
+              (group3Record.entries === null ||
+                (Array.isArray(group3Record.entries) && group3Record.entries.length > 0))
+          ),
+          hasRtArenaGroup3: Boolean(group3Record && group3Record.hasRtArenaBindings),
+          requiredGroupsMask,
+          groupBglIds,
+          overLimits: true,
+          overLimitsReason,
+        };
+        handler.pipelineLayouts.set(id, layout);
+        handler.pipelineLayoutMeta.set(id, meta);
+        return true;
       }
       try {
         layout = handler.device.createPipelineLayout({ bindGroupLayouts });
@@ -1141,12 +1289,67 @@
     if (isLiveDesc && handler.remappedBindGroups.has(cacheKey)) {
       const cached = handler.remappedBindGroups.get(cacheKey);
       handler._cacheRemappedBindGroup(cacheKey, cached, pipelineKey, effectiveBgId);
+      if (cached === OVER_LIMIT_REMAP_SENTINEL) {
+        if (handler.telemetry) {
+          handler.telemetry.remapOverLimitSkips =
+            (handler.telemetry.remapOverLimitSkips || 0) + 1;
+        }
+        if (out) {
+          out.status = 'over_limit';
+          out.bindGroup = null;
+          return out;
+        }
+        return { status: 'over_limit', bindGroup: null };
+      }
       if (out) {
         out.status = cached ? 'ok' : 'empty';
         out.bindGroup = cached || null;
         return out;
       }
       return cached ? { status: 'ok', bindGroup: cached } : { status: 'empty', bindGroup: null };
+    }
+
+    // #2331 parity: check reflected/WGSL group 0 bindings against device per-stage limits
+    // before touching pipeline.getBindGroupLayout(0) or device.createBindGroup(...).
+    const guards = getLayoutGuards();
+    if (guards) {
+      const limitCheck = guards.checkPerStageBindingLimits(
+        wgslBindings,
+        handler.device,
+        isCompute ? _COMPUTE_STAGE_LIMIT_OPTS : _RENDER_STAGE_LIMIT_OPTS,
+        _scratchLimitCheck
+      );
+      if (!limitCheck.ok) {
+        const warnKey = `remap-over-limit:${pipelineKey}:${limitCheck.stage}:${limitCheck.category}`;
+        const isFirstForPipeline =
+          !handler._seenWarningKeys || !handler._seenWarningKeys.has(warnKey);
+        if (handler.telemetry) {
+          handler.telemetry.remapOverLimitSkips =
+            (handler.telemetry.remapOverLimitSkips || 0) + 1;
+          if (isFirstForPipeline) {
+            handler.telemetry.remapLayoutsOverLimits =
+              (handler.telemetry.remapLayoutsOverLimits || 0) + 1;
+          }
+        }
+        handler._recordTelemetryWarningOnce(
+          warnKey,
+          `auto-layout remap (${pipelineKey}): reflected group 0 exceeds device per-stage limit (${limitCheck.reason}); skipping bind group creation`
+        );
+        if (isLiveDesc) {
+          handler._cacheRemappedBindGroup(
+            cacheKey,
+            OVER_LIMIT_REMAP_SENTINEL,
+            pipelineKey,
+            effectiveBgId
+          );
+        }
+        if (out) {
+          out.status = 'over_limit';
+          out.bindGroup = null;
+          return out;
+        }
+        return { status: 'over_limit', bindGroup: null };
+      }
     }
 
     let autoBgl;
@@ -1329,6 +1532,8 @@
   }
 
   function remapPickResourceForBinding(handler, b, available, usedIndices, dynOffsets, effectiveBgId) {
+    const guards = getLayoutGuards();
+    let rejectedUnfixableViewDimKind = null;
     for (let pass = 0; pass < 2; pass += 1) {
       for (let i = 0; i < available.length; i += 1) {
         if (usedIndices.has(i)) continue;
@@ -1384,7 +1589,40 @@
             continue;
           }
           const expectedDim = b.viewDimension || '2d';
-          if (r.viewDimension && r.viewDimension !== expectedDim) continue;
+          const candViewDim =
+            r.viewDimension ||
+            (r.resource && r.resource.viewDesc && r.resource.viewDesc.dimension) ||
+            null;
+          if (guards && (r.textureDimension || candViewDim)) {
+            const p = _scratchViewDimParams;
+            p.textureDimension = r.textureDimension || (candViewDim === '3d' ? '3d' : candViewDim === '1d' ? '1d' : '2d');
+            p.depthOrArrayLayers =
+              typeof r.depthOrArrayLayers === 'number' && r.depthOrArrayLayers > 0
+                ? r.depthOrArrayLayers
+                : 1;
+            p.width = null;
+            p.height = null;
+            p.viewDimension = candViewDim;
+            p.baseArrayLayer =
+              r.viewDesc && typeof r.viewDesc.baseArrayLayer === 'number'
+                ? r.viewDesc.baseArrayLayer
+                : 0;
+            p.arrayLayerCount =
+              r.viewDesc && typeof r.viewDesc.arrayLayerCount === 'number'
+                ? r.viewDesc.arrayLayerCount
+                : 0;
+            p.entryViewDimension = expectedDim;
+            p.isStorageTexture = false;
+            p.multisampled = Boolean(b.multisampled);
+            const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+            if (vd.useDummy) {
+              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) {
+                rejectedUnfixableViewDimKind = vd.mismatchKind;
+              }
+              continue;
+            }
+          }
+          if (candViewDim && candViewDim !== expectedDim) continue;
           if (
             r.multisampled !== undefined &&
             r.multisampled !== null &&
@@ -1413,7 +1651,40 @@
             continue;
           }
           const expectedDim = b.viewDimension || '2d';
-          if (r.viewDimension && r.viewDimension !== expectedDim) continue;
+          const candViewDim =
+            r.viewDimension ||
+            (r.resource && r.resource.viewDesc && r.resource.viewDesc.dimension) ||
+            null;
+          if (guards && (r.textureDimension || candViewDim)) {
+            const p = _scratchViewDimParams;
+            p.textureDimension = r.textureDimension || (candViewDim === '3d' ? '3d' : candViewDim === '1d' ? '1d' : '2d');
+            p.depthOrArrayLayers =
+              typeof r.depthOrArrayLayers === 'number' && r.depthOrArrayLayers > 0
+                ? r.depthOrArrayLayers
+                : 1;
+            p.width = null;
+            p.height = null;
+            p.viewDimension = candViewDim;
+            p.baseArrayLayer =
+              r.viewDesc && typeof r.viewDesc.baseArrayLayer === 'number'
+                ? r.viewDesc.baseArrayLayer
+                : 0;
+            p.arrayLayerCount =
+              r.viewDesc && typeof r.viewDesc.arrayLayerCount === 'number'
+                ? r.viewDesc.arrayLayerCount
+                : 0;
+            p.entryViewDimension = expectedDim;
+            p.isStorageTexture = true;
+            p.multisampled = false;
+            const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+            if (vd.useDummy) {
+              if (!rejectedUnfixableViewDimKind && r.binding === b.binding) {
+                rejectedUnfixableViewDimKind = vd.mismatchKind;
+              }
+              continue;
+            }
+          }
+          if (candViewDim && candViewDim !== expectedDim) continue;
           if (r.textureFormat && b.storageFormat && r.textureFormat !== b.storageFormat) {
             continue;
           }
@@ -1444,6 +1715,9 @@
         handler.telemetry.fallbackSamplersBound += 1;
         return fallbackSampler;
       }
+    }
+    if (rejectedUnfixableViewDimKind && guards && handler.telemetry) {
+      guards.recordViewDimUnfixable(handler.telemetry, rejectedUnfixableViewDimKind);
     }
     return handler._dummyResource(synthLayoutEntryForWgslBinding(b));
   }
@@ -1694,10 +1968,13 @@
       let entryResource = null;
       let entryUsedDummy = false;
       let bufferUsage = null;
+      let bufferRequestedUsage = null;
       let bufferSizeKnown = null;
       let textureUsage = null;
       let textureFormat = null;
       let textureViewDimension = null;
+      let textureDimensionKnown = null;
+      let textureLayersKnown = null;
       let textureMultisampled = null;
       let textureViewDescUsed = null;
       let samplerComparison = null;
@@ -1743,6 +2020,9 @@
             bufferUsage = bufMeta.usage;
           } else if (buffer.desc && typeof buffer.desc.usage === 'number') {
             bufferUsage = buffer.desc.usage;
+          }
+          if (bufMeta && typeof bufMeta.requestedUsage === 'number') {
+            bufferRequestedUsage = bufMeta.requestedUsage;
           }
           const bufOffset = Number(view.getBigUint64(o + 16, true));
           const requestedSizeBig = view.getBigUint64(o + 24, true);
@@ -2000,6 +2280,8 @@
             typeof texObj.desc.size.depthOrArrayLayers === 'number'
               ? texObj.desc.size.depthOrArrayLayers
               : 1);
+          textureDimensionKnown = actualTexDim || '2d';
+          textureLayersKnown = baseLayers;
           if (viewDesc && typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined') {
             if (viewDesc.dimension === '1d' && (actualTexDim === '2d' || isPromoted1DTo2D)) {
               textureViewDimension = '2d';
@@ -2123,28 +2405,84 @@
                       ? viewDesc
                       : { ...(viewDesc || {}), mipLevelCount: 1 };
                 const texDimForCheck = actualTexDim || '2d';
-                let dimCompatible =
-                  texDimForCheck === '1d'
-                    ? expectedStorageDim === '1d'
-                    : texDimForCheck === '3d'
-                      ? expectedStorageDim === '3d'
-                      : expectedStorageDim === '2d' || expectedStorageDim === '2d-array';
-                if (
-                  dimCompatible &&
-                  textureViewDimension &&
-                  textureViewDimension !== expectedStorageDim
-                ) {
-                  if (texDimForCheck === '2d' && expectedStorageDim === '2d') {
-                    storageViewDesc = { ...storageViewDesc, dimension: '2d', arrayLayerCount: 1 };
-                    textureViewDimension = '2d';
-                  } else if (texDimForCheck === '2d' && expectedStorageDim === '2d-array') {
-                    storageViewDesc = { ...storageViewDesc, dimension: '2d-array' };
-                    textureViewDimension = '2d-array';
-                  } else {
+                const guards = getLayoutGuards();
+                let dimCompatible = true;
+                let storageMismatchKind = null;
+                if (guards) {
+                  const p = _scratchViewDimParams;
+                  p.textureDimension = texDimForCheck;
+                  p.depthOrArrayLayers = baseLayers;
+                  p.width = null;
+                  p.height = null;
+                  p.viewDimension =
+                    storageViewDesc && storageViewDesc.dimension !== undefined
+                      ? storageViewDesc.dimension
+                      : null;
+                  p.baseArrayLayer =
+                    storageViewDesc && typeof storageViewDesc.baseArrayLayer === 'number'
+                      ? storageViewDesc.baseArrayLayer
+                      : 0;
+                  p.arrayLayerCount =
+                    storageViewDesc && typeof storageViewDesc.arrayLayerCount === 'number'
+                      ? storageViewDesc.arrayLayerCount
+                      : 0;
+                  p.entryViewDimension = expectedStorageDim;
+                  p.isStorageTexture = true;
+                  p.multisampled = false;
+                  const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+                  if (vd.useDummy) {
                     dimCompatible = false;
+                    storageMismatchKind = vd.mismatchKind;
+                    textureViewDimension = vd.sourceViewDim;
+                  } else if (vd.fit === guards.VIEW_FIT.COERCED && vd.coercedDimension) {
+                    storageViewDesc = {
+                      ...storageViewDesc,
+                      dimension: vd.coercedDimension,
+                    };
+                    if (vd.coercedBaseArrayLayer !== null) {
+                      storageViewDesc.baseArrayLayer = vd.coercedBaseArrayLayer;
+                    }
+                    if (vd.coercedArrayLayerCount !== null) {
+                      storageViewDesc.arrayLayerCount = vd.coercedArrayLayerCount;
+                    }
+                    textureViewDimension = vd.targetViewDim;
+                    if (handler.telemetry) {
+                      handler.telemetry.viewDimCoercions =
+                        (handler.telemetry.viewDimCoercions || 0) + 1;
+                    }
+                  } else {
+                    textureViewDimension = vd.targetViewDim;
+                  }
+                } else {
+                  dimCompatible =
+                    texDimForCheck === '1d'
+                      ? expectedStorageDim === '1d'
+                      : texDimForCheck === '3d'
+                        ? expectedStorageDim === '3d'
+                        : expectedStorageDim === '2d' || expectedStorageDim === '2d-array';
+                  if (
+                    dimCompatible &&
+                    textureViewDimension &&
+                    textureViewDimension !== expectedStorageDim
+                  ) {
+                    if (texDimForCheck === '2d' && expectedStorageDim === '2d') {
+                      storageViewDesc = { ...storageViewDesc, dimension: '2d', arrayLayerCount: 1 };
+                      textureViewDimension = '2d';
+                    } else if (texDimForCheck === '2d' && expectedStorageDim === '2d-array') {
+                      storageViewDesc = { ...storageViewDesc, dimension: '2d-array' };
+                      textureViewDimension = '2d-array';
+                    } else {
+                      dimCompatible = false;
+                    }
                   }
                 }
                 if (!dimCompatible) {
+                  if (guards && handler.telemetry) {
+                    guards.recordViewDimUnfixable(
+                      handler.telemetry,
+                      storageMismatchKind || `${textureViewDimension || texDimForCheck}->${expectedStorageDim}`
+                    );
+                  }
                   handler.telemetry.bindGroupValidationFallbacks += 1;
                   handler._recordTelemetryWarningOnce(
                     `bg-storage-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedStorageDim}`,
@@ -2245,91 +2583,169 @@
               entryUsedDummy = true;
             } else {
               const texDimForCheck = actualTexDim || '2d';
-              let dimCompatible =
-                texDimForCheck === '1d'
-                  ? expectedDim === '1d'
-                  : texDimForCheck === '3d'
-                    ? expectedDim === '3d'
-                    : expectedDim === '2d' ||
-                      expectedDim === '2d-array' ||
-                      expectedDim === 'cube' ||
-                      expectedDim === 'cube-array';
-              if (dimCompatible && textureViewDimension && textureViewDimension !== expectedDim) {
-                if (texDimForCheck === '2d' && !expectedMultisampled) {
-                  if (expectedDim === '2d' && textureViewDimension === '2d-array') {
-                    sampledViewDesc = {
-                      ...(sampledViewDesc || {}),
-                      dimension: '2d',
-                      arrayLayerCount: 1,
-                    };
-                    textureViewDimension = '2d';
-                  } else if (expectedDim === '2d-array' && textureViewDimension === '2d') {
-                    sampledViewDesc = { ...(sampledViewDesc || {}), dimension: '2d-array' };
-                    textureViewDimension = '2d-array';
-                  } else if (expectedDim === 'cube' && baseLayers >= 6) {
-                    sampledViewDesc = {
-                      ...(sampledViewDesc || {}),
-                      dimension: 'cube',
-                      baseArrayLayer: 0,
-                      arrayLayerCount: 6,
-                    };
-                    textureViewDimension = 'cube';
-                  } else if (expectedDim === 'cube-array' && baseLayers >= 6) {
-                    const cubeLayers = Math.floor(baseLayers / 6) * 6;
-                    sampledViewDesc = {
-                      ...(sampledViewDesc || {}),
-                      dimension: 'cube-array',
-                      baseArrayLayer: 0,
-                      arrayLayerCount: cubeLayers,
-                    };
-                    textureViewDimension = 'cube-array';
-                  } else {
-                    dimCompatible = false;
-                  }
-                } else {
-                  dimCompatible = false;
+              const guards = getLayoutGuards();
+              let dimCompatible = true;
+              let sampledMismatchKind = null;
+              if (guards) {
+                let texWidth = null;
+                let texHeight = null;
+                if (expectedDim === 'cube' || expectedDim === 'cube-array') {
+                  texWidth =
+                    (texMeta && typeof texMeta.width === 'number' ? texMeta.width : null) ||
+                    (texObj && typeof texObj.width === 'number' ? texObj.width : null) ||
+                    (texObj &&
+                    texObj.desc &&
+                    texObj.desc.size &&
+                    typeof texObj.desc.size.width === 'number'
+                      ? texObj.desc.size.width
+                      : null);
+                  texHeight =
+                    (texMeta && typeof texMeta.height === 'number' ? texMeta.height : null) ||
+                    (texObj && typeof texObj.height === 'number' ? texObj.height : null) ||
+                    (texObj &&
+                    texObj.desc &&
+                    texObj.desc.size &&
+                    typeof texObj.desc.size.height === 'number'
+                      ? texObj.desc.size.height
+                      : null);
                 }
-              }
-              if (dimCompatible && (expectedDim === 'cube' || expectedDim === 'cube-array')) {
-                const texWidth =
-                  (texMeta && typeof texMeta.width === 'number' ? texMeta.width : null) ||
-                  (texObj && typeof texObj.width === 'number' ? texObj.width : null) ||
-                  (texObj &&
-                  texObj.desc &&
-                  texObj.desc.size &&
-                  typeof texObj.desc.size.width === 'number'
-                    ? texObj.desc.size.width
-                    : null);
-                const texHeight =
-                  (texMeta && typeof texMeta.height === 'number' ? texMeta.height : null) ||
-                  (texObj && typeof texObj.height === 'number' ? texObj.height : null) ||
-                  (texObj &&
-                  texObj.desc &&
-                  texObj.desc.size &&
-                  typeof texObj.desc.size.height === 'number'
-                    ? texObj.desc.size.height
-                    : null);
-                const viewBaseLayer =
+                const p = _scratchViewDimParams;
+                p.textureDimension = texDimForCheck;
+                p.depthOrArrayLayers = baseLayers;
+                p.width = texWidth;
+                p.height = texHeight;
+                p.viewDimension =
+                  sampledViewDesc && sampledViewDesc.dimension !== undefined
+                    ? sampledViewDesc.dimension
+                    : null;
+                p.baseArrayLayer =
                   sampledViewDesc && typeof sampledViewDesc.baseArrayLayer === 'number'
                     ? sampledViewDesc.baseArrayLayer
                     : 0;
-                const availLayers = Math.max(0, baseLayers - viewBaseLayer);
-                const viewLayerCount =
-                  sampledViewDesc &&
-                  typeof sampledViewDesc.arrayLayerCount === 'number' &&
-                  sampledViewDesc.arrayLayerCount > 0
+                p.arrayLayerCount =
+                  sampledViewDesc && typeof sampledViewDesc.arrayLayerCount === 'number'
                     ? sampledViewDesc.arrayLayerCount
-                    : availLayers;
-                if (
-                  baseLayers < 6 ||
-                  (texWidth !== null && texHeight !== null && texWidth !== texHeight) ||
-                  (expectedDim === 'cube' && viewLayerCount !== 6) ||
-                  (expectedDim === 'cube-array' && (viewLayerCount < 6 || viewLayerCount % 6 !== 0))
-                ) {
+                    : 0;
+                p.entryViewDimension = expectedDim;
+                p.isStorageTexture = false;
+                p.multisampled = expectedMultisampled;
+                const vd = guards.evaluateViewDimensionCompatibility(p, _scratchViewDimResult);
+                if (vd.useDummy) {
                   dimCompatible = false;
+                  sampledMismatchKind = vd.mismatchKind;
+                  textureViewDimension = vd.sourceViewDim;
+                } else if (vd.fit === guards.VIEW_FIT.COERCED && vd.coercedDimension) {
+                  sampledViewDesc = {
+                    ...(sampledViewDesc || {}),
+                    dimension: vd.coercedDimension,
+                  };
+                  if (vd.coercedBaseArrayLayer !== null) {
+                    sampledViewDesc.baseArrayLayer = vd.coercedBaseArrayLayer;
+                  }
+                  if (vd.coercedArrayLayerCount !== null) {
+                    sampledViewDesc.arrayLayerCount = vd.coercedArrayLayerCount;
+                  }
+                  textureViewDimension = vd.targetViewDim;
+                  if (handler.telemetry) {
+                    handler.telemetry.viewDimCoercions =
+                      (handler.telemetry.viewDimCoercions || 0) + 1;
+                  }
+                } else {
+                  textureViewDimension = vd.targetViewDim;
+                }
+              } else {
+                dimCompatible =
+                  texDimForCheck === '1d'
+                    ? expectedDim === '1d'
+                    : texDimForCheck === '3d'
+                      ? expectedDim === '3d'
+                      : expectedDim === '2d' ||
+                        expectedDim === '2d-array' ||
+                        expectedDim === 'cube' ||
+                        expectedDim === 'cube-array';
+                if (dimCompatible && textureViewDimension && textureViewDimension !== expectedDim) {
+                  if (texDimForCheck === '2d' && !expectedMultisampled) {
+                    if (expectedDim === '2d' && textureViewDimension === '2d-array') {
+                      sampledViewDesc = {
+                        ...(sampledViewDesc || {}),
+                        dimension: '2d',
+                        arrayLayerCount: 1,
+                      };
+                      textureViewDimension = '2d';
+                    } else if (expectedDim === '2d-array' && textureViewDimension === '2d') {
+                      sampledViewDesc = { ...(sampledViewDesc || {}), dimension: '2d-array' };
+                      textureViewDimension = '2d-array';
+                    } else if (expectedDim === 'cube' && baseLayers >= 6) {
+                      sampledViewDesc = {
+                        ...(sampledViewDesc || {}),
+                        dimension: 'cube',
+                        baseArrayLayer: 0,
+                        arrayLayerCount: 6,
+                      };
+                      textureViewDimension = 'cube';
+                    } else if (expectedDim === 'cube-array' && baseLayers >= 6) {
+                      const cubeLayers = Math.floor(baseLayers / 6) * 6;
+                      sampledViewDesc = {
+                        ...(sampledViewDesc || {}),
+                        dimension: 'cube-array',
+                        baseArrayLayer: 0,
+                        arrayLayerCount: cubeLayers,
+                      };
+                      textureViewDimension = 'cube-array';
+                    } else {
+                      dimCompatible = false;
+                    }
+                  } else {
+                    dimCompatible = false;
+                  }
+                }
+                if (dimCompatible && (expectedDim === 'cube' || expectedDim === 'cube-array')) {
+                  const texWidth =
+                    (texMeta && typeof texMeta.width === 'number' ? texMeta.width : null) ||
+                    (texObj && typeof texObj.width === 'number' ? texObj.width : null) ||
+                    (texObj &&
+                    texObj.desc &&
+                    texObj.desc.size &&
+                    typeof texObj.desc.size.width === 'number'
+                      ? texObj.desc.size.width
+                      : null);
+                  const texHeight =
+                    (texMeta && typeof texMeta.height === 'number' ? texMeta.height : null) ||
+                    (texObj && typeof texObj.height === 'number' ? texObj.height : null) ||
+                    (texObj &&
+                    texObj.desc &&
+                    texObj.desc.size &&
+                    typeof texObj.desc.size.height === 'number'
+                      ? texObj.desc.size.height
+                      : null);
+                  const viewBaseLayer =
+                    sampledViewDesc && typeof sampledViewDesc.baseArrayLayer === 'number'
+                      ? sampledViewDesc.baseArrayLayer
+                      : 0;
+                  const availLayers = Math.max(0, baseLayers - viewBaseLayer);
+                  const viewLayerCount =
+                    sampledViewDesc &&
+                    typeof sampledViewDesc.arrayLayerCount === 'number' &&
+                    sampledViewDesc.arrayLayerCount > 0
+                      ? sampledViewDesc.arrayLayerCount
+                      : availLayers;
+                  if (
+                    baseLayers < 6 ||
+                    (texWidth !== null && texHeight !== null && texWidth !== texHeight) ||
+                    (expectedDim === 'cube' && viewLayerCount !== 6) ||
+                    (expectedDim === 'cube-array' && (viewLayerCount < 6 || viewLayerCount % 6 !== 0))
+                  ) {
+                    dimCompatible = false;
+                  }
                 }
               }
               if (!dimCompatible) {
+                if (guards && handler.telemetry) {
+                  guards.recordViewDimUnfixable(
+                    handler.telemetry,
+                    sampledMismatchKind || `${textureViewDimension || texDimForCheck}->${expectedDim}`
+                  );
+                }
                 handler.telemetry.bindGroupValidationFallbacks += 1;
                 handler._recordTelemetryWarningOnce(
                   `bg-texture-dim-mismatch:${layoutId}:${effectiveBinding}:${textureViewDimension}:${expectedDim}`,
@@ -2519,10 +2935,15 @@
         if (!kindMismatch && !entryUsedDummy && layoutEntry && layoutEntry.buffer) {
           resourceKind = layoutEntry.buffer.type || 'uniform';
         } else {
+          // Prefer the guest's requested usage for auto-layout pass-0 kind classification so
+          // STORAGE buffers promoted with UNIFORM for D3D12 root-CBV parity still prefer
+          // var<storage> slots before falling back to var<uniform> in pass 1.
+          const classifyUsage =
+            bufferRequestedUsage !== null ? bufferRequestedUsage : bufferUsage;
           resourceKind =
-            bufferUsage !== null &&
-            (bufferUsage & GPU_BUFFER_USAGE_STORAGE) !== 0 &&
-            (bufferUsage & GPU_BUFFER_USAGE_UNIFORM) === 0
+            classifyUsage !== null &&
+            (classifyUsage & GPU_BUFFER_USAGE_STORAGE) !== 0 &&
+            (classifyUsage & GPU_BUFFER_USAGE_UNIFORM) === 0
               ? 'storage'
               : 'uniform';
         }
@@ -2558,6 +2979,12 @@
         if (textureFormat !== null && !descIsDummy) descEntry.textureFormat = textureFormat;
         if (textureViewDimension !== null && !descIsDummy) {
           descEntry.viewDimension = textureViewDimension;
+        }
+        if (textureDimensionKnown !== null && !descIsDummy) {
+          descEntry.textureDimension = textureDimensionKnown;
+        }
+        if (textureLayersKnown !== null && !descIsDummy) {
+          descEntry.depthOrArrayLayers = textureLayersKnown;
         }
         if (textureMultisampled !== null && !descIsDummy) {
           descEntry.multisampled = textureMultisampled;
@@ -2680,6 +3107,26 @@
           );
         }
       }
+    }
+
+    // #2331 parity: when the bind group layout exceeded device per-stage limits, never call
+    // device.createBindGroup against a null/invalid layout; keep bindGroupDescriptors intact
+    // so layout:'auto' remap pipelines with fewer bindings can still bind the real resources.
+    if (record.overLimits || !record.layout) {
+      if (handler.processor && handler.processor.bindGroups) {
+        handler.processor.bindGroups.delete(id);
+      }
+      handler.bindGroupDescriptors.set(id, {
+        id,
+        layoutId,
+        resources: descriptorResources,
+        hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
+        dynamicSlotMeta,
+        overLimits: true,
+      });
+      if (isBindingArrayBg && handler.telemetry) handler.telemetry.bindingArrayBindGroups += 1;
+      handler._invalidateRemappedBindGroupsForBindGroup(id);
+      return true;
     }
 
     // W186: hot-path PresentX multi-plane bind-group cache for 2-entry (2D float texture + sampler)
@@ -2858,6 +3305,18 @@
       hasRtArenaBindings: Boolean(record.hasRtArenaBindings),
       dynamicSlotMeta,
     });
+    if (
+      handler.processor._diagnosticsTracker &&
+      typeof handler.processor._diagnosticsTracker.recordBindGroupFlags === 'function'
+    ) {
+      let dummyCount = 0;
+      for (let dIdx = 0; dIdx < descriptorResources.length; dIdx += 1) {
+        if (descriptorResources[dIdx] && descriptorResources[dIdx].isDummy) {
+          dummyCount += 1;
+        }
+      }
+      handler.processor._diagnosticsTracker.recordBindGroupFlags(id, dummyCount, 0);
+    }
     if (isBindingArrayBg) handler.telemetry.bindingArrayBindGroups += 1;
     handler._invalidateRemappedBindGroupsForBindGroup(id);
     return true;
@@ -2930,8 +3389,10 @@
     const count = view.getUint32(offset + 8, true);
     if (SET_BIND_GROUP2_HEADER_BYTES + count * 4 > payloadBytes) return false;
     // Resolved now: a later DestroyResource (bind group retired by the runtime) must not affect it.
-    const bindGroup = handler.processor.bindGroups.get(bindGroupId);
-    if (!bindGroup) {
+    const bindGroup = handler.processor.bindGroups.get(bindGroupId) || null;
+    const bindGroupDesc = handler.bindGroupDescriptors.get(bindGroupId) || null;
+    const isOverLimitBg = Boolean(!bindGroup && bindGroupDesc && bindGroupDesc.overLimits === true);
+    if (!bindGroup && !isOverLimitBg) {
       // Mark this group slot invalid in the pass command stream so _preparePassCommandsForFlush
       // clears any stale prior binding and skips subsequent draws/dispatches on an unbound group.
       handler.processor._passCommands.push({
@@ -2960,7 +3421,6 @@
     if (handler.processor && typeof handler.processor._touchReplayBindGroup === 'function') {
       handler.processor._touchReplayBindGroup(bindGroupId);
     }
-    const bindGroupDesc = handler.bindGroupDescriptors.get(bindGroupId) || null;
     const layoutRec =
       bindGroupDesc && bindGroupDesc.layoutId
         ? handler.bindGroupLayouts.get(bindGroupDesc.layoutId) || null

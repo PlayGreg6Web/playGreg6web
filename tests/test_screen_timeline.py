@@ -727,5 +727,37 @@ class BootPhaseAnalysisTests(unittest.TestCase):
             self.assertEqual(rc_none, 2)
 
 
+class OptimizedTimelineParityTests(unittest.TestCase):
+    def test_build_timeline_bisect_matches_unsorted_and_boundary_inputs(self):
+        presents = [
+            {"wall_ms": 100, "counters": {"draws_issued": 10, "resources_created": 0}},
+            {"wall_ms": 200, "counters": {"draws_issued": 20, "resources_created": 0}},
+            {"wall_ms": 300, "counters": {"draws_issued": 50, "resources_created": 1}},
+            {"wall_ms": 400, "counters": {"draws_issued": 90, "resources_created": 2}},
+        ]
+        # Unsorted input timestamps including exact segment boundaries and duplicates
+        input_times = [500.0, 99.9, 100.0, 299.9, 300.0, 300.0, 399.0, 400.0, 150.0]
+        segs = st.build_timeline(presents, input_times=input_times)
+        self.assertEqual(len(segs), 3)
+        # Seg 0: [100, 300) -> 100.0, 150.0, 299.9 => 3
+        self.assertEqual(segs[0]["input_events_in_segment"], 3)
+        # Seg 1: [300, 400) -> 300.0, 300.0, 399.0 => 3
+        self.assertEqual(segs[1]["input_events_in_segment"], 3)
+        # Seg 2: [400, inf) -> 400.0, 500.0 => 2
+        self.assertEqual(segs[2]["input_events_in_segment"], 2)
+
+    def test_sample_rgb_metrics_strided_sum_matches_per_pixel_luma(self):
+        w, h = 24, 14
+        rgb = bytes(((i * 37) & 0xFF) for i in range(w * h * 3))
+        mean_luma, thumb = st._sample_rgb_metrics(w, h, rgb)
+        expected = sum(
+            0.299 * rgb[i] + 0.587 * rgb[i + 1] + 0.114 * rgb[i + 2]
+            for i in range(0, len(rgb), 3)
+        ) / (w * h)
+        self.assertAlmostEqual(mean_luma, expected, places=9)
+        self.assertEqual(len(thumb), st.THUMB_SIZE[0] * st.THUMB_SIZE[1] * 3)
+        self.assertEqual(st._thumb_mad(thumb, thumb), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

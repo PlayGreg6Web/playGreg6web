@@ -339,14 +339,56 @@ fn fssm_swappc_vs_synthesizes_vertex_inputs_and_loads_vgprs_both_with_and_withou
     .expect("FSSM-backed s_swappc_b64 VS must translate");
     assert_eq!(out_meta.unsupported_op_count, 0);
     assert_eq!(out_meta.vertex_inputs, out_raw.vertex_inputs);
+    assert!(out_meta.vertex_inputs.iter().all(|v| v.positional));
     assert_eq!(out_meta.vs_outputs.len(), 2);
     let json = out_meta.to_json();
     assert!(json.contains("\"vertex_inputs\""));
+    assert!(json.contains("\"positional\": true"));
     assert!(json.contains("\"byte_offset\": 12"));
     assert!(json.contains("\"byte_offset\": 16"));
     assert!(json.contains("\"vs_outputs\""));
     assert!(json.contains("\"semantic_reg\": 2, \"location\": 1"));
     assert_naga_valid(&out_meta.wgsl);
+}
+
+#[test]
+fn fssm_swappc_vs_marks_positional_and_uses_16b_stride_for_loc0_float4_position() {
+    // Unlinked FSSM VS where @location(0) is a 4-component float4 POSITION (v4..v7),
+    // @location(1) is a 4-component packed COLOR0 (v8..v11), and @location(2) is float2 UV (v12..v13).
+    let mut words = vec![
+        enc_sop1(0x21, 4, 4), // s_swappc_b64 s[4:5], s[4:5]
+        enc_vop1(0x01, 2, 128),
+        enc_vop1(0x01, 3, 242),
+    ];
+    words.extend_from_slice(&enc_exp(12, 0xF, false, true, false, [4, 5, 6, 7]));
+    words.extend_from_slice(&enc_exp(32, 0xF, false, false, false, [8, 9, 10, 11]));
+    words.extend_from_slice(&enc_exp(33, 0xF, false, false, false, [12, 13, 2, 3]));
+    words.push(enc_sopp(0x01, 0));
+
+    let fssm_bytes = build_synthetic_fssm(
+        &[(0, 0xF, 4, 3), (1, 0xF, 8, 3), (2, 0x3, 12, 1)],
+        &[(1, 0), (2, 1)],
+        &[],
+    );
+    let parsed_meta = parse_fssm_stage_metadata(&fssm_bytes).expect("valid FSSM must parse");
+    let out = translate_rdna2_to_wgsl(
+        &words_to_bytes(&words),
+        &Rdna2TranslateOptions {
+            stage: Rdna2StageOverride::Vertex,
+            fssm_meta: Some(parsed_meta),
+            ..Rdna2TranslateOptions::default()
+        },
+    )
+    .expect("float4 POSITION FSSM VS must translate");
+
+    assert_eq!(out.vertex_inputs.len(), 3);
+    assert!(out.vertex_inputs.iter().all(|v| v.positional));
+    assert_eq!(out.vertex_inputs[0].byte_offset, 0);
+    assert_eq!(out.vertex_inputs[1].byte_offset, 16); // float4 POSITION takes 16B, not 4B
+    assert_eq!(out.vertex_inputs[2].byte_offset, 20); // packed R8G8B8A8_UNORM COLOR0 takes 4B
+    let json = out.to_json();
+    assert!(json.contains("\"positional\": true"));
+    assert_naga_valid(&out.wgsl);
 }
 
 #[test]

@@ -2,7 +2,9 @@
 //!
 //! Outputs symbol names, section metadata, and addresses ONLY — never raw binary bytes.
 
-use std::collections::BTreeMap;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use playgta6_recomp::pipeline::ShardRecord;
@@ -14,18 +16,45 @@ use playgta6_recomp::summary::{
 
 use crate::pe::{ImportedSymbol, Pe64};
 
+const INDENT_SPACES: &str = "                                ";
+
+#[inline]
+fn indent_str(spaces: usize) -> Cow<'static, str> {
+    if spaces <= INDENT_SPACES.len() {
+        Cow::Borrowed(&INDENT_SPACES[..spaces])
+    } else {
+        Cow::Owned(" ".repeat(spaces))
+    }
+}
+
+/// Zero-alloc comparison identical to `a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase())`.
+#[inline]
+fn cmp_ascii_lowercase(a: &str, b: &str) -> Ordering {
+    a.as_bytes()
+        .iter()
+        .map(u8::to_ascii_lowercase)
+        .cmp(b.as_bytes().iter().map(u8::to_ascii_lowercase))
+}
+
 /// Renders a sanitized Markdown report (headers, sections, TLS callbacks, grouped imports,
 /// grouped delay-load imports, and exports) containing symbol names & addresses only.
 pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
-    let mut out = String::with_capacity(4096);
-
     let import_sym_count: usize = pe.imports.iter().map(|m| m.symbols.len()).sum();
     let delay_sym_count: usize = pe.delay_imports.iter().map(|m| m.symbols.len()).sum();
     let export_sym_count: usize = pe.exports.as_ref().map_or(0, |e| e.symbols.len());
     let tls_cb_count: usize = pe.tls.as_ref().map_or(0, |t| t.callbacks.len());
     let entry_file_off = pe.rva_to_file_offset(pe.optional.entry_point_rva);
 
-    let _ = writeln!(out, "# PE64 Inspection Report — `{}`", md_inline(source_label));
+    let est_cap = 4096
+        + pe.sections.len().saturating_mul(96)
+        + (import_sym_count + delay_sym_count).saturating_mul(64)
+        + export_sym_count.saturating_mul(80)
+        + tls_cb_count.saturating_mul(56);
+    let mut out = String::with_capacity(est_cap);
+
+    out.push_str("# PE64 Inspection Report — `");
+    write_md_inline(&mut out, source_label);
+    out.push_str("`\n");
     let _ = writeln!(out);
     let _ = writeln!(
         out,
@@ -136,10 +165,11 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
         );
         let _ = writeln!(out, "| --- | --- | --- | --- | --- | --- | --- |");
         for sec in &pe.sections {
+            out.push_str("| `");
+            write_md_table_cell(&mut out, &sec.name);
             let _ = writeln!(
                 out,
-                "| `{}` | `0x{:08X}` | `0x{:08X}` | `0x{:08X}` | `0x{:08X}` | `{}` | `0x{:08X}` |",
-                md_table_cell(&sec.name),
+                "` | `0x{:08X}` | `0x{:08X}` | `0x{:08X}` | `0x{:08X}` | `{}` | `0x{:08X}` |",
                 sec.virtual_address,
                 sec.virtual_size,
                 sec.raw_offset,
@@ -199,10 +229,11 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
     } else {
         let grouped = group_standard_imports(pe);
         for (dll_name, symbols) in grouped {
+            out.push_str("### `");
+            write_md_inline(&mut out, dll_name);
             let _ = writeln!(
                 out,
-                "### `{}` ({} symbol{})",
-                md_inline(&dll_name),
+                "` ({} symbol{})",
                 symbols.len(),
                 if symbols.len() == 1 { "" } else { "s" }
             );
@@ -222,10 +253,11 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
         let grouped = group_delay_imports(pe);
         for group in grouped {
             let mode = if group.uses_rva { "RVA" } else { "VA" };
+            out.push_str("### `");
+            write_md_inline(&mut out, group.dll_name);
             let _ = writeln!(
                 out,
-                "### `{}` ({} symbol{}, mode: {}, attrs: `0x{:X}`)",
-                md_inline(&group.dll_name),
+                "` ({} symbol{}, mode: {}, attrs: `0x{:X}`)",
                 group.symbols.len(),
                 if group.symbols.len() == 1 { "" } else { "s" },
                 mode,
@@ -246,12 +278,9 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
         }
         Some(exports) => {
             if let Some(mod_name) = &exports.module_name {
-                let _ = writeln!(
-                    out,
-                    "- Module Name: `{}` | Ordinal Base: {}",
-                    md_inline(mod_name),
-                    exports.ordinal_base
-                );
+                out.push_str("- Module Name: `");
+                write_md_inline(&mut out, mod_name);
+                let _ = writeln!(out, "` | Ordinal Base: {}", exports.ordinal_base);
             } else {
                 let _ = writeln!(out, "- Ordinal Base: {}", exports.ordinal_base);
             }
@@ -262,19 +291,25 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
                 let _ = writeln!(out, "| Ordinal | RVA | Name | Forwarder |");
                 let _ = writeln!(out, "| --- | --- | --- | --- |");
                 for sym in &exports.symbols {
-                    let name_col = match &sym.name {
-                        Some(n) => format!("`{}`", md_table_cell(n)),
-                        None => "_(ordinal only)_".to_string(),
-                    };
-                    let fwd_col = match &sym.forwarder {
-                        Some(fwd) => format!("`{}`", md_table_cell(fwd)),
-                        None => "-".to_string(),
-                    };
-                    let _ = writeln!(
-                        out,
-                        "| {} | `0x{:08X}` | {} | {} |",
-                        sym.ordinal, sym.rva, name_col, fwd_col
-                    );
+                    let _ = write!(out, "| {} | `0x{:08X}` | ", sym.ordinal, sym.rva);
+                    match &sym.name {
+                        Some(n) => {
+                            out.push('`');
+                            write_md_table_cell(&mut out, n);
+                            out.push('`');
+                        }
+                        None => out.push_str("_(ordinal only)_"),
+                    }
+                    out.push_str(" | ");
+                    match &sym.forwarder {
+                        Some(fwd) => {
+                            out.push('`');
+                            write_md_table_cell(&mut out, fwd);
+                            out.push('`');
+                        }
+                        None => out.push('-'),
+                    }
+                    out.push_str(" |\n");
                 }
             }
         }
@@ -284,36 +319,55 @@ pub fn render_markdown(pe: &Pe64, source_label: &str) -> String {
 }
 
 struct GroupedDelayImport<'a> {
-    dll_name: String,
+    dll_name: &'a str,
     uses_rva: bool,
     attributes: u32,
     symbols: Vec<&'a ImportedSymbol>,
 }
 
-fn group_standard_imports(pe: &Pe64) -> Vec<(String, Vec<&ImportedSymbol>)> {
-    let mut map: BTreeMap<(String, String), Vec<&ImportedSymbol>> = BTreeMap::new();
+fn group_standard_imports(pe: &Pe64) -> Vec<(&str, Vec<&ImportedSymbol>)> {
+    let mut index_by_dll: HashMap<&str, usize> = HashMap::with_capacity(pe.imports.len());
+    let mut groups: Vec<(&str, Vec<&ImportedSymbol>)> = Vec::with_capacity(pe.imports.len());
     for module in &pe.imports {
-        let key = (module.dll_name.to_ascii_lowercase(), module.dll_name.clone());
-        map.entry(key).or_default().extend(module.symbols.iter());
+        let name = module.dll_name.as_str();
+        if let Some(&idx) = index_by_dll.get(name) {
+            groups[idx].1.extend(module.symbols.iter());
+        } else {
+            let idx = groups.len();
+            index_by_dll.insert(name, idx);
+            let mut syms = Vec::with_capacity(module.symbols.len());
+            syms.extend(module.symbols.iter());
+            groups.push((name, syms));
+        }
     }
-    map.into_iter()
-        .map(|((_, dll_name), syms)| (dll_name, syms))
-        .collect()
+    groups.sort_by(|(a, _), (b, _)| cmp_ascii_lowercase(a, b).then_with(|| a.cmp(b)));
+    groups
 }
 
 fn group_delay_imports(pe: &Pe64) -> Vec<GroupedDelayImport<'_>> {
-    let mut map: BTreeMap<(String, String), GroupedDelayImport<'_>> = BTreeMap::new();
+    let mut index_by_dll: HashMap<&str, usize> = HashMap::with_capacity(pe.delay_imports.len());
+    let mut groups: Vec<GroupedDelayImport<'_>> = Vec::with_capacity(pe.delay_imports.len());
     for module in &pe.delay_imports {
-        let key = (module.dll_name.to_ascii_lowercase(), module.dll_name.clone());
-        let entry = map.entry(key).or_insert_with(|| GroupedDelayImport {
-            dll_name: module.dll_name.clone(),
-            uses_rva: module.uses_rva,
-            attributes: module.attributes,
-            symbols: Vec::new(),
-        });
-        entry.symbols.extend(module.symbols.iter());
+        let name = module.dll_name.as_str();
+        if let Some(&idx) = index_by_dll.get(name) {
+            groups[idx].symbols.extend(module.symbols.iter());
+        } else {
+            let idx = groups.len();
+            index_by_dll.insert(name, idx);
+            let mut syms = Vec::with_capacity(module.symbols.len());
+            syms.extend(module.symbols.iter());
+            groups.push(GroupedDelayImport {
+                dll_name: name,
+                uses_rva: module.uses_rva,
+                attributes: module.attributes,
+                symbols: syms,
+            });
+        }
     }
-    map.into_values().collect()
+    groups.sort_by(|a, b| {
+        cmp_ascii_lowercase(a.dll_name, b.dll_name).then_with(|| a.dll_name.cmp(b.dll_name))
+    });
+    groups
 }
 
 fn write_symbol_table(out: &mut String, symbols: &[&ImportedSymbol]) {
@@ -326,12 +380,9 @@ fn write_symbol_table(out: &mut String, symbols: &[&ImportedSymbol]) {
     for sym in symbols {
         match sym {
             ImportedSymbol::ByName { hint, name } => {
-                let _ = writeln!(
-                    out,
-                    "| name | `{}` | hint `0x{:04X}` |",
-                    md_table_cell(name),
-                    hint
-                );
+                out.push_str("| name | `");
+                write_md_table_cell(out, name);
+                let _ = writeln!(out, "` | hint `0x{hint:04X}` |");
             }
             ImportedSymbol::ByOrdinal { ordinal } => {
                 let _ = writeln!(out, "| ordinal | `#{ordinal}` | ordinal `{ordinal}` |");
@@ -340,36 +391,63 @@ fn write_symbol_table(out: &mut String, symbols: &[&ImportedSymbol]) {
     }
 }
 
-fn md_inline(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '`' => out.push('\''),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
+fn write_md_inline(out: &mut String, s: &str) {
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        let repl = match ch {
+            '`' => Some("'"),
+            '\r' | '\n' => Some(" "),
+            c if c.is_control() => Some(""),
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
+        if let Some(r) = repl {
+            out.push_str(r);
+        }
+        start = i + ch.len_utf8();
     }
-    out
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
 }
 
-fn md_table_cell(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '|' => out.push_str("\\|"),
-            '`' => out.push('\''),
-            '\r' | '\n' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
+fn write_md_table_cell(out: &mut String, s: &str) {
+    let mut start = 0usize;
+    for (i, ch) in s.char_indices() {
+        let repl = match ch {
+            '|' => Some("\\|"),
+            '`' => Some("'"),
+            '\r' | '\n' => Some(" "),
+            c if c.is_control() => Some(""),
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&s[start..i]);
         }
+        if let Some(r) = repl {
+            out.push_str(r);
+        }
+        start = i + ch.len_utf8();
     }
-    out
+    if start < s.len() {
+        out.push_str(&s[start..]);
+    }
+}
+
+fn pe_json_capacity_estimate(pe: &Pe64) -> usize {
+    let import_syms: usize = pe.imports.iter().map(|m| m.symbols.len()).sum();
+    let delay_syms: usize = pe.delay_imports.iter().map(|m| m.symbols.len()).sum();
+    let export_syms: usize = pe.exports.as_ref().map_or(0, |e| e.symbols.len());
+    4096 + pe.sections.len().saturating_mul(200)
+        + (import_syms + delay_syms).saturating_mul(72)
+        + export_syms.saturating_mul(120)
 }
 
 /// Renders a sanitized JSON report for a single parsed PE32+ binary (zero external crates).
 pub fn render_json(pe: &Pe64, source_label: &str) -> String {
-    let mut out = String::with_capacity(4096);
+    let mut out = String::with_capacity(pe_json_capacity_estimate(pe));
     write_pe_json(&mut out, pe, source_label, 0);
     out.push('\n');
     out
@@ -377,7 +455,12 @@ pub fn render_json(pe: &Pe64, source_label: &str) -> String {
 
 /// Renders a JSON array of sanitized reports when inspecting multiple binaries.
 pub fn render_json_many(items: &[(String, Pe64)]) -> String {
-    let mut out = String::with_capacity(4096 * items.len().max(1));
+    let total_cap: usize = items
+        .iter()
+        .map(|(_, pe)| pe_json_capacity_estimate(pe))
+        .sum::<usize>()
+        .max(4096);
+    let mut out = String::with_capacity(total_cap);
     out.push_str("[\n");
     for (idx, (label, pe)) in items.iter().enumerate() {
         write_pe_json(&mut out, pe, label, 2);
@@ -391,27 +474,27 @@ pub fn render_json_many(items: &[(String, Pe64)]) -> String {
 }
 
 fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: usize) {
-    let i0 = " ".repeat(base_indent);
-    let i1 = " ".repeat(base_indent + 2);
-    let i2 = " ".repeat(base_indent + 4);
-    let i3 = " ".repeat(base_indent + 6);
-    let i4 = " ".repeat(base_indent + 8);
+    let i0 = indent_str(base_indent);
+    let i1 = indent_str(base_indent + 2);
+    let i2 = indent_str(base_indent + 4);
+    let i3 = indent_str(base_indent + 6);
+    let i4 = indent_str(base_indent + 8);
 
     let entry_file_off = pe.rva_to_file_offset(pe.optional.entry_point_rva);
 
     let _ = writeln!(out, "{i0}{{");
-    let _ = writeln!(out, "{i1}\"source\": {},", json_str(source_label));
+    let _ = write!(out, "{i1}\"source\": ");
+    write_json_str(out, source_label);
+    out.push_str(",\n");
     let _ = writeln!(out, "{i1}\"file_size\": {},", pe.file_size);
     let _ = writeln!(out, "{i1}\"e_lfanew\": {},", pe.e_lfanew);
 
     // COFF header
     let _ = writeln!(out, "{i1}\"coff\": {{");
     let _ = writeln!(out, "{i2}\"machine\": {},", pe.coff.machine);
-    let _ = writeln!(
-        out,
-        "{i2}\"machine_name\": {},",
-        json_str(pe.coff.machine_name())
-    );
+    let _ = write!(out, "{i2}\"machine_name\": ");
+    write_json_str(out, pe.coff.machine_name());
+    out.push_str(",\n");
     let _ = writeln!(
         out,
         "{i2}\"number_of_sections\": {},",
@@ -485,8 +568,8 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
     let _ = writeln!(out, "{i2}\"image_base\": {},", pe.optional.image_base);
     let _ = writeln!(
         out,
-        "{i2}\"image_base_hex\": {},",
-        json_str(&format!("0x{:016X}", pe.optional.image_base))
+        "{i2}\"image_base_hex\": \"0x{:016X}\",",
+        pe.optional.image_base
     );
     let _ = writeln!(
         out,
@@ -506,11 +589,9 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
     );
     let _ = writeln!(out, "{i2}\"checksum\": {},", pe.optional.checksum);
     let _ = writeln!(out, "{i2}\"subsystem\": {},", pe.optional.subsystem);
-    let _ = writeln!(
-        out,
-        "{i2}\"subsystem_name\": {},",
-        json_str(pe.optional.subsystem_name())
-    );
+    let _ = write!(out, "{i2}\"subsystem_name\": ");
+    write_json_str(out, pe.optional.subsystem_name());
+    out.push_str(",\n");
     let _ = writeln!(
         out,
         "{i2}\"dll_characteristics\": {},",
@@ -542,12 +623,16 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
     for (idx, sec) in pe.sections.iter().enumerate() {
         let comma = if idx + 1 < pe.sections.len() { "," } else { "" };
         let _ = writeln!(out, "{i2}{{");
-        let _ = writeln!(out, "{i3}\"name\": {},", json_str(&sec.name));
+        let _ = write!(out, "{i3}\"name\": ");
+        write_json_str(out, &sec.name);
+        out.push_str(",\n");
         let _ = writeln!(out, "{i3}\"virtual_address\": {},", sec.virtual_address);
         let _ = writeln!(out, "{i3}\"virtual_size\": {},", sec.virtual_size);
         let _ = writeln!(out, "{i3}\"raw_offset\": {},", sec.raw_offset);
         let _ = writeln!(out, "{i3}\"raw_size\": {},", sec.raw_size);
-        let _ = writeln!(out, "{i3}\"permissions\": {},", json_str(&sec.permissions_str()));
+        let _ = write!(out, "{i3}\"permissions\": ");
+        write_json_str(out, &sec.permissions_str());
+        out.push_str(",\n");
         let _ = writeln!(out, "{i3}\"characteristics\": {}", sec.characteristics);
         let _ = writeln!(out, "{i2}}}{comma}");
     }
@@ -587,11 +672,8 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
                 };
                 let _ = writeln!(
                     out,
-                    "{i3}{{\"rva\": {}, \"rva_hex\": {}, \"va\": {}, \"va_hex\": {}}}{comma}",
-                    cb.rva,
-                    json_str(&format!("0x{:08X}", cb.rva)),
-                    cb.va,
-                    json_str(&format!("0x{:016X}", cb.va))
+                    "{i3}{{\"rva\": {}, \"rva_hex\": \"0x{:08X}\", \"va\": {}, \"va_hex\": \"0x{:016X}\"}}{comma}",
+                    cb.rva, cb.rva, cb.va, cb.va
                 );
             }
             let _ = writeln!(out, "{i2}]");
@@ -604,7 +686,9 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
     for (idx, module) in pe.imports.iter().enumerate() {
         let comma = if idx + 1 < pe.imports.len() { "," } else { "" };
         let _ = writeln!(out, "{i2}{{");
-        let _ = writeln!(out, "{i3}\"dll\": {},", json_str(&module.dll_name));
+        let _ = write!(out, "{i3}\"dll\": ");
+        write_json_str(out, &module.dll_name);
+        out.push_str(",\n");
         let _ = writeln!(out, "{i3}\"symbols\": [");
         write_symbols_json(out, &module.symbols, &i4);
         let _ = writeln!(out, "{i3}]");
@@ -621,7 +705,9 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
             ""
         };
         let _ = writeln!(out, "{i2}{{");
-        let _ = writeln!(out, "{i3}\"dll\": {},", json_str(&module.dll_name));
+        let _ = write!(out, "{i3}\"dll\": ");
+        write_json_str(out, &module.dll_name);
+        out.push_str(",\n");
         let _ = writeln!(out, "{i3}\"attributes\": {},", module.attributes);
         let _ = writeln!(out, "{i3}\"uses_rva\": {},", module.uses_rva);
         let _ = writeln!(out, "{i3}\"symbols\": [");
@@ -640,7 +726,9 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
             let _ = writeln!(out, "{i1}\"exports\": {{");
             match &exports.module_name {
                 Some(name) => {
-                    let _ = writeln!(out, "{i2}\"module_name\": {},", json_str(name));
+                    let _ = write!(out, "{i2}\"module_name\": ");
+                    write_json_str(out, name);
+                    out.push_str(",\n");
                 }
                 None => {
                     let _ = writeln!(out, "{i2}\"module_name\": null,");
@@ -654,23 +742,21 @@ fn write_pe_json(out: &mut String, pe: &Pe64, source_label: &str, base_indent: u
                 } else {
                     ""
                 };
-                let name_json = sym
-                    .name
-                    .as_deref()
-                    .map(json_str)
-                    .unwrap_or_else(|| "null".to_string());
-                let fwd_json = sym
-                    .forwarder
-                    .as_deref()
-                    .map(json_str)
-                    .unwrap_or_else(|| "null".to_string());
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "{i3}{{\"ordinal\": {}, \"rva\": {}, \"rva_hex\": {}, \"name\": {name_json}, \"forwarder\": {fwd_json}}}{comma}",
-                    sym.ordinal,
-                    sym.rva,
-                    json_str(&format!("0x{:08X}", sym.rva))
+                    "{i3}{{\"ordinal\": {}, \"rva\": {}, \"rva_hex\": \"0x{:08X}\", \"name\": ",
+                    sym.ordinal, sym.rva, sym.rva
                 );
+                match sym.name.as_deref() {
+                    Some(n) => write_json_str(out, n),
+                    None => out.push_str("null"),
+                }
+                out.push_str(", \"forwarder\": ");
+                match sym.forwarder.as_deref() {
+                    Some(fwd) => write_json_str(out, fwd),
+                    None => out.push_str("null"),
+                }
+                let _ = writeln!(out, "}}{comma}");
             }
             let _ = writeln!(out, "{i2}]");
             let _ = writeln!(out, "{i1}}}");
@@ -685,11 +771,9 @@ fn write_symbols_json(out: &mut String, symbols: &[ImportedSymbol], indent: &str
         let comma = if idx + 1 < symbols.len() { "," } else { "" };
         match sym {
             ImportedSymbol::ByName { hint, name } => {
-                let _ = writeln!(
-                    out,
-                    "{indent}{{\"kind\": \"name\", \"name\": {}, \"hint\": {hint}}}{comma}",
-                    json_str(name)
-                );
+                let _ = write!(out, "{indent}{{\"kind\": \"name\", \"name\": ");
+                write_json_str(out, name);
+                let _ = writeln!(out, ", \"hint\": {hint}}}{comma}");
             }
             ImportedSymbol::ByOrdinal { ordinal } => {
                 let _ = writeln!(
@@ -701,26 +785,43 @@ fn write_symbols_json(out: &mut String, symbols: &[ImportedSymbol], indent: &str
     }
 }
 
-/// Properly escapes a Rust string into a valid RFC 8259 JSON string literal.
-pub fn json_str(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 2);
+fn write_json_str(out: &mut String, input: &str) {
     out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04X}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&input[start..i]);
         }
+        if let Some(s) = esc {
+            out.push_str(s);
+        } else {
+            let _ = write!(out, "\\u{:04X}", b);
+        }
+        start = i + 1;
+    }
+    if start < input.len() {
+        out.push_str(&input[start..]);
     }
     out.push('"');
+}
+
+/// Properly escapes a Rust string into a valid RFC 8259 JSON string literal.
+#[allow(dead_code)]
+pub fn json_str(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    write_json_str(&mut out, input);
     out
 }
 
@@ -739,6 +840,23 @@ pub fn sanitize_source_label(raw: &str) -> String {
     cleaned
 }
 
+/// Zero-alloc ASCII case-insensitive check for `"file://"` in `bytes`.
+fn contains_file_uri_ci(bytes: &[u8]) -> bool {
+    if bytes.len() < 7 {
+        return false;
+    }
+    for i in 4..bytes.len().saturating_sub(2) {
+        if bytes[i] == b':'
+            && bytes[i + 1] == b'/'
+            && bytes[i + 2] == b'/'
+            && bytes[i - 4..i].eq_ignore_ascii_case(b"file")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` if `text` appears to contain a leaked Windows or Unix host filesystem path
 /// (drive letters like `C:\` or `C:/`, UNC/extended paths like `\\server\share` or `\\?\`,
 /// `file://` URIs, or common Unix root directories like `/home/` or `/Users/`).
@@ -746,8 +864,8 @@ pub fn sanitize_source_label(raw: &str) -> String {
 pub fn contains_host_path(text: &str) -> bool {
     let bytes = text.as_bytes();
 
-    // 1. file:// URI scheme (case-insensitive)
-    if text.to_ascii_lowercase().contains("file://") {
+    // 1. file:// URI scheme (case-insensitive, zero-alloc)
+    if contains_file_uri_ci(bytes) {
         return true;
     }
 
@@ -934,9 +1052,7 @@ impl ShardBalanceSummary {
             .map(|entry| ShardEntry::new(&entry.name, entry.functions, entry.bytes))
             .collect();
         shards.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
+            cmp_ascii_lowercase(&a.name, &b.name)
                 .then_with(|| a.name.cmp(&b.name))
                 .then_with(|| a.functions.cmp(&b.functions))
                 .then_with(|| a.bytes.cmp(&b.bytes))
@@ -1097,13 +1213,9 @@ impl ShardBalanceSummary {
             let _ = writeln!(out, "| Shard | Functions | Bytes |");
             let _ = writeln!(out, "| --- | ---: | ---: |");
             for shard in &self.shards {
-                let _ = writeln!(
-                    out,
-                    "| `{}` | {} | {} |",
-                    md_table_cell(&shard.name),
-                    shard.functions,
-                    shard.bytes
-                );
+                out.push_str("| `");
+                write_md_table_cell(&mut out, &shard.name);
+                let _ = writeln!(out, "` | {} | {} |", shard.functions, shard.bytes);
             }
         }
         out
@@ -1167,15 +1279,19 @@ impl ShardBalanceSummary {
         if top_n == 0 || self.shards.is_empty() {
             return Vec::new();
         }
-        let mut refs: Vec<&ShardEntry> = self.shards.iter().collect();
-        refs.sort_by(|a, b| {
+        let cmp = |a: &&ShardEntry, b: &&ShardEntry| {
             b.bytes
                 .cmp(&a.bytes)
                 .then_with(|| b.functions.cmp(&a.functions))
-                .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+                .then_with(|| cmp_ascii_lowercase(&a.name, &b.name))
                 .then_with(|| a.name.cmp(&b.name))
-        });
-        refs.truncate(top_n);
+        };
+        let mut refs: Vec<&ShardEntry> = self.shards.iter().collect();
+        if top_n < refs.len() {
+            refs.select_nth_unstable_by(top_n, cmp);
+            refs.truncate(top_n);
+        }
+        refs.sort_by(cmp);
         refs
     }
 
@@ -1269,10 +1385,11 @@ impl ShardBalanceSummary {
             let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
             for shard in heaviest {
                 let clean_name = sanitize_source_label(&shard.name);
+                out.push_str("| `");
+                write_md_table_cell(&mut out, &clean_name);
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | {} | {:.2} |",
-                    md_table_cell(&clean_name),
+                    "` | {} | {} | {:.2} |",
                     shard.functions,
                     shard.bytes,
                     mib_2dp(shard.bytes),
@@ -1296,29 +1413,9 @@ impl ShardBalanceSummary {
             && largest_fn_bytes.is_none_or(|b| b <= V8_MAX_WASM_FUNCTION_BODY_BYTES)
             && max_locals.is_none_or(|l| l <= V8_MAX_WASM_FUNCTION_LOCALS);
 
-        let fn_body_headroom = largest_fn_bytes
-            .map(|b| V8_MAX_WASM_FUNCTION_BODY_BYTES.saturating_sub(b).to_string())
-            .unwrap_or_else(|| "null".to_string());
-        let fn_body_util = largest_fn_bytes
-            .map(|b| format!("{:.2}", percentage_u64_2dp(b, V8_MAX_WASM_FUNCTION_BODY_BYTES)))
-            .unwrap_or_else(|| "null".to_string());
-        let largest_fn_json = largest_fn_bytes
-            .map(|b| b.to_string())
-            .unwrap_or_else(|| "null".to_string());
-
-        let locals_headroom = max_locals
-            .map(|l| V8_MAX_WASM_FUNCTION_LOCALS.saturating_sub(l).to_string())
-            .unwrap_or_else(|| "null".to_string());
-        let locals_util = max_locals
-            .map(|l| format!("{:.2}", percentage_2dp(l, V8_MAX_WASM_FUNCTION_LOCALS)))
-            .unwrap_or_else(|| "null".to_string());
-        let max_locals_json = max_locals
-            .map(|l| l.to_string())
-            .unwrap_or_else(|| "null".to_string());
-
         let heaviest = self.heaviest_shards(self.shards.len());
 
-        let mut out = String::with_capacity(1024);
+        let mut out = String::with_capacity(1024 + heaviest.len().saturating_mul(96));
         out.push_str("{\n");
         let _ = writeln!(out, "  \"byte_skew_ratio\": {:.2},", self.byte_skew_ratio);
         let _ = writeln!(out, "  \"exceeds_module_cap\": {exceeds_module_cap},");
@@ -1327,11 +1424,24 @@ impl ShardBalanceSummary {
             "  \"function_body_cap_bytes\": {},",
             V8_MAX_WASM_FUNCTION_BODY_BYTES
         );
-        let _ = writeln!(
-            out,
-            "  \"function_body_headroom_bytes\": {fn_body_headroom},"
-        );
-        let _ = writeln!(out, "  \"function_body_utilization_pct\": {fn_body_util},");
+        match largest_fn_bytes {
+            Some(b) => {
+                let _ = writeln!(
+                    out,
+                    "  \"function_body_headroom_bytes\": {},",
+                    V8_MAX_WASM_FUNCTION_BODY_BYTES.saturating_sub(b)
+                );
+                let _ = writeln!(
+                    out,
+                    "  \"function_body_utilization_pct\": {:.2},",
+                    percentage_u64_2dp(b, V8_MAX_WASM_FUNCTION_BODY_BYTES)
+                );
+            }
+            None => {
+                out.push_str("  \"function_body_headroom_bytes\": null,\n");
+                out.push_str("  \"function_body_utilization_pct\": null,\n");
+            }
+        }
         let _ = writeln!(
             out,
             "  \"function_locals_cap\": {},",
@@ -1344,21 +1454,44 @@ impl ShardBalanceSummary {
             for (idx, shard) in heaviest.iter().enumerate() {
                 let comma = if idx + 1 < heaviest.len() { "," } else { "" };
                 let clean_name = sanitize_source_label(&shard.name);
-                let _ = writeln!(
+                let _ = write!(
                     out,
-                    "    {{\"bytes\": {}, \"bytes_mib\": {:.2}, \"functions\": {}, \"name\": {}}}{comma}",
+                    "    {{\"bytes\": {}, \"bytes_mib\": {:.2}, \"functions\": {}, \"name\": ",
                     shard.bytes,
                     mib_2dp(shard.bytes),
                     shard.functions,
-                    json_str(&clean_name),
                 );
+                write_json_str(&mut out, &clean_name);
+                let _ = writeln!(out, "}}{comma}");
             }
             out.push_str("  ],\n");
         }
-        let _ = writeln!(out, "  \"largest_function_body_bytes\": {largest_fn_json},");
-        let _ = writeln!(out, "  \"locals_headroom\": {locals_headroom},");
-        let _ = writeln!(out, "  \"locals_utilization_pct\": {locals_util},");
-        let _ = writeln!(out, "  \"max_function_locals\": {max_locals_json},");
+        match largest_fn_bytes {
+            Some(b) => {
+                let _ = writeln!(out, "  \"largest_function_body_bytes\": {b},");
+            }
+            None => out.push_str("  \"largest_function_body_bytes\": null,\n"),
+        }
+        match max_locals {
+            Some(l) => {
+                let _ = writeln!(
+                    out,
+                    "  \"locals_headroom\": {},",
+                    V8_MAX_WASM_FUNCTION_LOCALS.saturating_sub(l)
+                );
+                let _ = writeln!(
+                    out,
+                    "  \"locals_utilization_pct\": {:.2},",
+                    percentage_2dp(l, V8_MAX_WASM_FUNCTION_LOCALS)
+                );
+                let _ = writeln!(out, "  \"max_function_locals\": {l},");
+            }
+            None => {
+                out.push_str("  \"locals_headroom\": null,\n");
+                out.push_str("  \"locals_utilization_pct\": null,\n");
+                out.push_str("  \"max_function_locals\": null,\n");
+            }
+        }
         let _ = writeln!(out, "  \"max_shard_bytes\": {},", self.max_shard_bytes);
         let _ = writeln!(
             out,
@@ -1427,9 +1560,9 @@ fn write_shard_balance_json(
     base_indent: usize,
     indent_opening: bool,
 ) {
-    let i0 = " ".repeat(base_indent);
-    let i1 = " ".repeat(base_indent + 2);
-    let i2 = " ".repeat(base_indent + 4);
+    let i0 = indent_str(base_indent);
+    let i1 = indent_str(base_indent + 2);
+    let i2 = indent_str(base_indent + 4);
 
     if indent_opening {
         let _ = writeln!(out, "{i0}{{");
@@ -1480,13 +1613,13 @@ fn write_shard_balance_json(
             } else {
                 ""
             };
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "{i2}{{\"bytes\": {}, \"functions\": {}, \"name\": {}}}{comma}",
-                shard.bytes,
-                shard.functions,
-                json_str(&shard.name)
+                "{i2}{{\"bytes\": {}, \"functions\": {}, \"name\": ",
+                shard.bytes, shard.functions
             );
+            write_json_str(out, &shard.name);
+            let _ = writeln!(out, "}}{comma}");
         }
         let _ = writeln!(out, "{i1}],");
     }
@@ -1681,7 +1814,9 @@ impl CoverageReport {
     /// and optional Wasm64 shard-balance diagnostics.
     pub fn render_coverage_markdown(&self, top_n: usize) -> String {
         let mut out = String::with_capacity(512);
-        let _ = writeln!(out, "## Coverage Summary — `{}`", md_inline(&self.source));
+        out.push_str("## Coverage Summary — `");
+        write_md_inline(&mut out, &self.source);
+        out.push_str("`\n");
         let _ = writeln!(out);
         let _ = writeln!(out, "- {}", self.summary.format_one_line());
         let _ = writeln!(out);
@@ -1722,16 +1857,11 @@ impl CoverageReport {
             top_n,
         );
         let _ = writeln!(out);
-        let _ = writeln!(
-            out,
-            "- Top Unresolved Imports (top {top_n}): {}",
-            md_inline(&top_unresolved)
-        );
-        let _ = writeln!(
-            out,
-            "- Top Unsupported Mnemonics (top {top_n}): {}",
-            md_inline(&top_unsupported)
-        );
+        let _ = write!(out, "- Top Unresolved Imports (top {top_n}): ");
+        write_md_inline(&mut out, &top_unresolved);
+        let _ = write!(out, "\n- Top Unsupported Mnemonics (top {top_n}): ");
+        write_md_inline(&mut out, &top_unsupported);
+        out.push('\n');
         if let Some(ref balance) = self.shard_balance {
             let _ = writeln!(out);
             out.push_str(&balance.render_markdown());
@@ -1775,12 +1905,11 @@ impl CoverageReport {
             write_shard_balance_json(&mut out, balance, 2, false);
             let _ = writeln!(out, ",");
         }
-        let _ = writeln!(out, "  \"source\": {},", json_str(&self.source));
-        let _ = writeln!(
-            out,
-            "  \"summary_line\": {},",
-            json_str(&self.render_breakdown_line(top_n))
-        );
+        out.push_str("  \"source\": ");
+        write_json_str(&mut out, &self.source);
+        out.push_str(",\n  \"summary_line\": ");
+        write_json_str(&mut out, &self.render_breakdown_line(top_n));
+        out.push_str(",\n");
         write_ranked_json(
             &mut out,
             "top_unresolved_imports",
@@ -1833,19 +1962,16 @@ fn write_ranked_json(
     let _ = writeln!(out, "  \"{key}\": [");
     for (idx, item) in items.iter().take(shown).enumerate() {
         let comma = if idx + 1 < shown { "," } else { "" };
-        let _ = writeln!(
-            out,
-            "    {{\"label\": {}, \"count\": {}}}{comma}",
-            json_str(&item.label),
-            item.count
-        );
+        out.push_str("    {\"label\": ");
+        write_json_str(out, &item.label);
+        let _ = writeln!(out, ", \"count\": {}}}{comma}", item.count);
     }
     let _ = writeln!(out, "  ]{comma_end}");
 }
 
 #[allow(dead_code)]
 fn write_indented_json_block(out: &mut String, block: &str, indent_spaces: usize) {
-    let prefix = " ".repeat(indent_spaces);
+    let prefix = indent_str(indent_spaces);
     let trimmed = block.trim_end_matches(['\r', '\n']);
     for (idx, line) in trimmed.lines().enumerate() {
         if idx == 0 {
@@ -1913,14 +2039,12 @@ impl FunctionHeadroomReport {
     pub fn render_markdown(&self) -> String {
         let source = sanitize_source_label(&self.source);
         let mut out = String::with_capacity(1024);
-        let _ = writeln!(
-            out,
-            "## Function Size & Wasm64 Headroom Report — `{}`",
-            md_inline(&source)
-        );
-        let _ = writeln!(out);
-        let _ = writeln!(out, "- {}", md_inline(&self.render_one_line()));
-        let _ = writeln!(out);
+        out.push_str("## Function Size & Wasm64 Headroom Report — `");
+        write_md_inline(&mut out, &source);
+        out.push_str("`\n\n- ");
+        let one_line = self.render_one_line();
+        write_md_inline(&mut out, &one_line);
+        out.push_str("\n\n");
 
         // --- Function Size Distribution ---
         let fs = &self.function_sizes;
@@ -1958,15 +2082,26 @@ impl FunctionHeadroomReport {
             fs.functions_over_10k_insns
         );
 
-        let mut sorted_top = fs.top_functions.clone();
-        sorted_top.sort_by(|a, b| {
+        let cmp_top = |a: &playgta6_recomp::summary::FunctionSizeEntry,
+                       b: &playgta6_recomp::summary::FunctionSizeEntry| {
             b.instructions
                 .cmp(&a.instructions)
                 .then_with(|| b.blocks.cmp(&a.blocks))
                 .then_with(|| a.entry.cmp(&b.entry))
                 .then_with(|| b.indirect_calls.cmp(&a.indirect_calls))
                 .then_with(|| b.diagnostics.cmp(&a.diagnostics))
-        });
+        };
+        let sorted_top = if fs
+            .top_functions
+            .windows(2)
+            .all(|w| cmp_top(&w[0], &w[1]) != Ordering::Greater)
+        {
+            Cow::Borrowed(fs.top_functions.as_slice())
+        } else {
+            let mut owned = fs.top_functions.clone();
+            owned.sort_by(cmp_top);
+            Cow::Owned(owned)
+        };
         if !sorted_top.is_empty() {
             let _ = writeln!(out);
             let _ = writeln!(
@@ -2057,7 +2192,7 @@ impl FunctionHeadroomReport {
                 b.bytes
                     .cmp(&a.bytes)
                     .then_with(|| b.shards.cmp(&a.shards))
-                    .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+                    .then_with(|| cmp_ascii_lowercase(&a.label, &b.label))
                     .then_with(|| a.label.cmp(&b.label))
             });
             if !modules_sorted.is_empty() {
@@ -2073,10 +2208,11 @@ impl FunctionHeadroomReport {
                     } else {
                         "ok"
                     };
+                    out.push_str("| `");
+                    write_md_table_cell(&mut out, &module.label);
                     let _ = writeln!(
                         out,
-                        "| `{}` | {} | {} | {:.2} | {:.2}% | {:.2} | {mod_status} |",
-                        md_table_cell(&module.label),
+                        "` | {} | {} | {:.2} | {:.2}% | {:.2} | {mod_status} |",
                         module.shards,
                         module.bytes,
                         module.bytes_mib(),
@@ -2106,7 +2242,7 @@ impl FunctionHeadroomReport {
         let summary_line = self.render_one_line();
         let function_sizes_json = self.function_sizes.render_json();
 
-        let mut out = String::with_capacity(1024);
+        let mut out = String::with_capacity(1024 + function_sizes_json.len());
         out.push_str("{\n");
         out.push_str("  \"function_sizes\": ");
         write_indented_json_block(&mut out, &function_sizes_json, 2);
@@ -2127,8 +2263,11 @@ impl FunctionHeadroomReport {
             }
         }
 
-        let _ = writeln!(out, "  \"source\": {},", json_str(&source));
-        let _ = writeln!(out, "  \"summary_line\": {},", json_str(&summary_line));
+        out.push_str("  \"source\": ");
+        write_json_str(&mut out, &source);
+        out.push_str(",\n  \"summary_line\": ");
+        write_json_str(&mut out, &summary_line);
+        out.push_str(",\n");
 
         match &self.wasm64_headroom {
             Some(headroom) => {
@@ -3267,5 +3406,88 @@ mod tests {
         assert!(json.contains("\"source\": \"game.exe\","));
         assert!(json.contains("\"label\": \"guest_part_0.wasm\""));
         assert!(json.contains("\"name\": \"shard-00000.wasm\""));
+    }
+
+    #[test]
+    fn streaming_md_and_json_escapers_match_exact_output() {
+        let mut inline = String::new();
+        write_md_inline(&mut inline, "a`b\rc\nd\x01e—✓");
+        assert_eq!(inline, "a'b c de—✓");
+
+        let mut cell = String::new();
+        write_md_table_cell(&mut cell, "a|b`c\r\nd\x07e—✓");
+        assert_eq!(cell, "a\\|b'c  de—✓");
+
+        assert_eq!(
+            json_str("plain\"slash\\bs\x08ff\x0cnl\ncr\rtab\tctrl\x01utf8—✓"),
+            "\"plain\\\"slash\\\\bs\\bff\\fnl\\ncr\\rtab\\tctrl\\u0001utf8—✓\""
+        );
+
+        for s in ["", "file:/", "FILE://x", "xxFiLe:///tmp/a", "a:b//c"] {
+            assert_eq!(
+                contains_file_uri_ci(s.as_bytes()),
+                s.to_ascii_lowercase().contains("file://")
+            );
+        }
+    }
+
+    #[test]
+    fn heaviest_shards_quickselect_matches_full_sort_with_ties() {
+        let entries = vec![
+            ShardEntry::new("shard-b.o", 10, 500),
+            ShardEntry::new("Shard-A.o", 10, 500),
+            ShardEntry::new("shard-a.o", 10, 500),
+            ShardEntry::new("shard-c.o", 20, 500),
+            ShardEntry::new("shard-big.o", 5, 900),
+            ShardEntry::new("shard-small.o", 100, 100),
+        ];
+        let summary = ShardBalanceSummary::from_shards(entries);
+        let full = summary.heaviest_shards(summary.shards.len());
+        let names: Vec<&str> = full.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "shard-big.o",
+                "shard-c.o",
+                "Shard-A.o",
+                "shard-a.o",
+                "shard-b.o",
+                "shard-small.o",
+            ]
+        );
+        for top_n in [0, 1, 2, 3, 4, 5, 6, 10] {
+            let sub = summary.heaviest_shards(top_n);
+            assert_eq!(sub, &full[..top_n.min(full.len())]);
+        }
+    }
+
+    #[test]
+    fn group_imports_merges_exact_dlls_and_orders_case_insensitively() {
+        let raw = build_synthetic_pe64(false);
+        let mut pe = Pe64::parse(&raw).expect("synthetic PE parses");
+        // Duplicate KERNEL32.dll entry and add a lowercase kernel32.dll entry to verify grouping & ordering.
+        pe.imports.push(crate::pe::ImportModule {
+            dll_name: "KERNEL32.dll".to_string(),
+            iat_rva: 0x3000,
+            symbols: vec![ImportedSymbol::ByName {
+                hint: 1,
+                name: "Sleep".to_string(),
+            }],
+        });
+        pe.imports.push(crate::pe::ImportModule {
+            dll_name: "kernel32.dll".to_string(),
+            iat_rva: 0x3100,
+            symbols: vec![ImportedSymbol::ByOrdinal { ordinal: 7 }],
+        });
+        let grouped = group_standard_imports(&pe);
+        let names: Vec<(&str, usize)> = grouped.iter().map(|(n, s)| (*n, s.len())).collect();
+        assert_eq!(
+            names,
+            vec![
+                ("KERNEL32.dll", 3),
+                ("kernel32.dll", 1),
+                ("xgameruntime.dll", 1),
+            ]
+        );
     }
 }

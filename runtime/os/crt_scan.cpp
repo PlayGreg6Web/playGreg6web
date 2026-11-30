@@ -133,7 +133,7 @@ public:
                     step = scan_chars(static_cast<char>(conv), width, size, suppress);
                     break;
                 case U'[': {
-                    std::vector<bool> set;
+                    ScanCharSet set;
                     if (!parse_set(i, set)) {
                         return invalid();
                     }
@@ -222,12 +222,54 @@ private:
         return true;
     }
 
-    // %[...]: `i` is just past '['; on success just past the closing ']'.
-    bool parse_set(size_t& i, std::vector<bool>& set) const {
-        set.assign(0x10000, false);
+    // Inline 256-bit scan set (zero heap allocation for all narrow scans and ASCII wide sets);
+    // allocates a 64 Ki-bit BMP table lazily only if a wide %[...] mentions a code point >= 256.
+    struct ScanCharSet {
+        uint64_t low[4] = {};
+        std::vector<uint64_t> high;
         bool negate = false;
+
+        void add(uint32_t code) {
+            if (code < 256u) {
+                low[code >> 6] |= (uint64_t{1} << (code & 63u));
+                return;
+            }
+            if (high.empty()) {
+                high.assign(1024u, 0u);
+            }
+            high[code >> 6] |= (uint64_t{1} << (code & 63u));
+        }
+
+        void add_range(uint32_t lo, uint32_t hi) {
+            const uint32_t low_hi = hi < 255u ? hi : 255u;
+            for (uint32_t k = lo; k <= low_hi; ++k) {
+                low[k >> 6] |= (uint64_t{1} << (k & 63u));
+            }
+            if (hi >= 256u) {
+                if (high.empty()) {
+                    high.assign(1024u, 0u);
+                }
+                for (uint32_t k = lo < 256u ? 256u : lo; k <= hi; ++k) {
+                    high[k >> 6] |= (uint64_t{1} << (k & 63u));
+                }
+            }
+        }
+
+        bool contains(uint32_t code) const noexcept {
+            bool present = false;
+            if (code < 256u) {
+                present = ((low[code >> 6] >> (code & 63u)) & 1u) != 0u;
+            } else if (!high.empty()) {
+                present = ((high[code >> 6] >> (code & 63u)) & 1u) != 0u;
+            }
+            return negate ? !present : present;
+        }
+    };
+
+    // %[...]: `i` is just past '['; on success just past the closing ']'.
+    bool parse_set(size_t& i, ScanCharSet& set) const {
         if (i < fmt_.size() && fmt_[i] == C('^')) {
-            negate = true;
+            set.negate = true;
             ++i;
         }
         const size_t start = i;
@@ -245,22 +287,14 @@ private:
                 if (lo > hi) {
                     std::swap(lo, hi);
                 }
-                for (uint32_t k = lo; k <= hi; ++k) {
-                    set[k] = true;
-                }
+                set.add_range(lo, hi);
                 i += 3;
                 continue;
             }
-            set[static_cast<std::make_unsigned_t<C>>(c)] = true;
+            set.add(static_cast<uint32_t>(static_cast<std::make_unsigned_t<C>>(c)));
             ++i;
         }
-        if (!closed) {
-            return false;
-        }
-        if (negate) {
-            set.flip();
-        }
-        return true;
+        return closed;
     }
 
     bool next_slot(uint64_t& slot) { return target_.next(slot); }
@@ -436,12 +470,22 @@ private:
         if (len == 0) {
             return Step::MatchingFailure;
         }
-        std::string text;
-        text.reserve(len);
-        for (size_t k = 0; k < len; ++k) {
-            text.push_back(static_cast<char>(in_[pos_ + k]));
+        double value = 0.0;
+        char stack_buf[64];
+        if (len < sizeof(stack_buf)) {
+            for (size_t k = 0; k < len; ++k) {
+                stack_buf[k] = static_cast<char>(in_[pos_ + k]);
+            }
+            stack_buf[len] = '\0';
+            value = std::strtod(stack_buf, nullptr);
+        } else {
+            std::string text;
+            text.reserve(len);
+            for (size_t k = 0; k < len; ++k) {
+                text.push_back(static_cast<char>(in_[pos_ + k]));
+            }
+            value = std::strtod(text.c_str(), nullptr);
         }
-        const double value = std::strtod(text.c_str(), nullptr);
         pos_ += len;
         ++conversions_;
         if (!suppress) {
@@ -482,7 +526,7 @@ private:
     }
 
     // Stores `units` (plus a terminator if `terminate`) at the next pointer slot.
-    Step store_string(const std::basic_string<C>& units, bool wide, bool terminate) {
+    Step store_string(std::basic_string_view<C> units, bool wide, bool terminate) {
         uint64_t address = 0;
         if (!next_slot(address) || address == 0) {
             return Step::Unwritable;
@@ -503,6 +547,16 @@ private:
             }
         }
         if (wide) {
+            char16_t stack_buf[256];
+            if (needed <= std::size(stack_buf)) {
+                for (size_t k = 0; k < units.size(); ++k) {
+                    stack_buf[k] = static_cast<char16_t>(static_cast<std::make_unsigned_t<C>>(units[k]));
+                }
+                if (terminate) {
+                    stack_buf[units.size()] = 0;
+                }
+                return target_.store(address, stack_buf, needed * 2) ? Step::Continue : Step::Unwritable;
+            }
             std::u16string out;
             out.reserve(needed);
             for (const C c : units) {
@@ -512,6 +566,20 @@ private:
                 out.push_back(0);
             }
             return target_.store(address, out.data(), out.size() * 2) ? Step::Continue : Step::Unwritable;
+        }
+        char stack_buf[256];
+        if (needed <= sizeof(stack_buf)) {
+            for (size_t k = 0; k < units.size(); ++k) {
+                const auto unit = static_cast<uint32_t>(static_cast<std::make_unsigned_t<C>>(units[k]));
+                if (unit > 0xFF) {
+                    return Step::MatchingFailure;  // not representable in the "C" locale
+                }
+                stack_buf[k] = static_cast<char>(unit);
+            }
+            if (terminate) {
+                stack_buf[units.size()] = 0;
+            }
+            return target_.store(address, stack_buf, needed) ? Step::Continue : Step::Unwritable;
         }
         std::string out;
         out.reserve(needed);
@@ -528,7 +596,7 @@ private:
         return target_.store(address, out.data(), out.size()) ? Step::Continue : Step::Unwritable;
     }
 
-    Step finish_string(const std::basic_string<C>& units, bool wide, bool terminate, bool suppress) {
+    Step finish_string(std::basic_string_view<C> units, bool wide, bool terminate, bool suppress) {
         ++conversions_;
         if (suppress) {
             return Step::Continue;
@@ -548,38 +616,38 @@ private:
         if (pos_ >= in_.size()) {
             return Step::InputFailure;
         }
-        std::basic_string<C> units;
+        std::basic_string_view<C> units;
         if (is_c) {
             const size_t n = width == 0 ? 1 : width;
             if (in_.size() - pos_ < n) {
                 return Step::InputFailure;
             }
-            units.assign(in_.substr(pos_, n));
+            units = in_.substr(pos_, n);
         } else {
             const size_t limit = width == 0 ? in_.size() : std::min(in_.size(), pos_ + width);
             size_t p = pos_;
             while (p < limit && !is_space(in_[p])) {
                 ++p;
             }
-            units.assign(in_.substr(pos_, p - pos_));
+            units = in_.substr(pos_, p - pos_);
         }
         pos_ += units.size();
         return finish_string(units, wide_target(conv, size), !is_c, suppress);
     }
 
-    Step scan_set(const std::vector<bool>& set, size_t width, Size size, bool suppress) {
+    Step scan_set(const ScanCharSet& set, size_t width, Size size, bool suppress) {
         if (pos_ >= in_.size()) {
             return Step::InputFailure;
         }
         const size_t limit = width == 0 ? in_.size() : std::min(in_.size(), pos_ + width);
         size_t p = pos_;
-        while (p < limit && set[static_cast<std::make_unsigned_t<C>>(in_[p])]) {
+        while (p < limit && set.contains(static_cast<uint32_t>(static_cast<std::make_unsigned_t<C>>(in_[p])))) {
             ++p;
         }
         if (p == pos_) {
             return Step::MatchingFailure;
         }
-        std::basic_string<C> units(in_.substr(pos_, p - pos_));
+        const std::basic_string_view<C> units = in_.substr(pos_, p - pos_);
         pos_ = p;
         return finish_string(units, wide_target('[', size), true, suppress);
     }
@@ -635,23 +703,37 @@ bool read_text(uint64_t va, size_t max, std::basic_string<Unit>& out) {
 }
 
 template <typename Unit>
+void shrink_scan_scratch(std::basic_string<Unit>& s) {
+    constexpr size_t kMaxRetained = 4096;
+    if (s.capacity() > kMaxRetained) {
+        std::basic_string<Unit>().swap(s);
+    } else {
+        s.clear();
+    }
+}
+
+template <typename Unit>
 int32_t vsscanf_impl(uint64_t options, uint64_t buffer, uint64_t count, uint64_t format, uint64_t /*locale*/,
                      uint64_t va_list) {
-    std::basic_string<Unit> input;
-    std::basic_string<Unit> fmt;
+    thread_local std::basic_string<Unit> t_input;
+    thread_local std::basic_string<Unit> t_fmt;
     const size_t max = count == UINT64_MAX ? kMaxGuestText : static_cast<size_t>(std::min<uint64_t>(count, kMaxGuestText));
-    if (buffer == 0 || format == 0 || !read_text<Unit>(buffer, max, input) ||
-        !read_text<Unit>(format, kMaxGuestText, fmt)) {
+    if (buffer == 0 || format == 0 || !read_text<Unit>(buffer, max, t_input) ||
+        !read_text<Unit>(format, kMaxGuestText, t_fmt)) {
+        shrink_scan_scratch(t_input);
+        shrink_scan_scratch(t_fmt);
         *pg6_crt_errno() = PG6_CRT_EINVAL;
         return -1;
     }
     cs::GuestTarget target(va_list);
     cs::Result result;
     if constexpr (sizeof(Unit) == 1) {
-        result = cs::scan_narrow(input, fmt, options, target);
+        result = cs::scan_narrow(t_input, t_fmt, options, target);
     } else {
-        result = cs::scan_wide(input, fmt, options, target);
+        result = cs::scan_wide(t_input, t_fmt, options, target);
     }
+    shrink_scan_scratch(t_input);
+    shrink_scan_scratch(t_fmt);
     if (result.status != cs::Status::Ok) {
         *pg6_crt_errno() = PG6_CRT_EINVAL;
         return -1;

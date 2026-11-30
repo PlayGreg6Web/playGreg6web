@@ -6,6 +6,21 @@
 // Dual classic Web Worker (globalThis.PlayGta6ReflectionLayoutBuilder) and Node.js
 // CommonJS (module.exports) module with zero steady-state JSON.stringify/Object.keys calls.
 (function (root) {
+  if (
+    root &&
+    typeof root === 'object' &&
+    root.PlayGta6ReflectionLayoutBuilder &&
+    typeof root.PlayGta6ReflectionLayoutBuilder.buildBindGroupLayoutDescriptors === 'function' &&
+    (!root.PlayGta6ReflectionParser ||
+      root.PlayGta6ReflectionLayoutBuilder.TRUSTED_LAYOUT_ENTRIES ===
+        root.PlayGta6ReflectionParser.TRUSTED_LAYOUT_ENTRIES)
+  ) {
+    if (typeof module !== 'undefined' && module.exports) {
+      module.exports = root.PlayGta6ReflectionLayoutBuilder;
+    }
+    return;
+  }
+
   function resolveParserModule() {
     if (typeof globalThis !== 'undefined' && globalThis.PlayGta6ReflectionParser) {
       return globalThis.PlayGta6ReflectionParser;
@@ -256,23 +271,38 @@
     map.set(key, value);
   }
 
+  const EMPTY_GROUP_DESCRIPTOR = Object.freeze({ entries: EMPTY_ARRAY });
+  const FAST_BINDING_SLOTS = 32;
+
   function deepFreezeBindGroupLayoutDescriptors(descriptors) {
     if (descriptors.length === 0) {
       return EMPTY_ARRAY;
     }
     for (let g = 0; g < descriptors.length; g += 1) {
       const desc = descriptors[g];
-      const entries = desc.entries;
-      for (let i = 0; i < entries.length; i += 1) {
-        const entry = entries[i];
-        if (entry.buffer) Object.freeze(entry.buffer);
-        else if (entry.sampler) Object.freeze(entry.sampler);
-        else if (entry.texture) Object.freeze(entry.texture);
-        else if (entry.storageTexture) Object.freeze(entry.storageTexture);
-        else if (entry.externalTexture) Object.freeze(entry.externalTexture);
-        Object.freeze(entry);
+      if (Object.isFrozen(desc)) {
+        continue;
       }
-      Object.freeze(entries);
+      const entries = desc.entries;
+      if (entries.length === 0) {
+        descriptors[g] = EMPTY_GROUP_DESCRIPTOR;
+        continue;
+      }
+      if (!Object.isFrozen(entries)) {
+        for (let i = 0; i < entries.length; i += 1) {
+          const entry = entries[i];
+          if (Object.isFrozen(entry)) {
+            continue;
+          }
+          if (entry.buffer) Object.freeze(entry.buffer);
+          else if (entry.sampler) Object.freeze(entry.sampler);
+          else if (entry.texture) Object.freeze(entry.texture);
+          else if (entry.storageTexture) Object.freeze(entry.storageTexture);
+          else if (entry.externalTexture) Object.freeze(entry.externalTexture);
+          Object.freeze(entry);
+        }
+        Object.freeze(entries);
+      }
       Object.freeze(desc);
     }
     return Object.freeze(descriptors);
@@ -518,12 +548,81 @@
   }
 
   /**
+   * Lazily scan reflections `0..conflictReflIdx` ONLY when a binding conflict occurs,
+   * eliminating per-binding wrapper object allocations on the 99.99% conflict-free hot path.
+   */
+  function findFirstBindingConflictSide(list, conflictReflIdx, group, binding, curBglIdx, curEntryIdx, curBindingIdx) {
+    for (let k = 0; k <= conflictReflIdx; k += 1) {
+      const r = list[k];
+      const rStage = typeof r.stage === 'string' ? validateStageName(r.stage, 'reflection.stage') : null;
+      const rDefaultVis =
+        typeof r.visibility === 'number'
+          ? r.visibility
+          : rStage
+            ? STAGE_TO_VISIBILITY[rStage]
+            : undefined;
+      const rEntryPoint = r.entryPoint || r.entry_point || r.name || '<unnamed>';
+
+      if (Array.isArray(r.bindGroupLayouts)) {
+        const bgls = r.bindGroupLayouts;
+        for (let idx = 0; idx < bgls.length; idx += 1) {
+          const bgl = bgls[idx];
+          if (!bgl) continue;
+          const g = isNonNegativeInt(bgl.group) ? bgl.group : idx;
+          if (g !== group) continue;
+          const rawEntries = Array.isArray(bgl.entries) ? bgl.entries : EMPTY_ARRAY;
+          for (let j = 0; j < rawEntries.length; j += 1) {
+            if (k === conflictReflIdx && idx === curBglIdx && j === curEntryIdx) {
+              return null;
+            }
+            const rawEntry = rawEntries[j];
+            if (rawEntry && rawEntry.binding === binding) {
+              const entry = TRUSTED_LAYOUT_ENTRIES.has(rawEntry)
+                ? rawEntry
+                : normalizeLayoutEntry(
+                    rawEntry,
+                    `reflection(${rEntryPoint}).bindGroupLayouts[${g}].entries[${j}]`,
+                    rDefaultVis
+                  );
+              return buildBindingConflictSide(r, rStage, rEntryPoint, group, entry, null, false);
+            }
+          }
+        }
+      } else if (Array.isArray(r.bindings)) {
+        const rawBindings = r.bindings;
+        for (let bIdx = 0; bIdx < rawBindings.length; bIdx += 1) {
+          if (k === conflictReflIdx && bIdx === curBindingIdx) {
+            return null;
+          }
+          const raw = rawBindings[bIdx];
+          if (!isPlainObject(raw) || raw.in_layout === false || raw.inLayout === false) continue;
+          const g = raw.group !== undefined ? raw.group : 0;
+          if (g !== group) continue;
+          const source = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : raw;
+          if (source && source.binding === binding) {
+            const entry = TRUSTED_LAYOUT_ENTRIES.has(source)
+              ? source
+              : normalizeLayoutEntry(
+                  source,
+                  `reflection(${rEntryPoint}).bindings[${bIdx}]`,
+                  rDefaultVis
+                );
+            const explicitName = typeof raw.name === 'string' ? raw.name : null;
+            return buildBindingConflictSide(r, rStage, rEntryPoint, group, entry, explicitName, true);
+          }
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * Merge one or more shader reflection objects into WebGPU `GPUBindGroupLayoutDescriptor[]`,
    * ordered densely by group (`0..maxGroup`, within `0..maxBindGroups-1`) with entries
    * sorted ascending by `binding`.
    *
    * @param {Array<object> | object} reflections
-   * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean }} [options]
+   * @param {{ maxBindGroups?: number, requireLayoutComplete?: boolean, freeze?: boolean }} [options]
    * @returns {Array<{ entries: Array<object> }>}
    */
   function buildBindGroupLayoutDescriptors(reflections, options = {}) {
@@ -542,7 +641,99 @@
     }
 
     const requireLayoutComplete = Boolean(options.requireLayoutComplete);
-    const groupMaps = new Array(maxBindGroups);
+    const freezeMode = Boolean(options.freeze);
+
+    // Fast path: single stage with pre-validated trusted bindGroupLayouts (common for compute
+    // shaders & single-stage probes): skips dense slot tables, Maps, and conflict wrappers.
+    if (list.length === 1) {
+      const refl = list[0];
+      if (!isPlainObject(refl)) {
+        throw new TypeError('Shader reflection at index 0 must be an object');
+      }
+      if (requireLayoutComplete && (refl.layoutComplete === false || refl.layout_complete === false)) {
+        const label = refl.hashHex || refl.entryPoint || refl.entry_point || '#0';
+        throw new ReflectionError(
+          `Shader reflection ${label} has layout_complete=false and requires offline lowering before creating a WebGPU layout`,
+          'INCOMPLETE_LAYOUT',
+          { shader: label, requiresLowering: refl.requiresLowering || refl.requires_lowering || [] }
+        );
+      }
+      if (typeof refl.stage === 'string') {
+        validateStageName(refl.stage, 'reflection.stage');
+      }
+      if (Array.isArray(refl.bindGroupLayouts)) {
+        const bgls = refl.bindGroupLayouts;
+        let canFastPath = true;
+        let maxGroupSeen = -1;
+        for (let idx = 0; idx < bgls.length; idx += 1) {
+          const bgl = bgls[idx];
+          if (!bgl) continue;
+          const group = isNonNegativeInt(bgl.group) ? bgl.group : idx;
+          if (group !== idx) {
+            canFastPath = false;
+            break;
+          }
+          const rawEntries = Array.isArray(bgl.entries) ? bgl.entries : EMPTY_ARRAY;
+          if (rawEntries.length > 0) {
+            if (group >= maxBindGroups) {
+              throw new ReflectionError(
+                `Bind group index ${group} exceeds WebGPU maxBindGroups limit (${maxBindGroups}, valid range 0..${maxBindGroups - 1})`,
+                'GROUP_INDEX_OUT_OF_RANGE',
+                { group, maxBindGroups }
+              );
+            }
+            if (group > maxGroupSeen) {
+              maxGroupSeen = group;
+            }
+            let prevB = -1;
+            for (let j = 0; j < rawEntries.length; j += 1) {
+              const e = rawEntries[j];
+              if (!TRUSTED_LAYOUT_ENTRIES.has(e) || e.binding <= prevB) {
+                canFastPath = false;
+                break;
+              }
+              prevB = e.binding;
+            }
+            if (!canFastPath) break;
+          }
+        }
+        if (canFastPath) {
+          if (maxGroupSeen < 0) {
+            return freezeMode ? EMPTY_ARRAY : [];
+          }
+          const descriptors = new Array(maxGroupSeen + 1);
+          for (let g = 0; g <= maxGroupSeen; g += 1) {
+            const bgl = bgls[g];
+            const rawEntries = bgl && Array.isArray(bgl.entries) ? bgl.entries : EMPTY_ARRAY;
+            const len = rawEntries.length;
+            if (len === 0) {
+              descriptors[g] = freezeMode ? EMPTY_GROUP_DESCRIPTOR : { entries: [] };
+            } else if (freezeMode && Object.isFrozen(rawEntries)) {
+              descriptors[g] = Object.freeze({ entries: rawEntries });
+            } else if (freezeMode) {
+              const copied = rawEntries.slice();
+              Object.freeze(copied);
+              descriptors[g] = Object.freeze({ entries: copied });
+            } else {
+              const cloned = new Array(len);
+              for (let j = 0; j < len; j += 1) {
+                cloned[j] = cloneLayoutEntry(rawEntries[j]);
+              }
+              descriptors[g] = { entries: cloned };
+            }
+          }
+          return freezeMode ? Object.freeze(descriptors) : descriptors;
+        }
+      }
+    }
+
+    // Per-group dense slot tables for binding < 32 (zero Map / zero sort on 99.9% of shaders),
+    // with overflow Maps only for binding >= 32.
+    const denseSlots = new Array(maxBindGroups);
+    const denseMaxBinding = new Int32Array(maxBindGroups);
+    denseMaxBinding.fill(-1);
+    const denseCounts = new Int32Array(maxBindGroups);
+    const overflowMaps = new Array(maxBindGroups);
     let maxGroupSeen = -1;
 
     for (let i = 0; i < list.length; i += 1) {
@@ -581,7 +772,8 @@
           const rawEntries = Array.isArray(bgl.entries) ? bgl.entries : EMPTY_ARRAY;
           for (let j = 0; j < rawEntries.length; j += 1) {
             const rawEntry = rawEntries[j];
-            const entry = TRUSTED_LAYOUT_ENTRIES.has(rawEntry)
+            const isTrusted = TRUSTED_LAYOUT_ENTRIES.has(rawEntry);
+            const entry = isTrusted
               ? rawEntry
               : normalizeLayoutEntry(
                   rawEntry,
@@ -598,44 +790,52 @@
             if (group > maxGroupSeen) {
               maxGroupSeen = group;
             }
-            let groupMap = groupMaps[group];
-            if (groupMap === undefined) {
-              groupMap = new Map();
-              groupMaps[group] = groupMap;
-            }
-            const existing = groupMap.get(entry.binding);
-            if (existing === undefined) {
-              groupMap.set(entry.binding, {
-                entry: cloneLayoutEntry(entry),
-                firstRefl: refl,
-                firstStage: stage,
-                firstEntryPoint: entryPoint,
-                firstEntry: entry,
-                firstName: null,
-                hasExplicitName: false,
-              });
+            const bSlot = entry.binding;
+            if (bSlot < FAST_BINDING_SLOTS) {
+              let slots = denseSlots[group];
+              if (slots === undefined) {
+                slots = new Array(FAST_BINDING_SLOTS);
+                denseSlots[group] = slots;
+              }
+              let existing = slots[bSlot];
+              if (existing === undefined) {
+                slots[bSlot] = freezeMode && isTrusted ? entry : cloneLayoutEntry(entry);
+                denseCounts[group] += 1;
+                if (bSlot > denseMaxBinding[group]) {
+                  denseMaxBinding[group] = bSlot;
+                }
+              } else if (existing !== entry) {
+                if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+                  existing = cloneLayoutEntry(existing);
+                  slots[bSlot] = existing;
+                }
+                const reason = mergeLayoutEntriesInto(existing, entry);
+                if (reason !== null) {
+                  const firstSide = findFirstBindingConflictSide(list, i, group, bSlot, idx, j, -1);
+                  const secondSide = buildBindingConflictSide(refl, stage, entryPoint, group, entry, null, false);
+                  throw new BindingConflictError(group, bSlot, firstSide, secondSide, reason);
+                }
+              }
             } else {
-              const reason = mergeLayoutEntriesInto(existing.entry, entry);
-              if (reason !== null) {
-                const firstSide = buildBindingConflictSide(
-                  existing.firstRefl,
-                  existing.firstStage,
-                  existing.firstEntryPoint,
-                  group,
-                  existing.firstEntry,
-                  existing.firstName,
-                  existing.hasExplicitName
-                );
-                const secondSide = buildBindingConflictSide(
-                  refl,
-                  stage,
-                  entryPoint,
-                  group,
-                  entry,
-                  null,
-                  false
-                );
-                throw new BindingConflictError(group, entry.binding, firstSide, secondSide, reason);
+              let ovMap = overflowMaps[group];
+              if (ovMap === undefined) {
+                ovMap = new Map();
+                overflowMaps[group] = ovMap;
+              }
+              let existing = ovMap.get(bSlot);
+              if (existing === undefined) {
+                ovMap.set(bSlot, freezeMode && isTrusted ? entry : cloneLayoutEntry(entry));
+              } else if (existing !== entry) {
+                if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+                  existing = cloneLayoutEntry(existing);
+                  ovMap.set(bSlot, existing);
+                }
+                const reason = mergeLayoutEntriesInto(existing, entry);
+                if (reason !== null) {
+                  const firstSide = findFirstBindingConflictSide(list, i, group, bSlot, idx, j, -1);
+                  const secondSide = buildBindingConflictSide(refl, stage, entryPoint, group, entry, null, false);
+                  throw new BindingConflictError(group, bSlot, firstSide, secondSide, reason);
+                }
               }
             }
           }
@@ -658,7 +858,8 @@
             );
           }
           const source = isPlainObject(raw.layoutEntry) ? raw.layoutEntry : raw;
-          const entry = TRUSTED_LAYOUT_ENTRIES.has(source)
+          const isTrusted = TRUSTED_LAYOUT_ENTRIES.has(source);
+          const entry = isTrusted
             ? source
             : normalizeLayoutEntry(
                 source,
@@ -675,45 +876,54 @@
           if (group > maxGroupSeen) {
             maxGroupSeen = group;
           }
-          let groupMap = groupMaps[group];
-          if (groupMap === undefined) {
-            groupMap = new Map();
-            groupMaps[group] = groupMap;
-          }
-          const explicitName = typeof raw.name === 'string' ? raw.name : null;
-          const existing = groupMap.get(entry.binding);
-          if (existing === undefined) {
-            groupMap.set(entry.binding, {
-              entry: cloneLayoutEntry(entry),
-              firstRefl: refl,
-              firstStage: stage,
-              firstEntryPoint: entryPoint,
-              firstEntry: entry,
-              firstName: explicitName,
-              hasExplicitName: true,
-            });
+          const bSlot = entry.binding;
+          if (bSlot < FAST_BINDING_SLOTS) {
+            let slots = denseSlots[group];
+            if (slots === undefined) {
+              slots = new Array(FAST_BINDING_SLOTS);
+              denseSlots[group] = slots;
+            }
+            let existing = slots[bSlot];
+            if (existing === undefined) {
+              slots[bSlot] = freezeMode && isTrusted ? entry : cloneLayoutEntry(entry);
+              denseCounts[group] += 1;
+              if (bSlot > denseMaxBinding[group]) {
+                denseMaxBinding[group] = bSlot;
+              }
+            } else if (existing !== entry) {
+              if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+                existing = cloneLayoutEntry(existing);
+                slots[bSlot] = existing;
+              }
+              const reason = mergeLayoutEntriesInto(existing, entry);
+              if (reason !== null) {
+                const firstSide = findFirstBindingConflictSide(list, i, group, bSlot, -1, -1, bIdx);
+                const explicitName = typeof raw.name === 'string' ? raw.name : null;
+                const secondSide = buildBindingConflictSide(refl, stage, entryPoint, group, entry, explicitName, true);
+                throw new BindingConflictError(group, bSlot, firstSide, secondSide, reason);
+              }
+            }
           } else {
-            const reason = mergeLayoutEntriesInto(existing.entry, entry);
-            if (reason !== null) {
-              const firstSide = buildBindingConflictSide(
-                existing.firstRefl,
-                existing.firstStage,
-                existing.firstEntryPoint,
-                group,
-                existing.firstEntry,
-                existing.firstName,
-                existing.hasExplicitName
-              );
-              const secondSide = buildBindingConflictSide(
-                refl,
-                stage,
-                entryPoint,
-                group,
-                entry,
-                explicitName,
-                true
-              );
-              throw new BindingConflictError(group, entry.binding, firstSide, secondSide, reason);
+            let ovMap = overflowMaps[group];
+            if (ovMap === undefined) {
+              ovMap = new Map();
+              overflowMaps[group] = ovMap;
+            }
+            let existing = ovMap.get(bSlot);
+            if (existing === undefined) {
+              ovMap.set(bSlot, freezeMode && isTrusted ? entry : cloneLayoutEntry(entry));
+            } else if (existing !== entry) {
+              if (freezeMode && TRUSTED_LAYOUT_ENTRIES.has(existing)) {
+                existing = cloneLayoutEntry(existing);
+                ovMap.set(bSlot, existing);
+              }
+              const reason = mergeLayoutEntriesInto(existing, entry);
+              if (reason !== null) {
+                const firstSide = findFirstBindingConflictSide(list, i, group, bSlot, -1, -1, bIdx);
+                const explicitName = typeof raw.name === 'string' ? raw.name : null;
+                const secondSide = buildBindingConflictSide(refl, stage, entryPoint, group, entry, explicitName, true);
+                throw new BindingConflictError(group, bSlot, firstSide, secondSide, reason);
+              }
             }
           }
         }
@@ -725,37 +935,61 @@
     }
 
     if (maxGroupSeen < 0) {
-      return [];
+      return freezeMode ? EMPTY_ARRAY : [];
     }
 
     const descriptors = new Array(maxGroupSeen + 1);
     for (let g = 0; g <= maxGroupSeen; g += 1) {
-      const groupMap = groupMaps[g];
-      if (groupMap === undefined || groupMap.size === 0) {
-        descriptors[g] = { entries: [] };
+      const dCount = denseCounts[g];
+      const ovMap = overflowMaps[g];
+      const ovSize = ovMap !== undefined ? ovMap.size : 0;
+      const total = dCount + ovSize;
+      if (total === 0) {
+        descriptors[g] = freezeMode ? EMPTY_GROUP_DESCRIPTOR : { entries: [] };
       } else {
-        const size = groupMap.size;
-        const entries = new Array(size);
-        let idx = 0;
-        let isSorted = true;
-        let prevBinding = -1;
-        for (const item of groupMap.values()) {
-          const e = item.entry;
-          if (idx > 0 && e.binding < prevBinding) {
-            isSorted = false;
+        const entries = new Array(total);
+        let writeIdx = 0;
+        if (dCount > 0) {
+          const slots = denseSlots[g];
+          const maxB = denseMaxBinding[g];
+          for (let b = 0; b <= maxB; b += 1) {
+            const e = slots[b];
+            if (e !== undefined) {
+              entries[writeIdx] = e;
+              writeIdx += 1;
+            }
           }
-          prevBinding = e.binding;
-          entries[idx] = e;
-          idx += 1;
         }
-        if (size > 1 && !isSorted) {
-          entries.sort((a, b) => a.binding - b.binding);
+        if (ovSize > 0) {
+          const ovStart = writeIdx;
+          let ovSorted = true;
+          let prevBinding = -1;
+          for (const e of ovMap.values()) {
+            if (writeIdx > ovStart && e.binding < prevBinding) {
+              ovSorted = false;
+            }
+            prevBinding = e.binding;
+            entries[writeIdx] = e;
+            writeIdx += 1;
+          }
+          if (ovSize > 1 && !ovSorted) {
+            // Sort only when overflow bindings arrived out of ascending order.
+            if (dCount === 0) {
+              entries.sort((a, b) => a.binding - b.binding);
+            } else {
+              const ovPart = entries.slice(ovStart);
+              ovPart.sort((a, b) => a.binding - b.binding);
+              for (let k = 0; k < ovPart.length; k += 1) {
+                entries[ovStart + k] = ovPart[k];
+              }
+            }
+          }
         }
         descriptors[g] = { entries };
       }
     }
 
-    return descriptors;
+    return freezeMode ? deepFreezeBindGroupLayoutDescriptors(descriptors) : descriptors;
   }
 
   // ---------------------------------------------------------------------------

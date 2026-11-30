@@ -10,7 +10,7 @@
 //! | `attributes #0` | wasm `target-features` (`+simd128`, atomics, bulk memory) | `uwtable "target-cpu"="<cpu>"` |
 //!
 //! The only wasm-specific constructs in lifted IR besides those lines are the `llvm.wasm.*`
-//! SIMD128 intrinsics (`swizzle`, `narrow.*`, `dot`, `avgr.unsigned.*`, `bitmask.*`,
+//! SIMD128 intrinsics (`swizzle`, `narrow.*`, `dot`, `avgr.unsigned.*`, `bitmask.*`, `anytrue.*`,
 //! `extadd.pairwise.unsigned.*`, `bitselect.*`, `q15mulr.sat.signed`); a native module defines
 //! internal `@__playgta6_*` helpers with identical semantics on top of SSE2/SSSE3/SSE4.1
 //! intrinsics (or portable IR) and calls those instead.
@@ -26,6 +26,7 @@
 //! on the guest address space translation of `docs/wasm_abi.md`; the runtime places guest memory
 //! so that lifted code's addresses resolve.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// CPU of native modules unless another one is requested.
@@ -153,6 +154,19 @@ declare i32 @llvm.x86.sse2.pmovmskb.128(<16 x i8>)
 ",
     },
     WasmIntrinsicRewrite {
+        wasm_call: "@llvm.wasm.bitmask.v8i16(",
+        native_call: "@__playgta6_bitmask_v8i16(",
+        native_ir: "\
+define internal i32 @__playgta6_bitmask_v8i16(<8 x i16> %v) #0 {
+  %b = bitcast <8 x i16> %v to <16 x i8>
+  %hi = shufflevector <16 x i8> %b, <16 x i8> zeroinitializer, <16 x i32> <i32 1, i32 3, i32 5, i32 7, i32 9, i32 11, i32 13, i32 15, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16, i32 16>
+  %r = call i32 @llvm.x86.sse2.pmovmskb.128(<16 x i8> %hi)
+  ret i32 %r
+}
+declare i32 @llvm.x86.sse2.pmovmskb.128(<16 x i8>)
+",
+    },
+    WasmIntrinsicRewrite {
         wasm_call: "@llvm.wasm.bitmask.v4i32(",
         native_call: "@__playgta6_bitmask_v4i32(",
         native_ir: "\
@@ -258,6 +272,18 @@ define internal <8 x i16> @__playgta6_q15mulr_sat_s(<8 x i16> %a, <8 x i16> %b) 
 declare <8 x i16> @llvm.x86.ssse3.pmul.hr.sw.128(<8 x i16>, <8 x i16>)
 ",
     },
+    WasmIntrinsicRewrite {
+        wasm_call: "@llvm.wasm.anytrue.v2i64(",
+        native_call: "@__playgta6_anytrue_v2i64(",
+        native_ir: "\
+define internal i32 @__playgta6_anytrue_v2i64(<2 x i64> %v) #0 {
+  %z = call i32 @llvm.x86.sse41.ptestz(<2 x i64> %v, <2 x i64> %v)
+  %r = xor i32 %z, 1
+  ret i32 %r
+}
+declare i32 @llvm.x86.sse41.ptestz(<2 x i64>, <2 x i64>)
+",
+    },
 ];
 
 /// Where a lifted module will be compiled for.
@@ -345,6 +371,7 @@ impl LiftTarget {
             return ir;
         };
         let has_wasm_intr = ir.contains("@llvm.wasm.");
+        let mut seen_native_decls: BTreeSet<&str> = BTreeSet::new();
         let mut out = String::with_capacity(ir.len());
         for line in ir.split_inclusive('\n') {
             let body = line.trim_end_matches(['\n', '\r']);
@@ -358,7 +385,14 @@ impl LiftTarget {
                     .find(|rew| body.contains(rew.wasm_call))
             {
                 if body.starts_with("declare ") {
-                    out.push_str(rew.native_ir);
+                    for decl_line in rew.native_ir.split_inclusive('\n') {
+                        if decl_line.starts_with("declare ")
+                            && !seen_native_decls.insert(decl_line)
+                        {
+                            continue;
+                        }
+                        out.push_str(decl_line);
+                    }
                 } else {
                     out.push_str(&line.replace(rew.wasm_call, rew.native_call));
                 }
@@ -475,6 +509,7 @@ declare <4 x i32> @llvm.wasm.dot(<8 x i16>, <8 x i16>)
 declare <16 x i8> @llvm.wasm.avgr.unsigned.v16i8(<16 x i8>, <16 x i8>)
 declare <8 x i16> @llvm.wasm.avgr.unsigned.v8i16(<8 x i16>, <8 x i16>)
 declare i32 @llvm.wasm.bitmask.v16i8(<16 x i8>)
+declare i32 @llvm.wasm.bitmask.v8i16(<8 x i16>)
 declare i32 @llvm.wasm.bitmask.v4i32(<4 x i32>)
 declare i32 @llvm.wasm.bitmask.v2i64(<2 x i64>)
 declare <8 x i16> @llvm.wasm.extadd.pairwise.unsigned.v8i16.v16i8(<16 x i8>)
@@ -483,6 +518,7 @@ declare <16 x i8> @llvm.wasm.bitselect.v16i8(<16 x i8>, <16 x i8>, <16 x i8>)
 declare <4 x i32> @llvm.wasm.bitselect.v4i32(<4 x i32>, <4 x i32>, <4 x i32>)
 declare <2 x i64> @llvm.wasm.bitselect.v2i64(<2 x i64>, <2 x i64>, <2 x i64>)
 declare <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16>, <8 x i16>)
+declare i32 @llvm.wasm.anytrue.v2i64(<2 x i64>)
   %r0 = call <16 x i8> @llvm.wasm.swizzle(<16 x i8> %a0, <16 x i8> %b0)
   %r1 = call <16 x i8> @llvm.wasm.narrow.signed.v16i8.v8i16(<8 x i16> %a1, <8 x i16> %b1)
   %r2 = call <16 x i8> @llvm.wasm.narrow.unsigned.v16i8.v8i16(<8 x i16> %a2, <8 x i16> %b2)
@@ -492,6 +528,7 @@ declare <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16>, <8 x i16>)
   %r6 = call <16 x i8> @llvm.wasm.avgr.unsigned.v16i8(<16 x i8> %a6, <16 x i8> %b6)
   %r7 = call <8 x i16> @llvm.wasm.avgr.unsigned.v8i16(<8 x i16> %a7, <8 x i16> %b7)
   %r8 = call i32 @llvm.wasm.bitmask.v16i8(<16 x i8> %a8)
+  %r8b = call i32 @llvm.wasm.bitmask.v8i16(<8 x i16> %a8b)
   %r9 = call i32 @llvm.wasm.bitmask.v4i32(<4 x i32> %a9)
   %r10 = call i32 @llvm.wasm.bitmask.v2i64(<2 x i64> %a10)
   %r11 = call <8 x i16> @llvm.wasm.extadd.pairwise.unsigned.v8i16.v16i8(<16 x i8> %a11)
@@ -500,11 +537,18 @@ declare <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16>, <8 x i16>)
   %r14 = call <4 x i32> @llvm.wasm.bitselect.v4i32(<4 x i32> %a14, <4 x i32> %b14, <4 x i32> %c14)
   %r15 = call <2 x i64> @llvm.wasm.bitselect.v2i64(<2 x i64> %a15, <2 x i64> %b15, <2 x i64> %c15)
   %r16 = call <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16> %a16, <8 x i16> %b16)
+  %r17 = call i32 @llvm.wasm.anytrue.v2i64(<2 x i64> %a17)
 "
         );
         assert_eq!(LiftTarget::Wasm64.retarget(ir.clone()), ir);
         let out = LiftTarget::native_host().retarget(ir);
         assert!(!out.contains("llvm.wasm."), "leaked wasm intrinsic:\n{out}");
+        assert_eq!(
+            out.matches("declare i32 @llvm.x86.sse2.pmovmskb.128(<16 x i8>)")
+                .count(),
+            1,
+            "shared native intrinsic declare must be deduplicated:\n{out}"
+        );
         for (def_name, call_sig) in [
             (
                 "define internal <16 x i8> @__playgta6_swizzle(",
@@ -543,6 +587,10 @@ declare <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16>, <8 x i16>)
                 "call i32 @__playgta6_bitmask_v16i8(<16 x i8> %a8)",
             ),
             (
+                "define internal i32 @__playgta6_bitmask_v8i16(",
+                "call i32 @__playgta6_bitmask_v8i16(<8 x i16> %a8b)",
+            ),
+            (
                 "define internal i32 @__playgta6_bitmask_v4i32(",
                 "call i32 @__playgta6_bitmask_v4i32(<4 x i32> %a9)",
             ),
@@ -573,6 +621,10 @@ declare <8 x i16> @llvm.wasm.q15mulr.sat.signed(<8 x i16>, <8 x i16>)
             (
                 "define internal <8 x i16> @__playgta6_q15mulr_sat_s(",
                 "call <8 x i16> @__playgta6_q15mulr_sat_s(<8 x i16> %a16, <8 x i16> %b16)",
+            ),
+            (
+                "define internal i32 @__playgta6_anytrue_v2i64(",
+                "call i32 @__playgta6_anytrue_v2i64(<2 x i64> %a17)",
             ),
         ] {
             assert!(out.contains(def_name), "missing {def_name}:\n{out}");

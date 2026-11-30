@@ -57,6 +57,27 @@
     return Date.now();
   }
 
+  function resolvePgimHandoffChannelFactory() {
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.PlayGta6PgimPreloader &&
+      typeof globalThis.PlayGta6PgimPreloader.createPgimHandoffChannel === 'function'
+    ) {
+      return globalThis.PlayGta6PgimPreloader.createPgimHandoffChannel;
+    }
+    if (typeof require === 'function') {
+      try {
+        const mod = require('./pgim_preloader.js');
+        if (mod && typeof mod.createPgimHandoffChannel === 'function') {
+          return mod.createPgimHandoffChannel;
+        }
+      } catch {
+        // Ignore if unavailable.
+      }
+    }
+    return null;
+  }
+
   function clampNonNegativeFinite(value) {
     return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : 0;
   }
@@ -1593,6 +1614,8 @@
         streamShaders = undefined,
         streamThresholdBytes = undefined,
         getStreamConfig = null,
+        pgimHandoff = false,
+        pgimHandoffOptions = null,
       } = options;
 
       if (fetchImpl !== null && fetchImpl !== undefined && typeof fetchImpl !== 'function') {
@@ -1638,6 +1661,10 @@
       this._streamShaders = resolvedStreamShaders;
       this._streamThresholdBytes = resolvedStreamThresholdBytes;
       this._getStreamConfig = resolvedGetStreamConfig;
+      this._pgimHandoff = pgimHandoff === true;
+      this._pgimHandoffOptions =
+        pgimHandoffOptions && typeof pgimHandoffOptions === 'object' ? { ...pgimHandoffOptions } : null;
+      this._activePgimHandoffChannel = null;
       this._activeStartStreamConfig = null;
       this._statusResponseHasHeaders = false;
       this._lastClockMs = 0;
@@ -1904,7 +1931,58 @@
      *
      * @returns {{ releasedFields: string[], releasedBytes: number }}
      */
+    _discardPgimHandoffChannel() {
+      const ch = this._activePgimHandoffChannel;
+      this._activePgimHandoffChannel = null;
+      if (ch && typeof ch.discard === 'function') {
+        try {
+          ch.discard();
+        } catch {
+          // Ignore channel discard errors.
+        }
+      }
+    }
+
+    _createPgimHandoffToken() {
+      this._discardPgimHandoffChannel();
+      if (!this._pgimHandoff) {
+        return null;
+      }
+      const factory = resolvePgimHandoffChannelFactory();
+      if (typeof factory !== 'function') {
+        return null;
+      }
+      try {
+        const ch = factory({
+          ...(this._pgimHandoffOptions || {}),
+          nowFn:
+            this._pgimHandoffOptions && typeof this._pgimHandoffOptions.nowFn === 'function'
+              ? this._pgimHandoffOptions.nowFn
+              : () => this._readNow(),
+        });
+        this._activePgimHandoffChannel = ch;
+        return ch.depositToken;
+      } catch {
+        this._activePgimHandoffChannel = null;
+        return null;
+      }
+    }
+
+    _claimPgimHandoff() {
+      const ch = this._activePgimHandoffChannel;
+      this._activePgimHandoffChannel = null;
+      if (!ch || typeof ch.claim !== 'function') {
+        return null;
+      }
+      try {
+        return ch.claim();
+      } catch {
+        return null;
+      }
+    }
+
     releasePreloadBuffers() {
+      this._discardPgimHandoffChannel();
       const bundle = this._bundle;
       this._bundle = null;
       if (!bundle) {
@@ -2406,7 +2484,7 @@
       }
     }
 
-    async _preloadBundle(assets, signal) {
+    async _preloadBundle(assets, signal, handoffToken = null) {
       const preloader = this._preloader;
       const shaderPackIndexLoader = this._resolveShaderPackHeaderLoader();
       const reflectionSidecarLoader = this._resolveReflectionSidecarLoader();
@@ -2507,6 +2585,9 @@
               }
               bundleArgs.streamThresholdBytes = shaderStreamPolicy.maxPreloadBytes;
             }
+            if (handoffToken) {
+              bundleArgs.handoffToken = handoffToken;
+            }
             return preloader.preloadBootBundle(bundleArgs);
           },
         });
@@ -2522,6 +2603,7 @@
                 fallbackPgimUrl: assets.pgimUrl || null,
                 onProgress: forwardFor('pgim'),
                 signal: taskSignal,
+                ...(handoffToken ? { handoffToken } : {}),
               }),
           });
         } else if (assets.pgimUrl && pgimLoader) {
@@ -2530,7 +2612,12 @@
             asset: 'pgim',
             kind: 'pgim',
             optional: false,
-            run: (taskSignal) => pgimLoader(assets.pgimUrl, { onProgress: forwardFor('pgim'), signal: taskSignal }),
+            run: (taskSignal) =>
+              pgimLoader(assets.pgimUrl, {
+                onProgress: forwardFor('pgim'),
+                signal: taskSignal,
+                ...(handoffToken ? { handoffToken } : {}),
+              }),
           });
         }
         if (effectiveShaderPackUrl && preloader && typeof preloader.preloadShaderPack === 'function') {
@@ -2971,11 +3058,13 @@
         );
         if (shouldPreload) {
           this._setPhase(BOOT_PHASE.PRELOADING);
-          this._bundle = (await this._preloadBundle(this._assets, signal)) || null;
+          const handoffToken = this._createPgimHandoffToken();
+          this._bundle = (await this._preloadBundle(this._assets, signal, handoffToken)) || null;
         }
 
         throwIfAborted(signal);
         if (token !== this._sessionToken) {
+          this._discardPgimHandoffChannel();
           return { ok: false, aborted: true, phase: this._phase, bootMode: this._bootMode };
         }
 
@@ -2986,6 +3075,7 @@
         if (canLaunch) {
           this._bootMode = BOOT_MODE.WASM_GUEST;
           this._status = { ...this._status, bootMode: this._bootMode };
+          const claimPgimHandoff = () => this._claimPgimHandoff();
           const launchPayload = {
             bootMode: this._bootMode,
             programManifestUrl: this._assets.programManifestUrl,
@@ -2994,9 +3084,14 @@
             assets: this._assets,
             bundle: this._bundle,
             bootTracer: this._bootTracer,
+            ...(this._pgimHandoff ? { claimPgimHandoff } : {}),
           };
           this._setPhase(BOOT_PHASE.LAUNCHING_RUNTIME);
-          await invokeQuietAsync(this._onLaunchRuntime, launchPayload);
+          try {
+            await invokeQuietAsync(this._onLaunchRuntime, launchPayload);
+          } finally {
+            this._discardPgimHandoffChannel();
+          }
           if (this._releasePreloadBuffers && this._onLaunchRuntime) {
             this.releasePreloadBuffers();
           }
@@ -3015,6 +3110,7 @@
           };
         }
 
+        this._discardPgimHandoffChannel();
         this._bootMode = BOOT_MODE.SMOKE_DEMO;
         this._status = { ...this._status, bootMode: this._bootMode };
         this._fallbackReason = this._fallbackReasonFor(this._assets);

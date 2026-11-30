@@ -1401,3 +1401,22 @@ fn end_to_end_rdna2_to_wgsl_validation_determinism_and_json_stats() {
     merged.merge_from(s);
     assert_eq!(merged, s);
 }
+
+#[test]
+fn cvt_rpi_i32_f32_rounds_without_premature_half_add_for_finite_inputs() {
+    // v_cvt_rpi_i32_f32 v1, v0 (VOP1 op 0x0C), then export v1 as MRT0.x.
+    let mut words = vec![enc_vop1(0x0C, 1, 256)];
+    words.extend_from_slice(&enc_exp(0, 0x1, false, true, true, [1, 1, 1, 1]));
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Pixel,
+        ..Default::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+        .expect("RDNA2 translation must succeed");
+    assert!(out.naga_validated);
+    // Finite in-range inputs round up when floor's remainder reaches one half
+    // (0x3effffff stays 0); only |x| >= 2^31, Inf and NaN keep floor(x + 0.5).
+    assert!(out.wgsl.contains(">= 0.5f)"), "{}", out.wgsl);
+    assert!(out.wgsl.contains("2147483647u) >= 1325400064u"), "{}", out.wgsl);
+}

@@ -549,6 +549,46 @@ void test_hardening_nan_winding_and_bounds() {
     CHECK(unculled.hit && unculled.front_face == !natural.front_face);
 }
 
+void test_tlas_cached_inversion_and_padding_zeros() {
+    // Reusing dirty `out.dwords` filled with 0xDEADBEEF must still produce zeroed Box32 tail
+    // dwords [28..31] and zeroed post-parent-table alignment padding, and match pack_instance_node().
+    BuildScratch bs;
+    std::vector<InstanceDesc> insts(5);
+    for (size_t i = 0; i < insts.size(); ++i) {
+        insts[i].blas_address = 0x100000ull + i * 0x1000ull;
+        insts[i].blas_root_node = make_node_ptr(1u, kNodeKindBox32);
+        insts[i].local_bounds = {{-1.0f, -1.0f, -1.0f}, {1.0f, 1.0f, 1.0f}};
+        insts[i].instance_id = static_cast<uint32_t>(10u + i);
+        insts[i].transform[0][0] = 2.0f + static_cast<float>(i);
+        insts[i].transform[0][3] = static_cast<float>(i) * 3.0f;
+    }
+    // Make instance 3 singular (non-invertible) and instance 4 misaligned address.
+    insts[3].transform[0][0] = 0.0f;
+    insts[4].blas_address = 0x100010ull;
+
+    BvhStructure tlas;
+    tlas.dwords.assign(4096, 0xDEADBEEFu);
+    CHECK(build_tlas(insts.data(), static_cast<uint32_t>(insts.size()), BoxFormat::Box32, bs, tlas));
+    // Every packed instance slot must match direct pack_instance_node() bit-for-bit.
+    for (size_t i = 0; i < insts.size(); ++i) {
+        uint32_t ref[16];
+        (void)pack_instance_node(insts[i], ref);
+        const uint32_t* got = tlas.dwords.data() + tlas.elements_offset_dwords + i * kNodeGranularityDwords;
+        CHECK(std::memcmp(got, ref, sizeof(ref)) == 0);
+    }
+    // Unused Box32 dwords [28..31] must be zero.
+    for (uint32_t bi = 0; bi < tlas.box_count; ++bi) {
+        const uint32_t* bdw = tlas.dwords.data() + tlas.box_offset_dwords + size_t{bi} * kBox32NodeDwords;
+        CHECK(bdw[28] == 0u && bdw[29] == 0u && bdw[30] == 0u && bdw[31] == 0u);
+    }
+    // Alignment padding after parent table must be zero.
+    const uint32_t parent_table_dwords = tlas.parent_table_offset_dwords / kNodeGranularityDwords;
+    const size_t pad_start = size_t{tlas.parent_table_offset_dwords} + parent_table_dwords;
+    for (size_t k = pad_start; k < tlas.dwords.size(); ++k) {
+        CHECK(tlas.dwords[k] == 0u);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -591,6 +631,7 @@ int main() {
     test_tlas_arena_integration_and_refit();
     test_bounded_scratch_zero_alloc_steady_state();
     test_hardening_nan_winding_and_bounds();
+    test_tlas_cached_inversion_and_padding_zeros();
 
     if (g_failures == 0) std::printf("test_rt_bvh: OK (%zu vectors + BLAS/TLAS/refit/arena)\n", vectors.size());
     return g_failures == 0 ? 0 : 1;
