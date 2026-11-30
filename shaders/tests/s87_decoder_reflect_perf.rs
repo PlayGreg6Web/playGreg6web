@@ -1314,6 +1314,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
                 components: 3,
                 component_type: "f32",
                 fetch_format: Some("float32x3"),
+                positional: false,
             }]
         } else {
             Vec::new()
