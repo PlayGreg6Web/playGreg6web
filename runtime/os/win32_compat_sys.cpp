@@ -3,13 +3,17 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstring>
-#include <map>
+#include <deque>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "os/host_sleep.h"
@@ -27,14 +31,20 @@ namespace {
 // ---- process exit / configuration state ---------------------------------------------------
 
 struct ProcessState {
+    ProcessState() {
+        cmd_line_pool.emplace_back("game.exe");
+        current_cmd_line.store(cmd_line_pool.back().data(), std::memory_order_release);
+    }
     std::mutex mutex;
     ProcessExitHandler exit_handler = nullptr;
     void* exit_user = nullptr;
-    bool exit_requested = false;
-    uint32_t exit_code = 0;
-    std::string command_line = "game.exe";
-    uint64_t total_physical = 12ULL << 30;
-    bool process_priority_boost_disabled = false;
+    std::atomic<bool> exit_requested{false};
+    std::atomic<uint32_t> exit_code{0};
+    // Stable storage that outlives later set_command_line calls (deque elements never move).
+    std::deque<std::string> cmd_line_pool;
+    std::atomic<char*> current_cmd_line{nullptr};
+    std::atomic<uint64_t> total_physical{12ULL << 30};
+    std::atomic<bool> process_priority_boost_disabled{false};
 };
 
 ProcessState& process_state() {
@@ -47,10 +57,12 @@ std::atomic<uint64_t> g_unhandled_filter{0};
 thread_local uint64_t t_stack_low = 0;
 thread_local uint64_t t_stack_high = 0;
 thread_local int32_t t_current_priority = 0;
+thread_local uint8_t t_ideal_processor = 0;
 
 struct PriorityTable {
-    std::mutex mutex;
+    mutable std::shared_mutex mutex;
     std::unordered_map<Handle, int32_t> by_handle;
+    std::atomic<size_t> count{0};
 };
 
 PriorityTable& priorities() {
@@ -64,12 +76,7 @@ bool is_thread_handle(Handle h) {
 
 uint32_t processor_count() {
     static const unsigned hw = std::thread::hardware_concurrency();
-    uint64_t mask = get_process_affinity_mask();
-    uint32_t bits = 0;
-    while (mask != 0) {
-        bits += static_cast<uint32_t>(mask & 1u);
-        mask >>= 1;
-    }
+    const uint32_t bits = static_cast<uint32_t>(std::popcount(get_process_affinity_mask()));
     uint32_t n = std::min<uint32_t>(hw == 0 ? 1u : hw, bits == 0 ? 1u : bits);
     return std::max<uint32_t>(1u, std::min<uint32_t>(n, 64u));
 }
@@ -103,8 +110,12 @@ struct AppRegistration {
 
 struct AppRegistry {
     std::mutex mutex;
-    std::map<uint64_t, AppRegistration> entries;  // token order = registration order
+    // Monotonically increasing tokens => push_back keeps entries sorted by token/registration order.
+    std::vector<std::pair<uint64_t, AppRegistration>> entries;
     uint64_t next = 1;
+    std::atomic<size_t> total_count{0};
+    std::atomic<size_t> state_count{0};
+    std::atomic<size_t> constrained_count{0};
 };
 
 AppRegistry& app_registry() {
@@ -125,7 +136,13 @@ uint32_t register_app_notification(AppNotificationKind kind,
     auto& r = app_registry();
     std::lock_guard<std::mutex> lock(r.mutex);
     const uint64_t token = 0x4150500000000000ULL + (r.next++ << 4);
-    r.entries.emplace(token, AppRegistration{kind, routine, context});
+    r.entries.emplace_back(token, AppRegistration{kind, routine, context});
+    r.total_count.store(r.entries.size(), std::memory_order_release);
+    if (kind == AppNotificationKind::State) {
+        r.state_count.fetch_add(1, std::memory_order_release);
+    } else {
+        r.constrained_count.fetch_add(1, std::memory_order_release);
+    }
     *registration = token;
     return ERROR_SUCCESS;
 }
@@ -133,9 +150,17 @@ uint32_t register_app_notification(AppNotificationKind kind,
 void unregister_app_notification(AppNotificationKind kind, uint64_t registration) {
     auto& r = app_registry();
     std::lock_guard<std::mutex> lock(r.mutex);
-    const auto it = r.entries.find(registration);
-    if (it != r.entries.end() && it->second.kind == kind) {
+    auto it = std::lower_bound(
+        r.entries.begin(), r.entries.end(), registration,
+        [](const std::pair<uint64_t, AppRegistration>& e, uint64_t tok) { return e.first < tok; });
+    if (it != r.entries.end() && it->first == registration && it->second.kind == kind) {
         r.entries.erase(it);
+        r.total_count.store(r.entries.size(), std::memory_order_release);
+        if (kind == AppNotificationKind::State) {
+            r.state_count.fetch_sub(1, std::memory_order_release);
+        } else {
+            r.constrained_count.fetch_sub(1, std::memory_order_release);
+        }
     }
 }
 
@@ -201,24 +226,31 @@ void set_process_exit_handler(ProcessExitHandler handler, void* user) {
 
 bool process_exit_requested(uint32_t* exit_code) {
     auto& s = process_state();
-    std::lock_guard<std::mutex> lock(s.mutex);
+    const bool requested = s.exit_requested.load(std::memory_order_acquire);
     if (exit_code != nullptr) {
-        *exit_code = s.exit_code;
+        *exit_code = s.exit_code.load(std::memory_order_acquire);
     }
-    return s.exit_requested;
+    return requested;
 }
 
 void reset_process_exit_state() {
     auto& s = process_state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.exit_requested = false;
-    s.exit_code = 0;
+    s.exit_code.store(0, std::memory_order_release);
+    s.exit_requested.store(false, std::memory_order_release);
 }
 
 void set_command_line(std::string_view utf8) {
     auto& s = process_state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.command_line.assign(utf8);
+    for (std::string& existing : s.cmd_line_pool) {
+        if (existing == utf8) {
+            s.current_cmd_line.store(existing.data(), std::memory_order_release);
+            return;
+        }
+    }
+    s.cmd_line_pool.emplace_back(utf8);
+    s.current_cmd_line.store(s.cmd_line_pool.back().data(), std::memory_order_release);
 }
 
 void set_current_thread_stack_limits(uint64_t low, uint64_t high) {
@@ -227,26 +259,22 @@ void set_current_thread_stack_limits(uint64_t low, uint64_t high) {
 }
 
 void set_total_physical_memory(uint64_t bytes) {
-    auto& s = process_state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.total_physical = bytes;
+    process_state().total_physical.store(bytes, std::memory_order_release);
 }
 
 uint64_t get_unhandled_exception_filter() {
-    return g_unhandled_filter.load();
+    return g_unhandled_filter.load(std::memory_order_acquire);
 }
 
 size_t app_notification_registration_count() {
-    auto& r = app_registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
-    return r.entries.size();
+    return app_registry().total_count.load(std::memory_order_acquire);
 }
 
 size_t app_notification_registration_count(AppNotificationKind kind) {
     auto& r = app_registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
-    return static_cast<size_t>(std::count_if(r.entries.begin(), r.entries.end(),
-                                             [kind](const auto& e) { return e.second.kind == kind; }));
+    return kind == AppNotificationKind::State
+               ? r.state_count.load(std::memory_order_acquire)
+               : r.constrained_count.load(std::memory_order_acquire);
 }
 
 // GDK PLM order. Suspend: the constrained-change routines run first (constrained = TRUE), then the
@@ -275,7 +303,7 @@ struct RelaunchState {
     std::mutex mutex;
     RelaunchPrepareHook hook = nullptr;
     void* hook_user = nullptr;
-    bool requested = false;
+    std::atomic<bool> requested{false};
     std::string args;
 };
 RelaunchState& relaunch_state() {
@@ -297,8 +325,8 @@ void begin_guest_relaunch(std::string_view args) {
     void* user = nullptr;
     {
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.requested = true;
         s.args.assign(args);
+        s.requested.store(true, std::memory_order_release);
         hook = s.hook;
         user = s.hook_user;
     }
@@ -309,17 +337,21 @@ void begin_guest_relaunch(std::string_view args) {
 
 bool relaunch_requested(std::string* args_out) {
     auto& s = relaunch_state();
+    if (!s.requested.load(std::memory_order_acquire)) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(s.mutex);
-    if (s.requested && args_out != nullptr) {
+    const bool req = s.requested.load(std::memory_order_relaxed);
+    if (req && args_out != nullptr) {
         *args_out = s.args;
     }
-    return s.requested;
+    return req;
 }
 
 void reset_relaunch_request() {
     auto& s = relaunch_state();
     std::lock_guard<std::mutex> lock(s.mutex);
-    s.requested = false;
+    s.requested.store(false, std::memory_order_release);
     s.args.clear();
 }
 
@@ -427,7 +459,10 @@ int32_t pg6_win32_get_thread_priority(Pg6Handle thread) {
         return win32::t_current_priority;
     }
     auto& t = win32::priorities();
-    std::lock_guard<std::mutex> lock(t.mutex);
+    if (t.count.load(std::memory_order_acquire) == 0) {
+        return 0;
+    }
+    std::shared_lock<std::shared_mutex> lock(t.mutex);
     auto it = t.by_handle.find(thread);
     return it == t.by_handle.end() ? 0 : it->second;
 }
@@ -446,8 +481,9 @@ int32_t pg6_win32_set_thread_priority(Pg6Handle thread, int32_t priority) {
         win32::t_current_priority = priority;
     } else {
         auto& t = win32::priorities();
-        std::lock_guard<std::mutex> lock(t.mutex);
+        std::unique_lock<std::shared_mutex> lock(t.mutex);
         t.by_handle[thread] = priority;
+        t.count.store(t.by_handle.size(), std::memory_order_release);
     }
     win32::SetLastError(win32::ERROR_SUCCESS);
     return 1;
@@ -478,8 +514,8 @@ int32_t pg6_win32_terminate_process(Pg6Handle process, uint32_t exit_code) {
     {
         auto& s = win32::process_state();
         std::lock_guard<std::mutex> lock(s.mutex);
-        s.exit_requested = true;
-        s.exit_code = exit_code;
+        s.exit_code.store(exit_code, std::memory_order_release);
+        s.exit_requested.store(true, std::memory_order_release);
         handler = s.exit_handler;
         user = s.exit_user;
     }
@@ -496,9 +532,8 @@ int32_t pg6_win32_set_process_priority_boost(Pg6Handle process, int32_t disable)
         win32::SetLastError(win32::ERROR_INVALID_HANDLE);
         return 0;
     }
-    auto& s = win32::process_state();
-    std::lock_guard<std::mutex> lock(s.mutex);
-    s.process_priority_boost_disabled = disable != 0;
+    win32::process_state().process_priority_boost_disabled.store(disable != 0,
+                                                                 std::memory_order_release);
     return 1;
 }
 
@@ -519,31 +554,13 @@ void pg6_win32_get_current_thread_stack_limits(uint64_t* low_limit, uint64_t* hi
 
 int32_t pg6_win32_is_processor_feature_present(uint32_t feature) {
     // Zen 2 (console SoC): SSE..SSE4.2, AVX, AVX2, RDRAND, no AVX-512, no ARM features.
-    switch (feature) {
-        case 2:   // PF_COMPARE_EXCHANGE_DOUBLE
-        case 3:   // MMX
-        case 6:   // SSE
-        case 8:   // RDTSC
-        case 9:   // PAE
-        case 10:  // SSE2
-        case 12:  // NX
-        case 13:  // SSE3
-        case 14:  // CMPXCHG16B
-        case 17:  // XSAVE
-        case 20:  // second level address translation
-        case 21:  // virtualization firmware enabled
-        case 22:  // RDFSBASE etc.
-        case 23:  // __fastfail
-        case 28:  // RDRAND
-        case 36:  // SSSE3
-        case 37:  // SSE4.1
-        case 38:  // SSE4.2
-        case 39:  // AVX
-        case 40:  // AVX2
-            return 1;
-        default:
-            return 0;
-    }
+    constexpr uint64_t kFeatureMask =
+        (uint64_t{1} << 2) | (uint64_t{1} << 3) | (uint64_t{1} << 6) | (uint64_t{1} << 8) |
+        (uint64_t{1} << 9) | (uint64_t{1} << 10) | (uint64_t{1} << 12) | (uint64_t{1} << 13) |
+        (uint64_t{1} << 14) | (uint64_t{1} << 17) | (uint64_t{1} << 20) | (uint64_t{1} << 21) |
+        (uint64_t{1} << 22) | (uint64_t{1} << 23) | (uint64_t{1} << 28) | (uint64_t{1} << 36) |
+        (uint64_t{1} << 37) | (uint64_t{1} << 38) | (uint64_t{1} << 39) | (uint64_t{1} << 40);
+    return (feature < 64u && ((kFeatureMask >> feature) & 1u) != 0) ? 1 : 0;
 }
 
 int32_t pg6_win32_get_thread_group_affinity(Pg6Handle thread, Pg6GroupAffinity* out) {
@@ -603,11 +620,16 @@ int32_t pg6_win32_set_thread_ideal_processor_ex(Pg6Handle thread,
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
     }
+    if (thread == win32::kCurrentThreadPseudoHandle) {
+        if (previous != nullptr) {
+            *previous = Pg6ProcessorNumber{0, win32::t_ideal_processor, 0};
+        }
+        win32::t_ideal_processor = ideal->number;
+        return 1;
+    }
     static std::mutex mutex;
-    // Keyed by handle; the current-thread pseudo handle by the calling thread's id.
     static std::unordered_map<uint64_t, uint8_t> ideals;
-    const uint64_t raw = static_cast<uint64_t>(thread);
-    const uint64_t id = raw == static_cast<uint64_t>(-2) ? (uint64_t{1} << 63) | pg6_win32_get_current_thread_id() : raw;
+    const uint64_t id = static_cast<uint64_t>(thread);
     std::lock_guard<std::mutex> lock(mutex);
     uint8_t& slot = ideals[id];
     if (previous != nullptr) {
@@ -618,21 +640,7 @@ int32_t pg6_win32_set_thread_ideal_processor_ex(Pg6Handle thread,
 }
 
 char* pg6_win32_get_command_line_a(void) {
-    // Stable storage that outlives later set_command_line calls (previous strings are kept).
-    static std::mutex mutex;
-    static std::map<std::string, std::string> cache;
-    std::string current;
-    {
-        auto& s = win32::process_state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        current = s.command_line;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    auto it = cache.find(current);
-    if (it == cache.end()) {
-        it = cache.emplace(current, current).first;
-    }
-    return it->second.data();
+    return win32::process_state().current_cmd_line.load(std::memory_order_acquire);
 }
 
 void pg6_win32_sleep(uint32_t milliseconds) {
@@ -739,12 +747,7 @@ int32_t pg6_win32_global_memory_status_ex(Pg6MemoryStatusEx* buffer) {
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    uint64_t total = 0;
-    {
-        auto& s = win32::process_state();
-        std::lock_guard<std::mutex> lock(s.mutex);
-        total = s.total_physical;
-    }
+    const uint64_t total = win32::process_state().total_physical.load(std::memory_order_acquire);
     uint64_t used = 0;
     if (playgta6::os::VirtualMemoryArena* arena = win32::get_vmem_arena()) {
         used = arena->committed_bytes();
@@ -876,7 +879,11 @@ void pg6_win32_output_debug_string_a(const char* output_string) {
     while (!text.empty() && (text.back() == '\n' || text.back() == '\r')) {
         text.remove_suffix(1);
     }
-    playgta6::os::log(std::string("OutputDebugString: ") + std::string(text));
+    std::string msg;
+    msg.reserve(19 + text.size());
+    msg.append("OutputDebugString: ", 19);
+    msg.append(text);
+    playgta6::os::log(msg);
 }
 
 uint64_t pg6_win32_set_unhandled_exception_filter(uint64_t filter) {
