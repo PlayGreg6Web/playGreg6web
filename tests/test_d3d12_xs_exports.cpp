@@ -6581,6 +6581,39 @@ void test_storage_relocation_upload_goes_with_next_submission() {
     scene.release_all();
 }
 
+// A storage relocation home (pooled or dedicated) is created with uniform usage too: the scene's
+// camera constants are read as uniforms through table slots the root signature declares as SRVs,
+// so they are relocated as SRVs, and a uniform entry over a buffer without the usage is bound to a
+// zero dummy by the consumer (the 3D visibility pass got no camera and no coverage).
+void test_storage_relocation_home_is_uniform_capable() {
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    std::vector<uint8_t> bytes(512, 0x5a);
+    const uint64_t va = put_aligned(bytes, 256) + 0x60;  // unaligned: a relocated range
+    const size_t mark = fx.captured.size();
+    uint32_t pooled = 0, dedicated = 0;
+    uint64_t offset = 0;
+    CHECK(dev->relocate_storage_buffer(va, 200, &pooled, &offset, false));
+    CHECK(dev->relocate_storage_buffer(va + 0x10, 160, &dedicated, &offset, true));
+    CHECK(pooled != 0 && dedicated != 0 && pooled != dedicated);
+    dev->submit(gpu::CommandEncoder{});
+    uint32_t seen = 0;
+    for (const Packet& p : packets_since(fx, mark)) {
+        if (p.opcode != GpuOpcode::CreateBuffer) {
+            continue;
+        }
+        const auto cb = payload_as<GpuCreateBufferPayload>(p);
+        if (cb.id == pooled || cb.id == dedicated) {
+            ++seen;
+            CHECK((cb.usage_flags & GpuBufferUsage::Storage) != 0);
+            CHECK((cb.usage_flags & GpuBufferUsage::Uniform) != 0);
+        }
+    }
+    CHECK(seen == 2);
+    scene.release_all();
+}
+
 // G58: the title's 2D/UI draws bind dynamic ring buffers in guest RAM by address only (no
 // ID3D12Resource) through IASetVertexBuffers / IASetIndexBuffer. They get runtime-owned
 // Vertex|Index|CopyDst mirrors uploaded at bind time; an advanced ring-buffer pointer inside a
@@ -10964,6 +10997,7 @@ int main() {
     test_g58_relocate_ia_vb_ib();
     test_storage_relocation_reuse_waits_for_presents();
     test_storage_relocation_upload_goes_with_next_submission();
+    test_storage_relocation_home_is_uniform_capable();
     test_storage_relocation_keeps_large_frame_working_set();
     test_storage_relocation_evicted_chunks_are_released();
     test_g84_readback_ring_hardening();

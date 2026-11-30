@@ -3788,19 +3788,23 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             storage_relocation_free_.erase(fit);
         }
     }
+    // A home is bound as a uniform buffer too: a stage reads constants through a table slot its root
+    // signature declares as an SRV (the slot is decoded and relocated as one), and the consumer binds
+    // a uniform entry over a buffer without uniform usage as a dummy (zeros: the 3D scene's cameras).
+    constexpr uint32_t kHomeUsage = GpuBufferUsage::Storage | GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst;
     if (target_buf == 0) {
         if (dedicated) {
             target_buf = allocate_id();
             target_off = 0;
             target_cap = need;
-            enc.create_buffer(target_buf, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, target_cap);
+            enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
             note_storage_home_buffer(target_buf, true);
         } else {
             if (storage_relocation_buffer_ == 0 || storage_relocation_used_ + need > kChunk) {
                 storage_relocation_buffer_ = allocate_id();
-                enc.create_buffer(storage_relocation_buffer_, GpuBufferUsage::Storage | GpuBufferUsage::CopyDst, kChunk);
+                enc.create_buffer(storage_relocation_buffer_, kHomeUsage, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
                 note_storage_home_buffer(storage_relocation_buffer_, true);
