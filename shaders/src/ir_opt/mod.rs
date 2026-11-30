@@ -69,6 +69,9 @@ mod simplify;
 mod type_infer;
 mod wgsl_safety;
 
+#[cfg(test)]
+mod tests_compute_perf;
+
 pub use self::wgsl_safety::{
     sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
     validate_module_expression_scopes,
@@ -257,19 +260,26 @@ fn optimize_function_with_ctx(ctx: &ModuleContext<'_>, func: &mut Function) -> I
         // 1. Algebraic simplification, bitcast cancellation, and constant folding.
         simplify_expressions(ctx, func, &mut pass);
 
-        // 2. Constant-condition dead-branch folding & unreachable statement trimming (#2178).
-        fold_dead_branches_and_trim_unreachable(func, &mut pass);
+        // 2. Path-sensitive & constant-condition dead-branch folding, constant `Switch` folding,
+        //    single-iteration `Loop` unwrapping & unreachable statement trimming (#2178, #663).
+        fold_dead_branches_and_trim_unreachable(ctx, func, &mut pass);
 
-        // 3. Intra-block Store-to-Load local variable forwarding (#2164).
+        // 3. Cross-block, branch-condition & loop-invariant Store-to-Load local forwarding (#2164).
         forward_local_loads(ctx, func, &mut pass);
 
-        // 4. Intra-block Common Subexpression Elimination (CSE) for pure expressions and
-        //    immutable read-only global loads (#2164, #2178).
+        // 4. Scoped Common Subexpression Elimination (CSE) for pure expressions, `arrayLength`,
+        //    immutable read-only global loads, and path-sensitive `Select` folding (#2164, #2178).
         eliminate_common_subexpressions(ctx, func, &mut pass);
 
         // 5. Post-CSE single-use transitive bitcast collapse (`bitcast<T>(bitcast<U>(x))` ->
         //    `bitcast<T>(x)` when inner bitcast has a single use).
         collapse_single_use_chained_bitcasts(ctx, func, &mut pass);
+
+        // Trim newly-unreferenced pure expressions and dead local `Load`s BEFORE DSE so
+        // `eliminate_dead_stores` immediately observes exact liveness in the same iteration.
+        if !pass.is_zero() {
+            compact_live_expressions_and_emits(func, &mut pass);
+        }
 
         // 6. Structured-CFG Dead Store Elimination (DSE) for non-escaped locals.
         eliminate_dead_stores(func, &mut pass);

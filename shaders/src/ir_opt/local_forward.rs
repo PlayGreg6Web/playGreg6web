@@ -3,10 +3,11 @@
 use std::collections::{HashMap, HashSet};
 
 use naga::{
-    BinaryOperator, Block, Expression, Function, Handle, Literal, LocalVariable, ScalarKind,
-    Statement, TypeInner, UnaryOperator,
+    ArraySize, BinaryOperator, Block, Expression, Function, Handle, Literal, LocalVariable,
+    MathFunction, Scalar, ScalarKind, Statement, TypeInner, UnaryOperator,
 };
 
+use super::dead_branch::block_always_terminates;
 use super::ir_helpers::{
     compute_escaped_locals, compute_local_ptr_origins, compute_uniform_ptr_origins,
     is_emittable_expr, is_safe_wgsl_f32_literal, remap_block_exprs, remap_expr_children,
@@ -179,24 +180,103 @@ fn compute_single_expr_deps(
     }
 }
 
-/// Precompute conservative WGSL/Tint const-eval guards for forwarding constant expressions into
-/// `Load` sites:
-/// * `used_by_float_bitcast[h]`: `h` feeds `bitcast<f32>(...)` (must reject NaN/Inf/subnormal/-0.0).
-/// * `unsafe_for_const_target[h]`: `h` feeds an op where substituting a constant expression could
-///   trigger WGSL const-eval rejection (`Divide`/`Modulo`/`Shift*`, float arithmetic, `Math`,
-///   `Relational`, `Access.index`, numeric `As { convert: Some(_) }`, or signed `Unary::Negate`).
+/// Conservative WGSL/Tint const-eval guards for forwarding constant expressions into `Load` sites:
+/// * `used_by_float_bitcast`: feeds `bitcast<f32>(...)` (must reject NaN/Inf/subnormal/-0.0).
+/// * `used_as_u32_divisor`: feeds `u32` `Divide`/`Modulo` RHS (allows nonzero `Literal::U32`, unlocking
+///   power-of-two strength reduction `x / 2^k -> x >> k`, `x % 2^k -> x & (2^k - 1)`).
+/// * `used_as_u32_shift_amount`: feeds `ShiftLeft`/`ShiftRight` RHS (allows `Literal::U32(k < 32)`).
+/// * `used_as_dynamic_access_index`: feeds runtime-sized storage array `Access.index` (allows any
+///   `Literal::U32` or non-negative `Literal::I32`).
+/// * `unsafe_for_const_target`: feeds any other op where substituting a constant could trigger a
+///   WGSL/Tint const-eval rejection (fixed-size `Access.index`, signed/float arithmetic, domain-
+///   restricted `Math`, `Relational`, numeric `As { convert: Some(_) }`, or `Unary::Negate`).
+struct ConstTargetGuards {
+    used_by_float_bitcast: Vec<bool>,
+    used_as_u32_divisor: Vec<bool>,
+    used_as_u32_shift_amount: Vec<bool>,
+    used_as_dynamic_access_index: Vec<bool>,
+    unsafe_for_const_target: Vec<bool>,
+}
+
 fn compute_const_target_guards(
+    ctx: &ModuleContext<'_>,
     func: &Function,
     resolved: &[Option<TypeInner>],
-) -> (Vec<bool>, Vec<bool>) {
+    local_origins: &[Option<Handle<LocalVariable>>],
+    escaped_locals: &HashSet<Handle<LocalVariable>>,
+) -> ConstTargetGuards {
     let n = func.expressions.len();
     let mut used_by_float_bitcast = vec![false; n];
+    let mut used_as_u32_divisor = vec![false; n];
+    let mut used_as_u32_shift_amount = vec![false; n];
+    let mut used_as_dynamic_access_index = vec![false; n];
     let mut unsafe_for_const_target = vec![false; n];
+
+    // Identify expressions that are guaranteed runtime-only (can never become a WGSL const-expr
+    // through local constant forwarding).
+    let mut definitely_runtime = vec![false; n];
+    for (h, expr) in func.expressions.iter() {
+        definitely_runtime[h.index()] = match expr {
+            Expression::FunctionArgument(_)
+            | Expression::ArrayLength(_)
+            | Expression::CallResult(_)
+            | Expression::AtomicResult { .. }
+            | Expression::WorkGroupUniformLoadResult { .. }
+            | Expression::SubgroupBallotResult
+            | Expression::SubgroupOperationResult { .. }
+            | Expression::RayQueryProceedResult
+            | Expression::ImageSample { .. }
+            | Expression::ImageLoad { .. }
+            | Expression::ImageQuery { .. }
+            | Expression::Derivative { .. }
+            | Expression::CooperativeLoad { .. }
+            | Expression::CooperativeMultiplyAdd { .. }
+            | Expression::RayQueryGetIntersection { .. }
+            | Expression::RayQueryVertexPositions { .. } => true,
+            Expression::Load { pointer } => local_origins[pointer.index()]
+                .is_none_or(|lv| escaped_locals.contains(&lv)),
+            Expression::Binary {
+                op: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::ExclusiveOr,
+                left,
+                right,
+            } => definitely_runtime[left.index()] || definitely_runtime[right.index()],
+            Expression::Unary { expr: c, .. }
+            | Expression::As { expr: c, .. }
+            | Expression::Swizzle { vector: c, .. }
+            | Expression::Splat { value: c, .. }
+            | Expression::AccessIndex { base: c, .. } => definitely_runtime[c.index()],
+            _ => false,
+        };
+    }
 
     for (h, expr) in func.expressions.iter() {
         match expr {
-            Expression::Access { index, .. } => {
-                unsafe_for_const_target[index.index()] = true;
+            Expression::Access { base, index } => {
+                let is_dynamic_array = match resolved[base.index()].as_ref() {
+                    Some(TypeInner::Array {
+                        size: ArraySize::Dynamic,
+                        ..
+                    }) => true,
+                    Some(TypeInner::Pointer { base: elem_ty, .. }) => matches!(
+                        ctx.types[*elem_ty].inner,
+                        TypeInner::Array {
+                            size: ArraySize::Dynamic,
+                            ..
+                        }
+                    ),
+                    _ => false,
+                };
+                if is_dynamic_array {
+                    if matches!(func.expressions[*index], Expression::Load { .. })
+                        || resolved[index.index()].as_ref() == Some(&TypeInner::Scalar(Scalar::U32))
+                    {
+                        used_as_dynamic_access_index[index.index()] = true;
+                    } else {
+                        unsafe_for_const_target[index.index()] = true;
+                    }
+                } else {
+                    unsafe_for_const_target[index.index()] = true;
+                }
             }
             Expression::As {
                 expr: inner,
@@ -210,27 +290,56 @@ fn compute_const_target_guards(
                 }
             }
             Expression::Binary { op, left, right } => {
-                let is_dangerous_op = matches!(
-                    op,
-                    BinaryOperator::Divide
-                        | BinaryOperator::Modulo
-                        | BinaryOperator::ShiftLeft
-                        | BinaryOperator::ShiftRight
-                );
                 let scalar_kind = resolved[h.index()]
                     .as_ref()
                     .and_then(scalar_of_type_inner)
                     .map(|s| s.kind);
-                let is_float_or_unknown_arith = matches!(
-                    op,
-                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply
-                ) && !matches!(
-                    scalar_kind,
-                    Some(ScalarKind::Uint)
-                );
-                if is_dangerous_op || is_float_or_unknown_arith {
-                    unsafe_for_const_target[left.index()] = true;
-                    unsafe_for_const_target[right.index()] = true;
+                match op {
+                    BinaryOperator::Divide | BinaryOperator::Modulo => {
+                        if scalar_kind == Some(ScalarKind::Uint) {
+                            if matches!(
+                                func.expressions[*right],
+                                Expression::Literal(Literal::U32(k)) if k != 0
+                            ) {
+                                // `u32 / k` and `u32 % k` with nonzero literal `k` are total in WGSL.
+                            } else if matches!(func.expressions[*right], Expression::Load { .. }) {
+                                used_as_u32_divisor[right.index()] = true;
+                                unsafe_for_const_target[left.index()] = true;
+                            } else {
+                                unsafe_for_const_target[left.index()] = true;
+                                unsafe_for_const_target[right.index()] = true;
+                            }
+                        } else {
+                            unsafe_for_const_target[left.index()] = true;
+                            unsafe_for_const_target[right.index()] = true;
+                        }
+                    }
+                    BinaryOperator::ShiftLeft | BinaryOperator::ShiftRight => {
+                        if scalar_kind == Some(ScalarKind::Uint) {
+                            if matches!(
+                                func.expressions[*right],
+                                Expression::Literal(Literal::U32(k)) if k < 32
+                            ) {
+                                // `u32 << k` and `u32 >> k` with literal `k < 32` are total in WGSL.
+                            } else if matches!(func.expressions[*right], Expression::Load { .. }) {
+                                used_as_u32_shift_amount[right.index()] = true;
+                                unsafe_for_const_target[left.index()] = true;
+                            } else {
+                                unsafe_for_const_target[left.index()] = true;
+                                unsafe_for_const_target[right.index()] = true;
+                            }
+                        } else {
+                            unsafe_for_const_target[left.index()] = true;
+                            unsafe_for_const_target[right.index()] = true;
+                        }
+                    }
+                    BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::Multiply => {
+                        if !matches!(scalar_kind, Some(ScalarKind::Uint)) {
+                            unsafe_for_const_target[left.index()] = true;
+                            unsafe_for_const_target[right.index()] = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Expression::Unary {
@@ -239,7 +348,20 @@ fn compute_const_target_guards(
             } => {
                 unsafe_for_const_target[inner.index()] = true;
             }
-            Expression::Math { .. } | Expression::Relational { .. } => {
+            Expression::Math { fun, .. } => {
+                let res_scalar = resolved[h.index()].as_ref().and_then(scalar_of_type_inner);
+                let is_total_int_math = matches!(res_scalar, Some(Scalar::U32 | Scalar::I32))
+                    && matches!(
+                        fun,
+                        MathFunction::Abs | MathFunction::Min | MathFunction::Max
+                    );
+                if !is_total_int_math {
+                    visit_expr_children(expr, |c| {
+                        unsafe_for_const_target[c.index()] = true;
+                    });
+                }
+            }
+            Expression::Relational { .. } => {
                 visit_expr_children(expr, |c| {
                     unsafe_for_const_target[c.index()] = true;
                 });
@@ -251,13 +373,19 @@ fn compute_const_target_guards(
     // Propagate `unsafe_for_const_target` backward through pure value-producing expressions so a
     // constant forwarded into e.g. `vec2(x, 1.0)` feeding `sqrt(...)`, `v_sh + 16u` feeding `<<`,
     // or `abs(-v_big)` feeding `3.3e38 + ...` never turns a runtime sub-expression into a rejected
-    // WGSL const-expression.
+    // WGSL const-expression. Non-absorbing `Add`/`Subtract`/`ExclusiveOr` with a definitely-runtime
+    // operand can never fold into a WGSL const-expression, so skip over-propagating through them.
     let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
     for h in handles.into_iter().rev() {
         if !unsafe_for_const_target[h.index()] {
             continue;
         }
         match &func.expressions[h] {
+            Expression::Binary {
+                op: BinaryOperator::Add | BinaryOperator::Subtract | BinaryOperator::ExclusiveOr,
+                left,
+                right,
+            } if definitely_runtime[left.index()] || definitely_runtime[right.index()] => {}
             Expression::Compose { .. }
             | Expression::Splat { .. }
             | Expression::Swizzle { .. }
@@ -276,7 +404,13 @@ fn compute_const_target_guards(
         }
     }
 
-    (used_by_float_bitcast, unsafe_for_const_target)
+    ConstTargetGuards {
+        used_by_float_bitcast,
+        used_as_u32_divisor,
+        used_as_u32_shift_amount,
+        used_as_dynamic_access_index,
+        unsafe_for_const_target,
+    }
 }
 
 #[inline]
@@ -285,27 +419,52 @@ fn can_forward_to_load(
     target: Handle<Expression>,
     func: &Function,
     deps: &[ExprDeps],
-    used_by_float_bitcast: &[bool],
-    unsafe_for_const_target: &[bool],
+    guards: &ConstTargetGuards,
 ) -> bool {
     if !deps[target.index()].is_const_expr {
         return true;
     }
     let idx = h_load.index();
-    if unsafe_for_const_target[idx] {
+    if guards.unsafe_for_const_target[idx] {
         return false;
     }
-    if used_by_float_bitcast[idx] {
-        match func.expressions[target] {
+    if guards.used_by_float_bitcast[idx] {
+        let ok = match func.expressions[target] {
             Expression::Literal(Literal::U32(u)) => is_safe_wgsl_f32_literal(f32::from_bits(u)),
             Expression::Literal(Literal::I32(i)) => {
                 is_safe_wgsl_f32_literal(f32::from_bits(i as u32))
             }
             _ => false,
+        };
+        if !ok {
+            return false;
         }
-    } else {
-        true
     }
+    if guards.used_as_u32_divisor[idx]
+        && !matches!(
+            func.expressions[target],
+            Expression::Literal(Literal::U32(k)) if k != 0
+        )
+    {
+        return false;
+    }
+    if guards.used_as_u32_shift_amount[idx]
+        && !matches!(
+            func.expressions[target],
+            Expression::Literal(Literal::U32(k)) if k < 32
+        )
+    {
+        return false;
+    }
+    if guards.used_as_dynamic_access_index[idx]
+        && !matches!(
+            func.expressions[target],
+            Expression::Literal(Literal::U32(_)) | Expression::Literal(Literal::I32(0..))
+        )
+    {
+        return false;
+    }
+    true
 }
 
 /// Summary of writes and side effects inside a nested control-flow block (`Block`/`If`/`Loop`/`Switch`).
@@ -313,6 +472,7 @@ fn can_forward_to_load(
 struct BlockEffects {
     written_locals: HashSet<Handle<LocalVariable>>,
     mutates_mem: bool,
+    has_control_barrier: bool,
 }
 
 fn collect_block_effects(
@@ -357,6 +517,10 @@ fn collect_block_effects(
                     out.mutates_mem = true;
                 }
             },
+            Statement::ControlBarrier(_) => {
+                out.mutates_mem = true;
+                out.has_control_barrier = true;
+            }
             Statement::ImageStore { .. }
             | Statement::ImageAtomic { .. }
             | Statement::Atomic { .. }
@@ -365,7 +529,6 @@ fn collect_block_effects(
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
             | Statement::CooperativeStore { .. }
-            | Statement::ControlBarrier(_)
             | Statement::MemoryBarrier(_) => {
                 out.mutates_mem = true;
             }
@@ -434,16 +597,142 @@ fn is_identical_known_value(
 }
 
 struct ForwardContext<'a> {
+    ctx: &'a ModuleContext<'a>,
     func: &'a Function,
     local_origins: &'a [Option<Handle<LocalVariable>>],
     escaped_locals: &'a HashSet<Handle<LocalVariable>>,
     uniform_ptr_origins: &'a [bool],
-    used_by_float_bitcast: &'a [bool],
-    unsafe_for_const_target: &'a [bool],
+    guards: &'a ConstTargetGuards,
+    bool_true_lit: Option<Handle<Expression>>,
+    bool_false_lit: Option<Handle<Expression>>,
     deps: Vec<ExprDeps>,
     expr_depth: Vec<usize>,
     remap: Vec<Handle<Expression>>,
     forwarded_loads: Vec<Handle<Expression>>,
+}
+
+/// Returns `true` iff `val` can safely be used in lexical scope at `cf_depth` after a child
+/// branch exits (respecting `#2578` `split_paired_branch_barriers` when `cf_depth > 0`).
+#[inline]
+fn is_outer_scope_value(
+    val: Handle<Expression>,
+    cf_depth: usize,
+    branch_has_barrier: bool,
+    fctx: &ForwardContext<'_>,
+) -> bool {
+    if !is_emittable_expr(&fctx.func.expressions[val]) {
+        return true;
+    }
+    if fctx.deps[val.index()].has_cf_sensitive_op {
+        return false;
+    }
+    if cf_depth > 0 && branch_has_barrier {
+        fctx.expr_depth[val.index()] < cf_depth
+    } else {
+        fctx.expr_depth[val.index()] <= cf_depth
+    }
+}
+
+/// Propagate pre-emitted literal knowledge implied by an `If` branch condition (`cond_h == branch_val`)
+/// into `known_local` (e.g., inside `if (scc)`, `scc` is `true`; inside `if (exec_mask == 0u)`,
+/// `exec_mask` is `0u`; inside `else` of `if (exec_mask != 0u)`, `exec_mask` is `0u`).
+fn apply_if_condition_facts(
+    cond_h: Handle<Expression>,
+    branch_val: bool,
+    known_local: &mut HashMap<Handle<LocalVariable>, Handle<Expression>>,
+    fctx: &ForwardContext<'_>,
+    depth: usize,
+) {
+    if depth >= 4 {
+        return;
+    }
+    let bool_lit = if branch_val {
+        fctx.bool_true_lit
+    } else {
+        fctx.bool_false_lit
+    };
+
+    // Any non-escaped `bool` local already known to hold `cond_h` now holds `branch_val`!
+    if let Some(lit_h) = bool_lit {
+        for (&lv, val) in known_local.iter_mut() {
+            if fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
+                == TypeInner::Scalar(Scalar::BOOL)
+                && resolve_remap(&fctx.remap, *val) == cond_h
+            {
+                *val = lit_h;
+            }
+        }
+    }
+
+    match fctx.func.expressions[cond_h] {
+        Expression::Load { pointer } => {
+            let ptr = resolve_remap(&fctx.remap, pointer);
+            if let Expression::LocalVariable(lv) = fctx.func.expressions[ptr]
+                && !fctx.escaped_locals.contains(&lv)
+                && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
+                    == TypeInner::Scalar(Scalar::BOOL)
+                && let Some(lit_h) = bool_lit
+            {
+                known_local.insert(lv, lit_h);
+            }
+        }
+        Expression::Unary {
+            op: UnaryOperator::LogicalNot,
+            expr,
+        } => {
+            let inner = resolve_remap(&fctx.remap, expr);
+            apply_if_condition_facts(inner, !branch_val, known_local, fctx, depth + 1);
+        }
+        Expression::Binary {
+            op: BinaryOperator::LogicalAnd,
+            left,
+            right,
+        } if branch_val => {
+            let rl = resolve_remap(&fctx.remap, left);
+            let rr = resolve_remap(&fctx.remap, right);
+            apply_if_condition_facts(rl, true, known_local, fctx, depth + 1);
+            apply_if_condition_facts(rr, true, known_local, fctx, depth + 1);
+        }
+        Expression::Binary {
+            op: BinaryOperator::LogicalOr,
+            left,
+            right,
+        } if !branch_val => {
+            let rl = resolve_remap(&fctx.remap, left);
+            let rr = resolve_remap(&fctx.remap, right);
+            apply_if_condition_facts(rl, false, known_local, fctx, depth + 1);
+            apply_if_condition_facts(rr, false, known_local, fctx, depth + 1);
+        }
+        Expression::Binary {
+            op: op @ (BinaryOperator::Equal | BinaryOperator::NotEqual),
+            left,
+            right,
+        } if (op == BinaryOperator::Equal && branch_val)
+            || (op == BinaryOperator::NotEqual && !branch_val) =>
+        {
+            let rl = resolve_remap(&fctx.remap, left);
+            let rr = resolve_remap(&fctx.remap, right);
+            for (load_h, lit_h) in [(rl, rr), (rr, rl)] {
+                let lit_scalar = match fctx.func.expressions[lit_h] {
+                    Expression::Literal(Literal::U32(_)) => Some(Scalar::U32),
+                    Expression::Literal(Literal::I32(_)) => Some(Scalar::I32),
+                    Expression::Literal(Literal::Bool(_)) => Some(Scalar::BOOL),
+                    _ => None,
+                };
+                if let Some(expected_s) = lit_scalar
+                    && let Expression::Load { pointer } = fctx.func.expressions[load_h]
+                    && let Expression::LocalVariable(lv) =
+                        fctx.func.expressions[resolve_remap(&fctx.remap, pointer)]
+                    && !fctx.escaped_locals.contains(&lv)
+                    && fctx.ctx.types[fctx.func.local_variables[lv].ty].inner
+                        == TypeInner::Scalar(expected_s)
+                {
+                    known_local.insert(lv, lit_h);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn record_stmt_result_depth(stmt: &Statement, cf_depth: usize, expr_depth: &mut [usize]) {
@@ -509,8 +798,7 @@ fn walk_forward_block(
                                         target,
                                         fctx.func,
                                         &fctx.deps,
-                                        fctx.used_by_float_bitcast,
-                                        fctx.unsafe_for_const_target,
+                                        fctx.guards,
                                     )
                                 {
                                     fctx.remap[h.index()] = target;
@@ -624,26 +912,124 @@ fn walk_forward_block(
                 mut accept,
                 mut reject,
             } => {
+                let cond_h = resolve_remap(&fctx.remap, condition);
                 let mut accept_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                apply_if_condition_facts(cond_h, true, &mut accept_known, fctx, 0);
                 walk_forward_block(&mut accept, &mut accept_known, fctx, cf_depth + 1, stats);
+
                 let mut reject_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                apply_if_condition_facts(cond_h, false, &mut reject_known, fctx, 0);
                 walk_forward_block(&mut reject, &mut reject_known, fctx, cf_depth + 1, stats);
-                let mut effects = BlockEffects::default();
-                collect_block_effects(
-                    &accept,
-                    fctx.local_origins,
-                    fctx.escaped_locals,
-                    &mut effects,
-                );
-                collect_block_effects(
-                    &reject,
-                    fctx.local_origins,
-                    fctx.escaped_locals,
-                    &mut effects,
-                );
-                invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+
+                let acc_term = block_always_terminates(&accept);
+                let rej_term = block_always_terminates(&reject);
+                match (acc_term, rej_term) {
+                    (true, true) => {
+                        known_local.clear();
+                    }
+                    (true, false) => {
+                        // Only `reject` can fall through to statements after this `If`.
+                        let mut effects = BlockEffects::default();
+                        collect_block_effects(
+                            &reject,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut effects,
+                        );
+                        let mut acc_effects = BlockEffects::default();
+                        collect_block_effects(
+                            &accept,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut acc_effects,
+                        );
+                        let any_barrier =
+                            effects.has_control_barrier || acc_effects.has_control_barrier;
+                        invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                        for (&lv, &val) in &reject_known {
+                            let rv = resolve_remap(&fctx.remap, val);
+                            let d = &fctx.deps[rv.index()];
+                            if is_outer_scope_value(rv, cf_depth, any_barrier, fctx)
+                                && !d.reads_any_in(&effects.written_locals)
+                                && !(effects.mutates_mem && d.reads_mutable_mem)
+                            {
+                                known_local.insert(lv, rv);
+                            }
+                        }
+                    }
+                    (false, true) => {
+                        // Only `accept` can fall through to statements after this `If`.
+                        let mut effects = BlockEffects::default();
+                        collect_block_effects(
+                            &accept,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut effects,
+                        );
+                        let mut rej_effects = BlockEffects::default();
+                        collect_block_effects(
+                            &reject,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut rej_effects,
+                        );
+                        let any_barrier =
+                            effects.has_control_barrier || rej_effects.has_control_barrier;
+                        invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                        for (&lv, &val) in &accept_known {
+                            let rv = resolve_remap(&fctx.remap, val);
+                            let d = &fctx.deps[rv.index()];
+                            if is_outer_scope_value(rv, cf_depth, any_barrier, fctx)
+                                && !d.reads_any_in(&effects.written_locals)
+                                && !(effects.mutates_mem && d.reads_mutable_mem)
+                            {
+                                known_local.insert(lv, rv);
+                            }
+                        }
+                    }
+                    (false, false) => {
+                        let mut effects = BlockEffects::default();
+                        collect_block_effects(
+                            &accept,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut effects,
+                        );
+                        collect_block_effects(
+                            &reject,
+                            fctx.local_origins,
+                            fctx.escaped_locals,
+                            &mut effects,
+                        );
+                        invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                        // Preserve any local where both branches converge on the exact same
+                        // outer-scope value or bit-identical scalar literal.
+                        for (&lv, &va) in &accept_known {
+                            if !known_local.contains_key(&lv)
+                                && let Some(&vb) = reject_known.get(&lv)
+                            {
+                                let rva = resolve_remap(&fctx.remap, va);
+                                let rvb = resolve_remap(&fctx.remap, vb);
+                                if is_identical_known_value(fctx.func, rva, rvb) {
+                                    let chosen = if rva.index() <= rvb.index() { rva } else { rvb };
+                                    let d = &fctx.deps[chosen.index()];
+                                    if is_outer_scope_value(
+                                        chosen,
+                                        cf_depth,
+                                        effects.has_control_barrier,
+                                        fctx,
+                                    ) && !d.reads_any_in(&effects.written_locals)
+                                        && !(effects.mutates_mem && d.reads_mutable_mem)
+                                    {
+                                        known_local.insert(lv, chosen);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 new_block.push(
                     Statement::If {
                         condition,
@@ -759,8 +1145,27 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
     let escaped_locals = compute_escaped_locals(func, &local_origins);
     let uniform_ptr_origins = compute_uniform_ptr_origins(ctx, func);
     let resolved = infer_all_expr_types(ctx, func);
-    let (used_by_float_bitcast, unsafe_for_const_target) =
-        compute_const_target_guards(func, &resolved);
+    let guards =
+        compute_const_target_guards(ctx, func, &resolved, &local_origins, &escaped_locals);
+
+    // Find lowest-index pre-emitted `Literal::Bool(true)` / `Literal::Bool(false)` handles for
+    // branch-condition forwarding without mutating expression handle indices.
+    let mut bool_true_lit: Option<Handle<Expression>> = None;
+    let mut bool_false_lit: Option<Handle<Expression>> = None;
+    for (h, expr) in func.expressions.iter() {
+        match expr {
+            Expression::Literal(Literal::Bool(true)) if bool_true_lit.is_none() => {
+                bool_true_lit = Some(h);
+            }
+            Expression::Literal(Literal::Bool(false)) if bool_false_lit.is_none() => {
+                bool_false_lit = Some(h);
+            }
+            _ => {}
+        }
+        if bool_true_lit.is_some() && bool_false_lit.is_some() {
+            break;
+        }
+    }
 
     let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
     let remap_init = handles.clone();
@@ -791,12 +1196,14 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
     let mut body = std::mem::replace(&mut func.body, Block::new());
     let (remap, forwarded_loads) = {
         let mut fctx = ForwardContext {
+            ctx,
             func,
             local_origins: &local_origins,
             escaped_locals: &escaped_locals,
             uniform_ptr_origins: &uniform_ptr_origins,
-            used_by_float_bitcast: &used_by_float_bitcast,
-            unsafe_for_const_target: &unsafe_for_const_target,
+            guards: &guards,
+            bool_true_lit,
+            bool_false_lit,
             deps,
             expr_depth: vec![0; n],
             remap: remap_init,
