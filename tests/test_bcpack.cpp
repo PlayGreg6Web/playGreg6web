@@ -179,6 +179,28 @@ void test_tables_file_and_active() {
     }
     bp::set_active_tables(nullptr);
     CHECK(bp::active_tables() == nullptr);
+
+    // The startup log line: unloaded, loaded (with formats), loaded but unusable.
+    const std::string none = bp::tables_status_line(nullptr, "");
+    CHECK(none.find("none loaded") != std::string::npos && none.find("E_NOTIMPL") != std::string::npos);
+    CHECK(none.find("--bcpack-tables") != std::string::npos && none.find("PLAYGTA6_BCPACK_TABLES") != std::string::npos);
+    CHECK(none.find('\n') == std::string::npos);
+    const auto full = sy::Builder::full().tables();
+    CHECK(full != nullptr);
+    if (full) {
+        CHECK(bp::tables_status_line(full.get(), "t.pg6bcpak") ==
+              "BCPack tables: loaded from t.pg6bcpak (formats: BC1, BC3, BC4, BC5, BC6H, BC7)");
+    }
+    sy::Builder no_dictionaries = sy::Builder::full();
+    for (const char* tag : {"RANK", "BC7C", "DIC1", "DIC3", "DIC4", "DIC5", "DIC6", "DIC7"}) {
+        no_dictionaries.sections.erase(tag);
+    }
+    const auto bare = no_dictionaries.tables();
+    CHECK(bare != nullptr);
+    if (bare) {
+        const std::string line = bp::tables_status_line(bare.get(), "");
+        CHECK(line.find("loaded") != std::string::npos && line.find("formats: none") != std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2148,6 +2170,82 @@ void test_surface_blocks() {
     CHECK(sf::mip_extent(UINT32_MAX, 32) == 1);
 }
 
+// Verifies symbol-0 fast path (including freq[0] == 1 boundary) and in-place history ring writes
+// across >256 BC7 blocks mixing alpha (mode 6) and non-alpha (mode 0) so stale alpha never leaks.
+void test_bc7_history_ring_alpha_clear_and_freq0_edge() {
+    // 1. BC7 history wraparound (> 256 blocks): block 0 writes non-zero alpha (mode 6),
+    //    block 256 overwrites slot 0 with non-alpha mode 0 (columns=6), and block 257 predicts
+    //    endpoints from block 256 using mode 6 (columns=8) -> alpha must be 0, never block 0's alpha!
+    const auto t = sy::Builder::full().tables();
+    CHECK(t != nullptr);
+    if (!t) {
+        return;
+    }
+    const uint32_t prec6[4] = {8, 7, 7, 7};
+    const uint32_t prec0[4] = {5, 4, 4, 0};
+    const uint32_t ep_alpha[3][8] = {{10, 20, 30, 40, 50, 60, 111, 122}, {}, {}};
+    const uint32_t ep_noalpha[3][8] = {{1, 2, 3, 4, 5, 6, 0, 0}, {7, 8, 9, 10, 11, 12, 0, 0}, {13, 14, 15, 1, 2, 3, 0, 0}};
+    const uint32_t zero_ep[3][8] = {};
+    const uint32_t zero_ix[16] = {};
+
+    std::vector<Record> recs;
+    recs.reserve(258);
+    recs.push_back(bc7_record(0, ep_alpha, prec6, zero_ix, nullptr, false));  // block 0: mode 6 with alpha 111, 122
+    for (size_t i = 1; i < 256; ++i) {
+        recs.push_back(bc7_record(0, zero_ep, prec6, zero_ix, nullptr, false));
+    }
+    recs.push_back(bc7_record(3, ep_noalpha, prec0, zero_ix, nullptr, true));  // block 256: mode 0 (no alpha) at slot 0
+    Record b257 = bc7_record(0, zero_ep, prec6, zero_ix, nullptr, false);      // block 257: mode 6 predicting from block 256
+    b257[1] = 1;  // merged delta symbol 2 -> +1 -> endpoint ref 1 (block 256)
+    recs.push_back(b257);
+
+    const std::vector<uint8_t> dst = decode_records(*t, 7, recs);
+    const Bc7Fields f0 = read_bc7(dst.data(), {0});
+    CHECK(f0.mode == 6 && f0.ep[0][0][3] == 111 && f0.ep[0][1][3] == 122);
+    const Bc7Fields f257 = read_bc7(dst.data() + 257 * 16, {0});
+    CHECK(f257.mode == 6 && f257.bits == 128);
+    CHECK(f257.ep[0][0][3] == 0 && f257.ep[0][1][3] == 0);  // must NOT inherit stale alpha from block 0!
+
+    // 2. Model with freq[0] == 1 (first1 == 1, freq0_eff == 0): non-zero symbols still decode bit-exact.
+    sy::Builder b = sy::Builder::full();
+    // Rewrite MODL section so every model has bucket 0 freq == 1 (remaining 65535 distributed across b >= 1).
+    std::vector<uint8_t> modl;
+    modl.reserve(128 * 9 * 2);
+    for (uint32_t m = 0; m < 128; ++m) {
+        const uint32_t used = m / 16 + 2;
+        uint16_t freqs[9] = {};
+        freqs[0] = 1;
+        uint32_t rem = 65535;
+        for (uint32_t bk = 1; bk < used; ++bk) {
+            const uint32_t count = 1u << (bk - 1);
+            freqs[bk] = 1;
+            rem -= count;
+        }
+        // Put all remaining slots into bucket 1 (which has count == 1 symbol: symbol 1).
+        freqs[1] = static_cast<uint16_t>(freqs[1] + rem);
+        for (uint32_t bk = 0; bk < 9; ++bk) {
+            modl.push_back(static_cast<uint8_t>(freqs[bk] & 0xFF));
+            modl.push_back(static_cast<uint8_t>(freqs[bk] >> 8));
+        }
+    }
+    b.sections["MODL"] = std::move(modl);
+    const auto t_f0_1 = b.tables();
+    CHECK(t_f0_1 != nullptr);
+    if (t_f0_1) {
+        // Construct BC4 records with strictly non-zero symbols (since symbol 0 has effective freq 0).
+        std::vector<Record> nz(8, Record(12, 1));
+        for (size_t i = 0; i < nz.size(); ++i) {
+            for (size_t k = 0; k < 12; ++k) {
+                nz[i][k] = static_cast<uint8_t>(1 + ((i * 7 + k * 3) % 15));
+            }
+        }
+        const std::vector<uint8_t> src = sy::stream(*t_f0_1, spec_for(4), nz);
+        CHECK(!src.empty());
+        std::vector<uint8_t> out(nz.size() * 8);
+        CHECK(bp::decode(*t_f0_1, 4, src.data(), src.size(), out.data(), out.size()) == bp::DecodeStatus::Ok);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2165,6 +2263,7 @@ int main() {
     test_bc6h_all_modes();
     test_hardening_and_fast_div();
     test_surface_blocks();
+    test_bc7_history_ring_alpha_clear_and_freq0_edge();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

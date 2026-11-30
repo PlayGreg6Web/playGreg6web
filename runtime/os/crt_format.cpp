@@ -49,13 +49,15 @@ public:
         out_ = &out;
         size_t i = 0;
         while (i < fmt_.size()) {
-            const CharT c = fmt_[i];
-            if (c != CharT('%')) {
-                out.push_back(c);
-                ++i;
-                continue;
+            const size_t pct = fmt_.find(CharT('%'), i);
+            if (pct == std::basic_string_view<CharT>::npos) {
+                out.append(fmt_.data() + i, fmt_.size() - i);
+                break;
             }
-            ++i;
+            if (pct > i) {
+                out.append(fmt_.data() + i, pct - i);
+            }
+            i = pct + 1;
             Spec spec;
             const Status parsed = parse(i, spec);
             if (parsed != Status::Ok) {
@@ -203,45 +205,63 @@ private:
     // --- output helpers ---------------------------------------------------
 
     void put_ascii(std::string_view text) {
-        for (char c : text) {
-            out_->push_back(static_cast<CharT>(static_cast<unsigned char>(c)));
+        if constexpr (sizeof(CharT) == 1) {
+            out_->append(text.data(), text.size());
+        } else {
+            const size_t base = out_->size();
+            out_->resize(base + text.size());
+            CharT* dst = out_->data() + base;
+            for (size_t i = 0; i < text.size(); ++i) {
+                dst[i] = static_cast<CharT>(static_cast<unsigned char>(text[i]));
+            }
         }
     }
 
     void pad(int count, char fill) {
-        for (int k = 0; k < count; ++k) {
-            out_->push_back(static_cast<CharT>(fill));
+        if (count > 0) {
+            out_->append(static_cast<size_t>(count), static_cast<CharT>(fill));
         }
     }
 
     // `prefix` (sign, 0x) + zero padding + `body`, justified in the field.
-    void emit_number(const Spec& spec, std::string_view prefix, std::string_view body, bool zero_pad) {
-        const int len = static_cast<int>(prefix.size() + body.size());
+    void emit_number(const Spec& spec, std::string_view prefix, std::string_view body, bool zero_pad,
+                     int extra_zeros = 0) {
+        const int len = static_cast<int>(prefix.size() + body.size()) + extra_zeros;
         const int fill = spec.width > len ? spec.width - len : 0;
         if (spec.left) {
             put_ascii(prefix);
+            pad(extra_zeros, '0');
             put_ascii(body);
             pad(fill, ' ');
         } else if (zero_pad) {
             put_ascii(prefix);
-            pad(fill, '0');
+            pad(fill + extra_zeros, '0');
             put_ascii(body);
         } else {
             pad(fill, ' ');
             put_ascii(prefix);
+            pad(extra_zeros, '0');
             put_ascii(body);
         }
     }
 
-    template <typename Text>
-    void emit_text(const Spec& spec, const Text& text) {
+    template <typename SrcChar>
+    void emit_text(const Spec& spec, std::basic_string_view<SrcChar> text) {
         const int len = static_cast<int>(text.size());
         const int fill = spec.width > len ? spec.width - len : 0;
         if (!spec.left) {
             pad(fill, ' ');
         }
-        for (auto u : text) {
-            out_->push_back(static_cast<CharT>(u));
+        if constexpr (sizeof(CharT) == sizeof(SrcChar)) {
+            out_->append(reinterpret_cast<const CharT*>(text.data()), text.size());
+        } else {
+            const size_t base = out_->size();
+            out_->resize(base + text.size());
+            CharT* dst = out_->data() + base;
+            for (size_t i = 0; i < text.size(); ++i) {
+                dst[i] = static_cast<CharT>(
+                    static_cast<std::make_unsigned_t<SrcChar>>(text[i]));
+            }
         }
         if (spec.left) {
             pad(fill, ' ');
@@ -334,36 +354,46 @@ private:
             negative = true;
             magnitude = 0 - magnitude;
         }
-        std::string digits;
+        char digits_buf[32];
+        size_t pos = sizeof(digits_buf);
         const char* alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
         for (uint64_t v = magnitude; v != 0; v /= base) {
-            digits.insert(digits.begin(), alphabet[v % base]);
+            digits_buf[--pos] = alphabet[v % base];
         }
+        size_t digit_count = sizeof(digits_buf) - pos;
+        int extra_zeros = 0;
         if (spec.precision >= 0) {
-            if (static_cast<int>(digits.size()) < spec.precision) {
-                digits.insert(0, static_cast<size_t>(spec.precision) - digits.size(), '0');
+            if (static_cast<int>(digit_count) < spec.precision) {
+                extra_zeros = spec.precision - static_cast<int>(digit_count);
             }
-        } else if (digits.empty()) {
-            digits = "0";
+        } else if (digit_count == 0) {
+            digits_buf[--pos] = '0';
+            digit_count = 1;
         }
-        std::string prefix;
+        char prefix_buf[4];
+        size_t prefix_len = 0;
         if (is_signed) {
             if (negative) {
-                prefix = "-";
+                prefix_buf[prefix_len++] = '-';
             } else if (spec.plus) {
-                prefix = "+";
+                prefix_buf[prefix_len++] = '+';
             } else if (spec.space) {
-                prefix = " ";
+                prefix_buf[prefix_len++] = ' ';
             }
         }
         if (spec.alt && magnitude != 0) {
             if (base == 16) {
-                prefix += upper ? "0X" : "0x";
-            } else if (base == 8 && (digits.empty() || digits[0] != '0')) {
-                digits.insert(digits.begin(), '0');
+                prefix_buf[prefix_len++] = '0';
+                prefix_buf[prefix_len++] = upper ? 'X' : 'x';
+            } else if (base == 8 && extra_zeros == 0 &&
+                       (digit_count == 0 || digits_buf[pos] != '0')) {
+                digits_buf[--pos] = '0';
+                ++digit_count;
             }
         }
-        emit_number(spec, prefix, digits, spec.zero && !spec.left && spec.precision < 0);
+        emit_number(spec, std::string_view(prefix_buf, prefix_len),
+                    std::string_view(digits_buf + pos, digit_count),
+                    spec.zero && !spec.left && spec.precision < 0, extra_zeros);
         return Status::Ok;
     }
 
@@ -372,9 +402,13 @@ private:
         if (!args_.next(raw)) {
             return Status::Unreadable;
         }
-        char digits[17];
-        std::snprintf(digits, sizeof(digits), "%016llX", static_cast<unsigned long long>(raw));
-        emit_number(spec, spec.alt ? "0X" : "", digits, false);
+        static constexpr char kHexUpper[17] = "0123456789ABCDEF";
+        char digits[16];
+        for (int i = 15; i >= 0; --i) {
+            digits[i] = kHexUpper[raw & 0xFu];
+            raw >>= 4;
+        }
+        emit_number(spec, spec.alt ? "0X" : "", std::string_view(digits, 16), false);
         return Status::Ok;
     }
 
@@ -383,20 +417,16 @@ private:
         if (!args_.next(raw)) {
             return Status::Unreadable;
         }
-        std::u16string unit;
-        if (wide_argument(spec)) {
-            unit.push_back(static_cast<char16_t>(raw & 0xFFFF));
-        } else {
-            unit.push_back(static_cast<char16_t>(raw & 0xFF));
-        }
+        const char16_t ch = wide_argument(spec) ? static_cast<char16_t>(raw & 0xFFFF)
+                                                : static_cast<char16_t>(raw & 0xFF);
         if constexpr (!kWideOutput) {
-            if (unit[0] > 0xFF) {
+            if (ch > 0xFF) {
                 return Status::Encoding;
             }
         }
         Spec text = spec;
         text.precision = -1;
-        emit_text(text, unit);
+        emit_text(text, std::u16string_view(&ch, 1));
         return Status::Ok;
     }
 
@@ -406,39 +436,42 @@ private:
             return Status::Unreadable;
         }
         const size_t max = spec.precision >= 0 ? static_cast<size_t>(spec.precision) : kMaxGuestString;
-        std::u16string units;
         if (wide_argument(spec)) {
+            std::u16string_view view;
             if (address == 0) {
-                units = u"(null)";
+                view = u"(null)";
             } else {
-                std::u16string ws;
-                if (!args_.wide(address, max, ws)) {
+                if (!args_.wide(address, max, wide_scratch_)) {
                     return Status::Unreadable;
                 }
-                units = std::move(ws);
+                view = wide_scratch_;
+            }
+            if (spec.precision >= 0 && view.size() > static_cast<size_t>(spec.precision)) {
+                view = view.substr(0, static_cast<size_t>(spec.precision));
             }
             if constexpr (!kWideOutput) {
-                for (char16_t u : units) {
+                for (char16_t u : view) {
                     if (u > 0xFF) {
                         return Status::Encoding;
                     }
                 }
             }
+            emit_text(spec, view);
+            return Status::Ok;
+        }
+        std::string_view view;
+        if (address == 0) {
+            view = "(null)";
         } else {
-            std::string s;
-            if (address == 0) {
-                s = "(null)";
-            } else if (!args_.narrow(address, max, s)) {
+            if (!args_.narrow(address, max, narrow_scratch_)) {
                 return Status::Unreadable;
             }
-            for (char c : s) {
-                units.push_back(static_cast<char16_t>(static_cast<unsigned char>(c)));
-            }
+            view = narrow_scratch_;
         }
-        if (spec.precision >= 0 && units.size() > static_cast<size_t>(spec.precision)) {
-            units.resize(static_cast<size_t>(spec.precision));
+        if (spec.precision >= 0 && view.size() > static_cast<size_t>(spec.precision)) {
+            view = view.substr(0, static_cast<size_t>(spec.precision));
         }
-        emit_text(spec, units);
+        emit_text(spec, view);
         return Status::Ok;
     }
 
@@ -451,66 +484,89 @@ private:
         std::memcpy(&value, &raw, sizeof(value));
         const bool upper = spec.conv == 'F' || spec.conv == 'E' || spec.conv == 'G' || spec.conv == 'A';
         const bool negative = (raw >> 63) != 0;
-        std::string prefix;
+        char prefix_buf[4];
+        size_t prefix_len = 0;
         if (negative) {
-            prefix = "-";
+            prefix_buf[prefix_len++] = '-';
         } else if (spec.plus) {
-            prefix = "+";
+            prefix_buf[prefix_len++] = '+';
         } else if (spec.space) {
-            prefix = " ";
+            prefix_buf[prefix_len++] = ' ';
         }
         if (std::isnan(value) || std::isinf(value)) {
-            std::string body;
+            std::string_view body;
             if (std::isinf(value)) {
-                body = "inf";
+                body = upper ? "INF" : "inf";
             } else {
                 const uint64_t payload = raw & 0x000FFFFFFFFFFFFFull;
                 const bool quiet = (payload & 0x0008000000000000ull) != 0;
                 if (!quiet) {
-                    body = "nan(snan)";
+                    body = upper ? "NAN(SNAN)" : "nan(snan)";
                 } else if (negative && payload == 0x0008000000000000ull) {
-                    body = "nan(ind)";  // the default NaN of invalid operations
+                    body = upper ? "NAN(IND)" : "nan(ind)";  // the default NaN of invalid operations
                 } else {
-                    body = "nan";
+                    body = upper ? "NAN" : "nan";
                 }
             }
-            if (upper) {
-                for (char& c : body) {
-                    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-                }
+            emit_number(spec, std::string_view(prefix_buf, prefix_len), body, false);
+            return Status::Ok;
+        }
+        if (spec.conv == 'a' || spec.conv == 'A') {
+            prefix_buf[prefix_len++] = '0';
+            prefix_buf[prefix_len++] = upper ? 'X' : 'x';
+            const std::string body = hex_float(std::fabs(value), spec, upper);
+            emit_number(spec, std::string_view(prefix_buf, prefix_len), body, spec.zero && !spec.left);
+            return Status::Ok;
+        }
+        // Finite values: C99 formatting of the magnitude (MSVC's UCRT is correctly rounded
+        // like the host libc); sign and padding are applied here.
+        char fmt[32];
+        size_t flen = 0;
+        fmt[flen++] = '%';
+        if (spec.alt) {
+            fmt[flen++] = '#';
+        }
+        fmt[flen++] = '.';
+        {
+            unsigned prec = static_cast<unsigned>(spec.precision >= 0 ? spec.precision : 6);
+            char tmp[16];
+            size_t t = 0;
+            do {
+                tmp[t++] = static_cast<char>('0' + (prec % 10u));
+                prec /= 10u;
+            } while (prec != 0);
+            while (t > 0 && flen + 2 < sizeof(fmt)) {
+                fmt[flen++] = tmp[--t];
             }
-            emit_number(spec, prefix, body, false);
+        }
+        fmt[flen++] = spec.conv;
+        fmt[flen] = '\0';
+
+        const double magnitude = std::fabs(value);
+        char stack_buf[128];
+        const int n = std::snprintf(stack_buf, sizeof(stack_buf), fmt, magnitude);
+        if (n < 0) {
+            return Status::InvalidFormat;
+        }
+        const bool legacy_exp = (options_ & kLegacyThreeDigitExponents) != 0;
+        if (!legacy_exp && static_cast<size_t>(n) < sizeof(stack_buf)) {
+            emit_number(spec, std::string_view(prefix_buf, prefix_len),
+                        std::string_view(stack_buf, static_cast<size_t>(n)),
+                        spec.zero && !spec.left);
             return Status::Ok;
         }
         std::string body;
-        if (spec.conv == 'a' || spec.conv == 'A') {
-            body = hex_float(std::fabs(value), spec, upper);
+        if (static_cast<size_t>(n) < sizeof(stack_buf)) {
+            body.assign(stack_buf, static_cast<size_t>(n));
         } else {
-            // Finite values: C99 formatting of the magnitude (MSVC's UCRT is correctly rounded
-            // like the host libc); sign and padding are applied here.
-            std::string fmt = "%";
-            if (spec.alt) {
-                fmt += '#';
-            }
-            fmt += '.';
-            fmt += std::to_string(spec.precision >= 0 ? spec.precision : 6);
-            fmt += spec.conv;
-            const double magnitude = std::fabs(value);
-            const int n = std::snprintf(nullptr, 0, fmt.c_str(), magnitude);
-            if (n < 0) {
-                return Status::InvalidFormat;
-            }
             body.resize(static_cast<size_t>(n) + 1);
-            std::snprintf(body.data(), body.size(), fmt.c_str(), magnitude);
+            std::snprintf(body.data(), body.size(), fmt, magnitude);
             body.resize(static_cast<size_t>(n));
-            if ((options_ & kLegacyThreeDigitExponents) != 0) {
-                widen_exponent(body);
-            }
         }
-        if (spec.conv == 'a' || spec.conv == 'A') {
-            prefix += upper ? "0X" : "0x";
+        if (legacy_exp) {
+            widen_exponent(body);
         }
-        emit_number(spec, prefix, body, spec.zero && !spec.left);
+        emit_number(spec, std::string_view(prefix_buf, prefix_len), body, spec.zero && !spec.left);
         return Status::Ok;
     }
 
@@ -572,6 +628,8 @@ private:
     uint64_t options_;
     ArgSource& args_;
     std::basic_string<CharT>* out_ = nullptr;
+    std::string narrow_scratch_;
+    std::u16string wide_scratch_;
 };
 
 // ---------------------------------------------------------------------------
@@ -583,24 +641,59 @@ bool read_guest_units(uint64_t address, size_t max, Out& out) {
     namespace gcom = playgta6::guest::com;
     out.clear();
     uint64_t va = address;
-    Unit host[0x1000 / sizeof(Unit) + 1];
     while (out.size() < max) {
-        // Read up to the end of the current 4 KiB page at a time. A checked copy, not a writable
-        // host pointer: formats and strings often live in read-only image sections (.rdata).
+        if (va == 0) {
+            return false;
+        }
+        // Scan up to the end of the current 4 KiB page directly through GuestRangeView (holds
+        // the arena lock without copying an entire 4 KiB page for a short string or format).
         const uint64_t page_left = 0x1000 - (va & 0xFFF);
         size_t units = static_cast<size_t>(page_left / sizeof(Unit));
         if (units == 0) {
-            units = 1;
-        }
-        units = std::min(units, max - out.size());
-        if (va == 0 || !gcom::read_guest(va, host, units * sizeof(Unit))) {
-            return false;
-        }
-        for (size_t k = 0; k < units; ++k) {
-            if (host[k] == 0) {
+            Unit u = 0;
+            if (!gcom::read_guest(va, &u, sizeof(u))) {
+                return false;
+            }
+            if (u == 0) {
                 return true;
             }
-            out.push_back(static_cast<typename Out::value_type>(host[k]));
+            out.push_back(static_cast<typename Out::value_type>(u));
+            va += sizeof(Unit);
+            continue;
+        }
+        units = std::min(units, max - out.size());
+        gcom::GuestRangeView view(va, units * sizeof(Unit));
+        const uint8_t* ptr = view.data();
+        if (ptr == nullptr) {
+            return false;
+        }
+        if constexpr (sizeof(Unit) == 1) {
+            const void* nul = std::memchr(ptr, 0, units);
+            const size_t take = nul != nullptr
+                                    ? static_cast<size_t>(static_cast<const uint8_t*>(nul) - ptr)
+                                    : units;
+            out.append(reinterpret_cast<const typename Out::value_type*>(ptr), take);
+            if (nul != nullptr) {
+                return true;
+            }
+        } else {
+            size_t take = 0;
+            while (take < units) {
+                Unit u = 0;
+                std::memcpy(&u, ptr + take * sizeof(Unit), sizeof(Unit));
+                if (u == 0) {
+                    break;
+                }
+                ++take;
+            }
+            if (take > 0) {
+                const size_t prev = out.size();
+                out.resize(prev + take);
+                std::memcpy(out.data() + prev, ptr, take * sizeof(Unit));
+            }
+            if (take < units) {
+                return true;
+            }
         }
         va += units * sizeof(Unit);
     }
@@ -756,21 +849,33 @@ bool read_format(uint64_t va, std::basic_string<Unit>& out) {
     }
 }
 
+template <typename Unit>
+void shrink_scratch_if_large(std::basic_string<Unit>& s) {
+    constexpr size_t kMaxRetainedUnits = 4096;
+    if (s.capacity() > kMaxRetainedUnits) {
+        std::basic_string<Unit>().swap(s);
+    } else {
+        s.clear();
+    }
+}
+
 // Formats into `text`; on failure sets errno and returns false.
 template <typename Unit>
 bool format_from_guest(uint64_t options, uint64_t format_va, uint64_t va_list, std::basic_string<Unit>& text) {
-    std::basic_string<Unit> format;
-    if (!read_format(format_va, format)) {
+    thread_local std::basic_string<Unit> t_format;
+    if (!read_format(format_va, t_format)) {
+        shrink_scratch_if_large(t_format);
         set_errno(PG6_CRT_EINVAL);
         return false;
     }
     cf::GuestArgSource args(va_list);
     cf::Status status;
     if constexpr (sizeof(Unit) == 1) {
-        status = cf::format_narrow(format, options, args, text);
+        status = cf::format_narrow(t_format, options, args, text);
     } else {
-        status = cf::format_wide(format, options, args, text);
+        status = cf::format_wide(t_format, options, args, text);
     }
+    shrink_scratch_if_large(t_format);
     if (status != cf::Status::Ok) {
         set_errno(status == cf::Status::Encoding ? PG6_CRT_EILSEQ : PG6_CRT_EINVAL);
         return false;
@@ -798,6 +903,15 @@ int32_t apply_store(const cf::Store& store, uint64_t buffer, const std::basic_st
         gcom::write_guest(buffer, &zero, sizeof(zero));
         return store.result;
     }
+    if (store.terminate && store.units == text.size()) {
+        // Common non-truncated case: text.c_str() already ends with NUL, so write payload + NUL
+        // in one guest write / arena lock acquisition.
+        if (!gcom::write_guest(buffer, text.c_str(), (store.units + 1) * sizeof(Unit))) {
+            set_errno(PG6_CRT_EINVAL);
+            return -1;
+        }
+        return store.result;
+    }
     if (store.units > 0 && !gcom::write_guest(buffer, text.data(), store.units * sizeof(Unit))) {
         set_errno(PG6_CRT_EINVAL);
         return -1;
@@ -815,12 +929,16 @@ int32_t apply_store(const cf::Store& store, uint64_t buffer, const std::basic_st
 template <typename Unit>
 int32_t vsprintf_impl(uint64_t options, uint64_t buffer, uint64_t count, uint64_t format, uint64_t /*locale*/,
                       uint64_t va_list) {
-    std::basic_string<Unit> text;
-    if (!format_from_guest<Unit>(options, format, va_list, text)) {
+    thread_local std::basic_string<Unit> t_text;
+    if (!format_from_guest<Unit>(options, format, va_list, t_text)) {
+        shrink_scratch_if_large(t_text);
         clear_buffer<Unit>(buffer, count);
         return -1;
     }
-    return apply_store(cf::sprintf_store(text.size(), buffer != 0, count, options), buffer, text);
+    const int32_t rc =
+        apply_store(cf::sprintf_store(t_text.size(), buffer != 0, count, options), buffer, t_text);
+    shrink_scratch_if_large(t_text);
+    return rc;
 }
 
 template <typename Unit>
@@ -830,12 +948,15 @@ int32_t vsprintf_s_impl(uint64_t options, uint64_t buffer, uint64_t count, uint6
         set_errno(PG6_CRT_EINVAL);
         return -1;
     }
-    std::basic_string<Unit> text;
-    if (!format_from_guest<Unit>(options, format, va_list, text)) {
+    thread_local std::basic_string<Unit> t_text;
+    if (!format_from_guest<Unit>(options, format, va_list, t_text)) {
+        shrink_scratch_if_large(t_text);
         clear_buffer<Unit>(buffer, count);
         return -1;
     }
-    return apply_store(cf::sprintf_s_store(text.size(), true, count), buffer, text);
+    const int32_t rc = apply_store(cf::sprintf_s_store(t_text.size(), true, count), buffer, t_text);
+    shrink_scratch_if_large(t_text);
+    return rc;
 }
 
 int32_t vsprintf_narrow(uint64_t o, uint64_t b, uint64_t c, uint64_t f, uint64_t l, uint64_t v) {

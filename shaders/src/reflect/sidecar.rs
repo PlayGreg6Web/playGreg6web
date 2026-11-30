@@ -15,7 +15,7 @@ use super::bindless::{
     BindlessArrayStrideSpec, BindlessHeapKind, BindlessStrideViolation, infer_resource_heap_kind,
     validate_bindless_array_strides, validate_bindless_binding_strides,
 };
-use super::manifest::{hash_keyed, write_object};
+use super::manifest::write_hash_object;
 
 /// Stage-reflection sidecar schema identifier (`runtime/gpu/stage_reflection.h`).
 pub const STAGE_REFLECTION_SCHEMA: &str = "playgta6-stage-reflection";
@@ -521,7 +521,6 @@ impl StageReflectionSidecar {
 
             let mut sidecar_bindings = Vec::with_capacity(input.bindings.len());
             let mut stage_skipped = false;
-            let mut stage_unresolved_count = 0usize;
 
             for b in input.bindings {
                 let Some(kind) = SidecarBindingKind::from_wgsl_kind(b.kind) else {
@@ -540,7 +539,6 @@ impl StageReflectionSidecar {
                             stage_skipped = true;
                             break;
                         }
-                        stage_unresolved_count += 1;
                         SidecarBindingSource::Unresolved {
                             reason: options.unresolved_reason.clone(),
                         }
@@ -567,7 +565,9 @@ impl StageReflectionSidecar {
                 continue;
             }
 
-            sidecar_bindings.sort_by_key(|b| (b.group, b.binding));
+            if !sidecar_bindings.is_sorted_by_key(|b| (b.group, b.binding)) {
+                sidecar_bindings.sort_by_key(|b| (b.group, b.binding));
+            }
             let entry = SidecarStageEntry {
                 hash: input.hash,
                 stage: input.stage,
@@ -590,13 +590,10 @@ impl StageReflectionSidecar {
                 mesh_output: input.mesh_output,
                 rt_arena: input.rt_arena,
             };
-            if stage_unresolved_count > 0 {
-                sidecar.census.stages_with_unresolved += 1;
-                sidecar.census.unresolved_bindings += stage_unresolved_count;
-            }
-            sidecar.insert_stage_internal(entry);
+            sidecar.stages.insert(entry.hash, entry);
         }
 
+        sidecar.recompute_counts_from_stages();
         sidecar.stride_violations.sort();
         sidecar.stride_violations.dedup();
         sidecar.version = sidecar.required_version();
@@ -610,14 +607,6 @@ impl StageReflectionSidecar {
         self.stages.insert(entry.hash, entry);
         self.recompute_counts_from_stages();
         self.version = self.required_version();
-    }
-
-    fn insert_stage_internal(&mut self, entry: SidecarStageEntry) {
-        if self.stages.insert(entry.hash, entry).is_none() {
-            self.recompute_counts_from_stages();
-        } else {
-            self.recompute_counts_from_stages();
-        }
     }
 
     fn recompute_counts_from_stages(&mut self) {
@@ -822,12 +811,12 @@ impl StageReflectionSidecar {
     /// `tools/stage_reflection_sidecar.py`.
     pub fn render_json(&self) -> String {
         let ver = self.version.max(self.required_version());
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.stages.len().saturating_mul(256).saturating_add(96));
         out.push_str("{\n");
         let _ = writeln!(out, "  \"schema\": \"{STAGE_REFLECTION_SCHEMA}\",");
         let _ = writeln!(out, "  \"version\": {ver},");
         out.push_str("  \"stages\": ");
-        write_object(&mut out, "  ", &hash_keyed(&self.stages), |out, entry| {
+        write_hash_object(&mut out, "  ", &self.stages, |out, entry| {
             out.push_str("{\n");
             let _ = writeln!(out, "      \"stage\": \"{}\",", entry.stage.as_str());
             if entry.bindings.is_empty() {

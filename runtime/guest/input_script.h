@@ -44,6 +44,11 @@
 // present) or `presents` (presents so far); op ==, !=, >=, <=, >, <; `==` and `!=` take
 // alternatives separated by `|` (draws_per_frame==33|50: either). <dur> is `500ms`, `2s`, `1.5s`
 // or plain milliseconds. Without wait/repeat steps the script plays exactly as before.
+//
+// Together with --host-input (docs/PLAY_LOCALLY.md) the script drives the title first and the real
+// keyboard/pad takes over for the rest of the run, at whichever comes first: the script finished, or
+// the first real host key/pad event (the script then releases what it holds and stops). One-way, once
+// per run: see InputHandover.
 
 #include <atomic>
 #include <cstdint>
@@ -133,6 +138,28 @@ bool parse_input_script_or_preset(const std::string& name_or_text,
                                   std::vector<InputScriptEvent>& out,
                                   std::string& error);
 
+// The script -> host input handover rule (--input-script together with --host-input). The harness
+// feeds the title from the script's InputState until the handover, then from the host source's.
+// engage() latches the first reason, so the switch (and its log line) happens once.
+enum class HandoverReason : uint8_t { None, ScriptFinished, HostInput };
+
+// True when a real host reading (pad merged with keyboard, already focus-gated) shows deliberate
+// input: any button, a stick or trigger past a deadzone that stick drift does not reach.
+bool host_input_active(const playgta6::InputState& host);
+
+class InputHandover {
+public:
+    // Returns true only for the call that switched to host input.
+    bool engage(HandoverReason reason);
+    bool host_active() const { return reason_.load() != static_cast<uint8_t>(HandoverReason::None); }
+    HandoverReason reason() const { return static_cast<HandoverReason>(reason_.load()); }
+    // The log line for a reason ("input: script finished, host input active").
+    static const char* message(HandoverReason reason);
+
+private:
+    std::atomic<uint8_t> reason_{static_cast<uint8_t>(HandoverReason::None)};
+};
+
 // Plays events into `state` on its own thread. Each event writes its buttons, then clears them
 // after its hold time. stop() (or destruction) ends playback early.
 class InputScriptPlayer {
@@ -153,6 +180,10 @@ public:
     // Optional cooperative yield probe: when it returns true (live user input detected),
     // playback immediately releases any held scripted buttons/axes and stops cleanly.
     void set_live_yield_probe(std::function<bool()> probe) { live_yield_probe_ = std::move(probe); }
+    // Called once on the player thread when playback ends by itself: `yielded` false = the script
+    // finished, true = live_yield_probe fired. Not called after stop(). The harness switches the title
+    // to host input here (InputHandover).
+    void set_on_done(std::function<void(bool yielded)> on_done) { on_done_ = std::move(on_done); }
     // Log presses and wait results to stderr ("[input] <ms> ms: ...").
     void set_log(bool log) { log_ = log; }
 
@@ -178,6 +209,7 @@ private:
     std::function<void()> on_capture_;
     std::function<void()> on_write_;
     std::function<bool()> live_yield_probe_;
+    std::function<void(bool)> on_done_;
     uint64_t min_hold_ms_ = 0;
     bool log_ = false;
     std::atomic<uint64_t> waits_done_{0};

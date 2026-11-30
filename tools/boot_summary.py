@@ -245,11 +245,18 @@ def drops_top(report: dict[str, Any], n: int = 5) -> list[tuple[str, int]]:
     return sorted(items, key=lambda kv: -kv[1])[:n]
 
 
+# fault_record kinds written when a run bound or a stop request ends the boot (runtime/guest/boot.cpp
+# stop_on_limit): intentional stops, not guest faults.
+LIMIT_KINDS = ("stop_requested", "dispatch_limit", "wall_time_limit")
+
+
 def _ending(report: dict[str, Any], syms: "gs.PeSymbols | None", hard_stops: str | None) -> list[str]:
     out: list[str] = []
     status = report.get("status")
     rec = fault_info(report)
-    if rec is not None:
+    if rec is not None and rec.get("kind") in LIMIT_KINDS:
+        out.append(f"ended: stopped at limit ({rec['kind']}, status {status}), at {_dur(rec.get('elapsed_ms'))}, no fault")
+    elif rec is not None:
         def named(v: Any) -> str:
             try:
                 a = int(v, 16)

@@ -41,24 +41,16 @@ std::string reasons_json(const DropTable::Counts& c) {
 }
 }  // namespace
 
-std::vector<std::pair<uint64_t, DropTable::Counts>> DropTable::sorted() const {
-    std::vector<std::pair<uint64_t, Counts>> v;
-    {
-        std::lock_guard<std::mutex> lock(mu_);
-        v.assign(map_.begin(), map_.end());
-    }
-    std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-        const uint64_t ta = a.second.total(), tb = b.second.total();
-        return ta != tb ? ta > tb : a.first < b.first;
-    });
-    return v;
+std::vector<std::pair<uint64_t, BoundedHashCounts<DropTable::kReasons>::Entry>> DropTable::sorted() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return map_.sorted();
 }
 
 std::string DropTable::by_program_json() const {
     std::string o = "{";
     bool first = true;
     for (const auto& e : sorted()) {
-        o += std::string(first ? "" : ", ") + "\"" + hex16(e.first) + "\": " + std::to_string(e.second.total());
+        o += std::string(first ? "" : ", ") + "\"" + hex16(e.first) + "\": " + std::to_string(e.second.counts.total());
         first = false;
     }
     return o + "}";
@@ -66,21 +58,24 @@ std::string DropTable::by_program_json() const {
 
 std::string DropTable::detail_json() const {
     Counts other;
+    uint64_t evicted = 0;
     std::string phases;
     {
         std::lock_guard<std::mutex> lock(mu_);
-        other = other_;
+        other = map_.other();
+        evicted = map_.evictions();
         phases = phases_.json(&reason_name_idx);
     }
     std::string o = "{\"tracked\": " + std::to_string(tracked()) + ", \"max_hashes\": " + std::to_string(kMaxHashes) +
-                    ", \"other\": {\"draws\": " + std::to_string(sum(other.draws)) +
+                    ", \"evicted\": " + std::to_string(evicted) + ", \"other\": {\"draws\": " + std::to_string(sum(other.draws)) +
                     ", \"dispatches\": " + std::to_string(sum(other.dispatches)) +
                     ", \"reasons\": " + reasons_json(other) + "}, \"entries\": [";
     bool first = true;
     for (const auto& e : sorted()) {
         o += std::string(first ? "" : ", ") + "{\"hash\": \"" + hex16(e.first) + "\", \"draws\": " +
-             std::to_string(sum(e.second.draws)) + ", \"dispatches\": " + std::to_string(sum(e.second.dispatches)) +
-             ", \"reasons\": " + reasons_json(e.second) + "}";
+             std::to_string(sum(e.second.counts.draws)) + ", \"dispatches\": " +
+             std::to_string(sum(e.second.counts.dispatches)) + ", \"reasons\": " + reasons_json(e.second.counts) +
+             (e.second.floor ? ", \"undercount_max\": " + std::to_string(e.second.floor) : std::string()) + "}";
         first = false;
     }
     return o + "], \"phases\": " + phases + "}";

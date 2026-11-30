@@ -33,7 +33,9 @@ importable library and as a CLI:
 from __future__ import annotations
 
 import argparse
+import codecs
 import hashlib
+import importlib
 import io
 import json
 import os
@@ -45,6 +47,20 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, BinaryIO, Mapping, Sequence
+
+
+def _import_wgpk_io() -> Any:
+    try:
+        return importlib.import_module("wgpk_io")
+    except ModuleNotFoundError:
+        tools_dir = str(Path(__file__).resolve().parent)
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        return importlib.import_module("wgpk_io")
+
+
+_wgpk_io = _import_wgpk_io()
+_HEX_DIGITS_RE = re.compile(r"^[0-9a-fA-F]{1,16}$")
 
 # ---------------------------------------------------------------------------
 # WGPK binary format constants (matching shaders/src/pack.rs byte-for-byte)
@@ -224,8 +240,8 @@ def normalize_shader_hash(value: int | str) -> int:
         return value
     if isinstance(value, str):
         trimmed = value.strip()
-        raw_hex = trimmed[2:] if trimmed.lower().startswith("0x") else trimmed
-        if not raw_hex or len(raw_hex) > 16 or not re.fullmatch(r"[0-9a-fA-F]+", raw_hex):
+        raw_hex = trimmed[2:] if trimmed.startswith(("0x", "0X")) else trimmed
+        if not raw_hex or len(raw_hex) > 16 or _HEX_DIGITS_RE.match(raw_hex) is None:
             raise ValueError(f"invalid hex shader hash: {value!r}")
         return int(raw_hex, 16)
     raise TypeError(f"shader hash must be int or hex str, got {type(value).__name__}")
@@ -891,52 +907,82 @@ _CONST_INT_RE = re.compile(
 _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _WS_RE = re.compile(r"\s+")
 _INT_LITERAL_RE = re.compile(r"^([+-]?)(0[xX][0-9a-fA-F]+|\d+)[uUiI]?$")
+_WGSL_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_WGSL_COMMENT_EDGE_RE = re.compile(r"//[^\n]*|/\*|\*/")
+_WGSL_BLOCK_EDGE_RE = re.compile(r"/\*|\*/")
+_NON_NL_RE = re.compile(r"[^\n]+")
+_BALANCED_DELIM_RE: dict[str, re.Pattern[str]] = {
+    "(": re.compile(r"[()]"),
+    "{": re.compile(r"[{}]"),
+    "<": re.compile(r"[<>]"),
+    "[": re.compile(r"[\[\]]"),
+}
+_FN_SIG_DELIM_RE = re.compile(r"[(){};]")
+_VAR_TYPE_DELIM_RE = re.compile(r"[<>()\[\]=;]")
+_VAR_TERM_DELIM_RE = re.compile(r"[()\[\]{};]")
+_DECL_TERM_RE = re.compile(r"[{;]")
+
+
+def _spaces_preserving_newlines(span: str) -> str:
+    if "\n" not in span:
+        return " " * len(span)
+    return _NON_NL_RE.sub(lambda m: " " * (m.end() - m.start()), span)
 
 
 def strip_wgsl_comments(source: str) -> str:
     """Strip WGSL `//` line comments and nested `/* ... */` block comments."""
+    if "/" not in source:
+        return source
+    if "/*" not in source:
+        if "//" not in source:
+            return source
+        return _WGSL_LINE_COMMENT_RE.sub(lambda m: " " * (m.end() - m.start()), source)
+
     out: list[str] = []
-    i = 0
+    pos = 0
     n = len(source)
     block_depth = 0
+    block_start = 0
+    edge_search = _WGSL_COMMENT_EDGE_RE.search
+    block_search = _WGSL_BLOCK_EDGE_RE.search
 
-    while i < n:
-        ch = source[i]
-        nxt = source[i + 1] if i + 1 < n else ""
-
+    while pos < n:
         if block_depth > 0:
-            if ch == "/" and nxt == "*":
+            m = block_search(source, pos)
+            if m is None:
+                out.append(_spaces_preserving_newlines(source[block_start:]))
+                pos = n
+                break
+            if m.group(0) == "/*":
                 block_depth += 1
-                out.append("  ")
-                i += 2
-            elif ch == "*" and nxt == "/":
-                block_depth -= 1
-                out.append("  ")
-                i += 2
-            elif ch == "\n":
-                out.append("\n")
-                i += 1
             else:
-                out.append(" ")
-                i += 1
+                block_depth -= 1
+                if block_depth == 0:
+                    out.append(_spaces_preserving_newlines(source[block_start : m.end()]))
+            pos = m.end()
             continue
 
-        if ch == "/" and nxt == "/":
-            out.append("  ")
-            i += 2
-            while i < n and source[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-
-        if ch == "/" and nxt == "*":
+        m = edge_search(source, pos)
+        if m is None:
+            out.append(source[pos:])
+            break
+        tok = m.group(0)
+        start = m.start()
+        if tok == "/*":
+            if start > pos:
+                out.append(source[pos:start])
             block_depth = 1
-            out.append("  ")
-            i += 2
-            continue
-
-        out.append(ch)
-        i += 1
+            block_start = start
+            pos = m.end()
+        elif tok == "*/":
+            # Stray `*/` outside a block comment is preserved verbatim.
+            out.append(source[pos : m.end()])
+            pos = m.end()
+        else:
+            if start > pos:
+                out.append(source[pos:start])
+            out.append(" " * (m.end() - start))
+            pos = m.end()
 
     return "".join(out)
 
@@ -968,6 +1014,22 @@ def _consume_balanced(text: str, pos: int, open_ch: str, close_ch: str) -> tuple
         return "", pos
     depth = 1
     start = pos + 1
+    pat = _BALANCED_DELIM_RE.get(open_ch)
+    if pat is not None and (
+        (open_ch == "{" and close_ch == "}")
+        or (open_ch == "(" and close_ch == ")")
+        or (open_ch == "<" and close_ch == ">")
+        or (open_ch == "[" and close_ch == "]")
+    ):
+        for m in pat.finditer(text, start):
+            if m.group(0) == open_ch:
+                depth += 1
+            else:
+                depth -= 1
+                if depth == 0:
+                    return text[start : m.start()], m.end()
+        return text[start:], n
+
     i = start
     while i < n and depth > 0:
         ch = text[i]
@@ -1160,22 +1222,24 @@ def _scan_module_declarations(
 
             # Skip function signature up to `{` (or `;` on malformed snippets), then skip body.
             paren_depth = 0
-            while pos < n:
-                c = code[pos]
+            found_body = False
+            for m in _FN_SIG_DELIM_RE.finditer(code, pos):
+                c = m.group(0)
                 if c == "(":
                     paren_depth += 1
-                    pos += 1
                 elif c == ")":
-                    paren_depth = max(0, paren_depth - 1)
-                    pos += 1
+                    if paren_depth > 0:
+                        paren_depth -= 1
                 elif c == "{" and paren_depth == 0:
-                    _, pos = _consume_balanced(code, pos, "{", "}")
+                    _, pos = _consume_balanced(code, m.start(), "{", "}")
+                    found_body = True
                     break
                 elif c == ";" and paren_depth == 0:
-                    pos += 1
+                    pos = m.end()
+                    found_body = True
                     break
-                else:
-                    pos += 1
+            if not found_body:
+                pos = n
             continue
 
         if keyword == "var":
@@ -1207,49 +1271,62 @@ def _scan_module_declarations(
                 angle = 0
                 paren = 0
                 bracket = 0
-                while pos < n:
-                    c = code[pos]
+                found_type_end = False
+                for m in _VAR_TYPE_DELIM_RE.finditer(code, pos):
+                    c = m.group(0)
                     if c == "<":
                         angle += 1
                     elif c == ">":
-                        angle = max(0, angle - 1)
+                        if angle > 0:
+                            angle -= 1
                     elif c == "(":
                         paren += 1
                     elif c == ")":
-                        paren = max(0, paren - 1)
+                        if paren > 0:
+                            paren -= 1
                     elif c == "[":
                         bracket += 1
                     elif c == "]":
-                        bracket = max(0, bracket - 1)
-                    elif c in ("=", ";") and angle == 0 and paren == 0 and bracket == 0:
+                        if bracket > 0:
+                            bracket -= 1
+                    elif angle == 0 and paren == 0 and bracket == 0:
+                        pos = m.start()
+                        found_type_end = True
                         break
-                    pos += 1
-                type_expr = re.sub(r"\s+", " ", code[type_start:pos]).strip()
+                if not found_type_end:
+                    pos = n
+                type_expr = _WS_RE.sub(" ", code[type_start:pos]).strip()
 
             # Advance to statement terminator `;`.
             paren = 0
             bracket = 0
             while pos < n:
-                c = code[pos]
+                m = _VAR_TERM_DELIM_RE.search(code, pos)
+                if m is None:
+                    pos = n
+                    break
+                c = m.group(0)
                 if c == "(":
                     paren += 1
-                    pos += 1
+                    pos = m.end()
                 elif c == ")":
-                    paren = max(0, paren - 1)
-                    pos += 1
+                    if paren > 0:
+                        paren -= 1
+                    pos = m.end()
                 elif c == "[":
                     bracket += 1
-                    pos += 1
+                    pos = m.end()
                 elif c == "]":
-                    bracket = max(0, bracket - 1)
-                    pos += 1
+                    if bracket > 0:
+                        bracket -= 1
+                    pos = m.end()
                 elif c == "{":
-                    _, pos = _consume_balanced(code, pos, "{", "}")
+                    _, pos = _consume_balanced(code, m.start(), "{", "}")
                 elif c == ";" and paren == 0 and bracket == 0:
-                    pos += 1
+                    pos = m.end()
                     break
                 else:
-                    pos += 1
+                    pos = m.end()
 
             group_val: int | None = None
             binding_val: int | None = None
@@ -1278,16 +1355,13 @@ def _scan_module_declarations(
         # Clear pending_attrs only when we finish a declaration block or statement.
         if keyword in ("struct", "alias", "const", "override", "enable", "requires", "diagnostic", "const_assert"):
             pending_attrs.clear()
-            while pos < n:
-                c = code[pos]
-                if c == "{":
-                    _, pos = _consume_balanced(code, pos, "{", "}")
-                    # Optional trailing semicolon after struct is consumed on next loop iteration.
-                    break
-                if c == ";":
-                    pos += 1
-                    break
-                pos += 1
+            m = _DECL_TERM_RE.search(code, pos)
+            if m is None:
+                pos = n
+            elif m.group(0) == "{":
+                _, pos = _consume_balanced(code, m.start(), "{", "}")
+            else:
+                pos = m.end()
             continue
 
     return entry_points, bindings
@@ -1299,11 +1373,12 @@ def analyze_wgsl(
     *,
     limits: WebGpuLimits | None = None,
     pack_stage: str | None = None,
+    _wgsl_bytes: int | None = None,
 ) -> ShaderAudit:
     """Statically analyze a WGSL source string for stages, bindings, features, and WebGPU limits."""
     active_limits = limits if limits is not None else DEFAULT_WEBGPU_LIMITS
     normalized_hash = normalize_shader_hash(shader_hash)
-    wgsl_bytes = len(source.encode("utf-8"))
+    wgsl_bytes = _wgsl_bytes if _wgsl_bytes is not None else len(source.encode("utf-8"))
 
     stripped = strip_wgsl_comments(source)
 
@@ -1814,43 +1889,46 @@ def _parse_wgpk_toc_stream(stream: BinaryIO, total_len: int) -> WgpkToc:
             offset=PACK_HEADER_BYTES,
         )
 
-    table_buf = _read_exact(stream, table_bytes)
-    if len(table_buf) < table_bytes:
-        raise WgpkParseError(
-            f"WGPK entry table truncated: read {len(table_buf)} of {table_bytes} bytes",
-            code="truncated_table",
-            offset=PACK_HEADER_BYTES,
-        )
-
     entries: list[WgpkTocEntry] = []
     non_empty_ranges: list[tuple[int, int, int]] = []
-    for idx in range(entry_count):
-        rec_off = idx * entry_bytes
-        shader_hash, stage_raw, _reserved, offset, length = _unpack_entry(version, table_buf, rec_off)
-        try:
-            stage = ShaderStage(stage_raw)
-        except ValueError as exc:
-            raise WgpkParseError(
-                f"invalid shader stage value {stage_raw} at entry {idx}",
-                code="invalid_stage",
-                entry_index=idx,
-                offset=PACK_HEADER_BYTES + rec_off + 8,
-            ) from exc
+    entries_append = entries.append
+    ranges_append = non_empty_ranges.append
+    stage_by_code = {1: ShaderStage.VERTEX, 2: ShaderStage.FRAGMENT, 3: ShaderStage.COMPUTE}
+    try:
+        for idx, shader_hash, stage_raw, offset, length in _wgpk_io.iter_toc_chunks(
+            stream, version, entry_count
+        ):
+            stage = stage_by_code.get(stage_raw)
+            if stage is None:
+                rec_off = idx * entry_bytes
+                raise WgpkParseError(
+                    f"invalid shader stage value {stage_raw} at entry {idx}",
+                    code="invalid_stage",
+                    entry_index=idx,
+                    offset=PACK_HEADER_BYTES + rec_off + 8,
+                )
 
-        end = offset + length
-        if offset < data_start or offset > max_addr or end > max_addr or end > total_len:
-            raise WgpkParseError(
-                f"entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
-                f"(valid payload range: [{data_start}..{min(total_len, max_addr)}])",
-                code="out_of_bounds",
-                entry_index=idx,
-                offset=PACK_HEADER_BYTES + rec_off + 12,
+            end = offset + length
+            if offset < data_start or offset > max_addr or end > max_addr or end > total_len:
+                rec_off = idx * entry_bytes
+                raise WgpkParseError(
+                    f"entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
+                    f"(valid payload range: [{data_start}..{min(total_len, max_addr)}])",
+                    code="out_of_bounds",
+                    entry_index=idx,
+                    offset=PACK_HEADER_BYTES + rec_off + 12,
+                )
+            if length > 0:
+                ranges_append((offset, end, idx))
+            entries_append(
+                WgpkTocEntry(hash=shader_hash, stage=stage, offset=offset, length=length)
             )
-        if length > 0:
-            non_empty_ranges.append((offset, end, idx))
-        entries.append(
-            WgpkTocEntry(hash=shader_hash, stage=stage, offset=offset, length=length)
-        )
+    except EOFError as exc:
+        raise WgpkParseError(
+            f"WGPK entry table truncated: {exc}",
+            code="truncated_table",
+            offset=PACK_HEADER_BYTES,
+        ) from exc
 
     if len(non_empty_ranges) > 1:
         non_empty_ranges.sort(key=lambda item: (item[0], item[1]))
@@ -1893,42 +1971,74 @@ def _inspect_wgpk_stream(
         {} if collect_digests else None
     )
 
+    stream_pos = PACK_HEADER_BYTES + toc.entry_count * _entry_bytes(toc.version)
+    max_reusable_len = 8 * 1024 * 1024
+    reusable_buf = bytearray(min(max_reusable_len, max((e.length for e in toc.entries if e.length <= max_reusable_len), default=0)))
+    reusable_mv = memoryview(reusable_buf)
+    empty_sha256 = hashlib.sha256(b"").digest() if collect_digests else b""
+
     for idx, entry in enumerate(toc.entries):
-        if entry.length > 0:
-            stream.seek(entry.offset)
-            payload_bytes = _read_exact(stream, entry.length)
-            if len(payload_bytes) != entry.length:
-                raise WgpkParseError(
-                    f"entry {idx} payload short read: {len(payload_bytes)} bytes "
-                    f"(expected {entry.length})",
-                    code="out_of_bounds",
-                    entry_index=idx,
-                    offset=entry.offset,
-                )
+        length = entry.length
+        if length > 0:
+            if entry.offset != stream_pos:
+                stream.seek(entry.offset)
+                stream_pos = entry.offset
+            if length <= len(reusable_buf):
+                view = reusable_mv[:length]
+                got = _wgpk_io.read_into_exact(stream, view)
+                stream_pos += got
+                if got != length:
+                    raise WgpkParseError(
+                        f"entry {idx} payload short read: {got} bytes "
+                        f"(expected {length})",
+                        code="out_of_bounds",
+                        entry_index=idx,
+                        offset=entry.offset,
+                    )
+                try:
+                    wgsl, _ = codecs.utf_8_decode(view, "strict", True)
+                except UnicodeDecodeError as exc:
+                    raise WgpkParseError(
+                        f"entry {idx} payload is not valid UTF-8: {exc.reason}",
+                        code="invalid_utf8",
+                        entry_index=idx,
+                        offset=entry.offset + exc.start,
+                    ) from exc
+                payload_digest = hashlib.sha256(view).digest() if collect_digests else b""
+            else:
+                payload_bytes = _read_exact(stream, length)
+                stream_pos += len(payload_bytes)
+                if len(payload_bytes) != length:
+                    raise WgpkParseError(
+                        f"entry {idx} payload short read: {len(payload_bytes)} bytes "
+                        f"(expected {length})",
+                        code="out_of_bounds",
+                        entry_index=idx,
+                        offset=entry.offset,
+                    )
+                try:
+                    wgsl = payload_bytes.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise WgpkParseError(
+                        f"entry {idx} payload is not valid UTF-8: {exc.reason}",
+                        code="invalid_utf8",
+                        entry_index=idx,
+                        offset=entry.offset + exc.start,
+                    ) from exc
+                payload_digest = hashlib.sha256(payload_bytes).digest() if collect_digests else b""
+                del payload_bytes
         else:
-            payload_bytes = b""
-
-        try:
-            wgsl = payload_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise WgpkParseError(
-                f"entry {idx} payload is not valid UTF-8: {exc.reason}",
-                code="invalid_utf8",
-                entry_index=idx,
-                offset=entry.offset + exc.start,
-            ) from exc
-
-        payload_digest = hashlib.sha256(payload_bytes).digest() if collect_digests else b""
-        # Drop raw bytes immediately after UTF-8 decoding + digesting.
-        del payload_bytes
+            wgsl = ""
+            payload_digest = empty_sha256
 
         stage_counts[entry.stage_name] += 1
-        total_wgsl_bytes += entry.length
+        total_wgsl_bytes += length
         audit = analyze_wgsl(
             wgsl,
             entry.hash,
             limits=limits,
             pack_stage=entry.stage_name,
+            _wgsl_bytes=length,
         )
         # Drop WGSL text immediately after summarizing so peak RAM stays bounded.
         del wgsl
@@ -2760,7 +2870,7 @@ def load_reflect_sidecar(
         )
 
     try:
-        raw_text = path.read_text(encoding="utf-8-sig")
+        doc = _wgpk_io.load_json_bytes(path)
     except OSError as exc:
         raise DumpDiffError(
             _sanitize_os_error(label, exc),
@@ -2773,9 +2883,6 @@ def load_reflect_sidecar(
             code="invalid_reflect_sidecar",
             source=label,
         ) from exc
-
-    try:
-        doc = json.loads(raw_text)
     except json.JSONDecodeError as exc:
         raise DumpDiffError(
             f"invalid JSON in reflection sidecar {label} "
@@ -3186,19 +3293,7 @@ def find_module_scope_let_lines(source: str) -> tuple[int, ...]:
 
 def _read_exact(stream: BinaryIO, count: int) -> bytes:
     """Read up to `count` bytes from a binary stream, looping over short reads."""
-    if count <= 0:
-        return b""
-    chunks: list[bytes] = []
-    remaining = count
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    if not chunks:
-        return b""
-    return chunks[0] if len(chunks) == 1 else b"".join(chunks)
+    return _wgpk_io.read_exact(stream, count)
 
 
 def _verify_wgpk_stream(
@@ -3310,86 +3405,83 @@ def _verify_wgpk_stream(
         )
         return _finish(version=version, flags=flags, entry_count=entry_count)
 
-    table_buf = _read_exact(stream, table_bytes)
-    if len(table_buf) < table_bytes:
-        violations.append(
-            SyntaxViolation(
-                code="truncated_table",
-                message=(
-                    f"WGPK entry table short read: {len(table_buf)} bytes "
-                    f"(expected {table_bytes})"
-                ),
-                offset=PACK_HEADER_BYTES,
-            )
-        )
-        return _finish(version=version, flags=flags, entry_count=entry_count)
-
     seen_hashes: dict[int, int] = {}
     duplicate_hash_count = 0
     # Tuples of (offset, end, entry_index, shader_hash, length) for valid non-empty payloads.
     valid_payload_entries: list[tuple[int, int, int, int, int]] = []
+    max_addr = _max_addressable_bytes(version)
+    max_valid_end = min(total_len, max_addr)
 
-    for idx in range(entry_count):
-        rec_off = idx * entry_bytes
-        file_rec_off = PACK_HEADER_BYTES + rec_off
-        shader_hash, stage_raw, _reserved, offset, length = _unpack_entry(version, table_buf, rec_off)
+    try:
+        for idx, shader_hash, stage_raw, offset, length in _wgpk_io.iter_toc_chunks(
+            stream, version, entry_count
+        ):
+            file_rec_off = PACK_HEADER_BYTES + idx * entry_bytes
 
-        if shader_hash in seen_hashes:
-            duplicate_hash_count += 1
-            violations.append(
-                SyntaxViolation(
-                    code="duplicate_shader_hash",
-                    message=(
-                        f"entry {idx} duplicates shader hash {format_shader_hash(shader_hash)} "
-                        f"(first seen at entry {seen_hashes[shader_hash]})"
-                    ),
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=file_rec_off,
+            if shader_hash in seen_hashes:
+                duplicate_hash_count += 1
+                violations.append(
+                    SyntaxViolation(
+                        code="duplicate_shader_hash",
+                        message=(
+                            f"entry {idx} duplicates shader hash {format_shader_hash(shader_hash)} "
+                            f"(first seen at entry {seen_hashes[shader_hash]})"
+                        ),
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=file_rec_off,
+                    )
                 )
-            )
-        else:
-            seen_hashes[shader_hash] = idx
+            else:
+                seen_hashes[shader_hash] = idx
 
-        if stage_raw not in (1, 2, 3):
-            violations.append(
-                SyntaxViolation(
-                    code="invalid_stage",
-                    message=f"entry {idx} has invalid shader stage code {stage_raw}",
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=file_rec_off + 8,
+            if stage_raw not in (1, 2, 3):
+                violations.append(
+                    SyntaxViolation(
+                        code="invalid_stage",
+                        message=f"entry {idx} has invalid shader stage code {stage_raw}",
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=file_rec_off + 8,
+                    )
                 )
-            )
 
-        if length == 0:
-            violations.append(
-                SyntaxViolation(
-                    code="zero_length_payload",
-                    message=f"entry {idx} has zero-length WGSL payload",
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=offset,
+            if length == 0:
+                violations.append(
+                    SyntaxViolation(
+                        code="zero_length_payload",
+                        message=f"entry {idx} has zero-length WGSL payload",
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset,
+                    )
                 )
-            )
 
-        max_addr = _max_addressable_bytes(version)
-        end = offset + length
-        if offset < data_start or offset > max_addr or end > max_addr or end > total_len:
-            violations.append(
-                SyntaxViolation(
-                    code="out_of_bounds",
-                    message=(
-                        f"entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
-                        f"(valid payload range: [{data_start}..{min(total_len, max_addr)}])"
-                    ),
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=offset,
+            end = offset + length
+            if offset < data_start or offset > max_addr or end > max_addr or end > total_len:
+                violations.append(
+                    SyntaxViolation(
+                        code="out_of_bounds",
+                        message=(
+                            f"entry {idx} payload [{offset}..+{length}] exceeds pack bounds "
+                            f"(valid payload range: [{data_start}..{max_valid_end}])"
+                        ),
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset,
+                    )
                 )
+            elif length > 0:
+                valid_payload_entries.append((offset, end, idx, shader_hash, length))
+    except EOFError as exc:
+        violations.append(
+            SyntaxViolation(
+                code="truncated_table",
+                message=f"WGPK entry table short read: {exc}",
+                offset=PACK_HEADER_BYTES,
             )
-        elif length > 0:
-            valid_payload_entries.append((offset, end, idx, shader_hash, length))
+        )
+        return _finish(version=version, flags=flags, entry_count=entry_count)
 
     # Sort by ascending file offset: enables both sweep-line overlap detection and sequential I/O.
     valid_payload_entries.sort(key=lambda item: (item[0], item[1], item[2]))
@@ -3417,44 +3509,82 @@ def _verify_wgpk_stream(
     wgsl_bytes_scanned = 0
     module_scope_let_count = 0
     stream_pos = data_start
+    max_reusable_len = 8 * 1024 * 1024
+    reusable_buf = bytearray(
+        min(max_reusable_len, max((item[4] for item in valid_payload_entries if item[4] <= max_reusable_len), default=0))
+    )
+    reusable_mv = memoryview(reusable_buf)
 
     for offset, _end, idx, shader_hash, length in valid_payload_entries:
         if offset != stream_pos:
             stream.seek(offset)
             stream_pos = offset
-        payload_bytes = _read_exact(stream, length)
-        stream_pos += len(payload_bytes)
-        if len(payload_bytes) != length:
-            violations.append(
-                SyntaxViolation(
-                    code="out_of_bounds",
-                    message=(
-                        f"entry {idx} payload short read: {len(payload_bytes)} bytes "
-                        f"(expected {length})"
-                    ),
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=offset,
+        if length <= len(reusable_buf):
+            view = reusable_mv[:length]
+            got = _wgpk_io.read_into_exact(stream, view)
+            stream_pos += got
+            if got != length:
+                violations.append(
+                    SyntaxViolation(
+                        code="out_of_bounds",
+                        message=(
+                            f"entry {idx} payload short read: {got} bytes "
+                            f"(expected {length})"
+                        ),
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset,
+                    )
                 )
-            )
-            continue
-
-        entries_checked += 1
-        wgsl_bytes_scanned += length
-
-        try:
-            wgsl_text = payload_bytes.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            violations.append(
-                SyntaxViolation(
-                    code="invalid_utf8",
-                    message=f"entry {idx} payload is not valid UTF-8: {exc.reason}",
-                    entry_index=idx,
-                    shader_hash=shader_hash,
-                    offset=offset + exc.start,
+                continue
+            entries_checked += 1
+            wgsl_bytes_scanned += length
+            try:
+                wgsl_text, _ = codecs.utf_8_decode(view, "strict", True)
+            except UnicodeDecodeError as exc:
+                violations.append(
+                    SyntaxViolation(
+                        code="invalid_utf8",
+                        message=f"entry {idx} payload is not valid UTF-8: {exc.reason}",
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset + exc.start,
+                    )
                 )
-            )
-            continue
+                continue
+        else:
+            payload_bytes = _read_exact(stream, length)
+            stream_pos += len(payload_bytes)
+            if len(payload_bytes) != length:
+                violations.append(
+                    SyntaxViolation(
+                        code="out_of_bounds",
+                        message=(
+                            f"entry {idx} payload short read: {len(payload_bytes)} bytes "
+                            f"(expected {length})"
+                        ),
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset,
+                    )
+                )
+                continue
+            entries_checked += 1
+            wgsl_bytes_scanned += length
+            try:
+                wgsl_text = payload_bytes.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                violations.append(
+                    SyntaxViolation(
+                        code="invalid_utf8",
+                        message=f"entry {idx} payload is not valid UTF-8: {exc.reason}",
+                        entry_index=idx,
+                        shader_hash=shader_hash,
+                        offset=offset + exc.start,
+                    )
+                )
+                continue
+            del payload_bytes
 
         bad_lines = find_module_scope_let_lines(wgsl_text)
         for line_no in bad_lines:

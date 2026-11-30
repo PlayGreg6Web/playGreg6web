@@ -195,12 +195,116 @@ void test_rejects_malformed() {
     CHECK(!x::extract_embedded_native(truncated.data(), truncated.size(), &n, &error));
 }
 
+void test_edge_cases_and_multiple_native_entries() {
+    x::EmbeddedNative n;
+    std::string error;
+
+    // Null safety.
+    CHECK(!x::extract_embedded_native(nullptr, 0, nullptr, &error));
+    CHECK(x::extract_embedded_native(nullptr, 0, &n, nullptr) && n.programs.empty());
+    const Bytes bad_ver = make_container(make_fssm(), 99);
+    CHECK(!x::extract_embedded_native(bad_ver.data(), bad_ver.size(), &n, nullptr));
+
+    // Pixel shader with 0-dword export patch: valid offset succeeds, out-of-bounds offset fails.
+    {
+        Bytes fssm = make_fssm();
+        // Locate PS record offset from FSSM payload (+0x10 header, +0x30 PS slot).
+        uint64_t ps_rec = 0;
+        std::memcpy(&ps_rec, fssm.data() + 0x10 + 0x30, 8);
+        const size_t e = 0x10 + static_cast<size_t>(ps_rec) + 0x54;
+        put32(fssm, e + 0x148, 0);  // 0 dwords
+        const Bytes c_ok = make_container(fssm);
+        CHECK(x::extract_embedded_native(c_ok.data(), c_ok.size(), &n, &error));
+        const x::EmbeddedProgram* ps = x::find_embedded(n, x::EmbeddedStage::Ps);
+        CHECK(ps != nullptr && ps->code.size() == 16);
+        if (ps != nullptr && ps->code.size() == 16) {
+            uint32_t w1 = 0;
+            std::memcpy(&w1, ps->code.data() + 4, 4);
+            CHECK(w1 == 0xBF800000u);  // untouched because patch length is 0
+        }
+        // Out-of-bounds offset with 0 dwords must still fail validation.
+        put32(fssm, e + 0x14c, 100);
+        const Bytes c_bad = make_container(fssm);
+        CHECK(!x::extract_embedded_native(c_bad.data(), c_bad.size(), &n, &error) &&
+              error.find("export patch outside the code") != std::string::npos);
+    }
+
+    // Multiple kKindNative entries (compute shader in second entry): scratch reused, first fssm kept.
+    {
+        const Bytes fssm1 = make_fssm();
+        Bytes pl2(0x68, 0);
+        put64(pl2, 0, 6);
+        for (size_t at = 0x08; at < 0x68; at += 8) {
+            put64(pl2, at, kAbsent);
+        }
+        const size_t cs_rec = pl2.size();
+        pl2.resize(cs_rec + 0x54, 0);
+        const size_t cs_code = pl2.size();
+        put32(pl2, cs_code, 0x33333333u);
+        put32(pl2, cs_code + 4, 0xBF810000u);
+        put64(pl2, 0x60, cs_rec);
+        put64(pl2, cs_rec, cs_code);
+        put64(pl2, cs_rec + 8, 8);
+        Bytes fssm2;
+        append(fssm2, "FSSM", 4);
+        put32(fssm2, 4, 0x101);
+        put64(fssm2, 8, pl2.size());
+        append(fssm2, pl2.data(), pl2.size());
+
+        auto make_xbch = [](const Bytes& f) {
+            const Bytes z = zlib_stored(f);
+            Bytes x;
+            append(x, "XBCH", 4);
+            put32(x, 4, 3);
+            put64(x, 8, z.size());
+            put64(x, 16, f.size());
+            append(x, z.data(), z.size());
+            return x;
+        };
+        const Bytes xb1 = make_xbch(fssm1);
+        const Bytes xb2 = make_xbch(fssm2);
+
+        Bytes d(0x18, 0);
+        append(d, "XDAT", 4);
+        put32(d, 0x1c, 2);
+        put32(d, 0x20, 0x24);
+        const size_t off1 = 0x18 + 12 + 24;
+        const size_t off2 = off1 + xb1.size();
+        put32(d, 0x24, 0x0d);
+        put32(d, 0x28, static_cast<uint32_t>(off1));
+        put32(d, 0x2c, static_cast<uint32_t>(xb1.size()));
+        put32(d, 0x30, 0x0d);
+        put32(d, 0x34, static_cast<uint32_t>(off2));
+        put32(d, 0x38, static_cast<uint32_t>(xb2.size()));
+        append(d, xb1.data(), xb1.size());
+        append(d, xb2.data(), xb2.size());
+
+        Bytes c(32 + 4, 0);
+        std::memcpy(c.data(), "DXBC", 4);
+        put32(c, 28, 1);
+        put32(c, 32, 36);
+        append(c, "DXIL", 4);
+        put32(c, c.size(), static_cast<uint32_t>(d.size()));
+        append(c, d.data(), d.size());
+        put32(c, 24, static_cast<uint32_t>(c.size()));
+
+        CHECK(x::extract_embedded_native(c.data(), c.size(), &n, &error));
+        CHECK(n.fssm == fssm1);
+        CHECK(n.programs.size() == 3);
+        CHECK(x::find_embedded(n, x::EmbeddedStage::Vs) != nullptr);
+        CHECK(x::find_embedded(n, x::EmbeddedStage::Ps) != nullptr);
+        const x::EmbeddedProgram* cs = x::find_embedded(n, x::EmbeddedStage::Cs);
+        CHECK(cs != nullptr && cs->code.size() == 8);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_extracts_vertex_and_patched_pixel();
     test_plain_containers_carry_nothing();
     test_rejects_malformed();
+    test_edge_cases_and_multiple_native_entries();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xbox_embedded_native: %d failure(s)\n", g_failures);
         return 1;

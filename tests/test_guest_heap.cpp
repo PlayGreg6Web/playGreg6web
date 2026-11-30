@@ -968,6 +968,199 @@ void test_city_block_churn_and_reclaim() {
     CHECK(arena.committed_bytes() == 0);
 }
 
+void test_flat_map_churn_and_unlocked_zero_concurrency() {
+    VirtualMemoryArena arena(kOffsetArenaSize, 0x300000000000ULL);
+    GuestHeap heap(arena);
+
+    // Phase A: heavy single-threaded FlatBlockMap growth + backward-shift delete churn.
+    constexpr size_t kInitial = 3000;
+    struct Entry {
+        uint64_t va;
+        uint64_t size;
+        uint64_t seed;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(kInitial);
+    for (size_t i = 0; i < kInitial; ++i) {
+        const uint64_t size = (i % 64 == 0) ? (160 * kKiB + (i % 5) * 4096)
+                                            : (16 + ((i * 73) % 4096));
+        const uint64_t va = heap.alloc(size, 16, HeapFamily::Crt, kHeapZeroMemory);
+        CHECK(va != 0);
+        if (va == 0) {
+            return;
+        }
+        const uint8_t* p = heap.to_host(va);
+        CHECK(p[0] == 0 && p[size - 1] == 0);
+        fill_pattern(heap, va, size, i + 1);
+        entries.push_back({va, size, i + 1});
+    }
+    CHECK(heap.stats().live_blocks == kInitial);
+
+    // Delete 2/3 of entries in interleaved strides to stress open-addressed backward-shift chains.
+    std::vector<Entry> survivors;
+    survivors.reserve(kInitial);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if ((i % 2) == 0 || (i % 3) == 0) {
+            CHECK(check_pattern(heap, entries[i].va, entries[i].size, entries[i].seed));
+            CHECK(heap.free(entries[i].va));
+            CHECK(!heap.owns(entries[i].va));
+        } else {
+            survivors.push_back(entries[i]);
+        }
+    }
+    // Re-allocate recycled blocks with kHeapZeroMemory and verify every byte is zeroed.
+    for (size_t i = 0; i < 1500; ++i) {
+        const uint64_t size = 32 + ((i * 197) % 8192);
+        const uint64_t va = heap.alloc(size, 16, HeapFamily::Crt, kHeapZeroMemory);
+        CHECK(va != 0);
+        if (va == 0) {
+            break;
+        }
+        const uint8_t* p = heap.to_host(va);
+        bool all_zero = true;
+        for (uint64_t j = 0; j < size; ++j) {
+            if (p[j] != 0) {
+                all_zero = false;
+                break;
+            }
+        }
+        CHECK(all_zero);
+        fill_pattern(heap, va, size, 10000 + i);
+        // Test in-place/moving realloc growth with kHeapZeroMemory (unlocked zero tail).
+        const uint64_t grown_size = size + 1024;
+        const uint64_t va2 = heap.realloc(va, grown_size, 0, HeapFamily::Crt, kHeapZeroMemory);
+        CHECK(va2 != 0);
+        if (va2 == 0) {
+            break;
+        }
+        CHECK(check_pattern(heap, va2, size, 10000 + i));
+        const uint8_t* p2 = heap.to_host(va2);
+        bool tail_zero = true;
+        for (uint64_t j = size; j < grown_size; ++j) {
+            if (p2[j] != 0) {
+                tail_zero = false;
+                break;
+            }
+        }
+        CHECK(tail_zero);
+        fill_pattern(heap, va2, grown_size, 20000 + i);
+        survivors.push_back({va2, grown_size, 20000 + i});
+    }
+    for (const Entry& e : survivors) {
+        CHECK(heap.owns(e.va));
+        CHECK(heap.usable_size(e.va) == e.size);
+        CHECK(check_pattern(heap, e.va, e.size, e.seed));
+        CHECK(heap.free(e.va));
+    }
+    CHECK(heap.stats().live_blocks == 0);
+    CHECK(heap.stats().live_bytes == 0);
+    CHECK(heap.stats().active_segments <= 1);
+    (void)heap.reclaim_empty_segments();
+    CHECK(arena.committed_bytes() == 0);
+
+    // Phase B: 8-thread concurrent kHeapZeroMemory alloc / realloc / free stress.
+    constexpr int kThreads = 8;
+    constexpr int kIters = 350;
+    std::atomic<int> errors{0};
+    auto worker = [&](int tid) {
+        struct Slot {
+            uint64_t va = 0;
+            uint64_t size = 0;
+            uint8_t tag = 0;
+        };
+        Slot slots[16]{};
+        uint64_t rng = 0x9E3779B97F4A7C15ULL ^ (static_cast<uint64_t>(tid + 1) * 0xBF58476D1CE4E5B9ULL);
+        auto next_u64 = [&]() -> uint64_t {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            return rng;
+        };
+        for (int iter = 0; iter < kIters; ++iter) {
+            const size_t idx = static_cast<size_t>(next_u64() % 16);
+            Slot& s = slots[idx];
+            if (s.va != 0) {
+                if (heap.usable_size(s.va) != s.size) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                const uint8_t* p = heap.to_host(s.va);
+                if (p == nullptr || p[0] != s.tag || p[s.size - 1] != s.tag) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if ((next_u64() & 3u) == 0 && s.size < 64 * kKiB) {
+                    const uint64_t next_sz = s.size + 64 + (next_u64() % 4096);
+                    const uint64_t q = heap.realloc(s.va, next_sz, 0, HeapFamily::Crt, kHeapZeroMemory);
+                    if (q == 0) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    uint8_t* qp = heap.to_host(q);
+                    if (qp[0] != s.tag || qp[s.size - 1] != s.tag) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    for (uint64_t j = s.size; j < next_sz; ++j) {
+                        if (qp[j] != 0) {
+                            errors.fetch_add(1, std::memory_order_relaxed);
+                            break;
+                        }
+                    }
+                    std::memset(qp + s.size, s.tag, static_cast<size_t>(next_sz - s.size));
+                    s.va = q;
+                    s.size = next_sz;
+                    continue;
+                }
+                if (!heap.free(s.va)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                s = Slot{};
+            } else {
+                const uint64_t r = next_u64();
+                const uint64_t sz = (r % 32 == 0) ? (192 * kKiB) : (16 + (r % 16384));
+                const uint64_t va = heap.alloc(sz, 16, HeapFamily::Crt, kHeapZeroMemory);
+                if (va == 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                uint8_t* p = heap.to_host(va);
+                for (uint64_t j = 0; j < sz; ++j) {
+                    if (p[j] != 0) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+                const uint8_t tag = static_cast<uint8_t>(1 + ((tid * 29 + iter) % 250));
+                std::memset(p, tag, static_cast<size_t>(sz));
+                s = {va, sz, tag};
+            }
+        }
+        for (Slot& s : slots) {
+            if (s.va != 0) {
+                const uint8_t* p = heap.to_host(s.va);
+                if (p == nullptr || p[0] != s.tag || p[s.size - 1] != s.tag) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!heap.free(s.va)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(errors.load() == 0);
+    CHECK(heap.stats().live_blocks == 0);
+    CHECK(heap.stats().live_bytes == 0);
+    (void)heap.reclaim_empty_segments();
+    CHECK(arena.committed_bytes() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -975,6 +1168,7 @@ int main() {
     test_core_on_process_arena();
     test_core_on_offset_arena();
     test_city_block_churn_and_reclaim();
+    test_flat_map_churn_and_unlocked_zero_concurrency();
     test_crt_family();
     test_crt_on_offset_arena();
     test_xmem_attributes_and_family();

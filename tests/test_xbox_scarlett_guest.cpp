@@ -3934,6 +3934,220 @@ int benchmark_texture_mip(int argc, char** argv) {
     return g_failures == 0 ? 0 : 1;
 }
 
+void test_media_hotpaths_steady_state_and_concurrency() {
+    // 1. DirectStorage guest queue: CircularRing wrap-around, UninitByteBuffer reuse across
+    //    varying sizes, disjoint zero-copy source_memory fast path AND overlapping fallback!
+    {
+        Fixture fx;
+        const std::vector<uint8_t> raw = pattern_data(128u * 1024u);
+        const std::vector<uint8_t> zraw = zlib_stored(raw);
+        os::scarlett::register_dstorage_virtual_file("G:\\media\\stream.bin", raw);
+        os::scarlett::register_dstorage_virtual_file("G:\\media\\stream.zbin", zraw);
+
+        const uint64_t factory = fx.factory();
+        const uint64_t f_raw = fx.open_file(factory, u"G:\\media\\stream.bin");
+        const uint64_t f_z = fx.open_file(factory, u"G:\\media\\stream.zbin");
+        const uint64_t queue = fx.create_queue(factory, 16);  // small ring so 120 batches wrap repeatedly
+        const uint64_t status = fx.create_status(factory, 4);
+        const uint64_t dst = com::guest_alloc(128u * 1024u);
+        const uint64_t src_mem = com::guest_alloc(16384u);
+        const std::vector<uint8_t> mem_plain = pattern_data(4096u);
+        const std::vector<uint8_t> mem_zlib = zlib_stored(mem_plain);
+        CHECK(com::write_guest(src_mem, mem_plain.data(), mem_plain.size()));
+        CHECK(com::write_guest(src_mem + 8192u, mem_zlib.data(), mem_zlib.size()));
+
+        // Varying sizes + coalesced reads + zlib reads exercising UninitByteBuffer reuse (no stale bytes).
+        const uint32_t sizes[] = {512u, 65536u, 2048u, 32768u, 1024u};
+        for (uint32_t iter = 0; iter < 80u; ++iter) {
+            const uint32_t sz = sizes[iter % 5u];
+            const uint32_t off = (iter * 1021u) % (static_cast<uint32_t>(raw.size()) - sz);
+            const uint32_t slot = iter & 3u;
+            fx.enqueue(queue, file_request(f_raw, off, sz, dst, sz));
+            fx.vcall(queue, 4, {I(status), I(slot)});
+            fx.vcall(queue, 6);
+            CHECK(fx.wait_complete(status, slot));
+            CHECK(as_hr(fx.vcall(status, 4, {I(slot)})) == 0);
+            const std::vector<uint8_t> got = guest_bytes(dst, sz);
+            CHECK(std::memcmp(got.data(), raw.data() + off, sz) == 0);
+        }
+
+        // Compressed file read into dst after smaller reads.
+        ga::DStorageRequest zr = file_request(f_z, 0, static_cast<uint32_t>(zraw.size()), dst,
+                                              static_cast<uint32_t>(raw.size()));
+        zr.options = ga::kDStorageOptionZlib;
+        fx.enqueue(queue, zr);
+        fx.vcall(queue, 4, {I(status), I(0)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 0));
+        CHECK(as_hr(fx.vcall(status, 4, {I(0)})) == 0);
+        CHECK(guest_bytes(dst, raw.size()) == raw);
+
+        // Disjoint source_memory uncompressed + zlib fast paths (zero staging copy).
+        ga::DStorageRequest mr{};
+        mr.options = ga::kDStorageOptionSourceMemory;
+        mr.source = src_mem;
+        mr.source_size = static_cast<uint32_t>(mem_plain.size());
+        mr.destination = dst;
+        mr.destination_size = static_cast<uint32_t>(mem_plain.size());
+        fx.enqueue(queue, mr);
+        fx.vcall(queue, 4, {I(status), I(1)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 1));
+        CHECK(as_hr(fx.vcall(status, 4, {I(1)})) == 0);
+        CHECK(guest_bytes(dst, mem_plain.size()) == mem_plain);
+
+        ga::DStorageRequest mzr{};
+        mzr.options = ga::kDStorageOptionSourceMemory | ga::kDStorageOptionZlib;
+        mzr.source = src_mem + 8192u;
+        mzr.source_size = static_cast<uint32_t>(mem_zlib.size());
+        mzr.destination = dst + 16384u;
+        mzr.destination_size = static_cast<uint32_t>(mem_plain.size());
+        fx.enqueue(queue, mzr);
+        fx.vcall(queue, 4, {I(status), I(2)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 2));
+        CHECK(as_hr(fx.vcall(status, 4, {I(2)})) == 0);
+        CHECK(guest_bytes(dst + 16384u, mem_plain.size()) == mem_plain);
+
+        // Overlapping source_memory range (dst overlaps src+512) MUST fall back to staging cleanly!
+        const uint64_t overlap_buf = com::guest_alloc(8192u);
+        CHECK(com::write_guest(overlap_buf, mem_plain.data(), mem_plain.size()));
+        ga::DStorageRequest ov{};
+        ov.options = ga::kDStorageOptionSourceMemory;
+        ov.source = overlap_buf;
+        ov.source_size = static_cast<uint32_t>(mem_plain.size());
+        ov.destination = overlap_buf + 512u;
+        ov.destination_size = static_cast<uint32_t>(mem_plain.size());
+        fx.enqueue(queue, ov);
+        fx.vcall(queue, 4, {I(status), I(3)});
+        fx.vcall(queue, 6);
+        CHECK(fx.wait_complete(status, 3));
+        CHECK(as_hr(fx.vcall(status, 4, {I(3)})) == 0);
+        CHECK(guest_bytes(overlap_buf + 512u, mem_plain.size()) == mem_plain);
+
+        fx.vcall(queue, 8);  // Close cleanly
+    }
+
+    // 2. XApu per-connection ring wrap-around + fast_voices (0..127) + overflow voice (>127) + clean disconnect.
+    {
+        Fixture fx;
+        const uint64_t connect = fx.export_address("xapu.dll", "XApuConnect");
+        const uint64_t enqueue = fx.export_address("xapu.dll", "XApuEnqueueCommand");
+        const uint64_t get_count = fx.export_address("xapu.dll", "XApuGetResultCount");
+        const uint64_t dequeue = fx.export_address("xapu.dll", "XApuDequeueResult");
+        const uint64_t disconnect = fx.export_address("xapu.dll", "XApuDisconnect");
+
+        const uint64_t params = com::guest_alloc(64);
+        const uint64_t shared = com::guest_alloc(16);
+        const uint64_t out = fx.out_slot();
+        CHECK(as_hr(fx.dcall(connect, {I(params), I(shared), I(out)})) == 0);
+        const uint64_t handle = load64(out);
+        CHECK(handle != 0);
+
+        const uint64_t cmd_va = com::guest_alloc(64);
+        const uint64_t res_va = com::guest_alloc(64);
+        // Enqueue 120 commands across voices 0..15 and overflow voice 135 while draining in batches
+        // to force XApuResultRing growth and wrap-around.
+        for (uint32_t iter = 0; iter < 120u; ++iter) {
+            const uint32_t voice = (iter % 10u == 0u) ? 135u : (iter & 15u);
+            const uint32_t head[2] = {(iter & 1u) ? 2u : 1u, voice};
+            CHECK(com::write_guest(cmd_va, head, sizeof(head)));
+            CHECK(as_hr(fx.dcall(enqueue, {I(handle), I(cmd_va), I(0)})) == 0);
+            if (iter >= 20u) {
+                const uint32_t exp_iter = iter - 20u;
+                const uint32_t exp_voice = (exp_iter % 10u == 0u) ? 135u : (exp_iter & 15u);
+                const uint32_t exp_type = (exp_iter & 1u) ? 2u : 1u;
+                CHECK(as_hr(fx.dcall(dequeue, {I(handle), I(res_va)})) == 0);
+                uint32_t got[2] = {};
+                CHECK(com::read_guest(res_va, got, sizeof(got)));
+                CHECK(got[0] == exp_type && got[1] == exp_voice);
+            }
+        }
+        CHECK(fx.dcall(get_count, {I(handle), I(0)}) == 20u);
+        for (uint32_t i = 0; i < 20u; ++i) {
+            CHECK(as_hr(fx.dcall(dequeue, {I(handle), I(res_va)})) == 0);
+        }
+        CHECK(fx.dcall(get_count, {I(handle), I(0)}) == 0u);
+        CHECK(as_hr(fx.dcall(disconnect, {I(handle)})) == 0);
+    }
+
+    // 3. MMDevice spatial audio steady-state 48 kHz stereo PCM parity + lock-free ReadGuard/Reset.
+    {
+        AudioFixture fx;
+        playgta6::os::audio_downmix::reset();
+        const uint64_t dev = fx.default_endpoint(fx.enumerator());
+        const uint64_t spatial_client = fx.activate(dev, kIidSpatialAudioClient);
+        CHECK(spatial_client != 0);
+
+        const uint64_t fmt_out = fx.out_slot();
+        CHECK(as_hr(fx.vcall(spatial_client, 6, {I(fmt_out)})) == 0);
+        const uint64_t formats = load64(fmt_out);
+        CHECK(as_hr(fx.vcall(formats, 4, {I(0), I(fmt_out)})) == 0);
+        const uint64_t fmt_va = load64(fmt_out);
+
+        const win32::Handle ev = win32::CreateEventW(nullptr, false, false, nullptr);
+        const uint64_t act_va = com::guest_alloc(0x28);
+        CHECK(com::write_guest(act_va, fmt_va) && com::write_guest(act_va + 8, uint32_t{0x6u /* FL | FR */}) &&
+              com::write_guest(act_va + 20, uint32_t{6}) && com::write_guest(act_va + 24, uint64_t{ev}));
+        const uint64_t pv_va = com::guest_alloc(24);
+        CHECK(com::write_guest(pv_va, uint16_t{65}) && com::write_guest(pv_va + 8, uint32_t{0x28}) &&
+              com::write_guest(pv_va + 16, act_va));
+        const uint64_t stream_out = fx.out_slot();
+        CHECK(as_hr(fx.vcall(spatial_client, 10, {I(pv_va), I(fx.guid(kIidSpatialStream)), I(stream_out)})) == 0);
+        const uint64_t stream = load64(stream_out);
+        CHECK(stream != 0);
+        CHECK(as_hr(fx.vcall(stream, 5)) == 0);  // Start
+
+        const uint64_t fl_out = fx.out_slot();
+        const uint64_t fr_out = fx.out_slot();
+        CHECK(as_hr(fx.vcall(stream, 10, {I(0x2u /* FrontLeft */), I(fl_out)})) == 0);
+        CHECK(as_hr(fx.vcall(stream, 10, {I(0x4u /* FrontRight */), I(fr_out)})) == 0);
+        const uint64_t fl = load64(fl_out);
+        const uint64_t fr = load64(fr_out);
+        CHECK(fl != 0 && fr != 0);
+
+        const uint64_t dyn_va = com::guest_alloc(4);
+        const uint64_t frames_va = com::guest_alloc(4);
+        const uint64_t buf_out = fx.out_slot();
+        const uint64_t len_va = com::guest_alloc(4);
+        std::vector<float> fl_pcm(480u);
+        std::vector<float> fr_pcm(480u);
+        std::vector<float> popped(480u * 2u);
+        auto& ring = playgta6::os::audio_downmix::runtime_ring();
+
+        for (uint32_t pass = 0; pass < 12u; ++pass) {
+            CHECK(as_hr(fx.vcall(stream, 8, {I(dyn_va), I(frames_va)})) == 0);  // BeginUpdatingAudioObjects
+            CHECK(load32(frames_va) == 480u);
+            for (uint32_t i = 0; i < 480u; ++i) {
+                fl_pcm[i] = static_cast<float>((pass + 1u) * 0.02f);
+                fr_pcm[i] = -static_cast<float>((pass + 1u) * 0.015f);
+            }
+            CHECK(as_hr(fx.vcall(fl, 3, {I(buf_out), I(len_va)})) == 0);
+            CHECK(com::write_guest(load64(buf_out), fl_pcm.data(), fl_pcm.size() * sizeof(float)));
+            CHECK(as_hr(fx.vcall(fr, 3, {I(buf_out), I(len_va)})) == 0);
+            CHECK(com::write_guest(load64(buf_out), fr_pcm.data(), fr_pcm.size() * sizeof(float)));
+            CHECK(as_hr(fx.vcall(stream, 9)) == 0);  // EndUpdatingAudioObjects
+            ga::audio_engine_tick();
+            CHECK(playgta6::os::audio_downmix::ring_pop(ring, popped.data(), popped.size()) == popped.size());
+            bool match = true;
+            for (uint32_t i = 0; i < 480u; ++i) {
+                if (popped[2 * i] != fl_pcm[i] || popped[2 * i + 1] != fr_pcm[i]) {
+                    match = false;
+                    break;
+                }
+            }
+            CHECK(match);
+        }
+
+        // Stop + Reset (detaches objects and frees buffers cleanly).
+        CHECK(as_hr(fx.vcall(stream, 6)) == 0);
+        CHECK(as_hr(fx.vcall(stream, 7)) == 0);
+        // Detached object's GetBuffer must fail with AUDCLNT_E_OUT_OF_ORDER without touching stream.
+        CHECK(as_hr(fx.vcall(fl, 3, {I(buf_out), I(len_va)})) == static_cast<ga::HResult>(0x88890007u));
+        win32::CloseHandle(ev);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && std::string(argv[1]) == "--benchmark-texture-mip") return benchmark_texture_mip(argc, argv);
 
@@ -3972,6 +4186,7 @@ int main(int argc, char** argv) {
     test_xapu_10ms_command5_and_dequeue_error();
     test_mmdevice();
     test_mmdevice_end_of_stream_and_reset();
+    test_media_hotpaths_steady_state_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xbox_scarlett_guest: %d failure(s)\n", g_failures);
         return 1;

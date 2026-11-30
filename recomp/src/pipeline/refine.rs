@@ -17,7 +17,7 @@
 //! 4. **Import slot consistency** ([`check_import_slots`]): slot reads found by discovery versus
 //!    the IAT slots of the import bridge plan.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Mnemonic};
@@ -145,9 +145,7 @@ fn checked_iat_slot(base: u64, iat_rva: u32, index: usize) -> Option<u64> {
         return None;
     }
     let offset = u64::try_from(index).ok()?.checked_mul(8)?;
-    let va = base
-        .checked_add(u64::from(iat_rva))?
-        .checked_add(offset)?;
+    let va = base.checked_add(u64::from(iat_rva))?.checked_add(offset)?;
     va.checked_add(8)?;
     Some(va)
 }
@@ -412,14 +410,22 @@ fn base_reloc_code_info(
         return (BTreeSet::new(), BTreeSet::new());
     }
     let mut out = BTreeSet::new();
-    let mut ro_slots: BTreeMap<u64, u64> = BTreeMap::new();
+    // `guest.relocations` is sorted ascending by RVA, so `ro_slots` stays sorted and we can
+    // track the current section monotonically instead of binary-searching on every entry.
+    let mut ro_slots: Vec<(u64, u64)> = Vec::new();
+    let sections = &guest.sections;
+    let mut sec_idx = 0usize;
     for reloc in &guest.relocations {
         if reloc.kind != BaseRelocKind::Dir64 {
             continue;
         }
         let rva = u64::from(reloc.rva);
-        let Some(section) = guest.section_at(rva) else {
-            continue;
+        while sec_idx < sections.len() && sections[sec_idx].end() <= rva {
+            sec_idx += 1;
+        }
+        let section = match sections.get(sec_idx) {
+            Some(s) if rva >= u64::from(s.rva) => s,
+            _ => continue,
         };
         if section.protection.execute || section.is_headers || section.bytes_omitted {
             continue;
@@ -440,14 +446,15 @@ fn base_reloc_code_info(
         if image.region_of(value) == Region::Code {
             out.insert(value);
             if !section.protection.write {
-                ro_slots.insert(rva, value);
+                ro_slots.push((rva, value));
             }
         }
     }
     let mut ro_runs = BTreeSet::new();
-    for (&rva, &target) in &ro_slots {
-        let has_prev = rva.checked_sub(8).is_some_and(|p| ro_slots.contains_key(&p));
-        let has_next = rva.checked_add(8).is_some_and(|n| ro_slots.contains_key(&n));
+    for i in 0..ro_slots.len() {
+        let (rva, target) = ro_slots[i];
+        let has_prev = i > 0 && ro_slots[i - 1].0.checked_add(8) == Some(rva);
+        let has_next = i + 1 < ro_slots.len() && rva.checked_add(8) == Some(ro_slots[i + 1].0);
         if has_prev || has_next {
             ro_runs.insert(target);
         }
@@ -471,6 +478,7 @@ fn gap_pointers(image: &CodeImage<'_>, blocks: &BlockIndex<'_>) -> BTreeSet<u64>
     if table.is_empty() {
         return out;
     }
+    let ranges = table.ranges();
     for section in image.sections().iter().filter(|s| s.executable) {
         let data = section.initialized_data();
         // Offset >= 1: the byte before the candidate is in the section.
@@ -481,16 +489,25 @@ fn gap_pointers(image: &CodeImage<'_>, blocks: &BlockIndex<'_>) -> BTreeSet<u64>
         else {
             continue;
         };
+        let mut range_idx = ranges.partition_point(|r| r.end <= va);
         while let Some(offset) = va
             .checked_sub(section.va)
             .and_then(|o| usize::try_from(o).ok())
             .filter(|&o| o < data.len())
         {
-            if data[offset - 1] == 0xcc
-                && data[offset] != 0xcc
-                && table.range_at(va).is_none()
-                && blocks.locate(va).is_none()
+            while range_idx < ranges.len() && ranges[range_idx].end <= va {
+                range_idx += 1;
+            }
+            if let Some(range) = ranges.get(range_idx)
+                && va >= range.start
             {
+                let Some(next) = range.end.checked_next_multiple_of(GAP_ALIGN) else {
+                    break;
+                };
+                va = next;
+                continue;
+            }
+            if data[offset - 1] == 0xcc && data[offset] != 0xcc && blocks.locate(va).is_none() {
                 out.insert(va);
             }
             let Some(next) = va.checked_add(GAP_ALIGN) else {
@@ -502,9 +519,10 @@ fn gap_pointers(image: &CodeImage<'_>, blocks: &BlockIndex<'_>) -> BTreeSet<u64>
     out
 }
 
-/// Blocks of all functions keyed by start (shared blocks once).
+/// Blocks of all functions keyed by start (shared blocks once), stored as a flat sorted slice for
+/// cache-friendly binary search.
 struct BlockIndex<'a> {
-    blocks: BTreeMap<u64, &'a BasicBlock>,
+    blocks: Vec<(u64, &'a BasicBlock)>,
 }
 
 /// Preceding blocks examined for one containing an address (16 covers the full 15-byte maximum
@@ -513,12 +531,15 @@ const CONTAINING_BLOCK_SCAN: usize = 16;
 
 impl<'a> BlockIndex<'a> {
     fn new(analysis: &'a Analysis) -> Self {
-        let mut blocks = BTreeMap::new();
+        let total: usize = analysis.functions.values().map(|f| f.blocks.len()).sum();
+        let mut blocks: Vec<(u64, &'a BasicBlock)> = Vec::with_capacity(total);
         for function in analysis.functions.values() {
             for (&start, block) in &function.blocks {
-                blocks.entry(start).or_insert(block);
+                blocks.push((start, block));
             }
         }
+        blocks.sort_unstable_by_key(|&(start, _)| start);
+        blocks.dedup_by_key(|(start, _)| *start);
         Self { blocks }
     }
 
@@ -527,16 +548,16 @@ impl<'a> BlockIndex<'a> {
         if self.blocks.is_empty() {
             return None;
         }
+        let end_idx = self.blocks.partition_point(|&(start, _)| start <= va);
+        let start_idx = end_idx.saturating_sub(CONTAINING_BLOCK_SCAN);
         let mut inside = false;
-        for block in self
-            .blocks
-            .range(..=va)
-            .rev()
-            .take(CONTAINING_BLOCK_SCAN)
-            .map(|(_, b)| *b)
-        {
+        for &(_, block) in self.blocks[start_idx..end_idx].iter().rev() {
             if block.contains(va) {
-                if block.instructions.iter().any(|i| i.ip() == va) {
+                if block
+                    .instructions
+                    .binary_search_by_key(&va, iced_x86::Instruction::ip)
+                    .is_ok()
+                {
                     return Some(true);
                 }
                 inside = true;
@@ -544,15 +565,12 @@ impl<'a> BlockIndex<'a> {
         }
         inside.then_some(false)
     }
+
     /// Find the decoded instruction at `va`, if any block contains an instruction starting at `va`.
     fn instruction_at(&self, va: u64) -> Option<&iced_x86::Instruction> {
-        for block in self
-            .blocks
-            .range(..=va)
-            .rev()
-            .take(CONTAINING_BLOCK_SCAN)
-            .map(|(_, b)| *b)
-        {
+        let end_idx = self.blocks.partition_point(|&(start, _)| start <= va);
+        let start_idx = end_idx.saturating_sub(CONTAINING_BLOCK_SCAN);
+        for &(_, block) in self.blocks[start_idx..end_idx].iter().rev() {
             if block.contains(va)
                 && let Ok(idx) = block
                     .instructions
@@ -563,32 +581,6 @@ impl<'a> BlockIndex<'a> {
         }
         None
     }
-}
-
-/// Inserts half-open range `[start, end)` into a canonical set of disjoint, non-adjacent
-/// intervals so lookups are exact and independent of insertion order even when tables overlap or
-/// nest.
-fn insert_merged_range(ranges: &mut BTreeMap<u64, u64>, start: u64, end: u64) {
-    if start >= end {
-        return;
-    }
-    let mut merged_start = start;
-    let mut merged_end = end;
-    if let Some((&prev_start, &prev_end)) = ranges.range(..=start).next_back()
-        && prev_end >= start
-    {
-        merged_start = prev_start;
-        merged_end = merged_end.max(prev_end);
-    }
-    let absorbed: Vec<(u64, u64)> = ranges
-        .range(merged_start..=merged_end)
-        .map(|(&s, &e)| (s, e))
-        .collect();
-    for (s, e) in absorbed {
-        merged_end = merged_end.max(e);
-        ranges.remove(&s);
-    }
-    ranges.insert(merged_start, merged_end);
 }
 
 /// Checked exclusive end VA for a jump table with `entries` elements of `entry_size` bytes.
@@ -614,35 +606,61 @@ fn jump_table_entry_size(blocks: &BlockIndex<'_>, load_site: u64) -> u64 {
 fn jump_table_ranges(analysis: &Analysis) -> BTreeMap<u64, u64> {
     let blocks = BlockIndex::new(analysis);
     jump_table_ranges_with_blocks(analysis, &blocks)
+        .into_iter()
+        .collect()
 }
 
-fn jump_table_ranges_with_blocks(
-    analysis: &Analysis,
-    blocks: &BlockIndex<'_>,
-) -> BTreeMap<u64, u64> {
-    if analysis.jump_tables.is_empty() {
-        return BTreeMap::new();
+fn merge_ranges(mut raw: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    raw.retain(|&(start, end)| start < end);
+    if raw.is_empty() {
+        return raw;
     }
-    let mut ranges = BTreeMap::new();
+    raw.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(raw.len());
+    for (start, end) in raw {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => {
+                last.1 = last.1.max(end);
+            }
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+fn jump_table_ranges_with_blocks(analysis: &Analysis, blocks: &BlockIndex<'_>) -> Vec<(u64, u64)> {
+    if analysis.jump_tables.is_empty() {
+        return Vec::new();
+    }
+    let mut raw: Vec<(u64, u64)> = Vec::with_capacity(analysis.jump_tables.len() * 2);
     for table in analysis.jump_tables.values().flat_map(|t| t.tables()) {
         let entry_size = jump_table_entry_size(blocks, table.load_site);
-        if let Some(end) = checked_table_end(table.table, table.targets.len(), entry_size) {
-            insert_merged_range(&mut ranges, table.table, end);
+        if let Some(end) = checked_table_end(table.table, table.targets.len(), entry_size)
+            && table.table < end
+        {
+            raw.push((table.table, end));
         }
         if let Some(index) = table.index
             && let Some(end) = index.table.checked_add(index.len)
+            && index.table < end
         {
-            insert_merged_range(&mut ranges, index.table, end);
+            raw.push((index.table, end));
         }
     }
-    ranges
+    merge_ranges(raw)
 }
 
+#[cfg(test)]
 fn in_ranges(ranges: &BTreeMap<u64, u64>, va: u64) -> bool {
     ranges
         .range(..=va)
         .next_back()
         .is_some_and(|(_, &end)| va < end)
+}
+
+fn in_sorted_ranges(ranges: &[(u64, u64)], va: u64) -> bool {
+    let idx = ranges.partition_point(|&(start, _)| start <= va);
+    idx.checked_sub(1).is_some_and(|i| va < ranges[i].1)
 }
 
 /// Decoded span of one linearly probed candidate: instruction starts (ascending) and exclusive end
@@ -786,7 +804,14 @@ fn classify(
     added: &BTreeSet<u64>,
 ) -> Vec<CodePointer> {
     let blocks = BlockIndex::new(analysis);
-    classify_with_reloc_runs(image, analysis, &blocks, candidates, added, &BTreeSet::new())
+    classify_with_reloc_runs(
+        image,
+        analysis,
+        &blocks,
+        candidates,
+        added,
+        &BTreeSet::new(),
+    )
 }
 
 /// [`classify`] with read-only contiguous `DIR64` pointer-table run metadata (`ro_reloc_runs`)
@@ -809,7 +834,7 @@ fn classify_with_reloc_runs(
 
     // Collect EH/longjmp resume targets and resolved intra-function jump-table targets so neither
     // is ever split out into a standalone function entry.
-    let mut eh_resume_targets: BTreeSet<u64> = image
+    let mut eh_resume_targets: HashSet<u64> = image
         .eh
         .resume_targets
         .iter()
@@ -818,7 +843,7 @@ fn classify_with_reloc_runs(
     for f in analysis.functions.values() {
         eh_resume_targets.extend(f.resume_targets.iter().copied());
     }
-    let mut resolved_jt_targets: BTreeSet<u64> = BTreeSet::new();
+    let mut resolved_jt_targets: HashSet<u64> = HashSet::new();
     for jt in analysis.jump_tables.values() {
         resolved_jt_targets.extend(jt.all_targets());
     }
@@ -831,7 +856,8 @@ fn classify_with_reloc_runs(
     //      or backed by a contiguous read-only `DIR64` table run).
     // Stray single interior pointers inside decoded blocks (e.g. `helper + 5`) stay `PdataInterior`.
     let mut pdata_cluster_members: BTreeMap<u64, Vec<(u64, bool, bool)>> = BTreeMap::new();
-    let mut promotable_pdata_interior: BTreeSet<u64> = BTreeSet::new();
+    let mut promotable_pdata_interior: HashSet<u64> = HashSet::new();
+    let mut probed_interior: HashMap<u64, ProbeSpan> = HashMap::new();
     for (&va, sources) in candidates {
         if analysis.functions.contains_key(&va) || !sources.contains(&PointerSource::BaseReloc) {
             continue;
@@ -842,23 +868,25 @@ fn classify_with_reloc_runs(
         if range.start == va && range.function == va {
             continue;
         }
-        if in_ranges(&tables, va)
+        if in_sorted_ranges(&tables, va)
             || eh_resume_targets.contains(&va)
             || resolved_jt_targets.contains(&va)
-            || !pdata_interior_boundary_ok(image, &blocks, *range, va)
-            || probe(image, va).is_err()
+            || !pdata_interior_boundary_ok(image, blocks, *range, va)
         {
             continue;
         }
+        let Ok(span) = probe(image, va) else {
+            continue;
+        };
+        probed_interior.insert(va, span);
         let unreached = blocks.locate(va).is_none();
         if range.start == va && range.function != va && unreached {
             promotable_pdata_interior.insert(va);
         }
-        pdata_cluster_members.entry(range.function).or_default().push((
-            va,
-            unreached,
-            ro_reloc_runs.contains(&va),
-        ));
+        pdata_cluster_members
+            .entry(range.function)
+            .or_default()
+            .push((va, unreached, ro_reloc_runs.contains(&va)));
     }
     for members in pdata_cluster_members.values() {
         if members.len() >= MIN_PDATA_INTERIOR_CLUSTER {
@@ -889,17 +917,16 @@ fn classify_with_reloc_runs(
             .is_some_and(|r| !(r.start == va && r.function == va))
         {
             if promotable_pdata_interior.contains(&va) && !inside_accepted_probe(&accepted, va) {
-                match probe(image, va) {
-                    Ok(span) => {
-                        accepted.insert(va, span);
-                        PointerStatus::Accepted
-                    }
-                    Err(_) => PointerStatus::PdataInterior,
+                if let Some(span) = probed_interior.remove(&va) {
+                    accepted.insert(va, span);
+                    PointerStatus::Accepted
+                } else {
+                    PointerStatus::PdataInterior
                 }
             } else {
                 PointerStatus::PdataInterior
             }
-        } else if in_ranges(&tables, va) {
+        } else if in_sorted_ranges(&tables, va) {
             PointerStatus::JumpTableData
         } else if blocks.locate(va) == Some(false) || inside_accepted_probe(&accepted, va) {
             PointerStatus::InsideInstruction
@@ -987,8 +1014,9 @@ fn refined_rounds(
     image.entry_points = known_entries.iter().copied().collect();
     image.no_return = known_no_return.iter().copied().collect();
 
-    let (relocated, ro_reloc_runs) =
-        timings.time(Phase::RefineBaseRelocs, || base_reloc_code_info(image, guest));
+    let (relocated, ro_reloc_runs) = timings.time(Phase::RefineBaseRelocs, || {
+        base_reloc_code_info(image, guest)
+    });
     let empty_graph =
         known_entries.is_empty() && image.eh.resume_targets.is_empty() && relocated.is_empty();
     if empty_graph || max_rounds == 0 {
@@ -1154,13 +1182,13 @@ pub fn check_import_slots(pe: &Pe64, plan: &BridgePlan, analysis: &Analysis) -> 
         return SlotCheck::default();
     }
     let base = pe.optional.image_base;
-    let slot_vas: BTreeSet<u64> = plan
+    let slot_vas: HashSet<u64> = plan
         .imports
         .iter()
         .filter_map(|i| i.slot_rva)
         .filter_map(|rva| checked_slot_va(base, rva))
         .collect();
-    let mut iat_ranges = BTreeMap::new();
+    let mut raw_iat_ranges = Vec::with_capacity(pe.imports.len() + pe.delay_imports.len());
     let tables = pe
         .imports
         .iter()
@@ -1172,11 +1200,12 @@ pub fn check_import_slots(pe: &Pe64, plan: &BridgePlan, analysis: &Analysis) -> 
         );
     for (iat_rva, count) in tables {
         if let Some((start, end)) = checked_iat_range(base, iat_rva, count) {
-            insert_merged_range(&mut iat_ranges, start, end);
+            raw_iat_ranges.push((start, end));
         }
     }
+    let iat_ranges = merge_ranges(raw_iat_ranges);
 
-    let mut referenced = BTreeSet::new();
+    let mut referenced = HashSet::new();
     let mut slot_reads = BTreeSet::new();
     let mut misaligned = BTreeSet::new();
     for reloc in analysis.relocations.entries() {
@@ -1186,14 +1215,14 @@ pub fn check_import_slots(pe: &Pe64, plan: &BridgePlan, analysis: &Analysis) -> 
         }
         if slot_vas.contains(&target) {
             referenced.insert(target);
-        } else if in_ranges(&iat_ranges, target) {
+        } else if in_sorted_ranges(&iat_ranges, target) {
             misaligned.insert(target);
         }
     }
 
     let mut check = SlotCheck {
         slot_reads: slot_reads.len(),
-        iat_reads: slot_reads.intersection(&slot_vas).count(),
+        iat_reads: slot_reads.iter().filter(|va| slot_vas.contains(va)).count(),
         non_iat_reads: slot_reads
             .iter()
             .copied()
@@ -1329,7 +1358,9 @@ mod probe_tests {
     #[test]
     fn long_straight_line_leaf_function_is_code() {
         // 6000 x `mov eax, 1` (5 bytes each), then `ret`: a static initializer shape.
-        let mut code: Vec<u8> = std::iter::repeat_n([0xb8, 1, 0, 0, 0], 6000).flatten().collect();
+        let mut code: Vec<u8> = std::iter::repeat_n([0xb8, 1, 0, 0, 0], 6000)
+            .flatten()
+            .collect();
         code.push(0xc3);
         let starts = probe_code(&code).expect("plausible");
         assert_eq!(starts.len(), 6001);
@@ -1376,7 +1407,10 @@ mod probe_tests {
         assert!(!analysis.functions.contains_key(&(TEXT + 0x40)));
         assert!(!analysis.functions.contains_key(&(TEXT + 0x70)));
         assert_eq!(outcome.added_entries().collect::<Vec<_>>(), vec![leaf]);
-        assert_eq!(outcome.count(PointerSource::Gap, PointerStatus::Accepted), 1);
+        assert_eq!(
+            outcome.count(PointerSource::Gap, PointerStatus::Accepted),
+            1
+        );
         assert_eq!(outcome.pointers.len(), 1, "{:?}", outcome.pointers);
         assert!(outcome.pointers[0].lifted);
 
@@ -1531,7 +1565,13 @@ mod probe_tests {
             let mut timings = DiscoveryTimings::default();
             let (analysis, outcome) =
                 discover_refined_rounds(&mut image, &guest, MAX_ROUNDS, continued, &mut timings);
-            (analysis, outcome, image.entry_points, image.no_return, timings)
+            (
+                analysis,
+                outcome,
+                image.entry_points,
+                image.no_return,
+                timings,
+            )
         };
         let (a, ao, ae, an, at) = run(true);
         let (b, bo, be, bn, bt) = run(false);
@@ -1557,15 +1597,18 @@ mod probe_tests {
         let guest = empty_guest(BASE);
 
         // Zero budget on non-empty graph returns immediately with round_limit_hit = true.
-        let mut img_zero = CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
+        let mut img_zero =
+            CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
         let (analysis_zero, out_zero) = discover_refined_with_max_rounds(&mut img_zero, &guest, 0);
         assert_eq!(out_zero.rounds, 0);
         assert!(out_zero.round_limit_hit);
         assert!(analysis_zero.functions.is_empty());
 
         // Tight budget (3 rounds) stops cleanly at 3 rounds with round_limit_hit = true.
-        let mut img_small = CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
-        let (analysis_small, out_small) = discover_refined_with_max_rounds(&mut img_small, &guest, 3);
+        let mut img_small =
+            CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
+        let (analysis_small, out_small) =
+            discover_refined_with_max_rounds(&mut img_small, &guest, 3);
         assert_eq!(out_small.rounds, 3);
         assert!(out_small.round_limit_hit);
         assert_eq!(analysis_small.functions.len(), 3);
@@ -1579,7 +1622,8 @@ mod probe_tests {
         assert_eq!(analysis_default.functions.len(), MAX_ROUNDS);
 
         // Generous budget converges cleanly.
-        let mut img_full = CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
+        let mut img_full =
+            CodeImage::new(BASE, vec![CodeSection::new(TEXT, &code, true)], vec![TEXT]);
         let (analysis_full, out_full) =
             discover_refined_with_max_rounds(&mut img_full, &guest, chain_len + 1);
         assert_eq!(out_full.rounds, chain_len);
@@ -1606,7 +1650,13 @@ mod probe_tests {
         let pe = empty_pe(BASE);
         assert!(no_return_imports(&pe).is_empty());
         assert_eq!(
-            check_import_slots(&pe, &BridgePlan { imports: Vec::new() }, &analysis),
+            check_import_slots(
+                &pe,
+                &BridgePlan {
+                    imports: Vec::new()
+                },
+                &analysis
+            ),
             SlotCheck::default()
         );
 
@@ -1736,12 +1786,19 @@ mod probe_tests {
             vec![CodeSection::new(u64::MAX - 1, &jmp_bytes, true)],
             Vec::new(),
         );
-        assert_eq!(probe(&wrap_img, u64::MAX - 1), Err(PointerStatus::NotDecodable));
+        assert_eq!(
+            probe(&wrap_img, u64::MAX - 1),
+            Err(PointerStatus::NotDecodable)
+        );
 
         // 4. base_reloc_pointers ignores truncated 8-byte slots and bytes_omitted sections.
         let short_data = [0u8; 4];
         let text_bytes = [0xc3u8];
-        let code_img = CodeImage::new(BASE, vec![CodeSection::new(TEXT, &text_bytes, true)], vec![]);
+        let code_img = CodeImage::new(
+            BASE,
+            vec![CodeSection::new(TEXT, &text_bytes, true)],
+            vec![],
+        );
         let guest = GuestImage {
             image_base: BASE,
             size_of_image: 0x4000,
@@ -1835,8 +1892,12 @@ mod probe_tests {
         outer_swapped.site = TEXT + 0x30;
         let mut overlap_swapped = overlapping;
         overlap_swapped.site = TEXT;
-        analysis_b.jump_tables.insert(overlap_swapped.site, overlap_swapped);
-        analysis_b.jump_tables.insert(outer_swapped.site, outer_swapped);
+        analysis_b
+            .jump_tables
+            .insert(overlap_swapped.site, overlap_swapped);
+        analysis_b
+            .jump_tables
+            .insert(outer_swapped.site, outer_swapped);
         analysis_b.jump_tables.insert(overflowing.site, overflowing);
 
         let ranges_a = jump_table_ranges(&analysis_a);
@@ -2073,7 +2134,11 @@ mod probe_tests {
             Some((PointerStatus::PdataInterior, false)),
             "EH resume target must stay PdataInterior"
         );
-        assert!(analysis_cont.functions[&TEXT].resume_targets.contains(&eh_target));
+        assert!(
+            analysis_cont.functions[&TEXT]
+                .resume_targets
+                .contains(&eh_target)
+        );
         assert_eq!(
             status(mid_instr),
             Some((PointerStatus::PdataInterior, false)),
@@ -2182,9 +2247,17 @@ mod probe_tests {
 
         let (analysis, outcome) = discover_refined(&mut image, &guest);
         assert_eq!(analysis.jump_tables.len(), 1);
-        assert_eq!(analysis.functions.len(), 1, "switch cases must stay intra-function");
+        assert_eq!(
+            analysis.functions.len(),
+            1,
+            "switch cases must stay intra-function"
+        );
         for &va in &case_vas {
-            let cp = outcome.pointers.iter().find(|p| p.va == va).expect("candidate");
+            let cp = outcome
+                .pointers
+                .iter()
+                .find(|p| p.va == va)
+                .expect("candidate");
             assert_eq!(cp.status, PointerStatus::PdataInterior);
             assert!(!cp.lifted);
         }

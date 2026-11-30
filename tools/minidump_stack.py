@@ -11,6 +11,10 @@ playgta6_boot.exe/.pdb from --exe-dir/--pdb-dir (default: the module path record
 A missing or mismatched PDB degrades to module+offset. --guest-exe names the guest PE: frames inside
 its image range are described through tools/guest_symbols.py (names only, never code bytes).
 Dumps hold no full memory and stay local: do not commit them.
+They do carry guest memory in bounded pieces (every guest thread's stack from rsp up, max 1 MiB each,
+and +-64 KiB around each saved register that points into the guest arena, max 256 MiB in all) so
+cdb/WinDbg can read guest frames and heap objects (host address = guest VA + the arena's guest base;
+`db <addr>`). The harness flag --no-dump-guest-memory turns that off.
 """
 import argparse, json, ntpath, os, shutil, struct, subprocess, sys
 

@@ -1273,6 +1273,109 @@ void test_overflow_and_truncation_guards() {
     CHECK(!tile_surface_subresource(tail, 6u, 5u, short_buf.data(), short_buf.size(), short_buf.data(), short_buf.size()));
 }
 
+void test_fast_detile_oracle_parity_and_xor_linearity() {
+    // 1. Exhaustive scalar-oracle parity of tile_subresource_for_test / detile_subresource across
+    //    every non-linear GFX10 swizzle mode, all 5 element sizes (1,2,4,8,16B), non-power-of-two
+    //    partial tiles, and non-zero pipe_bank_xor seeds.
+    const uint32_t layouts[] = {
+        0x101u, 0x102u, 0x103u,  // 256B S/D/R
+        0x105u, 0x106u, 0x107u,  // 4KB S/D/R
+        0x109u, 0x10Au, 0x10Bu,  // 64KB S/D/R
+        0x10Du, 0x10Eu, 0x10Fu,  // VAR S/D/R
+        0x119u, 0x11Au, 0x11Bu,  // 64KB S_X/D_X/R_X
+        0x11Du, 0x11Eu, 0x11Fu,  // VAR S_X/D_X/R_X
+    };
+    const uint32_t fmts[5] = {61u, 56u, 28u, 10u, 2u};  // 1B, 2B, 4B, 8B, 16B
+    const std::pair<uint32_t, uint32_t> dims[] = {{19u, 13u}, {131u, 67u}};
+    for (uint32_t layout : layouts) {
+        const SwizzleMode mode = decode_d3d12_layout(layout);
+        const bool is_xor = (layout >= 0x119u);
+        const uint32_t pbx = is_xor ? 0xA7u : 0x5Au;
+        for (uint32_t fi = 0; fi < 5u; ++fi) {
+            const uint32_t fmt = fmts[fi];
+            const FormatGeometry g = format_geometry(fmt);
+            const auto [w, h] = dims[(layout + fi) & 1u];
+            TextureLayoutDesc desc{fmt, w, h, 1u, 1u, layout, 0u, 1u, pbx};
+            const size_t fp = tiled_footprint_bytes(desc, 0u);
+            CHECK(fp > 0u);
+            // Build tiled buffer using the scalar per-element tiled_byte_offset_2d_xor oracle.
+            const std::vector<uint8_t> linear_ref = make_synthetic_linear(size_t{w} * h * g.bytes_per_block, layout * 37u + fi);
+            std::vector<uint8_t> oracle_tiled(fp, 0u);
+            for (uint32_t y = 0; y < h; ++y) {
+                for (uint32_t x = 0; x < w; ++x) {
+                    const size_t off = tiled_byte_offset_2d_xor(mode, x, y, g.bytes_per_block, w, pbx);
+                    CHECK(off + g.bytes_per_block <= fp);
+                    std::memcpy(oracle_tiled.data() + off,
+                                linear_ref.data() + (size_t{y} * w + x) * g.bytes_per_block, g.bytes_per_block);
+                }
+            }
+            // Fast tile_subresource_for_test must match the scalar oracle byte-for-byte.
+            std::vector<uint8_t> fast_tiled;
+            CHECK(tile_subresource_for_test(desc, 0u, linear_ref.data(), linear_ref.size(), fast_tiled));
+            CHECK(fast_tiled == oracle_tiled);
+            // Fast detile_subresource must recover linear_ref byte-for-byte.
+            std::vector<uint8_t> fast_linear;
+            const DetileResult dr = detile_subresource(desc, 0u, oracle_tiled.data(), oracle_tiled.size(), fast_linear);
+            CHECK(dr.ok && fast_linear == linear_ref);
+        }
+    }
+
+    // 2. Non-power-of-two thick 3D volume with full mip chain (standard mips + mip tails) and _X XOR
+    //    verified element-by-element against surface_element_offset oracle.
+    for (uint32_t layout : {0x105u, 0x109u, 0x119u}) {
+        TextureLayoutDesc vol{28u, 33u, 19u, 9u, 6u, layout, 0u, 1u, layout == 0x119u ? 0x5Du : 0u};
+        const size_t total = surface_bytes(vol);
+        CHECK(total > 0u);
+        std::vector<uint8_t> surface(total, 0x33u);
+        for (uint32_t m = 0; m < vol.mip_levels; ++m) {
+            const uint32_t mw = std::max(1u, vol.width >> m);
+            const uint32_t mh = std::max(1u, vol.height >> m);
+            const uint32_t md = std::max(1u, vol.depth >> m);
+            const std::vector<uint8_t> lin = make_synthetic_linear(size_t{mw} * mh * md * 4u, 9000u + layout + m);
+            CHECK(tile_into_surface(vol, m, lin.data(), lin.size(), surface.data(), surface.size()));
+            // Verify every single voxel matches surface_element_offset().
+            for (uint32_t z = 0; z < md; ++z) {
+                for (uint32_t y = 0; y < mh; ++y) {
+                    for (uint32_t x = 0; x < mw; ++x) {
+                        const uint64_t off = surface_element_offset(vol, m, x, y, z);
+                        CHECK(off != UINT64_MAX && off + 4u <= total);
+                        const size_t loff = ((size_t{z} * mh + y) * mw + x) * 4u;
+                        CHECK(std::memcmp(surface.data() + off, lin.data() + loff, 4u) == 0);
+                    }
+                }
+            }
+            std::vector<uint8_t> out;
+            const DetileResult r = detile_from_surface(vol, m, surface.data(), surface.size(), out);
+            CHECK(r.ok && out == lin);
+        }
+    }
+
+    // 3. Multi-slice linear array (direct-copy detile_linear path, tight 256B-aligned AND custom pitch).
+    for (uint32_t pitch : {0u, 320u}) {
+        TextureLayoutDesc lin_arr{28u, 64u, 12u, 1u, 1u, 0u, pitch, 4u, 0u};
+        const uint32_t eff_pitch = pitch != 0u ? pitch : 256u;
+        const size_t slice_src_bytes = size_t{eff_pitch} * 12u;
+        std::vector<uint8_t> src(slice_src_bytes * 4u, 0xCCu);
+        std::vector<uint8_t> expected_all(size_t{256u} * 12u * 4u, 0u);
+        for (uint32_t s = 0; s < 4u; ++s) {
+            for (uint32_t y = 0; y < 12u; ++y) {
+                for (uint32_t x = 0; x < 256u; ++x) {
+                    const uint8_t v = static_cast<uint8_t>((s * 53u + y * 17u + x) & 0xFFu);
+                    src[s * slice_src_bytes + y * eff_pitch + x] = v;
+                    expected_all[(s * 12u + y) * 256u + x] = v;
+                }
+            }
+        }
+        std::vector<uint8_t> got_all;
+        const DetileResult r_all = detile_from_surface(lin_arr, 0u, src.data(), src.size(), got_all);
+        CHECK(r_all.ok && r_all.slices == 4u && r_all.tiled_bytes_consumed == src.size() && got_all == expected_all);
+        std::vector<uint8_t> got_s2;
+        const DetileResult r_s2 = detile_surface_subresource(lin_arr, 0u, 2u, src.data(), src.size(), got_s2);
+        CHECK(r_s2.ok && r_s2.slices == 1u && got_s2.size() == 256u * 12u);
+        CHECK(std::memcmp(got_s2.data(), expected_all.data() + 2u * 256u * 12u, 256u * 12u) == 0);
+    }
+}
+
 int main() {
     test_planes_and_suggest();
     test_decode_d3d12_layout();
@@ -1301,6 +1404,7 @@ int main() {
     test_bc1_to_bc7_and_hdr_formats_full_chains();
     test_pipe_bank_xor_modes();
     test_overflow_and_truncation_guards();
+    test_fast_detile_oracle_parity_and_xor_linearity();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gfx10_detile: %d failure(s)\n", g_failures);

@@ -57,28 +57,129 @@
 
   // Minimal 32-bit FNV-1a fallback used ONLY if pipeline_cache.js is loaded in a bare VM
   // sandbox without require/importScripts or preloaded PlayGta6PipelineKeyCodec.
-  function standaloneFnv1a64Hex(str) {
-    const s = String(str);
-    let hi = 0xcbf29ce4;
-    let lo = 0x84222325;
-    for (let i = 0; i < s.length; i += 1) {
-      lo = (lo ^ (s.charCodeAt(i) & 0xff)) >>> 0;
+  const STANDALONE_OPAQUE_IDS = new WeakMap();
+  let standaloneNextOpaqueId = 1;
+  const STANDALONE_HASH_STATE = { hi: 0xcbf29ce4, lo: 0x84222325 };
+
+  function standaloneFnv1a64UpdateStr(state, str) {
+    let hi = state.hi;
+    let lo = state.lo;
+    for (let i = 0; i < str.length; i += 1) {
+      lo = (lo ^ (str.charCodeAt(i) & 0xff)) >>> 0;
       const t0 = (lo & 0xffff) * 0x1b3;
       const t1 = (lo >>> 16) * 0x1b3 + (t0 >>> 16);
       hi = (Math.imul(hi, 0x1b3) + ((lo << 8) >>> 0) + (t1 >>> 16)) >>> 0;
       lo = (((t1 & 0xffff) << 16) | (t0 & 0xffff)) >>> 0;
     }
-    return '0x' + (hi >>> 0).toString(16).padStart(8, '0') + (lo >>> 0).toString(16).padStart(8, '0');
+    state.hi = hi;
+    state.lo = lo;
+  }
+
+  function standaloneFnv1a64Hex(str) {
+    const s = String(str);
+    const state = STANDALONE_HASH_STATE;
+    state.hi = 0xcbf29ce4;
+    state.lo = 0x84222325;
+    standaloneFnv1a64UpdateStr(state, s);
+    return (
+      '0x' +
+      (state.hi >>> 0).toString(16).padStart(8, '0') +
+      (state.lo >>> 0).toString(16).padStart(8, '0')
+    );
+  }
+
+  function standaloneHashValue(state, val) {
+    if (val === null) {
+      standaloneFnv1a64UpdateStr(state, 'null;');
+      return;
+    }
+    const t = typeof val;
+    if (t === 'undefined') {
+      standaloneFnv1a64UpdateStr(state, 'undef;');
+      return;
+    }
+    if (t === 'boolean') {
+      standaloneFnv1a64UpdateStr(state, val ? 'b:1;' : 'b:0;');
+      return;
+    }
+    if (t === 'number') {
+      const s = Object.is(val, -0) ? '0' : String(val);
+      standaloneFnv1a64UpdateStr(state, 'n:');
+      standaloneFnv1a64UpdateStr(state, s);
+      standaloneFnv1a64UpdateStr(state, ';');
+      return;
+    }
+    if (t === 'bigint') {
+      standaloneFnv1a64UpdateStr(state, 'bi:');
+      standaloneFnv1a64UpdateStr(state, val.toString(10));
+      standaloneFnv1a64UpdateStr(state, ';');
+      return;
+    }
+    if (t === 'string') {
+      standaloneFnv1a64UpdateStr(state, 's:');
+      standaloneFnv1a64UpdateStr(state, String(val.length));
+      standaloneFnv1a64UpdateStr(state, ':');
+      standaloneFnv1a64UpdateStr(state, val);
+      standaloneFnv1a64UpdateStr(state, ';');
+      return;
+    }
+    if (Array.isArray(val)) {
+      standaloneFnv1a64UpdateStr(state, '[');
+      for (let i = 0; i < val.length; i += 1) {
+        standaloneHashValue(state, val[i]);
+      }
+      standaloneFnv1a64UpdateStr(state, '];');
+      return;
+    }
+    if (t === 'object') {
+      const keys = Object.keys(val);
+      let dataCount = 0;
+      for (let i = 0; i < keys.length; i += 1) {
+        const v = val[keys[i]];
+        if (v !== undefined && typeof v !== 'function') {
+          keys[dataCount++] = keys[i];
+        }
+      }
+      if (dataCount === 0) {
+        let oid = STANDALONE_OPAQUE_IDS.get(val);
+        if (oid === undefined) {
+          oid = standaloneNextOpaqueId++;
+          STANDALONE_OPAQUE_IDS.set(val, oid);
+        }
+        standaloneFnv1a64UpdateStr(state, 'oid:');
+        standaloneFnv1a64UpdateStr(state, String(oid));
+        standaloneFnv1a64UpdateStr(state, ';');
+        return;
+      }
+      keys.length = dataCount;
+      if (dataCount > 1) {
+        keys.sort();
+      }
+      standaloneFnv1a64UpdateStr(state, '{');
+      for (let i = 0; i < dataCount; i += 1) {
+        const k = keys[i];
+        standaloneFnv1a64UpdateStr(state, String(k.length));
+        standaloneFnv1a64UpdateStr(state, ':');
+        standaloneFnv1a64UpdateStr(state, k);
+        standaloneFnv1a64UpdateStr(state, '=');
+        standaloneHashValue(state, val[k]);
+      }
+      standaloneFnv1a64UpdateStr(state, '};');
+      return;
+    }
+    standaloneFnv1a64UpdateStr(state, String(val));
   }
 
   function standaloneHashDescriptorKey(obj) {
-    let text;
-    try {
-      text = JSON.stringify(obj);
-    } catch (_err) {
-      text = String(obj);
-    }
-    return standaloneFnv1a64Hex(text === undefined ? 'undefined' : text);
+    const state = STANDALONE_HASH_STATE;
+    state.hi = 0xcbf29ce4;
+    state.lo = 0x84222325;
+    standaloneHashValue(state, obj);
+    return (
+      '0x' +
+      (state.hi >>> 0).toString(16).padStart(8, '0') +
+      (state.lo >>> 0).toString(16).padStart(8, '0')
+    );
   }
 
   const keyCodec = resolveSiblingModule('PlayGta6PipelineKeyCodec', './pipeline_key_codec.js');
@@ -602,6 +703,7 @@
       this._renderPipelines = new Map();
       this._computePipelines = new Map();
       this._bindGroupLayouts = new Map();
+      this._lruMaps = [this._renderPipelines, this._computePipelines, this._bindGroupLayouts];
       this._interstagePatchedModules = new Map();
       this._interstageInterfaceCache = new Map();
       this._wgslSourceLru = new Map();
@@ -610,8 +712,15 @@
       this._fastComputeLookup = new Map();
       this._fastRenderIntHash = new Map();
       this._fastComputeIntHash = new Map();
+      this._fastLookupMaps = [
+        this._fastRenderLookup,
+        this._fastComputeLookup,
+        this._fastRenderIntHash,
+        this._fastComputeIntHash,
+      ];
       this._renderDescriptorMemo = new WeakMap();
       this._computeDescriptorMemo = new WeakMap();
+      this._mruMapKeys = new WeakMap();
       this._fallbackPipelineLayouts = new Map();
       this._defaultSamplers = new Map();
       this._inFlightRender = new Map();
@@ -631,6 +740,10 @@
       this._shaderPackGeneration = 0;
       this._accessSeq = 0;
       this._hasNonDefaultPriority = false;
+      this._cachedDeviceLimitsDevice = null;
+      this._cachedDeviceVertexLimits = null;
+      this._cachedBaseNormOpts = null;
+      this._attachDeviceLostListener(this._device);
 
       // Pre-allocated rolling compile-latency window & reusable sort scratch buffer (zero-alloc percentiles).
       this._compileLatencyWindow = new Float64Array(this._compileLatencyWindowSize);
@@ -1567,10 +1680,32 @@
       };
     }
 
+    _attachDeviceLostListener(device) {
+      if (!device || !device.lost || typeof device.lost.then !== 'function') {
+        return;
+      }
+      device.lost.then(
+        () => {
+          if (this._device === device) {
+            this.onDeviceLost();
+          }
+        },
+        () => {
+          if (this._device === device) {
+            this.onDeviceLost();
+          }
+        }
+      );
+    }
+
     _deviceVertexLimits() {
-      const limits = this._device && this._device.limits;
+      const dev = this._device;
+      const limits = dev && dev.limits;
       if (!limits || typeof limits !== 'object') {
         return {};
+      }
+      if (this._cachedDeviceLimitsDevice === dev && this._cachedDeviceVertexLimits !== null) {
+        return this._cachedDeviceVertexLimits;
       }
       const out = {};
       if (Number.isInteger(limits.maxVertexBuffers) && limits.maxVertexBuffers > 0) {
@@ -1585,6 +1720,8 @@
       ) {
         out.maxVertexBufferArrayStride = limits.maxVertexBufferArrayStride;
       }
+      this._cachedDeviceLimitsDevice = dev;
+      this._cachedDeviceVertexLimits = out;
       return out;
     }
 
@@ -1861,23 +1998,50 @@
      * @param {GPURenderPipelineDescriptor} descriptor
      * @param {object} [options]
      */
-    normalizeRenderDescriptor(descriptor, options = {}) {
-      const opts = options && typeof options === 'object' ? options : {};
-      const detectedProfile = detectFallbackProfile(descriptor, opts);
-      let fallbackLayout = opts.fallbackLayout;
+    normalizeRenderDescriptor(descriptor, options) {
+      const opts = options && typeof options === 'object' ? options : null;
+      const detectedProfile = detectFallbackProfile(descriptor, opts || undefined);
+      let fallbackLayout = opts ? opts.fallbackLayout : undefined;
       if (
         detectedProfile !== null &&
+        opts &&
         opts.layoutMode === 'explicit' &&
         (fallbackLayout === undefined || fallbackLayout === null)
       ) {
         fallbackLayout = this.getOrCreateFallbackPipelineLayout(detectedProfile);
       }
 
+      if (opts === null && fallbackLayout === undefined) {
+        const dev = this._device;
+        const devLimits = dev ? dev.limits : undefined;
+        const devFeatures = dev ? dev.features : undefined;
+        if (
+          this._cachedBaseNormOpts === null ||
+          this._cachedDeviceLimitsDevice !== dev ||
+          this._cachedLimitsRef !== devLimits ||
+          this._cachedFeaturesRef !== devFeatures
+        ) {
+          this._cachedDeviceLimitsDevice = null;
+          this._cachedDeviceVertexLimits = null;
+          const baseOpts = {
+            ...this._deviceVertexLimits(),
+            defaultColorFormat: this._defaultColorFormat,
+          };
+          if (devFeatures) {
+            baseOpts.deviceFeatures = devFeatures;
+          }
+          this._cachedLimitsRef = devLimits;
+          this._cachedFeaturesRef = devFeatures;
+          this._cachedBaseNormOpts = baseOpts;
+        }
+        return normalizeRenderPipelineDescriptor(descriptor, this._cachedBaseNormOpts);
+      }
+
       const mergedOpts = {
         ...this._deviceVertexLimits(),
         defaultColorFormat: this._defaultColorFormat,
         ...(this._device && this._device.features ? { deviceFeatures: this._device.features } : {}),
-        ...opts,
+        ...(opts || {}),
       };
       if (fallbackLayout !== undefined) {
         mergedOpts.fallbackLayout = fallbackLayout;
@@ -1938,6 +2102,9 @@
     }
 
     _consumeInFlightPriority(kind, key, basePriority) {
+      if (this._inFlightPriorities.size === 0) {
+        return basePriority;
+      }
       const mapKey = `${kind}:${key}`;
       const promoted = this._inFlightPriorities.get(mapKey);
       if (promoted === undefined) {
@@ -1953,6 +2120,9 @@
     }
 
     _clearInFlightPriority(kind, key) {
+      if (this._inFlightPriorities.size === 0) {
+        return;
+      }
       this._inFlightPriorities.delete(`${kind}:${key}`);
     }
 
@@ -2008,7 +2178,7 @@
     }
 
     _evictOneAcrossAllMaps(excludeMap, excludeKey, maxAllowedRank) {
-      const maps = [this._renderPipelines, this._computePipelines, this._bindGroupLayouts];
+      const maps = this._lruMaps;
       let bestMap = null;
       let bestKey;
       let bestEntry = null;
@@ -2098,7 +2268,15 @@
       return removed;
     }
 
-    _getLru(map, key, priority = null) {
+    _touchMapTail(map, key, value) {
+      if (map.size > 1 && this._mruMapKeys.get(map) !== key) {
+        map.delete(key);
+        map.set(key, value);
+      }
+      this._mruMapKeys.set(map, key);
+    }
+
+    _getLruEntry(map, key, priority = null) {
       const entry = map.get(key);
       if (entry === undefined) {
         return undefined;
@@ -2108,10 +2286,13 @@
       if (priority !== null && priority !== undefined) {
         this._promoteEntryPriority(entry, priority);
       }
-      // Refresh LRU recency by reinserting at the tail of the Map.
-      map.delete(key);
-      map.set(key, entry);
-      return entry.value;
+      this._touchMapTail(map, key, entry);
+      return entry;
+    }
+
+    _getLru(map, key, priority = null) {
+      const entry = this._getLruEntry(map, key, priority);
+      return entry !== undefined ? entry.value : undefined;
     }
 
     _setLru(map, key, value, compileMs, maxSize, priority = null) {
@@ -2141,6 +2322,7 @@
         alive: true,
       };
       map.set(key, entry);
+      this._mruMapKeys.set(map, key);
       while (map.size > maxSize) {
         if (!this._evictOneFromMap(map, key)) {
           break;
@@ -2157,6 +2339,10 @@
       this._fastComputeLookup.clear();
       this._fastRenderIntHash.clear();
       this._fastComputeIntHash.clear();
+      this._mruMapKeys.delete(this._fastRenderLookup);
+      this._mruMapKeys.delete(this._fastComputeLookup);
+      this._mruMapKeys.delete(this._fastRenderIntHash);
+      this._mruMapKeys.delete(this._fastComputeIntHash);
       this._renderDescriptorMemo = new WeakMap();
       this._computeDescriptorMemo = new WeakMap();
     }
@@ -2177,8 +2363,7 @@
       if (priority !== null && priority !== undefined) {
         this._promoteEntryPriority(entry, priority);
       }
-      lruMap.delete(canonicalKey);
-      lruMap.set(canonicalKey, entry);
+      this._touchMapTail(lruMap, canonicalKey, entry);
     }
 
     _setFastLookup(map, fastKey, canonicalKey, entry) {
@@ -2194,6 +2379,7 @@
         entry,
         generation: this._generation,
       });
+      this._mruMapKeys.set(map, normalizedKey);
       while (map.size > this._maxFastLookupEntries) {
         const oldestKey = map.keys().next().value;
         map.delete(oldestKey);
@@ -2210,8 +2396,7 @@
         map.delete(normalizedKey);
         return undefined;
       }
-      map.delete(normalizedKey);
-      map.set(normalizedKey, rec);
+      this._touchMapTail(map, normalizedKey, rec);
       this._touchBackingLru(lruMap, rec.canonicalKey, rec.entry, priority);
       return rec.entry.value;
     }
@@ -2230,6 +2415,7 @@
         regVer: getShaderModuleRegistryVersion(),
         snapshot,
       });
+      this._mruMapKeys.set(map, intHash);
       while (map.size > this._maxFastLookupEntries) {
         const oldestKey = map.keys().next().value;
         map.delete(oldestKey);
@@ -2276,8 +2462,7 @@
       if (!matchesRenderSnapshot(descriptor, rec.snapshot)) {
         return undefined;
       }
-      this._fastRenderIntHash.delete(intHash);
-      this._fastRenderIntHash.set(intHash, rec);
+      this._touchMapTail(this._fastRenderIntHash, intHash, rec);
       this._touchBackingLru(this._renderPipelines, rec.canonicalKey, rec.entry, priority);
       this._renderDescriptorMemo.set(descriptor, rec);
       return rec.entry.value;
@@ -2323,8 +2508,7 @@
       if (!matchesComputeSnapshot(descriptor, rec.snapshot)) {
         return undefined;
       }
-      this._fastComputeIntHash.delete(intHash);
-      this._fastComputeIntHash.set(intHash, rec);
+      this._touchMapTail(this._fastComputeIntHash, intHash, rec);
       this._touchBackingLru(this._computePipelines, rec.canonicalKey, rec.entry, priority);
       this._computeDescriptorMemo.set(descriptor, rec);
       return rec.entry.value;
@@ -2650,15 +2834,18 @@
 
       const asyncCache = this._asyncPipelineCache;
       if (asyncCache) {
-        const candidates = [];
-        if (rawHint !== undefined && rawHint !== null) candidates.push(rawHint);
-        if (key !== null && key !== undefined && key !== rawHint) candidates.push(key);
-        for (let i = 0; i < candidates.length; i += 1) {
-          const target = candidates[i];
-          if (typeof asyncCache.promoteOnDraw === 'function') {
-            if (asyncCache.promoteOnDraw(target, kind)) promoted = true;
-          } else if (typeof asyncCache.promote === 'function') {
-            if (asyncCache.promote(target, 'critical', kind)) promoted = true;
+        const hasPromoteOnDraw = typeof asyncCache.promoteOnDraw === 'function';
+        const hasPromote = !hasPromoteOnDraw && typeof asyncCache.promote === 'function';
+        if (hasPromoteOnDraw || hasPromote) {
+          if (rawHint !== undefined && rawHint !== null) {
+            if (hasPromoteOnDraw ? asyncCache.promoteOnDraw(rawHint, kind) : asyncCache.promote(rawHint, 'critical', kind)) {
+              promoted = true;
+            }
+          }
+          if (key !== null && key !== undefined && key !== rawHint) {
+            if (hasPromoteOnDraw ? asyncCache.promoteOnDraw(key, kind) : asyncCache.promote(key, 'critical', kind)) {
+              promoted = true;
+            }
           }
         }
       }
@@ -2929,8 +3116,18 @@
       if (opts.clearPipelines === true || opts.invalidatePipelines === true) {
         clearedPipelines = this._renderPipelines.size + this._computePipelines.size;
         this._generation += 1;
+        for (const entry of this._renderPipelines.values()) {
+          entry.alive = false;
+          entry.value = null;
+        }
+        for (const entry of this._computePipelines.values()) {
+          entry.alive = false;
+          entry.value = null;
+        }
         this._renderPipelines.clear();
         this._computePipelines.clear();
+        this._mruMapKeys.delete(this._renderPipelines);
+        this._mruMapKeys.delete(this._computePipelines);
         this._interstagePatchedModules.clear();
         this._interstageInterfaceCache.clear();
         this._inFlightRender.clear();
@@ -3221,13 +3418,12 @@
         (typeof keyHint === 'string' || typeof keyHint === 'bigint' || typeof keyHint === 'number')
       ) {
         const hintKey = this._resolveKey(null, keyHint);
-        const hintCached = this._getLru(this._renderPipelines, hintKey, priority);
-        if (hintCached !== undefined) {
-          const lruEntry = this._renderPipelines.get(hintKey);
-          this._setFastLookup(this._fastRenderLookup, hintKey, hintKey, lruEntry);
-          this._setFastLookup(this._fastRenderLookup, keyHint, hintKey, lruEntry);
+        const hintEntry = this._getLruEntry(this._renderPipelines, hintKey, priority);
+        if (hintEntry !== undefined) {
+          this._setFastLookup(this._fastRenderLookup, hintKey, hintKey, hintEntry);
+          this._setFastLookup(this._fastRenderLookup, keyHint, hintKey, hintEntry);
           this._stats.renderHits += 1;
-          return hintCached;
+          return hintEntry.value;
         }
         if (this._hitQuarantine(hintKey, 'render')) {
           return null;
@@ -3239,18 +3435,18 @@
       const effectiveDescriptor = norm.descriptor;
 
       const key = this._resolveKey(effectiveDescriptor, keyHint);
-      const cached = this._getLru(this._renderPipelines, key, priority);
-      if (cached !== undefined) {
+      const cachedEntry = this._getLruEntry(this._renderPipelines, key, priority);
+      if (cachedEntry !== undefined) {
         this._populateFastRenderEntry(
           descriptor,
           norm,
           key,
           keyHint,
           opts,
-          this._renderPipelines.get(key)
+          cachedEntry
         );
         this._stats.renderHits += 1;
-        return cached;
+        return cachedEntry.value;
       }
 
       if (this._hitQuarantine(key, 'render')) {
@@ -3366,13 +3562,12 @@
         } catch (err) {
           return Promise.reject(err);
         }
-        const hintCached = this._getLru(this._renderPipelines, hintKey, priority);
-        if (hintCached !== undefined) {
-          const lruEntry = this._renderPipelines.get(hintKey);
-          this._setFastLookup(this._fastRenderLookup, hintKey, hintKey, lruEntry);
-          this._setFastLookup(this._fastRenderLookup, keyHint, hintKey, lruEntry);
+        const hintEntry = this._getLruEntry(this._renderPipelines, hintKey, priority);
+        if (hintEntry !== undefined) {
+          this._setFastLookup(this._fastRenderLookup, hintKey, hintKey, hintEntry);
+          this._setFastLookup(this._fastRenderLookup, keyHint, hintKey, hintEntry);
           this._stats.renderHits += 1;
-          return Promise.resolve(hintCached);
+          return Promise.resolve(hintEntry.value);
         }
         const hintInFlight = this._inFlightRender.get(hintKey);
         if (hintInFlight !== undefined) {
@@ -3409,18 +3604,18 @@
       }
 
       const effectiveDescriptor = norm.descriptor;
-      const cached = this._getLru(this._renderPipelines, key, priority);
-      if (cached !== undefined) {
+      const cachedEntry = this._getLruEntry(this._renderPipelines, key, priority);
+      if (cachedEntry !== undefined) {
         this._populateFastRenderEntry(
           descriptor,
           norm,
           key,
           keyHint,
           opts,
-          this._renderPipelines.get(key)
+          cachedEntry
         );
         this._stats.renderHits += 1;
-        return Promise.resolve(cached);
+        return Promise.resolve(cachedEntry.value);
       }
 
       const isDrawnPriority =
@@ -3726,13 +3921,12 @@
         (typeof keyHint === 'string' || typeof keyHint === 'bigint' || typeof keyHint === 'number')
       ) {
         const hintKey = this._resolveKey(null, keyHint);
-        const hintCached = this._getLru(this._computePipelines, hintKey, priority);
-        if (hintCached !== undefined) {
-          const lruEntry = this._computePipelines.get(hintKey);
-          this._setFastLookup(this._fastComputeLookup, hintKey, hintKey, lruEntry);
-          this._setFastLookup(this._fastComputeLookup, keyHint, hintKey, lruEntry);
+        const hintEntry = this._getLruEntry(this._computePipelines, hintKey, priority);
+        if (hintEntry !== undefined) {
+          this._setFastLookup(this._fastComputeLookup, hintKey, hintKey, hintEntry);
+          this._setFastLookup(this._fastComputeLookup, keyHint, hintKey, hintEntry);
           this._stats.computeHits += 1;
-          return hintCached;
+          return hintEntry.value;
         }
         if (this._hitQuarantine(hintKey, 'compute')) {
           return null;
@@ -3743,17 +3937,17 @@
       const effectiveDescriptor = norm.descriptor;
 
       const key = this._resolveKey(effectiveDescriptor, keyHint);
-      const cached = this._getLru(this._computePipelines, key, priority);
-      if (cached !== undefined) {
+      const cachedEntry = this._getLruEntry(this._computePipelines, key, priority);
+      if (cachedEntry !== undefined) {
         this._populateFastComputeEntry(
           descriptor,
           norm,
           key,
           keyHint,
-          this._computePipelines.get(key)
+          cachedEntry
         );
         this._stats.computeHits += 1;
-        return cached;
+        return cachedEntry.value;
       }
 
       if (this._hitQuarantine(key, 'compute')) {
@@ -3843,13 +4037,12 @@
         } catch (err) {
           return Promise.reject(err);
         }
-        const hintCached = this._getLru(this._computePipelines, hintKey, priority);
-        if (hintCached !== undefined) {
-          const lruEntry = this._computePipelines.get(hintKey);
-          this._setFastLookup(this._fastComputeLookup, hintKey, hintKey, lruEntry);
-          this._setFastLookup(this._fastComputeLookup, keyHint, hintKey, lruEntry);
+        const hintEntry = this._getLruEntry(this._computePipelines, hintKey, priority);
+        if (hintEntry !== undefined) {
+          this._setFastLookup(this._fastComputeLookup, hintKey, hintKey, hintEntry);
+          this._setFastLookup(this._fastComputeLookup, keyHint, hintKey, hintEntry);
           this._stats.computeHits += 1;
-          return Promise.resolve(hintCached);
+          return Promise.resolve(hintEntry.value);
         }
         const hintInFlight = this._inFlightCompute.get(hintKey);
         if (hintInFlight !== undefined) {
@@ -3882,17 +4075,17 @@
       }
 
       const effectiveDescriptor = norm.descriptor;
-      const cached = this._getLru(this._computePipelines, key, priority);
-      if (cached !== undefined) {
+      const cachedEntry = this._getLruEntry(this._computePipelines, key, priority);
+      if (cachedEntry !== undefined) {
         this._populateFastComputeEntry(
           descriptor,
           norm,
           key,
           keyHint,
-          this._computePipelines.get(key)
+          cachedEntry
         );
         this._stats.computeHits += 1;
-        return Promise.resolve(cached);
+        return Promise.resolve(cachedEntry.value);
       }
 
       const isDrawnPriority =
@@ -4077,6 +4270,8 @@
       let deduped = 0;
 
       const itemKeys = new Array(list.length);
+      const itemNorms = new Array(list.length);
+      const pendingKeySet = new Set();
       for (let i = 0; i < list.length; i += 1) {
         const item = list[i];
         const wrapped = isDescriptorWrapper(item);
@@ -4084,22 +4279,32 @@
         const keyHint = wrapped ? item.keyHint : undefined;
         try {
           if (keyHint !== undefined && keyHint !== null) {
-            itemKeys[i] = this._resolveKey(null, keyHint);
+            const k = this._resolveKey(null, keyHint);
+            itemKeys[i] = k;
+            itemNorms[i] = null;
+            pendingKeySet.add(k);
           } else {
             const rawItemOpts = wrapped ? item.options : undefined;
             const normPreview = isRender
               ? this.normalizeRenderDescriptor(desc, rawItemOpts)
               : normalizeComputePipelineDescriptor(desc);
-            itemKeys[i] = this._resolveKey(normPreview.descriptor, undefined);
+            const k = this._resolveKey(normPreview.descriptor, undefined);
+            itemKeys[i] = k;
+            itemNorms[i] = normPreview;
+            pendingKeySet.add(k);
           }
         } catch (_err) {
           itemKeys[i] = null;
+          itemNorms[i] = null;
         }
       }
 
       const activeQueueHandle = {
         kind: isRender ? 'render' : 'compute',
         promoteKey(targetKey) {
+          if (!pendingKeySet.has(targetKey)) {
+            return false;
+          }
           for (let pos = cursor; pos < workOrder.length; pos += 1) {
             const origIdx = workOrder[pos];
             if (itemKeys[origIdx] === targetKey) {
@@ -4114,6 +4319,7 @@
               return !alreadyCritical;
             }
           }
+          pendingKeySet.delete(targetKey);
           return false;
         },
       };
@@ -4134,11 +4340,17 @@
                 ? { ...rawItemOpts, priority: effectivePriority }
                 : { priority: effectivePriority }
               : rawItemOpts;
-          const norm = isRender
-            ? this.normalizeRenderDescriptor(desc, itemOpts)
-            : normalizeComputePipelineDescriptor(desc);
+          const norm =
+            itemNorms[origIdx] !== null
+              ? itemNorms[origIdx]
+              : isRender
+                ? this.normalizeRenderDescriptor(desc, itemOpts)
+                : normalizeComputePipelineDescriptor(desc);
           const effectiveDesc = norm.descriptor;
-          const key = this._resolveKey(effectiveDesc, keyHint);
+          const key =
+            itemKeys[origIdx] !== null
+              ? itemKeys[origIdx]
+              : this._resolveKey(effectiveDesc, keyHint);
           const wasCached = cacheMap.has(key);
           const wasInFlight = !wasCached && inFlightMap.has(key);
           const wasQuarantined =
@@ -4312,6 +4524,9 @@
             if (regLayout !== undefined) meta.layoutId = regLayout;
           }
         }
+        if (typeof prewarmer.recordFromDescriptorSilent === 'function') {
+          return prewarmer.recordFromDescriptorSilent(kind, descriptor, meta);
+        }
         return prewarmer.recordFromDescriptor(kind, descriptor, meta);
       } catch (_err) {
         return null;
@@ -4432,12 +4647,7 @@
     }
 
     _sweepDeadFastLookups() {
-      const fastMaps = [
-        this._fastRenderLookup,
-        this._fastComputeLookup,
-        this._fastRenderIntHash,
-        this._fastComputeIntHash,
-      ];
+      const fastMaps = this._fastLookupMaps;
       for (let i = 0; i < fastMaps.length; i += 1) {
         const m = fastMaps[i];
         if (!m || m.size === 0) continue;
@@ -4501,7 +4711,7 @@
         return 0;
       }
       if (target === 0) {
-        const maps = [this._renderPipelines, this._computePipelines, this._bindGroupLayouts];
+        const maps = this._lruMaps;
         let removed = 0;
         for (let i = 0; i < maps.length; i += 1) {
           const map = maps[i];
@@ -4511,6 +4721,7 @@
             removed += 1;
           }
           map.clear();
+          this._mruMapKeys.delete(map);
         }
         this._interstagePatchedModules.clear();
         this._interstageInterfaceCache.clear();
@@ -4548,7 +4759,7 @@
         if (!this._hasNonDefaultPriority) {
           return 0;
         }
-        const maps = [this._renderPipelines, this._computePipelines, this._bindGroupLayouts];
+        const maps = this._lruMaps;
         let removed = 0;
         for (let i = 0; i < maps.length; i += 1) {
           const map = maps[i];
@@ -4655,9 +4866,16 @@
      */
     clear(options = {}) {
       this._generation += 1;
-      this._renderPipelines.clear();
-      this._computePipelines.clear();
-      this._bindGroupLayouts.clear();
+      const lruMaps = this._lruMaps;
+      for (let i = 0; i < lruMaps.length; i += 1) {
+        const map = lruMaps[i];
+        for (const entry of map.values()) {
+          entry.alive = false;
+          entry.value = null;
+        }
+        map.clear();
+        this._mruMapKeys.delete(map);
+      }
       this._interstagePatchedModules.clear();
       this._interstageInterfaceCache.clear();
       this.releaseAllShaderModuleSources();
@@ -4722,6 +4940,12 @@
         return false;
       }
       this._device = device;
+      this._cachedDeviceLimitsDevice = null;
+      this._cachedDeviceVertexLimits = null;
+      this._cachedBaseNormOpts = null;
+      this._cachedLimitsRef = undefined;
+      this._cachedFeaturesRef = undefined;
+      this._attachDeviceLostListener(device);
       if (this._psoPrewarmer && typeof this._psoPrewarmer.setDevice === 'function') {
         this._psoPrewarmer.setDevice(device, { cancel: false });
       }

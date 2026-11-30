@@ -394,6 +394,15 @@ void test_heap_stress() {
     constexpr int kThreads = 8;
     constexpr int kOps = 2500;
     std::atomic<int> errors{0};
+    // Per-site counts: a failure of this stress test must say which check fired (it is flaky on CI only).
+    static const char* const kSites[] = {"HeapSize/content mismatch on verify", "HeapAlloc returned 0 or misaligned",
+                                         "HEAP_ZERO_MEMORY block not zero", "HeapReAlloc returned 0 or misaligned",
+                                         "realloc lost the kept bytes", "HeapFree failed (op)", "HeapFree failed (cleanup)"};
+    std::atomic<int> by_site[7]{};
+    auto bad = [&](int site) {
+        by_site[site].fetch_add(1);
+        errors.fetch_add(1);
+    };
 
     auto worker = [&](int tid) {
         struct Live {
@@ -407,7 +416,7 @@ void test_heap_stress() {
 
         auto verify = [&](const Live& b) {
             if (HeapSize(b.heap, 0, b.addr) != b.size || !all_equal(b.addr, b.size, b.tag)) {
-                errors.fetch_add(1);
+                bad(0);
             }
         };
 
@@ -423,11 +432,11 @@ void test_heap_stress() {
                 const uint8_t tag = static_cast<uint8_t>((tid * 31 + op) | 1);
                 const uint64_t p = HeapAlloc(h, (r & 0x200) ? HEAP_ZERO_MEMORY : 0, size);
                 if (p == 0 || (p % 16) != 0) {
-                    errors.fetch_add(1);
+                    bad(1);
                     continue;
                 }
                 if ((r & 0x200) && !all_equal(p, size, 0)) {
-                    errors.fetch_add(1);
+                    bad(2);
                 }
                 fill(p, size, tag);
                 live.push_back(Live{h, p, size, tag});
@@ -438,11 +447,11 @@ void test_heap_stress() {
                 const uint64_t new_size = (r >> 24) % 4096;
                 const uint64_t q = HeapReAlloc(b.heap, 0, b.addr, new_size);
                 if (q == 0 || (q % 16) != 0) {
-                    errors.fetch_add(1);
+                    bad(3);
                     continue;
                 }
                 if (!all_equal(q, std::min(b.size, new_size), b.tag)) {
-                    errors.fetch_add(1);
+                    bad(4);
                 }
                 fill(q, new_size, b.tag);
                 b.addr = q;
@@ -451,7 +460,7 @@ void test_heap_stress() {
                 const size_t idx = static_cast<size_t>((r >> 8) % live.size());
                 verify(live[idx]);
                 if (!HeapFree(live[idx].heap, 0, live[idx].addr)) {
-                    errors.fetch_add(1);
+                    bad(5);
                 }
                 live[idx] = live.back();
                 live.pop_back();
@@ -460,7 +469,7 @@ void test_heap_stress() {
         for (const Live& b : live) {
             verify(b);
             if (!HeapFree(b.heap, 0, b.addr)) {
-                errors.fetch_add(1);
+                bad(6);
             }
         }
     };
@@ -473,6 +482,13 @@ void test_heap_stress() {
         t.join();
     }
 
+    if (errors.load() != 0) {
+        for (int i = 0; i < 7; ++i) {
+            if (by_site[i].load() != 0) {
+                std::printf("heap stress: %d x %s\n", by_site[i].load(), kSites[i]);
+            }
+        }
+    }
     CHECK(errors.load() == 0);
     CHECK(HeapValidate(process, 0, 0));
     CHECK(HeapValidate(shared_private, 0, 0));
@@ -915,6 +931,131 @@ void test_lifted_module_takes_over_shim_name() {
     CHECK(resolve_import("Bink2Scarlett.dll", "BinkClose") == kBase + 0x1000);
 }
 
+void test_process_heap_fast_path_and_64bin_stress() {
+    const Handle proc_heap = GetProcessHeap();
+    CHECK(proc_heap != kNullHandle);
+
+    // 1. Multi-threaded process-heap fast path (lock-free HeapRegistry lookup + unlocked zeroing).
+    constexpr int kThreads = 8;
+    constexpr int kIters = 300;
+    std::atomic<int> errors{0};
+    auto worker = [&](int tid) {
+        struct Slot {
+            uint64_t va = 0;
+            uint64_t size = 0;
+            uint8_t tag = 0;
+        };
+        Slot slots[12]{};
+        XorShift rng{0x123456789ABCDEF0ULL ^ (static_cast<uint64_t>(tid + 1) * 0x9E3779B97F4A7C15ULL)};
+        for (int iter = 0; iter < kIters; ++iter) {
+            const size_t idx = static_cast<size_t>(rng.next() % 12);
+            Slot& s = slots[idx];
+            if (s.va != 0) {
+                if (HeapSize(proc_heap, 0, s.va) != s.size || !HeapValidate(proc_heap, 0, s.va)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (!all_equal(s.va, s.size, s.tag)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                if ((rng.next() & 3u) == 0 && s.size < 32768) {
+                    const uint64_t next_sz = s.size + 32 + (rng.next() % 4096);
+                    const uint64_t q = HeapReAlloc(proc_heap, HEAP_ZERO_MEMORY, s.va, next_sz);
+                    if (q == 0 || HeapSize(proc_heap, 0, q) != next_sz) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                        continue;
+                    }
+                    if (!all_equal(q, s.size, s.tag) || !all_equal(q + s.size, next_sz - s.size, 0)) {
+                        errors.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    fill(q + s.size, next_sz - s.size, s.tag);
+                    s.va = q;
+                    s.size = next_sz;
+                    continue;
+                }
+                if (!HeapFree(proc_heap, 0, s.va)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                s = Slot{};
+            } else {
+                const uint64_t r = rng.next();
+                const uint64_t sz = (r % 25 == 0) ? (65536 + (r % 65536)) : (16 + (r % 8192));
+                const uint64_t p = HeapAlloc(proc_heap, HEAP_ZERO_MEMORY, sz);
+                if (p == 0 || (p % 16) != 0 || HeapSize(proc_heap, 0, p) != sz) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                if (!all_equal(p, sz, 0)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                const uint8_t tag = static_cast<uint8_t>(1 + ((tid * 17 + iter) % 250));
+                fill(p, sz, tag);
+                s = {p, sz, tag};
+            }
+        }
+        for (Slot& s : slots) {
+            if (s.va != 0) {
+                if (!all_equal(s.va, s.size, s.tag) || !HeapFree(proc_heap, 0, s.va)) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(errors.load() == 0);
+    CHECK(HeapValidate(proc_heap, 0, 0));
+
+    // 2. Private heap across many segregated bin classes with alternating frees & coalescing.
+    const Handle priv = HeapCreate(0, 0, 0);
+    CHECK(priv != kNullHandle);
+    std::vector<std::pair<uint64_t, uint64_t>> blocks;
+    for (int exp = 4; exp <= 18; ++exp) {
+        const uint64_t base_sz = uint64_t{1} << exp;
+        for (int k = 0; k < 4; ++k) {
+            const uint64_t sz = base_sz + static_cast<uint64_t>(k) * 16u;
+            const uint64_t p = HeapAlloc(priv, HEAP_ZERO_MEMORY, sz);
+            CHECK(p != 0 && HeapSize(priv, 0, p) == sz);
+            blocks.push_back({p, sz});
+        }
+    }
+    CHECK(HeapValidate(priv, 0, 0));
+    for (size_t i = 0; i < blocks.size(); i += 2) {
+        CHECK(HeapFree(priv, 0, blocks[i].first));
+    }
+    CHECK(HeapValidate(priv, 0, 0));
+    for (size_t i = 1; i < blocks.size(); i += 2) {
+        CHECK(HeapFree(priv, 0, blocks[i].first));
+    }
+    CHECK(HeapValidate(priv, 0, 0));
+    CHECK(HeapDestroy(priv));
+
+    // 3. Long module name (>128-byte stack buffer fallback) and ordinal forwarder edge cases.
+    const std::string long_mod = std::string(150, 'M') + ".dll";
+    const Handle lm = register_virtual_module(long_mod);
+    CHECK(lm != kNullHandle);
+    CHECK(register_export(long_mod, "LongFn", 7, 0xCAFE0001ULL));
+    std::string long_mod_lower = long_mod;
+    std::transform(long_mod_lower.begin(), long_mod_lower.end(), long_mod_lower.begin(),
+                   [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
+    CHECK(GetModuleHandleA(long_mod_lower.c_str()) == lm);
+    CHECK(resolve_import(long_mod_lower, "LongFn") == 0xCAFE0001ULL);
+
+    CHECK(register_virtual_module("fwd_edge.dll") != kNullHandle);
+    CHECK(register_export_forwarder("fwd_edge.dll", "GoodOrd", 1, long_mod_lower + ".#7"));
+    CHECK(register_export_forwarder("fwd_edge.dll", "BadOrdAlpha", 2, long_mod_lower + ".#7x"));
+    CHECK(register_export_forwarder("fwd_edge.dll", "BadOrdOverflow", 3, long_mod_lower + ".#99999999999999"));
+    CHECK(resolve_import("fwd_edge.dll", "GoodOrd") == 0xCAFE0001ULL);
+    CHECK(resolve_import("fwd_edge.dll", "BadOrdAlpha") == 0);
+    CHECK(resolve_import("fwd_edge.dll", "BadOrdOverflow") == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -930,6 +1071,7 @@ int main() {
     test_get_proc_address();
     test_concurrent_registration();
     test_lifted_module_takes_over_shim_name();
+    test_process_heap_fast_path_and_64bin_stress();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_win32_loader failed with %d failure(s)\n", g_failures);

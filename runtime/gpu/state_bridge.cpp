@@ -710,12 +710,25 @@ void StateBridgeDevice::register_buffer(uint32_t resource_id, uint64_t gpu_va, u
                                         uint64_t allocated_size) {
     std::unique_lock lock(resources_mutex_);
     if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-        buffers_by_va_.erase(it->second);
+        erase_buffer_va_locked(it->second, resource_id);
     }
-    buffers_by_va_[gpu_va] = {resource_id, byte_size};
+    buffers_by_va_[gpu_va].emplace_back(resource_id, byte_size);
     retired_resources_.erase(resource_id);
     buffer_va_[resource_id] = gpu_va;
     buffer_allocated_[resource_id] = std::max(byte_size, allocated_size);
+}
+
+void StateBridgeDevice::erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id) {
+    auto it = buffers_by_va_.find(gpu_va);
+    if (it == buffers_by_va_.end()) {
+        return;
+    }
+    auto& live = it->second;
+    live.erase(std::remove_if(live.begin(), live.end(), [&](const auto& e) { return e.first == resource_id; }),
+               live.end());
+    if (live.empty()) {
+        buffers_by_va_.erase(it);
+    }
 }
 
 uint64_t StateBridgeDevice::buffer_allocated_size(uint32_t resource_id) const {
@@ -761,7 +774,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
             known = true;
         }
         if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-            buffers_by_va_.erase(it->second);
+            erase_buffer_va_locked(it->second, resource_id);
             buffer_va_.erase(it);
             known = true;
         }
@@ -1970,10 +1983,33 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     }
     std::lock_guard lock(objects_mutex_);
     desc->has_layout = true;
-    desc->layout.content_id = layout->content_id;
-    for (const GroupLayoutRecord* g : layout->groups) {
+    // A mesh layout is described by the layout it extends plus the output group's shape.
+    const PipelineLayoutRecord* base = layout;
+    if (layout->mesh_base != nullptr) {
+        base = layout->mesh_base;
+        if (base->rt_arena || base->mesh_base != nullptr) {
+            return false;
+        }
+        desc->layout.mesh = true;
+        desc->layout.mesh_visibility = layout->mesh_spec >> 8;
+        desc->layout.mesh_binding_type = static_cast<uint8_t>(layout->mesh_spec & 0xFFu);
+    }
+    desc->layout.content_id = base->content_id;
+    size_t group_count = base->groups.size();
+    if (base->rt_arena) {
+        // The last group is the runtime's arena group: replay interns it again from rt_arena (the groups
+        // before it, padding included, are recorded as they are).
+        if (group_count == 0 || !base->groups[group_count - 1]->runtime_owned) {
+            return false;
+        }
+        --group_count;
+        desc->layout.rt_arena = true;
+        desc->layout.rt_address_sources = base->rt_address_sources;
+    }
+    for (size_t i = 0; i < group_count; ++i) {
+        const GroupLayoutRecord* g = base->groups[i];
         if (g->runtime_owned) {
-            return false;  // bound by the runtime itself (mesh output): not replayable from a warm list
+            return false;  // bound by the runtime itself and not one of the two shapes replay rebuilds
         }
         GroupLayoutDesc gd;
         gd.content_id = g->header.content_id;
@@ -1990,6 +2026,23 @@ bool StateBridgeDevice::describe_layout(const PipelineLayoutRecord* layout, Prew
     return true;
 }
 
+void StateBridgeDevice::note_stage_without_pack_key(uint32_t module) {
+    PrewarmNoKey cause = PrewarmNoKey::NoModule;
+    uint64_t identity = 0;
+    if (module != 0) {
+        cause = PrewarmNoKey::Runtime;
+        std::shared_lock lock(resources_mutex_);
+        for (const auto& [id, m] : shader_modules_) {
+            if (m == module) {
+                identity = id;
+                if (mesh_draw_identities_.count(id) != 0) cause = PrewarmNoKey::MeshDraw;
+                break;
+            }
+        }
+    }
+    pipeline_prewarm().note_no_key(cause, identity);
+}
+
 void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey& key, uint32_t vs_module,
                                                  uint32_t fs_module, const PipelineLayoutRecord* layout) {
     if (!module_pack_key_) {
@@ -1999,8 +2052,13 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
     d.kind = kPrewarmKindGraphics;
     d.pack_key0 = module_pack_key_(vs_module);
     d.pack_key1 = fs_module != 0 ? module_pack_key_(fs_module) : 0;
-    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0) || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0)) {
+        note_stage_without_pack_key(d.pack_key0 == 0 ? vs_module : fs_module);
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0, d.pack_key1);
+        return;
     }
     d.graphics = key;
     pipeline_prewarm().note_title_pipeline_full(d.kind, d.pack_key0, d.pack_key1, encode_prewarm_pipeline_desc(d));
@@ -2014,7 +2072,12 @@ void StateBridgeDevice::record_compute_pipeline(const pso::ComputePipelineKey& k
     PrewarmPipelineDesc d;
     d.kind = kPrewarmKindCompute;
     d.pack_key0 = module_pack_key_(cs_module);
-    if (d.pack_key0 == 0 || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0) {
+        note_stage_without_pack_key(cs_module);
+        return;
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0);
         return;
     }
     d.compute = key;
@@ -2034,11 +2097,17 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
     PipelineLayoutRecord* layout = nullptr;
     if (desc.has_layout) {
         PipelineLayoutDesc copy = desc.layout;
-        std::lock_guard lock(objects_mutex_);
-        layout = intern_pipeline_layout_locked(copy);
+        {
+            std::lock_guard lock(objects_mutex_);
+            layout = intern_pipeline_layout_locked(copy);
+        }
+        if (layout != nullptr && copy.mesh) {
+            layout = mesh_layout(layout, copy.mesh_visibility, copy.mesh_binding_type);  // takes the lock itself
+        }
         if (layout == nullptr) {
             return PrewarmPipelineResult::Failed;
         }
+        std::lock_guard lock(objects_mutex_);
         // A layout (or one of its groups) a title list already emitted may still sit unsubmitted in that
         // list: a pipeline creation submitted now could reach the worker before it. The title got there
         // first anyway.
@@ -3107,6 +3176,8 @@ StateBridgeDevice::PipelineLayoutRecord* StateBridgeDevice::mesh_layout(Pipeline
     auto layout = std::make_unique<PipelineLayoutRecord>();
     layout->id = allocate_id();
     layout->groups = std::move(groups);
+    layout->mesh_base = base;
+    layout->mesh_spec = visibility << 8 | binding_type;
     found = layout.get();
     pipeline_layouts_.push_back(std::move(layout));
     return found;
@@ -3149,6 +3220,10 @@ std::unique_ptr<MeshPipelineState> StateBridgeDevice::create_mesh_pipeline_state
     pso::D3D12ComputePsoDesc stage_desc{};
     stage_desc.cs = mesh_shader;
     stage_desc.root_signature_id = draw_desc.root_signature_id;
+    {
+        std::unique_lock lock(resources_mutex_);
+        mesh_draw_identities_.insert(draw_desc.vs);
+    }
     state->stage_ = create_compute_pipeline_state(stage_desc, root_signature);
     state->draw_ = create_graphics_pipeline_state(draw_desc, root_signature);
     // Both pipelines get the runtime's output group after their own (bound from the graphics root
@@ -3587,7 +3662,7 @@ bool StateBridgeDevice::resolve_gpu_va(uint64_t gpu_address, d3d::GpuVaResolutio
     }
     --it;
     const uint64_t base = it->first;
-    const auto [resource_id, size] = it->second;
+    const auto [resource_id, size] = it->second.back();
     if (gpu_address - base >= size) {
         return false;
     }
@@ -6340,6 +6415,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         }
         if (cached != nullptr && cached->null_entries != 0) {
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
+            if (plans[g].unresolved_count() != 0) {
+                last_unresolved_detail_ = &plans[g].unresolved_detail();
+            }
         }
         BoundGroup& b = (*bound)[g];
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;

@@ -379,6 +379,76 @@ void test_arena_hardening_eviction_va_reuse_and_report_sync() {
     CHECK(report_json() == "{}");
 }
 
+void test_o1_eviction_large_scratch_and_va_coalescing() {
+    // 1) O(1) evictable list skips pinned & GPU-owned pages and restores evictability on unpin/remap.
+    Arena a(1, 6);
+    CHECK(a.pin_structure(10, 0, 2 * kPageBytes) == Ensure::Uploaded);  // pages 0, 1 pinned
+    CHECK(a.ensure_page(2) == Ensure::Uploaded);
+    CHECK(a.ensure_page(3) == Ensure::Uploaded);
+    a.mark_gpu_written(2);  // page 2 GPU-owned (non-evictable)
+    CHECK(a.stats().resident == 4 && a.stats().pinned == 2 && a.stats().gpu_owned == 1);
+    a.begin_dispatch();
+    CHECK(a.ensure_page(4) == Ensure::Uploaded);
+    CHECK(a.ensure_page(5) == Ensure::Uploaded);
+    CHECK(a.stats().resident == 6);
+    // Page 3 is the only evictable page from the previous dispatch -> must evict page 3!
+    CHECK(a.ensure_page(6) == Ensure::Uploaded);
+    CHECK(!a.is_resident(3) && a.is_resident(0) && a.is_resident(1) && a.is_resident(2) && a.is_resident(6));
+    CHECK(a.stats().resident == 6 && a.stats().pinned == 2 && a.stats().gpu_owned == 1);
+    // Remapping page 2 clears gpu_owned and restores evictability (still old epoch -> immediately evictable).
+    a.mark_cpu_remapped(2 * kPageBytes, kPageBytes);
+    CHECK(!a.is_gpu_owned(2) && a.stats().gpu_owned == 0);
+    CHECK(a.ensure_page(7) == Ensure::Uploaded);
+    CHECK(!a.is_resident(2) && a.is_resident(7));
+
+    // 2) Small (<=64) AND large (>64) scratch best-fit recycling + FIFO eviction + VA coalescing.
+    Arena b(1, 512);
+    b.set_scratch_budget_pages(300);
+    ScratchAllocation s1{}, s2{}, s3{}, s4{};
+    CHECK(b.acquire_scratch(70 * kPageBytes, &s1) == Ensure::Uploaded);
+    CHECK(b.acquire_scratch(10 * kPageBytes, &s2) == Ensure::Uploaded);
+    CHECK(b.acquire_scratch(90 * kPageBytes, &s3) == Ensure::Uploaded);
+    CHECK(b.acquire_scratch(3 * kPageBytes, &s4) == Ensure::Uploaded);
+    CHECK(b.stats().scratch_live_pages == 173 && b.stats().pinned == 173 && b.stats().gpu_owned == 173);
+
+    // Release all four: recycled pool has {70, 10, 90, 3}.
+    b.release_scratch(s1);
+    b.release_scratch(s2);
+    b.release_scratch(s3);
+    b.release_scratch(s4);
+    CHECK(b.stats().scratch_live_pages == 0 && b.stats().scratch_recycled_pages == 173 && b.stats().pinned == 0);
+
+    // Best-fit for 2 pages -> must pick 3-page block (s4), NOT 10/70/90!
+    ScratchAllocation r_small{};
+    CHECK(b.acquire_scratch(2 * kPageBytes, &r_small) == Ensure::Resident);
+    CHECK(r_small.page_count == 3 && r_small.first_page == s4.first_page);
+
+    // Best-fit for 68 pages -> must pick 70-page block (s1), NOT 90!
+    ScratchAllocation r_large{};
+    CHECK(b.acquire_scratch(68 * kPageBytes, &r_large) == Ensure::Resident);
+    CHECK(r_large.page_count == 70 && r_large.first_page == s1.first_page);
+
+    // Release r_small and r_large, then acquire a 200-page block -> trims recycled FIFO to stay <= 300.
+    b.release_scratch(r_small);
+    b.release_scratch(r_large);
+    ScratchAllocation r_big{};
+    CHECK(b.acquire_scratch(200 * kPageBytes, &r_big) == Ensure::Uploaded);
+    CHECK(r_big.valid() && r_big.page_count == 200);
+    CHECK(b.stats().scratch_live_pages + b.stats().scratch_recycled_pages <= b.scratch_budget_pages());
+    b.release_scratch(r_big);
+
+    // 3) Structure hash map churn: 200 structures created, updated, and released cleanly.
+    Arena c(1, 256);
+    for (uint64_t id = 1; id <= 200; ++id) {
+        CHECK(c.pin_structure(id, (id % 64) * kPageBytes, 2 * kPageBytes) != Ensure::ArenaFull);
+    }
+    CHECK(c.stats().pinned == 65);  // pages 0..64 covered by (id%64) + 2 pages
+    for (uint64_t id = 1; id <= 200; ++id) {
+        c.release_structure(id);
+    }
+    CHECK(c.stats().pinned == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -475,6 +545,7 @@ int main() {
     test_pack_instance_3x4();
     test_indirect_clamp_batch_zero_alloc_and_mesh();
     test_arena_hardening_eviction_va_reuse_and_report_sync();
+    test_o1_eviction_large_scratch_and_va_coalescing();
 
     if (g_failures == 0) std::printf("test_rt_arena: OK\n");
     return g_failures ? 1 : 0;

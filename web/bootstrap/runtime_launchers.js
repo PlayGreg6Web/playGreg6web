@@ -758,6 +758,47 @@ export function createRuntimeLaunchers({
         }
       }
 
+      const pendingHandoff = state.pendingPgimHandoff;
+      state.pendingPgimHandoff = null;
+      const preloadedPgimEntries = [];
+      if (Array.isArray(pendingHandoff)) {
+        const seenBuffers = new Set();
+        for (let i = 0; i < pendingHandoff.length; i += 1) {
+          const item = pendingHandoff[i];
+          const buf = item && typeof item === 'object' ? item.buffer : null;
+          if (
+            item &&
+            typeof item.url === 'string' &&
+            item.url.length > 0 &&
+            item.versionVerified === true &&
+            buf instanceof ArrayBuffer &&
+            !buf.detached &&
+            buf.byteLength > 0 &&
+            !seenBuffers.has(buf)
+          ) {
+            seenBuffers.add(buf);
+            preloadedPgimEntries.push({
+              url: item.url,
+              buffer: buf,
+              size: buf.byteLength,
+              etag: item.etag ?? null,
+              lastModified: item.lastModified ?? null,
+              versionVerified: true,
+              validatorStrength: item.validatorStrength ?? null,
+              versionProvenance: item.versionProvenance ?? null,
+              createdAtMs: item.createdAtMs ?? null,
+            });
+            if (!transferList) {
+              transferList = [];
+            }
+            transferList.push(buf);
+          }
+          if (item && typeof item === 'object') {
+            item.buffer = null;
+          }
+        }
+      }
+
       const initPayload = {
         canvas: transferCanvas,
         width: pixelWidth,
@@ -768,11 +809,19 @@ export function createRuntimeLaunchers({
         audioSab: audioEngine.sab,
         dataBase,
         ...bootForwardFields,
+        ...(preloadedPgimEntries.length > 0 ? { preloadedPgimEntries } : {}),
       };
-      if (transferList) {
-        worker.postMessage(initPayload, transferList);
-      } else {
-        worker.postMessage(initPayload);
+      try {
+        if (transferList && transferList.length > 0) {
+          worker.postMessage(initPayload, transferList);
+        } else {
+          worker.postMessage(initPayload);
+        }
+      } catch (err) {
+        for (let i = 0; i < preloadedPgimEntries.length; i += 1) {
+          preloadedPgimEntries[i].buffer = null;
+        }
+        throw err;
       }
     }
 

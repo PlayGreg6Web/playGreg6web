@@ -39,6 +39,27 @@
     'programManifestUrl',
     'opfsL2Enabled',
   ]);
+  const MAX_RESOLVED_URL_CACHE = 256;
+  const MAX_NORMALIZED_KEY_CACHE = 256;
+  const EMPTY_OBJ = Object.freeze({});
+  const NOOP_FALSE = () => false;
+  const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+  const SCHEME_PREFIX_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+  const ALLOWED_HTTP_SCHEME_RE = /^https?:/i;
+  const WINDOWS_DRIVE_RE = /^[A-Za-z]:[\\/]/;
+  const WASM_EXT_RE = /\.wasm$/i;
+  const SCRIPT_EXT_RE = /\.m?js$/i;
+  const ENCODED_DOTDOT_RE = /%2e%2e/i;
+  const TRAILING_SLASH_RE = /\/+$/;
+  const LEADING_SLASH_RE = /^\/+/;
+  const WIRE_PLAIN_MAP_PREFIX_RE =
+    /(?:preloadedBuffers|guestModuleBytes|sideModuleBytes|sidecars|modulesByName)$/i;
+  const FS_EEXIST_RE = /EEXIST|File exists/i;
+  const FS_ENOENT_RE = /ENOENT|No such file/i;
+  const _resolvedUrlCache = new Map();
+  let _resolvedUrlCacheHits = 0;
+  let _resolvedUrlCacheMisses = 0;
+  const _ioMailboxStateScratch = { mailboxAttached: false, mailboxLanes: 0 };
   const utf8Decoder =
     typeof TextDecoder === 'function' ? new TextDecoder('utf-8', { fatal: false }) : null;
   const utf8Encoder = typeof TextEncoder === 'function' ? new TextEncoder() : null;
@@ -195,17 +216,28 @@
     const direct = resolveBuffer(explicitMemory);
     if (direct) return direct;
     if (!mod || typeof mod !== 'object') return null;
-    const candidates = [
-      mod.wasmMemory,
-      mod.memory,
-      mod.HEAPU8 && mod.HEAPU8.buffer,
-      mod.HEAP32 && mod.HEAP32.buffer,
-      mod.HEAPF32 && mod.HEAPF32.buffer,
-      mod.asm && mod.asm.memory,
-      mod.wasmExports && mod.wasmExports.memory,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const buf = resolveBuffer(candidates[i]);
+    let buf = resolveBuffer(mod.wasmMemory);
+    if (buf) return buf;
+    buf = resolveBuffer(mod.memory);
+    if (buf) return buf;
+    if (mod.HEAPU8) {
+      buf = resolveBuffer(mod.HEAPU8.buffer);
+      if (buf) return buf;
+    }
+    if (mod.HEAP32) {
+      buf = resolveBuffer(mod.HEAP32.buffer);
+      if (buf) return buf;
+    }
+    if (mod.HEAPF32) {
+      buf = resolveBuffer(mod.HEAPF32.buffer);
+      if (buf) return buf;
+    }
+    if (mod.asm) {
+      buf = resolveBuffer(mod.asm.memory);
+      if (buf) return buf;
+    }
+    if (mod.wasmExports) {
+      buf = resolveBuffer(mod.wasmExports.memory);
       if (buf) return buf;
     }
     return null;
@@ -246,8 +278,8 @@
     if (fd && typeof fd.sanitizeIoWorkerStats === 'function') {
       return fd.sanitizeIoWorkerStats(rawStats, mailboxState);
     }
-    const src = rawStats && typeof rawStats === 'object' ? rawStats : {};
-    const mb = mailboxState && typeof mailboxState === 'object' ? mailboxState : {};
+    const src = rawStats && typeof rawStats === 'object' ? rawStats : EMPTY_OBJ;
+    const mb = mailboxState && typeof mailboxState === 'object' ? mailboxState : EMPTY_OBJ;
     return Object.assign({}, src, {
       mailboxAttached: Boolean(
         mb.mailboxAttached !== undefined ? mb.mailboxAttached : src.mailboxAttached,
@@ -259,15 +291,92 @@
     });
   }
 
+  function stripQueryAndHash(str) {
+    const q = str.indexOf('?');
+    const h = str.indexOf('#');
+    let end = str.length;
+    if (q !== -1 && q < end) end = q;
+    if (h !== -1 && h < end) end = h;
+    return end === str.length ? str : str.slice(0, end);
+  }
+
+  /**
+   * Strict URL / relative asset-path sanitizer. Rejects host filesystem paths (`file://`,
+   * Windows drive letters, UNC paths, backslashes), dangerous schemes (`javascript:`, `data:`),
+   * protocol-relative URLs (`//...`), control characters, and `..` directory traversals.
+   *
+   * @param {string} rawUrl
+   * @param {{ requiredExtRe?: RegExp | null, allowBlob?: boolean }} [options]
+   * @returns {string | null}
+   */
+  function sanitizeAssetUrl(rawUrl, options = null) {
+    if (typeof rawUrl !== 'string') {
+      return null;
+    }
+    const trimmed = rawUrl.trim();
+    if (
+      trimmed.length === 0 ||
+      trimmed.includes('\\') ||
+      trimmed.includes('\0') ||
+      CONTROL_CHAR_RE.test(trimmed) ||
+      WINDOWS_DRIVE_RE.test(trimmed) ||
+      trimmed.startsWith('//')
+    ) {
+      return null;
+    }
+    const withoutQuery = stripQueryAndHash(trimmed);
+    if (ENCODED_DOTDOT_RE.test(withoutQuery)) {
+      return null;
+    }
+    if (options && options.requiredExtRe && !options.requiredExtRe.test(withoutQuery)) {
+      return null;
+    }
+    if (SCHEME_PREFIX_RE.test(trimmed)) {
+      const allowedScheme =
+        ALLOWED_HTTP_SCHEME_RE.test(trimmed) ||
+        Boolean(options && options.allowBlob === true && /^blob:/i.test(trimmed));
+      if (!allowedScheme) {
+        return null;
+      }
+      if (typeof URL === 'function') {
+        try {
+          const parsed = new URL(trimmed);
+          const segs = parsed.pathname.split('/');
+          for (let i = 0; i < segs.length; i += 1) {
+            if (segs[i] === '..') {
+              return null;
+            }
+          }
+        } catch {
+          return null;
+        }
+      }
+      return trimmed;
+    }
+    const segments = withoutQuery.replace(LEADING_SLASH_RE, '').split('/');
+    for (let i = 0; i < segments.length; i += 1) {
+      if (segments[i] === '..') {
+        return null;
+      }
+    }
+    return trimmed;
+  }
+
   function extractWasmBasename(value) {
     const env = getEnvHelpers();
     if (env && typeof env.extractWasmBasename === 'function') {
       return env.extractWasmBasename(value);
     }
     if (typeof value !== 'string' || value.length === 0) return '';
-    const clean = value.split(/[?#]/, 1)[0];
-    const idx = clean.lastIndexOf('/');
-    return idx >= 0 ? clean.slice(idx + 1) : clean;
+    const clean = stripQueryAndHash(value);
+    const slashIdx = clean.lastIndexOf('/');
+    const bslashIdx = clean.lastIndexOf('\\');
+    const idx = slashIdx > bslashIdx ? slashIdx : bslashIdx;
+    const base = idx >= 0 ? clean.slice(idx + 1) : clean;
+    if (!base || base === '.' || base === '..' || CONTROL_CHAR_RE.test(base)) {
+      return '';
+    }
+    return base;
   }
 
   function extractSideModuleEntryUrl(entry) {
@@ -275,35 +384,74 @@
     if (env && typeof env.extractSideModuleEntryUrl === 'function') {
       return env.extractSideModuleEntryUrl(entry);
     }
-    if (typeof entry === 'string') return entry.trim() || null;
-    if (entry && typeof entry === 'object') {
-      const cand = entry.url || entry.path || entry.file || entry.name || '';
-      return typeof cand === 'string' && cand.trim() ? cand.trim() : null;
+    let cand = null;
+    if (typeof entry === 'string') {
+      cand = entry;
+    } else if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+      cand =
+        entry.url !== undefined
+          ? entry.url
+          : entry.path !== undefined
+            ? entry.path
+            : entry.name !== undefined
+              ? entry.name
+              : entry.file;
     }
-    return null;
+    return sanitizeAssetUrl(cand, { requiredExtRe: WASM_EXT_RE });
   }
 
   function resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase) {
-    const env = getEnvHelpers();
-    if (env && typeof env.resolveSideModuleUrl === 'function') {
-      return env.resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
-    }
     if (typeof file !== 'string') return '';
-    const trimmed = file.trim();
-    if (!trimmed) return '';
-    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
-    const base =
-      typeof locateFileBase === 'string' && locateFileBase.trim()
-        ? locateFileBase.trim()
-        : runtimeScriptUrl;
-    if (typeof base === 'string' && base && typeof URL === 'function') {
-      try {
-        return new URL(trimmed, base).href;
-      } catch {
-        // Fall through to trimmed path.
+    const cacheKey = `${file}\0${typeof runtimeScriptUrl === 'string' ? runtimeScriptUrl : ''}\0${
+      typeof locateFileBase === 'string' ? locateFileBase : ''
+    }`;
+    const cached = _resolvedUrlCache.get(cacheKey);
+    if (cached !== undefined) {
+      _resolvedUrlCacheHits += 1;
+      if (_resolvedUrlCache.size >= MAX_RESOLVED_URL_CACHE) {
+        _resolvedUrlCache.delete(cacheKey);
+        _resolvedUrlCache.set(cacheKey, cached);
+      }
+      return cached;
+    }
+    _resolvedUrlCacheMisses += 1;
+
+    const cleanFile = sanitizeAssetUrl(file);
+    if (!cleanFile) {
+      return '';
+    }
+
+    const env = getEnvHelpers();
+    let resolved;
+    if (env && typeof env.resolveSideModuleUrl === 'function') {
+      resolved = env.resolveSideModuleUrl(cleanFile, runtimeScriptUrl, locateFileBase);
+    } else if (SCHEME_PREFIX_RE.test(cleanFile)) {
+      resolved = cleanFile;
+    } else {
+      const rawBase =
+        typeof locateFileBase === 'string' && locateFileBase.trim()
+          ? locateFileBase.trim()
+          : runtimeScriptUrl;
+      const safeBase = typeof rawBase === 'string' ? sanitizeAssetUrl(rawBase) : null;
+      if (safeBase && typeof URL === 'function') {
+        try {
+          resolved = new URL(cleanFile, safeBase).href;
+        } catch {
+          resolved = cleanFile;
+        }
+      } else {
+        resolved = cleanFile;
       }
     }
-    return trimmed;
+
+    if (typeof resolved === 'string' && resolved.length > 0) {
+      if (_resolvedUrlCache.size >= MAX_RESOLVED_URL_CACHE) {
+        const oldestKey = _resolvedUrlCache.keys().next().value;
+        _resolvedUrlCache.delete(oldestKey);
+      }
+      _resolvedUrlCache.set(cacheKey, resolved);
+    }
+    return resolved || '';
   }
 
   function normalizeIndirectDispatchMode(raw) {
@@ -332,22 +480,41 @@
       ? obj.side_modules
       : Array.isArray(obj.sideModules)
         ? obj.sideModules
-        : [];
+        : null;
     const sideModules = [];
-    for (let i = 0; i < rawList.length; i += 1) {
-      const u = extractSideModuleEntryUrl(rawList[i]);
-      if (u) sideModules.push(u);
+    if (rawList !== null) {
+      const seenSideModules = new Set();
+      for (let i = 0; i < rawList.length; i += 1) {
+        const u = extractSideModuleEntryUrl(rawList[i]);
+        if (u && !seenSideModules.has(u)) {
+          seenSideModules.add(u);
+          sideModules.push(u);
+        }
+      }
     }
     const rawMetrics = obj.wasm_metrics || obj.wasmMetrics || null;
-    const wasmMetrics =
-      rawMetrics && typeof rawMetrics === 'object' ? Object.assign({}, rawMetrics) : null;
-    if (
-      wasmMetrics &&
-      wasmMetrics.total_table_size !== undefined &&
-      wasmMetrics.totalTableSize === undefined
-    ) {
-      wasmMetrics.totalTableSize = toOptionalNonNegativeInt(wasmMetrics.total_table_size);
+    let wasmMetrics = null;
+    if (rawMetrics && typeof rawMetrics === 'object' && !Array.isArray(rawMetrics)) {
+      wasmMetrics = {};
+      for (const k in rawMetrics) {
+        if (!Object.prototype.hasOwnProperty.call(rawMetrics, k)) continue;
+        const val = toOptionalNonNegativeInt(rawMetrics[k]);
+        if (val !== null) {
+          wasmMetrics[k] = val;
+        }
+      }
+      if (
+        wasmMetrics.total_table_size !== undefined &&
+        wasmMetrics.totalTableSize === undefined
+      ) {
+        wasmMetrics.totalTableSize = wasmMetrics.total_table_size;
+      }
     }
+    const rawRuntimeScript = obj.runtime_script_url || obj.runtimeScriptUrl;
+    const runtimeScriptUrl =
+      typeof rawRuntimeScript === 'string'
+        ? sanitizeAssetUrl(rawRuntimeScript, { requiredExtRe: SCRIPT_EXT_RE })
+        : null;
     return {
       indirectDispatch: normalizeIndirectDispatchMode(obj.indirect_dispatch || obj.indirectDispatch),
       sideModules,
@@ -356,10 +523,7 @@
       maxConcurrentPthreadLoads: toOptionalNonNegativeInt(
         obj.max_concurrent_pthread_loads ?? obj.maxConcurrentPthreadLoads,
       ),
-      runtimeScriptUrl:
-        typeof (obj.runtime_script_url || obj.runtimeScriptUrl) === 'string'
-          ? obj.runtime_script_url || obj.runtimeScriptUrl
-          : null,
+      runtimeScriptUrl,
     };
   }
 
@@ -421,7 +585,7 @@
     if (env && typeof env.hasControlChar === 'function') {
       return env.hasControlChar(str);
     }
-    return /[\x00-\x1f\x7f]/.test(str);
+    return CONTROL_CHAR_RE.test(str);
   }
 
   function normalizeMemfsDumpDir(rawDir) {
@@ -430,12 +594,14 @@
       return env.normalizeMemfsDumpDir(rawDir);
     }
     if (typeof rawDir !== 'string') return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
-    const trimmed = rawDir.trim().replace(/\/+$/, '');
+    const trimmed = rawDir.trim().replace(TRAILING_SLASH_RE, '');
     if (
       !trimmed ||
       !trimmed.startsWith('/') ||
+      trimmed.startsWith('//') ||
       trimmed.includes('..') ||
       trimmed.includes('\\') ||
+      trimmed.includes(':') ||
       hasControlChar(trimmed)
     ) {
       return DEFAULT_MEMFS_PIPELINE_DUMP_DIR;
@@ -450,7 +616,17 @@
     }
     if (typeof rawEndpoint !== 'string') return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
     const trimmed = rawEndpoint.trim();
-    if (!trimmed || !trimmed.startsWith('/') || trimmed.includes('..') || hasControlChar(trimmed)) {
+    if (
+      !trimmed ||
+      !trimmed.startsWith('/') ||
+      trimmed.startsWith('//') ||
+      trimmed.includes('..') ||
+      trimmed.includes('\\') ||
+      trimmed.includes(':') ||
+      trimmed.includes('?') ||
+      trimmed.includes('#') ||
+      hasControlChar(trimmed)
+    ) {
       return DEFAULT_MEMFS_PIPELINE_DUMP_ENDPOINT;
     }
     return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
@@ -463,7 +639,15 @@
     }
     if (typeof relPath !== 'string') return null;
     const trimmed = relPath.trim();
-    if (!trimmed || trimmed.startsWith('/') || trimmed.includes('\\') || hasControlChar(trimmed)) {
+    if (
+      !trimmed ||
+      trimmed.startsWith('/') ||
+      trimmed.includes('\\') ||
+      trimmed.includes(':') ||
+      trimmed.includes('?') ||
+      trimmed.includes('#') ||
+      hasControlChar(trimmed)
+    ) {
       return null;
     }
     const segs = trimmed.split('/');
@@ -471,6 +655,23 @@
       if (!segs[i] || segs[i] === '.' || segs[i] === '..') return null;
     }
     return segs.join('/');
+  }
+
+  function clearCaches() {
+    _resolvedUrlCache.clear();
+    _resolvedUrlCacheHits = 0;
+    _resolvedUrlCacheMisses = 0;
+    _ioMailboxStateScratch.mailboxAttached = false;
+    _ioMailboxStateScratch.mailboxLanes = 0;
+  }
+
+  function getCacheStats() {
+    return {
+      resolvedUrlCacheSize: _resolvedUrlCache.size,
+      maxResolvedUrlCacheSize: MAX_RESOLVED_URL_CACHE,
+      resolvedUrlCacheHits: _resolvedUrlCacheHits,
+      resolvedUrlCacheMisses: _resolvedUrlCacheMisses,
+    };
   }
 
   // ---------------------------------------------------------------------------
@@ -529,6 +730,12 @@
         ? msg.enableShadowBufferReplay
         : false;
     const gpuExtra = {};
+    if (msg && typeof msg.memoryProfile === 'string') {
+      const profile = msg.memoryProfile.trim().toLowerCase();
+      if (['default', 'balanced', 'high', 'low', 'low-ram', '16gb'].includes(profile)) {
+        gpuExtra.memoryProfile = profile;
+      }
+    }
     if (
       msg &&
       typeof msg === 'object' &&
@@ -603,8 +810,12 @@
           : DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
     }
 
+    const adaptiveSlabSizing =
+      msg && typeof msg === 'object' && msg.adaptiveSlabSizing !== undefined
+        ? Boolean(msg.adaptiveSlabSizing)
+        : true;
     return {
-      ioInit: Object.assign({ init: true, dataBase: msg.dataBase }, bootFields),
+      ioInit: Object.assign({ init: true, dataBase: msg.dataBase, adaptiveSlabSizing }, bootFields),
       gpuInit: Object.assign(
         {
           init: true,
@@ -641,6 +852,46 @@
     };
 
     if (msg && typeof msg === 'object') {
+      if (Array.isArray(msg.preloadedPgimEntries) && msg.preloadedPgimEntries.length > 0) {
+        const forwardedPgimEntries = [];
+        for (let i = 0; i < msg.preloadedPgimEntries.length; i += 1) {
+          const entry = msg.preloadedPgimEntries[i];
+          if (
+            !entry ||
+            typeof entry !== 'object' ||
+            typeof entry.url !== 'string' ||
+            entry.url.length === 0 ||
+            entry.versionVerified !== true
+          ) {
+            continue;
+          }
+          const rawEntryBuf = entry.buffer !== undefined ? entry.buffer : entry.bytes;
+          if (!rawEntryBuf || isSharedArrayBuffer(rawEntryBuf) || (ArrayBuffer.isView(rawEntryBuf) && isSharedArrayBuffer(rawEntryBuf.buffer))) {
+            continue;
+          }
+          const entryBuf = toTransferableArrayBuffer(rawEntryBuf);
+          if (entryBuf && !entryBuf.detached && entryBuf.byteLength > 0 && tryQueueTransfer(entryBuf, ioTransferList)) {
+            forwardedPgimEntries.push({
+              url: entry.url,
+              buffer: entryBuf,
+              size: entryBuf.byteLength,
+              etag: typeof entry.etag === 'string' && entry.etag.length > 0 ? entry.etag : null,
+              lastModified:
+                typeof entry.lastModified === 'string' && entry.lastModified.length > 0
+                  ? entry.lastModified
+                  : null,
+              versionVerified: true,
+              validatorStrength: entry.validatorStrength ?? null,
+              versionProvenance: entry.versionProvenance ?? null,
+              createdAtMs: entry.createdAtMs ?? null,
+            });
+          }
+        }
+        if (forwardedPgimEntries.length > 0) {
+          base.ioInit.preloadedPgimEntries = forwardedPgimEntries;
+        }
+      }
+
       const rawPgim = msg.pgimBuffer !== undefined && msg.pgimBuffer !== null
         ? msg.pgimBuffer
         : msg.pgimBytes !== undefined && msg.pgimBytes !== null
@@ -703,10 +954,14 @@
   // Guest manifest loading & Emscripten side-module locateFile orchestration
   // ---------------------------------------------------------------------------
   async function loadGuestManifest(options = {}) {
-    const url =
-      typeof options.url === 'string' && options.url.trim().length > 0
-        ? options.url.trim()
-        : DEFAULT_GUEST_MANIFEST_RELATIVE;
+    let url = DEFAULT_GUEST_MANIFEST_RELATIVE;
+    if (options && typeof options.url === 'string' && options.url.trim().length > 0) {
+      const sanitizedUrl = sanitizeAssetUrl(options.url);
+      if (!sanitizedUrl) {
+        return null;
+      }
+      url = sanitizedUrl;
+    }
     const fetchFn =
       typeof options.fetchFn === 'function'
         ? options.fetchFn
@@ -809,6 +1064,7 @@
     const explicitExpectedCount = toOptionalNonNegativeInt(options.expectedSideModuleCount);
     const reportedSideModules = new Set();
     const loadedModuleNames = [];
+    const locateUrlCache = new Map();
 
     function getProgress() {
       const loadedCount = reportedSideModules.size;
@@ -832,7 +1088,20 @@
     }
 
     function locateFile(file) {
-      const resolved = resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
+      if (typeof file !== 'string' || file.length === 0) {
+        return '';
+      }
+      let resolved = locateUrlCache.get(file);
+      if (resolved === undefined) {
+        resolved = resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
+        if (resolved) {
+          if (locateUrlCache.size >= MAX_RESOLVED_URL_CACHE) {
+            const oldest = locateUrlCache.keys().next().value;
+            locateUrlCache.delete(oldest);
+          }
+          locateUrlCache.set(file, resolved);
+        }
+      }
       if (!resolved) {
         return '';
       }
@@ -880,7 +1149,13 @@
       return resolved;
     }
 
+    function clearCache() {
+      locateUrlCache.clear();
+    }
+
     locateFile.getProgress = getProgress;
+    locateFile.clearCache = clearCache;
+    locateFile.reset = clearCache;
     return locateFile;
   }
 
@@ -904,6 +1179,7 @@
   ]);
   const WASM_WIRE_COLLECTION_KEYS = Object.freeze([
     'preloadedBuffers',
+    'preloadedPgimEntries',
     'guestModuleBytes',
     'sideModuleBytes',
     'sideModules',
@@ -1140,11 +1416,11 @@
         value.forEach((v) => visit(v));
         return;
       }
-      const keys = Object.keys(value);
-      for (let i = 0; i < keys.length; i += 1) {
+      for (const k in value) {
+        if (!Object.prototype.hasOwnProperty.call(value, k)) continue;
         let child;
         try {
-          child = value[keys[i]];
+          child = value[k];
         } catch {
           continue;
         }
@@ -1230,9 +1506,7 @@
       visited.add(node);
 
       if (node instanceof Map) {
-        const entries = Array.from(node.entries());
-        for (let i = 0; i < entries.length; i += 1) {
-          const [k, v] = entries[i];
+        for (const [k, v] of node) {
           const label = typeof k === 'string' || typeof k === 'number' ? String(k) : 'entry';
           const path = prefix ? `${prefix}.${label}` : label;
           const info = getBinaryWireInfo(v, wasmNs);
@@ -1312,13 +1586,9 @@
       }
 
       // For plain maps (e.g. `preloadedBuffers` / `guestModuleBytes`), also drop direct binary keys.
-      if (
-        prefix &&
-        /(?:preloadedBuffers|guestModuleBytes|sideModuleBytes|sidecars|modulesByName)$/i.test(prefix)
-      ) {
-        const keys = Object.keys(node);
-        for (let i = 0; i < keys.length; i += 1) {
-          const k = keys[i];
+      if (prefix && WIRE_PLAIN_MAP_PREFIX_RE.test(prefix)) {
+        for (const k in node) {
+          if (!Object.prototype.hasOwnProperty.call(node, k)) continue;
           const path = `${prefix}.${k}`;
           if (!nullBinaryProp(node, k, path)) {
             const child = node[k];
@@ -1468,19 +1738,23 @@
     let resp = source;
     const sourceUrlHint =
       typeof source === 'string'
-        ? source
+        ? extractWasmBasename(source) || ''
         : typeof safeOpts.moduleName === 'string'
           ? safeOpts.moduleName
           : '';
     if (typeof source === 'string') {
+      const cleanSourceUrl = sanitizeAssetUrl(source, { allowBlob: true });
+      if (!cleanSourceUrl) {
+        throw new Error('Rejected unsafe Wasm module URL');
+      }
       if (!fetchFn) {
-        throw new Error(`fetch unavailable while compiling ${source}`);
+        throw new Error(`fetch unavailable while compiling ${extractWasmBasename(cleanSourceUrl) || 'wasm module'}`);
       }
       const fetchInit = { credentials: 'same-origin' };
       if (safeOpts.signal) {
         fetchInit.signal = safeOpts.signal;
       }
-      resp = await fetchFn(source, fetchInit);
+      resp = await fetchFn(cleanSourceUrl, fetchInit);
     } else if (resp && typeof resp.then === 'function') {
       resp = await resp;
     }
@@ -1566,16 +1840,28 @@
     const inFlightByKey = new Map();
     const moduleSizesByKey = new Map();
     const compileCountsByKey = new Map();
+    const normalizedKeyCache = new Map();
     const trackGlobalCount = safeOpts.trackGlobalCount === true;
     let totalCompileCount = 0;
     let cacheHits = 0;
+    let largestModuleBytes = 0;
 
     const normalizeKey = (rawKey) => {
       if (typeof rawKey !== 'string') {
         return '';
       }
+      const cached = normalizedKeyCache.get(rawKey);
+      if (cached !== undefined) {
+        return cached;
+      }
       const base = extractWasmBasename(rawKey) || rawKey.trim();
-      return base.toLowerCase();
+      const normalized = base.toLowerCase();
+      if (normalizedKeyCache.size >= MAX_NORMALIZED_KEY_CACHE) {
+        const oldest = normalizedKeyCache.keys().next().value;
+        normalizedKeyCache.delete(oldest);
+      }
+      normalizedKeyCache.set(rawKey, normalized);
+      return normalized;
     };
 
     const syncGlobalCount = () => {
@@ -1608,6 +1894,9 @@
       const bytes = toNonNegativeInt(byteLength, 0);
       if (bytes > 0) {
         moduleSizesByKey.set(key, bytes);
+        if (bytes > largestModuleBytes) {
+          largestModuleBytes = bytes;
+        }
       }
       syncGlobalCount();
       return true;
@@ -1658,6 +1947,9 @@
             modulesByKey.set(key, res.module);
             if (typeof res.moduleByteLength === 'number' && res.moduleByteLength > 0) {
               moduleSizesByKey.set(key, res.moduleByteLength);
+              if (res.moduleByteLength > largestModuleBytes) {
+                largestModuleBytes = res.moduleByteLength;
+              }
             }
             syncGlobalCount();
             return res.module;
@@ -1785,6 +2077,8 @@
       inFlightByKey.clear();
       moduleSizesByKey.clear();
       compileCountsByKey.clear();
+      normalizedKeyCache.clear();
+      largestModuleBytes = 0;
       syncGlobalCount();
     }
 
@@ -1801,20 +2095,24 @@
       getSharedModulesMap,
       getBudgetSummary,
       clear,
+      reset: clear,
       get size() {
         return modulesByKey.size;
       },
       getStats() {
-        const budget = evaluateV8SideModuleBudget(moduleSizesByKey);
+        const countsObj = {};
+        for (const [k, v] of compileCountsByKey) {
+          countsObj[k] = v;
+        }
         return {
           sharedModuleCount: modulesByKey.size,
           inFlightCompiles: inFlightByKey.size,
           compileCount: totalCompileCount,
           cacheHits,
-          compileCountsByKey: Object.fromEntries(compileCountsByKey),
-          v8SideModuleCapBytes: budget.v8SideModuleCapBytes,
-          largestSideModuleBytes: budget.largestSideModuleBytes,
-          sideModuleHeadroomBytes: budget.sideModuleHeadroomBytes,
+          compileCountsByKey: countsObj,
+          v8SideModuleCapBytes: V8_SIDE_MODULE_CAP_BYTES,
+          largestSideModuleBytes: largestModuleBytes,
+          sideModuleHeadroomBytes: Math.max(0, V8_SIDE_MODULE_CAP_BYTES - largestModuleBytes),
         };
       },
     };
@@ -1829,7 +2127,7 @@
       return true;
     }
     const msg = typeof err.message === 'string' ? err.message : String(err);
-    return /EEXIST|File exists/i.test(msg);
+    return FS_EEXIST_RE.test(msg);
   }
 
   function isFsNotFoundError(err) {
@@ -1838,7 +2136,7 @@
       return true;
     }
     const msg = typeof err.message === 'string' ? err.message : String(err);
-    return /ENOENT|No such file/i.test(msg);
+    return FS_ENOENT_RE.test(msg);
   }
 
   function toUint8ArrayCopy(raw) {
@@ -2498,16 +2796,18 @@
           ? Math.floor(maxBytes)
           : MAX_WASM_CSTRING_BYTES;
       const limit = Math.min(heapU8.byteLength, ptr + cap);
-      let end = ptr;
-      while (end < limit && heapU8[end] !== 0) {
-        end += 1;
-      }
+      const nulIdx = heapU8.indexOf(0, ptr);
+      const end = nulIdx === -1 || nulIdx > limit ? limit : nulIdx;
       if (end <= ptr) {
         return '';
       }
-      const copy = new Uint8Array(end - ptr);
-      copy.set(heapU8.subarray(ptr, end));
-      return utf8Decoder.decode(copy);
+      const view = heapU8.subarray(ptr, end);
+      if (isSharedArrayBuffer(heapU8.buffer)) {
+        const copy = new Uint8Array(end - ptr);
+        copy.set(view);
+        return utf8Decoder.decode(copy);
+      }
+      return utf8Decoder.decode(view);
     }
     if (typeof mod.UTF8ToString === 'function') {
       try {
@@ -3252,7 +3552,7 @@
           : { mailboxAttached: false, mailboxLanes: 0, lastStats: null };
     const emitToMain =
       typeof hooks.postToMain === 'function' ? hooks.postToMain : typeof coordinatorDefaults.getPostToMain === 'function' ? coordinatorDefaults.getPostToMain() : null;
-    const emitProgress = typeof hooks.postProgress === 'function' ? hooks.postProgress : typeof coordinatorDefaults.postProgress === 'function' ? coordinatorDefaults.postProgress : () => false;
+    const emitProgress = typeof hooks.postProgress === 'function' ? hooks.postProgress : typeof coordinatorDefaults.postProgress === 'function' ? coordinatorDefaults.postProgress : NOOP_FALSE;
     const onReady = typeof hooks.onWorkerReady === 'function' ? hooks.onWorkerReady : null;
     const requestStats = typeof hooks.requestStats === 'function' ? hooks.requestStats : null;
 
@@ -3265,10 +3565,9 @@
       if (data.mailboxLanes !== undefined) {
         state.mailboxLanes = toSafeIoNonNegInt(data.mailboxLanes, state.mailboxLanes);
       }
-      const snapshot = sanitizeIoWorkerStats(state.lastStats, {
-        mailboxAttached: true,
-        mailboxLanes: state.mailboxLanes,
-      });
+      _ioMailboxStateScratch.mailboxAttached = true;
+      _ioMailboxStateScratch.mailboxLanes = state.mailboxLanes;
+      const snapshot = sanitizeIoWorkerStats(state.lastStats, _ioMailboxStateScratch);
       state.lastStats = snapshot;
       if (emitToMain) {
         try {
@@ -3295,10 +3594,9 @@
     if (data.mailboxDetached === true) {
       state.mailboxAttached = false;
       state.mailboxLanes = 0;
-      const snapshot = sanitizeIoWorkerStats(state.lastStats, {
-        mailboxAttached: false,
-        mailboxLanes: 0,
-      });
+      _ioMailboxStateScratch.mailboxAttached = false;
+      _ioMailboxStateScratch.mailboxLanes = 0;
+      const snapshot = sanitizeIoWorkerStats(state.lastStats, _ioMailboxStateScratch);
       state.lastStats = snapshot;
       if (emitToMain) {
         try {
@@ -3316,14 +3614,13 @@
       return true;
     }
     if (data.stats && typeof data.stats === 'object') {
-      const snapshot = sanitizeIoWorkerStats(data.stats, {
-        mailboxAttached:
-          typeof data.stats.mailboxAttached === 'boolean'
-            ? data.stats.mailboxAttached
-            : state.mailboxAttached,
-        mailboxLanes:
-          data.stats.mailboxLanes !== undefined ? data.stats.mailboxLanes : state.mailboxLanes,
-      });
+      _ioMailboxStateScratch.mailboxAttached =
+        typeof data.stats.mailboxAttached === 'boolean'
+          ? data.stats.mailboxAttached
+          : state.mailboxAttached;
+      _ioMailboxStateScratch.mailboxLanes =
+        data.stats.mailboxLanes !== undefined ? data.stats.mailboxLanes : state.mailboxLanes;
+      const snapshot = sanitizeIoWorkerStats(data.stats, _ioMailboxStateScratch);
       state.mailboxAttached = snapshot.mailboxAttached;
       if (snapshot.mailboxLanes > 0) {
         state.mailboxLanes = snapshot.mailboxLanes;
@@ -3418,6 +3715,10 @@
     readPrewarmProgress,
     savePrewarmWarmList,
     handleIoWorkerMessage,
+    sanitizeAssetUrl,
+    clearCaches,
+    reset: clearCaches,
+    getCacheStats,
   };
 
   if (root && typeof root === 'object') {
