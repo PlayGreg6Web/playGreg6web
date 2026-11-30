@@ -2027,6 +2027,7 @@ enum class Work : size_t {
     ReadbacksFromCopyBufferRegion,
     ReadbacksFromCopyResource,
     ReadbacksFromCopyTextureRegion,
+    ReadbacksFromResolveQuery,  // ResolveQueryData into CPU-visible memory (compute texture ones: ComputeTextureReadbacks)
     ReadbackSignalHoldUs,
     ReadbackFenceWaitsWhileHeld,
     ReadbackFenceWaitsWhilePending,

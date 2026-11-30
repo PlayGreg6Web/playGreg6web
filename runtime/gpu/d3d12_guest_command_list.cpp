@@ -110,6 +110,7 @@ const char* work_name(Work w) {
     case Work::ReadbacksFromCopyBufferRegion: return "readbacks_from_copy_buffer_region";
     case Work::ReadbacksFromCopyResource: return "readbacks_from_copy_resource";
     case Work::ReadbacksFromCopyTextureRegion: return "readbacks_from_copy_texture_region";
+    case Work::ReadbacksFromResolveQuery: return "readbacks_from_resolve_query";
     case Work::ReadbackSignalHoldUs: return "readback_signal_hold_us";
     case Work::ReadbackFenceWaitsWhileHeld: return "readback_fence_waits_while_held";
     case Work::ReadbackFenceWaitsWhilePending: return "readback_fence_waits_while_pending";
@@ -3671,6 +3672,7 @@ void CommandList::ResolveQueryData(com::CallContext& ctx) {
         if (readback_target(dst->cpu_address() + offset, count * 8, &rb.dst_addr, &rb.done_addr)) {
             record_readback(GpuOpcode::ReadbackBuffer, &rb, sizeof(rb), dst->id(), dst->cpu_address() + offset,
                             count * 8);
+            count_work(Work::ReadbacksFromResolveQuery);
         }
     }
 }
