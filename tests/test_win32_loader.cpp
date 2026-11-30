@@ -394,6 +394,15 @@ void test_heap_stress() {
     constexpr int kThreads = 8;
     constexpr int kOps = 2500;
     std::atomic<int> errors{0};
+    // Per-site counts: a failure of this stress test must say which check fired (it is flaky on CI only).
+    static const char* const kSites[] = {"HeapSize/content mismatch on verify", "HeapAlloc returned 0 or misaligned",
+                                         "HEAP_ZERO_MEMORY block not zero", "HeapReAlloc returned 0 or misaligned",
+                                         "realloc lost the kept bytes", "HeapFree failed (op)", "HeapFree failed (cleanup)"};
+    std::atomic<int> by_site[7]{};
+    auto bad = [&](int site) {
+        by_site[site].fetch_add(1);
+        errors.fetch_add(1);
+    };
 
     auto worker = [&](int tid) {
         struct Live {
@@ -407,7 +416,7 @@ void test_heap_stress() {
 
         auto verify = [&](const Live& b) {
             if (HeapSize(b.heap, 0, b.addr) != b.size || !all_equal(b.addr, b.size, b.tag)) {
-                errors.fetch_add(1);
+                bad(0);
             }
         };
 
@@ -423,11 +432,11 @@ void test_heap_stress() {
                 const uint8_t tag = static_cast<uint8_t>((tid * 31 + op) | 1);
                 const uint64_t p = HeapAlloc(h, (r & 0x200) ? HEAP_ZERO_MEMORY : 0, size);
                 if (p == 0 || (p % 16) != 0) {
-                    errors.fetch_add(1);
+                    bad(1);
                     continue;
                 }
                 if ((r & 0x200) && !all_equal(p, size, 0)) {
-                    errors.fetch_add(1);
+                    bad(2);
                 }
                 fill(p, size, tag);
                 live.push_back(Live{h, p, size, tag});
@@ -438,11 +447,11 @@ void test_heap_stress() {
                 const uint64_t new_size = (r >> 24) % 4096;
                 const uint64_t q = HeapReAlloc(b.heap, 0, b.addr, new_size);
                 if (q == 0 || (q % 16) != 0) {
-                    errors.fetch_add(1);
+                    bad(3);
                     continue;
                 }
                 if (!all_equal(q, std::min(b.size, new_size), b.tag)) {
-                    errors.fetch_add(1);
+                    bad(4);
                 }
                 fill(q, new_size, b.tag);
                 b.addr = q;
@@ -451,7 +460,7 @@ void test_heap_stress() {
                 const size_t idx = static_cast<size_t>((r >> 8) % live.size());
                 verify(live[idx]);
                 if (!HeapFree(live[idx].heap, 0, live[idx].addr)) {
-                    errors.fetch_add(1);
+                    bad(5);
                 }
                 live[idx] = live.back();
                 live.pop_back();
@@ -460,7 +469,7 @@ void test_heap_stress() {
         for (const Live& b : live) {
             verify(b);
             if (!HeapFree(b.heap, 0, b.addr)) {
-                errors.fetch_add(1);
+                bad(6);
             }
         }
     };
@@ -473,6 +482,13 @@ void test_heap_stress() {
         t.join();
     }
 
+    if (errors.load() != 0) {
+        for (int i = 0; i < 7; ++i) {
+            if (by_site[i].load() != 0) {
+                std::printf("heap stress: %d x %s\n", by_site[i].load(), kSites[i]);
+            }
+        }
+    }
     CHECK(errors.load() == 0);
     CHECK(HeapValidate(process, 0, 0));
     CHECK(HeapValidate(shared_private, 0, 0));

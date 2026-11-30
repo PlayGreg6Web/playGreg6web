@@ -2641,18 +2641,24 @@ void test_timers() {
         again.dispatch_compute(64);
         again.present();
         run(*ex, again);
+        const std::string inflight_before = ex->stats().device_lost_inflight;
         ex->debug_force_device_lost("simulated hang: Device removed reason: DXGI_ERROR_DEVICE_HUNG (0x887A0006)");
         timed_frame();
         ex->wait_idle();
         CHECK(!ex->faulted());
         CHECK(ex->stats().device_removed_reason == "DXGI_ERROR_DEVICE_HUNG");
         const std::string& inflight = ex->stats().device_lost_inflight;
-        if (!inflight.empty() && inflight != "[]") {
+        // The record is kept from an earlier loss when nothing was in flight at this one, and it holds only the
+        // submits the GPU had not finished: `again` is in it only if the GPU was still busy with it. The checks
+        // about `again` run when its submit is part of a record this loss wrote.
+        if (!inflight.empty() && inflight != "[]" && inflight != inflight_before) {
             CHECK(inflight.find("\"est_gpu_ms\": ") != std::string::npos);
-            CHECK(inflight.find("\"top_pass\": {\"hash\": \"0x00c0ffee0badf00d\"") != std::string::npos);
-            // Every compute shader of the submit, with its dispatch counts (the timing key is only the first).
-            CHECK(inflight.find("\"compute_shaders\": [{\"cs\": \"0x00c0ffee0badf00d\", \"dispatches\": 1, \"indirect\": 0, "
-                                "\"direct_groups\": 64, \"max_groups\": 64}]") != std::string::npos);
+            if (inflight.find("\"compute_shaders\": [{") != std::string::npos) {
+                CHECK(inflight.find("\"top_pass\": {\"hash\": \"0x00c0ffee0badf00d\"") != std::string::npos);
+                // Every compute shader of the submit, with its dispatch counts (the timing key is only the first).
+                CHECK(inflight.find("\"compute_shaders\": [{\"cs\": \"0x00c0ffee0badf00d\", \"dispatches\": 1, \"indirect\": 0, "
+                                    "\"direct_groups\": 64, \"max_groups\": 64}]") != std::string::npos);
+            }
         }
         CHECK(ex->stats_json().find("\"recovery_timeline\": {\"prepare_ms\": ") != std::string::npos);
     }
@@ -2732,6 +2738,17 @@ void test_timer_split() {
     emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
     create_bind_group(setup, 205, 202, {bg_entry(0, GpuBindResourceType::Buffer, 200)});
     run(*ex, setup);
+    // A frame is timed only if the previous frame's query slot was read back (timer_frames_skipped otherwise), and
+    // the readback resolves through async buffer-map callbacks: after each frame wait (bounded) until the table has
+    // its stats, instead of reading the table once right after the last frame.
+    auto timers_resolved = [&](uint64_t frames) {  // one readback records every pass of its frame
+        for (const auto& e : table.top(16)) {
+            if (e.hash == kHeavy && e.kind == gpu::d3d12_guest::GpuPassKind::Compute && e.stats.passes >= frames) {
+                return true;
+            }
+        }
+        return false;
+    };
     for (int f = 0; f < 3; ++f) {
         gpu::CommandEncoder frame;
         frame.begin_frame();
@@ -2744,8 +2761,12 @@ void test_timer_split() {
         frame.present();
         run(*ex, frame);
         ex->wait_idle();
+        ex->poll();
+        for (int i = 0; i < 1000 && !timers_resolved(static_cast<uint64_t>(f) + 1); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            ex->poll();
+        }
     }
-    ex->poll();
     CHECK(ex->stats().device_errors == 0);
     if (ex->stats().timer_segments == 0) {
         std::printf("test_native_executor: adapter lacks timestamp-query-inside-passes: split checks skipped\n");
@@ -2759,7 +2780,9 @@ void test_timer_split() {
             }
             if (e.hash == kLight && e.kind == gpu::d3d12_guest::GpuPassKind::Compute) {
                 light_ns = e.stats.total_ns;
-                CHECK(e.stats.passes == 3);
+                // A segment whose end tick does not exceed its begin tick (a trivial pass on a coarse GPU clock) is
+                // counted as a skipped pass, not recorded: the light pass's sample count is 1..3, not exactly 3.
+                CHECK(e.stats.passes >= 1 && e.stats.passes <= 3);
             }
         }
         CHECK(heavy_ns > 0);
@@ -3028,6 +3051,10 @@ void test_async_pipelines_and_blob_cache() {
     opts.blob_cache_root = root.string();
     opts.blob_cache_title = "native-exec-test";
     opts.async_pipelines = true;
+    // This test checks pixels and results, not the frame budget: wait for a compiling pipeline instead of
+    // dropping its draw/dispatch at the default 500 ms (a cold WARP compile on a loaded CI runner can take longer).
+    opts.pipeline_wait_frame_ns = 60000ull * 1000000ull;
+    opts.pipeline_wait_fullscreen_ns = 60000ull * 1000000ull;
     uint64_t first_stores = 0;
     for (int run_index = 0; run_index < 2; ++run_index) {
         NativeExecutor::CreateStatus status;
