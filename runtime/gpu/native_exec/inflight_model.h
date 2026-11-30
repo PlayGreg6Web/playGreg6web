@@ -114,7 +114,7 @@ public:
         uint64_t dispatches = 0, indirect = 0, max_groups = 0, groups = 0;
     };
     // At most this many listed (and how many more, with their dispatches).
-    static constexpr size_t kMaxListed = 96;
+    static constexpr size_t kMaxListed = 256;  // a frame's big submit holds ~120 shaders
 
     void note(const SubPipeKey& key, uint64_t groups, bool indirect) {
         Pipe& p = pipes_[key];
