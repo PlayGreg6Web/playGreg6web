@@ -95,6 +95,7 @@ const textureCopyTranscodeMod =
   resolveWgpuSiblingModule('PlayGta6TextureCopyTranscode', './texture_copy_transcode.js') || null;
 const wgpuPassDispatchMod =
   resolveWgpuSiblingModule('PlayGta6WgpuPassDispatch', './wgpu_pass_dispatch.js') || {};
+resolveWgpuSiblingModule('PlayGta6WgpuFrameBreakdown', './wgpu_frame_breakdown.js');
 const wgpuDiagnosticsSummaryMod =
   resolveWgpuSiblingModule('PlayGta6WgpuDiagnosticsSummary', './wgpu_diagnostics_summary.js') || {};
 const WgpuDiagnosticsTracker = wgpuDiagnosticsSummaryMod.WgpuDiagnosticsTracker || null;
@@ -1423,7 +1424,12 @@ class WgpuCommandProcessor {
             })
           : null;
     this._diagnosticsTracker =
-      typeof WgpuDiagnosticsTracker === 'function' ? new WgpuDiagnosticsTracker() : null;
+      typeof WgpuDiagnosticsTracker === 'function'
+        ? new WgpuDiagnosticsTracker({
+            skipShaders: options.skipShaders,
+            safeSkips: options.safeSkips === true,
+          })
+        : null;
     const ResourceOpsCtor =
       typeof options.WgpuResourceOps === 'function' ? options.WgpuResourceOps : WgpuResourceOps;
     this._resourceOps =
@@ -5039,7 +5045,21 @@ class WgpuCommandProcessor {
   }
 
   _executePresentRenderDraw(drawOpName, cmd, isIndexed, indirectBuffer = null) {
-    return this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
+    const dt = this._diagnosticsTracker;
+    if (
+      dt &&
+      typeof dt.shouldSkipRenderDraw === 'function' &&
+      dt.shouldSkipRenderDraw(this._presentState ? this._presentState.activePipelineId : null)
+    ) {
+      this._skippedDrawCount += 1;
+      return;
+    }
+    const t0 = dt && typeof dt.recordPassCmdDraw === 'function' ? this._getNowMs() : 0;
+    const res = this._passDispatch.executePresentRenderDraw(this, drawOpName, cmd, isIndexed, indirectBuffer);
+    if (dt && typeof dt.recordPassCmdDraw === 'function') {
+      dt.recordPassCmdDraw(this._getNowMs() - t0);
+    }
+    return res;
   }
 
   _ensurePresentFrameDrawSummary() {
@@ -5047,7 +5067,13 @@ class WgpuCommandProcessor {
   }
 
   _flushPresent(opts) {
-    return this._passDispatch.flushPresent(this, opts);
+    const dt = this._diagnosticsTracker;
+    const t0 = dt && typeof dt.recordPresentFlush === 'function' ? this._getNowMs() : 0;
+    const res = this._passDispatch.flushPresent(this, opts);
+    if (dt && typeof dt.recordPresentFlush === 'function') {
+      dt.recordPresentFlush(this, t0, this._getNowMs());
+    }
+    return res;
   }
 
   _dispatchSingleRingPacket(view, pktStart, opcode, payloadBytes) {
@@ -5102,7 +5128,22 @@ class WgpuCommandProcessor {
   }
 
   _dispatchPacket(opcode, view, payloadOffset, payloadBytes) {
-    return this._passDispatch.dispatchPacket(this, opcode, view, payloadOffset, payloadBytes);
+    const dt = this._diagnosticsTracker;
+    if (
+      dt &&
+      typeof dt.beforePacket === 'function' &&
+      dt.beforePacket(opcode, view, payloadOffset, payloadBytes)
+    ) {
+      return 0;
+    }
+    const wantTime =
+      dt && typeof dt.needsPacketTiming === 'function' && dt.needsPacketTiming(opcode);
+    const t0 = wantTime ? this._getNowMs() : 0;
+    const res = this._passDispatch.dispatchPacket(this, opcode, view, payloadOffset, payloadBytes);
+    if (dt && typeof dt.afterPacket === 'function') {
+      dt.afterPacket(opcode, wantTime ? this._getNowMs() - t0 : 0);
+    }
+    return res;
   }
 
   execute(input) {
@@ -6354,6 +6395,18 @@ function buildGpuTelemetrySnapshot(processor, options = {}) {
     }
     if (pipelineDiagnostics !== null) {
       snapshot.pipelineDiagnostics = pipelineDiagnostics;
+      if (pipelineDiagnostics.frame_breakdown) {
+        snapshot.frame_breakdown = pipelineDiagnostics.frame_breakdown;
+      }
+      if (pipelineDiagnostics.pass_cmd_ms) {
+        snapshot.pass_cmd_ms = pipelineDiagnostics.pass_cmd_ms;
+      }
+      if (pipelineDiagnostics.memory_timeline) {
+        snapshot.memory_timeline = pipelineDiagnostics.memory_timeline;
+      }
+      if (pipelineDiagnostics.shader_quarantine) {
+        snapshot.shader_quarantine = pipelineDiagnostics.shader_quarantine;
+      }
     }
     // W100: WebGPU device-loss / recovery counters (zeros when the processor lacks them).
     snapshot.deviceStats = resolveDeviceLossTelemetry(processor, stats);
@@ -8313,6 +8366,8 @@ function createWgpuWorkerHandler(options = {}) {
       streamThresholdBytes:
         initPayload.streamThresholdBytes ?? options.streamThresholdBytes,
       streamShaders: initPayload.streamShaders ?? options.streamShaders,
+      skipShaders: initPayload.skipShaders ?? options.skipShaders,
+      safeSkips: initPayload.safeSkips ?? options.safeSkips,
       shaderFallbackRouter: options.shaderFallbackRouter,
       ShaderFallbackRouter: options.ShaderFallbackRouter,
       shaderFallbackRouterOptions: options.shaderFallbackRouterOptions,

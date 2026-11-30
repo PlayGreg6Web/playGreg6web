@@ -5853,5 +5853,154 @@ class Wave5RunnerCleanupViewportTelemetryTests(unittest.TestCase):
         self.assertIs(log_tel["rangedPackActive"], False)
 
 
+class BrowserDiagnosticsAndQuarantineTests(unittest.TestCase):
+    def test_safe_skips_and_skip_shader_url_and_dry_run_validation(self):
+        url = rbb.build_target_url(
+            "127.0.0.1",
+            8141,
+            safe_skips=True,
+            skip_shaders=["0xFFFFFFFFFFFFFFFF,0xdeadbeef", "0x1d5ef96dc60f41ea", "0x0"],
+        )
+        self.assertIn("safeSkips=1", url)
+        self.assertIn(
+            "skipShaders=0xffffffffffffffff%2C0x00000000deadbeef%2C0x1d5ef96dc60f41ea",
+            url,
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            fx = RepoFixture(Path(d))
+            code, out, err, _, _ = fx.run_cli(
+                "--smoke",
+                "--dry-run",
+                "--safe-skips",
+                "--skip-shader",
+                "0x8000000000000001",
+                "--skip-shader",
+                "0xdeadbeef,0x8000000000000001",
+            )
+            self.assertEqual(code, 0, err)
+            payload = json.loads(out)
+            self.assertTrue(payload["safe_skips"])
+            self.assertEqual(
+                payload["skip_shaders"],
+                ["0x8000000000000001", "0x00000000deadbeef"],
+            )
+            self.assertIn("safeSkips=1", payload["url"])
+            self.assertIn(
+                "skipShaders=0x8000000000000001%2C0x00000000deadbeef",
+                payload["url"],
+            )
+
+            # Invalid shader hash must return exit code 2.
+            bad_code, _, bad_err, _, _ = fx.run_cli(
+                "--smoke",
+                "--dry-run",
+                "--skip-shader",
+                "not-a-hex-hash",
+            )
+            self.assertEqual(bad_code, 2)
+            self.assertIn("invalid --skip-shader", bad_err)
+
+    def test_report_telemetry_and_digest_surface_frame_breakdown_memory_timeline_and_quarantine(self):
+        probe = make_sample_probe()
+        probe["bootState"]["gpu"]["pipelineDiagnostics"] = {
+            "liveRenderPipelines": 3,
+            "drawnRenderPipelines": 2,
+            "frame_breakdown": {
+                "frames": 120,
+                "avgPerFrameMs": {
+                    "totalMs": 6.25,
+                    "packetDecodeMs": 0.75,
+                    "bindGroupsMs": 1.1,
+                    "uploadsAndClearsMs": 0.4,
+                    "passEncodeMs": 3.5,
+                    "presentAcquireMs": 0.25,
+                    "queueSubmitMs": 0.25,
+                },
+                "worstFrame": {"frame": 42, "totalMs": 18.5},
+            },
+            "pass_cmd_ms": {
+                "totalMs": 240.0,
+                "totalCount": 1200,
+                "draws": {"totalMs": 180.0, "count": 900, "avgMs": 0.2},
+            },
+            "memory_timeline": {
+                "capacity": 256,
+                "sampleCount": 12,
+                "totalSamplesRecorded": 12,
+                "thinnedCount": 0,
+                "peak": {
+                    "tMs": 11000,
+                    "frame": 110,
+                    "liveBindGroups": 64,
+                    "liveTextures": 32,
+                    "liveBuffers": 48,
+                    "liveViews": 40,
+                    "liveDummies": 4,
+                    "vramBytes": 256 * 1024 * 1024,
+                    "jsHeapUsedBytes": 128 * 1024 * 1024,
+                },
+                "latest": {
+                    "tMs": 12000,
+                    "frame": 120,
+                    "liveBindGroups": 60,
+                    "liveTextures": 30,
+                    "liveBuffers": 45,
+                    "liveViews": 38,
+                    "liveDummies": 4,
+                    "vramBytes": 240 * 1024 * 1024,
+                    "jsHeapUsedBytes": 120 * 1024 * 1024,
+                },
+                "samples": [],
+            },
+            "shader_quarantine": {
+                "enabled": True,
+                "safeSkipsEnabled": True,
+                "quarantinedCount": 1,
+                "quarantinedHashes": ["0x1d5ef96dc60f41ea"],
+                "quarantinedDrawsSkipped": 7,
+                "quarantinedDispatchesSkipped": 2,
+                "totalSkipped": 9,
+                "perHashCounts": {
+                    "0x1d5ef96dc60f41ea": {"draws": 7, "dispatches": 2, "total": 9}
+                },
+            },
+        }
+        sess = make_fake_session_result(probe=probe)
+        rep = rbb.build_boot_report(
+            sess,
+            smoke=False,
+            preset="smoke",
+            safe_skips=True,
+            skip_shaders=["0x1d5ef96dc60f41ea"],
+        )
+        tel = rbb.build_telemetry_payload(
+            sess,
+            smoke=False,
+            preset="smoke",
+            headless=True,
+            safe_skips=True,
+            skip_shaders=["0x1d5ef96dc60f41ea"],
+        )
+        dig = rbb.digest(rep, exit_code=0)
+
+        self.assertEqual(rep["frame_breakdown"]["frames"], 120)
+        self.assertEqual(rep["pass_cmd_ms"]["totalCount"], 1200)
+        self.assertEqual(rep["memory_timeline"]["sampleCount"], 12)
+        self.assertEqual(rep["shader_quarantine"]["quarantinedDrawsSkipped"], 7)
+        self.assertEqual(rep["summary"]["safeSkips"], True)
+        self.assertEqual(tel["frame_breakdown"]["frames"], 120)
+        self.assertEqual(tel["memory_timeline"]["sampleCount"], 12)
+        self.assertEqual(tel["shader_quarantine"]["totalSkipped"], 9)
+
+        self.assertIn("frame_breakdown: frames=120, avg_ms=6.250, worst_ms=18.500", dig)
+        self.assertIn("memory_timeline: samples=12/256, peak_vram=256.0MB, peak_heap=128.0MB", dig)
+        self.assertIn("live(bg=60, tex=30, buf=45, views=38, dummies=4)", dig)
+        self.assertIn(
+            "shader_quarantine: active=1, draws_skipped=7, dispatches_skipped=2, safe_skips=true, hashes=0x1d5ef96dc60f41ea",
+            dig,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

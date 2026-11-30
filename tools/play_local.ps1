@@ -10,6 +10,7 @@
   -Prebuilt: play the build made by tools/update_prebuilt.ps1 -Web (dir: -PrebuiltDir, else $env:PLAYGTA6_PREBUILT_WEB_DIR, else %LOCALAPPDATA%\playgta6\prebuilt-web; -BuildDir is ignored). Never builds (-TrustBuild semantics); prints its source commit and how far behind origin/main it is.
   -StreamShaders [-StreamPack file]: serve the FULL std pack (WGPK v2 + .reflect.json; -StreamPack, else $env:PLAYGTA6_NATIVE_SHADER_PACK) with HTTP Range and open the page with ?streamShaders=1 (staged by hard link into a separate dir). With -Prebuilt this is the default when that pack exists; -NoStreamShaders forces the staged v1 subset.
   -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
+  -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
   -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues). Every start warns when behind origin/main.
   See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
 #>
@@ -34,6 +35,8 @@ param(
     [switch]$LowRam,
     [switch]$NoLowRam,
     [int]$PthreadPoolSize = 0,
+    [object[]]$SkipShader = @(),
+    [switch]$SafeSkips,
     [switch]$Update,
     [switch]$DryRun
 )
@@ -148,6 +151,29 @@ if ($effectiveLowRam) {
 }
 if ($PthreadPoolSize -gt 0) {
     $argv += @("--pthread-pool-size", $PthreadPoolSize)
+}
+# An unquoted 0x... arrives as a number (negative when the high bit is set): format numbers back as 16 hex digits.
+$skips = @()
+foreach ($h in @($SkipShader)) {
+    if ($h -is [long] -or $h -is [int] -or $h -is [uint64]) {
+        $t = "0x{0:x16}" -f $h
+        if ($skips -notcontains $t) { $skips += $t }
+    } else {
+        foreach ($part in ("$h" -split ",")) {
+            $t = $part.Trim().ToLowerInvariant()
+            if (-not $t) { continue }
+            if ($t -notmatch '^(0x)?[0-9a-f]{1,16}$') {
+                throw "-SkipShader: '$part' is not a shader hash (0x plus up to 16 hex digits)."
+            }
+            if ($skips -notcontains $t) { $skips += $t }
+        }
+    }
+}
+if ($SafeSkips) {
+    $argv += "--safe-skips"
+}
+foreach ($h in $skips) {
+    $argv += @("--skip-shader", $h)
 }
 if ($Prebuilt) {
     $argv[$argv.IndexOf("--build-dir") + 1] = (Join-Path $PrebuiltDir "build")

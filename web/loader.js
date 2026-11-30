@@ -1168,6 +1168,26 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
   if (rawPipelineDiagnostics) {
     telemetry.pipelineDiagnostics = rawPipelineDiagnostics;
   }
+  const diagExtraKeys = ['frame_breakdown', 'pass_cmd_ms', 'memory_timeline', 'shader_quarantine'];
+  for (let i = 0; i < diagExtraKeys.length; i += 1) {
+    const key = diagExtraKeys[i];
+    const val =
+      (eventData[key] && typeof eventData[key] === 'object' && !Array.isArray(eventData[key])
+        ? eventData[key]
+        : null) ||
+      (rawStats && rawStats[key] && typeof rawStats[key] === 'object' && !Array.isArray(rawStats[key])
+        ? rawStats[key]
+        : null) ||
+      (rawPipelineDiagnostics &&
+      rawPipelineDiagnostics[key] &&
+      typeof rawPipelineDiagnostics[key] === 'object' &&
+      !Array.isArray(rawPipelineDiagnostics[key])
+        ? rawPipelineDiagnostics[key]
+        : null);
+    if (val) {
+      telemetry[key] = val;
+    }
+  }
   if (telemetry.frameStats && telemetry.frameStats.gpuMemory) {
     telemetry.gpuMemory = Object.assign({}, telemetry.frameStats.gpuMemory);
   }
@@ -1369,6 +1389,164 @@ function collectBootBridgeInitFields(src) {
   return extra;
 }
 
+
+const LOADER_UINT64_MAX = (1n << 64n) - 1n;
+const LOADER_SHADER_HASH_HEX_RE = /^(?:0[xX])?([0-9a-fA-F]{1,16})$/;
+
+function normalizeLoaderShaderHashHex(raw) {
+  if (typeof raw === 'bigint') {
+    if (raw <= 0n || raw > LOADER_UINT64_MAX) return null;
+    return `0x${raw.toString(16).padStart(16, '0')}`;
+  }
+  if (typeof raw === 'number') {
+    if (!Number.isSafeInteger(raw) || raw <= 0) return null;
+    return `0x${BigInt(raw).toString(16).padStart(16, '0')}`;
+  }
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const m = LOADER_SHADER_HASH_HEX_RE.exec(trimmed);
+  if (!m) return null;
+  const v = BigInt(`0x${m[1]}`);
+  if (v === 0n) return null;
+  return `0x${v.toString(16).padStart(16, '0')}`;
+}
+
+function parseLoaderBoolQueryValue(raw) {
+  if (raw === null || raw === undefined) return null;
+  const s = String(raw).trim().toLowerCase();
+  if (s === '' || s === '1' || s === 'true' || s === 'yes' || s === 'on') return true;
+  if (s === '0' || s === 'false' || s === 'no' || s === 'off') return false;
+  return null;
+}
+
+function extractQueryStringFromInput(searchOrHref) {
+  if (typeof searchOrHref !== 'string') return '';
+  const trimmed = searchOrHref.trim();
+  if (trimmed.length === 0) return '';
+  const qIdx = trimmed.indexOf('?');
+  const hashIdx = trimmed.indexOf('#');
+  if (qIdx >= 0) {
+    const end = hashIdx > qIdx ? hashIdx : trimmed.length;
+    return trimmed.slice(qIdx + 1, end);
+  }
+  if (trimmed.includes('://') || trimmed.startsWith('/')) {
+    return '';
+  }
+  return hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+}
+
+function parseSkipShadersQueryOptions(searchOrHref = null, explicitOptions = null) {
+  const opts = explicitOptions && typeof explicitOptions === 'object' ? explicitOptions : {};
+  const seen = new Set();
+  const skipShaders = [];
+  let safeSkips = false;
+
+  const pushHashInput = (rawVal) => {
+    if (rawVal === null || rawVal === undefined) return;
+    if (Array.isArray(rawVal) || rawVal instanceof Set) {
+      for (const item of rawVal) {
+        pushHashInput(item);
+      }
+      return;
+    }
+    if (typeof rawVal === 'string') {
+      const parts = rawVal.split(',');
+      for (let i = 0; i < parts.length; i += 1) {
+        const norm = normalizeLoaderShaderHashHex(parts[i]);
+        if (norm && !seen.has(norm)) {
+          seen.add(norm);
+          skipShaders.push(norm);
+        }
+      }
+      return;
+    }
+    const norm = normalizeLoaderShaderHashHex(rawVal);
+    if (norm && !seen.has(norm)) {
+      seen.add(norm);
+      skipShaders.push(norm);
+    }
+  };
+
+  let rawQuerySource = searchOrHref;
+  if (rawQuerySource === null || rawQuerySource === undefined) {
+    rawQuerySource =
+      opts.locationSearch ??
+      opts.search ??
+      opts.pageUrl ??
+      opts.locationHref ??
+      opts.url ??
+      (typeof self !== 'undefined' && self && self.location
+        ? self.location.search || self.location.href
+        : '');
+  }
+
+  let params = null;
+  if (typeof URLSearchParams === 'function') {
+    if (rawQuerySource instanceof URLSearchParams) {
+      params = rawQuerySource;
+    } else {
+      const qs = extractQueryStringFromInput(rawQuerySource);
+      if (qs.length > 0) {
+        try {
+          params = new URLSearchParams(qs);
+        } catch (_) {
+          params = null;
+        }
+      }
+    }
+  }
+
+  if (params) {
+    for (const [k, v] of params.entries()) {
+      const lower = k.toLowerCase();
+      if (
+        lower === 'skipshaders' ||
+        lower === 'skip_shaders' ||
+        lower === 'skipshader' ||
+        lower === 'skip_shader'
+      ) {
+        pushHashInput(v);
+      } else if (lower === 'safeskips' || lower === 'safe_skips') {
+        const parsedBool = parseLoaderBoolQueryValue(v);
+        if (parsedBool !== null) {
+          safeSkips = parsedBool;
+        }
+      }
+    }
+  }
+
+  if (opts.skipShaders !== undefined && opts.skipShaders !== null) {
+    pushHashInput(opts.skipShaders);
+  }
+  if (opts.skipShader !== undefined && opts.skipShader !== null) {
+    pushHashInput(opts.skipShader);
+  }
+  if (typeof opts.safeSkips === 'boolean') {
+    safeSkips = opts.safeSkips;
+  } else if (opts.safeSkips !== undefined && opts.safeSkips !== null) {
+    const parsedBool = parseLoaderBoolQueryValue(opts.safeSkips);
+    if (parsedBool !== null) {
+      safeSkips = parsedBool;
+    }
+  }
+
+  return { skipShaders, safeSkips };
+}
+
+function applySkipShadersToGpuInit(gpuInit, msg = {}) {
+  if (!gpuInit || typeof gpuInit !== 'object') return gpuInit;
+  const parsed = parseSkipShadersQueryOptions(null, msg);
+  if (parsed.skipShaders.length > 0) {
+    gpuInit.skipShaders = parsed.skipShaders;
+  }
+  if (parsed.safeSkips === true) {
+    gpuInit.safeSkips = true;
+  } else if (msg && typeof msg === 'object' && msg.safeSkips === false) {
+    gpuInit.safeSkips = false;
+  }
+  return gpuInit;
+}
 
 function createWorkerBootInitPayloads(msg = {}) {
   if (loaderAssetManifestApi) {
@@ -5874,6 +6052,9 @@ if (typeof self !== 'undefined') {
     };
 
     const workerInits = createWorkerBootInitPayloadsWithTransfers(msg);
+    if (workerInits && workerInits.gpuInit) {
+      applySkipShadersToGpuInit(workerInits.gpuInit, msg);
+    }
     if (workerInits.transferredArrayBufferCount > 0) {
       recordTransferredArrayBuffers(workerInits.transferredArrayBufferCount);
     }
@@ -6174,6 +6355,8 @@ const exportedApi = {
   collectBootBridgeInitFields: loaderEnvHelpersApi
     ? loaderEnvHelpersApi.collectBootBridgeInitFields
     : collectBootBridgeInitFields,
+  parseSkipShadersQueryOptions,
+  applySkipShadersToGpuInit,
   createWorkerBootInitPayloads: loaderAssetManifestApi
     ? loaderAssetManifestApi.createWorkerBootInitPayloads
     : createWorkerBootInitPayloads,
