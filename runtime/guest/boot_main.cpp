@@ -30,6 +30,8 @@
 //                        lifted functions (sub_<guest VA>) / runtime / OS and writes `guest_profile` (flat + inclusive top-N per thread)
 //                        into the boot report plus <report>.guest-profile.collapsed.txt (flamegraph.pl input); with
 //                        --live-executor / --window the executor's pump thread is sampled too (thread_id 4294901761)
+//   --profile-split-ms <ms>[,<ms>]  with --profile-guest: also write one collapsed file per time window
+//                        (<report>.guest-profile.<from>-<to>ms.collapsed.txt, split at these run times)
 //   --no-present-pacing  presents do not wait for the 60 Hz vblank (benchmarks; gpu/present_pacing.h)
 //   --flush-full         CPU-visible buffer flush compares every buffer / uniform range at every
 //                        submission (the pre-#1963 behaviour; A/B runs)
@@ -296,6 +298,7 @@ struct Options {
     bool profile_guest = false;           // --profile-guest[=hz]: per-function flat + inclusive guest profile (report guest_profile + collapsed stacks)
     uint64_t profile_guest_hz = 1000;
     uint64_t profile_start_ms = 0;        // --profile-start-ms: sample only from this time on (a screen's window)
+    std::vector<uint64_t> profile_split_ms;  // --profile-split-ms: extra collapsed-stack files per time window
     std::string audio_dump;         // --audio-dump: WAV of the stereo mix
     std::string audio_mmcss;        // --audio-mmcss / PLAYGTA6_AUDIO_MMCSS (empty = default)
     bool audio_out = false;         // --audio-out: live WASAPI playback of the stereo mix
@@ -494,6 +497,16 @@ bool parse(int argc, char** argv, Options& o) {
             if (a.size() > 15) {
                 if (!parse_u64(a.substr(16).c_str(), o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
             }
+        } else if (a == "--profile-split-ms" && i + 1 < argc) {
+            const std::string list = argv[++i];
+            for (size_t at = 0; at <= list.size();) {
+                const size_t comma = std::min(list.find(',', at), list.size());
+                uint64_t ms = 0;
+                if (!parse_u64(list.substr(at, comma - at).c_str(), ms)) return false;
+                o.profile_split_ms.push_back(ms);
+                at = comma + 1;
+            }
+            std::sort(o.profile_split_ms.begin(), o.profile_split_ms.end());
         } else if (a == "--no-present-pacing") {
             o.present_pacing = false;
         } else if (a == "--flush-full") {
@@ -1037,6 +1050,8 @@ struct GuestProfileThread {
 };
 std::map<uint32_t, GuestProfileThread> g_gp_threads;
 std::map<std::string, uint64_t> g_gp_collapsed;
+std::vector<std::map<std::string, uint64_t>> g_gp_window_collapsed;  // --profile-split-ms, one per window
+size_t g_gp_window = 0;
 uint64_t g_gp_dropped_stacks = 0;
 uint64_t g_gp_rounds = 0;
 double g_gp_elapsed_ms = 0;
@@ -1128,6 +1143,13 @@ void gp_record(uint32_t thread_id, const CONTEXT& ctx, uint64_t top) {
     if (!outer_guest.empty()) {
         ++t.entry[outer_guest];
     }
+    if (!g_options.profile_split_ms.empty()) {
+        if (g_gp_window_collapsed.size() <= g_options.profile_split_ms.size()) {
+            g_gp_window_collapsed.resize(g_options.profile_split_ms.size() + 1);
+        }
+        auto& window = g_gp_window_collapsed[g_gp_window];
+        if (window.size() < kGpMaxCollapsedKeys || window.count(stack) != 0) ++window[stack];
+    }
     auto it = g_gp_collapsed.find(stack);
     if (it != g_gp_collapsed.end()) {
         ++it->second;
@@ -1195,6 +1217,13 @@ void gp_finish() {
     }
     const std::string path = g_options.report + ".guest-profile.collapsed.txt";
     write_text(path, collapsed);
+    for (size_t w = 0; w < g_gp_window_collapsed.size(); ++w) {
+        const uint64_t from = w == 0 ? g_options.profile_start_ms : g_options.profile_split_ms[w - 1];
+        const std::string to = w < g_options.profile_split_ms.size() ? std::to_string(g_options.profile_split_ms[w]) : "end";
+        std::string text;
+        for (const auto& [stack, n] : g_gp_window_collapsed[w]) text += stack + " " + std::to_string(n) + "\n";
+        write_text(g_options.report + ".guest-profile." + std::to_string(from) + "-" + to + "ms.collapsed.txt", text);
+    }
     std::fprintf(stderr, "[harness] guest profile: %" PRIu64 " samples, collapsed stacks in %s\n", total, path.c_str());
 }
 
@@ -1211,6 +1240,11 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
             threads = g_profile_threads;
         }
+        const auto run_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
+        g_gp_window = static_cast<size_t>(
+            std::upper_bound(g_options.profile_split_ms.begin(), g_options.profile_split_ms.end(), run_ms) -
+            g_options.profile_split_ms.begin());
         for (const SampledThread& t : threads) {
             if (SuspendThread(t.handle) == static_cast<DWORD>(-1)) {
                 continue;
