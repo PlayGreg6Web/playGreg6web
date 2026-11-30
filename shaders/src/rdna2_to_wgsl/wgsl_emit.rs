@@ -834,6 +834,16 @@ pub fn translate_rdna2_to_wgsl(
     binding_pack.uniform_promoted_to_storage += uniform_promoted_to_storage;
     validate_emitted_bindings(&bindings, plan.stage)?;
 
+    // Naga does not enforce WGSL's barrier uniformity rule. Never silently
+    // discard synchronization: prove this conservative subset or fail.
+    if active.iter().any(|inst| matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }))
+        && !crate::wave_emul::barriers_are_workgroup_uniform(&module)
+    {
+        return Err(Rdna2TranslateError::NagaValidation(
+            "s_barrier is in control flow not proven workgroup-uniform".into(),
+        ));
+    }
+
     let uses_subgroups = module_uses_subgroups(&module);
 
     // Unconditional Naga validation against baseline WebGPU capabilities (plus `SUBGROUP` when

@@ -27,16 +27,10 @@ impl IrEmitter {
             0x02 | 0x04..=0x09 => self.structured_cf,
             // s_barrier: `workgroupBarrier()` in compute; WGSL/WebGPU forbids it in vertex and
             // fragment stages (no workgroups there), so it lowers to a documented no-op.
-            // WGSL also requires barriers in uniform control flow, which lifted RDNA2 branches
-            // (conditions on per-invocation `scc` / `vcc` / `exec_mask`) never are.
             0x0A => {
-                if self.stage == ShaderStage::Compute && self.in_nonuniform_cf() {
-                    self.note_comments.push(format!(
-                        "// note [0x{offset:04x}] s_barrier skipped inside structured control flow for WGSL uniformity"
-                    ));
-                } else if self.stage == ShaderStage::Compute {
+                if self.stage == ShaderStage::Compute {
                     self.func.body.push(
-                        Statement::ControlBarrier(naga::Barrier::WORK_GROUP),
+                        Statement::ControlBarrier(naga::Barrier::WORK_GROUP | naga::Barrier::STORAGE),
                         Span::UNDEFINED,
                     );
                 } else {

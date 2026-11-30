@@ -156,6 +156,7 @@
 //! existing [`CompatAudit`] report via `to_compat_audit`.
 
 mod ir_analysis;
+pub(crate) use ir_analysis::barriers_are_workgroup_uniform;
 mod ir_helpers;
 mod ir_materialize;
 mod ir_plan;

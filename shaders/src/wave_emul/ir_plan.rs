@@ -343,6 +343,7 @@ impl Planner<'_> {
                 function,
                 is_entry: matches!(fn_ref, FnRef::Entry(_)),
                 memo: HashMap::new(),
+                allow_readonly_storage: true,
             };
             if oracle.is_uniform(argument) {
                 let helper = HelperKey::Identity { ty };

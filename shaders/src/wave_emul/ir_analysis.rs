@@ -153,6 +153,7 @@ pub(super) struct UniformityOracle<'a> {
     pub(super) function: &'a Function,
     pub(super) is_entry: bool,
     pub(super) memo: HashMap<Handle<Expression>, bool>,
+    pub(super) allow_readonly_storage: bool,
 }
 
 impl UniformityOracle<'_> {
@@ -222,7 +223,7 @@ impl UniformityOracle<'_> {
                 match self.module.global_variables[global].space {
                     AddressSpace::Uniform | AddressSpace::Immediate => true,
                     AddressSpace::Storage { access } => {
-                        !access.contains(naga::StorageAccess::STORE)
+                        self.allow_readonly_storage && !access.contains(naga::StorageAccess::STORE)
                     }
                     _ => false,
                 }
@@ -339,6 +340,7 @@ pub(super) fn scan_function(module: &Module, function: &Function, is_entry: bool
             function,
             is_entry,
             memo: HashMap::new(),
+            allow_readonly_storage: true,
         },
         scan: FunctionScan {
             sites: Vec::new(),
@@ -347,6 +349,111 @@ pub(super) fn scan_function(module: &Module, function: &Function, is_entry: bool
     };
     walker.walk(&function.body, true);
     walker.scan
+}
+
+/// Reject a barrier unless every enclosing condition and all preceding control
+/// flow are proven workgroup-uniform. Naga's validator does not perform this
+/// WGSL requirement. Loops and function-local values are deliberately treated
+/// as unknown; supporting them needs a stronger data-flow proof.
+pub(crate) fn barriers_are_workgroup_uniform(module: &Module) -> bool {
+    struct BarrierWalker<'a> {
+        oracle: UniformityOracle<'a>,
+        safe: bool,
+    }
+    impl BarrierWalker<'_> {
+        // Return nonuniform exits and whether a loop was encountered. A loop
+        // may leave different invocations at its merge at different times.
+        fn walk(&mut self, block: &Block, mut uniform: bool) -> (bool, bool, bool) {
+            let (mut left_function, mut left_construct, mut saw_loop) = (false, false, false);
+            for statement in block.iter() {
+                match *statement {
+                    Statement::ControlBarrier(_) => self.safe &= uniform,
+                    Statement::Block(ref inner) => {
+                        let (f, c, l) = self.walk(inner, uniform);
+                        left_function |= f;
+                        left_construct |= c;
+                        saw_loop |= l;
+                    }
+                    Statement::If {
+                        condition,
+                        ref accept,
+                        ref reject,
+                    } => {
+                        let branch = uniform && self.oracle.is_uniform(condition);
+                        let (f1, c1, l1) = self.walk(accept, branch);
+                        let (f2, c2, l2) = self.walk(reject, branch);
+                        left_function |= f1 | f2;
+                        left_construct |= c1 | c2;
+                        saw_loop |= l1 | l2;
+                    }
+                    Statement::Switch {
+                        selector,
+                        ref cases,
+                    } => {
+                        let branch = uniform && self.oracle.is_uniform(selector);
+                        for case in cases {
+                            let (f, c, l) = self.walk(&case.body, branch);
+                            left_function |= f;
+                            left_construct |= c;
+                            saw_loop |= l;
+                        }
+                    }
+                    Statement::Loop {
+                        ref body,
+                        ref continuing,
+                        ..
+                    } => {
+                        let (f1, _, _) = self.walk(body, false);
+                        let (f2, _, _) = self.walk(continuing, false);
+                        left_function |= f1 | f2;
+                        saw_loop = true;
+                    }
+                    Statement::Return { .. } | Statement::Kill => left_function |= !uniform,
+                    Statement::Break | Statement::Continue => left_construct |= !uniform,
+                    _ => {}
+                }
+                if left_function || left_construct || saw_loop {
+                    uniform = false;
+                }
+            }
+            (left_function, left_construct, saw_loop)
+        }
+    }
+    // Barrier-bearing helpers need a call-context proof; reject them for now.
+    for (_, function) in module.functions.iter() {
+        let mut walker = BarrierWalker {
+            oracle: UniformityOracle {
+                module,
+                function,
+                is_entry: false,
+                memo: HashMap::new(),
+                allow_readonly_storage: false,
+            },
+            safe: true,
+        };
+        walker.walk(&function.body, false);
+        if !walker.safe {
+            return false;
+        }
+    }
+    for entry in &module.entry_points {
+        let function = &entry.function;
+        let mut walker = BarrierWalker {
+            oracle: UniformityOracle {
+                module,
+                function,
+                is_entry: true,
+                memo: HashMap::new(),
+                allow_readonly_storage: false,
+            },
+            safe: true,
+        };
+        walker.walk(&function.body, true);
+        if !walker.safe {
+            return false;
+        }
+    }
+    true
 }
 
 /// Per-function call context: reaching entry points and uniform entry.
@@ -402,4 +509,32 @@ pub(super) fn compute_call_contexts(
         contexts.insert(FnRef::Function(handle), context);
     }
     contexts
+}
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::barriers_are_workgroup_uniform;
+
+    #[test]
+    fn accepts_only_proven_workgroup_uniform_control_flow() {
+        let body = |code: &str| {
+            format!(
+                "@compute @workgroup_size(128) fn main(@builtin(local_invocation_index) lane: u32, @builtin(workgroup_id) group: vec3<u32>) {{ {code} }}"
+            )
+        };
+        for (code, expected) in [
+            ("if (group.x < 4u) { workgroupBarrier(); }", true),
+            ("if (lane < 4u) { workgroupBarrier(); }", false),
+            ("if (lane < 4u) { return; } workgroupBarrier();", false),
+            (
+                "loop { if (lane < 4u) { break; } } workgroupBarrier();",
+                false,
+            ),
+            ("loop { workgroupBarrier(); break; }", false),
+            ("if (lane < 4u) { let a = 1u; } workgroupBarrier();", true),
+        ] {
+            let module = naga::front::wgsl::parse_str(&body(code)).unwrap();
+            assert_eq!(barriers_are_workgroup_uniform(&module), expected, "{code}");
+        }
+    }
 }

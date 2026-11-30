@@ -419,7 +419,9 @@ fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_
         enc_vintrp(0, 1, 0, 0, 0),
         enc_vintrp(0, 2, 0, 1, 0),
     ];
-    for _ in 0..140 {
+    // Keep the data-dependent shader larger than all three small fixtures,
+    // including when synchronization adds code to the compute fixture.
+    for _ in 0..160 {
         large_words.push(enc_vop2(0x03, 1, 256 + 1, 2)); // v_add_f32 v1, v1, v2
         large_words.push(enc_vop2(0x08, 2, 256 + 2, 1)); // v_mul_f32 v2, v2, v1
     }
@@ -465,7 +467,7 @@ fn pack_rdna2_priority_hashes_packs_larger_priority_shader_ahead_of_smaller_non_
     let smallest_non_priority_cost = small_costs[0].1;
     assert!(
         large_cost > cost_a + cost_b + cost_c,
-        "large priority shader must exceed sum of all three small shaders"
+        "large priority shader must exceed sum of all three small shaders: large={large_cost} small={cost_a}+{cost_b}+{cost_c}"
     );
 
     // Tight budget that fits `large + smallest_non_priority`, OR all 3 small shaders without `large`.

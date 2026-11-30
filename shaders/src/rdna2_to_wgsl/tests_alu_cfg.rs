@@ -905,7 +905,7 @@ fn irreducible_cfg_falls_back_to_dispatch_with_stage_correct_returns() {
 
 #[test]
 fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validation() {
-    // Compute: barrier inside a branch is skipped; the one after the merge stays.
+    // Compute: workgroup-ID conditions are uniform, so both barriers remain.
     //   s_cmp_eq_u32 s0, 0 ; s_cbranch_scc1 L ; s_barrier
     // L: s_barrier ; s_endpgm
     let words = vec![
@@ -917,16 +917,9 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
     ];
     let out = translate_as(&words, Rdna2StageOverride::Compute);
     assert_eq!(out.unsupported_op_count, 0, "WGSL:\n{}", out.wgsl);
-    assert!(
-        out.wgsl.contains(
-            "// note [0x0008] s_barrier skipped inside structured control flow for WGSL uniformity"
-        ),
-        "WGSL:\n{}",
-        out.wgsl
-    );
     assert_eq!(
         out.wgsl.matches("workgroupBarrier()").count(),
-        1,
+        2,
         "WGSL:\n{}",
         out.wgsl
     );
@@ -953,6 +946,22 @@ fn s_barrier_and_implicit_lod_sampling_inside_branches_pass_uniformity_validatio
     );
     assert!(!out.wgsl.contains("textureSample("), "WGSL:\n{}", out.wgsl);
     assert_naga_wgsl_valid(&out.wgsl);
+}
+
+#[test]
+fn divergent_and_loop_barriers_are_rejected_instead_of_dropped() {
+    let opts = Rdna2TranslateOptions { stage: Rdna2StageOverride::Compute, ..Default::default() };
+    // The VCC condition varies across local invocation IDs.
+    let divergent = [enc_vopc(0xC1, 128 + 1, 0), enc_sopp(0x06, branch_simm(4, 12)),
+        enc_sopp(0x0A, 0), enc_sopp(0x01, 0)];
+    let error = translate_rdna2_to_wgsl(&words_to_bytes(&divergent), &opts).unwrap_err();
+    assert!(error.to_string().contains("not proven workgroup-uniform"), "{error}");
+
+    // A uniform-looking scalar loop still needs a loop-count uniformity proof.
+    let looped = [enc_sop1(0x03, 0, 128), enc_sopp(0x0A, 0), enc_sop2(0x00, 0, 0, 129),
+        enc_sopc(0x0A, 0, 132), enc_sopp(0x05, branch_simm(16, 4)), enc_sopp(0x01, 0)];
+    let error = translate_rdna2_to_wgsl(&words_to_bytes(&looped), &opts).unwrap_err();
+    assert!(error.to_string().contains("not proven workgroup-uniform"), "{error}");
 }
 
 #[test]
