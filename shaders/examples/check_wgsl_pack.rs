@@ -614,11 +614,24 @@ mod tests {
         )
     }
 
+    // The workers get 64 MiB for naga's recursive-descent parser; a debug-build test thread's default stack is too small.
+    fn on_big_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(64 << 20)
+                .spawn_scoped(scope, f)
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
     #[test]
     fn nesting_past_tints_limit_fails_even_when_naga_accepts() {
         // 125 nested calls pass Tint, 126 do not (measured with tint.exe); naga accepts both.
-        assert_eq!(check_module(&deeply_nested(100)), Ok(()));
-        let (class, detail) = check_module_detail(&deeply_nested_calls(130)).unwrap_err();
+        assert_eq!(on_big_stack(|| check_module(&deeply_nested(100))), Ok(()));
+        let (class, detail) =
+            on_big_stack(|| check_module_detail(&deeply_nested_calls(130))).unwrap_err();
         assert!(class.starts_with("tint: nesting depth >= 128"), "{class}");
         assert!(detail.starts_with("nesting depth 13"), "{detail}");
         assert_eq!(nesting_depth("fn f() { x[(a + (b))]; } // ((((("), 4);
@@ -626,9 +639,8 @@ mod tests {
 
     #[test]
     fn internal_front_end_error_names_its_cause() {
-        assert_eq!(check_module(&deeply_nested(20)), Ok(()));
-        let src = deeply_nested(400);
-        let (class, detail) = check_module_detail(&src).unwrap_err();
+        assert_eq!(on_big_stack(|| check_module(&deeply_nested(20))), Ok(()));
+        let (class, detail) = on_big_stack(|| check_module_detail(&deeply_nested(400))).unwrap_err();
         assert_eq!(
             class,
             "parse: internal WGSL front end error: Parser recursion limit exceeded"
