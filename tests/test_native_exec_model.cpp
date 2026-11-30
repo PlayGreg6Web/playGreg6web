@@ -2768,6 +2768,11 @@ void test_target_dump_model() {
     CHECK(st2.find("nan 1 inf 1") != std::string::npos);
     CHECK(st2.find("mat4 at +16 affine, +80 proj") != std::string::npos);
     CHECK(st2.find("ALL ZERO") == std::string::npos);
+    CHECK(st2.find("nonzero span +0..+152") != std::string::npos);
+    std::vector<uint8_t> tail(4096, 0);
+    tail[2049] = 1;
+    CHECK(input_range_stats_text(tail.data(), tail.size()).find("nonzero dwords 1/1024") != std::string::npos);
+    CHECK(input_range_stats_text(tail.data(), tail.size()).find("nonzero span +2048..+2052") != std::string::npos);
 }
 
 void test_rt_prelude_model() {

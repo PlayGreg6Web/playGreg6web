@@ -328,19 +328,23 @@ inline std::string probe_text(uint32_t pass, uint64_t hash, uint64_t passed, uin
 }
 
 // --dump-inputs: one line of a buffer range a dumped draw's stages read (inputs.txt): its size, how many dwords
-// are non-zero, its dwords read as f32 (NaN / Inf counts, finite min / max) and where a 4x4 f32 matrix sits (16
+// are non-zero and the byte span they lie in (a large buffer may be zero only at its start), its dwords read as f32 (NaN / Inf counts, finite min / max) and where a 4x4 f32 matrix sits (16
 // finite floats at a 16-byte offset, not all zero, with a (0,0,0,1) row or column: affine; or a projection's
 // +-1 / 0 pair in the last row or column), at most `max_matrices` offsets.
 inline std::string input_range_stats_text(const uint8_t* p, size_t bytes, size_t max_matrices = 4) {
     const size_t n = bytes / 4;
     std::vector<float> f(n);
-    size_t nonzero = 0, nan = 0, inf = 0, finite = 0;
+    size_t nonzero = 0, nan = 0, inf = 0, finite = 0, first_nz = 0, last_nz = 0;
     float lo = std::numeric_limits<float>::infinity(), hi = -lo;
     for (size_t i = 0; i < n; ++i) {
         uint32_t w;
         std::memcpy(&w, p + i * 4, 4);
         std::memcpy(&f[i], &w, 4);
-        nonzero += w != 0;
+        if (w != 0) {
+            if (!nonzero) first_nz = i;
+            last_nz = i;
+            ++nonzero;
+        }
         if (std::isnan(f[i])) ++nan;
         else if (std::isinf(f[i])) ++inf;
         else {
@@ -357,6 +361,10 @@ inline std::string input_range_stats_text(const uint8_t* p, size_t bytes, size_t
         s += buf;
     }
     if (nonzero == 0) s += " ALL ZERO";
+    else {
+        std::snprintf(buf, sizeof buf, " nonzero span +%zu..+%zu", first_nz * 4, last_nz * 4 + 4);
+        s += buf;
+    }
     const auto close_to = [](float v, float want) { return std::fabs(v - want) < 1e-4f; };
     std::string mats;
     size_t found = 0;

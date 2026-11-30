@@ -10549,7 +10549,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // ---- --dump-inputs (native_executor.h): the buffers a dumped frame's draws of the given pipelines read ----
 
     static constexpr uint32_t kMaxInputDumpsPerHash = 3;
-    static constexpr uint64_t kInputDumpVertexCap = 256 * 1024, kInputDumpBindCap = 64 * 1024;
+    // Bound ranges are read whole up to 64 MiB: a per-instance storage buffer is often zero at its start only.
+    static constexpr uint64_t kInputDumpVertexCap = 256 * 1024, kInputDumpBindCap = 64ull << 20;
     std::unordered_map<uint64_t, uint32_t> inputs_taken;  // per matched hash, in the dumped frame inputs_frame
     uint64_t inputs_frame = ~uint64_t{0};
     uint32_t inputs_seq = 0;
