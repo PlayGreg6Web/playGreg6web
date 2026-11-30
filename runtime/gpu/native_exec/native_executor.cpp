@@ -43,6 +43,7 @@
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
+#include "gpu/native_exec/bind_group_dedup.h"
 #include "gpu/native_exec/binding_access_model.h"
 #include "gpu/native_exec/blit_model.h"
 #include "gpu/native_exec/window_script.h"
@@ -1011,6 +1012,13 @@ struct NativeExecutor::Impl {
     RetiredSet<wgpu::Texture> retired_tex;
     RetiredSet<wgpu::Buffer> retired_buf;
     RetiredSet<wgpu::BindGroup> retired_bg;
+    // Content-keyed reuse of the stream's bind groups (bind_group_dedup.h). A group it holds leaves bg_infos
+    // through retired_bg when the cache drops it, not when a stream id sharing it is destroyed.
+    BindGroupDedup<wgpu::BindGroup> bg_dedup{[] {
+        const char* v = std::getenv("PG6_BG_DEDUP_CAP");  // 0 disables it
+        return v && *v ? static_cast<size_t>(std::strtoull(v, nullptr, 10)) : size_t{32768};
+    }()};
+    void retire_bg(const wgpu::BindGroup& g) { retired_bg.add(g); }
     // GPU / process memory and live object counts over the run (sample_memory).
     MemoryTimeline mem_timeline;
     uint64_t mem_t0_ns = now_ns();
@@ -3573,6 +3581,7 @@ struct NativeExecutor::Impl {
         retired_tex.clear();
         retired_buf.clear();
         retired_bg.clear();
+        bg_dedup.clear();
         inflight.clear();
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
@@ -4034,6 +4043,7 @@ struct NativeExecutor::Impl {
             return;
         }
         invalid_bind_group_ids.insert(id);
+        bg_dedup.invalidate(id);  // never handed to another id
         ++stats.invalid_bind_groups;
     }
 
@@ -4756,7 +4766,7 @@ struct NativeExecutor::Impl {
         pending_clears.erase(id);
         samplers.erase(id);
         if (auto it = bind_groups.find(id); it != bind_groups.end()) {
-            retired_bg.add(it->second);
+            if (!bg_dedup.release(id, [&](const wgpu::BindGroup& g) { retire_bg(g); })) retired_bg.add(it->second);
             ++stats.bind_groups_destroyed;
             bind_groups.erase(it);
         } else if (bg_evicted.erase(id)) {
@@ -4792,6 +4802,10 @@ struct NativeExecutor::Impl {
     void purge_retired() {
         if (!pass_cmds.empty() || (retired_tex.empty() && retired_buf.empty() && retired_bg.empty())) return;
         ++stats.cache_purges;
+        if (!retired_tex.empty() || !retired_buf.empty())
+            stats.bg_dedup_purged += bg_dedup.purge(
+                [&](const void* r) { return retired_buf.contains(r) || retired_tex.contains(r); },
+                [&](const wgpu::BindGroup& g) { retire_bg(g); });
         if (!retired_tex.empty())
             stats.cache_views_purged += purge_cache(view_meta, [&](const auto& kv) {
                 return retired_tex.contains(kv.second.tex.Get());
@@ -7845,6 +7859,7 @@ struct NativeExecutor::Impl {
         bd.layout = layout;
         bd.entryCount = wes.size();
         bd.entries = wes.data();
+        bg_dedup.release(h.id, [&](const wgpu::BindGroup& g) { retire_bg(g); });  // a v2 group of the same id
         bind_groups[h.id] = device.CreateBindGroup(&bd);
         if (compute) compute_bind_groups.insert(h.id);
         else compute_bind_groups.erase(h.id);
@@ -8116,6 +8131,7 @@ struct NativeExecutor::Impl {
         int dyn_rank = -1;
         bool dummy = false;        // bound to an executor dummy (BgInfo::dummies)
         uint32_t resource_id = 0;  // the stream's resource id
+        const void* dep = nullptr;  // the stream buffer / texture behind the entry (bg_dedup: retiring it drops the group)
     };
     struct BgScratch {
         std::vector<BgPending> entries;
@@ -8249,6 +8265,7 @@ struct NativeExecutor::Impl {
             } else if (type == 0) {
                 if (const BufferEntry* bp = buffer_ids.find(buffers, e.resource_id)) {
                     const BufferEntry& b = *bp;
+                    pe.dep = b.buffer.Get();
                     const uint64_t buf_offset = e.offset, requested = e.size;
                     const uint64_t buf_size = b.size > 0 ? b.size : 0;
                     uint32_t required_usage = 0;
@@ -8362,6 +8379,7 @@ struct NativeExecutor::Impl {
                 const GpuTextureViewDesc* vd = &ev;
                 if (tp) {
                     TextureEntry& t = *tp;
+                    pe.dep = t.texture.Get();
                     // The view must have the layout entry's viewDimension (Dawn: "Dimension (CubeArray) ... doesn't
                     // match the expected dimension"): a cube-array view of a BC texture meeting a 2d entry becomes a
                     // single-slice 2d view, a cube view meeting a 2d-array entry a 2d-array view, ... (cached per
@@ -8555,11 +8573,41 @@ struct NativeExecutor::Impl {
         bd.layout = rec.layout;
         bd.entryCount = wes.size();
         bd.entries = wes.data();
+        // The group this id held before (created again under the same id) gives its reference back.
+        bg_dedup.release(h.id, [&](const wgpu::BindGroup& g) { retire_bg(g); });
         if (rec.over_limits) bind_groups[h.id] = nullptr;  // recorded (desc) for the remap only
         else {
-            const uint64_t dawn0 = now_ns();
-            wgpu::BindGroup created = device.CreateBindGroup(&bd);
-            stats.bind_group_dawn_ns += now_ns() - dawn0;
+            // The same layout and entry objects as a cached group: that group (--dump-inputs keeps per-id
+            // dummy records in bg_infos, so it creates every group).
+            const bool dedup = bg_dedup.enabled() && options.dump_inputs.empty();
+            wgpu::BindGroup created;
+            if (dedup) {
+                bg_dedup.begin(rec.layout.Get(), wes.size());
+                for (size_t i = 0; i < wes.size(); ++i) {
+                    BgDedupEntry k;
+                    k.binding = wes[i].binding;
+                    k.buffer = wes[i].buffer.Get();
+                    k.offset = wes[i].offset;
+                    k.size = wes[i].size;
+                    k.sampler = wes[i].sampler.Get();
+                    k.view = wes[i].textureView.Get();
+                    bg_dedup.add(k);
+                    bg_dedup.add_dep(entries[i].dep);
+                }
+                created = bg_dedup.find(h.id, stats.present_packets);
+            }
+            const bool reused = static_cast<bool>(created);
+            if (reused) {
+                ++stats.bind_groups_reused;
+            } else {
+                const uint64_t dawn0 = now_ns();
+                created = device.CreateBindGroup(&bd);
+                stats.bind_group_dawn_ns += now_ns() - dawn0;
+                ++stats.bind_groups_dawn_created;
+                if (dedup && created &&
+                    !bg_dedup.insert(h.id, created, stats.present_packets, [&](const wgpu::BindGroup& g) { retire_bg(g); }))
+                    ++stats.bg_dedup_collisions;
+            }
             bind_groups[h.id] = std::move(created);
             std::vector<uint8_t>& tex_w = bg_scratch.tex_w;
             tex_w.assign(entries.size(), 0);
@@ -8570,12 +8618,16 @@ struct NativeExecutor::Impl {
             if (!options.dump_inputs.empty())
                 for (const BgPending& pe : entries)
                     if (pe.dummy) dummies.emplace_back(pe.binding, pe.resource_id);
-            register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
-                if (!entries[i].real_buffer) return false;
-                bi.writable = entries[i].writable;
-                bi.dyn_rank = entries[i].dyn_rank;
-                return true;
-            }, tex_w, std::move(dummies));
+            // A reused group keeps the record its first id registered (same layout and entries), unless the
+            // bounded bg_infos dropped it since.
+            const auto iit = reused ? bg_infos.find(bind_groups[h.id].Get()) : bg_infos.end();
+            if (iit == bg_infos.end() || !iit->second || iit->second->group.Get() != bind_groups[h.id].Get())
+                register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
+                    if (!entries[i].real_buffer) return false;
+                    bi.writable = entries[i].writable;
+                    bi.dyn_rank = entries[i].dyn_rank;
+                    return true;
+                }, tex_w, std::move(dummies));
         }
         bg_descs[h.id] = std::move(desc);
         if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
@@ -8646,7 +8698,7 @@ struct NativeExecutor::Impl {
         for (size_t i = 0; i < n; ++i) {
             const uint32_t id = cand[i].second;
             auto it = bind_groups.find(id);
-            retired_bg.add(it->second);
+            if (!bg_dedup.release(id, [&](const wgpu::BindGroup& g) { retire_bg(g); })) retired_bg.add(it->second);
             bind_groups.erase(it);
             bg_descs.erase(id);
             bg_usage.erase(id);
@@ -13439,6 +13491,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
 namespace {
 struct AtomicTimeSplit {
     std::atomic<uint64_t> encode_ns{0}, bind_groups_ns{0}, textures_ns{0}, events_ns{0};
+    std::atomic<uint64_t> bind_groups_dawn_created{0}, bind_groups_reused{0};
 };
 AtomicTimeSplit g_time_split;
 }  // namespace
@@ -13449,6 +13502,8 @@ ExecutorTimeSplit executor_time_split() {
     t.bind_groups_ns = g_time_split.bind_groups_ns.load(std::memory_order_relaxed);
     t.textures_ns = g_time_split.textures_ns.load(std::memory_order_relaxed);
     t.events_ns = g_time_split.events_ns.load(std::memory_order_relaxed);
+    t.bind_groups_dawn_created = g_time_split.bind_groups_dawn_created.load(std::memory_order_relaxed);
+    t.bind_groups_reused = g_time_split.bind_groups_reused.load(std::memory_order_relaxed);
     return t;
 }
 
@@ -13504,6 +13559,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     const uint64_t present_ns0 = s.stats.opcode_ns[kPresentOp];
     const uint64_t bind_ns0 = s.stats.opcode_ns[kBindGroupOp] + s.stats.opcode_ns[kBindGroup2Op];
     const uint64_t texture_ns0 = s.stats.opcode_ns[kTextureOp];
+    const uint64_t bg_created0 = s.stats.bind_groups_dawn_created, bg_reused0 = s.stats.bind_groups_reused;
     const uint64_t t0 = Impl::now_ns();
     const WalkResult r = walk_packets(data, len, [&](const Packet& p) { return s.dispatch(p); });
     s.stats.packets += r.packets;
@@ -13517,6 +13573,7 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
     if (s.lost) s.ensure_device();  // the loss callback arrives here
     if (s.stats.present_packets != presents_before) {  // once per frame, after its encode
         s.enforce_bind_group_budget();
+        s.stats.bg_dedup_evicted += s.bg_dedup.trim([&](const wgpu::BindGroup& g) { s.retire_bg(g); });
         s.purge_retired();
     }
     s.sample_memory();
@@ -13529,6 +13586,8 @@ uint32_t NativeExecutor::execute(const uint8_t* data, size_t len) {
         s.stats.opcode_ns[kBindGroupOp] + s.stats.opcode_ns[kBindGroup2Op] - bind_ns0, std::memory_order_relaxed);
     g_time_split.textures_ns.fetch_add(s.stats.opcode_ns[kTextureOp] - texture_ns0, std::memory_order_relaxed);
     g_time_split.events_ns.fetch_add(t3 - t2, std::memory_order_relaxed);
+    g_time_split.bind_groups_dawn_created.fetch_add(s.stats.bind_groups_dawn_created - bg_created0, std::memory_order_relaxed);
+    g_time_split.bind_groups_reused.fetch_add(s.stats.bind_groups_reused - bg_reused0, std::memory_order_relaxed);
     return static_cast<uint32_t>(s.stats.present_packets - presents_before);
 }
 
@@ -13756,6 +13815,13 @@ std::string NativeExecutor::stats_json() const {
     num("bind_groups_recreate_failed", st.bind_groups_recreate_failed);
     num("bind_group_budget_passes", st.bind_group_budget_passes);
     num("bind_group_dawn_ns", st.bind_group_dawn_ns);
+    num("bind_groups_reused", st.bind_groups_reused);
+    num("bind_groups_dawn_created", st.bind_groups_dawn_created);
+    num("bg_dedup_capacity", impl_->bg_dedup.capacity());
+    num("bg_dedup_entries", impl_->bg_dedup.size());
+    num("bg_dedup_evicted", st.bg_dedup_evicted);
+    num("bg_dedup_purged", st.bg_dedup_purged);
+    num("bg_dedup_collisions", st.bg_dedup_collisions);
     j += "\"bind_groups_by_layout\": " + impl_->bind_groups_by_layout_json() + ", ";
     j += "\"memory_timeline\": " + impl_->memory_timeline_json() + ", ";
     if (!st.device_lost_reason.empty()) {
