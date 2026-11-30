@@ -4313,6 +4313,7 @@ void test_device_loss_background_teardown() {
     ExecutorOptions opts;
     opts.width = kW;
     opts.height = kH;
+    opts.recovery_background_teardown = true;
     NativeExecutor::CreateStatus status;
     std::string error;
     auto ex = NativeExecutor::create(opts, &status, &error);
@@ -4372,14 +4373,14 @@ void test_device_loss_background_teardown() {
     CHECK(ex->read_buffer(21, 0, 8, &got, &err) && got == std::vector<uint8_t>(bdata, bdata + 8));
 
     // The destructor waits for a teardown in flight: nothing of the old device outlives the executor.
-    ex->debug_teardown_delay_ms(400);
+    ex->debug_teardown_delay_ms(1500);
     ex->debug_force_device_lost("last hang");
     CHECK(run(*ex, green) == 1);
     CHECK(ex->debug_teardown_busy());
     const auto d0 = std::chrono::steady_clock::now();
     ex.reset();
     const auto destroy_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - d0).count();
-    CHECK(destroy_ms >= 100);  // it blocked on the rest of the teardown's 400 ms
+    CHECK(destroy_ms >= 100);  // it blocked on the rest of the teardown's 1500 ms
 
     // recovery_background_teardown = false: the old device is released inline, before the new one is made.
     ExecutorOptions inl = opts;

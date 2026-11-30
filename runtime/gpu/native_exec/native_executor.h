@@ -143,10 +143,12 @@ struct ExecutorOptions {
     // loss do not drop their draws as pipeline_pending. 0 ms = no wait (the compiles still run first).
     uint64_t recovery_hot_frames = 120;
     uint64_t recovery_hot_wait_ms = 3000;
-    // The lost device's teardown (its objects, then Dawn's Device::Destroy, 4 s on a real hang) runs on a
-    // thread of its own while the new device is made and the journal replayed (recovery_teardown_model.h).
-    // False: inline, before the new device is requested.
-    bool recovery_background_teardown = true;
+    // The lost device's teardown (its objects, then Dawn's Device::Destroy, 4 s on a real hang) on a thread of
+    // its own while the new device is made and the journal replayed (recovery_teardown_model.h). Off by
+    // default: on a real GPU hang (DXGI_ERROR_DEVICE_HUNG) D3D12CreateDevice fails until the removed adapter is
+    // reset and the old device is released, so the new device waits for the teardown anyway (measured: 8.2 s
+    // vs 8.6 s total, the retry joins it). It helps only a loss that leaves the adapter usable.
+    bool recovery_background_teardown = false;
     // Live-vs-replay check (tools/live_vs_replay.py): when non-empty, every presented frame's stream image
     // (before the blit; 4-byte formats) is read back and a line `digest frame N: <16 hex> WxH <format>` is
     // appended here, N counting presents from 0 - the same digest pg6_native_exec --digest-at prints.
