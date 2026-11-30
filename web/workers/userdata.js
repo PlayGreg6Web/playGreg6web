@@ -119,6 +119,20 @@ function validateUserdataPrefix(prefix) {
   return `${USERDATA_PREFIX}${segments.join('/')}/`;
 }
 
+function isArrayBufferLike(value) {
+  if (value instanceof ArrayBuffer) {
+    return true;
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    return true;
+  }
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const tag = Object.prototype.toString.call(value);
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
+}
+
 function toUint8ArrayView(bytes) {
   if (bytes instanceof Uint8Array) {
     return bytes;
@@ -126,7 +140,7 @@ function toUint8ArrayView(bytes) {
   if (ArrayBuffer.isView(bytes)) {
     return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   }
-  if (bytes instanceof ArrayBuffer) {
+  if (isArrayBufferLike(bytes)) {
     return new Uint8Array(bytes);
   }
   if (typeof bytes === 'string') {
@@ -136,14 +150,20 @@ function toUint8ArrayView(bytes) {
 }
 
 function toUint8Array(bytes) {
-  if (bytes instanceof Uint8Array) {
-    return bytes.slice();
-  }
   if (ArrayBuffer.isView(bytes)) {
-    return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength).slice();
+    const view =
+      bytes instanceof Uint8Array
+        ? bytes
+        : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
   }
-  if (bytes instanceof ArrayBuffer) {
-    return new Uint8Array(bytes.slice(0));
+  if (isArrayBufferLike(bytes)) {
+    const view = new Uint8Array(bytes);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
   }
   if (typeof bytes === 'string') {
     return encodeUtf8(bytes);
@@ -247,29 +267,160 @@ function decodeBase64(base64) {
   return out;
 }
 
+function isFsExistsError(err) {
+  if (!err || typeof err !== 'object') {
+    return false;
+  }
+  if (err.code === 'EEXIST' || err.name === 'EEXIST') {
+    return true;
+  }
+  if (err.errno === 20 || err.errno === 17 || err.errno === -17 || err.errno === -20) {
+    return true;
+  }
+  if (typeof err.message === 'string' && /\bEEXIST\b|file exists|already exists/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+function formatUserdataError(err, depth = 0) {
+  if (typeof err === 'string') {
+    const trimmed = err.trim();
+    return trimmed.length > 0 ? trimmed : 'unknown error';
+  }
+  if (err === null || err === undefined) {
+    return 'unknown error';
+  }
+  if (typeof err !== 'object') {
+    return String(err);
+  }
+
+  // Unwrap DOM/IndexedDB Event wrappers (e.g. req.onerror(ev) -> ev.target.error).
+  if (depth < 2 && err.target && typeof err.target === 'object' && err.target.error && err.target.error !== err) {
+    return formatUserdataError(err.target.error, depth + 1);
+  }
+
+  const name = typeof err.name === 'string' ? err.name.trim() : '';
+  const message = typeof err.message === 'string' ? err.message.trim() : '';
+  const code =
+    (typeof err.code === 'string' || typeof err.code === 'number') && String(err.code).trim()
+      ? String(err.code).trim()
+      : '';
+  const hasErrno = typeof err.errno === 'number' && Number.isFinite(err.errno);
+  const errno = hasErrno ? err.errno : null;
+  const eventType = typeof err.type === 'string' ? err.type.trim() : '';
+
+  const details = [];
+  if (code) {
+    details.push(`code=${code}`);
+  }
+  if (errno !== null) {
+    details.push(`errno=${errno}`);
+  }
+
+  if (message) {
+    const prefix = name && !message.startsWith(name) ? `${name}: ${message}` : message;
+    if (details.length > 0) {
+      const missingDetails = details.filter((item) => !prefix.includes(item));
+      if (missingDetails.length > 0) {
+        return `${prefix} (${missingDetails.join(', ')})`;
+      }
+    }
+    return prefix;
+  }
+
+  if (name) {
+    return details.length > 0 ? `${name} (${details.join(', ')})` : name;
+  }
+  if (code && errno !== null) {
+    return `${code} (errno=${errno})`;
+  }
+  if (code) {
+    return code;
+  }
+  if (errno !== null) {
+    return `errno=${errno}`;
+  }
+  if (eventType) {
+    return `Event(type=${eventType})`;
+  }
+
+  try {
+    const str = String(err);
+    if (str && str !== '[object Object]' && str !== '[object Event]') {
+      return str;
+    }
+  } catch {
+    // Fall through to safe JSON serialization.
+  }
+
+  try {
+    const json = JSON.stringify(err);
+    if (json && json.length > 0) {
+      return json.length > 200 ? `${json.slice(0, 200)}...` : json;
+    }
+  } catch {
+    // Ignore circular/unserializable objects.
+  }
+
+  return 'unknown error object';
+}
+
+async function ensureDirExists(fsAdapter, dirPath) {
+  if (!fsAdapter || !dirPath || dirPath === '/') return;
+
+  if (typeof fsAdapter.mkdirTree === 'function') {
+    try {
+      await fsAdapter.mkdirTree(dirPath);
+      return;
+    } catch (err) {
+      if (isFsExistsError(err)) {
+        return;
+      }
+      if (typeof fsAdapter.mkdir !== 'function') {
+        throw err;
+      }
+    }
+  }
+
+  if (typeof fsAdapter.mkdir === 'function') {
+    const parts = dirPath.split('/').filter(Boolean);
+    let current = '';
+    for (let i = 0; i < parts.length; i += 1) {
+      current += `/${parts[i]}`;
+      try {
+        await fsAdapter.mkdir(current);
+      } catch (err) {
+        if (isFsExistsError(err)) {
+          continue;
+        }
+        if (typeof fsAdapter.stat === 'function') {
+          let alreadyDir = false;
+          try {
+            const st = await fsAdapter.stat(current);
+            if (st && typeof fsAdapter.isDir === 'function') {
+              alreadyDir = Boolean(fsAdapter.isDir(st.mode));
+            } else if (st && typeof st.mode === 'number') {
+              alreadyDir = (st.mode & 0o170000) === 0o040000;
+            }
+          } catch {
+            alreadyDir = false;
+          }
+          if (!alreadyDir) {
+            throw err;
+          }
+        }
+      }
+    }
+  }
+}
+
 async function ensureParentDirs(fsAdapter, filePath) {
   if (!fsAdapter) return;
   const lastSlash = filePath.lastIndexOf('/');
   if (lastSlash <= 0) return;
   const parentDir = filePath.slice(0, lastSlash);
-
-  if (typeof fsAdapter.mkdirTree === 'function') {
-    await fsAdapter.mkdirTree(parentDir);
-    return;
-  }
-
-  if (typeof fsAdapter.mkdir === 'function') {
-    const parts = parentDir.split('/').filter(Boolean);
-    let current = '';
-    for (const part of parts) {
-      current += `/${part}`;
-      try {
-        await fsAdapter.mkdir(current);
-      } catch {
-        // Ignore already-existing directory errors (e.g. Emscripten FS EEXIST).
-      }
-    }
-  }
+  await ensureDirExists(fsAdapter, parentDir);
 }
 
 function nowMs() {
@@ -479,7 +630,7 @@ function getRecordByteLength(data) {
   if (ArrayBuffer.isView(data)) {
     return data.byteLength;
   }
-  if (data instanceof ArrayBuffer) {
+  if (isArrayBufferLike(data)) {
     return data.byteLength;
   }
   if (typeof data === 'string') {
@@ -980,16 +1131,8 @@ class InMemoryUserdataBackend {
 
   _cloneRecord(record) {
     const out = { ...record };
-    if (record.data instanceof Uint8Array) {
-      out.data = record.data.slice();
-    } else if (ArrayBuffer.isView(record.data)) {
-      out.data = new Uint8Array(
-        record.data.buffer,
-        record.data.byteOffset,
-        record.data.byteLength,
-      ).slice();
-    } else if (record.data instanceof ArrayBuffer) {
-      out.data = new Uint8Array(record.data.slice(0));
+    if (ArrayBuffer.isView(record.data) || isArrayBufferLike(record.data)) {
+      out.data = toUint8Array(record.data);
     }
     return out;
   }
@@ -2198,12 +2341,16 @@ class UserdataStore {
         resolve(db);
       };
 
-      req.onerror = () => {
+      req.onerror = (ev) => {
         cleanupReqHandlers();
         if (openGen === this._dbOpenGeneration) {
           this._dbPromise = null;
         }
-        reject(req.error || new Error(`Failed to open IndexedDB database "${this.dbName}"`));
+        reject(
+          req.error ||
+            (ev && ev.target && ev.target.error) ||
+            new Error(`Failed to open IndexedDB database "${this.dbName}"`),
+        );
       };
 
       req.onblocked = () => {
@@ -2218,186 +2365,229 @@ class UserdataStore {
     return this._dbPromise;
   }
 
-  async _runTransaction(mode, operation) {
+  async _runTransaction(mode, operation, _retrying = false) {
     const db = await this._openDb();
     if (!db) {
       throw new Error('IndexedDB is unavailable');
     }
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let tx = null;
-      let req = null;
+    try {
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        let tx = null;
+        let req = null;
 
-      const detachHandlers = () => {
-        if (req) {
-          try {
-            req.onsuccess = null;
-            req.onerror = null;
-          } catch {
-            // Ignore read-only mock request properties.
+        const detachHandlers = () => {
+          if (req) {
+            try {
+              req.onsuccess = null;
+              req.onerror = null;
+            } catch {
+              // Ignore read-only mock request properties.
+            }
           }
+          if (tx) {
+            try {
+              tx.oncomplete = null;
+              tx.onerror = null;
+              tx.onabort = null;
+            } catch {
+              // Ignore read-only mock transaction properties.
+            }
+          }
+        };
+
+        const finishResolve = (value) => {
+          if (!settled) {
+            settled = true;
+            detachHandlers();
+            resolve(value);
+          }
+        };
+        const finishReject = (err) => {
+          if (!settled) {
+            settled = true;
+            detachHandlers();
+            reject(err);
+          }
+        };
+
+        try {
+          tx = db.transaction(this.storeName, mode);
+          const store = tx.objectStore(this.storeName);
+          req = operation(store);
+        } catch (err) {
+          finishReject(err);
+          return;
         }
+
+        let reqResult;
+        let reqDone = false;
+        const waitForTxComplete = tx && 'oncomplete' in tx;
+
+        req.onsuccess = () => {
+          reqResult = req.result;
+          reqDone = true;
+          if (!waitForTxComplete) {
+            finishResolve(reqResult);
+          }
+        };
+
+        req.onerror = (ev) => {
+          finishReject(
+            req.error ||
+              (ev && ev.target && ev.target.error) ||
+              new Error(`IndexedDB request failed (${mode})`),
+          );
+        };
+
         if (tx) {
-          try {
-            tx.oncomplete = null;
-            tx.onerror = null;
-            tx.onabort = null;
-          } catch {
-            // Ignore read-only mock transaction properties.
-          }
+          tx.oncomplete = () => {
+            finishResolve(reqDone ? reqResult : req.result);
+          };
+          tx.onerror = (ev) => {
+            finishReject(
+              tx.error ||
+                (ev && ev.target && ev.target.error) ||
+                req.error ||
+                new Error(`IndexedDB transaction failed (${mode})`),
+            );
+          };
+          tx.onabort = (ev) => {
+            finishReject(
+              tx.error ||
+                (ev && ev.target && ev.target.error) ||
+                new Error(`IndexedDB transaction aborted (${mode})`),
+            );
+          };
         }
-      };
-
-      const finishResolve = (value) => {
-        if (!settled) {
-          settled = true;
-          detachHandlers();
-          resolve(value);
-        }
-      };
-      const finishReject = (err) => {
-        if (!settled) {
-          settled = true;
-          detachHandlers();
-          reject(err);
-        }
-      };
-
-      try {
-        tx = db.transaction(this.storeName, mode);
-        const store = tx.objectStore(this.storeName);
-        req = operation(store);
-      } catch (err) {
-        finishReject(err);
-        return;
+      });
+    } catch (err) {
+      if (!_retrying && err && err.name === 'InvalidStateError' && this._db === db) {
+        this._db = null;
+        this._dbPromise = null;
+        return this._runTransaction(mode, operation, true);
       }
-
-      let reqResult;
-      let reqDone = false;
-      const waitForTxComplete = tx && 'oncomplete' in tx;
-
-      req.onsuccess = () => {
-        reqResult = req.result;
-        reqDone = true;
-        if (!waitForTxComplete) {
-          finishResolve(reqResult);
-        }
-      };
-
-      req.onerror = () => {
-        finishReject(req.error || new Error(`IndexedDB request failed (${mode})`));
-      };
-
-      if (tx) {
-        tx.oncomplete = () => {
-          finishResolve(reqDone ? reqResult : req.result);
-        };
-        tx.onerror = () => {
-          finishReject(tx.error || req.error || new Error(`IndexedDB transaction failed (${mode})`));
-        };
-        tx.onabort = () => {
-          finishReject(tx.error || new Error(`IndexedDB transaction aborted (${mode})`));
-        };
-      }
-    });
+      throw err;
+    }
   }
 
-  async _runBatchTransaction(mode, batchOperation) {
+  async _runBatchTransaction(mode, batchOperation, _retrying = false) {
     const db = await this._openDb();
     if (!db) {
       throw new Error('IndexedDB is unavailable');
     }
 
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      let tx = null;
-      const reqs = [];
+    try {
+      return await new Promise((resolve, reject) => {
+        let settled = false;
+        let tx = null;
+        const reqs = [];
 
-      const detachHandlers = () => {
-        for (let i = 0; i < reqs.length; i += 1) {
-          try {
-            reqs[i].onsuccess = null;
-            reqs[i].onerror = null;
-          } catch {
-            // Ignore read-only mock request properties.
+        const detachHandlers = () => {
+          for (let i = 0; i < reqs.length; i += 1) {
+            try {
+              reqs[i].onsuccess = null;
+              reqs[i].onerror = null;
+            } catch {
+              // Ignore read-only mock request properties.
+            }
           }
-        }
-        if (tx) {
-          try {
-            tx.oncomplete = null;
-            tx.onerror = null;
-            tx.onabort = null;
-          } catch {
-            // Ignore read-only mock transaction properties.
-          }
-        }
-      };
-
-      const finishResolve = (value) => {
-        if (!settled) {
-          settled = true;
-          detachHandlers();
-          resolve(value);
-        }
-      };
-      const finishReject = (err) => {
-        if (!settled) {
-          settled = true;
-          detachHandlers();
-          reject(err);
-        }
-      };
-
-      try {
-        tx = db.transaction(this.storeName, mode);
-        const store = tx.objectStore(this.storeName);
-        const issued = batchOperation(store);
-        if (Array.isArray(issued)) {
-          for (let i = 0; i < issued.length; i += 1) {
-            if (issued[i]) reqs.push(issued[i]);
-          }
-        } else if (issued) {
-          reqs.push(issued);
-        }
-      } catch (err) {
-        finishReject(err);
-        return;
-      }
-
-      if (reqs.length === 0) {
-        finishResolve(undefined);
-        return;
-      }
-
-      let completedReqs = 0;
-      const waitForTxComplete = tx && 'oncomplete' in tx;
-
-      for (let i = 0; i < reqs.length; i += 1) {
-        const req = reqs[i];
-        req.onsuccess = () => {
-          completedReqs += 1;
-          if (!waitForTxComplete && completedReqs >= reqs.length) {
-            finishResolve(undefined);
+          if (tx) {
+            try {
+              tx.oncomplete = null;
+              tx.onerror = null;
+              tx.onabort = null;
+            } catch {
+              // Ignore read-only mock transaction properties.
+            }
           }
         };
-        req.onerror = () => {
-          finishReject(req.error || new Error(`IndexedDB batch request failed (${mode})`));
-        };
-      }
 
-      if (tx) {
-        tx.oncomplete = () => {
+        const finishResolve = (value) => {
+          if (!settled) {
+            settled = true;
+            detachHandlers();
+            resolve(value);
+          }
+        };
+        const finishReject = (err) => {
+          if (!settled) {
+            settled = true;
+            detachHandlers();
+            reject(err);
+          }
+        };
+
+        try {
+          tx = db.transaction(this.storeName, mode);
+          const store = tx.objectStore(this.storeName);
+          const issued = batchOperation(store);
+          if (Array.isArray(issued)) {
+            for (let i = 0; i < issued.length; i += 1) {
+              if (issued[i]) reqs.push(issued[i]);
+            }
+          } else if (issued) {
+            reqs.push(issued);
+          }
+        } catch (err) {
+          finishReject(err);
+          return;
+        }
+
+        if (reqs.length === 0) {
           finishResolve(undefined);
-        };
-        tx.onerror = () => {
-          finishReject(tx.error || new Error(`IndexedDB batch transaction failed (${mode})`));
-        };
-        tx.onabort = () => {
-          finishReject(tx.error || new Error(`IndexedDB batch transaction aborted (${mode})`));
-        };
+          return;
+        }
+
+        let completedReqs = 0;
+        const waitForTxComplete = tx && 'oncomplete' in tx;
+
+        for (let i = 0; i < reqs.length; i += 1) {
+          const req = reqs[i];
+          req.onsuccess = () => {
+            completedReqs += 1;
+            if (!waitForTxComplete && completedReqs >= reqs.length) {
+              finishResolve(undefined);
+            }
+          };
+          req.onerror = (ev) => {
+            finishReject(
+              req.error ||
+                (ev && ev.target && ev.target.error) ||
+                new Error(`IndexedDB batch request failed (${mode})`),
+            );
+          };
+        }
+
+        if (tx) {
+          tx.oncomplete = () => {
+            finishResolve(undefined);
+          };
+          tx.onerror = (ev) => {
+            finishReject(
+              tx.error ||
+                (ev && ev.target && ev.target.error) ||
+                new Error(`IndexedDB batch transaction failed (${mode})`),
+            );
+          };
+          tx.onabort = (ev) => {
+            finishReject(
+              tx.error ||
+                (ev && ev.target && ev.target.error) ||
+                new Error(`IndexedDB batch transaction aborted (${mode})`),
+            );
+          };
+        }
+      });
+    } catch (err) {
+      if (!_retrying && err && err.name === 'InvalidStateError' && this._db === db) {
+        this._db = null;
+        this._dbPromise = null;
+        return this._runBatchTransaction(mode, batchOperation, true);
       }
-    });
+      throw err;
+    }
   }
 
   async _commitLiveAndCleanupTmpIndexedDb(liveRecord, tmpPath) {
@@ -2775,6 +2965,8 @@ class UserdataStore {
     const restorePromise = (async () => {
       let restored = 0;
       let skipped = 0;
+      let failedWrites = 0;
+      let firstWriteError = null;
       const restoredEntries = [];
       const startEpoch = this._indexEpoch;
       try {
@@ -2788,15 +2980,7 @@ class UserdataStore {
           };
         }
 
-        if (typeof fsAdapter.mkdirTree === 'function') {
-          await fsAdapter.mkdirTree('/userdata');
-        } else if (typeof fsAdapter.mkdir === 'function') {
-          try {
-            await fsAdapter.mkdir('/userdata');
-          } catch {
-            // Ignore already-existing /userdata directory.
-          }
-        }
+        await ensureDirExists(fsAdapter, '/userdata');
 
         const createdDirs = new Set();
         createdDirs.add('/userdata');
@@ -2825,20 +3009,43 @@ class UserdataStore {
             continue;
           }
 
-          const lastSlash = checked.path.lastIndexOf('/');
-          const parentDir = lastSlash > 0 ? checked.path.slice(0, lastSlash) : '/userdata';
-          if (!createdDirs.has(parentDir)) {
-            await ensureParentDirs(fsAdapter, checked.path);
-            createdDirs.add(parentDir);
-          }
-          await fsAdapter.writeFile(checked.path, checked.data, checked.mtime);
-          if (typeof fsAdapter.utime === 'function' && Number.isFinite(checked.mtime)) {
-            try {
-              await fsAdapter.utime(checked.path, checked.mtime, checked.mtime);
-            } catch {
-              // Setting mtime is best-effort.
+          try {
+            const lastSlash = checked.path.lastIndexOf('/');
+            const parentDir = lastSlash > 0 ? checked.path.slice(0, lastSlash) : '/userdata';
+            if (!createdDirs.has(parentDir)) {
+              await ensureParentDirs(fsAdapter, checked.path);
+              createdDirs.add(parentDir);
             }
+            // Emscripten FS.writeFile(path, data, opts?) takes an options object as its 3rd arg
+            // (never a numeric mtime). Passing a number leaves `opts.flags` undefined in sloppy
+            // mode, causing FS.open to omit O_CREAT and throw FS.ErrnoError(ENOENT) ("ErrnoError"
+            // without Error.prototype.toString -> "[object Object]").
+            try {
+              await fsAdapter.writeFile(checked.path, checked.data);
+            } catch (writeErr) {
+              if (isFsExistsError(writeErr) && typeof fsAdapter.unlink === 'function') {
+                await fsAdapter.unlink(checked.path);
+                await fsAdapter.writeFile(checked.path, checked.data);
+              } else {
+                throw writeErr;
+              }
+            }
+            if (typeof fsAdapter.utime === 'function' && Number.isFinite(checked.mtime)) {
+              try {
+                await fsAdapter.utime(checked.path, checked.mtime, checked.mtime);
+              } catch {
+                // Setting mtime is best-effort.
+              }
+            }
+          } catch (fileErr) {
+            failedWrites += 1;
+            skipped += 1;
+            if (firstWriteError === null) {
+              firstWriteError = `${checked.path}: ${formatUserdataError(fileErr)}`;
+            }
+            continue;
           }
+
           this._stats.reads += 1;
           this._stats.bytesRead += checked.data.byteLength;
           restoredEntries.push({
@@ -2849,13 +3056,18 @@ class UserdataStore {
           restored += 1;
         }
 
-        if (!timedOut && this._indexEpoch === startEpoch) {
+        if (!timedOut && failedWrites === 0 && this._indexEpoch === startEpoch) {
           this._populateIndexFromEntries(restoredEntries);
         }
 
-        return { restored, skipped, timedOut: false, error: null };
+        return {
+          restored,
+          skipped,
+          timedOut: false,
+          error: firstWriteError,
+        };
       } catch (err) {
-        return { restored, skipped, timedOut: false, error: String(err) };
+        return { restored, skipped, timedOut: false, error: formatUserdataError(err) };
       }
     })();
 
@@ -2933,7 +3145,7 @@ class UserdataStore {
       this._stats.writeVerifyFailures += 1;
       await this._cleanupTempPath(tmpPath);
       throw createWriteVerifyError(
-        `Failed to read back staged userdata record for "${validPath}": ${String(err)}`,
+        `Failed to read back staged userdata record for "${validPath}": ${formatUserdataError(err)}`,
         { path: validPath, tmpPath, cause: err },
       );
     }
@@ -3777,7 +3989,7 @@ class UserdataStore {
       } else if (
         entry.data instanceof Uint8Array ||
         ArrayBuffer.isView(entry.data) ||
-        entry.data instanceof ArrayBuffer
+        isArrayBufferLike(entry.data)
       ) {
         data = toUint8Array(entry.data);
       } else {
@@ -3892,6 +4104,7 @@ const exportedApi = {
   decodeBase64,
   computeChecksum,
   isQuotaExceededError,
+  formatUserdataError,
 };
 
 if (typeof globalThis !== 'undefined') {

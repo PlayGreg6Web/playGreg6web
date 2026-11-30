@@ -137,15 +137,35 @@ export function validateUserdataPath(path) {
   return path;
 }
 
+function isArrayBufferLike(value) {
+  if (value instanceof ArrayBuffer) {
+    return true;
+  }
+  if (typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) {
+    return true;
+  }
+  if (!value || typeof value !== 'object') {
+    return false;
+  }
+  const tag = Object.prototype.toString.call(value);
+  return tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]';
+}
+
 function toUint8Array(data) {
-  if (data instanceof Uint8Array) {
-    return data.slice();
-  }
   if (ArrayBuffer.isView(data)) {
-    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+    const view =
+      data instanceof Uint8Array
+        ? data
+        : new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
   }
-  if (data instanceof ArrayBuffer) {
-    return new Uint8Array(data.slice(0));
+  if (isArrayBufferLike(data)) {
+    const view = new Uint8Array(data);
+    const copy = new Uint8Array(view.byteLength);
+    copy.set(view);
+    return copy;
   }
   if (typeof data === 'string') {
     return encodeUtf8(data);
@@ -160,7 +180,7 @@ function toUint8ArrayView(data) {
   if (ArrayBuffer.isView(data)) {
     return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
   }
-  if (data instanceof ArrayBuffer) {
+  if (isArrayBufferLike(data)) {
     return new Uint8Array(data);
   }
   if (typeof data === 'string') {
@@ -2727,13 +2747,29 @@ export class BrowserStorageManager {
         settled = true;
         const db = req.result;
         detach();
+        if (db && typeof db === 'object' && typeof db.close === 'function') {
+          try {
+            db.onversionchange = () => {
+              try {
+                db.close();
+              } catch {
+                // Ignore close errors during version change.
+              }
+            };
+          } catch {
+            // Ignore read-only mock properties.
+          }
+        }
         resolve(db);
       };
 
-      req.onerror = () => {
+      req.onerror = (ev) => {
         if (settled) return;
         settled = true;
-        const err = req.error || new Error(`Failed to open IndexedDB database "${this.dbName}"`);
+        const err =
+          req.error ||
+          (ev && ev.target && ev.target.error) ||
+          new Error(`Failed to open IndexedDB database "${this.dbName}"`);
         detach();
         reject(err);
       };
@@ -2799,19 +2835,32 @@ export class BrowserStorageManager {
         }
       };
 
-      req.onerror = () => {
-        finishReject(req.error || new Error(`IndexedDB request failed (${mode})`));
+      req.onerror = (ev) => {
+        finishReject(
+          req.error ||
+            (ev && ev.target && ev.target.error) ||
+            new Error(`IndexedDB request failed (${mode})`)
+        );
       };
 
       if (tx) {
         tx.oncomplete = () => {
           finishResolve(reqDone ? reqResult : req.result);
         };
-        tx.onerror = () => {
-          finishReject(tx.error || req.error || new Error(`IndexedDB transaction failed (${mode})`));
+        tx.onerror = (ev) => {
+          finishReject(
+            tx.error ||
+              (ev && ev.target && ev.target.error) ||
+              req.error ||
+              new Error(`IndexedDB transaction failed (${mode})`)
+          );
         };
-        tx.onabort = () => {
-          finishReject(tx.error || new Error(`IndexedDB transaction aborted (${mode})`));
+        tx.onabort = (ev) => {
+          finishReject(
+            tx.error ||
+              (ev && ev.target && ev.target.error) ||
+              new Error(`IndexedDB transaction aborted (${mode})`)
+          );
         };
       }
     });
@@ -2885,8 +2934,12 @@ export class BrowserStorageManager {
             finishResolve();
           }
         };
-        r.onerror = () => {
-          finishReject(r.error || new Error(`IndexedDB batch request failed (${mode})`));
+        r.onerror = (ev) => {
+          finishReject(
+            r.error ||
+              (ev && ev.target && ev.target.error) ||
+              new Error(`IndexedDB batch request failed (${mode})`)
+          );
         };
       }
 
@@ -2902,11 +2955,19 @@ export class BrowserStorageManager {
             finishResolve();
           }
         };
-        tx.onerror = () => {
-          finishReject(tx.error || new Error(`IndexedDB batch transaction failed (${mode})`));
+        tx.onerror = (ev) => {
+          finishReject(
+            tx.error ||
+              (ev && ev.target && ev.target.error) ||
+              new Error(`IndexedDB batch transaction failed (${mode})`)
+          );
         };
-        tx.onabort = () => {
-          finishReject(tx.error || new Error(`IndexedDB batch transaction aborted (${mode})`));
+        tx.onabort = (ev) => {
+          finishReject(
+            tx.error ||
+              (ev && ev.target && ev.target.error) ||
+              new Error(`IndexedDB batch transaction aborted (${mode})`)
+          );
         };
       }
     });

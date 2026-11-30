@@ -1390,6 +1390,104 @@
   }
 
   // ---------------------------------------------------------------------------
+  function formatUserdataError(err, depth = 0) {
+    if (
+      depth === 0 &&
+      root &&
+      root.PlayGta6Userdata &&
+      typeof root.PlayGta6Userdata.formatUserdataError === 'function'
+    ) {
+      try {
+        const formatted = root.PlayGta6Userdata.formatUserdataError(err);
+        if (
+          typeof formatted === 'string' &&
+          formatted.length > 0 &&
+          formatted !== '[object Object]' &&
+          formatted !== '[object Event]'
+        ) {
+          return formatted;
+        }
+      } catch {
+        // Fall through to local formatting.
+      }
+    }
+    if (typeof err === 'string') {
+      const trimmed = err.trim();
+      return trimmed.length > 0 ? trimmed : 'unknown error';
+    }
+    if (err === null || err === undefined) {
+      return 'unknown error';
+    }
+    if (typeof err !== 'object') {
+      return String(err);
+    }
+    if (
+      depth < 2 &&
+      err.target &&
+      typeof err.target === 'object' &&
+      err.target.error &&
+      err.target.error !== err
+    ) {
+      return formatUserdataError(err.target.error, depth + 1);
+    }
+
+    const name = typeof err.name === 'string' ? err.name.trim() : '';
+    const message = typeof err.message === 'string' ? err.message.trim() : '';
+    const code =
+      (typeof err.code === 'string' || typeof err.code === 'number') && String(err.code).trim()
+        ? String(err.code).trim()
+        : '';
+    const errno = typeof err.errno === 'number' && Number.isFinite(err.errno) ? err.errno : null;
+    const eventType = typeof err.type === 'string' ? err.type.trim() : '';
+
+    const details = [];
+    if (code) details.push(`code=${code}`);
+    if (errno !== null) details.push(`errno=${errno}`);
+
+    if (message) {
+      const prefix = name && !message.startsWith(name) ? `${name}: ${message}` : message;
+      if (details.length > 0) {
+        const missing = details.filter((item) => !prefix.includes(item));
+        if (missing.length > 0) {
+          return `${prefix} (${missing.join(', ')})`;
+        }
+      }
+      return prefix;
+    }
+    if (name) {
+      return details.length > 0 ? `${name} (${details.join(', ')})` : name;
+    }
+    if (code && errno !== null) {
+      return `${code} (errno=${errno})`;
+    }
+    if (code) {
+      return code;
+    }
+    if (errno !== null) {
+      return `errno=${errno}`;
+    }
+    if (eventType) {
+      return `Event(type=${eventType})`;
+    }
+    try {
+      const str = String(err);
+      if (str && str !== '[object Object]' && str !== '[object Event]') {
+        return str;
+      }
+    } catch {
+      // Fall through to safe JSON serialization.
+    }
+    try {
+      const json = JSON.stringify(err);
+      if (json && json.length > 0) {
+        return json.length > 200 ? `${json.slice(0, 200)}...` : json;
+      }
+    } catch {
+      // Ignore circular/unserializable objects.
+    }
+    return 'unknown error object';
+  }
+
   // Host ABI imports (host_log, host_wgpu_submit, host_httpfs_*, userdata)
   // ---------------------------------------------------------------------------
   // Builds Wasm64/Wasm32 `env` host import functions matching docs/wasm_abi.md and runtime/os/os_shim.cpp.
@@ -1601,14 +1699,14 @@
       save: (path, bytes, mtime) => {
         if (!store) return Promise.resolve(null);
         return store.saveFile(path, bytes, mtime).catch((err) => {
-          report(`userdata save warning (${path}): ${err}`);
+          report(`userdata save warning (${path}): ${formatUserdataError(err)}`);
           return null;
         });
       },
       delete: (path) => {
         if (!store) return Promise.resolve(null);
         return store.deleteFile(path).catch((err) => {
-          report(`userdata delete warning (${path}): ${err}`);
+          report(`userdata delete warning (${path}): ${formatUserdataError(err)}`);
           return null;
         });
       },
@@ -6336,16 +6434,26 @@
             activeUserdataStore
               .restoreAll(mod.FS, { timeoutMs: 8000 })
               .then((res) => {
+                if (!res || typeof res !== 'object') {
+                  activeReportFn('userdata restore skipped: unexpected empty restore result');
+                  return;
+                }
                 if (res.timedOut) {
-                  activeReportFn(`userdata restore timed out (continuing boot): ${res.error}`);
+                  activeReportFn(
+                    `userdata restore timed out (continuing boot): ${formatUserdataError(res.error)}`,
+                  );
+                } else if (res.error && res.restored > 0) {
+                  activeReportFn(
+                    `userdata restored (${res.restored} files, ${res.skipped || 0} skipped: ${formatUserdataError(res.error)})`,
+                  );
                 } else if (res.error) {
-                  activeReportFn(`userdata restore skipped: ${res.error}`);
+                  activeReportFn(`userdata restore skipped: ${formatUserdataError(res.error)}`);
                 } else {
                   activeReportFn(`userdata restored (${res.restored} files)`);
                 }
               })
               .catch((err) => {
-                activeReportFn(`userdata restore warning: ${err}`);
+                activeReportFn(`userdata restore warning: ${formatUserdataError(err)}`);
               })
               .finally(() => {
                 if (useRunDep) {
@@ -8228,6 +8336,7 @@
     inspectGpuPacketBatchForPresent,
     inspectGpuPacketBatchForBackpressure,
     createHostImports,
+    formatUserdataError,
     encodeTestFramePacket,
     inspectRequiredHostAbiImports,
     createPatchedPthreadEnv,
