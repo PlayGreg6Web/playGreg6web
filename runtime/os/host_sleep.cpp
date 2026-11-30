@@ -202,7 +202,7 @@ std::string power_state_json() {
     }
     // Timer resolution in effect, in ms (NtQueryTimerResolution: 100 ns units; the current value is what timeBeginPeriod gave us).
     using QueryFn = LONG(NTAPI*)(PULONG, PULONG, PULONG);
-    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    const HMODULE nt = GetModuleHandleW(L"ntdll");
     const auto query = nt ? reinterpret_cast<QueryFn>(reinterpret_cast<void*>(GetProcAddress(nt, "NtQueryTimerResolution"))) : nullptr;
     ULONG coarsest = 0, finest = 0, current = 0;
     if (query && query(&coarsest, &finest, &current) >= 0) {
