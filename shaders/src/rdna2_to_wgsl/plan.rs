@@ -21,6 +21,7 @@ use super::origin_lattice::{
     sop1_writes_pair,
 };
 use super::types::*;
+use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
 /// Map a vertex-shader MUBUF/MTBUF attribute fetch to `(attribute_byte_offset, component_shift)`.
 ///
@@ -276,8 +277,11 @@ impl MeshConstState {
                     (0x10, Some(p)) => ConstLat::Const(p.wrapping_mul(imm)),
                     _ => ConstLat::Bottom,
                 };
-                if !matches!(*op, 0x03..=0x0E | 0x12 | 0x13 | 0x17..=0x1A) {
+                if !matches!(*op, 0x01 | 0x03..=0x0E | 0x12 | 0x13 | 0x15 | 0x17..=0x1A) {
                     self.set_reg(*sdst, val);
+                    if *op == 0x16 && *sdst < 105 {
+                        self.set_reg(*sdst + 1, ConstLat::Bottom);
+                    }
                 }
             }
             Rdna2Detail::Sop2 {
@@ -512,6 +516,13 @@ pub(super) fn plan_program(
     let vertex_fetch_vb_slots = desc_analysis.vertex_fetch_vb_slots;
 
     let mut cbv_usage: BTreeMap<CbvKey, CbvUsage> = BTreeMap::new();
+    let mut cbv_unresolved_reasons: BTreeMap<CbvKey, UnresolvedReason> = BTreeMap::new();
+    let mut tex_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason> = BTreeMap::new();
+    let mut samp_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason> = BTreeMap::new();
+    let mut storage_buf_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason> =
+        BTreeMap::new();
+    let mut storage_tex_unresolved_reasons: BTreeMap<ResourceKey, UnresolvedReason> =
+        BTreeMap::new();
     let mut tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
     let mut tex_has_compare: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut tex_has_non_compare: BTreeSet<ResourceKey> = BTreeSet::new();
@@ -874,6 +885,13 @@ pub(super) fn plan_program(
                             has_static_offset: !is_dynamic,
                             has_buffer_load: is_buffer_load,
                         });
+                    if let Some(&reason) = desc_analysis.inst_cbv_unresolved_reasons.get(&inst_idx)
+                    {
+                        cbv_unresolved_reasons
+                            .entry(cbv_key)
+                            .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                            .or_insert(reason);
+                    }
                     for k in 0..count {
                         if let Some(reg) = checked_sgpr_reg(*sdata, k) {
                             sgprs.insert(reg);
@@ -1339,6 +1357,18 @@ pub(super) fn plan_program(
                                     .entry(key)
                                     .and_modify(|d| *d = d.merge(tex_dim))
                                     .or_insert(tex_dim);
+                                if key.to_source().is_none()
+                                    && let Some(&reason) = desc_analysis
+                                        .inst_storage_tex_unresolved_reasons
+                                        .get(&inst_idx)
+                                {
+                                    storage_tex_unresolved_reasons
+                                        .entry(key)
+                                        .and_modify(|cur| {
+                                            *cur = join_unresolved_reason(*cur, reason)
+                                        })
+                                        .or_insert(reason);
+                                }
                             }
                             for a in 0..addr_vgprs {
                                 if let Some(reg) = mimg_addr_vgpr(*vaddr, *nsize, nsa_vaddrs, a) {
@@ -1367,6 +1397,15 @@ pub(super) fn plan_program(
                             .entry(key)
                             .and_modify(|d| *d = d.merge(tex_dim))
                             .or_insert(tex_dim);
+                        if key.to_source().is_none()
+                            && let Some(&reason) =
+                                desc_analysis.inst_tex_unresolved_reasons.get(&inst_idx)
+                        {
+                            tex_unresolved_reasons
+                                .entry(key)
+                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                .or_insert(reason);
+                        }
                         if layout.is_load {
                             tex_has_load.insert(key);
                             tex_has_non_compare.insert(key);
@@ -1377,6 +1416,15 @@ pub(super) fn plan_program(
                                 .copied()
                                 .unwrap_or(ResourceKey::RawSlot(*ssamp));
                             samp_rsrc_set.insert(skey);
+                            if skey.to_source().is_none()
+                                && let Some(&reason) =
+                                    desc_analysis.inst_samp_unresolved_reasons.get(&inst_idx)
+                            {
+                                samp_unresolved_reasons
+                                    .entry(skey)
+                                    .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                    .or_insert(reason);
+                            }
                             if layout.compare_off.is_some() {
                                 tex_has_compare.insert(key);
                                 samp_has_compare.insert(skey);
@@ -1481,6 +1529,16 @@ pub(super) fn plan_program(
                             .and_modify(|w| *w |= writable)
                             .or_insert(writable);
                         non_atomic_storage_buf_keys.insert(key);
+                        if key.to_source().is_none()
+                            && let Some(&reason) = desc_analysis
+                                .inst_storage_buf_unresolved_reasons
+                                .get(&inst_idx)
+                        {
+                            storage_buf_unresolved_reasons
+                                .entry(key)
+                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                .or_insert(reason);
+                        }
                     }
                     if *offen || *idxen {
                         vgprs.insert(*vaddr);
@@ -1549,6 +1607,16 @@ pub(super) fn plan_program(
                             .unwrap_or(ResourceKey::RawSlot(*srsrc));
                         storage_buf_usage.insert(key, true);
                         lowered_atomic_storage_buf_keys.insert(key);
+                        if key.to_source().is_none()
+                            && let Some(&reason) = desc_analysis
+                                .inst_storage_buf_unresolved_reasons
+                                .get(&inst_idx)
+                        {
+                            storage_buf_unresolved_reasons
+                                .entry(key)
+                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                .or_insert(reason);
+                        }
                     }
                     if *offen || *idxen {
                         vgprs.insert(*vaddr);
@@ -1609,6 +1677,16 @@ pub(super) fn plan_program(
                             .unwrap_or(ResourceKey::RawSlot(*srsrc));
                         storage_buf_usage.insert(key, true);
                         unlowered_atomic_storage_buf_keys.insert(key);
+                        if key.to_source().is_none()
+                            && let Some(&reason) = desc_analysis
+                                .inst_storage_buf_unresolved_reasons
+                                .get(&inst_idx)
+                        {
+                            storage_buf_unresolved_reasons
+                                .entry(key)
+                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                .or_insert(reason);
+                        }
                     }
                 }
             }
@@ -1683,6 +1761,16 @@ pub(super) fn plan_program(
                             .and_modify(|w| *w |= writable)
                             .or_insert(writable);
                         non_atomic_storage_buf_keys.insert(key);
+                        if key.to_source().is_none()
+                            && let Some(&reason) = desc_analysis
+                                .inst_storage_buf_unresolved_reasons
+                                .get(&inst_idx)
+                        {
+                            storage_buf_unresolved_reasons
+                                .entry(key)
+                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
+                                .or_insert(reason);
+                        }
                     }
                     if *offen || *idxen {
                         vgprs.insert(*vaddr);
@@ -2617,6 +2705,11 @@ pub(super) fn plan_program(
         vsharp_fetch_insts,
         indirect_smem_cbv_keys,
         cbv_sources,
+        cbv_unresolved_reasons,
+        tex_unresolved_reasons,
+        samp_unresolved_reasons,
+        storage_buf_unresolved_reasons,
+        storage_tex_unresolved_reasons,
         inst_tex_keys,
         inst_samp_keys,
         inst_storage_buf_keys,

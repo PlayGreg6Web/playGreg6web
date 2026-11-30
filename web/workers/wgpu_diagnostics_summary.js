@@ -8,6 +8,23 @@
 // (importScripts + globalThis.PlayGta6WgpuDiagnosticsSummary) and Node.js CommonJS (module.exports).
 
 (function (root) {
+  function resolveFrameBreakdownModule() {
+    if (typeof globalThis !== 'undefined' && globalThis.PlayGta6WgpuFrameBreakdown) {
+      return globalThis.PlayGta6WgpuFrameBreakdown;
+    }
+    if (root && typeof root === 'object' && root.PlayGta6WgpuFrameBreakdown) {
+      return root.PlayGta6WgpuFrameBreakdown;
+    }
+    if (typeof require === 'function') {
+      try {
+        return require('./wgpu_frame_breakdown.js');
+      } catch (_) {
+        // Optional sibling module unavailable in isolated VM test context.
+      }
+    }
+    return null;
+  }
+
   const MAX_LIVE_RENDER_PIPELINES = 512;
   const MAX_LIVE_COMPUTE_PIPELINES = 256;
   const MAX_RETIRED_PIPELINES = 256;
@@ -155,6 +172,175 @@
       this._retiredCompute = new Map();
       // Packed integer flags per bind group id: bit 0 = hasDummyBindings, bit 1 = hasZeroPadCbv
       this._bindGroupFlags = new Map();
+
+      const fbMod =
+        options.frameBreakdownModule && typeof options.frameBreakdownModule === 'object'
+          ? options.frameBreakdownModule
+          : resolveFrameBreakdownModule();
+      this._fbMod = fbMod;
+      this._quarantine =
+        options.shaderQuarantine && typeof options.shaderQuarantine === 'object'
+          ? options.shaderQuarantine
+          : fbMod && typeof fbMod.ShaderQuarantine === 'function'
+            ? new fbMod.ShaderQuarantine({
+                skipShaders: options.skipShaders,
+                safeSkips: options.safeSkips === true,
+              })
+            : null;
+      this._frameBreakdown =
+        options.frameBreakdown && typeof options.frameBreakdown === 'object'
+          ? options.frameBreakdown
+          : fbMod && typeof fbMod.FrameBreakdownTracker === 'function'
+            ? new fbMod.FrameBreakdownTracker(options.frameBreakdownOptions || {})
+            : null;
+      this._memoryTimeline =
+        options.memoryTimeline && typeof options.memoryTimeline === 'object'
+          ? options.memoryTimeline
+          : fbMod && typeof fbMod.MemoryTimeline === 'function'
+            ? new fbMod.MemoryTimeline(options.memoryTimelineOptions || {})
+            : null;
+      this._activeComputePipelineId = null;
+      this._timelineOriginMs = null;
+    }
+
+    configureShaderQuarantine(options = {}) {
+      if (!this._quarantine) return;
+      this._quarantine.configure(options);
+      for (const rec of this._renderPipelines.values()) {
+        this._quarantine.registerRenderPipeline(rec.id, rec.vsHash, rec.fsHash);
+      }
+      for (const rec of this._computePipelines.values()) {
+        this._quarantine.registerComputePipeline(rec.id, rec.csHash);
+      }
+    }
+
+    isShaderQuarantined(hash) {
+      return Boolean(this._quarantine && this._quarantine.isShaderQuarantined(hash));
+    }
+
+    isPipelineQuarantined(vsHash, fsHash, csHash) {
+      return Boolean(this._quarantine && this._quarantine.isPipelineQuarantined(vsHash, fsHash, csHash));
+    }
+
+    shouldSkipRenderDraw(pipelineId) {
+      if (!this._quarantine || !this._quarantine.isRenderPipelineIdQuarantined(pipelineId)) {
+        return false;
+      }
+      this._quarantine.recordSkippedDrawByPipelineId(pipelineId);
+      this.recordDraw(pipelineId, true, 0);
+      return true;
+    }
+
+    recordPassCmdDraw(durationMs) {
+      if (!this._frameBreakdown) return;
+      const kind = this._fbMod && this._fbMod.PASS_CMD_KIND ? this._fbMod.PASS_CMD_KIND.DRAWS : 0;
+      this._frameBreakdown.recordPassCmd(kind, durationMs, 1);
+    }
+
+    // Zero-alloc per-packet hook: tracks active compute pipeline for quarantine skipping.
+    beforePacket(opcode, view, payloadOffset, payloadBytes) {
+      if (opcode === 20) {
+        // SET_COMPUTE_PIPELINE
+        if (view && payloadBytes >= 4) {
+          this._activeComputePipelineId = view.getUint32(payloadOffset, true);
+        }
+        return false;
+      }
+      if (opcode === 21 || opcode === 38) {
+        // DISPATCH_COMPUTE / DISPATCH_INDIRECT
+        const cid = this._activeComputePipelineId;
+        if (this._quarantine && cid !== null && this._quarantine.isComputePipelineIdQuarantined(cid)) {
+          this._quarantine.recordSkippedDispatchByPipelineId(cid);
+          this.recordComputeDispatch(cid, true);
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // Only time heavy packet categories to avoid per-packet clock overhead on hot NOP/state loops.
+    needsPacketTiming(opcode) {
+      return (
+        opcode === 4 || // WRITE_BUFFER
+        opcode === 13 || // WRITE_TEXTURE
+        opcode === 15 || // CREATE_BIND_GROUP
+        opcode === 21 || // DISPATCH_COMPUTE
+        opcode === 22 || // CREATE_BIND_GROUP_LAYOUT
+        opcode === 32 || // CREATE_BIND_GROUP2
+        opcode === 38 || // DISPATCH_INDIRECT
+        opcode === 62 || // COPY_TEXTURE
+        opcode === 63 // CLEAR_TEXTURE
+      );
+    }
+
+    // Zero-alloc per-packet timing/count accumulator for frame_breakdown & pass_cmd_ms.
+    afterPacket(opcode, durationMs) {
+      if (!this._frameBreakdown) return;
+      switch (opcode) {
+        case 7: // PRESENT (timed in recordPresentFlush)
+          return;
+        case 15: // CREATE_BIND_GROUP
+        case 22: // CREATE_BIND_GROUP_LAYOUT
+        case 32: // CREATE_BIND_GROUP2
+          this._frameBreakdown.recordPhase(1, durationMs); // BIND_GROUPS
+          return;
+        case 2: // CLEAR_COLOR
+        case 4: // WRITE_BUFFER
+        case 13: // WRITE_TEXTURE
+        case 62: // COPY_TEXTURE
+        case 63: // CLEAR_TEXTURE
+          this._frameBreakdown.recordPhase(2, durationMs); // UPLOADS_AND_CLEARS
+          this._frameBreakdown.recordPassCmd(4, durationMs, 1); // COPIES_AND_CLEARS
+          return;
+        case 16: // SET_BIND_GROUP
+        case 33: // SET_BIND_GROUP2
+          this._frameBreakdown.recordPassCmd(2, durationMs, 1); // BIND_GROUPS
+          return;
+        case 9: // SET_PIPELINE
+        case 20: // SET_COMPUTE_PIPELINE
+          this._frameBreakdown.recordPassCmd(3, durationMs, 1); // PIPELINE_SETS
+          return;
+        case 21: // DISPATCH_COMPUTE
+        case 38: // DISPATCH_INDIRECT
+          this._frameBreakdown.recordPhase(3, durationMs); // PASS_ENCODE
+          this._frameBreakdown.recordPassCmd(1, durationMs, 1); // DISPATCHES
+          return;
+        default:
+          if (durationMs > 0) {
+            this._frameBreakdown.recordPhase(0, durationMs); // PACKET_DECODE
+          }
+          return;
+      }
+    }
+
+    // Zero-alloc on non-sampled frames; records present flush breakdown + throttled memory_timeline.
+    recordPresentFlush(processor, startMs, endMs) {
+      const flushMs =
+        typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
+          ? endMs - startMs
+          : 0;
+      const frame =
+        processor && typeof processor.frameCount === 'number' && Number.isFinite(processor.frameCount)
+          ? Math.floor(processor.frameCount)
+          : 0;
+      if (this._frameBreakdown) {
+        if (flushMs > 0) {
+          this._frameBreakdown.recordPhase(3, flushMs); // PASS_ENCODE
+        }
+        this._frameBreakdown.endFrame(frame, endMs);
+      }
+      if (this._memoryTimeline && this._fbMod && typeof this._fbMod.sampleProcessorMemory === 'function') {
+        const nowMs = typeof endMs === 'number' && Number.isFinite(endMs) ? endMs : 0;
+        if (this._timelineOriginMs === null) {
+          this._timelineOriginMs = nowMs;
+        }
+        const elapsedMs = nowMs >= this._timelineOriginMs ? nowMs - this._timelineOriginMs : 0;
+        if (this._memoryTimeline.shouldSample(frame, elapsedMs)) {
+          this._memoryTimeline.recordSample(
+            this._fbMod.sampleProcessorMemory(processor, frame, elapsedMs)
+          );
+        }
+      }
     }
 
     recordRenderPipeline(id, info = {}) {
@@ -162,10 +348,12 @@
       if (!this._renderPipelines.has(id)) {
         evictOldestIfFull(this._renderPipelines, this._maxRender);
       }
+      const vsHash = sanitizeHashHex(info.vsHash);
+      const fsHash = sanitizeHashHex(info.fsHash);
       this._renderPipelines.set(id, {
         id,
-        vsHash: sanitizeHashHex(info.vsHash),
-        fsHash: sanitizeHashHex(info.fsHash),
+        vsHash,
+        fsHash,
         isRealPack: Boolean(info.isRealPack),
         isFallback: Boolean(info.isFallback),
         fallbackProfile: sanitizeShortToken(info.fallbackProfile, 40),
@@ -180,6 +368,9 @@
         drawsWithDummyBindings: 0,
         drawsWithZeroPadCbv: 0,
       });
+      if (this._quarantine) {
+        this._quarantine.registerRenderPipeline(id, vsHash, fsHash);
+      }
     }
 
     recordComputePipeline(id, info = {}) {
@@ -187,13 +378,17 @@
       if (!this._computePipelines.has(id)) {
         evictOldestIfFull(this._computePipelines, this._maxCompute);
       }
+      const csHash = sanitizeHashHex(info.csHash);
       this._computePipelines.set(id, {
         id,
-        csHash: sanitizeHashHex(info.csHash),
+        csHash,
         autoLayoutRemap: Boolean(info.autoLayoutRemap),
         dispatches: 0,
         skippedDispatches: 0,
       });
+      if (this._quarantine) {
+        this._quarantine.registerComputePipeline(id, csHash);
+      }
     }
 
     recordBindGroupFlags(bindGroupId, dummyBindingCount, zeroPadCount) {
@@ -248,6 +443,12 @@
 
     removeResource(id) {
       this._bindGroupFlags.delete(id);
+      if (this._quarantine) {
+        this._quarantine.removePipeline(id);
+      }
+      if (this._activeComputePipelineId === id) {
+        this._activeComputePipelineId = null;
+      }
       const rRec = this._renderPipelines.get(id);
       if (rRec) {
         this._renderPipelines.delete(id);
@@ -272,6 +473,10 @@
       this._retiredRender.clear();
       this._retiredCompute.clear();
       this._bindGroupFlags.clear();
+      this._activeComputePipelineId = null;
+      if (this._quarantine) {
+        this._quarantine.resetRuntimeState();
+      }
     }
 
     buildSummary(options = {}) {
@@ -335,7 +540,7 @@
       allCompute.sort((a, b) => (b.dispatches - a.dispatches) || (b.skippedDispatches - a.skippedDispatches) || (a.id - b.id));
       const topComputePipelines = allCompute.slice(0, topComputeLimit).map(formatComputePipelineRecord);
 
-      return {
+      const summary = {
         liveRenderPipelines: this._renderPipelines.size,
         liveComputePipelines: this._computePipelines.size,
         drawnRenderPipelines: allRender.length,
@@ -350,6 +555,17 @@
         topIssuePipelines,
         topComputePipelines,
       };
+      if (this._frameBreakdown) {
+        summary.frame_breakdown = this._frameBreakdown.getFrameBreakdownSummary();
+        summary.pass_cmd_ms = this._frameBreakdown.getPassCmdSummary();
+      }
+      if (this._memoryTimeline) {
+        summary.memory_timeline = this._memoryTimeline.getSummary();
+      }
+      if (this._quarantine) {
+        summary.shader_quarantine = this._quarantine.getSummary();
+      }
+      return summary;
     }
   }
 

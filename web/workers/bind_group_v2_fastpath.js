@@ -1,0 +1,807 @@
+// Cohesive zero-alloc hot-path helpers for Packet ABI v2 bind groups, texture views,
+// auto-layout remapping, device limit caching, and dummy resource lifecycle (#2419 / #2380).
+//
+// Dual classic Web Worker (importScripts -> globalThis.PlayGta6BindGroupV2Fastpath) and
+// Node CommonJS (module.exports) compatible, with zero leaked top-level lexical bindings.
+
+(function (globalScope) {
+  'use strict';
+
+  const U32_SHIFT = 4294967296; // 2^32
+  const MAX_SAFE_U64_HI = 0x1fffff; // Math.floor(Number.MAX_SAFE_INTEGER / 2^32)
+  const PACKED_VIEW_LO_SHIFT = 8388608; // 2^23
+  const FLAT_VIEW_LIST_LIMIT = 8;
+  const MAX_VIEWS_PER_TEXTURE_DEFAULT = 64;
+  const MAX_FORMAT_IDS = 255;
+  const MAX_INTERNED_VIEW_DESCS = 256;
+  const DEFAULT_V2_BG_DEDUP_LIMIT = 1024;
+  const MAX_ENTRY_POOL_PER_LEN = 4;
+  const MAX_ENTRY_POOL_LENGTH = 64;
+
+  const VIEW_DIM_CODES = Object.freeze({
+    '': 0,
+    '1d': 1,
+    '2d': 2,
+    '2d-array': 3,
+    cube: 4,
+    'cube-array': 5,
+    '3d': 6,
+  });
+
+  const VIEW_ASPECT_CODES = Object.freeze({
+    '': 0,
+    all: 1,
+    'stencil-only': 2,
+    'depth-only': 3,
+  });
+
+  const EMPTY_FROZEN_VIEW_DESC = Object.freeze({});
+
+  // Bounded string -> small integer ID table for WebGPU texture format names (1..255).
+  const _formatIdTable = new Map();
+  let _nextFormatId = 1;
+
+  function getTextureFormatCode(format) {
+    if (!format) return 0;
+    const existing = _formatIdTable.get(format);
+    if (existing !== undefined) return existing;
+    if (_nextFormatId > MAX_FORMAT_IDS) return -1;
+    const id = _nextFormatId;
+    _nextFormatId += 1;
+    _formatIdTable.set(format, id);
+    return id;
+  }
+
+  // ---- 1. Zero-BigInt u64 offset & size readers ----
+
+  function readU64Offset(view, offset) {
+    const lo = view.getUint32(offset, true);
+    const hi = view.getUint32(offset + 4, true);
+    return hi === 0 ? lo : lo + hi * U32_SHIFT;
+  }
+
+  // Matches:
+  //   requestedSizeBig === 0xffffffffffffffffn || requestedSizeBig >= BigInt(Number.MAX_SAFE_INTEGER)
+  //     ? 0 : Number(requestedSizeBig)
+  // without allocating any BigInt objects.
+  function readU64SizeClamped(view, offset) {
+    const lo = view.getUint32(offset, true);
+    const hi = view.getUint32(offset + 4, true);
+    if (hi === 0) return lo;
+    if (hi > MAX_SAFE_U64_HI || (hi === MAX_SAFE_U64_HI && lo === 0xffffffff)) {
+      return 0;
+    }
+    return lo + hi * U32_SHIFT;
+  }
+
+  // ---- 2. Packed integer texture-view cache key & flat per-texture view list ----
+
+  // Packs (format, dim, aspect, baseMip, mipCount, baseLayer, layerCount) into an exact
+  // non-negative IEEE-754 integer (<= 51 bits) with zero string allocation.
+  // Returns -1 when any field falls outside the fast bit-field ranges so callers can fall back.
+  function packTextureViewKey(format, dim, aspect, baseMip, mipCount, baseLayer, layerCount) {
+    const fmtId = format ? getTextureFormatCode(format) : 0;
+    if (fmtId < 0) return -1;
+    const dimCode = dim ? VIEW_DIM_CODES[dim] : 0;
+    if (dimCode === undefined) return -1;
+    const aspectCode = aspect ? VIEW_ASPECT_CODES[aspect] : 0;
+    if (aspectCode === undefined) return -1;
+    const bMip = baseMip || 0;
+    const mCnt = mipCount || 0;
+    const bLay = baseLayer || 0;
+    const lCnt = layerCount || 0;
+    if (
+      bMip < 0 ||
+      bMip >= 32 ||
+      mCnt < 0 ||
+      mCnt >= 32 ||
+      bLay < 0 ||
+      bLay >= 16384 ||
+      lCnt < 0 ||
+      lCnt >= 16384
+    ) {
+      return -1;
+    }
+    const lo = fmtId | (dimCode << 8) | (aspectCode << 11) | (bMip << 13) | (mCnt << 18);
+    const hi = bLay | (lCnt << 14);
+    return hi * PACKED_VIEW_LO_SHIFT + lo;
+  }
+
+  function createTextureViewCacheRecord(defaultView = null) {
+    return {
+      defaultView,
+      flatKeys: null,
+      flatViews: null,
+      flatLen: 0,
+      overflow: null,
+    };
+  }
+
+  function lookupTextureViewRecord(record, packedKey, fallbackKey) {
+    if (!record) return null;
+    if (record.overflow != null) {
+      const lookupKey = packedKey >= 0 ? packedKey : fallbackKey;
+      const cached = record.overflow.get(lookupKey);
+      if (!cached) return null;
+      if (cached.destroyed !== true) return cached;
+      record.overflow.delete(lookupKey);
+      return null;
+    }
+    if (packedKey < 0 || !record.flatLen) return null;
+    const keys = record.flatKeys;
+    const views = record.flatViews;
+    const len = record.flatLen;
+    for (let i = 0; i < len; i += 1) {
+      if (keys[i] === packedKey) {
+        const view = views[i];
+        if (view && view.destroyed !== true) {
+          return view;
+        }
+        // Swap-remove destroyed view cleanly in O(1).
+        const last = len - 1;
+        if (i !== last) {
+          keys[i] = keys[last];
+          views[i] = views[last];
+        }
+        keys[last] = -1;
+        views[last] = null;
+        record.flatLen = last;
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function storeTextureViewRecord(
+    record,
+    packedKey,
+    fallbackKey,
+    view,
+    maxViewsPerTexture = MAX_VIEWS_PER_TEXTURE_DEFAULT
+  ) {
+    if (!record || !view || typeof view !== 'object') return;
+    if (packedKey >= 0 && record.overflow == null) {
+      let keys = record.flatKeys || null;
+      let views = record.flatViews || null;
+      const len = record.flatLen || 0;
+      if (keys === null) {
+        keys = new Array(FLAT_VIEW_LIST_LIMIT);
+        views = new Array(FLAT_VIEW_LIST_LIMIT);
+        record.flatKeys = keys;
+        record.flatViews = views;
+        record.flatLen = 0;
+        record.overflow = null;
+      } else {
+        for (let i = 0; i < len; i += 1) {
+          if (keys[i] === packedKey) {
+            views[i] = view;
+            return;
+          }
+        }
+      }
+      if (len < FLAT_VIEW_LIST_LIMIT) {
+        keys[len] = packedKey;
+        views[len] = view;
+        record.flatLen = len + 1;
+        return;
+      }
+      // Promote flat list to overflow Map once a texture needs > 8 distinct views.
+      const overflow = new Map();
+      for (let i = 0; i < len; i += 1) {
+        const v = views[i];
+        if (v && v.destroyed !== true) {
+          overflow.set(keys[i], v);
+        }
+        views[i] = null;
+      }
+      record.flatKeys = null;
+      record.flatViews = null;
+      record.flatLen = 0;
+      record.overflow = overflow;
+    }
+    let overflow = record.overflow;
+    if (overflow === null) {
+      overflow = new Map();
+      // Preserve any existing flat entries when forced into overflow by a string fallback key.
+      if (record.flatLen > 0 && record.flatKeys && record.flatViews) {
+        for (let i = 0; i < record.flatLen; i += 1) {
+          const v = record.flatViews[i];
+          if (v && v.destroyed !== true) {
+            overflow.set(record.flatKeys[i], v);
+          }
+          record.flatViews[i] = null;
+        }
+        record.flatKeys = null;
+        record.flatViews = null;
+        record.flatLen = 0;
+      }
+      record.overflow = overflow;
+    }
+    const storeKey = packedKey >= 0 ? packedKey : fallbackKey;
+    if (!overflow.has(storeKey) && overflow.size >= maxViewsPerTexture) {
+      const oldestKey = overflow.keys().next().value;
+      if (oldestKey !== undefined) {
+        overflow.delete(oldestKey);
+      }
+    }
+    overflow.set(storeKey, view);
+  }
+
+  // Bounded intern table so reusable monomorphic scratch view descriptors never alias when
+  // retained on bindGroupDescriptors[id].resources[i].viewDesc.
+  const _internedViewDescs = new Map();
+
+  function cloneCleanViewDesc(viewDesc) {
+    if (!viewDesc || typeof viewDesc !== 'object') return EMPTY_FROZEN_VIEW_DESC;
+    const out = {};
+    let hasAny = false;
+    if (typeof viewDesc.format === 'string' && viewDesc.format !== 'undefined') {
+      out.format = viewDesc.format;
+      hasAny = true;
+    }
+    if (typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined') {
+      out.dimension = viewDesc.dimension;
+      hasAny = true;
+    }
+    if (typeof viewDesc.aspect === 'string' && viewDesc.aspect !== 'undefined') {
+      out.aspect = viewDesc.aspect;
+      hasAny = true;
+    }
+    if (typeof viewDesc.baseMipLevel === 'number') {
+      out.baseMipLevel = viewDesc.baseMipLevel;
+      hasAny = true;
+    }
+    if (typeof viewDesc.mipLevelCount === 'number') {
+      out.mipLevelCount = viewDesc.mipLevelCount;
+      hasAny = true;
+    }
+    if (typeof viewDesc.baseArrayLayer === 'number') {
+      out.baseArrayLayer = viewDesc.baseArrayLayer;
+      hasAny = true;
+    }
+    if (typeof viewDesc.arrayLayerCount === 'number') {
+      out.arrayLayerCount = viewDesc.arrayLayerCount;
+      hasAny = true;
+    }
+    return hasAny ? Object.freeze(out) : EMPTY_FROZEN_VIEW_DESC;
+  }
+
+  function internTextureViewDesc(viewDesc) {
+    if (!viewDesc || typeof viewDesc !== 'object') return EMPTY_FROZEN_VIEW_DESC;
+    const fmt = typeof viewDesc.format === 'string' && viewDesc.format !== 'undefined' ? viewDesc.format : '';
+    const dim = typeof viewDesc.dimension === 'string' && viewDesc.dimension !== 'undefined' ? viewDesc.dimension : '';
+    const asp = typeof viewDesc.aspect === 'string' && viewDesc.aspect !== 'undefined' ? viewDesc.aspect : '';
+    const hasBMip = typeof viewDesc.baseMipLevel === 'number';
+    const hasMCnt = typeof viewDesc.mipLevelCount === 'number';
+    const hasBLay = typeof viewDesc.baseArrayLayer === 'number';
+    const hasLCnt = typeof viewDesc.arrayLayerCount === 'number';
+    if (!fmt && !dim && !asp && !hasBMip && !hasMCnt && !hasBLay && !hasLCnt) {
+      return EMPTY_FROZEN_VIEW_DESC;
+    }
+    const packed = packTextureViewKey(
+      fmt,
+      dim,
+      asp,
+      hasBMip ? viewDesc.baseMipLevel : 0,
+      hasMCnt ? viewDesc.mipLevelCount : 0,
+      hasBLay ? viewDesc.baseArrayLayer : 0,
+      hasLCnt ? viewDesc.arrayLayerCount : 0
+    );
+    // Distinguish explicit 0 vs omitted numeric fields via a 4-bit presence mask so interned
+    // descriptors stay 100% lossless even when baseMipLevel: 0 or baseArrayLayer: 0 is explicit.
+    const presenceMask =
+      (hasBMip ? 1 : 0) | (hasMCnt ? 2 : 0) | (hasBLay ? 4 : 0) | (hasLCnt ? 8 : 0);
+    if (packed >= 0 && presenceMask === 0) {
+      const hit = _internedViewDescs.get(packed);
+      if (hit !== undefined) return hit;
+      const frozen = cloneCleanViewDesc(viewDesc);
+      if (_internedViewDescs.size >= MAX_INTERNED_VIEW_DESCS) {
+        const oldest = _internedViewDescs.keys().next().value;
+        if (oldest !== undefined) _internedViewDescs.delete(oldest);
+      }
+      _internedViewDescs.set(packed, frozen);
+      return frozen;
+    }
+    if (packed >= 0) {
+      // Combine presenceMask with packed key only when exactness is preserved (< 2^53).
+      // Since packed <= 2^51 - 1, use negative keys or string key for non-zero presenceMask
+      // if packed >= 2^49; most descriptors have packed << 2^49.
+      const key = packed < 562949953421312 ? packed * 16 + presenceMask : null;
+      if (key !== null) {
+        const hit = _internedViewDescs.get(key);
+        if (hit !== undefined) return hit;
+        const frozen = cloneCleanViewDesc(viewDesc);
+        if (_internedViewDescs.size >= MAX_INTERNED_VIEW_DESCS) {
+          const oldest = _internedViewDescs.keys().next().value;
+          if (oldest !== undefined) _internedViewDescs.delete(oldest);
+        }
+        _internedViewDescs.set(key, frozen);
+        return frozen;
+      }
+    }
+    return cloneCleanViewDesc(viewDesc);
+  }
+
+  // ---- 3. Monomorphic descEntry factory, scratch entries pool & 2-level integer remap cache ----
+
+  // Single monomorphic V8 hidden class for every descriptorResources entry stored in
+  // handler.bindGroupDescriptors. All optional properties initialize to `undefined` in a fixed
+  // order to avoid megamorphic property accesses across remapPickResourceForBinding and PresentX.
+  function createBindGroupDescEntry(binding, kind, resource, isDummy) {
+    return {
+      binding,
+      kind,
+      resource,
+      isDummy,
+      bufferUsage: undefined,
+      textureUsage: undefined,
+      textureFormat: undefined,
+      viewDimension: undefined,
+      textureDimension: undefined,
+      depthOrArrayLayers: undefined,
+      multisampled: undefined,
+      planeTextureId: undefined,
+      viewDesc: undefined,
+      samplerId: undefined,
+      comparison: undefined,
+      bufferId: undefined,
+      bufferSize: undefined,
+      hasDynamicOffset: undefined,
+      dynamicOffsetIndex: undefined,
+    };
+  }
+
+  class BindGroupEntryPool {
+    constructor(maxPerLength = MAX_ENTRY_POOL_PER_LEN) {
+      this._maxPerLength =
+        Number.isInteger(maxPerLength) && maxPerLength > 0 ? maxPerLength : MAX_ENTRY_POOL_PER_LEN;
+      this._byLength = new Map();
+    }
+
+    acquire(length) {
+      const len = length > 0 ? length : 0;
+      if (len <= MAX_ENTRY_POOL_LENGTH) {
+        const bucket = this._byLength.get(len);
+        if (bucket && bucket.length > 0) {
+          return bucket.pop();
+        }
+      }
+      const entries = new Array(len);
+      for (let i = 0; i < len; i += 1) {
+        entries[i] = { binding: 0, resource: null };
+      }
+      return {
+        entries,
+        desc: { layout: null, entries },
+      };
+    }
+
+    // Recycles the pooled batch back unless a mock WebGPU implementation retained `desc.entries`
+    // by reference on the returned object (real WebIDL GPUBindGroup never exposes `.desc`).
+    release(batch, createdBindGroup) {
+      if (!batch || !batch.entries) return false;
+      const entries = batch.entries;
+      const len = entries.length;
+      if (len > MAX_ENTRY_POOL_LENGTH) return false;
+      if (
+        createdBindGroup &&
+        typeof createdBindGroup === 'object' &&
+        createdBindGroup.desc &&
+        createdBindGroup.desc.entries === entries
+      ) {
+        return false;
+      }
+      batch.desc.layout = null;
+      for (let i = 0; i < len; i += 1) {
+        entries[i].binding = 0;
+        entries[i].resource = null;
+      }
+      let bucket = this._byLength.get(len);
+      if (!bucket) {
+        bucket = [];
+        this._byLength.set(len, bucket);
+      }
+      if (bucket.length >= this._maxPerLength) {
+        return false;
+      }
+      bucket.push(batch);
+      return true;
+    }
+
+    clear() {
+      this._byLength.clear();
+    }
+  }
+
+  // 2-level integer Map<pipelineId, Map<bindGroupId, { value, cacheKey }>> for zero-dyn-offset
+  // auto-layout remapped bind groups. Eliminates template-string key allocation on cache hits
+  // while staying strictly synchronized with handler.remappedBindGroups LRU order & invalidation.
+  class RemapFastIndex {
+    constructor() {
+      this.render = new Map();
+      this.compute = new Map();
+    }
+
+    get(isCompute, pipelineId, bindGroupId) {
+      const outer = isCompute ? this.compute : this.render;
+      const inner = outer.get(pipelineId);
+      return inner !== undefined ? inner.get(bindGroupId) : undefined;
+    }
+
+    set(isCompute, pipelineId, bindGroupId, value, cacheKey) {
+      const outer = isCompute ? this.compute : this.render;
+      let inner = outer.get(pipelineId);
+      if (inner === undefined) {
+        inner = new Map();
+        outer.set(pipelineId, inner);
+      }
+      const existing = inner.get(bindGroupId);
+      if (existing !== undefined) {
+        existing.value = value;
+        existing.cacheKey = cacheKey;
+      } else {
+        inner.set(bindGroupId, { value, cacheKey });
+      }
+    }
+
+    delete(isCompute, pipelineId, bindGroupId) {
+      const outer = isCompute ? this.compute : this.render;
+      const inner = outer.get(pipelineId);
+      if (inner === undefined) return false;
+      const removed = inner.delete(bindGroupId);
+      if (inner.size === 0) {
+        outer.delete(pipelineId);
+      }
+      return removed;
+    }
+
+    deletePipeline(isCompute, pipelineId) {
+      const outer = isCompute ? this.compute : this.render;
+      return outer.delete(pipelineId);
+    }
+
+    // Parses a zero-dyn-offset cacheKey of the form '<c|r>:<pipelineId>:<bindGroupId>'
+    // (ignores dynamic-offset keys containing '@') and removes it from the 2-level index.
+    deleteByCacheKey(cacheKey) {
+      if (typeof cacheKey !== 'string' || cacheKey.length < 5) return false;
+      if (cacheKey.indexOf('@') >= 0) return false;
+      const c0 = cacheKey.charCodeAt(0);
+      if ((c0 !== 114 && c0 !== 99) || cacheKey.charCodeAt(1) !== 58) return false; // 'r:' or 'c:'
+      const secondColon = cacheKey.indexOf(':', 2);
+      if (secondColon <= 2) return false;
+      const pipelineId = Number(cacheKey.slice(2, secondColon));
+      const bindGroupId = Number(cacheKey.slice(secondColon + 1));
+      if (!Number.isFinite(pipelineId) || !Number.isFinite(bindGroupId)) return false;
+      return this.delete(c0 === 99, pipelineId, bindGroupId);
+    }
+
+    clear() {
+      this.render.clear();
+      this.compute.clear();
+    }
+  }
+
+  // ---- 4. Cached device alignment & binding-size limits per device generation ----
+
+  function createDeviceBufferLimitsCache() {
+    return {
+      device: null,
+      deviceGeneration: -1,
+      limitsRef: null,
+      minUniformAlign: 256,
+      minStorageAlign: 256,
+      explicitUniformAlign: 0,
+      explicitStorageAlign: 0,
+      maxUniformBindingSize: 65536,
+      maxStorageBindingSize: 134217728,
+    };
+  }
+
+  function readPositiveLimit(limits, key, fallback) {
+    const val = limits && limits[key];
+    return typeof val === 'number' && Number.isFinite(val) && val > 0 ? Math.floor(val) : fallback;
+  }
+
+  function getCachedDeviceBufferLimits(
+    handler,
+    defaultMinUniform = 256,
+    defaultMinStorage = 256,
+    defaultMaxUniform = 65536,
+    defaultMaxStorage = 134217728
+  ) {
+    let cache = handler._deviceBufferLimitsCache;
+    if (!cache) {
+      cache = createDeviceBufferLimitsCache();
+      handler._deviceBufferLimitsCache = cache;
+    }
+    const device = handler.device || null;
+    const gen =
+      typeof handler._cachedDeviceGeneration === 'number' ? handler._cachedDeviceGeneration : 0;
+    const limits = device && device.limits ? device.limits : null;
+    if (cache.device === device && cache.deviceGeneration === gen && cache.limitsRef === limits) {
+      return cache;
+    }
+    cache.device = device;
+    cache.deviceGeneration = gen;
+    cache.limitsRef = limits;
+    cache.minUniformAlign = readPositiveLimit(limits, 'minUniformBufferOffsetAlignment', defaultMinUniform);
+    cache.minStorageAlign = readPositiveLimit(limits, 'minStorageBufferOffsetAlignment', defaultMinStorage);
+    const rawExpUni = limits && limits.minUniformBufferOffsetAlignment;
+    cache.explicitUniformAlign =
+      typeof rawExpUni === 'number' && Number.isFinite(rawExpUni) && rawExpUni > 1
+        ? Math.floor(rawExpUni)
+        : 0;
+    const rawExpSto = limits && limits.minStorageBufferOffsetAlignment;
+    cache.explicitStorageAlign =
+      typeof rawExpSto === 'number' && Number.isFinite(rawExpSto) && rawExpSto > 1
+        ? Math.floor(rawExpSto)
+        : 0;
+    cache.maxUniformBindingSize = readPositiveLimit(
+      limits,
+      'maxUniformBufferBindingSize',
+      defaultMaxUniform
+    );
+    cache.maxStorageBindingSize = readPositiveLimit(
+      limits,
+      'maxStorageBufferBindingSize',
+      defaultMaxStorage
+    );
+    return cache;
+  }
+
+  // ---- 5. Bounded LRU v2 bind-group dedup cache ----
+
+  class BindGroupV2DedupCache {
+    constructor(maxEntries = DEFAULT_V2_BG_DEDUP_LIMIT) {
+      this.maxEntries =
+        Number.isInteger(maxEntries) && maxEntries > 0 ? maxEntries : DEFAULT_V2_BG_DEDUP_LIMIT;
+      this._entries = new Map(); // dedupKey -> { bindGroup, device, deviceGen, layout, resources, resourceIds }
+      this._byResourceId = new Map(); // resourceId -> Set<dedupKey>
+      this._keyByBindGroup = new WeakMap(); // GPUBindGroup -> dedupKey (O(1) budget eviction)
+      this.hits = 0;
+      this.misses = 0;
+      this.evictions = 0;
+    }
+
+    get size() {
+      return this._entries.size;
+    }
+
+    buildKey(layoutObjId, entries, gpuObjectIdFn) {
+      if (!layoutObjId || !Array.isArray(entries) || entries.length === 0) return null;
+      let key = `l${layoutObjId}`;
+      for (let i = 0; i < entries.length; i += 1) {
+        const e = entries[i];
+        if (!e || !e.resource || typeof e.resource !== 'object') return null;
+        const r = e.resource;
+        if (r.buffer) {
+          if (r.buffer.destroyed === true) return null;
+          const bId = gpuObjectIdFn(r.buffer);
+          if (!bId) return null;
+          const off = typeof r.offset === 'number' ? r.offset : 0;
+          const sz = typeof r.size === 'number' ? r.size : 0;
+          key += `|${e.binding}:b${bId}:${off}:${sz}`;
+        } else {
+          if (r.destroyed === true) return null;
+          const oId = gpuObjectIdFn(r);
+          if (!oId) return null;
+          key += `|${e.binding}:o${oId}`;
+        }
+      }
+      return key;
+    }
+
+    get(key, device, deviceGen, layout) {
+      if (!key) return null;
+      const rec = this._entries.get(key);
+      if (!rec) return null;
+      if (
+        rec.device !== device ||
+        rec.deviceGen !== deviceGen ||
+        rec.layout !== layout ||
+        !rec.bindGroup ||
+        rec.bindGroup.destroyed === true
+      ) {
+        this._deleteEntry(key, rec);
+        return null;
+      }
+      const resList = rec.resources;
+      for (let i = 0; i < resList.length; i += 1) {
+        const obj = resList[i];
+        if (!obj || obj.destroyed === true) {
+          this._deleteEntry(key, rec);
+          return null;
+        }
+      }
+      // LRU refresh on hit.
+      this._entries.delete(key);
+      this._entries.set(key, rec);
+      this.hits += 1;
+      return rec.bindGroup;
+    }
+
+    set(key, bindGroup, device, deviceGen, layout, entries, resourceIds) {
+      if (!key || !bindGroup || typeof bindGroup !== 'object') return;
+      const prev = this._entries.get(key);
+      if (prev) {
+        this._deleteEntry(key, prev);
+      }
+      const resources = new Array(entries.length);
+      for (let i = 0; i < entries.length; i += 1) {
+        const r = entries[i].resource;
+        resources[i] = r && r.buffer ? r.buffer : r;
+      }
+      const trackedIds =
+        Array.isArray(resourceIds) && resourceIds.length > 0 ? resourceIds.slice() : null;
+      const rec = {
+        bindGroup,
+        device,
+        deviceGen,
+        layout,
+        resources,
+        resourceIds: trackedIds,
+      };
+      this._entries.set(key, rec);
+      this._keyByBindGroup.set(bindGroup, key);
+      if (trackedIds) {
+        for (let i = 0; i < trackedIds.length; i += 1) {
+          const rid = trackedIds[i];
+          let set = this._byResourceId.get(rid);
+          if (!set) {
+            set = new Set();
+            this._byResourceId.set(rid, set);
+          }
+          set.add(key);
+        }
+      }
+      this.misses += 1;
+      while (this._entries.size > this.maxEntries) {
+        const oldestKey = this._entries.keys().next().value;
+        if (oldestKey === undefined) break;
+        const oldestRec = this._entries.get(oldestKey);
+        this._deleteEntry(oldestKey, oldestRec);
+        this.evictions += 1;
+      }
+    }
+
+    invalidateResource(resourceId) {
+      if (this._byResourceId.size === 0) return 0;
+      const keys = this._byResourceId.get(resourceId);
+      if (!keys || keys.size === 0) return 0;
+      this._byResourceId.delete(resourceId);
+      let removed = 0;
+      for (const key of keys) {
+        const rec = this._entries.get(key);
+        if (rec) {
+          this._entries.delete(key);
+          this._unlinkResourceIds(key, rec, resourceId);
+          removed += 1;
+        }
+      }
+      return removed;
+    }
+
+    deleteByBindGroup(bindGroup) {
+      if (!bindGroup || typeof bindGroup !== 'object') return false;
+      const key = this._keyByBindGroup.get(bindGroup);
+      if (key === undefined) return false;
+      this._keyByBindGroup.delete(bindGroup);
+      const rec = this._entries.get(key);
+      if (!rec || rec.bindGroup !== bindGroup) return false;
+      this._deleteEntry(key, rec);
+      return true;
+    }
+
+    clear() {
+      this._entries.clear();
+      this._byResourceId.clear();
+      this._keyByBindGroup = new WeakMap();
+    }
+
+    _deleteEntry(key, rec) {
+      this._entries.delete(key);
+      if (rec) {
+        if (rec.bindGroup && typeof rec.bindGroup === 'object') {
+          this._keyByBindGroup.delete(rec.bindGroup);
+        }
+        this._unlinkResourceIds(key, rec, -1);
+      }
+    }
+
+    _unlinkResourceIds(key, rec, skipId) {
+      const ids = rec.resourceIds;
+      if (!ids) return;
+      for (let i = 0; i < ids.length; i += 1) {
+        const rid = ids[i];
+        if (rid === skipId) continue;
+        const set = this._byResourceId.get(rid);
+        if (set) {
+          set.delete(key);
+          if (set.size === 0) {
+            this._byResourceId.delete(rid);
+          }
+        }
+      }
+    }
+  }
+
+  // ---- 6. Dummy resource slot-ordinal & VRAM destruction helpers ----
+
+  function extractStorageDummySlotOrdinal(ownerKey) {
+    if (typeof ownerKey === 'number' && Number.isFinite(ownerKey)) {
+      return ownerKey >= 0 ? Math.floor(ownerKey) : 0;
+    }
+    if (typeof ownerKey === 'string' && ownerKey.length > 0) {
+      const lastColon = ownerKey.lastIndexOf(':');
+      return lastColon >= 0 ? ownerKey.slice(lastColon + 1) : ownerKey;
+    }
+    return 0;
+  }
+
+  function destroyDummyEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    let destroyed = false;
+    if (entry.texture && typeof entry.texture.destroy === 'function') {
+      try {
+        entry.texture.destroy();
+        destroyed = true;
+      } catch (_) {
+        // Ignore teardown errors on already-lost/mock devices.
+      }
+    }
+    if (entry.buffer && typeof entry.buffer.destroy === 'function') {
+      try {
+        entry.buffer.destroy();
+        destroyed = true;
+      } catch (_) {
+        // Ignore teardown errors on already-lost/mock devices.
+      }
+    }
+    return destroyed;
+  }
+
+  function clearDummyResources(dummiesMap) {
+    if (!dummiesMap || dummiesMap.size === 0) return 0;
+    let count = 0;
+    for (const entry of dummiesMap.values()) {
+      if (destroyDummyEntry(entry)) count += 1;
+    }
+    dummiesMap.clear();
+    return count;
+  }
+
+  const exportedApi = Object.freeze({
+    U32_SHIFT,
+    MAX_SAFE_U64_HI,
+    FLAT_VIEW_LIST_LIMIT,
+    DEFAULT_V2_BG_DEDUP_LIMIT,
+    readU64Offset,
+    readU64SizeClamped,
+    getTextureFormatCode,
+    packTextureViewKey,
+    createTextureViewCacheRecord,
+    lookupTextureViewRecord,
+    storeTextureViewRecord,
+    cloneCleanViewDesc,
+    internTextureViewDesc,
+    createBindGroupDescEntry,
+    BindGroupEntryPool,
+    RemapFastIndex,
+    createDeviceBufferLimitsCache,
+    getCachedDeviceBufferLimits,
+    BindGroupV2DedupCache,
+    extractStorageDummySlotOrdinal,
+    destroyDummyEntry,
+    clearDummyResources,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6BindGroupV2Fastpath = exportedApi;
+  } else if (globalScope) {
+    globalScope.PlayGta6BindGroupV2Fastpath = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

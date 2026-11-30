@@ -67,14 +67,17 @@ template <size_t N>
 class BoundedHashCounts {
 public:
     static constexpr size_t kMaxHashes = 512;
+    static constexpr uint64_t kNoTick = ~uint64_t{0};
     using Counts = HashCounts<N>;
     struct Entry {
         Counts counts;
         uint64_t floor = 0;  // priority inherited from the evicted entry; upper bound of the undercount
+        uint64_t first_tick = kNoTick, last_tick = kNoTick;  // optional add() tick (e.g. present index) since tracked
         uint64_t priority() const { return counts.total() + floor; }
     };
 
-    void add(uint64_t hash, size_t reason, bool dispatch, uint64_t n) {
+    // `tick` (optional): a monotonic stamp of the record (the present index); the entry keeps its first / last.
+    void add(uint64_t hash, size_t reason, bool dispatch, uint64_t n, uint64_t tick = kNoTick) {
         auto it = map_.find(hash);
         if (it == map_.end()) {
             if (map_.size() < kMaxHashes) {
@@ -83,7 +86,12 @@ public:
                 it = replace_lowest(hash);
             }
         }
-        (dispatch ? it->second.counts.dispatches : it->second.counts.draws)[reason] += n;
+        Entry& e = it->second;
+        (dispatch ? e.counts.dispatches : e.counts.draws)[reason] += n;
+        if (tick != kNoTick) {
+            e.first_tick = e.first_tick == kNoTick ? tick : std::min(e.first_tick, tick);
+            e.last_tick = e.last_tick == kNoTick ? tick : std::max(e.last_tick, tick);
+        }
     }
     void clear() {
         map_.clear();

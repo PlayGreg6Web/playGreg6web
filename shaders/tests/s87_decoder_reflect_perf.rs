@@ -1261,6 +1261,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
                 min_binding_size_bytes: Some(256),
                 highest_vec4_offset: None,
                 source: Some(WgslBindingSource::RootConstants { user_sgpr: 8 }),
+                unresolved_reason: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1286,6 +1287,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
                         stride: 32,
                     })
                 }),
+                unresolved_reason: None,
             },
             WgslBindingInfo {
                 group: 0,
@@ -1304,6 +1306,7 @@ fn stage_reflection_sidecar_large_scale_and_determinism() {
                         window_base: None,
                     },
                 )),
+                unresolved_reason: None,
             },
         ];
         let vertex_inputs = if stage == ShaderStage::Vertex {

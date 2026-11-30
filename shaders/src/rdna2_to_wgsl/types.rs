@@ -597,6 +597,9 @@ pub struct WgslBindingInfo {
     pub highest_vec4_offset: Option<u32>,
     /// Descriptor origin in console user-data SGPRs or static samplers when statically known.
     pub source: Option<WgslBindingSource>,
+    /// Sanitized diagnostic reason tag explaining why `source` is `None` (emitted as
+    /// `{"unresolved": "<reason>"}` in v3 reflection sidecars, `None` when `source.is_some()`).
+    pub unresolved_reason: Option<&'static str>,
 }
 
 pub(super) fn write_cbv_ref_json(out: &mut String, cbv: CbvRefSource) {

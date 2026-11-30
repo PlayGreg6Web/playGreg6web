@@ -2655,12 +2655,13 @@ test('W97 compute pipeline with RS-8 mismatching layout falls back to layout:aut
   // Binding 4 (storage-texture) fell back to dummy storage texture (different handle from real texture 100)
   assert.notEqual(remappedBg.desc.entries[4].resource.textureHandle, processor.textures.get(100).handle);
 
-  // Verify compute pass actually bound the remapped bind group (not the original RS-8 bind group)
+  // Verify compute pass actually bound the remapped bind group (not the original RS-8 bind group),
+  // and elided the duplicate identical setBindGroup(0) within the same compute pass (#2419).
   const setBgCalls = gpu.passCalls.filter((c) => c.pass === 'compute' && c.op === 'setBindGroup');
-  assert.equal(setBgCalls.length, 2);
+  assert.equal(setBgCalls.length, 1);
   assert.equal(setBgCalls[0].args[0], 0);
   assert.equal(setBgCalls[0].args[1], remappedBg.result);
-  assert.equal(setBgCalls[1].args[1], remappedBg.result);
+  assert.equal(handler.getTelemetry().elidedBindGroupSets, 1);
 
   // Destroying bind group 400 clears bindGroupDescriptors and invalidates remapped cache
   processor.executeCommandBuffer(new Stream().u32s(OPCODES.DESTROY_RESOURCE, [400]).bytes());
@@ -3342,17 +3343,18 @@ test('W101 auto-layout remap folds per-draw root-constant dynamicOffsets into th
   assert.deepEqual(remap0.desc.entries[0].resource, { buffer: ring, offset: 0, size: 256 });
   assert.deepEqual(remap256.desc.entries[0].resource, { buffer: ring, offset: 256, size: 256 });
 
-  // Each draw binds the remapped group matching its own offset (no dynamic offsets on auto layout).
+  // Each draw binds the remapped group matching its own offset (no dynamic offsets on auto layout),
+  // eliding the consecutive duplicate [0, remap256.result] within the same render pass (#2419).
   const renderSetBgs = gpu.passCalls.filter((c) => c.pass === 'render' && c.op === 'setBindGroup');
   assert.deepEqual(
     renderSetBgs.map((c) => c.args),
     [
       [0, remap0.result],
       [0, remap256.result],
-      [0, remap256.result],
       [0, remap0.result],
     ]
   );
+  assert.equal(handler.getTelemetry().elidedBindGroupSets, 1);
   assert.equal(handler.remappedBindGroups.has('r:600:400'), true);
   assert.equal(handler.remappedBindGroups.has('r:600:400@0=256'), true);
   assert.equal(handler.getTelemetry().dynamicOffsetRemaps, 1);

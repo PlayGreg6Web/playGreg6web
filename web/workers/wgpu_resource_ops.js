@@ -857,6 +857,7 @@
       this._directSharedWriteBufferCalls = 0;
       this._sharedWriteBufferFallbackCount = 0;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._queuedCopyTextures = new Set();
       this._bindGroupMetaRefs = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._bindGroupMetaOwnedDeps = typeof WeakMap === 'function' ? new WeakMap() : null;
@@ -864,7 +865,8 @@
 
     /**
      * Record a pending GPU detile / staged texture write on `encoder` so subsequent direct
-     * `queue.writeTexture` calls to the same texture flush `encoder` first (#2543).
+     * `queue.writeTexture` or dependent `CopyTexture` calls to the same texture flush `encoder`
+     * first (#2543 / #2553 / #2556).
      */
     recordPendingEncoderTextureWrite(processor, encoder, texture) {
       if (!encoder || !texture) {
@@ -887,7 +889,33 @@
     }
 
     /**
-     * Check whether `encoder` has a pending GPU detile or staged texture write for `texture`.
+     * Record a batched CopyTexture / ClearTexture reference on `encoder` so a subsequent direct
+     * `queue.writeTexture` touching `texture` flushes `encoder` first without forcing flushes
+     * between chained batched copies on the same encoder.
+     */
+    recordPendingEncoderCopyOrClearTexture(processor, encoder, texture) {
+      if (!encoder || !texture) {
+        return;
+      }
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.recordPendingEncoderCopyOrClearTexture === 'function') {
+        helper.recordPendingEncoderCopyOrClearTexture(encoder, texture);
+        return;
+      }
+      if (!this._pendingEncoderCopyOrClearTextures) {
+        return;
+      }
+      let set = this._pendingEncoderCopyOrClearTextures.get(encoder);
+      if (!set) {
+        set = typeof WeakSet === 'function' ? new WeakSet() : new Set();
+        this._pendingEncoderCopyOrClearTextures.set(encoder, set);
+      }
+      set.add(texture);
+    }
+
+    /**
+     * Check whether `encoder` has a pending GPU detile, staged upload, or batched copy/clear
+     * referencing `texture` (used before direct `queue.writeTexture` so it cannot overtake `encoder`).
      */
     hasPendingEncoderTextureWrite(processor, encoder, texture) {
       if (!encoder || !texture) {
@@ -899,11 +927,53 @@
           return true;
         }
       }
-      if (!this._pendingEncoderTextureWrites) {
+      if (this._pendingEncoderTextureWrites) {
+        const set = this._pendingEncoderTextureWrites.get(encoder);
+        if (set && set.has(texture)) {
+          return true;
+        }
+      }
+      if (this._pendingEncoderCopyOrClearTextures) {
+        const copySet = this._pendingEncoderCopyOrClearTextures.get(encoder);
+        if (copySet && copySet.has(texture)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Check whether `encoder` specifically has a pending staged upload or GPU detile targeting
+     * `texture` (used by selective flush in `copyTextureFromView` / `clearTextureById`).
+     */
+    hasPendingEncoderUploadOrDetile(processor, encoder, texture) {
+      if (!encoder || !texture) {
         return false;
       }
-      const set = this._pendingEncoderTextureWrites.get(encoder);
-      return Boolean(set && set.has(texture));
+      const helper = processor && processor._stagingHelper;
+      if (helper && typeof helper.hasPendingEncoderUploadOrDetile === 'function') {
+        if (helper.hasPendingEncoderUploadOrDetile(encoder, texture)) {
+          return true;
+        }
+      } else if (helper && typeof helper.hasPendingEncoderTextureWrite === 'function') {
+        if (helper.hasPendingEncoderTextureWrite(encoder, texture)) {
+          return true;
+        }
+      }
+      if (this._pendingEncoderTextureWrites) {
+        const set = this._pendingEncoderTextureWrites.get(encoder);
+        if (set && set.has(texture)) {
+          return true;
+        }
+      }
+      const tpExt =
+        processor && typeof processor._getTexturePacketsExtension === 'function'
+          ? processor._getTexturePacketsExtension()
+          : null;
+      if (tpExt && tpExt._pendingStagedTextures && tpExt._pendingStagedTextures.has(texture)) {
+        return true;
+      }
+      return false;
     }
 
     /**
@@ -917,6 +987,9 @@
       if (encoder && this._pendingEncoderTextureWrites) {
         this._pendingEncoderTextureWrites.delete(encoder);
       }
+      if (encoder && this._pendingEncoderCopyOrClearTextures) {
+        this._pendingEncoderCopyOrClearTextures.delete(encoder);
+      }
     }
 
     /**
@@ -924,6 +997,16 @@
      */
     hasQueuedCopyTexture(texture) {
       return this._queuedCopyTextures.size > 0 && Boolean(texture && this._queuedCopyTextures.has(texture));
+    }
+
+    /**
+     * Record a texture touched by a queued pass-stream copy or clear so subsequent `WriteTexture`
+     * packets stay strictly ordered after it.
+     */
+    recordQueuedCopyTexture(texture) {
+      if (texture) {
+        this._queuedCopyTextures.add(texture);
+      }
     }
 
     /**
@@ -943,6 +1026,7 @@
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
       this._queuedCopyTextures.clear();
     }
 
@@ -2326,7 +2410,9 @@
     destroyBufferIfPresent(processor, id) {
       const existing = processor.buffers.get(id);
       if (existing) {
-        processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
+        }
         this._pruneBindGroupMetaForResource(processor, `buf:${id}`, existing);
         this._dropShadowBufferIfNotReplaying(processor, id);
         const rsExt =
@@ -2369,7 +2455,9 @@
         if (processor._textureViewCache) {
           processor._textureViewCache.delete(existing);
         }
-        processor._invalidateBindGroupReuseFor(`tex:${id}`, existing);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`tex:${id}`, existing);
+        }
         this._pruneBindGroupMetaForResource(processor, `tex:${id}`, existing);
         const meta = processor._textureMeta.get(id);
         const byteSize =
@@ -2392,7 +2480,9 @@
         }
       }
       if (existingView) {
-        processor._invalidateBindGroupReuseFor(`texv:${id}`, existingView);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`texv:${id}`, existingView);
+        }
         this._pruneBindGroupMetaForResource(processor, `texv:${id}`, existingView);
       }
       processor.textureViews.delete(id);
@@ -4525,6 +4615,12 @@
       if (processor._deferredResourceBytes !== null && texture && typeof texture === 'object') {
         processor._deferredResourceBytes.set(texture, safeBytes);
       }
+      if (
+        processor._textureClearTracker &&
+        typeof processor._textureClearTracker.registerTexture === 'function'
+      ) {
+        processor._textureClearTracker.registerTexture(id, entry);
+      }
     }
 
     /**
@@ -4546,7 +4642,9 @@
         if (processor._textureViewCache) {
           processor._textureViewCache.delete(existing.texture);
         }
-        processor._invalidateBindGroupReuseFor(`tex:${id}`, existing.texture);
+        if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+          processor._invalidateBindGroupReuseFor(`tex:${id}`, existing.texture);
+        }
       }
       if (processor._textureViewCache) {
         processor._textureViewCache.delete(texture);
@@ -4684,6 +4782,27 @@
         accountedMeta.viewFormats = texDesc.viewFormats;
       }
       processor._recordTextureByteAccounting(id, texture, accountedMeta);
+      // Fix CreateTexture2 / extension byteSize: 0 blind spot in resourceRegistry so
+      // resourceRegistry.totalBytes and stats.vramBytes accurately reflect 3D v2 textures
+      // and soft-budget VRAM reclaim triggers reliably.
+      if (
+        byteSize > 0 &&
+        processor.resourceRegistry &&
+        typeof processor.resourceRegistry.register === 'function'
+      ) {
+        processor.resourceRegistry.register('texture', id, texture, {
+          byteSize,
+          label: `texture:${id}`,
+          width,
+          height,
+          depthOrArrayLayers,
+          mipLevelCount,
+          sampleCount,
+          format,
+          dimension,
+          usage,
+        });
+      }
     }
 
     handleCreateTexture(processor, view, payloadOffset) {
@@ -5071,6 +5190,21 @@
         dimension,
         depth,
       };
+
+      // Mark texture dirty for #2530 clean-clear tracking and handle any pending deferred clear.
+      if (typeof processor._noteTextureWrite === 'function') {
+        const writeDepth = Number.isInteger(depth) && depth > 1 ? depth : 1;
+        processor._noteTextureWrite(
+          texId,
+          mipLevel,
+          originX,
+          originY,
+          originZ,
+          copyWidth,
+          copyHeight,
+          writeDepth
+        );
+      }
 
       let fallbackReason = null;
       const detiler = processor._ensureGpuDetiler();
@@ -5787,9 +5921,37 @@
         };
       }
 
-      // Flush any earlier staged texture/buffer uploads so they land before this texture copy.
+      // #2530: Mark destination texture dirty by CopyTexture, and flush any pending deferred clear
+      // on either source or destination so the copy observes exact zeroed state and isn't wiped.
+      if (
+        processor._textureClearTracker &&
+        typeof processor._textureClearTracker.noteCopy === 'function'
+      ) {
+        const needsClearFlush = processor._textureClearTracker.noteCopy(dstId, srcId);
+        if (needsClearFlush && typeof processor._flushPendingTextureClearsForIds === 'function') {
+          processor._flushPendingTextureClearsForIds(srcId, dstId);
+        }
+      }
+
+      // Selective flush: only flush _pendingEncoder when srcTexture or dstTexture actually has
+      // pending staged uploads or GPU detiles on _pendingEncoder (never flush for unrelated textures;
+      // preserves #2553/#2556 detile/write ordering invariants).
       if (processor._pendingEncoder && processor._hasPendingUploadCommands) {
-        processor._flushPendingUploads(false);
+        const srcPending = this.hasPendingEncoderUploadOrDetile(
+          processor,
+          processor._pendingEncoder,
+          copyParams.srcTexture
+        );
+        const dstPending =
+          !srcPending &&
+          this.hasPendingEncoderUploadOrDetile(
+            processor,
+            processor._pendingEncoder,
+            copyParams.dstTexture
+          );
+        if (srcPending || dstPending) {
+          processor._flushPendingUploads(false);
+        }
       }
 
       // If pass commands are already queued in this frame, enqueue the copy in stream order so any
@@ -5819,8 +5981,9 @@
         return { status: 'copied', queued: true, transcoded: isTranscode };
       }
 
-      // No prior pass commands in this frame: encode and submit immediately so copy-only streams
-      // and upload -> copy -> overwrite-src sequences execute in strict stream order without Present.
+      // No prior pass commands in this frame: batch onto _pendingEncoder instead of creating &
+      // submitting a standalone CommandEncoder per copy. Track src/dst on _pendingEncoder so any
+      // subsequent direct queue.writeTexture touching either texture flushes _pendingEncoder first.
       if (
         !processor.device ||
         typeof processor.device.createCommandEncoder !== 'function' ||
@@ -5834,6 +5997,22 @@
         };
       }
       try {
+        if (typeof processor._ensurePendingEncoder === 'function') {
+          const encoder = processor._ensurePendingEncoder();
+          if (encoder) {
+            processor._encodeCopyTextureOnEncoder(encoder, copyParams);
+            processor._hasPendingUploadCommands = true;
+            processor._hasPendingBatchedCopyOrClear = true;
+            this.recordPendingEncoderCopyOrClearTexture(processor, encoder, copyParams.srcTexture);
+            this.recordPendingEncoderCopyOrClearTexture(processor, encoder, copyParams.dstTexture);
+            processor._copyTextureStats.copied += 1;
+            processor._copyTextureStats.batched = (processor._copyTextureStats.batched || 0) + 1;
+            if (isTranscode) {
+              processor._copyTextureStats.transcoded = (processor._copyTextureStats.transcoded || 0) + 1;
+            }
+            return { status: 'copied', queued: false, batched: true, transcoded: isTranscode };
+          }
+        }
         const encoder = processor.device.createCommandEncoder();
         processor._encodeCopyTextureOnEncoder(encoder, copyParams);
         processor.device.queue.submit([encoder.finish()]);
@@ -6183,6 +6362,9 @@
               label: `bindGroup:${id}`,
             });
           }
+          if (typeof processor._onBindGroupCreated === 'function') {
+            processor._onBindGroupCreated(id, pipelineId || 0);
+          }
           return;
         }
       }
@@ -6217,19 +6399,33 @@
           label: `bindGroup:${id}`,
         });
       }
+      if (typeof processor._onBindGroupCreated === 'function') {
+        processor._onBindGroupCreated(id, pipelineId || 0);
+      }
     }
 
     handleDestroyResource(processor, id) {
       const destroyedBuffer = Boolean(processor._destroyBufferIfPresent(id));
       const destroyedTexture = Boolean(processor._destroyTextureIfPresent(id));
       this._dropShadowBufferIfNotReplaying(processor, id);
-      processor._invalidateBindGroupReuseFor(`smp:${id}`, processor.samplers.get(id) || null);
-      processor._invalidateBindGroupReuseFor(`bg:${id}`, processor.bindGroups.get(id) || null);
-      processor._invalidateBindGroupReuseFor(
-        `pipe:${id}`,
-        processor.pipelines.get(id) || processor.computePipelines.get(id) || null
-      );
-      processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+      if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
+        processor._invalidateBindGroupReuseFor(`smp:${id}`, processor.samplers.get(id) || null);
+        processor._invalidateBindGroupReuseFor(`bg:${id}`, processor.bindGroups.get(id) || null);
+        processor._invalidateBindGroupReuseFor(
+          `pipe:${id}`,
+          processor.pipelines.get(id) || processor.computePipelines.get(id) || null
+        );
+        processor._invalidateBindGroupReuseFor(`bgl:${id}`, null);
+      }
+      if (
+        processor._textureClearTracker &&
+        typeof processor._textureClearTracker.deleteTexture === 'function'
+      ) {
+        processor._textureClearTracker.deleteTexture(id);
+      }
+      if (typeof processor._onBindGroupDestroyed === 'function') {
+        processor._onBindGroupDestroyed(id);
+      }
       if (processor.resourceRegistry && typeof processor.resourceRegistry.retireHandle === 'function') {
         processor.resourceRegistry.retireHandle(id);
       }

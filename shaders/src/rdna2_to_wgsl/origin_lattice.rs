@@ -14,6 +14,7 @@ use super::types::{
     CbvDwordSource, CbvIndexedHeapSource, CbvRefSource, DEFAULT_LANE_INDEXED_WINDOW,
     LaneIndexedHeapSource, MAX_LANE_INDEXED_WINDOW, WgslBindingSource,
 };
+use super::unresolved_reason::{UnresolvedReason, join_unresolved_reason};
 
 /// Number of tracked scalar registers in origin analysis: `s0..=s105` plus `106 = vcc_lo` and
 /// `107 = vcc_hi`, since GFX10.3 descriptor quads/octets (`s[104:107]`, `s[100:107]`) and inline
@@ -239,6 +240,11 @@ pub(super) struct DescriptorAnalysis {
     pub(super) choice_count: usize,
     pub(super) vertex_storage_buf_insts: BTreeSet<usize>,
     pub(super) vertex_fetch_vb_slots: BTreeMap<usize, u32>,
+    pub(super) inst_cbv_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
+    pub(super) inst_tex_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
+    pub(super) inst_samp_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
+    pub(super) inst_storage_buf_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
+    pub(super) inst_storage_tex_unresolved_reasons: BTreeMap<usize, UnresolvedReason>,
 }
 
 /// Maximum element count expanded for a statically-bounded dynamic CBV index array -> heap UAV.
@@ -271,6 +277,16 @@ pub(super) struct OriginState {
     /// `s_addc_u32` / `s_subb_u32` / `s_add_u32 ..., src_scc` on `lo + 1` is provably high-word
     /// carry propagation.
     pub(super) last_carry_lo_reg: Option<u8>,
+    /// Statically known constant value of `m0` (register `124`), used to track `m0`-indexed
+    /// `v_writelane_b32` / `v_readlane_b32` SGPR spills, `s_load_dword*` `soffset == m0`, and
+    /// `s_movrels_b32/b64` relative copies.
+    pub(super) m0_const: Option<u32>,
+    /// Per-SGPR sanitized diagnostic reason explaining why an SGPR holds `Unknown`, `Unwritten`,
+    /// `RawTableDesc`, `DivergentDesc`, or `CbvDword` when consumed as a descriptor (`#663`).
+    pub(super) unknown_reasons: [UnresolvedReason; TRACKED_SGPR_COUNT],
+    /// `true` once a non-vertex shader executes `s_swappc_b64` or `s_call_b64` along a reaching
+    /// path, allowing unwritten/unknown descriptor SGPRs to report `shader_call_clobber`.
+    pub(super) has_seen_shader_call: bool,
 }
 
 impl OriginState {
@@ -283,12 +299,61 @@ impl OriginState {
     }
 
     #[inline]
+    pub(super) fn sgpr_reason(&self, reg: u8) -> UnresolvedReason {
+        self.unknown_reasons
+            .get(usize::from(reg))
+            .copied()
+            .unwrap_or(UnresolvedReason::SystemOrUnmappedSgpr)
+    }
+
+    #[inline]
+    pub(super) fn set_sgpr_reason(&mut self, reg: u8, reason: UnresolvedReason) {
+        if let Some(slot) = self.unknown_reasons.get_mut(usize::from(reg)) {
+            *slot = reason;
+        }
+    }
+
+    #[inline]
     pub(super) fn set_sgpr_origin(&mut self, reg: u8, origin: SgprOrigin) {
         if let Some(slot) = self.origins.get_mut(usize::from(reg)) {
             *slot = origin;
         }
         if let Some(b) = self.bounded_sgprs.get_mut(usize::from(reg)) {
             *b = 0;
+        }
+        if !matches!(
+            origin,
+            SgprOrigin::Unknown
+                | SgprOrigin::Unwritten
+                | SgprOrigin::ExeczScratch
+                | SgprOrigin::RawTableDesc { .. }
+                | SgprOrigin::DivergentDesc { .. }
+                | SgprOrigin::CbvDword { .. }
+                | SgprOrigin::BoundedCbvDword { .. }
+        ) {
+            self.set_sgpr_reason(reg, UnresolvedReason::UnwrittenSgpr);
+        }
+    }
+
+    #[inline]
+    pub(super) fn set_sgpr_origin_with_reason(
+        &mut self,
+        reg: u8,
+        origin: SgprOrigin,
+        reason: UnresolvedReason,
+    ) {
+        self.set_sgpr_origin(reg, origin);
+        if matches!(
+            origin,
+            SgprOrigin::Unknown
+                | SgprOrigin::Unwritten
+                | SgprOrigin::ExeczScratch
+                | SgprOrigin::RawTableDesc { .. }
+                | SgprOrigin::DivergentDesc { .. }
+                | SgprOrigin::CbvDword { .. }
+                | SgprOrigin::BoundedCbvDword { .. }
+        ) {
+            self.set_sgpr_reason(reg, reason);
         }
     }
 
@@ -346,11 +411,14 @@ impl OriginState {
         // CFG merges across guarded descriptor loads do not lose provenance.
         let user_base = initial_user_sgpr_base(stage, is_mesh);
         let user_limit = initial_user_sgpr_limit(is_mesh);
-        for slot in origins.iter_mut().take(user_base) {
+        let mut unknown_reasons = [UnresolvedReason::UnwrittenSgpr; TRACKED_SGPR_COUNT];
+        for (idx, slot) in origins.iter_mut().enumerate().take(user_base) {
             *slot = SgprOrigin::Unknown;
+            unknown_reasons[idx] = UnresolvedReason::SystemOrUnmappedSgpr;
         }
         if stage == ShaderStage::Vertex {
             origins[0] = SgprOrigin::VbTablePtr { byte_offset: 0 };
+            unknown_reasons[0] = UnresolvedReason::UnwrittenSgpr;
         }
         for (sgpr, slot) in origins.iter_mut().enumerate().take(user_limit).skip(user_base) {
             if !unreferenced_user_sgprs[sgpr] {
@@ -370,6 +438,9 @@ impl OriginState {
             pending_xor: None,
             pending_xor_pair: None,
             last_carry_lo_reg: None,
+            m0_const: None,
+            unknown_reasons,
+            has_seen_shader_call: false,
         }
     }
 
@@ -381,12 +452,42 @@ impl OriginState {
         divergent_def_aliases: &mut BTreeMap<usize, BTreeSet<usize>>,
     ) -> bool {
         let mut changed = false;
-        for (dst, &src) in self.origins.iter_mut().zip(other.origins.iter()) {
-            if *dst != src {
+        for idx in 0..TRACKED_SGPR_COUNT {
+            let prev = self.origins[idx];
+            let src = other.origins[idx];
+            let prev_r = self.unknown_reasons[idx];
+            let src_r = other.unknown_reasons[idx];
+            if prev != src {
                 let joined =
-                    join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
-                if joined != *dst {
-                    *dst = joined;
+                    join_cfg_origin(prev, src, Some(def_aliases), Some(divergent_def_aliases));
+                let next_reason = if prev == SgprOrigin::Unwritten {
+                    src_r
+                } else if src == SgprOrigin::Unwritten {
+                    prev_r
+                } else if matches!(joined, SgprOrigin::DivergentDesc { .. })
+                    || (joined == SgprOrigin::Unknown
+                        && !matches!(prev, SgprOrigin::Unknown | SgprOrigin::ExeczScratch)
+                        && !matches!(src, SgprOrigin::Unknown | SgprOrigin::ExeczScratch))
+                {
+                    join_unresolved_reason(
+                        join_unresolved_reason(prev_r, src_r),
+                        UnresolvedReason::CfgJoinConflict,
+                    )
+                } else {
+                    join_unresolved_reason(prev_r, src_r)
+                };
+                if joined != prev {
+                    self.origins[idx] = joined;
+                    changed = true;
+                }
+                if next_reason != prev_r {
+                    self.unknown_reasons[idx] = next_reason;
+                    changed = true;
+                }
+            } else if prev_r != src_r {
+                let next_reason = join_unresolved_reason(prev_r, src_r);
+                if next_reason != prev_r {
+                    self.unknown_reasons[idx] = next_reason;
                     changed = true;
                 }
             }
@@ -494,6 +595,14 @@ impl OriginState {
         }
         if self.last_carry_lo_reg != other.last_carry_lo_reg && self.last_carry_lo_reg.is_some() {
             self.last_carry_lo_reg = None;
+            changed = true;
+        }
+        if self.m0_const != other.m0_const && self.m0_const.is_some() {
+            self.m0_const = None;
+            changed = true;
+        }
+        if !self.has_seen_shader_call && other.has_seen_shader_call {
+            self.has_seen_shader_call = true;
             changed = true;
         }
         changed
@@ -689,9 +798,12 @@ pub(super) fn resolve_const_lane_index(
     src1: u16,
     literal: Option<u32>,
     origins: &[SgprOrigin; TRACKED_SGPR_COUNT],
+    m0_const: Option<u32>,
 ) -> Option<u8> {
     if let Some(lane) = decode_const_lane_index(src1, literal) {
         Some(lane)
+    } else if src1 == 124 {
+        m0_const.map(|v| (v & 63) as u8)
     } else if src1 <= u16::from(MAX_TRACKED_SGPR)
         && let SgprOrigin::ConstImmediate { value: Some(v), .. } =
             origin_at(origins, usize::from(src1))
@@ -1312,6 +1424,40 @@ pub(super) fn combine_add_origins(a: SgprOrigin, b: SgprOrigin) -> Option<SgprOr
             mask,
             stride: 0,
         })),
+        // Index doubling via self-add (`idx + idx == idx << 1`) on CBV-loaded heap indices.
+        (
+            SgprOrigin::CbvDword {
+                cbv: c0,
+                byte_offset: o0,
+                bit_offset: b0,
+                mask: m0,
+            },
+            SgprOrigin::CbvDword {
+                cbv: c1,
+                byte_offset: o1,
+                bit_offset: b1,
+                mask: m1,
+            },
+        ) if c0 == c1 && o0 == o1 && b0 == b1 && m0 == m1 => {
+            Some(SgprOrigin::ScaledCbvDword(CbvIndexedHeapSource {
+                cbv: c0,
+                byte_offset: o0,
+                shift: 1,
+                bit_offset: b0,
+                mask: m0,
+                stride: 2,
+            }))
+        }
+        (SgprOrigin::ScaledCbvDword(h0), SgprOrigin::ScaledCbvDword(h1))
+            if h0 == h1 && h0.shift < 31 && (h0.stride == 0 || h0.stride == (1u32 << h0.shift)) =>
+        {
+            let new_shift = h0.shift + 1;
+            Some(SgprOrigin::ScaledCbvDword(CbvIndexedHeapSource {
+                shift: new_shift,
+                stride: 1u32 << new_shift,
+                ..h0
+            }))
+        }
         _ => {
             if let Some(lane_combined) = combine_add_lane_origins(a, b) {
                 Some(lane_combined)
@@ -1715,6 +1861,33 @@ pub(super) fn merge_select_origin(
     }
     match (a, b) {
         (SgprOrigin::Unwritten, other) | (other, SgprOrigin::Unwritten) => other,
+        (SgprOrigin::ExeczScratch, known) | (known, SgprOrigin::ExeczScratch)
+            if is_known_descriptor_or_table(known) =>
+        {
+            known
+        }
+        (
+            SgprOrigin::RightShiftedPtr {
+                def_inst_idx: d1,
+                user_sgpr: u1,
+                table_byte_offset: o1,
+                shift: sh1,
+            },
+            SgprOrigin::RightShiftedPtr {
+                def_inst_idx: d2,
+                user_sgpr: u2,
+                table_byte_offset: o2,
+                shift: sh2,
+            },
+        ) if u1 == u2 && o1 == o2 && sh1 == sh2 => {
+            record_def_alias(def_aliases, d1, d2);
+            SgprOrigin::RightShiftedPtr {
+                def_inst_idx: d1.min(d2),
+                user_sgpr: u1,
+                table_byte_offset: o1,
+                shift: sh1,
+            }
+        }
         (
             SgprOrigin::TableDesc {
                 def_inst_idx: d1,
@@ -1920,6 +2093,23 @@ pub(super) fn merge_select_origin(
             def_inst_idx: inst_idx,
             value: if v1 == v2 { v1 } else { None },
         },
+        (
+            SgprOrigin::LaneIndex {
+                max_count,
+                window_base: None,
+            },
+            SgprOrigin::ConstImmediate { value: Some(c), .. },
+        )
+        | (
+            SgprOrigin::ConstImmediate { value: Some(c), .. },
+            SgprOrigin::LaneIndex {
+                max_count,
+                window_base: None,
+            },
+        ) if c < MAX_LANE_INDEXED_WINDOW => SgprOrigin::LaneIndex {
+            max_count: max_count.map(|m| m.max(c + 1).min(MAX_LANE_INDEXED_WINDOW)),
+            window_base: None,
+        },
         (known, SgprOrigin::Unknown | SgprOrigin::ConstImmediate { .. })
         | (SgprOrigin::Unknown | SgprOrigin::ConstImmediate { .. }, known)
             if is_known_descriptor_or_table(known) =>
@@ -1930,11 +2120,12 @@ pub(super) fn merge_select_origin(
     }
 }
 
-/// Returns `true` for low-bit pointer alignment masks `& ~((1 << k) - 1)` for `k in 0..=6`
-/// (e.g., `0xFFFFFFFF`, `0xFFFFFFFC`, `0xFFFFFFF8`, `0xFFFFFFF0`, `0xFFFFFFE0`, `0xFFFFFFC0`).
+/// Returns `true` for low-bit pointer alignment masks `& ~((1 << k) - 1)` for `k in 0..=8`
+/// (e.g., `0xFFFFFFFF`, `0xFFFFFFFC`, `0xFFFFFFF8`, `0xFFFFFFF0`, `0xFFFFFFE0`, `0xFFFFFFC0`,
+/// `0xFFFFFF80`, `0xFFFFFF00` — covering up to 256-byte CBV/descriptor-table alignment).
 pub(super) fn is_pointer_align_mask(mask: u32) -> bool {
     let cleared = !mask;
-    cleared <= 63 && cleared.wrapping_add(1).is_power_of_two()
+    cleared <= 255 && cleared.wrapping_add(1).is_power_of_two()
 }
 
 pub(super) fn apply_const_offset(origin: SgprOrigin, delta: i32) -> SgprOrigin {
@@ -2059,6 +2250,20 @@ pub(super) fn apply_or_const(origin: SgprOrigin, imm: u32, inst_idx: usize) -> S
         } => SgprOrigin::PatchedDescWord {
             def_inst_idx: inst_idx,
             base: PatchedDescBase::RootDescriptor { user_sgpr },
+        },
+        // GFX10.3 synthesized table-loaded V# word-1 patching after 48-bit VA masking
+        // (`s_load_dwordx2` -> `s_and_b32 w1, w1, 0xFFFF` -> `s_or_b32 w1, w1, stride<<16`).
+        SgprOrigin::CbvDword {
+            cbv: CbvRefSource::RootDescriptor { user_sgpr },
+            byte_offset,
+            bit_offset: 0,
+            ..
+        } => SgprOrigin::PatchedDescWord {
+            def_inst_idx: inst_idx,
+            base: PatchedDescBase::Table {
+                user_sgpr,
+                table_byte_offset: byte_offset,
+            },
         },
         SgprOrigin::VbTablePtr { byte_offset }
             if imm < 0x0010_0000 && byte_offset >= 0 && ((byte_offset as u32) & imm) == 0 =>
@@ -2662,6 +2867,24 @@ pub(super) fn scale_user_sgpr_by_shift(origin: SgprOrigin, shift: u32) -> SgprOr
             max_elems,
             shift: shift as u8,
         },
+        SgprOrigin::BoundedScaledCbvDword {
+            load_inst_idx,
+            idx_sgpr,
+            cbv,
+            base_byte_offset,
+            max_elems,
+            shift: prev_shift,
+        } => match u32::from(prev_shift).checked_add(shift) {
+            Some(new_shift) if new_shift < 32 => SgprOrigin::BoundedScaledCbvDword {
+                load_inst_idx,
+                idx_sgpr,
+                cbv,
+                base_byte_offset,
+                max_elems,
+                shift: new_shift as u8,
+            },
+            _ => SgprOrigin::Unknown,
+        },
         SgprOrigin::TableDesc {
             cbv_dword: Some((cbv, byte_offset)),
             addr_offset: 0,
@@ -2746,6 +2969,8 @@ pub(super) fn scale_user_sgpr_by_mul(origin: SgprOrigin, factor: i32) -> SgprOri
         },
         SgprOrigin::MaskedUserSgpr { .. }
         | SgprOrigin::CbvDword { .. }
+        | SgprOrigin::BoundedCbvDword { .. }
+        | SgprOrigin::BoundedScaledCbvDword { .. }
         | SgprOrigin::TableDesc {
             cbv_dword: Some(_),
             addr_offset: 0,
@@ -3169,6 +3394,51 @@ pub(super) fn resolve_vsharp_origin(origins: &[SgprOrigin; TRACKED_SGPR_COUNT], 
                 user_sgpr,
                 byte_offset: 0,
             };
+        }
+        if let SgprOrigin::PatchedDescWord {
+            def_inst_idx,
+            base:
+                PatchedDescBase::Table {
+                    user_sgpr,
+                    table_byte_offset,
+                },
+        } = w0
+            && is_synthesized_root_vsharp(origins, rsrc_sgpr)
+        {
+            let hi_off = table_byte_offset.saturating_add(4);
+            let w1 = origin_at(origins, idx + 1);
+            let w1_matches = match w1 {
+                SgprOrigin::TableDesc {
+                    user_sgpr: hu,
+                    table_byte_offset: ho,
+                    ..
+                }
+                | SgprOrigin::PatchedDescWord {
+                    base:
+                        PatchedDescBase::Table {
+                            user_sgpr: hu,
+                            table_byte_offset: ho,
+                        },
+                    ..
+                } => hu == user_sgpr && ho == hi_off,
+                SgprOrigin::CbvDword {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: hu },
+                    byte_offset: ho,
+                    bit_offset: 0,
+                    ..
+                } => hu == user_sgpr && ho == hi_off,
+                SgprOrigin::ConstImmediate { .. } => table_byte_offset % 32 == 0,
+                _ => false,
+            };
+            if w1_matches {
+                return SgprOrigin::TableDesc {
+                    def_inst_idx,
+                    user_sgpr,
+                    table_byte_offset,
+                    addr_offset: 0,
+                    cbv_dword: None,
+                };
+            }
         }
         for (wi, wj) in [(2usize, 3usize), (1, 3), (1, 2), (0, 1), (0, 2), (0, 3)] {
             if let Some(recovered) = recover_desc_origin_from_word_pair(origins, idx, wi, wj) {
@@ -3595,6 +3865,75 @@ pub(super) fn eval_valu_lane_origin_vop2_like(
                         max_count: max_count.map(|m| m.max(c + 1).min(MAX_LANE_INDEXED_WINDOW)),
                         window_base: None,
                     },
+                    (
+                        SgprOrigin::TableDesc {
+                            def_inst_idx: d0,
+                            user_sgpr: u0,
+                            table_byte_offset: o0,
+                            addr_offset: ao0,
+                            cbv_dword: c0,
+                        },
+                        SgprOrigin::TableDesc {
+                            def_inst_idx: d1,
+                            user_sgpr: u1,
+                            table_byte_offset: o1,
+                            addr_offset: ao1,
+                            cbv_dword: c1,
+                        },
+                    ) if u0 == u1 && o0 == o1 && ao0 == ao1 => SgprOrigin::TableDesc {
+                        def_inst_idx: d0.min(d1),
+                        user_sgpr: u0,
+                        table_byte_offset: o0,
+                        addr_offset: ao0,
+                        cbv_dword: if c0 == c1 { c0 } else { None },
+                    },
+                    (
+                        SgprOrigin::DynamicHeapDesc {
+                            def_inst_idx: d0,
+                            origin: h0,
+                        },
+                        SgprOrigin::DynamicHeapDesc {
+                            def_inst_idx: d1,
+                            origin: h1,
+                        },
+                    ) if h0 == h1 => SgprOrigin::DynamicHeapDesc {
+                        def_inst_idx: d0.min(d1),
+                        origin: h0,
+                    },
+                    (
+                        SgprOrigin::CbvIndexedHeapDesc {
+                            def_inst_idx: d0,
+                            origin: h0,
+                        },
+                        SgprOrigin::CbvIndexedHeapDesc {
+                            def_inst_idx: d1,
+                            origin: h1,
+                        },
+                    ) if h0 == h1 => SgprOrigin::CbvIndexedHeapDesc {
+                        def_inst_idx: d0.min(d1),
+                        origin: h0,
+                    },
+                    (
+                        SgprOrigin::LaneIndexedHeapDesc {
+                            def_inst_idx: d0,
+                            origin: h0,
+                        },
+                        SgprOrigin::LaneIndexedHeapDesc {
+                            def_inst_idx: d1,
+                            origin: h1,
+                        },
+                    ) if h0.shift == h1.shift
+                        && h0.stride == h1.stride
+                        && h0.window_base == h1.window_base =>
+                    {
+                        SgprOrigin::LaneIndexedHeapDesc {
+                            def_inst_idx: d0.min(d1),
+                            origin: LaneIndexedHeapSource {
+                                max_count: h0.max_count.max(h1.max_count),
+                                ..h0
+                            },
+                        }
+                    }
                     _ => SgprOrigin::Unknown,
                 }
             }

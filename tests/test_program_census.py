@@ -145,6 +145,63 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(w, {"texture": 10, "sampler": 7})
         self.assertIn("Sidecar unresolved bindings by kind", pc.render_markdown(c))
 
+    def test_sidecar_unresolved_by_reason_ranking_and_impact(self):
+        def sb(kind, **src):
+            return {"group": 0, "binding": 0, "kind": kind, "source": src}
+        reflect = {"stages": {
+            h(1): {"stage": "compute", "bindings": [
+                sb("read_only_storage", unresolved="descriptor_loaded_from_cbv_or_buffer"),
+                sb("texture", unresolved="descriptor_loaded_from_cbv_or_buffer"),
+                sb("sampler", unresolved="cfg_join_conflict"),
+            ]},
+            h(2): {"stage": "compute", "bindings": [
+                sb("read_only_storage", unresolved="descriptor_loaded_from_cbv_or_buffer"),
+                sb("texture", unresolved=True),
+            ]},
+            h(3): {"stage": "fragment", "bindings": [
+                sb("uniform", unresolved="loaded_from_unknown_ptr"),
+            ]},
+        }}
+        c = pc.build_census(reflect=reflect, drop_counts={h(1): 10, h(2): 4, h(3): 1})
+        self.assertEqual(
+            c["sidecar_unresolved_by_reason"],
+            [
+                {"reason": "descriptor_loaded_from_cbv_or_buffer", "bindings": 3, "programs": 2},
+                {"reason": "cfg_join_conflict", "bindings": 1, "programs": 1},
+                {"reason": "unspecified", "bindings": 1, "programs": 1},
+                {"reason": "loaded_from_unknown_ptr", "bindings": 1, "programs": 1},
+            ],
+        )
+        wr = {r["reason"]: r["draws_lost"] for r in c["runtime"]["drops_weighted_by_sidecar_unresolved_reason"]}
+        self.assertEqual(wr, {
+            "descriptor_loaded_from_cbv_or_buffer": 14,
+            "cfg_join_conflict": 10,
+            "unspecified": 4,
+            "loaded_from_unknown_ptr": 1,
+        })
+        md = pc.render_markdown(c)
+        self.assertIn("## Sidecar unresolved bindings by reason", md)
+        self.assertIn("| descriptor_loaded_from_cbv_or_buffer | 3 | 2 |", md)
+        self.assertIn("| sidecar unresolved reason | draws lost (programs with it) |", md)
+
+        rep = {
+            "gpu_work": {"draws_issued": 50},
+            "screen_timeline": [{"presents": 2}],
+            "gpu_drop_table": {"entries": [
+                {"hash": h(1), "draws": 6, "dispatches": 0, "reasons": {"dropped_by_bridge": 6}},
+                {"hash": h(2), "draws": 2, "dispatches": 0, "reasons": {"dropped_by_bridge": 2}},
+            ]},
+        }
+        imp = pc.build_impact(dict(reflect=reflect), [rep], top=5)
+        self.assertEqual(
+            {r["reason"]: r["draws"] for r in imp["unresolved_reason_weighted_by_draws"]},
+            {
+                "descriptor_loaded_from_cbv_or_buffer": 8,
+                "cfg_join_conflict": 6,
+                "unspecified": 2,
+            },
+        )
+
 
 class ImpactTest(unittest.TestCase):
     def test_drop_table_joined_with_sidecar(self):

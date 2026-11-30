@@ -271,6 +271,12 @@ bool VirtualProtect(uint64_t address,
 
 bool VirtualFree(uint64_t address, uint64_t size, uint32_t free_type);
 
+// Optional hook invoked by VirtualFree for arena-backed XMem virtual regions so MEM_DECOMMIT /
+// MEM_RELEASE keep XMem accounting, mirrors, and window tables synchronized with the arena.
+// When `*handled` is set to true, VirtualFree returns the hook's result directly.
+using VirtualFreeHook = bool (*)(uint64_t arena_va, uint64_t size, uint32_t free_type, bool* handled);
+void set_virtual_free_hook(VirtualFreeHook hook);
+
 size_t VirtualQuery(uint64_t address,
                     MemoryBasicInformation* buffer,
                     size_t length);

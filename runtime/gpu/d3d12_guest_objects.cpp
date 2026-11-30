@@ -1065,6 +1065,9 @@ uint32_t Device::emit_present_planes(std::span<const uint32_t> plane_textures, C
     for (const uint32_t id : b.retired) {
         bridge_->defer_destroy_resource(id);
     }
+    if (!b.retired.empty()) {
+        bridge_->bind_group_budget().record_copy_destroyed(b.retired.size());
+    }
     b.retired.clear();
     // Each distinct composition (plane textures, sizes, formats, views, blend, bind groups) is logged
     // once (alternating back buffers repeat theirs), so a black canvas can be traced to what the blit
@@ -1345,6 +1348,7 @@ bool Device::emit_msaa_resolve(uint32_t dst_texture_id, uint32_t dst_mip, uint32
     bridge_->note_encoder_resource_used(enc, dst_texture_id);
     bridge_->note_encoder_resource_used(enc, group_id);
     bridge_->defer_destroy_resource(group_id);
+    bridge_->bind_group_budget().record_copy_destroyed();
     return true;
 }
 

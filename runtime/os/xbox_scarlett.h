@@ -406,6 +406,8 @@ struct XMemMemorySummary {
     uint64_t heap_allocated_bytes = 0;     // XMemAlloc / XMemAllocDefault blocks
     uint64_t physical_pages_bytes = 0;     // nominal bytes of XMemAllocatePhysicalPages pages
     uint64_t virtual_committed_bytes = 0;  // XMemVirtualAlloc commits
+    uint64_t virtual_host_committed_bytes = 0;  // #1077: virtual_committed_bytes materialized on host
+    uint64_t virtual_lazy_deferred_bytes = 0;   // #1077: virtual_committed_bytes deferred (0 OS commit)
     uint64_t virtual_reserved_bytes = 0;   // XMemVirtualAlloc reservations (address space only)
     uint64_t mapped_physical_bytes = 0;    // page bytes currently mapped at some slot
     uint64_t peak_working_set_bytes = 0;

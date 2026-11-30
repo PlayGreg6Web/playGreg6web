@@ -132,5 +132,23 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         out = self.run_script("update_prebuilt.ps1", "-Dir", str(self.tmp / "pb"), "-SkipSmoke")
         self.assertIn("skipped (-SkipSmoke)", out)
 
+    def test_build_shader_pack_passes_dump_manifest(self) -> None:
+        # Without --manifest the translator cannot type uint/sint fragment MRT outputs from rtv_formats (Float default).
+        dump = self.tmp / "dump"
+        dump.mkdir()
+        (dump / "manifest.json").write_text("{}", encoding="utf-8")
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"))
+        self.assertIn(f'pack-rdna2 "{dump}" --manifest "{dump / "manifest.json"}" --best-effort --out', out)
+        self.assertFalse((self.tmp / "out").exists(), "dry run must not create the output directory")
+        other = self.tmp / "other.json"
+        other.write_text("{}", encoding="utf-8")
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"),
+                              "-Manifest", str(other))
+        self.assertIn(f'--manifest "{other}"', out)
+        (dump / "manifest.json").unlink()
+        out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"))
+        self.assertNotIn("--manifest", out)
+        self.assertIn("no manifest.json", out)
+
 if __name__ == "__main__":
     unittest.main()

@@ -38,6 +38,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_pending_table.h"
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
@@ -1073,6 +1074,14 @@ struct NativeExecutor::Impl {
     uint64_t pending_maps = 0;  // read-back / timer map callbacks not delivered yet
     bool early_flushed = false;  // a read-back flush already submitted work of this frame
     std::unordered_map<uint32_t, uint64_t> compute_hash;  // GPU-time key of a compute pipeline
+    // A compute pipeline built from an inline WGSL module (compute_hash 0): the module's text hash, so the
+    // in-flight record tells the runtime's helper shaders apart.
+    std::unordered_map<uint32_t, uint64_t> compute_inline_hash;
+    void note_compute_hash(uint32_t id, const ShaderEntry& cs) {
+        compute_hash[id] = cs.hash;
+        if (cs.hash) compute_inline_hash.erase(id);
+        else compute_inline_hash[id] = cs.reflect_hash;
+    }
     std::unordered_set<uint32_t> compute_bind_groups;     // v1 bind groups made for a compute pipeline
     wgpu::Sampler default_filtering_sampler;  // getOrCreateDefaultSampler('filtering')
     // layout:'auto' bind group remap (_getOrCreateRemappedBindGroup)
@@ -3559,6 +3568,7 @@ struct NativeExecutor::Impl {
         sub_pipes.clear();
         ++submit_epoch;  // completions of the old device's submits are ignored
         submits_done = submit_seq = 0;
+        submit_gpu_times.reset_timeline();
         const uint64_t t1 = now_ns();
         if (surface && surface_configured) surface.Unconfigure();
         surface_configured = false;
@@ -3813,6 +3823,7 @@ struct NativeExecutor::Impl {
         if (!time_table->lookup(hash, kind, &st)) return;
         const uint64_t avg = st.total_ns / st.passes;
         sub_est_ns += avg;
+        sub_est_max_ns += st.max_ns;
         if (avg > sub_top_ns) {
             sub_top_ns = avg;
             sub_top_max_ns = st.max_ns;
@@ -3830,57 +3841,35 @@ struct NativeExecutor::Impl {
         uint64_t draws = 0, dispatches = 0, indirect = 0, snapshot_bytes = 0, max_draw_work = 0, max_groups = 0;
         // Passes, their estimated GPU time and the heaviest one (timing key, average / max measured ns).
         uint64_t passes = 0, est_ns = 0, top_hash = 0, top_ns = 0, top_max_ns = 0, max_groups_hash = 0;
+        uint64_t est_max_ns = 0;  // the passes' summed measured maxima: the submit's worst case seen so far
+        uint64_t max_groups_inline = 0;  // max_groups_hash 0: the inline module's text hash (SubPipeKey)
         bool top_compute = false;
-        std::string pipes;  // JSON: the compute shaders it dispatched (sub_pipes_json)
+        std::string pipes;  // JSON: the compute shaders it dispatched (SubPipeTally::json)
+        std::vector<uint64_t> inlines;  // the inline modules among them (text hashes; named at a loss)
     };
-    // Per compute shader of the submit being built: its dispatches (direct / indirect) and largest direct
-    // dispatch. A pass's timing key is only its first pipeline; a hang record names every shader instead.
-    struct SubPipe {
-        uint64_t dispatches = 0, indirect = 0, max_groups = 0, groups = 0;
-    };
-    std::unordered_map<uint64_t, SubPipe> sub_pipes;
-    void note_sub_dispatch(const std::optional<uint32_t>& active, uint64_t groups, bool indirect) {
-        uint64_t h = 0;
-        if (active)
-            if (auto hit = compute_hash.find(*active); hit != compute_hash.end()) h = hit->second;
-        SubPipe& sp = sub_pipes[h];
-        ++sp.dispatches;
-        if (indirect) ++sp.indirect;
-        sp.max_groups = std::max(sp.max_groups, groups);
-        sp.groups += groups;
+    // The compute shaders of the submit being built (inflight_model.h).
+    SubPipeTally sub_pipes;
+    SubPipeKey sub_pipe_key(const std::optional<uint32_t>& active) const {
+        SubPipeKey k;
+        if (!active) return k;
+        k.hash = compute_hash_of(*active);
+        if (auto it = compute_inline_hash.find(*active); it != compute_inline_hash.end()) k.inline_hash = it->second;
+        return k;
     }
-    // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count;
-    // at most kMaxSubPipesListed (and how many more, with their dispatches).
-    static constexpr size_t kMaxSubPipesListed = 96;
-    std::string sub_pipes_json() const {
-        std::vector<std::pair<uint64_t, SubPipe>> v(sub_pipes.begin(), sub_pipes.end());
-        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
-            if ((a.second.indirect != 0) != (b.second.indirect != 0)) return a.second.indirect != 0;
-            if (a.second.dispatches != b.second.dispatches) return a.second.dispatches > b.second.dispatches;
-            return a.first < b.first;
-        });
-        std::string o = "[";
-        for (size_t i = 0; i < v.size() && i < kMaxSubPipesListed; ++i) {
-            if (i) o += ", ";
-            o += "{\"cs\": \"" + hash_hex(v[i].first) + "\", \"dispatches\": " + std::to_string(v[i].second.dispatches) +
-                 ", \"indirect\": " + std::to_string(v[i].second.indirect) + ", \"direct_groups\": " +
-                 std::to_string(v[i].second.groups) + ", \"max_groups\": " + std::to_string(v[i].second.max_groups) + "}";
-        }
-        if (v.size() > kMaxSubPipesListed) {
-            uint64_t rest = 0;
-            for (size_t i = kMaxSubPipesListed; i < v.size(); ++i) rest += v[i].second.dispatches;
-            o += ", {\"more\": " + std::to_string(v.size() - kMaxSubPipesListed) + ", \"more_dispatches\": " +
-                 std::to_string(rest) + "}";
-        }
-        return o + "]";
+    void note_sub_dispatch(const std::optional<uint32_t>& active, uint64_t groups, bool indirect) {
+        sub_pipes.note(sub_pipe_key(active), groups, indirect);
     }
     InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
-    uint64_t sub_max_groups_hash = 0;
-    uint64_t sub_passes = 0, sub_est_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
+    SubPipeKey sub_max_groups_key;
+    uint64_t sub_passes = 0, sub_est_ns = 0, sub_est_max_ns = 0, sub_top_hash = 0, sub_top_ns = 0, sub_top_max_ns = 0;
     bool sub_top_compute = false;
+    SubmitGpuTimes submit_gpu_times;  // per-submit GPU-busy time (inflight_model.h)
+    // Inline compute modules (runtime helpers) by text hash: their one-line signature for the loss record.
+    std::unordered_map<uint64_t, std::string> inline_sigs;
+    static constexpr size_t kMaxInlineSigs = 4096;
 
     // A direct draw's vertex (index) x instance count above kMaxDrawWork: the instances are cut so the draw
     // stays within it (a garbage count would keep the GPU busy for seconds: a TDR).
@@ -3905,22 +3894,25 @@ struct NativeExecutor::Impl {
         f.indirect = sub_indirect;
         f.max_draw_work = sub_max_draw_work;
         f.max_groups = sub_max_groups;
-        f.max_groups_hash = sub_max_groups_hash;
-        sub_max_groups_hash = 0;
+        f.max_groups_hash = sub_max_groups_key.hash;
+        f.max_groups_inline = sub_max_groups_key.inline_hash;
+        sub_max_groups_key = {};
         sub_draws0 = stats.draws;
         sub_dispatches0 = stats.dispatches;
         sub_snap0 = stats.usage_snapshot_bytes;
         f.passes = sub_passes;
         f.est_ns = sub_est_ns;
+        f.est_max_ns = sub_est_max_ns;
         f.top_hash = sub_top_hash;
         f.top_ns = sub_top_ns;
         f.top_max_ns = sub_top_max_ns;
         f.top_compute = sub_top_compute;
-        f.pipes = sub_pipes_json();
+        f.pipes = sub_pipes.json();
+        f.inlines = sub_pipes.inline_hashes();
         sub_pipes.clear();
         stats.submit_est_max_ns = std::max(stats.submit_est_max_ns, sub_est_ns);
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
-        sub_passes = sub_est_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
+        sub_passes = sub_est_ns = sub_est_max_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
         inflight.track(f);
         ++stats.submits_tracked;
@@ -3950,6 +3942,7 @@ struct NativeExecutor::Impl {
                 stats.submit_gpu_max_ns = dt;
                 stats.submit_gpu_max_frame = f->frame;
             }
+            submit_gpu_times.note(f->t_ns, t);
         }
         inflight.complete(seq);
     }
@@ -3971,8 +3964,11 @@ struct NativeExecutor::Impl {
                  ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
                  ", \"max_draw_work\": " + std::to_string(f.max_draw_work) +
                  ", \"max_groups\": " + std::to_string(f.max_groups) + ", \"max_groups_pipeline\": \"" +
-                 hash_hex(f.max_groups_hash) + "\", \"passes\": " + std::to_string(f.passes) +
-                 ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
+                 hash_hex(f.max_groups_hash) + "\"" +
+                 (f.max_groups_inline ? ", \"max_groups_inline\": \"" + hash_hex(f.max_groups_inline) + "\"" : std::string()) +
+                 ", \"passes\": " + std::to_string(f.passes) +
+                 ", \"est_gpu_ms\": " + std::to_string(f.est_ns / 1000000ull) +
+                 ", \"est_gpu_max_ms\": " + std::to_string(f.est_max_ns / 1000000ull) + ", \"top_pass\": {\"hash\": \"" +
                  hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
                  "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
                  std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
@@ -3986,6 +3982,13 @@ struct NativeExecutor::Impl {
         }
         o += "]";
         stats.device_lost_inflight = o;
+        // The runtime helpers (inline modules) the record names, so their text hashes can be read.
+        std::set<uint64_t> named;
+        for (const InflightSubmit& f : inflight.kept())
+            for (uint64_t h : f.inlines)
+                if (named.insert(h).second)
+                    if (auto it = inline_sigs.find(h); it != inline_sigs.end())
+                        std::fprintf(stderr, "[native_exec] in-flight inline cs %s: %s\n", hash_hex(h).c_str(), it->second.c_str());
         inflight.clear();
     }
 
@@ -4759,6 +4762,7 @@ struct NativeExecutor::Impl {
         reflected_render.erase(id);
         reflected_compute.erase(id);
         compute_hash.erase(id);
+        compute_inline_hash.erase(id);
         compute_bind_groups.erase(id);
         bgls.erase(id);
         pipeline_layouts.erase(id);
@@ -5266,6 +5270,8 @@ struct NativeExecutor::Impl {
         e->stage = h.stage;
         e->hash = shader_hash;
         e->reflect_hash = text_hash;
+        if (h.stage == 2 && !shader_hash && !trimmed.empty() && inline_sigs.size() < kMaxInlineSigs)
+            inline_sigs.try_emplace(text_hash, inline_wgsl_signature(raw));
         maybe_inject_rt_bvh_prelude(code, playgta6::gpu::rt_bvh::prelude_wgsl(), false, &code);
         e->explicit_ep = extract_wgsl_entry_point(code, stage_name);
         e->module = make_module(code);
@@ -7421,7 +7427,7 @@ struct NativeExecutor::Impl {
             ce.vs_hash = cs->hash;
             compute_pipelines[h.id] = std::move(ce);
             compute_meta.erase(h.id);  // known once built (the remap needs the WGSL's group 0 bindings)
-            compute_hash[h.id] = cs->hash;
+            note_compute_hash(h.id, *cs);
             defer_pipeline(deferred_compute, h.id, p, pl, std::move(cs), nullptr);
             return true;
         }
@@ -7487,7 +7493,7 @@ struct NativeExecutor::Impl {
         }
         compute_pipelines[h.id] = std::move(ce);
         compute_meta[h.id] = std::move(auto_meta);
-        compute_hash[h.id] = cs.hash;
+        note_compute_hash(h.id, cs);
         ++stats.compute_pipelines;
         return true;
     }
@@ -7638,7 +7644,7 @@ struct NativeExecutor::Impl {
         if (has_reflected) reflected_compute[h.id] = std::move(reflected);
         else reflected_compute.erase(h.id);
         compute_meta.erase(h.id);
-        compute_hash[h.id] = cs.hash;
+        note_compute_hash(h.id, cs);
         ++stats.compute_pipelines;
         ++stats.v1_compute_pipelines;
     }
@@ -9989,6 +9995,7 @@ struct NativeExecutor::Impl {
                 if (!options.dump_inputs.empty())
                     inputs_note(e, "draw", d->vertex_count, d->instance_count, d->first_vertex, 0, d->first_instance, nullptr, 0);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
             }
@@ -10009,6 +10016,7 @@ struct NativeExecutor::Impl {
                     inputs_note(e, "indexed", di->index_count, di->instance_count, di->first_index, di->base_vertex,
                                 di->first_instance, nullptr, 0);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
             }
@@ -10024,6 +10032,7 @@ struct NativeExecutor::Impl {
                 if (!prepare_dispatch(e)) return;
                 e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
                 ++stats.dispatches;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
                 ++sub_indirect;
                 note_sub_dispatch(e.active_compute, 0, true);
                 if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
@@ -10042,6 +10051,7 @@ struct NativeExecutor::Impl {
                     inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
                                 in->offset);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
             }
@@ -10100,6 +10110,7 @@ struct NativeExecutor::Impl {
             if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
+            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
             if (e.view_dim_binds) {
                 auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
                 note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
@@ -10109,8 +10120,7 @@ struct NativeExecutor::Impl {
             note_sub_dispatch(e.active_compute, uint64_t{x} * y * z, false);
             if (uint64_t{x} * y * z > sub_max_groups) {
                 sub_max_groups = uint64_t{x} * y * z;
-                auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
-                sub_max_groups_hash = hit != compute_hash.end() ? hit->second : 0;
+                sub_max_groups_key = sub_pipe_key(e.active_compute);
             }
             alias_post_dispatch(e);
         } else if (const auto* vp = std::get_if<ViewportCmd>(&cmd)) {
@@ -12297,18 +12307,47 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         else if (r.status == RemapResult::Status::Invalid) e.invalid_binds |= 1u;
     }
 
+    // One outcome of a draw / dispatch against the stage hashes of the pipeline it ran (or would have run)
+    // with: the per-pipeline draw table of the boot report (gpu/pipeline_draw_table.h). A watched hash
+    // (--watch-pipeline) logs its first executed draw / dispatch.
+    void note_pipeline_outcome(const Encoder& e, PipelineDrawTable::Outcome outcome, bool dispatch) {
+        uint64_t hashes[2] = {0, 0};
+        if (dispatch) {
+            if (e.active_compute) hashes[0] = compute_hash_of(*e.active_compute);
+        } else if (e.active_pipeline) {
+            auto it = render_pipelines.find(*e.active_pipeline);
+            if (it != render_pipelines.end()) {
+                hashes[0] = it->second.vs_hash;
+                hashes[1] = it->second.fs_hash;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (hashes[i] == 0 || (i == 1 && hashes[1] == hashes[0])) continue;
+            if (pipeline_draw_table().record(hashes[i], outcome, dispatch, stats.present_packets))
+                std::fprintf(stderr, "[native_exec] watch-pipeline %s: first %s executed at present %llu\n",
+                             hash_hex(hashes[i]).c_str(), dispatch ? "dispatch" : "draw",
+                             static_cast<unsigned long long>(stats.present_packets));
+        }
+    }
+
     // Direct and indirect dispatches share these two steps. A dispatch is dropped before anything is encoded when
     // its compute shader is quarantined or its pipeline was not set (unknown, still compiling past the budget,
     // failed).
     bool dispatch_pipeline_skipped(Encoder& e) {
         if (e.had_explicit_compute && e.compute_quarantined_hash) {
             note_quarantined(e.compute_quarantined_hash, true);
+            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Quarantined, true);
             return true;
         }
         if (e.had_explicit_compute && !e.compute_valid) {
             ++stats.dispatches_skipped;
-            if (e.compute_failed) note_pipeline_failed(e.compute_pending_hash, true);
-            else if (e.compute_pending) note_pipeline_pending(e.compute_pending_hash, true);
+            if (e.compute_failed) {
+                note_pipeline_failed(e.compute_pending_hash, true);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelineFailed, true);
+            } else if (e.compute_pending) {
+                note_pipeline_pending(e.compute_pending_hash, true);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelinePending, true);
+            }
             return true;
         }
         return false;
@@ -12460,7 +12499,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             if (compute) {
                 if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) {
                     auto it = compute_hash.find(sc->id);
-                    return it != compute_hash.end() ? it->second : 0;
+                    if (it != compute_hash.end() && it->second) return it->second;
+                    // An inline module (a runtime helper) is timed under its text hash, not lumped under 0.
+                    auto in = compute_inline_hash.find(sc->id);
+                    return in != compute_inline_hash.end() ? in->second : 0;
                 }
             } else if (const auto* sp = std::get_if<SetPipelineCmd>(&c)) {
                 auto it = render_pipelines.find(sp->id);
@@ -12865,6 +12907,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     bool invalid_binds_block(Encoder& e, bool dispatch) {
         if (!e.invalid_binds) return false;
         ++stats.skip_invalid_bind_group;
+        note_pipeline_outcome(e, PipelineDrawTable::Outcome::InvalidBindGroup, dispatch);
         if (dispatch) ++stats.dispatches_skipped;
         else ++stats.draws_skipped;
         return true;
@@ -12886,16 +12929,19 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
             if (it->second.quarantined_hash) {
                 note_quarantined(it->second.quarantined_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Quarantined, false);
                 return false;
             }
             if (it->second.failed) {
                 ++stats.draws_skipped;
                 note_pipeline_failed(it->second.perf_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelineFailed, false);
                 return false;
             }
             if (pipe_still_pending(it->second)) {
                 ++stats.draws_skipped;
                 note_pipeline_pending(it->second.perf_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelinePending, false);
                 return false;
             }
             if (it->second.expects_group0 && !e.group0_bound) {
@@ -13623,6 +13669,7 @@ std::string NativeExecutor::stats_json() const {
     num("gpu_stall_threshold_ms", impl_->gpu_stall_threshold / 1000000ull);
     if (!st.recovery_timeline.empty()) j += "\"recovery_timeline\": " + st.recovery_timeline + ", ";
     num("submit_gpu_max_frame", st.submit_gpu_max_frame);
+    j += "\"submit_gpu_hist\": " + impl_->submit_gpu_times.json() + ", ";
     num("draws_clamped", st.draws_clamped);
     num("textures_destroyed", st.textures_destroyed);
     num("buffers_destroyed", st.buffers_destroyed);

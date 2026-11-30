@@ -194,6 +194,7 @@ def collect_stages(
                 }
                 stages[h] = st
             sc_unresolved: Counter[str] | None = None
+            sc_unresolved_reasons: Counter[str] | None = None
             sc_heap: Counter[str] | None = None
             for sb in s.get("bindings") or ():
                 src = sb.get("source")
@@ -204,6 +205,15 @@ def collect_stages(
                     if sc_unresolved is None:
                         sc_unresolved = Counter()
                     sc_unresolved[kind] += 1
+                    raw_reason = src["unresolved"]
+                    reason = (
+                        _sanitize_text(raw_reason).strip()
+                        if isinstance(raw_reason, str) and raw_reason.strip()
+                        else "unspecified"
+                    )
+                    if sc_unresolved_reasons is None:
+                        sc_unresolved_reasons = Counter()
+                    sc_unresolved_reasons[reason] += 1
                 else:
                     for sk in src:
                         if sk.endswith("_heap"):
@@ -212,6 +222,8 @@ def collect_stages(
                             sc_heap[f"{kind}:{sk}"] += 1
             if sc_unresolved is not None:
                 st["sc_unresolved"] = sc_unresolved
+            if sc_unresolved_reasons is not None:
+                st["sc_unresolved_reasons"] = sc_unresolved_reasons
             if sc_heap is not None:
                 st["sc_heap"] = sc_heap
             mesh = s.get("mesh_output")
@@ -437,6 +449,7 @@ def build_impact(census_args: dict[str, Any], reports: Iterable[dict[str, Any]],
         p["pack_reason"] = st.get("primary", "not_in_pack") if st else "not_in_pack"
     by_reason: Counter[str] = Counter()
     by_kind: Counter[str] = Counter()
+    by_unresolved_reason: Counter[str] = Counter()
     by_stage: Counter[str] = Counter()
     for h, p in per.items():
         st = stages.get(h)
@@ -446,6 +459,8 @@ def build_impact(census_args: dict[str, Any], reports: Iterable[dict[str, Any]],
         if st:
             for k in st.get("sc_unresolved", ()):
                 by_kind[k] += p["draws"]
+            for r in st.get("sc_unresolved_reasons", ()):
+                by_unresolved_reason[r] += p["draws"]
             p["stage"] = st.get("stage")
             p["pack_reason"] = st.get("primary", "not_in_pack")
         else:
@@ -459,6 +474,7 @@ def build_impact(census_args: dict[str, Any], reports: Iterable[dict[str, Any]],
         "by_reason": [{"reason": k, "count": v} for k, v in by_reason.most_common()],
         "by_stage": [{"stage": k, "count": v} for k, v in by_stage.most_common()],
         "unresolved_kind_weighted_by_draws": [{"kind": k, "draws": v} for k, v in by_kind.most_common()],
+        "unresolved_reason_weighted_by_draws": [{"reason": k, "draws": v} for k, v in by_unresolved_reason.most_common()],
         "top_hashes": [dict(hash=h, **p) for h, p in sorted(per.items(), key=lambda kv: -(kv[1]["draws"] + kv[1]["dispatches"]))[:top]],
         "per_phase": _phase_rows(drop_phases, top),
         "binding_fallbacks": {
@@ -514,6 +530,8 @@ def build_census(
     has_reflect = reflect is not None
     sc_kinds: Counter[str] = Counter()
     sc_progs: Counter[str] = Counter()
+    sc_reasons: Counter[str] = Counter()
+    sc_reason_progs: Counter[str] = Counter()
     sc_heap: Counter[str] = Counter()
     sc_heap_progs: Counter[str] = Counter()
     missing: Counter[str] = Counter()
@@ -535,6 +553,11 @@ def build_census(
                 for k, n in sc_u.items():
                     sc_kinds[k] += n
                     sc_progs[k] += 1
+            sc_ur = st.get("sc_unresolved_reasons")
+            if sc_ur:
+                for r, n in sc_ur.items():
+                    sc_reasons[r] += n
+                    sc_reason_progs[r] += 1
             sc_h = st.get("sc_heap")
             if sc_h:
                 for k, n in sc_h.items():
@@ -577,6 +600,8 @@ def build_census(
     if has_reflect:
         census["sidecar_unresolved_by_kind"] = [
             {"kind": k, "bindings": n, "programs": sc_progs[k]} for k, n in sc_kinds.most_common()]
+        census["sidecar_unresolved_by_reason"] = [
+            {"reason": r, "bindings": n, "programs": sc_reason_progs[r]} for r, n in sc_reasons.most_common()]
         census["sidecar_heap_sourced_by_kind"] = [
             {"kind": k, "bindings": n, "programs": sc_heap_progs[k]} for k, n in sc_heap.most_common()]
         census["sidecar_missing_stages"] = {
@@ -615,6 +640,7 @@ def build_census(
     if drops:
         weighted: Counter[str] = Counter()
         wk: Counter[str] | None = Counter() if has_reflect else None
+        wr: Counter[str] | None = Counter() if has_reflect else None
         for h, n in drops.items():
             st = stages.get(h)
             if st is None:
@@ -626,8 +652,15 @@ def build_census(
                     if sc_u:
                         for k in sc_u:
                             wk[k] += n
+                if wr is not None:
+                    sc_ur = st.get("sc_unresolved_reasons")
+                    if sc_ur:
+                        for r in sc_ur:
+                            wr[r] += n
         if wk is not None:
             runtime["drops_weighted_by_sidecar_unresolved_kind"] = [{"kind": k, "draws_lost": n} for k, n in wk.most_common()]
+        if wr is not None:
+            runtime["drops_weighted_by_sidecar_unresolved_reason"] = [{"reason": r, "draws_lost": n} for r, n in wr.most_common()]
         runtime["drops_weighted_by_reason"] = [{"reason": r, "draws_lost": n} for r, n in weighted.most_common()]
         top_items = sorted(drops.items(), key=lambda kv: -kv[1])[:top]
         runtime["top_dropped_programs"] = [
@@ -667,6 +700,9 @@ def render_markdown(c: dict[str, Any]) -> str:
     if "sidecar_unresolved_by_kind" in c:
         L += ["", "## Sidecar unresolved bindings by kind", "", "| kind | bindings | programs |", "|---|---:|---:|"]
         L += [f"| {u['kind']} | {u['bindings']} | {u['programs']} |" for u in c["sidecar_unresolved_by_kind"]]
+        if c.get("sidecar_unresolved_by_reason"):
+            L += ["", "## Sidecar unresolved bindings by reason", "", "| reason | bindings | programs |", "|---|---:|---:|"]
+            L += [f"| {u['reason']} | {u['bindings']} | {u['programs']} |" for u in c["sidecar_unresolved_by_reason"]]
         L += ["", "## Sidecar heap-indexed sources (resolved to a heap, not a table slot)", "",
               "| kind:source | bindings | programs |", "|---|---:|---:|"]
         L += [f"| {u['kind']} | {u['bindings']} | {u['programs']} |" for u in c["sidecar_heap_sourced_by_kind"]]
@@ -691,6 +727,9 @@ def render_markdown(c: dict[str, Any]) -> str:
         if rt.get("drops_weighted_by_sidecar_unresolved_kind"):
             L += ["| sidecar unresolved kind | draws lost (programs with it) |", "|---|---:|"]
             L += [f"| {r['kind']} | {r['draws_lost']} |" for r in rt["drops_weighted_by_sidecar_unresolved_kind"]] + [""]
+        if rt.get("drops_weighted_by_sidecar_unresolved_reason"):
+            L += ["| sidecar unresolved reason | draws lost (programs with it) |", "|---|---:|"]
+            L += [f"| {r['reason']} | {r['draws_lost']} |" for r in rt["drops_weighted_by_sidecar_unresolved_reason"]] + [""]
         if "drops_weighted_by_reason" in rt:
             L += ["| reason | draws lost |", "|---|---:|"] + [f"| {r['reason']} | {r['draws_lost']} |" for r in rt["drops_weighted_by_reason"]] + [""]
             L += ["| program | stage | reason | draws lost |", "|---|---|---|---:|"]

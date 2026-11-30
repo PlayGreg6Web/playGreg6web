@@ -27,6 +27,7 @@ mod origin_analysis;
 mod origin_lattice;
 mod plan;
 mod types;
+mod unresolved_reason;
 mod wgsl_compact;
 mod wgsl_emit;
 

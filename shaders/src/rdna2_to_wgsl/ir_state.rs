@@ -564,6 +564,7 @@ impl IrEmitter {
                         Span::UNDEFINED,
                     );
                     cb_globals.insert(slot.key, CbvGlobalTarget::Storage { global: g });
+                    let source = plan.cbv_sources.get(&slot.key).copied();
                     emitted_bindings.push(WgslBindingInfo {
                         group: 0,
                         binding: binding_num,
@@ -573,7 +574,14 @@ impl IrEmitter {
                         storage_format: None,
                         min_binding_size_bytes: None,
                         highest_vec4_offset: None,
-                        source: plan.cbv_sources.get(&slot.key).copied(),
+                        source,
+                        unresolved_reason: if source.is_none() {
+                            plan.cbv_unresolved_reasons
+                                .get(&slot.key)
+                                .map(|r| r.as_str())
+                        } else {
+                            None
+                        },
                     });
                     uniform_promoted_to_storage += 1;
                     continue;
@@ -646,6 +654,7 @@ impl IrEmitter {
                         vec4_count: count,
                     },
                 );
+                let source = plan.cbv_sources.get(&slot.key).copied();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -655,7 +664,14 @@ impl IrEmitter {
                     storage_format: None,
                     min_binding_size_bytes: Some(byte_size),
                     highest_vec4_offset: Some(highest_vec4_offset),
-                    source: plan.cbv_sources.get(&slot.key).copied(),
+                    source,
+                    unresolved_reason: if source.is_none() {
+                        plan.cbv_unresolved_reasons
+                            .get(&slot.key)
+                            .map(|r| r.as_str())
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -820,6 +836,7 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
                 tex_globals.insert(key, (g, tex_dim, is_depth));
+                let source = key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -829,7 +846,12 @@ impl IrEmitter {
                     storage_format: None,
                     min_binding_size_bytes: None,
                     highest_vec4_offset: None,
-                    source: key.to_source(),
+                    source,
+                    unresolved_reason: if source.is_none() {
+                        plan.tex_unresolved_reasons.get(&key).map(|r| r.as_str())
+                    } else {
+                        None
+                    },
                 });
             }
             for (idx, &key) in plan.samp_slots.iter().enumerate() {
@@ -875,6 +897,7 @@ impl IrEmitter {
                     Span::UNDEFINED,
                 );
                 samp_globals.insert(key, (g, is_cmp));
+                let source = key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -888,7 +911,12 @@ impl IrEmitter {
                     storage_format: None,
                     min_binding_size_bytes: None,
                     highest_vec4_offset: None,
-                    source: key.to_source(),
+                    source,
+                    unresolved_reason: if source.is_none() {
+                        plan.samp_unresolved_reasons.get(&key).map(|r| r.as_str())
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -964,6 +992,7 @@ impl IrEmitter {
                 if plan.atomic_only_storage_keys.contains(&slot.key) {
                     atomic_only_slots.insert((0, binding_num));
                 }
+                let source = slot.key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -973,7 +1002,14 @@ impl IrEmitter {
                     storage_format: None,
                     min_binding_size_bytes: None,
                     highest_vec4_offset: None,
-                    source: slot.key.to_source(),
+                    source,
+                    unresolved_reason: if source.is_none() {
+                        plan.storage_buf_unresolved_reasons
+                            .get(&slot.key)
+                            .map(|r| r.as_str())
+                    } else {
+                        None
+                    },
                 });
             }
         }
@@ -1067,6 +1103,7 @@ impl IrEmitter {
                 if plan.bounded_only_storage_tex_keys.contains(&key) {
                     bounded_only_stex_slots.insert((0, binding_num));
                 }
+                let source = key.to_source();
                 emitted_bindings.push(WgslBindingInfo {
                     group: 0,
                     binding: binding_num,
@@ -1076,7 +1113,14 @@ impl IrEmitter {
                     storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
                     min_binding_size_bytes: None,
                     highest_vec4_offset: None,
-                    source: key.to_source(),
+                    source,
+                    unresolved_reason: if source.is_none() {
+                        plan.storage_tex_unresolved_reasons
+                            .get(&key)
+                            .map(|r| r.as_str())
+                    } else {
+                        None
+                    },
                 });
             }
         }

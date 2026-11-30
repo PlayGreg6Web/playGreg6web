@@ -1190,6 +1190,11 @@ public:
                                      std::span<const uint32_t> view_ids,
                                      std::vector<uint32_t>* retired = nullptr,
                                      std::vector<uint64_t>* evicted_key_hashes = nullptr);
+    // Global bind-group budget (#1077): evicts every cached entry whose gpu_id is in `gpu_ids`,
+    // appending each evicted entry's gpu_id to `retired` and key hash to `evicted_key_hashes`.
+    size_t evict_gpu_ids(std::span<const uint32_t> gpu_ids,
+                         std::vector<uint32_t>* retired = nullptr,
+                         std::vector<uint64_t>* evicted_key_hashes = nullptr);
     // Records every resource, view and relocation buffer id `group` references in the eviction
     // filter. Call it after anything that adds ids to a group the cache holds (the cache does it
     // for its own builds; the bridge after it fills in relocations and view ids). Ids are only

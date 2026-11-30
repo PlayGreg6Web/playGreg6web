@@ -54,6 +54,7 @@ add_library(playgta6_core STATIC
     gpu/xbox_embedded_native.cpp
     gpu/present_pacing.cpp
     gpu/texture_budget.cpp
+    gpu/bind_group_budget.cpp
     gpu/small_texture_pool.cpp
     gpu/d3d12_xs_dump.cpp
     gpu/shader_pack_index.cpp
@@ -351,6 +352,9 @@ else()
     add_executable(test_drop_table ../tests/test_drop_table.cpp)
     target_link_libraries(test_drop_table PRIVATE playgta6_core)
     add_test(NAME test_drop_table COMMAND test_drop_table)
+    add_executable(test_pipeline_draw_table ../tests/test_pipeline_draw_table.cpp)
+    target_link_libraries(test_pipeline_draw_table PRIVATE playgta6_core)
+    add_test(NAME test_pipeline_draw_table COMMAND test_pipeline_draw_table)
     add_executable(test_binding_fallbacks ../tests/test_binding_fallbacks.cpp)
     target_link_libraries(test_binding_fallbacks PRIVATE playgta6_core)
     add_test(NAME test_binding_fallbacks COMMAND test_binding_fallbacks)
@@ -413,6 +417,10 @@ else()
     target_link_libraries(test_lazy_host_access PRIVATE playgta6_core)
     add_test(NAME playgta6_lazy_host_access_tests COMMAND test_lazy_host_access)
 
+    add_executable(test_xmem_lazy_commit ../tests/test_xmem_lazy_commit.cpp)
+    target_link_libraries(test_xmem_lazy_commit PRIVATE playgta6_core)
+    add_test(NAME playgta6_xmem_lazy_commit_tests COMMAND test_xmem_lazy_commit)
+
     add_executable(test_ucrt_bridge ../tests/test_ucrt_bridge.cpp)
     target_link_libraries(test_ucrt_bridge PRIVATE playgta6_core)
     add_test(NAME playgta6_ucrt_bridge_tests COMMAND test_ucrt_bridge)
@@ -464,6 +472,9 @@ else()
     add_executable(test_texture_budget ../tests/test_texture_budget.cpp)
     target_link_libraries(test_texture_budget PRIVATE playgta6_core)
     add_test(NAME playgta6_texture_budget_tests COMMAND test_texture_budget)
+    add_executable(test_bind_group_budget ../tests/test_bind_group_budget.cpp)
+    target_link_libraries(test_bind_group_budget PRIVATE playgta6_core)
+    add_test(NAME playgta6_bind_group_budget_tests COMMAND test_bind_group_budget)
     add_executable(test_depth_twin ../tests/test_depth_twin.cpp)
     target_link_libraries(test_depth_twin PRIVATE playgta6_core)
     add_test(NAME playgta6_depth_twin_tests COMMAND test_depth_twin)

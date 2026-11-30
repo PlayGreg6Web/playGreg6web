@@ -42,6 +42,9 @@ bool read_backing(const uint8_t* src, void* dst, size_t len, bool try_lock_only 
 bool materialize_for_write(uint8_t* dst, size_t len);
 // Zeroes [dst, dst + len), skipping unmaterialized lazy pages (already logically zero).
 void zero_backing(uint8_t* dst, size_t len);
+// Returns true iff every page overlapping [p, p + len) is currently in a deferred lazy-commit
+// range and not yet materialized (guaranteed all-zero with 0 OS commit; zero-alloc fast path).
+bool is_range_unmaterialized(const uint8_t* p, size_t len);
 // Returns the mapped shared-view size starting at `at`, or 0 if not a tracked view head.
 uint64_t shared_view_size(const uint8_t* at);
 // See playgta6::os::take_written_pages (vmem.h). Windows reservations carry MEM_WRITE_WATCH and

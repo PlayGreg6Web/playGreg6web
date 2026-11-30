@@ -770,6 +770,7 @@
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
 
       // Worker-shared upload / clear / detile scratch resources.
       this._directWriteScratch = null;
@@ -1553,13 +1554,61 @@
     }
 
     /**
-     * Check whether `encoder` has a pending GPU detile or staged upload targeting `texture`.
+     * Record a batched CopyTexture / ClearTexture reference on `encoder` so subsequent direct
+     * `queue.writeTexture` calls to the same texture flush `encoder` first without causing
+     * redundant flushes between chained batched copies/clears.
+     *
+     * @param {GPUCommandEncoder|null} encoder
+     * @param {GPUTexture|null} texture
+     */
+    recordPendingEncoderCopyOrClearTexture(encoder, texture) {
+      if (!encoder || !texture || !this._pendingEncoderCopyOrClearTextures) {
+        return;
+      }
+      let set = this._pendingEncoderCopyOrClearTextures.get(encoder);
+      if (!set) {
+        set = typeof WeakSet === 'function' ? new WeakSet() : new Set();
+        this._pendingEncoderCopyOrClearTextures.set(encoder, set);
+      }
+      set.add(texture);
+    }
+
+    /**
+     * Check whether `encoder` has a pending GPU detile, staged upload, or batched copy/clear
+     * referencing `texture` (used before direct `queue.writeTexture`).
      *
      * @param {GPUCommandEncoder|null} encoder
      * @param {GPUTexture|null} texture
      * @returns {boolean}
      */
     hasPendingEncoderTextureWrite(encoder, texture) {
+      if (!encoder || !texture) {
+        return false;
+      }
+      if (this._pendingEncoderTextureWrites) {
+        const set = this._pendingEncoderTextureWrites.get(encoder);
+        if (set && set.has(texture)) {
+          return true;
+        }
+      }
+      if (this._pendingEncoderCopyOrClearTextures) {
+        const copySet = this._pendingEncoderCopyOrClearTextures.get(encoder);
+        if (copySet && copySet.has(texture)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    /**
+     * Check whether `encoder` specifically has a pending staged upload or GPU detile targeting
+     * `texture` (excludes batched copy/clear ops so copy/clear chains stay batched).
+     *
+     * @param {GPUCommandEncoder|null} encoder
+     * @param {GPUTexture|null} texture
+     * @returns {boolean}
+     */
+    hasPendingEncoderUploadOrDetile(encoder, texture) {
       if (!encoder || !texture || !this._pendingEncoderTextureWrites) {
         return false;
       }
@@ -1576,6 +1625,9 @@
       if (encoder && this._pendingEncoderTextureWrites) {
         this._pendingEncoderTextureWrites.delete(encoder);
       }
+      if (encoder && this._pendingEncoderCopyOrClearTextures) {
+        this._pendingEncoderCopyOrClearTextures.delete(encoder);
+      }
     }
 
     /**
@@ -1587,7 +1639,15 @@
      * @returns {boolean}
      */
     flushPendingUploads(host, retireStaging = true) {
+      if (
+        host._textureClearTracker &&
+        host._textureClearTracker.pendingCount > 0 &&
+        typeof host._ensurePendingEncoder === 'function'
+      ) {
+        this.encodePendingTextureClearsOnEncoder(host, null);
+      }
       if (!host._pendingEncoder) {
+        host._hasPendingBatchedCopyOrClear = false;
         return false;
       }
       const encoder = host._pendingEncoder;
@@ -1595,6 +1655,7 @@
       const hadCommands = host._hasPendingUploadCommands;
       host._hasPendingUploadCommands = false;
       host._hasPendingGpuDetile = false;
+      host._hasPendingBatchedCopyOrClear = false;
       this.clearPendingEncoderTextureWrites(encoder);
       const tpExt =
         typeof host._getTexturePacketsExtension === 'function'
@@ -2193,8 +2254,280 @@
     }
 
     /**
+     * Encode a single `PendingTextureClear` (from `TextureClearTracker`) onto `encoder` (or
+     * `host._ensurePendingEncoder()` when `encoder` is null), falling back to `queue.writeTexture`
+     * when `copyBufferToTexture` is unavailable.
+     */
+    _encodePendingClearEntry(host, encoder, textureId, pending) {
+      if (!pending || !host || !host.textures) {
+        return 0;
+      }
+      const liveTex = host.textures.get(textureId);
+      const texture =
+        liveTex && liveTex.destroyed !== true
+          ? liveTex
+          : pending.info && pending.info.texture && pending.info.texture.destroyed !== true
+            ? pending.info.texture
+            : null;
+      if (!texture) {
+        return 0;
+      }
+      const plan = pending.planZeroCopies(CLEAR_TEXTURE_ZERO_BUFFER_BYTES);
+      if (!plan || plan.copies.length === 0) {
+        return 0;
+      }
+
+      const retireFn =
+        typeof host._retireOrDestroyGpuResource === 'function'
+          ? host._retireOrDestroyGpuResource
+          : null;
+      const retireCtx = retireFn !== null ? host : null;
+
+      let targetEncoder = encoder;
+      if (
+        !targetEncoder &&
+        host.device &&
+        typeof host.device.createBuffer === 'function' &&
+        typeof host._ensurePendingEncoder === 'function'
+      ) {
+        targetEncoder = host._ensurePendingEncoder();
+      }
+
+      if (
+        targetEncoder &&
+        typeof targetEncoder.copyBufferToTexture === 'function' &&
+        host.device &&
+        typeof host.device.createBuffer === 'function'
+      ) {
+        try {
+          const zeroBuffer = this.acquireClearZeroBuffer(
+            host.device,
+            plan.maxRequiredBytes,
+            plan.widestRow,
+            retireFn,
+            retireCtx
+          );
+          if (zeroBuffer) {
+            for (let i = 0; i < plan.copies.length; i += 1) {
+              const c = plan.copies[i];
+              targetEncoder.copyBufferToTexture(
+                {
+                  buffer: zeroBuffer,
+                  offset: 0,
+                  bytesPerRow: c.bytesPerRow,
+                  rowsPerImage: c.rowsPerImage,
+                },
+                {
+                  texture,
+                  mipLevel: c.mip,
+                  origin: { x: 0, y: c.y, z: c.z },
+                  aspect: 'all',
+                },
+                {
+                  width: c.width,
+                  height: c.height,
+                  depthOrArrayLayers: c.depth,
+                }
+              );
+            }
+            if (targetEncoder === host._pendingEncoder) {
+              host._hasPendingUploadCommands = true;
+              host._hasPendingBatchedCopyOrClear = true;
+              this.recordPendingEncoderCopyOrClearTexture(targetEncoder, texture);
+            }
+            host._clearTextureStats.copyClears += 1;
+            host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;
+            host._clearTextureStats.copies += plan.copies.length;
+            return plan.copies.length;
+          }
+        } catch (err) {
+          if (!host.device.queue || typeof host.device.queue.writeTexture !== 'function') {
+            host._clearTextureStats.invalid += 1;
+            if (typeof host._recordOpValidationError === 'function') {
+              host._recordOpValidationError(
+                'ClearTexture',
+                `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`
+              );
+            }
+            return 0;
+          }
+        }
+      }
+
+      if (host.device && host.device.queue && typeof host.device.queue.writeTexture === 'function') {
+        try {
+          const zeroScratch = this.acquireClearZeroScratch(plan.maxRequiredBytes, plan.widestRow);
+          for (let i = 0; i < plan.copies.length; i += 1) {
+            const c = plan.copies[i];
+            const data =
+              zeroScratch.byteLength === c.copyBytes
+                ? zeroScratch
+                : zeroScratch.subarray(0, c.copyBytes);
+            host.device.queue.writeTexture(
+              {
+                texture,
+                mipLevel: c.mip,
+                origin: { x: 0, y: c.y, z: c.z },
+                aspect: 'all',
+              },
+              data,
+              {
+                offset: 0,
+                bytesPerRow: c.bytesPerRow,
+                rowsPerImage: c.rowsPerImage,
+              },
+              {
+                width: c.width,
+                height: c.height,
+                depthOrArrayLayers: c.depth,
+              }
+            );
+          }
+          host._clearTextureStats.writeTextureClears += 1;
+          host._clearTextureStats.copies += plan.copies.length;
+          return plan.copies.length;
+        } catch (err) {
+          host._clearTextureStats.invalid += 1;
+          if (typeof host._recordOpValidationError === 'function') {
+            host._recordOpValidationError(
+              'ClearTexture',
+              `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`
+            );
+          }
+          return 0;
+        }
+      }
+
+      return 0;
+    }
+
+    /**
+     * Drain deferred pending clears from `host._textureClearTracker` and encode them onto
+     * `encoder` (or `host._ensurePendingEncoder()` when `encoder` is null).
+     * When `onlyIds` (a single numeric ID or array of IDs) is supplied, drains only those IDs.
+     */
+    encodePendingTextureClearsOnEncoder(host, encoder = null, onlyIds = null) {
+      const tracker = host && host._textureClearTracker;
+      if (!tracker || tracker.pendingCount === 0) {
+        return 0;
+      }
+      let encodedCount = 0;
+      if (typeof onlyIds === 'number') {
+        const pending = tracker.takePendingClear(onlyIds);
+        if (pending && this._encodePendingClearEntry(host, encoder, onlyIds, pending) > 0) {
+          encodedCount += 1;
+        }
+        return encodedCount;
+      }
+      if (Array.isArray(onlyIds)) {
+        for (let i = 0; i < onlyIds.length; i += 1) {
+          const id = onlyIds[i];
+          const pending = tracker.takePendingClear(id);
+          if (pending && this._encodePendingClearEntry(host, encoder, id, pending) > 0) {
+            encodedCount += 1;
+          }
+        }
+        return encodedCount;
+      }
+      tracker.drainPendingClears((textureId, pending) => {
+        if (this._encodePendingClearEntry(host, encoder, textureId, pending) > 0) {
+          encodedCount += 1;
+        }
+      });
+      return encodedCount;
+    }
+
+    /**
+     * Encode an immediate render-pass or copyBufferToTexture clear onto an existing `encoder`.
+     * Used both for `_pendingEncoder` batching and for queued pass-command clears.
+     */
+    _encodeClearOnEncoder(host, encoder, textureId, info, canRenderPassClear, plan) {
+      const { texture, depthOrArrayLayers, mipLevelCount } = info;
+      if (canRenderPassClear && encoder && typeof encoder.beginRenderPass === 'function') {
+        for (let mip = 0; mip < mipLevelCount; mip += 1) {
+          for (let layer = 0; layer < depthOrArrayLayers; layer += 1) {
+            const view = texture.createView({
+              dimension: '2d',
+              baseMipLevel: mip,
+              mipLevelCount: 1,
+              baseArrayLayer: layer,
+              arrayLayerCount: 1,
+            });
+            const pass = encoder.beginRenderPass({
+              colorAttachments: [
+                {
+                  view,
+                  loadOp: 'clear',
+                  storeOp: 'store',
+                  clearValue: CLEAR_TEXTURE_ZERO_COLOR,
+                },
+              ],
+            });
+            pass.end();
+          }
+        }
+        return { mode: 'renderPass', count: mipLevelCount * depthOrArrayLayers };
+      }
+
+      if (
+        plan &&
+        plan.copies.length > 0 &&
+        encoder &&
+        typeof encoder.copyBufferToTexture === 'function' &&
+        host.device &&
+        typeof host.device.createBuffer === 'function'
+      ) {
+        const retireFn =
+          typeof host._retireOrDestroyGpuResource === 'function'
+            ? host._retireOrDestroyGpuResource
+            : null;
+        const retireCtx = retireFn !== null ? host : null;
+        const zeroBuffer = this.acquireClearZeroBuffer(
+          host.device,
+          plan.maxRequiredBytes,
+          plan.widestRow,
+          retireFn,
+          retireCtx
+        );
+        if (zeroBuffer) {
+          for (let i = 0; i < plan.copies.length; i += 1) {
+            const c = plan.copies[i];
+            encoder.copyBufferToTexture(
+              {
+                buffer: zeroBuffer,
+                offset: 0,
+                bytesPerRow: c.bytesPerRow,
+                rowsPerImage: c.rowsPerImage,
+              },
+              {
+                texture,
+                mipLevel: c.mip,
+                origin: { x: 0, y: c.y, z: c.z },
+                aspect: 'all',
+              },
+              {
+                width: c.width,
+                height: c.height,
+                depthOrArrayLayers: c.depth,
+              }
+            );
+          }
+          return { mode: 'copyBufferToTexture', count: plan.copies.length };
+        }
+      }
+      return null;
+    }
+
+    /**
      * Execute ClearTexture (opcode 63): zero every mip level and layer/slice of `textureId`
      * via render-pass clear, zero-buffer `copyBufferToTexture`, or zero-scratch `writeTexture`.
+     *
+     * #2530 + clear_model.h parity:
+     * - Skips clean (freshly created / already zero-cleared) non-RT/non-storage textures completely.
+     * - Defers COPY_DST clears when `_passCommands.length === 0` so a full-subresource WriteTexture
+     *   elides the pending clear, and batches remaining clears onto `_pendingEncoder` (or into
+     *   `_passCommands` when pass commands are already queued) instead of submitting a standalone
+     *   CommandEncoder per texture.
      */
     clearTextureById(host, textureId, extMeta = null) {
       const info = this.resolveClearTextureInfo(host, textureId, extMeta);
@@ -2263,40 +2596,238 @@
         };
       }
 
-      if (host._pendingEncoder && host._hasPendingUploadCommands) {
-        host._flushPendingUploads(false);
+      const tracker = host._textureClearTracker || null;
+      const hasPassCommands = Array.isArray(host._passCommands) && host._passCommands.length > 0;
+      const canBatchOnPendingEncoder = typeof host._ensurePendingEncoder === 'function';
+      const clearGeom = {
+        width,
+        height,
+        depthOrArrayLayers,
+        mipLevelCount,
+        dimension,
+        usage,
+        blockW,
+        blockH,
+        blockBytes,
+        info,
+      };
+
+      // Selective flush: only flush _pendingEncoder if THIS texture has a pending staged upload
+      // or GPU detile on _pendingEncoder (never flush for unrelated textures).
+      const flushIfThisTextureHasPendingUpload = () => {
+        if (!host._pendingEncoder || !host._hasPendingUploadCommands) {
+          return;
+        }
+        const hasPendingThisTex =
+          this.hasPendingEncoderUploadOrDetile(host._pendingEncoder, texture) ||
+          Boolean(
+            host._resourceOps &&
+              typeof host._resourceOps.hasPendingEncoderUploadOrDetile === 'function' &&
+              host._resourceOps.hasPendingEncoderUploadOrDetile(host, host._pendingEncoder, texture)
+          );
+        if (hasPendingThisTex && typeof host._flushPendingUploads === 'function') {
+          host._flushPendingUploads(false);
+        }
+      };
+
+      // Non-render-pass COPY_DST path with TextureClearTracker & no open pass commands:
+      // skip clean textures immediately, or record as deferred pending clear so full-subresource
+      // WriteTexture packets elide it and remaining clears batch onto _pendingEncoder.
+      if (
+        !canRenderPassClear &&
+        !hasPassCommands &&
+        canBatchOnPendingEncoder &&
+        tracker &&
+        typeof tracker.scheduleClear === 'function' &&
+        host.device &&
+        host.device.queue &&
+        (typeof host.device.createBuffer === 'function' ||
+          typeof host.device.queue.writeTexture === 'function')
+      ) {
+        const scheduled = tracker.scheduleClear(textureId, clearGeom);
+        if (scheduled.skipped) {
+          host._clearTextureStats.skippedClean = (host._clearTextureStats.skippedClean || 0) + 1;
+          host._clearTextureStats.bytesSkipped =
+            (host._clearTextureStats.bytesSkipped || 0) + (scheduled.bytesSkipped || 0);
+          return {
+            status: 'cleared',
+            mode: 'skippedClean',
+            skippedClean: true,
+            copies: 0,
+          };
+        }
+        // Flush any earlier staged upload/detile to THIS texture BEFORE the deferred clear lands
+        // (preserving exact WriteTexture -> ClearTexture ordering).
+        // Temporarily hold pending clear out of flushPendingUploads so flush submits ONLY prior work.
+        if (host._pendingEncoder && host._hasPendingUploadCommands) {
+          const hasPendingThisTex =
+            this.hasPendingEncoderUploadOrDetile(host._pendingEncoder, texture) ||
+            Boolean(
+              host._resourceOps &&
+                typeof host._resourceOps.hasPendingEncoderUploadOrDetile === 'function' &&
+                host._resourceOps.hasPendingEncoderUploadOrDetile(host, host._pendingEncoder, texture)
+            );
+          if (hasPendingThisTex && typeof host._flushPendingUploads === 'function') {
+            const savedPending = tracker.takePendingClear(textureId);
+            host._flushPendingUploads(false);
+            if (savedPending && tracker._pendingClears) {
+              tracker._pendingClears.set(textureId, savedPending);
+            }
+          }
+        }
+        host._clearTextureStats.cleared += 1;
+        host._clearTextureStats.deferredClears = (host._clearTextureStats.deferredClears || 0) + 1;
+        return {
+          status: 'cleared',
+          mode: 'deferred',
+          deferred: true,
+        };
+      }
+
+      // Evaluate clean-skip for render-pass / queued-pass / direct clear paths.
+      if (tracker && typeof tracker.evaluateClear === 'function') {
+        const evalRes = tracker.evaluateClear(textureId, clearGeom);
+        if (evalRes.skipped) {
+          host._clearTextureStats.skippedClean = (host._clearTextureStats.skippedClean || 0) + 1;
+          host._clearTextureStats.bytesSkipped =
+            (host._clearTextureStats.bytesSkipped || 0) + (evalRes.bytesSkipped || 0);
+          return {
+            status: 'cleared',
+            mode: 'skippedClean',
+            skippedClean: true,
+            copies: 0,
+          };
+        }
+        if (typeof tracker.takePendingClear === 'function') {
+          tracker.takePendingClear(textureId);
+        }
+      }
+
+      flushIfThisTextureHasPendingUpload();
+
+      // If pass commands are already queued in this frame, enqueue the clear into `_passCommands`
+      // in exact stream order (ending any active render/compute pass before clearing).
+      if (hasPassCommands) {
+        const plan = canRenderPassClear
+          ? null
+          : planClearTextureCopies(
+              {
+                width,
+                height,
+                depthOrArrayLayers,
+                mipLevelCount,
+                dimension,
+                blockW,
+                blockH,
+                blockBytes,
+              },
+              CLEAR_TEXTURE_ZERO_BUFFER_BYTES
+            );
+        if (!canRenderPassClear && plan && plan.copies.length === 0) {
+          host._clearTextureStats.cleared += 1;
+          return { status: 'cleared', mode: 'noop', copies: 0 };
+        }
+        if (
+          host._resourceOps &&
+          typeof host._resourceOps.recordQueuedCopyTexture === 'function'
+        ) {
+          host._resourceOps.recordQueuedCopyTexture(texture);
+        }
+        const stagingSelf = this;
+        host._passCommands.push({
+          type: 'clearTexture',
+          textureId,
+          _wgpuMeta: { kind: 'ClearTexture' },
+          run: (pc) => {
+            if (pc && typeof pc.endPass === 'function') {
+              pc.endPass();
+            }
+            const enc = pc ? pc.encoder : null;
+            try {
+              const res = stagingSelf._encodeClearOnEncoder(
+                host,
+                enc,
+                textureId,
+                info,
+                canRenderPassClear,
+                plan
+              );
+              if (!res && hasCopyDst && plan && plan.copies.length > 0 && host.device && host.device.queue && typeof host.device.queue.writeTexture === 'function') {
+                const zeroScratch = stagingSelf.acquireClearZeroScratch(plan.maxRequiredBytes, plan.widestRow);
+                for (let i = 0; i < plan.copies.length; i += 1) {
+                  const c = plan.copies[i];
+                  const data =
+                    zeroScratch.byteLength === c.copyBytes
+                      ? zeroScratch
+                      : zeroScratch.subarray(0, c.copyBytes);
+                  host.device.queue.writeTexture(
+                    { texture, mipLevel: c.mip, origin: { x: 0, y: c.y, z: c.z }, aspect: 'all' },
+                    data,
+                    { offset: 0, bytesPerRow: c.bytesPerRow, rowsPerImage: c.rowsPerImage },
+                    { width: c.width, height: c.height, depthOrArrayLayers: c.depth }
+                  );
+                }
+              }
+            } catch (err) {
+              if (typeof host._recordOpValidationError === 'function') {
+                host._recordOpValidationError(
+                  'ClearTexture',
+                  `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`
+                );
+              }
+            }
+          },
+        });
+        host._clearTextureStats.cleared += 1;
+        host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;
+        if (canRenderPassClear) {
+          host._clearTextureStats.renderPassClears += 1;
+          host._clearTextureStats.copies += mipLevelCount * depthOrArrayLayers;
+          return {
+            status: 'cleared',
+            mode: 'renderPass',
+            queued: true,
+            subresources: mipLevelCount * depthOrArrayLayers,
+          };
+        }
+        host._clearTextureStats.copyClears += 1;
+        host._clearTextureStats.copies += plan ? plan.copies.length : 0;
+        return {
+          status: 'cleared',
+          mode: 'copyBufferToTexture',
+          queued: true,
+          copies: plan ? plan.copies.length : 0,
+        };
       }
 
       if (canRenderPassClear) {
         try {
+          if (canBatchOnPendingEncoder) {
+            const encoder = host._ensurePendingEncoder();
+            if (encoder && typeof encoder.beginRenderPass === 'function') {
+              this._encodeClearOnEncoder(host, encoder, textureId, info, true, null);
+              host._hasPendingUploadCommands = true;
+              host._hasPendingBatchedCopyOrClear = true;
+              this.recordPendingEncoderCopyOrClearTexture(encoder, texture);
+              host._clearTextureStats.cleared += 1;
+              host._clearTextureStats.renderPassClears += 1;
+              host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;
+              host._clearTextureStats.copies += mipLevelCount * depthOrArrayLayers;
+              return {
+                status: 'cleared',
+                mode: 'renderPass',
+                batched: true,
+                subresources: mipLevelCount * depthOrArrayLayers,
+              };
+            }
+          }
           const encoder = host.device.createCommandEncoder();
           if (
             encoder &&
             typeof encoder.beginRenderPass === 'function' &&
             typeof encoder.finish === 'function'
           ) {
-            for (let mip = 0; mip < mipLevelCount; mip += 1) {
-              for (let layer = 0; layer < depthOrArrayLayers; layer += 1) {
-                const view = texture.createView({
-                  dimension: '2d',
-                  baseMipLevel: mip,
-                  mipLevelCount: 1,
-                  baseArrayLayer: layer,
-                  arrayLayerCount: 1,
-                });
-                const pass = encoder.beginRenderPass({
-                  colorAttachments: [
-                    {
-                      view,
-                      loadOp: 'clear',
-                      storeOp: 'store',
-                      clearValue: CLEAR_TEXTURE_ZERO_COLOR,
-                    },
-                  ],
-                });
-                pass.end();
-              }
-            }
+            this._encodeClearOnEncoder(host, encoder, textureId, info, true, null);
             host.device.queue.submit([encoder.finish()]);
             host._clearTextureStats.cleared += 1;
             host._clearTextureStats.renderPassClears += 1;
@@ -2350,61 +2881,93 @@
         host.device.queue &&
         typeof host.device.queue.submit === 'function'
       ) {
-        let encoder = null;
-        try {
-          encoder = host.device.createCommandEncoder();
-        } catch (_) {
-          encoder = null;
-        }
-        if (
-          encoder &&
-          typeof encoder.copyBufferToTexture === 'function' &&
-          typeof encoder.finish === 'function'
-        ) {
-          try {
-            const zeroBuffer = this.acquireClearZeroBuffer(
-              host.device,
-              plan.maxRequiredBytes,
-              plan.widestRow,
-              retireFn,
-              retireCtx
-            );
-            if (zeroBuffer) {
-              for (let i = 0; i < plan.copies.length; i += 1) {
-                const c = plan.copies[i];
-                encoder.copyBufferToTexture(
-                  {
-                    buffer: zeroBuffer,
-                    offset: 0,
-                    bytesPerRow: c.bytesPerRow,
-                    rowsPerImage: c.rowsPerImage,
-                  },
-                  {
-                    texture,
-                    mipLevel: c.mip,
-                    origin: { x: 0, y: c.y, z: c.z },
-                    aspect: 'all',
-                  },
-                  {
-                    width: c.width,
-                    height: c.height,
-                    depthOrArrayLayers: c.depth,
-                  }
-                );
+        if (canBatchOnPendingEncoder) {
+          const encoder = host._ensurePendingEncoder();
+          if (encoder && typeof encoder.copyBufferToTexture === 'function') {
+            try {
+              const res = this._encodeClearOnEncoder(host, encoder, textureId, info, false, plan);
+              if (res) {
+                host._hasPendingUploadCommands = true;
+                host._hasPendingBatchedCopyOrClear = true;
+                this.recordPendingEncoderCopyOrClearTexture(encoder, texture);
+                host._clearTextureStats.cleared += 1;
+                host._clearTextureStats.copyClears += 1;
+                host._clearTextureStats.batchedClears = (host._clearTextureStats.batchedClears || 0) + 1;
+                host._clearTextureStats.copies += plan.copies.length;
+                return {
+                  status: 'cleared',
+                  mode: 'copyBufferToTexture',
+                  batched: true,
+                  copies: plan.copies.length,
+                };
               }
-              host.device.queue.submit([encoder.finish()]);
-              host._clearTextureStats.cleared += 1;
-              host._clearTextureStats.copyClears += 1;
-              host._clearTextureStats.copies += plan.copies.length;
-              return { status: 'cleared', mode: 'copyBufferToTexture', copies: plan.copies.length };
+            } catch (err) {
+              if (!host.device.queue || typeof host.device.queue.writeTexture !== 'function') {
+                host._clearTextureStats.invalid += 1;
+                return {
+                  status: 'invalid',
+                  error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
+                };
+              }
             }
-          } catch (err) {
-            if (!host.device.queue || typeof host.device.queue.writeTexture !== 'function') {
-              host._clearTextureStats.invalid += 1;
-              return {
-                status: 'invalid',
-                error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
-              };
+          }
+        } else {
+          let encoder = null;
+          try {
+            encoder = host.device.createCommandEncoder();
+          } catch (_) {
+            encoder = null;
+          }
+          if (
+            encoder &&
+            typeof encoder.copyBufferToTexture === 'function' &&
+            typeof encoder.finish === 'function'
+          ) {
+            try {
+              const zeroBuffer = this.acquireClearZeroBuffer(
+                host.device,
+                plan.maxRequiredBytes,
+                plan.widestRow,
+                retireFn,
+                retireCtx
+              );
+              if (zeroBuffer) {
+                for (let i = 0; i < plan.copies.length; i += 1) {
+                  const c = plan.copies[i];
+                  encoder.copyBufferToTexture(
+                    {
+                      buffer: zeroBuffer,
+                      offset: 0,
+                      bytesPerRow: c.bytesPerRow,
+                      rowsPerImage: c.rowsPerImage,
+                    },
+                    {
+                      texture,
+                      mipLevel: c.mip,
+                      origin: { x: 0, y: c.y, z: c.z },
+                      aspect: 'all',
+                    },
+                    {
+                      width: c.width,
+                      height: c.height,
+                      depthOrArrayLayers: c.depth,
+                    }
+                  );
+                }
+                host.device.queue.submit([encoder.finish()]);
+                host._clearTextureStats.cleared += 1;
+                host._clearTextureStats.copyClears += 1;
+                host._clearTextureStats.copies += plan.copies.length;
+                return { status: 'cleared', mode: 'copyBufferToTexture', copies: plan.copies.length };
+              }
+            } catch (err) {
+              if (!host.device.queue || typeof host.device.queue.writeTexture !== 'function') {
+                host._clearTextureStats.invalid += 1;
+                return {
+                  status: 'invalid',
+                  error: `ClearTexture ${textureId}: ${String(err && err.message ? err.message : err)}`,
+                };
+              }
             }
           }
         }
@@ -2540,6 +3103,7 @@
       this._sharedWriteBufferQueue = null;
       this._sharedWriteBufferSupported = null;
       this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
+      this._pendingEncoderCopyOrClearTextures = typeof WeakMap === 'function' ? new WeakMap() : null;
     }
 
     /**

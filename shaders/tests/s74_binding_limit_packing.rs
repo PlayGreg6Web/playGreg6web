@@ -518,6 +518,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: 0,
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -533,6 +534,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: None,
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -547,6 +549,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: 64,
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -558,6 +561,7 @@ fn main() {
             min_binding_size_bytes: None,
             highest_vec4_offset: None,
             source: Some(WgslBindingSource::CbvIndexedResourceHeap(heap_zero)),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -569,6 +573,7 @@ fn main() {
             min_binding_size_bytes: None,
             highest_vec4_offset: None,
             source: Some(WgslBindingSource::CbvIndexedResourceHeap(heap_pow2)),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -580,6 +585,7 @@ fn main() {
             min_binding_size_bytes: None,
             highest_vec4_offset: None,
             source: None,
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -591,6 +597,7 @@ fn main() {
             min_binding_size_bytes: None,
             highest_vec4_offset: None,
             source: None,
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -605,6 +612,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: 128,
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -619,6 +627,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: 128,
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -632,6 +641,7 @@ fn main() {
             source: Some(WgslBindingSource::InlineSampler {
                 sdwords: [1, 2, 3, 4],
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -645,6 +655,7 @@ fn main() {
             source: Some(WgslBindingSource::InlineSampler {
                 sdwords: [1, 2, 3, 4],
             }),
+            unresolved_reason: None,
         },
         WgslBindingInfo {
             group: 0,
@@ -659,6 +670,7 @@ fn main() {
                 user_sgpr: 4,
                 table_byte_offset: 256,
             }),
+            unresolved_reason: None,
         },
     ];
 
@@ -918,6 +930,7 @@ fn s74_per_stage_d3d12_limit_audit_covers_all_five_resource_kinds_and_runtime_gr
                 user_sgpr: 4,
                 table_byte_offset: i * 32,
             }),
+            unresolved_reason: None,
         })
         .collect();
     let rt_ok = StageBindingLimitAudit::audit_wgsl_bindings(&ten_sbufs, true, false, d3d12);

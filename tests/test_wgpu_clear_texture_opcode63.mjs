@@ -428,7 +428,7 @@ test('ClearTexture clears non-RENDER_ATTACHMENT 2D RGBA8 with mips + array layer
   // 1) copyBufferToTexture path with reusable zero GPUBuffer.
   {
     const mock = createMockWebGpu({ supportCopyBufferToTexture: true });
-    const proc = new WgpuCommandProcessor(mock.device, mock.ctx);
+    const proc = new WgpuCommandProcessor(mock.device, mock.ctx, { skipCleanTextureClears: false });
 
     const stream = new StreamBuilder()
       .createTexture(
@@ -473,7 +473,7 @@ test('ClearTexture clears non-RENDER_ATTACHMENT 2D RGBA8 with mips + array layer
   // 2) queue.writeTexture fallback when encoder.copyBufferToTexture is unavailable.
   {
     const mock = createMockWebGpu({ supportCopyBufferToTexture: false });
-    const proc = new WgpuCommandProcessor(mock.device, mock.ctx);
+    const proc = new WgpuCommandProcessor(mock.device, mock.ctx, { skipCleanTextureClears: false });
 
     const stream = new StreamBuilder()
       .createTexture(
@@ -542,7 +542,7 @@ test('ClearTexture clears BC7 block-compressed texture with 4x4 block rounding a
     features: ['texture-compression-bc'],
     supportCopyBufferToTexture: true,
   });
-  const proc = new WgpuCommandProcessor(mock.device, mock.ctx);
+  const proc = new WgpuCommandProcessor(mock.device, mock.ctx, { skipCleanTextureClears: false });
   installRenderStatePackets(proc);
 
   const stream = new StreamBuilder()
@@ -759,7 +759,7 @@ test('ClearTexture chunks large textures into bounded <= 4 MiB slices and reuses
 
   // Verify destroy() cleans up the cached zero GPUBuffer and scratch Uint8Array.
   const mock = createMockWebGpu({ supportCopyBufferToTexture: true });
-  const proc = new WgpuCommandProcessor(mock.device, mock.ctx);
+  const proc = new WgpuCommandProcessor(mock.device, mock.ctx, { skipCleanTextureClears: false });
   proc.executeCommandBuffer(
     new StreamBuilder()
       .createTexture(80, 16, 16, 1, 1, TEXTURE_FORMAT.RGBA8_UNORM, TEXTURE_USAGE.COPY_DST)

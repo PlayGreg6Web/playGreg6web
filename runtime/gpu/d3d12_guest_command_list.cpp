@@ -1374,6 +1374,7 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
         // The group is single-use (one per copy): the executor resolved it at SetBindGroup2, so
         // destroying it now frees the Dawn bind group and prunes its journaled create packet.
         enc.destroy_resource(group_id);
+        dev.state_bridge().bind_group_budget().record_copy_destroyed();
         return true;
     }
 
@@ -1390,6 +1391,7 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
     uint32_t group_layout_id = 0;
     uint32_t pipeline_id = 0;
     uint32_t params_buf_id = 0;
+    bool transient_params_buf = false;
     CommandEncoder setup;
     {
         std::lock_guard<std::mutex> lock(g_tex_copy_cache_mutex);
@@ -1466,6 +1468,8 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
                 setup.write_buffer(params_buf_id, 0, words, sizeof(words));
                 if (cache.params_buffers.size() < 256u) {
                     cache.params_buffers.emplace(pk, params_buf_id);
+                } else {
+                    transient_params_buf = true;
                 }
             }
         }
@@ -1523,6 +1527,11 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
     const uint32_t gz = plan.is_3d ? (spec.depth + 3u) / 4u : 1u;
     enc.dispatch_compute(gx, gy, gz);
     enc.destroy_resource(group_id);  // single-use group (see the render path)
+    dev.state_bridge().bind_group_budget().record_copy_destroyed();
+    if (transient_params_buf && params_buf_id != 0) {
+        dev.state_bridge().note_encoder_resource_used(enc, params_buf_id);
+        dev.state_bridge().defer_destroy_resource(params_buf_id);
+    }
     return true;
 }
 

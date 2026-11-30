@@ -2306,6 +2306,9 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
     }
 
     xbox::PresentColorBlitCache& c = device->frame_pacer().present_color_cache();
+    std::vector<uint32_t> retired_groups;
+    uint64_t reused_groups = 0;
+    {
     std::lock_guard<std::mutex> lock(c.mutex);
 
     if (c.vs == 0) {
@@ -2428,7 +2431,11 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
             auto& entry = c.groups[key];
             if (entry.group_id == 0 || entry.width != plane.width || entry.height != plane.height ||
                 entry.dxgi_format != plane.dxgi_format) {
+                if (entry.group_id != 0) {
+                    retired_groups.push_back(entry.group_id);
+                }
                 entry.group_id = device->allocate_id();
+                entry.texture_id = plane.texture_id;
                 entry.width = plane.width;
                 entry.height = plane.height;
                 entry.dxgi_format = plane.dxgi_format;
@@ -2453,6 +2460,8 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
                 g.layout_id = c.rect_group_layout;
                 g.entry_count = 3;
                 enc.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+            } else {
+                ++reused_groups;
             }
             return entry.group_id;
         }
@@ -2460,7 +2469,11 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
         auto& entry = c.groups[key];
         if (entry.group_id == 0 || entry.width != plane.width || entry.height != plane.height ||
             entry.dxgi_format != plane.dxgi_format) {
+            if (entry.group_id != 0) {
+                retired_groups.push_back(entry.group_id);
+            }
             entry.group_id = device->allocate_id();
+            entry.texture_id = plane.texture_id;
             entry.width = plane.width;
             entry.height = plane.height;
             entry.dxgi_format = plane.dxgi_format;
@@ -2480,6 +2493,8 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
             g.layout_id = c.group_layout;
             g.entry_count = 2;
             enc.emit_packet(GpuOpcode::CreateBindGroup2, &g, sizeof(g), e, sizeof(e));
+        } else {
+            ++reused_groups;
         }
         return entry.group_id;
     };
@@ -2498,6 +2513,21 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
         const bool opaque_alpha = plane.plan.opaque_alpha || !blended;
         const uint32_t pipeline = pipeline_for(plane.plan.transfer, opaque_alpha, blended, plane.has_sub_rect);
         draws.emplace_back(pipeline, group_for(plane, k));
+    }
+
+    // Prune bind groups whose plane textures have been destroyed so the cache stays bounded (#1077).
+    if (c.groups.size() > 16) {
+        for (auto it = c.groups.begin(); it != c.groups.end();) {
+            bridge::TextureInfo info;
+            if (it->second.texture_id == 0 || !device->state_bridge().texture_info(it->second.texture_id, &info)) {
+                if (it->second.group_id != 0) {
+                    retired_groups.push_back(it->second.group_id);
+                }
+                it = c.groups.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
 
     GpuBeginRenderPassPayload pass{};
@@ -2520,6 +2550,16 @@ uint32_t emit_color_managed_present_planes(Device* device, std::span<const Prepa
         enc.draw(3);
     }
     enc.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+    }
+    if (reused_groups != 0) {
+        device->state_bridge().bind_group_budget().record_copy_reused(reused_groups);
+    }
+    if (!retired_groups.empty()) {
+        device->state_bridge().bind_group_budget().record_copy_destroyed(retired_groups.size());
+        for (const uint32_t old_id : retired_groups) {
+            device->state_bridge().defer_destroy_resource(old_id);
+        }
+    }
     return static_cast<uint32_t>(order.size());
 }
 
