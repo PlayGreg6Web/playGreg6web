@@ -10271,6 +10271,116 @@ void test_native_flush_page_index() {
     dg::set_flush_mode(dg::FlushMode::Index);
 }
 
+// Relocated storage ranges written and bound (relocate_storage_buffer hits, plus misses placing new
+// ranges) on another thread while indexed flushes run: the flush takes the ranges' write tracking and
+// hashes them without storage_relocation_mutex_, yet every write still reaches its home. A shadow of
+// each home rebuilt from the flushes' uploads ends up equal to the guest bytes.
+void test_storage_flush_concurrent_relocate() {
+    constexpr uint64_t k64K = 64ull << 10;
+    constexpr size_t kRanges = 64, kSize = 256, kStride = 1024;
+    playgta6::os::set_write_tracking(true);
+    dg::set_flush_mode(dg::FlushMode::Index);
+    Fixture fx;
+    Scene scene(fx);
+    dg::Device* dev = host_device(scene.device);
+    const uint64_t mem = com::guest_alloc(4 * k64K);
+    CHECK(mem != 0);
+    std::vector<uint64_t> vas(kRanges);
+    std::vector<std::pair<uint32_t, uint64_t>> homes(kRanges);
+    std::vector<std::vector<uint8_t>> shadow(kRanges);
+    for (size_t i = 0; i < kRanges; ++i) {
+        vas[i] = mem + i * kStride + 0x40;
+        std::vector<uint8_t> bytes(kSize);
+        for (size_t k = 0; k < kSize; ++k) {
+            bytes[k] = static_cast<uint8_t>(i * 7u + k);
+        }
+        CHECK(com::write_guest(vas[i], bytes.data(), bytes.size()));
+        CHECK(dev->relocate_storage_buffer(vas[i], kSize, &homes[i].first, &homes[i].second, false));
+        shadow[i] = bytes;  // uploaded when placed
+    }
+    for (size_t i = 0; i < kRanges; ++i) {
+        for (size_t j = i + 1; j < kRanges; ++j) {
+            CHECK(homes[i] != homes[j]);
+        }
+    }
+    dev->submit(gpu::CommandEncoder{});
+    const uint64_t misses0 = dg::work_total(dg::Work::FlushCrosscheckMisses);
+    auto flush = [&] {
+        gpu::CommandEncoder enc;
+        dev->begin_submission();
+        dev->flush_cpu_buffers(enc);
+        dev->end_submission();
+        size_t off = 0;
+        while (off + sizeof(GpuPacketHeader) <= enc.size()) {
+            GpuPacketHeader h{};
+            std::memcpy(&h, enc.data() + off, sizeof(h));
+            off += sizeof(h);
+            if (static_cast<GpuOpcode>(h.opcode) == GpuOpcode::WriteBuffer) {
+                GpuWriteBufferPayload w{};
+                std::memcpy(&w, enc.data() + off, sizeof(w));
+                for (size_t i = 0; i < kRanges; ++i) {
+                    if (w.id == homes[i].first && w.dst_offset == homes[i].second && w.data_len >= kSize) {
+                        const uint8_t* data = enc.data() + off + sizeof(w);
+                        shadow[i].assign(data, data + kSize);
+                    }
+                }
+            }
+            off += h.payload_bytes;
+        }
+    };
+    flush();  // index
+    flush();  // prime
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> hits{0}, hit_ns{0}, hit_max_ns{0};
+    std::thread writer([&] {
+        uint32_t rng = 12345;
+        size_t extra = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            rng = rng * 1664525u + 1013904223u;
+            const size_t i = (rng >> 8) % kRanges;
+            const uint32_t value = rng;
+            CHECK(com::write_guest(vas[i] + ((rng >> 4) % (kSize / 4)) * 4, value));
+            uint32_t id = 0;
+            uint64_t offset = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            CHECK(dev->relocate_storage_buffer(vas[i], kSize, &id, &offset, false));
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+            CHECK(id == homes[i].first && offset == homes[i].second);
+            hits.fetch_add(1, std::memory_order_relaxed);
+            hit_ns.fetch_add(ns, std::memory_order_relaxed);
+            if (ns > hit_max_ns.load(std::memory_order_relaxed)) {
+                hit_max_ns.store(ns, std::memory_order_relaxed);
+            }
+            if ((rng & 63u) == 0 && extra < 128) {
+                // A miss: a new range in the last 64 KiB places a home while flushes run.
+                CHECK(dev->relocate_storage_buffer(mem + 3 * k64K + (extra++) * 384 + 0x20, 200, &id, &offset, false));
+            }
+        }
+    });
+    // At least 400 flushes, and long enough for the writer to bind ranges between them.
+    for (int n = 0; n < 400 || (hits.load() < 400 && n < 100000); ++n) {
+        flush();
+    }
+    stop.store(true);
+    writer.join();
+    flush();  // a write racing the last concurrent flush is reported to this one
+    flush();
+    for (size_t i = 0; i < kRanges; ++i) {
+        std::vector<uint8_t> live(kSize);
+        CHECK(com::read_guest(vas[i], live.data(), live.size()));
+        CHECK(shadow[i] == live);
+    }
+    CHECK(dg::work_total(dg::Work::FlushCrosscheckMisses) == misses0);
+    CHECK(hits.load() != 0);
+    std::printf("storage flush vs relocate: %llu hits, mean %.2f us, max %.1f us\n",
+                static_cast<unsigned long long>(hits.load()),
+                hits.load() != 0 ? static_cast<double>(hit_ns.load()) / static_cast<double>(hits.load()) / 1000.0 : 0.0,
+                static_cast<double>(hit_max_ns.load()) / 1000.0);
+    scene.release_all();
+    com::guest_free(mem);
+}
+
 // #1963 edge cases: a buffer destroyed and re-created at the same address, a vmem remap / decommit
 // of a primed buffer's pages, an unchanged remap, a one-byte buffer at a page edge, overlapping
 // buffers, and writes racing the flush (the shadow a consumer rebuilds from the uploads must end up
@@ -10933,6 +11043,7 @@ int main() {
     test_shared_view_write_tracking_flush();
     test_native_flush_page_index();
     test_native_flush_edge_cases();
+    test_storage_flush_concurrent_relocate();
     test_flush_shadow_dirty_indices_and_ia_index();
     test_export_registration();
     test_create_device();
