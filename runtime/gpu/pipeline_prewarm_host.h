@@ -66,5 +66,8 @@ bool prewarm_host_save();
 // JSON object for the boot report (queued_total, prewarmed, hit_before_use, wasted, failed, ...,
 // yield_ms: time the builder waited on PrewarmBuilder::may_build).
 std::string prewarm_host_report_json();
+// The pipeline_pending skips per shader hash (first / last present) with how the warm list handled each
+// hash (pipeline_pending_table.h), as a JSON object for the boot report.
+std::string pipeline_pending_report_json();
 
 }  // namespace playgta6::gpu

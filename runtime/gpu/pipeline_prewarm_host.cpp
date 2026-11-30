@@ -1,4 +1,5 @@
 #include "gpu/pipeline_prewarm_host.h"
+#include "gpu/pipeline_pending_table.h"
 #include "os/thread_name.h"
 
 #include <atomic>
@@ -174,20 +175,28 @@ std::string prewarm_host_report_json() {
     const PrewarmProgress p = pipeline_prewarm().progress();
     const PrewarmUse u = pipeline_prewarm().use_stats();
     const PrewarmDiagnostics d = pipeline_prewarm().diagnostics();
-    char buf[1024];
+    char buf[1280];
     std::snprintf(buf, sizeof(buf),
                   "{\"queued_total\": %u, \"prewarmed\": %u, \"hit_before_use\": %u, \"wasted\": %u, \"failed\": %u, "
                   "\"skipped\": %u, \"observed\": %u, \"pipelines_prewarmed\": %u, "
                   "\"pipelines_hit_before_use\": %u, \"pipelines_wasted\": %u, \"build_ms\": %llu, "
                   "\"longest_build_ms\": %llu, \"races_lost\": %u, \"retired_queued\": %u, \"pack_skipped\": %u, "
-                  "\"priority_queued\": %u, \"layout_rebuilds\": %u, \"yield_ms\": %llu}",
+                  "\"priority_queued\": %u, \"layout_rebuilds\": %u, \"yield_ms\": %llu, "
+                  "\"unrecorded_no_key\": %u, \"unrecorded_layout\": %u, \"kept_unreached\": %u}",
                   p.total, u.prewarmed, u.hit, u.wasted, p.failed, p.skipped, p.observed, u.pipelines_prewarmed,
                   u.pipelines_hit, u.pipelines_wasted,
                   static_cast<unsigned long long>(p.total_ns / 1000000),
                   static_cast<unsigned long long>(p.longest_ns / 1000000),
                   d.races_lost, d.retired_queued, d.pack_skipped, d.priority_queued, d.layout_rebuilds,
-                  static_cast<unsigned long long>(g_yield_ns.load() / 1000000));
+                  static_cast<unsigned long long>(g_yield_ns.load() / 1000000), d.unrecorded_no_key,
+                  d.unrecorded_layout, d.kept_unreached);
     return buf;
+}
+
+std::string pipeline_pending_report_json() {
+    return pipeline_pending_table().json(24, [](uint64_t hash) {
+        return std::string(prewarm_provenance_name(pipeline_prewarm().provenance_of(hash)));
+    });
 }
 
 }  // namespace playgta6::gpu

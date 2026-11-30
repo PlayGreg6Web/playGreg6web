@@ -2012,8 +2012,13 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
     d.kind = kPrewarmKindGraphics;
     d.pack_key0 = module_pack_key_(vs_module);
     d.pack_key1 = fs_module != 0 ? module_pack_key_(fs_module) : 0;
-    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0) || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0 || (fs_module != 0 && d.pack_key1 == 0)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::NoPackKey);
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout);
+        return;
     }
     d.graphics = key;
     pipeline_prewarm().note_title_pipeline_full(d.kind, d.pack_key0, d.pack_key1, encode_prewarm_pipeline_desc(d));
@@ -2027,7 +2032,12 @@ void StateBridgeDevice::record_compute_pipeline(const pso::ComputePipelineKey& k
     PrewarmPipelineDesc d;
     d.kind = kPrewarmKindCompute;
     d.pack_key0 = module_pack_key_(cs_module);
-    if (d.pack_key0 == 0 || !describe_layout(layout, &d)) {
+    if (d.pack_key0 == 0) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::NoPackKey);
+        return;
+    }
+    if (!describe_layout(layout, &d)) {
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout);
         return;
     }
     d.compute = key;

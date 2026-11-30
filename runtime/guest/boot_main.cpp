@@ -2351,6 +2351,7 @@ int main(int argc, char** argv) {
             o += ", \"drops_by_program\": " + dg::drop_table().by_program_json();
             o += "}";
             o += ",\n  \"pipeline_prewarm\": " + gpu::prewarm_host_report_json();
+            o += ",\n  \"pipeline_pending\": " + gpu::pipeline_pending_report_json();
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
             {
                 // stop_live_window() ran before the report: use the stats it captured on the executor thread.

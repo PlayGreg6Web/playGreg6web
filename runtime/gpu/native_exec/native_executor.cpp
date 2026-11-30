@@ -38,6 +38,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
+#include "gpu/pipeline_pending_table.h"
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
@@ -6955,6 +6956,7 @@ struct NativeExecutor::Impl {
 
     void note_pipeline_pending(uint64_t hash, bool dispatch) {
         ++stats.pipeline_pending_skips;
+        pipeline_pending_table().record(hash, dispatch, stats.present_packets);
         d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::PipelinePending, dispatch);
     }
 

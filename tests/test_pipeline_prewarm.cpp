@@ -13,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/pipeline_pending_table.h"
 #include "gpu/pipeline_prewarm.h"
 #include "gpu/pipeline_prewarm_host.h"
 #include "gpu/prewarm_pipeline_desc.h"
@@ -84,7 +85,8 @@ void test_title_beats_queue() {
     CHECK(q.take(t, 4) == 1 && t[0].key0 == 2);
     PrewarmProgress p = q.progress();
     CHECK(p.skipped == 1 && p.observed == 1);
-    CHECK(q.save_warm_list().size() == kPrewarmListHeaderBytes + kPrewarmListEntryBytes);
+    // The saved list: the reached entry, then the one this run only had in flight (kept for the next run).
+    CHECK(q.save_warm_list().size() == kPrewarmListHeaderBytes + 2 * kPrewarmListEntryBytes);
 }
 
 void test_pack_filter() {
@@ -315,12 +317,13 @@ void test_full_pipeline_counters() {
     CHECK(u.pipelines_prewarmed == 2 && u.pipelines_hit == 1 && u.pipelines_wasted == 1);
     CHECK(u.prewarmed == 1 && u.hit == 0 && u.wasted == 1);
     CHECK(q.progress().skipped == 1);
-    // The reached pipeline enters the next run's list even though the title did not create it.
+    // The reached pipeline enters the next run's list even though the title did not create it; the built
+    // but never reached entries (pipeline 2, the module-only compute entry) stay in it too.
     CHECK(q.progress().observed == 1);
     const std::vector<uint8_t> next = q.save_warm_list();
     PipelinePrewarm r;
     uint32_t added = 0;
-    CHECK(r.load_warm_list(next.data(), next.size(), nullptr, &added) && added == 1);
+    CHECK(r.load_warm_list(next.data(), next.size(), nullptr, &added) && added == 3);
 }
 
 void test_desc_codec() {
@@ -747,6 +750,122 @@ void test_v2_save_load_stress_256() {
 
 }  // namespace
 
+// A run that ends early (or never reaches part of the list) must not shrink the saved list: the entries
+// it did not reach are kept after the ones it observed, a module-only entry a full pipeline supersedes
+// and failed builds are not.
+void test_save_keeps_unreached_entries() {
+    PipelinePrewarm first;
+    first.note_title_pipeline_full(kPrewarmKindGraphics, 10, 11, blob(1));
+    first.note_title_pipeline_full(kPrewarmKindCompute, 20, 0, blob(2));
+    first.note_title_pipeline_full(kPrewarmKindGraphics, 30, 31, blob(3));
+    first.note_title_pipeline(kPrewarmKindCompute, 40, 0);
+    first.note_title_pipeline(kPrewarmKindCompute, 50, 0);
+    const std::vector<uint8_t> list1 = first.save_warm_list();
+
+    PipelinePrewarm second;
+    std::string err;
+    CHECK(second.load_warm_list(list1.data(), list1.size(), &err));
+    // The second run reaches only 20 (full), 40 (module-only) and a new pipeline 60.
+    CHECK(second.note_title_pipeline_full(kPrewarmKindCompute, 20, 0, blob(2)));
+    CHECK(second.note_title_pipeline(kPrewarmKindCompute, 40, 0));
+    CHECK(second.note_title_pipeline_full(kPrewarmKindCompute, 60, 0, blob(6)));
+    PrewarmTask t[8];
+    CHECK(second.take(t, 8) == 3);                // 10/11, 30/31 and 50 are still in the queue
+    CHECK(second.complete(t[0].id, true, 1000));  // 10/11 built ahead, never used: kept
+    // 30/31 and 50 are in flight at exit: kept
+
+    const std::vector<uint8_t> list2 = second.save_warm_list();
+    PipelinePrewarm third;
+    CHECK(third.load_warm_list(list2.data(), list2.size(), &err));
+    CHECK(third.progress().total == 6);  // 20, 40, 60 observed + 10/11, 30/31, 50 unreached
+    PrewarmTask all[8];
+    CHECK(third.take(all, 8) == 4);  // all six are queued; the in-flight cap hands out four
+    CHECK(second.diagnostics().kept_unreached == 3);
+    // Observed entries come first (first-use order), unreached ones after.
+    CHECK(list2[kPrewarmListHeaderBytes] == kPrewarmKindCompute);
+    // A failed build is not kept.
+    PipelinePrewarm failed;
+    CHECK(failed.load_warm_list(list1.data(), list1.size(), &err));
+    PrewarmTask ft[1];
+    CHECK(failed.take(ft, 1) == 1);
+    CHECK(failed.complete(ft[0].id, false, 1));
+    const std::vector<uint8_t> list3 = failed.save_warm_list();
+    PipelinePrewarm fourth;
+    CHECK(fourth.load_warm_list(list3.data(), list3.size(), &err));
+    CHECK(fourth.progress().total == 4);
+    // A module-only entry superseded by a full pipeline of the same shaders is dropped.
+    PipelinePrewarm sup;
+    sup.note_title_pipeline(kPrewarmKindCompute, 70, 0);
+    const std::vector<uint8_t> mod = sup.save_warm_list();
+    PipelinePrewarm run;
+    CHECK(run.load_warm_list(mod.data(), mod.size(), &err));
+    run.note_title_pipeline_full(kPrewarmKindCompute, 70, 0, blob(7));
+    const std::vector<uint8_t> merged = run.save_warm_list();
+    PipelinePrewarm check;
+    CHECK(check.load_warm_list(merged.data(), merged.size(), &err));
+    CHECK(check.progress().total == 1);
+}
+
+// Boot report: how the warm list handled the pipelines of a shader.
+void test_provenance_of() {
+    PipelinePrewarm src;
+    src.note_title_pipeline_full(kPrewarmKindGraphics, 10, 11, blob(1));  // built ahead
+    src.note_title_pipeline_full(kPrewarmKindGraphics, 20, 21, blob(2));  // the title is first
+    src.note_title_pipeline_full(kPrewarmKindGraphics, 30, 31, blob(3));  // never reached
+    src.note_title_pipeline(kPrewarmKindCompute, 40, 0);                  // module-only
+    src.note_title_pipeline_full(kPrewarmKindCompute, 50, 0, blob(5));    // build fails
+    const std::vector<uint8_t> list = src.save_warm_list();
+
+    PipelinePrewarm q;
+    std::string err;
+    CHECK(q.load_warm_list(list.data(), list.size(), &err));
+    PrewarmTask t[8];
+    q.set_max_in_flight(8);
+    CHECK(q.note_title_pipeline_full(kPrewarmKindGraphics, 20, 21, blob(2)));  // the title gets there first
+    const size_t n = q.take(t, 8);
+    CHECK(n == 4);
+    for (size_t i = 0; i < n; ++i) {
+        if (t[i].key0 == 10) CHECK(q.complete(t[i].id, true, 1));
+        if (t[i].key0 == 50) CHECK(q.complete(t[i].id, false, 1));
+    }
+    CHECK(q.note_title_pipeline_full(kPrewarmKindGraphics, 80, 81, blob(8)));  // not in the list
+    CHECK(q.provenance_of(10) == PrewarmProvenance::Prewarmed);
+    CHECK(q.provenance_of(11) == PrewarmProvenance::Prewarmed);
+    CHECK(q.provenance_of(20) == PrewarmProvenance::TitleFirst);
+    CHECK(q.provenance_of(30) == PrewarmProvenance::QueuedUnbuilt);
+    CHECK(q.provenance_of(40) == PrewarmProvenance::ModuleOnly);
+    CHECK(q.provenance_of(50) == PrewarmProvenance::Failed);
+    CHECK(q.provenance_of(80) == PrewarmProvenance::RuntimeNew);
+    CHECK(q.provenance_of(99) == PrewarmProvenance::Unknown);
+
+    PipelinePrewarm idle;
+    CHECK(idle.load_warm_list(list.data(), list.size(), &err));
+    CHECK(idle.provenance_of(30) == PrewarmProvenance::QueuedUnbuilt);
+    idle.note_unrecorded(PrewarmUnrecorded::NoPackKey);
+    idle.note_unrecorded(PrewarmUnrecorded::Layout);
+    idle.note_unrecorded(PrewarmUnrecorded::Layout);
+    CHECK(idle.diagnostics().unrecorded_no_key == 1 && idle.diagnostics().unrecorded_layout == 2);
+}
+
+void test_pending_table() {
+    PipelinePendingTable t;
+    t.record(0xA, false, 5);
+    t.record(0xA, true, 9);
+    t.record(0xA, false, 7);
+    t.record(0xB, false, 3);
+    CHECK(t.total() == 4 && t.tracked() == 2);
+    const auto top = t.top(8);
+    CHECK(top.size() == 2 && top[0].first == 0xA && top[0].second.draws == 2 && top[0].second.dispatches == 1);
+    CHECK(top[0].second.first_present == 5 && top[0].second.last_present == 9);
+    const std::string j = t.json(1, [](uint64_t h) { return std::string(h == 0xA ? "module_only" : "runtime_new"); });
+    CHECK(j.find("\"hash\": \"0x000000000000000a\"") != std::string::npos);
+    CHECK(j.find("0x000000000000000b") == std::string::npos);  // top 1 only
+    CHECK(j.find("\"module_only\": 3") != std::string::npos && j.find("\"runtime_new\": 1") != std::string::npos);
+    for (uint64_t h = 0x100; h < 0x100 + PipelinePendingTable::kMaxHashes; ++h) t.record(h, false, 1);
+    CHECK(t.tracked() == PipelinePendingTable::kMaxHashes);  // the rest goes to "other"
+    CHECK(t.json(1, [](uint64_t) { return std::string("x"); }).find("\"other\": 2") != std::string::npos);
+}
+
 int main() {
     test_roundtrip_and_order();
     test_in_flight_cap_and_progress();
@@ -766,6 +885,9 @@ int main() {
     test_host_stop_mid_queue_leaves_queued();
     test_host_may_build_gate();
     test_v2_save_load_stress_256();
+    test_save_keeps_unreached_entries();
+    test_provenance_of();
+    test_pending_table();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_pipeline_prewarm: %d failure(s)\n", g_failures);
         return 1;
