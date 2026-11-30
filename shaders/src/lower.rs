@@ -10,6 +10,10 @@ use naga::{
     TypeInner,
 };
 
+use crate::binding_pack::{
+    NagaStageBindingCompactStats, StageBindingLimitAudit, StageBindingLimits,
+    compact_naga_stage_bindings, prune_unreferenced_naga_globals,
+};
 use crate::compat::WEBGPU_MAX_BIND_GROUPS;
 
 /// Preferred WebGPU bind group for lowered push constants / immediate data.
@@ -312,13 +316,27 @@ pub struct PbrLoweringSummary {
 /// 3. **Pass 3 — 3D PBR Sampling & Interpolation Normalization:**
 ///    Normalizes gather4 / depth-compare sample levels, strips illegal cube offsets,
 ///    and enforces baseline WebGPU `@interpolate(flat)` / sampling rules on inter-stage I/O.
+/// 4. **Pass 4 — Per-Stage WebGPU Binding-Limit Compaction (`#663`, `#2405`):**
+///    When the module has entry points and exceeds D3D12/WebGPU per-stage ceilings
+///    (`12 UB / 16 SB / 8 ST / 16 Tex / 16 Smp`), losslessly prunes unreferenced resource globals
+///    (before bind-group compression so dead `group >= 4` bindings never waste slots), spills
+///    excess `var<uniform>` bindings into `var<storage, read>`, demotes eligible fixed-size
+///    `var<storage, read>` bindings back to `var<uniform>`, and demotes strictly read-only
+///    storage textures (zero writes) to sampled textures.
 ///
 /// Intended to run immediately after SPIR-V front-end parsing and BEFORE `naga::valid::Validator`
 /// and WGSL emission. Never panics on empty modules, malformed handles, or saturated groups.
 pub fn lower_module_for_webgpu(module: &mut naga::Module) -> LoweringReport {
+    let limits = StageBindingLimits::webgpu_d3d12();
     let push_constant_remaps = lower_push_constants(module);
+    if !module.entry_points.is_empty()
+        && !StageBindingLimitAudit::audit_naga_module(module, limits).within_limits()
+    {
+        let _ = prune_unreferenced_naga_globals(module);
+    }
     let bind_group_remaps = lower_bind_groups(module);
     let _ = lower_pbr_sampling_and_interpolation(module);
+    let _ = lower_stage_binding_limits(module, limits);
     LoweringReport {
         push_constant_remaps,
         bind_group_remaps,
@@ -337,9 +355,16 @@ pub fn try_lower_module_for_webgpu(
 
     let backup = module.clone();
     let result = (|| {
+        let limits = StageBindingLimits::webgpu_d3d12();
         let push_constant_remaps = try_lower_push_constants_inner(module)?;
+        if !module.entry_points.is_empty()
+            && !StageBindingLimitAudit::audit_naga_module(module, limits).within_limits()
+        {
+            let _ = prune_unreferenced_naga_globals(module);
+        }
         let bind_group_remaps = try_lower_bind_groups_inner(module)?;
         let _ = lower_pbr_sampling_and_interpolation(module);
+        let _ = lower_stage_binding_limits(module, limits);
         Ok(LoweringReport {
             push_constant_remaps,
             bind_group_remaps,
@@ -350,6 +375,16 @@ pub fn try_lower_module_for_webgpu(
         *module = backup;
     }
     result
+}
+
+/// Pass 4: Losslessly compact per-stage resource bindings in `module` when an entry point exceeds
+/// `limits` (dead-binding pruning, uniform <-> read-only-storage spillover, and read-only
+/// storage-texture -> sampled-texture demotion).
+pub fn lower_stage_binding_limits(
+    module: &mut naga::Module,
+    limits: StageBindingLimits,
+) -> NagaStageBindingCompactStats {
+    compact_naga_stage_bindings(module, limits)
 }
 
 /// Transactionally lower `module`, validate under strict baseline WebGPU capabilities
@@ -4126,5 +4161,213 @@ fn vs_main(
             matches!(err, LoweringError::InvalidAtomicOp { .. }),
             "expected InvalidAtomicOp for 64-bit atomic, got {err:?}"
         );
+    }
+
+    #[test]
+    fn lower_and_emit_wgsl_compacts_compute_over_all_four_per_stage_limits() {
+        use std::fmt::Write as _;
+
+        let mut src = String::from("struct UniformBlock { val: vec4<u32> }\n");
+        // 13 live uniform buffers (+1 AddressSpace::Immediate push constant added below = 14 > 12)
+        // plus 2 dead uniform buffers in @group(4) and @group(0).
+        for i in 0..13u32 {
+            let g = if i < 10 { 0 } else { 4 };
+            let b = if i < 10 { i } else { i - 10 };
+            let _ = writeln!(src, "@group({g}) @binding({b}) var<uniform> ub{i}: UniformBlock;");
+        }
+        src.push_str("@group(5) @binding(90) var<uniform> dead_ub_hi: UniformBlock;\n");
+        src.push_str("@group(0) @binding(91) var<uniform> dead_ub_lo: UniformBlock;\n");
+
+        // 14 live storage buffers (+2 spilled uniforms = 16 <= 16) + 3 dead storage buffers.
+        for i in 0..14u32 {
+            let g = if i < 10 { 1 } else { 5 };
+            let _ = writeln!(src, "@group({g}) @binding({i}) var<storage, read_write> sb{i}: array<u32>;");
+        }
+        for d in 0..3u32 {
+            let _ = writeln!(
+                src,
+                "@group(6) @binding({d}) var<storage, read_write> dead_sb{d}: array<u32>;"
+            );
+        }
+
+        // 8 written storage textures + 2 read-only storage textures (demoted to sampled -> 8 <= 8)
+        // + 2 dead storage textures.
+        for i in 0..8u32 {
+            let _ = writeln!(
+                src,
+                "@group(2) @binding({i}) var uav_tex{i}: texture_storage_2d<rgba8unorm, write>;"
+            );
+        }
+        src.push_str("@group(2) @binding(8) var ro_stex0: texture_storage_2d<rgba8unorm, read>;\n");
+        src.push_str("@group(2) @binding(9) var ro_stex1: texture_storage_2d<r32uint, read>;\n");
+        src.push_str("@group(6) @binding(20) var dead_stex0: texture_storage_2d<rgba8unorm, write>;\n");
+        src.push_str("@group(6) @binding(21) var dead_stex1: texture_storage_2d<rgba8unorm, write>;\n");
+
+        // 14 live sampled textures (+2 demoted read-only storage textures = 16 <= 16)
+        // + 4 dead sampled textures.
+        for i in 0..14u32 {
+            let b = 20 + i;
+            let _ = writeln!(src, "@group(0) @binding({b}) var tex{i}: texture_2d<f32>;");
+        }
+        for d in 0..4u32 {
+            let b = 40 + d;
+            let _ = writeln!(src, "@group(6) @binding({b}) var dead_tex{d}: texture_2d<f32>;");
+        }
+
+        src.push_str(
+            "@compute @workgroup_size(1, 1, 1)\n\
+             fn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+             let p = vec2<i32>(i32(gid.x), i32(gid.y));\n\
+             var acc: u32 = 0u;\n",
+        );
+        for i in 0..13u32 {
+            let _ = writeln!(src, "  acc = acc + ub{i}.val.x;");
+        }
+        src.push_str("  var col = textureLoad(ro_stex0, p);\n");
+        src.push_str("  acc = acc + textureLoad(ro_stex1, p).x;\n");
+        for i in 0..14u32 {
+            let _ = writeln!(src, "  col = col + textureLoad(tex{i}, p, 0);");
+        }
+        for i in 0..14u32 {
+            let _ = writeln!(src, "  sb{i}[0] = acc;");
+        }
+        for i in 0..8u32 {
+            let _ = writeln!(src, "  textureStore(uav_tex{i}, p, col);");
+        }
+        src.push_str("}\n");
+
+        let mut module = wgsl_in::parse_str(&src).expect("parse synthetic compute WGSL");
+        // Also add a live AddressSpace::Immediate push constant (pushing live uniforms to 14 > 12).
+        let ub_ty = module
+            .types
+            .iter()
+            .find_map(|(h, t)| (t.name.as_deref() == Some("UniformBlock")).then_some(h))
+            .expect("UniformBlock struct");
+        let pc_global = module.global_variables.append(
+            GlobalVariable {
+                name: Some("pc_live".to_string()),
+                space: AddressSpace::Immediate,
+                binding: None,
+                ty: ub_ty,
+                init: None,
+                memory_decorations: MemoryDecorations::empty(),
+            },
+            Span::UNDEFINED,
+        );
+        // Reference `pc_live` in `main` so it is live.
+        let ep_fn = &mut module.entry_points[0].function;
+        let pc_ptr = ep_fn
+            .expressions
+            .append(Expression::GlobalVariable(pc_global), Span::UNDEFINED);
+        let pc_field = ep_fn.expressions.append(
+            Expression::AccessIndex {
+                base: pc_ptr,
+                index: 0,
+            },
+            Span::UNDEFINED,
+        );
+        let pc_load = ep_fn
+            .expressions
+            .append(Expression::Load { pointer: pc_field }, Span::UNDEFINED);
+        let pc_x = ep_fn.expressions.append(
+            Expression::AccessIndex {
+                base: pc_load,
+                index: 0,
+            },
+            Span::UNDEFINED,
+        );
+        ep_fn.body.push(
+            Statement::Emit(naga::Range::new_from_bounds(pc_field, pc_x)),
+            Span::UNDEFINED,
+        );
+        let sb0_h = module
+            .global_variables
+            .iter()
+            .find_map(|(h, v)| (v.name.as_deref() == Some("sb0")).then_some(h))
+            .expect("sb0");
+        let sb0_ptr = ep_fn
+            .expressions
+            .append(Expression::GlobalVariable(sb0_h), Span::UNDEFINED);
+        let sb0_elem = ep_fn.expressions.append(
+            Expression::AccessIndex {
+                base: sb0_ptr,
+                index: 0,
+            },
+            Span::UNDEFINED,
+        );
+        ep_fn.body.push(
+            Statement::Emit(naga::Range::new_from_bounds(sb0_elem, sb0_elem)),
+            Span::UNDEFINED,
+        );
+        ep_fn.body.push(
+            Statement::Store {
+                pointer: sb0_elem,
+                value: pc_x,
+            },
+            Span::UNDEFINED,
+        );
+
+        let (wgsl_out, report) =
+            lower_and_emit_wgsl(&mut module).expect("over-limit compute module must lower cleanly");
+        assert_eq!(report.push_constant_remaps.len(), 1);
+        let audit =
+            StageBindingLimitAudit::audit_naga_module(&module, StageBindingLimits::webgpu_d3d12());
+        assert!(
+            audit.within_limits(),
+            "lowered module must fit all D3D12 per-stage limits: {audit:?}"
+        );
+        assert_eq!(audit.counts.uniform_buffers, 12);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        assert_eq!(audit.counts.storage_textures, 8);
+        assert_eq!(audit.counts.sampled_textures, 16);
+        assert!(!wgsl_out.contains("@group(4)"));
+        assert!(!wgsl_out.contains("@group(5)"));
+        assert!(!wgsl_out.contains("@group(6)"));
+        assert!(!wgsl_out.contains("dead_ub"));
+        assert!(!wgsl_out.contains("dead_sb"));
+        assert!(!wgsl_out.contains("dead_stex"));
+        assert!(!wgsl_out.contains("dead_tex"));
+        validate_wgsl_roundtrip(&wgsl_out);
+    }
+
+    #[test]
+    fn lower_and_emit_wgsl_reverse_spills_fixed_size_readonly_storage_to_uniform() {
+        use std::fmt::Write as _;
+
+        let mut src = String::from(
+            "struct FixedParams { a: vec4<u32>, b: vec4<u32> }\n",
+        );
+        for i in 0..4u32 {
+            let _ = writeln!(src, "@group(0) @binding({i}) var<uniform> u{i}: FixedParams;");
+        }
+        // 16 runtime-sized storage buffers + 2 fixed-size uniform-compatible read-only storage
+        // buffers = 18 storage buffers (> 16).
+        for i in 0..16u32 {
+            let _ = writeln!(
+                src,
+                "@group(1) @binding({i}) var<storage, read_write> sb{i}: array<u32>;"
+            );
+        }
+        src.push_str("@group(2) @binding(0) var<storage, read> ro_fixed0: FixedParams;\n");
+        src.push_str("@group(2) @binding(1) var<storage, read> ro_fixed1: FixedParams;\n");
+        src.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
+        for i in 0..4u32 {
+            let _ = writeln!(src, "  acc = acc + u{i}.a.x;");
+        }
+        src.push_str("  acc = acc + ro_fixed0.b.y + ro_fixed1.a.z;\n");
+        for i in 0..16u32 {
+            let _ = writeln!(src, "  sb{i}[0] = acc;");
+        }
+        src.push_str("}\n");
+
+        let mut module = wgsl_in::parse_str(&src).expect("parse compute WGSL");
+        let (wgsl_out, _) =
+            lower_and_emit_wgsl(&mut module).expect("reverse-spill compute must lower cleanly");
+        let audit =
+            StageBindingLimitAudit::audit_naga_module(&module, StageBindingLimits::webgpu_d3d12());
+        assert!(audit.within_limits(), "must fit D3D12 limits: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 6);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        validate_wgsl_roundtrip(&wgsl_out);
     }
 }

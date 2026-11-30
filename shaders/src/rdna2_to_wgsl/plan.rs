@@ -476,6 +476,53 @@ pub(super) fn infer_static_mesh_counts(active: &[Rdna2Instruction]) -> Option<(u
     }
 }
 
+/// Compute exact per-instruction CFG reachability matching `wgsl_emit::translate_rdna2_to_wgsl`.
+///
+/// Straight-line programs (`real_block_count <= 1 && !has_branch`) execute every instruction in
+/// `active`; structured-CFG programs only execute blocks reachable from `cfg.entry()`. Used to
+/// prevent unreachable `flat_load`/`bvh` islands from falsely claiming 6 `rt_arena` group-3
+/// storage-buffer slots (which are runtime-owned and cannot be pruned by post-opt compaction).
+fn compute_cfg_reachable_insts(active: &[Rdna2Instruction]) -> Vec<bool> {
+    if active.is_empty() {
+        return Vec::new();
+    }
+    let cfg = ControlFlowGraph::from_instructions(active);
+    let real_block_count = cfg.blocks.iter().filter(|b| !b.synthetic_exit).count();
+    let has_branch = active.iter().any(|inst| {
+        matches!(inst.detail, Rdna2Detail::Sopp { op, .. } if BranchKind::from_sopp_op(op).is_some())
+    });
+    if real_block_count <= 1 && !has_branch {
+        return vec![true; active.len()];
+    }
+    let Some(entry) = cfg.entry() else {
+        return vec![false; active.len()];
+    };
+    let mut visited = vec![false; cfg.blocks.len()];
+    let mut worklist = vec![entry];
+    let mut reachable_inst = vec![false; active.len()];
+    while let Some(bid) = worklist.pop() {
+        if bid >= visited.len() || visited[bid] {
+            continue;
+        }
+        visited[bid] = true;
+        let block = &cfg.blocks[bid];
+        if block.synthetic_exit {
+            continue;
+        }
+        for inst_idx in block.instr_range.clone() {
+            if inst_idx < reachable_inst.len() {
+                reachable_inst[inst_idx] = true;
+            }
+        }
+        for succ in block.terminator.successors() {
+            if succ < visited.len() && !visited[succ] {
+                worklist.push(succ);
+            }
+        }
+    }
+    reachable_inst
+}
+
 pub(super) fn plan_program(
     summary: &Rdna2ProgramSummary,
     instructions: &[Rdna2Instruction],
@@ -509,6 +556,7 @@ pub(super) fn plan_program(
     }
 
     let active = &instructions[..active_inst_count];
+    let reachable_inst = compute_cfg_reachable_insts(active);
     let desc_analysis = analyze_vsharp_indirections(active, stage, is_mesh);
     let vsharp_fetch_insts = desc_analysis.vsharp_fetch_insts;
     let indirect_smem_cbv_keys = desc_analysis.indirect_smem_cbv_keys;
@@ -1504,19 +1552,33 @@ pub(super) fn plan_program(
                         && let Some(dispatch) =
                             desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
-                        match dispatch {
-                            StorageDispatch::TwoWayChoice { keys, .. } => {
-                                for &k in keys {
-                                    storage_buf_usage.insert(k, true);
-                                    non_atomic_storage_buf_keys.insert(k);
+                        if matches!(buf_op, StorageBufOpKind::StoreDwords(_)) {
+                            match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => {
+                                    for &k in keys {
+                                        storage_buf_usage.insert(k, true);
+                                        non_atomic_storage_buf_keys.insert(k);
+                                    }
+                                }
+                                StorageDispatch::BoundedIndexed { keys, .. } => {
+                                    for &k in keys {
+                                        storage_buf_usage.insert(k, true);
+                                        non_atomic_storage_buf_keys.insert(k);
+                                    }
                                 }
                             }
-                            StorageDispatch::BoundedIndexed { keys, .. } => {
-                                for &k in keys {
-                                    storage_buf_usage.insert(k, true);
-                                    non_atomic_storage_buf_keys.insert(k);
+                        } else {
+                            // Non-StoreDwords buffer stores (StoreByte/StoreShort/StoreFormat)
+                            // only emit `keys[0]` in `mem_buffer_lds.rs`; do not reserve unused
+                            // switch-arm bindings that waste per-stage storage-buffer headroom.
+                            let primary_key = match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
+                                StorageDispatch::BoundedIndexed { keys, .. } => {
+                                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(*srsrc))
                                 }
-                            }
+                            };
+                            storage_buf_usage.insert(primary_key, true);
+                            non_atomic_storage_buf_keys.insert(primary_key);
                         }
                     } else {
                         let key = desc_analysis
@@ -1736,19 +1798,30 @@ pub(super) fn plan_program(
                         && let Some(dispatch) =
                             desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
-                        match dispatch {
-                            StorageDispatch::TwoWayChoice { keys, .. } => {
-                                for &k in keys {
-                                    storage_buf_usage.insert(k, true);
-                                    non_atomic_storage_buf_keys.insert(k);
+                        if matches!(buf_op, StorageBufOpKind::StoreDwords(_)) {
+                            match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => {
+                                    for &k in keys {
+                                        storage_buf_usage.insert(k, true);
+                                        non_atomic_storage_buf_keys.insert(k);
+                                    }
+                                }
+                                StorageDispatch::BoundedIndexed { keys, .. } => {
+                                    for &k in keys {
+                                        storage_buf_usage.insert(k, true);
+                                        non_atomic_storage_buf_keys.insert(k);
+                                    }
                                 }
                             }
-                            StorageDispatch::BoundedIndexed { keys, .. } => {
-                                for &k in keys {
-                                    storage_buf_usage.insert(k, true);
-                                    non_atomic_storage_buf_keys.insert(k);
+                        } else {
+                            let primary_key = match dispatch {
+                                StorageDispatch::TwoWayChoice { keys, .. } => keys[0],
+                                StorageDispatch::BoundedIndexed { keys, .. } => {
+                                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(*srsrc))
                                 }
-                            }
+                            };
+                            storage_buf_usage.insert(primary_key, true);
+                            non_atomic_storage_buf_keys.insert(primary_key);
                         }
                     } else {
                         let key = desc_analysis
@@ -2246,7 +2319,11 @@ pub(super) fn plan_program(
             options.workgroup_size[2].max(1),
         ]
     };
-    let needs_m0 = is_mesh || active.iter().any(inst_uses_m0);
+    let needs_m0 = is_mesh
+        || active
+            .iter()
+            .enumerate()
+            .any(|(i, inst)| reachable_inst[i] && inst_uses_m0(inst));
     let mesh_output = if is_mesh {
         let (max_vertices, max_primitives) = infer_static_mesh_counts(active)
             .unwrap_or((workgroup_size[0], workgroup_size[0]));
@@ -2476,26 +2553,35 @@ pub(super) fn plan_program(
         for k in inst_storage_buf_keys.values_mut() {
             *k = map_sb(*k);
         }
-        let mut collapsed_buf_dispatches = Vec::new();
-        for (&inst_idx, disp) in &mut inst_storage_buf_dispatches {
+        for disp in inst_storage_buf_dispatches.values_mut() {
             match disp {
                 StorageDispatch::TwoWayChoice { keys, .. } => {
                     keys[0] = map_sb(keys[0]);
                     keys[1] = map_sb(keys[1]);
-                    if keys[0] == keys[1] {
-                        collapsed_buf_dispatches.push((inst_idx, keys[0]));
-                    }
                 }
                 StorageDispatch::BoundedIndexed { keys, .. } => {
                     for k in keys.iter_mut() {
                         *k = map_sb(*k);
                     }
+                }
+            }
+        }
+    }
+    {
+        let mut collapsed_buf_dispatches = Vec::new();
+        for (&inst_idx, disp) in &inst_storage_buf_dispatches {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } if keys[0] == keys[1] => {
+                    collapsed_buf_dispatches.push((inst_idx, keys[0]));
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
                     if let Some(&first) = keys.first()
                         && keys.iter().all(|&k| k == first)
                     {
                         collapsed_buf_dispatches.push((inst_idx, first));
                     }
                 }
+                _ => {}
             }
         }
         for (inst_idx, single_key) in collapsed_buf_dispatches {
@@ -2521,26 +2607,35 @@ pub(super) fn plan_program(
         for k in inst_storage_tex_keys.values_mut() {
             *k = map_st(*k);
         }
-        let mut collapsed_tex_dispatches = Vec::new();
-        for (&inst_idx, disp) in &mut inst_storage_tex_dispatches {
+        for disp in inst_storage_tex_dispatches.values_mut() {
             match disp {
                 StorageDispatch::TwoWayChoice { keys, .. } => {
                     keys[0] = map_st(keys[0]);
                     keys[1] = map_st(keys[1]);
-                    if keys[0] == keys[1] {
-                        collapsed_tex_dispatches.push((inst_idx, keys[0]));
-                    }
                 }
                 StorageDispatch::BoundedIndexed { keys, .. } => {
                     for k in keys.iter_mut() {
                         *k = map_st(*k);
                     }
+                }
+            }
+        }
+    }
+    {
+        let mut collapsed_tex_dispatches = Vec::new();
+        for (&inst_idx, disp) in &inst_storage_tex_dispatches {
+            match disp {
+                StorageDispatch::TwoWayChoice { keys, .. } if keys[0] == keys[1] => {
+                    collapsed_tex_dispatches.push((inst_idx, keys[0]));
+                }
+                StorageDispatch::BoundedIndexed { keys, .. } => {
                     if let Some(&first) = keys.first()
                         && keys.iter().all(|&k| k == first)
                     {
                         collapsed_tex_dispatches.push((inst_idx, first));
                     }
                 }
+                _ => {}
             }
         }
         for (inst_idx, single_key) in collapsed_tex_dispatches {
@@ -2658,8 +2753,8 @@ pub(super) fn plan_program(
     let mut raw_address = false;
     let mut atomic64 = false;
     let mut has_lowered_flat_load = false;
-    for inst in active {
-        if inst.truncated {
+    for (inst_idx, inst) in active.iter().enumerate() {
+        if inst.truncated || !reachable_inst[inst_idx] {
             continue;
         }
         match &inst.detail {
@@ -2681,7 +2776,10 @@ pub(super) fn plan_program(
         && mesh_output.is_none()
         && (bvh_ops > 0 || has_lowered_flat_load);
 
-    for writes in desc_analysis.choice_def_writes.values() {
+    for (&def_idx, writes) in &desc_analysis.choice_def_writes {
+        if !reachable_inst.get(def_idx).copied().unwrap_or(false) {
+            continue;
+        }
         for &(_, write) in writes {
             if let ChoiceWrite::CopySgpr(reg) = write
                 && reg <= MAX_SGPR_INDEX

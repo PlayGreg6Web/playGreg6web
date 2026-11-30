@@ -18,12 +18,13 @@
 //! 3. Post-lowering Naga IR dead/unreferenced binding pruning and duplicate binding deduplication
 //!    with full `Handle<GlobalVariable>` remapping across entry points and helper functions.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
 
 use naga::{
-    AddressSpace, Arena, Block, Expression, Function, GlobalVariable, Handle, ImageClass, Module,
-    Span, Statement, StorageAccess, TypeInner,
+    AddressSpace, Arena, ArraySize, BinaryOperator, Block, Expression, FastIndexMap, Function,
+    GlobalVariable, Handle, ImageClass, ImageDimension, Literal, MathFunction, Module, Range,
+    Scalar, ScalarKind, Span, Statement, StorageAccess, StorageFormat, Type, TypeInner, VectorSize,
 };
 
 use crate::rdna2_to_wgsl::{
@@ -164,7 +165,7 @@ impl StageBindingCounts {
                 "uniform" => counts.uniform_buffers += 1,
                 "storage" | "read-only-storage" => counts.storage_buffers += 1,
                 "storage-texture" => counts.storage_textures += 1,
-                "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
+                "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
                 | "texture_cube_array" | "texture_depth_2d" | "texture_depth_2d_array"
                 | "texture_depth_cube" | "texture_depth_cube_array" | "texture" => {
                     counts.sampled_textures += 1;
@@ -540,18 +541,43 @@ impl PackBindingLimitSummary {
 // Canonical binding-source normalization
 // ---------------------------------------------------------------------------
 
+/// Normalize `(stride, shift)` for heap-indexed binding sources matching
+/// `runtime/gpu/stage_reflection.cpp`:
+/// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `(0, k)`.
+/// * When `shift < 32` and `stride == (1 << shift)`, normalizes `stride` to `0`.
+#[inline]
+const fn canonicalize_heap_stride_shift(stride: u32, shift: u32) -> (u32, u32) {
+    if shift == 0 && stride != 0 && stride.is_power_of_two() {
+        (0, stride.trailing_zeros())
+    } else if shift < 32 && stride == (1u32 << shift) {
+        (0, shift)
+    } else {
+        (stride, shift)
+    }
+}
+
+/// Normalize the effective mask of `((dword >> bit_offset) & mask)` for alias comparison:
+/// bits above `32 - bit_offset` are always zero after a 32-bit unsigned right shift.
+#[inline]
+const fn canonicalize_shift_mask(bit_offset: u32, mask: u32) -> u32 {
+    if bit_offset >= 32 {
+        0
+    } else {
+        mask & (u32::MAX >> bit_offset)
+    }
+}
+
 /// Canonicalize a [`CbvIndexedHeapSource`] for alias comparison.
 ///
 /// Matches `runtime/gpu/stage_reflection.cpp`:
 /// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
 /// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
+/// * Masks off dead high bits above `32 - bit_offset` so `s_lshr_b32` and `s_bfe_u32` match.
 pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIndexedHeapSource {
-    if h.shift == 0 && h.stride != 0 && h.stride.is_power_of_two() {
-        h.shift = h.stride.trailing_zeros();
-        h.stride = 0;
-    } else if h.shift < 32 && h.stride == (1u32 << h.shift) {
-        h.stride = 0;
-    }
+    let (stride, shift) = canonicalize_heap_stride_shift(h.stride, h.shift);
+    h.stride = stride;
+    h.shift = shift;
+    h.mask = canonicalize_shift_mask(h.bit_offset, h.mask);
     h
 }
 
@@ -560,12 +586,14 @@ pub const fn canonicalize_cbv_indexed_heap(mut h: CbvIndexedHeapSource) -> CbvIn
 /// Matches `runtime/gpu/stage_reflection.cpp`:
 /// * When `shift == 0` and `stride` is a power of two (`1 << k`), normalizes to `shift = k, stride = 0`.
 /// * When `stride == (1 << shift)` (with `shift < 32`), normalizes `stride` to `0`.
+/// * Masks off dead high bits in `window_base` above `32 - bit_offset`.
 pub const fn canonicalize_lane_indexed_heap(mut h: LaneIndexedHeapSource) -> LaneIndexedHeapSource {
-    if h.shift == 0 && h.stride != 0 && h.stride.is_power_of_two() {
-        h.shift = h.stride.trailing_zeros();
-        h.stride = 0;
-    } else if h.shift < 32 && h.stride == (1u32 << h.shift) {
-        h.stride = 0;
+    let (stride, shift) = canonicalize_heap_stride_shift(h.stride, h.shift);
+    h.stride = stride;
+    h.shift = shift;
+    if let Some(mut wb) = h.window_base {
+        wb.mask = canonicalize_shift_mask(wb.bit_offset, wb.mask);
+        h.window_base = Some(wb);
     }
     h
 }
@@ -592,6 +620,10 @@ impl KnownTableSgprs {
     fn insert_source(&mut self, src: WgslBindingSource) {
         match src {
             WgslBindingSource::Table { user_sgpr, .. } => self.insert_sgpr(user_sgpr),
+            WgslBindingSource::RootDescriptor {
+                user_sgpr,
+                table_byte_offset: Some(off),
+            } if off > 0 => self.insert_sgpr(user_sgpr),
             WgslBindingSource::CbvIndexedResourceHeap(h)
             | WgslBindingSource::CbvIndexedSamplerHeap(h) => {
                 if let CbvRefSource::Table { user_sgpr, .. } = h.cbv {
@@ -666,6 +698,34 @@ fn canonicalize_binding_source_with(
                 }
             }
         }
+        WgslBindingSource::ResourceHeap {
+            base_user_sgpr,
+            stride,
+            index_user_sgpr,
+            index_shift,
+        } => {
+            let (stride, index_shift) = canonicalize_heap_stride_shift(stride, index_shift);
+            WgslBindingSource::ResourceHeap {
+                base_user_sgpr,
+                stride,
+                index_user_sgpr,
+                index_shift,
+            }
+        }
+        WgslBindingSource::SamplerHeap {
+            base_user_sgpr,
+            stride,
+            index_user_sgpr,
+            index_shift,
+        } => {
+            let (stride, index_shift) = canonicalize_heap_stride_shift(stride, index_shift);
+            WgslBindingSource::SamplerHeap {
+                base_user_sgpr,
+                stride,
+                index_user_sgpr,
+                index_shift,
+            }
+        }
         WgslBindingSource::CbvIndexedResourceHeap(h) => {
             let mut h = canonicalize_cbv_indexed_heap(h);
             h.cbv = canonicalize_cbv_ref_with(h.cbv, is_table_sgpr);
@@ -696,8 +756,10 @@ fn canonicalize_binding_source_with(
 
 /// Canonicalize a [`WgslBindingSource`] so semantically identical console descriptor origins
 /// compare equal for deduplication and cross-kind CBV/storage folding:
-/// * Power-of-two `stride` in `CbvIndexed*Heap` / `LaneIndexed*Heap` normalizes to
-///   `(shift, stride = 0)` (exact runtime equivalence in `stage_reflection.cpp`).
+/// * Power-of-two `stride` in `ResourceHeap` / `SamplerHeap` / `CbvIndexed*Heap` /
+///   `LaneIndexed*Heap` normalizes to `(shift, stride = 0)` (exact runtime equivalence in
+///   `stage_reflection.cpp`).
+/// * High-bit masks above `32 - bit_offset` normalize so `s_lshr_b32` and `s_bfe_u32` match.
 /// * `RootDescriptor { user_sgpr, table_byte_offset: Some(0) }` normalizes to
 ///   `RootDescriptor { user_sgpr, table_byte_offset: None }`.
 /// * When `user_sgpr` is proven to be a descriptor table pointer in the same stage (present in
@@ -711,11 +773,18 @@ pub fn canonicalize_binding_source(
     canonicalize_binding_source_with(src, &|sgpr| known_table_sgprs.contains(&sgpr))
 }
 
-/// Record any user-data SGPR proven to hold a descriptor-table pointer in `src` (both top-level
-/// [`WgslBindingSource::Table`] and nested [`CbvRefSource::Table`] inside CBV/lane-indexed heaps).
+/// Record any user-data SGPR proven to hold a descriptor-table pointer in `src` (top-level
+/// [`WgslBindingSource::Table`], non-zero v2 `RootDescriptor.table_byte_offset`, and nested
+/// [`CbvRefSource::Table`] inside CBV/lane-indexed heaps).
 pub fn insert_known_table_sgpr(src: WgslBindingSource, set: &mut BTreeSet<u32>) {
     match src {
         WgslBindingSource::Table { user_sgpr, .. } => {
+            set.insert(user_sgpr);
+        }
+        WgslBindingSource::RootDescriptor {
+            user_sgpr,
+            table_byte_offset: Some(off),
+        } if off > 0 => {
             set.insert(user_sgpr);
         }
         WgslBindingSource::CbvIndexedResourceHeap(h)
@@ -1472,6 +1541,15 @@ pub fn prune_unused_module_bindings(
     pruned
 }
 
+/// Structural element-type key for deduplicating uniform buffer bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum UniformElemKey {
+    /// `struct Rdna2Cbv* { data: array<vec4<u32>, N> }`.
+    CbvVec4U32Struct,
+    /// Exact Naga type handle for general uniform buffers.
+    TypeHandle(Handle<naga::Type>),
+}
+
 /// Structural element-type key for deduplicating storage buffer bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum StorageElemKey {
@@ -1486,7 +1564,7 @@ enum StorageElemKey {
 enum ModuleDedupKey {
     Uniform {
         source: WgslBindingSource,
-        elem_is_vec4_u32_struct: bool,
+        elem_key: UniformElemKey,
     },
     Storage {
         source: WgslBindingSource,
@@ -1503,6 +1581,7 @@ enum ModuleDedupKey {
         dim: naga::ImageDimension,
         arrayed: bool,
         format: naga::StorageFormat,
+        access: StorageAccess,
     },
     Sampler {
         source: WgslBindingSource,
@@ -1584,18 +1663,20 @@ pub fn deduplicate_module_bindings(
                 canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
             let (dedup_key, storage_access, cbv_vec4_count) = match var.space {
                 AddressSpace::Uniform => {
-                    if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) {
-                        (
-                            Some(ModuleDedupKey::Uniform {
-                                source: canon_src,
-                                elem_is_vec4_u32_struct: true,
-                            }),
-                            StorageAccess::empty(),
-                            cnt,
-                        )
-                    } else {
-                        (None, StorageAccess::empty(), 0)
-                    }
+                    let (elem_key, cnt) =
+                        if let Some(cnt) = is_rdna2_cbv_vec4_u32_struct(module, var.ty) {
+                            (UniformElemKey::CbvVec4U32Struct, cnt)
+                        } else {
+                            (UniformElemKey::TypeHandle(var.ty), 0)
+                        };
+                    (
+                        Some(ModuleDedupKey::Uniform {
+                            source: canon_src,
+                            elem_key,
+                        }),
+                        StorageAccess::empty(),
+                        cnt,
+                    )
                 }
                 AddressSpace::Storage { access } => {
                     let (elem_key, cnt) =
@@ -1618,12 +1699,13 @@ pub fn deduplicate_module_bindings(
                         TypeInner::Image {
                             dim,
                             arrayed,
-                            class: ImageClass::Storage { format, .. },
+                            class: ImageClass::Storage { format, access },
                         } => Some(ModuleDedupKey::StorageImage {
                             source: canon_src,
                             dim,
                             arrayed,
                             format,
+                            access,
                         }),
                         TypeInner::Image {
                             dim,
@@ -1710,8 +1792,10 @@ pub fn deduplicate_module_bindings(
                     module.global_variables[primary.handle].ty = dup.ty;
                 }
             }
-            ModuleDedupKey::Uniform { .. } => {
-                if dup.cbv_vec4_count > primary.cbv_vec4_count {
+            ModuleDedupKey::Uniform { elem_key, .. } => {
+                if elem_key == UniformElemKey::CbvVec4U32Struct
+                    && dup.cbv_vec4_count > primary.cbv_vec4_count
+                {
                     primary.cbv_vec4_count = dup.cbv_vec4_count;
                     primary.ty = dup.ty;
                     module.global_variables[primary.handle].ty = dup.ty;
@@ -1739,6 +1823,1759 @@ pub fn deduplicate_module_bindings(
     folded
 }
 
+/// Sanitized counters returned by standalone Naga IR stage-binding compaction
+/// ([`compact_naga_stage_bindings`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NagaStageBindingCompactStats {
+    pub dead_bindings_pruned: usize,
+    pub uniform_promoted_to_storage: usize,
+    pub storage_demoted_to_uniform: usize,
+    pub storage_texture_demoted_to_sampled: usize,
+}
+
+impl NagaStageBindingCompactStats {
+    pub const fn is_zero(&self) -> bool {
+        self.dead_bindings_pruned == 0
+            && self.uniform_promoted_to_storage == 0
+            && self.storage_demoted_to_uniform == 0
+            && self.storage_texture_demoted_to_sampled == 0
+    }
+}
+
+#[inline]
+fn is_runtime_u32_storage_array(module: &Module, ty: Handle<Type>) -> bool {
+    let Some(t) = (ty.index() < module.types.len()).then(|| &module.types[ty]) else {
+        return false;
+    };
+    let TypeInner::Array {
+        base,
+        size: ArraySize::Dynamic,
+        stride: 4,
+    } = t.inner
+    else {
+        return false;
+    };
+    base.index() < module.types.len()
+        && matches!(module.types[base].inner, TypeInner::Scalar(Scalar::U32))
+}
+
+#[inline]
+const fn is_pre_emitted_expr(expr: &Expression) -> bool {
+    matches!(
+        expr,
+        Expression::Literal(_)
+            | Expression::Constant(_)
+            | Expression::Override(_)
+            | Expression::ZeroValue(_)
+            | Expression::FunctionArgument(_)
+            | Expression::LocalVariable(_)
+            | Expression::GlobalVariable(_)
+            | Expression::CallResult(_)
+            | Expression::AtomicResult { .. }
+            | Expression::WorkGroupUniformLoadResult { .. }
+            | Expression::SubgroupBallotResult
+            | Expression::SubgroupOperationResult { .. }
+            | Expression::RayQueryProceedResult
+    )
+}
+
+#[inline]
+const fn storage_format_to_sampled_scalar_kind(format: StorageFormat) -> Option<ScalarKind> {
+    match format {
+        StorageFormat::R8Uint
+        | StorageFormat::R16Uint
+        | StorageFormat::Rg8Uint
+        | StorageFormat::R32Uint
+        | StorageFormat::Rg16Uint
+        | StorageFormat::Rgba8Uint
+        | StorageFormat::Rg32Uint
+        | StorageFormat::Rgba16Uint
+        | StorageFormat::Rgba32Uint
+        | StorageFormat::Rgb10a2Uint => Some(ScalarKind::Uint),
+        StorageFormat::R8Sint
+        | StorageFormat::R16Sint
+        | StorageFormat::Rg8Sint
+        | StorageFormat::R32Sint
+        | StorageFormat::Rg16Sint
+        | StorageFormat::Rgba8Sint
+        | StorageFormat::Rg32Sint
+        | StorageFormat::Rgba16Sint
+        | StorageFormat::Rgba32Sint => Some(ScalarKind::Sint),
+        StorageFormat::R64Uint => None,
+        _ => Some(ScalarKind::Float),
+    }
+}
+
+#[inline]
+const fn sampled_texture_kind_str(dim: ImageDimension, arrayed: bool) -> &'static str {
+    match (dim, arrayed) {
+        (ImageDimension::D1, _) => "texture_1d",
+        (ImageDimension::D2, false) => "texture_2d",
+        (ImageDimension::D2, true) => "texture_2d_array",
+        (ImageDimension::D3, _) => "texture_3d",
+        (ImageDimension::Cube, false) => "texture_cube",
+        (ImageDimension::Cube, true) => "texture_cube_array",
+    }
+}
+
+fn remap_expr_handles(
+    expr: &mut Expression,
+    map: &mut impl FnMut(Handle<Expression>) -> Handle<Expression>,
+) {
+    match expr {
+        Expression::Compose { components, .. } => {
+            for c in components {
+                *c = map(*c);
+            }
+        }
+        Expression::Access { base, index } => {
+            *base = map(*base);
+            *index = map(*index);
+        }
+        Expression::AccessIndex { base, .. }
+        | Expression::Splat { value: base, .. }
+        | Expression::Swizzle { vector: base, .. }
+        | Expression::Load { pointer: base }
+        | Expression::Unary { expr: base, .. }
+        | Expression::As { expr: base, .. }
+        | Expression::Derivative { expr: base, .. }
+        | Expression::ArrayLength(base)
+        | Expression::Relational { argument: base, .. }
+        | Expression::RayQueryGetIntersection { query: base, .. }
+        | Expression::RayQueryVertexPositions { query: base, .. } => {
+            *base = map(*base);
+        }
+        Expression::ImageSample {
+            image,
+            sampler,
+            coordinate,
+            array_index,
+            offset,
+            level,
+            depth_ref,
+            ..
+        } => {
+            *image = map(*image);
+            *sampler = map(*sampler);
+            *coordinate = map(*coordinate);
+            if let Some(a) = array_index {
+                *a = map(*a);
+            }
+            if let Some(o) = offset {
+                *o = map(*o);
+            }
+            match level {
+                naga::SampleLevel::Exact(e) | naga::SampleLevel::Bias(e) => *e = map(*e),
+                naga::SampleLevel::Gradient { x, y } => {
+                    *x = map(*x);
+                    *y = map(*y);
+                }
+                naga::SampleLevel::Auto | naga::SampleLevel::Zero => {}
+            }
+            if let Some(d) = depth_ref {
+                *d = map(*d);
+            }
+        }
+        Expression::ImageLoad {
+            image,
+            coordinate,
+            array_index,
+            sample,
+            level,
+        } => {
+            *image = map(*image);
+            *coordinate = map(*coordinate);
+            if let Some(a) = array_index {
+                *a = map(*a);
+            }
+            if let Some(s) = sample {
+                *s = map(*s);
+            }
+            if let Some(l) = level {
+                *l = map(*l);
+            }
+        }
+        Expression::ImageQuery { image, query } => {
+            *image = map(*image);
+            if let naga::ImageQuery::Size { level: Some(l) } = query {
+                *l = map(*l);
+            }
+        }
+        Expression::Binary { left, right, .. } => {
+            *left = map(*left);
+            *right = map(*right);
+        }
+        Expression::Select {
+            condition,
+            accept,
+            reject,
+        } => {
+            *condition = map(*condition);
+            *accept = map(*accept);
+            *reject = map(*reject);
+        }
+        Expression::Math {
+            arg,
+            arg1,
+            arg2,
+            arg3,
+            ..
+        } => {
+            *arg = map(*arg);
+            if let Some(a1) = arg1 {
+                *a1 = map(*a1);
+            }
+            if let Some(a2) = arg2 {
+                *a2 = map(*a2);
+            }
+            if let Some(a3) = arg3 {
+                *a3 = map(*a3);
+            }
+        }
+        Expression::CooperativeLoad { data, .. } => {
+            data.pointer = map(data.pointer);
+            data.stride = map(data.stride);
+        }
+        Expression::CooperativeMultiplyAdd { a, b, c } => {
+            *a = map(*a);
+            *b = map(*b);
+            *c = map(*c);
+        }
+        Expression::Literal(_)
+        | Expression::Constant(_)
+        | Expression::Override(_)
+        | Expression::ZeroValue(_)
+        | Expression::FunctionArgument(_)
+        | Expression::LocalVariable(_)
+        | Expression::GlobalVariable(_)
+        | Expression::CallResult(_)
+        | Expression::AtomicResult { .. }
+        | Expression::WorkGroupUniformLoadResult { .. }
+        | Expression::SubgroupBallotResult
+        | Expression::SubgroupOperationResult { .. }
+        | Expression::RayQueryProceedResult => {}
+    }
+}
+
+fn remap_block_with_emit(
+    block: &mut Block,
+    map: &impl Fn(Handle<Expression>) -> Handle<Expression>,
+    emit_fn: &impl Fn(Range<Expression>, &mut Block, Span),
+) {
+    let old = std::mem::replace(block, Block::new());
+    for (mut stmt, span) in old.span_into_iter() {
+        match &mut stmt {
+            Statement::Emit(range) => {
+                emit_fn(range.clone(), block, span);
+                continue;
+            }
+            Statement::Block(inner) => remap_block_with_emit(inner, map, emit_fn),
+            Statement::If {
+                condition,
+                accept,
+                reject,
+            } => {
+                *condition = map(*condition);
+                remap_block_with_emit(accept, map, emit_fn);
+                remap_block_with_emit(reject, map, emit_fn);
+            }
+            Statement::Switch { selector, cases } => {
+                *selector = map(*selector);
+                for case in cases {
+                    remap_block_with_emit(&mut case.body, map, emit_fn);
+                }
+            }
+            Statement::Loop {
+                body,
+                continuing,
+                break_if,
+            } => {
+                if let Some(c) = break_if {
+                    *c = map(*c);
+                }
+                remap_block_with_emit(body, map, emit_fn);
+                remap_block_with_emit(continuing, map, emit_fn);
+            }
+            Statement::Return { value } => {
+                if let Some(v) = value {
+                    *v = map(*v);
+                }
+            }
+            Statement::Store { pointer, value } => {
+                *pointer = map(*pointer);
+                *value = map(*value);
+            }
+            Statement::ImageStore {
+                image,
+                coordinate,
+                array_index,
+                value,
+            } => {
+                *image = map(*image);
+                *coordinate = map(*coordinate);
+                if let Some(a) = array_index {
+                    *a = map(*a);
+                }
+                *value = map(*value);
+            }
+            Statement::ImageAtomic {
+                image,
+                coordinate,
+                array_index,
+                fun,
+                value,
+            } => {
+                *image = map(*image);
+                *coordinate = map(*coordinate);
+                if let Some(a) = array_index {
+                    *a = map(*a);
+                }
+                if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                    *c = map(*c);
+                }
+                *value = map(*value);
+            }
+            Statement::Atomic {
+                pointer,
+                fun,
+                value,
+                result,
+            } => {
+                *pointer = map(*pointer);
+                if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                    *c = map(*c);
+                }
+                *value = map(*value);
+                if let Some(r) = result {
+                    *r = map(*r);
+                }
+            }
+            Statement::WorkGroupUniformLoad { pointer, result } => {
+                *pointer = map(*pointer);
+                *result = map(*result);
+            }
+            Statement::Call {
+                arguments, result, ..
+            } => {
+                for arg in arguments {
+                    *arg = map(*arg);
+                }
+                if let Some(r) = result {
+                    *r = map(*r);
+                }
+            }
+            Statement::RayQuery { query, fun } => {
+                *query = map(*query);
+                match fun {
+                    naga::RayQueryFunction::Initialize {
+                        acceleration_structure,
+                        descriptor,
+                    } => {
+                        *acceleration_structure = map(*acceleration_structure);
+                        *descriptor = map(*descriptor);
+                    }
+                    naga::RayQueryFunction::GenerateIntersection { hit_t } => {
+                        *hit_t = map(*hit_t);
+                    }
+                    naga::RayQueryFunction::Proceed { result } => {
+                        *result = map(*result);
+                    }
+                    naga::RayQueryFunction::ConfirmIntersection
+                    | naga::RayQueryFunction::Terminate => {}
+                }
+            }
+            Statement::SubgroupBallot { result, predicate } => {
+                *result = map(*result);
+                if let Some(p) = predicate {
+                    *p = map(*p);
+                }
+            }
+            Statement::SubgroupCollectiveOperation {
+                argument, result, ..
+            } => {
+                *argument = map(*argument);
+                *result = map(*result);
+            }
+            Statement::SubgroupGather {
+                mode,
+                argument,
+                result,
+            } => {
+                *argument = map(*argument);
+                *result = map(*result);
+                match mode {
+                    naga::GatherMode::Broadcast(idx)
+                    | naga::GatherMode::Shuffle(idx)
+                    | naga::GatherMode::ShuffleDown(idx)
+                    | naga::GatherMode::ShuffleUp(idx)
+                    | naga::GatherMode::ShuffleXor(idx)
+                    | naga::GatherMode::QuadBroadcast(idx) => {
+                        *idx = map(*idx);
+                    }
+                    naga::GatherMode::BroadcastFirst | naga::GatherMode::QuadSwap(_) => {}
+                }
+            }
+            Statement::CooperativeStore { target, data } => {
+                *target = map(*target);
+                data.pointer = map(data.pointer);
+                data.stride = map(data.stride);
+            }
+            Statement::RayPipelineFunction(naga::RayPipelineFunction::TraceRay {
+                acceleration_structure,
+                descriptor,
+                payload,
+            }) => {
+                *acceleration_structure = map(*acceleration_structure);
+                *descriptor = map(*descriptor);
+                *payload = map(*payload);
+            }
+            Statement::Break
+            | Statement::Continue
+            | Statement::Kill
+            | Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_) => {}
+        }
+        block.push(stmt, span);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CbvIdx {
+    Const(u32),
+    Dyn(Handle<Expression>),
+}
+
+#[derive(Clone, Copy)]
+enum CbvChain {
+    Global(Handle<GlobalVariable>),
+    DataPtr(Handle<GlobalVariable>),
+    VecPtr {
+        cb: Handle<GlobalVariable>,
+        vec_idx: CbvIdx,
+    },
+    CompPtr {
+        cb: Handle<GlobalVariable>,
+        vec_idx: CbvIdx,
+        comp: CbvIdx,
+    },
+}
+
+fn classify_cbv_chains_in_function(
+    func: &Function,
+    candidates: &[bool],
+    disqualified: &mut [bool],
+) -> Vec<Option<CbvChain>> {
+    let n = func.expressions.len();
+    let mut chains: Vec<Option<CbvChain>> = vec![None; n];
+
+    let mark_bad = |h: Handle<Expression>, chains: &[Option<CbvChain>], disq: &mut [bool]| {
+        if let Some(ch) = chains.get(h.index()).copied().flatten() {
+            let cb = match ch {
+                CbvChain::Global(g)
+                | CbvChain::DataPtr(g)
+                | CbvChain::VecPtr { cb: g, .. }
+                | CbvChain::CompPtr { cb: g, .. } => g,
+            };
+            disq[cb.index()] = true;
+        }
+    };
+
+    for (h, expr) in func.expressions.iter() {
+        match *expr {
+            Expression::GlobalVariable(g) if candidates.get(g.index()).copied().unwrap_or(false) => {
+                chains[h.index()] = Some(CbvChain::Global(g));
+            }
+            Expression::AccessIndex { base, index } => {
+                match chains.get(base.index()).copied().flatten() {
+                    Some(CbvChain::Global(cb)) if index == 0 => {
+                        chains[h.index()] = Some(CbvChain::DataPtr(cb));
+                    }
+                    Some(CbvChain::DataPtr(cb)) => {
+                        chains[h.index()] = Some(CbvChain::VecPtr {
+                            cb,
+                            vec_idx: CbvIdx::Const(index),
+                        });
+                    }
+                    Some(CbvChain::VecPtr { cb, vec_idx }) if index < 4 => {
+                        chains[h.index()] = Some(CbvChain::CompPtr {
+                            cb,
+                            vec_idx,
+                            comp: CbvIdx::Const(index),
+                        });
+                    }
+                    Some(_) => mark_bad(base, &chains, disqualified),
+                    None => {}
+                }
+            }
+            Expression::Access { base, index } => {
+                mark_bad(index, &chains, disqualified);
+                match chains.get(base.index()).copied().flatten() {
+                    Some(CbvChain::DataPtr(cb)) => {
+                        chains[h.index()] = Some(CbvChain::VecPtr {
+                            cb,
+                            vec_idx: CbvIdx::Dyn(index),
+                        });
+                    }
+                    Some(CbvChain::VecPtr { cb, vec_idx }) => {
+                        chains[h.index()] = Some(CbvChain::CompPtr {
+                            cb,
+                            vec_idx,
+                            comp: CbvIdx::Dyn(index),
+                        });
+                    }
+                    Some(_) => mark_bad(base, &chains, disqualified),
+                    None => {}
+                }
+            }
+            Expression::Load { pointer } => {
+                match chains.get(pointer.index()).copied().flatten() {
+                    Some(CbvChain::VecPtr { .. } | CbvChain::CompPtr { .. }) => {
+                        // Supported load site!
+                    }
+                    Some(_) => mark_bad(pointer, &chains, disqualified),
+                    None => {}
+                }
+            }
+            _ => {
+                // Any other expression referencing a CbvChain pointer disqualifies that CBV.
+                let mut tmp = expr.clone();
+                remap_expr_handles(&mut tmp, &mut |child| {
+                    mark_bad(child, &chains, disqualified);
+                    child
+                });
+            }
+        }
+    }
+
+    // Disqualify any CBV whose pointer handle appears directly in any statement or local init.
+    for (_, lv) in func.local_variables.iter() {
+        if let Some(init) = lv.init {
+            mark_bad(init, &chains, disqualified);
+        }
+    }
+    fn check_stmt_block(
+        block: &Block,
+        chains: &[Option<CbvChain>],
+        disq: &mut [bool],
+        mark_bad: &impl Fn(Handle<Expression>, &[Option<CbvChain>], &mut [bool]),
+    ) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Emit(_) => {}
+                Statement::Block(inner) => check_stmt_block(inner, chains, disq, mark_bad),
+                Statement::If {
+                    condition,
+                    accept,
+                    reject,
+                } => {
+                    mark_bad(*condition, chains, disq);
+                    check_stmt_block(accept, chains, disq, mark_bad);
+                    check_stmt_block(reject, chains, disq, mark_bad);
+                }
+                Statement::Switch { selector, cases } => {
+                    mark_bad(*selector, chains, disq);
+                    for case in cases {
+                        check_stmt_block(&case.body, chains, disq, mark_bad);
+                    }
+                }
+                Statement::Loop {
+                    body,
+                    continuing,
+                    break_if,
+                } => {
+                    if let Some(c) = break_if {
+                        mark_bad(*c, chains, disq);
+                    }
+                    check_stmt_block(body, chains, disq, mark_bad);
+                    check_stmt_block(continuing, chains, disq, mark_bad);
+                }
+                Statement::Return { value } => {
+                    if let Some(v) = value {
+                        mark_bad(*v, chains, disq);
+                    }
+                }
+                Statement::Store { pointer, value } => {
+                    mark_bad(*pointer, chains, disq);
+                    mark_bad(*value, chains, disq);
+                }
+                Statement::Atomic {
+                    pointer,
+                    fun,
+                    value,
+                    ..
+                } => {
+                    mark_bad(*pointer, chains, disq);
+                    mark_bad(*value, chains, disq);
+                    if let naga::AtomicFunction::Exchange { compare: Some(c) } = fun {
+                        mark_bad(*c, chains, disq);
+                    }
+                }
+                Statement::WorkGroupUniformLoad { pointer, .. } => {
+                    mark_bad(*pointer, chains, disq);
+                }
+                Statement::Call { arguments, .. } => {
+                    for &arg in arguments {
+                        mark_bad(arg, chains, disq);
+                    }
+                }
+                Statement::ImageStore {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                } => {
+                    mark_bad(*image, chains, disq);
+                    mark_bad(*coordinate, chains, disq);
+                    if let Some(a) = array_index {
+                        mark_bad(*a, chains, disq);
+                    }
+                    mark_bad(*value, chains, disq);
+                }
+                Statement::ImageAtomic {
+                    image,
+                    coordinate,
+                    array_index,
+                    value,
+                    ..
+                } => {
+                    mark_bad(*image, chains, disq);
+                    mark_bad(*coordinate, chains, disq);
+                    if let Some(a) = array_index {
+                        mark_bad(*a, chains, disq);
+                    }
+                    mark_bad(*value, chains, disq);
+                }
+                _ => {}
+            }
+        }
+    }
+    check_stmt_block(&func.body, &chains, disqualified, &mark_bad);
+
+    chains
+}
+
+fn rewrite_folded_cbvs_in_function(
+    func: &mut Function,
+    cb_to_sbuf: &[Option<Handle<GlobalVariable>>],
+    vec4_u32_ty: Handle<Type>,
+) {
+    let active: Vec<bool> = cb_to_sbuf.iter().map(Option::is_some).collect();
+    let mut disq = vec![false; active.len()];
+    let chains = classify_cbv_chains_in_function(func, &active, &mut disq);
+    if chains.iter().all(Option::is_none) {
+        return;
+    }
+
+    let old_len = func.expressions.len();
+    let mut new_exprs: Arena<Expression> = Arena::new();
+    let mut old_to_new: Vec<Option<Handle<Expression>>> = vec![None; old_len];
+    let mut extra_emits: Vec<Option<Range<Expression>>> = vec![None; old_len];
+
+    let append_guarded_word_load = |new_exprs: &mut Arena<Expression>,
+                                    sbuf_ptr: Handle<Expression>,
+                                    buf_len: Handle<Expression>,
+                                    max_idx: Handle<Expression>,
+                                    zero: Handle<Expression>,
+                                    word_idx: Handle<Expression>|
+     -> Handle<Expression> {
+        let in_bounds = new_exprs.append(
+            Expression::Binary {
+                op: BinaryOperator::Less,
+                left: word_idx,
+                right: buf_len,
+            },
+            Span::UNDEFINED,
+        );
+        let safe_idx = new_exprs.append(
+            Expression::Math {
+                fun: MathFunction::Min,
+                arg: word_idx,
+                arg1: Some(max_idx),
+                arg2: None,
+                arg3: None,
+            },
+            Span::UNDEFINED,
+        );
+        let elem_ptr = new_exprs.append(
+            Expression::Access {
+                base: sbuf_ptr,
+                index: safe_idx,
+            },
+            Span::UNDEFINED,
+        );
+        let raw_val = new_exprs.append(Expression::Load { pointer: elem_ptr }, Span::UNDEFINED);
+        new_exprs.append(
+            Expression::Select {
+                condition: in_bounds,
+                accept: raw_val,
+                reject: zero,
+            },
+            Span::UNDEFINED,
+        )
+    };
+
+    for (old_h, expr) in func.expressions.iter() {
+        let old_idx = old_h.index();
+        if chains[old_idx].is_some() {
+            // Pointer expression into a folded CBV: elide completely.
+            continue;
+        }
+        if let Expression::Load { pointer } = *expr
+            && let Some(chain) = chains[pointer.index()]
+        {
+            match chain {
+                CbvChain::CompPtr { cb, vec_idx, comp } => {
+                    let sbuf = cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
+                    // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
+                    let sbuf_ptr =
+                        new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
+                    let zero =
+                        new_exprs.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+                    let one =
+                        new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+                    let const_four = matches!(vec_idx, CbvIdx::Dyn(_))
+                        .then(|| new_exprs.append(Expression::Literal(Literal::U32(4)), Span::UNDEFINED));
+                    let const_word_lit = match (vec_idx, comp) {
+                        (CbvIdx::Const(k), CbvIdx::Const(c)) => Some(new_exprs.append(
+                            Expression::Literal(Literal::U32(k.saturating_mul(4).saturating_add(c))),
+                            Span::UNDEFINED,
+                        )),
+                        (CbvIdx::Const(k), CbvIdx::Dyn(_)) => Some(new_exprs.append(
+                            Expression::Literal(Literal::U32(k.saturating_mul(4))),
+                            Span::UNDEFINED,
+                        )),
+                        (CbvIdx::Dyn(_), CbvIdx::Const(c)) if c > 0 => Some(new_exprs.append(
+                            Expression::Literal(Literal::U32(c)),
+                            Span::UNDEFINED,
+                        )),
+                        _ => None,
+                    };
+
+                    let buf_len =
+                        new_exprs.append(Expression::ArrayLength(sbuf_ptr), Span::UNDEFINED);
+                    let clamped_len = new_exprs.append(
+                        Expression::Math {
+                            fun: MathFunction::Max,
+                            arg: buf_len,
+                            arg1: Some(one),
+                            arg2: None,
+                            arg3: None,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    let max_idx = new_exprs.append(
+                        Expression::Binary {
+                            op: BinaryOperator::Subtract,
+                            left: clamped_len,
+                            right: one,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    let word_idx = match (vec_idx, comp) {
+                        (CbvIdx::Const(_), CbvIdx::Const(_)) => {
+                            const_word_lit.expect("const word lit")
+                        }
+                        (CbvIdx::Const(_), CbvIdx::Dyn(c_h)) => {
+                            let c_mapped = old_to_new[c_h.index()].expect("mapped comp idx");
+                            let c_u32 = new_exprs.append(
+                                Expression::As {
+                                    expr: c_mapped,
+                                    kind: ScalarKind::Uint,
+                                    convert: Some(4),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            let base_lit = const_word_lit.expect("const base lit");
+                            new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Add,
+                                    left: base_lit,
+                                    right: c_u32,
+                                },
+                                Span::UNDEFINED,
+                            )
+                        }
+                        (CbvIdx::Dyn(v_h), CbvIdx::Const(c)) => {
+                            let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
+                            let v_u32 = new_exprs.append(
+                                Expression::As {
+                                    expr: v_mapped,
+                                    kind: ScalarKind::Uint,
+                                    convert: Some(4),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            let base_w = new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Multiply,
+                                    left: v_u32,
+                                    right: const_four.expect("const four"),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            if c == 0 {
+                                base_w
+                            } else {
+                                new_exprs.append(
+                                    Expression::Binary {
+                                        op: BinaryOperator::Add,
+                                        left: base_w,
+                                        right: const_word_lit.expect("const c lit"),
+                                    },
+                                    Span::UNDEFINED,
+                                )
+                            }
+                        }
+                        (CbvIdx::Dyn(v_h), CbvIdx::Dyn(c_h)) => {
+                            let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
+                            let c_mapped = old_to_new[c_h.index()].expect("mapped comp idx");
+                            let v_u32 = new_exprs.append(
+                                Expression::As {
+                                    expr: v_mapped,
+                                    kind: ScalarKind::Uint,
+                                    convert: Some(4),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            let c_u32 = new_exprs.append(
+                                Expression::As {
+                                    expr: c_mapped,
+                                    kind: ScalarKind::Uint,
+                                    convert: Some(4),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            let base_w = new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Multiply,
+                                    left: v_u32,
+                                    right: const_four.expect("const four"),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Add,
+                                    left: base_w,
+                                    right: c_u32,
+                                },
+                                Span::UNDEFINED,
+                            )
+                        }
+                    };
+                    let val = append_guarded_word_load(
+                        &mut new_exprs,
+                        sbuf_ptr,
+                        buf_len,
+                        max_idx,
+                        zero,
+                        word_idx,
+                    );
+                    extra_emits[old_idx] = Some(Range::new_from_bounds(buf_len, val));
+                    old_to_new[old_idx] = Some(val);
+                    continue;
+                }
+                CbvChain::VecPtr { cb, vec_idx } => {
+                    let sbuf = cb_to_sbuf[cb.index()].expect("folded CBV must have target sbuf");
+                    // Append all pre-emitted expressions FIRST so all emitted ops stay contiguous.
+                    let sbuf_ptr =
+                        new_exprs.append(Expression::GlobalVariable(sbuf), Span::UNDEFINED);
+                    let zero =
+                        new_exprs.append(Expression::Literal(Literal::U32(0)), Span::UNDEFINED);
+                    let one =
+                        new_exprs.append(Expression::Literal(Literal::U32(1)), Span::UNDEFINED);
+                    let (const_four, lane_lits) = match vec_idx {
+                        CbvIdx::Const(k) => {
+                            let base = k.saturating_mul(4);
+                            let lits = [
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(base)),
+                                    Span::UNDEFINED,
+                                ),
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(base.saturating_add(1))),
+                                    Span::UNDEFINED,
+                                ),
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(base.saturating_add(2))),
+                                    Span::UNDEFINED,
+                                ),
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(base.saturating_add(3))),
+                                    Span::UNDEFINED,
+                                ),
+                            ];
+                            (None, lits)
+                        }
+                        CbvIdx::Dyn(_) => {
+                            let four = new_exprs
+                                .append(Expression::Literal(Literal::U32(4)), Span::UNDEFINED);
+                            let lits = [
+                                zero,
+                                one,
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(2)),
+                                    Span::UNDEFINED,
+                                ),
+                                new_exprs.append(
+                                    Expression::Literal(Literal::U32(3)),
+                                    Span::UNDEFINED,
+                                ),
+                            ];
+                            (Some(four), lits)
+                        }
+                    };
+
+                    let buf_len =
+                        new_exprs.append(Expression::ArrayLength(sbuf_ptr), Span::UNDEFINED);
+                    let clamped_len = new_exprs.append(
+                        Expression::Math {
+                            fun: MathFunction::Max,
+                            arg: buf_len,
+                            arg1: Some(one),
+                            arg2: None,
+                            arg3: None,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    let max_idx = new_exprs.append(
+                        Expression::Binary {
+                            op: BinaryOperator::Subtract,
+                            left: clamped_len,
+                            right: one,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    let dyn_base = match vec_idx {
+                        CbvIdx::Const(_) => None,
+                        CbvIdx::Dyn(v_h) => {
+                            let v_mapped = old_to_new[v_h.index()].expect("mapped vec idx");
+                            let v_u32 = new_exprs.append(
+                                Expression::As {
+                                    expr: v_mapped,
+                                    kind: ScalarKind::Uint,
+                                    convert: Some(4),
+                                },
+                                Span::UNDEFINED,
+                            );
+                            Some(new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Multiply,
+                                    left: v_u32,
+                                    right: const_four.expect("const four"),
+                                },
+                                Span::UNDEFINED,
+                            ))
+                        }
+                    };
+                    let mut comps = Vec::with_capacity(4);
+                    for (lane, &lit) in lane_lits.iter().enumerate() {
+                        let word_idx = match dyn_base {
+                            None => lit,
+                            Some(bw) if lane == 0 => bw,
+                            Some(bw) => new_exprs.append(
+                                Expression::Binary {
+                                    op: BinaryOperator::Add,
+                                    left: bw,
+                                    right: lit,
+                                },
+                                Span::UNDEFINED,
+                            ),
+                        };
+                        comps.push(append_guarded_word_load(
+                            &mut new_exprs,
+                            sbuf_ptr,
+                            buf_len,
+                            max_idx,
+                            zero,
+                            word_idx,
+                        ));
+                    }
+                    let composed = new_exprs.append(
+                        Expression::Compose {
+                            ty: vec4_u32_ty,
+                            components: comps,
+                        },
+                        Span::UNDEFINED,
+                    );
+                    extra_emits[old_idx] = Some(Range::new_from_bounds(buf_len, composed));
+                    old_to_new[old_idx] = Some(composed);
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let mut cloned = expr.clone();
+        remap_expr_handles(&mut cloned, &mut |child| {
+            old_to_new[child.index()].expect("referenced expression must be mapped")
+        });
+        let new_h = new_exprs.append(cloned, func.expressions.get_span(old_h));
+        old_to_new[old_idx] = Some(new_h);
+    }
+
+    let map_h = |h: Handle<Expression>| old_to_new[h.index()].expect("mapped handle");
+    let emit_fn = |range: Range<Expression>, out_block: &mut Block, span: Span| {
+        let mut run: Option<(Handle<Expression>, Handle<Expression>)> = None;
+        let flush = |run: &mut Option<(Handle<Expression>, Handle<Expression>)>,
+                     out_block: &mut Block| {
+            if let Some((first, last)) = run.take() {
+                out_block.push(Statement::Emit(Range::new_from_bounds(first, last)), span);
+            }
+        };
+        for old_h in range {
+            if let Some(sub) = extra_emits[old_h.index()].clone() {
+                flush(&mut run, out_block);
+                out_block.push(Statement::Emit(sub), span);
+                continue;
+            }
+            if let Some(new_h) = old_to_new[old_h.index()] {
+                if is_pre_emitted_expr(&new_exprs[new_h]) {
+                    continue;
+                }
+                match run {
+                    Some((first, last)) if last.index() + 1 == new_h.index() => {
+                        run = Some((first, new_h));
+                    }
+                    Some(_) => {
+                        flush(&mut run, out_block);
+                        run = Some((new_h, new_h));
+                    }
+                    None => {
+                        run = Some((new_h, new_h));
+                    }
+                }
+            }
+        }
+        flush(&mut run, out_block);
+    };
+
+    remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+
+    for (_, lv) in func.local_variables.iter_mut() {
+        if let Some(ref mut init) = lv.init {
+            *init = map_h(*init);
+        }
+    }
+    if !func.named_expressions.is_empty() {
+        let old_named = std::mem::take(&mut func.named_expressions);
+        let mut new_named = FastIndexMap::default();
+        for (old_h, name) in old_named {
+            if let Some(new_h) = old_to_new.get(old_h.index()).copied().flatten() {
+                new_named.insert(new_h, name);
+            }
+        }
+        func.named_expressions = new_named;
+    }
+    func.expressions = new_exprs;
+}
+
+/// Fold `Rdna2Cbv` (`struct { data: array<vec4<u32>, N> }`) globals into an existing non-atomic
+/// `array<u32>` storage buffer that shares the exact same canonical [`WgslBindingSource`]:
+/// * Always folds `var<storage, read> cb: Rdna2Cbv` into `array<u32>` (`-1` storage buffer).
+/// * When `uniform_buffers > limits.max_uniform_buffers`, also folds non-`RootConstants`
+///   `var<uniform> cb: Rdna2Cbv` into `array<u32>` (`-1` uniform buffer, `0` storage buffers added).
+///
+/// Returns `(storage_folded, cbv_uniform_merged)`.
+fn fold_cbv_into_existing_storage_buffers(
+    module: &mut Module,
+    bindings: &mut Vec<WgslBindingInfo>,
+    rt_arena: bool,
+    has_mesh_output: bool,
+    limits: StageBindingLimits,
+) -> (usize, usize) {
+    if module.global_variables.len() < 2 || bindings.len() < 2 {
+        return (0, 0);
+    }
+    let known_table_sgprs = KnownTableSgprs::from_bindings(bindings);
+    let slot_index = SlotIndex::new(bindings);
+    let counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    let need_uniform_fold = counts.uniform_buffers > limits.max_uniform_buffers;
+
+    // Collect lowest-slot non-atomic dynamic `array<u32>` storage buffer per canonical source.
+    let mut sbuf_by_src: BTreeMap<WgslBindingSource, ((u32, u32), Handle<GlobalVariable>)> =
+        BTreeMap::new();
+    for (h, var) in module.global_variables.iter() {
+        if !matches!(var.space, AddressSpace::Storage { .. }) {
+            continue;
+        }
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if rb.group == RUNTIME_OWNED_GROUP || !is_runtime_u32_storage_array(module, var.ty) {
+            continue;
+        }
+        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+            continue;
+        };
+        let Some(raw_src) = bindings[b_idx].source else {
+            continue;
+        };
+        let canon =
+            canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+        let slot = (rb.group, rb.binding);
+        sbuf_by_src
+            .entry(canon)
+            .and_modify(|cur| {
+                if slot < cur.0 {
+                    *cur = (slot, h);
+                }
+            })
+            .or_insert((slot, h));
+    }
+    if sbuf_by_src.is_empty() {
+        return (0, 0);
+    }
+
+    let num_globals = module.global_variables.len();
+    let mut candidate_targets: Vec<Option<(Handle<GlobalVariable>, bool)>> = vec![None; num_globals];
+    let mut any_candidate = false;
+
+    for (h, var) in module.global_variables.iter() {
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if rb.group == RUNTIME_OWNED_GROUP || is_rdna2_cbv_vec4_u32_struct(module, var.ty).is_none()
+        {
+            continue;
+        }
+        let is_uniform = match var.space {
+            AddressSpace::Uniform if need_uniform_fold => true,
+            AddressSpace::Storage { access } if !access.contains(StorageAccess::STORE) => false,
+            _ => continue,
+        };
+        let Some(b_idx) = slot_index.get(rb.group, rb.binding) else {
+            continue;
+        };
+        let Some(raw_src) = bindings[b_idx].source else {
+            continue;
+        };
+        if is_uniform && matches!(raw_src, WgslBindingSource::RootConstants { .. }) {
+            continue;
+        }
+        let canon =
+            canonicalize_binding_source_with(raw_src, &|sgpr| known_table_sgprs.contains(sgpr));
+        if let Some(&(_, target_sbuf)) = sbuf_by_src.get(&canon)
+            && target_sbuf != h
+        {
+            candidate_targets[h.index()] = Some((target_sbuf, is_uniform));
+            any_candidate = true;
+        }
+    }
+    if !any_candidate {
+        return (0, 0);
+    }
+
+    let candidate_bits: Vec<bool> = candidate_targets.iter().map(Option::is_some).collect();
+    let mut disqualified = vec![false; num_globals];
+    for ep in &module.entry_points {
+        let _ = classify_cbv_chains_in_function(&ep.function, &candidate_bits, &mut disqualified);
+    }
+    for (_, func) in module.functions.iter() {
+        let _ = classify_cbv_chains_in_function(func, &candidate_bits, &mut disqualified);
+    }
+
+    let mut cb_to_sbuf: Vec<Option<Handle<GlobalVariable>>> = vec![None; num_globals];
+    let mut actions: Vec<GlobalAction> = Vec::new();
+    let mut storage_folded = 0usize;
+    let mut uniform_merged = 0usize;
+
+    for (idx, target) in candidate_targets.into_iter().enumerate() {
+        let Some((sbuf_h, is_uniform)) = target else {
+            continue;
+        };
+        if disqualified[idx] {
+            continue;
+        }
+        if actions.is_empty() {
+            actions.resize(num_globals, GlobalAction::Keep);
+        }
+        cb_to_sbuf[idx] = Some(sbuf_h);
+        actions[idx] = GlobalAction::Prune;
+        if is_uniform {
+            uniform_merged += 1;
+        } else {
+            storage_folded += 1;
+        }
+    }
+
+    if storage_folded == 0 && uniform_merged == 0 {
+        return (0, 0);
+    }
+
+    let vec4_u32_ty = module.types.insert(
+        Type {
+            name: None,
+            inner: TypeInner::Vector {
+                size: VectorSize::Quad,
+                scalar: Scalar::U32,
+            },
+        },
+        Span::UNDEFINED,
+    );
+
+    for ep in &mut module.entry_points {
+        rewrite_folded_cbvs_in_function(&mut ep.function, &cb_to_sbuf, vec4_u32_ty);
+    }
+    for (_, func) in module.functions.iter_mut() {
+        rewrite_folded_cbvs_in_function(func, &cb_to_sbuf, vec4_u32_ty);
+    }
+
+    rebuild_globals_with_remap(module, &actions);
+    sync_bindings_with_module(module, bindings);
+
+    (storage_folded, uniform_merged)
+}
+
+fn trace_root_global_in_func(
+    func: &Function,
+    mut expr: Handle<Expression>,
+) -> Option<Handle<GlobalVariable>> {
+    for _ in 0..64 {
+        let Ok(e) = func.expressions.try_get(expr) else {
+            return None;
+        };
+        match *e {
+            Expression::GlobalVariable(g) => return Some(g),
+            Expression::Access { base, .. } | Expression::AccessIndex { base, .. } => {
+                expr = base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn module_has_pointer_in_space(module: &Module, check_space: impl Fn(AddressSpace) -> bool) -> bool {
+    let type_uses_space = |ty: Handle<Type>| -> bool {
+        if ty.index() >= module.types.len() {
+            return false;
+        }
+        match module.types[ty].inner {
+            TypeInner::Pointer { space, .. } | TypeInner::ValuePointer { space, .. } => {
+                check_space(space)
+            }
+            _ => false,
+        }
+    };
+    for (_, func) in module.functions.iter() {
+        if func.arguments.iter().any(|a| type_uses_space(a.ty))
+            || func.local_variables.iter().any(|(_, lv)| type_uses_space(lv.ty))
+        {
+            return true;
+        }
+    }
+    for ep in &module.entry_points {
+        if ep.function.arguments.iter().any(|a| type_uses_space(a.ty))
+            || ep
+                .function
+                .local_variables
+                .iter()
+                .any(|(_, lv)| type_uses_space(lv.ty))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_call_arg_globals(module: &Module) -> Vec<bool> {
+    let mut used = vec![false; module.global_variables.len()];
+    fn scan_block(block: &Block, func: &Function, used: &mut [bool]) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::Call { arguments, .. } => {
+                    for &arg in arguments {
+                        if let Some(g) = trace_root_global_in_func(func, arg)
+                            && g.index() < used.len()
+                        {
+                            used[g.index()] = true;
+                        }
+                    }
+                }
+                Statement::Block(inner) => scan_block(inner, func, used),
+                Statement::If { accept, reject, .. } => {
+                    scan_block(accept, func, used);
+                    scan_block(reject, func, used);
+                }
+                Statement::Switch { cases, .. } => {
+                    for case in cases {
+                        scan_block(&case.body, func, used);
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    scan_block(body, func, used);
+                    scan_block(continuing, func, used);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ep in &module.entry_points {
+        scan_block(&ep.function.body, &ep.function, &mut used);
+    }
+    for (_, func) in module.functions.iter() {
+        scan_block(&func.body, func, &mut used);
+    }
+    used
+}
+
+fn collect_array_length_globals(module: &Module) -> Vec<bool> {
+    let mut used = vec![false; module.global_variables.len()];
+    let mut scan_fn = |func: &Function| {
+        for (_, expr) in func.expressions.iter() {
+            if let Expression::ArrayLength(base) = *expr
+                && let Some(g) = trace_root_global_in_func(func, base)
+                && g.index() < used.len()
+            {
+                used[g.index()] = true;
+            }
+        }
+    };
+    for ep in &module.entry_points {
+        scan_fn(&ep.function);
+    }
+    for (_, func) in module.functions.iter() {
+        scan_fn(func);
+    }
+    used
+}
+
+fn collect_written_image_globals(module: &Module) -> Vec<bool> {
+    let mut written = vec![false; module.global_variables.len()];
+    fn scan_block(block: &Block, func: &Function, written: &mut [bool]) {
+        for stmt in block.iter() {
+            match stmt {
+                Statement::ImageStore { image, .. } | Statement::ImageAtomic { image, .. } => {
+                    if let Some(g) = trace_root_global_in_func(func, *image)
+                        && g.index() < written.len()
+                    {
+                        written[g.index()] = true;
+                    }
+                }
+                Statement::Block(inner) => scan_block(inner, func, written),
+                Statement::If { accept, reject, .. } => {
+                    scan_block(accept, func, written);
+                    scan_block(reject, func, written);
+                }
+                Statement::Switch { cases, .. } => {
+                    for case in cases {
+                        scan_block(&case.body, func, written);
+                    }
+                }
+                Statement::Loop {
+                    body, continuing, ..
+                } => {
+                    scan_block(body, func, written);
+                    scan_block(continuing, func, written);
+                }
+                _ => {}
+            }
+        }
+    }
+    for ep in &module.entry_points {
+        scan_block(&ep.function.body, &ep.function, &mut written);
+    }
+    for (_, func) in module.functions.iter() {
+        scan_block(&func.body, func, &mut written);
+    }
+    written
+}
+
+/// Conservative check for whether a Naga type is 100% valid in WebGPU baseline `var<uniform>`
+/// (no runtime-sized arrays, atomics, or opaque types; 16-byte array strides and struct member
+/// alignment rules; total byte size `1..=65536`).
+fn is_strict_uniform_compatible_type(module: &Module, ty: Handle<Type>, depth: usize) -> Option<u32> {
+    const MAX_UNIFORM_BYTES: u32 = 65_536;
+    if depth > 32 || ty.index() >= module.types.len() {
+        return None;
+    }
+    match &module.types[ty].inner {
+        TypeInner::Scalar(s) => match s.kind {
+            ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint if s.width == 4 => Some(4),
+            _ => None,
+        },
+        TypeInner::Vector { size, scalar } => match scalar.kind {
+            ScalarKind::Float | ScalarKind::Sint | ScalarKind::Uint if scalar.width == 4 => {
+                Some((*size as u32) * 4)
+            }
+            _ => None,
+        },
+        TypeInner::Matrix {
+            columns,
+            rows,
+            scalar,
+        } => {
+            if scalar.kind != ScalarKind::Float || scalar.width != 4 {
+                return None;
+            }
+            let col_stride = match rows {
+                VectorSize::Bi => 8u32,
+                VectorSize::Tri | VectorSize::Quad => 16u32,
+            };
+            let bytes = (*columns as u32).checked_mul(col_stride)?;
+            (bytes <= MAX_UNIFORM_BYTES).then_some(bytes)
+        }
+        TypeInner::Array {
+            base,
+            size: ArraySize::Constant(count),
+            stride,
+        } => {
+            if *stride == 0 || !stride.is_multiple_of(16) {
+                return None;
+            }
+            let _ = is_strict_uniform_compatible_type(module, *base, depth + 1)?;
+            let bytes = stride.checked_mul(count.get())?;
+            (bytes <= MAX_UNIFORM_BYTES).then_some(bytes)
+        }
+        TypeInner::Struct { members, span } => {
+            if members.is_empty() || *span == 0 || *span > MAX_UNIFORM_BYTES {
+                return None;
+            }
+            for (idx, m) in members.iter().enumerate() {
+                let m_size = is_strict_uniform_compatible_type(module, m.ty, depth + 1)?;
+                let is_struct_or_array = matches!(
+                    module.types[m.ty].inner,
+                    TypeInner::Struct { .. } | TypeInner::Array { .. }
+                );
+                if is_struct_or_array && !m.offset.is_multiple_of(16) {
+                    return None;
+                }
+                if matches!(module.types[m.ty].inner, TypeInner::Struct { .. }) {
+                    let padded = m_size.checked_add(15)? & !15;
+                    let next_off = members.get(idx + 1).map_or(*span, |n| n.offset);
+                    if next_off < m.offset.checked_add(padded)? {
+                        return None;
+                    }
+                }
+            }
+            Some(*span)
+        }
+        _ => None,
+    }
+}
+
+/// Ensure a `Literal::I32(0)` expression exists in `func.expressions` at an index strictly `< min_idx`.
+/// Reuses an existing `Literal::I32(0)` if one already precedes `min_idx`; otherwise inserts a new
+/// `Literal::I32(0)` at index `0` and shifts all existing expression handles by `+1`.
+fn ensure_i32_zero_before(func: &mut Function, min_idx: usize) -> Handle<Expression> {
+    for (h, expr) in func.expressions.iter() {
+        if h.index() >= min_idx {
+            break;
+        }
+        if matches!(expr, Expression::Literal(Literal::I32(0))) {
+            return h;
+        }
+    }
+
+    let old_len = func.expressions.len();
+    let mut new_exprs: Arena<Expression> = Arena::new();
+    let zero_h = new_exprs.append(Expression::Literal(Literal::I32(0)), Span::UNDEFINED);
+    let mut old_to_new: Vec<Handle<Expression>> = Vec::with_capacity(old_len);
+    for (old_h, expr) in func.expressions.iter() {
+        let mut cloned = expr.clone();
+        remap_expr_handles(&mut cloned, &mut |child| old_to_new[child.index()]);
+        let new_h = new_exprs.append(cloned, func.expressions.get_span(old_h));
+        old_to_new.push(new_h);
+    }
+
+    let map_h = |h: Handle<Expression>| old_to_new[h.index()];
+    let emit_fn = |range: Range<Expression>, out_block: &mut Block, span: Span| {
+        if let Some((first, last)) = range.first_and_last() {
+            out_block.push(
+                Statement::Emit(Range::new_from_bounds(map_h(first), map_h(last))),
+                span,
+            );
+        }
+    };
+    remap_block_with_emit(&mut func.body, &map_h, &emit_fn);
+
+    for (_, lv) in func.local_variables.iter_mut() {
+        if let Some(ref mut init) = lv.init {
+            *init = map_h(*init);
+        }
+    }
+    if !func.named_expressions.is_empty() {
+        let old_named = std::mem::take(&mut func.named_expressions);
+        let mut new_named = FastIndexMap::default();
+        for (old_h, name) in old_named {
+            new_named.insert(map_h(old_h), name);
+        }
+        func.named_expressions = new_named;
+    }
+    func.expressions = new_exprs;
+    zero_h
+}
+
+/// Demote strictly read-only storage textures (`ImageClass::Storage` with zero `ImageStore` or
+/// `ImageAtomic` uses) to sampled textures (`ImageClass::Sampled`) when `storage_textures` exceed
+/// `limits.max_storage_textures` and `sampled_textures` have headroom.
+fn demote_readonly_storage_textures(
+    module: &mut Module,
+    mut bindings: Option<&mut Vec<WgslBindingInfo>>,
+    skip_runtime_group: bool,
+    limits: StageBindingLimits,
+) -> usize {
+    let counts = match bindings.as_deref() {
+        Some(b) => StageBindingCounts::from_wgsl_bindings(b, false, false),
+        None => StageBindingCounts::from_naga_module(module),
+    };
+    if counts.storage_textures <= limits.max_storage_textures
+        || counts.sampled_textures >= limits.max_sampled_textures
+    {
+        return 0;
+    }
+    let budget = (counts.storage_textures - limits.max_storage_textures)
+        .min(limits.max_sampled_textures - counts.sampled_textures);
+
+    let written = collect_written_image_globals(module);
+    let call_args = collect_call_arg_globals(module);
+    let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, ImageDimension, bool, ScalarKind)> =
+        Vec::new();
+    for (h, var) in module.global_variables.iter() {
+        if var.space != AddressSpace::Handle {
+            continue;
+        }
+        let Some(rb) = var.binding else {
+            continue;
+        };
+        if skip_runtime_group && rb.group == RUNTIME_OWNED_GROUP {
+            continue;
+        }
+        if written[h.index()] || call_args[h.index()] {
+            continue;
+        }
+        let TypeInner::Image {
+            dim,
+            arrayed,
+            class: ImageClass::Storage { format, access },
+        } = module.types[var.ty].inner
+        else {
+            continue;
+        };
+        if access.contains(StorageAccess::ATOMIC) || dim == ImageDimension::Cube {
+            continue;
+        }
+        let Some(scalar_kind) = storage_format_to_sampled_scalar_kind(format) else {
+            continue;
+        };
+        candidates.push(((rb.group, rb.binding), h, dim, arrayed, scalar_kind));
+    }
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // Demote highest `(group, binding)` slots first for deterministic layouts.
+    candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut demoted_bits = vec![false; module.global_variables.len()];
+    let mut demoted = 0usize;
+
+    for (slot, h, dim, arrayed, scalar_kind) in candidates.into_iter().take(budget) {
+        let sampled_ty = module.types.insert(
+            Type {
+                name: None,
+                inner: TypeInner::Image {
+                    dim,
+                    arrayed,
+                    class: ImageClass::Sampled {
+                        kind: scalar_kind,
+                        multi: false,
+                    },
+                },
+            },
+            Span::UNDEFINED,
+        );
+        module.global_variables[h].ty = sampled_ty;
+        demoted_bits[h.index()] = true;
+        if let Some(ref mut bvec) = bindings {
+            if let Some(b) = bvec
+                .iter_mut()
+                .find(|b| b.group == slot.0 && b.binding == slot.1)
+            {
+                b.kind = sampled_texture_kind_str(dim, arrayed);
+                b.storage_format = None;
+            }
+        }
+        demoted += 1;
+    }
+
+    if demoted > 0 {
+        let patch_fn = |func: &mut Function| {
+            let mut min_load_idx: Option<usize> = None;
+            for (expr_h, expr) in func.expressions.iter() {
+                if let Expression::ImageLoad {
+                    image,
+                    level: None,
+                    ..
+                } = *expr
+                    && let Some(g) = trace_root_global_in_func(func, image)
+                    && demoted_bits[g.index()]
+                {
+                    min_load_idx = Some(min_load_idx.map_or(expr_h.index(), |m| m.min(expr_h.index())));
+                }
+            }
+            let Some(earliest) = min_load_idx else {
+                return;
+            };
+            let zero_i32 = ensure_i32_zero_before(func, earliest);
+            let mut to_patch = Vec::new();
+            for (expr_h, expr) in func.expressions.iter() {
+                if let Expression::ImageLoad {
+                    image,
+                    level: None,
+                    ..
+                } = *expr
+                    && let Some(g) = trace_root_global_in_func(func, image)
+                    && demoted_bits[g.index()]
+                {
+                    to_patch.push(expr_h);
+                }
+            }
+            for expr_h in to_patch {
+                if let Expression::ImageLoad { ref mut level, .. } = func.expressions[expr_h] {
+                    *level = Some(zero_i32);
+                }
+            }
+        };
+        for ep in &mut module.entry_points {
+            patch_fn(&mut ep.function);
+        }
+        for (_, func) in module.functions.iter_mut() {
+            patch_fn(func);
+        }
+    }
+
+    demoted
+}
+
+/// Prune every unreferenced `@group/@binding` global variable from a standalone [`naga::Module`]
+/// (when `module.entry_points` is non-empty).
+pub fn prune_unreferenced_naga_globals(module: &mut Module) -> usize {
+    if module.entry_points.is_empty() || module.global_variables.is_empty() {
+        return 0;
+    }
+    let referenced = collect_referenced_globals_bits(module);
+    let mut actions: Vec<GlobalAction> = Vec::new();
+    let mut pruned = 0usize;
+    for (h, var) in module.global_variables.iter() {
+        if var.binding.is_none() {
+            continue;
+        }
+        if !referenced[h.index()] {
+            if actions.is_empty() {
+                actions.resize(module.global_variables.len(), GlobalAction::Keep);
+            }
+            actions[h.index()] = GlobalAction::Prune;
+            pruned += 1;
+        }
+    }
+    if pruned > 0 {
+        rebuild_globals_with_remap(module, &actions);
+    }
+    pruned
+}
+
+/// Losslessly compact per-stage resource bindings in a standalone [`naga::Module`] (e.g. SPIR-V /
+/// WGSL lowered via `crate::lower`) ONLY when the module has entry points and exceeds `limits`:
+/// 1. Prunes unreferenced `@group/@binding` globals.
+/// 2. Promotes excess `var<uniform>` bindings (`> limits.max_uniform_buffers`) to
+///    `var<storage, read>` when storage-buffer headroom exists and no helper pointer types conflict.
+/// 3. Demotes excess fixed-size uniform-compatible `var<storage, read>` bindings
+///    (`> limits.max_storage_buffers`, no `arrayLength`) to `var<uniform>` when uniform headroom
+///    exists.
+/// 4. Demotes excess strictly read-only storage textures (`> limits.max_storage_textures`, zero
+///    writes) to sampled textures (`textureLoad(..., 0)`) when sampled-texture headroom exists.
+pub fn compact_naga_stage_bindings(
+    module: &mut Module,
+    limits: StageBindingLimits,
+) -> NagaStageBindingCompactStats {
+    let mut stats = NagaStageBindingCompactStats::default();
+    if module.entry_points.is_empty() {
+        return stats;
+    }
+    let initial_audit = StageBindingLimitAudit::audit_naga_module(module, limits);
+    if initial_audit.within_limits() {
+        return stats;
+    }
+
+    // 1. Prune unreferenced resource globals across all classes.
+    stats.dead_bindings_pruned += prune_unreferenced_naga_globals(module);
+
+    // 2. Uniform -> read-only-storage spillover when uniform_buffers > limit and storage headroom exists.
+    let counts = StageBindingCounts::from_naga_module(module);
+    if counts.uniform_buffers > limits.max_uniform_buffers
+        && counts.storage_buffers < limits.max_storage_buffers
+        && !module_has_pointer_in_space(module, |s| s == AddressSpace::Uniform)
+    {
+        let budget = (counts.uniform_buffers - limits.max_uniform_buffers)
+            .min(limits.max_storage_buffers - counts.storage_buffers);
+        let call_args = collect_call_arg_globals(module);
+        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(h, var)| {
+                if var.space != AddressSpace::Uniform || call_args[h.index()] {
+                    return None;
+                }
+                let rb = var.binding?;
+                Some(((rb.group, rb.binding), h))
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, h) in candidates.into_iter().take(budget) {
+            module.global_variables[h].space = AddressSpace::Storage {
+                access: StorageAccess::LOAD,
+            };
+            stats.uniform_promoted_to_storage += 1;
+        }
+    }
+
+    // 3. Fixed-size read-only-storage -> uniform reverse spillover when storage_buffers > limit
+    //    and uniform headroom exists.
+    let counts = StageBindingCounts::from_naga_module(module);
+    if counts.storage_buffers > limits.max_storage_buffers
+        && counts.uniform_buffers < limits.max_uniform_buffers
+        && !module_has_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+    {
+        let budget = (counts.storage_buffers - limits.max_storage_buffers)
+            .min(limits.max_uniform_buffers - counts.uniform_buffers);
+        let call_args = collect_call_arg_globals(module);
+        let array_len_globals = collect_array_length_globals(module);
+        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>)> = module
+            .global_variables
+            .iter()
+            .filter_map(|(h, var)| {
+                let AddressSpace::Storage { access } = var.space else {
+                    return None;
+                };
+                if access != StorageAccess::LOAD
+                    || call_args[h.index()]
+                    || array_len_globals[h.index()]
+                {
+                    return None;
+                }
+                let rb = var.binding?;
+                let _ = is_strict_uniform_compatible_type(module, var.ty, 0)?;
+                Some(((rb.group, rb.binding), h))
+            })
+            .collect();
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, h) in candidates.into_iter().take(budget) {
+            module.global_variables[h].space = AddressSpace::Uniform;
+            stats.storage_demoted_to_uniform += 1;
+        }
+    }
+
+    // 4. Strictly read-only storage texture -> sampled texture demotion when storage_textures > limit
+    //    and sampled-texture headroom exists.
+    stats.storage_texture_demoted_to_sampled +=
+        demote_readonly_storage_textures(module, None, false, limits);
+
+    stats
+}
+
 /// Run the full post-lowering binding compaction pipeline on `module` and `bindings`:
 /// 1. Deduplicate any bound globals sharing an identical canonical descriptor source and type.
 /// 2. Prune unreferenced bound globals (excluding `preserve_when_within_limits` while within limits).
@@ -1746,10 +3583,17 @@ pub fn deduplicate_module_bindings(
 ///    `preserve_when_within_limits` (e.g., unlowered `buffer_atomic_*`-only UAV placeholders),
 ///    prune those unreferenced placeholders from highest binding downward until the stage fits
 ///    within `limits.max_storage_buffers` (or none remain).
-/// 4. If the stage still exceeds `limits.max_uniform_buffers` and has storage-buffer headroom
+/// 4. Fold `Rdna2Cbv` globals (`var<storage, read>` always; excess non-`RootConstants`
+///    `var<uniform>` when over `limits.max_uniform_buffers`) directly into any existing non-atomic
+///    `array<u32>` storage buffer sharing the exact same canonical descriptor source (0 extra slots).
+/// 5. If the stage still exceeds `limits.max_uniform_buffers` and has storage-buffer headroom
 ///    (`counts.storage_buffers < limits.max_storage_buffers`), promote remaining excess
 ///    non-`RootConstants` `var<uniform>` bindings (highest binding downward) to
 ///    `var<storage, read>` without altering their struct access syntax (`#2340`).
+/// 6. If the stage still exceeds `limits.max_storage_buffers` and has uniform-buffer headroom,
+///    demote eligible fixed-size `var<storage, read> Rdna2Cbv` bindings back to `var<uniform>`.
+/// 7. If the stage still exceeds `limits.max_storage_textures` and has sampled-texture headroom,
+///    demote strictly read-only storage textures (zero writes) to sampled textures.
 pub fn compact_module_bindings(
     module: &mut Module,
     bindings: &mut Vec<WgslBindingInfo>,
@@ -1840,9 +3684,10 @@ pub fn compact_module_bindings(
                         }
                         "storage" | "read-only-storage" => c.storage_buffers += 1,
                         "storage-texture" => c.storage_textures += 1,
-                        "texture_2d" | "texture_2d_array" | "texture_3d" | "texture_cube"
-                        | "texture_cube_array" | "texture_depth_2d" | "texture_depth_2d_array"
-                        | "texture_depth_cube" | "texture_depth_cube_array" | "texture" => {
+                        "texture_1d" | "texture_2d" | "texture_2d_array" | "texture_3d"
+                        | "texture_cube" | "texture_cube_array" | "texture_depth_2d"
+                        | "texture_depth_2d_array" | "texture_depth_cube"
+                        | "texture_depth_cube_array" | "texture" => {
                             c.sampled_textures += 1;
                         }
                         "sampler" | "sampler_comparison" => c.samplers += 1,
@@ -1907,22 +3752,32 @@ pub fn compact_module_bindings(
         }
     }
 
-    // Step 4: Post-compaction uniform -> read-only-storage spillover (#2340).
+    // Step 4: Fold `Rdna2Cbv` globals (`var<storage, read>` always; excess non-RootConstants
+    // `var<uniform>` when over `limits.max_uniform_buffers`) into any existing non-atomic
+    // `array<u32>` storage buffer sharing the exact same canonical descriptor source.
+    let (sbuf_folded, cbv_merged) =
+        fold_cbv_into_existing_storage_buffers(module, bindings, rt_arena, has_mesh_output, limits);
+    stats.duplicate_bindings_folded += sbuf_folded;
+    stats.cbv_merged_into_storage += cbv_merged;
+
+    // Step 5: Post-compaction uniform -> read-only-storage spillover (#2340).
     // If dead/duplicate binding pruning freed storage-buffer headroom, promote any remaining
     // non-RootConstants uniform buffers above `limits.max_uniform_buffers` in-place.
     let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
     if post_counts.uniform_buffers > limits.max_uniform_buffers
         && post_counts.storage_buffers < limits.max_storage_buffers
+        && !module_has_pointer_in_space(module, |s| s == AddressSpace::Uniform)
     {
         let promote_budget = (post_counts.uniform_buffers - limits.max_uniform_buffers)
             .min(limits.max_storage_buffers - post_counts.storage_buffers);
+        let call_args = collect_call_arg_globals(module);
         let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize)> = {
             let slot_index = SlotIndex::new(bindings);
             module
                 .global_variables
                 .iter()
                 .filter_map(|(h, var)| {
-                    if var.space != AddressSpace::Uniform {
+                    if var.space != AddressSpace::Uniform || call_args[h.index()] {
                         return None;
                     }
                     let rb = var.binding?;
@@ -1944,6 +3799,7 @@ pub fn compact_module_bindings(
         };
         // Promote highest binding indices first for deterministic layout.
         candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let mut promoted_here = 0usize;
         for (_, h, b_idx) in candidates.into_iter().take(promote_budget) {
             module.global_variables[h].space = AddressSpace::Storage {
                 access: StorageAccess::LOAD,
@@ -1952,8 +3808,68 @@ pub fn compact_module_bindings(
             bindings[b_idx].min_binding_size_bytes = None;
             bindings[b_idx].highest_vec4_offset = None;
             stats.uniform_promoted_to_storage += 1;
+            promoted_here += 1;
+        }
+        if promoted_here > 0 {
+            stats.duplicate_bindings_folded += deduplicate_module_bindings(module, bindings);
         }
     }
+
+    // Step 6: Reverse spillover — if storage buffers still exceed `limits.max_storage_buffers`
+    // and uniform buffers have headroom, demote fixed-size `var<storage, read> Rdna2Cbv` globals
+    // back to `var<uniform>` with exact reflection metadata.
+    let post_counts = StageBindingCounts::from_wgsl_bindings(bindings, rt_arena, has_mesh_output);
+    if post_counts.storage_buffers > limits.max_storage_buffers
+        && post_counts.uniform_buffers < limits.max_uniform_buffers
+        && !module_has_pointer_in_space(module, |s| matches!(s, AddressSpace::Storage { .. }))
+    {
+        let demote_budget = (post_counts.storage_buffers - limits.max_storage_buffers)
+            .min(limits.max_uniform_buffers - post_counts.uniform_buffers);
+        let call_args = collect_call_arg_globals(module);
+        let array_len_globals = collect_array_length_globals(module);
+        let mut candidates: Vec<((u32, u32), Handle<GlobalVariable>, usize, u32)> = {
+            let slot_index = SlotIndex::new(bindings);
+            module
+                .global_variables
+                .iter()
+                .filter_map(|(h, var)| {
+                    let AddressSpace::Storage { access } = var.space else {
+                        return None;
+                    };
+                    if access != StorageAccess::LOAD
+                        || call_args[h.index()]
+                        || array_len_globals[h.index()]
+                    {
+                        return None;
+                    }
+                    let rb = var.binding?;
+                    if rb.group == RUNTIME_OWNED_GROUP {
+                        return None;
+                    }
+                    let vec4_count = is_rdna2_cbv_vec4_u32_struct(module, var.ty)?;
+                    if vec4_count == 0 || vec4_count > 4096 {
+                        return None;
+                    }
+                    let b_idx = slot_index.get(rb.group, rb.binding)?;
+                    if bindings[b_idx].kind != "read-only-storage" {
+                        return None;
+                    }
+                    Some(((rb.group, rb.binding), h, b_idx, vec4_count))
+                })
+                .collect()
+        };
+        candidates.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for (_, h, b_idx, vec4_count) in candidates.into_iter().take(demote_budget) {
+            module.global_variables[h].space = AddressSpace::Uniform;
+            bindings[b_idx].kind = "uniform";
+            bindings[b_idx].min_binding_size_bytes = Some(vec4_count * 16);
+            bindings[b_idx].highest_vec4_offset = Some(vec4_count - 1);
+        }
+    }
+
+    // Step 7: Demote strictly read-only storage textures (zero writes) to sampled textures
+    // when storage textures exceed `limits.max_storage_textures` and sampled textures have headroom.
+    let _ = demote_readonly_storage_textures(module, Some(bindings), true, limits);
 
     stats
 }
@@ -3256,6 +5172,515 @@ fn main() {
         assert!(!bindings.iter().any(|b| b.name == "cb13"));
         assert!(!bindings.iter().any(|b| b.name == "sb15"));
         assert!(!bindings.iter().any(|b| b.name == "sb16"));
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn canonicalizes_resource_sampler_heap_pow2_stride_shift_mask_and_nonzero_root_table() {
+        // Non-zero v2 RootDescriptor.table_byte_offset proves `user_sgpr` is a table pointer.
+        let bindings = vec![WgslBindingInfo {
+            group: 0,
+            binding: 0,
+            kind: "uniform",
+            name: "cb0".to_string(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: Some(16),
+            highest_vec4_offset: Some(0),
+            source: Some(WgslBindingSource::RootDescriptor {
+                user_sgpr: 4,
+                table_byte_offset: Some(32),
+            }),
+            unresolved_reason: None,
+        }];
+        let known = collect_known_table_sgprs(&bindings);
+        assert!(known.contains(&4));
+        assert_eq!(
+            canonicalize_binding_source(
+                WgslBindingSource::RootDescriptor {
+                    user_sgpr: 4,
+                    table_byte_offset: None,
+                },
+                &known
+            ),
+            WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            }
+        );
+
+        // ResourceHeap / SamplerHeap power-of-two stride vs shift canonicalization.
+        let rh_shift = WgslBindingSource::ResourceHeap {
+            base_user_sgpr: 6,
+            stride: 0,
+            index_user_sgpr: 8,
+            index_shift: 5,
+        };
+        let rh_mul = WgslBindingSource::ResourceHeap {
+            base_user_sgpr: 6,
+            stride: 32,
+            index_user_sgpr: 8,
+            index_shift: 0,
+        };
+        let rh_red = WgslBindingSource::ResourceHeap {
+            base_user_sgpr: 6,
+            stride: 32,
+            index_user_sgpr: 8,
+            index_shift: 5,
+        };
+        assert_eq!(
+            canonicalize_binding_source(rh_shift, &known),
+            canonicalize_binding_source(rh_mul, &known)
+        );
+        assert_eq!(
+            canonicalize_binding_source(rh_shift, &known),
+            canonicalize_binding_source(rh_red, &known)
+        );
+
+        let sh_shift = WgslBindingSource::SamplerHeap {
+            base_user_sgpr: 7,
+            stride: 0,
+            index_user_sgpr: 9,
+            index_shift: 4,
+        };
+        let sh_mul = WgslBindingSource::SamplerHeap {
+            base_user_sgpr: 7,
+            stride: 16,
+            index_user_sgpr: 9,
+            index_shift: 0,
+        };
+        assert_eq!(
+            canonicalize_binding_source(sh_shift, &known),
+            canonicalize_binding_source(sh_mul, &known)
+        );
+
+        // `s_lshr_b32(..., 16)` (mask=u32::MAX) vs `s_bfe_u32(..., 16, 16)` (mask=0xFFFF).
+        let cbv_lshr = CbvIndexedHeapSource {
+            cbv: CbvRefSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            },
+            byte_offset: 12,
+            shift: 5,
+            bit_offset: 16,
+            mask: u32::MAX,
+            stride: 0,
+        };
+        let cbv_bfe = CbvIndexedHeapSource {
+            mask: 0xFFFF,
+            ..cbv_lshr
+        };
+        assert_eq!(
+            canonicalize_binding_source(WgslBindingSource::CbvIndexedResourceHeap(cbv_lshr), &known),
+            canonicalize_binding_source(WgslBindingSource::CbvIndexedResourceHeap(cbv_bfe), &known)
+        );
+    }
+
+    #[test]
+    fn folds_uniform_and_storage_rdna2_cbv_into_existing_runtime_u32_storage_buffer() {
+        let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 4> }\n");
+        let mut bindings = Vec::new();
+        // 13 live uniform buffers (1 over D3D12 limit of 12).
+        // `cb12` aliases `sb0` via ResourceHeap pow2 stride=32 vs shift=5!
+        for i in 0..13u32 {
+            let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+            let source = if i == 12 {
+                WgslBindingSource::ResourceHeap {
+                    base_user_sgpr: 6,
+                    stride: 32,
+                    index_user_sgpr: 8,
+                    index_shift: 0,
+                }
+            } else {
+                WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }
+            };
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "uniform",
+                name: format!("cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(64),
+                highest_vec4_offset: Some(3),
+                source: Some(source),
+                unresolved_reason: None,
+            });
+        }
+        // 16 live `array<u32>` storage buffers (0 headroom!) + 1 `var<storage, read> Rdna2Cbv`
+        // (`cb_ro`) aliasing `sb1` = 17 storage buffers total.
+        for i in 0..16u32 {
+            let b = 20 + i;
+            let access = if i == 0 { "read" } else { "read_write" };
+            let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, {access}> sb{i}: array<u32>;");
+            let source = if i == 0 {
+                WgslBindingSource::ResourceHeap {
+                    base_user_sgpr: 6,
+                    stride: 0,
+                    index_user_sgpr: 8,
+                    index_shift: 5,
+                }
+            } else {
+                WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x400 + i * 32,
+                }
+            };
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: if i == 0 { "read-only-storage" } else { "storage" },
+                name: format!("sb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(source),
+                unresolved_reason: None,
+            });
+        }
+        wgsl.push_str("@group(0) @binding(40) var<storage, read> cb_ro: Rdna2Cbv;\n");
+        bindings.push(WgslBindingInfo {
+            group: 0,
+            binding: 40,
+            kind: "read-only-storage",
+            name: "cb_ro".to_string(),
+            view_dimension: None,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0x420, // exact same source as sb1!
+            }),
+            unresolved_reason: None,
+        });
+
+        wgsl.push_str(
+            "@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+             var acc: u32 = 0u;\n",
+        );
+        for i in 0..12u32 {
+            let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+        }
+        // Exercise BOTH static scalar/vec4 loads and dynamic-index loads on folded CBVs.
+        wgsl.push_str("  let idx: u32 = gid.x & 3u;\n");
+        wgsl.push_str("  let v12 = cb12.data[idx];\n");
+        wgsl.push_str("  acc = acc + v12.x + v12.w + cb12.data[2].y;\n");
+        wgsl.push_str("  let vro = cb_ro.data[1];\n");
+        wgsl.push_str("  acc = acc + vro.z + cb_ro.data[idx].x;\n");
+        for i in 0..16u32 {
+            let _ = writeln!(wgsl, "  acc = acc + sb{i}[0];");
+        }
+        for i in 1..16u32 {
+            let _ = writeln!(wgsl, "  sb{i}[0] = acc;");
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input wgsl");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let stats = compact_module_bindings(
+            &mut module,
+            &mut bindings,
+            false,
+            false,
+            &BTreeSet::new(),
+            limits,
+        );
+
+        assert_eq!(stats.cbv_merged_into_storage, 1);
+        assert_eq!(stats.duplicate_bindings_folded, 1);
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 12);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        assert!(!bindings.iter().any(|b| b.name == "cb12"));
+        assert!(!bindings.iter().any(|b| b.name == "cb_ro"));
+        let emitted = validate_and_roundtrip(&module);
+        assert!(!emitted.contains("cb12"));
+        assert!(!emitted.contains("cb_ro"));
+        assert!(emitted.contains("arrayLength"));
+    }
+
+    #[test]
+    fn reverse_spills_fixed_size_readonly_storage_cbv_to_uniform_when_storage_over_limit() {
+        let mut wgsl = String::from("struct Rdna2Cbv { data: array<vec4<u32>, 4> }\n");
+        let mut bindings = Vec::new();
+        // 4 uniform buffers (8 slots of uniform headroom) + 16 runtime-sized storage buffers
+        // + 2 fixed-size `var<storage, read> Rdna2Cbv` = 18 storage buffers (> 16).
+        for i in 0..4u32 {
+            let _ = writeln!(wgsl, "@group(0) @binding({i}) var<uniform> cb{i}: Rdna2Cbv;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "uniform",
+                name: format!("cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(64),
+                highest_vec4_offset: Some(0),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }),
+                unresolved_reason: None,
+            });
+        }
+        for i in 0..16u32 {
+            let b = 10 + i;
+            let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read_write> sb{i}: array<u32>;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: "storage",
+                name: format!("sb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x200 + i * 32,
+                }),
+                unresolved_reason: None,
+            });
+        }
+        for i in 0..2u32 {
+            let b = 30 + i;
+            let _ = writeln!(wgsl, "@group(0) @binding({b}) var<storage, read> ro_cb{i}: Rdna2Cbv;");
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind: "read-only-storage",
+                name: format!("ro_cb{i}"),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x500 + i * 32,
+                }),
+                unresolved_reason: None,
+            });
+        }
+        wgsl.push_str("@compute @workgroup_size(1, 1, 1)\nfn main() {\n  var acc: u32 = 0u;\n");
+        for i in 0..4u32 {
+            let _ = writeln!(wgsl, "  acc = acc + cb{i}.data[0].x;");
+        }
+        wgsl.push_str("  acc = acc + ro_cb0.data[1].y + ro_cb1.data[3].w;\n");
+        for i in 0..16u32 {
+            let _ = writeln!(wgsl, "  sb{i}[0] = acc;");
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input wgsl");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let _ = compact_module_bindings(
+            &mut module,
+            &mut bindings,
+            false,
+            false,
+            &BTreeSet::new(),
+            limits,
+        );
+
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass after reverse spillover: {audit:?}");
+        assert_eq!(audit.counts.uniform_buffers, 6);
+        assert_eq!(audit.counts.storage_buffers, 16);
+        for name in ["ro_cb0", "ro_cb1"] {
+            let b = bindings.iter().find(|b| b.name == name).expect("demoted binding");
+            assert_eq!(b.kind, "uniform");
+            assert_eq!(b.min_binding_size_bytes, Some(64));
+            assert_eq!(b.highest_vec4_offset, Some(3));
+        }
+        validate_and_roundtrip(&module);
+    }
+
+    #[test]
+    fn demotes_readonly_storage_textures_to_sampled_textures_when_over_limit() {
+        let mut wgsl = String::new();
+        let mut bindings = Vec::new();
+        // 8 write-only storage textures + 2 read-only storage textures (`rgba8unorm`, `r32uint`)
+        // = 10 storage textures (> 8 D3D12 limit), with 2 sampled textures (14 slots headroom).
+        for i in 0..8u32 {
+            let _ = writeln!(
+                wgsl,
+                "@group(0) @binding({i}) var uav{i}: texture_storage_2d<rgba8unorm, write>;"
+            );
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: i,
+                kind: "storage-texture",
+                name: format!("uav{i}"),
+                view_dimension: Some("2d"),
+                storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: i * 32,
+                }),
+                unresolved_reason: None,
+            });
+        }
+        wgsl.push_str("@group(0) @binding(8) var ro_f: texture_storage_2d<rgba8unorm, read>;\n");
+        wgsl.push_str("@group(0) @binding(9) var ro_u: texture_storage_2d<r32uint, read>;\n");
+        wgsl.push_str("@group(0) @binding(10) var srv0: texture_2d<f32>;\n");
+        wgsl.push_str("@group(0) @binding(11) var srv1: texture_2d<f32>;\n");
+        for (b, name, kind, fmt) in [
+            (8u32, "ro_f", "storage-texture", Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM)),
+            (9u32, "ro_u", "storage-texture", Some(32u8)),
+            (10u32, "srv0", "texture_2d", None),
+            (11u32, "srv1", "texture_2d", None),
+        ] {
+            bindings.push(WgslBindingInfo {
+                group: 0,
+                binding: b,
+                kind,
+                name: name.to_string(),
+                view_dimension: Some("2d"),
+                storage_format: fmt,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: b * 32,
+                }),
+                unresolved_reason: None,
+            });
+        }
+        wgsl.push_str(
+            "@compute @workgroup_size(1, 1, 1)\nfn main(@builtin(global_invocation_id) gid: vec3<u32>) {\n\
+             let p = vec2<i32>(i32(gid.x), i32(gid.y));\n\
+             let a = textureLoad(ro_f, p);\n\
+             let b = textureLoad(ro_u, p);\n\
+             let c = textureLoad(srv0, p, 0) + textureLoad(srv1, p, 0);\n\
+             let out_c = a + c + vec4<f32>(f32(b.x), 0.0, 0.0, 1.0);\n",
+        );
+        for i in 0..8u32 {
+            let _ = writeln!(wgsl, "  textureStore(uav{i}, p, out_c);");
+        }
+        wgsl.push_str("}\n");
+
+        let mut module = naga::front::wgsl::parse_str(&wgsl).expect("parse input wgsl");
+        let limits = StageBindingLimits::webgpu_d3d12();
+        let _ = compact_module_bindings(
+            &mut module,
+            &mut bindings,
+            false,
+            false,
+            &BTreeSet::new(),
+            limits,
+        );
+
+        let audit = StageBindingLimitAudit::audit_wgsl_bindings(&bindings, false, false, limits);
+        assert!(audit.within_limits(), "audit must pass after read-only ST demotion: {audit:?}");
+        assert_eq!(audit.counts.storage_textures, 8);
+        assert_eq!(audit.counts.sampled_textures, 4);
+        for name in ["ro_f", "ro_u"] {
+            let b = bindings.iter().find(|b| b.name == name).expect("demoted texture");
+            assert_eq!(b.kind, "texture_2d");
+            assert_eq!(b.storage_format, None);
+        }
+        let emitted = validate_and_roundtrip(&module);
+        assert!(emitted.contains("texture_2d<f32>"));
+        assert!(emitted.contains("texture_2d<u32>"));
+    }
+
+    #[test]
+    fn preserves_incompatible_storage_image_access_during_dedup_and_dedups_general_uniforms() {
+        let wgsl = r#"
+struct CustomUniform {
+    scale: vec4<f32>,
+    bias: vec4<f32>,
+}
+@group(0) @binding(0) var<uniform> u_a: CustomUniform;
+@group(0) @binding(1) var<uniform> u_b: CustomUniform;
+@group(0) @binding(2) var img_ro: texture_storage_2d<rgba8unorm, read>;
+@group(0) @binding(3) var img_wo: texture_storage_2d<rgba8unorm, write>;
+
+@compute @workgroup_size(1, 1, 1)
+fn main() {
+    let p = vec2<i32>(0, 0);
+    let c = textureLoad(img_ro, p) * u_a.scale + u_b.bias;
+    textureStore(img_wo, p, c);
+}
+"#;
+        let mut module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
+        let mut bindings = vec![
+            WgslBindingInfo {
+                group: 0,
+                binding: 0,
+                kind: "uniform",
+                name: "u_a".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(32),
+                highest_vec4_offset: Some(1),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0,
+                }),
+                unresolved_reason: None,
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 1,
+                kind: "uniform",
+                name: "u_b".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(32),
+                highest_vec4_offset: Some(1),
+                source: Some(WgslBindingSource::RootDescriptor {
+                    user_sgpr: 4,
+                    table_byte_offset: None,
+                }),
+                unresolved_reason: None,
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 2,
+                kind: "storage-texture",
+                name: "img_ro".to_string(),
+                view_dimension: Some("2d"),
+                storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 64,
+                }),
+                unresolved_reason: None,
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 3,
+                kind: "storage-texture",
+                name: "img_wo".to_string(),
+                view_dimension: Some("2d"),
+                storage_format: Some(WGPU_STORAGE_FORMAT_RGBA8_UNORM),
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 64,
+                }),
+                unresolved_reason: None,
+            },
+        ];
+
+        let folded = deduplicate_module_bindings(&mut module, &mut bindings);
+        // Only `u_a` + `u_b` merge; `img_ro` (read) and `img_wo` (write) MUST stay distinct.
+        assert_eq!(folded, 1);
+        assert_eq!(bindings.len(), 3);
+        assert!(bindings.iter().any(|b| b.name == "img_ro"));
+        assert!(bindings.iter().any(|b| b.name == "img_wo"));
         validate_and_roundtrip(&module);
     }
 }
