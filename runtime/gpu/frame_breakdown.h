@@ -46,6 +46,8 @@ struct FrameSample {
     uint64_t texture_uploads = 0;  // D3D12 layer texture uploads
     uint64_t resources_created = 0;
     uint64_t bind_groups_created = 0;    // CreateBindGroup2 packets the D3D12 layer's recordings emitted
+    uint64_t executor_bind_groups_dawn = 0;    // live executor: Dawn bind groups it created for them
+    uint64_t executor_bind_groups_reused = 0;  // ... and the ones it served from its bind group cache
     uint64_t shadow_compared_bytes = 0;  // CPU-visible buffer flush: bytes compared with the shadow
     uint64_t shadow_full_bytes = 0;      // ... of them in whole-buffer comparisons (no write tracking)
 };
@@ -72,6 +74,8 @@ public:
         uint64_t texture_uploads = 0;
         uint64_t resources_created = 0;
         uint64_t bind_groups_created = 0;
+        uint64_t executor_bind_groups_dawn = 0;
+        uint64_t executor_bind_groups_reused = 0;
         uint64_t shadow_compared_bytes = 0;
         uint64_t shadow_full_bytes = 0;
     };
@@ -100,6 +104,8 @@ public:
             d.texture_uploads = sub(s.texture_uploads, prev_.texture_uploads);
             d.resources_created = sub(s.resources_created, prev_.resources_created);
             d.bind_groups_created = sub(s.bind_groups_created, prev_.bind_groups_created);
+            d.executor_bind_groups_dawn = sub(s.executor_bind_groups_dawn, prev_.executor_bind_groups_dawn);
+            d.executor_bind_groups_reused = sub(s.executor_bind_groups_reused, prev_.executor_bind_groups_reused);
             d.shadow_compared_bytes = sub(s.shadow_compared_bytes, prev_.shadow_compared_bytes);
             d.shadow_full_bytes = sub(s.shadow_full_bytes, prev_.shadow_full_bytes);
             accumulate(phases_[FrameTimeStats::kAll], d);
@@ -163,7 +169,7 @@ public:
             }
         }
         const uint64_t accounted = s.thread_cpu_ns + blocked + d3d_off;
-        char buf[512];
+        char buf[1024];
         o.append("{\"name\": \"");
         o.append(name);
         int n = std::snprintf(
@@ -200,7 +206,8 @@ public:
             ", \"executor_split_ms\": {\"encode\": %.3f, \"bind_groups\": %.3f, \"textures\": %.3f"
             ", \"events\": %.3f, \"other\": %.3f}, \"gpu_ms\": %.3f, \"gpu_measured_submits\": %.3f"
             ", \"submitted_kib\": %.3f, \"texture_uploads\": %.3f, \"resources_created\": %.3f"
-            ", \"bind_groups_created\": %.3f, \"shadow_compared_mib\": %.3f, \"shadow_full_mib\": %.3f}",
+            ", \"bind_groups_created\": %.3f, \"executor_bind_groups_dawn\": %.3f, \"executor_bind_groups_reused\": %.3f"
+            ", \"shadow_compared_mib\": %.3f, \"shadow_full_mib\": %.3f}",
             static_cast<double>(s.process_cpu_ns) * inv_ms, static_cast<double>(s.executor_ns) * inv_ms,
             static_cast<double>(s.executor_encode_ns) * inv_ms,
             static_cast<double>(s.executor_bind_groups_ns) * inv_ms,
@@ -208,7 +215,8 @@ public:
             static_cast<double>(sub(s.executor_ns, split_sum)) * inv_ms, static_cast<double>(s.gpu_ns) * inv_ms,
             static_cast<double>(s.gpu_frames) * inv_n, static_cast<double>(s.submitted_bytes) * (inv_n / 1024.0),
             static_cast<double>(s.texture_uploads) * inv_n, static_cast<double>(s.resources_created) * inv_n,
-            static_cast<double>(s.bind_groups_created) * inv_n,
+            static_cast<double>(s.bind_groups_created) * inv_n, static_cast<double>(s.executor_bind_groups_dawn) * inv_n,
+            static_cast<double>(s.executor_bind_groups_reused) * inv_n,
             static_cast<double>(s.shadow_compared_bytes) * (inv_n / 1048576.0),
             static_cast<double>(s.shadow_full_bytes) * (inv_n / 1048576.0));
         if (n > 0) o.append(buf, static_cast<size_t>(n));
@@ -243,6 +251,8 @@ private:
         p.texture_uploads += d.texture_uploads;
         p.resources_created += d.resources_created;
         p.bind_groups_created += d.bind_groups_created;
+        p.executor_bind_groups_dawn += d.executor_bind_groups_dawn;
+        p.executor_bind_groups_reused += d.executor_bind_groups_reused;
         p.shadow_compared_bytes += d.shadow_compared_bytes;
         p.shadow_full_bytes += d.shadow_full_bytes;
     }

@@ -667,6 +667,8 @@ struct FrameCounters {
     uint64_t executor_bind_groups_ns = 0;  // ... bind group creation
     uint64_t executor_textures_ns = 0;     // ... texture creation
     uint64_t executor_events_ns = 0;       // ... callbacks / housekeeping after each batch
+    uint64_t executor_bind_groups_dawn = 0;    // Dawn bind groups the executor created
+    uint64_t executor_bind_groups_reused = 0;  // ... and stream groups given a cached one instead
 };
 using FrameCounterSource = void (*)(FrameCounters* out);
 void set_frame_counter_source(FrameCounterSource source);

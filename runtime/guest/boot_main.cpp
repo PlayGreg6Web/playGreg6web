@@ -1839,6 +1839,8 @@ bool start_live_window() {
         out->executor_bind_groups_ns = split.bind_groups_ns;
         out->executor_textures_ns = split.textures_ns;
         out->executor_events_ns = split.events_ns;
+        out->executor_bind_groups_dawn = split.bind_groups_dawn_created;
+        out->executor_bind_groups_reused = split.bind_groups_reused;
     });
     // Every 5 s: where the frame time goes (so a run below 60 fps names its cap): presents/s, the share of
     // wall time the guest's submit() was blocked behind a full executor queue, and the share it slept in

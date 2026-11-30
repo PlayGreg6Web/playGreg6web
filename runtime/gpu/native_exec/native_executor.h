@@ -645,6 +645,14 @@ struct ExecutorStats {
     // Of opcode_ns[CreateBindGroup2]: the time inside Dawn's CreateBindGroup (the rest is resolving the entries
     // and recording the group: resource lookups, views, dummies, usage records).
     uint64_t bind_group_dawn_ns = 0;
+    // Content-keyed bind group reuse (bind_group_dedup.h): stream groups given a cached Dawn group instead of
+    // a new one, groups Dawn created, and the cache's entries dropped (capacity / retired resource) and
+    // hash-slot collisions (created, not cached).
+    uint64_t bind_groups_reused = 0;
+    uint64_t bind_groups_dawn_created = 0;
+    uint64_t bg_dedup_evicted = 0;
+    uint64_t bg_dedup_purged = 0;
+    uint64_t bg_dedup_collisions = 0;
 };
 
 struct ShowTargetCandidate {
@@ -678,6 +686,8 @@ struct ExecutorTimeSplit {
     uint64_t bind_groups_ns = 0;  // CreateBindGroup / CreateBindGroup2 packets
     uint64_t textures_ns = 0;     // CreateTexture2 packets
     uint64_t events_ns = 0;       // after the batch: ProcessEvents, budget / purge, memory sample
+    uint64_t bind_groups_dawn_created = 0;  // Dawn bind groups the stream's CreateBindGroup2 packets created
+    uint64_t bind_groups_reused = 0;        // ... and the ones given a cached group instead (bind_group_dedup.h)
 };
 ExecutorTimeSplit executor_time_split();
 
