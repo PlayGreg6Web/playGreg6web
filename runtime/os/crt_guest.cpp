@@ -30,12 +30,12 @@ uint64_t set_new(uint64_t handler) {
 
 int32_t callnewh(gcom::CallContext& ctx, uint64_t size) {
     const uint64_t handler = g_new_handler.load(std::memory_order_acquire);
-    if (handler == 0) {
+    if (handler == 0) [[likely]] {
         return 0;
     }
     const gcom::GuestFunction<int32_t(uint64_t)> fn(handler);
     const int32_t result = fn.call(ctx.state, size);
-    if (playgta6::guest::unwind_pending(ctx.state)) {
+    if (playgta6::guest::unwind_pending(ctx.state)) [[unlikely]] {
         return 0;  // the handler threw: the unwind continues past this thunk
     }
     return result;
@@ -44,12 +44,17 @@ int32_t callnewh(gcom::CallContext& ctx, uint64_t size) {
 // _endthreadex(retval): ends the calling thread with exit code `retval`. The guest never expects
 // it to return, so a thread the runtime did not start (no GuestThreadExit catcher on its stack:
 // the main thread, a pool thread) faults instead of unwinding into nothing.
-void endthreadex(gcom::CallContext& ctx, uint32_t exit_code) {
-    if (!playgta6::guest::callbacks::in_guest_thread_start()) {
+[[noreturn]] void endthreadex_impl(playgta6::GuestState& state, uint32_t exit_code) {
+    if (!playgta6::guest::callbacks::in_guest_thread_start()) [[unlikely]] {
         gcom::detail::diagnostic("_endthreadex: called on a thread that was not started by CreateThread/_beginthreadex");
-        playgta6::guest::raise_fault(playgta6::guest::FaultKind::Unimplemented, &ctx.state, 0);
+        playgta6::guest::raise_fault(playgta6::guest::FaultKind::Unimplemented, &state, 0);
     }
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND) || defined(__EXCEPTIONS)
     throw playgta6::guest::callbacks::GuestThreadExit{exit_code};
+#else
+    gcom::detail::diagnostic("_endthreadex: C++ exceptions disabled; cannot unwind GuestThreadExit");
+    playgta6::guest::raise_fault(playgta6::guest::FaultKind::Unimplemented, &state, 0, exit_code);
+#endif
 }
 
 }  // namespace
@@ -102,7 +107,9 @@ void pg6_gthunk_beginthreadex(void* state) {
 }
 
 void pg6_gthunk_endthreadex(void* state) {
-    gcom::function_thunk<&cg::endthreadex>()(state);
+    auto& guest_state = *static_cast<playgta6::GuestState*>(state);
+    gcom::GuestStateScope scope(guest_state);
+    cg::endthreadex_impl(guest_state, static_cast<uint32_t>(guest_state.gpr[playgta6::GuestReg::Rcx]));
 }
 
 }  // extern "C"

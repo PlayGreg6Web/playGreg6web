@@ -193,10 +193,9 @@ pub fn decode_program_limited(
     bytes: &[u8],
     max_instructions: Option<usize>,
 ) -> Vec<Rdna2Instruction> {
-    let mut out = Vec::new();
     let mut offset = rdna2_code_start_offset(bytes);
     if offset >= bytes.len() {
-        return out;
+        return Vec::new();
     }
 
     let requested_limit = max_instructions.unwrap_or(DEFAULT_MAX_INSTRUCTIONS);
@@ -204,6 +203,8 @@ pub fn decode_program_limited(
     let limit = requested_limit
         .min(DEFAULT_MAX_INSTRUCTIONS)
         .min(max_possible);
+    let est_cap = ((bytes.len() - offset) / 6 + 1).min(limit).min(65_536);
+    let mut out = Vec::with_capacity(est_cap);
 
     while out.len() < limit {
         let Some(inst) = decode_instruction(bytes, offset) else {

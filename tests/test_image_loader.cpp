@@ -1135,6 +1135,103 @@ void test_golden_rust_container() {
     VERIFY_MEMORY(arena, img, li);
 }
 
+void test_perf_edge_cases() {
+    // 1) FNV-1a 4x-unrolled parity against a byte-by-byte oracle across all tail lengths.
+    {
+        auto ref_fnv = [](const uint8_t* p, size_t n, uint64_t state) {
+            for (size_t i = 0; i < n; ++i) {
+                state ^= p[i];
+                state *= 0x00000100000001b3ULL;
+            }
+            return state;
+        };
+        const std::vector<uint8_t> buf = pattern(77, 131);
+        for (size_t len : {size_t{0}, size_t{1}, size_t{2}, size_t{3}, size_t{4}, size_t{5},
+                           size_t{7}, size_t{8}, size_t{9}, size_t{15}, size_t{16}, size_t{17},
+                           size_t{63}, size_t{64}, size_t{65}, size_t{131}}) {
+            CHECK(fnv1a_64(buf.data(), len) == ref_fnv(buf.data(), len, 0xcbf29ce484222325ULL));
+            if (len > 3) {
+                const uint64_t split = fnv1a_64(buf.data() + 3, len - 3, fnv1a_64(buf.data(), 3));
+                CHECK(split == ref_fnv(buf.data(), len, 0xcbf29ce484222325ULL));
+            }
+        }
+    }
+
+    // 2) >32 disjoint sections: exercises heap overflow paths in parse_layout (payload overlap),
+    //    page_protections (spans/cuts), and load_image (coalesced relocation spans).
+    {
+        Img img;
+        constexpr uint32_t kNumSecs = 40;
+        img.size = kNumSecs * 0x2000u;  // 1 page mapped + 1 page gap per section -> 40 disjoint spans
+        img.entry = 0;
+        for (uint32_t i = 0; i < kNumSecs; ++i) {
+            const uint32_t rva = i * 0x2000u;
+            const uint32_t prot = (i % 3 == 0) ? R : ((i % 3 == 1) ? (R | W) : (R | X));
+            img.secs.push_back({"s" + std::to_string(i), rva, 0x1000, prot, 0, pattern(100 + i, 0x100), 0});
+            img.dir64.push_back(rva + 0x10);
+            img.highlow.push_back(rva + 0x20);
+        }
+        std::vector<uint8_t> bytes = write_container(img);
+        VirtualMemoryArena arena(kDefaultArenaBase, arena_bytes_to(0x2'8000'0000ULL));
+        LoadedImage li;
+        CHECK(load(arena, bytes, li, 0x2'1000'0000ULL).ok());
+        CHECK(li.rebased && li.dir64_applied == kNumSecs && li.highlow_applied == kNumSecs);
+        CHECK(li.page_runs.size() == kNumSecs);
+        VERIFY_MEMORY(arena, img, li);
+        CHECK(unload_image(arena, li));
+
+        // Unsorted payload offsets (swap payload_offset/len/checksum metadata between sections 0 & 39)
+        // must still validate cleanly after sorting when non-overlapping.
+        std::vector<uint8_t> swapped = bytes;
+        const size_t e0 = 64;
+        const size_t e39 = 64 + 64 * 39;
+        uint8_t tmp[24];
+        std::memcpy(tmp, &swapped[e0 + 32], 24);
+        std::memcpy(&swapped[e0 + 32], &swapped[e39 + 32], 24);
+        std::memcpy(&swapped[e39 + 32], tmp, 24);
+        ParsedImage parsed;
+        CHECK(parse_image(swapped, parsed).ok());
+        // Make sections 0 and 39 overlap in unsorted order -> must report PayloadOverlap.
+        std::memcpy(&swapped[e39 + 32], &swapped[e0 + 32], 24);
+        EXPECT_PARSE(swapped, ImageErrorCode::PayloadOverlap);
+    }
+
+    // 3) Multi-chunk relocation lists (> 16384 entries) + cross-chunk unsorted detection + lazy commit rebase.
+    {
+        constexpr uint32_t kRelocs = 17000;  // exceeds kRelocChunkEntries (16384)
+        Img img;
+        img.size = 0x50000;
+        img.secs = {
+            {".data", 0x0000, 0x30000, R | W, 0, pattern(301, 0x30000), 0},
+            {".bss", 0x30000, 0x20000, R | W, 0, {}, 0},  // zero-filled, exercises lazy materialize during rebase
+        };
+        img.dir64.reserve(kRelocs);
+        img.highlow.reserve(kRelocs);
+        for (uint32_t i = 0; i < kRelocs; ++i) {
+            img.dir64.push_back(0x0000 + i * 8);          // 0x00000..0x21338 inside .data
+            img.highlow.push_back(0x30000 + i * 4);       // 0x30000..0x4099C inside .bss
+        }
+        const std::vector<uint8_t> bytes = write_container(img);
+
+        const bool was_lazy = lazy_commit_enabled();
+        set_lazy_commit(true);
+        VirtualMemoryArena arena(kDefaultArenaBase, arena_bytes_to(0x2'8000'0000ULL));
+        LoadedImage li;
+        CHECK(load(arena, bytes, li, 0x2'0005'0000ULL).ok());
+        CHECK(li.rebased && li.dir64_applied == kRelocs && li.highlow_applied == kRelocs);
+        VERIFY_MEMORY(arena, img, li);
+        CHECK(unload_image(arena, li));
+        set_lazy_commit(was_lazy);
+
+        // Unsorted across the exact chunk boundary (entry 16384 <= entry 16383).
+        std::vector<uint8_t> bad = bytes;
+        const size_t relocs_off = 64 + 64 * 2;
+        const uint32_t prev_val = get32(bad, relocs_off + 16383 * 4);
+        patch32(bad, relocs_off + 16384 * 4, prev_val);
+        EXPECT_PARSE(bad, ImageErrorCode::RelocationsUnsorted);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1152,6 +1249,7 @@ int main() {
     test_hostile_reader();
     test_large_sparse_image();
     test_golden_rust_container();
+    test_perf_edge_cases();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_image_loader failed with %d failure(s)\n", g_failures);

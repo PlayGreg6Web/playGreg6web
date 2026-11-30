@@ -11,6 +11,7 @@
 (function (root) {
   const DEFAULT_MAX_BIND_GROUP_CACHE_ENTRIES = 2048;
   const MAX_FAST_BIND_GROUP_ENTRIES = 8;
+  const MAX_FAST_PIPELINE_GROUPS = 8;
 
   const BG_OWNER_LAYOUT = 1;
   const BG_OWNER_PIPELINE = 2;
@@ -21,6 +22,17 @@
   const BG_ENTRY_KIND_BUFFER = 0;
   const BG_ENTRY_KIND_TEXTURE = 1;
   const BG_ENTRY_KIND_RAW = 2;
+
+  const DEFAULT_PIPE_BG_LABELS = Object.freeze([
+    'bind_group_cache:pipe_bg_0',
+    'bind_group_cache:pipe_bg_1',
+    'bind_group_cache:pipe_bg_2',
+    'bind_group_cache:pipe_bg_3',
+    'bind_group_cache:pipe_bg_4',
+    'bind_group_cache:pipe_bg_5',
+    'bind_group_cache:pipe_bg_6',
+    'bind_group_cache:pipe_bg_7',
+  ]);
 
   function hashMixInt32(h, v) {
     let x = (h ^ (v | 0)) | 0;
@@ -232,17 +244,33 @@
       if (this._getPipelineBindGroupLayout !== null) {
         return this._getPipelineBindGroupLayout(pipeline, groupIndex);
       }
-      let groupMap = this._pipelineLayoutCache.get(pipeline);
-      if (groupMap !== undefined && groupMap.has(groupIndex)) {
-        return groupMap.get(groupIndex);
+      let slotCache = this._pipelineLayoutCache.get(pipeline);
+      if (groupIndex >= 0 && groupIndex < MAX_FAST_PIPELINE_GROUPS) {
+        if (slotCache !== undefined && slotCache.fast[groupIndex] !== undefined) {
+          return slotCache.fast[groupIndex];
+        }
+        const layout = pipeline.getBindGroupLayout(groupIndex);
+        if (layout) {
+          if (slotCache === undefined) {
+            slotCache = { fast: new Array(MAX_FAST_PIPELINE_GROUPS), overflow: null };
+            this._pipelineLayoutCache.set(pipeline, slotCache);
+          }
+          slotCache.fast[groupIndex] = layout;
+        }
+        return layout;
+      }
+      if (slotCache !== undefined && slotCache.overflow !== null && slotCache.overflow.has(groupIndex)) {
+        return slotCache.overflow.get(groupIndex);
       }
       const layout = pipeline.getBindGroupLayout(groupIndex);
       if (layout) {
-        if (groupMap === undefined) {
-          groupMap = new Map();
-          this._pipelineLayoutCache.set(pipeline, groupMap);
+        if (slotCache === undefined) {
+          slotCache = { fast: new Array(MAX_FAST_PIPELINE_GROUPS), overflow: new Map() };
+          this._pipelineLayoutCache.set(pipeline, slotCache);
+        } else if (slotCache.overflow === null) {
+          slotCache.overflow = new Map();
         }
-        groupMap.set(groupIndex, layout);
+        slotCache.overflow.set(groupIndex, layout);
       }
       return layout;
     }
@@ -310,7 +338,16 @@
       node.lruPrev = null;
       node.lruNext = null;
 
-      // 3. Remove from reverse resource index.
+      // 3. Remove from reverse resource index (including owner layout/pipeline).
+      if (isTrackableObject(node.owner)) {
+        const ownerSet = this._resourceIndex.get(node.owner);
+        if (ownerSet !== undefined) {
+          ownerSet.delete(node);
+          if (ownerSet.size === 0) {
+            this._resourceIndex.delete(node.owner);
+          }
+        }
+      }
       const tracked = node.resources;
       if (tracked !== null) {
         for (let i = 0; i < tracked.length; i += 1) {
@@ -330,6 +367,14 @@
     }
 
     _registerResourceIndex(node, tracked) {
+      if (isTrackableObject(node.owner)) {
+        let ownerSet = this._resourceIndex.get(node.owner);
+        if (ownerSet === undefined) {
+          ownerSet = new Set();
+          this._resourceIndex.set(node.owner, ownerSet);
+        }
+        ownerSet.add(node);
+      }
       if (!tracked) {
         return;
       }
@@ -351,12 +396,23 @@
       if (!node || !node.bindGroup || node.bindGroup.destroyed === true) {
         return false;
       }
+      const owner = node.owner;
+      if (owner) {
+        if (owner.destroyed === true) {
+          return false;
+        }
+        if ((this._resourceGenerations.get(owner) || 0) !== node.ownerIntGen) {
+          return false;
+        }
+        if (getExternalGeneration(owner) !== node.ownerExtGen) {
+          return false;
+        }
+      }
       const resources = node.resources;
       if (resources === null) {
         return true;
       }
-      const intGens = node.trackedIntGens;
-      const extGens = node.trackedExtGens;
+      const trackedGens = node.trackedGens;
       for (let i = 0; i < resources.length; i += 1) {
         const res = resources[i];
         if (!res) {
@@ -368,11 +424,44 @@
         if (res.texture && res.texture.destroyed === true) {
           return false;
         }
+        const gIdx = i << 1;
         const curIntGen = this._resourceGenerations.get(res) || 0;
-        if (curIntGen !== intGens[i]) {
+        if (curIntGen !== trackedGens[gIdx]) {
           return false;
         }
-        if (getExternalGeneration(res) !== extGens[i]) {
+        if (getExternalGeneration(res) !== trackedGens[gIdx + 1]) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    _areExtraTrackedFresh(node) {
+      const resources = node.resources;
+      if (resources === null) {
+        return true;
+      }
+      const start = node.extraTrackedStart;
+      if (start >= resources.length) {
+        return true;
+      }
+      const trackedGens = node.trackedGens;
+      for (let i = start; i < resources.length; i += 1) {
+        const res = resources[i];
+        if (!res) {
+          continue;
+        }
+        if (res.destroyed === true) {
+          return false;
+        }
+        if (res.texture && res.texture.destroyed === true) {
+          return false;
+        }
+        const gIdx = i << 1;
+        if ((this._resourceGenerations.get(res) || 0) !== trackedGens[gIdx]) {
+          return false;
+        }
+        if (getExternalGeneration(res) !== trackedGens[gIdx + 1]) {
           return false;
         }
       }
@@ -419,22 +508,25 @@
       ) {
         return false;
       }
-      const nb = node.bindings;
+      const intMeta = node.intMeta;
       const nk = node.kinds;
       const na = node.resA;
       const nbRes = node.resB;
-      const no = node.offs;
-      const ns = node.sizes;
-      for (let i = 0; i < count; i += 1) {
-        if (
-          nb[i] !== bindings[i] ||
-          nk[i] !== kinds[i] ||
-          na[i] !== resA[i] ||
-          nbRes[i] !== resB[i] ||
-          no[i] !== offs[i] ||
-          ns[i] !== sizes[i]
-        ) {
+      const ranges = node.bufRanges;
+      for (let i = 0, m = 0; i < count; i += 1, m += 5) {
+        const k = nk[i];
+        if (intMeta[m] !== bindings[i] || k !== kinds[i] || na[i] !== resA[i]) {
           return false;
+        }
+        const nodeRb = nbRes !== null ? nbRes[i] : null;
+        if (nodeRb !== resB[i]) {
+          return false;
+        }
+        if (k === BG_ENTRY_KIND_BUFFER) {
+          const rIdx = i << 1;
+          if (ranges === null || ranges[rIdx] !== offs[i] || ranges[rIdx + 1] !== sizes[i]) {
+            return false;
+          }
         }
       }
       return true;
@@ -444,6 +536,8 @@
       hash,
       ownerKind,
       owner,
+      ownerIntGen,
+      ownerExtGen,
       groupIndex,
       count,
       bindings,
@@ -478,24 +572,29 @@
             sizes
           )
         ) {
-          // O(1) per-entry generation & liveness verification.
-          let genMatch = true;
-          const nIntA = node.intGenA;
-          const nIntB = node.intGenB;
-          const nExtA = node.extGenA;
-          const nExtB = node.extGenB;
-          for (let i = 0; i < count; i += 1) {
-            if (
-              nIntA[i] !== intGenA[i] ||
-              nIntB[i] !== intGenB[i] ||
-              nExtA[i] !== extGenA[i] ||
-              nExtB[i] !== extGenB[i]
-            ) {
-              genMatch = false;
-              break;
+          // O(1) per-entry + owner generation & liveness verification (Pass 1 already
+          // verified liveness and read live generations for every entry resource, so
+          // zero redundant WeakMap lookups are performed on cache hit).
+          let genMatch =
+            node.ownerIntGen === ownerIntGen &&
+            node.ownerExtGen === ownerExtGen &&
+            node.bindGroup !== null &&
+            node.bindGroup.destroyed !== true;
+          if (genMatch) {
+            const intMeta = node.intMeta;
+            for (let i = 0, m = 0; i < count; i += 1, m += 5) {
+              if (
+                intMeta[m + 1] !== intGenA[i] ||
+                intMeta[m + 2] !== intGenB[i] ||
+                intMeta[m + 3] !== extGenA[i] ||
+                intMeta[m + 4] !== extGenB[i]
+              ) {
+                genMatch = false;
+                break;
+              }
             }
           }
-          if (genMatch && this._isNodeFresh(node)) {
+          if (genMatch && this._areExtraTrackedFresh(node)) {
             this._promoteToHead(node);
             this._stats.hits += 1;
             return node.bindGroup;
@@ -515,6 +614,8 @@
       hash,
       ownerKind,
       owner,
+      ownerIntGen,
+      ownerExtGen,
       groupIndex,
       count,
       bindings,
@@ -528,64 +629,77 @@
       offs,
       sizes,
       bindGroup,
-      trackedResources
+      trackedResources,
+      extraTrackedStart
     ) {
       if (!bindGroup) {
         return;
       }
 
       const trackedCount = trackedResources ? trackedResources.length : 0;
-      const trackedIntGens = trackedCount > 0 ? new Int32Array(trackedCount) : null;
-      const trackedExtGens = trackedCount > 0 ? new Int32Array(trackedCount) : null;
+      const trackedGens = trackedCount > 0 ? new Int32Array(trackedCount * 2) : null;
       for (let i = 0; i < trackedCount; i += 1) {
         const r = trackedResources[i];
-        trackedIntGens[i] = this.getResourceGeneration(r);
-        trackedExtGens[i] = getExternalGeneration(r);
+        const gIdx = i << 1;
+        trackedGens[gIdx] = this.getResourceGeneration(r);
+        trackedGens[gIdx + 1] = getExternalGeneration(r);
       }
 
-      const cBindings = new Int32Array(count);
+      // Compact packed typed arrays: 1 Int32Array for bindings + 4 gen stamps,
+      // lazy Float64Array only when buffer entries exist, lazy resB only when needed.
+      const intMeta = new Int32Array(count * 5);
       const cKinds = new Uint8Array(count);
       const cResA = new Array(count);
-      const cResB = new Array(count);
-      const cIntGenA = new Int32Array(count);
-      const cIntGenB = new Int32Array(count);
-      const cExtGenA = new Int32Array(count);
-      const cExtGenB = new Int32Array(count);
-      const cOffs = new Float64Array(count);
-      const cSizes = new Float64Array(count);
-      for (let i = 0; i < count; i += 1) {
-        cBindings[i] = bindings[i];
-        cKinds[i] = kinds[i];
+      let hasResB = false;
+      let hasBuffer = false;
+      for (let i = 0, m = 0; i < count; i += 1, m += 5) {
+        intMeta[m] = bindings[i];
+        intMeta[m + 1] = intGenA[i];
+        intMeta[m + 2] = intGenB[i];
+        intMeta[m + 3] = extGenA[i];
+        intMeta[m + 4] = extGenB[i];
+        const k = kinds[i];
+        cKinds[i] = k;
         cResA[i] = resA[i];
-        cResB[i] = resB[i];
-        cIntGenA[i] = intGenA[i];
-        cIntGenB[i] = intGenB[i];
-        cExtGenA[i] = extGenA[i];
-        cExtGenB[i] = extGenB[i];
-        cOffs[i] = offs[i];
-        cSizes[i] = sizes[i];
+        if (resB[i] !== null) hasResB = true;
+        if (k === BG_ENTRY_KIND_BUFFER) hasBuffer = true;
+      }
+
+      let cResB = null;
+      if (hasResB) {
+        cResB = new Array(count);
+        for (let i = 0; i < count; i += 1) {
+          cResB[i] = resB[i];
+        }
+      }
+
+      let bufRanges = null;
+      if (hasBuffer) {
+        bufRanges = new Float64Array(count * 2);
+        for (let i = 0; i < count; i += 1) {
+          const rIdx = i << 1;
+          bufRanges[rIdx] = offs[i];
+          bufRanges[rIdx + 1] = sizes[i];
+        }
       }
 
       const node = {
         hash,
         ownerKind,
         owner,
+        ownerIntGen,
+        ownerExtGen,
         groupIndex,
         entryCount: count,
-        bindings: cBindings,
+        intMeta,
         kinds: cKinds,
         resA: cResA,
         resB: cResB,
-        intGenA: cIntGenA,
-        intGenB: cIntGenB,
-        extGenA: cExtGenA,
-        extGenB: cExtGenB,
-        offs: cOffs,
-        sizes: cSizes,
+        bufRanges,
         bindGroup,
         resources: trackedResources || null,
-        trackedIntGens,
-        trackedExtGens,
+        trackedGens,
+        extraTrackedStart: extraTrackedStart !== undefined ? extraTrackedStart : trackedCount,
         inCache: false,
         bucketPrev: null,
         bucketNext: null,
@@ -692,6 +806,16 @@
         this._stats.errors += 1;
         return null;
       }
+      if (owner.destroyed === true) {
+        if (this._resourceIndex.has(owner)) {
+          this._stats.staleRejects += 1;
+        }
+        this._stats.errors += 1;
+        return null;
+      }
+      const ownerId = this.getResourceId(owner);
+      const ownerIntGen = this.getResourceGeneration(owner);
+      const ownerExtGen = getExternalGeneration(owner);
 
       const count = entries.length;
       const useScratch = count <= MAX_FAST_BIND_GROUP_ENTRIES;
@@ -776,9 +900,17 @@
                 ? res.viewDesc
                 : undefined;
           const view = this._resolveTextureView(res, viewDesc);
-          if (!view || view.destroyed === true) {
+          if (!view || view.destroyed === true || (view.texture && view.texture.destroyed === true)) {
             if (view && view.destroyed === true && this._resourceIndex.has(view)) {
               this._stats.staleRejects += 1;
+            }
+            if (view && view.texture && view.texture.destroyed === true) {
+              if (this._onTextureDestroyed !== null) {
+                this._onTextureDestroyed(view.texture);
+              }
+              if (this._resourceIndex.has(view.texture)) {
+                this._stats.staleRejects += 1;
+              }
             }
             if (useScratch) this._clearScratchRefs(i);
             this._stats.errors += 1;
@@ -885,7 +1017,7 @@
       // collide directly with the new lookup and are evicted immediately on hit check).
       let h = -2128831035 | 0;
       h = hashMixInt32(h, ownerKind);
-      h = hashMixInt32(h, this.getResourceId(owner));
+      h = hashMixInt32(h, ownerId);
       h = hashMixInt32(h, groupIndex);
       h = hashMixInt32(h, count);
       for (let i = 0; i < count; i += 1) {
@@ -904,6 +1036,8 @@
         h,
         ownerKind,
         owner,
+        ownerIntGen,
+        ownerExtGen,
         groupIndex,
         count,
         bindings,
@@ -982,6 +1116,7 @@
           }
         }
       }
+      const extraTrackedStart = trackedResources.length;
       if (extraTracked !== null) {
         for (let i = 0; i < extraTracked.length; i += 1) {
           const extra = extraTracked[i];
@@ -996,7 +1131,9 @@
           ? label
           : ownerKind === BG_OWNER_LAYOUT
             ? 'bind_group_cache:bg'
-            : `bind_group_cache:pipe_bg_${groupIndex}`;
+            : groupIndex >= 0 && groupIndex < MAX_FAST_PIPELINE_GROUPS
+              ? DEFAULT_PIPE_BG_LABELS[groupIndex]
+              : `bind_group_cache:pipe_bg_${groupIndex}`;
 
       try {
         this._stats.misses += 1;
@@ -1014,6 +1151,8 @@
           h,
           ownerKind,
           owner,
+          ownerIntGen,
+          ownerExtGen,
           groupIndex,
           count,
           bindings,
@@ -1027,7 +1166,8 @@
           offs,
           sizes,
           bindGroup,
-          trackedResources
+          trackedResources,
+          extraTrackedStart
         );
         if (useScratch) this._clearScratchRefs(count);
         this.lastLookupHit = false;
@@ -1171,6 +1311,7 @@
         nextGen = 1;
       }
       this._resourceGenerations.set(resource, nextGen);
+      this._pipelineLayoutCache.delete(resource);
       this._stats.invalidations += 1;
 
       const eager = !(options && typeof options === 'object' && options.eager === false);
@@ -1182,10 +1323,8 @@
       if (nodes === undefined || nodes.size === 0) {
         return 0;
       }
-      const toEvict = Array.from(nodes);
       let evicted = 0;
-      for (let i = 0; i < toEvict.length; i += 1) {
-        const node = toEvict[i];
+      for (const node of nodes) {
         if (node.inCache) {
           this._unlinkNode(node);
           this._stats.evictions += 1;
@@ -1238,7 +1377,31 @@
      * Reset telemetry counters without clearing cached bind groups.
      */
     resetStats() {
-      this._stats = createZeroedStats();
+      const s = this._stats;
+      s.hits = 0;
+      s.misses = 0;
+      s.creates = 0;
+      s.evictions = 0;
+      s.invalidations = 0;
+      s.staleRejects = 0;
+      s.errors = 0;
+    }
+
+    /**
+     * Clear cached entries, pipeline layout cache, and telemetry; optionally rebind to a
+     * new `GPUDevice` (e.g. after device-lost recovery).
+     *
+     * @param {object | null} [newDevice]
+     */
+    reset(newDevice) {
+      this.clear();
+      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
+      this._pipelineLayoutCache = new WeakMap();
+      this.resetStats();
+      if (arguments.length > 0) {
+        this._device = newDevice !== undefined ? newDevice : null;
+        this._destroyed = false;
+      }
     }
 
     /**
@@ -1247,6 +1410,7 @@
     destroy() {
       this._destroyed = true;
       this.clear();
+      this._clearScratchRefs(MAX_FAST_BIND_GROUP_ENTRIES);
       this._pipelineLayoutCache = new WeakMap();
       this._device = null;
     }

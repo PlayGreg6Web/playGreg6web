@@ -122,6 +122,23 @@
       cap: 512 * 1024 * 1024,
     }),
     Object.freeze({ name: 'maxComputeWorkgroupStorageSize', defaultMin: 16384, cap: 65536 }),
+    // Texture dimension & array-layer parity with Native Dawn (runtime/gpu/native_exec/m2_model.h).
+    Object.freeze({ name: 'maxTextureDimension1D', defaultMin: 8192, cap: 16384 }),
+    Object.freeze({ name: 'maxTextureDimension2D', defaultMin: 8192, cap: 16384 }),
+    Object.freeze({ name: 'maxTextureDimension3D', defaultMin: 2048, cap: 16384 }),
+    Object.freeze({ name: 'maxTextureArrayLayers', defaultMin: 256, cap: 2048 }),
+    // Per-pass & compute limits parity with Native Dawn: 5-MRT 3D G-buffer passes require
+    // >= 40 bytes/sample (> 32 WebGPU core default); D3D12 allows 64 and Metal/Vulkan up to 128.
+    Object.freeze({ name: 'maxColorAttachments', defaultMin: 8, cap: 16 }),
+    Object.freeze({ name: 'maxColorAttachmentBytesPerSample', defaultMin: 32, cap: 128 }),
+    Object.freeze({ name: 'maxBindGroups', defaultMin: 4, cap: 8 }),
+    Object.freeze({ name: 'maxInterStageShaderVariables', defaultMin: 16, cap: 32 }),
+    Object.freeze({ name: 'maxVertexBuffers', defaultMin: 8, cap: 16 }),
+    Object.freeze({ name: 'maxVertexAttributes', defaultMin: 16, cap: 32 }),
+    Object.freeze({ name: 'maxDynamicUniformBuffersPerPipelineLayout', defaultMin: 8, cap: 16 }),
+    Object.freeze({ name: 'maxComputeInvocationsPerWorkgroup', defaultMin: 256, cap: 1024 }),
+    Object.freeze({ name: 'maxComputeWorkgroupSizeX', defaultMin: 256, cap: 1024 }),
+    Object.freeze({ name: 'maxComputeWorkgroupSizeY', defaultMin: 256, cap: 1024 }),
   ]);
 
   const SUBGROUPS_FEATURE_NAME = 'subgroups';
@@ -2090,6 +2107,9 @@
       }
       if (processor._stagingHelper) {
         processor._stagingHelper.resetForDeviceLoss(safeDestroy);
+      }
+      if (processor._transcodeScratchPool && typeof processor._transcodeScratchPool.reset === 'function') {
+        processor._transcodeScratchPool.reset(safeDestroy);
       }
       processor._hasPendingGpuDetile = false;
       if (processor._gpuDetiler) {

@@ -83,106 +83,239 @@ pub(super) const fn src_uses_extra_word(src: u16) -> bool {
     matches!(src, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA)
 }
 
-/// Format a 7-bit scalar destination register (`sdst`).
-pub(super) fn format_sdst(sdst: u8) -> String {
-    match sdst {
-        0..=105 => format!("s{sdst}"),
-        106 => "vcc_lo".to_string(),
-        107 => "vcc_hi".to_string(),
-        108..=123 => format!("ttmp{}", sdst - 108),
-        124 => "m0".to_string(),
-        125 => "null".to_string(),
-        126 => "exec_lo".to_string(),
-        127 => "exec_hi".to_string(),
-        other => format!("s_unk_{other}"),
+/// Append a decimal `u8` (`0..=255`) directly into `out` without `std::fmt` overhead.
+#[inline]
+pub(super) fn push_u8(out: &mut String, v: u8) {
+    if v < 10 {
+        out.push((b'0' + v) as char);
+    } else if v < 100 {
+        let buf = [b'0' + (v / 10), b'0' + (v % 10)];
+        out.push_str(std::str::from_utf8(&buf).expect("ASCII digits"));
+    } else {
+        let buf = [b'0' + (v / 100), b'0' + ((v / 10) % 10), b'0' + (v % 10)];
+        out.push_str(std::str::from_utf8(&buf).expect("ASCII digits"));
     }
 }
 
-/// Format a 64-bit SGPR pair destination (`s[lo:hi]` or special 64-bit pair).
-pub(super) fn format_sdst_pair(sdst: u8) -> String {
+/// Append a decimal `u16` (`0..=65535`) directly into `out` without `std::fmt` overhead.
+#[inline]
+pub(super) fn push_u16(out: &mut String, mut v: u16) {
+    if v < 256 {
+        push_u8(out, v as u8);
+        return;
+    }
+    let mut buf = [0u8; 5];
+    let mut pos = 5usize;
+    while v > 0 {
+        pos -= 1;
+        buf[pos] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+    out.push_str(std::str::from_utf8(&buf[pos..]).expect("ASCII digits"));
+}
+
+/// Append a signed decimal `i16` (`-32768..=32767`) directly into `out`.
+#[inline]
+pub(super) fn push_i16(out: &mut String, v: i16) {
+    if v < 0 {
+        out.push('-');
+    }
+    push_u16(out, v.unsigned_abs());
+}
+
+/// Append `0x{:04x}` directly into `out` without `std::fmt` overhead.
+#[inline]
+pub(super) fn push_hex_u16_04(out: &mut String, v: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        b'0',
+        b'x',
+        HEX[((v >> 12) & 0xF) as usize],
+        HEX[((v >> 8) & 0xF) as usize],
+        HEX[((v >> 4) & 0xF) as usize],
+        HEX[(v & 0xF) as usize],
+    ];
+    out.push_str(std::str::from_utf8(&buf).expect("ASCII hex"));
+}
+
+/// Append `0x{:08x}` directly into `out` without `std::fmt` overhead.
+#[inline]
+pub(super) fn push_hex_u32_08(out: &mut String, v: u32) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let buf = [
+        b'0',
+        b'x',
+        HEX[((v >> 28) & 0xF) as usize],
+        HEX[((v >> 24) & 0xF) as usize],
+        HEX[((v >> 20) & 0xF) as usize],
+        HEX[((v >> 16) & 0xF) as usize],
+        HEX[((v >> 12) & 0xF) as usize],
+        HEX[((v >> 8) & 0xF) as usize],
+        HEX[((v >> 4) & 0xF) as usize],
+        HEX[(v & 0xF) as usize],
+    ];
+    out.push_str(std::str::from_utf8(&buf).expect("ASCII hex"));
+}
+
+/// Append a VGPR operand (`v{reg}`) directly into `out`.
+#[inline]
+pub(super) fn push_vgpr(out: &mut String, reg: u8) {
+    out.push('v');
+    push_u8(out, reg);
+}
+
+/// Append a 7-bit scalar destination register (`sdst`) directly into `out`.
+pub(super) fn write_sdst(out: &mut String, sdst: u8) {
     match sdst {
-        0..=104 => format!("s[{}:{}]", sdst, sdst + 1),
-        106 => "vcc".to_string(),
-        125 => "null".to_string(),
-        126 => "exec".to_string(),
-        other => format_sdst(other),
+        0..=105 => {
+            out.push('s');
+            push_u8(out, sdst);
+        }
+        106 => out.push_str("vcc_lo"),
+        107 => out.push_str("vcc_hi"),
+        108..=123 => {
+            out.push_str("ttmp");
+            push_u8(out, sdst - 108);
+        }
+        124 => out.push_str("m0"),
+        125 => out.push_str("null"),
+        126 => out.push_str("exec_lo"),
+        127 => out.push_str("exec_hi"),
+        other => {
+            out.push_str("s_unk_");
+            push_u8(out, other);
+        }
     }
 }
 
-/// Format an SGPR range `s[base:base+count-1]` (or single `sN` when `count == 1`).
-pub(super) fn format_sgpr_range(base: u8, count: u8) -> String {
+/// Append a 64-bit SGPR pair destination (`s[lo:hi]` or special 64-bit pair) directly into `out`.
+pub(super) fn write_sdst_pair(out: &mut String, sdst: u8) {
+    match sdst {
+        0..=104 => {
+            out.push_str("s[");
+            push_u8(out, sdst);
+            out.push(':');
+            push_u8(out, sdst + 1);
+            out.push(']');
+        }
+        106 => out.push_str("vcc"),
+        125 => out.push_str("null"),
+        126 => out.push_str("exec"),
+        other => write_sdst(out, other),
+    }
+}
+
+/// Append an SGPR range `s[base:base+count-1]` (or single `sN` when `count == 1`) directly into `out`.
+pub(super) fn write_sgpr_range(out: &mut String, base: u8, count: u8) {
     if count <= 1 {
-        format_sdst(base)
+        write_sdst(out, base);
     } else if base <= 105 && base.saturating_add(count - 1) <= 105 {
-        format!("s[{}:{}]", base, base + count - 1)
+        out.push_str("s[");
+        push_u8(out, base);
+        out.push(':');
+        push_u8(out, base + count - 1);
+        out.push(']');
     } else if base == 106 && count == 2 {
-        "vcc".to_string()
+        out.push_str("vcc");
     } else if base == 126 && count == 2 {
-        "exec".to_string()
+        out.push_str("exec");
     } else if base == 125 {
-        "null".to_string()
+        out.push_str("null");
     } else {
-        format!("s[{}:{}]", base, base.saturating_add(count - 1))
+        out.push_str("s[");
+        push_u8(out, base);
+        out.push(':');
+        push_u8(out, base.saturating_add(count - 1));
+        out.push(']');
     }
 }
 
-/// Format a 9-bit source operand (covers 8-bit `ssrc` as well as `v0..v255` at `256..511`).
-pub(super) fn format_src_operand(src: u16, literal: Option<u32>) -> String {
+/// Append a 9-bit source operand (covers 8-bit `ssrc` as well as `v0..v255` at `256..511`) into `out`.
+pub(super) fn write_src_operand(out: &mut String, src: u16, literal: Option<u32>) {
     match src {
-        0..=105 => format!("s{src}"),
-        106 => "vcc_lo".to_string(),
-        107 => "vcc_hi".to_string(),
-        108..=123 => format!("ttmp{}", src - 108),
-        124 => "m0".to_string(),
-        125 => "null".to_string(),
-        126 => "exec_lo".to_string(),
-        127 => "exec_hi".to_string(),
-        128..=192 => format!("{}", src - 128),
-        193..=208 => format!("-{}", src - 192),
-        240 => "0.5".to_string(),
-        241 => "-0.5".to_string(),
-        242 => "1.0".to_string(),
-        243 => "-1.0".to_string(),
-        244 => "2.0".to_string(),
-        245 => "-2.0".to_string(),
-        246 => "4.0".to_string(),
-        247 => "-4.0".to_string(),
-        248 => "0.15915494".to_string(),
-        251 => "src_vccz".to_string(),
-        252 => "src_execz".to_string(),
-        253 => "src_scc".to_string(),
-        254 => "src_lds_direct".to_string(),
+        0..=105 => {
+            out.push('s');
+            push_u8(out, src as u8);
+        }
+        106 => out.push_str("vcc_lo"),
+        107 => out.push_str("vcc_hi"),
+        108..=123 => {
+            out.push_str("ttmp");
+            push_u8(out, (src - 108) as u8);
+        }
+        124 => out.push_str("m0"),
+        125 => out.push_str("null"),
+        126 => out.push_str("exec_lo"),
+        127 => out.push_str("exec_hi"),
+        128..=192 => push_u8(out, (src - 128) as u8),
+        193..=208 => {
+            out.push('-');
+            push_u8(out, (src - 192) as u8);
+        }
+        240 => out.push_str("0.5"),
+        241 => out.push_str("-0.5"),
+        242 => out.push_str("1.0"),
+        243 => out.push_str("-1.0"),
+        244 => out.push_str("2.0"),
+        245 => out.push_str("-2.0"),
+        246 => out.push_str("4.0"),
+        247 => out.push_str("-4.0"),
+        248 => out.push_str("0.15915494"),
+        251 => out.push_str("src_vccz"),
+        252 => out.push_str("src_execz"),
+        253 => out.push_str("src_scc"),
+        254 => out.push_str("src_lds_direct"),
         255 => match literal {
-            Some(lit) => format!("0x{lit:08x}"),
-            None => "<lit>".to_string(),
+            Some(lit) => push_hex_u32_08(out, lit),
+            None => out.push_str("<lit>"),
         },
-        0xF9 => "sdwa".to_string(),
-        0xFA => "dpp16".to_string(),
-        0xE9 => "dpp8".to_string(),
-        0xEA => "dpp8fi".to_string(),
-        256..=511 => format!("v{}", src - 256),
-        other => format!("src_{other}"),
+        0xF9 => out.push_str("sdwa"),
+        0xFA => out.push_str("dpp16"),
+        0xE9 => out.push_str("dpp8"),
+        0xEA => out.push_str("dpp8fi"),
+        256..=511 => {
+            out.push('v');
+            push_u8(out, (src - 256) as u8);
+        }
+        other => {
+            out.push_str("src_");
+            push_u16(out, other);
+        }
     }
 }
 
-/// Format a VOP3 source operand with optional `abs` (`|x|`) and `neg` (`-x`) modifiers.
-pub(super) fn format_vop3_src(src: u16, literal: Option<u32>, abs: bool, neg: bool) -> String {
-    let base = format_src_operand(src, literal);
-    match (neg, abs) {
-        (true, true) => format!("-|{base}|"),
-        (true, false) => format!("-{base}"),
-        (false, true) => format!("|{base}|"),
-        (false, false) => base,
+/// Append a VOP3 source operand with optional `abs` (`|x|`) and `neg` (`-x`) modifiers into `out`.
+pub(super) fn write_vop3_src(
+    out: &mut String,
+    src: u16,
+    literal: Option<u32>,
+    abs: bool,
+    neg: bool,
+) {
+    if neg {
+        out.push('-');
+    }
+    if abs {
+        out.push('|');
+    }
+    write_src_operand(out, src, literal);
+    if abs {
+        out.push('|');
     }
 }
 
-/// Format an 8-bit scalar source, as a 64-bit SGPR pair (`s[n:n+1]`, `vcc`, `exec`) when
+/// Append an 8-bit scalar source, as a 64-bit SGPR pair (`s[n:n+1]`, `vcc`, `exec`) when
 /// `is_pair` is set and the operand names a register pair; constants/literals stay scalar.
-pub(super) fn format_ssrc_maybe_pair(src: u8, literal: Option<u32>, is_pair: bool) -> String {
+pub(super) fn write_ssrc_maybe_pair(
+    out: &mut String,
+    src: u8,
+    literal: Option<u32>,
+    is_pair: bool,
+) {
     if is_pair && (src <= 104 || matches!(src, 106 | 126)) {
-        format_sdst_pair(src)
+        write_sdst_pair(out, src);
     } else {
-        format_src_operand(u16::from(src), literal)
+        write_src_operand(out, u16::from(src), literal);
     }
 }
 
@@ -216,24 +349,37 @@ pub(crate) const fn sopc_src_pair_widths(op: u8) -> (bool, bool) {
     }
 }
 
-pub(super) fn format_waitcnt(simm16: u16) -> String {
-    let vmcnt = (simm16 & 0xF) | (((simm16 >> 14) & 0x3) << 4);
-    let expcnt = (simm16 >> 4) & 0x7;
-    let lgkmcnt = (simm16 >> 8) & 0x3F;
-    let mut parts = Vec::new();
+pub(super) fn write_waitcnt(out: &mut String, simm16: u16) {
+    let vmcnt = ((simm16 & 0xF) | (((simm16 >> 14) & 0x3) << 4)) as u8;
+    let expcnt = ((simm16 >> 4) & 0x7) as u8;
+    let lgkmcnt = ((simm16 >> 8) & 0x3F) as u8;
+    let mut wrote = false;
     if vmcnt != 0x3F {
-        parts.push(format!("vmcnt({vmcnt})"));
+        out.push_str("vmcnt(");
+        push_u8(out, vmcnt);
+        out.push(')');
+        wrote = true;
     }
     if expcnt != 0x7 {
-        parts.push(format!("expcnt({expcnt})"));
+        if wrote {
+            out.push(' ');
+        }
+        out.push_str("expcnt(");
+        push_u8(out, expcnt);
+        out.push(')');
+        wrote = true;
     }
     if lgkmcnt != 0x3F {
-        parts.push(format!("lgkmcnt({lgkmcnt})"));
+        if wrote {
+            out.push(' ');
+        }
+        out.push_str("lgkmcnt(");
+        push_u8(out, lgkmcnt);
+        out.push(')');
+        wrote = true;
     }
-    if parts.is_empty() {
-        "0".to_string()
-    } else {
-        parts.join(" ")
+    if !wrote {
+        out.push('0');
     }
 }
 
@@ -267,13 +413,13 @@ pub const fn decode_sendmsg(simm16: u16, is_halt: bool) -> Rdna2SendMsgInfo {
     }
 }
 
-/// Format an `s_sendmsg` / `s_sendmsghalt` `simm16` operand into sanitized GFX10.3 assembly text.
-pub fn format_sendmsg(simm16: u16) -> String {
+/// Append an `s_sendmsg` / `s_sendmsghalt` `simm16` operand into `out`.
+pub(super) fn write_sendmsg(out: &mut String, simm16: u16) {
     let msg_id = sendmsg_id(simm16);
     let op = ((simm16 >> 4) & 0x7) as u8;
     let stream = ((simm16 >> 8) & 0x3) as u8;
     match msg_id {
-        SENDMSG_ID_INTERRUPT => "sendmsg(MSG_INTERRUPT)".to_string(),
+        SENDMSG_ID_INTERRUPT => out.push_str("sendmsg(MSG_INTERRUPT)"),
         SENDMSG_ID_GS | SENDMSG_ID_GS_DONE => {
             let msg_name = if msg_id == SENDMSG_ID_GS {
                 "MSG_GS"
@@ -285,17 +431,35 @@ pub fn format_sendmsg(simm16: u16) -> String {
                 1 => "GS_OP_CUT",
                 2 => "GS_OP_EMIT",
                 3 => "GS_OP_EMIT_CUT",
-                _ => return format!("0x{simm16:04x}"),
+                _ => {
+                    push_hex_u16_04(out, simm16);
+                    return;
+                }
             };
-            if stream == 0 {
-                format!("sendmsg({msg_name}, {op_name})")
-            } else {
-                format!("sendmsg({msg_name}, {op_name}, {stream})")
+            out.push_str("sendmsg(");
+            out.push_str(msg_name);
+            out.push_str(", ");
+            out.push_str(op_name);
+            if stream != 0 {
+                out.push_str(", ");
+                push_u8(out, stream);
             }
+            out.push(')');
         }
-        SENDMSG_ID_GS_ALLOC_REQ => "sendmsg(MSG_GS_ALLOC_REQ)".to_string(),
-        SENDMSG_ID_GET_DOORBELL => "sendmsg(MSG_GET_DOORBELL)".to_string(),
-        SENDMSG_ID_SYSMSG => format!("sendmsg(MSG_SYSMSG, {op})"),
-        _ => format!("0x{simm16:04x}"),
+        SENDMSG_ID_GS_ALLOC_REQ => out.push_str("sendmsg(MSG_GS_ALLOC_REQ)"),
+        SENDMSG_ID_GET_DOORBELL => out.push_str("sendmsg(MSG_GET_DOORBELL)"),
+        SENDMSG_ID_SYSMSG => {
+            out.push_str("sendmsg(MSG_SYSMSG, ");
+            push_u8(out, op);
+            out.push(')');
+        }
+        _ => push_hex_u16_04(out, simm16),
     }
+}
+
+/// Format an `s_sendmsg` / `s_sendmsghalt` `simm16` operand into sanitized GFX10.3 assembly text.
+pub fn format_sendmsg(simm16: u16) -> String {
+    let mut out = String::with_capacity(32);
+    write_sendmsg(&mut out, simm16);
+    out
 }

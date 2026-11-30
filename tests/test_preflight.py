@@ -9,6 +9,7 @@ import time
 import unittest
 from collections import namedtuple
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "tools"))
@@ -1643,6 +1644,66 @@ class TestPreflight(unittest.TestCase):
             self.assertIsNone(doc["diskSpace"]["minFreeGib"])
             self.assertEqual(doc["diskSpace"]["status"], "warn")
             self.assertTrue(doc["diskSpace"]["warning"])
+
+    def test_run_preflight_deduplicates_sidecar_parse_and_streams_large_wgpk(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            shaders_dir = repo / "local-data" / "shaders"
+            shaders_dir.mkdir(parents=True)
+            pack_path = shaders_dir / preflight.SPLASH_PACK_NAME
+
+            # Build a valid WGPK v1 pack with >4096 entries to exercise chunked TOC readinto
+            entry_count = 4200
+            payload = b"// s"
+            data_start = preflight.WGPK_HEADER_BYTES + entry_count * preflight.WGPK_ENTRY_BYTES
+            header = preflight.WGPK_HEADER_STRUCT.pack(
+                preflight.WGPK_MAGIC, preflight.WGPK_VERSION, entry_count, 0
+            )
+            toc = bytearray()
+            for i in range(entry_count):
+                toc.extend(
+                    preflight.WGPK_ENTRY_STRUCT.pack(
+                        i + 1, (i % 3) + 1, b"\x00\x00\x00", data_start + i * len(payload), len(payload)
+                    )
+                )
+            pack_path.write_bytes(header + bytes(toc) + payload * entry_count)
+
+            wgpk_info = preflight.inspect_wgpk_header(pack_path)
+            self.assertTrue(wgpk_info["headerValid"])
+            self.assertEqual(wgpk_info["entryCount"], entry_count)
+            self.assertEqual(wgpk_info["stageCounts"], {"vertex": 1400, "fragment": 1400, "compute": 1400})
+
+            sidecar_path = shaders_dir / f"{preflight.SPLASH_PACK_NAME}.reflect.json"
+            sidecar_path.write_text(
+                json.dumps({
+                    "schema": preflight.REFLECT_SIDECAR_SCHEMA,
+                    "version": 1,
+                    "stages": {
+                        "0x0000000000000001": {"stage": "vertex", "bindings": []},
+                    },
+                }),
+                encoding="utf-8",
+            )
+
+            orig_inspect = preflight._inspect_reflect_sidecar
+            call_count = 0
+
+            def _counting_inspect(p: Path):
+                nonlocal call_count
+                call_count += 1
+                return orig_inspect(p)
+
+            with mock.patch.object(preflight, "_inspect_reflect_sidecar", side_effect=_counting_inspect):
+                report = preflight.run_preflight(
+                    repo,
+                    env={},
+                    which_fn=lambda _name: None,
+                    skip_server_check=True,
+                )
+            # Sidecar parsed only ONCE despite both check_artifacts and check_splash_wgpk_sync inspecting it
+            self.assertEqual(call_count, 1)
+            self.assertEqual(report["artifacts"]["shaderSidecars"]["stageCount"], 1)
+            self.assertEqual(report["splashPack"]["sidecarStageCount"], 1)
 
 
 if __name__ == "__main__":

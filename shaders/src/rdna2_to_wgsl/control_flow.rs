@@ -295,8 +295,16 @@ impl IrEmitter {
         } else {
             raw
         };
-        let one = self.lit_u32(1);
-        let new = self.emit_bin(BinaryOperator::And, raw, one);
+        // Both `s` and `old` only ever have bit 0 set (`0u` or `1u`). Pure `And`/`Or`/`Xor`,
+        // `AndN2` (`s & ~old`), and `AndN1` (`~s & old`) already keep bits `[31:1]` zero, so
+        // only ops that can invert upper bits into `1` need a trailing `& 1u`.
+        let upper_bits_dirty = not_result
+            || ((not_s || not_e) && bin != BinaryOperator::And);
+        let new = if upper_bits_dirty {
+            self.emit_bin(BinaryOperator::And, raw, one)
+        } else {
+            raw
+        };
 
         let saved = if matches!(write.op, ExecMaskOp::AndN1WrExec | ExecMaskOp::AndN2WrExec) {
             new
@@ -593,7 +601,8 @@ impl IrEmitter {
                 reject: naga::Block::new(),
             });
 
-            let selector = s.load_local(pc);
+            // `pc` is unchanged since `cur`, so reuse `cur` as the switch selector.
+            let selector = cur;
             let mut cases = Vec::with_capacity(members.len() + 1);
             for &id in &members {
                 let Some(block) = cfg.blocks.get(id) else {

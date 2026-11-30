@@ -3,14 +3,16 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <string_view>
 
 #if defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
@@ -27,7 +29,46 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::mutex g_mutex;  // one operation at a time: updates are short and rare
+// Writer-fair RW lock: prevents Linux glibc pthread_rwlock_t (PTHREAD_RWLOCK_PREFER_READER_NP)
+// writer starvation under continuous concurrent readers while staying -fno-exceptions safe.
+class FairRwLock {
+public:
+    void lock_shared() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !writer_active_ && waiting_writers_ == 0; });
+        ++active_readers_;
+    }
+
+    void unlock_shared() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--active_readers_ == 0 && waiting_writers_ > 0) {
+            cv_.notify_all();
+        }
+    }
+
+    void lock() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++waiting_writers_;
+        cv_.wait(lock, [&] { return !writer_active_ && active_readers_ == 0; });
+        --waiting_writers_;
+        writer_active_ = true;
+    }
+
+    void unlock() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writer_active_ = false;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t active_readers_ = 0;
+    size_t waiting_writers_ = 0;
+    bool writer_active_ = false;
+};
+
+FairRwLock g_mutex;  // shared for reads/enumerations, exclusive for mutations
 std::string g_save_dir;  // "" = default_save_dir()
 std::string g_legacy_root;  // set when the default root fell back to the legacy one (never with an explicit dir)
 std::set<std::string> g_changed;  // paths changed since the host last took them (browser persistence)
@@ -71,10 +112,25 @@ bool plain_char(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
 }
 
+size_t encoded_length(std::string_view name) {
+    size_t n = 0;
+    for (unsigned char c : name) {
+        if (plain_char(c)) {
+            n += 1;
+        } else if (c >= 'A' && c <= 'Z') {
+            n += 2;
+        } else {
+            n += 3;
+        }
+    }
+    return n;
+}
+
 // [a-z0-9_-] stay; an upper-case letter becomes '^' + lower-case; the rest %XX.
-std::string encode(const std::string& name) {
-    static const char hex[] = "0123456789ABCDEF";
+std::string encode(std::string_view name) {
+    static constexpr char hex[] = "0123456789ABCDEF";
     std::string out;
+    out.reserve(encoded_length(name));
     for (unsigned char c : name) {
         if (plain_char(c)) {
             out.push_back(static_cast<char>(c));
@@ -90,23 +146,33 @@ std::string encode(const std::string& name) {
     return out;
 }
 
-bool decode(const std::string& text, std::string* out) {
+bool decode(std::string_view text, std::string* out) {
     auto nib = [](char h) { return h >= '0' && h <= '9' ? h - '0' : h >= 'A' && h <= 'F' ? h - 'A' + 10 : -1; };
-    out->clear();
+    if (out != nullptr) {
+        out->clear();
+        out->reserve(text.size());
+    }
     for (size_t i = 0; i < text.size(); ++i) {
         const char c = text[i];
         if (c == '^' && i + 1 < text.size() && text[i + 1] >= 'a' && text[i + 1] <= 'z') {
-            out->push_back(static_cast<char>(text[++i] - 'a' + 'A'));
+            const char ch = static_cast<char>(text[++i] - 'a' + 'A');
+            if (out != nullptr) {
+                out->push_back(ch);
+            }
         } else if (c == '%' && i + 2 < text.size()) {
             const int hi = nib(text[i + 1]);
             const int lo = nib(text[i + 2]);
             if (hi < 0 || lo < 0) {
                 return false;
             }
-            out->push_back(static_cast<char>(hi * 16 + lo));
+            if (out != nullptr) {
+                out->push_back(static_cast<char>(hi * 16 + lo));
+            }
             i += 2;
         } else if (plain_char(static_cast<unsigned char>(c))) {
-            out->push_back(c);
+            if (out != nullptr) {
+                out->push_back(c);
+            }
         } else {
             return false;
         }
@@ -114,44 +180,68 @@ bool decode(const std::string& text, std::string* out) {
     return true;
 }
 
-bool valid_name(const std::string& name, size_t max_chars) {
+bool valid_name(std::string_view name, size_t max_chars) {
     if (name.empty() || name.size() > max_chars) {
         return false;
     }
+    size_t enc_len = 0;
     for (unsigned char c : name) {
         if (c < 0x20 || c == 0x7f) {
             return false;
         }
+        if (plain_char(c)) {
+            enc_len += 1;
+        } else if (c >= 'A' && c <= 'Z') {
+            enc_len += 2;
+        } else {
+            enc_len += 3;
+        }
+        if (enc_len > kMaxEncodedChars) {
+            return false;
+        }
     }
-    return encode(name).size() <= kMaxEncodedChars;
+    return true;
 }
 
 constexpr const char* kDisplayNameFile = ".display-name";
 
 std::string read_display_name(const fs::path& container) {
     std::ifstream in(container / kDisplayNameFile, std::ios::binary);
-    std::string text;
-    if (in) {
-        text.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (!in) {
+        return {};
     }
-    return text.size() > kMaxDisplayNameChars ? std::string() : text;
+    char buf[kMaxDisplayNameChars + 1];
+    in.read(buf, static_cast<std::streamsize>(sizeof(buf)));
+    const std::streamsize got = in.gcount();
+    if (got <= 0 || static_cast<size_t>(got) > kMaxDisplayNameChars) {
+        return {};
+    }
+    return std::string(buf, static_cast<size_t>(got));
 }
 
-fs::path container_path(const std::string& root, const std::string& name) {
+fs::path container_path(const std::string& root, std::string_view name) {
     return fs::path(root) / ("c-" + encode(name));
 }
-fs::path blob_path(const fs::path& container, const std::string& name) {
+fs::path blob_path(const fs::path& container, std::string_view name) {
     return container / ("b-" + encode(name));
 }
 
-// Blob files of a container: name -> size. Temp files and foreign files are skipped.
-std::map<std::string, uint64_t> list_blobs(const fs::path& container, uint64_t* newest_ticks = nullptr) {
-    std::map<std::string, uint64_t> out;
+// Fast stats scan of a container directory without constructing a std::map of decoded names.
+void scan_container_stats(const fs::path& container, uint32_t* blob_count, uint64_t* total_size,
+                          uint64_t* newest_ticks = nullptr) {
+    uint32_t count = 0;
+    uint64_t bytes = 0;
+    std::chrono::system_clock::time_point now_sys{};
+    fs::file_time_type now_file{};
+    if (newest_ticks != nullptr) {
+        now_sys = std::chrono::system_clock::now();
+        now_file = fs::file_time_type::clock::now();
+    }
     std::error_code ec;
     for (fs::directory_iterator it(container, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string file = it->path().filename().string();
-        std::string name;
-        if (file.compare(0, 2, "b-") != 0 || !decode(file.substr(2), &name) || !it->is_regular_file(ec)) {
+        if (file.size() < 2 || file[0] != 'b' || file[1] != '-' ||
+            !decode(std::string_view(file).substr(2), nullptr) || !it->is_regular_file(ec)) {
             continue;
         }
         const uint64_t sz = static_cast<uint64_t>(it->file_size(ec));
@@ -159,13 +249,13 @@ std::map<std::string, uint64_t> list_blobs(const fs::path& container, uint64_t* 
             ec.clear();
             continue;
         }
-        out[name] = sz;
+        ++count;
+        bytes += sz;
         if (newest_ticks != nullptr) {
             const auto ft = it->last_write_time(ec);
             if (!ec) {
-                const auto sys = std::chrono::system_clock::now() +
-                                 std::chrono::duration_cast<std::chrono::system_clock::duration>(
-                                     ft - fs::file_time_type::clock::now());
+                const auto sys =
+                    now_sys + std::chrono::duration_cast<std::chrono::system_clock::duration>(ft - now_file);
                 const auto secs = std::chrono::duration_cast<std::chrono::seconds>(sys.time_since_epoch()).count();
                 const uint64_t ticks = secs > 0 ? (static_cast<uint64_t>(secs) + 11644473600ull) * 10000000ull : 0;
                 *newest_ticks = std::max(*newest_ticks, ticks);
@@ -174,17 +264,45 @@ std::map<std::string, uint64_t> list_blobs(const fs::path& container, uint64_t* 
             }
         }
     }
+    if (blob_count != nullptr) {
+        *blob_count = count;
+    }
+    if (total_size != nullptr) {
+        *total_size = bytes;
+    }
+}
+
+// Blob files of a container: name -> size. Temp files and foreign files are skipped.
+std::map<std::string, uint64_t> list_blobs(const fs::path& container) {
+    std::map<std::string, uint64_t> out;
+    std::error_code ec;
+    std::string name;
+    for (fs::directory_iterator it(container, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string file = it->path().filename().string();
+        if (file.size() < 2 || file[0] != 'b' || file[1] != '-' ||
+            !decode(std::string_view(file).substr(2), &name) || !it->is_regular_file(ec)) {
+            continue;
+        }
+        const uint64_t sz = static_cast<uint64_t>(it->file_size(ec));
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        out.emplace(name, sz);
+    }
     return out;
 }
 
-uint64_t used_bytes(const std::string& root) {
+uint64_t used_bytes(const std::string& root, std::string_view skip_container_dir = {}) {
     uint64_t total = 0;
     std::error_code ec;
     for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
-        if (it->is_directory(ec) && it->path().filename().string().compare(0, 2, "c-") == 0) {
-            for (const auto& entry : list_blobs(it->path())) {
-                total += entry.second;
-            }
+        const std::string file = it->path().filename().string();
+        if (file.size() >= 2 && file[0] == 'c' && file[1] == '-' && file != skip_container_dir &&
+            it->is_directory(ec)) {
+            uint64_t c_bytes = 0;
+            scan_container_stats(it->path(), nullptr, &c_bytes);
+            total += c_bytes;
         }
     }
     return total;
@@ -271,7 +389,7 @@ bool valid_blob_name(const std::string& name) {
 }
 
 void set_save_dir(const std::string& dir) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     g_save_dir = dir;
     g_legacy_root.clear();
 }
@@ -327,13 +445,13 @@ std::string resolve_save_root(const std::string& explicit_dir, const std::string
 }
 
 std::string save_dir() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     if (!g_save_dir.empty()) return g_save_dir;
     return g_legacy_root.empty() ? default_save_dir() : g_legacy_root;
 }
 
 void flush_all() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path root = !g_save_dir.empty() ? fs::path(g_save_dir)
                           : !g_legacy_root.empty() ? fs::path(g_legacy_root) : fs::path(default_save_dir());
     std::error_code ec;
@@ -345,11 +463,11 @@ void flush_all() {
     }
 }
 
-bool storage_dirty() { return g_dirty_generation.load() != 0; }
-uint64_t storage_generation() { return g_dirty_generation.load(); }
+bool storage_dirty() { return g_dirty_generation.load(std::memory_order_relaxed) != 0; }
+uint64_t storage_generation() { return g_dirty_generation.load(std::memory_order_relaxed); }
 
 std::vector<std::string> take_changed_paths() {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     std::vector<std::string> out(g_changed.begin(), g_changed.end());
     g_changed.clear();
     return out;
@@ -358,7 +476,7 @@ std::vector<std::string> take_changed_paths() {
 Store::Store(const std::string& root, uint64_t quota_bytes) : root_(root), quota_(quota_bytes) {
     std::error_code ec;
     fs::create_directories(root_, ec);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     recover_swaps(root_);
 }
 
@@ -366,7 +484,7 @@ HResult Store::remaining_quota(int64_t* out) const {
     if (out == nullptr) {
         return E_INVALIDARG_HR;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const uint64_t used = used_bytes(root_);
     *out = used >= quota_ ? 0 : static_cast<int64_t>(quota_ - used);
     return S_OK_HR;
@@ -376,7 +494,7 @@ HResult Store::create_container(const std::string& name) {
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     const bool created = fs::create_directories(path, ec);
@@ -395,7 +513,7 @@ HResult Store::delete_container(const std::string& name) {
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
@@ -414,20 +532,18 @@ HResult Store::enumerate_containers(const std::string& prefix, std::vector<Conta
         return E_INVALIDARG_HR;
     }
     out->clear();
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     std::error_code ec;
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string file = it->path().filename().string();
         ContainerInfo info;
-        if (file.compare(0, 2, "c-") != 0 || !decode(file.substr(2), &info.name) || !it->is_directory(ec) ||
+        if (file.size() < 2 || file[0] != 'c' || file[1] != '-' ||
+            !decode(std::string_view(file).substr(2), &info.name) || !it->is_directory(ec) ||
             info.name.compare(0, prefix.size(), prefix) != 0) {
             continue;
         }
         info.display_name = read_display_name(it->path());
-        for (const auto& entry : list_blobs(it->path(), &info.last_modified)) {
-            ++info.blob_count;
-            info.total_size += entry.second;
-        }
+        scan_container_stats(it->path(), &info.blob_count, &info.total_size, &info.last_modified);
         out->push_back(std::move(info));
     }
     std::sort(out->begin(), out->end(), [](const ContainerInfo& a, const ContainerInfo& b) { return a.name < b.name; });
@@ -442,7 +558,7 @@ HResult Store::get_container_info(const std::string& name, ContainerInfo* out) c
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
@@ -450,10 +566,7 @@ HResult Store::get_container_info(const std::string& name, ContainerInfo* out) c
     }
     out->name = name;
     out->display_name = read_display_name(path);
-    for (const auto& entry : list_blobs(path, &out->last_modified)) {
-        ++out->blob_count;
-        out->total_size += entry.second;
-    }
+    scan_container_stats(path, &out->blob_count, &out->total_size, &out->last_modified);
     return S_OK_HR;
 }
 
@@ -465,15 +578,27 @@ HResult Store::enumerate_blobs(const std::string& container, std::vector<BlobInf
     if (!valid_name(container, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
         return E_GS_NO_SUCH_CONTAINER;
     }
-    for (const auto& entry : list_blobs(path)) {
-        out->push_back({entry.first, static_cast<uint32_t>(entry.second)});
+    std::string name;
+    for (fs::directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec)) {
+        const std::string file = it->path().filename().string();
+        if (file.size() < 2 || file[0] != 'b' || file[1] != '-' ||
+            !decode(std::string_view(file).substr(2), &name) || !it->is_regular_file(ec)) {
+            continue;
+        }
+        const uint64_t sz = static_cast<uint64_t>(it->file_size(ec));
+        if (ec) {
+            ec.clear();
+            continue;
+        }
+        out->push_back(BlobInfo{name, static_cast<uint32_t>(sz)});
     }
+    std::sort(out->begin(), out->end(), [](const BlobInfo& a, const BlobInfo& b) { return a.name < b.name; });
     return S_OK_HR;
 }
 
@@ -488,17 +613,40 @@ HResult Store::read_blob(const std::string& container, const std::string& blob, 
     if (!valid_name(blob, kMaxBlobNameChars)) {
         return E_INVALIDARG_HR;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path dir = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
         return E_GS_NO_SUCH_CONTAINER;
     }
-    std::ifstream in(blob_path(dir, blob), std::ios::binary);
+    std::ifstream in(blob_path(dir, blob), std::ios::binary | std::ios::ate);
     if (!in) {
         return E_GS_BLOB_NOT_FOUND;
     }
-    out->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    const std::streampos end_pos = in.tellg();
+    if (end_pos >= 0) {
+        const size_t size = static_cast<size_t>(end_pos);
+        in.seekg(0, std::ios::beg);
+        if (size > 0) {
+            out->resize(size);
+            in.read(reinterpret_cast<char*>(out->data()), static_cast<std::streamsize>(size));
+            const std::streamsize got = in.gcount();
+            if (in.bad() || static_cast<size_t>(got) != size) {
+                out->clear();
+                return E_FAIL_HR;
+            }
+        }
+        return S_OK_HR;
+    }
+    // Fallback when stream size is unavailable: chunked read.
+    in.clear();
+    in.seekg(0, std::ios::beg);
+    char chunk[16384];
+    while (in.read(chunk, sizeof(chunk)) || in.gcount() > 0) {
+        const auto got = static_cast<size_t>(in.gcount());
+        out->insert(out->end(), reinterpret_cast<const uint8_t*>(chunk),
+                    reinterpret_cast<const uint8_t*>(chunk) + got);
+    }
     if (in.bad()) {
         out->clear();
         return E_FAIL_HR;
@@ -537,22 +685,28 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
             return E_INVALIDARG_HR;
         }
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
-    const fs::path dir = container_path(root_, container);
+    std::unique_lock<FairRwLock> lock(g_mutex);
+    const std::string base = "c-" + encode(container);
+    const fs::path root_path(root_);
+    const fs::path dir = root_path / base;
     std::error_code ec;
     const bool existed = fs::is_directory(dir, ec);
     if (!existed && !create_if_missing) {
         return E_GS_NO_SUCH_CONTAINER;
     }
     if (!existed) {
-        fs::create_directories(root_, ec);
+        fs::create_directories(root_path, ec);
         if (ec) {
             return E_FAIL_HR;
         }
     }
-    // Quota: bytes after the update (writes apply first, then deletes).
+    // Quota: bytes after the update (writes apply first, then deletes). Scan `dir` once and sum
+    // all other containers separately to avoid scanning `dir` twice.
     std::map<std::string, uint64_t> sizes = existed ? list_blobs(dir) : std::map<std::string, uint64_t>{};
-    uint64_t total = used_bytes(root_);
+    uint64_t total = used_bytes(root_, existed ? std::string_view(base) : std::string_view{});
+    for (const auto& entry : sizes) {
+        total += entry.second;
+    }
     auto drop = [&](const std::string& name) {
         auto it = sizes.find(name);
         if (it != sizes.end()) {
@@ -573,10 +727,9 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
     }
     // Build the complete new container next to the old one: existing files are hard-linked (or
     // copied), written blobs are fresh files, deleted blobs are left out.
-    const std::string base = container_path(root_, container).filename().string();
-    const std::string tag = "-" + std::to_string(g_temp_counter.fetch_add(1));
-    const fs::path fresh = fs::path(root_) / (".new-" + base + tag);
-    const fs::path aside = fs::path(root_) / (".old-" + base + tag);
+    const std::string tag = "-" + std::to_string(g_temp_counter.fetch_add(1, std::memory_order_relaxed));
+    const fs::path fresh = root_path / (".new-" + base + tag);
+    const fs::path aside = root_path / (".old-" + base + tag);
     auto fail = [&]() {
         fs::remove_all(fresh, ec);
         return E_FAIL_HR;
@@ -585,21 +738,35 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
     if (!fs::create_directory(fresh, ec) || ec) {
         return fail();
     }
-    std::map<std::string, bool> replaced;  // file names of blobs written or deleted
+    const bool write_display = display_name != nullptr && !display_name->empty();
+    std::vector<std::string> write_files;
+    write_files.reserve(writes.size());
+    std::vector<std::string> delete_files;
+    delete_files.reserve(deletes.size());
+    std::vector<std::string> replaced;
+    replaced.reserve(writes.size() + deletes.size() + (write_display ? 1u : 0u));
     for (const BlobWrite& w : writes) {
-        replaced[blob_path(dir, w.name).filename().string()] = true;
+        std::string fn = "b-" + encode(w.name);
+        replaced.push_back(fn);
+        write_files.push_back(std::move(fn));
     }
     for (const std::string& d : deletes) {
-        replaced[blob_path(dir, d).filename().string()] = true;
+        std::string fn = "b-" + encode(d);
+        replaced.push_back(fn);
+        delete_files.push_back(std::move(fn));
     }
-    const bool write_display = display_name != nullptr && !display_name->empty();
     if (write_display) {
-        replaced[kDisplayNameFile] = true;
+        replaced.emplace_back(kDisplayNameFile);
     }
+    std::sort(replaced.begin(), replaced.end());
+    replaced.erase(std::unique(replaced.begin(), replaced.end()), replaced.end());
+
     if (existed) {
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             const std::string file = it->path().filename().string();
-            if (file.compare(0, 5, ".tmp-") == 0 || replaced.count(file) != 0 || !it->is_regular_file(ec)) {
+            if (file.compare(0, 5, ".tmp-") == 0 ||
+                std::binary_search(replaced.begin(), replaced.end(), file) ||
+                !it->is_regular_file(ec)) {
                 continue;
             }
             std::error_code link_ec;
@@ -612,17 +779,22 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
             }
         }
     }
-    for (const BlobWrite& w : writes) {
+    for (size_t i = 0; i < writes.size(); ++i) {
+        const BlobWrite& w = writes[i];
+        const fs::path dst_file = fresh / write_files[i];
         bool ok = false;
         {
-            std::ofstream out(blob_path(fresh, w.name), std::ios::binary | std::ios::trunc);
+            std::ofstream out(dst_file, std::ios::binary | std::ios::trunc);
             if (out) {
-                out.write(reinterpret_cast<const char*>(w.data.data()), static_cast<std::streamsize>(w.data.size()));
+                if (!w.data.empty()) {
+                    out.write(reinterpret_cast<const char*>(w.data.data()),
+                              static_cast<std::streamsize>(w.data.size()));
+                }
                 out.flush();
                 ok = static_cast<bool>(out);
             }
         }
-        ok = ok && sync_path(blob_path(fresh, w.name), false);
+        ok = ok && sync_path(dst_file, false);
         if (!ok) {
             return fail();
         }
@@ -644,8 +816,8 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
         }
     }
     // Writes apply first, then deletes (a delete of a written name wins).
-    for (const std::string& d : deletes) {
-        fs::remove(blob_path(fresh, d), ec);
+    for (const std::string& df : delete_files) {
+        fs::remove(fresh / df, ec);
     }
     if (g_crash_point.load() == 1) {
         return E_FAIL_HR;
@@ -667,7 +839,7 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
             return fail();
         }
         sync_path(dir, true);
-        sync_path(fs::path(root_), true);
+        sync_path(root_path, true);
         if (g_crash_point.load() == 3) {
             return E_FAIL_HR;
         }
@@ -678,7 +850,7 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
             return fail();
         }
         sync_path(dir, true);
-        sync_path(fs::path(root_), true);
+        sync_path(root_path, true);
     }
     mark_changed(dir);
     return S_OK_HR;
@@ -691,7 +863,7 @@ HResult Store::set_display_name(const std::string& container, const std::string&
     if (display_name.size() > kMaxDisplayNameChars) {
         return E_INVALIDARG_HR;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path dir = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
@@ -700,7 +872,7 @@ HResult Store::set_display_name(const std::string& container, const std::string&
     if (read_display_name(dir) == display_name) {
         return S_OK_HR;
     }
-    const fs::path temp = dir / (".tmp-" + std::to_string(g_temp_counter.fetch_add(1)));
+    const fs::path temp = dir / (".tmp-" + std::to_string(g_temp_counter.fetch_add(1, std::memory_order_relaxed)));
     {
         std::ofstream out(temp, std::ios::binary | std::ios::trunc);
         out.write(display_name.data(), static_cast<std::streamsize>(display_name.size()));
@@ -729,7 +901,7 @@ HResult Store::set_display_name(const std::string& container, const std::string&
 Store open_store(const std::string& configuration_id) {
     std::string explicit_dir;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::shared_lock<FairRwLock> lock(g_mutex);
         explicit_dir = g_save_dir;
     }
     const std::string canonical = default_save_dir();
@@ -737,7 +909,7 @@ Store open_store(const std::string& configuration_id) {
     const std::string root =
         resolve_save_root(explicit_dir, canonical, legacy_save_dir(), configuration_id, &used_legacy);
     if (used_legacy) {
-        std::lock_guard<std::mutex> lock(g_mutex);
+        std::unique_lock<FairRwLock> lock(g_mutex);
         if (g_legacy_root.empty()) {
             g_legacy_root = root;
             std::fprintf(stderr,

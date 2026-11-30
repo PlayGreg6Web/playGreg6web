@@ -39,17 +39,23 @@ struct Windows {
     void record_at(uint64_t elapsed_ms, uint64_t n_frames, bool non_silent) {
         bool c = false;
         const size_t i = window_index(elapsed_ms, &c);
-        if (c) clamped.fetch_add(1);
-        frames[i].fetch_add(n_frames);
-        if (non_silent) nonsilent[i].fetch_add(n_frames);
+        if (c) clamped.fetch_add(1, std::memory_order_relaxed);
+        frames[i].fetch_add(n_frames, std::memory_order_relaxed);
+        if (non_silent) nonsilent[i].fetch_add(n_frames, std::memory_order_relaxed);
     }
     // Wall-clock entry: the first call starts window 0.
     void record(uint64_t n_frames, bool non_silent) {
         const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now().time_since_epoch()).count();
-        int64_t expected = -1;
-        start_ms.compare_exchange_strong(expected, now);
-        const int64_t start = start_ms.load();
+        int64_t start = start_ms.load(std::memory_order_acquire);
+        if (start < 0) {
+            int64_t expected = -1;
+            if (start_ms.compare_exchange_strong(expected, now, std::memory_order_acq_rel)) {
+                start = now;
+            } else {
+                start = expected;
+            }
+        }
         const uint64_t elapsed = now > start ? static_cast<uint64_t>(now - start) : 0u;
         record_at(elapsed, n_frames, non_silent);
     }

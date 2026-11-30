@@ -52,9 +52,11 @@ import hashlib
 import inspect
 import io
 import json
+import mmap
 import os
 import re
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -298,6 +300,14 @@ _POSIX_PATH_RE = re.compile(
 _TARGET_DATALAYOUT_RE = re.compile(r"^[ \t]*target[ \t]+datalayout[ \t]*=")
 _TARGET_TRIPLE_WASM64_RE = re.compile(
     r'^([ \t]*target[ \t]+triple[ \t]*=[ \t]*)"wasm64-unknown-unknown"([ \t]*(?:;.*)?)$'
+)
+_TARGET_DATALAYOUT_LINE_RE = re.compile(
+    r"^[ \t]*target[ \t]+datalayout[ \t]*=[^\r\n]*(?:\r\n|\n|$)",
+    re.MULTILINE,
+)
+_TARGET_TRIPLE_WASM64_LINE_RE = re.compile(
+    r'^([ \t]*target[ \t]+triple[ \t]*=[ \t]*)"wasm64-unknown-unknown"([ \t]*(?:;[^\r\n]*)?)(?=\r\n|\n|$)',
+    re.MULTILINE,
 )
 _LOCAL_INCLUDE_RE = re.compile(rb'^[ \t]*#[ \t]*include[ \t]*"([^"\r\n]+)"', re.MULTILINE)
 
@@ -1510,23 +1520,16 @@ def retarget_wasm64_ir(text: str) -> str:
     Every `"target-features"` attribute also gains the shared-memory pthread features
     (`+atomics,+bulk-memory,+mutable-globals`) so shards without atomic ops still link.
     """
-    text = _IR_TARGET_FEATURES_RE.sub(_merge_ir_target_features, text)
-    out: list[str] = []
-    for line in text.splitlines(keepends=True):
-        if line.endswith("\r\n"):
-            body, eol = line[:-2], "\r\n"
-        elif line.endswith("\n"):
-            body, eol = line[:-1], "\n"
-        else:
-            body, eol = line, ""
-        if _TARGET_DATALAYOUT_RE.match(body):
-            continue
-        match = _TARGET_TRIPLE_WASM64_RE.match(body)
-        if match is not None:
-            out.append(f'{match.group(1)}"{WASM64_EMSCRIPTEN_TRIPLE}"{match.group(2)}{eol}')
-        else:
-            out.append(line)
-    return "".join(out)
+    if '"target-features"=' in text:
+        text = _IR_TARGET_FEATURES_RE.sub(_merge_ir_target_features, text)
+    if "datalayout" in text:
+        text = _TARGET_DATALAYOUT_LINE_RE.sub("", text)
+    if WASM64_SOURCE_TRIPLE in text:
+        text = _TARGET_TRIPLE_WASM64_LINE_RE.sub(
+            rf'\g<1>"{WASM64_EMSCRIPTEN_TRIPLE}"\g<2>',
+            text,
+        )
+    return text
 
 
 def compile_flags_for(
@@ -1572,17 +1575,30 @@ def _iter_header_files(root: Path) -> list[tuple[str, Path]]:
     if not root.is_dir():
         return []
     entries: list[tuple[str, Path]] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if not _should_skip_header_dir(d))
-        current = Path(dirpath)
-        for filename in sorted(filenames):
-            candidate = current / filename
-            if candidate.suffix.lower() not in HEADER_SUFFIXES:
-                continue
-            if not candidate.is_file():
-                continue
-            rel = candidate.relative_to(root).as_posix()
-            entries.append((rel, candidate))
+    stack: list[tuple[Path, str]] = [(root, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            if not _should_skip_header_dir(name):
+                                sub_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                                stack.append((cur_dir / name, sub_prefix))
+                            continue
+                        dot = name.rfind(".")
+                        if dot < 0 or name[dot:].lower() not in HEADER_SUFFIXES:
+                            continue
+                        if not entry.is_file():
+                            continue
+                    except OSError:
+                        continue
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    entries.append((rel, cur_dir / name))
+        except OSError:
+            continue
     entries.sort(key=lambda item: item[0])
     return entries
 
@@ -1721,6 +1737,8 @@ class IncludeClosure:
     def __init__(self, include_dirs: Sequence[Path]) -> None:
         self._dirs = [Path(d).resolve() for d in include_dirs]
         self._memo: dict[Path, tuple[bytes, tuple[str, ...]]] = {}
+        self._resolve_memo: dict[tuple[Path, str], Path | None] = {}
+        self._label_memo: dict[Path, str] = {}
 
     @staticmethod
     def _names(data: bytes) -> tuple[str, ...]:
@@ -1740,22 +1758,34 @@ class IncludeClosure:
     def _resolve(self, base_dir: Path, name: str) -> Path | None:
         if not name or name.startswith("/"):
             return None
+        cache_key = (base_dir, name)
+        if cache_key in self._resolve_memo:
+            return self._resolve_memo[cache_key]
+        result: Path | None = None
         for directory in (base_dir, *self._dirs):
             candidate = directory / name
             try:
                 if candidate.suffix.lower() in HEADER_SUFFIXES and candidate.is_file():
-                    return candidate.resolve()
+                    result = candidate.resolve()
+                    break
             except OSError:
                 continue
-        return None
+        self._resolve_memo[cache_key] = result
+        return result
 
     def _label(self, path: Path) -> str:
+        cached = self._label_memo.get(path)
+        if cached is not None:
+            return cached
+        label = path.as_posix()
         for directory in self._dirs:
             try:
-                return path.relative_to(directory).as_posix()
+                label = path.relative_to(directory).as_posix()
+                break
             except ValueError:
                 continue
-        return path.as_posix()
+        self._label_memo[path] = label
+        return label
 
     def fingerprint(self, source: Path, content: bytes) -> str:
         seen: dict[str, bytes] = {}
@@ -1891,12 +1921,74 @@ class KeyStampCache:
         self._path = path
         self._entries: dict[str, list[Any]] = {}
         self._dirty = False
+        self._prefix_cache: dict[tuple[str, tuple[str, ...], str], tuple[Any, str]] = {}
+        self._read_buf: bytearray | None = None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 self._entries = {k: v for k, v in raw.items() if isinstance(v, list) and len(v) == 3}
         except (OSError, ValueError):
             self._entries = {}
+
+    def _get_prefix(
+        self,
+        flags: Sequence[str],
+        *,
+        kind: str,
+        runtime_headers_fingerprint: str = "",
+    ) -> tuple[Any, str]:
+        flags_tuple = flags if isinstance(flags, tuple) else tuple(flags)
+        rt_fp = runtime_headers_fingerprint if kind in {"c", "cpp"} else ""
+        pkey = (kind, flags_tuple, rt_fp)
+        cached = self._prefix_cache.get(pkey)
+        if cached is None:
+            prefix = _cache_key_prefix(
+                flags_tuple, kind=kind, runtime_headers_fingerprint=rt_fp
+            )
+            cached = (prefix, prefix.hexdigest())
+            self._prefix_cache[pkey] = cached
+        return cached
+
+    @staticmethod
+    def hash_file_with_prefix(
+        file_path: Path,
+        prefix: Any,
+        buf: bytearray | None = None,
+    ) -> str:
+        digest = prefix.copy()
+        work_buf = buf if buf is not None else bytearray(8 * 1024 * 1024)
+        mv = memoryview(work_buf)
+        with file_path.open("rb") as fh:
+            readinto = fh.readinto
+            while True:
+                n = readinto(mv)
+                if not n:
+                    break
+                digest.update(mv[:n])
+        return digest.hexdigest()
+
+    def lookup_stamp(
+        self,
+        file_path: Path,
+        flags: Sequence[str],
+        *,
+        kind: str,
+        runtime_headers_fingerprint: str = "",
+    ) -> tuple[str | None, str, int, int, Any]:
+        """Return `(cached_key_or_none, stamp_id, size, mtime_ns, prefix_hash_obj)`."""
+        prefix, prefix_hex = self._get_prefix(
+            flags, kind=kind, runtime_headers_fingerprint=runtime_headers_fingerprint
+        )
+        st = file_path.stat()
+        stamp_id = f"{file_path}|{prefix_hex}"
+        entry = self._entries.get(stamp_id)
+        if entry is not None and entry[0] == st.st_size and entry[1] == st.st_mtime_ns:
+            return str(entry[2]), stamp_id, st.st_size, st.st_mtime_ns, prefix
+        return None, stamp_id, st.st_size, st.st_mtime_ns, prefix
+
+    def record_key(self, stamp_id: str, size: int, mtime_ns: int, key: str) -> None:
+        self._entries[stamp_id] = [size, mtime_ns, key]
+        self._dirty = True
 
     def key_for_file(
         self,
@@ -1906,24 +1998,18 @@ class KeyStampCache:
         kind: str,
         runtime_headers_fingerprint: str = "",
     ) -> str:
-        prefix = _cache_key_prefix(
-            flags, kind=kind, runtime_headers_fingerprint=runtime_headers_fingerprint
+        cached_key, stamp_id, size, mtime_ns, prefix = self.lookup_stamp(
+            file_path,
+            flags,
+            kind=kind,
+            runtime_headers_fingerprint=runtime_headers_fingerprint,
         )
-        st = file_path.stat()
-        stamp_id = f"{file_path}|{prefix.hexdigest()}"
-        entry = self._entries.get(stamp_id)
-        if entry is not None and entry[0] == st.st_size and entry[1] == st.st_mtime_ns:
-            return str(entry[2])
-        digest = prefix
-        with file_path.open("rb") as fh:
-            while True:
-                chunk = fh.read(8 * 1024 * 1024)
-                if not chunk:
-                    break
-                digest.update(chunk)
-        key = digest.hexdigest()
-        self._entries[stamp_id] = [st.st_size, st.st_mtime_ns, key]
-        self._dirty = True
+        if cached_key is not None:
+            return cached_key
+        if self._read_buf is None:
+            self._read_buf = bytearray(8 * 1024 * 1024)
+        key = self.hash_file_with_prefix(file_path, prefix, self._read_buf)
+        self.record_key(stamp_id, size, mtime_ns, key)
         return key
 
     def save(self) -> None:
@@ -2452,31 +2538,30 @@ def _discover_tree_sources(
     manifest_name: str = BUILD_MANIFEST_FILE,
     module: str | None = None,
 ) -> list[SourceUnit]:
+    resolved_root = root.resolve()
     found: dict[str, SourceUnit] = {}
     instructions: dict[str, int] = {}
 
-    def add_file(path: Path) -> None:
-        if not path.is_file():
-            return
+    def add_resolved_file(path: Path) -> None:
         kind = _kind_for_suffix(path.suffix)
         if kind is None:
             return
+        if not path.is_file():
+            return
         resolved = path.resolve()
         try:
-            resolved.relative_to(root)
+            rel = resolved.relative_to(resolved_root).as_posix()
         except ValueError:
             return
-        unit_id = posix_rel(resolved, root)
-        instr = instructions.get(unit_id, 0)
-        found[unit_id] = SourceUnit(
-            unit_id=unit_id,
+        found[rel] = SourceUnit(
+            unit_id=rel,
             path=resolved,
             kind=kind,
             module=module,
-            instructions=instr,
+            instructions=instructions.get(rel, 0),
         )
 
-    manifest_path = root / manifest_name
+    manifest_path = resolved_root / manifest_name
     if manifest_path.is_file():
         try:
             data = load_build_manifest(manifest_path)
@@ -2484,12 +2569,50 @@ def _discover_tree_sources(
             raise BuildGuestWasmError(f"invalid {manifest_name}: {exc}") from exc
         instructions.update(_instruction_counts(data))
         for rel in _collect_manifest_paths(data):
-            add_file((root / rel).resolve() if not Path(rel).is_absolute() else Path(rel))
+            rel_path = Path(rel)
+            add_resolved_file((resolved_root / rel_path) if not rel_path.is_absolute() else rel_path)
 
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES]
-        for name in filenames:
-            add_file(Path(dirpath) / name)
+    # Walk with os.scandir to reuse directory-entry metadata without per-file stat()/resolve()
+    # syscalls for regular non-symlink files (2,200+ shards on NTFS/APFS).
+    stack: list[tuple[Path, str]] = [(resolved_root, "")]
+    while stack:
+        cur_dir, rel_prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    try:
+                        is_link = entry.is_symlink()
+                    except OSError:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        if name not in SKIP_DIR_NAMES:
+                            sub_prefix = f"{rel_prefix}/{name}" if rel_prefix else name
+                            stack.append((cur_dir / name, sub_prefix))
+                        continue
+                    dot = name.rfind(".")
+                    if dot < 0:
+                        continue
+                    kind = _kind_for_suffix(name[dot:])
+                    if kind is None:
+                        continue
+                    unit_id = f"{rel_prefix}/{name}" if rel_prefix else name
+                    if not is_link:
+                        if unit_id in found:
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        found[unit_id] = SourceUnit(
+                            unit_id=unit_id,
+                            path=cur_dir / name,
+                            kind=kind,
+                            module=module,
+                            instructions=instructions.get(unit_id, 0),
+                        )
+                    else:
+                        add_resolved_file(cur_dir / name)
+        except OSError:
+            continue
 
     units = list(found.values())
     units.sort(key=lambda u: u.unit_id)
@@ -3096,42 +3219,51 @@ def is_required_side_export_symbol(
     return bool(prefixes) and symbol.startswith(prefixes)
 
 
+_LLVM_NM_ALL_TYPES: frozenset[str] = LLVM_NM_DEFINED_GLOBAL_TYPES | LLVM_NM_UNDEFINED_TYPES
+
+
 def parse_llvm_nm_output(stdout: str) -> tuple[set[str], set[str]]:
     """Parse BSD (default) or POSIX `llvm-nm` output into `(defined_globals, undefined)`."""
     defined: set[str] = set()
     undefined: set[str] = set()
+    defined_add = defined.add
+    undefined_add = undefined.add
+    def_types = LLVM_NM_DEFINED_GLOBAL_TYPES
+    undef_types = LLVM_NM_UNDEFINED_TYPES
+    all_types = _LLVM_NM_ALL_TYPES
+    hex_match = _HEX_OR_DASH_RE.match
+
     for raw_line in stdout.splitlines():
         stripped = raw_line.strip()
-        if not stripped or stripped.endswith(":"):
+        if not stripped or stripped[-1] == ":":
             continue
         parts = stripped.split()
-        sym_type: str | None = None
-        sym_name: str | None = None
-        if (
-            len(parts) >= 3
-            and len(parts[1]) == 1
-            and parts[1].isalpha()
-            and _HEX_OR_DASH_RE.match(parts[0]) is not None
-        ):
-            # BSD format with address or dashes: `00000000 T sub_140001000` / `-------- D foo`
-            sym_type = parts[1]
-            sym_name = parts[2]
-        elif len(parts) == 2 and len(parts[0]) == 1 and parts[0].isalpha():
+        n_parts = len(parts)
+        if n_parts < 2:
+            continue
+        p0 = parts[0]
+        p1 = parts[1]
+        if n_parts == 2 and p0 in all_types:
             # BSD format without address (common on wasm objects / `U`): `T sub_...` / `U sub_...`
-            sym_type = parts[0]
-            sym_name = parts[1]
-        elif len(parts) >= 2 and len(parts[1]) == 1 and parts[1].isalpha():
-            # POSIX format (`-P`): `sub_140001000 T 0 0` / `sub_140009000 U`
-            sym_type = parts[1]
-            sym_name = parts[0]
+            sym_type = p0
+            sym_name = p1
+        elif p1 in all_types:
+            if n_parts >= 3 and hex_match(p0) is not None:
+                # BSD format with address or dashes: `00000000 T sub_140001000` / `-------- D foo`
+                sym_type = p1
+                sym_name = parts[2]
+            else:
+                # POSIX format (`-P`): `sub_140001000 T 0 0` / `sub_140009000 U`
+                sym_type = p1
+                sym_name = p0
         else:
             continue
         if not sym_name:
             continue
-        if sym_type in LLVM_NM_DEFINED_GLOBAL_TYPES:
-            defined.add(sym_name)
-        elif sym_type in LLVM_NM_UNDEFINED_TYPES:
-            undefined.add(sym_name)
+        if sym_type in def_types:
+            defined_add(sym_name)
+        elif sym_type in undef_types:
+            undefined_add(sym_name)
     return defined, undefined
 
 
@@ -3229,20 +3361,21 @@ def compute_side_module_cross_exports(
             undef_ref_counts[sym] = undef_ref_counts.get(sym, 0) + 1
 
     req_prefixes_tuple = tuple(required_prefixes)
+    has_req_prefixes = bool(req_prefixes_tuple)
+    undef_get = undef_ref_counts.get
     exports_per_bucket: list[list[str]] = []
     for idx, b_def in enumerate(bucket_defined):
         own_undef = bucket_undefined[idx]
         needed: list[str] = []
+        needed_append = needed.append
         for sym in b_def:
-            in_main = sym in main_undefined
-            in_other_bucket = undef_ref_counts.get(sym, 0) > (1 if sym in own_undef else 0)
-            is_required = is_required_side_export_symbol(
-                sym,
-                required_prefixes=req_prefixes_tuple,
-                required_names=required_names,
-            )
-            if in_main or in_other_bucket or is_required:
-                needed.append(sym)
+            if (
+                sym in main_undefined
+                or undef_get(sym, 0) > (1 if sym in own_undef else 0)
+                or sym in required_names
+                or (has_req_prefixes and sym.startswith(req_prefixes_tuple))
+            ):
+                needed_append(sym)
         needed.sort()
         exports_per_bucket.append(needed)
     return exports_per_bucket
@@ -3960,15 +4093,26 @@ def patch_split_runtime_js_file(
 # ---------------------------------------------------------------------------
 
 
-class _WasmStreamCursor:
-    """Bounds-checked binary cursor over a stream slice (`BinaryIO` or `BytesIO`)."""
+_WASM_STREAM_BUF_BYTES = 64 * 1024
 
-    __slots__ = ("_fh", "_pos", "_end")
+
+class _WasmStreamCursor:
+    """Bounds-checked buffered binary cursor over a stream slice (`BinaryIO` or `BytesIO`).
+
+    Buffers up to 64 KiB in memory so small ULEB128/header reads never call `fh.read(1)` and
+    short skips advance inside the buffer without invalidating `BufferedReader` via `seek()`.
+    """
+
+    __slots__ = ("_fh", "_pos", "_end", "_buf", "_buf_start", "_buf_pos", "_buf_len")
 
     def __init__(self, fh: BinaryIO, start: int, end: int) -> None:
         self._fh = fh
         self._pos = start
         self._end = end
+        self._buf = b""
+        self._buf_start = start
+        self._buf_pos = 0
+        self._buf_len = 0
         self._fh.seek(start)
 
     @property
@@ -3979,31 +4123,109 @@ class _WasmStreamCursor:
     def remaining(self) -> int:
         return self._end - self._pos
 
+    def _refill(self) -> int:
+        avail = self._end - self._pos
+        if avail <= 0:
+            self._buf = b""
+            self._buf_start = self._pos
+            self._buf_pos = 0
+            self._buf_len = 0
+            return 0
+        want = _WASM_STREAM_BUF_BYTES if avail > _WASM_STREAM_BUF_BYTES else avail
+        data = self._fh.read(want)
+        self._buf = data
+        self._buf_start = self._pos
+        self._buf_pos = 0
+        self._buf_len = len(data)
+        return self._buf_len
+
+    def seek_to(self, target: int) -> None:
+        """Reposition cursor to absolute offset `target`, reusing buffer if already loaded."""
+        if self._buf_start <= target <= self._buf_start + self._buf_len:
+            self._buf_pos = target - self._buf_start
+            self._pos = target
+            return
+        self._pos = target
+        self._buf = b""
+        self._buf_start = target
+        self._buf_pos = 0
+        self._buf_len = 0
+        self._fh.seek(target)
+
     def skip(self, length: int, *, context: str = "bytes") -> None:
         if length < 0 or self._pos + length > self._end:
             raise WasmInspectError(
                 f"truncated {context}: need {length} bytes, only {self.remaining} available"
             )
-        self._pos += length
-        self._fh.seek(self._pos)
+        target = self._pos + length
+        if self._buf_pos + length <= self._buf_len:
+            self._buf_pos += length
+            self._pos = target
+            return
+        self._pos = target
+        self._buf = b""
+        self._buf_start = target
+        self._buf_pos = 0
+        self._buf_len = 0
+        self._fh.seek(target)
 
     def read_bytes(self, length: int, *, context: str = "bytes") -> bytes:
         if length < 0 or self._pos + length > self._end:
             raise WasmInspectError(
                 f"unexpected EOF reading {context}: need {length} bytes, only {self.remaining} available"
             )
-        data = self._fh.read(length)
-        if len(data) != length:
-            raise WasmInspectError(
-                f"short read for {context}: expected {length} bytes, got {len(data)}"
-            )
+        if length == 0:
+            return b""
+        buf_avail = self._buf_len - self._buf_pos
+        if length <= buf_avail:
+            start = self._buf_pos
+            end = start + length
+            self._buf_pos = end
+            self._pos += length
+            return self._buf[start:end]
+        chunks: list[bytes] = []
+        if buf_avail > 0:
+            chunks.append(self._buf[self._buf_pos : self._buf_len])
+        self._buf = b""
+        self._buf_pos = 0
+        self._buf_len = 0
+        need = length - buf_avail
+        while need > 0:
+            part = self._fh.read(need)
+            if not part:
+                got = length - need
+                raise WasmInspectError(
+                    f"short read for {context}: expected {length} bytes, got {got}"
+                )
+            chunks.append(part)
+            need -= len(part)
         self._pos += length
-        return data
+        self._buf_start = self._pos
+        return chunks[0] if len(chunks) == 1 else b"".join(chunks)
 
     def read_u8(self, *, context: str = "u8") -> int:
-        return self.read_bytes(1, context=context)[0]
+        if self._pos >= self._end:
+            raise WasmInspectError(
+                f"unexpected EOF reading {context}: need 1 bytes, only 0 available"
+            )
+        if self._buf_pos >= self._buf_len:
+            if self._refill() == 0:
+                raise WasmInspectError(f"short read for {context}: expected 1 bytes, got 0")
+        b = self._buf[self._buf_pos]
+        self._buf_pos += 1
+        self._pos += 1
+        return b
 
     def read_uleb128(self, *, max_bits: int, context: str = "u32") -> int:
+        if self._pos < self._end:
+            if self._buf_pos >= self._buf_len:
+                if self._refill() == 0:
+                    raise WasmInspectError(f"short read for ULEB128 {context}: expected 1 bytes, got 0")
+            b0 = self._buf[self._buf_pos]
+            if b0 < 0x80:
+                self._buf_pos += 1
+                self._pos += 1
+                return b0
         result = 0
         shift = 0
         max_bytes = (max_bits + 6) // 7
@@ -4104,6 +4326,453 @@ class _WasmStreamCursor:
         raise WasmInspectError(f"unterminated {context}")
 
 
+def _buf_read_uleb128(
+    buf: Any,
+    pos: int,
+    end: int,
+    max_bits: int,
+    context: str,
+) -> tuple[int, int]:
+    if pos >= end:
+        raise WasmInspectError(
+            f"unexpected EOF reading ULEB128 {context}: need 1 bytes, only 0 available"
+        )
+    b0 = buf[pos]
+    if b0 < 0x80:
+        return b0, pos + 1
+    result = b0 & 0x7F
+    pos += 1
+    shift = 7
+    max_bytes = (max_bits + 6) // 7
+    for idx in range(1, max_bytes):
+        if pos >= end:
+            raise WasmInspectError(
+                f"unexpected EOF reading ULEB128 {context}: need 1 bytes, only 0 available"
+            )
+        byte = buf[pos]
+        pos += 1
+        if idx == max_bytes - 1:
+            if byte & 0x80:
+                raise WasmInspectError(f"overlong ULEB128 {context}")
+            remaining_bits = max_bits - shift
+            overflow_mask = ~((1 << remaining_bits) - 1) & 0x7F
+            if byte & overflow_mask:
+                raise WasmInspectError(f"ULEB128 {context} overflows {max_bits} bits")
+        result |= (byte & 0x7F) << shift
+        if (byte & 0x80) == 0:
+            return result, pos
+        shift += 7
+    raise WasmInspectError(f"overlong ULEB128 {context}")
+
+
+def _buf_read_sleb128(
+    buf: Any,
+    pos: int,
+    end: int,
+    max_bits: int,
+    context: str,
+) -> tuple[int, int]:
+    result = 0
+    shift = 0
+    max_bytes = (max_bits + 6) // 7
+    for idx in range(max_bytes):
+        if pos >= end:
+            raise WasmInspectError(
+                f"unexpected EOF reading SLEB128 {context}: need 1 bytes, only 0 available"
+            )
+        byte = buf[pos]
+        pos += 1
+        if idx == max_bytes - 1 and (byte & 0x80):
+            raise WasmInspectError(f"overlong SLEB128 {context}")
+        result |= (byte & 0x7F) << shift
+        shift += 7
+        if (byte & 0x80) == 0:
+            if shift < max_bits and (byte & 0x40):
+                result |= -(1 << shift)
+            elif byte & 0x40:
+                result -= 1 << shift
+            return result, pos
+    raise WasmInspectError(f"overlong SLEB128 {context}")
+
+
+def _buf_read_name(buf: Any, pos: int, end: int, context: str) -> tuple[str, int]:
+    length, pos = _buf_read_uleb128(buf, pos, end, 32, f"{context} length")
+    nxt = pos + length
+    if nxt > end:
+        raise WasmInspectError(
+            f"unexpected EOF reading {context}: need {length} bytes, only {end - pos} available"
+        )
+    raw = buf[pos:nxt]
+    try:
+        return (bytes(raw) if isinstance(raw, memoryview) else raw).decode("utf-8"), nxt
+    except UnicodeDecodeError as exc:
+        raise WasmInspectError(f"invalid UTF-8 in {context}: {exc}") from exc
+
+
+def _buf_read_limits(buf: Any, pos: int, end: int, context: str) -> tuple[int, int, int | None, int]:
+    if pos >= end:
+        raise WasmInspectError(
+            f"unexpected EOF reading {context} flags: need 1 bytes, only 0 available"
+        )
+    flags = buf[pos]
+    pos += 1
+    has_max = bool(flags & WASM_LIMITS_FLAG_HAS_MAX)
+    is_64 = bool(flags & WASM_LIMITS_FLAG_MEMORY64)
+    bits = 64 if is_64 else 32
+    min_val, pos = _buf_read_uleb128(buf, pos, end, bits, f"{context} min{bits}")
+    if has_max:
+        max_val, pos = _buf_read_uleb128(buf, pos, end, bits, f"{context} max{bits}")
+    else:
+        max_val = None
+    return flags, min_val, max_val, pos
+
+
+def _buf_skip_const_expr(buf: Any, pos: int, end: int, context: str) -> int:
+    while pos < end:
+        op = buf[pos]
+        pos += 1
+        if op == 0x0B:
+            return pos
+        if op == 0x41:
+            _, pos = _buf_read_sleb128(buf, pos, end, 32, "i32.const")
+        elif op == 0x42:
+            _, pos = _buf_read_sleb128(buf, pos, end, 64, "i64.const")
+        elif op == 0x43:
+            if pos + 4 > end:
+                raise WasmInspectError(f"truncated f32.const: need 4 bytes, only {end - pos} available")
+            pos += 4
+        elif op == 0x44:
+            if pos + 8 > end:
+                raise WasmInspectError(f"truncated f64.const: need 8 bytes, only {end - pos} available")
+            pos += 8
+        elif op == 0x23:
+            _, pos = _buf_read_uleb128(buf, pos, end, 32, "global.get")
+        elif op == 0xD0:
+            _, pos = _buf_read_sleb128(buf, pos, end, 33, "ref.null")
+        elif op == 0xD2:
+            _, pos = _buf_read_uleb128(buf, pos, end, 32, "ref.func")
+        elif op == 0xFD:
+            sub, pos = _buf_read_uleb128(buf, pos, end, 32, "simd opcode")
+            if sub == 12:
+                if pos + 16 > end:
+                    raise WasmInspectError(
+                        f"truncated v128.const: need 16 bytes, only {end - pos} available"
+                    )
+                pos += 16
+        elif op in (0x6A, 0x6B, 0x6C, 0x7C, 0x7D, 0x7E):
+            continue
+        else:
+            raise WasmInspectError(f"unsupported opcode 0x{op:02x} in {context}")
+    raise WasmInspectError(f"unterminated {context}")
+
+
+def _inspect_wasm_buffer(
+    buf: Any,
+    total_bytes: int,
+    *,
+    name: str,
+    role: str,
+) -> WasmModuleMetrics:
+    """Zero-copy Wasm section scanner over `bytes`, `memoryview`, or `mmap.mmap`.
+
+    Skips non-inspected sections (`DATA`, custom sections, function bytecode bodies) in O(1)
+    by advancing an integer offset without touching those pages on disk under `mmap`.
+    """
+    if total_bytes < 8:
+        raise WasmInspectError(
+            f"{name}: Wasm binary too short ({total_bytes} bytes, need at least 8)"
+        )
+    magic = bytes(buf[0:4])
+    if magic != WASM_MAGIC:
+        raise WasmInspectError(f"{name}: invalid Wasm magic {magic!r}")
+    (version,) = struct.unpack_from("<I", buf, 4)
+    if version != WASM_VERSION:
+        raise WasmInspectError(f"{name}: unsupported Wasm version {version}")
+
+    func_imports = 0
+    got_func_imports = 0
+    got_mem_imports = 0
+    func_exports = 0
+    defined_table_size = 0
+    imported_table_size = 0
+    dylink_table_size: int | None = None
+    dylink_memory_size: int | None = None
+    has_dylink = False
+    shard_dispatch_exports = 0
+    shard_table_exports = 0
+    sub_func_exports = 0
+    sub_func_imports = 0
+    got_func_sub_imports = 0
+    got_func_shard_dispatch_imports = 0
+    code_func_count = 0
+    max_func_body_bytes = 0
+    max_func_locals = 0
+    large_func_bodies_over_1mib = 0
+
+    pos = 8
+    while pos < total_bytes:
+        sec_id = buf[pos]
+        pos += 1
+        if sec_id not in WASM_KNOWN_SECTION_IDS:
+            raise WasmInspectError(f"{name}: unknown Wasm section id {sec_id}")
+        sec_size, pos = _buf_read_uleb128(buf, pos, total_bytes, 32, f"section {sec_id} size")
+        sec_end = pos + sec_size
+        if sec_end > total_bytes:
+            raise WasmInspectError(
+                f"{name}: truncated section {sec_id} (size {sec_size} exceeds EOF)"
+            )
+
+        if sec_id == WASM_SECTION_CUSTOM:
+            sec_pos = pos
+            custom_name, sec_pos = _buf_read_name(buf, sec_pos, sec_end, "custom section name")
+            if custom_name == "dylink.0":
+                has_dylink = True
+                while sec_pos < sec_end:
+                    sub_type = buf[sec_pos]
+                    sec_pos += 1
+                    sub_size, sec_pos = _buf_read_uleb128(
+                        buf, sec_pos, sec_end, 32, "dylink.0 subsection size"
+                    )
+                    sub_end = sec_pos + sub_size
+                    if sub_end > sec_end:
+                        raise WasmInspectError("truncated dylink.0 subsection")
+                    if sub_type == WASM_DYLINK_MEM_INFO:
+                        mem_size, sub_pos = _buf_read_uleb128(
+                            buf, sec_pos, sub_end, 32, "dylink.0 memory_size"
+                        )
+                        _, sub_pos = _buf_read_uleb128(
+                            buf, sub_pos, sub_end, 32, "dylink.0 memory_alignment"
+                        )
+                        tbl_size, sub_pos = _buf_read_uleb128(
+                            buf, sub_pos, sub_end, 32, "dylink.0 table_size"
+                        )
+                        _, sub_pos = _buf_read_uleb128(
+                            buf, sub_pos, sub_end, 32, "dylink.0 table_alignment"
+                        )
+                        dylink_memory_size = mem_size
+                        dylink_table_size = tbl_size
+                        break
+                    sec_pos = sub_end
+            elif custom_name == "dylink" and not has_dylink:
+                has_dylink = True
+                dylink_memory_size, sec_pos = _buf_read_uleb128(
+                    buf, sec_pos, sec_end, 32, "dylink memory_size"
+                )
+                _, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "dylink memory_alignment")
+                dylink_table_size, sec_pos = _buf_read_uleb128(
+                    buf, sec_pos, sec_end, 32, "dylink table_size"
+                )
+                _, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "dylink table_alignment")
+        elif sec_id == WASM_SECTION_IMPORT:
+            sec_pos = pos
+            count, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "import count")
+            for idx in range(count):
+                mod_name, sec_pos = _buf_read_name(buf, sec_pos, sec_end, "import module")
+                field_name, sec_pos = _buf_read_name(buf, sec_pos, sec_end, "import field")
+                if sec_pos >= sec_end:
+                    raise WasmInspectError(
+                        f"unexpected EOF reading import[{idx}] kind: need 1 bytes, only 0 available"
+                    )
+                kind = buf[sec_pos]
+                sec_pos += 1
+                if kind == 0x00:  # func
+                    _, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "import func type_idx")
+                    func_imports += 1
+                    if field_name.startswith("sub_"):
+                        sub_func_imports += 1
+                elif kind == 0x01:  # table
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading import[{idx}] table reftype")
+                    reftype = buf[sec_pos]
+                    sec_pos += 1
+                    if reftype in (0x63, 0x64):
+                        _, sec_pos = _buf_read_sleb128(buf, sec_pos, sec_end, 33, "table heaptype")
+                    _, min_sz, _, sec_pos = _buf_read_limits(buf, sec_pos, sec_end, "import table limits")
+                    if reftype == WASM_REFTYPE_FUNCREF:
+                        imported_table_size += min_sz
+                elif kind == 0x02:  # memory
+                    _, _, _, sec_pos = _buf_read_limits(buf, sec_pos, sec_end, "import memory limits")
+                elif kind == 0x03:  # global
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading import[{idx}] global valtype")
+                    vcode = buf[sec_pos]
+                    sec_pos += 1
+                    if vcode in (0x63, 0x64):
+                        _, sec_pos = _buf_read_sleb128(buf, sec_pos, sec_end, 33, "global heaptype")
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading import[{idx}] global mutability")
+                    sec_pos += 1
+                    if mod_name == "GOT.func":
+                        got_func_imports += 1
+                        if field_name.startswith("sub_"):
+                            got_func_sub_imports += 1
+                        elif field_name.startswith(SHARD_DISPATCH_FN_PREFIX):
+                            got_func_shard_dispatch_imports += 1
+                    elif mod_name == "GOT.mem":
+                        got_mem_imports += 1
+                elif kind == 0x04:  # tag
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading import[{idx}] tag attr")
+                    sec_pos += 1
+                    _, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "import tag type_idx")
+                else:
+                    raise WasmInspectError(f"{name}: unknown import kind 0x{kind:02x}")
+        elif sec_id == WASM_SECTION_TABLE:
+            sec_pos = pos
+            count, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "table count")
+            for idx in range(count):
+                if sec_pos >= sec_end:
+                    raise WasmInspectError(f"unexpected EOF reading table[{idx}] prefix/reftype")
+                first = buf[sec_pos]
+                sec_pos += 1
+                has_init = False
+                if first == WASM_TABLE_EXTENDED_PREFIX:
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading table[{idx}] reserved")
+                    reserved = buf[sec_pos]
+                    sec_pos += 1
+                    if reserved != 0x00:
+                        raise WasmInspectError(
+                            f"{name}: invalid extended table reserved byte 0x{reserved:02x}"
+                        )
+                    if sec_pos >= sec_end:
+                        raise WasmInspectError(f"unexpected EOF reading table[{idx}] reftype")
+                    reftype = buf[sec_pos]
+                    sec_pos += 1
+                    if reftype in (0x63, 0x64):
+                        _, sec_pos = _buf_read_sleb128(buf, sec_pos, sec_end, 33, "table heaptype")
+                    has_init = True
+                else:
+                    reftype = first
+                    if reftype in (0x63, 0x64):
+                        _, sec_pos = _buf_read_sleb128(buf, sec_pos, sec_end, 33, "table heaptype")
+                _, min_sz, _, sec_pos = _buf_read_limits(buf, sec_pos, sec_end, "table limits")
+                if has_init:
+                    sec_pos = _buf_skip_const_expr(buf, sec_pos, sec_end, f"table[{idx}] init expr")
+                if reftype == WASM_REFTYPE_FUNCREF:
+                    defined_table_size += min_sz
+        elif sec_id == WASM_SECTION_EXPORT:
+            sec_pos = pos
+            count, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "export count")
+            for idx in range(count):
+                exp_name, sec_pos = _buf_read_name(buf, sec_pos, sec_end, "export name")
+                if sec_pos >= sec_end:
+                    raise WasmInspectError(f"unexpected EOF reading export[{idx}] kind")
+                kind = buf[sec_pos]
+                sec_pos += 1
+                _, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "export index")
+                if kind == 0x00:  # func
+                    func_exports += 1
+                    if exp_name.startswith(SHARD_DISPATCH_FN_PREFIX):
+                        shard_dispatch_exports += 1
+                    elif exp_name.startswith("sub_"):
+                        sub_func_exports += 1
+                elif kind == 0x03:  # global
+                    if exp_name.startswith(SHARD_DISPATCH_TABLE_PREFIX):
+                        shard_table_exports += 1
+        elif sec_id == WASM_SECTION_CODE and pos < sec_end:
+            sec_pos = pos
+            func_count, sec_pos = _buf_read_uleb128(buf, sec_pos, sec_end, 32, "code function count")
+            code_func_count += func_count
+            large_thresh = LARGE_FUNC_BODY_THRESHOLD_BYTES
+            for idx in range(func_count):
+                if sec_pos >= sec_end:
+                    raise WasmInspectError(
+                        f"unexpected EOF reading ULEB128 code[{idx}] body size: need 1 bytes, only 0 available"
+                    )
+                b = buf[sec_pos]
+                if b < 0x80:
+                    body_size = b
+                    sec_pos += 1
+                else:
+                    body_size, sec_pos = _buf_read_uleb128(
+                        buf, sec_pos, sec_end, 32, f"code[{idx}] body size"
+                    )
+                body_end = sec_pos + body_size
+                if body_end > sec_end:
+                    raise WasmInspectError(
+                        f"{name}: truncated code[{idx}] body "
+                        f"(size {body_size} exceeds code section)"
+                    )
+                if sec_pos >= body_end:
+                    raise WasmInspectError(
+                        f"unexpected EOF reading ULEB128 code[{idx}] local decl count: need 1 bytes, only 0 available"
+                    )
+                b = buf[sec_pos]
+                if b < 0x80:
+                    local_decl_count = b
+                    sec_pos += 1
+                else:
+                    local_decl_count, sec_pos = _buf_read_uleb128(
+                        buf, sec_pos, body_end, 32, f"code[{idx}] local decl count"
+                    )
+                total_locals = 0
+                for loc_idx in range(local_decl_count):
+                    if sec_pos >= body_end:
+                        raise WasmInspectError(
+                            f"unexpected EOF reading ULEB128 code[{idx}] local[{loc_idx}] count: need 1 bytes, only 0 available"
+                        )
+                    b = buf[sec_pos]
+                    if b < 0x80:
+                        local_n = b
+                        sec_pos += 1
+                    else:
+                        local_n, sec_pos = _buf_read_uleb128(
+                            buf, sec_pos, body_end, 32, f"code[{idx}] local[{loc_idx}] count"
+                        )
+                    if sec_pos >= body_end:
+                        raise WasmInspectError(
+                            f"unexpected EOF reading code[{idx}] local[{loc_idx}] valtype: need 1 bytes, only 0 available"
+                        )
+                    vcode = buf[sec_pos]
+                    sec_pos += 1
+                    if vcode in (0x63, 0x64):
+                        _, sec_pos = _buf_read_sleb128(
+                            buf, sec_pos, body_end, 33, f"code[{idx}] local[{loc_idx}] valtype heaptype"
+                        )
+                    total_locals += local_n
+                if body_size > max_func_body_bytes:
+                    max_func_body_bytes = body_size
+                if total_locals > max_func_locals:
+                    max_func_locals = total_locals
+                if body_size > large_thresh:
+                    large_func_bodies_over_1mib += 1
+                sec_pos = body_end
+
+        # O(1) section advance (under mmap, untouched pages are never paged in from disk).
+        pos = sec_end
+
+    effective_table_size = (
+        dylink_table_size
+        if has_dylink and dylink_table_size is not None
+        else (defined_table_size if defined_table_size > 0 else imported_table_size)
+    )
+    return WasmModuleMetrics(
+        name=name,
+        role=role,
+        wasm_bytes=total_bytes,
+        func_imports=func_imports,
+        got_func_imports=got_func_imports,
+        got_mem_imports=got_mem_imports,
+        func_exports=func_exports,
+        table_size=effective_table_size,
+        defined_table_size=defined_table_size,
+        dylink_table_size=dylink_table_size,
+        dylink_memory_size=dylink_memory_size,
+        has_dylink=has_dylink,
+        shard_dispatch_exports=shard_dispatch_exports,
+        shard_table_exports=shard_table_exports,
+        sub_func_exports=sub_func_exports,
+        sub_func_imports=sub_func_imports,
+        got_func_sub_imports=got_func_sub_imports,
+        got_func_shard_dispatch_imports=got_func_shard_dispatch_imports,
+        code_func_count=code_func_count,
+        max_func_body_bytes=max_func_body_bytes,
+        max_func_locals=max_func_locals,
+        large_func_bodies_over_1mib=large_func_bodies_over_1mib,
+    )
+
+
 def _parse_dylink0_mem_info(cursor: _WasmStreamCursor) -> tuple[int, int] | None:
     """Parse `dylink.0` custom section subsections and return `(memory_size, table_size)`."""
     while cursor.remaining > 0:
@@ -4193,24 +4862,24 @@ def _inspect_wasm_stream(
             sec_cur = _WasmStreamCursor(fh, sec_start, sec_end)
             count = sec_cur.read_u32(context="import count")
             for idx in range(count):
-                mod_name = sec_cur.read_name(context=f"import[{idx}] module")
-                field_name = sec_cur.read_name(context=f"import[{idx}] field")
-                kind = sec_cur.read_u8(context=f"import[{idx}] kind")
+                mod_name = sec_cur.read_name(context="import module")
+                field_name = sec_cur.read_name(context="import field")
+                kind = sec_cur.read_u8(context="import kind")
                 if kind == 0x00:  # func
-                    sec_cur.read_u32(context=f"import[{idx}] func type_idx")
+                    sec_cur.read_u32(context="import func type_idx")
                     func_imports += 1
                     if field_name.startswith("sub_"):
                         sub_func_imports += 1
                 elif kind == 0x01:  # table
-                    reftype = sec_cur.read_valtype_code(context=f"import[{idx}] table reftype")
-                    _, min_sz, _ = sec_cur.read_limits(context=f"import[{idx}] table limits")
+                    reftype = sec_cur.read_valtype_code(context="import table reftype")
+                    _, min_sz, _ = sec_cur.read_limits(context="import table limits")
                     if reftype == WASM_REFTYPE_FUNCREF:
                         imported_table_size += min_sz
                 elif kind == 0x02:  # memory
-                    sec_cur.read_limits(context=f"import[{idx}] memory limits")
+                    sec_cur.read_limits(context="import memory limits")
                 elif kind == 0x03:  # global
-                    sec_cur.read_valtype_code(context=f"import[{idx}] global valtype")
-                    _mut = sec_cur.read_u8(context=f"import[{idx}] global mutability")
+                    sec_cur.read_valtype_code(context="import global valtype")
+                    _mut = sec_cur.read_u8(context="import global mutability")
                     if mod_name == "GOT.func":
                         got_func_imports += 1
                         if field_name.startswith("sub_"):
@@ -4220,29 +4889,29 @@ def _inspect_wasm_stream(
                     elif mod_name == "GOT.mem":
                         got_mem_imports += 1
                 elif kind == 0x04:  # tag
-                    _attr = sec_cur.read_u8(context=f"import[{idx}] tag attr")
-                    sec_cur.read_u32(context=f"import[{idx}] tag type_idx")
+                    _attr = sec_cur.read_u8(context="import tag attr")
+                    sec_cur.read_u32(context="import tag type_idx")
                 else:
                     raise WasmInspectError(f"{name}: unknown import kind 0x{kind:02x}")
         elif sec_id == WASM_SECTION_TABLE:
             sec_cur = _WasmStreamCursor(fh, sec_start, sec_end)
             count = sec_cur.read_u32(context="table count")
             for idx in range(count):
-                first = sec_cur.read_u8(context=f"table[{idx}] prefix/reftype")
+                first = sec_cur.read_u8(context="table prefix/reftype")
                 has_init = False
                 if first == WASM_TABLE_EXTENDED_PREFIX:
-                    reserved = sec_cur.read_u8(context=f"table[{idx}] reserved")
+                    reserved = sec_cur.read_u8(context="table reserved")
                     if reserved != 0x00:
                         raise WasmInspectError(
                             f"{name}: invalid extended table reserved byte 0x{reserved:02x}"
                         )
-                    reftype = sec_cur.read_valtype_code(context=f"table[{idx}] reftype")
+                    reftype = sec_cur.read_valtype_code(context="table reftype")
                     has_init = True
                 else:
                     reftype = first
                     if reftype in (0x63, 0x64):
-                        sec_cur.read_sleb128(max_bits=33, context=f"table[{idx}] heaptype")
-                _, min_sz, _ = sec_cur.read_limits(context=f"table[{idx}] limits")
+                        sec_cur.read_sleb128(max_bits=33, context="table heaptype")
+                _, min_sz, _ = sec_cur.read_limits(context="table limits")
                 if has_init:
                     sec_cur.skip_const_expr(context=f"table[{idx}] init expr")
                 if reftype == WASM_REFTYPE_FUNCREF:
@@ -4251,9 +4920,9 @@ def _inspect_wasm_stream(
             sec_cur = _WasmStreamCursor(fh, sec_start, sec_end)
             count = sec_cur.read_u32(context="export count")
             for idx in range(count):
-                exp_name = sec_cur.read_name(context=f"export[{idx}] name")
-                kind = sec_cur.read_u8(context=f"export[{idx}] kind")
-                _exp_idx = sec_cur.read_u32(context=f"export[{idx}] index")
+                exp_name = sec_cur.read_name(context="export name")
+                kind = sec_cur.read_u8(context="export kind")
+                _exp_idx = sec_cur.read_u32(context="export index")
                 if kind == 0x00:  # func
                     func_exports += 1
                     if exp_name.startswith(SHARD_DISPATCH_FN_PREFIX):
@@ -4269,7 +4938,7 @@ def _inspect_wasm_stream(
                 func_count = sec_cur.read_u32(context="code function count")
                 code_func_count += func_count
                 for idx in range(func_count):
-                    body_size = sec_cur.read_u32(context=f"code[{idx}] body size")
+                    body_size = sec_cur.read_u32(context="code body size")
                     body_start = sec_cur.pos
                     body_end = body_start + body_size
                     if body_end > sec_end:
@@ -4280,17 +4949,11 @@ def _inspect_wasm_stream(
                     saved_end = sec_cur._end
                     sec_cur._end = body_end
                     try:
-                        local_decl_count = sec_cur.read_u32(
-                            context=f"code[{idx}] local decl count"
-                        )
+                        local_decl_count = sec_cur.read_u32(context="code local decl count")
                         total_locals = 0
-                        for loc_idx in range(local_decl_count):
-                            local_n = sec_cur.read_u32(
-                                context=f"code[{idx}] local[{loc_idx}] count"
-                            )
-                            sec_cur.read_valtype_code(
-                                context=f"code[{idx}] local[{loc_idx}] valtype"
-                            )
+                        for _loc_idx in range(local_decl_count):
+                            local_n = sec_cur.read_u32(context="code local count")
+                            sec_cur.read_valtype_code(context="code local valtype")
                             total_locals += local_n
                     finally:
                         sec_cur._end = saved_end
@@ -4302,11 +4965,10 @@ def _inspect_wasm_stream(
                         large_func_bodies_over_1mib += 1
                     remaining_body = body_end - sec_cur._pos
                     if remaining_body > 0:
-                        sec_cur.skip(remaining_body, context=f"code[{idx}] bytecode")
+                        sec_cur.skip(remaining_body, context="code bytecode")
 
         # Advance cleanly to the end of the section (O(1) seek over data/debug sections).
-        cursor._pos = sec_end
-        fh.seek(sec_end)
+        cursor.seek_to(sec_end)
 
     effective_table_size = (
         dylink_table_size
@@ -4346,8 +5008,8 @@ def inspect_wasm_bytes(
     role: str = "main",
 ) -> WasmModuleMetrics:
     """Parse `import`, `export`, `table`, `code` headers, and `dylink.0` sections from Wasm bytes."""
-    raw = bytes(data)
-    return _inspect_wasm_stream(io.BytesIO(raw), len(raw), name=name, role=role)
+    mv = memoryview(data)
+    return _inspect_wasm_buffer(mv, len(mv), name=name, role=role)
 
 
 def inspect_wasm_file(
@@ -4355,13 +5017,23 @@ def inspect_wasm_file(
     *,
     name: str | None = None,
     role: str = "main",
+    _total_bytes: int | None = None,
 ) -> WasmModuleMetrics:
     """Stream-inspect a built `.wasm` file without loading function bytecode or `data` into RAM."""
     label = name or wasm_path.name
     try:
-        total_bytes = wasm_path.stat().st_size
+        total_bytes = _total_bytes if _total_bytes is not None else wasm_path.stat().st_size
+        if total_bytes < 8:
+            raise WasmInspectError(
+                f"{label}: Wasm binary too short ({total_bytes} bytes, need at least 8)"
+            )
         with wasm_path.open("rb") as fh:
-            return _inspect_wasm_stream(fh, total_bytes, name=label, role=role)
+            try:
+                with mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    return _inspect_wasm_buffer(mm, total_bytes, name=label, role=role)
+            except (OSError, ValueError):
+                fh.seek(0)
+                return _inspect_wasm_stream(fh, total_bytes, name=label, role=role)
     except OSError as exc:
         raise WasmInspectError(f"{label}: unable to read Wasm binary: {exc}") from exc
 
@@ -4395,8 +5067,10 @@ def collect_wasm_metrics(
 
     for mod_name, role, path in targets:
         stamp_id = f"{path}|{mod_name}|{role}"
+        file_size: int | None = None
         try:
             st = path.stat()
+            file_size = st.st_size
             stamp = [st.st_size, st.st_mtime_ns]
         except OSError:
             stamp = None
@@ -4408,7 +5082,7 @@ def collect_wasm_metrics(
             except (TypeError, KeyError):
                 pass
         try:
-            inspected = inspect_wasm_file(path, name=mod_name, role=role)
+            inspected = inspect_wasm_file(path, name=mod_name, role=role, _total_bytes=file_size)
             modules.append(inspected)
             if stamp is not None and stamp_cache_path is not None:
                 stamps[stamp_id] = {"stamp": stamp, "metrics": dataclasses.asdict(inspected)}
@@ -4420,7 +5094,7 @@ def collect_wasm_metrics(
                 WasmModuleMetrics(
                     name=mod_name,
                     role=role,
-                    wasm_bytes=_object_bytes(path),
+                    wasm_bytes=file_size if file_size is not None else _object_bytes(path),
                 )
             )
     if stamps_dirty and stamp_cache_path is not None:
@@ -4713,6 +5387,17 @@ def format_wasm_metrics_lines(metrics: WasmBuildMetrics) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _stat_file_size(path: Path | None) -> int | None:
+    """Return file size in bytes if `path` is a regular file, else `None` (single `stat()` syscall)."""
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_size if stat.S_ISREG(st.st_mode) else None
+
+
 def compile_unit(
     unit: SourceUnit,
     *,
@@ -4725,37 +5410,37 @@ def compile_unit(
     source_root: Path | None = None,
     source_root_headers_fp: bytes = b"",
     include_closure: "IncludeClosure | None" = None,
+    precomputed_key: str | None = None,
+    precomputed_content: bytes | None = None,
 ) -> UnitBuildResult:
     started = time.monotonic()
-    content = unit.path.read_bytes()
-    if include_closure is not None and unit.kind in {"c", "cpp"}:
-        runtime_headers_fingerprint = include_closure.fingerprint(unit.path, content)
-    extra_fp = _extra_fingerprint_for_unit(
-        unit,
-        content=content,
-        source_root=source_root,
-        source_root_headers_fp=source_root_headers_fp,
-    )
-    key = cache_key_for(
-        content,
-        flags,
-        kind=unit.kind,
-        extra_fingerprint=extra_fp,
-        runtime_headers_fingerprint=runtime_headers_fingerprint,
-    )
+    content: bytes | None = precomputed_content
+    if precomputed_key is not None:
+        key = precomputed_key
+    else:
+        if content is None:
+            content = unit.path.read_bytes()
+        if include_closure is not None and unit.kind in {"c", "cpp"}:
+            runtime_headers_fingerprint = include_closure.fingerprint(unit.path, content)
+        extra_fp = _extra_fingerprint_for_unit(
+            unit,
+            content=content,
+            source_root=source_root,
+            source_root_headers_fp=source_root_headers_fp,
+        )
+        key = cache_key_for(
+            content,
+            flags,
+            kind=unit.kind,
+            extra_fingerprint=extra_fp,
+            runtime_headers_fingerprint=runtime_headers_fingerprint,
+        )
     object_path = cache_object_path(cache_dir, key, unit.unit_id)
     argv = build_compile_argv(compiler, unit.path, object_path, flags)
     display_argv = tuple(sanitize_argv(argv))
 
-    def _bytes(path: Path | None) -> int:
-        if path is None or not path.is_file():
-            return 0
-        try:
-            return path.stat().st_size
-        except OSError:
-            return 0
-
-    if object_path.is_file():
+    hit_size = _stat_file_size(object_path)
+    if hit_size is not None:
         return UnitBuildResult(
             unit=unit,
             cache_key=key,
@@ -4764,7 +5449,7 @@ def compile_unit(
             argv=display_argv,
             status="hit",
             seconds=time.monotonic() - started,
-            object_bytes=_bytes(object_path),
+            object_bytes=hit_size,
         )
 
     if dry_run:
@@ -4781,6 +5466,8 @@ def compile_unit(
     object_path.parent.mkdir(parents=True, exist_ok=True)
     retarget_path: Path | None = None
     if unit.kind == "ll":
+        if content is None:
+            content = unit.path.read_bytes()
         ir_text = content.decode("utf-8", errors="surrogateescape")
         retargeted_text = retarget_wasm64_ir(ir_text)
         if retargeted_text != ir_text:
@@ -4811,7 +5498,8 @@ def compile_unit(
             error=f"{unit.unit_id}: {err}",
             seconds=elapsed,
         )
-    if not object_path.is_file():
+    out_size = _stat_file_size(object_path)
+    if out_size is None:
         return UnitBuildResult(
             unit=unit,
             cache_key=key,
@@ -4831,7 +5519,7 @@ def compile_unit(
         argv=display_argv,
         status="compiled",
         seconds=elapsed,
-        object_bytes=_bytes(object_path),
+        object_bytes=out_size,
     )
 
 
@@ -4963,12 +5651,8 @@ def resolve_runtime_libs(
 
 
 def _object_bytes(path: Path | None) -> int:
-    if path is None or not path.is_file():
-        return 0
-    try:
-        return path.stat().st_size
-    except OSError:
-        return 0
+    size = _stat_file_size(path)
+    return 0 if size is None else size
 
 
 def extrapolate_sample(
@@ -5006,14 +5690,8 @@ WASM_METRICS_STAMP_FILE_NAME = "wasm-metrics-v1.json"
 
 
 def _file_sha256_hex(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(8 * 1024 * 1024)
-            if not chunk:
-                break
-            digest.update(chunk)
-    return digest.hexdigest()
+        return hashlib.file_digest(fh, "sha256").hexdigest()
 
 
 def link_cache_key(
@@ -5024,6 +5702,7 @@ def link_cache_key(
     objects: Sequence[Path],
     content_hashed_files: Sequence[Path] = (),
     extra_text: str = "",
+    object_sizes: Mapping[Path, int] | None = None,
 ) -> str:
     """Content key for one link step.
 
@@ -5055,10 +5734,14 @@ def link_cache_key(
         digest.update(b"\0")
     digest.update(b"objects\0")
     for obj in objects:
-        try:
-            size = obj.stat().st_size
-        except OSError:
-            size = -1
+        known_size = object_sizes.get(obj) if object_sizes is not None else None
+        if known_size is not None:
+            size = known_size
+        else:
+            try:
+                size = obj.stat().st_size
+            except OSError:
+                size = -1
         digest.update(f"{obj.name}:{size}".encode("utf-8"))
         digest.update(b"\0")
     digest.update(b"files\0")
@@ -5370,7 +6053,14 @@ def run_build(
     key_stamps = KeyStampCache(cache_root / KEY_STAMP_FILE_NAME)
     plan_started = time.monotonic()
     planned: list[UnitBuildResult] = []
-    compile_tasks: list[tuple[SourceUnit, Path, tuple[str, ...]]] = []
+    compile_tasks: list[tuple[SourceUnit, Path, tuple[str, ...], str, bytes | None]] = []
+    flags_cache: dict[tuple[str, str, tuple[str, ...]], tuple[str, ...]] = {}
+
+    # Phase 1: resolve flags and check KeyStampCache for `.ll` shards (collect cold misses for parallel hashing).
+    unit_plan_entries: list[
+        tuple[SourceUnit, Path, tuple[str, ...], str | None, bytes | None, tuple[str, int, int, Any] | None]
+    ] = []
+    cold_ll_indices: list[int] = []
     for unit in units:
         compiler = toolchain.compiler_for(unit.kind)
         if compiler is None:
@@ -5384,21 +6074,31 @@ def run_build(
             shrink_ids=shrink_ids,
         )
         extra = boot_defines if link_guest_boot and unit.module == "boot" else ()
-        flags = compile_flags_for(
-            opt=unit_opt,
-            kind=unit.kind,
-            include_dirs=include_dirs,
-            extra_flags=extra,
-            wasm_exceptions=wasm_exceptions,
-            pic=use_split,
-        )
+        fkey = (unit_opt, unit.kind, extra)
+        flags = flags_cache.get(fkey)
+        if flags is None:
+            flags = compile_flags_for(
+                opt=unit_opt,
+                kind=unit.kind,
+                include_dirs=include_dirs,
+                extra_flags=extra,
+                wasm_exceptions=wasm_exceptions,
+                pic=use_split,
+            )
+            flags_cache[fkey] = flags
         if unit.kind == "ll":
-            key = key_stamps.key_for_file(
+            cached_key, stamp_id, fsize, fmtime, prefix = key_stamps.lookup_stamp(
                 unit.path,
                 flags,
                 kind=unit.kind,
-                runtime_headers_fingerprint=runtime_headers_fp,
             )
+            if cached_key is not None:
+                unit_plan_entries.append((unit, compiler, flags, cached_key, None, None))
+            else:
+                cold_ll_indices.append(len(unit_plan_entries))
+                unit_plan_entries.append(
+                    (unit, compiler, flags, None, None, (stamp_id, fsize, fmtime, prefix))
+                )
         else:
             content = unit.path.read_bytes()
             extra_fp = _extra_fingerprint_for_unit(
@@ -5414,9 +6114,47 @@ def run_build(
                 extra_fingerprint=extra_fp,
                 runtime_headers_fingerprint=include_closure.fingerprint(unit.path, content),
             )
+            unit_plan_entries.append((unit, compiler, flags, key, content, None))
+
+    # Phase 2: hash cold `.ll` stamp misses (in parallel when there are several misses and >1 worker).
+    if cold_ll_indices:
+        if len(cold_ll_indices) > 4 and worker_count > 1:
+            tl = threading.local()
+
+            def _hash_cold(entry_idx: int) -> tuple[int, str]:
+                u, _c, _f, _k, _cnt, meta = unit_plan_entries[entry_idx]
+                assert meta is not None
+                buf = getattr(tl, "buf", None)
+                if buf is None:
+                    buf = bytearray(8 * 1024 * 1024)
+                    tl.buf = buf
+                return entry_idx, KeyStampCache.hash_file_with_prefix(u.path, meta[3], buf)
+
+            hash_workers = min(worker_count, len(cold_ll_indices))
+            with ThreadPoolExecutor(max_workers=hash_workers) as hash_pool:
+                for entry_idx, computed_key in hash_pool.map(_hash_cold, cold_ll_indices):
+                    u, c, f, _k, cnt, meta = unit_plan_entries[entry_idx]
+                    assert meta is not None
+                    key_stamps.record_key(meta[0], meta[1], meta[2], computed_key)
+                    unit_plan_entries[entry_idx] = (u, c, f, computed_key, cnt, None)
+        else:
+            if key_stamps._read_buf is None:
+                key_stamps._read_buf = bytearray(8 * 1024 * 1024)
+            for entry_idx in cold_ll_indices:
+                u, c, f, _k, cnt, meta = unit_plan_entries[entry_idx]
+                assert meta is not None
+                computed_key = KeyStampCache.hash_file_with_prefix(
+                    u.path, meta[3], key_stamps._read_buf
+                )
+                key_stamps.record_key(meta[0], meta[1], meta[2], computed_key)
+                unit_plan_entries[entry_idx] = (u, c, f, computed_key, cnt, None)
+
+    for unit, compiler, flags, key, content, _meta in unit_plan_entries:
+        assert key is not None
         object_path = cache_object_path(cache_root, key, unit.unit_id)
         argv = tuple(sanitize_argv(build_compile_argv(compiler, unit.path, object_path, flags)))
-        if object_path.is_file():
+        hit_size = _stat_file_size(object_path)
+        if hit_size is not None:
             planned.append(
                 UnitBuildResult(
                     unit=unit,
@@ -5425,11 +6163,11 @@ def run_build(
                     object_path=object_path,
                     argv=argv,
                     status="hit",
-                    object_bytes=_object_bytes(object_path),
+                    object_bytes=hit_size,
                 )
             )
         else:
-            compile_tasks.append((unit, compiler, flags))
+            compile_tasks.append((unit, compiler, flags, key, content))
             planned.append(
                 UnitBuildResult(
                     unit=unit,
@@ -5450,8 +6188,8 @@ def run_build(
     if not dry_run and compile_tasks:
         lock = threading.Lock()
 
-        def _job(task: tuple[SourceUnit, Path, tuple[str, ...]]) -> UnitBuildResult:
-            unit, compiler, flags = task
+        def _job(task: tuple[SourceUnit, Path, tuple[str, ...], str, bytes | None]) -> UnitBuildResult:
+            unit, compiler, flags, pre_key, pre_content = task
             return compile_unit(
                 unit,
                 compiler=compiler,
@@ -5459,10 +6197,11 @@ def run_build(
                 cache_dir=cache_root,
                 dry_run=False,
                 run_command=runner,
-                runtime_headers_fingerprint=runtime_headers_fp,
                 source_root=source_root,
                 source_root_headers_fp=source_root_hdr_fp,
                 include_closure=include_closure,
+                precomputed_key=pre_key,
+                precomputed_content=pre_content,
             )
 
         workers = min(worker_count, len(compile_tasks))
@@ -5685,6 +6424,11 @@ def run_build(
         report.stage_seconds["cross_exports_nm"] = round(time.monotonic() - cross_exports_started, 3)
         output_dir.mkdir(parents=True, exist_ok=True)
         side_link_started = time.monotonic()
+        known_object_sizes: dict[Path, int] = {
+            item.object_path: item.object_bytes
+            for item in ordered
+            if item.object_path is not None and item.object_bytes > 0
+        }
 
         def _link_side_part(idx: int) -> str | None:
             """Link (or restore from the link cache) one part; returns an error string or None."""
@@ -5707,6 +6451,7 @@ def run_build(
                 flags=side_link_flags,
                 objects=bucket_objects,
                 extra_text="\n".join(part_exports),
+                object_sizes=known_object_sizes,
             )
             cached_wasm = _link_cache_entry(cache_root, label, cache_key, ".wasm")
             restored = link_cache and restore_cached_link_output(
@@ -5731,7 +6476,10 @@ def run_build(
                 if not side_wasm_path.is_file():
                     return f"missing side module link output: {side_result.name}"
             side_result.wasm_bytes = _object_bytes(side_wasm_path)
-            input_obj_bytes = sum(_object_bytes(obj_path) for obj_path in bucket_objects)
+            input_obj_bytes = sum(
+                known_object_sizes.get(obj_path) or _object_bytes(obj_path)
+                for obj_path in bucket_objects
+            )
             empty_err = check_side_module_not_empty(
                 side_result.wasm_bytes,
                 input_object_bytes=input_obj_bytes,
@@ -5761,20 +6509,39 @@ def run_build(
         if archive_filter_plans:
             assert archiver is not None
             for orig_archive, filtered_archive in archive_filter_plans:
-                _, _, ar_result = prepare_split_runtime_archive(
-                    orig_archive,
-                    cache_dir=cache_root,
-                    archiver=archiver,
-                    dry_run=False,
-                    run_command=runner,
-                )
-                if ar_result.returncode != 0:
-                    report.ok = False
-                    err = sanitize_text(
-                        (ar_result.stderr or ar_result.stdout or "emar d failed").strip()
+                stamp_file = filtered_archive.with_name(filtered_archive.name + ".stamp")
+                archive_cached = False
+                orig_stamp: list[Any] | None = None
+                if link_cache:
+                    try:
+                        orig_st = orig_archive.stat()
+                        orig_stamp = [orig_st.st_size, orig_st.st_mtime_ns]
+                        if filtered_archive.is_file() and stamp_file.is_file():
+                            saved_stamp = json.loads(stamp_file.read_text(encoding="utf-8"))
+                            if saved_stamp == orig_stamp:
+                                archive_cached = True
+                    except (OSError, ValueError):
+                        archive_cached = False
+                if not archive_cached:
+                    _, _, ar_result = prepare_split_runtime_archive(
+                        orig_archive,
+                        cache_dir=cache_root,
+                        archiver=archiver,
+                        dry_run=False,
+                        run_command=runner,
                     )
-                    report.errors.append(f"{filtered_archive.name}: {err}")
-                    return report
+                    if ar_result.returncode != 0:
+                        report.ok = False
+                        err = sanitize_text(
+                            (ar_result.stderr or ar_result.stdout or "emar d failed").strip()
+                        )
+                        report.errors.append(f"{filtered_archive.name}: {err}")
+                        return report
+                    if link_cache and orig_stamp is not None:
+                        try:
+                            stamp_file.write_text(json.dumps(orig_stamp), encoding="utf-8")
+                        except OSError:
+                            pass
 
         if rsp_path is not None:
             write_link_response_file(rsp_path, main_objects)
@@ -5785,6 +6552,7 @@ def run_build(
             flags=effective_link_flags,
             objects=main_objects,
             content_hashed_files=[p for p in runtime_libs if p.is_file()],
+            object_sizes=known_object_sizes,
         )
         cached_rt_js = _link_cache_entry(cache_root, "runtime", rt_key, ".js")
         cached_rt_wasm = _link_cache_entry(cache_root, "runtime", rt_key, ".wasm")

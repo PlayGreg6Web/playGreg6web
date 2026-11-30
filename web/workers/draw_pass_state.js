@@ -624,6 +624,7 @@
     target._hasBoundBlendConstant = false;
     target._boundBlendConstantData = { r: 0, g: 0, b: 0, a: 1 };
     target._tmpBlendConstant = { r: 0, g: 0, b: 0, a: 1 };
+    target._emitBlendConstant = { r: 0, g: 0, b: 0, a: 1 };
 
     target._stencilReference = null;
     target._boundStencilReference = null;
@@ -644,7 +645,8 @@
     target._scratchDrawCbvs = [];
     target._scratchDrawTextures = [];
     target._scratchDrawSamplers = [];
-    target._scratchDrawState = {
+    target._scratchDrawHasPassthrough = false;
+    const scratchState = {
       vertexCount: 0,
       indexCount: 0,
       instanceCount: 1,
@@ -667,6 +669,10 @@
       blendConstant: null,
       stencilReference: null,
     };
+    for (let i = 0; i < PASSTHROUGH_DRAW_STATE_KEYS.length; i += 1) {
+      scratchState[PASSTHROUGH_DRAW_STATE_KEYS[i]] = undefined;
+    }
+    target._scratchDrawState = scratchState;
   }
 
   function clearBoundBindGroups(exec) {
@@ -760,6 +766,78 @@
     }
   }
 
+  function invalidateBoundBindGroup(exec, bindGroup) {
+    if (!bindGroup) {
+      return;
+    }
+    let bgMask = exec._boundBgMask;
+    while (bgMask !== 0) {
+      const bit = bgMask & -bgMask;
+      const slot = 31 - Math.clz32(bit);
+      bgMask ^= bit;
+      if (exec._boundBgGroups[slot] === bindGroup) {
+        exec._boundBgMask &= ~bit;
+        exec._boundBgGroups[slot] = null;
+        exec._boundBgHasDyn[slot] = 0;
+        exec._boundBgDynLen[slot] = 0;
+        if ((exec._stagedBgMask & bit) !== 0) {
+          exec._dirtyBgMask |= bit;
+        }
+      }
+    }
+    if (exec._boundBgOverflow !== null && exec._boundBgOverflow.size > 0) {
+      for (const [groupIndex, rec] of exec._boundBgOverflow.entries()) {
+        if (rec && rec.bindGroup === bindGroup) {
+          exec._boundBgOverflow.delete(groupIndex);
+        }
+      }
+    }
+  }
+
+  function clearScratchDrawRefs(exec) {
+    if (exec._scratchDrawVbs) exec._scratchDrawVbs.length = 0;
+    const vbPool = exec._scratchDrawVbPool;
+    if (vbPool) {
+      for (let i = 0; i < vbPool.length; i += 1) {
+        const rec = vbPool[i];
+        if (rec) rec.buffer = null;
+      }
+    }
+    if (exec._scratchDrawBgs) exec._scratchDrawBgs.length = 0;
+    const bgPool = exec._scratchDrawBgPool;
+    if (bgPool) {
+      for (let i = 0; i < bgPool.length; i += 1) {
+        const rec = bgPool[i];
+        if (rec) {
+          rec.bindGroup = null;
+          rec.dynamicOffsets = null;
+          rec.entries = null;
+          rec.cbvBuffer = null;
+          rec.textureView = null;
+          rec.sampler = null;
+        }
+      }
+    }
+    if (exec._scratchDrawCbvs) exec._scratchDrawCbvs.length = 0;
+    if (exec._scratchDrawTextures) exec._scratchDrawTextures.length = 0;
+    if (exec._scratchDrawSamplers) exec._scratchDrawSamplers.length = 0;
+    const st = exec._scratchDrawState;
+    if (st) {
+      st.pipeline = null;
+      st.vertexBufferLayouts = null;
+      st.viewport = null;
+      st.scissorRect = null;
+      st.blendConstant = null;
+      st.stencilReference = null;
+      if (exec._scratchDrawHasPassthrough) {
+        for (let i = 0; i < PASSTHROUGH_DRAW_STATE_KEYS.length; i += 1) {
+          st[PASSTHROUGH_DRAW_STATE_KEYS[i]] = undefined;
+        }
+        exec._scratchDrawHasPassthrough = false;
+      }
+    }
+  }
+
   function resetState(exec) {
     exec._activePipeline = null;
     exec._activeComputePipeline = null;
@@ -805,6 +883,10 @@
     exec._dirtyIb = false;
 
     clearBoundPassState(exec);
+    for (let i = 0; i < MAX_FAST_BG_SLOTS; i += 1) {
+      exec._boundBgDynOverflow[i] = null;
+    }
+    clearScratchDrawRefs(exec);
     exec._cbvs.clear();
     exec._textures.clear();
     exec._samplers.clear();
@@ -955,7 +1037,19 @@
     if (
       (exec._stagedBgMask & bit) !== 0 &&
       exec._stagedBgGroups[slot] === bindGroup &&
-      exec._stagedBgHasDyn[slot] === hasDyn
+      exec._stagedBgHasDyn[slot] === hasDyn &&
+      (hasDyn === 0 ||
+        (src === exec._stagedBgDynSource[slot] &&
+          start === exec._stagedBgDynStart[slot] &&
+          explicitLen === exec._stagedBgDynLength[slot]) ||
+        fastDynamicOffsetsEqual(
+          exec,
+          slot,
+          1,
+          exec._stagedBgDynSource[slot],
+          exec._stagedBgDynStart[slot],
+          exec._stagedBgDynLength[slot]
+        ))
     ) {
       exec._dirtyBgMask &= ~bit;
     } else if ((exec._stagedBgMask & bit) !== 0) {
@@ -1279,7 +1373,16 @@
         return BIND_STATUS_ELIDED;
       }
     }
-    pass.setBlendConstant({ r: bc.r, g: bc.g, b: bc.b, a: bc.a });
+    if (isNativeWebGpuPass(pass)) {
+      const emit = exec._emitBlendConstant;
+      emit.r = bc.r;
+      emit.g = bc.g;
+      emit.b = bc.b;
+      emit.a = bc.a;
+      pass.setBlendConstant(emit);
+    } else {
+      pass.setBlendConstant({ r: bc.r, g: bc.g, b: bc.b, a: bc.a });
+    }
     exec._totalStateCalls += 1;
     const bound = exec._boundBlendConstantData;
     bound.r = bc.r;
@@ -1456,7 +1559,9 @@
         exec._boundVbSizes[slot] === normSize &&
         Number.isInteger(storedOffset) &&
         storedOffset >= 0 &&
-        storedOffset % VERTEX_OFFSET_ALIGNMENT === 0
+        (storedOffset <= 0x7fffffff
+          ? (storedOffset & 3) === 0
+          : storedOffset % VERTEX_OFFSET_ALIGNMENT === 0)
       ) {
         exec._dirtyVbMask &= ~bit;
       } else {
@@ -2422,9 +2527,24 @@
     state.stencilReference =
       ov !== null && ov.stencilReference !== undefined ? ov.stencilReference : exec._stencilReference;
 
-    for (let i = 0; i < PASSTHROUGH_DRAW_STATE_KEYS.length; i += 1) {
-      const key = PASSTHROUGH_DRAW_STATE_KEYS[i];
-      state[key] = ov !== null && ov[key] !== undefined ? ov[key] : undefined;
+    if (ov !== null) {
+      let anySet = false;
+      for (let i = 0; i < PASSTHROUGH_DRAW_STATE_KEYS.length; i += 1) {
+        const key = PASSTHROUGH_DRAW_STATE_KEYS[i];
+        const v = ov[key];
+        if (v !== undefined) {
+          state[key] = v;
+          anySet = true;
+        } else if (exec._scratchDrawHasPassthrough) {
+          state[key] = undefined;
+        }
+      }
+      exec._scratchDrawHasPassthrough = anySet;
+    } else if (exec._scratchDrawHasPassthrough) {
+      for (let i = 0; i < PASSTHROUGH_DRAW_STATE_KEYS.length; i += 1) {
+        state[PASSTHROUGH_DRAW_STATE_KEYS[i]] = undefined;
+      }
+      exec._scratchDrawHasPassthrough = false;
     }
     return state;
   }
@@ -2820,12 +2940,50 @@
       invalidateBoundBufferSlot(this, buffer);
     }
 
+    invalidateBoundBindGroup(bindGroup) {
+      invalidateBoundBindGroup(this, bindGroup);
+    }
+
     resetPassState() {
       clearBoundPassState(this);
     }
 
     resetState() {
       resetState(this);
+    }
+
+    resetStats() {
+      this._totalStateCalls = 0;
+      const s = this._stats;
+      for (const k in s) {
+        if (!Object.prototype.hasOwnProperty.call(s, k)) continue;
+        const v = s[k];
+        if (typeof v === 'number') {
+          s[k] = 0;
+        } else if (k === 'skippedByReason') {
+          s.skippedByReason = {};
+        } else if (k === 'fallbackProfileCounts' && v && typeof v === 'object') {
+          v[FALLBACK_PROFILE_DEFAULT] = 0;
+          v[FALLBACK_PROFILE_FULLSCREEN_TRIANGLE_CBV] = 0;
+          v[FALLBACK_PROFILE_TEXTURED_QUAD_24B] = 0;
+          v[FALLBACK_PROFILE_SPLASH_RECT_24B] = 0;
+        }
+      }
+    }
+
+    reset() {
+      resetState(this);
+      this.resetStats();
+    }
+
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      resetState(this);
+      this._isBindGroupValidCb = null;
+      this._onWarning = null;
     }
 
     setPipeline(pipelineOrDesc) {
@@ -3025,6 +3183,7 @@
     clearBoundPassState,
     syncPassTracking,
     invalidateBoundBufferSlot,
+    invalidateBoundBindGroup,
     resetState,
     fastDynamicOffsetsEqual,
     copyFastDynamicOffsets,

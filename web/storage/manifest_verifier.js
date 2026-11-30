@@ -239,10 +239,14 @@ function normalizeFingerprintEntry(rawPath, rawRec) {
   }
   let sha256 = null;
   if (rawRec.sha256 !== undefined && rawRec.sha256 !== null) {
-    if (typeof rawRec.sha256 !== 'string' || !SHA256_HEX_RE.test(rawRec.sha256.trim())) {
+    if (typeof rawRec.sha256 !== 'string') {
       return null;
     }
-    sha256 = rawRec.sha256.trim().toLowerCase();
+    const trimmedSha = rawRec.sha256.trim();
+    if (!SHA256_HEX_RE.test(trimmedSha)) {
+      return null;
+    }
+    sha256 = trimmedSha.toLowerCase();
   }
   return {
     path: pathCheck.normalized,
@@ -309,8 +313,11 @@ function ingestFingerprintSource(targetMap, source) {
     }
   }
 
-  for (const [rawPath, rawRec] of Object.entries(source)) {
-    const normalized = normalizeFingerprintEntry(rawPath, rawRec);
+  for (const rawPath in source) {
+    if (!Object.prototype.hasOwnProperty.call(source, rawPath)) {
+      continue;
+    }
+    const normalized = normalizeFingerprintEntry(rawPath, source[rawPath]);
     if (normalized) {
       targetMap.set(normalized.path, normalized.record);
     }
@@ -336,6 +343,9 @@ const QUOTED_POSIX_HOST_PATH_RE =
   /(?<=['"])\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|proc|sys|dev|usr)\/[^'"\r\n]+(?=['"])/g;
 const POSIX_HOST_PATH_RE =
   /(?:^|(?<=[\s'"(=:\[,]))\/(?:Users|home|tmp|var|etc|opt|mnt|Volumes|private|root|proc|sys|dev|usr)\/[^\s'")\]]*/g;
+const TILDE_HOME_PATH_RE = /(?:^|(?<=[\s'"(=:\[,]))~\/[^\s'")\]]*/g;
+const CONTROL_CHARS_GLOBAL_RE = /[\x00-\x1f\x7f]+/g;
+const HASH_ALGO_SEP_RE = /[\s_-]+/g;
 const MAX_DIAGNOSTIC_TEXT_LEN = 256;
 
 function defaultNow() {
@@ -435,16 +445,27 @@ function sanitizeDiagnosticText(value, maxLen = MAX_DIAGNOSTIC_TEXT_LEN) {
   if (value === null || value === undefined) {
     return '';
   }
-  let text = String(value);
-  text = text
-    .replace(FILE_URI_RE, '<redacted-path>')
-    .replace(WINDOWS_UNC_PATH_RE, '<redacted-path>')
-    .replace(QUOTED_WINDOWS_ABS_PATH_RE, '<redacted-path>')
-    .replace(WINDOWS_ABS_PATH_RE, '<redacted-path>')
-    .replace(QUOTED_POSIX_HOST_PATH_RE, '<redacted-path>')
-    .replace(POSIX_HOST_PATH_RE, '<redacted-path>')
-    .replace(/[\x00-\x1f\x7f]+/g, ' ')
-    .trim();
+  let text = typeof value === 'string' ? value : String(value);
+  let needsPathOrControlSanitize = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text.charCodeAt(i);
+    if (ch <= 0x1f || ch === 0x7f || ch === 47 || ch === 92 || ch === 58 || ch === 126) {
+      needsPathOrControlSanitize = true;
+      break;
+    }
+  }
+  if (needsPathOrControlSanitize) {
+    text = text
+      .replace(FILE_URI_RE, '<redacted-path>')
+      .replace(WINDOWS_UNC_PATH_RE, '<redacted-path>')
+      .replace(QUOTED_WINDOWS_ABS_PATH_RE, '<redacted-path>')
+      .replace(WINDOWS_ABS_PATH_RE, '<redacted-path>')
+      .replace(QUOTED_POSIX_HOST_PATH_RE, '<redacted-path>')
+      .replace(POSIX_HOST_PATH_RE, '<redacted-path>')
+      .replace(TILDE_HOME_PATH_RE, '<redacted-path>')
+      .replace(CONTROL_CHARS_GLOBAL_RE, ' ');
+  }
+  text = text.trim();
   if (text.length > maxLen) {
     return `${text.slice(0, Math.max(0, maxLen - 3))}...`;
   }
@@ -729,7 +750,15 @@ function normalizeHashAlgorithm(raw) {
   if (typeof raw !== 'string') {
     throw new RangeError(`Unsupported hash algorithm: ${String(raw)}`);
   }
-  const key = raw.trim().toLowerCase().replace(/[\s_-]+/g, '');
+  if (
+    raw === STREAM_HASH_ALGORITHMS.SHA256 ||
+    raw === STREAM_HASH_ALGORITHMS.CRC32 ||
+    raw === STREAM_HASH_ALGORITHMS.FNV1A32 ||
+    raw === STREAM_HASH_ALGORITHMS.FNV1A64
+  ) {
+    return raw;
+  }
+  const key = raw.trim().toLowerCase().replace(HASH_ALGO_SEP_RE, '');
   if (key === 'sha256') return STREAM_HASH_ALGORITHMS.SHA256;
   if (key === 'crc32') return STREAM_HASH_ALGORITHMS.CRC32;
   if (key === 'fnv1a' || key === 'fnv1a32') return STREAM_HASH_ALGORITHMS.FNV1A32;
@@ -909,9 +938,18 @@ function getHeader(headers, name) {
     const val = headers.get(name);
     return val === undefined ? null : val;
   }
+  if (Object.prototype.hasOwnProperty.call(headers, name)) {
+    const v = headers[name];
+    return v == null ? null : String(v);
+  }
   const target = name.toLowerCase();
-  for (const [k, v] of Object.entries(headers)) {
-    if (k.toLowerCase() === target) {
+  if (target !== name && Object.prototype.hasOwnProperty.call(headers, target)) {
+    const v = headers[target];
+    return v == null ? null : String(v);
+  }
+  for (const k in headers) {
+    if (Object.prototype.hasOwnProperty.call(headers, k) && k.toLowerCase() === target) {
+      const v = headers[k];
       return v == null ? null : String(v);
     }
   }

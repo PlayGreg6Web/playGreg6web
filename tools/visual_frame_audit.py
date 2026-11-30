@@ -83,7 +83,13 @@ _RE_EMBEDDED_T = re.compile(r"(?:^|[_-])t(\d+(?:\.\d+)?)(ms|s)(?:$|[_-])", re.IG
 _RE_FIRST_INT = re.compile(r"(\d+)")
 _RE_LAST_INT = re.compile(r"(\d+)(?!.*\d)")
 _LABEL_SAFE_RE = re.compile(r"[^A-Za-z0-9._:/+#\- ]")
+_DRIVE_PREFIX_RE = re.compile(r"(?i)^[A-Za-z]:")
 _LABEL_MAX_LEN = 64
+_PNG_CHUNK_HDR = struct.Struct(">I4s")
+_PNG_IHDR_STRUCT = struct.Struct(">IIBBBBB")
+
+_USERNAME_RE_CACHE_KEY: tuple[str, ...] | None = None
+_USERNAME_RE_CACHE_VAL: re.Pattern[str] | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -108,18 +114,36 @@ def _current_usernames() -> list[str]:
     return sorted(names, key=len, reverse=True)
 
 
+def _compiled_username_re(usernames: Sequence[str] | None = None) -> re.Pattern[str] | None:
+    global _USERNAME_RE_CACHE_KEY, _USERNAME_RE_CACHE_VAL
+    names = tuple(_current_usernames() if usernames is None else usernames)
+    if names == _USERNAME_RE_CACHE_KEY:
+        return _USERNAME_RE_CACHE_VAL
+    if names:
+        alt = "|".join(re.escape(n) for n in names)
+        compiled: re.Pattern[str] | None = re.compile(
+            rf"(?<![A-Za-z0-9_])(?:{alt})(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+    else:
+        compiled = None
+    _USERNAME_RE_CACHE_KEY = names
+    _USERNAME_RE_CACHE_VAL = compiled
+    return compiled
+
+
+def _sanitize_text_fast(text: str, user_re: re.Pattern[str] | None) -> str:
+    if not text:
+        return text
+    out = screen_timeline.sanitize_text(text)
+    if user_re is not None:
+        out = user_re.sub("<user>", out)
+    return out
+
+
 def sanitize_text(text: str) -> str:
     """Scrub host paths and active OS usernames from arbitrary output text."""
-    out = screen_timeline.sanitize_text(text)
-    for name in _current_usernames():
-        if name in out:
-            out = re.sub(
-                rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])",
-                "<user>",
-                out,
-                flags=re.IGNORECASE,
-            )
-    return out
+    return _sanitize_text_fast(text, _compiled_username_re())
 
 
 def sanitize_label(raw: str | Path | None, fallback: str = "run") -> str:
@@ -129,7 +153,7 @@ def sanitize_label(raw: str | Path | None, fallback: str = "run") -> str:
     text = str(raw).strip()
     if not text:
         return fallback
-    if isinstance(raw, Path) or "/" in text or "\\" in text or re.match(r"(?i)^[A-Za-z]:", text):
+    if isinstance(raw, Path) or "/" in text or "\\" in text or _DRIVE_PREFIX_RE.match(text):
         text = screen_timeline.sanitize_path_label(text)
     text = sanitize_text(text)
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
@@ -144,18 +168,24 @@ def sanitize_label(raw: str | Path | None, fallback: str = "run") -> str:
 
 
 def sanitize_payload(value: Any) -> Any:
-    """Recursively sanitize a JSON-serializable payload."""
-    cleaned = screen_timeline.sanitize_json_payload(value)
-    if isinstance(cleaned, str):
-        return sanitize_text(cleaned)
-    if isinstance(cleaned, dict):
-        return {
-            (sanitize_text(k) if isinstance(k, str) else k): sanitize_payload(v)
-            for k, v in cleaned.items()
-        }
-    if isinstance(cleaned, list):
-        return [sanitize_payload(item) for item in cleaned]
-    return cleaned
+    """Recursively sanitize a JSON-serializable payload in a single pass."""
+    user_re = _compiled_username_re()
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, Path):
+            return _sanitize_text_fast(screen_timeline.sanitize_path_label(node), user_re)
+        if isinstance(node, str):
+            return _sanitize_text_fast(node, user_re)
+        if isinstance(node, dict):
+            return {
+                (_sanitize_text_fast(k, user_re) if isinstance(k, str) else k): _walk(v)
+                for k, v in node.items()
+            }
+        if isinstance(node, (list, tuple)):
+            return [_walk(item) for item in node]
+        return node
+
+    return _walk(value)
 
 
 # ---------------------------------------------------------------------------
@@ -206,29 +236,31 @@ def _paeth_predictor(a: int, b: int, c: int) -> int:
 
 def decode_png_stdlib(data: bytes) -> DecodedImage | None:
     """Decode an 8-bit non-interlaced PNG (color types 0, 2, 3, 4, 6; filters 0..4) using stdlib only."""
-    if len(data) < 33 or data[:8] != _PNG_SIGNATURE:
+    data_len = len(data)
+    if data_len < 33 or data[:8] != _PNG_SIGNATURE:
         return None
 
+    view = memoryview(data)
     pos = 8
     width = height = bit_depth = color_type = compression = filter_method = interlace = -1
-    palette: bytes = b""
-    idat_chunks: list[bytes] = []
+    palette: bytes | memoryview = b""
+    idat_chunks: list[memoryview] = []
     saw_ihdr = False
     saw_iend = False
 
-    while pos + 8 <= len(data):
-        chunk_len, chunk_type = struct.unpack(">I4s", data[pos : pos + 8])
+    while pos + 8 <= data_len:
+        chunk_len, chunk_type = _PNG_CHUNK_HDR.unpack_from(view, pos)
         pos += 8
-        if pos + chunk_len + 4 > len(data):
+        if pos + chunk_len + 4 > data_len:
             return None
-        chunk_data = data[pos : pos + chunk_len]
+        chunk_data = view[pos : pos + chunk_len]
         pos += chunk_len + 4  # skip CRC
 
         if chunk_type == b"IHDR":
             if chunk_len != 13 or saw_ihdr:
                 return None
-            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
-                ">IIBBBBB", chunk_data
+            width, height, bit_depth, color_type, compression, filter_method, interlace = (
+                _PNG_IHDR_STRUCT.unpack_from(chunk_data, 0)
             )
             saw_ihdr = True
         elif chunk_type == b"PLTE":
@@ -252,7 +284,8 @@ def decode_png_stdlib(data: bytes) -> DecodedImage | None:
         return None
 
     try:
-        raw = zlib.decompress(b"".join(idat_chunks))
+        compressed = idat_chunks[0] if len(idat_chunks) == 1 else b"".join(idat_chunks)
+        raw = zlib.decompress(compressed)
     except zlib.error:
         return None
 
@@ -263,14 +296,17 @@ def decode_png_stdlib(data: bytes) -> DecodedImage | None:
 
     prev_row = bytearray(stride)
     rgb = bytearray(width * height * 3)
-    palette_entries = len(palette) // 3 if color_type == 3 else 0
+    rgb_stride = width * 3
+    raw_view = memoryview(raw)
+    pal_bytes = bytes(palette) if color_type == 3 else b""
+    max_idx = (len(pal_bytes) // 3) - 1 if color_type == 3 else 0
 
     src_offset = 0
     dst_offset = 0
-    for _y in range(height):
+    for row_idx in range(height):
         flt = raw[src_offset]
         src_offset += 1
-        row = bytearray(raw[src_offset : src_offset + stride])
+        row = bytearray(raw_view[src_offset : src_offset + stride])
         src_offset += stride
 
         if flt == 0:
@@ -279,57 +315,58 @@ def decode_png_stdlib(data: bytes) -> DecodedImage | None:
             for i in range(bpp, stride):
                 row[i] = (row[i] + row[i - bpp]) & 0xFF
         elif flt == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev_row[i]) & 0xFF
+            if row_idx > 0:
+                for i in range(stride):
+                    row[i] = (row[i] + prev_row[i]) & 0xFF
         elif flt == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+            for i in range(bpp):
+                row[i] = (row[i] + (prev_row[i] >> 1)) & 0xFF
+            for i in range(bpp, stride):
+                row[i] = (row[i] + ((row[i - bpp] + prev_row[i]) >> 1)) & 0xFF
         elif flt == 4:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                up = prev_row[i]
-                up_left = prev_row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + _paeth_predictor(left, up, up_left)) & 0xFF
+            for i in range(bpp):
+                row[i] = (row[i] + prev_row[i]) & 0xFF
+            for i in range(bpp, stride):
+                a = row[i - bpp]
+                b = prev_row[i]
+                c = prev_row[i - bpp]
+                p = a + b - c
+                pa = p - a if p >= a else a - p
+                pb = p - b if p >= b else b - p
+                pc = p - c if p >= c else c - p
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xFF
         else:
             return None
 
         if color_type == 2:
-            rgb[dst_offset : dst_offset + width * 3] = row
-            dst_offset += width * 3
+            rgb[dst_offset : dst_offset + rgb_stride] = row
         elif color_type == 6:
-            for x in range(width):
-                si = x * 4
-                rgb[dst_offset] = row[si]
-                rgb[dst_offset + 1] = row[si + 1]
-                rgb[dst_offset + 2] = row[si + 2]
-                dst_offset += 3
+            end_offset = dst_offset + rgb_stride
+            rgb[dst_offset:end_offset:3] = row[0::4]
+            rgb[dst_offset + 1 : end_offset : 3] = row[1::4]
+            rgb[dst_offset + 2 : end_offset : 3] = row[2::4]
         elif color_type == 0:
-            for x in range(width):
-                v = row[x]
-                rgb[dst_offset] = v
-                rgb[dst_offset + 1] = v
-                rgb[dst_offset + 2] = v
-                dst_offset += 3
+            end_offset = dst_offset + rgb_stride
+            rgb[dst_offset:end_offset:3] = row
+            rgb[dst_offset + 1 : end_offset : 3] = row
+            rgb[dst_offset + 2 : end_offset : 3] = row
         elif color_type == 4:
-            for x in range(width):
-                v = row[x * 2]
-                rgb[dst_offset] = v
-                rgb[dst_offset + 1] = v
-                rgb[dst_offset + 2] = v
-                dst_offset += 3
+            end_offset = dst_offset + rgb_stride
+            gray = row[0::2]
+            rgb[dst_offset:end_offset:3] = gray
+            rgb[dst_offset + 1 : end_offset : 3] = gray
+            rgb[dst_offset + 2 : end_offset : 3] = gray
         elif color_type == 3:
-            max_idx = palette_entries - 1
-            for x in range(width):
-                idx = row[x]
-                if idx > max_idx:
-                    idx = max_idx
-                pi = idx * 3
-                rgb[dst_offset] = palette[pi]
-                rgb[dst_offset + 1] = palette[pi + 1]
-                rgb[dst_offset + 2] = palette[pi + 2]
-                dst_offset += 3
+            dst = dst_offset
+            for idx in row:
+                pi = (idx if idx <= max_idx else max_idx) * 3
+                rgb[dst] = pal_bytes[pi]
+                rgb[dst + 1] = pal_bytes[pi + 1]
+                rgb[dst + 2] = pal_bytes[pi + 2]
+                dst += 3
 
+        dst_offset += rgb_stride
         prev_row = row
 
     return DecodedImage(width=width, height=height, rgb=bytes(rgb), decoder="stdlib_png")
@@ -363,7 +400,7 @@ def decode_image_rgb(
     if pil_mod is not None:
         try:
             with pil_mod.open(io.BytesIO(raw)) as img:
-                rgb_img = img.convert("RGB")
+                rgb_img = img if img.mode == "RGB" else img.convert("RGB")
                 w, h = rgb_img.size
                 if w <= 0 or h <= 0:
                     return None, "unsupported_or_corrupt"
@@ -447,10 +484,81 @@ def downsample_thumbnail(
     return bytes(out)
 
 
+def _decode_and_thumb_for_audit(
+    path: Path,
+    *,
+    crop_x: int,
+    auto_crop_hud: bool,
+    hide_hud: bool | None,
+    thumb_size: tuple[int, int],
+    pil_mod: Any | None,
+) -> tuple[DecodedImage | None, bytes | None, int, str | None]:
+    """Single-pass decode + optional crop + thumbnail extraction without PIL tobytes/frombytes churn."""
+    if pil_mod is not None:
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return None, None, crop_x, "read_error"
+        if not raw:
+            return None, None, crop_x, "unsupported_or_corrupt"
+        try:
+            with pil_mod.open(io.BytesIO(raw)) as img:
+                rgb_img = img if img.mode == "RGB" else img.convert("RGB")
+                w, h = rgb_img.size
+                if w <= 0 or h <= 0:
+                    return None, None, crop_x, "unsupported_or_corrupt"
+                frame_crop_x = crop_x
+                if auto_crop_hud and frame_crop_x == 0 and hide_hud is False and w > CANVAS_MIN_X:
+                    frame_crop_x = CANVAS_MIN_X
+                if 0 < frame_crop_x < w:
+                    rgb_img = rgb_img.crop((frame_crop_x, 0, w, h))
+                    w, h = rgb_img.size
+                resample = getattr(getattr(pil_mod, "Resampling", pil_mod), "BILINEAR", 2)
+                thumb = rgb_img.resize(thumb_size, resample).tobytes()
+                decoded = DecodedImage(width=w, height=h, rgb=rgb_img.tobytes(), decoder="pillow")
+                return decoded, thumb, frame_crop_x, None
+        except Exception:
+            if raw[:8] != _PNG_SIGNATURE:
+                return None, None, crop_x, "unsupported_or_corrupt"
+            decoded_fallback = decode_png_stdlib(raw)
+            if decoded_fallback is None:
+                return None, None, crop_x, "unsupported_or_corrupt"
+            frame_crop_x = crop_x
+            if auto_crop_hud and frame_crop_x == 0 and hide_hud is False and decoded_fallback.width > CANVAS_MIN_X:
+                frame_crop_x = CANVAS_MIN_X
+            if 0 < frame_crop_x < decoded_fallback.width:
+                decoded_fallback = crop_rgb_x(decoded_fallback, frame_crop_x)
+            thumb = downsample_thumbnail(
+                decoded_fallback,
+                thumb_size,
+                pil_image_mod=pil_mod,
+                _auto_import_pil=False,
+            )
+            return decoded_fallback, thumb, frame_crop_x, None
+
+    decoded, err = decode_image_rgb(path, pil_image_mod=None, _auto_import_pil=False)
+    if decoded is None:
+        return None, None, crop_x, err
+    frame_crop_x = crop_x
+    if auto_crop_hud and frame_crop_x == 0 and hide_hud is False and decoded.width > CANVAS_MIN_X:
+        frame_crop_x = CANVAS_MIN_X
+    if 0 < frame_crop_x < decoded.width:
+        decoded = crop_rgb_x(decoded, frame_crop_x)
+    thumb = downsample_thumbnail(
+        decoded,
+        thumb_size,
+        pil_image_mod=None,
+        _auto_import_pil=False,
+    )
+    return decoded, thumb, frame_crop_x, None
+
+
 def thumbnail_mad(a: bytes, b: bytes) -> float:
     """Mean absolute channel difference (`0..255`) between two equal-sized RGB thumbnails."""
     n = min(len(a), len(b))
     if n == 0:
+        return 0.0
+    if len(a) == len(b) and a == b:
         return 0.0
     total = sum(abs(x - y) for x, y in zip(a[:n], b[:n]))
     return round(total / n, 3)
@@ -734,83 +842,116 @@ def analyze_frame_rgb(
     target_aspect: float = DEFAULT_TARGET_ASPECT,
     aspect_tolerance: float = DEFAULT_ASPECT_TOLERANCE,
     _use_numpy: bool = True,
+    _np_mod: Any | None = None,
 ) -> dict[str, Any]:
     """Compute exact Rec.709 luminance, gamma-crush, channel-balance, colorfulness, and framing metrics."""
     w, h = img.width, img.height
     stride = max(1, int(sample_stride))
-    np = _import_numpy() if _use_numpy else None
+    np = _np_mod if _np_mod is not None else (_import_numpy() if _use_numpy else None)
 
     if np is not None:
         arr = np.frombuffer(img.rgb, dtype=np.uint8).reshape((h, w, 3))
-        r_full = arr[:, :, 0].astype(np.int32)
-        g_full = arr[:, :, 1].astype(np.int32)
-        b_full = arr[:, :, 2].astype(np.int32)
-        y_scaled_full = 2126 * r_full + 7152 * g_full + 722 * b_full
+        y_scaled_full = np.empty((h, w), dtype=np.int32)
+        tmp_i32 = np.empty((h, w), dtype=np.int32)
+        np.multiply(arr[:, :, 0], np.int32(2126), out=y_scaled_full)
+        np.multiply(arr[:, :, 1], np.int32(7152), out=tmp_i32)
+        y_scaled_full += tmp_i32
+        np.multiply(arr[:, :, 2], np.int32(722), out=tmp_i32)
+        y_scaled_full += tmp_i32
+        del tmp_i32
 
-        row_is_bar = (y_scaled_full.max(axis=1) <= BAR_ROW_PIXEL_MAX * 10000.0) & (
-            y_scaled_full.mean(axis=1) <= BAR_ROW_MEAN_MAX * 10000.0
-        )
-        non_bar_rows = np.flatnonzero(~row_is_bar)
-        if non_bar_rows.size == 0:
-            top_bar, bottom_bar, left_bar, right_bar = h, 0, w, 0
+        px_limit = BAR_ROW_PIXEL_MAX * 10000.0
+        mean_limit = BAR_ROW_MEAN_MAX * 10000.0
+
+        # Fast edge-inward bar detection: avoids full 2D reductions when no bars are present.
+        top_bar = 0
+        while top_bar < h:
+            row_y = y_scaled_full[top_bar]
+            if float(row_y.max()) > px_limit or float(row_y.mean()) > mean_limit:
+                break
+            top_bar += 1
+
+        if top_bar >= h:
+            bottom_bar, left_bar, right_bar = 0, w, 0
         else:
-            top_bar = int(non_bar_rows[0])
-            bottom_bar = int(h - 1 - non_bar_rows[-1])
+            bottom_bar = 0
+            while bottom_bar < (h - top_bar):
+                row_y = y_scaled_full[h - 1 - bottom_bar]
+                if float(row_y.max()) > px_limit or float(row_y.mean()) > mean_limit:
+                    break
+                bottom_bar += 1
+
             mid_y = y_scaled_full[top_bar : h - bottom_bar, :]
-            col_is_bar = (mid_y.max(axis=0) <= BAR_ROW_PIXEL_MAX * 10000.0) & (
-                mid_y.mean(axis=0) <= BAR_ROW_MEAN_MAX * 10000.0
-            )
-            non_bar_cols = np.flatnonzero(~col_is_bar)
-            if non_bar_cols.size == 0:
-                left_bar, right_bar = w, 0
+            left_bar = 0
+            while left_bar < w:
+                col_y = mid_y[:, left_bar]
+                if float(col_y.max()) > px_limit or float(col_y.mean()) > mean_limit:
+                    break
+                left_bar += 1
+
+            if left_bar >= w:
+                right_bar = 0
             else:
-                left_bar = int(non_bar_cols[0])
-                right_bar = int(w - 1 - non_bar_cols[-1])
+                right_bar = 0
+                while right_bar < (w - left_bar):
+                    col_y = mid_y[:, w - 1 - right_bar]
+                    if float(col_y.max()) > px_limit or float(col_y.mean()) > mean_limit:
+                        break
+                    right_bar += 1
 
         sub = arr[::stride, ::stride, :]
-        r = sub[:, :, 0].astype(np.float64)
-        g = sub[:, :, 1].astype(np.float64)
-        b = sub[:, :, 2].astype(np.float64)
-        n_px = int(r.size)
+        r_u8 = sub[:, :, 0]
+        g_u8 = sub[:, :, 1]
+        b_u8 = sub[:, :, 2]
+        n_px = int(r_u8.size)
         y_scaled = y_scaled_full[::stride, ::stride]
-        luma = y_scaled.astype(np.float64) / 10000.0
 
         bins = (y_scaled + 1250) // 2500
         hist = np.bincount(bins.ravel(), minlength=1021).tolist()
 
-        mean_luma = float(luma.mean())
-        max_luma = float(luma.max()) if n_px else 0.0
+        mean_luma = float(y_scaled.mean()) / 10000.0 if n_px else 0.0
+        max_luma = float(y_scaled.max()) / 10000.0 if n_px else 0.0
         luma_p05 = _percentile_from_hist(hist, n_px, 0.05)
         luma_p50 = _percentile_from_hist(hist, n_px, 0.50)
         luma_p95 = _percentile_from_hist(hist, n_px, 0.95)
 
-        pure_black_mask = (sub[:, :, 0] == 0) & (sub[:, :, 1] == 0) & (sub[:, :, 2] == 0)
-        pure_black_frac = float(pure_black_mask.mean())
-        near_black_frac = float((luma < near_black_luma).mean())
-        clipped_white_mask = (
-            ((sub[:, :, 0] == 255) & (sub[:, :, 1] == 255) & (sub[:, :, 2] == 255))
-            | (luma >= white_luma)
-        )
-        clipped_white_frac = float(clipped_white_mask.mean())
+        pure_black_mask = (r_u8 | g_u8 | b_u8) == 0
+        pure_black_frac = float(pure_black_mask.mean()) if n_px else 0.0
+        near_black_scaled = near_black_luma * 10000.0
+        white_scaled = white_luma * 10000.0
+        near_black_frac = float((y_scaled < near_black_scaled).mean()) if n_px else 0.0
+        clipped_white_mask = ((r_u8 & g_u8 & b_u8) == 255) | (y_scaled >= white_scaled)
+        clipped_white_frac = float(clipped_white_mask.mean()) if n_px else 0.0
 
-        mean_r = float(r.mean())
-        mean_g = float(g.mean())
-        mean_b = float(b.mean())
+        mean_r = float(r_u8.mean()) if n_px else 0.0
+        mean_g = float(g_u8.mean()) if n_px else 0.0
+        mean_b = float(b_u8.mean()) if n_px else 0.0
 
-        cmax = np.maximum(np.maximum(r, g), b)
-        cmin = np.minimum(np.minimum(r, g), b)
-        non_zero = cmax > 0.0
-        sat = np.zeros_like(cmax)
-        sat[non_zero] = (cmax[non_zero] - cmin[non_zero]) / cmax[non_zero]
-        mean_hsv_sat = float(sat.mean())
-        mean_hsv_sat_non_black = float(sat[non_zero].mean()) if bool(non_zero.any()) else 0.0
+        cmax_u8 = np.maximum(np.maximum(r_u8, g_u8), b_u8)
+        cmin_u8 = np.minimum(np.minimum(r_u8, g_u8), b_u8)
+        non_zero = cmax_u8 > 0
+        nz_count = int(non_zero.sum())
+        if nz_count > 0:
+            cmax_nz = cmax_u8[non_zero].astype(np.float64)
+            sat_sum = float(((cmax_nz - cmin_u8[non_zero]) / cmax_nz).sum())
+            mean_hsv_sat = sat_sum / n_px
+            mean_hsv_sat_non_black = sat_sum / nz_count
+        else:
+            mean_hsv_sat = 0.0
+            mean_hsv_sat_non_black = 0.0
 
-        rg = r - g
-        yb = 0.5 * (r + g) - b
-        mu_rg = float(rg.mean())
-        mu_yb = float(yb.mean())
-        var_rg = max(0.0, float((rg * rg).mean()) - mu_rg * mu_rg)
-        var_yb = max(0.0, float((yb * yb).mean()) - mu_yb * mu_yb)
+        # Exact integer arithmetic for rg = r - g and 2*yb = r + g - 2*b (0.5 and 0.25 are exact in IEEE-754)
+        r_i16 = r_u8.astype(np.int16)
+        g_i16 = g_u8.astype(np.int16)
+        b_i16 = b_u8.astype(np.int16)
+        rg_i = r_i16 - g_i16
+        yb2_i = r_i16 + g_i16 - (b_i16 << 1)
+        mu_rg = float(rg_i.mean()) if n_px else 0.0
+        mu_yb = 0.5 * float(yb2_i.mean()) if n_px else 0.0
+        rg_i32 = rg_i.astype(np.int32)
+        yb2_i32 = yb2_i.astype(np.int32)
+        var_rg = max(0.0, float((rg_i32 * rg_i32).mean()) - mu_rg * mu_rg) if n_px else 0.0
+        var_yb = max(0.0, 0.25 * float((yb2_i32 * yb2_i32).mean()) - mu_yb * mu_yb) if n_px else 0.0
         colorfulness_hs = math.sqrt(var_rg + var_yb) + 0.3 * math.sqrt(mu_rg * mu_rg + mu_yb * mu_yb)
 
         active_w = max(0, w - left_bar - right_bar)
@@ -819,17 +960,18 @@ def analyze_frame_rgb(
         sym_h = min(left_bar, right_bar)
         sym_w = max(0, w - 2 * sym_h)
         sym_h_px = max(0, h - 2 * sym_v)
-        if active_w > 0 and active_h > 0 and sym_w > 0 and sym_h_px > 0:
+        if sym_v == 0 and sym_h == 0:
+            active_pure_black_frac = pure_black_frac
+            active_near_black_frac = near_black_frac
+            active_luma_p50 = luma_p50
+        elif active_w > 0 and active_h > 0 and sym_w > 0 and sym_h_px > 0:
             act_sub = arr[sym_v : h - sym_v : stride, sym_h : w - sym_h : stride, :]
             act_y_scaled = y_scaled_full[sym_v : h - sym_v : stride, sym_h : w - sym_h : stride]
             act_n = int(act_y_scaled.size)
-            act_luma = act_y_scaled.astype(np.float64) / 10000.0
             act_bins = (act_y_scaled + 1250) // 2500
             act_hist = np.bincount(act_bins.ravel(), minlength=1021).tolist()
-            active_pure_black_frac = float(
-                ((act_sub[:, :, 0] == 0) & (act_sub[:, :, 1] == 0) & (act_sub[:, :, 2] == 0)).mean()
-            )
-            active_near_black_frac = float((act_luma < near_black_luma).mean())
+            active_pure_black_frac = float(((act_sub[:, :, 0] | act_sub[:, :, 1] | act_sub[:, :, 2]) == 0).mean())
+            active_near_black_frac = float((act_y_scaled < near_black_scaled).mean())
             active_luma_p50 = _percentile_from_hist(act_hist, act_n, 0.50)
         else:
             active_pure_black_frac = pure_black_frac
@@ -844,10 +986,16 @@ def analyze_frame_rgb(
         sym_h = min(left_bar, right_bar)
         y_end = h - sym_v
         x_end = w - sym_h
-        has_sym_active = active_w > 0 and active_h > 0 and (y_end > sym_v) and (x_end > sym_h)
+        need_separate_active = (
+            (sym_v > 0 or sym_h > 0)
+            and active_w > 0
+            and active_h > 0
+            and (y_end > sym_v)
+            and (x_end > sym_h)
+        )
 
         hist = [0] * 1021
-        act_hist = [0] * 1021
+        act_hist = [0] * 1021 if need_separate_active else hist
         n_px = 0
         act_n = 0
         sum_luma = 0.0
@@ -863,31 +1011,32 @@ def analyze_frame_rgb(
         sum_rg = sum_rg2 = 0.0
         sum_yb = sum_yb2 = 0.0
         row_stride = w * 3
+        near_black_scaled_i = near_black_luma * 10000.0
+        white_scaled_i = white_luma * 10000.0
 
         for y in range(0, h, stride):
             base = y * row_stride
-            in_y = has_sym_active and sym_v <= y < y_end
+            in_y = need_separate_active and sym_v <= y < y_end
             for x in range(0, w, stride):
                 idx = base + x * 3
                 r_i = rgb[idx]
                 g_i = rgb[idx + 1]
                 b_i = rgb[idx + 2]
                 y_scaled = 2126 * r_i + 7152 * g_i + 722 * b_i
-                luma_val = y_scaled / 10000.0
                 b_idx = (y_scaled + 1250) // 2500
                 hist[b_idx] += 1
                 n_px += 1
-                sum_luma += luma_val
-                if luma_val > max_luma:
-                    max_luma = luma_val
+                sum_luma += y_scaled
+                if y_scaled > max_luma:
+                    max_luma = y_scaled
 
-                is_pure_black = (r_i == 0 and g_i == 0 and b_i == 0)
-                is_near_black = luma_val < near_black_luma
+                is_pure_black = (r_i | g_i | b_i) == 0
+                is_near_black = y_scaled < near_black_scaled_i
                 if is_pure_black:
                     pure_black_cnt += 1
                 if is_near_black:
                     near_black_cnt += 1
-                if (r_i == 255 and g_i == 255 and b_i == 255) or luma_val >= white_luma:
+                if (r_i & g_i & b_i) == 255 or y_scaled >= white_scaled_i:
                     clipped_white_cnt += 1
 
                 if in_y and sym_h <= x < x_end:
@@ -920,7 +1069,8 @@ def analyze_frame_rgb(
                 sum_yb2 += yb_v * yb_v
 
         inv_n = 1.0 / max(1, n_px)
-        mean_luma = sum_luma * inv_n
+        mean_luma = (sum_luma / 10000.0) * inv_n
+        max_luma = max_luma / 10000.0
         luma_p05 = _percentile_from_hist(hist, n_px, 0.05)
         luma_p50 = _percentile_from_hist(hist, n_px, 0.50)
         luma_p95 = _percentile_from_hist(hist, n_px, 0.95)
@@ -939,7 +1089,7 @@ def analyze_frame_rgb(
         var_yb = max(0.0, sum_yb2 * inv_n - mu_yb * mu_yb)
         colorfulness_hs = math.sqrt(var_rg + var_yb) + 0.3 * math.sqrt(mu_rg * mu_rg + mu_yb * mu_yb)
 
-        if act_n > 0:
+        if need_separate_active and act_n > 0:
             active_pure_black_frac = act_pure_black_cnt / act_n
             active_near_black_frac = act_near_black_cnt / act_n
             active_luma_p50 = _percentile_from_hist(act_hist, act_n, 0.50)
@@ -1090,24 +1240,28 @@ def audit_directory(
     skipped_reasons: Counter[str] = Counter()
     warnings: list[str] = []
     effective_crop_x = max(0, int(crop_x))
+    resolved_pil = (
+        pil_image_mod
+        if pil_image_mod is not None
+        else (_import_pil_image() if _auto_import_pil else None)
+    )
+    resolved_np = _import_numpy() if _use_numpy else None
 
     for ord_idx, item in enumerate(discovered):
-        img, err = decode_image_rgb(
+        img, thumb, frame_crop_x, err = _decode_and_thumb_for_audit(
             item.path,
-            pil_image_mod=pil_image_mod,
-            _auto_import_pil=_auto_import_pil,
+            crop_x=effective_crop_x,
+            auto_crop_hud=auto_crop_hud,
+            hide_hud=hide_hud,
+            thumb_size=THUMB_SIZE,
+            pil_mod=resolved_pil,
         )
-        if img is None:
+        if img is None or thumb is None:
             skipped_reasons[err or "unsupported_or_corrupt"] += 1
             continue
         decoders_used.add(img.decoder)
-
-        frame_crop_x = effective_crop_x
-        if auto_crop_hud and frame_crop_x == 0 and hide_hud is False and img.width > CANVAS_MIN_X:
-            frame_crop_x = CANVAS_MIN_X
-            effective_crop_x = CANVAS_MIN_X
-        if frame_crop_x > 0 and frame_crop_x < img.width:
-            img = crop_rgb_x(img, frame_crop_x)
+        if frame_crop_x != effective_crop_x:
+            effective_crop_x = frame_crop_x
 
         metrics = analyze_frame_rgb(
             img,
@@ -1118,12 +1272,7 @@ def audit_directory(
             target_aspect=target_aspect,
             aspect_tolerance=aspect_tolerance,
             _use_numpy=_use_numpy,
-        )
-        thumb = downsample_thumbnail(
-            img,
-            THUMB_SIZE,
-            pil_image_mod=pil_image_mod,
-            _auto_import_pil=_auto_import_pil,
+            _np_mod=resolved_np,
         )
         ts: float | None = item.embedded_timestamp_s
         if ts is None and effective_interval is not None:

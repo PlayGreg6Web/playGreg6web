@@ -1259,5 +1259,58 @@ class TestT92StageSummarySortingAndSanitization(unittest.TestCase):
         self.assertEqual(legacy_dict["summary"]["shader_summary"], [])
 
 
+class TestOptimizedZeroCopyAndSinglePassParity(unittest.TestCase):
+    def test_standalone_single_pass_ignores_trailing_code_after_last_endpgm(self) -> None:
+        # Vertex shader ending with s_endpgm, followed by trailing non-terminator EXP + SMEM noise
+        vs_words = [
+            0xF80000CF,  # exp pos0 done
+            0x00010203,  # exp word1
+            rdna2.S_ENDPGM_WORD,
+            # Trailing noise after last terminator (must NOT be counted as pixel exports/instructions)
+            0xF800080F,  # exp mrt0 done
+            0x00040506,
+            0xF4000000,  # smem
+            0x00000000,
+        ]
+        blob = struct.pack(f"<{len(vs_words)}I", *vs_words)
+        hit = rdna2.analyze_standalone_shader(blob)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit.stage, "vertex")
+        self.assertEqual(hit.exp_count, 1)
+        self.assertEqual(hit.smem_count, 0)
+        self.assertEqual(hit.sopp_count, 1)
+        self.assertEqual(hit.export_targets, ("pos0",))
+        self.assertEqual(hit.terminator_count, 1)
+        self.assertEqual(hit.trimmed_byte_size, 12)
+        self.assertEqual(hit.trimmed_hash_fnv1a64, rdna2.fnv1a_64(blob[:12]))
+        self.assertEqual(hit.fnv1a_64, rdna2.fnv1a_64(blob))
+
+    def test_mmap_scan_file_matches_scan_bytes_across_tiny_chunks(self) -> None:
+        vs = struct.pack("<3I", 0xF80000CF, 0x00010203, rdna2.S_ENDPGM_WORD)
+        ps = struct.pack("<3I", 0xF800080F, 0x00040506, rdna2.S_ENDPGM_WORD)
+        cs = struct.pack("<3I", 0xF4000000, 0x00000000, rdna2.S_ENDPGM_SAVED_WORD)
+        buf = (b"\x00" * 57) + vs + (b"\x00" * 64) + ps + (b"\x00" * 63) + cs + (b"\x00" * 19)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            blob_path = Path(tmp) / "bundle.pak"
+            blob_path.write_bytes(buf)
+            for chunk_size, overlap in ((64, 16), (72, 32), (128, 0), (4096, 256)):
+                res_file = rdna2.scan_file(blob_path, chunk_size=chunk_size, overlap=overlap)
+                res_bytes = rdna2.scan_bytes(buf, source_label="bundle.pak", chunk_size=chunk_size, overlap=overlap)
+                res_mv = rdna2.scan_bytes(
+                    memoryview(buf), source_label="bundle.pak", chunk_size=chunk_size, overlap=overlap
+                )
+                self.assertEqual(res_file.to_dict(), res_bytes.to_dict())
+                self.assertEqual(res_file.to_dict(), res_mv.to_dict())
+
+    def test_cached_username_sanitizer_tracks_env_changes(self) -> None:
+        with mock.patch.dict(os.environ, {"USERNAME": "alpha_tester_99", "USER": ""}, clear=False):
+            self.assertEqual(rdna2.sanitize_text("owner=alpha_tester_99"), "owner=<user>")
+        with mock.patch.dict(os.environ, {"USERNAME": "beta_tester_88", "USER": ""}, clear=False):
+            self.assertEqual(rdna2.sanitize_text("owner=beta_tester_88"), "owner=<user>")
+            self.assertEqual(rdna2.sanitize_text("owner=alpha_tester_99"), "owner=alpha_tester_99")
+
+
 if __name__ == "__main__":
     unittest.main()

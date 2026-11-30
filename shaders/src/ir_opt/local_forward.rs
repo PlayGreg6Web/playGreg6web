@@ -397,6 +397,42 @@ fn invalidate_known_for_effects(
     });
 }
 
+/// Clone `known_local` for propagation into a nested structured branch (`If`/`Switch`/`Block`),
+/// excluding any expression that carries a control-flow/uniformity-sensitive operation.
+fn clone_known_for_child_branch(
+    known_local: &HashMap<Handle<LocalVariable>, Handle<Expression>>,
+    remap: &[Handle<Expression>],
+    deps: &[ExprDeps],
+) -> HashMap<Handle<LocalVariable>, Handle<Expression>> {
+    known_local
+        .iter()
+        .filter(|&(_, &val)| !deps[resolve_remap(remap, val).index()].has_cf_sensitive_op)
+        .map(|(&k, &v)| (k, v))
+        .collect()
+}
+
+/// Returns `true` iff `a` and `b` represent the exact same runtime SSA value or bit-identical
+/// scalar literal, so storing `b` into a local that already holds `a` is a provable no-op.
+#[inline]
+fn is_identical_known_value(
+    func: &Function,
+    a: Handle<Expression>,
+    b: Handle<Expression>,
+) -> bool {
+    if a == b {
+        return true;
+    }
+    match (&func.expressions[a], &func.expressions[b]) {
+        (Expression::Literal(Literal::U32(x)), Expression::Literal(Literal::U32(y))) => x == y,
+        (Expression::Literal(Literal::I32(x)), Expression::Literal(Literal::I32(y))) => x == y,
+        (Expression::Literal(Literal::Bool(x)), Expression::Literal(Literal::Bool(y))) => x == y,
+        (Expression::Literal(Literal::F32(x)), Expression::Literal(Literal::F32(y))) => {
+            x.to_bits() == y.to_bits()
+        }
+        _ => false,
+    }
+}
+
 struct ForwardContext<'a> {
     func: &'a Function,
     local_origins: &'a [Option<Handle<LocalVariable>>],
@@ -410,12 +446,15 @@ struct ForwardContext<'a> {
 }
 
 fn walk_forward_block(
-    block: &Block,
+    block: &mut Block,
     known_local: &mut HashMap<Handle<LocalVariable>, Handle<Expression>>,
     fctx: &mut ForwardContext<'_>,
     stats: &mut IrOptStats,
 ) {
-    for stmt in block.iter() {
+    let old_block = std::mem::replace(block, Block::new());
+    let mut new_block = Block::with_capacity(old_block.len());
+
+    for (stmt, span) in old_block.span_into_iter() {
         match stmt {
             Statement::Emit(range) => {
                 for h in range.clone() {
@@ -461,21 +500,36 @@ fn walk_forward_block(
                         }
                     }
                 }
+                new_block.push(Statement::Emit(range), span);
             }
             Statement::Store { pointer, value } => {
-                let ptr = resolve_remap(&fctx.remap, *pointer);
-                let val = resolve_remap(&fctx.remap, *value);
+                let ptr = resolve_remap(&fctx.remap, pointer);
+                let val = resolve_remap(&fctx.remap, value);
                 match fctx.local_origins[ptr.index()] {
                     Some(lv) if !fctx.escaped_locals.contains(&lv) => {
+                        let is_whole_local =
+                            matches!(fctx.func.expressions[ptr], Expression::LocalVariable(_));
+                        // Redundant identical store (`v = v` or writing the exact bit-identical
+                        // value `v` already holds): drop the no-op store and leave `known_local`
+                        // intact.
+                        if is_whole_local
+                            && let Some(&prev) = known_local.get(&lv)
+                            && is_identical_known_value(
+                                fctx.func,
+                                resolve_remap(&fctx.remap, prev),
+                                val,
+                            )
+                        {
+                            stats.dead_stores_eliminated += 1;
+                            continue;
+                        }
                         // Invalidate `lv` and any tracked entry whose expression reads `lv`.
                         known_local.retain(|&k, &mut v| {
                             k != lv
                                 && !fctx.deps[resolve_remap(&fctx.remap, v).index()].reads_local(lv)
                         });
                         // Only record whole-local stores whose value does not self-read `lv`.
-                        if matches!(fctx.func.expressions[ptr], Expression::LocalVariable(_))
-                            && !fctx.deps[val.index()].reads_local(lv)
-                        {
+                        if is_whole_local && !fctx.deps[val.index()].reads_local(lv) {
                             known_local.insert(lv, val);
                         }
                     }
@@ -486,97 +540,180 @@ fn walk_forward_block(
                         });
                     }
                 }
+                new_block.push(Statement::Store { pointer, value }, span);
             }
-            Statement::Call { .. }
+            stmt @ (Statement::Call { .. }
             | Statement::Atomic { .. }
             | Statement::ImageStore { .. }
             | Statement::ImageAtomic { .. }
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
-            | Statement::CooperativeStore { .. } => {
+            | Statement::CooperativeStore { .. }) => {
                 known_local.retain(|_, &mut v| {
                     !fctx.deps[resolve_remap(&fctx.remap, v).index()].reads_mutable_mem
                 });
+                new_block.push(stmt, span);
             }
-            Statement::ControlBarrier(_)
+            stmt @ (Statement::ControlBarrier(_)
             | Statement::MemoryBarrier(_)
-            | Statement::WorkGroupUniformLoad { .. } => {
+            | Statement::WorkGroupUniformLoad { .. }) => {
                 known_local.retain(|_, &mut v| {
                     let d = &fctx.deps[resolve_remap(&fctx.remap, v).index()];
                     !d.reads_mutable_mem && !d.has_cf_sensitive_op
                 });
+                new_block.push(stmt, span);
             }
             Statement::Kill => {
                 known_local.retain(|_, &mut v| {
                     !fctx.deps[resolve_remap(&fctx.remap, v).index()].has_cf_sensitive_op
                 });
+                new_block.push(Statement::Kill, span);
             }
-            Statement::Break | Statement::Continue | Statement::Return { .. } => {
+            stmt @ (Statement::Break | Statement::Continue | Statement::Return { .. }) => {
                 known_local.clear();
+                new_block.push(stmt, span);
             }
-            Statement::Block(inner) => {
-                let mut inner_known = HashMap::new();
-                walk_forward_block(inner, &mut inner_known, fctx, stats);
-                let mut effects = BlockEffects::default();
-                collect_block_effects(inner, fctx.local_origins, fctx.escaped_locals, &mut effects);
-                invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
-            }
-            Statement::If { accept, reject, .. } => {
-                let mut accept_known = HashMap::new();
-                walk_forward_block(accept, &mut accept_known, fctx, stats);
-                let mut reject_known = HashMap::new();
-                walk_forward_block(reject, &mut reject_known, fctx, stats);
+            Statement::Block(mut inner) => {
+                let mut inner_known =
+                    clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                walk_forward_block(&mut inner, &mut inner_known, fctx, stats);
                 let mut effects = BlockEffects::default();
                 collect_block_effects(
-                    accept,
-                    fctx.local_origins,
-                    fctx.escaped_locals,
-                    &mut effects,
-                );
-                collect_block_effects(
-                    reject,
+                    &inner,
                     fctx.local_origins,
                     fctx.escaped_locals,
                     &mut effects,
                 );
                 invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                new_block.push(Statement::Block(inner), span);
             }
-            Statement::Switch { cases, .. } => {
+            Statement::If {
+                condition,
+                mut accept,
+                mut reject,
+            } => {
+                let mut accept_known =
+                    clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                walk_forward_block(&mut accept, &mut accept_known, fctx, stats);
+                let mut reject_known =
+                    clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
+                walk_forward_block(&mut reject, &mut reject_known, fctx, stats);
                 let mut effects = BlockEffects::default();
-                for case in cases {
-                    let mut case_known = HashMap::new();
-                    walk_forward_block(&case.body, &mut case_known, fctx, stats);
+                collect_block_effects(
+                    &accept,
+                    fctx.local_origins,
+                    fctx.escaped_locals,
+                    &mut effects,
+                );
+                collect_block_effects(
+                    &reject,
+                    fctx.local_origins,
+                    fctx.escaped_locals,
+                    &mut effects,
+                );
+                invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                new_block.push(
+                    Statement::If {
+                        condition,
+                        accept,
+                        reject,
+                    },
+                    span,
+                );
+            }
+            Statement::Switch {
+                selector,
+                mut cases,
+            } => {
+                let mut effects = BlockEffects::default();
+                let mut prev_fallthrough = false;
+                for case in &mut cases {
+                    // A case reachable via `fall_through` from a predecessor case may observe
+                    // mutations made by that predecessor, so only non-fallthrough cases inherit
+                    // the pre-switch `known_local` state.
+                    let mut case_known = if prev_fallthrough {
+                        HashMap::new()
+                    } else {
+                        clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps)
+                    };
+                    walk_forward_block(&mut case.body, &mut case_known, fctx, stats);
                     collect_block_effects(
                         &case.body,
                         fctx.local_origins,
                         fctx.escaped_locals,
                         &mut effects,
                     );
+                    prev_fallthrough = case.fall_through;
                 }
                 invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                new_block.push(Statement::Switch { selector, cases }, span);
             }
             Statement::Loop {
-                body, continuing, ..
+                mut body,
+                mut continuing,
+                break_if,
             } => {
-                let mut body_known = HashMap::new();
-                walk_forward_block(body, &mut body_known, fctx, stats);
-                let mut cont_known = HashMap::new();
-                walk_forward_block(continuing, &mut cont_known, fctx, stats);
-                let mut effects = BlockEffects::default();
-                collect_block_effects(body, fctx.local_origins, fctx.escaped_locals, &mut effects);
+                // Pre-collect loop effects so loop-invariant entries in `known_local` (locals not
+                // written anywhere in the loop and whose values do not depend on loop-mutated state)
+                // can be forwarded safely into `body` and `continuing`.
+                let mut pre_effects = BlockEffects::default();
                 collect_block_effects(
-                    continuing,
+                    &body,
+                    fctx.local_origins,
+                    fctx.escaped_locals,
+                    &mut pre_effects,
+                );
+                collect_block_effects(
+                    &continuing,
+                    fctx.local_origins,
+                    fctx.escaped_locals,
+                    &mut pre_effects,
+                );
+                let mut loop_invariant = known_local.clone();
+                invalidate_known_for_effects(
+                    &mut loop_invariant,
+                    &pre_effects,
+                    &fctx.remap,
+                    &fctx.deps,
+                );
+
+                let mut body_known = loop_invariant.clone();
+                walk_forward_block(&mut body, &mut body_known, fctx, stats);
+                let mut cont_known = loop_invariant;
+                walk_forward_block(&mut continuing, &mut cont_known, fctx, stats);
+
+                let mut effects = BlockEffects::default();
+                collect_block_effects(
+                    &body,
+                    fctx.local_origins,
+                    fctx.escaped_locals,
+                    &mut effects,
+                );
+                collect_block_effects(
+                    &continuing,
                     fctx.local_origins,
                     fctx.escaped_locals,
                     &mut effects,
                 );
                 invalidate_known_for_effects(known_local, &effects, &fctx.remap, &fctx.deps);
+                new_block.push(
+                    Statement::Loop {
+                        body,
+                        continuing,
+                        break_if,
+                    },
+                    span,
+                );
             }
-            Statement::SubgroupBallot { .. }
+            stmt @ (Statement::SubgroupBallot { .. }
             | Statement::SubgroupCollectiveOperation { .. }
-            | Statement::SubgroupGather { .. } => {}
+            | Statement::SubgroupGather { .. }) => {
+                new_block.push(stmt, span);
+            }
         }
     }
+
+    *block = new_block;
 }
 
 pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, stats: &mut IrOptStats) {
@@ -618,6 +755,7 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
         }
     }
 
+    let mut body = std::mem::replace(&mut func.body, Block::new());
     let (remap, forwarded_loads) = {
         let mut fctx = ForwardContext {
             func,
@@ -630,9 +768,10 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
             remap: remap_init,
             forwarded_loads: Vec::new(),
         };
-        walk_forward_block(&func.body, &mut known_local, &mut fctx, stats);
+        walk_forward_block(&mut body, &mut known_local, &mut fctx, stats);
         (fctx.remap, fctx.forwarded_loads)
     };
+    func.body = body;
 
     if forwarded_loads.is_empty() {
         return;

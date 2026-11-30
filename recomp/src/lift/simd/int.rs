@@ -332,9 +332,13 @@ impl FunctionLifter<'_> {
                     self.xset(ins.op_register(f.dst), "zeroinitializer", I8)?;
                     return Ok(true);
                 }
-                // Bit 7 set selects zero: keep it so the index is >= 16 (swizzle yields 0).
-                let idx = self.val(&format!("and <16 x i8> {b}, {}", Ty::v(I8).splat("-113")));
-                let r = self.intr(Intr::Swizzle, Ty::v(I8), &[&a, &idx]);
+                let r = if b == "zeroinitializer" {
+                    self.shuffle(&a, "poison", I8, &[0; 16])
+                } else {
+                    // Bit 7 set selects zero: keep it so the index is >= 16 (swizzle yields 0).
+                    let idx = self.val(&format!("and <16 x i8> {b}, {}", Ty::v(I8).splat("-113")));
+                    self.intr(Intr::Swizzle, Ty::v(I8), &[&a, &idx])
+                };
                 self.xset(ins.op_register(f.dst), &r, I8)?;
             }
             M::Punpcklbw | M::Vpunpcklbw => self.shuffle_op(ins, f, I8, &unpack_mask(I8, false))?,
@@ -375,24 +379,47 @@ impl FunctionLifter<'_> {
                 self.xset(ins.op_register(f.dst), &r, I32)?;
             }
             M::Pmaddubsw | M::Vpmaddubsw => {
-                // View byte pairs as `<8 x i16>` (little-endian: low byte = even, high byte = odd)
-                // to avoid cross-vector shuffles and wide `<16 x i16>` multiplies.
-                let a = self.v128(ins, f.a, I16)?;
-                let b = self.v128(ins, f.b, I16)?;
+                // Split into low/high `<8 x i8>` halves so LLVM emits native
+                // `i16x8.extend_{low,high}_i8x16_{u,s}` + `i16x8.mul` + even/odd `i8x16.shuffle`
+                // + `i16x8.add_sat_s` (9 pure SIMD128 ops with zero constants or shifts, vs 13
+                // ops with 4 shifts and a 16-byte mask constant).
+                let a = self.v128(ins, f.a, I8)?;
+                let b = if same_reg(ins, f.a, f.b) {
+                    a.clone()
+                } else {
+                    self.v128(ins, f.b, I8)?
+                };
                 let r = if a == "zeroinitializer" || b == "zeroinitializer" {
                     "zeroinitializer".to_string()
                 } else {
-                    let ty = Ty::v(I16);
-                    let c8 = ty.splat("8");
-                    let ae = self.val(&format!("and <8 x i16> {a}, {}", ty.splat("255")));
-                    let ao = self.val(&format!("lshr <8 x i16> {a}, {c8}"));
-                    let be_s = self.val(&format!("shl <8 x i16> {b}, {c8}"));
-                    let be = self.val(&format!("ashr <8 x i16> {be_s}, {c8}"));
-                    let bo = self.val(&format!("ashr <8 x i16> {b}, {c8}"));
-                    // Each u8 * i8 product fits in signed i16; the pair sum saturates.
-                    let pe = self.val(&format!("mul <8 x i16> {ae}, {be}"));
-                    let po = self.val(&format!("mul <8 x i16> {ao}, {bo}"));
-                    self.intr(Intr::SAddSat, ty, &[&pe, &po])
+                    let lo_mask = super::mask(&[0, 1, 2, 3, 4, 5, 6, 7]);
+                    let hi_mask = super::mask(&[8, 9, 10, 11, 12, 13, 14, 15]);
+                    let mut prods = Vec::with_capacity(2);
+                    for half_mask in [&lo_mask, &hi_mask] {
+                        let ah = self.val(&format!(
+                            "shufflevector <16 x i8> {a}, <16 x i8> poison, {half_mask}"
+                        ));
+                        let bh = self.val(&format!(
+                            "shufflevector <16 x i8> {b}, <16 x i8> poison, {half_mask}"
+                        ));
+                        let wa = self.val(&format!("zext <8 x i8> {ah} to <8 x i16>"));
+                        let wb = self.val(&format!("sext <8 x i8> {bh} to <8 x i16>"));
+                        // Every u8 * i8 product is in [-32640, 32385], strictly inside i16.
+                        prods.push(self.val(&format!("mul nsw <8 x i16> {wa}, {wb}")));
+                    }
+                    let pe = self.shuffle(
+                        &prods[0],
+                        &prods[1],
+                        I16,
+                        &[0, 2, 4, 6, 8, 10, 12, 14],
+                    );
+                    let po = self.shuffle(
+                        &prods[0],
+                        &prods[1],
+                        I16,
+                        &[1, 3, 5, 7, 9, 11, 13, 15],
+                    );
+                    self.intr(Intr::SAddSat, Ty::v(I16), &[&pe, &po])
                 };
                 self.xset(ins.op_register(f.dst), &r, I16)?;
             }
@@ -403,27 +430,31 @@ impl FunctionLifter<'_> {
                 }
                 // Pure SIMD128 sum of absolute differences via native pairwise widening add:
                 // |a - b| = umax(a, b) - umin(a, b), then `extadd_pairwise` (16x8 -> 8x16 -> 4x32)
-                // and final 64-bit lane fold (drops 6 vector ops + 2 18-byte constants vs bitmask).
+                // and final `[s0+s1, 0, s2+s3, 0]` fold via two parallel shuffles + `i32x4.add`
+                // (avoids 16-byte `0xFFFFFFFF` constant and `i64x2.shr_u 32`).
                 let a = self.v128(ins, f.a, I8)?;
                 let b = self.v128(ins, f.b, I8)?;
                 if a == "zeroinitializer" && b == "zeroinitializer" {
                     self.xset(ins.op_register(f.dst), "zeroinitializer", I64)?;
                     return Ok(true);
                 }
-                let hi = self.intr(Intr::UMax, Ty::v(I8), &[&a, &b]);
-                let lo = self.intr(Intr::UMin, Ty::v(I8), &[&a, &b]);
-                let d = self.val(&format!("sub <16 x i8> {hi}, {lo}"));
+                let d = if a == "zeroinitializer" {
+                    b
+                } else if b == "zeroinitializer" {
+                    a
+                } else {
+                    let hi = self.intr(Intr::UMax, Ty::v(I8), &[&a, &b]);
+                    let lo = self.intr(Intr::UMin, Ty::v(I8), &[&a, &b]);
+                    self.val(&format!("sub <16 x i8> {hi}, {lo}"))
+                };
                 let s16 = self.intr(Intr::ExtAddPairwiseUnsigned, Ty::v(I8), &[&d]);
                 let s32 = self.intr(Intr::ExtAddPairwiseUnsigned, Ty::v(I16), &[&s16]);
-                let s64_v = self.cast(&s32, Ty::v(I32), Ty::v(I64));
-                let s64_lo = self.val(&format!(
-                    "and <2 x i64> {s64_v}, {}",
-                    Ty::v(I64).splat("4294967295")
+                let s32_sw = self.shuffle(&s32, "poison", I32, &[1, 0, 3, 2]);
+                let sum32 = self.val(&format!("add nuw <4 x i32> {s32}, {s32_sw}"));
+                let r = self.val(&format!(
+                    "and <4 x i32> {sum32}, <i32 -1, i32 0, i32 -1, i32 0>"
                 ));
-                let s64_hi =
-                    self.val(&format!("lshr <2 x i64> {s64_v}, {}", Ty::v(I64).splat("32")));
-                let r = self.val(&format!("add nuw <2 x i64> {s64_lo}, {s64_hi}"));
-                self.xset(ins.op_register(f.dst), &r, I64)?;
+                self.xset(ins.op_register(f.dst), &r, I32)?;
             }
             M::Palignr | M::Vpalignr => {
                 let i = Self::imm8(ins)?;
@@ -777,6 +808,15 @@ impl FunctionLifter<'_> {
     }
 
     /// AVX2 `vpsllv/vpsrlv/vpsrav`: per-element counts.
+    ///
+    /// Wasm SIMD128 only has uniform-count shifts (no per-lane vector shift), so emitting LLVM
+    /// vector `shl`/`lshr`/`ashr` with a non-splat count scalarizes into 8 `extract_lane` + 4
+    /// scalar shifts + 4 `splat`/`replace_lane` ops. For 32-bit lanes we compute the exact
+    /// power-of-two multiplier via IEEE-754 float exponent construction + `i32x4.trunc_sat_f32x4_u`
+    /// and multiply (`i32x4.mul` for left shift, `i64x2.extmul_{low,high}_i32x4_u` + `shr_u 31`
+    /// for right shifts) in 100% pure SIMD128 with zero lane extracts/inserts. For 64-bit lanes we
+    /// test `c > 63` via `(c >> 6) != 0` (`i64x2.shr_u 6; i64x2.eq 0`), avoiding the 15-op
+    /// scalarized unsigned 64-bit vector compare.
     fn variable_shift(&mut self, ins: &Instruction, f: Form, kind: ShiftKind, e: Elem) -> R<()> {
         let ty = Ty::v(e);
         let t = ty.ir();
@@ -786,28 +826,100 @@ impl FunctionLifter<'_> {
         if v == "zeroinitializer" || c == "zeroinitializer" {
             return self.xset(ins.op_register(f.dst), &v, e);
         }
-        let max = ty.splat(&(e.bits() - 1).to_string());
-        let big = self.val(&format!("icmp ugt {t} {c}, {max}"));
-        let r = match kind {
-            ShiftKind::Arith => {
-                let n = self.val(&format!("select {bt} {big}, {t} {max}, {t} {c}"));
-                self.val(&format!("ashr {t} {v}, {n}"))
-            }
-            _ => {
-                // Masking count with `width - 1` keeps the shift poison-free while reusing `max`
-                // and avoiding a vector `select` before the shift; out-of-range lanes are zeroed
-                // by the final `select`.
-                let n = self.val(&format!("and {t} {c}, {max}"));
-                let op = if kind == ShiftKind::Left {
-                    "shl"
-                } else {
-                    "lshr"
-                };
-                let r = self.val(&format!("{op} {t} {v}, {n}"));
-                self.val(&format!("select {bt} {big}, {t} zeroinitializer, {t} {r}"))
-            }
+        if e == Elem::I32 {
+            let r = match kind {
+                ShiftKind::Left => {
+                    // `v << c` (0 for c >= 32): build exact `2^c` in f32 via `(c + 127) << 23`,
+                    // mask lanes with `c <= 31` (leaving `+0.0f` for overshifts), convert via
+                    // `fptoui` (`i32x4.trunc_sat_f32x4_u`, strictly in `[0, 2^31]`), and multiply.
+                    let max = ty.splat("31");
+                    let big = self.val(&format!("icmp ugt <4 x i32> {c}, {max}"));
+                    let mask = self.val(&format!(
+                        "select <4 x i1> {big}, <4 x i32> zeroinitializer, <4 x i32> {}",
+                        ty.splat("-1")
+                    ));
+                    let exp = self.val(&format!("add <4 x i32> {c}, {}", ty.splat("127")));
+                    let sh = self.val(&format!("shl <4 x i32> {exp}, {}", ty.splat("23")));
+                    let bits = self.val(&format!("and <4 x i32> {sh}, {mask}"));
+                    let flt = self.cast(&bits, ty, Ty::v(Elem::F32));
+                    let pow2 = self.val(&format!("fptoui <4 x float> {flt} to <4 x i32>"));
+                    self.val(&format!("mul <4 x i32> {v}, {pow2}"))
+                }
+                ShiftKind::Logical => {
+                    // `v >>_u c = (u64(v) * u64(1 << (31 - c))) >> 31` for `c < 32`, else `0`.
+                    // `127 + (31 - c) = 158 - c` builds exact `2^(31 - c)` in f32; masking with
+                    // `c < 32` produces `+0.0f` -> `0` for overshifts.
+                    let lt = self.val(&format!("icmp ult <4 x i32> {c}, {}", ty.splat("32")));
+                    let ltm = self.val(&format!("sext <4 x i1> {lt} to <4 x i32>"));
+                    let exp = self.val(&format!("sub <4 x i32> {}, {c}", ty.splat("158")));
+                    let sh = self.val(&format!("shl <4 x i32> {exp}, {}", ty.splat("23")));
+                    let bits = self.val(&format!("and <4 x i32> {sh}, {ltm}"));
+                    let flt = self.cast(&bits, ty, Ty::v(Elem::F32));
+                    let m = self.val(&format!("fptoui <4 x float> {flt} to <4 x i32>"));
+                    self.extmul_u32_shr31(&v, &m)
+                }
+                ShiftKind::Arith => {
+                    // For every signed `i32` `v` and `c in 0..=31`, with `s = v >>_s 31`:
+                    // `v >>_s c === ((v ^ s) >>_u min_u(c, 31)) ^ s`.
+                    let s = self.val(&format!("ashr <4 x i32> {v}, {}", ty.splat("31")));
+                    let u = self.val(&format!("xor <4 x i32> {v}, {s}"));
+                    let clamped = self.intr(Intr::UMin, ty, &[&c, &ty.splat("31")]);
+                    let exp = self.val(&format!("sub nuw <4 x i32> {}, {clamped}", ty.splat("158")));
+                    let bits = self.val(&format!("shl nuw <4 x i32> {exp}, {}", ty.splat("23")));
+                    let flt = self.cast(&bits, ty, Ty::v(Elem::F32));
+                    let m = self.val(&format!("fptoui <4 x float> {flt} to <4 x i32>"));
+                    let ru = self.extmul_u32_shr31(&u, &m);
+                    self.val(&format!("xor <4 x i32> {ru}, {s}"))
+                }
+            };
+            return self.xset(ins.op_register(f.dst), &r, e);
+        }
+        // 64-bit variable shifts (`vpsllvq`/`vpsrlvq`): Wasm SIMD128 lacks unsigned `i64x2`
+        // compares, so `c >_u 63` is evaluated via native `<4 x i32>` `i32x4.gt_u` against
+        // `[63, 0, 63, 0]` + adjacent-pair `or` (`(lo > 63) | (hi > 0)`), avoiding the 15-op
+        // scalarized `i64.lt_u` + `i64.select` + `splat`/`replace_lane` sequence.
+        let c32 = self.cast(&c, ty, Ty::v(Elem::I32));
+        let gt32 = self.val(&format!(
+            "icmp ugt <4 x i32> {c32}, <i32 63, i32 0, i32 63, i32 0>"
+        ));
+        let gt32m = self.val(&format!("sext <4 x i1> {gt32} to <4 x i32>"));
+        let gt32_sw = self.shuffle(&gt32m, "poison", Elem::I32, &[1, 0, 3, 2]);
+        let big32 = self.val(&format!("or <4 x i32> {gt32m}, {gt32_sw}"));
+        let big64 = self.cast(&big32, Ty::v(Elem::I32), ty);
+        let big = self.val(&format!("icmp slt {t} {big64}, zeroinitializer"));
+        let max = ty.splat("63");
+        let n = self.val(&format!("and {t} {c}, {max}"));
+        let op = if kind == ShiftKind::Left {
+            "shl"
+        } else {
+            "lshr"
         };
+        let r = self.val(&format!("{op} {t} {v}, {n}"));
+        let r = self.val(&format!("select {bt} {big}, {t} zeroinitializer, {t} {r}"));
         self.xset(ins.op_register(f.dst), &r, e)
+    }
+
+    /// Computes `(u64(v[i]) * u64(m[i])) >> 31` across 4 `i32` lanes using native Wasm SIMD128
+    /// `i64x2.extmul_{low,high}_i32x4_u`, `i64x2.shr_u 31`, and a single `i8x16.shuffle`.
+    fn extmul_u32_shr31(&mut self, v: &str, m: &str) -> String {
+        let lo_mask = super::mask(&[0, 1]);
+        let hi_mask = super::mask(&[2, 3]);
+        let sh31 = Ty::v(Elem::I64).splat("31");
+        let mut halves = Vec::with_capacity(2);
+        for half_mask in [&lo_mask, &hi_mask] {
+            let vh = self.val(&format!(
+                "shufflevector <4 x i32> {v}, <4 x i32> poison, {half_mask}"
+            ));
+            let mh = self.val(&format!(
+                "shufflevector <4 x i32> {m}, <4 x i32> poison, {half_mask}"
+            ));
+            let wv = self.val(&format!("zext <2 x i32> {vh} to <2 x i64>"));
+            let wm = self.val(&format!("zext <2 x i32> {mh} to <2 x i64>"));
+            let p = self.val(&format!("mul nuw <2 x i64> {wv}, {wm}"));
+            let s = self.val(&format!("lshr <2 x i64> {p}, {sh31}"));
+            halves.push(self.cast(&s, Ty::v(Elem::I64), Ty::v(Elem::I32)));
+        }
+        self.shuffle(&halves[0], &halves[1], Elem::I32, &[0, 2, 4, 6])
     }
 
     /// A scalar broadcast to every lane of a 128-bit vector of `e`.

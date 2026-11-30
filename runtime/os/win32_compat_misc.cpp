@@ -2,14 +2,17 @@
 // Win32 core surface (task O15). See os/win32_compat.h for the overview.
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <map>
 #include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "guest/com_bridge.h"
@@ -32,7 +35,9 @@ namespace cd = playgta6::os::win32::compat_detail;
 namespace playgta6::os::win32::compat_detail {
 
 bool secure_random(void* dst, size_t size) {
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     try {
+#endif
         static std::mutex mutex;
         std::lock_guard<std::mutex> lock(mutex);
         static std::random_device device;
@@ -45,9 +50,11 @@ bool secure_random(void* dst, size_t size) {
             }
         }
         return true;
+#if defined(__cpp_exceptions) || defined(_CPPUNWIND)
     } catch (...) {
         return false;
     }
+#endif
 }
 
 }  // namespace playgta6::os::win32::compat_detail
@@ -71,9 +78,9 @@ struct RegValue {
 };
 
 struct Registry {
-    std::mutex mutex;
+    cd::AtomicRwLock lock;
     // normalized key path ("hklm\\software\\x") -> value name (folded) -> value
-    std::map<std::string, std::map<std::u16string, RegValue>> keys;
+    std::map<std::string, std::map<std::u16string, RegValue, std::less<>>, std::less<>> keys;
 };
 
 Registry& registry() {
@@ -94,37 +101,40 @@ std::string lower_ascii(std::string s) {
     return s;
 }
 
-// "HKEY_LOCAL_MACHINE\\Software//X/" -> "hklm\\software\\x"
+// "HKEY_LOCAL_MACHINE\\Software//X/" -> "hklm\\software\\x" (single-pass normalization).
 std::string normalize_key_path(std::string_view in) {
-    std::string s(in);
-    for (char& c : s) {
-        if (c == '/') {
-            c = '\\';
-        }
-    }
     std::string out;
+    out.reserve(in.size());
     size_t pos = 0;
-    while (pos <= s.size()) {
-        size_t end = s.find('\\', pos);
-        if (end == std::string::npos) {
-            end = s.size();
+    while (pos < in.size()) {
+        while (pos < in.size() && (in[pos] == '\\' || in[pos] == '/')) {
+            ++pos;
         }
-        if (end > pos) {
-            if (!out.empty()) {
-                out.push_back('\\');
+        if (pos >= in.size()) {
+            break;
+        }
+        if (!out.empty()) {
+            out.push_back('\\');
+        }
+        while (pos < in.size() && in[pos] != '\\' && in[pos] != '/') {
+            char c = in[pos++];
+            if (c >= 'A' && c <= 'Z') {
+                c = static_cast<char>(c + 32);
             }
-            out.append(s, pos, end - pos);
+            out.push_back(c);
         }
-        pos = end + 1;
     }
-    out = lower_ascii(out);
-    static const std::pair<const char*, const char*> kRoots[] = {
-        {"hkey_classes_root", "hkcr"}, {"hkey_current_user", "hkcu"},
-        {"hkey_local_machine", "hklm"}, {"hkey_users", "hku"}};
+    static constexpr std::pair<std::string_view, std::string_view> kRoots[] = {
+        {"hkey_classes_root", "hkcr"},
+        {"hkey_current_user", "hkcu"},
+        {"hkey_local_machine", "hklm"},
+        {"hkey_users", "hku"},
+    };
     for (const auto& r : kRoots) {
-        const size_t n = std::strlen(r.first);
-        if (out.compare(0, n, r.first) == 0 && (out.size() == n || out[n] == '\\')) {
-            out = std::string(r.second) + out.substr(n);
+        const size_t n = r.first.size();
+        if (out.size() >= n && out.compare(0, n, r.first) == 0 &&
+            (out.size() == n || out[n] == '\\')) {
+            out.replace(0, n, r.second);
             break;
         }
     }
@@ -161,17 +171,30 @@ bool key_path_of(uint64_t hkey, std::string* path) {
     return true;
 }
 
-// Called with the registry mutex held.
-bool key_exists_locked(const Registry& r, const std::string& path) {
-    if (path.find('\\') == std::string::npos) {
+// Called with the registry lock held (shared or exclusive).
+bool key_exists_locked(const Registry& r, std::string_view path) {
+    if (path.find('\\') == std::string_view::npos) {
         return true;  // the four root keys always exist
     }
-    if (r.keys.count(path) != 0) {
+    if (r.keys.find(path) != r.keys.end()) {
         return true;
     }
-    const std::string prefix = path + "\\";
+    char stack_prefix[256];
+    std::string overflow_prefix;
+    std::string_view prefix;
+    if (path.size() + 1 <= sizeof(stack_prefix)) {
+        std::memcpy(stack_prefix, path.data(), path.size());
+        stack_prefix[path.size()] = '\\';
+        prefix = std::string_view(stack_prefix, path.size() + 1);
+    } else {
+        overflow_prefix.reserve(path.size() + 1);
+        overflow_prefix.assign(path);
+        overflow_prefix.push_back('\\');
+        prefix = overflow_prefix;
+    }
     auto it = r.keys.lower_bound(prefix);
-    return it != r.keys.end() && it->first.compare(0, prefix.size(), prefix) == 0;
+    return it != r.keys.end() && it->first.size() >= prefix.size() &&
+           it->first.compare(0, prefix.size(), prefix) == 0;
 }
 
 std::u16string fold_name(std::u16string_view s) {
@@ -180,6 +203,23 @@ std::u16string fold_name(std::u16string_view s) {
         c = cd::fold_char(c);
     }
     return out;
+}
+
+std::u16string_view fold_name_into(std::u16string_view s,
+                                   char16_t* stack_buf,
+                                   size_t stack_cap,
+                                   std::u16string& overflow) {
+    if (s.size() <= stack_cap) {
+        for (size_t i = 0; i < s.size(); ++i) {
+            stack_buf[i] = cd::fold_char(s[i]);
+        }
+        return std::u16string_view(stack_buf, s.size());
+    }
+    overflow.resize(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        overflow[i] = cd::fold_char(s[i]);
+    }
+    return overflow;
 }
 
 // ---------------------------------------------------------------------------
@@ -244,6 +284,7 @@ struct WindowState {
     std::map<std::string, WindowClass> classes;  // folded class name
     std::map<uint64_t, Window> windows;
     std::deque<Pg6Msg> queue;
+    std::atomic<size_t> queue_size{0};
     uint16_t next_atom = 0xC000;
     uint64_t next_hwnd = 0x10000;
     uint64_t dispatched = 0;
@@ -271,7 +312,7 @@ void registry_set_value(std::string_view key_path,
                         const void* data,
                         size_t size) {
     auto& r = registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
+    cd::UniqueRwGuard lock(r.lock);
     RegValue v;
     v.type = type;
     if (data != nullptr && size > 0) {
@@ -282,7 +323,7 @@ void registry_set_value(std::string_view key_path,
 
 void registry_clear() {
     auto& r = registry();
-    std::lock_guard<std::mutex> lock(r.mutex);
+    cd::UniqueRwGuard lock(r.lock);
     r.keys.clear();
 }
 
@@ -299,6 +340,7 @@ bool post_window_message(Pg6Handle hwnd, uint32_t message, uint64_t wparam, int6
     m.lparam = lparam;
     m.time = static_cast<uint32_t>(GetTickCount64());
     w.queue.push_back(m);
+    w.queue_size.store(w.queue.size(), std::memory_order_release);
     return true;
 }
 
@@ -326,6 +368,7 @@ void reset_window_state() {
     w.classes.clear();
     w.windows.clear();
     w.queue.clear();
+    w.queue_size.store(0, std::memory_order_release);
     w.next_atom = 0xC000;
     w.next_hwnd = 0x10000;
     w.dispatched = 0;
@@ -370,19 +413,29 @@ int32_t pg6_win32_co_create_instance(const Pg6Guid* clsid,
         return win32::E_INVALIDARG;
     }
     // COM interfaces are task O16; log each distinct CLSID once so missing classes are visible.
+    struct GuidKey {
+        uint64_t lo;
+        uint64_t hi;
+        bool operator<(const GuidKey& o) const noexcept {
+            return lo != o.lo ? (lo < o.lo) : (hi < o.hi);
+        }
+    };
+    GuidKey key{};
+    static_assert(sizeof(Pg6Guid) == 16, "Pg6Guid must be 16 bytes");
+    std::memcpy(&key, clsid, sizeof(key));
     static std::mutex mutex;
-    static std::set<std::string> seen;
-    char text[48];
-    std::snprintf(text, sizeof(text), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                  clsid->data1, clsid->data2, clsid->data3, clsid->data4[0], clsid->data4[1],
-                  clsid->data4[2], clsid->data4[3], clsid->data4[4], clsid->data4[5],
-                  clsid->data4[6], clsid->data4[7]);
+    static std::set<GuidKey> seen;
     bool fresh = false;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        fresh = seen.insert(text).second;
+        fresh = seen.insert(key).second;
     }
     if (fresh) {
+        char text[48];
+        std::snprintf(text, sizeof(text), "%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
+                      clsid->data1, clsid->data2, clsid->data3, clsid->data4[0], clsid->data4[1],
+                      clsid->data4[2], clsid->data4[3], clsid->data4[4], clsid->data4[5],
+                      clsid->data4[6], clsid->data4[7]);
         playgta6::os::log(std::string("CoCreateInstance: class not registered, CLSID {") + text + "}");
     }
     return win32::REGDB_E_CLASSNOTREG;
@@ -480,7 +533,7 @@ int32_t pg6_win32_reg_open_key_w(Pg6Handle key, const char16_t* sub_key, Pg6Hand
     }
     {
         auto& r = registry();
-        std::lock_guard<std::mutex> lock(r.mutex);
+        cd::SharedRwGuard lock(r.lock);
         if (!key_exists_locked(r, path)) {
             return static_cast<int32_t>(win32::ERROR_FILE_NOT_FOUND);
         }
@@ -490,7 +543,7 @@ int32_t pg6_win32_reg_open_key_w(Pg6Handle key, const char16_t* sub_key, Pg6Hand
         return 0;
     }
     auto state = std::make_shared<RegKeyState>();
-    state->path = path;
+    state->path = std::move(path);
     *result = win32::insert_opaque_object(cd::kTagRegKey, std::move(state));
     return 0;
 }
@@ -508,21 +561,23 @@ int32_t pg6_win32_reg_query_value_ex_w(Pg6Handle key,
     if (!key_path_of(key, &path)) {
         return static_cast<int32_t>(win32::ERROR_INVALID_HANDLE);
     }
-    RegValue value;
-    {
-        auto& r = registry();
-        std::lock_guard<std::mutex> lock(r.mutex);
-        auto kit = r.keys.find(path);
-        if (kit == r.keys.end()) {
-            return static_cast<int32_t>(win32::ERROR_FILE_NOT_FOUND);
-        }
-        const std::u16string name = fold_name(value_name == nullptr ? u"" : value_name);
-        auto vit = kit->second.find(name);
-        if (vit == kit->second.end()) {
-            return static_cast<int32_t>(win32::ERROR_FILE_NOT_FOUND);
-        }
-        value = vit->second;
+    char16_t name_buf[128];
+    std::u16string name_overflow;
+    const std::u16string_view folded_name =
+        fold_name_into(value_name == nullptr ? std::u16string_view{} : std::u16string_view(value_name),
+                       name_buf, std::size(name_buf), name_overflow);
+
+    auto& r = registry();
+    cd::SharedRwGuard lock(r.lock);
+    auto kit = r.keys.find(path);
+    if (kit == r.keys.end()) {
+        return static_cast<int32_t>(win32::ERROR_FILE_NOT_FOUND);
     }
+    auto vit = kit->second.find(folded_name);
+    if (vit == kit->second.end()) {
+        return static_cast<int32_t>(win32::ERROR_FILE_NOT_FOUND);
+    }
+    const RegValue& value = vit->second;
     if (type != nullptr) {
         *type = value.type;
     }
@@ -732,6 +787,10 @@ int32_t pg6_win32_peek_message_a(Pg6Msg* msg,
         return 0;
     }
     auto& w = windows();
+    if (hwnd == 0 && w.queue_size.load(std::memory_order_acquire) == 0) {
+        win32::SetLastError(win32::ERROR_SUCCESS);
+        return 0;
+    }
     std::lock_guard<std::mutex> lock(w.mutex);
     const bool thread_only = hwnd == ~uint64_t{0};
     if (hwnd != 0 && !thread_only && w.windows.count(hwnd) == 0) {
@@ -750,6 +809,7 @@ int32_t pg6_win32_peek_message_a(Pg6Msg* msg,
         *msg = *it;
         if ((remove_message & win32::PM_REMOVE) != 0) {
             w.queue.erase(it);
+            w.queue_size.store(w.queue.size(), std::memory_order_release);
         }
         return 1;
     }

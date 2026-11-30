@@ -1,6 +1,8 @@
 // Synthetic tests for the GPU address watch (gpu/gpu_va_watch.h, harness --watch-gpu-va).
 #include <cstdio>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "gpu/gpu_va_watch.h"
 
@@ -116,6 +118,73 @@ void test_scoped_work() {
     w::reset();
 }
 
+void test_fast_paths_bounds_and_concurrency() {
+    std::string error;
+    w::reset();
+
+    // Null error pointer on malformed specs must not crash.
+    CHECK(!w::configure("0x2000-0x1000", nullptr));
+    CHECK(!w::configure("textures:bad", nullptr));
+    CHECK(!w::active());
+
+    // Bounding-box fast-reject misses (below min, above max, in gap, saturating end near UINT64_MAX).
+    CHECK(w::configure("0x10000-0x20000,0x80000-0x90000", &error));
+    CHECK(!w::touch("upload", 0x1000, 0x100, "below min"));
+    CHECK(!w::touch("upload", 0x30000, 0x100, "in gap"));
+    CHECK(!w::touch("upload", 0x90000, 0x100, "at/above max"));
+    CHECK(!w::touch("upload", UINT64_MAX - 16, 0x1000, "saturating overflow miss"));
+    CHECK(w::events().empty());
+
+    // Long (>512 byte) detail + ScopedWork heap-fallback formatting + transparent zero-alloc dedup.
+    const std::string long_detail(600, 'd');
+    {
+        const w::ScopedWork work("DrawIndexedInstanced", 0x123456789abcdef0ull);
+        CHECK(w::touch("root SRV", 0x10000, 64, long_detail));
+        CHECK(w::touch("root SRV", 0x10000, 64, long_detail));
+    }
+    {
+        const auto ev = w::events();
+        CHECK(ev.size() == 1 && ev[0].count == 2 &&
+              ev[0].detail == long_detail + ", DrawIndexedInstanced pipeline 0x123456789abcdef0");
+    }
+
+    // Handle table empty fast-reject -> watch -> overwrite -> empty fast-reject again.
+    w::descriptor_copied(0x100, 0x200);  // no handles watched yet
+    w::watch_handle(0x100, 0x10000);
+    w::descriptor_copied(0x100, 0x200);
+    w::descriptor_copied(0x999, 0x100);  // clear 0x100
+    w::descriptor_copied(0x999, 0x200);  // clear 0x200 -> handles table empty again
+    w::descriptor_copied(0x200, 0x300);  // must NOT trigger copy event
+    CHECK(w::events().size() == 2);
+
+    // Concurrent touches + misses + descriptor copies across 4 threads.
+    w::reset();
+    CHECK(w::configure("0x40000+0x2000,textures:128x64", &error));
+    w::set_frame(42);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+        threads.emplace_back([t]() {
+            const w::ScopedWork work("Dispatch", 0x1000u + static_cast<uint64_t>(t));
+            for (int i = 0; i < 200; ++i) {
+                w::touch("miss", 0x1000, 64, "out of range");
+                w::touch("hit", 0x40000, 16, "same slot");
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    const auto ev = w::events();
+    CHECK(ev.size() == 4);
+    uint64_t total_hits = 0;
+    for (const auto& e : ev) {
+        total_hits += e.count;
+        CHECK(e.first_frame == 42);
+    }
+    CHECK(total_hits == 800);
+    w::reset();
+}
+
 }  // namespace
 
 int main() {
@@ -124,6 +193,7 @@ int main() {
     test_texture_selector();
     test_descriptor_copies();
     test_scoped_work();
+    test_fast_paths_bounds_and_concurrency();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gpu_va_watch: %d failure(s)\n", g_failures);
         return 1;

@@ -47,7 +47,96 @@
   const DEFAULT_MAX_COMPILE_FAILURE_ENTRIES = 2048;
   const DEFAULT_TOP_MISSING_LIMIT = 16;
   const DEFAULT_MISSING_SUMMARY_TOP_LIMIT = 32;
+  const MAX_INTERSTAGE_FALLBACK_VS_CACHE = 128;
   const SAFE_REASON_TOKEN_REGEX = /^[a-z][a-z0-9_]{0,63}$/;
+  const RE_HEX_U64 = /^[0-9a-fA-F]{1,16}$/;
+  const RE_HEX_0X_U64 = /^0[xX][0-9a-fA-F]{1,16}$/;
+  const RE_REASON_SEP = /[\s-]+/g;
+  const RE_VALID_IDENT = /^[A-Za-z_][A-Za-z0-9_]*$/;
+  const RE_SCALAR_IO_TYPE = /^(?:f32|f16|i32|u32)$/;
+  const RE_VEC_IO_TYPE = /^vec([234])\s*<\s*(f32|f16|i32|u32)\s*>$/;
+  const RE_INTERP_PREFIX = /^@interpolate\s*\(\s*/;
+  const RE_INTERP_SUFFIX = /\s*\)$/;
+  const RE_BLOCK_COMMENT = /\/\*[\s\S]*?\*\//g;
+  const RE_LINE_COMMENT = /\/\/[^\r\n]*/g;
+  const RE_FRAG_RET_STRUCT =
+    /@fragment\b[\s\S]*?\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{/;
+  const RE_STANDALONE_LOC_DECL =
+    /(?:@interpolate\s*\(([^)]+)\)\s*)?@location\s*\(\s*(\d+)u?\s*\)(?:\s*@interpolate\s*\(([^)]+)\))?\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(vec[234]\s*<\s*(?:f32|f16|i32|u32)\s*>|vec[234][fhiu]|f32|f16|i32|u32)/g;
+
+  const STAGE_NAME_MAP = new Map([
+    ['vertex', 'vertex'],
+    ['vs', 'vertex'],
+    ['fragment', 'fragment'],
+    ['fs', 'fragment'],
+    ['pixel', 'fragment'],
+    ['ps', 'fragment'],
+    ['compute', 'compute'],
+    ['cs', 'compute'],
+  ]);
+
+  function hasNonWhitespace(str) {
+    const len = str.length;
+    for (let i = 0; i < len; i += 1) {
+      const c = str.charCodeAt(i);
+      if (c > 32 && c !== 0xa0 && c !== 0xfeff) {
+        return true;
+      }
+      if (c < 32 && c !== 9 && c !== 10 && c !== 11 && c !== 12 && c !== 13) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isIdentCharCode(c) {
+    return (
+      (c >= 65 && c <= 90) ||
+      (c >= 97 && c <= 122) ||
+      (c >= 48 && c <= 57) ||
+      c === 95
+    );
+  }
+
+  function isWsCharCode(c) {
+    return c === 32 || c === 9 || c === 10 || c === 13 || c === 12 || c === 11;
+  }
+
+  function stripStructDeclByName(src, structName) {
+    const sLen = src.length;
+    const nLen = structName.length;
+    let out = '';
+    let lastEmit = 0;
+    let searchPos = 0;
+    while (searchPos < sLen) {
+      const idx = src.indexOf('struct', searchPos);
+      if (idx === -1) break;
+      searchPos = idx + 6;
+      if (idx > 0 && isIdentCharCode(src.charCodeAt(idx - 1))) continue;
+      let j = idx + 6;
+      if (j >= sLen || !isWsCharCode(src.charCodeAt(j))) continue;
+      while (j < sLen && isWsCharCode(src.charCodeAt(j))) j += 1;
+      if (
+        j + nLen > sLen ||
+        !src.startsWith(structName, j) ||
+        (j + nLen < sLen && isIdentCharCode(src.charCodeAt(j + nLen)))
+      ) {
+        continue;
+      }
+      let k = j + nLen;
+      while (k < sLen && isWsCharCode(src.charCodeAt(k))) k += 1;
+      if (k < sLen && src.charCodeAt(k) === 123 /* '{' */) {
+        const closeBrace = src.indexOf('}', k + 1);
+        if (closeBrace !== -1) {
+          out += src.slice(lastEmit, idx);
+          lastEmit = closeBrace + 1;
+          searchPos = closeBrace + 1;
+        }
+      }
+    }
+    if (lastEmit === 0) return src;
+    return out + src.slice(lastEmit);
+  }
 
   const ENTRY_POINT_REGEXES = Object.freeze({
     vertex: /@vertex\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/,
@@ -91,10 +180,7 @@
     other: MISSING_SHADER_REASONS.OTHER,
   });
 
-  /**
-   * Minimal original WebGPU WGSL fallbacks used when no pack (and no S9 fallback hash)
-   * is available yet. Never derived from copyrighted game shaders.
-   */
+  const MISSING_REASON_ALIAS_MAP = new Map(Object.entries(MISSING_SHADER_REASON_ALIASES));
   const BUILTIN_FALLBACK_WGSL = Object.freeze({
     vertex: [
       '@vertex',
@@ -338,6 +424,127 @@
     'frame1-splash-24b': 'splash_rect_24b',
   });
 
+  const FALLBACK_PROFILE_ALIAS_MAP = new Map(Object.entries(FALLBACK_PROFILE_ALIASES));
+
+  const INTERSTAGE_IO_SHORTHAND_MAP = new Map([
+    ['vec2f', 'vec2<f32>'],
+    ['vec3f', 'vec3<f32>'],
+    ['vec4f', 'vec4<f32>'],
+    ['vec2h', 'vec2<f16>'],
+    ['vec3h', 'vec3<f16>'],
+    ['vec4h', 'vec4<f16>'],
+    ['vec2i', 'vec2<i32>'],
+    ['vec3i', 'vec3<i32>'],
+    ['vec4i', 'vec4<i32>'],
+    ['vec2u', 'vec2<u32>'],
+    ['vec3u', 'vec3<u32>'],
+    ['vec4u', 'vec4<u32>'],
+  ]);
+
+  const INTERSTAGE_SCALAR_ZERO_MAP = new Map([
+    ['u32', '0u'],
+    ['i32', '0i'],
+    ['f16', '0.0h'],
+    ['f32', '0.0'],
+    ['vec2<f32>', 'vec2<f32>(0.0)'],
+    ['vec3<f32>', 'vec3<f32>(0.0)'],
+    ['vec4<f32>', 'vec4<f32>(0.0)'],
+    ['vec2<f16>', 'vec2<f16>(0.0h)'],
+    ['vec3<f16>', 'vec3<f16>(0.0h)'],
+    ['vec4<f16>', 'vec4<f16>(0.0h)'],
+    ['vec2<i32>', 'vec2<i32>(0i)'],
+    ['vec3<i32>', 'vec3<i32>(0i)'],
+    ['vec4<i32>', 'vec4<i32>(0i)'],
+    ['vec2<u32>', 'vec2<u32>(0u)'],
+    ['vec3<u32>', 'vec3<u32>(0u)'],
+    ['vec4<u32>', 'vec4<u32>(0u)'],
+  ]);
+
+  const interstageFallbackVsCache = new Map();
+
+  function resetFallbackCaches() {
+    interstageFallbackVsCache.clear();
+  }
+
+  function normalizeScalarZeroHelper(typeStr) {
+    if (typeof typeStr === 'string') {
+      const direct = INTERSTAGE_SCALAR_ZERO_MAP.get(typeStr);
+      if (direct !== undefined) return direct;
+    }
+    const t = String(typeStr || 'vec4<f32>').trim();
+    const mapped = INTERSTAGE_SCALAR_ZERO_MAP.get(t);
+    if (mapped !== undefined) return mapped;
+    const vm = RE_VEC_IO_TYPE.exec(t);
+    if (vm) {
+      const sc = vm[2];
+      const z = sc === 'u32' ? '0u' : sc === 'i32' ? '0i' : sc === 'f16' ? '0.0h' : '0.0';
+      return `vec${vm[1]}<${sc}>(${z})`;
+    }
+    return 'vec4<f32>(0.0)';
+  }
+
+  function normalizeIoTypeHelper(rawType) {
+    if (typeof rawType !== 'string') return 'vec4<f32>';
+    if (INTERSTAGE_SCALAR_ZERO_MAP.has(rawType)) return rawType;
+    const shortDirect = INTERSTAGE_IO_SHORTHAND_MAP.get(rawType);
+    if (shortDirect !== undefined) return shortDirect;
+    const t = rawType.trim();
+    if (INTERSTAGE_SCALAR_ZERO_MAP.has(t)) return t;
+    const shortTrimmed = INTERSTAGE_IO_SHORTHAND_MAP.get(t);
+    if (shortTrimmed !== undefined) return shortTrimmed;
+    if (RE_SCALAR_IO_TYPE.test(t)) return t;
+    const vm = RE_VEC_IO_TYPE.exec(t);
+    if (vm) {
+      return `vec${vm[1]}<${vm[2]}>`;
+    }
+    return 'vec4<f32>';
+  }
+
+  function isIntegerIoTypeHelper(canonicalType) {
+    return (
+      canonicalType === 'u32' ||
+      canonicalType === 'i32' ||
+      canonicalType.includes('<u32>') ||
+      canonicalType.includes('<i32>')
+    );
+  }
+
+  function normalizeInterpAttrHelper(rawInterp, canonicalType) {
+    if (typeof rawInterp === 'string' && rawInterp.length > 0) {
+      if (rawInterp === '@interpolate(flat)' || rawInterp === 'flat') {
+        return '@interpolate(flat)';
+      }
+      if (rawInterp === '@interpolate(linear)' || rawInterp === 'linear') {
+        return '@interpolate(linear)';
+      }
+      const trimmed = rawInterp.trim();
+      if (trimmed.length > 0) {
+        const inner = trimmed.startsWith('@interpolate')
+          ? trimmed.replace(RE_INTERP_PREFIX, '').replace(RE_INTERP_SUFFIX, '')
+          : trimmed;
+        const parts = inner
+          .split(',')
+          .map((p) => p.trim().toLowerCase())
+          .filter((p) => p.length > 0);
+        if (parts.length > 0) {
+          const mode = parts[0];
+          const sampling = parts.length > 1 ? parts[1] : null;
+          if (mode === 'perspective' && (!sampling || sampling === 'center') && !isIntegerIoTypeHelper(canonicalType)) {
+            return null;
+          }
+          if (mode === 'linear' && (!sampling || sampling === 'center')) {
+            return '@interpolate(linear)';
+          }
+          return sampling ? `@interpolate(${mode}, ${sampling})` : `@interpolate(${mode})`;
+        }
+      }
+    }
+    if (isIntegerIoTypeHelper(canonicalType)) {
+      return '@interpolate(flat)';
+    }
+    return null;
+  }
+
   /**
    * Normalize a built-in fallback profile name or alias to a canonical profile key.
    * Unknown or omitted values safely resolve to `'default'`.
@@ -346,20 +553,19 @@
    * @returns {'default' | 'fullscreen_triangle_cbv' | 'textured_quad_24b' | 'splash_rect_24b'}
    */
   function normalizeFallbackProfile(profile) {
-    if (typeof profile !== 'string') {
+    if (typeof profile !== 'string' || profile.length === 0) {
       return 'default';
     }
-    if (Object.prototype.hasOwnProperty.call(BUILTIN_FALLBACK_PROFILES, profile)) {
-      return profile;
+    const direct = FALLBACK_PROFILE_ALIAS_MAP.get(profile);
+    if (direct !== undefined) {
+      return direct;
     }
     const key = profile.trim().toLowerCase();
     if (key.length === 0) {
       return 'default';
     }
-    if (Object.prototype.hasOwnProperty.call(FALLBACK_PROFILE_ALIASES, key)) {
-      return FALLBACK_PROFILE_ALIASES[key];
-    }
-    return 'default';
+    const mapped = FALLBACK_PROFILE_ALIAS_MAP.get(key);
+    return mapped !== undefined ? mapped : 'default';
   }
 
   /**
@@ -380,92 +586,13 @@
   function buildInterstageFallbackVertexWgsl(options = {}) {
     const opts = options && typeof options === 'object' ? options : {};
     const entryPoint =
-      typeof opts.entryPoint === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(opts.entryPoint)
+      typeof opts.entryPoint === 'string' && RE_VALID_IDENT.test(opts.entryPoint)
         ? opts.entryPoint
         : 'vs_main';
 
     const byLocation = new Map();
 
-    const normalizeScalarZero = (typeStr) => {
-      const t = String(typeStr || 'vec4<f32>').trim();
-      if (t === 'u32') return '0u';
-      if (t === 'i32') return '0i';
-      if (t === 'f16') return '0.0h';
-      if (t === 'f32') return '0.0';
-      const vm = /^vec([234])\s*<\s*(f32|f16|i32|u32)\s*>$/.exec(t);
-      if (vm) {
-        const sc = vm[2];
-        const z = sc === 'u32' ? '0u' : sc === 'i32' ? '0i' : sc === 'f16' ? '0.0h' : '0.0';
-        return `vec${vm[1]}<${sc}>(${z})`;
-      }
-      return 'vec4<f32>(0.0)';
-    };
-
-    const normalizeIoType = (rawType) => {
-      if (typeof rawType !== 'string') return 'vec4<f32>';
-      const t = rawType.trim();
-      const shorthand = {
-        vec2f: 'vec2<f32>',
-        vec3f: 'vec3<f32>',
-        vec4f: 'vec4<f32>',
-        vec2h: 'vec2<f16>',
-        vec3h: 'vec3<f16>',
-        vec4h: 'vec4<f16>',
-        vec2i: 'vec2<i32>',
-        vec3i: 'vec3<i32>',
-        vec4i: 'vec4<i32>',
-        vec2u: 'vec2<u32>',
-        vec3u: 'vec3<u32>',
-        vec4u: 'vec4<u32>',
-      };
-      if (Object.prototype.hasOwnProperty.call(shorthand, t)) {
-        return shorthand[t];
-      }
-      if (/^(?:f32|f16|i32|u32)$/.test(t)) {
-        return t;
-      }
-      const vm = /^vec([234])\s*<\s*(f32|f16|i32|u32)\s*>$/.exec(t);
-      if (vm) {
-        return `vec${vm[1]}<${vm[2]}>`;
-      }
-      return 'vec4<f32>';
-    };
-
-    const isIntegerType = (canonicalType) =>
-      canonicalType === 'u32' ||
-      canonicalType === 'i32' ||
-      canonicalType.includes('<u32>') ||
-      canonicalType.includes('<i32>');
-
-    const normalizeInterpAttr = (rawInterp, canonicalType) => {
-      if (typeof rawInterp === 'string' && rawInterp.trim().length > 0) {
-        const trimmed = rawInterp.trim();
-        const inner = trimmed.startsWith('@interpolate')
-          ? trimmed.replace(/^@interpolate\s*\(\s*/, '').replace(/\s*\)$/, '')
-          : trimmed;
-        const parts = inner
-          .split(',')
-          .map((p) => p.trim().toLowerCase())
-          .filter((p) => p.length > 0);
-        if (parts.length > 0) {
-          const mode = parts[0];
-          const sampling = parts.length > 1 ? parts[1] : null;
-          if (mode === 'perspective' && (!sampling || sampling === 'center') && !isIntegerType(canonicalType)) {
-            return null;
-          }
-          if (mode === 'linear' && (!sampling || sampling === 'center')) {
-            return '@interpolate(linear)';
-          }
-          return sampling ? `@interpolate(${mode}, ${sampling})` : `@interpolate(${mode})`;
-        }
-      }
-      if (isIntegerType(canonicalType)) {
-        return '@interpolate(flat)';
-      }
-      return null;
-    };
-
-    if (typeof opts.psWgsl === 'string' && opts.psWgsl.length > 0) {
+    if (typeof opts.psWgsl === 'string' && opts.psWgsl.length > 0 && opts.psWgsl.indexOf('@location') !== -1) {
       // Use PlayGta6PipelineCache.parseInterstageInterface when loaded, else lightweight regex scan.
       const cacheApi =
         typeof globalThis !== 'undefined' && globalThis.PlayGta6PipelineCache
@@ -476,8 +603,8 @@
         if (psIface && psIface.locations) {
           for (const [loc, info] of psIface.locations.entries()) {
             if (!Number.isInteger(loc) || loc < 0 || loc > 15) continue;
-            const cType = normalizeIoType(info.typeInfo ? info.typeInfo.canonical : info.rawType);
-            const iAttr = normalizeInterpAttr(
+            const cType = normalizeIoTypeHelper(info.typeInfo ? info.typeInfo.canonical : info.rawType);
+            const iAttr = normalizeInterpAttrHelper(
               info.interpolate && info.interpolate.wgslAttr ? info.interpolate.wgslAttr : null,
               cType
             );
@@ -487,26 +614,22 @@
       } else {
         // Lightweight standalone scanner (when PlayGta6PipelineCache is not loaded):
         // strip comments and any fragment output struct named by `@fragment fn ... -> <OutStruct>`.
-        const noComments = opts.psWgsl
-          .replace(/\/\*[\s\S]*?\*\//g, ' ')
-          .replace(/\/\/[^\r\n]*/g, ' ');
+        const hasComments = opts.psWgsl.indexOf('//') !== -1 || opts.psWgsl.indexOf('/*') !== -1;
+        const noComments = hasComments
+          ? opts.psWgsl.replace(RE_BLOCK_COMMENT, ' ').replace(RE_LINE_COMMENT, ' ')
+          : opts.psWgsl;
         let psScanSrc = noComments;
-        const fragRetStructMatch =
-          /@fragment\b[\s\S]*?\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)\s*\{/.exec(
-            noComments
-          );
+        const fragRetStructMatch = RE_FRAG_RET_STRUCT.exec(noComments);
         if (fragRetStructMatch) {
-          const outStructRe = new RegExp(`\\bstruct\\s+${fragRetStructMatch[1]}\\s*\\{[^}]*\\}`, 'g');
-          psScanSrc = psScanSrc.replace(outStructRe, '');
+          psScanSrc = stripStructDeclByName(noComments, fragRetStructMatch[1]);
         }
-        const declRe =
-          /(?:@interpolate\s*\(([^)]+)\)\s*)?@location\s*\(\s*(\d+)u?\s*\)(?:\s*@interpolate\s*\(([^)]+)\))?\s+[A-Za-z_][A-Za-z0-9_]*\s*:\s*(vec[234]\s*<\s*(?:f32|f16|i32|u32)\s*>|vec[234][fhiu]|f32|f16|i32|u32)/g;
+        RE_STANDALONE_LOC_DECL.lastIndex = 0;
         let m;
-        while ((m = declRe.exec(psScanSrc)) !== null) {
+        while ((m = RE_STANDALONE_LOC_DECL.exec(psScanSrc)) !== null) {
           const loc = Number(m[2]);
           if (!Number.isInteger(loc) || loc < 0 || loc > 15) continue;
-          const cType = normalizeIoType(m[4]);
-          const iAttr = normalizeInterpAttr(m[1] || m[3] || null, cType);
+          const cType = normalizeIoTypeHelper(m[4]);
+          const iAttr = normalizeInterpAttrHelper(m[1] || m[3] || null, cType);
           if (!byLocation.has(loc)) {
             byLocation.set(loc, { location: loc, type: cType, interpolateAttr: iAttr });
           }
@@ -520,8 +643,8 @@
         if (!spec || typeof spec !== 'object') continue;
         const loc = spec.location;
         if (!Number.isInteger(loc) || loc < 0 || loc > 15) continue;
-        const cType = normalizeIoType(spec.type);
-        const iAttr = normalizeInterpAttr(spec.interpolate, cType);
+        const cType = normalizeIoTypeHelper(spec.type);
+        const iAttr = normalizeInterpAttrHelper(spec.interpolate, cType);
         byLocation.set(loc, { location: loc, type: cType, interpolateAttr: iAttr });
       }
     }
@@ -542,6 +665,19 @@
     }
 
     const sortedLocs = Array.from(byLocation.values()).sort((a, b) => a.location - b.location);
+    let sigKey = entryPoint;
+    for (let i = 0; i < sortedLocs.length; i += 1) {
+      const entry = sortedLocs[i];
+      sigKey += `|${entry.location}:${entry.type}:${entry.interpolateAttr || ''}`;
+    }
+
+    const cachedWgsl = interstageFallbackVsCache.get(sigKey);
+    if (cachedWgsl !== undefined) {
+      interstageFallbackVsCache.delete(sigKey);
+      interstageFallbackVsCache.set(sigKey, cachedWgsl);
+      return cachedWgsl;
+    }
+
     const structFields = ['    @builtin(position) position: vec4<f32>,'];
     const assignLines = [];
     for (let i = 0; i < sortedLocs.length; i += 1) {
@@ -551,10 +687,10 @@
         ? `@location(${entry.location}) ${entry.interpolateAttr}`
         : `@location(${entry.location})`;
       structFields.push(`    ${attrPart} ${fieldName}: ${entry.type},`);
-      assignLines.push(`    out.${fieldName} = ${normalizeScalarZero(entry.type)};`);
+      assignLines.push(`    out.${fieldName} = ${normalizeScalarZeroHelper(entry.type)};`);
     }
 
-    return [
+    const built = [
       'struct VsOut {',
       ...structFields,
       '};',
@@ -574,6 +710,15 @@
       '}',
       '',
     ].join('\n');
+
+    if (interstageFallbackVsCache.size >= MAX_INTERSTAGE_FALLBACK_VS_CACHE) {
+      const oldestKey = interstageFallbackVsCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        interstageFallbackVsCache.delete(oldestKey);
+      }
+    }
+    interstageFallbackVsCache.set(sigKey, built);
+    return built;
   }
 
   /**
@@ -627,13 +772,17 @@
     }
 
     if (typeof hash === 'string') {
-      const trimmed = hash.trim();
-      const rawHex =
-        trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-      if (!/^[0-9a-fA-F]{1,16}$/.test(rawHex)) {
-        throw new RangeError(`Invalid hex shader hash: ${JSON.stringify(hash)}`);
+      if (RE_HEX_0X_U64.test(hash)) {
+        return BigInt(hash);
       }
-      return BigInt(`0x${rawHex}`);
+      const trimmed = hash.trim();
+      if (RE_HEX_0X_U64.test(trimmed)) {
+        return BigInt(trimmed);
+      }
+      if (RE_HEX_U64.test(trimmed)) {
+        return BigInt(`0x${trimmed}`);
+      }
+      throw new RangeError(`Invalid hex shader hash: ${JSON.stringify(hash)}`);
     }
 
     throw new TypeError('Shader hash must be a BigInt, hex string, or non-negative safe integer');
@@ -665,9 +814,14 @@
       throw new RangeError(`Invalid shader stage code: ${stage}`);
     }
     if (typeof stage === 'string') {
+      const direct = STAGE_NAME_MAP.get(stage);
+      if (direct !== undefined) {
+        return direct;
+      }
       const lower = stage.trim().toLowerCase();
-      if (Object.prototype.hasOwnProperty.call(STAGE_NAME_TO_CODE, lower)) {
-        return STAGE_NAMES[STAGE_NAME_TO_CODE[lower]];
+      const mapped = STAGE_NAME_MAP.get(lower);
+      if (mapped !== undefined) {
+        return mapped;
       }
       throw new RangeError(`Invalid shader stage name: ${JSON.stringify(stage)}`);
     }
@@ -720,20 +874,22 @@
    * @returns {'not_in_pack' | 'reflection_failed' | 'compile_failed' | 'other'}
    */
   function normalizeMissingReason(reason) {
-    if (typeof reason !== 'string') {
+    if (typeof reason !== 'string' || reason.length === 0) {
       return MISSING_SHADER_REASONS.OTHER;
+    }
+    const direct = MISSING_REASON_ALIAS_MAP.get(reason);
+    if (direct !== undefined) {
+      return direct;
     }
     const key = reason
       .trim()
       .toLowerCase()
-      .replace(/[\s-]+/g, '_');
+      .replace(RE_REASON_SEP, '_');
     if (key.length === 0) {
       return MISSING_SHADER_REASONS.OTHER;
     }
-    if (Object.prototype.hasOwnProperty.call(MISSING_SHADER_REASON_ALIASES, key)) {
-      return MISSING_SHADER_REASON_ALIASES[key];
-    }
-    return MISSING_SHADER_REASONS.OTHER;
+    const mapped = MISSING_REASON_ALIAS_MAP.get(key);
+    return mapped !== undefined ? mapped : MISSING_SHADER_REASONS.OTHER;
   }
 
   /**
@@ -745,13 +901,16 @@
    * @returns {string}
    */
   function sanitizeCompileFailureReason(reason) {
-    if (typeof reason !== 'string') {
+    if (typeof reason !== 'string' || reason.length === 0) {
       return MISSING_SHADER_REASONS.COMPILE_FAILED;
+    }
+    if (SAFE_REASON_TOKEN_REGEX.test(reason)) {
+      return reason;
     }
     const normalized = reason
       .trim()
       .toLowerCase()
-      .replace(/[\s-]+/g, '_');
+      .replace(RE_REASON_SEP, '_');
     if (normalized.length === 0) {
       return MISSING_SHADER_REASONS.COMPILE_FAILED;
     }
@@ -1009,13 +1168,32 @@
   }
 
   function lookupPackSourceWithKey(packLoader, key) {
-    return (
-      tryCallPackMethod(packLoader, packLoader.getWgsl, key) ||
-      tryCallPackMethod(packLoader, packLoader.getSource, key) ||
-      tryCallPackMethod(packLoader, packLoader.getShaderSource, key) ||
-      tryCallPackMethod(packLoader, packLoader.lookup, key) ||
-      tryCallPackMethod(packLoader, packLoader.get, key)
-    );
+    let fn = packLoader.getWgsl;
+    if (typeof fn === 'function') {
+      const r = tryCallPackMethod(packLoader, fn, key);
+      if (r) return r;
+    }
+    fn = packLoader.getSource;
+    if (typeof fn === 'function') {
+      const r = tryCallPackMethod(packLoader, fn, key);
+      if (r) return r;
+    }
+    fn = packLoader.getShaderSource;
+    if (typeof fn === 'function') {
+      const r = tryCallPackMethod(packLoader, fn, key);
+      if (r) return r;
+    }
+    fn = packLoader.lookup;
+    if (typeof fn === 'function') {
+      const r = tryCallPackMethod(packLoader, fn, key);
+      if (r) return r;
+    }
+    fn = packLoader.get;
+    if (typeof fn === 'function') {
+      const r = tryCallPackMethod(packLoader, fn, key);
+      if (r) return r;
+    }
+    return undefined;
   }
 
   function unwrapPackResult(raw) {
@@ -1023,10 +1201,10 @@
       return undefined;
     }
     if (typeof raw === 'string') {
-      return raw.trim().length > 0 ? { wgsl: raw, entryPoint: null } : undefined;
+      return raw.length > 0 && hasNonWhitespace(raw) ? { wgsl: raw, entryPoint: null } : undefined;
     }
     if (typeof raw === 'object') {
-      if (typeof raw.wgsl === 'string' && raw.wgsl.trim().length > 0) {
+      if (typeof raw.wgsl === 'string' && raw.wgsl.length > 0 && hasNonWhitespace(raw.wgsl)) {
         return {
           wgsl: raw.wgsl,
           entryPoint:
@@ -1037,10 +1215,10 @@
                 : null,
         };
       }
-      if (typeof raw.source === 'string' && raw.source.trim().length > 0) {
+      if (typeof raw.source === 'string' && raw.source.length > 0 && hasNonWhitespace(raw.source)) {
         return { wgsl: raw.source, entryPoint: null };
       }
-      if (typeof raw.code === 'string' && raw.code.trim().length > 0) {
+      if (typeof raw.code === 'string' && raw.code.length > 0 && hasNonWhitespace(raw.code)) {
         return { wgsl: raw.code, entryPoint: null };
       }
     }
@@ -1185,6 +1363,10 @@
         opts.fallbackHashes && typeof opts.fallbackHashes === 'object'
           ? { ...opts.fallbackHashes }
           : {};
+      this._cachedFallbackBigInt = [null, null, null, null];
+      this._cachedFallbackHex = [null, null, null, null];
+      this._hasAnyFallbackHash = false;
+      this._rebuildFallbackHashCache();
 
       let maxTracked = DEFAULT_MAX_TRACKED_MISSING_HASHES;
       let hasExplicitLegacyCap = false;
@@ -1912,22 +2094,48 @@
       }
     }
 
-    _isConfiguredFallbackHash(hashBigInt) {
-      const stages = ['vertex', 'fragment', 'compute'];
-      for (let i = 0; i < stages.length; i += 1) {
+    _rebuildFallbackHashCache() {
+      this._hasAnyFallbackHash = false;
+      for (let s = 1; s <= 3; s += 1) {
+        const stageName = STAGE_NAMES[s];
         try {
-          const fb = resolveFallbackHashForStage(this._fallbackHashes, stages[i]);
-          if (fb !== null && fb === hashBigInt) {
-            return true;
+          const parsed = resolveFallbackHashForStage(this._fallbackHashes, stageName);
+          this._cachedFallbackBigInt[s] = parsed;
+          this._cachedFallbackHex[s] = parsed !== null ? formatShaderHash(parsed) : null;
+          if (parsed !== null) {
+            this._hasAnyFallbackHash = true;
           }
         } catch (_err) {
-          // Ignore malformed fallback hash entry during predicate check.
+          // Keep invalid fallback hash deferred until stage resolution throws cleanly if ever used.
+          this._cachedFallbackBigInt[s] = undefined;
+          this._cachedFallbackHex[s] = null;
         }
       }
-      return false;
+    }
+
+    _getCachedFallbackForStage(stageCode, stageName) {
+      const cached = this._cachedFallbackBigInt[stageCode];
+      if (cached === undefined) {
+        return resolveFallbackHashForStage(this._fallbackHashes, stageName);
+      }
+      return cached;
+    }
+
+    _isConfiguredFallbackHash(hashBigInt) {
+      if (!this._hasAnyFallbackHash) {
+        return false;
+      }
+      return (
+        this._cachedFallbackBigInt[1] === hashBigInt ||
+        this._cachedFallbackBigInt[2] === hashBigInt ||
+        this._cachedFallbackBigInt[3] === hashBigInt
+      );
     }
 
     _lookupRealShader(hashHex, stageName) {
+      if (this._realShaders.size === 0) {
+        return null;
+      }
       const exact = this._realShaders.get(`${hashHex}|${stageName}`);
       if (exact) {
         return exact;
@@ -2004,13 +2212,13 @@
       let label = null;
 
       if (typeof meta === 'string') {
-        if (meta.trim().length > 0) {
+        if (meta.length > 0 && hasNonWhitespace(meta)) {
           wgsl = meta;
         }
       } else if (meta && typeof meta === 'object') {
-        if (typeof meta.wgsl === 'string' && meta.wgsl.trim().length > 0) {
+        if (typeof meta.wgsl === 'string' && meta.wgsl.length > 0 && hasNonWhitespace(meta.wgsl)) {
           wgsl = meta.wgsl;
-        } else if (typeof meta.code === 'string' && meta.code.trim().length > 0) {
+        } else if (typeof meta.code === 'string' && meta.code.length > 0 && hasNonWhitespace(meta.code)) {
           wgsl = meta.code;
         }
         if (typeof meta.entryPoint === 'string' && meta.entryPoint.length > 0) {
@@ -2117,21 +2325,26 @@
       const hashBigInt = normalizeShaderHash(hash);
       const hashHex = formatShaderHash(hashBigInt);
 
-      if (stage === undefined || stage === null || stage === '*') {
-        if (this._realShaders.has(`${hashHex}|*`)) {
-          return true;
-        }
-        const prefix = `${hashHex}|`;
-        for (const key of this._realShaders.keys()) {
-          if (key.startsWith(prefix)) {
+      if (this._realShaders.size > 0) {
+        if (stage === undefined || stage === null || stage === '*') {
+          if (this._realShaders.has(`${hashHex}|*`)) {
+            return true;
+          }
+          const prefix = `${hashHex}|`;
+          for (const key of this._realShaders.keys()) {
+            if (key.startsWith(prefix)) {
+              return true;
+            }
+          }
+        } else {
+          const stageName = normalizeStage(stage);
+          if (this._lookupRealShader(hashHex, stageName) !== null) {
             return true;
           }
         }
-      } else {
-        const stageName = normalizeStage(stage);
-        if (this._lookupRealShader(hashHex, stageName) !== null) {
-          return true;
-        }
+      } else if (stage !== undefined && stage !== null && stage !== '*') {
+        // Still validate stage argument even when no real shaders are registered.
+        normalizeStage(stage);
       }
 
       if (!this._isConfiguredFallbackHash(hashBigInt)) {
@@ -2257,6 +2470,7 @@
     setFallbackHashes(fallbackHashes) {
       this._fallbackHashes =
         fallbackHashes && typeof fallbackHashes === 'object' ? { ...fallbackHashes } : {};
+      this._rebuildFallbackHashCache();
       this.invalidateCache();
     }
 
@@ -2456,9 +2670,9 @@
             : MISSING_SHADER_REASONS.COMPILE_FAILED;
         this._recordCategorizedMissingRow(requestedHex, stageName, failReason, nowMs);
 
-        const fallbackHash = resolveFallbackHashForStage(this._fallbackHashes, stageName);
+        const fallbackHash = this._getCachedFallbackForStage(stageCode, stageName);
         if (fallbackHash !== null && !this._compileFailures.has(fallbackHash)) {
-          const resolvedHex = formatShaderHash(fallbackHash);
+          const resolvedHex = this._cachedFallbackHex[stageCode] || formatShaderHash(fallbackHash);
           const fallbackHit = lookupPackSource(this._packLoader, fallbackHash, resolvedHex);
           if (fallbackHit) {
             this._stats.fallbackHits += 1;
@@ -2648,9 +2862,9 @@
 
       const canCacheMiss = !hasSpecialOpts && !pendingRanged;
 
-      const fallbackHash = resolveFallbackHashForStage(this._fallbackHashes, stageName);
+      const fallbackHash = this._getCachedFallbackForStage(stageCode, stageName);
       if (fallbackHash !== null && !this._compileFailures.has(fallbackHash)) {
-        const resolvedHex = formatShaderHash(fallbackHash);
+        const resolvedHex = this._cachedFallbackHex[stageCode] || formatShaderHash(fallbackHash);
         const fallbackHit = lookupPackSource(this._packLoader, fallbackHash, resolvedHex);
         if (fallbackHit) {
           if (!pendingRanged) {
@@ -3465,6 +3679,9 @@
       this._categorizedTotals.byReason = createEmptyReasonCounts();
       this._categorizedTotals.byStage = createEmptyStageCounts();
       this._summaryVersion += 1;
+      this._summaryCache.clear();
+      this._summaryUniqueCountsCache = null;
+      this._summaryCacheVersion = this._summaryVersion;
     }
 
     /**
@@ -3488,6 +3705,9 @@
       this._blockedOverrideCount = 0;
       this._blockedOverflowCount = 0;
       this._summaryVersion += 1;
+      this._summaryCache.clear();
+      this._summaryUniqueCountsCache = null;
+      this._summaryCacheVersion = this._summaryVersion;
 
       if (this._compileFailures.size > 0) {
         this._compileFailures.clear();
@@ -3503,6 +3723,26 @@
      */
     resetStats() {
       this.reset();
+    }
+
+    /**
+     * Idempotently clears all caches, telemetry, real-shader registrations, and
+     * external pack/fallback references on worker shutdown or device teardown.
+     */
+    destroy() {
+      this.reset();
+      this._clearResolveCache();
+      this._realShaders.clear();
+      this._packLoader = null;
+      this._fallbackHashes = {};
+      this._cachedFallbackBigInt[1] = null;
+      this._cachedFallbackBigInt[2] = null;
+      this._cachedFallbackBigInt[3] = null;
+      this._cachedFallbackHex[1] = null;
+      this._cachedFallbackHex[2] = null;
+      this._cachedFallbackHex[3] = null;
+      this._hasAnyFallbackHash = false;
+      this._capturePackStamp();
     }
   }
 
@@ -3533,6 +3773,7 @@
     selectDeterministicFallbackProfile,
     getBuiltInFallbackProfiles,
     buildInterstageFallbackVertexWgsl,
+    resetFallbackCaches,
     ShaderFallbackRouter,
   });
 
