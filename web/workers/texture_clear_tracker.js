@@ -1,0 +1,1032 @@
+'use strict';
+
+// Texture clean/dirty state & deferred pending-clear coverage tracker (#2530 + clear_model.h parity).
+// Zero external dependencies; UMD export for classic Web Workers
+// (importScripts + globalThis.PlayGta6TextureClearTracker) and Node.js CommonJS (module.exports).
+//
+// Tracks which textures may contain non-zero texels since creation or last zero-clear:
+//   - Freshly created WebGPU textures are spec-guaranteed zero-initialized.
+//   - Textures without RENDER_ATTACHMENT or STORAGE_BINDING usage that have not been written by
+//     WriteTexture / detile (DIRTY_BY.CPU_WRITE) or CopyTexture (DIRTY_BY.COPY_DST) skip redundant
+//     ClearTexture completely (`clearSkippedClean` / `clearBytesSkipped`).
+//   - Textures with RENDER_ATTACHMENT or STORAGE_BINDING usage are GPU-writable and never provably
+//     clean (`DIRTY_BY.GPU_WRITABLE`).
+//   - Deferred pending clears track per-subresource written coverage (matching
+//     runtime/gpu/native_exec/clear_model.h) so a full-subresource WriteTexture elides the pending
+//     clear on that subresource (or the entire texture) with zero GPU clear work.
+
+(function (root) {
+  const ZERO_COPY_ROW_ALIGN = 256;
+  const DEFAULT_ZERO_BUFFER_BYTES = 4 * 1024 * 1024;
+
+  // WebGPU GPUTextureUsage flags matching runtime/abi/playgta6_abi.h & WebGPU spec.
+  const TEXTURE_USAGE_RENDER_ATTACHMENT = 0x10;
+  const TEXTURE_USAGE_STORAGE_BINDING = 0x08;
+
+  const DIRTY_BY = Object.freeze({
+    NONE: 0,
+    CPU_WRITE: 1,
+    COPY_DST: 2,
+    GPU_WRITABLE: 4,
+  });
+
+  // Result codes returned by noteWrite / noteWriteArgs (zero-alloc numeric return path).
+  const WRITE_CLEAR_ACTION = Object.freeze({
+    NO_PENDING: 0,
+    ELIDED_PARTIAL: 1,
+    ELIDED_ALL: 2,
+    NEEDS_FLUSH: 3,
+  });
+
+  function mipLevelDim(base, mip) {
+    return mip >= 32 ? 1 : Math.max(1, base >>> mip);
+  }
+
+  function roundUp(value, align) {
+    if (align <= 1) return value;
+    return Math.ceil(value / align) * align;
+  }
+
+  function isGpuWritableUsage(usage) {
+    if (typeof usage !== 'number' || !Number.isFinite(usage)) {
+      return false;
+    }
+    return (usage & (TEXTURE_USAGE_RENDER_ATTACHMENT | TEXTURE_USAGE_STORAGE_BINDING)) !== 0;
+  }
+
+  function normalizeDimension(dimension) {
+    if (dimension === 2 || dimension === '3d' || dimension === '3D') {
+      return '3d';
+    }
+    if (dimension === 0 || dimension === '1d' || dimension === '1D') {
+      return '1d';
+    }
+    return '2d';
+  }
+
+  /**
+   * Per-texture deferred clear coverage model mirroring `runtime/gpu/native_exec/clear_model.h`.
+   */
+  class PendingTextureClear {
+    /**
+     * @param {{
+     *   width?: number,
+     *   height?: number,
+     *   depthOrArrayLayers?: number,
+     *   mipLevelCount?: number,
+     *   dimension?: string | number,
+     *   blockW?: number,
+     *   blockH?: number,
+     *   blockBytes?: number,
+     *   info?: object | null,
+     * }} [geometry]
+     */
+    constructor(geometry = null) {
+      this.width = 1;
+      this.height = 1;
+      this.depthOrArrayLayers = 1;
+      this.mipLevelCount = 1;
+      this.dimension = '2d';
+      this.blockW = 1;
+      this.blockH = 1;
+      this.blockBytes = 4;
+      this.info = null;
+      this._covered = new Uint32Array(1);
+      if (geometry && typeof geometry === 'object') {
+        this.reset(geometry);
+      }
+    }
+
+    reset(geometry) {
+      const g = geometry && typeof geometry === 'object' ? geometry : {};
+      this.dimension = normalizeDimension(g.dimension);
+      const is1D = this.dimension === '1d';
+      this.width = Math.max(1, Math.floor(Number(g.width) || 1));
+      this.height = is1D ? 1 : Math.max(1, Math.floor(Number(g.height) || 1));
+      this.depthOrArrayLayers = is1D
+        ? 1
+        : Math.max(1, Math.floor(Number(g.depthOrArrayLayers) || 1));
+      this.mipLevelCount = is1D ? 1 : Math.max(1, Math.floor(Number(g.mipLevelCount) || 1));
+      this.blockW = Math.max(1, Math.floor(Number(g.blockW) || 1));
+      this.blockH = Math.max(1, Math.floor(Number(g.blockH) || 1));
+      this.blockBytes = Math.max(1, Math.floor(Number(g.blockBytes) || 4));
+      this.info = g.info || null;
+
+      const count = this.subresourceCount();
+      if (this._covered.length !== count) {
+        this._covered = new Uint32Array(count);
+      } else {
+        this._covered.fill(0);
+      }
+      return this;
+    }
+
+    is3D() {
+      return this.dimension === '3d';
+    }
+
+    subresourceCount() {
+      return this.is3D() ? this.mipLevelCount : this.mipLevelCount * this.depthOrArrayLayers;
+    }
+
+    mipWidth(mip) {
+      return roundUp(mipLevelDim(this.width, mip), this.blockW);
+    }
+
+    mipHeight(mip) {
+      return this.dimension === '1d' ? 1 : roundUp(mipLevelDim(this.height, mip), this.blockH);
+    }
+
+    mipDepth(mip) {
+      return this.is3D() ? mipLevelDim(this.depthOrArrayLayers, mip) : this.depthOrArrayLayers;
+    }
+
+    _extentOf(idx) {
+      if (this.is3D()) {
+        return this.mipDepth(idx);
+      }
+      return this.mipHeight(Math.floor(idx / this.depthOrArrayLayers));
+    }
+
+    /**
+     * True while at least one subresource still requires zeroing.
+     */
+    isPending() {
+      const cov = this._covered;
+      for (let i = 0; i < cov.length; i += 1) {
+        if (cov[i] < this._extentOf(i)) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    pendingSubresources() {
+      const cov = this._covered;
+      let n = 0;
+      for (let i = 0; i < cov.length; i += 1) {
+        if (cov[i] < this._extentOf(i)) {
+          n += 1;
+        }
+      }
+      return n;
+    }
+
+    /**
+     * Record a write about to land on this texture.
+     * Mirrors `PendingClear::note_write` in `clear_model.h`:
+     * - Returns `true` when the write extends covered prefixes (or sits inside an already-covered
+     *   prefix) so the pending clear will NOT overwrite it.
+     * - Returns `false` when the write overlaps a still-pending region it cannot cover, meaning the
+     *   caller must flush pending clears BEFORE executing this write.
+     *
+     * When `fullSubresourceOnly` is `true`, only writes covering the complete subresource extent
+     * (full width + full height for 2D/1D, or full width + full height + full depth for 3D) elide
+     * the pending clear; partial writes return `false` so the clear flushes first.
+     *
+     * @param {number} mip
+     * @param {number} ox
+     * @param {number} oy
+     * @param {number} oz
+     * @param {number} w
+     * @param {number} h
+     * @param {number} d
+     * @param {boolean} [fullSubresourceOnly=false]
+     * @returns {boolean}
+     */
+    noteWrite(mip, ox, oy, oz, w, h, d, fullSubresourceOnly = false) {
+      if (mip >= this.mipLevelCount || mip < 0 || w <= 0 || h <= 0 || d <= 0) {
+        return true;
+      }
+      const mw = this.mipWidth(mip);
+      const mh = this.mipHeight(mip);
+      const md = this.mipDepth(mip);
+      const fullWidth = ox === 0 && w >= mw;
+
+      if (this.is3D()) {
+        const cov = this._covered[mip];
+        if (cov >= md) {
+          return true;
+        }
+        const end = oz + d;
+        const fullSlice = fullWidth && oy === 0 && h >= mh;
+        if (fullSubresourceOnly) {
+          if (fullSlice && oz === 0 && end >= md) {
+            this._covered[mip] = md;
+            return true;
+          }
+          return false;
+        }
+        if (fullSlice && oz <= cov) {
+          this._covered[mip] = Math.min(md, Math.max(cov, end));
+          return true;
+        }
+        return end <= cov;
+      }
+
+      const layers = this.depthOrArrayLayers;
+      const last = Math.min(layers, oz + d);
+      if (fullSubresourceOnly) {
+        const full2D = fullWidth && oy === 0 && h >= mh;
+        if (!full2D) {
+          // If every targeted layer is already completely covered, no flush needed.
+          for (let layer = oz; layer < last; layer += 1) {
+            if (this._covered[mip * layers + layer] < mh) {
+              return false;
+            }
+          }
+          return true;
+        }
+        for (let layer = oz; layer < last; layer += 1) {
+          this._covered[mip * layers + layer] = mh;
+        }
+        return true;
+      }
+
+      let ok = true;
+      for (let layer = oz; layer < last; layer += 1) {
+        const idx = mip * layers + layer;
+        const cov = this._covered[idx];
+        if (cov >= mh) {
+          continue;
+        }
+        const end = oy + h;
+        if (fullWidth && oy <= cov) {
+          this._covered[idx] = Math.min(mh, Math.max(cov, end));
+        } else if (end > cov) {
+          ok = false;
+        }
+      }
+      return ok;
+    }
+
+    /**
+     * Plan GPU buffer-to-texture zero copies covering ONLY the still-pending (uncovered) portions.
+     * Matches `PendingClear::zero_copies` in `clear_model.h` and `planClearTextureCopies` output
+     * field names in `wgpu_staging_pool.js`.
+     *
+     * @param {number} [maxZeroBytes=4194304]
+     * @returns {{ copies: Array<object>, maxRequiredBytes: number, widestRow: number }}
+     */
+    planZeroCopies(maxZeroBytes = DEFAULT_ZERO_BUFFER_BYTES) {
+      const cap = Math.max(ZERO_COPY_ROW_ALIGN, Math.floor(Number(maxZeroBytes) || DEFAULT_ZERO_BUFFER_BYTES));
+      const copies = [];
+      let maxRequiredBytes = 0;
+      let widestRow = ZERO_COPY_ROW_ALIGN;
+
+      const emitSlices = (mip, startRow, firstSlice, count, mw, rows, bpr) => {
+        if (rows <= 0 || count <= 0) {
+          return;
+        }
+        const sliceBytes = rows * bpr;
+        if (sliceBytes <= cap) {
+          const per = Math.max(1, Math.min(count, Math.floor(cap / sliceBytes)));
+          for (let s = 0; s < count; s += per) {
+            const n = Math.min(per, count - s);
+            const copyBytes = sliceBytes * n;
+            copies.push({
+              mip,
+              y: startRow * this.blockH,
+              z: firstSlice + s,
+              width: mw,
+              height: rows * this.blockH,
+              depth: n,
+              bytesPerRow: bpr,
+              rowsPerImage: rows,
+              copyBytes,
+            });
+            if (copyBytes > maxRequiredBytes) {
+              maxRequiredBytes = copyBytes;
+            }
+          }
+          return;
+        }
+        const perRows = Math.max(1, Math.floor(cap / bpr));
+        for (let s = 0; s < count; s += 1) {
+          for (let r = 0; r < rows; r += perRows) {
+            const n = Math.min(perRows, rows - r);
+            const copyBytes = n * bpr;
+            copies.push({
+              mip,
+              y: (startRow + r) * this.blockH,
+              z: firstSlice + s,
+              width: mw,
+              height: n * this.blockH,
+              depth: 1,
+              bytesPerRow: bpr,
+              rowsPerImage: n,
+              copyBytes,
+            });
+            if (copyBytes > maxRequiredBytes) {
+              maxRequiredBytes = copyBytes;
+            }
+          }
+        }
+      };
+
+      for (let m = 0; m < this.mipLevelCount; m += 1) {
+        const mw = this.mipWidth(m);
+        const mh = this.mipHeight(m);
+        const bx = Math.ceil(mw / this.blockW);
+        const tightRow = bx * this.blockBytes;
+        const bpr = roundUp(tightRow, ZERO_COPY_ROW_ALIGN);
+        if (bpr > widestRow) {
+          widestRow = bpr;
+        }
+        if (bpr <= 0) {
+          continue;
+        }
+        const effCap = Math.max(cap, bpr);
+        const rowsFull = Math.ceil(mh / this.blockH);
+
+        if (this.is3D()) {
+          const md = this.mipDepth(m);
+          const start = this._covered[m];
+          if (start >= md) {
+            continue;
+          }
+          if (effCap !== cap) {
+            // Single row exceeds nominal cap; emit row-by-row for each remaining slice.
+            for (let s = start; s < md; s += 1) {
+              for (let r = 0; r < rowsFull; r += 1) {
+                copies.push({
+                  mip: m,
+                  y: r * this.blockH,
+                  z: s,
+                  width: mw,
+                  height: this.blockH,
+                  depth: 1,
+                  bytesPerRow: bpr,
+                  rowsPerImage: 1,
+                  copyBytes: bpr,
+                });
+                if (bpr > maxRequiredBytes) {
+                  maxRequiredBytes = bpr;
+                }
+              }
+            }
+          } else {
+            emitSlices(m, 0, start, md - start, mw, rowsFull, bpr);
+          }
+          continue;
+        }
+
+        const layers = this.depthOrArrayLayers;
+        let layer = 0;
+        while (layer < layers) {
+          const cov = this._covered[m * layers + layer];
+          if (cov >= mh) {
+            layer += 1;
+            continue;
+          }
+          if (cov === 0) {
+            let run = 1;
+            while (layer + run < layers && this._covered[m * layers + layer + run] === 0) {
+              run += 1;
+            }
+            if (effCap !== cap) {
+              for (let s = 0; s < run; s += 1) {
+                for (let r = 0; r < rowsFull; r += 1) {
+                  copies.push({
+                    mip: m,
+                    y: r * this.blockH,
+                    z: layer + s,
+                    width: mw,
+                    height: this.blockH,
+                    depth: 1,
+                    bytesPerRow: bpr,
+                    rowsPerImage: 1,
+                    copyBytes: bpr,
+                  });
+                  if (bpr > maxRequiredBytes) {
+                    maxRequiredBytes = bpr;
+                  }
+                }
+              }
+            } else {
+              emitSlices(m, 0, layer, run, mw, rowsFull, bpr);
+            }
+            layer += run;
+            continue;
+          }
+          const startRow = Math.floor(cov / this.blockH);
+          const remainingRows = Math.max(0, rowsFull - startRow);
+          if (effCap !== cap) {
+            for (let r = 0; r < remainingRows; r += 1) {
+              copies.push({
+                mip: m,
+                y: (startRow + r) * this.blockH,
+                z: layer,
+                width: mw,
+                height: this.blockH,
+                depth: 1,
+                bytesPerRow: bpr,
+                rowsPerImage: 1,
+                copyBytes: bpr,
+              });
+              if (bpr > maxRequiredBytes) {
+                maxRequiredBytes = bpr;
+              }
+            }
+          } else {
+            emitSlices(m, startRow, layer, 1, mw, remainingRows, bpr);
+          }
+          layer += 1;
+        }
+      }
+
+      return { copies, maxRequiredBytes, widestRow };
+    }
+
+    totalBytes() {
+      let total = 0;
+      for (let m = 0; m < this.mipLevelCount; m += 1) {
+        const bx = Math.ceil(this.mipWidth(m) / this.blockW);
+        const by = Math.ceil(this.mipHeight(m) / this.blockH);
+        const d = this.mipDepth(m);
+        total += bx * by * this.blockBytes * d;
+      }
+      return total;
+    }
+
+    widestRow() {
+      const bx = Math.ceil(this.mipWidth(0) / this.blockW);
+      return roundUp(bx * this.blockBytes, ZERO_COPY_ROW_ALIGN);
+    }
+  }
+
+  function computeTightTextureBytes(info) {
+    if (!info || typeof info !== 'object') {
+      return 0;
+    }
+    const dim = normalizeDimension(info.dimension);
+    const is1D = dim === '1d';
+    const is3D = dim === '3d';
+    const width = Math.max(1, Math.floor(Number(info.width) || 1));
+    const height = is1D ? 1 : Math.max(1, Math.floor(Number(info.height) || 1));
+    const depthOrLayers = is1D ? 1 : Math.max(1, Math.floor(Number(info.depthOrArrayLayers) || 1));
+    const mips = is1D ? 1 : Math.max(1, Math.floor(Number(info.mipLevelCount) || 1));
+    const blockW = Math.max(1, Math.floor(Number(info.blockW) || 1));
+    const blockH = Math.max(1, Math.floor(Number(info.blockH) || 1));
+    const blockBytes = Math.max(1, Math.floor(Number(info.blockBytes) || 4));
+    let total = 0;
+    for (let m = 0; m < mips; m += 1) {
+      const mw = roundUp(mipLevelDim(width, m), blockW);
+      const mh = is1D ? 1 : roundUp(mipLevelDim(height, m), blockH);
+      const md = is3D ? mipLevelDim(depthOrLayers, m) : depthOrLayers;
+      total += Math.ceil(mw / blockW) * Math.ceil(mh / blockH) * blockBytes * md;
+    }
+    return total;
+  }
+
+  /**
+   * Tracks clean/dirty texture state and deferred pending clears across a WebGPU command stream.
+   */
+  class TextureClearTracker {
+    constructor(options = null) {
+      const opts = options && typeof options === 'object' ? options : {};
+      this._skipCleanClears = opts.skipCleanClears !== false;
+      this._fullSubresourceElisionOnly = opts.fullSubresourceElisionOnly === true;
+
+      // textureId -> { usage, gpuWritable, dirtyBy }
+      this._states = new Map();
+      // textureId -> PendingTextureClear
+      this._pendingClears = new Map();
+
+      // Counters matching #2530 telemetry.
+      this._clearSkippedClean = 0;
+      this._clearBytesSkipped = 0;
+      this._clearsElidedByWrite = 0;
+      this._clearsScheduled = 0;
+      this._clearsFlushed = 0;
+      this._dirtyWriteClears = 0;
+      this._dirtyCopyClears = 0;
+      this._gpuWritableClears = 0;
+      this._destroyed = false;
+    }
+
+    get skipCleanClears() {
+      return this._skipCleanClears;
+    }
+
+    get pendingCount() {
+      return this._pendingClears.size;
+    }
+
+    get clearSkippedClean() {
+      return this._clearSkippedClean;
+    }
+
+    get clearBytesSkipped() {
+      return this._clearBytesSkipped;
+    }
+
+    get clearsElidedByWrite() {
+      return this._clearsElidedByWrite;
+    }
+
+    get trackedCount() {
+      return this._states.size;
+    }
+
+    setSkipCleanClears(enabled) {
+      this._skipCleanClears = enabled !== false;
+      return this._skipCleanClears;
+    }
+
+    /**
+     * Register a newly created (zero-initialized) texture.
+     * Drops any stale pending clear for `textureId`.
+     *
+     * @param {number} textureId
+     * @param {{ usage?: number }} [meta]
+     */
+    registerTexture(textureId, meta = null) {
+      if (this._destroyed) {
+        return;
+      }
+      const usage = meta && typeof meta.usage === 'number' ? meta.usage : 0;
+      const gpuWritable = isGpuWritableUsage(usage);
+      this._pendingClears.delete(textureId);
+      const existing = this._states.get(textureId);
+      if (existing !== undefined) {
+        existing.usage = usage;
+        existing.gpuWritable = gpuWritable;
+        existing.dirtyBy = gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE;
+      } else {
+        this._states.set(textureId, {
+          usage,
+          gpuWritable,
+          dirtyBy: gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE,
+        });
+      }
+    }
+
+    /**
+     * Forget all state for a destroyed texture.
+     *
+     * @param {number} textureId
+     */
+    deleteTexture(textureId) {
+      this._states.delete(textureId);
+      this._pendingClears.delete(textureId);
+    }
+
+    /**
+     * Mark a texture dirty by a write or copy reason bit.
+     *
+     * @param {number} textureId
+     * @param {number} reasonBit
+     */
+    markDirty(textureId, reasonBit = DIRTY_BY.CPU_WRITE) {
+      if (this._destroyed) {
+        return;
+      }
+      const state = this._states.get(textureId);
+      if (state !== undefined) {
+        state.dirtyBy |= reasonBit;
+      } else {
+        this._states.set(textureId, {
+          usage: 0,
+          gpuWritable: false,
+          dirtyBy: reasonBit,
+        });
+      }
+    }
+
+    /**
+     * Return dirty bitmask for `textureId` (`DIRTY_BY.*`), or `DIRTY_BY.NONE` if untracked.
+     *
+     * @param {number} textureId
+     * @returns {number}
+     */
+    getDirtyMask(textureId) {
+      const state = this._states.get(textureId);
+      return state !== undefined ? state.dirtyBy : DIRTY_BY.NONE;
+    }
+
+    /**
+     * True when `textureId` is provably zero-filled (freshly created or already zero-cleared,
+     * not GPU-writable, and neither CPU-written nor CopyTexture-written since).
+     *
+     * @param {number} textureId
+     * @param {number} [usageOverride]
+     * @returns {boolean}
+     */
+    isClean(textureId, usageOverride) {
+      if (usageOverride !== undefined && isGpuWritableUsage(usageOverride)) {
+        return false;
+      }
+      const state = this._states.get(textureId);
+      if (state === undefined) {
+        return false;
+      }
+      if (state.gpuWritable) {
+        return false;
+      }
+      return state.dirtyBy === DIRTY_BY.NONE;
+    }
+
+    hasPendingClear(textureId) {
+      return this._pendingClears.size > 0 && this._pendingClears.has(textureId);
+    }
+
+    getPendingClear(textureId) {
+      return this._pendingClears.get(textureId) || null;
+    }
+
+    /**
+     * Evaluate a `ClearTexture` request for `textureId`:
+     * - If clean (and clean-skip enabled), increments `clearSkippedClean` + `clearBytesSkipped`
+     *   and returns `{ skipped: true, bytesSkipped }`.
+     * - Otherwise updates reason counters, marks clean (for non-GPU-writable textures), and returns
+     *   `{ skipped: false, reason }`.
+     *
+     * @param {number} textureId
+     * @param {object} info
+     * @returns {{ skipped: boolean, bytesSkipped: number, reason: string }}
+     */
+    evaluateClear(textureId, info) {
+      const usage = info && typeof info.usage === 'number' ? info.usage : 0;
+      const gpuWritable = isGpuWritableUsage(usage);
+      const state = this._states.get(textureId);
+
+      if (
+        this._skipCleanClears &&
+        !gpuWritable &&
+        state !== undefined &&
+        !state.gpuWritable &&
+        state.dirtyBy === DIRTY_BY.NONE &&
+        !this._pendingClears.has(textureId)
+      ) {
+        const bytesSkipped = computeTightTextureBytes(info);
+        this._clearSkippedClean += 1;
+        this._clearBytesSkipped += bytesSkipped;
+        return { skipped: true, bytesSkipped, reason: 'clean' };
+      }
+
+      let reason = 'gpuWritable';
+      if (gpuWritable || (state && state.gpuWritable)) {
+        this._gpuWritableClears += 1;
+        reason = 'gpuWritable';
+      } else if (state && (state.dirtyBy & DIRTY_BY.CPU_WRITE) !== 0) {
+        this._dirtyWriteClears += 1;
+        reason = 'cpuWrite';
+      } else if (state && (state.dirtyBy & DIRTY_BY.COPY_DST) !== 0) {
+        this._dirtyCopyClears += 1;
+        reason = 'copyDst';
+      } else {
+        // Untracked or skipCleanClears disabled: classify conservatively.
+        this._dirtyWriteClears += 1;
+        reason = 'forced';
+      }
+
+      if (state !== undefined) {
+        state.usage = usage;
+        state.gpuWritable = gpuWritable;
+        state.dirtyBy = gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE;
+      } else {
+        this._states.set(textureId, {
+          usage,
+          gpuWritable,
+          dirtyBy: gpuWritable ? DIRTY_BY.GPU_WRITABLE : DIRTY_BY.NONE,
+        });
+      }
+      return { skipped: false, bytesSkipped: 0, reason };
+    }
+
+    /**
+     * Schedule a deferred pending clear for `textureId` (evaluating clean-skip first).
+     *
+     * @param {number} textureId
+     * @param {object} geometry
+     * @returns {{ skipped: boolean, scheduled: boolean, pending: PendingTextureClear | null, bytesSkipped: number, reason: string }}
+     */
+    scheduleClear(textureId, geometry) {
+      const evalRes = this.evaluateClear(textureId, geometry);
+      if (evalRes.skipped) {
+        return {
+          skipped: true,
+          scheduled: false,
+          pending: null,
+          bytesSkipped: evalRes.bytesSkipped,
+          reason: evalRes.reason,
+        };
+      }
+      let pending = this._pendingClears.get(textureId);
+      if (pending !== undefined) {
+        pending.reset(geometry);
+      } else {
+        pending = new PendingTextureClear(geometry);
+        this._pendingClears.set(textureId, pending);
+      }
+      this._clearsScheduled += 1;
+      return {
+        skipped: false,
+        scheduled: true,
+        pending,
+        bytesSkipped: 0,
+        reason: evalRes.reason,
+      };
+    }
+
+    /**
+     * Zero-alloc hot-path notification that a `WriteTexture` (or detile write) is about to land
+     * on `textureId`. Marks `textureId` dirty (`DIRTY_BY.CPU_WRITE`) and updates any pending clear.
+     *
+     * Returns one of `WRITE_CLEAR_ACTION`:
+     * - `NO_PENDING` (0): no pending clear for `textureId`
+     * - `ELIDED_PARTIAL` (1): write extended pending clear coverage; subresources still remain
+     * - `ELIDED_ALL` (2): write completely covered the pending clear; clear removed & elided
+     * - `NEEDS_FLUSH` (3): write overlaps uncovered pending region; caller must flush clear first
+     *
+     * @param {number} textureId
+     * @param {number} mip
+     * @param {number} ox
+     * @param {number} oy
+     * @param {number} oz
+     * @param {number} w
+     * @param {number} h
+     * @param {number} d
+     * @param {boolean} [fullSubresourceOnly]
+     * @returns {number}
+     */
+    noteWriteArgs(
+      textureId,
+      mip,
+      ox,
+      oy,
+      oz,
+      w,
+      h,
+      d,
+      fullSubresourceOnly = this._fullSubresourceElisionOnly
+    ) {
+      this.markDirty(textureId, DIRTY_BY.CPU_WRITE);
+      if (this._pendingClears.size === 0) {
+        return WRITE_CLEAR_ACTION.NO_PENDING;
+      }
+      const pending = this._pendingClears.get(textureId);
+      if (pending === undefined) {
+        return WRITE_CLEAR_ACTION.NO_PENDING;
+      }
+      const ok = pending.noteWrite(mip, ox, oy, oz, w, h, d, fullSubresourceOnly);
+      if (!ok) {
+        return WRITE_CLEAR_ACTION.NEEDS_FLUSH;
+      }
+      if (!pending.isPending()) {
+        this._pendingClears.delete(textureId);
+        this._clearsElidedByWrite += 1;
+        return WRITE_CLEAR_ACTION.ELIDED_ALL;
+      }
+      return WRITE_CLEAR_ACTION.ELIDED_PARTIAL;
+    }
+
+    /**
+     * Object-argument convenience wrapper around `noteWriteArgs`.
+     */
+    noteWrite(textureId, region, opts = null) {
+      const r = region && typeof region === 'object' ? region : {};
+      const fullOnly =
+        opts && typeof opts.fullSubresourceOnly === 'boolean'
+          ? opts.fullSubresourceOnly
+          : this._fullSubresourceElisionOnly;
+      const action = this.noteWriteArgs(
+        textureId,
+        r.mipLevel !== undefined ? r.mipLevel : r.mip || 0,
+        r.originX !== undefined ? r.originX : r.x || 0,
+        r.originY !== undefined ? r.originY : r.y || 0,
+        r.originZ !== undefined ? r.originZ : r.z || 0,
+        r.width || 0,
+        r.height || 0,
+        r.depthOrArrayLayers !== undefined ? r.depthOrArrayLayers : r.depth || 1,
+        fullOnly
+      );
+      return {
+        action,
+        needsFlush: action === WRITE_CLEAR_ACTION.NEEDS_FLUSH,
+        elided:
+          action === WRITE_CLEAR_ACTION.ELIDED_PARTIAL ||
+          action === WRITE_CLEAR_ACTION.ELIDED_ALL,
+        fullyElided: action === WRITE_CLEAR_ACTION.ELIDED_ALL,
+      };
+    }
+
+    /**
+     * Mark `dstTextureId` dirty by CopyTexture and report whether `srcTextureId` or `dstTextureId`
+     * has a pending clear that must be flushed before the copy executes.
+     *
+     * @param {number} dstTextureId
+     * @param {number} [srcTextureId]
+     * @returns {boolean} True when either texture has a pending clear requiring flush first.
+     */
+    noteCopy(dstTextureId, srcTextureId = undefined) {
+      this.markDirty(dstTextureId, DIRTY_BY.COPY_DST);
+      if (this._pendingClears.size === 0) {
+        return false;
+      }
+      if (this._pendingClears.has(dstTextureId)) {
+        return true;
+      }
+      return srcTextureId !== undefined && this._pendingClears.has(srcTextureId);
+    }
+
+    /**
+     * Pop and return the pending clear for `textureId` (or null if none).
+     *
+     * @param {number} textureId
+     * @returns {PendingTextureClear | null}
+     */
+    takePendingClear(textureId) {
+      if (this._pendingClears.size === 0) {
+        return null;
+      }
+      const pending = this._pendingClears.get(textureId);
+      if (pending === undefined) {
+        return null;
+      }
+      this._pendingClears.delete(textureId);
+      this._clearsFlushed += 1;
+      return pending;
+    }
+
+    /**
+     * Drain all pending clears by invoking `callback(textureId, pending)` for each pending entry.
+     *
+     * @param {(textureId: number, pending: PendingTextureClear) => void} callback
+     * @returns {number} Number of pending clears drained.
+     */
+    drainPendingClears(callback) {
+      if (this._pendingClears.size === 0) {
+        return 0;
+      }
+      let count = 0;
+      // Copy entries only when non-empty; callback may inspect tracker state safely.
+      for (const [textureId, pending] of this._pendingClears) {
+        this._pendingClears.delete(textureId);
+        this._clearsFlushed += 1;
+        count += 1;
+        if (typeof callback === 'function') {
+          callback(textureId, pending);
+        }
+      }
+      return count;
+    }
+
+    getStats() {
+      return {
+        skipCleanClears: this._skipCleanClears,
+        trackedTextures: this._states.size,
+        pendingClears: this._pendingClears.size,
+        clearSkippedClean: this._clearSkippedClean,
+        clearBytesSkipped: this._clearBytesSkipped,
+        clearsElidedByWrite: this._clearsElidedByWrite,
+        clearsScheduled: this._clearsScheduled,
+        clearsFlushed: this._clearsFlushed,
+        dirtyWriteClears: this._dirtyWriteClears,
+        dirtyCopyClears: this._dirtyCopyClears,
+        gpuWritableClears: this._gpuWritableClears,
+      };
+    }
+
+    reset(options = null) {
+      this._states.clear();
+      this._pendingClears.clear();
+      if (options && typeof options === 'object' && options.resetCounters === true) {
+        this._clearSkippedClean = 0;
+        this._clearBytesSkipped = 0;
+        this._clearsElidedByWrite = 0;
+        this._clearsScheduled = 0;
+        this._clearsFlushed = 0;
+        this._dirtyWriteClears = 0;
+        this._dirtyCopyClears = 0;
+        this._gpuWritableClears = 0;
+      }
+    }
+
+    destroy() {
+      if (this._destroyed) {
+        return;
+      }
+      this._destroyed = true;
+      this._states.clear();
+      this._pendingClears.clear();
+    }
+  }
+
+  function createTextureClearTracker(options) {
+    return new TextureClearTracker(options);
+  }
+
+  function noteTextureWriteForProcessor(
+    processor,
+    textureId,
+    mipLevel,
+    originX,
+    originY,
+    originZ,
+    width,
+    height,
+    depthOrArrayLayers
+  ) {
+    const tracker = processor && processor._textureClearTracker;
+    if (!tracker || typeof tracker.noteWriteArgs !== 'function') {
+      return;
+    }
+    const action = tracker.noteWriteArgs(
+      textureId,
+      mipLevel,
+      originX,
+      originY,
+      originZ,
+      width,
+      height,
+      depthOrArrayLayers
+    );
+    if (action === WRITE_CLEAR_ACTION.NEEDS_FLUSH) {
+      flushPendingTextureClearsForProcessor(processor, textureId, undefined, true);
+    } else if (action === WRITE_CLEAR_ACTION.ELIDED_ALL && processor._clearTextureStats) {
+      processor._clearTextureStats.elidedByWrite =
+        (processor._clearTextureStats.elidedByWrite || 0) + 1;
+    }
+  }
+
+  function noteTextureWritePacketForProcessor(processor, view, payloadOffset) {
+    noteTextureWriteForProcessor(
+      processor,
+      view.getUint32(payloadOffset, true),
+      view.getUint32(payloadOffset + 4, true),
+      view.getUint32(payloadOffset + 8, true),
+      view.getUint32(payloadOffset + 12, true),
+      view.getUint32(payloadOffset + 16, true),
+      view.getUint32(payloadOffset + 20, true),
+      view.getUint32(payloadOffset + 24, true),
+      Math.max(1, view.getUint32(payloadOffset + 28, true))
+    );
+  }
+
+  function flushPendingTextureClearsForProcessor(
+    processor,
+    idA = undefined,
+    idB = undefined,
+    submitImmediately = false
+  ) {
+    const tracker = processor && processor._textureClearTracker;
+    const helper = processor && processor._stagingHelper;
+    if (
+      !tracker ||
+      tracker.pendingCount === 0 ||
+      !helper ||
+      typeof helper.encodePendingTextureClearsOnEncoder !== 'function'
+    ) {
+      return 0;
+    }
+    let encoded = 0;
+    if (idA === undefined && idB === undefined) {
+      encoded = helper.encodePendingTextureClearsOnEncoder(processor, null);
+    } else {
+      if (idA !== undefined && tracker.hasPendingClear(idA)) {
+        encoded += helper.encodePendingTextureClearsOnEncoder(processor, null, idA);
+      }
+      if (idB !== undefined && idB !== idA && tracker.hasPendingClear(idB)) {
+        encoded += helper.encodePendingTextureClearsOnEncoder(processor, null, idB);
+      }
+    }
+    if (
+      submitImmediately &&
+      encoded > 0 &&
+      processor._pendingEncoder &&
+      processor._hasPendingUploadCommands
+    ) {
+      processor._flushPendingUploads(false);
+    }
+    return encoded;
+  }
+
+  const exportedApi = Object.freeze({
+    ZERO_COPY_ROW_ALIGN,
+    DEFAULT_ZERO_BUFFER_BYTES,
+    TEXTURE_USAGE_RENDER_ATTACHMENT,
+    TEXTURE_USAGE_STORAGE_BINDING,
+    DIRTY_BY,
+    WRITE_CLEAR_ACTION,
+    isGpuWritableUsage,
+    computeTightTextureBytes,
+    PendingTextureClear,
+    TextureClearTracker,
+    createTextureClearTracker,
+    noteTextureWriteForProcessor,
+    noteTextureWritePacketForProcessor,
+    flushPendingTextureClearsForProcessor,
+  });
+
+  if (typeof globalThis !== 'undefined') {
+    globalThis.PlayGta6TextureClearTracker = exportedApi;
+  } else if (root && typeof root === 'object') {
+    root.PlayGta6TextureClearTracker = exportedApi;
+  }
+
+  if (typeof module !== 'undefined' && module.exports) {
+    module.exports = exportedApi;
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);
