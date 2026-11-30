@@ -388,6 +388,9 @@ struct BootState {
     std::function<void(std::string_view)> report_sink;  // O36
     GuestThreadStartedFn guest_thread_started = nullptr;
     std::atomic<bool> off_thread_fault_taken{false};
+    // The boot thread left the guest: the outcome is decided. Guest threads that outlive it (the
+    // harness tears the GPU executor down before exiting) must not replace it with their faults.
+    std::atomic<bool> outcome_final{false};
     bool log_progress = true;
     std::chrono::steady_clock::time_point start;
 
@@ -502,6 +505,7 @@ BootState& boot() {
 
 thread_local GuestThreadContext* t_active = nullptr;
 thread_local bool t_running_boot = false;
+thread_local bool t_boot_thread = false;  // ran a boot's main thread (stays set after it returns)
 // Import call (index into BootState::imports, sequence number) running on this thread, for
 // attributing arena events to the API that caused them.
 thread_local long t_last_import = -1;
@@ -3401,6 +3405,20 @@ bool request_exit(int32_t exit_code) {
 
 void request_boot_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
 
+bool late_guest_fault(const char* kind) {
+    BootState& b = boot();
+    if (!b.outcome_final.load(std::memory_order_acquire) || t_boot_thread || t_active == nullptr) {
+        return false;
+    }
+    t_observer.flush_dispatches();
+    char message[256];
+    std::snprintf(message, sizeof(message),
+                  "[harness] guest thread %u: %s after the boot ended; the boot's outcome stays, thread parked",
+                  t_active->thread_id, kind != nullptr ? kind : "fault");
+    os::log(message);
+    return true;
+}
+
 bool report_host_fault(const char* kind, uint64_t host_address, uint64_t host_pc) {
     BootState& b = boot();
     if (!b.active) {
@@ -3767,6 +3785,7 @@ void reset_boot() {
     b.tls_modules.clear();
     b.threads.clear();
     b.main_thread = nullptr;
+    b.outcome_final = false;
     {
         std::lock_guard<std::mutex> lock(b.mutex);
         if (b.dispatch_target) {
@@ -3888,6 +3907,7 @@ BootResult run_boot(const BootConfig& config) {
         b.arena_log_limit = config.arena_log_limit;
     }
     b.off_thread_fault_taken = false;
+    b.outcome_final = false;
     b.arena = config.arena != nullptr ? config.arena : os::win32::get_vmem_arena();
     // One arena everywhere: O16 bridge objects and lazily created guest threads live in it too.
     com::set_guest_memory(config.arena);
@@ -4177,6 +4197,7 @@ BootResult run_boot(const BootConfig& config) {
     install_hooks();
     b.running.store(true, std::memory_order_release);
     t_running_boot = true;
+    t_boot_thread = true;
 #if PG6_BOOT_HAS_EXCEPTIONS
     try {
         run_guest(config);
@@ -4187,6 +4208,7 @@ BootResult run_boot(const BootConfig& config) {
     run_guest(config);
 #endif
     t_running_boot = false;
+    b.outcome_final.store(true, std::memory_order_release);
     b.running.store(false, std::memory_order_release);
     remove_hooks();
     log_trap();

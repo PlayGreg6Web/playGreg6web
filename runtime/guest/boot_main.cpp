@@ -1161,7 +1161,17 @@ void write_outputs(bool print_summary) {
 }
 
 // Reports a host fault once and terminates; later/concurrent faults just terminate.
+// A guest thread outliving the finished boot faults (its report is already built; the boot thread
+// is tearing the executor down and writes it): park it instead of turning the run into a fault.
+void park_late_guest_fault(const char* kind) {
+    if (!guest::late_guest_fault(kind)) return;
+    for (;;) {
+        std::this_thread::sleep_for(std::chrono::hours(1));
+    }
+}
+
 [[noreturn]] void host_fault(const char* kind, uint64_t address, uint64_t pc, int code) {
+    park_late_guest_fault(kind);
     if (!g_finishing.exchange(true)) {
         if (guest::report_host_fault(kind, address, pc)) {
             write_outputs(true);
@@ -1276,6 +1286,7 @@ LONG CALLBACK vectored_handler(EXCEPTION_POINTERS* info) {
         address = static_cast<uint64_t>(info->ExceptionRecord->ExceptionInformation[1]);
     }
     const uint64_t pc = reinterpret_cast<uint64_t>(info->ExceptionRecord->ExceptionAddress);
+    park_late_guest_fault(kind);  // before the stack hint and minidump of a real fault
     print_host_stack_hint(info->ContextRecord->Rsp);
     if (code != EXCEPTION_BREAKPOINT && !g_finishing.load()) {
         const std::string path = guest::minidump::select_path(g_options.report, "host", kind,
