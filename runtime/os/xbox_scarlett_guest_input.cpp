@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -127,8 +128,13 @@ void sanitize_stick_pair(float& x, float& y) {
         y = 0.0f;
         return;
     }
-    const float mag = std::hypot(x, y);
-    if (!std::isfinite(mag)) {
+    const float mag2 = x * x + y * y;
+    if (mag2 <= 1.0f) {
+        x = (x == 0.0f) ? 0.0f : x;
+        y = (y == 0.0f) ? 0.0f : y;
+        return;
+    }
+    if (!std::isfinite(mag2)) {
         const float max_abs = std::max(std::fabs(x), std::fabs(y));
         if (max_abs <= 0.0f) {
             x = 0.0f;
@@ -137,17 +143,14 @@ void sanitize_stick_pair(float& x, float& y) {
         }
         const float sx = x / max_abs;
         const float sy = y / max_abs;
-        const float smag = std::hypot(sx, sy);
+        const float smag = std::sqrt(sx * sx + sy * sy);
         x = (smag > 0.0f && std::isfinite(smag)) ? sanitize_signed_axis(sx / smag) : 0.0f;
         y = (smag > 0.0f && std::isfinite(smag)) ? sanitize_signed_axis(sy / smag) : 0.0f;
         return;
     }
-    if (mag > 1.0f) {
-        x /= mag;
-        y /= mag;
-    }
-    x = sanitize_signed_axis(x);
-    y = sanitize_signed_axis(y);
+    const float mag = std::sqrt(mag2);
+    x = sanitize_signed_axis(x / mag);
+    y = sanitize_signed_axis(y / mag);
 }
 
 void sanitize_gamepad_state(GameInputGamepadState& pad) {
@@ -258,17 +261,107 @@ private:
     size_t count_ = 0;
 };
 
-GameInputRumbleParams& rumble_state() {
-    static GameInputRumbleParams r{};
-    return r;
-}
-os::RumbleTelemetry& rumble_telemetry_state() {
-    static os::RumbleTelemetry t{};
-    return t;
-}
-std::mutex& rumble_mutex() {
-    static std::mutex m;
-    return m;
+// TSan-clean lock-free seqlock snapshot for rumble params & telemetry (125 Hz host poll reads
+// lock-free; 60 Hz guest SetRumbleState/SetHapticMotorState writes serialize under rumble_mutex).
+struct RumbleStore {
+    std::mutex mutex;
+    GameInputRumbleParams params{};
+    os::RumbleTelemetry telemetry{};
+
+    std::atomic<uint32_t> seq{0};
+    std::atomic<uint32_t> p_low{0};
+    std::atomic<uint32_t> p_high{0};
+    std::atomic<uint32_t> p_lt{0};
+    std::atomic<uint32_t> p_rt{0};
+
+    std::atomic<uint64_t> t_set_calls{0};
+    std::atomic<uint64_t> t_nonzero_updates{0};
+    std::atomic<uint64_t> t_stop_calls{0};
+    std::atomic<uint64_t> t_haptic_calls{0};
+    std::atomic<uint64_t> t_last_timestamp_us{0};
+    std::atomic<uint32_t> t_last_low{0};
+    std::atomic<uint32_t> t_last_high{0};
+    std::atomic<uint32_t> t_last_lt{0};
+    std::atomic<uint32_t> t_last_rt{0};
+    std::atomic<uint32_t> t_peak_low{0};
+    std::atomic<uint32_t> t_peak_high{0};
+    std::atomic<uint32_t> t_peak_lt{0};
+    std::atomic<uint32_t> t_peak_rt{0};
+
+    // Caller holds `mutex`.
+    void publish_locked() {
+        const uint32_t s = seq.load(std::memory_order_relaxed);
+        seq.store(s + 1, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_release);
+        p_low.store(std::bit_cast<uint32_t>(params.low_frequency), std::memory_order_relaxed);
+        p_high.store(std::bit_cast<uint32_t>(params.high_frequency), std::memory_order_relaxed);
+        p_lt.store(std::bit_cast<uint32_t>(params.left_trigger), std::memory_order_relaxed);
+        p_rt.store(std::bit_cast<uint32_t>(params.right_trigger), std::memory_order_relaxed);
+        t_set_calls.store(telemetry.set_calls, std::memory_order_relaxed);
+        t_nonzero_updates.store(telemetry.nonzero_updates, std::memory_order_relaxed);
+        t_stop_calls.store(telemetry.stop_calls, std::memory_order_relaxed);
+        t_haptic_calls.store(telemetry.haptic_calls, std::memory_order_relaxed);
+        t_last_timestamp_us.store(telemetry.last_timestamp_us, std::memory_order_relaxed);
+        t_last_low.store(std::bit_cast<uint32_t>(telemetry.last_low_frequency), std::memory_order_relaxed);
+        t_last_high.store(std::bit_cast<uint32_t>(telemetry.last_high_frequency), std::memory_order_relaxed);
+        t_last_lt.store(std::bit_cast<uint32_t>(telemetry.last_left_trigger), std::memory_order_relaxed);
+        t_last_rt.store(std::bit_cast<uint32_t>(telemetry.last_right_trigger), std::memory_order_relaxed);
+        t_peak_low.store(std::bit_cast<uint32_t>(telemetry.peak_low_frequency), std::memory_order_relaxed);
+        t_peak_high.store(std::bit_cast<uint32_t>(telemetry.peak_high_frequency), std::memory_order_relaxed);
+        t_peak_lt.store(std::bit_cast<uint32_t>(telemetry.peak_left_trigger), std::memory_order_relaxed);
+        t_peak_rt.store(std::bit_cast<uint32_t>(telemetry.peak_right_trigger), std::memory_order_relaxed);
+        seq.store(s + 2, std::memory_order_release);
+    }
+
+    GameInputRumbleParams load_params() {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint32_t s1 = seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0) continue;
+            GameInputRumbleParams out{};
+            out.low_frequency = std::bit_cast<float>(p_low.load(std::memory_order_relaxed));
+            out.high_frequency = std::bit_cast<float>(p_high.load(std::memory_order_relaxed));
+            out.left_trigger = std::bit_cast<float>(p_lt.load(std::memory_order_relaxed));
+            out.right_trigger = std::bit_cast<float>(p_rt.load(std::memory_order_relaxed));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == s1) {
+                return out;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        return params;
+    }
+
+    os::RumbleTelemetry load_telemetry() {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            const uint32_t s1 = seq.load(std::memory_order_acquire);
+            if ((s1 & 1u) != 0) continue;
+            os::RumbleTelemetry out{};
+            out.set_calls = t_set_calls.load(std::memory_order_relaxed);
+            out.nonzero_updates = t_nonzero_updates.load(std::memory_order_relaxed);
+            out.stop_calls = t_stop_calls.load(std::memory_order_relaxed);
+            out.haptic_calls = t_haptic_calls.load(std::memory_order_relaxed);
+            out.last_timestamp_us = t_last_timestamp_us.load(std::memory_order_relaxed);
+            out.last_low_frequency = std::bit_cast<float>(t_last_low.load(std::memory_order_relaxed));
+            out.last_high_frequency = std::bit_cast<float>(t_last_high.load(std::memory_order_relaxed));
+            out.last_left_trigger = std::bit_cast<float>(t_last_lt.load(std::memory_order_relaxed));
+            out.last_right_trigger = std::bit_cast<float>(t_last_rt.load(std::memory_order_relaxed));
+            out.peak_low_frequency = std::bit_cast<float>(t_peak_low.load(std::memory_order_relaxed));
+            out.peak_high_frequency = std::bit_cast<float>(t_peak_high.load(std::memory_order_relaxed));
+            out.peak_left_trigger = std::bit_cast<float>(t_peak_lt.load(std::memory_order_relaxed));
+            out.peak_right_trigger = std::bit_cast<float>(t_peak_rt.load(std::memory_order_relaxed));
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (seq.load(std::memory_order_relaxed) == s1) {
+                return out;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        return telemetry;
+    }
+};
+
+RumbleStore& rumble_store() {
+    static RumbleStore s;
+    return s;
 }
 
 class GameInputDeviceObj;
@@ -334,11 +427,13 @@ public:
     void SetForceFeedbackMotorGain(uint32_t /*motor_index*/, float /*gain*/) {}
     // slot 9: GDK v0 HRESULT SetHapticMotorState(uint32_t motorIndex, const GameInputHapticFeedbackParams* params)
     HResult SetHapticMotorState(uint32_t /*motor_index*/, uint64_t /*params*/) {
-        std::lock_guard<std::mutex> lock(rumble_mutex());
-        os::RumbleTelemetry& t = rumble_telemetry_state();
+        RumbleStore& rs = rumble_store();
+        std::lock_guard<std::mutex> lock(rs.mutex);
+        os::RumbleTelemetry& t = rs.telemetry;
         t.haptic_calls += 1;
         const uint64_t ts = now_us();
         t.last_timestamp_us = ts > t.last_timestamp_us ? ts : (t.last_timestamp_us + 1);
+        rs.publish_locked();
         return kOk;
     }
     // slot 10: void SetRumbleState(const GameInputRumbleParams* params)
@@ -354,9 +449,10 @@ public:
             p.right_trigger = sanitize_unit_float(p.right_trigger);
         }
         if (kind_ == DeviceKind::Gamepad) {
-            std::lock_guard<std::mutex> lock(rumble_mutex());
-            rumble_state() = p;
-            os::RumbleTelemetry& t = rumble_telemetry_state();
+            RumbleStore& rs = rumble_store();
+            std::lock_guard<std::mutex> lock(rs.mutex);
+            rs.params = p;
+            os::RumbleTelemetry& t = rs.telemetry;
             t.set_calls += 1;
             const bool nonzero = (p.low_frequency > 0.0f || p.high_frequency > 0.0f ||
                                   p.left_trigger > 0.0f || p.right_trigger > 0.0f);
@@ -375,6 +471,7 @@ public:
             t.peak_high_frequency = std::max(t.peak_high_frequency, p.high_frequency);
             t.peak_left_trigger = std::max(t.peak_left_trigger, p.left_trigger);
             t.peak_right_trigger = std::max(t.peak_right_trigger, p.right_trigger);
+            rs.publish_locked();
         }
     }
 
@@ -464,9 +561,9 @@ public:
     }
 
     uint64_t GetCurrentTimestamp() {  // 3
-        std::lock_guard<std::mutex> lock(mutex_);
         const uint64_t ts = now_us();
-        return ts >= last_timestamp_ ? ts : last_timestamp_;
+        const uint64_t last = last_timestamp_.load(std::memory_order_acquire);
+        return ts >= last ? ts : last;
     }
 
     // 4
@@ -508,13 +605,11 @@ public:
         return neighbour(ref, kind, device, out, false);
     }
 
-    // 7 (implemented for ring-history temporal lookup; vtable slot 7 stays a named stub in
-    // kGameInputMethods while test_xbox_scarlett_guest.cpp probes slot 7 for stub_hit_report,
-    // and is exercised directly via playgta6::os::game_input_guest_temporal_reading).
-    HResult GetTemporalReading(uint64_t timestamp, com::InterfaceArg<GameInputDeviceObj> device, OutPtr out) {
-        if (out.is_null() || !out.write(0)) {
-            return com::E_POINTER_HR;
-        }
+    // Internal host-direct temporal lookup (avoids guest_alloc/guest_free round-trips).
+    HResult get_temporal_reading_va(uint64_t timestamp,
+                                    const com::InterfaceArg<GameInputDeviceObj>& device,
+                                    uint64_t* out_va) {
+        *out_va = 0;
         if (device.invalid()) {
             return com::E_INVALIDARG_HR;
         }
@@ -543,7 +638,22 @@ public:
         if (!have) {
             return kGameInputReadingNotFound;
         }
-        return emit(found, out);
+        return emit_va(found, out_va);
+    }
+
+    // 7 (implemented for ring-history temporal lookup; vtable slot 7 stays a named stub in
+    // kGameInputMethods while test_xbox_scarlett_guest.cpp probes slot 7 for stub_hit_report,
+    // and is exercised directly via playgta6::os::game_input_guest_temporal_reading).
+    HResult GetTemporalReading(uint64_t timestamp, com::InterfaceArg<GameInputDeviceObj> device, OutPtr out) {
+        if (out.is_null() || !out.write(0)) {
+            return com::E_POINTER_HR;
+        }
+        uint64_t reading_va = 0;
+        const HResult hr = get_temporal_reading_va(timestamp, device, &reading_va);
+        if (gdk::succeeded(hr)) {
+            out.write(reading_va);
+        }
+        return hr;
     }
 
     // 9: device callbacks are invoked (once per matching device) before this returns for
@@ -621,9 +731,9 @@ public:
                 return p != 0 ? kOk : kGameInputDeviceNotFound;
             }
         }
-        const AppLocalDeviceId mouse_id = make_device_id(DeviceKind::Mouse);
-        if (std::memcmp(want.value, mouse_id.value, sizeof(want.value)) == 0) {
-            const com::InterfaceArg<GameInputDeviceObj> m = ensure_mouse_device();
+        static const AppLocalDeviceId kMouseId = make_device_id(DeviceKind::Mouse);
+        if (std::memcmp(want.value, kMouseId.value, sizeof(want.value)) == 0) {
+            const com::InterfaceArg<GameInputDeviceObj> m = resolve_mouse_device();
             const uint64_t p = GameInputReadingObj::share(m);
             out.write(p);
             return p != 0 ? kOk : kGameInputDeviceNotFound;
@@ -639,12 +749,25 @@ public:
 private:
     static size_t index(DeviceKind k) { return static_cast<size_t>(k); }
 
+    com::InterfaceArg<GameInputDeviceObj> resolve_mouse_device() {
+        const uint64_t va = mouse_va_.load(std::memory_order_acquire);
+        if (va != 0) {
+            return com::InterfaceArg<GameInputDeviceObj>::resolve(va);
+        }
+        com::InterfaceArg<GameInputDeviceObj> m = ensure_mouse_device();
+        if (m) {
+            mouse_va_.store(m->interface_pointer(kIDeviceRef()), std::memory_order_release);
+        }
+        return m;
+    }
+
     uint64_t next_timestamp_locked() {
         uint64_t ts = now_us();
-        if (ts <= last_timestamp_) {
-            ts = last_timestamp_ + 1;
+        const uint64_t prev = last_timestamp_.load(std::memory_order_relaxed);
+        if (ts <= prev) {
+            ts = prev + 1;
         }
-        last_timestamp_ = ts;
+        last_timestamp_.store(ts, std::memory_order_release);
         return ts;
     }
 
@@ -671,27 +794,13 @@ private:
     // deadzones, mouse delta accumulation, and WASD-to-stick synthesis) and records a new snapshot
     // into the fixed-capacity ring buffer when state changed.
     void poll_locked(DeviceKind kind, bool explicit_device = false) {
-        GameInputGamepadState pad{};
         Pg6GameInputMouseState hm{};
-        uint32_t raw = 0;
         uint32_t host_seq = 0;
         Pg6IGameInputReading* r = nullptr;
         if (host_ != nullptr && gdk::succeeded(host_->GetCurrentReading(scarlett::kGameInputKindGamepad, nullptr, &r)) &&
             r != nullptr) {
-            Pg6GameInputGamepadState hp{};
-            r->GetGamepadState(&hp);
-            pad.buttons = hp.buttons;
-            pad.left_trigger = hp.left_trigger;
-            pad.right_trigger = hp.right_trigger;
-            pad.left_thumbstick_x = hp.left_thumbstick_x;
-            pad.left_thumbstick_y = hp.left_thumbstick_y;
-            pad.right_thumbstick_x = hp.right_thumbstick_x;
-            pad.right_thumbstick_y = hp.right_thumbstick_y;
-            sanitize_gamepad_state(pad);
             r->GetMouseState(&hm);
-            raw = r->GetRawButtons();
             host_seq = static_cast<uint32_t>(r->GetSequenceNumber(scarlett::kGameInputKindGamepad));
-            r->Release();
         }
 
         const bool observed_mouse_delta = hm.buttons != last_observed_mouse_.buttons ||
@@ -706,6 +815,9 @@ private:
 
         ReadingRing<kHistory>& h = history_[index(kind)];
         if (kind == DeviceKind::Mouse) {
+            if (r != nullptr) {
+                r->Release();
+            }
             if (!mouse_activity_seen_ && !explicit_device && !has_mouse_device()) {
                 return;
             }
@@ -733,6 +845,9 @@ private:
         }
 
         if (!h.empty() && h.back().host_sequence == host_seq) {
+            if (r != nullptr) {
+                r->Release();
+            }
             return;
         }
         Snapshot s{};
@@ -741,15 +856,33 @@ private:
         s.timestamp = next_timestamp_locked();
         s.host_sequence = host_seq;
         if (kind == DeviceKind::Gamepad) {
-            s.gamepad = pad;
-        } else {
-            os::KeyboardScanEntry decoded[kMaxSnapshotKeys]{};
-            const size_t n = os::decode_keyboard_scan_entries(raw & kGuestSabKeyboardMask, decoded, kMaxSnapshotKeys);
-            s.key_count = static_cast<uint32_t>(n);
-            for (size_t i = 0; i < n; ++i) {
-                s.keys[i] = GameInputKeyState{
-                    decoded[i].scan_code, decoded[i].code_point, decoded[i].virtual_key, decoded[i].is_dead_key, {0, 0}};
+            if (r != nullptr) {
+                Pg6GameInputGamepadState hp{};
+                r->GetGamepadState(&hp);
+                s.gamepad.buttons = hp.buttons;
+                s.gamepad.left_trigger = hp.left_trigger;
+                s.gamepad.right_trigger = hp.right_trigger;
+                s.gamepad.left_thumbstick_x = hp.left_thumbstick_x;
+                s.gamepad.left_thumbstick_y = hp.left_thumbstick_y;
+                s.gamepad.right_thumbstick_x = hp.right_thumbstick_x;
+                s.gamepad.right_thumbstick_y = hp.right_thumbstick_y;
+                sanitize_gamepad_state(s.gamepad);
             }
+        } else {
+            const uint32_t raw = r != nullptr ? r->GetRawButtons() : 0u;
+            const uint32_t kb_bits = raw & kGuestSabKeyboardMask;
+            if (kb_bits != 0) {
+                os::KeyboardScanEntry decoded[kMaxSnapshotKeys]{};
+                const size_t n = os::decode_keyboard_scan_entries(kb_bits, decoded, kMaxSnapshotKeys);
+                s.key_count = static_cast<uint32_t>(n);
+                for (size_t i = 0; i < n; ++i) {
+                    s.keys[i] = GameInputKeyState{
+                        decoded[i].scan_code, decoded[i].code_point, decoded[i].virtual_key, decoded[i].is_dead_key, {0, 0}};
+                }
+            }
+        }
+        if (r != nullptr) {
+            r->Release();
         }
         h.push(s);
     }
@@ -784,7 +917,15 @@ private:
         return emit(found, out);
     }
 
-    HResult emit(const Snapshot& s, OutPtr out);
+    HResult emit_va(const Snapshot& s, uint64_t* out_va);
+    HResult emit(const Snapshot& s, OutPtr out) {
+        uint64_t va = 0;
+        const HResult hr = emit_va(s, &va);
+        if (gdk::succeeded(hr)) {
+            out.write(va);
+        }
+        return hr;
+    }
 
     HResult register_silent_callback(const com::InterfaceArg<GameInputDeviceObj>& device, uint64_t callback,
                                      GuestPtr<uint64_t> out_token) {
@@ -817,12 +958,13 @@ private:
     Pg6IGameInput* host_;
     com::InterfaceArg<GameInputDeviceObj> gamepad_;
     com::InterfaceArg<GameInputDeviceObj> keyboard_;
+    std::atomic<uint64_t> mouse_va_{0};
     std::mutex mutex_;
     ReadingRing<kHistory> history_[kDeviceKindCount];
     Pg6GameInputMouseState last_observed_mouse_{};
     bool mouse_activity_seen_ = false;
     uint64_t sequence_ = 0;
-    uint64_t last_timestamp_ = 0;
+    std::atomic<uint64_t> last_timestamp_{0};
     uint64_t next_token_ = 1;
     std::vector<uint64_t> callbacks_;
 };
@@ -837,17 +979,26 @@ struct ElementInfo {
     uint32_t bytes = 4;  // bytes per element (block)
 };
 
-ElementInfo element_info(uint32_t f) {
-    if (f >= 1 && f <= 4) return {1, 16};
-    if (f >= 5 && f <= 8) return {1, 12};
-    if (f >= 9 && f <= 22) return {1, 8};
-    if (f >= 23 && f <= 47) return {1, 4};
-    if (f >= 48 && f <= 60) return {1, 2};
-    if (f >= 61 && f <= 65) return {1, 1};
-    if ((f >= 70 && f <= 72) || (f >= 79 && f <= 81)) return {4, 8};
-    if ((f >= 73 && f <= 78) || (f >= 82 && f <= 84) || (f >= 94 && f <= 99)) return {4, 16};
-    if (f == 85 || f == 86 || f == 115) return {1, 2};
-    return {1, 4};
+constexpr std::array<ElementInfo, 128> build_element_info_lut() {
+    std::array<ElementInfo, 128> lut{};
+    for (uint32_t f = 0; f < 128; ++f) {
+        if (f >= 1 && f <= 4) lut[f] = {1, 16};
+        else if (f >= 5 && f <= 8) lut[f] = {1, 12};
+        else if (f >= 9 && f <= 22) lut[f] = {1, 8};
+        else if (f >= 23 && f <= 47) lut[f] = {1, 4};
+        else if (f >= 48 && f <= 60) lut[f] = {1, 2};
+        else if (f >= 61 && f <= 65) lut[f] = {1, 1};
+        else if ((f >= 70 && f <= 72) || (f >= 79 && f <= 81)) lut[f] = {4, 8};
+        else if ((f >= 73 && f <= 78) || (f >= 82 && f <= 84) || (f >= 94 && f <= 99)) lut[f] = {4, 16};
+        else if (f == 85 || f == 86 || f == 115) lut[f] = {1, 2};
+        else lut[f] = {1, 4};
+    }
+    return lut;
+}
+constexpr auto kElementInfoLut = build_element_info_lut();
+
+constexpr ElementInfo element_info(uint32_t f) {
+    return f < kElementInfoLut.size() ? kElementInfoLut[f] : ElementInfo{1, 4};
 }
 
 // D3D12 standard 64 KiB tile shape (in texels).
@@ -902,18 +1053,18 @@ public:
         if (out == 0) {
             return com::E_POINTER_HR;
         }
-        std::vector<uint8_t> bytes(kXgResourceLayoutSize, 0);
+        alignas(8) uint8_t bytes[kXgResourceLayoutSize]{};
         const uint32_t mips = std::min<uint32_t>(layout_.mip_levels, kXgMaxMips);
         const uint32_t planes = planar_ ? 2u : 1u;
         const uint64_t total = tiled_ ? surface_bytes_ : layout_.size_bytes;
         const uint64_t base_alignment = tiled_ ? std::max<uint64_t>(layout_.base_alignment_bytes, tiled_block_bytes_)
                                                : layout_.base_alignment_bytes;
-        std::memcpy(bytes.data() + 0x00, &total, 8);
-        std::memcpy(bytes.data() + 0x08, &base_alignment, 8);
-        std::memcpy(bytes.data() + 0x10, &mips, 4);
-        std::memcpy(bytes.data() + 0x14, &planes, 4);
+        std::memcpy(bytes + 0x00, &total, 8);
+        std::memcpy(bytes + 0x08, &base_alignment, 8);
+        std::memcpy(bytes + 0x10, &mips, 4);
+        std::memcpy(bytes + 0x14, &planes, 4);
         for (uint32_t p = 0; p < planes; ++p) {
-            uint8_t* plane = bytes.data() + kXgLayoutPlaneOffset + p * kXgLayoutPlaneSize;
+            uint8_t* plane = bytes + kXgLayoutPlaneOffset + p * kXgLayoutPlaneSize;
             // Plane header (hypothesis): +0x00 usage (planar: 1 depth, 2 stencil), +0x04 bytes per
             // element, +0x08 size, +0x10 offset from the resource base, +0x18 base alignment.
             const playgta6::gpu::gfx10::TextureLayoutDesc& td = planar_ ? plane_desc_[p] : tiled_desc_;
@@ -967,7 +1118,7 @@ public:
                 std::memcpy(plane + kXgPlaneMipOffset + m * kXgMipLayoutSize, &gm, sizeof(gm));
             }
         }
-        return com::write_guest(out, bytes.data(), bytes.size()) ? kOk : com::E_POINTER_HR;
+        return com::write_guest(out, bytes, sizeof(bytes)) ? kOk : com::E_POINTER_HR;
     }
 
     // 8
@@ -1122,7 +1273,7 @@ public:
                            uint64_t tilings) {
         const ElementInfo e = element_info(desc_.format);
         XgTileShape t = tile_shape(desc_.dimension, e);
-        const uint32_t mips = layout_.mip_levels;
+        const uint32_t mips = std::min<uint32_t>(layout_.mip_levels, kXgMaxMips);
         const uint32_t slices = desc_.dimension == 4 ? 1u : std::max<uint32_t>(layout_.array_size, 1);
         namespace gfx10 = playgta6::gpu::gfx10;
         // Only the 64 KiB GFX10 modes use the memory-order block map. D3D12 tiled resources always
@@ -1157,7 +1308,7 @@ public:
             }
             ++standard;
         }
-        std::vector<XgSubresourceTiling> per_mip(mips);
+        std::array<XgSubresourceTiling, kXgMaxMips> per_mip{};
         uint32_t tiles_per_slice = 0;
         for (uint32_t m = 0; m < standard; ++m) {
             const Pg6XgMipLevelLayout& ml = layout_.mips[m];
@@ -1209,13 +1360,23 @@ public:
         if (!num_tilings.is_null() && num_tilings.read(capacity)) {
             const uint32_t total = mips * slices;
             const uint32_t n = first >= total ? 0 : std::min(capacity, total - first);
-            for (uint32_t i = 0; i < n && tilings != 0; ++i) {
-                const uint32_t sub = first + i;
-                XgSubresourceTiling st = per_mip[sub % mips];
-                if (st.start_tile_index_in_overall_resource != kXgPackedTile) {
-                    st.start_tile_index_in_overall_resource += (sub / mips) * slice_tiles;
+            if (n != 0 && tilings != 0 && mips != 0) {
+                constexpr uint32_t kBatch = 64;
+                XgSubresourceTiling batch[kBatch];
+                uint32_t written = 0;
+                while (written < n) {
+                    const uint32_t chunk = std::min(n - written, kBatch);
+                    for (uint32_t j = 0; j < chunk; ++j) {
+                        const uint32_t sub = first + written + j;
+                        XgSubresourceTiling st = per_mip[sub % mips];
+                        if (st.start_tile_index_in_overall_resource != kXgPackedTile) {
+                            st.start_tile_index_in_overall_resource += (sub / mips) * slice_tiles;
+                        }
+                        batch[j] = st;
+                    }
+                    com::write_guest(tilings + 12ull * written, batch, static_cast<size_t>(chunk) * 12u);
+                    written += chunk;
                 }
-                com::write_guest(tilings + 12ull * i, st);
             }
             num_tilings.write(n);
         }
@@ -1317,12 +1478,37 @@ private:
         if (row_pitch < row_bytes || (d > 1 && slice_pitch < uint64_t{row_pitch} * rows)) {
             return com::E_INVALIDARG_HR;
         }
+        const bool tightly_packed =
+            row_pitch == row_bytes && (d == 1 || slice_pitch == uint64_t{row_pitch} * rows);
         std::vector<uint8_t> linear(size_t{row_bytes} * rows * d);
-        for (uint32_t z = 0; z < d; ++z) {
-            for (uint32_t y = 0; y < rows; ++y) {
-                const uint64_t from = src + uint64_t{z} * slice_pitch + uint64_t{y} * row_pitch;
-                if (!com::read_guest(from, linear.data() + (size_t{z} * rows + y) * row_bytes, row_bytes)) {
-                    return com::E_INVALIDARG_HR;
+        if (tightly_packed) {
+            if (!com::read_guest(src, linear.data(), linear.size())) {
+                return com::E_INVALIDARG_HR;
+            }
+        } else {
+            const uint64_t src_span = uint64_t{d - 1} * slice_pitch + uint64_t{rows - 1} * row_pitch + row_bytes;
+            bool copied = false;
+            if (!VirtualMemoryArena::DiagnosticReads::active()) {
+                const com::GuestRangeView view(src, static_cast<size_t>(src_span));
+                if (const uint8_t* src_host = view.data(); src_host != nullptr) {
+                    for (uint32_t z = 0; z < d; ++z) {
+                        const uint8_t* slice_base = src_host + uint64_t{z} * slice_pitch;
+                        for (uint32_t y = 0; y < rows; ++y) {
+                            std::memcpy(linear.data() + (size_t{z} * rows + y) * row_bytes,
+                                        slice_base + uint64_t{y} * row_pitch, row_bytes);
+                        }
+                    }
+                    copied = true;
+                }
+            }
+            if (!copied) {
+                for (uint32_t z = 0; z < d; ++z) {
+                    for (uint32_t y = 0; y < rows; ++y) {
+                        const uint64_t from = src + uint64_t{z} * slice_pitch + uint64_t{y} * row_pitch;
+                        if (!com::read_guest(from, linear.data() + (size_t{z} * rows + y) * row_bytes, row_bytes)) {
+                            return com::E_INVALIDARG_HR;
+                        }
+                    }
                 }
             }
         }
@@ -1396,11 +1582,19 @@ private:
         if (!decoded.ok || linear.size() < size_t{row_bytes} * rows * d) {
             return com::E_INVALIDARG_HR;
         }
-        for (uint32_t z = 0; z < d; ++z) {
-            for (uint32_t y = 0; y < rows; ++y) {
-                const uint64_t to = dst + uint64_t{z} * slice_pitch + uint64_t{y} * row_pitch;
-                if (!com::write_guest(to, linear.data() + (size_t{z} * rows + y) * row_bytes, row_bytes)) {
-                    return com::E_INVALIDARG_HR;
+        const bool tightly_packed =
+            row_pitch == row_bytes && (d == 1 || slice_pitch == uint64_t{row_pitch} * rows);
+        if (tightly_packed) {
+            if (!com::write_guest(dst, linear.data(), size_t{row_bytes} * rows * d)) {
+                return com::E_INVALIDARG_HR;
+            }
+        } else {
+            for (uint32_t z = 0; z < d; ++z) {
+                for (uint32_t y = 0; y < rows; ++y) {
+                    const uint64_t to = dst + uint64_t{z} * slice_pitch + uint64_t{y} * row_pitch;
+                    if (!com::write_guest(to, linear.data() + (size_t{z} * rows + y) * row_bytes, row_bytes)) {
+                        return com::E_INVALIDARG_HR;
+                    }
                 }
             }
         }
@@ -1535,14 +1729,14 @@ const com::Interface<GameInputDeviceObj>& GameInputReadingObj::kIDevice() {
     return guest_api::kIDevice;
 }
 
-HResult GameInputApi::emit(const Snapshot& s, OutPtr out) {
+HResult GameInputApi::emit_va(const Snapshot& s, uint64_t* out_va) {
     com::InterfaceArg<GameInputDeviceObj> device;
     if (s.kind == DeviceKind::Gamepad) {
         device = gamepad_;
     } else if (s.kind == DeviceKind::Keyboard) {
         device = keyboard_;
     } else {
-        device = ensure_mouse_device();
+        device = resolve_mouse_device();
         if (!device) {
             return com::E_OUTOFMEMORY_HR;
         }
@@ -1552,7 +1746,7 @@ HResult GameInputApi::emit(const Snapshot& s, OutPtr out) {
     if (!reading) {
         return com::E_OUTOFMEMORY_HR;
     }
-    out.write(reading.detach(kIReading));
+    *out_va = reading.detach(kIReading);
     return kOk;
 }
 
@@ -1691,8 +1885,7 @@ HResult xg_suggest_swizzle_mode(uint64_t desc, uint32_t /*flags*/, GuestPtr<uint
 }  // namespace
 
 GameInputRumbleParams virtual_gamepad_rumble() {
-    std::lock_guard<std::mutex> lock(rumble_mutex());
-    return rumble_state();
+    return rumble_store().load_params();
 }
 
 void detail::reset_input_guest() {
@@ -1705,9 +1898,11 @@ void detail::reset_input_guest() {
         st.mouse.reset();
         st.mouse_materialized.store(false, std::memory_order_release);
     }
-    std::lock_guard<std::mutex> lock(rumble_mutex());
-    rumble_state() = GameInputRumbleParams{};
-    rumble_telemetry_state() = os::RumbleTelemetry{};
+    RumbleStore& rs = rumble_store();
+    std::lock_guard<std::mutex> lock(rs.mutex);
+    rs.params = GameInputRumbleParams{};
+    rs.telemetry = os::RumbleTelemetry{};
+    rs.publish_locked();
 }
 
 }  // namespace playgta6::os::scarlett::guest_api
@@ -1715,13 +1910,14 @@ void detail::reset_input_guest() {
 namespace playgta6::os {
 
 RumbleTelemetry game_input_rumble_telemetry() {
-    std::lock_guard<std::mutex> lock(scarlett::guest_api::rumble_mutex());
-    return scarlett::guest_api::rumble_telemetry_state();
+    return scarlett::guest_api::rumble_store().load_telemetry();
 }
 
 void reset_game_input_rumble_telemetry() {
-    std::lock_guard<std::mutex> lock(scarlett::guest_api::rumble_mutex());
-    scarlett::guest_api::rumble_telemetry_state() = RumbleTelemetry{};
+    auto& rs = scarlett::guest_api::rumble_store();
+    std::lock_guard<std::mutex> lock(rs.mutex);
+    rs.telemetry = RumbleTelemetry{};
+    rs.publish_locked();
 }
 
 bool game_input_guest_temporal_reading(uint64_t game_input_va,
@@ -1748,20 +1944,9 @@ bool game_input_guest_temporal_reading(uint64_t game_input_va,
         return false;
     }
     auto dev = com::InterfaceArg<Dev>::resolve(device_va);
-    const uint64_t out_slot = com::guest_alloc(sizeof(uint64_t));
-    if (out_slot == 0) {
-        if (out_hr != nullptr) {
-            *out_hr = com::E_OUTOFMEMORY_HR;
-        }
-        return false;
-    }
-    const com::HResult hr = api->GetTemporalReading(timestamp_us, std::move(dev), com::OutPtr(out_slot));
     uint64_t reading_va = 0;
-    com::read_guest(out_slot, reading_va);
-    com::guest_free(out_slot);
-    if (out_reading_va != nullptr) {
-        *out_reading_va = reading_va;
-    }
+    const com::HResult hr = api->get_temporal_reading_va(timestamp_us, dev, &reading_va);
+    *out_reading_va = reading_va;
     if (out_hr != nullptr) {
         *out_hr = hr;
     }

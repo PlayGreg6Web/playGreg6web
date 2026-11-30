@@ -538,6 +538,81 @@ void test_determinism() {
     CHECK(virtual_cpu().check_consistency());
 }
 
+void test_brand_slices_apic_bits_and_high_contention_tsc() {
+    // Brand string edge lengths (0, 15, 16, 17, 32, 47, 60 -> truncated to 47 + NUL).
+    for (size_t len : {size_t{0}, size_t{15}, size_t{16}, size_t{17}, size_t{32}, size_t{47}, size_t{60}}) {
+        VirtualCpu cpu;
+        cpu.brand.assign(len, 'X');
+        for (size_t i = 0; i < len; ++i) {
+            cpu.brand[i] = static_cast<char>('A' + (i % 26));
+        }
+        std::string got;
+        for (uint32_t leaf = 0x80000002u; leaf <= 0x80000004u; ++leaf) {
+            const CpuidResult b = cpu.cpuid(leaf, 0);
+            got += text_of({b.eax, b.ebx, b.ecx, b.edx});
+        }
+        CHECK(got.size() == 48);
+        CHECK(got[47] == '\0');
+        const size_t expected_len = std::min<size_t>(len, 47);
+        CHECK(got.substr(0, expected_len) == cpu.brand.substr(0, expected_len));
+        for (size_t i = expected_len; i < 48; ++i) {
+            CHECK(got[i] == '\0');
+        }
+    }
+
+    // APIC ID width across power-of-two boundaries.
+    struct ApicCase { uint32_t procs; uint32_t expected_bits; uint32_t expected_nc; };
+    const ApicCase cases[] = {
+        {0, 0, 0}, {1, 0, 0}, {2, 1, 1}, {3, 2, 2}, {4, 2, 3}, {5, 3, 4},
+        {8, 3, 7}, {9, 4, 8}, {16, 4, 15}, {128, 7, 127}, {129, 8, 128}, {255, 8, 254}, {300, 8, 254},
+    };
+    for (const ApicCase& c : cases) {
+        VirtualCpu cpu;
+        cpu.logical_processors = c.procs;
+        const CpuidResult e8 = cpu.cpuid(0x80000008u, 0);
+        CHECK((e8.ecx & 0xFFu) == c.expected_nc);
+        CHECK(((e8.ecx >> 12) & 0xFu) == c.expected_bits);
+    }
+
+    // XCR0 fast path respects SSE/SSE2 -> AVX dependency chain.
+    {
+        VirtualCpu cpu;
+        cpu.features.avx = true;
+        cpu.features.sse = false;
+        CHECK(cpu.xcr0() == 3u);
+        cpu.features.sse = true;
+        cpu.features.sse2 = false;
+        CHECK(cpu.xcr0() == 3u);
+        cpu.features.sse2 = true;
+        CHECK(cpu.xcr0() == 7u);
+    }
+
+    // 8-thread tight TSC contention stress (hammers wait-free fetch_add fast path).
+    constexpr int kThreads = 8;
+    constexpr int kPerThread = 10000;
+    std::vector<std::vector<uint64_t>> seen(kThreads);
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back([&seen, t] {
+            seen[t].reserve(kPerThread);
+            for (int i = 0; i < kPerThread; ++i) {
+                seen[t].push_back(read_guest_tsc());
+            }
+        });
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    std::vector<uint64_t> all;
+    all.reserve(kThreads * kPerThread);
+    for (const auto& v : seen) {
+        CHECK(std::adjacent_find(v.begin(), v.end(), [](uint64_t a, uint64_t b) { return b <= a; }) == v.end());
+        all.insert(all.end(), v.begin(), v.end());
+    }
+    std::sort(all.begin(), all.end());
+    CHECK(std::adjacent_find(all.begin(), all.end()) == all.end());
+}
+
 }  // namespace
 
 int main() {
@@ -555,6 +630,7 @@ int main() {
     test_rdtsc();
     test_rdtscp_aux();
     test_determinism();
+    test_brand_slices_apic_bits_and_high_contention_tsc();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

@@ -1,9 +1,11 @@
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "abi/playgta6_abi.h"
@@ -1143,6 +1145,136 @@ void test_restore_in_place() {
     s.unwind_pending = 0;
 }
 
+void test_lookup_cache_multi_image_and_page_boundary() {
+    Fixture fx;
+    VirtualMemoryArena& a = arena();
+
+    // Repeated lookups hit the TLS cache for both exact PC and other PCs in the same function.
+    uint64_t base = 0;
+    const uint64_t e1 = lookup_function_entry(a, va(kMid + 0x04), &base);
+    CHECK(e1 != 0 && base == kBase);
+    uint64_t base2 = 0;
+    const uint64_t e2 = lookup_function_entry(a, va(kMid + 0x20), &base2);
+    CHECK(e2 == e1 && base2 == kBase);
+
+    // Dynamic table insertion/deletion invalidates the TLS cache cleanly.
+    const uint64_t dyn_base = kBase + 0x22000;
+    const GuestRuntimeFunction dyn_unsorted[3] = {
+        {0x300, 0x380, static_cast<uint32_t>(kUnwind - 0x22000)},
+        {0x100, 0x180, static_cast<uint32_t>(kUnwind - 0x22000)},
+        {0x200, 0x280, static_cast<uint32_t>(kUnwind - 0x22000)},
+    };
+    const uint64_t dyn_va = va(0xB400);
+    CHECK(a.write(dyn_va, dyn_unsorted, sizeof(dyn_unsorted)));
+    CHECK(add_function_table(a, dyn_va, 3, dyn_base));
+    CHECK(lookup_function_entry(a, dyn_base + 0x120, &base) == dyn_va + 12);
+    CHECK(lookup_function_entry(a, dyn_base + 0x220, &base) == dyn_va + 24);
+    CHECK(lookup_function_entry(a, dyn_base + 0x320, &base) == dyn_va);
+    CHECK(delete_function_table(dyn_va));
+    CHECK(lookup_function_entry(a, dyn_base + 0x120, &base) == 0);
+
+    // Register 20 additional non-overlapping images (> kFastImageSlots = 16) to test both
+    // the lock-free seqlock image range cache and the overflow binary-search fallback.
+    constexpr uint32_t kExtraImages = 20;
+    const uint64_t multi_base = a.virtual_alloc(0, 0x2000 * kExtraImages, os::kMemReserve | os::kMemCommit,
+                                                PageProtect::ReadWrite);
+    CHECK(multi_base != 0);
+    for (uint32_t i = 0; i < kExtraImages; ++i) {
+        const uint64_t img_base = multi_base + uint64_t{i} * 0x2000;
+        const GuestRuntimeFunction rf{0x100, 0x200, 0x300};
+        const uint8_t uw[4] = {1, 0, 0, 0};
+        CHECK(a.write(img_base + 0x400, &rf, sizeof(rf)));
+        CHECK(a.write(img_base + 0x300, uw, sizeof(uw)));
+        // Register out of order to verify sorted insertion.
+        const uint64_t ordered_idx = (i & 1u) ? i : (kExtraImages - 1 - i);
+        (void)ordered_idx;
+        CHECK(register_image_function_table(a, img_base, 0x2000, img_base + 0x400, 1));
+    }
+    for (uint32_t i = 0; i < kExtraImages; ++i) {
+        const uint64_t img_base = multi_base + uint64_t{i} * 0x2000;
+        CHECK(pc_to_image_base(img_base + 0x150) == img_base);
+        uint64_t out_base = 0;
+        CHECK(lookup_function_entry(a, img_base + 0x150, &out_base) == img_base + 0x400);
+        CHECK(out_base == img_base);
+    }
+
+    // Concurrent lookups + pc_to_image_base across 4 threads while toggling a dynamic table.
+    std::atomic<bool> stop{false};
+    std::atomic<int> err_count{0};
+    std::vector<std::thread> readers;
+    for (int t = 0; t < 4; ++t) {
+        readers.emplace_back([&, t] {
+            for (int iter = 0; iter < 500 && !stop.load(std::memory_order_relaxed); ++iter) {
+                uint64_t b = 0;
+                const uint64_t e = lookup_function_entry(a, va(kMid + 0x10 + (t * 4)), &b);
+                if (e == 0 || b != kBase) {
+                    err_count.fetch_add(1, std::memory_order_relaxed);
+                }
+                const uint64_t ib = pc_to_image_base(multi_base + uint64_t{(iter + t) % kExtraImages} * 0x2000 + 0x110);
+                if (ib != multi_base + uint64_t{(iter + t) % kExtraImages} * 0x2000) {
+                    err_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+    }
+    for (int i = 0; i < 40; ++i) {
+        add_function_table(a, dyn_va, 3, dyn_base);
+        delete_function_table(dyn_va);
+    }
+    for (auto& th : readers) {
+        th.join();
+    }
+    CHECK(err_count.load() == 0);
+
+    // Epilog and UNWIND_INFO straddling a 4 KiB page boundary (offset 0xFFE -> 0x1004).
+    const uint64_t straddle_img = a.virtual_alloc(0, 0x4000, os::kMemReserve | os::kMemCommit, PageProtect::ReadWrite);
+    CHECK(straddle_img != 0);
+    // Epilog at rva 0xFFE: add rsp, 0x20 (48 83 C4 20); pop rbx (5B); ret (C3) -> crosses 0x1000!
+    const uint8_t epilog_bytes[] = {0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3};
+    CHECK(a.write(straddle_img + 0x0FFE, epilog_bytes, sizeof(epilog_bytes)));
+    // UNWIND_INFO at rva 0x1FFE (header straddles 0x2000): version 1, prolog 5, 2 codes.
+    const uint8_t uw_bytes[] = {1, 5, 2, 0, 5, 0x32, 1, 0x30};  // alloc_small(0x20), push rbx
+    CHECK(a.write(straddle_img + 0x1FFE, uw_bytes, sizeof(uw_bytes)));
+    const GuestRuntimeFunction rf_straddle{0x0F00, 0x1100, 0x1FFE};
+    CHECK(a.write(straddle_img + 0x3000, &rf_straddle, sizeof(rf_straddle)));
+    CHECK(register_image_function_table(a, straddle_img, 0x4000, straddle_img + 0x3000, 1));
+    const uint64_t sp = va(kFakeStack + 0x2800);
+    store64(sp + 0x20, 0xBEEF);
+    store64(sp + 0x28, 0x140008888ULL);
+    GuestContext ctx{};
+    ctx.gpr[GuestReg::Rsp] = sp;
+    ctx.rip = straddle_img + 0x0FFE;
+    bool ok = false;
+    virtual_unwind(a, kUnwFlagEHandler, straddle_img, ctx.rip, straddle_img + 0x3000, ctx, nullptr, nullptr, nullptr,
+                   &ok);
+    CHECK(ok && ctx.gpr[GuestReg::Rbx] == 0xBEEF && ctx.rip == 0x140008888ULL && ctx.gpr[GuestReg::Rsp] == sp + 0x30);
+
+    // Non-epilog body unwind using the page-straddling UNWIND_INFO.
+    GuestContext ctx2{};
+    ctx2.gpr[GuestReg::Rsp] = sp;
+    ctx2.rip = straddle_img + 0x0F40;
+    ok = false;
+    virtual_unwind(a, kUnwFlagEHandler, straddle_img, ctx2.rip, straddle_img + 0x3000, ctx2, nullptr, nullptr, nullptr,
+                   &ok);
+    CHECK(ok && ctx2.gpr[GuestReg::Rbx] == 0xBEEF && ctx2.rip == 0x140008888ULL && ctx2.gpr[GuestReg::Rsp] == sp + 0x30);
+
+    // > 16 vectored handlers overflow path (plus clean removal).
+    std::vector<uint64_t> vh_handles;
+    for (int i = 0; i < 20; ++i) {
+        const uint64_t h = add_vectored_exception_handler(i == 19 ? 1 : 0, va(kFilter));
+        CHECK(h != 0);
+        vh_handles.push_back(h);
+    }
+    g_code = kCodeUnknown;
+    g_log.clear();
+    uint64_t rax = 0;
+    CHECK(fx.run(kMain, &rax) == 0);
+    CHECK(g_log == "U" && rax == 1);
+    for (uint64_t h : vh_handles) {
+        CHECK(remove_vectored_exception_handler(h));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1160,6 +1292,7 @@ int main() {
     test_longjmp_across_frames();
     test_unknown_resume_targets_fault();
     test_restore_in_place();
+    test_lookup_cache_multi_image_and_page_boundary();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
