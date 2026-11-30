@@ -1052,6 +1052,11 @@ inline std::string failure_group_key(const std::string& kind, uint64_t vs, uint6
     std::snprintf(b, sizeof b, "|%016llx|%016llx", static_cast<unsigned long long>(vs), static_cast<unsigned long long>(fs));
     return kind + b;
 }
+// After a device recovery the journal replay builds every pipeline again: one that fails with a group that
+// already failed is that failure again (recovery_replay_pipeline_failures), not a new one.
+inline bool replayed_pipeline_failure(const std::map<std::string, uint64_t>& groups, const std::string& group, bool recovered) {
+    return recovered && groups.count(group) != 0;
+}
 struct FailureGroup {
     std::string kind;
     uint64_t vs = 0, fs = 0, count = 0;

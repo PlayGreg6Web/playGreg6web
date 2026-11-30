@@ -110,8 +110,8 @@
     if (!(buf instanceof ArrayBuffer)) {
       return false;
     }
-    if (buf.detached === true) {
-      return true;
+    if (typeof buf.detached === 'boolean') {
+      return buf.detached;
     }
     try {
       // Accessing byteLength never throws in ES2024, but guard older engines.
@@ -176,21 +176,47 @@
       return targets;
     }
 
+    const isTyped = ArrayBuffer.isView(interleaved);
     if (channels === 2) {
       const ch0 = targets[0];
       const ch1 = targets[1];
-      for (let f = 0; f < frames; f++) {
-        const idx = f * 2;
-        const l = interleaved[idx];
-        const r = interleaved[idx + 1];
-        ch0[f] = Number.isFinite(l) ? l : 0.0;
-        ch1[f] = Number.isFinite(r) ? r : 0.0;
+      if (isTyped) {
+        for (let f = 0; f < frames; f++) {
+          const idx = f << 1;
+          const l = interleaved[idx];
+          const r = interleaved[idx + 1];
+          ch0[f] = l - l === 0 ? l : 0.0;
+          ch1[f] = r - r === 0 ? r : 0.0;
+        }
+      } else {
+        for (let f = 0; f < frames; f++) {
+          const idx = f << 1;
+          const l = interleaved[idx];
+          const r = interleaved[idx + 1];
+          ch0[f] = Number.isFinite(l) ? l : 0.0;
+          ch1[f] = Number.isFinite(r) ? r : 0.0;
+        }
       }
     } else if (channels === 1) {
       const ch0 = targets[0];
+      if (isTyped) {
+        for (let f = 0; f < frames; f++) {
+          const v = interleaved[f];
+          ch0[f] = v - v === 0 ? v : 0.0;
+        }
+      } else {
+        for (let f = 0; f < frames; f++) {
+          const v = interleaved[f];
+          ch0[f] = Number.isFinite(v) ? v : 0.0;
+        }
+      }
+    } else if (isTyped) {
       for (let f = 0; f < frames; f++) {
-        const v = interleaved[f];
-        ch0[f] = Number.isFinite(v) ? v : 0.0;
+        const base = f * channels;
+        for (let c = 0; c < channels; c++) {
+          const v = interleaved[base + c];
+          targets[c][f] = v - v === 0 ? v : 0.0;
+        }
       }
     } else {
       for (let f = 0; f < frames; f++) {
@@ -257,24 +283,24 @@
       const ch0 = planarChannels[0];
       const ch1 = planarChannels[1];
       for (let f = 0; f < frames; f++) {
-        const idx = f * 2;
+        const idx = f << 1;
         const l = ch0[f];
         const r = ch1[f];
-        out[idx] = Number.isFinite(l) ? l : 0.0;
-        out[idx + 1] = Number.isFinite(r) ? r : 0.0;
+        out[idx] = l - l === 0 ? l : 0.0;
+        out[idx + 1] = r - r === 0 ? r : 0.0;
       }
     } else if (channels === 1) {
       const ch0 = planarChannels[0];
       for (let f = 0; f < frames; f++) {
         const v = ch0[f];
-        out[f] = Number.isFinite(v) ? v : 0.0;
+        out[f] = v - v === 0 ? v : 0.0;
       }
     } else {
       for (let f = 0; f < frames; f++) {
         const base = f * channels;
         for (let c = 0; c < channels; c++) {
           const v = planarChannels[c][f];
-          out[base + c] = Number.isFinite(v) ? v : 0.0;
+          out[base + c] = v - v === 0 ? v : 0.0;
         }
       }
     }
@@ -756,6 +782,43 @@
     }
   }
 
+  function finishExtractOk(outRes, pcm, copiedFromSab, sanitizedSamples) {
+    if (outRes) {
+      outRes.ok = true;
+      outRes.pcm = pcm;
+      outRes.copiedFromSab = copiedFromSab;
+      outRes.sanitizedSamples = sanitizedSamples;
+      outRes.error = '';
+      return outRes;
+    }
+    return { ok: true, pcm, copiedFromSab, sanitizedSamples };
+  }
+
+  function finishExtractErr(outRes, error) {
+    if (outRes) {
+      outRes.ok = false;
+      outRes.pcm = null;
+      outRes.copiedFromSab = false;
+      outRes.sanitizedSamples = 0;
+      outRes.error = error;
+      return outRes;
+    }
+    return { ok: false, error };
+  }
+
+  function finishPlanarErr(outRes, error) {
+    if (outRes) {
+      outRes.ok = false;
+      outRes.pcm = null;
+      outRes.copiedFromSab = false;
+      outRes.sanitizedSamples = 0;
+      outRes.channels = 0;
+      outRes.error = error;
+      return outRes;
+    }
+    return { ok: false, pcm: null, copiedFromSab: false, sanitizedSamples: 0, channels: 0, error };
+  }
+
   /**
    * Validates and extracts PCM Float32 samples safely from any supported payload.
    * - Rejects null, malformed types, detached ArrayBuffers, and oversized payloads.
@@ -787,38 +850,16 @@
         ? options.outResult
         : null;
 
-    const finishOk = (pcm, copiedFromSab, sanitizedSamples) => {
-      if (outRes) {
-        outRes.ok = true;
-        outRes.pcm = pcm;
-        outRes.copiedFromSab = copiedFromSab;
-        outRes.sanitizedSamples = sanitizedSamples;
-        outRes.error = '';
-        return outRes;
-      }
-      return { ok: true, pcm, copiedFromSab, sanitizedSamples };
-    };
-    const finishErr = (error) => {
-      if (outRes) {
-        outRes.ok = false;
-        outRes.pcm = null;
-        outRes.copiedFromSab = false;
-        outRes.sanitizedSamples = 0;
-        outRes.error = error;
-        return outRes;
-      }
-      return { ok: false, error };
-    };
-
     if (samples === null || samples === undefined) {
-      return finishErr('PCM samples missing or null');
+      return finishExtractErr(outRes, 'PCM samples missing or null');
     }
 
     // 1. Raw SharedArrayBuffer
     if (isSharedArrayBuffer(samples)) {
       const byteLen = samples.byteLength;
       if (byteLen > maxPcmBytes) {
-        return finishErr(
+        return finishExtractErr(
+          outRes,
           `PCM payload (${byteLen} bytes) exceeds max allowed (${maxPcmBytes} bytes)`
         );
       }
@@ -833,24 +874,25 @@
       let sanitizedSamples = 0;
       for (let i = 0; i < sampleCount; i++) {
         const v = view[i];
-        if (Number.isFinite(v)) {
+        if (v - v === 0) {
           copy[i] = v;
         } else {
           copy[i] = 0.0;
           sanitizedSamples += 1;
         }
       }
-      return finishOk(copy, true, sanitizedSamples);
+      return finishExtractOk(outRes, copy, true, sanitizedSamples);
     }
 
     // 2. Raw ArrayBuffer
     if (samples instanceof ArrayBuffer) {
       if (isDetachedArrayBuffer(samples)) {
-        return finishErr('PCM ArrayBuffer is detached');
+        return finishExtractErr(outRes, 'PCM ArrayBuffer is detached');
       }
       const byteLen = samples.byteLength;
       if (byteLen > maxPcmBytes) {
-        return finishErr(
+        return finishExtractErr(
+          outRes,
           `PCM payload (${byteLen} bytes) exceeds max allowed (${maxPcmBytes} bytes)`
         );
       }
@@ -862,7 +904,8 @@
       let sanitizedSamples = 0;
       let copy = null;
       for (let i = 0; i < sampleCount; i++) {
-        if (!Number.isFinite(view[i])) {
+        const v = view[i];
+        if (v - v !== 0) {
           if (!copy) {
             copy = scratch
               ? scratch.acquireFloat32('extract', sampleCount)
@@ -873,7 +916,7 @@
           sanitizedSamples += 1;
         }
       }
-      return finishOk(copy || view, false, sanitizedSamples);
+      return finishExtractOk(outRes, copy || view, false, sanitizedSamples);
     }
 
     // 3. TypedArray or DataView (Float32Array, Uint8Array, etc.)
@@ -886,27 +929,27 @@
         byteOffset = samples.byteOffset;
         byteLength = samples.byteLength;
       } catch (_err) {
-        return finishErr('PCM TypedArray view is unreadable or detached');
+        return finishExtractErr(outRes, 'PCM TypedArray view is unreadable or detached');
       }
 
       if (!backing) {
-        return finishErr('PCM view has no backing buffer');
+        return finishExtractErr(outRes, 'PCM view has no backing buffer');
       }
       const fromSab = isSharedArrayBuffer(backing);
       if (!fromSab && isDetachedArrayBuffer(backing)) {
-        return finishErr('PCM TypedArray backing ArrayBuffer is detached');
+        return finishExtractErr(outRes, 'PCM TypedArray backing ArrayBuffer is detached');
       }
       if (byteLength > maxPcmBytes) {
-        return finishErr(
+        return finishExtractErr(
+          outRes,
           `PCM payload (${byteLength} bytes) exceeds max allowed (${maxPcmBytes} bytes)`
         );
       }
 
-      const alignedByteLength =
-        Math.floor(byteLength / Float32Array.BYTES_PER_ELEMENT) * Float32Array.BYTES_PER_ELEMENT;
-      const sampleCount = alignedByteLength / Float32Array.BYTES_PER_ELEMENT;
+      const alignedByteLength = byteLength & ~3;
+      const sampleCount = alignedByteLength >>> 2;
 
-      if (fromSab || byteOffset % Float32Array.BYTES_PER_ELEMENT !== 0) {
+      if (fromSab || (byteOffset & 3) !== 0) {
         // Always copy SAB-backed or unaligned views into a standalone or reusable scratch ArrayBuffer.
         let copy;
         let sanitizedSamples = 0;
@@ -916,21 +959,25 @@
             : new Float32Array(sampleCount);
           for (let i = 0; i < sampleCount; i++) {
             const v = samples[i];
-            if (Number.isFinite(v)) {
+            if (v - v === 0) {
               copy[i] = v;
             } else {
               copy[i] = 0.0;
               sanitizedSamples += 1;
             }
           }
-          return finishOk(copy, fromSab, sanitizedSamples);
+          return finishExtractOk(outRes, copy, fromSab, sanitizedSamples);
         }
 
         if (scratch && typeof scratch.acquireFloat32WithBytes === 'function') {
           const pair = scratch.acquireFloat32WithBytes('extract', sampleCount);
           if (samples instanceof Uint8Array) {
-            for (let i = 0; i < alignedByteLength; i++) {
-              pair.bytes[i] = samples[i];
+            if (samples.byteLength === alignedByteLength) {
+              pair.bytes.set(samples);
+            } else {
+              for (let i = 0; i < alignedByteLength; i++) {
+                pair.bytes[i] = samples[i];
+              }
             }
           } else {
             const srcBytes =
@@ -947,12 +994,13 @@
         }
 
         for (let i = 0; i < sampleCount; i++) {
-          if (!Number.isFinite(copy[i])) {
+          const v = copy[i];
+          if (v - v !== 0) {
             copy[i] = 0.0;
             sanitizedSamples += 1;
           }
         }
-        return finishOk(copy, fromSab, sanitizedSamples);
+        return finishExtractOk(outRes, copy, fromSab, sanitizedSamples);
       }
 
       const view =
@@ -963,25 +1011,28 @@
             : new Float32Array(backing, byteOffset, sampleCount);
       let sanitizedSamples = 0;
       let copy = null;
-      for (let i = 0; i < view.length; i++) {
-        if (!Number.isFinite(view[i])) {
+      const len = view.length;
+      for (let i = 0; i < len; i++) {
+        const v = view[i];
+        if (v - v !== 0) {
           if (!copy) {
             copy = scratch
-              ? scratch.acquireFloat32('extract', view.length)
-              : new Float32Array(view.length);
+              ? scratch.acquireFloat32('extract', len)
+              : new Float32Array(len);
             copy.set(view);
           }
           copy[i] = 0.0;
           sanitizedSamples += 1;
         }
       }
-      return finishOk(copy || view, false, sanitizedSamples);
+      return finishExtractOk(outRes, copy || view, false, sanitizedSamples);
     }
 
     // 4. Plain JS number[]
     if (Array.isArray(samples)) {
       if (samples.length > maxSamples) {
-        return finishErr(
+        return finishExtractErr(
+          outRes,
           `PCM array (${samples.length} samples) exceeds max allowed (${maxSamples} samples)`
         );
       }
@@ -992,19 +1043,20 @@
       for (let i = 0; i < samples.length; i++) {
         const v = samples[i];
         if (typeof v !== 'number') {
-          return finishErr(`PCM array contains non-numeric element at index ${i}`);
+          return finishExtractErr(outRes, `PCM array contains non-numeric element at index ${i}`);
         }
-        if (Number.isFinite(v)) {
+        if (v - v === 0) {
           out[i] = v;
         } else {
           out[i] = 0.0;
           sanitizedSamples += 1;
         }
       }
-      return finishOk(out, false, sanitizedSamples);
+      return finishExtractOk(outRes, out, false, sanitizedSamples);
     }
 
-    return finishErr(
+    return finishExtractErr(
+      outRes,
       'PCM samples must be a Float32Array, ArrayBuffer, SharedArrayBuffer, TypedArray, or number[]'
     );
   }
@@ -1036,21 +1088,8 @@
         ? options.outResult
         : null;
 
-    const finishErr = (error) => {
-      if (outRes) {
-        outRes.ok = false;
-        outRes.pcm = null;
-        outRes.copiedFromSab = false;
-        outRes.sanitizedSamples = 0;
-        outRes.channels = 0;
-        outRes.error = error;
-        return outRes;
-      }
-      return { ok: false, pcm: null, copiedFromSab: false, sanitizedSamples: 0, channels: 0, error };
-    };
-
     if (!Array.isArray(planarArr) || planarArr.length < 1 || planarArr.length > MAX_CHANNELS) {
-      return finishErr('Planar PCM payload must be an array of 1..8 Float32Array channel buffers');
+      return finishPlanarErr(outRes, 'Planar PCM payload must be an array of 1..8 Float32Array channel buffers');
     }
 
     let minFrames = Infinity;
@@ -1058,12 +1097,12 @@
     for (let c = 0; c < planarArr.length; c++) {
       const ch = planarArr[c];
       if (!(ch instanceof Float32Array)) {
-        return finishErr(`Planar PCM channel ${c} must be a Float32Array`);
+        return finishPlanarErr(outRes, `Planar PCM channel ${c} must be a Float32Array`);
       }
       if (isSharedArrayBuffer(ch.buffer)) {
         copiedFromSab = true;
       } else if (isDetachedArrayBuffer(ch.buffer)) {
-        return finishErr(`Planar PCM channel ${c} backing ArrayBuffer is detached`);
+        return finishPlanarErr(outRes, `Planar PCM channel ${c} backing ArrayBuffer is detached`);
       }
       if (ch.length < minFrames) {
         minFrames = ch.length;
@@ -1073,22 +1112,55 @@
     const chCount = planarArr.length;
     const totalBytes = minFrames * chCount * Float32Array.BYTES_PER_ELEMENT;
     if (totalBytes > maxPcmBytes) {
-      return finishErr(`PCM payload (${totalBytes} bytes) exceeds max allowed (${maxPcmBytes} bytes)`);
+      return finishPlanarErr(outRes, `PCM payload (${totalBytes} bytes) exceeds max allowed (${maxPcmBytes} bytes)`);
     }
 
     let sanitizedSamples = 0;
     const interleaved = scratch
       ? scratch.acquireFloat32('interleave', minFrames * chCount)
       : new Float32Array(minFrames * chCount);
-    for (let f = 0; f < minFrames; f++) {
-      const base = f * chCount;
-      for (let c = 0; c < chCount; c++) {
-        const v = planarArr[c][f];
-        if (Number.isFinite(v)) {
-          interleaved[base + c] = v;
+    if (chCount === 2) {
+      const ch0 = planarArr[0];
+      const ch1 = planarArr[1];
+      for (let f = 0; f < minFrames; f++) {
+        const base = f << 1;
+        const l = ch0[f];
+        const r = ch1[f];
+        if (l - l === 0) {
+          interleaved[base] = l;
         } else {
-          interleaved[base + c] = 0.0;
+          interleaved[base] = 0.0;
           sanitizedSamples += 1;
+        }
+        if (r - r === 0) {
+          interleaved[base + 1] = r;
+        } else {
+          interleaved[base + 1] = 0.0;
+          sanitizedSamples += 1;
+        }
+      }
+    } else if (chCount === 1) {
+      const ch0 = planarArr[0];
+      for (let f = 0; f < minFrames; f++) {
+        const v = ch0[f];
+        if (v - v === 0) {
+          interleaved[f] = v;
+        } else {
+          interleaved[f] = 0.0;
+          sanitizedSamples += 1;
+        }
+      }
+    } else {
+      for (let f = 0; f < minFrames; f++) {
+        const base = f * chCount;
+        for (let c = 0; c < chCount; c++) {
+          const v = planarArr[c][f];
+          if (v - v === 0) {
+            interleaved[base + c] = v;
+          } else {
+            interleaved[base + c] = 0.0;
+            sanitizedSamples += 1;
+          }
         }
       }
     }
@@ -1851,14 +1923,13 @@
     }
     let clipped = 0;
     let peak = 0.0;
+    const negKnee = -knee;
+    const headroom = 1.0 - knee;
 
-    for (let f = 0; f < frameCount; f++) {
-      const base = f * channels;
-      let rawL;
-      let rawR;
-
-      if (channels === 6) {
-        // 5.1: FL, FR, FC, LFE, BL, BR
+    if (channels === 6) {
+      // 5.1: FL, FR, FC, LFE, BL, BR
+      for (let f = 0; f < frameCount; f++) {
+        const base = f * 6;
         let fl = src[base];
         let fr = src[base + 1];
         let fc = src[base + 2];
@@ -1866,17 +1937,64 @@
         let bl = src[base + 4];
         let br = src[base + 5];
 
-        if (!Number.isFinite(fl)) { fl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fr)) { fr = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fc)) { fc = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(lfe)) { lfe = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(bl)) { bl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(br)) { br = 0.0; nanSanitized += 1; }
+        if (fl - fl !== 0) { fl = 0.0; nanSanitized += 1; }
+        if (fr - fr !== 0) { fr = 0.0; nanSanitized += 1; }
+        if (fc - fc !== 0) { fc = 0.0; nanSanitized += 1; }
+        if (lfe - lfe !== 0) { lfe = 0.0; nanSanitized += 1; }
+        if (bl - bl !== 0) { bl = 0.0; nanSanitized += 1; }
+        if (br - br !== 0) { br = 0.0; nanSanitized += 1; }
 
-        rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
-        rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
-      } else if (channels === 8) {
-        // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
+        let rawL = fl + fc * centerGain + bl * surroundGain + lfe * lfeGain;
+        let rawR = fr + fc * centerGain + br * surroundGain + lfe * lfeGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+
+        let outL;
+        let outR;
+        if (softClip) {
+          if (rawL > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
+            outL = c > 1.0 ? 1.0 : c;
+          } else if (rawL < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+            outL = c > 1.0 ? -1.0 : -c;
+          } else {
+            outL = rawL;
+          }
+          if (rawR > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
+            outR = c > 1.0 ? 1.0 : c;
+          } else if (rawR < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+            outR = c > 1.0 ? -1.0 : -c;
+          } else {
+            outR = rawR;
+          }
+        } else {
+          if (rawL > 1.0) { clipped += 1; outL = 1.0; }
+          else if (rawL < -1.0) { clipped += 1; outL = -1.0; }
+          else { outL = rawL; }
+          if (rawR > 1.0) { clipped += 1; outR = 1.0; }
+          else if (rawR < -1.0) { clipped += 1; outR = -1.0; }
+          else { outR = rawR; }
+        }
+
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        const outIdx = f << 1;
+        out[outIdx] = outL;
+        out[outIdx + 1] = outR;
+      }
+    } else if (channels === 8) {
+      // 7.1: FL, FR, FC, LFE, BL, BR, SL, SR
+      for (let f = 0; f < frameCount; f++) {
+        const base = f << 3;
         let fl = src[base];
         let fr = src[base + 1];
         let fc = src[base + 2];
@@ -1886,70 +2004,207 @@
         let sl = src[base + 6];
         let sr = src[base + 7];
 
-        if (!Number.isFinite(fl)) { fl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fr)) { fr = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fc)) { fc = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(lfe)) { lfe = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(bl)) { bl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(br)) { br = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(sl)) { sl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(sr)) { sr = 0.0; nanSanitized += 1; }
+        if (fl - fl !== 0) { fl = 0.0; nanSanitized += 1; }
+        if (fr - fr !== 0) { fr = 0.0; nanSanitized += 1; }
+        if (fc - fc !== 0) { fc = 0.0; nanSanitized += 1; }
+        if (lfe - lfe !== 0) { lfe = 0.0; nanSanitized += 1; }
+        if (bl - bl !== 0) { bl = 0.0; nanSanitized += 1; }
+        if (br - br !== 0) { br = 0.0; nanSanitized += 1; }
+        if (sl - sl !== 0) { sl = 0.0; nanSanitized += 1; }
+        if (sr - sr !== 0) { sr = 0.0; nanSanitized += 1; }
 
-        rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
-        rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
-      } else if (channels === 4) {
-        // Quad: FL, FR, BL, BR
+        let rawL = fl + fc * centerGain + (bl + sl) * surroundGain + lfe * lfeGain;
+        let rawR = fr + fc * centerGain + (br + sr) * surroundGain + lfe * lfeGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+
+        let outL;
+        let outR;
+        if (softClip) {
+          if (rawL > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
+            outL = c > 1.0 ? 1.0 : c;
+          } else if (rawL < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+            outL = c > 1.0 ? -1.0 : -c;
+          } else {
+            outL = rawL;
+          }
+          if (rawR > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
+            outR = c > 1.0 ? 1.0 : c;
+          } else if (rawR < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+            outR = c > 1.0 ? -1.0 : -c;
+          } else {
+            outR = rawR;
+          }
+        } else {
+          if (rawL > 1.0) { clipped += 1; outL = 1.0; }
+          else if (rawL < -1.0) { clipped += 1; outL = -1.0; }
+          else { outL = rawL; }
+          if (rawR > 1.0) { clipped += 1; outR = 1.0; }
+          else if (rawR < -1.0) { clipped += 1; outR = -1.0; }
+          else { outR = rawR; }
+        }
+
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        const outIdx = f << 1;
+        out[outIdx] = outL;
+        out[outIdx + 1] = outR;
+      }
+    } else if (channels === 4) {
+      // Quad: FL, FR, BL, BR
+      for (let f = 0; f < frameCount; f++) {
+        const base = f << 2;
         let fl = src[base];
         let fr = src[base + 1];
         let bl = src[base + 2];
         let br = src[base + 3];
 
-        if (!Number.isFinite(fl)) { fl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fr)) { fr = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(bl)) { bl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(br)) { br = 0.0; nanSanitized += 1; }
+        if (fl - fl !== 0) { fl = 0.0; nanSanitized += 1; }
+        if (fr - fr !== 0) { fr = 0.0; nanSanitized += 1; }
+        if (bl - bl !== 0) { bl = 0.0; nanSanitized += 1; }
+        if (br - br !== 0) { br = 0.0; nanSanitized += 1; }
 
-        rawL = fl + bl * surroundGain;
-        rawR = fr + br * surroundGain;
-      } else if (channels === 2) {
-        let fl = src[base];
-        let fr = src[base + 1];
-        if (!Number.isFinite(fl)) { fl = 0.0; nanSanitized += 1; }
-        if (!Number.isFinite(fr)) { fr = 0.0; nanSanitized += 1; }
-        rawL = fl;
-        rawR = fr;
-      } else {
-        let m = src[base];
-        if (!Number.isFinite(m)) { m = 0.0; nanSanitized += 1; }
-        rawL = m;
-        rawR = m;
+        let rawL = fl + bl * surroundGain;
+        let rawR = fr + br * surroundGain;
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
+
+        let outL;
+        let outR;
+        if (softClip) {
+          if (rawL > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
+            outL = c > 1.0 ? 1.0 : c;
+          } else if (rawL < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+            outL = c > 1.0 ? -1.0 : -c;
+          } else {
+            outL = rawL;
+          }
+          if (rawR > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
+            outR = c > 1.0 ? 1.0 : c;
+          } else if (rawR < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+            outR = c > 1.0 ? -1.0 : -c;
+          } else {
+            outR = rawR;
+          }
+        } else {
+          if (rawL > 1.0) { clipped += 1; outL = 1.0; }
+          else if (rawL < -1.0) { clipped += 1; outL = -1.0; }
+          else { outL = rawL; }
+          if (rawR > 1.0) { clipped += 1; outR = 1.0; }
+          else if (rawR < -1.0) { clipped += 1; outR = -1.0; }
+          else { outR = rawR; }
+        }
+
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        const outIdx = f << 1;
+        out[outIdx] = outL;
+        out[outIdx + 1] = outR;
       }
+    } else if (channels === 2) {
+      for (let f = 0; f < frameCount; f++) {
+        const base = f << 1;
+        let rawL = src[base];
+        let rawR = src[base + 1];
+        if (rawL - rawL !== 0) { rawL = 0.0; nanSanitized += 1; }
+        if (rawR - rawR !== 0) { rawR = 0.0; nanSanitized += 1; }
 
-      if (!Number.isFinite(rawL)) { rawL = 0.0; nanSanitized += 1; }
-      if (!Number.isFinite(rawR)) { rawR = 0.0; nanSanitized += 1; }
+        let outL;
+        let outR;
+        if (softClip) {
+          if (rawL > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawL - knee) / headroom);
+            outL = c > 1.0 ? 1.0 : c;
+          } else if (rawL < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawL - knee) / headroom);
+            outL = c > 1.0 ? -1.0 : -c;
+          } else {
+            outL = rawL;
+          }
+          if (rawR > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((rawR - knee) / headroom);
+            outR = c > 1.0 ? 1.0 : c;
+          } else if (rawR < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-rawR - knee) / headroom);
+            outR = c > 1.0 ? -1.0 : -c;
+          } else {
+            outR = rawR;
+          }
+        } else {
+          if (rawL > 1.0) { clipped += 1; outL = 1.0; }
+          else if (rawL < -1.0) { clipped += 1; outL = -1.0; }
+          else { outL = rawL; }
+          if (rawR > 1.0) { clipped += 1; outR = 1.0; }
+          else if (rawR < -1.0) { clipped += 1; outR = -1.0; }
+          else { outR = rawR; }
+        }
 
-      let outL;
-      let outR;
-      if (softClip) {
-        if (rawL > knee || rawL < -knee) clipped += 1;
-        if (rawR > knee || rawR < -knee) clipped += 1;
-        outL = softClipSample(rawL, knee);
-        outR = softClipSample(rawR, knee);
-      } else {
-        if (rawL > 1.0 || rawL < -1.0) clipped += 1;
-        if (rawR > 1.0 || rawR < -1.0) clipped += 1;
-        outL = clampSample(rawL, -1.0, 1.0);
-        outR = clampSample(rawR, -1.0, 1.0);
+        const absL = outL < 0 ? -outL : outL;
+        const absR = outR < 0 ? -outR : outR;
+        if (absL > peak) peak = absL;
+        if (absR > peak) peak = absR;
+        out[base] = outL;
+        out[base + 1] = outR;
       }
+    } else {
+      // Mono -> Stereo
+      for (let f = 0; f < frameCount; f++) {
+        let m = src[f];
+        if (m - m !== 0) { m = 0.0; nanSanitized += 1; }
 
-      const absL = Math.abs(outL);
-      const absR = Math.abs(outR);
-      if (absL > peak) peak = absL;
-      if (absR > peak) peak = absR;
+        let outM;
+        if (softClip) {
+          if (m > knee) {
+            clipped += 2;
+            const c = knee + headroom * Math.tanh((m - knee) / headroom);
+            outM = c > 1.0 ? 1.0 : c;
+          } else if (m < negKnee) {
+            clipped += 2;
+            const c = knee + headroom * Math.tanh((-m - knee) / headroom);
+            outM = c > 1.0 ? -1.0 : -c;
+          } else {
+            outM = m;
+          }
+        } else if (m > 1.0) {
+          clipped += 2;
+          outM = 1.0;
+        } else if (m < -1.0) {
+          clipped += 2;
+          outM = -1.0;
+        } else {
+          outM = m;
+        }
 
-      const outIdx = f * 2;
-      out[outIdx] = outL;
-      out[outIdx + 1] = outR;
+        const absM = outM < 0 ? -outM : outM;
+        if (absM > peak) peak = absM;
+        const outIdx = f << 1;
+        out[outIdx] = outM;
+        out[outIdx + 1] = outM;
+      }
     }
 
     if (opts.stats && typeof opts.stats === 'object') {
@@ -2088,17 +2343,35 @@
       } else {
         out = new Float32Array(totalSamples);
       }
-      for (let i = 0; i < totalSamples; i++) {
-        let v = src[i];
-        if (!Number.isFinite(v)) {
-          v = 0.0;
-          nanSanitized += 1;
+      const negKnee = -knee;
+      const headroom = 1.0 - knee;
+      if (softClip) {
+        for (let i = 0; i < totalSamples; i++) {
+          let v = src[i];
+          if (v - v !== 0) {
+            v = 0.0;
+            nanSanitized += 1;
+          } else if (v > knee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((v - knee) / headroom);
+            v = c > 1.0 ? 1.0 : c;
+          } else if (v < negKnee) {
+            clipped += 1;
+            const c = knee + headroom * Math.tanh((-v - knee) / headroom);
+            v = c > 1.0 ? -1.0 : -c;
+          }
+          out[i] = v;
         }
-        if (softClip) {
-          if (v > knee || v < -knee) clipped += 1;
-          v = softClipSample(v, knee);
+      } else {
+        for (let i = 0; i < totalSamples; i++) {
+          const v = src[i];
+          if (v - v === 0) {
+            out[i] = v;
+          } else {
+            out[i] = 0.0;
+            nanSanitized += 1;
+          }
         }
-        out[i] = v;
       }
       if (state) {
         state.phase = 0.0;
@@ -2139,44 +2412,104 @@
       out = new Float32Array(outSampleCount);
     }
     const lastFrame = srcFrames - 1;
+    const negKnee = -knee;
+    const headroom = 1.0 - knee;
 
-    for (let f = 0; f < outFrames; f++) {
-      const pos = startPhase + f * step;
-      let i0 = Math.floor(pos);
-      if (i0 < 0) i0 = 0;
-      else if (i0 > lastFrame) i0 = lastFrame;
-      const frac = pos - i0;
-      const i1 = i0 < lastFrame ? i0 + 1 : lastFrame;
-      const base0 = i0 * channels;
-      const base1 = i1 * channels;
-      const outBase = f * channels;
-
-      for (let c = 0; c < channels; c++) {
-        let s0 = src[base0 + c];
-        if (!Number.isFinite(s0)) {
-          s0 = 0.0;
-          nanSanitized += 1;
-        }
-        let val;
-        if (frac <= 0 || i1 === i0) {
-          val = s0;
+    if (channels === 2 && !softClip) {
+      for (let f = 0; f < outFrames; f++) {
+        const pos = startPhase + f * step;
+        let i0 = Math.floor(pos);
+        if (i0 < 0) i0 = 0;
+        else if (i0 > lastFrame) i0 = lastFrame;
+        const frac = pos - i0;
+        const base0 = i0 << 1;
+        let l0 = src[base0];
+        let r0 = src[base0 + 1];
+        if (l0 - l0 !== 0) { l0 = 0.0; nanSanitized += 1; }
+        if (r0 - r0 !== 0) { r0 = 0.0; nanSanitized += 1; }
+        const outBase = f << 1;
+        if (frac <= 0 || i0 >= lastFrame) {
+          out[outBase] = l0;
+          out[outBase + 1] = r0;
         } else {
-          let s1 = src[base1 + c];
-          if (!Number.isFinite(s1)) {
-            s1 = 0.0;
+          const base1 = (i0 + 1) << 1;
+          let l1 = src[base1];
+          let r1 = src[base1 + 1];
+          if (l1 - l1 !== 0) { l1 = 0.0; nanSanitized += 1; }
+          if (r1 - r1 !== 0) { r1 = 0.0; nanSanitized += 1; }
+          let vL = l0 + (l1 - l0) * frac;
+          let vR = r0 + (r1 - r0) * frac;
+          if (vL - vL !== 0) { vL = 0.0; nanSanitized += 1; }
+          if (vR - vR !== 0) { vR = 0.0; nanSanitized += 1; }
+          out[outBase] = vL;
+          out[outBase + 1] = vR;
+        }
+      }
+    } else if (channels === 1 && !softClip) {
+      for (let f = 0; f < outFrames; f++) {
+        const pos = startPhase + f * step;
+        let i0 = Math.floor(pos);
+        if (i0 < 0) i0 = 0;
+        else if (i0 > lastFrame) i0 = lastFrame;
+        const frac = pos - i0;
+        let s0 = src[i0];
+        if (s0 - s0 !== 0) { s0 = 0.0; nanSanitized += 1; }
+        if (frac <= 0 || i0 >= lastFrame) {
+          out[f] = s0;
+        } else {
+          let s1 = src[i0 + 1];
+          if (s1 - s1 !== 0) { s1 = 0.0; nanSanitized += 1; }
+          let val = s0 + (s1 - s0) * frac;
+          if (val - val !== 0) { val = 0.0; nanSanitized += 1; }
+          out[f] = val;
+        }
+      }
+    } else {
+      for (let f = 0; f < outFrames; f++) {
+        const pos = startPhase + f * step;
+        let i0 = Math.floor(pos);
+        if (i0 < 0) i0 = 0;
+        else if (i0 > lastFrame) i0 = lastFrame;
+        const frac = pos - i0;
+        const i1 = i0 < lastFrame ? i0 + 1 : lastFrame;
+        const base0 = i0 * channels;
+        const base1 = i1 * channels;
+        const outBase = f * channels;
+
+        for (let c = 0; c < channels; c++) {
+          let s0 = src[base0 + c];
+          if (s0 - s0 !== 0) {
+            s0 = 0.0;
             nanSanitized += 1;
           }
-          val = s0 + (s1 - s0) * frac;
-          if (!Number.isFinite(val)) {
-            val = 0.0;
-            nanSanitized += 1;
+          let val;
+          if (frac <= 0 || i1 === i0) {
+            val = s0;
+          } else {
+            let s1 = src[base1 + c];
+            if (s1 - s1 !== 0) {
+              s1 = 0.0;
+              nanSanitized += 1;
+            }
+            val = s0 + (s1 - s0) * frac;
+            if (val - val !== 0) {
+              val = 0.0;
+              nanSanitized += 1;
+            }
           }
+          if (softClip) {
+            if (val > knee) {
+              clipped += 1;
+              const comp = knee + headroom * Math.tanh((val - knee) / headroom);
+              val = comp > 1.0 ? 1.0 : comp;
+            } else if (val < negKnee) {
+              clipped += 1;
+              const comp = knee + headroom * Math.tanh((-val - knee) / headroom);
+              val = comp > 1.0 ? -1.0 : -comp;
+            }
+          }
+          out[outBase + c] = val;
         }
-        if (softClip) {
-          if (val > knee || val < -knee) clipped += 1;
-          val = softClipSample(val, knee);
-        }
-        out[outBase + c] = val;
       }
     }
 

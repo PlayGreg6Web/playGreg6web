@@ -6,6 +6,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <thread>
@@ -152,6 +153,7 @@ struct Hit {
 
 constexpr size_t kRing = 1u << 16;
 constexpr size_t kHelpers = 8;
+constexpr unsigned kStartRetries = 40;  // scans (25 ms apart) a thread may stay unstarted before it is armed regardless
 
 struct ArmJob;
 struct Helper {
@@ -179,7 +181,13 @@ struct State {
     std::atomic<uint64_t> traps{0};
     Hit* ring = nullptr;
     PVOID handler = nullptr;
-    std::unordered_map<DWORD, uint64_t> armed;  // thread id -> generation armed
+    // Thread id -> generation armed and the thread's creation time: a thread id is reused once its
+    // thread exited, and the new thread must not inherit the old one's "armed".
+    struct Armed {
+        uint64_t gen = 0;
+        uint64_t created = 0;
+    };
+    std::unordered_map<DWORD, Armed> armed;
     std::unordered_set<DWORD> own;              // the worker and the helpers (never armed)
     std::unordered_set<DWORD> failed;           // OpenThread / context calls failed (thread gone)
     std::unordered_map<DWORD, std::unique_ptr<ArmJob>> pending;  // jobs still in flight
@@ -190,6 +198,8 @@ struct State {
     std::function<void(uint32_t, const uint64_t*)> on_armed;
     uint64_t arms = 0;
     uint64_t no_helper = 0;
+    uint64_t retries = 0;
+    std::unordered_map<DWORD, unsigned> unstarted;  // thread id -> arm jobs that found it not started or not sticking
     std::map<uint64_t, std::pair<uint64_t, std::string>> modules;  // base -> (end, name)
 };
 
@@ -333,36 +343,149 @@ struct ArmJob {
     uint64_t gen = 0;
     std::array<uint64_t, kHwWatchSlots> addr{};
     uint64_t dr7 = 0;
+    uint64_t created = 0;      // creation time of the thread the job reached (0 = unknown)
     bool slow = false;         // worker side: logged as arm_slow
-    std::atomic<int> done{0};  // 1 = armed, 2 = failed (the helper never touches the job afterwards)
+    bool assume_started = false;  // the thread kept failing to start up: arm it anyway
+    std::atomic<int> done{0};  // 1 = armed, 2 = failed, 3 = not armed, retry (the helper never touches the job afterwards)
 };
 
-void arm_one(State& s, ArmJob& job) {
-    if (s.before_suspend) {
-        s.before_suspend(job.tid);
+// True when `c` holds every canonical slot address in its DR0..DR3 with the slot enabled in DR7. A
+// slot parked on a garbage (non-canonical) pointer is not compared: the CPU sanitises such values.
+bool debug_registers_hold(const CONTEXT& c, const std::array<uint64_t, kHwWatchSlots>& addr) {
+    const uint64_t dr[kHwWatchSlots] = {c.Dr0, c.Dr1, c.Dr2, c.Dr3};
+    for (unsigned i = 0; i < kHwWatchSlots; ++i) {
+        const bool canonical = addr[i] >> 47 == 0 || addr[i] >> 47 == 0x1FFFF;
+        if (addr[i] != 0 && canonical && (dr[i] != addr[i] || ((c.Dr7 >> (2 * i)) & 1) == 0)) {
+            return false;
+        }
     }
-    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT, FALSE, job.tid);
+    return true;
+}
+
+uint64_t thread_creation_time(HANDLE t) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetThreadTimes(t, &created, &exited, &kernel, &user)) {
+        return 0;
+    }
+    return (static_cast<uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+}
+
+uint64_t thread_creation_time(DWORD tid) {
+    HANDLE t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
     if (t == nullptr) {
-        job.done.store(2, std::memory_order_release);
-        return;
+        return 0;
     }
-    bool ok = false;
-    // Nothing between Suspend and Resume allocates or takes a lock the target may hold.
-    if (SuspendThread(t) != static_cast<DWORD>(-1)) {
-        alignas(16) CONTEXT c{};
-        c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
-        if (GetThreadContext(t, &c)) {
+    const uint64_t created = thread_creation_time(t);
+    CloseHandle(t);
+    return created;
+}
+
+// What it takes to tell a thread that is still starting up from one that runs its start routine. A
+// new thread first runs ntdll's loader start-up on the CONTEXT the kernel built for it and then
+// applies that context (debug registers zero): registers set before that are lost, although a
+// read-back before it looks right. A thread past it has the return address into RtlUserThreadStart,
+// pushed by its call of BaseThreadInitThunk, near the top of its stack; one before it does not.
+struct StartProbe {
+    using QueryThread = LONG(NTAPI*)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+    QueryThread query = nullptr;
+    uint64_t start = 0;  // RtlUserThreadStart
+};
+
+const StartProbe& start_probe() {
+    static const StartProbe probe = [] {
+        StartProbe p;
+        if (HMODULE nt = GetModuleHandleW(L"ntdll.dll")) {
+            p.query = reinterpret_cast<StartProbe::QueryThread>(
+                reinterpret_cast<void*>(GetProcAddress(nt, "NtQueryInformationThread")));
+            p.start = reinterpret_cast<uint64_t>(GetProcAddress(nt, "RtlUserThreadStart"));
+        }
+        return p;
+    }();
+    return probe;
+}
+
+// `t` is suspended. True when its start routine is running (or when that cannot be told).
+bool thread_started(HANDLE t) {
+    const StartProbe& probe = start_probe();
+    if (probe.query == nullptr || probe.start == 0) {
+        return true;
+    }
+    struct {  // THREAD_BASIC_INFORMATION
+        LONG exit_status;
+        void* teb;
+        void* ids[2];
+        uint64_t affinity;
+        LONG priority, base_priority;
+    } info{};
+    uint64_t stack_base = 0;
+    if (probe.query(t, 0, &info, sizeof(info), nullptr) < 0 || info.teb == nullptr ||
+        !ReadProcessMemory(GetCurrentProcess(), static_cast<const uint8_t*>(info.teb) + sizeof(void*), &stack_base,
+                           sizeof(stack_base), nullptr) ||
+        stack_base < 0x1000) {
+        return true;
+    }
+    // The kernel starts the thread at a random depth below the top of its stack (up to a few KB), so
+    // scan the first pages; a page that is not committed yet ends the scan.
+    for (int page = 1; page <= 4; ++page) {
+        uint64_t words[512];
+        if (!ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(stack_base - page * sizeof(words)),
+                               words, sizeof(words), nullptr)) {
+            break;
+        }
+        for (uint64_t v : words) {
+            if (v > probe.start && v < probe.start + 0x100) {  // the return address, not the context's Rip (== start)
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// One suspension of `t`: sets the job's debug registers, reads them back and resumes. 1 = they hold
+// the watch, 2 = the thread could not be suspended or read, 3 = not armed (the thread is still
+// starting up, or they did not stick): the next scan tries again. Nothing between Suspend and Resume
+// allocates or takes a lock the target may hold.
+int arm_suspended(HANDLE t, const ArmJob& job) {
+    int result = 2;
+    if (SuspendThread(t) == static_cast<DWORD>(-1)) {
+        return result;
+    }
+    alignas(16) CONTEXT c{};
+    c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+    if (GetThreadContext(t, &c)) {
+        if (job.dr7 != 0 && !job.assume_started && !thread_started(t)) {
+            result = 3;
+        } else {
             c.Dr0 = job.addr[0];
             c.Dr1 = job.addr[1];
             c.Dr2 = job.addr[2];
             c.Dr3 = job.addr[3];
             c.Dr7 = job.dr7;
-            ok = SetThreadContext(t, &c) != 0;
+            if (SetThreadContext(t, &c) != 0) {
+                c.ContextFlags = CONTEXT_DEBUG_REGISTERS;
+                result = GetThreadContext(t, &c) != 0 && debug_registers_hold(c, job.addr) ? 1 : 3;
+            }
         }
-        ResumeThread(t);
     }
+    ResumeThread(t);
+    return result;
+}
+
+void arm_one(State& s, ArmJob& job) {
+    if (s.before_suspend) {
+        s.before_suspend(job.tid);
+    }
+    start_probe();  // resolved before the target is suspended (the loader lock)
+    HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_SET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                         FALSE, job.tid);
+    if (t == nullptr) {
+        job.done.store(2, std::memory_order_release);
+        return;
+    }
+    job.created = thread_creation_time(t);
+    const int result = arm_suspended(t, job);
     CloseHandle(t);
-    job.done.store(ok ? 1 : 2, std::memory_order_release);
+    job.done.store(result, std::memory_order_release);
 }
 
 void helper_loop(State& s, Helper& h) {
@@ -389,8 +512,12 @@ void reap(State& s) {
             continue;
         }
         if (done == 1) {
-            s.armed[it->first] = it->second->gen;
+            s.armed[it->first] = {it->second->gen, it->second->created};
+            s.unstarted.erase(it->first);
             ++s.arms;
+        } else if (done == 3) {
+            ++s.retries;  // not armed: the next scan hands it a new job
+            ++s.unstarted[it->first];
         } else {
             s.failed.insert(it->first);
         }
@@ -443,11 +570,27 @@ void arm_threads(State& s, uint64_t gen, bool force) {
         }
     }
     CloseHandle(snap);
+    // Forget threads that are gone, and thread ids a new thread took over.
+    const std::unordered_set<DWORD> live(tids.begin(), tids.end());
+    for (auto it = s.failed.begin(); it != s.failed.end();) {
+        it = live.count(*it) != 0 ? std::next(it) : s.failed.erase(it);
+    }
+    for (auto it = s.unstarted.begin(); it != s.unstarted.end();) {
+        it = live.count(it->first) != 0 ? std::next(it) : s.unstarted.erase(it);
+    }
+    for (auto it = s.armed.begin(); it != s.armed.end();) {
+        bool keep = live.count(it->first) != 0;
+        if (keep) {
+            const uint64_t created = thread_creation_time(it->first);  // 0: exiting just now, keep until the next scan
+            keep = created == 0 || created == it->second.created;
+        }
+        it = keep ? std::next(it) : s.armed.erase(it);
+    }
     char line[160];
     for (DWORD tid : tids) {
         auto it = s.armed.find(tid);
         if (s.pending.count(tid) != 0 || s.failed.count(tid) != 0 ||
-            (!force && it != s.armed.end() && it->second == gen)) {
+            (!force && it != s.armed.end() && it->second.gen == gen)) {
             continue;
         }
         Helper* h = idle_helper(s);
@@ -466,6 +609,8 @@ void arm_threads(State& s, uint64_t gen, bool force) {
         job->gen = gen;
         job->addr = addr;
         job->dr7 = dr7;
+        auto retry = s.unstarted.find(tid);
+        job->assume_started = retry != s.unstarted.end() && retry->second >= kStartRetries;
         ArmJob* raw = job.get();
         s.pending.emplace(tid, std::move(job));
         h->busy.store(true, std::memory_order_release);
@@ -556,8 +701,8 @@ void worker(State& s) {
     drain(s);
     std::snprintf(line, sizeof(line),
                   "{\"src\":\"summary\",\"traps\":%" PRIu64 ",\"dropped\":%" PRIu64 ",\"lines\":%" PRIu64
-                  ",\"threads_armed\":%zu,\"pending\":%zu}",
-                  s.traps.load(), s.dropped.load(), s.lines, s.armed.size(), s.pending.size());
+                  ",\"threads_armed\":%zu,\"pending\":%zu,\"retries\":%" PRIu64 "}",
+                  s.traps.load(), s.dropped.load(), s.lines, s.armed.size(), s.pending.size(), s.retries);
     ++s.budget;  // the summary always fits
     emit(s, line);
     std::fflush(s.out);

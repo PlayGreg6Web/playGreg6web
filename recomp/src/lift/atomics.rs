@@ -381,6 +381,9 @@ impl FunctionLifter<'_> {
             (eq, lo, hi)
         };
         self.set_flag(Flag::Zf, &eq);
+        self.known.flag_source = Some(super::FlagSource::ZeroBit {
+            is_zero: eq.clone(),
+        });
         let bits = if wide { 64 } else { 32 };
         let (lo_reg, hi_reg) = if wide {
             (Register::RAX, Register::RDX)

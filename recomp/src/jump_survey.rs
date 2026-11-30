@@ -10,7 +10,7 @@
 //!
 //! Indirect calls (vtables, callbacks) are not followed, so "reachable" is a lower bound.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 
 use iced_x86::{ConditionCode, FlowControl, Instruction, Mnemonic, OpKind, Register};
@@ -367,28 +367,64 @@ pub(crate) struct Ctx<'a> {
     pub(crate) probe: Option<TableProbe<'a>>,
 }
 
-impl Ctx<'_> {
-    fn section_label(&self, va: u64) -> String {
-        let base = self.layout.image_base;
-        if va == base {
-            return "image_base".into();
+/// Pre-formatted section entry `(start_rva, end_rva, characteristics, label)`.
+struct SectionEntry {
+    start: u64,
+    end: u64,
+    characteristics: u32,
+    label: String,
+}
+
+fn build_section_cache(layout: &Layout) -> Vec<SectionEntry> {
+    let mut out = Vec::with_capacity(layout.sections.len());
+    for (name, start, size, ch) in &layout.sections {
+        let trimmed = name.trim_matches('\0');
+        let mut label = String::with_capacity(trimmed.len() + 4);
+        for c in trimmed.chars() {
+            label.push(if c.is_ascii_alphanumeric() { c } else { '_' });
         }
-        let Some(rva) = va.checked_sub(base) else {
-            return "outside".into();
+        label.push('(');
+        if ch & 0x2000_0000 != 0 {
+            label.push('x');
+        }
+        if ch & 0x8000_0000 != 0 {
+            label.push('w');
+        }
+        label.push(')');
+        out.push(SectionEntry {
+            start: *start,
+            end: start.saturating_add(*size),
+            characteristics: *ch,
+            label,
+        });
+    }
+    out
+}
+
+struct SurveyCtx<'a> {
+    image_base: u64,
+    sections: &'a [SectionEntry],
+    probe: Option<TableProbe<'a>>,
+}
+
+impl<'a> SurveyCtx<'a> {
+    fn section_label_str(&self, va: u64) -> &str {
+        if va == self.image_base {
+            return "image_base";
+        }
+        let Some(rva) = va.checked_sub(self.image_base) else {
+            return "outside";
         };
-        for (name, start, size, ch) in &self.layout.sections {
-            if rva >= *start && rva < start + size {
-                let name: String = name
-                    .trim_matches('\0')
-                    .chars()
-                    .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-                    .collect();
-                let x = if ch & 0x2000_0000 != 0 { "x" } else { "" };
-                let w = if ch & 0x8000_0000 != 0 { "w" } else { "" };
-                return format!("{name}({x}{w})");
+        for sec in self.sections {
+            if rva >= sec.start && rva < sec.end {
+                return sec.label.as_str();
             }
         }
-        "outside".into()
+        "outside"
+    }
+
+    fn section_label(&self, va: u64) -> String {
+        self.section_label_str(va).to_string()
     }
 
     /// Where a memory operand's base comes from.
@@ -408,7 +444,7 @@ impl Ctx<'_> {
             return "deep".into();
         }
         match self.describe(ins, at, b, depth - 1) {
-            Def::Anchor(a) => format!("anchor:{}", self.section_label(a)),
+            Def::Anchor(a) => format!("anchor:{}", self.section_label_str(a)),
             Def::Load { .. } => "loaded_pointer".into(),
             Def::RelOffset { .. } => "computed_pointer".into(),
             Def::CallResult => "call_result".into(),
@@ -468,16 +504,16 @@ impl Ctx<'_> {
                         return Def::Other;
                     };
                     let da = self.describe(ins, idx, a, depth - 1);
+                    if let Def::Load { scale, loc } | Def::RelOffset { scale, loc } = da
+                        && scale > 0
+                    {
+                        return Def::RelOffset { scale, loc };
+                    }
                     let db = self.describe(ins, idx, b, depth - 1);
-                    for d in [da, db] {
-                        match d {
-                            Def::Load { scale, loc } | Def::RelOffset { scale, loc }
-                                if scale > 0 =>
-                            {
-                                return Def::RelOffset { scale, loc };
-                            }
-                            _ => {}
-                        }
+                    if let Def::Load { scale, loc } | Def::RelOffset { scale, loc } = db
+                        && scale > 0
+                    {
+                        return Def::RelOffset { scale, loc };
                     }
                     Def::Other
                 }
@@ -504,7 +540,7 @@ pub(crate) enum PointerTable {
     Loaded,
 }
 
-impl Ctx<'_> {
+impl SurveyCtx<'_> {
     /// Constant base VA of the 8-byte table read by the jump ending `ins` (`jmp [base+i*8+d]` or
     /// `mov r, [base+i*8+d]; jmp r`, across register copies), when the base is a `lea` of a
     /// fixed address.
@@ -608,13 +644,12 @@ impl Ctx<'_> {
         }
         let probe = self.probe?;
         let base = self.table_base(ins, at, jmp)?;
-        let rva = base.checked_sub(self.layout.image_base)?;
-        let (_, _, _, ch) = self
-            .layout
+        let rva = base.checked_sub(self.image_base)?;
+        let sec = self
             .sections
             .iter()
-            .find(|(_, start, size, _)| rva >= *start && rva < start + size)?;
-        if ch & 0x8000_0000 != 0 {
+            .find(|sec| rva >= sec.start && rva < sec.end)?;
+        if sec.characteristics & 0x8000_0000 != 0 {
             return Some(PointerTable::Writable);
         }
         let mut functions = 0;
@@ -709,10 +744,20 @@ fn guard_shape(ins: &[&Instruction]) -> String {
 
 /// Classifies the jump at the end of `ins`.
 pub(crate) fn classify(ctx: &Ctx<'_>, reason: UnresolvedJump, ins: &[&Instruction]) -> Pattern {
+    let sections = build_section_cache(ctx.layout);
+    let fast_ctx = SurveyCtx {
+        image_base: ctx.layout.image_base,
+        sections: &sections,
+        probe: ctx.probe,
+    };
+    classify_fast(&fast_ctx, reason, ins)
+}
+
+fn classify_fast(ctx: &SurveyCtx<'_>, reason: UnresolvedJump, ins: &[&Instruction]) -> Pattern {
     let at = ins.len() - 1;
     let jmp = ins[at];
     let guard = guard_shape(ins);
-    let (form, scale, location, indexed): (String, String, String, bool);
+    let (form, scale_u8, location, indexed): (&'static str, u8, String, bool);
     if jmp.op0_kind() == OpKind::Memory {
         let sc = if jmp.memory_index() == Register::None {
             0
@@ -723,30 +768,27 @@ pub(crate) fn classify(ctx: &Ctx<'_>, reason: UnresolvedJump, ins: &[&Instructio
             "jmp [rip+x]"
         } else {
             "jmp [mem]"
-        }
-        .to_string();
-        scale = sc.to_string();
+        };
+        scale_u8 = sc;
         location = ctx.mem_loc(ins, at, jmp, MAX_DEPTH);
         indexed = sc > 0;
     } else {
         let (f, s, l, ix) = match ctx.describe(ins, at, jmp.op0_register(), MAX_DEPTH) {
-            Def::Load { scale, loc } => ("jmp reg<-load", scale.to_string(), loc, scale > 0),
-            Def::RelOffset { scale, loc } => {
-                ("jmp reg<-base+offset", scale.to_string(), loc, scale > 0)
-            }
-            Def::Anchor(a) => ("jmp reg<-lea", "0".into(), ctx.section_label(a), false),
-            Def::CallResult => ("jmp reg<-call", "0".into(), "call_result".into(), false),
-            Def::LiveIn => ("jmp reg<-live_in", "0".into(), "none".into(), false),
-            Def::Other => ("jmp reg<-computed", "0".into(), "none".into(), false),
+            Def::Load { scale, loc } => ("jmp reg<-load", scale, loc, scale > 0),
+            Def::RelOffset { scale, loc } => ("jmp reg<-base+offset", scale, loc, scale > 0),
+            Def::Anchor(a) => ("jmp reg<-lea", 0, ctx.section_label(a), false),
+            Def::CallResult => ("jmp reg<-call", 0, "call_result".into(), false),
+            Def::LiveIn => ("jmp reg<-live_in", 0, "none".into(), false),
+            Def::Other => ("jmp reg<-computed", 0, "none".into(), false),
         };
-        form = f.to_string();
-        scale = s;
+        form = f;
+        scale_u8 = s;
         location = l;
         indexed = ix;
     }
     // Compiled switch tables are read with a scale of 4 (offsets) or 8 (pointers); `[reg+reg]`
     // with scale 1/2 is pointer arithmetic on an object, not a table index.
-    let table_scale = matches!(scale.as_str(), "4" | "8");
+    let table_scale = matches!(scale_u8, 4 | 8);
     let role = if indexed && table_scale {
         match ctx.pointer_table(ins, at, jmp) {
             Some(PointerTable::Functions) => "fn_table",
@@ -764,14 +806,29 @@ pub(crate) fn classify(ctx: &Ctx<'_>, reason: UnresolvedJump, ins: &[&Instructio
     } else {
         "computed"
     };
+    let scale = match scale_u8 {
+        0 => "0".to_string(),
+        1 => "1".to_string(),
+        2 => "2".to_string(),
+        4 => "4".to_string(),
+        8 => "8".to_string(),
+        other => other.to_string(),
+    };
     Pattern {
         reason: reason.name(),
         role,
-        form,
+        form: form.to_string(),
         scale,
         guard,
         location,
     }
+}
+
+/// Compact predecessor summary for sole-predecessor window walking (avoids per-block `Vec`).
+#[derive(Clone, Copy)]
+enum PredState {
+    One(u64),
+    Many,
 }
 
 /// Instruction window for the jump ending the block at `start`: the block, then sole-predecessor
@@ -781,39 +838,64 @@ pub(crate) fn window<'a>(
     preds: &BTreeMap<u64, Vec<u64>>,
     start: u64,
 ) -> Vec<&'a Instruction> {
-    window_with_merge(func, preds, start).0
-}
-
-/// Instruction window for the jump ending the block at `start`, also returning `true` if the
-/// sole-predecessor chain terminated because a block had `> 1` intra-function predecessors.
-fn window_with_merge<'a>(
-    func: &'a Function,
-    preds: &BTreeMap<u64, Vec<u64>>,
-    start: u64,
-) -> (Vec<&'a Instruction>, bool) {
-    let mut chain = vec![start];
+    let mut chain = [0u64; MAX_WINDOW_BLOCKS];
+    chain[0] = start;
+    let mut chain_len = 1usize;
     let mut cur = start;
-    let mut hit_merge_predecessor = false;
-    while chain.len() < MAX_WINDOW_BLOCKS {
+    while chain_len < MAX_WINDOW_BLOCKS {
         match preds.get(&cur).map(Vec::as_slice) {
-            Some([p]) if !chain.contains(p) => {
-                chain.push(*p);
+            Some([p]) if !chain[..chain_len].contains(p) => {
+                chain[chain_len] = *p;
+                chain_len += 1;
                 cur = *p;
             }
-            Some(ps) if ps.len() > 1 => {
+            _ => break,
+        }
+    }
+    let mut out = Vec::new();
+    for b in chain[..chain_len].iter().rev() {
+        if let Some(block) = func.blocks.get(b) {
+            out.extend(block.instructions.iter());
+        }
+    }
+    out
+}
+
+/// Populates `out` with the instruction window for the jump ending the block at `start`, returning
+/// `true` if the sole-predecessor chain terminated because a block had `> 1` intra-function
+/// predecessors. Reuses `out`'s buffer across jumps.
+fn window_with_merge_into<'a>(
+    func: &'a Function,
+    preds: &HashMap<u64, PredState>,
+    start: u64,
+    out: &mut Vec<&'a Instruction>,
+) -> bool {
+    out.clear();
+    let mut chain = [0u64; MAX_WINDOW_BLOCKS];
+    chain[0] = start;
+    let mut chain_len = 1usize;
+    let mut cur = start;
+    let mut hit_merge_predecessor = false;
+    while chain_len < MAX_WINDOW_BLOCKS {
+        match preds.get(&cur).copied() {
+            Some(PredState::One(p)) if !chain[..chain_len].contains(&p) => {
+                chain[chain_len] = p;
+                chain_len += 1;
+                cur = p;
+            }
+            Some(PredState::Many) => {
                 hit_merge_predecessor = true;
                 break;
             }
             _ => break,
         }
     }
-    let mut out = Vec::new();
-    for b in chain.iter().rev() {
+    for b in chain[..chain_len].iter().rev() {
         if let Some(block) = func.blocks.get(b) {
             out.extend(block.instructions.iter());
         }
     }
-    (out, hit_merge_predecessor)
+    hit_merge_predecessor
 }
 
 /// Builds the survey from a finished analysis. `roots` are the VAs the boot starts at;
@@ -832,58 +914,92 @@ pub fn survey_jumps_probed(
     top: usize,
     image: Option<&CodeImage<'_>>,
 ) -> JumpSurvey {
-    let ctx = Ctx {
-        layout,
+    let sections = build_section_cache(layout);
+    let ctx = SurveyCtx {
+        image_base: layout.image_base,
+        sections: &sections,
         probe: image.map(|image| TableProbe {
             image,
             functions: &analysis.functions,
         }),
     };
-    let mut callers: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    let mut succ: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
-    for (entry, f) in &analysis.functions {
-        let mut out: BTreeSet<u64> = f.callees.clone();
-        for b in f.blocks.values() {
-            for e in &b.successors {
-                if let Edge::TailCall(t) = e {
-                    out.insert(*t);
+
+    // Map functions to dense indices `0..n` so BFS uses a flat `Vec<u32>` depth array instead of
+    // building 437k+ `BTreeSet`s for `succ` and `callers`.
+    let fn_count = analysis.functions.len();
+    let mut func_refs: Vec<&Function> = Vec::with_capacity(fn_count);
+    let mut va_to_idx: HashMap<u64, usize> = HashMap::with_capacity(fn_count);
+    for (&entry, f) in &analysis.functions {
+        let idx = func_refs.len();
+        func_refs.push(f);
+        va_to_idx.insert(entry, idx);
+    }
+
+    let mut func_depth: Vec<u32> = vec![u32::MAX; fn_count];
+    let mut reachable_funcs = 0usize;
+    let mut external_reachable: HashSet<u64> = HashSet::new();
+    let mut q: VecDeque<usize> = VecDeque::new();
+    for &r in roots {
+        if let Some(&idx) = va_to_idx.get(&r)
+            && func_depth[idx] == u32::MAX
+        {
+            func_depth[idx] = 0;
+            reachable_funcs += 1;
+            q.push_back(idx);
+        }
+    }
+    while let Some(fi) = q.pop_front() {
+        let next_d = func_depth[fi] + 1;
+        let func = func_refs[fi];
+        for &t in &func.callees {
+            if let Some(&ti) = va_to_idx.get(&t) {
+                if func_depth[ti] == u32::MAX {
+                    func_depth[ti] = next_d;
+                    reachable_funcs += 1;
+                    q.push_back(ti);
                 }
+            } else {
+                external_reachable.insert(t);
             }
         }
-        for t in &out {
-            callers.entry(*t).or_default().insert(*entry);
-        }
-        succ.insert(*entry, out);
-    }
-    let mut depth: BTreeMap<u64, u32> = BTreeMap::new();
-    let mut q = VecDeque::new();
-    for &r in roots {
-        if analysis.functions.contains_key(&r) && depth.insert(r, 0).is_none() {
-            q.push_back(r);
-        }
-    }
-    while let Some(f) = q.pop_front() {
-        let d = depth[&f];
-        for &t in succ.get(&f).into_iter().flatten() {
-            if let std::collections::btree_map::Entry::Vacant(e) = depth.entry(t) {
-                e.insert(d + 1);
-                q.push_back(t);
+        for b in func.blocks.values() {
+            for e in &b.successors {
+                if let Edge::TailCall(t) = *e {
+                    if let Some(&ti) = va_to_idx.get(&t) {
+                        if func_depth[ti] == u32::MAX {
+                            func_depth[ti] = next_d;
+                            reachable_funcs += 1;
+                            q.push_back(ti);
+                        }
+                    } else {
+                        external_reachable.insert(t);
+                    }
+                }
             }
         }
     }
 
     let mut survey = JumpSurvey {
-        functions_total: analysis.functions.len(),
-        functions_reachable: depth.len(),
+        functions_total: fn_count,
+        functions_reachable: reachable_funcs + external_reachable.len(),
         pointer_slot_jumps: analysis.pointer_slots.len(),
         slot_store_jumps: crate::pointer_slot::slot_store_counts(analysis),
         ..Default::default()
     };
+
+    if analysis.unresolved_jumps.is_empty() {
+        return survey;
+    }
+
     let mut groups: BTreeMap<Pattern, Group> = BTreeMap::new();
-    let mut seen: BTreeSet<u64> = BTreeSet::new();
-    for (entry, f) in &analysis.functions {
-        let mut preds: Option<BTreeMap<u64, Vec<u64>>> = None;
-        for (start, b) in &f.blocks {
+    let mut seen: HashSet<u64> = HashSet::with_capacity(analysis.unresolved_jumps.len());
+    let mut preds_buf: HashMap<u64, PredState> = HashMap::new();
+    let mut ins_buf: Vec<&Instruction> = Vec::with_capacity(64);
+
+    for (fn_idx, f) in func_refs.iter().enumerate() {
+        let entry = f.entry;
+        let mut preds_built = false;
+        for (&start, b) in &f.blocks {
             if b.terminator != Terminator::IndirectJump {
                 continue;
             }
@@ -897,17 +1013,27 @@ pub fn survey_jumps_probed(
             if !seen.insert(site) {
                 continue;
             }
-            let preds = preds.get_or_insert_with(|| {
-                let mut m: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
-                for (s, blk) in &f.blocks {
-                    for t in blk.intra_successors() {
-                        m.entry(t).or_default().push(*s);
+            if !preds_built {
+                preds_buf.clear();
+                preds_buf.reserve(f.blocks.len());
+                for (&s, blk) in &f.blocks {
+                    for t in blk.successors.iter().filter_map(Edge::intra_target) {
+                        preds_buf
+                            .entry(t)
+                            .and_modify(|state| {
+                                if let PredState::One(prev) = *state
+                                    && prev != s
+                                {
+                                    *state = PredState::Many;
+                                }
+                            })
+                            .or_insert(PredState::One(s));
                     }
                 }
-                m
-            });
-            let (ins, hit_merge) = window_with_merge(f, preds, *start);
-            let pat = classify(&ctx, reason, &ins);
+                preds_built = true;
+            }
+            let hit_merge = window_with_merge_into(f, &preds_buf, start, &mut ins_buf);
+            let pat = classify_fast(&ctx, reason, &ins_buf);
             let role = pat.role;
             let g = groups.entry(pat).or_default();
             g.sites.push(site);
@@ -918,12 +1044,13 @@ pub fn survey_jumps_probed(
             *survey.by_reason.entry(reason.name()).or_default() += 1;
             let role_counts = survey.by_role.entry(role).or_default();
             role_counts.0 += 1;
-            if let Some(&d) = depth.get(entry) {
+            let d = func_depth[fn_idx];
+            if d != u32::MAX {
                 g.reachable += 1;
                 survey.reachable_unresolved += 1;
                 *survey.by_reason_reachable.entry(reason.name()).or_default() += 1;
                 role_counts.1 += 1;
-                *g.functions.entry(*entry).or_default() += 1;
+                *g.functions.entry(entry).or_default() += 1;
                 g.min_depth = Some(g.min_depth.map_or(d, |cur| cur.min(d)));
             }
         }
@@ -940,13 +1067,43 @@ pub fn survey_jumps_probed(
         for (&func, &n) in &g.functions {
             let l = locs.entry(func).or_insert_with(|| Location {
                 function: func,
-                depth: depth[&func],
-                callers: callers.get(&func).map_or(0, BTreeSet::len),
+                depth: func_depth[va_to_idx[&func]],
+                callers: 0,
                 sites: 0,
                 patterns: BTreeSet::new(),
             });
             l.sites += n;
             l.patterns.insert(pi + 1);
+        }
+    }
+    // Count distinct callers ONLY for reachable functions holding unresolved jumps (avoids
+    // allocating hundreds of thousands of `BTreeSet`s across the entire call graph).
+    if !locs.is_empty() {
+        let mut loc_callers: HashMap<u64, usize> =
+            locs.keys().map(|&func| (func, 0usize)).collect();
+        let mut scratch_tail: Vec<u64> = Vec::new();
+        for f in &func_refs {
+            for &t in &f.callees {
+                if let Some(cnt) = loc_callers.get_mut(&t) {
+                    *cnt += 1;
+                }
+            }
+            scratch_tail.clear();
+            for b in f.blocks.values() {
+                for e in &b.successors {
+                    if let Edge::TailCall(t) = *e
+                        && !f.callees.contains(&t)
+                        && let Some(cnt) = loc_callers.get_mut(&t)
+                        && !scratch_tail.contains(&t)
+                    {
+                        scratch_tail.push(t);
+                        *cnt += 1;
+                    }
+                }
+            }
+        }
+        for (func, loc) in &mut locs {
+            loc.callers = loc_callers[func];
         }
     }
     let mut locations: Vec<Location> = locs.into_values().collect();
@@ -959,27 +1116,39 @@ pub fn survey_jumps_probed(
 
 fn push_json_str(out: &mut String, input: &str) {
     out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0C => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            0x00..=0x1F => None,
+            _ => continue,
+        };
+        if i > start {
+            out.push_str(&input[start..i]);
         }
+        if let Some(s) = esc {
+            out.push_str(s);
+        } else {
+            let _ = write!(out, "\\u{:04x}", b);
+        }
+        start = i + 1;
+    }
+    if start < input.len() {
+        out.push_str(&input[start..]);
     }
     out.push('"');
 }
 
 /// Plain-text report (addresses, labels and counts only).
 pub fn render(s: &JumpSurvey, examples: usize) -> String {
-    let mut o = String::new();
+    let mut o = String::with_capacity(1024 + s.patterns.len() * 192 + s.locations.len() * 80);
     let _ = writeln!(o, "unresolved indirect jmp survey");
     let _ = writeln!(
         o,
@@ -1022,43 +1191,50 @@ pub fn render(s: &JumpSurvey, examples: usize) -> String {
     let _ = writeln!(o, "patterns (ranked by reachable count):");
     for (i, (p, g)) in s.patterns.iter().enumerate() {
         let tier = PriorityTier::classify(p, g);
-        let min_depth = g
-            .min_depth
-            .map_or_else(|| "none".to_string(), |d| d.to_string());
-        let ex: Vec<String> = g
-            .sites
-            .iter()
-            .take(examples)
-            .map(|a| format!("{a:#x}"))
-            .collect();
-        let _ = writeln!(
+        let _ = write!(
             o,
-            "  #{} total={} reachable={} tier={} min_depth={} merge_preds={} :: {}\n      e.g. {}",
+            "  #{} total={} reachable={} tier={} min_depth=",
             i + 1,
             g.sites.len(),
             g.reachable,
-            tier.as_str(),
-            min_depth,
-            g.merge_predecessor_sites,
-            p.label(),
-            ex.join(" ")
+            tier.as_str()
         );
+        match g.min_depth {
+            Some(d) => {
+                let _ = write!(o, "{d}");
+            }
+            None => o.push_str("none"),
+        }
+        let _ = write!(
+            o,
+            " merge_preds={} :: {} | {} | form={} scale={} guard={} loc={}\n      e.g. ",
+            g.merge_predecessor_sites, p.reason, p.role, p.form, p.scale, p.guard, p.location
+        );
+        for (ei, &a) in g.sites.iter().take(examples).enumerate() {
+            if ei > 0 {
+                o.push(' ');
+            }
+            let _ = write!(o, "{a:#x}");
+        }
+        o.push('\n');
     }
     let _ = writeln!(
         o,
         "locations (shallowest boot-reachable functions holding unresolved jumps):"
     );
     for l in &s.locations {
-        let pats: Vec<String> = l.patterns.iter().map(|p| format!("#{p}")).collect();
-        let _ = writeln!(
+        let _ = write!(
             o,
-            "  fn {:#x} depth={} callers={} sites={} patterns={}",
-            l.function,
-            l.depth,
-            l.callers,
-            l.sites,
-            pats.join(",")
+            "  fn {:#x} depth={} callers={} sites={} patterns=",
+            l.function, l.depth, l.callers, l.sites
         );
+        for (pi, &p) in l.patterns.iter().enumerate() {
+            if pi > 0 {
+                o.push(',');
+            }
+            let _ = write!(o, "#{p}");
+        }
+        o.push('\n');
     }
     o
 }
@@ -1081,7 +1257,7 @@ fn render_json_with_trace(
     let (sw_total, sw_reach, sw_merge) = s.switch_counts();
     let prioritized = s.prioritized_patterns();
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(1024 + prioritized.len() * 256 + s.locations.len() * 96);
     out.push_str("{\n");
     let _ = writeln!(out, "  \"total_unresolved\": {},", s.total_unresolved);
     let _ = writeln!(
@@ -1218,10 +1394,14 @@ fn render_json_with_trace(
     if let Some((module, diag, correlated, top)) = trace {
         out.push_str(",\n  \"trace_seed\": {\n");
         let diag_json = diag.render_json(module, top);
-        let indented = diag_json
-            .trim_end_matches('\n')
-            .replace('\n', "\n    ");
-        let _ = writeln!(out, "    \"diagnostics\": {indented},");
+        out.push_str("    \"diagnostics\": ");
+        for (idx, line) in diag_json.trim_end_matches('\n').split('\n').enumerate() {
+            if idx > 0 {
+                out.push_str("\n    ");
+            }
+            out.push_str(line);
+        }
+        out.push_str(",\n");
         let _ = writeln!(out, "    \"correlated_hits_total\": {},", correlated.len());
         out.push_str("    \"correlated_hits\": [");
         let shown = correlated.len().min(top);
@@ -1321,8 +1501,10 @@ pub fn boot_roots(pe: &Pe64) -> Vec<u64> {
 /// the boot actually ran, so everything it calls directly is boot-reachable too. Targets that are
 /// not function entries are ignored by [`survey_jumps`].
 pub fn recorded_roots(seeds: &crate::trace_seed::TraceSeeds) -> Vec<u64> {
-    let set: BTreeSet<u64> = seeds.pairs.iter().map(|p| p.target).collect();
-    set.into_iter().collect()
+    let mut out: Vec<u64> = seeds.pairs.iter().map(|p| p.target).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 /// `survey-jumps <pe-path> [--top N] [--examples N] [--no-refine] [--json] [--switches-only] [--seed-targets <file>] [--out <file>]`.
@@ -2236,5 +2418,69 @@ mod tests {
                 "host path leaked in text for {host_path}: {txt}"
             );
         }
+    }
+
+    #[test]
+    fn caller_counts_deduplicate_direct_and_tail_calls_from_same_caller() {
+        // fn0 calls fn1 AND also tail-calls fn1 from another branch -> fn1 must have callers == 1.
+        // fn2 also tail-calls fn1 -> fn1 must have callers == 2.
+        // fn1 has an unresolved indirect jump.
+        let fn0 = TEXT;
+        let fn1 = TEXT + 0x40;
+        let fn2 = TEXT + 0x60;
+
+        let mut buf = Vec::new();
+        let mut a0 = CodeAssembler::new(64).unwrap();
+        let mut alt = a0.create_label();
+        a0.test(ecx, ecx).unwrap();
+        a0.jz(alt).unwrap();
+        a0.call(fn1).unwrap();
+        a0.ret().unwrap();
+        a0.set_label(&mut alt).unwrap();
+        a0.jmp(fn1).unwrap();
+        buf.extend_from_slice(&a0.assemble(fn0).unwrap());
+        buf.resize((fn1 - TEXT) as usize, 0xCC);
+
+        let mut a1 = CodeAssembler::new(64).unwrap();
+        a1.jmp(qword_ptr(rax + 0x10)).unwrap();
+        buf.extend_from_slice(&a1.assemble(fn1).unwrap());
+        buf.resize((fn2 - TEXT) as usize, 0xCC);
+
+        let mut a2 = CodeAssembler::new(64).unwrap();
+        a2.jmp(fn1).unwrap();
+        buf.extend_from_slice(&a2.assemble(fn2).unwrap());
+
+        let an = analyse_multi(vec![fn0, fn1, fn2], buf);
+        let s = survey_jumps(&layout(), &an, &[fn0], 10);
+        assert_eq!(s.functions_total, 3);
+        assert_eq!(s.functions_reachable, 2); // fn0 and fn1 (fn2 is unreachable)
+        assert_eq!(s.locations.len(), 1);
+        assert_eq!(s.locations[0].function, fn1);
+        assert_eq!(s.locations[0].depth, 1);
+        assert_eq!(s.locations[0].callers, 2); // fn0 (counted once despite call+tail) + fn2
+    }
+
+    #[test]
+    fn empty_unresolved_jumps_fast_path_preserves_reachability_counts() {
+        let an = analyse(|a| {
+            a.ret().unwrap();
+        });
+        assert!(an.unresolved_jumps.is_empty());
+        let s = survey_jumps(&layout(), &an, &[TEXT], 10);
+        assert_eq!(s.functions_total, 1);
+        assert_eq!(s.functions_reachable, 1);
+        assert_eq!(s.total_unresolved, 0);
+        assert!(s.patterns.is_empty());
+        assert!(s.locations.is_empty());
+    }
+
+    #[test]
+    fn push_json_str_chunked_handles_escapes_and_utf8() {
+        let mut out = String::new();
+        push_json_str(&mut out, "plain\"slash\\ctrl\x08\x0c\n\r\t\x01utf8—✓end");
+        assert_eq!(
+            out,
+            "\"plain\\\"slash\\\\ctrl\\b\\f\\n\\r\\t\\u0001utf8—✓end\""
+        );
     }
 }

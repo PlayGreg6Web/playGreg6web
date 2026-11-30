@@ -1,9 +1,11 @@
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
-use crate::convert::{ConversionError, ConversionErrorKind, ShaderStage, format_shader_hash};
+use crate::convert::{
+    ConversionError, ConversionErrorKind, ShaderStage, format_shader_hash, write_shader_hash,
+};
 
 /// Binary pack file magic (`"WGPK"`).
 pub const PACK_MAGIC: [u8; 4] = *b"WGPK";
@@ -570,13 +572,26 @@ pub fn encode_pack_toc(
     entries: &[TocEntry],
 ) -> Result<Vec<u8>, PackError> {
     let data_start = checked_table_data_start_for_version(version, entries.len())?;
-    let entry_count_u32 = u32::try_from(entries.len())
-        .map_err(|_| PackError::Overflow("entry count exceeds u32::MAX".to_string()))?;
     let toc_len = usize::try_from(data_start).map_err(|_| {
         PackError::Overflow("header + entry table size exceeds platform usize".to_string())
     })?;
 
     let mut out = Vec::with_capacity(toc_len);
+    write_pack_toc_into(&mut out, version, flags, entries)?;
+    debug_assert_eq!(out.len(), toc_len);
+    Ok(out)
+}
+
+fn write_pack_toc_into(
+    out: &mut Vec<u8>,
+    version: u32,
+    flags: u32,
+    entries: &[TocEntry],
+) -> Result<(), PackError> {
+    let _ = checked_table_data_start_for_version(version, entries.len())?;
+    let entry_count_u32 = u32::try_from(entries.len())
+        .map_err(|_| PackError::Overflow("entry count exceeds u32::MAX".to_string()))?;
+
     out.extend_from_slice(&PACK_MAGIC);
     out.extend_from_slice(&version.to_le_bytes());
     out.extend_from_slice(&entry_count_u32.to_le_bytes());
@@ -613,8 +628,7 @@ pub fn encode_pack_toc(
         }
     }
 
-    debug_assert_eq!(out.len(), toc_len);
-    Ok(out)
+    Ok(())
 }
 
 /// Verify that a sequence of 64-bit shader hashes is in strictly ascending canonical order
@@ -647,7 +661,7 @@ where
 }
 
 fn validate_unique_hashes(entries: &[PackEntry]) -> Result<(), PackError> {
-    let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut seen: HashMap<u64, usize> = HashMap::with_capacity(entries.len());
     for (idx, entry) in entries.iter().enumerate() {
         if let Some(first_index) = seen.insert(entry.hash, idx) {
             return Err(PackError::DuplicateHash {
@@ -705,9 +719,8 @@ fn write_pack_indexed(
         ranges[orig_idx] = (offset, length);
     }
 
-    let toc_bytes = encode_pack_toc(layout.version, flags, &toc_entries)?;
     let mut out = Vec::with_capacity(total_size);
-    out.extend_from_slice(&toc_bytes);
+    write_pack_toc_into(&mut out, layout.version, flags, &toc_entries)?;
 
     // Concatenated UTF-8 WGSL payloads in `order`
     for &orig_idx in order {
@@ -898,8 +911,14 @@ fn read_pack_toc_internal(
     // hash uniqueness/order, and non-overlapping payload spans BEFORE reading any WGSL payloads.
     let mut toc = Vec::with_capacity(entry_count);
     let mut spans: Vec<(u64, u64, usize, u32)> = Vec::with_capacity(entry_count);
-    let mut seen_hashes: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut seen_hashes: HashMap<u64, usize> = if require_canonical_order {
+        HashMap::new()
+    } else {
+        HashMap::with_capacity(entry_count)
+    };
     let mut prev_hash: Option<u64> = None;
+    let mut spans_sorted = true;
+    let mut prev_span_key: Option<(u64, u64, usize)> = None;
 
     for idx in 0..entry_count {
         let base = idx
@@ -960,6 +979,13 @@ fn read_pack_toc_internal(
             });
         }
 
+        let span_key = (offset, end, idx);
+        if let Some(prev) = prev_span_key
+            && span_key < prev
+        {
+            spans_sorted = false;
+        }
+        prev_span_key = Some(span_key);
         spans.push((offset, end, idx, length));
         toc.push(TocEntry {
             hash,
@@ -972,7 +998,9 @@ fn read_pack_toc_internal(
     // Reject overlapping payload ranges (including identical non-empty ranges, partial overlaps,
     // containment, and zero-length entries placed strictly inside a non-empty payload).
     if spans.len() > 1 {
-        spans.sort_unstable_by_key(|&(start, end, idx, _len)| (start, end, idx));
+        if !spans_sorted {
+            spans.sort_unstable_by_key(|&(start, end, idx, _len)| (start, end, idx));
+        }
         for pair in spans.windows(2) {
             let (first_offset, first_end, first_index, first_length) = pair[0];
             let (second_offset, _second_end, second_index, second_length) = pair[1];
@@ -1080,7 +1108,7 @@ pub fn render_shader_index_json(pack_path: Option<&str>, entries: &[ShaderIndexE
     let mut sorted: Vec<&ShaderIndexEntry> = entries.iter().collect();
     sorted.sort_by_key(|e| e.hash);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len().saturating_mul(192).saturating_add(96));
     out.push_str("{\n");
     let _ = writeln!(out, "  \"abi_version\": {SHADER_INDEX_ABI_VERSION},");
     match pack_path {
@@ -1099,20 +1127,13 @@ pub fn render_shader_index_json(pack_path: Option<&str>, entries: &[ShaderIndexE
     } else {
         out.push_str("  \"shaders\": {\n");
         for (i, entry) in sorted.iter().enumerate() {
-            let key = format_shader_hash(entry.hash);
-            out.push_str("    ");
-            write_json_string(&mut out, &key);
-            out.push_str(": {\n");
-
-            out.push_str("      \"stage\": ");
+            out.push_str("    \"");
+            write_shader_hash(&mut out, entry.hash);
+            out.push_str("\": {\n      \"stage\": ");
             write_json_string(&mut out, entry.stage.as_str());
-            out.push_str(",\n");
-
-            out.push_str("      \"wgsl\": ");
+            out.push_str(",\n      \"wgsl\": ");
             write_json_string(&mut out, &entry.wgsl_path);
-            out.push_str(",\n");
-
-            out.push_str("      \"entry_point\": ");
+            out.push_str(",\n      \"entry_point\": ");
             write_json_string(&mut out, &entry.entry_point);
 
             if let (Some(offset), Some(length)) = (entry.pack_offset, entry.pack_length) {
@@ -1139,20 +1160,44 @@ pub fn render_shader_index_json(pack_path: Option<&str>, entries: &[ShaderIndexE
 /// Write a properly escaped JSON string literal (including quotes) into `out`.
 pub fn write_json_string(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let buf = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(b >> 4) as usize],
+                    HEX[(b & 0xf) as usize],
+                ];
+                out.push_str(std::str::from_utf8(&buf).expect("ASCII escape"));
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }

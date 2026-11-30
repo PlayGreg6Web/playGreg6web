@@ -95,6 +95,110 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(headers.get("Cross-Origin-Resource-Policy"), "same-origin")
         self.assertEqual(headers.get("Accept-Ranges"), "bytes")
 
+    def _replace_with_open_reader(self, replacement: Path, original: Path) -> None:
+        try:
+            os.replace(replacement, original)
+        except PermissionError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) != 5:
+                raise
+            # Windows MoveFileEx may reject replacing an open destination even
+            # with delete sharing. Move the old path aside, then install the new
+            # file; the old reader stays open throughout this test.
+            os.rename(original, original.with_name(original.name + ".retired"))
+            os.replace(replacement, original)
+
+    def _assert_distinct_same_metadata(self, old: os.stat_result, path: Path) -> None:
+        new = path.stat()
+        self.assertEqual(new.st_size, old.st_size)
+        self.assertEqual(new.st_mtime_ns, old.st_mtime_ns)
+        if not old.st_ino or not new.st_ino:
+            if os.environ.get("PG6_TEST_REQUIRE_FILE_ID") == "1":
+                self.fail("filesystem did not provide the file IDs required for this CI test")
+            self.skipTest("filesystem does not provide the file IDs required for this test")
+        self.assertNotEqual((new.st_dev, new.st_ino), (old.st_dev, old.st_ino))
+
+    def test_same_size_same_mtime_replacement_invalidates_cached_range(self) -> None:
+        original = self.data_root / "same-time.wgsl.pack"
+        original.write_bytes(b"A" * 4096)
+        before_stat = original.stat()
+        status, headers, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15"})
+        self.assertEqual((status, body), (206, b"A" * 16))
+        old_etag = headers["ETag"]
+
+        replacement = self.data_root / "replacement.tmp"
+        replacement.write_bytes(b"B" * 4096)
+        os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+        self._replace_with_open_reader(replacement, original)
+        self._assert_distinct_same_metadata(before_stat, original)
+
+        status, headers, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15"})
+        self.assertEqual((status, body), (206, b"B" * 16))
+        self.assertNotEqual(headers["ETag"], old_etag)
+        status, _, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15", "If-Match": old_etag})
+        self.assertEqual((status, body), (412, b""))
+        status, _, body = self._request("GET", "/data/same-time.wgsl.pack", {"Range": "bytes=0-15", "If-Range": old_etag})
+        self.assertEqual((status, body), (200, b"B" * 4096))
+
+    def test_replaced_file_does_not_mix_old_and_new_pooled_readers(self) -> None:
+        path = self.data_root / "same-time-pool.wgsl.pack"
+        path.write_bytes(b"A" * 4096)
+        before_stat = path.stat()
+        cache = serve_local.ReadOnlyFileHandleCache(max_entries=4, max_concurrent_fds_per_file=2)
+        try:
+            with mock.patch.object(serve_local, "_HAS_PREAD", False):
+                old_entry = cache.acquire(path, before_stat)
+                self.assertIsNotNone(old_entry)
+                assert old_entry is not None
+                try:
+                    with old_entry.borrow_fd() as first:
+                        replacement = self.data_root / "pool-replacement.tmp"
+                        replacement.write_bytes(b"B" * 4096)
+                        os.utime(replacement, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+                        self._replace_with_open_reader(replacement, path)
+                        self._assert_distinct_same_metadata(before_stat, path)
+                        with old_entry.borrow_fd() as second:
+                            self.assertEqual(first.read_at(0, 16), b"A" * 16)
+                            self.assertEqual(second.read_at(0, 16), b"A" * 16)
+                        new_entry = cache.acquire(path, path.stat())
+                        self.assertIsNotNone(new_entry)
+                        assert new_entry is not None
+                        try:
+                            with new_entry.borrow_fd() as new_reader:
+                                self.assertEqual(new_reader.read_at(0, 16), b"B" * 16)
+                        finally:
+                            cache.release(new_entry)
+                finally:
+                    cache.release(old_entry)
+        finally:
+            cache.close_all()
+
+    def test_windows_ctime_disagreement_does_not_change_validator(self) -> None:
+        # Some Windows Python versions expose creation time in stat() but change
+        # time in fstat(). Emulate that documented mismatch without changing bytes.
+        file_path = self.data_root / "same-file.wgsl.pack"
+        file_path.write_bytes(b"A" * 4096)
+        real_fstat = os.fstat
+
+        class FstatProxy:
+            def __init__(self, st: os.stat_result) -> None:
+                self._st = st
+
+            def __getattr__(self, name: str) -> object:
+                if name == "st_ctime_ns":
+                    return self._st.st_ctime_ns + 1_000_000
+                return getattr(self._st, name)
+
+        with (
+            mock.patch.object(serve_local._range_cache, "_FILE_IDENTITY_USES_CTIME", False),
+            mock.patch.object(serve_local.os, "fstat", side_effect=lambda fd: FstatProxy(real_fstat(fd))),
+        ):
+            head_status, head_headers, _ = self._request("HEAD", "/data/same-file.wgsl.pack")
+            status, headers, body = self._request(
+                "GET", "/data/same-file.wgsl.pack", {"Range": "bytes=0-15", "If-Match": head_headers["ETag"]}
+            )
+            self.assertEqual((head_status, status, body), (200, 206, b"A" * 16))
+            self.assertEqual(headers["ETag"], head_headers["ETag"])
+
     def test_stream_chunk_bytes_constant_is_1mib_and_validated(self) -> None:
         self.assertEqual(serve_local.STREAM_CHUNK_BYTES, 1024 * 1024)
         self.assertEqual(serve_local.STREAM_CHUNK_SIZE, serve_local.STREAM_CHUNK_BYTES)

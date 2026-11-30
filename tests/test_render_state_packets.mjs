@@ -384,7 +384,8 @@ test('state bridge fixture stream produces the exact WebGPU calls', () => {
   });
 
   const ring = gpu.results('createBuffer').find((c) => c.desc.size === 1 << 20);
-  assert.deepEqual(ring.desc, { size: 1 << 20, usage: 0x00C8 });
+  // Fixture requests 0x00C8 (STORAGE|UNIFORM|COPY_DST); normalizeGuestBufferUsage adds COPY_SRC (0x04) -> 0x00CC.
+  assert.deepEqual(ring.desc, { size: 1 << 20, usage: 0x00CC });
   // Views created from packet view descriptors (v1 CreateTexture also makes a default view).
   const views = gpu.results('texture.createView').filter((v) => v.desc !== undefined);
   const viewOf = (textureHandle) => views.find((v) => v.texture.handle === textureHandle);
@@ -2686,8 +2687,8 @@ test('W97 compute pipeline with RS-8 mismatching layout falls back to layout:aut
   );
 });
 
-test('W97 compute remap respects buffer usage flags (storage-only never bound to uniform) and handles throwing or absent getBindGroupLayout', () => {
-  // Case A: Bind group only provides a STORAGE-only buffer; WGSL wants uniform@0 -> must use dummy buffer!
+test('W97 compute remap respects buffer usage flags (non-uniform never bound to uniform) and handles throwing or absent getBindGroupLayout', () => {
+  // Case A: Bind group only provides a VERTEX|COPY_DST buffer (lacks UNIFORM); WGSL wants uniform@0 -> must use dummy buffer!
   const gpu = createMockWebGpu();
   const origCreateCompute = gpu.device.createComputePipeline.bind(gpu.device);
   gpu.device.createComputePipeline = (desc) => {
@@ -2707,7 +2708,7 @@ test('W97 compute remap respects buffer usage flags (storage-only never bound to
     concat(
       new Stream()
         .shader(1, 2, csUniformOnly)
-        .buffer(10, 0x0080 | 0x0008, 256) // STORAGE-only, NO UNIFORM usage!
+        .buffer(10, 0x0020 | 0x0008, 256) // VERTEX|COPY_DST, NO UNIFORM usage!
         .bytes(),
       bindGroupLayoutPacket(20, [{ binding: 0, visibility: 4, type: 0, subtype: 1, minBindingSize: 16 }]),
       pipelineLayoutPacket(21, [20]),
@@ -2723,7 +2724,7 @@ test('W97 compute remap respects buffer usage flags (storage-only never bound to
   assert.notEqual(
     remapped.desc.entries[0].resource.buffer,
     processor.buffers.get(10),
-    'storage-only buffer must not be bound to a uniform binding'
+    'non-uniform buffer must not be bound to a uniform binding'
   );
 
   // Case B: getBindGroupLayout(0) throws (Dawn stripped group 0) -> setBindGroup(0) is skipped cleanly!
@@ -2984,14 +2985,14 @@ test('W98 BUFFER bound to layoutEntry.texture/storageTexture substitutes dummy v
   const stream = concat(
     new Stream()
       .shader(10, 2, csWgsl)
-      .buffer(101, 0x0080 | 0x0008, 512) // STORAGE-only StructuredBuffer SRV
+      .buffer(101, 0x0080 | 0x0008, 512) // STORAGE StructuredBuffer SRV (gets UNIFORM|COPY_SRC parity, classified as storage via requestedUsage)
       .buffer(102, 0x0040 | 0x0080 | 0x0008, 256) // UNIFORM | STORAGE buffer
-      .buffer(103, 0x0080 | 0x0008, 128) // STORAGE-only buffer bound to uniform slot 0 (usage mismatch!)
+      .buffer(103, 0x0020 | 0x0008, 128) // VERTEX|COPY_DST buffer bound to uniform slot 0 (usage mismatch!)
       .bytes(),
     bindGroupLayoutPacket(200, bglEntries),
     pipelineLayoutPacket(201, [200]),
     createComputePipeline2Packet(300, 10, 201),
-    // Bind STORAGE-only buffer 103 to uniform@0 (usage mismatch),
+    // Bind non-uniform buffer 103 to uniform@0 (usage mismatch),
     // StructuredBuffer SRV 101 to texture@4 (kind mismatch!),
     // UNIFORM|STORAGE buffer 102 to storageTexture@5 (kind mismatch!).
     bindGroup2Packet(400, 200, [
@@ -3016,7 +3017,7 @@ test('W98 BUFFER bound to layoutEntry.texture/storageTexture substitutes dummy v
   assert.notEqual(
     origBg.desc.entries[0].resource.buffer,
     processor.buffers.get(103),
-    'STORAGE-only buffer bound to uniform layout slot must receive dummy buffer'
+    'non-uniform buffer bound to uniform layout slot must receive dummy buffer'
   );
   assert.equal(
     origBg.desc.entries[1].resource.kind,
@@ -3034,7 +3035,7 @@ test('W98 BUFFER bound to layoutEntry.texture/storageTexture substitutes dummy v
   const bgDesc = handler.bindGroupDescriptors.get(400);
   assert.ok(bgDesc);
   assert.equal(bgDesc.resources.length, 3);
-  assert.equal(bgDesc.resources[0].kind, 'storage');
+  assert.equal(bgDesc.resources[0].kind, 'uniform');
   assert.equal(bgDesc.resources[0].isDummy, false);
   assert.equal(bgDesc.resources[0].resource.buffer, processor.buffers.get(103));
   assert.equal(bgDesc.resources[1].kind, 'storage');
@@ -3045,12 +3046,12 @@ test('W98 BUFFER bound to layoutEntry.texture/storageTexture substitutes dummy v
   assert.equal(bgDesc.resources[2].resource.buffer, processor.buffers.get(102));
 
   // 3) W97 auto-layout remapped bind group:
-  //    - binding 0 (var<storage, read>) gets a real STORAGE buffer (103 or 101)
+  //    - binding 0 (var<storage, read>) gets real STORAGE buffer 101
   //    - binding 1 (texture_2d<f32>) NEVER gets { buffer }; receives a valid dummy GPUTextureView!
   //    - binding 2 (var<uniform>) gets real UNIFORM|STORAGE buffer 102!
   const remappedBg = bgs[1];
   assert.equal(remappedBg.desc.layout, autoBglMap.get(gpu.results('createComputePipeline')[0].result));
-  assert.equal(remappedBg.desc.entries[0].resource.buffer, processor.buffers.get(103));
+  assert.equal(remappedBg.desc.entries[0].resource.buffer, processor.buffers.get(101));
   assert.equal(remappedBg.desc.entries[1].resource.kind, 'GPUTextureView');
   assert.equal('buffer' in remappedBg.desc.entries[1].resource, false);
   assert.equal(remappedBg.desc.entries[2].resource.buffer, processor.buffers.get(102));

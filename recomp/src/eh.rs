@@ -55,7 +55,7 @@
 //! `setjmp` family are recorded as well: the instruction after a call through them is a resume
 //! target of the caller (`longjmp` returns there).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 
 use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, OpKind};
@@ -441,26 +441,25 @@ pub struct EhFunction {
 }
 
 impl EhFunction {
-    /// Funclets referenced by the data, `(rva, kind)`, sorted and deduplicated.
-    pub fn funclets(&self) -> Vec<(u32, FuncletKind)> {
-        let mut out = BTreeSet::new();
+    /// Visits every funclet referenced by the data (may visit duplicates; callers deduplicate).
+    fn for_each_funclet(&self, mut visit: impl FnMut(u32, FuncletKind)) {
         match &self.data {
             LanguageData::None => {}
             LanguageData::ScopeTable(records) => {
                 for record in records {
                     match record.handler {
-                        ScopeHandler::Filter(rva) => out.insert((rva, FuncletKind::Filter)),
-                        ScopeHandler::Finally(rva) => out.insert((rva, FuncletKind::Finally)),
-                        ScopeHandler::Constant(_) => false,
-                    };
+                        ScopeHandler::Filter(rva) => visit(rva, FuncletKind::Filter),
+                        ScopeHandler::Finally(rva) => visit(rva, FuncletKind::Finally),
+                        ScopeHandler::Constant(_) => {}
+                    }
                 }
             }
             LanguageData::Cxx3(info) => {
                 for entry in info.unwind_map.iter().filter(|e| e.action != 0) {
-                    out.insert((entry.action, FuncletKind::Cleanup));
+                    visit(entry.action, FuncletKind::Cleanup);
                 }
                 for handler in info.try_blocks.iter().flat_map(|t| &t.handlers) {
-                    out.insert((handler.handler, FuncletKind::Catch));
+                    visit(handler.handler, FuncletKind::Catch);
                 }
             }
             LanguageData::Cxx4(info) => {
@@ -472,35 +471,50 @@ impl EhFunction {
                             FuncletKind::Destructor
                         }
                     };
-                    out.insert((entry.action, kind));
+                    visit(entry.action, kind);
                 }
                 for handler in info.try_blocks.iter().flat_map(|t| &t.handlers) {
-                    out.insert((handler.handler, FuncletKind::Catch));
+                    visit(handler.handler, FuncletKind::Catch);
                 }
             }
         }
-        out.into_iter().collect()
     }
 
-    /// Resume targets named by the data, `(rva, kind)`, sorted and deduplicated.
-    pub fn resume_targets(&self) -> Vec<(u32, ResumeKind)> {
-        let mut out = BTreeSet::new();
+    /// Visits every resume target named by the data (may visit duplicates; callers deduplicate).
+    fn for_each_resume_target(&self, mut visit: impl FnMut(u32, ResumeKind)) {
         match &self.data {
             LanguageData::ScopeTable(records) => {
                 for record in records.iter().filter(|r| r.jump_target != 0) {
-                    out.insert((record.jump_target, ResumeKind::ExceptBody));
+                    visit(record.jump_target, ResumeKind::ExceptBody);
                 }
             }
             LanguageData::Cxx4(info) => {
                 for handler in info.try_blocks.iter().flat_map(|t| &t.handlers) {
                     for &rva in &handler.continuations {
-                        out.insert((rva, ResumeKind::CatchContinuation));
+                        visit(rva, ResumeKind::CatchContinuation);
                     }
                 }
             }
             LanguageData::None | LanguageData::Cxx3(_) => {}
         }
-        out.into_iter().collect()
+    }
+
+    /// Funclets referenced by the data, `(rva, kind)`, sorted and deduplicated.
+    pub fn funclets(&self) -> Vec<(u32, FuncletKind)> {
+        let mut out = Vec::new();
+        self.for_each_funclet(|rva, kind| out.push((rva, kind)));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Resume targets named by the data, `(rva, kind)`, sorted and deduplicated.
+    pub fn resume_targets(&self) -> Vec<(u32, ResumeKind)> {
+        let mut out = Vec::new();
+        self.for_each_resume_target(|rva, kind| out.push((rva, kind)));
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 }
 
@@ -548,10 +562,56 @@ pub struct EhMetadata {
     pub diagnostics: Vec<EhDiagnostic>,
 }
 
-/// Bounds-checked RVA reads.
+/// Pre-computed section mapping entry for fast single-pass RVA -> file slice lookups.
+#[derive(Debug, Clone, Copy)]
+struct SectionSpan {
+    va_start: u32,
+    virt_extent: u32,
+    mapped_raw: u32,
+    raw_offset: usize,
+    clamped_raw_end: usize,
+}
+
+/// Fixed-capacity stack-allocated set for bounded cycle detection (zero heap allocations).
+struct SmallSet<T: Copy + Eq, const N: usize> {
+    items: [Option<T>; N],
+    len: usize,
+}
+
+impl<T: Copy + Eq, const N: usize> SmallSet<T, N> {
+    fn new() -> Self {
+        Self {
+            items: [None; N],
+            len: 0,
+        }
+    }
+
+    /// Inserts `value` if absent; returns `false` if already present or full.
+    fn insert(&mut self, value: T) -> bool {
+        if self.items[..self.len].contains(&Some(value)) {
+            return false;
+        }
+        if self.len >= N {
+            return false;
+        }
+        self.items[self.len] = Some(value);
+        self.len += 1;
+        true
+    }
+}
+
+/// Cached `(handler, chained)` extracted from an `UNWIND_INFO` record.
+type UnwindSummary = Option<(Option<ExceptionHandler>, Option<RuntimeFunction>)>;
+
+/// Bounds-checked RVA reads with pre-computed section spans.
 struct Reader<'p, 'f> {
     pe: &'p Pe64,
     file: &'f [u8],
+    size_of_image: u32,
+    size_of_headers: u32,
+    clamped_hdr_end: usize,
+    sections: Vec<SectionSpan>,
+    sorted_disjoint: bool,
 }
 
 /// Convert a 32-bit RVA to a 64-bit VA with checked addition.
@@ -576,55 +636,114 @@ fn bounded_capacity(n: usize, remaining_bytes: usize, min_entry_bytes: usize) ->
     n.min(max_fit).min(INITIAL_TABLE_CAPACITY)
 }
 
-impl<'f> Reader<'_, 'f> {
+impl<'p, 'f> Reader<'p, 'f> {
+    fn new(pe: &'p Pe64, file: &'f [u8]) -> Self {
+        let mut sections = Vec::with_capacity(pe.sections.len());
+        let mut sorted_disjoint = true;
+        let mut prev_end: u32 = 0;
+        for s in &pe.sections {
+            let virt_extent = s.virtual_extent();
+            if virt_extent == 0 {
+                continue;
+            }
+            let Some(virt_end) = s.checked_virtual_end() else {
+                continue;
+            };
+            if s.checked_raw_end().is_none() {
+                continue;
+            }
+            let mapped_raw = s.mapped_raw_size();
+            let Ok(raw_offset) = usize::try_from(s.raw_offset) else {
+                continue;
+            };
+            let Ok(mapped_usize) = usize::try_from(mapped_raw) else {
+                continue;
+            };
+            let Some(raw_end) = raw_offset.checked_add(mapped_usize) else {
+                continue;
+            };
+            if !sections.is_empty() && s.virtual_address < prev_end {
+                sorted_disjoint = false;
+            }
+            prev_end = virt_end;
+            sections.push(SectionSpan {
+                va_start: s.virtual_address,
+                virt_extent,
+                mapped_raw,
+                raw_offset,
+                clamped_raw_end: raw_end.min(file.len()),
+            });
+        }
+        let clamped_hdr_end = usize::try_from(pe.optional.size_of_headers)
+            .map_or(file.len(), |h| h.min(file.len()));
+        Self {
+            pe,
+            file,
+            size_of_image: pe.optional.size_of_image,
+            size_of_headers: pe.optional.size_of_headers,
+            clamped_hdr_end,
+            sections,
+            sorted_disjoint,
+        }
+    }
+
+    #[inline]
+    fn find_section(&self, rva: u32) -> Option<&SectionSpan> {
+        if self.sorted_disjoint && self.sections.len() > 8 {
+            let idx = self.sections.partition_point(|s| s.va_start <= rva);
+            let s = self.sections.get(idx.checked_sub(1)?)?;
+            let delta = rva.checked_sub(s.va_start)?;
+            (delta < s.virt_extent).then_some(s)
+        } else {
+            self.sections.iter().find(|s| {
+                rva.checked_sub(s.va_start)
+                    .is_some_and(|delta| delta < s.virt_extent)
+            })
+        }
+    }
+
     /// Bytes from `rva` to the end of its section's mapped file data (clamped to `SizeOfImage`).
     fn tail(&self, rva: u32) -> Option<&'f [u8]> {
-        if rva >= self.pe.optional.size_of_image {
+        if rva >= self.size_of_image {
             return None;
         }
-        let offset = self.pe.rva_to_file_offset(rva)?;
-        let section_extent = |s: &crate::pe::SectionHeader| {
-            if s.virtual_size == 0 {
-                s.raw_size
-            } else {
-                s.virtual_size.min(s.raw_size)
+        let image_rem = self.size_of_image - rva;
+        if let Some(s) = self.find_section(rva) {
+            let delta = rva - s.va_start;
+            if delta >= s.mapped_raw {
+                return None;
             }
-        };
-        let section = self.pe.sections.iter().find(|s| {
-            let extent = section_extent(s);
-            rva.checked_sub(s.virtual_address)
-                .is_some_and(|delta| delta < extent)
-        });
-        let (end_offset, max_rva_len) = match section {
-            Some(s) => {
-                let extent = section_extent(s);
-                let raw_end = usize::try_from(s.raw_offset)
-                    .ok()?
-                    .checked_add(usize::try_from(extent).ok()?)?;
-                let delta = rva.checked_sub(s.virtual_address)?;
-                let section_rem = extent.checked_sub(delta)?;
-                (raw_end, section_rem)
+            let offset = s.raw_offset.checked_add(usize::try_from(delta).ok()?)?;
+            if offset >= self.pe.file_size {
+                return None;
             }
-            // Headers.
-            None => {
-                let hdr_end = usize::try_from(self.pe.optional.size_of_headers).ok()?;
-                let hdr_rem = self.pe.optional.size_of_headers.checked_sub(rva)?;
-                (hdr_end, hdr_rem)
+            let section_rem = s.mapped_raw - delta;
+            let rva_bound = usize::try_from(section_rem.min(image_rem)).ok()?;
+            let clamped_end = offset
+                .checked_add(rva_bound)
+                .map_or(s.clamped_raw_end, |e| e.min(s.clamped_raw_end));
+            return self.file.get(offset..clamped_end);
+        }
+        // Headers.
+        if rva < self.size_of_headers {
+            let offset = usize::try_from(rva).ok()?;
+            if offset >= self.pe.file_size {
+                return None;
             }
-        };
-        let image_rem = self.pe.optional.size_of_image.checked_sub(rva)?;
-        let rva_bound = usize::try_from(max_rva_len.min(image_rem)).ok()?;
-        let file_end = end_offset.min(self.file.len());
-        let clamped_end = offset
-            .checked_add(rva_bound)
-            .map_or(file_end, |e| e.min(file_end));
-        self.file.get(offset..clamped_end)
+            let hdr_rem = self.size_of_headers - rva;
+            let rva_bound = usize::try_from(hdr_rem.min(image_rem)).ok()?;
+            let clamped_end = offset
+                .checked_add(rva_bound)
+                .map_or(self.clamped_hdr_end, |e| e.min(self.clamped_hdr_end));
+            return self.file.get(offset..clamped_end);
+        }
+        None
     }
 
     fn read(&self, rva: u32, len: usize) -> Option<&'f [u8]> {
         let len_u32 = u32::try_from(len).ok()?;
         let end_rva = rva.checked_add(len_u32)?;
-        if end_rva > self.pe.optional.size_of_image {
+        if end_rva > self.size_of_image {
             return None;
         }
         self.tail(rva)?.get(..len)
@@ -635,14 +754,26 @@ impl<'f> Reader<'_, 'f> {
         le_u32(b, 0)
     }
 
-    fn unwind_info(&self, rva: u32) -> Option<UnwindInfo> {
+    fn unwind_summary(
+        &self,
+        rva: u32,
+        cache: &mut HashMap<u32, UnwindSummary>,
+    ) -> UnwindSummary {
         if rva == 0 {
             return None;
         }
-        let header = self.read(rva, UNWIND_HEADER_LEN)?;
-        let len = UnwindInfo::encoded_len(header).ok()?;
-        let bytes = self.read(rva, len)?;
-        UnwindInfo::parse(bytes, rva).ok()
+        if let Some(&cached) = cache.get(&rva) {
+            return cached;
+        }
+        let parsed = (|| {
+            let header = self.read(rva, UNWIND_HEADER_LEN)?;
+            let len = UnwindInfo::encoded_len(header).ok()?;
+            let bytes = self.read(rva, len)?;
+            let info = UnwindInfo::parse(bytes, rva).ok()?;
+            Some((info.handler, info.chained))
+        })();
+        cache.insert(rva, parsed);
+        parsed
     }
 
     fn indirect_rf(&self, unwind: u32) -> Option<RuntimeFunction> {
@@ -656,32 +787,62 @@ impl<'f> Reader<'_, 'f> {
     /// Resolve the [`ExceptionHandler`] for `entry`, following `UNW_FLAG_CHAININFO` and indirect
     /// `RUNTIME_FUNCTION` links (including inline chained records in `.xdata`) up to
     /// [`MAX_CHAIN_DEPTH`] hops with cycle detection.
-    fn resolve_entry_handler(&self, entry: &PdataEntry) -> Option<ExceptionHandler> {
-        if let Some(eh) = entry.unwind.as_ref().and_then(|u| u.handler) {
-            return Some(eh);
-        }
-
-        let mut visited_unwinds: BTreeSet<u32> = BTreeSet::new();
-        let mut visited_indirects: BTreeSet<u32> = BTreeSet::new();
-        let mut visited_rfs: BTreeSet<RuntimeFunction> = BTreeSet::new();
-        visited_rfs.insert(entry.function);
-
-        let mut cur = if let Some(u) = entry.unwind.as_ref() {
+    fn resolve_entry_handler(
+        &self,
+        entry: &PdataEntry,
+        unwind_cache: &mut HashMap<u32, UnwindSummary>,
+    ) -> Option<ExceptionHandler> {
+        if let Some(u) = entry.unwind.as_ref() {
+            if let Some(eh) = u.handler {
+                return Some(eh);
+            }
             let chained = u.chained?;
-            visited_unwinds.insert(entry.function.unwind);
             if chained.begin >= chained.end
-                || chained.end > self.pe.optional.size_of_image
-                || !visited_rfs.insert(chained)
+                || chained.end > self.size_of_image
+                || chained == entry.function
             {
                 return None;
             }
-            chained
-        } else if entry.function.unwind & RUNTIME_FUNCTION_INDIRECT != 0 {
-            entry.function
-        } else {
-            return None;
-        };
+            let mut visited_unwinds: SmallSet<u32, { MAX_CHAIN_DEPTH + 2 }> = SmallSet::new();
+            let mut visited_indirects: SmallSet<u32, { MAX_CHAIN_DEPTH + 1 }> = SmallSet::new();
+            let mut visited_rfs: SmallSet<RuntimeFunction, { MAX_CHAIN_DEPTH + 2 }> =
+                SmallSet::new();
+            visited_rfs.insert(entry.function);
+            visited_unwinds.insert(entry.function.unwind);
+            visited_rfs.insert(chained);
+            return self.follow_handler_chain(
+                chained,
+                &mut visited_unwinds,
+                &mut visited_indirects,
+                &mut visited_rfs,
+                unwind_cache,
+            );
+        }
 
+        if entry.function.unwind & RUNTIME_FUNCTION_INDIRECT == 0 {
+            return None;
+        }
+        let mut visited_unwinds: SmallSet<u32, { MAX_CHAIN_DEPTH + 2 }> = SmallSet::new();
+        let mut visited_indirects: SmallSet<u32, { MAX_CHAIN_DEPTH + 1 }> = SmallSet::new();
+        let mut visited_rfs: SmallSet<RuntimeFunction, { MAX_CHAIN_DEPTH + 2 }> = SmallSet::new();
+        visited_rfs.insert(entry.function);
+        self.follow_handler_chain(
+            entry.function,
+            &mut visited_unwinds,
+            &mut visited_indirects,
+            &mut visited_rfs,
+            unwind_cache,
+        )
+    }
+
+    fn follow_handler_chain(
+        &self,
+        mut cur: RuntimeFunction,
+        visited_unwinds: &mut SmallSet<u32, { MAX_CHAIN_DEPTH + 2 }>,
+        visited_indirects: &mut SmallSet<u32, { MAX_CHAIN_DEPTH + 1 }>,
+        visited_rfs: &mut SmallSet<RuntimeFunction, { MAX_CHAIN_DEPTH + 2 }>,
+        unwind_cache: &mut HashMap<u32, UnwindSummary>,
+    ) -> Option<ExceptionHandler> {
         let mut hops = 0usize;
         loop {
             if cur.unwind & RUNTIME_FUNCTION_INDIRECT != 0 {
@@ -694,7 +855,7 @@ impl<'f> Reader<'_, 'f> {
                 }
                 let parent = self.indirect_rf(cur.unwind)?;
                 if parent.begin >= parent.end
-                    || parent.end > self.pe.optional.size_of_image
+                    || parent.end > self.size_of_image
                     || !visited_rfs.insert(parent)
                 {
                     return None;
@@ -705,14 +866,14 @@ impl<'f> Reader<'_, 'f> {
                 if !visited_unwinds.insert(cur.unwind) {
                     return None;
                 }
-                let info = self.unwind_info(cur.unwind)?;
-                if let Some(eh) = info.handler {
+                let (handler, chained) = self.unwind_summary(cur.unwind, unwind_cache)?;
+                if let Some(eh) = handler {
                     return Some(eh);
                 }
-                let parent = info.chained?;
+                let parent = chained?;
                 if hops >= MAX_CHAIN_DEPTH
                     || parent.begin >= parent.end
-                    || parent.end > self.pe.optional.size_of_image
+                    || parent.end > self.size_of_image
                     || !visited_rfs.insert(parent)
                 {
                     return None;
@@ -834,22 +995,17 @@ impl EhMetadata {
     /// must be the bytes `pe` was parsed from. Never fails; problems become diagnostics.
     pub fn from_pe(pe: &Pe64, file: &[u8], dir: &ExceptionDirectory) -> Self {
         let image = CodeImage::from_pe(pe, file);
-        let reader = Reader { pe, file };
+        let reader = Reader::new(pe, file);
         let base = pe.optional.image_base;
-        let slots = import_slots(pe);
-        let setjmp_slots: BTreeSet<u32> = slots
-            .iter()
-            .filter(|(_, name)| SETJMP_IMPORTS.contains(&name.as_str()))
-            .filter_map(|(va, _)| va.checked_sub(base).and_then(|d| u32::try_from(d).ok()))
-            .collect();
+        let (handler_slots, setjmp_slots) = extract_import_slots(pe);
         let mut out = Self {
-            setjmp_slots: setjmp_slots.into_iter().collect(),
+            setjmp_slots,
             ..Self::default()
         };
 
         // The module that implements the handlers itself (`vcruntime140*.dll`) exports them
         // under their import names and calls them directly instead of through the IAT.
-        let mut exported: BTreeMap<u64, HandlerKind> = BTreeMap::new();
+        let mut exported: HashMap<u64, HandlerKind> = HashMap::new();
         for e in pe.exports.iter().flat_map(|t| t.symbols.iter()) {
             if e.forwarder.is_some() {
                 continue;
@@ -871,45 +1027,55 @@ impl EhMetadata {
 
         // Process `.pdata` records in canonical ascending RVA order (deduplicating identical
         // `(begin, end, unwind)` keys) so outputs are invariant to input order or duplicates.
-        let mut ordered_entries: BTreeMap<(u32, u32, u32), &PdataEntry> = BTreeMap::new();
-        for entry in &dir.entries {
-            ordered_entries
-                .entry((
-                    entry.function.begin,
-                    entry.function.end,
-                    entry.function.unwind,
-                ))
-                .or_insert(entry);
+        // Fast path: real PE `.pdata` tables are already strictly sorted by `(begin, end, unwind)`.
+        let entry_key = |e: &PdataEntry| (e.function.begin, e.function.end, e.function.unwind);
+        let already_strictly_sorted = dir
+            .entries
+            .windows(2)
+            .all(|w| entry_key(&w[0]) < entry_key(&w[1]));
+
+        let mut unwind_cache: HashMap<u32, UnwindSummary> = HashMap::new();
+        let mut resolved_entries: Vec<(&PdataEntry, ExceptionHandler)> = Vec::new();
+        if already_strictly_sorted {
+            for entry in &dir.entries {
+                if let Some(eh) = reader.resolve_entry_handler(entry, &mut unwind_cache) {
+                    resolved_entries.push((entry, eh));
+                }
+            }
+        } else {
+            let mut ordered: Vec<&PdataEntry> = dir.entries.iter().collect();
+            // Stable sort keeps the first occurrence for duplicate keys (matching BTreeMap::or_insert).
+            ordered.sort_by_key(|e| entry_key(e));
+            ordered.dedup_by_key(|e| entry_key(e));
+            for entry in ordered {
+                if let Some(eh) = reader.resolve_entry_handler(entry, &mut unwind_cache) {
+                    resolved_entries.push((entry, eh));
+                }
+            }
         }
-        let resolved_entries: Vec<(&PdataEntry, Option<ExceptionHandler>)> = ordered_entries
-            .into_values()
-            .map(|entry| (entry, reader.resolve_entry_handler(entry)))
-            .collect();
 
         // Identify every handler routine (direct and chained/indirect) once in canonical ascending
         // RVA order.
         let mut handler_rvas: BTreeSet<u32> = dir.handler_rvas().into_iter().collect();
-        handler_rvas.extend(
-            resolved_entries
-                .iter()
-                .filter_map(|(_, eh)| eh.map(|h| h.rva)),
-        );
+        handler_rvas.extend(resolved_entries.iter().map(|(_, eh)| eh.rva));
         let scans: BTreeMap<u32, HandlerScan> = handler_rvas
             .into_iter()
             .map(|rva| {
                 let mut scan = rva_to_va(base, rva)
-                    .map(|va| scan_handler(&image, &slots, va))
+                    .map(|va| scan_handler(&image, &handler_slots, va))
                     .unwrap_or_default();
                 // A direct call to an exported handler counts like a call through its import.
-                let mut kinds: BTreeSet<HandlerKind> = scan.kinds.into_iter().collect();
-                kinds.extend(scan.direct_calls.iter().filter_map(|c| exported.get(c)));
-                scan.kinds = kinds.into_iter().collect();
-                scan.direct_calls.retain(|c| !exported.contains_key(c));
+                if !exported.is_empty() {
+                    let mut kinds: BTreeSet<HandlerKind> = scan.kinds.into_iter().collect();
+                    kinds.extend(scan.direct_calls.iter().filter_map(|c| exported.get(c)));
+                    scan.kinds = kinds.into_iter().collect();
+                    scan.direct_calls.retain(|c| !exported.contains_key(c));
+                }
                 (rva, scan)
             })
             .collect();
         // Cookie-check helpers called first by recognised wrappers identify `__GSHandlerCheck`.
-        let gs_helpers: BTreeSet<u64> = scans
+        let gs_helpers: HashSet<u64> = scans
             .values()
             .filter(|scan| scan.thunk.is_none() && scan.kinds.len() == 1)
             .filter_map(|scan| scan.direct_calls.first().copied())
@@ -956,17 +1122,16 @@ impl EhMetadata {
             }
         }
 
-        let mut unrecognised = BTreeSet::new();
-        let mut parsed_keys: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
-        for (entry, resolved_eh) in resolved_entries {
-            let Some(eh) = resolved_eh else {
-                continue;
-            };
+        let mut unrecognised: Vec<u32> = Vec::new();
+        let mut parsed_keys: HashSet<(u32, u32, u32)> =
+            HashSet::with_capacity(resolved_entries.len());
+        out.functions.reserve(resolved_entries.len());
+        for (entry, eh) in resolved_entries {
             if !parsed_keys.insert((entry.function.begin, eh.rva, eh.data_rva)) {
                 continue;
             }
             let Some(&handler) = out.handlers.get(&eh.rva) else {
-                unrecognised.insert(entry.function.begin);
+                unrecognised.push(entry.function.begin);
                 continue;
             };
             let mut diags = Diags {
@@ -1000,24 +1165,32 @@ impl EhMetadata {
                 data,
             });
         }
-        out.unrecognised = unrecognised.into_iter().collect();
+        unrecognised.sort_unstable();
+        unrecognised.dedup();
+        out.unrecognised = unrecognised;
         out
     }
 
     /// Distinct funclets of all functions, `(rva, kind)`.
     pub fn funclets(&self) -> BTreeSet<(u32, FuncletKind)> {
-        self.functions
-            .iter()
-            .flat_map(EhFunction::funclets)
-            .collect()
+        let mut out = BTreeSet::new();
+        for function in &self.functions {
+            function.for_each_funclet(|rva, kind| {
+                out.insert((rva, kind));
+            });
+        }
+        out
     }
 
     /// Distinct resume targets of all functions, `(rva, kind)`.
     pub fn resume_targets(&self) -> BTreeSet<(u32, ResumeKind)> {
-        self.functions
-            .iter()
-            .flat_map(EhFunction::resume_targets)
-            .collect()
+        let mut out = BTreeSet::new();
+        for function in &self.functions {
+            function.for_each_resume_target(|rva, kind| {
+                out.insert((rva, kind));
+            });
+        }
+        out
     }
 
     /// Aggregate counts.
@@ -1027,7 +1200,13 @@ impl EhMetadata {
             diagnostics: self.diagnostics.len(),
             ..EhStats::default()
         };
-        let failed: BTreeSet<u32> = self.diagnostics.iter().map(|d| d.rva).collect();
+        let failed: HashSet<u32> = if self.diagnostics.is_empty() {
+            HashSet::new()
+        } else {
+            self.diagnostics.iter().map(|d| d.rva).collect()
+        };
+        let mut funclets: HashSet<(u32, FuncletKind)> = HashSet::new();
+        let mut resume_target_rvas: HashSet<u32> = HashSet::new();
         for function in &self.functions {
             match function.handler.kind {
                 HandlerKind::CSpecific => stats.c_specific += 1,
@@ -1035,17 +1214,18 @@ impl EhMetadata {
                 HandlerKind::CxxFrameHandler4 => stats.cxx4 += 1,
                 HandlerKind::GsCheck => stats.gs_check += 1,
             }
-            if !failed.contains(&function.begin) {
+            if failed.is_empty() || !failed.contains(&function.begin) {
                 stats.parsed += 1;
             }
+            function.for_each_funclet(|rva, kind| {
+                funclets.insert((rva, kind));
+            });
+            function.for_each_resume_target(|rva, _| {
+                resume_target_rvas.insert(rva);
+            });
         }
-        stats.funclets = self.funclets().len();
-        stats.resume_targets = self
-            .resume_targets()
-            .into_iter()
-            .map(|(rva, _)| rva)
-            .collect::<BTreeSet<_>>()
-            .len();
+        stats.funclets = funclets.len();
+        stats.resume_targets = resume_target_rvas.len();
         stats
     }
 
@@ -1056,27 +1236,36 @@ impl EhMetadata {
     /// Install `.pdata` first ([`ExceptionDirectory::seed`]).
     pub fn seed(&self, image: &mut CodeImage<'_>) {
         let base = image.base();
-        let mut entries: BTreeSet<u64> = std::mem::take(&mut image.entry_points)
-            .into_iter()
-            .collect();
-        entries.extend(
-            self.handlers
-                .keys()
-                .copied()
-                .chain(self.funclets().into_iter().map(|(rva, _)| rva))
-                .filter_map(|rva| rva_to_va(base, rva))
-                .filter(|&va| image.region_of(va) == Region::Code),
-        );
-        image.entry_points = entries.into_iter().collect();
-
-        let mut targets = BTreeSet::new();
+        let mut entries = std::mem::take(&mut image.entry_points);
+        entries.reserve(self.handlers.len());
+        for &rva in self.handlers.keys() {
+            if let Some(va) = rva_to_va(base, rva)
+                && image.region_of(va) == Region::Code
+            {
+                entries.push(va);
+            }
+        }
         for function in &self.functions {
-            for (rva, _) in function.resume_targets() {
+            function.for_each_funclet(|rva, _| {
+                if let Some(va) = rva_to_va(base, rva)
+                    && image.region_of(va) == Region::Code
+                {
+                    entries.push(va);
+                }
+            });
+        }
+        entries.sort_unstable();
+        entries.dedup();
+        image.entry_points = entries;
+
+        let mut targets: Vec<(u64, u64)> = Vec::new();
+        for function in &self.functions {
+            function.for_each_resume_target(|rva, _| {
                 let Some(target) = rva_to_va(base, rva) else {
-                    continue;
+                    return;
                 };
                 if image.region_of(target) != Region::Code {
-                    continue;
+                    return;
                 }
                 let Some(owner) = image
                     .function_table
@@ -1086,28 +1275,36 @@ impl EhMetadata {
                         Some(image.function_table.function_at(begin_va).unwrap_or(begin_va))
                     })
                 else {
-                    continue;
+                    return;
                 };
-                targets.insert((owner, target));
-            }
+                targets.push((owner, target));
+            });
         }
-        let setjmp_slots: BTreeSet<u64> = self
+        targets.sort_unstable();
+        targets.dedup();
+
+        let mut setjmp_slots: Vec<u64> = self
             .setjmp_slots
             .iter()
             .filter_map(|&rva| rva_to_va(base, rva))
             .collect();
+        setjmp_slots.sort_unstable();
+        setjmp_slots.dedup();
+
         image.eh = EhSeeds {
-            resume_targets: targets.into_iter().collect(),
-            setjmp_slots: setjmp_slots.into_iter().collect(),
+            resume_targets: targets,
+            setjmp_slots,
             stats: self.stats(),
         };
     }
 }
 
-/// IAT slot VA -> imported symbol name, for normal and delay-load imports.
-fn import_slots(pe: &Pe64) -> BTreeMap<u64, String> {
+/// Extract only the IAT slots relevant to EH: language-handler import slots and sorted,
+/// deduplicated `setjmp`-family slot RVAs (avoids cloning every unrelated import name).
+fn extract_import_slots(pe: &Pe64) -> (HashMap<u64, HandlerKind>, Vec<u32>) {
     let base = pe.optional.image_base;
-    let mut slots = BTreeMap::new();
+    let mut handler_slots: HashMap<u64, HandlerKind> = HashMap::new();
+    let mut setjmp_va_slots: HashSet<u64> = HashSet::new();
     let modules = pe
         .imports
         .iter()
@@ -1129,11 +1326,26 @@ fn import_slots(pe: &Pe64) -> BTreeMap<u64, String> {
                 break;
             };
             if let ImportedSymbol::ByName { name, .. } = symbol {
-                slots.insert(slot, name.clone());
+                if let Some(kind) = HandlerKind::from_import(name) {
+                    handler_slots.insert(slot, kind);
+                } else {
+                    handler_slots.remove(&slot);
+                }
+                if SETJMP_IMPORTS.contains(&name.as_str()) {
+                    setjmp_va_slots.insert(slot);
+                } else {
+                    setjmp_va_slots.remove(&slot);
+                }
             }
         }
     }
-    slots
+    let mut setjmp_rvas: Vec<u32> = setjmp_va_slots
+        .into_iter()
+        .filter_map(|va| va.checked_sub(base).and_then(|d| u32::try_from(d).ok()))
+        .collect();
+    setjmp_rvas.sort_unstable();
+    setjmp_rvas.dedup();
+    (handler_slots, setjmp_rvas)
 }
 
 /// What a bounded walk over a handler routine found.
@@ -1148,11 +1360,10 @@ struct HandlerScan {
 }
 
 /// Language-handler kind of the IAT slot read by a RIP-relative `call`/`jmp`.
-fn slot_kind(ins: &Instruction, slots: &BTreeMap<u64, String>) -> Option<HandlerKind> {
+fn slot_kind(ins: &Instruction, slots: &HashMap<u64, HandlerKind>) -> Option<HandlerKind> {
     (ins.op_count() > 0 && ins.op_kind(0) == OpKind::Memory && ins.is_ip_rel_memory_operand())
-        .then(|| slots.get(&ins.ip_rel_memory_address()))
+        .then(|| slots.get(&ins.ip_rel_memory_address()).copied())
         .flatten()
-        .and_then(|name| HandlerKind::from_import(name))
 }
 
 /// First instruction at `va`, if it decodes.
@@ -1167,10 +1378,10 @@ fn first_instruction(image: &CodeImage<'_>, va: u64) -> Option<Instruction> {
 /// [`MAX_THUNK_HOPS`] direct `jmp rel32`/`rel8` hops); returns the handler kind of its slot.
 fn thunk_kind(
     image: &CodeImage<'_>,
-    slots: &BTreeMap<u64, String>,
+    slots: &HashMap<u64, HandlerKind>,
     mut va: u64,
 ) -> Option<Option<HandlerKind>> {
-    let mut seen = BTreeSet::new();
+    let mut seen: SmallSet<u64, { MAX_THUNK_HOPS + 1 }> = SmallSet::new();
     for _ in 0..=MAX_THUNK_HOPS {
         if !seen.insert(va) {
             return None;
@@ -1193,7 +1404,11 @@ fn thunk_kind(
 
 /// Walks the handler routine at `va` (both sides of branches, at most
 /// [`HANDLER_SCAN_LIMIT`] instructions) and records what it calls.
-fn scan_handler(image: &CodeImage<'_>, slots: &BTreeMap<u64, String>, va: u64) -> HandlerScan {
+fn scan_handler(
+    image: &CodeImage<'_>,
+    slots: &HashMap<u64, HandlerKind>,
+    va: u64,
+) -> HandlerScan {
     let mut scan = HandlerScan::default();
     if let Some(Some(kind)) = thunk_kind(image, slots, va) {
         scan.thunk = Some(kind);
@@ -1201,7 +1416,7 @@ fn scan_handler(image: &CodeImage<'_>, slots: &BTreeMap<u64, String>, va: u64) -
     }
     let mut kinds = BTreeSet::new();
     let mut calls = BTreeSet::new();
-    let mut seen = BTreeSet::new();
+    let mut seen = HashSet::new();
     let mut work = vec![va];
     let mut budget = HANDLER_SCAN_LIMIT;
     while let Some(start) = work.pop() {
@@ -1347,14 +1562,14 @@ fn parse_scope_table(
     LanguageData::ScopeTable(records)
 }
 
-/// `n` records of `size` bytes at `rva`, as little-endian `u32` fields.
-fn read_records(
-    reader: &Reader<'_, '_>,
+/// Raw byte slice of `n` records of `size` bytes at `rva` (zero-allocation record parsing).
+fn read_record_bytes<'f>(
+    reader: &Reader<'_, 'f>,
     rva: u32,
     raw_count: u32,
     size: usize,
     diags: &mut Diags<'_>,
-) -> Option<Vec<Vec<u32>>> {
+) -> Option<&'f [u8]> {
     if size == 0 || !size.is_multiple_of(4) {
         diags.push(rva, EhDiagnosticKind::Truncated);
         return None;
@@ -1364,7 +1579,7 @@ fn read_records(
         return None;
     };
     if n == 0 {
-        return Some(Vec::new());
+        return Some(&[]);
     }
     let Some(byte_len) = n.checked_mul(size) else {
         diags.push(rva, EhDiagnosticKind::TooLarge);
@@ -1374,15 +1589,7 @@ fn read_records(
         diags.push(rva, EhDiagnosticKind::Truncated);
         return None;
     };
-    let mut out = Vec::with_capacity(n.min(INITIAL_TABLE_CAPACITY));
-    for chunk in bytes.chunks_exact(size) {
-        let mut fields = Vec::with_capacity(size / 4);
-        for word in chunk.chunks_exact(4) {
-            fields.push(le_u32(word, 0)?);
-        }
-        out.push(fields);
-    }
-    Some(out)
+    Some(bytes)
 }
 
 /// `__CxxFrameHandler3`: the data is the RVA of a `FuncInfo`.
@@ -1447,43 +1654,67 @@ fn parse_fh3(
         eh_flags: if fields > 9 { f(9).unwrap_or(0) } else { 0 },
     };
 
-    if let Some(records) = read_records(reader, unwind_rva, max_state, 8, diags) {
-        info.unwind_map = records
-            .iter()
-            .map(|r| UnwindEntry3 {
-                to_state: r[0] as i32,
-                action: r[1],
-            })
-            .collect();
-        for entry in info.unwind_map.iter().filter(|e| e.action != 0) {
-            check_code(image, entry.action, diags);
+    if let Some(bytes) = read_record_bytes(reader, unwind_rva, max_state, 8, diags) {
+        let mut unwind_map = Vec::with_capacity((bytes.len() / 8).min(INITIAL_TABLE_CAPACITY));
+        for chunk in bytes.chunks_exact(8) {
+            let to_state = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i32;
+            let action = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+            if action != 0 {
+                check_code(image, action, diags);
+            }
+            unwind_map.push(UnwindEntry3 { to_state, action });
         }
+        info.unwind_map = unwind_map;
     }
-    if let Some(records) = read_records(reader, try_rva, n_try, 20, diags) {
-        for r in records {
-            let mut block = TryBlock3 {
-                try_low: r[0] as i32,
-                try_high: r[1] as i32,
-                catch_high: r[2] as i32,
-                handlers: Vec::new(),
-            };
-            if let Some(handlers) = read_records(reader, r[4], r[3], 20, diags) {
-                for h in handlers {
-                    check_code(image, h[3], diags);
-                    block.handlers.push(CatchHandler3 {
-                        adjectives: h[0],
-                        type_descriptor: h[1],
-                        catch_object: h[2] as i32,
-                        handler: h[3],
-                        frame: h[4],
+    if let Some(bytes) = read_record_bytes(reader, try_rva, n_try, 20, diags) {
+        let mut try_blocks = Vec::with_capacity((bytes.len() / 20).min(INITIAL_TABLE_CAPACITY));
+        for chunk in bytes.chunks_exact(20) {
+            let try_low = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as i32;
+            let try_high = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as i32;
+            let catch_high = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as i32;
+            let n_handlers = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+            let handler_rva = u32::from_le_bytes([chunk[16], chunk[17], chunk[18], chunk[19]]);
+            let mut handlers = Vec::new();
+            if let Some(hbytes) = read_record_bytes(reader, handler_rva, n_handlers, 20, diags) {
+                handlers.reserve((hbytes.len() / 20).min(INITIAL_TABLE_CAPACITY));
+                for hchunk in hbytes.chunks_exact(20) {
+                    let adjectives =
+                        u32::from_le_bytes([hchunk[0], hchunk[1], hchunk[2], hchunk[3]]);
+                    let type_descriptor =
+                        u32::from_le_bytes([hchunk[4], hchunk[5], hchunk[6], hchunk[7]]);
+                    let catch_object =
+                        u32::from_le_bytes([hchunk[8], hchunk[9], hchunk[10], hchunk[11]]) as i32;
+                    let handler =
+                        u32::from_le_bytes([hchunk[12], hchunk[13], hchunk[14], hchunk[15]]);
+                    let frame =
+                        u32::from_le_bytes([hchunk[16], hchunk[17], hchunk[18], hchunk[19]]);
+                    check_code(image, handler, diags);
+                    handlers.push(CatchHandler3 {
+                        adjectives,
+                        type_descriptor,
+                        catch_object,
+                        handler,
+                        frame,
                     });
                 }
             }
-            info.try_blocks.push(block);
+            try_blocks.push(TryBlock3 {
+                try_low,
+                try_high,
+                catch_high,
+                handlers,
+            });
         }
+        info.try_blocks = try_blocks;
     }
-    if let Some(records) = read_records(reader, ip_rva, n_ip, 8, diags) {
-        info.ip_to_state = records.iter().map(|r| (r[0], r[1] as i32)).collect();
+    if let Some(bytes) = read_record_bytes(reader, ip_rva, n_ip, 8, diags) {
+        let mut ip_to_state = Vec::with_capacity((bytes.len() / 8).min(INITIAL_TABLE_CAPACITY));
+        for chunk in bytes.chunks_exact(8) {
+            let ip = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let state = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]) as i32;
+            ip_to_state.push((ip, state));
+        }
+        info.ip_to_state = ip_to_state;
     }
     LanguageData::Cxx3(info)
 }
@@ -1630,8 +1861,10 @@ fn parse_unwind_map4(
         diags.push(rva, EhDiagnosticKind::TooLarge);
         return Vec::new();
     };
-    // (entry start offset, next offset, entry)
-    let mut raw = Vec::with_capacity(bounded_capacity(n, s.remaining(), 1));
+    let cap = bounded_capacity(n, s.remaining(), 1);
+    let mut entries = Vec::with_capacity(cap);
+    let mut starts = Vec::with_capacity(cap);
+    let mut next_offsets = Vec::with_capacity(cap);
     for _ in 0..n {
         let start = s.pos;
         let parsed = (|| {
@@ -1669,29 +1902,32 @@ fn parse_unwind_map4(
         if entry.kind != UnwindKind4::None {
             check_code(image, entry.action, diags);
         }
-        raw.push((start, next_offset, entry));
+        starts.push(start);
+        next_offsets.push(next_offset);
+        entries.push(entry);
     }
     // `nextOffset` counts bytes back from the start of the entry to the start of the entry of
     // the next state; landing on the start of the map (the entry count) ends the chain
-    // (state -1).
-    let starts: Vec<usize> = raw.iter().map(|(start, _, _)| *start).collect();
-    raw.into_iter()
-        .map(|(start, next_offset, mut entry)| {
-            let link = match start.checked_sub(next_offset) {
-                Some(0) => Some(-1),
-                Some(at) if next_offset != 0 => starts
-                    .binary_search(&at)
-                    .ok()
-                    .and_then(|s| i32::try_from(s).ok()),
-                _ => None,
-            };
-            match link {
-                Some(state) => entry.next_state = state,
-                None => diags.push(rva, EhDiagnosticKind::BadUnwindLink),
-            }
-            entry
-        })
-        .collect()
+    // (state -1). Resolve in-place to avoid allocating a second output Vec.
+    for ((entry, &start), &next_offset) in entries
+        .iter_mut()
+        .zip(starts.iter())
+        .zip(next_offsets.iter())
+    {
+        let link = match start.checked_sub(next_offset) {
+            Some(0) => Some(-1),
+            Some(at) if next_offset != 0 => starts
+                .binary_search(&at)
+                .ok()
+                .and_then(|s| i32::try_from(s).ok()),
+            _ => None,
+        };
+        match link {
+            Some(state) => entry.next_state = state,
+            None => diags.push(rva, EhDiagnosticKind::BadUnwindLink),
+        }
+    }
+    entries
 }
 
 fn parse_try_map4(
@@ -3601,5 +3837,97 @@ mod tests {
         assert!(eh.functions.is_empty());
         assert!(eh.handlers.is_empty());
         assert!(eh.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn fast_sorted_pdata_and_unsorted_duplicate_pdata_yield_identical_metadata() {
+        let fx = fixture();
+        let pe = Pe64::parse(&fx.file).expect("PE parses");
+        let sorted_dir = ExceptionDirectory::from_pe(&pe, &fx.file);
+        let eh_sorted = EhMetadata::from_pe(&pe, &fx.file, &sorted_dir);
+
+        // Permute and duplicate `.pdata` entries to exercise the slow sort+dedup path.
+        let mut permuted_dir = sorted_dir.clone();
+        permuted_dir.entries.reverse();
+        let dup = permuted_dir.entries[0].clone();
+        permuted_dir.entries.push(dup);
+        let eh_permuted = EhMetadata::from_pe(&pe, &fx.file, &permuted_dir);
+
+        assert_eq!(eh_sorted, eh_permuted);
+        assert_eq!(eh_sorted.stats(), eh_permuted.stats());
+        assert_eq!(eh_sorted.funclets(), eh_permuted.funclets());
+        assert_eq!(eh_sorted.resume_targets(), eh_permuted.resume_targets());
+    }
+
+    #[test]
+    fn reader_binary_search_and_header_bss_edge_cases_match_pe_mapping() {
+        let fx = fixture();
+        let mut pe = Pe64::parse(&fx.file).expect("PE parses");
+        // Append 10 additional disjoint sections to trigger the `sorted_disjoint && len > 8` binary-search path.
+        let mut file = fx.file.clone();
+        let mut next_rva = 0x1_0000u32;
+        for i in 0..10u32 {
+            let raw_off = file.len() as u32;
+            let mut sec_bytes = vec![0u8; 0x100];
+            sec_bytes[0..4].copy_from_slice(&(0xCAFE_0000u32 + i).to_le_bytes());
+            file.extend_from_slice(&sec_bytes);
+            pe.sections.push(crate::pe::SectionHeader {
+                name: format!(".s{i}"),
+                virtual_size: 0x200, // 0x100..0x200 is uninitialized BSS tail
+                virtual_address: next_rva,
+                raw_size: 0x100,
+                raw_offset: raw_off,
+                characteristics: 0x4000_0040,
+            });
+            next_rva += 0x1000;
+        }
+        pe.optional.size_of_image = next_rva;
+        pe.file_size = file.len();
+
+        let reader = Reader::new(&pe, &file);
+        assert!(reader.sorted_disjoint);
+        assert!(reader.sections.len() > 8);
+
+        // Header read works.
+        assert_eq!(reader.tail(0).map(|s| &s[..2]), Some(&b"MZ"[..]));
+        // Each synthetic section resolves to its exact marker word and rejects its BSS tail and gap.
+        for i in 0..10u32 {
+            let rva = 0x1_0000 + i * 0x1000;
+            assert_eq!(reader.u32(rva), Some(0xCAFE_0000 + i));
+            assert_eq!(reader.tail(rva + 0x100), None, "BSS tail must be unmapped");
+            assert_eq!(reader.tail(rva + 0x300), None, "inter-section gap must be unmapped");
+        }
+        // Past SizeOfImage returns None.
+        assert_eq!(reader.tail(pe.optional.size_of_image), None);
+    }
+
+    #[test]
+    fn small_set_bounds_and_seed_entry_point_dedup() {
+        let mut set: SmallSet<u32, 3> = SmallSet::new();
+        assert!(set.insert(10));
+        assert!(!set.insert(10));
+        assert!(set.insert(20));
+        assert!(set.insert(30));
+        assert!(!set.insert(40)); // full
+
+        let fx = fixture();
+        let pe = Pe64::parse(&fx.file).expect("PE parses");
+        let dir = ExceptionDirectory::from_pe(&pe, &fx.file);
+        let eh = EhMetadata::from_pe(&pe, &fx.file, &dir);
+
+        let mut img_a = CodeImage::from_pe(&pe, &fx.file);
+        dir.seed(&mut img_a);
+        // Scramble and duplicate initial entry points before EH seeding.
+        let mut img_b = img_a.clone();
+        img_b.entry_points.reverse();
+        if let Some(&first) = img_b.entry_points.first() {
+            img_b.entry_points.push(first);
+        }
+
+        eh.seed(&mut img_a);
+        eh.seed(&mut img_b);
+        assert_eq!(img_a.entry_points, img_b.entry_points);
+        assert!(img_a.entry_points.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(img_a.eh, img_b.eh);
     }
 }

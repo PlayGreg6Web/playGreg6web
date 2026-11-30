@@ -109,6 +109,10 @@
 
   const initialOpfsStoreMod = resolveSiblingModule('PlayGta6IoOpfsStore', './io_opfs_store.js');
   const defaultIoSchedulerMod = resolveSiblingModule('PlayGta6IoScheduler', './io_scheduler.js');
+  const defaultAdaptiveSlabMod = resolveSiblingModule(
+    'PlayGta6IoAdaptiveSlab',
+    './io_adaptive_slab.js',
+  );
   const IO_PRIORITY =
     (defaultIoSchedulerMod && defaultIoSchedulerMod.IO_PRIORITY) || FALLBACK_IO_PRIORITY;
 
@@ -1311,6 +1315,30 @@
       this.prefetchAheadSlabs = slabCfg.prefetchAheadSlabs;
       this.maxConcurrentSlabFetches = slabCfg.maxConcurrentSlabFetches;
       this.sequentialThresholdReads = slabCfg.sequentialThresholdReads;
+      this.adaptiveSlabSizing = Boolean(options.adaptiveSlabSizing === true);
+      const AdaptivePolicyCtor =
+        (defaultAdaptiveSlabMod && defaultAdaptiveSlabMod.AdaptiveSlabPolicy) ||
+        (typeof globalThis !== 'undefined' &&
+          globalThis.PlayGta6IoAdaptiveSlab &&
+          globalThis.PlayGta6IoAdaptiveSlab.AdaptiveSlabPolicy) ||
+        null;
+      this._adaptiveSlabPolicy =
+        this.adaptiveSlabSizing && typeof AdaptivePolicyCtor === 'function'
+          ? new AdaptivePolicyCtor({
+              promoteSequentialReads: this.sequentialThresholdReads,
+              largeReadSlabBytes: options.adaptiveLargeReadBytes,
+              demoteRandomReads: options.adaptiveDemoteRandomReads,
+            })
+          : null;
+      if (this._adaptiveSlabPolicy && this._isSlabModeEnabled()) {
+        // Split RAM cleanly between random chunks and sequential slabs within the slabMaxBytes cap.
+        const totalCap = Math.max(this.chunkSize * 4, this.slabMaxBytes);
+        if (options.maxBytes === undefined) {
+          const chunkShare = Math.min(64 * 1024 * 1024, Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)));
+          this.maxBytes = chunkShare;
+          this.slabMaxBytes = Math.max(this.slabSize * 2, totalCap - chunkShare);
+        }
+      }
       this.negativeCacheTtlMs =
         Number.isFinite(options.negativeCacheTtlMs) && options.negativeCacheTtlMs >= 0
           ? Math.floor(options.negativeCacheTtlMs)
@@ -2802,7 +2830,10 @@
       this._stats.metaMisses += 1;
       const openPromise = (async () => {
         try {
-          if (this._isSlabModeEnabled()) {
+          if (
+            this._isSlabModeEnabled() &&
+            (!this._adaptiveSlabPolicy || this._adaptiveSlabPolicy.shouldUseSlabForOpen(url))
+          ) {
             await this._getSlabRange(url, 0, 0);
           } else {
             await this._getChunkRange(url, 0, 0);
@@ -3387,8 +3418,8 @@
           if (freed <= 0) break;
         }
       }
-      // Clear dormant legacy chunk pool when slab mode is active to prevent dual-pool RAM bloat.
-      if (this._isSlabModeEnabled() && this._chunks.size > 0) {
+      // Clear dormant legacy chunk pool when fixed slab mode is active to prevent dual-pool RAM bloat.
+      if (this._isSlabModeEnabled() && !this._adaptiveSlabPolicy && this._chunks.size > 0) {
         this._chunks.clear();
         this._urlChunkKeys.clear();
         this._chunkMruKey = null;
@@ -3641,6 +3672,9 @@
             }
             this._stats.bytesServedFromCache += written;
           }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize);
+          }
           return written;
         }
         const keysBuf = this._scratchKeys;
@@ -3684,6 +3718,9 @@
           }
           if (totalWritten > 0) {
             this._stats.bytesServedFromCache += totalWritten;
+          }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize);
           }
           return totalWritten;
         } finally {
@@ -3778,7 +3815,17 @@
         return syncWritten;
       }
 
-      if (this._isSlabModeEnabled()) {
+      const useSlabForRead =
+        this._isSlabModeEnabled() &&
+        (!this._adaptiveSlabPolicy ||
+          this._adaptiveSlabPolicy.classifyRead(
+            url,
+            offset,
+            effectiveLen,
+            this.slabSize,
+            this.chunkSize,
+          ) === 'slab');
+      if (useSlabForRead) {
         const firstSlab = Math.floor(offset / this.slabSize);
         const lastSlab = Math.floor((offset + effectiveLen - 1) / this.slabSize);
         const cacheFlags = new Array(lastSlab - firstSlab + 1).fill(false);
@@ -4117,7 +4164,17 @@
         return syncHit;
       }
 
-      if (this._isSlabModeEnabled()) {
+      const useSlabForRead =
+        this._isSlabModeEnabled() &&
+        (!this._adaptiveSlabPolicy ||
+          this._adaptiveSlabPolicy.classifyRead(
+            url,
+            offset,
+            effectiveLen,
+            this.slabSize,
+            this.chunkSize,
+          ) === 'slab');
+      if (useSlabForRead) {
         const firstSlab = Math.floor(offset / this.slabSize);
         const lastSlab = Math.floor((offset + effectiveLen - 1) / this.slabSize);
         const cacheFlags = new Array(lastSlab - firstSlab + 1).fill(false);
@@ -4386,6 +4443,8 @@
         entries: this._chunks.size,
         filesIndexed: this._fileMeta.size,
         perfProfile: this._perfProfileName,
+        adaptiveSlabSizing: this.adaptiveSlabSizing,
+        ...(this._adaptiveSlabPolicy ? { adaptiveSlab: this._adaptiveSlabPolicy.getStats() } : {}),
       };
     }
   }

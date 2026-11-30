@@ -1,6 +1,7 @@
 // Native executor stream model (gpu/native_exec/stream_model.h, replay_frames.h): packet walking,
 // payload decoding and the replay frame split / digest, checked against the browser worker's rules.
 // No GPU involved.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -24,10 +25,12 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
@@ -1394,6 +1397,10 @@ void test_fit_failure_classes() {
         CHECK(top[0].kind == "other" && top[0].vs == 0xABu && top[0].fs == 0xCDu && top[0].count == 2);
         CHECK(top[0].sample == "first");
         CHECK(top[1].count == 1 && top[1].sample.empty());
+        // after a recovery a known group failing again is the replay's rebuild; a new group still counts
+        CHECK(!replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCD), false));
+        CHECK(replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCD), true));
+        CHECK(!replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCE), true));
     }
 
     // Unused title groups become padding; used and WGSL-built ones stay.
@@ -1403,6 +1410,157 @@ void test_fit_failure_classes() {
                                                      {FitBinding{u, kFitCompute}}};
     CHECK(replace_unused_groups(&src, wg) == 0x2);
     CHECK(src[1] == FitSource::Empty && src[2] == FitSource::Explicit && src[0] == FitSource::Wgsl);
+}
+
+// Device-loss recovery: the hot pipelines are all handed to Dawn before the first is waited for.
+void test_recovery_hot_wait_parallel() {
+    using namespace playgta6::gpu::native_exec;
+    // A fake clock: every finish() that has to wait advances it by 10 ms (a compile Dawn had not started).
+    uint64_t clock = 0;
+    auto now = [&] { return clock; };
+    std::vector<std::string> log;
+    constexpr uint64_t kMs = 1000000ull;
+
+    // 6 pipelines; 1 and 4 have a shader still on a worker (issue fails unless it may block).
+    std::vector<bool> ready = {true, false, true, true, false, true};
+    std::vector<bool> compiled(6, false);
+    auto issue = [&](size_t i, uint64_t left) {
+        if (!ready[i] && left == 0) return false;
+        ready[i] = true;
+        compiled[i] = true;
+        log.push_back("i" + std::to_string(i));
+        return true;
+    };
+    auto finish = [&](size_t i, uint64_t left) {
+        log.push_back("f" + std::to_string(i));
+        if (left < 10 * kMs) return false;
+        clock += 10 * kMs;
+        return static_cast<bool>(compiled[i]);
+    };
+    size_t unfinished = wait_hot_pipelines_parallel(6, 1000 * kMs, issue, finish, now);
+    CHECK(unfinished == 0);
+    // Ready ones first (sweep), then the ones that had to wait for their shader, then the waits in order.
+    const std::vector<std::string> want = {"i0", "i2", "i3", "i5", "i1", "i4", "f0", "f1", "f2", "f3", "f4", "f5"};
+    CHECK(log == want);
+
+    // The budget runs out during the waits: the ones left count as unfinished (never waited for twice).
+    clock = 0;
+    log.clear();
+    ready.assign(6, true);
+    compiled.assign(6, false);
+    unfinished = wait_hot_pipelines_parallel(6, 35 * kMs, issue, finish, now);
+    CHECK(unfinished == 3);  // 10, 20, 30 ms spent; the 4th finish sees 5 ms left
+    size_t issues_before_first_finish = 0;
+    for (const auto& l : log) {
+        if (l[0] == 'f') break;
+        ++issues_before_first_finish;
+    }
+    CHECK(issues_before_first_finish == 6);
+
+    // A pipeline that never became issuable (budget gone before its shader) counts, without a finish call.
+    clock = 0;
+    log.clear();
+    ready.assign(6, true);
+    ready[3] = false;
+    auto never = [&](size_t i, uint64_t left) { return i == 3 ? false : issue(i, left); };
+    unfinished = wait_hot_pipelines_parallel(6, 1000 * kMs, never, finish, now);
+    CHECK(unfinished == 1);
+    CHECK(std::count(log.begin(), log.end(), std::string("f3")) == 0);
+
+    CHECK(wait_hot_pipelines_parallel(0, 10 * kMs, issue, finish, now) == 0);
+}
+
+// Device-loss recovery: the replay's phases, the pipelines queued by recent use, and the recompile account.
+void test_recovery_replay_model() {
+    using namespace playgta6::gpu::native_exec;
+    auto op = [](GpuOpcode o) { return static_cast<uint16_t>(o); };
+    // Everything a pipeline is built from replays before it; v1 bind groups follow the pipelines.
+    CHECK(replay_phase(op(GpuOpcode::CreateBuffer)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateShaderModule)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateBindGroupLayout)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreatePipelineLayout)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::WriteTexture)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateRenderPipeline)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateComputePipeline)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateRenderPipeline2)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateComputePipeline2)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateBindGroup)) == ReplayPhase::BindGroups);
+    CHECK(is_compute_pipeline_opcode(op(GpuOpcode::CreateComputePipeline2)));
+    CHECK(is_compute_pipeline_opcode(op(GpuOpcode::CreateComputePipeline)));
+    CHECK(!is_compute_pipeline_opcode(op(GpuOpcode::CreateRenderPipeline2)));
+
+    // Tiers: use_last is the present index + 1 (0 = never used); hot is within hot_frames presents.
+    const uint64_t now = 1000, hot = 120;
+    CHECK(pipe_tier({0, 0}, now, hot) == PipeTier::Unused);
+    CHECK(pipe_tier({1001, 5}, now, hot) == PipeTier::Hot);        // used by the last present
+    CHECK(pipe_tier({1000 - 120 + 1, 1}, now, hot) == PipeTier::Hot);  // exactly hot_frames ago
+    CHECK(pipe_tier({1000 - 121 + 1, 1}, now, hot) == PipeTier::Warm);
+    CHECK(pipe_tier({1, 1}, now, hot) == PipeTier::Warm);          // used at present 0
+    CHECK(pipe_tier({2000, 1}, now, hot) == PipeTier::Hot);        // never reads as the future
+
+    // Journal order: ids 10..17. Use: 12 hot (older), 14 hot (newest), 15 hot (newest, fewer uses), 11 warm,
+    // 16 warm (more recent), the rest never used. A compute pipeline shares id 10 with a render pipeline.
+    std::vector<ReplayPipe> p = {
+        {10, false, {0, 0}},     {11, false, {500, 9}},  {12, false, {950, 3}}, {13, false, {0, 0}},
+        {14, false, {1001, 40}}, {15, false, {1001, 2}}, {16, false, {800, 1}}, {17, false, {0, 0}},
+        {10, true, {1000, 7}},
+    };
+    PipeReplayPlan plan = plan_pipeline_replay(p, now, hot);
+    CHECK(plan.order.size() == p.size());
+    CHECK(plan.hot == 4 && plan.warm == 2 && plan.unused == 3);
+    // 14 (newest, most used), 15 (newest), compute 10 (1000), 12 (950); warm: 16 (800), 11 (500); unused in journal order.
+    const std::vector<size_t> want = {4, 5, 8, 2, 6, 1, 0, 3, 7};
+    CHECK(plan.order == want);
+
+    // A permutation: every index once.
+    std::vector<size_t> sorted = plan.order;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i) CHECK(sorted[i] == i);
+
+    // Nothing used (a loss before any draw): the journal order stays.
+    std::vector<ReplayPipe> cold = {{3, false, {}}, {1, true, {}}, {2, false, {}}};
+    plan = plan_pipeline_replay(cold, 0, hot);
+    CHECK((plan.order == std::vector<size_t>{0, 1, 2}) && plan.unused == 3 && plan.hot == 0);
+    CHECK(plan_pipeline_replay({}, now, hot).order.empty());
+
+    // The same id created twice (one use record for both) keeps its journal order.
+    std::vector<ReplayPipe> twice = {{7, false, {900, 1}}, {8, false, {990, 1}}, {7, false, {900, 1}}};
+    plan = plan_pipeline_replay(twice, now, hot);
+    CHECK((plan.order == std::vector<size_t>{1, 0, 2}));
+
+    // Accounting: the replay's creations leave the title-made counters and land in the recompile account.
+    RecoveryPipeAccount acct;
+    PipeCounters before;
+    before.render = 589;
+    before.compute = 12;
+    before.async = 1313;
+    before.deferred = 4;
+    before.auto_layout = 30;
+    PipeCounters after = before;
+    after.render += 589;  // the replay created every pipeline again
+    after.compute += 12;
+    after.async += 601;
+    after.deferred += 4;
+    after.deferred_built += 4;
+    after.auto_layout += 30;
+    after.auto_layout_remap += 2;
+    const PipeCounters keep = acct.settle(before, after);
+    CHECK(keep.render == 589 && keep.compute == 12 && keep.async == 1313 && keep.deferred == 4);
+    CHECK(keep.auto_layout == 30 && keep.auto_layout_remap == 0 && keep.deferred_built == 0);
+    CHECK(acct.recompiled.render == 589 && acct.recompiled.compute == 12 && acct.recompiled.async == 601);
+    CHECK(acct.recompiled.deferred == 4 && acct.recompiled.deferred_built == 4);
+    CHECK(acct.recompiled.auto_layout == 30 && acct.recompiled.auto_layout_remap == 2);
+    // A second recovery adds to the account; a title-made creation in between does not.
+    before = keep;
+    before.render += 3;  // the title created three more
+    after = before;
+    after.render += 592;
+    after.async += 200;
+    acct.settle(before, after);
+    CHECK(acct.recompiled.render == 589 + 592 && acct.recompiled.async == 801);
+    // A counter that went down (a reset) never underflows.
+    PipeCounters lower;
+    CHECK(pipe_counters_delta(after, lower).render == 0);
 }
 
 void test_pipe_wait_budget() {
@@ -1748,6 +1906,17 @@ void test_device_error_kinds() {
         CHECK(cj.find("\"cascade\": true, \"text\": \"Entry point pgN_missing_entry") != std::string::npos);
         CHECK(cj.find("\"cascade\": false, \"text\": \"root failure\"") != std::string::npos);
     }
+    {
+        // the recovery replay re-raising a known error: no new root error and no row of its own
+        DeviceErrorKinds r;
+        r.record(22, "storage buffers (17) over the limit (16)");
+        r.record_replayed(3);
+        CHECK(r.total() == 1 && r.root_total() == 1 && r.replayed_total() == 3);
+        CHECK(r.count(22, "storage buffers (1) over the limit (1)") == 1);
+        const std::string rj = r.json();
+        CHECK(rj.find("\"replayed_total\": 3") != std::string::npos);
+        CHECK(rj.find("\"count\": 3") == std::string::npos);
+    }
     CHECK(k.json().find("\"other\": 0") == std::string::npos);  // past the row cap the rest is "other"
 }
 
@@ -1770,6 +1939,51 @@ void test_adapter_model() {
     CHECK(!same_adapter(gpu, other));
     CHECK(same_adapter(warp, warp));  // --adapter warp runs stay on WARP
 }
+// The in-flight record of a device loss keeps the OLDEST incomplete submits: a hang is the oldest one, so a
+// full record drops the newer submits (summarised) and completions prune the finished ones.
+void test_inflight_record() {
+    using namespace playgta6::gpu::native_exec;
+    struct Sub {
+        uint64_t seq = 0, frame = 0, draws = 0, dispatches = 0;
+    };
+    const auto sub = [](uint64_t seq) { return Sub{seq, 100 + seq, 2, 3}; };
+
+    // More than 64 in flight, none finished: the oldest 64 stay, the 36 newer ones are summarised.
+    InflightRecord<Sub> rec;
+    for (uint64_t i = 0; i < 100; ++i) rec.track(sub(i));
+    CHECK(rec.kept().size() == kInflightRecordCapacity);
+    CHECK(rec.oldest() && rec.oldest()->seq == 0 && rec.kept().back().seq == 63);
+    CHECK(rec.dropped_total() == 36);
+    auto d = rec.dropped_summary();
+    CHECK(d.count == 36 && d.first_seq == 64 && d.last_seq == 99 && d.first_frame == 164 && d.last_frame == 199);
+    CHECK(d.draws == 72 && d.dispatches == 108);
+
+    // Completions prune finished submits (and everything older); the dropped ones that finished leave the summary.
+    rec.complete(9);
+    CHECK(rec.kept().size() == 54 && rec.oldest()->seq == 10);
+    CHECK(rec.dropped_summary().count == 36);
+    rec.complete(69);
+    CHECK(rec.kept().empty() && !rec.oldest());
+    d = rec.dropped_summary();
+    CHECK(d.count == 30 && d.first_seq == 70 && d.last_seq == 99);
+    CHECK(!rec.empty());  // dropped work still in flight: the loss record is not empty
+    rec.complete(99);
+    CHECK(rec.empty() && rec.dropped_summary().count == 0);
+
+    // Room freed by a completion is used again by the next submit; the incomplete older ones keep their place.
+    InflightRecord<Sub> small(3);
+    for (uint64_t i = 0; i < 5; ++i) small.track(sub(i));  // kept 0..2, dropped 3, 4
+    small.complete(0);
+    small.track(sub(5));  // kept 1, 2, 5
+    CHECK(small.kept().size() == 3 && small.oldest()->seq == 1 && small.kept().back().seq == 5);
+    small.complete(3);  // 1, 2 and the dropped 3 are done; 5 stays, the dropped 4 is still in flight
+    CHECK(small.kept().size() == 1 && small.oldest()->seq == 5);
+    d = small.dropped_summary();
+    CHECK(d.count == 1 && d.first_seq == 4 && d.last_seq == 4);
+    small.clear();
+    CHECK(small.empty() && small.dropped_total() == 0);
+}
+
 void test_gpu_stall_watch() {
     constexpr uint64_t ms = 1000000ull;
     GpuStallWatch w(8000 * ms);
@@ -1838,6 +2052,7 @@ void test_clear_model() {
     pc.zero_copies(1u << 20, &copies);
     CHECK(copies.size() == 4);
     CHECK(copied_bytes(copies) == (64 + 16 + 4 + 1) * 4);
+    CHECK(pc.total_bytes() == (64 + 16 + 4 + 1) * 4);
     for (const ZeroCopy& c : copies) {
         CHECK(c.bytes_per_row == 256 && c.y == 0 && c.z == 0 && c.depth == 1);
         CHECK(c.width == (8u >> c.mip) && c.height == (8u >> c.mip) && c.rows_per_image == c.height);
@@ -2499,6 +2714,8 @@ int main() {
     test_show_target_model();
     test_target_dump_model();
     test_pipe_wait_budget();
+    test_recovery_replay_model();
+    test_recovery_hot_wait_parallel();
     test_shader_workers();
     test_remap_bindings_match();
     test_raise_remap_min_sizes();
@@ -2515,6 +2732,7 @@ int main() {
     test_view_alias_model();
     test_clear_model();
     test_gpu_stall_watch();
+    test_inflight_record();
     test_dispatch_watch();
     test_adapter_model();
     test_usage_scope_model();

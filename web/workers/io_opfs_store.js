@@ -1686,7 +1686,9 @@
         }
 
         if (backend.kind === 'opfsDir') {
-          const pathToken = this._getPathTokenCached(normalizedPath.toLowerCase());
+          const pathToken = this._getPathTokenCached(
+            typeof normalizedPath === 'string' ? normalizedPath.toLowerCase() : String(normalizedPath || ''),
+          );
           const fpToken = buildFileFingerprint(fileFingerprint);
           const fileName = fpToken
             ? `r_${offset}_${unitLength}_${pathToken}_fp_${fpToken}.bin`
@@ -1761,12 +1763,20 @@
     pumpWriteQueue(options = {}) {
       const force = Boolean(options && options.force);
       // Read-priority gating: defer background OPFS L2 write-through while demand slab fetches
-      // are active so disk flushes do not compete with hot HTTP/OPFS demand reads.
-      if (!force && this._isDemandReadActive()) {
+      // are active, EXCEPT once the pending write queue reaches half capacity (sustained boot
+      // streaming) where trickling 1 concurrent write prevents queue-drop starvation.
+      const queuePressureThreshold = Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2));
+      const effectiveConcurrency =
+        !force && this._isDemandReadActive()
+          ? this._opfsL2WriteQueue.size >= queuePressureThreshold
+            ? 1
+            : 0
+          : this.maxOpfsL2WriteConcurrency;
+      if (effectiveConcurrency <= 0) {
         return;
       }
       while (
-        this._activeOpfsL2Writes.size < this.maxOpfsL2WriteConcurrency &&
+        this._activeOpfsL2Writes.size < effectiveConcurrency &&
         this._opfsL2WriteQueue.size > 0
       ) {
         const nextEntry = this._opfsL2WriteQueue.entries().next().value;

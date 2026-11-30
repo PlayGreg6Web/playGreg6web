@@ -5,7 +5,7 @@ use super::features::WebGpuFeature;
 use super::naga_audit::{
     StageResourceCounts, check_stage_resource_limits, check_workgroup_size_with_limits,
 };
-use super::profile::WebGpuDeviceProfile;
+use super::profile::{WebGpuDeviceProfile, feature_bit, feature_set_mask};
 use super::types::{
     CompatAudit, CompatIssue, CompatIssueKind, CompatSeverity, WEBGPU_MAX_BIND_GROUPS,
     WEBGPU_MAX_BINDINGS_PER_BIND_GROUP, WEBGPU_MAX_COLOR_ATTACHMENTS,
@@ -323,14 +323,47 @@ impl Pipeline3dCompatInput {
 
         let mut input = Self {
             pipeline_name: pipeline_name.into(),
+            stages: Vec::with_capacity(stages.len()),
             ..Self::default()
         };
 
-        for (g_idx, bgl) in layout.bind_group_layouts.iter().enumerate() {
-            if !bgl.entries.is_empty() {
-                input.bind_group_indices.insert(g_idx as u32);
-                input.bindings_per_group.insert(g_idx as u32, bgl.entries.len());
+        let mut stage_bits: Vec<u32> = Vec::with_capacity(stages.len());
+        for ep in stages {
+            let mut spec = Pipeline3dStageSpec::new(ep.stage, &ep.name);
+            for b in &ep.bindings {
+                if b.binding_array.is_some() {
+                    spec.uses_binding_array = true;
+                    spec.required_features.insert(WebGpuFeature::BindingArray);
+                }
             }
+            spec.vertex_attributes = ep
+                .vertex_inputs
+                .iter()
+                .map(|io| io.location.saturating_add(1))
+                .max()
+                .unwrap_or(0)
+                .max(ep.vertex_inputs.len() as u32);
+            spec.color_attachments = ep
+                .fragment_outputs
+                .iter()
+                .map(|io| io.location.saturating_add(1))
+                .max()
+                .unwrap_or(0);
+            spec.compute_workgroup_size = ep.workgroup_size;
+            stage_bits.push(stage_visibility(ep.stage));
+            input.stages.push(spec);
+        }
+
+        // Single pass over all bind group layouts & entries for both pipeline-wide and per-stage stats.
+        for (g_idx, bgl) in layout.bind_group_layouts.iter().enumerate() {
+            if bgl.entries.is_empty() {
+                continue;
+            }
+            input.bind_group_indices.insert(g_idx as u32);
+            input
+                .bindings_per_group
+                .insert(g_idx as u32, bgl.entries.len());
+
             for e in &bgl.entries {
                 if let BindingLayout::Buffer {
                     ty,
@@ -344,14 +377,15 @@ impl Pipeline3dCompatInput {
                         input.dynamic_storage_buffers += 1;
                     }
                 }
-            }
-        }
 
-        for ep in stages {
-            let mut spec = Pipeline3dStageSpec::new(ep.stage, &ep.name);
-            let bit = stage_visibility(ep.stage);
-            for bgl in &layout.bind_group_layouts {
-                for e in &bgl.entries {
+                let storage_tex_feat = match e.layout {
+                    BindingLayout::StorageTexture { format, .. } => {
+                        WebGpuFeature::required_for_storage_texture_format(format)
+                    }
+                    _ => None,
+                };
+
+                for (spec, &bit) in input.stages.iter_mut().zip(stage_bits.iter()) {
                     if (e.visibility & bit) == 0 {
                         continue;
                     }
@@ -374,36 +408,15 @@ impl Pipeline3dCompatInput {
                         }
                         BindingLayout::Sampler { .. } => spec.samplers += 1,
                         BindingLayout::Texture { .. } => spec.sampled_textures += 1,
-                        BindingLayout::StorageTexture { format, .. } => {
+                        BindingLayout::StorageTexture { .. } => {
                             spec.storage_textures += 1;
-                            if let Some(f) = WebGpuFeature::required_for_storage_texture_format(format) {
+                            if let Some(f) = storage_tex_feat {
                                 spec.required_features.insert(f);
                             }
                         }
                     }
                 }
             }
-            for b in &ep.bindings {
-                if b.binding_array.is_some() {
-                    spec.uses_binding_array = true;
-                    spec.required_features.insert(WebGpuFeature::BindingArray);
-                }
-            }
-            spec.vertex_attributes = ep
-                .vertex_inputs
-                .iter()
-                .map(|io| io.location.saturating_add(1))
-                .max()
-                .unwrap_or(0)
-                .max(ep.vertex_inputs.len() as u32);
-            spec.color_attachments = ep
-                .fragment_outputs
-                .iter()
-                .map(|io| io.location.saturating_add(1))
-                .max()
-                .unwrap_or(0);
-            spec.compute_workgroup_size = ep.workgroup_size;
-            input.stages.push(spec);
         }
 
         input
@@ -464,68 +477,104 @@ impl Pipeline3dCompatReport {
         )
     }
 
-    /// Render a strictly sanitized deterministic JSON report suitable for CI / packer pre-flight.
-    pub fn to_json(&self) -> String {
+    fn write_json_indented(&self, out: &mut String, indent: &str) {
         use crate::pack::write_json_string;
 
-        let mut out = String::new();
-        out.push_str("{\n");
+        let _ = writeln!(out, "{indent}{{");
+        out.push_str(indent);
         out.push_str("  \"pipeline\": ");
-        write_json_string(&mut out, &self.pipeline_name);
+        write_json_string(out, &self.pipeline_name);
         out.push_str(",\n");
-        let _ = writeln!(out, "  \"compatible\": {},", self.is_compatible());
-        let _ = writeln!(out, "  \"uses_binding_array\": {},", self.uses_binding_array);
+        let _ = writeln!(out, "{indent}  \"compatible\": {},", self.is_compatible());
         let _ = writeln!(
             out,
-            "  \"uses_non_uniform_indexing\": {},",
+            "{indent}  \"uses_binding_array\": {},",
+            self.uses_binding_array
+        );
+        let _ = writeln!(
+            out,
+            "{indent}  \"uses_non_uniform_indexing\": {},",
             self.uses_non_uniform_indexing
         );
-        let _ = writeln!(out, "  \"uses_rt_arena\": {},", self.uses_rt_arena);
-        let _ = writeln!(out, "  \"uses_mesh_compute\": {},", self.uses_mesh_compute);
+        let _ = writeln!(out, "{indent}  \"uses_rt_arena\": {},", self.uses_rt_arena);
+        let _ = writeln!(
+            out,
+            "{indent}  \"uses_mesh_compute\": {},",
+            self.uses_mesh_compute
+        );
 
+        out.push_str(indent);
         out.push_str("  \"required_features\": [");
         for (i, f) in self.required_features.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            write_json_string(&mut out, f.as_str());
+            write_json_string(out, f.as_str());
         }
         out.push_str("],\n");
 
+        out.push_str(indent);
         out.push_str("  \"missing_features\": [");
         for (i, f) in self.missing_features.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            write_json_string(&mut out, f.as_str());
+            write_json_string(out, f.as_str());
         }
         out.push_str("],\n");
 
+        out.push_str(indent);
         out.push_str("  \"limit_violations\": [");
         for (i, v) in self.limit_violations.iter().enumerate() {
             if i > 0 {
                 out.push_str(", ");
             }
-            let stage_json = match v.stage {
-                Some(s) => format!("\"{}\"", s.as_str()),
-                None => "null".to_string(),
-            };
+            out.push_str("{\"stage\":");
+            match v.stage {
+                Some(s) => {
+                    out.push('"');
+                    out.push_str(s.as_str());
+                    out.push('"');
+                }
+                None => out.push_str("null"),
+            }
             let _ = write!(
                 out,
-                "{{\"stage\":{stage_json},\"kind\":\"{}\",\"limit\":\"{}\",\"actual\":{},\"max\":{},\"detail\":",
+                ",\"kind\":\"{}\",\"limit\":\"{}\",\"actual\":{},\"max\":{},\"detail\":",
                 v.kind.as_str(),
                 v.limit_name,
                 v.actual,
                 v.limit
             );
-            write_json_string(&mut out, &v.detail);
+            write_json_string(out, &v.detail);
             out.push('}');
         }
         out.push_str("],\n");
 
-        let _ = writeln!(out, "  \"blocker_count\": {},", self.audit.blocker_count());
-        let _ = writeln!(out, "  \"warning_count\": {}", self.audit.warning_count());
-        out.push_str("}\n");
+        let _ = writeln!(
+            out,
+            "{indent}  \"blocker_count\": {},",
+            self.audit.blocker_count()
+        );
+        let _ = writeln!(
+            out,
+            "{indent}  \"warning_count\": {}",
+            self.audit.warning_count()
+        );
+        out.push_str(indent);
+        out.push('}');
+    }
+
+    /// Render a strictly sanitized deterministic JSON report suitable for CI / packer pre-flight.
+    pub fn to_json(&self) -> String {
+        let estimated = 256
+            + self.pipeline_name.len()
+            + self.required_features.len() * 28
+            + self.missing_features.len() * 28
+            + self.limit_violations.len() * 140;
+        let mut out = String::with_capacity(estimated);
+        self.write_json_indented(&mut out, "");
+        out.push('\n');
         out
     }
 }
@@ -538,7 +587,7 @@ pub fn evaluate_pipeline_3d_compat(
     profile: &Pipeline3dProfile,
 ) -> Pipeline3dCompatReport {
     let limits = &profile.limits;
-    let mut required_set: BTreeSet<WebGpuFeature> = BTreeSet::new();
+    let mut required_mask: u32 = 0;
     let mut limit_violations: Vec<Pipeline3dLimitViolation> = Vec::new();
     let mut audit = CompatAudit::default();
 
@@ -548,14 +597,14 @@ pub fn evaluate_pipeline_3d_compat(
     let mut uses_mesh_compute = false;
 
     for st in &input.stages {
-        required_set.extend(st.required_features.iter().copied());
+        required_mask |= feature_set_mask(&st.required_features);
         if st.uses_binding_array {
             uses_binding_array = true;
-            required_set.insert(WebGpuFeature::BindingArray);
+            required_mask |= feature_bit(WebGpuFeature::BindingArray);
         }
         if st.uses_non_uniform_indexing {
             uses_non_uniform_indexing = true;
-            required_set.insert(WebGpuFeature::BindingArray);
+            required_mask |= feature_bit(WebGpuFeature::BindingArray);
         }
         if st.uses_rt_arena {
             uses_rt_arena = true;
@@ -565,24 +614,36 @@ pub fn evaluate_pipeline_3d_compat(
         }
     }
 
-    let required_features: Vec<WebGpuFeature> = required_set.iter().copied().collect();
+    let mut required_features: Vec<WebGpuFeature> =
+        Vec::with_capacity(required_mask.count_ones() as usize);
     let mut missing_features: Vec<WebGpuFeature> = Vec::new();
-    for &feat in &required_features {
-        if !profile.enabled_features.contains(&feat) {
-            missing_features.push(feat);
-            audit.push_unique(CompatIssue {
-                severity: CompatSeverity::Blocker,
-                kind: CompatIssueKind::RequiredFeatureMissing,
-                message: format!(
-                    "pipeline '{}' requires WebGPU feature '{}', which is absent from target profile",
-                    input.pipeline_name,
-                    feat.as_str()
-                ),
-                hint: Some(format!(
-                    "request '{}' in GPUAdapter.requestDevice(requiredFeatures) or enable fallback path",
-                    feat.as_str()
-                )),
-            });
+    if required_mask != 0 {
+        let enabled_mask = feature_set_mask(&profile.enabled_features);
+        let missing_mask = required_mask & !enabled_mask;
+        if missing_mask != 0 {
+            missing_features.reserve(missing_mask.count_ones() as usize);
+        }
+        for &feat in WebGpuFeature::ALL {
+            let bit = feature_bit(feat);
+            if (required_mask & bit) != 0 {
+                required_features.push(feat);
+                if (missing_mask & bit) != 0 {
+                    missing_features.push(feat);
+                    audit.push_unique(CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::RequiredFeatureMissing,
+                        message: format!(
+                            "pipeline '{}' requires WebGPU feature '{}', which is absent from target profile",
+                            input.pipeline_name,
+                            feat.as_str()
+                        ),
+                        hint: Some(format!(
+                            "request '{}' in GPUAdapter.requestDevice(requiredFeatures) or enable fallback path",
+                            feat.as_str()
+                        )),
+                    });
+                }
+            }
         }
     }
 
@@ -972,8 +1033,12 @@ pub fn evaluate_pipeline_3d_compat(
         }
     }
 
-    limit_violations.sort();
-    audit.sort_deterministic();
+    if limit_violations.len() > 1 {
+        limit_violations.sort();
+    }
+    if audit.issues.len() > 1 {
+        audit.sort_deterministic();
+    }
 
     Pipeline3dCompatReport {
         pipeline_name: input.pipeline_name.clone(),
@@ -997,7 +1062,7 @@ pub fn render_pipeline_3d_compat_batch_json(reports: &[Pipeline3dCompatReport]) 
     let compatible_count = ordered.iter().filter(|r| r.is_compatible()).count();
     let incompatible_count = total - compatible_count;
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(128 + total * 384);
     out.push_str("{\n");
     let _ = writeln!(out, "  \"total_pipelines\": {total},");
     let _ = writeln!(out, "  \"compatible_pipelines\": {compatible_count},");
@@ -1007,18 +1072,50 @@ pub fn render_pipeline_3d_compat_batch_json(reports: &[Pipeline3dCompatReport]) 
     } else {
         out.push_str("  \"pipelines\": [\n");
         for (i, rep) in ordered.iter().enumerate() {
-            let indented = rep
-                .to_json()
-                .trim_end_matches('\n')
-                .lines()
-                .map(|l| format!("    {l}"))
-                .collect::<Vec<_>>()
-                .join("\n");
-            out.push_str(&indented);
+            rep.write_json_indented(&mut out, "    ");
             out.push_str(if i + 1 < ordered.len() { ",\n" } else { "\n" });
         }
         out.push_str("  ]\n");
     }
     out.push_str("}\n");
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert::ShaderStage;
+
+    #[test]
+    fn batch_json_indentation_matches_single_report_exactly() {
+        let mut input = Pipeline3dCompatInput {
+            pipeline_name: "pbr_deferred".to_string(),
+            ..Default::default()
+        };
+        input.bind_group_indices.insert(4); // triggers pipeline-wide stage=None violation
+        let mut fs = Pipeline3dStageSpec::new(ShaderStage::Fragment, "fs_main");
+        fs.color_attachments = 10; // triggers stage=Some(Fragment) violation
+        fs.required_features
+            .insert(WebGpuFeature::TextureCompressionBc);
+        fs.required_features.insert(WebGpuFeature::ShaderF16);
+        input.stages.push(fs);
+
+        let rep = evaluate_pipeline_3d_compat(&input, &Pipeline3dProfile::baseline());
+        assert!(!rep.is_compatible());
+        assert_eq!(
+            rep.required_features,
+            vec![WebGpuFeature::ShaderF16, WebGpuFeature::TextureCompressionBc]
+        );
+        let single = rep.to_json();
+        let expected_indented: String = single
+            .trim_end_matches('\n')
+            .lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let batch = render_pipeline_3d_compat_batch_json(&[rep]);
+        assert!(batch.contains(&expected_indented));
+        assert!(batch.contains("\"stage\":null"));
+        assert!(batch.contains("\"stage\":\"fragment\""));
+    }
 }

@@ -171,6 +171,12 @@
 
   // ---- HTTP Range Header & Request Helpers ----
 
+  const hasOwn = Object.prototype.hasOwnProperty;
+
+  function isAsciiWhitespace(code) {
+    return code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d || code === 0x0b || code === 0x0c;
+  }
+
   function getResponseHeader(response, headerName) {
     if (!response || !response.headers) {
       return null;
@@ -180,9 +186,18 @@
       const val = headers.get(headerName);
       return val === undefined ? null : val;
     }
+    if (hasOwn.call(headers, headerName)) {
+      const direct = headers[headerName];
+      return direct === undefined || direct === null ? null : String(direct);
+    }
     const target = headerName.toLowerCase();
-    for (const [k, v] of Object.entries(headers)) {
-      if (k.toLowerCase() === target) {
+    if (target !== headerName && hasOwn.call(headers, target)) {
+      const lowerDirect = headers[target];
+      return lowerDirect === undefined || lowerDirect === null ? null : String(lowerDirect);
+    }
+    for (const k in headers) {
+      if (hasOwn.call(headers, k) && k.toLowerCase() === target) {
+        const v = headers[k];
         return v === undefined || v === null ? null : String(v);
       }
     }
@@ -193,6 +208,13 @@
     if (typeof value !== 'string') {
       return null;
     }
+    const len = value.length;
+    if (len === 0) {
+      return null;
+    }
+    if (!isAsciiWhitespace(value.charCodeAt(0)) && !isAsciiWhitespace(value.charCodeAt(len - 1))) {
+      return value;
+    }
     const trimmed = value.trim();
     return trimmed.length > 0 ? trimmed : null;
   }
@@ -201,28 +223,120 @@
     if (raw === null || raw === undefined) {
       return null;
     }
-    const trimmed = String(raw).trim();
-    if (!/^\d+$/.test(trimmed)) {
+    if (typeof raw === 'number') {
+      return Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+    }
+    const str = typeof raw === 'string' ? raw : String(raw);
+    const len = str.length;
+    let start = 0;
+    let end = len;
+    while (start < end && isAsciiWhitespace(str.charCodeAt(start))) {
+      start += 1;
+    }
+    while (end > start && isAsciiWhitespace(str.charCodeAt(end - 1))) {
+      end -= 1;
+    }
+    if (start >= end) {
       return null;
     }
-    const value = Number(trimmed);
-    if (!Number.isSafeInteger(value) || value < 0) {
-      return null;
+    let val = 0;
+    for (let i = start; i < end; i += 1) {
+      const d = str.charCodeAt(i) - 48;
+      if (d < 0 || d > 9) {
+        return null;
+      }
+      val = val * 10 + d;
+      if (val > Number.MAX_SAFE_INTEGER) {
+        return null;
+      }
     }
-    return value;
+    return Number.isSafeInteger(val) ? val : null;
   }
 
   function parseContentRange(headerValue) {
     if (typeof headerValue !== 'string') {
       return null;
     }
-    const match = /^\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)\s*$/i.exec(headerValue);
-    if (!match) {
+    const len = headerValue.length;
+    let i = 0;
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    // Match case-insensitive "bytes"
+    if (i + 6 > len) {
       return null;
     }
-    const start = Number(match[1]);
-    const end = Number(match[2]);
-    const total = match[3] === '*' ? null : Number(match[3]);
+    const c0 = headerValue.charCodeAt(i) | 32;
+    const c1 = headerValue.charCodeAt(i + 1) | 32;
+    const c2 = headerValue.charCodeAt(i + 2) | 32;
+    const c3 = headerValue.charCodeAt(i + 3) | 32;
+    const c4 = headerValue.charCodeAt(i + 4) | 32;
+    if (c0 !== 98 || c1 !== 121 || c2 !== 116 || c3 !== 101 || c4 !== 115) {
+      return null;
+    }
+    i += 5;
+    if (i >= len || !isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      return null;
+    }
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    // Parse start digits
+    const startBegin = i;
+    let start = 0;
+    while (i < len) {
+      const d = headerValue.charCodeAt(i) - 48;
+      if (d < 0 || d > 9) break;
+      start = start * 10 + d;
+      if (start > Number.MAX_SAFE_INTEGER) return null;
+      i += 1;
+    }
+    if (i === startBegin || i >= len || headerValue.charCodeAt(i) !== 45) {
+      // '-'
+      return null;
+    }
+    i += 1;
+    // Parse end digits
+    const endBegin = i;
+    let end = 0;
+    while (i < len) {
+      const d = headerValue.charCodeAt(i) - 48;
+      if (d < 0 || d > 9) break;
+      end = end * 10 + d;
+      if (end > Number.MAX_SAFE_INTEGER) return null;
+      i += 1;
+    }
+    if (i === endBegin || i >= len || headerValue.charCodeAt(i) !== 47) {
+      // '/'
+      return null;
+    }
+    i += 1;
+    // Parse total ('*' or digits)
+    let total = null;
+    if (i < len && headerValue.charCodeAt(i) === 42) {
+      // '*'
+      i += 1;
+    } else {
+      const totalBegin = i;
+      let t = 0;
+      while (i < len) {
+        const d = headerValue.charCodeAt(i) - 48;
+        if (d < 0 || d > 9) break;
+        t = t * 10 + d;
+        if (t > Number.MAX_SAFE_INTEGER) return null;
+        i += 1;
+      }
+      if (i === totalBegin) {
+        return null;
+      }
+      total = t;
+    }
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    if (i !== len) {
+      return null;
+    }
     if (
       !Number.isSafeInteger(start) ||
       !Number.isSafeInteger(end) ||
@@ -243,46 +357,123 @@
     if (satisfied) {
       return satisfied.total;
     }
-    const unsatisfied = /^\s*bytes\s+\*\/(\d+)\s*$/i.exec(headerValue);
-    if (!unsatisfied) {
+    const len = headerValue.length;
+    let i = 0;
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    if (i + 8 > len) {
       return null;
     }
-    const total = Number(unsatisfied[1]);
+    if (
+      (headerValue.charCodeAt(i) | 32) !== 98 ||
+      (headerValue.charCodeAt(i + 1) | 32) !== 121 ||
+      (headerValue.charCodeAt(i + 2) | 32) !== 116 ||
+      (headerValue.charCodeAt(i + 3) | 32) !== 101 ||
+      (headerValue.charCodeAt(i + 4) | 32) !== 115
+    ) {
+      return null;
+    }
+    i += 5;
+    if (i >= len || !isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      return null;
+    }
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    if (i + 2 >= len || headerValue.charCodeAt(i) !== 42 || headerValue.charCodeAt(i + 1) !== 47) {
+      return null;
+    }
+    i += 2;
+    const totalBegin = i;
+    let total = 0;
+    while (i < len) {
+      const d = headerValue.charCodeAt(i) - 48;
+      if (d < 0 || d > 9) break;
+      total = total * 10 + d;
+      if (total > Number.MAX_SAFE_INTEGER) return null;
+      i += 1;
+    }
+    if (i === totalBegin) {
+      return null;
+    }
+    while (i < len && isAsciiWhitespace(headerValue.charCodeAt(i))) {
+      i += 1;
+    }
+    if (i !== len) {
+      return null;
+    }
     return Number.isSafeInteger(total) && total >= 0 ? total : null;
   }
 
   function mergeRequestInit(baseInit, overrides = {}) {
-    const init = baseInit && typeof baseInit === 'object' ? { ...baseInit } : {};
-    const mergedHeaders = {};
+    const hasBase = Boolean(baseInit && typeof baseInit === 'object');
+    const overrideHeaders = overrides && overrides.headers ? overrides.headers : null;
 
-    if (init.headers) {
-      if (typeof init.headers.forEach === 'function') {
-        init.headers.forEach((value, key) => {
-          mergedHeaders[key] = value;
-        });
-      } else if (Array.isArray(init.headers)) {
-        for (const pair of init.headers) {
-          if (Array.isArray(pair) && pair.length >= 2) {
-            mergedHeaders[String(pair[0])] = String(pair[1]);
+    // Fast path: no baseInit headers (99% of ranged fetches pass undefined or { signal }).
+    if (!hasBase || !baseInit.headers) {
+      const init = hasBase ? { ...baseInit } : {};
+      if (overrides.method !== undefined) {
+        init.method = overrides.method;
+      }
+      if (overrides.cache !== undefined && init.cache === undefined) {
+        init.cache = overrides.cache;
+      }
+      if (overrideHeaders) {
+        const mergedHeaders = {};
+        let hasAnyHeader = false;
+        for (const key in overrideHeaders) {
+          if (hasOwn.call(overrideHeaders, key)) {
+            mergedHeaders[key] = overrideHeaders[key];
+            hasAnyHeader = true;
           }
         }
-      } else if (typeof init.headers === 'object') {
-        for (const [key, value] of Object.entries(init.headers)) {
-          mergedHeaders[key] = value;
+        if (hasAnyHeader) {
+          init.headers = mergedHeaders;
+        }
+      }
+      return init;
+    }
+
+    const init = { ...baseInit };
+    const mergedHeaders = {};
+    let headerCount = 0;
+
+    if (typeof init.headers.forEach === 'function') {
+      init.headers.forEach((value, key) => {
+        mergedHeaders[key] = value;
+        headerCount += 1;
+      });
+    } else if (Array.isArray(init.headers)) {
+      for (let i = 0; i < init.headers.length; i += 1) {
+        const pair = init.headers[i];
+        if (Array.isArray(pair) && pair.length >= 2) {
+          mergedHeaders[String(pair[0])] = String(pair[1]);
+          headerCount += 1;
+        }
+      }
+    } else if (typeof init.headers === 'object') {
+      const rawH = init.headers;
+      for (const key in rawH) {
+        if (hasOwn.call(rawH, key)) {
+          mergedHeaders[key] = rawH[key];
+          headerCount += 1;
         }
       }
     }
 
-    if (overrides.headers) {
-      for (const [key, value] of Object.entries(overrides.headers)) {
+    if (overrideHeaders) {
+      for (const key in overrideHeaders) {
+        if (!hasOwn.call(overrideHeaders, key)) continue;
         // Remove any existing header with the same case-insensitive name before setting.
         const lower = key.toLowerCase();
-        for (const existingKey of Object.keys(mergedHeaders)) {
-          if (existingKey.toLowerCase() === lower) {
+        for (const existingKey in mergedHeaders) {
+          if (hasOwn.call(mergedHeaders, existingKey) && existingKey.toLowerCase() === lower) {
             delete mergedHeaders[existingKey];
           }
         }
-        mergedHeaders[key] = value;
+        mergedHeaders[key] = overrideHeaders[key];
+        headerCount += 1;
       }
     }
 
@@ -292,7 +483,7 @@
     if (overrides.cache !== undefined && init.cache === undefined) {
       init.cache = overrides.cache;
     }
-    if (Object.keys(mergedHeaders).length > 0) {
+    if (headerCount > 0) {
       init.headers = mergedHeaders;
     }
     return init;
@@ -575,8 +766,11 @@
     }
 
     const normalized = [];
-    let idx = 0;
-    for (const entry of entries) {
+    let isSorted = true;
+    let prevStart = -1;
+    let prevEnd = -1;
+
+    const pushNormalized = (entry, idx) => {
       if (!entry || typeof entry !== 'object') {
         throw new TypeError(
           `Entry at index ${idx} must be an object with offset/start and length/end`
@@ -620,18 +814,38 @@
       }
 
       if (length > 0) {
+        if (isSorted && normalized.length > 0) {
+          if (rawStart < prevStart || (rawStart === prevStart && end < prevEnd)) {
+            isSorted = false;
+          }
+        }
+        prevStart = rawStart;
+        prevEnd = end;
         normalized.push({ start: rawStart, end, length, entry });
       }
-      idx += 1;
+    };
+
+    if (Array.isArray(entries)) {
+      for (let idx = 0; idx < entries.length; idx += 1) {
+        pushNormalized(entries[idx], idx);
+      }
+    } else {
+      let idx = 0;
+      for (const entry of entries) {
+        pushNormalized(entry, idx);
+        idx += 1;
+      }
     }
 
     if (normalized.length === 0) {
       return [];
     }
 
-    normalized.sort((a, b) =>
-      a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0
-    );
+    if (normalized.length > 1 && !isSorted) {
+      normalized.sort((a, b) =>
+        a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0
+      );
+    }
 
     const spans = [];
     let current = {
@@ -981,20 +1195,29 @@
       return null;
     }
     return new Promise((resolve, reject) => {
+      let onAbort = null;
+      const cleanup = () => {
+        if (signal && onAbort && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        onAbort = null;
+      };
       const waiter = {
         resolve: () => {
-          if (signal && onAbort && typeof signal.removeEventListener === 'function') {
-            signal.removeEventListener('abort', onAbort);
-          }
+          cleanup();
           resolve();
         },
+        cancel: (err) => {
+          cleanup();
+          reject(err);
+        },
       };
-      let onAbort = null;
       if (signal && typeof signal.addEventListener === 'function') {
         onAbort = () => {
           const idx = pack._rangeFetchWaiters.indexOf(waiter);
           if (idx !== -1) {
             pack._rangeFetchWaiters.splice(idx, 1);
+            cleanup();
             reject(createAbortError(signal));
           }
         };
@@ -1006,6 +1229,28 @@
         pack._rangeFetchWaiters.push(waiter);
       }
     });
+  }
+
+  function abortQueuedRangeFetchesOnPack(pack, reason) {
+    const waiters = pack && pack._rangeFetchWaiters;
+    if (!Array.isArray(waiters) || waiters.length === 0) {
+      return 0;
+    }
+    const err =
+      reason instanceof Error
+        ? reason
+        : createAbortError(reason !== undefined ? { reason } : null);
+    const snapshot = waiters.splice(0, waiters.length);
+    for (let i = 0; i < snapshot.length; i += 1) {
+      const w = snapshot[i];
+      if (w && typeof w.cancel === 'function') {
+        w.cancel(err);
+      }
+    }
+    if (typeof pack._statsVersion === 'number') {
+      pack._statsVersion += 1;
+    }
+    return snapshot.length;
   }
 
   function releaseRangeFetchSlotOnPack(pack) {
@@ -1042,8 +1287,8 @@
   }
 
   /**
-   * Standalone bounded FIFO concurrency semaphore with optional priority unshift
-   * and AbortSignal cancellation (matching WgslPack's ranged fetch slot limiter).
+   * Standalone bounded FIFO concurrency semaphore with optional priority unshift,
+   * AbortSignal cancellation, and clean reset()/destroy() teardown.
    */
   class WgpkRangeSemaphore {
     constructor(maxConcurrent = DEFAULT_MAX_CONCURRENT_RANGE_FETCHES) {
@@ -1088,6 +1333,25 @@
 
     withSlot(fn, opts = null) {
       return withRangeFetchSlotOnPack(this, fn, opts);
+    }
+
+    /**
+     * Cancel and reject all queued waiters cleanly (removing AbortSignal listeners)
+     * and reset active/peak counters.
+     *
+     * @param {unknown} [reason]
+     * @returns {number} Number of queued waiters cancelled
+     */
+    reset(reason) {
+      const cancelled = abortQueuedRangeFetchesOnPack(this, reason);
+      this._activeRangeFetches = 0;
+      this._peakConcurrentRangeFetches = 0;
+      this._statsVersion += 1;
+      return cancelled;
+    }
+
+    destroy(reason) {
+      return this.reset(reason);
     }
   }
 
@@ -1407,18 +1671,21 @@
     }
 
     get(hash) {
-      const key = normalizeHash(hash);
+      const key =
+        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
       const hit = touchWgslCacheOnPack(this, key);
       return hit !== undefined ? hit.wgsl : undefined;
     }
 
     has(hash) {
-      const key = normalizeHash(hash);
+      const key =
+        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
       return this._pinnedWgslCache.has(key) || this._wgslCache.has(key);
     }
 
     put(hash, wgsl, byteLength) {
-      const key = normalizeHash(hash);
+      const key =
+        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
       const bytes =
         byteLength !== undefined ? byteLength : typeof wgsl === 'string' ? wgsl.length : 0;
       return putWgslCacheOnPack(this, key, wgsl, bytes);
@@ -1433,7 +1700,9 @@
     }
 
     isPinned(hash) {
-      return this._pinnedHashes.has(normalizeHash(hash));
+      const key =
+        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX ? hash : normalizeHash(hash);
+      return this._pinnedHashes.has(key);
     }
 
     getPinnedHashes() {
@@ -1442,6 +1711,25 @@
 
     clear(options = {}) {
       return clearWgslCacheOnPack(this, options);
+    }
+
+    /**
+     * Clear all cached and pinned entries, release pin registrations, and reset eviction counters.
+     */
+    reset() {
+      this._wgslCache.clear();
+      this._pinnedWgslCache.clear();
+      this._pinnedHashes.clear();
+      this._evictableWgslBytes = 0;
+      this._pinnedWgslBytes = 0;
+      this._cachedWgslBytes = 0;
+      this._mruKey = undefined;
+      this._wgslCacheEvictions = 0;
+      this._statsVersion += 1;
+    }
+
+    destroy() {
+      this.reset();
     }
 
     get cachedBytes() {
@@ -1461,6 +1749,60 @@
     }
   }
 
+  /**
+   * Cleanly abort queued/in-flight range fetches and clear bounded LRU/pinned caches on a
+   * ranged pack (e.g. during device-lost recovery, reset(), or worker teardown).
+   * Bumps `pack._resetGeneration` so any late-settling network promise cannot repopulate
+   * `_wgslCache` or leak `_inFlightFetches`.
+   *
+   * @param {object} pack
+   * @param {unknown} [reason]
+   * @returns {{ cancelledWaiters: number, clearedInFlight: number, clearedCacheEntries: number }}
+   */
+  function abortAndResetPackRangeState(pack, reason) {
+    if (!pack || typeof pack !== 'object') {
+      return { cancelledWaiters: 0, clearedInFlight: 0, clearedCacheEntries: 0 };
+    }
+    const abortErr =
+      reason instanceof Error
+        ? reason
+        : createAbortError(reason !== undefined ? { reason } : null);
+    pack._resetGeneration = (pack._resetGeneration || 0) + 1;
+    pack._resetReason = abortErr;
+
+    if (pack._abortController && typeof pack._abortController.abort === 'function') {
+      try {
+        pack._abortController.abort(abortErr);
+      } catch (_) {
+        // Best-effort abort.
+      }
+      pack._abortController = null;
+    }
+
+    const cancelledWaiters = abortQueuedRangeFetchesOnPack(pack, abortErr);
+    let clearedInFlight = 0;
+    if (pack._inFlightFetches && typeof pack._inFlightFetches.clear === 'function') {
+      clearedInFlight = pack._inFlightFetches.size;
+      pack._inFlightFetches.clear();
+    }
+    pack._indexReloadPromise = null;
+
+    let clearedCacheEntries = 0;
+    if (pack._wgslCache && pack._pinnedWgslCache) {
+      clearedCacheEntries = clearWgslCacheOnPack(pack, { keepPinned: false });
+    }
+    if (pack._pinnedHashes && typeof pack._pinnedHashes.clear === 'function') {
+      pack._pinnedHashes.clear();
+    }
+    if (typeof pack._activeRangeFetches === 'number') {
+      pack._activeRangeFetches = 0;
+    }
+    if (typeof pack._statsVersion === 'number') {
+      pack._statsVersion += 1;
+    }
+    return { cancelledWaiters, clearedInFlight, clearedCacheEntries };
+  }
+
   // ---- Bounded Pack Range Fetch, Stale-Index Reload, getWgslAsync & prefetchHashes ----
 
   async function fetchRangeChunkBoundedOnPack(pack, fetcher, start, end, opts = null) {
@@ -1469,6 +1811,7 @@
     const customSleep = pack._sleepFn || null;
     const priority = Boolean(opts && opts.priority === true);
     const signal = pack._fetchInit && pack._fetchInit.signal ? pack._fetchInit.signal : null;
+    const resetGenBefore = pack._resetGeneration || 0;
     const maxFullFallbackBytes =
       typeof pack._maxFullFallbackBytes === 'number'
         ? pack._maxFullFallbackBytes
@@ -1489,12 +1832,18 @@
 
     let attempt = 0;
     for (;;) {
+      if ((pack._resetGeneration || 0) !== resetGenBefore) {
+        throw pack._resetReason || createAbortError(null);
+      }
       if (signal && signal.aborted) {
         throw createAbortError(signal);
       }
       try {
         return await pack._withRangeFetchSlot(
           () => {
+            if ((pack._resetGeneration || 0) !== resetGenBefore) {
+              throw pack._resetReason || createAbortError(null);
+            }
             if (signal && signal.aborted) {
               throw createAbortError(signal);
             }
@@ -1505,6 +1854,9 @@
           { priority, signal }
         );
       } catch (err) {
+        if ((pack._resetGeneration || 0) !== resetGenBefore) {
+          throw pack._resetReason || err;
+        }
         if (attempt >= maxRetries || !isRetryableRangeFetchError(err, pack._fetchInit)) {
           throw err;
         }
@@ -1516,6 +1868,9 @@
           await customSleep(delayMs);
         } else {
           await defaultSleep(delayMs, signal);
+        }
+        if ((pack._resetGeneration || 0) !== resetGenBefore) {
+          throw pack._resetReason || createAbortError(null);
         }
         if (signal && signal.aborted) {
           throw createAbortError(signal);
@@ -1757,16 +2112,27 @@
 
     let key;
     let staticEntry;
-    if (pack._dynamicEntries.size === 0 && typeof hash === 'string') {
-      staticEntry = pack._byHex.get(hash);
-      if (staticEntry !== undefined) {
-        key = staticEntry.hash;
+    if (pack._dynamicEntries.size === 0) {
+      if (typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX) {
+        key = hash;
+        staticEntry = pack.entries.get(key);
+      } else if (typeof hash === 'string') {
+        staticEntry = pack._byHex.get(hash);
+        if (staticEntry !== undefined) {
+          key = staticEntry.hash;
+        } else {
+          key = normalizeHash(hash);
+          staticEntry = pack.entries.get(key);
+        }
       } else {
-        key = normalizeHash(hash);
+        key = pack._resolveHashKey(hash);
         staticEntry = pack.entries.get(key);
       }
     } else {
-      key = pack._resolveHashKey(hash);
+      key =
+        typeof hash === 'bigint' && hash >= 0n && hash <= U64_MAX
+          ? hash
+          : pack._resolveHashKey(hash);
       const dynamicEntry = pack._dynamicEntries.get(key);
       if (dynamicEntry) {
         pack._dynamicHits += 1;
@@ -1829,6 +2195,7 @@
     const start = normalizeSafeOffset(staticEntry.offset);
     const end = start + length - 1;
     const generationBeforeFetch = pack._indexGeneration;
+    const resetGenBeforeFetch = pack._resetGeneration || 0;
 
     let settled = false;
     let fetchPromise;
@@ -1842,6 +2209,9 @@
         let reloaded = false;
 
         for (;;) {
+          if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+            throw pack._resetReason || createAbortError(null);
+          }
           let chunk = null;
           let fetchErr = null;
           let staleReason = null;
@@ -1853,10 +2223,17 @@
             staleReason = pack._detectErrorStaleReason(err);
           }
 
+          if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+            throw pack._resetReason || createAbortError(null);
+          }
+
           if (fetchErr !== null) {
             if (staleReason !== null && !reloaded && pack.url) {
               reloaded = true;
               await pack._reloadStaleIndex(fetcher, observedGeneration);
+              if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+                throw pack._resetReason || createAbortError(null);
+              }
               observedGeneration = pack._indexGeneration;
               const refreshed = pack.entries.get(key);
               if (!refreshed) {
@@ -1934,6 +2311,9 @@
                 if (!reloaded && pack.url && bin.looksLikeMidShaderCorruption(wgsl)) {
                   staleReason = 'mid-shader offset corruption detected';
                 } else {
+                  if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+                    throw pack._resetReason || createAbortError(null);
+                  }
                   if (pack._rangedDecodeCounter) {
                     pack._rangedDecodeCounter.count += 1;
                   }
@@ -1951,6 +2331,9 @@
           if (!reloaded && pack.url) {
             reloaded = true;
             await pack._reloadStaleIndex(fetcher, observedGeneration);
+            if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+              throw pack._resetReason || createAbortError(null);
+            }
             observedGeneration = pack._indexGeneration;
             const refreshed = pack.entries.get(key);
             if (!refreshed) {
@@ -2119,6 +2502,7 @@
     let bytesFetched = 0;
 
     const generationBeforeFetch = pack._indexGeneration;
+    const resetGenBeforeFetch = pack._resetGeneration || 0;
 
     const recordCoalescedSpanStats = (span) => {
       if (span.entries.length > 1) {
@@ -2132,37 +2516,41 @@
 
     // Register per-hash in-flight promises synchronously BEFORE awaiting any batch so concurrent
     // getWgslAsync() or prefetchHashes() calls deduplicate cleanly onto the coalesced batch.
-    const batchPromises = batches.map((batch) => {
-      const deferreds = batch.entries.map((item) => {
-        let resolve;
-        let reject;
-        let settled = false;
+    const batchPromises = new Array(batches.length);
+    for (let bIdx = 0; bIdx < batches.length; bIdx += 1) {
+      const batch = batches[bIdx];
+      const bEntries = batch.entries;
+      const deferreds = new Array(bEntries.length);
+      for (let eIdx = 0; eIdx < bEntries.length; eIdx += 1) {
+        const item = bEntries[eIdx];
+        const deferred = {
+          item,
+          promise: null,
+          resolve: null,
+          reject: null,
+          settled: false,
+        };
         const promise = new Promise((res, rej) => {
-          resolve = (val) => {
-            if (!settled) {
-              settled = true;
+          deferred.resolve = (val) => {
+            if (!deferred.settled) {
+              deferred.settled = true;
               res(val);
             }
           };
-          reject = (err) => {
-            if (!settled) {
-              settled = true;
+          deferred.reject = (err) => {
+            if (!deferred.settled) {
+              deferred.settled = true;
               rej(err);
             }
           };
         });
         // Prevent unhandled rejection noise if the batch fails and only prefetchHashes() catches.
         promise.catch(() => {});
+        deferred.promise = promise;
         pack._inFlightFetches.set(item.key, promise);
-        pack._statsVersion += 1;
-        return {
-          item,
-          promise,
-          resolve,
-          reject,
-          isSettled: () => settled,
-        };
-      });
+        deferreds[eIdx] = deferred;
+      }
+      pack._statsVersion += 1;
 
       const clearInFlight = () => {
         let cleared = false;
@@ -2180,6 +2568,9 @@
 
       const retryAfterStaleReload = async () => {
         await pack._reloadStaleIndex(fetcher, generationBeforeFetch);
+        if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+          throw pack._resetReason || createAbortError(null);
+        }
         const decodedResults = new Array(deferreds.length);
         let firstError = null;
         const refreshedItems = [];
@@ -2228,6 +2619,17 @@
               }
               for (let j = 0; j < rSpan.entries.length; j += 1) {
                 decodedResults[rSpan.entries[j].deferredIndex] = { ok: false, err: retryErr };
+              }
+              return;
+            }
+
+            if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+              const abortErr = pack._resetReason || createAbortError(null);
+              if (firstError === null) {
+                firstError = abortErr;
+              }
+              for (let j = 0; j < rSpan.entries.length; j += 1) {
+                decodedResults[rSpan.entries[j].deferredIndex] = { ok: false, err: abortErr };
               }
               return;
             }
@@ -2296,7 +2698,6 @@
                 pack._putWgslCache(rItem.key, wgsl, rItem.length);
                 prefetched += 1;
                 pack._prefetchShaders += 1;
-                pack._statsVersion += 1;
                 decodedResults[rItem.deferredIndex] = { ok: true, wgsl };
               } catch (decodeErr) {
                 if (firstError === null) {
@@ -2341,12 +2742,15 @@
         }
       };
 
-      return (async () => {
+      batchPromises[bIdx] = (async () => {
         try {
           let chunk;
           try {
             chunk = await pack._fetchRangeChunkBounded(fetcher, batch.start, batch.rangeEnd);
           } catch (err) {
+            if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+              throw pack._resetReason || createAbortError(null);
+            }
             if (
               pack.url &&
               (pack._detectErrorStaleReason(err) !== null ||
@@ -2360,6 +2764,10 @@
               deferreds[i].reject(err);
             }
             throw err;
+          }
+
+          if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+            throw pack._resetReason || createAbortError(null);
           }
 
           const chunkBytes = sanitizeNonNegativeInt(chunk.bytes.byteLength, 0);
@@ -2444,6 +2852,10 @@
             return;
           }
 
+          if ((pack._resetGeneration || 0) !== resetGenBeforeFetch) {
+            throw pack._resetReason || createAbortError(null);
+          }
+
           for (let i = 0; i < deferreds.length; i += 1) {
             const res = decodedResults[i];
             if (res.ok) {
@@ -2458,7 +2870,6 @@
               pack._putWgslCache(item.key, res.wgsl, item.length);
               prefetched += 1;
               pack._prefetchShaders += 1;
-              pack._statsVersion += 1;
             }
           }
 
@@ -2483,7 +2894,7 @@
         } catch (unexpectedErr) {
           clearInFlight();
           for (let i = 0; i < deferreds.length; i += 1) {
-            if (!deferreds[i].isSettled()) {
+            if (!deferreds[i].settled) {
               deferreds[i].reject(unexpectedErr);
             }
           }
@@ -2491,7 +2902,7 @@
         } finally {
           clearInFlight();
           for (let i = 0; i < deferreds.length; i += 1) {
-            if (!deferreds[i].isSettled()) {
+            if (!deferreds[i].settled) {
               deferreds[i].reject(
                 new Error('WGPK prefetch batch exited without settling shader promise')
               );
@@ -2499,9 +2910,13 @@
           }
         }
       })();
-    });
+    }
 
-    await Promise.all([...batchPromises, ...inFlightPromises]);
+    if (inFlightPromises.length === 0) {
+      await Promise.all(batchPromises);
+    } else {
+      await Promise.all([...batchPromises, ...inFlightPromises]);
+    }
 
     return {
       requested,
@@ -3135,6 +3550,7 @@
     fetchRangeChunk,
     fetchRangeChunkWithRetry,
     acquireRangeFetchSlotOnPack,
+    abortQueuedRangeFetchesOnPack,
     releaseRangeFetchSlotOnPack,
     withRangeFetchSlotOnPack,
     WgpkRangeSemaphore,
@@ -3148,6 +3564,7 @@
     releaseWgslTextOnPack,
     releaseAllWgslTextOnPack,
     WgpkHotLruCache,
+    abortAndResetPackRangeState,
     fetchRangeChunkBoundedOnPack,
     detectChunkStaleReasonOnPack,
     detectErrorStaleReasonOnPack,

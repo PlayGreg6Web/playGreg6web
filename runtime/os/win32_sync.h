@@ -16,6 +16,7 @@
 // Guest-layout structs: CONDITION_VARIABLE is pointer-sized in the guest. The shim never
 // stores state inside it; waiters are parked in a process-wide table keyed by its address.
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -73,6 +74,17 @@ void event_trace_note(const char* op, Handle handle, const char* detail);
 // signaled for the waiter while the waiter is still parked (a lost wakeup in this runtime), the
 // signals since the waiter parked, and the last signaler (thread, guest caller, how long ago).
 std::string blocked_waits_json(uint32_t min_blocked_ms);
+
+// PG6_WAIT_PROFILE=1: per guest call site of Sleep / WaitFor*, call count and time spent, how far
+// Sleep overshot its request, and for waits that parked, the signal -> wake latency and the guest
+// call site that signaled. Every PG6_WAIT_PROFILE_MS (default 10000) the window's top sites go
+// to stderr as `[wait-profile]` lines and the counters reset. Read on the first wait; off, a wait
+// pays one branch.
+bool wait_profile_enabled();
+// Records a guest Sleep(requested_ms) that started at `start` and has just returned.
+void wait_profile_sleep(uint32_t requested_ms, std::chrono::steady_clock::time_point start);
+// The `[wait-profile]` lines of the window since the last report (or the start); starts a new window.
+std::string wait_profile_take_report();
 
 // SleepConditionVariableSRW flags.
 inline constexpr uint32_t CONDITION_VARIABLE_LOCKMODE_SHARED = 0x1u;

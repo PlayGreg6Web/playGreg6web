@@ -16,28 +16,43 @@ import {
   toSafeNonNegativeInt,
 } from './config_and_urls.js';
 
+const AUDIO_GESTURE_EVENTS = Object.freeze([
+  'pointerdown',
+  'keydown',
+  'click',
+  'touchstart',
+  'gamepadconnected',
+]);
+const GAMEPAD_AUDIO_UNLOCK_POLL_MS = 120;
+const GAMEPAD_AXIS_ACTIVITY_THRESHOLD = 0.25;
+const NO_EXPORT_AUDIO_RING_RESULT = Object.freeze({ hasExport: false, ptr: null });
+
 export function resolveAudioRingPtrFromModule(mod) {
   if (!mod || typeof mod !== 'object') {
-    return { hasExport: false, ptr: null };
+    return NO_EXPORT_AUDIO_RING_RESULT;
   }
-  const candidates = [
-    mod._playgta6_audio_ring,
-    mod.playgta6_audio_ring,
-    mod.asm && mod.asm._playgta6_audio_ring,
-    mod.asm && mod.asm.playgta6_audio_ring,
-    mod.wasmExports && mod.wasmExports._playgta6_audio_ring,
-    mod.wasmExports && mod.wasmExports.playgta6_audio_ring,
-  ];
-  for (let i = 0; i < candidates.length; i += 1) {
-    if (typeof candidates[i] === 'function') {
-      try {
-        return { hasExport: true, ptr: candidates[i].call(mod) };
-      } catch {
-        return { hasExport: true, ptr: null };
-      }
-    }
+  const fn =
+    typeof mod._playgta6_audio_ring === 'function'
+      ? mod._playgta6_audio_ring
+      : typeof mod.playgta6_audio_ring === 'function'
+        ? mod.playgta6_audio_ring
+        : mod.asm && typeof mod.asm._playgta6_audio_ring === 'function'
+          ? mod.asm._playgta6_audio_ring
+          : mod.asm && typeof mod.asm.playgta6_audio_ring === 'function'
+            ? mod.asm.playgta6_audio_ring
+            : mod.wasmExports && typeof mod.wasmExports._playgta6_audio_ring === 'function'
+              ? mod.wasmExports._playgta6_audio_ring
+              : mod.wasmExports && typeof mod.wasmExports.playgta6_audio_ring === 'function'
+                ? mod.wasmExports.playgta6_audio_ring
+                : null;
+  if (!fn) {
+    return NO_EXPORT_AUDIO_RING_RESULT;
   }
-  return { hasExport: false, ptr: null };
+  try {
+    return { hasExport: true, ptr: fn.call(mod) };
+  } catch {
+    return { hasExport: true, ptr: null };
+  }
 }
 
 /**
@@ -484,7 +499,22 @@ export function createAudioRingManager({
     }
   }
 
+  function detachExternalWorkerListeners() {
+    while (externalWorkerCleanups.length > 0) {
+      const cleanup = externalWorkerCleanups.pop();
+      try {
+        cleanup();
+      } catch {
+        // Ignore external worker teardown errors.
+      }
+    }
+  }
+
   function attachExternalWorkerListeners() {
+    if (state.destroyed) {
+      return;
+    }
+    detachExternalWorkerListeners();
     for (const workerCandidate of [options.gpuWorker, options.audioWorker, options.ioWorker]) {
       if (isEventTargetLike(workerCandidate)) {
         const isAudioCandidate = workerCandidate === externalAudioWorker;
@@ -555,9 +585,11 @@ export function createAudioRingManager({
   function destroy() {
     if (audioRingController) {
       const ctrl = audioRingController;
+      const ownsCtrl = ownsAudioRingController;
       audioRingController = null;
+      ownsAudioRingController = false;
       try {
-        if (ownsAudioRingController && typeof ctrl.destroy === 'function') {
+        if (ownsCtrl && typeof ctrl.destroy === 'function') {
           ctrl.destroy();
         } else if (typeof ctrl.stop === 'function') {
           ctrl.stop();
@@ -566,14 +598,8 @@ export function createAudioRingManager({
         // Ignore audio ring retry controller teardown errors.
       }
     }
-    while (externalWorkerCleanups.length > 0) {
-      const cleanup = externalWorkerCleanups.pop();
-      try {
-        cleanup();
-      } catch {
-        // Ignore external worker teardown errors.
-      }
-    }
+    boundAudioRingModule = null;
+    detachExternalWorkerListeners();
   }
 
   return {
@@ -659,9 +685,6 @@ export function createAudioAndLifecycleController({
   let gamepadUnlockTimerId = null;
   let visibilityLifecycleCleanup = null;
   let pointerLockUiCleanup = null;
-  const audioGestureEvents = ['pointerdown', 'keydown', 'click', 'touchstart', 'gamepadconnected'];
-  const GAMEPAD_AUDIO_UNLOCK_POLL_MS = 120;
-  const GAMEPAD_AXIS_ACTIVITY_THRESHOLD = 0.25;
 
   function isAudioCurrentlyRunning() {
     return Boolean(
@@ -699,21 +722,43 @@ export function createAudioAndLifecycleController({
     }
   }
 
-  function hasActiveGamepadInput() {
-    const pads = readConnectedGamepads();
-    for (let p = 0; p < pads.length; p += 1) {
-      const pad = pads[p];
+  /**
+   * Single-pass, zero-allocation gamepad poll returning:
+   * - 0: no connected gamepads
+   * - 1: at least one connected gamepad, no active button/axis input
+   * - 2: connected gamepad with active button or axis input
+   */
+  function scanConnectedGamepadActivity() {
+    if (!navigatorObj || typeof navigatorObj.getGamepads !== 'function') {
+      return 0;
+    }
+    let raw;
+    try {
+      raw = navigatorObj.getGamepads();
+    } catch {
+      return 0;
+    }
+    if (!raw || typeof raw.length !== 'number') {
+      return 0;
+    }
+    let connected = false;
+    for (let p = 0; p < raw.length; p += 1) {
+      const pad = raw[p];
+      if (!pad || pad.connected === false) {
+        continue;
+      }
+      connected = true;
       const buttons = pad.buttons;
       if (buttons && typeof buttons.length === 'number') {
         for (let b = 0; b < buttons.length; b += 1) {
           const btn = buttons[b];
           if (typeof btn === 'number') {
-            if (btn > 0.5) return true;
+            if (btn > 0.5) return 2;
           } else if (
             btn &&
             (btn.pressed === true || (typeof btn.value === 'number' && btn.value > 0.5))
           ) {
-            return true;
+            return 2;
           }
         }
       }
@@ -726,12 +771,12 @@ export function createAudioAndLifecycleController({
             Number.isFinite(val) &&
             Math.abs(val) > GAMEPAD_AXIS_ACTIVITY_THRESHOLD
           ) {
-            return true;
+            return 2;
           }
         }
       }
     }
-    return false;
+    return connected ? 1 : 0;
   }
 
   function stopGamepadAudioUnlockPoll() {
@@ -757,7 +802,7 @@ export function createAudioAndLifecycleController({
       options.enableGamepadAudioUnlock === false ||
       gamepadUnlockTimerId !== null ||
       !isAudioNeedsUnlock() ||
-      readConnectedGamepads().length === 0
+      scanConnectedGamepadActivity() === 0
     ) {
       return;
     }
@@ -771,11 +816,12 @@ export function createAudioAndLifecycleController({
           stopGamepadAudioUnlockPoll();
           return;
         }
-        if (readConnectedGamepads().length === 0) {
+        const activity = scanConnectedGamepadActivity();
+        if (activity === 0) {
           stopGamepadAudioUnlockPoll();
           return;
         }
-        if (hasActiveGamepadInput()) {
+        if (activity === 2) {
           audioGestureUnlockAttempted = false;
           void unlockAudio({ source: 'gamepad' });
         }
@@ -809,8 +855,8 @@ export function createAudioAndLifecycleController({
     }
     detachAudioGestureUnlock();
     const registered = [];
-    for (let i = 0; i < audioGestureEvents.length; i += 1) {
-      const evt = audioGestureEvents[i];
+    for (let i = 0; i < AUDIO_GESTURE_EVENTS.length; i += 1) {
+      const evt = AUDIO_GESTURE_EVENTS[i];
       try {
         audioGestureTarget.addEventListener(evt, invokeAudioGestureUnlock, {
           passive: true,
@@ -898,7 +944,7 @@ export function createAudioAndLifecycleController({
         } else {
           audioGestureUnlockAttempted = true;
         }
-        if (readConnectedGamepads().length > 0) {
+        if (scanConnectedGamepadActivity() > 0) {
           startGamepadAudioUnlockPoll();
         }
         return {
@@ -1166,6 +1212,9 @@ export function createAudioAndLifecycleController({
     if (result && typeof result.then === 'function') {
       return result.then(
         () => {
+          if (state.destroyed) {
+            return { ok: false, locked: false, requested: false, reason: 'destroyed' };
+          }
           const lockedNow = isPointerLocked();
           if (hud && typeof hud.updateMetrics === 'function') {
             try {
@@ -1177,6 +1226,9 @@ export function createAudioAndLifecycleController({
           return { ok: true, locked: lockedNow, requested: true, reason: null };
         },
         (err) => {
+          if (state.destroyed) {
+            return { ok: false, locked: false, requested: false, reason: 'destroyed' };
+          }
           const msg = sanitizeString(err && err.message ? err.message : String(err));
           if (hud && typeof hud.appendLog === 'function') {
             try {
@@ -1322,6 +1374,10 @@ export function createAudioAndLifecycleController({
   }
 
   function attachVisibilityAndPointerLockLifecycle() {
+    if (state.destroyed) {
+      return;
+    }
+    detachVisibilityAndPointerLockLifecycle();
     const cleanups = [];
     if (isEventTargetLike(documentObj)) {
       try {
@@ -1445,6 +1501,9 @@ export function createAudioAndLifecycleController({
   }
 
   function destroy() {
+    audioGestureUnlockAttempted = true;
+    audioGestureUnlockInFlight = false;
+    audioVisibilityInFlight = false;
     detachAudioGestureUnlock();
     stopGamepadAudioUnlockPoll();
     detachVisibilityAndPointerLockLifecycle();

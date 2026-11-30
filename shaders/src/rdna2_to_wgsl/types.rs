@@ -566,6 +566,9 @@ pub struct WgslVertexInputInfo {
     pub components: u8,
     pub component_type: &'static str,
     pub fetch_format: Option<&'static str>,
+    /// `true` for unlinked Xbox Series `FSSM` `s_swappc_b64` attributes that join positionally
+    /// against `D3D12_INPUT_ELEMENT_DESC[location]` instead of matching by guessed `(vb_slot, byte_offset)`.
+    pub positional: bool,
 }
 
 /// Explicit WebGPU `@group(group) @binding(binding)` resource declaration emitted in a
@@ -802,6 +805,9 @@ pub(crate) fn write_wgsl_vertex_inputs_json(
         if let Some(fmt) = v.fetch_format {
             out.push_str(", \"fetch_format\": ");
             write_json_string(out, fmt);
+        }
+        if v.positional {
+            out.push_str(", \"positional\": true");
         }
         out.push('}');
         if i + 1 < inputs.len() {

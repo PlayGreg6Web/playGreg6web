@@ -77,11 +77,150 @@ const HTTPFS_CLIENT_SYNC_SPIN_ITERS = 64;                // Brief user-space spi
 const HTTPFS_HOST_SYNC_SPIN_SINGLE_ITERS = 64;           // Brief host spin after sync hit (1 lane)
 const HTTPFS_HOST_SYNC_SPIN_POOL_ITERS = 16;             // Brief host spin after sync hit (pool)
 const HTTPFS_MAX_TRACKED_URLS = 1024;                    // Bounded metadata maps per worker
+const HTTPFS_CLIENT_VIEW_CACHE_MAX = 16;                 // Bounded per-client partial payload view cache
+const HTTPFS_INITIAL_PATH_SCRATCH_BYTES = 256;           // Initial reusable non-shared UTF-8 path scratch
 const IMMUTABLE_GAME_RPF_RE = /^\/game\/.+\.rpf$/i;
 const IMMUTABLE_SHADERS_RE = /^\/shaders\/.+$/i;
 
+const EMPTY_UINT8 = new Uint8Array(0);
+const MAX_SAFE_INT_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+const TWO_POW_32 = 4294967296;
+const MAX_SAFE_UINT32_HI = 0x001fffff;
+const MIN_SAFE_INT32_HI = -0x00200000;
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
+let _modulePathDecodeScratch = null;
+
+function writeUint64LE(headerView, byteOffset, value) {
+  if (typeof value === 'number') {
+    const lo = value >>> 0;
+    const hi = value >= TWO_POW_32 ? Math.floor(value / TWO_POW_32) : 0;
+    headerView.setUint32(byteOffset, lo, true);
+    headerView.setUint32(byteOffset + 4, hi, true);
+    return;
+  }
+  headerView.setBigUint64(byteOffset, value, true);
+}
+
+function writeInt64LE(headerView, byteOffset, value) {
+  if (typeof value === 'number') {
+    if (value >= 0) {
+      const lo = value >>> 0;
+      const hi = value >= TWO_POW_32 ? Math.floor(value / TWO_POW_32) : 0;
+      headerView.setUint32(byteOffset, lo, true);
+      headerView.setInt32(byteOffset + 4, hi, true);
+      return;
+    }
+    if (value >= -2147483648) {
+      headerView.setInt32(byteOffset, value | 0, true);
+      headerView.setInt32(byteOffset + 4, -1, true);
+      return;
+    }
+    headerView.setBigInt64(byteOffset, BigInt(value), true);
+    return;
+  }
+  headerView.setBigInt64(byteOffset, value, true);
+}
+
+function readInt64ResultNum(headerView, byteOffset) {
+  const lo = headerView.getUint32(byteOffset, true);
+  const hi = headerView.getInt32(byteOffset + 4, true);
+  if (hi === 0) {
+    return lo;
+  }
+  if (hi === -1 && (lo & 0x80000000) !== 0) {
+    return lo | 0;
+  }
+  if (hi >= 0 && hi <= MAX_SAFE_UINT32_HI) {
+    return hi * TWO_POW_32 + lo;
+  }
+  if (hi < 0 && hi >= MIN_SAFE_INT32_HI) {
+    return hi * TWO_POW_32 + lo;
+  }
+  return Number(headerView.getBigInt64(byteOffset, true));
+}
+
+function copyBytesInto(src, srcOffset, dst, dstOffset, copyLen) {
+  if (copyLen <= 0) {
+    return;
+  }
+  if (srcOffset === 0 && copyLen === src.byteLength) {
+    dst.set(src, dstOffset);
+    return;
+  }
+  if (copyLen <= 64) {
+    for (let i = 0; i < copyLen; i += 1) {
+      dst[dstOffset + i] = src[srcOffset + i];
+    }
+    return;
+  }
+  dst.set(src.subarray(srcOffset, srcOffset + copyLen), dstOffset);
+}
+
+function copyCachedChunkSliceInto(entry, srcOffset, dst, dstOffset, copyLen) {
+  if (copyLen <= 0) {
+    return;
+  }
+  const src = entry.bytes;
+  if (srcOffset === 0 && copyLen === src.byteLength) {
+    dst.set(src, dstOffset);
+    return;
+  }
+  if (copyLen <= 64) {
+    for (let i = 0; i < copyLen; i += 1) {
+      dst[dstOffset + i] = src[srcOffset + i];
+    }
+    return;
+  }
+  if (
+    entry._lastSliceStart === srcOffset &&
+    entry._lastSliceLen === copyLen &&
+    entry._lastSliceView !== null
+  ) {
+    dst.set(entry._lastSliceView, dstOffset);
+    return;
+  }
+  const view = src.subarray(srcOffset, srcOffset + copyLen);
+  entry._lastSliceStart = srcOffset;
+  entry._lastSliceLen = copyLen;
+  entry._lastSliceView = view;
+  dst.set(view, dstOffset);
+}
+
+// Returns +str.length for pure ASCII (zero-alloc), or -utf8ByteLength for non-ASCII UTF-8.
+function measurePathUtf8(str) {
+  const len = str.length;
+  let i = 0;
+  for (; i < len; i += 1) {
+    if (str.charCodeAt(i) >= 0x80) {
+      break;
+    }
+  }
+  if (i === len) {
+    return len;
+  }
+  let bytes = i;
+  for (; i < len; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = str.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+      } else {
+        bytes += 3;
+      }
+    } else {
+      bytes += 3;
+    }
+  }
+  return -bytes;
+}
 
 function defaultNowMs() {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
@@ -95,14 +234,14 @@ function isVideoReadAheadPath(relPath) {
 }
 
 function toNonNegFiniteNumber(value) {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) ? value : NaN;
+  }
   if (typeof value === 'bigint') {
-    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
+    if (value < 0n || value > MAX_SAFE_INT_BIGINT) {
       return NaN;
     }
     return Number(value);
-  }
-  if (typeof value === 'number') {
-    return Number.isFinite(value) ? value : NaN;
   }
   return NaN;
 }
@@ -290,11 +429,20 @@ function extractUrlPathname(url) {
       return '';
     }
   }
-  const withoutQuery = trimmed.split(/[?#]/, 1)[0];
+  const qIdx = trimmed.indexOf('?');
+  const hIdx = trimmed.indexOf('#');
+  let cut = trimmed.length;
+  if (qIdx >= 0 && qIdx < cut) {
+    cut = qIdx;
+  }
+  if (hIdx >= 0 && hIdx < cut) {
+    cut = hIdx;
+  }
+  const withoutQuery = cut === trimmed.length ? trimmed : trimmed.slice(0, cut);
   if (!withoutQuery) {
     return '';
   }
-  return withoutQuery.startsWith('/') ? withoutQuery : `/${withoutQuery}`;
+  return withoutQuery.charCodeAt(0) === 47 ? withoutQuery : `/${withoutQuery}`;
 }
 
 /**
@@ -380,10 +528,13 @@ function getHeaderCaseInsensitive(headers, name) {
     return null;
   }
   if (typeof headers === 'object') {
-    const keys = Object.keys(headers);
-    for (let i = 0; i < keys.length; i += 1) {
-      const k = keys[i];
-      if (k.toLowerCase() === lower && headers[k] !== undefined && headers[k] !== null) {
+    for (const k in headers) {
+      if (
+        Object.prototype.hasOwnProperty.call(headers, k) &&
+        k.toLowerCase() === lower &&
+        headers[k] !== undefined &&
+        headers[k] !== null
+      ) {
         return String(headers[k]);
       }
     }
@@ -552,18 +703,24 @@ class HttpfsLruChunkCache {
         : HTTPFS_DEFAULT_RETRY_BACKOFF_MS;
 
     this._sequentialThreshold = positiveIntOr(opts.sequentialThreshold, 1);
+    this._useDefaultCacheable = typeof opts.isCacheableUrl !== 'function';
     this._isCacheableFn =
-      typeof opts.isCacheableUrl === 'function' ? opts.isCacheableUrl : isCacheableImmutableUrl;
+      this._useDefaultCacheable ? isCacheableImmutableUrl : opts.isCacheableUrl;
 
     this._cache = new Map();
+    this._urlChunks = new Map();
     this._cacheBytes = 0;
     this._mruKey = null;
+    this._mruEntry = null;
     this._generation = 0;
     this._inFlight = new Map();
     this._pendingPrefetches = new Set();
     this._activePrefetchCount = 0;
     this._fileSizes = new Map();
     this._seqState = new Map();
+    this._cacheableUrlCache = new Map();
+    this._seqScratchResult = { isSequential: false, sequentialCount: 0, endChunk: 0 };
+    this._resolveScratch = { fromCache: false, bytes: null, promise: null, entry: null };
 
     this._stats = {
       cacheHits: 0,
@@ -596,11 +753,21 @@ class HttpfsLruChunkCache {
   }
 
   isCacheableUrl(url) {
+    if (this._useDefaultCacheable && typeof url === 'string') {
+      const cached = this._cacheableUrlCache.get(url);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const res = isCacheableImmutableUrl(url);
+      setBoundedMapEntry(this._cacheableUrlCache, url, res, HTTPFS_MAX_TRACKED_URLS);
+      return res;
+    }
     return Boolean(this._isCacheableFn(url));
   }
 
   getKnownSize(url) {
-    return this._fileSizes.has(url) ? this._fileSizes.get(url) : null;
+    const val = this._fileSizes.get(url);
+    return val !== undefined ? val : null;
   }
 
   getStats() {
@@ -645,15 +812,28 @@ class HttpfsLruChunkCache {
   clear(options = {}) {
     this._generation += 1;
     this._cache.clear();
+    this._urlChunks.clear();
     this._cacheBytes = 0;
     this._mruKey = null;
+    this._mruEntry = null;
     this._seqState.clear();
+    this._cacheableUrlCache.clear();
+    this._resolveScratch.bytes = null;
+    this._resolveScratch.promise = null;
+    this._resolveScratch.entry = null;
     if (options && options.clearFileSizes) {
       this._fileSizes.clear();
     }
     if (options && options.resetStats) {
       this.resetStats();
     }
+  }
+
+  destroy() {
+    this.clear({ clearFileSizes: true });
+    this._inFlight.clear();
+    this._pendingPrefetches.clear();
+    this._activePrefetchCount = 0;
   }
 
   async flushPrefetches() {
@@ -677,6 +857,25 @@ class HttpfsLruChunkCache {
     }
   }
 
+  _lookupCachedEntry(url, chunkIndex) {
+    const mru = this._mruEntry;
+    if (mru !== null && mru.url === url && mru.chunkIndex === chunkIndex) {
+      return mru;
+    }
+    const urlMap = this._urlChunks.get(url);
+    return urlMap !== undefined ? urlMap.get(chunkIndex) : undefined;
+  }
+
+  _removeFromUrlIndex(url, chunkIndex) {
+    const urlMap = this._urlChunks.get(url);
+    if (urlMap !== undefined) {
+      urlMap.delete(chunkIndex);
+      if (urlMap.size === 0) {
+        this._urlChunks.delete(url);
+      }
+    }
+  }
+
   _touchEntry(key, entry) {
     if (this._mruKey === key) {
       return;
@@ -684,6 +883,7 @@ class HttpfsLruChunkCache {
     this._cache.delete(key);
     this._cache.set(key, entry);
     this._mruKey = key;
+    this._mruEntry = entry;
   }
 
   _insertEntry(key, url, chunkIndex, bytes, isPrefetch, consumedPrefetch, takeOwnership = false) {
@@ -698,8 +898,10 @@ class HttpfsLruChunkCache {
     if (existing) {
       this._cacheBytes -= existing.byteLength;
       this._cache.delete(key);
+      this._removeFromUrlIndex(existing.url, existing.chunkIndex);
       if (this._mruKey === key) {
         this._mruKey = null;
+        this._mruEntry = null;
       }
     }
 
@@ -709,9 +911,11 @@ class HttpfsLruChunkCache {
       this._cache.delete(oldestKey);
       if (this._mruKey === oldestKey) {
         this._mruKey = null;
+        this._mruEntry = null;
       }
       if (oldest) {
         this._cacheBytes -= oldest.byteLength;
+        this._removeFromUrlIndex(oldest.url, oldest.chunkIndex);
       }
       this._stats.cacheEvictions += 1;
     }
@@ -730,7 +934,7 @@ class HttpfsLruChunkCache {
       stored.set(bytes);
     }
 
-    this._cache.set(key, {
+    const entry = {
       key,
       url,
       chunkIndex,
@@ -738,8 +942,19 @@ class HttpfsLruChunkCache {
       byteLength: stored.byteLength,
       prefetched: Boolean(isPrefetch),
       consumedPrefetch: Boolean(consumedPrefetch),
-    });
+      _lastSliceStart: -1,
+      _lastSliceLen: -1,
+      _lastSliceView: null,
+    };
+    this._cache.set(key, entry);
+    let urlMap = this._urlChunks.get(url);
+    if (urlMap === undefined) {
+      urlMap = new Map();
+      this._urlChunks.set(url, urlMap);
+    }
+    urlMap.set(chunkIndex, entry);
     this._mruKey = key;
+    this._mruEntry = entry;
     this._cacheBytes += stored.byteLength;
   }
 
@@ -758,7 +973,7 @@ class HttpfsLruChunkCache {
       if (total !== null) {
         this._recordKnownSize(url, total);
       }
-      return { bytes: new Uint8Array(0), eof: true, status: 416 };
+      return { bytes: EMPTY_UINT8, eof: true, status: 416 };
     }
 
     if (res.status === 206) {
@@ -787,7 +1002,7 @@ class HttpfsLruChunkCache {
       this._stats.bytesFetchedFromNetwork += full.byteLength;
       this._recordKnownSize(url, full.byteLength);
       if (start >= full.byteLength) {
-        return { bytes: new Uint8Array(0), eof: true, status: 200 };
+        return { bytes: EMPTY_UINT8, eof: true, status: 200 };
       }
       const sliceEnd = Math.min(end + 1, full.byteLength);
       return {
@@ -832,16 +1047,16 @@ class HttpfsLruChunkCache {
 
   async _fetchExactRange(url, start, length) {
     if (length <= 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
     const knownTotal = this.getKnownSize(url);
     if (knownTotal !== null && start >= knownTotal) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
     const targetLen =
       knownTotal !== null ? Math.min(length, knownTotal - start) : length;
     if (targetLen <= 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     const parts = [];
@@ -875,7 +1090,7 @@ class HttpfsLruChunkCache {
     }
 
     if (parts.length === 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
     if (parts.length === 1) {
       return parts[0];
@@ -1006,17 +1221,31 @@ class HttpfsLruChunkCache {
     const frontierChunkIndex = isSequential
       ? Math.max(prev.frontierChunkIndex, endChunk)
       : endChunk;
-    const nextState = {
-      lastOffset: offset,
-      lastLength: length,
-      lastEndOffset: offset + length,
-      lastChunkIndex: endChunk,
-      frontierEndOffset,
-      frontierChunkIndex,
-      sequentialCount,
-    };
-    setBoundedMapEntry(this._seqState, url, nextState, HTTPFS_MAX_TRACKED_URLS);
-    return { isSequential, sequentialCount, endChunk: frontierChunkIndex };
+    if (prev !== null) {
+      prev.lastOffset = offset;
+      prev.lastLength = length;
+      prev.lastEndOffset = offset + length;
+      prev.lastChunkIndex = endChunk;
+      prev.frontierEndOffset = frontierEndOffset;
+      prev.frontierChunkIndex = frontierChunkIndex;
+      prev.sequentialCount = sequentialCount;
+    } else {
+      const nextState = {
+        lastOffset: offset,
+        lastLength: length,
+        lastEndOffset: offset + length,
+        lastChunkIndex: endChunk,
+        frontierEndOffset,
+        frontierChunkIndex,
+        sequentialCount,
+      };
+      setBoundedMapEntry(this._seqState, url, nextState, HTTPFS_MAX_TRACKED_URLS);
+    }
+    const out = this._seqScratchResult;
+    out.isSequential = isSequential;
+    out.sequentialCount = sequentialCount;
+    out.endChunk = frontierChunkIndex;
+    return out;
   }
 
   _computeAdaptivePrefetchCount(sequentialCount, maxBudgetChunks) {
@@ -1055,6 +1284,7 @@ class HttpfsLruChunkCache {
       return;
     }
     const knownTotal = this.getKnownSize(url);
+    const urlMap = this._urlChunks.get(url);
 
     for (let i = 1; i <= prefetchCount; i += 1) {
       if (this._activePrefetchCount >= this._maxConcurrentPrefetches) {
@@ -1065,8 +1295,11 @@ class HttpfsLruChunkCache {
       if (knownTotal !== null && targetStart >= knownTotal) {
         break;
       }
+      if (urlMap !== undefined && urlMap.has(targetChunk)) {
+        continue;
+      }
       const key = makeHttpfsChunkKey(url, targetChunk);
-      if (this._cache.has(key) || this._inFlight.has(key)) {
+      if (this._inFlight.has(key)) {
         continue;
       }
       this._startChunkFetch(url, targetChunk, true);
@@ -1080,27 +1313,31 @@ class HttpfsLruChunkCache {
     if (this._fileSizes.has(url)) {
       return { size: this._fileSizes.get(url) };
     }
-    const key0 = makeHttpfsChunkKey(url, 0);
-    if (this._cache.has(key0)) {
+    if (this._lookupCachedEntry(url, 0) !== undefined) {
       return { size: this.getKnownSize(url) };
     }
     await this._fetchRawRange(url, 0, 0);
     return { size: this.getKnownSize(url) };
   }
 
-  _resolveChunkHandle(url, chunkIdx, laneIndex) {
-    const key = makeHttpfsChunkKey(url, chunkIdx);
-    const cached = this._cache.get(key);
-    if (cached) {
-      this._touchEntry(key, cached);
+  _resolveChunkHandle(url, chunkIdx, laneIndex, outHandle = null) {
+    const target = outHandle || { fromCache: false, bytes: null, promise: null, entry: null };
+    const cached = this._lookupCachedEntry(url, chunkIdx);
+    if (cached !== undefined) {
+      this._touchEntry(cached.key, cached);
       this._stats.cacheHits += 1;
       if (cached.prefetched && !cached.consumedPrefetch) {
         cached.consumedPrefetch = true;
         this._stats.prefetchHits += 1;
       }
-      return { fromCache: true, bytes: cached.bytes, promise: null };
+      target.fromCache = true;
+      target.bytes = cached.bytes;
+      target.promise = null;
+      target.entry = cached;
+      return target;
     }
 
+    const key = makeHttpfsChunkKey(url, chunkIdx);
     const existingInFlight = this._inFlight.get(key);
     if (existingInFlight) {
       this._stats.coalescedReads += 1;
@@ -1116,11 +1353,19 @@ class HttpfsLruChunkCache {
         existingInFlight.prefetchHitCounted = true;
         this._stats.prefetchHits += 1;
       }
-      return { fromCache: false, bytes: null, promise: existingInFlight.promise };
+      target.fromCache = false;
+      target.bytes = null;
+      target.promise = existingInFlight.promise;
+      target.entry = null;
+      return target;
     }
 
     const promise = this._startChunkFetch(url, chunkIdx, false, laneIndex);
-    return { fromCache: false, bytes: null, promise };
+    target.fromCache = false;
+    target.bytes = null;
+    target.promise = promise;
+    target.entry = null;
+    return target;
   }
 
   /**
@@ -1128,8 +1373,12 @@ class HttpfsLruChunkCache {
    * Returns exact bytes written (>= 0) on hit/EOF, or -1 on cache miss/bypass.
    */
   tryReadIntoSync(url, offset, length, dst, dstOffset = 0, options = null) {
-    const off = toSafeNonNegNumber(offset, 'offset');
-    const len = toSafeNonNegNumber(length, 'length');
+    const off = typeof offset === 'number' && Number.isInteger(offset) && offset >= 0
+      ? offset
+      : toSafeNonNegNumber(offset, 'offset');
+    const len = typeof length === 'number' && Number.isInteger(length) && length >= 0
+      ? length
+      : toSafeNonNegNumber(length, 'length');
     if (len === 0) {
       return 0;
     }
@@ -1158,14 +1407,13 @@ class HttpfsLruChunkCache {
     const firstChunk = Math.floor(off / chunkSize);
     const lastChunk = Math.floor((effectiveEnd - 1) / chunkSize);
 
-    // Fast path (99% of reads): single cached chunk -> zero intermediate arrays or buffers!
+    // Fast path (99% of reads): single cached chunk -> zero intermediate arrays, strings, or buffers!
     if (firstChunk === lastChunk) {
-      const key = makeHttpfsChunkKey(url, firstChunk);
-      const entry = this._cache.get(key);
-      if (!entry) {
+      const entry = this._lookupCachedEntry(url, firstChunk);
+      if (entry === undefined) {
         return -1;
       }
-      this._touchEntry(key, entry);
+      this._touchEntry(entry.key, entry);
       this._stats.cacheHits += 1;
       if (entry.prefetched && !entry.consumedPrefetch) {
         entry.consumedPrefetch = true;
@@ -1176,7 +1424,7 @@ class HttpfsLruChunkCache {
       const available = Math.max(0, entry.byteLength - sliceStart);
       const copyLen = Math.min(effectiveLen, available);
       if (copyLen > 0) {
-        dst.set(entry.bytes.subarray(sliceStart, sliceStart + copyLen), dstOffset);
+        copyCachedChunkSliceInto(entry, sliceStart, dst, dstOffset, copyLen);
         this._stats.bytesServedFromCache += copyLen;
         if (trackSequential) {
           const seq = this._updateSequentialState(url, off, copyLen, laneIndex);
@@ -1189,17 +1437,20 @@ class HttpfsLruChunkCache {
     }
 
     // Multi-chunk path: confirm all chunks are resident before mutating dst or LRU state.
+    const urlMap = this._urlChunks.get(url);
+    if (urlMap === undefined) {
+      return -1;
+    }
     for (let idx = firstChunk; idx <= lastChunk; idx += 1) {
-      if (!this._cache.has(makeHttpfsChunkKey(url, idx))) {
+      if (!urlMap.has(idx)) {
         return -1;
       }
     }
 
     let cursor = 0;
     for (let idx = firstChunk; idx <= lastChunk; idx += 1) {
-      const key = makeHttpfsChunkKey(url, idx);
-      const entry = this._cache.get(key);
-      this._touchEntry(key, entry);
+      const entry = urlMap.get(idx);
+      this._touchEntry(entry.key, entry);
       this._stats.cacheHits += 1;
       if (entry.prefetched && !entry.consumedPrefetch) {
         entry.consumedPrefetch = true;
@@ -1212,7 +1463,7 @@ class HttpfsLruChunkCache {
       const available = Math.max(0, entry.byteLength - sliceStart);
       const copyLen = Math.min(remaining, available);
       if (copyLen > 0) {
-        dst.set(entry.bytes.subarray(sliceStart, sliceStart + copyLen), dstOffset + cursor);
+        copyCachedChunkSliceInto(entry, sliceStart, dst, dstOffset + cursor, copyLen);
         cursor += copyLen;
         this._stats.bytesServedFromCache += copyLen;
       }
@@ -1234,7 +1485,7 @@ class HttpfsLruChunkCache {
     const off = toSafeNonNegNumber(offset, 'offset');
     const len = toSafeNonNegNumber(length, 'length');
     if (len === 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
     if (this._cacheMaxBytes <= 0 || !this.isCacheableUrl(url)) {
       return null;
@@ -1242,13 +1493,13 @@ class HttpfsLruChunkCache {
 
     const knownTotal = this.getKnownSize(url);
     if (knownTotal !== null && off >= knownTotal) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     const effectiveEnd = knownTotal !== null ? Math.min(off + len, knownTotal) : off + len;
     const effectiveLen = effectiveEnd - off;
     if (effectiveLen <= 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     const chunkSize = this._chunkSize;
@@ -1257,12 +1508,11 @@ class HttpfsLruChunkCache {
 
     // Single-chunk fast path: single native slice copy (isolated from cached chunk, zero array alloc).
     if (firstChunk === lastChunk) {
-      const key = makeHttpfsChunkKey(url, firstChunk);
-      const entry = this._cache.get(key);
-      if (!entry) {
+      const entry = this._lookupCachedEntry(url, firstChunk);
+      if (entry === undefined) {
         return null;
       }
-      this._touchEntry(key, entry);
+      this._touchEntry(entry.key, entry);
       this._stats.cacheHits += 1;
       if (entry.prefetched && !entry.consumedPrefetch) {
         entry.consumedPrefetch = true;
@@ -1272,7 +1522,7 @@ class HttpfsLruChunkCache {
       const sliceStart = off - firstChunk * chunkSize;
       const available = Math.max(0, entry.byteLength - sliceStart);
       const copyLen = Math.min(effectiveLen, available);
-      const result = copyLen > 0 ? entry.bytes.slice(sliceStart, sliceStart + copyLen) : new Uint8Array(0);
+      const result = copyLen > 0 ? entry.bytes.slice(sliceStart, sliceStart + copyLen) : EMPTY_UINT8;
       if (copyLen > 0) {
         this._stats.bytesServedFromCache += copyLen;
         const laneIndex =
@@ -1290,8 +1540,12 @@ class HttpfsLruChunkCache {
       return result;
     }
 
+    const urlMap = this._urlChunks.get(url);
+    if (urlMap === undefined) {
+      return null;
+    }
     for (let idx = firstChunk; idx <= lastChunk; idx += 1) {
-      if (!this._cache.has(makeHttpfsChunkKey(url, idx))) {
+      if (!urlMap.has(idx)) {
         return null;
       }
     }
@@ -1309,8 +1563,12 @@ class HttpfsLruChunkCache {
    * Resolves to exact bytes written (>= 0) without intermediate payload copies.
    */
   async readInto(url, offset, length, dst, dstOffset = 0, options = {}) {
-    const off = toSafeNonNegNumber(offset, 'offset');
-    const len = toSafeNonNegNumber(length, 'length');
+    const off = typeof offset === 'number' && Number.isInteger(offset) && offset >= 0
+      ? offset
+      : toSafeNonNegNumber(offset, 'offset');
+    const len = typeof length === 'number' && Number.isInteger(length) && length >= 0
+      ? length
+      : toSafeNonNegNumber(length, 'length');
     if (len === 0) {
       return 0;
     }
@@ -1330,7 +1588,7 @@ class HttpfsLruChunkCache {
       const direct = await this._fetchExactRange(url, off, len);
       const copyLen = Math.min(direct.byteLength, len);
       if (copyLen > 0) {
-        dst.set(direct.subarray(0, copyLen), dstOffset);
+        copyBytesInto(direct, 0, dst, dstOffset, copyLen);
       }
       return copyLen;
     }
@@ -1346,41 +1604,61 @@ class HttpfsLruChunkCache {
     const firstChunk = Math.floor(off / chunkSize);
     let lastChunk = Math.floor((effectiveEndBefore - 1) / chunkSize);
 
-    let seqInfo = null;
+    let hasSeqInfo = false;
+    let seqIsSequential = false;
+    let seqCount = 0;
+    let seqEndChunk = 0;
     let prefetchScheduledEarly = false;
     if (trackSequential) {
-      seqInfo = this._updateSequentialState(url, off, effectiveLenBefore, laneIndex);
-      if (seqInfo.isSequential && knownTotalBefore !== null) {
-        this._schedulePrefetches(url, seqInfo.endChunk, seqInfo.sequentialCount);
+      const seqInfo = this._updateSequentialState(url, off, effectiveLenBefore, laneIndex);
+      hasSeqInfo = true;
+      seqIsSequential = seqInfo.isSequential;
+      seqCount = seqInfo.sequentialCount;
+      seqEndChunk = seqInfo.endChunk;
+      if (seqIsSequential && knownTotalBefore !== null) {
+        this._schedulePrefetches(url, seqEndChunk, seqCount);
         prefetchScheduledEarly = true;
       }
     }
 
     let cursor = 0;
 
-    // Single-chunk fast path: zero Map / array allocations!
+    // Single-chunk fast path: zero Map / array / wrapper allocations!
     if (firstChunk === lastChunk) {
-      const h = this._resolveChunkHandle(url, firstChunk, laneIndex);
-      const chunkBytes = h.fromCache ? h.bytes : await h.promise;
+      const h = this._resolveChunkHandle(url, firstChunk, laneIndex, this._resolveScratch);
+      const fromCache = h.fromCache;
+      const entry = h.entry;
+      const chunkBytes = fromCache ? h.bytes : await h.promise;
       if (chunkBytes && chunkBytes.byteLength > 0) {
         const sliceStart = off - firstChunk * chunkSize;
         const available = Math.max(0, chunkBytes.byteLength - sliceStart);
         const copyLen = Math.min(effectiveLenBefore, available);
         if (copyLen > 0) {
-          dst.set(chunkBytes.subarray(sliceStart, sliceStart + copyLen), dstOffset);
+          if (entry !== null) {
+            copyCachedChunkSliceInto(entry, sliceStart, dst, dstOffset, copyLen);
+          } else {
+            copyBytesInto(chunkBytes, sliceStart, dst, dstOffset, copyLen);
+          }
           cursor = copyLen;
-          if (h.fromCache) {
+          if (fromCache) {
             this._stats.bytesServedFromCache += copyLen;
           }
         }
       }
     } else {
-      const chunkResults = new Map();
+      const spanCount = lastChunk - firstChunk + 1;
+      const chunkBytesArr = new Array(spanCount);
+      const chunkFromCacheArr = new Array(spanCount);
+      const chunkEntryArr = new Array(spanCount);
 
       if (knownTotalBefore === null) {
-        const firstHandle = this._resolveChunkHandle(url, firstChunk, laneIndex);
-        const firstBytes = firstHandle.fromCache ? firstHandle.bytes : await firstHandle.promise;
-        chunkResults.set(firstChunk, { bytes: firstBytes, fromCache: firstHandle.fromCache });
+        const firstHandle = this._resolveChunkHandle(url, firstChunk, laneIndex, this._resolveScratch);
+        const firstFromCache = firstHandle.fromCache;
+        const firstEntry = firstHandle.entry;
+        const firstBytes = firstFromCache ? firstHandle.bytes : await firstHandle.promise;
+        chunkBytesArr[0] = firstBytes;
+        chunkFromCacheArr[0] = firstFromCache;
+        chunkEntryArr[0] = firstEntry;
 
         if (firstBytes.byteLength < chunkSize) {
           lastChunk = firstChunk;
@@ -1397,25 +1675,30 @@ class HttpfsLruChunkCache {
         // immediately so they overlap with the remaining chunks of this read.
         if (
           trackSequential &&
-          seqInfo &&
-          seqInfo.isSequential &&
+          hasSeqInfo &&
+          seqIsSequential &&
           !prefetchScheduledEarly &&
           this.getKnownSize(url) !== null
         ) {
-          this._schedulePrefetches(url, Math.max(seqInfo.endChunk, lastChunk), seqInfo.sequentialCount);
+          this._schedulePrefetches(url, Math.max(seqEndChunk, lastChunk), seqCount);
           prefetchScheduledEarly = true;
         }
 
         if (lastChunk > firstChunk) {
           const restPromises = [];
           for (let idx = firstChunk + 1; idx <= lastChunk; idx += 1) {
-            const h = this._resolveChunkHandle(url, idx, laneIndex);
+            const slot = idx - firstChunk;
+            const h = this._resolveChunkHandle(url, idx, laneIndex, this._resolveScratch);
             if (h.fromCache) {
-              chunkResults.set(idx, { bytes: h.bytes, fromCache: true });
+              chunkBytesArr[slot] = h.bytes;
+              chunkFromCacheArr[slot] = true;
+              chunkEntryArr[slot] = h.entry;
             } else {
+              chunkFromCacheArr[slot] = false;
+              chunkEntryArr[slot] = null;
               restPromises.push(
                 h.promise.then((bytes) => {
-                  chunkResults.set(idx, { bytes, fromCache: false });
+                  chunkBytesArr[slot] = bytes;
                 }),
               );
             }
@@ -1427,13 +1710,18 @@ class HttpfsLruChunkCache {
       } else {
         const pending = [];
         for (let idx = firstChunk; idx <= lastChunk; idx += 1) {
-          const h = this._resolveChunkHandle(url, idx, laneIndex);
+          const slot = idx - firstChunk;
+          const h = this._resolveChunkHandle(url, idx, laneIndex, this._resolveScratch);
           if (h.fromCache) {
-            chunkResults.set(idx, { bytes: h.bytes, fromCache: true });
+            chunkBytesArr[slot] = h.bytes;
+            chunkFromCacheArr[slot] = true;
+            chunkEntryArr[slot] = h.entry;
           } else {
+            chunkFromCacheArr[slot] = false;
+            chunkEntryArr[slot] = null;
             pending.push(
               h.promise.then((bytes) => {
-                chunkResults.set(idx, { bytes, fromCache: false });
+                chunkBytesArr[slot] = bytes;
               }),
             );
           }
@@ -1444,29 +1732,35 @@ class HttpfsLruChunkCache {
       }
 
       for (let idx = firstChunk; idx <= lastChunk; idx += 1) {
-        const item = chunkResults.get(idx);
-        if (!item || !item.bytes || item.bytes.byteLength === 0) {
+        const slot = idx - firstChunk;
+        const bytes = chunkBytesArr[slot];
+        if (!bytes || bytes.byteLength === 0) {
           break;
         }
         const chunkStart = idx * chunkSize;
         const sliceStart = Math.max(0, off - chunkStart);
         const remaining = effectiveLenBefore - cursor;
-        const available = Math.max(0, item.bytes.byteLength - sliceStart);
+        const available = Math.max(0, bytes.byteLength - sliceStart);
         const copyLen = Math.min(remaining, available);
         if (copyLen > 0) {
-          dst.set(item.bytes.subarray(sliceStart, sliceStart + copyLen), dstOffset + cursor);
+          const entry = chunkEntryArr[slot];
+          if (entry !== null && entry !== undefined) {
+            copyCachedChunkSliceInto(entry, sliceStart, dst, dstOffset + cursor, copyLen);
+          } else {
+            copyBytesInto(bytes, sliceStart, dst, dstOffset + cursor, copyLen);
+          }
           cursor += copyLen;
-          if (item.fromCache) {
+          if (chunkFromCacheArr[slot]) {
             this._stats.bytesServedFromCache += copyLen;
           }
         }
-        if (item.bytes.byteLength < chunkSize) {
+        if (bytes.byteLength < chunkSize) {
           break;
         }
       }
     }
 
-    if (trackSequential && seqInfo) {
+    if (trackSequential && hasSeqInfo) {
       if (cursor < effectiveLenBefore) {
         const state = this._seqState.get(url);
         if (state && state.lastOffset === off) {
@@ -1481,9 +1775,9 @@ class HttpfsLruChunkCache {
           }
         }
       }
-      if (seqInfo.isSequential && !prefetchScheduledEarly && cursor > 0) {
+      if (seqIsSequential && !prefetchScheduledEarly && cursor > 0) {
         const finalEndChunk = Math.floor((off + cursor - 1) / chunkSize);
-        this._schedulePrefetches(url, Math.max(seqInfo.endChunk, finalEndChunk), seqInfo.sequentialCount);
+        this._schedulePrefetches(url, Math.max(seqEndChunk, finalEndChunk), seqCount);
       }
     }
 
@@ -1494,12 +1788,12 @@ class HttpfsLruChunkCache {
     const off = toSafeNonNegNumber(offset, 'offset');
     const len = toSafeNonNegNumber(length, 'length');
     if (len === 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     const knownTotalBefore = this.getKnownSize(url);
     if (knownTotalBefore !== null && off >= knownTotalBefore) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     // Opt-out (cacheMaxBytes === 0) or non-immutable URL: direct HTTP Range read without caching.
@@ -1512,7 +1806,7 @@ class HttpfsLruChunkCache {
       knownTotalBefore !== null ? Math.min(off + len, knownTotalBefore) : off + len;
     const effectiveLenBefore = effectiveEndBefore - off;
     if (effectiveLenBefore <= 0) {
-      return new Uint8Array(0);
+      return EMPTY_UINT8;
     }
 
     const out = new Uint8Array(effectiveLenBefore);
@@ -1547,10 +1841,17 @@ function createSharedMailboxHostState(options = {}, defaultReadAheadEnabled = fa
       typeof opts.getRangeCache === 'function' ||
       typeof opts.open === 'function' ||
       typeof opts.read === 'function' ||
-      (backend && (typeof backend.open === 'function' || typeof backend.read === 'function')),
+      typeof opts.readInto === 'function' ||
+      typeof opts.tryReadIntoSync === 'function' ||
+      (backend &&
+        (typeof backend.open === 'function' ||
+          typeof backend.read === 'function' ||
+          typeof backend.readInto === 'function' ||
+          typeof backend.tryReadIntoSync === 'function')),
   );
 
   let chunkCache = null;
+  let ownsChunkCache = false;
   if (opts.chunkCache && typeof opts.chunkCache.read === 'function') {
     chunkCache = opts.chunkCache;
   } else if (!hasExternalBackend && hasHttpRangeCacheOptions(opts)) {
@@ -1568,6 +1869,7 @@ function createSharedMailboxHostState(options = {}, defaultReadAheadEnabled = fa
       sequentialThreshold: opts.sequentialThreshold,
       isCacheableUrl: opts.isCacheableUrl,
     });
+    ownsChunkCache = true;
   }
 
   return {
@@ -1576,9 +1878,14 @@ function createSharedMailboxHostState(options = {}, defaultReadAheadEnabled = fa
     nextHandle: 1,
     handleRecords: new Map(),
     closedOrder: [],
+    manifestIndex: null,
+    manifestIndexSource: null,
+    manifestIndexFiles: null,
+    manifestIndexLen: -1,
     now: typeof opts.now === 'function' ? opts.now : defaultNowMs,
     readAhead: normalizeReadAheadConfig(opts, defaultReadAheadEnabled),
     chunkCache,
+    ownsChunkCache,
     urlConfig: {
       baseUrl: opts.baseUrl,
       gameBase: opts.gameBase,
@@ -1627,20 +1934,45 @@ function normalizeRelPath(relPath) {
   if (typeof relPath !== 'string' || relPath.length === 0) {
     throw new Error('HTTPFS path must be a non-empty string');
   }
-  if (relPath.includes('\\') || relPath.includes('\0')) {
+  const len = relPath.length;
+  let start = 0;
+  while (start < len && relPath.charCodeAt(start) === 47) {
+    start += 1;
+  }
+  if (start === len) {
     throw new Error(`Invalid HTTPFS path: ${relPath}`);
   }
-  const stripped = relPath.replace(/^\/+/, '');
-  if (!stripped) {
-    throw new Error(`Invalid HTTPFS path: ${relPath}`);
-  }
-  const parts = stripped.split('/');
-  for (const part of parts) {
-    if (!part || part === '.' || part === '..') {
-      throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
+  let segStart = start;
+  for (let i = start; i < len; i += 1) {
+    const c = relPath.charCodeAt(i);
+    if (c === 92 || c === 0) {
+      throw new Error(`Invalid HTTPFS path: ${relPath}`);
+    }
+    if (c === 47) {
+      const segLen = i - segStart;
+      if (
+        segLen === 0 ||
+        (segLen === 1 && relPath.charCodeAt(segStart) === 46) ||
+        (segLen === 2 &&
+          relPath.charCodeAt(segStart) === 46 &&
+          relPath.charCodeAt(segStart + 1) === 46)
+      ) {
+        throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
+      }
+      segStart = i + 1;
     }
   }
-  return stripped;
+  const lastLen = len - segStart;
+  if (
+    lastLen === 0 ||
+    (lastLen === 1 && relPath.charCodeAt(segStart) === 46) ||
+    (lastLen === 2 &&
+      relPath.charCodeAt(segStart) === 46 &&
+      relPath.charCodeAt(segStart + 1) === 46)
+  ) {
+    throw new Error(`Invalid HTTPFS path segment in: ${relPath}`);
+  }
+  return start === 0 ? relPath : relPath.slice(start);
 }
 
 function toSafeUint64BigInt(value, label) {
@@ -1660,17 +1992,17 @@ function toSafeUint64BigInt(value, label) {
 }
 
 function toSafeNonNegNumber(value, label) {
-  if (typeof value === 'bigint') {
-    if (value < 0n || value > BigInt(Number.MAX_SAFE_INTEGER)) {
-      throw new RangeError(`${label} out of safe integer range`);
-    }
-    return Number(value);
-  }
   if (typeof value === 'number') {
     if (!Number.isFinite(value) || value < 0 || !Number.isInteger(value)) {
       throw new RangeError(`${label} must be a non-negative integer`);
     }
     return value;
+  }
+  if (typeof value === 'bigint') {
+    if (value < 0n || value > MAX_SAFE_INT_BIGINT) {
+      throw new RangeError(`${label} out of safe integer range`);
+    }
+    return Number(value);
   }
   throw new TypeError(`${label} must be a Number or BigInt`);
 }
@@ -1726,11 +2058,65 @@ function effectivePayloadCapacity(headerView, payloadByteLength) {
   return Math.min(configured, limit);
 }
 
-function decodeSabUtf8(payloadView, byteLength) {
-  // TextDecoder.decode rejects views backed by SharedArrayBuffer; copy into a local ArrayBuffer first.
-  const copy = new Uint8Array(byteLength);
-  copy.set(payloadView.subarray(0, byteLength));
-  return textDecoder.decode(copy);
+function decodeSabUtf8(payloadView, byteLength, scratchOwner = null) {
+  if (byteLength <= 0) {
+    return '';
+  }
+  // Pure-ASCII fast path: zero Uint8Array/subarray allocations and zero TextDecoder overhead.
+  let allAscii = true;
+  for (let i = 0; i < byteLength; i += 1) {
+    if (payloadView[i] >= 0x80) {
+      allAscii = false;
+      break;
+    }
+  }
+  if (allAscii) {
+    let out = '';
+    let i = 0;
+    const limit8 = byteLength - 7;
+    for (; i < limit8; i += 8) {
+      out += String.fromCharCode(
+        payloadView[i],
+        payloadView[i + 1],
+        payloadView[i + 2],
+        payloadView[i + 3],
+        payloadView[i + 4],
+        payloadView[i + 5],
+        payloadView[i + 6],
+        payloadView[i + 7],
+      );
+    }
+    for (; i < byteLength; i += 1) {
+      out += String.fromCharCode(payloadView[i]);
+    }
+    return out;
+  }
+
+  // Non-ASCII UTF-8 path: TextDecoder.decode rejects views backed by SharedArrayBuffer;
+  // copy into a reusable non-shared scratch buffer instead of allocating per request.
+  let scratch = scratchOwner ? scratchOwner._pathDecodeScratch : _modulePathDecodeScratch;
+  if (!scratch || scratch.byteLength < byteLength) {
+    const nextSize = Math.min(
+      HTTPFS_PAYLOAD_BYTES,
+      Math.max(HTTPFS_INITIAL_PATH_SCRATCH_BYTES, byteLength),
+    );
+    scratch = new Uint8Array(Math.max(nextSize, byteLength));
+    if (scratchOwner) {
+      scratchOwner._pathDecodeScratch = scratch;
+    } else {
+      _modulePathDecodeScratch = scratch;
+    }
+  }
+  if (byteLength <= 256) {
+    for (let i = 0; i < byteLength; i += 1) {
+      scratch[i] = payloadView[i];
+    }
+  } else {
+    scratch.set(payloadView.subarray(0, byteLength), 0);
+  }
+  return textDecoder.decode(
+    byteLength === scratch.byteLength ? scratch : scratch.subarray(0, byteLength),
+  );
 }
 
 function isThenable(value) {
@@ -1804,6 +2190,18 @@ class HttpfsMailboxHost {
         : backend && typeof backend.read === 'function'
           ? backend.read.bind(backend)
           : null;
+    this._customReadInto =
+      typeof options.readInto === 'function'
+        ? options.readInto
+        : backend && typeof backend.readInto === 'function'
+          ? backend.readInto.bind(backend)
+          : null;
+    this._customTryReadIntoSync =
+      typeof options.tryReadIntoSync === 'function'
+        ? options.tryReadIntoSync
+        : backend && typeof backend.tryReadIntoSync === 'function'
+          ? backend.tryReadIntoSync.bind(backend)
+          : null;
     this._customClose =
       typeof options.close === 'function'
         ? options.close
@@ -1817,10 +2215,10 @@ class HttpfsMailboxHost {
           ? backend.stat.bind(backend)
           : null;
 
-    this._shared =
-      options._sharedState && typeof options._sharedState === 'object'
-        ? options._sharedState
-        : createSharedMailboxHostState(options, false);
+    this._ownsShared = !(options._sharedState && typeof options._sharedState === 'object');
+    this._shared = this._ownsShared
+      ? createSharedMailboxHostState(options, false)
+      : options._sharedState;
     this._handles = this._shared.handles;
     this._stats = this._shared.stats;
     this._now = this._shared.now;
@@ -1842,15 +2240,60 @@ class HttpfsMailboxHost {
       rampMidThreshold: raCfg.rampMidThreshold,
       rampHighThreshold: raCfg.rampHighThreshold,
     };
+    this._pathDecodeScratch = null;
     this._inFlight = false;
     this._slotActive = false;
     this._hasPendingFinalize = false;
     this._reqStartMs = 0;
     this._reqHandleRec = null;
+    this._pendingReadRec = null;
+    this._pendingReadOffset = 0;
+    this._pendingReadReqLen = 0;
+    this._pendingReadProvisionalNext = 0;
     this._running = false;
     this._loopPromise = null;
     this._pollTimer = null;
     this._pollResolve = null;
+
+    // Pre-bound async continuations to eliminate per-request closure allocations.
+    this._onAsyncDone = () => {
+      this._finalizeTiming();
+      return true;
+    };
+    this._onAsyncErrOpenStat = () => {
+      this.completeResponse(-2, HttpfsStatus.Error);
+      this._finalizeTiming();
+      return true;
+    };
+    this._onAsyncErrReadClose = () => {
+      this.completeResponse(-5, HttpfsStatus.Error);
+      this._finalizeTiming();
+      return true;
+    };
+    this._onReadIntoComplete = (written) => {
+      const rec = this._pendingReadRec;
+      const offset = this._pendingReadOffset;
+      const reqLen = this._pendingReadReqLen;
+      const provisionalNextOffset = this._pendingReadProvisionalNext;
+      this._pendingReadRec = null;
+      if (typeof written === 'number' && Number.isFinite(written)) {
+        if (written < 0) {
+          this.completeResponse(Math.trunc(written), HttpfsStatus.Error);
+          return;
+        }
+        const n = written > reqLen ? reqLen : Math.trunc(written);
+        if (rec && n < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
+          rec.expectedNextOffset = offset + n;
+        }
+        this.completeResponse(n, HttpfsStatus.ResponseReady);
+        return;
+      }
+      if (written === undefined) {
+        this.completeResponse(-9, HttpfsStatus.Error);
+        return;
+      }
+      this.completeResponse(-5, HttpfsStatus.Error);
+    };
   }
 
   get payloadCapacity() {
@@ -2014,26 +2457,61 @@ class HttpfsMailboxHost {
     return this._manifest;
   }
 
-  _manifestFindEntry(cleanPath) {
+  _getManifestIndex() {
     const manifest = this._resolveManifest();
     if (!manifest || !Array.isArray(manifest.files)) {
-      return { known: null, entry: null };
+      return null;
     }
-    for (const entry of manifest.files) {
-      if (!entry || typeof entry.path !== 'string') continue;
+    const files = manifest.files;
+    const shared = this._shared;
+    if (
+      shared.manifestIndex !== null &&
+      shared.manifestIndexSource === manifest &&
+      shared.manifestIndexFiles === files &&
+      shared.manifestIndexLen === files.length
+    ) {
+      return shared.manifestIndex;
+    }
+    const index = new Map();
+    for (let i = 0; i < files.length; i += 1) {
+      const entry = files[i];
+      if (!entry || typeof entry.path !== 'string') {
+        continue;
+      }
       try {
-        if (normalizeRelPath(entry.path) === cleanPath) {
-          return { known: true, entry };
+        const normalized = normalizeRelPath(entry.path);
+        if (!index.has(normalized)) {
+          index.set(normalized, entry);
         }
       } catch {
         // Ignore malformed manifest entries.
       }
     }
+    shared.manifestIndex = index;
+    shared.manifestIndexSource = manifest;
+    shared.manifestIndexFiles = files;
+    shared.manifestIndexLen = files.length;
+    return index;
+  }
+
+  _manifestFindEntry(cleanPath) {
+    const index = this._getManifestIndex();
+    if (index === null) {
+      return { known: null, entry: null };
+    }
+    const entry = index.get(cleanPath);
+    if (entry !== undefined) {
+      return { known: true, entry };
+    }
     return { known: false, entry: null };
   }
 
   _manifestHasFile(cleanPath) {
-    return this._manifestFindEntry(cleanPath).known;
+    const index = this._getManifestIndex();
+    if (index === null) {
+      return null;
+    }
+    return index.has(cleanPath);
   }
 
   _finalizeTiming() {
@@ -2042,6 +2520,7 @@ class HttpfsMailboxHost {
     }
     this._hasPendingFinalize = false;
     this._inFlight = false;
+    this._pendingReadRec = null;
     if (this._slotActive) {
       this._slotActive = false;
       this._stats.activeLanes = Math.max(0, this._stats.activeLanes - 1);
@@ -2069,7 +2548,7 @@ class HttpfsMailboxHost {
     if (this._hasPendingFinalize) {
       this._finalizeTiming();
     }
-    this._headerView.setBigInt64(HttpfsOffsets.RESULT, BigInt(result), true);
+    writeInt64LE(this._headerView, HttpfsOffsets.RESULT, result);
     Atomics.store(this._statusView, 0, status);
     if (this._isShared) {
       // Wake all waiters on statusView[0] so the active lane owner wakes even when
@@ -2081,14 +2560,24 @@ class HttpfsMailboxHost {
   _finishOpenResult(handle, cleanPath) {
     if (typeof handle === 'number' && Number.isInteger(handle) && handle >= 0) {
       this._initHandleRecordOnOpen(handle, cleanPath);
-      this.completeResponse(BigInt(handle), HttpfsStatus.ResponseReady);
+      this.completeResponse(handle, HttpfsStatus.ResponseReady);
     } else {
       const errCode = typeof handle === 'number' && handle < 0 ? Math.trunc(handle) : -2;
-      this.completeResponse(BigInt(errCode), HttpfsStatus.Error);
+      this.completeResponse(errCode, HttpfsStatus.Error);
     }
   }
 
   _finishStatResult(res) {
+    if (typeof res === 'number') {
+      if (Number.isSafeInteger(res) && res >= 0) {
+        this.completeResponse(res, HttpfsStatus.ResponseReady);
+      } else if (Number.isFinite(res) && res < 0) {
+        this.completeResponse(Math.trunc(res), HttpfsStatus.Error);
+      } else {
+        this.completeResponse(-2, HttpfsStatus.Error);
+      }
+      return;
+    }
     if (typeof res === 'bigint') {
       if (res >= 0n) {
         this.completeResponse(res, HttpfsStatus.ResponseReady);
@@ -2097,57 +2586,89 @@ class HttpfsMailboxHost {
       }
       return;
     }
-    if (typeof res === 'number') {
-      if (Number.isSafeInteger(res) && res >= 0) {
-        this.completeResponse(BigInt(res), HttpfsStatus.ResponseReady);
-      } else if (Number.isFinite(res) && res < 0) {
-        this.completeResponse(BigInt(Math.trunc(res)), HttpfsStatus.Error);
-      } else {
-        this.completeResponse(-2n, HttpfsStatus.Error);
-      }
-      return;
-    }
     if (res && typeof res === 'object') {
       const sizeVal = res.size !== undefined ? res.size : res.fileSize;
+      if (typeof sizeVal === 'number' && Number.isSafeInteger(sizeVal) && sizeVal >= 0) {
+        this.completeResponse(sizeVal, HttpfsStatus.ResponseReady);
+        return;
+      }
       if (typeof sizeVal === 'bigint' && sizeVal >= 0n) {
         this.completeResponse(sizeVal, HttpfsStatus.ResponseReady);
         return;
       }
-      if (typeof sizeVal === 'number' && Number.isSafeInteger(sizeVal) && sizeVal >= 0) {
-        this.completeResponse(BigInt(sizeVal), HttpfsStatus.ResponseReady);
-        return;
-      }
     }
-    this.completeResponse(-2n, HttpfsStatus.Error);
+    this.completeResponse(-2, HttpfsStatus.Error);
   }
 
   _finishReadResult(res, reqLen) {
     const bytes = extractReadBytes(res);
     if (bytes === undefined) {
-      this.completeResponse(-9n, HttpfsStatus.Error);
+      this.completeResponse(-9, HttpfsStatus.Error);
       return;
     }
     if (bytes === null) {
-      this.completeResponse(-5n, HttpfsStatus.Error);
+      this.completeResponse(-5, HttpfsStatus.Error);
       return;
     }
     const toCopy = Math.min(bytes.byteLength, reqLen);
     if (toCopy > 0) {
-      this._payloadView.set(bytes.subarray(0, toCopy), 0);
+      copyBytesInto(bytes, 0, this._payloadView, 0, toCopy);
     }
-    this.completeResponse(BigInt(toCopy), HttpfsStatus.ResponseReady);
+    this.completeResponse(toCopy, HttpfsStatus.ResponseReady);
   }
 
   _finishCloseResult(res, handle) {
     if (res === false || (typeof res === 'number' && res < 0)) {
       const errCode = typeof res === 'number' && res < 0 ? Math.trunc(res) : -9;
-      this.completeResponse(BigInt(errCode), HttpfsStatus.Error);
+      this.completeResponse(errCode, HttpfsStatus.Error);
     } else {
       if (typeof handle === 'number' && handle >= 0) {
         this._markHandleClosed(handle);
       }
-      this.completeResponse(0n, HttpfsStatus.ResponseReady);
+      this.completeResponse(0, HttpfsStatus.ResponseReady);
     }
+  }
+
+  _tryCopyFromSingleBufferIntoPayload(buf, offset, reqLen) {
+    if (!buf || !(buf.bytes instanceof Uint8Array)) {
+      return -1;
+    }
+    const rel = offset - buf.startOffset;
+    if (rel < 0 || rel >= buf.bytes.byteLength) {
+      return -1;
+    }
+    const avail = buf.bytes.byteLength - rel;
+    let toCopy = -1;
+    if (avail >= reqLen) {
+      toCopy = reqLen;
+    } else if (buf.eof && avail > 0) {
+      toCopy = avail;
+    } else {
+      return -1;
+    }
+    if (toCopy > 0) {
+      copyBytesInto(buf.bytes, rel, this._payloadView, 0, toCopy);
+    }
+    return toCopy;
+  }
+
+  _tryCopyFromReadAheadBufferIntoPayload(rec, offset, reqLen) {
+    if (!rec) {
+      return -1;
+    }
+    const primary = this._tryCopyFromSingleBufferIntoPayload(rec.raBuffer, offset, reqLen);
+    if (primary >= 0) {
+      return primary;
+    }
+    if (rec.nextRaBuffer) {
+      const promoted = this._tryCopyFromSingleBufferIntoPayload(rec.nextRaBuffer, offset, reqLen);
+      if (promoted >= 0) {
+        rec.raBuffer = rec.nextRaBuffer;
+        rec.nextRaBuffer = null;
+        return promoted;
+      }
+    }
+    return -1;
   }
 
   _tryServeFromSingleBuffer(buf, offset, reqLen) {
@@ -2197,11 +2718,11 @@ class HttpfsMailboxHost {
   _finishReadWithTelemetry(res, expectedReqLen, isReadAheadHit, rec, offset, provisionalNextOffset) {
     const bytes = extractReadBytes(res);
     if (bytes === undefined) {
-      this.completeResponse(-9n, HttpfsStatus.Error);
+      this.completeResponse(-9, HttpfsStatus.Error);
       return;
     }
     if (bytes === null) {
-      this.completeResponse(-5n, HttpfsStatus.Error);
+      this.completeResponse(-5, HttpfsStatus.Error);
       return;
     }
     const toCopy = Math.min(bytes.byteLength, expectedReqLen);
@@ -2215,9 +2736,9 @@ class HttpfsMailboxHost {
       this._stats.readAheadBytesServed += toCopy;
     }
     if (toCopy > 0) {
-      this._payloadView.set(bytes.subarray(0, toCopy), 0);
+      copyBytesInto(bytes, 0, this._payloadView, 0, toCopy);
     }
-    this.completeResponse(BigInt(toCopy), HttpfsStatus.ResponseReady);
+    this.completeResponse(toCopy, HttpfsStatus.ResponseReady);
   }
 
   _maybeScheduleBackgroundReadAhead(rec, cache, handle, entryPath, offset, reqLen) {
@@ -2307,17 +2828,19 @@ class HttpfsMailboxHost {
 
   _handleOpen(lengthBig, cap) {
     if (lengthBig === 0n || lengthBig > BigInt(cap)) {
-      this.completeResponse(-22n, HttpfsStatus.Error);
+      this.completeResponse(-22, HttpfsStatus.Error);
       return;
     }
+    return this._handleOpenValidated(Number(lengthBig));
+  }
 
-    const pathLen = Number(lengthBig);
-    const rawPath = decodeSabUtf8(this._payloadView, pathLen);
+  _handleOpenValidated(pathLen) {
+    const rawPath = decodeSabUtf8(this._payloadView, pathLen, this);
     let cleanPath;
     try {
       cleanPath = normalizeRelPath(rawPath);
     } catch {
-      this.completeResponse(-22n, HttpfsStatus.Error);
+      this.completeResponse(-22, HttpfsStatus.Error);
       return;
     }
 
@@ -2334,14 +2857,20 @@ class HttpfsMailboxHost {
 
     const inManifest = this._manifestHasFile(cleanPath);
     if (inManifest === false) {
-      this.completeResponse(-2n, HttpfsStatus.Error);
+      this.completeResponse(-2, HttpfsStatus.Error);
       return;
     }
 
     const cache = this._resolveRangeCache();
     const chunkCache = !cache ? this._shared.chunkCache : null;
-    if ((!cache || typeof cache.read !== 'function') && !chunkCache) {
-      this.completeResponse(-19n, HttpfsStatus.Error);
+    const cacheReadable =
+      cache &&
+      (typeof cache.read === 'function' ||
+        typeof cache.readInto === 'function' ||
+        typeof cache.tryReadIntoSync === 'function' ||
+        typeof cache.readCachedRangeInto === 'function');
+    if (!cacheReadable && !chunkCache) {
+      this.completeResponse(-19, HttpfsStatus.Error);
       return;
     }
 
@@ -2356,10 +2885,10 @@ class HttpfsMailboxHost {
               this._shared.nextHandle += 1;
               this._handles.set(handle, { path: cleanPath, url });
               this._initHandleRecordOnOpen(handle, cleanPath);
-              this.completeResponse(BigInt(handle), HttpfsStatus.ResponseReady);
+              this.completeResponse(handle, HttpfsStatus.ResponseReady);
             },
             () => {
-              this.completeResponse(-2n, HttpfsStatus.Error);
+              this.completeResponse(-2, HttpfsStatus.Error);
             },
           );
         }
@@ -2369,11 +2898,11 @@ class HttpfsMailboxHost {
       this._shared.nextHandle += 1;
       this._handles.set(handle, { path: cleanPath, url });
       this._initHandleRecordOnOpen(handle, cleanPath);
-      this.completeResponse(BigInt(handle), HttpfsStatus.ResponseReady);
+      this.completeResponse(handle, HttpfsStatus.ResponseReady);
       return;
     }
 
-    if (inManifest === null && this._probeOnOpen) {
+    if (inManifest === null && this._probeOnOpen && typeof cache.read === 'function') {
       const probe = cache.read(cleanPath, 0, 1);
       if (isThenable(probe)) {
         return probe.then(
@@ -2382,10 +2911,10 @@ class HttpfsMailboxHost {
             this._shared.nextHandle += 1;
             this._handles.set(handle, { path: cleanPath });
             this._initHandleRecordOnOpen(handle, cleanPath);
-            this.completeResponse(BigInt(handle), HttpfsStatus.ResponseReady);
+            this.completeResponse(handle, HttpfsStatus.ResponseReady);
           },
           () => {
-            this.completeResponse(-2n, HttpfsStatus.Error);
+            this.completeResponse(-2, HttpfsStatus.Error);
           },
         );
       }
@@ -2395,46 +2924,67 @@ class HttpfsMailboxHost {
     this._shared.nextHandle += 1;
     this._handles.set(handle, { path: cleanPath });
     this._initHandleRecordOnOpen(handle, cleanPath);
-    this.completeResponse(BigInt(handle), HttpfsStatus.ResponseReady);
+    this.completeResponse(handle, HttpfsStatus.ResponseReady);
   }
 
   _handleRead(handle, offsetBig, lengthBig, cap) {
-    if (offsetBig > BigInt(Number.MAX_SAFE_INTEGER)) {
-      this.completeResponse(-22n, HttpfsStatus.Error);
+    if (offsetBig > MAX_SAFE_INT_BIGINT) {
+      this.completeResponse(-22, HttpfsStatus.Error);
       return;
     }
 
     const offset = Number(offsetBig);
     const reqLen = lengthBig > BigInt(cap) ? cap : Number(lengthBig);
+    return this._handleReadValidated(handle, offset, reqLen);
+  }
 
+  _handleReadValidated(handle, offset, reqLen) {
     let entryPath = null;
     let entryUrl = null;
+    let entryObj = null;
     let cache = null;
     let chunkCache = null;
-    if (!this._customRead) {
+    const hasCustomReader = Boolean(
+      this._customRead || this._customReadInto || this._customTryReadIntoSync,
+    );
+    if (!hasCustomReader) {
       const entry = this._handles.get(handle);
       if (!entry) {
-        this.completeResponse(-9n, HttpfsStatus.Error);
+        this.completeResponse(-9, HttpfsStatus.Error);
         return;
       }
+      entryObj = entry;
       entryPath = entry.path;
       entryUrl = entry.url || null;
       if (reqLen === 0) {
-        this.completeResponse(0n, HttpfsStatus.ResponseReady);
+        this.completeResponse(0, HttpfsStatus.ResponseReady);
         return;
       }
       cache = this._resolveRangeCache();
       chunkCache = !cache ? this._shared.chunkCache : null;
-      if ((!cache || typeof cache.read !== 'function') && !chunkCache) {
-        this.completeResponse(-19n, HttpfsStatus.Error);
+      const cacheReadable =
+        cache &&
+        (typeof cache.read === 'function' ||
+          typeof cache.readInto === 'function' ||
+          typeof cache.tryReadIntoSync === 'function' ||
+          typeof cache.readCachedRangeInto === 'function');
+      if (!cacheReadable && !chunkCache) {
+        this.completeResponse(-19, HttpfsStatus.Error);
         return;
       }
     } else if (reqLen === 0) {
-      this.completeResponse(0n, HttpfsStatus.ResponseReady);
+      this.completeResponse(0, HttpfsStatus.ResponseReady);
       return;
     }
 
-    const rec = this._getOrCreateHandleRecord(handle, isVideoReadAheadPath(entryPath));
+    let rec =
+      this._reqHandleRec !== null && this._reqHandleRec.handle === handle
+        ? this._reqHandleRec
+        : this._shared.handleRecords.get(handle);
+    if (!rec) {
+      rec = createHandleTelemetryRecord(handle, isVideoReadAheadPath(entryPath));
+      this._shared.handleRecords.set(handle, rec);
+    }
     const slotCount = this._shared.slotCount || 1;
     let wasExpected = false;
     if (rec.expectedNextOffset >= 0) {
@@ -2482,7 +3032,13 @@ class HttpfsMailboxHost {
 
     // Bounded in-worker LRU chunk cache + sequential read-ahead mode (no external RangeCache/custom read).
     if (chunkCache) {
-      const url = entryUrl || resolveHttpfsUrl(entryPath, this._shared.urlConfig);
+      let url = entryUrl;
+      if (!url) {
+        url = resolveHttpfsUrl(entryPath, this._shared.urlConfig);
+        if (entryObj) {
+          entryObj.url = url;
+        }
+      }
       if (typeof chunkCache.tryReadIntoSync === 'function') {
         const syncWritten = chunkCache.tryReadIntoSync(
           url,
@@ -2496,7 +3052,7 @@ class HttpfsMailboxHost {
           if (syncWritten < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
             rec.expectedNextOffset = offset + syncWritten;
           }
-          this.completeResponse(BigInt(syncWritten), HttpfsStatus.ResponseReady);
+          this.completeResponse(syncWritten, HttpfsStatus.ResponseReady);
           return;
         }
       } else {
@@ -2514,22 +3070,101 @@ class HttpfsMailboxHost {
         }
       }
       if (typeof chunkCache.readInto === 'function') {
+        this._pendingReadRec = rec;
+        this._pendingReadOffset = offset;
+        this._pendingReadReqLen = reqLen;
+        this._pendingReadProvisionalNext = provisionalNextOffset;
         return chunkCache
           .readInto(url, offset, reqLen, this._payloadView, 0, this._laneReadOptions)
-          .then((written) => {
-            if (written < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
-              rec.expectedNextOffset = offset + written;
-            }
-            this.completeResponse(BigInt(written), HttpfsStatus.ResponseReady);
-          });
+          .then(this._onReadIntoComplete);
       }
       return chunkCache.read(url, offset, reqLen, this._laneReadOptions).then((resolved) => {
         this._finishReadWithTelemetry(resolved, reqLen, false, rec, offset, provisionalNextOffset);
       });
     }
 
-    // Preserve exact legacy direct pass-through when host-side read-ahead buffering is disabled.
+    // Preserve exact legacy direct pass-through when host-side read-ahead buffering is disabled,
+    // preferring zero-copy tryReadIntoSync / readCachedRangeInto / readInto when supported.
     if (!raCfg.enabled) {
+      if (hasCustomReader) {
+        if (this._customTryReadIntoSync) {
+          const syncWritten = this._customTryReadIntoSync(
+            handle,
+            offset,
+            reqLen,
+            this._payloadView,
+            0,
+          );
+          if (typeof syncWritten === 'number' && syncWritten >= 0) {
+            const n = syncWritten > reqLen ? reqLen : Math.trunc(syncWritten);
+            if (n < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
+              rec.expectedNextOffset = offset + n;
+            }
+            this.completeResponse(n, HttpfsStatus.ResponseReady);
+            return;
+          }
+          if (!this._customReadInto && !this._customRead) {
+            const errCode = typeof syncWritten === 'number' && syncWritten < 0 ? Math.trunc(syncWritten) : -5;
+            this.completeResponse(errCode, HttpfsStatus.Error);
+            return;
+          }
+        }
+        if (this._customReadInto) {
+          const resInto = this._customReadInto(handle, offset, reqLen, this._payloadView, 0);
+          if (isThenable(resInto)) {
+            this._pendingReadRec = rec;
+            this._pendingReadOffset = offset;
+            this._pendingReadReqLen = reqLen;
+            this._pendingReadProvisionalNext = provisionalNextOffset;
+            return resInto.then(this._onReadIntoComplete);
+          }
+          this._pendingReadRec = rec;
+          this._pendingReadOffset = offset;
+          this._pendingReadReqLen = reqLen;
+          this._pendingReadProvisionalNext = provisionalNextOffset;
+          this._onReadIntoComplete(resInto);
+          return;
+        }
+      } else if (cache) {
+        if (typeof cache.tryReadIntoSync === 'function') {
+          const syncWritten = cache.tryReadIntoSync(entryPath, offset, reqLen, this._payloadView, 0);
+          if (typeof syncWritten === 'number' && syncWritten >= 0) {
+            const n = syncWritten > reqLen ? reqLen : Math.trunc(syncWritten);
+            if (n < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
+              rec.expectedNextOffset = offset + n;
+            }
+            this.completeResponse(n, HttpfsStatus.ResponseReady);
+            return;
+          }
+        } else if (typeof cache.readCachedRangeInto === 'function') {
+          const syncWritten = cache.readCachedRangeInto(entryPath, offset, reqLen, this._payloadView);
+          if (typeof syncWritten === 'number' && syncWritten >= 0) {
+            const n = syncWritten > reqLen ? reqLen : Math.trunc(syncWritten);
+            if (n < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
+              rec.expectedNextOffset = offset + n;
+            }
+            this.completeResponse(n, HttpfsStatus.ResponseReady);
+            return;
+          }
+        }
+        if (typeof cache.readInto === 'function') {
+          const resInto = cache.readInto(entryPath, offset, reqLen, this._payloadView, 0);
+          if (isThenable(resInto)) {
+            this._pendingReadRec = rec;
+            this._pendingReadOffset = offset;
+            this._pendingReadReqLen = reqLen;
+            this._pendingReadProvisionalNext = provisionalNextOffset;
+            return resInto.then(this._onReadIntoComplete);
+          }
+          this._pendingReadRec = rec;
+          this._pendingReadOffset = offset;
+          this._pendingReadReqLen = reqLen;
+          this._pendingReadProvisionalNext = provisionalNextOffset;
+          this._onReadIntoComplete(resInto);
+          return;
+        }
+      }
+
       const res = this._invokeBackendRead(cache, handle, entryPath, offset, reqLen);
       if (isThenable(res)) {
         return res.then((resolved) => {
@@ -2547,10 +3182,19 @@ class HttpfsMailboxHost {
       return;
     }
 
-    // 1. Synchronous hit from this handle's adaptive read-ahead window buffer.
-    const raHit = this._tryServeFromReadAheadBuffer(rec, offset, reqLen);
-    if (raHit !== null) {
-      this._finishReadWithTelemetry(raHit, reqLen, true, rec, offset, provisionalNextOffset);
+    // 1. Synchronous zero-alloc hit from this handle's adaptive read-ahead window buffer.
+    const raCopied = this._tryCopyFromReadAheadBufferIntoPayload(rec, offset, reqLen);
+    if (raCopied >= 0) {
+      if (raCopied < reqLen && rec.expectedNextOffset === provisionalNextOffset) {
+        rec.expectedNextOffset = offset + raCopied;
+      }
+      if (raCopied > 0) {
+        rec.readAheadHits += 1;
+        rec.readAheadBytesServed += raCopied;
+        this._stats.readAheadHits += 1;
+        this._stats.readAheadBytesServed += raCopied;
+      }
+      this.completeResponse(raCopied, HttpfsStatus.ResponseReady);
       if (wasExpected && raCfg.backgroundPrefetch) {
         this._maybeScheduleBackgroundReadAhead(rec, cache, handle, entryPath, offset, reqLen);
       }
@@ -2566,14 +3210,14 @@ class HttpfsMailboxHost {
           if (rel >= 0 && rel + reqLen <= bufBytes.byteLength) {
             rec.coalescedSlotReads += 1;
             this._stats.coalescedSlotReads += 1;
-            this._finishReadWithTelemetry(
-              bufBytes.subarray(rel, rel + reqLen),
-              reqLen,
-              true,
-              rec,
-              offset,
-              provisionalNextOffset,
-            );
+            if (reqLen > 0) {
+              copyBytesInto(bufBytes, rel, this._payloadView, 0, reqLen);
+              rec.readAheadHits += 1;
+              rec.readAheadBytesServed += reqLen;
+              this._stats.readAheadHits += 1;
+              this._stats.readAheadBytesServed += reqLen;
+            }
+            this.completeResponse(reqLen, HttpfsStatus.ResponseReady);
             return;
           }
         }
@@ -2698,25 +3342,27 @@ class HttpfsMailboxHost {
 
     if (this._handles.delete(handle)) {
       this._markHandleClosed(handle);
-      this.completeResponse(0n, HttpfsStatus.ResponseReady);
+      this.completeResponse(0, HttpfsStatus.ResponseReady);
     } else {
-      this.completeResponse(-9n, HttpfsStatus.Error);
+      this.completeResponse(-9, HttpfsStatus.Error);
     }
   }
 
   _handleStat(lengthBig, cap) {
     if (lengthBig === 0n || lengthBig > BigInt(cap)) {
-      this.completeResponse(-22n, HttpfsStatus.Error);
+      this.completeResponse(-22, HttpfsStatus.Error);
       return;
     }
+    return this._handleStatValidated(Number(lengthBig));
+  }
 
-    const pathLen = Number(lengthBig);
-    const rawPath = decodeSabUtf8(this._payloadView, pathLen);
+  _handleStatValidated(pathLen) {
+    const rawPath = decodeSabUtf8(this._payloadView, pathLen, this);
     let cleanPath;
     try {
       cleanPath = normalizeRelPath(rawPath);
     } catch {
-      this.completeResponse(-22n, HttpfsStatus.Error);
+      this.completeResponse(-22, HttpfsStatus.Error);
       return;
     }
 
@@ -2731,19 +3377,17 @@ class HttpfsMailboxHost {
       return;
     }
 
-    const manifestLookup = this._manifestFindEntry(cleanPath);
-    if (manifestLookup.known === false) {
-      this.completeResponse(-2n, HttpfsStatus.Error);
-      return;
-    }
-    if (
-      manifestLookup.known === true &&
-      manifestLookup.entry &&
-      Number.isSafeInteger(manifestLookup.entry.size) &&
-      manifestLookup.entry.size >= 0
-    ) {
-      this.completeResponse(BigInt(manifestLookup.entry.size), HttpfsStatus.ResponseReady);
-      return;
+    const manifestIndex = this._getManifestIndex();
+    if (manifestIndex !== null) {
+      const entry = manifestIndex.get(cleanPath);
+      if (entry === undefined) {
+        this.completeResponse(-2, HttpfsStatus.Error);
+        return;
+      }
+      if (Number.isSafeInteger(entry.size) && entry.size >= 0) {
+        this.completeResponse(entry.size, HttpfsStatus.ResponseReady);
+        return;
+      }
     }
 
     const cache = this._resolveRangeCache();
@@ -2752,7 +3396,7 @@ class HttpfsMailboxHost {
       const url = resolveHttpfsUrl(cleanPath, this._shared.urlConfig);
       const known = chunkCache.getKnownSize(url);
       if (Number.isSafeInteger(known) && known >= 0) {
-        this.completeResponse(BigInt(known), HttpfsStatus.ResponseReady);
+        this.completeResponse(known, HttpfsStatus.ResponseReady);
         return;
       }
       if (typeof chunkCache.probe === 'function') {
@@ -2762,13 +3406,13 @@ class HttpfsMailboxHost {
             () => {
               const probedSize = chunkCache.getKnownSize(url);
               if (Number.isSafeInteger(probedSize) && probedSize >= 0) {
-                this.completeResponse(BigInt(probedSize), HttpfsStatus.ResponseReady);
+                this.completeResponse(probedSize, HttpfsStatus.ResponseReady);
               } else {
-                this.completeResponse(-38n, HttpfsStatus.Error);
+                this.completeResponse(-38, HttpfsStatus.Error);
               }
             },
             () => {
-              this.completeResponse(-2n, HttpfsStatus.Error);
+              this.completeResponse(-2, HttpfsStatus.Error);
             },
           );
         }
@@ -2786,7 +3430,7 @@ class HttpfsMailboxHost {
       return;
     }
 
-    this.completeResponse(-38n, HttpfsStatus.Error);
+    this.completeResponse(-38, HttpfsStatus.Error);
   }
 
   _dispatchOnce() {
@@ -2802,11 +3446,10 @@ class HttpfsMailboxHost {
     this._slotActive = true;
     this._stats.requests += 1;
     this._slotRequests += 1;
-    const op = this._headerView.getUint32(HttpfsOffsets.OP, true);
-    const handle = this._headerView.getInt32(HttpfsOffsets.HANDLE, true);
-    const offsetBig = this._headerView.getBigUint64(HttpfsOffsets.OFFSET, true);
-    const lengthBig = this._headerView.getBigUint64(HttpfsOffsets.LENGTH, true);
-    const cap = this.payloadCapacity;
+    const header = this._headerView;
+    const op = header.getUint32(HttpfsOffsets.OP, true);
+    const handle = header.getInt32(HttpfsOffsets.HANDLE, true);
+    const cap = effectivePayloadCapacity(header, this._payloadView.byteLength);
 
     const startMs = this._now();
     const trackHandle = (op === HttpfsOp.Read || op === HttpfsOp.Close) && handle >= 0 ? handle : null;
@@ -2833,19 +3476,57 @@ class HttpfsMailboxHost {
 
     let pending;
     try {
-      if (op === HttpfsOp.Open) {
-        pending = this._handleOpen(lengthBig, cap);
-      } else if (op === HttpfsOp.Read) {
-        pending = this._handleRead(handle, offsetBig, lengthBig, cap);
+      if (op === HttpfsOp.Read) {
+        if (this._handleRead === HttpfsMailboxHost.prototype._handleRead) {
+          const offsetLo = header.getUint32(HttpfsOffsets.OFFSET, true);
+          const offsetHi = header.getUint32(HttpfsOffsets.OFFSET + 4, true);
+          if (offsetHi > MAX_SAFE_UINT32_HI) {
+            this.completeResponse(-22, HttpfsStatus.Error);
+          } else {
+            const lengthLo = header.getUint32(HttpfsOffsets.LENGTH, true);
+            const lengthHi = header.getUint32(HttpfsOffsets.LENGTH + 4, true);
+            const offset = offsetHi === 0 ? offsetLo : offsetHi * TWO_POW_32 + offsetLo;
+            const reqLen = lengthHi !== 0 || lengthLo > cap ? cap : lengthLo;
+            pending = this._handleReadValidated(handle, offset, reqLen);
+          }
+        } else {
+          const offsetBig = header.getBigUint64(HttpfsOffsets.OFFSET, true);
+          const lengthBig = header.getBigUint64(HttpfsOffsets.LENGTH, true);
+          pending = this._handleRead(handle, offsetBig, lengthBig, cap);
+        }
+      } else if (op === HttpfsOp.Open) {
+        if (this._handleOpen === HttpfsMailboxHost.prototype._handleOpen) {
+          const lengthLo = header.getUint32(HttpfsOffsets.LENGTH, true);
+          const lengthHi = header.getUint32(HttpfsOffsets.LENGTH + 4, true);
+          if ((lengthHi === 0 && lengthLo === 0) || lengthHi !== 0 || lengthLo > cap) {
+            this.completeResponse(-22, HttpfsStatus.Error);
+          } else {
+            pending = this._handleOpenValidated(lengthLo);
+          }
+        } else {
+          const lengthBig = header.getBigUint64(HttpfsOffsets.LENGTH, true);
+          pending = this._handleOpen(lengthBig, cap);
+        }
       } else if (op === HttpfsOp.Close) {
         pending = this._handleClose(handle);
       } else if (op === HttpfsOp.Stat) {
-        pending = this._handleStat(lengthBig, cap);
+        if (this._handleStat === HttpfsMailboxHost.prototype._handleStat) {
+          const lengthLo = header.getUint32(HttpfsOffsets.LENGTH, true);
+          const lengthHi = header.getUint32(HttpfsOffsets.LENGTH + 4, true);
+          if ((lengthHi === 0 && lengthLo === 0) || lengthHi !== 0 || lengthLo > cap) {
+            this.completeResponse(-22, HttpfsStatus.Error);
+          } else {
+            pending = this._handleStatValidated(lengthLo);
+          }
+        } else {
+          const lengthBig = header.getBigUint64(HttpfsOffsets.LENGTH, true);
+          pending = this._handleStat(lengthBig, cap);
+        }
       } else {
-        this.completeResponse(-1n, HttpfsStatus.Error);
+        this.completeResponse(-1, HttpfsStatus.Error);
       }
     } catch {
-      const errCode = op === HttpfsOp.Open || op === HttpfsOp.Stat ? -2n : -5n;
+      const errCode = op === HttpfsOp.Open || op === HttpfsOp.Stat ? -2 : -5;
       this.completeResponse(errCode, HttpfsStatus.Error);
       this._finalizeTiming();
       this._stats.syncFastPathHits += 1;
@@ -2857,16 +3538,10 @@ class HttpfsMailboxHost {
       this._stats.asyncPathHits += 1;
       this._slotAsyncPathHits += 1;
       return pending.then(
-        () => {
-          this._finalizeTiming();
-          return true;
-        },
-        () => {
-          const errCode = op === HttpfsOp.Open || op === HttpfsOp.Stat ? -2n : -5n;
-          this.completeResponse(errCode, HttpfsStatus.Error);
-          this._finalizeTiming();
-          return true;
-        },
+        this._onAsyncDone,
+        op === HttpfsOp.Open || op === HttpfsOp.Stat
+          ? this._onAsyncErrOpenStat
+          : this._onAsyncErrReadClose,
       );
     }
 
@@ -2904,59 +3579,66 @@ class HttpfsMailboxHost {
       return this._loopPromise;
     }
     this._running = true;
-    this._loopPromise = (async () => {
+    const loop = (async () => {
       let syncBurst = 0;
       const isPool = this._shared.slotCount > 1;
       const syncBurstLimit = isPool ? 16 : 128;
       const syncSpinLimit = isPool
         ? HTTPFS_HOST_SYNC_SPIN_POOL_ITERS
         : HTTPFS_HOST_SYNC_SPIN_SINGLE_ITERS;
-      while (this._running) {
-        const status = Atomics.load(this._statusView, 0);
-        if (status === HttpfsStatus.Shutdown) {
-          break;
-        }
-        if (status === HttpfsStatus.RequestReady) {
-          const dispatched = this._dispatchOnce();
-          if (isThenable(dispatched)) {
+      try {
+        while (this._running) {
+          const status = Atomics.load(this._statusView, 0);
+          if (status === HttpfsStatus.Shutdown) {
+            break;
+          }
+          if (status === HttpfsStatus.RequestReady) {
+            const dispatched = this._dispatchOnce();
+            if (isThenable(dispatched)) {
+              syncBurst = 0;
+              await dispatched;
+            } else {
+              syncBurst += 1;
+              if (syncBurst >= syncBurstLimit) {
+                syncBurst = 0;
+                await Promise.resolve();
+              } else if (this._running) {
+                // Brief bounded spin to catch back-to-back synchronous client chunks without
+                // allocating an Atomics.waitAsync Promise or forcing an event-loop turn.
+                for (let s = 0; s < syncSpinLimit; s += 1) {
+                  const nextStatus = Atomics.load(this._statusView, 0);
+                  if (
+                    nextStatus === HttpfsStatus.RequestReady ||
+                    nextStatus === HttpfsStatus.Shutdown
+                  ) {
+                    break;
+                  }
+                }
+              }
+            }
+            continue;
+          }
+          const waitResult = this._waitForChange(status);
+          if (isThenable(waitResult)) {
             syncBurst = 0;
-            await dispatched;
+            await waitResult;
           } else {
             syncBurst += 1;
             if (syncBurst >= syncBurstLimit) {
               syncBurst = 0;
               await Promise.resolve();
-            } else if (this._running) {
-              // Brief bounded spin to catch back-to-back synchronous client chunks without
-              // allocating an Atomics.waitAsync Promise or forcing an event-loop turn.
-              for (let s = 0; s < syncSpinLimit; s += 1) {
-                const nextStatus = Atomics.load(this._statusView, 0);
-                if (
-                  nextStatus === HttpfsStatus.RequestReady ||
-                  nextStatus === HttpfsStatus.Shutdown
-                ) {
-                  break;
-                }
-              }
             }
           }
-          continue;
         }
-        const waitResult = this._waitForChange(status);
-        if (isThenable(waitResult)) {
-          syncBurst = 0;
-          await waitResult;
-        } else {
-          syncBurst += 1;
-          if (syncBurst >= syncBurstLimit) {
-            syncBurst = 0;
-            await Promise.resolve();
-          }
+      } finally {
+        this._running = false;
+        if (this._loopPromise === loop) {
+          this._loopPromise = null;
         }
       }
-      this._running = false;
     })();
-    return this._loopPromise;
+    this._loopPromise = loop;
+    return loop;
   }
 
   shutdown() {
@@ -2978,7 +3660,42 @@ class HttpfsMailboxHost {
       fn('stopped');
     }
     this.shutdown();
-    return this._loopPromise || Promise.resolve();
+    const pending = this._loopPromise;
+    this._pathDecodeScratch = null;
+    this._pendingReadRec = null;
+    return pending || Promise.resolve();
+  }
+
+  destroy() {
+    const stopPromise = this.stop();
+    this._reqHandleRec = null;
+    this._pendingReadRec = null;
+    this._pathDecodeScratch = null;
+    this._inFlight = false;
+    this._slotActive = false;
+    this._hasPendingFinalize = false;
+    if (this._ownsShared && this._shared) {
+      for (const rec of this._shared.handleRecords.values()) {
+        rec.raBuffer = null;
+        rec.nextRaBuffer = null;
+        rec.inFlightReadAhead = null;
+      }
+      this._shared.handles.clear();
+      this._shared.handleRecords.clear();
+      this._shared.closedOrder.length = 0;
+      this._shared.manifestIndex = null;
+      this._shared.manifestIndexSource = null;
+      this._shared.manifestIndexFiles = null;
+      this._shared.manifestIndexLen = -1;
+      if (this._shared.ownsChunkCache && this._shared.chunkCache) {
+        if (typeof this._shared.chunkCache.destroy === 'function') {
+          this._shared.chunkCache.destroy();
+        } else if (typeof this._shared.chunkCache.clear === 'function') {
+          this._shared.chunkCache.clear({ clearFileSizes: true });
+        }
+      }
+    }
+    return stopPromise;
   }
 }
 
@@ -3003,6 +3720,14 @@ class HttpfsMailboxClient {
       typeof options.timeoutMs === 'number' && options.timeoutMs > 0
         ? options.timeoutMs
         : 30000;
+    // Pre-allocated per-lane scratch & bounded view caches for zero-alloc request hot paths.
+    this._rtResult = { status: HttpfsStatus.Idle, result: 0n };
+    this._lastStatus = HttpfsStatus.Idle;
+    this._lastResultNum = 0;
+    this._encodeScratch = null;
+    this._lastSubarrayLen = -1;
+    this._lastSubarrayView = null;
+    this._payloadViewCache = null;
   }
 
   setResponder(responder) {
@@ -3011,6 +3736,17 @@ class HttpfsMailboxClient {
 
   get payloadCapacity() {
     return effectivePayloadCapacity(this._headerView, this._payloadView.byteLength);
+  }
+
+  destroy() {
+    this._responder = null;
+    this._encodeScratch = null;
+    this._lastSubarrayLen = -1;
+    this._lastSubarrayView = null;
+    if (this._payloadViewCache !== null) {
+      this._payloadViewCache.clear();
+      this._payloadViewCache = null;
+    }
   }
 
   static shutdownWaiter(sab) {
@@ -3181,9 +3917,11 @@ class HttpfsMailboxClient {
     }
   }
 
-  _executeRoundtripSync() {
+  _runRoundtripSyncCore() {
     if (!this._publishRequestReady()) {
-      return { status: HttpfsStatus.Shutdown, result: -1n };
+      this._lastStatus = HttpfsStatus.Shutdown;
+      this._lastResultNum = -1;
+      return;
     }
 
     if (this._responder) {
@@ -3193,12 +3931,13 @@ class HttpfsMailboxClient {
     let cur = this._isShared ? Atomics.load(this._statusView, 0) : this._statusView[0];
     if (!this._isShared) {
       if (cur === HttpfsStatus.RequestReady) {
-        return { status: HttpfsStatus.Error, result: -110n };
+        this._lastStatus = HttpfsStatus.Error;
+        this._lastResultNum = -110;
+        return;
       }
-      return {
-        status: cur,
-        result: this._headerView.getBigInt64(HttpfsOffsets.RESULT, true),
-      };
+      this._lastStatus = cur;
+      this._lastResultNum = readInt64ResultNum(this._headerView, HttpfsOffsets.RESULT);
+      return;
     }
 
     if (cur === HttpfsStatus.RequestReady && !this._responder) {
@@ -3219,19 +3958,34 @@ class HttpfsMailboxClient {
       );
       cur = Atomics.load(this._statusView, 0);
       if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
-        return { status: HttpfsStatus.Error, result: -110n };
+        this._lastStatus = HttpfsStatus.Error;
+        this._lastResultNum = -110;
+        return;
       }
     }
 
-    return {
-      status: cur,
-      result: this._headerView.getBigInt64(HttpfsOffsets.RESULT, true),
-    };
+    this._lastStatus = cur;
+    this._lastResultNum = readInt64ResultNum(this._headerView, HttpfsOffsets.RESULT);
   }
 
-  async _executeRoundtripAsync() {
+  _executeRoundtripSync() {
+    this._runRoundtripSyncCore();
+    const out = this._rtResult;
+    out.status = this._lastStatus;
+    out.result =
+      this._lastStatus === HttpfsStatus.Shutdown
+        ? -1n
+        : this._lastStatus === HttpfsStatus.Error && this._lastResultNum === -110
+          ? -110n
+          : this._headerView.getBigInt64(HttpfsOffsets.RESULT, true);
+    return out;
+  }
+
+  async _runRoundtripAsyncCore() {
     if (!this._publishRequestReady()) {
-      return { status: HttpfsStatus.Shutdown, result: -1n };
+      this._lastStatus = HttpfsStatus.Shutdown;
+      this._lastResultNum = -1;
+      return;
     }
 
     if (this._responder) {
@@ -3241,12 +3995,13 @@ class HttpfsMailboxClient {
     let cur = this._isShared ? Atomics.load(this._statusView, 0) : this._statusView[0];
     if (!this._isShared) {
       if (cur === HttpfsStatus.RequestReady) {
-        return { status: HttpfsStatus.Error, result: -110n };
+        this._lastStatus = HttpfsStatus.Error;
+        this._lastResultNum = -110;
+        return;
       }
-      return {
-        status: cur,
-        result: this._headerView.getBigInt64(HttpfsOffsets.RESULT, true),
-      };
+      this._lastStatus = cur;
+      this._lastResultNum = readInt64ResultNum(this._headerView, HttpfsOffsets.RESULT);
+      return;
     }
 
     while (cur === HttpfsStatus.RequestReady) {
@@ -3260,7 +4015,9 @@ class HttpfsMailboxClient {
         const waitResult = waitObj.async ? await waitObj.value : waitObj.value;
         cur = Atomics.load(this._statusView, 0);
         if (waitResult === 'timed-out' && cur === HttpfsStatus.RequestReady) {
-          return { status: HttpfsStatus.Error, result: -110n };
+          this._lastStatus = HttpfsStatus.Error;
+          this._lastResultNum = -110;
+          return;
         }
       } else {
         await new Promise((r) => setTimeout(r, 1));
@@ -3268,27 +4025,124 @@ class HttpfsMailboxClient {
       }
     }
 
-    return {
-      status: cur,
-      result: this._headerView.getBigInt64(HttpfsOffsets.RESULT, true),
-    };
+    this._lastStatus = cur;
+    this._lastResultNum = readInt64ResultNum(this._headerView, HttpfsOffsets.RESULT);
+  }
+
+  async _executeRoundtripAsync() {
+    await this._runRoundtripAsyncCore();
+    const out = this._rtResult;
+    out.status = this._lastStatus;
+    out.result =
+      this._lastStatus === HttpfsStatus.Shutdown
+        ? -1n
+        : this._lastStatus === HttpfsStatus.Error && this._lastResultNum === -110
+          ? -110n
+          : this._headerView.getBigInt64(HttpfsOffsets.RESULT, true);
+    return out;
+  }
+
+  _copyPayloadToDst(got, dst, outCursor) {
+    if (got <= 0) {
+      return;
+    }
+    const payload = this._payloadView;
+    if (got === payload.byteLength) {
+      dst.set(payload, outCursor);
+      return;
+    }
+    if (got <= 64) {
+      for (let i = 0; i < got; i += 1) {
+        dst[outCursor + i] = payload[i];
+      }
+      return;
+    }
+    if (this._lastSubarrayLen === got && this._lastSubarrayView !== null) {
+      dst.set(this._lastSubarrayView, outCursor);
+      return;
+    }
+    let cache = this._payloadViewCache;
+    if (cache === null) {
+      cache = new Map();
+      this._payloadViewCache = cache;
+    }
+    let view = cache.get(got);
+    if (view === undefined) {
+      view = payload.subarray(0, got);
+      setBoundedMapEntry(cache, got, view, HTTPFS_CLIENT_VIEW_CACHE_MAX);
+    }
+    this._lastSubarrayLen = got;
+    this._lastSubarrayView = view;
+    dst.set(view, outCursor);
+  }
+
+  _writePathPayload(op, relPath, measuredBytes) {
+    const header = this._headerView;
+    const payload = this._payloadView;
+    let byteLen;
+    if (measuredBytes > 0) {
+      // Pure-ASCII fast path: write directly into SAB payload with zero temporary allocations.
+      byteLen = measuredBytes;
+      for (let i = 0; i < byteLen; i += 1) {
+        payload[i] = relPath.charCodeAt(i);
+      }
+    } else {
+      // Non-ASCII UTF-8 path: encode into reusable non-shared scratch buffer (SAB-safe).
+      byteLen = -measuredBytes;
+      let scratch = this._encodeScratch;
+      if (!scratch || scratch.byteLength < byteLen) {
+        const nextSize = Math.min(
+          HTTPFS_PAYLOAD_BYTES,
+          Math.max(HTTPFS_INITIAL_PATH_SCRATCH_BYTES, byteLen),
+        );
+        scratch = new Uint8Array(Math.max(nextSize, byteLen));
+        this._encodeScratch = scratch;
+      }
+      const enc = textEncoder.encodeInto(relPath, scratch);
+      byteLen = enc.written;
+      if (byteLen <= 256) {
+        for (let i = 0; i < byteLen; i += 1) {
+          payload[i] = scratch[i];
+        }
+      } else if (byteLen === scratch.byteLength) {
+        payload.set(scratch, 0);
+      } else {
+        payload.set(scratch.subarray(0, byteLen), 0);
+      }
+    }
+    header.setUint32(HttpfsOffsets.OP, op, true);
+    header.setInt32(HttpfsOffsets.HANDLE, -1, true);
+    header.setUint32(HttpfsOffsets.OFFSET, 0, true);
+    header.setUint32(HttpfsOffsets.OFFSET + 4, 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH, byteLen >>> 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+    header.setInt32(HttpfsOffsets.RESULT, -1, true);
+    header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
   }
 
   _writeOpenRequest(encoded) {
-    this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Open, true);
-    this._headerView.setInt32(HttpfsOffsets.HANDLE, -1, true);
-    this._headerView.setBigUint64(HttpfsOffsets.OFFSET, 0n, true);
-    this._headerView.setBigUint64(HttpfsOffsets.LENGTH, BigInt(encoded.byteLength), true);
-    this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+    const header = this._headerView;
+    header.setUint32(HttpfsOffsets.OP, HttpfsOp.Open, true);
+    header.setInt32(HttpfsOffsets.HANDLE, -1, true);
+    header.setUint32(HttpfsOffsets.OFFSET, 0, true);
+    header.setUint32(HttpfsOffsets.OFFSET + 4, 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH, encoded.byteLength >>> 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+    header.setInt32(HttpfsOffsets.RESULT, -1, true);
+    header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
     this._payloadView.set(encoded, 0);
   }
 
   _writeStatRequest(encoded) {
-    this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Stat, true);
-    this._headerView.setInt32(HttpfsOffsets.HANDLE, -1, true);
-    this._headerView.setBigUint64(HttpfsOffsets.OFFSET, 0n, true);
-    this._headerView.setBigUint64(HttpfsOffsets.LENGTH, BigInt(encoded.byteLength), true);
-    this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+    const header = this._headerView;
+    header.setUint32(HttpfsOffsets.OP, HttpfsOp.Stat, true);
+    header.setInt32(HttpfsOffsets.HANDLE, -1, true);
+    header.setUint32(HttpfsOffsets.OFFSET, 0, true);
+    header.setUint32(HttpfsOffsets.OFFSET + 4, 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH, encoded.byteLength >>> 0, true);
+    header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+    header.setInt32(HttpfsOffsets.RESULT, -1, true);
+    header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
     this._payloadView.set(encoded, 0);
   }
 
@@ -3296,12 +4150,16 @@ class HttpfsMailboxClient {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return false;
     }
-    const encoded = textEncoder.encode(relPath);
     const cap = this.payloadCapacity;
-    if (encoded.byteLength === 0 || encoded.byteLength > cap) {
+    if (relPath.length > cap) {
       return false;
     }
-    this._writeOpenRequest(encoded);
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > cap) {
+      return false;
+    }
+    this._writePathPayload(HttpfsOp.Open, relPath, measured);
     return true;
   }
 
@@ -3309,8 +4167,13 @@ class HttpfsMailboxClient {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
-    const encoded = textEncoder.encode(relPath);
-    if (encoded.byteLength === 0 || encoded.byteLength > this.payloadCapacity) {
+    const cap = this.payloadCapacity;
+    if (relPath.length > cap) {
+      return -1;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > cap) {
       return -1;
     }
     if (!this._acquireLaneSync()) {
@@ -3318,13 +4181,15 @@ class HttpfsMailboxClient {
     }
     let lastStatus = HttpfsStatus.Claimed;
     try {
-      this._writeOpenRequest(encoded);
-      const { status, result } = this._executeRoundtripSync();
+      this._writePathPayload(HttpfsOp.Open, relPath, measured);
+      this._runRoundtripSyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0n) {
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
         return -1;
       }
-      return Number(result) | 0;
+      return result | 0;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3334,8 +4199,13 @@ class HttpfsMailboxClient {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -1;
     }
-    const encoded = textEncoder.encode(relPath);
-    if (encoded.byteLength === 0 || encoded.byteLength > this.payloadCapacity) {
+    const cap = this.payloadCapacity;
+    if (relPath.length > cap) {
+      return -1;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > cap) {
       return -1;
     }
     const fast = this._tryAcquireLaneImmediate();
@@ -3347,13 +4217,15 @@ class HttpfsMailboxClient {
     }
     let lastStatus = HttpfsStatus.Claimed;
     try {
-      this._writeOpenRequest(encoded);
-      const { status, result } = await this._executeRoundtripAsync();
+      this._writePathPayload(HttpfsOp.Open, relPath, measured);
+      await this._runRoundtripAsyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0n) {
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
         return -1;
       }
-      return Number(result) | 0;
+      return result | 0;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3370,7 +4242,33 @@ class HttpfsMailboxClient {
     const cap = this.payloadCapacity;
     if (cap === 0) return -1;
 
-    let curOffset = toSafeUint64BigInt(offset, 'offset');
+    let useNumericOffset = false;
+    let curOffsetNum = 0;
+    let curOffsetBig = 0n;
+    if (typeof offset === 'number') {
+      if (!Number.isFinite(offset) || offset < 0 || !Number.isInteger(offset)) {
+        throw new RangeError('offset must be a non-negative integer');
+      }
+      if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
+        useNumericOffset = true;
+        curOffsetNum = offset;
+      } else {
+        curOffsetBig = BigInt(offset);
+      }
+    } else if (typeof offset === 'bigint') {
+      if (offset < 0n) {
+        throw new RangeError('offset must be non-negative');
+      }
+      if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
+        useNumericOffset = true;
+        curOffsetNum = Number(offset);
+      } else {
+        curOffsetBig = offset;
+      }
+    } else {
+      throw new TypeError('offset must be a Number or BigInt');
+    }
+
     let remaining = reqLen;
     let outCursor = 0;
     let totalRead = 0;
@@ -3379,31 +4277,43 @@ class HttpfsMailboxClient {
       return -1;
     }
     let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
     try {
       // Keep the lane claimed across all chunks of a multi-chunk read (W367 optimization),
       // releasing to Idle + notify once in `finally`.
       while (remaining > 0) {
-        const chunk = Math.min(remaining, cap);
-        const chunkBig = BigInt(chunk);
-        this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
-        this._headerView.setInt32(HttpfsOffsets.HANDLE, h, true);
-        this._headerView.setBigUint64(HttpfsOffsets.OFFSET, curOffset, true);
-        this._headerView.setBigUint64(HttpfsOffsets.LENGTH, chunkBig, true);
-        this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+        const chunk = remaining < cap ? remaining : cap;
+        header.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
+        header.setInt32(HttpfsOffsets.HANDLE, h, true);
+        if (useNumericOffset) {
+          writeUint64LE(header, HttpfsOffsets.OFFSET, curOffsetNum);
+        } else {
+          header.setBigUint64(HttpfsOffsets.OFFSET, curOffsetBig, true);
+        }
+        header.setUint32(HttpfsOffsets.LENGTH, chunk >>> 0, true);
+        header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+        header.setInt32(HttpfsOffsets.RESULT, -1, true);
+        header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
 
-        const { status, result } = this._executeRoundtripSync();
+        this._runRoundtripSyncCore();
+        const status = this._lastStatus;
+        const result = this._lastResultNum;
         lastStatus = status;
-        if (status !== HttpfsStatus.ResponseReady || result < 0n || result > chunkBig) {
-          return result < 0n ? Number(result) : -1;
+        if (status !== HttpfsStatus.ResponseReady || result < 0 || result > chunk) {
+          return result < 0 ? result : -1;
         }
 
-        const got = Number(result);
+        const got = result;
         if (got > 0) {
-          dst.set(this._payloadView.subarray(0, got), outCursor);
+          this._copyPayloadToDst(got, dst, outCursor);
         }
 
         outCursor += got;
-        curOffset += BigInt(got);
+        if (useNumericOffset) {
+          curOffsetNum += got;
+        } else {
+          curOffsetBig += BigInt(got);
+        }
         remaining -= got;
         totalRead += got;
 
@@ -3429,7 +4339,33 @@ class HttpfsMailboxClient {
     const cap = this.payloadCapacity;
     if (cap === 0) return -1;
 
-    let curOffset = toSafeUint64BigInt(offset, 'offset');
+    let useNumericOffset = false;
+    let curOffsetNum = 0;
+    let curOffsetBig = 0n;
+    if (typeof offset === 'number') {
+      if (!Number.isFinite(offset) || offset < 0 || !Number.isInteger(offset)) {
+        throw new RangeError('offset must be a non-negative integer');
+      }
+      if (offset + reqLen <= Number.MAX_SAFE_INTEGER) {
+        useNumericOffset = true;
+        curOffsetNum = offset;
+      } else {
+        curOffsetBig = BigInt(offset);
+      }
+    } else if (typeof offset === 'bigint') {
+      if (offset < 0n) {
+        throw new RangeError('offset must be non-negative');
+      }
+      if (offset <= MAX_SAFE_INT_BIGINT && Number(offset) + reqLen <= Number.MAX_SAFE_INTEGER) {
+        useNumericOffset = true;
+        curOffsetNum = Number(offset);
+      } else {
+        curOffsetBig = offset;
+      }
+    } else {
+      throw new TypeError('offset must be a Number or BigInt');
+    }
+
     let remaining = reqLen;
     let outCursor = 0;
     let totalRead = 0;
@@ -3442,29 +4378,41 @@ class HttpfsMailboxClient {
       return -1;
     }
     let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
     try {
       while (remaining > 0) {
-        const chunk = Math.min(remaining, cap);
-        const chunkBig = BigInt(chunk);
-        this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
-        this._headerView.setInt32(HttpfsOffsets.HANDLE, h, true);
-        this._headerView.setBigUint64(HttpfsOffsets.OFFSET, curOffset, true);
-        this._headerView.setBigUint64(HttpfsOffsets.LENGTH, chunkBig, true);
-        this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+        const chunk = remaining < cap ? remaining : cap;
+        header.setUint32(HttpfsOffsets.OP, HttpfsOp.Read, true);
+        header.setInt32(HttpfsOffsets.HANDLE, h, true);
+        if (useNumericOffset) {
+          writeUint64LE(header, HttpfsOffsets.OFFSET, curOffsetNum);
+        } else {
+          header.setBigUint64(HttpfsOffsets.OFFSET, curOffsetBig, true);
+        }
+        header.setUint32(HttpfsOffsets.LENGTH, chunk >>> 0, true);
+        header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+        header.setInt32(HttpfsOffsets.RESULT, -1, true);
+        header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
 
-        const { status, result } = await this._executeRoundtripAsync();
+        await this._runRoundtripAsyncCore();
+        const status = this._lastStatus;
+        const result = this._lastResultNum;
         lastStatus = status;
-        if (status !== HttpfsStatus.ResponseReady || result < 0n || result > chunkBig) {
-          return result < 0n ? Number(result) : -1;
+        if (status !== HttpfsStatus.ResponseReady || result < 0 || result > chunk) {
+          return result < 0 ? result : -1;
         }
 
-        const got = Number(result);
+        const got = result;
         if (got > 0) {
-          dst.set(this._payloadView.subarray(0, got), outCursor);
+          this._copyPayloadToDst(got, dst, outCursor);
         }
 
         outCursor += got;
-        curOffset += BigInt(got);
+        if (useNumericOffset) {
+          curOffsetNum += got;
+        } else {
+          curOffsetBig += BigInt(got);
+        }
         remaining -= got;
         totalRead += got;
 
@@ -3486,16 +4434,22 @@ class HttpfsMailboxClient {
       return false;
     }
     let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
     try {
-      this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Close, true);
-      this._headerView.setInt32(HttpfsOffsets.HANDLE, h, true);
-      this._headerView.setBigUint64(HttpfsOffsets.OFFSET, 0n, true);
-      this._headerView.setBigUint64(HttpfsOffsets.LENGTH, 0n, true);
-      this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+      header.setUint32(HttpfsOffsets.OP, HttpfsOp.Close, true);
+      header.setInt32(HttpfsOffsets.HANDLE, h, true);
+      header.setUint32(HttpfsOffsets.OFFSET, 0, true);
+      header.setUint32(HttpfsOffsets.OFFSET + 4, 0, true);
+      header.setUint32(HttpfsOffsets.LENGTH, 0, true);
+      header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+      header.setInt32(HttpfsOffsets.RESULT, -1, true);
+      header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
 
-      const { status, result } = this._executeRoundtripSync();
+      this._runRoundtripSyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      return status === HttpfsStatus.ResponseReady && result >= 0n;
+      return status === HttpfsStatus.ResponseReady && result >= 0;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3512,16 +4466,22 @@ class HttpfsMailboxClient {
       return false;
     }
     let lastStatus = HttpfsStatus.Claimed;
+    const header = this._headerView;
     try {
-      this._headerView.setUint32(HttpfsOffsets.OP, HttpfsOp.Close, true);
-      this._headerView.setInt32(HttpfsOffsets.HANDLE, h, true);
-      this._headerView.setBigUint64(HttpfsOffsets.OFFSET, 0n, true);
-      this._headerView.setBigUint64(HttpfsOffsets.LENGTH, 0n, true);
-      this._headerView.setBigInt64(HttpfsOffsets.RESULT, -1n, true);
+      header.setUint32(HttpfsOffsets.OP, HttpfsOp.Close, true);
+      header.setInt32(HttpfsOffsets.HANDLE, h, true);
+      header.setUint32(HttpfsOffsets.OFFSET, 0, true);
+      header.setUint32(HttpfsOffsets.OFFSET + 4, 0, true);
+      header.setUint32(HttpfsOffsets.LENGTH, 0, true);
+      header.setUint32(HttpfsOffsets.LENGTH + 4, 0, true);
+      header.setInt32(HttpfsOffsets.RESULT, -1, true);
+      header.setInt32(HttpfsOffsets.RESULT + 4, -1, true);
 
-      const { status, result } = await this._executeRoundtripAsync();
+      await this._runRoundtripAsyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      return status === HttpfsStatus.ResponseReady && result >= 0n;
+      return status === HttpfsStatus.ResponseReady && result >= 0;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3531,8 +4491,13 @@ class HttpfsMailboxClient {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
-    const encoded = textEncoder.encode(relPath);
-    if (encoded.byteLength === 0 || encoded.byteLength > this.payloadCapacity) {
+    const cap = this.payloadCapacity;
+    if (relPath.length > cap) {
+      return -22;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > cap) {
       return -22;
     }
     if (!this._acquireLaneSync()) {
@@ -3540,13 +4505,15 @@ class HttpfsMailboxClient {
     }
     let lastStatus = HttpfsStatus.Claimed;
     try {
-      this._writeStatRequest(encoded);
-      const { status, result } = this._executeRoundtripSync();
+      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
+      this._runRoundtripSyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0n) {
-        return result < 0n ? Number(result) : -1;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return result < 0 ? result : -1;
       }
-      return Number(result);
+      return result;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3556,8 +4523,13 @@ class HttpfsMailboxClient {
     if (typeof relPath !== 'string' || relPath.length === 0) {
       return -22;
     }
-    const encoded = textEncoder.encode(relPath);
-    if (encoded.byteLength === 0 || encoded.byteLength > this.payloadCapacity) {
+    const cap = this.payloadCapacity;
+    if (relPath.length > cap) {
+      return -22;
+    }
+    const measured = measurePathUtf8(relPath);
+    const byteLen = measured > 0 ? measured : -measured;
+    if (byteLen === 0 || byteLen > cap) {
       return -22;
     }
     const fast = this._tryAcquireLaneImmediate();
@@ -3569,13 +4541,15 @@ class HttpfsMailboxClient {
     }
     let lastStatus = HttpfsStatus.Claimed;
     try {
-      this._writeStatRequest(encoded);
-      const { status, result } = await this._executeRoundtripAsync();
+      this._writePathPayload(HttpfsOp.Stat, relPath, measured);
+      await this._runRoundtripAsyncCore();
+      const status = this._lastStatus;
+      const result = this._lastResultNum;
       lastStatus = status;
-      if (status !== HttpfsStatus.ResponseReady || result < 0n) {
-        return result < 0n ? Number(result) : -1;
+      if (status !== HttpfsStatus.ResponseReady || result < 0) {
+        return result < 0 ? result : -1;
       }
-      return Number(result);
+      return result;
     } finally {
       this._resetToIdle(lastStatus);
     }
@@ -3620,6 +4594,7 @@ class HttpfsMailboxPoolHost {
         }),
     );
     // Pre-allocated scratch buffers for zero-allocation round-robin slot polling.
+    this._syncedSlotsRef = this._slots;
     this._pollCursor = 0;
     this._pollResults = new Array(slotBuffers.length).fill(false);
     this._slotPromises = new Array(slotBuffers.length);
@@ -3627,6 +4602,9 @@ class HttpfsMailboxPoolHost {
 
   _syncSlotLaneIndices() {
     const slots = this._slots;
+    if (this._syncedSlotsRef === slots) {
+      return;
+    }
     const count = slots.length;
     for (let i = 0; i < count; i += 1) {
       const slot = slots[i];
@@ -3639,6 +4617,7 @@ class HttpfsMailboxPoolHost {
         }
       }
     }
+    this._syncedSlotsRef = slots;
   }
 
   get slotCount() {
@@ -3811,7 +4790,44 @@ class HttpfsMailboxPoolHost {
     for (let i = 0; i < count; i += 1) {
       this._slotPromises[i] = slots[i].stop();
     }
-    return Promise.all(this._slotPromises);
+    const done = Promise.all(this._slotPromises);
+    for (let i = 0; i < count; i += 1) {
+      this._slotPromises[i] = null;
+    }
+    return done;
+  }
+
+  destroy() {
+    const stopPromise = this.stop();
+    const slots = this._slots;
+    for (let i = 0; i < slots.length; i += 1) {
+      if (typeof slots[i].destroy === 'function') {
+        slots[i].destroy();
+      }
+    }
+    if (this._shared) {
+      for (const rec of this._shared.handleRecords.values()) {
+        rec.raBuffer = null;
+        rec.nextRaBuffer = null;
+        rec.inFlightReadAhead = null;
+      }
+      this._shared.handles.clear();
+      this._shared.handleRecords.clear();
+      this._shared.closedOrder.length = 0;
+      this._shared.manifestIndex = null;
+      this._shared.manifestIndexSource = null;
+      this._shared.manifestIndexFiles = null;
+      this._shared.manifestIndexLen = -1;
+      if (this._shared.ownsChunkCache && this._shared.chunkCache) {
+        if (typeof this._shared.chunkCache.destroy === 'function') {
+          this._shared.chunkCache.destroy();
+        } else if (typeof this._shared.chunkCache.clear === 'function') {
+          this._shared.chunkCache.clear({ clearFileSizes: true });
+        }
+      }
+    }
+    this._pollResults.fill(false);
+    return stopPromise;
   }
 }
 
@@ -3826,9 +4842,20 @@ class HttpfsMailboxPoolClient {
         `HttpfsMailboxPoolClient requires 1..${HTTPFS_MAX_PIPELINE_SLOTS} SharedArrayBuffer slots`,
       );
     }
+    const count = slotBuffers.length;
     this._clients = slotBuffers.map((sab) => new HttpfsMailboxClient(sab, options));
-    this._freeSlots = slotBuffers.map((_, idx) => idx);
+    // O(1) ring buffer of free slot indices (zero Array.shift()).
+    this._freeRing = new Int32Array(count);
+    for (let i = 0; i < count; i += 1) {
+      this._freeRing[i] = i;
+    }
+    this._freeHead = 0;
+    this._freeTail = 0;
+    this._freeCount = count;
+    // O(1) cursor queue for contended waiters (zero Array.shift()).
     this._waiters = [];
+    this._waiterHead = 0;
+    this._destroyed = false;
     this._now = typeof options.now === 'function' ? options.now : defaultNowMs;
     this._stats = {
       requests: 0,
@@ -3846,12 +4873,25 @@ class HttpfsMailboxPoolClient {
   }
 
   get availableSlots() {
-    return this._freeSlots.length;
+    return this._freeCount;
   }
 
-  _acquireSlot() {
-    if (this._freeSlots.length > 0) {
-      return Promise.resolve(this._freeSlots.shift());
+  _tryPopFreeSlot() {
+    if (this._freeCount === 0) {
+      return -1;
+    }
+    const slotIdx = this._freeRing[this._freeHead];
+    this._freeHead += 1;
+    if (this._freeHead === this._freeRing.length) {
+      this._freeHead = 0;
+    }
+    this._freeCount -= 1;
+    return slotIdx;
+  }
+
+  _waitForSlot() {
+    if (this._destroyed) {
+      return Promise.resolve(-1);
     }
     this._stats.queuedAcquires += 1;
     return new Promise((resolve) => {
@@ -3859,51 +4899,167 @@ class HttpfsMailboxPoolClient {
     });
   }
 
-  _releaseSlot(slotIdx) {
-    if (this._waiters.length > 0) {
-      const next = this._waiters.shift();
-      next(slotIdx);
-    } else {
-      this._freeSlots.push(slotIdx);
+  _acquireSlot() {
+    const immediate = this._tryPopFreeSlot();
+    if (immediate >= 0) {
+      return Promise.resolve(immediate);
     }
+    return this._waitForSlot();
+  }
+
+  _releaseSlot(slotIdx) {
+    if (this._destroyed || slotIdx < 0) {
+      return;
+    }
+    if (this._waiterHead < this._waiters.length) {
+      const next = this._waiters[this._waiterHead];
+      this._waiters[this._waiterHead] = null;
+      this._waiterHead += 1;
+      if (this._waiterHead === this._waiters.length) {
+        this._waiters.length = 0;
+        this._waiterHead = 0;
+      } else if (this._waiterHead >= 64 && this._waiterHead * 2 >= this._waiters.length) {
+        this._waiters = this._waiters.slice(this._waiterHead);
+        this._waiterHead = 0;
+      }
+      next(slotIdx);
+      return;
+    }
+    this._freeRing[this._freeTail] = slotIdx;
+    this._freeTail += 1;
+    if (this._freeTail === this._freeRing.length) {
+      this._freeTail = 0;
+    }
+    this._freeCount += 1;
+  }
+
+  _beginSlotStats() {
+    this._stats.activePendingSlots += 1;
+    if (this._stats.activePendingSlots > this._stats.peakPendingSlots) {
+      this._stats.peakPendingSlots = this._stats.activePendingSlots;
+    }
+  }
+
+  _endSlotStats(startMs, slotIdx) {
+    const elapsed = Math.max(0, this._now() - startMs);
+    this._stats.activePendingSlots = Math.max(0, this._stats.activePendingSlots - 1);
+    this._stats.totalWaitMs += elapsed;
+    this._stats.waitSamples += 1;
+    if (elapsed > this._stats.maxWaitMs) {
+      this._stats.maxWaitMs = elapsed;
+    }
+    this._releaseSlot(slotIdx);
   }
 
   async _withSlot(fn) {
     const startMs = this._now();
     this._stats.requests += 1;
-    const slotIdx = await this._acquireSlot();
-    this._stats.activePendingSlots += 1;
-    if (this._stats.activePendingSlots > this._stats.peakPendingSlots) {
-      this._stats.peakPendingSlots = this._stats.activePendingSlots;
+    let slotIdx = this._tryPopFreeSlot();
+    if (slotIdx < 0) {
+      slotIdx = await this._waitForSlot();
+      if (slotIdx < 0) {
+        return -1;
+      }
     }
+    this._beginSlotStats();
     try {
       return await fn(this._clients[slotIdx], slotIdx);
     } finally {
-      const elapsed = Math.max(0, this._now() - startMs);
-      this._stats.activePendingSlots = Math.max(0, this._stats.activePendingSlots - 1);
-      this._stats.totalWaitMs += elapsed;
-      this._stats.waitSamples += 1;
-      if (elapsed > this._stats.maxWaitMs) {
-        this._stats.maxWaitMs = elapsed;
-      }
-      this._releaseSlot(slotIdx);
+      this._endSlotStats(startMs, slotIdx);
     }
   }
 
-  openAsync(relPath) {
-    return this._withSlot((client) => client.openAsync(relPath));
+  async openAsync(relPath) {
+    const startMs = this._now();
+    this._stats.requests += 1;
+    let slotIdx = this._tryPopFreeSlot();
+    if (slotIdx < 0) {
+      slotIdx = await this._waitForSlot();
+      if (slotIdx < 0) {
+        return -1;
+      }
+    }
+    this._beginSlotStats();
+    try {
+      return await this._clients[slotIdx].openAsync(relPath);
+    } finally {
+      this._endSlotStats(startMs, slotIdx);
+    }
   }
 
-  readAsync(handle, offset, dst, len) {
-    return this._withSlot((client) => client.readAsync(handle, offset, dst, len));
+  async readAsync(handle, offset, dst, len) {
+    const startMs = this._now();
+    this._stats.requests += 1;
+    let slotIdx = this._tryPopFreeSlot();
+    if (slotIdx < 0) {
+      slotIdx = await this._waitForSlot();
+      if (slotIdx < 0) {
+        return -1;
+      }
+    }
+    this._beginSlotStats();
+    try {
+      return await this._clients[slotIdx].readAsync(handle, offset, dst, len);
+    } finally {
+      this._endSlotStats(startMs, slotIdx);
+    }
   }
 
-  closeAsync(handle) {
-    return this._withSlot((client) => client.closeAsync(handle));
+  async closeAsync(handle) {
+    const startMs = this._now();
+    this._stats.requests += 1;
+    let slotIdx = this._tryPopFreeSlot();
+    if (slotIdx < 0) {
+      slotIdx = await this._waitForSlot();
+      if (slotIdx < 0) {
+        return false;
+      }
+    }
+    this._beginSlotStats();
+    try {
+      return await this._clients[slotIdx].closeAsync(handle);
+    } finally {
+      this._endSlotStats(startMs, slotIdx);
+    }
   }
 
-  statAsync(relPath) {
-    return this._withSlot((client) => client.statAsync(relPath));
+  async statAsync(relPath) {
+    const startMs = this._now();
+    this._stats.requests += 1;
+    let slotIdx = this._tryPopFreeSlot();
+    if (slotIdx < 0) {
+      slotIdx = await this._waitForSlot();
+      if (slotIdx < 0) {
+        return -1;
+      }
+    }
+    this._beginSlotStats();
+    try {
+      return await this._clients[slotIdx].statAsync(relPath);
+    } finally {
+      this._endSlotStats(startMs, slotIdx);
+    }
+  }
+
+  destroy() {
+    this._destroyed = true;
+    this._freeCount = 0;
+    this._freeHead = 0;
+    this._freeTail = 0;
+    for (let i = this._waiterHead; i < this._waiters.length; i += 1) {
+      const fn = this._waiters[i];
+      this._waiters[i] = null;
+      if (typeof fn === 'function') {
+        fn(-1);
+      }
+    }
+    this._waiters.length = 0;
+    this._waiterHead = 0;
+    for (let i = 0; i < this._clients.length; i += 1) {
+      if (typeof this._clients[i].destroy === 'function') {
+        this._clients[i].destroy();
+      }
+    }
   }
 
   readBatchAsync(requests) {
@@ -3933,7 +5089,7 @@ class HttpfsMailboxPoolClient {
   getStats() {
     return {
       slotCount: this._clients.length,
-      availableSlots: this._freeSlots.length,
+      availableSlots: this._freeCount,
       requests: this._stats.requests,
       activePendingSlots: this._stats.activePendingSlots,
       peakPendingSlots: this._stats.peakPendingSlots,

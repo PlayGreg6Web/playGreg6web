@@ -14,6 +14,9 @@
 //  - a write inside the already covered part needs nothing;
 //  - any other write onto a pending part needs the clear first: the executor submits the pending
 //    clears (a flush) before the write.
+// A texture nothing wrote since it was created or last cleared (the executor tracks WriteTexture and
+// CopyTexture destinations; storage / render-attachment textures are never clean) reads zero already and
+// is not recorded as pending at all.
 // The copies of what stays pending are planned by `zero_copies`.
 
 #include <algorithm>
@@ -146,6 +149,16 @@ public:
                 ++layer;
             }
         }
+    }
+
+    // Texel bytes of every mip, layer and slice (what a full clear zeroes).
+    uint64_t total_bytes() const {
+        uint64_t n = 0;
+        for (uint32_t m = 0; m < g_.mips; ++m) {
+            n += uint64_t{mip_width(m) / g_.block_w} * g_.block_bytes * (mip_height(m) / g_.block_h) *
+                 (is_3d() ? mip_depth(m) : g_.depth_or_layers);
+        }
+        return n;
     }
 
     // Largest 256-aligned row of any mip (the zero buffer must hold at least this).

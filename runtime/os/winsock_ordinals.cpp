@@ -1,6 +1,5 @@
 #include "os/winsock_ordinals.h"
 
-#include <cstdio>
 #include <cstring>
 #include <mutex>
 
@@ -130,12 +129,34 @@ bool parse_ipv4(const char* cp, uint32_t& host_order) {
     }
 }
 
+char* write_u8_dec(char* p, uint8_t v) {
+    if (v >= 100u) {
+        *p++ = static_cast<char>('0' + (v / 100u));
+        const uint8_t rem = static_cast<uint8_t>(v % 100u);
+        *p++ = static_cast<char>('0' + (rem / 10u));
+        *p++ = static_cast<char>('0' + (rem % 10u));
+    } else if (v >= 10u) {
+        *p++ = static_cast<char>('0' + (v / 10u));
+        *p++ = static_cast<char>('0' + (v % 10u));
+    } else {
+        *p++ = static_cast<char>('0' + v);
+    }
+    return p;
+}
+
 void format_ipv4(uint32_t net_order, char* out, size_t cap) {
-    const uint8_t a = static_cast<uint8_t>(net_order & 0xFFu);
-    const uint8_t b = static_cast<uint8_t>((net_order >> 8) & 0xFFu);
-    const uint8_t c = static_cast<uint8_t>((net_order >> 16) & 0xFFu);
-    const uint8_t d = static_cast<uint8_t>((net_order >> 24) & 0xFFu);
-    std::snprintf(out, cap, "%u.%u.%u.%u", a, b, c, d);
+    if (cap < 16u) {
+        return;
+    }
+    char* p = out;
+    p = write_u8_dec(p, static_cast<uint8_t>(net_order & 0xFFu));
+    *p++ = '.';
+    p = write_u8_dec(p, static_cast<uint8_t>((net_order >> 8) & 0xFFu));
+    *p++ = '.';
+    p = write_u8_dec(p, static_cast<uint8_t>((net_order >> 16) & 0xFFu));
+    *p++ = '.';
+    p = write_u8_dec(p, static_cast<uint8_t>((net_order >> 24) & 0xFFu));
+    *p = '\0';
 }
 
 }  // namespace
@@ -275,10 +296,12 @@ int32_t pg6_ws2_WSAStartup(uint16_t version_requested, Pg6WsaData* wsa_data) {
     wsa_data->version = newer ? ws::kWinsockVersion22 : version_requested;
     wsa_data->max_sockets = 0;
     wsa_data->max_udp_dg = 0;
-    std::snprintf(wsa_data->description, sizeof(wsa_data->description), "%s",
-                  "PlayGTA6Web offline WinSock 2.2");
-    std::snprintf(wsa_data->system_status, sizeof(wsa_data->system_status), "%s",
-                  "Offline (network unreachable)");
+    static constexpr char kDesc[] = "PlayGTA6Web offline WinSock 2.2";
+    static constexpr char kStatus[] = "Offline (network unreachable)";
+    static_assert(sizeof(kDesc) <= sizeof(wsa_data->description));
+    static_assert(sizeof(kStatus) <= sizeof(wsa_data->system_status));
+    std::memcpy(wsa_data->description, kDesc, sizeof(kDesc));
+    std::memcpy(wsa_data->system_status, kStatus, sizeof(kStatus));
     set_wsa_error(0);
     return 0;
 }

@@ -47,7 +47,14 @@ int main() {
     CHECK(b.tracked() == BindingFallbackTable::kMaxHashes);
     const std::string bd = b.detail_json();
     CHECK(has(bd, "\"other\": {\"draws\": 10, \"dispatches\": 0"));
-    CHECK(has(bd, "{\"name\": \"draws_1_9\", \"tracked\": 512, \"draws\": 522"));
+    CHECK(has(bd, "{\"name\": \"draws_1_9\", \"tracked\": 512, \"draws\": 522, \"dispatches\": 0, \"evicted\": 10"));
+
+    // A hash that shows up after the phase table filled still makes the phase's top entries.
+    for (uint64_t i = 0; i < 300; ++i) {
+        b.record(0xfeed, BindingFallbackTable::Reason::Unresolved, true);
+        b.record(0x20000 + i, BindingFallbackTable::Reason::EmptySlot, false);
+    }
+    CHECK(has(b.detail_json(), "\"entries\": [{\"hash\": \"0x000000000000feed\", \"draws\": 0, \"dispatches\": 300"));
     b.reset();
     CHECK(b.tracked() == 0 && has(b.detail_json(), "\"phases\": []"));
 

@@ -6,10 +6,13 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -1811,6 +1814,290 @@ void test_slot_index_stress_and_parity() {
     CHECK(index.size() == 0);
 }
 
+// Buffers::string_window fast paths (memchr for char_size == 1, uint16_t scan for char_size == 2),
+// multi-slot contiguous pass-through, and multi-slot non-contiguous bounce copies.
+void test_string_window_fast_path_and_bounce() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    Pages pages;
+    CHECK(pages.host != nullptr);
+
+    // Slots 0 | 1 contiguous (pages 0, 1); slot 2 non-adjacent (page 4).
+    CHECK(gw::map_slot(W, pages.page(0)));
+    CHECK(gw::map_slot(W + k64K, pages.page(1)));
+    CHECK(gw::map_slot(W + 2 * k64K, pages.page(4)));
+
+    // Single-slot char_size == 1 fast path: NUL inside slot 0 -> direct pointer, zero bounce.
+    {
+        const char msg[] = "single-slot-cstr";
+        const uint64_t va = W + 128;
+        CHECK(gw::copy_to_guest(va, msg, sizeof(msg)));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.string(va, 1));
+        CHECK(p == reinterpret_cast<const char*>(pages.page(0) + 128));
+        CHECK(b.bounce_count() == 0);
+        CHECK(std::strcmp(p, msg) == 0);
+    }
+
+    // Multi-slot contiguous char_size == 1 (slots 0 | 1): direct pointer, zero bounce.
+    {
+        const char msg[] = "contiguous-across-slot-0-and-1";
+        const uint64_t va = W + k64K - 10;
+        CHECK(gw::copy_to_guest(va, msg, sizeof(msg)));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.string(va, 1));
+        CHECK(p == reinterpret_cast<const char*>(pages.page(0) + k64K - 10));
+        CHECK(b.bounce_count() == 0);
+        CHECK(std::strcmp(p, msg) == 0);
+    }
+
+    // Multi-slot non-contiguous char_size == 1 (slots 1 | 2): bounced copy + guest_address round-trip.
+    {
+        const char msg[] = "split-across-slot-1-and-2";
+        const uint64_t va = W + 2 * k64K - 7;
+        CHECK(gw::copy_to_guest(va, msg, sizeof(msg)));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.string(va, 1));
+        CHECK(p != nullptr && p != reinterpret_cast<const char*>(pages.page(1) + k64K - 7));
+        CHECK(b.bounce_count() == 1);
+        CHECK(std::strcmp(p, msg) == 0);
+        CHECK(b.guest_address(p + 12) == va + 12);
+    }
+
+    // Single-slot char_size == 2 (aligned and odd-aligned): direct pointer, zero bounce.
+    {
+        const uint16_t wmsg[] = {'h', 'i', '!', 0};
+        for (const uint64_t off : {uint64_t{64}, uint64_t{65}}) {
+            const uint64_t va = W + off;
+            CHECK(gw::copy_to_guest(va, wmsg, sizeof(wmsg)));
+            gw::Buffers b;
+            const void* p = b.string(va, 2);
+            CHECK(p == pages.page(0) + off);
+            CHECK(b.bounce_count() == 0);
+        }
+    }
+
+    // Multi-slot contiguous char_size == 2 (slots 0 | 1): direct pointer, zero bounce.
+    {
+        const uint16_t wmsg[] = {'a', 'b', 'c', 'd', 'e', 'f', 0};
+        const uint64_t va = W + k64K - 6;
+        CHECK(gw::copy_to_guest(va, wmsg, sizeof(wmsg)));
+        gw::Buffers b;
+        const void* p = b.string(va, 2);
+        CHECK(p == pages.page(0) + k64K - 6);
+        CHECK(b.bounce_count() == 0);
+    }
+
+    // Multi-slot non-contiguous char_size == 2 (slots 1 | 2), both aligned and odd-aligned straddle.
+    {
+        const uint16_t wmsg[] = {'1', '2', '3', '4', '5', 0};
+        for (const uint64_t va : {W + 2 * k64K - 4, W + 2 * k64K - 3}) {
+            CHECK(gw::copy_to_guest(va, wmsg, sizeof(wmsg)));
+            gw::Buffers b;
+            const void* p = b.string(va, 2);
+            CHECK(p != nullptr && p != pages.page(1) + (va - (W + k64K)));
+            CHECK(b.bounce_count() == 1);
+            CHECK(std::memcmp(p, wmsg, sizeof(wmsg)) == 0);
+            CHECK(b.guest_address(static_cast<const uint8_t*>(p) + 6) == va + 6);
+        }
+    }
+
+    gw::reset_for_testing();
+}
+
+// Buffers::numeric_string_window: O(token_len) zero-bounce fast path inside multi-slot
+// non-contiguous buffers, NUL-terminated minimal bounce across slot boundaries, and perf sanity.
+void test_numeric_string_window_and_perf() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    Pages pages;
+    CHECK(pages.host != nullptr);
+
+    // 4 non-contiguous 64 KiB slots (256 KiB total): pages 0, 3, 5, 7 (zero adjacent host pages).
+    CHECK(gw::map_slot(W + 0 * k64K, pages.page(0)));
+    CHECK(gw::map_slot(W + 1 * k64K, pages.page(3)));
+    CHECK(gw::map_slot(W + 2 * k64K, pages.page(5)));
+    CHECK(gw::map_slot(W + 3 * k64K, pages.page(7)));
+    // Plus a contiguous pair at slots 10 | 11 -> pages 1, 2 (disjoint pages).
+    CHECK(gw::map_slot(W + 10 * k64K, pages.page(1)));
+    CHECK(gw::map_slot(W + 11 * k64K, pages.page(2)));
+
+    constexpr size_t kBufBytes = 4 * k64K;
+    // Fill 256 KiB buffer with space-separated numbers (single NUL only at the very end).
+    std::string text;
+    text.reserve(kBufBytes);
+    std::vector<uint64_t> token_offsets;
+    std::vector<unsigned long> token_values;
+    unsigned long seq = 1;
+    while (text.size() + 16 < kBufBytes) {
+        token_offsets.push_back(static_cast<uint64_t>(text.size()));
+        token_values.push_back(seq);
+        text += std::to_string(seq);
+        text.push_back(' ');
+        seq = (seq * 1103515245ul + 12345ul) & 0xFFFFul;
+    }
+    text.resize(kBufBytes - 1, ' ');
+    text.push_back('\0');
+    CHECK(gw::copy_to_guest(W, text.data(), text.size()));
+
+    // Verify every token parses identically, with ZERO bounces when stopping inside slot 0..3
+    // and exact small bounce + guest_address(endptr) when straddling a slot boundary.
+    size_t straddling_bounces = 0;
+    for (size_t idx = 0; idx < token_offsets.size(); ++idx) {
+        const uint64_t va = W + token_offsets[idx];
+        const size_t digits_len = std::to_string(token_values[idx]).size();
+        const uint64_t stop_va = va + digits_len;  // points to the trailing ' '
+        const bool same_slot = ((va - W) >> gw::kSlotShift) == ((stop_va - W) >> gw::kSlotShift);
+
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.numeric_string(va, 1));
+        CHECK(p != nullptr);
+        if (same_slot) {
+            CHECK(b.bounce_count() == 0);
+            CHECK(p == gw::translate(va));
+        } else {
+            CHECK(b.bounce_count() == 1);
+            ++straddling_bounces;
+            // Bounce must be NUL-terminated right after the stopping delimiter.
+            CHECK(p[digits_len] == ' ' && p[digits_len + 1] == '\0');
+        }
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(p, &end, 10);
+        CHECK(parsed == token_values[idx]);
+        CHECK(b.guest_address(end) == stop_va);
+    }
+    CHECK(straddling_bounces > 0 && straddling_bounces <= 3);
+
+    // Performance sanity: 100,000 calls across the non-contiguous 256 KiB buffer must finish fast.
+    {
+        const auto t0 = std::chrono::steady_clock::now();
+        uint64_t acc = 0;
+        const size_t count = token_offsets.size();
+        for (size_t iter = 0; iter < 100000; ++iter) {
+            const uint64_t va = W + token_offsets[iter % count];
+            gw::Buffers b;
+            const char* p = static_cast<const char*>(b.numeric_string(va, 1));
+            acc += static_cast<uint8_t>(p[0]);
+        }
+        const auto elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        CHECK(acc > 0);
+        CHECK(elapsed_ms < 2000);
+    }
+
+    // Specialized numeric formats & edge cases across non-contiguous slot boundary (slot 0 | slot 1):
+    // comma-separated hex, newline-separated floats, inf, infinity, nan(tag), unclosed nan(abc,
+    // leading whitespace straddling slot boundary, and empty string at last byte of slot 0.
+    auto check_strtod_case = [&](uint64_t va, const char* input, bool expect_bounce,
+                                 size_t expect_end_off, auto verify_val) {
+        // Fill remaining slot 1 tail with non-NUL 'X' so missing NUL-termination would be caught.
+        CHECK(gw::fill_guest(W + k64K, 'X', 256));
+        CHECK(gw::copy_to_guest(va, input, std::strlen(input)));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.numeric_string(va, 1));
+        CHECK(p != nullptr);
+        CHECK(b.bounce_count() == (expect_bounce ? 1u : 0u));
+        if (!expect_bounce) {
+            CHECK(p == gw::translate(va));
+        }
+        char* end = nullptr;
+        const double v = std::strtod(p, &end);
+        CHECK(verify_val(v));
+        CHECK(b.guest_address(end) == va + expect_end_off);
+    };
+
+    // Comma-separated hex in-slot (zero bounce) and straddling slot 0 | 1 (bounce + NUL).
+    {
+        const char hex_csv[] = "0x1a,0x2b,0x3c";
+        const uint64_t in_slot = W + 256;
+        CHECK(gw::copy_to_guest(in_slot, hex_csv, sizeof(hex_csv)));
+        {
+            gw::Buffers b;
+            const char* p = static_cast<const char*>(b.numeric_string(in_slot, 1));
+            CHECK(p == gw::translate(in_slot) && b.bounce_count() == 0);
+            char* end = nullptr;
+            CHECK(std::strtoul(p, &end, 0) == 0x1au && b.guest_address(end) == in_slot + 4);
+        }
+        const uint64_t split = W + k64K - 2;  // "0x" in slot 0, "1a," in slot 1
+        CHECK(gw::copy_to_guest(split, hex_csv, sizeof(hex_csv)));
+        {
+            gw::Buffers b;
+            const char* p = static_cast<const char*>(b.numeric_string(split, 1));
+            CHECK(b.bounce_count() == 1 && p[4] == ',' && p[5] == '\0');
+            char* end = nullptr;
+            CHECK(std::strtoul(p, &end, 0) == 0x1au && b.guest_address(end) == split + 4);
+        }
+    }
+
+    // Newline-separated floats, inf, infinity, nan(tag), and unclosed nan(abc right at slot boundary.
+    check_strtod_case(W + 512, "-1.25e-3\n2.5\n", false, 8,
+                      [](double v) { return std::fabs(v - (-1.25e-3)) < 1e-12; });
+    check_strtod_case(W + k64K - 4, "-1.25e-3\n2.5\n", true, 8,
+                      [](double v) { return std::fabs(v - (-1.25e-3)) < 1e-12; });
+    check_strtod_case(W + k64K - 2, "inf,next", true, 3,
+                      [](double v) { return std::isinf(v) && v > 0; });
+    check_strtod_case(W + k64K - 4, "-infinity;tail", true, 9,
+                      [](double v) { return std::isinf(v) && v < 0; });
+    check_strtod_case(W + k64K - 5, "nan(tag_1) rest", true, 10,
+                      [](double v) { return std::isnan(v); });
+    // Unclosed "nan(abc" straddling slot boundary, stopped by space (and synthetic NUL after it).
+    check_strtod_case(W + k64K - 5, "nan(abc rest", true, 3,
+                      [](double v) { return std::isnan(v); });
+    // Leading whitespace straddling slot boundary into digits.
+    check_strtod_case(W + k64K - 2, "  \t\r\n42.5,", true, 9,
+                      [](double v) { return std::fabs(v - 42.5) < 1e-12; });
+
+    // Empty string at the very last byte of slot 0: stops immediately inside slot 0 (zero bounce).
+    {
+        const uint64_t last_byte = W + k64K - 1;
+        const uint8_t nul = 0;
+        CHECK(gw::copy_to_guest(last_byte, &nul, 1));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.numeric_string(last_byte, 1));
+        CHECK(p == gw::translate(last_byte) && b.bounce_count() == 0);
+    }
+
+    // Contiguous multi-slot numeric token (slots 10 | 11): zero bounce.
+    {
+        const uint64_t va = W + 11 * k64K - 3;
+        const char tok[] = "987654,";
+        CHECK(gw::copy_to_guest(va, tok, sizeof(tok)));
+        gw::Buffers b;
+        const char* p = static_cast<const char*>(b.numeric_string(va, 1));
+        CHECK(p == gw::translate(va) && b.bounce_count() == 0);
+        char* end = nullptr;
+        CHECK(std::strtoul(p, &end, 10) == 987654ul && b.guest_address(end) == va + 6);
+    }
+
+    // UTF-16 (char_size == 2) numeric strings: in-slot fast path, non-ASCII delimiter stop,
+    // aligned split straddle, and odd-aligned split straddle with 2-byte NUL termination.
+    {
+        const uint16_t w_in_slot[] = {' ', '1', '2', '3', 0x00E9, '9', '9', 0};
+        const uint64_t va = W + 1024;
+        CHECK(gw::copy_to_guest(va, w_in_slot, sizeof(w_in_slot)));
+        gw::Buffers b;
+        const void* p = b.numeric_string(va, 2);
+        CHECK(p == gw::translate(va) && b.bounce_count() == 0);
+    }
+    {
+        const uint16_t w_split[] = {' ', '4', '2', '9', ',', '8', 0};
+        for (const uint64_t va : {W + k64K - 4, W + k64K - 3}) {
+            CHECK(gw::copy_to_guest(va, w_split, sizeof(w_split)));
+            gw::Buffers b;
+            const auto* p = static_cast<const uint8_t*>(b.numeric_string(va, 2));
+            CHECK(p != nullptr && b.bounce_count() == 1);
+            // 5 code units (" 429,") = 10 bytes copied + 2 trailing NUL bytes.
+            CHECK(std::memcmp(p, w_split, 10) == 0);
+            uint16_t trail_nul = 0xFFFFu;
+            std::memcpy(&trail_nul, p + 10, 2);
+            CHECK(trail_nul == 0u);
+            CHECK(b.guest_address(p + 8) == va + 8);
+        }
+    }
+
+    gw::reset_for_testing();
+}
+
 }  // namespace
 
 // A GuestRangeView over a window range holds the arena lock (a concurrent decommit of the arena
@@ -1955,6 +2242,8 @@ int main() {
     test_fast_dirty_scan_and_take_written();
     test_at_most_half_marked_boundaries();
     test_slot_index_stress_and_parity();
+    test_string_window_fast_path_and_bounce();
+    test_numeric_string_window_and_perf();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_guest_window: %d failure(s)\n", g_failures);
         return 1;

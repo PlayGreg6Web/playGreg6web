@@ -533,21 +533,97 @@ fn write_struct(out: &mut String, name: &str, layout: &MeshStructLayout) {
     let _ = writeln!(out, "}}");
 }
 
-/// WGSL declarations and helpers for a `--mesh-compute` mesh shader's outputs (see the module
-/// documentation for the buffer contract). All identifiers start with `prefix`.
+/// Individual WGSL helper functions emitted by [`mesh_output_wgsl_selective`].
 ///
-/// Emitted: `{p}Vertex` / `{p}Primitive` structs, the four storage bindings, the
-/// `drawIndexedIndirect` argument struct, `{p}meshlet_index`, `{p}vertex_slot`,
-/// `{p}allocate_primitives` (`SetMeshOutputCounts`; must be called by every invocation in
-/// workgroup-uniform control flow), `{p}write_vertex`, the topology's primitive writer
-/// (`{p}write_triangle` with `SV_CullPrimitive`, `{p}write_line`, or `{p}write_point`),
-/// `{p}write_primitive`, the frustum test `{p}sphere_in_frustum`, and, with
-/// [`MeshBindings::amplification`], `{p}emit_mesh_tasks` / `{p}mesh_task_parent` /
-/// `{p}finalize_mesh_dispatch`.
-pub fn mesh_output_wgsl(
+/// Selecting only the helpers referenced by a mesh, amplification, or finalize kernel prunes
+/// unused WGSL functions, storage buffer bindings, and `var<workgroup>` shared memory
+/// (`{prefix}primitive_base`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MeshHelper {
+    /// `{prefix}meshlet_index`: flatten a 2D/3D-split dispatch grid and reject padding groups.
+    MeshletIndex,
+    /// `{prefix}vertex_slot`: compute clamped absolute vertex slot for `(meshlet, local_vertex)`.
+    VertexSlot,
+    /// `{prefix}allocate_primitives`: `SetMeshOutputCounts` compacted index-stream allocation
+    /// (requires `var<workgroup> {prefix}primitive_base`).
+    AllocatePrimitives,
+    /// `{prefix}write_vertex`: bounds- and overflow-checked vertex output store.
+    WriteVertex,
+    /// `{prefix}write_triangle` / `{prefix}write_line` / `{prefix}write_point` for the topology.
+    WriteTopologyPrimitive,
+    /// `{prefix}write_primitive`: per-primitive attribute store (emitted when signature has them).
+    WritePrimitive,
+    /// `{prefix}sphere_in_frustum`: 6-plane bounding-sphere frustum test.
+    SphereInFrustum,
+    /// `{prefix}emit_mesh_tasks`: amplification `DispatchMesh` task queue append.
+    EmitMeshTasks,
+    /// `{prefix}mesh_task_parent`: read parent task group ID for a dispatched mesh group.
+    MeshTaskParent,
+    /// `{prefix}finalize_mesh_dispatch`: clamp task queue count into `dispatchWorkgroupsIndirect`.
+    FinalizeMeshDispatch,
+}
+
+impl MeshHelper {
+    pub const ALL: [Self; 10] = [
+        Self::MeshletIndex,
+        Self::VertexSlot,
+        Self::AllocatePrimitives,
+        Self::WriteVertex,
+        Self::WriteTopologyPrimitive,
+        Self::WritePrimitive,
+        Self::SphereInFrustum,
+        Self::EmitMeshTasks,
+        Self::MeshTaskParent,
+        Self::FinalizeMeshDispatch,
+    ];
+
+    /// Function name without prefix for the given output topology.
+    pub const fn function_suffix(self, topology: MeshTopology) -> &'static str {
+        match self {
+            Self::MeshletIndex => "meshlet_index",
+            Self::VertexSlot => "vertex_slot",
+            Self::AllocatePrimitives => "allocate_primitives",
+            Self::WriteVertex => "write_vertex",
+            Self::WriteTopologyPrimitive => match topology {
+                MeshTopology::Triangles => "write_triangle",
+                MeshTopology::Lines => "write_line",
+                MeshTopology::Points => "write_point",
+            },
+            Self::WritePrimitive => "write_primitive",
+            Self::SphereInFrustum => "sphere_in_frustum",
+            Self::EmitMeshTasks => "emit_mesh_tasks",
+            Self::MeshTaskParent => "mesh_task_parent",
+            Self::FinalizeMeshDispatch => "finalize_mesh_dispatch",
+        }
+    }
+
+    pub fn function_name(self, prefix: &str, topology: MeshTopology) -> String {
+        format!("{prefix}{}", self.function_suffix(topology))
+    }
+}
+
+/// Optional direct declarations referenced by a kernel outside helper calls.
+#[derive(Default)]
+struct DirectMeshRefs {
+    vertices: bool,
+    indices: bool,
+    primitives: bool,
+    draw_args: bool,
+    mesh_dispatch: bool,
+    mesh_tasks: bool,
+    max_vertices: bool,
+    max_primitives: bool,
+    indices_per_primitive: bool,
+    max_mesh_groups: bool,
+}
+
+fn emit_mesh_output_wgsl_impl(
     signature: &MeshOutputSignature,
     bindings: &MeshBindings,
     prefix: &str,
+    selected: &BTreeSet<MeshHelper>,
+    direct: &DirectMeshRefs,
+    emit_all_standard_decls: bool,
 ) -> Result<String, MeshLoweringError> {
     let layout = mesh_output_layout(signature)?;
     if !prefix.is_empty() && !is_wgsl_identifier(prefix.trim_end_matches('_')) {
@@ -570,103 +646,203 @@ pub fn mesh_output_wgsl(
     let p = prefix;
     let g = bindings.group;
     let ipp = layout.indices_per_primitive;
-    let mut out = String::new();
+
+    let has = |h: MeshHelper| selected.contains(&h);
+    let has_amp = bindings.amplification.is_some();
+    let emit_alloc = has(MeshHelper::AllocatePrimitives);
+    let emit_write_vertex = has(MeshHelper::WriteVertex);
+    let emit_write_topo = has(MeshHelper::WriteTopologyPrimitive);
+    let emit_write_prim = layout.primitive.is_some() && has(MeshHelper::WritePrimitive);
+    let emit_meshlet_index = has(MeshHelper::MeshletIndex);
+    let emit_vertex_slot = has(MeshHelper::VertexSlot);
+    let emit_frustum = has(MeshHelper::SphereInFrustum);
+    let emit_tasks = has_amp && has(MeshHelper::EmitMeshTasks);
+    let emit_task_parent = has_amp && has(MeshHelper::MeshTaskParent);
+    let emit_finalize = has_amp && has(MeshHelper::FinalizeMeshDispatch);
+
+    let need_vertices = emit_all_standard_decls || emit_write_vertex || direct.vertices;
+    let need_indices = emit_all_standard_decls || emit_write_topo || direct.indices;
+    let need_primitives =
+        layout.primitive.is_some() && (emit_all_standard_decls || emit_write_prim || direct.primitives);
+    let need_draw_args = emit_all_standard_decls || emit_alloc || direct.draw_args;
+    let need_prim_base = emit_alloc;
+    let need_mesh_dispatch = has_amp && (emit_all_standard_decls || emit_finalize || direct.mesh_dispatch);
+    let need_mesh_tasks =
+        has_amp && (emit_all_standard_decls || emit_tasks || emit_task_parent || emit_finalize || direct.mesh_tasks);
+
+    let need_max_vertices = emit_all_standard_decls
+        || emit_vertex_slot
+        || emit_write_vertex
+        || emit_write_topo
+        || direct.max_vertices;
+    let need_max_primitives = emit_all_standard_decls
+        || emit_alloc
+        || emit_write_topo
+        || emit_write_prim
+        || direct.max_primitives;
+    let need_ipp_const = emit_all_standard_decls
+        || (emit_alloc && ipp == 3)
+        || direct.indices_per_primitive;
+    let need_max_mesh_groups =
+        has_amp && (emit_all_standard_decls || emit_tasks || emit_finalize || direct.max_mesh_groups);
+
+    let mut out = String::with_capacity(2048);
     let _ = writeln!(
         out,
         "// mesh-compute outputs: one workgroup per meshlet, {} x {} x {} threads",
         layout.workgroup_size[0], layout.workgroup_size[1], layout.workgroup_size[2]
     );
-    let _ = writeln!(
-        out,
-        "const {p}MAX_VERTICES: u32 = {}u;",
-        layout.vertices_per_meshlet
-    );
-    let _ = writeln!(
-        out,
-        "const {p}MAX_PRIMITIVES: u32 = {}u;",
-        layout.primitives_per_meshlet
-    );
-    let _ = writeln!(out, "const {p}INDICES_PER_PRIMITIVE: u32 = {ipp}u;");
-    out.push('\n');
-    write_struct(&mut out, &format!("{p}Vertex"), &layout.vertex);
-    if let Some(primitive) = &layout.primitive {
+    if need_max_vertices {
+        let _ = writeln!(
+            out,
+            "const {p}MAX_VERTICES: u32 = {}u;",
+            layout.vertices_per_meshlet
+        );
+    }
+    if need_max_primitives {
+        let _ = writeln!(
+            out,
+            "const {p}MAX_PRIMITIVES: u32 = {}u;",
+            layout.primitives_per_meshlet
+        );
+    }
+    if need_ipp_const {
+        let _ = writeln!(out, "const {p}INDICES_PER_PRIMITIVE: u32 = {ipp}u;");
+    }
+    if need_max_vertices || need_max_primitives || need_ipp_const {
+        out.push('\n');
+    }
+
+    if need_vertices {
+        write_struct(&mut out, &format!("{p}Vertex"), &layout.vertex);
+    }
+    if need_primitives && let Some(primitive) = &layout.primitive {
         write_struct(&mut out, &format!("{p}Primitive"), primitive);
     }
-    let _ = writeln!(
-        out,
-        "struct {p}DrawIndexedIndirectArgs {{\n    index_count: atomic<u32>,\n    instance_count: u32,\n    first_index: u32,\n    base_vertex: i32,\n    first_instance: u32,\n}}\n"
-    );
-    let _ = writeln!(
-        out,
-        "@group({g}) @binding({}) var<storage, read_write> {p}vertices: array<{p}Vertex>;",
-        bindings.vertices
-    );
-    let _ = writeln!(
-        out,
-        "@group({g}) @binding({}) var<storage, read_write> {p}indices: array<u32>;",
-        bindings.indices
-    );
-    if layout.primitive.is_some() {
+    if need_draw_args {
+        let _ = writeln!(
+            out,
+            "struct {p}DrawIndexedIndirectArgs {{\n    index_count: atomic<u32>,\n    instance_count: u32,\n    first_index: u32,\n    base_vertex: i32,\n    first_instance: u32,\n}}\n"
+        );
+    }
+    if need_vertices {
+        let _ = writeln!(
+            out,
+            "@group({g}) @binding({}) var<storage, read_write> {p}vertices: array<{p}Vertex>;",
+            bindings.vertices
+        );
+    }
+    if need_indices {
+        let _ = writeln!(
+            out,
+            "@group({g}) @binding({}) var<storage, read_write> {p}indices: array<u32>;",
+            bindings.indices
+        );
+    }
+    if need_primitives {
         let _ = writeln!(
             out,
             "@group({g}) @binding({}) var<storage, read_write> {p}primitives: array<{p}Primitive>;",
             bindings.primitives
         );
     }
-    let _ = writeln!(
-        out,
-        "@group({g}) @binding({}) var<storage, read_write> {p}draw_args: {p}DrawIndexedIndirectArgs;",
-        bindings.draw_args
-    );
-    let _ = writeln!(out, "var<workgroup> {p}primitive_base: u32;\n");
+    if need_draw_args {
+        let _ = writeln!(
+            out,
+            "@group({g}) @binding({}) var<storage, read_write> {p}draw_args: {p}DrawIndexedIndirectArgs;",
+            bindings.draw_args
+        );
+    }
+    if need_prim_base {
+        let _ = writeln!(out, "var<workgroup> {p}primitive_base: u32;");
+    }
+    if need_vertices || need_indices || need_primitives || need_draw_args || need_prim_base {
+        out.push('\n');
+    }
 
-    let _ = writeln!(
-        out,
-        "// Flattened meshlet index of a (possibly 2D/3D-split) dispatch; 0xffffffffu marks padding groups.
+    if emit_meshlet_index {
+        let _ = writeln!(
+            out,
+            "// Flattened meshlet index of a (possibly 2D/3D-split) dispatch; 0xffffffffu marks padding groups.
 fn {p}meshlet_index(workgroup_id: vec3<u32>, num_workgroups: vec3<u32>, meshlet_count: u32) -> u32 {{
     let flat = workgroup_id.x + num_workgroups.x * (workgroup_id.y + num_workgroups.y * workgroup_id.z);
     return select(0xffffffffu, flat, flat < meshlet_count);
 }}
+"
+        );
+    }
 
-fn {p}vertex_slot(meshlet: u32, local_vertex: u32) -> u32 {{
+    if emit_vertex_slot {
+        let _ = writeln!(
+            out,
+            "fn {p}vertex_slot(meshlet: u32, local_vertex: u32) -> u32 {{
     return meshlet * {p}MAX_VERTICES + min(local_vertex, {p}MAX_VERTICES - 1u);
 }}
+"
+        );
+    }
 
-// SetMeshOutputCounts: call from every invocation in workgroup-uniform control flow.
+    if emit_alloc {
+        let alloc_expr = match layout.topology {
+            MeshTopology::Points => {
+                format!("atomicAdd(&{p}draw_args.index_count, count)")
+            }
+            MeshTopology::Lines => {
+                format!("atomicAdd(&{p}draw_args.index_count, count << 1u) >> 1u")
+            }
+            MeshTopology::Triangles => {
+                format!(
+                    "atomicAdd(&{p}draw_args.index_count, count * {p}INDICES_PER_PRIMITIVE) / {p}INDICES_PER_PRIMITIVE"
+                )
+            }
+        };
+        let _ = writeln!(
+            out,
+            "// SetMeshOutputCounts: call from every invocation in workgroup-uniform control flow.
 // Returns the meshlet's first primitive in the compacted index stream.
 fn {p}allocate_primitives(local_index: u32, primitive_count: u32) -> u32 {{
     if (local_index == 0u) {{
         let count = min(primitive_count, {p}MAX_PRIMITIVES);
         if (count > 0u) {{
-            {p}primitive_base = atomicAdd(&{p}draw_args.index_count, count * {p}INDICES_PER_PRIMITIVE) / {p}INDICES_PER_PRIMITIVE;
+            {p}primitive_base = {alloc_expr};
         }} else {{
             {p}primitive_base = 0u;
         }}
     }}
     return workgroupUniformLoad(&{p}primitive_base);
 }}
+"
+        );
+    }
 
-fn {p}write_vertex(meshlet: u32, local_vertex: u32, vertex: {p}Vertex) {{
-    if (meshlet != 0xffffffffu && local_vertex < {p}MAX_VERTICES && meshlet <= (0xffffffffu - local_vertex) / {p}MAX_VERTICES) {{
-        let slot = meshlet * {p}MAX_VERTICES + local_vertex;
-        if (slot < arrayLength(&{p}vertices)) {{
-            {p}vertices[slot] = vertex;
+    if emit_write_vertex {
+        let _ = writeln!(
+            out,
+            "fn {p}write_vertex(meshlet: u32, local_vertex: u32, vertex: {p}Vertex) {{
+    if (meshlet != 0xffffffffu && local_vertex < {p}MAX_VERTICES) {{
+        let v_len = arrayLength(&{p}vertices);
+        if (local_vertex < v_len && meshlet <= (v_len - 1u - local_vertex) / {p}MAX_VERTICES) {{
+            {p}vertices[meshlet * {p}MAX_VERTICES + local_vertex] = vertex;
         }}
     }}
 }}
 "
-    );
-    match layout.topology {
-        MeshTopology::Triangles => {
-            let _ = writeln!(
-                out,
-                "// SV_CullPrimitive is lowered to a degenerate (zero-area) triangle.
+        );
+    }
+
+    if emit_write_topo {
+        match layout.topology {
+            MeshTopology::Triangles => {
+                let _ = writeln!(
+                    out,
+                    "// SV_CullPrimitive is lowered to a degenerate (zero-area) triangle.
 fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_indices: vec3<u32>, culled: bool) {{
     if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
         let prim_idx = primitive_base + primitive;
         if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices) / 3u) {{
             let first = prim_idx * 3u;
-            let slots = vec3<u32>({p}vertex_slot(meshlet, local_indices.x), {p}vertex_slot(meshlet, local_indices.y), {p}vertex_slot(meshlet, local_indices.z));
+            let vbase = meshlet * {p}MAX_VERTICES;
+            let slots = vec3<u32>(vbase) + min(local_indices, vec3<u32>({p}MAX_VERTICES - 1u));
             let written = select(slots, vec3<u32>(slots.x), culled);
             {p}indices[first] = written.x;
             {p}indices[first + 1u] = written.y;
@@ -675,40 +851,44 @@ fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitiv
     }}
 }}
 "
-            );
-        }
-        MeshTopology::Lines => {
-            let _ = writeln!(
-                out,
-                "fn {p}write_line(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_indices: vec2<u32>) {{
+                );
+            }
+            MeshTopology::Lines => {
+                let _ = writeln!(
+                    out,
+                    "fn {p}write_line(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_indices: vec2<u32>) {{
     if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
         let prim_idx = primitive_base + primitive;
-        if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices) / 2u) {{
-            let first = prim_idx * 2u;
-            {p}indices[first] = {p}vertex_slot(meshlet, local_indices.x);
-            {p}indices[first + 1u] = {p}vertex_slot(meshlet, local_indices.y);
+        if (prim_idx >= primitive_base && prim_idx < (arrayLength(&{p}indices) >> 1u)) {{
+            let first = prim_idx << 1u;
+            let vbase = meshlet * {p}MAX_VERTICES;
+            let slots = vec2<u32>(vbase) + min(local_indices, vec2<u32>({p}MAX_VERTICES - 1u));
+            {p}indices[first] = slots.x;
+            {p}indices[first + 1u] = slots.y;
         }}
     }}
 }}
 "
-            );
-        }
-        MeshTopology::Points => {
-            let _ = writeln!(
-                out,
-                "fn {p}write_point(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_index_value: u32) {{
+                );
+            }
+            MeshTopology::Points => {
+                let _ = writeln!(
+                    out,
+                    "fn {p}write_point(meshlet: u32, primitive_base: u32, primitive: u32, primitive_count: u32, local_index_value: u32) {{
     if (meshlet != 0xffffffffu && primitive < min(primitive_count, {p}MAX_PRIMITIVES)) {{
         let prim_idx = primitive_base + primitive;
         if (prim_idx >= primitive_base && prim_idx < arrayLength(&{p}indices)) {{
-            {p}indices[prim_idx] = {p}vertex_slot(meshlet, local_index_value);
+            {p}indices[prim_idx] = meshlet * {p}MAX_VERTICES + min(local_index_value, {p}MAX_VERTICES - 1u);
         }}
     }}
 }}
 "
-            );
+                );
+            }
         }
     }
-    if layout.primitive.is_some() {
+
+    if emit_write_prim {
         let _ = writeln!(
             out,
             "fn {p}write_primitive(primitive_base: u32, primitive: u32, primitive_count: u32, value: {p}Primitive) {{
@@ -722,48 +902,83 @@ fn {p}write_triangle(meshlet: u32, primitive_base: u32, primitive: u32, primitiv
 "
         );
     }
-    let _ = writeln!(
-        out,
-        "// Meshlet culling: bounding sphere (xyz = center, w = radius) against 6 inward-facing planes (n.p + d >= 0 inside).
-fn {p}sphere_in_frustum(sphere: vec4<f32>, planes: array<vec4<f32>, 6>) -> bool {{
-    let c = sphere.xyz;
-    let r = -sphere.w;
-    return dot(planes[0].xyz, c) + planes[0].w >= r
-        && dot(planes[1].xyz, c) + planes[1].w >= r
-        && dot(planes[2].xyz, c) + planes[2].w >= r
-        && dot(planes[3].xyz, c) + planes[3].w >= r
-        && dot(planes[4].xyz, c) + planes[4].w >= r
-        && dot(planes[5].xyz, c) + planes[5].w >= r;
-}}"
-    );
-    if let Some((dispatch, queue)) = bindings.amplification {
+
+    if emit_frustum {
         let _ = writeln!(
             out,
-            "
-struct {p}DispatchIndirectArgs {{
+            "// Meshlet culling: bounding sphere (xyz = center, w = radius) against 6 inward-facing planes (n.p + d >= 0 inside).
+fn {p}sphere_in_frustum(sphere: vec4<f32>, planes: array<vec4<f32>, 6>) -> bool {{
+    let p4 = vec4<f32>(sphere.xyz, 1.0);
+    let r = -sphere.w;
+    return dot(planes[0], p4) >= r
+        && dot(planes[1], p4) >= r
+        && dot(planes[2], p4) >= r
+        && dot(planes[3], p4) >= r
+        && dot(planes[4], p4) >= r
+        && dot(planes[5], p4) >= r;
+}}
+"
+        );
+    }
+
+    if let Some((dispatch, queue)) = bindings.amplification {
+        if need_mesh_dispatch {
+            let _ = writeln!(
+                out,
+                "struct {p}DispatchIndirectArgs {{
     x: u32,
     y: u32,
     z: u32,
 }}
-
-struct {p}MeshTaskQueue {{
+"
+            );
+        }
+        if need_mesh_tasks {
+            let _ = writeln!(
+                out,
+                "struct {p}MeshTaskQueue {{
     count: atomic<u32>,
     parents: array<u32>,
 }}
-
-const {p}MAX_MESH_GROUPS: u32 = {WEBGPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION}u;
-
-@group({g}) @binding({dispatch}) var<storage, read_write> {p}mesh_dispatch: {p}DispatchIndirectArgs;
-@group({g}) @binding({queue}) var<storage, read_write> {p}mesh_tasks: {p}MeshTaskQueue;
-
-// DispatchMesh from an amplification workgroup: call from one invocation; appends `count` mesh
+"
+            );
+        }
+        if need_max_mesh_groups {
+            let _ = writeln!(
+                out,
+                "const {p}MAX_MESH_GROUPS: u32 = {WEBGPU_MAX_COMPUTE_WORKGROUPS_PER_DIMENSION}u;\n"
+            );
+        }
+        if need_mesh_dispatch {
+            let _ = writeln!(
+                out,
+                "@group({g}) @binding({dispatch}) var<storage, read_write> {p}mesh_dispatch: {p}DispatchIndirectArgs;"
+            );
+        }
+        if need_mesh_tasks {
+            let _ = writeln!(
+                out,
+                "@group({g}) @binding({queue}) var<storage, read_write> {p}mesh_tasks: {p}MeshTaskQueue;"
+            );
+        }
+        if need_mesh_dispatch || need_mesh_tasks {
+            out.push('\n');
+        }
+        if emit_tasks {
+            let _ = writeln!(
+                out,
+                "// DispatchMesh from an amplification workgroup: call from one invocation; appends `count` mesh
 // groups whose parent is `task_group` and returns the first mesh group index.
 fn {p}emit_mesh_tasks(task_group: u32, count: u32) -> u32 {{
-    if (count == 0u) {{
-        return atomicLoad(&{p}mesh_tasks.count);
-    }}
     let limit = min({p}MAX_MESH_GROUPS, arrayLength(&{p}mesh_tasks.parents));
     let clamped = min(count, limit);
+    if (clamped == 0u) {{
+        return atomicLoad(&{p}mesh_tasks.count);
+    }}
+    let current = atomicLoad(&{p}mesh_tasks.count);
+    if (current >= limit) {{
+        return current;
+    }}
     let base = atomicAdd(&{p}mesh_tasks.count, clamped);
     if (base < limit) {{
         let write_count = min(clamped, limit - base);
@@ -773,23 +988,123 @@ fn {p}emit_mesh_tasks(task_group: u32, count: u32) -> u32 {{
     }}
     return base;
 }}
-
-fn {p}mesh_task_parent(mesh_group: u32) -> u32 {{
+"
+            );
+        }
+        if emit_task_parent {
+            let _ = writeln!(
+                out,
+                "fn {p}mesh_task_parent(mesh_group: u32) -> u32 {{
     let limit = arrayLength(&{p}mesh_tasks.parents);
     if (limit == 0u) {{
         return 0u;
     }}
     return {p}mesh_tasks.parents[min(mesh_group, limit - 1u)];
 }}
-
-// Run in a single invocation between the amplification and mesh passes; mesh groups beyond
+"
+            );
+        }
+        if emit_finalize {
+            let _ = writeln!(
+                out,
+                "// Run in a single invocation between the amplification and mesh passes; mesh groups beyond
 // {p}MAX_MESH_GROUPS are dropped.
 fn {p}finalize_mesh_dispatch() {{
     let limit = min({p}MAX_MESH_GROUPS, arrayLength(&{p}mesh_tasks.parents));
     let count = min(atomicLoad(&{p}mesh_tasks.count), limit);
     {p}mesh_dispatch = {p}DispatchIndirectArgs(count, 1u, 1u);
 }}"
-        );
+            );
+        }
     }
     Ok(out)
+}
+
+/// WGSL declarations and helpers for a `--mesh-compute` mesh shader's outputs (see the module
+/// documentation for the buffer contract). All identifiers start with `prefix`.
+///
+/// Emitted: `{p}Vertex` / `{p}Primitive` structs, the four storage bindings, the
+/// `drawIndexedIndirect` argument struct, `{p}meshlet_index`, `{p}vertex_slot`,
+/// `{p}allocate_primitives` (`SetMeshOutputCounts`; must be called by every invocation in
+/// workgroup-uniform control flow), `{p}write_vertex`, the topology's primitive writer
+/// (`{p}write_triangle` with `SV_CullPrimitive`, `{p}write_line`, or `{p}write_point`),
+/// `{p}write_primitive`, the frustum test `{p}sphere_in_frustum`, and, with
+/// [`MeshBindings::amplification`], `{p}emit_mesh_tasks` / `{p}mesh_task_parent` /
+/// `{p}finalize_mesh_dispatch`.
+pub fn mesh_output_wgsl(
+    signature: &MeshOutputSignature,
+    bindings: &MeshBindings,
+    prefix: &str,
+) -> Result<String, MeshLoweringError> {
+    let selected: BTreeSet<MeshHelper> = MeshHelper::ALL.into_iter().collect();
+    emit_mesh_output_wgsl_impl(
+        signature,
+        bindings,
+        prefix,
+        &selected,
+        &DirectMeshRefs::default(),
+        true,
+    )
+}
+
+/// Emit only the requested [`MeshHelper`] subset together with the minimal constants, structs,
+/// storage bindings, and `var<workgroup>` declarations required by those helpers.
+pub fn mesh_output_wgsl_selective(
+    signature: &MeshOutputSignature,
+    bindings: &MeshBindings,
+    prefix: &str,
+    helpers: &[MeshHelper],
+) -> Result<String, MeshLoweringError> {
+    let selected: BTreeSet<MeshHelper> = helpers.iter().copied().collect();
+    emit_mesh_output_wgsl_impl(
+        signature,
+        bindings,
+        prefix,
+        &selected,
+        &DirectMeshRefs::default(),
+        false,
+    )
+}
+
+/// Scan a mesh/amplification/finalize WGSL kernel body for `{prefix}*` references and emit ONLY
+/// the referenced [`MeshHelper`] functions, storage bindings, structs, constants, and
+/// `var<workgroup>` declarations.
+pub fn mesh_output_wgsl_for_source(
+    signature: &MeshOutputSignature,
+    bindings: &MeshBindings,
+    prefix: &str,
+    wgsl_body: &str,
+) -> Result<String, MeshLoweringError> {
+    let mut selected = BTreeSet::new();
+    let mut direct = DirectMeshRefs::default();
+    let topo = signature.topology;
+
+    for token in wgsl_body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        let Some(suffix) = token.strip_prefix(prefix) else {
+            continue;
+        };
+        if suffix.is_empty() {
+            continue;
+        }
+        for helper in MeshHelper::ALL {
+            if suffix == helper.function_suffix(topo) {
+                selected.insert(helper);
+            }
+        }
+        match suffix {
+            "Vertex" | "vertices" => direct.vertices = true,
+            "indices" => direct.indices = true,
+            "Primitive" | "primitives" => direct.primitives = true,
+            "DrawIndexedIndirectArgs" | "draw_args" => direct.draw_args = true,
+            "DispatchIndirectArgs" | "mesh_dispatch" => direct.mesh_dispatch = true,
+            "MeshTaskQueue" | "mesh_tasks" => direct.mesh_tasks = true,
+            "MAX_VERTICES" => direct.max_vertices = true,
+            "MAX_PRIMITIVES" => direct.max_primitives = true,
+            "INDICES_PER_PRIMITIVE" => direct.indices_per_primitive = true,
+            "MAX_MESH_GROUPS" => direct.max_mesh_groups = true,
+            _ => {}
+        }
+    }
+
+    emit_mesh_output_wgsl_impl(signature, bindings, prefix, &selected, &direct, false)
 }

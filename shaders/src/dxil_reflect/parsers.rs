@@ -16,6 +16,17 @@ use super::types::{
 // Low-level Safe Readers
 // ---------------------------------------------------------------------------
 
+#[inline(always)]
+fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+#[inline]
 pub(super) fn checked_add_offset(
     fourcc: &'static str,
     base: usize,
@@ -29,6 +40,7 @@ pub(super) fn checked_add_offset(
         })
 }
 
+#[inline]
 pub(super) fn checked_mul_size(
     fourcc: &'static str,
     count: usize,
@@ -43,6 +55,7 @@ pub(super) fn checked_mul_size(
         })
 }
 
+#[inline]
 pub(super) fn read_u32_checked(
     fourcc: &'static str,
     bytes: &[u8],
@@ -58,6 +71,7 @@ pub(super) fn read_u32_checked(
     Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
 }
 
+#[inline]
 pub(super) fn read_u8_checked(
     fourcc: &'static str,
     bytes: &[u8],
@@ -74,25 +88,33 @@ pub(super) fn read_u8_checked(
         })
 }
 
+#[inline]
 pub(super) fn ensure_slice(
     fourcc: &'static str,
     bytes: &[u8],
     offset: usize,
     length: usize,
 ) -> Result<(), DxilReflectError> {
+    ensure_subslice(fourcc, bytes, offset, length).map(|_| ())
+}
+
+#[inline]
+fn ensure_subslice<'a>(
+    fourcc: &'static str,
+    bytes: &'a [u8],
+    offset: usize,
+    length: usize,
+) -> Result<&'a [u8], DxilReflectError> {
     let end = offset.checked_add(length).ok_or_else(|| DxilReflectError::Overflow {
         fourcc,
         detail: format!("offset {offset} + length {length} overflow"),
     })?;
-    if end > bytes.len() {
-        return Err(DxilReflectError::OutOfBounds {
-            fourcc,
-            offset,
-            length,
-            chunk_len: bytes.len(),
-        });
-    }
-    Ok(())
+    bytes.get(offset..end).ok_or(DxilReflectError::OutOfBounds {
+        fourcc,
+        offset,
+        length,
+        chunk_len: bytes.len(),
+    })
 }
 
 pub(super) fn read_bounded_c_string(
@@ -103,45 +125,48 @@ pub(super) fn read_bounded_c_string(
     element_index: usize,
     max_len: usize,
 ) -> Result<String, DxilReflectError> {
+    let err = || DxilReflectError::InvalidSignatureString {
+        fourcc,
+        element_index,
+        offset,
+    };
     let off = offset as usize;
     if off < min_offset || off >= bytes.len() {
-        return Err(DxilReflectError::InvalidSignatureString {
-            fourcc,
-            element_index,
-            offset,
-        });
+        return Err(err());
     }
     let tail = &bytes[off..];
     let limit = tail.len().min(max_len);
-    let nul_pos = tail[..limit].iter().position(|&b| b == 0).ok_or(
-        DxilReflectError::InvalidSignatureString {
-            fourcc,
-            element_index,
-            offset,
-        },
-    )?;
-    if nul_pos == 0 {
-        return Err(DxilReflectError::InvalidSignatureString {
-            fourcc,
-            element_index,
-            offset,
-        });
-    }
-    let text = std::str::from_utf8(&tail[..nul_pos]).map_err(|_| {
-        DxilReflectError::InvalidSignatureString {
-            fourcc,
-            element_index,
-            offset,
+    let bounded = &tail[..limit];
+
+    // Single-pass scan for the NUL terminator, simultaneously classifying ASCII control bytes
+    // (`0x01..=0x1f`, `0x7f`) and non-ASCII bytes (`>= 0x80`).
+    let mut nul_pos = None;
+    let mut has_non_ascii = false;
+    for (idx, &b) in bounded.iter().enumerate() {
+        if b == 0 {
+            nul_pos = Some(idx);
+            break;
         }
-    })?;
-    if !text.chars().all(|c| !c.is_control()) {
-        return Err(DxilReflectError::InvalidSignatureString {
-            fourcc,
-            element_index,
-            offset,
-        });
+        if b < 0x20 || b == 0x7f {
+            return Err(err());
+        }
+        if b >= 0x80 {
+            has_non_ascii = true;
+        }
     }
-    Ok(text.to_string())
+    let Some(nul_pos) = nul_pos else {
+        return Err(err());
+    };
+    if nul_pos == 0 {
+        return Err(err());
+    }
+
+    let raw = &bounded[..nul_pos];
+    let text = std::str::from_utf8(raw).map_err(|_| err())?;
+    if has_non_ascii && text.chars().any(char::is_control) {
+        return Err(err());
+    }
+    Ok(text.to_owned())
 }
 
 // ---------------------------------------------------------------------------
@@ -157,14 +182,14 @@ pub(super) fn validate_dxil_chunk(payload: &[u8]) -> Result<(), DxilReflectError
             expected_min: DXIL_PROGRAM_HEADER_BYTES,
         });
     }
-    let size_in_uint32 = read_u32_checked(TAG, payload, 4)? as usize;
+    let size_in_uint32 = read_u32_le(payload, 4) as usize;
     if size_in_uint32 > 0 {
         let program_bytes =
             checked_mul_size(TAG, size_in_uint32, 4, "DXIL program dword size overflow")?;
         ensure_slice(TAG, payload, 0, program_bytes)?;
     }
-    let bitcode_offset = read_u32_checked(TAG, payload, 16)? as usize;
-    let bitcode_size = read_u32_checked(TAG, payload, 20)? as usize;
+    let bitcode_offset = read_u32_le(payload, 16) as usize;
+    let bitcode_size = read_u32_le(payload, 20) as usize;
     let bitcode_start =
         checked_add_offset(TAG, 8, bitcode_offset, "DXIL bitcode offset overflow")?;
     ensure_slice(TAG, payload, bitcode_start, bitcode_size)?;
@@ -198,17 +223,17 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
         });
     }
 
-    let raw_version = read_u32_checked(TAG, payload, 0)?;
+    let raw_version = read_u32_le(payload, 0);
     let version = match raw_version {
         1 => RootSignatureVersion::V1_0,
         2 => RootSignatureVersion::V1_1,
         other => return Err(DxilReflectError::UnsupportedRootSignatureVersion(other)),
     };
-    let num_parameters = read_u32_checked(TAG, payload, 4)? as usize;
-    let parameters_offset = read_u32_checked(TAG, payload, 8)? as usize;
-    let num_static_samplers = read_u32_checked(TAG, payload, 12)? as usize;
-    let static_samplers_offset = read_u32_checked(TAG, payload, 16)? as usize;
-    let flags = read_u32_checked(TAG, payload, 20)?;
+    let num_parameters = read_u32_le(payload, 4) as usize;
+    let parameters_offset = read_u32_le(payload, 8) as usize;
+    let num_static_samplers = read_u32_le(payload, 12) as usize;
+    let static_samplers_offset = read_u32_le(payload, 16) as usize;
+    let flags = read_u32_le(payload, 20);
 
     let mut parameters = Vec::new();
     if num_parameters > 0 {
@@ -226,7 +251,7 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
             RTS0_PARAM_HEADER_BYTES,
             "parameter header table size overflow",
         )?;
-        ensure_slice(TAG, payload, parameters_offset, table_bytes)?;
+        let param_table = ensure_subslice(TAG, payload, parameters_offset, table_bytes)?;
 
         parameters.reserve(num_parameters);
         let mut total_ranges = 0usize;
@@ -239,30 +264,13 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
             RootSignatureVersion::V1_1 => 12usize,
         };
 
-        for idx in 0..num_parameters {
-            let entry_delta = checked_mul_size(
-                TAG,
-                idx,
-                RTS0_PARAM_HEADER_BYTES,
-                "parameter entry offset overflow",
-            )?;
-            let entry_off = checked_add_offset(
-                TAG,
-                parameters_offset,
-                entry_delta,
-                "parameter entry offset overflow",
-            )?;
-            let param_type = read_u32_checked(TAG, payload, entry_off)?;
-            let raw_vis = read_u32_checked(
-                TAG,
-                payload,
-                checked_add_offset(TAG, entry_off, 4, "parameter visibility offset overflow")?,
-            )?;
-            let data_off = read_u32_checked(
-                TAG,
-                payload,
-                checked_add_offset(TAG, entry_off, 8, "parameter data offset overflow")?,
-            )? as usize;
+        for (idx, param_bytes) in param_table
+            .chunks_exact(RTS0_PARAM_HEADER_BYTES)
+            .enumerate()
+        {
+            let param_type = read_u32_le(param_bytes, 0);
+            let raw_vis = read_u32_le(param_bytes, 4);
+            let data_off = read_u32_le(param_bytes, 8) as usize;
 
             let visibility = D3dShaderVisibility::from_u32(raw_vis).ok_or(
                 DxilReflectError::InvalidShaderVisibility {
@@ -283,13 +291,9 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                             chunk_len: payload.len(),
                         });
                     }
-                    ensure_slice(TAG, payload, data_off, 8)?;
-                    let num_ranges = read_u32_checked(TAG, payload, data_off)? as usize;
-                    let ranges_off = read_u32_checked(
-                        TAG,
-                        payload,
-                        checked_add_offset(TAG, data_off, 4, "descriptor table ranges_off overflow")?,
-                    )? as usize;
+                    let tbl_hdr = ensure_subslice(TAG, payload, data_off, 8)?;
+                    let num_ranges = read_u32_le(tbl_hdr, 0) as usize;
+                    let ranges_off = read_u32_le(tbl_hdr, 4) as usize;
 
                     total_ranges =
                         total_ranges
@@ -315,29 +319,20 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                                 chunk_len: payload.len(),
                             });
                         }
-                        let ranges_bytes = checked_mul_size(
-                            TAG,
-                            num_ranges,
-                            range_stride,
-                            &format!("parameter {idx} descriptor ranges size overflow"),
-                        )?;
-                        ensure_slice(TAG, payload, ranges_off, ranges_bytes)?;
+                        let ranges_bytes = num_ranges.checked_mul(range_stride).ok_or_else(|| {
+                            DxilReflectError::Overflow {
+                                fourcc: TAG,
+                                detail: format!(
+                                    "parameter {idx} descriptor ranges size overflow"
+                                ),
+                            }
+                        })?;
+                        let range_table = ensure_subslice(TAG, payload, ranges_off, ranges_bytes)?;
 
                         ranges.reserve(num_ranges);
-                        for r_idx in 0..num_ranges {
-                            let r_delta = checked_mul_size(
-                                TAG,
-                                r_idx,
-                                range_stride,
-                                "descriptor range offset overflow",
-                            )?;
-                            let r_off = checked_add_offset(
-                                TAG,
-                                ranges_off,
-                                r_delta,
-                                "descriptor range offset overflow",
-                            )?;
-                            let raw_range_type = read_u32_checked(TAG, payload, r_off)?;
+                        let is_v1_1 = version == RootSignatureVersion::V1_1;
+                        for (r_idx, r_bytes) in range_table.chunks_exact(range_stride).enumerate() {
+                            let raw_range_type = read_u32_le(r_bytes, 0);
                             let range_type = DescriptorRangeType::from_u32(raw_range_type).ok_or(
                                 DxilReflectError::InvalidDescriptorRangeType {
                                     param_index: idx,
@@ -345,21 +340,9 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                                     raw: raw_range_type,
                                 },
                             )?;
-                            let num_descriptors = read_u32_checked(
-                                TAG,
-                                payload,
-                                checked_add_offset(TAG, r_off, 4, "range count offset overflow")?,
-                            )?;
-                            let base_shader_register = read_u32_checked(
-                                TAG,
-                                payload,
-                                checked_add_offset(TAG, r_off, 8, "range base register offset overflow")?,
-                            )?;
-                            let register_space = read_u32_checked(
-                                TAG,
-                                payload,
-                                checked_add_offset(TAG, r_off, 12, "range space offset overflow")?,
-                            )?;
+                            let num_descriptors = read_u32_le(r_bytes, 4);
+                            let base_shader_register = read_u32_le(r_bytes, 8);
+                            let register_space = read_u32_le(r_bytes, 12);
                             if num_descriptors > 0
                                 && num_descriptors != u32::MAX
                                 && base_shader_register
@@ -373,37 +356,10 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                                     ),
                                 });
                             }
-                            let (range_flags, offset_from_start) = match version {
-                                RootSignatureVersion::V1_0 => (
-                                    0u32,
-                                    read_u32_checked(
-                                        TAG,
-                                        payload,
-                                        checked_add_offset(
-                                            TAG,
-                                            r_off,
-                                            16,
-                                            "range table offset overflow",
-                                        )?,
-                                    )?,
-                                ),
-                                RootSignatureVersion::V1_1 => (
-                                    read_u32_checked(
-                                        TAG,
-                                        payload,
-                                        checked_add_offset(TAG, r_off, 16, "range flags offset overflow")?,
-                                    )?,
-                                    read_u32_checked(
-                                        TAG,
-                                        payload,
-                                        checked_add_offset(
-                                            TAG,
-                                            r_off,
-                                            20,
-                                            "range table offset overflow",
-                                        )?,
-                                    )?,
-                                ),
+                            let (range_flags, offset_from_start) = if is_v1_1 {
+                                (read_u32_le(r_bytes, 16), read_u32_le(r_bytes, 20))
+                            } else {
+                                (0u32, read_u32_le(r_bytes, 16))
                             };
                             ranges.push(DescriptorRange {
                                 range_type,
@@ -427,22 +383,14 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                             chunk_len: payload.len(),
                         });
                     }
-                    ensure_slice(TAG, payload, data_off, 12)?;
+                    let rc = ensure_subslice(TAG, payload, data_off, 12)?;
                     RootParameterKind::Constants32Bit {
-                        shader_register: read_u32_checked(TAG, payload, data_off)?,
-                        register_space: read_u32_checked(
-                            TAG,
-                            payload,
-                            checked_add_offset(TAG, data_off, 4, "root constants space offset overflow")?,
-                        )?,
-                        num_32bit_values: read_u32_checked(
-                            TAG,
-                            payload,
-                            checked_add_offset(TAG, data_off, 8, "root constants count offset overflow")?,
-                        )?,
+                        shader_register: read_u32_le(rc, 0),
+                        register_space: read_u32_le(rc, 4),
+                        num_32bit_values: read_u32_le(rc, 8),
                     }
                 }
-                2 | 3 | 4 => {
+                2..=4 => {
                     // Root CBV / SRV / UAV
                     if data_off < RTS0_HEADER_BYTES {
                         return Err(DxilReflectError::OutOfBounds {
@@ -452,20 +400,12 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                             chunk_len: payload.len(),
                         });
                     }
-                    ensure_slice(TAG, payload, data_off, root_desc_bytes)?;
-                    let shader_register = read_u32_checked(TAG, payload, data_off)?;
-                    let register_space = read_u32_checked(
-                        TAG,
-                        payload,
-                        checked_add_offset(TAG, data_off, 4, "root descriptor space offset overflow")?,
-                    )?;
+                    let rd = ensure_subslice(TAG, payload, data_off, root_desc_bytes)?;
+                    let shader_register = read_u32_le(rd, 0);
+                    let register_space = read_u32_le(rd, 4);
                     let desc_flags = match version {
                         RootSignatureVersion::V1_0 => 0u32,
-                        RootSignatureVersion::V1_1 => read_u32_checked(
-                            TAG,
-                            payload,
-                            checked_add_offset(TAG, data_off, 8, "root descriptor flags offset overflow")?,
-                        )?,
+                        RootSignatureVersion::V1_1 => read_u32_le(rd, 8),
                     };
                     match param_type {
                         2 => RootParameterKind::Cbv {
@@ -510,27 +450,14 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
             RTS0_STATIC_SAMPLER_BYTES,
             "static samplers table size overflow",
         )?;
-        ensure_slice(TAG, payload, static_samplers_offset, samplers_bytes)?;
+        let sampler_table = ensure_subslice(TAG, payload, static_samplers_offset, samplers_bytes)?;
 
         static_samplers.reserve(num_static_samplers);
-        for idx in 0..num_static_samplers {
-            let s_delta = checked_mul_size(
-                TAG,
-                idx,
-                RTS0_STATIC_SAMPLER_BYTES,
-                "static sampler entry offset overflow",
-            )?;
-            let s_off = checked_add_offset(
-                TAG,
-                static_samplers_offset,
-                s_delta,
-                "static sampler entry offset overflow",
-            )?;
-            let raw_vis = read_u32_checked(
-                TAG,
-                payload,
-                checked_add_offset(TAG, s_off, 48, "static sampler visibility offset overflow")?,
-            )?;
+        for (idx, s_bytes) in sampler_table
+            .chunks_exact(RTS0_STATIC_SAMPLER_BYTES)
+            .enumerate()
+        {
+            let raw_vis = read_u32_le(s_bytes, 48);
             let shader_visibility = D3dShaderVisibility::from_u32(raw_vis).ok_or(
                 DxilReflectError::InvalidShaderVisibility {
                     context: "static_sampler",
@@ -539,18 +466,18 @@ pub fn parse_rts0_chunk(payload: &[u8]) -> Result<RootSignature, DxilReflectErro
                 },
             )?;
             static_samplers.push(StaticSamplerDesc {
-                filter: read_u32_checked(TAG, payload, s_off)?,
-                address_u: read_u32_checked(TAG, payload, s_off + 4)?,
-                address_v: read_u32_checked(TAG, payload, s_off + 8)?,
-                address_w: read_u32_checked(TAG, payload, s_off + 12)?,
-                mip_lod_bias_bits: read_u32_checked(TAG, payload, s_off + 16)?,
-                max_anisotropy: read_u32_checked(TAG, payload, s_off + 20)?,
-                comparison_func: read_u32_checked(TAG, payload, s_off + 24)?,
-                border_color: read_u32_checked(TAG, payload, s_off + 28)?,
-                min_lod_bits: read_u32_checked(TAG, payload, s_off + 32)?,
-                max_lod_bits: read_u32_checked(TAG, payload, s_off + 36)?,
-                shader_register: read_u32_checked(TAG, payload, s_off + 40)?,
-                register_space: read_u32_checked(TAG, payload, s_off + 44)?,
+                filter: read_u32_le(s_bytes, 0),
+                address_u: read_u32_le(s_bytes, 4),
+                address_v: read_u32_le(s_bytes, 8),
+                address_w: read_u32_le(s_bytes, 12),
+                mip_lod_bias_bits: read_u32_le(s_bytes, 16),
+                max_anisotropy: read_u32_le(s_bytes, 20),
+                comparison_func: read_u32_le(s_bytes, 24),
+                border_color: read_u32_le(s_bytes, 28),
+                min_lod_bits: read_u32_le(s_bytes, 32),
+                max_lod_bits: read_u32_le(s_bytes, 36),
+                shader_register: read_u32_le(s_bytes, 40),
+                register_space: read_u32_le(s_bytes, 44),
                 shader_visibility,
             });
         }
@@ -589,8 +516,8 @@ pub fn parse_signature_elements(
         });
     }
 
-    let element_count = read_u32_checked(tag, payload, 0)? as usize;
-    let param_offset = read_u32_checked(tag, payload, 4)? as usize;
+    let element_count = read_u32_le(payload, 0) as usize;
+    let param_offset = read_u32_le(payload, 4) as usize;
     let stride = if is_v1 {
         SIG_V1_ELEMENT_BYTES
     } else {
@@ -613,17 +540,10 @@ pub fn parse_signature_elements(
             stride,
             "signature element table size overflow",
         )?;
-        ensure_slice(tag, payload, param_offset, table_bytes)?;
+        let elem_table = ensure_subslice(tag, payload, param_offset, table_bytes)?;
 
         elements.reserve(element_count);
-        for idx in 0..element_count {
-            let elem_delta = checked_mul_size(tag, idx, stride, "signature element offset overflow")?;
-            let off = checked_add_offset(
-                tag,
-                param_offset,
-                elem_delta,
-                "signature element offset overflow",
-            )?;
+        for (idx, eb) in elem_table.chunks_exact(stride).enumerate() {
             let (
                 stream,
                 name_offset,
@@ -636,26 +556,26 @@ pub fn parse_signature_elements(
                 min_precision,
             ) = if is_v1 {
                 (
-                    read_u32_checked(tag, payload, off)?,
-                    read_u32_checked(tag, payload, off + 4)?,
-                    read_u32_checked(tag, payload, off + 8)?,
-                    read_u32_checked(tag, payload, off + 12)?,
-                    read_u32_checked(tag, payload, off + 16)?,
-                    read_u32_checked(tag, payload, off + 20)?,
-                    read_u8_checked(tag, payload, off + 24)?,
-                    read_u8_checked(tag, payload, off + 25)?,
-                    read_u32_checked(tag, payload, off + 28)?,
+                    read_u32_le(eb, 0),
+                    read_u32_le(eb, 4),
+                    read_u32_le(eb, 8),
+                    read_u32_le(eb, 12),
+                    read_u32_le(eb, 16),
+                    read_u32_le(eb, 20),
+                    eb[24],
+                    eb[25],
+                    read_u32_le(eb, 28),
                 )
             } else {
                 (
                     0u32,
-                    read_u32_checked(tag, payload, off)?,
-                    read_u32_checked(tag, payload, off + 4)?,
-                    read_u32_checked(tag, payload, off + 8)?,
-                    read_u32_checked(tag, payload, off + 12)?,
-                    read_u32_checked(tag, payload, off + 16)?,
-                    read_u8_checked(tag, payload, off + 20)?,
-                    read_u8_checked(tag, payload, off + 21)?,
+                    read_u32_le(eb, 0),
+                    read_u32_le(eb, 4),
+                    read_u32_le(eb, 8),
+                    read_u32_le(eb, 12),
+                    read_u32_le(eb, 16),
+                    eb[20],
+                    eb[21],
                     0u32,
                 )
             };
@@ -697,7 +617,7 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
         });
     }
 
-    let runtime_info_size = read_u32_checked(TAG, payload, 0)?;
+    let runtime_info_size = read_u32_le(payload, 0);
     let rt_size = runtime_info_size as usize;
     if rt_size < PSV_MIN_RUNTIME_INFO_BYTES {
         return Err(DxilReflectError::TruncatedChunk {
@@ -706,10 +626,9 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
             expected_min: PSV_MIN_RUNTIME_INFO_BYTES,
         });
     }
-    ensure_slice(TAG, payload, 4, rt_size)?;
+    let rt = ensure_subslice(TAG, payload, 4, rt_size)?;
+    let after_rt = 4 + rt_size;
 
-    let after_rt = checked_add_offset(TAG, 4, rt_size, "PSV0 runtime info end offset overflow")?;
-    let rt = &payload[4..after_rt];
     let shader_stage = if rt.len() >= 25 {
         Some(DxilShaderKind::from_u16(u16::from(rt[24])))
     } else {
@@ -728,9 +647,9 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
                     | DxilShaderKind::Amplification
             )
         ) {
-        let x = read_u32_checked(TAG, rt, 36)?;
-        let y = read_u32_checked(TAG, rt, 40)?;
-        let z = read_u32_checked(TAG, rt, 44)?;
+        let x = read_u32_le(rt, 36);
+        let y = read_u32_le(rt, 40);
+        let z = read_u32_le(rt, 44);
         if x >= 1 && y >= 1 && z >= 1 {
             Some([x, y, z])
         } else {
@@ -741,7 +660,7 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
     };
 
     let mut resources = Vec::new();
-    let remaining_after_rt = payload.len().saturating_sub(after_rt);
+    let remaining_after_rt = payload.len() - after_rt;
     if remaining_after_rt > 0 && remaining_after_rt < 4 {
         return Err(DxilReflectError::TruncatedChunk {
             fourcc: TAG,
@@ -750,7 +669,7 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
         });
     }
     if remaining_after_rt >= 4 {
-        let resource_count = read_u32_checked(TAG, payload, after_rt)? as usize;
+        let resource_count = read_u32_le(payload, after_rt) as usize;
         if resource_count > MAX_TOTAL_DESCRIPTOR_RANGES {
             return Err(DxilReflectError::TooManyDescriptorRanges {
                 count: resource_count,
@@ -758,10 +677,8 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
             });
         }
         if resource_count > 0 {
-            let bind_size_off =
-                checked_add_offset(TAG, after_rt, 4, "PSV0 bind_info_size offset overflow")?;
-            ensure_slice(TAG, payload, bind_size_off, 4)?;
-            let bind_info_size = read_u32_checked(TAG, payload, bind_size_off)? as usize;
+            let bind_size_slice = ensure_subslice(TAG, payload, after_rt + 4, 4)?;
+            let bind_info_size = read_u32_le(bind_size_slice, 0) as usize;
             if bind_info_size < 16 {
                 return Err(DxilReflectError::TruncatedChunk {
                     fourcc: TAG,
@@ -769,34 +686,22 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
                     expected_min: 16,
                 });
             }
-            let table_start =
-                checked_add_offset(TAG, after_rt, 8, "PSV0 resource table start overflow")?;
+            let table_start = after_rt + 8;
             let table_bytes = checked_mul_size(
                 TAG,
                 resource_count,
                 bind_info_size,
                 "PSV0 resource binding table size overflow",
             )?;
-            ensure_slice(TAG, payload, table_start, table_bytes)?;
+            let res_table = ensure_subslice(TAG, payload, table_start, table_bytes)?;
 
             resources.reserve(resource_count);
-            for i in 0..resource_count {
-                let entry_delta = checked_mul_size(
-                    TAG,
-                    i,
-                    bind_info_size,
-                    "PSV0 resource entry offset overflow",
-                )?;
-                let off = checked_add_offset(
-                    TAG,
-                    table_start,
-                    entry_delta,
-                    "PSV0 resource entry offset overflow",
-                )?;
-                let res_type = read_u32_checked(TAG, payload, off)?;
-                let space = read_u32_checked(TAG, payload, off + 4)?;
-                let lower_bound = read_u32_checked(TAG, payload, off + 8)?;
-                let upper_bound = read_u32_checked(TAG, payload, off + 12)?;
+            let has_kind_and_flags = bind_info_size >= 24;
+            for (i, rb) in res_table.chunks_exact(bind_info_size).enumerate() {
+                let res_type = read_u32_le(rb, 0);
+                let space = read_u32_le(rb, 4);
+                let lower_bound = read_u32_le(rb, 8);
+                let upper_bound = read_u32_le(rb, 12);
                 if lower_bound > upper_bound {
                     return Err(DxilReflectError::InvalidResourceBounds {
                         fourcc: TAG,
@@ -805,11 +710,8 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
                         upper_bound,
                     });
                 }
-                let (res_kind, res_flags) = if bind_info_size >= 24 {
-                    (
-                        Some(read_u32_checked(TAG, payload, off + 16)?),
-                        Some(read_u32_checked(TAG, payload, off + 20)?),
-                    )
+                let (res_kind, res_flags) = if has_kind_and_flags {
+                    (Some(read_u32_le(rb, 16)), Some(read_u32_le(rb, 20)))
                 } else {
                     (None, None)
                 };
@@ -833,4 +735,84 @@ pub fn parse_psv0_chunk(payload: &[u8]) -> Result<PsvInfo, DxilReflectError> {
         workgroup_size,
         resources,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_bounded_c_string_handles_ascii_utf8_and_control_edge_cases() {
+        let mut buf = vec![0u8; 8];
+        buf.extend_from_slice(b"SV_Position\0");
+        let utf8_off = buf.len() as u32;
+        buf.extend_from_slice("TEX_αβ\0".as_bytes());
+        let c0_off = buf.len() as u32;
+        buf.extend_from_slice(b"BAD\x07NAME\0");
+        let del_off = buf.len() as u32;
+        buf.extend_from_slice(b"DEL\x7fCHAR\0");
+        let c1_off = buf.len() as u32;
+        buf.extend_from_slice("C1\u{0085}CTL\0".as_bytes());
+        let empty_off = buf.len() as u32;
+        buf.push(0);
+        let unterminated_off = buf.len() as u32;
+        buf.extend_from_slice(b"NO_NUL");
+
+        assert_eq!(
+            read_bounded_c_string("ISG1", &buf, 8, 8, 0, MAX_SEMANTIC_NAME_LEN).unwrap(),
+            "SV_Position"
+        );
+        assert_eq!(
+            read_bounded_c_string("ISG1", &buf, utf8_off, 8, 1, MAX_SEMANTIC_NAME_LEN).unwrap(),
+            "TEX_αβ"
+        );
+        assert!(read_bounded_c_string("ISG1", &buf, 4, 8, 2, MAX_SEMANTIC_NAME_LEN).is_err());
+        assert!(read_bounded_c_string("ISG1", &buf, c0_off, 8, 3, MAX_SEMANTIC_NAME_LEN).is_err());
+        assert!(read_bounded_c_string("ISG1", &buf, del_off, 8, 4, MAX_SEMANTIC_NAME_LEN).is_err());
+        assert!(read_bounded_c_string("ISG1", &buf, c1_off, 8, 5, MAX_SEMANTIC_NAME_LEN).is_err());
+        assert!(read_bounded_c_string("ISG1", &buf, empty_off, 8, 6, MAX_SEMANTIC_NAME_LEN).is_err());
+        assert!(
+            read_bounded_c_string("ISG1", &buf, unterminated_off, 8, 7, MAX_SEMANTIC_NAME_LEN)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn parse_psv0_handles_24_byte_records_and_rejects_inverted_bounds() {
+        let mut payload = Vec::new();
+        // PSVRuntimeInfo2 (48 bytes) for Compute with workgroup (8, 8, 1).
+        payload.extend_from_slice(&48u32.to_le_bytes());
+        let mut rt = [0u8; 48];
+        rt[24] = 5; // Compute
+        rt[25] = 0;
+        rt[26] = 0;
+        rt[36..40].copy_from_slice(&8u32.to_le_bytes());
+        rt[40..44].copy_from_slice(&8u32.to_le_bytes());
+        rt[44..48].copy_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&rt);
+        // 1 resource record of 24 bytes.
+        payload.extend_from_slice(&1u32.to_le_bytes());
+        payload.extend_from_slice(&24u32.to_le_bytes());
+        payload.extend_from_slice(&1u32.to_le_bytes()); // res_type
+        payload.extend_from_slice(&0u32.to_le_bytes()); // space
+        payload.extend_from_slice(&2u32.to_le_bytes()); // lower
+        payload.extend_from_slice(&5u32.to_le_bytes()); // upper
+        payload.extend_from_slice(&6u32.to_le_bytes()); // kind
+        payload.extend_from_slice(&0x10u32.to_le_bytes()); // flags
+
+        let info = parse_psv0_chunk(&payload).expect("valid PSV0");
+        assert_eq!(info.shader_stage, Some(DxilShaderKind::Compute));
+        assert_eq!(info.workgroup_size, Some([8, 8, 1]));
+        assert_eq!(info.resources.len(), 1);
+        assert_eq!(info.resources[0].res_kind, Some(6));
+        assert_eq!(info.resources[0].res_flags, Some(0x10));
+
+        // Corrupt lower_bound > upper_bound.
+        let lower_pos = 4 + 48 + 8 + 8;
+        payload[lower_pos..lower_pos + 4].copy_from_slice(&9u32.to_le_bytes());
+        assert!(matches!(
+            parse_psv0_chunk(&payload),
+            Err(DxilReflectError::InvalidResourceBounds { .. })
+        ));
+    }
 }

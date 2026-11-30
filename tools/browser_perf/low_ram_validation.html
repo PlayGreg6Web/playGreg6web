@@ -1,0 +1,8 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Low-RAM texture validation oracle</title>
+<p>Run <code>python3 server/serve_local.py --web . --port 8080</code> from the repository root, then open <code>http://127.0.0.1:8080/tools/browser_perf/low_ram_validation.html</code> in a WebGPU browser. All pixels are synthetic. Results are exposed as <code>window.lowRamValidation</code>.</p>
+<pre id="result">running</pre>
+<script src="../../web/workers/wgpu_staging_pool.js"></script>
+<script src="../../web/workers/texture_packets.js"></script>
+<script src="low_ram_validation.js"></script>

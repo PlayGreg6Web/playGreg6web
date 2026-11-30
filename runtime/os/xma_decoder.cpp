@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -55,20 +56,81 @@ public:
 
     // One bit, MSB first; call only after has_bits().
     uint32_t bit() {
-        const uint8_t byte = data_[size_t{packet_} * kPacketBytes + offset_ / 8];
-        const uint32_t b = (byte >> (7 - offset_ % 8)) & 1u;
+        const uint8_t byte = data_[size_t{packet_} * kPacketBytes + (offset_ >> 3u)];
+        const uint32_t b = (byte >> (7u - (offset_ & 7u))) & 1u;
         ++offset_;
         return b;
     }
     // Up to 32 bits within the current packet, without moving.
     uint32_t peek(uint32_t count) const {
-        uint32_t v = 0;
-        for (uint32_t i = 0; i < count; ++i) {
-            const uint32_t o = offset_ + i;
-            const uint8_t byte = data_[size_t{packet_} * kPacketBytes + o / 8];
-            v = (v << 1) | ((byte >> (7 - o % 8)) & 1u);
+        if (count == 0u) {
+            return 0u;
+        }
+        const uint8_t* pkt_base = data_ + size_t{packet_} * kPacketBytes;
+        uint32_t o = offset_;
+        uint32_t v = 0u;
+        uint32_t left = count;
+        while (left != 0u) {
+            const uint32_t avail = 8u - (o & 7u);
+            const uint32_t take = std::min(left, avail);
+            const uint8_t byte = pkt_base[o >> 3u];
+            v = (v << take) | ((byte >> (avail - take)) & ((1u << take) - 1u));
+            o += take;
+            left -= take;
         }
         return v;
+    }
+
+    // Gathers up to `want_bits` MSB-first bits across packet boundaries into `f.bits`
+    // (which must already be zeroed from `f.bits_gathered` onward).
+    void gather_bits(Frame& f, uint32_t want_bits) {
+        const size_t dst_cap = f.bits.size();
+        uint8_t* dst = f.bits.data();
+        while (want_bits > 0u && settle()) {
+            const uint32_t avail = kPacketBits - offset_;
+            uint32_t chunk = std::min(want_bits, avail);
+            const uint8_t* pkt_base = data_ + size_t{packet_} * kPacketBytes;
+            const uint32_t dst_bit_off = f.bits_gathered & 7u;
+            const uint32_t src_bit_off = offset_ & 7u;
+
+            if (dst_bit_off == 0u && chunk >= 8u) {
+                const uint32_t whole_bytes = chunk >> 3u;
+                const size_t dst_byte = f.bits_gathered >> 3u;
+                const size_t src_byte = offset_ >> 3u;
+                const size_t limit = dst_byte < dst_cap ? std::min<size_t>(whole_bytes, dst_cap - dst_byte) : 0u;
+                if (src_bit_off == 0u) {
+                    if (limit != 0u) {
+                        std::memcpy(dst + dst_byte, pkt_base + src_byte, limit);
+                    }
+                } else {
+                    const uint32_t lshift = src_bit_off;
+                    const uint32_t rshift = 8u - src_bit_off;
+                    for (size_t i = 0; i < limit; ++i) {
+                        dst[dst_byte + i] = static_cast<uint8_t>(
+                            (static_cast<uint32_t>(pkt_base[src_byte + i]) << lshift) |
+                            (static_cast<uint32_t>(pkt_base[src_byte + i + 1u]) >> rshift));
+                    }
+                }
+                const uint32_t bits_done = whole_bytes << 3u;
+                offset_ += bits_done;
+                f.bits_gathered += bits_done;
+                want_bits -= bits_done;
+                chunk -= bits_done;
+            }
+
+            if (chunk > 0u) {
+                const uint32_t step_bits = (dst_bit_off != 0u) ? std::min(chunk, 8u - dst_bit_off) : chunk;
+                for (uint32_t i = 0u; i < step_bits; ++i) {
+                    const uint32_t b = bit();
+                    const size_t byte_idx = f.bits_gathered >> 3u;
+                    if (byte_idx < dst_cap && b != 0u) {
+                        dst[byte_idx] |= static_cast<uint8_t>(0x80u >> (f.bits_gathered & 7u));
+                    }
+                    ++f.bits_gathered;
+                }
+                want_bits -= step_bits;
+            }
+        }
     }
 
 private:
@@ -77,16 +139,6 @@ private:
     uint32_t packet_ = 0;
     uint32_t offset_ = 0;
 };
-
-void put_bit(Frame& f, uint32_t b) {
-    const size_t byte_idx = f.bits_gathered / 8;
-    if (byte_idx < f.bits.size()) {
-        if (b != 0) {
-            f.bits[byte_idx] |= static_cast<uint8_t>(0x80u >> (f.bits_gathered % 8));
-        }
-    }
-    ++f.bits_gathered;
-}
 
 class SilenceDecoder final : public FrameDecoder {
 public:
@@ -301,12 +353,20 @@ void fft_forward_positive(float* re, float* im, uint32_t m) {
             std::swap(im[i], im[j]);
         }
     }
-    // Cooley-Tukey butterflies.
-    for (uint32_t len = 2u; len <= m; len <<= 1u) {
+    // Cooley-Tukey butterflies (precomputed stage twiddles for len in {2, 4, ..., 256}).
+    static const auto kStageTwiddles = [] {
+        std::array<std::array<float, 2>, 8> t{};
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            const uint32_t len = 2u << s;
+            const double ang = (2.0 * kPi) / static_cast<double>(len);
+            t[s] = {static_cast<float>(std::cos(ang)), static_cast<float>(std::sin(ang))};
+        }
+        return t;
+    }();
+    for (uint32_t s = 0u, len = 2u; len <= m; ++s, len <<= 1u) {
         const uint32_t half = len >> 1u;
-        const double ang = (2.0 * kPi) / static_cast<double>(len);
-        const float wlen_r = static_cast<float>(std::cos(ang));
-        const float wlen_i = static_cast<float>(std::sin(ang));
+        const float wlen_r = kStageTwiddles[s][0];
+        const float wlen_i = kStageTwiddles[s][1];
         for (uint32_t i = 0u; i < m; i += len) {
             float wr = 1.0f;
             float wi = 0.0f;
@@ -1109,10 +1169,17 @@ public:
                 }
 
                 // Inverse quantization: val * 10^((quant_step - sf_band) / 20) with exponent clamp.
+                static const auto kInvQuantLut = [] {
+                    std::array<float, 481> lut{};
+                    for (int32_t i = 0; i <= 480; ++i) {
+                        const int32_t diff = i - 240;
+                        lut[static_cast<size_t>(i)] = std::pow(10.0f, static_cast<float>(diff) * 0.05f);
+                    }
+                    return lut;
+                }();
                 for (uint32_t b = 0u; b < sfb.num_bands; ++b) {
-                    const float exp_val = std::clamp(
-                        static_cast<float>(ch_q[g] - sf[b]) * 0.05f, -12.0f, 12.0f);
-                    const float scale = std::pow(10.0f, exp_val);
+                    const int32_t diff = std::clamp(ch_q[g] - sf[b], -240, 240);
+                    const float scale = kInvQuantLut[static_cast<size_t>(diff + 240)];
                     const uint32_t start = sfb.offsets[b];
                     const uint32_t end = sfb.offsets[b + 1u];
                     for (uint32_t k = start; k < end; ++k) {
@@ -1342,15 +1409,15 @@ std::optional<uint32_t> first_frame_from(const uint8_t* data, uint32_t packets, 
     return std::nullopt;
 }
 
-std::optional<Frame> read_frame(const uint8_t* data, uint32_t packets, uint32_t at) {
+bool read_frame_into(const uint8_t* data, uint32_t packets, uint32_t at, Frame& f) {
     if (data == nullptr || packets == 0u || packets > kMaxAddressablePackets) {
-        return std::nullopt;
+        return false;
     }
     if (at < kPacketHeaderBits || (at % kPacketBits) < kPacketHeaderBits) {
         const uint32_t pkt = at / kPacketBits;
         const auto first = first_frame_from(data, packets, pkt);
         if (!first) {
-            return std::nullopt;
+            return false;
         }
         at = *first;
     }
@@ -1358,44 +1425,50 @@ std::optional<Frame> read_frame(const uint8_t* data, uint32_t packets, uint32_t 
     for (uint64_t guard = 0u; guard <= packets; ++guard) {
         PacketWalker w(data, packets, at);
         if (!w.has_bits() || !w.position_fits_u32()) {
-            return std::nullopt;
+            return false;
         }
         if (w.left_in_packet() <= kFrameLengthBits || w.peek(kFrameLengthBits) == kNoFrame) {
             const PacketHeader h = parse_packet_header(data + size_t{w.packet()} * kPacketBytes);
             const uint64_t next_pkt = uint64_t{w.packet()} + 1u + uint64_t{h.skip_packets};
             if (next_pkt >= packets) {
-                return std::nullopt;
+                return false;
             }
             const auto next = first_frame_from(data, packets, static_cast<uint32_t>(next_pkt));
             if (!next || *next <= at) {
-                return std::nullopt;
+                return false;
             }
             at = *next;
             continue;
         }
-        Frame f;
-        f.start = w.position();
-        f.length = w.peek(kFrameLengthBits);
-        if (f.length <= kFrameLengthBits) {
-            return std::nullopt;
+        const uint32_t start = w.position();
+        const uint32_t length = w.peek(kFrameLengthBits);
+        if (length <= kFrameLengthBits) {
+            return false;
         }
-        f.bits.assign((f.length + 7u) / 8u, 0u);
-        while (f.bits_gathered < f.length && w.has_bits()) {
-            put_bit(f, w.bit());
-        }
+        f.start = start;
+        f.end = 0u;
+        f.length = length;
+        f.next = 0u;
+        f.has_next = false;
+        f.complete = true;
+        f.bits_gathered = 0u;
+        const size_t needed_bytes = (size_t{length} + 7u) / 8u;
+        f.bits.resize(needed_bytes);
+        std::memset(f.bits.data(), 0, needed_bytes);
+        w.gather_bits(f, length);
         f.end = w.position_fits_u32() ? w.position() : std::numeric_limits<uint32_t>::max();
         if (f.bits_gathered < f.length) {
             f.complete = false;
-            return f;
+            return true;
         }
         // The next frame follows in this packet unless the rest of it is padding.
         if (w.left_in_packet() > kFrameLengthBits && w.peek(kFrameLengthBits) != kNoFrame) {
             if (!w.position_fits_u32()) {
-                return std::nullopt;
+                return false;
             }
             f.next = w.position();
             f.has_next = true;
-            return f;
+            return true;
         }
         uint64_t following = w.packet();
         if (w.left_in_packet() > 0u) {
@@ -1413,9 +1486,17 @@ std::optional<Frame> read_frame(const uint8_t* data, uint32_t packets, uint32_t 
             f.has_next = false;
             f.next = 0u;
         }
-        return f;
+        return true;
     }
-    return std::nullopt;
+    return false;
+}
+
+std::optional<Frame> read_frame(const uint8_t* data, uint32_t packets, uint32_t at) {
+    Frame f;
+    if (!read_frame_into(data, packets, at, f)) {
+        return std::nullopt;
+    }
+    return f;
 }
 
 bool continue_frame(const uint8_t* data, uint32_t packets, uint32_t count, Frame& frame) {
@@ -1430,11 +1511,10 @@ bool continue_frame(const uint8_t* data, uint32_t packets, uint32_t count, Frame
         return false;
     }
     PacketWalker w(data, packets, kPacketHeaderBits);
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (frame.bits_gathered >= frame.length || !w.has_bits()) {
-            return false;
-        }
-        put_bit(frame, w.bit());
+    const uint32_t before = frame.bits_gathered;
+    w.gather_bits(frame, count);
+    if (frame.bits_gathered - before < count) {
+        return false;
     }
     frame.complete = frame.bits_gathered == frame.length;
     return true;
@@ -1450,12 +1530,28 @@ std::unique_ptr<FrameDecoder> make_wmapro_decoder() {
 
 namespace {
 
-const uint8_t* map_input(Context ctx, unsigned buffer, const ApuMap& map, uint32_t& packets) {
+struct InputMapCache {
+    uint32_t addr = 0u;
+    uint32_t packets = 0u;
+    const uint8_t* ptr = nullptr;
+};
+
+const uint8_t* map_input(Context ctx, unsigned buffer, const ApuMap& map, uint32_t& packets, InputMapCache& cache) {
     packets = ctx.input_packets(buffer);
-    if (packets == 0) {
+    if (packets == 0u) {
         return nullptr;
     }
-    return map(ctx.input_address(buffer) & ~kPacketAlignMask, size_t{packets} * kPacketBytes);
+    const uint32_t aligned_addr = ctx.input_address(buffer) & ~kPacketAlignMask;
+    if (cache.ptr != nullptr && cache.addr == aligned_addr && cache.packets == packets) {
+        return cache.ptr;
+    }
+    const uint8_t* ptr = map(aligned_addr, size_t{packets} * kPacketBytes);
+    if (ptr != nullptr) {
+        cache.addr = aligned_addr;
+        cache.packets = packets;
+        cache.ptr = ptr;
+    }
+    return ptr;
 }
 
 // Decodes `frame` into the voice's PCM queue. `cut` (samples per channel, 0 = all) shortens it.
@@ -1475,12 +1571,12 @@ void emit(Context ctx, Voice& v, const Frame& frame, uint32_t cut) {
     const uint32_t keep = cut != 0 ? std::min(cut, kFrameSamples) : kFrameSamples;
     const uint32_t drop = std::min(v.skip, keep);
     v.skip -= drop;
-    v.pcm.insert(v.pcm.end(), pcm + size_t{drop} * channels, pcm + size_t{keep} * channels);
+    v.pcm.push_range(pcm + size_t{drop} * channels, size_t{keep - drop} * channels);
 }
 
 // One step towards more PCM. True: a frame was emitted or the input state moved (call again);
 // false: no input to decode now.
-bool step(Context ctx, Voice& v, const ApuMap& map) {
+bool step(Context ctx, Voice& v, const ApuMap& map, InputMapCache& in_cache) {
     if (v.ended) {
         if (!ctx.input_valid(0) && !ctx.input_valid(1)) {
             return false;
@@ -1502,7 +1598,7 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
         ++v.stats.input_switches;
     }
     uint32_t packets = 0;
-    const uint8_t* data = map_input(ctx, cur, map, packets);
+    const uint8_t* data = map_input(ctx, cur, map, packets, in_cache);
     if (data == nullptr) {
         ctx.set_input_valid(cur, false);
         ++v.stats.bad_frames;
@@ -1510,6 +1606,9 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
     }
     if (v.partial && ctx.read_bit() >= kPacketHeaderBits) {
         // The guest explicitly sought into a new bit offset: drop any stale partial frame.
+        if (v.partial->bits.capacity() > v.frame_scratch.bits.capacity()) {
+            v.frame_scratch.bits.swap(v.partial->bits);
+        }
         v.partial.reset();
     }
     if (v.partial && ctx.read_bit() < kPacketHeaderBits) {
@@ -1536,6 +1635,9 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
                 v.skip = ctx.loop_skip_subframes() * kSubframeSamples;
                 ctx.set_read_bit(ctx.loop_start_bit());
                 ++v.stats.loops;
+                if (f.bits.capacity() > v.frame_scratch.bits.capacity()) {
+                    v.frame_scratch.bits.swap(f.bits);
+                }
                 return true;
             }
             emit(ctx, v, f, 0);
@@ -1549,6 +1651,7 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
             v.partial = std::move(f);
             ctx.set_input_valid(cur, false);
             ctx.set_read_bit(0);
+            return true;
         } else {
             ++v.stats.bad_frames;
             const auto first = first_frame_from(data, packets, 0);
@@ -1558,29 +1661,32 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
                 ctx.set_input_valid(cur, false);
             }
         }
+        if (f.bits.capacity() > v.frame_scratch.bits.capacity()) {
+            v.frame_scratch.bits.swap(f.bits);
+        }
         return true;
     }
-    std::optional<Frame> frame = read_frame(data, packets, ctx.read_bit());
-    if (!frame) {
+    if (!read_frame_into(data, packets, ctx.read_bit(), v.frame_scratch)) {
         ctx.set_input_valid(cur, false);
         ctx.set_read_bit(0);
         return true;
     }
-    if (!frame->complete) {
-        v.partial = std::move(frame);
+    if (!v.frame_scratch.complete) {
+        v.partial = std::move(v.frame_scratch);
         ctx.set_input_valid(cur, false);
         ctx.set_read_bit(0);
         return true;
     }
     // The loop end lies in this frame: cut it after the loop's end subframe and go back.
-    // Bounded by frame->end when !frame->has_next so a loop_end in the other buffer never triggers
+    // Bounded by frame.end when !frame.has_next so a loop_end in the other buffer never triggers
     // a premature loop on the last frame of the current buffer.
+    const Frame& frame = v.frame_scratch;
     const uint32_t loops = ctx.loop_count();
     const uint32_t loop_end = ctx.loop_end_bit();
-    const uint32_t frame_end = frame->has_next ? frame->next : frame->end;
-    const bool at_loop_end = loops > 0 && loop_end != 0 && loop_end >= frame->start && loop_end < frame_end;
+    const uint32_t frame_end = frame.has_next ? frame.next : frame.end;
+    const bool at_loop_end = loops > 0 && loop_end != 0 && loop_end >= frame.start && loop_end < frame_end;
     if (at_loop_end) {
-        emit(ctx, v, *frame, (ctx.loop_end_subframe() + 1) * kSubframeSamples);
+        emit(ctx, v, frame, (ctx.loop_end_subframe() + 1) * kSubframeSamples);
         if (loops != kLoopForever) {
             ctx.set_field(0, 12, 8, loops - 1);
         }
@@ -1592,9 +1698,9 @@ bool step(Context ctx, Voice& v, const ApuMap& map) {
         ++v.stats.loops;
         return true;
     }
-    emit(ctx, v, *frame, 0);
-    if (frame->has_next) {
-        ctx.set_read_bit(frame->next);
+    emit(ctx, v, frame, 0);
+    if (frame.has_next) {
+        ctx.set_read_bit(frame.next);
     } else {
         ctx.set_input_valid(cur, false);
         ctx.set_read_bit(0);
@@ -1626,10 +1732,18 @@ void advance_read(Context ctx, uint32_t blocks) {
 uint32_t pump(Context ctx, Voice& v, const ApuMap& map) {
     uint32_t written = 0;
     const uint32_t ring = ctx.ring_blocks();
+    const uint32_t out_base_addr = ctx.output_address();
+    uint8_t* out_ring = nullptr;
+    const uint64_t ring_bytes = uint64_t{ring} * kBlockBytes;
+    if (ring > 0u && uint64_t{out_base_addr} + ring_bytes <= 0x100000000ull) {
+        out_ring = map(out_base_addr, static_cast<size_t>(ring_bytes));
+    }
+    InputMapCache in_cache{};
+    int16_t block_pcm[kBlockSamples];
     // Bounded: a ring of 32 blocks, a few steps per block.
     for (uint32_t guard = 0; guard < 2 * 32 && ctx.output_writable(); ++guard) {
         for (uint32_t steps = 0; v.pcm.size() < kBlockSamples && steps < 64; ++steps) {
-            if (!step(ctx, v, map)) {
+            if (!step(ctx, v, map, in_cache)) {
                 break;
             }
         }
@@ -1637,24 +1751,38 @@ uint32_t pump(Context ctx, Voice& v, const ApuMap& map) {
             break;  // wait for more input (a short tail is written once the stream has ended)
         }
         const uint32_t write = ctx.write_block();
-        const uint64_t out_addr = uint64_t{ctx.output_address()} + uint64_t{write} * kBlockBytes;
-        if (out_addr > 0xFFFFFFFFull || out_addr + kBlockBytes > 0x100000000ull) {
-            break;
-        }
-        uint8_t* out = map(static_cast<uint32_t>(out_addr), kBlockBytes);
-        if (out == nullptr) {
-            break;
-        }
-        for (uint32_t i = 0; i < kBlockSamples; ++i) {
-            int16_t s = 0;
-            if (!v.pcm.empty()) {
-                s = v.pcm.front();
-                v.pcm.pop_front();
+        const uint32_t cur_out_base = ctx.output_address();
+        uint8_t* out = nullptr;
+        if (out_ring != nullptr && cur_out_base == out_base_addr && write < ring) {
+            out = out_ring + size_t{write} * kBlockBytes;
+        } else {
+            const uint64_t out_addr = uint64_t{cur_out_base} + uint64_t{write} * kBlockBytes;
+            if (out_addr > 0xFFFFFFFFull || out_addr + kBlockBytes > 0x100000000ull) {
+                break;
             }
+            out = map(static_cast<uint32_t>(out_addr), kBlockBytes);
+            if (out == nullptr) {
+                break;
+            }
+        }
+        const size_t popped = v.pcm.pop_padded(block_pcm, kBlockSamples);
+        int16_t peak = v.stats.peak;
+        for (size_t i = 0; i < popped; ++i) {
+            const int16_t s = block_pcm[i];
             const int16_t mag = s == INT16_MIN ? INT16_MAX : static_cast<int16_t>(s < 0 ? -s : s);
-            v.stats.peak = std::max(v.stats.peak, mag);
-            out[2 * i] = static_cast<uint8_t>(static_cast<uint16_t>(s));
-            out[2 * i + 1] = static_cast<uint8_t>(static_cast<uint16_t>(s) >> 8);
+            if (mag > peak) {
+                peak = mag;
+            }
+        }
+        v.stats.peak = peak;
+        if constexpr (std::endian::native == std::endian::little) {
+            std::memcpy(out, block_pcm, kBlockBytes);
+        } else {
+            for (uint32_t i = 0; i < kBlockSamples; ++i) {
+                const uint16_t u = static_cast<uint16_t>(block_pcm[i]);
+                out[2 * i] = static_cast<uint8_t>(u);
+                out[2 * i + 1] = static_cast<uint8_t>(u >> 8);
+            }
         }
         const uint32_t next = (write + 1) % ring;
         ctx.set_write_block(next);

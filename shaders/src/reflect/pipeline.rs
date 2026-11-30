@@ -1,6 +1,7 @@
 //! Pipeline layout merging across shader stages and WebGPU baseline limit validation.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
 use crate::compat::{
     WEBGPU_MAX_BIND_GROUPS, WEBGPU_MAX_STORAGE_BUFFERS_PER_SHADER_STAGE,
@@ -10,9 +11,9 @@ use crate::convert::ShaderStage;
 use crate::lower::WEBGPU_MAX_BINDINGS_PER_GROUP;
 
 use super::types::{
-    BindGroupLayoutDesc, BindingLayout, BindingSide, BufferBindingType, EntryPointReflection,
-    LayoutEntry, MAX_REFLECTED_GROUPS, PipelineLayoutDesc, ReflectError, ReflectedBinding,
-    ShaderIo, TextureSampleType, WEBGPU_MAX_COLOR_ATTACHMENTS,
+    BindGroupLayoutDesc, BindingLayout, BufferBindingType, EntryPointReflection, LayoutEntry,
+    MAX_REFLECTED_GROUPS, PipelineLayoutDesc, ReflectError, ReflectedBinding, ShaderIo,
+    TextureSampleType, WEBGPU_MAX_COLOR_ATTACHMENTS,
     WEBGPU_MAX_DYNAMIC_STORAGE_BUFFERS_PER_PIPELINE_LAYOUT,
     WEBGPU_MAX_DYNAMIC_UNIFORM_BUFFERS_PER_PIPELINE_LAYOUT,
     WEBGPU_MAX_SAMPLED_TEXTURES_PER_SHADER_STAGE, WEBGPU_MAX_SAMPLERS_PER_SHADER_STAGE,
@@ -53,15 +54,24 @@ pub fn stage_layout(entry: &EntryPointReflection) -> Result<PipelineLayoutDesc, 
 
 pub(super) fn merge_stages(stages: &[&EntryPointReflection]) -> Result<PipelineLayoutDesc, ReflectError> {
     let mut ordered_stages: Vec<&EntryPointReflection> = stages.to_vec();
-    ordered_stages.sort_by(|a, b| (a.stage, a.name.as_str()).cmp(&(b.stage, b.name.as_str())));
+    if ordered_stages.len() > 1 {
+        ordered_stages.sort_by(|a, b| (a.stage, a.name.as_str()).cmp(&(b.stage, b.name.as_str())));
+    }
 
-    let mut groups: BTreeMap<u32, BTreeMap<u32, (LayoutEntry, BindingSide)>> = BTreeMap::new();
+    let mut groups: BTreeMap<
+        u32,
+        BTreeMap<u32, (LayoutEntry, &EntryPointReflection, &ReflectedBinding)>,
+    > = BTreeMap::new();
     for ep in ordered_stages {
         let visibility = stage_visibility(ep.stage);
         let mut ordered_bindings: Vec<&ReflectedBinding> = ep.bindings.iter().collect();
-        ordered_bindings.sort();
+        if !ordered_bindings.is_sorted() {
+            ordered_bindings.sort();
+        }
 
-        let mut stage_slots: BTreeMap<(u32, u32), BindingSide> = BTreeMap::new();
+        // Since `ordered_bindings` is sorted by `(group, binding, ...)`, any intra-stage
+        // duplicate `(group, binding)` appears consecutively.
+        let mut prev_slot: Option<(u32, u32, &ReflectedBinding)> = None;
         for b in ordered_bindings {
             if b.group >= MAX_REFLECTED_GROUPS {
                 return Err(ReflectError::GroupIndexTooLarge {
@@ -69,16 +79,18 @@ pub(super) fn merge_stages(stages: &[&EntryPointReflection]) -> Result<PipelineL
                     max: MAX_REFLECTED_GROUPS,
                 });
             }
-            let side = binding_side_for(ep.stage, &ep.name, b);
-            if let Some(first) = stage_slots.get(&(b.group, b.binding)) {
+            if let Some((pg, pb, prev_b)) = prev_slot
+                && pg == b.group
+                && pb == b.binding
+            {
                 return Err(ReflectError::BindingConflict {
                     group: b.group,
                     binding: b.binding,
-                    first: Box::new(first.clone()),
-                    second: Box::new(side),
+                    first: Box::new(binding_side_for(ep.stage, &ep.name, prev_b)),
+                    second: Box::new(binding_side_for(ep.stage, &ep.name, b)),
                 });
             }
-            stage_slots.insert((b.group, b.binding), side.clone());
+            prev_slot = Some((b.group, b.binding, b));
 
             let Some(layout) = b.layout else {
                 continue;
@@ -94,17 +106,22 @@ pub(super) fn merge_stages(stages: &[&EntryPointReflection]) -> Result<PipelineL
                                 visibility,
                                 layout,
                             },
-                            side,
+                            ep,
+                            b,
                         ),
                     );
                 }
-                Some((entry, first)) => {
+                Some((entry, first_ep, first_b)) => {
                     let Some(merged) = merge_layouts(entry.layout, layout) else {
                         return Err(ReflectError::BindingConflict {
                             group: b.group,
                             binding: b.binding,
-                            first: Box::new(first.clone()),
-                            second: Box::new(side),
+                            first: Box::new(binding_side_for(
+                                first_ep.stage,
+                                &first_ep.name,
+                                first_b,
+                            )),
+                            second: Box::new(binding_side_for(ep.stage, &ep.name, b)),
                         });
                     };
                     entry.layout = merged;
@@ -122,7 +139,7 @@ pub(super) fn merge_stages(stages: &[&EntryPointReflection]) -> Result<PipelineL
         .map(|g| BindGroupLayoutDesc {
             entries: groups
                 .get(&g)
-                .map(|slots| slots.values().map(|(entry, _)| *entry).collect())
+                .map(|slots| slots.values().map(|(entry, _, _)| *entry).collect())
                 .unwrap_or_default(),
         })
         .collect();
@@ -196,17 +213,19 @@ pub struct LimitViolation {
 }
 
 impl LimitViolation {
-    pub(super) fn to_json(&self) -> String {
-        format!(
-            "{{\"limit\":\"{}\",\"stage\":{},\"count\":{},\"max\":{}}}",
-            self.limit,
-            match self.stage {
-                Some(stage) => format!("\"{}\"", stage.as_str()),
-                None => "null".to_string(),
-            },
-            self.count,
-            self.max
-        )
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push_str("{\"limit\":\"");
+        out.push_str(self.limit);
+        out.push_str("\",\"stage\":");
+        match self.stage {
+            Some(stage) => {
+                out.push('"');
+                out.push_str(stage.as_str());
+                out.push('"');
+            }
+            None => out.push_str("null"),
+        }
+        let _ = write!(out, ",\"count\":{},\"max\":{}}}", self.count, self.max);
     }
 }
 
@@ -235,101 +254,96 @@ pub fn check_pipeline_limits(
         u64::from(WEBGPU_MAX_BIND_GROUPS),
     );
 
-    let entries: Vec<&LayoutEntry> = layout
-        .bind_group_layouts
-        .iter()
-        .flat_map(|bgl| bgl.entries.iter())
-        .collect();
+    const STAGES: [ShaderStage; 3] = [
+        ShaderStage::Vertex,
+        ShaderStage::Fragment,
+        ShaderStage::Compute,
+    ];
+    let mut highest_binding = 0u64;
+    let mut dyn_uniform = 0u64;
+    let mut dyn_storage = 0u64;
+    let mut max_uniform_size = 0u64;
+    let mut max_storage_size = 0u64;
+    // Per-stage counts indexed by STAGES order: [sampled, samplers, storage_buffers, uniform_buffers, storage_textures]
+    let mut stage_counts = [[0u64; 5]; 3];
 
-    let highest_binding = entries
-        .iter()
-        .map(|e| u64::from(e.binding) + 1)
-        .max()
-        .unwrap_or(0);
+    for bgl in &layout.bind_group_layouts {
+        for e in &bgl.entries {
+            highest_binding = highest_binding.max(u64::from(e.binding) + 1);
+            let slot_idx = match e.layout {
+                BindingLayout::Buffer {
+                    ty: BufferBindingType::Uniform,
+                    has_dynamic_offset,
+                    min_binding_size,
+                } => {
+                    if has_dynamic_offset {
+                        dyn_uniform += 1;
+                    }
+                    max_uniform_size = max_uniform_size.max(min_binding_size);
+                    3
+                }
+                BindingLayout::Buffer {
+                    has_dynamic_offset,
+                    min_binding_size,
+                    ..
+                } => {
+                    if has_dynamic_offset {
+                        dyn_storage += 1;
+                    }
+                    max_storage_size = max_storage_size.max(min_binding_size);
+                    2
+                }
+                BindingLayout::Sampler { .. } => 1,
+                BindingLayout::Texture { .. } => 0,
+                BindingLayout::StorageTexture { .. } => 4,
+            };
+            let vis = e.visibility;
+            if (vis & stage_visibility(ShaderStage::Vertex)) != 0 {
+                stage_counts[0][slot_idx] += 1;
+            }
+            if (vis & stage_visibility(ShaderStage::Fragment)) != 0 {
+                stage_counts[1][slot_idx] += 1;
+            }
+            if (vis & stage_visibility(ShaderStage::Compute)) != 0 {
+                stage_counts[2][slot_idx] += 1;
+            }
+        }
+    }
+
     push(
         "maxBindingsPerBindGroup",
         None,
         highest_binding,
         WEBGPU_MAX_BINDINGS_PER_GROUP as u64,
     );
-
-    let count_dynamic = |wanted: &[BufferBindingType]| {
-        entries
-            .iter()
-            .filter(|e| {
-                matches!(e.layout, BindingLayout::Buffer { ty, has_dynamic_offset: true, .. } if wanted.contains(&ty))
-            })
-            .count() as u64
-    };
     push(
         "maxDynamicUniformBuffersPerPipelineLayout",
         None,
-        count_dynamic(&[BufferBindingType::Uniform]),
+        dyn_uniform,
         WEBGPU_MAX_DYNAMIC_UNIFORM_BUFFERS_PER_PIPELINE_LAYOUT as u64,
     );
     push(
         "maxDynamicStorageBuffersPerPipelineLayout",
         None,
-        count_dynamic(&[
-            BufferBindingType::Storage,
-            BufferBindingType::ReadOnlyStorage,
-        ]),
+        dyn_storage,
         WEBGPU_MAX_DYNAMIC_STORAGE_BUFFERS_PER_PIPELINE_LAYOUT as u64,
     );
-
-    let max_buffer_size = |wanted: &[BufferBindingType]| {
-        entries
-            .iter()
-            .filter_map(|e| match e.layout {
-                BindingLayout::Buffer {
-                    ty,
-                    min_binding_size,
-                    ..
-                } if wanted.contains(&ty) => Some(min_binding_size),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    };
     push(
         "maxUniformBufferBindingSize",
         None,
-        max_buffer_size(&[BufferBindingType::Uniform]),
+        max_uniform_size,
         WEBGPU_MAX_UNIFORM_BUFFER_BINDING_SIZE,
     );
     push(
         "maxStorageBufferBindingSize",
         None,
-        max_buffer_size(&[
-            BufferBindingType::Storage,
-            BufferBindingType::ReadOnlyStorage,
-        ]),
+        max_storage_size,
         WEBGPU_MAX_STORAGE_BUFFER_BINDING_SIZE,
     );
 
-    for stage in [
-        ShaderStage::Vertex,
-        ShaderStage::Fragment,
-        ShaderStage::Compute,
-    ] {
-        let bit = stage_visibility(stage);
-        let mut sampled = 0u64;
-        let mut samplers = 0u64;
-        let mut storage_buffers = 0u64;
-        let mut uniform_buffers = 0u64;
-        let mut storage_textures = 0u64;
-        for entry in entries.iter().filter(|e| e.visibility & bit != 0) {
-            match entry.layout {
-                BindingLayout::Buffer {
-                    ty: BufferBindingType::Uniform,
-                    ..
-                } => uniform_buffers += 1,
-                BindingLayout::Buffer { .. } => storage_buffers += 1,
-                BindingLayout::Sampler { .. } => samplers += 1,
-                BindingLayout::Texture { .. } => sampled += 1,
-                BindingLayout::StorageTexture { .. } => storage_textures += 1,
-            }
-        }
+    for (idx, stage) in STAGES.into_iter().enumerate() {
+        let [sampled, samplers, storage_buffers, uniform_buffers, storage_textures] =
+            stage_counts[idx];
         let stage = Some(stage);
         push(
             "maxSampledTexturesPerShaderStage",
@@ -364,7 +378,9 @@ pub fn check_pipeline_limits(
     }
 
     let mut ordered_stages: Vec<&EntryPointReflection> = stages.to_vec();
-    ordered_stages.sort_by(|a, b| (a.stage, a.name.as_str()).cmp(&(b.stage, b.name.as_str())));
+    if ordered_stages.len() > 1 {
+        ordered_stages.sort_by(|a, b| (a.stage, a.name.as_str()).cmp(&(b.stage, b.name.as_str())));
+    }
 
     for ep in ordered_stages {
         let highest = |ios: &[ShaderIo]| {

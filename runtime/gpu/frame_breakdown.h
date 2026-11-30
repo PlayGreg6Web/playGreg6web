@@ -18,9 +18,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cinttypes>
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "gpu/frame_time_hist.h"
@@ -111,31 +113,46 @@ public:
     }
     const Phase& phase(int p) const { return phases_[p]; }
     uint64_t thread_switches() const { return thread_switches_; }
-    void clear() { *this = FrameBreakdown(); }
+    void clear() {
+        phases_ = {};
+        windows_.clear();
+        windows_dropped_ = 0;
+        prev_ = {};
+        have_prev_ = false;
+        thread_switches_ = 0;
+    }
 
     // Per-frame means in ms (bytes in KiB), phases with frames only, then the 5 s windows (`all` only).
     std::string to_json() const {
-        std::string o = "{\"unit\": \"mean per frame\", \"present_thread_switches\": " +
-                        std::to_string(thread_switches_) + ", \"phases\": [";
+        std::string o;
+        o.reserve(512u + (windows_.size() + FrameTimeStats::kPhaseCount) * 768u);
+        char buf[96];
+        int n = std::snprintf(buf, sizeof(buf), "{\"unit\": \"mean per frame\", \"present_thread_switches\": %" PRIu64 ", \"phases\": [",
+                              thread_switches_);
+        if (n > 0) o.append(buf, static_cast<size_t>(n));
         bool first = true;
         for (int p = 0; p < FrameTimeStats::kPhaseCount; ++p) {
             if (phases_[p].frames == 0) continue;
-            o += (first ? "\n    " : ",\n    ") + phase_json(FrameTimeStats::phase_name(p), phases_[p]);
+            o.append(first ? "\n    " : ",\n    ");
+            append_phase_json(o, FrameTimeStats::phase_name(p), phases_[p]);
             first = false;
         }
-        o += first ? "]" : "\n  ]";
-        o += ", \"window_ms\": " + std::to_string(kWindowMs) + ", \"windows_dropped\": " + std::to_string(windows_dropped_) +
-             ", \"windows\": [";
+        o.append(first ? "]" : "\n  ]");
+        n = std::snprintf(buf, sizeof(buf), ", \"window_ms\": %" PRIu64 ", \"windows_dropped\": %" PRIu64 ", \"windows\": [",
+                          kWindowMs, windows_dropped_);
+        if (n > 0) o.append(buf, static_cast<size_t>(n));
         for (size_t i = 0; i < windows_.size(); ++i) {
-            o += (i ? ",\n    " : "\n    ") + phase_json("t" + std::to_string(windows_[i].start_ms), windows_[i].all);
+            o.append(i ? ",\n    " : "\n    ");
+            n = std::snprintf(buf, sizeof(buf), "t%" PRIu64, windows_[i].start_ms);
+            append_phase_json(o, std::string_view(buf, static_cast<size_t>(n > 0 ? n : 0)), windows_[i].all);
         }
-        o += windows_.empty() ? "]}" : "\n  ]}";
+        o.append(windows_.empty() ? "]}" : "\n  ]}");
         return o;
     }
 
-    static std::string phase_json(const std::string& name, const Phase& s) {
-        const double n = static_cast<double>(s.frames);
-        auto ms = [&](uint64_t ns) { return num(static_cast<double>(ns) / 1e6 / n); };
+    static void append_phase_json(std::string& o, std::string_view name, const Phase& s) {
+        const double inv_n = 1.0 / static_cast<double>(s.frames);
+        const double inv_ms = inv_n * 1e-6;
         uint64_t blocked = 0, d3d_cpu = 0, d3d_off = 0;
         for (int i = 0; i < kSpans; ++i) {
             if (os::span_kind_is_cpu(static_cast<os::SpanKind>(i))) {
@@ -146,48 +163,66 @@ public:
             }
         }
         const uint64_t accounted = s.thread_cpu_ns + blocked + d3d_off;
-        std::string o = std::string("{\"name\": \"") + name +
-             "\", \"frames\": " + std::to_string(s.frames) + ", \"wall_ms\": " + ms(s.wall_ns) +
-             ", \"present_thread_cpu_ms\": " + ms(s.thread_cpu_ns) +
-             ", \"guest_code_cpu_ms\": " + ms(sub(s.thread_cpu_ns, d3d_cpu)) + ", \"d3d_cpu_ms\": " + ms(d3d_cpu) +
-             ", \"blocked_ms\": " + ms(blocked) + ", \"d3d_off_cpu_ms\": " + ms(d3d_off) +
-             ", \"off_cpu_other_ms\": " + ms(sub(s.wall_ns, accounted)) + ", \"spans_ms\": {";
+        char buf[512];
+        o.append("{\"name\": \"");
+        o.append(name);
+        int n = std::snprintf(
+            buf, sizeof(buf),
+            "\", \"frames\": %" PRIu64
+            ", \"wall_ms\": %.3f, \"present_thread_cpu_ms\": %.3f, \"guest_code_cpu_ms\": %.3f, \"d3d_cpu_ms\": %.3f"
+            ", \"blocked_ms\": %.3f, \"d3d_off_cpu_ms\": %.3f, \"off_cpu_other_ms\": %.3f, \"spans_ms\": {",
+            s.frames, static_cast<double>(s.wall_ns) * inv_ms, static_cast<double>(s.thread_cpu_ns) * inv_ms,
+            static_cast<double>(sub(s.thread_cpu_ns, d3d_cpu)) * inv_ms, static_cast<double>(d3d_cpu) * inv_ms,
+            static_cast<double>(blocked) * inv_ms, static_cast<double>(d3d_off) * inv_ms,
+            static_cast<double>(sub(s.wall_ns, accounted)) * inv_ms);
+        if (n > 0) o.append(buf, static_cast<size_t>(n));
         for (int i = 0; i < kSpans; ++i) {
-            o += (i ? ", \"" : "\"") + std::string(os::span_kind_name(static_cast<os::SpanKind>(i))) + "\": " +
-                 ms(s.span_ns[i]);
+            o.append(i ? ", \"" : "\"");
+            o.append(os::span_kind_name(static_cast<os::SpanKind>(i)));
+            n = std::snprintf(buf, sizeof(buf), "\": %.3f", static_cast<double>(s.span_ns[i]) * inv_ms);
+            if (n > 0) o.append(buf, static_cast<size_t>(n));
         }
-        o += "}, \"spans_cpu_ms\": {";
+        o.append("}, \"spans_cpu_ms\": {");
         bool first_cpu = true;
         for (int i = 0; i < kSpans; ++i) {
             if (!os::span_kind_is_cpu(static_cast<os::SpanKind>(i))) continue;
-            o += (first_cpu ? "\"" : ", \"") + std::string(os::span_kind_name(static_cast<os::SpanKind>(i))) +
-                 "\": " + ms(s.span_cpu_ns[i]);
+            o.append(first_cpu ? "\"" : ", \"");
+            o.append(os::span_kind_name(static_cast<os::SpanKind>(i)));
+            n = std::snprintf(buf, sizeof(buf), "\": %.3f", static_cast<double>(s.span_cpu_ns[i]) * inv_ms);
+            if (n > 0) o.append(buf, static_cast<size_t>(n));
             first_cpu = false;
         }
         const uint64_t split_sum =
             s.executor_encode_ns + s.executor_bind_groups_ns + s.executor_textures_ns + s.executor_events_ns;
-        o += "}, \"process_cpu_ms\": " + ms(s.process_cpu_ns) + ", \"executor_ms\": " + ms(s.executor_ns) +
-             ", \"executor_split_ms\": {\"encode\": " + ms(s.executor_encode_ns) +
-             ", \"bind_groups\": " + ms(s.executor_bind_groups_ns) + ", \"textures\": " + ms(s.executor_textures_ns) +
-             ", \"events\": " + ms(s.executor_events_ns) + ", \"other\": " + ms(sub(s.executor_ns, split_sum)) +
-             "}, \"gpu_ms\": " + ms(s.gpu_ns) + ", \"gpu_measured_submits\": " +
-             num(static_cast<double>(s.gpu_frames) / n) +
-             ", \"submitted_kib\": " + num(static_cast<double>(s.submitted_bytes) / 1024.0 / n) +
-             ", \"texture_uploads\": " + num(static_cast<double>(s.texture_uploads) / n) +
-             ", \"resources_created\": " + num(static_cast<double>(s.resources_created) / n) +
-             ", \"bind_groups_created\": " + num(static_cast<double>(s.bind_groups_created) / n) +
-             ", \"shadow_compared_mib\": " + num(static_cast<double>(s.shadow_compared_bytes) / 1048576.0 / n) +
-             ", \"shadow_full_mib\": " + num(static_cast<double>(s.shadow_full_bytes) / 1048576.0 / n) + "}";
+        n = std::snprintf(
+            buf, sizeof(buf),
+            "}, \"process_cpu_ms\": %.3f, \"executor_ms\": %.3f"
+            ", \"executor_split_ms\": {\"encode\": %.3f, \"bind_groups\": %.3f, \"textures\": %.3f"
+            ", \"events\": %.3f, \"other\": %.3f}, \"gpu_ms\": %.3f, \"gpu_measured_submits\": %.3f"
+            ", \"submitted_kib\": %.3f, \"texture_uploads\": %.3f, \"resources_created\": %.3f"
+            ", \"bind_groups_created\": %.3f, \"shadow_compared_mib\": %.3f, \"shadow_full_mib\": %.3f}",
+            static_cast<double>(s.process_cpu_ns) * inv_ms, static_cast<double>(s.executor_ns) * inv_ms,
+            static_cast<double>(s.executor_encode_ns) * inv_ms,
+            static_cast<double>(s.executor_bind_groups_ns) * inv_ms,
+            static_cast<double>(s.executor_textures_ns) * inv_ms, static_cast<double>(s.executor_events_ns) * inv_ms,
+            static_cast<double>(sub(s.executor_ns, split_sum)) * inv_ms, static_cast<double>(s.gpu_ns) * inv_ms,
+            static_cast<double>(s.gpu_frames) * inv_n, static_cast<double>(s.submitted_bytes) * (inv_n / 1024.0),
+            static_cast<double>(s.texture_uploads) * inv_n, static_cast<double>(s.resources_created) * inv_n,
+            static_cast<double>(s.bind_groups_created) * inv_n,
+            static_cast<double>(s.shadow_compared_bytes) * (inv_n / 1048576.0),
+            static_cast<double>(s.shadow_full_bytes) * (inv_n / 1048576.0));
+        if (n > 0) o.append(buf, static_cast<size_t>(n));
+    }
+
+    static std::string phase_json(const std::string& name, const Phase& s) {
+        std::string o;
+        o.reserve(768u);
+        append_phase_json(o, name, s);
         return o;
     }
 
 private:
     static uint64_t sub(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
-    static std::string num(double v) {
-        char buf[32];
-        std::snprintf(buf, sizeof(buf), "%.3f", v);
-        return buf;
-    }
     static void accumulate(Phase& p, const Phase& d) {
         p.frames += d.frames;
         p.wall_ns += d.wall_ns;
@@ -218,6 +253,9 @@ private:
             if (windows_.size() >= kMaxWindows) {
                 ++windows_dropped_;
                 return;
+            }
+            if (windows_.empty()) {
+                windows_.reserve(16);
             }
             windows_.push_back({start, {}});
         }

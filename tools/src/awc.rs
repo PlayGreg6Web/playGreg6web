@@ -52,14 +52,16 @@
 //! corrupt file would exceed it. Allocations are sized only after bounds checks against both
 //! the file length and the caps.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
-use std::fmt;
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::rpf9::json_escape;
-use crate::scan::format_bytes;
+use crate::rpf9::{append_rel_component, push_json_escaped};
+use crate::scan::write_bytes;
 
 const ABI_VERSION: u32 = 1;
 
@@ -206,22 +208,39 @@ impl Codec {
     pub fn entry(self) -> Option<&'static (u8, &'static str, WebSupport)> {
         CODEC_TABLE.iter().find(|e| e.0 == self.id)
     }
+    #[allow(dead_code)]
     pub fn is_known(self) -> bool {
         self.entry().is_some()
     }
     pub fn web_support(self) -> WebSupport {
         self.entry().map_or(WebSupport::Unknown, |e| e.2)
     }
-    /// Label; PCM16 carries the bank endianness.
-    pub fn label(self, endian: Endian) -> String {
+    fn label_cow(self, endian: Endian) -> Cow<'static, str> {
         match self.entry() {
-            Some((_, "PCM16", _)) => match endian {
-                Endian::Little => "PCM16-LE".to_string(),
-                Endian::Big => "PCM16-BE".to_string(),
-            },
-            Some((_, name, _)) => (*name).to_string(),
-            None => format!("unknown({})", self.id),
+            Some((_, "PCM16", _)) => Cow::Borrowed(match endian {
+                Endian::Little => "PCM16-LE",
+                Endian::Big => "PCM16-BE",
+            }),
+            Some((_, name, _)) => Cow::Borrowed(*name),
+            None => Cow::Owned(format!("unknown({})", self.id)),
         }
+    }
+    fn write_label(self, out: &mut String, endian: Endian) {
+        match self.entry() {
+            Some((_, "PCM16", _)) => out.push_str(match endian {
+                Endian::Little => "PCM16-LE",
+                Endian::Big => "PCM16-BE",
+            }),
+            Some((_, name, _)) => out.push_str(name),
+            None => {
+                let _ = write!(out, "unknown({})", self.id);
+            }
+        }
+    }
+    /// Label; PCM16 carries the bank endianness.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn label(self, endian: Endian) -> String {
+        self.label_cow(endian).into_owned()
     }
 }
 
@@ -362,6 +381,7 @@ pub struct AwcReport {
 }
 
 impl AwcReport {
+    #[allow(dead_code)]
     pub fn flag_names(&self) -> Vec<&'static str> {
         FLAG_TABLE
             .iter()
@@ -470,11 +490,11 @@ struct Src<'a, R: Read + Seek> {
     file_size: u64,
     limit: u64,
     read: u64,
+    pos: Option<u64>,
 }
 
 impl<R: Read + Seek> Src<'_, R> {
-    /// Positioned bounded read; the allocation happens only after all checks pass.
-    fn read_at(&mut self, offset: u64, len: u64, what: &'static str) -> Result<Vec<u8>, AwcError> {
+    fn check_bounds(&self, offset: u64, len: u64, what: &'static str) -> Result<(u64, u64), AwcError> {
         let end = offset.checked_add(len).ok_or(AwcError::SizeOverflow)?;
         if end > self.file_size {
             return Err(AwcError::TruncatedTable {
@@ -487,14 +507,42 @@ impl<R: Read + Seek> Src<'_, R> {
         if total > self.limit {
             return Err(AwcError::ReadBudgetExceeded { limit: self.limit });
         }
+        Ok((end, total))
+    }
+
+    /// Positioned bounded read directly into a caller-provided slice without heap allocation.
+    fn read_at_into(
+        &mut self,
+        offset: u64,
+        dst: &mut [u8],
+        what: &'static str,
+    ) -> Result<(), AwcError> {
+        let len = dst.len() as u64;
+        let (end, total) = self.check_bounds(offset, len, what)?;
+        if dst.is_empty() {
+            return Ok(());
+        }
+        if self.pos != Some(offset) {
+            self.reader.seek(SeekFrom::Start(offset))?;
+        }
+        if let Err(err) = self.reader.read_exact(dst) {
+            self.pos = None;
+            return Err(AwcError::Io(err));
+        }
+        self.pos = Some(end);
+        self.read = total;
+        Ok(())
+    }
+
+    /// Positioned bounded read; the allocation happens only after all checks pass.
+    fn read_at(&mut self, offset: u64, len: u64, what: &'static str) -> Result<Vec<u8>, AwcError> {
+        let _ = self.check_bounds(offset, len, what)?;
         if len == 0 {
             return Ok(Vec::new());
         }
         let n = usize::try_from(len).map_err(|_| AwcError::SizeOverflow)?;
         let mut buf = vec![0u8; n];
-        self.reader.seek(SeekFrom::Start(offset))?;
-        self.reader.read_exact(&mut buf)?;
-        self.read = total;
+        self.read_at_into(offset, &mut buf, what)?;
         Ok(buf)
     }
 }
@@ -605,9 +653,13 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
         file_size,
         limit,
         read: 0,
+        pos: None,
     };
     let head_len = file_size.min(AWC_HEADER_SIZE);
-    let head = src.read_at(0, head_len, "header")?;
+    let mut head_buf = [0u8; AWC_HEADER_SIZE as usize];
+    let head_len_usize = head_len as usize;
+    src.read_at_into(0, &mut head_buf[..head_len_usize], "header")?;
+    let head = &head_buf[..head_len_usize];
     let trunc = || AwcError::TruncatedHeader {
         actual: head_len,
         expected: AWC_HEADER_SIZE,
@@ -623,7 +675,7 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
     } else {
         return Err(AwcError::InvalidMagic {
             found: magic,
-            looks_encrypted: looks_encrypted(&head),
+            looks_encrypted: looks_encrypted(head),
         });
     };
     if head_len < AWC_HEADER_SIZE {
@@ -751,46 +803,21 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
         warn.push("bank declares zero streams".to_string());
     }
 
-    // Duplicate ids (BTreeMap guarantees deterministic ascending-id warning order).
-    let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
-    for (id, _) in &ids {
-        let entry = seen.entry(*id).or_insert(0);
-        *entry = entry.saturating_add(1);
-    }
-    for (id, c) in &seen {
-        if *c > 1 {
-            warn.push(format!("duplicate stream id 0x{id:08X} appears {c} times"));
-        }
-    }
-
-    // Build streams with checked slice indexing and checked descriptor offsets.
+    // Build streams using exact-chunk iterators (validated lengths already match).
     let desc_size_usize = usize::try_from(desc_size).map_err(|_| AwcError::SizeOverflow)?;
-    let mut cursor = 0usize;
+    let mut desc_iter = desc_bytes.chunks_exact(desc_size_usize);
+    let mut idx_iter = indices
+        .as_deref()
+        .map(|b| b.chunks_exact(INDEX_ENTRY_SIZE as usize));
     let mut streams = Vec::with_capacity(ids.len());
-    for (i, (id, count)) in ids.iter().enumerate() {
-        let mut chunks = Vec::with_capacity(*count);
-        for _ in 0..*count {
-            let off = cursor
-                .checked_mul(desc_size_usize)
-                .ok_or(AwcError::SizeOverflow)?;
-            let end = off
-                .checked_add(desc_size_usize)
-                .ok_or(AwcError::SizeOverflow)?;
-            let d = desc_bytes.get(off..end).ok_or(AwcError::SizeOverflow)?;
-            cursor = cursor.checked_add(1).ok_or(AwcError::SizeOverflow)?;
+    for &(id, count) in &ids {
+        let mut chunks = Vec::with_capacity(count);
+        for _ in 0..count {
+            let d = desc_iter.next().ok_or(AwcError::SizeOverflow)?;
             let chunk = if wide {
-                let tagword = d
-                    .get(..4)
-                    .and_then(|s| endian.u32(s))
-                    .ok_or(AwcError::SizeOverflow)?;
-                let size = d
-                    .get(4..8)
-                    .and_then(|s| endian.u32(s))
-                    .ok_or(AwcError::SizeOverflow)?;
-                let offset = d
-                    .get(8..16)
-                    .and_then(|s| endian.u64(s))
-                    .ok_or(AwcError::SizeOverflow)?;
+                let tagword = endian.u32(&d[..4]).ok_or(AwcError::SizeOverflow)?;
+                let size = endian.u32(&d[4..8]).ok_or(AwcError::SizeOverflow)?;
+                let offset = endian.u64(&d[8..16]).ok_or(AwcError::SizeOverflow)?;
                 ChunkInfo {
                     tag: (tagword & 0xFF) as u8,
                     size: u64::from(size),
@@ -806,13 +833,12 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
             };
             chunks.push(chunk);
         }
-        let chunk_index = indices.as_ref().and_then(|b| {
-            let off = i.checked_mul(INDEX_ENTRY_SIZE as usize)?;
-            let end = off.checked_add(INDEX_ENTRY_SIZE as usize)?;
-            endian.u16(b.get(off..end)?)
-        });
+        let chunk_index = idx_iter
+            .as_mut()
+            .and_then(|it| it.next())
+            .and_then(|b| endian.u16(b));
         streams.push(StreamInfo {
-            id: *id,
+            id,
             chunk_index,
             chunks,
             format: None,
@@ -823,6 +849,22 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
     // Deterministic canonical stream enumeration: ascending stream ID,
     // stable sort preserves original table order for duplicate stream IDs.
     streams.sort_by_key(|s| s.id);
+
+    // Detect duplicate stream IDs in deterministic ascending-id order via a single O(N) pass
+    // over the already-sorted stream list (zero BTreeMap allocation).
+    let mut i = 0usize;
+    while i < streams.len() {
+        let id = streams[i].id;
+        let mut j = i + 1;
+        while j < streams.len() && streams[j].id == id {
+            j += 1;
+        }
+        let count = j - i;
+        if count > 1 {
+            warn.push(format!("duplicate stream id 0x{id:08X} appears {count} times"));
+        }
+        i = j;
+    }
     report.streams = streams;
 
     // Collect bank-wide audio data ranges once so no format/stream-format read
@@ -849,23 +891,31 @@ fn inspect_awc_reader_with_limit<R: Read + Seek>(
         if bytes == 0 {
             continue;
         }
-        let label = if let Some(f) = &s.format {
-            f.codec.label(endian)
+        let label: Cow<'static, str> = if let Some(f) = &s.format {
+            f.codec.label_cow(endian)
         } else if let Some(sf) = &s.stream_format {
-            let mut labels: Vec<String> =
-                sf.channels.iter().map(|c| c.codec.label(endian)).collect();
-            labels.sort();
-            labels.dedup();
-            match labels.len() {
-                0 => "no format information".to_string(),
-                1 => labels.remove(0),
-                _ => "mixed".to_string(),
+            match sf.channels.first() {
+                None => Cow::Borrowed("no format information"),
+                Some(first_ch) => {
+                    let first_label = first_ch.codec.label_cow(endian);
+                    if sf.channels[1..]
+                        .iter()
+                        .all(|c| c.codec.id == first_ch.codec.id || c.codec.label_cow(endian) == first_label)
+                    {
+                        first_label
+                    } else {
+                        Cow::Borrowed("mixed")
+                    }
+                }
             }
         } else {
-            "no format information".to_string()
+            Cow::Borrowed("no format information")
         };
-        let e = totals.entry(label).or_insert(0);
-        *e = e.saturating_add(bytes);
+        if let Some(existing) = totals.get_mut(label.as_ref()) {
+            *existing = existing.saturating_add(bytes);
+        } else {
+            totals.insert(label.into_owned(), bytes);
+        }
     }
     report.payload_bytes_by_codec = totals;
 
@@ -901,18 +951,22 @@ fn collect_merged_data_ranges(streams: &[StreamInfo]) -> Vec<(u128, u128)> {
             (start, start + u128::from(c.size))
         })
         .collect();
+    if ranges.len() <= 1 {
+        return ranges;
+    }
     ranges.sort_unstable();
-    let mut merged: Vec<(u128, u128)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
+    let mut write_idx = 0usize;
+    for read_idx in 1..ranges.len() {
+        let (start, end) = ranges[read_idx];
+        if start <= ranges[write_idx].1 {
+            ranges[write_idx].1 = ranges[write_idx].1.max(end);
         } else {
-            merged.push((start, end));
+            write_idx += 1;
+            ranges[write_idx] = (start, end);
         }
     }
-    merged
+    ranges.truncate(write_idx + 1);
+    ranges
 }
 
 fn overlaps_merged_ranges(offset: u64, len: u64, merged: &[(u128, u128)]) -> bool {
@@ -934,6 +988,11 @@ fn inspect_stream<R: Read + Seek>(
 ) -> Result<(), AwcError> {
     let id = stream.id;
     let file_size = src.file_size;
+    let mut first_format: Option<(u64, u64)> = None;
+    let mut format_count = 0usize;
+    let mut first_sfmt: Option<(u64, u64)> = None;
+    let mut sfmt_count = 0usize;
+
     for c in &stream.chunks {
         match c.offset.checked_add(c.size) {
             None => {
@@ -950,51 +1009,53 @@ fn inspect_stream<R: Read + Seek>(
             }
             Some(_) => {}
         }
+        if c.tag == TAG_FORMAT {
+            if first_format.is_none() {
+                first_format = Some((c.offset, c.size));
+            }
+            format_count += 1;
+        } else if c.tag == TAG_STREAM_FORMAT {
+            if first_sfmt.is_none() {
+                first_sfmt = Some((c.offset, c.size));
+            }
+            sfmt_count += 1;
+        }
     }
-    let readable = |c: &ChunkInfo| -> bool {
-        match c.offset.checked_add(c.size) {
-            Some(end) if end <= file_size => !overlaps_merged_ranges(c.offset, c.size, data_ranges),
+    let readable = |offset: u64, size: u64| -> bool {
+        match offset.checked_add(size) {
+            Some(end) if end <= file_size => !overlaps_merged_ranges(offset, size, data_ranges),
             _ => false,
         }
     };
 
-    let format_chunks: Vec<ChunkInfo> = stream
-        .chunks
-        .iter()
-        .filter(|c| c.tag == TAG_FORMAT)
-        .cloned()
-        .collect();
-    if format_chunks.len() > 1 {
+    if format_count > 1 {
         warn.push(format!(
-            "stream 0x{id:08X} has {} format chunks; inspecting the first",
-            format_chunks.len()
+            "stream 0x{id:08X} has {format_count} format chunks; inspecting the first"
         ));
     }
-    if let Some(c) = format_chunks.into_iter().next() {
-        if c.size < FORMAT_CHUNK_SIZE {
+    if let Some((offset, size)) = first_format {
+        if size < FORMAT_CHUNK_SIZE {
             warn.push(format!(
-                "stream 0x{id:08X} format chunk is {} bytes, expected at least {FORMAT_CHUNK_SIZE}",
-                c.size
+                "stream 0x{id:08X} format chunk is {size} bytes, expected at least {FORMAT_CHUNK_SIZE}"
             ));
-        } else if !readable(&c) {
+        } else if !readable(offset, size) {
             warn.push(format!(
                 "stream 0x{id:08X} format chunk is out of bounds or overlaps audio data; not read"
             ));
         } else {
-            let b = src.read_at(c.offset, FORMAT_CHUNK_SIZE, "format chunk")?;
+            let mut b = [0u8; FORMAT_CHUNK_SIZE as usize];
+            src.read_at_into(offset, &mut b, "format chunk")?;
             let bad = || AwcError::SizeOverflow;
             let format = FormatInfo {
-                samples: b.get(..4).and_then(|s| endian.u32(s)).ok_or_else(bad)?,
-                loop_point: b.get(4..8).and_then(|s| endian.u32(s)).ok_or_else(bad)? as i32,
-                sample_rate: b.get(8..10).and_then(|s| endian.u16(s)).ok_or_else(bad)?,
-                headroom: b.get(10..12).and_then(|s| endian.u16(s)).ok_or_else(bad)? as i16,
-                loop_begin: b.get(12..14).and_then(|s| endian.u16(s)).ok_or_else(bad)?,
-                loop_end: b.get(14..16).and_then(|s| endian.u16(s)).ok_or_else(bad)?,
-                play_end: b.get(16..18).and_then(|s| endian.u16(s)).ok_or_else(bad)?,
-                play_begin: *b.get(18).ok_or_else(bad)?,
-                codec: Codec {
-                    id: *b.get(19).ok_or_else(bad)?,
-                },
+                samples: endian.u32(&b[..4]).ok_or_else(bad)?,
+                loop_point: endian.u32(&b[4..8]).ok_or_else(bad)? as i32,
+                sample_rate: endian.u16(&b[8..10]).ok_or_else(bad)?,
+                headroom: endian.u16(&b[10..12]).ok_or_else(bad)? as i16,
+                loop_begin: endian.u16(&b[12..14]).ok_or_else(bad)?,
+                loop_end: endian.u16(&b[14..16]).ok_or_else(bad)?,
+                play_end: endian.u16(&b[16..18]).ok_or_else(bad)?,
+                play_begin: b[18],
+                codec: Codec { id: b[19] },
             };
             if !format.has_valid_sample_rate() {
                 warn.push(format!(
@@ -1005,35 +1066,30 @@ fn inspect_stream<R: Read + Seek>(
         }
     }
 
-    let sfmt_chunks: Vec<ChunkInfo> = stream
-        .chunks
-        .iter()
-        .filter(|c| c.tag == TAG_STREAM_FORMAT)
-        .cloned()
-        .collect();
-    if sfmt_chunks.len() > 1 {
+    if sfmt_count > 1 {
         warn.push(format!(
-            "stream 0x{id:08X} has {} stream-format chunks; inspecting the first",
-            sfmt_chunks.len()
+            "stream 0x{id:08X} has {sfmt_count} stream-format chunks; inspecting the first"
         ));
     }
-    if let Some(c) = sfmt_chunks.into_iter().next() {
-        if c.size < STREAM_FORMAT_HEADER_SIZE {
+    if let Some((offset, size)) = first_sfmt {
+        if size < STREAM_FORMAT_HEADER_SIZE {
             warn.push(format!(
-                "stream 0x{id:08X} stream-format chunk is only {} bytes",
-                c.size
+                "stream 0x{id:08X} stream-format chunk is only {size} bytes"
             ));
-        } else if !readable(&c) {
+        } else if !readable(offset, size) {
             warn.push(format!(
                 "stream 0x{id:08X} stream-format chunk is out of bounds or overlaps audio data; not read"
             ));
         } else {
-            let take = c.size.min(STREAM_FORMAT_MAX_READ);
-            let b = src.read_at(c.offset, take, "stream-format chunk")?;
+            let take = size.min(STREAM_FORMAT_MAX_READ);
+            let take_usize = take as usize;
+            let mut b_buf = [0u8; STREAM_FORMAT_MAX_READ as usize];
+            src.read_at_into(offset, &mut b_buf[..take_usize], "stream-format chunk")?;
+            let b = &b_buf[..take_usize];
             let bad = || AwcError::SizeOverflow;
-            let block_count = b.get(..4).and_then(|s| endian.u32(s)).ok_or_else(bad)?;
-            let block_size = b.get(4..8).and_then(|s| endian.u32(s)).ok_or_else(bad)?;
-            let channel_count = b.get(8..12).and_then(|s| endian.u32(s)).ok_or_else(bad)?;
+            let block_count = endian.u32(&b[..4]).ok_or_else(bad)?;
+            let block_size = endian.u32(&b[4..8]).ok_or_else(bad)?;
+            let channel_count = endian.u32(&b[8..12]).ok_or_else(bad)?;
             if channel_count < MIN_CHANNELS {
                 warn.push(format!(
                     "stream 0x{id:08X} declares 0 channels (expected {MIN_CHANNELS}..={MAX_CHANNELS}); channel table ignored"
@@ -1063,24 +1119,18 @@ fn inspect_stream<R: Read + Seek>(
                         usize::try_from(channel_count).map_err(|_| AwcError::SizeOverflow)?;
                     let header_size_usize = STREAM_FORMAT_HEADER_SIZE as usize;
                     let chan_size_usize = STREAM_FORMAT_CHANNEL_SIZE as usize;
+                    let chan_table_end = header_size_usize
+                        .checked_add(channel_count_usize * chan_size_usize)
+                        .ok_or_else(bad)?;
+                    let chan_slice = b.get(header_size_usize..chan_table_end).ok_or_else(bad)?;
                     let mut channels = Vec::with_capacity(channel_count_usize);
-                    for k in 0..channel_count_usize {
-                        let k_off = k.checked_mul(chan_size_usize).ok_or_else(bad)?;
-                        let o = header_size_usize.checked_add(k_off).ok_or_else(bad)?;
-                        let end = o.checked_add(chan_size_usize).ok_or_else(bad)?;
-                        let e = b.get(o..end).ok_or_else(bad)?;
+                    for (k, e) in chan_slice.chunks_exact(chan_size_usize).enumerate() {
                         let ch = ChannelFormat {
-                            id: e.get(..4).and_then(|s| endian.u32(s)).ok_or_else(bad)?,
-                            samples: e.get(4..8).and_then(|s| endian.u32(s)).ok_or_else(bad)?,
-                            headroom: e.get(8..10).and_then(|s| endian.u16(s)).ok_or_else(bad)?
-                                as i16,
-                            sample_rate: e
-                                .get(10..12)
-                                .and_then(|s| endian.u16(s))
-                                .ok_or_else(bad)?,
-                            codec: Codec {
-                                id: *e.get(12).ok_or_else(bad)?,
-                            },
+                            id: endian.u32(&e[..4]).ok_or_else(bad)?,
+                            samples: endian.u32(&e[4..8]).ok_or_else(bad)?,
+                            headroom: endian.u16(&e[8..10]).ok_or_else(bad)? as i16,
+                            sample_rate: endian.u16(&e[10..12]).ok_or_else(bad)?,
+                            codec: Codec { id: e[12] },
                         };
                         if !ch.has_valid_sample_rate() {
                             warn.push(format!(
@@ -1124,7 +1174,8 @@ pub type DirResult = (String, Result<AwcReport, AwcError>);
 /// Recursively inspects every `*.awc` under `dir`, sorted deterministically by relative path.
 pub fn inspect_awc_dir(dir: &Path) -> io::Result<Vec<DirResult>> {
     let mut found = Vec::new();
-    collect_awc(dir, dir, &mut found)?;
+    let mut rel_buf = String::with_capacity(128);
+    collect_awc(dir, &mut rel_buf, &mut found)?;
     found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
     let mut out = Vec::with_capacity(found.len());
     for (rel, path) in found {
@@ -1140,193 +1191,233 @@ pub fn inspect_awc_dir(dir: &Path) -> io::Result<Vec<DirResult>> {
 }
 
 fn collect_awc(
-    root: &Path,
     dir: &Path,
-    out: &mut Vec<(String, std::path::PathBuf)>,
+    rel_buf: &mut String,
+    out: &mut Vec<(String, PathBuf)>,
 ) -> io::Result<()> {
-    let mut entries = Vec::new();
+    let mut subdirs: Vec<(OsString, PathBuf)> = Vec::new();
     for entry in fs::read_dir(dir)? {
-        entries.push(entry?);
-    }
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let path = entry.path();
+        let entry = entry?;
         let file_type = entry.file_type()?;
         if file_type.is_dir() {
-            collect_awc(root, &path, out)?;
-        } else if file_type.is_file()
-            && path
+            subdirs.push((entry.file_name(), entry.path()));
+        } else if file_type.is_file() {
+            let file_name = entry.file_name();
+            if Path::new(&file_name)
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("awc"))
-        {
-            let rel = path
-                .strip_prefix(root)
-                .map_err(io::Error::other)?
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
+            {
+                let prev_len = rel_buf.len();
+                append_rel_component(rel_buf, &file_name);
+                out.push((rel_buf.clone(), entry.path()));
+                rel_buf.truncate(prev_len);
+            }
         }
+    }
+    subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, path) in subdirs {
+        let prev_len = rel_buf.len();
+        append_rel_component(rel_buf, &name);
+        let res = collect_awc(&path, rel_buf, out);
+        rel_buf.truncate(prev_len);
+        res?;
     }
     Ok(())
 }
 
-fn json_codec(c: Codec, endian: Endian) -> String {
-    format!(
-        "{{\"id\": {}, \"name\": \"{}\", \"known\": {}, \"web_decodable\": \"{}\"}}",
-        c.id,
-        json_escape(&c.label(endian)),
-        c.is_known(),
-        c.web_support().as_str()
-    )
+fn write_json_codec(o: &mut String, c: Codec, endian: Endian) {
+    let entry = c.entry();
+    let known = entry.is_some();
+    let web = entry.map_or(WebSupport::Unknown, |e| e.2).as_str();
+    let _ = write!(o, "{{\"id\": {}, \"name\": \"", c.id);
+    c.write_label(o, endian);
+    let _ = write!(o, "\", \"known\": {known}, \"web_decodable\": \"{web}\"}}");
+}
+
+fn write_opt_u64(o: &mut String, val: Option<u64>) {
+    match val {
+        Some(v) => {
+            let _ = write!(o, "{v}");
+        }
+        None => o.push_str("null"),
+    }
 }
 
 impl AwcReport {
-    /// Metadata-only JSON with deterministic field order (no audio bytes, basename only).
-    /// `max_streams` limits how many streams are listed; totals still cover all inspected ones.
-    pub fn to_json(&self, max_streams: usize) -> String {
+    fn write_json(&self, o: &mut String, max_streams: usize, indent: &str, trailing_newline: bool) {
         let listed = self.streams.len().min(max_streams);
-        let mut o = String::new();
+        o.push_str(indent);
         o.push_str("{\n");
-        o.push_str(&format!("  \"abi_version\": {ABI_VERSION},\n"));
-        o.push_str(&format!(
-            "  \"file_name\": \"{}\",\n",
-            json_escape(&self.file_name)
-        ));
-        o.push_str(&format!("  \"file_size\": {},\n", self.file_size));
-        o.push_str(&format!(
-            "  \"endianness\": \"{}\",\n",
-            self.endian.as_str()
-        ));
-        o.push_str(&format!("  \"version\": {},\n", self.version));
-        o.push_str(&format!("  \"version_known\": {},\n", self.version_known));
-        let names: Vec<String> = self
-            .flag_names()
-            .iter()
-            .map(|n| format!("\"{n}\""))
-            .collect();
-        o.push_str(&format!(
-            "  \"flags\": {{\"raw\": {}, \"hex\": \"0x{:04X}\", \"decoded\": [{}], \"unknown_bits\": {}}},\n",
-            self.flags,
-            self.flags,
-            names.join(", "),
-            self.unknown_flag_bits
-        ));
-        o.push_str(&format!("  \"stream_count\": {},\n", self.stream_count));
-        o.push_str(&format!("  \"data_offset\": {},\n", self.data_offset));
-        o.push_str(&format!("  \"tables_parsed\": {},\n", self.tables_parsed));
-        o.push_str(&format!("  \"table_end\": {},\n", self.table_end));
-        o.push_str(&format!("  \"chunk_count\": {},\n", self.chunk_count));
-        o.push_str(&format!(
-            "  \"streams_inspected\": {},\n",
+        let _ = writeln!(o, "{indent}  \"abi_version\": {ABI_VERSION},");
+        o.push_str(indent);
+        o.push_str("  \"file_name\": \"");
+        push_json_escaped(o, &self.file_name);
+        o.push_str("\",\n");
+        let _ = writeln!(o, "{indent}  \"file_size\": {},", self.file_size);
+        let _ = writeln!(o, "{indent}  \"endianness\": \"{}\",", self.endian.as_str());
+        let _ = writeln!(o, "{indent}  \"version\": {},", self.version);
+        let _ = writeln!(o, "{indent}  \"version_known\": {},", self.version_known);
+        let _ = write!(
+            o,
+            "{indent}  \"flags\": {{\"raw\": {}, \"hex\": \"0x{:04X}\", \"decoded\": [",
+            self.flags, self.flags
+        );
+        let mut first_flag = true;
+        for &(bit, name) in FLAG_TABLE {
+            if self.flags & bit != 0 {
+                if !first_flag {
+                    o.push_str(", ");
+                }
+                first_flag = false;
+                o.push('"');
+                o.push_str(name);
+                o.push('"');
+            }
+        }
+        let _ = writeln!(o, "], \"unknown_bits\": {}}},", self.unknown_flag_bits);
+        let _ = writeln!(o, "{indent}  \"stream_count\": {},", self.stream_count);
+        let _ = writeln!(o, "{indent}  \"data_offset\": {},", self.data_offset);
+        let _ = writeln!(o, "{indent}  \"tables_parsed\": {},", self.tables_parsed);
+        let _ = writeln!(o, "{indent}  \"table_end\": {},", self.table_end);
+        let _ = writeln!(o, "{indent}  \"chunk_count\": {},", self.chunk_count);
+        let _ = writeln!(
+            o,
+            "{indent}  \"streams_inspected\": {},",
             self.streams_inspected
-        ));
-        o.push_str(&format!("  \"streams_listed\": {listed},\n"));
-        o.push_str(&format!("  \"bytes_read\": {},\n", self.bytes_read));
+        );
+        let _ = writeln!(o, "{indent}  \"streams_listed\": {listed},");
+        let _ = writeln!(o, "{indent}  \"bytes_read\": {},", self.bytes_read);
+        o.push_str(indent);
         o.push_str("  \"payload_bytes_by_codec\": {");
-        let parts: Vec<String> = self
-            .payload_bytes_by_codec
-            .iter()
-            .map(|(k, v)| format!("\"{}\": {v}", json_escape(k)))
-            .collect();
-        o.push_str(&parts.join(", "));
+        for (i, (k, v)) in self.payload_bytes_by_codec.iter().enumerate() {
+            if i > 0 {
+                o.push_str(", ");
+            }
+            o.push('"');
+            push_json_escaped(o, k);
+            let _ = write!(o, "\": {v}");
+        }
         o.push_str("},\n");
+        o.push_str(indent);
         o.push_str("  \"streams\": [");
         for (i, s) in self.streams[..listed].iter().enumerate() {
             o.push_str(if i == 0 { "\n" } else { ",\n" });
-            o.push_str(&format!("    {{\"id\": {}, ", s.id));
+            let _ = write!(o, "{indent}    {{\"id\": {}, ", s.id);
             match s.chunk_index {
-                Some(ci) => o.push_str(&format!("\"chunk_index\": {ci}, ")),
+                Some(ci) => {
+                    let _ = write!(o, "\"chunk_index\": {ci}, ");
+                }
                 None => o.push_str("\"chunk_index\": null, "),
             }
             o.push_str("\"chunks\": [");
-            let chunks: Vec<String> = s
-                .chunks
-                .iter()
-                .map(|c| {
-                    let name = c.tag_name().map_or_else(
-                        || format!("unknown(0x{:02X})", c.tag),
-                        std::string::ToString::to_string,
-                    );
-                    format!(
-                        "{{\"tag\": {}, \"name\": \"{}\", \"known\": {}, \"offset\": {}, \"size\": {}}}",
-                        c.tag,
-                        name,
-                        c.tag_name().is_some(),
-                        c.offset,
-                        c.size
-                    )
-                })
-                .collect();
-            o.push_str(&chunks.join(", "));
+            for (ci, c) in s.chunks.iter().enumerate() {
+                if ci > 0 {
+                    o.push_str(", ");
+                }
+                let tag_name = c.tag_name();
+                let _ = write!(o, "{{\"tag\": {}, \"name\": \"", c.tag);
+                match tag_name {
+                    Some(name) => o.push_str(name),
+                    None => {
+                        let _ = write!(o, "unknown(0x{:02X})", c.tag);
+                    }
+                }
+                let _ = write!(
+                    o,
+                    "\", \"known\": {}, \"offset\": {}, \"size\": {}}}",
+                    tag_name.is_some(),
+                    c.offset,
+                    c.size
+                );
+            }
             o.push_str("], ");
             match &s.format {
                 Some(f) => {
-                    o.push_str(&format!(
-                        "\"format\": {{\"samples\": {}, \"sample_rate\": {}, \"channels\": 1, \"codec\": {}, \"loop_point\": {}, \"headroom\": {}, \"duration_ms\": {}}}, ",
-                        f.samples,
-                        f.sample_rate,
-                        json_codec(f.codec, self.endian),
-                        f.loop_point,
-                        f.headroom,
-                        f.duration_ms().map_or("null".to_string(), |d| d.to_string())
-                    ));
+                    let _ = write!(
+                        o,
+                        "\"format\": {{\"samples\": {}, \"sample_rate\": {}, \"channels\": 1, \"codec\": ",
+                        f.samples, f.sample_rate
+                    );
+                    write_json_codec(o, f.codec, self.endian);
+                    let _ = write!(
+                        o,
+                        ", \"loop_point\": {}, \"headroom\": {}, \"duration_ms\": ",
+                        f.loop_point, f.headroom
+                    );
+                    write_opt_u64(o, f.duration_ms());
+                    o.push_str("}, ");
                 }
                 None => o.push_str("\"format\": null, "),
             }
             match &s.stream_format {
                 Some(sf) => {
-                    let ch: Vec<String> = sf
-                        .channels
-                        .iter()
-                        .map(|c| {
-                            format!(
-                                "{{\"id\": {}, \"samples\": {}, \"sample_rate\": {}, \"headroom\": {}, \"codec\": {}, \"duration_ms\": {}}}",
-                                c.id,
-                                c.samples,
-                                c.sample_rate,
-                                c.headroom,
-                                json_codec(c.codec, self.endian),
-                                c.duration_ms()
-                                    .map_or("null".to_string(), |d| d.to_string())
-                            )
-                        })
-                        .collect();
-                    o.push_str(&format!(
-                        "\"stream_format\": {{\"block_count\": {}, \"block_size\": {}, \"channel_count\": {}, \"channels\": [{}]}}}}",
-                        sf.block_count,
-                        sf.block_size,
-                        sf.channel_count,
-                        ch.join(", ")
-                    ));
+                    let _ = write!(
+                        o,
+                        "\"stream_format\": {{\"block_count\": {}, \"block_size\": {}, \"channel_count\": {}, \"channels\": [",
+                        sf.block_count, sf.block_size, sf.channel_count
+                    );
+                    for (ci, c) in sf.channels.iter().enumerate() {
+                        if ci > 0 {
+                            o.push_str(", ");
+                        }
+                        let _ = write!(
+                            o,
+                            "{{\"id\": {}, \"samples\": {}, \"sample_rate\": {}, \"headroom\": {}, \"codec\": ",
+                            c.id, c.samples, c.sample_rate, c.headroom
+                        );
+                        write_json_codec(o, c.codec, self.endian);
+                        o.push_str(", \"duration_ms\": ");
+                        write_opt_u64(o, c.duration_ms());
+                        o.push('}');
+                    }
+                    o.push_str("]}}");
                 }
                 None => o.push_str("\"stream_format\": null}"),
             }
         }
         if listed > 0 {
-            o.push_str("\n  ");
+            o.push('\n');
+            o.push_str(indent);
+            o.push_str("  ");
         }
         o.push_str("],\n");
+        o.push_str(indent);
         o.push_str("  \"warnings\": [");
-        let w: Vec<String> = self
-            .warnings
-            .iter()
-            .map(|w| format!("\"{}\"", json_escape(w)))
-            .collect();
-        o.push_str(&w.join(", "));
+        for (i, w) in self.warnings.iter().enumerate() {
+            if i > 0 {
+                o.push_str(", ");
+            }
+            o.push('"');
+            push_json_escaped(o, w);
+            o.push('"');
+        }
         o.push_str("],\n");
-        o.push_str(&format!(
-            "  \"warnings_suppressed\": {}\n",
+        let _ = writeln!(
+            o,
+            "{indent}  \"warnings_suppressed\": {}",
             self.warnings_suppressed
-        ));
-        o.push_str("}\n");
+        );
+        o.push_str(indent);
+        o.push('}');
+        if trailing_newline {
+            o.push('\n');
+        }
+    }
+
+    /// Metadata-only JSON with deterministic field order (no audio bytes, basename only).
+    /// `max_streams` limits how many streams are listed; totals still cover all inspected ones.
+    pub fn to_json(&self, max_streams: usize) -> String {
+        let listed = self.streams.len().min(max_streams);
+        let mut o = String::with_capacity(640 + listed * 256 + self.warnings.len() * 64);
+        self.write_json(&mut o, max_streams, "", true);
         o
     }
 
-    /// Compact one-line summary used in directory mode.
-    pub fn format_line(&self) -> String {
-        format!(
-            "{}: {} endian, v{}{}, {} streams, {} chunks, {}",
+    fn write_line(&self, o: &mut String) {
+        let _ = write!(
+            o,
+            "{}: {} endian, v{}{}, {} streams, {} chunks, ",
             self.file_name,
             self.endian.as_str(),
             self.version,
@@ -1337,126 +1428,148 @@ impl AwcReport {
             },
             self.stream_count,
             self.chunk_count,
-            format_bytes(self.file_size)
-        )
+        );
+        write_bytes(o, self.file_size);
+    }
+
+    /// Compact one-line summary used in directory mode.
+    #[allow(dead_code)]
+    pub fn format_line(&self) -> String {
+        let mut o = String::with_capacity(self.file_name.len() + 80);
+        self.write_line(&mut o);
+        o
     }
 
     pub fn format_human(&self, max_streams: usize) -> String {
-        let mut o = String::new();
+        let listed = self.streams.len().min(max_streams);
+        let mut o = String::with_capacity(512 + listed * 192 + self.warnings.len() * 64);
         o.push_str("AWC Audio Bank Header\n");
-        o.push_str(&format!("  File:             {}\n", self.file_name));
-        o.push_str(&format!(
-            "  File Size:        {} ({} bytes)\n",
-            format_bytes(self.file_size),
-            self.file_size
-        ));
-        o.push_str(&format!(
-            "  Endianness:       {} ({})\n",
+        let _ = writeln!(o, "  File:             {}", self.file_name);
+        o.push_str("  File Size:        ");
+        write_bytes(&mut o, self.file_size);
+        let _ = writeln!(o, " ({} bytes)", self.file_size);
+        let _ = writeln!(
+            o,
+            "  Endianness:       {} ({})",
             self.endian.as_str(),
             match self.endian {
                 Endian::Little => "ADAT",
                 Endian::Big => "TADA",
             }
-        ));
-        o.push_str(&format!(
-            "  Version:          {} ({})\n",
+        );
+        let _ = writeln!(
+            o,
+            "  Version:          {} ({})",
             self.version,
             if self.version_known {
                 "known"
             } else {
                 "UNRECOGNISED"
             }
-        ));
-        let names = self.flag_names();
-        let mut flags = if names.is_empty() {
-            "none".to_string()
-        } else {
-            names.join(", ")
-        };
-        if self.unknown_flag_bits != 0 {
-            flags.push_str(&format!(" + unknown bits 0x{:04X}", self.unknown_flag_bits));
+        );
+        let _ = write!(o, "  Flags:            0x{:04X} (", self.flags);
+        let mut first_flag = true;
+        for &(bit, name) in FLAG_TABLE {
+            if self.flags & bit != 0 {
+                if !first_flag {
+                    o.push_str(", ");
+                }
+                first_flag = false;
+                o.push_str(name);
+            }
         }
-        o.push_str(&format!(
-            "  Flags:            0x{:04X} ({flags})\n",
-            self.flags
-        ));
-        o.push_str(&format!("  Streams:          {}\n", self.stream_count));
-        o.push_str(&format!("  Chunks:           {}\n", self.chunk_count));
-        o.push_str(&format!("  Data Offset:      {}\n", self.data_offset));
-        o.push_str(&format!("  Tables End:       {}\n", self.table_end));
-        o.push_str(&format!("  Bytes Read:       {}\n", self.bytes_read));
+        if first_flag {
+            o.push_str("none");
+        }
+        if self.unknown_flag_bits != 0 {
+            let _ = write!(o, " + unknown bits 0x{:04X}", self.unknown_flag_bits);
+        }
+        o.push_str(")\n");
+        let _ = writeln!(o, "  Streams:          {}", self.stream_count);
+        let _ = writeln!(o, "  Chunks:           {}", self.chunk_count);
+        let _ = writeln!(o, "  Data Offset:      {}", self.data_offset);
+        let _ = writeln!(o, "  Tables End:       {}", self.table_end);
+        let _ = writeln!(o, "  Bytes Read:       {}", self.bytes_read);
         if !self.tables_parsed {
             o.push_str("  Tables:           not interpreted (unrecognised version)\n");
         }
-        let listed = self.streams.len().min(max_streams);
         if listed > 0 {
-            o.push_str(&format!(
-                "Streams (showing {listed} of {}):\n",
+            let _ = writeln!(
+                o,
+                "Streams (showing {listed} of {}):",
                 self.streams.len()
-            ));
+            );
         }
         for (i, s) in self.streams[..listed].iter().enumerate() {
-            o.push_str(&format!(
-                "  #{i} id=0x{:08X} chunks={}{}\n",
-                s.id,
-                s.chunks.len(),
-                s.chunk_index
-                    .map_or(String::new(), |c| format!(" chunk_index={c}"))
-            ));
+            let _ = write!(o, "  #{i} id=0x{:08X} chunks={}", s.id, s.chunks.len());
+            if let Some(ci) = s.chunk_index {
+                let _ = write!(o, " chunk_index={ci}");
+            }
+            o.push('\n');
             for c in &s.chunks {
-                let name = c.tag_name().map_or_else(
-                    || format!("unknown(0x{:02X})", c.tag),
-                    std::string::ToString::to_string,
-                );
-                o.push_str(&format!(
-                    "      {name:<18} tag=0x{:02X} offset={} size={}\n",
-                    c.tag, c.offset, c.size
-                ));
+                match c.tag_name() {
+                    Some(name) => {
+                        let _ = writeln!(
+                            o,
+                            "      {name:<18} tag=0x{:02X} offset={} size={}",
+                            c.tag, c.offset, c.size
+                        );
+                    }
+                    None => {
+                        // "unknown(0xNN)" is always 13 chars; pad to width 18 with 5 spaces.
+                        let _ = writeln!(
+                            o,
+                            "      unknown(0x{:02X})      tag=0x{:02X} offset={} size={}",
+                            c.tag, c.tag, c.offset, c.size
+                        );
+                    }
+                }
             }
             if let Some(f) = &s.format {
-                o.push_str(&format!(
-                    "      format: {} Hz, {} samples{}, codec {} (web: {})\n",
-                    f.sample_rate,
-                    f.samples,
-                    f.duration_ms()
-                        .map_or(String::new(), |d| format!(" ({d} ms)")),
-                    f.codec.label(self.endian),
-                    f.codec.web_support().as_str()
-                ));
+                let _ = write!(o, "      format: {} Hz, {} samples", f.sample_rate, f.samples);
+                if let Some(d) = f.duration_ms() {
+                    let _ = write!(o, " ({d} ms)");
+                }
+                o.push_str(", codec ");
+                f.codec.write_label(&mut o, self.endian);
+                let _ = writeln!(o, " (web: {})", f.codec.web_support().as_str());
             }
             if let Some(sf) = &s.stream_format {
-                o.push_str(&format!(
-                    "      stream format: {} channels, {} blocks of {} bytes\n",
+                let _ = writeln!(
+                    o,
+                    "      stream format: {} channels, {} blocks of {} bytes",
                     sf.channel_count, sf.block_count, sf.block_size
-                ));
+                );
                 for (k, c) in sf.channels.iter().enumerate() {
-                    o.push_str(&format!(
-                        "        ch{k}: id={} {} Hz, {} samples, codec {} (web: {})\n",
-                        c.id,
-                        c.sample_rate,
-                        c.samples,
-                        c.codec.label(self.endian),
-                        c.codec.web_support().as_str()
-                    ));
+                    let _ = write!(
+                        o,
+                        "        ch{k}: id={} {} Hz, {} samples, codec ",
+                        c.id, c.sample_rate, c.samples
+                    );
+                    c.codec.write_label(&mut o, self.endian);
+                    let _ = writeln!(o, " (web: {})", c.codec.web_support().as_str());
                 }
             }
         }
         if !self.payload_bytes_by_codec.is_empty() {
             o.push_str("Payload bytes by codec:\n");
             for (k, v) in &self.payload_bytes_by_codec {
-                o.push_str(&format!("  {k:<18} {} ({v} bytes)\n", format_bytes(*v)));
+                let _ = write!(o, "  {k:<18} ");
+                write_bytes(&mut o, *v);
+                let _ = writeln!(o, " ({v} bytes)");
             }
         }
         if !self.warnings.is_empty() {
             o.push_str("Warnings:\n");
             for w in &self.warnings {
-                o.push_str(&format!("  - {w}\n"));
+                let _ = writeln!(o, "  - {w}");
             }
             if self.warnings_suppressed > 0 {
-                o.push_str(&format!(
-                    "  - {} further warnings suppressed\n",
+                let _ = writeln!(
+                    o,
+                    "  - {} further warnings suppressed",
                     self.warnings_suppressed
-                ));
+                );
             }
         }
         o
@@ -1466,26 +1579,23 @@ impl AwcReport {
 /// Renders directory-mode results as JSON (deterministic; relative paths only).
 pub fn dir_to_json(results: &[DirResult], max_streams: usize) -> String {
     let errors = results.iter().filter(|r| r.1.is_err()).count();
-    let mut o = String::new();
+    let mut o = String::with_capacity(128 + results.len() * 512);
     o.push_str("{\n");
-    o.push_str(&format!("  \"abi_version\": {ABI_VERSION},\n"));
-    o.push_str(&format!("  \"file_count\": {},\n", results.len()));
-    o.push_str(&format!("  \"error_count\": {errors},\n"));
+    let _ = writeln!(o, "  \"abi_version\": {ABI_VERSION},");
+    let _ = writeln!(o, "  \"file_count\": {},", results.len());
+    let _ = writeln!(o, "  \"error_count\": {errors},");
     o.push_str("  \"files\": [");
     for (i, (rel, res)) in results.iter().enumerate() {
         o.push_str(if i == 0 { "\n" } else { ",\n" });
         match res {
-            Ok(r) => {
-                let body = r.to_json(max_streams);
-                let body = body.trim_end();
-                let indented: Vec<String> = body.lines().map(|l| format!("    {l}")).collect();
-                o.push_str(&indented.join("\n"));
+            Ok(r) => r.write_json(&mut o, max_streams, "    ", false),
+            Err(e) => {
+                o.push_str("    {\"file_name\": \"");
+                push_json_escaped(&mut o, rel);
+                o.push_str("\", \"error\": \"");
+                push_json_escaped(&mut o, &e.to_string());
+                o.push_str("\"}");
             }
-            Err(e) => o.push_str(&format!(
-                "    {{\"file_name\": \"{}\", \"error\": \"{}\"}}",
-                json_escape(rel),
-                json_escape(&e.to_string())
-            )),
         }
     }
     if !results.is_empty() {
@@ -1497,11 +1607,18 @@ pub fn dir_to_json(results: &[DirResult], max_streams: usize) -> String {
 
 /// Renders directory-mode results as one line per file.
 pub fn dir_format_human(results: &[DirResult]) -> String {
-    let mut o = format!("AWC banks found: {}\n", results.len());
+    let mut o = String::with_capacity(32 + results.len() * 96);
+    let _ = writeln!(o, "AWC banks found: {}", results.len());
     for (rel, res) in results {
         match res {
-            Ok(r) => o.push_str(&format!("  {}\n", r.format_line())),
-            Err(e) => o.push_str(&format!("  {rel}: ERROR {e}\n")),
+            Ok(r) => {
+                o.push_str("  ");
+                r.write_line(&mut o);
+                o.push('\n');
+            }
+            Err(e) => {
+                let _ = writeln!(o, "  {rel}: ERROR {e}");
+            }
         }
     }
     o
@@ -2564,6 +2681,157 @@ mod tests {
                 (0x200, Some(22), 202),
                 (0x300, Some(30), 300),
             ]
+        );
+    }
+
+    #[test]
+    fn dir_to_json_matches_exact_indented_single_report_json() {
+        let e = Endian::Little;
+        let bank_ok = B::new(e)
+            .flags(FLAG_CHUNK_INDICES | FLAG_MULTI_CHANNEL)
+            .stream(
+                10,
+                vec![
+                    (TAG_FORMAT, fmt_chunk(e, 48_000, 48_000, 0)),
+                    (0x01, vec![0; 4]),
+                    (TAG_DATA, vec![0xAA; 64]),
+                ],
+            )
+            .stream(
+                20,
+                vec![
+                    (
+                        TAG_STREAM_FORMAT,
+                        sfmt_chunk(e, 2, 512, &[(1, 1000, 24_000, 4), (2, 1000, 24_000, 9)]),
+                    ),
+                    (TAG_DATA, vec![0xBB; 32]),
+                ],
+            )
+            .build();
+        let report_ok = inspect(&bank_ok.bytes).unwrap();
+        let expected_indented: String = report_ok
+            .to_json(10)
+            .trim_end()
+            .lines()
+            .map(|l| format!("    {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let results: Vec<DirResult> = vec![
+            ("ok.awc".to_string(), Ok(report_ok.clone())),
+            (
+                "bad\"name.awc".to_string(),
+                Err(AwcError::TruncatedHeader {
+                    actual: 2,
+                    expected: 16,
+                }),
+            ),
+        ];
+        let dir_json = dir_to_json(&results, 10);
+        let expected_dir_json = format!(
+            "{{\n  \"abi_version\": 1,\n  \"file_count\": 2,\n  \"error_count\": 1,\n  \"files\": [\n{expected_indented},\n    {{\"file_name\": \"bad\\\"name.awc\", \"error\": \"truncated AWC header: got 2 bytes, need at least 16 bytes\"}}\n  ]\n}}\n"
+        );
+        assert_eq!(dir_json, expected_dir_json);
+
+        // Verify format_line matches dir_format_human line verbatim.
+        let human = dir_format_human(&results);
+        assert!(human.contains(&format!("  {}\n", report_ok.format_line())));
+        // Unknown chunk tag alignment matches width 18 ("unknown(0x01)     ").
+        let single_human = report_ok.format_human(10);
+        assert!(single_human.contains("      unknown(0x01)      tag=0x01"));
+    }
+
+    #[test]
+    fn contiguous_tables_avoid_redundant_seeks_and_preserve_duplicate_warning_order() {
+        struct SeekCountingGuard {
+            inner: Guard,
+            seeks: usize,
+        }
+        impl Read for SeekCountingGuard {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.inner.read(buf)
+            }
+        }
+        impl Seek for SeekCountingGuard {
+            fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+
+        let e = Endian::Little;
+        let built = B::new(e)
+            .flags(FLAG_CHUNK_INDICES)
+            .stream(9, vec![(TAG_FORMAT, fmt_chunk(e, 100, 16_000, 0)), (TAG_DATA, vec![0xAA; 16])])
+            .stream(3, vec![(TAG_DATA, vec![0xBB; 16])])
+            .stream(9, vec![(TAG_DATA, vec![0xCC; 16])])
+            .stream(1, vec![(TAG_DATA, vec![0xDD; 16])])
+            .stream(3, vec![(TAG_DATA, vec![0xEE; 16])])
+            .stream(3, vec![(TAG_DATA, vec![0xFF; 16])])
+            .build();
+
+        let mut reader = SeekCountingGuard {
+            inner: Guard {
+                inner: Cursor::new(built.bytes.clone()),
+                forbidden: built.payload.clone(),
+                total: 0,
+            },
+            seeks: 0,
+        };
+        let report = inspect_awc_reader(&mut reader, built.bytes.len() as u64, "dup.awc").unwrap();
+        // Header + index table + id table + desc table + first stream's format chunk at table_end
+        // are all contiguous: only the initial seek(0) is needed!
+        assert_eq!(reader.seeks, 1);
+        assert_eq!(reader.inner.total, report.bytes_read);
+
+        // Duplicate warnings must appear in deterministic ascending stream-ID order.
+        let dup_warnings: Vec<&str> = report
+            .warnings
+            .iter()
+            .filter(|w| w.starts_with("duplicate stream id"))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            dup_warnings,
+            vec![
+                "duplicate stream id 0x00000003 appears 3 times",
+                "duplicate stream id 0x00000009 appears 2 times",
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_merged_data_ranges_merges_overlapping_and_touching_in_place() {
+        let make_stream = |chunks: Vec<(u8, u64, u64)>| StreamInfo {
+            id: 1,
+            chunk_index: None,
+            chunks: chunks
+                .into_iter()
+                .map(|(tag, offset, size)| ChunkInfo { tag, offset, size })
+                .collect(),
+            format: None,
+            stream_format: None,
+        };
+
+        assert!(collect_merged_data_ranges(&[]).is_empty());
+
+        let streams = vec![
+            make_stream(vec![
+                (TAG_DATA, 100, 50), // 100..150
+                (TAG_DATA, 200, 0),  // zero-length ignored
+                (TAG_FORMAT, 10, 20), // non-data ignored
+            ]),
+            make_stream(vec![
+                (TAG_DATA, 150, 20), // touching -> 100..170
+                (TAG_DATA, 120, 10), // nested -> 100..170
+                (TAG_DATA, 300, 40), // disjoint -> 300..340
+                (TAG_DATA, 330, 30), // overlapping -> 300..360
+                (TAG_DATA, 50, 20),  // unsorted earlier -> 50..70
+            ]),
+        ];
+        assert_eq!(
+            collect_merged_data_ranges(&streams),
+            vec![(50, 70), (100, 170), (300, 360)]
         );
     }
 }
