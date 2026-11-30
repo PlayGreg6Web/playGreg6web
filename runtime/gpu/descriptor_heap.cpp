@@ -2654,8 +2654,56 @@ constexpr uint8_t kBindSlotEmpty = 0;
 constexpr uint8_t kBindSlotOccupied = 1;
 constexpr uint8_t kBindSlotTombstone = 2;
 constexpr size_t kBindGroupInitialCapacity = 32;
+constexpr size_t kLayoutHashInitialCapacity = 32;
+
+inline size_t hash_layout_key(uint64_t k) noexcept {
+    k *= 0x9e3779b97f4a7c15ull;
+    k ^= k >> 33;
+    k *= 0xff51afd7ed558ccdull;
+    return static_cast<size_t>(k ^ (k >> 33));
+}
 
 }  // namespace
+
+bool BindGroupCache::update_last_hash_for_layout(uint64_t layout_key, uint64_t new_hash, uint64_t* prev_hash) {
+    if (last_hash_table_.empty()) {
+        last_hash_table_.resize(kLayoutHashInitialCapacity);
+    } else if ((last_hash_size_ + 1) * 10 >= last_hash_table_.size() * 7) {
+        std::vector<LayoutHashSlot> next(last_hash_table_.size() * 2);
+        const size_t nmask = next.size() - 1;
+        for (const LayoutHashSlot& s : last_hash_table_) {
+            if (!s.occupied) {
+                continue;
+            }
+            size_t idx = hash_layout_key(s.layout_key) & nmask;
+            while (next[idx].occupied) {
+                idx = (idx + 1) & nmask;
+            }
+            next[idx] = s;
+        }
+        last_hash_table_ = std::move(next);
+    }
+    const size_t mask = last_hash_table_.size() - 1;
+    size_t idx = hash_layout_key(layout_key) & mask;
+    for (;;) {
+        LayoutHashSlot& s = last_hash_table_[idx];
+        if (!s.occupied) {
+            s.layout_key = layout_key;
+            s.last_hash = new_hash;
+            s.occupied = true;
+            ++last_hash_size_;
+            return false;
+        }
+        if (s.layout_key == layout_key) {
+            if (prev_hash != nullptr) {
+                *prev_hash = s.last_hash;
+            }
+            s.last_hash = new_hash;
+            return true;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
 
 BindGroupCache::Slot* BindGroupCache::find_slot(uint64_t hash) noexcept {
     if (table_.empty()) {
@@ -2811,16 +2859,11 @@ BindGroupLookup BindGroupCache::get_or_build(
     if (last_entry_ != nullptr && last_hash_ == h && last_entry_->key == scratch_key_) {
         hit_entry = last_entry_;
         if (last_layout_key_ != layout_key) {
-            last_hash_by_layout_[layout_key] = h;
+            update_last_hash_for_layout(layout_key, h, nullptr);
             last_layout_key_ = layout_key;
         }
     } else {
-        const auto [pit, inserted] = last_hash_by_layout_.try_emplace(layout_key, h);
-        if (!inserted) {
-            has_prev = true;
-            prev_hash = pit->second;
-            pit->second = h;
-        }
+        has_prev = update_last_hash_for_layout(layout_key, h, &prev_hash);
         last_layout_key_ = layout_key;
         existing_slot = find_slot(h);
         if (existing_slot != nullptr && existing_slot->entry->key == scratch_key_) {
@@ -3043,6 +3086,7 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
         return false;
     }
     scratch_batch_.clear();
+    size_t total_bytes = 0;
     for (const BindGroupPlan::TableWindow& w : plan.table_runs()) {
         const RootArgument& arg = state.argument(bind_point, w.parameter_index);
         if (arg.heap == nullptr || !slot_source_->reads(*arg.heap)) {
@@ -3057,9 +3101,9 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
         r.heap = arg.heap;
         r.first = static_cast<uint32_t>(first);
         r.count = count;
-        r.offset = scratch_batch_.bytes.size();
+        r.offset = total_bytes;
         r.size = size_t{count} * arg.heap->increment();
-        scratch_batch_.bytes.resize(r.offset + r.size);
+        total_bytes += r.size;
         scratch_batch_.reads.push_back(r);
     }
     // Heap-indexed slots the title writes itself, after the table runs.
@@ -3072,9 +3116,9 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
             r.heap = rs.heap;
             r.first = rs.index;
             r.count = 1u;
-            r.offset = scratch_batch_.bytes.size();
+            r.offset = total_bytes;
             r.size = size_t{1u} * rs.heap->increment();
-            scratch_batch_.bytes.resize(r.offset + r.size);
+            total_bytes += r.size;
             scratch_batch_.reads.push_back(r);
         }
     }
@@ -3083,11 +3127,27 @@ bool BindGroupCache::memory_words(const RootArgumentState& state, BindPoint bind
     }
     if (scratch_batch_.reads.size() == 1) {
         const SlotWindowBatch::Read& r = scratch_batch_.reads[0];
-        slot_source_->snapshot(*r.heap, r.first, r.count, &scratch_window_);
-        out->insert(out->end(), scratch_window_.begin(), scratch_window_.end());
+        slot_source_->snapshot(*r.heap, r.first, r.count, out);
         return true;
     }
+    scratch_batch_.bytes.resize(total_bytes);
     slot_source_->snapshot_batch(&scratch_batch_);
+    bool all_ok = true;
+    for (const SlotWindowBatch::Read& r : scratch_batch_.reads) {
+        if (!r.ok) {
+            all_ok = false;
+            break;
+        }
+    }
+    if (all_ok) {
+        if (out == &scratch_words_) {
+            out->swap(scratch_batch_.bytes);
+        } else {
+            out->assign(scratch_batch_.bytes.begin(), scratch_batch_.bytes.end());
+        }
+        return true;
+    }
+    out->reserve(total_bytes);
     for (const SlotWindowBatch::Read& r : scratch_batch_.reads) {
         if (r.ok) {
             const auto at = scratch_batch_.bytes.begin() + static_cast<std::ptrdiff_t>(r.offset);
@@ -3213,52 +3273,103 @@ bool refresh_table_entries(const DescriptorHeapRegistry& heaps,
     words.clear();
     heap_slots.clear();
     // Runs read ahead (list_table_reads) are taken in order; any other is read now.
+    // Stream-compare directly against group->built_words when !force_rebuild so unchanged
+    // bind groups avoid copying any descriptor bytes into `words`.
     size_t next = batch_begin;
     if (batch != nullptr) {
         batch_end = std::min(batch_end, batch->reads.size());
     }
+    bool words_match = !force_rebuild;
+    size_t cmp_offset = 0;
+    const uint8_t* const built_data = group->built_words.data();
+    const size_t built_size = group->built_words.size();
+    auto consume_chunk = [&](const uint8_t* ptr, size_t len) {
+        if (words_match) {
+            if (len <= built_size - cmp_offset &&
+                (len == 0u || std::memcmp(built_data + cmp_offset, ptr, len) == 0)) {
+                cmp_offset += len;
+                return;
+            }
+            words_match = false;
+            words.assign(built_data, built_data + cmp_offset);
+        }
+        if (len != 0u) {
+            words.insert(words.end(), ptr, ptr + len);
+        }
+    };
     for_each_table_read(heaps, source, plan, *group, &bases, &heap_slots,
                         [&](const DescriptorHeap& heap, uint32_t first, uint32_t count) {
                             if (batch != nullptr && next < batch_end && batch->reads[next].heap == &heap &&
                                 batch->reads[next].first == first && batch->reads[next].count == count) {
                                 const SlotWindowBatch::Read& r = batch->reads[next++];
-                                if (r.ok) {
-                                    const auto at = batch->bytes.begin() + static_cast<std::ptrdiff_t>(r.offset);
-                                    words.insert(words.end(), at, at + static_cast<std::ptrdiff_t>(r.size));
+                                if (r.ok && r.size != 0u) {
+                                    consume_chunk(batch->bytes.data() + r.offset, r.size);
                                 }
                                 return;
                             }
                             source.snapshot(heap, first, count, &window);
-                            words.insert(words.end(), window.begin(), window.end());
+                            if (!window.empty()) {
+                                consume_chunk(window.data(), window.size());
+                            }
                         });
-    if (!force_rebuild && words == group->built_words) {
-        return false;
+    if (words_match) {
+        if (cmp_offset == built_size) {
+            return false;
+        }
+        words.assign(built_data, built_data + cmp_offset);
     }
     if (!force_rebuild) {
         prev_entries.assign(group->entries.begin(), group->entries.end());
     }
     group->built_words.swap(words);  // (the old words are dropped at the next call)
     group->null_entries = 0;
+    uint32_t cached_base_param = kNoIndex;
+    const ResolvedDescriptor* cached_base_desc = nullptr;
+    size_t heap_slot_cursor = 0;
     for (size_t i = 0; i < group->entries.size() && i < plan.entries().size(); ++i) {
         const PlanEntry& p = plan.entries()[i];
         BindGroupEntry& e = group->entries[i];
         if (p.source == PlanSource::DescriptorTable) {
-            auto it = std::find_if(bases.begin(), bases.end(), [&](const auto& b) { return b.first == p.root_parameter_index; });
+            if (p.root_parameter_index != cached_base_param) {
+                cached_base_param = p.root_parameter_index;
+                cached_base_desc = nullptr;
+                for (const auto& b : bases) {
+                    if (b.first == p.root_parameter_index) {
+                        cached_base_desc = &b.second;
+                        break;
+                    }
+                }
+            }
             e = BindGroupEntry{};
             e.binding = p.binding;
             e.root_parameter_index = p.root_parameter_index;
-            if (it != bases.end()) {
-                table_entry(&source, *it->second.heap, static_cast<uint32_t>(std::min<uint64_t>(
-                                                           uint64_t{it->second.index} + p.table_offset, 0xffffffffu)),
+            if (cached_base_desc != nullptr) {
+                table_entry(&source, *cached_base_desc->heap,
+                            static_cast<uint32_t>(std::min<uint64_t>(
+                                uint64_t{cached_base_desc->index} + p.table_offset, 0xffffffffu)),
                             p.register_class, resolver, resolver_user, &e);
             }
         } else if (p.source == PlanSource::HeapIndexed) {
-            auto it = std::find_if(heap_slots.begin(), heap_slots.end(), [&](const auto& s) { return s.first == i; });
+            const ResolvedDescriptor* slot_desc = nullptr;
+            while (heap_slot_cursor < heap_slots.size() && heap_slots[heap_slot_cursor].first < i) {
+                ++heap_slot_cursor;
+            }
+            if (heap_slot_cursor < heap_slots.size() && heap_slots[heap_slot_cursor].first == i) {
+                slot_desc = &heap_slots[heap_slot_cursor].second;
+                ++heap_slot_cursor;
+            } else {
+                for (const auto& s : heap_slots) {
+                    if (s.first == i) {
+                        slot_desc = &s.second;
+                        break;
+                    }
+                }
+            }
             e = BindGroupEntry{};
             e.binding = p.binding;
             e.root_parameter_index = p.root_parameter_index;
-            if (it != heap_slots.end()) {
-                table_entry(&source, *it->second.heap, it->second.index, p.register_class, resolver, resolver_user, &e);
+            if (slot_desc != nullptr) {
+                table_entry(&source, *slot_desc->heap, slot_desc->index, p.register_class, resolver, resolver_user, &e);
             }
         }
         group->null_entries += e.kind == BindResourceKind::Null ? 1u : 0u;
@@ -3285,7 +3396,12 @@ void BindGroupCache::clear(std::vector<uint32_t>* retired) {
     last_hash_ = 0;
     last_layout_key_ = 0;
     last_entry_ = nullptr;
-    last_hash_by_layout_.clear();
+    if (last_hash_size_ != 0) {
+        for (LayoutHashSlot& s : last_hash_table_) {
+            s.occupied = false;
+        }
+        last_hash_size_ = 0;
+    }
     std::fill(id_filter_.begin(), id_filter_.end(), uint64_t{0});
     id_index_.clear();
     filter_notes_ = 0;

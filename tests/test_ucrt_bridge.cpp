@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
@@ -10,6 +11,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -105,6 +107,14 @@ int32_t call_vswscanf(const uint16_t* input, size_t len, const uint16_t* fmt, ..
     va_list ap;
     va_start(ap, fmt);
     const int32_t rc = pg6_crt_stdio_common_vswscanf(0, input, len, fmt, nullptr, ap);
+    va_end(ap);
+    return rc;
+}
+
+int32_t call_vfprintf(FILE* stream, const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    const int32_t rc = pg6_crt_stdio_common_vfprintf(0, stream, fmt, nullptr, ap);
     va_end(ap);
     return rc;
 }
@@ -784,6 +794,261 @@ void test_time_and_utility() {
     CHECK(r1 >= 0 && r1 <= 0x7FFF);
 }
 
+// ---------------------------------------------------------------------------
+// 8. Buffered VirtualFile I/O, cached _wstat64, stack-buffered format/scan, and concurrency
+// ---------------------------------------------------------------------------
+
+void test_buffered_virtual_file_and_concurrency() {
+    clear_userdata_overlay();
+    pg6_crt_reset_runtime_state();
+
+    // 1. 12,345-byte deterministic game asset via HttpfsMailbox (supports Stat + Open/Read/Close).
+    constexpr size_t kAssetSize = 12345;
+    std::vector<uint8_t> asset(kAssetSize);
+    for (size_t i = 0; i < kAssetSize; ++i) {
+        asset[i] = static_cast<uint8_t>((i * 131u + 17u) & 0xFFu);
+    }
+
+    std::atomic<int> stat_calls{0};
+    std::atomic<int> open_calls{0};
+    std::atomic<int> read_calls{0};
+    playgta6::os::HttpfsMailbox mailbox{};
+    playgta6::os::HttpfsMailboxClient::init_mailbox(mailbox);
+    playgta6::os::HttpfsMailboxClient client(&mailbox, [&](playgta6::os::HttpfsMailbox& mb) {
+        if (mb.op == static_cast<uint32_t>(playgta6::os::HttpfsOp::Stat)) {
+            const std::string p(reinterpret_cast<const char*>(mb.payload),
+                                static_cast<size_t>(mb.length));
+            stat_calls.fetch_add(1, std::memory_order_relaxed);
+            if (p == "common/data/stream.bin") {
+                playgta6::os::HttpfsMailboxClient::complete_response(mb, static_cast<int64_t>(kAssetSize));
+            } else {
+                playgta6::os::HttpfsMailboxClient::complete_response(mb, -2, playgta6::os::HttpfsStatus::Error);
+            }
+        } else if (mb.op == static_cast<uint32_t>(playgta6::os::HttpfsOp::Open)) {
+            const std::string p(reinterpret_cast<const char*>(mb.payload),
+                                static_cast<size_t>(mb.length));
+            open_calls.fetch_add(1, std::memory_order_relaxed);
+            if (p == "common/data/stream.bin") {
+                playgta6::os::HttpfsMailboxClient::complete_response(mb, 11);
+            } else {
+                playgta6::os::HttpfsMailboxClient::complete_response(mb, -2, playgta6::os::HttpfsStatus::Error);
+            }
+        } else if (mb.op == static_cast<uint32_t>(playgta6::os::HttpfsOp::Read)) {
+            read_calls.fetch_add(1, std::memory_order_relaxed);
+            const size_t n = mb.offset >= kAssetSize
+                                 ? 0
+                                 : std::min<size_t>(static_cast<size_t>(mb.length),
+                                                    kAssetSize - static_cast<size_t>(mb.offset));
+            if (n > 0) {
+                std::memcpy(mb.payload, asset.data() + mb.offset, n);
+            }
+            playgta6::os::HttpfsMailboxClient::complete_response(mb, static_cast<int64_t>(n));
+        } else if (mb.op == static_cast<uint32_t>(playgta6::os::HttpfsOp::Close)) {
+            playgta6::os::HttpfsMailboxClient::complete_response(mb, 0);
+        } else {
+            playgta6::os::HttpfsMailboxClient::complete_response(mb, -38, playgta6::os::HttpfsStatus::Error);
+        }
+    });
+    set_httpfs_client(&client);
+
+    // _wstat64 uses the shared 1-roundtrip cached probe_game_file: 10 calls -> 1 stat, 0 opens/reads.
+    const auto wpath = u16_lit("G:\\common\\data\\stream.bin");
+    for (int i = 0; i < 10; ++i) {
+        Pg6CrtStat64 st{};
+        CHECK(pg6_crt_wstat64(wpath.data(), &st) == 0);
+        CHECK(st.st_size == static_cast<int64_t>(kAssetSize));
+    }
+    CHECK(stat_calls.load() == 1 && open_calls.load() == 0 && read_calls.load() == 0);
+
+    // Byte-by-byte fgetc across 12,345 bytes must batch into ~4 buffered reads (not 12,345!).
+    FILE* gf = pg6_crt_fopen("G:\\common\\data\\stream.bin", "rb");
+    CHECK(gf != nullptr);
+    if (gf != nullptr) {
+        bool all_match = true;
+        for (size_t i = 0; i < kAssetSize; ++i) {
+            const int32_t ch = pg6_crt_fgetc(gf);
+            if (ch != static_cast<int32_t>(asset[i])) {
+                all_match = false;
+                break;
+            }
+        }
+        CHECK(all_match);
+        CHECK(pg6_crt_fgetc(gf) == EOF);
+        CHECK(read_calls.load() <= 5);
+
+        // In-buffer SEEK_CUR backward and forward must not trigger extra backend reads.
+        CHECK(pg6_crt_fseeki64(gf, 5000, SEEK_SET) == 0);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[5000]));
+        const int reads_after_fill = read_calls.load();
+        CHECK(pg6_crt_fseeki64(gf, 100, SEEK_CUR) == 0);
+        CHECK(pg6_crt_ftell(gf) == 5101);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[5101]));
+        CHECK(pg6_crt_fseeki64(gf, -52, SEEK_CUR) == 0);
+        int64_t fpos = -1;
+        CHECK(pg6_crt_fgetpos(gf, &fpos) == 0 && fpos == 5050);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[5050]));
+        CHECK(pg6_crt_ungetc(static_cast<int32_t>(asset[5050]), gf) == static_cast<int32_t>(asset[5050]));
+        CHECK(pg6_crt_ftell(gf) == 5050);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[5050]));
+        CHECK(read_calls.load() == reads_after_fill);
+
+        // Large fread spanning buffered tail + direct large read (>4 KiB) + exact verification.
+        CHECK(pg6_crt_fseeki64(gf, 100, SEEK_SET) == 0);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[100]));
+        std::vector<uint8_t> big(9000, 0);
+        CHECK(pg6_crt_fread(big.data(), 1, big.size(), gf) == big.size());
+        CHECK(std::memcmp(big.data(), asset.data() + 101, big.size()) == 0);
+        CHECK(pg6_crt_ftell(gf) == 9101);
+
+        // Stream buffer pointers stored directly on VirtualFile and cleaned up on fclose.
+        char** base = nullptr;
+        char** ptr = nullptr;
+        int32_t* cnt = nullptr;
+        CHECK(pg6_crt_get_stream_buffer_pointers(gf, &base, &ptr, &cnt) == 0 && base != nullptr);
+        char** base2 = nullptr;
+        CHECK(pg6_crt_get_stream_buffer_pointers(gf, &base2, nullptr, nullptr) == 0 && base2 == base);
+
+        // _IONBF disables read buffering cleanly.
+        CHECK(pg6_crt_setvbuf(gf, nullptr, _IONBF, 0) == 0);
+        CHECK(pg6_crt_fseeki64(gf, 200, SEEK_SET) == 0);
+        CHECK(pg6_crt_fgetc(gf) == static_cast<int32_t>(asset[200]));
+        CHECK(pg6_crt_fclose(gf) == 0);
+    }
+
+    // 2. Read/write interleaving on /userdata ("r+b"): verifies vf_sync_read_buf_locked cursor accuracy.
+    {
+        FILE* wf = pg6_crt_fopen("/userdata/rw_buf.bin", "wb");
+        CHECK(wf != nullptr);
+        if (wf != nullptr) {
+            std::string initial(6000, 'A');
+            for (size_t i = 0; i < initial.size(); ++i) {
+                initial[i] = static_cast<char>('A' + (i % 26));
+            }
+            CHECK(pg6_crt_fwrite(initial.data(), 1, initial.size(), wf) == initial.size());
+            CHECK(pg6_crt_fclose(wf) == 0);
+        }
+
+        FILE* rw = pg6_crt_fopen("/userdata/rw_buf.bin", "r+b");
+        CHECK(rw != nullptr);
+        if (rw != nullptr) {
+            // Prime the 4 KiB read buffer by reading 10 bytes.
+            char head[10]{};
+            CHECK(pg6_crt_fread(head, 1, 10, rw) == 10u);
+            CHECK(std::memcmp(head, "ABCDEFGHIJ", 10) == 0);
+            CHECK(pg6_crt_ftell(rw) == 10);
+            // Flush/write right at logical offset 10 (buffered cursor was at 4096 underneath!).
+            CHECK(pg6_crt_fflush(rw) == 0);
+            CHECK(pg6_crt_fwrite("12345", 1, 5, rw) == 5u);
+            CHECK(pg6_crt_ftell(rw) == 15);
+            // Read again (re-fills buffer from 15), then fputc at 16 without explicit fflush.
+            CHECK(pg6_crt_fgetc(rw) == 'P');
+            CHECK(pg6_crt_fputc('!', rw) == '!');
+            CHECK(pg6_crt_ftell(rw) == 17);
+            // vfprintf short (<512 B) and long (>1024 B) into virtual file.
+            CHECK(pg6_crt_fseeki64(rw, 0, SEEK_END) == 0);
+            CHECK(call_vfprintf(rw, "short=%d", 42) == 8);
+            const std::string long_arg(900, 'Z');
+            CHECK(call_vfprintf(rw, "|%s", long_arg.c_str()) == 901);
+            CHECK(pg6_crt_fclose(rw) == 0);
+        }
+
+        FILE* verify = pg6_crt_fopen("/userdata/rw_buf.bin", "rb");
+        CHECK(verify != nullptr);
+        if (verify != nullptr) {
+            char probe[20]{};
+            CHECK(pg6_crt_fread(probe, 1, 18, verify) == 18u);
+            CHECK(std::memcmp(probe, "ABCDEFGHIJ12345P!R", 18) == 0);
+            CHECK(pg6_crt_fseeki64(verify, 6000, SEEK_SET) == 0);
+            std::string tail(909, '\0');
+            CHECK(pg6_crt_fread(tail.data(), 1, tail.size(), verify) == tail.size());
+            CHECK(tail.compare(0, 9, "short=42|") == 0);
+            CHECK(tail.compare(9, 900, std::string(900, 'Z')) == 0);
+            CHECK(pg6_crt_fclose(verify) == 0);
+        }
+        CHECK(pg6_crt_remove("/userdata/rw_buf.bin") == 0);
+    }
+
+    // 3. vsscanf (>512 B fallback) and vswprintf (format_utf16_va specifiers & bulk literals).
+    {
+        const std::string long_scan = std::string(600, ' ') + "12345 67890";
+        int x = 0, y = 0;
+        CHECK(call_vsscanf(long_scan.c_str(), long_scan.size(), "%d %d", &x, &y) == 2 &&
+              x == 12345 && y == 67890);
+
+        uint16_t wout[128]{};
+        const auto wfmt = u16_lit("prefix:%*d|%.*s|%hs|%c|%04X:suffix");
+        const auto warg = u16_lit("HELLO_WORLD");
+        const int32_t wn = call_vswprintf(0x2, wout, 128, wfmt.data(), 5, 42, 5, warg.data(),
+                                          "narrow", static_cast<int>('Q'), 0xABu);
+        CHECK(wn > 0);
+        CHECK(pg6_crt_wcscmp(wout, u16_lit("prefix:   42|HELLO|narrow|Q|00AB:suffix").data()) == 0);
+    }
+
+    // 4. Multi-threaded VirtualFileTable concurrent open/read/seek/stat/close stress.
+    constexpr int kThreads = 8;
+    constexpr int kIters = 40;
+    std::atomic<int> errors{0};
+    auto worker = [&](int tid) {
+        const std::string ufile = "/userdata/mt_vf_" + std::to_string(tid) + ".bin";
+        for (int iter = 0; iter < kIters; ++iter) {
+            Pg6CrtStat64 st{};
+            if (pg6_crt_wstat64(wpath.data(), &st) != 0 ||
+                st.st_size != static_cast<int64_t>(kAssetSize)) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+            }
+            FILE* f = pg6_crt_fopen("G:\\common\\data\\stream.bin", "rb");
+            if (f == nullptr) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const int64_t off = static_cast<int64_t>((tid * 977 + iter * 131) % (kAssetSize - 64));
+            if (pg6_crt_fseeki64(f, off, SEEK_SET) != 0) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+            } else {
+                uint8_t buf[64]{};
+                if (pg6_crt_fread(buf, 1, sizeof(buf), f) != sizeof(buf) ||
+                    std::memcmp(buf, asset.data() + off, sizeof(buf)) != 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+            if (pg6_crt_fclose(f) != 0) {
+                errors.fetch_add(1, std::memory_order_relaxed);
+            }
+
+            // Per-thread write + buffered read on /userdata.
+            FILE* uf = pg6_crt_fopen(ufile.c_str(), "wb");
+            if (uf != nullptr) {
+                const uint32_t v = static_cast<uint32_t>(tid * 1000 + iter);
+                if (pg6_crt_fwrite(&v, sizeof(v), 1, uf) != 1 || pg6_crt_fclose(uf) != 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+                FILE* rf = pg6_crt_fopen(ufile.c_str(), "rb");
+                uint32_t got = 0;
+                if (rf == nullptr || pg6_crt_fread(&got, sizeof(got), 1, rf) != 1 ||
+                    got != v || pg6_crt_fclose(rf) != 0) {
+                    errors.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        }
+        (void)pg6_crt_remove(ufile.c_str());
+    };
+
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int t = 0; t < kThreads; ++t) {
+        threads.emplace_back(worker, t);
+    }
+    for (auto& th : threads) {
+        th.join();
+    }
+    CHECK(errors.load() == 0);
+    CHECK(stat_calls.load() == 1);  // All concurrent _wstat64 calls hit the shared cache!
+
+    set_httpfs_client(nullptr);
+    clear_userdata_overlay();
+    pg6_crt_reset_runtime_state();
+}
+
 }  // namespace
 
 int main() {
@@ -795,6 +1060,7 @@ int main() {
     test_stdio();
     test_sandboxed_stdio_and_fs();
     test_time_and_utility();
+    test_buffered_virtual_file_and_concurrency();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_ucrt_bridge failed with %d failure(s)\n", g_failures);

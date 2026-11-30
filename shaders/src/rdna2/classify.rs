@@ -1,7 +1,5 @@
 //! Instruction classification helpers (atomics, waitcnt, DS/LDS, wave/subgroup, mesh metadata).
 
-use std::collections::BTreeSet;
-
 use super::operands::SENDMSG_ID_GS;
 use super::types::{
     Rdna2AtomicDomain, Rdna2AtomicInfo, Rdna2AtomicOp, Rdna2Detail, Rdna2DsOpInfo, Rdna2DsOpKind,
@@ -9,15 +7,36 @@ use super::types::{
     Rdna2WaveOpKind, decode_ds_swizzle_offset,
 };
 
+fn collect_u8_bitset(bits: &[u64; 4]) -> Vec<u8> {
+    let count: usize = bits.iter().map(|w| w.count_ones() as usize).sum();
+    let mut out = Vec::with_capacity(count);
+    for (word_idx, &word) in bits.iter().enumerate() {
+        let mut w = word;
+        let base = (word_idx * 64) as u8;
+        while w != 0 {
+            let tz = w.trailing_zeros() as u8;
+            out.push(base + tz);
+            w &= w - 1;
+        }
+    }
+    out
+}
+
 /// Extract mesh-shader allocation/export, atomic, barrier, LDS, and wave metadata from decoded
 /// instructions without mutating [`Rdna2ProgramSummary`].
 pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMetadata {
     let mut meta = Rdna2MeshMetadata::default();
-    let mut pos_slots = BTreeSet::new();
-    let mut param_slots = BTreeSet::new();
+    let mut pos_bits = [0u64; 4];
+    let mut param_bits = [0u64; 4];
     let mut has_gs_msg = false;
+    let mut offsets_sorted = true;
+    let mut prev_offset = 0usize;
 
     for inst in instructions {
+        if inst.offset < prev_offset {
+            offsets_sorted = false;
+        }
+        prev_offset = inst.offset;
         if let Some(msg) = inst.sendmsg_info() {
             if msg.is_gs_alloc_req {
                 meta.gs_alloc_req_offsets.push(inst.offset);
@@ -34,10 +53,10 @@ pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMeta
             match target {
                 Rdna2ExportTarget::Prim => meta.prim_export_offsets.push(inst.offset),
                 Rdna2ExportTarget::Pos(idx) => {
-                    pos_slots.insert(idx);
+                    pos_bits[(idx >> 6) as usize] |= 1u64 << (idx & 63);
                 }
                 Rdna2ExportTarget::Param(idx) => {
-                    param_slots.insert(idx);
+                    param_bits[(idx >> 6) as usize] |= 1u64 << (idx & 63);
                 }
                 _ => {}
             }
@@ -62,12 +81,14 @@ pub fn extract_mesh_metadata(instructions: &[Rdna2Instruction]) -> Rdna2MeshMeta
         }
     }
 
-    meta.gs_alloc_req_offsets.sort_unstable();
-    meta.gs_done_offsets.sort_unstable();
-    meta.prim_export_offsets.sort_unstable();
-    meta.done_export_offsets.sort_unstable();
-    meta.pos_export_slots = pos_slots.into_iter().collect();
-    meta.param_export_slots = param_slots.into_iter().collect();
+    if !offsets_sorted {
+        meta.gs_alloc_req_offsets.sort_unstable();
+        meta.gs_done_offsets.sort_unstable();
+        meta.prim_export_offsets.sort_unstable();
+        meta.done_export_offsets.sort_unstable();
+    }
+    meta.pos_export_slots = collect_u8_bitset(&pos_bits);
+    meta.param_export_slots = collect_u8_bitset(&param_bits);
     meta.is_mesh_shader = !meta.gs_alloc_req_offsets.is_empty()
         || !meta.prim_export_offsets.is_empty()
         || has_gs_msg;

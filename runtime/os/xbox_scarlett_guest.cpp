@@ -10,9 +10,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <set>
 #include <string>
 #include <thread>
@@ -623,6 +623,113 @@ Pg6IDStorageFactory* acquire_host_factory() {
     return static_cast<Pg6IDStorageFactory*>(p);
 }
 
+// Reusable uninitialized byte buffer for DirectStorage I/O staging and decompression scratch.
+// Avoids std::vector<uint8_t>::resize() zero-filling megabytes right before file reads or inflate
+// overwrite every byte. Retains capacity across batches up to kMaxRetainedBufferBytes.
+class UninitByteBuffer {
+public:
+    bool resize(size_t n) {
+        if (n <= cap_) {
+            size_ = n;
+            return true;
+        }
+        size_t new_cap = cap_ == 0u ? 4096u : cap_;
+        while (new_cap < n) {
+            if (new_cap > (std::numeric_limits<size_t>::max() / 2u)) {
+                new_cap = n;
+                break;
+            }
+            new_cap *= 2u;
+        }
+        auto* raw = new (std::nothrow) uint8_t[new_cap];
+        if (raw == nullptr) {
+            size_ = 0u;
+            return false;
+        }
+        buf_.reset(raw);
+        cap_ = new_cap;
+        size_ = n;
+        return true;
+    }
+
+    uint8_t* data() { return buf_.get(); }
+    const uint8_t* data() const { return buf_.get(); }
+    size_t size() const { return size_; }
+    size_t capacity() const { return cap_; }
+
+    void trim(size_t max_retained) {
+        size_ = 0u;
+        if (cap_ > max_retained) {
+            buf_.reset();
+            cap_ = 0u;
+        }
+    }
+
+private:
+    std::unique_ptr<uint8_t[]> buf_;
+    size_t size_ = 0u;
+    size_t cap_ = 0u;
+};
+
+// Growable power-of-two circular ring (replaces std::deque<T>, which heap-allocates per node on MSVC).
+template <typename T>
+class CircularRing {
+public:
+    bool empty() const { return count_ == 0u; }
+    size_t size() const { return count_; }
+
+    void push_back(T&& v) {
+        if (count_ == buf_.size()) {
+            grow();
+        }
+        const size_t tail = (head_ + count_) & (buf_.size() - 1u);
+        buf_[tail] = std::move(v);
+        ++count_;
+    }
+
+    T pop_front() {
+        T out = std::move(buf_[head_]);
+        head_ = (head_ + 1u) & (buf_.size() - 1u);
+        --count_;
+        return out;
+    }
+
+    template <typename Fn>
+    void for_each(Fn&& fn) {
+        if (count_ == 0u) {
+            return;
+        }
+        const size_t mask = buf_.size() - 1u;
+        for (size_t i = 0; i < count_; ++i) {
+            fn(buf_[(head_ + i) & mask]);
+        }
+    }
+
+    void swap(CircularRing& other) noexcept {
+        buf_.swap(other.buf_);
+        std::swap(head_, other.head_);
+        std::swap(count_, other.count_);
+    }
+
+private:
+    void grow() {
+        const size_t next_cap = buf_.empty() ? 16u : (buf_.size() * 2u);
+        std::vector<T> grown(next_cap);
+        if (count_ != 0u) {
+            const size_t mask = buf_.size() - 1u;
+            for (size_t i = 0; i < count_; ++i) {
+                grown[i] = std::move(buf_[(head_ + i) & mask]);
+            }
+        }
+        buf_.swap(grown);
+        head_ = 0u;
+    }
+
+    std::vector<T> buf_;
+    size_t head_ = 0u;
+    size_t count_ = 0u;
+};
+
 // Synchronous reads directly through the O12 host file object, plus per-worker scratch buffers.
 class HostReader {
 public:
@@ -638,22 +745,16 @@ public:
 
     // Per-worker reusable scratch buffers (trimmed if capacity ever exceeds 8 MiB).
     static constexpr size_t kMaxRetainedBufferBytes = 8u * 1024u * 1024u;
-    std::vector<uint8_t> staging;
-    std::vector<uint8_t> scratch;
-    std::vector<uint8_t> intermediate;
+    UninitByteBuffer staging;
+    UninitByteBuffer scratch;
+    UninitByteBuffer intermediate;
     std::vector<size_t> file_reads;
     std::vector<HResult> results;
 
     void trim_buffers() {
-        auto trim_u8 = [](std::vector<uint8_t>& buf) {
-            buf.clear();
-            if (buf.capacity() > kMaxRetainedBufferBytes) {
-                std::vector<uint8_t>().swap(buf);
-            }
-        };
-        trim_u8(staging);
-        trim_u8(scratch);
-        trim_u8(intermediate);
+        staging.trim(kMaxRetainedBufferBytes);
+        scratch.trim(kMaxRetainedBufferBytes);
+        intermediate.trim(kMaxRetainedBufferBytes);
         file_reads.clear();
         if (file_reads.capacity() * sizeof(size_t) > kMaxRetainedBufferBytes) {
             std::vector<size_t>().swap(file_reads);
@@ -813,7 +914,7 @@ private:
 
     std::mutex mutex_;
     std::condition_variable cv_;
-    std::deque<com::Ref<DStorageQueue>> ready_;
+    CircularRing<com::Ref<DStorageQueue>> ready_;
     std::vector<std::thread> threads_;
     bool stop_ = false;
 };
@@ -830,6 +931,9 @@ public:
 
     DStorageQueue(const DStorageQueueDesc& desc, std::string name) : desc_(desc), name_(std::move(name)) {
         capacity_ = desc.capacity;
+        const size_t initial_reserve = std::min<size_t>(capacity_, 64u);
+        pending_.reserve(initial_reserve);
+        batch_.reserve(initial_reserve);
         counters().live_queues.fetch_add(1, std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(registry().mutex);
         registry().queues.insert(this);
@@ -914,7 +1018,7 @@ public:
             }
         };
         std::for_each(pending_.begin(), pending_.end(), mark);
-        std::for_each(submitted_.begin(), submitted_.end(), mark);
+        submitted_.for_each(mark);
     }
 
     // slot 8
@@ -927,8 +1031,14 @@ public:
             }
             closed_ = true;
             dropped.swap(pending_);
-            cv_.notify_all();
-            cv_.wait(lock, [&] { return submitted_.empty() && in_flight_ == 0; });
+            if (waiters_ > 0) {
+                cv_.notify_all();
+            }
+            if (!submitted_.empty() || in_flight_ != 0) {
+                ++waiters_;
+                cv_.wait(lock, [&] { return submitted_.empty() && in_flight_ == 0; });
+                --waiters_;
+            }
         }
         for (Item& item : dropped) {
             abort_item(item);
@@ -1025,7 +1135,9 @@ private:
             if (!pending_.empty()) {
                 submit_locked();  // a full queue must make progress
             }
+            ++waiters_;
             cv_.wait(lock);
+            --waiters_;
         }
         if (closed_) {
             lock.unlock();
@@ -1078,8 +1190,8 @@ private:
     HResult deliver(const Item& item,
                     const uint8_t* data,
                     size_t len,
-                    std::vector<uint8_t>& scratch,
-                    std::vector<uint8_t>& intermediate,
+                    UninitByteBuffer& scratch,
+                    UninitByteBuffer& intermediate,
                     const bcpack::Tables* bcpack_tables);
     HResult write_destination(const DStorageRequest& r, const uint8_t* data, size_t len);
 
@@ -1090,8 +1202,10 @@ private:
     std::mutex mutex_;
     std::condition_variable cv_;
     std::vector<Item> pending_;
-    std::deque<Item> submitted_;
+    CircularRing<Item> submitted_;
+    std::vector<Item> batch_;  // worker-only reusable batch vector (zero per-batch allocs)
     size_t in_flight_ = 0;
+    uint32_t waiters_ = 0;
     bool scheduled_ = false;
     bool closed_ = false;
     DStorageErrorRecord error_{};
@@ -1125,8 +1239,7 @@ void Scheduler::worker() {
             if (ready_.empty()) {
                 return;  // stopping, nothing left
             }
-            queue = std::move(ready_.front());
-            ready_.pop_front();
+            queue = ready_.pop_front();
         }
         if (queue->run_batch(reader)) {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -1148,7 +1261,7 @@ void Scheduler::shutdown() {
     for (std::thread& t : threads) {
         t.join();  // workers drain the ready list first
     }
-    std::deque<com::Ref<DStorageQueue>> left;
+    CircularRing<com::Ref<DStorageQueue>> left;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         left.swap(ready_);
@@ -1158,12 +1271,12 @@ void Scheduler::shutdown() {
 
 
 bool DStorageQueue::run_batch(HostReader& reader) {
-    std::vector<Item> batch;
+    std::vector<Item>& batch = batch_;
+    batch.clear();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         while (!submitted_.empty()) {
-            Item item = std::move(submitted_.front());
-            submitted_.pop_front();
+            Item item = submitted_.pop_front();
             const bool fence = item.kind != Item::Request;
             batch.push_back(std::move(item));
             if (fence) {
@@ -1209,7 +1322,7 @@ bool DStorageQueue::run_batch(HostReader& reader) {
             }
         }
     }
-    batch.clear();  // drop file / status references before reporting the room
+    batch.clear();  // drop file / status references while keeping vector capacity
     reader.trim_buffers();
     g_worker_busy_since_ms.store(0, std::memory_order_relaxed);
 
@@ -1219,7 +1332,9 @@ bool DStorageQueue::run_batch(HostReader& reader) {
     if (!more) {
         scheduled_ = false;
     }
-    cv_.notify_all();
+    if (waiters_ > 0) {
+        cv_.notify_all();
+    }
     return more;
 }
 
@@ -1243,8 +1358,8 @@ HResult DStorageQueue::write_destination(const DStorageRequest& r, const uint8_t
 HResult DStorageQueue::deliver(const Item& item,
                                const uint8_t* data,
                                size_t len,
-                               std::vector<uint8_t>& scratch,
-                               std::vector<uint8_t>& intermediate,
+                               UninitByteBuffer& scratch,
+                               UninitByteBuffer& intermediate,
                                const bcpack::Tables* bcpack_tables) {
     const DStorageRequest& r = item.req;
     const DStorageOptions opts = parse_dstorage_options(r.options);
@@ -1260,7 +1375,9 @@ HResult DStorageQueue::deliver(const Item& item,
     // intermediate size), then unpacks the BC blocks into the destination.
     if (unpack_bc && opts.zlib) {
         size_t produced = 0;
-        intermediate.resize(r.uncompressed_size);
+        if (!intermediate.resize(r.uncompressed_size)) {
+            return com::E_OUTOFMEMORY_HR;
+        }
         const InflateStatus st = r.uncompressed_size == 0
                                      ? InflateStatus::OutputTooSmall
                                      : inflate_stream(data, len, intermediate.data(), intermediate.size(), &produced);
@@ -1279,7 +1396,9 @@ HResult DStorageQueue::deliver(const Item& item,
     uint8_t* out = opts.physical_pages ? nullptr : static_cast<uint8_t*>(com::guest_to_host(r.destination, expected));
     const bool used_scratch = (out == nullptr);
     if (used_scratch) {
-        scratch.resize(expected);
+        if (!scratch.resize(expected)) {
+            return com::E_OUTOFMEMORY_HR;
+        }
         out = scratch.data();
     }
     if (unpack_bc) {
@@ -1318,9 +1437,9 @@ HResult DStorageQueue::deliver(const Item& item,
 
 void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::vector<HResult>& results) {
     std::vector<size_t>& file_reads = reader.file_reads;
-    std::vector<uint8_t>& staging = reader.staging;
-    std::vector<uint8_t>& scratch = reader.scratch;
-    std::vector<uint8_t>& intermediate = reader.intermediate;
+    UninitByteBuffer& staging = reader.staging;
+    UninitByteBuffer& scratch = reader.scratch;
+    UninitByteBuffer& intermediate = reader.intermediate;
     file_reads.clear();
 
     // Fetch active BCPack tables at most once per batch instead of twice per BCPack request.
@@ -1391,7 +1510,23 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             continue;  // nothing to transfer
         }
         if (opts.source_memory) {
-            staging.resize(r.source_size);
+            // Fast path: read directly from contiguous guest memory when source and destination
+            // ranges do not overlap (avoids copying megabytes into staging before inflate/copy).
+            const bool disjoint =
+                !opts.physical_pages &&
+                ((r.source <= r.destination && (r.destination - r.source) >= r.source_size) ||
+                 (r.destination <= r.source && (r.source - r.destination) >= out_size));
+            const auto* direct_src =
+                disjoint ? static_cast<const uint8_t*>(com::guest_to_host(r.source, r.source_size)) : nullptr;
+            if (direct_src != nullptr) {
+                results[i] = deliver(item, direct_src, r.source_size, scratch, intermediate,
+                                     batch_bcpack_tables.get());
+                continue;
+            }
+            if (!staging.resize(r.source_size)) {
+                results[i] = com::E_OUTOFMEMORY_HR;
+                continue;
+            }
             if (!com::read_guest(r.source, staging.data(), staging.size())) {
                 results[i] = com::E_INVALIDARG_HR;
                 continue;
@@ -1430,7 +1565,9 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             }
             return hr;
         }
-        staging.resize(r.source_size);
+        if (!staging.resize(r.source_size)) {
+            return com::E_OUTOFMEMORY_HR;
+        }
         const HResult hr = reader.read(item.file->host(), r.source_offset, staging.data(), r.source_size);
         return gdk::failed(hr) ? hr
                                : deliver(item, staging.data(), r.source_size, scratch, intermediate,
@@ -1460,7 +1597,13 @@ void DStorageQueue::execute(HostReader& reader, std::vector<Item>& items, std::v
             g = h;
             continue;
         }
-        staging.resize(static_cast<size_t>(end - start));
+        if (!staging.resize(static_cast<size_t>(end - start))) {
+            for (size_t k = g; k < h; ++k) {
+                results[file_reads[k]] = read_single(file_reads[k]);
+            }
+            g = h;
+            continue;
+        }
         const HResult hr = reader.read(head.file->host(), start, staging.data(), static_cast<uint32_t>(end - start));
         if (gdk::failed(hr)) {
             // One of the ranges is bad (e.g. past the end): attribute errors request by request.

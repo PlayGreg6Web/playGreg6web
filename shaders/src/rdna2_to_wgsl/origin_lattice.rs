@@ -239,6 +239,9 @@ pub(super) struct OriginState {
     pub(super) origins: [SgprOrigin; TRACKED_SGPR_COUNT],
     pub(super) lane_origins: BTreeMap<(u8, u8), SgprOrigin>,
     pub(super) vgpr_uniform_origins: [SgprOrigin; 256],
+    /// Bitmask of VGPR indices (`0..256`) whose `vgpr_uniform_origins` entry is not `Unwritten`.
+    /// Lets `join_from` skip untouched VGPRs without scanning all 256 48-byte enum slots.
+    pub(super) vgpr_present_mask: [u64; 4],
     /// Per-SGPR statically proven exclusive upper bound (`1..=MAX_BOUNDED_CBV_HEAP_ELEMS`, or `0`
     /// when unbounded) established by a dominating `s_cmp_*` + `s_cbranch_scc*` guard.
     pub(super) bounded_sgprs: [u8; TRACKED_SGPR_COUNT],
@@ -301,8 +304,15 @@ impl OriginState {
 
     #[inline]
     pub(super) fn set_vgpr_origin(&mut self, reg: u8, origin: SgprOrigin) {
-        if let Some(slot) = self.vgpr_uniform_origins.get_mut(usize::from(reg)) {
+        let idx = usize::from(reg);
+        if let Some(slot) = self.vgpr_uniform_origins.get_mut(idx) {
             *slot = origin;
+            let bit = 1u64 << (idx & 63);
+            if origin == SgprOrigin::Unwritten {
+                self.vgpr_present_mask[idx >> 6] &= !bit;
+            } else {
+                self.vgpr_present_mask[idx >> 6] |= bit;
+            }
         }
     }
 
@@ -344,6 +354,7 @@ impl OriginState {
             origins,
             lane_origins: BTreeMap::new(),
             vgpr_uniform_origins: [SgprOrigin::Unwritten; 256],
+            vgpr_present_mask: [0; 4],
             bounded_sgprs: [0; TRACKED_SGPR_COUNT],
             last_scc_bound: None,
             pending_xor: None,
@@ -360,62 +371,85 @@ impl OriginState {
         divergent_def_aliases: &mut BTreeMap<usize, BTreeSet<usize>>,
     ) -> bool {
         let mut changed = false;
-        let prev_self_vgprs = self.vgpr_uniform_origins;
         for (dst, &src) in self.origins.iter_mut().zip(other.origins.iter()) {
-            let joined = join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
-            if joined != *dst {
-                *dst = joined;
-                changed = true;
-            }
-        }
-        for (dst, &src) in self
-            .vgpr_uniform_origins
-            .iter_mut()
-            .zip(other.vgpr_uniform_origins.iter())
-        {
-            let joined = join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
-            if joined != *dst {
-                *dst = joined;
-                changed = true;
-            }
-        }
-        if !self.lane_origins.is_empty() || !other.lane_origins.is_empty() {
-            let mut to_remove = Vec::new();
-            for (&k, dst) in &mut self.lane_origins {
-                let src = other
-                    .lane_origins
-                    .get(&k)
-                    .copied()
-                    .unwrap_or_else(|| other.vgpr_origin(k.0));
+            if *dst != src {
                 let joined =
                     join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
-                if matches!(joined, SgprOrigin::Unknown | SgprOrigin::Unwritten) {
-                    to_remove.push(k);
-                } else if joined != *dst {
+                if joined != *dst {
                     *dst = joined;
                     changed = true;
                 }
             }
-            if !to_remove.is_empty() {
-                for k in to_remove {
-                    self.lane_origins.remove(&k);
-                }
-                changed = true;
+        }
+        // Process `lane_origins` BEFORE updating `self.vgpr_uniform_origins` so we can read
+        // `self`'s pre-join uniform VGPR origins directly without copying the 256-entry array.
+        if !self.lane_origins.is_empty() || !other.lane_origins.is_empty() {
+            if !self.lane_origins.is_empty() {
+                self.lane_origins.retain(|&k, dst| {
+                    let src = other
+                        .lane_origins
+                        .get(&k)
+                        .copied()
+                        .unwrap_or_else(|| other.vgpr_origin(k.0));
+                    let joined = if *dst == src {
+                        *dst
+                    } else {
+                        join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases))
+                    };
+                    if matches!(joined, SgprOrigin::Unknown | SgprOrigin::Unwritten) {
+                        changed = true;
+                        false
+                    } else {
+                        if joined != *dst {
+                            *dst = joined;
+                            changed = true;
+                        }
+                        true
+                    }
+                });
             }
             for (&k, &src) in &other.lane_origins {
                 if !self.lane_origins.contains_key(&k) {
-                    let self_default = prev_self_vgprs
+                    let self_default = self
+                        .vgpr_uniform_origins
                         .get(usize::from(k.0))
                         .copied()
                         .unwrap_or(SgprOrigin::Unknown);
-                    let joined = join_cfg_origin(
-                        self_default,
-                        src,
-                        Some(def_aliases),
-                        Some(divergent_def_aliases),
-                    );
+                    let joined = if self_default == src {
+                        self_default
+                    } else {
+                        join_cfg_origin(
+                            self_default,
+                            src,
+                            Some(def_aliases),
+                            Some(divergent_def_aliases),
+                        )
+                    };
                     if !matches!(joined, SgprOrigin::Unknown | SgprOrigin::Unwritten) {
                         self.lane_origins.insert(k, joined);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        for w in 0..4 {
+            let mut active_bits = self.vgpr_present_mask[w] | other.vgpr_present_mask[w];
+            while active_bits != 0 {
+                let bit_idx = active_bits.trailing_zeros() as usize;
+                active_bits &= active_bits - 1;
+                let idx = (w << 6) | bit_idx;
+                let dst = &mut self.vgpr_uniform_origins[idx];
+                let src = other.vgpr_uniform_origins[idx];
+                if *dst != src {
+                    let joined =
+                        join_cfg_origin(*dst, src, Some(def_aliases), Some(divergent_def_aliases));
+                    if joined != *dst {
+                        *dst = joined;
+                        if joined != SgprOrigin::Unwritten {
+                            self.vgpr_present_mask[w] |= 1u64 << bit_idx;
+                        } else {
+                            self.vgpr_present_mask[w] &= !(1u64 << bit_idx);
+                        }
                         changed = true;
                     }
                 }
@@ -520,6 +554,14 @@ impl AnalysisCollector {
         self.direct_descriptor_defs.insert(def_insts[0]);
         self.direct_descriptor_defs.insert(def_insts[1]);
         for (arm, root_def) in [(0u32, def_insts[0]), (1u32, def_insts[1])] {
+            let write = (id, ChoiceWrite::Const(arm));
+            if !self.def_aliases.contains_key(&root_def) {
+                let entry = self.out.choice_def_writes.entry(root_def).or_default();
+                if !entry.contains(&write) {
+                    entry.push(write);
+                }
+                continue;
+            }
             let mut visited = BTreeSet::new();
             let mut stack = vec![root_def];
             while let Some(d) = stack.pop() {
@@ -527,7 +569,6 @@ impl AnalysisCollector {
                     continue;
                 }
                 let entry = self.out.choice_def_writes.entry(d).or_default();
-                let write = (id, ChoiceWrite::Const(arm));
                 if !entry.contains(&write) {
                     entry.push(write);
                 }
@@ -2702,6 +2743,13 @@ pub(super) fn taint_def_and_aliases(
     divergent_def_aliases: Option<&BTreeMap<usize, BTreeSet<usize>>>,
     start_def: usize,
 ) {
+    // Fast path: 99% of descriptor defs have no CFG-join aliases, avoiding BTreeSet/Vec allocs.
+    if !def_aliases.contains_key(&start_def)
+        && divergent_def_aliases.is_none_or(|m| !m.contains_key(&start_def))
+    {
+        tainted_defs.insert(start_def);
+        return;
+    }
     let mut visited: BTreeSet<usize> = BTreeSet::new();
     let mut stack: Vec<usize> = vec![start_def];
     while let Some(cur) = stack.pop() {
@@ -2792,7 +2840,13 @@ pub(super) fn taint_sgpr_if_loaded(
 
 pub(super) fn clear_vgpr_origins(state: &mut OriginState, vdst: u8) {
     state.set_vgpr_origin(vdst, SgprOrigin::Unknown);
-    if !state.lane_origins.is_empty() {
+    if !state.lane_origins.is_empty()
+        && state
+            .lane_origins
+            .range((vdst, 0)..=(vdst, u8::MAX))
+            .next()
+            .is_some()
+    {
         state.lane_origins.retain(|&(v, _), _| v != vdst);
     }
 }
@@ -2804,14 +2858,28 @@ pub(super) fn copy_vgpr_origins(state: &mut OriginState, vdst: u8, vsrc: u8) {
     let src_origin = state.vgpr_origin(vsrc);
     state.set_vgpr_origin(vdst, src_origin);
     if !state.lane_origins.is_empty() {
-        state.lane_origins.retain(|&(v, _), _| v != vdst);
-        let copied: Vec<(u8, SgprOrigin)> = state
+        if state
+            .lane_origins
+            .range((vdst, 0)..=(vdst, u8::MAX))
+            .next()
+            .is_some()
+        {
+            state.lane_origins.retain(|&(v, _), _| v != vdst);
+        }
+        if state
             .lane_origins
             .range((vsrc, 0)..=(vsrc, u8::MAX))
-            .map(|(&(_, lane), &orig)| (lane, orig))
-            .collect();
-        for (lane, orig) in copied {
-            state.lane_origins.insert((vdst, lane), orig);
+            .next()
+            .is_some()
+        {
+            let copied: Vec<(u8, SgprOrigin)> = state
+                .lane_origins
+                .range((vsrc, 0)..=(vsrc, u8::MAX))
+                .map(|(&(_, lane), &orig)| (lane, orig))
+                .collect();
+            for (lane, orig) in copied {
+                state.lane_origins.insert((vdst, lane), orig);
+            }
         }
     }
 }

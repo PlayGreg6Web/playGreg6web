@@ -330,6 +330,26 @@
   const SRGB_RENDER_TARGET_FORMATS = new Set(['rgba8unorm-srgb', 'bgra8unorm-srgb']);
 
   const EMPTY_VIEW_FORMATS = Object.freeze([]);
+  const DEFAULT_TEXTURE_VIEW_RESULT = Object.freeze({
+    isDefault: true,
+    key: 'default',
+    descriptor: null,
+  });
+  const DEPTH_ONLY_VIEW_DESC = Object.freeze({ aspect: 'depth-only' });
+  const STENCIL_ONLY_VIEW_DESC = Object.freeze({ aspect: 'stencil-only' });
+  const FORMAT_NORMALIZE_SCRATCH = { format: '', normalized: false };
+  const VIEW_FORMATS_SCRATCH = {
+    viewFormats: EMPTY_VIEW_FORMATS,
+    formatNormalized: false,
+    viewFormatsNormalized: false,
+  };
+  const DEVICE_FORMAT_SCRATCH = {
+    format: '',
+    requestedFormat: '',
+    formatFallback: false,
+    fallbackReason: null,
+    requiredFeature: null,
+  };
 
   function assertPositiveInteger(value, name) {
     if (!Number.isInteger(value) || value < 1) {
@@ -439,21 +459,41 @@
     return { value: floored, clamped: floored !== raw };
   }
 
-  function _normalizeFormatWithMeta(format) {
-    if (typeof format !== 'string' || format.trim().length === 0) {
+  function _normalizeFormatIntoScratch(format) {
+    if (typeof format !== 'string') {
       throw new TypeError('desc.format must be a non-empty WebGPU GPUTextureFormat string');
     }
-    const lower = format.trim().toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(FORMAT_BYTES_PER_PIXEL, format)) {
+      FORMAT_NORMALIZE_SCRATCH.format = format;
+      FORMAT_NORMALIZE_SCRATCH.normalized = false;
+      return FORMAT_NORMALIZE_SCRATCH;
+    }
+    const trimmed = format.trim();
+    if (trimmed.length === 0) {
+      throw new TypeError('desc.format must be a non-empty WebGPU GPUTextureFormat string');
+    }
+    const lower = trimmed.toLowerCase();
     if (Object.prototype.hasOwnProperty.call(FORMAT_BYTES_PER_PIXEL, lower)) {
-      return { format: lower, normalized: false };
+      FORMAT_NORMALIZE_SCRATCH.format = lower;
+      FORMAT_NORMALIZE_SCRATCH.normalized = false;
+      return FORMAT_NORMALIZE_SCRATCH;
     }
     const aliasKey = lower.startsWith('dxgi_format_')
       ? lower.slice('dxgi_format_'.length)
       : lower;
     if (Object.prototype.hasOwnProperty.call(DXGI_FORMAT_ALIASES, aliasKey)) {
-      return { format: DXGI_FORMAT_ALIASES[aliasKey], normalized: true };
+      FORMAT_NORMALIZE_SCRATCH.format = DXGI_FORMAT_ALIASES[aliasKey];
+      FORMAT_NORMALIZE_SCRATCH.normalized = true;
+      return FORMAT_NORMALIZE_SCRATCH;
     }
-    return { format: lower, normalized: false };
+    FORMAT_NORMALIZE_SCRATCH.format = lower;
+    FORMAT_NORMALIZE_SCRATCH.normalized = false;
+    return FORMAT_NORMALIZE_SCRATCH;
+  }
+
+  function _normalizeFormatWithMeta(format) {
+    const res = _normalizeFormatIntoScratch(format);
+    return { format: res.format, normalized: res.normalized };
   }
 
   /**
@@ -596,75 +636,45 @@
    *   requiredFeature: string | null,
    * }}
    */
-  function resolveRenderTargetFormatForDevice(format, options = {}) {
-    const requestedFormat = _normalizeFormatWithMeta(format).format;
-    const opts = options && typeof options === 'object' ? options : {};
-    const features = _extractFeatureSource(opts);
-    const enforce = features !== null || Boolean(opts.requireFeatureSupport);
-    const usage =
-      typeof opts.usage === 'number' && Number.isInteger(opts.usage) && opts.usage > 0
-        ? opts.usage
-        : DEFAULT_TEXTURE_USAGE;
+  function _resolveDeviceFormatIntoScratch(requestedFormat, features, enforce, usage) {
+    DEVICE_FORMAT_SCRATCH.format = requestedFormat;
+    DEVICE_FORMAT_SCRATCH.requestedFormat = requestedFormat;
+    DEVICE_FORMAT_SCRATCH.formatFallback = false;
+    DEVICE_FORMAT_SCRATCH.fallbackReason = null;
+    DEVICE_FORMAT_SCRATCH.requiredFeature = null;
 
     if (!enforce) {
-      return {
-        format: requestedFormat,
-        requestedFormat,
-        formatFallback: false,
-        fallbackReason: null,
-        requiredFeature: null,
-      };
+      return DEVICE_FORMAT_SCRATCH;
     }
 
     if (requestedFormat === 'depth32float-stencil8') {
+      DEVICE_FORMAT_SCRATCH.requiredFeature = 'depth32float-stencil8';
       if (!_hasDeviceFeature(features, 'depth32float-stencil8')) {
-        return {
-          format: 'depth24plus-stencil8',
-          requestedFormat,
-          formatFallback: true,
-          fallbackReason: 'missing-depth32float-stencil8',
-          requiredFeature: 'depth32float-stencil8',
-        };
+        DEVICE_FORMAT_SCRATCH.format = 'depth24plus-stencil8';
+        DEVICE_FORMAT_SCRATCH.formatFallback = true;
+        DEVICE_FORMAT_SCRATCH.fallbackReason = 'missing-depth32float-stencil8';
       }
-      return {
-        format: requestedFormat,
-        requestedFormat,
-        formatFallback: false,
-        fallbackReason: null,
-        requiredFeature: 'depth32float-stencil8',
-      };
+      return DEVICE_FORMAT_SCRATCH;
     }
 
     if (requestedFormat === 'rg11b10ufloat') {
       const wantsRenderAttachment = (usage & TEXTURE_USAGE.RENDER_ATTACHMENT) !== 0;
+      DEVICE_FORMAT_SCRATCH.requiredFeature = wantsRenderAttachment ? 'rg11b10ufloat-renderable' : null;
       if (wantsRenderAttachment && !_hasDeviceFeature(features, 'rg11b10ufloat-renderable')) {
-        return {
-          format: 'rgba16float',
-          requestedFormat,
-          formatFallback: true,
-          fallbackReason: 'missing-rg11b10ufloat-renderable',
-          requiredFeature: 'rg11b10ufloat-renderable',
-        };
+        DEVICE_FORMAT_SCRATCH.format = 'rgba16float';
+        DEVICE_FORMAT_SCRATCH.formatFallback = true;
+        DEVICE_FORMAT_SCRATCH.fallbackReason = 'missing-rg11b10ufloat-renderable';
       }
-      return {
-        format: requestedFormat,
-        requestedFormat,
-        formatFallback: false,
-        fallbackReason: null,
-        requiredFeature: wantsRenderAttachment ? 'rg11b10ufloat-renderable' : null,
-      };
+      return DEVICE_FORMAT_SCRATCH;
     }
 
     if (requestedFormat === 'rgb9e5ufloat') {
       if ((usage & TEXTURE_USAGE.RENDER_ATTACHMENT) !== 0) {
-        return {
-          format: 'rgba16float',
-          requestedFormat,
-          formatFallback: true,
-          fallbackReason: 'rgb9e5ufloat-not-renderable',
-          requiredFeature: null,
-        };
+        DEVICE_FORMAT_SCRATCH.format = 'rgba16float';
+        DEVICE_FORMAT_SCRATCH.formatFallback = true;
+        DEVICE_FORMAT_SCRATCH.fallbackReason = 'rgb9e5ufloat-not-renderable';
       }
+      return DEVICE_FORMAT_SCRATCH;
     }
 
     if (
@@ -675,38 +685,41 @@
       requestedFormat === 'rgba16unorm' ||
       requestedFormat === 'rgba16snorm'
     ) {
+      DEVICE_FORMAT_SCRATCH.requiredFeature = 'texture-formats-tier1';
       const hasNorm16 =
         _hasDeviceFeature(features, 'texture-formats-tier1') ||
         _hasDeviceFeature(features, 'chromium-experimental-unorm16-texture-formats');
       if (!hasNorm16) {
-        const fallback = requestedFormat.startsWith('rgba')
+        DEVICE_FORMAT_SCRATCH.format = requestedFormat.startsWith('rgba')
           ? 'rgba16float'
           : requestedFormat.startsWith('rg')
             ? 'rg16float'
             : 'r16float';
-        return {
-          format: fallback,
-          requestedFormat,
-          formatFallback: true,
-          fallbackReason: 'missing-unorm16',
-          requiredFeature: 'texture-formats-tier1',
-        };
+        DEVICE_FORMAT_SCRATCH.formatFallback = true;
+        DEVICE_FORMAT_SCRATCH.fallbackReason = 'missing-unorm16';
       }
-      return {
-        format: requestedFormat,
-        requestedFormat,
-        formatFallback: false,
-        fallbackReason: null,
-        requiredFeature: 'texture-formats-tier1',
-      };
+      return DEVICE_FORMAT_SCRATCH;
     }
 
+    return DEVICE_FORMAT_SCRATCH;
+  }
+
+  function resolveRenderTargetFormatForDevice(format, options = {}) {
+    const requestedFormat = _normalizeFormatIntoScratch(format).format;
+    const opts = options && typeof options === 'object' ? options : {};
+    const features = _extractFeatureSource(opts);
+    const enforce = features !== null || Boolean(opts.requireFeatureSupport);
+    const usage =
+      typeof opts.usage === 'number' && Number.isInteger(opts.usage) && opts.usage > 0
+        ? opts.usage
+        : DEFAULT_TEXTURE_USAGE;
+    const r = _resolveDeviceFormatIntoScratch(requestedFormat, features, enforce, usage);
     return {
-      format: requestedFormat,
-      requestedFormat,
-      formatFallback: false,
-      fallbackReason: null,
-      requiredFeature: null,
+      format: r.format,
+      requestedFormat: r.requestedFormat,
+      formatFallback: r.formatFallback,
+      fallbackReason: r.fallbackReason,
+      requiredFeature: r.requiredFeature,
     };
   }
 
@@ -728,13 +741,19 @@
     return Array.isArray(compatible) && compatible.includes(vf);
   }
 
-  function _normalizeViewFormatsWithMeta(rawViewFormats, baseFormat, options = {}) {
+  function _normalizeViewFormatsIntoScratch(rawViewFormats, baseFormat, filterIncompatible, includeSrgbSibling) {
+    const compatibleList = COMPATIBLE_VIEW_FORMATS[baseFormat] || EMPTY_VIEW_FORMATS;
     if (rawViewFormats === undefined || rawViewFormats === null) {
-      return {
-        viewFormats: EMPTY_VIEW_FORMATS,
-        formatNormalized: false,
-        viewFormatsNormalized: false,
-      };
+      if (includeSrgbSibling && compatibleList.length > 0) {
+        VIEW_FORMATS_SCRATCH.viewFormats = compatibleList;
+        VIEW_FORMATS_SCRATCH.formatNormalized = false;
+        VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
+        return VIEW_FORMATS_SCRATCH;
+      }
+      VIEW_FORMATS_SCRATCH.viewFormats = EMPTY_VIEW_FORMATS;
+      VIEW_FORMATS_SCRATCH.formatNormalized = false;
+      VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
+      return VIEW_FORMATS_SCRATCH;
     }
     if (
       typeof rawViewFormats === 'string' ||
@@ -743,8 +762,44 @@
       throw new TypeError('desc.viewFormats must be an iterable of WebGPU GPUTextureFormat strings');
     }
 
-    const filterIncompatible = Boolean(options.filterIncompatible);
-    const compatibleList = COMPATIBLE_VIEW_FORMATS[baseFormat] || EMPTY_VIEW_FORMATS;
+    // Fast path for empty or 1-element array matching pre-frozen compatible sibling.
+    if (Array.isArray(rawViewFormats)) {
+      const len = rawViewFormats.length;
+      if (len === 0) {
+        VIEW_FORMATS_SCRATCH.viewFormats =
+          includeSrgbSibling && compatibleList.length > 0 ? compatibleList : EMPTY_VIEW_FORMATS;
+        VIEW_FORMATS_SCRATCH.formatNormalized = false;
+        VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
+        return VIEW_FORMATS_SCRATCH;
+      }
+      if (len === 1 && compatibleList.length === 1) {
+        const fmtRes = _normalizeFormatIntoScratch(rawViewFormats[0]);
+        const vf = fmtRes.format;
+        const fmtNorm = fmtRes.normalized;
+        if (vf === compatibleList[0]) {
+          VIEW_FORMATS_SCRATCH.viewFormats = compatibleList;
+          VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
+          VIEW_FORMATS_SCRATCH.viewFormatsNormalized = false;
+          return VIEW_FORMATS_SCRATCH;
+        }
+        if (vf === baseFormat) {
+          VIEW_FORMATS_SCRATCH.viewFormats = includeSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
+          VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
+          VIEW_FORMATS_SCRATCH.viewFormatsNormalized = true;
+          return VIEW_FORMATS_SCRATCH;
+        }
+        if (filterIncompatible) {
+          VIEW_FORMATS_SCRATCH.viewFormats = includeSrgbSibling ? compatibleList : EMPTY_VIEW_FORMATS;
+          VIEW_FORMATS_SCRATCH.formatNormalized = fmtNorm;
+          VIEW_FORMATS_SCRATCH.viewFormatsNormalized = true;
+          return VIEW_FORMATS_SCRATCH;
+        }
+        throw new RangeError(
+          `Incompatible viewFormat "${vf}" for base texture format "${baseFormat}"`
+        );
+      }
+    }
+
     const unique = new Set();
     let formatNormalized = false;
     let viewFormatsNormalized = false;
@@ -752,7 +807,7 @@
 
     for (const rawFmt of rawViewFormats) {
       seenCount += 1;
-      const fmtRes = _normalizeFormatWithMeta(rawFmt);
+      const fmtRes = _normalizeFormatIntoScratch(rawFmt);
       if (fmtRes.normalized) {
         formatNormalized = true;
       }
@@ -778,19 +833,42 @@
       unique.add(vf);
     }
 
+    if (includeSrgbSibling && compatibleList.length > 0) {
+      unique.add(compatibleList[0]);
+    }
+
     if (unique.size === 0) {
-      return {
-        viewFormats: EMPTY_VIEW_FORMATS,
-        formatNormalized,
-        viewFormatsNormalized: viewFormatsNormalized || seenCount > 0,
-      };
+      VIEW_FORMATS_SCRATCH.viewFormats = EMPTY_VIEW_FORMATS;
+      VIEW_FORMATS_SCRATCH.formatNormalized = formatNormalized;
+      VIEW_FORMATS_SCRATCH.viewFormatsNormalized = viewFormatsNormalized || seenCount > 0;
+      return VIEW_FORMATS_SCRATCH;
+    }
+
+    if (unique.size === 1 && compatibleList.length === 1 && unique.has(compatibleList[0])) {
+      VIEW_FORMATS_SCRATCH.viewFormats = compatibleList;
+      VIEW_FORMATS_SCRATCH.formatNormalized = formatNormalized;
+      VIEW_FORMATS_SCRATCH.viewFormatsNormalized = viewFormatsNormalized;
+      return VIEW_FORMATS_SCRATCH;
     }
 
     const sorted = Array.from(unique).sort();
+    VIEW_FORMATS_SCRATCH.viewFormats = Object.freeze(sorted);
+    VIEW_FORMATS_SCRATCH.formatNormalized = formatNormalized;
+    VIEW_FORMATS_SCRATCH.viewFormatsNormalized = viewFormatsNormalized;
+    return VIEW_FORMATS_SCRATCH;
+  }
+
+  function _normalizeViewFormatsWithMeta(rawViewFormats, baseFormat, options = {}) {
+    const res = _normalizeViewFormatsIntoScratch(
+      rawViewFormats,
+      baseFormat,
+      Boolean(options && options.filterIncompatible),
+      false
+    );
     return {
-      viewFormats: Object.freeze(sorted),
-      formatNormalized,
-      viewFormatsNormalized,
+      viewFormats: res.viewFormats,
+      formatNormalized: res.formatNormalized,
+      viewFormatsNormalized: res.viewFormatsNormalized,
     };
   }
 
@@ -1141,6 +1219,28 @@
     });
   }
 
+  function _buildKeyFromFields(
+    dimension,
+    width,
+    height,
+    depthOrArrayLayers,
+    format,
+    usage,
+    sampleCount,
+    mipLevelCount,
+    viewFormats
+  ) {
+    const base =
+      `${dimension}|${width}x${height}x${depthOrArrayLayers}|` +
+      `${format}|u${usage}|s${sampleCount}|m${mipLevelCount}`;
+    if (viewFormats.length === 0) {
+      return base;
+    }
+    return viewFormats.length === 1
+      ? `${base}|vf${viewFormats[0]}`
+      : `${base}|vf${viewFormats.join(',')}`;
+  }
+
   /**
    * Build a canonical deterministic pool key from a render-target descriptor.
    *
@@ -1149,10 +1249,17 @@
    */
   function makeRenderTargetKey(desc) {
     const n = normalizeRenderTargetDesc(desc);
-    const base =
-      `${n.dimension}|${n.width}x${n.height}x${n.depthOrArrayLayers}|` +
-      `${n.format}|u${n.usage}|s${n.sampleCount}|m${n.mipLevelCount}`;
-    return n.viewFormats.length > 0 ? `${base}|vf${n.viewFormats.join(',')}` : base;
+    return _buildKeyFromFields(
+      n.dimension,
+      n.width,
+      n.height,
+      n.depthOrArrayLayers,
+      n.format,
+      n.usage,
+      n.sampleCount,
+      n.mipLevelCount,
+      n.viewFormats
+    );
   }
 
   /**
@@ -1166,7 +1273,7 @@
    */
   function makeTextureViewKey(viewDesc, baseFormat, textureDesc) {
     if (viewDesc === undefined || viewDesc === null) {
-      return { isDefault: true, key: 'default', descriptor: null };
+      return DEFAULT_TEXTURE_VIEW_RESULT;
     }
     if (typeof viewDesc !== 'object' || Array.isArray(viewDesc)) {
       throw new TypeError('viewDesc must be an object when provided');
@@ -1268,7 +1375,7 @@
       usage === 0;
 
     if (isDefault) {
-      return { isDefault: true, key: 'default', descriptor: null };
+      return DEFAULT_TEXTURE_VIEW_RESULT;
     }
 
     const descriptor = {};
@@ -1308,6 +1415,48 @@
     return { isDefault: false, key, descriptor };
   }
 
+  function _estimateBytesFromFields(
+    dimension,
+    width,
+    height,
+    depthOrArrayLayers,
+    format,
+    sampleCount,
+    mipLevelCount
+  ) {
+    if (!Object.prototype.hasOwnProperty.call(FORMAT_BYTES_PER_PIXEL, format)) {
+      throw new RangeError(`Unsupported render target format for byte estimation: "${format}"`);
+    }
+
+    const bytesPerPixel = FORMAT_BYTES_PER_PIXEL[format];
+    if (mipLevelCount === 1) {
+      const h = dimension === '1d' ? 1 : height;
+      return width * h * depthOrArrayLayers * bytesPerPixel * sampleCount;
+    }
+    const is1D = dimension === '1d';
+    const is3D = dimension === '3d';
+
+    let totalBytes = 0;
+    for (let mip = 0; mip < mipLevelCount; mip += 1) {
+      const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
+      const mipWidth = scale === Infinity ? 1 : Math.max(1, Math.floor(width / scale));
+      const mipHeight = is1D
+        ? 1
+        : scale === Infinity
+          ? 1
+          : Math.max(1, Math.floor(height / scale));
+      const mipDepth = is3D
+        ? scale === Infinity
+          ? 1
+          : Math.max(1, Math.floor(depthOrArrayLayers / scale))
+        : depthOrArrayLayers;
+
+      totalBytes += mipWidth * mipHeight * mipDepth * bytesPerPixel * sampleCount;
+    }
+
+    return totalBytes;
+  }
+
   /**
    * Estimate VRAM footprint in bytes for a WebGPU render target descriptor,
    * accounting for format texel size, full mip chain, array layers / 3D depth,
@@ -1318,33 +1467,89 @@
    */
   function estimateRenderTargetBytes(desc) {
     const n = normalizeRenderTargetDesc(desc);
-    if (!Object.prototype.hasOwnProperty.call(FORMAT_BYTES_PER_PIXEL, n.format)) {
-      throw new RangeError(`Unsupported render target format for byte estimation: "${n.format}"`);
+    return _estimateBytesFromFields(
+      n.dimension,
+      n.width,
+      n.height,
+      n.depthOrArrayLayers,
+      n.format,
+      n.sampleCount,
+      n.mipLevelCount
+    );
+  }
+
+  const HANDLE_STATE = new WeakMap();
+
+  class RenderTargetHandle {
+    constructor(pool, record, reused, leaseToken) {
+      this.id = record.id;
+      this.key = record.key;
+      this.desc = record.desc;
+      this.texture = record.texture;
+      this.byteSize = record.byteSize;
+      this.reused = reused;
+      HANDLE_STATE.set(this, { pool, record, id: record.id, leaseToken });
     }
 
-    const bytesPerPixel = FORMAT_BYTES_PER_PIXEL[n.format];
-    const is1D = n.dimension === '1d';
-    const is3D = n.dimension === '3d';
-
-    let totalBytes = 0;
-    for (let mip = 0; mip < n.mipLevelCount; mip += 1) {
-      const scale = mip >= 31 ? Infinity : Math.pow(2, mip);
-      const mipWidth = scale === Infinity ? 1 : Math.max(1, Math.floor(n.width / scale));
-      const mipHeight = is1D
-        ? 1
-        : scale === Infinity
-          ? 1
-          : Math.max(1, Math.floor(n.height / scale));
-      const mipDepth = is3D
-        ? scale === Infinity
-          ? 1
-          : Math.max(1, Math.floor(n.depthOrArrayLayers / scale))
-        : n.depthOrArrayLayers;
-
-      totalBytes += mipWidth * mipHeight * mipDepth * bytesPerPixel * n.sampleCount;
+    get view() {
+      const st = HANDLE_STATE.get(this);
+      return st.pool._isRecordTextureAlive(st.record) ? st.record.view : null;
     }
 
-    return totalBytes;
+    get destroyed() {
+      const st = HANDLE_STATE.get(this);
+      return !st.pool._isRecordTextureAlive(st.record);
+    }
+
+    getView(viewDesc) {
+      const st = HANDLE_STATE.get(this);
+      return st.pool._getOrCreateRecordView(st.record, viewDesc);
+    }
+
+    getDepthView(viewDesc) {
+      const st = HANDLE_STATE.get(this);
+      const opts =
+        viewDesc && typeof viewDesc === 'object'
+          ? { ...viewDesc, aspect: 'depth-only' }
+          : DEPTH_ONLY_VIEW_DESC;
+      return st.pool._getOrCreateRecordView(st.record, opts);
+    }
+
+    getStencilView(viewDesc) {
+      const st = HANDLE_STATE.get(this);
+      const opts =
+        viewDesc && typeof viewDesc === 'object'
+          ? { ...viewDesc, aspect: 'stencil-only' }
+          : STENCIL_ONLY_VIEW_DESC;
+      return st.pool._getOrCreateRecordView(st.record, opts);
+    }
+
+    getSrgbView() {
+      const st = HANDLE_STATE.get(this);
+      const sibling = getCompatibleSrgbSiblingFormat(st.record.desc.format);
+      return st.pool._getOrCreateRecordView(st.record, sibling ? { format: sibling } : undefined);
+    }
+
+    getSliceView(baseArrayLayer = 0, mipLevel = 0, viewDimension) {
+      const st = HANDLE_STATE.get(this);
+      const texDim = st.record.desc.dimension;
+      const resolvedDim =
+        viewDimension !== undefined
+          ? viewDimension
+          : texDim === '3d'
+            ? '3d'
+            : '2d';
+      const desc = {
+        dimension: resolvedDim,
+        baseMipLevel: mipLevel,
+        mipLevelCount: 1,
+      };
+      if (texDim !== '3d' && resolvedDim !== '3d') {
+        desc.baseArrayLayer = baseArrayLayer;
+        desc.arrayLayerCount = resolvedDim === 'cube' ? 6 : 1;
+      }
+      return st.pool._getOrCreateRecordView(st.record, desc);
+    }
   }
 
   /**
@@ -1456,19 +1661,27 @@
       this._allEntries = new Map();
       /** @type {Map<number, object>} Active in-use records by id */
       this._activeEntries = new Map();
-      /** @type {Map<string, object[]>} Idle records grouped by normalized key (MRU stack) */
+      /** @type {Map<string, { head: object | null, tail: object | null, length: number }>} O(1) MRU idle buckets */
       this._idleBuckets = new Map();
       /** @type {Map<number, object>} Idle records in insertion order (oldest = LRU) */
       this._idleLru = new Map();
-      /** @type {Set<object>} Idle records released via releaseTransient() during the current frame */
-      this._transientAliases = new Set();
+      /** O(1) doubly-linked list of idle records released via releaseTransient() in current frame */
+      this._aliasHead = null;
+      this._aliasTail = null;
+      this._aliasCount = 0;
       /** @type {WeakMap<object, { id: number, leaseToken: number }>} Per-acquire handle tokens */
-      this._handleTokens = new WeakMap();
+      this._handleTokens = HANDLE_STATE;
       /** @type {WeakSet<object>} Tracks GPUTexture instances already destroyed to guarantee no double-destroy */
       this._destroyedTextures = new WeakSet();
 
-      // Resolved device dimension cap (cached for post-destroy telemetry safety)
-      this._maxTextureDimension2D = resolveMaxTextureDimension2D(device);
+      // Scratch fields for zero-allocation _resolveEntryIdIntoTmp()
+      this._tmpResolvedId = 0;
+      this._tmpResolvedLeaseToken = null;
+
+      // Resolved device dimension limits (cached and refreshed on limits ref change)
+      this._cachedLimitsObj = null;
+      this._cachedLimits = resolveDeviceTextureLimits(device);
+      this._maxTextureDimension2D = this._cachedLimits.maxDim2D;
 
       // Telemetry counters
       this._hits = 0;
@@ -1528,11 +1741,30 @@
       return this._perfProfile;
     }
 
-    _effectiveMaxTextureDimension2D() {
-      if (this._device) {
-        this._maxTextureDimension2D = resolveMaxTextureDimension2D(this._device);
+    _effectiveLimits() {
+      const dev = this._device;
+      if (dev) {
+        const limObj = dev.limits || null;
+        if (limObj !== this._cachedLimitsObj) {
+          this._cachedLimitsObj = limObj;
+          this._cachedLimits = resolveDeviceTextureLimits(dev);
+          this._maxTextureDimension2D = this._cachedLimits.maxDim2D;
+        } else if (
+          limObj &&
+          typeof limObj.maxTextureDimension2D === 'number' &&
+          Number.isFinite(limObj.maxTextureDimension2D) &&
+          limObj.maxTextureDimension2D >= 1 &&
+          Math.floor(limObj.maxTextureDimension2D) !== this._cachedLimits.maxDim2D
+        ) {
+          this._cachedLimits = resolveDeviceTextureLimits(dev);
+          this._maxTextureDimension2D = this._cachedLimits.maxDim2D;
+        }
       }
-      return this._maxTextureDimension2D;
+      return this._cachedLimits;
+    }
+
+    _effectiveMaxTextureDimension2D() {
+      return this._effectiveLimits().maxDim2D;
     }
 
     _assertNotDestroyed() {
@@ -1541,18 +1773,131 @@
       }
     }
 
+    _pushIdleBucket(record) {
+      let bucket = this._idleBuckets.get(record.key);
+      if (!bucket) {
+        bucket = { head: record, tail: record, length: 1 };
+        record._bucketPrev = null;
+        record._bucketNext = null;
+        record._inBucket = true;
+        this._idleBuckets.set(record.key, bucket);
+        return;
+      }
+      const prevTail = bucket.tail;
+      record._bucketPrev = prevTail;
+      record._bucketNext = null;
+      record._inBucket = true;
+      if (prevTail) {
+        prevTail._bucketNext = record;
+      } else {
+        bucket.head = record;
+      }
+      bucket.tail = record;
+      bucket.length += 1;
+    }
+
+    _popIdleBucket(key, bucket) {
+      const record = bucket.tail;
+      if (!record) {
+        return null;
+      }
+      const prev = record._bucketPrev;
+      if (prev) {
+        prev._bucketNext = null;
+      } else {
+        bucket.head = null;
+      }
+      bucket.tail = prev;
+      bucket.length -= 1;
+      record._bucketPrev = null;
+      record._bucketNext = null;
+      record._inBucket = false;
+      if (bucket.length === 0) {
+        this._idleBuckets.delete(key);
+      }
+      return record;
+    }
+
     _removeFromIdleBucket(record) {
+      if (!record._inBucket) {
+        return;
+      }
       const bucket = this._idleBuckets.get(record.key);
+      record._inBucket = false;
+      const prev = record._bucketPrev;
+      const next = record._bucketNext;
+      record._bucketPrev = null;
+      record._bucketNext = null;
       if (!bucket) {
         return;
       }
-      const idx = bucket.indexOf(record);
-      if (idx !== -1) {
-        bucket.splice(idx, 1);
+      if (prev) {
+        prev._bucketNext = next;
+      } else if (bucket.head === record) {
+        bucket.head = next;
       }
-      if (bucket.length === 0) {
+      if (next) {
+        next._bucketPrev = prev;
+      } else if (bucket.tail === record) {
+        bucket.tail = prev;
+      }
+      bucket.length -= 1;
+      if (bucket.length <= 0) {
         this._idleBuckets.delete(record.key);
       }
+    }
+
+    _addTransientAlias(record) {
+      if (record._inAlias) {
+        this._removeTransientAlias(record);
+      }
+      const prevTail = this._aliasTail;
+      record._aliasPrev = prevTail;
+      record._aliasNext = null;
+      record._inAlias = true;
+      if (prevTail) {
+        prevTail._aliasNext = record;
+      } else {
+        this._aliasHead = record;
+      }
+      this._aliasTail = record;
+      this._aliasCount += 1;
+    }
+
+    _removeTransientAlias(record) {
+      if (!record._inAlias) {
+        return;
+      }
+      record._inAlias = false;
+      const prev = record._aliasPrev;
+      const next = record._aliasNext;
+      record._aliasPrev = null;
+      record._aliasNext = null;
+      if (prev) {
+        prev._aliasNext = next;
+      } else if (this._aliasHead === record) {
+        this._aliasHead = next;
+      }
+      if (next) {
+        next._aliasPrev = prev;
+      } else if (this._aliasTail === record) {
+        this._aliasTail = prev;
+      }
+      this._aliasCount -= 1;
+    }
+
+    _clearTransientAliases() {
+      let cur = this._aliasHead;
+      while (cur !== null) {
+        const next = cur._aliasNext;
+        cur._inAlias = false;
+        cur._aliasPrev = null;
+        cur._aliasNext = null;
+        cur = next;
+      }
+      this._aliasHead = null;
+      this._aliasTail = null;
+      this._aliasCount = 0;
     }
 
     _destroyTextureSafely(texture) {
@@ -1598,7 +1943,7 @@
       record.leaseToken = 0;
       record.releasedFrame = -1;
       record.transientAliasFrame = -1;
-      this._transientAliases.delete(record);
+      this._removeTransientAlias(record);
       this._allEntries.delete(record.id);
 
       const removedViews =
@@ -1621,6 +1966,12 @@
       if (!this._isRecordTextureAlive(record)) {
         return null;
       }
+      if (viewDesc === undefined || viewDesc === null) {
+        if (record.view !== null) {
+          this._viewCacheHits += 1;
+        }
+        return record.view;
+      }
       const normalized = makeTextureViewKey(viewDesc, record.desc.format, record.desc);
       if (normalized.isDefault) {
         if (record.view !== null) {
@@ -1631,9 +1982,10 @@
       if (!record.viewCache) {
         record.viewCache = new Map();
       }
-      if (record.viewCache.has(normalized.key)) {
+      const cached = record.viewCache.get(normalized.key);
+      if (cached !== undefined) {
         this._viewCacheHits += 1;
-        return record.viewCache.get(normalized.key);
+        return cached;
       }
       if (typeof record.texture.createView !== 'function') {
         return null;
@@ -1648,7 +2000,7 @@
       return subView;
     }
 
-    _resolveEntryId(entryOrId, methodName) {
+    _resolveEntryIdIntoTmp(entryOrId, methodName) {
       if (entryOrId === null || entryOrId === undefined) {
         throw new TypeError(`${methodName}() requires an acquired entry object or numeric id`);
       }
@@ -1657,15 +2009,21 @@
         if (!Number.isInteger(entryOrId) || entryOrId < 1) {
           throw new TypeError(`${methodName}() id must be a positive integer, got ${entryOrId}`);
         }
-        return { id: entryOrId, expectedLeaseToken: null };
+        this._tmpResolvedId = entryOrId;
+        this._tmpResolvedLeaseToken = null;
+        return;
       }
       if (typeof entryOrId === 'object') {
         const tokenInfo = this._handleTokens.get(entryOrId);
         if (tokenInfo) {
-          return { id: tokenInfo.id, expectedLeaseToken: tokenInfo.leaseToken };
+          this._tmpResolvedId = tokenInfo.id;
+          this._tmpResolvedLeaseToken = tokenInfo.leaseToken;
+          return;
         }
         if (Number.isInteger(entryOrId.id) && entryOrId.id >= 1) {
-          return { id: entryOrId.id, expectedLeaseToken: null };
+          this._tmpResolvedId = entryOrId.id;
+          this._tmpResolvedLeaseToken = null;
+          return;
         }
         throw new TypeError(`${methodName}() entry object must have a valid positive integer id`);
       }
@@ -1756,9 +2114,7 @@
 
       let evictedCount = 0;
       let evictedBytes = 0;
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
+      for (const record of this._idleLru.values()) {
         const effectiveTtl = this._effectiveIdleTtlForRecord(record);
         if (this._currentFrame - record.lastUsedFrame > effectiveTtl) {
           const bytes = record.byteSize;
@@ -1848,9 +2204,7 @@
 
       let evictedCount = 0;
       let evictedBytes = 0;
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
+      for (const record of this._idleLru.values()) {
         const effectiveTtl = this._effectiveIdleTtlForRecord(record);
         if (this._currentFrame - record.lastUsedFrame > effectiveTtl) {
           const bytes = record.byteSize;
@@ -1880,6 +2234,16 @@
       return this._evictIdleToBudget(targetBytes, 0);
     }
 
+    /**
+     * Alias for `trimToBudget(targetBytes)` — LRU-evicts idle targets down to `targetBytes`.
+     *
+     * @param {number} [targetBytes=this._maxPoolBytes]
+     * @returns {{ evictedCount: number, evictedBytes: number }}
+     */
+    trim(targetBytes = this._maxPoolBytes) {
+      return this.trimToBudget(targetBytes);
+    }
+
     _retireActiveRecord(record) {
       record.active = false;
       record.leaseToken = 0;
@@ -1901,42 +2265,48 @@
       record.lastUsedFrame = frameIndex;
       record.releasedFrame = frameIndex;
       record.transientAliasFrame = -1;
-      this._transientAliases.delete(record);
+      this._removeTransientAlias(record);
       this._activeEntries.delete(record.id);
       this._activeBytes = Math.max(0, this._activeBytes - record.byteSize);
       this._idleBytes += record.byteSize;
 
-      let bucket = this._idleBuckets.get(record.key);
-      if (!bucket) {
-        bucket = [];
-        this._idleBuckets.set(record.key, bucket);
-      }
-      bucket.push(record);
+      this._pushIdleBucket(record);
       this._idleLru.set(record.id, record);
     }
 
-    _isCompatibleTransientAlias(candidate, reqDesc) {
+    _isCompatibleTransientAliasFields(
+      candidate,
+      dimension,
+      width,
+      height,
+      depthOrArrayLayers,
+      format,
+      sampleCount,
+      mipLevelCount,
+      usage,
+      viewFormats
+    ) {
       if (!candidate || candidate.transientAliasFrame !== this._currentFrame) {
         return false;
       }
       const d = candidate.desc;
       if (
-        d.dimension !== reqDesc.dimension ||
-        d.width !== reqDesc.width ||
-        d.height !== reqDesc.height ||
-        d.depthOrArrayLayers !== reqDesc.depthOrArrayLayers ||
-        d.format !== reqDesc.format ||
-        d.sampleCount !== reqDesc.sampleCount ||
-        d.mipLevelCount !== reqDesc.mipLevelCount
+        d.dimension !== dimension ||
+        d.width !== width ||
+        d.height !== height ||
+        d.depthOrArrayLayers !== depthOrArrayLayers ||
+        d.format !== format ||
+        d.sampleCount !== sampleCount ||
+        d.mipLevelCount !== mipLevelCount
       ) {
         return false;
       }
-      if ((d.usage & reqDesc.usage) !== reqDesc.usage) {
+      if ((d.usage & usage) !== usage) {
         return false;
       }
-      if (reqDesc.viewFormats.length > 0) {
-        for (let i = 0; i < reqDesc.viewFormats.length; i += 1) {
-          if (!d.viewFormats.includes(reqDesc.viewFormats[i])) {
+      if (viewFormats.length > 0) {
+        for (let i = 0; i < viewFormats.length; i += 1) {
+          if (!d.viewFormats.includes(viewFormats[i])) {
             return false;
           }
         }
@@ -1944,36 +2314,54 @@
       return true;
     }
 
-    _recordAcquireSanitizationAndClass(normalizedDesc, sanitized) {
-      if (sanitized.dimensionClamped) {
+    _recordAcquireSanitizationAndClassFields(
+      format,
+      viewFormats,
+      dimensionClamped,
+      formatNormalized,
+      formatFallback,
+      sampleCountNormalized
+    ) {
+      if (dimensionClamped) {
         this._dimensionClampCount += 1;
       }
-      if (sanitized.formatNormalized) {
+      if (formatNormalized) {
         this._formatNormalizeCount += 1;
       }
-      if (sanitized.formatFallback) {
+      if (formatFallback) {
         this._formatFallbackCount += 1;
       }
-      if (sanitized.sampleCountNormalized) {
+      if (sampleCountNormalized) {
         this._sampleCountNormalizeCount += 1;
       }
-      if (HDR_RENDER_TARGET_FORMATS.has(normalizedDesc.format)) {
+      if (HDR_RENDER_TARGET_FORMATS.has(format)) {
         this._hdrAcquires += 1;
       }
-      if (DEPTH_RENDER_TARGET_FORMATS.has(normalizedDesc.format)) {
+      if (DEPTH_RENDER_TARGET_FORMATS.has(format)) {
         this._depthAcquires += 1;
       }
-      if (
-        SRGB_RENDER_TARGET_FORMATS.has(normalizedDesc.format) ||
-        (normalizedDesc.viewFormats.length > 0 &&
-          normalizedDesc.viewFormats.some((vf) => SRGB_RENDER_TARGET_FORMATS.has(vf)))
-      ) {
+      if (SRGB_RENDER_TARGET_FORMATS.has(format)) {
         this._srgbAcquires += 1;
+      } else if (viewFormats.length > 0) {
+        for (let i = 0; i < viewFormats.length; i += 1) {
+          if (SRGB_RENDER_TARGET_FORMATS.has(viewFormats[i])) {
+            this._srgbAcquires += 1;
+            break;
+          }
+        }
       }
     }
 
-    _claimIdleRecord(record, label, sanitized, isIntraFrame) {
-      this._transientAliases.delete(record);
+    _claimIdleRecord(
+      record,
+      label,
+      dimensionClamped,
+      formatNormalized,
+      formatFallback,
+      sampleCountNormalized,
+      isIntraFrame
+    ) {
+      this._removeTransientAlias(record);
       record.transientAliasFrame = -1;
       record.active = true;
       record.lastUsedFrame = this._currentFrame;
@@ -1993,7 +2381,14 @@
         this._viewCacheHits += 1;
       }
 
-      this._recordAcquireSanitizationAndClass(record.desc, sanitized);
+      this._recordAcquireSanitizationAndClassFields(
+        record.desc.format,
+        record.desc.viewFormats,
+        dimensionClamped,
+        formatNormalized,
+        formatFallback,
+        sampleCountNormalized
+      );
 
       return this._makeHandle(record, true);
     }
@@ -2001,64 +2396,7 @@
     _makeHandle(record, reused) {
       const leaseToken = this._nextLeaseToken++;
       record.leaseToken = leaseToken;
-      const textureRef = record.texture;
-      const pool = this;
-      const handle = {
-        id: record.id,
-        key: record.key,
-        desc: record.desc,
-        texture: textureRef,
-        get view() {
-          return pool._isRecordTextureAlive(record) ? record.view : null;
-        },
-        getView(viewDesc) {
-          return pool._getOrCreateRecordView(record, viewDesc);
-        },
-        getDepthView(viewDesc) {
-          const opts =
-            viewDesc && typeof viewDesc === 'object'
-              ? { ...viewDesc, aspect: 'depth-only' }
-              : { aspect: 'depth-only' };
-          return pool._getOrCreateRecordView(record, opts);
-        },
-        getStencilView(viewDesc) {
-          const opts =
-            viewDesc && typeof viewDesc === 'object'
-              ? { ...viewDesc, aspect: 'stencil-only' }
-              : { aspect: 'stencil-only' };
-          return pool._getOrCreateRecordView(record, opts);
-        },
-        getSrgbView() {
-          const sibling = getCompatibleSrgbSiblingFormat(record.desc.format);
-          return pool._getOrCreateRecordView(record, sibling ? { format: sibling } : undefined);
-        },
-        getSliceView(baseArrayLayer = 0, mipLevel = 0, viewDimension) {
-          const texDim = record.desc.dimension;
-          const resolvedDim =
-            viewDimension !== undefined
-              ? viewDimension
-              : texDim === '3d'
-                ? '3d'
-                : '2d';
-          const desc = {
-            dimension: resolvedDim,
-            baseMipLevel: mipLevel,
-            mipLevelCount: 1,
-          };
-          if (texDim !== '3d' && resolvedDim !== '3d') {
-            desc.baseArrayLayer = baseArrayLayer;
-            desc.arrayLayerCount = resolvedDim === 'cube' ? 6 : 1;
-          }
-          return pool._getOrCreateRecordView(record, desc);
-        },
-        get destroyed() {
-          return !pool._isRecordTextureAlive(record);
-        },
-        byteSize: record.byteSize,
-        reused,
-      };
-      this._handleTokens.set(handle, { id: record.id, leaseToken });
-      return handle;
+      return new RenderTargetHandle(this, record, reused, leaseToken);
     }
 
     /**
@@ -2086,29 +2424,209 @@
      */
     acquire(desc, label) {
       this._assertNotDestroyed();
+      if (!desc || typeof desc !== 'object') {
+        throw new TypeError('Render target descriptor must be an object');
+      }
 
-      const maxDim2D = this._effectiveMaxTextureDimension2D();
-      const sanitized = sanitizeRenderTargetDesc(desc, {
-        device: this._device,
-        deviceFeatures: this._deviceFeatures,
-        maxTextureDimension2D: maxDim2D,
-        includeSrgbSibling: this._autoIncludeSrgbSibling,
-      });
-      const normalizedDesc = sanitized.desc;
-      const key = makeRenderTargetKey(normalizedDesc);
-      const byteSize = estimateRenderTargetBytes(normalizedDesc);
+      // Inline zero-alloc dimension & format sanitization (no temp descriptor/result objects on hit).
+      let rawW = desc.width;
+      let rawH = desc.height;
+      let rawD = desc.depthOrArrayLayers;
+      if (rawD === undefined && desc.depthOrLayers !== undefined) {
+        rawD = desc.depthOrLayers;
+      }
+      const descSize = desc.size;
+      if (descSize !== undefined && descSize !== null) {
+        if (Array.isArray(descSize)) {
+          if (rawW === undefined) rawW = descSize[0];
+          if (rawH === undefined) rawH = descSize[1];
+          if (rawD === undefined && descSize[2] !== undefined) rawD = descSize[2];
+        } else if (typeof descSize === 'object') {
+          if (rawW === undefined) rawW = descSize.width;
+          if (rawH === undefined) rawH = descSize.height;
+          if (rawD === undefined && descSize.depthOrArrayLayers !== undefined) {
+            rawD = descSize.depthOrArrayLayers;
+          }
+        } else {
+          throw new TypeError('desc.size must be an object { width, height, depthOrArrayLayers } or array');
+        }
+      }
 
-      // 1a. Check idle bucket for an exact descriptor match (MRU pop lets unused duplicates age out).
+      let dimension;
+      const rawDim = desc.dimension;
+      if (rawDim === undefined || rawDim === '2d') {
+        dimension = '2d';
+      } else if (rawDim === '1d' || rawDim === '3d') {
+        dimension = rawDim;
+      } else {
+        dimension = String(rawDim).trim().toLowerCase();
+        if (dimension !== '1d' && dimension !== '2d' && dimension !== '3d') {
+          throw new RangeError(
+            `Unsupported texture dimension "${rawDim}"; expected one of: ${VALID_DIMENSIONS.join(', ')}`
+          );
+        }
+      }
+
+      const limits = this._effectiveLimits();
+      const maxWidth =
+        dimension === '1d' ? limits.maxDim1D : dimension === '3d' ? limits.maxDim3D : limits.maxDim2D;
+      const maxHeight =
+        dimension === '1d' ? 1 : dimension === '3d' ? limits.maxDim3D : limits.maxDim2D;
+      const maxDepth =
+        dimension === '1d' ? 1 : dimension === '3d' ? limits.maxDim3D : limits.maxArrayLayers;
+
+      let dimensionClamped = false;
+      let width;
+      if (typeof rawW !== 'number' || !Number.isFinite(rawW)) {
+        width = 1;
+        dimensionClamped = true;
+      } else {
+        const fw = Math.floor(rawW);
+        if (fw < 1) {
+          width = 1;
+          dimensionClamped = true;
+        } else if (fw > maxWidth) {
+          width = maxWidth;
+          dimensionClamped = true;
+        } else {
+          width = fw;
+          if (fw !== rawW) dimensionClamped = true;
+        }
+      }
+
+      let height;
+      if (dimension === '1d' && rawH === undefined) {
+        height = 1;
+      } else if (typeof rawH !== 'number' || !Number.isFinite(rawH)) {
+        height = 1;
+        dimensionClamped = true;
+      } else {
+        const fh = Math.floor(rawH);
+        if (fh < 1) {
+          height = 1;
+          dimensionClamped = true;
+        } else if (fh > maxHeight) {
+          height = maxHeight;
+          dimensionClamped = true;
+        } else {
+          height = fh;
+          if (fh !== rawH) dimensionClamped = true;
+        }
+      }
+
+      let depthOrArrayLayers;
+      if (rawD === undefined) {
+        depthOrArrayLayers = 1;
+      } else if (typeof rawD !== 'number' || !Number.isFinite(rawD)) {
+        depthOrArrayLayers = 1;
+        dimensionClamped = true;
+      } else {
+        const fd = Math.floor(rawD);
+        if (fd < 1) {
+          depthOrArrayLayers = 1;
+          dimensionClamped = true;
+        } else if (fd > maxDepth) {
+          depthOrArrayLayers = maxDepth;
+          dimensionClamped = true;
+        } else {
+          depthOrArrayLayers = fd;
+          if (fd !== rawD) dimensionClamped = true;
+        }
+      }
+
+      const usage = desc.usage === undefined ? DEFAULT_TEXTURE_USAGE : desc.usage;
+      assertPositiveInteger(usage, 'usage');
+
+      const fmtScratch = _normalizeFormatIntoScratch(desc.format);
+      const baseFormat = fmtScratch.format;
+      const baseFormatNormalized = fmtScratch.normalized;
+
+      const features =
+        this._deviceFeatures !== null
+          ? this._deviceFeatures
+          : this._device && this._device.features !== undefined && this._device.features !== null
+            ? this._device.features
+            : null;
+      const devFmtScratch = _resolveDeviceFormatIntoScratch(
+        baseFormat,
+        features,
+        features !== null,
+        usage
+      );
+      const resolvedFormat = devFmtScratch.format;
+      const formatFallback = devFmtScratch.formatFallback;
+
+      const includeSrgbSibling = Boolean(desc.includeSrgbSibling || this._autoIncludeSrgbSibling);
+      const vfScratch = _normalizeViewFormatsIntoScratch(
+        desc.viewFormats,
+        resolvedFormat,
+        true,
+        includeSrgbSibling
+      );
+      const viewFormats = vfScratch.viewFormats;
+      const formatNormalized =
+        baseFormatNormalized || vfScratch.formatNormalized || formatFallback;
+
+      let mipLevelCount;
+      const rawMips = desc.mipLevelCount;
+      if (rawMips === undefined || rawMips === 1) {
+        mipLevelCount = 1;
+      } else if (typeof rawMips !== 'number' || !Number.isFinite(rawMips) || Math.floor(rawMips) < 1) {
+        mipLevelCount = 1;
+      } else {
+        const maxExtent =
+          dimension === '1d'
+            ? width
+            : dimension === '3d'
+              ? Math.max(width, height, depthOrArrayLayers)
+              : Math.max(width, height);
+        const maxMips = Math.floor(Math.log2(maxExtent)) + 1;
+        const fm = Math.floor(rawMips);
+        mipLevelCount = fm < maxMips ? fm : maxMips;
+      }
+
+      let sampleCount = 1;
+      let sampleCountNormalized = false;
+      const rawSample = desc.sampleCount;
+      if (rawSample !== undefined && rawSample !== null && rawSample !== 1) {
+        const numeric = Number(rawSample);
+        if (!Number.isFinite(numeric)) {
+          sampleCount = 1;
+          sampleCountNormalized = true;
+        } else {
+          const multisampleAllowed =
+            mipLevelCount <= 1 &&
+            dimension === '2d' &&
+            depthOrArrayLayers === 1 &&
+            (usage & TEXTURE_USAGE.STORAGE_BINDING) === 0;
+          sampleCount = numeric >= 4 && multisampleAllowed ? 4 : 1;
+          sampleCountNormalized = sampleCount !== rawSample;
+        }
+      }
+
+      const key = _buildKeyFromFields(
+        dimension,
+        width,
+        height,
+        depthOrArrayLayers,
+        resolvedFormat,
+        usage,
+        sampleCount,
+        mipLevelCount,
+        viewFormats
+      );
+
+      // 1a. Check idle bucket for an exact descriptor match (O(1) MRU pop lets unused duplicates age out).
       //     Skip and clean up any invalidated or externally-destroyed records so stale views are never returned.
       const bucket = this._idleBuckets.get(key);
       if (bucket && bucket.length > 0) {
         while (bucket.length > 0) {
-          const record = bucket.pop();
-          if (bucket.length === 0) {
-            this._idleBuckets.delete(key);
+          const record = this._popIdleBucket(key, bucket);
+          if (!record) {
+            break;
           }
           this._idleLru.delete(record.id);
-          this._transientAliases.delete(record);
+          this._removeTransientAlias(record);
 
           if (!this._isRecordReusable(record)) {
             this._idleBytes = Math.max(0, this._idleBytes - record.byteSize);
@@ -2124,38 +2642,80 @@
           const isIntraFrame =
             record.releasedFrame === this._currentFrame ||
             record.transientAliasFrame === this._currentFrame;
-          return this._claimIdleRecord(record, label, sanitized, isIntraFrame);
+          return this._claimIdleRecord(
+            record,
+            label,
+            dimensionClamped,
+            formatNormalized,
+            formatFallback,
+            sampleCountNormalized,
+            isIntraFrame
+          );
         }
       }
 
       // 1b. Check compatible intra-frame transient targets released via releaseTransient()
-      //     (MRU scan: matching geometry/format/sampleCount/mips with superset usage & viewFormats).
-      if (this._transientAliases.size > 0) {
-        const candidates = Array.from(this._transientAliases);
-        for (let i = candidates.length - 1; i >= 0; i -= 1) {
-          const candidate = candidates[i];
+      //     (zero-alloc O(1)-unlink MRU reverse scan: matching geometry/format/sampleCount/mips with superset usage & viewFormats).
+      if (this._aliasCount > 0) {
+        let candidate = this._aliasTail;
+        while (candidate !== null) {
+          const prev = candidate._aliasPrev;
           if (candidate.transientAliasFrame !== this._currentFrame) {
-            this._transientAliases.delete(candidate);
+            this._removeTransientAlias(candidate);
+            candidate = prev;
             continue;
           }
           if (!this._isRecordReusable(candidate)) {
             this._evictIdleRecord(candidate);
+            candidate = prev;
             continue;
           }
-          if (!this._isCompatibleTransientAlias(candidate, normalizedDesc)) {
+          if (
+            !this._isCompatibleTransientAliasFields(
+              candidate,
+              dimension,
+              width,
+              height,
+              depthOrArrayLayers,
+              resolvedFormat,
+              sampleCount,
+              mipLevelCount,
+              usage,
+              viewFormats
+            )
+          ) {
+            candidate = prev;
             continue;
           }
           this._idleLru.delete(candidate.id);
           this._removeFromIdleBucket(candidate);
-          return this._claimIdleRecord(candidate, label, sanitized, true);
+          return this._claimIdleRecord(
+            candidate,
+            label,
+            dimensionClamped,
+            formatNormalized,
+            formatFallback,
+            sampleCountNormalized,
+            true
+          );
         }
       }
 
-      // 2. Miss: check strict memory budget before evicting idle targets or allocating.
+      // 2. Miss: estimate VRAM bytes & check strict memory budget before evicting idle targets or allocating.
+      const byteSize = _estimateBytesFromFields(
+        dimension,
+        width,
+        height,
+        depthOrArrayLayers,
+        resolvedFormat,
+        sampleCount,
+        mipLevelCount
+      );
+
       if (this._strictBudget && this._activeBytes + byteSize > this._maxPoolBytes) {
         throw new RangeError(
           `RenderTargetPool budget exceeded: cannot allocate ${byteSize} bytes for ` +
-            `${normalizedDesc.width}x${normalizedDesc.height} ${normalizedDesc.format} ` +
+            `${width}x${height} ${resolvedFormat} ` +
             `(activeBytes=${this._activeBytes}, maxPoolBytes=${this._maxPoolBytes})`
         );
       }
@@ -2164,28 +2724,40 @@
       //    Checked-out / active targets are never destroyed by budget eviction.
       this._evictIdleToBudget(this._maxPoolBytes, byteSize);
 
-      // 4. Allocate new GPUTexture + cached default GPUTextureView.
+      // 4. Allocate canonical frozen descriptor + new GPUTexture + cached default GPUTextureView.
+      const normalizedDesc = Object.freeze({
+        width,
+        height,
+        format: resolvedFormat,
+        usage,
+        sampleCount,
+        mipLevelCount,
+        depthOrArrayLayers,
+        dimension,
+        viewFormats,
+      });
+
       const id = this._nextId++;
       const resolvedLabel =
         typeof label === 'string' && label.length > 0
           ? label
-          : `playgta6-rt-${id}-${normalizedDesc.width}x${normalizedDesc.height}-${normalizedDesc.format}`;
+          : `playgta6-rt-${id}-${width}x${height}-${resolvedFormat}`;
 
       const textureDesc = {
         label: resolvedLabel,
         size: {
-          width: normalizedDesc.width,
-          height: normalizedDesc.height,
-          depthOrArrayLayers: normalizedDesc.depthOrArrayLayers,
+          width,
+          height,
+          depthOrArrayLayers,
         },
-        mipLevelCount: normalizedDesc.mipLevelCount,
-        sampleCount: normalizedDesc.sampleCount,
-        dimension: normalizedDesc.dimension,
-        format: normalizedDesc.format,
-        usage: normalizedDesc.usage,
+        mipLevelCount,
+        sampleCount,
+        dimension,
+        format: resolvedFormat,
+        usage,
       };
-      if (normalizedDesc.viewFormats.length > 0) {
-        textureDesc.viewFormats = normalizedDesc.viewFormats.slice();
+      if (viewFormats.length > 0) {
+        textureDesc.viewFormats = viewFormats.slice();
       }
       const texture = this._device.createTexture(textureDesc);
 
@@ -2205,7 +2777,7 @@
         texture,
         view,
         hasView: view !== null,
-        viewCache: new Map(),
+        viewCache: null,
         byteSize,
         active: true,
         destroyed: false,
@@ -2214,6 +2786,12 @@
         releasedFrame: -1,
         transientAliasFrame: -1,
         leaseToken: 0,
+        _bucketPrev: null,
+        _bucketNext: null,
+        _inBucket: false,
+        _aliasPrev: null,
+        _aliasNext: null,
+        _inAlias: false,
       };
 
       this._allEntries.set(id, record);
@@ -2225,7 +2803,14 @@
         this._viewCacheMisses += 1;
       }
 
-      this._recordAcquireSanitizationAndClass(normalizedDesc, sanitized);
+      this._recordAcquireSanitizationAndClassFields(
+        resolvedFormat,
+        viewFormats,
+        dimensionClamped,
+        formatNormalized,
+        formatFallback,
+        sampleCountNormalized
+      );
 
       const totalBytes = this._activeBytes + this._idleBytes;
       if (totalBytes > this._peakBytes) {
@@ -2248,7 +2833,9 @@
      */
     getView(entryOrId, viewDesc) {
       this._assertNotDestroyed();
-      const { id, expectedLeaseToken } = this._resolveEntryId(entryOrId, 'getView');
+      this._resolveEntryIdIntoTmp(entryOrId, 'getView');
+      const id = this._tmpResolvedId;
+      const expectedLeaseToken = this._tmpResolvedLeaseToken;
       const record = this._allEntries.get(id);
       if (!record || !this._isRecordTextureAlive(record)) {
         return null;
@@ -2271,7 +2858,9 @@
     release(entryOrId) {
       this._assertNotDestroyed();
 
-      const { id, expectedLeaseToken } = this._resolveEntryId(entryOrId, 'release');
+      this._resolveEntryIdIntoTmp(entryOrId, 'release');
+      const id = this._tmpResolvedId;
+      const expectedLeaseToken = this._tmpResolvedLeaseToken;
 
       const record = this._allEntries.get(id);
       if (!record || !record.active) {
@@ -2305,7 +2894,9 @@
     releaseTransient(entryOrId) {
       this._assertNotDestroyed();
 
-      const { id, expectedLeaseToken } = this._resolveEntryId(entryOrId, 'releaseTransient');
+      this._resolveEntryIdIntoTmp(entryOrId, 'releaseTransient');
+      const id = this._tmpResolvedId;
+      const expectedLeaseToken = this._tmpResolvedLeaseToken;
 
       const record = this._allEntries.get(id);
       if (!record || !record.active) {
@@ -2324,7 +2915,7 @@
 
       this._moveActiveToIdle(record, this._currentFrame);
       record.transientAliasFrame = this._currentFrame;
-      this._transientAliases.add(record);
+      this._addTransientAlias(record);
       return true;
     }
 
@@ -2350,18 +2941,17 @@
 
       const endedFrame = this._currentFrame;
       this._currentFrame += 1;
-      this._transientAliases.clear();
+      if (this._aliasCount > 0) {
+        this._clearTransientAliases();
+      }
 
       let leakedCount = 0;
       let autoReleasedCount = 0;
       let evictedCount = 0;
 
       if (this._activeEntries.size > 0) {
-        const leakedRecords = Array.from(this._activeEntries.values());
-        leakedCount = leakedRecords.length;
-
-        for (let i = 0; i < leakedRecords.length; i += 1) {
-          const record = leakedRecords[i];
+        leakedCount = this._activeEntries.size;
+        for (const record of this._activeEntries.values()) {
           const leakInfo = {
             id: record.id,
             key: record.key,
@@ -2406,15 +2996,15 @@
       }
 
       // Evict idle textures unused for more than their effective idleFrameTtl (or oversizedIdleFrameTtl)
-      // or no longer reusable.
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
-        const effectiveTtl = this._effectiveIdleTtlForRecord(record);
-        const expired = this._currentFrame - record.lastUsedFrame > effectiveTtl;
-        if (expired || !this._isRecordReusable(record)) {
-          if (this._evictIdleRecord(record, expired ? 'idle' : null)) {
-            evictedCount += 1;
+      // or no longer reusable (zero-alloc direct Map iteration; ES2015 Map guarantees safe deletion of current entry).
+      if (this._idleLru.size > 0) {
+        for (const record of this._idleLru.values()) {
+          const effectiveTtl = this._effectiveIdleTtlForRecord(record);
+          const expired = this._currentFrame - record.lastUsedFrame > effectiveTtl;
+          if (expired || !this._isRecordReusable(record)) {
+            if (this._evictIdleRecord(record, expired ? 'idle' : null)) {
+              evictedCount += 1;
+            }
           }
         }
       }
@@ -2463,9 +3053,7 @@
 
       let evictedCount = 0;
       let evictedBytes = 0;
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
+      for (const record of this._idleLru.values()) {
         if (
           this._currentFrame - record.lastUsedFrame >= maxIdleFrames &&
           record.byteSize >= minBytes
@@ -2496,9 +3084,7 @@
 
       let reclaimedCount = 0;
       let reclaimedBytes = 0;
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
+      for (const record of this._idleLru.values()) {
         if (
           this._isOversizedRecord(record) &&
           this._currentFrame - record.lastUsedFrame >= maxIdleFrames
@@ -2526,9 +3112,7 @@
       this._assertNotDestroyed();
 
       let destroyedCount = 0;
-      const idleRecords = Array.from(this._idleLru.values());
-      for (let i = 0; i < idleRecords.length; i += 1) {
-        const record = idleRecords[i];
+      for (const record of this._idleLru.values()) {
         if (this._evictIdleRecord(record)) {
           destroyedCount += 1;
         }
@@ -2536,7 +3120,7 @@
 
       this._idleBuckets.clear();
       this._idleLru.clear();
-      this._transientAliases.clear();
+      this._clearTransientAliases();
       this._idleBytes = 0;
 
       // Mark in-flight active records so they are retired/destroyed cleanly on release
@@ -2696,6 +3280,50 @@
     }
 
     /**
+     * Destroy all active and idle GPU textures owned by the pool and reset live occupancy
+     * while keeping the pool usable (e.g., after a WebGPU device loss / recovery).
+     * Optionally accepts `{ device, resetStats }` to rebind to a new GPUDevice.
+     *
+     * @param {{ device?: GPUDevice, resetStats?: boolean }} [options]
+     * @returns {number} Number of textures destroyed
+     */
+    reset(options = {}) {
+      this._assertNotDestroyed();
+      const opts = options && typeof options === 'object' ? options : {};
+      if (opts.device !== undefined) {
+        if (!opts.device || typeof opts.device.createTexture !== 'function') {
+          throw new TypeError('reset({ device }) requires a WebGPU device with createTexture()');
+        }
+        this._device = opts.device;
+        this._cachedLimitsObj = null;
+        this._cachedLimits = resolveDeviceTextureLimits(opts.device);
+        this._maxTextureDimension2D = this._cachedLimits.maxDim2D;
+      }
+
+      let destroyedCount = 0;
+      for (const record of this._allEntries.values()) {
+        if (this._destroyRecord(record)) {
+          destroyedCount += 1;
+        }
+      }
+
+      this._allEntries.clear();
+      this._activeEntries.clear();
+      this._idleBuckets.clear();
+      this._idleLru.clear();
+      this._clearTransientAliases();
+      this._activeBytes = 0;
+      this._idleBytes = 0;
+      this._viewsCached = 0;
+      this._currentFrame = 0;
+
+      if (opts.resetStats === true) {
+        this.resetStats();
+      }
+      return destroyedCount;
+    }
+
+    /**
      * Destroy all active and idle GPU textures owned by the pool and release references.
      * Safe to call multiple times (idempotent).
      */
@@ -2706,16 +3334,15 @@
 
       this._destroyed = true;
 
-      const allRecords = Array.from(this._allEntries.values());
-      for (let i = 0; i < allRecords.length; i += 1) {
-        this._destroyRecord(allRecords[i]);
+      for (const record of this._allEntries.values()) {
+        this._destroyRecord(record);
       }
 
       this._allEntries.clear();
       this._activeEntries.clear();
       this._idleBuckets.clear();
       this._idleLru.clear();
-      this._transientAliases.clear();
+      this._clearTransientAliases();
       this._activeBytes = 0;
       this._idleBytes = 0;
       this._viewsCached = 0;

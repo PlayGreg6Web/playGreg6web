@@ -1241,8 +1241,15 @@ private:
     // Counts a miss under a new key (scratch_key_) against the key hashed `prev_hash` (has_prev false: none).
     void classify_new_key_miss(const RootSignature& signature, const BindGroupPlan& plan, bool has_prev,
                                uint64_t prev_hash);
+    bool update_last_hash_for_layout(uint64_t layout_key, uint64_t new_hash, uint64_t* prev_hash);
     MissReasons miss_reasons_;
-    std::unordered_map<uint64_t, uint64_t> last_hash_by_layout_;  // layout_key -> key hash of its last lookup
+    struct LayoutHashSlot {
+        uint64_t layout_key = 0;
+        uint64_t last_hash = 0;
+        bool occupied = false;
+    };
+    std::vector<LayoutHashSlot> last_hash_table_;  // flat open-addressed map: layout_key -> last lookup hash
+    size_t last_hash_size_ = 0;
     struct Slot {
         uint64_t hash = 0;
         std::unique_ptr<CachedBindGroup> entry;

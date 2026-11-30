@@ -1493,7 +1493,9 @@ private:
         bool dedicated = false;
         uint64_t created_epoch = 0;
         uint64_t cpu = 0;
-        uintptr_t taken_host = 0;  // host address the cursor was taken at (0: not mapped in one piece)
+        os::WriteCursor write_cursor;  // a copy of the entry's, taken without the lock (committed when applied)
+        bool write_primed = false;
+        bool marks_vouch = false;  // an unwritten range needs no hash (RelocatedStorage::hash_next_flush)
         bool ever_uploaded = false;
         uint64_t last_hash = 0;
         bool tracked_written = false;  // the write tracking proved pages of the range written since its last upload

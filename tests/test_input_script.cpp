@@ -573,6 +573,108 @@ void test_hardening_and_builtin_presets() {
     }
 }
 
+// --input-script together with --host-input: the script drives until it finishes or the first real
+// host key/pad event, then host input takes over for good (InputHandover).
+void test_script_to_host_handover() {
+    using playgta6::guest::HandoverReason;
+    using playgta6::guest::InputHandover;
+    using playgta6::guest::host_input_active;
+    std::vector<InputScriptEvent> ev;
+    std::string error;
+
+    // What counts as a real host event: any button, a stick/trigger past the drift deadzone.
+    {
+        playgta6::InputState host{};
+        CHECK(!host_input_active(host));
+        host.left_stick_x = 0.1f;   // worn-stick drift
+        host.right_trigger = 0.05f;
+        CHECK(!host_input_active(host));
+        host.left_stick_y = -0.9f;
+        CHECK(host_input_active(host));
+        host = playgta6::InputState{};
+        host.buttons = button::kGamepadA;
+        CHECK(host_input_active(host));
+        host = playgta6::InputState{};
+        host.left_trigger = 1.0f;
+        CHECK(host_input_active(host));
+    }
+
+    // The rule latches: the first reason wins, once, with its log line.
+    {
+        InputHandover h;
+        CHECK(!h.host_active() && h.reason() == HandoverReason::None);
+        CHECK(!h.engage(HandoverReason::None));
+        CHECK(h.engage(HandoverReason::ScriptFinished));
+        CHECK(!h.engage(HandoverReason::HostInput));
+        CHECK(h.host_active() && h.reason() == HandoverReason::ScriptFinished);
+        CHECK(std::string(InputHandover::message(HandoverReason::ScriptFinished)) ==
+              "input: script finished, host input active");
+        CHECK(std::string(InputHandover::message(HandoverReason::HostInput)).find("host input active") !=
+              std::string::npos);
+    }
+
+    // The script finishes first: on_done(false), the host takes over.
+    {
+        CHECK(parse_input_script("0 A 30\n", ev, error));
+        playgta6::InputState state{};
+        InputHandover h;
+        std::atomic<int> done_calls{0};
+        playgta6::guest::InputScriptPlayer player(ev, &state);
+        player.set_live_yield_probe([] { return false; });
+        player.set_on_done([&](bool yielded) {
+            ++done_calls;
+            h.engage(yielded ? HandoverReason::HostInput : HandoverReason::ScriptFinished);
+        });
+        player.start();
+        for (int i = 0; i < 400 && !h.host_active(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(h.reason() == HandoverReason::ScriptFinished);
+        CHECK(player.finished() && !player.yielded() && state.buttons == 0);
+        player.stop();
+        CHECK(done_calls.load() == 1);
+    }
+
+    // A real host event mid-script: the script releases what it holds and stops, the host takes over.
+    {
+        CHECK(parse_input_script("0 A 5000\n", ev, error));
+        playgta6::InputState state{};
+        playgta6::InputState host{};
+        InputHandover h;
+        playgta6::guest::InputScriptPlayer player(ev, &state);
+        player.set_live_yield_probe([&] { return host_input_active(host); });
+        player.set_on_done([&](bool yielded) {
+            h.engage(yielded ? HandoverReason::HostInput : HandoverReason::ScriptFinished);
+        });
+        player.start();
+        for (int i = 0; i < 100 && state.buttons != button::kGamepadA; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        CHECK(state.buttons == button::kGamepadA && !h.host_active());
+        host.buttons = button::kGamepadA;  // the player taps Enter
+        for (int i = 0; i < 200 && !h.host_active(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(h.reason() == HandoverReason::HostInput);
+        CHECK(player.yielded() && !player.finished());
+        player.stop();
+        CHECK(state.buttons == 0);
+    }
+
+    // Ending the run (stop()) before the script is done is not a handover.
+    {
+        CHECK(parse_input_script("0 A 5000\n", ev, error));
+        playgta6::InputState state{};
+        InputHandover h;
+        playgta6::guest::InputScriptPlayer player(ev, &state);
+        player.set_on_done([&](bool) { h.engage(HandoverReason::ScriptFinished); });
+        player.start();
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        player.stop();
+        CHECK(!h.host_active());
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -586,6 +688,7 @@ int main() {
     test_short_press_survives_a_slow_frame();
     test_record_replay_round_trip();
     test_hardening_and_builtin_presets();
+    test_script_to_host_handover();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_input_script: %d failure(s)\n", g_failures);
         return 1;

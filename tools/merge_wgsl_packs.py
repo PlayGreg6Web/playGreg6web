@@ -192,6 +192,9 @@ def _import_sibling_tool(module_name: str) -> Any:
         return importlib.import_module(module_name)
 
 
+_wgpk_io = _import_sibling_tool("wgpk_io")
+
+
 def _sanitize_label(source: str | Path | None) -> str:
     """Return a strictly sanitized basename label (no host paths, drive letters, or usernames)."""
     if source is None:
@@ -426,17 +429,7 @@ def minify_wgsl(source: str, *, mode: str = "compact") -> str:
 
 def _read_exact(fh: Any, size: int) -> bytes:
     """Read up to `size` bytes from `fh`, looping across short reads until EOF or full."""
-    if size <= 0:
-        return b""
-    chunks: list[bytes] = []
-    remaining = size
-    while remaining > 0:
-        chunk = fh.read(remaining)
-        if not chunk:
-            break
-        chunks.append(chunk)
-        remaining -= len(chunk)
-    return b"".join(chunks)
+    return _wgpk_io.read_exact(fh, size)
 
 
 def _read_header_and_toc(path: Path) -> tuple[int, int, int, list[tuple[int, int, int, int]]]:
@@ -465,32 +458,27 @@ def _read_header_and_toc(path: Path) -> tuple[int, int, int, list[tuple[int, int
             if total < data_start:
                 raise ValueError(f"{label}: truncated entry table")
 
-            remaining = count
-            idx = 0
-            while remaining > 0:
-                batch = min(TOC_CHUNK_ENTRIES, remaining)
-                want = batch * ent.size
-                chunk = _read_exact(f, want)
-                if len(chunk) != want:
-                    raise ValueError(f"{label}: truncated entry table")
-                for local_i in range(batch):
-                    if version == 2:
-                        h, stage, _r, length, offset = ent.unpack_from(chunk, local_i * ent.size)
-                    else:
-                        h, stage, _r, offset, length = ent.unpack_from(chunk, local_i * ent.size)
-                    if stage not in STAGE_CODE_TO_NAME:
+            seen_add = seen.add
+            out_append = out.append
+            ranges_append = non_empty_ranges.append
+            valid_stages = STAGE_CODE_TO_NAME
+            try:
+                for idx, h, stage, offset, length in _wgpk_io.iter_toc_chunks(
+                    f, version, count, chunk_entries=TOC_CHUNK_ENTRIES
+                ):
+                    if stage not in valid_stages:
                         raise ValueError(f"{label}: invalid stage code {stage} at entry {idx}")
                     end = offset + length
                     if offset < data_start or end > total:
                         raise ValueError(f"{label}: entry {idx} payload exceeds pack bounds")
                     if h in seen:
                         raise ValueError(f"{label}: duplicate hash 0x{h:016x}")
-                    seen.add(h)
+                    seen_add(h)
                     if length > 0:
-                        non_empty_ranges.append((offset, end, idx))
-                    out.append((h, stage, offset, length))
-                    idx += 1
-                remaining -= batch
+                        ranges_append((offset, end, idx))
+                    out_append((h, stage, offset, length))
+            except EOFError as exc:
+                raise ValueError(f"{label}: truncated entry table") from exc
     except OSError as exc:
         raise ValueError(_format_os_error(exc, path)) from exc
 
@@ -521,10 +509,11 @@ def load_sidecar(pack: Path, *, sidecar_path: Path | None = None) -> dict[str, A
         return None
     label = _sanitize_label(side)
     try:
-        with side.open(encoding="utf-8-sig") as f:
-            doc = json.load(f)
+        doc = _wgpk_io.load_json_bytes(side)
     except OSError as exc:
         raise ValueError(_format_os_error(exc, side)) from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{label}: invalid UTF-8: {exc.reason}") from exc
     except json.JSONDecodeError as exc:
         raise ValueError(f"{label}: invalid JSON (line {exc.lineno}, col {exc.colno}): {exc.msg}") from exc
     if not isinstance(doc, dict) or not isinstance(doc.get("stages"), dict):
@@ -572,7 +561,10 @@ def _sidecar_stages_by_hash(doc: dict[str, Any] | None, label: str) -> dict[int,
         if not isinstance(k, str):
             raise ValueError(f"{label}: non-string stage hash key in sidecar")
         try:
-            h = int(k.strip(), 16)
+            if len(k) == 18 and k[0] == "0" and (k[1] == "x" or k[1] == "X"):
+                h = int(k, 16)
+            else:
+                h = int(k.strip(), 16)
         except ValueError as exc:
             raise ValueError(f"{label}: invalid stage hash key in sidecar") from exc
         if h < 0 or h > 0xFFFFFFFFFFFFFFFF:
@@ -581,11 +573,37 @@ def _sidecar_stages_by_hash(doc: dict[str, Any] | None, label: str) -> dict[int,
     return out
 
 
-def _read_slice_utf8(fh: Any, offset: int, length: int, *, label: str, shader_hash: int) -> str:
-    fh.seek(offset)
+def _read_slice_bytes(
+    fh: Any,
+    offset: int,
+    length: int,
+    *,
+    label: str,
+    shader_hash: int,
+    cur_pos: int | None = None,
+) -> tuple[bytes, int]:
+    if length == 0:
+        return b"", (offset if cur_pos is None else cur_pos)
+    if cur_pos != offset:
+        fh.seek(offset)
     raw = _read_exact(fh, length)
     if len(raw) != length:
         raise ValueError(f"{label}: short read while reading 0x{shader_hash:016x}")
+    return raw, offset + length
+
+
+def _read_slice_utf8(
+    fh: Any,
+    offset: int,
+    length: int,
+    *,
+    label: str,
+    shader_hash: int,
+    cur_pos: int | None = None,
+) -> str:
+    raw, _ = _read_slice_bytes(
+        fh, offset, length, label=label, shader_hash=shader_hash, cur_pos=cur_pos
+    )
     try:
         return raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -600,32 +618,26 @@ def _stream_slice_sha256_and_utf8(
     label: str,
     shader_hash: int,
     check_utf8: bool,
+    buf: bytearray | None = None,
+    cur_pos: int | None = None,
 ) -> str:
-    fh.seek(offset)
-    hasher = hashlib.sha256()
-    decoder = codecs.getincrementaldecoder("utf-8")() if check_utf8 else None
-    left = length
-    while left > 0:
-        chunk = fh.read(min(CHUNK, left))
-        if not chunk:
-            raise ValueError(f"{label}: short read while verifying 0x{shader_hash:016x}")
-        hasher.update(chunk)
-        if decoder is not None:
-            try:
-                decoder.decode(chunk, final=False)
-            except UnicodeDecodeError as exc:
-                raise ValueError(
-                    f"{label}: payload 0x{shader_hash:016x} is not valid UTF-8: {exc.reason}"
-                ) from exc
-        left -= len(chunk)
-    if decoder is not None:
-        try:
-            decoder.decode(b"", final=True)
-        except UnicodeDecodeError as exc:
-            raise ValueError(
-                f"{label}: payload 0x{shader_hash:016x} is not valid UTF-8: {exc.reason}"
-            ) from exc
-    return hasher.hexdigest()
+    work_buf = buf if buf is not None else bytearray(min(CHUNK, max(1, length)))
+    try:
+        digest, _ = _wgpk_io.stream_slice_sha256_and_utf8(
+            fh,
+            offset,
+            length,
+            work_buf,
+            check_utf8=check_utf8,
+            cur_pos=cur_pos,
+        )
+        return digest
+    except EOFError as exc:
+        raise ValueError(f"{label}: short read while verifying 0x{shader_hash:016x}") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(
+            f"{label}: payload 0x{shader_hash:016x} is not valid UTF-8: {exc.reason}"
+        ) from exc
 
 
 def verify_merged_pack(
@@ -636,6 +648,7 @@ def verify_merged_pack(
     sidecar_path: Path | None = None,
     display_label: str | None = None,
     prefer_first: bool = False,
+    _preloaded_inputs: tuple[Any, Any, Any, Any] | None = None,
 ) -> dict[str, Any]:
     """Run streaming structural, ascending-hash, UTF-8, payload-parity, and sidecar checks on `out`.
 
@@ -675,26 +688,45 @@ def verify_merged_pack(
         read_plan.append((offset, length, h))
     read_plan.sort(key=lambda item: item[0])
 
+    stream_buf = bytearray(CHUNK) if minify_mode is None and read_plan else None
     merged_digests: dict[int, str] = {}
     try:
         with out.open("rb") as fh:
+            cur_pos: int | None = 0
             for offset, length, h in read_plan:
                 if minify_mode is not None:
-                    text = _read_slice_utf8(fh, offset, length, label=out_label, shader_hash=h)
+                    raw, cur_pos = _read_slice_bytes(
+                        fh, offset, length, label=out_label, shader_hash=h, cur_pos=cur_pos
+                    )
+                    try:
+                        text = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"{out_label}: payload 0x{h:016x} is not valid UTF-8: {exc.reason}"
+                        ) from exc
                     if minify_wgsl(text, mode=minify_mode) != text:
                         raise ValueError(
                             f"{out_label}: minified payload 0x{h:016x} is not idempotent under mode {minify_mode!r}"
                         )
-                    merged_digests[h] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                    merged_digests[h] = hashlib.sha256(raw).hexdigest()
                 else:
-                    merged_digests[h] = _stream_slice_sha256_and_utf8(
-                        fh,
-                        offset,
-                        length,
-                        label=out_label,
-                        shader_hash=h,
-                        check_utf8=True,
-                    )
+                    assert stream_buf is not None
+                    try:
+                        digest, cur_pos = _wgpk_io.stream_slice_sha256_and_utf8(
+                            fh,
+                            offset,
+                            length,
+                            stream_buf,
+                            check_utf8=True,
+                            cur_pos=cur_pos,
+                        )
+                    except EOFError as exc:
+                        raise ValueError(f"{out_label}: short read while verifying 0x{h:016x}") from exc
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"{out_label}: payload 0x{h:016x} is not valid UTF-8: {exc.reason}"
+                        ) from exc
+                    merged_digests[h] = digest
     except OSError as exc:
         raise ValueError(_format_os_error(exc, out)) from exc
 
@@ -734,21 +766,25 @@ def verify_merged_pack(
     inputs_checked = 0
     if pack_paths is not None:
         inputs_checked = len(pack_paths)
-        tocs = [read_toc(p) for p in pack_paths]
-        sidecars = [load_sidecar(p) for p in pack_paths]
-        side_by_hash = [
-            _sidecar_stages_by_hash(sc, _sanitize_label(p.with_name(p.name + ".reflect.json")))
-            for p, sc in zip(pack_paths, sidecars)
-        ]
+        if _preloaded_inputs is not None:
+            _tocs, sidecars, side_by_hash, expected = _preloaded_inputs
+        else:
+            tocs = [read_toc(p) for p in pack_paths]
+            sidecars = [load_sidecar(p) for p in pack_paths]
+            side_by_hash = [
+                _sidecar_stages_by_hash(sc, _sanitize_label(p.with_name(p.name + ".reflect.json")))
+                for p, sc in zip(pack_paths, sidecars)
+            ]
 
-        expected: dict[int, tuple[tuple[int, int, int], int, int, int, int]] = {}
-        for idx, input_toc in enumerate(tocs):
-            for h, stage, offset, length in input_toc:
-                entry = side_by_hash[idx].get(h)
-                rank = _winner_rank(entry, idx, stage, prefer_first)
-                cur = expected.get(h)
-                if cur is None or rank > cur[0]:
-                    expected[h] = (rank, idx, stage, offset, length)
+            expected = {}
+            for idx, input_toc in enumerate(tocs):
+                sc_map = side_by_hash[idx]
+                for h, stage, offset, length in input_toc:
+                    entry = sc_map.get(h)
+                    rank = _winner_rank(entry, idx, stage, prefer_first)
+                    cur = expected.get(h)
+                    if cur is None or rank > cur[0]:
+                        expected[h] = (rank, idx, stage, offset, length)
 
         expected_hashes = set(expected)
         missing = sorted(expected_hashes - merged_hashes)
@@ -782,9 +818,18 @@ def verify_merged_pack(
             in_label = _sanitize_label(in_path)
             try:
                 with in_path.open("rb") as fh:
+                    cur_pos = 0
                     for offset, length, h in items:
                         if minify_mode is not None:
-                            src_text = _read_slice_utf8(fh, offset, length, label=in_label, shader_hash=h)
+                            raw, cur_pos = _read_slice_bytes(
+                                fh, offset, length, label=in_label, shader_hash=h, cur_pos=cur_pos
+                            )
+                            try:
+                                src_text = raw.decode("utf-8")
+                            except UnicodeDecodeError as exc:
+                                raise ValueError(
+                                    f"{in_label}: payload 0x{h:016x} is not valid UTF-8: {exc.reason}"
+                                ) from exc
                             exp_bytes = minify_wgsl(src_text, mode=minify_mode).encode("utf-8")
                             got_len = merged_by_hash[h][2]
                             if got_len != len(exp_bytes):
@@ -794,14 +839,19 @@ def verify_merged_pack(
                                 )
                             exp_digest = hashlib.sha256(exp_bytes).hexdigest()
                         else:
-                            exp_digest = _stream_slice_sha256_and_utf8(
-                                fh,
-                                offset,
-                                length,
-                                label=in_label,
-                                shader_hash=h,
-                                check_utf8=False,
-                            )
+                            if stream_buf is None:
+                                stream_buf = bytearray(CHUNK)
+                            try:
+                                exp_digest, cur_pos = _wgpk_io.stream_slice_sha256_and_utf8(
+                                    fh,
+                                    offset,
+                                    length,
+                                    stream_buf,
+                                    check_utf8=False,
+                                    cur_pos=cur_pos,
+                                )
+                            except EOFError as exc:
+                                raise ValueError(f"{in_label}: short read while verifying 0x{h:016x}") from exc
                         if exp_digest != merged_digests[h]:
                             raise ValueError(f"{out_label}: payload hash mismatch for 0x{h:016x}")
             except OSError as exc:
@@ -878,7 +928,7 @@ def _pack_toc_entry(version: int, h: int, stage: int, offset: int, length: int) 
 def _write_merged_pack_raw(
     pack_paths: list[Path],
     order: list[int],
-    best: dict[int, tuple[tuple[int, int, int], int, int, int, int]],
+    best: dict[int, tuple[tuple[int, int, int, int, int], int, int, int, int]],
     tmp_pack: Path,
     *,
     force_v2: bool,
@@ -888,35 +938,50 @@ def _write_merged_pack_raw(
     v1_size = HEADER.size + len(order) * ENTRY_V1.size + total_payload
     version = 2 if (force_v2 or v1_size > U32_MAX) else 1
     ent = ENTRY_V2 if version == 2 else ENTRY_V1
-    data_start = HEADER.size + len(order) * ent.size
+    ent_size = ent.size
+    pack_into = ent.pack_into
+    is_v2 = version == 2
+    data_start = HEADER.size + len(order) * ent_size
 
-    toc_out = bytearray()
+    toc_out = bytearray(len(order) * ent_size)
     cursor = data_start
+    pos = 0
     for h in order:
         _rank, _idx, stage, _off, length = best[h]
-        toc_out += _pack_toc_entry(version, h, stage, cursor, length)
+        if is_v2:
+            pack_into(toc_out, pos, h, stage, b"\0\0\0", length, cursor)
+        else:
+            pack_into(toc_out, pos, h, stage, b"\0\0\0", cursor, length)
+        pos += ent_size
         cursor += length
 
+    copy_runs = _wgpk_io.coalesce_copy_runs(
+        (best[h][1], best[h][3], best[h][4], h) for h in order
+    )
+    in_labels = [_sanitize_label(p) for p in pack_paths]
+    copy_buf = bytearray(CHUNK) if copy_runs else bytearray()
     handles: list[Any] = []
+    positions: list[int | None] = [0] * len(pack_paths)
     try:
         for p in pack_paths:
             handles.append(p.open("rb"))
-        with tmp_pack.open("wb") as w:
+        with tmp_pack.open("wb", buffering=1024 * 1024) as w:
             w.write(HEADER.pack(b"WGPK", version, len(order), 0))
             w.write(toc_out)
-            for h in order:
-                _rank, idx, _stage, offset, length = best[h]
-                src = handles[idx]
-                src.seek(offset)
-                left = length
-                while left:
-                    chunk = src.read(min(CHUNK, left))
-                    if not chunk:
-                        raise ValueError(
-                            f"{_sanitize_label(pack_paths[idx])}: short read while copying 0x{h:016x}"
-                        )
-                    w.write(chunk)
-                    left -= len(chunk)
+            for idx, offset, length, first_h in copy_runs:
+                try:
+                    positions[idx] = _wgpk_io.copy_range(
+                        handles[idx],
+                        w,
+                        offset,
+                        length,
+                        copy_buf,
+                        src_pos=positions[idx],
+                    )
+                except EOFError as exc:
+                    raise ValueError(
+                        f"{in_labels[idx]}: short read while copying 0x{first_h:016x}"
+                    ) from exc
     except OSError as exc:
         raise ValueError(_format_os_error(exc, tmp_pack)) from exc
     finally:
@@ -929,7 +994,7 @@ def _write_merged_pack_raw(
 def _write_merged_pack_minified(
     pack_paths: list[Path],
     order: list[int],
-    best: dict[int, tuple[tuple[int, int, int], int, int, int, int]],
+    best: dict[int, tuple[tuple[int, int, int, int, int], int, int, int, int]],
     tmp_pack: Path,
     *,
     force_v2: bool,
@@ -953,7 +1018,9 @@ def _write_merged_pack_minified(
     else:
         known_version = None
 
+    in_labels = [_sanitize_label(p) for p in pack_paths]
     handles: list[Any] = []
+    positions: list[int | None] = [0] * len(pack_paths)
     tmp_payload: Path | None = None
     try:
         for p in pack_paths:
@@ -962,25 +1029,42 @@ def _write_merged_pack_minified(
         if known_version is not None:
             version = known_version
             ent = ENTRY_V2 if version == 2 else ENTRY_V1
-            data_start = HEADER.size + len(order) * ent.size
-            toc_out = bytearray()
+            ent_size = ent.size
+            pack_into = ent.pack_into
+            is_v2 = version == 2
+            data_start = HEADER.size + len(order) * ent_size
+            toc_out = bytearray(len(order) * ent_size)
             cursor = data_start
+            toc_pos = 0
             minified_total = 0
 
-            with tmp_pack.open("wb") as w:
+            with tmp_pack.open("wb", buffering=1024 * 1024) as w:
                 # Reserve space for header + TOC; patch in place after streaming payloads.
                 w.write(b"\0" * data_start)
                 for h in order:
                     _rank, idx, stage, offset, length = best[h]
-                    in_label = _sanitize_label(pack_paths[idx])
-                    src_text = _read_slice_utf8(handles[idx], offset, length, label=in_label, shader_hash=h)
+                    in_label = in_labels[idx]
+                    raw, positions[idx] = _read_slice_bytes(
+                        handles[idx], offset, length, label=in_label, shader_hash=h, cur_pos=positions[idx]
+                    )
+                    try:
+                        src_text = raw.decode("utf-8")
+                    except UnicodeDecodeError as exc:
+                        raise ValueError(
+                            f"{in_label}: payload 0x{h:016x} is not valid UTF-8: {exc.reason}"
+                        ) from exc
                     min_bytes = minify_wgsl(src_text, mode=minify_mode).encode("utf-8")
-                    if len(min_bytes) > _REAL_U32_MAX:
+                    mlen = len(min_bytes)
+                    if mlen > _REAL_U32_MAX:
                         raise ValueError(f"{in_label}: minified payload 0x{h:016x} exceeds u32 max length")
                     w.write(min_bytes)
-                    toc_out += _pack_toc_entry(version, h, stage, cursor, len(min_bytes))
-                    cursor += len(min_bytes)
-                    minified_total += len(min_bytes)
+                    if is_v2:
+                        pack_into(toc_out, toc_pos, h, stage, b"\0\0\0", mlen, cursor)
+                    else:
+                        pack_into(toc_out, toc_pos, h, stage, b"\0\0\0", cursor, mlen)
+                    toc_pos += ent_size
+                    cursor += mlen
+                    minified_total += mlen
 
                 w.seek(0)
                 w.write(HEADER.pack(b"WGPK", version, len(order), 0))
@@ -992,36 +1076,51 @@ def _write_merged_pack_minified(
         tmp_payload = tmp_pack.with_name(tmp_pack.name + ".payload")
         entries_meta: list[tuple[int, int, int]] = []  # (hash, stage, minified_len)
         minified_total = 0
-        with tmp_payload.open("wb") as sp:
+        with tmp_payload.open("wb", buffering=1024 * 1024) as sp:
             for h in order:
                 _rank, idx, stage, offset, length = best[h]
-                in_label = _sanitize_label(pack_paths[idx])
-                src_text = _read_slice_utf8(handles[idx], offset, length, label=in_label, shader_hash=h)
+                in_label = in_labels[idx]
+                raw, positions[idx] = _read_slice_bytes(
+                    handles[idx], offset, length, label=in_label, shader_hash=h, cur_pos=positions[idx]
+                )
+                try:
+                    src_text = raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    raise ValueError(
+                        f"{in_label}: payload 0x{h:016x} is not valid UTF-8: {exc.reason}"
+                    ) from exc
                 min_bytes = minify_wgsl(src_text, mode=minify_mode).encode("utf-8")
-                if len(min_bytes) > _REAL_U32_MAX:
+                mlen = len(min_bytes)
+                if mlen > _REAL_U32_MAX:
                     raise ValueError(f"{in_label}: minified payload 0x{h:016x} exceeds u32 max length")
                 sp.write(min_bytes)
-                entries_meta.append((h, stage, len(min_bytes)))
-                minified_total += len(min_bytes)
+                entries_meta.append((h, stage, mlen))
+                minified_total += mlen
 
         v1_size = HEADER.size + len(order) * ENTRY_V1.size + minified_total
         version = 2 if v1_size > U32_MAX else 1
         ent = ENTRY_V2 if version == 2 else ENTRY_V1
-        data_start = HEADER.size + len(order) * ent.size
-        toc_out = bytearray()
+        ent_size = ent.size
+        pack_into = ent.pack_into
+        is_v2 = version == 2
+        data_start = HEADER.size + len(order) * ent_size
+        toc_out = bytearray(len(order) * ent_size)
         cursor = data_start
+        toc_pos = 0
         for h, stage, mlen in entries_meta:
-            toc_out += _pack_toc_entry(version, h, stage, cursor, mlen)
+            if is_v2:
+                pack_into(toc_out, toc_pos, h, stage, b"\0\0\0", mlen, cursor)
+            else:
+                pack_into(toc_out, toc_pos, h, stage, b"\0\0\0", cursor, mlen)
+            toc_pos += ent_size
             cursor += mlen
 
-        with tmp_payload.open("rb") as sp, tmp_pack.open("wb") as w:
+        copy_buf = bytearray(CHUNK)
+        with tmp_payload.open("rb") as sp, tmp_pack.open("wb", buffering=1024 * 1024) as w:
             w.write(HEADER.pack(b"WGPK", version, len(order), 0))
             w.write(toc_out)
-            while True:
-                chunk = sp.read(CHUNK)
-                if not chunk:
-                    break
-                w.write(chunk)
+            if minified_total > 0:
+                _wgpk_io.copy_range(sp, w, 0, minified_total, copy_buf, src_pos=0)
 
         return version, data_start + minified_total, raw_total_payload, minified_total
     except OSError as exc:
@@ -1030,6 +1129,10 @@ def _write_merged_pack_minified(
         for fh in handles:
             fh.close()
         _safe_unlink(tmp_payload)
+
+
+def _stage_names_from_mask(mask: int) -> list[str]:
+    return sorted(name for code, name in STAGE_CODE_TO_NAME.items() if mask & (1 << code))
 
 
 def merge(
@@ -1056,23 +1159,26 @@ def merge(
         for p, sc in zip(pack_paths, sidecars)
     ]
 
-    best: dict[int, tuple[tuple[int, int, int], int, int, int, int]] = {}
-    stages_seen_by_hash: dict[int, set[int]] = {}
+    best: dict[int, tuple[tuple[int, int, int, int, int], int, int, int, int]] = {}
+    stage_mask_by_hash: dict[int, int] = {}
     seen_total = 0
     for idx, toc in enumerate(tocs):
+        sc_map = side_by_hash[idx]
         for h, stage, offset, length in toc:
             seen_total += 1
-            stages_seen_by_hash.setdefault(h, set()).add(stage)
-            entry = side_by_hash[idx].get(h)
+            stage_mask_by_hash[h] = stage_mask_by_hash.get(h, 0) | (1 << stage)
+            entry = sc_map.get(h)
             rank = _winner_rank(entry, idx, stage, prefer_first)
             cur = best.get(h)
             if cur is None or rank > cur[0]:
                 best[h] = (rank, idx, stage, offset, length)
 
-    stage_conflict_hashes = sorted(h for h, st_set in stages_seen_by_hash.items() if len(st_set) > 1)
+    stage_conflict_hashes = sorted(
+        h for h, mask in stage_mask_by_hash.items() if mask & (mask - 1)
+    )
     if fail_on_stage_conflict and stage_conflict_hashes:
         first_h = stage_conflict_hashes[0]
-        names_seen = sorted(STAGE_CODE_TO_NAME[s] for s in stages_seen_by_hash[first_h])
+        names_seen = _stage_names_from_mask(stage_mask_by_hash[first_h])
         raise ValueError(
             f"cross-input stage conflict for 0x{first_h:016x} "
             f"(stages: {', '.join(names_seen)}; total conflicts: {len(stage_conflict_hashes)})"
@@ -1088,7 +1194,7 @@ def merge(
     for h in order:
         entry = side_by_hash[best[h][1]].get(h)
         if entry is not None:
-            stages_out["0x%016x" % h] = entry
+            stages_out[f"0x{h:016x}"] = entry
     docs = [sc for sc in sidecars if sc]
 
     try:
@@ -1117,9 +1223,7 @@ def merge(
             merged_doc["stages"] = stages_out
             tmp_sidecar = out.with_name(f".{out.name}.reflect.json.tmp.{os.getpid()}")
             try:
-                with tmp_sidecar.open("w", encoding="utf-8", newline="\n") as f:
-                    json.dump(merged_doc, f, indent=1)
-                    f.write("\n")
+                _wgpk_io.write_sidecar_json(tmp_sidecar, merged_doc, indent=1)
             except OSError as exc:
                 raise ValueError(_format_os_error(exc, sidecar_path)) from exc
 
@@ -1132,6 +1236,7 @@ def merge(
                 sidecar_path=tmp_sidecar if tmp_sidecar is not None else Path(f"{tmp_pack}.nonexistent.reflect.json"),
                 display_label=_sanitize_label(out),
                 prefer_first=prefer_first,
+                _preloaded_inputs=(tocs, sidecars, side_by_hash, best),
             )
 
         # Atomic commit: input handles are already closed, so in-place replacement is Windows-safe.
@@ -1170,7 +1275,7 @@ def merge(
             {
                 "hash": f"0x{h:016x}",
                 "winner_stage": STAGE_CODE_TO_NAME[best[h][2]],
-                "seen_stages": sorted(STAGE_CODE_TO_NAME[s] for s in stages_seen_by_hash[h]),
+                "seen_stages": _stage_names_from_mask(stage_mask_by_hash[h]),
             }
             for h in stage_conflict_hashes[:MAX_CONFLICT_SAMPLES]
         ]

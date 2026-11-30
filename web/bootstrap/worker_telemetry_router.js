@@ -23,7 +23,6 @@ import {
   PERF_TELEMETRY_MESSAGE_TYPES,
   SESSION_PHASE_MESSAGE_TYPES,
   VISIBLE_FRAME_LOG_FAILURE_RE,
-  collectPlainSources,
   detectFastBootMilestonesFromLog,
   extractGpuAdapterFromLogLine,
   invokeFirstHook,
@@ -42,6 +41,273 @@ import {
   toNonNegativeInt,
   toSafeNonNegativeInt,
 } from './config_and_urls.js';
+
+const FRAME_MS_KEYS = Object.freeze(['frameMs', 'frameTimeMs', 'frame_ms']);
+const IO_WAIT_MS_KEYS = Object.freeze(['ioWaitMs', 'io_wait_ms']);
+const SHADER_COMPILE_MS_KEYS = Object.freeze(['shaderCompileMs', 'shader_compile_ms']);
+const GPU_MS_KEYS = Object.freeze(['gpuMs', 'gpu_ms', 'gpuTimeMs']);
+const CPU_MS_KEYS = Object.freeze(['cpuMs', 'cpu_ms', 'cpuTimeMs']);
+const COMPLIANCE_KEYS = Object.freeze([
+  'fps30ComplianceRate',
+  'fps30_compliance_rate',
+  'complianceRate30Fps',
+  'compliance_rate_30fps',
+  'fps30Compliance',
+  'fps30_compliance',
+]);
+const BOTTLENECK_KEYS = Object.freeze([
+  'dominantBottleneck',
+  'dominant_bottleneck',
+  'bottleneck',
+]);
+const JITTER_KEYS = Object.freeze(['frameJitterMs', 'frame_jitter_ms', 'jitterMs']);
+const VRAM_UTIL_KEYS = Object.freeze([
+  'vramBudgetUtilization',
+  'vram_budget_utilization',
+  'vramUtilization',
+  'vram_utilization',
+]);
+const VRAM_USED_KEYS = Object.freeze(['vramUsedBytes', 'vram_used_bytes']);
+const VRAM_BUDGET_KEYS = Object.freeze(['vramBudgetBytes', 'vram_budget_bytes']);
+const BG_HIT_RATE_KEYS = Object.freeze([
+  'bindGroupHitRate',
+  'bind_group_hit_rate',
+  'bindGroupCacheHitRate',
+  'bind_group_cache_hit_rate',
+]);
+const BG_HITS_KEYS = Object.freeze(['bindGroupCacheHits']);
+const BG_MISSES_KEYS = Object.freeze(['bindGroupCacheMisses']);
+const HEAP_USED_MB_KEYS = Object.freeze([
+  'jsHeapUsedMb',
+  'js_heap_used_mb',
+  'heapUsedMb',
+  'heap_used_mb',
+]);
+const HEAP_TOTAL_MB_KEYS = Object.freeze([
+  'jsHeapTotalMb',
+  'js_heap_total_mb',
+  'heapTotalMb',
+  'heap_total_mb',
+]);
+const HEAP_USED_BYTES_KEYS = Object.freeze([
+  'usedJSHeapSize',
+  'jsHeapUsedBytes',
+  'js_heap_used_bytes',
+]);
+const HEAP_TOTAL_BYTES_KEYS = Object.freeze([
+  'totalJSHeapSize',
+  'jsHeapTotalBytes',
+  'js_heap_total_bytes',
+]);
+const MAILBOX_LANES_KEYS = Object.freeze([
+  'mailboxLanes',
+  'mailbox_lanes',
+  'ioMailboxLanes',
+  'io_mailbox_lanes',
+  'httpfsMailboxLanes',
+  'httpfs_mailbox_lanes',
+]);
+const MAILBOX_LANES_WITH_ALIAS_KEYS = Object.freeze([...MAILBOX_LANES_KEYS, 'lanes']);
+const LANES_ONLY_KEYS = Object.freeze(['lanes']);
+const AUDIO_RING_ATTACHED_KEYS = Object.freeze([
+  'audioRingAttached',
+  'audio_ring_attached',
+  'guestRingAttached',
+  'guest_ring_attached',
+  'pcmRingAttached',
+  'pcm_ring_attached',
+  'ringAttached',
+]);
+const AUDIO_RING_ATTACHED_WITH_GENERIC_KEYS = Object.freeze([
+  ...AUDIO_RING_ATTACHED_KEYS,
+  'attached',
+]);
+const AUDIO_RING_REASON_KEYS = Object.freeze([
+  'audioRingLastReason',
+  'audio_ring_last_reason',
+  'statusReason',
+]);
+const AUDIO_RING_ATTEMPTS_KEYS = Object.freeze([
+  'audioRingAttachAttempts',
+  'audio_ring_attach_attempts',
+  'attachAttempts',
+  'attach_attempts',
+]);
+const AUDIO_RING_RETRY_KEYS = Object.freeze(['audioRingRetryCount', 'audio_ring_retry_count']);
+const AUDIO_OUTPUT_STATE_KEYS = Object.freeze([
+  'outputState',
+  'state',
+  'audioState',
+  'contextState',
+]);
+const AUDIO_FRAMES_DRAINED_KEYS = Object.freeze([
+  'framesDrained',
+  'drainedFrames',
+  'totalPulledFrames',
+  'pulledFrames',
+]);
+const AUDIO_UNDERRUNS_KEYS = Object.freeze(['underruns', 'underrunCount']);
+const AUDIO_OVERRUNS_KEYS = Object.freeze([
+  'overruns',
+  'overrunCount',
+  'overflows',
+  'overflowCount',
+]);
+const SESSION_AUDIO_HOOKS = Object.freeze([
+  'updateAudioStats',
+  'setAudioStats',
+  'onAudioStats',
+  'recordAudioStats',
+]);
+const HUD_AUDIO_HOOKS = Object.freeze([
+  'updateAudioStats',
+  'setAudioStats',
+  'onAudioStats',
+  'recordAudioStats',
+  'updateStats',
+]);
+const INDIRECT_DISPATCH_KEYS = Object.freeze([
+  'indirectDispatch',
+  'indirect_dispatch',
+  'dispatchMode',
+  'indirectDispatchMode',
+]);
+const PTHREAD_SPAWNED_KEYS = Object.freeze([
+  'pthreadSpawnedCount',
+  'pthreadSpawned',
+  'spawnedCount',
+  'spawned',
+  'totalSpawned',
+]);
+const PTHREAD_ACTIVE_KEYS = Object.freeze([
+  'pthreadActiveCount',
+  'pthreadActive',
+  'activeCount',
+  'active',
+  'liveCount',
+]);
+const PTHREAD_PEAK_KEYS = Object.freeze([
+  'pthreadPeakCount',
+  'pthreadPeak',
+  'peakCount',
+  'peak',
+  'maxActiveCount',
+]);
+const PTHREAD_QUEUE_DEPTH_KEYS = Object.freeze([
+  'pthreadLoadQueueDepth',
+  'loadQueueDepth',
+  'pthreadQueueDepth',
+  'queueDepth',
+  'pendingLoadCount',
+]);
+const PREFERRED_SHADER_PACK_KEYS = Object.freeze(['preferredShaderPackUrl']);
+const SESSION_LOADER_HOOKS = Object.freeze([
+  'updateLoaderStats',
+  'updatePthreadStats',
+  'setPthreadStats',
+  'onPthreadStats',
+]);
+const HUD_LOADER_HOOKS = Object.freeze([
+  'updateLoaderStats',
+  'updatePthreadStats',
+  'setPthreadStats',
+  'onPthreadStats',
+  'updateRuntimeStats',
+  'updateBootTelemetry',
+  'updateStats',
+]);
+const REAL_PACK_DRAW_KEYS = Object.freeze([
+  'realPackDrawCount',
+  'real_pack_draw_count',
+  'realPackDraws',
+]);
+const FAST_BOOT_SUMMARY_FIELDS = Object.freeze([
+  ['START_SCREEN', 'bootToStartScreenMs'],
+  ['INTRO_VIDEO', 'bootToIntroVideoMs'],
+  ['MAIN_MENU', 'bootToMainMenuMs'],
+  ['IN_GAME', 'bootToInGameMs'],
+]);
+const PERF_SUBSOURCE_PROPS = Object.freeze([
+  'stats',
+  'perfStats',
+  'perf',
+  'pacingStats',
+  'pacing',
+  'frameBudget',
+  'budget',
+  'frameStats',
+  'frames',
+  'gpuStats',
+  'gpu',
+  'drawStats',
+  'swapchainStats',
+  'swapchain',
+  'memoryStats',
+  'memory',
+  'vramStats',
+  'vram',
+  'resourceTableStats',
+  'resourceTable',
+  'bindGroupStats',
+  'renderStateStats',
+  'ioStats',
+  'io',
+  'httpfsStats',
+  'mailboxStats',
+  'mailbox',
+  'metrics',
+  'frameBreakdown',
+  'timing',
+  'frameTiming',
+]);
+const IO_ONLY_SUBSOURCE_PROPS = Object.freeze([
+  'ioStats',
+  'httpfsStats',
+  'mailboxStats',
+  'mailbox',
+]);
+const AUDIO_RING_SUBSOURCE_PROPS = Object.freeze([
+  'stats',
+  'audioStats',
+  'audio',
+  'audioRing',
+  'audioRingTelemetry',
+  'metrics',
+]);
+const AUDIO_STATS_SUBSOURCE_PROPS = Object.freeze(['stats', 'audioStats', 'audio']);
+const LOADER_SUBSOURCE_PROPS = Object.freeze([
+  'metrics',
+  'stats',
+  'pthread',
+  'pthreads',
+  'pthreadStats',
+  'manifest',
+  'programManifest',
+  'bootManifest',
+  'status',
+  'serverStatus',
+]);
+const INDIRECT_DISPATCH_LABEL_RE = /\bindirect[_ -]?dispatch\s*[:=]\s*(shard|table)\b/i;
+const SHARD_DISPATCH_LABEL_RE = /\bshard[_ -]?dispatch\b/i;
+const EMPTY_PERF_RESULT = Object.freeze({
+  updated: false,
+  panelFieldUpdated: false,
+  panelPatch: Object.freeze({}),
+});
+
+function fillPlainSources(data, propNames, out, includeRoot = true) {
+  out.length = 0;
+  if (includeRoot && data && typeof data === 'object' && !Array.isArray(data)) {
+    out.push(data);
+  }
+  for (let i = 0; i < propNames.length; i += 1) {
+    const item = data[propNames[i]];
+    if (item && typeof item === 'object' && !Array.isArray(item)) {
+      out.push(item);
+    }
+  }
+  return out;
+}
 
 /**
  * Checks whether an unlabeled `type: 'stats'` payload matches audio stats shape.
@@ -86,50 +352,30 @@ export function createWorkerTelemetryRouter({
   let lastFramePresentedForwardedDraws = -1;
   let lastFramePresentedForwardedErrors = -1;
   let lastFramePresentedForwardedVisible = false;
+  const perfSourcesScratch = [];
+  const ioOnlySourcesScratch = [];
+  const audioRingSourcesScratch = [];
+  const audioStatsSourcesScratch = [];
+  const loaderSourcesScratch = [];
+  const singleSourceScratch = [null];
+
+  function pickRealPackDrawsFromSingle(data) {
+    singleSourceScratch[0] = data;
+    const field = pickFirstDefinedField(singleSourceScratch, REAL_PACK_DRAW_KEYS);
+    singleSourceScratch[0] = null;
+    return field;
+  }
 
   function ingestPerfAndIoTelemetry(
     data,
     { notifyHud = true, updatePanel = true, allowLanesAlias = false } = {}
   ) {
     if (!data || typeof data !== 'object' || state.destroyed) {
-      return { updated: false, panelFieldUpdated: false, panelPatch: {} };
+      return EMPTY_PERF_RESULT;
     }
 
     const perfTelemetry = state.perfTelemetry;
-    const sources = collectPlainSources([
-      data,
-      data.stats,
-      data.perfStats,
-      data.perf,
-      data.pacingStats,
-      data.pacing,
-      data.frameBudget,
-      data.budget,
-      data.frameStats,
-      data.frames,
-      data.gpuStats,
-      data.gpu,
-      data.drawStats,
-      data.swapchainStats,
-      data.swapchain,
-      data.memoryStats,
-      data.memory,
-      data.vramStats,
-      data.vram,
-      data.resourceTableStats,
-      data.resourceTable,
-      data.bindGroupStats,
-      data.renderStateStats,
-      data.ioStats,
-      data.io,
-      data.httpfsStats,
-      data.mailboxStats,
-      data.mailbox,
-      data.metrics,
-      data.frameBreakdown,
-      data.timing,
-      data.frameTiming,
-    ]);
+    const sources = fillPlainSources(data, PERF_SUBSOURCE_PROPS, perfSourcesScratch, true);
 
     let updated = false;
     let frameBudgetUpdated = false;
@@ -139,14 +385,11 @@ export function createWorkerTelemetryRouter({
     const panelPatch = {};
 
     // 1. Feed detailed per-stage frame timing into PerfMonitor.recordDetailedFrame() (W287).
-    const frameMsField = pickFirstDefinedField(sources, ['frameMs', 'frameTimeMs', 'frame_ms']);
-    const ioWaitMsField = pickFirstDefinedField(sources, ['ioWaitMs', 'io_wait_ms']);
-    const shaderCompileMsField = pickFirstDefinedField(sources, [
-      'shaderCompileMs',
-      'shader_compile_ms',
-    ]);
-    const gpuMsField = pickFirstDefinedField(sources, ['gpuMs', 'gpu_ms', 'gpuTimeMs']);
-    const cpuMsField = pickFirstDefinedField(sources, ['cpuMs', 'cpu_ms', 'cpuTimeMs']);
+    const frameMsField = pickFirstDefinedField(sources, FRAME_MS_KEYS);
+    const ioWaitMsField = pickFirstDefinedField(sources, IO_WAIT_MS_KEYS);
+    const shaderCompileMsField = pickFirstDefinedField(sources, SHADER_COMPILE_MS_KEYS);
+    const gpuMsField = pickFirstDefinedField(sources, GPU_MS_KEYS);
+    const cpuMsField = pickFirstDefinedField(sources, CPU_MS_KEYS);
 
     const parsedFrameMs = frameMsField.found
       ? sanitizeNonNegativeFiniteNumber(frameMsField.value)
@@ -192,14 +435,7 @@ export function createWorkerTelemetryRouter({
     }
 
     // 2. 30 FPS compliance rate & dominant bottleneck (explicit or derived from PerfMonitor).
-    const complianceField = pickFirstDefinedField(sources, [
-      'fps30ComplianceRate',
-      'fps30_compliance_rate',
-      'complianceRate30Fps',
-      'compliance_rate_30fps',
-      'fps30Compliance',
-      'fps30_compliance',
-    ]);
+    const complianceField = pickFirstDefinedField(sources, COMPLIANCE_KEYS);
     if (complianceField.found) {
       const rate = sanitizeUnitInterval(complianceField.value);
       if (rate !== null) {
@@ -220,11 +456,7 @@ export function createWorkerTelemetryRouter({
       }
     }
 
-    const bottleneckField = pickFirstDefinedField(sources, [
-      'dominantBottleneck',
-      'dominant_bottleneck',
-      'bottleneck',
-    ]);
+    const bottleneckField = pickFirstDefinedField(sources, BOTTLENECK_KEYS);
     if (bottleneckField.found) {
       const bottleneck = normalizeDominantBottleneck(bottleneckField.value);
       if (bottleneck !== null) {
@@ -242,11 +474,7 @@ export function createWorkerTelemetryRouter({
     }
 
     // 3. Frame jitter (ms).
-    const jitterField = pickFirstDefinedField(sources, [
-      'frameJitterMs',
-      'frame_jitter_ms',
-      'jitterMs',
-    ]);
+    const jitterField = pickFirstDefinedField(sources, JITTER_KEYS);
     if (jitterField.found) {
       const jitter = sanitizeNonNegativeFiniteNumber(jitterField.value);
       if (jitter !== null) {
@@ -258,12 +486,7 @@ export function createWorkerTelemetryRouter({
     }
 
     // 4. VRAM budget utilization ([0, 1]).
-    const vramField = pickFirstDefinedField(sources, [
-      'vramBudgetUtilization',
-      'vram_budget_utilization',
-      'vramUtilization',
-      'vram_utilization',
-    ]);
+    const vramField = pickFirstDefinedField(sources, VRAM_UTIL_KEYS);
     if (vramField.found) {
       const util = sanitizeUnitInterval(vramField.value);
       if (util !== null) {
@@ -273,11 +496,8 @@ export function createWorkerTelemetryRouter({
         updated = true;
       }
     } else {
-      const vramUsedField = pickFirstDefinedField(sources, ['vramUsedBytes', 'vram_used_bytes']);
-      const vramBudgetField = pickFirstDefinedField(sources, [
-        'vramBudgetBytes',
-        'vram_budget_bytes',
-      ]);
+      const vramUsedField = pickFirstDefinedField(sources, VRAM_USED_KEYS);
+      const vramBudgetField = pickFirstDefinedField(sources, VRAM_BUDGET_KEYS);
       if (vramUsedField.found && vramBudgetField.found) {
         const used = sanitizeNonNegativeFiniteNumber(vramUsedField.value);
         const budget = sanitizeNonNegativeFiniteNumber(vramBudgetField.value);
@@ -294,12 +514,7 @@ export function createWorkerTelemetryRouter({
     }
 
     // 5. Bind-group cache hit rate ([0, 1]).
-    const bgHitField = pickFirstDefinedField(sources, [
-      'bindGroupHitRate',
-      'bind_group_hit_rate',
-      'bindGroupCacheHitRate',
-      'bind_group_cache_hit_rate',
-    ]);
+    const bgHitField = pickFirstDefinedField(sources, BG_HIT_RATE_KEYS);
     if (bgHitField.found) {
       const hitRate = sanitizeUnitInterval(bgHitField.value);
       if (hitRate !== null) {
@@ -309,8 +524,8 @@ export function createWorkerTelemetryRouter({
         updated = true;
       }
     } else {
-      const bgHitsField = pickFirstDefinedField(sources, ['bindGroupCacheHits']);
-      const bgMissesField = pickFirstDefinedField(sources, ['bindGroupCacheMisses']);
+      const bgHitsField = pickFirstDefinedField(sources, BG_HITS_KEYS);
+      const bgMissesField = pickFirstDefinedField(sources, BG_MISSES_KEYS);
       if (bgHitsField.found && bgMissesField.found) {
         const hits = sanitizeNonNegativeFiniteNumber(bgHitsField.value);
         const misses = sanitizeNonNegativeFiniteNumber(bgMissesField.value);
@@ -327,28 +542,10 @@ export function createWorkerTelemetryRouter({
     }
 
     // 6. JS heap memory stats (explicit payload or performance.memory fallback).
-    const heapUsedMbField = pickFirstDefinedField(sources, [
-      'jsHeapUsedMb',
-      'js_heap_used_mb',
-      'heapUsedMb',
-      'heap_used_mb',
-    ]);
-    const heapTotalMbField = pickFirstDefinedField(sources, [
-      'jsHeapTotalMb',
-      'js_heap_total_mb',
-      'heapTotalMb',
-      'heap_total_mb',
-    ]);
-    const heapUsedBytesField = pickFirstDefinedField(sources, [
-      'usedJSHeapSize',
-      'jsHeapUsedBytes',
-      'js_heap_used_bytes',
-    ]);
-    const heapTotalBytesField = pickFirstDefinedField(sources, [
-      'totalJSHeapSize',
-      'jsHeapTotalBytes',
-      'js_heap_total_bytes',
-    ]);
+    const heapUsedMbField = pickFirstDefinedField(sources, HEAP_USED_MB_KEYS);
+    const heapTotalMbField = pickFirstDefinedField(sources, HEAP_TOTAL_MB_KEYS);
+    const heapUsedBytesField = pickFirstDefinedField(sources, HEAP_USED_BYTES_KEYS);
+    const heapTotalBytesField = pickFirstDefinedField(sources, HEAP_TOTAL_BYTES_KEYS);
 
     let sawExplicitMemory = false;
     if (heapUsedMbField.found) {
@@ -430,36 +627,17 @@ export function createWorkerTelemetryRouter({
     }
 
     // 7. HTTPFS I/O mailbox lane count (W260/W294).
-    const mailboxKeys = allowLanesAlias
-      ? [
-          'mailboxLanes',
-          'mailbox_lanes',
-          'ioMailboxLanes',
-          'io_mailbox_lanes',
-          'httpfsMailboxLanes',
-          'httpfs_mailbox_lanes',
-          'lanes',
-        ]
-      : [
-          'mailboxLanes',
-          'mailbox_lanes',
-          'ioMailboxLanes',
-          'io_mailbox_lanes',
-          'httpfsMailboxLanes',
-          'httpfs_mailbox_lanes',
-        ];
+    const mailboxKeys = allowLanesAlias ? MAILBOX_LANES_WITH_ALIAS_KEYS : MAILBOX_LANES_KEYS;
     let mailboxField = pickFirstDefinedField(sources, mailboxKeys);
     if (!mailboxField.found && !allowLanesAlias) {
-      const ioOnlySources = collectPlainSources([
-        data.ioStats,
-        data.httpfsStats,
-        data.mailboxStats,
-        data.mailbox,
-      ]);
+      const ioOnlySources = fillPlainSources(data, IO_ONLY_SUBSOURCE_PROPS, ioOnlySourcesScratch, false);
       if (ioOnlySources.length > 0) {
-        mailboxField = pickFirstDefinedField(ioOnlySources, ['lanes']);
+        mailboxField = pickFirstDefinedField(ioOnlySources, LANES_ONLY_KEYS);
       }
+      ioOnlySourcesScratch.length = 0;
     }
+    perfSourcesScratch.length = 0;
+
     if (mailboxField.found) {
       const lanes = sanitizePositiveInt(mailboxField.value);
       if (lanes !== null) {
@@ -474,106 +652,112 @@ export function createWorkerTelemetryRouter({
     // 8. Forward cleanly to HudController (W289) with defensive feature checks.
     if (updated && notifyHud) {
       const hudTargets = resolveHudTargets();
-      const frameBudgetPayload = {};
-      if (perfTelemetry.fps30ComplianceRate !== null) {
-        frameBudgetPayload.fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
-      }
-      if (perfTelemetry.dominantBottleneck !== null) {
-        frameBudgetPayload.dominantBottleneck = perfTelemetry.dominantBottleneck;
-      }
-
-      const memoryPayload = {};
-      if (perfTelemetry.jsHeapUsedMb !== null) {
-        memoryPayload.jsHeapUsedMb = perfTelemetry.jsHeapUsedMb;
-      }
-      if (perfTelemetry.jsHeapTotalMb !== null) {
-        memoryPayload.jsHeapTotalMb = perfTelemetry.jsHeapTotalMb;
-      }
-
-      const perfPayload = {};
-      if (perfTelemetry.fps30ComplianceRate !== null) {
-        perfPayload.fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
-      }
-      if (perfTelemetry.dominantBottleneck !== null) {
-        perfPayload.dominantBottleneck = perfTelemetry.dominantBottleneck;
-      }
-      if (perfTelemetry.frameJitterMs !== null) {
-        perfPayload.frameJitterMs = perfTelemetry.frameJitterMs;
-      }
-      if (perfTelemetry.jsHeapUsedMb !== null) {
-        perfPayload.jsHeapUsedMb = perfTelemetry.jsHeapUsedMb;
-      }
-      if (perfTelemetry.jsHeapTotalMb !== null) {
-        perfPayload.jsHeapTotalMb = perfTelemetry.jsHeapTotalMb;
-      }
-      if (perfTelemetry.vramBudgetUtilization !== null) {
-        perfPayload.vramBudgetUtilization = perfTelemetry.vramBudgetUtilization;
-      }
-      if (perfTelemetry.bindGroupHitRate !== null) {
-        perfPayload.bindGroupHitRate = perfTelemetry.bindGroupHitRate;
-      }
-      if (perfTelemetry.mailboxLanes !== null) {
-        perfPayload.mailboxLanes = perfTelemetry.mailboxLanes;
-      }
-      if (perfSnap && perfSnap.frames && typeof perfSnap.frames === 'object') {
-        if (
-          typeof perfSnap.frames.fps === 'number' &&
-          Number.isFinite(perfSnap.frames.fps) &&
-          perfSnap.frames.fps > 0
-        ) {
-          perfPayload.fps = perfSnap.frames.fps;
-        }
-        if (
-          typeof perfSnap.frames.onePercentLowFps === 'number' &&
-          Number.isFinite(perfSnap.frames.onePercentLowFps) &&
-          perfSnap.frames.onePercentLowFps > 0
-        ) {
-          perfPayload.onePercentLowFps = perfSnap.frames.onePercentLowFps;
-        }
-        if (
-          typeof perfSnap.frames.p99FrameMs === 'number' &&
-          Number.isFinite(perfSnap.frames.p99FrameMs) &&
-          perfSnap.frames.p99FrameMs > 0
-        ) {
-          perfPayload.p99FrameMs = perfSnap.frames.p99FrameMs;
-        }
-      }
-
-      for (let i = 0; i < hudTargets.length; i += 1) {
-        const target = hudTargets[i];
-        if (!target || typeof target !== 'object') {
-          continue;
-        }
-        if (frameBudgetUpdated && typeof target.setFrameBudgetStats === 'function') {
-          try {
-            target.setFrameBudgetStats(frameBudgetPayload);
-          } catch {
-            // Optional HUD hooks must never interrupt telemetry.
+      if (hudTargets.length > 0) {
+        const frameBudgetPayload = frameBudgetUpdated ? {} : null;
+        if (frameBudgetPayload) {
+          if (perfTelemetry.fps30ComplianceRate !== null) {
+            frameBudgetPayload.fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
+          }
+          if (perfTelemetry.dominantBottleneck !== null) {
+            frameBudgetPayload.dominantBottleneck = perfTelemetry.dominantBottleneck;
           }
         }
-        if (memoryUpdated && typeof target.setMemoryStats === 'function') {
-          try {
-            target.setMemoryStats(memoryPayload);
-          } catch {
-            // Optional HUD hooks must never interrupt telemetry.
+
+        const memoryPayload = memoryUpdated ? {} : null;
+        if (memoryPayload) {
+          if (perfTelemetry.jsHeapUsedMb !== null) {
+            memoryPayload.jsHeapUsedMb = perfTelemetry.jsHeapUsedMb;
+          }
+          if (perfTelemetry.jsHeapTotalMb !== null) {
+            memoryPayload.jsHeapTotalMb = perfTelemetry.jsHeapTotalMb;
           }
         }
-        if (
-          mailboxUpdated &&
-          perfTelemetry.mailboxLanes !== null &&
-          typeof target.setIoMailboxLanes === 'function'
-        ) {
-          try {
-            target.setIoMailboxLanes(perfTelemetry.mailboxLanes);
-          } catch {
-            // Optional HUD hooks must never interrupt telemetry.
+
+        const perfPayload = {};
+        if (perfTelemetry.fps30ComplianceRate !== null) {
+          perfPayload.fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
+        }
+        if (perfTelemetry.dominantBottleneck !== null) {
+          perfPayload.dominantBottleneck = perfTelemetry.dominantBottleneck;
+        }
+        if (perfTelemetry.frameJitterMs !== null) {
+          perfPayload.frameJitterMs = perfTelemetry.frameJitterMs;
+        }
+        if (perfTelemetry.jsHeapUsedMb !== null) {
+          perfPayload.jsHeapUsedMb = perfTelemetry.jsHeapUsedMb;
+        }
+        if (perfTelemetry.jsHeapTotalMb !== null) {
+          perfPayload.jsHeapTotalMb = perfTelemetry.jsHeapTotalMb;
+        }
+        if (perfTelemetry.vramBudgetUtilization !== null) {
+          perfPayload.vramBudgetUtilization = perfTelemetry.vramBudgetUtilization;
+        }
+        if (perfTelemetry.bindGroupHitRate !== null) {
+          perfPayload.bindGroupHitRate = perfTelemetry.bindGroupHitRate;
+        }
+        if (perfTelemetry.mailboxLanes !== null) {
+          perfPayload.mailboxLanes = perfTelemetry.mailboxLanes;
+        }
+        if (perfSnap && perfSnap.frames && typeof perfSnap.frames === 'object') {
+          if (
+            typeof perfSnap.frames.fps === 'number' &&
+            Number.isFinite(perfSnap.frames.fps) &&
+            perfSnap.frames.fps > 0
+          ) {
+            perfPayload.fps = perfSnap.frames.fps;
+          }
+          if (
+            typeof perfSnap.frames.onePercentLowFps === 'number' &&
+            Number.isFinite(perfSnap.frames.onePercentLowFps) &&
+            perfSnap.frames.onePercentLowFps > 0
+          ) {
+            perfPayload.onePercentLowFps = perfSnap.frames.onePercentLowFps;
+          }
+          if (
+            typeof perfSnap.frames.p99FrameMs === 'number' &&
+            Number.isFinite(perfSnap.frames.p99FrameMs) &&
+            perfSnap.frames.p99FrameMs > 0
+          ) {
+            perfPayload.p99FrameMs = perfSnap.frames.p99FrameMs;
           }
         }
-        if (typeof target.updatePerfStats === 'function') {
-          try {
-            target.updatePerfStats(perfPayload);
-          } catch {
-            // Optional HUD hooks must never interrupt telemetry.
+
+        for (let i = 0; i < hudTargets.length; i += 1) {
+          const target = hudTargets[i];
+          if (!target || typeof target !== 'object') {
+            continue;
+          }
+          if (frameBudgetUpdated && typeof target.setFrameBudgetStats === 'function') {
+            try {
+              target.setFrameBudgetStats(frameBudgetPayload);
+            } catch {
+              // Optional HUD hooks must never interrupt telemetry.
+            }
+          }
+          if (memoryUpdated && typeof target.setMemoryStats === 'function') {
+            try {
+              target.setMemoryStats(memoryPayload);
+            } catch {
+              // Optional HUD hooks must never interrupt telemetry.
+            }
+          }
+          if (
+            mailboxUpdated &&
+            perfTelemetry.mailboxLanes !== null &&
+            typeof target.setIoMailboxLanes === 'function'
+          ) {
+            try {
+              target.setIoMailboxLanes(perfTelemetry.mailboxLanes);
+            } catch {
+              // Optional HUD hooks must never interrupt telemetry.
+            }
+          }
+          if (typeof target.updatePerfStats === 'function') {
+            try {
+              target.updatePerfStats(perfPayload);
+            } catch {
+              // Optional HUD hooks must never interrupt telemetry.
+            }
           }
         }
       }
@@ -592,37 +776,17 @@ export function createWorkerTelemetryRouter({
       return false;
     }
     const audioRingTelemetry = state.audioRingTelemetry;
-    const sources = collectPlainSources([
+    const sources = fillPlainSources(
       data,
-      data.stats,
-      data.audioStats,
-      data.audio,
-      data.audioRing,
-      data.audioRingTelemetry,
-      data.metrics,
-    ]);
+      AUDIO_RING_SUBSOURCE_PROPS,
+      audioRingSourcesScratch,
+      true
+    );
     let updated = false;
 
     const attachedKeys = allowGenericAttached
-      ? [
-          'audioRingAttached',
-          'audio_ring_attached',
-          'guestRingAttached',
-          'guest_ring_attached',
-          'pcmRingAttached',
-          'pcm_ring_attached',
-          'ringAttached',
-          'attached',
-        ]
-      : [
-          'audioRingAttached',
-          'audio_ring_attached',
-          'guestRingAttached',
-          'guest_ring_attached',
-          'pcmRingAttached',
-          'pcm_ring_attached',
-          'ringAttached',
-        ];
+      ? AUDIO_RING_ATTACHED_WITH_GENERIC_KEYS
+      : AUDIO_RING_ATTACHED_KEYS;
     const attachedField = pickFirstDefinedField(sources, attachedKeys);
     let sawAttached = null;
     if (attachedField.found) {
@@ -637,11 +801,7 @@ export function createWorkerTelemetryRouter({
       }
     }
 
-    const reasonField = pickFirstDefinedField(sources, [
-      'audioRingLastReason',
-      'audio_ring_last_reason',
-      'statusReason',
-    ]);
+    const reasonField = pickFirstDefinedField(sources, AUDIO_RING_REASON_KEYS);
     let sawReason = null;
     if (reasonField.found && typeof reasonField.value === 'string') {
       const cleanReason = sanitizeDiagnosticText(reasonField.value, 64);
@@ -652,16 +812,9 @@ export function createWorkerTelemetryRouter({
       }
     }
 
-    const attemptsField = pickFirstDefinedField(sources, [
-      'audioRingAttachAttempts',
-      'audio_ring_attach_attempts',
-      'attachAttempts',
-      'attach_attempts',
-    ]);
-    const retryField = pickFirstDefinedField(sources, [
-      'audioRingRetryCount',
-      'audio_ring_retry_count',
-    ]);
+    const attemptsField = pickFirstDefinedField(sources, AUDIO_RING_ATTEMPTS_KEYS);
+    const retryField = pickFirstDefinedField(sources, AUDIO_RING_RETRY_KEYS);
+    audioRingSourcesScratch.length = 0;
 
     if (attemptsField.found) {
       const parsedAttempts = toNonNegativeInt(attemptsField.value, null);
@@ -697,41 +850,32 @@ export function createWorkerTelemetryRouter({
       return false;
     }
     const audioTelemetry = state.audioTelemetry;
-    const sources = collectPlainSources([data, data.stats, data.audioStats, data.audio]);
+    const sources = fillPlainSources(
+      data,
+      AUDIO_STATS_SUBSOURCE_PROPS,
+      audioStatsSourcesScratch,
+      true
+    );
     audioTelemetry.hasReceivedStats = true;
     ingestAudioRingTelemetry(data, { allowGenericAttached: false });
 
-    const outputStateField = pickFirstDefinedField(sources, [
-      'outputState',
-      'state',
-      'audioState',
-      'contextState',
-    ]);
+    const outputStateField = pickFirstDefinedField(sources, AUDIO_OUTPUT_STATE_KEYS);
     if (outputStateField.found) {
       audioTelemetry.outputState = normalizeAudioOutputState(outputStateField.value);
     }
 
-    const framesDrainedField = pickFirstDefinedField(sources, [
-      'framesDrained',
-      'drainedFrames',
-      'totalPulledFrames',
-      'pulledFrames',
-    ]);
+    const framesDrainedField = pickFirstDefinedField(sources, AUDIO_FRAMES_DRAINED_KEYS);
     if (framesDrainedField.found) {
       audioTelemetry.framesDrained = toSafeNonNegativeInt(framesDrainedField.value, 0);
     }
 
-    const underrunsField = pickFirstDefinedField(sources, ['underruns', 'underrunCount']);
+    const underrunsField = pickFirstDefinedField(sources, AUDIO_UNDERRUNS_KEYS);
     if (underrunsField.found) {
       audioTelemetry.underruns = toSafeNonNegativeInt(underrunsField.value, 0);
     }
 
-    const overrunsField = pickFirstDefinedField(sources, [
-      'overruns',
-      'overrunCount',
-      'overflows',
-      'overflowCount',
-    ]);
+    const overrunsField = pickFirstDefinedField(sources, AUDIO_OVERRUNS_KEYS);
+    audioStatsSourcesScratch.length = 0;
     if (overrunsField.found) {
       audioTelemetry.overruns = toSafeNonNegativeInt(overrunsField.value, 0);
     }
@@ -745,21 +889,13 @@ export function createWorkerTelemetryRouter({
     });
 
     if (state.session) {
-      invokeFirstHook(
-        state.session,
-        ['updateAudioStats', 'setAudioStats', 'onAudioStats', 'recordAudioStats'],
-        audioStatsPayload
-      );
+      invokeFirstHook(state.session, SESSION_AUDIO_HOOKS, audioStatsPayload);
     }
 
     const hudTargets = resolveHudTargets();
     for (let i = 0; i < hudTargets.length; i += 1) {
       const target = hudTargets[i];
-      const handled = invokeFirstHook(
-        target,
-        ['updateAudioStats', 'setAudioStats', 'onAudioStats', 'recordAudioStats', 'updateStats'],
-        audioStatsPayload
-      );
+      const handled = invokeFirstHook(target, HUD_AUDIO_HOOKS, audioStatsPayload);
       if (!handled && target === hud && typeof target.updateMetrics === 'function') {
         try {
           target.updateMetrics({
@@ -825,27 +961,10 @@ export function createWorkerTelemetryRouter({
       return false;
     }
     const loaderTelemetry = state.loaderTelemetry;
-    const sources = collectPlainSources([
-      data,
-      data.metrics,
-      data.stats,
-      data.pthread,
-      data.pthreads,
-      data.pthreadStats,
-      data.manifest,
-      data.programManifest,
-      data.bootManifest,
-      data.status,
-      data.serverStatus,
-    ]);
+    const sources = fillPlainSources(data, LOADER_SUBSOURCE_PROPS, loaderSourcesScratch, true);
     let updated = false;
 
-    const dispatchField = pickFirstDefinedField(sources, [
-      'indirectDispatch',
-      'indirect_dispatch',
-      'dispatchMode',
-      'indirectDispatchMode',
-    ]);
+    const dispatchField = pickFirstDefinedField(sources, INDIRECT_DISPATCH_KEYS);
     if (dispatchField.found) {
       loaderTelemetry.indirectDispatch = normalizeIndirectDispatch(dispatchField.value);
       updated = true;
@@ -854,47 +973,29 @@ export function createWorkerTelemetryRouter({
       typeof data.label === 'string' &&
       loaderTelemetry.indirectDispatch === 'unknown'
     ) {
-      const m = /\bindirect[_ -]?dispatch\s*[:=]\s*(shard|table)\b/i.exec(data.label);
+      const m = INDIRECT_DISPATCH_LABEL_RE.exec(data.label);
       if (m) {
         loaderTelemetry.indirectDispatch = normalizeIndirectDispatch(m[1]);
         updated = true;
-      } else if (/\bshard[_ -]?dispatch\b/i.test(data.label)) {
+      } else if (SHARD_DISPATCH_LABEL_RE.test(data.label)) {
         loaderTelemetry.indirectDispatch = 'shard';
         updated = true;
       }
     }
 
-    const spawnedField = pickFirstDefinedField(sources, [
-      'pthreadSpawnedCount',
-      'pthreadSpawned',
-      'spawnedCount',
-      'spawned',
-      'totalSpawned',
-    ]);
+    const spawnedField = pickFirstDefinedField(sources, PTHREAD_SPAWNED_KEYS);
     if (spawnedField.found) {
       loaderTelemetry.pthreadSpawnedCount = toSafeNonNegativeInt(spawnedField.value, 0);
       updated = true;
     }
 
-    const activeField = pickFirstDefinedField(sources, [
-      'pthreadActiveCount',
-      'pthreadActive',
-      'activeCount',
-      'active',
-      'liveCount',
-    ]);
+    const activeField = pickFirstDefinedField(sources, PTHREAD_ACTIVE_KEYS);
     if (activeField.found) {
       loaderTelemetry.pthreadActiveCount = toSafeNonNegativeInt(activeField.value, 0);
       updated = true;
     }
 
-    const peakField = pickFirstDefinedField(sources, [
-      'pthreadPeakCount',
-      'pthreadPeak',
-      'peakCount',
-      'peak',
-      'maxActiveCount',
-    ]);
+    const peakField = pickFirstDefinedField(sources, PTHREAD_PEAK_KEYS);
     if (peakField.found) {
       loaderTelemetry.pthreadPeakCount = toSafeNonNegativeInt(peakField.value, 0);
       if (loaderTelemetry.pthreadActiveCount > loaderTelemetry.pthreadPeakCount) {
@@ -908,19 +1009,14 @@ export function createWorkerTelemetryRouter({
       );
     }
 
-    const queueDepthField = pickFirstDefinedField(sources, [
-      'pthreadLoadQueueDepth',
-      'loadQueueDepth',
-      'pthreadQueueDepth',
-      'queueDepth',
-      'pendingLoadCount',
-    ]);
+    const queueDepthField = pickFirstDefinedField(sources, PTHREAD_QUEUE_DEPTH_KEYS);
     if (queueDepthField.found) {
       loaderTelemetry.pthreadLoadQueueDepth = toSafeNonNegativeInt(queueDepthField.value, 0);
       updated = true;
     }
 
-    const preferredPackField = pickFirstDefinedField(sources, ['preferredShaderPackUrl']);
+    const preferredPackField = pickFirstDefinedField(sources, PREFERRED_SHADER_PACK_KEYS);
+    loaderSourcesScratch.length = 0;
     if (preferredPackField.found) {
       const cleanUrl = sanitizeTelemetryUrl(preferredPackField.value);
       if (cleanUrl) {
@@ -941,28 +1037,12 @@ export function createWorkerTelemetryRouter({
       });
 
       if (state.session) {
-        invokeFirstHook(
-          state.session,
-          ['updateLoaderStats', 'updatePthreadStats', 'setPthreadStats', 'onPthreadStats'],
-          loaderStatsPayload
-        );
+        invokeFirstHook(state.session, SESSION_LOADER_HOOKS, loaderStatsPayload);
       }
 
       const hudTargets = resolveHudTargets();
       for (let i = 0; i < hudTargets.length; i += 1) {
-        invokeFirstHook(
-          hudTargets[i],
-          [
-            'updateLoaderStats',
-            'updatePthreadStats',
-            'setPthreadStats',
-            'onPthreadStats',
-            'updateRuntimeStats',
-            'updateBootTelemetry',
-            'updateStats',
-          ],
-          loaderStatsPayload
-        );
+        invokeFirstHook(hudTargets[i], HUD_LOADER_HOOKS, loaderStatsPayload);
       }
     }
 
@@ -1009,14 +1089,10 @@ export function createWorkerTelemetryRouter({
       if (!summary || typeof summary !== 'object') {
         return;
       }
-      const pairs = [
-        ['START_SCREEN', summary.bootToStartScreenMs],
-        ['INTRO_VIDEO', summary.bootToIntroVideoMs],
-        ['MAIN_MENU', summary.bootToMainMenuMs],
-        ['IN_GAME', summary.bootToInGameMs],
-      ];
-      for (let i = 0; i < pairs.length; i += 1) {
-        const [name, ms] = pairs[i];
+      for (let i = 0; i < FAST_BOOT_SUMMARY_FIELDS.length; i += 1) {
+        const entry = FAST_BOOT_SUMMARY_FIELDS[i];
+        const name = entry[0];
+        const ms = summary[entry[1]];
         if (typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
           const wasUnset = state.fastBootMilestones[name] === null;
           state.fastBootMilestones[name] = ms;
@@ -1127,7 +1203,11 @@ export function createWorkerTelemetryRouter({
   }
 
   function ingestAudioRingLogLine(text) {
-    if (typeof text !== 'string' || text.length === 0) {
+    if (
+      typeof text !== 'string' ||
+      text.length === 0 ||
+      (text.indexOf('=') === -1 && text.indexOf(':') === -1)
+    ) {
       return false;
     }
     const match = AUDIO_RING_ATTACHED_LOG_RE.exec(text);
@@ -1167,6 +1247,16 @@ export function createWorkerTelemetryRouter({
     return true;
   }
 
+  function recordDetectedFastBootMilestones(detectedFastBootMilestones) {
+    syncFastBootMilestonesFromTracer();
+    for (let i = 0; i < detectedFastBootMilestones.length; i += 1) {
+      const milestone = detectedFastBootMilestones[i];
+      if (state.fastBootMilestones[milestone] === null) {
+        recordFastBootMilestone(milestone, { source: 'boot_log' });
+      }
+    }
+  }
+
   function feedBootLog(line) {
     if (state.destroyed) {
       return;
@@ -1180,20 +1270,10 @@ export function createWorkerTelemetryRouter({
       actions.recordGpuAdapter(extractedAdapter);
     }
     const logIndicatesVisibleFrame =
-      Boolean(text) &&
+      text.length >= 19 &&
       FIRST_VISIBLE_FRAME_LOG_RE.test(text) &&
       !VISIBLE_FRAME_LOG_FAILURE_RE.test(text);
     const detectedFastBootMilestones = text ? detectFastBootMilestonesFromLog(text) : [];
-
-    const recordDetectedFastBootMilestones = () => {
-      syncFastBootMilestonesFromTracer();
-      for (let i = 0; i < detectedFastBootMilestones.length; i += 1) {
-        const milestone = detectedFastBootMilestones[i];
-        if (state.fastBootMilestones[milestone] === null) {
-          recordFastBootMilestone(milestone, { source: 'boot_log' });
-        }
-      }
-    };
 
     const bootOrchestrator = state.bootOrchestrator;
     if (bootOrchestrator && typeof bootOrchestrator.feedRuntimeLog === 'function') {
@@ -1202,7 +1282,7 @@ export function createWorkerTelemetryRouter({
         if (logIndicatesVisibleFrame) {
           actions.notifyFirstVisibleFrame({ source: 'boot_log' });
         }
-        recordDetectedFastBootMilestones();
+        recordDetectedFastBootMilestones(detectedFastBootMilestones);
         return;
       } catch {
         // Fall back to direct tracer update.
@@ -1233,7 +1313,7 @@ export function createWorkerTelemetryRouter({
         ) {
           actions.notifyFirstVisibleFrame({ source: 'boot_log' });
         }
-        recordDetectedFastBootMilestones();
+        recordDetectedFastBootMilestones(detectedFastBootMilestones);
       } catch {
         // Tracer errors must never interrupt runtime logs.
       }
@@ -1241,7 +1321,7 @@ export function createWorkerTelemetryRouter({
       if (logIndicatesVisibleFrame) {
         actions.notifyFirstVisibleFrame({ source: 'boot_log' });
       }
-      recordDetectedFastBootMilestones();
+      recordDetectedFastBootMilestones(detectedFastBootMilestones);
     }
   }
 
@@ -1397,11 +1477,7 @@ export function createWorkerTelemetryRouter({
         framesPresented: state.wgpuFramesPresented,
         detailedFrameRecorded: Boolean(perfRes && perfRes.recordedDetailedFrame),
       });
-      const realPackField = pickFirstDefinedField([data], [
-        'realPackDrawCount',
-        'real_pack_draw_count',
-        'realPackDraws',
-      ]);
+      const realPackField = pickRealPackDrawsFromSingle(data);
       if (realPackField.found) {
         state.gpuTelemetry.realPackDrawCount = Math.max(
           state.gpuTelemetry.realPackDrawCount,
@@ -1449,11 +1525,7 @@ export function createWorkerTelemetryRouter({
         state.wgpuFramesPresented
       );
       actions.recordRealWasmPerfUpdate(data, { framesPresented: state.wgpuFramesPresented });
-      const realPackField = pickFirstDefinedField([data], [
-        'realPackDrawCount',
-        'real_pack_draw_count',
-        'realPackDraws',
-      ]);
+      const realPackField = pickRealPackDrawsFromSingle(data);
       if (realPackField.found) {
         state.gpuTelemetry.realPackDrawCount = Math.max(
           state.gpuTelemetry.realPackDrawCount,
@@ -1485,11 +1557,7 @@ export function createWorkerTelemetryRouter({
       actions.recordRealWasmPerfUpdate(data, {
         framesPresented: state.wgpuFramesPresented > 0 ? state.wgpuFramesPresented : null,
       });
-      const realPackField = pickFirstDefinedField([data], [
-        'realPackDrawCount',
-        'real_pack_draw_count',
-        'realPackDraws',
-      ]);
+      const realPackField = pickRealPackDrawsFromSingle(data);
       if (realPackField.found) {
         state.gpuTelemetry.realPackDrawCount = Math.max(
           state.gpuTelemetry.realPackDrawCount,
@@ -1629,6 +1697,21 @@ export function createWorkerTelemetryRouter({
     return false;
   }
 
+  function reset() {
+    lastJsHeapSampleAtMs = -Infinity;
+    jsHeapNotifiedToHud = false;
+    lastFramePresentedForwardAtMs = -Infinity;
+    lastFramePresentedForwardedDraws = -1;
+    lastFramePresentedForwardedErrors = -1;
+    lastFramePresentedForwardedVisible = false;
+    perfSourcesScratch.length = 0;
+    ioOnlySourcesScratch.length = 0;
+    audioRingSourcesScratch.length = 0;
+    audioStatsSourcesScratch.length = 0;
+    loaderSourcesScratch.length = 0;
+    singleSourceScratch[0] = null;
+  }
+
   return {
     ingestPerfAndIoTelemetry,
     ingestAudioRingTelemetry,
@@ -1642,5 +1725,7 @@ export function createWorkerTelemetryRouter({
     recordFastBootMilestone,
     ingestAudioRingLogLine,
     feedBootLog,
+    reset,
+    destroy: reset,
   };
 }

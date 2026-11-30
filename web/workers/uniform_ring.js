@@ -756,6 +756,15 @@
         reclaimedPages: 0,
         reclaimedBytes: 0,
       };
+      this._tmpBeginFrameResult = {
+        frameIndex: 0,
+        slotIndex: 0,
+        partitionIndex: 0,
+        buffer: null,
+        byteSize: 0,
+        generation: 0,
+        framesInFlight: 0,
+      };
       this._singleDynamicOffset = new Uint32Array(1);
       this._slots = [];
       this._destroyed = false;
@@ -824,6 +833,9 @@
           cachedFlushView: null,
           cachedFlushStart: -1,
           cachedFlushEnd: -1,
+          cachedFlushView2: null,
+          cachedFlushStart2: -1,
+          cachedFlushEnd2: -1,
           generation: 1,
           used: false,
           inFlight: false,
@@ -900,6 +912,9 @@
       slot.cachedFlushView = null;
       slot.cachedFlushStart = -1;
       slot.cachedFlushEnd = -1;
+      slot.cachedFlushView2 = null;
+      slot.cachedFlushStart2 = -1;
+      slot.cachedFlushEnd2 = -1;
       if (buffer && (buffer.byteLength & 3) === 0) {
         slot.shadowU32 = new Uint32Array(
           buffer.buffer,
@@ -944,7 +959,18 @@
       ) {
         return slot.cachedFlushView;
       }
+      if (
+        slot.cachedFlushView2 !== null &&
+        slot.cachedFlushStart2 === start &&
+        slot.cachedFlushEnd2 === end &&
+        slot.cachedFlushView2.buffer === shadow.buffer
+      ) {
+        return slot.cachedFlushView2;
+      }
       const view = shadow.subarray(start, end);
+      slot.cachedFlushView2 = slot.cachedFlushView;
+      slot.cachedFlushStart2 = slot.cachedFlushStart;
+      slot.cachedFlushEnd2 = slot.cachedFlushEnd;
       slot.cachedFlushView = view;
       slot.cachedFlushStart = start;
       slot.cachedFlushEnd = end;
@@ -996,7 +1022,7 @@
         slot.lastFrameIndex = 0;
         this._frameEnded = false;
       } else if (this._frameEnded) {
-        this.beginFrame(this._frameIndex + 1);
+        this.beginFrame(this._frameIndex + 1, this._tmpBeginFrameResult);
       }
     }
 
@@ -1182,6 +1208,9 @@
           chunk.shadowU32 = null;
           chunk.shadowI32 = null;
           chunk.shadowF32 = null;
+          chunk.cachedFlushView = null;
+          chunk.cachedFlushStart = -1;
+          chunk.cachedFlushEnd = -1;
         }
         slot.overflowChunks.length = 0;
       }
@@ -1466,11 +1495,11 @@
           : null;
       let createdNewPage = false;
 
-      if (!chunk || alignUp(chunk.cursor, this.alignment) + alignedSize > chunk.byteSize) {
+      let dynamicOffset = chunk ? this._alignToRingFast(chunk.cursor) : 0;
+      if (!chunk || dynamicOffset + alignedSize > chunk.byteSize) {
         const chunkIndex = slot.overflowChunks.length;
-        const desiredPageSize = alignUp(
-          Math.max(alignedSize, this._capacity),
-          this.alignment
+        const desiredPageSize = this._alignToRingFast(
+          Math.max(alignedSize, this._capacity)
         );
         let chunkByteSize = desiredPageSize;
         if (this.maxRingBytes !== null) {
@@ -1508,6 +1537,9 @@
           shadowF32: aligned4Shadow
             ? new Float32Array(chunkShadow.buffer, chunkShadow.byteOffset, chunkByteSize >>> 2)
             : null,
+          cachedFlushView: null,
+          cachedFlushStart: -1,
+          cachedFlushEnd: -1,
           dirtyRanges: [],
           cursor: 0,
           flushedCursor: 0,
@@ -1522,9 +1554,9 @@
         this._spillRolloverCount += 1;
         this._updateMaxSlicesPerFrame(slot);
         createdNewPage = true;
+        dynamicOffset = 0;
       }
 
-      const dynamicOffset = alignUp(chunk.cursor, this.alignment);
       const out = this._tmpOverflowAlloc;
       out.chunk = chunk;
       out.dynamicOffset = dynamicOffset;
@@ -1541,7 +1573,7 @@
       // Zero-allocation fast path for internal regular ArrayBuffer 4-byte-aligned shadow slices.
       if (
         data instanceof Uint8Array &&
-        !isSharedArrayBuffer(data.buffer) &&
+        data.buffer instanceof ArrayBuffer &&
         (data.byteOffset & 3) === 0 &&
         (data.byteLength & 3) === 0
       ) {
@@ -2179,7 +2211,7 @@
       this._recordFramePeak();
 
       if (this.immediateFlush && this._batchDepth === 0 && !deferImmediateFlush) {
-        this._flushDirtyInternal();
+        this._flushDirtyInternal(this._tmpFlushResult);
       }
 
       if (out) {
@@ -2573,7 +2605,13 @@
       const requiredOffsetAlign = allowSubAlignment
         ? WEBGPU_BUFFER_COPY_ALIGNMENT
         : this.alignment;
-      if (offset % requiredOffsetAlign !== 0) {
+      const offsetMisaligned =
+        allowSubAlignment
+          ? (offset <= 0x7fffffff ? (offset & 3) !== 0 : offset % 4 !== 0)
+          : this._alignmentMask >= 0 && offset <= 0x7fffffff
+            ? (offset & this._alignmentMask) !== 0
+            : offset % requiredOffsetAlign !== 0;
+      if (offsetMisaligned) {
         this._alignmentViolationsRejected += 1;
         throw new RangeError(
           `writeStaged offset (${offset}) must be aligned to ${requiredOffsetAlign} bytes`
@@ -2621,17 +2659,17 @@
         );
       }
 
-      const paddedSize = Math.max(
-        this.minUniformBindingSize,
-        alignUp(size, WEBGPU_BUFFER_COPY_ALIGNMENT)
-      );
+      const sizeAligned4 =
+        size <= 0x7ffffffc ? (size + 3) & ~3 : alignUp(size, WEBGPU_BUFFER_COPY_ALIGNMENT);
+      const paddedSize =
+        sizeAligned4 > this.minUniformBindingSize ? sizeAligned4 : this.minUniformBindingSize;
       if (paddedSize > this.maxBindingSize) {
         throw new RangeError(
           `writeStaged padded size (${paddedSize} bytes) exceeds maxBindingSize (${this.maxBindingSize} bytes)`
         );
       }
 
-      const alignedSize = alignUp(paddedSize, this.alignment);
+      const alignedSize = this._alignToRingFast(paddedSize);
       const writeSpan = allowSubAlignment ? paddedSize : alignedSize;
 
       this._ensureActiveFrame();
@@ -2847,10 +2885,22 @@
         for (let rIdx = 0; rIdx < chunk.dirtyRanges.length; rIdx += 1) {
           const range = chunk.dirtyRanges[rIdx];
           const rangeBytes = range.end - range.start;
-          const chunkSlice =
-            range.start === 0 && range.end === chunk.shadow.byteLength
-              ? chunk.shadow
-              : chunk.shadow.subarray(range.start, range.end);
+          let chunkSlice;
+          if (range.start === 0 && range.end === chunk.shadow.byteLength) {
+            chunkSlice = chunk.shadow;
+          } else if (
+            chunk.cachedFlushView !== null &&
+            chunk.cachedFlushStart === range.start &&
+            chunk.cachedFlushEnd === range.end &&
+            chunk.cachedFlushView.buffer === chunk.shadow.buffer
+          ) {
+            chunkSlice = chunk.cachedFlushView;
+          } else {
+            chunkSlice = chunk.shadow.subarray(range.start, range.end);
+            chunk.cachedFlushView = chunkSlice;
+            chunk.cachedFlushStart = range.start;
+            chunk.cachedFlushEnd = range.end;
+          }
 
           this._safeWriteBuffer(chunk.buffer, range.start, chunkSlice);
 
@@ -2958,6 +3008,9 @@
           chunk.shadowU32 = null;
           chunk.shadowI32 = null;
           chunk.shadowF32 = null;
+          chunk.cachedFlushView = null;
+          chunk.cachedFlushStart = -1;
+          chunk.cachedFlushEnd = -1;
         }
         slot.overflowChunks.length = 0;
       }
@@ -3578,6 +3631,9 @@
         slot.cachedFlushView = null;
         slot.cachedFlushStart = -1;
         slot.cachedFlushEnd = -1;
+        slot.cachedFlushView2 = null;
+        slot.cachedFlushStart2 = -1;
+        slot.cachedFlushEnd2 = -1;
         slot.inFlight = false;
         slot.fencePromise = null;
       }
@@ -3588,6 +3644,7 @@
       this._dirtyRangePool = [];
       this._retiredSlicePool = [];
       this._tmpOverflowAlloc.chunk = null;
+      this._tmpBeginFrameResult.buffer = null;
       this._allocatedGpuBytes = 0;
       this._frameEnded = false;
       this._cursor = 0;

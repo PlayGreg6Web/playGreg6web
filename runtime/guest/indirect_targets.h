@@ -1,8 +1,10 @@
 #pragma once
 
+#include <algorithm>
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <iterator>
 #include <mutex>
 #include <set>
 #include <string>
@@ -19,10 +21,12 @@
 // lifts the targets as function entries. The file is derived from running the game: keep it in
 // the per-title cache directory, never in git.
 //
-// Cost: each guest thread owns an IndirectTargetCollector (a hash set; one lookup per dispatch,
-// nothing shared). New pairs are handed to the shared IndirectTargetLog in batches (every
-// dispatch batch flush, at thread exit and at a fault) and the file is appended to at the end of
-// the run and at a fault, only with pairs it does not hold yet.
+// Cost: each guest thread owns an IndirectTargetCollector (a small direct-mapped cache of the
+// pairs it saw last in front of a hash set; a repeated pair, as in a sort loop calling one
+// comparator, costs one compare and no hash lookup; nothing shared). New pairs are handed to the
+// shared IndirectTargetLog in batches (every dispatch batch flush, at thread exit and at a fault)
+// and the file is appended to at the end of the run and at a fault, only with pairs it does not
+// hold yet.
 namespace playgta6::guest {
 
 struct IndirectTargetPair {
@@ -46,9 +50,15 @@ class IndirectTargetCollector {
 public:
     void note(uint64_t site, uint64_t target) {
         const IndirectTargetPair p{site, target};
+        // An empty cache slot reads {0, 0}: that one pair always takes the set lookup.
+        IndirectTargetPair& slot = cache_[IndirectTargetPairHash{}(p) & (kCacheSlots - 1)];
+        if (slot == p && (site | target) != 0) {
+            return;  // in the set already: a slot is only filled after its pair was inserted
+        }
         if (seen_.insert(p).second) {
             pending_.push_back(p);
         }
+        slot = p;
     }
     bool has_pending() const noexcept { return !pending_.empty(); }
     std::vector<IndirectTargetPair> take_pending() {
@@ -59,9 +69,12 @@ public:
     void reset() {
         seen_.clear();
         pending_.clear();
+        std::fill(std::begin(cache_), std::end(cache_), IndirectTargetPair{});
     }
 
 private:
+    static constexpr size_t kCacheSlots = 256;  // power of two
+    IndirectTargetPair cache_[kCacheSlots] = {};
     std::unordered_set<IndirectTargetPair, IndirectTargetPairHash> seen_;
     std::vector<IndirectTargetPair> pending_;
 };

@@ -41,8 +41,10 @@ mod ir_simd;
 mod low_overhead_opts;
 mod memory_bench;
 mod memory_models;
+mod perf_wasm64_hotpaths;
 #[cfg(target_arch = "x86_64")]
 mod simd_diff;
+mod perf_wasm64_simd_arith_pack;
 
 use std::collections::BTreeMap;
 

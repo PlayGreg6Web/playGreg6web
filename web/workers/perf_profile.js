@@ -89,56 +89,118 @@
     /\b(?:integrated|igpu|low[\s_-]?power|mobile|shared[\s_-]?memory)\b/i;
 
   const QUERY_PARAM_KEYS = Object.freeze(['quality', 'perfProfile', 'perf_profile', 'profile']);
+  const ADAPTER_TEXT_FIELDS = Object.freeze([
+    'description',
+    'architecture',
+    'device',
+    'vendor',
+    'name',
+    'type',
+  ]);
+  const EMPTY_OPTS = Object.freeze({});
+  const EMPTY_ARRAY = Object.freeze([]);
+  const DEFAULT_ADAPTER_CLASS = Object.freeze({
+    isSoftwareAdapter: false,
+    isLowPowerAdapter: false,
+  });
+  const EXPLICIT_REASONS = Object.freeze({
+    low: Object.freeze(['explicit:low']),
+    balanced: Object.freeze(['explicit:balanced']),
+    high: Object.freeze(['explicit:high']),
+  });
+  const QUERY_REASONS = Object.freeze({
+    low: Object.freeze(['query:low']),
+    balanced: Object.freeze(['query:balanced']),
+    high: Object.freeze(['query:high']),
+  });
+  const NO_HW_REASONS = Object.freeze(['noHardwareSignals:safeDefault']);
+  const HIGH_SPEC_REASONS = Object.freeze(['highSpecHardware']);
+  const RESOLVED_PROFILES = typeof WeakSet === 'function' ? new WeakSet() : null;
 
   const OVERRIDE_FIELD_ALIASES = Object.freeze([
-    { field: 'rtPoolMaxBytes', keys: ['rtPoolMaxBytes', 'maxPoolBytes'], type: 'positiveInt' },
-    {
+    Object.freeze({
+      field: 'rtPoolMaxBytes',
+      keys: Object.freeze(['rtPoolMaxBytes', 'maxPoolBytes']),
+      type: 'positiveInt',
+    }),
+    Object.freeze({
       field: 'rtPoolMaxIdleFrames',
-      keys: ['rtPoolMaxIdleFrames', 'idleFrameTtl', 'maxIdleFrames'],
+      keys: Object.freeze(['rtPoolMaxIdleFrames', 'idleFrameTtl', 'maxIdleFrames']),
       type: 'nonNegativeInt',
-    },
-    { field: 'vramBudgetBytes', keys: ['vramBudgetBytes', 'softBudgetBytes'], type: 'positiveInt' },
-    {
+    }),
+    Object.freeze({
+      field: 'vramBudgetBytes',
+      keys: Object.freeze(['vramBudgetBytes', 'softBudgetBytes']),
+      type: 'positiveInt',
+    }),
+    Object.freeze({
       field: 'vramReclaimTriggerRatio',
-      keys: ['vramReclaimTriggerRatio'],
+      keys: Object.freeze(['vramReclaimTriggerRatio']),
       type: 'unitRatio',
-    },
-    {
+    }),
+    Object.freeze({
       field: 'vramReclaimTargetRatio',
-      keys: ['vramReclaimTargetRatio'],
+      keys: Object.freeze(['vramReclaimTargetRatio']),
       type: 'unitRatio',
-    },
-    { field: 'gcDeferFrames', keys: ['gcDeferFrames', 'framesInFlight'], type: 'positiveInt' },
-    {
+    }),
+    Object.freeze({
+      field: 'gcDeferFrames',
+      keys: Object.freeze(['gcDeferFrames', 'framesInFlight']),
+      type: 'positiveInt',
+    }),
+    Object.freeze({
       field: 'ioSlabCacheBytes',
-      keys: ['ioSlabCacheBytes', 'slabCacheBytes', 'slabMaxBytes'],
+      keys: Object.freeze(['ioSlabCacheBytes', 'slabCacheBytes', 'slabMaxBytes']),
       type: 'positiveInt',
-    },
-    {
+    }),
+    Object.freeze({
       field: 'ioMaxConcurrentLanes',
-      keys: ['ioMaxConcurrentLanes', 'maxConcurrentLanes', 'maxConcurrentSlabFetches'],
+      keys: Object.freeze(['ioMaxConcurrentLanes', 'maxConcurrentLanes', 'maxConcurrentSlabFetches']),
       type: 'positiveInt',
-    },
-    { field: 'textureMipCap', keys: ['textureMipCap'], type: 'nonNegativeInt' },
-    { field: 'dprCap', keys: ['dprCap'], type: 'positiveFloat' },
-    { field: 'preserveFullQuality', keys: ['preserveFullQuality'], type: 'boolean' },
-    {
-      field: 'clampToDisplayResolution',
-      keys: ['clampToDisplayResolution'],
+    }),
+    Object.freeze({
+      field: 'textureMipCap',
+      keys: Object.freeze(['textureMipCap']),
+      type: 'nonNegativeInt',
+    }),
+    Object.freeze({
+      field: 'dprCap',
+      keys: Object.freeze(['dprCap']),
+      type: 'positiveFloat',
+    }),
+    Object.freeze({
+      field: 'preserveFullQuality',
+      keys: Object.freeze(['preserveFullQuality']),
       type: 'boolean',
-    },
-    { field: 'clampToDisplayNative', keys: ['clampToDisplayNative'], type: 'boolean' },
-    { field: 'prewarmMaxInFlight', keys: ['prewarmMaxInFlight'], type: 'positiveInt' },
-    {
-      field: 'shaderCompileConcurrency',
-      keys: ['shaderCompileConcurrency'],
+    }),
+    Object.freeze({
+      field: 'clampToDisplayResolution',
+      keys: Object.freeze(['clampToDisplayResolution']),
+      type: 'boolean',
+    }),
+    Object.freeze({
+      field: 'clampToDisplayNative',
+      keys: Object.freeze(['clampToDisplayNative']),
+      type: 'boolean',
+    }),
+    Object.freeze({
+      field: 'prewarmMaxInFlight',
+      keys: Object.freeze(['prewarmMaxInFlight']),
       type: 'positiveInt',
-    },
+    }),
+    Object.freeze({
+      field: 'shaderCompileConcurrency',
+      keys: Object.freeze(['shaderCompileConcurrency']),
+      type: 'positiveInt',
+    }),
   ]);
 
   function normalizePresetName(raw) {
     if (typeof raw !== 'string') {
       return null;
+    }
+    if (raw === 'low' || raw === 'balanced' || raw === 'high' || raw === 'auto') {
+      return raw;
     }
     const lower = raw.trim().toLowerCase();
     if (lower === 'low' || lower === 'balanced' || lower === 'high' || lower === 'auto') {
@@ -186,6 +248,15 @@
       if (!search) {
         return null;
       }
+      if (
+        search.indexOf('quality') < 0 &&
+        search.indexOf('perfProfile') < 0 &&
+        search.indexOf('perf_profile') < 0 &&
+        search.indexOf('profile') < 0 &&
+        search.indexOf('%') < 0
+      ) {
+        return null;
+      }
       try {
         params = new URLSearchParams(search);
       } catch {
@@ -217,15 +288,17 @@
     if (typeof adapterInfo !== 'object') {
       return '';
     }
-    const parts = [];
-    const fields = ['description', 'architecture', 'device', 'vendor', 'name', 'type'];
-    for (let i = 0; i < fields.length; i += 1) {
-      const val = adapterInfo[fields[i]];
-      if (typeof val === 'string' && val.trim().length > 0) {
-        parts.push(val.trim());
+    let out = '';
+    for (let i = 0; i < ADAPTER_TEXT_FIELDS.length; i += 1) {
+      const val = adapterInfo[ADAPTER_TEXT_FIELDS[i]];
+      if (typeof val === 'string') {
+        const trimmed = val.trim();
+        if (trimmed.length > 0) {
+          out = out.length === 0 ? trimmed : `${out} ${trimmed}`;
+        }
       }
     }
-    return parts.join(' ');
+    return out;
   }
 
   /**
@@ -237,19 +310,20 @@
    */
   function classifyAdapterInfo(adapterInfo) {
     if (!adapterInfo) {
-      return { isSoftwareAdapter: false, isLowPowerAdapter: false };
+      return DEFAULT_ADAPTER_CLASS;
     }
 
     const text = collectAdapterText(adapterInfo);
     const obj = typeof adapterInfo === 'object' ? adapterInfo : null;
+    const lowerType = obj && typeof obj.type === 'string' ? obj.type.toLowerCase() : '';
 
     const isSoftwareAdapter = Boolean(
       (obj &&
         (obj.isFallbackAdapter === true ||
           obj.isSoftware === true ||
           obj.software === true ||
-          (typeof obj.type === 'string' &&
-            (obj.type.toLowerCase() === 'cpu' || obj.type.toLowerCase() === 'software')))) ||
+          lowerType === 'cpu' ||
+          lowerType === 'software')) ||
         (text.length > 0 && SOFTWARE_ADAPTER_RE.test(text))
     );
 
@@ -260,10 +334,9 @@
             obj.integrated === true ||
             obj.lowPower === true ||
             obj.powerPreference === 'low-power' ||
-            (typeof obj.type === 'string' &&
-              (obj.type.toLowerCase() === 'integrated' ||
-                obj.type.toLowerCase() === 'integrated-gpu' ||
-                obj.type.toLowerCase() === 'low-power')))) ||
+            lowerType === 'integrated' ||
+            lowerType === 'integrated-gpu' ||
+            lowerType === 'low-power')) ||
           (text.length > 0 && LOW_POWER_ADAPTER_RE.test(text)))
     );
 
@@ -496,56 +569,66 @@
   }
 
   function detectAutoPreset(hw) {
-    const lowReasons = [];
+    let lowReasons = null;
     if (hw.deviceMemoryGb !== null && hw.deviceMemoryGb <= AUTO_THRESHOLDS.lowMaxDeviceMemoryGb) {
-      lowReasons.push(`deviceMemoryGb<=${AUTO_THRESHOLDS.lowMaxDeviceMemoryGb}`);
+      lowReasons = [`deviceMemoryGb<=${AUTO_THRESHOLDS.lowMaxDeviceMemoryGb}`];
     }
     if (
       hw.hardwareConcurrency !== null &&
       hw.hardwareConcurrency <= AUTO_THRESHOLDS.lowMaxHardwareConcurrency
     ) {
-      lowReasons.push(`hardwareConcurrency<=${AUTO_THRESHOLDS.lowMaxHardwareConcurrency}`);
+      const reason = `hardwareConcurrency<=${AUTO_THRESHOLDS.lowMaxHardwareConcurrency}`;
+      if (lowReasons === null) lowReasons = [reason];
+      else lowReasons.push(reason);
     }
     if (hw.isSoftwareAdapter) {
-      lowReasons.push('softwareAdapter');
+      if (lowReasons === null) lowReasons = ['softwareAdapter'];
+      else lowReasons.push('softwareAdapter');
     }
     if (hw.maxBufferSize !== null && hw.maxBufferSize <= AUTO_THRESHOLDS.lowMaxBufferSizeBytes) {
-      lowReasons.push('maxBufferSize<=256MiB');
+      if (lowReasons === null) lowReasons = ['maxBufferSize<=256MiB'];
+      else lowReasons.push('maxBufferSize<=256MiB');
     }
     if (
       hw.maxTextureDimension2D !== null &&
       hw.maxTextureDimension2D <= AUTO_THRESHOLDS.lowMaxTextureDimension2D
     ) {
-      lowReasons.push(`maxTextureDimension2D<=${AUTO_THRESHOLDS.lowMaxTextureDimension2D}`);
+      const reason = `maxTextureDimension2D<=${AUTO_THRESHOLDS.lowMaxTextureDimension2D}`;
+      if (lowReasons === null) lowReasons = [reason];
+      else lowReasons.push(reason);
     }
-    if (lowReasons.length > 0) {
-      return { preset: 'low', reasons: lowReasons };
+    if (lowReasons !== null) {
+      return { preset: 'low', reasons: Object.freeze(lowReasons) };
     }
 
-    const balancedReasons = [];
+    let balancedReasons = null;
     if (
       hw.deviceMemoryGb !== null &&
       hw.deviceMemoryGb <= AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb
     ) {
-      balancedReasons.push(`deviceMemoryGb<=${AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb}`);
+      balancedReasons = [`deviceMemoryGb<=${AUTO_THRESHOLDS.balancedMaxDeviceMemoryGb}`];
     }
     if (
       hw.hardwareConcurrency !== null &&
       hw.hardwareConcurrency <= AUTO_THRESHOLDS.balancedMaxHardwareConcurrency
     ) {
-      balancedReasons.push(`hardwareConcurrency<=${AUTO_THRESHOLDS.balancedMaxHardwareConcurrency}`);
+      const reason = `hardwareConcurrency<=${AUTO_THRESHOLDS.balancedMaxHardwareConcurrency}`;
+      if (balancedReasons === null) balancedReasons = [reason];
+      else balancedReasons.push(reason);
     }
     if (
       hw.maxBufferSize !== null &&
       hw.maxBufferSize <= AUTO_THRESHOLDS.balancedMaxBufferSizeBytes
     ) {
-      balancedReasons.push('maxBufferSize<=1GiB');
+      if (balancedReasons === null) balancedReasons = ['maxBufferSize<=1GiB'];
+      else balancedReasons.push('maxBufferSize<=1GiB');
     }
     if (hw.isLowPowerAdapter) {
-      balancedReasons.push('lowPowerAdapter');
+      if (balancedReasons === null) balancedReasons = ['lowPowerAdapter'];
+      else balancedReasons.push('lowPowerAdapter');
     }
-    if (balancedReasons.length > 0) {
-      return { preset: 'balanced', reasons: balancedReasons };
+    if (balancedReasons !== null) {
+      return { preset: 'balanced', reasons: Object.freeze(balancedReasons) };
     }
 
     const hasAnySignal =
@@ -556,10 +639,10 @@
       hw.maxTextureDimension2D !== null;
 
     if (!hasAnySignal) {
-      return { preset: 'balanced', reasons: ['noHardwareSignals:safeDefault'] };
+      return { preset: 'balanced', reasons: NO_HW_REASONS };
     }
 
-    return { preset: 'high', reasons: ['highSpecHardware'] };
+    return { preset: 'high', reasons: HIGH_SPEC_REASONS };
   }
 
   /**
@@ -570,37 +653,40 @@
    * @param {string | object | null | undefined} [options]
    * @returns {Readonly<object>}
    */
-  function resolvePerfProfile(options = {}) {
-    let opts = {};
+  function resolvePerfProfile(options = EMPTY_OPTS) {
+    let opts = EMPTY_OPTS;
+    let rawPreset;
+    let queryInput;
+    let hasObjectOpts = false;
+
     if (typeof options === 'string') {
       const trimmed = options.trim();
-      if (trimmed.includes('=') || trimmed.startsWith('?')) {
-        opts = { queryString: trimmed };
+      if (trimmed.indexOf('=') >= 0 || trimmed.startsWith('?')) {
+        queryInput = trimmed;
       } else {
-        opts = { preset: trimmed };
+        rawPreset = trimmed;
       }
     } else if (options && typeof options === 'object') {
       opts = options;
+      hasObjectOpts = opts !== EMPTY_OPTS;
+      rawPreset =
+        opts.preset !== undefined
+          ? opts.preset
+          : opts.profile !== undefined
+            ? opts.profile
+            : opts.name !== undefined
+              ? opts.name
+              : undefined;
+      queryInput =
+        opts.queryString !== undefined
+          ? opts.queryString
+          : opts.query !== undefined
+            ? opts.query
+            : opts.search;
     }
 
-    const rawPreset =
-      opts.preset !== undefined
-        ? opts.preset
-        : opts.profile !== undefined
-          ? opts.profile
-          : opts.name !== undefined
-            ? opts.name
-            : undefined;
     const normalizedExplicitPreset = normalizePresetName(rawPreset);
-
-    const queryInput =
-      opts.queryString !== undefined
-        ? opts.queryString
-        : opts.query !== undefined
-          ? opts.query
-          : opts.search;
-    const queryPreset = parsePerfProfileFromQuery(queryInput);
-
+    const queryPreset = queryInput !== undefined ? parsePerfProfileFromQuery(queryInput) : null;
     const hardware = resolveHardwareSignals(opts);
 
     let resolvedPreset;
@@ -611,12 +697,12 @@
     if (isConcretePreset(normalizedExplicitPreset)) {
       resolvedPreset = normalizedExplicitPreset;
       source = 'explicit';
-      reasons = [`explicit:${resolvedPreset}`];
+      reasons = EXPLICIT_REASONS[resolvedPreset];
       requestedPreset = resolvedPreset;
     } else if (isConcretePreset(queryPreset)) {
       resolvedPreset = queryPreset;
       source = 'query';
-      reasons = [`query:${resolvedPreset}`];
+      reasons = QUERY_REASONS[resolvedPreset];
       requestedPreset = queryPreset;
     } else {
       const detected = detectAutoPreset(hardware);
@@ -649,56 +735,72 @@
       shaderCompileConcurrency: base.shaderCompileConcurrency,
     };
 
-    const nestedOverrides =
-      opts.overrides && typeof opts.overrides === 'object' ? opts.overrides : null;
-    const overridesApplied = [];
+    let overridesApplied = null;
+    if (hasObjectOpts) {
+      const nestedOverrides =
+        opts.overrides && typeof opts.overrides === 'object' ? opts.overrides : null;
 
-    for (let i = 0; i < OVERRIDE_FIELD_ALIASES.length; i += 1) {
-      const spec = OVERRIDE_FIELD_ALIASES[i];
-      let foundRaw = undefined;
-      for (let j = 0; j < spec.keys.length; j += 1) {
-        const key = spec.keys[j];
-        if (nestedOverrides && nestedOverrides[key] !== undefined) {
-          foundRaw = nestedOverrides[key];
-          break;
+      for (let i = 0; i < OVERRIDE_FIELD_ALIASES.length; i += 1) {
+        const spec = OVERRIDE_FIELD_ALIASES[i];
+        const keys = spec.keys;
+        let foundRaw = undefined;
+        for (let j = 0; j < keys.length; j += 1) {
+          const key = keys[j];
+          if (nestedOverrides !== null && nestedOverrides[key] !== undefined) {
+            foundRaw = nestedOverrides[key];
+            break;
+          }
+          if (opts[key] !== undefined) {
+            foundRaw = opts[key];
+            break;
+          }
         }
-        if (opts[key] !== undefined) {
-          foundRaw = opts[key];
-          break;
+        if (foundRaw !== undefined) {
+          const sanitized = sanitizeOverrideValue(foundRaw, spec.type);
+          if (sanitized !== null && sanitized !== resolved[spec.field]) {
+            resolved[spec.field] = sanitized;
+            if (overridesApplied === null) {
+              overridesApplied = [spec.field];
+            } else {
+              overridesApplied.push(spec.field);
+            }
+          }
         }
       }
-      if (foundRaw !== undefined) {
-        const sanitized = sanitizeOverrideValue(foundRaw, spec.type);
-        if (sanitized !== null && sanitized !== resolved[spec.field]) {
-          resolved[spec.field] = sanitized;
-          overridesApplied.push(spec.field);
-        }
+
+      // Keep reclaim target ratio <= trigger ratio so hysteresis stays well-ordered.
+      if (resolved.vramReclaimTargetRatio > resolved.vramReclaimTriggerRatio) {
+        resolved.vramReclaimTargetRatio = resolved.vramReclaimTriggerRatio;
       }
     }
 
-    // Keep reclaim target ratio <= trigger ratio so hysteresis stays well-ordered.
-    if (resolved.vramReclaimTargetRatio > resolved.vramReclaimTriggerRatio) {
-      resolved.vramReclaimTargetRatio = resolved.vramReclaimTriggerRatio;
-    }
-
-    const displayNativeBounds = computeDisplayNativeBounds({
-      screenWidth: opts.screenWidth,
-      screenHeight: opts.screenHeight,
-      devicePixelRatio:
-        opts.devicePixelRatio !== undefined ? opts.devicePixelRatio : opts.dpr,
-      screen: opts.screen,
-      maxTextureDimension2D:
-        opts.maxTextureDimension2D !== undefined
-          ? opts.maxTextureDimension2D
-          : hardware.maxTextureDimension2D,
-    });
+    const displayNativeBounds =
+      hasObjectOpts &&
+      (opts.screenWidth !== undefined || opts.screenHeight !== undefined || opts.screen !== undefined)
+        ? computeDisplayNativeBounds({
+            screenWidth: opts.screenWidth,
+            screenHeight: opts.screenHeight,
+            devicePixelRatio:
+              opts.devicePixelRatio !== undefined ? opts.devicePixelRatio : opts.dpr,
+            screen: opts.screen,
+            maxTextureDimension2D:
+              opts.maxTextureDimension2D !== undefined
+                ? opts.maxTextureDimension2D
+                : hardware.maxTextureDimension2D,
+          })
+        : null;
 
     resolved.displayNativeBounds = displayNativeBounds;
-    resolved.reasons = Object.freeze(reasons.slice());
+    resolved.reasons = reasons;
     resolved.hardware = hardware;
-    resolved.overridesApplied = Object.freeze(overridesApplied);
+    resolved.overridesApplied =
+      overridesApplied !== null ? Object.freeze(overridesApplied) : EMPTY_ARRAY;
 
-    return Object.freeze(resolved);
+    const frozen = Object.freeze(resolved);
+    if (RESOLVED_PROFILES !== null) {
+      RESOLVED_PROFILES.add(frozen);
+    }
+    return frozen;
   }
 
   /**
@@ -713,17 +815,20 @@
     if (typeof profileOrName === 'string') {
       const normalized = normalizePresetName(profileOrName);
       if (normalized !== null) {
-        return resolvePerfProfile({ preset: normalized });
+        return resolvePerfProfile(normalized);
       }
       const fromQuery = parsePerfProfileFromQuery(profileOrName);
       if (fromQuery !== null) {
-        return resolvePerfProfile({ preset: fromQuery });
+        return resolvePerfProfile(fromQuery);
       }
       throw new RangeError(
         `Unknown performance profile "${profileOrName}" (expected one of ${VALID_PRESET_INPUTS.join(', ')})`
       );
     }
     if (profileOrName && typeof profileOrName === 'object') {
+      if (RESOLVED_PROFILES !== null && RESOLVED_PROFILES.has(profileOrName)) {
+        return profileOrName;
+      }
       return resolvePerfProfile(profileOrName);
     }
     throw new TypeError(

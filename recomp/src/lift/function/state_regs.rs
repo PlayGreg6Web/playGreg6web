@@ -11,8 +11,8 @@ use super::flag_liveness::{
 };
 use super::{
     FLAGS, Flag, FunctionLifter, GPR_NAMES, GprFact, R, RSP, RegRef, ends_in_transfer,
-    flag_liveness, gpr_rw_masks, imm, integer, is_control_transfer, is_immediate, mask,
-    memory_access, reg_ref, simd, unsupported,
+    flag_liveness, imm, integer, is_control_transfer, is_immediate, mask, memory_access, reg_ref,
+    unsupported,
 };
 
 impl FunctionLifter<'_> {
@@ -47,12 +47,15 @@ impl FunctionLifter<'_> {
         self.state_ptr(2, Some(flag as usize))
     }
 
-    /// R64a + R65a: `(dead_state, dead_flags)` that the function's entry block unconditionally
-    /// overwrites before any read, call, branch, or potentially trapping/unmodelled instruction.
-    /// Skipping their entry-block `%state.gprN` / `%state.flagN` / `%state.xmmN` loads is 100%
-    /// sound because every path from `entry:` writes the full slot before any read or `sync_out()`
-    /// (and `rsp` is never elided).
+    /// R64a + R65a: `(dead_state, dead_flags)` that the function unconditionally overwrites before
+    /// any read, call, return, or potentially trapping/unmodelled instruction.
+    ///
+    /// Covers GPRs, `xmm0..15`, `ymmh0..15`, and arithmetic flags across both the entry block and
+    /// whole-function CFG (when all instructions lifted without unsupported traps). Skipping their
+    /// entry-block `%state.*` loads is 100% sound because every path from `entry:` writes the full
+    /// slot before any read or `sync_out()` (and `rsp` is never elided).
     pub(super) fn entry_overwritten_state(&self) -> (StateMask, FlagMask) {
+        let rsp_bit: StateMask = 1u64 << RSP;
         let Some(entry_block) = self.func.blocks.get(&self.func.entry) else {
             return (0, 0);
         };
@@ -61,12 +64,10 @@ impl FunctionLifter<'_> {
             _ => &entry_block.instructions[..],
         };
         let mut factory = InstructionInfoFactory::new();
-        let mut gpr_read_before_write: u16 = 1u16 << RSP;
-        let mut gpr_written_first: u16 = 0;
+        let mut state_read_before_write: StateMask = rsp_bit;
+        let mut state_written_first: StateMask = 0;
         let mut flag_read_before_write: FlagMask = 0;
         let mut flag_written_first: FlagMask = 0;
-        let mut xmm_read_before_write: u16 = 0;
-        let mut xmm_written_first: u16 = 0;
         for ins in body {
             if is_control_transfer(ins) || self.unsupported.iter().any(|u| u.address == ins.ip()) {
                 break;
@@ -78,23 +79,21 @@ impl FunctionLifter<'_> {
             flag_written_first |= flag_writes & !flag_read_before_write;
 
             let info = factory.info(ins);
-            let (gpr_reads, gpr_full_writes) = gpr_rw_masks(ins, info);
-            gpr_read_before_write |= gpr_reads & !gpr_written_first;
-            gpr_written_first |= gpr_full_writes & !gpr_read_before_write;
-
-            if simd::is_simd(ins) {
-                let (xmm_reads, xmm_full_writes) = simd::xmm_rw_masks(ins, info);
-                xmm_read_before_write |= xmm_reads & !xmm_written_first;
-                xmm_written_first |= xmm_full_writes & !xmm_read_before_write;
-            }
+            let (state_reads, state_full_writes) = flag_liveness::state_rw_masks(ins, info);
+            state_read_before_write |= state_reads & !state_written_first;
+            state_written_first |= state_full_writes & !state_read_before_write;
         }
-        let mut state_mask: StateMask = u64::from(gpr_written_first & !(1u16 << RSP));
-        for idx in 0..16 {
-            if xmm_written_first & (1u16 << idx) != 0 {
-                state_mask |= flag_liveness::xmm_state_bit(idx);
-            }
+        let mut dead_state = state_written_first & !rsp_bit;
+        let mut dead_flags = flag_written_first;
+        // Whole-function backward liveness also catches diamond/multi-block unconditional full
+        // overwrites (e.g. `if (c) eax = 1; else eax = 0; ret`) when no instruction trapped.
+        if self.unsupported.is_empty() {
+            let (live_state, live_flags) =
+                flag_liveness::function_entry_live(self.func, self.flag_summaries);
+            dead_state |= (ALL_STATE & !live_state) & !rsp_bit;
+            dead_flags |= ALL_FLAGS & !live_flags;
         }
-        (state_mask, flag_written_first)
+        (dead_state, dead_flags)
     }
 
     /// Loads all tracked registers and flags from `%state` into their allocas.
@@ -154,6 +153,12 @@ impl FunctionLifter<'_> {
     pub(super) fn flags_written_by(&self, target: u64) -> FlagMask {
         self.flag_summaries
             .map_or(ALL_FLAGS, |summaries| summaries.written_flags_by(target))
+    }
+
+    /// Guest state a tail jump to `target` has to store (see `flag_liveness`).
+    pub(super) fn state_needed_by(&self, target: u64) -> StateMask {
+        self.flag_summaries
+            .map_or(ALL_STATE, |summaries| summaries.state_needed_by(target))
     }
 
     /// Guest state a direct call to `target` must store before calling (`touched & live_in_state`).

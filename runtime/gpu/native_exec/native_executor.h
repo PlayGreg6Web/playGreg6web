@@ -17,6 +17,7 @@
 #include <map>
 #include <string>
 
+#include "gpu/native_exec/create_time_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/shader_quarantine.h"
 #include <vector>
@@ -137,6 +138,12 @@ struct ExecutorOptions {
     uint64_t recovery_journal_bytes = kDefaultRecoveryJournalBytes;
     // With the default budget: raise it to 1/8 of the free physical memory at start (at most 2 GiB).
     bool recovery_journal_auto = true;
+    // A recovery queues the journal's pipelines by recent use (recovery_replay_model.h): the ones drawn /
+    // dispatched within the last `recovery_hot_frames` presents first, and waits up to
+    // `recovery_hot_wait_ms` for those to finish compiling before the next frame, so the frames after a
+    // loss do not drop their draws as pipeline_pending. 0 ms = no wait (the compiles still run first).
+    uint64_t recovery_hot_frames = 120;
+    uint64_t recovery_hot_wait_ms = 3000;
     // Live-vs-replay check (tools/live_vs_replay.py): when non-empty, every presented frame's stream image
     // (before the blit; 4-byte formats) is read back and a line `digest frame N: <16 hex> WxH <format>` is
     // appended here, N counting presents from 0 - the same digest pg6_native_exec --digest-at prints.
@@ -260,6 +267,22 @@ struct ExecutorStats {
     uint64_t recovery_adapter_mismatches = 0;    // recovery attempts that were offered another adapter (e.g. WARP)
     uint64_t recovery_shader_jobs_dropped = 0;   // queued shader-worker jobs of the lost device dropped by a recovery
     std::string recovery_timeline;            // JSON: the last recovery's phases and attempts (ms)
+    // What the recoveries recompiled. The replay's pipeline creations are NOT in render_pipelines /
+    // compute_pipelines / async_pipelines / pipelines_deferred* / auto_layout_* / v1_*: those count what
+    // the title asked for.
+    uint64_t recovery_render_pipelines = 0;
+    uint64_t recovery_compute_pipelines = 0;
+    uint64_t recovery_v1_pipelines = 0;
+    uint64_t recovery_async_pipelines = 0;     // ... handed to Dawn's worker threads
+    uint64_t recovery_pipelines_deferred = 0;  // ... that waited for a shader worker
+    uint64_t recovery_pipelines_hot = 0;       // by recent use at the loss: used within recovery_hot_frames presents
+    uint64_t recovery_pipelines_warm = 0;      // used earlier
+    uint64_t recovery_pipelines_unused = 0;    // never used by the stream
+    uint64_t recovery_hot_wait_ns = 0;         // waited for the hot pipelines to compile before the next frame
+    uint64_t recovery_hot_unfinished = 0;      // hot pipelines still compiling when that wait ended
+    uint64_t recovery_blob_hits = 0;           // Dawn blob cache hits / misses while the pipelines were rebuilt
+    uint64_t recovery_blob_misses = 0;
+    bool blob_cache_on_device = false;         // the current device was made with the blob cache hooks
     uint64_t debug_gpu_hangs = 0;             // GPU hangs injected on purpose (debug_hang_gpu / PG6_DEBUG_GPU_HANG_AT_FRAME)
     uint64_t submit_budget_splits = 0;        // early submits at a pass boundary (submit_budget_ns)
     uint64_t submit_est_max_ns = 0;           // the largest estimated GPU time of one submit
@@ -333,6 +356,8 @@ struct ExecutorStats {
     uint64_t slow_packets = 0;
     uint64_t slow_packet_max_ns = 0;
     uint64_t textures_created = 0;
+    // Time in device.CreateTexture (+ default view) and the slow creates among it (create_time_model.h).
+    CreateTimeStats texture_create;
     uint64_t texture_uploads = 0;
     uint64_t texture_upload_bytes = 0;
     // ClearTexture (clear_model.h): textures zeroed on the GPU, the zero-buffer copies and texel bytes
@@ -344,6 +369,15 @@ struct ExecutorStats {
     uint64_t clear_flushes = 0;
     uint64_t clears_covered = 0;
     uint64_t clears_missing = 0;
+    // ... and the clears that were not encoded because nothing had written the texture since it was
+    // created or last zeroed (with the bytes they would have copied); of the clears that were, how many
+    // (and bytes) were due to a write / a copy / a texture the GPU can write (storage, render
+    // attachment) and how many were of a chain under 64 KiB, 1 MiB, 4 MiB, 16 MiB and bigger.
+    uint64_t clears_skipped_clean = 0;
+    uint64_t clear_bytes_skipped = 0;
+    uint64_t clear_reason_count[3] = {0, 0, 0};
+    uint64_t clear_reason_bytes[3] = {0, 0, 0};
+    uint64_t clear_size_count[5] = {0, 0, 0, 0, 0};
     uint64_t texture_copies = 0;  // CopyTexture (opcode 62) copies encoded
     uint64_t samplers_created = 0;
     uint64_t bind_group_layouts = 0;
@@ -714,6 +748,11 @@ public:
     // descriptor), each handle named by the stream id it belongs to; "none" for an unknown id.
     std::string debug_describe_bind_group(uint32_t id) const;
     bool faulted() const;
+    // The process exits right after this executor: its destructor still joins the screenshot writes,
+    // stops the shader workers and destroys the device, but leaves the host-side caches (shader modules
+    // with their Tint programs, pipelines, bind groups) to the process exit. Freeing them one by one
+    // took over 40 s after a long cold-cache run while the title's threads kept running.
+    void skip_host_teardown();
 
     uint64_t frame_count() const;
     const ExecutorStats& stats() const;
@@ -735,5 +774,10 @@ private:
     explicit NativeExecutor(std::unique_ptr<Impl> impl);
     std::unique_ptr<Impl> impl_;
 };
+
+// True when the executor has no shader-worker job and no async pipeline compile outstanding: the compile
+// capacity is free, so a pipeline prewarm submitted now does not wait behind (or slow down) the title's own
+// compiles. Readable from any thread (the prewarm builder polls it while the pump is busy).
+bool compile_idle() noexcept;
 
 }  // namespace playgta6::gpu::native_exec

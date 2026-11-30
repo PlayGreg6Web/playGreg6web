@@ -897,9 +897,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var ptr_local: u32 = 5u;
     bump_ptr(&ptr_local, idx);
 
-    // 5. Normal live local (loaded) -> MUST BE PRESERVED!
+    // 5. Normal live local (loaded across a merge point) -> MUST BE PRESERVED!
     var live_local: u32 = 1u;
-    live_local = ptr_local + 3u;
+    if (idx > 0u) {
+        live_local = ptr_local + 3u;
+    }
 
     out_buf[idx] = live_local;
 }
@@ -1238,10 +1240,11 @@ fn ir_opt_stats_helpers_merge_and_zero_check() {
         cse_eliminated: 7,
         readonly_loads_cse: 9,
         dead_locals_removed: 1,
+        dead_stores_eliminated: 14,
         dead_emits_trimmed: 4,
     };
     assert!(!b.is_zero());
-    assert_eq!(b.total_changes(), 91);
+    assert_eq!(b.total_changes(), 105);
     a.merge_from(b);
     assert_eq!(a, b);
 }

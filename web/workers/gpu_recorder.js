@@ -128,10 +128,130 @@
     40: 'ReadbackTexture',
   });
 
+  const OPCODE_NAME_ARRAY = Object.freeze([
+    'Nop',
+    'BeginFrame',
+    'ClearColor',
+    'CreateBuffer',
+    'WriteBuffer',
+    'CreateShaderModule',
+    'Draw',
+    'Present',
+    'CreateRenderPipeline',
+    'SetPipeline',
+    'SetVertexBuffer',
+    'DestroyResource',
+    'CreateTexture',
+    'WriteTexture',
+    'CreateSampler',
+    'CreateBindGroup',
+    'SetBindGroup',
+    'SetIndexBuffer',
+    'DrawIndexed',
+    'CreateComputePipeline',
+    'SetComputePipeline',
+    'DispatchCompute',
+    'CreateBindGroupLayout',
+    'CreatePipelineLayout',
+    'CreateRenderPipeline2',
+    'CreateComputePipeline2',
+    'BeginRenderPass',
+    'EndRenderPass',
+    'SetViewport',
+    'SetScissorRect',
+    'SetBlendConstant',
+    'SetStencilReference',
+    'CreateBindGroup2',
+    'SetBindGroup2',
+    'CreateSampler2',
+    'CreateTexture2',
+    'DrawIndirect',
+    'DrawIndexedIndirect',
+    'DispatchIndirect',
+    'ReadbackBuffer',
+    'ReadbackTexture',
+  ]);
+  const KNOWN_OPCODE_COUNT = OPCODE_NAME_ARRAY.length;
+  const SPIKE_STAGING_INITIAL_BYTES = 65536;
+
   function getOpcodeName(opcode) {
-    return Object.prototype.hasOwnProperty.call(OPCODE_NAMES, opcode)
-      ? OPCODE_NAMES[opcode]
-      : `Unknown(${opcode})`;
+    if (typeof opcode === 'number' && (opcode | 0) === opcode && opcode >= 0 && opcode < KNOWN_OPCODE_COUNT) {
+      return OPCODE_NAME_ARRAY[opcode];
+    }
+    return `Unknown(${opcode})`;
+  }
+
+  function readU16LE(buf, offset) {
+    return buf[offset] | (buf[offset + 1] << 8);
+  }
+
+  function readU32LE(buf, offset) {
+    return (
+      (buf[offset] |
+        (buf[offset + 1] << 8) |
+        (buf[offset + 2] << 16) |
+        (buf[offset + 3] << 24)) >>>
+      0
+    );
+  }
+
+  function fillChunkResult(
+    out,
+    recordedBytes,
+    packetsParsed,
+    completedFrames,
+    droppedFrames,
+    skippedLargeUploadPackets,
+    skippedLargeUploadBytes
+  ) {
+    if (out && typeof out === 'object') {
+      out.recordedBytes = recordedBytes;
+      out.packetsParsed = packetsParsed;
+      out.completedFrames = completedFrames;
+      out.droppedFrames = droppedFrames;
+      out.skippedLargeUploadPackets = skippedLargeUploadPackets;
+      out.skippedLargeUploadBytes = skippedLargeUploadBytes;
+      return out;
+    }
+    return {
+      recordedBytes,
+      packetsParsed,
+      completedFrames,
+      droppedFrames,
+      skippedLargeUploadPackets,
+      skippedLargeUploadBytes,
+    };
+  }
+
+  function fillEndFrameResult(
+    out,
+    spiked,
+    captured,
+    dropped,
+    evictedFrames,
+    frameDurationMs,
+    byteLength,
+    packetCount
+  ) {
+    if (out && typeof out === 'object') {
+      out.spiked = spiked;
+      out.captured = captured;
+      out.dropped = dropped;
+      out.evictedFrames = evictedFrames;
+      out.frameDurationMs = frameDurationMs;
+      out.byteLength = byteLength;
+      out.packetCount = packetCount;
+      return out;
+    }
+    return {
+      spiked,
+      captured,
+      dropped,
+      evictedFrames,
+      frameDurationMs,
+      byteLength,
+      packetCount,
+    };
   }
 
   function isBinaryInput(input) {
@@ -246,19 +366,19 @@
     return fallback;
   }
 
-  function parseWriteTextureMetadata(view, payloadOffset, payloadBytes, packetBytes, frameSequence) {
+  function parseWriteTextureMetadata(buf, payloadOffset, payloadBytes, packetBytes, frameSequence) {
     const texelBytes =
       payloadBytes > WRITE_TEXTURE_HEADER_BYTES ? payloadBytes - WRITE_TEXTURE_HEADER_BYTES : 0;
     return {
       frameSequence,
-      textureId: view.getUint32(payloadOffset, true),
-      mipLevel: view.getUint32(payloadOffset + 4, true),
-      width: view.getUint32(payloadOffset + 20, true),
-      height: view.getUint32(payloadOffset + 24, true),
-      depthOrArrayLayers: view.getUint32(payloadOffset + 28, true),
-      bytesPerRow: view.getUint32(payloadOffset + 32, true),
-      rowsPerImage: view.getUint32(payloadOffset + 36, true),
-      dataLen: view.getUint32(payloadOffset + 40, true),
+      textureId: readU32LE(buf, payloadOffset),
+      mipLevel: readU32LE(buf, payloadOffset + 4),
+      width: readU32LE(buf, payloadOffset + 20),
+      height: readU32LE(buf, payloadOffset + 24),
+      depthOrArrayLayers: readU32LE(buf, payloadOffset + 28),
+      bytesPerRow: readU32LE(buf, payloadOffset + 32),
+      rowsPerImage: readU32LE(buf, payloadOffset + 36),
+      dataLen: readU32LE(buf, payloadOffset + 40),
       texelBytes,
       packetBytes,
     };
@@ -367,14 +487,27 @@
       this._pendingBytes = 0;
       this._pendingNeededBytes = PACKET_HEADER_BYTES;
       this._skipBytesRemaining = 0;
+      this._ingestResult = { completed: 0, dropped: 0 };
 
       // W325: zero-overhead inactive bypass & 30 FPS frame-spike auto-snapshot trigger.
+      // Pre-allocated reusable staging state & typed buffers eliminate per-frame GC churn.
       this._spikeTriggerEnabled = false;
       this._spikeBudgetMs = DEFAULT_SPIKE_BUDGET_MS;
       this._spikeMaxSnapshots = DEFAULT_SPIKE_MAX_SNAPSHOTS;
       this._spikeFrameActive = false;
       this._spikeFrameStartMs = 0;
-      this._spikeStaging = null;
+      this._spikeStagingBuf = null;
+      this._spikeKnownOpcodeCounts = new Int32Array(KNOWN_OPCODE_COUNT);
+      this._spikeUnknownOpcodeCounts = null;
+      this._spikeSkippedLargeUploads = [];
+      this._spikeStaging = {
+        active: false,
+        oversized: false,
+        byteLength: 0,
+        packetCount: 0,
+        skippedLargeUploadPackets: 0,
+        skippedLargeUploadBytes: 0,
+      };
       this._spikePendingChunks = [];
       this._spikePendingBytes = 0;
       this._spikePendingNeededBytes = PACKET_HEADER_BYTES;
@@ -382,25 +515,83 @@
       this._spikeSnapshotsCaptured = 0;
       this._lastSpikeFrameMs = 0;
       this._bypassedPackets = 0;
+      this._destroyed = false;
     }
 
-    _resetSpikeStaging() {
+    _resetSpikeStaging(releaseBuffer = false) {
       this._spikeFrameActive = false;
       this._spikeFrameStartMs = 0;
-      this._spikeStaging = null;
-      this._spikePendingChunks = [];
+      this._spikeStaging.active = false;
+      this._spikeStaging.oversized = false;
+      this._spikeStaging.byteLength = 0;
+      this._spikeStaging.packetCount = 0;
+      this._spikeStaging.skippedLargeUploadPackets = 0;
+      this._spikeStaging.skippedLargeUploadBytes = 0;
+      this._spikeKnownOpcodeCounts.fill(0);
+      this._spikeUnknownOpcodeCounts = null;
+      this._spikeSkippedLargeUploads.length = 0;
+      this._spikePendingChunks.length = 0;
       this._spikePendingBytes = 0;
       this._spikePendingNeededBytes = PACKET_HEADER_BYTES;
       this._spikeSkipBytesRemaining = 0;
+      if (releaseBuffer) {
+        this._spikeStagingBuf = null;
+      }
     }
 
-    _resetPartialState() {
+    _ensureSpikeStagingCapacity(requiredBytes) {
+      if (requiredBytes > this._maxBytes) {
+        return false;
+      }
+      const existing = this._spikeStagingBuf;
+      if (existing !== null && existing.byteLength >= requiredBytes) {
+        return true;
+      }
+      let nextCap =
+        existing !== null
+          ? existing.byteLength
+          : Math.min(SPIKE_STAGING_INITIAL_BYTES, this._maxBytes);
+      if (nextCap < 64) {
+        nextCap = Math.min(64, this._maxBytes);
+      }
+      while (nextCap < requiredBytes) {
+        nextCap *= 2;
+      }
+      if (nextCap > this._maxBytes) {
+        nextCap = this._maxBytes;
+      }
+      const grown = new Uint8Array(nextCap);
+      if (existing !== null && this._spikeStaging.byteLength > 0) {
+        grown.set(existing.subarray(0, this._spikeStaging.byteLength), 0);
+      }
+      this._spikeStagingBuf = grown;
+      return true;
+    }
+
+    _appendSpikeBytes(buf, start, end) {
+      const byteLen = end - start;
+      if (byteLen <= 0) {
+        return true;
+      }
+      const staging = this._spikeStaging;
+      const nextLen = staging.byteLength + byteLen;
+      if (!this._ensureSpikeStagingCapacity(nextLen)) {
+        return false;
+      }
+      const srcSlice =
+        start === 0 && end === buf.byteLength ? buf : buf.subarray(start, end);
+      this._spikeStagingBuf.set(srcSlice, staging.byteLength);
+      staging.byteLength = nextLen;
+      return true;
+    }
+
+    _resetPartialState(releaseSpikeBuffer = false) {
       this._activeFrame = null;
-      this._pendingChunks = [];
+      this._pendingChunks.length = 0;
       this._pendingBytes = 0;
       this._pendingNeededBytes = PACKET_HEADER_BYTES;
       this._skipBytesRemaining = 0;
-      this._resetSpikeStaging();
+      this._resetSpikeStaging(releaseSpikeBuffer);
     }
 
     _shouldSkipLargeWriteTexture(opcode, payloadBytes) {
@@ -554,7 +745,7 @@
 
     disableSpikeTrigger() {
       this._spikeTriggerEnabled = false;
-      this._resetSpikeStaging();
+      this._resetSpikeStaging(true);
       return this;
     }
 
@@ -564,7 +755,7 @@
 
     /**
      * Opens a staged frame window for the 30 FPS frame-spike trigger.
-     * Zero-allocation no-op when the spike trigger is disabled.
+     * Zero-allocation in both disabled and steady-state enabled modes.
      */
     beginFrame() {
       if (!this._spikeTriggerEnabled) {
@@ -572,17 +763,17 @@
       }
       this._spikeFrameActive = true;
       this._spikeFrameStartMs = this._now();
-      this._spikeStaging = {
-        oversized: false,
-        chunks: [],
-        byteLength: 0,
-        packetCount: 0,
-        opcodeCounts: {},
-        skippedLargeUploadPackets: 0,
-        skippedLargeUploadBytes: 0,
-        skippedLargeUploads: null,
-      };
-      this._spikePendingChunks = [];
+      const staging = this._spikeStaging;
+      staging.active = true;
+      staging.oversized = false;
+      staging.byteLength = 0;
+      staging.packetCount = 0;
+      staging.skippedLargeUploadPackets = 0;
+      staging.skippedLargeUploadBytes = 0;
+      this._spikeKnownOpcodeCounts.fill(0);
+      this._spikeUnknownOpcodeCounts = null;
+      this._spikeSkippedLargeUploads.length = 0;
+      this._spikePendingChunks.length = 0;
       this._spikePendingBytes = 0;
       this._spikePendingNeededBytes = PACKET_HEADER_BYTES;
       this._spikeSkipBytesRemaining = 0;
@@ -593,11 +784,16 @@
      * Closes a staged frame window opened by `beginFrame()`. Retains the staged
      * command snapshot strictly if `frameDurationMs > budgetMs` (within both
      * `maxSnapshots` and `maxRecordedBytes` ring bounds); otherwise discards it.
+     * Pass an optional reusable `out` object for zero-allocation steady-state calls.
      *
      * @param {number} [frameDurationMs]
+     * @param {object} [out]
      */
-    endFrame(frameDurationMs) {
+    endFrame(frameDurationMs, out) {
       if (!this._spikeTriggerEnabled || !this._spikeFrameActive) {
+        if (out && typeof out === 'object') {
+          return fillEndFrameResult(out, false, false, false, 0, 0, 0, 0);
+        }
         return EMPTY_END_FRAME_RESULT;
       }
 
@@ -618,50 +814,83 @@
         durationMs = frameDurationMs;
       }
 
-      const staged = this._spikeStaging;
-      this._resetSpikeStaging();
+      const staging = this._spikeStaging;
+      const packetCount = staging.packetCount;
+      const byteLength = staging.byteLength;
+      const oversized = staging.oversized;
+      const skippedLargeUploadPackets = staging.skippedLargeUploadPackets;
+      const skippedLargeUploadBytes = staging.skippedLargeUploadBytes;
 
       const spiked = durationMs > this._spikeBudgetMs;
-      if (!spiked || !staged || staged.packetCount === 0) {
-        return {
-          spiked,
-          captured: false,
-          dropped: false,
-          evictedFrames: 0,
-          frameDurationMs: durationMs,
-          byteLength: 0,
-          packetCount: 0,
-        };
+      if (!spiked || !staging.active || packetCount === 0) {
+        this._resetSpikeStaging(false);
+        return fillEndFrameResult(out, spiked, false, false, 0, durationMs, 0, 0);
       }
 
       this._observedFrames += 1;
 
-      if (staged.oversized || staged.byteLength > this._maxBytes) {
+      if (oversized || byteLength > this._maxBytes) {
+        this._resetSpikeStaging(true);
         this._nextFrameSeq += 1;
         this._capturedFrames += 1;
         this._droppedFrames += 1;
-        this._droppedRingPackets += staged.packetCount;
+        this._droppedRingPackets += packetCount;
         this._lastSpikeFrameMs = durationMs;
-        return {
-          spiked: true,
-          captured: false,
-          dropped: true,
-          evictedFrames: 0,
-          frameDurationMs: durationMs,
-          byteLength: staged.byteLength,
-          packetCount: staged.packetCount,
-        };
+        return fillEndFrameResult(out, true, false, true, 0, durationMs, byteLength, packetCount);
       }
 
-      const frameBytes = concatChunks(staged.chunks, staged.byteLength);
+      const frameBytes =
+        byteLength > 0 && this._spikeStagingBuf !== null
+          ? this._spikeStagingBuf.slice(0, byteLength)
+          : new Uint8Array(0);
+      const opcodeCounts = {};
+      const knownCounts = this._spikeKnownOpcodeCounts;
+      for (let op = 0; op < KNOWN_OPCODE_COUNT; op += 1) {
+        const count = knownCounts[op];
+        if (count > 0) {
+          const opName = OPCODE_NAME_ARRAY[op];
+          opcodeCounts[opName] = count;
+          this._opcodeCounts[opName] = (this._opcodeCounts[opName] || 0) + count;
+        }
+      }
+      if (this._spikeUnknownOpcodeCounts !== null) {
+        const unknown = this._spikeUnknownOpcodeCounts;
+        for (const key in unknown) {
+          if (Object.prototype.hasOwnProperty.call(unknown, key)) {
+            const count = unknown[key];
+            opcodeCounts[key] = count;
+            this._opcodeCounts[key] = (this._opcodeCounts[key] || 0) + count;
+          }
+        }
+      }
+
+      const frameSequence = this._nextFrameSeq++;
+      if (skippedLargeUploadPackets > 0) {
+        this._skippedLargeUploadPackets += skippedLargeUploadPackets;
+        this._skippedLargeUploadBytes += skippedLargeUploadBytes;
+        const skippedEntries = this._spikeSkippedLargeUploads;
+        for (
+          let i = 0;
+          i < skippedEntries.length &&
+          this._skippedLargeUploads.length < MAX_SKIPPED_UPLOAD_METADATA_ENTRIES;
+          i++
+        ) {
+          const entry = skippedEntries[i];
+          entry.frameSequence = frameSequence;
+          this._skippedLargeUploads.push(entry);
+        }
+      }
+
+      this._resetSpikeStaging(false);
+
       const frame = {
-        sequence: this._nextFrameSeq++,
+        sequence: frameSequence,
         data: frameBytes,
         byteLength: frameBytes.byteLength,
-        packetCount: staged.packetCount,
-        opcodeCounts: staged.opcodeCounts,
-        skippedLargeUploadPackets: staged.skippedLargeUploadPackets,
-        skippedLargeUploadBytes: staged.skippedLargeUploadBytes,
+        packetCount,
+        opcodeCounts,
+        skippedLargeUploadPackets,
+        skippedLargeUploadBytes,
         frameDurationMs: durationMs,
         spikeSnapshot: true,
       };
@@ -685,47 +914,25 @@
         this._peakRecordedBytes = this._totalBytes;
       }
 
-      if (staged.skippedLargeUploadPackets > 0) {
-        this._skippedLargeUploadPackets += staged.skippedLargeUploadPackets;
-        this._skippedLargeUploadBytes += staged.skippedLargeUploadBytes;
-        if (staged.skippedLargeUploads) {
-          for (
-            let i = 0;
-            i < staged.skippedLargeUploads.length &&
-            this._skippedLargeUploads.length < MAX_SKIPPED_UPLOAD_METADATA_ENTRIES;
-            i++
-          ) {
-            const entry = staged.skippedLargeUploads[i];
-            entry.frameSequence = frame.sequence;
-            this._skippedLargeUploads.push(entry);
-          }
-        }
-      }
-
-      const keys = Object.keys(frame.opcodeCounts);
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        this._opcodeCounts[key] = (this._opcodeCounts[key] || 0) + frame.opcodeCounts[key];
-      }
-
       this._spikeSnapshotsCaptured += 1;
       this._lastSpikeFrameMs = durationMs;
 
-      return {
-        spiked: true,
-        captured: true,
-        dropped: false,
-        evictedFrames: evictedNow,
-        frameDurationMs: durationMs,
-        byteLength: frame.byteLength,
-        packetCount: frame.packetCount,
-      };
+      return fillEndFrameResult(
+        out,
+        true,
+        true,
+        false,
+        evictedNow,
+        durationMs,
+        frame.byteLength,
+        frame.packetCount
+      );
     }
 
     stop() {
       this._recording = false;
       this._spikeTriggerEnabled = false;
-      this._resetPartialState();
+      this._resetPartialState(true);
       return this;
     }
 
@@ -751,7 +958,26 @@
       this._spikeSnapshotsCaptured = 0;
       this._lastSpikeFrameMs = 0;
       this._bypassedPackets = 0;
-      this._resetPartialState();
+      this._resetPartialState(true);
+      return this;
+    }
+
+    /**
+     * Resets all retained frames, partial staging state, and telemetry counters.
+     */
+    reset() {
+      return this.clear();
+    }
+
+    /**
+     * Idempotently stops recording, disables spike triggering, and releases all
+     * retained frames and pre-allocated staging buffers.
+     */
+    destroy() {
+      this._destroyed = true;
+      this._recording = false;
+      this._spikeTriggerEnabled = false;
+      this.clear();
       return this;
     }
 
@@ -799,14 +1025,15 @@
       this._totalBytes -= evicted.byteLength;
       this._totalPackets -= evicted.packetCount;
 
-      const keys = Object.keys(evicted.opcodeCounts);
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        const nextCount = (this._opcodeCounts[key] || 0) - evicted.opcodeCounts[key];
-        if (nextCount > 0) {
-          this._opcodeCounts[key] = nextCount;
-        } else {
-          delete this._opcodeCounts[key];
+      const evictedCounts = evicted.opcodeCounts;
+      for (const key in evictedCounts) {
+        if (Object.prototype.hasOwnProperty.call(evictedCounts, key)) {
+          const nextCount = (this._opcodeCounts[key] || 0) - evictedCounts[key];
+          if (nextCount > 0) {
+            this._opcodeCounts[key] = nextCount;
+          } else {
+            delete this._opcodeCounts[key];
+          }
         }
       }
 
@@ -819,8 +1046,11 @@
     _commitActiveFrame() {
       const active = this._activeFrame;
       this._activeFrame = null;
+      const res = this._ingestResult;
       if (!active || active.skip) {
-        return { completed: 0, dropped: 0 };
+        res.completed = 0;
+        res.dropped = 0;
+        return res;
       }
 
       this._observedFrames += 1;
@@ -830,7 +1060,9 @@
         this._capturedFrames += 1;
         this._droppedFrames += 1;
         this._droppedRingPackets += active.packetCount;
-        return { completed: 1, dropped: 1 };
+        res.completed = 1;
+        res.dropped = 1;
+        return res;
       }
 
       if (this._stopOnBudget) {
@@ -839,7 +1071,9 @@
           this._totalBytes + active.byteLength > this._maxBytes
         ) {
           this._triggerBudgetStop();
-          return { completed: 0, dropped: 1 };
+          res.completed = 0;
+          res.dropped = 1;
+          return res;
         }
       }
 
@@ -858,7 +1092,9 @@
       if (frame.byteLength > this._maxBytes) {
         this._droppedFrames += 1;
         this._droppedRingPackets += frame.packetCount;
-        return { completed: 1, dropped: 1 };
+        res.completed = 1;
+        res.dropped = 1;
+        return res;
       }
 
       let droppedNow = 0;
@@ -879,13 +1115,16 @@
         this._peakRecordedBytes = this._totalBytes;
       }
 
-      const keys = Object.keys(frame.opcodeCounts);
-      for (let i = 0; i < keys.length; i++) {
-        const key = keys[i];
-        this._opcodeCounts[key] = (this._opcodeCounts[key] || 0) + frame.opcodeCounts[key];
+      const frameCounts = frame.opcodeCounts;
+      for (const key in frameCounts) {
+        if (Object.prototype.hasOwnProperty.call(frameCounts, key)) {
+          this._opcodeCounts[key] = (this._opcodeCounts[key] || 0) + frameCounts[key];
+        }
       }
 
-      return { completed: 1, dropped: droppedNow };
+      res.completed = 1;
+      res.dropped = droppedNow;
+      return res;
     }
 
     _ingestPacket(opcode, packetBytesCopy) {
@@ -915,9 +1154,12 @@
             };
       }
 
+      const res = this._ingestResult;
       if (!this._activeFrame) {
         // Ignore packets outside a BeginFrame..Present boundary.
-        return { completed: 0, dropped: 0 };
+        res.completed = 0;
+        res.dropped = 0;
+        return res;
       }
 
       if (this._activeFrame.skip) {
@@ -927,7 +1169,9 @@
           this._skippedFrames += 1;
           this._nextFrameSeq += 1;
         }
-        return { completed: 0, dropped: 0 };
+        res.completed = 0;
+        res.dropped = 0;
+        return res;
       }
 
       const opName = getOpcodeName(opcode);
@@ -941,33 +1185,28 @@
         return this._commitActiveFrame();
       }
 
-      return { completed: 0, dropped: 0 };
+      res.completed = 0;
+      res.dropped = 0;
+      return res;
     }
 
-    _recordSpikeChunk(bytes) {
+    _recordSpikeChunk(bytes, out) {
       let src = toUint8Array(bytes);
       const srcLen = src.byteLength;
       if (srcLen === 0) {
-        return EMPTY_CHUNK_RESULT;
+        return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
       }
 
       const staging = this._spikeStaging;
-      if (!staging) {
+      if (!staging.active) {
         this._bypassedPackets += 1;
-        return EMPTY_CHUNK_RESULT;
+        return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
       }
 
       if (this._spikeSkipBytesRemaining > 0) {
         if (src.byteLength <= this._spikeSkipBytesRemaining) {
           this._spikeSkipBytesRemaining -= src.byteLength;
-          return {
-            recordedBytes: srcLen,
-            packetsParsed: 0,
-            completedFrames: 0,
-            droppedFrames: 0,
-            skippedLargeUploadPackets: 0,
-            skippedLargeUploadBytes: 0,
-          };
+          return fillChunkResult(out, srcLen, 0, 0, 0, 0, 0);
         }
         src = src.subarray(this._spikeSkipBytesRemaining);
         this._spikeSkipBytesRemaining = 0;
@@ -979,14 +1218,7 @@
         if (combinedLen < this._spikePendingNeededBytes) {
           this._spikePendingChunks.push(copyBytes(src));
           this._spikePendingBytes = combinedLen;
-          return {
-            recordedBytes: srcLen,
-            packetsParsed: 0,
-            completedFrames: 0,
-            droppedFrames: 0,
-            skippedLargeUploadPackets: 0,
-            skippedLargeUploadBytes: 0,
-          };
+          return fillChunkResult(out, srcLen, 0, 0, 0, 0, 0);
         }
 
         buf = new Uint8Array(combinedLen);
@@ -996,7 +1228,7 @@
           writeOffset += this._spikePendingChunks[i].byteLength;
         }
         buf.set(src, writeOffset);
-        this._spikePendingChunks = [];
+        this._spikePendingChunks.length = 0;
         this._spikePendingBytes = 0;
         this._spikePendingNeededBytes = PACKET_HEADER_BYTES;
       } else {
@@ -1004,15 +1236,16 @@
       }
 
       const len = buf.byteLength;
-      const view = new DataView(buf.buffer, buf.byteOffset, len);
       let offset = 0;
       let packetsParsed = 0;
       let chunkSkippedPackets = 0;
       let chunkSkippedBytes = 0;
+      let copyRunStart = -1;
+      const knownCounts = this._spikeKnownOpcodeCounts;
 
       while (offset + PACKET_HEADER_BYTES <= len) {
-        const opcode = view.getUint16(offset, true);
-        const payloadBytes = view.getUint32(offset + 4, true);
+        const opcode = readU16LE(buf, offset);
+        const payloadBytes = readU32LE(buf, offset + 4);
         const packetLen = PACKET_HEADER_BYTES + payloadBytes;
 
         if (this._shouldSkipLargeWriteTexture(opcode, payloadBytes)) {
@@ -1022,15 +1255,17 @@
             break;
           }
 
+          if (copyRunStart !== -1) {
+            this._appendSpikeBytes(buf, copyRunStart, offset);
+            copyRunStart = -1;
+          }
+
           staging.skippedLargeUploadPackets += 1;
           staging.skippedLargeUploadBytes += packetLen;
-          if (!staging.skippedLargeUploads) {
-            staging.skippedLargeUploads = [];
-          }
-          if (staging.skippedLargeUploads.length < MAX_SKIPPED_UPLOAD_METADATA_ENTRIES) {
-            staging.skippedLargeUploads.push(
+          if (this._spikeSkippedLargeUploads.length < MAX_SKIPPED_UPLOAD_METADATA_ENTRIES) {
+            this._spikeSkippedLargeUploads.push(
               parseWriteTextureMetadata(
-                view,
+                buf,
                 offset + PACKET_HEADER_BYTES,
                 payloadBytes,
                 packetLen,
@@ -1051,11 +1286,14 @@
           continue;
         }
 
-        if (!staging.oversized && staging.byteLength + packetLen > this._maxBytes) {
-          // Immediately release staged chunks so an oversized spike frame can never
+        const pendingRunBytes = copyRunStart !== -1 ? offset - copyRunStart : 0;
+        if (!staging.oversized && staging.byteLength + pendingRunBytes + packetLen > this._maxBytes) {
+          // Immediately release staged buffer so an oversized spike frame can never
           // exceed maxRecordedBytes (16 MiB ring cap) in renderer RAM.
+          staging.byteLength += pendingRunBytes;
+          copyRunStart = -1;
           staging.oversized = true;
-          staging.chunks = null;
+          this._spikeStagingBuf = null;
         }
 
         if (staging.oversized) {
@@ -1076,28 +1314,36 @@
           break;
         }
 
-        const packetCopy = copyBytes(buf.subarray(offset, offset + packetLen));
-        const opName = getOpcodeName(opcode);
-        staging.chunks.push(packetCopy);
-        staging.byteLength += packetCopy.byteLength;
+        if (copyRunStart === -1) {
+          copyRunStart = offset;
+        }
         staging.packetCount += 1;
-        staging.opcodeCounts[opName] = (staging.opcodeCounts[opName] || 0) + 1;
+        if (opcode < KNOWN_OPCODE_COUNT) {
+          knownCounts[opcode] += 1;
+        } else {
+          if (this._spikeUnknownOpcodeCounts === null) {
+            this._spikeUnknownOpcodeCounts = {};
+          }
+          const opName = getOpcodeName(opcode);
+          this._spikeUnknownOpcodeCounts[opName] =
+            (this._spikeUnknownOpcodeCounts[opName] || 0) + 1;
+        }
         packetsParsed += 1;
         offset += packetLen;
       }
 
+      if (copyRunStart !== -1 && !staging.oversized) {
+        this._appendSpikeBytes(buf, copyRunStart, offset);
+      }
+
       if (offset < len) {
         const remainder = copyBytes(buf.subarray(offset, len));
-        this._spikePendingChunks = [remainder];
+        this._spikePendingChunks.length = 0;
+        this._spikePendingChunks.push(remainder);
         this._spikePendingBytes = remainder.byteLength;
         if (remainder.byteLength >= PACKET_HEADER_BYTES) {
-          const remView = new DataView(
-            remainder.buffer,
-            remainder.byteOffset,
-            remainder.byteLength
-          );
-          const remOpcode = remView.getUint16(0, true);
-          const remPayloadBytes = remView.getUint32(4, true);
+          const remOpcode = readU16LE(remainder, 0);
+          const remPayloadBytes = readU32LE(remainder, 4);
           if (this._shouldSkipLargeWriteTexture(remOpcode, remPayloadBytes)) {
             this._spikePendingNeededBytes = PACKET_HEADER_BYTES + WRITE_TEXTURE_HEADER_BYTES;
           } else {
@@ -1108,14 +1354,15 @@
         }
       }
 
-      return {
-        recordedBytes: srcLen,
+      return fillChunkResult(
+        out,
+        srcLen,
         packetsParsed,
-        completedFrames: 0,
-        droppedFrames: 0,
-        skippedLargeUploadPackets: chunkSkippedPackets,
-        skippedLargeUploadBytes: chunkSkippedBytes,
-      };
+        0,
+        0,
+        chunkSkippedPackets,
+        chunkSkippedBytes
+      );
     }
 
     /**
@@ -1125,6 +1372,7 @@
      * frozen singleton immediately with zero allocations.
      *
      * @param {Uint8Array|ArrayBufferView|ArrayBuffer|SharedArrayBuffer} bytes
+     * @param {object} [out] Optional reusable result object for zero-allocation steady-state calls.
      * @returns {{
      *   recordedBytes: number,
      *   packetsParsed: number,
@@ -1134,35 +1382,28 @@
      *   skippedLargeUploadBytes: number
      * }}
      */
-    recordChunk(bytes) {
+    recordChunk(bytes, out) {
       if (!this._recording && (!this._spikeTriggerEnabled || !this._spikeFrameActive)) {
         if (bytes && bytes.byteLength > 0) {
           this._bypassedPackets += 1;
         }
-        return EMPTY_CHUNK_RESULT;
+        return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
       }
 
       if (this._spikeTriggerEnabled && this._spikeFrameActive) {
-        return this._recordSpikeChunk(bytes);
+        return this._recordSpikeChunk(bytes, out);
       }
 
       let src = toUint8Array(bytes);
       const srcLen = src.byteLength;
       if (srcLen === 0) {
-        return EMPTY_CHUNK_RESULT;
+        return out && typeof out === 'object' ? fillChunkResult(out, 0, 0, 0, 0, 0, 0) : EMPTY_CHUNK_RESULT;
       }
 
       if (this._skipBytesRemaining > 0) {
         if (src.byteLength <= this._skipBytesRemaining) {
           this._skipBytesRemaining -= src.byteLength;
-          return {
-            recordedBytes: srcLen,
-            packetsParsed: 0,
-            completedFrames: 0,
-            droppedFrames: 0,
-            skippedLargeUploadPackets: 0,
-            skippedLargeUploadBytes: 0,
-          };
+          return fillChunkResult(out, srcLen, 0, 0, 0, 0, 0);
         }
         src = src.subarray(this._skipBytesRemaining);
         this._skipBytesRemaining = 0;
@@ -1174,14 +1415,7 @@
         if (combinedLen < this._pendingNeededBytes) {
           this._pendingChunks.push(copyBytes(src));
           this._pendingBytes = combinedLen;
-          return {
-            recordedBytes: srcLen,
-            packetsParsed: 0,
-            completedFrames: 0,
-            droppedFrames: 0,
-            skippedLargeUploadPackets: 0,
-            skippedLargeUploadBytes: 0,
-          };
+          return fillChunkResult(out, srcLen, 0, 0, 0, 0, 0);
         }
 
         buf = new Uint8Array(combinedLen);
@@ -1191,7 +1425,7 @@
           writeOffset += this._pendingChunks[i].byteLength;
         }
         buf.set(src, writeOffset);
-        this._pendingChunks = [];
+        this._pendingChunks.length = 0;
         this._pendingBytes = 0;
         this._pendingNeededBytes = PACKET_HEADER_BYTES;
       } else {
@@ -1199,7 +1433,6 @@
       }
 
       const len = buf.byteLength;
-      const view = new DataView(buf.buffer, buf.byteOffset, len);
       let offset = 0;
       let packetsParsed = 0;
       let completedFrames = 0;
@@ -1208,9 +1441,9 @@
       let chunkSkippedBytes = 0;
 
       while (offset + PACKET_HEADER_BYTES <= len) {
-        const opcode = view.getUint16(offset, true);
+        const opcode = readU16LE(buf, offset);
         // flags at offset + 2 (uint16 LE) preserved verbatim in raw packet bytes.
-        const payloadBytes = view.getUint32(offset + 4, true);
+        const payloadBytes = readU32LE(buf, offset + 4);
         const packetLen = PACKET_HEADER_BYTES + payloadBytes;
         const skipLargeWriteTexture = this._shouldSkipLargeWriteTexture(opcode, payloadBytes);
 
@@ -1223,7 +1456,7 @@
 
           if (
             this._recordSkippedLargeWriteTexture(
-              view,
+              buf,
               offset + PACKET_HEADER_BYTES,
               payloadBytes,
               packetLen
@@ -1252,28 +1485,30 @@
               ) {
                 this._triggerBudgetStop();
                 droppedFrames += 1;
-                return {
-                  recordedBytes: srcLen,
+                return fillChunkResult(
+                  out,
+                  srcLen,
                   packetsParsed,
                   completedFrames,
                   droppedFrames,
-                  skippedLargeUploadPackets: chunkSkippedPackets,
-                  skippedLargeUploadBytes: chunkSkippedBytes,
-                };
+                  chunkSkippedPackets,
+                  chunkSkippedBytes
+                );
               }
             }
           } else if (this._activeFrame && !this._activeFrame.skip) {
             if (this._totalBytes + this._activeFrame.byteLength + packetLen > this._maxBytes) {
               this._triggerBudgetStop();
               droppedFrames += 1;
-              return {
-                recordedBytes: srcLen,
+              return fillChunkResult(
+                out,
+                srcLen,
                 packetsParsed,
                 completedFrames,
                 droppedFrames,
-                skippedLargeUploadPackets: chunkSkippedPackets,
-                skippedLargeUploadBytes: chunkSkippedBytes,
-              };
+                chunkSkippedPackets,
+                chunkSkippedBytes
+              );
             }
           }
         } else if (opcode !== OPCODES.BEGIN_FRAME) {
@@ -1334,25 +1569,26 @@
         offset += packetLen;
 
         if (!this._recording) {
-          return {
-            recordedBytes: srcLen,
+          return fillChunkResult(
+            out,
+            srcLen,
             packetsParsed,
             completedFrames,
             droppedFrames,
-            skippedLargeUploadPackets: chunkSkippedPackets,
-            skippedLargeUploadBytes: chunkSkippedBytes,
-          };
+            chunkSkippedPackets,
+            chunkSkippedBytes
+          );
         }
       }
 
       if (offset < len) {
         const remainder = copyBytes(buf.subarray(offset, len));
-        this._pendingChunks = [remainder];
+        this._pendingChunks.length = 0;
+        this._pendingChunks.push(remainder);
         this._pendingBytes = remainder.byteLength;
         if (remainder.byteLength >= PACKET_HEADER_BYTES) {
-          const remView = new DataView(remainder.buffer, remainder.byteOffset, remainder.byteLength);
-          const remOpcode = remView.getUint16(0, true);
-          const remPayloadBytes = remView.getUint32(4, true);
+          const remOpcode = readU16LE(remainder, 0);
+          const remPayloadBytes = readU32LE(remainder, 4);
           if (this._shouldSkipLargeWriteTexture(remOpcode, remPayloadBytes)) {
             this._pendingNeededBytes = PACKET_HEADER_BYTES + WRITE_TEXTURE_HEADER_BYTES;
           } else {
@@ -1363,14 +1599,15 @@
         }
       }
 
-      return {
-        recordedBytes: srcLen,
+      return fillChunkResult(
+        out,
+        srcLen,
         packetsParsed,
         completedFrames,
         droppedFrames,
-        skippedLargeUploadPackets: chunkSkippedPackets,
-        skippedLargeUploadBytes: chunkSkippedBytes,
-      };
+        chunkSkippedPackets,
+        chunkSkippedBytes
+      );
     }
 
     /**
@@ -1518,6 +1755,14 @@
         : null;
 
       let attached = true;
+      const chunkResultScratch = {
+        recordedBytes: 0,
+        packetsParsed: 0,
+        completedFrames: 0,
+        droppedFrames: 0,
+        skippedLargeUploadPackets: 0,
+        skippedLargeUploadBytes: 0,
+      };
 
       function interceptedExecuteCommandBuffer(input) {
         if (attached) {
@@ -1526,7 +1771,7 @@
             (recorder._spikeTriggerEnabled && recorder._spikeFrameActive)
           ) {
             if (isBinaryInput(input)) {
-              recorder.recordChunk(input);
+              recorder.recordChunk(input, chunkResultScratch);
             }
           } else if (input && input.byteLength > 0 && isBinaryInput(input)) {
             recorder._bypassedPackets += 1;
@@ -1716,7 +1961,6 @@
       return [];
     }
 
-    const view = new DataView(src.buffer, src.byteOffset, len);
     const frames = [];
 
     let offset = 0;
@@ -1733,9 +1977,9 @@
         break;
       }
 
-      const opcode = view.getUint16(offset, true);
+      const opcode = readU16LE(src, offset);
       // flags at offset + 2 (uint16 LE) preserved verbatim in frame slice.
-      const payloadSize = view.getUint32(offset + 4, true);
+      const payloadSize = readU32LE(src, offset + 4);
       const packetLen = PACKET_HEADER_BYTES + payloadSize;
 
       if (offset + packetLen > len) {
@@ -2029,6 +2273,24 @@
       this._replayTotalPackets = 0;
       this._replayTotalBytes = 0;
       this._replayErrors = [];
+    }
+
+    reset() {
+      this._loaded = false;
+      this._frames = [];
+      this._sidecar = null;
+      this._sourceByteLength = 0;
+      this._totalBytes = 0;
+      this._totalPackets = 0;
+      this._completeFrameCount = 0;
+      this._truncatedFrameCount = 0;
+      this._opcodeCounts = {};
+      this._resetReplayStats();
+      return this;
+    }
+
+    destroy() {
+      return this.reset();
     }
 
     /**

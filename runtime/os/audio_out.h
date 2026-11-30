@@ -66,6 +66,8 @@ public:
         pos_ = 0.0;
         prev_[0] = prev_[1] = 0.0f;
     }
+    bool is_passthrough() const { return passthrough_; }
+
     // Appends the resampled frames to `out`.
     void process(const float* in, uint32_t frames, std::vector<float>& out) {
         if (in == nullptr || frames == 0) {
@@ -125,6 +127,7 @@ public:
         primed_ = false;
         was_playing_ = false;
         stats_ = Stats{};
+        stats_.events.reserve(kMaxUnderrunEvents);
         last_push_us_ = 0;
     }
 
@@ -134,25 +137,21 @@ public:
             return;
         }
         std::lock_guard<std::mutex> lock(m_);
-        if (cap_ == 0 || buf_.empty()) {
-            stats_.overrun_frames += frames;
+        push_locked(stereo, frames, now_us);
+    }
+
+    // Combined present-counter update + audio push under a single lock and clock read.
+    void push_with_present(const float* stereo, uint32_t frames, bool has_present, uint64_t present_index) {
+        if (stereo == nullptr || frames == 0) {
             return;
         }
-        const uint32_t room = cap_ - count_;
-        const uint32_t n = std::min(frames, room);
-        for (uint32_t i = 0; i < n; ++i) {
-            const size_t slot = (static_cast<size_t>(head_) + count_ + i) % cap_;
-            buf_[2 * slot] = stereo[2 * i];
-            buf_[2 * slot + 1] = stereo[2 * i + 1];
+        const uint64_t now_us = steady_now_us();
+        std::lock_guard<std::mutex> lock(m_);
+        if (has_present && (present_change_us_ == 0 || present_index != present_index_)) {
+            present_index_ = present_index;
+            present_change_us_ = now_us;
         }
-        count_ += n;
-        if (frames > 0) {
-            last_push_us_ = now_us;
-            fill_at_push_ = count_;
-        }
-        stats_.frames_in += n;
-        stats_.overrun_frames += frames - n;
-        if (!primed_ && count_ >= prebuffer_) primed_ = true;
+        push_locked(stereo, frames, now_us);
     }
 
     // The guest present counter, sampled by the producer; its last change time stands in for "frames stopped".
@@ -177,15 +176,23 @@ public:
         const uint32_t fill_before = count_;
         if (primed_ && cap_ != 0 && !buf_.empty()) {
             n = std::min(frames, count_);
-            for (uint32_t i = 0; i < n; ++i) {
-                const size_t slot = (static_cast<size_t>(head_) + i) % cap_;
-                out[2 * i] = buf_[2 * slot];
-                out[2 * i + 1] = buf_[2 * slot + 1];
+            if (n > 0) {
+                const uint32_t first = std::min(n, cap_ - head_);
+                std::memcpy(out, buf_.data() + static_cast<size_t>(head_) * 2,
+                            static_cast<size_t>(first) * 2 * sizeof(float));
+                const uint32_t second = n - first;
+                if (second > 0) {
+                    std::memcpy(out + static_cast<size_t>(first) * 2, buf_.data(),
+                                static_cast<size_t>(second) * 2 * sizeof(float));
+                }
+                head_ += n;
+                if (head_ >= cap_) {
+                    head_ -= cap_;
+                }
+                count_ -= n;
+                stats_.frames_played += n;
+                was_playing_ = true;
             }
-            head_ = static_cast<uint32_t>((static_cast<size_t>(head_) + n) % cap_);
-            count_ -= n;
-            stats_.frames_played += n;
-            if (n > 0) was_playing_ = true;
         }
         if (n < frames) {
             std::memset(out + 2 * static_cast<size_t>(n), 0, sizeof(float) * 2 * (frames - n));
@@ -229,6 +236,35 @@ public:
     }
 
 private:
+    void push_locked(const float* stereo, uint32_t frames, uint64_t now_us) {
+        if (cap_ == 0 || buf_.empty()) {
+            stats_.overrun_frames += frames;
+            return;
+        }
+        const uint32_t room = cap_ - count_;
+        const uint32_t n = std::min(frames, room);
+        if (n > 0) {
+            uint32_t tail = head_ + count_;
+            if (tail >= cap_) {
+                tail -= cap_;
+            }
+            const uint32_t first = std::min(n, cap_ - tail);
+            std::memcpy(buf_.data() + static_cast<size_t>(tail) * 2, stereo,
+                        static_cast<size_t>(first) * 2 * sizeof(float));
+            const uint32_t second = n - first;
+            if (second > 0) {
+                std::memcpy(buf_.data(), stereo + static_cast<size_t>(first) * 2,
+                            static_cast<size_t>(second) * 2 * sizeof(float));
+            }
+            count_ += n;
+        }
+        last_push_us_ = now_us;
+        fill_at_push_ = count_;
+        stats_.frames_in += n;
+        stats_.overrun_frames += frames - n;
+        if (!primed_ && count_ >= prebuffer_) primed_ = true;
+    }
+
     mutable std::mutex m_;
     std::vector<float> buf_;
     uint32_t cap_ = 0, prebuffer_ = 0, head_ = 0, count_ = 0;
@@ -256,10 +292,16 @@ public:
     void push(const float* stereo, uint32_t frames, uint32_t sample_rate) {
         if (!stereo || sample_rate != kSourceRate || frames == 0) return;
         std::lock_guard<std::mutex> lock(m_);
+        const bool has_present = (present_fn_ != nullptr);
+        const uint64_t present = has_present ? present_fn_() : 0u;
+        if (rs_.is_passthrough()) {
+            // 48 kHz -> 48 kHz common path: write directly into JitterBuffer without a scratch copy.
+            jb_.push_with_present(stereo, frames, has_present, present);
+            return;
+        }
         scratch_.clear();
         rs_.process(stereo, frames, scratch_);
-        if (present_fn_) jb_.note_present(present_fn_());
-        jb_.push(scratch_.data(), static_cast<uint32_t>(scratch_.size() / 2));
+        jb_.push_with_present(scratch_.data(), static_cast<uint32_t>(scratch_.size() / 2), has_present, present);
     }
     static void sink(void* user, const float* stereo, uint32_t frames, uint32_t sample_rate) {
         static_cast<Feed*>(user)->push(stereo, frames, sample_rate);

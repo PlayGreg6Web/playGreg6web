@@ -175,6 +175,7 @@ mod rebase;
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::{self, Write as _};
 use std::fs;
@@ -1812,31 +1813,28 @@ pub fn render_manifest(r: &ProgramReport, options: &ProgramOptions) -> String {
                             .collect(),
                     ),
                 ),
-                (
-                    "registration",
-                    {
-                        let reg = obj([
-                            (
-                                "register_function",
-                                Json::Str(register_function_symbol(&m.module)),
-                            ),
-                            ("table_symbol", Json::Str(table)),
-                            ("count", num(m.functions)),
-                            ("first", opt_hex(m.first_function)),
-                            ("last", opt_hex(m.last_function)),
-                        ]);
-                        match (r.indirect_dispatch, reg) {
-                            (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
-                                fields.push((
-                                    "shard_dispatch_symbol".to_string(),
-                                    Json::Str(shard_dispatch_table_symbol(&m.module)),
-                                ));
-                                Json::Obj(fields)
-                            }
-                            (_, reg) => reg,
+                ("registration", {
+                    let reg = obj([
+                        (
+                            "register_function",
+                            Json::Str(register_function_symbol(&m.module)),
+                        ),
+                        ("table_symbol", Json::Str(table)),
+                        ("count", num(m.functions)),
+                        ("first", opt_hex(m.first_function)),
+                        ("last", opt_hex(m.last_function)),
+                    ]);
+                    match (r.indirect_dispatch, reg) {
+                        (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
+                            fields.push((
+                                Cow::Borrowed("shard_dispatch_symbol"),
+                                Json::Str(shard_dispatch_table_symbol(&m.module)),
+                            ));
+                            Json::Obj(fields)
                         }
-                    },
-                ),
+                        (_, reg) => reg,
+                    }
+                }),
                 (
                     "bridge",
                     obj([
@@ -1984,7 +1982,7 @@ pub fn render_manifest(r: &ProgramReport, options: &ProgramOptions) -> String {
                     // Only another memory model than the default is recorded.
                     let build = match (memory_model_json(&b.memory), build) {
                         (Some(memory), Json::Obj(mut fields)) => {
-                            fields.push(("memory_model".to_string(), memory));
+                            fields.push((Cow::Borrowed("memory_model"), memory));
                             Json::Obj(fields)
                         }
                         (_, build) => build,
@@ -1993,7 +1991,7 @@ pub fn render_manifest(r: &ProgramReport, options: &ProgramOptions) -> String {
                     match (b.indirect_dispatch, build) {
                         (IndirectDispatch::Shard, Json::Obj(mut fields)) => {
                             fields.push((
-                                "indirect_dispatch".to_string(),
+                                Cow::Borrowed("indirect_dispatch"),
                                 Json::Str(b.indirect_dispatch.as_str().into()),
                             ));
                             Json::Obj(fields)
@@ -2088,7 +2086,7 @@ pub fn render_manifest(r: &ProgramReport, options: &ProgramOptions) -> String {
             Json::Arr(r.files.iter().map(super::file_json).collect()),
         ),
     ]);
-    let mut out = String::new();
+    let mut out = String::with_capacity(64 * 1024 + r.imports.len() * 256);
     manifest.render(&mut out, 0);
     out.push('\n');
     out

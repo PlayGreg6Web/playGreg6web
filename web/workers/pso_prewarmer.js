@@ -303,14 +303,31 @@
     state.lo = lo;
   }
 
+  const RECIPE_KEY_HASH_STATE = { hi: FNV1A_64_INIT_HI, lo: FNV1A_64_INIT_LO };
+
   function fnv1a64Hex(str) {
-    const state = { hi: FNV1A_64_INIT_HI, lo: FNV1A_64_INIT_LO };
+    const state = RECIPE_KEY_HASH_STATE;
+    state.hi = FNV1A_64_INIT_HI;
+    state.lo = FNV1A_64_INIT_LO;
     fnv1a64UpdateString(state, String(str));
     return (
       '0x' +
       (state.hi >>> 0).toString(16).padStart(8, '0') +
       (state.lo >>> 0).toString(16).padStart(8, '0')
     );
+  }
+
+  function isCanonicalLowerHex64(str) {
+    if (str.length !== 18 || str.charCodeAt(0) !== 48 || str.charCodeAt(1) !== 120) {
+      return false;
+    }
+    for (let i = 2; i < 18; i += 1) {
+      const c = str.charCodeAt(i);
+      if (!((c >= 48 && c <= 57) || (c >= 97 && c <= 102))) {
+        return false;
+      }
+    }
+    return true;
   }
 
   function formatHexDigits(hex) {
@@ -329,6 +346,47 @@
     if (val === undefined || val === null) {
       return null;
     }
+    if (typeof val === 'string') {
+      if (isCanonicalLowerHex64(val)) {
+        return val;
+      }
+      if (val.length === 0 || val.length > 96) {
+        return null;
+      }
+      if (UNSAFE_CODE_RE.test(val)) {
+        return null;
+      }
+
+      let m = HEX_ONLY_RE.exec(val);
+      if (m) {
+        return formatHexDigits(m[1]);
+      }
+      m = PREFIXED_HASH_RE.exec(val);
+      if (m) {
+        return formatHexDigits(m[1]);
+      }
+      m = NUM_TOKEN_RE.exec(val);
+      if (m) {
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n) && n >= 0) {
+          return `0x${n.toString(16).padStart(16, '0')}`;
+        }
+        return null;
+      }
+      m = BI_TOKEN_RE.exec(val);
+      if (m) {
+        try {
+          const bi = BigInt(m[1]);
+          if (bi >= 0n && bi <= U64_MASK) {
+            return `0x${bi.toString(16).padStart(16, '0')}`;
+          }
+        } catch (_err) {
+          return null;
+        }
+        return null;
+      }
+      return null;
+    }
     if (typeof val === 'bigint') {
       if (val < 0n || val > U64_MASK) {
         return null;
@@ -340,41 +398,6 @@
         return null;
       }
       return `0x${val.toString(16).padStart(16, '0')}`;
-    }
-    if (typeof val !== 'string' || val.length === 0 || val.length > 96) {
-      return null;
-    }
-    if (UNSAFE_CODE_RE.test(val)) {
-      return null;
-    }
-
-    let m = HEX_ONLY_RE.exec(val);
-    if (m) {
-      return formatHexDigits(m[1]);
-    }
-    m = PREFIXED_HASH_RE.exec(val);
-    if (m) {
-      return formatHexDigits(m[1]);
-    }
-    m = NUM_TOKEN_RE.exec(val);
-    if (m) {
-      const n = Number(m[1]);
-      if (Number.isSafeInteger(n) && n >= 0) {
-        return `0x${n.toString(16).padStart(16, '0')}`;
-      }
-      return null;
-    }
-    m = BI_TOKEN_RE.exec(val);
-    if (m) {
-      try {
-        const bi = BigInt(m[1]);
-        if (bi >= 0n && bi <= U64_MASK) {
-          return `0x${bi.toString(16).padStart(16, '0')}`;
-        }
-      } catch (_err) {
-        return null;
-      }
-      return null;
     }
     return null;
   }
@@ -395,20 +418,18 @@
     if (!mod || (typeof mod !== 'object' && typeof mod !== 'function')) {
       return null;
     }
-    const candidates = [
-      mod.wgpkHash,
-      mod.shaderHash,
-      mod.hashHex,
-      mod.hash,
-      mod.shaderId,
-      mod.moduleId,
-    ];
-    for (let i = 0; i < candidates.length; i += 1) {
-      const normalized = normalizeShaderHash(candidates[i]);
-      if (normalized !== null) {
-        return normalized;
-      }
-    }
+    let normalized = normalizeShaderHash(mod.wgpkHash);
+    if (normalized !== null) return normalized;
+    normalized = normalizeShaderHash(mod.shaderHash);
+    if (normalized !== null) return normalized;
+    normalized = normalizeShaderHash(mod.hashHex);
+    if (normalized !== null) return normalized;
+    normalized = normalizeShaderHash(mod.hash);
+    if (normalized !== null) return normalized;
+    normalized = normalizeShaderHash(mod.shaderId);
+    if (normalized !== null) return normalized;
+    normalized = normalizeShaderHash(mod.moduleId);
+    if (normalized !== null) return normalized;
     if (typeof mod.label === 'string') {
       const m = WGPK_LABEL_RE.exec(mod.label);
       if (m) {
@@ -650,11 +671,13 @@
       return { ok: false, value: null };
     }
     const out = {};
+    let hasAny = false;
     if (prim.topology !== undefined) {
       if (typeof prim.topology !== 'string' || !VALID_PRIMITIVE_TOPOLOGIES.has(prim.topology)) {
         return { ok: false, value: null };
       }
       out.topology = prim.topology;
+      hasAny = true;
     }
     if (prim.stripIndexFormat !== undefined && prim.stripIndexFormat !== null) {
       if (
@@ -664,26 +687,30 @@
         return { ok: false, value: null };
       }
       out.stripIndexFormat = prim.stripIndexFormat;
+      hasAny = true;
     }
     if (prim.frontFace !== undefined) {
       if (typeof prim.frontFace !== 'string' || !VALID_FRONT_FACES.has(prim.frontFace)) {
         return { ok: false, value: null };
       }
       out.frontFace = prim.frontFace;
+      hasAny = true;
     }
     if (prim.cullMode !== undefined) {
       if (typeof prim.cullMode !== 'string' || !VALID_CULL_MODES.has(prim.cullMode)) {
         return { ok: false, value: null };
       }
       out.cullMode = prim.cullMode;
+      hasAny = true;
     }
     if (prim.unclippedDepth !== undefined) {
       if (typeof prim.unclippedDepth !== 'boolean') {
         return { ok: false, value: null };
       }
       out.unclippedDepth = prim.unclippedDepth;
+      hasAny = true;
     }
-    return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+    return { ok: true, value: hasAny ? out : null };
   }
 
   function sanitizeMultisample(ms) {
@@ -694,6 +721,7 @@
       return { ok: false, value: null };
     }
     const out = {};
+    let hasAny = false;
     if (ms.count !== undefined) {
       if (
         typeof ms.count !== 'number' ||
@@ -704,6 +732,7 @@
         return { ok: false, value: null };
       }
       out.count = ms.count;
+      hasAny = true;
     }
     if (ms.mask !== undefined) {
       if (
@@ -715,14 +744,16 @@
         return { ok: false, value: null };
       }
       out.mask = ms.mask >>> 0;
+      hasAny = true;
     }
     if (ms.alphaToCoverageEnabled !== undefined) {
       if (typeof ms.alphaToCoverageEnabled !== 'boolean') {
         return { ok: false, value: null };
       }
       out.alphaToCoverageEnabled = ms.alphaToCoverageEnabled;
+      hasAny = true;
     }
-    return { ok: true, value: Object.keys(out).length > 0 ? out : null };
+    return { ok: true, value: hasAny ? out : null };
   }
 
   function sanitizeVertexBuffers(bufs) {
@@ -802,25 +833,42 @@
     if (val === undefined || val === null || val === '') {
       return { ok: true, value: null };
     }
+    if (typeof val === 'string') {
+      if (val === 'auto') {
+        return { ok: true, value: 'auto' };
+      }
+      if (isCanonicalLowerHex64(val)) {
+        return { ok: true, value: val };
+      }
+      if (val.length > 96 || UNSAFE_CODE_RE.test(val) || !SAFE_LAYOUT_KEY_RE.test(val)) {
+        return { ok: false, value: null };
+      }
+      return { ok: true, value: val.toLowerCase() };
+    }
     if (typeof val === 'bigint') {
       const h = normalizeShaderHash(val);
       return h ? { ok: true, value: h } : { ok: false, value: null };
     }
-    if (typeof val !== 'string' || val.length > 96 || UNSAFE_CODE_RE.test(val)) {
-      return { ok: false, value: null };
-    }
-    if (val === 'auto') {
-      return { ok: true, value: 'auto' };
-    }
-    if (!SAFE_LAYOUT_KEY_RE.test(val)) {
-      return { ok: false, value: null };
-    }
-    return { ok: true, value: val.toLowerCase() };
+    return { ok: false, value: null };
   }
 
   function sanitizeRecipeKey(val) {
     if (val === undefined || val === null) {
       return { ok: true, value: null };
+    }
+    if (typeof val === 'string') {
+      if (isCanonicalLowerHex64(val)) {
+        return { ok: true, value: val };
+      }
+      if (
+        val.length === 0 ||
+        val.length > 96 ||
+        UNSAFE_CODE_RE.test(val) ||
+        !SAFE_KEY_RE.test(val)
+      ) {
+        return { ok: false, value: null };
+      }
+      return { ok: true, value: val.toLowerCase() };
     }
     if (typeof val === 'bigint') {
       const h = normalizeShaderHash(val);
@@ -832,42 +880,366 @@
       }
       return { ok: true, value: `0x${val.toString(16).padStart(16, '0')}` };
     }
-    if (
-      typeof val !== 'string' ||
-      val.length === 0 ||
-      val.length > 96 ||
-      UNSAFE_CODE_RE.test(val) ||
-      !SAFE_KEY_RE.test(val)
-    ) {
-      return { ok: false, value: null };
+    return { ok: false, value: null };
+  }
+
+  // Precomputed decimal strings for small non-negative integers (writeMask, locations, counts, offsets).
+  const SMALL_INT_STRINGS = new Array(257);
+  for (let i = 0; i <= 256; i += 1) {
+    SMALL_INT_STRINGS[i] = String(i);
+  }
+
+  function fnv1a64UpdateNumber(state, n) {
+    if (n >= 0 && n <= 256 && (n | 0) === n) {
+      fnv1a64UpdateString(state, SMALL_INT_STRINGS[n]);
+      return;
     }
-    return { ok: true, value: val.toLowerCase() };
+    if (typeof n !== 'number' || !Number.isFinite(n)) {
+      fnv1a64UpdateString(state, 'null');
+      return;
+    }
+    fnv1a64UpdateString(state, Object.is(n, -0) ? '0' : String(n));
+  }
+
+  function fnv1a64UpdateJsonString(state, str) {
+    fnv1a64UpdateByte(state, 0x22); // '"'
+    const len = str.length;
+    let needsEscape = false;
+    for (let i = 0; i < len; i += 1) {
+      const c = str.charCodeAt(i);
+      if (c < 0x20 || c === 0x22 || c === 0x5c) {
+        needsEscape = true;
+        break;
+      }
+    }
+    if (!needsEscape) {
+      fnv1a64UpdateString(state, str);
+    } else {
+      for (let i = 0; i < len; i += 1) {
+        const c = str.charCodeAt(i);
+        if (c === 0x22) {
+          fnv1a64UpdateString(state, '\\"');
+        } else if (c === 0x5c) {
+          fnv1a64UpdateString(state, '\\\\');
+        } else if (c === 0x08) {
+          fnv1a64UpdateString(state, '\\b');
+        } else if (c === 0x0c) {
+          fnv1a64UpdateString(state, '\\f');
+        } else if (c === 0x0a) {
+          fnv1a64UpdateString(state, '\\n');
+        } else if (c === 0x0d) {
+          fnv1a64UpdateString(state, '\\r');
+        } else if (c === 0x09) {
+          fnv1a64UpdateString(state, '\\t');
+        } else if (c < 0x20) {
+          fnv1a64UpdateString(state, '\\u00' + c.toString(16).padStart(2, '0'));
+        } else {
+          fnv1a64UpdateString(state, str.charAt(i));
+        }
+      }
+    }
+    fnv1a64UpdateByte(state, 0x22); // '"'
+  }
+
+  function fnv1a64UpdateNullableJsonString(state, val) {
+    if (val === null || val === undefined) {
+      fnv1a64UpdateString(state, 'null');
+    } else {
+      fnv1a64UpdateJsonString(state, String(val));
+    }
+  }
+
+  function fnv1a64UpdateBlendComponent(state, comp) {
+    if (!comp) {
+      fnv1a64UpdateString(state, 'null');
+      return;
+    }
+    fnv1a64UpdateByte(state, 0x7b); // '{'
+    let first = true;
+    if (comp.operation !== undefined) {
+      fnv1a64UpdateString(state, '"operation":');
+      fnv1a64UpdateJsonString(state, comp.operation);
+      first = false;
+    }
+    if (comp.srcFactor !== undefined) {
+      if (!first) fnv1a64UpdateByte(state, 0x2c);
+      fnv1a64UpdateString(state, '"srcFactor":');
+      fnv1a64UpdateJsonString(state, comp.srcFactor);
+      first = false;
+    }
+    if (comp.dstFactor !== undefined) {
+      if (!first) fnv1a64UpdateByte(state, 0x2c);
+      fnv1a64UpdateString(state, '"dstFactor":');
+      fnv1a64UpdateJsonString(state, comp.dstFactor);
+    }
+    fnv1a64UpdateByte(state, 0x7d); // '}'
+  }
+
+  function fnv1a64UpdateStencilFace(state, face) {
+    if (!face) {
+      fnv1a64UpdateString(state, 'null');
+      return;
+    }
+    fnv1a64UpdateByte(state, 0x7b); // '{'
+    let first = true;
+    if (face.compare !== undefined) {
+      fnv1a64UpdateString(state, '"compare":');
+      fnv1a64UpdateJsonString(state, face.compare);
+      first = false;
+    }
+    if (face.failOp !== undefined) {
+      if (!first) fnv1a64UpdateByte(state, 0x2c);
+      fnv1a64UpdateString(state, '"failOp":');
+      fnv1a64UpdateJsonString(state, face.failOp);
+      first = false;
+    }
+    if (face.depthFailOp !== undefined) {
+      if (!first) fnv1a64UpdateByte(state, 0x2c);
+      fnv1a64UpdateString(state, '"depthFailOp":');
+      fnv1a64UpdateJsonString(state, face.depthFailOp);
+      first = false;
+    }
+    if (face.passOp !== undefined) {
+      if (!first) fnv1a64UpdateByte(state, 0x2c);
+      fnv1a64UpdateString(state, '"passOp":');
+      fnv1a64UpdateJsonString(state, face.passOp);
+    }
+    fnv1a64UpdateByte(state, 0x7d); // '}'
   }
 
   /**
-   * Compute a deterministic 64-bit FNV-1a hex key from the canonical sanitized recipe body.
+   * Compute a deterministic 64-bit FNV-1a hex key from the canonical sanitized recipe body
+   * by streaming canonical JSON bytes directly into 32-bit-limb FNV-1a (zero JSON.stringify
+   * and zero temporary body/string allocations; bit-exact with legacy JSON.stringify digest).
    *
    * @param {object} recipe
    * @returns {string}
    */
   function computeRecipeKey(recipe) {
-    const body = {
-      kind: recipe.kind,
-      vsHash: recipe.vsHash,
-      psHash: recipe.psHash,
-      csHash: recipe.csHash,
-      vertexEntry: recipe.vertexEntry,
-      fragmentEntry: recipe.fragmentEntry,
-      computeEntry: recipe.computeEntry,
-      targetFormats: recipe.targetFormats,
-      blendStates: recipe.blendStates,
-      depthStencil: recipe.depthStencil,
-      primitive: recipe.primitive,
-      multisample: recipe.multisample,
-      vertexBuffers: recipe.vertexBuffers,
-      layoutKey: recipe.layoutKey,
-    };
-    return fnv1a64Hex(JSON.stringify(body));
+    const state = RECIPE_KEY_HASH_STATE;
+    state.hi = FNV1A_64_INIT_HI;
+    state.lo = FNV1A_64_INIT_LO;
+
+    fnv1a64UpdateString(state, '{"kind":');
+    fnv1a64UpdateNullableJsonString(state, recipe.kind);
+    fnv1a64UpdateString(state, ',"vsHash":');
+    fnv1a64UpdateNullableJsonString(state, recipe.vsHash);
+    fnv1a64UpdateString(state, ',"psHash":');
+    fnv1a64UpdateNullableJsonString(state, recipe.psHash);
+    fnv1a64UpdateString(state, ',"csHash":');
+    fnv1a64UpdateNullableJsonString(state, recipe.csHash);
+    fnv1a64UpdateString(state, ',"vertexEntry":');
+    fnv1a64UpdateNullableJsonString(state, recipe.vertexEntry);
+    fnv1a64UpdateString(state, ',"fragmentEntry":');
+    fnv1a64UpdateNullableJsonString(state, recipe.fragmentEntry);
+    fnv1a64UpdateString(state, ',"computeEntry":');
+    fnv1a64UpdateNullableJsonString(state, recipe.computeEntry);
+
+    fnv1a64UpdateString(state, ',"targetFormats":');
+    const targetFormats = recipe.targetFormats;
+    if (Array.isArray(targetFormats)) {
+      fnv1a64UpdateByte(state, 0x5b); // '['
+      for (let i = 0; i < targetFormats.length; i += 1) {
+        if (i > 0) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateNullableJsonString(state, targetFormats[i]);
+      }
+      fnv1a64UpdateByte(state, 0x5d); // ']'
+    } else {
+      fnv1a64UpdateString(state, 'null');
+    }
+
+    fnv1a64UpdateString(state, ',"blendStates":');
+    const blendStates = recipe.blendStates;
+    if (Array.isArray(blendStates)) {
+      fnv1a64UpdateByte(state, 0x5b); // '['
+      for (let i = 0; i < blendStates.length; i += 1) {
+        if (i > 0) fnv1a64UpdateByte(state, 0x2c);
+        const bs = blendStates[i];
+        if (!bs) {
+          fnv1a64UpdateString(state, 'null');
+        } else {
+          fnv1a64UpdateByte(state, 0x7b); // '{'
+          let first = true;
+          if (bs.color !== undefined) {
+            fnv1a64UpdateString(state, '"color":');
+            fnv1a64UpdateBlendComponent(state, bs.color);
+            first = false;
+          }
+          if (bs.alpha !== undefined) {
+            if (!first) fnv1a64UpdateByte(state, 0x2c);
+            fnv1a64UpdateString(state, '"alpha":');
+            fnv1a64UpdateBlendComponent(state, bs.alpha);
+            first = false;
+          }
+          if (bs.writeMask !== undefined) {
+            if (!first) fnv1a64UpdateByte(state, 0x2c);
+            fnv1a64UpdateString(state, '"writeMask":');
+            fnv1a64UpdateNumber(state, bs.writeMask);
+          }
+          fnv1a64UpdateByte(state, 0x7d); // '}'
+        }
+      }
+      fnv1a64UpdateByte(state, 0x5d); // ']'
+    } else {
+      fnv1a64UpdateString(state, 'null');
+    }
+
+    fnv1a64UpdateString(state, ',"depthStencil":');
+    const ds = recipe.depthStencil;
+    if (!ds) {
+      fnv1a64UpdateString(state, 'null');
+    } else {
+      fnv1a64UpdateString(state, '{"format":');
+      fnv1a64UpdateNullableJsonString(state, ds.format);
+      if (ds.depthWriteEnabled !== undefined) {
+        fnv1a64UpdateString(state, ds.depthWriteEnabled ? ',"depthWriteEnabled":true' : ',"depthWriteEnabled":false');
+      }
+      if (ds.depthCompare !== undefined) {
+        fnv1a64UpdateString(state, ',"depthCompare":');
+        fnv1a64UpdateJsonString(state, ds.depthCompare);
+      }
+      if (ds.depthBias !== undefined) {
+        fnv1a64UpdateString(state, ',"depthBias":');
+        fnv1a64UpdateNumber(state, ds.depthBias);
+      }
+      if (ds.depthBiasSlopeScale !== undefined) {
+        fnv1a64UpdateString(state, ',"depthBiasSlopeScale":');
+        fnv1a64UpdateNumber(state, ds.depthBiasSlopeScale);
+      }
+      if (ds.depthBiasClamp !== undefined) {
+        fnv1a64UpdateString(state, ',"depthBiasClamp":');
+        fnv1a64UpdateNumber(state, ds.depthBiasClamp);
+      }
+      if (ds.stencilReadMask !== undefined) {
+        fnv1a64UpdateString(state, ',"stencilReadMask":');
+        fnv1a64UpdateNumber(state, ds.stencilReadMask);
+      }
+      if (ds.stencilWriteMask !== undefined) {
+        fnv1a64UpdateString(state, ',"stencilWriteMask":');
+        fnv1a64UpdateNumber(state, ds.stencilWriteMask);
+      }
+      if (ds.stencilFront !== undefined) {
+        fnv1a64UpdateString(state, ',"stencilFront":');
+        fnv1a64UpdateStencilFace(state, ds.stencilFront);
+      }
+      if (ds.stencilBack !== undefined) {
+        fnv1a64UpdateString(state, ',"stencilBack":');
+        fnv1a64UpdateStencilFace(state, ds.stencilBack);
+      }
+      fnv1a64UpdateByte(state, 0x7d); // '}'
+    }
+
+    fnv1a64UpdateString(state, ',"primitive":');
+    const prim = recipe.primitive;
+    if (!prim) {
+      fnv1a64UpdateString(state, 'null');
+    } else {
+      fnv1a64UpdateByte(state, 0x7b); // '{'
+      let first = true;
+      if (prim.topology !== undefined) {
+        fnv1a64UpdateString(state, '"topology":');
+        fnv1a64UpdateJsonString(state, prim.topology);
+        first = false;
+      }
+      if (prim.stripIndexFormat !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(state, '"stripIndexFormat":');
+        fnv1a64UpdateJsonString(state, prim.stripIndexFormat);
+        first = false;
+      }
+      if (prim.frontFace !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(state, '"frontFace":');
+        fnv1a64UpdateJsonString(state, prim.frontFace);
+        first = false;
+      }
+      if (prim.cullMode !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(state, '"cullMode":');
+        fnv1a64UpdateJsonString(state, prim.cullMode);
+        first = false;
+      }
+      if (prim.unclippedDepth !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(state, prim.unclippedDepth ? '"unclippedDepth":true' : '"unclippedDepth":false');
+      }
+      fnv1a64UpdateByte(state, 0x7d); // '}'
+    }
+
+    fnv1a64UpdateString(state, ',"multisample":');
+    const ms = recipe.multisample;
+    if (!ms) {
+      fnv1a64UpdateString(state, 'null');
+    } else {
+      fnv1a64UpdateByte(state, 0x7b); // '{'
+      let first = true;
+      if (ms.count !== undefined) {
+        fnv1a64UpdateString(state, '"count":');
+        fnv1a64UpdateNumber(state, ms.count);
+        first = false;
+      }
+      if (ms.mask !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(state, '"mask":');
+        fnv1a64UpdateNumber(state, ms.mask);
+        first = false;
+      }
+      if (ms.alphaToCoverageEnabled !== undefined) {
+        if (!first) fnv1a64UpdateByte(state, 0x2c);
+        fnv1a64UpdateString(
+          state,
+          ms.alphaToCoverageEnabled ? '"alphaToCoverageEnabled":true' : '"alphaToCoverageEnabled":false'
+        );
+      }
+      fnv1a64UpdateByte(state, 0x7d); // '}'
+    }
+
+    fnv1a64UpdateString(state, ',"vertexBuffers":');
+    const vbs = recipe.vertexBuffers;
+    if (Array.isArray(vbs)) {
+      fnv1a64UpdateByte(state, 0x5b); // '['
+      for (let i = 0; i < vbs.length; i += 1) {
+        if (i > 0) fnv1a64UpdateByte(state, 0x2c);
+        const vb = vbs[i];
+        if (!vb) {
+          fnv1a64UpdateString(state, 'null');
+        } else {
+          fnv1a64UpdateString(state, '{"arrayStride":');
+          fnv1a64UpdateNumber(state, vb.arrayStride);
+          fnv1a64UpdateString(state, ',"stepMode":');
+          fnv1a64UpdateJsonString(state, vb.stepMode);
+          fnv1a64UpdateString(state, ',"attributes":[');
+          const attrs = vb.attributes;
+          if (Array.isArray(attrs)) {
+            for (let j = 0; j < attrs.length; j += 1) {
+              if (j > 0) fnv1a64UpdateByte(state, 0x2c);
+              const a = attrs[j];
+              fnv1a64UpdateString(state, '{"shaderLocation":');
+              fnv1a64UpdateNumber(state, a.shaderLocation);
+              fnv1a64UpdateString(state, ',"offset":');
+              fnv1a64UpdateNumber(state, a.offset);
+              fnv1a64UpdateString(state, ',"format":');
+              fnv1a64UpdateJsonString(state, a.format);
+              fnv1a64UpdateByte(state, 0x7d); // '}'
+            }
+          }
+          fnv1a64UpdateString(state, ']}');
+        }
+      }
+      fnv1a64UpdateByte(state, 0x5d); // ']'
+    } else {
+      fnv1a64UpdateString(state, 'null');
+    }
+
+    fnv1a64UpdateString(state, ',"layoutKey":');
+    fnv1a64UpdateNullableJsonString(state, recipe.layoutKey);
+    fnv1a64UpdateByte(state, 0x7d); // '}'
+
+    return (
+      '0x' +
+      (state.hi >>> 0).toString(16).padStart(8, '0') +
+      (state.lo >>> 0).toString(16).padStart(8, '0')
+    );
   }
 
   function cloneSanitizedRecipe(recipe) {
@@ -1094,51 +1466,71 @@
             continue;
           }
           targetFormats.push(t.format !== undefined ? t.format : null);
-          const bs = {};
-          let hasBs = false;
-          if (t.blend && typeof t.blend === 'object') {
-            if (t.blend.color) {
-              bs.color = { ...t.blend.color };
-              hasBs = true;
-            }
-            if (t.blend.alpha) {
-              bs.alpha = { ...t.blend.alpha };
-              hasBs = true;
-            }
+          const hasColor = t.blend && typeof t.blend === 'object' && t.blend.color !== undefined && t.blend.color !== null;
+          const hasAlpha = t.blend && typeof t.blend === 'object' && t.blend.alpha !== undefined && t.blend.alpha !== null;
+          const hasMask = t.writeMask !== undefined && t.writeMask !== null;
+          if (hasColor || hasAlpha || hasMask) {
+            const bs = {};
+            if (hasColor) bs.color = t.blend.color;
+            if (hasAlpha) bs.alpha = t.blend.alpha;
+            if (hasMask) bs.writeMask = t.writeMask;
+            blendStates.push(bs);
+          } else {
+            blendStates.push(null);
           }
-          if (t.writeMask !== undefined) {
-            bs.writeMask = t.writeMask;
-            hasBs = true;
-          }
-          blendStates.push(hasBs ? bs : null);
         }
       }
 
-      const vertexBuffers = [];
+      let rawBuffers = null;
       if (Array.isArray(vert.buffers)) {
-        for (let i = 0; i < vert.buffers.length && i < MAX_VERTEX_BUFFERS; i += 1) {
-          const b = vert.buffers[i];
-          if (!b || typeof b !== 'object') {
-            vertexBuffers.push(null);
-            continue;
+        const bufLimit = vert.buffers.length < MAX_VERTEX_BUFFERS ? vert.buffers.length : MAX_VERTEX_BUFFERS;
+        let needsCopy = vert.buffers.length > MAX_VERTEX_BUFFERS;
+        if (!needsCopy) {
+          for (let i = 0; i < bufLimit; i += 1) {
+            const b = vert.buffers[i];
+            if (b !== null && b !== undefined && (!isPlainObject(b) || !Array.isArray(b.attributes))) {
+              needsCopy = true;
+              break;
+            }
           }
-          vertexBuffers.push({
-            arrayStride: b.arrayStride,
-            stepMode: b.stepMode !== undefined ? b.stepMode : 'vertex',
-            attributes: Array.isArray(b.attributes)
-              ? b.attributes.map((a) =>
-                  a && typeof a === 'object'
-                    ? {
-                        shaderLocation: a.shaderLocation,
-                        offset: a.offset,
-                        format: a.format,
-                      }
-                    : a
-                )
-              : [],
-          });
+        }
+        if (!needsCopy) {
+          rawBuffers = vert.buffers;
+        } else {
+          rawBuffers = new Array(bufLimit);
+          for (let i = 0; i < bufLimit; i += 1) {
+            const b = vert.buffers[i];
+            if (!b || typeof b !== 'object') {
+              rawBuffers[i] = null;
+            } else {
+              rawBuffers[i] = {
+                arrayStride: b.arrayStride,
+                stepMode: b.stepMode !== undefined ? b.stepMode : 'vertex',
+                attributes: Array.isArray(b.attributes) ? b.attributes : [],
+              };
+            }
+          }
         }
       }
+
+      const rawDepthStencil =
+        descriptor.depthStencil && typeof descriptor.depthStencil === 'object'
+          ? isPlainObject(descriptor.depthStencil)
+            ? descriptor.depthStencil
+            : { ...descriptor.depthStencil }
+          : null;
+      const rawPrimitive =
+        descriptor.primitive && typeof descriptor.primitive === 'object'
+          ? isPlainObject(descriptor.primitive)
+            ? descriptor.primitive
+            : { ...descriptor.primitive }
+          : null;
+      const rawMultisample =
+        descriptor.multisample && typeof descriptor.multisample === 'object'
+          ? isPlainObject(descriptor.multisample)
+            ? descriptor.multisample
+            : { ...descriptor.multisample }
+          : null;
 
       return sanitizePsoRecipe({
         kind: 'render',
@@ -1149,19 +1541,10 @@
         fragmentEntry: frag && frag.entryPoint !== undefined ? frag.entryPoint : null,
         targetFormats,
         blendStates,
-        depthStencil:
-          descriptor.depthStencil && typeof descriptor.depthStencil === 'object'
-            ? { ...descriptor.depthStencil }
-            : null,
-        primitive:
-          descriptor.primitive && typeof descriptor.primitive === 'object'
-            ? { ...descriptor.primitive }
-            : null,
-        multisample:
-          descriptor.multisample && typeof descriptor.multisample === 'object'
-            ? { ...descriptor.multisample }
-            : null,
-        vertexBuffers,
+        depthStencil: rawDepthStencil,
+        primitive: rawPrimitive,
+        multisample: rawMultisample,
+        vertexBuffers: rawBuffers,
         layoutKey,
       });
     }
@@ -1308,14 +1691,19 @@
       this._manifest = new Map();
       this._seq = 0;
 
-      // Standalone compiled cache used when caller does not supply an external `isCached` hook.
+      // Standalone compiled cache (bounded LRU) used when caller does not supply an external `isCached` hook.
+      const rawMaxCompiled =
+        opts.maxCompiledEntries !== undefined ? opts.maxCompiledEntries : this._maxEntries;
+      this._maxCompiledEntries = validatePositiveInt(rawMaxCompiled, 'maxCompiledEntries');
       this._compiledCache = new Map();
+      this._compiledCacheMruKey = undefined;
 
       // Bounded-concurrency & epoch cancellation state.
       this._epoch = 0;
       this._cancelSignal = createCancelSignal();
       this._activeCompiles = 0;
       this._slotWaiters = [];
+      this._slotWaiterHead = 0;
       this._inFlight = new Map();
       this._pendingByKey = new Map();
 
@@ -1331,18 +1719,7 @@
       };
     }
 
-    /**
-     * Record a sanitized PSO recipe into the bounded manifest (LRU/frequency prioritized).
-     * Returns the cloned sanitized recipe, or `null` if the input failed strict sanitization.
-     *
-     * @param {object} recipeInput
-     * @returns {object | null}
-     */
-    record(recipeInput) {
-      const sanitized = sanitizePsoRecipe(recipeInput);
-      if (!sanitized) {
-        return null;
-      }
+    _recordSanitized(sanitized, returnClone) {
       this._seq += 1;
       const existing = this._manifest.get(sanitized.key);
       if (existing !== undefined) {
@@ -1352,7 +1729,7 @@
         existing.lastSeq = this._seq;
         this._manifest.set(sanitized.key, existing);
         this._stats.recorded += 1;
-        return cloneSanitizedRecipe(sanitized);
+        return returnClone ? cloneSanitizedRecipe(sanitized) : sanitized;
       }
 
       if (this._manifest.size >= this._maxEntries) {
@@ -1365,7 +1742,22 @@
         lastSeq: this._seq,
       });
       this._stats.recorded += 1;
-      return cloneSanitizedRecipe(sanitized);
+      return returnClone ? cloneSanitizedRecipe(sanitized) : sanitized;
+    }
+
+    /**
+     * Record a sanitized PSO recipe into the bounded manifest (LRU/frequency prioritized).
+     * Returns the cloned sanitized recipe, or `null` if the input failed strict sanitization.
+     *
+     * @param {object} recipeInput
+     * @returns {object | null}
+     */
+    record(recipeInput) {
+      const sanitized = sanitizePsoRecipe(recipeInput);
+      if (!sanitized) {
+        return null;
+      }
+      return this._recordSanitized(sanitized, true);
     }
 
     /**
@@ -1382,7 +1774,25 @@
       if (!sanitized) {
         return null;
       }
-      return this.record(sanitized);
+      return this._recordSanitized(sanitized, true);
+    }
+
+    /**
+     * Extract and record a sanitized PSO recipe without allocating a return clone (used by
+     * pipeline_cache.js on compile-miss paths that discard the return value).
+     *
+     * @param {'render' | 'compute'} kind
+     * @param {object} descriptor
+     * @param {object} [meta]
+     * @returns {boolean}
+     */
+    recordFromDescriptorSilent(kind, descriptor, meta) {
+      const sanitized = buildSanitizedRecipeFromDescriptor(kind, descriptor, meta);
+      if (!sanitized) {
+        return false;
+      }
+      this._recordSanitized(sanitized, false);
+      return true;
     }
 
     _evictOneManifestEntry() {
@@ -1435,7 +1845,34 @@
     }
 
     getCompiledPipeline(key) {
-      return typeof key === 'string' ? this._compiledCache.get(key) || null : null;
+      if (typeof key !== 'string') {
+        return null;
+      }
+      const pipeline = this._compiledCache.get(key);
+      if (pipeline === undefined) {
+        return null;
+      }
+      if (this._compiledCache.size > 1 && this._compiledCacheMruKey !== key) {
+        this._compiledCache.delete(key);
+        this._compiledCache.set(key, pipeline);
+        this._compiledCacheMruKey = key;
+      }
+      return pipeline;
+    }
+
+    _setCompiledPipeline(key, pipeline) {
+      if (this._compiledCache.has(key)) {
+        this._compiledCache.delete(key);
+      }
+      this._compiledCache.set(key, pipeline);
+      this._compiledCacheMruKey = key;
+      while (this._compiledCache.size > this._maxCompiledEntries) {
+        const oldestKey = this._compiledCache.keys().next().value;
+        this._compiledCache.delete(oldestKey);
+        if (this._compiledCacheMruKey === oldestKey) {
+          this._compiledCacheMruKey = undefined;
+        }
+      }
     }
 
     /**
@@ -1516,7 +1953,7 @@
 
       let imported = 0;
       for (let i = 0; i < validRecipes.length; i += 1) {
-        if (this.record(validRecipes[i]) !== null) {
+        if (this._recordSanitized(validRecipes[i], false) !== null) {
           imported += 1;
         }
       }
@@ -1623,21 +2060,65 @@
       this._inFlight.clear();
       this._pendingByKey.clear();
       this._compiledCache.clear();
+      this._compiledCacheMruKey = undefined;
 
       if (prevSignal && typeof prevSignal.trigger === 'function') {
         prevSignal.trigger();
       }
-      if (this._slotWaiters.length > 0) {
-        const waiters = this._slotWaiters.splice(0, this._slotWaiters.length);
+      const len = this._slotWaiters.length;
+      if (this._slotWaiterHead < len) {
+        const start = this._slotWaiterHead;
+        const waiters = this._slotWaiters.slice(start);
+        this._slotWaiters.length = 0;
+        this._slotWaiterHead = 0;
         for (let i = 0; i < waiters.length; i += 1) {
           waiters[i].resolve(false);
         }
+      } else if (len > 0) {
+        this._slotWaiters.length = 0;
+        this._slotWaiterHead = 0;
       }
       return this._epoch;
     }
 
     onDeviceLost() {
       return this.cancelAll();
+    }
+
+    /**
+     * Cancel in-flight compilations, clear the compiled pipeline cache, and optionally clear
+     * the recorded manifest and telemetry counters.
+     *
+     * @param {{ clearManifest?: boolean, resetStats?: boolean }} [options]
+     * @returns {number} New epoch counter
+     */
+    reset(options = {}) {
+      const epoch = this.cancelAll();
+      if (options && options.clearManifest === true) {
+        this._manifest.clear();
+      }
+      if (options && options.resetStats === true) {
+        this.resetStats();
+      }
+      return epoch;
+    }
+
+    /**
+     * Tear down all prewarmer state: cancel in-flight compiles, clear compiled & manifest caches,
+     * and release device/storage references. Safe to call multiple times.
+     *
+     * @param {{ resetStats?: boolean }} [options]
+     * @returns {number} New epoch counter
+     */
+    destroy(options = {}) {
+      const epoch = this.cancelAll();
+      this._manifest.clear();
+      this._device = null;
+      this._storageAdapter = null;
+      if (options && options.resetStats === true) {
+        this.resetStats();
+      }
+      return epoch;
     }
 
     setDevice(device, options = {}) {
@@ -1671,20 +2152,30 @@
       if (this._activeCompiles > 0) {
         this._activeCompiles -= 1;
       }
-      while (this._slotWaiters.length > 0) {
-        const next = this._slotWaiters[0];
+      const waiters = this._slotWaiters;
+      while (this._slotWaiterHead < waiters.length) {
+        const next = waiters[this._slotWaiterHead];
         if (next.runEpoch !== this._epoch) {
-          this._slotWaiters.shift();
+          waiters[this._slotWaiterHead] = undefined;
+          this._slotWaiterHead += 1;
           next.resolve(false);
           continue;
         }
         if (this._activeCompiles < next.maxConcurrency) {
-          this._slotWaiters.shift();
+          waiters[this._slotWaiterHead] = undefined;
+          this._slotWaiterHead += 1;
           this._activeCompiles += 1;
           next.resolve(true);
           continue;
         }
         break;
+      }
+      if (this._slotWaiterHead >= waiters.length) {
+        waiters.length = 0;
+        this._slotWaiterHead = 0;
+      } else if (this._slotWaiterHead >= 64 && this._slotWaiterHead * 2 >= waiters.length) {
+        this._slotWaiters = waiters.slice(this._slotWaiterHead);
+        this._slotWaiterHead = 0;
       }
     }
 
@@ -1697,37 +2188,37 @@
       });
       const out = new Array(records.length);
       for (let i = 0; i < records.length; i += 1) {
-        out[i] = cloneSanitizedRecipe(records[i].recipe);
+        out[i] = records[i].recipe;
       }
       return out;
     }
 
     _normalizePrewarmInput(recipesOrManifest) {
       if (recipesOrManifest === undefined || recipesOrManifest === null) {
-        return { ok: true, items: this._getPrioritizedManifestRecipes(), error: null };
+        return { ok: true, items: this._getPrioritizedManifestRecipes(), preSanitized: true, error: null };
       }
       let input = recipesOrManifest;
       if (typeof input === 'string') {
         try {
           input = JSON.parse(input);
         } catch (_err) {
-          return { ok: false, items: [], error: 'invalid_manifest_json' };
+          return { ok: false, items: [], preSanitized: false, error: 'invalid_manifest_json' };
         }
       }
       if (Array.isArray(input)) {
-        return { ok: true, items: input, error: null };
+        return { ok: true, items: input, preSanitized: false, error: null };
       }
       if (isPlainObject(input) && Object.prototype.hasOwnProperty.call(input, 'entries')) {
         const envCheck = validateManifestEnvelope(input);
         if (!envCheck.ok) {
-          return { ok: false, items: [], error: envCheck.error };
+          return { ok: false, items: [], preSanitized: false, error: envCheck.error };
         }
-        return { ok: true, items: input.entries, error: null };
+        return { ok: true, items: input.entries, preSanitized: false, error: null };
       }
       if (input && typeof input[Symbol.iterator] === 'function') {
-        return { ok: true, items: Array.from(input), error: null };
+        return { ok: true, items: Array.from(input), preSanitized: false, error: null };
       }
-      return { ok: false, items: [], error: 'invalid_prewarm_input' };
+      return { ok: false, items: [], preSanitized: false, error: 'invalid_prewarm_input' };
     }
 
     /**
@@ -1988,7 +2479,7 @@
 
           const compileMs = Math.max(0, this._now() - t0);
           if (!customIsCached) {
-            this._compiledCache.set(recipe.key, pipeline);
+            this._setCompiledPipeline(recipe.key, pipeline);
           }
           if (customOnCompiled) {
             try {
@@ -2020,8 +2511,9 @@
       };
 
       const tasks = [];
+      const preSanitized = parsed.preSanitized === true;
       for (let i = 0; i < rawItems.length; i += 1) {
-        const sanitized = sanitizePsoRecipe(rawItems[i]);
+        const sanitized = preSanitized ? rawItems[i] : sanitizePsoRecipe(rawItems[i]);
         if (!sanitized) {
           failed += 1;
           this._stats.prewarmFailed += 1;

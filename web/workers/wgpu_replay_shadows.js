@@ -134,6 +134,8 @@
 
       // Map insertion order implements O(1) LRU (oldest key first, MRU key last).
       this._entries = new Map();
+      this._hasMru = false;
+      this._mruBufferId = undefined;
       this._totalBytes = 0;
       this._peakBytes = 0;
       this._evictions = 0;
@@ -142,6 +144,11 @@
       this._writes = 0;
       this._bytesWritten = 0;
       this._skippedOversized = 0;
+      this._destroyed = false;
+    }
+
+    get destroyed() {
+      return this._destroyed;
     }
 
     get size() {
@@ -222,6 +229,9 @@
      * @returns {boolean} True if recorded, false if skipped (empty, invalid, or oversized).
      */
     recordWrite(bufferId, offset, srcBytes, bufferByteSize) {
+      if (this._destroyed) {
+        return false;
+      }
       const srcView = coerceUint8View(srcBytes);
       if (!srcView || srcView.byteLength === 0) {
         return false;
@@ -232,7 +242,8 @@
         srcView.buffer,
         srcView.byteOffset,
         srcView.byteLength,
-        bufferByteSize
+        bufferByteSize,
+        srcView
       );
     }
 
@@ -249,7 +260,7 @@
      * @returns {boolean}
      */
     recordWriteView(bufferId, offset, bufferByteSize, srcBuffer, srcByteOffset, srcByteLength) {
-      if (!srcBuffer || typeof srcByteLength !== 'number' || srcByteLength <= 0) {
+      if (this._destroyed || !srcBuffer || typeof srcByteLength !== 'number' || srcByteLength <= 0) {
         return false;
       }
       return this._recordWriteSlice(
@@ -258,12 +269,22 @@
         srcBuffer,
         srcByteOffset,
         srcByteLength,
-        bufferByteSize
+        bufferByteSize,
+        null
       );
     }
 
-    _recordWriteSlice(bufferId, offset, srcBuffer, srcByteOffset, srcByteLength, bufferByteSize) {
+    _recordWriteSlice(
+      bufferId,
+      offset,
+      srcBuffer,
+      srcByteOffset,
+      srcByteLength,
+      bufferByteSize,
+      srcView = null
+    ) {
       if (
+        this._destroyed ||
         bufferId === undefined ||
         bufferId === null ||
         typeof offset !== 'number' ||
@@ -306,16 +327,17 @@
         targetAllocSize = requiredEnd;
       }
 
-      let shadow = this._entries.get(bufferId);
+      const entries = this._entries;
+      let shadow = entries.get(bufferId);
       let deltaBytes = 0;
 
       if (shadow) {
+        let wasNormalized = false;
         // Normalize raw Uint8Array entries if inserted externally.
         if (shadow instanceof Uint8Array) {
           shadow = { data: shadow, dirtyEnd: shadow.byteLength };
+          wasNormalized = true;
         }
-        // Promote to MRU position.
-        this._entries.delete(bufferId);
 
         const prevByteLen = shadow.data.byteLength;
         const neededSize = hasExplicitSize
@@ -337,14 +359,32 @@
           deltaBytes = targetAllocSize - prevByteLen;
           this._totalBytes = Math.max(0, this._totalBytes + deltaBytes);
         }
+
+        // Promote to MRU position only when not already the MRU entry.
+        if (wasNormalized) {
+          entries.delete(bufferId);
+          entries.set(bufferId, shadow);
+        } else if (!this._hasMru || this._mruBufferId !== bufferId) {
+          if (entries.size > 1) {
+            entries.delete(bufferId);
+            entries.set(bufferId, shadow);
+          }
+        }
       } else {
         shadow = { data: new Uint8Array(targetAllocSize), dirtyEnd: 0 };
         deltaBytes = targetAllocSize;
         this._totalBytes += targetAllocSize;
+        entries.set(bufferId, shadow);
       }
 
-      this._entries.set(bufferId, shadow);
-      shadow.data.set(new Uint8Array(srcBuffer, srcByteOffset, copyLen), offset);
+      this._hasMru = true;
+      this._mruBufferId = bufferId;
+
+      const copySrc =
+        srcView !== null && srcView.byteLength === copyLen
+          ? srcView
+          : new Uint8Array(srcBuffer, srcByteOffset, copyLen);
+      shadow.data.set(copySrc, offset);
       const writeEnd = offset + copyLen;
       if (writeEnd > shadow.dirtyEnd) {
         shadow.dirtyEnd = writeEnd;
@@ -356,13 +396,21 @@
         this._peakBytes = this._totalBytes;
       }
 
-      // Enforce total byte budget by evicting oldest (LRU) entries first.
-      while (this._totalBytes > this._maxTotalBytes && this._entries.size > 1) {
-        const oldestId = this._entries.keys().next().value;
-        if (!this.delete(oldestId)) {
-          break;
+      // Enforce total byte budget by evicting oldest (LRU) entries first in a single pass.
+      if (this._totalBytes > this._maxTotalBytes && entries.size > 1) {
+        for (const [oldestId, oldest] of entries) {
+          if (this._totalBytes <= this._maxTotalBytes || entries.size <= 1) {
+            break;
+          }
+          entries.delete(oldestId);
+          if (this._hasMru && this._mruBufferId === oldestId) {
+            this._hasMru = false;
+            this._mruBufferId = undefined;
+          }
+          const byteLen = getShadowEntryByteLength(oldest);
+          this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+          this._evictions += 1;
         }
-        this._evictions += 1;
       }
 
       if (this._onBytesChanged !== null && deltaBytes > 0) {
@@ -388,6 +436,10 @@
         return false;
       }
       this._entries.delete(bufferId);
+      if (this._hasMru && this._mruBufferId === bufferId) {
+        this._hasMru = false;
+        this._mruBufferId = undefined;
+      }
       const byteLen = getShadowEntryByteLength(shadow);
       this._totalBytes = Math.max(0, this._totalBytes - byteLen);
       return true;
@@ -407,20 +459,40 @@
      */
     trimToBytes(targetBytes = 0) {
       const target = sanitizeNonNegativeInteger(targetBytes, 0);
+      const entries = this._entries;
       let evictedCount = 0;
       let reclaimedBytes = 0;
 
-      while (this._totalBytes > target && this._entries.size > 0) {
-        const oldestId = this._entries.keys().next().value;
-        const oldest = this._entries.get(oldestId);
-        this._entries.delete(oldestId);
-        const byteLen = getShadowEntryByteLength(oldest);
-        this._totalBytes = Math.max(0, this._totalBytes - byteLen);
-        evictedCount += 1;
-        reclaimedBytes += byteLen;
+      if (this._totalBytes > target && entries.size > 0) {
+        if (target === 0) {
+          for (const oldest of entries.values()) {
+            const byteLen = getShadowEntryByteLength(oldest);
+            evictedCount += 1;
+            reclaimedBytes += byteLen;
+          }
+          entries.clear();
+          this._totalBytes = 0;
+          this._hasMru = false;
+          this._mruBufferId = undefined;
+        } else {
+          for (const [oldestId, oldest] of entries) {
+            if (this._totalBytes <= target) {
+              break;
+            }
+            entries.delete(oldestId);
+            if (this._hasMru && this._mruBufferId === oldestId) {
+              this._hasMru = false;
+              this._mruBufferId = undefined;
+            }
+            const byteLen = getShadowEntryByteLength(oldest);
+            this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+            evictedCount += 1;
+            reclaimedBytes += byteLen;
+          }
+        }
       }
 
-      if (this._entries.size === 0 && this._totalBytes !== 0) {
+      if (entries.size === 0 && this._totalBytes !== 0) {
         this._totalBytes = 0;
       }
 
@@ -434,7 +506,7 @@
         evictedCount,
         reclaimedBytes,
         remainingBytes: this._totalBytes,
-        remainingCount: this._entries.size,
+        remainingCount: entries.size,
       };
     }
 
@@ -448,7 +520,39 @@
       const clearedBytes = this._totalBytes;
       this._entries.clear();
       this._totalBytes = 0;
+      this._hasMru = false;
+      this._mruBufferId = undefined;
       return { clearedCount, clearedBytes };
+    }
+
+    /**
+     * Clear all stored shadow buffers for device-lost recovery while keeping the store usable.
+     * Pass `{ resetStats: true }` to also zero cumulative telemetry counters.
+     *
+     * @param {{ resetStats?: boolean }} [options]
+     * @returns {{ clearedCount: number, clearedBytes: number }}
+     */
+    reset(options) {
+      const cleared = this.clear();
+      if (options && typeof options === 'object' && options.resetStats === true) {
+        this.resetStats();
+      }
+      return cleared;
+    }
+
+    /**
+     * Idempotently clear all stored shadows and release observer callbacks on worker teardown.
+     *
+     * @returns {{ clearedCount: number, clearedBytes: number }}
+     */
+    destroy() {
+      if (this._destroyed) {
+        return { clearedCount: 0, clearedBytes: 0 };
+      }
+      this._destroyed = true;
+      const cleared = this.clear();
+      this._onBytesChanged = null;
+      return cleared;
     }
 
     /**

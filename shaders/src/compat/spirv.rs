@@ -154,9 +154,21 @@ pub fn sanitize_spirv_bytes(
     bytes: &[u8],
     options: &SanitizeOptions,
 ) -> Result<(Vec<u8>, CompatAudit), SpirvStreamError> {
-    let words = spirv_bytes_to_words(bytes)?;
-    let sanitized = sanitize_spirv_words(&words, options)?;
+    let sanitized = sanitize_spirv_bytes_to_words(bytes, options)?;
+    if sanitized.audit.rewritten_instructions == 0 {
+        return Ok((bytes.to_vec(), sanitized.audit));
+    }
     Ok((spirv_words_to_bytes(&sanitized.words), sanitized.audit))
+}
+
+/// Convert raw SPIR-V bytes to 32-bit words and sanitize in-place (single word-buffer allocation),
+/// avoiding an extra `Vec<u32>` clone and byte re-serialization when feeding directly into Naga.
+pub(crate) fn sanitize_spirv_bytes_to_words(
+    bytes: &[u8],
+    options: &SanitizeOptions,
+) -> Result<SanitizedSpirv, SpirvStreamError> {
+    let words = spirv_bytes_to_words(bytes)?;
+    sanitize_spirv_words_owned(words, options)
 }
 
 // ---------------------------------------------------------------------------
@@ -185,13 +197,33 @@ pub fn sanitize_spirv_words(
         });
     }
 
-    let mut out = Vec::with_capacity(words.len());
-    out.extend_from_slice(&words[..SPIRV_HEADER_WORDS]);
+    sanitize_spirv_words_owned(words.to_vec(), options)
+}
 
+fn sanitize_spirv_words_owned(
+    mut words: Vec<u32>,
+    options: &SanitizeOptions,
+) -> Result<SanitizedSpirv, SpirvStreamError> {
+    if words.len() < SPIRV_HEADER_WORDS {
+        return Err(SpirvStreamError::TooShort {
+            actual_words: words.len(),
+            min_words: SPIRV_HEADER_WORDS,
+        });
+    }
+
+    let magic = words[0];
+    if magic != SPIRV_MAGIC {
+        return Err(SpirvStreamError::InvalidMagic {
+            magic,
+            is_big_endian: magic == SPIRV_MAGIC.swap_bytes(),
+        });
+    }
+
+    let original_word_count = words.len();
     let mut audit = CompatAudit {
         issues: Vec::new(),
         rewritten_instructions: 0,
-        original_word_count: words.len(),
+        original_word_count,
         sanitized_word_count: 0,
     };
 
@@ -199,7 +231,8 @@ pub fn sanitize_spirv_words(
     let mut stripped_non_semantic_calls: usize = 0;
 
     let mut offset = SPIRV_HEADER_WORDS;
-    while offset < words.len() {
+    let mut write_pos = SPIRV_HEADER_WORDS;
+    while offset < original_word_count {
         let header = words[offset];
         let word_count = (header >> 16) as usize;
         let opcode = (header & 0xffff) as u16;
@@ -216,16 +249,16 @@ pub fn sanitize_spirv_words(
                 word_offset: offset,
                 opcode,
                 declared_words: word_count,
-                available_words: words.len() - offset,
+                available_words: original_word_count - offset,
             });
         };
 
-        if end > words.len() {
+        if end > original_word_count {
             return Err(SpirvStreamError::TruncatedInstruction {
                 word_offset: offset,
                 opcode,
                 declared_words: word_count,
-                available_words: words.len() - offset,
+                available_words: original_word_count - offset,
             });
         }
 
@@ -280,7 +313,10 @@ pub fn sanitize_spirv_words(
             }
             OP_EXT_INST => {
                 // OpExtInst: [header, result_type, result_id, set_id, instruction, operands...]
-                if inst.len() >= 5 && stripped_non_semantic_sets.contains(&inst[3]) {
+                if inst.len() >= 5
+                    && !stripped_non_semantic_sets.is_empty()
+                    && stripped_non_semantic_sets.contains(&inst[3])
+                {
                     stripped_non_semantic_calls = stripped_non_semantic_calls.saturating_add(1);
                     audit.rewritten_instructions = audit.rewritten_instructions.saturating_add(1);
                     keep = false;
@@ -378,11 +414,16 @@ pub fn sanitize_spirv_words(
         }
 
         if keep {
-            out.extend_from_slice(inst);
+            if write_pos != offset {
+                words.copy_within(offset..end, write_pos);
+            }
+            write_pos += word_count;
         }
 
         offset = end;
     }
+
+    words.truncate(write_pos);
 
     if stripped_non_semantic_calls > 0 {
         audit.push_unique(CompatIssue {
@@ -395,10 +436,10 @@ pub fn sanitize_spirv_words(
         });
     }
 
-    audit.sanitized_word_count = out.len();
+    audit.sanitized_word_count = words.len();
     audit.sort_deterministic();
 
-    Ok(SanitizedSpirv { words: out, audit })
+    Ok(SanitizedSpirv { words, audit })
 }
 
 pub(super) fn decode_spirv_string(operand_words: &[u32]) -> Option<String> {

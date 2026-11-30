@@ -27,8 +27,9 @@ impl IrEmitter {
         soffset: u8,
         byte_offset: i32,
     ) -> bool {
-        if let Some(writes) = self.choice_def_writes.get(&inst_idx).cloned() {
-            for (choice_id, write) in writes {
+        if let Some(write_len) = self.choice_def_writes.get(&inst_idx).map(Vec::len) {
+            for i in 0..write_len {
+                let (choice_id, write) = self.choice_def_writes[&inst_idx][i];
                 if let Some(&sel_local) = self.choice_sel_locals.get(choice_id) {
                     let val = match write {
                         ChoiceWrite::Const(arm) => self.lit_u32(arm),
@@ -107,36 +108,30 @@ impl IrEmitter {
                     index: 0,
                 });
                 let mut cached_static_vec: Option<(u32, Handle<Expression>)> = None;
+                let dyn_lits = base_word_dyn.map(|_| {
+                    (
+                        self.lit_u32(total_dwords),
+                        self.lit_u32(2),
+                        self.lit_u32(3),
+                    )
+                });
 
                 for k in 0..count {
                     let Some(dst_reg) = checked_sgpr_reg(sdata, k) else {
                         break;
                     };
-                    let elem_val = if let Some(base_w) = base_word_dyn {
-                        let k_lit = self.lit_u32(u32::from(k));
-                        let raw_word = self.emit_expr(Expression::Binary {
-                            op: BinaryOperator::Add,
-                            left: base_w,
-                            right: k_lit,
-                        });
-                        let total_lit = self.lit_u32(total_dwords);
-                        let bounded_word = self.emit_expr(Expression::Binary {
-                            op: BinaryOperator::Modulo,
-                            left: raw_word,
-                            right: total_lit,
-                        });
-                        let two = self.lit_u32(2);
-                        let vec_idx = self.emit_expr(Expression::Binary {
-                            op: BinaryOperator::ShiftRight,
-                            left: bounded_word,
-                            right: two,
-                        });
-                        let three = self.lit_u32(3);
-                        let comp_idx = self.emit_expr(Expression::Binary {
-                            op: BinaryOperator::And,
-                            left: bounded_word,
-                            right: three,
-                        });
+                    let elem_val = if let (Some(base_w), Some((total_lit, two, three))) =
+                        (base_word_dyn, dyn_lits)
+                    {
+                        let raw_word = if k == 0 {
+                            base_w
+                        } else {
+                            let k_lit = self.lit_u32(u32::from(k));
+                            self.emit_bin(BinaryOperator::Add, base_w, k_lit)
+                        };
+                        let bounded_word = self.emit_bin(BinaryOperator::Modulo, raw_word, total_lit);
+                        let vec_idx = self.emit_bin(BinaryOperator::ShiftRight, bounded_word, two);
+                        let comp_idx = self.emit_bin(BinaryOperator::And, bounded_word, three);
                         let vec_ptr = self.emit_expr(Expression::Access {
                             base: data_ptr,
                             index: vec_idx,
@@ -189,6 +184,7 @@ impl IrEmitter {
                     right: one,
                 });
 
+                let zero = self.lit_u32(0);
                 for k in 0..count {
                     let Some(dst_reg) = checked_sgpr_reg(sdata, k) else {
                         break;
@@ -220,7 +216,6 @@ impl IrEmitter {
                         index: safe_idx,
                     });
                     let raw_val = self.emit_expr(Expression::Load { pointer: elem_ptr });
-                    let zero = self.lit_u32(0);
                     let elem_val = self.emit_select(in_bounds, raw_val, zero);
                     self.store_sgpr_u32(dst_reg, elem_val);
                 }
@@ -388,17 +383,20 @@ impl IrEmitter {
         let Some(atomic_op) = mubuf_atomic_op(op) else {
             return false;
         };
-        let buf_dispatch = self.inst_storage_buf_dispatches.get(&inst_idx).cloned();
-        let key = match &buf_dispatch {
-            Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
-            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
+        let (two_way_dispatch, key) = match self.inst_storage_buf_dispatches.get(&inst_idx) {
+            Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
+                (Some((*choice_id, *keys)), keys[0])
             }
-            None => self
-                .inst_storage_buf_keys
-                .get(&inst_idx)
-                .copied()
-                .unwrap_or(ResourceKey::RawSlot(srsrc)),
+            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
+                (None, keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)))
+            }
+            None => (
+                None,
+                self.inst_storage_buf_keys
+                    .get(&inst_idx)
+                    .copied()
+                    .unwrap_or(ResourceKey::RawSlot(srsrc)),
+            ),
         };
         let Some(&(buf_global, writable, is_atomic)) = self.storage_buf_globals.get(&key) else {
             return false;
@@ -501,7 +499,7 @@ impl IrEmitter {
             });
         };
 
-        if let Some(StorageDispatch::TwoWayChoice { choice_id, keys }) = buf_dispatch
+        if let Some((choice_id, keys)) = two_way_dispatch
             && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
             && let (Some(&(g0, true, true)), Some(&(g1, true, true))) = (
                 self.storage_buf_globals.get(&keys[0]),
@@ -546,21 +544,30 @@ impl IrEmitter {
         }) else {
             return false;
         };
-        let buf_dispatch = if buf_op.is_store() {
-            self.inst_storage_buf_dispatches.get(&inst_idx).cloned()
-        } else {
-            None
-        };
-        let key = match &buf_dispatch {
-            Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
-            Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
+        let (two_way_dispatch, key) = if buf_op.is_store() {
+            match self.inst_storage_buf_dispatches.get(&inst_idx) {
+                Some(StorageDispatch::TwoWayChoice { choice_id, keys }) => {
+                    (Some((*choice_id, *keys)), keys[0])
+                }
+                Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
+                    (None, keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc)))
+                }
+                None => (
+                    None,
+                    self.inst_storage_buf_keys
+                        .get(&inst_idx)
+                        .copied()
+                        .unwrap_or(ResourceKey::RawSlot(srsrc)),
+                ),
             }
-            None => self
-                .inst_storage_buf_keys
-                .get(&inst_idx)
-                .copied()
-                .unwrap_or(ResourceKey::RawSlot(srsrc)),
+        } else {
+            (
+                None,
+                self.inst_storage_buf_keys
+                    .get(&inst_idx)
+                    .copied()
+                    .unwrap_or(ResourceKey::RawSlot(srsrc)),
+            )
         };
         let Some(&(buf_global, writable, _)) = self.storage_buf_globals.get(&key) else {
             return false;
@@ -583,6 +590,86 @@ impl IrEmitter {
             left: eff_byte_addr,
             right: two,
         });
+
+        // Emit TwoWayChoice stores before computing `buf_global` length so we never emit a dead
+        // `arrayLength` expression for `buf_global`.
+        if let StorageBufOpKind::StoreDwords(comps) = buf_op
+            && let Some((choice_id, keys)) = two_way_dispatch
+            && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
+            && let (Some(&(g0, true, _)), Some(&(g1, true, _))) = (
+                self.storage_buf_globals.get(&keys[0]),
+                self.storage_buf_globals.get(&keys[1]),
+            )
+        {
+            let mut vals = [None; 4];
+            let n = usize::from(comps.min(4));
+            for (k, slot) in vals.iter_mut().enumerate().take(n) {
+                let vf = self.load_vgpr_offset_f32(vdata, k as u8);
+                *slot = Some(self.bitcast_f32_to_u32(vf));
+            }
+            let sel = self.load_local(sel_local);
+            let zero = self.lit_u32(0);
+            let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
+            let emit_arm = |s: &mut Self, g: Handle<GlobalVariable>| {
+                let ptr = s.raw_expr(Expression::GlobalVariable(g));
+                let len = s.emit_expr(Expression::ArrayLength(ptr));
+                let one_l = s.lit_u32(1);
+                let cl = s.emit_expr(Expression::Math {
+                    fun: MathFunction::Max,
+                    arg: len,
+                    arg1: Some(one_l),
+                    arg2: None,
+                    arg3: None,
+                });
+                let max_i = s.emit_expr(Expression::Binary {
+                    op: BinaryOperator::Subtract,
+                    left: cl,
+                    right: one_l,
+                });
+                for (k, vu) in vals.into_iter().take(n).enumerate() {
+                    let Some(vu) = vu else { continue };
+                    let idx_k = if k == 0 {
+                        base_dword
+                    } else {
+                        let k_lit = s.lit_u32(k as u32);
+                        s.emit_expr(Expression::Binary {
+                            op: BinaryOperator::Add,
+                            left: base_dword,
+                            right: k_lit,
+                        })
+                    };
+                    let safe_idx = s.emit_expr(Expression::Math {
+                        fun: MathFunction::Min,
+                        arg: idx_k,
+                        arg1: Some(max_i),
+                        arg2: None,
+                        arg3: None,
+                    });
+                    let elem_ptr = s.emit_expr(Expression::Access {
+                        base: ptr,
+                        index: safe_idx,
+                    });
+                    s.func.body.push(
+                        Statement::Store {
+                            pointer: elem_ptr,
+                            value: vu,
+                        },
+                        Span::UNDEFINED,
+                    );
+                }
+            };
+            let accept = self.lower_nested(|s| emit_arm(s, g0));
+            let reject = self.lower_nested(|s| emit_arm(s, g1));
+            self.func.body.push(
+                Statement::If {
+                    condition: cond,
+                    accept,
+                    reject,
+                },
+                Span::UNDEFINED,
+            );
+            return true;
+        }
 
         let buf_ptr = self.raw_expr(Expression::GlobalVariable(buf_global));
         let buf_len = self.emit_expr(Expression::ArrayLength(buf_ptr));
@@ -712,12 +799,13 @@ impl IrEmitter {
                 true
             }
             StorageBufOpKind::LoadDwords(comps) => {
-                let mut loaded = Vec::with_capacity(usize::from(comps));
-                for k in 0..comps {
+                let n = usize::from(comps.min(4));
+                let mut loaded = [None; 4];
+                for (k, slot) in loaded.iter_mut().enumerate().take(n) {
                     let idx_k = if k == 0 {
                         base_dword
                     } else {
-                        let k_lit = self.lit_u32(u32::from(k));
+                        let k_lit = self.lit_u32(k as u32);
                         self.emit_expr(Expression::Binary {
                             op: BinaryOperator::Add,
                             left: base_dword,
@@ -735,88 +823,16 @@ impl IrEmitter {
                         base: buf_ptr,
                         index: safe_idx,
                     });
-                    loaded.push(self.emit_expr(Expression::Load { pointer: elem_ptr }));
+                    *slot = Some(self.emit_expr(Expression::Load { pointer: elem_ptr }));
                 }
-                for (k, word) in loaded.into_iter().enumerate() {
-                    self.store_vgpr_offset_u32(vdata, k as u8, word);
+                for (k, word) in loaded.into_iter().take(n).enumerate() {
+                    if let Some(word) = word {
+                        self.store_vgpr_offset_u32(vdata, k as u8, word);
+                    }
                 }
                 true
             }
             StorageBufOpKind::StoreDwords(comps) => {
-                if let Some(StorageDispatch::TwoWayChoice { choice_id, keys }) = buf_dispatch
-                    && let Some(&sel_local) = self.choice_sel_locals.get(choice_id)
-                    && let (Some(&(g0, true, _)), Some(&(g1, true, _))) = (
-                        self.storage_buf_globals.get(&keys[0]),
-                        self.storage_buf_globals.get(&keys[1]),
-                    )
-                {
-                    let mut vals = Vec::with_capacity(usize::from(comps));
-                    for k in 0..comps {
-                        let vf = self.load_vgpr_offset_f32(vdata, k);
-                        vals.push(self.bitcast_f32_to_u32(vf));
-                    }
-                    let sel = self.load_local(sel_local);
-                    let zero = self.lit_u32(0);
-                    let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-                    let emit_arm = |s: &mut Self, g: Handle<GlobalVariable>| {
-                        let ptr = s.raw_expr(Expression::GlobalVariable(g));
-                        let len = s.emit_expr(Expression::ArrayLength(ptr));
-                        let one_l = s.lit_u32(1);
-                        let cl = s.emit_expr(Expression::Math {
-                            fun: MathFunction::Max,
-                            arg: len,
-                            arg1: Some(one_l),
-                            arg2: None,
-                            arg3: None,
-                        });
-                        let max_i = s.emit_expr(Expression::Binary {
-                            op: BinaryOperator::Subtract,
-                            left: cl,
-                            right: one_l,
-                        });
-                        for (k, &vu) in vals.iter().enumerate() {
-                            let idx_k = if k == 0 {
-                                base_dword
-                            } else {
-                                let k_lit = s.lit_u32(k as u32);
-                                s.emit_expr(Expression::Binary {
-                                    op: BinaryOperator::Add,
-                                    left: base_dword,
-                                    right: k_lit,
-                                })
-                            };
-                            let safe_idx = s.emit_expr(Expression::Math {
-                                fun: MathFunction::Min,
-                                arg: idx_k,
-                                arg1: Some(max_i),
-                                arg2: None,
-                                arg3: None,
-                            });
-                            let elem_ptr = s.emit_expr(Expression::Access {
-                                base: ptr,
-                                index: safe_idx,
-                            });
-                            s.func.body.push(
-                                Statement::Store {
-                                    pointer: elem_ptr,
-                                    value: vu,
-                                },
-                                Span::UNDEFINED,
-                            );
-                        }
-                    };
-                    let accept = self.lower_nested(|s| emit_arm(s, g0));
-                    let reject = self.lower_nested(|s| emit_arm(s, g1));
-                    self.func.body.push(
-                        Statement::If {
-                            condition: cond,
-                            accept,
-                            reject,
-                        },
-                        Span::UNDEFINED,
-                    );
-                    return true;
-                }
                 for k in 0..comps {
                     let idx_k = if k == 0 {
                         base_dword
@@ -868,24 +884,27 @@ impl IrEmitter {
             base: local_id,
             index: 0,
         });
-        let [wg_x, wg_y, _] = self.workgroup_size;
-        if wg_y <= 1 && self.workgroup_size[2] <= 1 {
-            return lx;
+        let [wg_x, wg_y, wg_z] = self.workgroup_size;
+        let mut idx = lx;
+        if wg_y > 1 {
+            let ly = self.emit_expr(Expression::AccessIndex {
+                base: local_id,
+                index: 1,
+            });
+            let wg_x_lit = self.lit_u32(wg_x.max(1));
+            let y_part = self.emit_bin(BinaryOperator::Multiply, ly, wg_x_lit);
+            idx = self.emit_bin(BinaryOperator::Add, idx, y_part);
         }
-        let ly = self.emit_expr(Expression::AccessIndex {
-            base: local_id,
-            index: 1,
-        });
-        let lz = self.emit_expr(Expression::AccessIndex {
-            base: local_id,
-            index: 2,
-        });
-        let wg_x_lit = self.lit_u32(wg_x.max(1));
-        let wg_xy_lit = self.lit_u32(wg_x.max(1).saturating_mul(wg_y.max(1)));
-        let y_part = self.emit_bin(BinaryOperator::Multiply, ly, wg_x_lit);
-        let z_part = self.emit_bin(BinaryOperator::Multiply, lz, wg_xy_lit);
-        let xy = self.emit_bin(BinaryOperator::Add, lx, y_part);
-        self.emit_bin(BinaryOperator::Add, xy, z_part)
+        if wg_z > 1 {
+            let lz = self.emit_expr(Expression::AccessIndex {
+                base: local_id,
+                index: 2,
+            });
+            let wg_xy_lit = self.lit_u32(wg_x.max(1).saturating_mul(wg_y.max(1)));
+            let z_part = self.emit_bin(BinaryOperator::Multiply, lz, wg_xy_lit);
+            idx = self.emit_bin(BinaryOperator::Add, idx, z_part);
+        }
+        idx
     }
 
     pub(super) fn lds_masked_dword_index(
@@ -1106,9 +1125,9 @@ impl IrEmitter {
                     }
                 };
                 let clamped_lane = self.emit_bin(BinaryOperator::And, src_lane, mask63);
-                let target_slot_raw =
-                    self.emit_bin(BinaryOperator::InclusiveOr, wave_base, clamped_lane);
-                let target_slot = self.emit_bin(BinaryOperator::And, target_slot_raw, mask255);
+                // `wave_base` has only bits [7:6] set (`slot & 0xC0`), `clamped_lane` has bits [5:0]
+                // -> `wave_base | clamped_lane` is already in `0..=255`.
+                let target_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, clamped_lane);
                 let src_ptr = self.emit_expr(Expression::Access {
                     base: wave_ptr,
                     index: target_slot,
@@ -1134,8 +1153,7 @@ impl IrEmitter {
                 let two = self.lit_u32(2);
                 let lane_raw = self.emit_bin(BinaryOperator::ShiftRight, addr_u, two);
                 let src_lane = self.emit_bin(BinaryOperator::And, lane_raw, mask63);
-                let target_slot_raw = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, src_lane);
-                let target_slot = self.emit_bin(BinaryOperator::And, target_slot_raw, mask255);
+                let target_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, src_lane);
                 let src_ptr = self.emit_expr(Expression::Access {
                     base: wave_ptr,
                     index: target_slot,
@@ -1162,8 +1180,7 @@ impl IrEmitter {
                 let two = self.lit_u32(2);
                 let lane_raw = self.emit_bin(BinaryOperator::ShiftRight, addr_u, two);
                 let dst_lane = self.emit_bin(BinaryOperator::And, lane_raw, mask63);
-                let target_slot_raw = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, dst_lane);
-                let target_slot = self.emit_bin(BinaryOperator::And, target_slot_raw, mask255);
+                let target_slot = self.emit_bin(BinaryOperator::InclusiveOr, wave_base, dst_lane);
                 let dst_ptr = self.emit_expr(Expression::Access {
                     base: wave_ptr,
                     index: target_slot,
@@ -1231,7 +1248,7 @@ impl IrEmitter {
                 let off_lit = self.lit_u32(imm16);
                 self.emit_bin(BinaryOperator::Add, addr_u, off_lit)
             };
-            let idx = self.lds_masked_dword_index(addr_u, imm16);
+            let idx = self.lds_masked_dword_index(eff_addr, 0);
             let elem_ptr = self.emit_expr(Expression::Access {
                 base: lds_ptr,
                 index: idx,
@@ -1298,17 +1315,21 @@ impl IrEmitter {
         match lds_op {
             DsLdsOp::ReadContiguous(n) => {
                 let imm16 = u32::from(offset0) | (u32::from(offset1) << 8);
-                let mut loaded = Vec::with_capacity(usize::from(n));
-                for k in 0..n {
-                    let idx = self.lds_masked_dword_index(addr_u, imm16.saturating_add(u32::from(k) * 4));
+                let count = usize::from(n.min(4));
+                let mut loaded = [None; 4];
+                for (k, slot) in loaded.iter_mut().enumerate().take(count) {
+                    let idx = self
+                        .lds_masked_dword_index(addr_u, imm16.saturating_add((k as u32) * 4));
                     let elem_ptr = self.emit_expr(Expression::Access {
                         base: lds_ptr,
                         index: idx,
                     });
-                    loaded.push(self.emit_expr(Expression::Load { pointer: elem_ptr }));
+                    *slot = Some(self.emit_expr(Expression::Load { pointer: elem_ptr }));
                 }
-                for (k, word) in loaded.into_iter().enumerate() {
-                    self.store_vgpr_offset_u32(vdst, k as u8, word);
+                for (k, word) in loaded.into_iter().take(count).enumerate() {
+                    if let Some(word) = word {
+                        self.store_vgpr_offset_u32(vdst, k as u8, word);
+                    }
                 }
                 true
             }
@@ -1590,8 +1611,7 @@ impl IrEmitter {
                 let word = self.call_pg6_load32(addr_vec);
                 let three = self.lit_u32(3);
                 let byte_off = self.emit_bin(BinaryOperator::And, cur_lo, three);
-                let three_shift = self.lit_u32(3);
-                let bit_shift = self.emit_bin(BinaryOperator::ShiftLeft, byte_off, three_shift);
+                let bit_shift = self.emit_bin(BinaryOperator::ShiftLeft, byte_off, three);
                 let shifted = self.emit_bin(BinaryOperator::ShiftRight, word, bit_shift);
                 match op {
                     0x08 => {
