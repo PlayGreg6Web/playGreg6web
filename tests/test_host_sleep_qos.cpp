@@ -13,7 +13,9 @@
 #endif
 #include <windows.h>
 
+#include <chrono>
 #include <cstdio>
+#include <string>
 
 namespace hs = playgta6::os::host_sleep;
 
@@ -50,6 +52,23 @@ int main() {
     check((st.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED) == 0, "1ms: execution speed not throttled");
     check((st.ControlMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION) != 0, "1ms: timer resolution controlled");
     check((st.StateMask & PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION) == 0, "1ms: timer resolution honoured");
+
+    // The boot report states what was applied and the timer resolution in effect.
+    const std::string power = hs::power_state_json();
+    check(power.find("\"execution_speed_optout\": \"applied\"") != std::string::npos, "report: opt-out applied");
+    check(power.find("\"os_state_mask\": 0") != std::string::npos, "report: OS state mask has no throttling");
+    check(power.find("\"timer_resolution_ms\": {\"current\"") != std::string::npos, "report: timer resolution present");
+
+    // Sleep overshoot percentiles come from the histogram (bucket upper bounds).
+    using ms = std::chrono::milliseconds;
+    hs::reset_guest_sleep_stats();
+    for (int i = 0; i < 98; ++i) hs::record_guest_sleep(ms(1), ms(1));      // overshoot 0 -> lt0.5
+    hs::record_guest_sleep(ms(1), ms(13));                                    // 12 ms -> lt16
+    hs::record_guest_sleep(ms(1), ms(41));                                    // 40 ms -> ge32
+    const std::string stats = hs::guest_sleep_stats_json();
+    check(stats.find("\"overshoot_ms_p50\": 0.5") != std::string::npos, "p50 in the first bucket");
+    check(stats.find("\"overshoot_ms_p99\": 16.0") != std::string::npos, "p99 reaches the lt16 bucket");
+    check(stats.find("\"power\": {") != std::string::npos, "sleep stats embed the power state");
 
     if (g_failures == 0) std::printf("host_sleep qos: ok\n");
     return g_failures == 0 ? 0 : 1;

@@ -143,6 +143,23 @@ std::string agg_json(const TimedWaitAgg& a, bool with_hist) {
     return o + "}";
 }
 
+
+// Result of the process power-throttling opt-out in raise_timer_resolution() (reported in the boot report).
+std::atomic<int> g_throttle_applied{0};  // 0 = not attempted, 1 = ok, -1 = failed / unavailable
+std::atomic<unsigned long> g_throttle_error{0};
+
+// Overshoot (ms) at quantile q, as the upper bound of the histogram bucket holding it (the last bucket reports its lower bound).
+double overshoot_quantile_ms(const std::atomic<uint64_t>* hist, uint64_t total, double q) {
+    if (total == 0) return 0.0;
+    const uint64_t rank = static_cast<uint64_t>(q * static_cast<double>(total - 1)) + 1;
+    uint64_t seen = 0;
+    for (int b = 0; b < kBuckets; ++b) {
+        seen += hist[b].load();
+        if (seen >= rank) return b < kBuckets - 1 ? kBucketMs[b] : kBucketMs[kBuckets - 2];
+    }
+    return kBucketMs[kBuckets - 2];
+}
+
 #ifdef _WIN32
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
@@ -166,6 +183,39 @@ HANDLE thread_timer() {
 #endif
 
 }  // namespace
+
+std::string power_state_json() {
+    char buf[512];
+    const int applied = g_throttle_applied.load();
+    int n = std::snprintf(buf, sizeof(buf), "{\"execution_speed_optout\": \"%s\", \"error\": %lu",
+                          applied > 0 ? "applied" : applied < 0 ? "failed" : "not_attempted", g_throttle_error.load());
+#ifdef _WIN32
+    // What the OS reports for the process now (not what we asked for).
+    PROCESS_POWER_THROTTLING_STATE st{};
+    st.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    if (GetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st)) != 0) {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
+                           ", \"os_control_mask\": %lu, \"os_state_mask\": %lu", static_cast<unsigned long>(st.ControlMask),
+                           static_cast<unsigned long>(st.StateMask));
+    } else {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ", \"os_control_mask\": null, \"os_state_mask\": null");
+    }
+    // Timer resolution in effect, in ms (NtQueryTimerResolution: 100 ns units; the current value is what timeBeginPeriod gave us).
+    using QueryFn = LONG(NTAPI*)(PULONG, PULONG, PULONG);
+    const HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    const auto query = nt ? reinterpret_cast<QueryFn>(reinterpret_cast<void*>(GetProcAddress(nt, "NtQueryTimerResolution"))) : nullptr;
+    ULONG coarsest = 0, finest = 0, current = 0;
+    if (query && query(&coarsest, &finest, &current) >= 0) {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n),
+                           ", \"timer_resolution_ms\": {\"current\": %.3f, \"finest\": %.3f, \"coarsest\": %.3f}", current / 10000.0,
+                           finest / 10000.0, coarsest / 10000.0);
+    } else {
+        n += std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), ", \"timer_resolution_ms\": null");
+    }
+#endif
+    std::snprintf(buf + n, sizeof(buf) - static_cast<size_t>(n), "}");
+    return buf;
+}
 
 void set_mode(Mode m) { g_mode.store(m); }
 Mode mode() { return g_mode.load(); }
@@ -216,12 +266,13 @@ void reset_guest_sleep_stats() {
 
 std::string guest_sleep_stats_json() {
     const uint64_t n = g_count.load();
-    char buf[512];
+    char buf[768];
     std::snprintf(buf, sizeof(buf),
                   "{\"timer_resolution\": \"%s\", \"count\": %llu, \"mean_requested_ms\": %.3f, "
                   "\"mean_actual_ms\": %.3f, \"max_actual_ms\": %.3f, \"max_overshoot_ms\": %.3f, "
                   "\"overshoot_ms_buckets\": {\"lt0.5\": %llu, \"lt1\": %llu, \"lt2\": %llu, \"lt4\": %llu, "
-                  "\"lt8\": %llu, \"lt16\": %llu, \"lt32\": %llu, \"ge32\": %llu}}",
+                  "\"lt8\": %llu, \"lt16\": %llu, \"lt32\": %llu, \"ge32\": %llu}, "
+                  "\"overshoot_ms_p50\": %.1f, \"overshoot_ms_p90\": %.1f, \"overshoot_ms_p99\": %.1f, \"power\": ",
                   mode() == Mode::OneMs ? "1ms" : "default", static_cast<unsigned long long>(n),
                   n ? g_req_us.load() / 1000.0 / static_cast<double>(n) : 0.0,
                   n ? g_act_us.load() / 1000.0 / static_cast<double>(n) : 0.0, g_max_act_us.load() / 1000.0,
@@ -229,8 +280,9 @@ std::string guest_sleep_stats_json() {
                   static_cast<unsigned long long>(g_hist[1].load()), static_cast<unsigned long long>(g_hist[2].load()),
                   static_cast<unsigned long long>(g_hist[3].load()), static_cast<unsigned long long>(g_hist[4].load()),
                   static_cast<unsigned long long>(g_hist[5].load()), static_cast<unsigned long long>(g_hist[6].load()),
-                  static_cast<unsigned long long>(g_hist[7].load()));
-    return buf;
+                  static_cast<unsigned long long>(g_hist[7].load()), overshoot_quantile_ms(g_hist, n, 0.5),
+                  overshoot_quantile_ms(g_hist, n, 0.9), overshoot_quantile_ms(g_hist, n, 0.99));
+    return std::string(buf) + power_state_json() + "}";
 }
 
 void record_guest_timed_wait(uint32_t requested_ms, std::chrono::steady_clock::duration actual, bool timed_out) {
@@ -279,7 +331,14 @@ void raise_timer_resolution() {
         // Do not let a windowless / occluded process have its timer resolution ignored either.
         st.ControlMask |= PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION;
     }
-    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st));
+    // Harmless where the API is missing (pre-Windows 11 / older builds): the failure is only reported.
+    if (SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &st, sizeof(st)) != 0) {
+        g_throttle_applied = 1;
+        g_throttle_error = 0;
+    } else {
+        g_throttle_applied = -1;
+        g_throttle_error = GetLastError();
+    }
 #endif
     if (mode() == Mode::Default) return;
 #ifdef _WIN32

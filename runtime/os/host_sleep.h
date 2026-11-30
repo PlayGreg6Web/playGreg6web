@@ -37,8 +37,13 @@ Mode mode();
 // (actual - requested). Recorded by the guest Sleep thunk; thread-safe, lock-free.
 void record_guest_sleep(std::chrono::steady_clock::duration requested, std::chrono::steady_clock::duration actual);
 void reset_guest_sleep_stats();
-// JSON object for the boot report: mode, count, mean/max requested and actual ms, overshoot buckets.
+// JSON object for the boot report: mode, count, mean/max requested and actual ms, overshoot buckets and
+// p50/p90/p99 (bucket bounds), plus "power" (power_state_json()).
 std::string guest_sleep_stats_json();
+// Process power state for the boot report: whether the execution-speed throttling opt-out in
+// raise_timer_resolution() succeeded (or its GetLastError), the throttling masks the OS reports back, and the
+// timer resolution in effect (ms). Windows-only fields are omitted elsewhere.
+std::string power_state_json();
 
 // Guest timed waits (WaitForSingleObject[Ex] / WaitForMultipleObjects[Ex] / SleepConditionVariable*) with a
 // finite non-zero timeout, split by outcome. Timed-out waits get the overshoot histogram (actual - requested);
