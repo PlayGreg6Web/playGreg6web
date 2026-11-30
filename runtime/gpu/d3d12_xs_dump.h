@@ -50,7 +50,6 @@
 
 #include <array>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -114,14 +113,14 @@ private:
         uint64_t draws = 0;
     };
     std::vector<Pipeline> pipelines_;
-    std::map<std::string, uint32_t> pipeline_index_;
+    std::unordered_map<std::string, uint32_t> pipeline_index_;
     struct ComputePipeline {
         std::string body;  // manifest entry without index and counters
         uint64_t created = 0;
         uint64_t dispatches = 0;
     };
     std::vector<ComputePipeline> compute_pipelines_;
-    std::map<std::string, uint32_t> compute_pipeline_index_;
+    std::unordered_map<std::string, uint32_t> compute_pipeline_index_;
 };
 
 }  // namespace playgta6::gpu::d3d12_guest

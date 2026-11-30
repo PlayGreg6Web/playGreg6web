@@ -1,5 +1,6 @@
 #include "os/win32_sync.h"
 #include "os/blocked_sync_diag.h"
+#include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/thread_name.h"
 
@@ -11,6 +12,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -235,11 +237,13 @@ uint32_t allocate_thread_id() {
 }
 
 class MutexObject;
+struct BlockedWaitRecord;
 
 // Per-OS-thread state. owned_mutexes is only touched by its own thread.
 struct ThreadState {
     std::shared_ptr<ThreadInfo> info;
     std::vector<std::shared_ptr<MutexObject>> owned_mutexes;
+    std::shared_ptr<BlockedWaitRecord> blocked_wait;
 
     ThreadState() = default;
     ThreadState(const ThreadState&) = delete;
@@ -248,13 +252,24 @@ struct ThreadState {
 };
 
 thread_local ThreadState t_thread;
+// Trivially-destructible fast-path cache of the calling thread's Win32 thread ID (avoids dynamic
+// TLS guard + shared_ptr deref on GetCurrentThreadId / EnterCriticalSection / WaitFor*).
+thread_local uint32_t t_thread_id = 0;
 
 ThreadInfo& current_thread_info() {
     if (!t_thread.info) {
         t_thread.info = std::make_shared<ThreadInfo>(
             allocate_thread_id(), g_process_affinity_mask.load(std::memory_order_relaxed));
+        t_thread_id = t_thread.info->id;
     }
     return *t_thread.info;
+}
+
+inline uint32_t fast_current_thread_id() {
+    if (t_thread_id != 0) [[likely]] {
+        return t_thread_id;
+    }
+    return current_thread_info().id;
 }
 
 // PG6_EVENT_TRACE=1: SetEvent / ResetEvent / ReleaseSemaphore / waits on chosen handles, with thread, guest caller
@@ -782,7 +797,7 @@ Handle create_mutex(bool initial_owner, std::string_view name) {
     return create_dispatcher_handle(name, ObjectType::Mutex, [&]() {
         auto mutex = std::make_shared<MutexObject>();
         if (initial_owner) {
-            const uint32_t thread_id = current_thread_info().id;
+            const uint32_t thread_id = fast_current_thread_id();
             std::lock_guard<std::mutex> lock(mutex->lock);
             note_acquired(*mutex, mutex->acquire(thread_id));
         }
@@ -804,7 +819,7 @@ int64_t steady_ns() {
 
 void DispatcherObject::note_signal() {
     last_signal_ns.store(steady_ns(), std::memory_order_relaxed);
-    last_signal_tid.store(current_thread_info().id, std::memory_order_relaxed);
+    last_signal_tid.store(fast_current_thread_id(), std::memory_order_relaxed);
     last_signal_caller.store(current_guest_caller(), std::memory_order_relaxed);
 }
 
@@ -823,9 +838,28 @@ struct BlockedWait {
     std::array<uint32_t, kCensusObjects> seq_at_park{};
 };
 
+// One per thread that has ever parked in a WaitFor* call (registered once per thread lifetime,
+// pruned lazily when the thread exits). Eliminates global mutex contention and per-wait map
+// allocations across 52+ threads.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+struct alignas(64) BlockedWaitRecord {
+    explicit BlockedWaitRecord(uint32_t tid) : thread_id(tid) {}
+
+    uint32_t thread_id = 0;
+    std::mutex mutex;
+    std::atomic<bool> active{false};
+    BlockedWait wait;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
 struct BlockedWaits {
     std::mutex mutex;
-    std::unordered_map<uint32_t, BlockedWait> by_thread;  // a thread parks in one wait at a time
+    std::vector<std::weak_ptr<BlockedWaitRecord>> records;
 };
 
 BlockedWaits& blocked_waits() {
@@ -833,14 +867,37 @@ BlockedWaits& blocked_waits() {
     return *census;
 }
 
-// Registered right before a waiter parks, removed when it returns; never held with an object lock.
+BlockedWaitRecord& current_thread_blocked_wait(uint32_t thread_id) {
+    if (!t_thread.blocked_wait) [[unlikely]] {
+        auto rec = std::make_shared<BlockedWaitRecord>(thread_id);
+        BlockedWaits& census = blocked_waits();
+        {
+            std::lock_guard<std::mutex> guard(census.mutex);
+            if (census.records.size() > 64) {
+                std::erase_if(census.records, [](const std::weak_ptr<BlockedWaitRecord>& w) {
+                    return w.expired();
+                });
+            }
+            census.records.push_back(rec);
+        }
+        t_thread.blocked_wait = std::move(rec);
+    } else if (t_thread.blocked_wait->thread_id != thread_id) [[unlikely]] {
+        std::lock_guard<std::mutex> guard(t_thread.blocked_wait->mutex);
+        t_thread.blocked_wait->thread_id = thread_id;
+    }
+    return *t_thread.blocked_wait;
+}
+
+// Registered right before a waiter parks, cleared when it returns; locks only this thread's own
+// BlockedWaitRecord (zero cross-thread contention, zero heap allocations).
 class ScopedBlockedWait {
 public:
     ScopedBlockedWait(uint32_t thread_id, const WaitBlock& block, const Handle* handles,
                       const std::shared_ptr<DispatcherObject>* objects, uint32_t count, bool wait_all,
                       uint32_t timeout_ms)
-        : thread_id_(thread_id) {
-        BlockedWait w;
+        : record_(current_thread_blocked_wait(thread_id)) {
+        std::lock_guard<std::mutex> guard(record_.mutex);
+        BlockedWait& w = record_.wait;
         w.block = &block;
         w.count = count;
         w.wait_all = wait_all;
@@ -851,20 +908,27 @@ public:
             w.objects[i] = objects[i];
             w.seq_at_park[i] = objects[i]->signal_seq.load(std::memory_order_acquire);
         }
-        BlockedWaits& census = blocked_waits();
-        std::lock_guard<std::mutex> guard(census.mutex);
-        census.by_thread[thread_id_] = std::move(w);
+        for (uint32_t i = count; i < kCensusObjects; ++i) {
+            w.handles[i] = 0;
+            w.objects[i].reset();
+            w.seq_at_park[i] = 0;
+        }
+        record_.active.store(true, std::memory_order_release);
     }
     ~ScopedBlockedWait() {
-        BlockedWaits& census = blocked_waits();
-        std::lock_guard<std::mutex> guard(census.mutex);
-        census.by_thread.erase(thread_id_);
+        std::lock_guard<std::mutex> guard(record_.mutex);
+        record_.active.store(false, std::memory_order_release);
+        for (auto& obj : record_.wait.objects) {
+            obj.reset();
+        }
+        record_.wait.block = nullptr;
+        record_.wait.count = 0;
     }
     ScopedBlockedWait(const ScopedBlockedWait&) = delete;
     ScopedBlockedWait& operator=(const ScopedBlockedWait&) = delete;
 
 private:
-    uint32_t thread_id_;
+    BlockedWaitRecord& record_;
 };
 
 const char* object_type_name(ObjectType type) {
@@ -1035,7 +1099,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
         return WAIT_FAILED;
     }
 
-    const uint32_t thread_id = current_thread_info().id;
+    const uint32_t thread_id = fast_current_thread_id();
 
     uint32_t initial_seq = 0;
     {
@@ -1093,6 +1157,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     {
         const std::shared_ptr<DispatcherObject> census_object = object;
         const ScopedBlockedWait census(thread_id, block, &handle, &census_object, 1, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -1150,6 +1215,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
 
     if (claimed || registered != 0) {
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -1210,6 +1276,7 @@ uint32_t wait_all(const ObjectArray& objects, const Handle* handles, uint32_t co
             continue;
         }
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, true, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto woken = [&]() { return block.wake_seq.load(std::memory_order_acquire) != seen; };
         if (infinite) {
@@ -1257,7 +1324,7 @@ uint32_t wait_for_objects(uint32_t count,
         }
     }
 
-    const uint32_t thread_id = current_thread_info().id;
+    const uint32_t thread_id = fast_current_thread_id();
     const bool infinite = timeout_ms == INFINITE_TIMEOUT;
     const Clock::time_point deadline =
         (infinite || timeout_ms == 0) ? Clock::time_point::min()
@@ -1271,13 +1338,13 @@ uint32_t wait_for_objects(uint32_t count,
 // ---------------------------------------------------------------------------
 
 struct CvWaiter {
-    const void* key = nullptr;
+    uint64_t key = 0;
     std::condition_variable cv;
     bool signaled = false;
     CvWaiter* prev = nullptr;
     CvWaiter* next = nullptr;
 
-    void reset(const void* wait_key) {
+    void reset(uint64_t wait_key) {
         key = wait_key;
         signaled = false;
         prev = nullptr;
@@ -1294,7 +1361,7 @@ thread_local ReusableCvWaiterSlot t_cv_waiter;
 
 class ScopedCvWaiter {
 public:
-    explicit ScopedCvWaiter(const void* key) {
+    explicit ScopedCvWaiter(uint64_t key) {
         if (!t_cv_waiter.in_use) {
             t_cv_waiter.in_use = true;
             waiter_ = &t_cv_waiter.waiter;
@@ -1324,7 +1391,11 @@ private:
     bool owns_tls_ = false;
 };
 
-struct CvBucket {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+struct alignas(64) CvBucket {
     std::mutex mutex;
     std::atomic<uint32_t> waiter_count{0};
     CvWaiter* head = nullptr;
@@ -1358,12 +1429,15 @@ struct CvBucket {
         waiter_count.fetch_sub(1, std::memory_order_release);
     }
 };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
 
 constexpr size_t kCvBucketCount = 64;
 
-CvBucket& cv_bucket(const void* key) {
+CvBucket& cv_bucket(uint64_t key) {
     static auto* buckets = new std::array<CvBucket, kCvBucketCount>();
-    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key));
+    uint64_t h = key;
     h ^= h >> 17;
     h *= 0x9E3779B97F4A7C15ull;
     return (*buckets)[static_cast<size_t>(h >> 58) % kCvBucketCount];
@@ -1372,7 +1446,7 @@ CvBucket& cv_bucket(const void* key) {
 // The waiter is queued before the caller's lock is released, so a wake issued by a thread that
 // acquired that lock afterwards always finds it (no lost wakeups).
 template <typename Release, typename Reacquire>
-bool sleep_on_condition_variable(const void* key,
+bool sleep_on_condition_variable(uint64_t key,
                                  const char* diag_kind,
                                  uint32_t timeout_ms,
                                  Release release_lock,
@@ -1394,11 +1468,16 @@ bool sleep_on_condition_variable(const void* key,
 
     bool signaled = false;
     {
+        // Blocking: suspend this thread's guest_window WritePins (e.g. the thunk's pins on the CV
+        // and its lock) so window run relocations never deadlock on a sleeping waiter.
+        std::optional<guest_window::ScopedSuspendWritePins> suspend_pins;
+        if (infinite || timeout_ms != 0) {
+            suspend_pins.emplace();
+        }
         std::unique_lock<std::mutex> lock(bucket.mutex);
         if (!waiter.signaled && (infinite || timeout_ms != 0)) {
             const ScopedBlockedSync diag(
-                current_thread_info().id, diag_kind,
-                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key)));
+                current_thread_info().id, diag_kind, key);
             if (infinite) {
                 waiter.cv.wait(lock, [&]() { return waiter.signaled; });
             } else {
@@ -1418,7 +1497,7 @@ bool sleep_on_condition_variable(const void* key,
     return signaled;
 }
 
-void wake_condition_variable(const void* key, bool wake_all) {
+void wake_condition_variable(uint64_t key, bool wake_all) {
     CvBucket& bucket = cv_bucket(key);
     // Pairs with push_back's seq_cst increment so a wake issued immediately after updating the
     // predicate and releasing the user lock never misses a waiter queued before lock release.
@@ -1444,12 +1523,215 @@ void wake_condition_variable(const void* key, bool wake_all) {
 }
 
 // ---------------------------------------------------------------------------
+// WaitOnAddress / WakeByAddressSingle / WakeByAddressAll
+// ---------------------------------------------------------------------------
+// 64 cache-line-aligned wait buckets sharded by canonical address key, with a lock-free atomic
+// comparison fast path and thread-local intrusive waiter nodes (zero per-wait heap allocations).
+
+struct AddrWaiter {
+    uint64_t key = 0;
+    std::condition_variable cv;
+    bool woken = false;
+    AddrWaiter* prev = nullptr;
+    AddrWaiter* next = nullptr;
+
+    void reset(uint64_t wait_key) {
+        key = wait_key;
+        woken = false;
+        prev = nullptr;
+        next = nullptr;
+    }
+};
+
+struct ReusableAddrWaiterSlot {
+    AddrWaiter waiter;
+    bool in_use = false;
+};
+
+thread_local ReusableAddrWaiterSlot t_addr_waiter;
+
+class ScopedAddrWaiter {
+public:
+    explicit ScopedAddrWaiter(uint64_t key) {
+        if (!t_addr_waiter.in_use) {
+            t_addr_waiter.in_use = true;
+            waiter_ = &t_addr_waiter.waiter;
+            owns_tls_ = true;
+        } else {
+            fallback_.emplace();
+            waiter_ = &*fallback_;
+            owns_tls_ = false;
+        }
+        waiter_->reset(key);
+    }
+
+    ~ScopedAddrWaiter() {
+        if (owns_tls_) {
+            t_addr_waiter.in_use = false;
+        }
+    }
+
+    ScopedAddrWaiter(const ScopedAddrWaiter&) = delete;
+    ScopedAddrWaiter& operator=(const ScopedAddrWaiter&) = delete;
+
+    AddrWaiter& get() { return *waiter_; }
+
+private:
+    AddrWaiter* waiter_ = nullptr;
+    std::optional<AddrWaiter> fallback_;
+    bool owns_tls_ = false;
+};
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable : 4324)  // intentional cache-line alignment padding
+#endif
+struct alignas(64) AddrWaitBucket {
+    std::mutex mutex;
+    std::atomic<uint32_t> waiter_count{0};
+    AddrWaiter* head = nullptr;
+    AddrWaiter* tail = nullptr;
+
+    void push_back(AddrWaiter* waiter) {
+        waiter->prev = tail;
+        waiter->next = nullptr;
+        if (tail != nullptr) {
+            tail->next = waiter;
+        } else {
+            head = waiter;
+        }
+        tail = waiter;
+        waiter_count.fetch_add(1, std::memory_order_seq_cst);
+    }
+
+    void unlink(AddrWaiter* waiter) {
+        if (waiter->prev != nullptr) {
+            waiter->prev->next = waiter->next;
+        } else {
+            head = waiter->next;
+        }
+        if (waiter->next != nullptr) {
+            waiter->next->prev = waiter->prev;
+        } else {
+            tail = waiter->prev;
+        }
+        waiter->prev = nullptr;
+        waiter->next = nullptr;
+        waiter_count.fetch_sub(1, std::memory_order_release);
+    }
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+constexpr size_t kAddrWaitBucketCount = 64;
+
+AddrWaitBucket& addr_wait_bucket(uint64_t key) {
+    static auto* buckets = new std::array<AddrWaitBucket, kAddrWaitBucketCount>();
+    const size_t idx = static_cast<size_t>(((key >> 6) ^ (key >> 12)) & (kAddrWaitBucketCount - 1));
+    return (*buckets)[idx];
+}
+
+uint64_t load_compare_value(const void* compare_address, size_t size) {
+    uint64_t val = 0;
+    std::memcpy(&val, compare_address, size);
+    return val;
+}
+
+uint64_t load_address_atomic(const volatile void* address, size_t size) {
+    const uintptr_t ptr = reinterpret_cast<uintptr_t>(address);
+    auto* non_vol = const_cast<void*>(static_cast<const volatile void*>(address));
+    switch (size) {
+        case 1:
+            return std::atomic_ref<uint8_t>(*static_cast<uint8_t*>(non_vol))
+                .load(std::memory_order_acquire);
+        case 2:
+            if ((ptr & 1u) == 0u) [[likely]] {
+                return std::atomic_ref<uint16_t>(*static_cast<uint16_t*>(non_vol))
+                    .load(std::memory_order_acquire);
+            }
+            break;
+        case 4:
+            if ((ptr & 3u) == 0u) [[likely]] {
+                return std::atomic_ref<uint32_t>(*static_cast<uint32_t*>(non_vol))
+                    .load(std::memory_order_acquire);
+            }
+            break;
+        case 8:
+            if ((ptr & 7u) == 0u) [[likely]] {
+                return std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(non_vol))
+                    .load(std::memory_order_acquire);
+            }
+            break;
+        default:
+            return 0;
+    }
+    // Unaligned fallback: byte-wise atomic acquire loads to stay race-free.
+    uint64_t out = 0;
+    auto* bytes = static_cast<uint8_t*>(non_vol);
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t b = std::atomic_ref<uint8_t>(bytes[i]).load(std::memory_order_acquire);
+        out |= static_cast<uint64_t>(b) << (i * 8);
+    }
+    return out;
+}
+
+// Reads the live target bytes for WaitOnAddress. When `window_va != 0`, always re-translates the
+// window VA so slot relocations and bounce copies still observe concurrent guest stores.
+uint64_t load_wait_address(const volatile void* address, uint64_t window_va, size_t size) {
+    if (window_va == 0) [[likely]] {
+        return load_address_atomic(address, size);
+    }
+    if (void* live = guest_window::contiguous(window_va, size)) [[likely]] {
+        return load_address_atomic(live, size);
+    }
+    uint64_t out = 0;
+    for (size_t i = 0; i < size; ++i) {
+        auto* byte_ptr = static_cast<uint8_t*>(guest_window::translate(window_va + i));
+        if (byte_ptr == nullptr) {
+            return load_address_atomic(address, size);
+        }
+        const uint8_t b = std::atomic_ref<uint8_t>(*byte_ptr).load(std::memory_order_acquire);
+        out |= static_cast<uint64_t>(b) << (i * 8);
+    }
+    return out;
+}
+
+void wake_by_address(void* address, bool wake_all) {
+    if (address == nullptr) {
+        return;
+    }
+    const uint64_t key = guest_window::canonical_sync_key(address);
+    AddrWaitBucket& bucket = addr_wait_bucket(key);
+    // Pairs with push_back's seq_cst increment + waiter's subsequent atomic re-read of *address.
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (bucket.waiter_count.load(std::memory_order_acquire) == 0) [[likely]] {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(bucket.mutex);
+    AddrWaiter* waiter = bucket.head;
+    while (waiter != nullptr) {
+        AddrWaiter* next = waiter->next;
+        if (waiter->key == key) {
+            bucket.unlink(waiter);
+            waiter->woken = true;
+            waiter->cv.notify_one();
+            if (!wake_all) {
+                break;
+            }
+        }
+        waiter = next;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Threads
 // ---------------------------------------------------------------------------
 
 void thread_trampoline(std::shared_ptr<ThreadObject> self) {
     playgta6::os::name_this_thread(L"pg6-guest-thread");
     t_thread.info = self->info;
+    t_thread_id = self->info->id;
     {
         std::unique_lock<std::mutex> lock(self->lock);
         self->resume_cv.wait(lock, [&]() { return self->suspend_count == 0; });
@@ -1592,12 +1874,27 @@ std::string blocked_waits_json(uint32_t min_blocked_ms) {
         uint32_t thread_id;
         BlockedWait wait;
     };
-    std::vector<Entry> entries;
+    std::vector<std::shared_ptr<BlockedWaitRecord>> live_records;
     {
         BlockedWaits& census = blocked_waits();
         std::lock_guard<std::mutex> guard(census.mutex);
-        for (const auto& [tid, w] : census.by_thread) {
-            entries.push_back({tid, w});
+        std::erase_if(census.records, [&](const std::weak_ptr<BlockedWaitRecord>& wp) {
+            if (auto sp = wp.lock()) {
+                live_records.push_back(std::move(sp));
+                return false;
+            }
+            return true;
+        });
+    }
+    std::vector<Entry> entries;
+    entries.reserve(live_records.size());
+    for (const auto& rec : live_records) {
+        if (!rec->active.load(std::memory_order_acquire)) {
+            continue;
+        }
+        std::lock_guard<std::mutex> guard(rec->mutex);
+        if (rec->active.load(std::memory_order_relaxed)) {
+            entries.push_back({rec->thread_id, rec->wait});
         }
     }
     std::sort(entries.begin(), entries.end(),
@@ -1751,7 +2048,7 @@ bool ReleaseMutex(Handle mutex) {
         SetLastError(ERROR_INVALID_HANDLE);
         return false;
     }
-    const uint32_t thread_id = current_thread_info().id;
+    const uint32_t thread_id = fast_current_thread_id();
     std::lock_guard<std::mutex> lock(object->lock);
     if (object->owner != thread_id) {
         SetLastError(ERROR_NOT_OWNER);
@@ -1809,6 +2106,26 @@ uint32_t WaitForMultipleObjectsEx(uint32_t count,
 // Condition variables
 // ---------------------------------------------------------------------------
 
+namespace {
+
+// guest_window::canonical_sync_key() for a CONDITION_VARIABLE, additionally disarming the writeback
+// of a split-page bounce copy: Sleep/Wake never mutate the guest bytes, so copying the stale bounce
+// back after the call could only race with other threads' (re)initialization.
+uint64_t cv_sync_key(const ConditionVariable* condition_variable) {
+    if (guest_window::enabled()) [[unlikely]] {
+        bool is_bounce = false;
+        if (const uint64_t va = guest_window::resolve_window_va(condition_variable, &is_bounce); va != 0) {
+            if (is_bounce) [[unlikely]] {
+                guest_window::disarm_bounce_writeback(condition_variable, sizeof(ConditionVariable));
+            }
+            return va | guest_window::kSyncKeyWindowTag;
+        }
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(condition_variable));
+}
+
+}  // namespace
+
 void InitializeConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
         condition_variable->reserved = 0;
@@ -1824,52 +2141,164 @@ bool SleepConditionVariableSRW(ConditionVariable* condition_variable,
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
+    const uint64_t cv_key = cv_sync_key(condition_variable);
+    bool srw_is_bounce = false;
+    const uint64_t srw_va = guest_window::enabled()
+                                ? guest_window::resolve_window_va(srw_lock, &srw_is_bounce)
+                                : 0;
+    // The slot may have been relocated while this thread's WritePins were suspended: re-translate
+    // the lock's window VA and keep it pinned until the acquire has resolved its identity.
+    auto reacquire = [&](bool shared) {
+        SrwLock* target = srw_lock;
+        guest_window::WritePin pin;
+        if (srw_va != 0 && !srw_is_bounce) {
+            pin = guest_window::WritePin(srw_va, sizeof(SrwLock));
+            if (void* p = guest_window::translate(srw_va)) {
+                target = static_cast<SrwLock*>(p);
+            }
+        }
+        if (shared) {
+            AcquireSRWLockShared(target);
+        } else {
+            AcquireSRWLockExclusive(target);
+        }
+    };
     if ((flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0) {
         return sleep_on_condition_variable(
-            condition_variable, "cv_srw", timeout_ms,
+            cv_key, "cv_srw", timeout_ms,
             [&]() { ReleaseSRWLockShared(srw_lock); },
-            [&]() { AcquireSRWLockShared(srw_lock); });
+            [&]() { reacquire(true); });
     }
     return sleep_on_condition_variable(
-        condition_variable, "cv_srw", timeout_ms,
+        cv_key, "cv_srw", timeout_ms,
         [&]() { ReleaseSRWLockExclusive(srw_lock); },
-        [&]() { AcquireSRWLockExclusive(srw_lock); });
+        [&]() { reacquire(false); });
 }
 
 bool SleepConditionVariableCS(ConditionVariable* condition_variable,
                               CriticalSection* critical_section,
                               uint32_t timeout_ms) {
     // The caller must own the section (Windows: undefined otherwise; here an error).
-    if (condition_variable == nullptr || critical_section == nullptr ||
-        critical_section->recursion_count <= 0) {
+    const int32_t saved_recursion = critical_section_owned_recursion(critical_section);
+    if (condition_variable == nullptr || critical_section == nullptr || saved_recursion <= 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    const int32_t saved_recursion = critical_section->recursion_count;
+    const uint64_t cv_key = cv_sync_key(condition_variable);
+    bool cs_is_bounce = false;
+    const uint64_t cs_va = guest_window::enabled()
+                               ? guest_window::resolve_window_va(critical_section, &cs_is_bounce)
+                               : 0;
     return sleep_on_condition_variable(
-        condition_variable, "cv_cs", timeout_ms,
+        cv_key, "cv_cs", timeout_ms,
         [&]() {
             for (int32_t i = 0; i < saved_recursion; ++i) {
                 LeaveCriticalSection(critical_section);
             }
         },
         [&]() {
+            // Re-translate after the (pin-suspended) sleep and keep the slot pinned while entering.
+            CriticalSection* target = critical_section;
+            guest_window::WritePin pin;
+            if (cs_va != 0 && !cs_is_bounce) {
+                pin = guest_window::WritePin(cs_va, sizeof(CriticalSection));
+                if (void* p = guest_window::translate(cs_va)) {
+                    target = static_cast<CriticalSection*>(p);
+                }
+            }
             for (int32_t i = 0; i < saved_recursion; ++i) {
-                EnterCriticalSection(critical_section);
+                EnterCriticalSection(target);
             }
         });
 }
 
 void WakeConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
-        wake_condition_variable(condition_variable, false);
+        wake_condition_variable(cv_sync_key(condition_variable), false);
     }
 }
 
 void WakeAllConditionVariable(ConditionVariable* condition_variable) {
     if (condition_variable != nullptr) {
-        wake_condition_variable(condition_variable, true);
+        wake_condition_variable(cv_sync_key(condition_variable), true);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Address-based waiting (WaitOnAddress / WakeByAddressSingle / WakeByAddressAll)
+// ---------------------------------------------------------------------------
+
+bool WaitOnAddress(volatile void* address,
+                   void* compare_address,
+                   size_t address_size,
+                   uint32_t timeout_ms) {
+    if (address == nullptr || compare_address == nullptr ||
+        (address_size != 1 && address_size != 2 && address_size != 4 && address_size != 8)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+
+    const void* raw_addr = const_cast<const void*>(address);
+    const uint64_t window_va =
+        guest_window::enabled() ? guest_window::resolve_window_va(raw_addr) : 0;
+    const uint64_t expected = load_compare_value(compare_address, address_size);
+    // Lock-free uncontended fast path: return immediately if the value already differs.
+    if (load_wait_address(address, window_va, address_size) != expected) {
+        return true;
+    }
+    if (timeout_ms == 0) {
+        SetLastError(ERROR_TIMEOUT);
+        return false;
+    }
+
+    const bool infinite = timeout_ms == INFINITE_TIMEOUT;
+    const Clock::time_point deadline =
+        infinite ? Clock::time_point::max() : Clock::now() + std::chrono::milliseconds(timeout_ms);
+
+    const uint64_t key = window_va != 0
+                             ? (window_va | guest_window::kSyncKeyWindowTag)
+                             : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(raw_addr));
+    AddrWaitBucket& bucket = addr_wait_bucket(key);
+    ScopedAddrWaiter scoped_waiter(key);
+    AddrWaiter& waiter = scoped_waiter.get();
+
+    bool woken = false;
+    {
+        // Blocking: suspend this thread's guest_window WritePins (see ScopedSuspendWritePins).
+        const guest_window::ScopedSuspendWritePins suspend_pins;
+        std::unique_lock<std::mutex> lock(bucket.mutex);
+        if (load_wait_address(address, window_va, address_size) != expected) {
+            return true;
+        }
+        bucket.push_back(&waiter);
+        // Re-check after seq_cst increment of waiter_count (pairs with WakeByAddress*'s seq_cst fence).
+        if (load_wait_address(address, window_va, address_size) != expected) {
+            bucket.unlink(&waiter);
+            return true;
+        }
+        if (infinite) {
+            waiter.cv.wait(lock, [&]() { return waiter.woken; });
+        } else {
+            waiter.cv.wait_until(lock, deadline, [&]() { return waiter.woken; });
+        }
+        woken = waiter.woken;
+        if (!woken) {
+            bucket.unlink(&waiter);
+        }
+    }
+
+    if (!woken) {
+        SetLastError(ERROR_TIMEOUT);
+    }
+    return woken;
+}
+
+void WakeByAddressSingle(void* address) {
+    wake_by_address(address, false);
+}
+
+void WakeByAddressAll(void* address) {
+    wake_by_address(address, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,7 +2403,7 @@ Handle GetCurrentThread() {
 }
 
 uint32_t GetCurrentThreadId() {
-    return current_thread_info().id;
+    return fast_current_thread_id();
 }
 
 Handle OpenThreadById(uint32_t thread_id) {
@@ -2097,6 +2526,7 @@ void WaitForThreadpoolWorkCallbacks(Pg6TpWork* work, bool cancel_pending_callbac
     if (work == nullptr) {
         return;
     }
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     std::unique_lock<std::mutex> lock(work->mutex);
     if (cancel_pending_callbacks) {
         ++work->epoch;  // queued callbacks from older epochs become no-ops

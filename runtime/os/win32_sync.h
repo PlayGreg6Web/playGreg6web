@@ -164,6 +164,21 @@ void WakeConditionVariable(ConditionVariable* condition_variable);
 void WakeAllConditionVariable(ConditionVariable* condition_variable);
 
 // ---------------------------------------------------------------------------
+// Address-based waiting (WaitOnAddress / WakeByAddressSingle / WakeByAddressAll)
+// ---------------------------------------------------------------------------
+
+// Atomically compares `address_size` bytes (1, 2, 4, or 8) at `address` against `compare_address`
+// and blocks until woken by WakeByAddress* (or `timeout_ms` elapses) while they remain equal.
+// Returns true if the values differed or the waiter was woken; false with ERROR_TIMEOUT on timeout
+// or ERROR_INVALID_PARAMETER on invalid arguments.
+bool WaitOnAddress(volatile void* address,
+                   void* compare_address,
+                   size_t address_size,
+                   uint32_t timeout_ms);
+void WakeByAddressSingle(void* address);
+void WakeByAddressAll(void* address);
+
+// ---------------------------------------------------------------------------
 // Threads
 // ---------------------------------------------------------------------------
 

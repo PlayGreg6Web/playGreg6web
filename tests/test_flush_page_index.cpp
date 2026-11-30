@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "gpu/flush_page_index.h"
+#include "gpu/window_slot_tracker.h"
 
 namespace {
 
@@ -676,6 +677,193 @@ void test_stress_5000_entries_parity() {
     }
 }
 
+// #2154: WindowSlotTracker<T> lifecycle, multi-slot straddling, non-window unindexed retention,
+// erase/reuse invalidation, reset_all, deterministic ordering, and randomized fuzz parity.
+void test_window_slot_tracker_lifecycle_and_fuzz() {
+    using playgta6::gpu::d3d12_guest::WindowSlotTracker;
+    namespace gw = playgta6::os::guest_window;
+    constexpr uint64_t kWin = gw::kWindowBase;
+    constexpr uint64_t kSlot = gw::kSlotBytes;
+
+    struct Item {
+        uint32_t id = 0;
+        uint64_t va = 0;
+        uint64_t size = 0;
+    };
+    const auto item_less = [](const Item* a, const Item* b) { return a->id < b->id; };
+
+    // 1. Deterministic lifecycle checks.
+    {
+        WindowSlotTracker<Item> tracker;
+        std::vector<const void*> scratch;
+        std::vector<Item*> out;
+
+        Item a{10, kWin + 2 * kSlot + 0x100, 0x200};                 // slot 2
+        Item b{5, kWin + 2 * kSlot + kSlot - 64, 128};               // straddles slots 2 & 3
+        Item c{1, kWin + 5 * kSlot, kSlot};                          // slot 5
+        Item ext{20, 0x100000, 256};                                 // outside window (stays unindexed)
+
+        tracker.note_new(&a);
+        tracker.note_new(&b);
+        tracker.note_new(&c);
+        tracker.note_new(&ext);
+        CHECK(tracker.unindexed_count() == 4 && tracker.indexed_count() == 0);
+
+        // Even with empty dirty_slots, all unindexed items are collected in sorted id order.
+        tracker.collect_candidates({}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&c, &b, &a, &ext}));
+
+        CHECK(tracker.index(&a, a.va, a.size));
+        CHECK(tracker.index(&b, b.va, b.size));
+        CHECK(tracker.index(&c, c.va, c.size));
+        CHECK(!tracker.index(&ext, ext.va, ext.size));  // outside window -> stays unindexed
+        CHECK(!tracker.index(&ext, kWin + kSlot, 0));   // zero size -> stays unindexed
+        CHECK(tracker.indexed_count() == 3 && tracker.unindexed_count() == 1);
+
+        // Clean flush: only unindexed `ext` is returned.
+        tracker.collect_candidates({}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&ext}));
+
+        // Dirty slot 2 hits `b` (id 5) and `a` (id 10), plus unindexed `ext` (id 20), sorted.
+        tracker.collect_candidates({2}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&b, &a, &ext}));
+
+        // Dirty slots 2 and 3 deduplicate straddling `b`.
+        tracker.collect_candidates({3, 2}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&b, &a, &ext}));
+
+        // Dirty slot 3 alone hits only `b` + `ext`.
+        tracker.collect_candidates({3}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&b, &ext}));
+
+        // Erasing `ext` lets clean flushes early-return empty.
+        tracker.erase(&ext);
+        CHECK(tracker.unindexed_count() == 0);
+        tracker.collect_candidates({}, &scratch, &out, item_less);
+        CHECK(out.empty());
+
+        // Erase & reuse pointer `b` at a brand-new slot (slot 9): old slots 2 & 3 no longer hit it.
+        tracker.erase(&b);
+        b.va = kWin + 9 * kSlot + 64;
+        b.size = 64;
+        tracker.note_new(&b);
+        tracker.collect_candidates({}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&b}));
+        CHECK(tracker.index(&b, b.va, b.size));
+        tracker.collect_candidates({3}, &scratch, &out, item_less);
+        CHECK(out.empty());
+        tracker.collect_candidates({9}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&b}));
+
+        // reset_all clears indexed slots and marks all live entries unindexed.
+        Item* live[] = {&a, &b, &c};
+        tracker.reset_all([&](auto add) {
+            for (Item* p : live) {
+                add(p);
+            }
+        });
+        CHECK(tracker.indexed_count() == 0 && tracker.unindexed_count() == 3);
+        tracker.collect_candidates({}, &scratch, &out, item_less);
+        CHECK((out == std::vector<Item*>{&c, &b, &a}));
+    }
+
+    // 2. Randomized fuzz parity against a brute-force reference oracle.
+    {
+        constexpr size_t kN = 48;
+        std::vector<Item> items(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            items[i].id = static_cast<uint32_t>(i);
+        }
+        struct RefState {
+            bool live = false;
+            bool indexed = false;
+            uint64_t first_slot = 0;
+            uint64_t last_slot = 0;
+        };
+        std::vector<RefState> ref(kN);
+        WindowSlotTracker<Item> tracker;
+        std::vector<const void*> scratch;
+        std::vector<Item*> got;
+        Lcg rng;
+        rng.s = 0x517CC1B727220A95ull;
+
+        for (int step = 0; step < 2000; ++step) {
+            const size_t idx = static_cast<size_t>(rng.below(kN));
+            const uint64_t op = rng.below(10);
+            if (op < 3) {
+                if (!ref[idx].live) {
+                    ref[idx] = RefState{true, false, 0, 0};
+                    tracker.note_new(&items[idx]);
+                }
+            } else if (op < 7) {
+                if (ref[idx].live) {
+                    const bool in_win = rng.below(6) != 0;
+                    const uint64_t s0 = rng.below(32);
+                    const uint64_t off = rng.below(kSlot);
+                    const uint64_t len = rng.below(10) == 0 ? 0 : (1 + rng.below(3 * kSlot));
+                    const uint64_t va = in_win ? (kWin + s0 * kSlot + off) : (0x200000 + off);
+                    const bool ok = tracker.index(&items[idx], va, len);
+                    if (in_win && len > 0) {
+                        CHECK(ok);
+                        ref[idx].indexed = true;
+                        ref[idx].first_slot = (va - kWin) >> gw::kSlotShift;
+                        ref[idx].last_slot = ((va + len - 1) - kWin) >> gw::kSlotShift;
+                    } else {
+                        CHECK(!ok);
+                        ref[idx].indexed = false;
+                    }
+                }
+            } else if (op == 7) {
+                if (ref[idx].live) {
+                    tracker.mark_unindexed(&items[idx]);
+                    ref[idx].indexed = false;
+                }
+            } else if (op == 8) {
+                tracker.erase(&items[idx]);
+                ref[idx] = RefState{};
+            } else {
+                tracker.reset_all([&](auto add) {
+                    for (size_t i = 0; i < kN; ++i) {
+                        if (ref[i].live) {
+                            ref[i].indexed = false;
+                            add(&items[i]);
+                        }
+                    }
+                });
+            }
+
+            if (step % 5 != 0) {
+                continue;
+            }
+            std::vector<uint64_t> dirty;
+            const size_t nd = static_cast<size_t>(rng.below(6));
+            for (size_t d = 0; d < nd; ++d) {
+                dirty.push_back(rng.below(36));
+            }
+            tracker.collect_candidates(dirty, &scratch, &got, item_less);
+            std::vector<Item*> want;
+            for (size_t i = 0; i < kN; ++i) {
+                if (!ref[i].live) {
+                    continue;
+                }
+                bool hit = !ref[i].indexed;
+                if (!hit) {
+                    for (uint64_t s : dirty) {
+                        if (s >= ref[i].first_slot && s <= ref[i].last_slot) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                }
+                if (hit) {
+                    want.push_back(&items[i]);
+                }
+            }
+            CHECK(got == want);
+        }
+    }
+}
+
 // Exercises flat bucket inline<->heap transitions (<=4 vs >4 items), overlapping cross-granule
 // delta re-keying, 4 KiB bitmask fast path (including sparse, full-granule, and boundary hits),
 // and conservative min/max granule bounds tightening on hulls().
@@ -771,6 +959,7 @@ int main() {
     test_large_vs_narrow_range_and_multi_granule_pages();
     test_swap_and_pop_rekey_clear_and_extremes();
     test_stress_5000_entries_parity();
+    test_window_slot_tracker_lifecycle_and_fuzz();
     test_bucket_transitions_delta_rekey_and_bitmask_edges();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

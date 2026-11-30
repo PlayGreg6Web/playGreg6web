@@ -34,19 +34,6 @@ constexpr uint32_t kRwReaderMask = 0x7FFFFFFFu;
 
 thread_local int t_diagnostic_reads = 0;
 
-// DiagnosticReads: the lock may be held by this very thread (a fault inside a held view), where
-// waiting can never succeed, or briefly by another one; give up after a short bounded wait.
-bool try_lock_bounded(std::unique_lock<std::mutex>& lock) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    do {
-        if (lock.try_lock()) {
-            return true;
-        }
-        std::this_thread::yield();
-    } while (std::chrono::steady_clock::now() < deadline);
-    return false;
-}
-
 void notify(const VirtualMemoryArena& arena,
             ArenaEvent event,
             uint64_t va,
@@ -394,7 +381,6 @@ struct VirtualMemoryArena::ExclusiveLockGuard {
     const VirtualMemoryArena& arena;
     std::lock_guard<std::mutex> mlock;
     explicit ExclusiveLockGuard(const VirtualMemoryArena& a) : arena(a), mlock(a.mutex_) {
-        arena.held_lock_active_.store(false, std::memory_order_release);
         arena.rw_lock_exclusive();
     }
     ~ExclusiveLockGuard() { arena.rw_unlock_exclusive(); }
@@ -458,20 +444,18 @@ void VirtualMemoryArena::rw_unlock_exclusive() const {
     rw_state_.notify_all();
 }
 
-bool VirtualMemoryArena::wait_for_held_lock_cleared(bool diagnostic) const {
-    if (!held_lock_active_.load(std::memory_order_acquire)) [[likely]] {
-        return true;
+VirtualMemoryArena::ReadHold& VirtualMemoryArena::ReadHold::operator=(ReadHold&& other) noexcept {
+    if (this != &other) {
+        unlock();
+        arena_ = std::exchange(other.arena_, nullptr);
     }
-    std::unique_lock<std::mutex> lock(mutex_, std::defer_lock);
-    if (diagnostic) [[unlikely]] {
-        if (!try_lock_bounded(lock)) {
-            return false;
-        }
-    } else {
-        lock.lock();
+    return *this;
+}
+
+void VirtualMemoryArena::ReadHold::unlock() {
+    if (arena_ != nullptr) {
+        std::exchange(arena_, nullptr)->rw_unlock_shared();
     }
-    held_lock_active_.store(false, std::memory_order_release);
-    return true;
 }
 
 void VirtualMemoryArena::invalidate_lookup_cache_locked() const {
@@ -1753,9 +1737,6 @@ bool VirtualMemoryArena::read(uint64_t addr, void* dst, size_t len) const {
         return false;
     }
     const bool diagnostic = DiagnosticReads::active();
-    if (!wait_for_held_lock_cleared(diagnostic)) {
-        return false;
-    }
     if (diagnostic) [[unlikely]] {
         if (!rw_try_lock_shared_bounded()) {
             return false;
@@ -1774,12 +1755,6 @@ void VirtualMemoryArena::read_many(ReadRequest* requests, size_t count) const {
         return;
     }
     const bool diagnostic = DiagnosticReads::active();
-    if (!wait_for_held_lock_cleared(diagnostic)) {
-        for (size_t i = 0; i < count; ++i) {
-            requests[i].ok = requests[i].len == 0;
-        }
-        return;
-    }
     if (diagnostic) [[unlikely]] {
         if (!rw_try_lock_shared_bounded()) {
             for (size_t i = 0; i < count; ++i) {
@@ -1857,12 +1832,13 @@ const uint8_t* VirtualMemoryArena::host_ptr_const(uint64_t addr, size_t len) con
 }
 
 const uint8_t* VirtualMemoryArena::host_ptr_const_held(uint64_t addr, size_t len,
-                                                       std::unique_lock<std::mutex>& hold) const {
-    std::unique_lock<std::mutex> lock(mutex_);
+                                                       ReadHold& hold) const {
+    hold.unlock();
+    rw_lock_shared();
+    ReadHold lock(*this);
     if (!pages_allow_locked(addr, len, false)) {
         return nullptr;
     }
-    held_lock_active_.store(true, std::memory_order_release);
     hold = std::move(lock);
     return translate(addr);
 }

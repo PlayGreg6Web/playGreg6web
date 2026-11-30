@@ -1163,12 +1163,14 @@ KeepResult keep_window_run_locked(XMemState& st,
     while (window_neighbour_locked(st, last, static_cast<int64_t>(ps)) != nullptr) {
         last += ps;
     }
-    if (guest_window::has_other_thread_write_pin(first, last)) {
+    const uint64_t last_inclusive = last + (ps - 1);
+    guest_window::RelocationScope relocation_scope;
+    if (!relocation_scope.try_begin(first, last_inclusive)) {
         if (wait_pin_first != nullptr) {
             *wait_pin_first = first;
         }
         if (wait_pin_last != nullptr) {
-            *wait_pin_last = last;
+            *wait_pin_last = last_inclusive;
         }
         return KeepResult::NeedWaitPin;
     }

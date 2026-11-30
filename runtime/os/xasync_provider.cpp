@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/guest_window.h"
 #include "os/os_shim.h"
 
 namespace playgta6::os::gdk {
@@ -822,6 +823,7 @@ HResult XAsyncGetStatus(XAsyncBlock* async_block, bool wait) {
     bool done = false;
     HResult status = E_PENDING_HR;
     {
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> lock(op->mutex);
         if (wait && !op->callback_done) {
             if (op->completed && op->callback_thread == std::this_thread::get_id()) {

@@ -21,6 +21,8 @@
 #include "os/guest_window.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
+#include "os/win32_rtl.h"
+#include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 #include "os/xmem_windows.h"
 
@@ -1292,12 +1294,622 @@ void test_xmem_concurrent_write_pin_and_relocation() {
     const XMemWindowContiguity c = xmem_window_contiguity();
     CHECK(c.run_relocations >= 1 && c.run_breaks == 0 && g_violation == 0);
     CHECK(gw::stats().split_pairs == 0);
+    const gw::PinDiagnostics pdiag = gw::pin_diagnostics();
+    CHECK(pdiag.active_write_pins == 0);
+    CHECK(pdiag.suspended_write_pins == 0);
+    CHECK(pdiag.pin_waiters == 0);
+    CHECK(pdiag.pin_wait_count >= 1);
+    CHECK(pdiag.max_pin_wait_ms > 0.0);
 
     gw::set_contiguous_runs_required(false);
     CHECK(xmem_virtual_free(pool));
     CHECK(xmem_virtual_free(cpu));
     CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn) == 1);
     xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
+// Regression (overnight_diag_v7 P0): blocking Win32 sync waits on locks/CVs/InitOnce inside
+// guest_window (marshaled via writable Buffers::range -> WritePin) must suspend their thread's
+// WritePins while blocked and preserve canonical guest-VA identity + re-translate after relocation
+// so concurrent XMemMapPhysicalPages run relocations never deadlock and never write retired frames.
+void test_xmem_blocking_sync_waits_do_not_deadlock_relocation() {
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+    xw::set_policy(xw::PlacementPolicy::PhantomGpuTranslatedCpu);
+    gw::set_contiguous_runs_required(true, &record_violation);
+    g_violation = 0;
+
+    void* cpu = pg6_xbox_XMemVirtualAlloc(nullptr, 16 * GiB, kWindowType, 0x21u, kCpuProtect);
+    void* pool = pg6_xbox_XMemVirtualAlloc(nullptr, 2 * GiB, kWindowType, 0x23u, kCpuProtect);
+    CHECK(cpu != nullptr && pool != nullptr);
+
+    constexpr size_t kPool = 64;
+    size_t count = kPool;
+    uint64_t pfn[kPool] = {};
+    CHECK(pg6_xbox_XMemAllocatePhysicalPages(0x380u, &count, pfn) == 1 && count == kPool);
+    CHECK(pg6_xbox_XMemMapPhysicalPages(pool, kPool, pfn) == pool);
+
+    // Map 2 pages at run_va; each force_relocate() maps a distant page 2 slots past the run's tail
+    // and then bridges the gap between them, so sides_line_up is always false and
+    // keep_window_run_locked deterministically relocates the entire run to fresh frames.
+    const uint64_t run_va = W + 16 * k64K;
+    const uint64_t init_vas[] = {run_va, run_va + k64K};
+    const uint64_t init_pgs[] = {pfn[0], pfn[1]};
+    CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(init_vas, 2, init_pgs) == 1);
+
+    uint64_t next_slot_idx = 2;
+    size_t next_pfn_idx = 10;
+    auto force_relocate = [&]() {
+        const void* before = gw::slot_host(run_va);
+        const uint64_t bridge_va = run_va + next_slot_idx * k64K;
+        const uint64_t right_va = run_va + (next_slot_idx + 1) * k64K;
+        next_slot_idx += 2;
+        const uint64_t right_pg = pfn[next_pfn_idx++];
+        const uint64_t bridge_pg = pfn[next_pfn_idx++];
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&right_va, 1, &right_pg) == 1);
+        CHECK(pg6_xbox_XMemMapPhysicalPagesScatter(&bridge_va, 1, &bridge_pg) == 1);
+        CHECK(gw::slot_host(run_va) != before);
+    };
+
+    auto wait_for_suspended_pins = [](uint32_t min_suspended) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline) {
+            const gw::PinDiagnostics d = gw::pin_diagnostics();
+            if (d.suspended_write_pins >= min_suspended && d.active_write_pins == 0) {
+                return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return false;
+    };
+
+    const uint64_t cs_va = run_va + 0x100;
+    const uint64_t cv_cs_va = run_va + 0x200;
+    const uint64_t srw_va = run_va + 0x300;
+    const uint64_t cv_srw_va = run_va + 0x380;
+    const uint64_t once_va = run_va + 0x400;
+    const uint64_t once_ctx_va = run_va + 0x480;
+
+    // 1. Contended EnterCriticalSection while holding a Buffers WritePin + relocation by lock owner.
+    {
+        auto* cs0 = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+        CHECK(cs0 != nullptr);
+        pg6_win32_initialize_critical_section(cs0);
+        pg6_win32_enter_critical_section(cs0);
+
+        std::atomic<int32_t> observed_recursion{0};
+        std::thread waiter([&] {
+            gw::Buffers bufs;
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(cs != nullptr && bufs.bounce_count() == 0);
+            pg6_win32_enter_critical_section(cs);
+            // Must have updated the *current* relocated frame, not the stale retired one!
+            auto* cur = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+            CHECK(cur != nullptr);
+            observed_recursion.store(cur->recursion_count, std::memory_order_release);
+            pg6_win32_leave_critical_section(cur);
+            bufs.finish();
+        });
+
+        CHECK(wait_for_suspended_pins(1));
+        force_relocate();  // Previously deadlocked permanently waiting on waiter's WritePin!
+        auto* cs1 = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+        CHECK(cs1 != nullptr && cs1 != cs0);
+        pg6_win32_leave_critical_section(cs1);
+        waiter.join();
+        CHECK(observed_recursion.load(std::memory_order_acquire) == 1);
+        pg6_win32_delete_critical_section(static_cast<Pg6CriticalSection*>(gw::translate(cs_va)));
+    }
+
+    // 2. SleepConditionVariableCS with 2 Buffers WritePins (cv + cs) + relocation + Wake on new frame.
+    {
+        auto* cs0 = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+        auto* cv0 = static_cast<Pg6ConditionVariable*>(gw::translate(cv_cs_va));
+        pg6_win32_initialize_critical_section(cs0);
+        pg6_win32_initialize_condition_variable(cv0);
+
+        std::atomic<bool> ready{false};
+        std::atomic<bool> woke_ok{false};
+        std::atomic<int32_t> recursion_after_wake{0};
+        std::thread waiter([&] {
+            gw::Buffers bufs;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                bufs.range(cv_cs_va, sizeof(Pg6ConditionVariable), true));
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(cv != nullptr && cs != nullptr && bufs.bounce_count() == 0);
+            pg6_win32_enter_critical_section(cs);
+            while (!ready.load(std::memory_order_acquire)) {
+                const int32_t ok = pg6_win32_sleep_condition_variable_cs(cv, cs, win32::INFINITE_TIMEOUT);
+                CHECK(ok == 1);
+            }
+            auto* cur_cs = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+            CHECK(cur_cs != nullptr);
+            recursion_after_wake.store(cur_cs->recursion_count, std::memory_order_release);
+            woke_ok.store(true, std::memory_order_release);
+            pg6_win32_leave_critical_section(cur_cs);
+            bufs.finish();
+        });
+
+        CHECK(wait_for_suspended_pins(2));
+        force_relocate();
+        auto* cs1 = static_cast<Pg6CriticalSection*>(gw::translate(cs_va));
+        auto* cv1 = static_cast<Pg6ConditionVariable*>(gw::translate(cv_cs_va));
+        pg6_win32_enter_critical_section(cs1);
+        ready.store(true, std::memory_order_release);
+        pg6_win32_leave_critical_section(cs1);
+        pg6_win32_wake_condition_variable(cv1);
+        waiter.join();
+        CHECK(woke_ok.load(std::memory_order_acquire));
+        CHECK(recursion_after_wake.load(std::memory_order_acquire) == 1);
+        pg6_win32_delete_critical_section(static_cast<Pg6CriticalSection*>(gw::translate(cs_va)));
+    }
+
+    // 3. SleepConditionVariableSRW with 2 Buffers WritePins (cv + srw) + relocation + WakeAll.
+    {
+        auto* srw0 = static_cast<Pg6SrwLock*>(gw::translate(srw_va));
+        auto* cv0 = static_cast<Pg6ConditionVariable*>(gw::translate(cv_srw_va));
+        pg6_win32_initialize_srw_lock(srw0);
+        pg6_win32_initialize_condition_variable(cv0);
+
+        std::atomic<bool> ready{false};
+        std::atomic<bool> woke_ok{false};
+        std::thread waiter([&] {
+            gw::Buffers bufs;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                bufs.range(cv_srw_va, sizeof(Pg6ConditionVariable), true));
+            auto* srw = static_cast<Pg6SrwLock*>(bufs.range(srw_va, sizeof(Pg6SrwLock), true));
+            CHECK(cv != nullptr && srw != nullptr && bufs.bounce_count() == 0);
+            pg6_win32_acquire_srw_lock_exclusive(srw);
+            while (!ready.load(std::memory_order_acquire)) {
+                const int32_t ok =
+                    pg6_win32_sleep_condition_variable_srw(cv, srw, win32::INFINITE_TIMEOUT, 0);
+                CHECK(ok == 1);
+            }
+            woke_ok.store(true, std::memory_order_release);
+            pg6_win32_release_srw_lock_exclusive(
+                static_cast<Pg6SrwLock*>(gw::translate(srw_va)));
+            bufs.finish();
+        });
+
+        CHECK(wait_for_suspended_pins(2));
+        force_relocate();
+        auto* srw1 = static_cast<Pg6SrwLock*>(gw::translate(srw_va));
+        auto* cv1 = static_cast<Pg6ConditionVariable*>(gw::translate(cv_srw_va));
+        pg6_win32_acquire_srw_lock_exclusive(srw1);
+        ready.store(true, std::memory_order_release);
+        pg6_win32_release_srw_lock_exclusive(srw1);
+        pg6_win32_wake_all_condition_variable(cv1);
+        waiter.join();
+        CHECK(woke_ok.load(std::memory_order_acquire));
+    }
+
+    // 4. InitOnceExecuteOnce (runner + waiter both holding Buffers WritePins) + relocation.
+    {
+        auto* once0 = static_cast<Pg6InitOnce*>(gw::translate(once_va));
+        once0->ptr = 0;
+        const Pg6Handle gate = win32::CreateEventA(nullptr, true, false, nullptr);
+        CHECK(gate != 0);
+
+        struct InitParam {
+            Pg6Handle gate = 0;
+            std::atomic<bool> entered{false};
+        } param{gate};
+
+        auto init_fn = [](Pg6InitOnce*, void* p, void** ctx_out) -> int32_t {
+            auto* ip = static_cast<InitParam*>(p);
+            ip->entered.store(true, std::memory_order_release);
+            win32::WaitForSingleObject(ip->gate, win32::INFINITE_TIMEOUT);
+            *ctx_out = reinterpret_cast<void*>(static_cast<uintptr_t>(0x12340u));
+            return 1;
+        };
+
+        std::atomic<int32_t> r1{0};
+        std::atomic<int32_t> r2{0};
+        std::thread runner([&] {
+            gw::Buffers bufs;
+            auto* once = static_cast<Pg6InitOnce*>(bufs.range(once_va, sizeof(Pg6InitOnce), true));
+            auto* ctx = static_cast<void**>(bufs.range(once_ctx_va, sizeof(void*), true));
+            r1.store(pg6_win32_init_once_execute_once(once, init_fn, &param, ctx),
+                     std::memory_order_release);
+            bufs.finish();
+        });
+
+        while (!param.entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        std::atomic<uintptr_t> waiter_ctx{0};
+        std::thread waiter([&] {
+            gw::Buffers bufs;
+            auto* once = static_cast<Pg6InitOnce*>(bufs.range(once_va, sizeof(Pg6InitOnce), true));
+            void* ctx_local = nullptr;
+            r2.store(pg6_win32_init_once_execute_once(once, init_fn, &param, &ctx_local),
+                     std::memory_order_release);
+            waiter_ctx.store(reinterpret_cast<uintptr_t>(ctx_local), std::memory_order_release);
+            bufs.finish();
+        });
+
+        // runner holds 2 suspended pins (once + ctx), waiter holds 1 suspended pin (once).
+        CHECK(wait_for_suspended_pins(3));
+        force_relocate();
+        CHECK(win32::SetEvent(gate));
+        runner.join();
+        waiter.join();
+        CHECK(r1.load(std::memory_order_acquire) == 1);
+        CHECK(r2.load(std::memory_order_acquire) == 1);
+        CHECK(waiter_ctx.load(std::memory_order_acquire) == 0x12340u);
+        auto* once_cur = static_cast<Pg6InitOnce*>(gw::translate(once_va));
+        CHECK(once_cur != nullptr && once_cur->ptr == (0x12340u | 2u));
+        void* written_ctx = nullptr;
+        CHECK(gw::copy_from_guest(&written_ctx, once_ctx_va, sizeof(written_ctx)));
+        CHECK(reinterpret_cast<uintptr_t>(written_ctx) == 0x12340u);
+        CHECK(win32::CloseHandle(gate));
+    }
+
+    const gw::PinDiagnostics final_diag = gw::pin_diagnostics();
+    CHECK(final_diag.active_write_pins == 0);
+    CHECK(final_diag.suspended_write_pins == 0);
+    CHECK(final_diag.pin_waiters == 0);
+    CHECK(final_diag.pin_wait_count == 0);  // none of the relocations blocked on suspended pins!
+    const XMemWindowContiguity c = xmem_window_contiguity();
+    CHECK(c.run_relocations >= 4 && c.run_breaks == 0 && g_violation == 0);
+    CHECK(gw::stats().split_pairs == 0);
+
+    gw::set_contiguous_runs_required(false);
+    CHECK(xmem_virtual_free(pool));
+    CHECK(xmem_virtual_free(cpu));
+    CHECK(pg6_xbox_XMemFreePhysicalPages(kPool, pfn) == 1);
+    xmem_reset_for_testing();
+    gw::reset_for_testing();
+}
+
+// Regression (overnight_diag_v8 audit): when a CRITICAL_SECTION, SRWLOCK, CONDITION_VARIABLE, or
+// INIT_ONCE straddles two non-contiguous 64 KiB guest_window slots, Buffers::range_window allocates
+// thread-private heap Bounce copies. resolve_window_va() must resolve active thread-local bounce
+// pointers to their canonical guest window VA so cross-thread synchronization never hashes distinct
+// heap pointers or suffers lost wakeups / deadlocks.
+void test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va() {
+    gw::reset_for_testing();
+    gw::set_enabled(true);
+
+    // Allocate 8 host 64 KiB pages and map pairs out of host order so every adjacent slot pair is
+    // guaranteed non-contiguous (forcing Buffers::range_window to allocate Bounce copies).
+    constexpr size_t kPages = 8;
+    std::vector<uint8_t> backing((kPages + 1) * k64K, 0);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+    uint8_t* aligned = reinterpret_cast<uint8_t*>((raw + k64K - 1) & ~(k64K - 1));
+    auto page = [&](size_t idx) { return aligned + idx * k64K; };
+
+    const uint64_t slot0 = W + 0 * k64K;
+    const uint64_t slot1 = W + 1 * k64K;
+    const uint64_t slot2 = W + 2 * k64K;
+    const uint64_t slot3 = W + 3 * k64K;
+    const uint64_t slot4 = W + 4 * k64K;
+    const uint64_t slot5 = W + 5 * k64K;
+    const uint64_t slot6 = W + 6 * k64K;
+    const uint64_t slot7 = W + 7 * k64K;
+    CHECK(gw::map_slot(slot0, page(2)));
+    CHECK(gw::map_slot(slot1, page(0)));
+    CHECK(gw::map_slot(slot2, page(3)));
+    CHECK(gw::map_slot(slot3, page(1)));
+    CHECK(gw::map_slot(slot4, page(6)));
+    CHECK(gw::map_slot(slot5, page(4)));
+    CHECK(gw::map_slot(slot6, page(7)));
+    CHECK(gw::map_slot(slot7, page(5)));
+
+    // 40-byte CRITICAL_SECTION (8-byte aligned) straddling slot0/slot1;
+    // 8-byte CONDITION_VARIABLE straddling slot2/slot3;
+    // 8-byte SRWLOCK straddling slot4/slot5;
+    // 64-byte struct containing an 8-byte-aligned INIT_ONCE straddling slot6/slot7.
+    const uint64_t cs_va = slot1 - 16;
+    const uint64_t cv_va = slot3 - 4;
+    const uint64_t srw_va = slot5 - 4;
+    const uint64_t once_struct_va = slot7 - 32;
+    const uint64_t once_va = once_struct_va + 8;  // 8-byte aligned inside split-page struct
+
+    CHECK(gw::contiguous(cs_va, sizeof(Pg6CriticalSection)) == nullptr);
+    CHECK(gw::contiguous(cv_va, sizeof(Pg6ConditionVariable)) == nullptr);
+    CHECK(gw::contiguous(srw_va, sizeof(Pg6SrwLock)) == nullptr);
+    CHECK(gw::contiguous(once_struct_va, 64) == nullptr);
+
+    // 1. Two threads simultaneously holding thread-private Bounce copies must resolve to the exact
+    // same canonical guest window VA via resolve_window_va() and guest_address().
+    {
+        std::atomic<bool> ready_a{false};
+        std::atomic<bool> ready_b{false};
+        std::atomic<uintptr_t> ptr_cs_a{0};
+        std::atomic<uintptr_t> ptr_cs_b{0};
+        std::atomic<uintptr_t> ptr_cv_a{0};
+        std::atomic<uintptr_t> ptr_cv_b{0};
+
+        auto probe = [&](std::atomic<bool>& my_ready,
+                         std::atomic<bool>& other_ready,
+                         std::atomic<uintptr_t>& my_cs_ptr,
+                         std::atomic<uintptr_t>& my_cv_ptr) {
+            gw::Buffers bufs;
+            void* cs_p = bufs.range(cs_va, sizeof(Pg6CriticalSection), true);
+            void* cv_p = bufs.range(cv_va, sizeof(Pg6ConditionVariable), true);
+            CHECK(cs_p != nullptr && cv_p != nullptr && bufs.bounce_count() == 2);
+            bool is_bounce = false;
+            CHECK(gw::resolve_window_va(cs_p, &is_bounce) == cs_va && is_bounce);
+            my_cs_ptr.store(reinterpret_cast<uintptr_t>(cs_p), std::memory_order_release);
+            my_cv_ptr.store(reinterpret_cast<uintptr_t>(cv_p), std::memory_order_release);
+            my_ready.store(true, std::memory_order_release);
+            while (!other_ready.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+
+            is_bounce = false;
+            CHECK(gw::resolve_window_va(cs_p, &is_bounce) == cs_va && is_bounce);
+            CHECK(gw::canonical_sync_key(cs_p) == (cs_va | gw::kSyncKeyWindowTag));
+            CHECK(gw::guest_address(cs_p) == cs_va);
+
+            is_bounce = false;
+            CHECK(gw::resolve_window_va(cv_p, &is_bounce) == cv_va && is_bounce);
+            CHECK(gw::canonical_sync_key(cv_p) == (cv_va | gw::kSyncKeyWindowTag));
+            CHECK(gw::guest_address(cv_p) == cv_va);
+
+            // Interior byte offset resolves accurately; one-past-end does not match.
+            const uint8_t* cs_bytes = static_cast<const uint8_t*>(cs_p);
+            CHECK(gw::resolve_window_va(cs_bytes + 16) == cs_va + 16);
+            CHECK(gw::guest_address(cs_bytes + 16) == cs_va + 16);
+            CHECK(gw::resolve_window_va(cs_bytes + sizeof(Pg6CriticalSection)) == 0);
+
+            bufs.finish();
+            CHECK(gw::Buffers::active_bounce_guest_address(cs_p) == 0);
+            CHECK(gw::resolve_window_va(cs_p) == 0);
+            CHECK(gw::resolve_window_va(cv_p) == 0);
+        };
+
+        std::thread ta(probe, std::ref(ready_a), std::ref(ready_b), std::ref(ptr_cs_a), std::ref(ptr_cv_a));
+        std::thread tb(probe, std::ref(ready_b), std::ref(ready_a), std::ref(ptr_cs_b), std::ref(ptr_cv_b));
+        ta.join();
+        tb.join();
+        CHECK(ptr_cs_a.load() != 0 && ptr_cs_b.load() != 0 && ptr_cs_a.load() != ptr_cs_b.load());
+        CHECK(ptr_cv_a.load() != 0 && ptr_cv_b.load() != 0 && ptr_cv_a.load() != ptr_cv_b.load());
+    }
+
+    // 2. Multi-threaded CRITICAL_SECTION + CONDITION_VARIABLE ping-pong where every Win32 call
+    // marshals split-page guest VAs through a fresh Buffers Bounce copy (0 deadlocks, 0 lost wakes).
+    {
+        {
+            gw::Buffers init_bufs;
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                init_bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                init_bufs.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(init_bufs.bounce_count() == 2);
+            pg6_win32_initialize_critical_section(cs);
+            pg6_win32_initialize_condition_variable(cv);
+            init_bufs.finish();
+        }
+
+        constexpr int kRounds = 200;
+        constexpr uint32_t kWaitTimeoutMs = 5000;
+        int turn = 0;
+        int completed = 0;
+        std::atomic<bool> in_cs{false};
+        std::atomic<int> failures{0};
+
+        auto enter_cs = [&]() {
+            gw::Buffers b;
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_enter_critical_section(cs);
+            b.finish();
+        };
+        auto leave_cs = [&]() {
+            gw::Buffers b;
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_leave_critical_section(cs);
+            b.finish();
+        };
+        auto sleep_cv = [&]() -> bool {
+            gw::Buffers b;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            auto* cs = static_cast<Pg6CriticalSection*>(b.range(cs_va, sizeof(Pg6CriticalSection), true));
+            CHECK(b.bounce_count() == 2);
+            const int32_t ok = pg6_win32_sleep_condition_variable_cs(cv, cs, kWaitTimeoutMs);
+            b.finish();
+            return ok == 1;
+        };
+        auto wake_cv = [&]() {
+            gw::Buffers b;
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(b.bounce_count() == 1);
+            pg6_win32_wake_condition_variable(cv);
+            b.finish();
+        };
+
+        std::thread consumer([&] {
+            for (int r = 0; r < kRounds; ++r) {
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                while (turn != r * 2 + 1) {
+                    in_cs.store(false, std::memory_order_release);
+                    if (!sleep_cv()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        leave_cs();
+                        return;
+                    }
+                    if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                ++completed;
+                turn = r * 2 + 2;
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+                wake_cv();
+            }
+        });
+
+        std::thread producer([&] {
+            for (int r = 0; r < kRounds; ++r) {
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                turn = r * 2 + 1;
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+                wake_cv();
+
+                enter_cs();
+                if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                while (turn != r * 2 + 2) {
+                    in_cs.store(false, std::memory_order_release);
+                    if (!sleep_cv()) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        leave_cs();
+                        return;
+                    }
+                    if (in_cs.exchange(true, std::memory_order_acq_rel)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                if (completed != r + 1) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                in_cs.store(false, std::memory_order_release);
+                leave_cs();
+            }
+        });
+
+        producer.join();
+        consumer.join();
+        CHECK(failures.load() == 0);
+        CHECK(completed == kRounds);
+
+        Pg6CriticalSection final_cs{};
+        CHECK(gw::copy_from_guest(&final_cs, cs_va, sizeof(final_cs)));
+        CHECK(final_cs.recursion_count == 0);
+        CHECK(final_cs.owning_thread == 0);
+
+        {
+            gw::Buffers del_bufs;
+            auto* cs = static_cast<Pg6CriticalSection*>(
+                del_bufs.range(cs_va, sizeof(Pg6CriticalSection), true));
+            pg6_win32_delete_critical_section(cs);
+            del_bufs.finish();
+        }
+    }
+
+    // 3. Split-page SRWLOCK + CONDITION_VARIABLE and split-page struct INIT_ONCE across two threads.
+    {
+        {
+            gw::Buffers init_bufs;
+            auto* srw = static_cast<Pg6SrwLock*>(init_bufs.range(srw_va, sizeof(Pg6SrwLock), true));
+            auto* cv = static_cast<Pg6ConditionVariable*>(
+                init_bufs.range(cv_va, sizeof(Pg6ConditionVariable), true));
+            CHECK(init_bufs.bounce_count() == 2);
+            pg6_win32_initialize_srw_lock(srw);
+            pg6_win32_initialize_condition_variable(cv);
+            init_bufs.finish();
+        }
+
+        constexpr int kSrwRounds = 60;
+        int srw_state = 0;
+        std::atomic<int> srw_failures{0};
+
+        std::thread waiter([&] {
+            for (int r = 0; r < kSrwRounds; ++r) {
+                gw::Buffers b;
+                auto* srw = static_cast<Pg6SrwLock*>(b.range(srw_va, sizeof(Pg6SrwLock), true));
+                auto* cv = static_cast<Pg6ConditionVariable*>(
+                    b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+                CHECK(b.bounce_count() == 2);
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                while (srw_state != r * 2 + 1) {
+                    if (pg6_win32_sleep_condition_variable_srw(cv, srw, 5000, 0) != 1) {
+                        srw_failures.fetch_add(1, std::memory_order_relaxed);
+                        pg6_win32_release_srw_lock_exclusive(srw);
+                        b.finish();
+                        return;
+                    }
+                }
+                srw_state = r * 2 + 2;
+                pg6_win32_release_srw_lock_exclusive(srw);
+                pg6_win32_wake_condition_variable(cv);
+                b.finish();
+            }
+        });
+
+        std::thread waker([&] {
+            for (int r = 0; r < kSrwRounds; ++r) {
+                gw::Buffers b;
+                auto* srw = static_cast<Pg6SrwLock*>(b.range(srw_va, sizeof(Pg6SrwLock), true));
+                auto* cv = static_cast<Pg6ConditionVariable*>(
+                    b.range(cv_va, sizeof(Pg6ConditionVariable), true));
+                CHECK(b.bounce_count() == 2);
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                srw_state = r * 2 + 1;
+                pg6_win32_release_srw_lock_exclusive(srw);
+                pg6_win32_wake_condition_variable(cv);
+
+                pg6_win32_acquire_srw_lock_exclusive(srw);
+                while (srw_state != r * 2 + 2) {
+                    if (pg6_win32_sleep_condition_variable_srw(cv, srw, 5000, 0) != 1) {
+                        srw_failures.fetch_add(1, std::memory_order_relaxed);
+                        pg6_win32_release_srw_lock_exclusive(srw);
+                        b.finish();
+                        return;
+                    }
+                }
+                pg6_win32_release_srw_lock_exclusive(srw);
+                b.finish();
+            }
+        });
+
+        waiter.join();
+        waker.join();
+        CHECK(srw_failures.load() == 0);
+        CHECK(srw_state == kSrwRounds * 2);
+
+        // InitOnce inside a split-page 64-byte bounce buffer: callback runs exactly once across two threads.
+        std::atomic<int> init_calls{0};
+        auto init_fn = [](Pg6InitOnce*, void* p, void** ctx_out) -> int32_t {
+            auto* calls = static_cast<std::atomic<int>*>(p);
+            calls->fetch_add(1, std::memory_order_acq_rel);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            *ctx_out = reinterpret_cast<void*>(static_cast<uintptr_t>(0x56780u));
+            return 1;
+        };
+        std::atomic<uintptr_t> ctx_a{0};
+        std::atomic<uintptr_t> ctx_b{0};
+        auto run_once = [&](std::atomic<uintptr_t>& out_ctx) {
+            gw::Buffers b;
+            auto* raw_struct = static_cast<uint8_t*>(b.range(once_struct_va, 64, true));
+            CHECK(raw_struct != nullptr && b.bounce_count() == 1);
+            auto* once = reinterpret_cast<Pg6InitOnce*>(raw_struct + (once_va - once_struct_va));
+            void* ctx = nullptr;
+            CHECK(pg6_win32_init_once_execute_once(once, init_fn, &init_calls, &ctx) == 1);
+            out_ctx.store(reinterpret_cast<uintptr_t>(ctx), std::memory_order_release);
+            b.finish();
+        };
+        std::thread o1(run_once, std::ref(ctx_a));
+        std::thread o2(run_once, std::ref(ctx_b));
+        o1.join();
+        o2.join();
+        CHECK(init_calls.load() == 1);
+        CHECK(ctx_a.load() == 0x56780u);
+        CHECK(ctx_b.load() == 0x56780u);
+        Pg6InitOnce final_once{};
+        CHECK(gw::copy_from_guest(&final_once, once_va, sizeof(final_once)));
+        CHECK(final_once.ptr == (0x56780u | 2u));
+    }
+
     gw::reset_for_testing();
 }
 
@@ -2151,7 +2763,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
         readers.emplace_back([&] {
             uint64_t sink = 0;
             while (!stop.load()) {
-                std::unique_lock<std::mutex> hold;
+                VirtualMemoryArena::ReadHold hold;
                 const uint8_t* p = arena().host_ptr_const_held(va, k64K, hold);
                 if (p != nullptr) {
                     sink += *static_cast<const volatile uint8_t*>(p);  // the first byte: a read of an unmapped view faults
@@ -2174,7 +2786,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
     CHECK(reads.load() > 0);
     CHECK(arena().unmap_shared(va, k64K));
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(va, k64K, hold) == nullptr);
     }
     CHECK(arena().release(va));
@@ -2184,34 +2796,42 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
 
 // A host fault inside a held view (content_hash under a GuestRangeView hold) reports on the
 // faulting thread, which still holds the arena lock: under DiagnosticReads the report's guest reads
-// on that thread fail fast instead of self-deadlocking (MSVC: resource_deadlock_would_occur ->
-// terminate -> exit 9 with no report); other threads' reads are unaffected.
+// on that thread only try the lock (never a blocking self-wait: MSVC resource_deadlock_would_occur ->
+// terminate -> exit 9 with no report). The hold is shared, so they read the bytes, as do other
+// threads; while a thread waits to change the page metadata they fail fast instead.
 void test_diagnostic_reads_do_not_block_on_a_held_arena_lock() {
     Pages pages;
     CHECK(pages.host != nullptr);
     std::memcpy(pages.page(0), "diag", 4);
     uint32_t word = 0;
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(pages.va, 64, hold) == pages.page(0));
         CHECK(hold.owns_lock());
         const VirtualMemoryArena::DiagnosticReads diagnostic;
         CHECK(VirtualMemoryArena::DiagnosticReads::active());
-        const auto start = std::chrono::steady_clock::now();
-        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (this thread): not readable
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
-        // Another thread (no scope) still waits for the lock as usual and reads after release.
+        CHECK(arena().read(pages.va, &word, sizeof(word)));  // shared with this thread's hold
+        CHECK(std::memcmp(&word, "diag", 4) == 0);
+        // Another thread (no scope) reads while the view is held.
         std::atomic<bool> other_read{false};
         std::thread other([&] {
             CHECK(!VirtualMemoryArena::DiagnosticReads::active());
             uint32_t w = 0;
             other_read.store(arena().read(pages.va, &w, sizeof(w)) && std::memcmp(&w, "diag", 4) == 0);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(!other_read.load());
-        hold.unlock();
         other.join();
         CHECK(other_read.load());
+        // A protection change waits for the hold; meanwhile this thread's diagnostic read fails fast.
+        std::atomic<bool> changed{false};
+        std::thread changer([&] { changed.store(arena().protect(pages.va, k64K, PageProtect::ReadWrite)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!changed.load());
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (a waiting writer): not readable
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        hold.unlock();
+        changer.join();
+        CHECK(changed.load());
         CHECK(arena().read(pages.va, &word, sizeof(word)));  // free again: the scope reads normally
         CHECK(std::memcmp(&word, "diag", 4) == 0);
     }
@@ -2234,6 +2854,8 @@ int main() {
     test_xmem_mirrored_alias_contiguity_zero_split_pairs();
     test_xmem_concurrent_relocation_no_torn_reads();
     test_xmem_concurrent_write_pin_and_relocation();
+    test_xmem_blocking_sync_waits_do_not_deadlock_relocation();
+    test_split_page_bounce_buffers_sync_primitives_resolve_canonical_va();
     test_xmem_mirrored_mixed_primary_and_alias_no_fatal_trap();
     test_range_view_holds_the_arena_lock_in_the_window();
     test_xmem_mirrored_2mb_page_maps_all_32_slots();

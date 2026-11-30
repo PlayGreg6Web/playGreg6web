@@ -225,6 +225,7 @@ const {
   DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
   DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
   DEFAULT_MAX_WGSL_COMPILE_BYTES,
+  DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
   DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
   DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
   DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,
@@ -1819,6 +1820,16 @@ class WgpuCommandProcessor {
       options.maxWgslCompileBytes === 0
         ? 0
         : resolvePositiveIntOption(options.maxWgslCompileBytes, DEFAULT_MAX_WGSL_COMPILE_BYTES);
+    this._maxGraphicsWgslCompileBytes =
+      options.maxGraphicsWgslCompileBytes === 0
+        ? 0
+        : options.maxGraphicsWgslCompileBytes !== undefined
+          ? resolvePositiveIntOption(
+              options.maxGraphicsWgslCompileBytes,
+              DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES
+            )
+          : this._maxWgslCompileBytes;
+    this._promoteStorageBufferUniform = options.promoteStorageBufferUniform === true;
     this._oversizedWgslFallbacks = 0;
     this._oversizedShaderHashes = new Set();
     this._maxConcurrentShaderCompiles =
@@ -5432,6 +5443,7 @@ class WgpuCommandProcessor {
       rangedShaderErrors: this._rangedShaderErrors,
       oversizedWgslFallbacks: this._oversizedWgslFallbacks,
       maxWgslCompileBytes: this._maxWgslCompileBytes,
+      maxGraphicsWgslCompileBytes: this._maxGraphicsWgslCompileBytes,
       coalescedPresents: this._coalescedPresents,
       maxConcurrentShaderCompiles: this._maxConcurrentShaderCompiles,
       activeRangedShaderCompiles: this._activeRangedShaderCompiles,
@@ -7691,6 +7703,18 @@ function createWgpuWorkerHandler(options = {}) {
     if (tasks.length > 0) {
       await Promise.all(tasks);
     }
+    if (
+      summary.shaderPackShaders >= 1000 &&
+      summary.interstageReflectionLoaded &&
+      summary.interstageReflectionStages === 0
+    ) {
+      summary.shaderPackStaleWarning =
+        `Loaded shader pack (${summary.shaderPackShaders} shaders) has 0 FSSM inter-stage reflection stages; ` +
+        'pack/reflect.json predates #2077/#2085 (UI/calibration blits may not render). Rebuild/overlay the pack and .reflect.json.';
+      if (typeof targetProcessor._logDiagnostic === 'function') {
+        targetProcessor._logDiagnostic('warn', `[wgpu_worker] ${summary.shaderPackStaleWarning}`);
+      }
+    }
     return summary;
   }
 
@@ -8411,6 +8435,21 @@ function createWgpuWorkerHandler(options = {}) {
         initPayload.maxWgslCompileBytes !== undefined
           ? initPayload.maxWgslCompileBytes
           : options.maxWgslCompileBytes,
+      maxGraphicsWgslCompileBytes:
+        initPayload.maxGraphicsWgslCompileBytes !== undefined
+          ? initPayload.maxGraphicsWgslCompileBytes
+          : options.maxGraphicsWgslCompileBytes !== undefined
+            ? options.maxGraphicsWgslCompileBytes
+            : initPayload.maxWgslCompileBytes !== undefined ||
+                options.maxWgslCompileBytes !== undefined
+              ? undefined
+              : DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
+      promoteStorageBufferUniform:
+        initPayload.promoteStorageBufferUniform !== undefined
+          ? Boolean(initPayload.promoteStorageBufferUniform)
+          : options.promoteStorageBufferUniform !== undefined
+            ? Boolean(options.promoteStorageBufferUniform)
+            : true,
       maxConcurrentShaderCompiles:
         initPayload.maxConcurrentShaderCompiles !== undefined
           ? initPayload.maxConcurrentShaderCompiles
@@ -9635,6 +9674,7 @@ const exportedApi = {
   buildGpuTelemetrySnapshot,
   compactWgslForMetadata,
   DEFAULT_MAX_WGSL_COMPILE_BYTES,
+  DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
   DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
   DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
   DEFAULT_MAX_PENDING_RANGED_PIPELINES,

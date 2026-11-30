@@ -1420,3 +1420,29 @@ fn cvt_rpi_i32_f32_rounds_without_premature_half_add_for_finite_inputs() {
     assert!(out.wgsl.contains(">= 0.5f)"), "{}", out.wgsl);
     assert!(out.wgsl.contains("2147483647u) >= 1325400064u"), "{}", out.wgsl);
 }
+
+#[test]
+fn cvt_f32_to_int_saturates_nan_and_out_of_range_inputs() {
+    // v_cvt_u32_f32 v1, v0 (0x07) and v_cvt_i32_f32 v2, v0 (0x08), exported as MRT0.xy.
+    let mut words = vec![enc_vop1(0x07, 1, 256), enc_vop1(0x08, 2, 256)];
+    words.extend_from_slice(&enc_exp(0, 0x3, false, true, true, [1, 2, 2, 2]));
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+    let opts = Rdna2TranslateOptions {
+        stage: Rdna2StageOverride::Pixel,
+        ..Default::default()
+    };
+    let out = translate_rdna2_to_wgsl(&words_to_bytes(&words), &opts)
+        .expect("RDNA2 translation must succeed");
+    assert!(out.naga_validated);
+    // NaN (> 0x7f800000) returns 0; |x| >= 2^32 (u32) or 2^31 (i32) saturates
+    // instead of reaching WGSL's implementation-defined conversion.
+    for needle in [
+        "> 2139095040u",
+        ">= 1333788672u",
+        ">= 1325400064u",
+        "4294967295u",
+        "2147483647i",
+    ] {
+        assert!(out.wgsl.contains(needle), "missing {needle}:\n{}", out.wgsl);
+    }
+}

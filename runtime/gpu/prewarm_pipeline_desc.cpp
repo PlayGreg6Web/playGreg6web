@@ -16,54 +16,59 @@ constexpr uint32_t kLayoutFlagMesh = 2;
 static_assert(std::is_trivially_copyable_v<GpuBindGroupLayoutEntry>);
 static_assert(std::is_trivially_copyable_v<d3d12_state::SamplerDesc>);
 
+constexpr size_t kEncodedBindingBytes =
+    sizeof(GpuBindGroupLayoutEntry) + 16 * sizeof(uint32_t) + 4 * sizeof(uint8_t) + sizeof(d3d12_state::SamplerDesc);
+
 class Writer {
 public:
-    explicit Writer(std::vector<uint8_t>& out) : out_(out) {}
-    void u8(uint32_t v) { out_.push_back(static_cast<uint8_t>(v)); }
-    void u32(uint32_t v) {
-        for (int i = 0; i < 4; ++i) out_.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    explicit Writer(uint8_t* dst) noexcept : dst_(dst) {}
+    void u8(uint32_t v) noexcept { dst_[pos_++] = static_cast<uint8_t>(v); }
+    void u32(uint32_t v) noexcept {
+        std::memcpy(dst_ + pos_, &v, sizeof(v));
+        pos_ += sizeof(v);
     }
-    void u64(uint64_t v) {
-        for (int i = 0; i < 8; ++i) out_.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    void u64(uint64_t v) noexcept {
+        std::memcpy(dst_ + pos_, &v, sizeof(v));
+        pos_ += sizeof(v);
     }
-    void raw(const void* p, size_t n) {
-        const uint8_t* b = static_cast<const uint8_t*>(p);
-        out_.insert(out_.end(), b, b + n);
+    void raw(const void* p, size_t n) noexcept {
+        std::memcpy(dst_ + pos_, p, n);
+        pos_ += n;
     }
+    size_t written() const noexcept { return pos_; }
 
 private:
-    std::vector<uint8_t>& out_;
+    uint8_t* dst_;
+    size_t pos_ = 0;
 };
 
 class Reader {
 public:
-    Reader(const uint8_t* p, size_t n) : p_(p), n_(n) {}
-    bool u8(uint32_t* v) {
+    Reader(const uint8_t* p, size_t n) noexcept : p_(p), n_(n) {}
+    bool u8(uint32_t* v) noexcept {
         if (n_ - pos_ < 1) return false;
         *v = p_[pos_++];
         return true;
     }
-    bool u32(uint32_t* v) {
+    bool u32(uint32_t* v) noexcept {
         if (n_ - pos_ < 4) return false;
-        *v = uint32_t{p_[pos_]} | uint32_t{p_[pos_ + 1]} << 8 | uint32_t{p_[pos_ + 2]} << 16 |
-             uint32_t{p_[pos_ + 3]} << 24;
+        std::memcpy(v, p_ + pos_, sizeof(*v));
         pos_ += 4;
         return true;
     }
-    bool u64(uint64_t* v) {
-        uint32_t lo = 0;
-        uint32_t hi = 0;
-        if (!u32(&lo) || !u32(&hi)) return false;
-        *v = uint64_t{lo} | uint64_t{hi} << 32;
+    bool u64(uint64_t* v) noexcept {
+        if (n_ - pos_ < 8) return false;
+        std::memcpy(v, p_ + pos_, sizeof(*v));
+        pos_ += 8;
         return true;
     }
-    bool raw(void* p, size_t n) {
+    bool raw(void* p, size_t n) noexcept {
         if (n_ - pos_ < n) return false;
         std::memcpy(p, p_ + pos_, n);
         pos_ += n;
         return true;
     }
-    size_t remaining() const { return n_ - pos_; }
+    size_t remaining() const noexcept { return n_ - pos_; }
 
 private:
     const uint8_t* p_;
@@ -126,10 +131,22 @@ bool read_binding(Reader& r, bridge::LayoutBinding* b) {
 }  // namespace
 
 std::vector<uint8_t> encode_prewarm_pipeline_desc(const PrewarmPipelineDesc& d) {
-    std::vector<uint8_t> out;
-    out.reserve(512);
-    Writer w(out);
+    const size_t key_size = (d.kind == kPrewarmKindCompute) ? sizeof(d.compute) : sizeof(d.graphics);
     const bool runtime_groups = d.has_layout && (d.layout.rt_arena || d.layout.mesh);
+    size_t total_bytes = 4 + 4 + 8 + 8 + 4 + key_size + 4;
+    if (d.has_layout) {
+        total_bytes += 8 + 4;
+        for (const bridge::GroupLayoutDesc& g : d.layout.groups) {
+            total_bytes += 8 + 4 + g.bindings.size() * kEncodedBindingBytes;
+        }
+        if (runtime_groups) {
+            total_bytes += 4;
+            if (d.layout.mesh) total_bytes += 4 + 4;
+            if (d.layout.rt_arena) total_bytes += 4 + d.layout.rt_address_sources.size() * (4 + 4 + 4 + 8 + 1);
+        }
+    }
+    std::vector<uint8_t> out(total_bytes);
+    Writer w(out.data());
     w.u32(runtime_groups ? kPrewarmDescVersionRuntimeGroups : kPrewarmDescVersion);
     w.u32(d.kind);
     w.u64(d.pack_key0);

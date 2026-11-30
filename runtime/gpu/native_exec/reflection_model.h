@@ -2014,6 +2014,13 @@ public:
     }
 
     size_t shader_count() const { return by_hash_.size(); }
+    size_t interstage_stage_count() const {
+        size_t n = 0;
+        for (const auto& [_, rec] : by_hash_) {
+            if (rec && (!rec->vs_outputs.empty() || !rec->ps_inputs.empty())) ++n;
+        }
+        return n;
+    }
     size_t bind_group_layout_count() const { return bgls_.size(); }
     size_t pipeline_layout_count() const { return pls_.size(); }
     const Stats& stats() const { return stats_; }

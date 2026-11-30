@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "os/guest_heap.h"
+#include "os/guest_window.h"
 #include "os/win32_compat_internal.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
@@ -973,6 +974,22 @@ int64_t filetime_ticks_to_unix_sec(uint64_t ticks) {
     return static_cast<int64_t>((ticks - kUnixEpochTicks) / 10000000ULL);
 }
 
+inline void write_guest_endptr(char** endptr, char* host_end) {
+    if (endptr == nullptr) {
+        return;
+    }
+    if (host_end == nullptr) {
+        *endptr = nullptr;
+        return;
+    }
+    if (playgta6::os::guest_window::enabled()) {
+        const uint64_t guest_va = playgta6::os::guest_window::guest_address(host_end);
+        *endptr = reinterpret_cast<char*>(static_cast<uintptr_t>(guest_va));
+        return;
+    }
+    *endptr = host_end;
+}
+
 // ---------------------------------------------------------------------------
 // Module names matching docs/imports_required.md verbatim
 // ---------------------------------------------------------------------------
@@ -1677,7 +1694,9 @@ double pg6_crt_strtod(const char* str, char** endptr) {
         return 0.0;
     }
     errno = 0;
-    const double val = std::strtod(str, endptr);
+    char* local_end = nullptr;
+    const double val = std::strtod(str, endptr != nullptr ? &local_end : nullptr);
+    write_guest_endptr(endptr, local_end);
     if (errno != 0) {
         g_crt_errno = pg6_crt_errno_from_host(errno);
     }
@@ -1693,7 +1712,9 @@ float pg6_crt_strtof(const char* str, char** endptr) {
         return 0.0f;
     }
     errno = 0;
-    const float val = std::strtof(str, endptr);
+    char* local_end = nullptr;
+    const float val = std::strtof(str, endptr != nullptr ? &local_end : nullptr);
+    write_guest_endptr(endptr, local_end);
     if (errno != 0) {
         g_crt_errno = pg6_crt_errno_from_host(errno);
     }
@@ -1709,7 +1730,9 @@ int32_t pg6_crt_strtol(const char* str, char** endptr, int32_t base) {
         return 0;
     }
     errno = 0;
-    const long long val = std::strtoll(str, endptr, base);
+    char* local_end = nullptr;
+    const long long val = std::strtoll(str, endptr != nullptr ? &local_end : nullptr, base);
+    write_guest_endptr(endptr, local_end);
     if (errno == ERANGE || val > INT32_MAX) {
         g_crt_errno = PG6_CRT_ERANGE;
         return val < 0 ? INT32_MIN : INT32_MAX;
@@ -1733,7 +1756,9 @@ int64_t pg6_crt_strtoll(const char* str, char** endptr, int32_t base) {
         return 0;
     }
     errno = 0;
-    const long long val = std::strtoll(str, endptr, base);
+    char* local_end = nullptr;
+    const long long val = std::strtoll(str, endptr != nullptr ? &local_end : nullptr, base);
+    write_guest_endptr(endptr, local_end);
     if (errno != 0) {
         g_crt_errno = pg6_crt_errno_from_host(errno);
     }
@@ -1754,7 +1779,10 @@ uint32_t pg6_crt_strtoul(const char* str, char** endptr, int32_t base) {
     }
     const bool neg = (*s == '-');
     errno = 0;
-    const unsigned long long val = std::strtoull(str, endptr, base);
+    char* local_end = nullptr;
+    const unsigned long long val =
+        std::strtoull(str, endptr != nullptr ? &local_end : nullptr, base);
+    write_guest_endptr(endptr, local_end);
     if (errno == ERANGE) {
         g_crt_errno = PG6_CRT_ERANGE;
         return UINT32_MAX;
@@ -1786,7 +1814,10 @@ uint64_t pg6_crt_strtoull(const char* str, char** endptr, int32_t base) {
         return 0;
     }
     errno = 0;
-    const unsigned long long val = std::strtoull(str, endptr, base);
+    char* local_end = nullptr;
+    const unsigned long long val =
+        std::strtoull(str, endptr != nullptr ? &local_end : nullptr, base);
+    write_guest_endptr(endptr, local_end);
     if (errno != 0) {
         g_crt_errno = pg6_crt_errno_from_host(errno);
     }
@@ -3213,6 +3244,88 @@ char* pg6_crt_strtok_s(char* str, const char* delim, char** context) {
     if (delim == nullptr || context == nullptr) {
         g_crt_errno = PG6_CRT_EINVAL;
         return nullptr;
+    }
+    if (playgta6::os::guest_window::enabled()) {
+        namespace gw = playgta6::os::guest_window;
+        uint64_t cur_va = 0;
+        if (str != nullptr) {
+            cur_va = gw::guest_address(str);
+        } else {
+            cur_va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(*context));
+            if (cur_va == 0) {
+                return nullptr;
+            }
+        }
+        if (gw::in_window(cur_va)) {
+            uint64_t delim_mask[4] = {};
+            for (const auto* d = reinterpret_cast<const unsigned char*>(delim); *d != 0; ++d) {
+                delim_mask[*d >> 6] |= (uint64_t{1} << (*d & 63u));
+            }
+            auto is_delim = [&](uint8_t ch) -> bool {
+                return (delim_mask[ch >> 6] & (uint64_t{1} << (ch & 63u))) != 0;
+            };
+
+            // Skip leading delimiters across 64 KiB guest_window slot boundaries.
+            uint8_t cur_ch = 0;
+            for (;;) {
+                if (!gw::in_window(cur_va)) {
+                    cur_ch = 0;
+                    break;
+                }
+                const auto* page = static_cast<const uint8_t*>(gw::translate(cur_va));
+                if (page == nullptr) {
+                    cur_ch = 0;
+                    break;
+                }
+                const uint64_t run = gw::kSlotBytes - (cur_va & (gw::kSlotBytes - 1));
+                uint64_t off = 0;
+                while (off < run && is_delim(page[off])) {
+                    ++off;
+                }
+                cur_va += off;
+                if (off < run) {
+                    cur_ch = page[off];
+                    break;
+                }
+            }
+            if (cur_ch == 0) {
+                *context = reinterpret_cast<char*>(static_cast<uintptr_t>(cur_va));
+                return nullptr;
+            }
+
+            const uint64_t token_va = cur_va;
+            uint64_t end_va = token_va;
+            uint8_t end_ch = 0;
+            for (;;) {
+                if (!gw::in_window(end_va)) {
+                    end_ch = 0;
+                    break;
+                }
+                const auto* page = static_cast<const uint8_t*>(gw::translate(end_va));
+                if (page == nullptr) {
+                    end_ch = 0;
+                    break;
+                }
+                const uint64_t run = gw::kSlotBytes - (end_va & (gw::kSlotBytes - 1));
+                uint64_t off = 0;
+                while (off < run && page[off] != 0 && !is_delim(page[off])) {
+                    ++off;
+                }
+                end_va += off;
+                if (off < run) {
+                    end_ch = page[off];
+                    break;
+                }
+            }
+            if (end_ch != 0) {
+                const uint8_t nul = 0;
+                gw::copy_to_guest(end_va, &nul, 1);
+                *context = reinterpret_cast<char*>(static_cast<uintptr_t>(end_va + 1));
+            } else {
+                *context = reinterpret_cast<char*>(static_cast<uintptr_t>(end_va));
+            }
+            return static_cast<char*>(gw::translate(token_va));
+        }
     }
     char* cur = (str != nullptr) ? str : *context;
     if (cur == nullptr) {

@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <iterator>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #include "abi/playgta6_abi.h"
+#include "os/win32_sync.h"
 
 extern "C" {
 alignas(64) int64_t __playgta6_window_table[playgta6::os::guest_window::kWindowSlots];
@@ -36,9 +38,11 @@ struct State {
     uint64_t map_calls = 0;
     uint64_t unmap_calls = 0;
     // guest_address(): host page -> the (last) slot mapped onto it; reverse_entries mirrors its
-    // size so the common case (nothing mapped) needs no lock.
+    // size so the common case (nothing mapped) needs no lock. mapping_epoch is even when quiescent
+    // and odd while `reverse` is mutating under `mutex`, validating per-thread lookup caches.
     std::map<uint64_t, uint64_t> reverse;
     std::atomic<size_t> reverse_entries{0};
+    std::atomic<uint64_t> mapping_epoch{2};
     // Runtime-owned ranges handed out (va -> {bytes, host}), kept apart from the title's mappings.
     struct RuntimeRange {
         uint64_t bytes = 0;
@@ -57,12 +61,31 @@ struct State {
         uint64_t first_slot = 0;
         uint64_t last_slot = 0;
         std::thread::id owner{};
+        uint32_t win32_tid = 0;
+        bool suspended = false;
+    };
+    struct ActiveRelocation {
+        uint64_t id = 0;
+        uint64_t first_slot = 0;
+        uint64_t last_slot = 0;
+        std::thread::id owner{};
+    };
+    struct ActivePinWaiter {
+        uint64_t id = 0;
+        std::chrono::steady_clock::time_point started_at{};
     };
     std::mutex pin_mutex;
     std::condition_variable pin_cv;
     std::atomic<uint32_t> active_pins{0};
+    uint32_t active_pin_count = 0;
     uint64_t next_pin_id = 1;
     std::vector<ActivePin> pins;
+    uint64_t next_relocation_id = 1;
+    std::vector<ActiveRelocation> relocations;
+    uint64_t next_waiter_id = 1;
+    std::vector<ActivePinWaiter> pin_waiters_active;
+    uint64_t pin_wait_count = 0;
+    uint64_t max_pin_wait_ns = 0;
 };
 
 State& state() {
@@ -150,12 +173,73 @@ uint8_t* host_and_run(uint64_t va, size_t want, size_t* run) {
     return reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(va + delta));
 }
 
+struct ReverseWriteGuard {
+    explicit ReverseWriteGuard(State& st) : s(st) {
+        s.mapping_epoch.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ReverseWriteGuard() {
+        s.mapping_epoch.fetch_add(1, std::memory_order_release);
+    }
+    ReverseWriteGuard(const ReverseWriteGuard&) = delete;
+    ReverseWriteGuard& operator=(const ReverseWriteGuard&) = delete;
+    State& s;
+};
+
+struct ReverseCacheEntry {
+    uint64_t range_base = 0;
+    uint64_t range_end = 0;
+    uint64_t slot_va = 0;  // 0 = negative cache (known outside s.reverse)
+    uint64_t epoch = 0;
+};
+
+constexpr size_t kReverseCacheSize = 64;
+
+struct ReverseThreadCache {
+    ReverseCacheEntry entries[kReverseCacheSize]{};
+};
+
+thread_local ReverseThreadCache t_reverse_cache;
+thread_local Buffers* t_active_bounce_buffers = nullptr;
+
+uint64_t lookup_reverse_window_va(State& s, uint64_t h) {
+    if (s.reverse_entries.load(std::memory_order_acquire) == 0) {
+        return 0;
+    }
+    const size_t idx = static_cast<size_t>((h >> kSlotShift) & (kReverseCacheSize - 1));
+    const uint64_t ep = s.mapping_epoch.load(std::memory_order_acquire);
+    if ((ep & 1u) == 0u) [[likely]] {
+        const ReverseCacheEntry& e = t_reverse_cache.entries[idx];
+        if (e.epoch == ep && h >= e.range_base && h < e.range_end) [[likely]] {
+            return e.slot_va != 0 ? (e.slot_va + (h - e.range_base)) : 0;
+        }
+    }
+    std::lock_guard<std::mutex> lock(s.mutex);
+    const uint64_t locked_ep = s.mapping_epoch.load(std::memory_order_relaxed);
+    auto it = s.reverse.upper_bound(h);
+    const uint64_t gap_hi = (it != s.reverse.end()) ? it->first : ~uint64_t{0};
+    uint64_t gap_lo = 0;
+    if (it != s.reverse.begin()) {
+        auto prev = std::prev(it);
+        const uint64_t page_base = prev->first;
+        const uint64_t page_end = page_base + kSlotBytes;
+        if (h - page_base < kSlotBytes) {
+            const uint64_t sv = slot_va(prev->second);
+            t_reverse_cache.entries[idx] = ReverseCacheEntry{page_base, page_end, sv, locked_ep};
+            return sv + (h - page_base);
+        }
+        gap_lo = page_end;
+    }
+    t_reverse_cache.entries[idx] = ReverseCacheEntry{gap_lo, gap_hi, 0, locked_ep};
+    return 0;
+}
+
 }  // namespace
 
 void set_enabled(bool enabled) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (enabled && !s.enabled.load(std::memory_order_relaxed)) {
+        ReverseWriteGuard rwg(s);
         fill_unmapped_locked();
     }
     s.enabled.store(enabled, std::memory_order_release);
@@ -620,6 +704,7 @@ uint64_t map_runtime_range(void* host, uint64_t bytes, bool map_slots_now) {
         }
         s.runtime_ranges[va] = {bytes, static_cast<uint8_t*>(host)};
         if (map_slots_now) {
+            ReverseWriteGuard rwg(s);
             for (uint64_t off = 0; off < bytes; off += kSlotBytes) {
                 const uint64_t slot = slot_of(va + off);
                 mark(slot).store(1, std::memory_order_release);
@@ -655,6 +740,7 @@ void unmap_runtime_range(uint64_t va, uint64_t bytes) {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
     if (in_window(va)) {
+        ReverseWriteGuard rwg(s);
         const uint64_t limit = std::min<uint64_t>(bytes, (kWindowBase + kWindowMaxSize) - va);
         for (uint64_t off = 0; off < limit; off += kSlotBytes) {
             const uint64_t slot = slot_of(va + off);
@@ -674,6 +760,31 @@ void unmap_runtime_range(uint64_t va, uint64_t bytes) {
     s.runtime_ranges.erase(va);
 }
 
+namespace {
+
+bool overlaps_other_thread_pin_locked(const State& s, uint64_t first_slot, uint64_t last_slot, std::thread::id self) {
+    for (const auto& p : s.pins) {
+        if (!p.suspended && p.owner != self && p.first_slot <= last_slot && p.last_slot >= first_slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool overlaps_other_thread_relocation_locked(const State& s,
+                                             uint64_t first_slot,
+                                             uint64_t last_slot,
+                                             std::thread::id self) {
+    for (const auto& r : s.relocations) {
+        if (r.owner != self && r.first_slot <= last_slot && r.last_slot >= first_slot) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 WritePin::WritePin(uint64_t window_va, size_t bytes) {
     if (!in_window(window_va) || bytes == 0 || !enabled()) {
         return;
@@ -681,11 +792,17 @@ WritePin::WritePin(uint64_t window_va, size_t bytes) {
     const uint64_t first = slot_of(window_va);
     const uint64_t last_va = std::min<uint64_t>(window_va + (bytes - 1), kWindowBase + kWindowMaxSize - 1);
     const uint64_t last = slot_of(last_va);
+    const std::thread::id self = std::this_thread::get_id();
+    const uint32_t win32_tid = win32::GetCurrentThreadId();
     State& s = state();
-    std::lock_guard<std::mutex> lock(s.pin_mutex);
+    std::unique_lock<std::mutex> lock(s.pin_mutex);
+    if (!s.relocations.empty()) {
+        s.pin_cv.wait(lock, [&] { return !overlaps_other_thread_relocation_locked(s, first, last, self); });
+    }
     id_ = s.next_pin_id++;
-    s.pins.push_back(State::ActivePin{id_, first, last, std::this_thread::get_id()});
-    s.active_pins.store(static_cast<uint32_t>(s.pins.size()), std::memory_order_release);
+    s.pins.push_back(State::ActivePin{id_, first, last, self, win32_tid, false});
+    ++s.active_pin_count;
+    s.active_pins.store(s.active_pin_count, std::memory_order_release);
 }
 
 WritePin::WritePin(WritePin&& other) noexcept : id_(other.id_) {
@@ -712,32 +829,163 @@ void WritePin::release() {
     const uint64_t id = id_;
     id_ = 0;
     State& s = state();
+    bool notify = false;
     {
         std::lock_guard<std::mutex> lock(s.pin_mutex);
         for (size_t i = 0; i < s.pins.size(); ++i) {
             if (s.pins[i].id == id) {
+                if (!s.pins[i].suspended) {
+                    --s.active_pin_count;
+                    s.active_pins.store(s.active_pin_count, std::memory_order_release);
+                    notify = true;
+                }
                 s.pins[i] = s.pins.back();
                 s.pins.pop_back();
                 break;
             }
         }
-        s.active_pins.store(static_cast<uint32_t>(s.pins.size()), std::memory_order_release);
+    }
+    if (notify) {
+        s.pin_cv.notify_all();
+    }
+}
+
+ScopedSuspendWritePins::ScopedSuspendWritePins() {
+    State& s = state();
+    if (s.active_pins.load(std::memory_order_acquire) == 0) {
+        return;
+    }
+    const std::thread::id self = std::this_thread::get_id();
+    uint32_t suspended_now = 0;
+    {
+        std::lock_guard<std::mutex> lock(s.pin_mutex);
+        for (auto& p : s.pins) {
+            if (!p.suspended && p.owner == self) {
+                p.suspended = true;
+                if (inline_count_ < kInlineCap) {
+                    inline_ids_[inline_count_++] = p.id;
+                } else {
+                    extra_ids_.push_back(p.id);
+                }
+                ++suspended_now;
+            }
+        }
+        if (suspended_now != 0) {
+            s.active_pin_count -= suspended_now;
+            s.active_pins.store(s.active_pin_count, std::memory_order_release);
+        }
+    }
+    if (suspended_now != 0) {
+        s.pin_cv.notify_all();
+    }
+}
+
+ScopedSuspendWritePins::~ScopedSuspendWritePins() {
+    if (inline_count_ == 0 && extra_ids_.empty()) {
+        return;
+    }
+    const std::thread::id self = std::this_thread::get_id();
+    State& s = state();
+    std::unique_lock<std::mutex> lock(s.pin_mutex);
+    auto for_each_id = [&](auto&& fn) {
+        for (size_t i = 0; i < inline_count_; ++i) {
+            fn(inline_ids_[i]);
+        }
+        for (const uint64_t id : extra_ids_) {
+            fn(id);
+        }
+    };
+    if (!s.relocations.empty()) {
+        s.pin_cv.wait(lock, [&] {
+            if (s.relocations.empty()) {
+                return true;
+            }
+            bool blocked = false;
+            for_each_id([&](uint64_t id) {
+                if (blocked) {
+                    return;
+                }
+                for (const auto& p : s.pins) {
+                    if (p.id == id &&
+                        overlaps_other_thread_relocation_locked(s, p.first_slot, p.last_slot, self)) {
+                        blocked = true;
+                        break;
+                    }
+                }
+            });
+            return !blocked;
+        });
+    }
+    uint32_t restored = 0;
+    for_each_id([&](uint64_t id) {
+        for (auto& p : s.pins) {
+            if (p.id == id && p.suspended) {
+                p.suspended = false;
+                ++restored;
+                break;
+            }
+        }
+    });
+    if (restored != 0) {
+        s.active_pin_count += restored;
+        s.active_pins.store(s.active_pin_count, std::memory_order_release);
+    }
+}
+
+RelocationScope::RelocationScope(RelocationScope&& other) noexcept : id_(other.id_) {
+    other.id_ = 0;
+}
+
+RelocationScope& RelocationScope::operator=(RelocationScope&& other) noexcept {
+    if (this != &other) {
+        end();
+        id_ = other.id_;
+        other.id_ = 0;
+    }
+    return *this;
+}
+
+RelocationScope::~RelocationScope() {
+    end();
+}
+
+bool RelocationScope::try_begin(uint64_t first_va, uint64_t last_va_inclusive) {
+    end();
+    if (!in_window(first_va) || !in_window(last_va_inclusive)) {
+        return true;
+    }
+    const uint64_t first_slot = slot_of(std::min(first_va, last_va_inclusive));
+    const uint64_t last_slot = slot_of(std::max(first_va, last_va_inclusive));
+    const std::thread::id self = std::this_thread::get_id();
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.pin_mutex);
+    if (overlaps_other_thread_pin_locked(s, first_slot, last_slot, self)) {
+        return false;
+    }
+    id_ = s.next_relocation_id++;
+    s.relocations.push_back(State::ActiveRelocation{id_, first_slot, last_slot, self});
+    return true;
+}
+
+void RelocationScope::end() {
+    if (id_ == 0) {
+        return;
+    }
+    const uint64_t id = id_;
+    id_ = 0;
+    State& s = state();
+    {
+        std::lock_guard<std::mutex> lock(s.pin_mutex);
+        for (size_t i = 0; i < s.relocations.size(); ++i) {
+            if (s.relocations[i].id == id) {
+                s.relocations[i] = s.relocations.back();
+                s.relocations.pop_back();
+                break;
+            }
+        }
     }
     s.pin_cv.notify_all();
 }
-
-namespace {
-
-bool overlaps_other_thread_pin_locked(const State& s, uint64_t first_slot, uint64_t last_slot, std::thread::id self) {
-    for (const auto& p : s.pins) {
-        if (p.owner != self && p.first_slot <= last_slot && p.last_slot >= first_slot) {
-            return true;
-        }
-    }
-    return false;
-}
-
-}  // namespace
 
 bool has_other_thread_write_pin(uint64_t first_va, uint64_t last_va_inclusive) {
     State& s = state();
@@ -760,7 +1008,63 @@ void wait_other_thread_write_pins(uint64_t first_va, uint64_t last_va_inclusive)
     const uint64_t last_slot = slot_of(std::max(first_va, last_va_inclusive));
     const std::thread::id self = std::this_thread::get_id();
     std::unique_lock<std::mutex> lock(s.pin_mutex);
+    if (!overlaps_other_thread_pin_locked(s, first_slot, last_slot, self)) {
+        return;
+    }
+    const auto started_at = std::chrono::steady_clock::now();
+    const uint64_t waiter_id = s.next_waiter_id++;
+    s.pin_waiters_active.push_back(State::ActivePinWaiter{waiter_id, started_at});
+    ++s.pin_wait_count;
     s.pin_cv.wait(lock, [&] { return !overlaps_other_thread_pin_locked(s, first_slot, last_slot, self); });
+    const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - started_at)
+                                .count();
+    if (elapsed_ns > 0 && static_cast<uint64_t>(elapsed_ns) > s.max_pin_wait_ns) {
+        s.max_pin_wait_ns = static_cast<uint64_t>(elapsed_ns);
+    }
+    for (size_t i = 0; i < s.pin_waiters_active.size(); ++i) {
+        if (s.pin_waiters_active[i].id == waiter_id) {
+            s.pin_waiters_active[i] = s.pin_waiters_active.back();
+            s.pin_waiters_active.pop_back();
+            break;
+        }
+    }
+}
+
+PinDiagnostics pin_diagnostics() {
+    State& s = state();
+    std::lock_guard<std::mutex> lock(s.pin_mutex);
+    PinDiagnostics out;
+    out.active_write_pins = s.active_pin_count;
+    out.suspended_write_pins =
+        s.pins.size() >= s.active_pin_count
+            ? static_cast<uint32_t>(s.pins.size() - s.active_pin_count)
+            : 0u;
+    out.pin_waiters = static_cast<uint32_t>(s.pin_waiters_active.size());
+    out.pin_wait_count = s.pin_wait_count;
+    uint64_t live_max_ns = 0;
+    if (!s.pin_waiters_active.empty()) {
+        const auto now = std::chrono::steady_clock::now();
+        for (const auto& w : s.pin_waiters_active) {
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now - w.started_at).count();
+            if (ns > 0 && static_cast<uint64_t>(ns) > live_max_ns) {
+                live_max_ns = static_cast<uint64_t>(ns);
+            }
+        }
+    }
+    const uint64_t total_max_ns = std::max(s.max_pin_wait_ns, live_max_ns);
+    out.max_pin_wait_ms = static_cast<double>(total_max_ns) / 1e6;
+    out.current_max_pin_wait_ms = static_cast<double>(live_max_ns) / 1e6;
+    for (const auto& p : s.pins) {
+        if (p.suspended && out.suspended_pin_count < PinDiagnostics::kMaxEntryDiag) {
+            out.suspended_pins[out.suspended_pin_count++] = PinEntryDiag{
+                p.win32_tid,
+                slot_va(p.first_slot),
+                slot_va(p.last_slot) + (kSlotBytes - 1),
+            };
+        }
+    }
+    return out;
 }
 
 void set_write_marks_verified(bool on) {
@@ -789,6 +1093,7 @@ bool map_slot(uint64_t window_va, void* host_page) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     const uint64_t slot = slot_of(window_va);
     // Other bytes appear at the slot (or none): a reader's copy of it is stale.
     mark(slot).store(1, std::memory_order_release);
@@ -819,6 +1124,7 @@ bool map_alias_slot(uint64_t window_va, void* host_page) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     const uint64_t slot = slot_of(window_va);
     const uint64_t host = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host_page));
     mark(slot).store(1, std::memory_order_release);
@@ -849,6 +1155,7 @@ void map_slots_batch(const SlotMapping* mappings, size_t count) {
     }
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     std::atomic_thread_fence(std::memory_order_release);
     for (size_t i = 0; i < count; ++i) {
         const uint64_t window_va = mappings[i].window_va;
@@ -912,21 +1219,33 @@ void* translate_window(uint64_t va) {
     return host_and_run(va, 1, &run);
 }
 
+uint64_t resolve_window_va(const void* host, bool* out_is_bounce) {
+    if (out_is_bounce != nullptr) {
+        *out_is_bounce = false;
+    }
+    if (host == nullptr || !enabled()) {
+        return 0;
+    }
+    if (const uint64_t bounce_va = Buffers::active_bounce_guest_address(host); bounce_va != 0) [[unlikely]] {
+        if (out_is_bounce != nullptr) {
+            *out_is_bounce = true;
+        }
+        return bounce_va;
+    }
+    const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
+    return lookup_reverse_window_va(state(), h);
+}
+
 uint64_t guest_address(const void* host) {
     if (host == nullptr) {
         return 0;
     }
+    if (const uint64_t bounce_va = Buffers::active_bounce_guest_address(host); bounce_va != 0) [[unlikely]] {
+        return bounce_va;
+    }
     const uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
-    State& s = state();
-    if (s.reverse_entries.load(std::memory_order_acquire) != 0) {
-        std::lock_guard<std::mutex> lock(s.mutex);
-        auto it = s.reverse.upper_bound(h);
-        if (it != s.reverse.begin()) {
-            --it;
-            if (h - it->first < kSlotBytes) {
-                return slot_va(it->second) + (h - it->first);
-            }
-        }
+    if (const uint64_t va = lookup_reverse_window_va(state(), h); va != 0) {
+        return va;
     }
     return h - __playgta6_guest_base;
 }
@@ -1056,6 +1375,9 @@ void* Buffers::range_window(uint64_t va, uint64_t bytes, bool writable) {
     }
     void* host = b.data.get();
     bounces_.push_back(std::move(b));
+    if (!active_linked_) {
+        link_active_bounces();
+    }
     return host;
 }
 
@@ -1397,6 +1719,10 @@ void* Buffers::string_out_window(uint64_t dst, uint64_t src, size_t char_size) {
 }
 
 void Buffers::finish() {
+    // The call is over: this call's bounce copies stop resolving as live sync identities.
+    if (active_linked_) [[unlikely]] {
+        unlink_active_bounces();
+    }
     for (Bounce& b : bounces_) {
         if (b.writable) {
             copy_to_guest(b.va, b.data.get(), b.bytes);  // marks the range
@@ -1419,6 +1745,74 @@ uint64_t Buffers::guest_address(const void* host) const {
         }
     }
     return guest_window::guest_address(host);
+}
+
+uint64_t Buffers::bounce_guest_address(uintptr_t h) const noexcept {
+    for (const Bounce& b : bounces_) {
+        const auto start = reinterpret_cast<uintptr_t>(b.data.get());
+        if (h >= start && h < start + b.bytes) {
+            return b.va + (h - start);
+        }
+    }
+    return 0;
+}
+
+void Buffers::link_active_bounces() noexcept {
+    prev_active_ = t_active_bounce_buffers;
+    next_active_ = nullptr;
+    if (prev_active_ != nullptr) {
+        prev_active_->next_active_ = this;
+    }
+    t_active_bounce_buffers = this;
+    active_linked_ = true;
+}
+
+void Buffers::unlink_active_bounces() noexcept {
+    if (prev_active_ != nullptr) {
+        prev_active_->next_active_ = next_active_;
+    }
+    if (next_active_ != nullptr) {
+        next_active_->prev_active_ = prev_active_;
+    } else if (t_active_bounce_buffers == this) {
+        t_active_bounce_buffers = prev_active_;
+    }
+    prev_active_ = nullptr;
+    next_active_ = nullptr;
+    active_linked_ = false;
+}
+
+uint64_t Buffers::active_bounce_guest_address(const void* host) noexcept {
+    Buffers* cur = t_active_bounce_buffers;
+    if (cur == nullptr) [[likely]] {
+        return 0;
+    }
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    while (cur != nullptr) {
+        if (const uint64_t va = cur->bounce_guest_address(h); va != 0) {
+            return va;
+        }
+        cur = cur->prev_active_;
+    }
+    return 0;
+}
+
+bool Buffers::disarm_active_bounce(const void* host, size_t bytes) noexcept {
+    const auto h = reinterpret_cast<uintptr_t>(host);
+    for (Buffers* cur = t_active_bounce_buffers; cur != nullptr; cur = cur->prev_active_) {
+        for (Bounce& b : cur->bounces_) {
+            if (reinterpret_cast<uintptr_t>(b.data.get()) == h && b.bytes == bytes) {
+                b.writable = false;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void disarm_bounce_writeback(const void* host, size_t bytes) {
+    if (host != nullptr && bytes != 0) {
+        Buffers::disarm_active_bounce(host, bytes);
+    }
 }
 
 namespace {
@@ -1473,6 +1867,7 @@ Stats stats() {
 void reset_for_testing() {
     State& s = state();
     std::lock_guard<std::mutex> lock(s.mutex);
+    ReverseWriteGuard rwg(s);
     fill_unmapped_locked();
     s.enabled.store(false, std::memory_order_release);
     s.map_calls = 0;
@@ -1486,7 +1881,12 @@ void reset_for_testing() {
     {
         std::lock_guard<std::mutex> pin_lock(s.pin_mutex);
         s.pins.clear();
+        s.relocations.clear();
+        s.pin_waiters_active.clear();
+        s.active_pin_count = 0;
         s.active_pins.store(0, std::memory_order_release);
+        s.pin_wait_count = 0;
+        s.max_pin_wait_ns = 0;
     }
 }
 

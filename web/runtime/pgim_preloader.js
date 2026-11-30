@@ -584,8 +584,12 @@
       super(message, details.cause !== undefined ? { cause: details.cause } : undefined);
       this.name = 'PgimPreloadError';
       this.code = code;
-      for (const [key, value] of Object.entries(details)) {
-        if (key !== 'cause') this[key] = value;
+      if (details && typeof details === 'object') {
+        for (const key in details) {
+          if (key !== 'cause' && Object.prototype.hasOwnProperty.call(details, key)) {
+            this[key] = details[key];
+          }
+        }
       }
     }
   }
@@ -870,8 +874,10 @@
         return;
       }
       visitedObjects.add(map);
-      for (const key of Object.keys(map)) {
-        releaseAssetSlot(map, key, `${prefix}.${key}`);
+      for (const key in map) {
+        if (Object.prototype.hasOwnProperty.call(map, key)) {
+          releaseAssetSlot(map, key, `${prefix}.${key}`);
+        }
       }
     };
 
@@ -979,8 +985,10 @@
     ) {
       const sidecars = bundle.sidecars;
       visitedObjects.add(sidecars);
-      for (const key of Object.keys(sidecars)) {
-        releaseAssetSlot(sidecars, key, `sidecars.${key}`);
+      for (const key in sidecars) {
+        if (Object.prototype.hasOwnProperty.call(sidecars, key)) {
+          releaseAssetSlot(sidecars, key, `sidecars.${key}`);
+        }
       }
     }
 
@@ -1137,6 +1145,21 @@
   }
 
   const nameDecoder = new TextDecoder('utf-8', { fatal: true });
+  const utf8Decoder = nameDecoder;
+  const utf8Encoder = new TextEncoder();
+  const EXPLICIT_PGIM_DIRECT_KEYS = Object.freeze(['pgimUrl', 'pgim_url', 'pgimPath', 'pgim_path']);
+  const DETACHED_SLOT_KEYS = Object.freeze([
+    'buffer',
+    'bytes',
+    'pgimBytes',
+    'pgimBuffer',
+    'shaderPackBuffer',
+    'shaderPackBytes',
+  ]);
+  const DIGITS_ONLY_RE = /^\s*\d+\s*$/;
+  const CONTENT_RANGE_RE = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i;
+  const ACCEPT_RANGES_BYTES_RE = /\bbytes\b/i;
+  const CTRL_STRIP_RE = /[\x00-\x1f\x7f]/g;
 
 
   /**
@@ -1356,9 +1379,18 @@
     return { header, sections, dir64, highlow };
   }
 
+  function createAbortError(message = 'The operation was aborted.') {
+    if (typeof DOMException === 'function') {
+      return new DOMException(message, 'AbortError');
+    }
+    const err = new Error(message);
+    err.name = 'AbortError';
+    return err;
+  }
+
   function abortReason(signal) {
     if (signal && signal.reason !== undefined) return signal.reason;
-    return new DOMException('The operation was aborted.', 'AbortError');
+    return createAbortError('The operation was aborted.');
   }
 
   function throwIfAborted(signal) {
@@ -1411,14 +1443,14 @@
     const encoding = headerValue(response, 'content-encoding');
     if (encoding && encoding.trim().toLowerCase() !== 'identity') return null;
     const raw = headerValue(response, 'content-length');
-    if (raw === null || !/^\s*\d+\s*$/.test(raw)) return null;
+    if (raw === null || !DIGITS_ONLY_RE.test(raw)) return null;
     const value = Number(raw);
     return Number.isSafeInteger(value) ? value : null;
   }
 
   function parseContentRange(raw) {
     if (typeof raw !== 'string') return null;
-    const match = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(raw.trim());
+    const match = CONTENT_RANGE_RE.exec(raw.trim());
     if (!match) return null;
     const start = Number(match[1]);
     const end = Number(match[2]);
@@ -1530,12 +1562,12 @@
 
   function normalizeLastModified(rawLastModified) {
     if (typeof rawLastModified !== 'string') return null;
-    const cleaned = rawLastModified.replace(/[\x00-\x1f\x7f]/g, '').trim();
+    const cleaned = rawLastModified.replace(CTRL_STRIP_RE, '').trim();
     return cleaned.length > 0 ? cleaned : null;
   }
 
   function fnv1a64HexString(str) {
-    const bytes = new TextEncoder().encode(String(str));
+    const bytes = utf8Encoder.encode(String(str));
     return pgimFnv1a64(bytes).toString(16).padStart(16, '0');
   }
 
@@ -1550,7 +1582,7 @@
     if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
       throw new TypeError('PGIM cache url must be a non-empty string');
     }
-    let candidate = rawUrl.trim().replace(/[\x00-\x1f\x7f]/g, '');
+    let candidate = rawUrl.trim().replace(CTRL_STRIP_RE, '');
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(candidate)) {
       try {
         candidate = new URL(candidate).pathname;
@@ -1932,7 +1964,7 @@
       new PgimPreloadError('BAD_REFLECTION_MANIFEST', `invalid reflection manifest ${url}: ${reason}`, { url, cause });
     let raw;
     try {
-      raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      raw = JSON.parse(utf8Decoder.decode(bytes));
     } catch (err) {
       throw fail(`malformed JSON (${err instanceof Error ? err.message : String(err)})`, err);
     }
@@ -2287,7 +2319,7 @@
       isSharedArrayBuffer(input)
     ) {
       try {
-        text = new TextDecoder('utf-8', { fatal: true }).decode(toBytes(input, label));
+        text = utf8Decoder.decode(toBytes(input, label));
       } catch (err) {
         throw fail(`invalid UTF-8 (${err instanceof Error ? err.message : String(err)})`, err);
       }
@@ -2310,8 +2342,8 @@
 
   function extractExplicitPgimField(obj) {
     if (!isPlainObject(obj)) return null;
-    const directKeys = ['pgimUrl', 'pgim_url', 'pgimPath', 'pgim_path'];
-    for (const key of directKeys) {
+    for (let i = 0; i < EXPLICIT_PGIM_DIRECT_KEYS.length; i += 1) {
+      const key = EXPLICIT_PGIM_DIRECT_KEYS[i];
       if (obj[key] !== undefined && obj[key] !== null) {
         return obj[key];
       }
@@ -2784,6 +2816,8 @@
     this._pgimBytesReleased = 0;
     this._detachedBuffersCleared = 0;
     this._trackedBufferRefs = [];
+    this._activeControllers = new Set();
+    this._lastAssetProbe = null;
     this._targetBufferInitialBytes =
       targetBuffer && typeof targetBuffer.byteLength === 'number' && targetBuffer.byteLength > 0
         ? targetBuffer.byteLength
@@ -2841,9 +2875,8 @@
     const visitObj = (obj, prefix, visited) => {
       if (!obj || typeof obj !== 'object' || isCompiledWasmModule(obj) || visited.has(obj)) return;
       visited.add(obj);
-      const keys = ['buffer', 'bytes', 'pgimBytes', 'pgimBuffer', 'shaderPackBuffer', 'shaderPackBytes'];
-      for (let i = 0; i < keys.length; i += 1) {
-        const k = keys[i];
+      for (let i = 0; i < DETACHED_SLOT_KEYS.length; i += 1) {
+        const k = DETACHED_SLOT_KEYS[i];
         if (Object.prototype.hasOwnProperty.call(obj, k)) {
           checkSlot(obj, k, prefix ? `${prefix}.${k}` : k);
         }
@@ -3090,12 +3123,43 @@
     return this.releaseBuffer(target, options);
   }
 
-  /** Release all tracked buffers and clear instance buffer references. */
+  _beginAbortScope(signal) {
+    const { controller, unlink } = linkSignal(signal);
+    this._activeControllers.add(controller);
+    return {
+      controller,
+      signal: controller.signal,
+      release: () => {
+        this._activeControllers.delete(controller);
+        unlink();
+      },
+    };
+  }
+
+  /** Abort in-flight preloads, release all tracked buffers, and clear instance buffer references. */
   dispose() {
+    this._lastAssetProbe = null;
+    if (this._activeControllers && this._activeControllers.size > 0) {
+      const abortErr = createAbortError('PgimPreloader disposed');
+      const active = Array.from(this._activeControllers);
+      this._activeControllers.clear();
+      for (let i = 0; i < active.length; i += 1) {
+        try {
+          active[i].abort(abortErr);
+        } catch {
+          // Ignore already-aborted controller errors.
+        }
+      }
+    }
     const res = this.releaseBuffer(null, { clearTargetBuffer: true, releaseTracked: true });
     this._trackedBufferRefs.length = 0;
     this._disposed = true;
     return res;
+  }
+
+  /** Idempotent alias for `dispose()`. */
+  destroy() {
+    return this.dispose();
   }
 
   /**
@@ -3168,6 +3232,7 @@
    */
   resetStats() {
     this._telemetryRun = null;
+    this._lastAssetProbe = null;
     this._wireBytesReleased = 0;
     this._droppedWasmBuffers = 0;
     this._streamingCompiles = 0;
@@ -3206,86 +3271,92 @@
       throw new Error('WebAssembly.compile is unavailable');
     }
     throwIfAborted(signal);
+    const scope = this._beginAbortScope(signal);
+    const activeSignal = scope.signal;
     const started = this._now();
     const run = this._telemetryRun || this._startTelemetryRun();
     const ctx = {
       url,
-      signal,
+      signal: activeSignal,
       emit: () => {},
       requests: 0,
       run,
       ownsTotalBytes: false,
       what: 'Wasm module',
     };
-    let response = await this._request(ctx, { method: 'GET', credentials: 'same-origin' });
-    if (!response || !response.ok) {
-      const status = response ? response.status : 0;
-      response = null;
-      throw httpError(url, status, 'Wasm module');
-    }
-    const declaredBytes = contentLength(response);
-    const contentType = String(headerValue(response, 'content-type') || '').toLowerCase();
-    const isRealResponse = typeof Response === 'undefined' || response instanceof Response;
-    const canStream =
-      typeof wasmApi.compileStreaming === 'function' &&
-      (isRealResponse || safeOpts.allowStreamingWithoutContentType === true) &&
-      (contentType.includes('application/wasm') || safeOpts.allowStreamingWithoutContentType === true);
-
-    if (canStream) {
-      try {
-        const streamPromise = wasmApi.compileStreaming(Promise.resolve(response));
-        const mod = await raceAbort(streamPromise, signal);
-        response = null;
-        this._streamingCompiles += 1;
-        const bytesLoaded = declaredBytes !== null ? declaredBytes : 0;
-        return {
-          module: mod,
-          url,
-          streaming: true,
-          bytesLoaded,
-          wireBytesReleased: 0,
-          durationMs: this._elapsedSince(started),
-        };
-      } catch (streamErr) {
-        if ((signal && signal.aborted) || isAbortError(streamErr)) {
-          response = null;
-          throw streamErr;
-        }
-        // If body was already consumed by compileStreaming, re-throw; otherwise fall back to arrayBuffer().
-        if (response && response.bodyUsed) {
-          response = null;
-          throw streamErr;
-        }
-      }
-    }
-
-    const arrayBufferPromise = response.arrayBuffer();
-    response = null;
-    let wireBytes = await raceAbort(arrayBufferPromise, signal);
-    throwIfAborted(signal);
-    const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
-    let mod;
     try {
-      const compilePromise = wasmApi.compile(wireBytes);
-      wireBytes = null;
-      mod = await raceAbort(compilePromise, signal);
-    } finally {
-      wireBytes = null;
-      if (byteLength > 0) {
-        this._wireBytesReleased += byteLength;
-        this._droppedWasmBuffers += 1;
-        if (run) run.recordWireBytesReleased(byteLength, 1);
+      let response = await this._request(ctx, { method: 'GET', credentials: 'same-origin' });
+      if (!response || !response.ok) {
+        const status = response ? response.status : 0;
+        response = null;
+        throw httpError(url, status, 'Wasm module');
       }
+      const declaredBytes = contentLength(response);
+      const contentType = String(headerValue(response, 'content-type') || '').toLowerCase();
+      const isRealResponse = typeof Response === 'undefined' || response instanceof Response;
+      const canStream =
+        typeof wasmApi.compileStreaming === 'function' &&
+        (isRealResponse || safeOpts.allowStreamingWithoutContentType === true) &&
+        (contentType.includes('application/wasm') || safeOpts.allowStreamingWithoutContentType === true);
+
+      if (canStream) {
+        try {
+          const streamPromise = wasmApi.compileStreaming(Promise.resolve(response));
+          const mod = await raceAbort(streamPromise, activeSignal);
+          response = null;
+          this._streamingCompiles += 1;
+          const bytesLoaded = declaredBytes !== null ? declaredBytes : 0;
+          return {
+            module: mod,
+            url,
+            streaming: true,
+            bytesLoaded,
+            wireBytesReleased: 0,
+            durationMs: this._elapsedSince(started),
+          };
+        } catch (streamErr) {
+          if (activeSignal.aborted || isAbortError(streamErr)) {
+            response = null;
+            throw streamErr;
+          }
+          // If body was already consumed by compileStreaming, re-throw; otherwise fall back to arrayBuffer().
+          if (response && response.bodyUsed) {
+            response = null;
+            throw streamErr;
+          }
+        }
+      }
+
+      const arrayBufferPromise = response.arrayBuffer();
+      response = null;
+      let wireBytes = await raceAbort(arrayBufferPromise, activeSignal);
+      throwIfAborted(activeSignal);
+      const byteLength = wireBytes && typeof wireBytes.byteLength === 'number' ? wireBytes.byteLength : 0;
+      let mod;
+      try {
+        const compilePromise = wasmApi.compile(wireBytes);
+        wireBytes = null;
+        mod = await raceAbort(compilePromise, activeSignal);
+      } finally {
+        wireBytes = null;
+        if (byteLength > 0) {
+          this._wireBytesReleased += byteLength;
+          this._droppedWasmBuffers += 1;
+          if (run) run.recordWireBytesReleased(byteLength, 1);
+        }
+      }
+      this._fallbackCompiles += 1;
+      return {
+        module: mod,
+        url,
+        streaming: false,
+        bytesLoaded: byteLength,
+        wireBytesReleased: byteLength,
+        durationMs: this._elapsedSince(started),
+      };
+    } finally {
+      scope.release();
     }
-    this._fallbackCompiles += 1;
-    return {
-      module: mod,
-      url,
-      streaming: false,
-      bytesLoaded: byteLength,
-      wireBytesReleased: byteLength,
-      durationMs: this._elapsedSince(started),
-    };
   }
 
   /**
@@ -3374,10 +3445,11 @@
         : validateWithHead !== undefined
           ? Boolean(validateWithHead)
           : this.opfsValidateWithHead;
+    const scope = this._beginAbortScope(signal);
     try {
       const result = await this._preloadGuestImageCore(url, {
         onProgress,
-        signal,
+        signal: scope.signal,
         verifyChecksums,
         chunkSize: transfer.chunkSize,
         concurrency: transfer.concurrency,
@@ -3408,8 +3480,10 @@
         result.handoffSealed ? 0 : result.totalBytes,
       );
     } catch (err) {
-      this._finishTelemetryError(run, err, signal);
+      this._finishTelemetryError(run, err, scope.signal);
       throw err;
+    } finally {
+      scope.release();
     }
   }
 
@@ -3446,7 +3520,7 @@
     const bytes = extractCachedBytes(raw);
     if (!bytes || bytes.byteLength === 0) return null;
     try {
-      const parsed = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+      const parsed = JSON.parse(utf8Decoder.decode(bytes));
       if (!isPlainObject(parsed)) return null;
       return parsed;
     } catch {
@@ -3463,6 +3537,7 @@
       expectedBytes = null,
       expectedLastModified = null,
       countMiss = true,
+      outMetaStatus = null,
     } = {}
   ) {
     const store = this._opfsStore;
@@ -3484,6 +3559,9 @@
 
     const baseFp = buildPgimOpfsFingerprint(ctx.url, probeEtag, probeSize, this.opfsCacheVersion);
     const meta = await this._readOpfsMeta(baseFp.metaKey, ctx.signal, 'pgim-meta');
+    if (meta === null && outMetaStatus) {
+      outMetaStatus.missing = true;
+    }
 
     let candidateDataKey = null;
     let candidateEtag = probeEtag;
@@ -3685,7 +3763,7 @@
     } catch {
       return;
     }
-    let metaPayload = new TextEncoder().encode(
+    let metaPayload = utf8Encoder.encode(
       JSON.stringify({
         version: this.opfsCacheVersion,
         urlPath: fp.urlPath,
@@ -3797,7 +3875,7 @@
     } catch {
       return;
     }
-    let metaPayload = new TextEncoder().encode(
+    let metaPayload = utf8Encoder.encode(
       JSON.stringify({
         kind: 'manifest',
         version: this.opfsCacheVersion,
@@ -4024,11 +4102,17 @@
 
         if (meta !== null && needsConditionalGet) {
           const condHeaders = {};
-          if (metaEtag !== null) condHeaders['If-None-Match'] = metaEtag;
-          if (metaLastModified !== null) condHeaders['If-Modified-Since'] = metaLastModified;
+          let hasCondHeaders = false;
+          if (metaEtag !== null) {
+            condHeaders['If-None-Match'] = metaEtag;
+            hasCondHeaders = true;
+          }
+          if (metaLastModified !== null) {
+            condHeaders['If-Modified-Since'] = metaLastModified;
+            hasCondHeaders = true;
+          }
           const getCtx = { url, signal, emit: () => {}, requests: 0, run: telemetryRun, ownsTotalBytes: false };
-          const init =
-            Object.keys(condHeaders).length > 0 ? { method: 'GET', headers: condHeaders } : { method: 'GET' };
+          const init = hasCondHeaders ? { method: 'GET', headers: condHeaders } : { method: 'GET' };
           const condResp = await this._request(getCtx, init);
           requests += getCtx.requests;
           if (condResp.status === 304) {
@@ -4146,15 +4230,19 @@
 
     let probe = precomputedProbe;
     let loaded = null;
+    let opfsMetaMissing = false;
 
     // Optional cached-metadata fast path when HEAD validation is explicitly disabled.
     if (this._opfsStore && probe === null && !opfsValidateWithHead) {
+      const metaStatus = { missing: false };
       loaded = await this._tryLoadFromOpfsCache(ctx, null, {
         verifyChecksums,
         expectedEtag,
         expectedBytes,
         countMiss: false,
+        outMetaStatus: metaStatus,
       });
+      opfsMetaMissing = metaStatus.missing;
     }
 
     if (loaded === null) {
@@ -4163,12 +4251,16 @@
         probe = await this._probe(ctx);
       }
       if (this._opfsStore) {
-        loaded = await this._tryLoadFromOpfsCache(ctx, probe, {
-          verifyChecksums,
-          expectedEtag,
-          expectedBytes,
-          countMiss: true,
-        });
+        if (opfsMetaMissing) {
+          if (ctx.run) ctx.run.recordOpfsMiss();
+        } else {
+          loaded = await this._tryLoadFromOpfsCache(ctx, probe, {
+            verifyChecksums,
+            expectedEtag,
+            expectedBytes,
+            countMiss: true,
+          });
+        }
       }
     }
 
@@ -4346,10 +4438,11 @@
     validateManifestEndpointUrl(requestedUrl, 'program manifest URL');
     const transfer = this._resolveTransferConfig(opts || {});
     const run = this._startTelemetryRun();
+    const scope = this._beginAbortScope(opts && opts.signal);
     try {
       const result = await this._preloadProgramModulesCore(
         requestedUrl,
-        { ...(opts || {}), chunkSize: transfer.chunkSize, concurrency: transfer.concurrency },
+        { ...(opts || {}), signal: scope.signal, chunkSize: transfer.chunkSize, concurrency: transfer.concurrency },
         run
       );
       run.complete(result.totalBytes);
@@ -4372,8 +4465,10 @@
         unsealedBytes,
       );
     } catch (err) {
-      this._finishTelemetryError(run, err, opts && opts.signal);
+      this._finishTelemetryError(run, err, scope.signal);
       throw err;
+    } finally {
+      scope.release();
     }
   }
 
@@ -4598,37 +4693,38 @@
       while (probeFailure === null && nextProbe < moduleCount) {
         const idx = nextProbe;
         nextProbe += 1;
-        if (this._opfsStore && !effectiveValidateWithHead) {
-          const baseFp = buildPgimOpfsFingerprint(descriptors[idx].url, null, null, this.opfsCacheVersion);
-          const meta = await this._readOpfsMeta(baseFp.metaKey, probeController.signal, 'pgim-meta');
-          if (
-            meta &&
-            !meta._corrupt &&
-            meta.version === this.opfsCacheVersion &&
-            meta.urlPath === baseFp.urlPath &&
-            Number.isSafeInteger(meta.byteLength) &&
-            meta.byteLength >= PGIM_HEADER_BYTES &&
-            hasVerifiedOpfsProvenance(meta) &&
-            !isWeakEtag(meta.etag)
-          ) {
-            cachedSizes[idx] = meta.byteLength;
-            probes[idx] = null;
-            continue;
-          }
-        }
-        const pCtx = {
-          url: descriptors[idx].url,
-          signal: probeController.signal,
-          emit: () => {},
-          requests: 0,
-          run: telemetryRun,
-          ownsTotalBytes: false,
-        };
+        let pCtx = null;
         try {
+          if (this._opfsStore && !effectiveValidateWithHead) {
+            const baseFp = buildPgimOpfsFingerprint(descriptors[idx].url, null, null, this.opfsCacheVersion);
+            const meta = await this._readOpfsMeta(baseFp.metaKey, probeController.signal, 'pgim-meta');
+            if (
+              meta &&
+              !meta._corrupt &&
+              meta.version === this.opfsCacheVersion &&
+              meta.urlPath === baseFp.urlPath &&
+              Number.isSafeInteger(meta.byteLength) &&
+              meta.byteLength >= PGIM_HEADER_BYTES &&
+              hasVerifiedOpfsProvenance(meta) &&
+              !isWeakEtag(meta.etag)
+            ) {
+              cachedSizes[idx] = meta.byteLength;
+              probes[idx] = null;
+              continue;
+            }
+          }
+          pCtx = {
+            url: descriptors[idx].url,
+            signal: probeController.signal,
+            emit: () => {},
+            requests: 0,
+            run: telemetryRun,
+            ownsTotalBytes: false,
+          };
           probes[idx] = await this._probe(pCtx);
           totalRequests += pCtx.requests;
         } catch (err) {
-          totalRequests += pCtx.requests;
+          if (pCtx) totalRequests += pCtx.requests;
           if (probeFailure === null) {
             probeFailure = err;
             probeController.abort(err);
@@ -4882,8 +4978,10 @@
         streamThresholdBytes !== undefined ? streamThresholdBytes : this.streamThresholdBytes,
     });
     const run = this._startTelemetryRun();
+    const scope = this._beginAbortScope(signal);
+    const activeSignal = scope.signal;
     try {
-      throwIfAborted(signal);
+      throwIfAborted(activeSignal);
       const started = this._now();
       if (policy.skipFullPreload) {
         if (typeof onProgress === 'function') {
@@ -4917,7 +5015,7 @@
         };
       }
       const emit = makeEmitter(onProgress);
-      const fetched = await this._fetchAsset(url, 'WGPK shader pack', signal, emit, run, true, {
+      const fetched = await this._fetchAsset(url, 'WGPK shader pack', activeSignal, emit, run, true, {
         allowParallelRange: true,
         chunkSize: transfer.chunkSize,
         concurrency: transfer.concurrency,
@@ -4984,8 +5082,10 @@
         tightBytes.byteLength,
       );
     } catch (err) {
-      this._finishTelemetryError(run, err, signal);
+      this._finishTelemetryError(run, err, activeSignal);
       throw err;
+    } finally {
+      scope.release();
     }
   }
 
@@ -5000,11 +5100,13 @@
       throw new TypeError('reflection manifest url must be a non-empty string');
     }
     const run = this._startTelemetryRun();
+    const scope = this._beginAbortScope(signal);
+    const activeSignal = scope.signal;
     try {
-      throwIfAborted(signal);
+      throwIfAborted(activeSignal);
       const started = this._now();
       const emit = makeEmitter(onProgress);
-      const fetched = await this._fetchAsset(url, 'reflection manifest', signal, emit, run, true, {
+      const fetched = await this._fetchAsset(url, 'reflection manifest', activeSignal, emit, run, true, {
         allowParallelRange: false,
       });
       const bytes = fetched.bytes;
@@ -5027,8 +5129,10 @@
         abortedCount: stats.abortedCount,
       };
     } catch (err) {
-      this._finishTelemetryError(run, err, signal);
+      this._finishTelemetryError(run, err, activeSignal);
       throw err;
+    } finally {
+      scope.release();
     }
   }
 
@@ -5079,12 +5183,14 @@
           ? Boolean(validateWithHead)
           : this.opfsValidateWithHead;
     const run = this._startTelemetryRun();
+    const scope = this._beginAbortScope(signal);
+    const outerSignal = scope.signal;
     try {
-      throwIfAborted(signal);
+      throwIfAborted(outerSignal);
       const started = this._now();
       const timingMs = { pgim: null, shaderPack: null, reflection: null, total: 0 };
       let shaderPackSkipInfo = null;
-      const { controller, unlink } = linkSignal(signal);
+      const { controller, unlink } = linkSignal(outerSignal);
       const inner = controller.signal;
       const timed = async (key, fn) => {
         const t0 = this._now();
@@ -5222,7 +5328,7 @@
           )
         );
       } catch (err) {
-        throwIfAborted(signal);
+        throwIfAborted(outerSignal);
         throw err;
       } finally {
         unlink();
@@ -5344,8 +5450,10 @@
         (image.handoffSealed ? 0 : image.bytesLoaded) + (shaderPackBytes ? shaderPackBytes.byteLength : 0),
       );
     } catch (err) {
-      this._finishTelemetryError(run, err, signal);
+      this._finishTelemetryError(run, err, outerSignal);
       throw err;
+    } finally {
+      scope.release();
     }
   }
 
@@ -5436,7 +5544,7 @@
       const ranges = headerValue(response, 'accept-ranges');
       let acceptRanges = null;
       if (ranges !== null) {
-        if (/\bbytes\b/i.test(ranges)) acceptRanges = true;
+        if (ACCEPT_RANGES_BYTES_RE.test(ranges)) acceptRanges = true;
         else if (ranges.trim().toLowerCase() === 'none') acceptRanges = false;
       }
       const etag = normalizeEtag(headerValue(response, 'etag'));
@@ -5466,7 +5574,7 @@
       const ranges = headerValue(response, 'accept-ranges');
       let acceptRanges = null;
       if (ranges !== null) {
-        if (/\bbytes\b/i.test(ranges)) acceptRanges = true;
+        if (ACCEPT_RANGES_BYTES_RE.test(ranges)) acceptRanges = true;
         else if (ranges.trim().toLowerCase() === 'none') acceptRanges = false;
       }
       return { totalBytes, acceptRanges };
@@ -5475,13 +5583,16 @@
     /**
      * Lightweight HEAD probe returning the shader pack byte length (or null if unavailable).
      * Never throws on 404/405/network errors; propagates AbortSignal cancellation.
+     * Caches a one-shot probe result so an immediate `_fetchAsset` for the same URL avoids
+     * issuing a redundant second HEAD request.
      */
     async probeShaderPackSize(url, { signal } = {}) {
       if (typeof url !== 'string' || url.length === 0) return null;
       throwIfAborted(signal);
+      const scope = this._beginAbortScope(signal);
       const ctx = {
         url,
-        signal: signal || null,
+        signal: scope.signal,
         emit: () => {},
         requests: 0,
         run: null,
@@ -5492,12 +5603,21 @@
       };
       try {
         const probe = await this._probeAsset(ctx, 'WGPK shader pack');
+        if (probe && (probe.totalBytes !== null || probe.acceptRanges !== null)) {
+          this._lastAssetProbe = {
+            url,
+            totalBytes: probe.totalBytes,
+            acceptRanges: probe.acceptRanges,
+          };
+        }
         return probe && typeof probe.totalBytes === 'number' && Number.isSafeInteger(probe.totalBytes)
           ? probe.totalBytes
           : null;
       } catch (err) {
-        if ((signal && signal.aborted) || isAbortError(err)) throw err;
+        if (scope.signal.aborted || isAbortError(err)) throw err;
         return null;
+      } finally {
+        scope.release();
       }
     }
 
@@ -6412,7 +6532,13 @@
       const hasMaxPreloadBytes = Number.isSafeInteger(maxPreloadBytes) && maxPreloadBytes > 0;
       const shouldProbe = (allowParallelRange && concurrency > 1) || hasMaxPreloadBytes;
       if (shouldProbe) {
-        const probe = await this._probeAsset(ctx, what);
+        let probe;
+        if (this._lastAssetProbe && this._lastAssetProbe.url === url) {
+          probe = this._lastAssetProbe;
+          this._lastAssetProbe = null;
+        } else {
+          probe = await this._probeAsset(ctx, what);
+        }
         if (hasMaxPreloadBytes && probe.totalBytes !== null && probe.totalBytes >= maxPreloadBytes) {
           return {
             bytes: null,

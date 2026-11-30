@@ -19,6 +19,43 @@ import {
   toSafeNonNegativeInt,
 } from './config_and_urls.js';
 
+function extractPerfMemory(perf) {
+  if (!perf || typeof perf !== 'object') {
+    return null;
+  }
+  try {
+    const mem = perf.memory;
+    if (mem && typeof mem === 'object') {
+      const used = sanitizeNonNegativeFiniteNumber(mem.usedJSHeapSize);
+      const total = sanitizeNonNegativeFiniteNumber(mem.totalJSHeapSize);
+      const limit = sanitizeNonNegativeFiniteNumber(mem.jsHeapSizeLimit);
+      if (used !== null || total !== null || limit !== null) {
+        return { usedJSHeapSize: used, totalJSHeapSize: total, jsHeapSizeLimit: limit };
+      }
+    }
+  } catch {
+    // Ignore restricted performance.memory getters.
+  }
+  return null;
+}
+
+function sanitizeStageDurationsMap(rawDurations) {
+  const stageDurations = {};
+  if (rawDurations && typeof rawDurations === 'object') {
+    for (const rawKey in rawDurations) {
+      if (!Object.prototype.hasOwnProperty.call(rawDurations, rawKey)) {
+        continue;
+      }
+      const key = sanitizeDiagnosticText(rawKey, 64);
+      const val = sanitizeNonNegativeFiniteNumber(rawDurations[rawKey]);
+      if (key && val !== null) {
+        stageDurations[key] = val;
+      }
+    }
+  }
+  return Object.freeze(stageDurations);
+}
+
 /**
  * Creates the diagnostics snapshots, boot telemetry, CrashReporter sync, and
  * global diagnostic hook controller for a `bootstrapPlayGta6App` instance.
@@ -39,32 +76,40 @@ export function createDiagnosticsSnapshotsController({
   state,
   actions,
 }) {
-  function readRawPerformanceMemory() {
-    const perfCandidates = [
-      options.performanceObj,
-      windowObj && typeof windowObj === 'object' ? windowObj.performance : null,
-      typeof performance !== 'undefined' ? performance : null,
-    ];
-    for (let i = 0; i < perfCandidates.length; i += 1) {
-      const perf = perfCandidates[i];
-      if (!perf || typeof perf !== 'object') {
-        continue;
-      }
+  function readTracerSummarySafe() {
+    if (bootTracer && typeof bootTracer.getSummary === 'function') {
       try {
-        const mem = perf.memory;
-        if (mem && typeof mem === 'object') {
-          const used = sanitizeNonNegativeFiniteNumber(mem.usedJSHeapSize);
-          const total = sanitizeNonNegativeFiniteNumber(mem.totalJSHeapSize);
-          const limit = sanitizeNonNegativeFiniteNumber(mem.jsHeapSizeLimit);
-          if (used !== null || total !== null || limit !== null) {
-            return { usedJSHeapSize: used, totalJSHeapSize: total, jsHeapSizeLimit: limit };
-          }
+        const summary = bootTracer.getSummary();
+        if (summary && typeof summary === 'object') {
+          return summary;
         }
       } catch {
-        // Ignore restricted performance.memory getters.
+        // Ignore tracer errors.
       }
     }
     return null;
+  }
+
+  function readPerfSnapshotSafe() {
+    if (perfMonitor && typeof perfMonitor.getSnapshot === 'function') {
+      try {
+        const snap = perfMonitor.getSnapshot();
+        if (snap && typeof snap === 'object') {
+          return snap;
+        }
+      } catch {
+        // Ignore PerfMonitor snapshot errors.
+      }
+    }
+    return null;
+  }
+
+  function readRawPerformanceMemory() {
+    return (
+      extractPerfMemory(options.performanceObj) ||
+      extractPerfMemory(windowObj && typeof windowObj === 'object' ? windowObj.performance : null) ||
+      extractPerfMemory(typeof performance !== 'undefined' ? performance : null)
+    );
   }
 
   function sampleJsHeapMemory() {
@@ -120,16 +165,10 @@ export function createDiagnosticsSnapshotsController({
     return 'idle';
   }
 
-  function resolveCurrentMilestone() {
-    if (bootTracer && typeof bootTracer.getSummary === 'function') {
-      try {
-        const summary = bootTracer.getSummary();
-        if (summary && typeof summary.stage === 'string' && summary.stage.length > 0) {
-          return sanitizeDiagnosticText(summary.stage, 64);
-        }
-      } catch {
-        // Ignore tracer errors.
-      }
+  function resolveCurrentMilestone(preReadSummary) {
+    const summary = preReadSummary !== undefined ? preReadSummary : readTracerSummarySafe();
+    if (summary && typeof summary.stage === 'string' && summary.stage.length > 0) {
+      return sanitizeDiagnosticText(summary.stage, 64);
     }
     return 'NOT_STARTED';
   }
@@ -148,12 +187,17 @@ export function createDiagnosticsSnapshotsController({
     return 0;
   }
 
-  function resolveFramesPresented() {
+  function resolveFramesPresented(preReadPerfSnap) {
     let frames = state.wgpuFramesPresented;
     if (state.activeSmokeRunner && Number.isFinite(state.activeSmokeRunner.frameIndex)) {
       frames = Math.max(frames, Math.max(0, Math.floor(state.activeSmokeRunner.frameIndex)));
     }
-    if (perfMonitor && typeof perfMonitor.getTotalFrames === 'function') {
+    if (preReadPerfSnap !== undefined) {
+      const total = preReadPerfSnap && preReadPerfSnap.frames && preReadPerfSnap.frames.totalFrames;
+      if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+        frames = Math.max(frames, Math.floor(total));
+      }
+    } else if (perfMonitor && typeof perfMonitor.getTotalFrames === 'function') {
       try {
         const total = perfMonitor.getTotalFrames();
         if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
@@ -163,14 +207,10 @@ export function createDiagnosticsSnapshotsController({
         // Ignore PerfMonitor errors.
       }
     } else if (perfMonitor && typeof perfMonitor.getSnapshot === 'function') {
-      try {
-        const snap = perfMonitor.getSnapshot();
-        const total = snap && snap.frames && snap.frames.totalFrames;
-        if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
-          frames = Math.max(frames, Math.floor(total));
-        }
-      } catch {
-        // Ignore PerfMonitor errors.
+      const snap = readPerfSnapshotSafe();
+      const total = snap && snap.frames && snap.frames.totalFrames;
+      if (typeof total === 'number' && Number.isFinite(total) && total > 0) {
+        frames = Math.max(frames, Math.floor(total));
       }
     }
     return frames;
@@ -213,42 +253,34 @@ export function createDiagnosticsSnapshotsController({
       : null;
   }
 
-  function resolveTracerVisibleTiming() {
+  function resolveTracerVisibleTiming(preReadSummary) {
     let gpuAdapter = state.gpuTelemetry.gpuAdapter;
     let firstVisibleFrameMs = state.gpuTelemetry.firstVisibleFrameMs;
     let blackLoadingMs = state.gpuTelemetry.blackLoadingMs;
-    if (
-      (gpuAdapter === null || firstVisibleFrameMs === null || blackLoadingMs === null) &&
-      bootTracer &&
-      typeof bootTracer.getSummary === 'function'
-    ) {
-      try {
-        const summary = bootTracer.getSummary();
-        if (summary && typeof summary === 'object') {
-          if (
-            gpuAdapter === null &&
-            typeof summary.gpuAdapter === 'string' &&
-            summary.gpuAdapter
-          ) {
-            gpuAdapter = summary.gpuAdapter;
-          }
-          if (
-            firstVisibleFrameMs === null &&
-            typeof summary.firstVisibleFrameMs === 'number' &&
-            Number.isFinite(summary.firstVisibleFrameMs)
-          ) {
-            firstVisibleFrameMs = summary.firstVisibleFrameMs;
-          }
-          if (
-            blackLoadingMs === null &&
-            typeof summary.blackLoadingMs === 'number' &&
-            Number.isFinite(summary.blackLoadingMs)
-          ) {
-            blackLoadingMs = summary.blackLoadingMs;
-          }
+    if (gpuAdapter === null || firstVisibleFrameMs === null || blackLoadingMs === null) {
+      const summary = preReadSummary !== undefined ? preReadSummary : readTracerSummarySafe();
+      if (summary) {
+        if (
+          gpuAdapter === null &&
+          typeof summary.gpuAdapter === 'string' &&
+          summary.gpuAdapter
+        ) {
+          gpuAdapter = summary.gpuAdapter;
         }
-      } catch {
-        // Ignore tracer errors.
+        if (
+          firstVisibleFrameMs === null &&
+          typeof summary.firstVisibleFrameMs === 'number' &&
+          Number.isFinite(summary.firstVisibleFrameMs)
+        ) {
+          firstVisibleFrameMs = summary.firstVisibleFrameMs;
+        }
+        if (
+          blackLoadingMs === null &&
+          typeof summary.blackLoadingMs === 'number' &&
+          Number.isFinite(summary.blackLoadingMs)
+        ) {
+          blackLoadingMs = summary.blackLoadingMs;
+        }
       }
     }
     return { gpuAdapter, firstVisibleFrameMs, blackLoadingMs };
@@ -264,44 +296,38 @@ export function createDiagnosticsSnapshotsController({
     };
   }
 
-  function resolvePerfTelemetrySnapshot() {
+  function resolvePerfTelemetrySnapshot(preReadPerfSnap) {
     const perfTelemetry = state.perfTelemetry;
     let fps30ComplianceRate = perfTelemetry.fps30ComplianceRate;
     let dominantBottleneck = perfTelemetry.dominantBottleneck;
     let targetFps = DEFAULT_TARGET_FPS;
     let budgetMs = DEFAULT_FRAME_BUDGET_MS;
 
-    if (perfMonitor && typeof perfMonitor.getSnapshot === 'function') {
-      try {
-        const snap = perfMonitor.getSnapshot();
-        if (snap && typeof snap === 'object') {
-          if (
-            typeof snap.targetFps === 'number' &&
-            Number.isFinite(snap.targetFps) &&
-            snap.targetFps > 0
-          ) {
-            targetFps = snap.targetFps;
-          }
-          if (
-            typeof snap.budgetMs === 'number' &&
-            Number.isFinite(snap.budgetMs) &&
-            snap.budgetMs > 0
-          ) {
-            budgetMs = snap.budgetMs;
-          }
-          const within = sanitizeNonNegativeFiniteNumber(snap.framesWithin30FpsBudget) ?? 0;
-          const over = sanitizeNonNegativeFiniteNumber(snap.framesOver30FpsBudget) ?? 0;
-          if (within + over > 0) {
-            if (fps30ComplianceRate === null) {
-              fps30ComplianceRate = sanitizeUnitInterval(snap.fps30ComplianceRate);
-            }
-            if (dominantBottleneck === null) {
-              dominantBottleneck = normalizeDominantBottleneck(snap.dominantBottleneck);
-            }
-          }
+    const snap = preReadPerfSnap !== undefined ? preReadPerfSnap : readPerfSnapshotSafe();
+    if (snap) {
+      if (
+        typeof snap.targetFps === 'number' &&
+        Number.isFinite(snap.targetFps) &&
+        snap.targetFps > 0
+      ) {
+        targetFps = snap.targetFps;
+      }
+      if (
+        typeof snap.budgetMs === 'number' &&
+        Number.isFinite(snap.budgetMs) &&
+        snap.budgetMs > 0
+      ) {
+        budgetMs = snap.budgetMs;
+      }
+      const within = sanitizeNonNegativeFiniteNumber(snap.framesWithin30FpsBudget) ?? 0;
+      const over = sanitizeNonNegativeFiniteNumber(snap.framesOver30FpsBudget) ?? 0;
+      if (within + over > 0) {
+        if (fps30ComplianceRate === null) {
+          fps30ComplianceRate = sanitizeUnitInterval(snap.fps30ComplianceRate);
         }
-      } catch {
-        // Ignore PerfMonitor snapshot errors.
+        if (dominantBottleneck === null) {
+          dominantBottleneck = normalizeDominantBottleneck(snap.dominantBottleneck);
+        }
       }
     }
 
@@ -514,17 +540,7 @@ export function createDiagnosticsSnapshotsController({
       orchStats && orchStats.preloadStats && typeof orchStats.preloadStats === 'object'
         ? orchStats.preloadStats
         : {};
-    const stageDurations = {};
-    if (orchStats && orchStats.stageDurationsMs && typeof orchStats.stageDurationsMs === 'object') {
-      const keys = Object.keys(orchStats.stageDurationsMs);
-      for (let i = 0; i < keys.length; i += 1) {
-        const key = sanitizeDiagnosticText(keys[i], 64);
-        const val = sanitizeNonNegativeFiniteNumber(orchStats.stageDurationsMs[keys[i]]);
-        if (key && val !== null) {
-          stageDurations[key] = val;
-        }
-      }
-    }
+    const stageDurations = sanitizeStageDurationsMap(orchStats && orchStats.stageDurationsMs);
     return Object.freeze({
       parallelPreload:
         orchStats && typeof orchStats.parallelPreload === 'boolean'
@@ -555,7 +571,7 @@ export function createDiagnosticsSnapshotsController({
         0
       ),
       totalBootMs: sanitizeNonNegativeFiniteNumber(orchStats && orchStats.totalBootMs) ?? 0,
-      stageDurationsMs: Object.freeze(stageDurations),
+      stageDurationsMs: stageDurations,
       opfsHits: toSafeNonNegativeInt(preloaderStats && preloaderStats.opfsHits, 0),
       opfsMisses: toSafeNonNegativeInt(preloaderStats && preloaderStats.opfsMisses, 0),
       opfsWrites: toSafeNonNegativeInt(preloaderStats && preloaderStats.opfsWrites, 0),
@@ -586,17 +602,7 @@ export function createDiagnosticsSnapshotsController({
     if (!raw || typeof raw !== 'object') {
       return null;
     }
-    const stageDurations = {};
-    if (raw.stageDurationsMs && typeof raw.stageDurationsMs === 'object') {
-      const keys = Object.keys(raw.stageDurationsMs);
-      for (let i = 0; i < keys.length; i += 1) {
-        const key = sanitizeDiagnosticText(keys[i], 64);
-        const val = sanitizeNonNegativeFiniteNumber(raw.stageDurationsMs[keys[i]]);
-        if (key && val !== null) {
-          stageDurations[key] = val;
-        }
-      }
-    }
+    const stageDurations = sanitizeStageDurationsMap(raw.stageDurationsMs);
     return Object.freeze({
       phase:
         typeof raw.phase === 'string' && raw.phase.length > 0
@@ -613,22 +619,25 @@ export function createDiagnosticsSnapshotsController({
       visible: Boolean(raw.visible),
       dismissed: Boolean(raw.dismissed),
       totalSplashMs: sanitizeNonNegativeFiniteNumber(raw.totalSplashMs) ?? 0,
-      stageDurationsMs: Object.freeze(stageDurations),
+      stageDurationsMs: stageDurations,
     });
   }
 
-  function buildCrashReporterGpuTelemetryPayload() {
+  function buildCrashReporterGpuTelemetryPayload(precomputed = null) {
     const gpuTelemetry = state.gpuTelemetry;
-    const effectivePresentCount = Math.max(gpuTelemetry.presentCount, resolveFramesPresented());
-    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } = resolveTracerVisibleTiming();
-    let perfSnap = null;
-    if (perfMonitor && typeof perfMonitor.getSnapshot === 'function') {
-      try {
-        perfSnap = perfMonitor.getSnapshot();
-      } catch {
-        perfSnap = null;
-      }
-    }
+    const perfSnap =
+      precomputed && precomputed.perfSnap !== undefined
+        ? precomputed.perfSnap
+        : readPerfSnapshotSafe();
+    const framesPresented =
+      precomputed && precomputed.framesPresented !== undefined
+        ? precomputed.framesPresented
+        : resolveFramesPresented(perfSnap);
+    const effectivePresentCount = Math.max(gpuTelemetry.presentCount, framesPresented);
+    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } =
+      precomputed && precomputed.visibleTiming !== undefined
+        ? precomputed.visibleTiming
+        : resolveTracerVisibleTiming(precomputed ? precomputed.tracerSummary : undefined);
 
     const latestPanelFrameStats = state.latestPanelFrameStats;
     const totalDrawCalls =
@@ -743,7 +752,10 @@ export function createDiagnosticsSnapshotsController({
       return;
     }
     const gpuTelemetry = state.gpuTelemetry;
-    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } = resolveTracerVisibleTiming();
+    const tracerSummary = readTracerSummarySafe();
+    const perfSnap = readPerfSnapshotSafe();
+    const visibleTiming = resolveTracerVisibleTiming(tracerSummary);
+    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } = visibleTiming;
     if (gpuAdapter !== null && typeof crashReporter.setGpuAdapter === 'function') {
       try {
         crashReporter.setGpuAdapter(gpuAdapter);
@@ -753,41 +765,38 @@ export function createDiagnosticsSnapshotsController({
     }
 
     const currentBootMode = resolveCurrentBootMode();
-    if (
-      bootTracer &&
-      typeof bootTracer.getSummary === 'function' &&
-      typeof crashReporter.setBootSnapshot === 'function'
-    ) {
+    if (tracerSummary && typeof crashReporter.setBootSnapshot === 'function') {
       try {
-        const summary = bootTracer.getSummary();
         if (
-          summary &&
-          typeof summary === 'object' &&
-          (summary.milestonesReached > 0 ||
-            summary.trapCount > 0 ||
-            summary.gpuAdapter !== null ||
-            summary.firstVisibleFrameMs !== null ||
-            firstVisibleFrameMs !== null ||
-            currentBootMode !== 'idle')
+          tracerSummary.milestonesReached > 0 ||
+          tracerSummary.trapCount > 0 ||
+          tracerSummary.gpuAdapter !== null ||
+          tracerSummary.firstVisibleFrameMs !== null ||
+          firstVisibleFrameMs !== null ||
+          currentBootMode !== 'idle'
         ) {
-          crashReporter.setBootSnapshot({
-            ...summary,
+          const bootSnapPayload = {
+            ...tracerSummary,
             bootMode: currentBootMode,
-            ...(gpuAdapter !== null && !summary.gpuAdapter ? { gpuAdapter } : {}),
-            ...(firstVisibleFrameMs !== null && summary.firstVisibleFrameMs === null
-              ? { firstVisibleFrameMs }
-              : {}),
-            ...(blackLoadingMs !== null && summary.blackLoadingMs === null
-              ? { blackLoadingMs }
-              : {}),
-          });
+          };
+          if (gpuAdapter !== null && !tracerSummary.gpuAdapter) {
+            bootSnapPayload.gpuAdapter = gpuAdapter;
+          }
+          if (firstVisibleFrameMs !== null && tracerSummary.firstVisibleFrameMs === null) {
+            bootSnapPayload.firstVisibleFrameMs = firstVisibleFrameMs;
+          }
+          if (blackLoadingMs !== null && tracerSummary.blackLoadingMs === null) {
+            bootSnapPayload.blackLoadingMs = blackLoadingMs;
+          }
+          crashReporter.setBootSnapshot(bootSnapPayload);
         }
       } catch {
         // Ignore BootTracer summary errors.
       }
     }
 
-    const effectivePresentCount = Math.max(gpuTelemetry.presentCount, resolveFramesPresented());
+    const framesPresented = resolveFramesPresented(perfSnap);
+    const effectivePresentCount = Math.max(gpuTelemetry.presentCount, framesPresented);
     const hasLiveGpuActivity =
       effectivePresentCount > 0 ||
       gpuAdapter !== null ||
@@ -800,23 +809,24 @@ export function createDiagnosticsSnapshotsController({
       state.latestPanelMissingShaders !== undefined;
     if (hasLiveGpuActivity && typeof crashReporter.setGpuTelemetry === 'function') {
       try {
-        crashReporter.setGpuTelemetry(buildCrashReporterGpuTelemetryPayload());
+        crashReporter.setGpuTelemetry(
+          buildCrashReporterGpuTelemetryPayload({
+            tracerSummary,
+            perfSnap,
+            framesPresented,
+            visibleTiming,
+          })
+        );
       } catch {
         // Ignore CrashReporter GPU telemetry errors.
       }
     }
 
-    if (
-      perfMonitor &&
-      typeof perfMonitor.getSnapshot === 'function' &&
-      typeof crashReporter.setFrameBudget === 'function'
-    ) {
+    if (perfSnap && typeof crashReporter.setFrameBudget === 'function') {
       try {
-        const perfSnap = perfMonitor.getSnapshot();
         if (
-          perfSnap &&
-          ((perfSnap.frames && perfSnap.frames.totalFrames > 0) ||
-            state.perfTelemetry.fps30ComplianceRate !== null)
+          (perfSnap.frames && perfSnap.frames.totalFrames > 0) ||
+          state.perfTelemetry.fps30ComplianceRate !== null
         ) {
           crashReporter.setFrameBudget(perfSnap);
         }
@@ -880,22 +890,37 @@ export function createDiagnosticsSnapshotsController({
   function getDiagnosticsSnapshot() {
     const gpuTelemetry = state.gpuTelemetry;
     const sessionState = resolveSessionStateText();
-    const recentCopy = Object.freeze(
-      state.recentValidationErrors.map((entry) => Object.freeze({ ...entry }))
-    );
-    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } = resolveTracerVisibleTiming();
+    const recentLen = state.recentValidationErrors.length;
+    const recentArr = new Array(recentLen);
+    for (let i = 0; i < recentLen; i += 1) {
+      const entry = state.recentValidationErrors[i];
+      recentArr[i] =
+        entry && typeof entry === 'object' && Object.isFrozen(entry)
+          ? entry
+          : Object.freeze({ ...entry });
+    }
+    const recentCopy = Object.freeze(recentArr);
+    const tracerSummary = readTracerSummarySafe();
+    const perfSnap = readPerfSnapshotSafe();
+    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } =
+      resolveTracerVisibleTiming(tracerSummary);
     const {
       bootToStartScreenMs,
       bootToIntroVideoMs,
       bootToMainMenuMs,
       bootToInGameMs,
     } = resolveFastBootTimings();
-    const perf = resolvePerfTelemetrySnapshot();
+    const perf = resolvePerfTelemetrySnapshot(perfSnap);
     const audioRing = resolveAudioRingSnapshot();
     const phaseTelemetry = getPhaseTelemetry();
     const preloadTelemetry = resolvePreloadTelemetrySnapshot();
     const splashTelemetry = resolveSplashTelemetrySnapshot();
     const loadingAssets = actions.isSplashOverlayHolding();
+    const gpuMemorySnap = gpuTelemetry.gpuMemory
+      ? Object.isFrozen(gpuTelemetry.gpuMemory)
+        ? gpuTelemetry.gpuMemory
+        : Object.freeze({ ...gpuTelemetry.gpuMemory })
+      : null;
     return Object.freeze({
       bootMode: resolveCurrentBootMode(),
       sessionState,
@@ -904,11 +929,11 @@ export function createDiagnosticsSnapshotsController({
       phaseTelemetry,
       reclaimRuns: phaseTelemetry.reclaimRuns,
       reclaimFailures: phaseTelemetry.reclaimFailures,
-      milestone: resolveCurrentMilestone(),
+      milestone: resolveCurrentMilestone(tracerSummary),
       sideModuleCount: resolveSideModuleCount(),
       validationErrorCount: state.validationErrorCount,
       recentValidationErrors: recentCopy,
-      framesPresented: resolveFramesPresented(),
+      framesPresented: resolveFramesPresented(perfSnap),
       splashFramesPresented: state.splashFramesPresented,
       gpuAdapter,
       hasVisibleContent: Boolean(gpuTelemetry.hasVisibleContent),
@@ -938,7 +963,7 @@ export function createDiagnosticsSnapshotsController({
         typeof gpuTelemetry.hasSubgroups === 'boolean' ? gpuTelemetry.hasSubgroups : null,
       subgroupMinSize: gpuTelemetry.subgroupMinSize,
       subgroupMaxSize: gpuTelemetry.subgroupMaxSize,
-      gpuMemory: gpuTelemetry.gpuMemory ? Object.freeze({ ...gpuTelemetry.gpuMemory }) : null,
+      gpuMemory: gpuMemorySnap,
       renderStateStats:
         state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
           ? state.latestPanelRenderStateStats
@@ -983,23 +1008,34 @@ export function createDiagnosticsSnapshotsController({
     const audioTelemetry = state.audioTelemetry;
     const loaderTelemetry = state.loaderTelemetry;
     const sessionState = resolveSessionStateText();
-    const effectivePresentCount = Math.max(gpuTelemetry.presentCount, resolveFramesPresented());
+    const tracerSummary = readTracerSummarySafe();
+    const perfSnap = readPerfSnapshotSafe();
+    const effectivePresentCount = Math.max(
+      gpuTelemetry.presentCount,
+      resolveFramesPresented(perfSnap)
+    );
     const effectiveAudioOutputState = audioTelemetry.hasReceivedStats
       ? audioTelemetry.outputState
       : normalizeAudioOutputState(audioEngine && audioEngine.state);
-    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } = resolveTracerVisibleTiming();
+    const { gpuAdapter, firstVisibleFrameMs, blackLoadingMs } =
+      resolveTracerVisibleTiming(tracerSummary);
     const {
       bootToStartScreenMs,
       bootToIntroVideoMs,
       bootToMainMenuMs,
       bootToInGameMs,
     } = resolveFastBootTimings();
-    const perf = resolvePerfTelemetrySnapshot();
+    const perf = resolvePerfTelemetrySnapshot(perfSnap);
     const audioRing = resolveAudioRingSnapshot();
     const phaseTelemetry = getPhaseTelemetry();
     const preloadTelemetry = resolvePreloadTelemetrySnapshot();
     const splashTelemetry = resolveSplashTelemetrySnapshot();
     const loadingAssets = actions.isSplashOverlayHolding();
+    const gpuMemorySnap = gpuTelemetry.gpuMemory
+      ? Object.isFrozen(gpuTelemetry.gpuMemory)
+        ? gpuTelemetry.gpuMemory
+        : Object.freeze({ ...gpuTelemetry.gpuMemory })
+      : null;
 
     const gpu = Object.freeze({
       realPackDrawCount: toSafeNonNegativeInt(gpuTelemetry.realPackDrawCount, 0),
@@ -1039,7 +1075,7 @@ export function createDiagnosticsSnapshotsController({
         typeof gpuTelemetry.hasSubgroups === 'boolean' ? gpuTelemetry.hasSubgroups : null,
       subgroupMinSize: gpuTelemetry.subgroupMinSize,
       subgroupMaxSize: gpuTelemetry.subgroupMaxSize,
-      gpuMemory: gpuTelemetry.gpuMemory ? Object.freeze({ ...gpuTelemetry.gpuMemory }) : null,
+      gpuMemory: gpuMemorySnap,
       renderStateStats:
         state.latestPanelRenderStateStats && typeof state.latestPanelRenderStateStats === 'object'
           ? state.latestPanelRenderStateStats
@@ -1088,7 +1124,7 @@ export function createDiagnosticsSnapshotsController({
       phaseTelemetry,
       reclaimRuns: phaseTelemetry.reclaimRuns,
       reclaimFailures: phaseTelemetry.reclaimFailures,
-      milestone: resolveCurrentMilestone(),
+      milestone: resolveCurrentMilestone(tracerSummary),
       destroyed: Boolean(state.destroyed),
       dumpPipelines: Boolean(state.activeDumpConfig && state.activeDumpConfig.dumpPipelines),
       allowDumpWrites: Boolean(state.activeDumpConfig && state.activeDumpConfig.allowDumpWrites),

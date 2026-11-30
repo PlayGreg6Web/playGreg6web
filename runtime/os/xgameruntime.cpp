@@ -238,11 +238,9 @@ HResult XTaskQueueSubmitCallback(XTaskQueueHandle queue,
         return E_ABORT_HR;
     }
 
-    auto wrapper = [callback, callback_context](bool canceled) {
-        callback(callback_context, canceled);
-    };
-    const bool submitted = index == 0 ? target->submit_work_cancellable(std::move(wrapper))
-                                      : target->submit_completion_cancellable(std::move(wrapper));
+    const bool submitted =
+        index == 0 ? target->submit_work_raw(callback, callback_context, true)
+                   : target->submit_completion_raw(callback, callback_context, true);
     return submitted ? S_OK_HR : E_ABORT_HR;
 }
 

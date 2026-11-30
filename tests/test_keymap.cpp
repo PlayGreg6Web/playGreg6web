@@ -201,6 +201,24 @@ int main() {
         CHECK(parse("", m, e) && e.empty());
         CHECK(parse("\r\n[keys]\r\nW = a\r\n", m, e));  // CRLF files
         CHECK(eval(m, {'W'}).buttons == button::kGamepadA);
+
+        // Sorted binary-search LUT boundary coverage (first/last named keys & targets, F1/F12,
+        // Numpad0/9, digits, invalid F0/F01/oversized names).
+        CHECK(parse("[keys]\nAlt = a\nUp = y\nF1 = b\nF12 = x\nNumpad0 = lb\nNumpad9 = rb\n0 = view\n9 = menu\n"
+                    "[hotkeys]\nscreenshot = Ctrl+F12\n", m, e));
+        CHECK(eval(m, {0x12}).buttons == button::kGamepadA);
+        CHECK(eval(m, {0x26}).buttons == button::kGamepadY);
+        CHECK(eval(m, {0x70}).buttons == button::kGamepadB);
+        CHECK(eval(m, {0x7B}).buttons == button::kGamepadX);
+        CHECK(eval(m, {0x60}).buttons == button::kLeftBumper);
+        CHECK(eval(m, {0x69}).buttons == button::kRightBumper);
+        CHECK(eval(m, {'0'}).buttons == button::kView);
+        CHECK(eval(m, {'9'}).buttons == button::kMenu);
+        CHECK(!parse("[keys]\nF0 = a\n", m, e));
+        CHECK(!parse("[keys]\nF01 = a\n", m, e));
+        CHECK(!parse("[keys]\nNumpad10 = a\n", m, e));
+        CHECK(!parse("[keys]\nAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA = a\n", m, e));
+        CHECK(!parse("[keys]\nW = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n", m, e));
     }
 
     if (g_failures == 0) std::printf("test_keymap: all tests passed\n");

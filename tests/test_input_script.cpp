@@ -573,6 +573,62 @@ void test_hardening_and_builtin_presets() {
     }
 }
 
+void test_string_view_parser_edge_cases_and_large_v2_script() {
+    std::vector<InputScriptEvent> ev;
+    std::string error;
+
+    // 1. CRLF, tabs, comments, hex (0x) and octal (010) button masks, and mixed durations.
+    const std::string script =
+        "# comment line\r\n"
+        "\t  100\t0x10\t250  # hex buttons\r\n"
+        "50 010 200\r\n"
+        "wait draws_per_frame==33|50 for 1.5s timeout 500ms\r\n"
+        "state 42 0x1 -0.5 0.75 0.0 -1.0 0.25 1.0 # recorded frame\r\n";
+    CHECK(parse_input_script(script, ev, error));
+    CHECK(error.empty());
+    CHECK(ev.size() == 4);
+    if (ev.size() == 4) {
+        // First two presses sorted by time_ms (50 before 100).
+        CHECK(ev[0].kind == InputStepKind::Press && ev[0].time_ms == 50 && ev[0].buttons == 8u && ev[0].hold_ms == 200);
+        CHECK(ev[1].kind == InputStepKind::Press && ev[1].time_ms == 100 && ev[1].buttons == 16u && ev[1].hold_ms == 250);
+        CHECK(ev[2].kind == InputStepKind::Wait && ev[2].for_ms == 1500 && ev[2].timeout_ms == 500 &&
+              ev[2].cond.values.size() == 2 && ev[2].cond.values[0] == 33 && ev[2].cond.values[1] == 50);
+        CHECK(ev[3].kind == InputStepKind::State && ev[3].present == 42 && ev[3].buttons == 1u &&
+              ev[3].left_stick_x == -0.5f && ev[3].left_stick_y == 0.75f && ev[3].right_stick_y == -1.0f &&
+              ev[3].left_trigger == 0.25f && ev[3].right_trigger == 1.0f);
+    }
+
+    // 2. Malformed inputs rejected with line-numbered errors (overflow, negative, NaN, trailing).
+    const char* bad_scripts[] = {
+        "-10 A 200\n",
+        "18446744073709551616 A 200\n",
+        "100 A 0\n",
+        "100 A 200 extra\n",
+        "state 1 0x1 nan 0 0 0 0 0\n",
+        "state 1 0x1 inf 0 0 0 0 0\n",
+        "state 1 0x1 0 0 0 0 0 0 extra\n",
+        "wait presents>=1 bogus 10ms\n",
+    };
+    for (const char* bad : bad_scripts) {
+        error.clear();
+        CHECK(!parse_input_script(bad, ev, error));
+        CHECK(error.find("line 1:") != std::string::npos);
+    }
+
+    // 3. Large 2,000-line recorded v2 state script parses cleanly and replays accurately.
+    std::string large;
+    large.reserve(128 * 1024);
+    large += "# playgta6-input-script v2\n";
+    for (uint32_t i = 0; i < 2000; ++i) {
+        char row[96];
+        std::snprintf(row, sizeof(row), "state %u 0x%x 0.0 0.0 0.0 0.0 0.0 0.0\n", i, (i & 1u) ? 0x10u : 0u);
+        large += row;
+    }
+    CHECK(parse_input_script(large, ev, error));
+    CHECK(ev.size() == 2000);
+    CHECK(ev.front().present == 0 && ev.back().present == 1999 && ev.back().buttons == 0x10u);
+}
+
 // --input-script together with --host-input: the script drives until it finishes or the first real
 // host key/pad event, then host input takes over for good (InputHandover).
 void test_script_to_host_handover() {
@@ -688,6 +744,7 @@ int main() {
     test_short_press_survives_a_slow_frame();
     test_record_replay_round_trip();
     test_hardening_and_builtin_presets();
+    test_string_view_parser_edge_cases_and_large_v2_script();
     test_script_to_host_handover();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_input_script: %d failure(s)\n", g_failures);

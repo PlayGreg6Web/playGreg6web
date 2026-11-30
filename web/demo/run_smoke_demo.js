@@ -222,25 +222,82 @@ export function computeFrameBudgetSummary(frameDeltasMs, options = {}) {
       ? DEFAULT_TARGET_FPS
       : round3(1000 / effectiveBudgetMs);
 
-  const validDeltas = [];
+  let sortedDeltas = null;
+  let sampleCount = 0;
+  let sumMs = 0;
+  let framesWithinBudget = 0;
+  let framesOverBudget = 0;
+
   if (frameDeltasMs !== null && frameDeltasMs !== undefined && typeof frameDeltasMs !== 'string') {
-    if (Array.isArray(frameDeltasMs) || ArrayBuffer.isView(frameDeltasMs)) {
-      for (let i = 0; i < frameDeltasMs.length; i += 1) {
-        const dt = frameDeltasMs[i];
-        if (typeof dt === 'number' && Number.isFinite(dt) && dt >= 0) {
-          validDeltas.push(dt);
+    if (ArrayBuffer.isView(frameDeltasMs) && !(frameDeltasMs instanceof DataView)) {
+      const len = frameDeltasMs.length;
+      if (len > 0) {
+        const scratch = new Float64Array(len);
+        let writeIdx = 0;
+        for (let i = 0; i < len; i += 1) {
+          const dt = frameDeltasMs[i];
+          if (typeof dt === 'number' && Number.isFinite(dt) && dt >= 0) {
+            scratch[writeIdx] = dt;
+            writeIdx += 1;
+            sumMs += dt;
+            if (dt <= effectiveBudgetMs) {
+              framesWithinBudget += 1;
+            } else {
+              framesOverBudget += 1;
+            }
+          }
+        }
+        sampleCount = writeIdx;
+        if (sampleCount > 0) {
+          sortedDeltas = sampleCount === len ? scratch : scratch.subarray(0, sampleCount);
+          sortedDeltas.sort();
+        }
+      }
+    } else if (Array.isArray(frameDeltasMs)) {
+      const len = frameDeltasMs.length;
+      if (len > 0) {
+        const scratch = new Float64Array(len);
+        let writeIdx = 0;
+        for (let i = 0; i < len; i += 1) {
+          const dt = frameDeltasMs[i];
+          if (typeof dt === 'number' && Number.isFinite(dt) && dt >= 0) {
+            scratch[writeIdx] = dt;
+            writeIdx += 1;
+            sumMs += dt;
+            if (dt <= effectiveBudgetMs) {
+              framesWithinBudget += 1;
+            } else {
+              framesOverBudget += 1;
+            }
+          }
+        }
+        sampleCount = writeIdx;
+        if (sampleCount > 0) {
+          sortedDeltas = sampleCount === len ? scratch : scratch.subarray(0, sampleCount);
+          sortedDeltas.sort();
         }
       }
     } else if (typeof frameDeltasMs[Symbol.iterator] === 'function') {
+      const validDeltas = [];
       for (const dt of frameDeltasMs) {
         if (typeof dt === 'number' && Number.isFinite(dt) && dt >= 0) {
           validDeltas.push(dt);
+          sumMs += dt;
+          if (dt <= effectiveBudgetMs) {
+            framesWithinBudget += 1;
+          } else {
+            framesOverBudget += 1;
+          }
         }
+      }
+      sampleCount = validDeltas.length;
+      if (sampleCount > 0) {
+        sortedDeltas = Float64Array.from(validDeltas);
+        sortedDeltas.sort();
       }
     }
   }
 
-  const sampleCount = validDeltas.length;
   const totalFrames =
     opts.totalFrames !== undefined
       ? sanitizeNonNegativeInt(opts.totalFrames, sampleCount)
@@ -270,20 +327,6 @@ export function computeFrameBudgetSummary(frameDeltasMs, options = {}) {
     };
   }
 
-  let sumMs = 0;
-  let framesWithinBudget = 0;
-  let framesOverBudget = 0;
-  for (let i = 0; i < sampleCount; i += 1) {
-    const dt = validDeltas[i];
-    sumMs += dt;
-    if (dt <= effectiveBudgetMs) {
-      framesWithinBudget += 1;
-    } else {
-      framesOverBudget += 1;
-    }
-  }
-
-  validDeltas.sort((a, b) => a - b);
   const p95Index = Math.min(sampleCount - 1, Math.max(0, Math.ceil(0.95 * sampleCount) - 1));
   const rawAvgFrameMs = sumMs / sampleCount;
   const presentFpsAvg = rawAvgFrameMs > 0 ? round3(1000 / rawAvgFrameMs) : 0;
@@ -295,9 +338,9 @@ export function computeFrameBudgetSummary(frameDeltasMs, options = {}) {
     sampleCount,
     presentFpsAvg,
     avgFrameMs: round3(rawAvgFrameMs),
-    minFrameMs: round3(validDeltas[0]),
-    maxFrameMs: round3(validDeltas[sampleCount - 1]),
-    p95FrameMs: round3(validDeltas[p95Index]),
+    minFrameMs: round3(sortedDeltas[0]),
+    maxFrameMs: round3(sortedDeltas[sampleCount - 1]),
+    p95FrameMs: round3(sortedDeltas[p95Index]),
     framesWithinBudget,
     framesOverBudget,
     budgetCompliancePct: roundPct(framesWithinBudget, sampleCount),
@@ -569,6 +612,7 @@ export class SmokeDemoRunner {
     this._lastTimestampMs = null;
     this._totalGpuPackets = 0;
     this._totalGpuBytes = 0;
+    this._swapFrameOpts = { hasVisibleContent: false, hasDraws: false };
 
     if (enableRecorder) {
       this._ensureRecorder(true);
@@ -854,10 +898,9 @@ export class SmokeDemoRunner {
       this._nonBlackFrameVerified = true;
     }
 
-    const swapTelemetry = this._swapchain.recordFramePresented(ts, {
-      hasVisibleContent: frameNonBlack,
-      hasDraws: batch.drawCalls > 0,
-    });
+    this._swapFrameOpts.hasVisibleContent = frameNonBlack;
+    this._swapFrameOpts.hasDraws = batch.drawCalls > 0;
+    const swapTelemetry = this._swapchain.recordFramePresented(ts, this._swapFrameOpts);
 
     if (this._perfMonitor) {
       if (typeof this._perfMonitor.recordGpuBatch === 'function') {
@@ -946,9 +989,13 @@ export class SmokeDemoRunner {
     this._clearTimeoutHandle();
     const effectiveTimeoutMs = startTimeoutMs !== null ? startTimeoutMs : this._timeoutMs;
     if (effectiveTimeoutMs !== null) {
-      this._timeoutHandle = this._setTimeout(() => {
+      const timeoutHandle = this._setTimeout(() => {
         this._handleTimeout();
       }, effectiveTimeoutMs);
+      if (this._destroyed) {
+        return false;
+      }
+      this._timeoutHandle = timeoutHandle;
     }
 
     this._running = true;
@@ -973,11 +1020,17 @@ export class SmokeDemoRunner {
         throw err;
       }
       if (this._running && !this._destroyed) {
-        this._rafHandle = this._raf(tick);
+        const nextHandle = this._raf(tick);
+        if (this._running && !this._destroyed) {
+          this._rafHandle = nextHandle;
+        }
       }
     };
 
-    this._rafHandle = this._raf(tick);
+    const initialHandle = this._raf(tick);
+    if (this._running && !this._destroyed) {
+      this._rafHandle = initialHandle;
+    }
     return true;
   }
 

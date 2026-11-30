@@ -2829,6 +2829,55 @@ void test_dump_pipelines_dir_and_present_interval_boot_options() {
     }
 }
 
+void test_lockfree_callable_fast_table_and_boot_options_edge_cases() {
+    // 1. Repeated boot runs exercising the lock-free 2-level host-callable counter table across
+    //    reset_boot() boundaries: counts and first-call order remain exact on every run.
+    for (int iter = 0; iter < 3; ++iter) {
+        const Run run = boot_scenario(Scenario::HostCallable);
+        CHECK(run.result.status != BootStatus::Exited);
+        const Json& calls = run.report["host_callable_calls"];
+        CHECK(calls.type == Json::Array);
+        bool found = false;
+        for (const Json& c : calls.items) {
+            if (c["name"].text == "ITest::Answer") {
+                found = true;
+                CHECK(c["calls"].number == 2);
+            }
+        }
+        CHECK(found);
+        // mark_first_present() lock-free idempotency and boot_present_count().
+        mark_first_present();
+        mark_first_present();
+        CHECK(boot_present_count() == 0);
+    }
+
+    // 2. apply_boot_options_json with zero-alloc key lookup, long unknown keys, and escaped strings.
+    BootConfig cfg;
+    const std::string opts =
+        R"({"very_long_unknown_key_that_exceeds_sixty_four_bytes_stack_buffer_limit_1234567890": 999, )"
+        R"("max_wall_ms": 12345, "max_dispatches": 67890, "fence_publish_lag": true, )"
+        R"("fence_publish_lag_frames": 2, "fence_publish_cap_ms": 50, "present_max_interval": 1, )"
+        R"("present_interval": "honor", "dump_pipelines_dir": "/tmp/pg6\\dump\u0031", )"
+        R"("defer_gpu_objects": false, "xmem_shared_pages": false, "present_frame_waits": false, )"
+        R"("audio_endpoint": false, "verify_window_marks": true, "present_pacing": false})";
+    CHECK(apply_boot_options_json(opts, cfg));
+    CHECK(cfg.max_wall_ms == 12345);
+    CHECK(cfg.max_dispatches == 67890);
+    CHECK(cfg.fence_publish_lag == true);
+    CHECK(cfg.fence_publish_lag_frames == 2);
+    CHECK(cfg.fence_publish_cap_ms == 50);
+    CHECK(cfg.present_max_interval == 1);
+    CHECK(cfg.present_honor_interval == true);
+    CHECK(cfg.dump_pipelines_dir == "/tmp/pg6\\dump1");
+    CHECK(cfg.defer_gpu_objects == false);
+    CHECK(cfg.xmem_shared_pages == false);
+    CHECK(cfg.present_frame_waits == false);
+    CHECK(cfg.audio_endpoint == false);
+    CHECK(cfg.verify_window_marks == true);
+    CHECK(cfg.present_pacing == false);
+    CHECK(!apply_boot_options_json("[1,2,3]", cfg));
+}
+
 int main() {
     test_minidump_paths();
 #ifdef __EMSCRIPTEN__
@@ -2864,6 +2913,7 @@ int main() {
     test_lockfree_dispatch_observer();
     test_fault_log_gprs_and_callers();
     test_wasm_off_thread_fault_records();
+    test_lockfree_callable_fast_table_and_boot_options_edge_cases();
 
     reset_boot();
     os::win32::set_vmem_arena(nullptr);

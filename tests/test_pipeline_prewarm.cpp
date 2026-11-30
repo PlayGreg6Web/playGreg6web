@@ -912,6 +912,120 @@ void test_v2_save_load_stress_256() {
     CHECK(dst.diagnostics().builds_completed == 256);
 }
 
+void test_shader_pack_index_v1_v2_and_pack_module_table_stress() {
+    // 1. Direct hex & shift formatting parity.
+    CHECK(pack_key_code(0ull) == "0x0000000000000000");
+    CHECK(pack_key_code(0x0123456789abcdefull) == "0x0123456789abcdef");
+    CHECK(pack_key_code(UINT64_MAX) == "0xffffffffffffffff");
+    CHECK(pack_key_code(0xdeadbeef00000001ull, 0u) == "0xdeadbeef00000001");
+    CHECK(pack_key_code(0xdeadbeef00000001ull, 1u) == "wgpk:0xdeadbeef00000001;group0_binding_shift=1");
+    CHECK(pack_key_code(0x00000000000000ffull, 1024u) == "wgpk:0x00000000000000ff;group0_binding_shift=1024");
+
+    // 2. WGPK v1 & v2 TOC parsing (large pack + edge-case rejections).
+    auto append_u32 = [](std::vector<uint8_t>& v, uint32_t x) {
+        const size_t n = v.size();
+        v.resize(n + 4);
+        std::memcpy(v.data() + n, &x, 4);
+    };
+    auto append_u64 = [](std::vector<uint8_t>& v, uint64_t x) {
+        const size_t n = v.size();
+        v.resize(n + 8);
+        std::memcpy(v.data() + n, &x, 8);
+    };
+    constexpr uint32_t kCount = 512;
+    for (uint32_t ver : {1u, 2u}) {
+        const size_t eb = shader_pack_entry_bytes(ver);
+        const uint64_t toc_bytes = kShaderPackHeaderBytes + uint64_t{kCount} * eb;
+        std::vector<uint8_t> toc;
+        toc.insert(toc.end(), {'W', 'G', 'P', 'K'});
+        append_u32(toc, ver);
+        append_u32(toc, kCount);
+        append_u32(toc, 0u);
+        uint64_t offset = ver == 2u ? (uint64_t{5} << 32) : toc_bytes;
+        for (uint32_t i = 0; i < kCount; ++i) {
+            const uint64_t h = 0x1000000000000000ull + uint64_t{i} * 0x9e3779b97f4a7c15ull;
+            const uint8_t stage = static_cast<uint8_t>(1u + (i % 3u));
+            const uint32_t len = (i == 0) ? 0u : (16u + (i & 31u));
+            append_u64(toc, h);
+            toc.push_back(stage);
+            toc.push_back(0);
+            toc.push_back(0);
+            toc.push_back(0);
+            if (ver == 1u) {
+                append_u32(toc, static_cast<uint32_t>(len == 0 ? 0 : offset));
+                append_u32(toc, len);
+            } else {
+                append_u32(toc, len);
+                append_u64(toc, len == 0 ? 0 : offset);
+            }
+            offset += len;
+        }
+        ShaderPackIndex idx;
+        std::string err;
+        CHECK(parse_shader_pack_index_toc(toc.data(), toc.size(), offset, &idx, &err));
+        CHECK(idx.size() == kCount);
+        for (uint32_t i = 0; i < kCount; ++i) {
+            const uint64_t h = 0x1000000000000000ull + uint64_t{i} * 0x9e3779b97f4a7c15ull;
+            auto it = idx.find(h);
+            CHECK(it != idx.end() && it->second == static_cast<PackStage>(1u + (i % 3u)));
+        }
+        // Payload exceeding total_file_size is rejected cleanly.
+        CHECK(!parse_shader_pack_index_toc(toc.data(), toc.size(), offset - 1, &idx, &err));
+        CHECK(idx.empty());
+    }
+
+    // 3. PackModuleTable flat open-addressed lookup + 8-thread concurrent get_or_create fast path.
+    {
+        ShaderPackIndex empty;
+        PackModuleTable empty_tbl(empty);
+        CHECK(empty_tbl.id_of(1) == 0 && empty_tbl.key_of(kPackModuleIdBase) == 0 && empty_tbl.created() == 0);
+    }
+    ShaderPackIndex pack;
+    std::vector<uint64_t> keys;
+    keys.reserve(kCount);
+    for (uint32_t i = 0; i < kCount; ++i) {
+        const uint64_t k = 0x2000000000000000ull ^ (uint64_t{i + 1} * 0xbf58476d1ce4e5b9ull);
+        pack.emplace(k, PackStage::Compute);
+        keys.push_back(k);
+    }
+    PackModuleTable tbl(pack);
+    for (uint64_t k : keys) {
+        const uint32_t id = tbl.id_of(k);
+        CHECK(id >= kPackModuleIdBase && tbl.key_of(id) == k);
+    }
+    CHECK(tbl.id_of(0xdeadc0deull) == 0);
+    CHECK(tbl.key_of(kPackModuleIdBase - 1) == 0);
+    CHECK(tbl.key_of(kPackModuleIdBase + kCount) == 0);
+
+    std::vector<std::atomic<uint32_t>> builds(kCount);
+    for (auto& b : builds) b.store(0, std::memory_order_relaxed);
+    std::atomic<int> mismatch{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 8; ++t) {
+        threads.emplace_back([&, t] {
+            for (int round = 0; round < 4; ++round) {
+                for (uint32_t i = 0; i < kCount; ++i) {
+                    const uint64_t k = keys[(i + static_cast<uint32_t>(t * 31)) % kCount];
+                    const uint32_t expected_id = tbl.id_of(k);
+                    const uint32_t got = tbl.get_or_create(k, [&](uint32_t id) {
+                        const uint32_t rank = id - kPackModuleIdBase;
+                        builds[rank].fetch_add(1, std::memory_order_relaxed);
+                    });
+                    if (got != expected_id) {
+                        mismatch.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(mismatch.load() == 0);
+    CHECK(tbl.created() == kCount);
+    for (uint32_t i = 0; i < kCount; ++i) {
+        CHECK(builds[i].load() == 1);
+    }
+}
+
 }  // namespace
 
 // A run that ends early (or never reaches part of the list) must not shrink the saved list: the entries
@@ -1069,6 +1183,7 @@ int main() {
     test_desc_codec_runtime_groups();
     test_host_busy_build_rate_limit();
     test_v2_save_load_stress_256();
+    test_shader_pack_index_v1_v2_and_pack_module_table_stress();
     test_save_keeps_unreached_entries();
     test_provenance_of();
     test_pending_table();

@@ -7,23 +7,109 @@
 #include <cstring>
 #include <thread>
 
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#endif
+
 namespace playgta6::os {
+
+namespace {
+
+inline void httpfs_cpu_pause() noexcept {
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    _mm_pause();
+#elif (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+#if defined(_MSC_VER)
+    __yield();
+#else
+    __asm__ __volatile__("yield");
+#endif
+#else
+    // No-op on Wasm and other targets.
+#endif
+}
+
+}  // namespace
 
 static_assert(alignof(HttpfsMailbox) >= std::atomic_ref<int32_t>::required_alignment,
               "HttpfsMailbox alignment must satisfy atomic_ref<int32_t>");
 
+struct HttpfsFairMutex::WaiterNode {
+    uint64_t ticket = 0;
+    std::condition_variable cv;
+    bool woken = false;
+    WaiterNode* prev = nullptr;
+    WaiterNode* next = nullptr;
+};
+
 void HttpfsFairMutex::lock() {
-    std::unique_lock<std::mutex> lock(mutex_);
-    const uint64_t ticket = next_ticket_++;
-    cv_.wait(lock, [&] { return now_serving_ == ticket; });
+    const uint64_t ticket = next_ticket_.fetch_add(1, std::memory_order_acquire);
+    if (now_serving_.load(std::memory_order_acquire) == ticket) [[likely]] {
+        return;
+    }
+    lock_slow(ticket);
 }
 
 void HttpfsFairMutex::unlock() {
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        ++now_serving_;
+    const uint64_t next = now_serving_.fetch_add(1, std::memory_order_release) + 1;
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (waiters_.load(std::memory_order_acquire) == 0) [[likely]] {
+        return;
     }
-    cv_.notify_all();
+    unlock_slow(next);
+}
+
+void HttpfsFairMutex::lock_slow(uint64_t ticket) {
+    for (uint32_t spin = 0; spin < 16; ++spin) {
+        if (now_serving_.load(std::memory_order_acquire) == ticket) {
+            return;
+        }
+        httpfs_cpu_pause();
+    }
+
+    WaiterNode node;
+    node.ticket = ticket;
+    std::unique_lock<std::mutex> lock(mutex_);
+    waiters_.fetch_add(1, std::memory_order_seq_cst);
+    if (now_serving_.load(std::memory_order_acquire) == ticket) {
+        waiters_.fetch_sub(1, std::memory_order_release);
+        return;
+    }
+    node.prev = tail_;
+    node.next = nullptr;
+    if (tail_ != nullptr) {
+        tail_->next = &node;
+    } else {
+        head_ = &node;
+    }
+    tail_ = &node;
+    node.cv.wait(lock, [&] { return node.woken; });
+}
+
+void HttpfsFairMutex::unlock_slow(uint64_t next_ticket) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (WaiterNode* cur = head_; cur != nullptr; cur = cur->next) {
+        if (cur->ticket == next_ticket) {
+            if (cur->prev != nullptr) {
+                cur->prev->next = cur->next;
+            } else {
+                head_ = cur->next;
+            }
+            if (cur->next != nullptr) {
+                cur->next->prev = cur->prev;
+            } else {
+                tail_ = cur->prev;
+            }
+            cur->prev = nullptr;
+            cur->next = nullptr;
+            waiters_.fetch_sub(1, std::memory_order_release);
+            cur->woken = true;
+            cur->cv.notify_one();
+            return;
+        }
+    }
 }
 
 HttpfsMailboxClient::HttpfsMailboxClient(HttpfsMailbox* mailbox,

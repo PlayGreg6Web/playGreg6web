@@ -34,18 +34,100 @@ void SmallTexturePool::unlink_lru_locked(uint32_t idx) noexcept {
     n.lru_next = kInvalidNode;
 }
 
+size_t SmallTexturePool::bucket_find_slot_locked(const SmallTextureShape& shape) const noexcept {
+    if (bucket_slots_.empty()) {
+        return kInvalidBucketSlot;
+    }
+    const size_t mask = bucket_mask_;
+    size_t slot = SmallTextureShapeHash{}(shape) & mask;
+    for (;;) {
+        const BucketSlot& b = bucket_slots_[slot];
+        if (b.head == kInvalidNode) {
+            return kInvalidBucketSlot;
+        }
+        if (b.key == shape) [[likely]] {
+            return slot;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+void SmallTexturePool::bucket_rehash_locked(size_t new_cap) {
+    std::vector<BucketSlot> next(new_cap);
+    const size_t new_mask = new_cap - 1u;
+    for (const BucketSlot& old : bucket_slots_) {
+        if (old.head == kInvalidNode) {
+            continue;
+        }
+        size_t slot = SmallTextureShapeHash{}(old.key) & new_mask;
+        while (next[slot].head != kInvalidNode) {
+            slot = (slot + 1u) & new_mask;
+        }
+        next[slot] = old;
+    }
+    bucket_slots_.swap(next);
+    bucket_mask_ = new_mask;
+}
+
+void SmallTexturePool::bucket_erase_slot_locked(size_t slot) noexcept {
+    const size_t mask = bucket_mask_;
+    size_t hole = slot;
+    size_t cur = (hole + 1u) & mask;
+    while (bucket_slots_[cur].head != kInvalidNode) {
+        const size_t home = SmallTextureShapeHash{}(bucket_slots_[cur].key) & mask;
+        if (((hole - home) & mask) < ((cur - home) & mask)) {
+            bucket_slots_[hole] = bucket_slots_[cur];
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    bucket_slots_[hole].head = kInvalidNode;
+    --bucket_count_;
+}
+
+void SmallTexturePool::bucket_push_locked(const SmallTextureShape& shape, uint32_t idx) {
+    if (bucket_slots_.empty()) {
+        bucket_rehash_locked(64u);
+    } else if ((bucket_count_ + 1u) * 2u > bucket_slots_.size()) {
+        bucket_rehash_locked(bucket_slots_.size() * 2u);
+    }
+    const size_t mask = bucket_mask_;
+    size_t slot = SmallTextureShapeHash{}(shape) & mask;
+    Node& n = nodes_[idx];
+    for (;;) {
+        BucketSlot& b = bucket_slots_[slot];
+        if (b.head == kInvalidNode) {
+            b.key = shape;
+            b.head = idx;
+            n.bucket_prev = kInvalidNode;
+            n.bucket_next = kInvalidNode;
+            ++bucket_count_;
+            return;
+        }
+        if (b.key == shape) {
+            const uint32_t old_head = b.head;
+            n.bucket_prev = kInvalidNode;
+            n.bucket_next = old_head;
+            nodes_[old_head].bucket_prev = idx;
+            b.head = idx;
+            return;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
 void SmallTexturePool::unlink_and_free_locked(uint32_t idx) noexcept {
     Node& n = nodes_[idx];
     unlink_lru_locked(idx);
     if (n.bucket_prev != kInvalidNode) {
         nodes_[n.bucket_prev].bucket_next = n.bucket_next;
     } else {
-        auto it = buckets_.find(n.shape);
-        if (it != buckets_.end()) {
+        const size_t slot = bucket_find_slot_locked(n.shape);
+        if (slot != kInvalidBucketSlot) {
             if (n.bucket_next != kInvalidNode) {
-                it->second = n.bucket_next;
+                bucket_slots_[slot].head = n.bucket_next;
             } else {
-                buckets_.erase(it);
+                bucket_erase_slot_locked(slot);
             }
         }
     }
@@ -74,10 +156,18 @@ void SmallTexturePool::reset() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     nodes_.clear();
     free_nodes_.clear();
-    buckets_.clear();
+    bucket_slots_.clear();
+    bucket_mask_ = 0;
+    bucket_count_ = 0;
     lru_head_ = kInvalidNode;
     lru_tail_ = kInvalidNode;
     stats_ = SmallTexturePoolStats{};
+    creates_atomic_.store(0, std::memory_order_relaxed);
+    bytes_created_atomic_.store(0, std::memory_order_relaxed);
+    create_ns_atomic_.store(0, std::memory_order_relaxed);
+    address_misses_atomic_.store(0, std::memory_order_relaxed);
+    address_evictions_atomic_.store(0, std::memory_order_relaxed);
+    address_recreates_atomic_.store(0, std::memory_order_relaxed);
     max_count_ = default_max_count_;
     max_bytes_ = default_max_bytes_;
     enabled_ = true;
@@ -93,17 +183,17 @@ uint32_t SmallTexturePool::acquire(const SmallTextureShape& shape, uint64_t chai
         return 0;
     }
     // Newest first (LIFO per shape): the most recently parked texture is the most likely still resident.
-    auto it = buckets_.find(shape);
-    if (it != buckets_.end()) {
-        const uint32_t idx = it->second;
+    const size_t slot = bucket_find_slot_locked(shape);
+    if (slot != kInvalidBucketSlot) {
+        const uint32_t idx = bucket_slots_[slot].head;
         Node& n = nodes_[idx];
         const uint32_t id = n.id;
         const uint64_t bytes = n.bytes;
         if (n.bucket_next != kInvalidNode) {
             nodes_[n.bucket_next].bucket_prev = kInvalidNode;
-            it->second = n.bucket_next;
+            bucket_slots_[slot].head = n.bucket_next;
         } else {
-            buckets_.erase(it);
+            bucket_erase_slot_locked(slot);
         }
         unlink_lru_locked(idx);
         n.bucket_prev = kInvalidNode;
@@ -159,17 +249,7 @@ bool SmallTexturePool::release(const SmallTextureShape& shape, uint32_t id, uint
     }
     lru_tail_ = idx;
     // Push onto shape bucket LIFO head.
-    auto [it, inserted] = buckets_.emplace(shape, idx);
-    if (inserted) {
-        n.bucket_prev = kInvalidNode;
-        n.bucket_next = kInvalidNode;
-    } else {
-        const uint32_t old_head = it->second;
-        n.bucket_prev = kInvalidNode;
-        n.bucket_next = old_head;
-        nodes_[old_head].bucket_prev = idx;
-        it->second = idx;
-    }
+    bucket_push_locked(shape, idx);
     stats_.parked_total += 1;
     stats_.parked_bytes += chain_bytes;
     stats_.peak_parked_bytes = std::max(stats_.peak_parked_bytes, stats_.parked_bytes);
@@ -221,31 +301,40 @@ size_t SmallTexturePool::trim(uint32_t max_count, uint64_t max_bytes, std::vecto
 }
 
 void SmallTexturePool::note_create(uint64_t chain_bytes, uint64_t ns) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.creates += 1;
-    stats_.bytes_created += chain_bytes;
-    stats_.create_ns += ns;
+    creates_atomic_.fetch_add(1, std::memory_order_relaxed);
+    bytes_created_atomic_.fetch_add(chain_bytes, std::memory_order_relaxed);
+    create_ns_atomic_.fetch_add(ns, std::memory_order_relaxed);
 }
 
 void SmallTexturePool::note_address_miss(bool recreate) noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.address_misses += 1;
-    stats_.address_recreates += recreate ? 1u : 0u;
+    address_misses_atomic_.fetch_add(1, std::memory_order_relaxed);
+    if (recreate) {
+        address_recreates_atomic_.fetch_add(1, std::memory_order_relaxed);
+    }
 }
 
 void SmallTexturePool::note_address_eviction() noexcept {
-    std::lock_guard<std::mutex> lock(mutex_);
-    stats_.address_evictions += 1;
+    address_evictions_atomic_.fetch_add(1, std::memory_order_relaxed);
 }
 
 size_t SmallTexturePool::distinct_shapes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return buckets_.size();
+    return bucket_count_;
 }
 
 SmallTexturePoolStats SmallTexturePool::stats() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return stats_;
+    SmallTexturePoolStats s;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        s = stats_;
+    }
+    s.creates = creates_atomic_.load(std::memory_order_relaxed);
+    s.bytes_created = bytes_created_atomic_.load(std::memory_order_relaxed);
+    s.create_ns = create_ns_atomic_.load(std::memory_order_relaxed);
+    s.address_misses = address_misses_atomic_.load(std::memory_order_relaxed);
+    s.address_evictions = address_evictions_atomic_.load(std::memory_order_relaxed);
+    s.address_recreates = address_recreates_atomic_.load(std::memory_order_relaxed);
+    return s;
 }
 
 SmallTexturePool& small_texture_pool() noexcept {

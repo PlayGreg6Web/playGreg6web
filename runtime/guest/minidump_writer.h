@@ -54,18 +54,28 @@ constexpr DWORD kGuestFaultExceptionCode = 0xE0475046;
 
 class Writer {
 public:
-    // Starts the helper process. Idempotent; false when unavailable (dumps are then skipped,
-    // never crash).
+    // Starts the helper process. Idempotent and thread-safe (-fno-exceptions safe); false when
+    // unavailable (dumps are then skipped, never crash).
     static bool init() {
         State& s = state();
-        if (s.ready.load()) return true;
-        if (s.failed.load()) return false;
-        if (!start_helper(s)) {
-            s.failed.store(true);
-            return false;
+        int st = s.init_state.load(std::memory_order_acquire);
+        if (st == kInitReady) return true;
+        if (st == kInitFailed) return false;
+        while (true) {
+            int expected = kInitNone;
+            if (s.init_state.compare_exchange_strong(expected, kInitStarting, std::memory_order_acq_rel,
+                                                     std::memory_order_acquire)) {
+                const bool ok = start_helper(s);
+                if (!ok) {
+                    cleanup_failed_start(s);
+                }
+                s.init_state.store(ok ? kInitReady : kInitFailed, std::memory_order_release);
+                return ok;
+            }
+            if (expected == kInitReady) return true;
+            if (expected == kInitFailed) return false;
+            SwitchToThread();
         }
-        s.ready.store(true);
-        return true;
     }
 
     // Extra memory for the dump: called by the requesting thread (fault handler or watchdog; it must
@@ -86,7 +96,10 @@ public:
     static bool dump(const char* path, EXCEPTION_POINTERS* info, DWORD timeout_ms = 20000,
                      const void* user = nullptr, size_t user_size = 0) {
         State& s = state();
-        if (!s.ready.load() || path == nullptr || s.dumped.exchange(true)) return false;
+        if (s.init_state.load(std::memory_order_acquire) != kInitReady || path == nullptr ||
+            s.dumped.exchange(true, std::memory_order_acq_rel)) {
+            return false;
+        }
         return request(s, kDoDump, path, nullptr, info, user, user_size, timeout_ms);
     }
 
@@ -108,7 +121,7 @@ public:
     // is non-empty).
     static bool dump_threads(const char* path, const char* reason, DWORD timeout_ms = 20000) {
         State& s = state();
-        if (!s.ready.load()) return false;
+        if (s.init_state.load(std::memory_order_acquire) != kInitReady) return false;
         return request(s, kDoStacks | (path != nullptr ? kDoDump : 0u), path, reason, nullptr, nullptr, 0,
                        timeout_ms);
     }
@@ -124,6 +137,7 @@ public:
 private:
     static constexpr const char* kHelperFlag = "--pg6-minidump-helper";
     static constexpr uint32_t kDoDump = 1, kDoStacks = 2;
+    static constexpr int kInitNone = 0, kInitStarting = 1, kInitReady = 2, kInitFailed = 3;
 
     // Shared request block (file mapping). Written by the requester, read by the helper.
     struct Shared {
@@ -140,8 +154,7 @@ private:
     };
 
     struct State {
-        std::atomic<bool> ready{false};
-        std::atomic<bool> failed{false};
+        std::atomic<int> init_state{kInitNone};
         std::atomic<bool> dumped{false};
         std::atomic<bool> busy{false};
         std::atomic<MemoryProvider> provider{nullptr};
@@ -153,16 +166,40 @@ private:
         return s;
     }
 
-    static void copy_text(char* dst, size_t cap, const char* src) {
-        size_t i = 0;
-        for (; src != nullptr && src[i] != 0 && i + 1 < cap; ++i) dst[i] = src[i];
-        dst[i] = 0;
+    static void cleanup_failed_start(State& s) noexcept {
+        if (s.shared != nullptr) {
+            UnmapViewOfFile(s.shared);
+            s.shared = nullptr;
+        }
+        if (s.mapping != nullptr) {
+            CloseHandle(s.mapping);
+            s.mapping = nullptr;
+        }
+        if (s.request != nullptr) {
+            CloseHandle(s.request);
+            s.request = nullptr;
+        }
+        if (s.done != nullptr) {
+            CloseHandle(s.done);
+            s.done = nullptr;
+        }
+    }
+
+    static void copy_text(char* dst, size_t cap, const char* src) noexcept {
+        if (cap == 0) return;
+        if (src == nullptr) {
+            dst[0] = '\0';
+            return;
+        }
+        const size_t n = strnlen(src, cap - 1);
+        if (n != 0) std::memcpy(dst, src, n);
+        dst[n] = '\0';
     }
 
     // No heap, no locks: fill the block, signal, wait.
     static bool request(State& s, uint32_t what, const char* path, const char* reason, EXCEPTION_POINTERS* info,
                         const void* user, size_t user_size, DWORD timeout_ms) {
-        if (s.busy.exchange(true)) return false;
+        if (s.busy.exchange(true, std::memory_order_acq_rel)) return false;
         Shared& r = *s.shared;
         r.what = what;
         r.fault_thread = GetCurrentThreadId();
@@ -187,7 +224,7 @@ private:
         // A helper that did not finish still owns the block: leave busy set.
         if (!finished) return false;
         const bool ok = r.ok != 0;
-        s.busy.store(false);
+        s.busy.store(false, std::memory_order_release);
         return ok;
     }
 
@@ -204,7 +241,7 @@ private:
                              PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_DUP_HANDLE | SYNCHRONIZE, TRUE, 0))
             return false;
         wchar_t exe[MAX_PATH * 2];
-        const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
+        const DWORD n = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(MAX_PATH * 2));
         if (n == 0 || n >= MAX_PATH * 2) {
             CloseHandle(parent);
             return false;
@@ -226,11 +263,17 @@ private:
             inherit[count++] = err_dup;
         SIZE_T attr_size = 0;
         InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
-        std::vector<unsigned char> attr_buf(attr_size);
-        auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_buf.data());
-        bool ok = InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) &&
-                  UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit, count * sizeof(HANDLE),
-                                            nullptr, nullptr);
+        alignas(void*) unsigned char attr_stack[128];
+        std::vector<unsigned char> attr_heap;
+        unsigned char* attr_mem = attr_stack;
+        if (attr_size > sizeof(attr_stack)) {
+            attr_heap.resize(attr_size);
+            attr_mem = attr_heap.data();
+        }
+        auto* attrs = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr_mem);
+        const bool attr_init = attr_size != 0 && InitializeProcThreadAttributeList(attrs, 1, 0, &attr_size) != FALSE;
+        bool ok = attr_init && UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, inherit,
+                                                         static_cast<SIZE_T>(count) * sizeof(HANDLE), nullptr, nullptr) != FALSE;
         STARTUPINFOEXW si{};
         si.StartupInfo.cb = sizeof(si);
         si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -242,7 +285,7 @@ private:
             ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, TRUE,
                                 EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW, nullptr,
                                 nullptr, &si.StartupInfo, &pi) != FALSE;
-        DeleteProcThreadAttributeList(attrs);
+        if (attr_init) DeleteProcThreadAttributeList(attrs);
         CloseHandle(parent);
         if (err_dup != nullptr) CloseHandle(err_dup);
         if (!ok) return false;
@@ -258,38 +301,61 @@ private:
         char name[64];
     };
 
-    static std::vector<Module> list_modules(HANDLE process) {
-        std::vector<Module> out;
+    struct ModuleTable {
+        std::vector<Module> mods;  // sorted by base ascending
+        uint64_t min_base = UINT64_MAX;
+        uint64_t max_end = 0;
+
+        const Module* find(uint64_t a) const noexcept {
+            if (mods.empty() || a < min_base || a >= max_end) return nullptr;
+            auto it = std::upper_bound(mods.begin(), mods.end(), a,
+                                       [](uint64_t addr, const Module& m) { return addr < m.base; });
+            if (it == mods.begin()) return nullptr;
+            --it;
+            return (a - it->base) < it->size ? &(*it) : nullptr;
+        }
+    };
+
+    static ModuleTable list_modules(HANDLE process) {
+        ModuleTable table;
         HMODULE mods[1024];
         DWORD needed = 0;
-        if (!K32EnumProcessModulesEx(process, mods, sizeof(mods), &needed, LIST_MODULES_ALL)) return out;
-        const DWORD n = std::min<DWORD>(needed / sizeof(HMODULE), 1024);
+        if (!K32EnumProcessModulesEx(process, mods, static_cast<DWORD>(sizeof(mods)), &needed, LIST_MODULES_ALL)) {
+            return table;
+        }
+        const DWORD n = static_cast<DWORD>(std::min<size_t>(static_cast<size_t>(needed) / sizeof(HMODULE), 1024));
+        table.mods.reserve(n);
         for (DWORD i = 0; i < n; ++i) {
             MODULEINFO mi{};
             Module m{};
-            if (!K32GetModuleInformation(process, mods[i], &mi, sizeof(mi))) continue;
+            if (!K32GetModuleInformation(process, mods[i], &mi, static_cast<DWORD>(sizeof(mi)))) continue;
             m.base = reinterpret_cast<uint64_t>(mi.lpBaseOfDll);
             m.size = mi.SizeOfImage;
-            if (!K32GetModuleBaseNameA(process, mods[i], m.name, sizeof(m.name))) copy_text(m.name, sizeof(m.name), "?");
-            out.push_back(m);
+            if (!K32GetModuleBaseNameA(process, mods[i], m.name, static_cast<DWORD>(sizeof(m.name)))) {
+                copy_text(m.name, sizeof(m.name), "?");
+            }
+            if (m.base < table.min_base) table.min_base = m.base;
+            if (m.base + m.size > table.max_end) table.max_end = m.base + m.size;
+            table.mods.push_back(m);
         }
-        return out;
-    }
-
-    static const Module* module_for(const std::vector<Module>& mods, uint64_t a) {
-        for (const Module& m : mods)
-            if (a >= m.base && a < m.base + m.size) return &m;
-        return nullptr;
+        std::sort(table.mods.begin(), table.mods.end(),
+                  [](const Module& a, const Module& b) { return a.base < b.base; });
+        return table;
     }
 
     // One line per thread: name, rip and the first return-address-looking stack words as
     // module+offset (tools/minidump_stack.py --all-threads on the dump symbolizes the same).
     static void print_stacks(HANDLE process, DWORD pid, const char* reason, DWORD requester) {
-        const std::vector<Module> mods = list_modules(process);
+        const ModuleTable mods = list_modules(process);
         using DescFn = HRESULT(WINAPI*)(HANDLE, PWSTR*);
-        auto describe = reinterpret_cast<DescFn>(GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetThreadDescription"));
+        static const DescFn describe = [] {
+            HMODULE k32 = GetModuleHandleA("kernel32.dll");
+            return k32 != nullptr ? reinterpret_cast<DescFn>(reinterpret_cast<void*>(GetProcAddress(k32, "GetThreadDescription")))
+                                  : nullptr;
+        }();
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
         std::vector<DWORD> tids;
+        tids.reserve(64);
         if (snap != INVALID_HANDLE_VALUE) {
             THREADENTRY32 te{};
             te.dwSize = sizeof(te);
@@ -297,8 +363,12 @@ private:
                 if (te.th32OwnerProcessID == pid) tids.push_back(te.th32ThreadID);
             CloseHandle(snap);
         }
-        std::fprintf(stderr, "[hang-stack] %s: %zu thread(s) of pid %lu (requested by thread %lu)\n",
-                     reason[0] != 0 ? reason : "thread stacks", tids.size(), pid, requester);
+        std::string out;
+        out.reserve(8192);
+        char buf[256];
+        int n = std::snprintf(buf, sizeof(buf), "[hang-stack] %s: %zu thread(s) of pid %lu (requested by thread %lu)\n",
+                              reason[0] != 0 ? reason : "thread stacks", tids.size(), pid, requester);
+        if (n > 0) out.append(buf, static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1);
         std::vector<uint64_t> words(4096);
         for (DWORD tid : tids) {
             HANDLE t = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION, FALSE, tid);
@@ -306,7 +376,7 @@ private:
             char name[96] = "";
             PWSTR wname = nullptr;
             if (describe != nullptr && SUCCEEDED(describe(t, &wname)) && wname != nullptr) {
-                WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, sizeof(name), nullptr, nullptr);
+                WideCharToMultiByte(CP_UTF8, 0, wname, -1, name, static_cast<int>(sizeof(name)), nullptr, nullptr);
                 LocalFree(wname);
             }
             const bool suspended = SuspendThread(t) != static_cast<DWORD>(-1);
@@ -322,29 +392,42 @@ private:
             }
             if (suspended) ResumeThread(t);
             CloseHandle(t);
-            std::string line = "[hang-stack] thread " + std::to_string(tid);
-            if (name[0] != 0) line += std::string(" \"") + name + "\"";
-            if (tid == requester) line += " (requester)";
-            char buf[96];
+            n = std::snprintf(buf, sizeof(buf), "[hang-stack] thread %lu", static_cast<unsigned long>(tid));
+            if (n > 0) out.append(buf, static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1);
+            if (name[0] != 0) {
+                out.append(" \"", 2);
+                out.append(name);
+                out.push_back('"');
+            }
+            if (tid == requester) out.append(" (requester)");
             if (!have) {
-                line += ": no context";
+                out.append(": no context");
             } else {
-                const Module* m = module_for(mods, ctx.Rip);
+                const Module* m = mods.find(ctx.Rip);
                 if (m != nullptr)
-                    std::snprintf(buf, sizeof(buf), " rip %s+0x%llx:", m->name, static_cast<unsigned long long>(ctx.Rip - m->base));
+                    n = std::snprintf(buf, sizeof(buf), " rip %s+0x%llx:", m->name, static_cast<unsigned long long>(ctx.Rip - m->base));
                 else
-                    std::snprintf(buf, sizeof(buf), " rip 0x%llx:", static_cast<unsigned long long>(ctx.Rip));
-                line += buf;
+                    n = std::snprintf(buf, sizeof(buf), " rip 0x%llx:", static_cast<unsigned long long>(ctx.Rip));
+                if (n > 0) out.append(buf, static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1);
                 int shown = 0;
-                for (size_t i = 0; i < got / 8 && shown < 16; ++i) {
-                    const Module* w = words[i] >= 0x10000 ? module_for(mods, words[i]) : nullptr;
+                const size_t word_count = got / 8;
+                for (size_t i = 0; i < word_count && shown < 16; ++i) {
+                    const uint64_t wval = words[i];
+                    const Module* w = wval >= 0x10000 ? mods.find(wval) : nullptr;
                     if (w == nullptr) continue;
-                    std::snprintf(buf, sizeof(buf), " %s+0x%llx", w->name, static_cast<unsigned long long>(words[i] - w->base));
-                    line += buf;
+                    n = std::snprintf(buf, sizeof(buf), " %s+0x%llx", w->name, static_cast<unsigned long long>(wval - w->base));
+                    if (n > 0) out.append(buf, static_cast<size_t>(n) < sizeof(buf) ? static_cast<size_t>(n) : sizeof(buf) - 1);
                     ++shown;
                 }
             }
-            std::fprintf(stderr, "%s\n", line.c_str());
+            out.push_back('\n');
+            if (out.size() >= 8192) {
+                std::fwrite(out.data(), 1, out.size(), stderr);
+                out.clear();
+            }
+        }
+        if (!out.empty()) {
+            std::fwrite(out.data(), 1, out.size(), stderr);
         }
         std::fflush(stderr);
     }
@@ -387,11 +470,20 @@ private:
         return TRUE;
     }
 
-    static bool write_dump(HANDLE process, DWORD pid, const Shared& r) {
-        HMODULE dbg = LoadLibraryA("dbghelp.dll");
-        using WriteFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
-        auto fn = dbg != nullptr ? reinterpret_cast<WriteFn>(GetProcAddress(dbg, "MiniDumpWriteDump")) : nullptr;
-        if (fn == nullptr) return false;
+    using WriteDumpFn = BOOL(WINAPI*)(HANDLE, DWORD, HANDLE, DWORD, void*, void*, void*);
+
+    static WriteDumpFn resolve_write_dump() noexcept {
+        static const WriteDumpFn fn = []() -> WriteDumpFn {
+            HMODULE dbg = LoadLibraryA("dbghelp.dll");
+            return dbg != nullptr ? reinterpret_cast<WriteDumpFn>(reinterpret_cast<void*>(GetProcAddress(dbg, "MiniDumpWriteDump")))
+                                  : nullptr;
+        }();
+        return fn;
+    }
+
+    static bool write_dump(HANDLE process, DWORD pid, const Shared& r, std::vector<unsigned char>& user_buf) {
+        const WriteDumpFn fn = resolve_write_dump();
+        if (fn == nullptr || r.path[0] == '\0') return false;
         HANDLE file = CreateFileA(r.path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) return false;
         // The real struct: MINIDUMP_EXCEPTION_INFORMATION is pack(4) on every arch, so a hand-rolled
@@ -403,17 +495,17 @@ private:
         ex.ClientPointers = TRUE;
         constexpr DWORD kWithThreadInfo = 0x00001000;
         constexpr DWORD kWithUnloadedModules = 0x00000020;
-        std::vector<unsigned char> user;
         MINIDUMP_USER_STREAM us{};
         MINIDUMP_USER_STREAM_INFORMATION usi{};
         if (r.user != 0 && r.user_size > 0 && r.user_size < (64u << 20)) {
-            user.resize(static_cast<size_t>(r.user_size));
+            const size_t wanted = static_cast<size_t>(r.user_size);
+            user_buf.resize(wanted);
             SIZE_T got = 0;
-            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(r.user), user.data(), user.size(), &got) &&
-                got == user.size()) {
+            if (ReadProcessMemory(process, reinterpret_cast<LPCVOID>(r.user), user_buf.data(), wanted, &got) &&
+                got == wanted) {
                 us.Type = kFaultRecordStream;
-                us.BufferSize = static_cast<ULONG>(user.size());
-                us.Buffer = user.data();
+                us.BufferSize = static_cast<ULONG>(wanted);
+                us.Buffer = user_buf.data();
                 usi.UserStreamCount = 1;
                 usi.UserStreamArray = &us;
             }
@@ -433,20 +525,31 @@ private:
         LARGE_INTEGER size{};
         const bool nonempty = GetFileSizeEx(file, &size) && size.QuadPart > 0;
         CloseHandle(file);
+        if (user_buf.capacity() > (1u << 20)) {
+            std::vector<unsigned char>().swap(user_buf);
+        } else {
+            user_buf.clear();
+        }
         return ok && nonempty;
     }
 
     static int helper_main(HANDLE mapping, HANDLE request, HANDLE done, HANDLE parent) {
         auto* r = static_cast<Shared*>(MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)));
         if (r == nullptr) return 2;
+        // Warm dbghelp.dll before any fault arrives so dump latency stays minimal.
+        (void)resolve_write_dump();
         const DWORD pid = GetProcessId(parent);
         HANDLE waits[2] = {parent, request};
+        std::vector<unsigned char> user_buf;
         for (;;) {
             const DWORD w = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
-            if (w != WAIT_OBJECT_0 + 1) return 0;  // the parent exited (or the wait failed)
+            if (w != WAIT_OBJECT_0 + 1) {
+                UnmapViewOfFile(r);
+                return 0;  // the parent exited (or the wait failed)
+            }
             bool ok = true;
             if (r->what & kDoStacks) print_stacks(parent, pid, r->reason, r->fault_thread);
-            if (r->what & kDoDump) ok = write_dump(parent, pid, *r);
+            if (r->what & kDoDump) ok = write_dump(parent, pid, *r, user_buf);
             r->ok = ok ? 1 : 0;
             SetEvent(done);
         }

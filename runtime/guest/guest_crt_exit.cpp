@@ -1,13 +1,12 @@
 #include "guest/guest_crt_exit.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
-#include <string>
-#include <unordered_set>
 #include <vector>
 
 #include "guest/com_bridge.h"
@@ -25,10 +24,15 @@ namespace {
 constexpr uint64_t kInitialEntries = 32;
 constexpr uint64_t kMaxGrowth = 512;
 constexpr uint64_t kMaxEntries = uint64_t{1} << 24;
+constexpr size_t kInlineBuffers = 16;
+constexpr size_t kCopyChunkEntries = 256;
 
 struct ExitState {
-    std::recursive_mutex lock;                // UCRT's exit lock
-    std::unordered_set<uint64_t> buffers;     // entry buffers allocated here
+    std::recursive_mutex lock;  // UCRT's exit lock
+    // Inline buffer tracking avoids per-node heap allocs for the common case (<= 16 tables).
+    std::array<uint64_t, kInlineBuffers> inline_buffers{};
+    size_t inline_buffer_count = 0;
+    std::vector<uint64_t> overflow_buffers;
     uint64_t atexit_table = 0;
     uint64_t at_quick_exit_table = 0;
     std::atomic<uint64_t> tls_callback{0};
@@ -38,12 +42,6 @@ struct ExitState {
 ExitState& exit_state() {
     static ExitState instance;
     return instance;
-}
-
-std::string hex(uint64_t value) {
-    char buffer[24];
-    std::snprintf(buffer, sizeof(buffer), "0x%016" PRIx64, value);
-    return buffer;
 }
 
 bool read_table(uint64_t table_va, GuestOnexitTable& table) {
@@ -59,9 +57,33 @@ bool is_empty(const GuestOnexitTable& t) {
 }
 
 // Caller holds the exit lock.
+void track_buffer(ExitState& s, uint64_t buffer) {
+    if (s.inline_buffer_count < kInlineBuffers) {
+        s.inline_buffers[s.inline_buffer_count++] = buffer;
+    } else {
+        s.overflow_buffers.push_back(buffer);
+    }
+}
+
+// Caller holds the exit lock.
 void free_buffer(ExitState& s, uint64_t buffer) {
-    if (buffer != 0 && s.buffers.erase(buffer) != 0) {
-        com::guest_free(buffer);
+    if (buffer == 0) {
+        return;
+    }
+    for (size_t i = 0; i < s.inline_buffer_count; ++i) {
+        if (s.inline_buffers[i] == buffer) {
+            s.inline_buffers[i] = s.inline_buffers[--s.inline_buffer_count];
+            com::guest_free(buffer);
+            return;
+        }
+    }
+    for (size_t i = 0; i < s.overflow_buffers.size(); ++i) {
+        if (s.overflow_buffers[i] == buffer) {
+            s.overflow_buffers[i] = s.overflow_buffers.back();
+            s.overflow_buffers.pop_back();
+            com::guest_free(buffer);
+            return;
+        }
     }
 }
 
@@ -74,6 +96,62 @@ uint64_t process_table(ExitState& s, uint64_t ExitState::*member) {
         }
     }
     return s.*member;
+}
+
+// Caller holds the exit lock.
+int32_t register_function_locked(ExitState& s, uint64_t table_va, uint64_t function) {
+    GuestOnexitTable t{};
+    if (!read_table(table_va, t)) {
+        return -1;
+    }
+    if (function == 0) {
+        return 0;
+    }
+    if (is_empty(t)) {
+        t = GuestOnexitTable{0, 0, 0};
+    }
+    if (t.last < t.first || t.end < t.last || ((t.last - t.first) & 7u) != 0 || ((t.end - t.first) & 7u) != 0) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "crt exit: corrupt _onexit_table_t at 0x%016" PRIx64, table_va);
+        com::detail::diagnostic(msg);
+        return -1;
+    }
+    if (t.last == t.end) {
+        const uint64_t count = (t.last - t.first) / 8;
+        const uint64_t capacity = count == 0 ? kInitialEntries : count + std::min(count, kMaxGrowth);
+        if (capacity > kMaxEntries) {
+            return -1;
+        }
+        const uint64_t buffer = com::guest_alloc(capacity * 8);
+        if (buffer == 0) {
+            com::detail::diagnostic("crt exit: out of guest memory growing an onexit table");
+            return -1;
+        }
+        if (count != 0) {
+            uint64_t chunk[kCopyChunkEntries];
+            uint64_t copied = 0;
+            while (copied < count) {
+                const uint64_t n = std::min<uint64_t>(count - copied, kCopyChunkEntries);
+                const size_t bytes = static_cast<size_t>(n) * 8;
+                if (!com::read_guest(t.first + copied * 8, chunk, bytes) ||
+                    !com::write_guest(buffer + copied * 8, chunk, bytes)) {
+                    com::guest_free(buffer);
+                    com::detail::log_bad_pointer("onexit table entries", t.first);
+                    return -1;
+                }
+                copied += n;
+            }
+        }
+        free_buffer(s, t.first);
+        track_buffer(s, buffer);
+        t = GuestOnexitTable{buffer, buffer + count * 8, buffer + capacity * 8};
+    }
+    if (!com::write_guest(t.last, function)) {
+        com::detail::log_bad_pointer("onexit table entry", t.last);
+        return -1;
+    }
+    t.last += 8;
+    return com::write_guest(table_va, t) ? 0 : -1;
 }
 
 }  // namespace
@@ -95,50 +173,7 @@ int32_t initialize_table(uint64_t table_va) {
 int32_t register_function(uint64_t table_va, uint64_t function) {
     ExitState& s = exit_state();
     std::lock_guard<std::recursive_mutex> lock(s.lock);
-    GuestOnexitTable t{};
-    if (!read_table(table_va, t)) {
-        return -1;
-    }
-    if (function == 0) {
-        return 0;
-    }
-    if (is_empty(t)) {
-        t = GuestOnexitTable{0, 0, 0};
-    }
-    if (t.last < t.first || t.end < t.last || ((t.last - t.first) % 8) != 0 || ((t.end - t.first) % 8) != 0) {
-        com::detail::diagnostic(("crt exit: corrupt _onexit_table_t at " + hex(table_va)).c_str());
-        return -1;
-    }
-    if (t.last == t.end) {
-        const uint64_t count = (t.last - t.first) / 8;
-        const uint64_t capacity = count == 0 ? kInitialEntries : count + std::min(count, kMaxGrowth);
-        if (capacity > kMaxEntries) {
-            return -1;
-        }
-        const uint64_t buffer = com::guest_alloc(capacity * 8);
-        if (buffer == 0) {
-            com::detail::diagnostic("crt exit: out of guest memory growing an onexit table");
-            return -1;
-        }
-        if (count != 0) {
-            std::vector<uint64_t> entries(static_cast<size_t>(count));
-            if (!com::read_guest(t.first, entries.data(), entries.size() * 8) ||
-                !com::write_guest(buffer, entries.data(), entries.size() * 8)) {
-                com::guest_free(buffer);
-                com::detail::log_bad_pointer("onexit table entries", t.first);
-                return -1;
-            }
-        }
-        free_buffer(s, t.first);
-        s.buffers.insert(buffer);
-        t = GuestOnexitTable{buffer, buffer + count * 8, buffer + capacity * 8};
-    }
-    if (!com::write_guest(t.last, function)) {
-        com::detail::log_bad_pointer("onexit table entry", t.last);
-        return -1;
-    }
-    t.last += 8;
-    return com::write_guest(table_va, t) ? 0 : -1;
+    return register_function_locked(s, table_va, function);
 }
 
 int32_t execute_table(GuestState& state, uint64_t table_va) {
@@ -150,6 +185,12 @@ int32_t execute_table(GuestState& state, uint64_t table_va) {
     }
     if (is_empty(t)) {
         return 0;
+    }
+    if (t.last < t.first || ((t.last - t.first) & 7u) != 0) {
+        char msg[96];
+        std::snprintf(msg, sizeof(msg), "crt exit: corrupt _onexit_table_t at 0x%016" PRIx64, table_va);
+        com::detail::diagnostic(msg);
+        return -1;
     }
     uint64_t first = t.first;
     uint64_t saved_first = t.first;
@@ -180,7 +221,7 @@ int32_t execute_table(GuestState& state, uint64_t table_va) {
             // the new end; entries already run are cleared.
             saved_first = now.first;
             saved_last = now.last;
-            if (is_empty(now)) {
+            if (is_empty(now) || now.last < now.first || ((now.last - now.first) & 7u) != 0) {
                 break;
             }
             first = now.first;
@@ -211,9 +252,12 @@ uint64_t at_quick_exit_table() {
 void set_thread_local_exit_callback(uint64_t function) {
     uint64_t expected = 0;
     if (!exit_state().tls_callback.compare_exchange_strong(expected, function) && function != expected) {
-        com::detail::diagnostic(("crt exit: second thread-local exit callback " + hex(function) +
-                                 " ignored (already registered: " + hex(expected) + ")")
-                                    .c_str());
+        char msg[160];
+        std::snprintf(msg, sizeof(msg),
+                      "crt exit: second thread-local exit callback 0x%016" PRIx64
+                      " ignored (already registered: 0x%016" PRIx64 ")",
+                      function, expected);
+        com::detail::diagnostic(msg);
     }
 }
 
@@ -254,15 +298,19 @@ void exit_process(GuestState& state, int32_t code, ExitMode mode) {
     } else {
         pg6_crt__exit(code);
     }
-    os::log("crt exit: guest exit(" + std::to_string(code) +
-            ") was not stopped by an exit hook; ending the host process");
+    char msg[128];
+    std::snprintf(msg, sizeof(msg),
+                  "crt exit: guest exit(%" PRId32 ") was not stopped by an exit hook; ending the host process",
+                  code);
+    os::log(msg);
     std::_Exit(code);
 }
 
 void reset_crt_exit() {
     ExitState& s = exit_state();
     std::lock_guard<std::recursive_mutex> lock(s.lock);
-    s.buffers.clear();
+    s.inline_buffer_count = 0;
+    s.overflow_buffers.clear();
     s.atexit_table = 0;
     s.at_quick_exit_table = 0;
     s.tls_callback.store(0);
@@ -278,13 +326,17 @@ namespace {
 using com::CallContext;
 
 int32_t crt_atexit_impl(uint64_t function) {
-    const uint64_t table = atexit_table();
-    return table != 0 ? register_function(table, function) : -1;
+    ExitState& s = exit_state();
+    std::lock_guard<std::recursive_mutex> lock(s.lock);
+    const uint64_t table = process_table(s, &ExitState::atexit_table);
+    return table != 0 ? register_function_locked(s, table, function) : -1;
 }
 
 int32_t crt_at_quick_exit_impl(uint64_t function) {
-    const uint64_t table = at_quick_exit_table();
-    return table != 0 ? register_function(table, function) : -1;
+    ExitState& s = exit_state();
+    std::lock_guard<std::recursive_mutex> lock(s.lock);
+    const uint64_t table = process_table(s, &ExitState::at_quick_exit_table);
+    return table != 0 ? register_function_locked(s, table, function) : -1;
 }
 
 int32_t register_onexit_function_impl(uint64_t table, uint64_t function) {

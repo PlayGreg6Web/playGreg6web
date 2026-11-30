@@ -1147,13 +1147,28 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
         uint32_t location;
         WgpuVertexFormat format;
     };
-    std::vector<Attr> attrs;
+    Attr attrs[kMaxVertexAttributes] = {};
+    uint32_t attr_count = 0;
     uint32_t slot_end[kD3D12IaVertexInputSlotCount] = {};
     WgpuVertexStepMode slot_step[kMaxVertexBuffers] = {};
     uint32_t declared_slots = 0;
     uint32_t location_mask = 0;
-    std::vector<bool> signature_matched(desc.vs_input_signature != nullptr ? desc.vs_input_signature_count : 0u,
-                                        false);
+    const uint32_t sig_count = desc.vs_input_signature != nullptr ? desc.vs_input_signature_count : 0u;
+    uint64_t sig_matched_mask = 0;
+    std::vector<uint8_t> sig_matched_overflow;
+    if (sig_count > 64u) {
+        sig_matched_overflow.assign(sig_count, 0u);
+    }
+    auto mark_sig_matched = [&](uint32_t s) {
+        if (sig_count <= 64u) {
+            sig_matched_mask |= uint64_t{1} << s;
+        } else {
+            sig_matched_overflow[s] = 1u;
+        }
+    };
+    auto is_sig_matched = [&](uint32_t s) noexcept {
+        return sig_count <= 64u ? ((sig_matched_mask & (uint64_t{1} << s)) != 0) : (sig_matched_overflow[s] != 0u);
+    };
     uint64_t& diag = t.diagnostics;
 
     const uint32_t count = desc.pInputElementDescs != nullptr ? desc.NumInputElements : 0u;
@@ -1209,7 +1224,7 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
                 const auto& sig = desc.vs_input_signature[s];
                 if (sig.semantic_index == e.SemanticIndex && semantic_equal(sig.semantic_name, e.SemanticName)) {
                     location = sig.location;
-                    signature_matched[s] = true;
+                    mark_sig_matched(s);
                     found = true;
                     break;
                 }
@@ -1245,21 +1260,22 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
         }
 
         location_mask |= 1u << location;
-        attrs.push_back(Attr{e.InputSlot, offset, location, vf.format});
+        attrs[attr_count++] = Attr{e.InputSlot, offset, location, vf.format};
     }
 
     if (desc.vs_input_fetches == nullptr) {
-        for (size_t s = 0; s < signature_matched.size(); ++s) {
-            if (!signature_matched[s]) {
+        for (uint32_t s = 0; s < sig_count; ++s) {
+            if (!is_sig_matched(s)) {
                 diag |= PipelineDiag::MissingVertexInput;
             }
         }
     }
 
     // Reflected vertex stage (G62): the stage's fetches are the attributes.
-    std::vector<Attr> defaults;
+    Attr defaults[kMaxVertexAttributes] = {};
+    uint32_t default_count = 0;
     if (desc.vs_input_fetches != nullptr) {
-        attrs.clear();
+        attr_count = 0;
         location_mask = 0;
         for (uint32_t i = 0; i < desc.vs_input_fetch_count; ++i) {
             const VertexInputFetch& f = desc.vs_input_fetches[i];
@@ -1272,7 +1288,7 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
                     diag |= PipelineDiag::VertexLayoutInvalid;
                     continue;
                 }
-                defaults.push_back(Attr{0, f.offset, f.location, f.format});
+                defaults[default_count++] = Attr{0, f.offset, f.location, f.format};
                 location_mask |= 1u << f.location;
                 continue;
             }
@@ -1296,14 +1312,14 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
                 slot_end[f.slot] = std::max(slot_end[f.slot], f.offset + fsize);
             }
             location_mask |= 1u << f.location;
-            attrs.push_back(Attr{f.slot, f.offset, f.location, f.format});
+            attrs[attr_count++] = Attr{f.slot, f.offset, f.location, f.format};
         }
     }
 
-    if (!defaults.empty()) {
+    if (default_count != 0) {
         uint32_t taken = 0;
-        for (const Attr& a : attrs) {
-            taken |= 1u << a.slot;
+        for (uint32_t i = 0; i < attr_count; ++i) {
+            taken |= 1u << attrs[i].slot;
         }
         // Prefer a slot neither fetched nor declared in pInputElementDescs so the default buffer
         // does not collide with a vertex buffer slot the title still binds via IASetVertexBuffers.
@@ -1321,9 +1337,9 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
         if (spare >= kMaxVertexBuffers) {
             diag |= PipelineDiag::VertexSlotOutOfRange;
         } else {
-            for (Attr& a : defaults) {
-                a.slot = spare;
-                attrs.push_back(a);
+            for (uint32_t i = 0; i < default_count; ++i) {
+                defaults[i].slot = spare;
+                attrs[attr_count++] = defaults[i];
             }
             slot_step[spare] = WgpuVertexStepMode::Instance;
             t.instance_stride_zero_slots |= 1u << spare;
@@ -1331,12 +1347,12 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
         }
     }
 
-    std::sort(attrs.begin(), attrs.end(), [](const Attr& a, const Attr& b) {
+    std::sort(attrs, attrs + attr_count, [](const Attr& a, const Attr& b) {
         return a.slot != b.slot ? a.slot < b.slot : a.location < b.location;
     });
 
     GraphicsPipelineKey& k = t.base;
-    for (size_t i = 0; i < attrs.size(); ++i) {
+    for (uint32_t i = 0; i < attr_count; ++i) {
         VertexAttributeKey& a = k.vertex_attributes[i];
         a.offset = attrs[i].offset;
         a.format = attrs[i].format;
@@ -1348,7 +1364,7 @@ void lower_input_layout(const D3D12GraphicsPsoDesc& desc, GraphicsPsoTranslation
         t.used_vertex_slots |= 1u << attrs[i].slot;
         k.vertex_buffer_count = std::max(k.vertex_buffer_count, attrs[i].slot + 1u);
     }
-    k.vertex_attribute_count = static_cast<uint32_t>(attrs.size());
+    k.vertex_attribute_count = attr_count;
     t.instance_stride_zero_slots &= t.used_vertex_slots;
     for (uint32_t s = 0; s < kMaxVertexBuffers; ++s) {
         if ((t.used_vertex_slots & (1u << s)) != 0) {
@@ -2305,6 +2321,14 @@ void CommandListStateTracker::reset() {
     pass_blend_constant_ = {0.0f, 0.0f, 0.0f, 0.0f};
     pass_stencil_ref_ = 0;
     pass_pipeline_id_ = 0;
+    ++pipeline_state_gen_;
+    cached_pipeline_gen_ = 0;
+    cached_pipeline_cache_ = nullptr;
+    cached_resolution_ = PipelineResolution{};
+    viewport_dirty_ = true;
+    scissor_dirty_ = true;
+    blend_dirty_ = true;
+    stencil_dirty_ = true;
     diagnostics_ = 0;
     pipeline_diagnostics_ = 0;
     stats_ = TrackerStats{};
@@ -2336,6 +2360,8 @@ void CommandListStateTracker::update_variant_targets() {
         samples = bound_.dsv.sample_count;
     }
     variant_.sample_count = samples == 0 ? 1u : samples;
+    ++pipeline_state_gen_;
+    blend_dirty_ = true;
 }
 
 void CommandListStateTracker::set_render_targets(std::span<const RenderTargetViewInfo> rtvs,
@@ -2531,6 +2557,10 @@ void CommandListStateTracker::begin_pass(const Attachments& a) {
     pass_blend_constant_ = {0.0f, 0.0f, 0.0f, 0.0f};
     pass_stencil_ref_ = 0;
     pass_pipeline_id_ = 0;
+    viewport_dirty_ = true;
+    scissor_dirty_ = true;
+    blend_dirty_ = true;
+    stencil_dirty_ = true;
 }
 
 void CommandListStateTracker::end_render_pass() {
@@ -2569,6 +2599,10 @@ void CommandListStateTracker::emit_clear_fallback(ClearFallback fallback, const 
     events_.push_back(e);
     ++stats_.clear_fallbacks;
     pass_state_known_ = false;
+    viewport_dirty_ = true;
+    scissor_dirty_ = true;
+    blend_dirty_ = true;
+    stencil_dirty_ = true;
     if (close_after) {
         end_render_pass();
     }
@@ -2712,6 +2746,7 @@ void CommandListStateTracker::ClearDepthStencilView(const DepthStencilViewInfo& 
 void CommandListStateTracker::RSSetViewports(uint32_t num_viewports, const D3D12Viewport* viewports) {
     if (num_viewports == 0 || viewports == nullptr) {
         viewport_set_ = false;
+        viewport_dirty_ = true;
         return;
     }
     if (num_viewports > 1) {
@@ -2723,11 +2758,13 @@ void CommandListStateTracker::RSSetViewports(uint32_t num_viewports, const D3D12
     }
     viewport_ = viewports[0];
     viewport_set_ = true;
+    viewport_dirty_ = true;
 }
 
 void CommandListStateTracker::RSSetScissorRects(uint32_t num_rects, const D3D12Rect* rects) {
     if (num_rects == 0 || rects == nullptr) {
         scissor_set_ = false;
+        scissor_dirty_ = true;
         return;
     }
     if (num_rects > 1) {
@@ -2739,6 +2776,7 @@ void CommandListStateTracker::RSSetScissorRects(uint32_t num_rects, const D3D12R
     }
     scissor_ = rects[0];
     scissor_set_ = true;
+    scissor_dirty_ = true;
 }
 
 void CommandListStateTracker::OMSetBlendFactor(const float blend_factor[4]) {
@@ -2756,6 +2794,7 @@ void CommandListStateTracker::OMSetBlendFactor(const float blend_factor[4]) {
         return;
     }
     blend_factor_ = value;
+    blend_dirty_ = true;
 }
 
 void CommandListStateTracker::OMSetStencilRef(uint32_t stencil_ref) {
@@ -2764,6 +2803,7 @@ void CommandListStateTracker::OMSetStencilRef(uint32_t stencil_ref) {
         return;
     }
     stencil_ref_ = stencil_ref;
+    stencil_dirty_ = true;
 }
 
 void CommandListStateTracker::IASetPrimitiveTopology(D3DPrimitiveTopology topology) {
@@ -2772,6 +2812,7 @@ void CommandListStateTracker::IASetPrimitiveTopology(D3DPrimitiveTopology topolo
         return;
     }
     variant_.topology = topology;
+    ++pipeline_state_gen_;
 }
 
 void CommandListStateTracker::set_index_format(WgpuIndexFormat format) {
@@ -2780,21 +2821,33 @@ void CommandListStateTracker::set_index_format(WgpuIndexFormat format) {
         return;
     }
     variant_.index_format = format;
+    ++pipeline_state_gen_;
 }
 
 void CommandListStateTracker::set_vertex_strides(uint32_t start_slot, uint32_t num_views, const uint32_t* strides) {
+    bool changed = false;
     for (uint32_t i = 0; i < num_views; ++i) {
         const uint32_t slot = start_slot + i;
         if (slot >= kMaxVertexBuffers) {
             break;
         }
+        const uint32_t bit = 1u << slot;
         if (strides == nullptr) {
-            variant_.bound_vertex_slots &= ~(1u << slot);
-            variant_.vertex_strides[slot] = 0;
+            if ((variant_.bound_vertex_slots & bit) != 0 || variant_.vertex_strides[slot] != 0) {
+                variant_.bound_vertex_slots &= ~bit;
+                variant_.vertex_strides[slot] = 0;
+                changed = true;
+            }
         } else {
-            variant_.bound_vertex_slots |= 1u << slot;
-            variant_.vertex_strides[slot] = strides[i];
+            if ((variant_.bound_vertex_slots & bit) == 0 || variant_.vertex_strides[slot] != strides[i]) {
+                variant_.bound_vertex_slots |= bit;
+                variant_.vertex_strides[slot] = strides[i];
+                changed = true;
+            }
         }
+    }
+    if (changed) {
+        ++pipeline_state_gen_;
     }
 }
 
@@ -2804,6 +2857,8 @@ void CommandListStateTracker::SetPipelineState(GraphicsPso* pso) {
         return;
     }
     pso_ = pso;
+    ++pipeline_state_gen_;
+    blend_dirty_ = true;
 }
 
 WgpuViewport CommandListStateTracker::convert_viewport(const D3D12Viewport& vp,
@@ -2870,7 +2925,15 @@ bool CommandListStateTracker::prepare_draw(PipelineCache* cache) {
             ++stats_.draws_skipped;
             return false;
         }
-        resolution = pso_->resolve(*cache, variant_);
+        if (cached_pipeline_cache_ == cache && cached_pipeline_gen_ == pipeline_state_gen_) [[likely]] {
+            resolution = cached_resolution_;
+        } else {
+            resolution = pso_->resolve(*cache, variant_);
+            cached_pipeline_cache_ = cache;
+            cached_pipeline_gen_ = pipeline_state_gen_;
+            cached_resolution_ = resolution;
+            cached_resolution_.created = false;
+        }
         pipeline_diagnostics_ |= resolution.diagnostics;
         if (!resolution.usable()) {
             diagnostics_ |= StateDiag::PipelineUnusable;
@@ -2893,71 +2956,84 @@ bool CommandListStateTracker::prepare_draw(PipelineCache* cache) {
         pass_pipeline_id_ = resolution.pipeline_id;
     }
 
-    WgpuViewport vp{0.0f, 0.0f, static_cast<float>(pass_width_), static_cast<float>(pass_height_), 0.0f, 1.0f};
-    if (viewport_set_) {
-        vp = convert_viewport(viewport_, options_.max_texture_dimension_2d, &diagnostics_);
-    } else {
-        diagnostics_ |= StateDiag::ViewportNotSet;
-    }
-    if (!pass_state_known_ || !(vp == pass_viewport_)) {
-        StateEvent e{};
-        e.type = StateEventType::SetViewport;
-        e.viewport = vp;
-        events_.push_back(e);
-        pass_viewport_ = vp;
-    }
-
-    WgpuScissorRect sc{0, 0, pass_width_, pass_height_};
-    if (scissor_set_) {
-        sc = convert_scissor(scissor_, pass_width_, pass_height_);
-    } else {
-        diagnostics_ |= StateDiag::ScissorNotSet;
-    }
-    if (!pass_state_known_ || !(sc == pass_scissor_)) {
-        StateEvent e{};
-        e.type = StateEventType::SetScissorRect;
-        e.scissor = sc;
-        events_.push_back(e);
-        pass_scissor_ = sc;
+    if (!pass_state_known_ || viewport_dirty_) {
+        WgpuViewport vp{0.0f, 0.0f, static_cast<float>(pass_width_), static_cast<float>(pass_height_), 0.0f, 1.0f};
+        if (viewport_set_) {
+            vp = convert_viewport(viewport_, options_.max_texture_dimension_2d, &diagnostics_);
+        } else {
+            diagnostics_ |= StateDiag::ViewportNotSet;
+        }
+        if (!pass_state_known_ || !(vp == pass_viewport_)) {
+            StateEvent e{};
+            e.type = StateEventType::SetViewport;
+            e.viewport = vp;
+            events_.push_back(e);
+            pass_viewport_ = vp;
+        }
+        viewport_dirty_ = false;
     }
 
-    std::array<float, 4> effective_blend_constant = blend_factor_;
-    if (pso_ != nullptr) {
-        const GraphicsPsoTranslation& t = pso_->translation();
-        if (t.color_alpha_factor_mask != 0) {
-            const bool bound_targets = (variant_.flags & VariantFlags::BoundTargets) != 0;
-            const uint32_t target_count =
-                bound_targets ? std::min(variant_.num_render_targets, kMaxColorTargets) : t.num_render_targets;
-            uint8_t active_mask = 0;
-            for (uint32_t i = 0; i < target_count; ++i) {
-                const DxgiFormat fmt = bound_targets ? variant_.rtv_formats[i] : t.rtv_formats[i];
-                const bool pso_declares = i < t.num_render_targets && t.rtv_formats[i] != DxgiFormat::UNKNOWN;
-                const bool ps_writes = pso_declares && (t.ps_output_mask & (1u << i)) != 0;
-                if (fmt != DxgiFormat::UNKNOWN && fmt != DxgiFormat::A8_UNORM && ps_writes) {
-                    active_mask |= static_cast<uint8_t>(1u << i);
+    if (!pass_state_known_ || scissor_dirty_) {
+        WgpuScissorRect sc{0, 0, pass_width_, pass_height_};
+        if (scissor_set_) {
+            sc = convert_scissor(scissor_, pass_width_, pass_height_);
+        } else {
+            diagnostics_ |= StateDiag::ScissorNotSet;
+        }
+        if (!pass_state_known_ || !(sc == pass_scissor_)) {
+            StateEvent e{};
+            e.type = StateEventType::SetScissorRect;
+            e.scissor = sc;
+            events_.push_back(e);
+            pass_scissor_ = sc;
+        }
+        scissor_dirty_ = false;
+    }
+
+    if (!pass_state_known_ || blend_dirty_) {
+        std::array<float, 4> effective_blend_constant = blend_factor_;
+        if (pso_ != nullptr) {
+            const GraphicsPsoTranslation& t = pso_->translation();
+            if (t.color_alpha_factor_mask != 0) {
+                const bool bound_targets = (variant_.flags & VariantFlags::BoundTargets) != 0;
+                const uint32_t target_count =
+                    bound_targets ? std::min(variant_.num_render_targets, kMaxColorTargets) : t.num_render_targets;
+                uint8_t active_mask = 0;
+                for (uint32_t i = 0; i < target_count; ++i) {
+                    const DxgiFormat fmt = bound_targets ? variant_.rtv_formats[i] : t.rtv_formats[i];
+                    const bool pso_declares = i < t.num_render_targets && t.rtv_formats[i] != DxgiFormat::UNKNOWN;
+                    const bool ps_writes = pso_declares && (t.ps_output_mask & (1u << i)) != 0;
+                    if (fmt != DxgiFormat::UNKNOWN && fmt != DxgiFormat::A8_UNORM && ps_writes) {
+                        active_mask |= static_cast<uint8_t>(1u << i);
+                    }
+                }
+                if ((t.color_alpha_factor_mask & active_mask) != 0 && (t.color_blend_factor_mask & active_mask) == 0) {
+                    // D3D12_BLEND_(INV_)ALPHA_FACTOR uses blend_factor_.a for RGB; WebGPU only has "constant".
+                    // Broadcast alpha into RGB when no active target also relies on BlendFactor RGB.
+                    const float a = blend_factor_[3];
+                    effective_blend_constant = {a, a, a, a};
                 }
             }
-            if ((t.color_alpha_factor_mask & active_mask) != 0 && (t.color_blend_factor_mask & active_mask) == 0) {
-                // D3D12_BLEND_(INV_)ALPHA_FACTOR uses blend_factor_.a for RGB; WebGPU only has "constant".
-                // Broadcast alpha into RGB when no active target also relies on BlendFactor RGB.
-                const float a = blend_factor_[3];
-                effective_blend_constant = {a, a, a, a};
-            }
         }
+        if (!pass_state_known_ || effective_blend_constant != pass_blend_constant_) {
+            StateEvent e{};
+            e.type = StateEventType::SetBlendConstant;
+            e.blend_constant = effective_blend_constant;
+            events_.push_back(e);
+            pass_blend_constant_ = effective_blend_constant;
+        }
+        blend_dirty_ = false;
     }
-    if (!pass_state_known_ || effective_blend_constant != pass_blend_constant_) {
-        StateEvent e{};
-        e.type = StateEventType::SetBlendConstant;
-        e.blend_constant = effective_blend_constant;
-        events_.push_back(e);
-        pass_blend_constant_ = effective_blend_constant;
-    }
-    if (!pass_state_known_ || stencil_ref_ != pass_stencil_ref_) {
-        StateEvent e{};
-        e.type = StateEventType::SetStencilReference;
-        e.stencil_reference = stencil_ref_;
-        events_.push_back(e);
-        pass_stencil_ref_ = stencil_ref_;
+
+    if (!pass_state_known_ || stencil_dirty_) {
+        if (!pass_state_known_ || stencil_ref_ != pass_stencil_ref_) {
+            StateEvent e{};
+            e.type = StateEventType::SetStencilReference;
+            e.stencil_reference = stencil_ref_;
+            events_.push_back(e);
+            pass_stencil_ref_ = stencil_ref_;
+        }
+        stencil_dirty_ = false;
     }
 
     pass_state_known_ = true;

@@ -14,13 +14,14 @@
 // bytes {u64 hash, u8 stage, u8 reserved[3], u32 length, u64 offset}. Per-shader payloads stay
 // below 4 GiB (u32 length) while the file offset is 64-bit. v1 packs stay valid unchanged.
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <string>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace playgta6::gpu {
@@ -86,10 +87,12 @@ public:
     size_t created() const;
 
 private:
-    std::vector<uint64_t> keys_;  // ascending: keys_[id - kPackModuleIdBase]
-    std::unordered_map<uint64_t, uint32_t> ids_;
+    std::vector<uint64_t> keys_;      // ascending: keys_[id - kPackModuleIdBase]
+    std::vector<uint32_t> index_table_;  // open-addressed: slot holds (index + 1), 0 = empty
+    size_t index_mask_ = 0;
+    std::unique_ptr<std::atomic<uint8_t>[]> built_flags_;  // 0 = unbuilt, 1 = built (release/acquire)
+    std::atomic<size_t> created_count_{0};
     mutable std::mutex mutex_;
-    std::unordered_set<uint64_t> built_;
 };
 
 }  // namespace playgta6::gpu

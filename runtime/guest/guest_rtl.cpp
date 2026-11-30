@@ -1,10 +1,13 @@
 #include "guest/guest_rtl.h"
 
+#include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cinttypes>
 #include <cstdio>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -12,6 +15,7 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_callbacks.h"
 #include "guest/guest_exceptions.h"
+#include "os/guest_window.h"
 #include "os/win32_kernel.h"
 #include "os/win32_rtl.h"
 #include "os/win32_sync.h"
@@ -46,13 +50,15 @@ bool fls_invoke(void* ctx, uint64_t callback, uint64_t value) {
 // ---------------------------------------------------------------------------
 
 // Persistent record of one guest work object (its callback may run many times). It is deleted
-// exactly once, by whichever of CloseThreadpoolWork and the last outstanding callback finds it
-// closed with nothing pending: both decide under the registry mutex.
+// exactly once, by whichever of CloseThreadpoolWork and the last outstanding callback observes
+// closed && pending == 0 on the single atomic `state` word (bit 63 = closed, bits 0..62 = pending).
+constexpr uint64_t kWorkClosedBit = uint64_t{1} << 63;
+constexpr uint64_t kWorkPendingMask = kWorkClosedBit - 1;
+
 struct WorkRecord {
     uint64_t function = 0;
     uint64_t context = 0;
-    uint32_t pending = 0;  // submitted callbacks that have not finished; guarded by the registry mutex
-    bool closed = false;   // guarded by the registry mutex
+    std::atomic<uint64_t> state{0};
 };
 
 // WorkRecord objects allocated and not yet deleted (tests: a double delete drives it below zero).
@@ -64,10 +70,14 @@ struct SimpleRecord {
     uint64_t context = 0;
 };
 
+constexpr size_t kSimplePoolCapacity = 64;
+
 struct PoolRegistry {
-    std::mutex mutex;
+    std::shared_mutex mutex;
     std::unordered_map<uint64_t, WorkRecord*> works;  // key: the PTP_WORK value handed to the guest
     std::atomic<uint64_t> simple_live{0};
+    std::atomic<uint64_t> simple_pool_mask{0};
+    SimpleRecord simple_pool[kSimplePoolCapacity]{};
 };
 
 PoolRegistry& pool() {
@@ -78,6 +88,54 @@ PoolRegistry& pool() {
 void delete_work_record(WorkRecord* record) {
     delete record;
     g_work_records.fetch_sub(1, std::memory_order_relaxed);
+}
+
+// Lock-free pending decrement paired atomically with close_work_impl's fetch_or(kWorkClosedBit).
+void release_work_pending(WorkRecord* record) {
+    uint64_t cur = record->state.load(std::memory_order_acquire);
+    for (;;) {
+        const uint64_t pend = cur & kWorkPendingMask;
+        if (pend == 0) {
+            return;
+        }
+        const uint64_t next = (cur & kWorkClosedBit) | (pend - 1);
+        if (record->state.compare_exchange_weak(cur, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            if (pend == 1 && (cur & kWorkClosedBit) != 0) {
+                delete_work_record(record);
+            }
+            return;
+        }
+    }
+}
+
+SimpleRecord* alloc_simple_record(uint64_t callback, uint64_t context) {
+    PoolRegistry& reg = pool();
+    uint64_t mask = reg.simple_pool_mask.load(std::memory_order_relaxed);
+    while (mask != ~uint64_t{0}) {
+        const unsigned idx = static_cast<unsigned>(std::countr_one(mask));
+        const uint64_t bit = uint64_t{1} << idx;
+        if (reg.simple_pool_mask.compare_exchange_weak(mask, mask | bit, std::memory_order_acquire,
+                                                       std::memory_order_relaxed)) {
+            SimpleRecord* r = &reg.simple_pool[idx];
+            r->function = callback;
+            r->context = context;
+            return r;
+        }
+    }
+    return new SimpleRecord{callback, context};
+}
+
+void free_simple_record(SimpleRecord* record) {
+    PoolRegistry& reg = pool();
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(record);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(&reg.simple_pool[0]);
+    const uintptr_t end = reinterpret_cast<uintptr_t>(&reg.simple_pool[kSimplePoolCapacity]);
+    if (addr >= base && addr < end) {
+        const size_t idx = static_cast<size_t>(record - &reg.simple_pool[0]);
+        reg.simple_pool_mask.fetch_and(~(uint64_t{1} << idx), std::memory_order_release);
+        return;
+    }
+    delete record;
 }
 
 void work_entry(Pg6TpCallbackInstance* instance, void* context, Pg6TpWork* work) {
@@ -93,29 +151,20 @@ void work_entry(Pg6TpCallbackInstance* instance, void* context, Pg6TpWork* work)
     PG6_RTL_CATCH_ALL {
         // A fault inside a pool callback has been reported by the fault handler.
     }
-    // The decrement and the decision are one step under the registry mutex: with the decrement
-    // outside it, a Close in between saw the record closed with nothing pending too, and both
-    // deleted it (O32).
-    bool destroy = false;
-    {
-        std::lock_guard<std::mutex> lock(pool().mutex);
-        if (record->pending != 0) {
-            --record->pending;
-        }
-        destroy = record->closed && record->pending == 0;
-    }
-    if (destroy) {
-        delete_work_record(record);
-    }
+    // Atomic state word resolves the O32 close-vs-last-callback race without taking pool().mutex.
+    release_work_pending(record);
 }
 
 void simple_entry(Pg6TpCallbackInstance* instance, void* context) {
-    std::unique_ptr<SimpleRecord> record(static_cast<SimpleRecord*>(context));
+    auto* record = static_cast<SimpleRecord*>(context);
+    const uint64_t function = record->function;
+    const uint64_t guest_context = record->context;
+    free_simple_record(record);
     pool().simple_live.fetch_sub(1, std::memory_order_relaxed);
     PG6_RTL_TRY {
         GuestState& state = com::current_guest_state();
-        com::GuestFunction<void(uint64_t, uint64_t)>(record->function).call_top_level(
-            state, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(instance)), record->context);
+        com::GuestFunction<void(uint64_t, uint64_t)>(function).call_top_level(
+            state, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(instance)), guest_context);
     }
     PG6_RTL_CATCH_ALL {
     }
@@ -130,7 +179,7 @@ void report_unknown_work(uint64_t token, const char* api) {
 WorkRecord* find_work(uint64_t token, const char* api) {
     PoolRegistry& reg = pool();
     {
-        std::lock_guard<std::mutex> lock(reg.mutex);
+        std::shared_lock<std::shared_mutex> lock(reg.mutex);
         auto it = reg.works.find(token);
         if (it != reg.works.end()) {
             return it->second;
@@ -157,6 +206,16 @@ int32_t init_once_impl(com::CallContext& ctx,
     if (once == nullptr || callback == 0) {
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    // Lock-free fast path for already-completed INIT_ONCE (avoids std::function + mark_written).
+    if ((reinterpret_cast<uintptr_t>(once) & 7u) == 0) {
+        const uint64_t state_word = std::atomic_ref<uint64_t>(once->ptr).load(std::memory_order_acquire);
+        if ((state_word & 3u) == 2u) {
+            if (!context_out.is_null() && !context_out.write(state_word & ~uint64_t{3})) {
+                com::detail::log_bad_pointer("InitOnceExecuteOnce context", context_out.va());
+            }
+            return 1;
+        }
     }
     GuestState& state = ctx.state;
     uint64_t result = 0;
@@ -200,6 +259,7 @@ uint16_t capture_back_trace_impl(com::CallContext& ctx,
                                  com::GuestPtr<uint64_t> back_trace,
                                  com::GuestPtr<uint32_t> back_trace_hash) {
     constexpr uint32_t kMaxFrames = 1024;
+    constexpr uint32_t kInlineFrames = 128;
     if (!back_trace_hash.is_null()) {
         back_trace_hash.write(0);
     }
@@ -215,10 +275,19 @@ uint16_t capture_back_trace_impl(com::CallContext& ctx,
     if (!capture_caller_context(arena, ctx.state, rec)) {
         return 0;
     }
-    std::vector<uint64_t> frames;
+    const uint32_t cap = std::min(frames_to_capture, kMaxFrames);
+    uint64_t stack_frames[kInlineFrames];
+    std::vector<uint64_t> heap_frames;
+    uint64_t* frames = stack_frames;
+    if (cap > kInlineFrames) {
+        heap_frames.resize(cap);
+        frames = heap_frames.data();
+    }
+    uint32_t count = 0;
+    uint32_t hash = 0;
     uint32_t skipped = 0;
     uint32_t steps = 0;
-    while (steps++ < kMaxFrames && frames.size() < frames_to_capture) {
+    while (steps++ < kMaxFrames && count < cap) {
         const uint64_t pc = rec.rip;
         if (pc == 0 || pc_to_image_base(pc) == 0) {
             break;  // not guest code: the boundary of the outermost guest call
@@ -226,7 +295,8 @@ uint16_t capture_back_trace_impl(com::CallContext& ctx,
         if (skipped < frames_to_skip) {
             ++skipped;
         } else {
-            frames.push_back(pc);
+            frames[count++] = pc;
+            hash += static_cast<uint32_t>(pc);
         }
         const uint64_t old_rsp = rec.gpr[GuestReg::Rsp];
         uint64_t image_base = 0;
@@ -251,20 +321,16 @@ uint16_t capture_back_trace_impl(com::CallContext& ctx,
             break;  // no progress: corrupt unwind data
         }
     }
-    if (!frames.empty() &&
-        !com::write_guest(back_trace.va(), frames.data(), frames.size() * sizeof(uint64_t))) {
+    if (count != 0 &&
+        !com::write_guest(back_trace.va(), frames, static_cast<size_t>(count) * sizeof(uint64_t))) {
         com::detail::log_bad_pointer("RtlCaptureStackBackTrace buffer", back_trace.va());
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    uint32_t hash = 0;
-    for (const uint64_t frame : frames) {
-        hash += static_cast<uint32_t>(frame);
-    }
     if (!back_trace_hash.is_null()) {
         back_trace_hash.write(hash);
     }
-    return static_cast<uint16_t>(frames.size());
+    return static_cast<uint16_t>(count);
 }
 
 uint64_t create_work_impl(uint64_t callback, uint64_t context, uint64_t callback_environ) {
@@ -284,7 +350,7 @@ uint64_t create_work_impl(uint64_t callback, uint64_t context, uint64_t callback
     }
     const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(work));
     PoolRegistry& reg = pool();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::unique_lock<std::shared_mutex> lock(reg.mutex);
     reg.works[token] = record;
     return token;
 }
@@ -293,11 +359,11 @@ void submit_work_impl(uint64_t token) {
     WorkRecord* record = nullptr;
     {
         PoolRegistry& reg = pool();
-        std::lock_guard<std::mutex> lock(reg.mutex);
+        std::shared_lock<std::shared_mutex> lock(reg.mutex);
         auto it = reg.works.find(token);
         if (it != reg.works.end()) {
             record = it->second;
-            ++record->pending;
+            record->state.fetch_add(1, std::memory_order_acq_rel);
         }
     }
     if (record == nullptr) {
@@ -307,19 +373,8 @@ void submit_work_impl(uint64_t token) {
     if (win32::SubmitThreadpoolWork(reinterpret_cast<Pg6TpWork*>(static_cast<uintptr_t>(token)))) {
         return;
     }
-    // Never queued, so no callback will release the pending count taken above (O35). The count
-    // keeps the record alive until here; a Close that raced in left the deletion to us.
-    bool destroy = false;
-    {
-        std::lock_guard<std::mutex> lock(pool().mutex);
-        if (record->pending != 0) {
-            --record->pending;
-        }
-        destroy = record->closed && record->pending == 0;
-    }
-    if (destroy) {
-        delete_work_record(record);
-    }
+    // Never queued, so no callback will release the pending count taken above (O35).
+    release_work_pending(record);
 }
 
 void wait_work_impl(uint64_t token, bool cancel_pending) {
@@ -332,9 +387,9 @@ void wait_work_impl(uint64_t token, bool cancel_pending) {
     if (cancel_pending) {
         // Everything is idle now: submissions cancelled before they ran never call work_entry.
         PoolRegistry& reg = pool();
-        std::lock_guard<std::mutex> lock(reg.mutex);
+        std::unique_lock<std::shared_mutex> lock(reg.mutex);
         if (auto it = reg.works.find(token); it != reg.works.end()) {
-            it->second->pending = 0;
+            it->second->state.fetch_and(kWorkClosedBit, std::memory_order_acq_rel);
         }
     }
 }
@@ -344,13 +399,13 @@ void close_work_impl(uint64_t token) {
     WorkRecord* record = nullptr;
     bool destroy = false;
     {
-        std::lock_guard<std::mutex> lock(reg.mutex);
+        std::unique_lock<std::shared_mutex> lock(reg.mutex);
         auto it = reg.works.find(token);
         if (it != reg.works.end()) {
             record = it->second;
             reg.works.erase(it);
-            record->closed = true;
-            destroy = record->pending == 0;  // otherwise the last outstanding callback deletes it
+            const uint64_t prev = record->state.fetch_or(kWorkClosedBit, std::memory_order_acq_rel);
+            destroy = (prev & kWorkPendingMask) == 0;  // otherwise the last outstanding callback deletes it
         }
     }
     if (record == nullptr) {
@@ -369,11 +424,11 @@ int32_t try_submit_callback_impl(uint64_t callback, uint64_t context, uint64_t c
         win32::SetLastError(win32::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    auto* record = new SimpleRecord{callback, context};
+    SimpleRecord* record = alloc_simple_record(callback, context);
     pool().simple_live.fetch_add(1, std::memory_order_relaxed);
     if (!win32::TrySubmitThreadpoolCallback(&simple_entry, record, nullptr)) {
         pool().simple_live.fetch_sub(1, std::memory_order_relaxed);
-        delete record;
+        free_simple_record(record);
         return 0;
     }
     return 1;
@@ -392,7 +447,7 @@ void run_fls_thread_exit(GuestState& state) {
 
 uint64_t live_pool_records() {
     PoolRegistry& reg = pool();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::shared_lock<std::shared_mutex> lock(reg.mutex);
     return reg.works.size() + reg.simple_live.load(std::memory_order_relaxed);
 }
 
@@ -402,13 +457,14 @@ int64_t live_work_records() {
 
 void reset_rtl() {
     PoolRegistry& reg = pool();
-    std::lock_guard<std::mutex> lock(reg.mutex);
+    std::unique_lock<std::shared_mutex> lock(reg.mutex);
     for (auto& [token, record] : reg.works) {
         (void)token;
         delete_work_record(record);
     }
     reg.works.clear();
     reg.simple_live.store(0, std::memory_order_relaxed);
+    reg.simple_pool_mask.store(0, std::memory_order_relaxed);
 }
 
 }  // namespace playgta6::guest::rtl

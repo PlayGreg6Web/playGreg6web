@@ -109,9 +109,37 @@ inline void* host_or_trap(uint64_t va) {
 
 // The reverse of translate(): the guest VA of host address `host`. A host page that backs a
 // mapped window slot answers with the window VA (the address guest code knows the bytes by;
-// a page mapped at several slots answers with one of them), anything else with
+// a page mapped at several slots answers with one of them), an active Buffers bounce copy on the
+// calling thread answers with its bounced guest VA, and anything else with
 // host - __playgta6_guest_base. nullptr stays 0.
 uint64_t guest_address(const void* host);
+
+// High-bit tag distinguishing canonical guest-window VA sync keys from host pointer keys.
+inline constexpr uint64_t kSyncKeyWindowTag = uint64_t{1} << 63;
+
+// Resolves `host` to its guest window VA when the translated window is enabled and `host` points
+// either into one of the calling thread's active Buffers bounce copies or into a currently mapped
+// window slot. Returns 0 otherwise (window disabled, null, or flat/host memory). When non-null,
+// `*out_is_bounce` is set to true iff `host` matched an active Buffers bounce copy.
+uint64_t resolve_window_va(const void* host, bool* out_is_bounce = nullptr);
+
+// When `host` is exactly the start of one of the calling thread's active Buffers bounce copies of
+// `bytes` bytes, stops Buffers::finish() from copying that bounce back to the guest: a sync
+// primitive that already synchronized with live guest memory must not have its newer fields (set
+// by other threads since the copy was taken) overwritten by the stale bounce bytes.
+void disarm_bounce_writeback(const void* host, size_t bytes);
+
+// Canonical synchronization identity for `host`: when the translated window is enabled and `host`
+// belongs to a window slot or an active bounce copy, returns `window_va | kSyncKeyWindowTag` so
+// slot relocations and bounce copies share one stable key that never collides with host pointers.
+inline uint64_t canonical_sync_key(const void* host) {
+    if (enabled()) [[unlikely]] {
+        if (const uint64_t va = resolve_window_va(host); va != 0) {
+            return va | kSyncKeyWindowTag;
+        }
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
+}
 
 // Host pointer for [va, va + len) when the range is host-contiguous (outside the window, or every
 // window slot it touches mapped onto adjacent host pages), else nullptr.
@@ -169,8 +197,68 @@ public:
 private:
     uint64_t id_ = 0;
 };
+
+// Temporarily suspends all active WritePins owned by the current thread for the duration of a
+// blocking wait (e.g. contended EnterCriticalSection, AcquireSRWLock*, SleepConditionVariable*,
+// WaitFor*, InitOnce*, Sleep) so concurrent XMemMapPhysicalPages run relocations never deadlock
+// waiting on a sleeping thread. On destruction, waits for any in-flight overlapping relocation to
+// publish its new window slots before restoring the thread's pins. Zero heap allocations for up
+// to 4 concurrent pins per thread; a single relaxed atomic load when the process has no pins.
+class ScopedSuspendWritePins {
+public:
+    ScopedSuspendWritePins();
+    ScopedSuspendWritePins(const ScopedSuspendWritePins&) = delete;
+    ScopedSuspendWritePins& operator=(const ScopedSuspendWritePins&) = delete;
+    ~ScopedSuspendWritePins();
+
+private:
+    static constexpr size_t kInlineCap = 4;
+    uint64_t inline_ids_[kInlineCap] = {};
+    size_t inline_count_ = 0;
+    std::vector<uint64_t> extra_ids_;
+};
+
+// Scoped relocation fence held by XMem run relocation while copying live window frames and
+// atomically publishing their new slot mappings. `try_begin` fails (without installing a fence)
+// if another thread holds an active overlapping WritePin; while held, new or restored WritePins
+// on overlapping slots wait until the relocation finishes publishing.
+class RelocationScope {
+public:
+    RelocationScope() = default;
+    RelocationScope(const RelocationScope&) = delete;
+    RelocationScope& operator=(const RelocationScope&) = delete;
+    RelocationScope(RelocationScope&& other) noexcept;
+    RelocationScope& operator=(RelocationScope&& other) noexcept;
+    ~RelocationScope();
+
+    bool try_begin(uint64_t first_va, uint64_t last_va_inclusive);
+    void end();
+
+private:
+    uint64_t id_ = 0;
+};
+
 bool has_other_thread_write_pin(uint64_t first_va, uint64_t last_va_inclusive);
 void wait_other_thread_write_pins(uint64_t first_va, uint64_t last_va_inclusive);
+
+struct PinEntryDiag {
+    uint32_t tid = 0;
+    uint64_t first_va = 0;
+    uint64_t last_va = 0;
+};
+
+struct PinDiagnostics {
+    static constexpr size_t kMaxEntryDiag = 16;
+    uint32_t active_write_pins = 0;
+    uint32_t suspended_write_pins = 0;
+    uint32_t pin_waiters = 0;
+    uint64_t pin_wait_count = 0;
+    double max_pin_wait_ms = 0.0;
+    double current_max_pin_wait_ms = 0.0;
+    uint32_t suspended_pin_count = 0;
+    PinEntryDiag suspended_pins[kMaxEntryDiag] = {};
+};
+PinDiagnostics pin_diagnostics();
 
 // Verification (tests, and real-program runs): a reader that uses the marks also compares the
 // unmarked slots and reports changes found there (note_verify_miss): a miss is a writer that did
@@ -259,7 +347,12 @@ public:
     Buffers() = default;
     Buffers(const Buffers&) = delete;
     Buffers& operator=(const Buffers&) = delete;
-    ~Buffers() { finish(); }
+    ~Buffers() {
+        finish();
+        if (active_linked_) [[unlikely]] {
+            unlink_active_bounces();
+        }
+    }
 
     // Host pointer for the guest buffer [va, va + bytes).
     void* range(uint64_t va, uint64_t bytes, bool writable) {
@@ -304,6 +397,10 @@ public:
     // guest_window::guest_address(), plus pointers into this call's bounce copies.
     uint64_t guest_address(const void* host) const;
     size_t bounce_count() const { return bounces_.size(); }
+    // Resolves `host` against any active bounce copies on the calling thread (0 if none match).
+    static uint64_t active_bounce_guest_address(const void* host) noexcept;
+    // See guest_window::disarm_bounce_writeback(). True iff a matching bounce was disarmed.
+    static bool disarm_active_bounce(const void* host, size_t bytes) noexcept;
 
 private:
     struct Bounce {
@@ -317,6 +414,9 @@ private:
     void* string_window(uint64_t va, size_t char_size);
     void* numeric_string_window(uint64_t va, size_t char_size);
     void* string_out_window(uint64_t dst, uint64_t src, size_t char_size);
+    uint64_t bounce_guest_address(uintptr_t h) const noexcept;
+    void link_active_bounces() noexcept;
+    void unlink_active_bounces() noexcept;
     std::vector<Bounce> bounces_;  // empty (no allocation) unless a window buffer is split
     struct Written {
         uint64_t va = 0;
@@ -324,6 +424,9 @@ private:
     };
     std::vector<Written> written_;  // window ranges written in place (marked by finish())
     std::vector<WritePin> pins_;    // active writable in-place pins (released by finish())
+    Buffers* prev_active_ = nullptr;
+    Buffers* next_active_ = nullptr;
+    bool active_linked_ = false;
 };
 
 // Contiguous runs (O29): code lifted with the windowed model's `contiguous_runs` has no straddle

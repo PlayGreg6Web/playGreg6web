@@ -1,16 +1,18 @@
 #include "guest/hw_watch.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <thread>
-#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -136,6 +138,18 @@ uint64_t hw_watch_dr7(uint64_t dr7, unsigned slot, uint8_t len) {
     return dr7;
 }
 
+namespace {
+HwWatchBounds g_bounds;
+}  // namespace
+
+bool hw_watch_active() noexcept {
+    return g_bounds.is_active();
+}
+
+bool hw_watch_may_overlap(uint64_t addr, size_t len) noexcept {
+    return g_bounds.may_overlap(addr, len);
+}
+
 #if defined(_WIN32)
 
 namespace {
@@ -154,6 +168,7 @@ struct Hit {
 constexpr size_t kRing = 1u << 16;
 constexpr size_t kHelpers = 8;
 constexpr unsigned kStartRetries = 40;  // scans (25 ms apart) a thread may stay unstarted before it is armed regardless
+constexpr size_t kWriteFlushBytes = 16384;
 
 struct ArmJob;
 struct Helper {
@@ -165,6 +180,7 @@ struct Helper {
 
 struct State {
     std::vector<HwWatchSpec> specs;
+    std::array<uint8_t, kHwWatchSlots> spec_lens{};
     std::function<bool(uint64_t, void*, size_t)> read;
     std::function<uint64_t()> elapsed_ms;
     FILE* out = nullptr;
@@ -188,9 +204,10 @@ struct State {
         uint64_t created = 0;
     };
     std::unordered_map<DWORD, Armed> armed;
-    std::unordered_set<DWORD> own;              // the worker and the helpers (never armed)
-    std::unordered_set<DWORD> failed;           // OpenThread / context calls failed (thread gone)
-    std::unordered_map<DWORD, std::unique_ptr<ArmJob>> pending;  // jobs still in flight
+    std::array<DWORD, kHelpers + 1> own_tids{};  // the worker and the helpers (never armed)
+    size_t own_count = 0;
+    std::unordered_set<DWORD> failed;                             // OpenThread / context calls failed (thread gone)
+    std::unordered_map<DWORD, std::unique_ptr<ArmJob>> pending;   // jobs still in flight
     std::vector<std::unique_ptr<Helper>> helpers;
     std::atomic<bool> stop_helpers{false};
     uint32_t arm_wait_ms = 50;
@@ -201,9 +218,87 @@ struct State {
     uint64_t retries = 0;
     std::unordered_map<DWORD, unsigned> unstarted;  // thread id -> arm jobs that found it not started or not sticking
     std::map<uint64_t, std::pair<uint64_t, std::string>> modules;  // base -> (end, name)
+    uint64_t last_mod_base = 0;
+    uint64_t last_mod_end = 0;
+    const char* last_mod_name = nullptr;
+    // Reusable scan & output buffers (eliminates per-scan and per-hit heap churn).
+    std::vector<DWORD> scan_tids;
+    std::vector<DWORD> scan_live;
+    std::string write_buf;
 };
 
 std::atomic<State*> g_state{nullptr};
+
+bool is_own_tid(const State& s, DWORD tid) noexcept {
+    for (size_t i = 0; i < s.own_count; ++i) {
+        if (s.own_tids[i] == tid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void add_own_tid(State& s, DWORD tid) noexcept {
+    if (s.own_count < s.own_tids.size()) {
+        s.own_tids[s.own_count++] = tid;
+    }
+}
+
+// Bounded stack line builder: prevents snprintf truncation from underflowing remaining capacity.
+template <size_t N>
+struct LineBuf {
+    char data[N];
+    size_t len = 0;
+
+    void append_str(const char* s, size_t n) noexcept {
+        if (len + 1 >= N) {
+            return;
+        }
+        const size_t avail = (N - 1) - len;
+        const size_t copy = n < avail ? n : avail;
+        std::memcpy(data + len, s, copy);
+        len += copy;
+        data[len] = '\0';
+    }
+
+    void append_cstr(const char* s) noexcept { append_str(s, std::strlen(s)); }
+
+    void append_char(char c) noexcept {
+        if (len + 1 < N) {
+            data[len++] = c;
+            data[len] = '\0';
+        }
+    }
+
+    void appendf(const char* fmt, ...) noexcept {
+        if (len + 1 >= N) {
+            return;
+        }
+        va_list ap;
+        va_start(ap, fmt);
+        const int wrote = std::vsnprintf(data + len, N - len, fmt, ap);
+        va_end(ap);
+        if (wrote > 0) {
+            const size_t rem = (N - 1) - len;
+            len += static_cast<size_t>(wrote) < rem ? static_cast<size_t>(wrote) : rem;
+        }
+        data[len] = '\0';
+    }
+
+    void append_hex16(const uint8_t bytes[16]) noexcept {
+        static constexpr char kHex[] = "0123456789abcdef";
+        if (len + 32 >= N) {
+            return;
+        }
+        char* p = data + len;
+        for (int i = 0; i < 16; ++i) {
+            *p++ = kHex[bytes[i] >> 4];
+            *p++ = kHex[bytes[i] & 0xF];
+        }
+        len += 32;
+        data[len] = '\0';
+    }
+};
 
 uint64_t steady_ns() {
     return static_cast<uint64_t>(
@@ -212,8 +307,15 @@ uint64_t steady_ns() {
 }
 
 LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
+    // Inactive fast-path: single relaxed atomic load, zero lock, zero alloc.
+    if (!g_bounds.is_active()) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     State* s = g_state.load(std::memory_order_acquire);
-    if (s == nullptr || ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) {
+    if (s == nullptr) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     CONTEXT* c = ep->ContextRecord;
@@ -228,7 +330,7 @@ LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
         s->dropped.fetch_add(1, std::memory_order_relaxed);
         return EXCEPTION_CONTINUE_EXECUTION;
     }
-    Hit& h = s->ring[idx % kRing];
+    Hit& h = s->ring[idx & (kRing - 1)];
     h.t_ns = steady_ns();
     h.tid = GetCurrentThreadId();
     h.dr6 = bits;
@@ -246,22 +348,59 @@ LONG CALLBACK trap_handler(PEXCEPTION_POINTERS ep) {
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-void emit(State& s, const char* line) {
+void flush_write_buf(State& s, bool flush_stream) {
+    if (s.out == nullptr) {
+        s.write_buf.clear();
+        return;
+    }
+    if (!s.write_buf.empty()) {
+        std::fwrite(s.write_buf.data(), 1, s.write_buf.size(), s.out);
+        s.write_buf.clear();
+    }
+    if (flush_stream) {
+        std::fflush(s.out);
+    }
+}
+
+void emit_len(State& s, const char* line, size_t len, bool buffered = false) {
     if (s.out == nullptr || s.lines >= s.budget) {
         return;
     }
     ++s.lines;
-    std::fputs(line, s.out);
-    std::fputc('\n', s.out);
+    if (buffered) {
+        s.write_buf.append(line, len);
+        s.write_buf.push_back('\n');
+        if (s.write_buf.size() >= kWriteFlushBytes) {
+            flush_write_buf(s, false);
+        }
+    } else {
+        if (!s.write_buf.empty()) {
+            flush_write_buf(s, false);
+        }
+        std::fwrite(line, 1, len, s.out);
+        std::fputc('\n', s.out);
+    }
 }
 
-std::string module_of(State& s, uint64_t rip, uint64_t* off) {
+void emit(State& s, const char* line) {
+    emit_len(s, line, std::strlen(line), false);
+}
+
+// Returns a stable pointer into `s.modules` (or "?") with zero heap allocation on hit.
+const char* module_of(State& s, uint64_t rip, uint64_t* off) {
+    if (s.last_mod_name != nullptr && rip >= s.last_mod_base && rip < s.last_mod_end) {
+        *off = rip - s.last_mod_base;
+        return s.last_mod_name;
+    }
     auto it = s.modules.upper_bound(rip);
     if (it != s.modules.begin()) {
         --it;
         if (rip < it->second.first) {
+            s.last_mod_base = it->first;
+            s.last_mod_end = it->second.first;
+            s.last_mod_name = it->second.second.c_str();
             *off = rip - it->first;
-            return it->second.second;
+            return s.last_mod_name;
         }
     }
     HMODULE m = nullptr;
@@ -275,9 +414,13 @@ std::string module_of(State& s, uint64_t rip, uint64_t* off) {
         const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m);
         const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(m) + dos->e_lfanew);
         const uint64_t b = reinterpret_cast<uint64_t>(m);
-        s.modules[b] = {b + nt->OptionalHeader.SizeOfImage, name};
+        const uint64_t end = b + nt->OptionalHeader.SizeOfImage;
+        auto [inserted, _] = s.modules.insert_or_assign(b, std::make_pair(end, std::move(name)));
+        s.last_mod_base = b;
+        s.last_mod_end = end;
+        s.last_mod_name = inserted->second.second.c_str();
         *off = rip - b;
-        return name;
+        return s.last_mod_name;
     }
     *off = rip;
     return "?";
@@ -286,51 +429,59 @@ std::string module_of(State& s, uint64_t rip, uint64_t* off) {
 void drain(State& s) {
     const uint64_t offset_ms = s.elapsed_ms ? s.elapsed_ms() : 0;
     const uint64_t now_ns = steady_ns();
-    char line[512];
     const uint64_t lines_before = s.lines;
     uint64_t tail = s.tail.load(std::memory_order_relaxed);
     while (true) {
-        Hit& h = s.ring[tail % kRing];
+        Hit& h = s.ring[tail & (kRing - 1)];
         if (h.seq.load(std::memory_order_acquire) != tail + 1) {
-            if (tail >= s.head.load(std::memory_order_relaxed)) {
+            const uint64_t head = s.head.load(std::memory_order_relaxed);
+            if (tail >= head) {
                 break;
             }
             // A dropped index (ring was full when it was taken) leaves its slot unfilled.
-            if (tail + kRing - 1 <= s.head.load(std::memory_order_relaxed)) {
+            if (tail + kRing - 1 <= head) {
                 s.tail.store(++tail, std::memory_order_relaxed);
                 continue;
             }
             break;  // still being written
         }
-        const double t_ms = static_cast<double>(offset_ms) - static_cast<double>(now_ns - h.t_ns) / 1e6;
+        const double delta_ms = now_ns >= h.t_ns ? -static_cast<double>(now_ns - h.t_ns) / 1e6
+                                                 : static_cast<double>(h.t_ns - now_ns) / 1e6;
+        const double t_ms = static_cast<double>(offset_ms) + delta_ms;
         uint64_t off = 0;
-        const std::string mod = module_of(s, h.rip, &off);
-        int n = std::snprintf(line, sizeof(line),
-                              "{\"t_ms\":%.3f,\"src\":\"store\",\"tid\":%u,\"slots\":\"", t_ms, h.tid);
+        const char* mod = module_of(s, h.rip, &off);
+        LineBuf<512> line;
+        line.appendf("{\"t_ms\":%.3f,\"src\":\"store\",\"tid\":%u,\"slots\":\"", t_ms, h.tid);
+        bool first_slot = true;
+        unsigned first = kHwWatchSlots;
         for (unsigned i = 0; i < kHwWatchSlots; ++i) {
             if ((h.dr6 >> i) & 1) {
-                n += std::snprintf(line + n, sizeof(line) - n, "%s%s", n > 0 && line[n - 1] != '"' ? "," : "",
-                                   s.specs[i].name.c_str());
+                if (first == kHwWatchSlots) {
+                    first = i;
+                }
+                if (!first_slot) {
+                    line.append_char(',');
+                }
+                first_slot = false;
+                if (i < s.specs.size()) {
+                    line.append_str(s.specs[i].name.data(), s.specs[i].name.size());
+                }
             }
         }
-        unsigned first = 0;
-        while (((h.dr6 >> first) & 1) == 0) {
-            ++first;
+        if (first >= kHwWatchSlots) {
+            first = 0;
         }
-        n += std::snprintf(line + n, sizeof(line) - n,
-                           "\",\"rip\":\"0x%" PRIx64 "\",\"mod\":\"%s\",\"off\":\"0x%" PRIx64 "\",\"gen\":%" PRIu64
-                           ",\"addr\":\"0x%" PRIx64 "\",\"line16\":\"",
-                           h.rip, mod.c_str(), off, h.gen, h.addr[first]);
-        for (int i = 0; i < 16; ++i) {
-            n += std::snprintf(line + n, sizeof(line) - n, "%02x", h.bytes[i]);
-        }
-        std::snprintf(line + n, sizeof(line) - n, "\"}");
-        emit(s, line);
+        line.appendf("\",\"rip\":\"0x%" PRIx64 "\",\"mod\":\"%s\",\"off\":\"0x%" PRIx64 "\",\"gen\":%" PRIu64
+                     ",\"addr\":\"0x%" PRIx64 "\",\"line16\":\"",
+                     h.rip, mod, off, h.gen, h.addr[first]);
+        line.append_hex16(h.bytes);
+        line.append_str("\"}", 2);
+        emit_len(s, line.data, line.len, true);
         h.seq.store(0, std::memory_order_relaxed);
         s.tail.store(++tail, std::memory_order_relaxed);
     }
     if (s.lines != lines_before) {
-        std::fflush(s.out);  // a run that ends in a fault or watchdog still leaves its lines
+        flush_write_buf(s, true);  // a run that ends in a fault or watchdog still leaves its lines
     }
 }
 
@@ -561,25 +712,29 @@ void arm_threads(State& s, uint64_t gen, bool force) {
             dr7 = hw_watch_dr7(dr7, i, s.specs[i].len);
         }
     }
-    std::vector<DWORD> tids;
+    s.scan_tids.clear();
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     for (BOOL more = Thread32First(snap, &te); more; more = Thread32Next(snap, &te)) {
-        if (te.th32OwnerProcessID == pid && s.own.count(te.th32ThreadID) == 0) {
-            tids.push_back(te.th32ThreadID);
+        if (te.th32OwnerProcessID == pid && !is_own_tid(s, te.th32ThreadID)) {
+            s.scan_tids.push_back(te.th32ThreadID);
         }
     }
     CloseHandle(snap);
     // Forget threads that are gone, and thread ids a new thread took over.
-    const std::unordered_set<DWORD> live(tids.begin(), tids.end());
+    s.scan_live = s.scan_tids;
+    std::sort(s.scan_live.begin(), s.scan_live.end());
+    auto is_live = [&s](DWORD tid) {
+        return std::binary_search(s.scan_live.begin(), s.scan_live.end(), tid);
+    };
     for (auto it = s.failed.begin(); it != s.failed.end();) {
-        it = live.count(*it) != 0 ? std::next(it) : s.failed.erase(it);
+        it = is_live(*it) ? std::next(it) : s.failed.erase(it);
     }
     for (auto it = s.unstarted.begin(); it != s.unstarted.end();) {
-        it = live.count(it->first) != 0 ? std::next(it) : s.unstarted.erase(it);
+        it = is_live(it->first) ? std::next(it) : s.unstarted.erase(it);
     }
     for (auto it = s.armed.begin(); it != s.armed.end();) {
-        bool keep = live.count(it->first) != 0;
+        bool keep = is_live(it->first);
         if (keep) {
             const uint64_t created = thread_creation_time(it->first);  // 0: exiting just now, keep until the next scan
             keep = created == 0 || created == it->second.created;
@@ -587,7 +742,7 @@ void arm_threads(State& s, uint64_t gen, bool force) {
         it = keep ? std::next(it) : s.armed.erase(it);
     }
     char line[160];
-    for (DWORD tid : tids) {
+    for (DWORD tid : s.scan_tids) {
         auto it = s.armed.find(tid);
         if (s.pending.count(tid) != 0 || s.failed.count(tid) != 0 ||
             (!force && it != s.armed.end() && it->second.gen == gen)) {
@@ -633,30 +788,33 @@ void arm_threads(State& s, uint64_t gen, bool force) {
 }
 
 void worker(State& s) {
-    s.own.insert(GetCurrentThreadId());  // before the first arm round (never suspend ourselves)
+    add_own_tid(s, GetCurrentThreadId());  // before the first arm round (never suspend ourselves)
     auto last_scan = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     uint64_t armed_gen = UINT64_MAX;
     auto last_beat = std::chrono::steady_clock::now();
     char line[512];
+    std::array<uint64_t, kHwWatchSlots> resolved{};
     while (!s.stop.load(std::memory_order_relaxed)) {
         bool moved = false;
         for (size_t i = 0; i < s.specs.size(); ++i) {
             const uint64_t a = resolve_hw_watch(s.specs[i], s.read);
+            resolved[i] = a;
             if (a != s.addr[i].load(std::memory_order_relaxed)) {
                 s.addr[i].store(a, std::memory_order_relaxed);
                 moved = true;
             }
         }
         if (moved) {
+            g_bounds.update(resolved.data(), s.spec_lens.data(), s.specs.size());
             const uint64_t g = s.gen.fetch_add(1, std::memory_order_acq_rel) + 1;
-            int n = std::snprintf(line, sizeof(line), "{\"t_ms\":%" PRIu64 ",\"src\":\"arm\",\"gen\":%" PRIu64,
-                                  s.elapsed_ms ? s.elapsed_ms() : 0, g);
+            LineBuf<512> arm_line;
+            arm_line.appendf("{\"t_ms\":%" PRIu64 ",\"src\":\"arm\",\"gen\":%" PRIu64,
+                             s.elapsed_ms ? s.elapsed_ms() : 0, g);
             for (size_t i = 0; i < s.specs.size(); ++i) {
-                n += std::snprintf(line + n, sizeof(line) - n, ",\"%s\":\"0x%" PRIx64 "\"", s.specs[i].name.c_str(),
-                                   s.addr[i].load(std::memory_order_relaxed));
+                arm_line.appendf(",\"%s\":\"0x%" PRIx64 "\"", s.specs[i].name.c_str(), resolved[i]);
             }
-            std::snprintf(line + n, sizeof(line) - n, "}");
-            emit(s, line);
+            arm_line.append_char('}');
+            emit_len(s, arm_line.data, arm_line.len, false);
         }
         const uint64_t gen = s.gen.load(std::memory_order_acquire);
         const auto now = std::chrono::steady_clock::now();
@@ -696,6 +854,10 @@ void worker(State& s) {
             h->thread.detach();  // still waiting on a target; it resumes it and exits by itself
         } else {
             h->thread.join();
+            if (h->wake != nullptr) {
+                CloseHandle(h->wake);
+                h->wake = nullptr;
+            }
         }
     }
     drain(s);
@@ -705,7 +867,7 @@ void worker(State& s) {
                   s.traps.load(), s.dropped.load(), s.lines, s.armed.size(), s.pending.size(), s.retries);
     ++s.budget;  // the summary always fits
     emit(s, line);
-    std::fflush(s.out);
+    flush_write_buf(s, true);
 }
 
 std::mutex g_mutex;
@@ -719,7 +881,7 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     uint64_t line_budget,
                     HwWatchTestHooks test_hooks) {
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (specs.empty() || g_state != nullptr) {
+    if (specs.empty() || g_state.load(std::memory_order_relaxed) != nullptr) {
         return false;
     }
     if (specs.size() > kHwWatchSlots) {
@@ -732,6 +894,9 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
     }
     auto* s = new State();
     s->specs = std::move(specs);
+    for (size_t i = 0; i < s->specs.size(); ++i) {
+        s->spec_lens[i] = s->specs[i].len;
+    }
     s->read = std::move(read);
     s->elapsed_ms = std::move(elapsed_ms);
     s->budget = line_budget;
@@ -741,6 +906,9 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
         return false;
     }
     s->ring = new Hit[kRing];
+    s->scan_tids.reserve(128);
+    s->scan_live.reserve(128);
+    s->write_buf.reserve(kWriteFlushBytes);
     s->arm_wait_ms = test_hooks.arm_wait_ms != 0 ? test_hooks.arm_wait_ms : 50;
     s->before_suspend = std::move(test_hooks.before_suspend);
     s->on_armed = std::move(test_hooks.on_armed);
@@ -749,10 +917,12 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
         h->wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         Helper* raw = h.get();
         h->thread = std::thread([s, raw] { helper_loop(*s, *raw); });
-        s->own.insert(GetThreadId(h->thread.native_handle()));
+        add_own_tid(*s, GetThreadId(h->thread.native_handle()));
         s->helpers.push_back(std::move(h));
     }
-    g_state = s;
+    g_bounds.reset();
+    g_state.store(s, std::memory_order_release);
+    g_bounds.set_active(true);
     s->handler = AddVectoredExceptionHandler(1, &trap_handler);
     s->worker = std::thread([s] { worker(*s); });
     return true;
@@ -760,19 +930,26 @@ bool start_hw_watch(std::vector<HwWatchSpec> specs,
 
 void stop_hw_watch() {
     std::lock_guard<std::mutex> lock(g_mutex);
-    State* s = g_state;
+    State* s = g_state.load(std::memory_order_acquire);
     if (s == nullptr) {
         return;
     }
-    s->stop.store(true);
+    s->stop.store(true, std::memory_order_release);
     if (s->worker.joinable()) {
         s->worker.join();
     }
-    std::fclose(s->out);
-    s->out = nullptr;
+    g_bounds.reset();
+    g_state.store(nullptr, std::memory_order_release);
+    if (s->handler != nullptr) {
+        RemoveVectoredExceptionHandler(s->handler);
+        s->handler = nullptr;
+    }
+    if (s->out != nullptr) {
+        std::fclose(s->out);
+        s->out = nullptr;
+    }
     // Every thread is disarmed; the state is left allocated (a trap already in flight on another
     // thread may still use it) and a later start installs a fresh one.
-    g_state = nullptr;
 }
 
 #else

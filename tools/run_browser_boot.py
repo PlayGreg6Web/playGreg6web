@@ -93,6 +93,7 @@ from urllib.parse import parse_qsl, urlencode, urlsplit
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import compare_boot_reports  # noqa: E402
+import browser_boot_diagnostics  # noqa: E402
 import guest_symbols  # noqa: E402
 import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
@@ -6150,6 +6151,7 @@ def build_boot_report(
     effective_rolling_fps = _extract_rolling_fps_stats(session, probe)
     effective_swapchain_probe = _extract_swapchain_probe_stats(probe)
     effective_gpu_hang_recovery = _extract_gpu_hang_recovery_stats(session, probe)
+    effective_runtime_diagnostics = browser_boot_diagnostics.summarize_runtime_diagnostics(probe)
 
     milestones: list[dict[str, Any]] = []
     raw_milestones = tracer.get("milestones")
@@ -6410,6 +6412,8 @@ def build_boot_report(
         report["warm_boot"] = dict(warm_boot)
     if effective_boot_options is not None:
         report["boot_options"] = dict(effective_boot_options)
+    if effective_runtime_diagnostics is not None:
+        report["runtime_diagnostics"] = effective_runtime_diagnostics
     boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
     boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
     diag_snap = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
@@ -7046,6 +7050,9 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
         non_black = summary.get("nonBlackCanvasFrames")
         nb_label = "skipped" if non_black is None else str(non_black)
         lines.append(f"captured_frames: {summary['capturedFrames']} (non_black_canvas={nb_label})")
+    runtime_diagnostics = report.get("runtime_diagnostics")
+    if isinstance(runtime_diagnostics, Mapping) and runtime_diagnostics:
+        lines.extend(browser_boot_diagnostics.format_runtime_diagnostics_digest(runtime_diagnostics))
     fault = report.get("fault")
     if isinstance(fault, dict):
         lines.append(f"stop: {fault.get('kind')} at {fault.get('va')} ({fault.get('detail')})")

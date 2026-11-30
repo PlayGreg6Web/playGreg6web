@@ -1,6 +1,7 @@
 #include "gpu/state_bridge.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -653,6 +654,9 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
         if (stored.host_mip_offset == 0) {
             stored.host_mip_offset = kept_offset;
         }
+        if (stored.resident_mip_floor != 0 || stored.host_mip_offset != 0) {
+            has_mip_offset_or_floor_.store(true, std::memory_order_release);
+        }
         retired_resources_.erase(resource_id);
         if (info.gpu_va != 0) {
             textures_by_va_[info.gpu_va] = resource_id;
@@ -661,7 +665,9 @@ void StateBridgeDevice::register_texture(uint32_t resource_id, const TextureInfo
     if (replaced) {
         {
             std::lock_guard vlock(views_mutex_);
-            depth_textures_.erase(resource_id);
+            if (depth_textures_.erase(resource_id) != 0) {
+                depth_textures_count_.store(depth_textures_.size(), std::memory_order_release);
+            }
         }
         std::vector<uint32_t> retired_shared;
         invalidate_shared_bind_groups_for_resources(std::span<const uint32_t>(&resource_id, 1), &retired_shared);
@@ -1293,6 +1299,9 @@ bool StateBridgeDevice::set_resident_mip_floor(uint32_t resource_id, uint32_t fi
     const uint32_t floor = std::min(first_resident_mip, std::max(it->second.mip_levels, 1u) - 1u);
     if (it->second.resident_mip_floor != floor) {
         it->second.resident_mip_floor = floor;
+        if (floor != 0) {
+            has_mip_offset_or_floor_.store(true, std::memory_order_release);
+        }
         residency_epoch_.fetch_add(1, std::memory_order_acq_rel);
     }
     return true;
@@ -1310,6 +1319,9 @@ bool StateBridgeDevice::set_host_mip_offset(uint32_t resource_id, uint32_t offse
             return true;
         }
         it->second.host_mip_offset = off;
+        if (off != 0) {
+            has_mip_offset_or_floor_.store(true, std::memory_order_release);
+        }
         residency_epoch_.fetch_add(1, std::memory_order_acq_rel);
     }
     const std::vector<uint32_t> retired_views = retire_views(resource_id);
@@ -1601,8 +1613,11 @@ void StateBridgeDevice::ensure_layout_emitted(PipelineLayoutRecord* layout, Comm
 
 void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout, CommandEncoder& encoder,
                                                    bool by_prewarm) {
+    if (layout->emitted.load(std::memory_order_acquire)) [[likely]] {
+        return;
+    }
     std::lock_guard lock(objects_mutex_);
-    if (layout->emitted) {
+    if (layout->emitted.load(std::memory_order_relaxed)) {
         return;
     }
     std::array<uint32_t, 8> stack_ids{};
@@ -1644,8 +1659,8 @@ void StateBridgeDevice::ensure_layout_emitted_impl(PipelineLayoutRecord* layout,
     } else {
         emit_device_object(layout->id, encoder, emit_pl);
     }
-    layout->emitted = true;
     layout->emitted_by_prewarm = by_prewarm;
+    layout->emitted.store(true, std::memory_order_release);
 }
 
 StateBridgeDevice::SamplerKey StateBridgeDevice::make_sampler_key(const GpuCreateSampler2Payload& payload) noexcept {
@@ -1904,6 +1919,9 @@ std::string StateBridgeDevice::rt_report_json() {
 }
 
 uint32_t StateBridgeDevice::ensure_default_vertex_buffer(CommandEncoder& encoder) {
+    if (const uint32_t cached = default_vertex_buffer_id_cached_.load(std::memory_order_acquire); cached != 0) [[likely]] {
+        return cached;
+    }
     std::lock_guard lock(objects_mutex_);
     if (default_vertex_buffer_id_ == 0) {
         default_vertex_buffer_id_ = allocate_id();
@@ -1915,6 +1933,7 @@ uint32_t StateBridgeDevice::ensure_default_vertex_buffer(CommandEncoder& encoder
             dst.write_buffer(default_vertex_buffer_id_, 0, f, sizeof(f));
             dst.write_buffer(default_vertex_buffer_id_, pso::kDefaultVertexIntOffset, u, sizeof(u));
         });
+        default_vertex_buffer_id_cached_.store(default_vertex_buffer_id_, std::memory_order_release);
     }
     return default_vertex_buffer_id_;
 }
@@ -2111,7 +2130,7 @@ PrewarmPipelineResult StateBridgeDevice::prewarm_pipeline(const PrewarmPipelineD
         // A layout (or one of its groups) a title list already emitted may still sit unsubmitted in that
         // list: a pipeline creation submitted now could reach the worker before it. The title got there
         // first anyway.
-        if ((layout->emitted && !layout->emitted_by_prewarm) ||
+        if ((layout->emitted.load(std::memory_order_relaxed) && !layout->emitted_by_prewarm) ||
             std::any_of(layout->groups.begin(), layout->groups.end(),
                         [](const GroupLayoutRecord* g) { return g->emitted && !g->emitted_by_prewarm; })) {
             return PrewarmPipelineResult::Lost;
@@ -3439,6 +3458,14 @@ static pso::WgpuTextureFormat host_texture_format(const TextureInfo& tex, uint32
     return pso::map_texture_format(tex.format, usage, features).format;
 }
 
+bool StateBridgeDevice::is_depth_texture_tracked(uint32_t resource_id) const {
+    if (resource_id == 0 || depth_textures_count_.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::lock_guard lock(views_mutex_);
+    return depth_textures_.count(resource_id) != 0;
+}
+
 bool StateBridgeDevice::is_depth_resource(uint32_t resource_id) const {
     if (resource_id == 0) {
         return false;
@@ -3449,13 +3476,17 @@ bool StateBridgeDevice::is_depth_resource(uint32_t resource_id) const {
             return true;
         }
     }
-    std::lock_guard lock(views_mutex_);
-    return depth_textures_.count(resource_id) != 0;
+    return is_depth_texture_tracked(resource_id);
 }
 
-uint32_t StateBridgeDevice::intern_view(const ViewRecord& record) const {
+uint32_t StateBridgeDevice::intern_view(const ViewRecord& record, bool mark_depth_texture) const {
     const ViewKey key = make_view_key(record);
     std::lock_guard lock(views_mutex_);
+    if (mark_depth_texture && record.resource_id != 0) {
+        if (depth_textures_.insert(record.resource_id).second) {
+            depth_textures_count_.store(depth_textures_.size(), std::memory_order_release);
+        }
+    }
     if (const auto it = view_ids_.find(key); it != view_ids_.end()) {
         return it->second;
     }
@@ -3481,7 +3512,9 @@ uint32_t StateBridgeDevice::intern_view(const ViewRecord& record) const {
 
 std::vector<uint32_t> StateBridgeDevice::retire_views(uint32_t texture_id) {
     std::lock_guard lock(views_mutex_);
-    depth_textures_.erase(texture_id);
+    if (depth_textures_.erase(texture_id) != 0) {
+        depth_textures_count_.store(depth_textures_.size(), std::memory_order_release);
+    }
     std::vector<uint32_t> retired;
     const auto it = views_by_texture_.find(texture_id);
     if (it == views_by_texture_.end()) {
@@ -3537,9 +3570,20 @@ uint64_t StateBridgeDevice::rtv_descriptor_increment() const {
 }
 
 bool StateBridgeDevice::resolve_rtv(uint64_t cpu_handle, pso::RenderTargetViewInfo* out) const {
+    return resolve_rtv_with_resource(cpu_handle, out, nullptr);
+}
+
+bool StateBridgeDevice::resolve_rtv_with_resource(uint64_t cpu_handle, pso::RenderTargetViewInfo* out,
+                                                  uint32_t* out_resource_id) const {
+    if (out_resource_id != nullptr) {
+        *out_resource_id = 0;
+    }
     d3d::ViewDescriptor v{};
     if (!resolve_view_descriptor(cpu_handle, d3d::DescriptorKind::Rtv, &v)) {
         return false;
+    }
+    if (out_resource_id != nullptr) {
+        *out_resource_id = v.resource_id;
     }
     *out = pso::RenderTargetViewInfo{};
     if (v.resource_id == 0) {
@@ -3598,9 +3642,20 @@ bool StateBridgeDevice::resolve_rtv(uint64_t cpu_handle, pso::RenderTargetViewIn
 }
 
 bool StateBridgeDevice::resolve_dsv(uint64_t cpu_handle, pso::DepthStencilViewInfo* out) const {
+    return resolve_dsv_with_resource(cpu_handle, out, nullptr);
+}
+
+bool StateBridgeDevice::resolve_dsv_with_resource(uint64_t cpu_handle, pso::DepthStencilViewInfo* out,
+                                                  uint32_t* out_resource_id) const {
+    if (out_resource_id != nullptr) {
+        *out_resource_id = 0;
+    }
     d3d::ViewDescriptor v{};
     if (!resolve_view_descriptor(cpu_handle, d3d::DescriptorKind::Dsv, &v)) {
         return false;
+    }
+    if (out_resource_id != nullptr) {
+        *out_resource_id = v.resource_id;
     }
     *out = pso::DepthStencilViewInfo{};
     if (v.resource_id == 0) {
@@ -3630,10 +3685,6 @@ bool StateBridgeDevice::resolve_dsv(uint64_t cpu_handle, pso::DepthStencilViewIn
     const bool depth_ro = (flags & d3d::DsvFlags::ReadOnlyDepth) != 0;
     const bool stencil_ro = (flags & d3d::DsvFlags::ReadOnlyStencil) != 0;
     const bool all_ro = (!has_depth || depth_ro) && (!has_stencil || stencil_ro);
-    {
-        std::lock_guard lock(views_mutex_);
-        depth_textures_.insert(v.resource_id);
-    }
     ViewRecord record{};
     record.resource_id = v.resource_id;
     record.texture_id = tex.swapchain ? kGpuSwapchainTextureId : v.resource_id;
@@ -3645,7 +3696,7 @@ bool StateBridgeDevice::resolve_dsv(uint64_t cpu_handle, pso::DepthStencilViewIn
     record.view.array_layer_count = 1;
     record.range = d3d::SubresourceRange{mip, 1, layer, 1, 0, d3d::kAllMips};
     record.usage = all_ro ? d3d::ResourceUsage::DepthStencilRead : d3d::ResourceUsage::DepthStencilWrite;
-    out->view_id = intern_view(record);
+    out->view_id = intern_view(record, /*mark_depth_texture=*/true);
     out->format = format;
     out->width = mip_extent(tex.width, mip);
     out->height = mip_extent(tex.height, mip);
@@ -3903,13 +3954,13 @@ void CommandListBridge::invalidate_resources_locked(std::span<const uint32_t> re
         for (BoundGroup& b : render_groups_) {
             if (b.bind_group_id == bg_id) {
                 b.bind_group_id = 0;
-                b.dynamic_offsets.clear();
+                b.clear_offsets();
             }
         }
         for (BoundGroup& b : compute_groups_) {
             if (b.bind_group_id == bg_id) {
                 b.bind_group_id = 0;
-                b.dynamic_offsets.clear();
+                b.clear_offsets();
             }
         }
         if (!last_ref) {
@@ -4100,10 +4151,12 @@ void CommandListBridge::note_bind_group_used_locked(const d3d::CachedBindGroup& 
             ids.push_back(r.buffer_id);
         }
     }
-    if (const auto it = redirects_.find(bind_group_id); it != redirects_.end()) {
-        for (const StorageRedirect& r : it->second) {
-            ids.push_back(r.texture);
-            ids.push_back(r.intermediate);
+    if (!redirects_.empty()) {
+        if (const auto it = redirects_.find(bind_group_id); it != redirects_.end()) {
+            for (const StorageRedirect& r : it->second) {
+                ids.push_back(r.texture);
+                ids.push_back(r.intermediate);
+            }
         }
     }
     note_recorded_resources(ids);
@@ -4176,9 +4229,10 @@ void CommandListBridge::Reset(GraphicsPipelineState* initial_state) {
     graphics_pso_ = nullptr;
     compute_pso_ = nullptr;
     vertex_buffers_ = {};
-    vertex_dirty_ = 0;
+    pass_vertex_buffers_ = {};
+    active_vertex_slots_ = 0;
     index_buffer_ = {};
-    index_dirty_ = false;
+    pass_index_buffer_ = {};
     render_pass_open_ = false;
     compute_pass_valid_ = false;
     compute_pipeline_bound_ = 0;
@@ -4273,18 +4327,34 @@ void CommandListBridge::OMSetRenderTargets(uint32_t num_render_target_descriptor
         }
     }
     const uint64_t dsv = depth_stencil_descriptor != nullptr ? depth_stencil_descriptor->ptr : 0;
-    const uint64_t rtv_inc = device_.rtv_descriptor_increment();
     om_attachments_.fill(0);
-    for (uint32_t i = 0; i < n; ++i) {
-        const uint64_t h = rts_single_handle_to_descriptor_range
-                               ? (handles[0] != 0 ? handles[0] + i * rtv_inc : 0u)
-                               : handles[i];
-        om_attachments_[i] = device_.attachment_texture(h, d3d::DescriptorKind::Rtv);
-    }
-    om_attachments_[pso::kMaxColorTargets] = device_.attachment_texture(dsv, d3d::DescriptorKind::Dsv);
+    // Resolve each RTV/DSV descriptor once and populate om_attachments_ on the fly.
+    struct SinglePassResolver final : pso::DescriptorViewResolver {
+        SinglePassResolver(const StateBridgeDevice& d, std::array<uint32_t, pso::kMaxColorTargets + 1>& a) noexcept
+            : dev(d), attachments(a) {}
+        const StateBridgeDevice& dev;
+        std::array<uint32_t, pso::kMaxColorTargets + 1>& attachments;
+        mutable uint32_t next_rtv = 0;
+        uint64_t rtv_descriptor_increment() const override { return dev.rtv_descriptor_increment(); }
+        bool resolve_rtv(uint64_t cpu_handle, pso::RenderTargetViewInfo* out) const override {
+            uint32_t res_id = 0;
+            const bool ok = dev.resolve_rtv_with_resource(cpu_handle, out, &res_id);
+            if (next_rtv < pso::kMaxColorTargets) {
+                attachments[next_rtv++] = res_id;
+            }
+            return ok;
+        }
+        bool resolve_dsv(uint64_t cpu_handle, pso::DepthStencilViewInfo* out) const override {
+            uint32_t res_id = 0;
+            const bool ok = dev.resolve_dsv_with_resource(cpu_handle, out, &res_id);
+            attachments[pso::kMaxColorTargets] = res_id;
+            return ok;
+        }
+    };
+    const SinglePassResolver resolver(device_, om_attachments_);
     tracker_.OMSetRenderTargets(n, render_target_descriptors != nullptr ? handles.data() : nullptr,
                                 rts_single_handle_to_descriptor_range,
-                                depth_stencil_descriptor != nullptr ? &dsv : nullptr, device_);
+                                depth_stencil_descriptor != nullptr ? &dsv : nullptr, resolver);
 }
 
 void CommandListBridge::ClearRenderTargetView(d3d::CpuDescriptorHandle rtv,
@@ -4372,9 +4442,15 @@ void CommandListBridge::IASetVertexBuffers(uint32_t start_slot,
     std::array<uint32_t, pso::kMaxVertexBuffers> strides{};
     for (uint32_t i = 0; i < count; ++i) {
         const uint32_t slot = start_slot + i;
-        vertex_buffers_[slot] = views != nullptr ? VertexBinding{views[i].buffer_id, views[i].offset} : VertexBinding{};
+        const VertexBinding next =
+            views != nullptr ? VertexBinding{views[i].buffer_id, views[i].offset} : VertexBinding{};
+        vertex_buffers_[slot] = next;
+        if (next.buffer_id != 0) {
+            active_vertex_slots_ |= 1u << slot;
+        } else {
+            active_vertex_slots_ &= ~(1u << slot);
+        }
         strides[i] = views != nullptr ? views[i].stride_in_bytes : 0u;
-        vertex_dirty_ |= 1u << slot;
     }
     tracker_.set_vertex_strides(start_slot, count, views != nullptr ? strides.data() : nullptr);
 }
@@ -4384,7 +4460,6 @@ void CommandListBridge::IASetIndexBuffer(const d3d12_xs::D3D12IndexBufferView* v
         return;
     }
     index_buffer_ = view != nullptr ? *view : d3d12_xs::D3D12IndexBufferView{};
-    index_dirty_ = true;
     if (view != nullptr && view->buffer_id != 0) {
         tracker_.set_index_format(to_wgpu_index_format(view->format));
     } else {
@@ -4465,7 +4540,7 @@ void CommandListBridge::drain_events() {
             emit_begin_render_pass(tracker_.passes()[e.index]);
             break;
         case pso::StateEventType::EndRenderPass:
-            encoder_.emit_packet(GpuOpcode::EndRenderPass, nullptr, 0);
+            encoder_.emit_empty(GpuOpcode::EndRenderPass);
             end_usage_scope();
             render_pass_open_ = false;
             // Fragment storage bindings redirected to intermediates: what the pass wrote goes back.
@@ -4501,7 +4576,7 @@ void CommandListBridge::drain_events() {
                 std::memcpy(&payload.key, key, sizeof(payload.key));
                 sanitize_render_pipeline_key(&payload.key, device_.options().features);
                 device_.emit_device_object(payload.id, encoder_, [&](CommandEncoder& dst) {
-                    dst.emit_packet(GpuOpcode::CreateRenderPipeline2, &payload, sizeof(payload));
+                    dst.emit_pod(GpuOpcode::CreateRenderPipeline2, payload);
                 });
                 ++stats_.pipelines_created;
                 diagnostics_ |= graphics_pso_->diagnostics_;
@@ -4514,12 +4589,12 @@ void CommandListBridge::drain_events() {
         case pso::StateEventType::SetViewport: {
             const GpuSetViewportPayload p{e.viewport.x, e.viewport.y, e.viewport.width,
                                           e.viewport.height, e.viewport.min_depth, e.viewport.max_depth};
-            encoder_.emit_packet(GpuOpcode::SetViewport, &p, sizeof(p));
+            encoder_.emit_pod(GpuOpcode::SetViewport, p);
             break;
         }
         case pso::StateEventType::SetScissorRect: {
             const GpuSetScissorRectPayload p{e.scissor.x, e.scissor.y, e.scissor.width, e.scissor.height};
-            encoder_.emit_packet(GpuOpcode::SetScissorRect, &p, sizeof(p));
+            encoder_.emit_pod(GpuOpcode::SetScissorRect, p);
             break;
         }
         case pso::StateEventType::SetBlendConstant: {
@@ -4529,12 +4604,12 @@ void CommandListBridge::drain_events() {
                 canonical_finite_float(e.blend_constant[2]),
                 canonical_finite_float(e.blend_constant[3]),
             };
-            encoder_.emit_packet(GpuOpcode::SetBlendConstant, &p, sizeof(p));
+            encoder_.emit_pod(GpuOpcode::SetBlendConstant, p);
             break;
         }
         case pso::StateEventType::SetStencilReference: {
             const GpuSetStencilReferencePayload p{e.stencil_reference};
-            encoder_.emit_packet(GpuOpcode::SetStencilReference, &p, sizeof(p));
+            encoder_.emit_pod(GpuOpcode::SetStencilReference, p);
             break;
         }
         case pso::StateEventType::ClearFallback:
@@ -4552,6 +4627,8 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
     p.color_count = std::min(pass.color_count, kGpuMaxColorAttachments);
     usage_scope_.clear();
     scoped_bind_groups_.clear();
+    uint32_t att_ids[kGpuMaxColorAttachments * 2 + 2] = {};
+    size_t att_id_count = 0;
     for (uint32_t i = 0; i < p.color_count; ++i) {
         const pso::ColorAttachmentDesc& c = pass.color[i];
         const ViewRecord* v = c.view_id != 0 ? device_.view(c.view_id) : nullptr;
@@ -4567,8 +4644,10 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
             a.clear_value[ch] = canonical_finite_float(c.clear_value[ch]);
         }
         usage_scope_.add(v->resource_id, v->range, v->usage);
-        note_recorded_resource(v->texture_id);
-        note_recorded_resource(v->resource_id);
+        att_ids[att_id_count++] = v->texture_id;
+        if (v->resource_id != v->texture_id && v->resource_id != 0) {
+            att_ids[att_id_count++] = v->resource_id;
+        }
     }
     if (pass.has_depth_stencil) {
         const pso::DepthStencilAttachmentDesc& d = pass.depth_stencil;
@@ -4598,11 +4677,16 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
                                                  v->view.base_array_layer, v->view.array_layer_count);
             }
             usage_scope_.add(v->resource_id, v->range, v->usage);
-            note_recorded_resource(v->texture_id);
-            note_recorded_resource(v->resource_id);
+            att_ids[att_id_count++] = v->texture_id;
+            if (v->resource_id != v->texture_id && v->resource_id != 0) {
+                att_ids[att_id_count++] = v->resource_id;
+            }
         }
     }
-    encoder_.emit_packet(GpuOpcode::BeginRenderPass, &p, sizeof(p));
+    if (att_id_count != 0) {
+        note_recorded_resources(std::span<const uint32_t>(att_ids, att_id_count));
+    }
+    encoder_.emit_pod(GpuOpcode::BeginRenderPass, p);
     render_pass_open_ = true;
     ++stats_.render_passes;
     invalidate_pass_bindings();
@@ -4611,13 +4695,8 @@ void CommandListBridge::emit_begin_render_pass(const pso::RenderPassDesc& pass) 
 
 void CommandListBridge::invalidate_pass_bindings() {
     render_groups_.clear();
-    vertex_dirty_ = 0;
-    for (uint32_t slot = 0; slot < pso::kMaxVertexBuffers; ++slot) {
-        if (vertex_buffers_[slot].buffer_id != 0) {
-            vertex_dirty_ |= 1u << slot;
-        }
-    }
-    index_dirty_ = index_buffer_.buffer_id != 0;
+    pass_vertex_buffers_ = {};
+    pass_index_buffer_ = {};
 }
 
 void CommandListBridge::end_usage_scope() {
@@ -4644,8 +4723,12 @@ GpuTextureViewDesc CommandListBridge::texture_view_desc(const d3d::ViewDescripto
     const pso::FormatUsage usage = known && tex.sampled_only ? pso::FormatUsage::SampledOnly : pso::FormatUsage::Sampled;
     const bool uav = v.kind == d3d::DescriptorKind::Uav;
     if (!uav && known) {
-        const ResolvedViewFormat resolved = resolve_sampled_view_format(
-            tex.format, to_dxgi(v.format), tex.sampled_only, features, device_.is_depth_resource(v.resource_id));
+        const bool needs_tracked_depth =
+            !tex.depth_stencil &&
+            (tex.format == pso::DxgiFormat::R32_TYPELESS || tex.format == pso::DxgiFormat::R16_TYPELESS);
+        const bool is_depth = tex.depth_stencil || (needs_tracked_depth && device_.is_depth_texture_tracked(v.resource_id));
+        const ResolvedViewFormat resolved =
+            resolve_sampled_view_format(tex.format, to_dxgi(v.format), tex.sampled_only, features, is_depth);
         pso::WgpuTextureFormat fmt = resolved.format;
         // Reconcile against the host texture's actual created format (e.g. R11G11B10_FLOAT or
         // RGBA8_SNORM render targets promoted to rgba16float cannot take a rg11b10ufloat view;
@@ -4734,7 +4817,7 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uin
     }
     const std::span<const uint32_t> values = root_args_.root_constants(bind_point, parameter_index);
     RootConstantUpload& upload = root_uploads_[static_cast<uint32_t>(bind_point) & 1u][parameter_index];
-    if (upload.valid && std::equal(values.begin(), values.end(), upload.values.begin(), upload.values.end())) {
+    if (upload.matches(values)) {
         return upload.offset;
     }
     const uint32_t buffer_id = device_.ensure_root_constant_ring(encoder_);
@@ -4750,14 +4833,16 @@ uint32_t CommandListBridge::upload_root_constants(d3d::BindPoint bind_point, uin
     const uint32_t words = bytes / 4u;
     if (words <= 64u) {
         uint32_t stack_data[64] = {};
-        std::copy(values.begin(), values.end(), stack_data);
+        if (!values.empty()) {
+            std::memcpy(stack_data, values.data(), values.size() * sizeof(uint32_t));
+        }
         encoder_.write_buffer(buffer_id, offset, stack_data, bytes);
     } else {
         std::vector<uint32_t> data(words, 0u);
         std::copy(values.begin(), values.end(), data.begin());
         encoder_.write_buffer(buffer_id, offset, data.data(), bytes);
     }
-    upload.values.assign(values.begin(), values.end());
+    upload.assign(values);
     upload.offset = offset;
     upload.valid = true;
     ++stats_.root_constant_uploads;
@@ -4911,11 +4996,24 @@ bool CommandListBridge::binds_retired(d3d::CachedBindGroup* cached) const {
     if (epoch == cached->retire_epoch) {
         return false;
     }
+    uint32_t stack_ids[32];
+    size_t count = 0;
     for (const d3d::BindGroupEntry& e : cached->entries) {
         if ((e.kind == d3d::BindResourceKind::TextureView || e.kind == d3d::BindResourceKind::Buffer) &&
-            e.resource_id != 0 && device_.retired(e.resource_id)) {
-            return true;
+            e.resource_id != 0) {
+            if (count < std::size(stack_ids)) {
+                stack_ids[count++] = e.resource_id;
+            } else {
+                if (device_.any_retired_resources(std::span<const uint32_t>(stack_ids, count))) {
+                    return true;
+                }
+                count = 0;
+                stack_ids[count++] = e.resource_id;
+            }
         }
+    }
+    if (count != 0 && device_.any_retired_resources(std::span<const uint32_t>(stack_ids, count))) {
+        return true;
     }
     cached->retire_epoch = epoch;
     return false;
@@ -4923,6 +5021,9 @@ bool CommandListBridge::binds_retired(d3d::CachedBindGroup* cached) const {
 
 uint64_t CommandListBridge::residency_key(const d3d::CachedBindGroup& cached) const {
     uint64_t h = 0xcbf29ce484222325ull;
+    if (!device_.has_any_mip_offset_or_floor()) [[likely]] {
+        return h;
+    }
     for (const d3d::BindGroupEntry& e : cached.entries) {
         if (e.kind != d3d::BindResourceKind::TextureView || e.resource_id == 0 ||
             e.view.kind != d3d::DescriptorKind::Srv) {
@@ -6437,17 +6538,17 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
             }
         }
         const uint32_t* offsets_ptr = heap_offsets.empty() ? stack_offsets.data() : heap_offsets.data();
-        const bool same_offsets = b.dynamic_offsets.size() == offset_count &&
-                                  (offset_count == 0 ||
-                                   std::memcmp(b.dynamic_offsets.data(), offsets_ptr,
-                                               offset_count * sizeof(uint32_t)) == 0);
-        if (b.bind_group_id != bind_group_id || !same_offsets || b.member != member) {
+        if (b.bind_group_id != bind_group_id || !b.same_offsets(offsets_ptr, offset_count) || b.member != member) {
             const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), bind_group_id, offset_count, 0u};
             const size_t at = encoder_.size();
-            encoder_.emit_packet(GpuOpcode::SetBindGroup2, &header, sizeof(header), offsets_ptr,
-                                 static_cast<uint32_t>(offset_count * sizeof(uint32_t)));
+            if (offset_count == 0) {
+                encoder_.emit_pod(GpuOpcode::SetBindGroup2, header);
+            } else {
+                encoder_.emit_pod_with_tail(GpuOpcode::SetBindGroup2, header, offsets_ptr,
+                                            static_cast<uint32_t>(offset_count * sizeof(uint32_t)));
+            }
             b.bind_group_id = bind_group_id;
-            b.dynamic_offsets.assign(offsets_ptr, offsets_ptr + offset_count);
+            b.assign_offsets(offsets_ptr, offset_count);
             b.member = member;
             if (memory_index < memory_groups_.size()) {
                 memory_groups_[memory_index].set_offsets.push_back(
@@ -6546,29 +6647,49 @@ bool CommandListBridge::prepare_render_draw() {
 }
 
 void CommandListBridge::apply_input_assembler(bool indexed) {
-    if (graphics_pso_ != nullptr) {
-        const uint32_t mask = graphics_pso_->pso().translation().default_vertex_slot_mask;
-        for (uint32_t slot = 0; mask != 0 && slot < pso::kMaxVertexBuffers; ++slot) {
-            if ((mask & (1u << slot)) != 0) {
-                encoder_.set_vertex_buffer(slot, device_.ensure_default_vertex_buffer(encoder_), 0);
+    uint32_t ia_ids[pso::kMaxVertexBuffers + 1] = {};
+    size_t ia_id_count = 0;
+
+    const uint32_t default_mask =
+        graphics_pso_ != nullptr ? graphics_pso_->pso().translation().default_vertex_slot_mask : 0u;
+    if (default_mask != 0) [[unlikely]] {
+        const uint32_t def_id = device_.ensure_default_vertex_buffer(encoder_);
+        uint32_t rem = default_mask & ((1u << pso::kMaxVertexBuffers) - 1u);
+        while (rem != 0) {
+            const uint32_t slot = static_cast<uint32_t>(std::countr_zero(rem));
+            rem &= rem - 1u;
+            if (pass_vertex_buffers_[slot].buffer_id != def_id || pass_vertex_buffers_[slot].offset != 0) {
+                encoder_.set_vertex_buffer(slot, def_id, 0);
+                pass_vertex_buffers_[slot] = VertexBinding{def_id, 0};
             }
         }
     }
-    for (uint32_t slot = 0; slot < pso::kMaxVertexBuffers; ++slot) {
-        if (vertex_buffers_[slot].buffer_id != 0) {
-            note_recorded_resource(vertex_buffers_[slot].buffer_id);
-        }
-        if ((vertex_dirty_ & (1u << slot)) != 0 && vertex_buffers_[slot].buffer_id != 0) {
-            encoder_.set_vertex_buffer(slot, vertex_buffers_[slot].buffer_id, vertex_buffers_[slot].offset);
+
+    uint32_t rem_vb = active_vertex_slots_;
+    while (rem_vb != 0) {
+        const uint32_t slot = static_cast<uint32_t>(std::countr_zero(rem_vb));
+        rem_vb &= rem_vb - 1u;
+        const VertexBinding& vb = vertex_buffers_[slot];
+        ia_ids[ia_id_count++] = vb.buffer_id;
+        if ((default_mask & (1u << slot)) == 0 &&
+            (pass_vertex_buffers_[slot].buffer_id != vb.buffer_id || pass_vertex_buffers_[slot].offset != vb.offset)) {
+            encoder_.set_vertex_buffer(slot, vb.buffer_id, vb.offset);
+            pass_vertex_buffers_[slot] = vb;
         }
     }
-    vertex_dirty_ = 0;
+
     if (indexed && index_buffer_.buffer_id != 0) {
-        note_recorded_resource(index_buffer_.buffer_id);
-        if (index_dirty_) {
+        ia_ids[ia_id_count++] = index_buffer_.buffer_id;
+        if (pass_index_buffer_.buffer_id != index_buffer_.buffer_id ||
+            pass_index_buffer_.format != index_buffer_.format ||
+            pass_index_buffer_.offset != index_buffer_.offset) {
             encoder_.set_index_buffer(index_buffer_.buffer_id, index_buffer_.format, index_buffer_.offset);
-            index_dirty_ = false;
+            pass_index_buffer_ = index_buffer_;
         }
+    }
+
+    if (ia_id_count != 0) {
+        note_recorded_resources(std::span<const uint32_t>(ia_ids, ia_id_count));
     }
 }
 
@@ -6880,10 +7001,13 @@ void CommandListBridge::Dispatch(uint32_t thread_group_count_x,
         encoder_.set_compute_pipeline(state->pipeline_id_);
         for (size_t g = 0; g < compute_groups_.size(); ++g) {
             const BoundGroup& b = compute_groups_[g];
-            const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), b.bind_group_id,
-                                                 static_cast<uint32_t>(b.dynamic_offsets.size()), 0u};
-            encoder_.emit_packet(GpuOpcode::SetBindGroup2, &header, sizeof(header), b.dynamic_offsets.data(),
-                                 static_cast<uint32_t>(b.dynamic_offsets.size() * sizeof(uint32_t)));
+            const GpuSetBindGroup2Payload header{static_cast<uint32_t>(g), b.bind_group_id, b.offsets_size(), 0u};
+            if (b.offsets_size() == 0) {
+                encoder_.emit_pod(GpuOpcode::SetBindGroup2, header);
+            } else {
+                encoder_.emit_pod_with_tail(GpuOpcode::SetBindGroup2, header, b.offsets_data(),
+                                            static_cast<uint32_t>(b.offsets_size() * sizeof(uint32_t)));
+            }
         }
     }
     encoder_.dispatch_compute(thread_group_count_x, thread_group_count_y, thread_group_count_z);

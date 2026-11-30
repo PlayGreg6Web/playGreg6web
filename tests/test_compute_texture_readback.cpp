@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "gpu/compute_texture_readback.h"
@@ -158,6 +159,78 @@ void test_gate_completion_callback() {
     gate.poll();
     CHECK(order.size() == 2);  // never run twice
 }
+
+// Exercises ReadbackGate lock-free idle park/poll/is_complete fast paths, fixed-size circular
+// completed_ring_ wraparound, 32-bit sequence wraparound, and concurrent park/release FIFO order.
+void test_readback_gate_fast_paths_and_ring_wrap() {
+    d3d12_guest::ReadbackGate gate(/*hold=*/true, std::chrono::milliseconds(5000), /*ring_capacity=*/16);
+    auto* done = reinterpret_cast<std::atomic<uint32_t>*>(gate.done_address());
+
+    // 1. Idle fast path: park() returns false and poll() returns 0 with zero readbacks issued.
+    bool ran = false;
+    CHECK(!gate.park([&] { ran = true; }));
+    CHECK(!ran);
+    CHECK(gate.poll() == 0);
+    CHECK(gate.is_complete(0));
+    CHECK(!gate.is_complete(1));
+
+    // 2. Issue 24 readbacks (> ring_capacity 16), complete them all, verify circular completed_ring_
+    //    retains the newest 16 in exact FIFO order and lock-free is_complete() returns true.
+    for (uint32_t i = 1; i <= 24; ++i) {
+        const uint64_t seq = gate.issue64(0, 64, d3d12_guest::ReadbackKind::ComputeReadback, i);
+        CHECK(seq == i);
+    }
+    CHECK(gate.pending_count() == 24);
+    CHECK(!gate.is_complete(1));
+    done->fetch_add(24, std::memory_order_release);
+    CHECK(gate.try_poll_slot(24));
+    CHECK(gate.is_complete(1));
+    CHECK(gate.is_complete(24));
+    CHECK(gate.pending_count() == 0);
+
+    // Partial drain (6 slots), then full drain (10 slots) -> total 16 newest (seq 9..24).
+    std::vector<d3d12_guest::ReadbackSlot> drained;
+    CHECK(gate.drain_completed_slots(&drained, 6) == 6);
+    CHECK(drained.size() == 6);
+    CHECK(gate.drain_completed_slots(&drained, 0) == 10);
+    CHECK(drained.size() == 16);
+    for (size_t i = 0; i < drained.size(); ++i) {
+        CHECK(drained[i].seq == 9u + i);
+        CHECK(drained[i].tag == 9u + i);
+        CHECK(drained[i].completed);
+    }
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 0);
+
+    // Now completely idle again -> lock-free park() returns false!
+    CHECK(!gate.park([&] { ran = true; }));
+    CHECK(!ran);
+
+    // 3. 32-bit wraparound across 0xFFFFFFFF -> 0x100000000 with parked FIFO signals.
+    CHECK(gate.seed_sequence_for_testing(0xFFFFFFFEull));
+    const uint64_t w1 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 101);
+    const uint64_t w2 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 102);
+    const uint64_t w3 = gate.issue64(0, 16, d3d12_guest::ReadbackKind::Buffer, 103);
+    CHECK(w1 == 0xFFFFFFFFull && w2 == 0x100000000ull && w3 == 0x100000001ull);
+    std::vector<int> released;
+    CHECK(gate.park([&] { released.push_back(1); }));
+    CHECK(gate.park([&] { released.push_back(2); }));
+    CHECK(released.empty());
+    done->fetch_add(3, std::memory_order_release);
+    gate.notify();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (gate.stats().signals_pending != 0 && std::chrono::steady_clock::now() < deadline) {
+        gate.poll();
+        std::this_thread::yield();
+    }
+    CHECK(gate.stats().signals_pending == 0);
+    CHECK(gate.is_complete(w3));
+    CHECK(released.size() == 2 && released[0] == 1 && released[1] == 2);
+
+    // Drain with null out pointer resets completed_count_ cleanly.
+    CHECK(gate.drain_completed_slots(nullptr, 2) == 2);
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 1);
+    CHECK(gate.drain_completed_slots(nullptr, 0) == 0);
+}
 }  // namespace
 
 int main() {
@@ -165,6 +238,7 @@ int main() {
     test_plan_rejects();
     test_never_fabricated();
     test_gate_completion_callback();
+    test_readback_gate_fast_paths_and_ring_wrap();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

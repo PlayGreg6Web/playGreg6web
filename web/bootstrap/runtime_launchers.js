@@ -486,8 +486,13 @@ export function createRuntimeLaunchers({
     }
 
     let stopped = false;
+    let stopPromise = null;
+    const perfUpdateOpts = { framesPresented: 0, detailedFrameRecorded: false };
 
     const onWorkerError = (ev) => {
+      if (stopped || state.destroyed) {
+        return;
+      }
       const errObj =
         ev && ev.error !== undefined && ev.error !== null
           ? ev.error
@@ -519,6 +524,9 @@ export function createRuntimeLaunchers({
     };
 
     const onMessageError = (ev) => {
+      if (stopped || state.destroyed) {
+        return;
+      }
       crashReporter.recordError(
         'worker_error',
         new Error('Wasm64 loader worker message deserialization error'),
@@ -536,293 +544,350 @@ export function createRuntimeLaunchers({
 
     let usedAddEventListener = false;
     let prevOnError = null;
-    if (isEventTargetLike(worker)) {
-      usedAddEventListener = true;
-      worker.addEventListener('error', onWorkerError);
-      worker.addEventListener('messageerror', onMessageError);
-    } else {
-      prevOnError = worker.onerror ?? null;
-      worker.onerror = onWorkerError;
-    }
-
     let attachedWorkerMessageListener = false;
-    if (typeof worker.addEventListener === 'function') {
-      try {
-        worker.addEventListener('message', onWorkerMessage);
-        attachedWorkerMessageListener = true;
-      } catch {
-        attachedWorkerMessageListener = false;
-      }
-    }
-
     let progressChannel = null;
-    let lastLoggedFrameNumber = 0;
-    let lastLoggedFrameAtMs = -Infinity;
-    let lastHudFrameMetricsAtMs = -Infinity;
-    const BroadcastChannelCtor =
-      windowObj && typeof windowObj.BroadcastChannel === 'function'
-        ? windowObj.BroadcastChannel
-        : null;
-    if (BroadcastChannelCtor) {
-      try {
-        progressChannel = new BroadcastChannelCtor('game-progress');
-        progressChannel.onmessage = (ev) => {
-          const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : null;
-          if (!data) return;
 
-          // W366 fast-path: pure per-frame progress labels (`WebGPU frame #N presented`)
-          // arrive at 30-60 Hz; bypass 32-source loader/perf scanning and performance.memory
-          // sampling when no extra telemetry keys are attached.
-          let fastPresentedFrameNum = null;
-          if (
-            data.type === undefined &&
-            data.error === undefined &&
-            data.metrics === undefined &&
-            typeof data.label === 'string'
-          ) {
-            const parsedNum = parseWebGpuFramePresentedLabel(data.label);
-            if (parsedNum !== null) {
-              let hasExtraKeys = false;
-              for (const key in data) {
-                if (
-                  key !== 'label' &&
-                  key !== 'framesPresented' &&
-                  key !== 'presentCount' &&
-                  key !== 'frame' &&
-                  key !== 'frameCount' &&
-                  key !== 'timestampMs' &&
-                  key !== 'drawCalls' &&
-                  key !== 'packetsProcessed' &&
-                  key !== 'packetCount' &&
-                  key !== 'computeDispatches'
-                ) {
-                  hasExtraKeys = true;
-                  break;
-                }
-              }
-              if (!hasExtraKeys) {
-                fastPresentedFrameNum = parsedNum;
-              }
-            }
-          }
+    const detachWorkerListenersAndChannel = () => {
+      if (usedAddEventListener) {
+        usedAddEventListener = false;
+        try {
+          worker.removeEventListener('error', onWorkerError);
+          worker.removeEventListener('messageerror', onMessageError);
+        } catch {
+          // Ignore listener removal errors.
+        }
+      } else if (worker.onerror === onWorkerError) {
+        worker.onerror = prevOnError;
+      }
 
-          if (fastPresentedFrameNum === null) {
-            if (actions.handleWorkerMessage(data)) {
-              return;
-            }
-            actions.ingestGpuAdapterFromPayload(data);
-            actions.ingestLoaderTelemetry(data, { notify: true, parseLabel: true });
-            if (data.metrics && hud && typeof hud.updateMetrics === 'function') {
-              try {
-                hud.updateMetrics(data.metrics);
-              } catch {
-                // Ignore HUD errors.
-              }
-            }
+      if (attachedWorkerMessageListener) {
+        attachedWorkerMessageListener = false;
+        if (typeof worker.removeEventListener === 'function') {
+          try {
+            worker.removeEventListener('message', onWorkerMessage);
+          } catch {
+            // Ignore listener removal errors.
           }
-          if (data.error) {
-            // Skip duplicate worker_error crash/HUD logging when loader.js already
-            // forwards the structured `gpu-validation-error` message over postMessage.
-            if (data.gpuValidationForwarded === true) {
-              return;
-            }
-            crashReporter.recordError('worker_error', String(data.error), {
-              source: 'loader',
-            });
-            actions.feedBootLog(`ERROR: ${data.error}`);
-            if (hud && typeof hud.appendLog === 'function') {
-              try {
-                hud.appendLog(`ERROR: ${data.error}`, 'error');
-              } catch {
-                // Ignore HUD errors.
-              }
-            }
-          } else if (data.label) {
-            const labelStr = String(data.label);
-            const presentedFrameNum =
-              fastPresentedFrameNum !== null
-                ? fastPresentedFrameNum
-                : parseWebGpuFramePresentedLabel(labelStr);
-            if (presentedFrameNum !== null) {
-              const frameNowMs = now();
-              state.wgpuFramesPresented = Math.max(state.wgpuFramesPresented, presentedFrameNum);
-              state.gpuTelemetry.presentCount = Math.max(
-                state.gpuTelemetry.presentCount,
-                presentedFrameNum
-              );
-              actions.recordRealWasmPerfUpdate(data, { framesPresented: presentedFrameNum });
-              if (!state.firstPresentNotified && presentedFrameNum >= 1) {
-                actions.notifyFirstPresent({
-                  source: 'wgpu_worker',
-                  frameIndex: 0,
-                  framesPresented: presentedFrameNum,
-                });
-              }
-              if (actions.isSplashOverlayHolding()) {
-                actions.updateSplashLoadingAssetsProgress();
-              }
-              const hudFrameThrottleMs = isHudHidden()
-                ? HIDDEN_HUD_FRAME_METRICS_THROTTLE_MS
-                : FRAME_PRESENTED_HUD_THROTTLE_MS;
-              if (
-                hud &&
-                typeof hud.updateMetrics === 'function' &&
-                (presentedFrameNum === 1 ||
-                  frameNowMs - lastHudFrameMetricsAtMs >= hudFrameThrottleMs)
-              ) {
-                lastHudFrameMetricsAtMs = frameNowMs;
-                try {
-                  const snap =
-                    perfMonitor && typeof perfMonitor.getSnapshot === 'function'
-                      ? perfMonitor.getSnapshot()
-                      : null;
-                  const metricsPatch = {
-                    framesPresented: state.wgpuFramesPresented,
-                    totalFrames: state.wgpuFramesPresented,
-                  };
-                  if (
-                    snap &&
-                    snap.frames &&
-                    typeof snap.frames.fps === 'number' &&
-                    Number.isFinite(snap.frames.fps) &&
-                    snap.frames.fps > 0
-                  ) {
-                    metricsPatch.fps = snap.frames.fps;
-                  }
-                  hud.updateMetrics(metricsPatch);
-                } catch {
-                  // Ignore HUD metrics errors.
-                }
-              }
-              if (
-                shouldLogWebGpuPresentedFrame(presentedFrameNum, {
-                  lastLoggedFrame: lastLoggedFrameNumber,
-                  lastLoggedAtMs: lastLoggedFrameAtMs,
-                  nowMs: frameNowMs,
-                })
-              ) {
-                lastLoggedFrameNumber = presentedFrameNum;
-                lastLoggedFrameAtMs = frameNowMs;
-                crashReporter.recordLog('info', 'loader', labelStr);
-                actions.feedBootLog(labelStr);
-                if (hud && typeof hud.appendLog === 'function') {
-                  try {
-                    hud.appendLog(labelStr, 'info');
-                  } catch {
-                    // Ignore HUD errors.
-                  }
-                }
-              }
-              return;
-            }
-            crashReporter.recordLog('info', 'loader', labelStr);
-            actions.feedBootLog(labelStr);
-            if (hud && typeof hud.appendLog === 'function') {
-              try {
-                hud.appendLog(labelStr, labelStr.includes('ready') ? 'ok' : 'info');
-              } catch {
-                // Ignore HUD errors.
-              }
-            }
+        }
+      }
+
+      if (progressChannel) {
+        try {
+          progressChannel.onmessage = null;
+          if (typeof progressChannel.close === 'function') {
+            progressChannel.close();
           }
-        };
-      } catch {
+        } catch {
+          // Ignore channel close errors.
+        }
         progressChannel = null;
       }
-    }
+    };
 
-    if (typeof worker.postMessage === 'function') {
-      let transferCanvas = state.canvas;
-      let transferList = null;
-      if (state.canvas && typeof state.canvas.transferControlToOffscreen === 'function') {
-        if (!state.canvasTransferredToOffscreen) {
-          const offscreen = state.canvas.transferControlToOffscreen();
-          state.canvasTransferredToOffscreen = true;
-          state.transferredOffscreenCanvas = offscreen;
-          transferCanvas = offscreen;
-          transferList = [offscreen];
-        } else if (
-          state.canvas.parentNode &&
-          typeof state.canvas.cloneNode === 'function' &&
-          typeof state.canvas.parentNode.replaceChild === 'function'
-        ) {
-          const freshCanvas = state.canvas.cloneNode(false);
-          state.canvas.parentNode.replaceChild(freshCanvas, state.canvas);
-          state.canvas = freshCanvas;
-          const offscreen = state.canvas.transferControlToOffscreen();
-          state.transferredOffscreenCanvas = offscreen;
-          transferCanvas = offscreen;
-          transferList = [offscreen];
-        } else if (state.transferredOffscreenCanvas) {
-          transferCanvas = state.transferredOffscreenCanvas;
+    try {
+      if (isEventTargetLike(worker)) {
+        usedAddEventListener = true;
+        worker.addEventListener('error', onWorkerError);
+        worker.addEventListener('messageerror', onMessageError);
+      } else {
+        prevOnError = worker.onerror ?? null;
+        worker.onerror = onWorkerError;
+      }
+
+      if (typeof worker.addEventListener === 'function') {
+        try {
+          worker.addEventListener('message', onWorkerMessage);
+          attachedWorkerMessageListener = true;
+        } catch {
+          attachedWorkerMessageListener = false;
         }
       }
 
-      const pendingHandoff = state.pendingPgimHandoff;
-      state.pendingPgimHandoff = null;
-      const preloadedPgimEntries = [];
-      if (Array.isArray(pendingHandoff)) {
-        const seenBuffers = new Set();
-        for (let i = 0; i < pendingHandoff.length; i += 1) {
-          const item = pendingHandoff[i];
-          const buf = item && typeof item === 'object' ? item.buffer : null;
-          if (
-            item &&
-            typeof item.url === 'string' &&
-            item.url.length > 0 &&
-            item.versionVerified === true &&
-            buf instanceof ArrayBuffer &&
-            !buf.detached &&
-            buf.byteLength > 0 &&
-            !seenBuffers.has(buf)
-          ) {
-            seenBuffers.add(buf);
-            preloadedPgimEntries.push({
-              url: item.url,
-              buffer: buf,
-              size: buf.byteLength,
-              etag: item.etag ?? null,
-              lastModified: item.lastModified ?? null,
-              versionVerified: true,
-              validatorStrength: item.validatorStrength ?? null,
-              versionProvenance: item.versionProvenance ?? null,
-              createdAtMs: item.createdAtMs ?? null,
-            });
-            if (!transferList) {
-              transferList = [];
+      let lastLoggedFrameNumber = 0;
+      let lastLoggedFrameAtMs = -Infinity;
+      let lastHudFrameMetricsAtMs = -Infinity;
+      const BroadcastChannelCtor =
+        windowObj && typeof windowObj.BroadcastChannel === 'function'
+          ? windowObj.BroadcastChannel
+          : null;
+      if (BroadcastChannelCtor) {
+        try {
+          progressChannel = new BroadcastChannelCtor('game-progress');
+          progressChannel.onmessage = (ev) => {
+            if (stopped || state.destroyed) return;
+            const data = ev && ev.data && typeof ev.data === 'object' ? ev.data : null;
+            if (!data) return;
+
+            // W366 fast-path: pure per-frame progress labels (`WebGPU frame #N presented`)
+            // arrive at 30-60 Hz; bypass 32-source loader/perf scanning and performance.memory
+            // sampling when no extra telemetry keys are attached.
+            let fastPresentedFrameNum = null;
+            if (
+              data.type === undefined &&
+              data.error === undefined &&
+              data.metrics === undefined &&
+              typeof data.label === 'string'
+            ) {
+              const parsedNum = parseWebGpuFramePresentedLabel(data.label);
+              if (parsedNum !== null) {
+                let hasExtraKeys = false;
+                for (const key in data) {
+                  if (
+                    key !== 'label' &&
+                    key !== 'framesPresented' &&
+                    key !== 'presentCount' &&
+                    key !== 'frame' &&
+                    key !== 'frameCount' &&
+                    key !== 'timestampMs' &&
+                    key !== 'drawCalls' &&
+                    key !== 'packetsProcessed' &&
+                    key !== 'packetCount' &&
+                    key !== 'computeDispatches'
+                  ) {
+                    hasExtraKeys = true;
+                    break;
+                  }
+                }
+                if (!hasExtraKeys) {
+                  fastPresentedFrameNum = parsedNum;
+                }
+              }
             }
-            transferList.push(buf);
-          }
-          if (item && typeof item === 'object') {
-            item.buffer = null;
-          }
+
+            if (fastPresentedFrameNum === null) {
+              if (actions.handleWorkerMessage(data)) {
+                return;
+              }
+              actions.ingestGpuAdapterFromPayload(data);
+              actions.ingestLoaderTelemetry(data, { notify: true, parseLabel: true });
+              if (data.metrics && hud && typeof hud.updateMetrics === 'function') {
+                try {
+                  hud.updateMetrics(data.metrics);
+                } catch {
+                  // Ignore HUD errors.
+                }
+              }
+            }
+            if (data.error) {
+              // Skip duplicate worker_error crash/HUD logging when loader.js already
+              // forwards the structured `gpu-validation-error` message over postMessage.
+              if (data.gpuValidationForwarded === true) {
+                return;
+              }
+              crashReporter.recordError('worker_error', String(data.error), {
+                source: 'loader',
+              });
+              actions.feedBootLog(`ERROR: ${data.error}`);
+              if (hud && typeof hud.appendLog === 'function') {
+                try {
+                  hud.appendLog(`ERROR: ${data.error}`, 'error');
+                } catch {
+                  // Ignore HUD errors.
+                }
+              }
+            } else if (data.label) {
+              const labelStr = String(data.label);
+              const presentedFrameNum =
+                fastPresentedFrameNum !== null
+                  ? fastPresentedFrameNum
+                  : parseWebGpuFramePresentedLabel(labelStr);
+              if (presentedFrameNum !== null) {
+                const frameNowMs = now();
+                state.wgpuFramesPresented = Math.max(state.wgpuFramesPresented, presentedFrameNum);
+                state.gpuTelemetry.presentCount = Math.max(
+                  state.gpuTelemetry.presentCount,
+                  presentedFrameNum
+                );
+                perfUpdateOpts.framesPresented = presentedFrameNum;
+                actions.recordRealWasmPerfUpdate(data, perfUpdateOpts);
+                if (!state.firstPresentNotified && presentedFrameNum >= 1) {
+                  actions.notifyFirstPresent({
+                    source: 'wgpu_worker',
+                    frameIndex: 0,
+                    framesPresented: presentedFrameNum,
+                  });
+                }
+                if (actions.isSplashOverlayHolding()) {
+                  actions.updateSplashLoadingAssetsProgress();
+                }
+                const hudFrameThrottleMs = isHudHidden()
+                  ? HIDDEN_HUD_FRAME_METRICS_THROTTLE_MS
+                  : FRAME_PRESENTED_HUD_THROTTLE_MS;
+                if (
+                  hud &&
+                  typeof hud.updateMetrics === 'function' &&
+                  (presentedFrameNum === 1 ||
+                    frameNowMs - lastHudFrameMetricsAtMs >= hudFrameThrottleMs)
+                ) {
+                  lastHudFrameMetricsAtMs = frameNowMs;
+                  try {
+                    const snap =
+                      perfMonitor && typeof perfMonitor.getSnapshot === 'function'
+                        ? perfMonitor.getSnapshot()
+                        : null;
+                    const metricsPatch = {
+                      framesPresented: state.wgpuFramesPresented,
+                      totalFrames: state.wgpuFramesPresented,
+                    };
+                    if (
+                      snap &&
+                      snap.frames &&
+                      typeof snap.frames.fps === 'number' &&
+                      Number.isFinite(snap.frames.fps) &&
+                      snap.frames.fps > 0
+                    ) {
+                      metricsPatch.fps = snap.frames.fps;
+                    }
+                    hud.updateMetrics(metricsPatch);
+                  } catch {
+                    // Ignore HUD metrics errors.
+                  }
+                }
+                if (
+                  shouldLogWebGpuPresentedFrame(presentedFrameNum, {
+                    lastLoggedFrame: lastLoggedFrameNumber,
+                    lastLoggedAtMs: lastLoggedFrameAtMs,
+                    nowMs: frameNowMs,
+                  })
+                ) {
+                  lastLoggedFrameNumber = presentedFrameNum;
+                  lastLoggedFrameAtMs = frameNowMs;
+                  crashReporter.recordLog('info', 'loader', labelStr);
+                  actions.feedBootLog(labelStr);
+                  if (hud && typeof hud.appendLog === 'function') {
+                    try {
+                      hud.appendLog(labelStr, 'info');
+                    } catch {
+                      // Ignore HUD errors.
+                    }
+                  }
+                }
+                return;
+              }
+              crashReporter.recordLog('info', 'loader', labelStr);
+              actions.feedBootLog(labelStr);
+              if (hud && typeof hud.appendLog === 'function') {
+                try {
+                  hud.appendLog(labelStr, labelStr.includes('ready') ? 'ok' : 'info');
+                } catch {
+                  // Ignore HUD errors.
+                }
+              }
+            }
+          };
+        } catch {
+          progressChannel = null;
         }
       }
 
-      const initPayload = {
-        canvas: transferCanvas,
-        width: pixelWidth,
-        height: pixelHeight,
-        devicePixelRatio: 1,
-        ...(swapchainOptions ? { swapchainOptions } : {}),
-        inputSab: inputBridge.sab,
-        audioSab: audioEngine.sab,
-        dataBase,
-        ...bootForwardFields,
-        ...(preloadedPgimEntries.length > 0 ? { preloadedPgimEntries } : {}),
-      };
-      try {
-        if (transferList && transferList.length > 0) {
-          worker.postMessage(initPayload, transferList);
-        } else {
-          worker.postMessage(initPayload);
+      if (typeof worker.postMessage === 'function') {
+        let transferCanvas = state.canvas;
+        let transferList = null;
+        if (state.canvas && typeof state.canvas.transferControlToOffscreen === 'function') {
+          if (!state.canvasTransferredToOffscreen) {
+            const offscreen = state.canvas.transferControlToOffscreen();
+            state.canvasTransferredToOffscreen = true;
+            state.transferredOffscreenCanvas = offscreen;
+            transferCanvas = offscreen;
+            transferList = [offscreen];
+          } else if (
+            state.canvas.parentNode &&
+            typeof state.canvas.cloneNode === 'function' &&
+            typeof state.canvas.parentNode.replaceChild === 'function'
+          ) {
+            const freshCanvas = state.canvas.cloneNode(false);
+            state.canvas.parentNode.replaceChild(freshCanvas, state.canvas);
+            state.canvas = freshCanvas;
+            const offscreen = state.canvas.transferControlToOffscreen();
+            state.transferredOffscreenCanvas = offscreen;
+            transferCanvas = offscreen;
+            transferList = [offscreen];
+          } else if (state.transferredOffscreenCanvas) {
+            transferCanvas = state.transferredOffscreenCanvas;
+          }
         }
-      } catch (err) {
-        for (let i = 0; i < preloadedPgimEntries.length; i += 1) {
-          preloadedPgimEntries[i].buffer = null;
+
+        const pendingHandoff = state.pendingPgimHandoff;
+        state.pendingPgimHandoff = null;
+        const preloadedPgimEntries = [];
+        if (Array.isArray(pendingHandoff)) {
+          const seenBuffers = new Set();
+          for (let i = 0; i < pendingHandoff.length; i += 1) {
+            const item = pendingHandoff[i];
+            const buf = item && typeof item === 'object' ? item.buffer : null;
+            if (
+              item &&
+              typeof item.url === 'string' &&
+              item.url.length > 0 &&
+              item.versionVerified === true &&
+              buf instanceof ArrayBuffer &&
+              !buf.detached &&
+              buf.byteLength > 0 &&
+              !seenBuffers.has(buf)
+            ) {
+              seenBuffers.add(buf);
+              preloadedPgimEntries.push({
+                url: item.url,
+                buffer: buf,
+                size: buf.byteLength,
+                etag: item.etag ?? null,
+                lastModified: item.lastModified ?? null,
+                versionVerified: true,
+                validatorStrength: item.validatorStrength ?? null,
+                versionProvenance: item.versionProvenance ?? null,
+                createdAtMs: item.createdAtMs ?? null,
+              });
+              if (!transferList) {
+                transferList = [];
+              }
+              transferList.push(buf);
+            }
+            if (item && typeof item === 'object') {
+              item.buffer = null;
+            }
+          }
         }
-        throw err;
+
+        const initPayload = {
+          canvas: transferCanvas,
+          width: pixelWidth,
+          height: pixelHeight,
+          devicePixelRatio: 1,
+          ...(swapchainOptions ? { swapchainOptions } : {}),
+          inputSab: inputBridge.sab,
+          audioSab: audioEngine.sab,
+          dataBase,
+          ...bootForwardFields,
+          ...(preloadedPgimEntries.length > 0 ? { preloadedPgimEntries } : {}),
+        };
+        try {
+          if (transferList && transferList.length > 0) {
+            worker.postMessage(initPayload, transferList);
+          } else {
+            worker.postMessage(initPayload);
+          }
+        } catch (err) {
+          for (let i = 0; i < preloadedPgimEntries.length; i += 1) {
+            preloadedPgimEntries[i].buffer = null;
+          }
+          throw err;
+        }
       }
+    } catch (initErr) {
+      stopped = true;
+      detachWorkerListenersAndChannel();
+      try {
+        if (typeof worker.terminate === 'function') {
+          worker.terminate();
+        } else if (typeof worker.stop === 'function') {
+          await worker.stop();
+        } else if (typeof worker.destroy === 'function') {
+          await worker.destroy();
+        }
+      } catch {
+        // Preserve original init error.
+      }
+      throw initErr;
     }
 
     if (
@@ -881,58 +946,35 @@ export function createRuntimeLaunchers({
         }
         return false;
       },
-      async stop() {
+      stop() {
+        if (stopPromise) {
+          return stopPromise;
+        }
         if (stopped) {
-          return;
+          return Promise.resolve();
         }
         stopped = true;
+        detachWorkerListenersAndChannel();
 
-        if (usedAddEventListener) {
-          worker.removeEventListener('error', onWorkerError);
-          worker.removeEventListener('messageerror', onMessageError);
-        } else if (worker.onerror === onWorkerError) {
-          worker.onerror = prevOnError;
-        }
-
-        if (attachedWorkerMessageListener) {
-          attachedWorkerMessageListener = false;
-          if (typeof worker.removeEventListener === 'function') {
-            try {
-              worker.removeEventListener('message', onWorkerMessage);
-            } catch {
-              // Ignore listener removal errors.
-            }
-          }
-        }
-
-        if (progressChannel) {
+        stopPromise = (async () => {
           try {
-            progressChannel.onmessage = null;
-            if (typeof progressChannel.close === 'function') {
-              progressChannel.close();
+            if (typeof worker.terminate === 'function') {
+              worker.terminate();
+            } else if (typeof worker.stop === 'function') {
+              await worker.stop();
+            } else if (typeof worker.destroy === 'function') {
+              await worker.destroy();
             }
-          } catch {
-            // Ignore channel close errors.
+          } finally {
+            if (state.activeWasmHandle === wasmHandle) {
+              state.activeWasmHandle = null;
+            }
+            if (state.activeWasmWorker === worker) {
+              state.activeWasmWorker = null;
+            }
           }
-          progressChannel = null;
-        }
-
-        try {
-          if (typeof worker.terminate === 'function') {
-            worker.terminate();
-          } else if (typeof worker.stop === 'function') {
-            await worker.stop();
-          } else if (typeof worker.destroy === 'function') {
-            await worker.destroy();
-          }
-        } finally {
-          if (state.activeWasmHandle === wasmHandle) {
-            state.activeWasmHandle = null;
-          }
-          if (state.activeWasmWorker === worker) {
-            state.activeWasmWorker = null;
-          }
-        }
+        })();
+        return stopPromise;
       },
       destroy() {
         return this.stop();
@@ -1051,39 +1093,64 @@ export function createRuntimeLaunchers({
         });
     }
 
-    const runner = new SmokeDemoRunner({
-      ...smokeDemoOptions,
-      device,
-      canvas: state.canvas,
-      format,
-      width: state.viewportWidth,
-      height: state.viewportHeight,
-      devicePixelRatio: state.viewportDpr,
-      inputSab: inputBridge.sab,
-      perfMonitor,
-      hud,
-      ...(resolvedRaf ? { raf: resolvedRaf } : {}),
-      ...(resolvedCancelRaf ? { cancelRaf: resolvedCancelRaf } : {}),
-      now: smokeDemoOptions.now || now,
-    });
-
-    state.activeSmokeRunner = runner;
-    if (smokeDemoOptions.autoStartLoop !== false) {
-      runner.start();
-    } else {
-      runner.init();
-    }
-    actions.notifyFirstPresent({ source: 'smoke_demo' });
-    if (actions.isSplashOverlayHolding()) {
-      actions.notifyFirstVisibleFrame({ source: 'smoke_demo' });
-    }
-
     const cleanupDeviceListeners = () => {
+      if (deviceStopped) {
+        return;
+      }
       deviceStopped = true;
       if (hasDeviceEvents) {
-        device.removeEventListener('uncapturederror', onUncapturedError);
+        try {
+          device.removeEventListener('uncapturederror', onUncapturedError);
+        } catch {
+          // Ignore listener removal errors.
+        }
       }
     };
+
+    let runner = null;
+    try {
+      runner = new SmokeDemoRunner({
+        ...smokeDemoOptions,
+        device,
+        canvas: state.canvas,
+        format,
+        width: state.viewportWidth,
+        height: state.viewportHeight,
+        devicePixelRatio: state.viewportDpr,
+        inputSab: inputBridge.sab,
+        perfMonitor,
+        hud,
+        ...(resolvedRaf ? { raf: resolvedRaf } : {}),
+        ...(resolvedCancelRaf ? { cancelRaf: resolvedCancelRaf } : {}),
+        now: smokeDemoOptions.now || now,
+      });
+
+      state.activeSmokeRunner = runner;
+      if (smokeDemoOptions.autoStartLoop !== false) {
+        runner.start();
+      } else {
+        runner.init();
+      }
+      actions.notifyFirstPresent({ source: 'smoke_demo' });
+      if (actions.isSplashOverlayHolding()) {
+        actions.notifyFirstVisibleFrame({ source: 'smoke_demo' });
+      }
+    } catch (smokeInitErr) {
+      cleanupDeviceListeners();
+      if (runner) {
+        try {
+          if (!runner.destroyed) {
+            runner.destroy();
+          }
+        } catch {
+          // Preserve original init error.
+        }
+        if (state.activeSmokeRunner === runner) {
+          state.activeSmokeRunner = null;
+        }
+      }
+      throw smokeInitErr;
+    }
 
     return {
       mode: SESSION_MODE.SMOKE,

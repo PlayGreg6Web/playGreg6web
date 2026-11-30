@@ -121,10 +121,50 @@ void test_window_and_settled_stop() {
     CHECK(lru.empty() && lru.front() == nullptr);
 }
 
+void test_same_present_and_tail_touch_edge_cases() {
+    for (size_t win : {size_t{0}, size_t{1}, size_t{2}, size_t{3}}) {
+        Lru lru(win);
+        Entry e[4];
+        lru.push_back(&e[0].node, &e[0], 5, 256, false);
+        lru.push_back(&e[1].node, &e[1], 5, 512, false);
+        lru.push_back(&e[2].node, &e[2], 5, 1024, false);
+        lru.push_back(&e[3].node, &e[3], 6, 2048, false);
+
+        auto verify_all = [&](uint64_t now) {
+            for (uint64_t need : {uint64_t{256}, uint64_t{512}, uint64_t{1024}, uint64_t{2048}}) {
+                for (bool forced : {false, true}) {
+                    CHECK(lru.find_reuse(now, forced, need, false, 2, nullptr) ==
+                          lru.find_reuse_linear(now, forced, need, false, 2, nullptr));
+                }
+            }
+        };
+
+        verify_all(8);
+        // Same-present tail no-op.
+        lru.touch(&e[3].node, 6);
+        verify_all(8);
+        // Cross-present tail update (single-node present group transitions cleanly).
+        lru.touch(&e[3].node, 7);
+        verify_all(8);
+        verify_all(9);
+        // Same-present head/middle/boundary touches stay in existing present group.
+        lru.touch(&e[0].node, 5);
+        verify_all(8);
+        lru.touch(&e[1].node, 5);
+        verify_all(8);
+        lru.touch(&e[2].node, 5);
+        verify_all(8);
+        // Same-present single-node group touch on e[3] after moving others ahead.
+        lru.touch(&e[3].node, 7);
+        verify_all(9);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_window_and_settled_stop();
+    test_same_present_and_tail_touch_edge_cases();
     test_random_sequences();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

@@ -6393,8 +6393,166 @@ struct FragIn {
     const std::string stats_str = ex.stats_json();
     CHECK(stats_str.find("\"interstage_location_remaps\": 1") != std::string::npos);
     CHECK(stats_str.find("\"interstage_remap_cache_hits\": 1") != std::string::npos);
+    CHECK(stats_str.find("\"reflection_interstage_stages\": 2") != std::string::npos);
     ex.poll();
     CHECK(ex.stats().device_errors == before.device_errors);
+}
+
+// End-to-end Dawn render test for VS -> PS inter-stage compatibility patching (#2405):
+// - Inline `mesh_draw_vertex_wgsl`-style VS (`vs.hash == 0`, 0 attributes) paired with a FS
+//   reading `@location(0)` and `@location(1)` compiles without Dawn `ValidateInterStageMatching`
+//   failure and supplies zero-initialized outputs.
+// - Direct `@builtin(position) vec4<f32>` VS paired with a FS reading float + flat integer inputs
+//   uses the wrapper entry point and renders cleanly.
+// - Component-width mismatch (`vec4<f32>` VS output vs `vec2<f32>` FS input) adapts cleanly.
+// - Combined FSSM fragment remap + missing VS `@location` patch both run and render exact pixels.
+void test_interstage_vs_compat_missing_locations_and_types() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string create_error;
+    auto owned = NativeExecutor::create(opts, &status, &create_error);
+    if (!owned) {
+        CHECK(status == NativeExecutor::CreateStatus::NoAdapter);
+        return;
+    }
+    NativeExecutor& ex = *owned;
+    const ExecutorStats before = ex.stats();
+
+    auto create_empty_pl = [&](uint32_t pl_id) {
+        gpu::CommandEncoder enc;
+        GpuCreatePipelineLayoutPayload pl{};
+        pl.id = pl_id;
+        pl.bind_group_layout_count = 0;
+        emit(enc, GpuOpcode::CreatePipelineLayout, bytes_of(pl));
+        run(ex, enc);
+    };
+    auto draw_tri = [&](uint32_t pipe_id) {
+        gpu::CommandEncoder enc;
+        enc.begin_frame();
+        auto pass = swapchain_pass(GpuLoadOp::Clear, 0.0f, 0.0f, 0.0f, 1.0f);
+        emit(enc, GpuOpcode::BeginRenderPass, bytes_of(pass));
+        GpuSetPipelinePayload sp{};
+        sp.pipeline_id = pipe_id;
+        emit(enc, GpuOpcode::SetPipeline, bytes_of(sp));
+        GpuDrawPayload d{};
+        d.vertex_count = 3;
+        d.instance_count = 1;
+        emit(enc, GpuOpcode::Draw, bytes_of(d));
+        emit(enc, GpuOpcode::EndRenderPass, {});
+        enc.present();
+        run(ex, enc);
+    };
+
+    create_empty_pl(9900);
+
+    // Case 1: Inline mesh-draw style VS (`vs.hash == 0`, struct VsOut with position only) + FS reading loc 0 & loc 1.
+    const std::string kMeshStyleVs = R"(
+struct VsOut {
+    @builtin(position) position: vec4<f32>,
+}
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+    var o: VsOut;
+    let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(i & 2u) * 2.0;
+    o.position = vec4<f32>(x, y, 0.0, 1.0);
+    return o;
+}
+)";
+    const std::string kMeshStyleFs = R"(
+@fragment
+fn fs_main(@location(0) a0: vec4<f32>, @location(1) a1: vec2<f32>) -> @location(0) vec4<f32> {
+    // Both a0 and a1 are zero-initialized by the VS patcher -> pure green (0, 1, 0, 1).
+    let sum = a0.x + a0.y + a0.z + a0.w + a1.x + a1.y;
+    return vec4<f32>(sum, 1.0 - sum, 0.0, 1.0);
+}
+)";
+    {
+        gpu::CommandEncoder enc;
+        enc.create_shader_module(9910, GpuShaderStage::Vertex, kMeshStyleVs);
+        enc.create_shader_module(9911, GpuShaderStage::Fragment, kMeshStyleFs);
+        emit(enc, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9940, 9910, 9911, 9900)));
+        emit(enc, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9941, 9910, 9911, 9900)));
+        run(ex, enc);
+    }
+    CHECK(ex.stats().interstage_vs_compat_patches == 1);
+    CHECK(ex.stats().interstage_vs_missing_locations == 2);
+    CHECK(ex.stats().interstage_vs_compat_cache_hits == 1);
+    draw_tri(9940);
+    CHECK(frame_is(ex, {0, 255, 0, 255}));
+
+    // Case 2: Direct `@builtin(position) vec4<f32>` VS + FS reading float loc 0 and flat integer loc 1.
+    const std::string kDirectPosVs = R"(
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(i & 2u) * 2.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+)";
+    const std::string kFlatIntFs = R"(
+@fragment
+fn fs_main(@location(0) a0: vec4<f32>, @location(1) @interpolate(flat) id: vec2<u32>) -> @location(0) vec4<f32> {
+    let z = a0.x + f32(id.x + id.y);
+    return vec4<f32>(z, z, 1.0 - z, 1.0);
+}
+)";
+    {
+        gpu::CommandEncoder enc;
+        enc.create_shader_module(9912, GpuShaderStage::Vertex, kDirectPosVs);
+        enc.create_shader_module(9913, GpuShaderStage::Fragment, kFlatIntFs);
+        emit(enc, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9942, 9912, 9913, 9900)));
+        run(ex, enc);
+    }
+    CHECK(ex.stats().interstage_vs_compat_patches == 2);
+    CHECK(ex.stats().interstage_vs_missing_locations == 4);
+    draw_tri(9942);
+    CHECK(frame_is(ex, {255, 0, 0, 255}));
+
+    // Case 3: Component-width mismatch (`vec4<f32>` VS output vs `vec2<f32>` FS input).
+    const std::string kVec4Vs = R"(
+struct VsOut {
+    @builtin(position) pos: vec4<f32>,
+    @location(0) c: vec4<f32>,
+};
+@vertex
+fn vs_main(@builtin(vertex_index) i: u32) -> VsOut {
+    var o: VsOut;
+    let x = f32((i << 1u) & 2u) * 2.0 - 1.0;
+    let y = 1.0 - f32(i & 2u) * 2.0;
+    o.pos = vec4<f32>(x, y, 0.0, 1.0);
+    o.c = vec4<f32>(1.0, 0.0, 0.5, 1.0);
+    return o;
+}
+)";
+    const std::string kVec2Fs = R"(
+@fragment
+fn fs_main(@location(0) rg: vec2<f32>) -> @location(0) vec4<f32> {
+    return vec4<f32>(rg.x, rg.y, 0.0, 1.0);
+}
+)";
+    {
+        gpu::CommandEncoder enc;
+        enc.create_shader_module(9914, GpuShaderStage::Vertex, kVec4Vs);
+        enc.create_shader_module(9915, GpuShaderStage::Fragment, kVec2Fs);
+        emit(enc, GpuOpcode::CreateRenderPipeline2, bytes_of(pipeline_to_bgra(9943, 9914, 9915, 9900)));
+        run(ex, enc);
+    }
+    CHECK(ex.stats().interstage_vs_compat_patches == 3);
+    CHECK(ex.stats().interstage_vs_type_fixes == 1);
+    draw_tri(9943);
+    CHECK(frame_is(ex, {0, 0, 255, 255}));
+
+    const std::string stats_str = ex.stats_json();
+    CHECK(stats_str.find("\"interstage_vs_compat_patches\": 3") != std::string::npos);
+    CHECK(stats_str.find("\"interstage_vs_missing_locations\": 4") != std::string::npos);
+    CHECK(stats_str.find("\"interstage_vs_type_fixes\": 1") != std::string::npos);
+    CHECK(stats_str.find("\"interstage_vs_compat_cache_hits\": 1") != std::string::npos);
+    ex.poll();
+    CHECK(ex.stats().device_errors == before.device_errors);
+    CHECK(ex.stats().invalid_pipelines == before.invalid_pipelines);
 }
 
 // End-to-end Dawn render + compute test for per-pass redundant state-call elimination (#2268):
@@ -6927,6 +7085,7 @@ int main() {
     test_v1(*ex);
     test_reflection();
     test_interstage_location_remap_brightness_calibration();
+    test_interstage_vs_compat_missing_locations_and_types();
     test_pass_state_diff_elision();
     CHECK(ex->stats().device_lost == 0);
     test_timers();

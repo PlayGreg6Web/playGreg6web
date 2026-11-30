@@ -226,6 +226,8 @@ class TestServeLocal(unittest.TestCase):
             "shaderPackUrl",
             "preferredShaderPackUrl",
             "reflectionManifestUrl",
+            "shaderPackInterstageStages",
+            "shaderPackStaleWarning",
             "pgimUrl",
             "programManifestUrl",
             "gameBase",
@@ -244,6 +246,8 @@ class TestServeLocal(unittest.TestCase):
         self.assertIsNone(data["shaderPackUrl"])
         self.assertIsNone(data["preferredShaderPackUrl"])
         self.assertIsNone(data["reflectionManifestUrl"])
+        self.assertIsNone(data["shaderPackInterstageStages"])
+        self.assertIsNone(data["shaderPackStaleWarning"])
         self.assertIsNone(data["pgimUrl"])
         self.assertIsNone(data["programManifestUrl"])
         self.assertIsNone(data["gameBase"])

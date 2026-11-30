@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstddef>
 #include <cstring>
 
@@ -39,7 +40,7 @@ constexpr uint32_t bit(unsigned n) {
     return uint32_t{1} << n;
 }
 constexpr uint32_t flag(bool on, unsigned n) {
-    return on ? bit(n) : 0u;
+    return static_cast<uint32_t>(on) << n;
 }
 
 uint32_t pack4(const char* s) {
@@ -63,11 +64,7 @@ uint32_t logical_count(const VirtualCpu& cpu) {
 }
 
 uint32_t apic_id_bits(uint32_t count) {
-    uint32_t bits = 0;
-    while ((uint32_t{1} << bits) < count) {
-        ++bits;
-    }
-    return bits;
+    return static_cast<uint32_t>(std::bit_width(count - 1u));
 }
 
 // Largest XSAVE area for the supported state components.
@@ -75,7 +72,7 @@ uint32_t xsave_max_size(const CpuFeatures& f) {
     return xsave_area_size(kXcr0X87 | kXcr0Sse | (f.avx ? kXcr0Avx : 0));
 }
 
-std::atomic<uint64_t> g_last_tsc{0};
+alignas(64) std::atomic<uint64_t> g_last_tsc{0};
 
 VirtualCpu& default_cpu_instance() {
     static VirtualCpu instance;
@@ -109,7 +106,8 @@ CpuFeatures VirtualCpu::effective_features() const {
 }
 
 uint64_t VirtualCpu::xcr0() const {
-    return kXcr0X87 | kXcr0Sse | (effective_features().avx ? kXcr0Avx : 0);
+    const bool avx_eff = features.avx && features.sse2 && features.sse;
+    return kXcr0X87 | kXcr0Sse | (avx_eff ? kXcr0Avx : 0);
 }
 
 bool VirtualCpu::xgetbv(uint32_t index, uint64_t* value) const {
@@ -121,9 +119,6 @@ bool VirtualCpu::xgetbv(uint32_t index, uint64_t* value) const {
 }
 
 CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
-    const CpuFeatures f = effective_features();
-    const uint32_t count = logical_count(*this);
-    const bool htt = count > 1;
     CpuidResult r;
 
     switch (leaf) {
@@ -136,7 +131,10 @@ CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
             r.ecx = pack4(vendor_chars + 8);
             break;
         }
-        case 1:
+        case 1: {
+            const CpuFeatures f = effective_features();
+            const uint32_t count = logical_count(*this);
+            const bool htt = count > 1;
             r.eax = signature(*this);
             // [15:8] CLFLUSH line size in qwords, [23:16] logical processor count (valid with
             // HTT), [31:24] initial APIC id (0: one fixed id).
@@ -150,31 +148,36 @@ CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
                     flag(f.clflush, 19) | flag(f.mmx, 23) | flag(f.fxsr, 24) | flag(f.sse, 25) |
                     flag(f.sse2, 26) | flag(htt, 28);
             break;
+        }
         case 7:
             if (subleaf == 0) {
+                const CpuFeatures f = effective_features();
                 r.eax = 0;  // highest sub-leaf
                 r.ebx = flag(f.bmi1, 3) | flag(f.avx2, 5) | flag(f.bmi2, 8) | flag(f.rdseed, 18) |
                         flag(f.adx, 19) | flag(f.clflushopt, 23) | flag(f.clwb, 24) |
                         flag(f.sha, 29);
             }
             break;
-        case 0xD:
+        case 0xD: {
+            const CpuFeatures f = effective_features();
             if (!f.xsave) {
                 break;
             }
             if (subleaf == 0) {
-                const uint64_t xcr = xcr0();
+                const uint64_t xcr = kXcr0X87 | kXcr0Sse | (f.avx ? kXcr0Avx : 0);
                 r.eax = static_cast<uint32_t>(xcr);
                 r.ebx = xsave_area_size(xcr);
                 r.ecx = xsave_max_size(f);
             } else if (subleaf == 1) {
                 // No XSAVEOPT/XSAVEC/XSAVES: EAX = 0; EBX = size for XCR0 | IA32_XSS.
-                r.ebx = xsave_area_size(xcr0());
+                const uint64_t xcr = kXcr0X87 | kXcr0Sse | (f.avx ? kXcr0Avx : 0);
+                r.ebx = xsave_area_size(xcr);
             } else if (subleaf == 2 && f.avx) {
                 r.eax = kXsaveAvxBytes;
                 r.ebx = kXsaveAvxOffset;
             }
             break;
+        }
         case 0x80000000: {
             char vendor_chars[12] = {};
             std::memcpy(vendor_chars, vendor.data(), std::min<size_t>(vendor.size(), 12));
@@ -184,7 +187,9 @@ CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
             r.ecx = pack4(vendor_chars + 8);
             break;
         }
-        case 0x80000001:
+        case 0x80000001: {
+            const CpuFeatures f = effective_features();
+            const bool htt = logical_count(*this) > 1;
             r.eax = signature(*this);
             // [0] LAHF/SAHF, [1] CmpLegacy (multi-core), [5] ABM/LZCNT, [8] PREFETCHW.
             r.ecx = flag(f.lahf, 0) | flag(htt, 1) | flag(f.lzcnt, 5) | flag(f.prefetchw, 8);
@@ -192,12 +197,16 @@ CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
             r.edx = flag(f.x87, 0) | flag(f.tsc, 4) | flag(f.cx8, 8) | flag(f.cmov, 15) |
                     flag(f.mmx, 23) | flag(f.fxsr, 24) | bit(20) | flag(f.rdtscp, 27) | bit(29);
             break;
+        }
         case 0x80000002:
         case 0x80000003:
         case 0x80000004: {
-            char text[48] = {};
-            std::memcpy(text, brand.data(), std::min<size_t>(brand.size(), 47));
-            const char* part = text + (leaf - 0x80000002) * 16;
+            char part[16] = {};
+            const size_t offset = static_cast<size_t>(leaf - 0x80000002u) * 16;
+            const size_t max_len = std::min<size_t>(brand.size(), 47);
+            if (offset < max_len) {
+                std::memcpy(part, brand.data() + offset, std::min<size_t>(16, max_len - offset));
+            }
             r.eax = pack4(part);
             r.ebx = pack4(part + 4);
             r.ecx = pack4(part + 8);
@@ -205,14 +214,16 @@ CpuidResult VirtualCpu::cpuid(uint32_t leaf, uint32_t subleaf) const {
             break;
         }
         case 0x80000007:
-            r.edx = flag(f.invariant_tsc, 8);
+            r.edx = flag(features.invariant_tsc && features.tsc, 8);
             break;
-        case 0x80000008:
+        case 0x80000008: {
+            const uint32_t count = logical_count(*this);
             r.eax = 48u | 48u << 8;  // physical / linear address bits
-            r.ebx = flag(f.clzero, 0);
+            r.ebx = flag(features.clzero, 0);
             // [7:0] NC = threads - 1, [15:12] APIC id size.
             r.ecx = (count - 1) | apic_id_bits(count) << 12;
             break;
+        }
         default:
             break;  // zeros
     }
@@ -350,9 +361,12 @@ uint64_t read_guest_tsc() {
     const uint64_t now = ns / 5 * 18 + ns % 5 * 18 / 5;
     uint64_t last = g_last_tsc.load(std::memory_order_relaxed);
     for (;;) {
-        const uint64_t next = now > last ? now : last + 1;
-        if (g_last_tsc.compare_exchange_weak(last, next, std::memory_order_relaxed)) {
-            return next;
+        if (now <= last) {
+            // Wait-free fast path under tight multi-thread rdtsc polling: avoids CAS retry storms.
+            return g_last_tsc.fetch_add(1, std::memory_order_relaxed) + 1;
+        }
+        if (g_last_tsc.compare_exchange_weak(last, now, std::memory_order_relaxed)) {
+            return now;
         }
     }
 }

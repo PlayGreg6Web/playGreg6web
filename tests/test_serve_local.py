@@ -2203,6 +2203,68 @@ class TestServeLocalRangeFastpath(unittest.TestCase):
         self.assertEqual(hdr_static.get("Content-Type"), "application/json")
         self.assertEqual(body_static, static_bytes)
 
+    def test_stale_shader_pack_interstage_health_warning(self):
+        """Large .reflect.json with 0 vs_outputs/ps_inputs surfaces a sanitized stale-pack warning."""
+        import sys
+
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+        import run_native_boot
+
+        shaders_dir = self.data_root / "shaders"
+        shaders_dir.mkdir(parents=True, exist_ok=True)
+        pack_path = shaders_dir / "splash.wgsl.pack"
+        reflect_path = shaders_dir / "splash.wgsl.pack.reflect.json"
+        interstage_path = shaders_dir / "splash.wgsl.pack.interstage.json"
+        if interstage_path.exists():
+            interstage_path.unlink()
+
+        pack_path.write_bytes(b"WGPK" + b"\x00" * 12)
+        # Write a >100 KiB reflection sidecar with 0 vs_outputs / ps_inputs.
+        stale_stages = {
+            f"0x{i:016x}": {"stage": "vertex", "bindings": []}
+            for i in range(2500)
+        }
+        reflect_path.write_text(
+            json.dumps({"schema": "playgta6-stage-reflection", "version": 3, "stages": stale_stages}),
+            encoding="utf-8",
+        )
+
+        cnt, warn = serve_local.inspect_shader_pack_interstage_health(
+            shaders_dir, "/shaders/splash.wgsl.pack"
+        )
+        self.assertEqual(cnt, 0)
+        self.assertIsNotNone(warn)
+        assert warn is not None
+        self.assertIn("0 FSSM", warn)
+        self.assertNotIn(str(shaders_dir), warn)
+
+        native_warn = run_native_boot.check_shader_pack_interstage_warning(pack_path)
+        self.assertIsNotNone(native_warn)
+
+        # Adding a static non-empty .interstage.json clears the stale warning cleanly.
+        interstage_path.write_text(
+            json.dumps(
+                {
+                    "schema": "playgta6-stage-reflection",
+                    "version": 3,
+                    "stages": {
+                        "0x56214b8d3b10a108": {
+                            "stage": "fragment",
+                            "bindings": [],
+                            "ps_inputs": [{"semantic_reg": 2, "location": 0, "mask": 3}],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cnt_ok, warn_ok = serve_local.inspect_shader_pack_interstage_health(
+            shaders_dir, "/shaders/splash.wgsl.pack"
+        )
+        self.assertEqual(cnt_ok, 1)
+        self.assertIsNone(warn_ok)
+        self.assertIsNone(run_native_boot.check_shader_pack_interstage_warning(pack_path))
+
 
 if __name__ == "__main__":
     unittest.main()

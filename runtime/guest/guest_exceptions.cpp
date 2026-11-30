@@ -82,7 +82,7 @@ struct Table {
     uint64_t table_va = 0;
     bool image = false;
     std::vector<GuestRuntimeFunction> entries;  // sorted by begin
-    std::vector<uint32_t> index;                // position of entries[i] in the guest table
+    std::vector<uint32_t> index;                // empty when entries are already in guest-table order
 };
 
 struct VectoredHandler {
@@ -90,12 +90,32 @@ struct VectoredHandler {
     uint64_t handler = 0;  // guest function VA: LONG (EXCEPTION_POINTERS*)
 };
 
+constexpr size_t kFastImageSlots = 16;
+
+// TSan-clean lock-free seqlock cache of registered image VA ranges for pc_to_image_base().
+struct ImageRangeCache {
+    struct Slot {
+        std::atomic<uint64_t> lo{0};
+        std::atomic<uint64_t> hi{0};
+        std::atomic<uint64_t> base{0};
+    };
+    std::atomic<uint32_t> seq{0};
+    std::atomic<uint32_t> count{0};
+    std::atomic<bool> overflow{false};
+    Slot slots[kFastImageSlots];
+};
+
 struct Registry {
     std::shared_mutex mutex;
-    std::vector<std::unique_ptr<Table>> tables;
+    std::vector<std::unique_ptr<Table>> images;          // sorted by lo, disjoint
+    std::vector<std::unique_ptr<Table>> dynamic_tables;  // RtlAddFunctionTable entries
+    ImageRangeCache image_cache;
+    std::atomic<uint64_t> table_epoch{1};
+    std::atomic<bool> has_dynamic_tables{false};
     std::atomic<uint64_t> unhandled_filter{0};
     std::mutex vectored_mutex;
     std::vector<VectoredHandler> vectored;  // call order
+    std::atomic<uint32_t> vectored_count{0};
     uint64_t next_vectored = 0;
     std::mutex exports_mutex;
     bool exports_registered = false;
@@ -104,6 +124,28 @@ struct Registry {
 Registry& registry() {
     static Registry instance;
     return instance;
+}
+
+// Caller holds reg.mutex uniquely.
+void publish_image_cache_locked(Registry& reg) {
+    ImageRangeCache& c = reg.image_cache;
+    const uint32_t s = c.seq.load(std::memory_order_relaxed);
+    c.seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (reg.images.size() > kFastImageSlots) {
+        c.overflow.store(true, std::memory_order_relaxed);
+        c.count.store(0, std::memory_order_relaxed);
+    } else {
+        c.overflow.store(false, std::memory_order_relaxed);
+        const uint32_t n = static_cast<uint32_t>(reg.images.size());
+        c.count.store(n, std::memory_order_relaxed);
+        for (uint32_t i = 0; i < n; ++i) {
+            c.slots[i].lo.store(reg.images[i]->lo, std::memory_order_relaxed);
+            c.slots[i].hi.store(reg.images[i]->hi, std::memory_order_relaxed);
+            c.slots[i].base.store(reg.images[i]->base, std::memory_order_relaxed);
+        }
+    }
+    c.seq.store(s + 2, std::memory_order_release);
 }
 
 std::unique_ptr<Table> make_table(VirtualMemoryArena& arena,
@@ -122,27 +164,42 @@ std::unique_ptr<Table> make_table(VirtualMemoryArena& arena,
     table->base = base;
     table->table_va = table_va;
     table->image = image;
-    table->index.resize(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        table->index[i] = i;
-    }
-    std::stable_sort(table->index.begin(), table->index.end(),
-                     [&](uint32_t a, uint32_t b) { return raw[a].begin < raw[b].begin; });
-    table->entries.reserve(count);
-    uint32_t lo = UINT32_MAX;
-    uint32_t hi = 0;
-    for (uint32_t i : table->index) {
-        table->entries.push_back(raw[i]);
+
+    bool sorted = true;
+    uint32_t lo = raw[0].begin;
+    uint32_t hi = raw[0].end;
+    for (uint32_t i = 1; i < count; ++i) {
+        if (raw[i].begin < raw[i - 1].begin) {
+            sorted = false;
+        }
         lo = std::min(lo, raw[i].begin);
         hi = std::max(hi, raw[i].end);
+    }
+    if (sorted) {
+        // PE .pdata is already sorted by BeginAddress: avoid a duplicate copy, sort, and index table.
+        table->entries = std::move(raw);
+    } else {
+        table->index.resize(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            table->index[i] = i;
+        }
+        std::stable_sort(table->index.begin(), table->index.end(),
+                         [&](uint32_t a, uint32_t b) { return raw[a].begin < raw[b].begin; });
+        table->entries.reserve(count);
+        for (uint32_t i : table->index) {
+            table->entries.push_back(raw[i]);
+        }
     }
     table->lo = base + lo;
     table->hi = base + hi;
     return table;
 }
 
-// Guest VA of the entry covering pc in `t` (not following indirection), or 0.
-uint64_t find_in_table(const Table& t, uint64_t pc) {
+// Guest VA and cached entry covering pc in `t` (not following indirection), or 0.
+uint64_t find_in_table(const Table& t,
+                       uint64_t pc,
+                       GuestRuntimeFunction* out_entry,
+                       uint64_t* out_clipped_end) {
     if (pc < t.lo || pc >= t.hi) {
         return 0;
     }
@@ -157,14 +214,25 @@ uint64_t find_in_table(const Table& t, uint64_t pc) {
         return 0;
     }
     const size_t pos = static_cast<size_t>(it - t.entries.begin());
-    return t.table_va + uint64_t{12} * t.index[pos];
+    if (out_entry != nullptr) {
+        *out_entry = *it;
+    }
+    if (out_clipped_end != nullptr) {
+        uint32_t end_rva = it->end;
+        if (pos + 1 < t.entries.size() && t.entries[pos + 1].begin < end_rva) {
+            end_rva = t.entries[pos + 1].begin;
+        }
+        *out_clipped_end = t.base + end_rva;
+    }
+    const uint32_t guest_idx = t.index.empty() ? static_cast<uint32_t>(pos) : t.index[pos];
+    return t.table_va + uint64_t{12} * guest_idx;
 }
 
-// Follows indirect entries (UnwindData bit 0) to the entry holding the unwind data.
-bool resolve_entry(VirtualMemoryArena& arena, uint64_t image_base, uint64_t& entry_va, GuestRuntimeFunction& entry) {
-    if (!read_guest(arena, entry_va, entry)) {
-        return false;
-    }
+// Follows indirect entries (UnwindData bit 0) starting from an already-loaded entry.
+bool resolve_indirect_chain(VirtualMemoryArena& arena,
+                            uint64_t image_base,
+                            uint64_t& entry_va,
+                            GuestRuntimeFunction& entry) {
     for (int depth = 0; (entry.unwind & 1u) != 0; ++depth) {
         if (depth >= kMaxChainDepth) {
             return false;
@@ -175,6 +243,35 @@ bool resolve_entry(VirtualMemoryArena& arena, uint64_t image_base, uint64_t& ent
         }
     }
     return true;
+}
+
+// Follows indirect entries (UnwindData bit 0) to the entry holding the unwind data.
+bool resolve_entry(VirtualMemoryArena& arena, uint64_t image_base, uint64_t& entry_va, GuestRuntimeFunction& entry) {
+    if (!read_guest(arena, entry_va, entry)) {
+        return false;
+    }
+    return resolve_indirect_chain(arena, image_base, entry_va, entry);
+}
+
+// Thread-local direct-mapped cache + 1-slot MRU for RtlLookupFunctionEntry.
+struct LookupCacheEntry {
+    uint64_t epoch = 0;
+    const VirtualMemoryArena* arena = nullptr;
+    uint64_t lo = 0;
+    uint64_t hi = 0;
+    uint64_t entry_va = 0;
+    uint64_t image_base = 0;
+};
+
+constexpr size_t kLookupCacheSize = 32;
+struct ThreadLookupCache {
+    LookupCacheEntry last{};
+    LookupCacheEntry slots[kLookupCacheSize]{};
+};
+thread_local ThreadLookupCache t_lookup_cache;
+
+size_t lookup_cache_slot(uint64_t pc) {
+    return static_cast<size_t>(((pc >> 4) ^ (pc >> 12)) & (kLookupCacheSize - 1));
 }
 
 // ---------------------------------------------------------------------------
@@ -204,29 +301,62 @@ struct UnwindInfoView {
     uint8_t count = 0;
     uint8_t frame_register = 0;
     uint8_t frame_offset = 0;  // unscaled
-    uint16_t codes[256] = {};
+    bool has_handler_rva = false;
+    bool has_chained_entry = false;
+    uint32_t handler_rva = 0;
+    GuestRuntimeFunction chained_entry{};
     uint64_t trailer_va = 0;  // handler RVA or chained RUNTIME_FUNCTION
+    uint16_t codes[256];      // only [0..count-1] populated by read_unwind_info
 };
 
 bool read_unwind_info(VirtualMemoryArena& arena, uint64_t image_base, uint32_t rva, UnwindInfoView& out) {
     const uint64_t va = image_base + rva;
-    uint8_t header[4];
-    if (!arena.read(va, header, sizeof(header))) {
-        return false;
+    const size_t page_rem = static_cast<size_t>(os::kPageSize - (va & (os::kPageSize - 1)));
+    uint8_t prefetch_buf[68];
+    size_t prefetched = 0;
+    if (page_rem >= 4) {
+        prefetched = std::min<size_t>(sizeof(prefetch_buf), page_rem);
+        if (!read_bytes(arena, va, prefetch_buf, prefetched)) {
+            return false;
+        }
+    } else {
+        if (!read_bytes(arena, va, prefetch_buf, 4)) {
+            return false;
+        }
+        prefetched = 4;
     }
-    out.version = header[0] & 0x7;
-    out.flags = header[0] >> 3;
-    out.prolog_size = header[1];
-    out.count = header[2];
-    out.frame_register = header[3] & 0xF;
-    out.frame_offset = header[3] >> 4;
+    out.version = prefetch_buf[0] & 0x7;
+    out.flags = prefetch_buf[0] >> 3;
+    out.prolog_size = prefetch_buf[1];
+    out.count = prefetch_buf[2];
+    out.frame_register = prefetch_buf[3] & 0xF;
+    out.frame_offset = prefetch_buf[3] >> 4;
+    out.has_handler_rva = false;
+    out.has_chained_entry = false;
     if (out.version != 1 && out.version != 2) {
         return false;
     }
-    if (out.count != 0 && !arena.read(va + 4, out.codes, size_t{2} * out.count)) {
-        return false;
+    const size_t code_bytes = size_t{2} * out.count;
+    if (code_bytes != 0) {
+        if (4 + code_bytes <= prefetched) {
+            std::memcpy(out.codes, prefetch_buf + 4, code_bytes);
+        } else if (!read_bytes(arena, va + 4, out.codes, code_bytes)) {
+            return false;
+        }
     }
-    out.trailer_va = va + 4 + 2 * ((uint64_t{out.count} + 1) & ~uint64_t{1});
+    const size_t trailer_off = 4 + 2 * ((size_t{out.count} + 1) & ~size_t{1});
+    out.trailer_va = va + trailer_off;
+    if ((out.flags & kUnwFlagChainInfo) != 0) {
+        if (trailer_off + sizeof(GuestRuntimeFunction) <= prefetched) {
+            std::memcpy(&out.chained_entry, prefetch_buf + trailer_off, sizeof(GuestRuntimeFunction));
+            out.has_chained_entry = true;
+        }
+    } else if ((out.flags & (kUnwFlagEHandler | kUnwFlagUHandler)) != 0) {
+        if (trailer_off + sizeof(uint32_t) <= prefetched) {
+            std::memcpy(&out.handler_rva, prefetch_buf + trailer_off, sizeof(uint32_t));
+            out.has_handler_rva = true;
+        }
+    }
     return true;
 }
 
@@ -258,10 +388,49 @@ int code_slots(uint8_t op, uint8_t info, uint8_t version) {
 // Epilogs
 // ---------------------------------------------------------------------------
 
+// Stack-buffered, guest_window-safe code reader for epilog detection and emulation.
 struct CodeBytes {
     VirtualMemoryArena& arena;
-    bool get(uint64_t va, uint8_t& out) const { return arena.read(va, &out, 1); }
-    bool get32(uint64_t va, int32_t& out) const { return arena.read(va, &out, 4); }
+    uint64_t base = 0;
+    uint32_t len = 0;
+    uint8_t buf[64]{};
+
+    bool refill(uint64_t va) {
+        const size_t page_rem = static_cast<size_t>(os::kPageSize - (va & (os::kPageSize - 1)));
+        const size_t to_read = std::min<size_t>(sizeof(buf), page_rem);
+        if (!read_bytes(arena, va, buf, to_read)) {
+            base = 0;
+            len = 0;
+            return false;
+        }
+        base = va;
+        len = static_cast<uint32_t>(to_read);
+        return true;
+    }
+
+    bool get(uint64_t va, uint8_t& out) {
+        if (va >= base && va - base < len) {
+            out = buf[va - base];
+            return true;
+        }
+        if (!refill(va)) {
+            return false;
+        }
+        out = buf[0];
+        return true;
+    }
+
+    bool get32(uint64_t va, int32_t& out) {
+        if (va >= base && (va - base) + 4u <= len) {
+            std::memcpy(&out, buf + (va - base), 4);
+            return true;
+        }
+        if (refill(va) && len >= 4u) {
+            std::memcpy(&out, buf, 4);
+            return true;
+        }
+        return read_bytes(arena, va, &out, 4);
+    }
 };
 
 bool inside_function(uint64_t va, uint64_t image_base, const GuestRuntimeFunction& fe) {
@@ -269,8 +438,7 @@ bool inside_function(uint64_t va, uint64_t image_base, const GuestRuntimeFunctio
 }
 
 // Whether the code at pc is an epilog of `fe` (Windows x64 epilog rules).
-bool is_epilog(VirtualMemoryArena& arena, uint64_t pc, uint64_t image_base, const GuestRuntimeFunction& fe) {
-    const CodeBytes code{arena};
+bool is_epilog(CodeBytes& code, uint64_t pc, uint64_t image_base, const GuestRuntimeFunction& fe) {
     uint8_t b0 = 0;
     uint8_t b1 = 0;
     uint8_t b2 = 0;
@@ -381,13 +549,13 @@ bool pop_return(VirtualMemoryArena& arena, GuestContext& ctx, uint64_t extra = 0
 }
 
 // Executes the rest of an epilog starting at pc on the context (is_epilog said yes).
-bool interpret_epilog(VirtualMemoryArena& arena,
+bool interpret_epilog(CodeBytes& code,
                       uint64_t pc,
                       uint64_t image_base,
                       const GuestRuntimeFunction& fe,
                       GuestContext& ctx,
                       GuestContextPointers* ptrs) {
-    const CodeBytes code{arena};
+    VirtualMemoryArena& arena = code.arena;
     for (int steps = 0; steps < 96; ++steps) {
         uint8_t op = 0;
         if (!code.get(pc, op)) {
@@ -500,10 +668,11 @@ enum class TagKind : uint64_t {
 
 // Tag of the call_guest activations made by this file (see the header comment).
 struct BoundaryTag {
-    TagKind kind;
-    GuestContext continuation;     // context of the frame above the boundary
-    uint64_t establisher = 0;      // dispatch: frame whose handler runs
+    TagKind kind{};
+    uint64_t establisher = 0;         // dispatch: frame whose handler runs
+    GuestContext continuation{};      // context of the frame above the boundary (16-byte aligned)
     uint64_t dispatcher_context = 0;  // unwind: DISPATCHER_CONTEXT of that unwind (guest VA)
+    uint64_t reserved_pad = 0;        // keeps total size a multiple of alignof(GuestContext)
 };
 
 const BoundaryTag* as_tag(const void* tag) {
@@ -635,11 +804,11 @@ RestoreResult restore_at(VirtualMemoryArena& arena,
         } else if (rec.code == kStatusUnwindConsolidate) {
             // The callback (e.g. a C++ catch block) runs on top of the current, already unwound
             // stack; a frame walk from inside it continues at the target frame.
-            auto tag = std::make_unique<BoundaryTag>();
-            tag->kind = TagKind::Consolidate;
-            tag->continuation = ctx;
+            BoundaryTag tag{};
+            tag.kind = TagKind::Consolidate;
+            tag.continuation = ctx;
             const Scratch scratch{state.gpr[GuestReg::Rsp]};
-            const uint64_t rip = call_with(arena, state, scratch, rec.information[0], {record_va}, tag.get());
+            const uint64_t rip = call_with(arena, state, scratch, rec.information[0], {record_va}, &tag);
             if (state.unwind_pending != 0) {
                 return RestoreResult::Pending;
             }
@@ -662,12 +831,12 @@ DispatchOutcome dispatch(VirtualMemoryArena& arena,
     if (!read_guest(arena, record_va, rec)) {
         return DispatchOutcome::Unhandled;
     }
-    auto tag = std::make_unique<BoundaryTag>();
-    tag->kind = TagKind::Dispatch;
-    tag->continuation = raise;
+    BoundaryTag tag{};
+    tag.kind = TagKind::Dispatch;
+    tag.continuation = raise;
     const uint64_t walk_va = scratch.alloc(sizeof(GuestContext));
     const uint64_t dc_va = scratch.alloc(sizeof(GuestDispatcherContext));
-    tag->dispatcher_context = dc_va;
+    tag.dispatcher_context = dc_va;
 
     GuestContext cur = raise;
     uint32_t flags = rec.flags;
@@ -710,9 +879,9 @@ DispatchOutcome dispatch(VirtualMemoryArena& arena,
                                         handler_data, 0, 0, 0};
         write_guest(arena, dc_va, dc);
         write_guest(arena, record_va + offsetof(GuestExceptionRecord, flags), flags);
-        tag->establisher = establisher;
+        tag.establisher = establisher;
         const auto disposition = static_cast<uint32_t>(
-            call_with(arena, state, scratch, handler, {record_va, establisher, context_va, dc_va}, tag.get()));
+            call_with(arena, state, scratch, handler, {record_va, establisher, context_va, dc_va}, &tag));
         if (state.unwind_pending != 0) {
             return DispatchOutcome::Pending;
         }
@@ -757,18 +926,33 @@ bool run_vectored_handlers(VirtualMemoryArena& arena,
                            uint64_t context_va,
                            bool* pending) {
     *pending = false;
-    std::vector<VectoredHandler> handlers;
-    {
-        std::lock_guard<std::mutex> lock(registry().vectored_mutex);
-        handlers = registry().vectored;
-    }
-    if (handlers.empty()) {
+    Registry& reg = registry();
+    if (reg.vectored_count.load(std::memory_order_acquire) == 0) {
         return false;
+    }
+    constexpr size_t kInlineVectored = 16;
+    VectoredHandler inline_buf[kInlineVectored];
+    std::vector<VectoredHandler> overflow_buf;
+    const VectoredHandler* list = inline_buf;
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> lock(reg.vectored_mutex);
+        count = reg.vectored.size();
+        if (count == 0) {
+            return false;
+        }
+        if (count <= kInlineVectored) {
+            std::copy(reg.vectored.begin(), reg.vectored.end(), inline_buf);
+        } else {
+            overflow_buf = reg.vectored;
+            list = overflow_buf.data();
+        }
     }
     const uint64_t pointers_va = scratch.alloc(sizeof(GuestExceptionPointers));
     write_guest(arena, pointers_va, GuestExceptionPointers{record_va, context_va});
-    for (const VectoredHandler& h : handlers) {
-        const auto result = static_cast<int32_t>(call_with(arena, state, scratch, h.handler, {pointers_va}, nullptr));
+    for (size_t i = 0; i < count; ++i) {
+        const auto result =
+            static_cast<int32_t>(call_with(arena, state, scratch, list[i].handler, {pointers_va}, nullptr));
         if (state.unwind_pending != 0) {
             *pending = true;
             return false;
@@ -1027,12 +1211,17 @@ constexpr ExceptionExport kExports[] = {
     {"ntdll.dll", "RtlDeleteFunctionTable", &thunk_rtl_delete_function_table},
 };
 
+unsigned char ascii_lower(char c) {
+    const auto u = static_cast<unsigned char>(c);
+    return (u >= 'A' && u <= 'Z') ? static_cast<unsigned char>(u | 0x20u) : u;
+}
+
 bool equals_ignore_case(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) {
         return false;
     }
     for (size_t i = 0; i < a.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(a[i])) != std::tolower(static_cast<unsigned char>(b[i]))) {
+        if (ascii_lower(a[i]) != ascii_lower(b[i])) {
             return false;
         }
     }
@@ -1072,12 +1261,21 @@ bool register_image_function_table(VirtualMemoryArena& arena,
     table->hi = image_base + image_size;
     Registry& reg = registry();
     std::unique_lock lock(reg.mutex);
-    for (const auto& t : reg.tables) {
+    for (const auto& t : reg.images) {
         if (t->lo < table->hi && table->lo < t->hi) {
             return false;
         }
     }
-    reg.tables.push_back(std::move(table));
+    for (const auto& t : reg.dynamic_tables) {
+        if (t->lo < table->hi && table->lo < t->hi) {
+            return false;
+        }
+    }
+    auto pos = std::lower_bound(reg.images.begin(), reg.images.end(), table->lo,
+                                [](const std::unique_ptr<Table>& a, uint64_t lo) { return a->lo < lo; });
+    reg.images.insert(pos, std::move(table));
+    publish_image_cache_locked(reg);
+    reg.table_epoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 
@@ -1111,21 +1309,25 @@ bool add_function_table(VirtualMemoryArena& arena, uint64_t table_va, uint32_t c
     }
     Registry& reg = registry();
     std::unique_lock lock(reg.mutex);
-    for (const auto& t : reg.tables) {
-        if (!t->image && t->table_va == table_va) {
+    for (const auto& t : reg.dynamic_tables) {
+        if (t->table_va == table_va) {
             return false;
         }
     }
-    reg.tables.push_back(std::move(table));
+    reg.dynamic_tables.push_back(std::move(table));
+    reg.has_dynamic_tables.store(true, std::memory_order_release);
+    reg.table_epoch.fetch_add(1, std::memory_order_release);
     return true;
 }
 
 bool delete_function_table(uint64_t table_va) {
     Registry& reg = registry();
     std::unique_lock lock(reg.mutex);
-    for (auto it = reg.tables.begin(); it != reg.tables.end(); ++it) {
-        if (!(*it)->image && (*it)->table_va == table_va) {
-            reg.tables.erase(it);
+    for (auto it = reg.dynamic_tables.begin(); it != reg.dynamic_tables.end(); ++it) {
+        if ((*it)->table_va == table_va) {
+            reg.dynamic_tables.erase(it);
+            reg.has_dynamic_tables.store(!reg.dynamic_tables.empty(), std::memory_order_release);
+            reg.table_epoch.fetch_add(1, std::memory_order_release);
             return true;
         }
     }
@@ -1133,24 +1335,84 @@ bool delete_function_table(uint64_t table_va) {
 }
 
 uint64_t lookup_function_entry(VirtualMemoryArena& arena, uint64_t pc, uint64_t* image_base) {
+    Registry& reg = registry();
+    const uint64_t epoch = reg.table_epoch.load(std::memory_order_acquire);
+    ThreadLookupCache& cache = t_lookup_cache;
+    if (cache.last.epoch == epoch && cache.last.arena == &arena && pc >= cache.last.lo && pc < cache.last.hi) {
+        if (image_base != nullptr) {
+            *image_base = cache.last.image_base;
+        }
+        return cache.last.entry_va;
+    }
+    LookupCacheEntry& slot = cache.slots[lookup_cache_slot(pc)];
+    if (slot.epoch == epoch && slot.arena == &arena && pc >= slot.lo && pc < slot.hi) {
+        cache.last = slot;
+        if (image_base != nullptr) {
+            *image_base = slot.image_base;
+        }
+        return slot.entry_va;
+    }
+
     uint64_t entry_va = 0;
     uint64_t base = 0;
+    GuestRuntimeFunction cached_entry{};
+    uint64_t clipped_end = 0;
+    bool has_dynamic = false;
     {
-        Registry& reg = registry();
         std::shared_lock lock(reg.mutex);
-        for (const auto& t : reg.tables) {
-            if (pc >= t->lo && pc < t->hi) {
-                entry_va = find_in_table(*t, pc);
-                base = t->base;
-                if (entry_va != 0) {
-                    break;
+        has_dynamic = !reg.dynamic_tables.empty();
+        // Images are sorted by lo and disjoint: O(log M) binary search (O(1) for single image).
+        if (reg.images.size() == 1) {
+            const Table& img = *reg.images[0];
+            if (pc >= img.lo && pc < img.hi) {
+                entry_va = find_in_table(img, pc, &cached_entry, &clipped_end);
+                base = img.base;
+            }
+        } else if (!reg.images.empty()) {
+            auto it = std::upper_bound(reg.images.begin(), reg.images.end(), pc,
+                                       [](uint64_t addr, const std::unique_ptr<Table>& t) { return addr < t->lo; });
+            if (it != reg.images.begin()) {
+                const Table& img = *(*--it);
+                if (pc >= img.lo && pc < img.hi) {
+                    entry_va = find_in_table(img, pc, &cached_entry, &clipped_end);
+                    base = img.base;
+                }
+            }
+        }
+        if (entry_va == 0 && has_dynamic) {
+            for (const auto& t : reg.dynamic_tables) {
+                if (pc >= t->lo && pc < t->hi) {
+                    entry_va = find_in_table(*t, pc, &cached_entry, &clipped_end);
+                    base = t->base;
+                    if (entry_va != 0) {
+                        break;
+                    }
                 }
             }
         }
     }
-    GuestRuntimeFunction entry{};
-    if (entry_va == 0 || !resolve_entry(arena, base, entry_va, entry)) {
+    if (entry_va == 0) {
         return 0;
+    }
+    const uint64_t orig_begin_va = base + cached_entry.begin;
+    if ((cached_entry.unwind & 1u) != 0) {
+        GuestRuntimeFunction resolved = cached_entry;
+        if (!resolve_indirect_chain(arena, base, entry_va, resolved)) {
+            return 0;
+        }
+    }
+    // Re-check epoch so we never publish a stale entry if a table mutation raced our lookup.
+    if (reg.table_epoch.load(std::memory_order_acquire) == epoch) {
+        const LookupCacheEntry entry{
+            epoch,
+            &arena,
+            has_dynamic ? pc : orig_begin_va,
+            has_dynamic ? (pc + 1) : clipped_end,
+            entry_va,
+            base,
+        };
+        slot = entry;
+        cache.last = entry;
     }
     if (image_base != nullptr) {
         *image_base = base;
@@ -1160,10 +1422,37 @@ uint64_t lookup_function_entry(VirtualMemoryArena& arena, uint64_t pc, uint64_t*
 
 uint64_t pc_to_image_base(uint64_t pc) {
     Registry& reg = registry();
+    // Lock-free seqlock fast path (TSan-clean atomic fields).
+    const ImageRangeCache& c = reg.image_cache;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        const uint32_t s1 = c.seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0 || c.overflow.load(std::memory_order_relaxed)) {
+            break;
+        }
+        const uint32_t n = c.count.load(std::memory_order_relaxed);
+        uint64_t found = 0;
+        if (n <= kFastImageSlots) {
+            for (uint32_t i = 0; i < n; ++i) {
+                const uint64_t lo = c.slots[i].lo.load(std::memory_order_relaxed);
+                const uint64_t hi = c.slots[i].hi.load(std::memory_order_relaxed);
+                if (pc >= lo && pc < hi) {
+                    found = c.slots[i].base.load(std::memory_order_relaxed);
+                    break;
+                }
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (c.seq.load(std::memory_order_relaxed) == s1 && n <= kFastImageSlots) {
+            return found;
+        }
+    }
     std::shared_lock lock(reg.mutex);
-    for (const auto& t : reg.tables) {
-        if (t->image && pc >= t->lo && pc < t->hi) {
-            return t->base;
+    auto it = std::upper_bound(reg.images.begin(), reg.images.end(), pc,
+                               [](uint64_t addr, const std::unique_ptr<Table>& t) { return addr < t->lo; });
+    if (it != reg.images.begin()) {
+        const Table& img = *(*--it);
+        if (pc >= img.lo && pc < img.hi) {
+            return img.base;
         }
     }
     return 0;
@@ -1191,9 +1480,8 @@ bool capture_caller_context(VirtualMemoryArena& arena, const GuestState& state, 
     out.seg_cs = 0x33;
     out.seg_ds = out.seg_es = out.seg_ss = out.seg_gs = 0x2B;
     out.seg_fs = 0x53;
-    for (int i = 0; i < 16; ++i) {
-        out.xmm[i] = GuestM128{state.xmm[i][0], state.xmm[i][1]};
-    }
+    static_assert(sizeof(out.xmm) == sizeof(state.xmm));
+    std::memcpy(out.xmm, state.xmm, sizeof(out.xmm));
     return true;
 }
 
@@ -1203,10 +1491,8 @@ void apply_context(const GuestContext& context, GuestState& state) {
         state.flags[i] = static_cast<uint8_t>((context.eflags >> kEflagsBits[i]) & 1u);
     }
     state.mxcsr = context.mx_csr;
-    for (int i = 0; i < 16; ++i) {
-        state.xmm[i][0] = context.xmm[i].low;
-        state.xmm[i][1] = context.xmm[i].high;
-    }
+    static_assert(sizeof(state.xmm) == sizeof(context.xmm));
+    std::memcpy(state.xmm, context.xmm, sizeof(state.xmm));
 }
 
 uint64_t virtual_unwind(VirtualMemoryArena& arena,
@@ -1262,15 +1548,17 @@ uint64_t virtual_unwind(VirtualMemoryArena& arena,
                 frame = ctx.gpr[info.frame_register] - uint64_t{16} * info.frame_offset;
             }
         }
-        if (depth == 0 && prolog_offset == kNoPrologOffset && (info.flags & kUnwFlagChainInfo) == 0 &&
-            is_epilog(arena, control_pc, image_base, fe)) {
-            if (!interpret_epilog(arena, control_pc, image_base, fe, ctx, ptrs)) {
-                return fail();
+        if (depth == 0 && prolog_offset == kNoPrologOffset && (info.flags & kUnwFlagChainInfo) == 0) {
+            CodeBytes code{arena};
+            if (is_epilog(code, control_pc, image_base, fe)) {
+                if (!interpret_epilog(code, control_pc, image_base, fe, ctx, ptrs)) {
+                    return fail();
+                }
+                if (establisher_frame != nullptr) {
+                    *establisher_frame = frame;
+                }
+                return 0;
             }
-            if (establisher_frame != nullptr) {
-                *establisher_frame = frame;
-            }
-            return 0;
         }
         for (int i = 0; i < info.count;) {
             const uint16_t code = info.codes[i];
@@ -1349,7 +1637,9 @@ uint64_t virtual_unwind(VirtualMemoryArena& arena,
         if ((info.flags & kUnwFlagChainInfo) == 0) {
             break;
         }
-        if (!read_guest(arena, info.trailer_va, fe)) {
+        if (info.has_chained_entry) {
+            fe = info.chained_entry;
+        } else if (!read_guest(arena, info.trailer_va, fe)) {
             return fail();
         }
     }
@@ -1364,7 +1654,9 @@ uint64_t virtual_unwind(VirtualMemoryArena& arena,
         return 0;
     }
     uint32_t handler_rva = 0;
-    if (!read_guest(arena, info.trailer_va, handler_rva)) {
+    if (info.has_handler_rva) {
+        handler_rva = info.handler_rva;
+    } else if (!read_guest(arena, info.trailer_va, handler_rva)) {
         return fail();
     }
     if (handler_data != nullptr) {
@@ -1454,10 +1746,10 @@ RestoreResult unwind(VirtualMemoryArena& arena,
     }
     const uint64_t ctx_va = original_context != 0 ? original_context : scratch.alloc(sizeof(GuestContext));
     const uint64_t dc_va = scratch.alloc(sizeof(GuestDispatcherContext));
-    auto tag = std::make_unique<BoundaryTag>();
-    tag->kind = TagKind::Unwind;
-    tag->continuation = cur;
-    tag->dispatcher_context = dc_va;
+    BoundaryTag tag{};
+    tag.kind = TagKind::Unwind;
+    tag.continuation = cur;
+    tag.dispatcher_context = dc_va;
 
     uint32_t flags = kExceptionUnwinding | (target_frame == 0 ? kExceptionExitUnwind : 0);
     uint64_t nested_unused = 0;
@@ -1526,9 +1818,9 @@ RestoreResult unwind(VirtualMemoryArena& arena,
             const GuestDispatcherContext dc{cur.rip, image_base, entry, establisher, target_ip, ctx_va, handler,
                                             handler_data, history_table, scope_index, 0};
             write_guest(arena, dc_va, dc);
-            tag->establisher = establisher;
+            tag.establisher = establisher;
             const auto disposition = static_cast<uint32_t>(
-                call_with(arena, state, scratch, handler, {record_va, establisher, ctx_va, dc_va}, tag.get()));
+                call_with(arena, state, scratch, handler, {record_va, establisher, ctx_va, dc_va}, &tag));
             if (state.unwind_pending != 0) {
                 return RestoreResult::Pending;
             }
@@ -1591,6 +1883,7 @@ uint64_t add_vectored_exception_handler(uint32_t first, uint64_t handler) {
     } else {
         r.vectored.push_back(h);
     }
+    r.vectored_count.store(static_cast<uint32_t>(r.vectored.size()), std::memory_order_release);
     return handle;
 }
 
@@ -1600,6 +1893,7 @@ bool remove_vectored_exception_handler(uint64_t handle) {
     for (auto it = r.vectored.begin(); it != r.vectored.end(); ++it) {
         if (it->handle == handle) {
             r.vectored.erase(it);
+            r.vectored_count.store(static_cast<uint32_t>(r.vectored.size()), std::memory_order_release);
             return true;
         }
     }
@@ -1650,7 +1944,11 @@ void reset_guest_exceptions() {
     Registry& reg = registry();
     {
         std::unique_lock lock(reg.mutex);
-        reg.tables.clear();
+        reg.images.clear();
+        reg.dynamic_tables.clear();
+        publish_image_cache_locked(reg);
+        reg.has_dynamic_tables.store(false, std::memory_order_release);
+        reg.table_epoch.fetch_add(1, std::memory_order_release);
     }
     reg.unhandled_filter.store(0, std::memory_order_release);
     std::lock_guard lock(reg.exports_mutex);

@@ -30,9 +30,7 @@
 
 #include <atomic>
 #include <cstdint>
-#include <list>
 #include <mutex>
-#include <unordered_map>
 #include <vector>
 
 namespace playgta6::gpu {
@@ -193,8 +191,11 @@ public:
     TextureBudgetStats stats() const noexcept;
 
 private:
+    static constexpr uint32_t kInvalidLru = UINT32_MAX;
     struct LruEntry {
         uint32_t resource_id = 0;
+        uint32_t prev = kInvalidLru;
+        uint32_t next = kInvalidLru;
         uint64_t bytes = 0;
         uint64_t last_used_tick = 0;
         uint64_t last_used_frame = 0;
@@ -207,6 +208,13 @@ private:
     uint64_t host_used() const noexcept;  // used_ minus the bytes of not yet created textures
     void note_peak() noexcept;
     void drop_pending_locked(const LruEntry& e) noexcept;
+    uint32_t lru_find_locked(uint32_t resource_id) const noexcept;
+    void lru_rehash_locked(size_t new_cap);
+    void lru_insert_hash_locked(uint32_t resource_id, uint32_t node_idx);
+    void lru_erase_hash_locked(uint32_t resource_id) noexcept;
+    void lru_move_front_locked(uint32_t idx) noexcept;
+    uint32_t lru_alloc_node_locked();
+    void lru_erase_node_locked(uint32_t idx) noexcept;
 
     std::atomic<uint64_t> budget_{0};
     std::atomic<uint64_t> used_{0};     // every counted texture, created or not
@@ -223,8 +231,14 @@ private:
     std::atomic<uint64_t> saved_{0};
 
     mutable std::mutex lru_mutex_;
-    std::list<LruEntry> lru_list_;  // front = MRU, back = LRU
-    std::unordered_map<uint32_t, std::list<LruEntry>::iterator> lru_index_;
+    std::vector<LruEntry> lru_nodes_;        // contiguous node pool (zero per-texture heap allocs)
+    std::vector<uint32_t> lru_free_;         // recycled indices in lru_nodes_
+    std::vector<uint32_t> lru_hash_slots_;   // open-addressed: slot holds (node_idx + 1), 0 = empty
+    size_t lru_hash_mask_ = 0;
+    uint32_t lru_head_ = kInvalidLru;        // MRU front
+    uint32_t lru_tail_ = kInvalidLru;        // LRU back
+    uint32_t lru_live_count_ = 0;
+    std::atomic<uint32_t> lru_live_atomic_{0};
     uint64_t lru_tick_ = 0;
     uint64_t lru_tracked_bytes_ = 0;
     uint64_t lru_pinned_count_ = 0;

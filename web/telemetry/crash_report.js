@@ -128,17 +128,61 @@ const POSIX_ABS_PATH_RE = new RegExp(
 const MSYS_DRIVE_USER_PATH_RE =
   /(^|[\s"'`(\[={<,:;|])(\/[a-zA-Z]\/(?:Users|Windows|Program(?:\s+Files)?|Documents\s+and\s+Settings)(?:\/[^\s"'`<>)\]},;]+?)?)(?=:\d+:\d+(?:[)\s"'`<>\]};,]|$)|[\s"'`<>)\]},;]|$)/gi;
 
-const QUOTED_TILDE_HOME_PATH_RE = /(["'`])(~[A-Za-z0-9._-]*\/[^"'`\r\n]+?)(:\d+:\d+)?\1/g;
+const QUOTED_TILDE_HOME_PATH_RE = /(["'`])(~[A-Za-z0-9._-]*(?:\/|\\)[^"'`\r\n]+?)(:\d+:\d+)?\1/g;
 
 const TILDE_HOME_PATH_RE =
-  /(^|[\s"'`(\[={<,:;|])(~[A-Za-z0-9._-]*\/[^\s"'`<>)\]},;]+?)(?=:\d+:\d+(?:[)\s"'`<>\]};,]|$)|[\s"'`<>)\]},;]|$)/g;
+  /(^|[\s"'`(\[={<,:;|])(~[A-Za-z0-9._-]*(?:\/|\\)[^\s"'`<>)\]},;]+?)(?=:\d+:\d+(?:[)\s"'`<>\]};,]|$)|[\s"'`<>)\]},;]|$)/g;
 
 const SENSITIVE_KEY_RE =
   /^(?:authorization|cookie|set[_-]?cookie|password|passwd|secret|client[_-]?secret|api[_-]?key|apikey|api[_-]?secret|access[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|oauth[_-]?token|bearer[_-]?token|github[_-]?token|npm[_-]?token|session[_-]?token|session[_-]?id|csrf[_-]?token|x[_-]?csrf[_-]?token|sas[_-]?token|private[_-]?key|secret[_-]?key|signing[_-]?key|secret[_-]?token|aws[_-]?(?:secret[_-]?access[_-]?key|access[_-]?key[_-]?id|session[_-]?token)|x[_-]?api[_-]?key|x[_-]?auth[_-]?token|x[_-]?access[_-]?token|x[_-]?session[_-]?token|x[_-]?amz[_-]?(?:signature|security[_-]?token|credential)|jwt|token|username|user[_-]?name|os[_-]?user|host[_-]?user|user[_-]?profile|home[_-]?dir|homedir)$/i;
 
+const CLASSIFY_DEVICE_LOST_RE = /\b(?:device[\s_-]*lost|gpudevicelostinfo|webgpu.*lost)\b/i;
+const CLASSIFY_WGPU_VALIDATION_RE =
+  /\b(?:gpuvalidationerror|gpuoutofmemoryerror|gpuinternalerror|webgpu|wgpu|wgsl|validation\s+error)\b/i;
+const CLASSIFY_WASM_TRAP_RE =
+  /\b(?:wasm|webassembly|unreachable|memory\s+access\s+out\s+of\s+bounds|out\s+of\s+bounds\s+memory|indirect\s+call|integer\s+divide\s+by\s+zero|wasm_trap)\b/i;
+const CLASSIFY_WORKER_ERROR_RE = /\b(?:worker|importscripts|postmessage|offscreencanvas)\b/i;
+const CLASSIFY_IO_ERROR_RE =
+  /\b(?:opfs|httpfs|range\s+request|storage|quota|fetch|network|manifest|bootset|io_error)\b/i;
+const CLASSIFY_UNHANDLED_REJECTION_RE = /\bunhandled\s*rejection\b/i;
+
 const MAX_SANITIZE_CLEAN_CACHE = 512;
 const MAX_SANITIZE_CACHE_STRING_LENGTH = 256;
 const _cleanSanitizeCache = new Set();
+
+function hasOwnKeys(obj) {
+  for (const key in obj) {
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Fast structural clone for already-sanitized plain JSON values (objects, arrays, primitives).
+ * Preserves isolation on CrashReporter getters/setters without re-running regexes or WeakSets.
+ */
+function cloneSanitizedJson(value) {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    const len = value.length;
+    const out = new Array(len);
+    for (let i = 0; i < len; i += 1) {
+      out[i] = cloneSanitizedJson(value[i]);
+    }
+    return out;
+  }
+  const out = {};
+  for (const key in value) {
+    if (Object.prototype.hasOwnProperty.call(value, key)) {
+      out[key] = cloneSanitizedJson(value[key]);
+    }
+  }
+  return out;
+}
 
 /**
  * Strips Windows paths (`C:\Users\...`), UNC paths (`\\server\share\...`, `//server/share/...`),
@@ -169,6 +213,8 @@ export function sanitizeString(text) {
   // Single-pass character class scan so clean telemetry/UI strings skip all irrelevant regexes
   // while preserving 100% identical redaction behavior on every path, URL, secret, and buffer.
   let hasControl = false;
+  let nulCount = 0;
+  let ctrlCount = 0;
   let hasColon = false;
   let hasEquals = false;
   let hasSlash = false;
@@ -190,7 +236,14 @@ export function sanitizeString(text) {
         hasWhitespace = true;
       } else {
         hasControl = true;
+        ctrlCount += 1;
+        if (c === 0) {
+          nulCount += 1;
+        }
       }
+    } else if (c === 0x7f) {
+      hasControl = true;
+      ctrlCount += 1;
     } else if (c === 0x20 || c >= 0xa0) {
       hasWhitespace = true;
     } else if (c === 0x3a) {
@@ -224,18 +277,7 @@ export function sanitizeString(text) {
 
   // 0. Redact raw binary payloads (NUL/control-byte blobs, base64 data URIs, hex dumps).
   if (hasControl) {
-    let nulCount = 0;
-    let ctrlCount = 0;
-    for (let i = 0; i < out.length; i += 1) {
-      const code = out.charCodeAt(i);
-      if (code === 0) {
-        nulCount += 1;
-        ctrlCount += 1;
-      } else if ((code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) || code === 0x7f) {
-        ctrlCount += 1;
-      }
-    }
-    if (out.startsWith('\x00asm') || (nulCount >= 2 && ctrlCount / out.length >= 0.1) || ctrlCount >= 8) {
+    if (out.startsWith('\x00asm') || (nulCount >= 2 && ctrlCount / origLen >= 0.1) || ctrlCount >= 8) {
       return '[REDACTED_BUFFER]';
     }
     out = out.replace(BINARY_CONTROL_RUN_RE, '[REDACTED_BUFFER]');
@@ -323,17 +365,20 @@ export function sanitizeString(text) {
     });
     out = out.replace(POSIX_ABS_PATH_RE, '$1[REDACTED_PATH]');
     out = out.replace(MSYS_DRIVE_USER_PATH_RE, '$1[REDACTED_PATH]');
-    if (hasTilde) {
-      out = out.replace(QUOTED_TILDE_HOME_PATH_RE, (_, quote, _path, lineCol) => {
-        return `${quote}[REDACTED_PATH]${lineCol || ''}${quote}`;
-      });
-      out = out.replace(TILDE_HOME_PATH_RE, '$1[REDACTED_PATH]');
-    }
+  }
+  if (hasTilde && (hasSlash || hasBackslash)) {
+    out = out.replace(QUOTED_TILDE_HOME_PATH_RE, (_, quote, _path, lineCol) => {
+      return `${quote}[REDACTED_PATH]${lineCol || ''}${quote}`;
+    });
+    out = out.replace(TILDE_HOME_PATH_RE, '$1[REDACTED_PATH]');
   }
 
   if (out === original && origLen <= MAX_SANITIZE_CACHE_STRING_LENGTH) {
     if (_cleanSanitizeCache.size >= MAX_SANITIZE_CLEAN_CACHE) {
-      _cleanSanitizeCache.clear();
+      const oldest = _cleanSanitizeCache.values().next().value;
+      if (oldest !== undefined) {
+        _cleanSanitizeCache.delete(oldest);
+      }
     }
     _cleanSanitizeCache.add(out);
   }
@@ -361,8 +406,17 @@ function isSerializedNodeBuffer(value) {
   if (value.type !== 'Buffer' || !Array.isArray(value.data)) {
     return false;
   }
-  const keys = Object.keys(value);
-  return keys.length === 2 && (value.data.length === 0 || typeof value.data[0] === 'number');
+  let count = 0;
+  for (const key in value) {
+    if (!Object.prototype.hasOwnProperty.call(value, key)) {
+      continue;
+    }
+    count += 1;
+    if (count > 2 || (key !== 'type' && key !== 'data')) {
+      return false;
+    }
+  }
+  return count === 2 && (value.data.length === 0 || typeof value.data[0] === 'number');
 }
 
 function isBlobLike(value) {
@@ -500,7 +554,10 @@ export function sanitizeValue(value, seen = new WeakSet(), depth = 0) {
     }
 
     const out = {};
-    for (const key of Object.keys(value)) {
+    for (const key in value) {
+      if (!Object.prototype.hasOwnProperty.call(value, key)) {
+        continue;
+      }
       const raw = value[key];
       if (raw === undefined || typeof raw === 'function' || typeof raw === 'symbol') {
         continue;
@@ -594,30 +651,22 @@ export function classifyError(errorOrMessage, preferredCategory = null) {
       : '';
   const combined = `${name} ${message} ${stack}`;
 
-  if (/\b(?:device[\s_-]*lost|gpudevicelostinfo|webgpu.*lost)\b/i.test(combined)) {
+  if (CLASSIFY_DEVICE_LOST_RE.test(combined)) {
     return 'webgpu_device_lost';
   }
-  if (
-    /\b(?:gpuvalidationerror|gpuoutofmemoryerror|gpuinternalerror|webgpu|wgpu|wgsl|validation\s+error)\b/i.test(
-      combined
-    )
-  ) {
+  if (CLASSIFY_WGPU_VALIDATION_RE.test(combined)) {
     return 'webgpu_validation';
   }
-  if (
-    /\b(?:wasm|webassembly|unreachable|memory\s+access\s+out\s+of\s+bounds|out\s+of\s+bounds\s+memory|indirect\s+call|integer\s+divide\s+by\s+zero|wasm_trap)\b/i.test(
-      combined
-    )
-  ) {
+  if (CLASSIFY_WASM_TRAP_RE.test(combined)) {
     return 'wasm_trap';
   }
-  if (/\b(?:worker|importscripts|postmessage|offscreencanvas)\b/i.test(combined)) {
+  if (CLASSIFY_WORKER_ERROR_RE.test(combined)) {
     return 'worker_error';
   }
-  if (/\b(?:opfs|httpfs|range\s+request|storage|quota|fetch|network|manifest|bootset|io_error)\b/i.test(combined)) {
+  if (CLASSIFY_IO_ERROR_RE.test(combined)) {
     return 'io_error';
   }
-  if (/\bunhandled\s*rejection\b/i.test(combined)) {
+  if (CLASSIFY_UNHANDLED_REJECTION_RE.test(combined)) {
     return 'unhandled_rejection';
   }
 
@@ -806,7 +855,10 @@ function pickUnitLevel(obj, key) {
 }
 
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const WHITESPACE_CTRL_RE = /[\r\n\t]+/g;
 const GPU_ADAPTER_CTRL_CHAR_RE = /[\u0000-\u001f\u007f-\u009f]/g;
+const GPU_ADAPTER_SCRIPT_TAG_RE = /<script\b[\s\S]*?<\/script>/gi;
+const GPU_ADAPTER_HTML_TAG_RE = /<[^>]*>/g;
 const GPU_ADAPTER_URL_RE = /\b(?:https?|file|data|javascript|ftp|wss?):\/\/[^\s"'`<>)\]},;]*/gi;
 const GPU_ADAPTER_SCHEME_RE = /\b(?:javascript|data):[^\s"'`<>)\]},;]*/gi;
 const GPU_ADAPTER_REDACTED_TOKEN_RE =
@@ -817,6 +869,237 @@ const GPU_ADAPTER_MULTI_SEG_POSIX_PATH_RE =
   /(^|[\s"'`(\[=,:])\/(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._~+-]*/g;
 const GPU_ADAPTER_BACKSLASH_TOKEN_RE = /(?:^|\s)[^\s]*\\[^\s]*/g;
 const GPU_ADAPTER_TRAVERSAL_RE = /\.\.(?:[\\/][^\s]*)?/g;
+const GPU_ADAPTER_QUERY_FRAG_RE = /[?#][^\s]*/g;
+const GPU_ADAPTER_EMPTY_BRACKETS_RE = /\(\s*\)|\[\s*\]/g;
+const GPU_ADAPTER_DISALLOWED_CHARS_RE = /[^a-z0-9 /._+()-]+/g;
+const GPU_ADAPTER_WHITESPACE_RUN_RE = /\s+/g;
+const GPU_ADAPTER_SLASH_SPACING_RE = /\s*\/\s*/g;
+const GPU_ADAPTER_MULTI_SLASH_RE = /(?:\s*\/\s*){2,}/g;
+const GPU_ADAPTER_EDGE_PUNCT_RE = /^[\s/._+-]+|[\s/._+-]+$/g;
+const GPU_ADAPTER_TRAILING_PUNCT_RE = /[\s/._+-]+$/;
+const GPU_ADAPTER_ALNUM_RE = /[a-z0-9]/;
+const MD_BACKTICK_RE = /`/g;
+const MD_PIPE_RE = /\|/g;
+
+const GPU_ADAPTER_CANDIDATE_KEYS = Object.freeze([
+  'gpuAdapter',
+  'gpu_adapter',
+  'adapterLabel',
+  'adapter_label',
+  'adapter',
+  'label',
+  'description',
+  'device',
+  'name',
+]);
+const AUDIO_GUEST_INT_KEYS = Object.freeze([
+  'guestFramesDrained',
+  'guestUnderruns',
+  'guestOverruns',
+]);
+const AUDIO_STR_KEYS = Object.freeze(['outputState', 'contextState', 'state']);
+const AUDIO_INT_KEYS = Object.freeze([
+  'sampleRate',
+  'channels',
+  'capacityFrames',
+  'bufferedFrames',
+  'freeFrames',
+  'submittedFrames',
+  'consumedFrames',
+  'underruns',
+  'underrunFrames',
+  'overflows',
+  'overruns',
+  'droppedFrames',
+  'activeVoices',
+]);
+const AUDIO_LEVEL_KEYS = Object.freeze(['gain', 'volume', 'masterGain', 'effectiveGain']);
+const AUDIO_BOOL_KEYS = Object.freeze(['muted', 'unlockedOnGesture']);
+const TRAP_OFFSET_KEYS = Object.freeze(['instructionOffset', 'insnOffset', 'rva', 'funcOffset']);
+const TRAP_ADDR_KEYS = Object.freeze(['functionVa', 'funcVa', 'rip', 'pc']);
+const TRAP_VA_DISPLAY_KEYS = Object.freeze(['guestVa', 'va', 'rip', 'pc', 'functionVa', 'funcVa']);
+const IMPORT_OFFSET_KEYS = Object.freeze(['instructionOffset', 'insnOffset', 'rva']);
+const BINK_STR_KEYS = Object.freeze([
+  'pixelFormat',
+  'lastFrameFormat',
+  'colorSpace',
+  'colorRange',
+  'chromaOrder',
+  'lastChromaOrder',
+  'loadOp',
+  'lastLoadOp',
+  'presentationFormat',
+  'lastSource',
+  'state',
+  'status',
+]);
+const BINK_INT_KEYS = Object.freeze([
+  'frameWidth',
+  'frameHeight',
+  'lastFrameWidth',
+  'lastFrameHeight',
+  'uploadedFrames',
+  'presentedFrames',
+  'framesPresented',
+  'droppedFrames',
+  'skippedFrames',
+  'decodedFrames',
+  'queueDepth',
+  'maxQueueDepth',
+  'resizeCount',
+  'planeReallocations',
+  'scratchAllocations',
+  'directZeroCopyUploads',
+  'chromaRepackUploads',
+  'bytesUploaded',
+  'slotCount',
+  'activeSlotIndex',
+  'pendingUploads',
+  'framesBeforeFirstPresent',
+  'lateSplashFramesIgnored',
+  'nv12FramesForwarded',
+  'yvuFramesForwarded',
+  'underlayLoadFramesPresented',
+  'zeroCopyFramesForwarded',
+  'audioTracks',
+  'sampleRate',
+  'channels',
+  'audioUnderruns',
+]);
+const BINK_NUM_KEYS = Object.freeze([
+  'targetFps',
+  'frameIntervalMs',
+  'avgDecodeMs',
+  'avgUploadMs',
+  'fps',
+  'onePercentLowFps',
+]);
+const BINK_BOOL_KEYS = Object.freeze([
+  'hasFrame',
+  'paused',
+  'looping',
+  'skipped',
+  'pipelineReady',
+  'usesStagingPool',
+  'firstPresentSent',
+  'guestFirstPresent',
+  'splashSuppressed',
+  'zeroCopy',
+  'destroyed',
+  'active',
+]);
+const DSTORAGE_INT_KEYS = Object.freeze([
+  'requests_completed',
+  'requests_failed',
+  'requests_cancelled',
+  'bytes_delivered',
+  'file_reads',
+  'coalesced_requests',
+  'decompressed_requests',
+  'submits',
+  'live_queues',
+  'physical_page_requests',
+  'bcpack_requests',
+  'bcpack_decoded',
+]);
+const GPU_TEL_INT_KEYS = Object.freeze([
+  'validationErrors',
+  'validationErrorCount',
+  'validationErrorSuppressedCount',
+  'shaderPackCount',
+  'loadedShaders',
+  'pipelineCount',
+  'bufferCount',
+  'textureCount',
+  'framesPresented',
+  'presentCount',
+  'splashFramesPresented',
+  'frameCount',
+  'droppedFrames',
+  'drawCalls',
+  'realPackDrawCount',
+  'fallbackDrawCount',
+  'skippedDrawCount',
+  'skippedDraws',
+  'unboundBindGroupCount',
+  'computeDispatches',
+  'packetsProcessed',
+  'packetCount',
+  'bytesProcessed',
+  'vramBytes',
+  'framesWithin30FpsBudget',
+  'framesOver30FpsBudget',
+]);
+const GPU_TEL_NUM_KEYS = Object.freeze([
+  'fps',
+  'presentFpsAvg',
+  'onePercentLowFps',
+  'fps1PctLow',
+  'p95FrameMs',
+  'p99FrameMs',
+  'maxFrameMs',
+  'targetFps',
+  'budgetMs',
+  'frameBudgetMs',
+]);
+const GPU_FS_INT_KEYS = Object.freeze([
+  'framesPresented',
+  'presentCount',
+  'droppedFrames',
+  'drawCalls',
+  'realPackDrawCount',
+  'fallbackDrawCount',
+  'skippedDrawCount',
+  'skippedDraws',
+  'unboundBindGroupCount',
+  'validationErrors',
+  'validationErrorCount',
+  'computeDispatches',
+  'packetsProcessed',
+  'ringBytesDrained',
+  'width',
+  'height',
+  'framesWithin30FpsBudget',
+  'framesOver30FpsBudget',
+]);
+const GPU_FS_NUM_KEYS = Object.freeze([
+  'lastFrameMs',
+  'avgFrameMs',
+  'fps',
+  'presentFpsAvg',
+  'onePercentLowFps',
+  'fps1PctLow',
+  'p95FrameMs',
+  'p99FrameMs',
+  'maxFrameMs',
+  'targetFps',
+  'budgetMs',
+  'frameBudgetMs',
+  'firstPresentMs',
+  'firstVisibleFrameMs',
+  'blackLoadingMs',
+]);
+const GPU_FALLBACK_INT_KEYS = Object.freeze([
+  'packHits',
+  'fallbackHits',
+  'builtinHits',
+  'totalLookups',
+  'totalResolves',
+  'uniqueMissing',
+  'missingCount',
+  'overflowMissingCount',
+]);
+const GPU_BINK_SUBKEYS = Object.freeze(['bink', 'binkPresenter', 'splashBridge']);
+const FRAME_BUDGET_MERGE_KEYS = Object.freeze([
+  'targetFps',
+  'budgetMs',
+  'framesWithinBudget',
+  'framesOverBudget',
+  'onePercentLowFps',
+  'p95FrameMs',
+  'p99FrameMs',
+  'dominantBottleneck',
+]);
 
 function sanitizeGpuAdapterText(rawText, limit) {
   if (typeof rawText !== 'string' || rawText.length === 0) {
@@ -825,7 +1108,7 @@ function sanitizeGpuAdapterText(rawText, limit) {
 
   let text = rawText
     .replace(ANSI_ESCAPE_RE, ' ')
-    .replace(/[\r\n\t]+/g, ' ')
+    .replace(WHITESPACE_CTRL_RE, ' ')
     .replace(GPU_ADAPTER_CTRL_CHAR_RE, '');
 
   if (!text.trim()) {
@@ -833,8 +1116,8 @@ function sanitizeGpuAdapterText(rawText, limit) {
   }
 
   // Strip HTML/script fragments, URLs, query/fragment tokens, and host paths/secrets.
-  text = text.replace(/<script\b[\s\S]*?<\/script>/gi, ' ');
-  text = text.replace(/<[^>]*>/g, ' ');
+  text = text.replace(GPU_ADAPTER_SCRIPT_TAG_RE, ' ');
+  text = text.replace(GPU_ADAPTER_HTML_TAG_RE, ' ');
   text = text.replace(GPU_ADAPTER_URL_RE, ' ');
   text = text.replace(GPU_ADAPTER_SCHEME_RE, ' ');
   text = sanitizeString(text);
@@ -843,22 +1126,22 @@ function sanitizeGpuAdapterText(rawText, limit) {
   text = text.replace(GPU_ADAPTER_TRAVERSAL_RE, ' ');
   text = text.replace(GPU_ADAPTER_LOWER_POSIX_PATH_RE, '$1 ');
   text = text.replace(GPU_ADAPTER_MULTI_SEG_POSIX_PATH_RE, '$1 ');
-  text = text.replace(/[?#][^\s]*/g, ' ');
+  text = text.replace(GPU_ADAPTER_QUERY_FRAG_RE, ' ');
 
   text = text
     .toLowerCase()
-    .replace(/\(\s*\)|\[\s*\]/g, ' ')
-    .replace(/[^a-z0-9 /._+()-]+/g, ' ')
-    .replace(/\s+/g, ' ')
-    .replace(/\s*\/\s*/g, ' / ')
-    .replace(/(?:\s*\/\s*){2,}/g, ' / ')
-    .replace(/^[\s/._+-]+|[\s/._+-]+$/g, '');
+    .replace(GPU_ADAPTER_EMPTY_BRACKETS_RE, ' ')
+    .replace(GPU_ADAPTER_DISALLOWED_CHARS_RE, ' ')
+    .replace(GPU_ADAPTER_WHITESPACE_RUN_RE, ' ')
+    .replace(GPU_ADAPTER_SLASH_SPACING_RE, ' / ')
+    .replace(GPU_ADAPTER_MULTI_SLASH_RE, ' / ')
+    .replace(GPU_ADAPTER_EDGE_PUNCT_RE, '');
 
   if (text.length > limit) {
-    text = text.slice(0, limit).replace(/[\s/._+-]+$/, '');
+    text = text.slice(0, limit).replace(GPU_ADAPTER_TRAILING_PUNCT_RE, '');
   }
 
-  if (!/[a-z0-9]/.test(text)) {
+  if (!GPU_ADAPTER_ALNUM_RE.test(text)) {
     return null;
   }
 
@@ -915,7 +1198,8 @@ export function sanitizeGpuAdapter(rawAdapter, maxLength = MAX_GPU_ADAPTER_LENGT
     }
   }
 
-  for (const key of ['gpuAdapter', 'gpu_adapter', 'adapterLabel', 'adapter_label', 'adapter', 'label', 'description', 'device', 'name']) {
+  for (let i = 0; i < GPU_ADAPTER_CANDIDATE_KEYS.length; i += 1) {
+    const key = GPU_ADAPTER_CANDIDATE_KEYS[i];
     if (typeof source[key] === 'string' && source[key].length > 0) {
       const cleaned = sanitizeGpuAdapterText(source[key], limit);
       if (cleaned !== null) {
@@ -997,7 +1281,8 @@ function sanitizeAudioTelemetry(raw) {
     out.guestRingAttached = rawAttached;
   }
 
-  for (const intKey of ['guestFramesDrained', 'guestUnderruns', 'guestOverruns']) {
+  for (let i = 0; i < AUDIO_GUEST_INT_KEYS.length; i += 1) {
+    const intKey = AUDIO_GUEST_INT_KEYS[i];
     let val = pickNonNegInt(source, intKey);
     if (val === undefined && nestedGuest) {
       val = pickNonNegInt(nestedGuest, intKey);
@@ -1016,42 +1301,32 @@ function sanitizeAudioTelemetry(raw) {
   }
 
   // Safe AudioEngine / worker status metadata
-  for (const strKey of ['outputState', 'contextState', 'state']) {
+  for (let i = 0; i < AUDIO_STR_KEYS.length; i += 1) {
+    const strKey = AUDIO_STR_KEYS[i];
     const val = clipSanitizedString(source[strKey], 32);
     if (val !== undefined) {
       out[strKey] = val;
     }
   }
 
-  for (const intKey of [
-    'sampleRate',
-    'channels',
-    'capacityFrames',
-    'bufferedFrames',
-    'freeFrames',
-    'submittedFrames',
-    'consumedFrames',
-    'underruns',
-    'underrunFrames',
-    'overflows',
-    'overruns',
-    'droppedFrames',
-    'activeVoices',
-  ]) {
+  for (let i = 0; i < AUDIO_INT_KEYS.length; i += 1) {
+    const intKey = AUDIO_INT_KEYS[i];
     const val = pickNonNegInt(source, intKey);
     if (val !== undefined) {
       out[intKey] = val;
     }
   }
 
-  for (const levelKey of ['gain', 'volume', 'masterGain', 'effectiveGain']) {
+  for (let i = 0; i < AUDIO_LEVEL_KEYS.length; i += 1) {
+    const levelKey = AUDIO_LEVEL_KEYS[i];
     const val = pickUnitLevel(source, levelKey);
     if (val !== undefined) {
       out[levelKey] = val;
     }
   }
 
-  for (const boolKey of ['muted', 'unlockedOnGesture']) {
+  for (let i = 0; i < AUDIO_BOOL_KEYS.length; i += 1) {
+    const boolKey = AUDIO_BOOL_KEYS[i];
     if (typeof source[boolKey] === 'boolean') {
       out[boolKey] = source[boolKey];
     }
@@ -1157,13 +1432,15 @@ function sanitizeTrapRecord(raw) {
       if (guestVa !== undefined) out.guestVa = guestVa;
     }
   }
-  for (const offsetKey of ['instructionOffset', 'insnOffset', 'rva', 'funcOffset']) {
+  for (let i = 0; i < TRAP_OFFSET_KEYS.length; i += 1) {
+    const offsetKey = TRAP_OFFSET_KEYS[i];
     if (raw[offsetKey] !== undefined) {
       const cleanOffset = sanitizeInstructionOffset(raw[offsetKey]);
       if (cleanOffset !== undefined) out[offsetKey] = cleanOffset;
     }
   }
-  for (const addrKey of ['functionVa', 'funcVa', 'rip', 'pc']) {
+  for (let i = 0; i < TRAP_ADDR_KEYS.length; i += 1) {
+    const addrKey = TRAP_ADDR_KEYS[i];
     if (raw[addrKey] !== undefined) {
       const cleanAddr = sanitizeHexAddress(raw[addrKey]);
       if (cleanAddr !== undefined) out[addrKey] = cleanAddr;
@@ -1249,7 +1526,8 @@ function sanitizeUnresolvedImportRecord(raw) {
       if (guestVa !== undefined) out.guestVa = guestVa;
     }
   }
-  for (const offsetKey of ['instructionOffset', 'insnOffset', 'rva']) {
+  for (let i = 0; i < IMPORT_OFFSET_KEYS.length; i += 1) {
+    const offsetKey = IMPORT_OFFSET_KEYS[i];
     if (raw[offsetKey] !== undefined) {
       const cleanOffset = sanitizeInstructionOffset(raw[offsetKey]);
       if (cleanOffset !== undefined) out[offsetKey] = cleanOffset;
@@ -1296,7 +1574,7 @@ function sanitizeMilestoneRecord(raw) {
     if (source !== undefined) detail.source = source;
     const line = clipSanitizedString(raw.detail.line, 256);
     if (line !== undefined) detail.line = line;
-    if (Object.keys(detail).length > 0) {
+    if (hasOwnKeys(detail)) {
       out.detail = detail;
     }
   }
@@ -1390,7 +1668,7 @@ function sanitizeBootSnapshot(raw) {
     const milestones = [];
     for (let i = 0; i < source.milestones.length && milestones.length < MAX_BOOT_MILESTONES; i += 1) {
       const clean = sanitizeMilestoneRecord(source.milestones[i]);
-      if (clean && Object.keys(clean).length > 0) {
+      if (clean && hasOwnKeys(clean)) {
         milestones.push(clean);
       }
     }
@@ -1419,7 +1697,7 @@ function sanitizeBootSnapshot(raw) {
       i += 1
     ) {
       const clean = sanitizeUnresolvedImportRecord(source.unresolvedImports[i]);
-      if (clean && Object.keys(clean).length > 0) {
+      if (clean && hasOwnKeys(clean)) {
         unresolvedImports.push(clean);
       }
     }
@@ -1430,7 +1708,7 @@ function sanitizeBootSnapshot(raw) {
     const recentTraps = [];
     for (let i = 0; i < source.recentTraps.length && recentTraps.length < MAX_BOOT_TRAPS; i += 1) {
       const clean = sanitizeTrapRecord(source.recentTraps[i]);
-      if (clean && Object.keys(clean).length > 0) {
+      if (clean && hasOwnKeys(clean)) {
         recentTraps.push(clean);
       }
     }
@@ -1518,80 +1796,26 @@ function sanitizeBinkTelemetry(raw, depth = 0) {
   }
 
   const out = {};
-  for (const strKey of [
-    'pixelFormat',
-    'lastFrameFormat',
-    'colorSpace',
-    'colorRange',
-    'chromaOrder',
-    'lastChromaOrder',
-    'loadOp',
-    'lastLoadOp',
-    'presentationFormat',
-    'lastSource',
-    'state',
-    'status',
-  ]) {
+  for (let i = 0; i < BINK_STR_KEYS.length; i += 1) {
+    const strKey = BINK_STR_KEYS[i];
     const val = clipSanitizedString(source[strKey], 64);
     if (val !== undefined) out[strKey] = val;
   }
 
-  for (const intKey of [
-    'frameWidth',
-    'frameHeight',
-    'lastFrameWidth',
-    'lastFrameHeight',
-    'uploadedFrames',
-    'presentedFrames',
-    'framesPresented',
-    'droppedFrames',
-    'skippedFrames',
-    'decodedFrames',
-    'queueDepth',
-    'maxQueueDepth',
-    'resizeCount',
-    'planeReallocations',
-    'scratchAllocations',
-    'directZeroCopyUploads',
-    'chromaRepackUploads',
-    'bytesUploaded',
-    'slotCount',
-    'activeSlotIndex',
-    'pendingUploads',
-    'framesBeforeFirstPresent',
-    'lateSplashFramesIgnored',
-    'nv12FramesForwarded',
-    'yvuFramesForwarded',
-    'underlayLoadFramesPresented',
-    'zeroCopyFramesForwarded',
-    'audioTracks',
-    'sampleRate',
-    'channels',
-    'audioUnderruns',
-  ]) {
+  for (let i = 0; i < BINK_INT_KEYS.length; i += 1) {
+    const intKey = BINK_INT_KEYS[i];
     const val = pickNonNegInt(source, intKey);
     if (val !== undefined) out[intKey] = val;
   }
 
-  for (const numKey of ['targetFps', 'frameIntervalMs', 'avgDecodeMs', 'avgUploadMs', 'fps', 'onePercentLowFps']) {
+  for (let i = 0; i < BINK_NUM_KEYS.length; i += 1) {
+    const numKey = BINK_NUM_KEYS[i];
     const val = pickNonNegNumber(source, numKey);
     if (val !== undefined) out[numKey] = val;
   }
 
-  for (const boolKey of [
-    'hasFrame',
-    'paused',
-    'looping',
-    'skipped',
-    'pipelineReady',
-    'usesStagingPool',
-    'firstPresentSent',
-    'guestFirstPresent',
-    'splashSuppressed',
-    'zeroCopy',
-    'destroyed',
-    'active',
-  ]) {
+  for (let i = 0; i < BINK_BOOL_KEYS.length; i += 1) {
+    const boolKey = BINK_BOOL_KEYS[i];
     if (typeof source[boolKey] === 'boolean') {
       out[boolKey] = source[boolKey];
     }
@@ -1599,7 +1823,7 @@ function sanitizeBinkTelemetry(raw, depth = 0) {
 
   if (depth < 1 && isPlainObject(source.presenterStats)) {
     const nested = sanitizeBinkTelemetry(source.presenterStats, depth + 1);
-    if (nested && Object.keys(nested).length > 0) {
+    if (nested && hasOwnKeys(nested)) {
       out.presenterStats = nested;
     }
   }
@@ -1626,54 +1850,55 @@ function sanitizeIoWorkerStatsSnapshot(raw) {
   const streaming = isPlainObject(source.streaming) ? source.streaming : null;
   const imm = isPlainObject(source.immutableCache) ? source.immutableCache : null;
   const out = {};
+  let hasField = false;
+  const assignNonNegInt = (key, val) => {
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      out[key] = Math.floor(val);
+      hasField = true;
+    }
+  };
 
   if (typeof source.mailboxAttached === 'boolean') {
     out.mailboxAttached = source.mailboxAttached;
+    hasField = true;
   }
-  const intSpecs = [
-    ['mailboxLanes', source.mailboxLanes],
-    ['openHandles', source.openHandles],
-    ['readsCompleted', source.readsCompleted ?? (streaming ? streaming.readsCompleted : undefined)],
-    ['bytesTransferred', source.bytesTransferred ?? (streaming ? streaming.bytesTransferred : undefined)],
-    [
-      'inFlightRequests',
-      source.inFlightRequests ??
-        (mailbox ? mailbox.activeLanes ?? mailbox.activePendingSlots : undefined) ??
-        (imm ? imm.inFlightRequests : undefined),
-    ],
-    ['activeLanes', source.activeLanes ?? (mailbox ? mailbox.activeLanes : undefined)],
-    ['peakActiveLanes', source.peakActiveLanes ?? (mailbox ? mailbox.peakActiveLanes : undefined)],
-    [
-      'requests',
-      source.requests ??
-        (mailbox ? mailbox.totalRequests ?? mailbox.requests : undefined),
-    ],
-    ['syncFastPathHits', source.syncFastPathHits ?? (mailbox ? mailbox.syncFastPathHits : undefined)],
-    ['asyncPathHits', source.asyncPathHits ?? (mailbox ? mailbox.asyncPathHits : undefined)],
-    ['errorCount', source.errorCount ?? (streaming ? streaming.errorCount : undefined)],
-    ['cacheHits', source.cacheHits ?? (streaming ? streaming.cacheHits : undefined)],
-    ['cacheMisses', source.cacheMisses],
-    ['bytesServedFromCache', source.bytesServedFromCache],
-    ['bytesFetched', source.bytesFetched],
-    ['slabCacheHits', source.slabCacheHits ?? (imm ? imm.slabCacheHits : undefined)],
-    ['slabCacheMisses', source.slabCacheMisses ?? (imm ? imm.slabCacheMisses : undefined)],
-    ['opfsHits', source.opfsHits],
-    ['opfsMisses', source.opfsMisses],
-    ['statHits', source.statHits],
-    ['statMisses', source.statMisses],
-  ];
-  for (let i = 0; i < intSpecs.length; i += 1) {
-    const [key, val] = intSpecs[i];
-    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
-      out[key] = Math.floor(val);
-    }
-  }
+  assignNonNegInt('mailboxLanes', source.mailboxLanes);
+  assignNonNegInt('openHandles', source.openHandles);
+  assignNonNegInt('readsCompleted', source.readsCompleted ?? (streaming ? streaming.readsCompleted : undefined));
+  assignNonNegInt('bytesTransferred', source.bytesTransferred ?? (streaming ? streaming.bytesTransferred : undefined));
+  assignNonNegInt(
+    'inFlightRequests',
+    source.inFlightRequests ??
+      (mailbox ? mailbox.activeLanes ?? mailbox.activePendingSlots : undefined) ??
+      (imm ? imm.inFlightRequests : undefined)
+  );
+  assignNonNegInt('activeLanes', source.activeLanes ?? (mailbox ? mailbox.activeLanes : undefined));
+  assignNonNegInt('peakActiveLanes', source.peakActiveLanes ?? (mailbox ? mailbox.peakActiveLanes : undefined));
+  assignNonNegInt(
+    'requests',
+    source.requests ?? (mailbox ? mailbox.totalRequests ?? mailbox.requests : undefined)
+  );
+  assignNonNegInt('syncFastPathHits', source.syncFastPathHits ?? (mailbox ? mailbox.syncFastPathHits : undefined));
+  assignNonNegInt('asyncPathHits', source.asyncPathHits ?? (mailbox ? mailbox.asyncPathHits : undefined));
+  assignNonNegInt('errorCount', source.errorCount ?? (streaming ? streaming.errorCount : undefined));
+  assignNonNegInt('cacheHits', source.cacheHits ?? (streaming ? streaming.cacheHits : undefined));
+  assignNonNegInt('cacheMisses', source.cacheMisses);
+  assignNonNegInt('bytesServedFromCache', source.bytesServedFromCache);
+  assignNonNegInt('bytesFetched', source.bytesFetched);
+  assignNonNegInt('slabCacheHits', source.slabCacheHits ?? (imm ? imm.slabCacheHits : undefined));
+  assignNonNegInt('slabCacheMisses', source.slabCacheMisses ?? (imm ? imm.slabCacheMisses : undefined));
+  assignNonNegInt('opfsHits', source.opfsHits);
+  assignNonNegInt('opfsMisses', source.opfsMisses);
+  assignNonNegInt('statHits', source.statHits);
+  assignNonNegInt('statMisses', source.statMisses);
+
   const avgReadMs = source.avgReadMs ?? (streaming ? streaming.avgReadMs : undefined);
   if (typeof avgReadMs === 'number' && Number.isFinite(avgReadMs) && avgReadMs >= 0) {
     out.avgReadMs = Math.round(avgReadMs * 1000) / 1000;
+    hasField = true;
   }
 
-  return Object.keys(out).length > 0 ? out : null;
+  return hasField ? out : null;
 }
 
 function sanitizeRuntimeDiagnosticsSnapshot(raw) {
@@ -1683,26 +1908,14 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
   const out = {};
   if (isPlainObject(raw.dstorage)) {
     const ds = {};
-    for (const k of [
-      'requests_completed',
-      'requests_failed',
-      'requests_cancelled',
-      'bytes_delivered',
-      'file_reads',
-      'coalesced_requests',
-      'decompressed_requests',
-      'submits',
-      'live_queues',
-      'physical_page_requests',
-      'bcpack_requests',
-      'bcpack_decoded',
-    ]) {
+    for (let i = 0; i < DSTORAGE_INT_KEYS.length; i += 1) {
+      const k = DSTORAGE_INT_KEYS[i];
       const v = pickNonNegInt(raw.dstorage, k);
       if (v !== undefined) ds[k] = v;
     }
     const dbg = clipSanitizedString(raw.dstorage.debug_state, 512);
     if (dbg !== undefined) ds.debug_state = dbg;
-    if (Object.keys(ds).length > 0) out.dstorage = ds;
+    if (hasOwnKeys(ds)) out.dstorage = ds;
   }
   if (raw.blocked_waits !== undefined && raw.blocked_waits !== null) {
     out.blocked_waits = sanitizeValue(raw.blocked_waits);
@@ -1710,7 +1923,7 @@ function sanitizeRuntimeDiagnosticsSnapshot(raw) {
   if (isPlainObject(raw.streaming_drain)) {
     out.streaming_drain = sanitizeValue(raw.streaming_drain);
   }
-  return Object.keys(out).length > 0 ? out : null;
+  return hasOwnKeys(out) ? out : null;
 }
 
 /**
@@ -1786,50 +1999,14 @@ function sanitizeGpuTelemetry(raw) {
     if (msg !== undefined) out.lastValidationErrorMessage = msg;
   }
 
-  for (const intKey of [
-    'validationErrors',
-    'validationErrorCount',
-    'validationErrorSuppressedCount',
-    'shaderPackCount',
-    'loadedShaders',
-    'pipelineCount',
-    'bufferCount',
-    'textureCount',
-    'framesPresented',
-    'presentCount',
-    'splashFramesPresented',
-    'frameCount',
-    'droppedFrames',
-    'drawCalls',
-    'realPackDrawCount',
-    'fallbackDrawCount',
-    'skippedDrawCount',
-    'skippedDraws',
-    'unboundBindGroupCount',
-    'computeDispatches',
-    'packetsProcessed',
-    'packetCount',
-    'bytesProcessed',
-    'vramBytes',
-    'framesWithin30FpsBudget',
-    'framesOver30FpsBudget',
-  ]) {
+  for (let i = 0; i < GPU_TEL_INT_KEYS.length; i += 1) {
+    const intKey = GPU_TEL_INT_KEYS[i];
     const val = pickNonNegInt(raw, intKey);
     if (val !== undefined) out[intKey] = val;
   }
 
-  for (const numKey of [
-    'fps',
-    'presentFpsAvg',
-    'onePercentLowFps',
-    'fps1PctLow',
-    'p95FrameMs',
-    'p99FrameMs',
-    'maxFrameMs',
-    'targetFps',
-    'budgetMs',
-    'frameBudgetMs',
-  ]) {
+  for (let i = 0; i < GPU_TEL_NUM_KEYS.length; i += 1) {
+    const numKey = GPU_TEL_NUM_KEYS[i];
     const val = pickNonNegNumber(raw, numKey);
     if (val !== undefined) out[numKey] = val;
   }
@@ -1843,46 +2020,13 @@ function sanitizeGpuTelemetry(raw) {
 
   if (isPlainObject(raw.frameStats)) {
     const fs = {};
-    for (const intKey of [
-      'framesPresented',
-      'presentCount',
-      'droppedFrames',
-      'drawCalls',
-      'realPackDrawCount',
-      'fallbackDrawCount',
-      'skippedDrawCount',
-      'skippedDraws',
-      'unboundBindGroupCount',
-      'validationErrors',
-      'validationErrorCount',
-      'computeDispatches',
-      'packetsProcessed',
-      'ringBytesDrained',
-      'width',
-      'height',
-      'framesWithin30FpsBudget',
-      'framesOver30FpsBudget',
-    ]) {
+    for (let i = 0; i < GPU_FS_INT_KEYS.length; i += 1) {
+      const intKey = GPU_FS_INT_KEYS[i];
       const val = pickNonNegInt(raw.frameStats, intKey);
       if (val !== undefined) fs[intKey] = val;
     }
-    for (const numKey of [
-      'lastFrameMs',
-      'avgFrameMs',
-      'fps',
-      'presentFpsAvg',
-      'onePercentLowFps',
-      'fps1PctLow',
-      'p95FrameMs',
-      'p99FrameMs',
-      'maxFrameMs',
-      'targetFps',
-      'budgetMs',
-      'frameBudgetMs',
-      'firstPresentMs',
-      'firstVisibleFrameMs',
-      'blackLoadingMs',
-    ]) {
+    for (let i = 0; i < GPU_FS_NUM_KEYS.length; i += 1) {
+      const numKey = GPU_FS_NUM_KEYS[i];
       const val = pickNonNegNumber(raw.frameStats, numKey);
       if (val !== undefined) fs[numKey] = val;
     }
@@ -1904,16 +2048,8 @@ function sanitizeGpuTelemetry(raw) {
         : null;
   if (rawFallback) {
     const fb = {};
-    for (const intKey of [
-      'packHits',
-      'fallbackHits',
-      'builtinHits',
-      'totalLookups',
-      'totalResolves',
-      'uniqueMissing',
-      'missingCount',
-      'overflowMissingCount',
-    ]) {
+    for (let i = 0; i < GPU_FALLBACK_INT_KEYS.length; i += 1) {
+      const intKey = GPU_FALLBACK_INT_KEYS[i];
       const val = pickNonNegInt(rawFallback, intKey);
       if (val !== undefined) fb[intKey] = val;
     }
@@ -1947,10 +2083,11 @@ function sanitizeGpuTelemetry(raw) {
     out.missingShaders = missingShaders;
   }
 
-  for (const binkKey of ['bink', 'binkPresenter', 'splashBridge']) {
+  for (let i = 0; i < GPU_BINK_SUBKEYS.length; i += 1) {
+    const binkKey = GPU_BINK_SUBKEYS[i];
     if (raw[binkKey] !== undefined && raw[binkKey] !== null) {
       const cleanBink = sanitizeBinkTelemetry(raw[binkKey]);
-      if (cleanBink && Object.keys(cleanBink).length > 0) {
+      if (cleanBink && hasOwnKeys(cleanBink)) {
         out[binkKey] = cleanBink;
       }
     }
@@ -2138,7 +2275,7 @@ function sanitizeBootPhaseContext(raw) {
   const trapCount = pickNonNegInt(source, 'trapCount');
   if (trapCount !== undefined) out.trapCount = trapCount;
 
-  return Object.keys(out).length > 0 ? out : null;
+  return hasOwnKeys(out) ? out : null;
 }
 
 function deriveBudgetCompliancePct(source) {
@@ -2315,7 +2452,7 @@ function resolveFrameBudgetContext({
   } else if (explicitFrameBudget !== undefined) {
     base = sanitizeFrameBudget(explicitFrameBudget);
   } else if (storedFrameBudget !== null) {
-    base = sanitizeValue(storedFrameBudget);
+    base = cloneSanitizedJson(storedFrameBudget);
   }
 
   let presentFpsAvg = null;
@@ -2353,7 +2490,7 @@ function resolveFrameBudgetContext({
   }
 
   let frameBudget = null;
-  const hasExplicitOrStored = base !== null && Object.keys(base).length > 0;
+  const hasExplicitOrStored = base !== null && hasOwnKeys(base);
   const hasAnyBudgetMetric =
     hasExplicitOrStored || presentFpsAvg !== null || budgetCompliancePct !== null;
 
@@ -2363,16 +2500,8 @@ function resolveFrameBudgetContext({
     for (let i = 0; i < mergeFrom.length; i += 1) {
       const src = mergeFrom[i];
       if (!isPlainObject(src)) continue;
-      for (const key of [
-        'targetFps',
-        'budgetMs',
-        'framesWithinBudget',
-        'framesOverBudget',
-        'onePercentLowFps',
-        'p95FrameMs',
-        'p99FrameMs',
-        'dominantBottleneck',
-      ]) {
+      for (let j = 0; j < FRAME_BUDGET_MERGE_KEYS.length; j += 1) {
+        const key = FRAME_BUDGET_MERGE_KEYS[j];
         if (src[key] !== undefined) {
           frameBudget[key] = src[key];
         }
@@ -2388,7 +2517,7 @@ function resolveFrameBudgetContext({
     } else if (explicitBudgetCompliancePct === null) {
       delete frameBudget.budgetCompliancePct;
     }
-    if (Object.keys(frameBudget).length === 0) {
+    if (!hasOwnKeys(frameBudget)) {
       frameBudget = null;
     }
   }
@@ -2416,7 +2545,7 @@ function resolveBootPhaseState({
   } else if (isPlainObject(explicitBootPhase)) {
     bootPhaseContext = sanitizeBootPhaseContext(explicitBootPhase);
   } else if (storedBootPhaseContext !== null) {
-    bootPhaseContext = sanitizeValue(storedBootPhaseContext);
+    bootPhaseContext = cloneSanitizedJson(storedBootPhaseContext);
   }
 
   let bootPhase = null;
@@ -2772,7 +2901,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getBootPhaseContext() {
-    return this._bootPhaseContext ? sanitizeValue(this._bootPhaseContext) : null;
+    return this._bootPhaseContext ? cloneSanitizedJson(this._bootPhaseContext) : null;
   }
 
   /**
@@ -2795,7 +2924,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getFrameBudget() {
-    return this._frameBudget ? sanitizeValue(this._frameBudget) : null;
+    return this._frameBudget ? cloneSanitizedJson(this._frameBudget) : null;
   }
 
   /**
@@ -2838,7 +2967,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getBootSnapshot() {
-    return this._bootSnapshot ? sanitizeValue(this._bootSnapshot) : null;
+    return this._bootSnapshot ? cloneSanitizedJson(this._bootSnapshot) : null;
   }
 
   /**
@@ -2860,7 +2989,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getGpuTelemetry() {
-    return this._gpuTelemetry ? sanitizeValue(this._gpuTelemetry) : null;
+    return this._gpuTelemetry ? cloneSanitizedJson(this._gpuTelemetry) : null;
   }
 
   /**
@@ -2883,7 +3012,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getBinkTelemetry() {
-    return this._binkTelemetry ? sanitizeValue(this._binkTelemetry) : null;
+    return this._binkTelemetry ? cloneSanitizedJson(this._binkTelemetry) : null;
   }
 
   /**
@@ -2906,7 +3035,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getAudioTelemetry() {
-    return this._audioTelemetry ? sanitizeValue(this._audioTelemetry) : null;
+    return this._audioTelemetry ? cloneSanitizedJson(this._audioTelemetry) : null;
   }
 
   /**
@@ -2929,7 +3058,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getIoWorkerStats() {
-    return this._ioWorkerStats ? sanitizeValue(this._ioWorkerStats) : null;
+    return this._ioWorkerStats ? cloneSanitizedJson(this._ioWorkerStats) : null;
   }
 
   /**
@@ -2951,7 +3080,7 @@ export class CrashReporter {
    * @returns {object|null}
    */
   getRuntimeDiagnostics() {
-    return this._runtimeDiagnostics ? sanitizeValue(this._runtimeDiagnostics) : null;
+    return this._runtimeDiagnostics ? cloneSanitizedJson(this._runtimeDiagnostics) : null;
   }
 
   /**
@@ -3485,7 +3614,7 @@ export class CrashReporter {
         context.colno = event.colno;
       }
 
-      const hasContext = Object.keys(context).length > 0;
+      const hasContext = hasOwnKeys(context);
       const category = classifyError(errObj, null);
       this.recordError(category, errObj, hasContext ? context : undefined);
     };
@@ -3540,8 +3669,8 @@ function formatCompactNumber(value) {
 
 function escapeMdInlineCode(value, maxLen = 128) {
   const safe = sanitizeString(value == null ? '' : String(value))
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/`/g, "'")
+    .replace(WHITESPACE_CTRL_RE, ' ')
+    .replace(MD_BACKTICK_RE, "'")
     .trim();
   const clipped = safe.length > maxLen ? `${safe.slice(0, maxLen - 3)}...` : safe;
   return `\`${clipped}\``;
@@ -3549,8 +3678,8 @@ function escapeMdInlineCode(value, maxLen = 128) {
 
 function escapeMdTableCell(value, maxLen = 160) {
   const safe = sanitizeString(value == null ? '' : String(value))
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/\|/g, '\\|')
+    .replace(WHITESPACE_CTRL_RE, ' ')
+    .replace(MD_PIPE_RE, '\\|')
     .trim();
   return safe.length > maxLen ? `${safe.slice(0, maxLen - 3)}...` : safe;
 }
@@ -3587,8 +3716,8 @@ function resolveTrapOffsetDisplay(trap) {
   if (!trap || !isPlainObject(trap)) {
     return null;
   }
-  for (const key of ['instructionOffset', 'insnOffset', 'rva', 'funcOffset']) {
-    const val = trap[key];
+  for (let i = 0; i < TRAP_OFFSET_KEYS.length; i += 1) {
+    const val = trap[TRAP_OFFSET_KEYS[i]];
     if (val !== undefined && val !== null && val !== '') {
       return typeof val === 'number' ? `0x${val.toString(16)}` : String(val);
     }
@@ -3600,8 +3729,8 @@ function resolveTrapVaDisplay(trap) {
   if (!trap || !isPlainObject(trap)) {
     return null;
   }
-  for (const key of ['guestVa', 'va', 'rip', 'pc', 'functionVa', 'funcVa']) {
-    const val = trap[key];
+  for (let i = 0; i < TRAP_VA_DISPLAY_KEYS.length; i += 1) {
+    const val = trap[TRAP_VA_DISPLAY_KEYS[i]];
     if (val !== undefined && val !== null && val !== '') {
       return String(val);
     }
@@ -3801,7 +3930,7 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
 
   // Boot summary
   if (
-    (bootSnapshot && Object.keys(bootSnapshot).length > 0) ||
+    (bootSnapshot && hasOwnKeys(bootSnapshot)) ||
     resolvedBootPhase !== null ||
     resolvedFirstVisibleFrameMs !== null ||
     resolvedBlackLoadingMs !== null
@@ -3882,7 +4011,7 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
   }
 
   // GPU telemetry summary (adapter / validation / draw / skip counts + fallback stats)
-  if ((gpuTelemetry && Object.keys(gpuTelemetry).length > 0) || resolvedGpuAdapter !== null) {
+  if ((gpuTelemetry && hasOwnKeys(gpuTelemetry)) || resolvedGpuAdapter !== null) {
     const fs = gpuFrameStats || {};
     const gpuParts = [];
     if (gpuTelemetry && gpuTelemetry.backend) {
@@ -3948,7 +4077,7 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
   }
 
   // Bink2 / Splash video telemetry
-  if (binkTelemetry && Object.keys(binkTelemetry).length > 0) {
+  if (binkTelemetry && hasOwnKeys(binkTelemetry)) {
     const presenter = isPlainObject(binkTelemetry.presenterStats) ? binkTelemetry.presenterStats : {};
     const binkParts = [];
     const fmt = binkTelemetry.pixelFormat ?? binkTelemetry.lastFrameFormat ?? presenter.pixelFormat;
@@ -3994,7 +4123,7 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
   }
 
   // #1027 Guest Audio PCM ring telemetry
-  if (audioTelemetry && Object.keys(audioTelemetry).length > 0) {
+  if (audioTelemetry && hasOwnKeys(audioTelemetry)) {
     const audioParts = [];
     const outputState = audioTelemetry.outputState ?? audioTelemetry.contextState ?? audioTelemetry.state;
     if (outputState) {
@@ -4028,7 +4157,7 @@ export function formatGitHubIssueMarkdown(report, options = {}) {
         ? rawSource.ioWorkerStats
         : null
   );
-  if (ioWorkerStats && Object.keys(ioWorkerStats).length > 0) {
+  if (ioWorkerStats && hasOwnKeys(ioWorkerStats)) {
     const ioParts = [];
     if (typeof ioWorkerStats.mailboxAttached === 'boolean') {
       ioParts.push(`mailboxAttached=${ioWorkerStats.mailboxAttached ? 'yes' : 'no'}`);
@@ -4364,7 +4493,7 @@ export function formatTextReport(report, options = {}) {
       const timing =
         firstSeen !== null && lastSeen !== null ? ` [firstSeenMs=${firstSeen} lastSeenMs=${lastSeen}]` : '';
       const category = err.category || 'runtime';
-      const msg = String(err.message || err.name || '').replace(/[\r\n\t]+/g, ' ').trim();
+      const msg = String(err.message || err.name || '').replace(WHITESPACE_CTRL_RE, ' ').trim();
       lines.push(`- [${category}] x${count}${timing} ${msg}`);
     }
   }
@@ -4378,7 +4507,7 @@ export function formatTextReport(report, options = {}) {
       if (!isPlainObject(log)) continue;
       const lvl = log.level || 'info';
       const src = log.source || 'runtime';
-      const msg = String(log.message || '').replace(/[\r\n\t]+/g, ' ').trim();
+      const msg = String(log.message || '').replace(WHITESPACE_CTRL_RE, ' ').trim();
       lines.push(`- [${lvl}] ${src}: ${msg}`);
     }
   }

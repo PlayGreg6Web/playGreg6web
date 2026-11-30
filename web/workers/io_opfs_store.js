@@ -8,6 +8,7 @@
   const utf8Encoder = new TextEncoder();
 
   const DEFAULT_HOT_OPFS_RPF_ALLOWLIST = Object.freeze(['shaders.rpf', 'core_bvh4.rpf']);
+  const DEFAULT_HOT_ALLOWLIST_BASES = new Set(['shaders.rpf', 'core_bvh4.rpf']);
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITES = 64;
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = 32 * 1024 * 1024; // 32 MiB byte cap on queued OPFS L2 write-through payloads
   const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY = 4;
@@ -15,6 +16,13 @@
   const MAX_OPFS_L2_TRACKED_ENTRIES = 16384;
   const OPFS_L2_CHUNK_READ_CONCURRENCY = 4;
   const MAX_FILE_FINGERPRINTS = 4096;
+  const MAX_OPFS_PATH_CACHE_ENTRIES = 2048;
+  const MAX_OPFS_FILE_HANDLE_CACHE = 512;
+
+  const HEX_LUT = new Array(256);
+  for (let i = 0; i < 256; i += 1) {
+    HEX_LUT[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+  }
 
   function basenameOfPath(posixPath) {
     const slash = posixPath.lastIndexOf('/');
@@ -24,6 +32,9 @@
   function hasTraversalOrNulSegment(pathStr) {
     if (pathStr.includes('\0')) {
       return true;
+    }
+    if (!pathStr.includes('..') && !pathStr.includes('%')) {
+      return false;
     }
     const parts = pathStr.replace(/\\/g, '/').split('/');
     for (let i = 0; i < parts.length; i += 1) {
@@ -89,7 +100,7 @@
     const bytes = utf8Encoder.encode(str);
     let hex = '';
     for (let i = 0; i < bytes.length; i += 1) {
-      hex += bytes[i].toString(16).padStart(2, '0');
+      hex += HEX_LUT[bytes[i]];
     }
     return hex;
   }
@@ -226,20 +237,21 @@
     return clean.length > 0 ? clean.join('/') : null;
   }
 
-  function isHotOpfsL2Path(pathOrUrl, allowlist = DEFAULT_HOT_OPFS_RPF_ALLOWLIST) {
-    if (allowlist === false || allowlist === null) {
-      return false;
-    }
-    const normPath = normalizeOpfsL2Path(pathOrUrl);
-    if (!normPath) {
+  function isHotNormalizedOpfsL2Path(normPath, allowlist, rawPathOrUrl) {
+    if (!normPath || allowlist === false || allowlist === null) {
       return false;
     }
     if (allowlist === true || allowlist === '*') {
       return true;
     }
+    if (allowlist === DEFAULT_HOT_OPFS_RPF_ALLOWLIST) {
+      const slash = normPath.lastIndexOf('/');
+      const base = slash < 0 ? normPath : normPath.slice(slash + 1);
+      return DEFAULT_HOT_ALLOWLIST_BASES.has(base.toLowerCase());
+    }
     if (typeof allowlist === 'function') {
       try {
-        return Boolean(allowlist(normPath, pathOrUrl));
+        return Boolean(allowlist(normPath, rawPathOrUrl));
       } catch {
         return false;
       }
@@ -282,6 +294,17 @@
       }
     }
     return false;
+  }
+
+  function isHotOpfsL2Path(pathOrUrl, allowlist = DEFAULT_HOT_OPFS_RPF_ALLOWLIST) {
+    if (allowlist === false || allowlist === null) {
+      return false;
+    }
+    const normPath = normalizeOpfsL2Path(pathOrUrl);
+    if (!normPath) {
+      return false;
+    }
+    return isHotNormalizedOpfsL2Path(normPath, allowlist, pathOrUrl);
   }
 
   function opfsL2PathToken(normalizedPath) {
@@ -496,11 +519,93 @@
       this._opfsL2ValidatedFingerprints = new Map(); // normalizedPath.toLowerCase() -> last validated fp
       this._opfsDirKnownFiles = null; // lazily-populated Set<string> of filenames in current opfsDir
       this._opfsDirPathFingerprints = new Map(); // pathToken -> Set<fp> discovered in current opfsDir
+      this._opfsDirPathFpCounts = new Map(); // pathToken -> Map<fp, number> O(1) refcounts for _removeDirFileName
       this._opfsDirIndexPromise = null; // coalesced in-flight directory enumeration promise
       this._opfsDirIndexedStore = null; // opfsDir store reference owning _opfsDirKnownFiles
+      this._normPathCache = new Map(); // raw url/path -> normalizedPath (bounded LRU)
+      this._pathTokenCache = new Map(); // lowercase normalizedPath -> opfsL2PathToken (bounded LRU)
+      this._fileHandleCache = new Map(); // fileName -> FileSystemFileHandle (bounded LRU)
+      this._fileHandleCacheStore = null; // opfsDir store owning _fileHandleCache
       this._inFlightFingerprintProbes = new Map(); // url -> Promise<string|null> coalesced warm-boot HEAD validation
       this._opfsL2CheckedFingerprints = new Map(); // normalizedPath.toLowerCase() -> last fp checked for stale OPFS dir entries
       this._opfsL2QuotaEvictChain = Promise.resolve();
+    }
+
+    _normalizePathCached(urlOrPath) {
+      if (typeof urlOrPath !== 'string' || urlOrPath.length === 0) {
+        return null;
+      }
+      const cached = this._normPathCache.get(urlOrPath);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const norm = normalizeOpfsL2Path(urlOrPath);
+      if (norm !== null) {
+        if (this._normPathCache.size >= MAX_OPFS_PATH_CACHE_ENTRIES) {
+          const oldest = this._normPathCache.keys().next().value;
+          if (oldest !== undefined) {
+            this._normPathCache.delete(oldest);
+          }
+        }
+        this._normPathCache.set(urlOrPath, norm);
+      }
+      return norm;
+    }
+
+    _getPathTokenCached(pathKey) {
+      let token = this._pathTokenCache.get(pathKey);
+      if (token !== undefined) {
+        return token;
+      }
+      token = opfsL2PathToken(pathKey);
+      if (this._pathTokenCache.size >= MAX_OPFS_PATH_CACHE_ENTRIES) {
+        const oldest = this._pathTokenCache.keys().next().value;
+        if (oldest !== undefined) {
+          this._pathTokenCache.delete(oldest);
+        }
+      }
+      this._pathTokenCache.set(pathKey, token);
+      return token;
+    }
+
+    _getCachedFileHandle(store, fileName) {
+      if (this._fileHandleCacheStore !== store) {
+        this._fileHandleCache.clear();
+        this._fileHandleCacheStore = store;
+        return null;
+      }
+      const handle = this._fileHandleCache.get(fileName);
+      if (handle === undefined) {
+        return null;
+      }
+      this._fileHandleCache.delete(fileName);
+      this._fileHandleCache.set(fileName, handle);
+      return handle;
+    }
+
+    _setCachedFileHandle(store, fileName, handle) {
+      if (!store || !fileName || !handle) {
+        return;
+      }
+      if (this._fileHandleCacheStore !== store) {
+        this._fileHandleCache.clear();
+        this._fileHandleCacheStore = store;
+      }
+      if (this._fileHandleCache.has(fileName)) {
+        this._fileHandleCache.delete(fileName);
+      } else if (this._fileHandleCache.size >= MAX_OPFS_FILE_HANDLE_CACHE) {
+        const oldest = this._fileHandleCache.keys().next().value;
+        if (oldest !== undefined) {
+          this._fileHandleCache.delete(oldest);
+        }
+      }
+      this._fileHandleCache.set(fileName, handle);
+    }
+
+    _evictCachedFileHandle(store, fileName) {
+      if (this._fileHandleCacheStore === store) {
+        this._fileHandleCache.delete(fileName);
+      }
     }
 
     get queuedBytes() {
@@ -550,7 +655,7 @@
     evictQueuedForNormalizedPath(normalizedPath) {
       const targetLower = typeof normalizedPath === 'string' ? normalizedPath.toLowerCase() : '';
       let removed = 0;
-      for (const [wKey, task] of Array.from(this._opfsL2WriteQueue.entries())) {
+      for (const [wKey, task] of this._opfsL2WriteQueue.entries()) {
         const taskLower = task && task.normalizedPath ? task.normalizedPath.toLowerCase() : '';
         if (
           taskLower === targetLower ||
@@ -600,8 +705,11 @@
     _resetDirIndex() {
       this._opfsDirKnownFiles = null;
       this._opfsDirPathFingerprints.clear();
+      this._opfsDirPathFpCounts.clear();
       this._opfsDirIndexPromise = null;
       this._opfsDirIndexedStore = null;
+      this._fileHandleCache.clear();
+      this._fileHandleCacheStore = null;
       this._inFlightFingerprintProbes.clear();
       this._opfsL2CheckedFingerprints.clear();
       this._opfsL2TotalBytes = 0;
@@ -611,8 +719,12 @@
       if (typeof fileName !== 'string' || fileName.length === 0) {
         return;
       }
+      let wasPresent = false;
       if (this._opfsDirKnownFiles !== null) {
-        this._opfsDirKnownFiles.add(fileName);
+        wasPresent = this._opfsDirKnownFiles.has(fileName);
+        if (!wasPresent) {
+          this._opfsDirKnownFiles.add(fileName);
+        }
       }
       const parsed = parseOpfsL2RangeFileMeta(fileName);
       if (parsed && parsed.pathToken && parsed.fp) {
@@ -622,6 +734,14 @@
           this._opfsDirPathFingerprints.set(parsed.pathToken, fps);
         }
         fps.add(parsed.fp);
+        if (!wasPresent) {
+          let counts = this._opfsDirPathFpCounts.get(parsed.pathToken);
+          if (!counts) {
+            counts = new Map();
+            this._opfsDirPathFpCounts.set(parsed.pathToken, counts);
+          }
+          counts.set(parsed.fp, (counts.get(parsed.fp) || 0) + 1);
+        }
       }
     }
 
@@ -629,25 +749,49 @@
       if (typeof fileName !== 'string' || fileName.length === 0) {
         return;
       }
+      let wasPresent = true;
       if (this._opfsDirKnownFiles !== null) {
-        this._opfsDirKnownFiles.delete(fileName);
+        wasPresent = this._opfsDirKnownFiles.delete(fileName);
+      }
+      if (!wasPresent) {
+        return;
       }
       const parsed = parseOpfsL2RangeFileMeta(fileName);
       if (parsed && parsed.pathToken && parsed.fp) {
-        const fps = this._opfsDirPathFingerprints.get(parsed.pathToken);
-        if (fps && this._opfsDirKnownFiles !== null) {
-          let stillHasFp = false;
-          const needle = `_${parsed.pathToken}_fp_${parsed.fp}.bin`;
-          for (const existing of this._opfsDirKnownFiles) {
-            if (existing.endsWith(needle)) {
-              stillHasFp = true;
-              break;
+        const counts = this._opfsDirPathFpCounts.get(parsed.pathToken);
+        if (counts) {
+          const prevCount = counts.get(parsed.fp) || 0;
+          if (prevCount <= 1) {
+            counts.delete(parsed.fp);
+            if (counts.size === 0) {
+              this._opfsDirPathFpCounts.delete(parsed.pathToken);
             }
+            const fps = this._opfsDirPathFingerprints.get(parsed.pathToken);
+            if (fps) {
+              fps.delete(parsed.fp);
+              if (fps.size === 0) {
+                this._opfsDirPathFingerprints.delete(parsed.pathToken);
+              }
+            }
+          } else {
+            counts.set(parsed.fp, prevCount - 1);
           }
-          if (!stillHasFp) {
-            fps.delete(parsed.fp);
-            if (fps.size === 0) {
-              this._opfsDirPathFingerprints.delete(parsed.pathToken);
+        } else {
+          const fps = this._opfsDirPathFingerprints.get(parsed.pathToken);
+          if (fps && this._opfsDirKnownFiles !== null) {
+            let stillHasFp = false;
+            const needle = `_${parsed.pathToken}_fp_${parsed.fp}.bin`;
+            for (const existing of this._opfsDirKnownFiles) {
+              if (existing.endsWith(needle)) {
+                stillHasFp = true;
+                break;
+              }
+            }
+            if (!stillHasFp) {
+              fps.delete(parsed.fp);
+              if (fps.size === 0) {
+                this._opfsDirPathFingerprints.delete(parsed.pathToken);
+              }
             }
           }
         }
@@ -659,7 +803,11 @@
     }
 
     hasBackendForUrl(url) {
-      return Boolean(this.getBackend() && isHotOpfsL2Path(url, this.opfsL2Allowlist));
+      if (!this.getBackend()) {
+        return false;
+      }
+      const normPath = this._normalizePathCached(url);
+      return Boolean(normPath && isHotNormalizedOpfsL2Path(normPath, this.opfsL2Allowlist, url));
     }
 
     supportsDirIndex(store) {
@@ -715,6 +863,7 @@
       if (this._opfsDirIndexedStore !== store) {
         this._opfsDirKnownFiles = null;
         this._opfsDirPathFingerprints.clear();
+        this._opfsDirPathFpCounts.clear();
         this._opfsDirIndexPromise = null;
         this._opfsDirIndexedStore = store;
         this._opfsL2CheckedFingerprints.clear();
@@ -729,7 +878,11 @@
       const promise = (async () => {
         const known = new Set();
         const pathFps = new Map();
+        const pathFpCounts = new Map();
         const indexName = (name) => {
+          if (known.has(name)) {
+            return;
+          }
           known.add(name);
           const parsed = parseOpfsL2RangeFileMeta(name);
           if (parsed && parsed.pathToken && parsed.fp) {
@@ -739,6 +892,12 @@
               pathFps.set(parsed.pathToken, fps);
             }
             fps.add(parsed.fp);
+            let counts = pathFpCounts.get(parsed.pathToken);
+            if (!counts) {
+              counts = new Map();
+              pathFpCounts.set(parsed.pathToken, counts);
+            }
+            counts.set(parsed.fp, (counts.get(parsed.fp) || 0) + 1);
           }
         };
         try {
@@ -782,6 +941,7 @@
           this._opfsL2TotalBytes = indexedBytes;
           this._opfsDirKnownFiles = known;
           this._opfsDirPathFingerprints = pathFps;
+          this._opfsDirPathFpCounts = pathFpCounts;
           this._opfsDirIndexPromise = null;
           return known;
         }
@@ -793,6 +953,7 @@
 
     async deleteDirEntry(store, fileName) {
       if (!store || !fileName) return false;
+      this._evictCachedFileHandle(store, fileName);
       if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
         this._removeDirFileName(fileName);
       }
@@ -842,7 +1003,7 @@
 
     async invalidateStaleDirPath(store, normalizedPath, expectedFp, specificPrefix = null) {
       if (!store || !normalizedPath) return 0;
-      const pathToken = opfsL2PathToken(normalizedPath);
+      const pathToken = this._getPathTokenCached(normalizedPath.toLowerCase());
       const expectedSuffix = expectedFp ? `_fp_${expectedFp}.bin` : '.bin';
       const isStaleMatch = (name) => {
         if (typeof name !== 'string' || !name.endsWith('.bin')) {
@@ -926,9 +1087,8 @@
         evicted.add(excludeFileName);
       }
       const fallbackUnitBytes = this._getDefaultUnitBytes() || 64 * 1024;
-      const snapshot = Array.from(this._opfsL2Entries.entries());
-      for (let i = 0; i < snapshot.length && freedBytes < targetBytes; i += 1) {
-        const [fileName, meta] = snapshot[i];
+      for (const [fileName, meta] of this._opfsL2Entries) {
+        if (freedBytes >= targetBytes) break;
         if (evicted.has(fileName)) continue;
         this._untrackEntry(fileName);
         evicted.add(fileName);
@@ -1001,11 +1161,13 @@
                 syncHandle.close();
               }
             }
+            this._setCachedFileHandle(store, fileName, handle);
             if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
               this._recordDirFileName(fileName);
             }
             return true;
           } catch (err) {
+            this._evictCachedFileHandle(store, fileName);
             if (isQuotaExceededError(err) || typeof handle.createWritable !== 'function') {
               throw err;
             }
@@ -1018,6 +1180,7 @@
             await writable.write(bytes);
             await writable.close();
           } catch (err) {
+            this._evictCachedFileHandle(store, fileName);
             if (typeof writable.abort === 'function') {
               try {
                 await writable.abort();
@@ -1027,6 +1190,7 @@
             }
             throw err;
           }
+          this._setCachedFileHandle(store, fileName, handle);
           if (this._opfsDirKnownFiles !== null && this._opfsDirIndexedStore === store) {
             this._recordDirFileName(fileName);
           }
@@ -1134,7 +1298,9 @@
           // `<size>_<etagHash16>` entries for this path, do NOT emit a size-only fingerprint
           // that would self-invalidate warm OPFS slabs; probe `GET Range: bytes=0-0` to retrieve ETag.
           if (etag === null && headSize !== null && normPath) {
-            const cachedFps = this._opfsDirPathFingerprints.get(opfsL2PathToken(normPath));
+            const cachedFps = this._opfsDirPathFingerprints.get(
+              this._getPathTokenCached(normPath.toLowerCase()),
+            );
             let hasTaggedForSize = false;
             if (cachedFps) {
               const sizePrefix = `${headSize}_`;
@@ -1196,11 +1362,11 @@
 
     async tryRead(url, offset, unitLength, knownSize = null, overrideFp = null) {
       const backend = this.getBackend();
-      if (!backend || !isHotOpfsL2Path(url, this.opfsL2Allowlist)) {
+      if (!backend) {
         return null;
       }
-      const normPath = normalizeOpfsL2Path(url);
-      if (!normPath) {
+      const normPath = this._normalizePathCached(url);
+      if (!normPath || !isHotNormalizedOpfsL2Path(normPath, this.opfsL2Allowlist, url)) {
         return null;
       }
       const pathKey = normPath.toLowerCase();
@@ -1211,7 +1377,7 @@
       if (!fp) {
         if (backend.kind === 'opfsDir' && this.supportsDirIndex(backend.store)) {
           await this.ensureDirIndex(backend.store);
-          const cachedFps = this._opfsDirPathFingerprints.get(opfsL2PathToken(normPath));
+          const cachedFps = this._opfsDirPathFingerprints.get(this._getPathTokenCached(pathKey));
           if (cachedFps && cachedFps.size > 0) {
             fp = await this.probeFingerprint(url, normPath);
           }
@@ -1279,13 +1445,15 @@
             rawBytes = entry.data.slice();
           }
         } else if (backend.kind === 'opfsDir') {
-          const fileName = opfsL2RangeFileName(normPath, offset, unitLength, fp);
-          const prefix = opfsL2RangeFilePrefix(normPath, offset, unitLength);
+          const pathToken = this._getPathTokenCached(pathKey);
+          const prefix = `r_${offset}_${unitLength}_${pathToken}`;
+          const fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
           if (typeof backend.store.getFileHandle === 'function') {
             const knownFiles = this.supportsDirIndex(backend.store)
               ? await this.ensureDirIndex(backend.store)
               : null;
             if (knownFiles !== null && !knownFiles.has(fileName)) {
+              this._evictCachedFileHandle(backend.store, fileName);
               if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
                 const inv = await this.invalidateStaleDirPath(
                   backend.store,
@@ -1300,66 +1468,89 @@
               this._stats.opfsL2Misses += 1;
               return null;
             }
-            let handle = null;
-            try {
-              handle = await backend.store.getFileHandle(fileName, { create: false });
-            } catch (err) {
-              if (isNotFoundError(err)) {
-                if (knownFiles !== null) {
-                  this._removeDirFileName(fileName);
-                  this._untrackEntry(fileName);
-                  if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
+            const readFromHandle = async (h) => {
+              let outBytes = null;
+              // Prefer FileSystemSyncAccessHandle in DedicatedWorker contexts before getFile()
+              // to avoid Blob/File allocation and IPC overhead on warm 2 MiB slab reads.
+              if (typeof h.createSyncAccessHandle === 'function') {
+                try {
+                  const syncHandle = await h.createSyncAccessHandle();
+                  try {
+                    const sz = typeof syncHandle.getSize === 'function' ? syncHandle.getSize() : 0;
+                    if (sz > 0) {
+                      const out = new Uint8Array(sz);
+                      const readLen = syncHandle.read(out, { at: 0 });
+                      outBytes = readLen === sz ? out : out.slice(0, Math.max(0, readLen));
+                    }
+                  } finally {
+                    if (typeof syncHandle.close === 'function') {
+                      syncHandle.close();
+                    }
+                  }
+                } catch {
+                  // Fall back to handle.getFile() when SyncAccessHandle is locked or unsupported.
+                }
+              }
+              if (outBytes === null && typeof h.getFile === 'function') {
+                const file = await h.getFile();
+                const buf = await file.arrayBuffer();
+                outBytes = new Uint8Array(buf);
+              }
+              return outBytes;
+            };
+            let handle = this._getCachedFileHandle(backend.store, fileName);
+            const usedCachedHandle = handle !== null;
+            if (usedCachedHandle) {
+              try {
+                rawBytes = await readFromHandle(handle);
+              } catch {
+                rawBytes = null;
+              }
+              if (rawBytes === null || rawBytes.byteLength === 0) {
+                this._evictCachedFileHandle(backend.store, fileName);
+                handle = null;
+                rawBytes = null;
+              }
+            }
+            if (handle === null) {
+              try {
+                handle = await backend.store.getFileHandle(fileName, { create: false });
+              } catch (err) {
+                if (isNotFoundError(err)) {
+                  if (knownFiles !== null) {
+                    this._removeDirFileName(fileName);
+                    this._untrackEntry(fileName);
+                    if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
+                      const inv = await this.invalidateStaleDirPath(
+                        backend.store,
+                        normPath,
+                        fp,
+                        null,
+                      );
+                      if (inv > 0) {
+                        this._stats.opfsL2Invalidations += inv;
+                      }
+                    }
+                  } else {
                     const inv = await this.invalidateStaleDirPath(
                       backend.store,
                       normPath,
                       fp,
-                      null,
+                      prefix,
                     );
                     if (inv > 0) {
                       this._stats.opfsL2Invalidations += inv;
                     }
                   }
-                } else {
-                  const inv = await this.invalidateStaleDirPath(
-                    backend.store,
-                    normPath,
-                    fp,
-                    prefix,
-                  );
-                  if (inv > 0) {
-                    this._stats.opfsL2Invalidations += inv;
-                  }
+                  this._stats.opfsL2Misses += 1;
+                  return null;
                 }
-                this._stats.opfsL2Misses += 1;
-                return null;
+                throw err;
               }
-              throw err;
-            }
-            // Prefer FileSystemSyncAccessHandle in DedicatedWorker contexts before getFile()
-            // to avoid Blob/File allocation and IPC overhead on warm 2 MiB slab reads.
-            if (typeof handle.createSyncAccessHandle === 'function') {
-              try {
-                const syncHandle = await handle.createSyncAccessHandle();
-                try {
-                  const sz = typeof syncHandle.getSize === 'function' ? syncHandle.getSize() : 0;
-                  if (sz > 0) {
-                    const out = new Uint8Array(sz);
-                    const readLen = syncHandle.read(out, { at: 0 });
-                    rawBytes = readLen === sz ? out : out.slice(0, Math.max(0, readLen));
-                  }
-                } finally {
-                  if (typeof syncHandle.close === 'function') {
-                    syncHandle.close();
-                  }
-                }
-              } catch {
-                // Fall back to handle.getFile() when SyncAccessHandle is locked or unsupported.
+              rawBytes = await readFromHandle(handle);
+              if (rawBytes instanceof Uint8Array && rawBytes.byteLength > 0) {
+                this._setCachedFileHandle(backend.store, fileName, handle);
               }
-            }
-            if (rawBytes === null && typeof handle.getFile === 'function') {
-              const file = await handle.getFile();
-              const buf = await file.arrayBuffer();
-              rawBytes = new Uint8Array(buf);
             }
             if (knownFiles !== null) {
               this._recordDirFileName(fileName);
@@ -1495,7 +1686,13 @@
         }
 
         if (backend.kind === 'opfsDir') {
-          const fileName = opfsL2RangeFileName(normalizedPath, offset, unitLength, fileFingerprint);
+          const pathToken = this._getPathTokenCached(
+            typeof normalizedPath === 'string' ? normalizedPath.toLowerCase() : String(normalizedPath || ''),
+          );
+          const fpToken = buildFileFingerprint(fileFingerprint);
+          const fileName = fpToken
+            ? `r_${offset}_${unitLength}_${pathToken}_fp_${fpToken}.bin`
+            : `r_${offset}_${unitLength}_${pathToken}.bin`;
           const enforceProactiveDiskBudget = async () => {
             if (this.opfsL2MaxBytes > 0 && this._opfsL2TotalBytes > this.opfsL2MaxBytes) {
               const excess = this._opfsL2TotalBytes - this.opfsL2MaxBytes;
@@ -1623,16 +1820,11 @@
 
     maybeWriteThrough(url, offset, unitLength, bytes, overrideFp = null) {
       const backend = this.getBackend();
-      if (
-        !backend ||
-        !isHotOpfsL2Path(url, this.opfsL2Allowlist) ||
-        !(bytes instanceof Uint8Array) ||
-        bytes.byteLength === 0
-      ) {
+      if (!backend || !(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
         return false;
       }
-      const normPath = normalizeOpfsL2Path(url);
-      if (!normPath) {
+      const normPath = this._normalizePathCached(url);
+      if (!normPath || !isHotNormalizedOpfsL2Path(normPath, this.opfsL2Allowlist, url)) {
         return false;
       }
       const fp =
@@ -1652,7 +1844,8 @@
         this._opfsDirKnownFiles !== null &&
         this._opfsDirIndexedStore === backend.store
       ) {
-        const fileName = opfsL2RangeFileName(normPath, offset, unitLength, fp);
+        const pathToken = this._getPathTokenCached(pathKey);
+        const fileName = `r_${offset}_${unitLength}_${pathToken}_fp_${fp}.bin`;
         if (this._opfsDirKnownFiles.has(fileName)) {
           return false;
         }
@@ -1737,7 +1930,26 @@
       this._opfsL2Entries.clear();
       this._opfsL2TotalBytes = 0;
       this._opfsL2ValidatedFingerprints.clear();
+      this._normPathCache.clear();
+      this._pathTokenCache.clear();
       this._resetDirIndex();
+    }
+
+    close() {
+      this.clear();
+      if (this._opfsL2WriteWaiters.length > 0) {
+        const waiters = this._opfsL2WriteWaiters.splice(0, this._opfsL2WriteWaiters.length);
+        for (let i = 0; i < waiters.length; i += 1) {
+          waiters[i]();
+        }
+      }
+    }
+
+    destroy() {
+      this.close();
+      this.opfsL2 = null;
+      this.opfsCache = null;
+      this.opfsDir = null;
     }
 
     getStats() {
