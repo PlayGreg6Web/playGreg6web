@@ -138,3 +138,6 @@ void set_wasm_off_thread_fault_exit(WasmFaultExit exit_fn);
 
 // C-ABI / Emscripten export returning the linear-memory address of the static InputState struct.
 extern "C" uintptr_t playgta6_get_input_state_ptr(void);
+
+// C-ABI / Emscripten export returning a NUL-terminated sanitized JSON runtime diagnostics snapshot.
+extern "C" const char* playgta6_runtime_diagnostics_json(void);

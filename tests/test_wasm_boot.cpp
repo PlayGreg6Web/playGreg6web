@@ -25,11 +25,15 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "guest/program_loader.h"
+#include "guest/streaming_drain_probe.h"
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
 #include "os/vmem.h"
 #include "os/win32_kernel.h"
 #include "os/win32_loader.h"
+#include "os/win32_rtl.h"
+#include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
 #include "wasm_boot.h"
 
@@ -450,6 +454,7 @@ std::vector<uint8_t> make_valid_pgim(uint64_t base, uint32_t entry_rva) {
 bool g_test_dllmain_ran = false;
 bool g_test_entry_ran = false;
 std::function<void()> g_test_entry_hook;
+playgta6::GuestState* g_test_entry_state = nullptr;
 
 void fake_dll_main(playgta6::GuestState* s) {
     g_test_dllmain_ran = true;
@@ -459,9 +464,11 @@ void fake_dll_main(playgta6::GuestState* s) {
 
 void fake_exe_entry(playgta6::GuestState* s) {
     g_test_entry_ran = true;
+    g_test_entry_state = s;
     if (g_test_entry_hook) {
         g_test_entry_hook();
     }
+    g_test_entry_state = nullptr;
     s->gpr[playgta6::GuestReg::Rax] = 42;
     s->gpr[playgta6::GuestReg::Rsp] += 8;
 }
@@ -2259,6 +2266,446 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     CHECK(fs.handles.empty());
 }
 
+// Minimal strict JSON syntax validator (no third-party JSON parser dependency).
+struct JsonValidator {
+    std::string_view s;
+    size_t pos = 0;
+
+    void skip_ws() {
+        while (pos < s.size() &&
+               (s[pos] == ' ' || s[pos] == '\t' || s[pos] == '\r' || s[pos] == '\n')) {
+            ++pos;
+        }
+    }
+
+    bool parse_string() {
+        if (pos >= s.size() || s[pos] != '"') {
+            return false;
+        }
+        ++pos;
+        while (pos < s.size()) {
+            const unsigned char c = static_cast<unsigned char>(s[pos++]);
+            if (c == '"') {
+                return true;
+            }
+            if (c < 0x20u) {
+                return false;
+            }
+            if (c == '\\') {
+                if (pos >= s.size()) {
+                    return false;
+                }
+                const char esc = s[pos++];
+                if (esc == 'u') {
+                    if (pos + 4 > s.size()) {
+                        return false;
+                    }
+                    for (int i = 0; i < 4; ++i) {
+                        const char h = s[pos++];
+                        const bool is_hex = (h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') ||
+                                            (h >= 'A' && h <= 'F');
+                        if (!is_hex) {
+                            return false;
+                        }
+                    }
+                } else if (esc != '"' && esc != '\\' && esc != '/' && esc != 'b' &&
+                           esc != 'f' && esc != 'n' && esc != 'r' && esc != 't') {
+                    return false;
+                }
+            }
+        }
+        return false;
+    }
+
+    bool parse_number() {
+        if (pos < s.size() && s[pos] == '-') {
+            ++pos;
+        }
+        if (pos >= s.size()) {
+            return false;
+        }
+        if (s[pos] == '0') {
+            ++pos;
+        } else if (s[pos] >= '1' && s[pos] <= '9') {
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        } else {
+            return false;
+        }
+        if (pos < s.size() && s[pos] == '.') {
+            ++pos;
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+                return false;
+            }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        }
+        if (pos < s.size() && (s[pos] == 'e' || s[pos] == 'E')) {
+            ++pos;
+            if (pos < s.size() && (s[pos] == '+' || s[pos] == '-')) {
+                ++pos;
+            }
+            if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+                return false;
+            }
+            while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+                ++pos;
+            }
+        }
+        return true;
+    }
+
+    bool parse_value() {
+        skip_ws();
+        if (pos >= s.size()) {
+            return false;
+        }
+        const char c = s[pos];
+        if (c == '"') {
+            return parse_string();
+        }
+        if (c == '{') {
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == '}') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                skip_ws();
+                if (!parse_string()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size() || s[pos] != ':') {
+                    return false;
+                }
+                ++pos;
+                if (!parse_value()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size()) {
+                    return false;
+                }
+                if (s[pos] == '}') {
+                    ++pos;
+                    return true;
+                }
+                if (s[pos] != ',') {
+                    return false;
+                }
+                ++pos;
+            }
+        }
+        if (c == '[') {
+            ++pos;
+            skip_ws();
+            if (pos < s.size() && s[pos] == ']') {
+                ++pos;
+                return true;
+            }
+            for (;;) {
+                if (!parse_value()) {
+                    return false;
+                }
+                skip_ws();
+                if (pos >= s.size()) {
+                    return false;
+                }
+                if (s[pos] == ']') {
+                    ++pos;
+                    return true;
+                }
+                if (s[pos] != ',') {
+                    return false;
+                }
+                ++pos;
+            }
+        }
+        if (s.compare(pos, 4, "true") == 0) {
+            pos += 4;
+            return true;
+        }
+        if (s.compare(pos, 5, "false") == 0) {
+            pos += 5;
+            return true;
+        }
+        if (s.compare(pos, 4, "null") == 0) {
+            pos += 4;
+            return true;
+        }
+        return parse_number();
+    }
+
+    static bool is_valid(std::string_view json) {
+        JsonValidator v{json, 0};
+        if (!v.parse_value()) {
+            return false;
+        }
+        v.skip_ws();
+        return v.pos == v.s.size();
+    }
+};
+
+std::string format_hex_u64(uint64_t v) {
+    char buf[24];
+    std::snprintf(buf, sizeof(buf), "0x%llx", static_cast<unsigned long long>(v));
+    return buf;
+}
+
+bool wait_for_diag_substring(const std::string& needle,
+                             std::string& matched_json,
+                             int timeout_ms = 2000) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const char* raw = playgta6_runtime_diagnostics_json();
+        if (raw != nullptr) {
+            std::string snap(raw);
+            if (snap.find(needle) != std::string::npos) {
+                matched_json = std::move(snap);
+                return true;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return false;
+}
+
+void test_runtime_diagnostics_live_threads_and_blocked_sync() {
+    namespace win32 = playgta6::os::win32;
+
+    // 1. Idle snapshot (no active boot, no contended sync): valid JSON with empty arrays.
+    {
+        playgta6::guest::reset_boot();
+        const char* raw = playgta6_runtime_diagnostics_json();
+        CHECK(raw != nullptr);
+        const std::string idle(raw != nullptr ? raw : "");
+        CHECK(JsonValidator::is_valid(idle));
+        CHECK(idle.find("\"live_threads\":[]") != std::string::npos);
+        CHECK(idle.find("\"blocked_sync\":[]") != std::string::npos);
+        CHECK(idle.find("\"blocked_waits\":") != std::string::npos);
+        CHECK(idle.find("\"streaming_drain\":") != std::string::npos);
+    }
+
+    // 2. Multi-threaded contended EnterCriticalSection appears in blocked_sync and clears on leave.
+    {
+        win32::CriticalSection cs{};
+        win32::InitializeCriticalSection(&cs);
+        win32::EnterCriticalSection(&cs);
+
+        std::atomic<uint32_t> worker_tid{0};
+        std::atomic<bool> worker_entered{false};
+        std::thread worker([&]() {
+            worker_tid.store(win32::GetCurrentThreadId(), std::memory_order_release);
+            win32::EnterCriticalSection(&cs);
+            worker_entered.store(true, std::memory_order_release);
+            win32::LeaveCriticalSection(&cs);
+        });
+
+        const std::string key_hex =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cs)));
+        std::string snap;
+        const bool saw_cs = wait_for_diag_substring("\"kind\":\"cs\",\"key\":\"" + key_hex + "\"", snap);
+        CHECK(saw_cs);
+        CHECK(JsonValidator::is_valid(snap));
+        const uint32_t tid = worker_tid.load(std::memory_order_acquire);
+        CHECK(tid != 0);
+        CHECK(snap.find("\"tid\":" + std::to_string(tid) + ",\"kind\":\"cs\",\"key\":\"" +
+                        key_hex + "\",\"blocked_ms\":") != std::string::npos);
+
+        win32::LeaveCriticalSection(&cs);
+        worker.join();
+        CHECK(worker_entered.load(std::memory_order_acquire));
+
+        const std::string after(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(after));
+        CHECK(after.find("\"blocked_sync\":[]") != std::string::npos);
+        win32::DeleteCriticalSection(&cs);
+    }
+
+    // 3. Contended SRWLock (shared & exclusive), ConditionVariable (cv_cs & cv_srw), and InitOnce.
+    {
+        // 3a. SRW shared blocked by exclusive holder.
+        win32::SrwLock srw{};
+        win32::InitializeSRWLock(&srw);
+        win32::AcquireSRWLockExclusive(&srw);
+        std::thread srw_reader([&]() {
+            win32::AcquireSRWLockShared(&srw);
+            win32::ReleaseSRWLockShared(&srw);
+        });
+        const std::string srw_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&srw)));
+        std::string snap;
+        CHECK(wait_for_diag_substring("\"kind\":\"srw_shared\",\"key\":\"" + srw_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::ReleaseSRWLockExclusive(&srw);
+        srw_reader.join();
+
+        // 3b. SRW exclusive blocked by shared holder.
+        win32::AcquireSRWLockShared(&srw);
+        std::thread srw_writer([&]() {
+            win32::AcquireSRWLockExclusive(&srw);
+            win32::ReleaseSRWLockExclusive(&srw);
+        });
+        CHECK(wait_for_diag_substring("\"kind\":\"srw_excl\",\"key\":\"" + srw_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::ReleaseSRWLockShared(&srw);
+        srw_writer.join();
+
+        // 3c. SleepConditionVariableCS.
+        win32::CriticalSection cv_cs{};
+        win32::InitializeCriticalSection(&cv_cs);
+        win32::ConditionVariable cv{};
+        win32::InitializeConditionVariable(&cv);
+        std::atomic<bool> cv_ready{false};
+        std::thread cv_waiter([&]() {
+            win32::EnterCriticalSection(&cv_cs);
+            while (!cv_ready.load(std::memory_order_acquire)) {
+                win32::SleepConditionVariableCS(&cv, &cv_cs, win32::INFINITE_TIMEOUT);
+            }
+            win32::LeaveCriticalSection(&cv_cs);
+        });
+        const std::string cv_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cv)));
+        CHECK(wait_for_diag_substring("\"kind\":\"cv_cs\",\"key\":\"" + cv_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::EnterCriticalSection(&cv_cs);
+        cv_ready.store(true, std::memory_order_release);
+        win32::WakeAllConditionVariable(&cv);
+        win32::LeaveCriticalSection(&cv_cs);
+        cv_waiter.join();
+        win32::DeleteCriticalSection(&cv_cs);
+
+        // 3d. SleepConditionVariableSRW.
+        win32::ConditionVariable cv2{};
+        win32::InitializeConditionVariable(&cv2);
+        std::atomic<bool> cv2_ready{false};
+        std::thread cv2_waiter([&]() {
+            win32::AcquireSRWLockExclusive(&srw);
+            while (!cv2_ready.load(std::memory_order_acquire)) {
+                win32::SleepConditionVariableSRW(&cv2, &srw, win32::INFINITE_TIMEOUT, 0);
+            }
+            win32::ReleaseSRWLockExclusive(&srw);
+        });
+        const std::string cv2_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&cv2)));
+        CHECK(wait_for_diag_substring("\"kind\":\"cv_srw\",\"key\":\"" + cv2_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        win32::AcquireSRWLockExclusive(&srw);
+        cv2_ready.store(true, std::memory_order_release);
+        win32::WakeAllConditionVariable(&cv2);
+        win32::ReleaseSRWLockExclusive(&srw);
+        cv2_waiter.join();
+
+        // 3e. Contended InitOnceExecuteOnce.
+        struct InitOnceTestCtx {
+            std::atomic<bool> in_callback{false};
+            std::atomic<bool> release{false};
+        } init_ctx;
+        win32::InitOnce once{};
+        auto init_fn = [](Pg6InitOnce*, void* param, void**) -> int32_t {
+            auto* c = static_cast<InitOnceTestCtx*>(param);
+            c->in_callback.store(true, std::memory_order_release);
+            while (!c->release.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return 1;
+        };
+        std::thread init_first([&]() { win32::InitOnceExecuteOnce(&once, init_fn, &init_ctx, nullptr); });
+        while (!init_ctx.in_callback.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        std::thread init_second([&]() { win32::InitOnceExecuteOnce(&once, init_fn, &init_ctx, nullptr); });
+        const std::string once_key =
+            format_hex_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&once)));
+        CHECK(wait_for_diag_substring("\"kind\":\"init_once\",\"key\":\"" + once_key + "\"", snap));
+        CHECK(JsonValidator::is_valid(snap));
+        init_ctx.release.store(true, std::memory_order_release);
+        init_first.join();
+        init_second.join();
+
+        const std::string cleared(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(cleared));
+        CHECK(cleared.find("\"blocked_sync\":[]") != std::string::npos);
+    }
+
+    // 4. Live guest boot: live_threads populated with rip/rsp/last_import/stack_scan,
+    //    threads_in_drain populated when rip is inside the drain function, and unmapped
+    //    windowed [16 GiB, 40 GiB) rsp never faults.
+    {
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        const Pg6ProgramModule mods[] = {
+            {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+             kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable,
+             &kTestExeTableCount, nullptr, nullptr},
+        };
+        const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+        std::string snap_normal;
+        std::string snap_drain;
+        std::string snap_windowed_rsp;
+        uint32_t main_tid = 0;
+
+        g_test_entry_hook = [&]() {
+            main_tid = win32::GetCurrentThreadId();
+            snap_normal = playgta6_runtime_diagnostics_json();
+
+            if (g_test_entry_state != nullptr) {
+                const uint64_t saved_rip = g_test_entry_state->rip;
+                const uint64_t saved_rsp = g_test_entry_state->gpr[playgta6::GuestReg::Rsp];
+
+                // Simulate RIP inside the streaming-drain loop (rebased to kTestExeBase).
+                g_test_entry_state->rip =
+                    kTestExeBase +
+                    (playgta6::guest::kDrainFunctionVa - playgta6::guest::kDrainLinkBase) + 0x10;
+                snap_drain = playgta6_runtime_diagnostics_json();
+
+                // Simulate RSP pointing at an unmapped slot in the [16 GiB, 40 GiB) window.
+                const bool prev_win = playgta6::os::guest_window::enabled();
+                playgta6::os::guest_window::set_enabled(true);
+                g_test_entry_state->gpr[playgta6::GuestReg::Rsp] =
+                    playgta6::os::guest_window::kWindowBase + 0x2000;
+                snap_windowed_rsp = playgta6_runtime_diagnostics_json();
+                playgta6::os::guest_window::set_enabled(prev_win);
+
+                g_test_entry_state->rip = saved_rip;
+                g_test_entry_state->gpr[playgta6::GuestReg::Rsp] = saved_rsp;
+            }
+        };
+
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        g_test_entry_hook = nullptr;
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+
+        CHECK(r.ok);
+        CHECK(main_tid != 0);
+        CHECK(JsonValidator::is_valid(snap_normal));
+        CHECK(snap_normal.find("\"live_threads\":[{\"thread_id\":" + std::to_string(main_tid)) !=
+              std::string::npos);
+        CHECK(snap_normal.find("\"rip\":\"0x") != std::string::npos);
+        CHECK(snap_normal.find("\"rsp\":\"0x") != std::string::npos);
+        CHECK(snap_normal.find("\"last_import\":") != std::string::npos);
+        CHECK(snap_normal.find("\"stack_scan\":[") != std::string::npos);
+
+        CHECK(JsonValidator::is_valid(snap_drain));
+        CHECK(snap_drain.find("\"threads_in_drain\": [" + std::to_string(main_tid) + "]") !=
+              std::string::npos);
+
+        CHECK(JsonValidator::is_valid(snap_windowed_rsp));
+        CHECK(snap_windowed_rsp.find("\"rsp\":\"0x400002000\"") != std::string::npos);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2292,6 +2739,7 @@ int main() {
     test_program_boot_pipeline_dump_triggers();
     test_wgpu_features_and_dstorage_defaults();
     test_wasm_input_state_and_game_input_wiring();
+    test_runtime_diagnostics_live_threads_and_blocked_sync();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);

@@ -682,6 +682,12 @@ uint64_t guest_function_for_host_pc(uint64_t host_pc, uint64_t* offset = nullptr
 // "dll!symbol" of the last import the guest thread `thread_id` called ("" if none or unknown).
 std::string guest_thread_last_import(uint32_t thread_id);
 
+// Bounded, sanitized JSON array of live guest threads (up to 64) for runtime diagnostics:
+// thread_id, rip, rsp, last_import {name, seq, return_address, args[0..1]}, stack_scan (up to 8).
+// When `drain_threads_out` is non-null, populates it with guest thread IDs currently inside the
+// streaming drain loop. Thread-safe and safe on windowed [16 GiB, 40 GiB) stacks.
+std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_out = nullptr);
+
 // Estimated host bytes of the shader pack key index and the parsed stage reflection (boot report,
 // memory_budget.process); set once by the harness after it loads them, 0 until then.
 void note_host_table_bytes(uint64_t shader_pack_index, uint64_t stage_reflection);

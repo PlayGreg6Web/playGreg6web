@@ -1,6 +1,7 @@
 #include "os/win32_kernel.h"
 
 #include "os/audio_file_stats.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/win32_sync.h"
@@ -1613,7 +1614,13 @@ void InitializeSRWLock(SrwLock* srw_lock) {
 
 void AcquireSRWLockExclusive(SrwLock* srw_lock) {
     if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_exclusive();
+        playgta6::os::SrwLock& lock = srw_lock_for(srw_lock);
+        if (!lock.try_lock_exclusive()) {
+            const ScopedBlockedSync diag(
+                GetCurrentThreadId(), "srw_excl",
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srw_lock)));
+            lock.lock_exclusive();
+        }
     }
 }
 
@@ -1625,7 +1632,13 @@ void ReleaseSRWLockExclusive(SrwLock* srw_lock) {
 
 void AcquireSRWLockShared(SrwLock* srw_lock) {
     if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_shared();
+        playgta6::os::SrwLock& lock = srw_lock_for(srw_lock);
+        if (!lock.try_lock_shared()) {
+            const ScopedBlockedSync diag(
+                GetCurrentThreadId(), "srw_shared",
+                static_cast<uint64_t>(reinterpret_cast<uintptr_t>(srw_lock)));
+            lock.lock_shared();
+        }
     }
 }
 
@@ -1778,18 +1791,21 @@ void EnterCriticalSection(CriticalSection* critical_section) {
     }
     std::recursive_mutex* const lock = critical_section_lock(critical_section, true);
     const uint32_t spin = static_cast<uint32_t>(critical_section->spin_count & 0xFFFFFFu);
-    bool acquired = false;
-    if (spin != 0) {
+    bool acquired = lock->try_lock();
+    if (!acquired && spin != 0) {
         const uint32_t limit = std::min(spin, 256u);
         for (uint32_t i = 0; i < limit; ++i) {
+            cpu_pause_hint();
             if (lock->try_lock()) {
                 acquired = true;
                 break;
             }
-            cpu_pause_hint();
         }
     }
     if (!acquired) {
+        const ScopedBlockedSync diag(
+            GetCurrentThreadId(), "cs",
+            static_cast<uint64_t>(reinterpret_cast<uintptr_t>(critical_section)));
         lock->lock();
     }
     ++critical_section->recursion_count;

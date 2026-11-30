@@ -691,6 +691,25 @@ void milestone(const char* name, const char* fmt, ...) {
 // Guest memory helpers
 // ---------------------------------------------------------------------------
 
+// Safe guest read covering both flat arena pages and translated [16 GiB, 40 GiB) window slots.
+// Never faults on unmapped slots or wraparound; callers taking live snapshots should hold a
+// VirtualMemoryArena::DiagnosticReads scope so arena.read() cannot deadlock.
+bool read_guest_bytes(VirtualMemoryArena& arena, uint64_t va, void* dst, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    if (dst == nullptr || va == 0 || va + len < va) {
+        return false;
+    }
+    if (os::guest_window::translated(va)) {
+        if (!os::guest_window::in_window(va + len - 1)) {
+            return false;
+        }
+        return os::guest_window::copy_from_guest(dst, va, len);
+    }
+    return arena.read(va, dst, len);
+}
+
 bool read_u64(VirtualMemoryArena& arena, uint64_t va, uint64_t& out) {
     return arena.read(va, &out, sizeof(out));
 }
@@ -917,20 +936,21 @@ void scan_backtrace(FaultRecord& record, uint64_t rsp, const GuestThreadContext*
     if (b.arena == nullptr || rsp == 0) {
         return;
     }
-    uint64_t top = rsp + 0x10000;
+    const uint64_t max_until_wrap = UINT64_MAX - rsp;
+    uint64_t span = std::min<uint64_t>(0x10000u, max_until_wrap);
     const GuestThreadContext* owner = thread != nullptr ? thread : t_active;
     if (owner != nullptr && rsp >= owner->thread.stack_limit &&
         rsp < owner->thread.stack_top) {
-        top = owner->thread.stack_top;
+        span = owner->thread.stack_top - rsp;
     }
-    const uint64_t bytes = std::min<uint64_t>(top - rsp, kMaxScanBytes) & ~uint64_t{7};
+    const uint64_t bytes = std::min<uint64_t>(span, kMaxScanBytes) & ~uint64_t{7};
     std::vector<uint64_t> words(static_cast<size_t>(bytes / 8));
-    if (words.empty() || !b.arena->read(rsp, words.data(), words.size() * 8)) {
+    if (words.empty() || !read_guest_bytes(*b.arena, rsp, words.data(), words.size() * 8)) {
         // Fall back to the largest readable prefix, word by word.
         words.clear();
-        for (uint64_t va = rsp; va + 8 <= rsp + bytes; va += 8) {
+        for (uint64_t off = 0; off + 8 <= bytes; off += 8) {
             uint64_t w = 0;
-            if (!read_u64(*b.arena, va, w)) {
+            if (!read_guest_bytes(*b.arena, rsp + off, &w, sizeof(w))) {
                 break;
             }
             words.push_back(w);
@@ -950,7 +970,7 @@ void scan_backtrace(FaultRecord& record, uint64_t rsp, const GuestThreadContext*
         }
         if (has_bytes) {
             uint8_t code[8];
-            if (!b.arena->read(q - 8, code, sizeof(code)) || !ends_with_call(code)) {
+            if (!read_guest_bytes(*b.arena, q - 8, code, sizeof(code)) || !ends_with_call(code)) {
                 continue;
             }
             any_verified = true;
@@ -3794,6 +3814,91 @@ std::string guest_thread_last_import(uint32_t thread_id) {
         label += text;
     }
     return label;
+}
+
+std::string live_threads_diagnostics_json(std::vector<uint32_t>* drain_threads_out) {
+    if (drain_threads_out != nullptr) {
+        drain_threads_out->clear();
+    }
+    BootState& b = boot();
+    os::VirtualMemoryArena::DiagnosticReads diagnostic_reads;
+    std::lock_guard<std::mutex> lock(b.mutex);
+    if (!b.active || b.threads.empty()) {
+        return "[]";
+    }
+
+    std::unordered_map<const GuestThreadContext*, RecentImport> merged_thread_last = b.thread_last;
+    for (const auto& slot : b.thread_slots) {
+        RecentImport latest;
+        if (slot->read_latest(latest) && latest.ctx != nullptr) {
+            auto it = merged_thread_last.find(latest.ctx);
+            if (it == merged_thread_last.end() || latest.seq > it->second.seq) {
+                merged_thread_last[latest.ctx] = latest;
+            }
+        }
+    }
+
+    const bool drain_base_ok =
+        !b.modules.empty() && b.modules[0].loaded && b.modules[0].image.base != 0;
+    const uint64_t drain_fn_va =
+        drain_base_ok ? (b.modules[0].image.base + (kDrainFunctionVa - kDrainLinkBase)) : 0;
+
+    constexpr size_t kMaxLiveThreads = 64;
+    constexpr size_t kMaxStackScan = 8;
+    const size_t limit = std::min(b.threads.size(), kMaxLiveThreads);
+
+    std::string o = "[";
+    for (size_t k = 0; k < limit; ++k) {
+        const GuestThreadContext* t = b.threads[k].get();
+        GuestState snapshot = t->thread.state;
+        const auto slot_it = b.thread_state_slots.find(t);
+        if (slot_it != b.thread_state_slots.end()) {
+            const auto& slot = slot_it->second;
+            std::lock_guard<std::mutex> slock(slot->exit_mutex);
+            if (slot->live_state != nullptr) {
+                snapshot = *slot->live_state;
+            } else if (slot->has_exited_state) {
+                snapshot = slot->exited_state;
+            }
+        }
+
+        o += (k == 0 ? "{" : ",{");
+        o += "\"thread_id\":" + std::to_string(t->thread_id);
+        o += ",\"rip\":" + hex(snapshot.rip);
+        o += ",\"rsp\":" + hex(snapshot.gpr[GuestReg::Rsp]);
+        o += ",\"last_import\":";
+        const auto last = merged_thread_last.find(t);
+        if (last != merged_thread_last.end() && last->second.import_index < b.imports.size()) {
+            const RecentImport& rec = last->second;
+            o += "{\"name\":" + json_string(import_label(b.imports[rec.import_index].import));
+            o += ",\"seq\":" + std::to_string(rec.seq);
+            o += ",\"return_address\":" + hex(rec.return_address);
+            o += ",\"args\":[" + hex(rec.args[0]) + "," + hex(rec.args[1]) + "]}";
+        } else {
+            o += "null";
+        }
+
+        FaultRecord scan;
+        scan_backtrace(scan, snapshot.gpr[GuestReg::Rsp], t);
+        if (drain_threads_out != nullptr && drain_base_ok) {
+            std::vector<uint64_t> fns;
+            fns.reserve(scan.frames.size());
+            for (const auto& f : scan.frames) {
+                fns.push_back(f.function);
+            }
+            if (thread_in_drain(snapshot.rip, fns, drain_fn_va)) {
+                drain_threads_out->push_back(t->thread_id);
+            }
+        }
+
+        o += ",\"stack_scan\":[";
+        for (size_t i = 0; i < scan.frames.size() && i < kMaxStackScan; ++i) {
+            o += (i == 0 ? "" : ",") + hex(scan.frames[i].return_address);
+        }
+        o += "]}";
+    }
+    o += "]";
+    return o;
 }
 
 uint64_t guest_function_for_host_pc(uint64_t host_pc, uint64_t* offset) {

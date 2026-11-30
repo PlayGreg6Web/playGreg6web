@@ -17,9 +17,11 @@
 #include <vector>
 
 #include "guest/com_bridge.h"
+#include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/vmem.h"
 #include "os/win32_loader.h"
+#include "os/win32_sync.h"
 
 namespace playgta6::os::win32 {
 
@@ -489,7 +491,13 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
         }
         if ((v & 3u) == 1u) {
             std::unique_lock<std::mutex> lock(init_once_mutex());
-            init_once_cv().wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            if ((state.load(std::memory_order_acquire) & 3u) == 1u) {
+                const ScopedBlockedSync diag(
+                    GetCurrentThreadId(), "init_once",
+                    static_cast<uint64_t>(reinterpret_cast<uintptr_t>(once)));
+                init_once_cv().wait(
+                    lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            }
             continue;
         }
         SetLastError(ERROR_INVALID_PARAMETER);  // not an INIT_ONCE this module wrote
