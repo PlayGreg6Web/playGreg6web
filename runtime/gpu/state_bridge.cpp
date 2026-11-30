@@ -1,4 +1,5 @@
 #include "gpu/state_bridge.h"
+#include "gpu/buffer_origin_probe.h"
 
 #include <algorithm>
 #include <bit>
@@ -788,6 +789,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
             known = true;
         }
         buffer_allocated_.erase(resource_id);
+        BufferOriginRegistry::forget(resource_id);
         if (known && resource_id != 0) {
             retired_resources_.insert(resource_id);
             retire_epoch_.fetch_add(1, std::memory_order_acq_rel);
@@ -1842,6 +1844,7 @@ uint32_t StateBridgeDevice::ensure_root_constant_ring(CommandEncoder& encoder) {
             dst.create_buffer(ring_buffer_id_,
                               GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst | GpuBufferUsage::Storage,
                               options_.root_constant_ring_bytes);
+            BufferOriginRegistry::note(ring_buffer_id_, BufOrigin::Bridge, 0, options_.root_constant_ring_bytes);
         });
         ring_buffer_id_cached_.store(ring_buffer_id_, std::memory_order_release);
     }
@@ -3545,6 +3548,7 @@ StateBridgeDevice::IndirectClamp StateBridgeDevice::indirect_clamp(CommandEncode
         emit_device_object(c.ring, encoder, [&](CommandEncoder& dst) {
             dst.create_buffer(c.ring, GpuBufferUsage::Storage | GpuBufferUsage::Indirect,
                               kIndirectRingBytes + kIndirectWindowBytes);
+            BufferOriginRegistry::note(c.ring, BufOrigin::Bridge, 0, kIndirectRingBytes + kIndirectWindowBytes);
         });
     }
     return c;

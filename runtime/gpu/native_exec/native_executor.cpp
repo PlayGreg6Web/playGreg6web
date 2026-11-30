@@ -1684,8 +1684,10 @@ struct NativeExecutor::Impl {
             max_uniform_binding = limits.maxUniformBufferBindingSize;
             max_storage_binding = limits.maxStorageBufferBindingSize;
             stage_limits.uniform_buffers = limits.maxUniformBuffersPerShaderStage;
-            std::fprintf(stderr, "[bg_shape] limits: maxDynamicUniformBuffersPerPipelineLayout %u maxDynamicStorageBuffersPerPipelineLayout %u minUniformBufferOffsetAlignment %u minStorageBufferOffsetAlignment %u\n",
+            std::fprintf(stderr, "[bg_shape] limits: maxDynamicUniformBuffersPerPipelineLayout %u maxDynamicStorageBuffersPerPipelineLayout %u maxBufferSize %llu maxStorageBufferBindingSize %llu minUniformBufferOffsetAlignment %u minStorageBufferOffsetAlignment %u\n",
                          limits.maxDynamicUniformBuffersPerPipelineLayout, limits.maxDynamicStorageBuffersPerPipelineLayout,
+                         static_cast<unsigned long long>(limits.maxBufferSize),
+                         static_cast<unsigned long long>(limits.maxStorageBufferBindingSize),
                          limits.minUniformBufferOffsetAlignment, limits.minStorageBufferOffsetAlignment);
             stage_limits.storage_buffers = limits.maxStorageBuffersPerShaderStage;
             stage_limits.sampled_textures = limits.maxSampledTexturesPerShaderStage;
@@ -8619,6 +8621,13 @@ struct NativeExecutor::Impl {
                     k.size = wes[i].size;
                     k.sampler = wes[i].sampler.Get();
                     k.view = wes[i].textureView.Get();
+                    if (k.buffer) {
+                        k.res_id = entries[i].resource_id;
+                        k.dummy = entries[i].dummy;
+                        k.twin = !entries[i].dummy && !entries[i].real_buffer;
+                        k.bsize = wes[i].buffer.GetSize();
+                        if (const BufferEntry* bp = buffer_ids.find(buffers, k.res_id)) k.usage = bp->usage;
+                    }
                     for (const LayoutEntry& x : rec.entries)
                         if (x.binding == k.binding) {
                             if (x.kind == 0) k.buffer_type = x.subtype, k.dynamic = x.dynamic;

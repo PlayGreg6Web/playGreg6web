@@ -1,4 +1,5 @@
 #include "gpu/d3d12_guest_resources.h"
+#include "gpu/buffer_origin_probe.h"
 #include "gpu/gpu_va_watch.h"
 #include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_prewarm.h"
@@ -3764,6 +3765,7 @@ bool Device::relocate_uniform(uint64_t va, uint64_t size, uint64_t binding_size,
                 relocation_buffer_ = allocate_id();
                 CommandEncoder enc;
                 enc.create_buffer(relocation_buffer_, GpuBufferUsage::Uniform | GpuBufferUsage::CopyDst, kChunk);
+                BufferOriginRegistry::note(relocation_buffer_, BufOrigin::RelocCbv, 0, kChunk);
                 submit(enc);
                 relocation_used_ = 0;
             }
@@ -3971,6 +3973,7 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
             target_cap = need;
             enc.create_buffer(target_buf, kHomeUsage, target_cap);
             bridge_->register_buffer(target_buf, allocate_gpu_va(target_cap), target_cap);
+            BufferOriginRegistry::note(target_buf, BufOrigin::RelocStorage, bridge_->buffer_gpu_va(target_buf), target_cap);
             storage_relocation_buffers_.push_back(target_buf);
             note_storage_home_buffer(target_buf, true);
         } else {
@@ -3978,6 +3981,8 @@ bool Device::relocate_storage_buffer(uint64_t va, uint64_t size, uint32_t* buffe
                 storage_relocation_buffer_ = allocate_id();
                 enc.create_buffer(storage_relocation_buffer_, kHomeUsage, kChunk);
                 bridge_->register_buffer(storage_relocation_buffer_, allocate_gpu_va(kChunk), kChunk);
+                BufferOriginRegistry::note(storage_relocation_buffer_, BufOrigin::RelocStorage,
+                                           bridge_->buffer_gpu_va(storage_relocation_buffer_), kChunk);
                 storage_relocation_buffers_.push_back(storage_relocation_buffer_);
                 note_storage_home_buffer(storage_relocation_buffer_, true);
                 storage_relocation_used_ = 0;
@@ -4197,6 +4202,7 @@ bool Device::relocate_ia_buffer(uint64_t va, uint64_t size, uint32_t* buffer_id,
 
     const uint32_t id = allocate_id();
     enc.create_buffer(id, GpuBufferUsage::Vertex | GpuBufferUsage::Index | GpuBufferUsage::CopyDst, buffer_bytes);
+    BufferOriginRegistry::note(id, BufOrigin::IaReloc, 0, buffer_bytes);
     for (uint64_t off = 0; off < buffer_bytes; off += kMaxWriteChunk) {
         const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, buffer_bytes - off);
         enc.write_buffer(id, static_cast<uint32_t>(off), bytes.data() + off, static_cast<uint32_t>(n));
@@ -4437,6 +4443,25 @@ bool Resource::initialize() {
                           allocated);
         dev.defer_create(id_, enc);  // written before the first packet that uses it (G66)
         dev.state_bridge().register_buffer(id_, gpu_va_, size, allocated);
+        if (BufferOriginRegistry::enabled()) {
+            BufOriginRec r;
+            r.va = gpu_va_;
+            r.size = allocated;
+            if (placement_.placed_heap) {
+                r.kind = BufOrigin::ResPlaced;
+                r.heap_base = placement_.placed_heap->base();
+                r.heap_offset = placement_.heap_offset;
+            } else if (placement_.address != 0) {
+                r.kind = BufOrigin::ResAtAddress;
+            } else if (placement_.reserved) {
+                r.kind = BufOrigin::ResReserved;
+            } else if (owned_guest_memory_ != 0) {
+                r.kind = BufOrigin::ResCommittedCpu;
+            } else {
+                r.kind = BufOrigin::ResCommittedGpu;
+            }
+            BufferOriginRegistry::note(id_, r);
+        }
         if (cpu_va_ != 0) {
             // O36: no host memory yet (see shadow_chunks_): the chunks come with the first uploads.
             shadow_size_ = size;
