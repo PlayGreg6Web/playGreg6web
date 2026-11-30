@@ -63,7 +63,7 @@ impl IrEmitter {
         }
         *budget -= 1;
         match self.func.expressions[h] {
-            Expression::Literal(_) | Expression::ZeroValue(_) => true,
+            Expression::Literal(_) | Expression::Constant(_) | Expression::ZeroValue(_) => true,
             Expression::Unary { expr, .. } | Expression::As { expr, .. } => {
                 self.is_const_expr_bounded(expr, budget)
             }
@@ -1054,6 +1054,7 @@ impl IrEmitter {
                             BinaryOperator::Subtract => !(a - b).is_finite(),
                             BinaryOperator::Multiply => !(a * b).is_finite(),
                             BinaryOperator::Divide => b == 0.0 || !(a / b).is_finite(),
+                            BinaryOperator::Modulo => b == 0.0 || !(a % b).is_finite(),
                             _ => false,
                         };
                         if unsafe_const {

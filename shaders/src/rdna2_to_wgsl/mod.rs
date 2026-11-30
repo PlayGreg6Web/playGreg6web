@@ -33,6 +33,8 @@ mod wgsl_emit;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_wgsl_parse_errors;
 
 pub use crate::wave_emul::WaveEmulMode;
 

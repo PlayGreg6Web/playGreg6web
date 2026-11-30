@@ -13,7 +13,10 @@ use crate::binding_pack::{
     trim_speculative_bounded_storage_textures,
 };
 use crate::convert::{ShaderStage, format_shader_hash};
-use crate::ir_opt::optimize_module;
+use crate::ir_opt::{
+    optimize_module, sanitize_module_float_literals_and_const_bitcasts,
+    validate_module_expression_scopes,
+};
 use crate::rdna2::{Rdna2Detail, analyze_instructions, decode_program};
 use crate::rdna2_cfg::{BranchKind, ControlFlowGraph, structure_cfg};
 use crate::wave_emul::WGSL_SUBGROUPS_ENABLE;
@@ -515,8 +518,17 @@ pub(super) fn validate_emitted_wgsl_structure_with_options(
             }
             let ident = &wgsl[start..i];
             if ident.eq_ignore_ascii_case("nan")
+                || ident.eq_ignore_ascii_case("nanf")
+                || ident.eq_ignore_ascii_case("nanh")
+                || ident.eq_ignore_ascii_case("nanlf")
                 || ident.eq_ignore_ascii_case("inf")
+                || ident.eq_ignore_ascii_case("inff")
+                || ident.eq_ignore_ascii_case("infh")
+                || ident.eq_ignore_ascii_case("inflf")
                 || ident.eq_ignore_ascii_case("infinity")
+                || ident.eq_ignore_ascii_case("infinityf")
+                || ident.eq_ignore_ascii_case("infinityh")
+                || ident.eq_ignore_ascii_case("infinitylf")
             {
                 return Err(Rdna2TranslateError::WgslParse(format!(
                     "non-finite float token `{ident}` outside comments in emitted WGSL"
@@ -641,11 +653,12 @@ fn webgpu_validator(uses_subgroups: bool) -> Validator {
     validator
 }
 
-/// `true` when `module` passes the same Naga validation the final WGSL emission uses.
+/// `true` when `module` passes both Naga validation and strict WGSL lexical-scope validation.
 fn naga_module_validates(module: &Module) -> bool {
     webgpu_validator(module_uses_subgroups(module))
         .validate(module)
         .is_ok()
+        && validate_module_expression_scopes(module).is_ok()
 }
 
 /// Returns `true` when `module` contains any Naga subgroup statement or subgroup built-in.
@@ -882,6 +895,25 @@ pub fn translate_rdna2_to_wgsl(
     // without prematurely spilling uniforms or pruning preserve-slots before dead-branch folding.
     let pre_opt_dedup = deduplicate_module_bindings(&mut module, &mut bindings);
 
+    let has_compute_s_barrier = plan.stage == ShaderStage::Compute
+        && active
+            .iter()
+            .any(|inst| matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }));
+    let mut barriers_split = 0;
+    let mut barriers_dropped = 0;
+
+    // Hoist paired branch barriers BEFORE `optimize_module` while cross-instruction register
+    // values still live in function-scope `LocalVariable`s so `local_forward`/`cse` optimize each
+    // split arm cleanly without introducing cross-branch SSA dependencies.
+    if has_compute_s_barrier {
+        let mut candidate = module.clone();
+        let split = crate::wave_emul::split_paired_branch_barriers(&mut candidate);
+        if split > 0 && naga_module_validates(&candidate) {
+            module = candidate;
+            barriers_split += split;
+        }
+    }
+
     // Post-lowering Naga IR optimization (#2137, #2164, #2178): cancel identity/round-trip
     // bitcasts, fold pure constants/identities/dead branches, forward intra-block local loads,
     // CSE pure expressions and read-only global loads, and trim dead temps/emits prior to
@@ -914,19 +946,14 @@ pub fn translate_rdna2_to_wgsl(
     validate_emitted_bindings(&bindings, plan.stage)?;
 
     // Naga does not enforce WGSL's barrier uniformity rule (Tint does, at pipeline creation).
-    // Hoist wave-split barrier pairs out of divergent branches, then prove the rest uniform.
-    let mut barriers_split = 0;
-    let mut barriers_dropped = 0;
-    if plan.stage == ShaderStage::Compute
-        && active
-            .iter()
-            .any(|inst| matches!(inst.detail, Rdna2Detail::Sopp { op: 0x0A, .. }))
-    {
+    // Retry paired branch barrier hoisting in case `ir_opt` dead-branch folding unlocked a pair,
+    // then prove the rest uniform.
+    if has_compute_s_barrier {
         let mut candidate = module.clone();
         let split = crate::wave_emul::split_paired_branch_barriers(&mut candidate);
         if split > 0 && naga_module_validates(&candidate) {
             module = candidate;
-            barriers_split = split;
+            barriers_split += split;
         }
         if !crate::wave_emul::barriers_are_workgroup_uniform(&module) {
             if options.strict_barrier_uniformity {
@@ -946,13 +973,21 @@ pub fn translate_rdna2_to_wgsl(
         }
     }
 
+    // Guarantee zero non-finite/unsafe `f32` literals (`NaN`, `±Inf`, `-0.0`, subnormals,
+    // `>= 3.4e38`) and zero Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)`
+    // expressions reach WGSL emission.
+    sanitize_module_float_literals_and_const_bitcasts(&mut module);
+
     let uses_subgroups = module_uses_subgroups(&module);
 
     // Unconditional Naga validation against baseline WebGPU capabilities (plus `SUBGROUP` when
-    // `WaveEmulMode::Subgroups` emitted hardware subgroup operations).
+    // `WaveEmulMode::Subgroups` emitted hardware subgroup operations), paired with strict WGSL
+    // lexical-scope validation (catching cross-block SSA leaks that Naga 30's validator misses).
     let module_info = webgpu_validator(uses_subgroups)
         .validate(&module)
         .map_err(|err| Rdna2TranslateError::NagaValidation(err.emit_to_string("")))?;
+    validate_module_expression_scopes(&module)
+        .map_err(Rdna2TranslateError::NagaValidation)?;
 
     let raw_wgsl_body = naga::back::wgsl::write_string(
         &module,

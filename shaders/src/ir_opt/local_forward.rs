@@ -441,14 +441,38 @@ struct ForwardContext<'a> {
     used_by_float_bitcast: &'a [bool],
     unsafe_for_const_target: &'a [bool],
     deps: Vec<ExprDeps>,
+    expr_depth: Vec<usize>,
     remap: Vec<Handle<Expression>>,
     forwarded_loads: Vec<Handle<Expression>>,
+}
+
+fn record_stmt_result_depth(stmt: &Statement, cf_depth: usize, expr_depth: &mut [usize]) {
+    match stmt {
+        Statement::Call {
+            result: Some(r), ..
+        }
+        | Statement::Atomic {
+            result: Some(r), ..
+        }
+        | Statement::WorkGroupUniformLoad { result: r, .. }
+        | Statement::RayQuery {
+            fun: naga::RayQueryFunction::Proceed { result: r },
+            ..
+        }
+        | Statement::SubgroupBallot { result: r, .. }
+        | Statement::SubgroupCollectiveOperation { result: r, .. }
+        | Statement::SubgroupGather { result: r, .. } => {
+            expr_depth[r.index()] = cf_depth;
+        }
+        _ => {}
+    }
 }
 
 fn walk_forward_block(
     block: &mut Block,
     known_local: &mut HashMap<Handle<LocalVariable>, Handle<Expression>>,
     fctx: &mut ForwardContext<'_>,
+    cf_depth: usize,
     stats: &mut IrOptStats,
 ) {
     let old_block = std::mem::replace(block, Block::new());
@@ -458,6 +482,7 @@ fn walk_forward_block(
         match stmt {
             Statement::Emit(range) => {
                 for h in range.clone() {
+                    fctx.expr_depth[h.index()] = cf_depth;
                     let expr = &fctx.func.expressions[h];
                     // Dynamically recompute deps using already-forwarded children.
                     let updated_deps = compute_single_expr_deps(
@@ -549,6 +574,7 @@ fn walk_forward_block(
             | Statement::RayQuery { .. }
             | Statement::RayPipelineFunction(_)
             | Statement::CooperativeStore { .. }) => {
+                record_stmt_result_depth(&stmt, cf_depth, &mut fctx.expr_depth);
                 known_local.retain(|_, &mut v| {
                     !fctx.deps[resolve_remap(&fctx.remap, v).index()].reads_mutable_mem
                 });
@@ -557,9 +583,15 @@ fn walk_forward_block(
             stmt @ (Statement::ControlBarrier(_)
             | Statement::MemoryBarrier(_)
             | Statement::WorkGroupUniformLoad { .. }) => {
+                record_stmt_result_depth(&stmt, cf_depth, &mut fctx.expr_depth);
+                let split_barrier_boundary =
+                    cf_depth > 0 && matches!(stmt, Statement::ControlBarrier(_));
                 known_local.retain(|_, &mut v| {
-                    let d = &fctx.deps[resolve_remap(&fctx.remap, v).index()];
-                    !d.reads_mutable_mem && !d.has_cf_sensitive_op
+                    let rv = resolve_remap(&fctx.remap, v);
+                    let d = &fctx.deps[rv.index()];
+                    !d.reads_mutable_mem
+                        && !d.has_cf_sensitive_op
+                        && (!split_barrier_boundary || fctx.expr_depth[rv.index()] < cf_depth)
                 });
                 new_block.push(stmt, span);
             }
@@ -576,7 +608,7 @@ fn walk_forward_block(
             Statement::Block(mut inner) => {
                 let mut inner_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
-                walk_forward_block(&mut inner, &mut inner_known, fctx, stats);
+                walk_forward_block(&mut inner, &mut inner_known, fctx, cf_depth + 1, stats);
                 let mut effects = BlockEffects::default();
                 collect_block_effects(
                     &inner,
@@ -594,10 +626,10 @@ fn walk_forward_block(
             } => {
                 let mut accept_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
-                walk_forward_block(&mut accept, &mut accept_known, fctx, stats);
+                walk_forward_block(&mut accept, &mut accept_known, fctx, cf_depth + 1, stats);
                 let mut reject_known =
                     clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps);
-                walk_forward_block(&mut reject, &mut reject_known, fctx, stats);
+                walk_forward_block(&mut reject, &mut reject_known, fctx, cf_depth + 1, stats);
                 let mut effects = BlockEffects::default();
                 collect_block_effects(
                     &accept,
@@ -636,7 +668,7 @@ fn walk_forward_block(
                     } else {
                         clone_known_for_child_branch(known_local, &fctx.remap, &fctx.deps)
                     };
-                    walk_forward_block(&mut case.body, &mut case_known, fctx, stats);
+                    walk_forward_block(&mut case.body, &mut case_known, fctx, cf_depth + 1, stats);
                     collect_block_effects(
                         &case.body,
                         fctx.local_origins,
@@ -678,9 +710,9 @@ fn walk_forward_block(
                 );
 
                 let mut body_known = loop_invariant.clone();
-                walk_forward_block(&mut body, &mut body_known, fctx, stats);
+                walk_forward_block(&mut body, &mut body_known, fctx, cf_depth + 1, stats);
                 let mut cont_known = loop_invariant;
-                walk_forward_block(&mut continuing, &mut cont_known, fctx, stats);
+                walk_forward_block(&mut continuing, &mut cont_known, fctx, cf_depth + 1, stats);
 
                 let mut effects = BlockEffects::default();
                 collect_block_effects(
@@ -708,6 +740,7 @@ fn walk_forward_block(
             stmt @ (Statement::SubgroupBallot { .. }
             | Statement::SubgroupCollectiveOperation { .. }
             | Statement::SubgroupGather { .. }) => {
+                record_stmt_result_depth(&stmt, cf_depth, &mut fctx.expr_depth);
                 new_block.push(stmt, span);
             }
         }
@@ -765,10 +798,11 @@ pub(super) fn forward_local_loads(ctx: &ModuleContext<'_>, func: &mut Function, 
             used_by_float_bitcast: &used_by_float_bitcast,
             unsafe_for_const_target: &unsafe_for_const_target,
             deps,
+            expr_depth: vec![0; n],
             remap: remap_init,
             forwarded_loads: Vec::new(),
         };
-        walk_forward_block(&mut body, &mut known_local, &mut fctx, stats);
+        walk_forward_block(&mut body, &mut known_local, &mut fctx, 0, stats);
         (fctx.remap, fctx.forwarded_loads)
     };
     func.body = body;

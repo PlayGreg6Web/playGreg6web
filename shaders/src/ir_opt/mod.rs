@@ -67,6 +67,12 @@ mod local_forward;
 mod math_casts;
 mod simplify;
 mod type_infer;
+mod wgsl_safety;
+
+pub use self::wgsl_safety::{
+    sanitize_module_float_literals_and_const_bitcasts, validate_function_expression_scopes,
+    validate_module_expression_scopes,
+};
 
 use naga::{
     Arena, Constant, Function, GlobalVariable, Handle, Module, Override, Type, UniqueArena,
@@ -217,6 +223,10 @@ pub fn optimize_module(module: &mut Module) -> IrOptStats {
         let func = &mut module.functions[fh];
         total.merge_from(optimize_function_with_ctx(&ctx, func));
     }
+
+    // Ensure post-optimization folding/forwarding never leaves an unsafe `f32` literal or
+    // Tint-rejected const-eval `bitcast<f32>(...)` / `unpack2x16float(...)` in the module.
+    sanitize_module_float_literals_and_const_bitcasts(module);
 
     total
 }

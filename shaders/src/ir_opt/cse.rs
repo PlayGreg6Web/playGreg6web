@@ -348,18 +348,28 @@ struct CseContext<'a> {
 }
 
 impl CseContext<'_> {
-    fn walk_scoped(&mut self, block: &Block, stats: &mut IrOptStats) {
-        let mark = self.undo_stack.len();
-        walk_cse_block(block, self, stats);
+    fn pop_to_mark(&mut self, mark: usize) {
         while self.undo_stack.len() > mark {
             if let Some(key) = self.undo_stack.pop() {
                 self.table.remove(&key);
             }
         }
     }
+
+    fn walk_scoped(&mut self, block: &Block, cf_depth: usize, stats: &mut IrOptStats) {
+        let mark = self.undo_stack.len();
+        walk_cse_block(block, self, cf_depth, mark, stats);
+        self.pop_to_mark(mark);
+    }
 }
 
-fn walk_cse_block(block: &Block, cctx: &mut CseContext<'_>, stats: &mut IrOptStats) {
+fn walk_cse_block(
+    block: &Block,
+    cctx: &mut CseContext<'_>,
+    cf_depth: usize,
+    scope_mark: usize,
+    stats: &mut IrOptStats,
+) {
     for stmt in block.iter() {
         match stmt {
             Statement::Emit(range) => {
@@ -385,23 +395,30 @@ fn walk_cse_block(block: &Block, cctx: &mut CseContext<'_>, stats: &mut IrOptSta
                     }
                 }
             }
+            Statement::ControlBarrier(_) if cf_depth > 0 => {
+                // Inside nested control flow, a subsequent `split_paired_branch_barriers` pass
+                // may split the branch at this barrier into two separate lexical blocks. Pop
+                // CSE entries added earlier in this branch arm while keeping dominating outer
+                // scope entries intact.
+                cctx.pop_to_mark(scope_mark);
+            }
             Statement::Block(inner) => {
-                cctx.walk_scoped(inner, stats);
+                cctx.walk_scoped(inner, cf_depth + 1, stats);
             }
             Statement::If { accept, reject, .. } => {
-                cctx.walk_scoped(accept, stats);
-                cctx.walk_scoped(reject, stats);
+                cctx.walk_scoped(accept, cf_depth + 1, stats);
+                cctx.walk_scoped(reject, cf_depth + 1, stats);
             }
             Statement::Switch { cases, .. } => {
                 for case in cases {
-                    cctx.walk_scoped(&case.body, stats);
+                    cctx.walk_scoped(&case.body, cf_depth + 1, stats);
                 }
             }
             Statement::Loop {
                 body, continuing, ..
             } => {
-                cctx.walk_scoped(body, stats);
-                cctx.walk_scoped(continuing, stats);
+                cctx.walk_scoped(body, cf_depth + 1, stats);
+                cctx.walk_scoped(continuing, cf_depth + 1, stats);
             }
             _ => {}
         }
@@ -432,7 +449,7 @@ pub(super) fn eliminate_common_subexpressions(
             cse_dropped: Vec::new(),
             readonly_loads_dropped: Vec::new(),
         };
-        walk_cse_block(&func.body, &mut cctx, stats);
+        walk_cse_block(&func.body, &mut cctx, 0, 0, stats);
         (cctx.remap, cctx.cse_dropped, cctx.readonly_loads_dropped)
     };
 
