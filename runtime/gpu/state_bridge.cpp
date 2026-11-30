@@ -2017,7 +2017,7 @@ void StateBridgeDevice::record_graphics_pipeline(const pso::GraphicsPipelineKey&
         return;  // a stage that is not a pack module cannot be rebuilt from the warm list
     }
     if (!describe_layout(layout, &d)) {
-        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout);
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0, d.pack_key1);
         return;
     }
     d.graphics = key;
@@ -2037,7 +2037,7 @@ void StateBridgeDevice::record_compute_pipeline(const pso::ComputePipelineKey& k
         return;
     }
     if (!describe_layout(layout, &d)) {
-        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout);
+        pipeline_prewarm().note_unrecorded(PrewarmUnrecorded::Layout, d.pack_key0);
         return;
     }
     d.compute = key;

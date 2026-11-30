@@ -34,6 +34,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpu/shader_pack_index.h"
@@ -112,6 +113,7 @@ enum class PrewarmProvenance : uint8_t {
     TitleFirst,    // a full entry was in the list, the title created the pipeline before the prewarm got to it
     QueuedUnbuilt, // a full entry still waiting in the queue
     ModuleOnly,    // only the shader module is in the list: the pipeline itself compiles at first use
+    LayoutNotReplayable,  // the title's pipeline layout could not be described, so no full entry exists
     Failed,        // the prewarm build failed
     RuntimeNew,    // not in the warm list, first created by the title this run
     Unknown,       // neither in the list nor created through the recorded paths
@@ -149,7 +151,9 @@ public:
     void note_layout_rebuild();
 
     // The title created a pipeline that could not be recorded as a full entry (counted for the report).
-    void note_unrecorded(PrewarmUnrecorded why);
+    // `key0` / `key1`: the pack keys of its stages (0 = none); kept for the layout case, so the report can
+    // name the shaders whose pipelines the list cannot rebuild.
+    void note_unrecorded(PrewarmUnrecorded why, uint64_t key0 = 0, uint64_t key1 = 0);
     // How the pipelines using `shader_key` (either stage key of a list entry) were handled this run.
     PrewarmProvenance provenance_of(uint64_t shader_key) const;
 
@@ -214,6 +218,7 @@ private:
     std::unordered_map<Identity, uint32_t, IdentityHash> by_identity_;  // -> task id
     std::deque<uint32_t> priority_queue_;                               // high-priority task ids, drained first
     std::deque<uint32_t> queue_;                                        // task ids, queue order
+    std::unordered_set<uint64_t> layout_unreplayable_;                  // stage keys of pipelines with a layout the list cannot describe
     std::vector<Identity> observed_;                                    // title creations in first-use order
     std::vector<PrewarmDetail> observed_detail_;                        // parallel to observed_
     std::unordered_map<Identity, uint32_t, IdentityHash> observed_set_;

@@ -358,9 +358,17 @@ bool PipelinePrewarm::complete(uint32_t id, bool ok, uint64_t build_ns) {
     return true;
 }
 
-void PipelinePrewarm::note_unrecorded(PrewarmUnrecorded why) {
+void PipelinePrewarm::note_unrecorded(PrewarmUnrecorded why, uint64_t key0, uint64_t key1) {
     std::lock_guard<std::mutex> lock(mu_);
-    ++(why == PrewarmUnrecorded::NoPackKey ? unrecorded_no_key_ : unrecorded_layout_);
+    if (why == PrewarmUnrecorded::NoPackKey) {
+        ++unrecorded_no_key_;
+        return;
+    }
+    ++unrecorded_layout_;
+    if (layout_unreplayable_.size() < kPrewarmMaxEntries) {
+        if (key0 != 0) layout_unreplayable_.insert(key0);
+        if (key1 != 0) layout_unreplayable_.insert(key1);
+    }
 }
 
 const char* prewarm_provenance_name(PrewarmProvenance p) noexcept {
@@ -369,6 +377,7 @@ const char* prewarm_provenance_name(PrewarmProvenance p) noexcept {
         case PrewarmProvenance::TitleFirst: return "title_first";
         case PrewarmProvenance::QueuedUnbuilt: return "queued_unbuilt";
         case PrewarmProvenance::ModuleOnly: return "module_only";
+        case PrewarmProvenance::LayoutNotReplayable: return "layout_not_replayable";
         case PrewarmProvenance::Failed: return "failed";
         case PrewarmProvenance::RuntimeNew: return "runtime_new";
         case PrewarmProvenance::Unknown: break;
@@ -377,6 +386,7 @@ const char* prewarm_provenance_name(PrewarmProvenance p) noexcept {
 }
 
 PrewarmProvenance PipelinePrewarm::provenance_of(uint64_t key) const {
+    if (key == 0) return PrewarmProvenance::Unknown;  // no shader identity (compute entries carry key1 = 0)
     std::lock_guard<std::mutex> lock(mu_);
     // Best explanation wins: a built-ahead pipeline, then the title-first race, then the unbuilt rest.
     bool prewarmed = false, title_first = false, queued = false, module_only = false, failed = false;
@@ -400,6 +410,7 @@ PrewarmProvenance PipelinePrewarm::provenance_of(uint64_t key) const {
     if (queued) return PrewarmProvenance::QueuedUnbuilt;
     if (failed) return PrewarmProvenance::Failed;
     if (module_only) return PrewarmProvenance::ModuleOnly;
+    if (layout_unreplayable_.count(key) != 0) return PrewarmProvenance::LayoutNotReplayable;
     for (const Identity& id : observed_) {
         if (id.k0 == key || id.k1 == key) return PrewarmProvenance::RuntimeNew;
     }
@@ -491,6 +502,7 @@ void PipelinePrewarm::reset() {
     priority_queued_ = 0;
     unrecorded_no_key_ = 0;
     unrecorded_layout_ = 0;
+    layout_unreplayable_.clear();
     builds_completed_ = 0;
     for (size_t i = 0; i < 5; ++i) latency_buckets_[i] = 0;
     longest_ns_ = 0;

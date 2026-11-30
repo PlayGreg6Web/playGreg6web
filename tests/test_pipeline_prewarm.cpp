@@ -838,6 +838,11 @@ void test_provenance_of() {
     CHECK(q.provenance_of(80) == PrewarmProvenance::RuntimeNew);
     CHECK(q.provenance_of(99) == PrewarmProvenance::Unknown);
 
+    CHECK(q.provenance_of(0) == PrewarmProvenance::Unknown);  // hash 0 names no shader
+    q.note_unrecorded(PrewarmUnrecorded::Layout, 90, 91);
+    CHECK(q.provenance_of(90) == PrewarmProvenance::LayoutNotReplayable);
+    CHECK(q.provenance_of(91) == PrewarmProvenance::LayoutNotReplayable);
+
     PipelinePrewarm idle;
     CHECK(idle.load_warm_list(list.data(), list.size(), &err));
     CHECK(idle.provenance_of(30) == PrewarmProvenance::QueuedUnbuilt);
