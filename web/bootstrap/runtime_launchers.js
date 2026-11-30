@@ -45,6 +45,9 @@ function isPrimaryPreloadProgress(progress) {
   if (!progress || typeof progress !== 'object') {
     return false;
   }
+  if (typeof progress.phase === 'string' && progress.phase.trim().toLowerCase() === 'skipped') {
+    return false;
+  }
   if (typeof progress.asset !== 'string' || progress.asset.trim().length === 0) {
     return true;
   }

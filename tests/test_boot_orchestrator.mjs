@@ -3113,8 +3113,8 @@ test('Orch-23 default plain URL probes HEAD Content-Length and skips 7.51 GB sha
     return new Response(null, { status: 404 });
   };
 
-  assert.equal(orchestratorMod.DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES, 128 * 1024 * 1024);
-  assert.equal(PRELOADER_AUTO_STREAM_THRESHOLD, 128 * 1024 * 1024);
+  assert.equal(orchestratorMod.DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES, 64 * 1024 * 1024);
+  assert.equal(PRELOADER_AUTO_STREAM_THRESHOLD, 64 * 1024 * 1024);
 
   const preloader = new PgimPreloader({ fetchImpl, opfsCache: false });
   const launches = [];
@@ -3140,7 +3140,7 @@ test('Orch-23 default plain URL probes HEAD Content-Length and skips 7.51 GB sha
   assert.deepEqual(launches[0].bundle.reflectionManifest, { schema_version: 1, shaders: [] });
 });
 
-test('Orch-23 small (<128 MiB) shader pack still preloads normally under default threshold', async () => {
+test('Orch-23 small (<=64 MiB) shader pack still preloads normally under default threshold', async () => {
   const pgimBytes = buildSyntheticPgimBytes();
   const smallPackBytes = buildSyntheticWgpkBytes();
   const shaderRequests = [];

@@ -781,7 +781,7 @@ function resolvePackCacheHasKey(packCache, hash) {
 }
 
 const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
-const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = 128 * 1024 * 1024;
+const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
 
 function readFetchResponseHeader(response, headerName) {
   if (!response || !response.headers) {
@@ -4342,7 +4342,7 @@ class WgpuCommandProcessor {
   /**
    * W109 / W121 / W159: Fetch and load a `.wgsl.pack` URL into `wgslPackCache`, automatically
    * enabling HTTP `206 Range` index streaming when pack size exceeds `streamThresholdBytes`
-   * (defaults to `DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES` = 128 MiB; pass `0` or
+   * (defaults to `DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES` = 64 MiB; pass `0` or
    * `streamShaders: false` to force full-buffer loading).
    *
    * @param {string} url

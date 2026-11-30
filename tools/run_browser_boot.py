@@ -7546,7 +7546,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     stream_group.add_argument(
         "--stream-shaders",
         action="store_true",
-        help="append streamShaders=1 to the target URL to enable ranged WGSL pack streaming",
+        help="append streamShaders=1 to the target URL and serve unambiguous packs in-place (web auto-streams >64 MiB packs by default)",
     )
     stream_group.add_argument(
         "--no-stream-shaders",

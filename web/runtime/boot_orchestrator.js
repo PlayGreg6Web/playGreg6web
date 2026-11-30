@@ -13,10 +13,10 @@
   const DEFAULT_PARALLEL_PRELOAD = true;
   const DEFAULT_PRELOAD_CONCURRENCY = 8;
   const DEFAULT_RELEASE_PRELOAD_BUFFERS = true;
-  /** Explicit `?streamShaders=1` default threshold (matches web/workers/wgpu_worker.js). */
+  /** Default auto-stream threshold (64 MiB; matches web/workers/wgpu_worker.js and config_and_urls.js). */
   const DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES = 64 * 1024 * 1024;
   /** Default auto-stream threshold for plain URLs without `?streamShaders` (matches web/workers/wgpu_worker.js). */
-  const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = 128 * 1024 * 1024;
+  const DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES = DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES;
   const MAX_DIAGNOSTIC_TEXT_LENGTH = 512;
   const FORBIDDEN_TASK_NAMES = Object.freeze(new Set(['__proto__', 'constructor', 'prototype']));
 

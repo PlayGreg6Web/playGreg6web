@@ -2415,15 +2415,15 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
   assert.equal(MAX_STREAM_THRESHOLD_MB, 4096);
   assert.equal(MAX_STREAM_THRESHOLD_BYTES, 4096 * 1024 * 1024);
 
-  // Empty / missing inputs return frozen defaults.
+  // Empty / missing inputs return frozen defaults (smart 64 MiB auto-streaming enabled by default).
   for (const empty of [undefined, null, '', '?', '?foo=bar', {}, { search: '' }]) {
     const parsed = parseBootUrlOptions(empty);
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
+      streamShaders: true,
+      streamThresholdMb: 64,
+      streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
       allowDumpWrites: false,
       dumpEndpoint: null,
@@ -2554,13 +2554,13 @@ test('W117 parseBootUrlOptions and sanitizeInputScriptPreset parse valid options
     dumpEndpoint: null,
   });
 
-  // Invalid streamThresholdMb values are ignored without crashing.
+  // Invalid streamThresholdMb values are ignored without crashing and keep the default 64 MiB threshold.
   for (const badMb of ['0', '-5', 'NaN', 'Infinity', '-Infinity', 'abc', '0x10', '1e309', '']) {
     assert.deepEqual(parseBootUrlOptions(`?streamThresholdMb=${encodeURIComponent(badMb)}`), {
       inputScript: null,
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
+      streamShaders: true,
+      streamThresholdMb: 64,
+      streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
       allowDumpWrites: false,
       dumpEndpoint: null,
@@ -2734,7 +2734,7 @@ test('W117 invalid/unsafe ?inputScript=../../evil is rejected and never passed t
   await app.destroy();
 });
 
-test('W117 ?streamShaders=1 and ?streamThresholdMb=32 forward streamThresholdBytes into boot options while omitted params keep defaults untouched', async () => {
+test('W117 plain URL defaults to 64 MiB auto-streaming while ?streamShaders=1, ?streamThresholdMb=32, and opt-outs forward cleanly', async () => {
   async function launchWithUrl({ search, bootstrapOptions = {}, startOpts = undefined } = {}) {
     const clock = createClock(32000);
     const raf = createFakeRaf(clock);
@@ -2880,14 +2880,15 @@ test('W117 ?streamShaders=1 and ?streamThresholdMb=32 forward streamThresholdByt
     if (priorNavigator) Object.defineProperty(globalThis, 'navigator', priorNavigator);
     else delete globalThis.navigator;
   }
-  assert.equal(defaultLaunch.bootUrlOptions.streamShaders, false);
-  assert.equal(defaultLaunch.bootUrlOptions.streamThresholdBytes, null);
-  assert.equal('streamShaders' in defaultLaunch.workerCall, false);
-  assert.equal('streamThresholdBytes' in defaultLaunch.workerCall, false);
-  assert.equal('streamShaders' in defaultLaunch.initPayload, false);
-  assert.equal('streamThresholdBytes' in defaultLaunch.initPayload, false);
+  assert.equal(defaultLaunch.bootUrlOptions.streamShaders, true);
+  assert.equal(defaultLaunch.bootUrlOptions.streamThresholdMb, 64);
+  assert.equal(defaultLaunch.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
+  assert.equal(defaultLaunch.workerCall.streamShaders, true);
+  assert.equal(defaultLaunch.workerCall.streamThresholdBytes, 64 * 1024 * 1024);
+  assert.equal(defaultLaunch.initPayload.streamShaders, true);
+  assert.equal(defaultLaunch.initPayload.streamThresholdBytes, 64 * 1024 * 1024);
 
-  // 2. ?streamShaders=1 forwards streamShaders: true and default 64 MiB streamThresholdBytes.
+  // 2. ?streamShaders=1 remains harmlessly accepted with default 64 MiB streamThresholdBytes.
   const defaultThresholdLaunch = await launchWithUrl({ search: '?streamShaders=1' });
   assert.equal(defaultThresholdLaunch.bootUrlOptions.streamShaders, true);
   assert.equal(defaultThresholdLaunch.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
@@ -2908,21 +2909,38 @@ test('W117 ?streamShaders=1 and ?streamThresholdMb=32 forward streamThresholdByt
   assert.equal(customThresholdLaunch.initPayload.streamShaders, true);
   assert.equal(customThresholdLaunch.initPayload.streamThresholdBytes, 32 * 1024 * 1024);
 
-  // 4. ?streamThresholdMb=32 alone also enables streaming with 32 MiB threshold.
+  // 4. ?streamThresholdMb=32 alone also sets 32 MiB threshold.
   const thresholdOnlyLaunch = await launchWithUrl({ search: '?streamThresholdMb=32' });
   assert.equal(thresholdOnlyLaunch.workerCall.streamShaders, true);
   assert.equal(thresholdOnlyLaunch.workerCall.streamThresholdBytes, 32 * 1024 * 1024);
   assert.equal(thresholdOnlyLaunch.initPayload.streamShaders, true);
   assert.equal(thresholdOnlyLaunch.initPayload.streamThresholdBytes, 32 * 1024 * 1024);
 
-  // 5. Explicit bootstrap option streamShaders: false overrides URL query params.
+  // 5. Explicit bootstrap option streamShaders: false overrides default / URL query params and propagates opt-out.
   const disabledOverrideLaunch = await launchWithUrl({
     search: '?streamShaders=1&streamThresholdMb=32',
     bootstrapOptions: { streamShaders: false },
   });
   assert.equal(disabledOverrideLaunch.bootUrlOptions.streamShaders, false);
-  assert.equal('streamShaders' in disabledOverrideLaunch.initPayload, false);
+  assert.equal(disabledOverrideLaunch.bootUrlOptions.streamThresholdBytes, null);
+  assert.equal(disabledOverrideLaunch.initPayload.streamShaders, false);
   assert.equal('streamThresholdBytes' in disabledOverrideLaunch.initPayload, false);
+
+  // 5b. Explicit streamThresholdBytes: 0 or per-start streamShaders: false also opts out cleanly.
+  const disabledZeroBytesLaunch = await launchWithUrl({
+    search: '',
+    bootstrapOptions: { streamThresholdBytes: 0 },
+  });
+  assert.equal(disabledZeroBytesLaunch.bootUrlOptions.streamShaders, false);
+  assert.equal(disabledZeroBytesLaunch.initPayload.streamShaders, false);
+  assert.equal('streamThresholdBytes' in disabledZeroBytesLaunch.initPayload, false);
+
+  const disabledStartOptLaunch = await launchWithUrl({
+    search: '',
+    startOpts: { streamShaders: false },
+  });
+  assert.equal(disabledStartOptLaunch.initPayload.streamShaders, false);
+  assert.equal('streamThresholdBytes' in disabledStartOptLaunch.initPayload, false);
 
   // 6. Per-start override updates streamThresholdBytes cleanly.
   const perStartLaunch = await launchWithUrl({
@@ -2961,9 +2979,9 @@ test('W184 parseBootUrlOptions and sanitizeInputScriptPreset support menu-flow, 
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
+      streamShaders: true,
+      streamThresholdMb: 64,
+      streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: true,
       allowDumpWrites: false,
       dumpEndpoint: null,
@@ -2983,9 +3001,9 @@ test('W184 parseBootUrlOptions and sanitizeInputScriptPreset support menu-flow, 
     assert.equal(Object.isFrozen(parsed), true);
     assert.deepEqual(parsed, {
       inputScript: null,
-      streamShaders: false,
-      streamThresholdMb: null,
-      streamThresholdBytes: null,
+      streamShaders: true,
+      streamThresholdMb: 64,
+      streamThresholdBytes: 64 * 1024 * 1024,
       dumpPipelines: false,
       allowDumpWrites: true,
       dumpEndpoint: '/__pg6_dump/',
@@ -7128,11 +7146,11 @@ test('Orch-23 bootstrapPlayGta6App wires stream config into BootOrchestrator so 
         null,
         `search="${search}" must omit 7.51 GB shaderPackUrl from preloadBootBundle`
       );
-      if (search === '?streamShaders=1') {
-        assert.deepEqual(shaderMethods, [], '?streamShaders=1 should skip without even HEAD');
-      } else {
-        assert.deepEqual(shaderMethods, ['HEAD'], 'plain URL should probe HEAD and skip GET');
-      }
+      assert.deepEqual(
+        shaderMethods,
+        [],
+        `search="${search}" must skip main-thread shader pack preload without GET or HEAD`
+      );
     } finally {
       await app.destroy();
     }
@@ -7212,4 +7230,218 @@ test('parseBcpackTablesQuery / parseBcpackTablesOption parse ?bcpackTables= and 
   const withDefault = await runBootstrap({ search: '' });
   assert.equal(withDefault.bootUrlOptions.bcpackTables, null);
   assert.equal('bcpackTables' in withDefault.initMsg, false);
+});
+
+test('plain URL defaults to 64 MiB auto-streaming end-to-end: small packs load in memory, >64 MiB & 3.24 GB WGPK v2 packs stream via HTTP 206 Range, and non-Range 200 OK falls back cleanly', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const { createWorkerBootInitPayloads } = require('../web/loader.js');
+  const { createWgpuWorkerHandler } = require('../web/workers/wgpu_worker.js');
+  const {
+    WgslPackCache,
+    buildWgslPackBuffer,
+    fnv1a64: wgpkFnv1a64,
+    SHADER_STAGE: WGPK_STAGE,
+  } = await import('../web/workers/wgsl_pack_loader.js');
+
+  const vsWgsl = '@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }\n';
+  const vsHash = wgpkFnv1a64(vsWgsl);
+  const v1PackBuf = buildWgslPackBuffer([
+    { hash: vsHash, stage: WGPK_STAGE.VERTEX, wgsl: vsWgsl },
+  ]);
+
+  // Build a WGPK v2 pack header+TOC + payload for sparse multi-GB simulation.
+  const v2PackBuf = buildWgslPackBuffer(
+    [{ hash: vsHash, stage: WGPK_STAGE.VERTEX, wgsl: vsWgsl }],
+    { version: 2 }
+  );
+  const v2Bytes = new Uint8Array(v2PackBuf);
+  const v2TocEnd = 16 + 24; // WGPK header (16B) + 1 v2 entry (24B)
+
+  function createRangePackFetch(packBuf, { reportedTotalBytes = packBuf.byteLength, acceptRanges = 'bytes', rejectFullGet = false } = {}) {
+    const raw = new Uint8Array(packBuf);
+    const requests = [];
+    const fetchImpl = async (url, init = {}) => {
+      const method = (init.method || 'GET').toUpperCase();
+      const headers = new Headers(init.headers || {});
+      const rangeHeader = headers.get('range');
+      requests.push({ url: String(url), method, rangeHeader });
+      if (method === 'HEAD') {
+        return new Response(null, {
+          status: 200,
+          headers: {
+            'content-length': String(reportedTotalBytes),
+            'accept-ranges': acceptRanges,
+          },
+        });
+      }
+      if (rangeHeader && acceptRanges !== 'none') {
+        const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader.trim());
+        assert.ok(match, `unexpected Range header: ${rangeHeader}`);
+        const start = Number(match[1]);
+        const end = match[2] ? Math.min(Number(match[2]), reportedTotalBytes - 1) : reportedTotalBytes - 1;
+        const sliceLen = end - start + 1;
+        const body = new Uint8Array(sliceLen);
+        if (start < raw.byteLength) {
+          const copyEnd = Math.min(raw.byteLength, start + sliceLen);
+          body.set(raw.subarray(start, copyEnd), 0);
+        }
+        return new Response(body, {
+          status: 206,
+          headers: {
+            'content-length': String(body.byteLength),
+            'content-range': `bytes ${start}-${end}/${reportedTotalBytes}`,
+            'accept-ranges': 'bytes',
+          },
+        });
+      }
+      if (rejectFullGet) {
+        throw new Error(`BUG: unexpected full-buffer GET on ${url} (${reportedTotalBytes} bytes)`);
+      }
+      return new Response(raw, {
+        status: 200,
+        headers: {
+          'content-length': String(raw.byteLength),
+          'accept-ranges': acceptRanges,
+        },
+      });
+    };
+    return { fetchImpl, requests };
+  }
+
+  async function bootPlainUrlIntoWorker(packUrl, packFetchImpl, extraGpuInit = {}) {
+    const clock = createClock(80000);
+    const raf = createFakeRaf(clock);
+    const timers = createFakeTimers();
+    const webgpu = createMockWebGpuEnv();
+    const { windowObj, documentObj, navigatorObj } = createMockBrowserHost({
+      clock,
+      raf,
+      timers,
+      gpu: webgpu.gpu,
+    });
+    // Plain URL: http://127.0.0.1:8000/ (no ?streamShaders=1)
+    windowObj.location = { origin: 'http://127.0.0.1:8000', search: '' };
+    const posted = [];
+    const mockWorker = createFakeEventTarget({
+      postMessage(payload) {
+        posted.push(payload);
+      },
+      terminate() {},
+    });
+    const app = bootstrapPlayGta6App({
+      windowObj,
+      documentObj,
+      navigatorObj,
+      fetchImpl: createMockFetch({
+        ok: true,
+        coopCoep: true,
+        hasWasmBinary: true,
+        preferredShaderPackUrl: packUrl,
+      }),
+      canvas: webgpu.canvas,
+      hud: createMockHud(),
+      now: clock.now,
+      raf: raf.raf,
+      cancelRaf: raf.cancelRaf,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+      enableBootOrchestrator: false,
+      createWasmWorker: () => mockWorker,
+    });
+    try {
+      assert.equal(app.bootUrlOptions.streamShaders, true);
+      assert.equal(app.bootUrlOptions.streamThresholdMb, 64);
+      assert.equal(app.bootUrlOptions.streamThresholdBytes, 64 * 1024 * 1024);
+
+      const started = await app.start();
+      assert.equal(started.ok, true);
+      assert.equal(posted.length, 1);
+      assert.equal(posted[0].streamShaders, true);
+      assert.equal(posted[0].streamThresholdBytes, 64 * 1024 * 1024);
+
+      const { gpuInit } = createWorkerBootInitPayloads(posted[0]);
+      assert.equal(gpuInit.streamShaders, true);
+      assert.equal(gpuInit.streamThresholdBytes, 64 * 1024 * 1024);
+
+      const packCache = new WgslPackCache();
+      const priorNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+      Object.defineProperty(globalThis, 'navigator', {
+        configurable: true,
+        value: { gpu: webgpu.gpu },
+      });
+      const handler = createWgpuWorkerHandler({
+        postMessage() {},
+        enableSwapchain: false,
+        fetch: packFetchImpl,
+        wgslPackCache: packCache,
+      });
+      try {
+        await handler.handleMessage({
+          ...gpuInit,
+          canvas: webgpu.canvas,
+          interstageReflectionUrl: false,
+          ...extraGpuInit,
+        });
+        const proc = handler.processor;
+        const stats = proc.getStats();
+        const wgslResolved = await packCache.getWgslAsync(vsHash);
+        proc.destroy();
+        return { stats, cacheStats: packCache.getStats(), wgslResolved };
+      } finally {
+        if (priorNavigator) Object.defineProperty(globalThis, 'navigator', priorNavigator);
+        else delete globalThis.navigator;
+      }
+    } finally {
+      await app.destroy();
+    }
+  }
+
+  // 1. Small pack (<= 64 MiB): loads directly in memory in buffer mode with 0 Range requests.
+  const smallNet = createRangePackFetch(v1PackBuf);
+  const smallRes = await bootPlainUrlIntoWorker('/shaders/small.wgsl.pack', smallNet.fetchImpl);
+  assert.equal(smallRes.cacheStats.mode, 'buffer');
+  assert.equal(smallRes.stats.rangedPackActive, false);
+  assert.equal(smallRes.stats.rangedPackThresholdBytes, 64 * 1024 * 1024);
+  assert.equal(smallNet.requests.filter((r) => r.rangeHeader !== null).length, 0);
+  assert.equal(smallRes.wgslResolved, vsWgsl);
+
+  // 2. Large 3.24 GB WGPK v2 pack (> 64 MiB): auto-streams via HTTP 206 Range without ?streamShaders=1.
+  const THREE_POINT_TWO_FOUR_GB = 3_478_923_509;
+  const largeNet = createRangePackFetch(v2Bytes.buffer, {
+    reportedTotalBytes: THREE_POINT_TWO_FOUR_GB,
+    rejectFullGet: true,
+  });
+  const largeRes = await bootPlainUrlIntoWorker('/shaders/splash.wgsl.pack', largeNet.fetchImpl, {
+    initialRangeBytes: v2TocEnd,
+  });
+  assert.equal(largeRes.cacheStats.mode, 'ranged');
+  assert.equal(largeRes.stats.rangedPackActive, true);
+  assert.equal(largeRes.stats.rangedPackThresholdBytes, 64 * 1024 * 1024);
+  assert.equal(largeNet.requests.filter((r) => r.method === 'GET' && r.rangeHeader === null).length, 0);
+  assert.ok(largeNet.requests.some((r) => r.method === 'HEAD'));
+  assert.ok(largeNet.requests.some((r) => r.rangeHeader !== null));
+  assert.equal(largeRes.wgslResolved, vsWgsl);
+
+  // 3. 80 MiB pack (> 64 MiB, < 128 MiB): confirms the default auto-threshold is 64 MiB (not 128 MiB).
+  const midNet = createRangePackFetch(v2Bytes.buffer, {
+    reportedTotalBytes: 80 * 1024 * 1024,
+    rejectFullGet: true,
+  });
+  const midRes = await bootPlainUrlIntoWorker('/shaders/mid-80mb.wgsl.pack', midNet.fetchImpl, {
+    initialRangeBytes: v2TocEnd,
+  });
+  assert.equal(midRes.cacheStats.mode, 'ranged');
+  assert.equal(midRes.stats.rangedPackActive, true);
+  assert.equal(midRes.wgslResolved, vsWgsl);
+
+  // 4. Server returning Accept-Ranges: none falls back cleanly to full-buffer mode.
+  const noRangeNet = createRangePackFetch(v1PackBuf, {
+    reportedTotalBytes: 80 * 1024 * 1024,
+    acceptRanges: 'none',
+  });
+  const noRangeRes = await bootPlainUrlIntoWorker('/shaders/no-range.wgsl.pack', noRangeNet.fetchImpl);
+  assert.equal(noRangeRes.cacheStats.mode, 'buffer');
+  assert.equal(noRangeRes.stats.rangedPackActive, false);
+  assert.equal(noRangeRes.wgslResolved, vsWgsl);
 });

@@ -46,7 +46,6 @@ import {
   invokeFirstHook,
   isEventTargetLike,
   isPositiveFinite,
-  isStreamShadersExplicitlyDisabledInSearch,
   normalizeIndirectDispatch,
   parseBcpackTablesOption,
   parseBcpackTablesQuery,
@@ -384,10 +383,7 @@ export function bootstrapPlayGta6App(options = {}) {
     holdUntilVisible: resolvedHoldUntilVisible,
     bcpackTables: resolvedBcpackTables,
   });
-  const urlStreamExplicitDisabled = isStreamShadersExplicitlyDisabledInSearch(rawUrlSearch);
-  const baseStreamExplicitDisabled =
-    options.streamShaders === false ||
-    (options.streamShaders !== true && urlStreamExplicitDisabled);
+  const baseStreamExplicitDisabled = baseStreamConfig.streamShaders === false;
 
   const smokeDemoOptions =
     options.smokeDemoOptions && typeof options.smokeDemoOptions === 'object'
@@ -759,9 +755,8 @@ export function bootstrapPlayGta6App(options = {}) {
       fields.streamShaders = true;
       fields.streamThresholdBytes = state.activeStreamConfig.streamThresholdBytes;
     } else if (
-      state.activeStreamExplicitDisabled &&
-      urlStreamExplicitDisabled &&
-      options.streamShaders !== false
+      (state.activeStreamConfig && state.activeStreamConfig.streamShaders === false) ||
+      state.activeStreamExplicitDisabled
     ) {
       fields.streamShaders = false;
     }
@@ -2241,12 +2236,7 @@ export function bootstrapPlayGta6App(options = {}) {
     stopActiveInputScript();
     state.activeStreamConfig = resolveStreamConfigOverride(startOpts, baseStreamConfig);
     state.activeStreamExplicitDisabled =
-      startOpts &&
-      typeof startOpts === 'object' &&
-      Object.prototype.hasOwnProperty.call(startOpts, 'streamShaders') &&
-      startOpts.streamShaders !== undefined
-        ? startOpts.streamShaders === false
-        : baseStreamExplicitDisabled;
+      Boolean(state.activeStreamConfig && state.activeStreamConfig.streamShaders === false);
     state.activeDumpConfig = resolveDumpConfigOverride(startOpts, baseDumpConfig);
     const desiredInputScript = resolveInputScriptOverride(startOpts, baseInputScript);
     state.configuredInputScript = desiredInputScript;

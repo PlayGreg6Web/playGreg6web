@@ -476,13 +476,13 @@ function buildSamplePack() {
 // 1. Threshold constant export & resolution precedence
 // ---------------------------------------------------------------------------
 
-test('W159 exports DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES (128 MiB) and resolves threshold options cleanly', () => {
-  assert.equal(DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES, 128 * 1024 * 1024);
+test('W159 exports DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES (64 MiB) and resolves threshold options cleanly', () => {
+  assert.equal(DEFAULT_AUTO_STREAM_SHADER_THRESHOLD_BYTES, 64 * 1024 * 1024);
   assert.equal(DEFAULT_STREAM_SHADERS_THRESHOLD_BYTES, 64 * 1024 * 1024);
 
   // Default auto-threshold when omitted everywhere.
-  assert.equal(resolveShaderPackStreamThresholdBytes(null, null), 128 * 1024 * 1024);
-  assert.equal(resolveShaderPackStreamThresholdBytes({}, {}), 128 * 1024 * 1024);
+  assert.equal(resolveShaderPackStreamThresholdBytes(null, null), 64 * 1024 * 1024);
+  assert.equal(resolveShaderPackStreamThresholdBytes({}, {}), 64 * 1024 * 1024);
 
   // Explicit 0 or streamShaders: false disables ranged streaming.
   assert.equal(resolveShaderPackStreamThresholdBytes({ streamThresholdBytes: 0 }, null), 0);
