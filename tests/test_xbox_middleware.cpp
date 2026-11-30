@@ -450,10 +450,9 @@ void test_bink2() {
         pg6_mw_bink_set_will_loop(bink, 0);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 2u);
-        CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 2 is due 100 ms after frame 1
         std::this_thread::sleep_for(std::chrono::milliseconds(130));
-        CHECK(pg6_mw_bink_wait(bink) == 0);
-        // Paused time does not count.
+        CHECK(pg6_mw_bink_wait(bink) == 0);  // frame 2 (due at 100 ms) is now ready
+        // Pause blocks BinkWait and suppresses BinkNextFrame.
         CHECK(pg6_mw_bink_pause(bink, 1) == 1);
         CHECK(pg6_mw_bink_wait(bink) == 1);
         pg6_mw_bink_next_frame(bink);
@@ -461,11 +460,43 @@ void test_bink2() {
         CHECK(pg6_mw_bink_pause(bink, 0) == 0);
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u);
-        CHECK(pg6_mw_bink_wait(bink) == 1);  // frame 3 is due 200 ms after the start
         // Not looping: the movie ends at its last frame.
         pg6_mw_bink_next_frame(bink);
         CHECK(bink->frame_num == 3u && bink->finished == 1);
         pg6_mw_bink_close(bink);
+    }
+
+    // Use a slow frame period (1/5 fps = 5 s/frame) to verify "not yet due" pacing and pause/goto
+    // transitions without racing host sleep overshoot on loaded CI runners.
+    uint32_t slow_header[16] = {};
+    std::memcpy(slow_header, "KB2j", 4);
+    slow_header[1] = 1000 - 8;
+    slow_header[2] = 3;    // frames
+    slow_header[5] = 320;  // width
+    slow_header[6] = 180;  // height
+    slow_header[7] = 1;    // frame rate
+    slow_header[8] = 5;    // frame rate divisor -> 5 s per frame
+    Pg6HBink slow = pg6_mw_bink_open_with_options(reinterpret_cast<const char*>(slow_header), nullptr, 0x04000000u);
+    CHECK(slow != nullptr);
+    if (slow != nullptr) {
+        CHECK(slow->frame_rate == 1u && slow->frame_rate_div == 5u && slow->frame_num == 1u);
+        CHECK(pg6_mw_bink_wait(slow) == 0);  // frame 1 is due at once
+        pg6_mw_bink_next_frame(slow);
+        CHECK(slow->frame_num == 2u);
+        CHECK(pg6_mw_bink_wait(slow) == 1);  // frame 2 is due 5 s after open
+        pg6_mw_bink_goto(slow, 2u, 0);
+        CHECK(slow->frame_num == 2u);
+        CHECK(pg6_mw_bink_wait(slow) == 0);  // goto makes frame 2 due immediately
+        CHECK(pg6_mw_bink_pause(slow, 1) == 1);
+        CHECK(pg6_mw_bink_wait(slow) == 1);
+        pg6_mw_bink_next_frame(slow);
+        CHECK(slow->frame_num == 2u);  // no advance while paused
+        CHECK(pg6_mw_bink_pause(slow, 0) == 0);
+        CHECK(pg6_mw_bink_wait(slow) == 0);
+        pg6_mw_bink_next_frame(slow);
+        CHECK(slow->frame_num == 3u);
+        CHECK(pg6_mw_bink_wait(slow) == 1);  // frame 3 is due 5 s later
+        pg6_mw_bink_close(slow);
     }
 
     uint64_t platform_info = 0xDEADBEEFULL;

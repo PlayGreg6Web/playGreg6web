@@ -2822,16 +2822,39 @@ void test_diagnostic_reads_do_not_block_on_a_held_arena_lock() {
         other.join();
         CHECK(other_read.load());
         // A protection change waits for the hold; meanwhile this thread's diagnostic read fails fast.
+        std::atomic<bool> changer_entered{false};
         std::atomic<bool> changed{false};
-        std::thread changer([&] { changed.store(arena().protect(pages.va, k64K, PageProtect::ReadWrite)); });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(!changed.load());
-        const auto start = std::chrono::steady_clock::now();
-        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (a waiting writer): not readable
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        std::thread changer([&] {
+            changer_entered.store(true, std::memory_order_release);
+            changed.store(arena().protect(pages.va, k64K, PageProtect::ReadWrite), std::memory_order_release);
+        });
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!changer_entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::yield();
+        }
+        CHECK(changer_entered.load(std::memory_order_acquire));
+        // Wait until `changer` has actually queued on the arena lock's writer flag rather than
+        // relying on a fixed sleep that can expire before the thread runs on a busy CI runner.
+        // Once queued behind `hold`, the writer flag stays set until `hold.unlock()`, so
+        // DiagnosticReads' bounded try-lock fails fast without blocking.
+        bool read_blocked = false;
+        auto fail_elapsed = std::chrono::steady_clock::duration::zero();
+        while (std::chrono::steady_clock::now() < wait_deadline) {
+            const auto start = std::chrono::steady_clock::now();
+            if (!arena().read(pages.va, &word, sizeof(word))) {
+                fail_elapsed = std::chrono::steady_clock::now() - start;
+                read_blocked = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(!changed.load(std::memory_order_acquire));
+        CHECK(read_blocked);  // busy (a waiting writer): not readable
+        CHECK(fail_elapsed < std::chrono::seconds(2));
         hold.unlock();
         changer.join();
-        CHECK(changed.load());
+        CHECK(changed.load(std::memory_order_acquire));
         CHECK(arena().read(pages.va, &word, sizeof(word)));  // free again: the scope reads normally
         CHECK(std::memcmp(&word, "diag", 4) == 0);
     }
