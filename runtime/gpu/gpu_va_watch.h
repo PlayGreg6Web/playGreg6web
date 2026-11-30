@@ -18,6 +18,7 @@
 // and counted; summary() lists everything seen with counts. Inactive (no cost beyond one atomic
 // load per hook) unless configure() was given a non-empty spec.
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -25,12 +26,20 @@
 
 namespace playgta6::gpu::va_watch {
 
+namespace detail {
+extern std::atomic<bool> g_active;
+extern std::atomic<uint64_t> g_frame;
+}  // namespace detail
+
 // Parses `spec` and activates the watch. False + message on a malformed spec (nothing changes).
 bool configure(std::string_view spec, std::string* error);
 // Clears ranges, selectors and events (tests).
 void reset();
-// True when anything is watched (ranges or texture-size selectors).
-bool active();
+// True when anything is watched (ranges or texture-size selectors). Inlined so inactive D3D12
+// hooks pay a single relaxed atomic load with no cross-TU call.
+inline bool active() noexcept {
+    return detail::g_active.load(std::memory_order_relaxed);
+}
 
 // A texture resource was created over [va, va + size): watched from now on when its size matches a
 // `textures:` selector (reported as kind "texture"), reported when it lies in a watched range.
@@ -39,7 +48,7 @@ void note_texture(uint64_t va, uint64_t size, uint32_t width, uint32_t height, u
 
 // Reports a reference to [va, va + size) (size 0 counts as 1 byte) when it overlaps a watched range;
 // true when it did.
-bool touch(const char* kind, uint64_t va, uint64_t size, const std::string& detail);
+bool touch(const char* kind, uint64_t va, uint64_t size, std::string_view detail);
 
 // Descriptor handles that hold a watched address: a descriptor created over a watched range is
 // remembered by its CPU handle, and a CopyDescriptors* from such a handle is reported (kind
@@ -48,7 +57,9 @@ void watch_handle(uint64_t handle, uint64_t va);
 void descriptor_copied(uint64_t src_handle, uint64_t dst_handle);
 
 // The current frame number (the device's present count) stamped on events.
-void set_frame(uint64_t frame);
+inline void set_frame(uint64_t frame) noexcept {
+    detail::g_frame.store(frame, std::memory_order_relaxed);
+}
 
 // The work whose bindings the calling thread resolves (a call name and the pipeline's first shader
 // identity): touch() appends it to the detail, so table-slot and root-descriptor events name the
