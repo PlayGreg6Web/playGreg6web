@@ -19,6 +19,8 @@
 
 namespace {
 constexpr const char kTitleArgsFlag[] = "--title-args=";
+constexpr const char kBcpackTablesFlag[] = "--bcpack-tables=";
+constexpr const char kNoBcpackTablesFlag[] = "--no-bcpack-tables";
 
 // argv of the restarted process: the same options, with the title-arguments option replaced by the
 // title's new arguments (empty new arguments drop it).
@@ -71,8 +73,13 @@ int main(int argc, char** argv) {
 #if defined(PG6_BOOT_LINKED_GUEST)
     playgta6::boot::WasmBootConfig boot_config;
     for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]).rfind(kTitleArgsFlag, 0) == 0) {
+        const std::string arg(argv[i]);
+        if (arg.rfind(kTitleArgsFlag, 0) == 0) {
             boot_config.title_args = argv[i] + sizeof(kTitleArgsFlag) - 1;
+        } else if (arg.rfind(kBcpackTablesFlag, 0) == 0) {
+            boot_config.bcpack_tables_path = argv[i] + sizeof(kBcpackTablesFlag) - 1;
+        } else if (arg == kNoBcpackTablesFlag) {
+            boot_config.bcpack_tables_path.clear();
         }
     }
     const playgta6::boot::WasmBootResult result = playgta6::boot::run_wasm_guest_boot(boot_config);

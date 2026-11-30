@@ -21,6 +21,8 @@ import bootstrapDefault, {
   extractBootAssetUrls,
   extractGpuAdapterFromLogLine,
   parseBootUrlOptions,
+  parseBcpackTablesOption,
+  parseBcpackTablesQuery,
   parseSplashHoldQuery,
   parseWebGpuFramePresentedLabel,
   resolveDefaultGameBase,
@@ -7135,4 +7137,79 @@ test('Orch-23 bootstrapPlayGta6App wires stream config into BootOrchestrator so 
       await app.destroy();
     }
   }
+});
+
+test('parseBcpackTablesQuery / parseBcpackTablesOption parse ?bcpackTables= and forward to loader worker', async () => {
+  assert.equal(parseBcpackTablesQuery(''), null);
+  assert.equal(parseBcpackTablesQuery('?foo=bar'), null);
+  assert.equal(parseBcpackTablesQuery('?bcpackTables=/data/my_tables.pg6bcpak'), '/data/my_tables.pg6bcpak');
+  assert.equal(parseBcpackTablesQuery('?BCPACKTABLES=custom.pg6bcpak'), '/data/custom.pg6bcpak');
+  assert.equal(parseBcpackTablesQuery('?bcpack_tables=/boot/custom.pg6bcpak'), '/boot/custom.pg6bcpak');
+  assert.equal(parseBcpackTablesQuery('?bcpackTables=0'), false);
+  assert.equal(parseBcpackTablesQuery('?bcpackTables=false'), false);
+  assert.equal(parseBcpackTablesQuery('?bcpackTables='), false);
+  assert.equal(parseBcpackTablesOption('/data/../escape.pg6bcpak'), null);
+  assert.equal(parseBcpackTablesOption('https://evil.example/t.pg6bcpak'), null);
+
+  const runBootstrap = async ({ search, bcpackTables }) => {
+    const clock = createClock(1000);
+    const raf = createFakeRaf(clock);
+    const timers = createFakeTimers();
+    const webgpu = createMockWebGpuEnv();
+    const { windowObj, documentObj, navigatorObj } = createMockBrowserHost({
+      clock,
+      raf,
+      timers,
+      gpu: webgpu.gpu,
+    });
+    windowObj.location = { origin: 'https://playgta6.local', search, href: `https://playgta6.local/${search}` };
+    const posted = [];
+    const mockWorker = createFakeEventTarget({
+      postMessage(msg) {
+        posted.push(msg);
+      },
+      terminate() {},
+    });
+    const fetchImpl = createMockFetch({
+      ok: true,
+      coopCoep: true,
+      hasWasmBinary: true,
+      runtimeWasm: '/dist/runtime.wasm',
+    });
+    const app = bootstrapPlayGta6App({
+      windowObj,
+      documentObj,
+      navigatorObj,
+      fetchImpl,
+      canvas: webgpu.canvas,
+      hud: createMockHud(),
+      now: clock.now,
+      raf: raf.raf,
+      cancelRaf: raf.cancelRaf,
+      setInterval: timers.setInterval,
+      clearInterval: timers.clearInterval,
+      enableBootOrchestrator: false,
+      ...(bcpackTables !== undefined ? { bcpackTables } : {}),
+      createWasmWorker: () => mockWorker,
+    });
+    try {
+      const started = await app.start();
+      assert.equal(started.ok, true);
+      return { bootUrlOptions: app.bootUrlOptions, initMsg: posted[0] };
+    } finally {
+      await app.destroy();
+    }
+  };
+
+  const withCustom = await runBootstrap({ search: '?bcpackTables=/data/custom.pg6bcpak' });
+  assert.equal(withCustom.bootUrlOptions.bcpackTables, '/data/custom.pg6bcpak');
+  assert.equal(withCustom.initMsg.bcpackTables, '/data/custom.pg6bcpak');
+
+  const withDisabled = await runBootstrap({ search: '?bcpackTables=0' });
+  assert.equal(withDisabled.bootUrlOptions.bcpackTables, false);
+  assert.equal(withDisabled.initMsg.bcpackTables, false);
+
+  const withDefault = await runBootstrap({ search: '' });
+  assert.equal(withDefault.bootUrlOptions.bcpackTables, null);
+  assert.equal('bcpackTables' in withDefault.initMsg, false);
 });

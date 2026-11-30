@@ -348,6 +348,10 @@
       ? ioPgimHandoffMod.PreloadedPgimHandoffStore
       : null;
 
+  function isBcpackTablesPath(cleanPath) {
+    return typeof cleanPath === 'string' && cleanPath.toLowerCase().endsWith('.pg6bcpak');
+  }
+
   function isWholeFileBufferedPath(cleanPath) {
     if (typeof cleanPath !== 'string' || cleanPath.length === 0) {
       return false;
@@ -358,7 +362,8 @@
       base === 'program-manifest.json' ||
       base === 'boot-options.json' ||
       lower.endsWith('.pgim') ||
-      lower.endsWith('.reflect.json')
+      lower.endsWith('.reflect.json') ||
+      lower.endsWith('.pg6bcpak')
     );
   }
 
@@ -1049,6 +1054,12 @@
         now: typeof options.now === 'function' ? options.now : undefined,
       };
       this._wholeFileBufferEnabled = options.wholeFileBufferEnabled !== false;
+      this.bcpackTables =
+        options.bcpackTables === false
+          ? false
+          : typeof options.bcpackTables === 'string' && options.bcpackTables.trim().length > 0
+            ? options.bcpackTables.trim()
+            : null;
       const rawWholeFileMax =
         options.wholeFileMaxBytes !== undefined
           ? options.wholeFileMaxBytes
@@ -1182,8 +1193,55 @@
       };
     }
 
+    _resolveRouteCore(rawPath, stripDataPrefix = false) {
+      const route = resolveHttpfsRoute(rawPath, this._getRouteBases());
+      if (!route || !route.ok || route.isRpf) {
+        return route;
+      }
+      const hasDrivePrefix =
+        typeof rawPath === 'string' && /^(?:\\\\[?.]\\|\/\/[?.]\/)?[A-Za-z]:/.test(rawPath);
+      if (
+        !hasDrivePrefix &&
+        route.mount === 'data' &&
+        (stripDataPrefix || isBcpackTablesPath(route.relPath)) &&
+        route.relPath.toLowerCase().startsWith('data/')
+      ) {
+        const stripped = route.relPath.slice('data/'.length);
+        if (!stripped) {
+          return { ok: false, error: 'invalid HTTPFS path' };
+        }
+        return {
+          ok: true,
+          isRpf: false,
+          mount: 'data',
+          base: route.base,
+          relPath: stripped,
+          url: `${route.base}${stripped}`,
+        };
+      }
+      return route;
+    }
+
     _resolveRoute(rawPath) {
-      return resolveHttpfsRoute(rawPath, this._getRouteBases());
+      const route = this._resolveRouteCore(rawPath);
+      if (!route || !route.ok || route.isRpf || !isBcpackTablesPath(route.relPath)) {
+        return route;
+      }
+      if (this.bcpackTables === false) {
+        return Object.assign({}, route, { bcpackDisabled: true });
+      }
+      if (
+        typeof this.bcpackTables === 'string' &&
+        route.mount === 'data' &&
+        route.relPath.toLowerCase() === 'bcpack.pg6bcpak'
+      ) {
+        const redirected = this._resolveRouteCore(this.bcpackTables, true);
+        if (redirected && redirected.ok && !redirected.isRpf) {
+          return Object.assign({}, redirected, { bcpackBypassManifest: true });
+        }
+        return { ok: false, error: 'invalid BCPack tables path' };
+      }
+      return route;
     }
 
     _routeToCachePath(route) {
@@ -2422,9 +2480,13 @@
       if (!route.ok) {
         throw createErrnoError(-22, route.error);
       }
+      if (route.bcpackDisabled) {
+        return null;
+      }
       const cleanPath = route.relPath;
+      const skipManifest = isBcpackTablesPath(cleanPath) || route.bcpackBypassManifest === true;
       let manifestLookup =
-        route.mount === 'data' || route.mount === 'game'
+        (route.mount === 'data' || route.mount === 'game') && !skipManifest
           ? this._findManifestEntry(cleanPath)
           : { known: null, entry: null };
       if (route.mount === 'game' && manifestLookup.known === false) {
@@ -2482,10 +2544,15 @@
       if (!route.ok) {
         return -22; // EINVAL
       }
+      if (route.bcpackDisabled) {
+        return -2; // ENOENT
+      }
 
       const cleanPath = route.relPath;
+      const skipManifest = isBcpackTablesPath(cleanPath) || route.bcpackBypassManifest === true;
       // 1. In-memory manifest lookup (0 network fetches).
-      if (route.mount === 'data' || route.mount === 'game') {
+      // User-supplied *.pg6bcpak tables live under /data/ without requiring a manifest entry.
+      if ((route.mount === 'data' || route.mount === 'game') && !skipManifest) {
         let manifestLookup = this._findManifestEntry(cleanPath);
         if (route.mount === 'game' && manifestLookup.known === false) {
           const prefixed = this._findManifestEntry(`game/${cleanPath}`);
@@ -2761,11 +2828,16 @@
       if (!route.ok) {
         return -22; // EINVAL
       }
+      if (route.bcpackDisabled) {
+        return -2; // ENOENT
+      }
 
       const cleanPath = route.relPath;
       const cachePath = this._routeToCachePath(route);
+      const skipManifest = isBcpackTablesPath(cleanPath) || route.bcpackBypassManifest === true;
+      // User-supplied *.pg6bcpak tables under /data/ never require a data-manifest.json entry.
       const manifestLookup =
-        route.mount === 'data'
+        route.mount === 'data' && !skipManifest
           ? this._findManifestEntry(cleanPath)
           : { known: null, entry: null };
       if (manifestLookup.known === false) {
@@ -4182,6 +4254,15 @@
       if (opts.wholeFileBufferEnabled !== undefined) {
         this._wholeFileBufferEnabled = opts.wholeFileBufferEnabled !== false;
       }
+      if (opts.bcpackTables !== undefined) {
+        if (opts.bcpackTables === false) {
+          this.bcpackTables = false;
+        } else if (typeof opts.bcpackTables === 'string' && opts.bcpackTables.trim().length > 0) {
+          this.bcpackTables = opts.bcpackTables.trim();
+        } else {
+          this.bcpackTables = null;
+        }
+      }
       const nextWholeMax =
         opts.wholeFileMaxBytes !== undefined ? opts.wholeFileMaxBytes : opts.pgimMaxBytes;
       if (Number.isFinite(nextWholeMax) && nextWholeMax >= 0) {
@@ -4910,6 +4991,7 @@
     resolveDumpWriteRoute,
     createSlabCacheTuningProfile,
     isImmutableHttpfsPath,
+    isBcpackTablesPath,
     isWholeFileBufferedPath,
     isVideoStreamPath,
     buildFileFingerprint,

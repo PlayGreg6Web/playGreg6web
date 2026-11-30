@@ -63,8 +63,10 @@ std::string tables_status_line(const Tables* tables, const std::string& source);
 size_t block_bytes(uint32_t bc);
 
 // Process-wide tables used by DirectStorage. load_tables_file() reads and parses `path`;
+// load_tables_from_memory() parses an in-memory `.pg6bcpak` buffer and activates it;
 // set_active_tables(nullptr) unloads them.
 bool load_tables_file(const std::string& path, std::string* error);
+bool load_tables_from_memory(const uint8_t* data, size_t size, std::string* error);
 void set_active_tables(std::shared_ptr<const Tables> tables);
 std::shared_ptr<const Tables> active_tables();
 

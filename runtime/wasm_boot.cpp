@@ -21,6 +21,7 @@
 #include "guest/boot.h"
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
+#include "os/bcpack.h"
 #include "os/blocked_sync_diag.h"
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
@@ -374,6 +375,108 @@ static_assert(offsetof(AlignedWasmInputState, state) == 0,
               "InputState must sit at offset 0 of AlignedWasmInputState");
 
 std::atomic<WasmFaultExit> g_fault_exit{nullptr};
+std::atomic<bool> g_bcpack_loaded_via_export{false};
+
+void log_wasm_boot(std::string_view message) {
+    const WasmBootConfig* active = g_active_boot_cfg.load(std::memory_order_acquire);
+    if (active != nullptr) {
+        write_log(*active, message);
+    } else {
+        os::log(message);
+    }
+}
+
+void skip_json_ws(std::string_view json, size_t& i) {
+    while (i < json.size() &&
+           (json[i] == ' ' || json[i] == '\t' || json[i] == '\r' || json[i] == '\n')) {
+        ++i;
+    }
+}
+
+bool match_json_literal(std::string_view json, size_t i, std::string_view lit) {
+    if (i + lit.size() > json.size() || json.substr(i, lit.size()) != lit) {
+        return false;
+    }
+    if (i + lit.size() == json.size()) {
+        return true;
+    }
+    const char next = json[i + lit.size()];
+    return next == ' ' || next == '\t' || next == '\r' || next == '\n' ||
+           next == ',' || next == '}' || next == ']';
+}
+
+// Scans top-level keys of a JSON object for `"bcpack_tables"`.
+// Supports string path, empty string `""` (disable), `false` / `null` (disable).
+void extract_boot_options_bcpack_tables(std::string_view json,
+                                        bool& found_out,
+                                        bool& disabled_out,
+                                        std::string& path_out) {
+    found_out = false;
+    disabled_out = false;
+    path_out.clear();
+
+    size_t i = 0;
+    skip_json_ws(json, i);
+    if (i >= json.size() || json[i] != '{') {
+        return;
+    }
+    int depth = 0;
+    while (i < json.size()) {
+        const char c = json[i];
+        if (c == '"') {
+            std::string str;
+            if (!parse_json_string(json, i, str)) {
+                return;
+            }
+            if (depth == 1) {
+                size_t look = i;
+                skip_json_ws(json, look);
+                if (look < json.size() && json[look] == ':') {
+                    ++look;
+                    skip_json_ws(json, look);
+                    if (str == "bcpack_tables") {
+                        if (look < json.size() && json[look] == '"') {
+                            std::string val;
+                            if (!parse_json_string(json, look, val)) {
+                                return;
+                            }
+                            found_out = true;
+                            if (val.empty()) {
+                                disabled_out = true;
+                                path_out.clear();
+                            } else {
+                                disabled_out = false;
+                                path_out = std::move(val);
+                            }
+                            return;
+                        }
+                        if (match_json_literal(json, look, "false") ||
+                            match_json_literal(json, look, "null")) {
+                            found_out = true;
+                            disabled_out = true;
+                            path_out.clear();
+                            return;
+                        }
+                        // Unknown or `true` value: keep default probing behavior.
+                        return;
+                    }
+                    i = look;
+                    continue;
+                }
+            }
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            ++depth;
+        } else if (c == '}' || c == ']') {
+            --depth;
+            if (depth <= 0) {
+                return;
+            }
+        }
+        ++i;
+    }
+}
 
 struct ScopedActiveBootConfig {
     const WasmBootConfig* prev = nullptr;
@@ -728,6 +831,111 @@ bool try_load_stage_reflection(const WasmBootConfig& cfg,
     return true;
 }
 
+bool resolve_bcpack_tables_path(const WasmBootConfig& cfg,
+                                std::string_view boot_options_json,
+                                std::string& path_out) {
+    bool opt_found = false;
+    bool opt_disabled = false;
+    std::string opt_path;
+    extract_boot_options_bcpack_tables(boot_options_json, opt_found, opt_disabled, opt_path);
+    if (opt_found) {
+        if (opt_disabled || opt_path.empty()) {
+            path_out.clear();
+            return false;
+        }
+        path_out = std::move(opt_path);
+        return true;
+    }
+    if (cfg.bcpack_tables_path.empty()) {
+        path_out.clear();
+        return false;
+    }
+    path_out = cfg.bcpack_tables_path;
+    return true;
+}
+
+bool try_load_bcpack_tables(const WasmBootConfig& cfg, std::string_view boot_options_json) {
+    bool opt_found = false;
+    bool opt_disabled = false;
+    std::string opt_path;
+    extract_boot_options_bcpack_tables(boot_options_json, opt_found, opt_disabled, opt_path);
+
+    if (opt_found && opt_disabled) {
+        os::bcpack::set_active_tables(nullptr);
+        g_bcpack_loaded_via_export.store(false, std::memory_order_release);
+        write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+        return false;
+    }
+
+    if (!opt_found && g_bcpack_loaded_via_export.load(std::memory_order_acquire)) {
+        if (const auto active = os::bcpack::active_tables()) {
+            write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(active.get(), ""));
+            return true;
+        }
+        g_bcpack_loaded_via_export.store(false, std::memory_order_release);
+    }
+
+    const std::string path = opt_found ? opt_path : cfg.bcpack_tables_path;
+    os::bcpack::set_active_tables(nullptr);
+    g_bcpack_loaded_via_export.store(false, std::memory_order_release);
+    if (path.empty()) {
+        write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+        return false;
+    }
+
+    const int32_t handle = open_path(cfg, path);
+    if (handle < 0) {
+        write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+        return false;
+    }
+    HandleCloser closer(cfg, handle);
+
+    const size_t max_bytes =
+        (cfg.max_file_bytes != 0 && cfg.max_file_bytes < kMaxWasmBcpackTablesBytes)
+            ? cfg.max_file_bytes
+            : kMaxWasmBcpackTablesBytes;
+    const size_t chunk = cfg.read_chunk_bytes == 0 ? 65536 : std::min<size_t>(cfg.read_chunk_bytes, 65536);
+
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> scratch(chunk);
+    uint64_t offset = 0;
+    for (;;) {
+        const size_t remaining = max_bytes - bytes.size();
+        const size_t step = std::min(scratch.size(), remaining + 1);
+        const int64_t n = read_path(cfg, handle, offset, scratch.data(), step);
+        if (n < 0 || static_cast<uint64_t>(n) > step) {
+            write_log(cfg, "[wasm_boot] warning: BCPack tables not loaded: " + path +
+                               ": httpfs_read failed");
+            write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        const size_t got = static_cast<size_t>(n);
+        if (got > remaining) {
+            write_log(cfg, "[wasm_boot] warning: BCPack tables not loaded: " + path +
+                               ": exceeds " + std::to_string(max_bytes) + " byte limit");
+            write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+            return false;
+        }
+        bytes.insert(bytes.end(), scratch.data(), scratch.data() + got);
+        offset += got;
+    }
+    closer.reset();
+
+    std::string parse_error;
+    if (!os::bcpack::load_tables_from_memory(bytes.data(), bytes.size(), &parse_error)) {
+        write_log(cfg, "[wasm_boot] warning: BCPack tables not loaded: " + path + ": " +
+                           parse_error);
+        write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(nullptr, ""));
+        return false;
+    }
+    const auto active = os::bcpack::active_tables();
+    write_log(cfg, "[wasm_boot] " + os::bcpack::tables_status_line(active.get(), path));
+    return true;
+}
+
 bool has_pgim_magic(std::span<const uint8_t> bytes) {
     if (bytes.size() < kPgimMagicBytes) {
         return false;
@@ -1025,10 +1233,20 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     device_options_guard.install(std::move(device_options));
 
     // O36: optional run options (wall-time bound, report to the log) from boot/boot-options.json.
-    guest::load_boot_options(program_boot.config, [&cfg](const std::string& path, std::vector<uint8_t>& out) {
-        std::string error;
-        return load_file_via_httpfs(cfg, path, out, error);
-    });
+    std::vector<uint8_t> boot_options_bytes;
+    guest::load_boot_options(
+        program_boot.config,
+        [&cfg, &boot_options_bytes](const std::string& path, std::vector<uint8_t>& out) {
+            std::string error;
+            if (!load_file_via_httpfs(cfg, path, out, error)) {
+                return false;
+            }
+            boot_options_bytes = out;
+            return true;
+        });
+    (void)try_load_bcpack_tables(
+        cfg, std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
+                              boot_options_bytes.size()));
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();
@@ -1036,6 +1254,10 @@ WasmBootResult run_wasm_program_boot(const WasmBootConfig& cfg, const Pg6Program
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
     const guest::BootResult boot = guest::run_boot(program_boot.config);
+    if (const auto active_bcpack = os::bcpack::active_tables()) {
+        result.bcpack_tables_loaded = true;
+        result.bcpack_formats = os::bcpack::supported_formats(*active_bcpack);
+    }
     if (auto dev = gpu::d3d12_xs_exports::current_device()) {
         if (!dump_dir.empty()) {
             dev->flush_pipeline_dump();
@@ -1161,6 +1383,14 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
         attach_default_input_state();
     }
     boot_cfg.command_line = with_title_args("game.exe", cfg.title_args);
+    std::vector<uint8_t> boot_options_bytes;
+    {
+        std::string opt_err;
+        (void)load_file_via_httpfs(cfg, "boot/boot-options.json", boot_options_bytes, opt_err);
+    }
+    (void)try_load_bcpack_tables(
+        cfg, std::string_view(reinterpret_cast<const char*>(boot_options_bytes.data()),
+                              boot_options_bytes.size()));
     os::win32::reset_relaunch_request();
 #ifdef __EMSCRIPTEN__
     ensure_browser_save_dir();
@@ -1168,6 +1398,10 @@ WasmBootResult run_wasm_guest_boot(const WasmBootConfig& cfg) {
     ScopedGpuTextureClear gpu_texture_clear_guard;
     ScopedGpuTextureCopy gpu_texture_copy_guard;
     const guest::BootResult boot = guest::run_boot(boot_cfg);
+    if (const auto active_bcpack = os::bcpack::active_tables()) {
+        result.bcpack_tables_loaded = true;
+        result.bcpack_formats = os::bcpack::supported_formats(*active_bcpack);
+    }
     result.ok = boot.status == guest::BootStatus::Exited;
     result.exit_code = boot.stats.exit_code;
     finish_relaunch(result);
@@ -1384,9 +1618,14 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
         gw_json += "]}";
     }
 
+    const auto active_bcpack = playgta6::os::bcpack::active_tables();
+    const bool bcpack_loaded = static_cast<bool>(active_bcpack);
+    const std::string bcpack_formats =
+        active_bcpack ? playgta6::os::bcpack::supported_formats(*active_bcpack) : std::string();
+
     json.clear();
-    json.reserve(768 + ds_debug.size() + blocked.size() + blocked_sync.size() +
-                 live_threads.size() + drain_json.size() + gw_json.size());
+    json.reserve(832 + bcpack_formats.size() + ds_debug.size() + blocked.size() +
+                 blocked_sync.size() + live_threads.size() + drain_json.size() + gw_json.size());
     json += "{\"dstorage\":{";
     json += "\"requests_completed\":" + std::to_string(ds.requests_completed);
     json += ",\"requests_failed\":" + std::to_string(ds.requests_failed);
@@ -1400,6 +1639,8 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     json += ",\"physical_page_requests\":" + std::to_string(ds.physical_page_requests);
     json += ",\"bcpack_requests\":" + std::to_string(ds.bcpack_requests);
     json += ",\"bcpack_decoded\":" + std::to_string(ds.bcpack_decoded);
+    json += ",\"bcpack_tables_loaded\":" + std::string(bcpack_loaded ? "true" : "false");
+    json += ",\"bcpack_formats\":" + escape_json_str(bcpack_formats);
     json += ",\"debug_state\":" + escape_json_str(ds_debug);
     json += "},\"blocked_waits\":";
     json += blocked;
@@ -1413,4 +1654,30 @@ extern "C" PG6_WASM_BOOT_EXPORT const char* playgta6_runtime_diagnostics_json(vo
     json += gw_json;
     json += "}";
     return json.c_str();
+}
+
+extern "C" PG6_WASM_BOOT_EXPORT int32_t pg6_wasm_load_bcpack_tables(const uint8_t* data,
+                                                                    uint32_t size) {
+    if (data == nullptr || size == 0) {
+        playgta6::os::bcpack::set_active_tables(nullptr);
+        playgta6::boot::g_bcpack_loaded_via_export.store(false, std::memory_order_release);
+        return 0;
+    }
+    if (static_cast<size_t>(size) > playgta6::boot::kMaxWasmBcpackTablesBytes) {
+        playgta6::boot::log_wasm_boot(
+            "[wasm_boot] warning: BCPack tables not loaded: buffer exceeds " +
+            std::to_string(playgta6::boot::kMaxWasmBcpackTablesBytes) + " byte limit");
+        return 0;
+    }
+    std::string error;
+    if (!playgta6::os::bcpack::load_tables_from_memory(data, static_cast<size_t>(size), &error)) {
+        playgta6::boot::log_wasm_boot(
+            "[wasm_boot] warning: BCPack tables not loaded: " + error);
+        return 0;
+    }
+    playgta6::boot::g_bcpack_loaded_via_export.store(true, std::memory_order_release);
+    const auto active = playgta6::os::bcpack::active_tables();
+    playgta6::boot::log_wasm_boot(
+        "[wasm_boot] " + playgta6::os::bcpack::tables_status_line(active.get(), ""));
+    return 1;
 }

@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "bcpack_synthetic.h"
 #include "gpu/d3d12_guest_objects.h"
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/d3d12_xs_exports.h"
@@ -26,6 +27,7 @@
 #include "guest/guest_runtime.h"
 #include "guest/program_loader.h"
 #include "guest/streaming_drain_probe.h"
+#include "os/bcpack.h"
 #include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
@@ -35,6 +37,7 @@
 #include "os/win32_rtl.h"
 #include "os/win32_sync.h"
 #include "os/xbox_scarlett.h"
+#include "os/xbox_scarlett_guest.h"
 #include "wasm_boot.h"
 
 namespace {
@@ -2897,6 +2900,320 @@ void test_program_boot_streaming_pgim_with_stat() {
     CHECK(fs.handles.empty());
 }
 
+void test_wasm_boot_bcpack_tables() {
+    namespace bp = playgta6::os::bcpack;
+    namespace com = playgta6::guest::com;
+    namespace ga = playgta6::os::scarlett::guest_api;
+    namespace sy = bcpack_synthetic;
+
+    // Build synthetic test-only tables and a small BC4 synthetic stream (ZERO real tables).
+    const sy::Builder builder = sy::Builder::full();
+    const std::vector<uint8_t> table_bytes = builder.file();
+    const std::shared_ptr<const bp::Tables> expected_tables = builder.tables();
+    CHECK(expected_tables != nullptr);
+    constexpr uint32_t kBlocks = 16;
+    std::vector<std::vector<uint8_t>> records;
+    for (uint32_t i = 0; i < kBlocks; ++i) {
+        std::vector<uint8_t> r(12, 0);
+        r[1] = static_cast<uint8_t>(i % 3);
+        r[2] = static_cast<uint8_t>(i * 7);
+        r[3] = static_cast<uint8_t>(i * 13 + 5);
+        for (uint32_t k = 4; k < 12; ++k) {
+            r[k] = static_cast<uint8_t>((i + k) % 64);
+        }
+        records.push_back(r);
+    }
+    const std::vector<uint8_t> packed_bc4 = sy::stream(*expected_tables, sy::default_layouts()[2], records);
+    CHECK(!packed_bc4.empty());
+    std::vector<uint8_t> want_bc4(kBlocks * 8);
+    CHECK(bp::decode(*expected_tables, 4, packed_bc4.data(), packed_bc4.size(), want_bc4.data(), want_bc4.size()) ==
+          bp::DecodeStatus::Ok);
+
+    const Pg6ProgramModule mods[] = {
+        {"game_scarlett_master.exe", "main", kTestExeBase, kTestImageSize,
+         kTestExeBase + kTestTextRva, kPg6ProgramModuleMain, 0, kTestExeTable, &kTestExeTableCount,
+         nullptr, nullptr},
+    };
+    const Pg6Program prog{kPg6ProgramVersion, 1, mods, nullptr, nullptr};
+
+    auto issue_bc4_dstorage_request = [&](int32_t& hr_out, std::vector<uint8_t>& decoded_out) {
+        hr_out = -1;
+        decoded_out.clear();
+        playgta6::os::scarlett::register_dstorage_virtual_file("G:\\data\\wasm_bc4.ttpf", packed_bc4);
+
+        auto vcall = [](uint64_t obj, uint32_t slot, std::initializer_list<uint64_t> args) -> uint64_t {
+            uint64_t vtable = 0;
+            CHECK(com::read_guest(obj, &vtable, sizeof(vtable)));
+            uint64_t fn = 0;
+            CHECK(com::read_guest(vtable + static_cast<uint64_t>(slot) * 8, &fn, sizeof(fn)));
+            playgta6::GuestState st{};
+            st.gpr[playgta6::GuestReg::Rcx] = obj;
+            const size_t kRegs[] = {playgta6::GuestReg::Rdx, playgta6::GuestReg::R8, playgta6::GuestReg::R9};
+            uint64_t stack_buf[12] = {};
+            const uint64_t rsp = com::guest_alloc(sizeof(stack_buf));
+            st.gpr[playgta6::GuestReg::Rsp] = rsp;
+            size_t idx = 0;
+            for (uint64_t a : args) {
+                if (idx < 3) {
+                    st.gpr[kRegs[idx]] = a;
+                } else {
+                    stack_buf[5 + (idx - 3)] = a;
+                }
+                ++idx;
+            }
+            CHECK(com::write_guest(rsp, stack_buf, sizeof(stack_buf)));
+            __playgta6_indirect_call(&st, fn);
+            return st.gpr[playgta6::GuestReg::Rax];
+        };
+
+        uint64_t factory = 0;
+        const uint64_t factory_out = com::guest_alloc(8);
+        const uint64_t iid_factory = com::guest_alloc(sizeof(ga::kIidDStorageFactory));
+        const uint64_t iid_file = com::guest_alloc(sizeof(ga::kIidDStorageFile));
+        const uint64_t iid_queue = com::guest_alloc(sizeof(ga::kIidDStorageQueue));
+        const uint64_t iid_status = com::guest_alloc(sizeof(ga::kIidDStorageStatusArray));
+        CHECK(com::write_guest(iid_factory, &ga::kIidDStorageFactory, sizeof(ga::kIidDStorageFactory)));
+        CHECK(com::write_guest(iid_file, &ga::kIidDStorageFile, sizeof(ga::kIidDStorageFile)));
+        CHECK(com::write_guest(iid_queue, &ga::kIidDStorageQueue, sizeof(ga::kIidDStorageQueue)));
+        CHECK(com::write_guest(iid_status, &ga::kIidDStorageStatusArray, sizeof(ga::kIidDStorageStatusArray)));
+        {
+            playgta6::GuestState st{};
+            st.gpr[playgta6::GuestReg::Rcx] = iid_factory;
+            st.gpr[playgta6::GuestReg::Rdx] = factory_out;
+            pg6_gthunk_dstorage_get_factory(&st);
+            CHECK(static_cast<int32_t>(st.gpr[playgta6::GuestReg::Rax]) == 0);
+        }
+        CHECK(com::read_guest(factory_out, &factory, 8));
+        CHECK(factory != 0);
+
+        const std::u16string path_w = u"G:\\data\\wasm_bc4.ttpf";
+        const uint64_t path_va = com::guest_alloc((path_w.size() + 1) * 2);
+        CHECK(com::write_guest(path_va, path_w.data(), (path_w.size() + 1) * 2));
+        const uint64_t file_out = com::guest_alloc(8);
+        CHECK(static_cast<int32_t>(vcall(factory, 4, {path_va, iid_file, file_out})) == 0);
+        uint64_t file = 0;
+        CHECK(com::read_guest(file_out, &file, 8));
+
+        ga::DStorageQueueDesc qdesc{};
+        qdesc.source_type = 0;
+        qdesc.capacity = 32;
+        qdesc.device = 1;
+        const uint64_t qdesc_va = com::guest_alloc(sizeof(qdesc));
+        CHECK(com::write_guest(qdesc_va, &qdesc, sizeof(qdesc)));
+        const uint64_t queue_out = com::guest_alloc(8);
+        CHECK(static_cast<int32_t>(vcall(factory, 10, {qdesc_va, iid_queue, queue_out})) == 0);
+        uint64_t queue = 0;
+        CHECK(com::read_guest(queue_out, &queue, 8));
+
+        const uint64_t status_out = com::guest_alloc(8);
+        CHECK(static_cast<int32_t>(vcall(factory, 5, {4, 0, iid_status, status_out})) == 0);
+        uint64_t status = 0;
+        CHECK(com::read_guest(status_out, &status, 8));
+
+        const uint64_t dest = com::guest_alloc(want_bc4.size());
+        ga::DStorageRequest req{};
+        req.options = 4ull << 1;  // BC4
+        req.source = file;
+        req.source_offset = 0;
+        req.source_size = static_cast<uint32_t>(packed_bc4.size());
+        req.destination = dest;
+        req.destination_size = static_cast<uint32_t>(want_bc4.size());
+        const uint64_t req_va = com::guest_alloc(sizeof(req));
+        CHECK(com::write_guest(req_va, &req, sizeof(req)));
+
+        vcall(queue, 3, {req_va});           // EnqueueRequest
+        vcall(queue, 4, {status, 0});        // EnqueueStatus
+        vcall(queue, 6, {});                 // Submit
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (vcall(status, 3, {0}) == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(vcall(status, 3, {0}) != 0);
+        hr_out = static_cast<int32_t>(vcall(status, 4, {0}));
+        decoded_out.resize(want_bc4.size());
+        CHECK(com::read_guest(dest, decoded_out.data(), decoded_out.size()));
+
+        vcall(status, 2, {});
+        vcall(queue, 2, {});
+        vcall(file, 2, {});
+        vcall(factory, 2, {});
+    };
+
+    auto run_boot_case = [&](const WasmBootConfig& cfg, std::function<void()> hook) -> WasmBootResult {
+        g_test_entry_hook = std::move(hook);
+        playgta6::os::VirtualMemoryArena arena;
+        playgta6::os::win32::set_vmem_arena(&arena);
+        ga::reset_xbox_scarlett_guest();
+        const WasmBootResult r = playgta6::boot::run_wasm_program_boot(cfg, prog);
+        g_test_entry_hook = nullptr;
+        ga::reset_xbox_scarlett_guest();
+        com::reset_com_bridge();
+        playgta6::guest::reset_boot();
+        playgta6::os::win32::set_vmem_arena(nullptr);
+        return r;
+    };
+
+    // 1. Valid synthetic .pg6bcpak over HTTPFS at default /data/bcpack.pg6bcpak:
+    //    loads tables, updates diagnostics JSON, and decodes DirectStorage BC4 requests.
+    {
+        bp::set_active_tables(nullptr);
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_bytes(fs, "/data/bcpack.pg6bcpak", table_bytes);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        std::string diag_json;
+        int32_t ds_hr = -1;
+        std::vector<uint8_t> ds_out;
+        const WasmBootResult r = run_boot_case(cfg, [&]() {
+            issue_bc4_dstorage_request(ds_hr, ds_out);
+            diag_json = playgta6_runtime_diagnostics_json();
+        });
+        CHECK(r.ok);
+        CHECK(r.bcpack_tables_loaded);
+        CHECK(r.bcpack_formats == "BC1, BC3, BC4, BC5, BC6H, BC7");
+        CHECK(ds_hr == 0);
+        CHECK(ds_out == want_bc4);
+        CHECK(fs.handles.empty());
+        CHECK(saw_log("[wasm_boot] BCPack tables: loaded from /data/bcpack.pg6bcpak (formats: BC1, BC3, BC4, BC5, BC6H, BC7)"));
+        CHECK(JsonValidator::is_valid(diag_json));
+        CHECK(diag_json.find("\"bcpack_tables_loaded\":true") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_formats\":\"BC1, BC3, BC4, BC5, BC6H, BC7\"") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_requests\":1") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_decoded\":1") != std::string::npos);
+    }
+
+    // 2. Missing /data/bcpack.pg6bcpak: graceful fallback, boot continues, DirectStorage returns E_NOTIMPL.
+    {
+        bp::set_active_tables(nullptr);
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        std::string diag_json;
+        int32_t ds_hr = 0;
+        std::vector<uint8_t> ds_out;
+        const WasmBootResult r = run_boot_case(cfg, [&]() {
+            issue_bc4_dstorage_request(ds_hr, ds_out);
+            diag_json = playgta6_runtime_diagnostics_json();
+        });
+        CHECK(r.ok);
+        CHECK(!r.bcpack_tables_loaded);
+        CHECK(r.bcpack_formats.empty());
+        CHECK(ds_hr == com::E_NOTIMPL_HR);
+        CHECK(fs.handles.empty());
+        CHECK(saw_log_prefix("[wasm_boot] BCPack tables: none loaded,"));
+        CHECK(!saw_log_prefix("[wasm_boot] warning: BCPack tables not loaded:"));
+        CHECK(JsonValidator::is_valid(diag_json));
+        CHECK(diag_json.find("\"bcpack_tables_loaded\":false") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_formats\":\"\"") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_requests\":1") != std::string::npos);
+        CHECK(diag_json.find("\"bcpack_decoded\":0") != std::string::npos);
+    }
+
+    // 3. Corrupt/truncated .pg6bcpak: logs warning, tables remain unloaded, boot continues.
+    {
+        bp::set_active_tables(nullptr);
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        std::vector<uint8_t> corrupt = {'P', 'G', '6', 'B', 'C', 'P', 'A', 'K', 1, 0, 0, 0, 5, 0, 0, 0};
+        put_bytes(fs, "/data/bcpack.pg6bcpak", corrupt);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        const WasmBootResult r = run_boot_case(cfg, nullptr);
+        CHECK(r.ok);
+        CHECK(!r.bcpack_tables_loaded);
+        CHECK(bp::active_tables() == nullptr);
+        CHECK(fs.handles.empty());
+        CHECK(saw_log_prefix("[wasm_boot] warning: BCPack tables not loaded: /data/bcpack.pg6bcpak:"));
+        CHECK(saw_log_prefix("[wasm_boot] BCPack tables: none loaded,"));
+    }
+
+    // 4. boot-options.json `bcpack_tables` override (custom path, empty string, and false).
+    {
+        bp::set_active_tables(nullptr);
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_file(fs, "boot/boot-options.json", R"({"bcpack_tables":"/boot/custom.pg6bcpak"})");
+        put_bytes(fs, "/boot/custom.pg6bcpak", table_bytes);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        const WasmBootResult r = run_boot_case(cfg, nullptr);
+        CHECK(r.ok);
+        CHECK(r.bcpack_tables_loaded);
+        CHECK(saw_log("[wasm_boot] BCPack tables: loaded from /boot/custom.pg6bcpak (formats: BC1, BC3, BC4, BC5, BC6H, BC7)"));
+    }
+    {
+        bp::set_active_tables(nullptr);
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        put_file(fs, "boot/boot-options.json", R"({"bcpack_tables":false})");
+        put_bytes(fs, "/data/bcpack.pg6bcpak", table_bytes);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+
+        const WasmBootResult r = run_boot_case(cfg, nullptr);
+        CHECK(r.ok);
+        CHECK(!r.bcpack_tables_loaded);
+        CHECK(bp::active_tables() == nullptr);
+        CHECK(saw_log_prefix("[wasm_boot] BCPack tables: none loaded,"));
+    }
+    {
+        std::string resolved;
+        WasmBootConfig cfg;
+        CHECK(playgta6::boot::resolve_bcpack_tables_path(cfg, "", resolved));
+        CHECK(resolved == "/data/bcpack.pg6bcpak");
+        CHECK(!playgta6::boot::resolve_bcpack_tables_path(cfg, R"({"bcpack_tables":""})", resolved));
+        CHECK(!playgta6::boot::resolve_bcpack_tables_path(cfg, R"({"bcpack_tables":false})", resolved));
+        CHECK(playgta6::boot::resolve_bcpack_tables_path(cfg, R"({"bcpack_tables":"/data/alt.pg6bcpak"})", resolved));
+        CHECK(resolved == "/data/alt.pg6bcpak");
+    }
+
+    // 5. Direct C export pg6_wasm_load_bcpack_tables(data, size):
+    //    rejects corrupt/oversized, activates valid synthetic buffer, survives boot when HTTPFS file
+    //    is absent, and unloads cleanly on (nullptr, 0).
+    {
+        bp::set_active_tables(nullptr);
+        const uint8_t junk[] = {'B', 'A', 'D', '!'};
+        CHECK(pg6_wasm_load_bcpack_tables(junk, sizeof(junk)) == 0);
+        CHECK(bp::active_tables() == nullptr);
+
+        CHECK(pg6_wasm_load_bcpack_tables(
+                  table_bytes.data(),
+                  static_cast<uint32_t>(playgta6::boot::kMaxWasmBcpackTablesBytes + 1)) == 0);
+        CHECK(bp::active_tables() == nullptr);
+
+        CHECK(pg6_wasm_load_bcpack_tables(
+                  table_bytes.data(), static_cast<uint32_t>(table_bytes.size())) == 1);
+        CHECK(bp::active_tables() != nullptr);
+        const std::string diag_loaded(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(diag_loaded));
+        CHECK(diag_loaded.find("\"bcpack_tables_loaded\":true") != std::string::npos);
+
+        // Preloaded export tables stay active during boot even when /data/bcpack.pg6bcpak is absent.
+        FakeFs fs;
+        setup_synthetic_program_fs(fs);
+        WasmBootConfig cfg = make_cfg(fs);
+        cfg.read_chunk_bytes = 4096;
+        const WasmBootResult r = run_boot_case(cfg, nullptr);
+        CHECK(r.ok);
+        CHECK(r.bcpack_tables_loaded);
+        CHECK(r.bcpack_formats == "BC1, BC3, BC4, BC5, BC6H, BC7");
+
+        CHECK(pg6_wasm_load_bcpack_tables(nullptr, 0) == 0);
+        CHECK(bp::active_tables() == nullptr);
+        const std::string diag_unloaded(playgta6_runtime_diagnostics_json());
+        CHECK(JsonValidator::is_valid(diag_unloaded));
+        CHECK(diag_unloaded.find("\"bcpack_tables_loaded\":false") != std::string::npos);
+    }
+
+    bp::set_active_tables(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -2934,6 +3251,7 @@ int main() {
     test_runtime_diagnostics_json_windowed_streaming_drain_and_pins();
     test_load_file_via_httpfs_stat_exact_capacity();
     test_program_boot_streaming_pgim_with_stat();
+    test_wasm_boot_bcpack_tables();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);

@@ -143,6 +143,144 @@ const SIDE_MODULE_HOOKS = Object.freeze([
   'updateSplitModuleStatus',
 ]);
 const FAST_BOOT_PLAN_HOOKS = Object.freeze(['setFastBootPlan', 'updateFastBootPlan']);
+const BCPACK_TABLES_CONTROL_RE = /[\x00-\x1f\x7f]/;
+const BCPACK_TABLES_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+/**
+ * Normalizes a user-supplied BCPack table option or `?bcpackTables=` query value.
+ * Returns `false` when explicitly disabled (`0`, `false`, `off`, `no`, `none`, `""`),
+ * a sanitized `/data/...` or `/boot/...` path string when valid, or `null` when absent/invalid.
+ */
+export function parseBcpackTablesOption(rawValue) {
+  if (rawValue === undefined || rawValue === null || rawValue === true) {
+    return null;
+  }
+  if (rawValue === false || rawValue === 0) {
+    return false;
+  }
+  if (typeof rawValue !== 'string') {
+    return null;
+  }
+  const trimmed = rawValue.trim();
+  const lower = trimmed.toLowerCase();
+  if (
+    trimmed.length === 0 ||
+    lower === '0' ||
+    lower === 'false' ||
+    lower === 'off' ||
+    lower === 'no' ||
+    lower === 'none'
+  ) {
+    return false;
+  }
+  if (
+    BCPACK_TABLES_CONTROL_RE.test(trimmed) ||
+    trimmed.includes('\\') ||
+    trimmed.includes('?') ||
+    trimmed.includes('#') ||
+    trimmed.startsWith('//') ||
+    BCPACK_TABLES_SCHEME_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  let s = trimmed;
+  while (s.startsWith('/') || s.startsWith('./')) {
+    s = s.startsWith('/') ? s.slice(1) : s.slice(2);
+  }
+  if (!s) {
+    return null;
+  }
+  const rawSegments = s.split('/');
+  const cleanSegments = [];
+  for (let i = 0; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i];
+    if (!seg || seg === '.') {
+      return null;
+    }
+    if (seg === '..') {
+      return null;
+    }
+    if (seg.includes('%')) {
+      try {
+        const decoded = decodeURIComponent(seg);
+        if (
+          decoded === '..' ||
+          decoded === '.' ||
+          decoded.includes('\0') ||
+          decoded.includes('/') ||
+          decoded.includes('\\')
+        ) {
+          return null;
+        }
+      } catch {
+        return null;
+      }
+    }
+    cleanSegments.push(seg);
+  }
+  if (cleanSegments.length === 0) {
+    return null;
+  }
+  const firstLower = cleanSegments[0].toLowerCase();
+  if (firstLower === 'data' || firstLower === 'boot') {
+    if (cleanSegments.length < 2) {
+      return null;
+    }
+    return `/${firstLower}/${cleanSegments.slice(1).join('/')}`;
+  }
+  return `/data/${cleanSegments.join('/')}`;
+}
+
+/**
+ * Extracts `?bcpackTables=` / `?bcpack_tables=` from a URL search string, full href,
+ * Location-like object, or URLSearchParams.
+ */
+export function parseBcpackTablesQuery(searchOrHref) {
+  try {
+    let params = null;
+    if (searchOrHref instanceof URLSearchParams) {
+      params = searchOrHref;
+    } else {
+      let raw = '';
+      if (typeof searchOrHref === 'string') {
+        raw = searchOrHref;
+      } else if (searchOrHref && typeof searchOrHref === 'object') {
+        raw =
+          typeof searchOrHref.search === 'string'
+            ? searchOrHref.search
+            : typeof searchOrHref.href === 'string'
+              ? searchOrHref.href
+              : '';
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return null;
+      }
+      const hashIdx = trimmed.indexOf('#');
+      const beforeHash = hashIdx >= 0 ? trimmed.slice(0, hashIdx) : trimmed;
+      const qIdx = beforeHash.indexOf('?');
+      const qs =
+        qIdx >= 0
+          ? beforeHash.slice(qIdx + 1)
+          : beforeHash.includes('://') || beforeHash.startsWith('/')
+            ? ''
+            : beforeHash;
+      if (!qs) {
+        return null;
+      }
+      params = new URLSearchParams(qs);
+    }
+    const raw =
+      getQueryParamInsensitive(params, 'bcpackTables') ??
+      getQueryParamInsensitive(params, 'bcpack_tables');
+    if (raw === null) {
+      return null;
+    }
+    return parseBcpackTablesOption(raw);
+  } catch {
+    return null;
+  }
+}
 
 function hasOwnKeys(obj) {
   for (const key in obj) {
@@ -325,6 +463,11 @@ export function bootstrapPlayGta6App(options = {}) {
       return false;
     }
   })();
+  const parsedBcpackTables = parseBcpackTablesQuery(rawUrlSearch);
+  const resolvedBcpackTables =
+    options.bcpackTables !== undefined
+      ? parseBcpackTablesOption(options.bcpackTables)
+      : parsedBcpackTables;
   const splashOverlayOptions =
     options.splashOverlayOptions && typeof options.splashOverlayOptions === 'object'
       ? options.splashOverlayOptions
@@ -373,6 +516,7 @@ export function bootstrapPlayGta6App(options = {}) {
     dumpEndpoint: baseDumpConfig.dumpEndpoint,
     splashHold: parsedSplashHold,
     holdUntilVisible: resolvedHoldUntilVisible,
+    bcpackTables: resolvedBcpackTables,
   });
   const urlStreamExplicitDisabled = isStreamShadersExplicitlyDisabledInSearch(rawUrlSearch);
   const baseStreamExplicitDisabled =
@@ -819,6 +963,9 @@ export function bootstrapPlayGta6App(options = {}) {
     }
     if (opfsL2Disabled) {
       fields.opfsL2Enabled = false;
+    }
+    if (resolvedBcpackTables !== null) {
+      fields.bcpackTables = resolvedBcpackTables;
     }
     if (typeof options.requireNonBlackFrame === 'boolean') {
       fields.requireNonBlackFrame = options.requireNonBlackFrame;

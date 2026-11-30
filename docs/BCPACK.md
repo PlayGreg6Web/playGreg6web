@@ -89,8 +89,24 @@ or contains it.
    and the `XCRDAPI: ... no BCPack tables are loaded` line is gone. Requests that fail with
    `ERROR_INVALID_DATA` mean the stream did not decode with your tables.
 
-The browser build has no way to pass a table file yet: only the native path (`play_native.ps1`,
-`playgta6_boot`) supports it.
+### Browser build (Wasm64)
+
+The browser build loads a user-supplied table file the same way — the repository never ships one, and
+booting without one continues normally with BCPack requests failing truthfully with `E_NOTIMPL`:
+
+1. Place your own table file under the git-ignored `local-data/` folder as
+   `local-data/bcpack.pg6bcpak` (served at `/data/bcpack.pg6bcpak` by `server/serve_local.py`; no
+   `data-manifest.json` entry is needed).
+2. On startup, the Wasm64 runtime automatically probes `/data/bcpack.pg6bcpak` over HTTPFS (capped
+   at 4 MiB). You can also pick a different file or disable probing:
+   - URL query parameter: `?bcpackTables=/data/<file>.pg6bcpak` (or `?bcpackTables=0` to disable).
+   - `boot/boot-options.json`: `"bcpack_tables": "/data/<file>.pg6bcpak"` (or `""` / `false` to disable).
+3. Check the browser log and runtime diagnostics (`dstorage.bcpack_tables_loaded`,
+   `dstorage.bcpack_formats`, `dstorage.bcpack_decoded` / `dstorage.bcpack_requests`):
+   - `[wasm_boot] BCPack tables: loaded from <path> (formats: ...)` — active.
+   - `[wasm_boot] BCPack tables: none loaded, ...` — no file found or probing disabled; boot continues.
+   - `[wasm_boot] warning: BCPack tables not loaded: <reason>` — file present but invalid or corrupt;
+     tables remain unloaded and boot continues.
 
 ## Table file format (version 1)
 

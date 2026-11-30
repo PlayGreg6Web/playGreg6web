@@ -1743,6 +1743,17 @@ bool load_tables_file(const std::string& path, std::string* error) {
     return true;
 }
 
+bool load_tables_from_memory(const uint8_t* data, size_t size, std::string* error) {
+    std::string scratch;
+    std::string& why = error != nullptr ? *error : scratch;
+    std::shared_ptr<const Tables> tables = parse_tables(data, size, &why);
+    if (!tables) {
+        return false;
+    }
+    set_active_tables(std::move(tables));
+    return true;
+}
+
 void set_active_tables(std::shared_ptr<const Tables> tables) {
     std::unique_lock<std::shared_mutex> lock(g_tables_mutex);
     g_tables = std::move(tables);

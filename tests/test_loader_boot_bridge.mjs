@@ -5168,3 +5168,214 @@ test('loader parses ?skipShaders and ?safeSkips query params and forwards them t
   assert.deepEqual(forwarded[0].memory_timeline, sampleTimeline);
   assert.deepEqual(forwarded[0].shader_quarantine, sampleQuarantine);
 });
+
+test('BCPack tables loader helpers: config parsing, graceful 404 fetch, Wasm64/32 direct buffer load, and io_worker routing', async () => {
+  const loaderMod = require('../web/loader.js');
+  const ioWorkerMod = require('../web/workers/io_worker.js');
+
+  assert.equal(loaderMod.MAX_BCPACK_TABLES_BYTES, 4 * 1024 * 1024);
+
+  // 1. parseBcpackTablesConfig + applyBcpackTablesToIoInit
+  assert.equal(loaderMod.parseBcpackTablesConfig(undefined), null);
+  assert.equal(loaderMod.parseBcpackTablesConfig(null), null);
+  assert.equal(loaderMod.parseBcpackTablesConfig(false), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig(0), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig('0'), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig('false'), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig('off'), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig('none'), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig(''), false);
+  assert.equal(loaderMod.parseBcpackTablesConfig('/data/custom.pg6bcpak'), '/data/custom.pg6bcpak');
+  assert.equal(loaderMod.parseBcpackTablesConfig('data/custom.pg6bcpak'), '/data/custom.pg6bcpak');
+  assert.equal(loaderMod.parseBcpackTablesConfig('custom.pg6bcpak'), '/data/custom.pg6bcpak');
+  assert.equal(loaderMod.parseBcpackTablesConfig('/boot/alt.pg6bcpak'), '/boot/alt.pg6bcpak');
+  for (const unsafe of [
+    '../secret.pg6bcpak',
+    '/data/../secret.pg6bcpak',
+    '/data/%2e%2e/secret.pg6bcpak',
+    'https://evil.example/t.pg6bcpak',
+    '//evil.example/t.pg6bcpak',
+    'C:\\tables.pg6bcpak',
+    '/data/a?x=1',
+    '/data/a\x00b.pg6bcpak',
+  ]) {
+    assert.equal(loaderMod.parseBcpackTablesConfig(unsafe), null, `Must reject ${JSON.stringify(unsafe)}`);
+  }
+
+  const ioInitA = { init: true, dataBase: '/data/' };
+  loaderMod.applyBcpackTablesToIoInit(ioInitA, { bcpackTables: '/data/my.pg6bcpak' });
+  assert.equal(ioInitA.bcpackTables, '/data/my.pg6bcpak');
+  const ioInitB = { init: true, dataBase: '/data/' };
+  loaderMod.applyBcpackTablesToIoInit(ioInitB, { bcpackTables: '0' });
+  assert.equal(ioInitB.bcpackTables, false);
+  const ioInitC = { init: true, dataBase: '/data/' };
+  loaderMod.applyBcpackTablesToIoInit(ioInitC, {});
+  assert.equal('bcpackTables' in ioInitC, false);
+
+  // 2. Tiny synthetic header (NOT real tables): PG6BCPAK magic + v1 + 0 sections (16 bytes).
+  const syntheticHeader = new Uint8Array([
+    0x50, 0x47, 0x36, 0x42, 0x43, 0x50, 0x41, 0x4b,
+    1, 0, 0, 0, 0, 0, 0, 0,
+  ]);
+
+  // fetchBcpackTablesBuffer: 200 OK, graceful 404, oversized cap, and network failure.
+  const okFetch = await loaderMod.fetchBcpackTablesBuffer('/data/bcpack.pg6bcpak', {
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-length', String(syntheticHeader.byteLength)]]),
+      async arrayBuffer() {
+        return syntheticHeader.slice().buffer;
+      },
+    }),
+  });
+  assert.equal(okFetch.ok, true);
+  assert.deepEqual(Array.from(okFetch.bytes), Array.from(syntheticHeader));
+
+  const notFoundFetch = await loaderMod.fetchBcpackTablesBuffer('/data/bcpack.pg6bcpak', {
+    fetchFn: async () => ({ ok: false, status: 404, headers: new Map() }),
+  });
+  assert.equal(notFoundFetch.ok, false);
+  assert.equal(notFoundFetch.status, 404);
+  assert.equal(notFoundFetch.reason, 'not_found');
+  assert.equal(notFoundFetch.bytes, null);
+
+  const tooLargeFetch = await loaderMod.fetchBcpackTablesBuffer('/data/bcpack.pg6bcpak', {
+    maxBytes: 8,
+    fetchFn: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map([['content-length', '16']]),
+      async arrayBuffer() {
+        return syntheticHeader.slice().buffer;
+      },
+    }),
+  });
+  assert.equal(tooLargeFetch.ok, false);
+  assert.equal(tooLargeFetch.reason, 'too_large');
+
+  // 3. loadBcpackTablesIntoWasmModule: missing export, Wasm64 BigInt ptrs, unload via null.
+  assert.equal(loaderMod.loadBcpackTablesIntoWasmModule({}, syntheticHeader).supported, false);
+
+  const mem = new WebAssembly.Memory({ initial: 1, maximum: 1 });
+  const freed = [];
+  const receivedCalls = [];
+  const mockWasm64Mod = {
+    HEAPU8: new Uint8Array(mem.buffer),
+    _malloc(size) {
+      assert.equal(typeof size, 'bigint');
+      return 256n;
+    },
+    _free(ptr) {
+      freed.push(ptr);
+    },
+    _pg6_wasm_load_bcpack_tables(ptr, size) {
+      assert.equal(typeof ptr, 'bigint');
+      const offset = Number(ptr);
+      const copy = offset > 0 ? Array.from(new Uint8Array(mem.buffer, offset, size)) : [];
+      receivedCalls.push({ ptr, size, copy });
+      return offset > 0 && size === syntheticHeader.byteLength ? 1 : 0;
+    },
+  };
+  const loadRes = loaderMod.loadBcpackTablesIntoWasmModule(mockWasm64Mod, syntheticHeader);
+  assert.equal(loadRes.ok, true);
+  assert.equal(loadRes.supported, true);
+  assert.equal(loadRes.byteLength, syntheticHeader.byteLength);
+  assert.deepEqual(freed, [256n]);
+  assert.deepEqual(receivedCalls[0].copy, Array.from(syntheticHeader));
+
+  const unloadRes = loaderMod.loadBcpackTablesIntoWasmModule(mockWasm64Mod, null);
+  assert.equal(unloadRes.ok, true);
+  assert.equal(unloadRes.unloaded, true);
+  assert.equal(receivedCalls[1].ptr, 0n);
+  assert.equal(receivedCalls[1].size, 0);
+
+  // 4. io_worker.js HTTPFS routing for /data/bcpack.pg6bcpak without manifest entry,
+  //    clean ENOENT on 404, custom override redirect, and bcpackTables=false suppression.
+  const fetchedUrls = [];
+  const files = new Map([
+    ['/data/data-manifest.json', new TextEncoder().encode(JSON.stringify({ files: [{ path: 'other.bin', size: 4 }] }))],
+    ['/data/bcpack.pg6bcpak', syntheticHeader],
+    ['/data/custom.pg6bcpak', syntheticHeader],
+  ]);
+  const mockFetch = async (url, init = {}) => {
+    fetchedUrls.push(url);
+    const data = files.get(url);
+    if (!data) {
+      return { ok: false, status: 404, headers: new Map(), async arrayBuffer() { return new ArrayBuffer(0); } };
+    }
+    const range = init.headers && (init.headers.Range || init.headers.range);
+    if (range) {
+      const m = /^bytes=(\d+)-(\d+)$/.exec(range);
+      const s = Number(m[1]);
+      const e = Math.min(Number(m[2]), data.byteLength - 1);
+      const slice = data.slice(s, e + 1);
+      return {
+        ok: true,
+        status: 206,
+        headers: new Map([
+          ['Content-Range', `bytes ${s}-${e}/${data.byteLength}`],
+          ['Content-Length', String(slice.byteLength)],
+        ]),
+        async arrayBuffer() {
+          return slice.buffer;
+        },
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      headers: new Map([['Content-Length', String(data.byteLength)]]),
+      async arrayBuffer() {
+        return data.slice().buffer;
+      },
+      async json() {
+        return JSON.parse(new TextDecoder().decode(data));
+      },
+    };
+  };
+
+  const ctrl = new ioWorkerMod.IoWorkerController({ fetchImpl: mockFetch, opfsDir: null });
+  await ctrl.init({ dataBase: '/data/', bootBase: '/boot/', gameBase: '/game/', opfsDir: null });
+
+  // Open /data/bcpack.pg6bcpak even though data-manifest.json only lists other.bin.
+  const fd = await ctrl.openHandle('/data/bcpack.pg6bcpak');
+  assert.ok(fd > 0, `Expected valid handle for /data/bcpack.pg6bcpak, got ${fd}`);
+  const out = await ctrl.readHandle(fd, 0, syntheticHeader.byteLength);
+  assert.deepEqual(Array.from(out), Array.from(syntheticHeader));
+  ctrl.closeHandle(fd);
+  assert.ok(fetchedUrls.includes('/data/bcpack.pg6bcpak'));
+  assert.equal(fetchedUrls.some((u) => u.includes('/data/data/')), false);
+
+  // Missing .pg6bcpak returns clean -2 (ENOENT) without throwing.
+  const missingFd = await ctrl.openHandle('/data/missing.pg6bcpak');
+  assert.equal(missingFd, -2);
+
+  // Custom bcpackTables redirects default probe to /data/custom.pg6bcpak.
+  fetchedUrls.length = 0;
+  const ctrlCustom = new ioWorkerMod.IoWorkerController({ fetchImpl: mockFetch, opfsDir: null });
+  await ctrlCustom.init({
+    dataBase: '/data/',
+    bootBase: '/boot/',
+    bcpackTables: '/data/custom.pg6bcpak',
+    opfsDir: null,
+  });
+  const customFd = await ctrlCustom.openHandle('/data/bcpack.pg6bcpak');
+  assert.ok(customFd > 0);
+  ctrlCustom.closeHandle(customFd);
+  assert.ok(fetchedUrls.includes('/data/custom.pg6bcpak'));
+
+  // bcpackTables: false returns -2 immediately with zero network fetches.
+  fetchedUrls.length = 0;
+  const ctrlDisabled = new ioWorkerMod.IoWorkerController({ fetchImpl: mockFetch, opfsDir: null });
+  await ctrlDisabled.init({
+    dataBase: '/data/',
+    bootBase: '/boot/',
+    bcpackTables: false,
+    opfsDir: null,
+  });
+  fetchedUrls.length = 0;
+  assert.equal(await ctrlDisabled.openHandle('/data/bcpack.pg6bcpak'), -2);
+  assert.equal(ctrlDisabled.statHandle('/data/bcpack.pg6bcpak'), -2);
+  assert.deepEqual(fetchedUrls, []);
+});

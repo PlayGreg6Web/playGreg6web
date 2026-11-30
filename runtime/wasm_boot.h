@@ -30,6 +30,10 @@ inline constexpr uint32_t kDefaultWasmWgpuFeatures =
     gpu::pso::WgpuFeature::Bgra8UnormStorage |
     gpu::pso::WgpuFeature::Float32Filterable;
 inline constexpr uint32_t kDefaultDStorageWorkerThreads = 4;
+// Default HTTPFS path for user-supplied BCPack texture tables (docs/BCPACK.md).
+inline constexpr const char* kDefaultWasmBcpackTablesPath = "/data/bcpack.pg6bcpak";
+// Hard upper bound for browser BCPack table reads (real v1 files are ~78 KiB).
+inline constexpr size_t kMaxWasmBcpackTablesBytes = 4u * 1024u * 1024u;
 
 using HttpfsOpenFn = std::function<int32_t(std::string_view rel_path)>;
 using HttpfsReadFn = std::function<int64_t(int32_t handle, uint64_t offset, void* dst, size_t len)>;
@@ -62,6 +66,9 @@ struct WasmBootConfig {
     std::string title_args;
     // Optional fast 1-roundtrip stat callback (empty: playgta6::os::httpfs_stat). Kept trailing.
     HttpfsStatFn stat_fn;
+    // Optional HTTPFS path for user-supplied BCPack texture tables (default: "/data/bcpack.pg6bcpak";
+    // empty string disables probing). Overridden by `bcpack_tables` in boot-options.json. Kept trailing.
+    std::string bcpack_tables_path = kDefaultWasmBcpackTablesPath;
 };
 
 struct WasmBootResult {
@@ -76,6 +83,9 @@ struct WasmBootResult {
     // new arguments; the host re-execs (native) or tears the worker down and boots again (browser).
     bool relaunch_requested = false;
     std::string relaunch_args;
+    // Active BCPack texture table status observed for this boot (docs/BCPACK.md).
+    bool bcpack_tables_loaded = false;
+    std::string bcpack_formats;
 };
 
 // Reads `rel_path` in bounded chunks. Always closes a successfully opened handle.
@@ -96,6 +106,18 @@ void emit_boot_milestone(const WasmBootConfig& cfg,
 bool try_load_stage_reflection(const WasmBootConfig& cfg,
                                const std::string& pack_path,
                                std::shared_ptr<gpu::StageReflectionIndex>& out_reflection);
+
+// Resolves the effective BCPack table HTTPFS path from `cfg.bcpack_tables_path` and optional
+// `boot-options.json` text (optional `"bcpack_tables"` string, or `""` / `false` to disable).
+// Returns false when BCPack table probing is disabled; otherwise true with `path_out` populated.
+bool resolve_bcpack_tables_path(const WasmBootConfig& cfg,
+                                std::string_view boot_options_json,
+                                std::string& path_out);
+
+// Probes and loads user-supplied BCPack texture tables over HTTPFS (bounded to
+// kMaxWasmBcpackTablesBytes). Missing or corrupt files log cleanly and never fail boot.
+bool try_load_bcpack_tables(const WasmBootConfig& cfg,
+                            std::string_view boot_options_json = {});
 
 // Zero-dependency scan of a program-manifest.json buffer for `.pgim` path strings
 // (not `.pgim.json`). Order is first-seen; duplicates are dropped.
@@ -141,3 +163,7 @@ extern "C" uintptr_t playgta6_get_input_state_ptr(void);
 
 // C-ABI / Emscripten export returning a NUL-terminated sanitized JSON runtime diagnostics snapshot.
 extern "C" const char* playgta6_runtime_diagnostics_json(void);
+
+// C-ABI / Emscripten export loading user-supplied BCPack texture tables from linear memory.
+// Returns 1 if tables were parsed and activated, 0 if invalid/oversized or when unloading via (nullptr, 0).
+extern "C" int32_t pg6_wasm_load_bcpack_tables(const uint8_t* data, uint32_t size);
