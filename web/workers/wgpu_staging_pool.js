@@ -765,6 +765,11 @@
       this._reclaimedBytesTotal = 0;
       this._writeBufferChunkCalls = 0;
       this._chunkedWriteBufferUploads = 0;
+      this._directSharedWriteBufferCalls = 0;
+      this._sharedWriteBufferFallbackCount = 0;
+      this._sharedWriteBufferQueue = null;
+      this._sharedWriteBufferSupported = null;
+      this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
 
       // Worker-shared upload / clear / detile scratch resources.
       this._directWriteScratch = null;
@@ -1528,6 +1533,52 @@
     }
 
     /**
+     * Record a pending GPU texture write (GPU detile or staged copyBufferToTexture) on `encoder`
+     * so a subsequent direct `queue.writeTexture` to the same texture flushes `encoder` first
+     * without forcing flushes for unrelated textures (#2543).
+     *
+     * @param {GPUCommandEncoder|null} encoder
+     * @param {GPUTexture|null} texture
+     */
+    recordPendingEncoderTextureWrite(encoder, texture) {
+      if (!encoder || !texture || !this._pendingEncoderTextureWrites) {
+        return;
+      }
+      let set = this._pendingEncoderTextureWrites.get(encoder);
+      if (!set) {
+        set = typeof WeakSet === 'function' ? new WeakSet() : new Set();
+        this._pendingEncoderTextureWrites.set(encoder, set);
+      }
+      set.add(texture);
+    }
+
+    /**
+     * Check whether `encoder` has a pending GPU detile or staged upload targeting `texture`.
+     *
+     * @param {GPUCommandEncoder|null} encoder
+     * @param {GPUTexture|null} texture
+     * @returns {boolean}
+     */
+    hasPendingEncoderTextureWrite(encoder, texture) {
+      if (!encoder || !texture || !this._pendingEncoderTextureWrites) {
+        return false;
+      }
+      const set = this._pendingEncoderTextureWrites.get(encoder);
+      return Boolean(set && set.has(texture));
+    }
+
+    /**
+     * Clear tracked pending texture writes for a flushed/consumed `encoder`.
+     *
+     * @param {GPUCommandEncoder|null} encoder
+     */
+    clearPendingEncoderTextureWrites(encoder) {
+      if (encoder && this._pendingEncoderTextureWrites) {
+        this._pendingEncoderTextureWrites.delete(encoder);
+      }
+    }
+
+    /**
      * Flush `host._pendingEncoder`, unmapping staged uploads via `stagingPool.prepareSubmit()`,
      * submitting the encoder, draining deferred destroys, and optionally retiring staging slabs.
      *
@@ -1544,6 +1595,14 @@
       const hadCommands = host._hasPendingUploadCommands;
       host._hasPendingUploadCommands = false;
       host._hasPendingGpuDetile = false;
+      this.clearPendingEncoderTextureWrites(encoder);
+      const tpExt =
+        typeof host._getTexturePacketsExtension === 'function'
+          ? host._getTexturePacketsExtension()
+          : null;
+      if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
+        tpExt._pendingStagedTextures.clear();
+      }
 
       if (!hadCommands || !host.device || !host.device.queue) {
         return false;
@@ -1678,6 +1737,30 @@
         this._writeBufferChunkCalls += 1;
         return;
       }
+      // #2153: WebGPU GPUQueue.writeBuffer (§19.2) accepts AllowSharedBufferSource and
+      // synchronously copies bytes on the content timeline before returning. Probe once
+      // per queue and cache support, falling back cleanly on TypeError for legacy runtimes.
+      if (isShared && rem === 0) {
+        if (queue !== this._sharedWriteBufferQueue) {
+          this._sharedWriteBufferQueue = queue;
+          this._sharedWriteBufferSupported = null;
+        }
+        if (this._sharedWriteBufferSupported !== false) {
+          try {
+            queue.writeBuffer(buffer, dstOffset, data);
+            this._sharedWriteBufferSupported = true;
+            this._directSharedWriteBufferCalls += 1;
+            this._writeBufferChunkCalls += 1;
+            return;
+          } catch (error) {
+            if (!(error instanceof TypeError) && (!error || error.name !== 'TypeError')) {
+              throw error;
+            }
+            this._sharedWriteBufferSupported = false;
+            this._sharedWriteBufferFallbackCount += 1;
+          }
+        }
+      }
       const alignedLen = rem === 0 ? dataLen : dataLen + (4 - rem);
       const scratch = this.acquireDirectWriteScratch(alignedLen);
       const dst = scratch
@@ -1760,6 +1843,7 @@
             try {
               host.stagingPool.stageTextureUpload(encoder, texture, data, stageLayout);
               host._hasPendingUploadCommands = true;
+              this.recordPendingEncoderTextureWrite(encoder, texture);
               return;
             } catch (err) {
               if (err instanceof RangeError) {
@@ -1772,6 +1856,49 @@
           if (!host._hasPendingUploadCommands) {
             host._pendingEncoder = null;
           }
+        }
+      }
+
+      // #2543: Prevent direct queue.writeTexture from overtaking an earlier GPU detile or
+      // staged copyBufferToTexture to the same texture on host._pendingEncoder (while keeping
+      // unrelated textures batched without flushing).
+      if (host && host._pendingEncoder && host._hasPendingUploadCommands) {
+        const tpExt =
+          typeof host._getTexturePacketsExtension === 'function'
+            ? host._getTexturePacketsExtension()
+            : null;
+        const hasPendingStaged = Boolean(
+          tpExt && tpExt._pendingStagedTextures && tpExt._pendingStagedTextures.has(texture)
+        );
+        const hasPendingOnEncoder =
+          hasPendingStaged || this.hasPendingEncoderTextureWrite(host._pendingEncoder, texture);
+        if (hasPendingOnEncoder && typeof host._flushPendingUploads === 'function') {
+          host._flushPendingUploads(false);
+        }
+      }
+
+      // Preserve stream order if an earlier CopyTexture targeting/reading this texture is
+      // queued in host._passCommands: encode the write via copyBufferToTexture after it.
+      if (
+        host &&
+        host._resourceOps &&
+        typeof host._resourceOps.hasQueuedCopyTexture === 'function' &&
+        host._resourceOps.hasQueuedCopyTexture(texture) &&
+        typeof host._resourceOps.enqueueOrderedWriteTexture === 'function'
+      ) {
+        const queued = host._resourceOps.enqueueOrderedWriteTexture(host, texture, data, {
+          mipLevel,
+          originX,
+          originY,
+          originZ,
+          width,
+          height,
+          depthOrArrayLayers,
+          bytesPerRow,
+          rowsPerImage,
+        });
+        if (queued) {
+          return;
         }
       }
 
@@ -2368,6 +2495,8 @@
         reclaimedBytesTotal: this._reclaimedBytesTotal,
         writeBufferChunkCalls: this._writeBufferChunkCalls,
         chunkedWriteBufferUploads: this._chunkedWriteBufferUploads,
+        directSharedWriteBufferCalls: this._directSharedWriteBufferCalls,
+        sharedWriteBufferFallbackCount: this._sharedWriteBufferFallbackCount,
         directWriteScratchBytes: this._directWriteScratch ? this._directWriteScratch.byteLength : 0,
         clearZeroBufferBytes: this._clearZeroBufferBytes,
         clearZeroScratchBytes: this._clearZeroScratch ? this._clearZeroScratch.byteLength : 0,
@@ -2408,6 +2537,9 @@
       }
       this._directWriteScratch = null;
       this._wtDstScratch.texture = null;
+      this._sharedWriteBufferQueue = null;
+      this._sharedWriteBufferSupported = null;
+      this._pendingEncoderTextureWrites = typeof WeakMap === 'function' ? new WeakMap() : null;
     }
 
     /**

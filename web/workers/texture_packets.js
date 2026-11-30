@@ -3462,21 +3462,66 @@
       rawSizeFallback
     ) {
       const src = toUint8Array(rawData, 'writeTexture');
-      // Prevent queue.writeTexture from overtaking an earlier staged copyBufferToTexture to
-      // the same texture recorded on processor._pendingEncoder (WebGPU queue timeline order).
+      // #2543: Prevent queue.writeTexture from overtaking an earlier staged copyBufferToTexture
+      // or GPU compute detile to the same texture recorded on processor._pendingEncoder (WebGPU
+      // queue timeline order), while leaving unrelated textures batched without flushing.
       const proc = this.processor;
       if (proc) {
         if (!proc._hasPendingUploadCommands) {
           if (this._pendingStagedTextures.size > 0) {
             this._pendingStagedTextures.clear();
           }
-        } else if (
-          proc._pendingEncoder &&
-          this._pendingStagedTextures.has(texture) &&
-          typeof proc._flushPendingUploads === 'function'
+        } else if (proc._pendingEncoder && typeof proc._flushPendingUploads === 'function') {
+          const pendingEnc = proc._pendingEncoder;
+          const pendingForTex =
+            this._pendingStagedTextures.has(texture) ||
+            Boolean(
+              proc._stagingHelper &&
+                typeof proc._stagingHelper.hasPendingEncoderTextureWrite === 'function' &&
+                proc._stagingHelper.hasPendingEncoderTextureWrite(pendingEnc, texture)
+            ) ||
+            Boolean(
+              proc._resourceOps &&
+                typeof proc._resourceOps.hasPendingEncoderTextureWrite === 'function' &&
+                proc._resourceOps.hasPendingEncoderTextureWrite(proc, pendingEnc, texture)
+            );
+          if (pendingForTex) {
+            this._pendingStagedTextures.clear();
+            proc._flushPendingUploads(false);
+          }
+        }
+        // Preserve stream order if an earlier CopyTexture referencing this texture is queued in
+        // proc._passCommands (encode as copyBufferToTexture after the CopyTexture on Present).
+        if (
+          proc._resourceOps &&
+          typeof proc._resourceOps.hasQueuedCopyTexture === 'function' &&
+          proc._resourceOps.hasQueuedCopyTexture(texture) &&
+          typeof proc._resourceOps.enqueueOrderedWriteTexture === 'function' &&
+          hasSize
         ) {
-          this._pendingStagedTextures.clear();
-          proc._flushPendingUploads(false);
+          const queued = proc._resourceOps.enqueueOrderedWriteTexture(proc, texture, src, {
+            mipLevel: effMipLevel,
+            originX: effOx,
+            originY: effOy,
+            originZ: effOz,
+            width: effW,
+            height: effH,
+            depthOrArrayLayers: effD,
+            bytesPerRow: layoutBytesPerRow,
+            rowsPerImage: layoutRowsPerImage,
+            offset: layoutOffset,
+            aspect: dstAspect,
+            format: textureFormat,
+          });
+          if (queued) {
+            this._recordUploadCount();
+            this._recordUploadBytes(Math.max(0, src.byteLength - layoutOffset));
+            const result = this._reusableDispatchResult;
+            result.copiedFromSab = isSharedBuffer(src.buffer);
+            result.reusedScratch = false;
+            result.chunked = false;
+            return result;
+          }
         }
       }
       const chunkMax = this._maxWriteChunkBytes;

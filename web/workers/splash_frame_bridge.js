@@ -948,13 +948,14 @@
       this._entryPool = [];
       this._planesPool = [];
       this._releaseScratch = { bitmapsClosed: 0, buffersReleased: 0 };
-      this._uploadStrideOptsScratch = { strideBytes: 0 };
+      this._uploadStrideOptsScratch = { strideBytes: undefined, commandEncoder: undefined };
       this._uploadBgraDescScratch = {
         format: PIXEL_FORMAT.BGRA8,
         bgra: null,
         width: 0,
         height: 0,
         strideBytes: undefined,
+        commandEncoder: undefined,
       };
       this._uploadRgbaDescScratch = {
         format: PIXEL_FORMAT.RGBA8,
@@ -962,6 +963,7 @@
         width: 0,
         height: 0,
         strideBytes: undefined,
+        commandEncoder: undefined,
       };
       this._uploadNv12DescScratch = {
         format: PIXEL_FORMAT.NV12,
@@ -974,6 +976,7 @@
         colorRange: null,
         yStride: undefined,
         uvStride: undefined,
+        commandEncoder: undefined,
       };
       this._uploadYuvDescScratch = {
         format: PIXEL_FORMAT.YUV420P,
@@ -991,6 +994,7 @@
         uStride: undefined,
         vStride: undefined,
         aStride: undefined,
+        commandEncoder: undefined,
       };
       this._copyExtSourceScratch = { source: null };
       this._copyExtDestScratch = { texture: null };
@@ -1172,13 +1176,15 @@
     }
 
     _drainQueueAsIgnored() {
-      let drained = 0;
-      while (this._queue.length > 0) {
-        const dropped = this._queue.shift();
+      const q = this._queue;
+      const drained = q.length;
+      for (let i = 0; i < drained; i += 1) {
+        const dropped = q[i];
+        q[i] = null;
         this._releaseEntryResources(dropped);
         this._lateSplashFramesIgnored += 1;
-        drained += 1;
       }
+      q.length = 0;
       return drained;
     }
 
@@ -1643,24 +1649,41 @@
       };
     }
 
-    _enqueue(entry) {
+    _enqueue(entry, out = null) {
       this._resourcesReleased = false;
-      while (this._queue.length >= this._maxQueueDepth) {
-        const dropped = this._queue.shift();
+      const q = this._queue;
+      if (this._maxQueueDepth === 1 && q.length === 1) {
+        const dropped = q[0];
+        q[0] = entry;
         this._droppedFrames += 1;
         this._droppedStaleFrames += 1;
         this._releaseEntryResources(dropped);
+      } else {
+        const excess = q.length - this._maxQueueDepth + 1;
+        if (excess > 0) {
+          for (let i = 0; i < excess; i += 1) {
+            const dropped = q[i];
+            this._droppedFrames += 1;
+            this._droppedStaleFrames += 1;
+            this._releaseEntryResources(dropped);
+          }
+          const remain = q.length - excess;
+          for (let i = 0; i < remain; i += 1) {
+            q[i] = q[i + excess];
+          }
+          q.length = remain;
+        }
+        q.push(entry);
       }
-      this._queue.push(entry);
-      return {
-        queueDepth: this._queue.length,
-        droppedFrames: this._droppedFrames,
-        droppedStaleFrames: this._droppedStaleFrames,
-        frameIndex: entry.frameIndex,
-        chromaOrder: entry.chromaOrder || this._chromaOrder,
-        loadOp: entry.loadOp || this._loadOp,
-        zeroCopy: Boolean(entry.zeroCopy),
-      };
+      const res = out && typeof out === 'object' ? out : {};
+      res.queueDepth = q.length;
+      res.droppedFrames = this._droppedFrames;
+      res.droppedStaleFrames = this._droppedStaleFrames;
+      res.frameIndex = entry.frameIndex;
+      res.chromaOrder = entry.chromaOrder || this._chromaOrder;
+      res.loadOp = entry.loadOp || this._loadOp;
+      res.zeroCopy = Boolean(entry.zeroCopy);
+      return res;
     }
 
     _closeBitmap(bmp) {
@@ -1746,14 +1769,20 @@
     }
 
     _clearUploadScratchRefs() {
+      this._uploadStrideOptsScratch.strideBytes = undefined;
+      this._uploadStrideOptsScratch.commandEncoder = undefined;
       this._uploadBgraDescScratch.bgra = null;
+      this._uploadBgraDescScratch.commandEncoder = undefined;
       this._uploadRgbaDescScratch.rgba = null;
+      this._uploadRgbaDescScratch.commandEncoder = undefined;
       this._uploadNv12DescScratch.y = null;
       this._uploadNv12DescScratch.uv = null;
+      this._uploadNv12DescScratch.commandEncoder = undefined;
       this._uploadYuvDescScratch.y = null;
       this._uploadYuvDescScratch.u = null;
       this._uploadYuvDescScratch.v = null;
       this._uploadYuvDescScratch.a = undefined;
+      this._uploadYuvDescScratch.commandEncoder = undefined;
       this._copyExtSourceScratch.source = null;
       this._copyExtDestScratch.texture = null;
       this._presentOptionsScratch.clearColor = undefined;
@@ -2252,7 +2281,7 @@
       entry.preferCopyExternal = false;
       entry.externalSource = null;
 
-      return this._enqueue(entry);
+      return this._enqueue(entry, frame.out);
     }
 
     /**
@@ -2350,7 +2379,7 @@
       entry.preferCopyExternal = true;
       entry.externalSource = imageBitmap;
 
-      return this._enqueue(entry);
+      return this._enqueue(entry, options && options.out);
     }
 
     /**
@@ -2411,14 +2440,29 @@
         return null;
       }
 
+      const q = this._queue;
+      const len = q.length;
+      if (len === 1) {
+        const entry = q[0];
+        q.length = 0;
+        return entry;
+      }
+
       // Drop older due frames so playback stays on the freshest ready sample.
       for (let i = 0; i < latestDueIndex; i += 1) {
-        const dropped = this._queue.shift();
+        const dropped = q[i];
         this._droppedFrames += 1;
         this._droppedStaleFrames += 1;
         this._releaseEntryResources(dropped);
       }
-      return this._queue.shift();
+      const entry = q[latestDueIndex];
+      const dropCount = latestDueIndex + 1;
+      const remain = len - dropCount;
+      for (let i = 0; i < remain; i += 1) {
+        q[i] = q[i + dropCount];
+      }
+      q.length = remain;
+      return entry;
     }
 
     _uploadExternalViaCopy(device, frame) {
@@ -2481,12 +2525,20 @@
       return texture;
     }
 
-    _uploadFrame(presenter, device, frame) {
+    _uploadFrame(presenter, device, frame, commandEncoder = null) {
+      const enc = commandEncoder || undefined;
       if (frame.format === PIXEL_FORMAT.BGRA8) {
         const bgra = frame.planes && (frame.planes.bgra || frame.planes.rgba);
         if (typeof presenter.uploadBgraFrame === 'function') {
-          if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            this._uploadStrideOptsScratch.strideBytes = frame.strideBytes;
+          if (
+            (frame.strideBytes !== null && frame.strideBytes !== undefined) ||
+            enc !== undefined
+          ) {
+            this._uploadStrideOptsScratch.strideBytes =
+              frame.strideBytes !== null && frame.strideBytes !== undefined
+                ? frame.strideBytes
+                : undefined;
+            this._uploadStrideOptsScratch.commandEncoder = enc;
             return presenter.uploadBgraFrame(
               bgra,
               frame.width,
@@ -2506,6 +2558,7 @@
             frame.strideBytes !== null && frame.strideBytes !== undefined
               ? frame.strideBytes
               : undefined;
+          bgraDesc.commandEncoder = enc;
           return presenter.uploadFrame(bgraDesc);
         }
         throw new TypeError('presenter does not support BGRA8 uploads');
@@ -2531,8 +2584,15 @@
           rgba.fill(255);
         }
         if (typeof presenter.uploadRgbaFrame === 'function') {
-          if (frame.strideBytes !== null && frame.strideBytes !== undefined) {
-            this._uploadStrideOptsScratch.strideBytes = frame.strideBytes;
+          if (
+            (frame.strideBytes !== null && frame.strideBytes !== undefined) ||
+            enc !== undefined
+          ) {
+            this._uploadStrideOptsScratch.strideBytes =
+              frame.strideBytes !== null && frame.strideBytes !== undefined
+                ? frame.strideBytes
+                : undefined;
+            this._uploadStrideOptsScratch.commandEncoder = enc;
             return presenter.uploadRgbaFrame(
               rgba,
               frame.width,
@@ -2552,6 +2612,7 @@
             frame.strideBytes !== null && frame.strideBytes !== undefined
               ? frame.strideBytes
               : undefined;
+          rgbaDesc.commandEncoder = enc;
           return presenter.uploadFrame(rgbaDesc);
         }
         throw new TypeError('presenter does not support RGBA8 uploads');
@@ -2571,6 +2632,7 @@
           frame.yStride !== null && frame.yStride !== undefined ? frame.yStride : undefined;
         nv12.uvStride =
           frame.uvStride !== null && frame.uvStride !== undefined ? frame.uvStride : undefined;
+        nv12.commandEncoder = enc;
         if (typeof presenter.uploadNv12Frame === 'function') {
           return presenter.uploadNv12Frame(nv12);
         }
@@ -2603,6 +2665,7 @@
         frame.vStride !== null && frame.vStride !== undefined ? frame.vStride : undefined;
       yuv.aStride =
         frame.aStride !== null && frame.aStride !== undefined ? frame.aStride : undefined;
+      yuv.commandEncoder = enc;
       if (typeof presenter.uploadYuv420Frame === 'function') {
         return presenter.uploadYuv420Frame(yuv);
       }
@@ -2764,7 +2827,17 @@
           this._lastSampledMaxLuma = sampledMaxLuma;
         }
 
-        uploadResult = this._uploadFrame(presenter, device, frame);
+        // When presenter has a stagingPool attached, create the frame's commandEncoder
+        // before _uploadFrame so planes stage directly into the encoder with zero
+        // deferred full-plane CPU clone.
+        const useDirectStagedEncoder = Boolean(
+          presenter && presenter._stagingPool && typeof device.createCommandEncoder === 'function'
+        );
+        const prebuiltEncoder = useDirectStagedEncoder
+          ? device.createCommandEncoder(ENCODER_DESCRIPTOR)
+          : null;
+
+        uploadResult = this._uploadFrame(presenter, device, frame, prebuiltEncoder);
         this._lastSource = frameSource;
         sanitizedFormat = sanitizeFrameFormat(frame.telemetryFormat || frame.format);
         this._lastFrameFormat = sanitizedFormat;
@@ -2785,7 +2858,7 @@
         if (typeof device.createCommandEncoder !== 'function') {
           throw new TypeError('renderFrame requires device.createCommandEncoder()');
         }
-        const encoder = device.createCommandEncoder(ENCODER_DESCRIPTOR);
+        const encoder = prebuiltEncoder || device.createCommandEncoder(ENCODER_DESCRIPTOR);
         let presentOptions;
         if (
           opts &&
@@ -2830,6 +2903,11 @@
           this._framesBeforeFirstPresent += 1;
         }
       } finally {
+        this._uploadStrideOptsScratch.commandEncoder = undefined;
+        this._uploadBgraDescScratch.commandEncoder = undefined;
+        this._uploadRgbaDescScratch.commandEncoder = undefined;
+        this._uploadNv12DescScratch.commandEncoder = undefined;
+        this._uploadYuvDescScratch.commandEncoder = undefined;
         this._releaseEntryResources(frame, RELEASE_KEEP_EXTERNAL_OPTS, true);
       }
 

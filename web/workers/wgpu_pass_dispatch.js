@@ -352,6 +352,21 @@
     return typeof code === 'string' && code.length > 0 && /@group\(\s*0\s*\)/.test(code);
   }
 
+  const SWAPCHAIN_TEX_ID = 0xffffffff;
+
+  function isSwapchainBeginRenderPass(cmd) {
+    if (!cmd) return false;
+    if (cmd._targetIsSwapchain === true) return true;
+    const decoded = cmd._decoded;
+    if (decoded && Array.isArray(decoded.colors)) {
+      for (let j = 0; j < decoded.colors.length; j += 1) {
+        const c = decoded.colors[j];
+        if (c && c.textureId === SWAPCHAIN_TEX_ID) return true;
+      }
+    }
+    return false;
+  }
+
   class WgpuPassDispatch {
     constructor(options = {}) {
       const opts = options && typeof options === 'object' ? options : {};
@@ -376,6 +391,7 @@
               throw new Error('GpuRingBuffer unavailable');
             };
       this._fallbackProfile = opts.FALLBACK_PROFILE || DEFAULT_FALLBACK_PROFILE;
+      this._blendConstantScratch = { r: 0, g: 0, b: 0, a: 0 };
     }
 
     acquirePassCommand(processor, type) {
@@ -454,6 +470,12 @@
       processor._earlyFlushedThisFrame = false;
       processor._readbackFlushWanted = false;
       processor._clearColor = DEFAULT_CLEAR_COLOR;
+      if (
+        processor._resourceOps &&
+        typeof processor._resourceOps.clearQueuedCopyTextures === 'function'
+      ) {
+        processor._resourceOps.clearQueuedCopyTextures();
+      }
       processor._clearPassCommands();
       processor._resetPerFrameDrawCounters();
     }
@@ -1385,7 +1407,12 @@
         processor._redundantStateSkippedBreakdown.blendConstant += 1;
         return false;
       }
-      pass.setBlendConstant({ r, g, b, a });
+      const scratch = this._blendConstantScratch;
+      scratch.r = r;
+      scratch.g = g;
+      scratch.b = b;
+      scratch.a = a;
+      pass.setBlendConstant(scratch);
       bc.valid = true;
       bc.r = r;
       bc.g = g;
@@ -1399,6 +1426,8 @@
       const ps = processor._presentState;
       ps.activePipelineId = null;
       ps.activePipeline = null;
+      ps.activePipelineMeta = null;
+      ps.group0Entry = null;
       ps.activeComputePipelineId = null;
       ps.specializedActiveKey = null;
       if (processor._boundBindGroups.size > 0) {
@@ -1464,6 +1493,9 @@
       entry.entries = bgMeta ? bgMeta.entries : null;
       entry.desc = bindGroup && bindGroup.desc ? bindGroup.desc : null;
       processor._boundBindGroups.set(groupIndex, entry);
+      if (groupIndex === 0 && processor._presentState) {
+        processor._presentState.group0Entry = entry;
+      }
     }
 
     endPresentActivePass(processor) {
@@ -1580,10 +1612,14 @@
       processor._maybeSpecializeFallbackPipeline(pass, count, instanceCount);
       const activePipelineId = ps.activePipelineId;
       const pipeMeta =
-        activePipelineId !== null ? processor._pipelineMeta.get(activePipelineId) || null : null;
+        activePipelineId !== null
+          ? ps.activePipelineMeta !== undefined
+            ? ps.activePipelineMeta
+            : processor._pipelineMeta.get(activePipelineId) || null
+          : null;
       const activePipeline =
         activePipelineId !== null
-          ? processor.pipelines.get(activePipelineId) || ps.activePipeline || null
+          ? ps.activePipeline || processor.pipelines.get(activePipelineId) || null
           : null;
       if (activePipelineId !== null && !activePipeline && ps.specializedActiveKey === null) {
         if (processor.isAsyncPipelinePending(activePipelineId)) {
@@ -1601,7 +1637,8 @@
         );
         return;
       }
-      const group0Entry = processor._boundBindGroups.get(0);
+      const group0Entry =
+        ps.group0Entry !== undefined ? ps.group0Entry : processor._boundBindGroups.get(0);
       const hasLiveGroup0 = Boolean(group0Entry && group0Entry.bindGroup);
       if (pipeMeta && pipeMeta.expectsGroup0 && !hasLiveGroup0) {
         processor._unboundBindGroupCount += 1;
@@ -1725,6 +1762,28 @@
       const pendingEncoder = processor._pendingEncoder;
       processor._pendingEncoder = null;
       processor._hasPendingUploadCommands = false;
+      processor._hasPendingGpuDetile = false;
+      if (pendingEncoder) {
+        if (
+          processor._stagingHelper &&
+          typeof processor._stagingHelper.clearPendingEncoderTextureWrites === 'function'
+        ) {
+          processor._stagingHelper.clearPendingEncoderTextureWrites(pendingEncoder);
+        }
+        if (
+          processor._resourceOps &&
+          typeof processor._resourceOps.clearPendingEncoderTextureWrites === 'function'
+        ) {
+          processor._resourceOps.clearPendingEncoderTextureWrites(processor, pendingEncoder);
+        }
+        const tpExt =
+          typeof processor._getTexturePacketsExtension === 'function'
+            ? processor._getTexturePacketsExtension()
+            : null;
+        if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
+          tpExt._pendingStagedTextures.clear();
+        }
+      }
 
       const profilePresent = processor._stallProfileActive === true && processor._stallProfileDetailed === true;
       const pStartMs = profilePresent ? processor._getNowMs() : 0;
@@ -1802,6 +1861,7 @@
           case 'setPipeline': {
             const pass = processor._ensurePresentRenderPass(cmd.pipelineId);
             ps.activePipelineId = cmd.pipelineId;
+            ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
             ps.specializedActiveKey = null;
             const pipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
             if (pipeline) {
@@ -2772,26 +2832,18 @@
       }
 
       const cmds = processor._passCommands;
-      const SWAPCHAIN_TEX_ID = 0xffffffff;
-      const isSwapchainBeginRenderPass = (cmd) => {
-        if (!cmd) return false;
-        if (cmd._targetIsSwapchain === true) return true;
-        const decoded = cmd._decoded;
-        if (decoded && Array.isArray(decoded.colors)) {
-          for (let j = 0; j < decoded.colors.length; j += 1) {
-            const c = decoded.colors[j];
-            if (c && c.textureId === SWAPCHAIN_TEX_ID) return true;
-          }
-        }
-        return false;
-      };
 
       let hasCoalescedGpuWork = false;
       for (let i = 0, n = cmds.length; i < n; i += 1) {
         const cmd = cmds[i];
         if (!cmd) continue;
         const t = cmd.type;
-        if (t === 'dispatchCompute' || t === 'dispatchIndirect' || t === 'copyTexture') {
+        if (
+          t === 'dispatchCompute' ||
+          t === 'dispatchIndirect' ||
+          t === 'copyTexture' ||
+          t === 'copyBufferToTexture'
+        ) {
           hasCoalescedGpuWork = true;
           break;
         }
@@ -2806,13 +2858,49 @@
         if (processor._pendingEncoder && processor._hasPendingUploadCommands) {
           processor._flushPendingUploads(false);
         } else if (processor._pendingEncoder) {
+          const clearedEnc = processor._pendingEncoder;
           processor._pendingEncoder = null;
           processor._hasPendingUploadCommands = false;
+          processor._hasPendingGpuDetile = false;
+          if (
+            processor._stagingHelper &&
+            typeof processor._stagingHelper.clearPendingEncoderTextureWrites === 'function'
+          ) {
+            processor._stagingHelper.clearPendingEncoderTextureWrites(clearedEnc);
+          }
+          if (
+            processor._resourceOps &&
+            typeof processor._resourceOps.clearPendingEncoderTextureWrites === 'function'
+          ) {
+            processor._resourceOps.clearPendingEncoderTextureWrites(processor, clearedEnc);
+          }
         }
       } else if (processor.device && typeof processor.device.createCommandEncoder === 'function') {
         const pendingEncoder = processor._pendingEncoder;
         processor._pendingEncoder = null;
         processor._hasPendingUploadCommands = false;
+        processor._hasPendingGpuDetile = false;
+        if (pendingEncoder) {
+          if (
+            processor._stagingHelper &&
+            typeof processor._stagingHelper.clearPendingEncoderTextureWrites === 'function'
+          ) {
+            processor._stagingHelper.clearPendingEncoderTextureWrites(pendingEncoder);
+          }
+          if (
+            processor._resourceOps &&
+            typeof processor._resourceOps.clearPendingEncoderTextureWrites === 'function'
+          ) {
+            processor._resourceOps.clearPendingEncoderTextureWrites(processor, pendingEncoder);
+          }
+          const tpExt =
+            typeof processor._getTexturePacketsExtension === 'function'
+              ? processor._getTexturePacketsExtension()
+              : null;
+          if (tpExt && tpExt._pendingStagedTextures && typeof tpExt._pendingStagedTextures.clear === 'function') {
+            tpExt._pendingStagedTextures.clear();
+          }
+        }
         try {
           const encoder = pendingEncoder || processor.device.createCommandEncoder();
           const ps = processor._presentState;
@@ -2889,6 +2977,13 @@
               processor._endPresentActivePass();
               inOffscreenRenderPass = false;
               processor._encodeCopyTextureOnEncoder(encoder, cmd.copyParams);
+              continue;
+            }
+
+            if (cmd.type === 'copyBufferToTexture' && typeof cmd.run === 'function') {
+              processor._endPresentActivePass();
+              inOffscreenRenderPass = false;
+              cmd.run(passControl);
               continue;
             }
 
@@ -2977,6 +3072,7 @@
               switch (cmd.type) {
                 case 'setPipeline': {
                   ps.activePipelineId = cmd.pipelineId;
+                  ps.activePipelineMeta = processor._pipelineMeta.get(cmd.pipelineId) || null;
                   ps.specializedActiveKey = null;
                   const pipeline = processor.pipelines.get(cmd.pipelineId) || cmd.pipeline || null;
                   if (pipeline) {
