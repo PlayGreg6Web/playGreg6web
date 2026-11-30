@@ -10,6 +10,7 @@ use super::ir_helpers::is_safe_wgsl_f32_literal;
 use super::simplify::{Rewrite, RewriteKind};
 use super::type_infer::value_shape;
 
+#[inline]
 pub(super) fn fold_literal_bitcast(lit: Literal, target_kind: ScalarKind) -> Option<Literal> {
     match (lit, target_kind) {
         (Literal::U32(u), ScalarKind::Sint) => Some(Literal::I32(u as i32)),
@@ -37,6 +38,7 @@ pub(super) fn fold_literal_bitcast(lit: Literal, target_kind: ScalarKind) -> Opt
 /// * Finite `f32 -> u32/i32`: strictly when finite and within exact representable integer range
 ///   (`0.0..=4294967040.0` for `u32`, `-2147483648.0..=2147483520.0` for `i32`); NEVER folds
 ///   `NaN`, `±Inf`, negative-to-`u32`, or out-of-range floats.
+#[inline]
 pub(super) fn fold_literal_as_convert(
     lit: Literal,
     target_kind: ScalarKind,
@@ -425,6 +427,21 @@ pub(super) fn simplify_math_expr(
         }
     }
 
+    // Fast-exit before type-shape dispatch for math ops without algebraic/idempotent rules.
+    if !matches!(
+        fun,
+        MathFunction::Abs
+            | MathFunction::Saturate
+            | MathFunction::Floor
+            | MathFunction::Ceil
+            | MathFunction::Trunc
+            | MathFunction::Min
+            | MathFunction::Max
+            | MathFunction::Clamp
+    ) {
+        return None;
+    }
+
     let res_ty = result_ty?;
     let (res_vec, res_scalar) = value_shape(res_ty)?;
 
@@ -567,5 +584,166 @@ pub(super) fn simplify_math_expr(
         }
 
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_bitcast_and_as_convert_edge_cases() {
+        // NaN, +/-Inf, -0.0, and subnormals must NEVER fold to f32 literals via bitcast.
+        assert_eq!(
+            fold_literal_bitcast(Literal::U32(0x7fc0_0000), ScalarKind::Float),
+            None
+        );
+        assert_eq!(
+            fold_literal_bitcast(Literal::U32(0x7f80_0000), ScalarKind::Float),
+            None
+        );
+        assert_eq!(
+            fold_literal_bitcast(Literal::U32(0x8000_0000), ScalarKind::Float),
+            None
+        );
+        assert_eq!(
+            fold_literal_bitcast(Literal::U32(0x0000_0001), ScalarKind::Float),
+            None
+        );
+        assert_eq!(
+            fold_literal_bitcast(Literal::U32(0x0000_0000), ScalarKind::Float),
+            Some(Literal::F32(0.0))
+        );
+        assert_eq!(
+            fold_literal_bitcast(Literal::F32(-0.0), ScalarKind::Uint),
+            Some(Literal::U32(0x8000_0000))
+        );
+
+        // `i32::MIN` and float->int exact range boundaries.
+        assert_eq!(
+            fold_literal_as_convert(Literal::I32(i32::MIN), ScalarKind::Uint, 4),
+            Some(Literal::U32(0x8000_0000))
+        );
+        assert_eq!(
+            fold_literal_as_convert(Literal::F32(-2147483648.0), ScalarKind::Sint, 4),
+            Some(Literal::I32(i32::MIN))
+        );
+        assert_eq!(
+            fold_literal_as_convert(Literal::F32(2147483648.0), ScalarKind::Sint, 4),
+            None
+        );
+        assert_eq!(
+            fold_literal_as_convert(Literal::F32(-1.0), ScalarKind::Uint, 4),
+            None
+        );
+        assert_eq!(
+            fold_literal_as_convert(Literal::F32(f32::NAN), ScalarKind::Sint, 4),
+            None
+        );
+        assert_eq!(
+            fold_literal_as_convert(Literal::F32(f32::INFINITY), ScalarKind::Uint, 4),
+            None
+        );
+    }
+
+    #[test]
+    fn literal_math_edge_cases_nan_neg_zero_int_min_and_bit_ops() {
+        // Signed `i32::MIN`: `abs(i32::MIN)` wraps to `i32::MIN` per WGSL spec.
+        assert_eq!(
+            fold_literal_math(MathFunction::Abs, Literal::I32(i32::MIN), None, None, None),
+            Some(Literal::I32(i32::MIN))
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::FirstLeadingBit,
+                Literal::I32(i32::MIN),
+                None,
+                None,
+                None
+            ),
+            Some(Literal::I32(30))
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::FirstLeadingBit,
+                Literal::I32(-1),
+                None,
+                None,
+                None
+            ),
+            Some(Literal::I32(-1))
+        );
+
+        // Float `-0.0` and `NaN` guards: `abs(-0.0)` -> `+0.0`, all others reject `-0.0`/`NaN`.
+        assert_eq!(
+            fold_literal_math(MathFunction::Abs, Literal::F32(-0.0), None, None, None),
+            Some(Literal::F32(0.0))
+        );
+        assert_eq!(
+            fold_literal_math(MathFunction::Floor, Literal::F32(-0.0), None, None, None),
+            None
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::Min,
+                Literal::F32(f32::NAN),
+                Some(Literal::F32(1.0)),
+                None,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::Clamp,
+                Literal::U32(5),
+                Some(Literal::U32(10)),
+                Some(Literal::U32(2)),
+                None
+            ),
+            None
+        );
+
+        // `extractBits`/`insertBits` boundary checks (`offset + count <= 32` only).
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::ExtractBits,
+                Literal::I32(0x0000_00F0),
+                Some(Literal::U32(4)),
+                Some(Literal::U32(4)),
+                None
+            ),
+            Some(Literal::I32(-1))
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::ExtractBits,
+                Literal::U32(0xDEAD_BEEF),
+                Some(Literal::U32(20)),
+                Some(Literal::U32(13)),
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::InsertBits,
+                Literal::U32(0xFFFF_0000),
+                Some(Literal::U32(0x1234)),
+                Some(Literal::U32(0)),
+                Some(Literal::U32(16))
+            ),
+            Some(Literal::U32(0xFFFF_1234))
+        );
+        assert_eq!(
+            fold_literal_math(
+                MathFunction::InsertBits,
+                Literal::U32(0),
+                Some(Literal::U32(1)),
+                Some(Literal::U32(31)),
+                Some(Literal::U32(2))
+            ),
+            None
+        );
     }
 }

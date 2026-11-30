@@ -290,20 +290,41 @@ impl CompatAudit {
         }
     }
 
+    /// Returns `true` if an issue with the given `(severity, kind)` has already been recorded.
+    #[inline]
+    pub(super) fn has_issue_kind(&self, severity: CompatSeverity, kind: CompatIssueKind) -> bool {
+        self.issues
+            .iter()
+            .any(|existing| existing.severity == severity && existing.kind == kind)
+    }
+
     /// Push a blocker/warning only if no issue of the same `(severity, kind)` exists yet.
     pub(super) fn push_once_per_kind(&mut self, issue: CompatIssue) {
-        if !self
-            .issues
-            .iter()
-            .any(|existing| existing.severity == issue.severity && existing.kind == issue.kind)
-        {
+        if !self.has_issue_kind(issue.severity, issue.kind) {
             self.issues.push(issue);
+        }
+    }
+
+    /// Lazily construct and push a blocker/warning only if no issue of `(severity, kind)` exists
+    /// yet, avoiding wasted `format!` allocations for duplicate findings.
+    #[inline]
+    pub(super) fn push_once_per_kind_with(
+        &mut self,
+        severity: CompatSeverity,
+        kind: CompatIssueKind,
+        make_issue: impl FnOnce() -> CompatIssue,
+    ) {
+        if !self.has_issue_kind(severity, kind) {
+            self.issues.push(make_issue());
         }
     }
 
     /// Sort recorded issues into canonical deterministic order:
     /// severity (`Blocker` -> `Warning` -> `Rewritten`), then `kind`, `message`, and `hint`.
     pub fn sort_deterministic(&mut self) {
+        if self.issues.len() <= 1 {
+            return;
+        }
         self.issues.sort_by(|a, b| {
             severity_rank(a.severity)
                 .cmp(&severity_rank(b.severity))
@@ -483,10 +504,68 @@ impl Default for WebGpuLimits {
     }
 }
 
-pub(super) fn severity_rank(severity: CompatSeverity) -> u8 {
+pub(super) const fn severity_rank(severity: CompatSeverity) -> u8 {
     match severity {
         CompatSeverity::Blocker => 0,
         CompatSeverity::Warning => 1,
         CompatSeverity::Rewritten => 2,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compat_audit_lazy_once_per_kind_and_merge_order() {
+        let mut audit = CompatAudit::default();
+        let mut constructed = 0usize;
+        for _ in 0..5 {
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::Float64,
+                || {
+                    constructed += 1;
+                    CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::Float64,
+                        message: "f64".to_string(),
+                        hint: None,
+                    }
+                },
+            );
+        }
+        assert_eq!(constructed, 1, "lazy constructor must only fire once per kind");
+        assert_eq!(audit.blocker_count(), 1);
+
+        let mut other = CompatAudit {
+            rewritten_instructions: 3,
+            ..CompatAudit::default()
+        };
+        other.push_unique(CompatIssue {
+            severity: CompatSeverity::Rewritten,
+            kind: CompatIssueKind::FloatControlsStripped,
+            message: "stripped".to_string(),
+            hint: None,
+        });
+        other.push_once_per_kind(CompatIssue {
+            severity: CompatSeverity::Warning,
+            kind: CompatIssueKind::StorageBufferLimitExceeded,
+            message: "storage".to_string(),
+            hint: None,
+        });
+        other.push_once_per_kind(CompatIssue {
+            severity: CompatSeverity::Blocker,
+            kind: CompatIssueKind::Float64,
+            message: "duplicate f64".to_string(),
+            hint: None,
+        });
+
+        audit.merge(other);
+        assert_eq!(audit.rewritten_instructions, 3);
+        assert_eq!(audit.issues.len(), 3);
+        assert_eq!(audit.issues[0].severity, CompatSeverity::Blocker);
+        assert_eq!(audit.issues[1].severity, CompatSeverity::Warning);
+        assert_eq!(audit.issues[2].severity, CompatSeverity::Rewritten);
     }
 }

@@ -2,18 +2,156 @@
 //! immutable read-only global loads (`#2164`, `#2178`).
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::hash::{BuildHasherDefault, Hash, Hasher};
 
 use naga::{
     BinaryOperator, Block, Constant, Expression, Function, GlobalVariable, Handle, Literal,
     LocalVariable, MathFunction, Override, RelationalFunction, ScalarKind, Statement,
-    SwizzleComponent, Type, TypeInner, UnaryOperator, VectorSize,
+    SwizzleComponent, Type, UnaryOperator, VectorSize,
 };
 
 use super::ir_helpers::{
     is_immutable_readonly_global, remap_block_exprs, remap_expr_children, resolve_remap,
 };
-use super::type_infer::{infer_all_expr_types, value_shape};
+use super::type_infer::{CompactExprType, infer_all_compact_expr_types};
 use super::{IrOptStats, ModuleContext};
+
+/// Fast, deterministic non-cryptographic hasher for internal CSE tables (never exposed in
+/// iteration order; avoids SipHash + `RandomState` seeding overhead across 30k+ shaders).
+#[derive(Default)]
+struct FastCseHasher(u64);
+
+impl FastCseHasher {
+    const K: u64 = 0x517cc1b727220a95;
+
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FastCseHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for chunk in &mut chunks {
+            self.mix(u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (shift, &b) in rem.iter().enumerate() {
+                tail |= u64::from(b) << (shift * 8);
+            }
+            self.mix(tail);
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.mix(u64::from(i));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.mix(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.mix(i as u64);
+    }
+}
+
+type FastCseMap<K, V> = HashMap<K, V, BuildHasherDefault<FastCseHasher>>;
+
+/// Stack-inline small buffer (up to `N` elements) with exact `Vec` fallback for larger payloads.
+/// Avoids heap allocations for `vec2`/`vec3`/`vec4`/`mat4` `Compose` and typical read-only
+/// pointer chains (<= 4 steps).
+#[derive(Debug, Clone)]
+enum SmallBuf<T: Copy, const N: usize> {
+    Inline { len: u8, buf: [T; N] },
+    Heap(Vec<T>),
+}
+
+impl<T: Copy, const N: usize> SmallBuf<T, N> {
+    #[inline]
+    fn new(sentinel: T) -> Self {
+        Self::Inline {
+            len: 0,
+            buf: [sentinel; N],
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Inline { len, buf } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, value: T) {
+        match self {
+            Self::Inline { len, buf } => {
+                let idx = usize::from(*len);
+                if idx < N {
+                    buf[idx] = value;
+                    *len += 1;
+                } else {
+                    let mut v = Vec::with_capacity(N * 2);
+                    v.extend_from_slice(&buf[..]);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    fn reverse(&mut self) {
+        match self {
+            Self::Inline { len, buf } => buf[..usize::from(*len)].reverse(),
+            Self::Heap(v) => v.reverse(),
+        }
+    }
+}
+
+impl<T: Copy + PartialEq, const N: usize> PartialEq for SmallBuf<T, N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<T: Copy + Eq, const N: usize> Eq for SmallBuf<T, N> {}
+
+impl<T: Copy + Hash, const N: usize> Hash for SmallBuf<T, N> {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
 
 /// Canonical operand identity for CSE keys: merges duplicate pre-emitted handles (`Literal`,
 /// `Constant`, `Override`, `ZeroValue`, `FunctionArgument`, `GlobalVariable`, `LocalVariable`)
@@ -69,7 +207,7 @@ enum CseKey {
     },
     Compose {
         ty: Handle<Type>,
-        components: Vec<CseOperand>,
+        components: SmallBuf<CseOperand, 4>,
     },
     Unary {
         op: UnaryOperator,
@@ -105,10 +243,11 @@ enum CseKey {
     /// along a canonical pure pointer chain (`GlobalVariable` + `AccessIndex`/`Access` steps).
     ReadOnlyLoad {
         global: Handle<GlobalVariable>,
-        steps: Vec<PtrStep>,
+        steps: SmallBuf<PtrStep, 4>,
     },
 }
 
+#[inline]
 fn canonicalize_cse_operand(func: &Function, h: Handle<Expression>) -> CseOperand {
     match func.expressions[h] {
         Expression::Literal(lit) => match lit {
@@ -137,20 +276,20 @@ fn canonicalize_cse_operand(func: &Function, h: Handle<Expression>) -> CseOperan
 
 /// Returns `true` iff `(left op right) == (right op left)` is provably bit-exact and type-preserving
 /// (strictly matching integer or boolean scalar/vector operands; never floats or matrices).
+#[inline]
 fn is_safe_commutative_cse_op(
     op: BinaryOperator,
     left: Handle<Expression>,
     right: Handle<Expression>,
-    resolved: &[Option<TypeInner>],
+    resolved: &[Option<CompactExprType>],
 ) -> bool {
-    let (Some(lt), Some(rt)) = (resolved[left.index()].as_ref(), resolved[right.index()].as_ref())
-    else {
+    let (Some(lt), Some(rt)) = (resolved[left.index()], resolved[right.index()]) else {
         return false;
     };
     if lt != rt {
         return false;
     }
-    let Some((_, scalar)) = value_shape(lt) else {
+    let Some((_, scalar)) = lt.value_shape() else {
         return false;
     };
     match op {
@@ -178,10 +317,10 @@ fn canonicalize_readonly_ptr_chain(
     func: &Function,
     ptr: Handle<Expression>,
     remap: &[Handle<Expression>],
-) -> Option<(Handle<GlobalVariable>, Vec<PtrStep>)> {
+) -> Option<(Handle<GlobalVariable>, SmallBuf<PtrStep, 4>)> {
     const MAX_CHAIN_DEPTH: usize = 64;
     let mut cur = resolve_remap(remap, ptr);
-    let mut steps: Vec<PtrStep> = Vec::new();
+    let mut steps = SmallBuf::new(PtrStep::Index(0));
     for _ in 0..MAX_CHAIN_DEPTH {
         match func.expressions[cur] {
             Expression::GlobalVariable(g) => {
@@ -214,7 +353,7 @@ fn build_cse_key(
     ctx: &ModuleContext<'_>,
     h: Handle<Expression>,
     func: &Function,
-    resolved: &[Option<TypeInner>],
+    resolved: &[Option<CompactExprType>],
     remap: &[Handle<Expression>],
 ) -> Option<CseKey> {
     let op_of = |c: Handle<Expression>| canonicalize_cse_operand(func, resolve_remap(remap, c));
@@ -222,9 +361,8 @@ fn build_cse_key(
         // Value-typed `Access`/`AccessIndex` only — never CSE pointer / `ValuePointer` accesses,
         // because baking a `ValuePointer` (e.g. `&vec.x`) into a WGSL `let` is illegal in WGSL.
         Expression::Access { base, index } => {
-            match resolved[h.index()].as_ref()? {
-                TypeInner::Pointer { .. } | TypeInner::ValuePointer { .. } => return None,
-                _ => {}
+            if resolved[h.index()]?.is_pointer() {
+                return None;
             }
             Some(CseKey::Access {
                 base: op_of(*base),
@@ -232,9 +370,8 @@ fn build_cse_key(
             })
         }
         Expression::AccessIndex { base, index } => {
-            match resolved[h.index()].as_ref()? {
-                TypeInner::Pointer { .. } | TypeInner::ValuePointer { .. } => return None,
-                _ => {}
+            if resolved[h.index()]?.is_pointer() {
+                return None;
             }
             Some(CseKey::AccessIndex {
                 base: op_of(*base),
@@ -267,10 +404,21 @@ fn build_cse_key(
                 pattern: norm_pattern,
             })
         }
-        Expression::Compose { ty, components } => Some(CseKey::Compose {
-            ty: *ty,
-            components: components.iter().map(|&c| op_of(c)).collect(),
-        }),
+        Expression::Compose { ty, components } => {
+            let buf = if components.len() <= 4 {
+                let mut b = SmallBuf::new(CseOperand::LitBool(false));
+                for &c in components {
+                    b.push(op_of(c));
+                }
+                b
+            } else {
+                SmallBuf::Heap(components.iter().map(|&c| op_of(c)).collect())
+            };
+            Some(CseKey::Compose {
+                ty: *ty,
+                components: buf,
+            })
+        }
         Expression::Unary { op, expr } => Some(CseKey::Unary {
             op: *op,
             expr: op_of(*expr),
@@ -280,7 +428,7 @@ fn build_cse_key(
             let rr = resolve_remap(remap, *right);
             let lop = canonicalize_cse_operand(func, rl);
             let rop = canonicalize_cse_operand(func, rr);
-            let (a, b) = if is_safe_commutative_cse_op(*op, rl, rr, resolved) && rop < lop {
+            let (a, b) = if rop < lop && is_safe_commutative_cse_op(*op, rl, rr, resolved) {
                 (rop, lop)
             } else {
                 (lop, rop)
@@ -339,18 +487,21 @@ fn build_cse_key(
 struct CseContext<'a> {
     ctx: &'a ModuleContext<'a>,
     func: &'a Function,
-    resolved: &'a [Option<TypeInner>],
-    table: HashMap<CseKey, Handle<Expression>>,
+    resolved: &'a [Option<CompactExprType>],
+    table: FastCseMap<CseKey, Handle<Expression>>,
     undo_stack: Vec<CseKey>,
+    scope_depth: usize,
     remap: Vec<Handle<Expression>>,
-    cse_dropped: Vec<Handle<Expression>>,
+    any_cse_dropped: bool,
     readonly_loads_dropped: Vec<Handle<Expression>>,
 }
 
 impl CseContext<'_> {
     fn walk_scoped(&mut self, block: &Block, stats: &mut IrOptStats) {
         let mark = self.undo_stack.len();
+        self.scope_depth += 1;
         walk_cse_block(block, self, stats);
+        self.scope_depth -= 1;
         while self.undo_stack.len() > mark {
             if let Some(key) = self.undo_stack.pop() {
                 self.table.remove(&key);
@@ -367,20 +518,27 @@ fn walk_cse_block(block: &Block, cctx: &mut CseContext<'_>, stats: &mut IrOptSta
                     if let Some(key) =
                         build_cse_key(cctx.ctx, h, cctx.func, cctx.resolved, &cctx.remap)
                     {
-                        if let Some(&canon) = cctx.table.get(&key) {
-                            if canon != h && canon.index() < h.index() {
-                                cctx.remap[h.index()] = canon;
-                                if matches!(key, CseKey::ReadOnlyLoad { .. }) {
-                                    cctx.readonly_loads_dropped.push(h);
-                                    stats.readonly_loads_cse += 1;
-                                } else {
-                                    cctx.cse_dropped.push(h);
-                                    stats.cse_eliminated += 1;
+                        let is_readonly_load = matches!(key, CseKey::ReadOnlyLoad { .. });
+                        match cctx.table.entry(key) {
+                            Entry::Occupied(occ) => {
+                                let canon = *occ.get();
+                                if canon != h && canon.index() < h.index() {
+                                    cctx.remap[h.index()] = canon;
+                                    if is_readonly_load {
+                                        cctx.readonly_loads_dropped.push(h);
+                                        stats.readonly_loads_cse += 1;
+                                    } else {
+                                        cctx.any_cse_dropped = true;
+                                        stats.cse_eliminated += 1;
+                                    }
                                 }
                             }
-                        } else {
-                            cctx.table.insert(key.clone(), h);
-                            cctx.undo_stack.push(key);
+                            Entry::Vacant(vac) => {
+                                if cctx.scope_depth > 0 {
+                                    cctx.undo_stack.push(vac.key().clone());
+                                }
+                                vac.insert(h);
+                            }
                         }
                     }
                 }
@@ -418,50 +576,212 @@ pub(super) fn eliminate_common_subexpressions(
         return;
     }
 
-    let resolved = infer_all_expr_types(ctx, func);
-    let handles: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
+    let resolved = infer_all_compact_expr_types(ctx, func);
+    let remap_init: Vec<Handle<Expression>> = func.expressions.iter().map(|(h, _)| h).collect();
 
-    let (remap, cse_dropped, readonly_loads_dropped) = {
+    let (mut remap, any_cse_dropped, readonly_loads_dropped) = {
         let mut cctx = CseContext {
             ctx,
             func,
             resolved: &resolved,
-            table: HashMap::new(),
+            table: FastCseMap::with_capacity_and_hasher(n / 2, BuildHasherDefault::default()),
             undo_stack: Vec::new(),
-            remap: handles.clone(),
-            cse_dropped: Vec::new(),
+            scope_depth: 0,
+            remap: remap_init,
+            any_cse_dropped: false,
             readonly_loads_dropped: Vec::new(),
         };
         walk_cse_block(&func.body, &mut cctx, stats);
-        (cctx.remap, cctx.cse_dropped, cctx.readonly_loads_dropped)
+        (
+            cctx.remap,
+            cctx.any_cse_dropped,
+            cctx.readonly_loads_dropped,
+        )
     };
 
-    if cse_dropped.is_empty() && readonly_loads_dropped.is_empty() {
+    if !any_cse_dropped && readonly_loads_dropped.is_empty() {
         return;
     }
 
-    let flat_remap: Vec<Handle<Expression>> = handles
-        .iter()
-        .map(|&h| resolve_remap(&remap, h))
-        .collect();
+    // Flatten remap chains in place in O(n): every remapped handle strictly points to a smaller
+    // index (`canon.index() < h.index()`), so one ascending pass resolves all transitive chains.
+    for i in 0..remap.len() {
+        let target = remap[i];
+        let root = remap[target.index()];
+        remap[i] = root;
+    }
 
     for (_, expr) in func.expressions.iter_mut() {
-        remap_expr_children(expr, |c| flat_remap[c.index()]);
+        remap_expr_children(expr, |c| remap[c.index()]);
     }
-    remap_block_exprs(&mut func.body, false, &|h| flat_remap[h.index()]);
+    remap_block_exprs(&mut func.body, false, &|h| remap[h.index()]);
     for (_, local) in func.local_variables.iter_mut() {
         if let Some(ref mut init_h) = local.init {
-            *init_h = flat_remap[init_h.index()];
+            *init_h = remap[init_h.index()];
         }
     }
-    for h in cse_dropped {
-        func.named_expressions.shift_remove(&h);
+    // Single O(m) order-preserving pass instead of O(m * k) repeated `shift_remove`.
+    if !func.named_expressions.is_empty() {
+        func.named_expressions.retain(|h, _| remap[h.index()] == *h);
     }
     // Neutralize deduplicated read-only `Load` handles so `collect_live_expressions` and
     // `compact_live_expressions_and_emits` drop both the duplicate `Load` and its dead pointer
     // chain cleanly from `Statement::Emit` and the expression arena.
     for h in readonly_loads_dropped {
         func.expressions[h] = Expression::Literal(Literal::Bool(false));
-        func.named_expressions.shift_remove(&h);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ir_opt::optimize_module;
+    use naga::valid::{Capabilities, ValidationFlags, Validator};
+
+    fn parse_opt_and_emit(wgsl: &str) -> (naga::Module, crate::ir_opt::IrOptStats, String) {
+        let mut module = naga::front::wgsl::parse_str(wgsl).expect("valid WGSL input");
+        let stats = optimize_module(&mut module);
+        let info = Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&module)
+            .expect("optimized module must pass Naga validation");
+        let out_wgsl = naga::back::wgsl::write_string(
+            &module,
+            &info,
+            naga::back::wgsl::WriterFlags::empty(),
+        )
+        .expect("WGSL emission must succeed");
+        // Verify WGSL round-trip parse + validate.
+        let reparsed = naga::front::wgsl::parse_str(&out_wgsl).expect("reparse WGSL");
+        Validator::new(ValidationFlags::all(), Capabilities::all())
+            .validate(&reparsed)
+            .expect("reparsed WGSL must pass Naga validation");
+        (module, stats, out_wgsl)
+    }
+
+    #[test]
+    fn cse_respects_float_signed_zero_nan_and_int_commutativity() {
+        let wgsl = r#"
+@group(0) @binding(0) var<storage, read> inp: array<f32>;
+@group(0) @binding(1) var<storage, read> in_i: array<i32>;
+@group(0) @binding(2) var<storage, read_write> out_f: array<f32>;
+@group(0) @binding(3) var<storage, read_write> out_i: array<i32>;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let a = inp[gid.x];
+    let b = inp[gid.x + 1u];
+    // Non-commutative float addition (`a + b` vs `b + a`) and `-0.0` vs `+0.0` must stay distinct.
+    let f_ab = a + b;
+    let f_ba = b + a;
+    let f_neg0 = a + (-0.0);
+    let f_pos0 = a + 0.0;
+    out_f[0] = f_ab + f_ba + f_neg0 + f_pos0;
+
+    // Commutative integer addition (`x + y` == `y + x`) and `i32::MIN` handling.
+    let x = in_i[gid.x];
+    let y = in_i[gid.x + 1u];
+    let i_xy = x + y;
+    let i_yx = y + x;
+    let min_v = -2147483647 - 1;
+    let d1 = min_v / (x | 1);
+    let d2 = (x | 1) / min_v;
+    out_i[0] = i_xy + i_yx + d1 + d2;
+}
+"#;
+        let (_, stats, wgsl1) = parse_opt_and_emit(wgsl);
+        let (_, stats2, wgsl2) = parse_opt_and_emit(wgsl);
+        assert_eq!(stats, stats2, "CSE must be 100% deterministic");
+        assert_eq!(wgsl1, wgsl2, "emitted WGSL must be byte-identical");
+        assert!(
+            stats.cse_eliminated >= 1,
+            "commutative integer add should CSE: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn cse_does_not_coalesce_mutable_loads_across_stores_or_barriers() {
+        let wgsl = r#"
+@group(0) @binding(0) var<uniform> ubuf: vec4<u32>;
+@group(0) @binding(1) var<storage, read_write> rw: array<u32>;
+var<workgroup> wg: array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn main(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let idx = lid.x;
+    let u0 = ubuf.x;
+    let m0 = rw[idx];
+    let w0 = wg[idx];
+    rw[idx] = m0 + 1u;
+    wg[idx] = w0 + 2u;
+    workgroupBarrier();
+    let u1 = ubuf.x;
+    let m1 = rw[idx];
+    let w1 = wg[idx];
+    rw[idx] = u0 + u1 + m1 + w1;
+}
+"#;
+        let (module, stats, _) = parse_opt_and_emit(wgsl);
+        // Immutable uniform load IS deduplicated, while mutable rw/wg loads after store+barrier
+        // MUST remain distinct loads!
+        assert!(
+            stats.readonly_loads_cse >= 1,
+            "uniform load should CSE across barrier: {stats:?}"
+        );
+        let load_count = module.entry_points[0]
+            .function
+            .expressions
+            .iter()
+            .filter(|(_, e)| matches!(e, naga::Expression::Load { .. }))
+            .count();
+        // 1 uniform load (ubuf.x) + 2 rw loads (m0, m1) + 2 wg loads (w0, w1) = 5 loads.
+        assert_eq!(
+            load_count, 5,
+            "mutable rw/wg loads across store and barrier must NOT be CSEd"
+        );
+    }
+
+    #[test]
+    fn cse_divergent_cfg_scopes_and_large_compose_and_deep_readonly_chain() {
+        let wgsl = r#"
+struct Big {
+    a: u32, b: u32, c: u32, d: u32, e: u32, f: u32,
+}
+struct L4 { v: vec4<u32> }
+struct L3 { arr: array<L4, 2> }
+struct L2 { arr: array<L3, 2> }
+struct L1 { arr: array<L2, 2> }
+struct L0 { arr: array<L1, 2> }
+
+@group(0) @binding(0) var<uniform> deep: L0;
+@group(0) @binding(1) var<storage, read_write> out_buf: array<u32>;
+
+@compute @workgroup_size(1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let base = gid.x * 3u + 7u;
+    var acc: u32 = 0u;
+    if (gid.x > 0u) {
+        let inner = gid.x * 3u + 7u;
+        let branch_only = gid.x * 11u;
+        acc = acc + inner + branch_only;
+    } else {
+        let sibling_only = gid.x * 11u;
+        acc = acc + sibling_only;
+    }
+    let after_branch = gid.x * 11u;
+    let b1 = Big(base, 1u, 2u, 3u, 4u, 5u);
+    let b2 = Big(base, 1u, 2u, 3u, 4u, 5u);
+    let d1 = deep.arr[0].arr[0].arr[0].arr[0].v.x;
+    let d2 = deep.arr[0].arr[0].arr[0].arr[0].v.x;
+    out_buf[0] = acc + after_branch + b1.f + b2.f + d1 + d2;
+}
+"#;
+        let (_, stats, _) = parse_opt_and_emit(wgsl);
+        assert!(
+            stats.cse_eliminated >= 2,
+            "dominating outer expr + >4-component Big struct Compose should CSE: {stats:?}"
+        );
+        assert!(
+            stats.readonly_loads_cse >= 1,
+            ">4-step readonly chain should CSE: {stats:?}"
+        );
     }
 }

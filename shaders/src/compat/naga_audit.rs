@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use super::types::{
     CompatAudit, CompatIssue, CompatIssueKind, CompatSeverity, WebGpuLimits,
@@ -31,11 +31,9 @@ pub fn audit_naga_module_with_limits(
     let mut audit = CompatAudit::default();
 
     // 1. Entry points: stages and compute workgroup limits.
-    let mut has_compute_entry_point = false;
     for ep in &module.entry_points {
         match ep.stage {
             naga::ShaderStage::Compute => {
-                has_compute_entry_point = true;
                 if ep.workgroup_size_overrides.is_some() {
                     audit.push_unique(CompatIssue {
                         severity: CompatSeverity::Warning,
@@ -56,96 +54,135 @@ pub fn audit_naga_module_with_limits(
                 }
             }
             naga::ShaderStage::Task | naga::ShaderStage::Mesh => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::MeshShader,
-                    message: format!(
-                        "entry point '{}' uses non-WebGPU stage {:?}",
-                        ep.name, ep.stage
-                    ),
-                    hint: Some(
-                        "WebGPU baseline lacks mesh/task stages; lower upstream with --mesh-compute"
-                            .to_string(),
-                    ),
-                });
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::MeshShader,
+                    || CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::MeshShader,
+                        message: format!(
+                            "entry point '{}' uses non-WebGPU stage {:?}",
+                            ep.name, ep.stage
+                        ),
+                        hint: Some(
+                            "WebGPU baseline lacks mesh/task stages; lower upstream with --mesh-compute"
+                                .to_string(),
+                        ),
+                    },
+                );
             }
             naga::ShaderStage::RayGeneration
             | naga::ShaderStage::Miss
             | naga::ShaderStage::AnyHit
             | naga::ShaderStage::ClosestHit => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::RayTracing,
-                    message: format!(
-                        "entry point '{}' uses non-WebGPU ray tracing stage {:?}",
-                        ep.name, ep.stage
-                    ),
-                    hint: Some(
-                        "WebGPU baseline does not support hardware ray tracing stages".to_string(),
-                    ),
-                });
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::RayTracing,
+                    || CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::RayTracing,
+                        message: format!(
+                            "entry point '{}' uses non-WebGPU ray tracing stage {:?}",
+                            ep.name, ep.stage
+                        ),
+                        hint: Some(
+                            "WebGPU baseline does not support hardware ray tracing stages"
+                                .to_string(),
+                        ),
+                    },
+                );
             }
             naga::ShaderStage::Vertex | naga::ShaderStage::Fragment => {}
         }
 
         if ep.task_payload.is_some() {
-            audit.push_once_per_kind(CompatIssue {
-                severity: CompatSeverity::Blocker,
-                kind: CompatIssueKind::MeshShader,
-                message: format!("entry point '{}' uses a mesh/task payload", ep.name),
-                hint: Some("lower mesh/task shaders upstream with --mesh-compute".to_string()),
-            });
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::MeshShader,
+                || CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::MeshShader,
+                    message: format!("entry point '{}' uses a mesh/task payload", ep.name),
+                    hint: Some("lower mesh/task shaders upstream with --mesh-compute".to_string()),
+                },
+            );
         }
         if ep.incoming_ray_payload.is_some() {
-            audit.push_once_per_kind(CompatIssue {
-                severity: CompatSeverity::Blocker,
-                kind: CompatIssueKind::RayTracing,
-                message: format!("entry point '{}' uses an incoming ray payload", ep.name),
-                hint: Some(
-                    "WebGPU baseline does not support hardware ray tracing pipelines".to_string(),
-                ),
-            });
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::RayTracing,
+                || CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::RayTracing,
+                    message: format!("entry point '{}' uses an incoming ray payload", ep.name),
+                    hint: Some(
+                        "WebGPU baseline does not support hardware ray tracing pipelines"
+                            .to_string(),
+                    ),
+                },
+            );
         }
     }
 
     // 2. Global variables: address spaces, bind groups, per-group binding counts, push constants.
     let mut module_counts = StageResourceCounts::default();
-    let mut bindings_per_group: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut low_group_counts = [0usize; 4];
+    let mut high_group_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut has_workgroup_var = false;
 
     for (_, var) in module.global_variables.iter() {
         match var.space {
+            naga::AddressSpace::WorkGroup => {
+                has_workgroup_var = true;
+            }
             naga::AddressSpace::Immediate => {
-                let label = var.name.as_deref().unwrap_or("<unnamed>");
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::PushConstants,
-                    message: format!(
-                        "global variable '{label}' uses push constants / immediate data (AddressSpace::Immediate)"
-                    ),
-                    hint: Some(
-                        "WebGPU baseline lacks push constants; lower root constants to a uniform buffer binding"
-                            .to_string(),
-                    ),
-                });
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::PushConstants,
+                    || {
+                        let label = var.name.as_deref().unwrap_or("<unnamed>");
+                        CompatIssue {
+                            severity: CompatSeverity::Blocker,
+                            kind: CompatIssueKind::PushConstants,
+                            message: format!(
+                                "global variable '{label}' uses push constants / immediate data (AddressSpace::Immediate)"
+                            ),
+                            hint: Some(
+                                "WebGPU baseline lacks push constants; lower root constants to a uniform buffer binding"
+                                    .to_string(),
+                            ),
+                        }
+                    },
+                );
             }
             naga::AddressSpace::TaskPayload => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::MeshShader,
-                    message: "module declares a TaskPayload global variable".to_string(),
-                    hint: Some("lower mesh/task shaders upstream with --mesh-compute".to_string()),
-                });
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::MeshShader,
+                    || CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::MeshShader,
+                        message: "module declares a TaskPayload global variable".to_string(),
+                        hint: Some(
+                            "lower mesh/task shaders upstream with --mesh-compute".to_string(),
+                        ),
+                    },
+                );
             }
             naga::AddressSpace::RayPayload | naga::AddressSpace::IncomingRayPayload => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::RayTracing,
-                    message: format!("module declares a {:?} global variable", var.space),
-                    hint: Some(
-                        "WebGPU baseline does not support hardware ray tracing pipelines"
-                            .to_string(),
-                    ),
-                });
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::RayTracing,
+                    || CompatIssue {
+                        severity: CompatSeverity::Blocker,
+                        kind: CompatIssueKind::RayTracing,
+                        message: format!("module declares a {:?} global variable", var.space),
+                        hint: Some(
+                            "WebGPU baseline does not support hardware ray tracing pipelines"
+                                .to_string(),
+                        ),
+                    },
+                );
             }
             _ => {}
         }
@@ -153,98 +190,179 @@ pub fn audit_naga_module_with_limits(
         tally_global_resource(module, var, &mut module_counts);
 
         if let Some(binding) = &var.binding {
-            let group_count = bindings_per_group.entry(binding.group).or_insert(0);
-            *group_count = group_count.saturating_add(1);
+            if let Some(slot) = low_group_counts.get_mut(binding.group as usize) {
+                *slot = slot.saturating_add(1);
+            } else {
+                let group_count = high_group_counts.entry(binding.group).or_insert(0);
+                *group_count = group_count.saturating_add(1);
+            }
 
             if binding.group >= limits.max_bind_groups {
-                let label = var.name.as_deref().unwrap_or("<unnamed>");
-                audit.push_once_per_kind(CompatIssue {
+                audit.push_once_per_kind_with(
+                    CompatSeverity::Blocker,
+                    CompatIssueKind::BindGroupLimitExceeded,
+                    || {
+                        let label = var.name.as_deref().unwrap_or("<unnamed>");
+                        CompatIssue {
+                            severity: CompatSeverity::Blocker,
+                            kind: CompatIssueKind::BindGroupLimitExceeded,
+                            message: format!(
+                                "resource '{label}' uses @group({}) @binding({}), exceeding WebGPU maxBindGroups ({}; valid groups 0..{})",
+                                binding.group,
+                                binding.binding,
+                                limits.max_bind_groups,
+                                limits.max_bind_groups
+                            ),
+                            hint: Some(format!(
+                                "pack descriptor sets into <= {} bind groups for WebGPU compatibility",
+                                limits.max_bind_groups
+                            )),
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    for (group_idx, &count) in low_group_counts.iter().enumerate() {
+        if count > limits.max_bindings_per_bind_group {
+            let group = group_idx as u32;
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::BindingsPerBindGroupLimitExceeded,
+                || CompatIssue {
                     severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::BindGroupLimitExceeded,
+                    kind: CompatIssueKind::BindingsPerBindGroupLimitExceeded,
                     message: format!(
-                        "resource '{label}' uses @group({}) @binding({}), exceeding WebGPU maxBindGroups ({}; valid groups 0..{})",
-                        binding.group,
-                        binding.binding,
-                        limits.max_bind_groups,
-                        limits.max_bind_groups
+                        "@group({group}) declares {count} bindings, exceeding WebGPU maxBindingsPerBindGroup ({})",
+                        limits.max_bindings_per_bind_group
                     ),
                     hint: Some(format!(
-                        "pack descriptor sets into <= {} bind groups for WebGPU compatibility",
-                        limits.max_bind_groups
+                        "reduce bindings in @group({group}) to <= {}",
+                        limits.max_bindings_per_bind_group
                     )),
-                });
-            }
+                },
+            );
         }
     }
-
-    for (&group, &count) in &bindings_per_group {
+    for (&group, &count) in &high_group_counts {
         if count > limits.max_bindings_per_bind_group {
-            audit.push_once_per_kind(CompatIssue {
-                severity: CompatSeverity::Blocker,
-                kind: CompatIssueKind::BindingsPerBindGroupLimitExceeded,
-                message: format!(
-                    "@group({group}) declares {count} bindings, exceeding WebGPU maxBindingsPerBindGroup ({})",
-                    limits.max_bindings_per_bind_group
-                ),
-                hint: Some(format!(
-                    "reduce bindings in @group({group}) to <= {}",
-                    limits.max_bindings_per_bind_group
-                )),
-            });
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::BindingsPerBindGroupLimitExceeded,
+                || CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::BindingsPerBindGroupLimitExceeded,
+                    message: format!(
+                        "@group({group}) declares {count} bindings, exceeding WebGPU maxBindingsPerBindGroup ({})",
+                        limits.max_bindings_per_bind_group
+                    ),
+                    hint: Some(format!(
+                        "reduce bindings in @group({group}) to <= {}",
+                        limits.max_bindings_per_bind_group
+                    )),
+                },
+            );
         }
     }
 
-    // 2b. Compute workgroup storage budget check (only when compute entry point or workgroup vars exist).
-    let workgroup_storage_bytes = compute_workgroup_storage_bytes(module);
-    if (has_compute_entry_point || workgroup_storage_bytes > 0)
-        && workgroup_storage_bytes > limits.max_compute_workgroup_storage_size
-    {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Blocker,
-            kind: CompatIssueKind::WorkgroupStorageLimitExceeded,
-            message: format!(
-                "module uses {workgroup_storage_bytes} bytes of workgroup storage, exceeding WebGPU maxComputeWorkgroupStorageSize ({})",
-                limits.max_compute_workgroup_storage_size
-            ),
-            hint: Some(format!(
-                "reduce var<workgroup> shared memory usage to <= {} bytes or request a higher device limit",
-                limits.max_compute_workgroup_storage_size
-            )),
-        });
+    // 2b. Compute workgroup storage budget check (only run `naga::proc::Layouter` when at least
+    //     one `var<workgroup>` global exists).
+    if has_workgroup_var {
+        let workgroup_storage_bytes = compute_workgroup_storage_bytes(module);
+        if workgroup_storage_bytes > limits.max_compute_workgroup_storage_size {
+            audit.push_once_per_kind_with(
+                CompatSeverity::Blocker,
+                CompatIssueKind::WorkgroupStorageLimitExceeded,
+                || CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::WorkgroupStorageLimitExceeded,
+                    message: format!(
+                        "module uses {workgroup_storage_bytes} bytes of workgroup storage, exceeding WebGPU maxComputeWorkgroupStorageSize ({})",
+                        limits.max_compute_workgroup_storage_size
+                    ),
+                    hint: Some(format!(
+                        "reduce var<workgroup> shared memory usage to <= {} bytes or request a higher device limit",
+                        limits.max_compute_workgroup_storage_size
+                    )),
+                },
+            );
+        }
     }
 
-    // 3. Per-stage binding counts (falls back to module-wide globals when an entry point
-    //    doesn't directly reference unused globals or when there are 0 entry points).
-    if module.entry_points.is_empty() {
-        check_stage_resource_limits(None, &module_counts, limits, &mut audit);
-    } else {
-        for ep in &module.entry_points {
-            let referenced = collect_referenced_globals(module, &ep.function);
-            let mut stage_counts = StageResourceCounts::default();
-            for handle in referenced {
-                tally_global_resource(module, &module.global_variables[handle], &mut stage_counts);
+    // 3. Per-stage binding counts (falls back to module-wide globals when there are 0 or 1 entry
+    //    points: for a single entry point, every referenced global is a subset of module globals,
+    //    so `stage_counts.elementwise_max(&module_counts) == module_counts`).
+    match module.entry_points.as_slice() {
+        [] => {
+            check_stage_resource_limits(None, &module_counts, limits, &mut audit);
+        }
+        [single_ep] => {
+            check_stage_resource_limits(Some(&single_ep.name), &module_counts, limits, &mut audit);
+        }
+        entry_points => {
+            for ep in entry_points {
+                let referenced = collect_referenced_globals(module, &ep.function);
+                let mut stage_counts = StageResourceCounts::default();
+                for handle in referenced {
+                    tally_global_resource(
+                        module,
+                        &module.global_variables[handle],
+                        &mut stage_counts,
+                    );
+                }
+                check_stage_resource_limits(Some(&ep.name), &stage_counts, limits, &mut audit);
             }
-            // If a synthetic module declares global resource bindings without loading them in
-            // the stub body, also honor the module-wide count so limit audits still catch them.
-            let effective = if module.entry_points.len() == 1 {
-                stage_counts.elementwise_max(&module_counts)
-            } else {
-                stage_counts
-            };
-            check_stage_resource_limits(Some(&ep.name), &effective, limits, &mut audit);
         }
     }
 
     // 4. Module types: 64-bit scalars, binding arrays, ray-tracing types.
+    let mut seen_f64 = false;
+    let mut seen_i64 = false;
+    let mut seen_binding_array = false;
+    let mut seen_ray_tracing =
+        audit.has_issue_kind(CompatSeverity::Blocker, CompatIssueKind::RayTracing);
+
     for (_, ty) in module.types.iter() {
         match &ty.inner {
             naga::TypeInner::Scalar(scalar)
             | naga::TypeInner::Vector { scalar, .. }
             | naga::TypeInner::Matrix { scalar, .. }
             | naga::TypeInner::Atomic(scalar) => {
-                audit_naga_scalar(*scalar, &mut audit);
+                if scalar.width == 8 {
+                    match scalar.kind {
+                        naga::ScalarKind::Float if !seen_f64 => {
+                            seen_f64 = true;
+                            audit.push_once_per_kind(CompatIssue {
+                                severity: CompatSeverity::Blocker,
+                                kind: CompatIssueKind::Float64,
+                                message: "Naga module contains 64-bit float (f64) types"
+                                    .to_string(),
+                                hint: Some(
+                                    "WebGPU baseline does not support f64; lower double precision to f32"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        naga::ScalarKind::Sint | naga::ScalarKind::Uint if !seen_i64 => {
+                            seen_i64 = true;
+                            audit.push_once_per_kind(CompatIssue {
+                                severity: CompatSeverity::Blocker,
+                                kind: CompatIssueKind::Int64,
+                                message: "Naga module contains 64-bit integer (i64/u64) types"
+                                    .to_string(),
+                                hint: Some(
+                                    "WebGPU baseline WGSL lacks i64/u64; split 64-bit integers into vec2<u32>"
+                                        .to_string(),
+                                ),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
             }
-            naga::TypeInner::BindingArray { .. } => {
+            naga::TypeInner::BindingArray { .. } if !seen_binding_array => {
+                seen_binding_array = true;
                 audit.push_once_per_kind(CompatIssue {
                     severity: CompatSeverity::Blocker,
                     kind: CompatIssueKind::BindlessDescriptorIndexing,
@@ -256,7 +374,10 @@ pub fn audit_naga_module_with_limits(
                     ),
                 });
             }
-            naga::TypeInner::AccelerationStructure { .. } | naga::TypeInner::RayQuery { .. } => {
+            naga::TypeInner::AccelerationStructure { .. } | naga::TypeInner::RayQuery { .. }
+                if !seen_ray_tracing =>
+            {
+                seen_ray_tracing = true;
                 audit.push_once_per_kind(CompatIssue {
                     severity: CompatSeverity::Blocker,
                     kind: CompatIssueKind::RayTracing,
@@ -328,6 +449,13 @@ pub(super) fn tally_global_resource(
 }
 
 pub(super) fn compute_workgroup_storage_bytes(module: &naga::Module) -> u32 {
+    if !module
+        .global_variables
+        .iter()
+        .any(|(_, var)| var.space == naga::AddressSpace::WorkGroup)
+    {
+        return 0;
+    }
     let mut layouter = naga::proc::Layouter::default();
     if layouter.update(module.to_ctx()).is_err() {
         return 0;
@@ -350,113 +478,114 @@ pub(super) fn check_stage_resource_limits(
     limits: &WebGpuLimits,
     audit: &mut CompatAudit,
 ) {
+    let storage_over = counts.storage_buffers > limits.max_storage_buffers_per_shader_stage;
+    let uniform_over = counts.uniform_buffers > limits.max_uniform_buffers_per_shader_stage;
+    let sampled_over = counts.sampled_textures > limits.max_sampled_textures_per_shader_stage;
+    let sampler_over = counts.samplers > limits.max_samplers_per_shader_stage;
+    let storage_tex_over = counts.storage_textures > limits.max_storage_textures_per_shader_stage;
+
+    if !(storage_over || uniform_over || sampled_over || sampler_over || storage_tex_over) {
+        return;
+    }
+
     let scope = match entry_point {
         Some(name) => format!("entry point '{name}'"),
         None => "module".to_string(),
     };
 
-    if counts.storage_buffers > limits.max_storage_buffers_per_shader_stage {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Warning,
-            kind: CompatIssueKind::StorageBufferLimitExceeded,
-            message: format!(
-                "{scope} uses {} storage buffer bindings, exceeding WebGPU maxStorageBuffersPerShaderStage ({})",
-                counts.storage_buffers, limits.max_storage_buffers_per_shader_stage
-            ),
-            hint: Some(
-                "request higher maxStorageBuffersPerShaderStage or merge read-only buffers into a combined storage buffer"
-                    .to_string(),
-            ),
-        });
+    if storage_over {
+        audit.push_once_per_kind_with(
+            CompatSeverity::Warning,
+            CompatIssueKind::StorageBufferLimitExceeded,
+            || CompatIssue {
+                severity: CompatSeverity::Warning,
+                kind: CompatIssueKind::StorageBufferLimitExceeded,
+                message: format!(
+                    "{scope} uses {} storage buffer bindings, exceeding WebGPU maxStorageBuffersPerShaderStage ({})",
+                    counts.storage_buffers, limits.max_storage_buffers_per_shader_stage
+                ),
+                hint: Some(
+                    "request higher maxStorageBuffersPerShaderStage or merge read-only buffers into a combined storage buffer"
+                        .to_string(),
+                ),
+            },
+        );
     }
 
-    if counts.uniform_buffers > limits.max_uniform_buffers_per_shader_stage {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Warning,
-            kind: CompatIssueKind::UniformBufferLimitExceeded,
-            message: format!(
-                "{scope} uses {} uniform buffer bindings, exceeding WebGPU maxUniformBuffersPerShaderStage ({})",
-                counts.uniform_buffers, limits.max_uniform_buffers_per_shader_stage
-            ),
-            hint: Some(
-                "pack uniform buffers into fewer bindings or a shared constant buffer".to_string(),
-            ),
-        });
+    if uniform_over {
+        audit.push_once_per_kind_with(
+            CompatSeverity::Warning,
+            CompatIssueKind::UniformBufferLimitExceeded,
+            || CompatIssue {
+                severity: CompatSeverity::Warning,
+                kind: CompatIssueKind::UniformBufferLimitExceeded,
+                message: format!(
+                    "{scope} uses {} uniform buffer bindings, exceeding WebGPU maxUniformBuffersPerShaderStage ({})",
+                    counts.uniform_buffers, limits.max_uniform_buffers_per_shader_stage
+                ),
+                hint: Some(
+                    "pack uniform buffers into fewer bindings or a shared constant buffer"
+                        .to_string(),
+                ),
+            },
+        );
     }
 
-    if counts.sampled_textures > limits.max_sampled_textures_per_shader_stage {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Warning,
-            kind: CompatIssueKind::SampledTextureLimitExceeded,
-            message: format!(
-                "{scope} uses {} sampled texture bindings, exceeding WebGPU maxSampledTexturesPerShaderStage ({})",
-                counts.sampled_textures, limits.max_sampled_textures_per_shader_stage
-            ),
-            hint: Some(
-                "combine textures into texture_2d_array atlases or request higher maxSampledTexturesPerShaderStage"
-                    .to_string(),
-            ),
-        });
+    if sampled_over {
+        audit.push_once_per_kind_with(
+            CompatSeverity::Warning,
+            CompatIssueKind::SampledTextureLimitExceeded,
+            || CompatIssue {
+                severity: CompatSeverity::Warning,
+                kind: CompatIssueKind::SampledTextureLimitExceeded,
+                message: format!(
+                    "{scope} uses {} sampled texture bindings, exceeding WebGPU maxSampledTexturesPerShaderStage ({})",
+                    counts.sampled_textures, limits.max_sampled_textures_per_shader_stage
+                ),
+                hint: Some(
+                    "combine textures into texture_2d_array atlases or request higher maxSampledTexturesPerShaderStage"
+                        .to_string(),
+                ),
+            },
+        );
     }
 
-    if counts.samplers > limits.max_samplers_per_shader_stage {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Warning,
-            kind: CompatIssueKind::SamplerLimitExceeded,
-            message: format!(
-                "{scope} uses {} sampler bindings, exceeding WebGPU maxSamplersPerShaderStage ({})",
-                counts.samplers, limits.max_samplers_per_shader_stage
-            ),
-            hint: Some(
-                "deduplicate immutable sampler states to stay within maxSamplersPerShaderStage"
-                    .to_string(),
-            ),
-        });
+    if sampler_over {
+        audit.push_once_per_kind_with(
+            CompatSeverity::Warning,
+            CompatIssueKind::SamplerLimitExceeded,
+            || CompatIssue {
+                severity: CompatSeverity::Warning,
+                kind: CompatIssueKind::SamplerLimitExceeded,
+                message: format!(
+                    "{scope} uses {} sampler bindings, exceeding WebGPU maxSamplersPerShaderStage ({})",
+                    counts.samplers, limits.max_samplers_per_shader_stage
+                ),
+                hint: Some(
+                    "deduplicate immutable sampler states to stay within maxSamplersPerShaderStage"
+                        .to_string(),
+                ),
+            },
+        );
     }
 
-    if counts.storage_textures > limits.max_storage_textures_per_shader_stage {
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Warning,
-            kind: CompatIssueKind::StorageTextureLimitExceeded,
-            message: format!(
-                "{scope} uses {} storage texture bindings, exceeding WebGPU maxStorageTexturesPerShaderStage ({})",
-                counts.storage_textures, limits.max_storage_textures_per_shader_stage
-            ),
-            hint: Some(
-                "pack storage outputs or request higher maxStorageTexturesPerShaderStage"
-                    .to_string(),
-            ),
-        });
-    }
-}
-
-fn audit_naga_scalar(scalar: naga::Scalar, audit: &mut CompatAudit) {
-    if scalar.width == 8 {
-        match scalar.kind {
-            naga::ScalarKind::Float => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::Float64,
-                    message: "Naga module contains 64-bit float (f64) types".to_string(),
-                    hint: Some(
-                        "WebGPU baseline does not support f64; lower double precision to f32"
-                            .to_string(),
-                    ),
-                });
-            }
-            naga::ScalarKind::Sint | naga::ScalarKind::Uint => {
-                audit.push_once_per_kind(CompatIssue {
-                    severity: CompatSeverity::Blocker,
-                    kind: CompatIssueKind::Int64,
-                    message: "Naga module contains 64-bit integer (i64/u64) types".to_string(),
-                    hint: Some(
-                        "WebGPU baseline WGSL lacks i64/u64; split 64-bit integers into vec2<u32>"
-                            .to_string(),
-                    ),
-                });
-            }
-            _ => {}
-        }
+    if storage_tex_over {
+        audit.push_once_per_kind_with(
+            CompatSeverity::Warning,
+            CompatIssueKind::StorageTextureLimitExceeded,
+            || CompatIssue {
+                severity: CompatSeverity::Warning,
+                kind: CompatIssueKind::StorageTextureLimitExceeded,
+                message: format!(
+                    "{scope} uses {} storage texture bindings, exceeding WebGPU maxStorageTexturesPerShaderStage ({})",
+                    counts.storage_textures, limits.max_storage_textures_per_shader_stage
+                ),
+                hint: Some(
+                    "pack storage outputs or request higher maxStorageTexturesPerShaderStage"
+                        .to_string(),
+                ),
+            },
+        );
     }
 }
 
@@ -464,35 +593,85 @@ pub(super) fn collect_referenced_globals(
     module: &naga::Module,
     root: &naga::Function,
 ) -> Vec<naga::Handle<naga::GlobalVariable>> {
-    let mut globals: BTreeMap<usize, naga::Handle<naga::GlobalVariable>> = BTreeMap::new();
-    let mut visited_fns: BTreeSet<usize> = BTreeSet::new();
-    let mut pending_fns: Vec<naga::Handle<naga::Function>> = Vec::new();
+    let num_globals = module.global_variables.len();
+    if num_globals == 0 {
+        return Vec::new();
+    }
 
-    scan_function_globals(root, &mut globals, &mut pending_fns);
-    while let Some(fn_handle) = pending_fns.pop() {
-        if visited_fns.insert(fn_handle.index()) {
-            scan_function_globals(&module.functions[fn_handle], &mut globals, &mut pending_fns);
+    let mut seen_globals = vec![false; num_globals];
+    let mut found_count = 0usize;
+
+    if module.functions.is_empty() {
+        for (_, expr) in root.expressions.iter() {
+            if let naga::Expression::GlobalVariable(handle) = *expr {
+                let slot = &mut seen_globals[handle.index()];
+                if !*slot {
+                    *slot = true;
+                    found_count += 1;
+                }
+            }
+        }
+    } else {
+        let mut visited_fns = vec![false; module.functions.len()];
+        let mut pending_fns: Vec<naga::Handle<naga::Function>> = Vec::new();
+        let mut block_worklist: Vec<&naga::Block> = Vec::with_capacity(16);
+
+        scan_function_globals(
+            root,
+            &mut seen_globals,
+            &mut found_count,
+            &mut pending_fns,
+            &mut block_worklist,
+        );
+        while let Some(fn_handle) = pending_fns.pop() {
+            let fn_idx = fn_handle.index();
+            if !std::mem::replace(&mut visited_fns[fn_idx], true) {
+                scan_function_globals(
+                    &module.functions[fn_handle],
+                    &mut seen_globals,
+                    &mut found_count,
+                    &mut pending_fns,
+                    &mut block_worklist,
+                );
+            }
         }
     }
 
-    globals.into_values().collect()
+    let mut out = Vec::with_capacity(found_count);
+    for (handle, _) in module.global_variables.iter() {
+        if seen_globals[handle.index()] {
+            out.push(handle);
+        }
+    }
+    out
 }
 
-fn scan_function_globals(
-    func: &naga::Function,
-    globals: &mut BTreeMap<usize, naga::Handle<naga::GlobalVariable>>,
+fn scan_function_globals<'a>(
+    func: &'a naga::Function,
+    seen_globals: &mut [bool],
+    found_count: &mut usize,
     callees: &mut Vec<naga::Handle<naga::Function>>,
+    block_worklist: &mut Vec<&'a naga::Block>,
 ) {
     for (_, expr) in func.expressions.iter() {
         if let naga::Expression::GlobalVariable(handle) = *expr {
-            globals.insert(handle.index(), handle);
+            let slot = &mut seen_globals[handle.index()];
+            if !*slot {
+                *slot = true;
+                *found_count += 1;
+            }
         }
     }
-    collect_calls_in_block(&func.body, callees);
+    collect_calls_in_block(&func.body, callees, block_worklist);
 }
 
-fn collect_calls_in_block(block: &naga::Block, callees: &mut Vec<naga::Handle<naga::Function>>) {
-    let mut worklist: Vec<&naga::Block> = vec![block];
+fn collect_calls_in_block<'a>(
+    block: &'a naga::Block,
+    callees: &mut Vec<naga::Handle<naga::Function>>,
+    worklist: &mut Vec<&'a naga::Block>,
+) {
+    worklist.clear();
+    worklist.push(block);
     while let Some(current) = worklist.pop() {
         for stmt in current.iter() {
             match stmt {
@@ -541,26 +720,111 @@ pub(super) fn check_workgroup_size_with_limits(
     let exceeds_total = total > u128::from(max_inv);
 
     if has_zero || exceeds_dim || exceeds_total {
-        let prefix = match entry_point {
-            Some(name) => format!("compute entry point '{name}' "),
-            None => String::new(),
-        };
-        let message = if has_zero {
-            format!(
-                "{prefix}workgroup_size({x}, {y}, {z}) has a zero dimension; WebGPU requires each workgroup dimension to be >= 1 (limits {max_x}x{max_y}x{max_z}, max {max_inv} invocations)"
-            )
-        } else {
-            format!(
-                "{prefix}workgroup_size({x}, {y}, {z}) = {total} invocations exceeds WebGPU limits ({max_x}x{max_y}x{max_z}, max {max_inv} invocations)"
-            )
-        };
-        audit.push_once_per_kind(CompatIssue {
-            severity: CompatSeverity::Blocker,
-            kind: CompatIssueKind::WorkgroupSizeLimitExceeded,
-            message,
-            hint: Some(format!(
-                "ensure each workgroup dimension is >= 1 and retile dispatch threads within {max_x}x{max_y}x{max_z} (<= {max_inv} invocations)"
-            )),
-        });
+        audit.push_once_per_kind_with(
+            CompatSeverity::Blocker,
+            CompatIssueKind::WorkgroupSizeLimitExceeded,
+            || {
+                let prefix = match entry_point {
+                    Some(name) => format!("compute entry point '{name}' "),
+                    None => String::new(),
+                };
+                let message = if has_zero {
+                    format!(
+                        "{prefix}workgroup_size({x}, {y}, {z}) has a zero dimension; WebGPU requires each workgroup dimension to be >= 1 (limits {max_x}x{max_y}x{max_z}, max {max_inv} invocations)"
+                    )
+                } else {
+                    format!(
+                        "{prefix}workgroup_size({x}, {y}, {z}) = {total} invocations exceeds WebGPU limits ({max_x}x{max_y}x{max_z}, max {max_inv} invocations)"
+                    )
+                };
+                CompatIssue {
+                    severity: CompatSeverity::Blocker,
+                    kind: CompatIssueKind::WorkgroupSizeLimitExceeded,
+                    message,
+                    hint: Some(format!(
+                        "ensure each workgroup dimension is >= 1 and retile dispatch threads within {max_x}x{max_y}x{max_z} (<= {max_inv} invocations)"
+                    )),
+                }
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn naga_audit_multi_entry_point_helper_calls_and_workgroup_storage() {
+        let wgsl = r#"
+@group(0) @binding(0) var<uniform> u0: vec4<f32>;
+@group(0) @binding(1) var<uniform> u1: vec4<f32>;
+@group(0) @binding(2) var<storage, read_write> s0: array<u32>;
+var<workgroup> shared_mem: array<u32, 5000>;
+
+fn helper_read_u1() -> f32 {
+    return u1.x;
+}
+
+@compute @workgroup_size(64)
+fn ep_a(@builtin(local_invocation_id) lid: vec3<u32>) {
+    shared_mem[lid.x] = u32(u0.x);
+    workgroupBarrier();
+    s0[lid.x] = shared_mem[lid.x];
+}
+
+@compute @workgroup_size(64)
+fn ep_b(@builtin(local_invocation_id) lid: vec3<u32>) {
+    s0[lid.x] = u32(u0.x + helper_read_u1());
+}
+"#;
+        let module = naga::front::wgsl::parse_str(wgsl).expect("valid WGSL");
+        assert_eq!(compute_workgroup_storage_bytes(&module), 20_000);
+
+        // `ep_a` only references `u0`, `s0`, `shared_mem`; `ep_b` transitively references `u1` via
+        // `helper_read_u1`.
+        let refs_a = collect_referenced_globals(&module, &module.entry_points[0].function);
+        let refs_b = collect_referenced_globals(&module, &module.entry_points[1].function);
+        assert_eq!(refs_a.len(), 3);
+        assert_eq!(refs_b.len(), 3);
+
+        let mut tight_limits = WebGpuLimits::webgpu_baseline();
+        tight_limits.max_uniform_buffers_per_shader_stage = 1;
+        let audit = audit_naga_module_with_limits(&module, &tight_limits);
+        assert!(audit.has_blockers(), "20000B workgroup storage exceeds 16384B");
+        assert!(
+            audit
+                .blockers()
+                .any(|i| i.kind == CompatIssueKind::WorkgroupStorageLimitExceeded)
+        );
+        assert!(
+            audit
+                .warnings()
+                .any(|i| i.kind == CompatIssueKind::UniformBufferLimitExceeded
+                    && i.message.contains("ep_b"))
+        );
+    }
+
+    #[test]
+    fn naga_audit_skips_layouter_for_no_workgroup_vars_and_flags_high_bind_groups() {
+        let wgsl = r#"
+@group(4) @binding(0) var<uniform> overflow_g4: vec4<f32>;
+@group(0) @binding(0) var<storage, read_write> out_buf: array<f32>;
+
+@compute @workgroup_size(1)
+fn main() {
+    out_buf[0] = overflow_g4.x;
+}
+"#;
+        let module = naga::front::wgsl::parse_str(wgsl).expect("valid WGSL");
+        assert_eq!(compute_workgroup_storage_bytes(&module), 0);
+        let audit1 = audit_naga_module(&module);
+        let audit2 = audit_naga_module(&module);
+        assert_eq!(audit1, audit2, "naga audit must be deterministic");
+        assert!(
+            audit1
+                .blockers()
+                .any(|i| i.kind == CompatIssueKind::BindGroupLimitExceeded)
+        );
     }
 }
