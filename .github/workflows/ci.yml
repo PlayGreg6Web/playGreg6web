@@ -70,6 +70,73 @@ jobs:
           cmake --build runtime/build-host --parallel
           ctest --test-dir runtime/build-host --output-on-failure --parallel 4
 
+  runtime-wasm64:
+    name: Wasm64 Runtime Build (Emscripten)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: '7.0.1'
+          actions-cache-folder: emsdk-cache
+      - uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: runtime-wasm64
+          save: ${{ github.ref == 'refs/heads/main' }}
+      - name: Configure and build Wasm64 PIC playgta6_core
+        env:
+          CCACHE_COMPILERCHECK: string:emsdk-7.0.1
+        run: |
+          emcc --version
+          emcmake cmake -S runtime -B runtime/build-wasm64 -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            "-DCMAKE_C_FLAGS=-sMEMORY64=1 -pthread -fPIC" \
+            "-DCMAKE_CXX_FLAGS=-sMEMORY64=1 -pthread -fPIC"
+          cmake --build runtime/build-wasm64 --target playgta6_core --parallel
+      - name: Compile wasm_boot/main (PIC + wasm-exceptions) and verify Wasm64 link + ABI
+        run: |
+          mkdir -p runtime/build-wasm64/smoke
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_linked.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -DPG6_BOOT_PROGRAM=1 -Iruntime \
+            -c runtime/wasm_boot.cpp -o runtime/build-wasm64/smoke/wasm_boot_program.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -DPG6_BOOT_LINKED_GUEST=1 -Iruntime \
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_linked.o
+          em++ -std=c++20 -sMEMORY64=1 -pthread -matomics -mbulk-memory -mmutable-globals \
+            -O2 -fPIC -fwasm-exceptions -Iruntime \
+            -c runtime/main.cpp -o runtime/build-wasm64/smoke/main_standalone.o
+          em++ runtime/build-wasm64/smoke/main_standalone.o \
+            -Wl,--whole-archive runtime/build-wasm64/libplaygta6_core.a -Wl,--no-whole-archive \
+            runtime/build-wasm64/_deps/opus-build/libopus.a \
+            -pthread -sMEMORY64=1 -fwasm-exceptions \
+            -sPTHREAD_POOL_SIZE=4 \
+            -sMODULARIZE=1 -sEXPORT_NAME=createRuntimeModule \
+            -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=16GB \
+            -Wl,--wrap=sbrk -sENVIRONMENT=worker \
+            -sERROR_ON_UNDEFINED_SYMBOLS=1 -lexports.js \
+            --js-library tools/wasm_test_support/host_imports.js \
+            -sINCOMING_MODULE_JS_API=locateFile,instantiateWasm,mainScriptUrlOrBlob,print,printErr,preRun,onRuntimeInitialized,noInitialRun,setStatus,onExit \
+            -sEXPORTED_RUNTIME_METHODS=wasmMemory,FS,HEAPU8,addRunDependency,removeRunDependency \
+            -sEXPORTED_FUNCTIONS=_main,_playgta6_get_input_state_ptr,_playgta6_audio_ring,_playgta6_storage_generation,_playgta6_storage_take_changed \
+            -Wl,--undefined=__playgta6_indirect_call \
+            -Wl,--undefined=__playgta6_trap \
+            -Wl,--undefined=__playgta6_unimplemented \
+            -Wl,--undefined=__playgta6_divide_error \
+            -Wl,--undefined=__playgta6_cpuid \
+            -Wl,--undefined=__playgta6_rdtsc \
+            -Wl,--undefined=__playgta6_rdtscp \
+            -Wl,--undefined=__playgta6_xgetbv \
+            -o runtime/build-wasm64/smoke/runtime.js
+          test -s runtime/build-wasm64/smoke/runtime.js
+          test -s runtime/build-wasm64/smoke/runtime.wasm
+          python3 tools/check_wasm_exports.py runtime/build-wasm64/smoke/runtime.wasm \
+            --require-memory64 --require-shared-memory --require-host-imports
+
   native-executor-windows:
     name: Native Executor Build (Dawn, Windows)
     runs-on: windows-latest
