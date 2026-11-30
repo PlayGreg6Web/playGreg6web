@@ -540,9 +540,21 @@ HResult acp_hal_create(OutPtr out) {
 //   XDspConnectWithMaximumStreamLimit(void* memory, u32 size, u32 max_streams, u32 0x80, u32 1,
 //       XDspHandle* out) -> HRESULT, success only when exactly 0; one per DSP block element, with
 //       that element's work memory.
-//   XDspActivate(handle, const params*, void* out_a, void* out_b) -> HRESULT, stored by the
-//       caller; out_b is later passed to XDspDeactivate (only when the HRESULT is >= 0); on
-//       failure the caller takes its cleanup path.
+//   XDspActivate(handle, const params*, void* out_a, void* out_b) -> HRESULT. The executable's one
+//       import thunk (0x145f3fef0) has a single call site, a wrapper at 0x1411d4720 with two
+//       callers (0x14003b8f0 voice start, 0x1443b3920 a second activation, both fed by
+//       0x144e5b020, the DSP manager accessor). The wrapper succeeds only on exactly 0, returning
+//       a running stream id from a global counter; any other HRESULT returns -1. The voice start
+//       stores the id (object +0x60) and a negative id takes its cleanup path (0x14003b9e5:
+//       release the stream object, return) without retrying, so E_NOTIMPL is a benign "no DSP
+//       stream"; on success the id is registered with the manager (0x1412a7250).
+//       Outputs: out_b (object +0x70) is the stream token that the voice teardown (0x141165f90)
+//       passes to XDspDeactivate (via 0x141166010) when non-null and the id is >= 0; out_a
+//       (object +0x68) is only ever stored, a static survey of the surrounding class found no
+//       reader, so what the DSP writes there is unknown.
+//       The params are a 0x1C-byte struct {u32 1, u32 flags 0/2/8/10, u32 0x400, u32 kind 1 or 2,
+//       u32 source size / 4, u64 source address} for the voice start; the second caller passes a
+//       constant 16-byte header, then zeros.
 //   XDspDeactivate(stream) / XDspDisconnect(handle) (tail calls from title wrappers).
 //   XDspSubmitCommand(handle, const void* command) -> HRESULT, success only when exactly 0.
 // Model: no DSP. Connect hands out an opaque handle (a zeroed 64-byte guest block, never read
@@ -691,8 +703,9 @@ HResult xdsp_submit_command(uint64_t handle, uint64_t command) {
 // and xma_enable_commands 0), so the menus' music does not come this way; the boot report's
 // `xma_*` fields show when a later screen does. The streamed banks themselves load
 // fine: in that run all 1043 XCRDAPI requests on audio.rpf (zlib) and 557 ReadFile calls succeed
-// within 1 ms. XDspActivate is never reached and the executable imports no XAudio2 API; PCM and
-// ADPCM are decoded by the title's own code. The boot report's audio section carries the
+// within 1 ms. XDspActivate was not reached in that run (later native boots call it ~131 times,
+// see the call shapes above); the executable imports no XAudio2 API; PCM and ADPCM are decoded by
+// the title's own code. The boot report's audio section carries the
 // per-type counts and `xapu_unhandled_commands` so a new codec path shows up there first.
 // ---------------------------------------------------------------------------
 
