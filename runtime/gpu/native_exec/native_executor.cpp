@@ -38,6 +38,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
+#include "gpu/pipeline_draw_table.h"
 #include "gpu/pipeline_pending_table.h"
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
@@ -9973,6 +9974,7 @@ struct NativeExecutor::Impl {
                 if (!options.dump_inputs.empty())
                     inputs_note(e, "draw", d->vertex_count, d->instance_count, d->first_vertex, 0, d->first_instance, nullptr, 0);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
             }
@@ -9993,6 +9995,7 @@ struct NativeExecutor::Impl {
                     inputs_note(e, "indexed", di->index_count, di->instance_count, di->first_index, di->base_vertex,
                                 di->first_instance, nullptr, 0);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty())
                     dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
             }
@@ -10008,6 +10011,7 @@ struct NativeExecutor::Impl {
                 if (!prepare_dispatch(e)) return;
                 e.cpass.DispatchWorkgroupsIndirect(it->second.buffer, in->offset);
                 ++stats.dispatches;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
                 ++sub_indirect;
                 note_sub_dispatch(e.active_compute, 0, true);
                 if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
@@ -10026,6 +10030,7 @@ struct NativeExecutor::Impl {
                     inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
                                 in->offset);
                 ++stats.draws;
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, false);
                 if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
             }
@@ -10084,6 +10089,7 @@ struct NativeExecutor::Impl {
             if (!prepare_dispatch(e)) return;
             e.cpass.DispatchWorkgroups(x, y, z);
             ++stats.dispatches;
+            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Executed, true);
             if (e.view_dim_binds) {
                 auto hit = e.active_compute ? compute_hash.find(*e.active_compute) : compute_hash.end();
                 note_view_dim_dummy(hit != compute_hash.end() ? hit->second : 0, 0);
@@ -12280,18 +12286,47 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         else if (r.status == RemapResult::Status::Invalid) e.invalid_binds |= 1u;
     }
 
+    // One outcome of a draw / dispatch against the stage hashes of the pipeline it ran (or would have run)
+    // with: the per-pipeline draw table of the boot report (gpu/pipeline_draw_table.h). A watched hash
+    // (--watch-pipeline) logs its first executed draw / dispatch.
+    void note_pipeline_outcome(const Encoder& e, PipelineDrawTable::Outcome outcome, bool dispatch) {
+        uint64_t hashes[2] = {0, 0};
+        if (dispatch) {
+            if (e.active_compute) hashes[0] = compute_hash_of(*e.active_compute);
+        } else if (e.active_pipeline) {
+            auto it = render_pipelines.find(*e.active_pipeline);
+            if (it != render_pipelines.end()) {
+                hashes[0] = it->second.vs_hash;
+                hashes[1] = it->second.fs_hash;
+            }
+        }
+        for (int i = 0; i < 2; ++i) {
+            if (hashes[i] == 0 || (i == 1 && hashes[1] == hashes[0])) continue;
+            if (pipeline_draw_table().record(hashes[i], outcome, dispatch, stats.present_packets))
+                std::fprintf(stderr, "[native_exec] watch-pipeline %s: first %s executed at present %llu\n",
+                             hash_hex(hashes[i]).c_str(), dispatch ? "dispatch" : "draw",
+                             static_cast<unsigned long long>(stats.present_packets));
+        }
+    }
+
     // Direct and indirect dispatches share these two steps. A dispatch is dropped before anything is encoded when
     // its compute shader is quarantined or its pipeline was not set (unknown, still compiling past the budget,
     // failed).
     bool dispatch_pipeline_skipped(Encoder& e) {
         if (e.had_explicit_compute && e.compute_quarantined_hash) {
             note_quarantined(e.compute_quarantined_hash, true);
+            note_pipeline_outcome(e, PipelineDrawTable::Outcome::Quarantined, true);
             return true;
         }
         if (e.had_explicit_compute && !e.compute_valid) {
             ++stats.dispatches_skipped;
-            if (e.compute_failed) note_pipeline_failed(e.compute_pending_hash, true);
-            else if (e.compute_pending) note_pipeline_pending(e.compute_pending_hash, true);
+            if (e.compute_failed) {
+                note_pipeline_failed(e.compute_pending_hash, true);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelineFailed, true);
+            } else if (e.compute_pending) {
+                note_pipeline_pending(e.compute_pending_hash, true);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelinePending, true);
+            }
             return true;
         }
         return false;
@@ -12848,6 +12883,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     bool invalid_binds_block(Encoder& e, bool dispatch) {
         if (!e.invalid_binds) return false;
         ++stats.skip_invalid_bind_group;
+        note_pipeline_outcome(e, PipelineDrawTable::Outcome::InvalidBindGroup, dispatch);
         if (dispatch) ++stats.dispatches_skipped;
         else ++stats.draws_skipped;
         return true;
@@ -12869,16 +12905,19 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             }
             if (it->second.quarantined_hash) {
                 note_quarantined(it->second.quarantined_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::Quarantined, false);
                 return false;
             }
             if (it->second.failed) {
                 ++stats.draws_skipped;
                 note_pipeline_failed(it->second.perf_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelineFailed, false);
                 return false;
             }
             if (pipe_still_pending(it->second)) {
                 ++stats.draws_skipped;
                 note_pipeline_pending(it->second.perf_hash, false);
+                note_pipeline_outcome(e, PipelineDrawTable::Outcome::PipelinePending, false);
                 return false;
             }
             if (it->second.expects_group0 && !e.group0_bound) {
