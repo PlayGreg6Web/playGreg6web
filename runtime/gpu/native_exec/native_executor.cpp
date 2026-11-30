@@ -378,6 +378,9 @@ struct BgInfo {
     std::vector<wgpu::BindGroupEntry> entries;
     std::vector<BgBufInfo> bufs;
     std::vector<BgTexInfo> texs;
+    // Entries bound to an executor dummy (--dump-inputs lists them): the binding and the stream's resource id
+    // (0: the stream bound nothing there, a null entry).
+    std::vector<std::pair<uint32_t, uint32_t>> dummies;
 };
 
 // A bind group's storage-capable resources (usage_scope_model.h) and what a snapshot of one needs: the
@@ -7568,7 +7571,8 @@ struct NativeExecutor::Impl {
     template <class Pick>
     void register_bg_info(const wgpu::BindGroup& g, const wgpu::BindGroupLayout& layout,
                           std::vector<wgpu::BindGroupEntry> entries, Pick pick,
-                          const std::vector<uint8_t>& tex_writable = {}) {
+                          const std::vector<uint8_t>& tex_writable = {},
+                          std::vector<std::pair<uint32_t, uint32_t>> dummies = {}) {
         if (!g) return;
         auto info = std::make_shared<BgInfo>();
         info->group = g;
@@ -7604,7 +7608,8 @@ struct NativeExecutor::Impl {
             if (!pick(i, bi)) continue;
             info->bufs.push_back(std::move(bi));
         }
-        if (info->bufs.empty() && info->texs.empty()) return;
+        info->dummies = std::move(dummies);
+        if (info->bufs.empty() && info->texs.empty() && info->dummies.empty()) return;
         if (bg_infos.size() >= 16384) bg_infos.clear();  // only costs a missed fix for groups still live
         bg_infos[g.Get()] = std::move(info);
     }
@@ -7736,6 +7741,8 @@ struct NativeExecutor::Impl {
         bool real_buffer = false, writable = false;  // a real (non-dummy) buffer, bound to a read-write storage entry
         bool tex_writable = false;                   // a real texture view bound to a writable storage-texture entry
         int dyn_rank = -1;
+        bool dummy = false;        // bound to an executor dummy (BgInfo::dummies)
+        uint32_t resource_id = 0;  // the stream's resource id
     };
     struct BgScratch {
         std::vector<BgPending> entries;
@@ -7853,8 +7860,10 @@ struct NativeExecutor::Impl {
                 rs.copyable = !format_is_depth(t.geom.format) && !format_is_bc(t.geom.format) && t.sample_count == 1 &&
                               !t.bc3d_fallback && !(view_fmt && format_is_depth(view_fmt));
             };
+            pe.resource_id = e.resource_id;
             auto use_dummy = [&](const LayoutEntry& l) {
                 const Dummy d = dummy_resource(l, h.layout_id);
+                pe.dummy = true;
                 pe.buffer = d.buffer;
                 pe.offset = 0;
                 pe.size = wgpu::kWholeSize;
@@ -8184,12 +8193,16 @@ struct NativeExecutor::Impl {
             for (size_t i = 0; i < entries.size(); ++i) tex_w[i] = entries[i].tex_writable ? 1 : 0;
             // The usage record below keeps the entries too: a copy for it, else they move into the registry.
             const bool keep_wes = !uses.uses.empty();
+            std::vector<std::pair<uint32_t, uint32_t>> dummies;
+            if (!options.dump_inputs.empty())
+                for (const BgPending& pe : entries)
+                    if (pe.dummy) dummies.emplace_back(pe.binding, pe.resource_id);
             register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
                 if (!entries[i].real_buffer) return false;
                 bi.writable = entries[i].writable;
                 bi.dyn_rank = entries[i].dyn_rank;
                 return true;
-            }, tex_w);
+            }, tex_w, std::move(dummies));
         }
         bg_descs[h.id] = std::move(desc);
         if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
@@ -10233,6 +10246,10 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                     "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (bi.dyn_rank >= 0 ? " dyn" : "") +
                         (bi.writable ? " rw" : ""));
             }
+            // Entries the stream left null (or bound to something unusable here): an executor dummy, all zeros.
+            for (const auto& [binding, res] : bit->second->dummies)
+                cap.head += "\n  g" + std::to_string(g) + " b" + std::to_string(binding) +
+                            (res == 0 ? " null (dummy)" : " dummy (stream resource " + std::to_string(res) + ")");
         }
         e.input_caps.push_back(std::move(cap));
     }

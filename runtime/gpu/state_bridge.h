@@ -320,6 +320,15 @@ struct BridgeOptions {
     // Root tables in heaps this source reads are built from descriptor memory (G48): at recording,
     // and again at ExecuteCommandLists (CommandListBridge::refresh_memory_bind_groups). Not owned.
     const d3d::DescriptorSlotSource* slot_source = nullptr;
+    // --dump-inputs diagnosis: draws of graphics pipelines whose VS or FS pack key is listed log how
+    // each bind group entry was resolved (table base, slot, raw descriptor words, decode status,
+    // what was bound) to stderr as "[slot-trace]" lines, for the first draws recorded while the
+    // present count is one of `slot_trace_presents` or the one before it, and in the first 8
+    // 100-present windows the pipeline draws in; and again at ExecuteCommandLists whether the slot
+    // words or CBV contents changed since.
+    std::vector<uint64_t> slot_trace_keys;
+    std::vector<uint64_t> slot_trace_presents;
+    std::function<uint64_t()> present_count;  // the host's Present count (slot_trace_presents)
     // Guest texture-memory sync hook (G49b): invoked when a texture SRV is bound in a root
     // descriptor table at draw/dispatch or submission refresh time. Inspects guest memory backing
     // `resource_id` and emits WriteTexture into `encoder` for each subresource whose texels
@@ -1045,6 +1054,9 @@ private:
     std::unordered_set<uint32_t, SplitMix32Hash> emitted_compute_;
     // Pipeline prewarm hand-off. Lock order: prewarm_mutex_, then objects_mutex_.
     std::function<uint64_t(uint32_t)> module_pack_key_;
+    // BridgeOptions::slot_trace_keys: draws traced per (pack key, present window).
+    std::mutex slot_trace_mutex_;
+    std::map<std::pair<uint64_t, uint64_t>, uint32_t> slot_trace_taken_;
     std::atomic<bool> prewarm_sync_{false};
     std::mutex prewarm_mutex_;
     struct PrewarmBuilt {
@@ -1679,6 +1691,22 @@ private:
     std::unordered_set<uint32_t> null_storage_pipelines_;  // compute pipelines already counted
     // True (and counted) when a bound group has a null writable storage binding: the dispatch is dropped.
     bool drop_null_storage_dispatch(uint32_t pipeline_id);
+    // BridgeOptions::slot_trace_keys: set by prepare_render_draw for a traced draw; trace_slots logs
+    // one bind group of it and keeps its table slots, compared again at refresh_memory_bind_groups.
+    struct SlotTrace {
+        const d3d::DescriptorHeap* heap = nullptr;
+        uint32_t index = 0;
+        uint32_t binding = 0;
+        std::vector<uint8_t> words;
+        uint64_t cb_va = 0;  // a CBV slot's address (its contents are compared too)
+        std::vector<uint8_t> cb_bytes;
+    };
+    bool slot_trace_draw_ = false;
+    std::vector<SlotTrace> slot_traces_;
+    bool slot_trace_wanted();
+    void trace_slots(d3d::BindPoint bind_point, size_t group, const d3d::BindGroupPlan& plan,
+                     const d3d::CachedBindGroup& built);
+    void trace_slots_at_execute();
     std::array<uint32_t, pso::kMaxColorTargets + 1> om_attachments_{};  // texture ids of the bound RTVs + DSV
     std::unordered_map<uint32_t, std::vector<StorageRedirect>> redirects_;
     // Superset filters of the ids memory_groups_ (entry resources, view resources, counters, view ids)

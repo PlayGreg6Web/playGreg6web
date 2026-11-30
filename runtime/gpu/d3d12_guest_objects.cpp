@@ -266,6 +266,7 @@ Device::Device(DeviceOptions options) : options_(std::move(options)) {
         return relocate_storage_buffer(va, size, id, offset, /*require_zero_offset=*/false);
     };
     bo.relocation_epoch = [this] { return relocation_evictions_.load(std::memory_order_relaxed); };
+    bo.present_count = [this] { return presents(); };
     bo.relocation_home = [this](uint32_t buffer_id) { return storage_relocation_home(buffer_id); };
     bo.storage_homes_unmoved = [this](const std::pair<uint32_t, uint64_t>* homes, size_t count, uint64_t since_epoch) {
         return storage_homes_unmoved(homes, count, since_epoch);

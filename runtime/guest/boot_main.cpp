@@ -2201,6 +2201,9 @@ int main(int argc, char** argv) {
         // texels are never uploaded.
         device_options.bridge.features = static_cast<uint32_t>(g_options.wgpu_features & gpu::pso::WgpuFeature::All);
         std::fprintf(stderr, "[harness] WebGPU features 0x%x\n", device_options.bridge.features);
+        // --dump-inputs: the bridge logs how the listed pipelines' table slots decoded ([slot-trace]).
+        device_options.bridge.slot_trace_keys = g_options.dump_inputs;
+        device_options.bridge.slot_trace_presents = g_options.dump_targets_at;
         if (!g_options.dump_pipelines.empty()) {
             // The dump is derived from the title: any directory, but never inside a repository
             // checkout (an ancestor holding `.git`) unless it sits under a gitignored `work` dir.
