@@ -191,7 +191,7 @@ private:
     }
 
     void unlock_shared() const {
-        const uint32_t prev = state_.fetch_sub(1u, std::memory_order_release);
+        const uint32_t prev = state_.fetch_sub(1u, std::memory_order_acq_rel);
         if (prev == (kWriterFlag | 1u)) {
             state_.notify_all();
         }
@@ -206,7 +206,7 @@ private:
     }
 
     void unlock_exclusive_under_mutex() const {
-        state_.fetch_and(~kWriterFlag, std::memory_order_release);
+        state_.fetch_and(~kWriterFlag, std::memory_order_acq_rel);
         state_.notify_all();
     }
 

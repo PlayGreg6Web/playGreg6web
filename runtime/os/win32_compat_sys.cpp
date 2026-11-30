@@ -5,6 +5,7 @@
 #include <atomic>
 #include <bit>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -59,8 +60,46 @@ thread_local uint64_t t_stack_high = 0;
 thread_local int32_t t_current_priority = 0;
 thread_local uint8_t t_ideal_processor = 0;
 
+// Writer-fair RW lock (avoids Linux glibc pthread_rwlock_t reader-preferring writer starvation).
+class FairRwLock {
+public:
+    void lock_shared() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !writer_active_ && waiting_writers_ == 0; });
+        ++active_readers_;
+    }
+
+    void unlock_shared() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--active_readers_ == 0 && waiting_writers_ > 0) {
+            cv_.notify_all();
+        }
+    }
+
+    void lock() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++waiting_writers_;
+        cv_.wait(lock, [&] { return !writer_active_ && active_readers_ == 0; });
+        --waiting_writers_;
+        writer_active_ = true;
+    }
+
+    void unlock() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writer_active_ = false;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t active_readers_ = 0;
+    size_t waiting_writers_ = 0;
+    bool writer_active_ = false;
+};
+
 struct PriorityTable {
-    mutable std::shared_mutex mutex;
+    mutable FairRwLock mutex;
     std::unordered_map<Handle, int32_t> by_handle;
     std::atomic<size_t> count{0};
 };
@@ -462,7 +501,7 @@ int32_t pg6_win32_get_thread_priority(Pg6Handle thread) {
     if (t.count.load(std::memory_order_acquire) == 0) {
         return 0;
     }
-    std::shared_lock<std::shared_mutex> lock(t.mutex);
+    std::shared_lock<win32::FairRwLock> lock(t.mutex);
     auto it = t.by_handle.find(thread);
     return it == t.by_handle.end() ? 0 : it->second;
 }
@@ -481,7 +520,7 @@ int32_t pg6_win32_set_thread_priority(Pg6Handle thread, int32_t priority) {
         win32::t_current_priority = priority;
     } else {
         auto& t = win32::priorities();
-        std::unique_lock<std::shared_mutex> lock(t.mutex);
+        std::unique_lock<win32::FairRwLock> lock(t.mutex);
         t.by_handle[thread] = priority;
         t.count.store(t.by_handle.size(), std::memory_order_release);
     }

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -28,7 +29,46 @@ namespace fs = std::filesystem;
 
 namespace {
 
-std::shared_mutex g_mutex;  // shared for reads/enumerations, exclusive for mutations
+// Writer-fair RW lock: prevents Linux glibc pthread_rwlock_t (PTHREAD_RWLOCK_PREFER_READER_NP)
+// writer starvation under continuous concurrent readers while staying -fno-exceptions safe.
+class FairRwLock {
+public:
+    void lock_shared() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait(lock, [&] { return !writer_active_ && waiting_writers_ == 0; });
+        ++active_readers_;
+    }
+
+    void unlock_shared() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (--active_readers_ == 0 && waiting_writers_ > 0) {
+            cv_.notify_all();
+        }
+    }
+
+    void lock() {
+        std::unique_lock<std::mutex> lock(mutex_);
+        ++waiting_writers_;
+        cv_.wait(lock, [&] { return !writer_active_ && active_readers_ == 0; });
+        --waiting_writers_;
+        writer_active_ = true;
+    }
+
+    void unlock() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        writer_active_ = false;
+        cv_.notify_all();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    size_t active_readers_ = 0;
+    size_t waiting_writers_ = 0;
+    bool writer_active_ = false;
+};
+
+FairRwLock g_mutex;  // shared for reads/enumerations, exclusive for mutations
 std::string g_save_dir;  // "" = default_save_dir()
 std::string g_legacy_root;  // set when the default root fell back to the legacy one (never with an explicit dir)
 std::set<std::string> g_changed;  // paths changed since the host last took them (browser persistence)
@@ -349,7 +389,7 @@ bool valid_blob_name(const std::string& name) {
 }
 
 void set_save_dir(const std::string& dir) {
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     g_save_dir = dir;
     g_legacy_root.clear();
 }
@@ -405,13 +445,13 @@ std::string resolve_save_root(const std::string& explicit_dir, const std::string
 }
 
 std::string save_dir() {
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     if (!g_save_dir.empty()) return g_save_dir;
     return g_legacy_root.empty() ? default_save_dir() : g_legacy_root;
 }
 
 void flush_all() {
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path root = !g_save_dir.empty() ? fs::path(g_save_dir)
                           : !g_legacy_root.empty() ? fs::path(g_legacy_root) : fs::path(default_save_dir());
     std::error_code ec;
@@ -427,7 +467,7 @@ bool storage_dirty() { return g_dirty_generation.load(std::memory_order_relaxed)
 uint64_t storage_generation() { return g_dirty_generation.load(std::memory_order_relaxed); }
 
 std::vector<std::string> take_changed_paths() {
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     std::vector<std::string> out(g_changed.begin(), g_changed.end());
     g_changed.clear();
     return out;
@@ -436,7 +476,7 @@ std::vector<std::string> take_changed_paths() {
 Store::Store(const std::string& root, uint64_t quota_bytes) : root_(root), quota_(quota_bytes) {
     std::error_code ec;
     fs::create_directories(root_, ec);
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     recover_swaps(root_);
 }
 
@@ -444,7 +484,7 @@ HResult Store::remaining_quota(int64_t* out) const {
     if (out == nullptr) {
         return E_INVALIDARG_HR;
     }
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const uint64_t used = used_bytes(root_);
     *out = used >= quota_ ? 0 : static_cast<int64_t>(quota_ - used);
     return S_OK_HR;
@@ -454,7 +494,7 @@ HResult Store::create_container(const std::string& name) {
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     const bool created = fs::create_directories(path, ec);
@@ -473,7 +513,7 @@ HResult Store::delete_container(const std::string& name) {
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
@@ -492,7 +532,7 @@ HResult Store::enumerate_containers(const std::string& prefix, std::vector<Conta
         return E_INVALIDARG_HR;
     }
     out->clear();
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     std::error_code ec;
     for (fs::directory_iterator it(root_, ec), end; !ec && it != end; it.increment(ec)) {
         const std::string file = it->path().filename().string();
@@ -518,7 +558,7 @@ HResult Store::get_container_info(const std::string& name, ContainerInfo* out) c
     if (!valid_name(name, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, name);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
@@ -538,7 +578,7 @@ HResult Store::enumerate_blobs(const std::string& container, std::vector<BlobInf
     if (!valid_name(container, kMaxContainerNameChars)) {
         return E_GS_INVALID_CONTAINER_NAME;
     }
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path path = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(path, ec)) {
@@ -573,7 +613,7 @@ HResult Store::read_blob(const std::string& container, const std::string& blob, 
     if (!valid_name(blob, kMaxBlobNameChars)) {
         return E_INVALIDARG_HR;
     }
-    std::shared_lock<std::shared_mutex> lock(g_mutex);
+    std::shared_lock<FairRwLock> lock(g_mutex);
     const fs::path dir = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
@@ -645,7 +685,7 @@ HResult Store::submit_update(const std::string& container, const std::vector<Blo
             return E_INVALIDARG_HR;
         }
     }
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const std::string base = "c-" + encode(container);
     const fs::path root_path(root_);
     const fs::path dir = root_path / base;
@@ -823,7 +863,7 @@ HResult Store::set_display_name(const std::string& container, const std::string&
     if (display_name.size() > kMaxDisplayNameChars) {
         return E_INVALIDARG_HR;
     }
-    std::unique_lock<std::shared_mutex> lock(g_mutex);
+    std::unique_lock<FairRwLock> lock(g_mutex);
     const fs::path dir = container_path(root_, container);
     std::error_code ec;
     if (!fs::is_directory(dir, ec)) {
@@ -861,7 +901,7 @@ HResult Store::set_display_name(const std::string& container, const std::string&
 Store open_store(const std::string& configuration_id) {
     std::string explicit_dir;
     {
-        std::shared_lock<std::shared_mutex> lock(g_mutex);
+        std::shared_lock<FairRwLock> lock(g_mutex);
         explicit_dir = g_save_dir;
     }
     const std::string canonical = default_save_dir();
@@ -869,7 +909,7 @@ Store open_store(const std::string& configuration_id) {
     const std::string root =
         resolve_save_root(explicit_dir, canonical, legacy_save_dir(), configuration_id, &used_legacy);
     if (used_legacy) {
-        std::unique_lock<std::shared_mutex> lock(g_mutex);
+        std::unique_lock<FairRwLock> lock(g_mutex);
         if (g_legacy_root.empty()) {
             g_legacy_root = root;
             std::fprintf(stderr,

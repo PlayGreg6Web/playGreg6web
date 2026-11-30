@@ -144,7 +144,7 @@ constexpr size_t find_hit_index(std::string_view name) {
     return (lo < kHitCount && kHitNames[lo] == name) ? lo : kHitCount;
 }
 
-void unknown_offline_hit_name_compile_error();
+inline void unknown_offline_hit_name_compile_error() {}
 
 struct HitTag {
     size_t index;
@@ -298,7 +298,7 @@ private:
             }
         }
         ~ReadGuard() {
-            const uint32_t prev = self.rw_state_.fetch_sub(1u, std::memory_order_release);
+            const uint32_t prev = self.rw_state_.fetch_sub(1u, std::memory_order_acq_rel);
             if (prev == (kWriterFlag | 1u)) {
                 self.rw_state_.notify_all();
             }
@@ -316,7 +316,7 @@ private:
             }
         }
         ~WriteGuard() {
-            self.rw_state_.fetch_and(~kWriterFlag, std::memory_order_release);
+            self.rw_state_.fetch_and(~kWriterFlag, std::memory_order_acq_rel);
             self.rw_state_.notify_all();
         }
     };

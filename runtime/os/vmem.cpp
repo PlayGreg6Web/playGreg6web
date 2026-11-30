@@ -394,7 +394,7 @@ struct VirtualMemoryArena::ExclusiveLockGuard {
     const VirtualMemoryArena& arena;
     std::lock_guard<std::mutex> mlock;
     explicit ExclusiveLockGuard(const VirtualMemoryArena& a) : arena(a), mlock(a.mutex_) {
-        arena.held_lock_active_.store(false, std::memory_order_relaxed);
+        arena.held_lock_active_.store(false, std::memory_order_release);
         arena.rw_lock_exclusive();
     }
     ~ExclusiveLockGuard() { arena.rw_unlock_exclusive(); }
@@ -438,7 +438,7 @@ bool VirtualMemoryArena::rw_try_lock_shared_bounded() const {
 }
 
 void VirtualMemoryArena::rw_unlock_shared() const {
-    const uint32_t prev = rw_state_.fetch_sub(1u, std::memory_order_release);
+    const uint32_t prev = rw_state_.fetch_sub(1u, std::memory_order_acq_rel);
     if (prev == (kRwWriterFlag | 1u)) {
         rw_state_.notify_all();
     }
@@ -454,7 +454,7 @@ void VirtualMemoryArena::rw_lock_exclusive() const {
 }
 
 void VirtualMemoryArena::rw_unlock_exclusive() const {
-    rw_state_.fetch_and(~kRwWriterFlag, std::memory_order_release);
+    rw_state_.fetch_and(~kRwWriterFlag, std::memory_order_acq_rel);
     rw_state_.notify_all();
 }
 
