@@ -11,6 +11,7 @@
 //! Why: the translator's own `naga_validated` checks the IR before it writes WGSL, so text the WGSL parser (and Dawn/Tint)
 //! rejects only showed up as `invalid_module` async pipeline failures in a boot. naga is not Tint, so counts can differ
 //! slightly, but a module naga rejects is a strong lead.
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -90,10 +91,79 @@ fn classify(kind: &str, message: &str) -> String {
     out
 }
 
-/// `Ok(())` or the failure class; never panics out.
+/// The runtime's RT prelude (`pg6_load32`, `pg6_bvh_intersect`, bindings), read from its single source of truth,
+/// `rt_bvh.cpp::prelude_wgsl()`, so this gate cannot drift from what a boot prepends.
+const RT_BVH_CPP: &str = include_str!("../../runtime/gpu/rt_bvh.cpp");
+
+fn rt_prelude() -> &'static str {
+    static PRELUDE: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    PRELUDE.get_or_init(|| {
+        let fn_at = RT_BVH_CPP
+            .find("const char* prelude_wgsl()")
+            .expect("rt_bvh.cpp: prelude_wgsl() not found");
+        let body = &RT_BVH_CPP[fn_at..];
+        let open = "R\"WGSL(";
+        let start = body.find(open).expect("rt_bvh.cpp: prelude raw string") + open.len();
+        let end = body.find(")WGSL\"").expect("rt_bvh.cpp: prelude raw string end");
+        &body[start..end]
+    })
+}
+
+/// Occurrences of `name(` in `wgsl` as a call (`call`) or a definition (`fn name(`); `.name(` and longer identifiers
+/// do not count. Comments are not stripped: translator output has none that mention these helpers.
+fn helper_uses(wgsl: &str, name: &str) -> (bool, bool) {
+    let b = wgsl.as_bytes();
+    let (mut call, mut def) = (false, false);
+    for (i, _) in wgsl.match_indices(name) {
+        if i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.') {
+            continue;
+        }
+        if !wgsl[i + name.len()..].trim_start().starts_with('(') {
+            continue;
+        }
+        let head = &wgsl[..i];
+        if head.trim_end().ends_with("fn") && head.len() > head.trim_end().len() {
+            def = true;
+        } else {
+            call = true;
+        }
+    }
+    (call, def)
+}
+
+/// Mirror of the runtime's load-time injection (`web/workers/rt_bvh_prelude.js` `applyRtBvhPrelude`,
+/// `runtime/gpu/native_exec/rt_prelude_model.h`): a module that calls `pg6_load32` / `pg6_bvh_intersect` without
+/// defining them gets the prelude placed after its leading `enable` / `requires` / `diagnostic` directives.
+/// Translated packs deliberately omit these helpers, so checking the raw text reports them as undefined.
+fn with_rt_prelude(wgsl: &str) -> Cow<'_, str> {
+    let uses = ["pg6_load32", "pg6_bvh_intersect"].map(|h| helper_uses(wgsl, h));
+    if uses.iter().any(|u| u.1) || !uses.iter().any(|u| u.0) {
+        return Cow::Borrowed(wgsl);
+    }
+    let mut at = 0;
+    for line in wgsl.split_inclusive('\n') {
+        let t = line.trim_start_matches(['\u{feff}', ' ', '\t']);
+        let directive = ["enable", "requires", "diagnostic"]
+            .iter()
+            .any(|k| t.starts_with(k));
+        if !(directive || t.trim().is_empty() || t.starts_with("//")) {
+            break;
+        }
+        at += line.len();
+    }
+    let mut out = String::with_capacity(wgsl.len() + rt_prelude().len() + 2);
+    out.push_str(&wgsl[..at]);
+    out.push_str(rt_prelude());
+    out.push('\n');
+    out.push_str(&wgsl[at..]);
+    Cow::Owned(out)
+}
+
+/// `Ok(())` or the failure class; never panics out. The module is checked as the runtime loads it.
 fn check_module(wgsl: &str) -> Result<(), String> {
+    let wgsl = with_rt_prelude(wgsl);
     let run = || -> Result<(), String> {
-        let module = naga::front::wgsl::parse_str(wgsl)
+        let module = naga::front::wgsl::parse_str(&wgsl)
             .map_err(|e| classify("parse", &e.message().to_string()))?;
         Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
@@ -185,7 +255,7 @@ fn main() -> ExitCode {
             eprintln!("check_wgsl_pack: cannot read module");
             return ExitCode::from(2);
         };
-        return match naga::front::wgsl::parse_str(&text) {
+        return match naga::front::wgsl::parse_str(&with_rt_prelude(&text)) {
             Err(err) => {
                 println!(
                     "{} ({}): parse: {}",
@@ -378,6 +448,39 @@ mod tests {
         let a = check_module(BAD_UNRESOLVED).unwrap_err();
         let b = check_module(&BAD_UNRESOLVED.replace("tmp7", "tmp42")).unwrap_err();
         assert_eq!(a, b);
+    }
+
+    // What the translator emits for an RT shader: calls the runtime-owned helpers without defining them.
+    const CALLS_LOAD32: &str = "enable f16;\n@group(0) @binding(0) var<storage, read_write> o: array<u32>;\n\
+        @compute @workgroup_size(1) fn main() { o[0] = pg6_load32(vec2<u32>(0u, 0u)); }";
+    const CALLS_BVH: &str = "@compute @workgroup_size(1) fn main() { \
+        let h = pg6_bvh_intersect(vec4<u32>(0u), vec2<u32>(0u), 1.0, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0)); }";
+
+    #[test]
+    fn rt_helper_calls_get_the_runtime_prelude() {
+        assert!(rt_prelude().contains("fn pg6_load32("));
+        assert!(rt_prelude().contains("fn pg6_bvh_intersect("));
+        let loaded = with_rt_prelude(CALLS_LOAD32);
+        // The directive stays first; the prelude follows it.
+        assert!(loaded.starts_with("enable f16;\n// pg6 runtime prelude"));
+        assert_eq!(check_module(CALLS_LOAD32), Ok(()));
+        assert_eq!(check_module(CALLS_BVH), Ok(()));
+    }
+
+    #[test]
+    fn prelude_is_not_added_when_not_needed_or_already_defined() {
+        assert!(matches!(with_rt_prelude(GOOD), Cow::Borrowed(_)));
+        let defined = format!("{}\n{CALLS_LOAD32}", rt_prelude());
+        assert!(matches!(with_rt_prelude(&defined), Cow::Borrowed(_)));
+        // A method-style call or a longer identifier is not a helper call.
+        let other = "fn f() { x.pg6_load32(1); pg6_load32_stub(1); }";
+        assert!(matches!(with_rt_prelude(other), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn other_undefined_identifiers_still_fail_with_the_prelude() {
+        let src = format!("{CALLS_LOAD32} fn g() {{ pg6_missing_helper(1u); }}");
+        assert!(check_module(&src).unwrap_err().contains("pg6_missing_helper"));
     }
 
     #[test]
