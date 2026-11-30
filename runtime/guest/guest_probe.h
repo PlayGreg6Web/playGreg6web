@@ -24,6 +24,8 @@
 // unmapped, uncommitted or bogus (0x21) address is logged as such and never faults. No game data
 // lives here.
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -120,41 +122,63 @@ public:
         long idx = -1;
     };
     static constexpr size_t kMaxDepth = 2048;
+    static_assert((kMaxDepth & (kMaxDepth - 1)) == 0, "kMaxDepth must be a power of 2");
 
-    // Records an entry. Stale frames (entry_rsp <= `rsp`) are dropped first; at the depth limit the
-    // oldest frame goes.
+    // Records an entry in O(1) using a bounded power-of-2 ring buffer (zero allocation until first
+    // push). Stale frames (entry_rsp <= `rsp`) are dropped first; at the depth limit the oldest
+    // frame is overwritten in O(1).
     void push(long idx, uint64_t va, uint64_t rsp, uint64_t entry_seq) {
-        while (!frames_.empty() && frames_.back().entry_rsp <= rsp) {
-            frames_.pop_back();
+        while (size_ > 0 && at(size_ - 1).entry_rsp <= rsp) {
+            --size_;
             ++dropped_;
         }
-        if (frames_.size() >= kMaxDepth) {
-            frames_.erase(frames_.begin());
-            ++dropped_;
+        if (size_ == 0) {
+            head_ = 0;
         }
-        frames_.push_back(Frame{va, rsp, entry_seq, idx});
+        if (size_ >= kMaxDepth) {
+            buf_[head_] = Frame{va, rsp, entry_seq, idx};
+            head_ = (head_ + 1) & (kMaxDepth - 1);
+            ++dropped_;
+            return;
+        }
+        if (size_ == buf_.size()) {
+            // head_ is guaranteed 0 while buf_.size() < kMaxDepth because oldest frames are only
+            // evicted at kMaxDepth.
+            const size_t next_cap = buf_.empty() ? size_t{64} : std::min<size_t>(kMaxDepth, buf_.size() * 4);
+            buf_.resize(next_cap);
+        }
+        buf_[(head_ + size_) & (buf_.size() - 1)] = Frame{va, rsp, entry_seq, idx};
+        ++size_;
     }
     // Matches an exit of `va` whose `rsp` after the return is `rsp_after`. True with *out set when
     // a frame matches (it and every frame above it are removed); false leaves the stack untouched.
     bool pop(uint64_t va, uint64_t rsp_after, Frame* out) {
-        for (size_t i = frames_.size(); i-- > 0;) {
-            if (frames_[i].va == va && frames_[i].entry_rsp + 8 == rsp_after) {
-                *out = frames_[i];
-                dropped_ += frames_.size() - 1 - i;
-                frames_.resize(i);
+        for (size_t i = size_; i-- > 0;) {
+            const Frame& f = at(i);
+            if (f.va == va && f.entry_rsp + 8 == rsp_after) {
+                *out = f;
+                dropped_ += size_ - 1 - i;
+                size_ = i;
+                if (size_ == 0) {
+                    head_ = 0;
+                }
                 return true;
             }
-            if (frames_[i].entry_rsp > rsp_after) {
+            if (f.entry_rsp > rsp_after) {
                 break;  // everything further down is an older, still live caller
             }
         }
         return false;
     }
-    size_t depth() const { return frames_.size(); }
-    uint64_t dropped() const { return dropped_; }
+    size_t depth() const noexcept { return size_; }
+    uint64_t dropped() const noexcept { return dropped_; }
 
 private:
-    std::vector<Frame> frames_;
+    const Frame& at(size_t i) const noexcept { return buf_[(head_ + i) & (buf_.size() - 1)]; }
+
+    std::vector<Frame> buf_;
+    size_t head_ = 0;
+    size_t size_ = 0;
     uint64_t dropped_ = 0;
 };
 
@@ -173,22 +197,23 @@ public:
     void configure(std::vector<ProbeSpec> specs, const std::string& out_path,
                    uint64_t line_budget = kDefaultLineBudget);
     void clear();
-    bool active() const { return count_ != 0; }
+    // Disabled fast-path: single relaxed atomic load (zero lock, zero alloc).
+    bool active() const noexcept { return count_.load(std::memory_order_relaxed) != 0; }
 
     // Probe index for a runtime address, or -1. Cheap range check first (dispatch hot path).
     long find(uint64_t addr) const noexcept;
-    size_t size() const { return count_; }
+    size_t size() const noexcept { return count_.load(std::memory_order_acquire); }
     const ProbeSpec& spec(size_t i) const { return specs_[i]; }
-    uint64_t address(size_t i) const { return specs_[i].addr; }
+    uint64_t address(size_t i) const noexcept { return addrs_[i]; }
 
     // Counts a hit. True when it should be logged (under the probe's and the global line limit).
     bool count_hit(size_t i, bool entry) noexcept;
     // Counts a hit that a `when=` condition filtered out: a call, never a line.
     void count_filtered(size_t i, bool entry) noexcept {
-        if (i < count_) {
-            calls_[i].fetch_add(1, std::memory_order_relaxed);
+        if (i < count_.load(std::memory_order_relaxed)) {
+            counters_[i].calls.fetch_add(1, std::memory_order_relaxed);
             if (entry) {
-                entry_calls_[i].fetch_add(1, std::memory_order_relaxed);
+                counters_[i].entry_calls.fetch_add(1, std::memory_order_relaxed);
             }
         }
     }
@@ -201,36 +226,47 @@ public:
                   const uint64_t xmm0[2]) noexcept;
     // An exit whose entry line was rate limited: counted, not logged.
     void count_exit_only(size_t i) noexcept {
-        if (i < count_) {
-            exit_calls_[i].fetch_add(1, std::memory_order_relaxed);
+        if (i < count_.load(std::memory_order_relaxed)) {
+            counters_[i].exit_calls.fetch_add(1, std::memory_order_relaxed);
         }
     }
-    uint64_t exit_calls(size_t i) const { return exit_calls_[i].load(std::memory_order_relaxed); }
-    uint64_t exit_unpaired(size_t i) const { return exit_unpaired_[i].load(std::memory_order_relaxed); }
+    uint64_t exit_calls(size_t i) const noexcept { return counters_[i].exit_calls.load(std::memory_order_relaxed); }
+    uint64_t exit_unpaired(size_t i) const noexcept { return counters_[i].exit_unpaired.load(std::memory_order_relaxed); }
 
-    uint64_t calls(size_t i) const { return calls_[i].load(std::memory_order_relaxed); }
-    uint64_t logged(size_t i) const { return logged_[i].load(std::memory_order_relaxed); }
-    uint64_t entry_calls(size_t i) const { return entry_calls_[i].load(std::memory_order_relaxed); }
+    uint64_t calls(size_t i) const noexcept { return counters_[i].calls.load(std::memory_order_relaxed); }
+    uint64_t logged(size_t i) const noexcept { return counters_[i].logged.load(std::memory_order_relaxed); }
+    uint64_t entry_calls(size_t i) const noexcept { return counters_[i].entry_calls.load(std::memory_order_relaxed); }
     const std::string& out_path() const { return out_path_; }
 
     // `"guest_probes": {...}` body for the boot report.
     std::string to_json() const;
 
 private:
-    std::vector<ProbeSpec> specs_;  // sorted by address
-    std::unique_ptr<std::atomic<uint64_t>[]> calls_;
-    std::unique_ptr<std::atomic<uint64_t>[]> entry_calls_;
-    std::unique_ptr<std::atomic<uint64_t>[]> logged_;
-    std::unique_ptr<std::atomic<uint64_t>[]> exit_calls_;
-    std::unique_ptr<std::atomic<uint64_t>[]> exit_unpaired_;
-    size_t count_ = 0;
+    void clear_locked() noexcept;
+
+    // 64-byte slot per probe avoids false sharing across concurrent guest threads without alignas padding warnings.
+    struct ProbeCounters {
+        std::atomic<uint64_t> calls{0};
+        std::atomic<uint64_t> entry_calls{0};
+        std::atomic<uint64_t> logged{0};
+        std::atomic<uint64_t> exit_calls{0};
+        std::atomic<uint64_t> exit_unpaired{0};
+        uint64_t pad_[3] = {};
+    };
+    static_assert(sizeof(ProbeCounters) == 64, "ProbeCounters should occupy one cache line");
+
+    // Hot lookup state packed together for single-cache-line inactive check & range reject.
+    std::atomic<size_t> count_{0};
     uint64_t min_ = 0;
     uint64_t max_ = 0;
     uint64_t budget_ = kDefaultLineBudget;
+    std::array<uint64_t, kMaxProbes> addrs_{};  // sorted runtime VAs
+    std::array<ProbeCounters, kMaxProbes> counters_{};
+    std::vector<ProbeSpec> specs_;  // sorted by address
     std::atomic<uint64_t> lines_{0};
     std::atomic<uint64_t> seq_{0};
     std::string out_path_;
-    std::mutex file_mutex_;
+    mutable std::mutex file_mutex_;
     std::FILE* file_ = nullptr;
     bool file_failed_ = false;
 

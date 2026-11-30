@@ -12,6 +12,8 @@
 // global stays watched across swaps. Stores made by the kernel (ReadFile into a buffer, ...) do not
 // trap. Addresses come from the command line; no game data here.
 
+#include <atomic>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,6 +30,84 @@ struct HwWatchSpec {
 };
 
 constexpr size_t kHwWatchSlots = 4;
+
+// Lock-free active flag + monotone bounding box [min_addr, max_addr) for watched slots.
+// Inactive check is a single relaxed atomic load; active range reject is lock-free and never
+// produces a false negative while slots move (expands before shrinking).
+struct HwWatchBounds {
+    std::atomic<bool> active{false};
+    std::atomic<uint64_t> min_addr{UINT64_MAX};
+    std::atomic<uint64_t> max_addr{0};
+
+    bool is_active() const noexcept { return active.load(std::memory_order_relaxed); }
+
+    bool may_overlap(uint64_t addr, size_t len) const noexcept {
+        if (!active.load(std::memory_order_relaxed) || len == 0) {
+            return false;
+        }
+        const uint64_t hi = max_addr.load(std::memory_order_acquire);
+        if (hi == 0 || addr >= hi) {
+            return false;
+        }
+        const uint64_t lo = min_addr.load(std::memory_order_acquire);
+        if (addr < lo && static_cast<uint64_t>(len) <= lo - addr) {
+            return false;
+        }
+        return true;
+    }
+
+    void set_active(bool on) noexcept { active.store(on, std::memory_order_release); }
+
+    void reset() noexcept {
+        active.store(false, std::memory_order_release);
+        max_addr.store(0, std::memory_order_release);
+        min_addr.store(UINT64_MAX, std::memory_order_release);
+    }
+
+    void update(const uint64_t* addrs, const uint8_t* lens, size_t count) noexcept {
+        uint64_t new_min = UINT64_MAX;
+        uint64_t new_max = 0;
+        const size_t n = count < kHwWatchSlots ? count : kHwWatchSlots;
+        for (size_t i = 0; i < n; ++i) {
+            const uint64_t a = addrs[i];
+            if (a == 0) {
+                continue;
+            }
+            const uint64_t l = lens[i] == 0 ? uint64_t{1} : static_cast<uint64_t>(lens[i]);
+            const uint64_t end = (UINT64_MAX - a < l) ? UINT64_MAX : (a + l);
+            if (a < new_min) {
+                new_min = a;
+            }
+            if (end > new_max) {
+                new_max = end;
+            }
+        }
+        if (new_max == 0) {
+            max_addr.store(0, std::memory_order_release);
+            min_addr.store(UINT64_MAX, std::memory_order_release);
+            return;
+        }
+        const uint64_t old_min = min_addr.load(std::memory_order_relaxed);
+        const uint64_t old_max = max_addr.load(std::memory_order_relaxed);
+        if (new_min < old_min) {
+            min_addr.store(new_min, std::memory_order_release);
+        }
+        if (new_max > old_max) {
+            max_addr.store(new_max, std::memory_order_release);
+        }
+        if (new_min > old_min) {
+            min_addr.store(new_min, std::memory_order_release);
+        }
+        if (new_max < old_max) {
+            max_addr.store(new_max, std::memory_order_release);
+        }
+    }
+};
+
+// Fast lock-free execution-path checks: single relaxed atomic load when inactive; bounding-box
+// range fast-reject when active.
+bool hw_watch_active() noexcept;
+bool hw_watch_may_overlap(uint64_t addr, size_t len) noexcept;
 
 // Parses "[name=]ADDR[,OFF...][:LEN]": hexadecimal ADDR/OFF (optional 0x), LEN decimal 1/2/4/8
 // (default 8). At most 8 chain entries. False on malformed text or a zero address.
