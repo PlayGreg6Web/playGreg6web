@@ -237,6 +237,8 @@ struct ExecutorStats {
     uint64_t recovery_ns_total = 0;
     uint64_t recovery_replayed_packets = 0;   // journal packets re-dispatched onto the new device
     uint64_t recovery_replay_errors = 0;      // ... that the executor rejected (packet errors during the replay)
+    uint64_t recovery_replay_device_errors = 0;      // device errors the replayed creations raised again (not in device_errors)
+    uint64_t recovery_replay_pipeline_failures = 0;  // rebuilt pipelines failing as before the loss (not in async_pipeline_failures)
     uint64_t recovery_frames_dropped = 0;     // the frame that was being built when the device was lost
     uint64_t recovery_gpu_resources_reset = 0;  // render-target / storage resources re-created empty (GPU-written)
     uint64_t journal_bytes = 0;               // live journal size (creations + content)

@@ -1560,6 +1560,7 @@ struct NativeExecutor::Impl {
                         if (self->worker_errors.size() < 64) self->worker_errors.push_back(to_string(msg));
                         return;
                     }
+                    if (self->replayed_error()) return;
                     ++self->stats.device_errors;
                     ++self->unattributed_errors;
                     self->last_unattributed_present = self->stats.present_packets;
@@ -3819,6 +3820,15 @@ struct NativeExecutor::Impl {
     // invalid object is never hidden from the report; the caller marks the object invalid.
     // Dawn's error scopes are synchronous: the pop's callback runs inside PopErrorScope (AllowSpontaneous), so
     // no WaitAny round trip per created object; WaitAny only when it did not.
+    // A creation replayed onto a recovered device (journal_replay) raises the error it raised the first time
+    // (a title layout over a per-stage limit, ...): counted apart, not as a new device error.
+    bool replayed_error() {
+        if (!replaying) return false;
+        ++stats.recovery_replay_device_errors;
+        device_error_kinds.record_replayed();
+        return true;
+    }
+
     template <class F>
     bool created_valid(F&& create) {
         device.PushErrorScope(wgpu::ErrorFilter::Validation);
@@ -3841,6 +3851,7 @@ struct NativeExecutor::Impl {
             instance.WaitAny(fut, kWaitForever);
         }
         if (!sr.error) return true;
+        if (replayed_error()) return false;
         ++stats.device_errors;
         stats.last_device_error = sr.message;
         device_error_kinds.record(cur_opcode, sr.message);
@@ -6948,14 +6959,18 @@ struct NativeExecutor::Impl {
     }
 
     void pipe_failed(const PendingPipe& st, const char* what, const AsyncSlot& slot) {
-        ++stats.async_pipeline_failures;
         slot.failed = true;
+        const std::string kind = classify_pipeline_failure(st.message);
+        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
+        if (replayed_pipeline_failure(stats.async_failure_groups, group, replaying || stats.recoveries != 0)) {
+            ++stats.recovery_replay_pipeline_failures;
+            return;
+        }
+        ++stats.async_pipeline_failures;
         const std::string msg = std::string("async ") + what + " pipeline [vs=" + hash_hex(slot.vs_hash) +
                                 " fs=" + hash_hex(slot.fs_hash) + "]: " + st.message;
         stats.last_device_error = msg;
-        const std::string kind = classify_pipeline_failure(st.message);
         ++stats.async_failure_kinds[kind];
-        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
         if (++stats.async_failure_groups[group] == 1) stats.async_failure_samples[group] = failure_sample(st.message);
         if (stats.device_error_log.size() < 20) stats.device_error_log.push_back(msg);
         if (stats.async_pipeline_failures <= 16) std::fprintf(stderr, "[native_exec] %s\n", msg.substr(0, 600).c_str());
@@ -13219,6 +13234,8 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_ms", st.recovery_ns_total / 1000000ull);
     num("recovery_replayed_packets", st.recovery_replayed_packets);
     num("recovery_replay_errors", st.recovery_replay_errors);
+    num("recovery_replay_device_errors", st.recovery_replay_device_errors);
+    num("recovery_replay_pipeline_failures", st.recovery_replay_pipeline_failures);
     num("recovery_frames_dropped", st.recovery_frames_dropped);
     num("recovery_gpu_resources_reset", st.recovery_gpu_resources_reset);
     num("journal_bytes", st.journal_bytes);
@@ -13641,7 +13658,6 @@ std::string NativeExecutor::stats_json() const {
         bn("io_slow", st.blob_io_slow);
         j += "}, ";
     }
-    if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
     if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
     if (impl_->options.gpu_error_scopes || impl_->error_scope_log.total() > 0) {
         j += "\"error_scopes\": " + impl_->error_scope_log.json() + ", ";

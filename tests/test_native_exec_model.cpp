@@ -1394,6 +1394,10 @@ void test_fit_failure_classes() {
         CHECK(top[0].kind == "other" && top[0].vs == 0xABu && top[0].fs == 0xCDu && top[0].count == 2);
         CHECK(top[0].sample == "first");
         CHECK(top[1].count == 1 && top[1].sample.empty());
+        // after a recovery a known group failing again is the replay's rebuild; a new group still counts
+        CHECK(!replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCD), false));
+        CHECK(replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCD), true));
+        CHECK(!replayed_pipeline_failure(g, failure_group_key("other", 0xAB, 0xCE), true));
     }
 
     // Unused title groups become padding; used and WGSL-built ones stay.
@@ -1747,6 +1751,17 @@ void test_device_error_kinds() {
         CHECK(cj.find("\"cascade_total\": 7") != std::string::npos);
         CHECK(cj.find("\"cascade\": true, \"text\": \"Entry point pgN_missing_entry") != std::string::npos);
         CHECK(cj.find("\"cascade\": false, \"text\": \"root failure\"") != std::string::npos);
+    }
+    {
+        // the recovery replay re-raising a known error: no new root error and no row of its own
+        DeviceErrorKinds r;
+        r.record(22, "storage buffers (17) over the limit (16)");
+        r.record_replayed(3);
+        CHECK(r.total() == 1 && r.root_total() == 1 && r.replayed_total() == 3);
+        CHECK(r.count(22, "storage buffers (1) over the limit (1)") == 1);
+        const std::string rj = r.json();
+        CHECK(rj.find("\"replayed_total\": 3") != std::string::npos);
+        CHECK(rj.find("\"count\": 3") == std::string::npos);
     }
     CHECK(k.json().find("\"other\": 0") == std::string::npos);  // past the row cap the rest is "other"
 }
