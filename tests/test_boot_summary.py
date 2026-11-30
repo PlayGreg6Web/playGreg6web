@@ -117,6 +117,14 @@ class BootSummaryTest(unittest.TestCase):
         self.assertRegex(out, r"draws_100_999\s+9 draws\s+1 dispatches\s+0x0000000000000002 x10")
         self.assertNotIn("binding fallbacks", bs.summarize(base()))
 
+    def test_intentional_stop_is_not_a_fault(self):
+        for kind in ("stop_requested", "wall_time_limit", "dispatch_limit"):
+            r = base()
+            r["fault_record"] = {"kind": kind, "elapsed_ms": 90000, "rip": "0x140001000", "target": "0x140001000"}
+            out = bs.summarize(r)
+            self.assertIn(f"ended: stopped at limit ({kind}, status limit_reached)", out)
+            self.assertNotIn("FAULT", out)
+
     def test_missing_sections_skipped(self):
         out = bs.summarize({"status": "limit_reached", "elapsed_ms": 1000})
         self.assertIn("gpu errors: none", out)

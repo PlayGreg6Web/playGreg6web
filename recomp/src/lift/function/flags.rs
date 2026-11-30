@@ -5,7 +5,7 @@ use iced_x86::ConditionCode;
 
 use crate::lift::Support;
 
-use super::{Flag, FunctionLifter, R, imm, parse_const, ty, unsupported};
+use super::{Flag, FunctionLifter, R, imm, mask, parse_const, sign_extend_u64, ty, unsupported};
 
 /// High-level origin of the current block's live arithmetic flags, used to fuse
 /// `cmp`/`test`/ALU/shift/bit-scan -> `jcc`/`setcc`/`cmovcc` into a single direct `icmp`
@@ -15,7 +15,8 @@ pub(in crate::lift) enum FlagSource {
     /// Constant zero flags (`xor r, r`, `sub r, r`, `cmp r, r`): `CF=0, OF=0, ZF=1, SF=0, PF=1`;
     /// all 16 x86 CCs lower to a boolean constant.
     ConstZero,
-    /// `a - b` (`cmp`, `sub`, `neg`): all 10 relational CCs plus `s`/`ns` lower directly.
+    /// `a - b` (`cmp`, `sub`, `neg`): all 10 relational CCs plus `s`/`ns` lower directly;
+    /// when `b` is a lift-time constant (or `a == "0"` for `neg`), `o`/`no` also fuse to 1 `icmp`.
     Compare {
         a: String,
         b: String,
@@ -26,23 +27,34 @@ pub(in crate::lift) enum FlagSource {
     /// `result`; all non-parity CCs lower directly to a constant or one `icmp <pred> result, 0`.
     LogicZero { result: String, bits: u32 },
     /// `add a, b` (`result = a + b`): `e`/`ne`/`s`/`ns` test `result` vs 0; `b`/`ae` test
-    /// `result <u a` / `result >=u a`.
+    /// `result <u a` / `result >=u a`. When `b_const` is `Some(c)`, all 14 non-parity CCs
+    /// (including `be`/`a`/`l`/`ge`/`le`/`g`/`o`/`no`) fuse to a single `icmp` or constant.
     Add {
         a: String,
+        b_const: Option<u64>,
         result: String,
         bits: u32,
     },
     /// Immediate shift (`shl`/`shr`/`sar`, 32/64-bit `shld`/`shrd`, `1 <= c < bits`):
     /// `e`/`ne`/`s`/`ns` test `result` vs 0; `b`/`ae` test bit `cf_bit` of `src`.
+    /// When `of_zero` is true (`sar`), `o`/`no`/`l`/`ge`/`le`/`g` also fuse directly.
     ShiftImm {
         result: String,
         src: String,
         cf_bit: u32,
+        of_zero: bool,
         bits: u32,
     },
-    /// Result (`bzhi`, `adc`, `sbb`, overshifted imm `shl`/`shr`/`sar`, 16-bit `shld`/`shrd`):
-    /// `e`/`ne`/`s`/`ns` lower directly to `icmp eq/ne/slt/sge result, 0`.
-    ResultZeroSign { result: String, bits: u32 },
+    /// Result (`adc`, `sbb`, overshifted imm `shl`/`shr`/`sar`, 16-bit `shld`/`shrd`):
+    /// `e`/`ne`/`s`/`ns` lower directly to `icmp eq/ne/slt/sge result, 0`; when `of_zero` is
+    /// true (overshifted imm `sar`), `o`/`no`/`l`/`ge`/`le`/`g` also fuse directly.
+    ResultZeroSign {
+        result: String,
+        of_zero: bool,
+        bits: u32,
+    },
+    /// Same-register `sbb r, r` (`-CF`): `CF=SF=AF=cf, ZF=!cf, OF=0, PF=1`; all 16 CCs fuse.
+    SbbSelf { cf: String },
     /// `blsi` (`r = s & -s`): `OF=0`, `CF=(r!=0)`, `ZF=(r==0)`, `SF=msb(r)`.
     Blsi { result: String, bits: u32 },
     /// `blsr` (`r = s & (s - 1)`): `OF=0`, `CF=(src==0)`, `ZF=(r==0)`, `SF=msb(r)`.
@@ -51,15 +63,28 @@ pub(in crate::lift) enum FlagSource {
         result: String,
         bits: u32,
     },
+    /// `blsmsk` (`r = s ^ (s - 1)`): `OF=0`, `ZF=0`, `CF=(src==0)`, `SF=msb(r)`.
+    Blsmsk {
+        src: String,
+        result: String,
+        bits: u32,
+    },
+    /// `bzhi`: `OF=0`, `ZF=(result==0)`, `SF=msb(result)`, `CF = cf_const.unwrap_or(n >= bits)`.
+    Bzhi {
+        result: String,
+        n: Option<String>,
+        cf_const: Option<bool>,
+        bits: u32,
+    },
     /// `dec a` (`result = a - 1`, preserving `CF`): `e`/`ne`/`s`/`ns` test `result` vs 0;
-    /// `l`/`ge`/`le`/`g` test `a` vs 1.
+    /// `l`/`ge`/`le`/`g` test `a` vs 1; `o`/`no` test `a` vs `INT_MIN`.
     Dec {
         a: String,
         result: String,
         bits: u32,
     },
     /// `inc a` (`result = a + 1`, preserving `CF`): `e`/`ne`/`s`/`ns` test `result` vs 0;
-    /// `l`/`ge`/`le`/`g` test `a` vs -1.
+    /// `l`/`ge`/`le`/`g` test `a` vs -1; `o`/`no` test `result` vs `INT_MIN`.
     Inc {
         a: String,
         result: String,
@@ -193,6 +218,129 @@ impl FunctionLifter<'_> {
         }
     }
 
+    /// Signed overflow (`OF`, or `!OF` when `negate`) of `a + c` for a constant `c`, as a single
+    /// `icmp` (or constant when `c == 0`).
+    pub(super) fn const_add_of(&mut self, a: &str, c: u64, bits: u32, negate: bool) -> String {
+        let c = c & mask(bits);
+        if c == 0 {
+            return if negate { "true" } else { "false" }.to_string();
+        }
+        let t = ty(bits);
+        let min_u = 1u64 << (bits - 1);
+        let cs = sign_extend_u64(c, bits) as i64;
+        let min_s = sign_extend_u64(min_u, bits) as i64;
+        let max_s = (min_u - 1) as i64;
+        if cs > 0 {
+            let bound = imm(max_s.wrapping_sub(cs) as u64, bits);
+            let pred = if negate { "sle" } else { "sgt" };
+            self.val(&format!("icmp {pred} {t} {a}, {bound}"))
+        } else {
+            let bound = imm(min_s.wrapping_sub(cs) as u64, bits);
+            let pred = if negate { "sge" } else { "slt" };
+            self.val(&format!("icmp {pred} {t} {a}, {bound}"))
+        }
+    }
+
+    /// Signed overflow (`OF`, or `!OF` when `negate`) of `a - c` for a constant `c`, as a single
+    /// `icmp` (or constant when `c == 0`).
+    pub(super) fn const_sub_of(&mut self, a: &str, c: u64, bits: u32, negate: bool) -> String {
+        let c = c & mask(bits);
+        if c == 0 {
+            return if negate { "true" } else { "false" }.to_string();
+        }
+        let t = ty(bits);
+        let min_u = 1u64 << (bits - 1);
+        let cs = sign_extend_u64(c, bits) as i64;
+        let min_s = sign_extend_u64(min_u, bits) as i64;
+        let max_s = (min_u - 1) as i64;
+        if c == min_u {
+            let pred = if negate { "slt" } else { "sge" };
+            self.val(&format!("icmp {pred} {t} {a}, 0"))
+        } else if cs > 0 {
+            let bound = imm(min_s.wrapping_add(cs) as u64, bits);
+            let pred = if negate { "sge" } else { "slt" };
+            self.val(&format!("icmp {pred} {t} {a}, {bound}"))
+        } else {
+            let bound = imm(max_s.wrapping_add(cs) as u64, bits);
+            let pred = if negate { "sle" } else { "sgt" };
+            self.val(&format!("icmp {pred} {t} {a}, {bound}"))
+        }
+    }
+
+    /// Auxiliary carry (`AF`) of `a + c` (no carry-in) for constant `c`: `"false"` when
+    /// `(c & 0xF) == 0`, otherwise `(a & 0xF) >= 16 - (c & 0xF)`.
+    pub(super) fn const_add_af(&mut self, a: &str, c: u64, bits: u32) -> String {
+        let clo = c & 0xF;
+        if clo == 0 {
+            return "false".to_string();
+        }
+        let t = ty(bits);
+        let low = self.val(&format!("and {t} {a}, 15"));
+        let threshold = 16 - clo;
+        if threshold == 15 {
+            self.val(&format!("icmp eq {t} {low}, 15"))
+        } else {
+            self.val(&format!("icmp uge {t} {low}, {threshold}"))
+        }
+    }
+
+    /// Auxiliary borrow (`AF`) of `a - c` (no borrow-in) for constant `c`: `"false"` when
+    /// `(c & 0xF) == 0`, otherwise `(a & 0xF) < (c & 0xF)`.
+    pub(super) fn const_sub_af(&mut self, a: &str, c: u64, bits: u32) -> String {
+        let clo = c & 0xF;
+        if clo == 0 {
+            return "false".to_string();
+        }
+        let t = ty(bits);
+        let low = self.val(&format!("and {t} {a}, 15"));
+        if clo == 1 {
+            self.val(&format!("icmp eq {t} {low}, 0"))
+        } else {
+            self.val(&format!("icmp ult {t} {low}, {clo}"))
+        }
+    }
+
+    /// Computes and stores OF and AF of `r = a + b` (or `a - b` when `sub`) without carry-in,
+    /// using single-`icmp` / constant formulas when an operand is a lift-time constant.
+    pub(super) fn set_of_af_no_carry(
+        &mut self,
+        a: &str,
+        b: &str,
+        r: Option<&str>,
+        bits: u32,
+        sub: bool,
+    ) {
+        let const_rhs = if !sub {
+            parse_const(b, bits)
+                .map(|c| (a, c))
+                .or_else(|| parse_const(a, bits).map(|c| (b, c)))
+        } else {
+            parse_const(b, bits).map(|c| (a, c))
+        };
+        if let Some((dyn_op, c)) = const_rhs {
+            if self.flag_live(Flag::Of) {
+                let of = if sub {
+                    self.const_sub_of(dyn_op, c, bits, false)
+                } else {
+                    self.const_add_of(dyn_op, c, bits, false)
+                };
+                self.set_flag(Flag::Of, &of);
+            }
+            if self.flag_live(Flag::Af) {
+                let af = if sub {
+                    self.const_sub_af(dyn_op, c, bits)
+                } else {
+                    self.const_add_af(dyn_op, c, bits)
+                };
+                self.set_flag(Flag::Af, &af);
+            }
+            return;
+        }
+        if let Some(r) = r {
+            self.set_of_af(a, b, r, bits, sub);
+        }
+    }
+
     /// Computes and stores OF and AF of `r = a + b` (or `a - b` when `sub`) when they are live.
     pub(super) fn set_of_af(&mut self, a: &str, b: &str, r: &str, bits: u32, sub: bool) {
         let t = ty(bits);
@@ -300,6 +448,18 @@ impl FunctionLifter<'_> {
                         let r = diff.unwrap_or_else(|| self.val(&format!("sub {t} {a}, {b}")));
                         Some(self.val(&format!("icmp sge {t} {r}, 0")))
                     }
+                    C::o | C::no => {
+                        let negate = cc == C::no;
+                        if let Some(c) = parse_const(&b, bits) {
+                            Some(self.const_sub_of(&a, c, bits, negate))
+                        } else if a == "0" {
+                            let min = imm(1u64 << (bits - 1), bits);
+                            let pred = if negate { "ne" } else { "eq" };
+                            Some(self.val(&format!("icmp {pred} {t} {b}, {min}")))
+                        } else {
+                            None
+                        }
+                    }
                     _ => None,
                 }
             }
@@ -317,22 +477,66 @@ impl FunctionLifter<'_> {
                     _ => None,
                 }
             }
-            FlagSource::Add { a, result, bits } => {
+            FlagSource::Add {
+                a,
+                b_const,
+                result,
+                bits,
+            } => {
                 let t = ty(bits);
-                match cc {
-                    C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
-                    C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
-                    C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
-                    C::ns => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
-                    C::b => Some(self.val(&format!("icmp ult {t} {result}, {a}"))),
-                    C::ae => Some(self.val(&format!("icmp uge {t} {result}, {a}"))),
-                    _ => None,
+                if let Some(c) = b_const {
+                    let c = c & mask(bits);
+                    if c == 0 {
+                        return match cc {
+                            C::o | C::b => Some("false".to_string()),
+                            C::no | C::ae => Some("true".to_string()),
+                            C::e | C::be => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
+                            C::ne | C::a => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
+                            C::s | C::l => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                            C::ns | C::ge => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                            C::le => Some(self.val(&format!("icmp sle {t} {result}, 0"))),
+                            C::g => Some(self.val(&format!("icmp sgt {t} {result}, 0"))),
+                            _ => None,
+                        };
+                    }
+                    let min_u = 1u64 << (bits - 1);
+                    let neg_c = imm(0u64.wrapping_sub(c) & mask(bits), bits);
+                    match cc {
+                        C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
+                        C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
+                        C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                        C::ns => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                        // For `c != 0`: `a + c == 0 (mod 2^N)` implies `a == -c != 0`, so `CF == 1`;
+                        // hence `CF | ZF == CF == (a >=u -c)`.
+                        C::b | C::be => Some(self.val(&format!("icmp uge {t} {a}, {neg_c}"))),
+                        C::ae | C::a => Some(self.val(&format!("icmp ult {t} {a}, {neg_c}"))),
+                        C::o => Some(self.const_add_of(&a, c, bits, false)),
+                        C::no => Some(self.const_add_of(&a, c, bits, true)),
+                        C::l | C::le if c == min_u => Some("true".to_string()),
+                        C::ge | C::g if c == min_u => Some("false".to_string()),
+                        C::l => Some(self.val(&format!("icmp slt {t} {a}, {neg_c}"))),
+                        C::ge => Some(self.val(&format!("icmp sge {t} {a}, {neg_c}"))),
+                        C::le => Some(self.val(&format!("icmp sle {t} {a}, {neg_c}"))),
+                        C::g => Some(self.val(&format!("icmp sgt {t} {a}, {neg_c}"))),
+                        _ => None,
+                    }
+                } else {
+                    match cc {
+                        C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
+                        C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
+                        C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                        C::ns => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                        C::b => Some(self.val(&format!("icmp ult {t} {result}, {a}"))),
+                        C::ae => Some(self.val(&format!("icmp uge {t} {result}, {a}"))),
+                        _ => None,
+                    }
                 }
             }
             FlagSource::ShiftImm {
                 result,
                 src,
                 cf_bit,
+                of_zero,
                 bits,
             } => {
                 let t = ty(bits);
@@ -341,6 +545,12 @@ impl FunctionLifter<'_> {
                     C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
                     C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
                     C::ns => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    C::o if of_zero => Some("false".to_string()),
+                    C::no if of_zero => Some("true".to_string()),
+                    C::l if of_zero => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                    C::ge if of_zero => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    C::le if of_zero => Some(self.val(&format!("icmp sle {t} {result}, 0"))),
+                    C::g if of_zero => Some(self.val(&format!("icmp sgt {t} {result}, 0"))),
                     C::b => Some(if cf_bit == 0 {
                         self.val(&format!("trunc {t} {src} to i1"))
                     } else if cf_bit == bits - 1 {
@@ -360,16 +570,33 @@ impl FunctionLifter<'_> {
                     _ => None,
                 }
             }
-            FlagSource::ResultZeroSign { result, bits } => {
+            FlagSource::ResultZeroSign {
+                result,
+                of_zero,
+                bits,
+            } => {
                 let t = ty(bits);
                 match cc {
                     C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
                     C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
                     C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
                     C::ns => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    C::o if of_zero => Some("false".to_string()),
+                    C::no if of_zero => Some("true".to_string()),
+                    C::l if of_zero => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                    C::ge if of_zero => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    C::le if of_zero => Some(self.val(&format!("icmp sle {t} {result}, 0"))),
+                    C::g if of_zero => Some(self.val(&format!("icmp sgt {t} {result}, 0"))),
                     _ => None,
                 }
             }
+            FlagSource::SbbSelf { cf } => match cc {
+                C::o | C::np | C::a | C::g => Some("false".to_string()),
+                C::no | C::p | C::be | C::le => Some("true".to_string()),
+                C::b | C::ne | C::s | C::l => Some(cf),
+                C::ae | C::e | C::ns | C::ge => Some(self.negate_i1(&cf)),
+                C::None => None,
+            },
             FlagSource::Blsi { result, bits } => {
                 let t = ty(bits);
                 match cc {
@@ -400,9 +627,77 @@ impl FunctionLifter<'_> {
                     _ => None,
                 }
             }
-            FlagSource::Dec { a, result, bits } => {
+            FlagSource::Blsmsk { src, result, bits } => {
                 let t = ty(bits);
                 match cc {
+                    C::o | C::e => Some("false".to_string()),
+                    C::no | C::ne => Some("true".to_string()),
+                    C::b | C::be => Some(self.val(&format!("icmp eq {t} {src}, 0"))),
+                    C::ae | C::a => Some(self.val(&format!("icmp ne {t} {src}, 0"))),
+                    C::s | C::l | C::le => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                    C::ns | C::ge | C::g => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    _ => None,
+                }
+            }
+            FlagSource::Bzhi {
+                result,
+                n,
+                cf_const,
+                bits,
+            } => {
+                let t = ty(bits);
+                match cc {
+                    C::o => Some("false".to_string()),
+                    C::no => Some("true".to_string()),
+                    C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
+                    C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
+                    C::s | C::l => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
+                    C::ns | C::ge => Some(self.val(&format!("icmp sge {t} {result}, 0"))),
+                    C::le => Some(self.val(&format!("icmp sle {t} {result}, 0"))),
+                    C::g => Some(self.val(&format!("icmp sgt {t} {result}, 0"))),
+                    C::b => match cf_const {
+                        Some(v) => Some(if v { "true" } else { "false" }.to_string()),
+                        None => {
+                            let nv = n.expect("dynamic bzhi n");
+                            Some(self.val(&format!("icmp uge {t} {nv}, {bits}")))
+                        }
+                    },
+                    C::ae => match cf_const {
+                        Some(v) => Some(if v { "false" } else { "true" }.to_string()),
+                        None => {
+                            let nv = n.expect("dynamic bzhi n");
+                            Some(self.val(&format!("icmp ult {t} {nv}, {bits}")))
+                        }
+                    },
+                    C::be => match cf_const {
+                        Some(true) => Some("true".to_string()),
+                        Some(false) => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
+                        None => {
+                            let nv = n.expect("dynamic bzhi n");
+                            let cf = self.val(&format!("icmp uge {t} {nv}, {bits}"));
+                            let zf = self.val(&format!("icmp eq {t} {result}, 0"));
+                            Some(self.or_i1(&cf, &zf))
+                        }
+                    },
+                    C::a => match cf_const {
+                        Some(true) => Some("false".to_string()),
+                        Some(false) => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
+                        None => {
+                            let nv = n.expect("dynamic bzhi n");
+                            let ncf = self.val(&format!("icmp ult {t} {nv}, {bits}"));
+                            let nzf = self.val(&format!("icmp ne {t} {result}, 0"));
+                            Some(self.val(&format!("and i1 {ncf}, {nzf}")))
+                        }
+                    },
+                    _ => None,
+                }
+            }
+            FlagSource::Dec { a, result, bits } => {
+                let t = ty(bits);
+                let min = imm(1u64 << (bits - 1), bits);
+                match cc {
+                    C::o => Some(self.val(&format!("icmp eq {t} {a}, {min}"))),
+                    C::no => Some(self.val(&format!("icmp ne {t} {a}, {min}"))),
                     C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
                     C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
                     C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),
@@ -416,7 +711,10 @@ impl FunctionLifter<'_> {
             }
             FlagSource::Inc { a, result, bits } => {
                 let t = ty(bits);
+                let min = imm(1u64 << (bits - 1), bits);
                 match cc {
+                    C::o => Some(self.val(&format!("icmp eq {t} {result}, {min}"))),
+                    C::no => Some(self.val(&format!("icmp ne {t} {result}, {min}"))),
                     C::e => Some(self.val(&format!("icmp eq {t} {result}, 0"))),
                     C::ne => Some(self.val(&format!("icmp ne {t} {result}, 0"))),
                     C::s => Some(self.val(&format!("icmp slt {t} {result}, 0"))),

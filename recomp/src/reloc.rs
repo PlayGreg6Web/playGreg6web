@@ -257,14 +257,17 @@ impl BaseRelocTable {
     /// Both [`Self::sites`] and [`Self::diagnostics`] are returned in deterministic canonical
     /// sorted order regardless of block or entry order in `dir`.
     pub fn parse_bytes(dir: &[u8]) -> Result<Self, BaseRelocError> {
-        let mut raw_sites = Vec::new();
+        let mut raw_sites = Vec::with_capacity(dir.len() / 4);
         let mut diagnostics = Vec::new();
         let mut blocks_parsed = 0usize;
         let mut offset = 0usize;
 
         while offset < dir.len() {
             let rest = &dir[offset..];
-            if rest.iter().all(|&b| b == 0) {
+            if (rest.len() < BASE_RELOC_BLOCK_HEADER_LEN
+                || rest[..BASE_RELOC_BLOCK_HEADER_LEN] == [0; 8])
+                && rest.iter().all(|&b| b == 0)
+            {
                 break;
             }
             if rest.len() < BASE_RELOC_BLOCK_HEADER_LEN {
@@ -292,17 +295,17 @@ impl BaseRelocTable {
                 });
             }
 
-            let size = usize::try_from(block_size).map_err(|_| BaseRelocError::IntegerOverflow {
-                context: "block size",
-                offset,
-            })?;
-            let next_offset =
-                offset
-                    .checked_add(size)
-                    .ok_or(BaseRelocError::IntegerOverflow {
-                        context: "block end offset",
-                        offset,
-                    })?;
+            let size =
+                usize::try_from(block_size).map_err(|_| BaseRelocError::IntegerOverflow {
+                    context: "block size",
+                    offset,
+                })?;
+            let next_offset = offset
+                .checked_add(size)
+                .ok_or(BaseRelocError::IntegerOverflow {
+                    context: "block end offset",
+                    offset,
+                })?;
             if next_offset > dir.len() {
                 return Err(BaseRelocError::TruncatedBlock {
                     offset,
@@ -389,40 +392,44 @@ impl BaseRelocTable {
             offset = next_offset;
         }
 
-        // Canonical deterministic ordering, deduplication, and overlap validation.
+        // Canonical deterministic ordering, deduplication, and overlap validation in place.
         raw_sites.sort_unstable();
-        let mut sites: Vec<BaseRelocSite> = Vec::with_capacity(raw_sites.len());
-        for site in raw_sites {
-            match sites.last().copied() {
-                Some(prev) if prev == site => {
+        let mut write_idx = 0usize;
+        for read_idx in 0..raw_sites.len() {
+            let site = raw_sites[read_idx];
+            if write_idx > 0 {
+                let prev = raw_sites[write_idx - 1];
+                if prev == site {
                     diagnostics.push(BaseRelocDiagnostic::DuplicateSite {
                         rva: site.rva,
                         kind: site.kind,
                     });
+                    continue;
                 }
-                Some(prev) => {
-                    let prev_end = prev.checked_end_rva().ok_or(BaseRelocError::IntegerOverflow {
+                let prev_end = prev
+                    .checked_end_rva()
+                    .ok_or(BaseRelocError::IntegerOverflow {
                         context: "previous site end RVA",
                         offset: 0,
                     })?;
-                    if prev_end > site.rva {
-                        return Err(BaseRelocError::OverlappingSites {
-                            first_rva: prev.rva,
-                            first_width: prev.kind.width(),
-                            second_rva: site.rva,
-                        });
-                    }
-                    sites.push(site);
+                if prev_end > site.rva {
+                    return Err(BaseRelocError::OverlappingSites {
+                        first_rva: prev.rva,
+                        first_width: prev.kind.width(),
+                        second_rva: site.rva,
+                    });
                 }
-                None => sites.push(site),
             }
+            raw_sites[write_idx] = site;
+            write_idx += 1;
         }
+        raw_sites.truncate(write_idx);
 
         diagnostics.sort_unstable();
         diagnostics.dedup();
 
         Ok(Self {
-            sites,
+            sites: raw_sites,
             diagnostics,
             blocks_parsed,
         })
@@ -858,7 +865,8 @@ mod tests {
         if entries.len() % 2 != 0 {
             entries.push(0); // IMAGE_REL_BASED_ABSOLUTE padding to 4-byte boundary
         }
-        let block_size = (BASE_RELOC_BLOCK_HEADER_LEN + entries.len() * BASE_RELOC_ENTRY_LEN) as u32;
+        let block_size =
+            (BASE_RELOC_BLOCK_HEADER_LEN + entries.len() * BASE_RELOC_ENTRY_LEN) as u32;
         let mut out = Vec::with_capacity(block_size as usize);
         out.extend_from_slice(&page_rva.to_le_bytes());
         out.extend_from_slice(&block_size.to_le_bytes());
@@ -1049,7 +1057,8 @@ mod tests {
                 0,
             ],
         );
-        let parsed = BaseRelocTable::parse_bytes(&valid_highadj).expect("valid HIGHADJ skips param");
+        let parsed =
+            BaseRelocTable::parse_bytes(&valid_highadj).expect("valid HIGHADJ skips param");
         assert_eq!(
             parsed.sites(),
             &[BaseRelocSite {
@@ -1076,10 +1085,8 @@ mod tests {
         ));
 
         // page_rva + page_offset overflows u32.
-        let rva_overflow = build_reloc_block(
-            0xFFFF_F800,
-            &[encode_entry(IMAGE_REL_BASED_DIR64, 0x800)],
-        );
+        let rva_overflow =
+            build_reloc_block(0xFFFF_F800, &[encode_entry(IMAGE_REL_BASED_DIR64, 0x800)]);
         assert_eq!(
             BaseRelocTable::parse_bytes(&rva_overflow),
             Err(BaseRelocError::IntegerOverflow {
@@ -1089,10 +1096,8 @@ mod tests {
         );
 
         // Site RVA fits in u32, but rva + 8 (DIR64 width) overflows u32.
-        let dir64_end_overflow = build_reloc_block(
-            0xFFFF_F000,
-            &[encode_entry(IMAGE_REL_BASED_DIR64, 0xFF9)],
-        );
+        let dir64_end_overflow =
+            build_reloc_block(0xFFFF_F000, &[encode_entry(IMAGE_REL_BASED_DIR64, 0xFF9)]);
         assert_eq!(
             BaseRelocTable::parse_bytes(&dir64_end_overflow),
             Err(BaseRelocError::IntegerOverflow {
@@ -1102,10 +1107,8 @@ mod tests {
         );
 
         // Site RVA fits in u32, but rva + 4 (HIGHLOW width) overflows u32.
-        let highlow_end_overflow = build_reloc_block(
-            0xFFFF_F000,
-            &[encode_entry(IMAGE_REL_BASED_HIGHLOW, 0xFFD)],
-        );
+        let highlow_end_overflow =
+            build_reloc_block(0xFFFF_F000, &[encode_entry(IMAGE_REL_BASED_HIGHLOW, 0xFFD)]);
         assert_eq!(
             BaseRelocTable::parse_bytes(&highlow_end_overflow),
             Err(BaseRelocError::IntegerOverflow {
@@ -1309,8 +1312,10 @@ mod tests {
 
         // Directory RVA + size overflowing u32 is rejected as IntegerOverflow.
         let mut overflow_dir = file;
-        overflow_dir[DIR_ENTRY_OFF..DIR_ENTRY_OFF + 4].copy_from_slice(&0xFFFF_F000u32.to_le_bytes());
-        overflow_dir[DIR_ENTRY_OFF + 4..DIR_ENTRY_OFF + 8].copy_from_slice(&0x2000u32.to_le_bytes());
+        overflow_dir[DIR_ENTRY_OFF..DIR_ENTRY_OFF + 4]
+            .copy_from_slice(&0xFFFF_F000u32.to_le_bytes());
+        overflow_dir[DIR_ENTRY_OFF + 4..DIR_ENTRY_OFF + 8]
+            .copy_from_slice(&0x2000u32.to_le_bytes());
         let overflow_pe = Pe64::parse(&overflow_dir).expect("PE header still parses");
         assert_eq!(
             BaseRelocTable::from_pe(&overflow_pe, &overflow_dir),

@@ -321,6 +321,99 @@ fn window_marshaling_of_the_checkout_shims() {
 }
 
 #[test]
+fn window_marshaling_uses_numeric_string_for_crt_conversions() {
+    use ParamMarshal::{CString, NumericString, Plain, Pointee};
+    let catalogue = checkout_catalogue();
+    let plan = |name: &str| param_marshal(catalogue.get(name).expect(name));
+
+    let single_arg_numeric = [
+        "pg6_crt_atof",
+        "pg6_crt_atoi",
+        "pg6_crt_atol",
+        "pg6_crt_atoll",
+    ];
+    for name in single_arg_numeric {
+        assert_eq!(plan(name), [NumericString], "{name}");
+    }
+
+    let float_endptr_numeric = ["pg6_crt_strtod", "pg6_crt_strtof"];
+    for name in float_endptr_numeric {
+        assert_eq!(plan(name), [NumericString, Pointee], "{name}");
+    }
+
+    let int_base_numeric = [
+        "pg6_crt_strtol",
+        "pg6_crt_strtoll",
+        "pg6_crt_strtoul",
+        "pg6_crt_strtoull",
+        "pg6_crt_strtoi64",
+        "pg6_crt_strtoui64",
+        "pg6_crt_wcstoul",
+    ];
+    for name in int_base_numeric {
+        assert_eq!(plan(name), [NumericString, Pointee, Plain], "{name}");
+    }
+
+    // General string shims must remain full CString.
+    assert_eq!(plan("pg6_crt_strlen"), [CString]);
+    assert_eq!(plan("pg6_crt_strcmp"), [CString, CString]);
+    assert_eq!(plan("pg6_crt_strchr"), [CString, Plain]);
+    assert_eq!(plan("pg6_crt_strstr"), [CString, CString]);
+
+    // Verify rendered windowed vs flat thunk C++ for strtoul and wcstoul.
+    let selectors = vec![
+        "api-ms-win-crt-convert-l1-1-0.dll!strtoul".to_string(),
+        "api-ms-win-crt-convert-l1-1-0.dll!wcstoul".to_string(),
+        "api-ms-win-crt-string-l1-1-0.dll!strlen".to_string(),
+    ];
+    let export_plan = plan_exports(&catalogue)
+        .only(&selectors)
+        .expect("numeric and string exports are registered");
+
+    let windowed = render_exports_for(
+        &export_plan,
+        &catalogue,
+        &crate::lift::MemoryModel::translated_window(false),
+    );
+    assert!(
+        windowed
+            .seam
+            .contains("P pg6_seam_numeric_string(Pg6SeamBuffers& buffers, uint64_t guest_va)"),
+        "window seam must declare pg6_seam_numeric_string"
+    );
+    assert!(
+        windowed
+            .seam
+            .contains("buffers.numeric_string(guest_va, sizeof(std::remove_pointer_t<P>))"),
+        "window seam must forward to buffers.numeric_string"
+    );
+    assert!(
+        windowed
+            .source
+            .contains("pg6_seam_numeric_string<const char*>(pg6_buffers, pg6_seam_get_gpr(state, 1))"),
+        "strtoul windowed thunk must use pg6_seam_numeric_string<const char*>"
+    );
+    assert!(
+        windowed
+            .source
+            .contains("pg6_seam_numeric_string<const uint16_t*>(pg6_buffers, pg6_seam_get_gpr(state, 1))"),
+        "wcstoul windowed thunk must use pg6_seam_numeric_string<const uint16_t*>"
+    );
+    assert!(
+        windowed
+            .source
+            .contains("pg6_seam_string<const char*>(pg6_buffers, pg6_seam_get_gpr(state, 1))"),
+        "strlen windowed thunk must keep pg6_seam_string<const char*>"
+    );
+
+    let flat = render_exports(&export_plan, &catalogue);
+    assert!(
+        !flat.source.contains("pg6_seam_numeric_string") && !flat.source.contains("Pg6SeamBuffers"),
+        "non-windowed thunks must remain unchanged"
+    );
+}
+
+#[test]
 fn real_export_tables_and_audit_cover_every_family_shim() {
     let catalogue = checkout_catalogue();
     assert!(

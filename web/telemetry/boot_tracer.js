@@ -112,37 +112,142 @@ const GPU_ADAPTER_LOWER_POSIX_PATH_RE =
 const GPU_ADAPTER_BACKSLASH_TOKEN_RE = /[^\s"'`<>|*?)\]},;]*\\[^\s"'`<>|*?)\]},;]*/g;
 const REDACTED_TOKEN_RE = /\[REDACTED(?:_[A-Z0-9_]+)?\]/g;
 
+const MILESTONE_ANY_HINT_RE =
+  /pgim|tls|initterm|crt|entry|main|xmem|gdk|xgameruntime|d3d12|bink|first|start|press|intro|opening|title|story|game|world|playable/i;
+const EMPTY_MILESTONES = Object.freeze([]);
+const LOG_TAGS_SET = new Set(['wasm', 'boot', 'trap', 'unimpl', 'import']);
+
 const MILESTONE_HEURISTICS = Object.freeze([
   [
     'PGIM_LOAD',
     /\bpgim\b.*\b(?:load(?:ed|ing)?|mapped|mount(?:ed)?|open(?:ed)?)\b|\b(?:load(?:ed|ing)?|mapped|mount(?:ed)?|open(?:ed)?)\b.*\bpgim\b/i,
+    1 << 0,
+    ['pgim'],
   ],
-  ['TLS_INIT', /\btls\b.*\b(?:init(?:iali[sz]ed|iali[sz]ing)?|callbacks?|ready|setup|alloc(?:ated)?)\b/i],
-  ['CRT_INITTERM', /\b_?initterm(?:_e)?\b|\bcrt\s+init(?:iali[sz]ed)?\b/i],
+  [
+    'TLS_INIT',
+    /\btls\b.*\b(?:init(?:iali[sz]ed|iali[sz]ing)?|callbacks?|ready|setup|alloc(?:ated)?)\b/i,
+    1 << 1,
+    ['tls'],
+  ],
+  [
+    'CRT_INITTERM',
+    /\b_?initterm(?:_e)?\b|\bcrt\s+init(?:iali[sz]ed)?\b/i,
+    1 << 2,
+    ['initterm', 'crt'],
+  ],
   [
     'ENTRY_CALL',
     /\b(?:call(?:ing|ed)?|enter(?:ing|ed)?|jump(?:ing|ed)? to|invok(?:ing|ed))\s+(?:the\s+)?(?:guest\s+)?entry(?:[\s_-]*point)?\b|\bmainCRTStartup\b|\bWinMain\b/i,
+    1 << 3,
+    ['entry', 'maincrtstartup', 'winmain'],
   ],
-  ['XMEM_INIT', /\bxmem(?:[\s_-]*init\w*|SetAllocationHooks|Alloc\w*|\s+(?:ready|initiali[sz]ed))\b/i],
+  [
+    'XMEM_INIT',
+    /\bxmem(?:[\s_-]*init\w*|SetAllocationHooks|Alloc\w*|\s+(?:ready|initiali[sz]ed))\b/i,
+    1 << 4,
+    ['xmem'],
+  ],
   [
     'GDK_INIT',
     /\bXGameRuntimeInitialize\b|\bgdk(?:[\s_-]*runtime)?[\s_-]*init\w*\b|\bXGameRuntime\s+(?:ready|initiali[sz]ed)\b/i,
+    1 << 5,
+    ['xgameruntime', 'gdk'],
   ],
-  ['D3D12_CREATE_DEVICE', /\bD3D12(?:Xbox)?CreateDevice\b|\bd3d12\s+device\s+(?:created|ready)\b/i],
-  ['BINK_OPEN', /\bBinkOpen\w*\b|\bbink\s+(?:open(?:ed)?|stream\s+opened)\b/i],
-  ['FIRST_PRESENT', /\bfirst[\s_-]*(?:swapchain[\s_-]*)?(?:present(?:ed)?|frame)\b/i],
-  ['FIRST_VISIBLE_FRAME', /\bfirst[\s_-]*(?:visible|non[\s_-]*black)[\s_-]*frame\b/i],
-  ['START_SCREEN', /\bstart[\s_-]*screen\b|\bpress[\s_-]*(?:any[\s_-]*button|start|a\s+to\s+start)\b/i],
-  ['INTRO_VIDEO', /\bintro[\s_-]*(?:video|movie|cinematic|bink)\b|\bopening[\s_-]*(?:video|cinematic)\b/i],
+  [
+    'D3D12_CREATE_DEVICE',
+    /\bD3D12(?:Xbox)?CreateDevice\b|\bd3d12\s+device\s+(?:created|ready)\b/i,
+    1 << 6,
+    ['d3d12'],
+  ],
+  [
+    'BINK_OPEN',
+    /\bBinkOpen\w*\b|\bbink\s+(?:open(?:ed)?|stream\s+opened)\b/i,
+    1 << 7,
+    ['bink'],
+  ],
+  [
+    'FIRST_PRESENT',
+    /\bfirst[\s_-]*(?:swapchain[\s_-]*)?(?:present(?:ed)?|frame)\b/i,
+    1 << 8,
+    ['first'],
+  ],
+  [
+    'FIRST_VISIBLE_FRAME',
+    /\bfirst[\s_-]*(?:visible|non[\s_-]*black)[\s_-]*frame\b/i,
+    1 << 9,
+    ['first'],
+  ],
+  [
+    'START_SCREEN',
+    /\bstart[\s_-]*screen\b|\bpress[\s_-]*(?:any[\s_-]*button|start|a\s+to\s+start)\b/i,
+    1 << 10,
+    ['start', 'press'],
+  ],
+  [
+    'INTRO_VIDEO',
+    /\bintro[\s_-]*(?:video|movie|cinematic|bink)\b|\bopening[\s_-]*(?:video|cinematic)\b/i,
+    1 << 11,
+    ['intro', 'opening'],
+  ],
   [
     'MAIN_MENU',
     /\bmain[\s_-]*menu(?:[\s_-]*(?:reached|interactive|ready|loaded|entered))?\b|\btitle[\s_-]*(?:menu|screen)\b|\bstory[\s_-]*mode(?:[\s_-]*(?:menu|selected|ready|screen|reached))?\b/i,
+    1 << 12,
+    ['main', 'title', 'story'],
   ],
   [
     'IN_GAME',
     /\bin[\s_-]*game\b|\bgameplay[\s_-]*(?:started|active|ready|entered|loop)\b|\bworld[\s_-]*(?:loaded|ready|active|entered)\b|\bplayable[\s_-]*(?:state|world|gameplay)\b/i,
+    1 << 13,
+    ['game', 'world', 'playable'],
   ],
 ]);
+
+const LIVE_TELEMETRY_LANES_KEYS = Object.freeze(['mailboxLanes', 'mailbox_lanes', 'ioMailboxLanes', 'lanes']);
+const LIVE_TELEMETRY_ACTIVE_LANES_KEYS = Object.freeze([
+  'activeMailboxLanes',
+  'active_mailbox_lanes',
+  'activeLanes',
+  'httpfsActiveConcurrency',
+]);
+const LIVE_TELEMETRY_PEAK_LANES_KEYS = Object.freeze([
+  'peakMailboxLanes',
+  'peak_mailbox_lanes',
+  'peakLanes',
+  'httpfsPeakConcurrency',
+  'httpfs_peak_concurrency',
+]);
+const LIVE_TELEMETRY_RANGE_PCT_KEYS = Object.freeze([
+  'rangeCacheHitRatePct',
+  'range_cache_hit_rate_pct',
+  'slabHitRatePct',
+  'slab_hit_rate_pct',
+]);
+const LIVE_TELEMETRY_RANGE_RATIO_KEYS = Object.freeze(['rangeCacheHitRate', 'slabHitRate']);
+const LIVE_TELEMETRY_OUTPUT_STATE_KEYS = Object.freeze(['outputState', 'output_state', 'audioOutputState']);
+const LIVE_TELEMETRY_RING_ATTACHED_KEYS = Object.freeze([
+  'guestRingAttached',
+  'guest_ring_attached',
+  'ringAttached',
+]);
+const LIVE_TELEMETRY_GUEST_DRAINED_KEYS = Object.freeze(['guestFramesDrained', 'guest_frames_drained']);
+const LIVE_TELEMETRY_FRAMES_DRAINED_KEYS = Object.freeze(['framesDrained', 'frames_drained', 'drainedFrames']);
+const LIVE_TELEMETRY_UNDERRUNS_KEYS = Object.freeze(['underruns', 'underrunCount']);
+const LIVE_TELEMETRY_GUEST_UNDERRUNS_KEYS = Object.freeze(['guestUnderruns', 'guest_underruns']);
+const LIVE_TELEMETRY_OVERRUNS_KEYS = Object.freeze(['overruns', 'overrunCount', 'overflows']);
+const LIVE_TELEMETRY_OPFS_HITS_KEYS = Object.freeze(['opfsHits', 'opfs_hits', 'opfsCacheHits']);
+const LIVE_TELEMETRY_OPFS_MISSES_KEYS = Object.freeze(['opfsMisses', 'opfs_misses', 'opfsCacheMisses']);
+const LIVE_TELEMETRY_OPFS_WRITES_KEYS = Object.freeze(['opfsWrites', 'opfs_writes']);
+const LIVE_TELEMETRY_OPFS_INVALIDATIONS_KEYS = Object.freeze(['opfsInvalidations', 'opfs_invalidations']);
+const LIVE_TELEMETRY_BYTES_OPFS_KEYS = Object.freeze(['bytesFromOpfs', 'bytes_from_opfs']);
+const LIVE_TELEMETRY_BYTES_NET_KEYS = Object.freeze(['bytesFromNetwork', 'bytes_from_network']);
+const LIVE_TELEMETRY_OPFS_PCT_KEYS = Object.freeze([
+  'opfsHitRatePct',
+  'opfs_hit_rate_pct',
+  'warmBootHitRatePct',
+]);
+const LIVE_TELEMETRY_OPFS_RATIO_KEYS = Object.freeze(['opfsHitRate', 'opfs_hit_rate']);
 
 function defaultNow() {
   if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
@@ -307,21 +412,52 @@ function classifyTrapText(text) {
 }
 
 function detectMilestones(text) {
+  if (!text || !MILESTONE_ANY_HINT_RE.test(text)) {
+    return EMPTY_MILESTONES;
+  }
   if (FAILURE_RE.test(text)) {
-    return [];
+    return EMPTY_MILESTONES;
   }
-  const found = new Set();
-  MILESTONE_TOKEN_RE.lastIndex = 0;
-  let m;
-  while ((m = MILESTONE_TOKEN_RE.exec(text)) !== null) {
-    found.add(m[1].toUpperCase());
-  }
-  for (const [name, re] of MILESTONE_HEURISTICS) {
-    if (re.test(text)) {
-      found.add(name);
+  let mask = 0;
+  if (text.indexOf('_') !== -1) {
+    MILESTONE_TOKEN_RE.lastIndex = 0;
+    let m;
+    while ((m = MILESTONE_TOKEN_RE.exec(text)) !== null) {
+      const idx = MILESTONE_INDEX.get(m[1].toUpperCase());
+      if (idx !== undefined) {
+        mask |= 1 << idx;
+      }
     }
   }
-  return ALL_MILESTONES.filter((name) => found.has(name));
+  const lower = text.toLowerCase();
+  for (let i = 0; i < MILESTONE_HEURISTICS.length; i += 1) {
+    const entry = MILESTONE_HEURISTICS[i];
+    const bit = entry[2];
+    if ((mask & bit) !== 0) {
+      continue;
+    }
+    const triggers = entry[3];
+    let hasTrigger = false;
+    for (let j = 0; j < triggers.length; j += 1) {
+      if (lower.indexOf(triggers[j]) !== -1) {
+        hasTrigger = true;
+        break;
+      }
+    }
+    if (hasTrigger && entry[1].test(text)) {
+      mask |= bit;
+    }
+  }
+  if (mask === 0) {
+    return EMPTY_MILESTONES;
+  }
+  const out = [];
+  for (let i = 0; i < ALL_MILESTONES.length; i += 1) {
+    if ((mask & (1 << i)) !== 0) {
+      out.push(ALL_MILESTONES[i]);
+    }
+  }
+  return out;
 }
 
 function isUnresolvedImportText(text) {
@@ -360,6 +496,21 @@ function parseFaultRecordKvValue(key, rawValue) {
   return rawValue;
 }
 
+function isKvSpaceCode(c) {
+  return c === 32 || c === 9 || c === 10 || c === 13 || c === 11 || c === 12 || c === 160;
+}
+
+function isKvKeyCode(c) {
+  return (
+    (c >= 97 && c <= 122) ||
+    (c >= 65 && c <= 90) ||
+    (c >= 48 && c <= 57) ||
+    c === 95 ||
+    c === 46 ||
+    c === 45
+  );
+}
+
 function parseFaultRecordKv(rawPayload) {
   const out = {};
   let matchedAny = false;
@@ -367,19 +518,19 @@ function parseFaultRecordKv(rawPayload) {
   const len = rawPayload.length;
 
   while (i < len) {
-    while (i < len && /\s/.test(rawPayload[i])) {
+    while (i < len && isKvSpaceCode(rawPayload.charCodeAt(i))) {
       i += 1;
     }
     if (i >= len) {
       break;
     }
     const keyStart = i;
-    while (i < len && /[A-Za-z0-9_.-]/.test(rawPayload[i])) {
+    while (i < len && isKvKeyCode(rawPayload.charCodeAt(i))) {
       i += 1;
     }
     const key = rawPayload.slice(keyStart, i);
-    if (!key || i >= len || rawPayload[i] !== '=') {
-      while (i < len && !/\s/.test(rawPayload[i])) {
+    if (!key || i >= len || rawPayload.charCodeAt(i) !== 61 /* '=' */) {
+      while (i < len && !isKvSpaceCode(rawPayload.charCodeAt(i))) {
         i += 1;
       }
       continue;
@@ -465,7 +616,7 @@ function parseFaultRecordKv(rawPayload) {
     }
 
     const valStart = i;
-    while (i < len && !/\s/.test(rawPayload[i])) {
+    while (i < len && !isKvSpaceCode(rawPayload.charCodeAt(i))) {
       i += 1;
     }
     const rawVal = rawPayload.slice(valStart, i);
@@ -519,7 +670,16 @@ function sanitizeFaultRecord(raw) {
  * @returns {boolean}
  */
 export function isFaultRecordLine(line) {
-  return typeof line === 'string' && FAULT_RECORD_LINE_RE.test(line);
+  if (typeof line !== 'string' || line.length < 14 || line.indexOf('[') === -1) {
+    return false;
+  }
+  if (line.indexOf(FAULT_RECORD_PREFIX) !== -1) {
+    return true;
+  }
+  if (line.indexOf('-r') === -1 && line.indexOf('-R') === -1) {
+    return false;
+  }
+  return FAULT_RECORD_LINE_RE.test(line);
 }
 
 /**
@@ -531,7 +691,7 @@ export function isFaultRecordLine(line) {
  * @returns {object|null}
  */
 export function parseFaultRecordLine(line) {
-  if (typeof line !== 'string' || line.length === 0) {
+  if (!isFaultRecordLine(line)) {
     return null;
   }
   const match = FAULT_RECORD_LINE_RE.exec(line);
@@ -557,6 +717,22 @@ export function parseFaultRecordLine(line) {
   return sanitizeFaultRecord(parsed);
 }
 
+function buildParsedTrap(tag, kind, fatal, body) {
+  const ref = extractImportRef(body);
+  return {
+    type: 'trap',
+    tag,
+    trap: {
+      kind,
+      guestVa: extractGuestVa(body),
+      dll: ref ? ref.dll : null,
+      symbol: ref ? ref.symbol : null,
+      message: body,
+      fatal,
+    },
+  };
+}
+
 /**
  * Parses one structured runtime log line without mutating any tracer state.
  *
@@ -568,10 +744,18 @@ export function parseFaultRecordLine(line) {
  *       symbol: string|null, message: string, fatal: boolean } }}
  */
 export function parseLogLine(line) {
-  if (typeof line !== 'string' || line.length === 0) {
+  if (typeof line !== 'string' || line.length < 6) {
     return null;
   }
-  if (FAULT_RECORD_LINE_RE.test(line)) {
+  const openBracket = line.indexOf('[');
+  if (openBracket === -1) {
+    return null;
+  }
+  const closeBracket = line.indexOf(']', openBracket + 1);
+  if (closeBracket === -1) {
+    return null;
+  }
+  if (isFaultRecordLine(line)) {
     const faultRecord = parseFaultRecordLine(line);
     if (!faultRecord) {
       return null;
@@ -582,43 +766,45 @@ export function parseLogLine(line) {
       faultRecord,
     };
   }
-  const tagMatch = LOG_TAG_RE.exec(line);
-  if (!tagMatch) {
-    return null;
-  }
-  const tag = tagMatch[1].toLowerCase();
-  const body = tagMatch[2].trim();
 
-  const trapFrom = (kind, fatal) => {
-    const ref = extractImportRef(body);
-    return {
-      type: 'trap',
-      tag,
-      trap: {
-        kind,
-        guestVa: extractGuestVa(body),
-        dll: ref ? ref.dll : null,
-        symbol: ref ? ref.symbol : null,
-        message: body,
-        fatal,
-      },
-    };
-  };
+  let tag = null;
+  let body = '';
+  const candidateTagLen = closeBracket - openBracket - 1;
+  const hasLineBreak = line.indexOf('\n') !== -1 || line.indexOf('\r') !== -1;
+  if (!hasLineBreak && candidateTagLen >= 4 && candidateTagLen <= 6) {
+    const candidateLower = line.slice(openBracket + 1, closeBracket).toLowerCase();
+    if (LOG_TAGS_SET.has(candidateLower)) {
+      tag = candidateLower;
+      body = line.slice(closeBracket + 1).trim();
+    }
+  }
+  if (tag === null) {
+    // Fast rejection: if there are no other '[' tokens in the line, LOG_TAG_RE cannot match.
+    if (line.indexOf('[', closeBracket + 1) === -1 && !hasLineBreak) {
+      return null;
+    }
+    const tagMatch = LOG_TAG_RE.exec(line);
+    if (!tagMatch) {
+      return null;
+    }
+    tag = tagMatch[1].toLowerCase();
+    body = tagMatch[2].trim();
+  }
 
   if (tag === 'trap') {
-    return trapFrom(classifyTrapText(body), true);
+    return buildParsedTrap(tag, classifyTrapText(body), true, body);
   }
   if (tag === 'unimpl') {
-    return trapFrom(TRAP_KIND.UNIMPLEMENTED_OPCODE, true);
+    return buildParsedTrap(tag, TRAP_KIND.UNIMPLEMENTED_OPCODE, true, body);
   }
   if (tag === 'import') {
     if (!extractImportRef(body) || !isUnresolvedImportText(body)) {
       return null;
     }
-    return trapFrom(TRAP_KIND.UNRESOLVED_IMPORT, false);
+    return buildParsedTrap(tag, TRAP_KIND.UNRESOLVED_IMPORT, false, body);
   }
   if (tag === 'wasm' && WASM_TRAP_RE.test(body)) {
-    return trapFrom(TRAP_KIND.WASM_TRAP, true);
+    return buildParsedTrap(tag, TRAP_KIND.WASM_TRAP, true, body);
   }
 
   const milestones = detectMilestones(body);
@@ -744,21 +930,36 @@ function sanitizeOptionalAudioState(value) {
   return ALLOWED_AUDIO_OUTPUT_STATES.has(normalized) ? normalized : null;
 }
 
-function pickFromObjects(objects, keys) {
-  for (let i = 0; i < objects.length; i += 1) {
-    const obj = objects[i];
-    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) continue;
-    for (let j = 0; j < keys.length; j += 1) {
-      let val;
-      try {
-        val = obj[keys[j]];
-      } catch {
-        val = undefined;
-      }
-      if (val !== undefined) return val;
+function pickFromOne(obj, keys) {
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    return undefined;
+  }
+  for (let j = 0; j < keys.length; j += 1) {
+    let val;
+    try {
+      val = obj[keys[j]];
+    } catch {
+      val = undefined;
     }
+    if (val !== undefined) return val;
   }
   return undefined;
+}
+
+function pickFrom2(obj0, obj1, keys) {
+  const v0 = pickFromOne(obj0, keys);
+  return v0 !== undefined ? v0 : pickFromOne(obj1, keys);
+}
+
+function pickFrom3(obj0, obj1, obj2, keys) {
+  const v0 = pickFromOne(obj0, keys);
+  if (v0 !== undefined) return v0;
+  const v1 = pickFromOne(obj1, keys);
+  return v1 !== undefined ? v1 : pickFromOne(obj2, keys);
+}
+
+function safeTelemetryObj(v) {
+  return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
 }
 
 function sanitizeLiveTelemetry(raw, prev = null) {
@@ -768,15 +969,18 @@ function sanitizeLiveTelemetry(raw, prev = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return prev;
   }
-  const safeObj = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : null);
-  const ioObj = safeObj(raw.io) || safeObj(raw.ioStats) || safeObj(raw.httpfs) || safeObj(raw.httpfsStats);
-  const audioObj = safeObj(raw.audio) || safeObj(raw.audioStats);
+  const ioObj =
+    safeTelemetryObj(raw.io) ||
+    safeTelemetryObj(raw.ioStats) ||
+    safeTelemetryObj(raw.httpfs) ||
+    safeTelemetryObj(raw.httpfsStats);
+  const audioObj = safeTelemetryObj(raw.audio) || safeTelemetryObj(raw.audioStats);
   const opfsObj =
-    safeObj(raw.opfs) ||
-    safeObj(raw.opfsTelemetry) ||
-    safeObj(raw.opfsStats) ||
-    safeObj(raw.preloadTelemetry) ||
-    safeObj(raw.warmBoot);
+    safeTelemetryObj(raw.opfs) ||
+    safeTelemetryObj(raw.opfsTelemetry) ||
+    safeTelemetryObj(raw.opfsStats) ||
+    safeTelemetryObj(raw.preloadTelemetry) ||
+    safeTelemetryObj(raw.warmBoot);
 
   const next = prev
     ? {
@@ -813,28 +1017,17 @@ function sanitizeLiveTelemetry(raw, prev = null) {
 
   let touched = false;
 
-  const lanes = pickFromObjects([ioObj, raw], ['mailboxLanes', 'mailbox_lanes', 'ioMailboxLanes', 'lanes']);
+  const lanes = pickFrom2(ioObj, raw, LIVE_TELEMETRY_LANES_KEYS);
   if (lanes !== undefined) {
     next.httpfs.mailboxLanes = sanitizeOptionalPositiveInt(lanes);
     touched = true;
   }
-  const activeLanes = pickFromObjects([ioObj, raw], [
-    'activeMailboxLanes',
-    'active_mailbox_lanes',
-    'activeLanes',
-    'httpfsActiveConcurrency',
-  ]);
+  const activeLanes = pickFrom2(ioObj, raw, LIVE_TELEMETRY_ACTIVE_LANES_KEYS);
   if (activeLanes !== undefined) {
     next.httpfs.activeMailboxLanes = sanitizeOptionalNonNegativeInt(activeLanes);
     touched = true;
   }
-  const peakLanes = pickFromObjects([ioObj, raw], [
-    'peakMailboxLanes',
-    'peak_mailbox_lanes',
-    'peakLanes',
-    'httpfsPeakConcurrency',
-    'httpfs_peak_concurrency',
-  ]);
+  const peakLanes = pickFrom2(ioObj, raw, LIVE_TELEMETRY_PEAK_LANES_KEYS);
   if (peakLanes !== undefined) {
     next.httpfs.peakMailboxLanes = sanitizeOptionalNonNegativeInt(peakLanes);
     touched = true;
@@ -844,100 +1037,91 @@ function sanitizeLiveTelemetry(raw, prev = null) {
       next.httpfs.activeMailboxLanes
     );
   }
-  const rangePct = pickFromObjects([ioObj, raw], [
-    'rangeCacheHitRatePct',
-    'range_cache_hit_rate_pct',
-    'slabHitRatePct',
-    'slab_hit_rate_pct',
-  ]);
+  const rangePct = pickFrom2(ioObj, raw, LIVE_TELEMETRY_RANGE_PCT_KEYS);
   if (rangePct !== undefined) {
     next.httpfs.rangeCacheHitRatePct = sanitizeOptionalPercent(rangePct, false);
     touched = true;
   } else {
-    const rangeRatio = pickFromObjects([ioObj, raw], ['rangeCacheHitRate', 'slabHitRate']);
+    const rangeRatio = pickFrom2(ioObj, raw, LIVE_TELEMETRY_RANGE_RATIO_KEYS);
     if (rangeRatio !== undefined) {
       next.httpfs.rangeCacheHitRatePct = sanitizeOptionalPercent(rangeRatio, true);
       touched = true;
     }
   }
 
-  const outputState = pickFromObjects([audioObj, raw], ['outputState', 'output_state', 'audioOutputState']);
+  const outputState = pickFrom2(audioObj, raw, LIVE_TELEMETRY_OUTPUT_STATE_KEYS);
   if (outputState !== undefined) {
     next.audio.outputState = sanitizeOptionalAudioState(outputState);
     touched = true;
   }
-  const ringAttached = pickFromObjects([audioObj, raw], ['guestRingAttached', 'guest_ring_attached', 'ringAttached']);
+  const ringAttached = pickFrom2(audioObj, raw, LIVE_TELEMETRY_RING_ATTACHED_KEYS);
   if (ringAttached !== undefined) {
     next.audio.guestRingAttached = ringAttached === true;
     touched = true;
   }
-  const guestDrained = pickFromObjects([audioObj, raw], ['guestFramesDrained', 'guest_frames_drained']);
+  const guestDrained = pickFrom2(audioObj, raw, LIVE_TELEMETRY_GUEST_DRAINED_KEYS);
   if (guestDrained !== undefined) {
     next.audio.guestFramesDrained = sanitizeOptionalNonNegativeInt(guestDrained) ?? 0;
     touched = true;
   }
-  const framesDrained = pickFromObjects([audioObj, raw], ['framesDrained', 'frames_drained', 'drainedFrames']);
+  const framesDrained = pickFrom2(audioObj, raw, LIVE_TELEMETRY_FRAMES_DRAINED_KEYS);
   if (framesDrained !== undefined) {
     next.audio.framesDrained = sanitizeOptionalNonNegativeInt(framesDrained) ?? 0;
     touched = true;
   }
-  const underruns = pickFromObjects([audioObj, raw], ['underruns', 'underrunCount']);
+  const underruns = pickFrom2(audioObj, raw, LIVE_TELEMETRY_UNDERRUNS_KEYS);
   if (underruns !== undefined) {
     next.audio.underruns = sanitizeOptionalNonNegativeInt(underruns) ?? 0;
     touched = true;
   }
-  const guestUnderruns = pickFromObjects([audioObj, raw], ['guestUnderruns', 'guest_underruns']);
+  const guestUnderruns = pickFrom2(audioObj, raw, LIVE_TELEMETRY_GUEST_UNDERRUNS_KEYS);
   if (guestUnderruns !== undefined) {
     next.audio.guestUnderruns = sanitizeOptionalNonNegativeInt(guestUnderruns) ?? 0;
     touched = true;
   }
-  const overruns = pickFromObjects([audioObj, raw], ['overruns', 'overrunCount', 'overflows']);
+  const overruns = pickFrom2(audioObj, raw, LIVE_TELEMETRY_OVERRUNS_KEYS);
   if (overruns !== undefined) {
     next.audio.overruns = sanitizeOptionalNonNegativeInt(overruns) ?? 0;
     touched = true;
   }
 
   let opfsCountsTouched = false;
-  const opfsHits = pickFromObjects([opfsObj, ioObj, raw], ['opfsHits', 'opfs_hits', 'opfsCacheHits']);
+  const opfsHits = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_HITS_KEYS);
   if (opfsHits !== undefined) {
     next.opfs.opfsHits = sanitizeOptionalNonNegativeInt(opfsHits) ?? 0;
     opfsCountsTouched = true;
     touched = true;
   }
-  const opfsMisses = pickFromObjects([opfsObj, ioObj, raw], ['opfsMisses', 'opfs_misses', 'opfsCacheMisses']);
+  const opfsMisses = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_MISSES_KEYS);
   if (opfsMisses !== undefined) {
     next.opfs.opfsMisses = sanitizeOptionalNonNegativeInt(opfsMisses) ?? 0;
     opfsCountsTouched = true;
     touched = true;
   }
-  const opfsWrites = pickFromObjects([opfsObj, ioObj, raw], ['opfsWrites', 'opfs_writes']);
+  const opfsWrites = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_WRITES_KEYS);
   if (opfsWrites !== undefined) {
     next.opfs.opfsWrites = sanitizeOptionalNonNegativeInt(opfsWrites) ?? 0;
     touched = true;
   }
-  const opfsInvalidations = pickFromObjects([opfsObj, ioObj, raw], ['opfsInvalidations', 'opfs_invalidations']);
+  const opfsInvalidations = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_INVALIDATIONS_KEYS);
   if (opfsInvalidations !== undefined) {
     next.opfs.opfsInvalidations = sanitizeOptionalNonNegativeInt(opfsInvalidations) ?? 0;
     touched = true;
   }
-  const bytesFromOpfs = pickFromObjects([opfsObj, ioObj, raw], ['bytesFromOpfs', 'bytes_from_opfs']);
+  const bytesFromOpfs = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_BYTES_OPFS_KEYS);
   if (bytesFromOpfs !== undefined) {
     next.opfs.bytesFromOpfs = sanitizeOptionalNonNegativeInt(bytesFromOpfs) ?? 0;
     opfsCountsTouched = true;
     touched = true;
   }
-  const bytesFromNetwork = pickFromObjects([opfsObj, ioObj, raw], ['bytesFromNetwork', 'bytes_from_network']);
+  const bytesFromNetwork = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_BYTES_NET_KEYS);
   if (bytesFromNetwork !== undefined) {
     next.opfs.bytesFromNetwork = sanitizeOptionalNonNegativeInt(bytesFromNetwork) ?? 0;
     opfsCountsTouched = true;
     touched = true;
   }
-  const explicitOpfsPct = pickFromObjects([opfsObj, ioObj, raw], [
-    'opfsHitRatePct',
-    'opfs_hit_rate_pct',
-    'warmBootHitRatePct',
-  ]);
-  const explicitOpfsRatio = pickFromObjects([opfsObj, ioObj, raw], ['opfsHitRate', 'opfs_hit_rate']);
+  const explicitOpfsPct = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_PCT_KEYS);
+  const explicitOpfsRatio = pickFrom3(opfsObj, ioObj, raw, LIVE_TELEMETRY_OPFS_RATIO_KEYS);
   if (explicitOpfsPct !== undefined) {
     next.opfs.opfsHitRatePct = sanitizeOptionalPercent(explicitOpfsPct, false);
     touched = true;
@@ -1744,6 +1928,9 @@ export class BootTracer {
    *   | { type: 'trap', trap: object }}
    */
   ingestLogLine(line) {
+    if (typeof line !== 'string' || line.length < 6 || line.indexOf('[') === -1) {
+      return null;
+    }
     const parsed = parseLogLine(line);
     if (!parsed) {
       return null;
@@ -1758,7 +1945,15 @@ export class BootTracer {
       return { type: 'trap', trap: this.recordTrap(parsed.trap) };
     }
     const detail = { source: parsed.tag, line: clip(parsed.message, 256) };
-    return { type: 'milestone', milestones: parsed.milestones.map((name) => this.markMilestone(name, detail)) };
+    const names = parsed.milestones;
+    if (names.length === 1) {
+      return { type: 'milestone', milestones: [this.markMilestone(names[0], detail)] };
+    }
+    const recorded = new Array(names.length);
+    for (let i = 0; i < names.length; i += 1) {
+      recorded[i] = this.markMilestone(names[i], detail);
+    }
+    return { type: 'milestone', milestones: recorded };
   }
 
   _stage() {

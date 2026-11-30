@@ -2,7 +2,9 @@
 
 use std::fmt::{self, Write as _};
 
-use crate::convert::{ConversionError, ShaderStage, fnv1a_64, format_shader_hash};
+use crate::convert::{
+    ConversionError, Fnv1a64Hasher, ShaderStage, fnv1a_64, format_shader_hash,
+};
 use crate::pack::write_json_string;
 
 /// Layout manifest schema version (`schema_version`).
@@ -196,37 +198,58 @@ impl BindingLayout {
         }
     }
 
-    /// Compact canonical JSON `"<member>":{...}` fragment.
-    pub fn member_json(&self) -> String {
+    /// Write compact canonical JSON `"<member>":{...}` fragment directly into `out`.
+    pub(crate) fn write_member_json(&self, out: &mut String) {
         match *self {
             Self::Buffer {
                 ty,
                 has_dynamic_offset,
                 min_binding_size,
-            } => format!(
-                "\"buffer\":{{\"type\":\"{}\",\"hasDynamicOffset\":{has_dynamic_offset},\"minBindingSize\":{min_binding_size}}}",
-                ty.as_str()
-            ),
-            Self::Sampler { ty } => format!("\"sampler\":{{\"type\":\"{}\"}}", ty.as_str()),
+            } => {
+                let _ = write!(
+                    out,
+                    "\"buffer\":{{\"type\":\"{}\",\"hasDynamicOffset\":{has_dynamic_offset},\"minBindingSize\":{min_binding_size}}}",
+                    ty.as_str()
+                );
+            }
+            Self::Sampler { ty } => {
+                out.push_str("\"sampler\":{\"type\":\"");
+                out.push_str(ty.as_str());
+                out.push_str("\"}");
+            }
             Self::Texture {
                 sample_type,
                 view_dimension,
                 multisampled,
-            } => format!(
-                "\"texture\":{{\"sampleType\":\"{}\",\"viewDimension\":\"{}\",\"multisampled\":{multisampled}}}",
-                sample_type.as_str(),
-                view_dimension.as_str()
-            ),
+            } => {
+                let _ = write!(
+                    out,
+                    "\"texture\":{{\"sampleType\":\"{}\",\"viewDimension\":\"{}\",\"multisampled\":{multisampled}}}",
+                    sample_type.as_str(),
+                    view_dimension.as_str()
+                );
+            }
             Self::StorageTexture {
                 access,
                 format,
                 view_dimension,
-            } => format!(
-                "\"storageTexture\":{{\"access\":\"{}\",\"format\":\"{format}\",\"viewDimension\":\"{}\"}}",
-                access.as_str(),
-                view_dimension.as_str()
-            ),
+            } => {
+                out.push_str("\"storageTexture\":{\"access\":\"");
+                out.push_str(access.as_str());
+                out.push_str("\",\"format\":\"");
+                out.push_str(format);
+                out.push_str("\",\"viewDimension\":\"");
+                out.push_str(view_dimension.as_str());
+                out.push_str("\"}");
+            }
         }
+    }
+
+    /// Compact canonical JSON `"<member>":{...}` fragment.
+    pub fn member_json(&self) -> String {
+        let mut out = String::with_capacity(96);
+        self.write_member_json(&mut out);
+        out
     }
 }
 
@@ -240,14 +263,22 @@ pub struct LayoutEntry {
 }
 
 impl LayoutEntry {
+    /// Write compact canonical JSON in exact `GPUBindGroupLayoutEntry` shape directly into `out`.
+    pub(crate) fn write_json(&self, out: &mut String) {
+        let _ = write!(
+            out,
+            "{{\"binding\":{},\"visibility\":{},",
+            self.binding, self.visibility
+        );
+        self.layout.write_member_json(out);
+        out.push('}');
+    }
+
     /// Compact canonical JSON in exact `GPUBindGroupLayoutEntry` shape.
     pub fn to_json(&self) -> String {
-        format!(
-            "{{\"binding\":{},\"visibility\":{},{}}}",
-            self.binding,
-            self.visibility,
-            self.layout.member_json()
-        )
+        let mut out = String::with_capacity(128);
+        self.write_json(&mut out);
+        out
     }
 }
 
@@ -261,21 +292,47 @@ impl BindGroupLayoutDesc {
     /// Return a copy with entries in canonical ascending `(binding, visibility, layout)` order.
     pub fn canonicalized(&self) -> Self {
         let mut entries = self.entries.clone();
-        entries.sort();
+        if !entries.is_sorted() {
+            entries.sort();
+        }
         Self { entries }
     }
 
     /// Canonical compact JSON of the `entries` array (invariant to input entry order).
     pub fn canonical_json(&self) -> String {
-        let mut sorted: Vec<&LayoutEntry> = self.entries.iter().collect();
-        sorted.sort();
-        let items: Vec<String> = sorted.into_iter().map(LayoutEntry::to_json).collect();
-        format!("[{}]", items.join(","))
+        let mut out = String::with_capacity(self.entries.len().saturating_mul(128).saturating_add(2));
+        self.write_canonical_json(&mut out);
+        out
+    }
+
+    fn write_canonical_json(&self, out: &mut String) {
+        out.push('[');
+        if self.entries.is_sorted() {
+            for (i, entry) in self.entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                entry.write_json(out);
+            }
+        } else {
+            let mut sorted: Vec<&LayoutEntry> = self.entries.iter().collect();
+            sorted.sort();
+            for (i, entry) in sorted.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                entry.write_json(out);
+            }
+        }
+        out.push(']');
     }
 
     /// Stable content hash (layout id): FNV-1a 64 over `"bgl:" + canonical_json()`.
     pub fn content_hash(&self) -> u64 {
-        fnv1a_64(format!("bgl:{}", self.canonical_json()).as_bytes())
+        let mut buf = String::with_capacity(self.entries.len().saturating_mul(128).saturating_add(6));
+        buf.push_str("bgl:");
+        self.write_canonical_json(&mut buf);
+        fnv1a_64(buf.as_bytes())
     }
 }
 
@@ -296,13 +353,30 @@ impl PipelineLayoutDesc {
 
     /// Stable content hash (pipeline layout id): FNV-1a 64 over `"pl:[<bgl ids>]"`.
     pub fn content_hash(&self) -> u64 {
-        pipeline_layout_hash(&self.bind_group_layout_ids())
+        let mut hasher = Fnv1a64Hasher::new();
+        hasher.update(b"pl:[");
+        for (i, bgl) in self.bind_group_layouts.iter().enumerate() {
+            if i > 0 {
+                hasher.update_byte(b',');
+            }
+            hasher.update_shader_hash(bgl.content_hash());
+        }
+        hasher.update_byte(b']');
+        hasher.finish()
     }
 }
 
-pub(super) fn pipeline_layout_hash(bgl_ids: &[u64]) -> u64 {
-    let ids: Vec<String> = bgl_ids.iter().map(|&id| format_shader_hash(id)).collect();
-    fnv1a_64(format!("pl:[{}]", ids.join(",")).as_bytes())
+pub(crate) fn pipeline_layout_hash(bgl_ids: &[u64]) -> u64 {
+    let mut hasher = Fnv1a64Hasher::new();
+    hasher.update(b"pl:[");
+    for (i, &id) in bgl_ids.iter().enumerate() {
+        if i > 0 {
+            hasher.update_byte(b',');
+        }
+        hasher.update_shader_hash(id);
+    }
+    hasher.update_byte(b']');
+    hasher.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -483,16 +557,16 @@ pub struct LoweringNeed {
 }
 
 impl LoweringNeed {
-    pub(super) fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"kind\":\"{}\",\"group\":{},\"binding\":{},\"detail\":",
-            self.kind.as_str(),
-            json_opt_u32(self.group),
-            json_opt_u32(self.binding)
-        );
-        write_json_string(&mut out, &self.detail);
+    pub(crate) fn write_json(&self, out: &mut String) {
+        out.push_str("{\"kind\":\"");
+        out.push_str(self.kind.as_str());
+        out.push_str("\",\"group\":");
+        write_json_opt_u32(out, self.group);
+        out.push_str(",\"binding\":");
+        write_json_opt_u32(out, self.binding);
+        out.push_str(",\"detail\":");
+        write_json_string(out, &self.detail);
         out.push('}');
-        out
     }
 }
 
@@ -517,13 +591,14 @@ pub struct ReflectedBinding {
 }
 
 impl ReflectedBinding {
-    pub(super) fn to_json(&self) -> String {
-        let mut out = format!(
+    pub(crate) fn write_json(&self, out: &mut String) {
+        let _ = write!(
+            out,
             "{{\"group\":{},\"binding\":{},\"name\":",
             self.group, self.binding
         );
         match &self.name {
-            Some(name) => write_json_string(&mut out, name),
+            Some(name) => write_json_string(out, name),
             None => out.push_str("null"),
         }
         let _ = write!(
@@ -564,7 +639,6 @@ impl ReflectedBinding {
             None => out.push_str("null"),
         }
         out.push('}');
-        out
     }
 }
 
@@ -746,6 +820,11 @@ pub(super) fn binding_side_for(stage: ShaderStage, entry_point: &str, b: &Reflec
     }
 }
 
-fn json_opt_u32(value: Option<u32>) -> String {
-    value.map_or_else(|| "null".to_string(), |v| v.to_string())
+fn write_json_opt_u32(out: &mut String, value: Option<u32>) {
+    match value {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
 }

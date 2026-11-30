@@ -1,6 +1,7 @@
 #include "os/image_loader.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include "os/vmem.h"
@@ -32,24 +33,44 @@ ImageError make_error(ImageErrorCode code,
     return e;
 }
 
-uint32_t le32(const uint8_t* p) {
-    return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
-           static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
-}
-
-uint64_t le64(const uint8_t* p) {
-    return static_cast<uint64_t>(le32(p)) | static_cast<uint64_t>(le32(p + 4)) << 32;
-}
-
-void put_le32(uint8_t* p, uint32_t v) {
-    for (int i = 0; i < 4; ++i) {
-        p[i] = static_cast<uint8_t>(v >> (8 * i));
+inline uint32_t le32(const uint8_t* p) {
+    if constexpr (std::endian::native == std::endian::little) {
+        uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    } else {
+        return static_cast<uint32_t>(p[0]) | static_cast<uint32_t>(p[1]) << 8 |
+               static_cast<uint32_t>(p[2]) << 16 | static_cast<uint32_t>(p[3]) << 24;
     }
 }
 
-void put_le64(uint8_t* p, uint64_t v) {
-    for (int i = 0; i < 8; ++i) {
-        p[i] = static_cast<uint8_t>(v >> (8 * i));
+inline uint64_t le64(const uint8_t* p) {
+    if constexpr (std::endian::native == std::endian::little) {
+        uint64_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    } else {
+        return static_cast<uint64_t>(le32(p)) | static_cast<uint64_t>(le32(p + 4)) << 32;
+    }
+}
+
+inline void put_le32(uint8_t* p, uint32_t v) {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(p, &v, sizeof(v));
+    } else {
+        for (int i = 0; i < 4; ++i) {
+            p[i] = static_cast<uint8_t>(v >> (8 * i));
+        }
+    }
+}
+
+inline void put_le64(uint8_t* p, uint64_t v) {
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(p, &v, sizeof(v));
+    } else {
+        for (int i = 0; i < 8; ++i) {
+            p[i] = static_cast<uint8_t>(v >> (8 * i));
+        }
     }
 }
 
@@ -154,6 +175,9 @@ ImageError validate_layout(const ImageLayout& layout) {
     size_t l = 0;
     bool have_prev = false;
     Site prev{0, 0};
+    const size_t sec_count = layout.sections.size();
+    const SectionEntry* const secs = layout.sections.data();
+    size_t sec_idx = 0;
     while (d < layout.dir64.size() || l < layout.highlow.size()) {
         Site cur;
         if (l >= layout.highlow.size() ||
@@ -174,25 +198,27 @@ ImageError validate_layout(const ImageLayout& layout) {
         prev = cur;
 
         // The site must lie in mapped sections whose bytes are stored (contiguous if it
-        // straddles two).
+        // straddles two). Since cur.rva is strictly ascending and sections are sorted and
+        // disjoint, a single monotonic cursor checks every site in O(1) amortized time.
         const uint64_t site_end = static_cast<uint64_t>(cur.rva) + cur.width;
         if (site_end > h.size_of_image) {
             return make_error(ImageErrorCode::RelocSiteOutOfRange, 0, cur.rva, h.size_of_image);
         }
-        auto section_at = [&](uint64_t rva) -> const SectionEntry* {
-            auto it = std::upper_bound(
-                layout.sections.begin(), layout.sections.end(), rva,
-                [](uint64_t v, const SectionEntry& s) { return v < s.rva; });
-            if (it == layout.sections.begin()) {
-                return nullptr;
+        while (sec_idx < sec_count && secs[sec_idx].end() <= cur.rva) {
+            ++sec_idx;
+        }
+        bool ok = false;
+        if (sec_idx < sec_count) {
+            const SectionEntry& first = secs[sec_idx];
+            if (cur.rva >= first.rva && !first.bytes_omitted()) {
+                if (site_end <= first.end()) {
+                    ok = true;
+                } else if (sec_idx + 1 < sec_count) {
+                    const SectionEntry& next = secs[sec_idx + 1];
+                    ok = (first.end() == next.rva) && !next.bytes_omitted() && site_end <= next.end();
+                }
             }
-            --it;
-            return rva < it->end() ? &*it : nullptr;
-        };
-        const SectionEntry* first = section_at(cur.rva);
-        const SectionEntry* last = section_at(site_end - 1);
-        const bool ok = first != nullptr && last != nullptr && !first->bytes_omitted() &&
-                        !last->bytes_omitted() && (first == last || first->end() == last->rva);
+        }
         if (!ok) {
             return make_error(ImageErrorCode::RelocSiteUnmapped, 0, cur.rva);
         }
@@ -204,21 +230,42 @@ ImageError read_reloc_list(ImageReader& reader,
                            uint64_t table_offset,
                            uint32_t count,
                            std::vector<uint32_t>& out) {
-    std::vector<uint8_t> buf;
+    if (count == 0) {
+        return {};
+    }
+    // Grow chunk-by-chunk directly into `out` so a hostile reader declaring a huge count fails on
+    // the first read after allocating at most one chunk, without an intermediate byte buffer.
     uint64_t done = 0;
     while (done < count) {
         const size_t n = static_cast<size_t>(std::min<uint64_t>(kRelocChunkEntries, count - done));
-        buf.resize(n * 4);
         const uint64_t at = table_offset + done * 4;
-        if (!read_exact(reader, at, buf.data(), buf.size())) {
+        const size_t base_idx = out.size();
+        out.resize(base_idx + n);
+        if (!read_exact(reader, at, out.data() + base_idx, n * 4)) {
+            out.resize(base_idx);
             return make_error(ImageErrorCode::ReadFailed, 0, at);
         }
-        for (size_t i = 0; i < n; ++i) {
-            const uint32_t rva = le32(buf.data() + i * 4);
-            if (!out.empty() && out.back() >= rva) {
+        uint32_t* const p = out.data() + base_idx;
+        if constexpr (std::endian::native != std::endian::little) {
+            for (size_t i = 0; i < n; ++i) {
+                p[i] = le32(reinterpret_cast<const uint8_t*>(p + i));
+            }
+        }
+        size_t i = 0;
+        uint32_t prev = 0;
+        if (base_idx != 0) {
+            prev = out[base_idx - 1];
+        } else {
+            prev = p[0];
+            i = 1;
+        }
+        for (; i < n; ++i) {
+            const uint32_t rva = p[i];
+            if (prev >= rva) {
+                out.resize(base_idx + i);
                 return make_error(ImageErrorCode::RelocationsUnsorted, 0, rva);
             }
-            out.push_back(rva);
+            prev = rva;
         }
         done += n;
     }
@@ -275,9 +322,16 @@ bool FunctionImageReader::read(uint64_t offset, void* dst, size_t len) {
 }
 
 uint64_t fnv1a_64(const uint8_t* data, size_t len, uint64_t state) {
-    for (size_t i = 0; i < len; ++i) {
-        state ^= data[i];
-        state *= kFnvPrime;
+    size_t i = 0;
+    const size_t n4 = len & ~size_t{3};
+    for (; i < n4; i += 4) {
+        state = (state ^ data[i]) * kFnvPrime;
+        state = (state ^ data[i + 1]) * kFnvPrime;
+        state = (state ^ data[i + 2]) * kFnvPrime;
+        state = (state ^ data[i + 3]) * kFnvPrime;
+    }
+    for (; i < len; ++i) {
+        state = (state ^ data[i]) * kFnvPrime;
     }
     return state;
 }
@@ -345,18 +399,45 @@ ImageError parse_layout(ImageReader& reader, ImageLayout& out) {
         uint64_t end;
         uint64_t index;
     };
-    std::vector<Payload> payloads;
-    std::vector<uint8_t> chunk;
+    constexpr size_t kInlinePayloads = 32;
+    Payload inline_payloads[kInlinePayloads];
+    size_t inline_payload_count = 0;
+    std::vector<Payload> overflow_payloads;
+    bool payloads_sorted = true;
+    auto push_payload = [&](const Payload& p) {
+        const auto check_order = [&](const Payload& prev) {
+            if (p.offset < prev.offset || (p.offset == prev.offset && p.end < prev.end)) {
+                payloads_sorted = false;
+            }
+        };
+        if (overflow_payloads.empty()) {
+            if (inline_payload_count > 0) {
+                check_order(inline_payloads[inline_payload_count - 1]);
+            }
+            if (inline_payload_count < kInlinePayloads) {
+                inline_payloads[inline_payload_count++] = p;
+                return;
+            }
+            overflow_payloads.reserve(kInlinePayloads * 2);
+            overflow_payloads.assign(inline_payloads, inline_payloads + inline_payload_count);
+        } else {
+            check_order(overflow_payloads.back());
+        }
+        overflow_payloads.push_back(p);
+    };
+
+    out.sections.reserve(std::min<size_t>(h.section_count, kTableChunkEntries));
+    uint8_t chunk[kTableChunkEntries * kSectionEntryBytes];
     for (uint64_t index = 0; index < h.section_count;) {
         const size_t n = static_cast<size_t>(
             std::min<uint64_t>(kTableChunkEntries, h.section_count - index));
-        chunk.resize(n * kSectionEntryBytes);
+        const size_t chunk_bytes = n * kSectionEntryBytes;
         const uint64_t chunk_at = kHeaderBytes + index * kSectionEntryBytes;
-        if (!read_exact(reader, chunk_at, chunk.data(), chunk.size())) {
+        if (!read_exact(reader, chunk_at, chunk, chunk_bytes)) {
             return make_error(ImageErrorCode::ReadFailed, index, chunk_at);
         }
         for (size_t k = 0; k < n; ++k, ++index) {
-            const uint8_t* entry = chunk.data() + k * kSectionEntryBytes;
+            const uint8_t* entry = chunk + k * kSectionEntryBytes;
             auto invalid = [&](const char* reason) {
                 return make_error(ImageErrorCode::InvalidSection, index, 0, 0, reason);
             };
@@ -410,19 +491,23 @@ ImageError parse_layout(ImageReader& reader, ImageLayout& out) {
                     return make_error(ImageErrorCode::PayloadOutOfRange, index, s.payload_offset,
                                       s.payload_length);
                 }
-                payloads.push_back({s.payload_offset, end, index});
+                push_payload({s.payload_offset, end, index});
             }
             out.sections.push_back(std::move(s));
         }
     }
 
-    std::sort(payloads.begin(), payloads.end(), [](const Payload& a, const Payload& b) {
-        return a.offset != b.offset ? a.offset < b.offset : a.end < b.end;
-    });
-    for (size_t i = 1; i < payloads.size(); ++i) {
-        if (payloads[i - 1].end > payloads[i].offset) {
-            return make_error(ImageErrorCode::PayloadOverlap, payloads[i].index,
-                              payloads[i].offset);
+    Payload* const payload_ptr = overflow_payloads.empty() ? inline_payloads : overflow_payloads.data();
+    const size_t payload_count = overflow_payloads.empty() ? inline_payload_count : overflow_payloads.size();
+    if (!payloads_sorted) {
+        std::sort(payload_ptr, payload_ptr + payload_count, [](const Payload& a, const Payload& b) {
+            return a.offset != b.offset ? a.offset < b.offset : a.end < b.end;
+        });
+    }
+    for (size_t i = 1; i < payload_count; ++i) {
+        if (payload_ptr[i - 1].end > payload_ptr[i].offset) {
+            return make_error(ImageErrorCode::PayloadOverlap, payload_ptr[i].index,
+                              payload_ptr[i].offset);
         }
     }
 
@@ -465,19 +550,17 @@ ImageError parse_image(std::span<const uint8_t> bytes, ParsedImage& out) {
 }
 
 PageProtect page_protect_for(uint32_t protection) {
-    const bool write = (protection & kProtWrite) != 0;
-    const bool exec = (protection & kProtExecute) != 0;
-    const bool read = (protection & kProtRead) != 0 || write;
-    if (write && exec) {
-        return PageProtect::ExecuteReadWrite;
-    }
-    if (exec) {
-        return PageProtect::ExecuteRead;
-    }
-    if (write) {
-        return PageProtect::ReadWrite;
-    }
-    return read ? PageProtect::ReadOnly : PageProtect::NoAccess;
+    static constexpr PageProtect kProtTable[8] = {
+        PageProtect::NoAccess,          // 0: ---
+        PageProtect::ReadOnly,          // 1: R--
+        PageProtect::ReadWrite,         // 2: -W-
+        PageProtect::ReadWrite,         // 3: RW-
+        PageProtect::ExecuteRead,       // 4: --X
+        PageProtect::ExecuteRead,       // 5: R-X
+        PageProtect::ExecuteReadWrite,  // 6: -WX
+        PageProtect::ExecuteReadWrite,  // 7: RWX
+    };
+    return kProtTable[protection & 7u];
 }
 
 std::vector<PageRun> page_protections(const ImageLayout& layout) {
@@ -486,34 +569,50 @@ std::vector<PageRun> page_protections(const ImageLayout& layout) {
         uint64_t end;
         uint32_t protection;
     };
-    std::vector<Span> spans;
-    spans.reserve(layout.sections.size());
-    std::vector<uint64_t> cuts;
-    cuts.reserve(layout.sections.size() * 2);
-    for (const SectionEntry& s : layout.sections) {
+    const size_t sec_count = layout.sections.size();
+    if (sec_count == 0) {
+        return {};
+    }
+    constexpr size_t kInlineSections = 32;
+    Span inline_spans[kInlineSections];
+    uint64_t inline_cuts[kInlineSections * 2];
+    std::vector<Span> heap_spans;
+    std::vector<uint64_t> heap_cuts;
+    Span* spans = inline_spans;
+    uint64_t* cuts = inline_cuts;
+    if (sec_count > kInlineSections) {
+        heap_spans.resize(sec_count);
+        heap_cuts.resize(sec_count * 2);
+        spans = heap_spans.data();
+        cuts = heap_cuts.data();
+    }
+    for (size_t i = 0; i < sec_count; ++i) {
+        const SectionEntry& s = layout.sections[i];
         const uint64_t start = align_down(s.rva, kPageSize);
         uint64_t end = 0;
         align_up_checked(s.end(), kPageSize, end);
-        spans.push_back({start, end, s.protection});
-        cuts.push_back(start);
-        cuts.push_back(end);
+        spans[i] = {start, end, s.protection};
+        cuts[i * 2] = start;
+        cuts[i * 2 + 1] = end;
     }
-    std::sort(cuts.begin(), cuts.end());
-    cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+    const size_t raw_cuts = sec_count * 2;
+    std::sort(cuts, cuts + raw_cuts);
+    const size_t cut_count = static_cast<size_t>(std::unique(cuts, cuts + raw_cuts) - cuts);
 
     // Sections are sorted and disjoint, so span starts and ends are both non-decreasing and the
     // spans covering a cut form a window that only moves forward.
     std::vector<PageRun> runs;
+    runs.reserve(sec_count);
     size_t lo = 0;
-    for (size_t c = 0; c + 1 < cuts.size(); ++c) {
+    for (size_t c = 0; c + 1 < cut_count; ++c) {
         const uint64_t start = cuts[c];
         const uint64_t end = cuts[c + 1];
-        while (lo < spans.size() && spans[lo].end <= start) {
+        while (lo < sec_count && spans[lo].end <= start) {
             ++lo;
         }
         bool covered = false;
         uint32_t protection = 0;
-        for (size_t i = lo; i < spans.size() && spans[i].start <= start; ++i) {
+        for (size_t i = lo; i < sec_count && spans[i].start <= start; ++i) {
             covered = true;
             protection |= spans[i].protection;
         }
@@ -571,7 +670,7 @@ ImageError load_image(ImageReader& reader,
 
     // Commit (zeroed) every page a section touches, writable until payloads and relocations are
     // in place.
-    const std::vector<PageRun> runs = page_protections(layout);
+    std::vector<PageRun> runs = page_protections(layout);
     uint64_t committed = 0;
     for (const PageRun& run : runs) {
         if (!arena.commit(base + run.rva, run.size, PageProtect::ReadWrite)) {
@@ -581,20 +680,22 @@ ImageError load_image(ImageReader& reader,
     }
 
     // Stream payloads one at a time straight into guest memory (the arena's backing is
-    // contiguous), verifying each checksum as its bytes pass through.
+    // contiguous), verifying each checksum as its bytes pass through. Resolve the section's
+    // host pointer once instead of per-chunk.
     for (size_t i = 0; i < layout.sections.size(); ++i) {
         const SectionEntry& s = layout.sections[i];
         if (s.payload_length == 0) {
             continue;
         }
+        uint8_t* const sec_dst = arena.host_ptr(base + s.rva, static_cast<size_t>(s.payload_length));
+        if (sec_dst == nullptr) {
+            return fail(make_error(ImageErrorCode::WriteFailed, i, s.rva));
+        }
         uint64_t state = fnv1a_64(nullptr, 0);
         for (uint64_t done = 0; done < s.payload_length;) {
             const size_t n = static_cast<size_t>(
                 std::min<uint64_t>(kStreamChunkBytes, s.payload_length - done));
-            uint8_t* dst = arena.host_ptr(base + s.rva + done, n);
-            if (dst == nullptr) {
-                return fail(make_error(ImageErrorCode::WriteFailed, i, s.rva + done));
-            }
+            uint8_t* const dst = sec_dst + static_cast<size_t>(done);
             // The reader may write via the kernel (fread/ReadFile): under lazy commit that needs the
             // pages materialised, which HostWriteScope guarantees.
             const HostWriteScope host_write(dst, n);
@@ -612,30 +713,93 @@ ImageError load_image(ImageReader& reader,
     const bool rebased = base != h.image_base;
     uint64_t dir64_applied = 0;
     uint64_t highlow_applied = 0;
-    if (rebased) {
+    if (rebased && (!layout.dir64.empty() || !layout.highlow.empty())) {
+        // Coalesce contiguous committed PageRuns so each span is validated once via host_ptr()
+        // instead of acquiring the arena mutex twice per relocation site.
+        struct CommittedSpan {
+            uint64_t rva;
+            uint64_t end;
+            uint8_t* host;
+        };
+        constexpr size_t kInlineSpans = 32;
+        CommittedSpan inline_spans[kInlineSpans];
+        size_t span_count = 0;
+        std::vector<CommittedSpan> heap_spans;
+        auto push_span = [&](uint64_t rva, uint64_t end) {
+            if (heap_spans.empty()) {
+                if (span_count > 0 && inline_spans[span_count - 1].end == rva) {
+                    inline_spans[span_count - 1].end = end;
+                    return;
+                }
+                if (span_count < kInlineSpans) {
+                    inline_spans[span_count++] = {rva, end, nullptr};
+                    return;
+                }
+                heap_spans.reserve(kInlineSpans * 2);
+                heap_spans.assign(inline_spans, inline_spans + span_count);
+            } else if (heap_spans.back().end == rva) {
+                heap_spans.back().end = end;
+                return;
+            }
+            heap_spans.push_back({rva, end, nullptr});
+        };
+        for (const PageRun& run : runs) {
+            push_span(run.rva, run.rva + run.size);
+        }
+        CommittedSpan* const spans = heap_spans.empty() ? inline_spans : heap_spans.data();
+        const size_t total_spans = heap_spans.empty() ? span_count : heap_spans.size();
+
         // Wrapping add: negative deltas work the same way as in apply_relocations (Rust).
         const uint64_t delta = base - h.image_base;
-        for (uint32_t rva : layout.dir64) {
-            uint8_t slot[8];
-            if (!arena.read(base + rva, slot, 8)) {
-                return fail(make_error(ImageErrorCode::WriteFailed, kNoIndex, rva));
+        const bool lazy = lazy_commit_enabled();
+
+        auto apply_list = [&](const std::vector<uint32_t>& list, uint32_t width,
+                              uint64_t& applied) -> ImageError {
+            size_t span_idx = 0;
+            uint64_t last_mat_page = UINT64_MAX;
+            for (const uint32_t rva : list) {
+                while (span_idx < total_spans && spans[span_idx].end <= rva) {
+                    ++span_idx;
+                }
+                if (span_idx >= total_spans || rva < spans[span_idx].rva ||
+                    static_cast<uint64_t>(rva) + width > spans[span_idx].end) {
+                    return make_error(ImageErrorCode::WriteFailed, kNoIndex, rva);
+                }
+                CommittedSpan& sp = spans[span_idx];
+                if (sp.host == nullptr) {
+                    sp.host = arena.host_ptr(base + sp.rva, static_cast<size_t>(sp.end - sp.rva));
+                    if (sp.host == nullptr) {
+                        return make_error(ImageErrorCode::WriteFailed, kNoIndex, rva);
+                    }
+                }
+                uint8_t* const p = sp.host + static_cast<size_t>(rva - sp.rva);
+                if (lazy) {
+                    const uint64_t first_page = static_cast<uint64_t>(rva) >> 12;
+                    const uint64_t last_page = (static_cast<uint64_t>(rva) + width - 1) >> 12;
+                    if (first_page != last_mat_page || last_page != last_mat_page) {
+                        if (!materialize_host_range(p, width)) {
+                            return make_error(ImageErrorCode::WriteFailed, kNoIndex, rva);
+                        }
+                        last_mat_page = last_page;
+                    }
+                }
+                if (width == 8) {
+                    put_le64(p, le64(p) + delta);
+                } else {
+                    put_le32(p, le32(p) + static_cast<uint32_t>(delta));
+                }
+                ++applied;
             }
-            put_le64(slot, le64(slot) + delta);
-            if (!arena.write(base + rva, slot, 8)) {
-                return fail(make_error(ImageErrorCode::WriteFailed, kNoIndex, rva));
-            }
-            ++dir64_applied;
+            return {};
+        };
+
+        err = apply_list(layout.dir64, 8, dir64_applied);
+        if (!err.ok()) {
+            return fail(err);
         }
-        for (uint32_t rva : layout.highlow) {
-            uint8_t slot[4];
-            if (!arena.read(base + rva, slot, 4)) {
-                return fail(make_error(ImageErrorCode::WriteFailed, kNoIndex, rva));
-            }
-            put_le32(slot, le32(slot) + static_cast<uint32_t>(delta));
-            if (!arena.write(base + rva, slot, 4)) {
-                return fail(make_error(ImageErrorCode::WriteFailed, kNoIndex, rva));
-            }
-            ++highlow_applied;
+        err = apply_list(layout.highlow, 4, highlow_applied);
+        if (!err.ok()) {
+            return fail(err);
         }
     }
 
@@ -654,10 +818,10 @@ ImageError load_image(ImageReader& reader,
     result.dir64_applied = dir64_applied;
     result.highlow_applied = highlow_applied;
     result.committed_bytes = committed;
-    result.page_runs = runs;
+    result.page_runs = std::move(runs);
     result.sections.reserve(layout.sections.size());
-    for (const SectionEntry& s : layout.sections) {
-        result.sections.push_back({s.name, base + s.rva, s.virtual_size, s.protection});
+    for (SectionEntry& s : layout.sections) {
+        result.sections.push_back({std::move(s.name), base + s.rva, s.virtual_size, s.protection});
     }
 
     if (options.register_main_module != nullptr) {

@@ -1,10 +1,10 @@
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read};
 use std::path::Path;
 
-use crate::rpf9::json_escape;
-use crate::scan::format_bytes;
+use crate::rpf9::push_json_escaped;
+use crate::scan::write_bytes;
 
 const ABI_VERSION: u32 = 1;
 
@@ -87,8 +87,9 @@ impl VolumeFlags {
         }
     }
 
+    #[allow(dead_code)]
     pub fn active_names(&self) -> Vec<&'static str> {
-        let mut names = Vec::new();
+        let mut names = Vec::with_capacity(4);
         if self.read_only {
             names.push("ReadOnly");
         }
@@ -102,6 +103,49 @@ impl VolumeFlags {
             names.push("LegacySectorSize");
         }
         names
+    }
+
+    fn write_decoded_json(&self, out: &mut String) {
+        out.push('[');
+        let mut first = true;
+        for (active, name) in [
+            (self.read_only, "ReadOnly"),
+            (self.encryption_disabled, "EncryptionDisabled"),
+            (self.data_integrity_disabled, "DataIntegrityDisabled"),
+            (self.legacy_sector_size, "LegacySectorSize"),
+        ] {
+            if active {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push('"');
+                out.push_str(name);
+                out.push('"');
+            }
+        }
+        out.push(']');
+    }
+
+    fn write_decoded_human(&self, out: &mut String) {
+        let mut first = true;
+        for (active, name) in [
+            (self.read_only, "ReadOnly"),
+            (self.encryption_disabled, "EncryptionDisabled"),
+            (self.data_integrity_disabled, "DataIntegrityDisabled"),
+            (self.legacy_sector_size, "LegacySectorSize"),
+        ] {
+            if active {
+                if !first {
+                    out.push_str(", ");
+                }
+                first = false;
+                out.push_str(name);
+            }
+        }
+        if first {
+            out.push_str("none");
+        }
     }
 }
 
@@ -498,24 +542,37 @@ impl From<io::Error> for XvdError {
     }
 }
 
-/// Formats a 16-byte Microsoft/Xbox GUID (mixed-endian `Data1`/`Data2`/`Data3` LE, `Data4` raw)
-/// as a standard lowercase RFC 4122 UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
-pub fn format_uuid(bytes: &[u8; 16]) -> String {
-    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
-    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
-    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
-    format!(
-        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+fn write_uuid(out: &mut String, bytes: &[u8; 16]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Mixed-endian GUID byte order: Data1 (3..=0), Data2 (5..=4), Data3 (7..=6), Data4 (8..=15).
+    let order: [usize; 16] = [3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15];
+    let mut buf = [0u8; 36];
+    let mut pos = 0usize;
+    for (idx, &byte_idx) in order.iter().enumerate() {
+        if matches!(idx, 4 | 6 | 8 | 10) {
+            buf[pos] = b'-';
+            pos += 1;
+        }
+        let b = bytes[byte_idx];
+        buf[pos] = HEX[(b >> 4) as usize];
+        buf[pos + 1] = HEX[(b & 0x0F) as usize];
+        pos += 2;
+    }
+    if let Ok(s) = std::str::from_utf8(&buf) {
+        out.push_str(s);
+    }
 }
 
-fn read_slice<'a>(
-    bytes: &'a [u8],
-    base: usize,
-    rel: usize,
-    len: usize,
-) -> Result<&'a [u8], XvdError> {
+/// Formats a 16-byte Microsoft/Xbox GUID (mixed-endian `Data1`/`Data2`/`Data3` LE, `Data4` raw)
+/// as a standard lowercase RFC 4122 UUID string (`xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`).
+#[allow(dead_code)]
+pub fn format_uuid(bytes: &[u8; 16]) -> String {
+    let mut out = String::with_capacity(36);
+    write_uuid(&mut out, bytes);
+    out
+}
+
+fn read_slice(bytes: &[u8], base: usize, rel: usize, len: usize) -> Result<&[u8], XvdError> {
     let start = base.checked_add(rel).ok_or(XvdError::ArithmeticOverflow {
         context: "header_field_offset",
     })?;
@@ -586,7 +643,7 @@ pub fn validate_block_size(block_size: u32) -> Result<u32, XvdError> {
     }
     if block_size != XVD_HASH_BLOCK_SIZE
         && !block_size.is_power_of_two()
-        && u64::from(block_size) % XVD_PAGE_SIZE != 0
+        && !u64::from(block_size).is_multiple_of(XVD_PAGE_SIZE)
     {
         return Err(XvdError::InvalidBlockSize {
             block_size,
@@ -599,7 +656,9 @@ pub fn validate_block_size(block_size: u32) -> Result<u32, XvdError> {
 /// Aligns `value` upward to `alignment` (a non-zero power of two or 4 KiB page multiple),
 /// returning an overflow error instead of wrapping.
 pub fn align_up_checked(value: u64, alignment: u64) -> Result<u64, XvdError> {
-    if alignment == 0 || (!alignment.is_power_of_two() && alignment % XVD_PAGE_SIZE != 0) {
+    if alignment == 0
+        || (!alignment.is_power_of_two() && !alignment.is_multiple_of(XVD_PAGE_SIZE))
+    {
         return Err(XvdError::InvalidBlockSize {
             block_size: u32::try_from(alignment).unwrap_or(u32::MAX),
             reason: "alignment must be a non-zero power of two or 4 KiB page multiple",
@@ -850,6 +909,13 @@ fn sanitize_file_name(path: &Path) -> String {
         [drive, b':', ..] if drive.is_ascii_alphabetic() => tail.get(2..).unwrap_or(""),
         _ => tail,
     };
+    if !without_drive.chars().any(char::is_control) {
+        return if without_drive.is_empty() || without_drive == "." || without_drive == ".." {
+            "unknown.xvd".to_string()
+        } else {
+            without_drive.to_string()
+        };
+    }
     let cleaned: String = without_drive.chars().filter(|c| !c.is_control()).collect();
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         "unknown.xvd".to_string()
@@ -982,13 +1048,12 @@ pub fn inspect_xvd_file(path: &Path) -> Result<XvdReport, XvdError> {
         )));
     }
     let file_size = meta.len();
-    file.seek(SeekFrom::Start(0))?;
 
     let to_read = usize::try_from(file_size.min(XVD_HEADER_SIZE as u64)).unwrap_or(XVD_HEADER_SIZE);
-    let mut buf = vec![0u8; to_read];
+    let mut buf = [0u8; XVD_HEADER_SIZE];
     let mut read_total = 0usize;
     while read_total < to_read {
-        let Some(dst) = buf.get_mut(read_total..) else {
+        let Some(dst) = buf.get_mut(read_total..to_read) else {
             break;
         };
         match file.read(dst) {
@@ -1005,9 +1070,8 @@ pub fn inspect_xvd_file(path: &Path) -> Result<XvdReport, XvdError> {
             Err(err) => return Err(XvdError::Io(err)),
         }
     }
-    buf.truncate(read_total);
 
-    let mut report = parse_xvd_header(&buf, file_size)?;
+    let mut report = parse_xvd_header(&buf[..read_total], file_size)?;
     report.file_name = sanitize_file_name(path);
     Ok(report)
 }
@@ -1152,10 +1216,12 @@ impl XvdReport {
         checked_slice_range(container_bytes, offset, length)
     }
 
+    #[allow(dead_code)]
     pub fn vd_uid_string(&self) -> String {
         format_uuid(&self.vd_uid)
     }
 
+    #[allow(dead_code)]
     pub fn ud_uid_string(&self) -> String {
         format_uuid(&self.ud_uid)
     }
@@ -1163,143 +1229,109 @@ impl XvdReport {
     /// Formats a sanitized JSON report containing only header metadata and relative filename
     /// (never absolute host paths, signatures, key material, or payload bytes).
     pub fn to_json(&self) -> String {
-        let active_flags = self.volume_flags.active_names();
-        let mut flags_json = String::from("[");
-        for (idx, flag) in active_flags.iter().enumerate() {
-            if idx > 0 {
-                flags_json.push_str(", ");
-            }
-            flags_json.push_str(&format!("\"{flag}\""));
-        }
-        flags_json.push(']');
-
-        let mut out = String::new();
+        let mut out = String::with_capacity(1024 + self.layout.segments.len() * 160);
         out.push_str("{\n");
-        out.push_str(&format!("  \"abi_version\": {ABI_VERSION},\n"));
-        out.push_str(&format!(
-            "  \"file_name\": \"{}\",\n",
-            json_escape(&self.file_name)
-        ));
-        out.push_str(&format!(
-            "  \"container_kind\": \"{}\",\n",
-            self.container_kind()
-        ));
+        let _ = writeln!(out, "  \"abi_version\": {ABI_VERSION},");
+        out.push_str("  \"file_name\": \"");
+        push_json_escaped(&mut out, &self.file_name);
+        out.push_str("\",\n");
+        let _ = writeln!(out, "  \"container_kind\": \"{}\",", self.container_kind());
         out.push_str("  \"magic\": \"msft-xvd\",\n");
-        out.push_str(&format!("  \"magic_offset\": {},\n", self.magic_offset));
-        out.push_str(&format!("  \"format_version\": {},\n", self.format_version));
-        out.push_str(&format!(
-            "  \"xvd_type\": \"{}\",\n",
-            json_escape(&self.xvd_type.to_string())
-        ));
-        out.push_str(&format!(
-            "  \"xvd_type_id\": {},\n",
-            self.xvd_type.raw_id()
-        ));
-        out.push_str(&format!(
-            "  \"content_type\": \"{}\",\n",
-            json_escape(&self.content_type.to_string())
-        ));
-        out.push_str(&format!(
-            "  \"content_type_id\": {},\n",
+        let _ = writeln!(out, "  \"magic_offset\": {},", self.magic_offset);
+        let _ = writeln!(out, "  \"format_version\": {},", self.format_version);
+        let _ = writeln!(out, "  \"xvd_type\": \"{}\",", self.xvd_type);
+        let _ = writeln!(out, "  \"xvd_type_id\": {},", self.xvd_type.raw_id());
+        let _ = writeln!(out, "  \"content_type\": \"{}\",", self.content_type);
+        let _ = writeln!(
+            out,
+            "  \"content_type_id\": {},",
             self.content_type.raw_id()
-        ));
-        out.push_str(&format!("  \"is_encrypted\": {},\n", self.is_encrypted));
+        );
+        let _ = writeln!(out, "  \"is_encrypted\": {},", self.is_encrypted);
         out.push_str("  \"volume_flags\": {\n");
-        out.push_str(&format!("    \"raw\": {},\n", self.volume_flags.raw));
-        out.push_str(&format!(
-            "    \"hex\": \"0x{:08X}\",\n",
-            self.volume_flags.raw
-        ));
-        out.push_str(&format!(
-            "    \"read_only\": {},\n",
-            self.volume_flags.read_only
-        ));
-        out.push_str(&format!(
-            "    \"encryption_disabled\": {},\n",
+        let _ = writeln!(out, "    \"raw\": {},", self.volume_flags.raw);
+        let _ = writeln!(out, "    \"hex\": \"0x{:08X}\",", self.volume_flags.raw);
+        let _ = writeln!(out, "    \"read_only\": {},", self.volume_flags.read_only);
+        let _ = writeln!(
+            out,
+            "    \"encryption_disabled\": {},",
             self.volume_flags.encryption_disabled
-        ));
-        out.push_str(&format!(
-            "    \"data_integrity_disabled\": {},\n",
+        );
+        let _ = writeln!(
+            out,
+            "    \"data_integrity_disabled\": {},",
             self.volume_flags.data_integrity_disabled
-        ));
-        out.push_str(&format!(
-            "    \"legacy_sector_size\": {},\n",
+        );
+        let _ = writeln!(
+            out,
+            "    \"legacy_sector_size\": {},",
             self.volume_flags.legacy_sector_size
-        ));
-        out.push_str(&format!("    \"decoded\": {flags_json}\n"));
-        out.push_str("  },\n");
-        out.push_str(&format!("  \"file_time\": {},\n", self.file_time));
-        out.push_str(&format!("  \"vd_uid\": \"{}\",\n", self.vd_uid_string()));
-        out.push_str(&format!("  \"ud_uid\": \"{}\",\n", self.ud_uid_string()));
-        out.push_str("  \"layout\": {\n");
-        out.push_str(&format!("    \"file_size\": {},\n", self.file_size));
-        out.push_str(&format!("    \"drive_size\": {},\n", self.drive_size));
-        out.push_str(&format!("    \"size_status\": \"{}\",\n", self.size_status));
-        out.push_str(&format!(
-            "    \"is_partial_or_truncated\": {},\n",
+        );
+        out.push_str("    \"decoded\": ");
+        self.volume_flags.write_decoded_json(&mut out);
+        out.push_str("\n  },\n");
+        let _ = writeln!(out, "  \"file_time\": {},", self.file_time);
+        out.push_str("  \"vd_uid\": \"");
+        write_uuid(&mut out, &self.vd_uid);
+        out.push_str("\",\n  \"ud_uid\": \"");
+        write_uuid(&mut out, &self.ud_uid);
+        out.push_str("\",\n  \"layout\": {\n");
+        let _ = writeln!(out, "    \"file_size\": {},", self.file_size);
+        let _ = writeln!(out, "    \"drive_size\": {},", self.drive_size);
+        let _ = writeln!(out, "    \"size_status\": \"{}\",", self.size_status);
+        let _ = writeln!(
+            out,
+            "    \"is_partial_or_truncated\": {},",
             self.is_partial_or_truncated()
-        ));
-        out.push_str(&format!(
-            "    \"missing_bytes\": {},\n",
-            self.missing_bytes()
-        ));
-        out.push_str(&format!("    \"block_size\": {},\n", self.block_size));
-        out.push_str(&format!(
-            "    \"embedded_xvd_length\": {},\n",
+        );
+        let _ = writeln!(out, "    \"missing_bytes\": {},", self.missing_bytes());
+        let _ = writeln!(out, "    \"block_size\": {},", self.block_size);
+        let _ = writeln!(
+            out,
+            "    \"embedded_xvd_length\": {},",
             self.embedded_xvd_length
-        ));
-        out.push_str(&format!(
-            "    \"user_data_length\": {},\n",
-            self.user_data_length
-        ));
-        out.push_str(&format!(
-            "    \"xvc_data_length\": {},\n",
-            self.xvc_data_length
-        ));
-        out.push_str(&format!(
-            "    \"dynamic_header_length\": {},\n",
+        );
+        let _ = writeln!(out, "    \"user_data_length\": {},", self.user_data_length);
+        let _ = writeln!(out, "    \"xvc_data_length\": {},", self.xvc_data_length);
+        let _ = writeln!(
+            out,
+            "    \"dynamic_header_length\": {},",
             self.dynamic_header_length
-        ));
-        out.push_str(&format!(
-            "    \"has_xvc_region\": {},\n",
-            self.has_xvc_region()
-        ));
-        out.push_str(&format!(
-            "    \"has_embedded_xvd\": {},\n",
+        );
+        let _ = writeln!(out, "    \"has_xvc_region\": {},", self.has_xvc_region());
+        let _ = writeln!(
+            out,
+            "    \"has_embedded_xvd\": {},",
             self.has_embedded_xvd()
-        ));
-        out.push_str(&format!(
-            "    \"has_user_data\": {},\n",
-            self.has_user_data()
-        ));
-        out.push_str(&format!(
-            "    \"has_dynamic_header\": {},\n",
+        );
+        let _ = writeln!(out, "    \"has_user_data\": {},", self.has_user_data());
+        let _ = writeln!(
+            out,
+            "    \"has_dynamic_header\": {},",
             self.has_dynamic_header()
-        ));
-        out.push_str(&format!(
-            "    \"page_size\": {},\n",
-            self.layout.page_size
-        ));
-        out.push_str(&format!(
-            "    \"effective_block_size\": {},\n",
+        );
+        let _ = writeln!(out, "    \"page_size\": {},", self.layout.page_size);
+        let _ = writeln!(
+            out,
+            "    \"effective_block_size\": {},",
             self.effective_block_size()
-        ));
-        out.push_str(&format!(
-            "    \"drive_block_count\": {},\n",
+        );
+        let _ = writeln!(
+            out,
+            "    \"drive_block_count\": {},",
             self.drive_block_count()
-        ));
-        out.push_str(&format!(
-            "    \"metadata_end\": {},\n",
-            self.layout.metadata_end
-        ));
-        out.push_str(&format!(
-            "    \"total_declared_bytes\": {},\n",
+        );
+        let _ = writeln!(out, "    \"metadata_end\": {},", self.layout.metadata_end);
+        let _ = writeln!(
+            out,
+            "    \"total_declared_bytes\": {},",
             self.layout.total_declared_bytes
-        ));
-        out.push_str(&format!(
-            "    \"all_segments_within_file\": {},\n",
+        );
+        let _ = writeln!(
+            out,
+            "    \"all_segments_within_file\": {},",
             self.layout.all_segments_within_file()
-        ));
+        );
         out.push_str("    \"segments\": [\n");
         for (idx, seg) in self.layout.segments.iter().enumerate() {
             let comma = if idx + 1 == self.layout.segments.len() {
@@ -1307,8 +1339,9 @@ impl XvdReport {
             } else {
                 ","
             };
-            out.push_str(&format!(
-                "      {{\"kind\": \"{}\", \"offset\": {}, \"length\": {}, \"aligned_length\": {}, \"end\": {}, \"aligned_end\": {}, \"block_count\": {}, \"within_file\": {}}}{}\n",
+            let _ = writeln!(
+                out,
+                "      {{\"kind\": \"{}\", \"offset\": {}, \"length\": {}, \"aligned_length\": {}, \"end\": {}, \"aligned_end\": {}, \"block_count\": {}, \"within_file\": {}}}{}",
                 seg.kind,
                 seg.offset,
                 seg.length,
@@ -1318,7 +1351,7 @@ impl XvdReport {
                 seg.block_count,
                 seg.within_file,
                 comma
-            ));
+            );
         }
         out.push_str("    ]\n");
         out.push_str("  }\n");
@@ -1328,41 +1361,10 @@ impl XvdReport {
 
     /// Formats a clean human-readable terminal summary using only sanitized metadata.
     pub fn format_human(&self) -> String {
-        let active_flags = self.volume_flags.active_names();
-        let flags_label = if active_flags.is_empty() {
-            "none".to_string()
-        } else {
-            active_flags.join(", ")
-        };
-
         let encryption_line = if self.is_encrypted {
             "ENCRYPTED (EncryptionDisabled flag is NOT set)"
         } else {
             "UNENCRYPTED (EncryptionDisabled flag is set)"
-        };
-
-        let size_status_line = match self.size_status {
-            SizeStatus::Complete => "complete (file size >= declared drive size)".to_string(),
-            SizeStatus::Undeclared => "undeclared (declared drive size is 0)".to_string(),
-            SizeStatus::PartialOrTruncated => {
-                let missing = self.missing_bytes();
-                let pct = if self.drive_size > 0 {
-                    ((self.file_size as f64 / self.drive_size as f64) * 100.0).clamp(0.0, 100.0)
-                } else {
-                    0.0
-                };
-                if self.has_dynamic_header() || self.xvd_type == XvdType::Dynamic {
-                    format!(
-                        "PARTIAL / TRUNCATED ({pct:.1}% on disk, missing {} / {missing} bytes; may be incomplete download or sparse dynamic XVD)",
-                        format_bytes(missing)
-                    )
-                } else {
-                    format!(
-                        "PARTIAL / TRUNCATED ({pct:.1}% on disk, missing {} / {missing} bytes — likely incomplete download)",
-                        format_bytes(missing)
-                    )
-                }
-            }
         };
 
         let xvc_suffix = if self.has_xvc_region() {
@@ -1371,70 +1373,98 @@ impl XvdReport {
             " (none)"
         };
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(1024 + self.layout.segments.len() * 96);
         out.push_str("=== playgta6web Xbox XVD/XVC Header ===\n");
-        out.push_str(&format!("File             : {}\n", self.file_name));
-        out.push_str(&format!(
-            "Container Kind   : {} (magic \"msft-xvd\" at 0x{:04X})\n",
+        let _ = writeln!(out, "File             : {}", self.file_name);
+        let _ = writeln!(
+            out,
+            "Container Kind   : {} (magic \"msft-xvd\" at 0x{:04X})",
             self.container_kind(),
             self.magic_offset
-        ));
-        out.push_str(&format!("Format Version   : {}\n", self.format_version));
-        out.push_str(&format!(
-            "XVD Type         : {} ({})\n",
+        );
+        let _ = writeln!(out, "Format Version   : {}", self.format_version);
+        let _ = writeln!(
+            out,
+            "XVD Type         : {} ({})",
             self.xvd_type,
             self.xvd_type.raw_id()
-        ));
-        out.push_str(&format!(
-            "Content Type     : {} ({})\n",
+        );
+        let _ = writeln!(
+            out,
+            "Content Type     : {} ({})",
             self.content_type,
             self.content_type.raw_id()
-        ));
-        out.push_str(&format!("Encryption       : {encryption_line}\n"));
-        out.push_str(&format!(
-            "Volume Flags     : 0x{:08X} ({flags_label})\n",
-            self.volume_flags.raw
-        ));
-        out.push_str(&format!("File Time        : {}\n", self.file_time));
-        out.push_str(&format!("VD UID           : {}\n", self.vd_uid_string()));
-        out.push_str(&format!("UD UID           : {}\n", self.ud_uid_string()));
-        out.push_str("\nLayout & Sizes:\n");
-        out.push_str(&format!(
-            "  File Size on Disk     : {} ({} bytes)\n",
-            format_bytes(self.file_size),
-            self.file_size
-        ));
-        out.push_str(&format!(
-            "  Declared Drive Size   : {} ({} bytes)\n",
-            format_bytes(self.drive_size),
-            self.drive_size
-        ));
-        out.push_str(&format!("  Size Status           : {size_status_line}\n"));
-        out.push_str(&format!(
-            "  Block Size            : {} bytes (effective: {} bytes, {} drive blocks)\n",
+        );
+        let _ = writeln!(out, "Encryption       : {encryption_line}");
+        let _ = write!(out, "Volume Flags     : 0x{:08X} (", self.volume_flags.raw);
+        self.volume_flags.write_decoded_human(&mut out);
+        out.push_str(")\n");
+        let _ = writeln!(out, "File Time        : {}", self.file_time);
+        out.push_str("VD UID           : ");
+        write_uuid(&mut out, &self.vd_uid);
+        out.push_str("\nUD UID           : ");
+        write_uuid(&mut out, &self.ud_uid);
+        out.push_str("\n\nLayout & Sizes:\n");
+        out.push_str("  File Size on Disk     : ");
+        write_bytes(&mut out, self.file_size);
+        let _ = writeln!(out, " ({} bytes)", self.file_size);
+        out.push_str("  Declared Drive Size   : ");
+        write_bytes(&mut out, self.drive_size);
+        let _ = writeln!(out, " ({} bytes)", self.drive_size);
+        out.push_str("  Size Status           : ");
+        match self.size_status {
+            SizeStatus::Complete => out.push_str("complete (file size >= declared drive size)\n"),
+            SizeStatus::Undeclared => out.push_str("undeclared (declared drive size is 0)\n"),
+            SizeStatus::PartialOrTruncated => {
+                let missing = self.missing_bytes();
+                let pct = if self.drive_size > 0 {
+                    ((self.file_size as f64 / self.drive_size as f64) * 100.0).clamp(0.0, 100.0)
+                } else {
+                    0.0
+                };
+                let _ = write!(out, "PARTIAL / TRUNCATED ({pct:.1}% on disk, missing ");
+                write_bytes(&mut out, missing);
+                if self.has_dynamic_header() || self.xvd_type == XvdType::Dynamic {
+                    let _ = writeln!(
+                        out,
+                        " / {missing} bytes; may be incomplete download or sparse dynamic XVD)"
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        " / {missing} bytes — likely incomplete download)"
+                    );
+                }
+            }
+        }
+        let _ = writeln!(
+            out,
+            "  Block Size            : {} bytes (effective: {} bytes, {} drive blocks)",
             self.block_size, self.layout.effective_block_size, self.layout.drive_block_count
-        ));
-        out.push_str(&format!(
-            "  Embedded XVD Length   : {} bytes\n",
+        );
+        let _ = writeln!(
+            out,
+            "  Embedded XVD Length   : {} bytes",
             self.embedded_xvd_length
-        ));
-        out.push_str(&format!(
-            "  User Data Length      : {} bytes\n",
+        );
+        let _ = writeln!(
+            out,
+            "  User Data Length      : {} bytes",
             self.user_data_length
-        ));
-        out.push_str(&format!(
-            "  XVC Data Length       : {} bytes{xvc_suffix}\n",
+        );
+        let _ = writeln!(
+            out,
+            "  XVC Data Length       : {} bytes{xvc_suffix}",
             self.xvc_data_length
-        ));
-        out.push_str(&format!(
-            "  Dynamic Header Length : {} bytes\n",
+        );
+        let _ = writeln!(
+            out,
+            "  Dynamic Header Length : {} bytes",
             self.dynamic_header_length
-        ));
-        out.push_str(&format!(
-            "  Declared Layout End   : {} ({} bytes)\n",
-            format_bytes(self.layout.total_declared_bytes),
-            self.layout.total_declared_bytes
-        ));
+        );
+        out.push_str("  Declared Layout End   : ");
+        write_bytes(&mut out, self.layout.total_declared_bytes);
+        let _ = writeln!(out, " ({} bytes)", self.layout.total_declared_bytes);
         out.push_str("\nSegments:\n");
         for seg in &self.layout.segments {
             let status = if seg.within_file {
@@ -1442,15 +1472,16 @@ impl XvdReport {
             } else {
                 "truncated"
             };
-            out.push_str(&format!(
-                "  {:<15} : [0x{:08X}..0x{:08X}) {} bytes ({} blocks, {})\n",
+            let _ = writeln!(
+                out,
+                "  {:<15} : [0x{:08X}..0x{:08X}) {} bytes ({} blocks, {})",
                 seg.kind.as_str(),
                 seg.offset,
                 seg.end,
                 seg.length,
                 seg.block_count,
                 status
-            ));
+            );
         }
         out
     }
@@ -2394,5 +2425,39 @@ mod tests {
             checked_block_count(max_hbs_aligned + 1, XVD_HASH_BLOCK_SIZE),
             Err(XvdError::ArithmeticOverflow { .. })
         ));
+    }
+
+    #[test]
+    fn write_uuid_and_json_escaping_are_byte_exact() {
+        let guid: [u8; 16] = [
+            0x78, 0x56, 0x34, 0x12, // Data1 LE -> 12345678
+            0xBC, 0x9A, // Data2 LE -> 9abc
+            0xF0, 0xDE, // Data3 LE -> def0
+            0x11, 0x22, // Data4[0..2]
+            0x33, 0x44, 0x55, 0x66, 0x77, 0x88, // Data4[2..8]
+        ];
+        assert_eq!(format_uuid(&guid), "12345678-9abc-def0-1122-334455667788");
+
+        // Verify zero-flag container formats "decoded": [] in JSON and "(none)" in human output,
+        // and escapes special filename characters in JSON.
+        let spec = SyntheticXvdSpec {
+            volume_flags: 0,
+            vd_uid: guid,
+            ud_uid: [0u8; 16],
+            drive_size: 0,
+            ..SyntheticXvdSpec::default()
+        };
+        let mut report = parse_xvd_header(&build_synthetic_xvd(&spec), 4096).unwrap();
+        report.file_name = "pkg\"quote.xvd".to_string();
+        let json = report.to_json();
+        assert!(json.contains("\"file_name\": \"pkg\\\"quote.xvd\","));
+        assert!(json.contains("\"decoded\": []"));
+        assert!(json.contains("\"vd_uid\": \"12345678-9abc-def0-1122-334455667788\","));
+        assert!(json.contains("\"ud_uid\": \"00000000-0000-0000-0000-000000000000\","));
+        assert!(json.contains("\"size_status\": \"undeclared\","));
+        let human = report.format_human();
+        assert!(human.contains("Volume Flags     : 0x00000000 (none)"));
+        assert!(human.contains("VD UID           : 12345678-9abc-def0-1122-334455667788"));
+        assert!(human.contains("undeclared (declared drive size is 0)"));
     }
 }

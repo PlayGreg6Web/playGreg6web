@@ -15,9 +15,9 @@ namespace playgta6::gpu::d3d12_guest {
 
 class BindingFallbackTable {
 public:
-    static constexpr size_t kMaxHashes = 512;
     enum class Reason : uint8_t { Unresolved, EmptySlot, Count };
     static constexpr size_t kReasons = static_cast<size_t>(Reason::Count);
+    static constexpr size_t kMaxHashes = BoundedHashCounts<kReasons>::kMaxHashes;
     using Counts = HashCounts<kReasons>;
 
     static const char* reason_name(size_t r) { return r == 0 ? "unresolved_entry" : r == 1 ? "empty_slot" : "?"; }
@@ -25,33 +25,24 @@ public:
     void record(uint64_t hash, Reason reason, bool dispatch, uint64_t n = 1) {
         std::lock_guard<std::mutex> lock(mu_);
         const size_t r = static_cast<size_t>(reason);
-        Counts* c = &other_;
-        auto it = map_.find(hash);
-        if (it != map_.end()) {
-            c = &it->second;
-        } else if (map_.size() < kMaxHashes) {
-            c = &map_[hash];
-        }
-        (dispatch ? c->dispatches : c->draws)[r] += n;
+        map_.add(hash, r, dispatch, n);
         phases_.add(current_gpu_phase(), hash, r, dispatch, n);
     }
     void reset() {
         std::lock_guard<std::mutex> lock(mu_);
         map_.clear();
-        other_ = Counts{};
         phases_.clear();
     }
     size_t tracked() const {
         std::lock_guard<std::mutex> lock(mu_);
-        return map_.size();
+        return map_.tracked();
     }
-    // {"tracked","max_hashes","other":{...},"entries":[...],"phases":[...]}
+    // {"tracked","max_hashes","evicted","other":{...},"entries":[...],"phases":[...]}
     std::string detail_json() const;
 
 private:
     mutable std::mutex mu_;
-    std::unordered_map<uint64_t, Counts> map_;
-    Counts other_;
+    BoundedHashCounts<kReasons> map_;
     PhaseHashMaps<kReasons> phases_;
 };
 

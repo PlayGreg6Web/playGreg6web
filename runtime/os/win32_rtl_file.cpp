@@ -13,8 +13,10 @@
 // creation.
 
 #include <cstring>
+#include <memory>
+#include <new>
 #include <string>
-#include <vector>
+#include <string_view>
 
 #include "os/win32_compat.h"
 #include "os/win32_compat_internal.h"
@@ -41,7 +43,7 @@ uint64_t fnv1a(const void* data, size_t size, uint64_t seed) {
     return h;
 }
 
-bool same_key(const std::string& a, const std::string& b) {
+bool same_key(std::string_view a, std::string_view b) {
     if (a.size() != b.size()) {
         return false;
     }
@@ -212,11 +214,16 @@ int32_t pg6_win32_copy_file2(const char16_t* existing_file_name,
         return win32::hresult_from_win32(e != 0 ? e : win32::ERROR_ACCESS_DENIED);
     }
 
-    std::vector<uint8_t> chunk(kCopyChunk);
+    // Avoid 64 KiB zero-initialization and stay -fno-exceptions safe with a 4 KiB stack fallback.
+    uint8_t stack_chunk[4096];
+    std::unique_ptr<uint8_t[]> heap_chunk(new (std::nothrow) uint8_t[kCopyChunk]);
+    uint8_t* buf = heap_chunk ? heap_chunk.get() : stack_chunk;
+    const uint32_t buf_size =
+        heap_chunk ? static_cast<uint32_t>(kCopyChunk) : static_cast<uint32_t>(sizeof(stack_chunk));
     uint32_t failure = win32::ERROR_SUCCESS;
     for (;;) {
         uint32_t got = 0;
-        if (!win32::ReadFile(src, chunk.data(), static_cast<uint32_t>(chunk.size()), &got)) {
+        if (!win32::ReadFile(src, buf, buf_size, &got)) {
             failure = win32::GetLastError();
             if (failure == win32::ERROR_SUCCESS) {
                 failure = win32::ERROR_READ_FAULT;
@@ -227,7 +234,7 @@ int32_t pg6_win32_copy_file2(const char16_t* existing_file_name,
             break;
         }
         uint32_t put = 0;
-        if (!win32::WriteFile(dst, chunk.data(), got, &put) || put != got) {
+        if (!win32::WriteFile(dst, buf, got, &put) || put != got) {
             failure = win32::GetLastError();
             if (failure == win32::ERROR_SUCCESS) {
                 failure = win32::ERROR_WRITE_PROTECT;

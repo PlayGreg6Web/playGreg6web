@@ -31,6 +31,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import json
 import math
 import os
@@ -149,13 +150,24 @@ _HINT_HEX_RE = re.compile(r"hint\s+`?0[xX]([0-9a-fA-F]+)`?", re.IGNORECASE)
 # C/C++ extraction regexes.
 _DEFINE_STR_RE = re.compile(r'^\s*#\s*define\s+([A-Za-z_][A-Za-z0-9_]*)\s+"([^"]+)"', re.MULTILINE)
 _MOD_TAG_DEFINE_RE = re.compile(r"^(?:PG6_)?(?:[A-Z0-9_]*MOD)_([A-Z0-9_]+)$")
-_CONST_STR_RE = re.compile(
-    r'\b(?:constexpr\s+)?(?:static\s+)?(?:const\s+)?'
-    r'(?:char\s*\*\s*(?:const\s+)?|char\s+|(?:std::)?string_view\s+)'
+_CONST_CHAR_STR_RE = re.compile(
+    r'\bchar(?:\s*\*\s*(?:const\s+)?|\s+)'
     r'([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[\s*\])?\s*=\s*"([^"]+)"\s*;'
 )
+_CONST_SV_STR_RE = re.compile(
+    r'\bstring_view\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:\[\s*\])?\s*=\s*"([^"]+)"\s*;'
+)
+_CONST_STR_RE = _CONST_CHAR_STR_RE
 _STRING_LITERAL_RE = re.compile(r'^"((?:[^"\\]|\\.)*)"$')
+_C_STR_PART_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
 _C_INT_RE = re.compile(r"^(0[xX][0-9a-fA-F]+|\d+)[uUlL]*$")
+_STATIC_CAST_RE = re.compile(r"static_cast\s*<[^>]+>\s*\(([^()]+)\)")
+_C_COMMENT_OR_STR_RE = re.compile(
+    r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')|//[^\n]*|/\*[\s\S]*?(?:\*/|$)'
+)
+_LINE_CONT_RE = re.compile(r"\\[ \t]*\r?\n")
+_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_UCRT_MIRROR_RE = re.compile(r'register_export\s*\(\s*"ucrtbase\.dll"', re.IGNORECASE)
 _EXTERN_C_BLOCK_RE = re.compile(r'\bextern\s+"C"\s*\{')
 _EXTERN_C_SINGLE_RE = re.compile(
     r'\bextern\s+"C"\s+[^{;\n]*?\b(pg6_(?:win32|gdk|xbox|crt|mw|d3d12)_[A-Za-z0-9_]+)\s*\('
@@ -305,7 +317,7 @@ def _sensitive_host_paths(extra_paths: Sequence[Path | str] = ()) -> list[str]:
 def _compile_host_prefix_patterns(extra_paths: Sequence[Path | str] = ()) -> list[re.Pattern[str]]:
     patterns: list[re.Pattern[str]] = []
     for host_prefix in _sensitive_host_paths(extra_paths):
-        flags = re.IGNORECASE if (os.name == "nt" or re.match(r"^[A-Za-z]:", host_prefix)) else 0
+        flags = re.IGNORECASE if (os.name == "nt" or _DRIVE_PREFIX_RE.match(host_prefix)) else 0
         patterns.append(
             re.compile(
                 rf"{re.escape(host_prefix)}(?:[\\/][^\s\"'<>|,;()\[\]]*)?",
@@ -316,12 +328,15 @@ def _compile_host_prefix_patterns(extra_paths: Sequence[Path | str] = ()) -> lis
 
 
 def _compile_username_patterns() -> list[re.Pattern[str]]:
+    names = sorted(_current_usernames(), key=len, reverse=True)
+    if not names:
+        return []
+    alt = "|".join(re.escape(username) for username in names)
     return [
         re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
+            rf"(?<![A-Za-z0-9_])(?:{alt})(?![A-Za-z0-9_])",
             re.IGNORECASE,
         )
-        for username in _current_usernames()
     ]
 
 
@@ -332,13 +347,16 @@ def _sanitize_text_with_patterns(
     *,
     sanitize_usernames: bool = True,
 ) -> str:
+    if not text:
+        return text
     sanitized = text
-    for prefix_re in prefix_patterns:
-        sanitized = prefix_re.sub("<path>", sanitized)
-    sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
-    sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
-    sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
-    if sanitize_usernames:
+    if "/" in sanitized or "\\" in sanitized:
+        for prefix_re in prefix_patterns:
+            sanitized = prefix_re.sub("<path>", sanitized)
+        sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
+        sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
+        sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
+    if sanitize_usernames and username_patterns:
         for user_re in username_patterns:
             sanitized = user_re.sub("<user>", sanitized)
     return sanitized
@@ -469,55 +487,29 @@ def _is_dll_like(value: str) -> bool:
     return value.lower().endswith(".dll") and len(value) > 4
 
 
+def _strip_c_comments_repl(match: re.Match[str]) -> str:
+    quoted = match.group(1)
+    if quoted is not None:
+        return quoted
+    s = match.group(0)
+    if len(s) >= 2 and s[1] == "*":
+        nl = s.count("\n")
+        return "\n" * nl if nl else ""
+    return ""
+
+
 def _strip_c_comments(text: str) -> str:
     """Remove `//` and `/* ... */` comments while preserving string literals and newlines."""
-    out: list[str] = []
-    i = 0
-    n = len(text)
-    in_string: str | None = None
-    while i < n:
-        ch = text[i]
-        if in_string is not None:
-            out.append(ch)
-            if ch == "\\" and i + 1 < n:
-                out.append(text[i + 1])
-                i += 2
-                continue
-            if ch == in_string:
-                in_string = None
-            i += 1
-            continue
-
-        if ch in ('"', "'"):
-            in_string = ch
-            out.append(ch)
-            i += 1
-            continue
-
-        if ch == "/" and i + 1 < n and text[i + 1] == "/":
-            i += 2
-            while i < n and text[i] != "\n":
-                i += 1
-            continue
-
-        if ch == "/" and i + 1 < n and text[i + 1] == "*":
-            i += 2
-            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
-                if text[i] == "\n":
-                    out.append("\n")
-                i += 1
-            i += 2
-            continue
-
-        out.append(ch)
-        i += 1
-
-    return "".join(out)
+    if "/" not in text:
+        return text
+    return _C_COMMENT_OR_STR_RE.sub(_strip_c_comments_repl, text)
 
 
 def _join_line_continuations(text: str) -> str:
     """Collapse C preprocessor backslash-newline continuations into single logical lines."""
-    return re.sub(r"\\[ \t]*\r?\n", " ", text)
+    if "\\" not in text:
+        return text
+    return _LINE_CONT_RE.sub(" ", text)
 
 
 def _extract_balanced(
@@ -616,16 +608,19 @@ def _split_top_level_args(arg_text: str) -> list[str]:
 
 def _parse_c_int(token: str) -> int | None:
     cleaned = token.strip()
+    if not cleaned:
+        return None
     # Unwrap simple static_cast<...>(expr)
-    cast_match = re.fullmatch(r"static_cast\s*<[^>]+>\s*\(([^()]+)\)", cleaned)
-    if cast_match:
-        cleaned = cast_match.group(1).strip()
+    if cleaned.startswith("static_cast"):
+        cast_match = _STATIC_CAST_RE.fullmatch(cleaned)
+        if cast_match:
+            cleaned = cast_match.group(1).strip()
     match = _C_INT_RE.fullmatch(cleaned)
     if not match:
         return None
     raw = match.group(1)
     try:
-        return int(raw, 16) if raw.lower().startswith("0x") else int(raw, 10)
+        return int(raw, 16) if raw[:2] in ("0x", "0X") else int(raw, 10)
     except ValueError:
         return None
 
@@ -633,18 +628,25 @@ def _parse_c_int(token: str) -> int | None:
 def _unquote_c_string(token: str) -> str | None:
     """Parse one or more adjacent C string literals into a Python string."""
     cleaned = token.strip()
-    if not cleaned:
+    if len(cleaned) < 2 or cleaned[0] != '"' or cleaned[-1] != '"':
         return None
+    single = _STRING_LITERAL_RE.match(cleaned)
+    if single is not None:
+        inner = single.group(1)
+        if "\\" in inner:
+            return inner.replace('\\"', '"').replace("\\\\", "\\")
+        return inner
     # Handle adjacent C string literal concatenation: "foo" "bar"
-    parts = re.findall(r'"((?:[^"\\]|\\.)*)"', cleaned)
+    parts = _C_STR_PART_RE.findall(cleaned)
     if not parts:
         return None
-    remainder = re.sub(r'"(?:[^"\\]|\\.)*"', "", cleaned).strip()
+    remainder = _C_STR_PART_RE.sub("", cleaned).strip()
     if remainder:
         return None
     joined = "".join(parts)
-    # Minimal C escape unescaping for symbol/DLL names
-    return joined.replace('\\"', '"').replace("\\\\", "\\")
+    if "\\" in joined:
+        return joined.replace('\\"', '"').replace("\\\\", "\\")
+    return joined
 
 
 def _resolve_string_token(token: str, const_map: Mapping[str, str]) -> str | None:
@@ -756,13 +758,20 @@ def parse_imports_required(markdown_text: str) -> dict[str, list[dict[str, Any]]
 def _build_file_const_map(raw_text: str) -> dict[str, str]:
     """Extract `#define` and `constexpr const char` string constants from one file."""
     const_map: dict[str, str] = {}
-    for macro_name, value in _DEFINE_STR_RE.findall(raw_text):
-        const_map[macro_name] = value
-        tag_match = _MOD_TAG_DEFINE_RE.match(macro_name)
-        if tag_match and _is_dll_like(value):
-            const_map[tag_match.group(1)] = value
-    for ident, value in _CONST_STR_RE.findall(raw_text):
-        const_map[ident] = value
+    if '"' not in raw_text:
+        return const_map
+    if "#" in raw_text:
+        for macro_name, value in _DEFINE_STR_RE.findall(raw_text):
+            const_map[macro_name] = value
+            tag_match = _MOD_TAG_DEFINE_RE.match(macro_name)
+            if tag_match and _is_dll_like(value):
+                const_map[tag_match.group(1)] = value
+    if "char" in raw_text:
+        for ident, value in _CONST_CHAR_STR_RE.findall(raw_text):
+            const_map[ident] = value
+    if "string_view" in raw_text:
+        for ident, value in _CONST_SV_STR_RE.findall(raw_text):
+            const_map[ident] = value
     return const_map
 
 
@@ -791,34 +800,35 @@ def _extract_export_entries_from_block(
     found: list[tuple[str | None, int | None]] = []
 
     # 1. `export_entry("Name", &fn[, ordinal])`
-    for match in _EXPORT_ENTRY_CALL_RE.finditer(block):
-        inner, _ = _extract_balanced(block, match.end() - 1, "(", ")")
-        if inner is None:
-            continue
-        args = _split_top_level_args(inner)
-        if not args:
-            continue
-        sym = _resolve_string_token(args[0], const_map)
-        ordinal: int | None = None
-        if len(args) >= 3:
-            ord_val = _parse_c_int(args[2])
-            if ord_val is not None and ord_val > 0:
-                ordinal = ord_val
-        if sym or ordinal:
-            found.append((sym, ordinal))
+    if "export_entry" in block:
+        for match in _EXPORT_ENTRY_CALL_RE.finditer(block):
+            inner, _ = _extract_balanced(block, match.end() - 1, "(", ")")
+            if inner is None:
+                continue
+            args = _split_top_level_args(inner)
+            if not args:
+                continue
+            sym = _resolve_string_token(args[0], const_map)
+            ordinal: int | None = None
+            if len(args) >= 3:
+                ord_val = _parse_c_int(args[2])
+                if ord_val is not None and ord_val > 0:
+                    ordinal = ord_val
+            if sym or ordinal:
+                found.append((sym, ordinal))
 
     # 2. Raw struct initializers `{"Name", ordinal, addr}` or `{nullptr, ordinal, addr}`
-    for brace_match in re.finditer(r"\{", block):
-        inner, _ = _extract_balanced(block, brace_match.start(), "{", "}")
-        if inner is None:
-            continue
-        args = _split_top_level_args(inner)
-        if len(args) < 2:
-            continue
-        sym = _resolve_string_token(args[0], const_map)
-        ordinal = _parse_c_int(args[1]) if len(args) >= 2 else None
-        if sym or (ordinal is not None and ordinal > 0):
-            found.append((sym, ordinal if (ordinal is not None and ordinal > 0) else None))
+    pos = block.find("{")
+    while pos != -1:
+        inner, _ = _extract_balanced(block, pos, "{", "}")
+        if inner is not None:
+            args = _split_top_level_args(inner)
+            if len(args) >= 2:
+                sym = _resolve_string_token(args[0], const_map)
+                ordinal = _parse_c_int(args[1])
+                if sym or (ordinal is not None and ordinal > 0):
+                    found.append((sym, ordinal if (ordinal is not None and ordinal > 0) else None))
+        pos = block.find("{", pos + 1)
 
     return found
 
@@ -830,176 +840,190 @@ def _scan_cpp_registrations(
     ordinals_by_dll: dict[str, dict[int, str]],
     api_set_rules: dict[str, list[str]],
     module_aliases: dict[str, list[str]],
+    *,
+    _stripped_text: str | None = None,
 ) -> None:
     """Scan one C/C++ file for all Win32ModuleRegistry export/alias/API-set registrations."""
     const_map = _build_file_const_map(raw_text)
-    cleaned = _join_line_continuations(_strip_c_comments(raw_text))
+    stripped = _stripped_text if _stripped_text is not None else _strip_c_comments(raw_text)
+    cleaned = _join_line_continuations(stripped)
+    cleaned_lower = cleaned.lower()
+    has_dll_token = ".dll" in cleaned_lower or any(_is_dll_like(v) for v in const_map.values())
 
     # Track file-local `const ExportEntry <name>[] = { ... };` tables (e.g. win32_loader.cpp).
     export_arrays: dict[str, list[tuple[str | None, int | None]]] = {}
-    for arr_match in _EXPORT_ENTRY_ARRAY_RE.finditer(cleaned):
-        arr_name = arr_match.group(1)
-        block, _ = _extract_balanced(cleaned, arr_match.end() - 1, "{", "}")
-        if block is not None:
-            entries = _extract_export_entries_from_block(block, const_map)
-            if entries:
-                export_arrays[arr_name] = entries
+    if "ExportEntry" in cleaned:
+        for arr_match in _EXPORT_ENTRY_ARRAY_RE.finditer(cleaned):
+            arr_name = arr_match.group(1)
+            block, _ = _extract_balanced(cleaned, arr_match.end() - 1, "{", "}")
+            if block is not None:
+                entries = _extract_export_entries_from_block(block, const_map)
+                if entries:
+                    export_arrays[arr_name] = entries
 
     # 1. X-macro `E(MOD_TAG_OR_DLL, "Symbol", fn[, ordinal])` (shim_exports.cpp, ucrt_bridge.cpp).
-    for match in _XMACRO_E_RE.finditer(cleaned):
-        inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
-        if inner is None:
-            continue
-        args = _split_top_level_args(inner)
-        if len(args) < 2:
-            continue
-        dll = _resolve_string_token(args[0], const_map)
-        sym = _resolve_string_token(args[1], const_map)
-        if not dll or not _is_dll_like(dll):
-            continue
-        ordinal = _parse_c_int(args[3]) if len(args) >= 4 else None
-        if sym or (ordinal is not None and ordinal > 0):
-            _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
+    if has_dll_token and "E" in cleaned:
+        for match in _XMACRO_E_RE.finditer(cleaned):
+            inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
+            if inner is None:
+                continue
+            args = _split_top_level_args(inner)
+            if len(args) < 2:
+                continue
+            dll = _resolve_string_token(args[0], const_map)
+            sym = _resolve_string_token(args[1], const_map)
+            if not dll or not _is_dll_like(dll):
+                continue
+            ordinal = _parse_c_int(args[3]) if len(args) >= 4 else None
+            if sym or (ordinal is not None and ordinal > 0):
+                _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
 
     # 2. `REGISTER_*` macros (`REGISTER_EXPORT`, `REGISTER_SHIM`, `REGISTER_ORDINAL`, etc.).
-    for match in _REGISTER_MACRO_RE.finditer(cleaned):
-        macro_name = match.group(1)
-        inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
-        if inner is None:
-            continue
-        args = _split_top_level_args(inner)
-        if len(args) < 2:
-            continue
-        dll = _resolve_string_token(args[0], const_map)
-        if not dll or not _is_dll_like(dll):
-            continue
-        if "ORDINAL" in macro_name:
-            ord_arg1 = _parse_c_int(args[1])
-            if ord_arg1 is not None and ord_arg1 > 0:
-                _record_export(exports_by_dll, ordinals_by_dll, dll, None, ord_arg1, source_rel)
-            elif len(args) >= 3:
+    if has_dll_token and "REGISTER_" in cleaned:
+        for match in _REGISTER_MACRO_RE.finditer(cleaned):
+            macro_name = match.group(1)
+            inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
+            if inner is None:
+                continue
+            args = _split_top_level_args(inner)
+            if len(args) < 2:
+                continue
+            dll = _resolve_string_token(args[0], const_map)
+            if not dll or not _is_dll_like(dll):
+                continue
+            if "ORDINAL" in macro_name:
+                ord_arg1 = _parse_c_int(args[1])
+                if ord_arg1 is not None and ord_arg1 > 0:
+                    _record_export(exports_by_dll, ordinals_by_dll, dll, None, ord_arg1, source_rel)
+                elif len(args) >= 3:
+                    sym = _resolve_string_token(args[1], const_map)
+                    ord_arg2 = _parse_c_int(args[2])
+                    _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ord_arg2, source_rel)
+            else:
                 sym = _resolve_string_token(args[1], const_map)
-                ord_arg2 = _parse_c_int(args[2])
-                _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ord_arg2, source_rel)
-        else:
+                ordinal = _parse_c_int(args[2]) if len(args) >= 3 else None
+                if sym or (ordinal is not None and ordinal > 0):
+                    _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
+
+    # 3. Direct registry calls (`register_export`, `register_symbol`, `register_ordinal`,
+    #    `register_alias`, `register_api_set_rule`, `add_export_locked`, `add_api_set_rule_locked`).
+    if "register_" in cleaned or "add_export_locked" in cleaned or "add_api_set_rule_locked" in cleaned:
+        for match in _REGISTER_CALL_RE.finditer(cleaned):
+            fn_name = match.group(1)
+            inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
+            if inner is None:
+                continue
+            args = _split_top_level_args(inner)
+            if len(args) < 2:
+                continue
+
+            if fn_name in ("register_api_set_rule", "add_api_set_rule_locked"):
+                prefix = _resolve_string_token(args[0], const_map)
+                host = _resolve_string_token(args[1], const_map)
+                if prefix and host:
+                    norm_prefix = prefix.lower()
+                    norm_host = canonical_dll_name(host)
+                    hosts = api_set_rules.setdefault(norm_prefix, [])
+                    if norm_host and norm_host not in hosts:
+                        hosts.insert(0, norm_host)
+                continue
+
+            if fn_name == "register_alias":
+                alias_dll = _resolve_string_token(args[0], const_map)
+                target_dll = _resolve_string_token(args[1], const_map)
+                if alias_dll and target_dll:
+                    a_canon = canonical_dll_name(alias_dll)
+                    t_canon = canonical_dll_name(target_dll)
+                    if a_canon and t_canon and a_canon != t_canon:
+                        targets = module_aliases.setdefault(a_canon, [])
+                        if t_canon not in targets:
+                            targets.append(t_canon)
+                continue
+
+            dll = _resolve_string_token(args[0], const_map)
+            if not dll or not _is_dll_like(dll):
+                continue
+
+            if fn_name == "register_ordinal":
+                ord_val = _parse_c_int(args[1])
+                if ord_val is not None and ord_val > 0:
+                    _record_export(exports_by_dll, ordinals_by_dll, dll, None, ord_val, source_rel)
+                elif len(args) >= 3:
+                    sym = _resolve_string_token(args[1], const_map)
+                    ord_val2 = _parse_c_int(args[2])
+                    _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ord_val2, source_rel)
+                continue
+
+            # `register_export(dll, name, ordinal, addr)` / `add_export_locked` / `register_symbol`
             sym = _resolve_string_token(args[1], const_map)
             ordinal = _parse_c_int(args[2]) if len(args) >= 3 else None
             if sym or (ordinal is not None and ordinal > 0):
                 _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
 
-    # 3. Direct registry calls (`register_export`, `register_symbol`, `register_ordinal`,
-    #    `register_alias`, `register_api_set_rule`, `add_export_locked`, `add_api_set_rule_locked`).
-    for match in _REGISTER_CALL_RE.finditer(cleaned):
-        fn_name = match.group(1)
-        inner, _ = _extract_balanced(cleaned, match.end() - 1, "(", ")")
-        if inner is None:
-            continue
-        args = _split_top_level_args(inner)
-        if len(args) < 2:
-            continue
-
-        if fn_name in ("register_api_set_rule", "add_api_set_rule_locked"):
-            prefix = _resolve_string_token(args[0], const_map)
-            host = _resolve_string_token(args[1], const_map)
-            if prefix and host:
-                norm_prefix = prefix.lower()
-                norm_host = canonical_dll_name(host)
-                hosts = api_set_rules.setdefault(norm_prefix, [])
-                if norm_host and norm_host not in hosts:
-                    hosts.insert(0, norm_host)
-            continue
-
-        if fn_name == "register_alias":
-            alias_dll = _resolve_string_token(args[0], const_map)
-            target_dll = _resolve_string_token(args[1], const_map)
-            if alias_dll and target_dll:
-                a_canon = canonical_dll_name(alias_dll)
-                t_canon = canonical_dll_name(target_dll)
-                if a_canon and t_canon and a_canon != t_canon:
-                    targets = module_aliases.setdefault(a_canon, [])
-                    if t_canon not in targets:
-                        targets.append(t_canon)
-            continue
-
-        dll = _resolve_string_token(args[0], const_map)
-        if not dll or not _is_dll_like(dll):
-            continue
-
-        if fn_name == "register_ordinal":
-            ord_val = _parse_c_int(args[1])
-            if ord_val is not None and ord_val > 0:
-                _record_export(exports_by_dll, ordinals_by_dll, dll, None, ord_val, source_rel)
-            elif len(args) >= 3:
-                sym = _resolve_string_token(args[1], const_map)
-                ord_val2 = _parse_c_int(args[2])
-                _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ord_val2, source_rel)
-            continue
-
-        # `register_export(dll, name, ordinal, addr)` / `add_export_locked` / `register_symbol`
-        sym = _resolve_string_token(args[1], const_map)
-        ordinal = _parse_c_int(args[2]) if len(args) >= 3 else None
-        if sym or (ordinal is not None and ordinal > 0):
-            _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
-
     # 4. `register_exports("dll", { export_entry(...), ... })` (xbox_scarlett.cpp).
-    for match in _REGISTER_EXPORTS_LIST_RE.finditer(cleaned):
-        dll = _resolve_string_token(match.group(1), const_map)
-        block, _ = _extract_balanced(cleaned, match.end() - 1, "{", "}")
-        if not dll or not _is_dll_like(dll) or block is None:
-            continue
-        for sym, ordinal in _extract_export_entries_from_block(block, const_map):
-            _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
-
-    # 5. `register_exports("dll", array_var, count)` or loop calling `add_export_locked("dll", ...)`.
-    for match in _REGISTER_EXPORTS_VAR_RE.finditer(cleaned):
-        dll = _resolve_string_token(match.group(1), const_map)
-        arr_var = match.group(2)
-        if dll and _is_dll_like(dll) and arr_var in export_arrays:
-            for sym, ordinal in export_arrays[arr_var]:
+    if has_dll_token and "register_exports" in cleaned:
+        for match in _REGISTER_EXPORTS_LIST_RE.finditer(cleaned):
+            dll = _resolve_string_token(match.group(1), const_map)
+            block, _ = _extract_balanced(cleaned, match.end() - 1, "{", "}")
+            if not dll or not _is_dll_like(dll) or block is None:
+                continue
+            for sym, ordinal in _extract_export_entries_from_block(block, const_map):
                 _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
 
-    for arr_var, entries in export_arrays.items():
-        loop_match = re.search(
-            rf"for\s*\([^)]*:\s*{re.escape(arr_var)}\s*\)\s*\{{[^}}]*?"
-            r'(?:add_export_locked|register_export)\s*\(\s*("(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*)\s*,',
-            cleaned,
-        )
-        if loop_match:
-            dll = _resolve_string_token(loop_match.group(1), const_map)
-            if dll and _is_dll_like(dll):
-                for sym, ordinal in entries:
-                    _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
+        # 5. `register_exports("dll", array_var, count)` or loop calling `add_export_locked("dll", ...)`.
+        if export_arrays:
+            for match in _REGISTER_EXPORTS_VAR_RE.finditer(cleaned):
+                dll = _resolve_string_token(match.group(1), const_map)
+                arr_var = match.group(2)
+                if dll and _is_dll_like(dll) and arr_var in export_arrays:
+                    for sym, ordinal in export_arrays[arr_var]:
+                        _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
+
+    if export_arrays:
+        for arr_var, entries in export_arrays.items():
+            loop_match = re.search(
+                rf"for\s*\([^)]*:\s*{re.escape(arr_var)}\s*\)\s*\{{[^}}]*?"
+                r'(?:add_export_locked|register_export)\s*\(\s*("(?:[^"\\]|\\.)*"|[A-Za-z_][A-Za-z0-9_]*)\s*,',
+                cleaned,
+            )
+            if loop_match:
+                dll = _resolve_string_token(loop_match.group(1), const_map)
+                if dll and _is_dll_like(dll):
+                    for sym, ordinal in entries:
+                        _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
 
     # 6. Struct-array export tables `{ kDllConst_or_"dll", "Symbol", ... }` (xbox_middleware.cpp).
-    for match in _TABLE_STRUCT_ROW_RE.finditer(cleaned):
-        dll_tok, sym_tok, rest_tok = match.groups()
-        dll = _resolve_string_token(dll_tok, const_map)
-        if not dll or not _is_dll_like(dll):
-            continue
-        sym = _resolve_string_token(sym_tok, const_map)
-        rest_args = _split_top_level_args(rest_tok)
-        ordinal: int | None = None
-        if rest_args:
-            cand_ord = _parse_c_int(rest_args[0])
-            if cand_ord is not None and 0 < cand_ord <= 0xFFFF:
-                ordinal = cand_ord
-        if sym or ordinal:
-            _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
+    if has_dll_token and "{" in cleaned:
+        for match in _TABLE_STRUCT_ROW_RE.finditer(cleaned):
+            dll_tok, sym_tok, rest_tok = match.groups()
+            dll = _resolve_string_token(dll_tok, const_map)
+            if not dll or not _is_dll_like(dll):
+                continue
+            sym = _resolve_string_token(sym_tok, const_map)
+            rest_args = _split_top_level_args(rest_tok)
+            ordinal: int | None = None
+            if rest_args:
+                cand_ord = _parse_c_int(rest_args[0])
+                if cand_ord is not None and 0 < cand_ord <= 0xFFFF:
+                    ordinal = cand_ord
+            if sym or ordinal:
+                _record_export(exports_by_dll, ordinals_by_dll, dll, sym, ordinal, source_rel)
 
     # 7. Conditional alias mirroring (e.g. shim_exports.cpp `kXblAliasModule`).
-    for match in _ALIAS_MIRROR_IF_RE.finditer(cleaned):
-        source_dll = _resolve_string_token(match.group(1), const_map)
-        alias_dll = _resolve_string_token(match.group(2), const_map)
-        if source_dll and alias_dll and _is_dll_like(source_dll) and _is_dll_like(alias_dll):
-            s_canon = canonical_dll_name(source_dll)
-            a_canon = canonical_dll_name(alias_dll)
-            if s_canon and a_canon and s_canon != a_canon:
-                targets = module_aliases.setdefault(a_canon, [])
-                if s_canon not in targets:
-                    targets.append(s_canon)
+    if has_dll_token and "register_export" in cleaned:
+        for match in _ALIAS_MIRROR_IF_RE.finditer(cleaned):
+            source_dll = _resolve_string_token(match.group(1), const_map)
+            alias_dll = _resolve_string_token(match.group(2), const_map)
+            if source_dll and alias_dll and _is_dll_like(source_dll) and _is_dll_like(alias_dll):
+                s_canon = canonical_dll_name(source_dll)
+                a_canon = canonical_dll_name(alias_dll)
+                if s_canon and a_canon and s_canon != a_canon:
+                    targets = module_aliases.setdefault(a_canon, [])
+                    if s_canon not in targets:
+                        targets.append(s_canon)
 
     # 8. `ucrt_bridge.cpp` mirroring `api-ms-win-crt-*` into `ucrtbase.dll`.
-    if re.search(r'register_export\s*\(\s*"ucrtbase\.dll"', cleaned, re.IGNORECASE):
+    if "ucrtbase.dll" in cleaned_lower and "register_export" in cleaned_lower and _UCRT_MIRROR_RE.search(cleaned):
         for dll_key, syms in list(exports_by_dll.items()):
             if dll_key.startswith("api-ms-win-crt-"):
                 target_map = exports_by_dll.setdefault("ucrtbase.dll", {})
@@ -1011,9 +1035,13 @@ def _scan_header_extern_c(
     raw_text: str,
     source_rel: str,
     header_exports: dict[str, dict[str, Any]],
+    *,
+    _stripped_text: str | None = None,
 ) -> None:
     """Scan a C/C++ header for `extern "C"` `pg6_*` shim declarations."""
-    cleaned = _strip_c_comments(raw_text)
+    cleaned = _stripped_text if _stripped_text is not None else _strip_c_comments(raw_text)
+    if "extern" not in cleaned or "pg6_" not in cleaned:
+        return
     found_symbols: set[str] = set()
 
     for block_match in _EXTERN_C_BLOCK_RE.finditer(cleaned):
@@ -1070,27 +1098,46 @@ def scan_runtime_shims(repo_root: Path | str) -> dict[str, Any]:
         scan_dir = root / rel_dir
         if not scan_dir.is_dir():
             continue
-        files = sorted(
-            (p for p in scan_dir.iterdir() if p.is_file() and p.suffix.lower() in (".h", ".cpp")),
-            key=lambda p: (p.name.lower(), p.name),
-        )
-        for path in files:
+        files: list[tuple[str, Path]] = []
+        with os.scandir(scan_dir) as it:
+            for entry in it:
+                name = entry.name
+                low = name.lower()
+                if (low.endswith(".h") or low.endswith(".cpp")) and entry.is_file():
+                    files.append((low, Path(entry.path)))
+        files.sort(key=lambda item: (item[0], item[1].name))
+        for low_name, path in files:
             source_rel = f"{rel_dir}/{path.name}"
             try:
                 raw_text = path.read_text(encoding="utf-8")
             except OSError:
                 continue
             scanned_files.append(source_rel)
-            _scan_cpp_registrations(
-                raw_text,
-                source_rel,
-                exports_by_dll,
-                ordinals_by_dll,
-                api_set_rules,
-                module_aliases,
+            is_header = low_name.endswith(".h")
+            needs_cpp_scan = (
+                ".dll" in raw_text.lower()
+                or "register_" in raw_text
+                or "add_export_locked" in raw_text
+                or "add_api_set_rule_locked" in raw_text
+                or "ExportEntry" in raw_text
+                or "REGISTER_" in raw_text
             )
-            if path.suffix.lower() == ".h":
-                _scan_header_extern_c(raw_text, source_rel, header_exports)
+            needs_header_scan = is_header and "extern" in raw_text and "pg6_" in raw_text
+            if not needs_cpp_scan and not needs_header_scan:
+                continue
+            stripped = _strip_c_comments(raw_text)
+            if needs_cpp_scan:
+                _scan_cpp_registrations(
+                    raw_text,
+                    source_rel,
+                    exports_by_dll,
+                    ordinals_by_dll,
+                    api_set_rules,
+                    module_aliases,
+                    _stripped_text=stripped,
+                )
+            if needs_header_scan:
+                _scan_header_extern_c(raw_text, source_rel, header_exports, _stripped_text=stripped)
 
     return {
         "scanned_files": scanned_files,
@@ -1130,9 +1177,9 @@ def _candidate_host_dlls(
     _add(canonical_dll)
 
     # Explicit module aliases (BFS with cycle guard).
-    queue = [canonical_dll]
+    queue = deque([canonical_dll])
     while queue:
-        cur = queue.pop(0)
+        cur = queue.popleft()
         for target in module_aliases.get(cur, ()):
             if target not in seen:
                 _add(target)
@@ -1186,12 +1233,19 @@ def _match_import_against_shims(
     entry: Mapping[str, Any],
     shims: Mapping[str, Any],
     header_index: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    *,
+    _candidates: Sequence[str] | None = None,
+    _matching_header_maps: Sequence[Mapping[str, Mapping[str, Any]]] | None = None,
 ) -> dict[str, Any] | None:
     """Return match metadata dict if an import is covered by `runtime/`, else `None`."""
-    candidates = _candidate_host_dlls(
-        canonical_dll,
-        shims["api_set_rules"],
-        shims["module_aliases"],
+    candidates = (
+        _candidates
+        if _candidates is not None
+        else _candidate_host_dlls(
+            canonical_dll,
+            shims["api_set_rules"],
+            shims["module_aliases"],
+        )
     )
     registered_exports = shims["registered_exports"]
     registered_ordinals = shims["registered_ordinals"]
@@ -1203,32 +1257,45 @@ def _match_import_against_shims(
     # 1. Exact registry match (direct DLL, alias, or API-set forwarded host DLL).
     for host_dll in candidates:
         if kind == "ordinal":
-            if ordinal is not None and ordinal in registered_ordinals.get(host_dll, {}):
+            ord_map = registered_ordinals.get(host_dll)
+            if ordinal is not None and ord_map is not None and ordinal in ord_map:
                 return {
                     "via": "registry_ordinal",
                     "host_dll": host_dll,
-                    "source": registered_ordinals[host_dll][ordinal],
+                    "source": ord_map[ordinal],
                 }
         else:
-            if symbol in registered_exports.get(host_dll, {}):
+            exp_map = registered_exports.get(host_dll)
+            if exp_map is not None and symbol in exp_map:
                 return {
                     "via": "registry",
                     "host_dll": host_dll,
-                    "source": registered_exports[host_dll][symbol],
+                    "source": exp_map[symbol],
                 }
 
     # 2. Fallback: `extern "C"` header declaration matched via normalized symbol key + DLL family.
     if kind == "name":
         sym_key = normalize_symbol_key(symbol)
-        for prefix, key_map in header_index.items():
-            if sym_key in key_map and _prefix_matches_dll(prefix, candidates):
-                hdr_entry = key_map[sym_key]
-                return {
-                    "via": "header_export",
-                    "host_dll": candidates[-1] if len(candidates) > 1 else canonical_dll,
-                    "shim_symbol": hdr_entry["symbol"],
-                    "source": hdr_entry["source"],
-                }
+        if _matching_header_maps is not None:
+            for key_map in _matching_header_maps:
+                hdr_entry = key_map.get(sym_key)
+                if hdr_entry is not None:
+                    return {
+                        "via": "header_export",
+                        "host_dll": candidates[-1] if len(candidates) > 1 else canonical_dll,
+                        "shim_symbol": hdr_entry["symbol"],
+                        "source": hdr_entry["source"],
+                    }
+        else:
+            for prefix, key_map in header_index.items():
+                if sym_key in key_map and _prefix_matches_dll(prefix, candidates):
+                    hdr_entry = key_map[sym_key]
+                    return {
+                        "via": "header_export",
+                        "host_dll": candidates[-1] if len(candidates) > 1 else canonical_dll,
+                        "shim_symbol": hdr_entry["symbol"],
+                        "source": hdr_entry["source"],
+                    }
 
     return None
 
@@ -1284,9 +1351,24 @@ def audit_import_coverage(
         else list(imports_by_dll.items())
     )
 
+    candidates_cache: dict[str, tuple[list[str], list[Mapping[str, Mapping[str, Any]]]]] = {}
+    api_set_rules = shims["api_set_rules"]
+    module_aliases = shims["module_aliases"]
+
     for dll_name, entries in dll_items:
         canon_dll = canonical_dll_name(dll_name)
         is_guest_recompiled = canon_dll in guest_dll_set
+        cached = candidates_cache.get(canon_dll)
+        if cached is None:
+            cand_dlls = _candidate_host_dlls(canon_dll, api_set_rules, module_aliases)
+            matching_hdr_maps = [
+                key_map
+                for prefix, key_map in header_index.items()
+                if _prefix_matches_dll(prefix, cand_dlls)
+            ]
+            cached = (cand_dlls, matching_hdr_maps)
+            candidates_cache[canon_dll] = cached
+        cand_dlls, matching_hdr_maps = cached
 
         shimmed_syms: list[str] = []
         guest_syms: list[str] = []
@@ -1295,7 +1377,14 @@ def audit_import_coverage(
 
         for entry in entries:
             symbol = str(entry["symbol"])
-            match = _match_import_against_shims(canon_dll, entry, shims, header_index)
+            match = _match_import_against_shims(
+                canon_dll,
+                entry,
+                shims,
+                header_index,
+                _candidates=cand_dlls,
+                _matching_header_maps=matching_hdr_maps,
+            )
             if match is not None:
                 shimmed_syms.append(symbol)
                 via_key = str(match["via"])
@@ -1811,12 +1900,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if bridge_report["ok"] else 1
 
     report = audit_import_coverage(args.repo_root, sort_dlls=args.sort_dlls)
-    output_report = (
-        filter_report_missing_only(report, sort_dlls=args.sort_dlls)
-        if args.missing_only
-        else report
-    )
-    sanitized_output = sanitize_report(output_report, repo_root=args.repo_root)
+    if args.missing_only:
+        sanitized_output = sanitize_report(
+            filter_report_missing_only(report, sort_dlls=args.sort_dlls),
+            repo_root=args.repo_root,
+        )
+    else:
+        sanitized_output = report
 
     if args.json:
         print(json.dumps(sanitized_output, indent=2))

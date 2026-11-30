@@ -236,6 +236,37 @@
     return pow2 <= maxBucketBytes ? pow2 : aligned;
   }
 
+  function align4Fast(size) {
+    if (size <= 0) {
+      return WEBGPU_BUFFER_COPY_ALIGNMENT;
+    }
+    if (size <= 0x7ffffffc) {
+      return (size + 3) & ~3;
+    }
+    const rem = size % WEBGPU_BUFFER_COPY_ALIGNMENT;
+    return rem === 0 ? size : size + (WEBGPU_BUFFER_COPY_ALIGNMENT - rem);
+  }
+
+  function alignUpFast(value, alignment) {
+    if (alignment <= 1) {
+      return value;
+    }
+    if (
+      alignment <= 0x40000000 &&
+      (alignment & (alignment - 1)) === 0 &&
+      value <= 0x7fffffff - alignment
+    ) {
+      return (value + alignment - 1) & ~(alignment - 1);
+    }
+    const rem = value % alignment;
+    return rem === 0 ? value : value + (alignment - rem);
+  }
+
+  function noop() {}
+
+  const MAX_LARGE_SLAB_EMPTY_BUCKETS = 32;
+  const MAX_RETIRED_LIST_POOL_SIZE = 8;
+
   /**
    * Deterministic LRU eviction comparator for idle buffers/slabs:
    *  1. Oldest `lastUsedFrame` first (LRU across frames),
@@ -249,6 +280,28 @@
     }
     if (a.size !== b.size) {
       return b.size - a.size;
+    }
+    if (a.lastUsedSeq !== b.lastUsedSeq) {
+      return a.lastUsedSeq - b.lastUsedSeq;
+    }
+    return a.id - b.id;
+  }
+
+  /**
+   * Deterministic comparator for idle chunk reclamation: prefers oversized/large slabs
+   * (largest first), then oldest `lastUsedFrame`, then `lastUsedSeq`, then `id`.
+   */
+  function compareIdleEviction(a, b) {
+    const aLarge = a.oversized || a.isLargeSlab;
+    const bLarge = b.oversized || b.isLargeSlab;
+    if (aLarge !== bLarge) {
+      return aLarge ? -1 : 1;
+    }
+    if (aLarge && a.size !== b.size) {
+      return b.size - a.size;
+    }
+    if (a.lastUsedFrame !== b.lastUsedFrame) {
+      return a.lastUsedFrame - b.lastUsedFrame;
     }
     if (a.lastUsedSeq !== b.lastUsedSeq) {
       return a.lastUsedSeq - b.lastUsedSeq;
@@ -509,9 +562,10 @@
     rowCount,
     unalignedBytesPerRow,
     alignedBytesPerRow,
-    zeroPad
+    zeroPad,
+    dstU32
   ) {
-    if (unalignedBytesPerRow <= 64) {
+    if (unalignedBytesPerRow <= 256) {
       for (let r = 0; r < rowCount; r += 1) {
         const srcRowStart = (rowStart + r) * unalignedBytesPerRow;
         const dstRowStart = r * alignedBytesPerRow;
@@ -520,6 +574,39 @@
         }
         if (zeroPad) {
           dst.fill(0, dstRowStart + unalignedBytesPerRow, dstRowStart + alignedBytesPerRow);
+        }
+      }
+      return;
+    }
+    if (
+      rowCount > 2 &&
+      (src.byteOffset & 3) === 0 &&
+      (dst.byteOffset & 3) === 0 &&
+      (unalignedBytesPerRow & 3) === 0 &&
+      (alignedBytesPerRow & 3) === 0
+    ) {
+      const srcRowWords = unalignedBytesPerRow >>> 2;
+      const dstRowWords = alignedBytesPerRow >>> 2;
+      const srcStartByte = rowStart * unalignedBytesPerRow;
+      const srcU32 = new Uint32Array(
+        src.buffer,
+        src.byteOffset + srcStartByte,
+        rowCount * srcRowWords
+      );
+      const outU32 =
+        dstU32 && dstU32.buffer === dst.buffer && dstU32.byteOffset === dst.byteOffset
+          ? dstU32
+          : new Uint32Array(dst.buffer, dst.byteOffset, rowCount * dstRowWords);
+      for (let r = 0; r < rowCount; r += 1) {
+        const srcBase = r * srcRowWords;
+        const dstBase = r * dstRowWords;
+        for (let w = 0; w < srcRowWords; w += 1) {
+          outU32[dstBase + w] = srcU32[srcBase + w];
+        }
+        if (zeroPad) {
+          for (let w = srcRowWords; w < dstRowWords; w += 1) {
+            outU32[dstBase + w] = 0;
+          }
         }
       }
       return;
@@ -857,7 +944,27 @@
       this._pendingMapPromises = new Set();
       this._lastAcquireFresh = false;
       this._uploadScratch = null;
+      this._uploadScratchU32 = null;
+      this._uploadScratchSubLen1 = -1;
+      this._uploadScratchSubView1 = null;
+      this._uploadScratchSubLen2 = -1;
+      this._uploadScratchSubView2 = null;
+      this._evictCandidatesScratch = [];
+      this._retiredListPool = [];
       this._reclaimScratch = {
+        reclaimedChunks: 0,
+        reclaimedBytes: 0,
+        shrunkSlabs: 0,
+        shrunkBytes: 0,
+      };
+      this._frameStatsScratch = {
+        frameIndex: 0,
+        chunksRetired: 0,
+        allocations: 0,
+        bytesAllocated: 0,
+        bytesUploaded: 0,
+        inFlightChunks: 0,
+        recycledChunks: 0,
         reclaimedChunks: 0,
         reclaimedBytes: 0,
         shrunkSlabs: 0,
@@ -1023,7 +1130,7 @@
         return false;
       }
       this._idleLargeSlabCount = Math.max(0, this._idleLargeSlabCount - 1);
-      if (bucket.size === 0) {
+      if (bucket.size === 0 && this._largeSlabBuckets.size > MAX_LARGE_SLAB_EMPTY_BUCKETS) {
         this._largeSlabBuckets.delete(chunk.slabBucketSize);
       }
       return true;
@@ -1048,10 +1155,18 @@
     }
 
     _resolveLargeSlabBucket(alignedSize) {
-      if (this.largeSlabBuckets.length === 0 || alignedSize < this.largeSlabMinBytes) {
+      const buckets = this.largeSlabBuckets;
+      const len = buckets.length;
+      if (len === 0 || alignedSize < this.largeSlabMinBytes) {
         return 0;
       }
-      let bucketSize = selectLargeSlabBucket(alignedSize, this.largeSlabBuckets);
+      let bucketSize = alignedSize;
+      for (let i = 0; i < len; i += 1) {
+        if (buckets[i] >= alignedSize) {
+          bucketSize = buckets[i];
+          break;
+        }
+      }
       if (bucketSize > this.maxPoolBytes && alignedSize <= this.maxPoolBytes) {
         bucketSize = alignedSize;
       }
@@ -1093,12 +1208,13 @@
       let reclaimedBytes = 0;
 
       // 1. Enforce optional per-bucket cap via deterministic LRU eviction within each bucket.
+      const candidates = this._evictCandidatesScratch;
       if (this.maxSlabsPerBucket !== null) {
         for (const bucket of this._largeSlabBuckets.values()) {
           if (bucket.size <= this.maxSlabsPerBucket) {
             continue;
           }
-          const bucketSlabs = [];
+          candidates.length = 0;
           const bBuf = bucket._buf;
           const bMask = bucket._mask;
           let bIdx = bucket._head;
@@ -1106,16 +1222,17 @@
             const slab = bBuf[bIdx];
             bIdx = (bIdx + 1) & bMask;
             if (slab !== undefined && !slab.destroyed && slab.state === 'recycled') {
-              bucketSlabs.push(slab);
+              candidates.push(slab);
             }
           }
-          if (bucketSlabs.length <= this.maxSlabsPerBucket) {
+          if (candidates.length <= this.maxSlabsPerBucket) {
+            candidates.length = 0;
             continue;
           }
-          bucketSlabs.sort(compareEvictionLru);
-          const toEvict = bucketSlabs.length - this.maxSlabsPerBucket;
+          candidates.sort(compareEvictionLru);
+          const toEvict = candidates.length - this.maxSlabsPerBucket;
           for (let i = 0; i < toEvict; i += 1) {
-            const slab = bucketSlabs[i];
+            const slab = candidates[i];
             if (slab.destroyed || slab.state !== 'recycled') {
               continue;
             }
@@ -1127,12 +1244,13 @@
             this._evictedCount += 1;
             this._evictedBytes += byteSize;
           }
+          candidates.length = 0;
         }
       }
 
       // 2. Enforce global idle large-slab cap via deterministic LRU (largest first on same-frame tie).
       if (this._idleLargeSlabCount > this.maxLargeSlabs) {
-        const idleSlabs = [];
+        candidates.length = 0;
         for (const bucket of this._largeSlabBuckets.values()) {
           const bBuf = bucket._buf;
           const bMask = bucket._mask;
@@ -1141,19 +1259,19 @@
             const slab = bBuf[bIdx];
             bIdx = (bIdx + 1) & bMask;
             if (slab !== undefined && !slab.destroyed && slab.state === 'recycled') {
-              idleSlabs.push(slab);
+              candidates.push(slab);
             }
           }
         }
 
-        idleSlabs.sort(compareEvictionLru);
+        candidates.sort(compareEvictionLru);
 
         for (
           let i = 0;
-          i < idleSlabs.length && this._idleLargeSlabCount > this.maxLargeSlabs;
+          i < candidates.length && this._idleLargeSlabCount > this.maxLargeSlabs;
           i += 1
         ) {
-          const slab = idleSlabs[i];
+          const slab = candidates[i];
           if (slab.destroyed || slab.state !== 'recycled') {
             continue;
           }
@@ -1165,6 +1283,7 @@
           this._evictedCount += 1;
           this._evictedBytes += byteSize;
         }
+        candidates.length = 0;
       }
 
       if (reclaimedChunks > 0) {
@@ -1431,7 +1550,8 @@
       }
 
       const currentFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
-      let candidates = null;
+      const candidates = this._evictCandidatesScratch;
+      candidates.length = 0;
 
       const oversizedArr = this._recycledOversizedChunks;
       for (let i = 0; i < oversizedArr.length; i += 1) {
@@ -1442,7 +1562,6 @@
           chunk.state === 'recycled' &&
           currentFrame - chunk.lastUsedFrame >= threshold
         ) {
-          if (candidates === null) candidates = [];
           candidates.push(chunk);
         }
       }
@@ -1460,13 +1579,12 @@
             slab.state === 'recycled' &&
             currentFrame - slab.lastUsedFrame >= threshold
           ) {
-            if (candidates === null) candidates = [];
             candidates.push(slab);
           }
         }
       }
 
-      if (candidates === null) {
+      if (candidates.length === 0) {
         return;
       }
 
@@ -1493,6 +1611,7 @@
         shrunkSlabs += 1;
         shrunkBytes += byteSize;
       }
+      candidates.length = 0;
 
       if (shrunkSlabs > 0) {
         this._reclaimedChunks += shrunkSlabs;
@@ -1582,7 +1701,8 @@
 
       const reclaimedInFlight = reclaimCompletedFirst ? this._reclaimCompletedInFlight(false) : 0;
 
-      const candidates = [];
+      const candidates = this._evictCandidatesScratch;
+      candidates.length = 0;
       if (this.chunkSize > maxRetainedSlabBytes && this._recycledStdQueue.size > 0) {
         const stdQ = this._recycledStdQueue;
         const stdBuf = stdQ._buf;
@@ -1663,7 +1783,8 @@
         this._sceneTransitionTrimBytes += reclaimedBytes;
         this._trimmedStagingBytes += reclaimedBytes;
       }
-      this._uploadScratch = null;
+      candidates.length = 0;
+      this._clearUploadScratch();
 
       if (reclaimedInFlight > 0) {
         this._enforceLargeSlabCapInto(this._reclaimScratch);
@@ -1681,7 +1802,8 @@
       }
 
       const currentFrame = this._currentFrame < 0 ? 0 : this._currentFrame;
-      let candidates = null;
+      const candidates = this._evictCandidatesScratch;
+      candidates.length = 0;
 
       const stdQ = this._recycledStdQueue;
       const stdBuf = stdQ._buf;
@@ -1696,7 +1818,6 @@
           chunk.state === 'recycled' &&
           currentFrame - chunk.lastUsedFrame >= threshold
         ) {
-          if (candidates === null) candidates = [];
           candidates.push(chunk);
         }
       }
@@ -1710,7 +1831,6 @@
           chunk.state === 'recycled' &&
           currentFrame - chunk.lastUsedFrame >= threshold
         ) {
-          if (candidates === null) candidates = [];
           candidates.push(chunk);
         }
       }
@@ -1728,34 +1848,17 @@
             chunk.state === 'recycled' &&
             currentFrame - chunk.lastUsedFrame >= threshold
           ) {
-            if (candidates === null) candidates = [];
             candidates.push(chunk);
           }
         }
       }
 
-      if (candidates === null) {
+      if (candidates.length === 0) {
         return;
       }
 
       if (candidates.length > 1) {
-        candidates.sort((a, b) => {
-          const aLarge = a.oversized || a.isLargeSlab;
-          const bLarge = b.oversized || b.isLargeSlab;
-          if (aLarge !== bLarge) {
-            return aLarge ? -1 : 1;
-          }
-          if (aLarge && a.size !== b.size) {
-            return b.size - a.size;
-          }
-          if (a.lastUsedFrame !== b.lastUsedFrame) {
-            return a.lastUsedFrame - b.lastUsedFrame;
-          }
-          if (a.lastUsedSeq !== b.lastUsedSeq) {
-            return a.lastUsedSeq - b.lastUsedSeq;
-          }
-          return a.id - b.id;
-        });
+        candidates.sort(compareIdleEviction);
       }
 
       let reclaimedChunks = 0;
@@ -1779,6 +1882,7 @@
         reclaimedChunks += 1;
         reclaimedBytes += byteSize;
       }
+      candidates.length = 0;
 
       if (reclaimedChunks > 0) {
         this._reclaimedChunks += reclaimedChunks;
@@ -1873,7 +1977,7 @@
       while (bucket.size > 0) {
         const slab = bucket.pop();
         this._idleLargeSlabCount = Math.max(0, this._idleLargeSlabCount - 1);
-        if (bucket.size === 0) {
+        if (bucket.size === 0 && this._largeSlabBuckets.size > MAX_LARGE_SLAB_EMPTY_BUCKETS) {
           this._largeSlabBuckets.delete(bucketSize);
         }
         if (slab && !slab.destroyed && slab.state === 'recycled') {
@@ -2086,13 +2190,26 @@
       }
     }
 
-    _onWorkDone(retiredChunks) {
-      if (this._destroyed) {
+    _releaseRetiredList(list) {
+      if (!list) {
         return;
       }
-      for (let i = 0; i < retiredChunks.length; i += 1) {
-        this._onWorkDoneChunk(retiredChunks[i]);
+      for (let i = 0; i < list.length; i += 1) {
+        list[i] = undefined;
       }
+      list.length = 0;
+      if (!this._destroyed && this._retiredListPool.length < MAX_RETIRED_LIST_POOL_SIZE) {
+        this._retiredListPool.push(list);
+      }
+    }
+
+    _onWorkDone(retiredChunks) {
+      if (!this._destroyed) {
+        for (let i = 0; i < retiredChunks.length; i += 1) {
+          this._onWorkDoneChunk(retiredChunks[i]);
+        }
+      }
+      this._releaseRetiredList(retiredChunks);
     }
 
     _attachWorkDoneFenceSingle(chunk) {
@@ -2103,14 +2220,9 @@
       ) {
         const workDone = this.device.queue.onSubmittedWorkDone();
         if (workDone && typeof workDone.then === 'function') {
-          workDone.then(
-            () => {
-              this._onWorkDoneChunk(chunk);
-            },
-            () => {
-              // Ignore rejected fence (e.g., lost/destroyed device).
-            }
-          );
+          workDone.then(() => {
+            this._onWorkDoneChunk(chunk);
+          }, noop);
         }
       }
     }
@@ -2128,11 +2240,14 @@
               this._onWorkDone(retiredChunks);
             },
             () => {
-              // Ignore rejected fence (e.g., lost/destroyed device).
+              // Ignore rejected fence (e.g., lost/destroyed device) and reclaim pooled array.
+              this._releaseRetiredList(retiredChunks);
             }
           );
+          return;
         }
       }
+      this._releaseRetiredList(retiredChunks);
     }
 
     /**
@@ -2140,14 +2255,26 @@
      * has elapsed (`frameIndex - retiredAtFrame >= framesInFlight`) or whose GPU
      * `onSubmittedWorkDone` fence has resolved.
      *
+     * Pass an optional preallocated `out` scratch object as the 2nd argument to avoid
+     * per-frame wrapper object allocations.
+     *
      * @param {number} [frameIndex]
+     * @param {object | null} [out]
      * @returns {{ frameIndex: number, recycledCount: number, recycledChunks: number, inFlightChunks: number }}
      */
-    beginFrame(frameIndex) {
+    beginFrame(frameIndex, out) {
       this._assertNotDestroyed();
 
+      let outTarget = null;
+      if (out !== undefined && out !== null) {
+        if (typeof out !== 'object' || Array.isArray(out)) {
+          throw new TypeError('out must be an object');
+        }
+        outTarget = out;
+      }
+
       if (this._inFrame) {
-        this.endFrame();
+        this._endFrameInternal(this._frameStatsScratch);
       }
 
       let nextFrame;
@@ -2223,11 +2350,25 @@
         reclaimedBytes += scratch.reclaimedBytes;
       }
 
+      const recycledChunksCount = this._getRecycledCount();
+      const inFlightChunksCount = this._inFlightQueue.size;
+      if (outTarget !== null) {
+        outTarget.frameIndex = this._currentFrame;
+        outTarget.recycledCount = recycledCount;
+        outTarget.recycledChunks = recycledChunksCount;
+        outTarget.inFlightChunks = inFlightChunksCount;
+        outTarget.reclaimedChunks = reclaimedChunks;
+        outTarget.reclaimedBytes = reclaimedBytes;
+        outTarget.shrunkSlabs = shrunkSlabs;
+        outTarget.shrunkBytes = shrunkBytes;
+        return outTarget;
+      }
+
       return {
         frameIndex: this._currentFrame,
         recycledCount,
-        recycledChunks: this._getRecycledCount(),
-        inFlightChunks: this._inFlightQueue.size,
+        recycledChunks: recycledChunksCount,
+        inFlightChunks: inFlightChunksCount,
         reclaimedChunks,
         reclaimedBytes,
         shrunkSlabs,
@@ -2309,16 +2450,7 @@
       return true;
     }
 
-    /**
-     * End the current frame, unmap any active mapped chunks, retire active chunks
-     * into the in-flight queue for recycling after `framesInFlight` frames (or once
-     * `device.queue.onSubmittedWorkDone` resolves), and return per-frame upload stats.
-     *
-     * @returns {{ frameIndex: number, chunksRetired: number, allocations: number, bytesAllocated: number, bytesUploaded: number, inFlightChunks: number, recycledChunks: number }}
-     */
-    endFrame() {
-      this._assertNotDestroyed();
-
+    _endFrameInternal(outTarget) {
       if (this._currentFrame < 0) {
         this._currentFrame = 0;
       }
@@ -2356,7 +2488,8 @@
           if (retiredCount === 1) {
             firstRetired = chunk;
           } else if (retiredCount === 2) {
-            retiredList = [firstRetired, chunk];
+            retiredList = this._retiredListPool.length > 0 ? this._retiredListPool.pop() : [];
+            retiredList.push(firstRetired, chunk);
           } else {
             retiredList.push(chunk);
           }
@@ -2403,26 +2536,67 @@
         reclaimedBytes += scratch.reclaimedBytes;
       }
 
-      const frameStats = {
-        frameIndex: this._currentFrame,
-        chunksRetired: retiredCount,
-        allocations: this._frameAllocations,
-        bytesAllocated: this._frameBytesAllocated,
-        bytesUploaded: this._frameBytesUploaded,
-        inFlightChunks: this._inFlightQueue.size,
-        recycledChunks: this._getRecycledCount(),
-        reclaimedChunks,
-        reclaimedBytes,
-        shrunkSlabs,
-        shrunkBytes,
-      };
+      const allocations = this._frameAllocations;
+      const bytesAllocated = this._frameBytesAllocated;
+      const bytesUploaded = this._frameBytesUploaded;
+      const inFlightChunks = this._inFlightQueue.size;
+      const recycledChunks = this._getRecycledCount();
 
       this._inFrame = false;
       this._frameAllocations = 0;
       this._frameBytesAllocated = 0;
       this._frameBytesUploaded = 0;
 
-      return frameStats;
+      if (outTarget !== null) {
+        outTarget.frameIndex = this._currentFrame;
+        outTarget.chunksRetired = retiredCount;
+        outTarget.allocations = allocations;
+        outTarget.bytesAllocated = bytesAllocated;
+        outTarget.bytesUploaded = bytesUploaded;
+        outTarget.inFlightChunks = inFlightChunks;
+        outTarget.recycledChunks = recycledChunks;
+        outTarget.reclaimedChunks = reclaimedChunks;
+        outTarget.reclaimedBytes = reclaimedBytes;
+        outTarget.shrunkSlabs = shrunkSlabs;
+        outTarget.shrunkBytes = shrunkBytes;
+        return outTarget;
+      }
+
+      return {
+        frameIndex: this._currentFrame,
+        chunksRetired: retiredCount,
+        allocations,
+        bytesAllocated,
+        bytesUploaded,
+        inFlightChunks,
+        recycledChunks,
+        reclaimedChunks,
+        reclaimedBytes,
+        shrunkSlabs,
+        shrunkBytes,
+      };
+    }
+
+    /**
+     * End the current frame, unmap any active mapped chunks, retire active chunks
+     * into the in-flight queue for recycling after `framesInFlight` frames (or once
+     * `device.queue.onSubmittedWorkDone` resolves), and return per-frame upload stats.
+     *
+     * Pass an optional preallocated `out` scratch object to avoid per-frame allocations.
+     *
+     * @param {object | null} [out]
+     * @returns {{ frameIndex: number, chunksRetired: number, allocations: number, bytesAllocated: number, bytesUploaded: number, inFlightChunks: number, recycledChunks: number }}
+     */
+    endFrame(out) {
+      this._assertNotDestroyed();
+      let outTarget = null;
+      if (out !== undefined && out !== null) {
+        if (typeof out !== 'object' || Array.isArray(out)) {
+          throw new TypeError('out must be an object');
+        }
+        outTarget = out;
+      }
+      return this._endFrameInternal(outTarget);
     }
 
     _allocateInternal(byteSize, alignment, outTarget, countZeroAlloc) {
@@ -2431,7 +2605,7 @@
       assertPositiveInteger(alignment, 'alignment');
       this._ensureInFrame();
 
-      const alignedSize = alignBufferSize(byteSize);
+      const alignedSize = align4Fast(byteSize);
       const effectiveAlignment = lcmWithBufferAlignment(alignment);
 
       const isOversized = alignedSize > this.chunkSize;
@@ -2458,7 +2632,7 @@
         chunk.subAllocCount = 1;
       } else {
         if (this._currentChunk && !this._currentChunk.destroyed && this._currentChunk.state === 'active') {
-          const candidateOffset = alignUp(this._currentChunk.cursor, effectiveAlignment);
+          const candidateOffset = alignUpFast(this._currentChunk.cursor, effectiveAlignment);
           if (candidateOffset + alignedSize <= this._currentChunk.size) {
             chunk = this._currentChunk;
             offset = candidateOffset;
@@ -2644,6 +2818,15 @@
       return this.allocate(byteSize, alignmentOrOptions, out);
     }
 
+    _clearUploadScratch() {
+      this._uploadScratch = null;
+      this._uploadScratchU32 = null;
+      this._uploadScratchSubLen1 = -1;
+      this._uploadScratchSubView1 = null;
+      this._uploadScratchSubLen2 = -1;
+      this._uploadScratchSubView2 = null;
+    }
+
     _acquireUploadScratch(requiredBytes) {
       if (requiredBytes <= 0) {
         return null;
@@ -2657,8 +2840,38 @@
       const allocBytes = this._uploadScratch
         ? Math.min(this.maxScratchBytes, Math.max(requiredBytes, this._uploadScratch.byteLength * 2))
         : requiredBytes;
-      this._uploadScratch = new Uint8Array(allocBytes);
-      return this._uploadScratch;
+      const scratch = new Uint8Array(allocBytes);
+      this._uploadScratch = scratch;
+      this._uploadScratchU32 =
+        (allocBytes & 3) === 0
+          ? new Uint32Array(scratch.buffer, scratch.byteOffset, allocBytes >>> 2)
+          : null;
+      this._uploadScratchSubLen1 = -1;
+      this._uploadScratchSubView1 = null;
+      this._uploadScratchSubLen2 = -1;
+      this._uploadScratchSubView2 = null;
+      return scratch;
+    }
+
+    _getUploadScratchView(scratch, byteLength) {
+      if (!scratch) {
+        return new Uint8Array(byteLength);
+      }
+      if (scratch.byteLength === byteLength) {
+        return scratch;
+      }
+      if (this._uploadScratchSubLen1 === byteLength && this._uploadScratchSubView1 !== null) {
+        return this._uploadScratchSubView1;
+      }
+      if (this._uploadScratchSubLen2 === byteLength && this._uploadScratchSubView2 !== null) {
+        return this._uploadScratchSubView2;
+      }
+      const view = scratch.subarray(0, byteLength);
+      this._uploadScratchSubLen2 = this._uploadScratchSubLen1;
+      this._uploadScratchSubView2 = this._uploadScratchSubView1;
+      this._uploadScratchSubLen1 = byteLength;
+      this._uploadScratchSubView1 = view;
+      return view;
     }
 
     _writeBufferChunked(dstBuffer, dstOffset, bytes) {
@@ -2797,11 +3010,7 @@
             this.device.queue.writeBuffer(sliceBuffer, sliceOffset, srcChunk);
           } else {
             const scratch = this._acquireUploadScratch(alignedChunkLen);
-            const dst = scratch
-              ? scratch.byteLength === alignedChunkLen
-                ? scratch
-                : scratch.subarray(0, alignedChunkLen)
-              : new Uint8Array(alignedChunkLen);
+            const dst = this._getUploadScratchView(scratch, alignedChunkLen);
             dst.set(srcChunk, 0);
             if (chunkNeedsPad) {
               dst.fill(0, rawChunkLen, alignedChunkLen);
@@ -2843,11 +3052,7 @@
             this.device.queue.writeBuffer(firstBuffer, firstOffset, src);
           } else {
             const scratch = this._acquireUploadScratch(copySize);
-            const dst = scratch
-              ? scratch.byteLength === copySize
-                ? scratch
-                : scratch.subarray(0, copySize)
-              : new Uint8Array(copySize);
+            const dst = this._getUploadScratchView(scratch, copySize);
             dst.set(src, 0);
             if (needsPad) {
               dst.fill(0, src.byteLength, copySize);
@@ -3019,22 +3224,14 @@
             this._writeBufferChunked(sliceBuffer, sliceOffset, payload);
           } else if (stagedBytes <= chunkMax) {
             const scratch = this._acquireUploadScratch(stagedBytes);
-            const payload = scratch
-              ? scratch.byteLength === stagedBytes
-                ? scratch
-                : scratch.subarray(0, stagedBytes)
-              : new Uint8Array(stagedBytes);
+            const payload = this._getUploadScratchView(scratch, stagedBytes);
             payload.set(src.byteLength === stagedBytes ? src : src.subarray(0, stagedBytes), 0);
             this.device.queue.writeBuffer(sliceBuffer, sliceOffset, payload);
           } else {
             const scratch = this._acquireUploadScratch(chunkMax);
             for (let off = 0; off < stagedBytes; off += chunkMax) {
               const len = Math.min(chunkMax, stagedBytes - off);
-              const payload = scratch
-                ? scratch.byteLength === len
-                  ? scratch
-                  : scratch.subarray(0, len)
-                : new Uint8Array(len);
+              const payload = this._getUploadScratchView(scratch, len);
               payload.set(src.subarray(off, off + len), 0);
               this.device.queue.writeBuffer(sliceBuffer, sliceOffset + off, payload);
             }
@@ -3044,11 +3241,7 @@
           const rowsPerChunk = Math.max(1, Math.floor(chunkMax / alignedBytesPerRow));
           if (rowsPerChunk >= totalRows) {
             const scratch = this._acquireUploadScratch(stagedBytes);
-            const payload = scratch
-              ? scratch.byteLength === stagedBytes
-                ? scratch
-                : scratch.subarray(0, stagedBytes)
-              : new Uint8Array(stagedBytes);
+            const payload = this._getUploadScratchView(scratch, stagedBytes);
             const mustZeroPad = scratch !== null;
             copyTextureRowsPadded(
               src,
@@ -3057,21 +3250,19 @@
               totalRows,
               unalignedBytesPerRow,
               alignedBytesPerRow,
-              mustZeroPad
+              mustZeroPad,
+              scratch !== null ? this._uploadScratchU32 : null
             );
             this._writeBufferChunked(sliceBuffer, sliceOffset, payload);
           } else {
             const maxStripBytes = rowsPerChunk * alignedBytesPerRow;
             const scratch = this._acquireUploadScratch(maxStripBytes);
             const mustZeroPad = scratch !== null;
+            const scratchU32 = scratch !== null ? this._uploadScratchU32 : null;
             for (let rowStart = 0; rowStart < totalRows; rowStart += rowsPerChunk) {
               const count = Math.min(rowsPerChunk, totalRows - rowStart);
               const stripBytes = count * alignedBytesPerRow;
-              const dst = scratch
-                ? scratch.byteLength === stripBytes
-                  ? scratch
-                  : scratch.subarray(0, stripBytes)
-                : new Uint8Array(stripBytes);
+              const dst = this._getUploadScratchView(scratch, stripBytes);
               copyTextureRowsPadded(
                 src,
                 dst,
@@ -3079,7 +3270,8 @@
                 count,
                 unalignedBytesPerRow,
                 alignedBytesPerRow,
-                mustZeroPad
+                mustZeroPad,
+                scratchU32
               );
               this.device.queue.writeBuffer(
                 sliceBuffer,
@@ -3180,7 +3372,7 @@
         this._uploadScratch && typeof this._uploadScratch.byteLength === 'number'
           ? this._uploadScratch.byteLength
           : 0;
-      this._uploadScratch = null;
+      this._clearUploadScratch();
       return released;
     }
 
@@ -3451,7 +3643,9 @@
       this._inFlightQueue.clear();
       this._gpuDoneInFlightCount = 0;
       this._currentChunk = null;
-      this._uploadScratch = null;
+      this._clearUploadScratch();
+      this._evictCandidatesScratch.length = 0;
+      this._retiredListPool.length = 0;
       this._internalSliceScratch.buffer = null;
       this._internalSliceScratch.view = undefined;
       this._texCopySource.buffer = null;

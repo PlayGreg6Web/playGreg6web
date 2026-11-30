@@ -165,18 +165,21 @@ def load_json(path: Path, schema: str) -> dict[str, Any]:
 def load_import_trace(path: Path) -> list[tuple[int, int, str]]:
     """Parses `--import-trace` lines `<seq> <thread> <label> <args...>` to (seq, thread, label)."""
     label = screen_timeline.sanitize_path_label(path) or "<file>"
+    rows: list[tuple[int, int, str]] = []
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            for raw_line in fh:
+                line = raw_line.rstrip("\r\n")
+                if not line or line.startswith("#"):
+                    continue
+                parts = line.split(None, 3)
+                if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                    raise InputError(
+                        f"{label}: malformed import trace line: {screen_timeline.sanitize_text(line[:60])!r}"
+                    )
+                rows.append((int(parts[0]), int(parts[1]), parts[2]))
     except OSError as exc:
         raise InputError(f"cannot read {label}: {screen_timeline.sanitize_text(str(exc))}") from exc
-    rows = []
-    for line in text.splitlines():
-        if not line or line.startswith("#"):
-            continue
-        parts = line.split(None, 3)
-        if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
-            raise InputError(f"{label}: malformed import trace line: {screen_timeline.sanitize_text(line[:60])!r}")
-        rows.append((int(parts[0]), int(parts[1]), parts[2]))
     return rows
 
 
@@ -292,11 +295,23 @@ class FirstPresent:
 
 
 def trace_counts(rows: list[tuple[int, int, str]], limit: int | None) -> tuple[Counter, Counter]:
-    rows = [r for r in rows if limit is None or r[0] <= limit]
-    overall = Counter(label for _, _, label in rows)
-    threads = Counter(t for _, t, _ in rows)
-    busiest = threads.most_common(1)[0][0] if threads else None
-    return overall, Counter(label for _, t, label in rows if t == busiest)
+    overall: Counter = Counter()
+    thread_totals: Counter = Counter()
+    per_thread: dict[int, Counter] = {}
+    for seq, thread_id, label in rows:
+        if limit is not None and seq > limit:
+            continue
+        overall[label] += 1
+        thread_totals[thread_id] += 1
+        tc = per_thread.get(thread_id)
+        if tc is None:
+            tc = Counter()
+            per_thread[thread_id] = tc
+        tc[label] += 1
+    if not thread_totals:
+        return overall, Counter()
+    busiest_id = thread_totals.most_common(1)[0][0]
+    return overall, per_thread[busiest_id]
 
 
 def first_present_from_report(report: dict[str, Any]) -> FirstPresent | None:

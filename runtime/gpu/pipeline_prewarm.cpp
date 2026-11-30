@@ -176,25 +176,46 @@ bool PipelinePrewarm::load_warm_list(const uint8_t* data, size_t size, std::stri
     return true;
 }
 
+bool PipelinePrewarm::keep_unreached(const Slot& s) const {
+    if (observed_set_.count(s.id) != 0) return false;  // reached: already in the observed list
+    return s.state == State::Queued || s.state == State::InFlight || s.state == State::Done ||
+           (s.state == State::Skipped && !resolvable(s.id));  // a pack that cannot resolve it today may tomorrow
+}
+
 std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     std::lock_guard<std::mutex> lock(mu_);
+    // This run's creations in first-use order, then the loaded entries it never reached.
+    std::vector<const Identity*> ids;
+    std::vector<const PrewarmDetail*> details;
+    ids.reserve(observed_.size());
+    details.reserve(observed_.size());
+    for (size_t i = 0; i < observed_.size(); ++i) {
+        ids.push_back(&observed_[i]);
+        details.push_back(&observed_detail_[i]);
+    }
+    for (const Slot& s : slots_) {
+        if (ids.size() >= kPrewarmMaxEntries) break;
+        if (!keep_unreached(s)) continue;
+        ids.push_back(&s.id);
+        details.push_back(&s.detail);
+    }
     // A module-only entry is redundant when the list carries a full pipeline for the same shaders
     // (building the pipeline builds the modules).
     std::unordered_set<ShaderTriple, ShaderTripleHash> full;
-    full.reserve(observed_.size());
-    for (const Identity& id : observed_) {
-        if (id.k2 != 0) full.insert(ShaderTriple{id.kind, id.k0, id.k1});
+    full.reserve(ids.size());
+    for (const Identity* id : ids) {
+        if (id->k2 != 0) full.insert(ShaderTriple{id->kind, id->k0, id->k1});
     }
     std::vector<size_t> keep;
-    keep.reserve(observed_.size());
+    keep.reserve(ids.size());
     bool any_detail = false;
     size_t detail_bytes_total = 0;
-    for (size_t i = 0; i < observed_.size(); ++i) {
-        const Identity& id = observed_[i];
+    for (size_t i = 0; i < ids.size(); ++i) {
+        const Identity& id = *ids[i];
         if (id.k2 == 0 && full.find(ShaderTriple{id.kind, id.k0, id.k1}) != full.end()) continue;
         if (id.k2 != 0) {
             any_detail = true;
-            if (observed_detail_[i]) detail_bytes_total += observed_detail_[i]->size();
+            if (*details[i]) detail_bytes_total += (*details[i])->size();
         }
         keep.push_back(i);
     }
@@ -210,8 +231,8 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     put32(out, static_cast<uint32_t>(keep.size()));
     put32(out, 0);
     for (size_t i : keep) {
-        const Identity& id = observed_[i];
-        const PrewarmDetail& detail = observed_detail_[i];
+        const Identity& id = *ids[i];
+        const PrewarmDetail& detail = *details[i];
         out.push_back(static_cast<uint8_t>(id.kind));
         if (any_detail) {
             for (int j = 0; j < 3; ++j) out.push_back(0);
@@ -241,8 +262,23 @@ bool PipelinePrewarm::note_locked(const Identity& id, PrewarmDetail detail) {
         } else if (s.state == State::Done) {
             set_slot_state(s, State::Used);  // built ahead of the title's first use
         }
+        promote_ahead_locked(it->second - 1);
     }
     return true;
+}
+
+void PipelinePrewarm::promote_ahead_locked(size_t index) {
+    // The list is in the order earlier runs first used the pipelines, so the title is about to ask for the
+    // entries right after the one it reached: build those before the rest of the speculative queue (which
+    // may still start with entries the title has already passed or will not need for a while).
+    const size_t end = std::min(slots_.size(), index + 1 + kPrewarmLookahead);
+    for (size_t i = index + 1; i < end; ++i) {
+        Slot& s = slots_[i];
+        if (s.state != State::Queued || s.in_priority) continue;
+        s.in_priority = true;
+        priority_queue_.push_back(static_cast<uint32_t>(i + 1));
+        ++priority_queued_;
+    }
 }
 
 bool PipelinePrewarm::note_title_pipeline(uint32_t kind, uint64_t key0, uint64_t key1) {
@@ -337,6 +373,85 @@ bool PipelinePrewarm::complete(uint32_t id, bool ok, uint64_t build_ns) {
     return true;
 }
 
+void PipelinePrewarm::note_unrecorded(PrewarmUnrecorded why, uint64_t key0, uint64_t key1) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (why == PrewarmUnrecorded::NoPackKey) {
+        ++unrecorded_no_key_;
+        return;
+    }
+    ++unrecorded_layout_;
+    if (layout_unreplayable_.size() < kPrewarmMaxEntries) {
+        if (key0 != 0) layout_unreplayable_.insert(key0);
+        if (key1 != 0) layout_unreplayable_.insert(key1);
+    }
+}
+
+void PipelinePrewarm::note_no_key(PrewarmNoKey cause, uint64_t identity) {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++unrecorded_no_key_;
+    ++no_key_by_cause_[static_cast<size_t>(cause)];
+    if (identity != 0 && no_key_identities_.size() < kNoKeyIdentities &&
+        std::find(no_key_identities_.begin(), no_key_identities_.end(), identity) == no_key_identities_.end()) {
+        no_key_identities_.push_back(identity);
+    }
+}
+
+std::vector<uint64_t> PipelinePrewarm::no_key_identities() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return no_key_identities_;
+}
+
+const char* prewarm_provenance_name(PrewarmProvenance p) noexcept {
+    switch (p) {
+        case PrewarmProvenance::Prewarmed: return "prewarmed";
+        case PrewarmProvenance::TitleFirst: return "title_first";
+        case PrewarmProvenance::QueuedUnbuilt: return "queued_unbuilt";
+        case PrewarmProvenance::ModuleOnly: return "module_only";
+        case PrewarmProvenance::LayoutNotReplayable: return "layout_not_replayable";
+        case PrewarmProvenance::Failed: return "failed";
+        case PrewarmProvenance::RuntimeNew: return "runtime_new";
+        case PrewarmProvenance::Unknown: break;
+    }
+    return "unknown";
+}
+
+PrewarmProvenance PipelinePrewarm::provenance_of(uint64_t key) const {
+    if (key == 0) return PrewarmProvenance::Unknown;  // no shader identity (compute entries carry key1 = 0)
+    std::lock_guard<std::mutex> lock(mu_);
+    // Best explanation wins: a built-ahead pipeline, then the title-first race, then the unbuilt rest.
+    bool prewarmed = false, title_first = false, queued = false, module_only = false, failed = false;
+    for (const Slot& s : slots_) {
+        if (s.id.k0 != key && s.id.k1 != key) continue;
+        if (s.id.k2 == 0) {
+            module_only = true;
+            continue;
+        }
+        switch (s.state) {
+            case State::Done:
+            case State::Used: prewarmed = true; break;
+            case State::Skipped: title_first = title_first || observed_set_.count(s.id) != 0; break;
+            case State::Queued:
+            case State::InFlight: queued = true; break;
+            case State::Failed: failed = true; break;
+        }
+    }
+    if (prewarmed) return PrewarmProvenance::Prewarmed;
+    if (title_first) return PrewarmProvenance::TitleFirst;
+    if (queued) return PrewarmProvenance::QueuedUnbuilt;
+    if (failed) return PrewarmProvenance::Failed;
+    if (module_only) return PrewarmProvenance::ModuleOnly;
+    if (layout_unreplayable_.count(key) != 0) return PrewarmProvenance::LayoutNotReplayable;
+    for (const Identity& id : observed_) {
+        if (id.k0 == key || id.k1 == key) return PrewarmProvenance::RuntimeNew;
+    }
+    return PrewarmProvenance::Unknown;
+}
+
+void PipelinePrewarm::note_layout_rebuild() {
+    std::lock_guard<std::mutex> lock(mu_);
+    ++layout_rebuilds_;
+}
+
 bool PipelinePrewarm::complete_lost(uint32_t id) {
     std::lock_guard<std::mutex> lock(mu_);
     if (id == 0 || id > slots_.size()) return false;
@@ -378,9 +493,14 @@ PrewarmDiagnostics PipelinePrewarm::diagnostics() const {
     std::lock_guard<std::mutex> lock(mu_);
     PrewarmDiagnostics d;
     d.races_lost = races_lost_;
+    d.layout_rebuilds = layout_rebuilds_;
     d.retired_queued = retired_queued_;
     d.pack_skipped = pack_skipped_;
     d.priority_queued = priority_queued_;
+    d.unrecorded_no_key = unrecorded_no_key_;
+    d.unrecorded_layout = unrecorded_layout_;
+    for (size_t i = 0; i < 3; ++i) d.no_key_by_cause[i] = no_key_by_cause_[i];
+    for (const Slot& s : slots_) d.kept_unreached += keep_unreached(s) ? 1u : 0u;
     d.builds_completed = builds_completed_;
     d.avg_build_ns = builds_completed_ != 0 ? (total_ns_ / builds_completed_) : 0;
     d.longest_build_ns = longest_ns_;
@@ -407,9 +527,15 @@ void PipelinePrewarm::reset() {
     full_done_ = 0;
     full_used_ = 0;
     races_lost_ = 0;
+    layout_rebuilds_ = 0;
     retired_queued_ = 0;
     pack_skipped_ = 0;
     priority_queued_ = 0;
+    unrecorded_no_key_ = 0;
+    unrecorded_layout_ = 0;
+    for (uint32_t& n : no_key_by_cause_) n = 0;
+    no_key_identities_.clear();
+    layout_unreplayable_.clear();
     builds_completed_ = 0;
     for (size_t i = 0; i < 5; ++i) latency_buckets_[i] = 0;
     longest_ns_ = 0;

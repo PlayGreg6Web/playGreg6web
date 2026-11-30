@@ -902,50 +902,66 @@
     return { releasedFields, releasedBytes, droppedBuffers };
   }
 
+  function hasPotentialPthreadWireBytes(msg) {
+    return (
+      msg.sharedModules !== undefined ||
+      msg.sharedModulesByName !== undefined ||
+      msg.wasmBinary !== undefined ||
+      msg.guestModuleBytes !== undefined ||
+      msg.sideModuleBytes !== undefined ||
+      msg.preloadedBuffers !== undefined ||
+      msg.preloadedImages !== undefined ||
+      msg.preloadedAudios !== undefined ||
+      msg.sideModules !== undefined
+    );
+  }
+
   /**
    * Ensure a message posted to an Emscripten pthread worker NEVER carries raw `ArrayBuffer`
    * wire bytes for precompiled side modules (only `WebAssembly.Module` handles) and prune
    * any stripped `ArrayBuffer`s from `transferList`.
    */
   function stripWireBytesFromPthreadMessage(msg, transferList, options = {}) {
-    if (!msg || typeof msg !== 'object') {
+    if (!msg || typeof msg !== 'object' || !hasPotentialPthreadWireBytes(msg)) {
       return { releasedBytes: 0, droppedBuffers: 0, transferList };
     }
     const wasmNs =
       (options && options.wasmApi) || (typeof WebAssembly !== 'undefined' ? WebAssembly : null);
-    const strippedBuffers = new Set();
+    let strippedBuffers = null;
     let releasedBytes = 0;
     let droppedBuffers = 0;
 
-    const addResult = (res) => {
-      if (!res) return;
-      releasedBytes += toNonNegativeInt(res.releasedBytes, 0);
-      droppedBuffers += toNonNegativeInt(res.droppedBuffers, 0);
-    };
-
     if (msg.sharedModules) {
-      addResult(
-        scrubEmscriptenModuleWireBytes(msg.sharedModules, {
-          wasmApi: wasmNs,
-          recordTelemetry: false,
-          strippedBuffers,
-          mapLike: true,
-        }),
-      );
+      strippedBuffers = new Set();
+      const res = scrubEmscriptenModuleWireBytes(msg.sharedModules, {
+        wasmApi: wasmNs,
+        recordTelemetry: false,
+        strippedBuffers,
+        mapLike: true,
+      });
+      if (res) {
+        releasedBytes += toNonNegativeInt(res.releasedBytes, 0);
+        droppedBuffers += toNonNegativeInt(res.droppedBuffers, 0);
+      }
     }
     if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
-      addResult(
-        scrubEmscriptenModuleWireBytes(msg.sharedModulesByName, {
-          wasmApi: wasmNs,
-          recordTelemetry: false,
-          strippedBuffers,
-          mapLike: true,
-        }),
-      );
+      if (strippedBuffers === null) {
+        strippedBuffers = new Set();
+      }
+      const res = scrubEmscriptenModuleWireBytes(msg.sharedModulesByName, {
+        wasmApi: wasmNs,
+        recordTelemetry: false,
+        strippedBuffers,
+        mapLike: true,
+      });
+      if (res) {
+        releasedBytes += toNonNegativeInt(res.releasedBytes, 0);
+        droppedBuffers += toNonNegativeInt(res.droppedBuffers, 0);
+      }
     }
     for (let i = 0; i < PTHREAD_FORBIDDEN_WIRE_KEYS.length; i += 1) {
       const key = PTHREAD_FORBIDDEN_WIRE_KEYS[i];
-      if (!Object.prototype.hasOwnProperty.call(msg, key)) continue;
+      if (msg[key] === undefined || !Object.prototype.hasOwnProperty.call(msg, key)) continue;
       const val = msg[key];
       if (!val || typeof val !== 'object') continue;
       const direct = getBinaryWireInfo(val, wasmNs);
@@ -953,40 +969,59 @@
         if (isWritableOwnProp(msg, key)) {
           msg[key] = null;
           if (isTransferableArrayBuffer(direct.backingBuffer)) {
+            if (strippedBuffers === null) {
+              strippedBuffers = new Set();
+            }
             strippedBuffers.add(direct.backingBuffer);
           }
           releasedBytes += toNonNegativeInt(direct.byteLength, 0);
           droppedBuffers += 1;
         }
       } else {
-        addResult(
-          scrubEmscriptenModuleWireBytes(val, {
-            wasmApi: wasmNs,
-            recordTelemetry: false,
-            strippedBuffers,
-            mapLike: true,
-          }),
-        );
+        if (strippedBuffers === null) {
+          strippedBuffers = new Set();
+        }
+        const res = scrubEmscriptenModuleWireBytes(val, {
+          wasmApi: wasmNs,
+          recordTelemetry: false,
+          strippedBuffers,
+          mapLike: true,
+        });
+        if (res) {
+          releasedBytes += toNonNegativeInt(res.releasedBytes, 0);
+          droppedBuffers += toNonNegativeInt(res.droppedBuffers, 0);
+        }
       }
     }
 
-    const hasCompiledMainOrShared =
-      isCompiledWasmModule(msg.wasmModule, wasmNs) ||
-      (Array.isArray(msg.sharedModules) && msg.sharedModules.some((m) => isCompiledWasmModule(m, wasmNs)));
-    if (hasCompiledMainOrShared && Object.prototype.hasOwnProperty.call(msg, 'wasmBinary')) {
-      const binInfo = getBinaryWireInfo(msg.wasmBinary, wasmNs);
-      if (binInfo && !binInfo.isShared && isWritableOwnProp(msg, 'wasmBinary')) {
-        msg.wasmBinary = null;
-        if (isTransferableArrayBuffer(binInfo.backingBuffer)) {
-          strippedBuffers.add(binInfo.backingBuffer);
+    if (msg.wasmBinary !== undefined && Object.prototype.hasOwnProperty.call(msg, 'wasmBinary')) {
+      let hasCompiledMainOrShared = isCompiledWasmModule(msg.wasmModule, wasmNs);
+      if (!hasCompiledMainOrShared && Array.isArray(msg.sharedModules)) {
+        for (let i = 0; i < msg.sharedModules.length; i += 1) {
+          if (isCompiledWasmModule(msg.sharedModules[i], wasmNs)) {
+            hasCompiledMainOrShared = true;
+            break;
+          }
         }
-        releasedBytes += toNonNegativeInt(binInfo.byteLength, 0);
-        droppedBuffers += 1;
+      }
+      if (hasCompiledMainOrShared) {
+        const binInfo = getBinaryWireInfo(msg.wasmBinary, wasmNs);
+        if (binInfo && !binInfo.isShared && isWritableOwnProp(msg, 'wasmBinary')) {
+          msg.wasmBinary = null;
+          if (isTransferableArrayBuffer(binInfo.backingBuffer)) {
+            if (strippedBuffers === null) {
+              strippedBuffers = new Set();
+            }
+            strippedBuffers.add(binInfo.backingBuffer);
+          }
+          releasedBytes += toNonNegativeInt(binInfo.byteLength, 0);
+          droppedBuffers += 1;
+        }
       }
     }
 
     let cleanedTransferList = transferList;
-    if (Array.isArray(transferList) && strippedBuffers.size > 0) {
+    if (Array.isArray(transferList) && strippedBuffers !== null && strippedBuffers.size > 0) {
       cleanedTransferList = transferList.filter((item) => !strippedBuffers.has(item));
     }
 
@@ -2880,6 +2915,7 @@
     // or options so pthreads reuse compiled modules without ever re-fetching or re-compiling.
     const pthreadSharedModulesByName = new Map();
     const pthreadSharedModulesList = [];
+    const pthreadSharedModulesSet = new Set();
     let pthreadSharedModuleHits = 0;
 
     const normalizeSharedModuleName = (rawName) => {
@@ -2911,26 +2947,28 @@
               if (norm) {
                 pthreadSharedModulesByName.set(norm, mod);
               }
-              if (!pthreadSharedModulesList.includes(mod)) {
+              if (!pthreadSharedModulesSet.has(mod)) {
+                pthreadSharedModulesSet.add(mod);
                 pthreadSharedModulesList.push(mod);
               }
             }
           });
         } else {
-          const keys = Object.keys(modules);
-          for (let i = 0; i < keys.length; i += 1) {
-            const rawEntry = modules[keys[i]];
+          for (const key in modules) {
+            if (!Object.prototype.hasOwnProperty.call(modules, key)) continue;
+            const rawEntry = modules[key];
             const mod = isCompiledWasmModule(rawEntry, targetWasmNs)
               ? rawEntry
               : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module, targetWasmNs)
                 ? rawEntry.module
                 : null;
             if (mod) {
-              const norm = normalizeSharedModuleName(keys[i]);
+              const norm = normalizeSharedModuleName(key);
               if (norm) {
                 pthreadSharedModulesByName.set(norm, mod);
               }
-              if (!pthreadSharedModulesList.includes(mod)) {
+              if (!pthreadSharedModulesSet.has(mod)) {
+                pthreadSharedModulesSet.add(mod);
                 pthreadSharedModulesList.push(mod);
               }
             }
@@ -2949,7 +2987,8 @@
           if (!mod) {
             continue;
           }
-          if (!pthreadSharedModulesList.includes(mod)) {
+          if (!pthreadSharedModulesSet.has(mod)) {
+            pthreadSharedModulesSet.add(mod);
             pthreadSharedModulesList.push(mod);
           }
           const rawName =
@@ -3207,6 +3246,7 @@
         closeTxPort();
         cmdBufferPool.clear();
         pthreadSharedModulesByName.clear();
+        pthreadSharedModulesSet.clear();
         pthreadSharedModulesList.length = 0;
         attachedHttpfsSab = null;
         pthreadHttpfsClient = null;
@@ -7209,18 +7249,18 @@
     let pthreadPeakCount = 0;
     let pthreadFailedCount = 0;
     let pthreadLoadedCount = 0;
+    let unloadedActiveCount = 0;
     let peakConcurrentLoads = 0;
     let pthreadActiveTxPorts = 0;
     let pthreadSharedModulesDelivered = 0;
     const activeTxPorts = new Set();
 
-    function resolveHttpfsMailboxPool() {
+    function getHttpfsMailboxLaneCount() {
       const rawPool = getHttpfsMailboxSabs ? getHttpfsMailboxSabs() : null;
       if (Array.isArray(rawPool) && rawPool.length > 0) {
-        return rawPool;
+        return rawPool.length;
       }
-      const single = getHttpfsMailboxSab();
-      return single ? [single] : [];
+      return getHttpfsMailboxSab() ? 1 : 0;
     }
 
     function assignNextHttpfsMailboxLane(meta) {
@@ -7233,25 +7273,36 @@
           laneCount: explicitSab ? 1 : 0,
         };
       }
-      const pool = resolveHttpfsMailboxPool();
-      if (pool.length === 0) {
+      const rawPool = getHttpfsMailboxSabs ? getHttpfsMailboxSabs() : null;
+      if (Array.isArray(rawPool) && rawPool.length > 0) {
+        const poolLen = rawPool.length;
+        const laneIndex = nextHttpfsMailboxLane % poolLen;
+        nextHttpfsMailboxLane += 1;
+        const laneSab = rawPool[laneIndex] || null;
+        // Preserve __playgta6_httpfs_sab pointing to lane 0 when a legacy single-SAB getter is
+        // supplied alongside the multi-lane pool; dedicated per-pthread lanes arrive via
+        // __playgta6_httpfs_lane_sab (preferred by bootstrapEmscriptenPthreadWorker).
+        const primarySab =
+          hasExplicitSingleSabOption && poolLen > 1
+            ? getHttpfsMailboxSab() || rawPool[0] || laneSab
+            : laneSab;
+        return {
+          primarySab,
+          laneSab,
+          laneIndex,
+          laneCount: poolLen,
+        };
+      }
+      const single = getHttpfsMailboxSab();
+      if (!single) {
         return { primarySab: null, laneSab: null, laneIndex: -1, laneCount: 0 };
       }
-      const laneIndex = nextHttpfsMailboxLane % pool.length;
       nextHttpfsMailboxLane += 1;
-      const laneSab = pool[laneIndex] || null;
-      // Preserve __playgta6_httpfs_sab pointing to lane 0 when a legacy single-SAB getter is
-      // supplied alongside the multi-lane pool; dedicated per-pthread lanes arrive via
-      // __playgta6_httpfs_lane_sab (preferred by bootstrapEmscriptenPthreadWorker).
-      const primarySab =
-        hasExplicitSingleSabOption && pool.length > 1
-          ? getHttpfsMailboxSab() || pool[0] || laneSab
-          : laneSab;
       return {
-        primarySab,
-        laneSab,
-        laneIndex,
-        laneCount: pool.length,
+        primarySab: single,
+        laneSab: single,
+        laneIndex: 0,
+        laneCount: 1,
       };
     }
 
@@ -7268,7 +7319,7 @@
         maxConcurrentPthreadLoads: maxConcurrentLoads,
         pthreadActiveTxPorts,
         pthreadSharedModulesDelivered,
-        httpfsMailboxLanes: resolveHttpfsMailboxPool().length,
+        httpfsMailboxLanes: getHttpfsMailboxLaneCount(),
       };
     }
 
@@ -7323,18 +7374,27 @@
     }
 
     function detachMessageObservers(entry) {
-      if (!entry.messageCleanupHooks || entry.messageCleanupHooks.length === 0) {
-        return;
+      const worker = entry.worker;
+      if (entry.msgListenerInstalled) {
+        entry.msgListenerInstalled = false;
+        if (worker && typeof worker.removeEventListener === 'function' && entry.onWorkerMessage) {
+          try {
+            worker.removeEventListener('message', entry.onWorkerMessage);
+          } catch {
+            // Ignore listener detach errors.
+          }
+        }
       }
-      const hooks = entry.messageCleanupHooks;
-      entry.messageCleanupHooks = [];
-      for (let i = 0; i < hooks.length; i += 1) {
+      if (entry.unhookOnMessage) {
+        const unhook = entry.unhookOnMessage;
+        entry.unhookOnMessage = null;
         try {
-          hooks[i]();
+          unhook();
         } catch {
           // Ignore listener detach errors.
         }
       }
+      entry.onWorkerMessage = null;
     }
 
     function detachEntryTxPort(entry) {
@@ -7348,7 +7408,18 @@
       closeMessagePort(port);
     }
 
-    function cleanupEntry(entry, finalState) {
+    function invokeWorkerPostMessage(origPost, worker, args) {
+      const len = args.length;
+      if (len === 1) {
+        return origPost.call(worker, args[0]);
+      }
+      if (len === 2) {
+        return origPost.call(worker, args[0], args[1]);
+      }
+      return origPost.apply(worker, args);
+    }
+
+    function cleanupEntry(entry, finalState, skipDrain = false) {
       if (!entry || entry.cleanedUp) {
         return;
       }
@@ -7360,6 +7431,9 @@
       } else if (prevState === 'loading') {
         activeLoads = Math.max(0, activeLoads - 1);
       }
+      if (prevState !== 'loaded') {
+        unloadedActiveCount = Math.max(0, unloadedActiveCount - 1);
+      }
 
       entry.state = finalState;
       if (finalState === 'failed') {
@@ -7367,29 +7441,74 @@
       }
       pthreadActiveCount = Math.max(0, pthreadActiveCount - 1);
 
-      entry.pendingMessages.length = 0;
+      if (entry.pendingMessages !== null) {
+        entry.pendingMessages.length = 0;
+        entry.pendingMessages = null;
+      }
       entry.loadArgs = null;
 
       detachEntryTxPort(entry);
       detachMessageObservers(entry);
-      const hooks = entry.cleanupHooks;
-      entry.cleanupHooks = [];
-      for (let i = 0; i < hooks.length; i += 1) {
+
+      const worker = entry.worker;
+      if (entry.errListenerInstalled) {
+        entry.errListenerInstalled = false;
+        if (worker && typeof worker.removeEventListener === 'function' && entry.onWorkerError) {
+          try {
+            worker.removeEventListener('error', entry.onWorkerError);
+          } catch {
+            // Ignore worker hook restoration errors.
+          }
+        }
+      }
+      entry.onWorkerError = null;
+      if (entry.unhookOnError) {
+        const unhookErr = entry.unhookOnError;
+        entry.unhookOnError = null;
         try {
-          hooks[i]();
+          unhookErr();
         } catch {
           // Ignore worker hook restoration errors.
         }
       }
+      if (worker && entry.wrappedPostMessage) {
+        try {
+          if (worker.postMessage === entry.wrappedPostMessage) {
+            if (entry.hasOwnPostMessage) {
+              worker.postMessage = entry.origPostMessage;
+            } else {
+              delete worker.postMessage;
+            }
+          }
+        } catch {
+          // Ignore worker hook restoration errors.
+        }
+        entry.wrappedPostMessage = null;
+      }
+      if (worker && entry.wrappedTerminate) {
+        try {
+          if (worker.terminate === entry.wrappedTerminate) {
+            if (entry.hasOwnTerminate) {
+              worker.terminate = entry.origTerminate;
+            } else {
+              delete worker.terminate;
+            }
+          }
+        } catch {
+          // Ignore worker hook restoration errors.
+        }
+        entry.wrappedTerminate = null;
+      }
 
-      const worker = entry.worker;
       entry.worker = null;
       if (worker) {
         trackedWorkers.delete(worker);
       }
 
-      emitTelemetry();
-      drainLoadQueue();
+      if (!skipDrain) {
+        emitTelemetry();
+        drainLoadQueue();
+      }
     }
 
     function releasePreloadedWireBytes() {
@@ -7432,17 +7551,13 @@
     }
 
     function maybeNotifyInitialPthreadsHydrated() {
-      if (initialHydrationNotified || pthreadLoadedCount === 0 || queuedCount > 0 || activeLoads > 0) {
-        return;
-      }
-      // Wait until every currently spawned tracked worker has finished loading.
-      let hasUnloadedSpawned = false;
-      trackedWorkers.forEach((entry) => {
-        if (entry && !entry.cleanedUp && entry.state !== 'loaded') {
-          hasUnloadedSpawned = true;
-        }
-      });
-      if (hasUnloadedSpawned) {
+      if (
+        initialHydrationNotified ||
+        pthreadLoadedCount === 0 ||
+        queuedCount > 0 ||
+        activeLoads > 0 ||
+        unloadedActiveCount > 0
+      ) {
         return;
       }
       initialHydrationNotified = true;
@@ -7472,20 +7587,21 @@
       entry.state = 'loaded';
       entry.loadArgs = null;
       pthreadLoadedCount += 1;
+      unloadedActiveCount = Math.max(0, unloadedActiveCount - 1);
       detachMessageObservers(entry);
 
       const worker = entry.worker;
       const origPost = entry.origPostMessage;
       const queued = entry.pendingMessages;
-      entry.pendingMessages = [];
+      entry.pendingMessages = null;
 
-      if (worker && origPost) {
+      if (queued !== null && worker && origPost) {
         for (let i = 0; i < queued.length; i += 1) {
           if (entry.cleanedUp || entry.state !== 'loaded') {
             break;
           }
           try {
-            origPost.apply(worker, queued[i]);
+            invokeWorkerPostMessage(origPost, worker, queued[i]);
           } catch {
             cleanupEntry(entry, 'failed');
             return;
@@ -7540,7 +7656,7 @@
           emitTelemetry();
 
           try {
-            nextEntry.origPostMessage.apply(nextEntry.worker, loadArgs);
+            invokeWorkerPostMessage(nextEntry.origPostMessage, nextEntry.worker, loadArgs);
           } catch {
             cleanupEntry(nextEntry, 'failed');
           }
@@ -7608,7 +7724,7 @@
 
       if (origPostMessage && (sab || laneSab || pthreadPort)) {
         const bootstrapMsg = {};
-        const transferList = [];
+        let transferList = null;
         if (sab) {
           bootstrapMsg.__playgta6_httpfs_sab = sab;
         }
@@ -7620,10 +7736,10 @@
         }
         if (pthreadPort) {
           bootstrapMsg.__playgta6_tx_port = pthreadPort;
-          transferList.push(pthreadPort);
+          transferList = [pthreadPort];
         }
         try {
-          if (transferList.length > 0) {
+          if (transferList !== null) {
             origPostMessage.call(worker, bootstrapMsg, transferList);
           } else {
             origPostMessage.call(worker, bootstrapMsg);
@@ -7657,6 +7773,7 @@
 
       pthreadSpawnedCount += 1;
       pthreadActiveCount += 1;
+      unloadedActiveCount += 1;
       if (pthreadActiveCount > pthreadPeakCount) {
         pthreadPeakCount = pthreadActiveCount;
       }
@@ -7672,14 +7789,22 @@
         cleanedUp: false,
         queueIndex: -1,
         loadArgs: null,
-        pendingMessages: [],
+        pendingMessages: null,
         origPostMessage,
+        hasOwnPostMessage,
+        wrappedPostMessage: null,
         origTerminate,
+        hasOwnTerminate,
+        wrappedTerminate: null,
         txPort: coordPort,
         httpfsLaneIndex: laneAssignment.laneIndex,
         httpfsLaneSab: laneSab,
-        messageCleanupHooks: [],
-        cleanupHooks: [],
+        msgListenerInstalled: false,
+        errListenerInstalled: false,
+        onWorkerMessage: null,
+        onWorkerError: null,
+        unhookOnMessage: null,
+        unhookOnError: null,
       };
       trackedWorkers.set(worker, entry);
 
@@ -7692,74 +7817,86 @@
       const onWorkerError = () => {
         cleanupEntry(entry, 'failed');
       };
+      entry.onWorkerMessage = onWorkerMessage;
+      entry.onWorkerError = onWorkerError;
 
       if (typeof worker.addEventListener === 'function') {
         try {
           worker.addEventListener('message', onWorkerMessage);
-          entry.messageCleanupHooks.push(() => {
-            if (typeof worker.removeEventListener === 'function') {
-              worker.removeEventListener('message', onWorkerMessage);
-            }
-          });
+          entry.msgListenerInstalled = true;
         } catch {
           // Ignore non-standard addEventListener failures.
         }
         try {
           worker.addEventListener('error', onWorkerError);
-          entry.cleanupHooks.push(() => {
-            if (typeof worker.removeEventListener === 'function') {
-              worker.removeEventListener('error', onWorkerError);
-            }
-          });
+          entry.errListenerInstalled = true;
         } catch {
           // Ignore non-standard addEventListener failures.
         }
       }
 
-      const unhookOnMessage = hookWorkerEventProperty(worker, 'onmessage', onWorkerMessage);
-      if (unhookOnMessage) {
-        entry.messageCleanupHooks.push(unhookOnMessage);
-      }
-      const unhookOnError = hookWorkerEventProperty(worker, 'onerror', onWorkerError);
-      if (unhookOnError) {
-        entry.cleanupHooks.push(unhookOnError);
-      }
+      entry.unhookOnMessage = hookWorkerEventProperty(worker, 'onmessage', onWorkerMessage);
+      entry.unhookOnError = hookWorkerEventProperty(worker, 'onerror', onWorkerError);
 
       if (origPostMessage) {
-        const wrappedPostMessage = function wrappedPthreadPostMessage(msg) {
-          const callArgs = Array.prototype.slice.call(arguments);
+        const wrappedPostMessage = function wrappedPthreadPostMessage(msg, transfer) {
           if (entry.cleanedUp || entry.state === 'terminated' || entry.state === 'failed') {
             return undefined;
           }
+          const argCount = arguments.length;
           if (isPthreadBootstrapControlMessage(msg)) {
-            return origPostMessage.apply(worker, callArgs);
+            if (argCount <= 1) return origPostMessage.call(worker, msg);
+            if (argCount === 2) return origPostMessage.call(worker, msg, transfer);
+            return origPostMessage.apply(worker, arguments);
           }
           if (entry.state === 'loaded') {
-            if (msg && typeof msg === 'object') {
-              const stripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
-              if (callArgs.length >= 2 && stripRes.transferList !== callArgs[1]) {
-                callArgs[1] = stripRes.transferList;
+            let nextTransfer = transfer;
+            if (msg && typeof msg === 'object' && hasPotentialPthreadWireBytes(msg)) {
+              const stripRes = stripWireBytesFromPthreadMessage(msg, transfer);
+              if (argCount >= 2 && stripRes.transferList !== transfer) {
+                nextTransfer = stripRes.transferList;
               }
             }
+            if (argCount <= 1) return origPostMessage.call(worker, msg);
+            if (argCount === 2) return origPostMessage.call(worker, msg, nextTransfer);
+            const callArgs = Array.prototype.slice.call(arguments);
+            callArgs[1] = nextTransfer;
             return origPostMessage.apply(worker, callArgs);
           }
           if (isPthreadLoadMessage(msg)) {
             if (entry.state === 'spawned') {
+              const callArgs =
+                argCount === 1
+                  ? [msg]
+                  : argCount === 2
+                    ? [msg, transfer]
+                    : Array.prototype.slice.call(arguments);
               // W351 / W371 / #2391 (#1077): Share compiled WebAssembly.Module objects across ALL 48+
               // pthreads (even if Emscripten passes an empty `sharedModules: []`) and NEVER carry,
               // clone, or transfer raw wire-byte ArrayBuffers alongside compiled modules in CMD_LOAD.
               if (msg && typeof msg === 'object') {
                 // Scrub raw wire bytes FIRST (and capture stripped ArrayBuffers for transferList pruning)
                 // while preserving all compiled WebAssembly.Module handles.
-                const preStripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
-                if (callArgs.length >= 2 && preStripRes.transferList !== callArgs[1]) {
-                  callArgs[1] = preStripRes.transferList;
+                if (hasPotentialPthreadWireBytes(msg)) {
+                  const preStripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
+                  if (callArgs.length >= 2 && preStripRes.transferList !== callArgs[1]) {
+                    callArgs[1] = preStripRes.transferList;
+                  }
                 }
-                const mergedModules = [];
-                const mergedNames = [];
-                const seenModules = new Set();
-                if (msg.sharedModules) {
+                const shared = getSharedModules ? getSharedModules() : null;
+                const hasIncomingShared =
+                  (Array.isArray(msg.sharedModules) && msg.sharedModules.length > 0) ||
+                  Boolean(msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') ||
+                  (Array.isArray(shared) && shared.length > 0);
+                if (hasIncomingShared) {
+                  const mergedModules = [];
+                  const mergedNames = [];
+                  const seenModules = new Set();
+                  let hasNonEmptyName = false;
                   if (Array.isArray(msg.sharedModules)) {
+                    const msgNames = Array.isArray(msg.__playgta6_shared_module_names)
+                      ? msg.__playgta6_shared_module_names
+                      : null;
                     for (let i = 0; i < msg.sharedModules.length; i += 1) {
                       const rawEntry = msg.sharedModules[i];
                       const m = isCompiledWasmModule(rawEntry)
@@ -7771,79 +7908,81 @@
                         seenModules.add(m);
                         mergedModules.push(m);
                         const existingName =
-                          Array.isArray(msg.__playgta6_shared_module_names) &&
-                          typeof msg.__playgta6_shared_module_names[i] === 'string'
-                            ? msg.__playgta6_shared_module_names[i]
+                          msgNames && typeof msgNames[i] === 'string'
+                            ? msgNames[i]
                             : rawEntry && typeof rawEntry === 'object' && typeof rawEntry.name === 'string'
                               ? rawEntry.name
                               : '';
+                        if (existingName.length > 0) hasNonEmptyName = true;
                         mergedNames.push(existingName);
                       }
                     }
                   }
-                }
-                if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
-                  if (msg.sharedModulesByName instanceof Map) {
-                    msg.sharedModulesByName.forEach((rawEntry, key) => {
-                      const m = isCompiledWasmModule(rawEntry)
-                        ? rawEntry
-                        : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
-                          ? rawEntry.module
-                          : null;
-                      if (m && !seenModules.has(m)) {
-                        seenModules.add(m);
-                        mergedModules.push(m);
-                        mergedNames.push(String(key));
-                      }
-                    });
-                  } else {
-                    const keys = Object.keys(msg.sharedModulesByName);
-                    for (let i = 0; i < keys.length; i += 1) {
-                      const rawEntry = msg.sharedModulesByName[keys[i]];
-                      const m = isCompiledWasmModule(rawEntry)
-                        ? rawEntry
-                        : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
-                          ? rawEntry.module
-                          : null;
-                      if (m && !seenModules.has(m)) {
-                        seenModules.add(m);
-                        mergedModules.push(m);
-                        mergedNames.push(keys[i]);
+                  if (msg.sharedModulesByName && typeof msg.sharedModulesByName === 'object') {
+                    if (msg.sharedModulesByName instanceof Map) {
+                      msg.sharedModulesByName.forEach((rawEntry, key) => {
+                        const m = isCompiledWasmModule(rawEntry)
+                          ? rawEntry
+                          : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
+                            ? rawEntry.module
+                            : null;
+                        if (m && !seenModules.has(m)) {
+                          seenModules.add(m);
+                          mergedModules.push(m);
+                          const nameStr = String(key);
+                          if (nameStr.length > 0) hasNonEmptyName = true;
+                          mergedNames.push(nameStr);
+                        }
+                      });
+                    } else {
+                      for (const key in msg.sharedModulesByName) {
+                        if (!Object.prototype.hasOwnProperty.call(msg.sharedModulesByName, key)) {
+                          continue;
+                        }
+                        const rawEntry = msg.sharedModulesByName[key];
+                        const m = isCompiledWasmModule(rawEntry)
+                          ? rawEntry
+                          : rawEntry && typeof rawEntry === 'object' && isCompiledWasmModule(rawEntry.module)
+                            ? rawEntry.module
+                            : null;
+                        if (m && !seenModules.has(m)) {
+                          seenModules.add(m);
+                          mergedModules.push(m);
+                          if (key.length > 0) hasNonEmptyName = true;
+                          mergedNames.push(key);
+                        }
                       }
                     }
                   }
-                }
-                if (getSharedModules) {
-                  const shared = getSharedModules();
-                  const sharedNames = getSharedModuleNames ? getSharedModuleNames() : null;
                   if (Array.isArray(shared) && shared.length > 0) {
+                    const sharedNames = getSharedModuleNames ? getSharedModuleNames() : null;
+                    const hasNamesArr = Array.isArray(sharedNames);
                     for (let i = 0; i < shared.length; i += 1) {
                       const m = shared[i];
                       if (isCompiledWasmModule(m) && !seenModules.has(m)) {
                         seenModules.add(m);
                         mergedModules.push(m);
                         const name =
-                          Array.isArray(sharedNames) && typeof sharedNames[i] === 'string'
-                            ? sharedNames[i]
-                            : '';
+                          hasNamesArr && typeof sharedNames[i] === 'string' ? sharedNames[i] : '';
+                        if (name.length > 0) hasNonEmptyName = true;
                         mergedNames.push(name);
                       }
                     }
                   }
-                }
-                if (mergedModules.length > 0) {
-                  msg.sharedModules = mergedModules;
-                  if (mergedNames.some((n) => n.length > 0)) {
-                    msg.__playgta6_shared_module_names = mergedNames;
-                  }
-                  pthreadSharedModulesDelivered += mergedModules.length;
-                  recordSharedModulesDeliveredToPthreads(mergedModules.length);
-                }
-                // Run a second pass if mergedModules just populated sharedModules alongside a stray wasmBinary.
-                if (msg.wasmBinary) {
-                  const postStripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
-                  if (callArgs.length >= 2 && postStripRes.transferList !== callArgs[1]) {
-                    callArgs[1] = postStripRes.transferList;
+                  if (mergedModules.length > 0) {
+                    msg.sharedModules = mergedModules;
+                    if (hasNonEmptyName) {
+                      msg.__playgta6_shared_module_names = mergedNames;
+                    }
+                    pthreadSharedModulesDelivered += mergedModules.length;
+                    recordSharedModulesDeliveredToPthreads(mergedModules.length);
+                    // Run a second pass if mergedModules just populated sharedModules alongside a stray wasmBinary.
+                    if (msg.wasmBinary) {
+                      const postStripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
+                      if (callArgs.length >= 2 && postStripRes.transferList !== callArgs[1]) {
+                        callArgs[1] = postStripRes.transferList;
+                      }
+                    }
                   }
                 }
               }
@@ -7859,34 +7998,41 @@
             entry.state === 'loading' ||
             isPthreadPostLoadMessage(msg)
           ) {
-            if (msg && typeof msg === 'object') {
+            const callArgs =
+              argCount === 1
+                ? [msg]
+                : argCount === 2
+                  ? [msg, transfer]
+                  : Array.prototype.slice.call(arguments);
+            if (msg && typeof msg === 'object' && hasPotentialPthreadWireBytes(msg)) {
               const stripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
               if (callArgs.length >= 2 && stripRes.transferList !== callArgs[1]) {
                 callArgs[1] = stripRes.transferList;
               }
             }
-            entry.pendingMessages.push(callArgs);
+            if (entry.pendingMessages === null) {
+              entry.pendingMessages = [callArgs];
+            } else {
+              entry.pendingMessages.push(callArgs);
+            }
             return undefined;
           }
-          if (msg && typeof msg === 'object') {
-            const stripRes = stripWireBytesFromPthreadMessage(msg, callArgs[1]);
-            if (callArgs.length >= 2 && stripRes.transferList !== callArgs[1]) {
-              callArgs[1] = stripRes.transferList;
+          let nextTransfer = transfer;
+          if (msg && typeof msg === 'object' && hasPotentialPthreadWireBytes(msg)) {
+            const stripRes = stripWireBytesFromPthreadMessage(msg, transfer);
+            if (argCount >= 2 && stripRes.transferList !== transfer) {
+              nextTransfer = stripRes.transferList;
             }
           }
+          if (argCount <= 1) return origPostMessage.call(worker, msg);
+          if (argCount === 2) return origPostMessage.call(worker, msg, nextTransfer);
+          const callArgs = Array.prototype.slice.call(arguments);
+          callArgs[1] = nextTransfer;
           return origPostMessage.apply(worker, callArgs);
         };
         try {
           worker.postMessage = wrappedPostMessage;
-          entry.cleanupHooks.push(() => {
-            if (worker.postMessage === wrappedPostMessage) {
-              if (hasOwnPostMessage) {
-                worker.postMessage = origPostMessage;
-              } else {
-                delete worker.postMessage;
-              }
-            }
-          });
+          entry.wrappedPostMessage = wrappedPostMessage;
         } catch {
           // Ignore if worker.postMessage is non-writable.
         }
@@ -7899,15 +8045,7 @@
         };
         try {
           worker.terminate = wrappedTerminate;
-          entry.cleanupHooks.push(() => {
-            if (worker.terminate === wrappedTerminate) {
-              if (hasOwnTerminate) {
-                worker.terminate = origTerminate;
-              } else {
-                delete worker.terminate;
-              }
-            }
-          });
+          entry.wrappedTerminate = wrappedTerminate;
         } catch {
           // Ignore if worker.terminate is non-writable.
         }
@@ -7915,6 +8053,26 @@
 
       emitTelemetry();
       return worker;
+    }
+
+    function destroy() {
+      const entries = Array.from(trackedWorkers.values());
+      for (let i = 0; i < entries.length; i += 1) {
+        cleanupEntry(entries[i], 'terminated', true);
+      }
+      trackedWorkers.clear();
+      loadQueue.length = 0;
+      queueHead = 0;
+      queuedCount = 0;
+      activeLoads = 0;
+      unloadedActiveCount = 0;
+      temporaryStagingMaps.clear();
+      activeTxPorts.forEach((port) => {
+        closeMessagePort(port);
+      });
+      activeTxPorts.clear();
+      pthreadActiveTxPorts = 0;
+      emitTelemetry();
     }
 
     return {
@@ -7976,6 +8134,7 @@
         }
       },
       releasePreloadedWireBytes,
+      destroy,
     };
   }
 
@@ -7998,21 +8157,22 @@
 
     const WrappedWorker = new Proxy(OriginalWorker, {
       construct(target, args, newTarget) {
-        const nextArgs = Array.prototype.slice.call(args);
-        const workerOpts = nextArgs.length >= 2 ? nextArgs[1] : undefined;
+        const workerOpts = args.length >= 2 ? args[1] : undefined;
         const isEmPthread = Boolean(
           workerOpts &&
             typeof workerOpts === 'object' &&
             isEmscriptenPthreadWorkerName(workerOpts.name),
         );
+        let constructArgs = args;
         if (isEmPthread) {
           const redirectHref = getRedirectHref();
           if (typeof redirectHref === 'string' && redirectHref.length > 0) {
-            nextArgs[0] = redirectHref;
+            constructArgs = Array.prototype.slice.call(args);
+            constructArgs[0] = redirectHref;
           }
         }
         const targetNew = newTarget === WrappedWorker ? target : newTarget;
-        const instance = Reflect.construct(target, nextArgs, targetNew);
+        const instance = Reflect.construct(target, constructArgs, targetNew);
         if (isEmPthread && instance) {
           coordinator.registerWorker(instance, { name: workerOpts.name });
         }

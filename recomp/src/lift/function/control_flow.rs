@@ -11,7 +11,7 @@ use crate::lift::{HELPER_INDIRECT_CALL, LiftError, function_symbol};
 use super::flag_liveness::{ALL_FLAGS, ALL_STATE};
 use super::{
     FLAGS, FunctionLifter, InsnError, R, RSP, block_label, exit_label, flag_liveness, imm,
-    unsupported,
+    integer, memory_access, unsupported,
 };
 
 impl FunctionLifter<'_> {
@@ -139,6 +139,10 @@ impl FunctionLifter<'_> {
             let pre_known_flags = self.known.flags.clone();
             let pre_known_xmms = self.known.xmms.clone();
             let pre_known_ymmhs = self.known.ymmhs.clone();
+            let pre_fs_base = self.known.fs_base.clone();
+            let pre_gs_base = self.known.gs_base.clone();
+            let pre_sign_ext_rdx = self.known.sign_ext_rdx.clone();
+            let pre_ymmh_zeroed = self.ymmh_zeroed;
             let pre_entry_facts = self.block_entry_facts;
             self.guest_call(&format!(
                 "call void @{}(ptr %state)",
@@ -165,6 +169,18 @@ impl FunctionLifter<'_> {
                 if self.flags[f] && written_flags & (1 << f) == 0 {
                     self.known.flags[f] = pre_known_flags[f].clone();
                 }
+            }
+            if in_state != ALL_STATE {
+                // Pure modelled callees never modify segment bases (`fs_base`/`gs_base`) and
+                // preserve unread zeroed `%state.ymmhN` slots they do not touch.
+                self.known.fs_base = pre_fs_base;
+                self.known.gs_base = pre_gs_base;
+                let rax_rdx_mask = (1u64 << integer::RAX) | (1u64 << integer::RDX);
+                if in_state & rax_rdx_mask == 0 {
+                    self.known.sign_ext_rdx = pre_sign_ext_rdx;
+                }
+                let written_ymmh = ((in_state >> flag_liveness::YMMH_STATE_SHIFT) & 0xFFFF) as u16;
+                self.ymmh_zeroed = pre_ymmh_zeroed & !written_ymmh;
             }
         } else {
             // The target is read before the return address is pushed (`call [rsp+8]`).
@@ -223,18 +239,36 @@ impl FunctionLifter<'_> {
         cases.sort_unstable();
         cases.dedup();
         if !cases.is_empty() {
+            // Validate every intra-function case target even if we fold a constant target below.
+            for &(case, is_exit) in &cases {
+                if !is_exit && !self.func.blocks.contains_key(&case) {
+                    return Err(InsnError::Cfg(LiftError::UnknownSuccessor {
+                        block: block.start,
+                        target: case,
+                    }));
+                }
+            }
+            // If the computed jump target is a lift-time constant matching a known case, fold
+            // directly to an unconditional branch with zero `switch`, `%dispatch`, or `sync_out`.
+            if let Some(const_va) = memory_access::const_addr(&target)
+                && let Some(&(_, is_exit)) = cases.iter().find(|&&(case, _)| case == const_va)
+            {
+                let label = if is_exit {
+                    self.exits.push(const_va);
+                    exit_label(const_va)
+                } else {
+                    self.edge_known.push((const_va, self.known.clone()));
+                    block_label(const_va)
+                };
+                self.emit(&format!("br label %{label}"));
+                return Ok(());
+            }
             let mut arms = String::new();
             for (case, is_exit) in cases {
                 if is_exit {
                     self.exits.push(case);
                     let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), exit_label(case));
                     continue;
-                }
-                if !self.func.blocks.contains_key(&case) {
-                    return Err(InsnError::Cfg(LiftError::UnknownSuccessor {
-                        block: block.start,
-                        target: case,
-                    }));
                 }
                 let _ = write!(arms, " i64 {}, label %{}", imm(case, 64), block_label(case));
                 self.edge_known.push((case, self.known.clone()));
@@ -251,17 +285,60 @@ impl FunctionLifter<'_> {
         Ok(())
     }
 
+    /// Validates that `edge` refers to a valid static successor without mutating `exits` or
+    /// `edge_known` (used for the unreachable arm of a constant-folded conditional branch).
+    fn validate_dead_successor(&self, block: &cfg::BasicBlock, edge: Option<&Edge>) -> R<()> {
+        let Some(edge) = edge else {
+            return unsupported("block has no successor edge");
+        };
+        if matches!(*edge, Edge::TailCall(_)) {
+            return Ok(());
+        }
+        match edge.intra_target() {
+            Some(target) if self.func.blocks.contains_key(&target) => Ok(()),
+            Some(target) => Err(InsnError::Cfg(LiftError::UnknownSuccessor {
+                block: block.start,
+                target,
+            })),
+            None => unsupported(format!(
+                "successor edge '{}' has no static target",
+                edge.kind_str()
+            )),
+        }
+    }
+
     /// `jcc`: the condition comes from the instruction, the targets from the `[taken, not taken]`
     /// successor edges (either may be a tail call into another function).
     fn branch(&mut self, block: &cfg::BasicBlock, ins: &Instruction) -> R<()> {
+        let first = block.successors.first();
+        let second = block.successors.get(1);
+        // Side-effect-free `jcc` where taken and fallthrough target the same edge collapses to a
+        // single unconditional branch without evaluating flags.
+        if ins.is_jcc_short_or_near() && first.is_some() && first == second {
+            let target = self.successor(block, first)?;
+            self.emit(&format!("br label %{target}"));
+            return Ok(());
+        }
         let c = if ins.is_jcc_short_or_near() {
             self.condition(ins.condition_code())?
         } else {
             // `loop*` / `jrcxz` / `jecxz` (anything else is reported as unsupported).
             self.counter_branch_condition(ins)?
         };
-        let taken = self.successor(block, block.successors.first())?;
-        let not_taken = self.successor(block, block.successors.get(1))?;
+        if c == "true" {
+            self.validate_dead_successor(block, second)?;
+            let taken = self.successor(block, first)?;
+            self.emit(&format!("br label %{taken}"));
+            return Ok(());
+        }
+        if c == "false" {
+            self.validate_dead_successor(block, first)?;
+            let not_taken = self.successor(block, second)?;
+            self.emit(&format!("br label %{not_taken}"));
+            return Ok(());
+        }
+        let taken = self.successor(block, first)?;
+        let not_taken = self.successor(block, second)?;
         self.emit(&format!("br i1 {c}, label %{taken}, label %{not_taken}"));
         Ok(())
     }

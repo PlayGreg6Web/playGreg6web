@@ -10,6 +10,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "abi/playgta6_abi.h"
 #include "os/crt_guest.h"
@@ -359,6 +360,51 @@ void test_ucrt_ext() {
     CHECK(pg6_crt_wchdir(w_root) == 0);
     CHECK(pg6_crt_fsopen("C:\\forbidden.txt", "wb", 0x40) == nullptr);
     CHECK(*pg6_crt_errno() == PG6_CRT_EACCES);
+
+    // Zero-alloc fast-path & overflow edge cases for ucrt_ext (constexpr ctype, wcstoul,
+    // wcsftime_lc, strncnt, rand_s).
+    const uint16_t* pctype = pg6_crt_pctype_func();
+    CHECK(pctype[-1] == 0);
+    CHECK((pctype['A'] & PG6_CRT_CT_UPPER) != 0 && (pctype['9'] & PG6_CRT_CT_DIGIT) != 0);
+    CHECK((pctype[' '] & PG6_CRT_CT_SPACE) != 0 && (pctype['!'] & PG6_CRT_CT_PUNCT) != 0);
+
+    // Long wcstoul (>128 chars) exercises heap fallback with exact end pointer.
+    std::vector<uint16_t> long_num(150, ' ');
+    long_num.push_back('1');
+    long_num.push_back('2');
+    long_num.push_back('3');
+    long_num.push_back('4');
+    long_num.push_back('!');
+    long_num.push_back(0);
+    uint16_t* long_end = nullptr;
+    CHECK(pg6_crt_wcstoul(long_num.data(), &long_end, 10) == 1234u && long_end == long_num.data() + 154);
+
+    // Long wcsftime_lc (>256 units) exercises overflow buffer AND EINVAL > ERANGE precedence.
+    std::vector<uint16_t> long_fmt(280, 'x');
+    long_fmt.push_back('%');
+    long_fmt.push_back('Y');
+    long_fmt.push_back(0);
+    std::vector<uint16_t> long_out(300, 0);
+    CHECK(pg6_crt_wcsftime_lc(long_out.data(), long_out.size(), long_fmt.data(), &tm, nullptr) == 284);
+    CHECK(long_out[0] == 'x' && long_out[280] == '2' && long_out[283] == '4' && long_out[284] == 0);
+    // Invalid specifier after exceeding caller buffer still returns EINVAL (not ERANGE).
+    std::vector<uint16_t> bad_fmt(16, 'a');
+    bad_fmt.push_back('%');
+    bad_fmt.push_back(0x20AC);
+    bad_fmt.push_back(0);
+    uint16_t tiny_out[4] = {1, 2, 3, 4};
+    *pg6_crt_errno() = 0;
+    CHECK(pg6_crt_wcsftime_lc(tiny_out, 4, bad_fmt.data(), &tm, nullptr) == 0);
+    CHECK(*pg6_crt_errno() == PG6_CRT_EINVAL && tiny_out[0] == 0);
+
+    CHECK(pg6_crt_strncnt("", 10) == 0);
+    CHECK(pg6_crt_strncnt("abc", 10) == 3);
+    CHECK(pg6_crt_strncnt("abcdef", 3) == 3);
+    CHECK(pg6_crt_strncnt(nullptr, 5) == 0);
+
+    uint32_t r1 = 0, r2 = 0;
+    CHECK(pg6_crt_rand_s(&r1) == 0 && pg6_crt_rand_s(&r2) == 0 && r1 != r2);
+
     pg6_crt_reset_runtime_state();
 }
 

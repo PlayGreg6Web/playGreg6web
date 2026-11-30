@@ -471,5 +471,45 @@ class TestBackwardsCompatibleCliBehavior(unittest.TestCase):
             self.assertIn("Effective Boot Coverage: 2/4 (50.00%)", proc_fail.stdout)
 
 
+class TestOptimizedScannerEdgeCases(unittest.TestCase):
+    def test_strip_c_comments_preserves_strings_escapes_and_block_newlines(self) -> None:
+        src = (
+            'const char* url = "http://example.com/*not a comment*/ \\"quoted\\""; // trailing\n'
+            "char slash = '/'; /* block\nline2\nline3 */ int x = 1;\n"
+            "/* unterminated\ncomment"
+        )
+        stripped = cic._strip_c_comments(src)
+        self.assertIn('"http://example.com/*not a comment*/ \\"quoted\\""', stripped)
+        self.assertIn("char slash = '/';", stripped)
+        self.assertIn("int x = 1;", stripped)
+        self.assertNotIn("trailing", stripped)
+        self.assertNotIn("line2", stripped)
+        self.assertNotIn("unterminated", stripped)
+        # Exact newline count preserved
+        self.assertEqual(stripped.count("\n"), src.count("\n"))
+
+    def test_unquote_c_string_and_const_map_variants(self) -> None:
+        self.assertEqual(cic._unquote_c_string('"kernel32.dll"'), "kernel32.dll")
+        self.assertEqual(cic._unquote_c_string('"api-ms-" "win-core-l1.dll"'), "api-ms-win-core-l1.dll")
+        self.assertEqual(cic._unquote_c_string(r'"a\\b\"c"'), 'a\\b"c')
+        self.assertIsNone(cic._unquote_c_string("kDllIdentifier"))
+        self.assertIsNone(cic._unquote_c_string('"foo" + bar'))
+
+        cpp = (
+            '#define MOD_K32 "kernel32.dll"\n'
+            'constexpr const char* kUcrt = "ucrtbase.dll";\n'
+            'static const char kArr[] = "ws2_32.dll";\n'
+            'constexpr std::string_view kSv = "ntdll.dll";\n'
+            'string_view kPlainSv = "user32.dll";\n'
+        )
+        cmap = cic._build_file_const_map(cpp)
+        self.assertEqual(cmap["MOD_K32"], "kernel32.dll")
+        self.assertEqual(cmap["K32"], "kernel32.dll")
+        self.assertEqual(cmap["kUcrt"], "ucrtbase.dll")
+        self.assertEqual(cmap["kArr"], "ws2_32.dll")
+        self.assertEqual(cmap["kSv"], "ntdll.dll")
+        self.assertEqual(cmap["kPlainSv"], "user32.dll")
+
+
 if __name__ == "__main__":
     unittest.main()
