@@ -113,6 +113,17 @@ inline void* host_or_trap(uint64_t va) {
 // host - __playgta6_guest_base. nullptr stays 0.
 uint64_t guest_address(const void* host);
 
+// Monotonic generation bumped on every window slot map/unmap/remap/reset, so thread-local host
+// pointer caches can stay lock-free on the uncontended fast path while invalidating immediately
+// whenever any window slot changes backing frame.
+uint64_t mapping_generation();
+
+// If `host` points into a currently-mapped window slot, writes its window guest VA to `*va_out`
+// (and, if non-null, the exact mapping_generation() observed under the window table lock to
+// `*mapping_gen_out`) and returns true. Returns false for non-window host pointers (flat arena,
+// host stack/heap, bounce copies) or when the window is disabled.
+bool window_guest_address(const void* host, uint64_t* va_out, uint64_t* mapping_gen_out = nullptr);
+
 // Host pointer for [va, va + len) when the range is host-contiguous (outside the window, or every
 // window slot it touches mapped onto adjacent host pages), else nullptr.
 void* contiguous(uint64_t va, size_t len);
@@ -169,8 +180,59 @@ public:
 private:
     uint64_t id_ = 0;
 };
+
+// Temporarily suspends all active WritePins owned by the current thread for the duration of a
+// blocking wait (e.g. contended EnterCriticalSection, AcquireSRWLock*, SleepConditionVariable*,
+// WaitFor*, InitOnce*, Sleep) so concurrent XMemMapPhysicalPages run relocations never deadlock
+// waiting on a sleeping thread. On destruction, waits for any in-flight overlapping relocation to
+// publish its new window slots before restoring the thread's pins. Zero heap allocations for up
+// to 4 concurrent pins per thread.
+class ScopedSuspendWritePins {
+public:
+    ScopedSuspendWritePins();
+    ScopedSuspendWritePins(const ScopedSuspendWritePins&) = delete;
+    ScopedSuspendWritePins& operator=(const ScopedSuspendWritePins&) = delete;
+    ~ScopedSuspendWritePins();
+
+private:
+    static constexpr size_t kInlineCap = 4;
+    uint64_t inline_ids_[kInlineCap] = {};
+    size_t inline_count_ = 0;
+    std::vector<uint64_t> extra_ids_;
+};
+
+// Scoped relocation fence held by XMem run relocation while copying live window frames and
+// atomically publishing their new slot mappings. `try_begin` fails (without installing a fence)
+// if another thread holds an active overlapping WritePin; while held, new or restored WritePins
+// on overlapping slots wait until the relocation finishes publishing.
+class RelocationScope {
+public:
+    RelocationScope() = default;
+    RelocationScope(const RelocationScope&) = delete;
+    RelocationScope& operator=(const RelocationScope&) = delete;
+    RelocationScope(RelocationScope&& other) noexcept;
+    RelocationScope& operator=(RelocationScope&& other) noexcept;
+    ~RelocationScope();
+
+    bool try_begin(uint64_t first_va, uint64_t last_va_inclusive);
+    void end();
+
+private:
+    uint64_t id_ = 0;
+};
+
 bool has_other_thread_write_pin(uint64_t first_va, uint64_t last_va_inclusive);
 void wait_other_thread_write_pins(uint64_t first_va, uint64_t last_va_inclusive);
+
+struct PinDiagnostics {
+    uint32_t active_write_pins = 0;
+    uint32_t suspended_write_pins = 0;
+    uint32_t pin_waiters = 0;
+    uint64_t pin_wait_count = 0;
+    double max_pin_wait_ms = 0.0;
+    double current_max_pin_wait_ms = 0.0;
+};
+PinDiagnostics pin_diagnostics();
 
 // Verification (tests, and real-program runs): a reader that uses the marks also compares the
 // unmarked slots and reports changes found there (note_verify_miss): a miss is a writer that did

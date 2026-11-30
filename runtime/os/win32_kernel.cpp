@@ -1565,15 +1565,33 @@ bool TlsSetValue(uint32_t tls_index, void* value) {
 
 namespace {
 
-// Host locks of SRWLOCKs, keyed by the guest lock's address (see Pg6SrwLock). A zeroed SRWLOCK is
+constexpr uint64_t kWindowSyncKeyBit = uint64_t{1} << 63;
+
+// Canonical lock key: stable guest window VA (tagged with bit 63) when `host` points into a
+// mapped guest_window slot so XMem run relocations preserve lock identity, else raw host pointer.
+uint64_t canonical_sync_key(const void* host, uint64_t* window_va_out, uint64_t* window_gen_out) {
+    uint64_t va = 0;
+    if (guest_window::window_guest_address(host, &va, window_gen_out)) {
+        if (window_va_out != nullptr) {
+            *window_va_out = va;
+        }
+        return va | kWindowSyncKeyBit;
+    }
+    if (window_va_out != nullptr) {
+        *window_va_out = 0;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
+}
+
+// Host locks of SRWLOCKs, keyed by canonical guest address (see Pg6SrwLock). A zeroed SRWLOCK is
 // unlocked, so a lock appears on first use; entries are never removed (SRWLOCK has no delete, and
 // memory reused for a new lock while unlocked keeps a valid unlocked entry).
 struct alignas(64) SrwShard {
     std::mutex mutex;
-    std::unordered_map<uintptr_t, std::unique_ptr<playgta6::os::SrwLock>> locks;
+    std::unordered_map<uint64_t, std::unique_ptr<playgta6::os::SrwLock>> locks;
 };
 
-playgta6::os::SrwLock& srw_lock_for_slow(uintptr_t key) {
+playgta6::os::SrwLock& srw_lock_for_slow(uint64_t key) {
     static SrwShard shards[64];
     SrwShard& shard = shards[(key >> 3) % 64];
     std::lock_guard<std::mutex> guard(shard.mutex);
@@ -1585,21 +1603,28 @@ playgta6::os::SrwLock& srw_lock_for_slow(uintptr_t key) {
 }
 
 // Uncontended fast path: entries are never removed, so a per-thread direct-mapped cache of
-// address -> host lock stays valid forever and skips the shard mutex + hash lookup per call.
+// (host pointer, window mapping generation) -> host lock skips the shard mutex + hash lookup per
+// call while invalidating immediately on any guest_window relocation.
 struct SrwCacheSlot {
-    uintptr_t key = 0;
+    const void* host = nullptr;
+    uint64_t window_gen = 0;
     playgta6::os::SrwLock* lock = nullptr;
 };
 constexpr size_t kSrwCacheSlots = 64;
 
 playgta6::os::SrwLock& srw_lock_for(const SrwLock* srw_lock) {
     thread_local SrwCacheSlot cache[kSrwCacheSlots];
-    const uintptr_t key = reinterpret_cast<uintptr_t>(srw_lock);
-    SrwCacheSlot& slot = cache[(key >> 3) % kSrwCacheSlots];
-    if (slot.key != key) {
-        slot.lock = &srw_lock_for_slow(key);
-        slot.key = key;
+    const uint64_t wgen = guest_window::mapping_generation();
+    const uintptr_t h = reinterpret_cast<uintptr_t>(srw_lock);
+    SrwCacheSlot& slot = cache[(h >> 3) % kSrwCacheSlots];
+    if (slot.host == srw_lock && slot.window_gen == wgen) {
+        return *slot.lock;
     }
+    uint64_t resolved_gen = wgen;
+    const uint64_t key = canonical_sync_key(srw_lock, nullptr, &resolved_gen);
+    slot.lock = &srw_lock_for_slow(key);
+    slot.host = srw_lock;
+    slot.window_gen = resolved_gen;
     return *slot.lock;
 }
 
@@ -1612,9 +1637,15 @@ void InitializeSRWLock(SrwLock* srw_lock) {
 }
 
 void AcquireSRWLockExclusive(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_exclusive();
+    if (srw_lock == nullptr) {
+        return;
     }
+    playgta6::os::SrwLock& lock = srw_lock_for(srw_lock);
+    if (lock.try_lock_exclusive()) {
+        return;
+    }
+    const guest_window::ScopedSuspendWritePins suspend_pins;
+    lock.lock_exclusive();
 }
 
 void ReleaseSRWLockExclusive(SrwLock* srw_lock) {
@@ -1624,9 +1655,15 @@ void ReleaseSRWLockExclusive(SrwLock* srw_lock) {
 }
 
 void AcquireSRWLockShared(SrwLock* srw_lock) {
-    if (srw_lock != nullptr) {
-        srw_lock_for(srw_lock).lock_shared();
+    if (srw_lock == nullptr) {
+        return;
     }
+    playgta6::os::SrwLock& lock = srw_lock_for(srw_lock);
+    if (lock.try_lock_shared()) {
+        return;
+    }
+    const guest_window::ScopedSuspendWritePins suspend_pins;
+    lock.lock_shared();
 }
 
 void ReleaseSRWLockShared(SrwLock* srw_lock) {
@@ -1655,18 +1692,17 @@ bool TryAcquireSRWLockShared(SrwLock* srw_lock) {
 
 namespace {
 
-// Locks of critical sections, keyed by the section's address (see Pg6CriticalSection). Sharded so
-// unrelated sections do not contend on one table lock.
+// Locks of critical sections, keyed by canonical guest address (see Pg6CriticalSection). Sharded
+// so unrelated sections do not contend on one table lock.
 struct alignas(64) CriticalSectionShard {
     std::mutex mutex;
-    std::unordered_map<const void*, std::shared_ptr<std::recursive_mutex>> locks;
+    std::unordered_map<uint64_t, std::shared_ptr<std::recursive_mutex>> locks;
 };
 
 constexpr size_t kCriticalSectionShards = 64;
 
-CriticalSectionShard& critical_section_shard(const void* address) {
+CriticalSectionShard& critical_section_shard(uint64_t key) {
     static CriticalSectionShard shards[kCriticalSectionShards];
-    const auto key = reinterpret_cast<uintptr_t>(address);
     return shards[(key >> 4) % kCriticalSectionShards];
 }
 
@@ -1676,10 +1712,10 @@ std::atomic<uint64_t> g_critical_section_generation{1};
 
 // The section's lock; created when missing and `create` (a zero-initialized section entered
 // without an Initialize call behaves like an initialized one).
-std::recursive_mutex* critical_section_lock_slow(const CriticalSection* cs, bool create) {
-    CriticalSectionShard& shard = critical_section_shard(cs);
+std::recursive_mutex* critical_section_lock_slow(uint64_t key, bool create) {
+    CriticalSectionShard& shard = critical_section_shard(key);
     std::lock_guard<std::mutex> guard(shard.mutex);
-    auto it = shard.locks.find(cs);
+    auto it = shard.locks.find(key);
     if (it != shard.locks.end()) {
         return it->second.get();
     }
@@ -1688,33 +1724,48 @@ std::recursive_mutex* critical_section_lock_slow(const CriticalSection* cs, bool
     }
     auto lock = std::make_shared<std::recursive_mutex>();
     std::recursive_mutex* raw = lock.get();
-    shard.locks.emplace(cs, std::move(lock));
+    shard.locks.emplace(key, std::move(lock));
     return raw;
 }
 
 // Uncontended fast path: a per-thread direct-mapped cache of section -> host lock, valid while
-// the global generation is unchanged. Skips the shard mutex, the hash lookup and two atomic
-// shared_ptr refcount updates on every Enter/Leave. (Deleting a section another thread is still
-// using is undefined in Win32 too, so a raw pointer is as safe as the old temporary reference.)
+// both the critical-section generation and guest_window mapping generation are unchanged. Skips
+// the shard mutex, hash lookup and atomic refcount updates on every Enter/Leave.
 struct CriticalSectionCacheSlot {
-    const void* key = nullptr;
+    const void* host = nullptr;
     uint64_t generation = 0;
+    uint64_t window_gen = 0;
+    uint64_t window_va = 0;
     std::recursive_mutex* lock = nullptr;
 };
 constexpr size_t kCriticalSectionCacheSlots = 64;
 
-std::recursive_mutex* critical_section_lock(const CriticalSection* cs, bool create) {
+std::recursive_mutex* critical_section_lock(const CriticalSection* cs,
+                                            bool create,
+                                            uint64_t* window_va_out = nullptr) {
     thread_local CriticalSectionCacheSlot cache[kCriticalSectionCacheSlots];
     const uint64_t generation = g_critical_section_generation.load(std::memory_order_acquire);
+    const uint64_t wgen = guest_window::mapping_generation();
     CriticalSectionCacheSlot& slot =
         cache[(reinterpret_cast<uintptr_t>(cs) >> 4) % kCriticalSectionCacheSlots];
-    if (slot.key == cs && slot.generation == generation) {
+    if (slot.host == cs && slot.generation == generation && slot.window_gen == wgen) {
+        if (window_va_out != nullptr) {
+            *window_va_out = slot.window_va;
+        }
         return slot.lock;
     }
-    std::recursive_mutex* lock = critical_section_lock_slow(cs, create);
+    uint64_t window_va = 0;
+    uint64_t resolved_gen = wgen;
+    const uint64_t key = canonical_sync_key(cs, &window_va, &resolved_gen);
+    if (window_va_out != nullptr) {
+        *window_va_out = window_va;
+    }
+    std::recursive_mutex* lock = critical_section_lock_slow(key, create);
     if (lock != nullptr) {
-        slot.key = cs;
+        slot.host = cs;
         slot.generation = generation;
+        slot.window_gen = resolved_gen;
+        slot.window_va = window_va;
         slot.lock = lock;
     }
     return lock;
@@ -1747,9 +1798,10 @@ void InitializeCriticalSectionWithSpinCount(CriticalSection* critical_section, u
     // Construct in place: never read what the guest storage held before (uninitialized memory,
     // or a section that was deleted and is now initialized again).
     *critical_section = CriticalSection{~uint64_t{0}, -1, 0, 0, 0, spin_count};
-    CriticalSectionShard& shard = critical_section_shard(critical_section);
+    const uint64_t key = canonical_sync_key(critical_section, nullptr, nullptr);
+    CriticalSectionShard& shard = critical_section_shard(key);
     std::lock_guard<std::mutex> guard(shard.mutex);
-    auto& entry = shard.locks[critical_section];
+    auto& entry = shard.locks[key];
     if (entry) {
         g_critical_section_generation.fetch_add(1, std::memory_order_acq_rel);
     }
@@ -1764,9 +1816,10 @@ void DeleteCriticalSection(CriticalSection* critical_section) {
     if (critical_section == nullptr) {
         return;
     }
-    CriticalSectionShard& shard = critical_section_shard(critical_section);
+    const uint64_t key = canonical_sync_key(critical_section, nullptr, nullptr);
+    CriticalSectionShard& shard = critical_section_shard(key);
     std::lock_guard<std::mutex> guard(shard.mutex);
-    if (shard.locks.erase(critical_section) != 0) {
+    if (shard.locks.erase(key) != 0) {
         g_critical_section_generation.fetch_add(1, std::memory_order_acq_rel);
     }
 }
@@ -1776,21 +1829,52 @@ void EnterCriticalSection(CriticalSection* critical_section) {
         SetLastError(ERROR_INVALID_HANDLE);
         return;
     }
-    std::recursive_mutex* const lock = critical_section_lock(critical_section, true);
+    uint64_t cs_window_va = 0;
+    std::recursive_mutex* const lock = critical_section_lock(critical_section, true, &cs_window_va);
     const uint32_t spin = static_cast<uint32_t>(critical_section->spin_count & 0xFFFFFFu);
-    bool acquired = false;
-    if (spin != 0) {
-        const uint32_t limit = std::min(spin, 256u);
-        for (uint32_t i = 0; i < limit; ++i) {
-            if (lock->try_lock()) {
-                acquired = true;
-                break;
+    if (lock->try_lock()) {
+        ++critical_section->recursion_count;
+        critical_section->lock_count = critical_section->recursion_count - 1;
+        critical_section->owning_thread = current_thread_owner_id();
+        return;
+    }
+    {
+        const guest_window::ScopedSuspendWritePins suspend_pins;
+        bool acquired = false;
+        if (spin != 0) {
+            const uint32_t limit = std::min(spin, 256u);
+            for (uint32_t i = 0; i < limit; ++i) {
+                if (lock->try_lock()) {
+                    acquired = true;
+                    break;
+                }
+                cpu_pause_hint();
             }
-            cpu_pause_hint();
+        }
+        if (!acquired) {
+            lock->lock();
         }
     }
-    if (!acquired) {
-        lock->lock();
+    if (cs_window_va != 0) {
+        // The slot may have been relocated while our WritePin was suspended; re-translate under a
+        // fresh pin so we never write to a retired frame.
+        const guest_window::WritePin write_pin(cs_window_va, sizeof(CriticalSection));
+        if (auto* current = static_cast<CriticalSection*>(
+                guest_window::contiguous(cs_window_va, sizeof(CriticalSection)))) {
+            ++current->recursion_count;
+            current->lock_count = current->recursion_count - 1;
+            current->owning_thread = current_thread_owner_id();
+            guest_window::mark_written(cs_window_va, sizeof(CriticalSection));
+        } else {
+            CriticalSection tmp{};
+            if (guest_window::copy_from_guest(&tmp, cs_window_va, sizeof(tmp))) {
+                ++tmp.recursion_count;
+                tmp.lock_count = tmp.recursion_count - 1;
+                tmp.owning_thread = current_thread_owner_id();
+                guest_window::copy_to_guest(cs_window_va, &tmp, sizeof(tmp));
+            }
+        }
+        return;
     }
     ++critical_section->recursion_count;
     critical_section->lock_count = critical_section->recursion_count - 1;

@@ -1,4 +1,5 @@
 #include "os/win32_sync.h"
+#include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/thread_name.h"
 
@@ -900,6 +901,7 @@ uint32_t wait_for_single_object(Handle handle, uint32_t timeout_ms) {
     {
         const std::shared_ptr<DispatcherObject> census_object = object;
         const ScopedBlockedWait census(thread_id, block, &handle, &census_object, 1, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -956,6 +958,7 @@ uint32_t wait_any(const ObjectArray& objects, const Handle* handles, uint32_t co
 
     if (claimed || registered != 0) {
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, false, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto done = [&]() {
             return block.state.load(std::memory_order_acquire) == WaitBlock::kSatisfied;
@@ -1015,6 +1018,7 @@ uint32_t wait_all(const ObjectArray& objects, const Handle* handles, uint32_t co
             continue;
         }
         const ScopedBlockedWait census(thread_id, block, handles, objects.data(), count, true, timeout_ms);
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> guard(block.mutex);
         const auto woken = [&]() { return block.wake_seq.load(std::memory_order_acquire) != seen; };
         if (infinite) {
@@ -1072,17 +1076,27 @@ uint32_t wait_for_objects(uint32_t count,
 }
 
 // ---------------------------------------------------------------------------
-// Condition variables: waiters parked in a process-wide table keyed by the guest address
+// Condition variables: waiters parked in a process-wide table keyed by canonical guest address
 // ---------------------------------------------------------------------------
 
+constexpr uint64_t kWindowCvKeyBit = uint64_t{1} << 63;
+
+uint64_t canonical_cv_key(const void* condition_variable) {
+    uint64_t va = 0;
+    if (guest_window::window_guest_address(condition_variable, &va)) {
+        return va | kWindowCvKeyBit;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(condition_variable));
+}
+
 struct CvWaiter {
-    const void* key = nullptr;
+    uint64_t key = 0;
     std::condition_variable cv;
     bool signaled = false;
     CvWaiter* prev = nullptr;
     CvWaiter* next = nullptr;
 
-    void reset(const void* wait_key) {
+    void reset(uint64_t wait_key) {
         key = wait_key;
         signaled = false;
         prev = nullptr;
@@ -1099,7 +1113,7 @@ thread_local ReusableCvWaiterSlot t_cv_waiter;
 
 class ScopedCvWaiter {
 public:
-    explicit ScopedCvWaiter(const void* key) {
+    explicit ScopedCvWaiter(uint64_t key) {
         if (!t_cv_waiter.in_use) {
             t_cv_waiter.in_use = true;
             waiter_ = &t_cv_waiter.waiter;
@@ -1166,9 +1180,9 @@ struct CvBucket {
 
 constexpr size_t kCvBucketCount = 64;
 
-CvBucket& cv_bucket(const void* key) {
+CvBucket& cv_bucket(uint64_t key) {
     static auto* buckets = new std::array<CvBucket, kCvBucketCount>();
-    uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key));
+    uint64_t h = key;
     h ^= h >> 17;
     h *= 0x9E3779B97F4A7C15ull;
     return (*buckets)[static_cast<size_t>(h >> 58) % kCvBucketCount];
@@ -1177,10 +1191,11 @@ CvBucket& cv_bucket(const void* key) {
 // The waiter is queued before the caller's lock is released, so a wake issued by a thread that
 // acquired that lock afterwards always finds it (no lost wakeups).
 template <typename Release, typename Reacquire>
-bool sleep_on_condition_variable(const void* key,
+bool sleep_on_condition_variable(const void* condition_variable,
                                  uint32_t timeout_ms,
                                  Release release_lock,
                                  Reacquire reacquire_lock) {
+    const uint64_t key = canonical_cv_key(condition_variable);
     const bool infinite = timeout_ms == INFINITE_TIMEOUT;
     const Clock::time_point deadline =
         (infinite || timeout_ms == 0) ? Clock::time_point::min()
@@ -1197,13 +1212,20 @@ bool sleep_on_condition_variable(const void* key,
     release_lock();
 
     bool signaled = false;
-    {
+    if (infinite || timeout_ms != 0) {
+        const guest_window::ScopedSuspendWritePins suspend_pins;
         std::unique_lock<std::mutex> lock(bucket.mutex);
         if (infinite) {
             waiter.cv.wait(lock, [&]() { return waiter.signaled; });
-        } else if (timeout_ms != 0) {
+        } else {
             waiter.cv.wait_until(lock, deadline, [&]() { return waiter.signaled; });
         }
+        signaled = waiter.signaled;
+        if (!signaled) {
+            bucket.unlink(&waiter);
+        }
+    } else {
+        std::unique_lock<std::mutex> lock(bucket.mutex);
         signaled = waiter.signaled;
         if (!signaled) {
             bucket.unlink(&waiter);
@@ -1217,7 +1239,8 @@ bool sleep_on_condition_variable(const void* key,
     return signaled;
 }
 
-void wake_condition_variable(const void* key, bool wake_all) {
+void wake_condition_variable(const void* condition_variable, bool wake_all) {
+    const uint64_t key = canonical_cv_key(condition_variable);
     CvBucket& bucket = cv_bucket(key);
     // Pairs with push_back's seq_cst increment so a wake issued immediately after updating the
     // predicate and releasing the user lock never misses a waiter queued before lock release.
@@ -1616,16 +1639,33 @@ bool SleepConditionVariableSRW(ConditionVariable* condition_variable,
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
+    uint64_t srw_window_va = 0;
+    guest_window::window_guest_address(srw_lock, &srw_window_va);
+    auto reacquire = [&](bool shared) {
+        SrwLock* target = srw_lock;
+        guest_window::WritePin pin;
+        if (srw_window_va != 0) {
+            pin = guest_window::WritePin(srw_window_va, sizeof(SrwLock));
+            if (auto* current = static_cast<SrwLock*>(guest_window::translate(srw_window_va))) {
+                target = current;
+            }
+        }
+        if (shared) {
+            AcquireSRWLockShared(target);
+        } else {
+            AcquireSRWLockExclusive(target);
+        }
+    };
     if ((flags & CONDITION_VARIABLE_LOCKMODE_SHARED) != 0) {
         return sleep_on_condition_variable(
             condition_variable, timeout_ms,
             [&]() { ReleaseSRWLockShared(srw_lock); },
-            [&]() { AcquireSRWLockShared(srw_lock); });
+            [&]() { reacquire(true); });
     }
     return sleep_on_condition_variable(
         condition_variable, timeout_ms,
         [&]() { ReleaseSRWLockExclusive(srw_lock); },
-        [&]() { AcquireSRWLockExclusive(srw_lock); });
+        [&]() { reacquire(false); });
 }
 
 bool SleepConditionVariableCS(ConditionVariable* condition_variable,
@@ -1638,6 +1678,8 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
         return false;
     }
     const int32_t saved_recursion = critical_section->recursion_count;
+    uint64_t cs_window_va = 0;
+    guest_window::window_guest_address(critical_section, &cs_window_va);
     return sleep_on_condition_variable(
         condition_variable, timeout_ms,
         [&]() {
@@ -1647,7 +1689,16 @@ bool SleepConditionVariableCS(ConditionVariable* condition_variable,
         },
         [&]() {
             for (int32_t i = 0; i < saved_recursion; ++i) {
-                EnterCriticalSection(critical_section);
+                CriticalSection* target = critical_section;
+                guest_window::WritePin pin;
+                if (cs_window_va != 0) {
+                    pin = guest_window::WritePin(cs_window_va, sizeof(CriticalSection));
+                    if (auto* current = static_cast<CriticalSection*>(
+                            guest_window::contiguous(cs_window_va, sizeof(CriticalSection)))) {
+                        target = current;
+                    }
+                }
+                EnterCriticalSection(target);
             }
         });
 }
@@ -1889,6 +1940,7 @@ void WaitForThreadpoolWorkCallbacks(Pg6TpWork* work, bool cancel_pending_callbac
     if (work == nullptr) {
         return;
     }
+    const guest_window::ScopedSuspendWritePins suspend_pins;
     std::unique_lock<std::mutex> lock(work->mutex);
     if (cancel_pending_callbacks) {
         ++work->epoch;  // queued callbacks from older epochs become no-ops

@@ -453,9 +453,29 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
-    std::atomic_ref<uint64_t> state(once->ptr);
+    uint64_t once_window_va = 0;
+    guest_window::window_guest_address(once, &once_window_va);
+    auto current_once = [&]() -> InitOnce* {
+        if (once_window_va != 0) {
+            if (auto* p = static_cast<InitOnce*>(guest_window::translate(once_window_va))) {
+                return p;
+            }
+        }
+        return once;
+    };
+    auto store_state = [&](uint64_t value) {
+        if (once_window_va != 0) {
+            const guest_window::WritePin pin(once_window_va, sizeof(InitOnce));
+            InitOnce* target = current_once();
+            std::atomic_ref<uint64_t>(target->ptr).store(value, std::memory_order_release);
+            guest_window::mark_written(once_window_va, sizeof(InitOnce));
+        } else {
+            std::atomic_ref<uint64_t>(once->ptr).store(value, std::memory_order_release);
+        }
+    };
     for (;;) {
-        const uint64_t v = state.load(std::memory_order_acquire);
+        const uint64_t v =
+            std::atomic_ref<uint64_t>(current_once()->ptr).load(std::memory_order_acquire);
         if ((v & 3u) == 2u) {
             if (context_out != nullptr) {
                 *context_out = v & ~uint64_t{3};
@@ -463,33 +483,54 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
             return true;
         }
         if (v == 0) {
-            uint64_t expected = 0;
-            if (!state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+            bool won = false;
+            {
+                guest_window::WritePin pin;
+                if (once_window_va != 0) {
+                    pin = guest_window::WritePin(once_window_va, sizeof(InitOnce));
+                }
+                uint64_t expected = 0;
+                won = std::atomic_ref<uint64_t>(current_once()->ptr)
+                          .compare_exchange_strong(expected, 1, std::memory_order_acq_rel);
+                if (won && once_window_va != 0) {
+                    guest_window::mark_written(once_window_va, sizeof(InitOnce));
+                }
+            }
+            if (!won) {
                 continue;
             }
             uint64_t context = 0;
-            const InitOnceOutcome outcome = body(&context);
+            InitOnceOutcome outcome = InitOnceOutcome::Failed;
+            {
+                const guest_window::ScopedSuspendWritePins suspend_pins;
+                outcome = body(&context);
+            }
             if (outcome == InitOnceOutcome::Completed) {
                 if ((context & 3u) != 0) {
-                    state.store(0, std::memory_order_release);
+                    store_state(0);
                     init_once_notify();
                     SetLastError(ERROR_INVALID_PARAMETER);
                     return false;
                 }
-                state.store(context | 2u, std::memory_order_release);
+                store_state(context | 2u);
                 init_once_notify();
                 if (context_out != nullptr) {
                     *context_out = context;
                 }
                 return true;
             }
-            state.store(0, std::memory_order_release);  // failed or abandoned: retry next time
+            store_state(0);  // failed or abandoned: retry next time
             init_once_notify();
             return false;
         }
         if ((v & 3u) == 1u) {
+            const guest_window::ScopedSuspendWritePins suspend_pins;
             std::unique_lock<std::mutex> lock(init_once_mutex());
-            init_once_cv().wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
+            init_once_cv().wait(lock, [&] {
+                return (std::atomic_ref<uint64_t>(current_once()->ptr)
+                            .load(std::memory_order_acquire) &
+                        3u) != 1u;
+            });
             continue;
         }
         SetLastError(ERROR_INVALID_PARAMETER);  // not an INIT_ONCE this module wrote
@@ -502,6 +543,10 @@ bool InitOnceExecuteOnce(InitOnce* once, Pg6InitOnceFn fn, void* parameter, void
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
+    uint64_t context_window_va = 0;
+    if (context != nullptr) {
+        guest_window::window_guest_address(context, &context_window_va);
+    }
     uint64_t result = 0;
     const bool ok = InitOnceRun(
         once,
@@ -513,7 +558,20 @@ bool InitOnceExecuteOnce(InitOnce* once, Pg6InitOnceFn fn, void* parameter, void
         },
         &result);
     if (context != nullptr) {
-        *context = ok ? reinterpret_cast<void*>(static_cast<uintptr_t>(result)) : nullptr;
+        void* const out_val =
+            ok ? reinterpret_cast<void*>(static_cast<uintptr_t>(result)) : nullptr;
+        if (context_window_va != 0) {
+            const guest_window::WritePin pin(context_window_va, sizeof(void*));
+            if (auto* target = static_cast<void**>(
+                    guest_window::contiguous(context_window_va, sizeof(void*)))) {
+                *target = out_val;
+                guest_window::mark_written(context_window_va, sizeof(void*));
+            } else {
+                guest_window::copy_to_guest(context_window_va, &out_val, sizeof(out_val));
+            }
+        } else {
+            *context = out_val;
+        }
     }
     return ok;
 }

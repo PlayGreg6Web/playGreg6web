@@ -25,6 +25,8 @@
 #include "guest/com_bridge.h"
 #include "guest/guest_runtime.h"
 #include "guest/program_loader.h"
+#include "guest/streaming_drain_probe.h"
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/image_loader.h"
 #include "os/vmem.h"
@@ -2259,6 +2261,107 @@ void test_program_boot_scoped_httpfs_bridge_concurrent_and_256k_chunks() {
     CHECK(fs.handles.empty());
 }
 
+extern "C" const char* playgta6_runtime_diagnostics_json(void);
+
+void test_runtime_diagnostics_json_windowed_streaming_drain_and_pins() {
+    namespace gw = playgta6::os::guest_window;
+    namespace guest = playgta6::guest;
+
+    gw::reset_for_testing();
+    playgta6::os::VirtualMemoryArena arena;
+    playgta6::os::win32::set_vmem_arena(&arena);
+
+    // Commit the singleton address in flat arena memory and point it at a guest_window VA (matching
+    // live Browser Wasm64 where the streaming owner lives in [16 GiB, 40 GiB)).
+    const uint64_t singleton_page = guest::kDrainSingletonVa & ~uint64_t{0xFFFF};
+    CHECK(arena.reserve(singleton_page, 0x10000, playgta6::os::PageProtect::ReadWrite) != 0);
+    CHECK(arena.commit(singleton_page, 0x10000, playgta6::os::PageProtect::ReadWrite));
+
+    const uint64_t owner_va = 0x8'016c'0b00ull;
+    CHECK(gw::in_window(owner_va));
+    CHECK(arena.write(guest::kDrainSingletonVa, &owner_va, sizeof(owner_va)));
+
+    // Before mapping the window slots, streaming_drain should fail gracefully with owner reported.
+    gw::set_enabled(true);
+    {
+        const std::string unmapped_json = playgta6_runtime_diagnostics_json();
+        CHECK(unmapped_json.find("\"streaming_drain\":{\"available\": false, \"owner\": \"0x8016c0b00\"") !=
+              std::string::npos);
+        CHECK(unmapped_json.find("\"guest_window\":{\"enabled\":true,\"active_write_pins\":0,"
+                                 "\"suspended_write_pins\":0,\"pin_waiters\":0,\"pin_wait_count\":0") !=
+              std::string::npos);
+    }
+
+    // Map 2 backing 64 KiB pages into guest_window covering [owner_va + 0x13a80, +0x2c48).
+    const uint64_t block_va = owner_va + guest::kDrainBlockOffset;
+    const uint64_t first_slot_va = block_va & ~(gw::kSlotBytes - 1);
+    const uint64_t last_slot_va = (block_va + guest::kDrainBlockBytes - 1) & ~(gw::kSlotBytes - 1);
+    const size_t num_slots = static_cast<size_t>((last_slot_va - first_slot_va) / gw::kSlotBytes + 1);
+    CHECK(num_slots >= 1 && num_slots <= 2);
+
+    std::vector<uint8_t> backing(num_slots * gw::kSlotBytes + gw::kSlotBytes, 0);
+    const uintptr_t raw = reinterpret_cast<uintptr_t>(backing.data());
+    uint8_t* aligned = reinterpret_cast<uint8_t*>((raw + gw::kSlotBytes - 1) & ~(gw::kSlotBytes - 1));
+    for (size_t i = 0; i < num_slots; ++i) {
+        CHECK(gw::map_slot(first_slot_va + i * gw::kSlotBytes, aligned + i * gw::kSlotBytes));
+    }
+
+    auto write_le64 = [](uint64_t va, uint64_t value) {
+        CHECK(gw::copy_to_guest(va, &value, sizeof(value)));
+    };
+    // Category 4: counters = [2, 0, 1, 0, 0]; all = [2, 0, 1, 0, 0] -> all_sum = 3.
+    const uint64_t cat4_base = block_va + guest::kDrainEntriesOffset + 4 * guest::kDrainEntryStride;
+    write_le64(cat4_base + 0 * guest::kDrainCounterStride, 2);
+    write_le64(cat4_base + 2 * guest::kDrainCounterStride, 1);
+    write_le64(block_va + guest::kDrainAllOffset + 0 * guest::kDrainCounterStride, 2);
+    write_le64(block_va + guest::kDrainAllOffset + 2 * guest::kDrainCounterStride, 1);
+
+    // Exercise active write pin, suspended write pin, and live pin waiter diagnostics.
+    {
+        gw::WritePin pin(first_slot_va, gw::kSlotBytes);
+        const std::string active_json = playgta6_runtime_diagnostics_json();
+        CHECK(active_json.find("\"streaming_drain\":{\"available\": true, \"owner\": \"0x8016c0b00\", "
+                               "\"all_sum\": 3, \"all\": [2, 0, 1, 0, 0], \"pending_categories\": "
+                               "[{\"index\": 4, \"counters\": [2, 0, 1, 0, 0]}]") != std::string::npos);
+        CHECK(active_json.find("\"guest_window\":{\"enabled\":true,\"active_write_pins\":1,"
+                               "\"suspended_write_pins\":0,\"pin_waiters\":0") != std::string::npos);
+
+        // Start a background thread waiting on this pin to verify live pin_waiters + pin_wait_count.
+        std::atomic<bool> waiter_started{false};
+        std::thread waiter([&] {
+            waiter_started.store(true, std::memory_order_release);
+            gw::wait_other_thread_write_pins(first_slot_va, first_slot_va + gw::kSlotBytes - 1);
+        });
+        while (!waiter_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool saw_waiter = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const std::string waiting_json = playgta6_runtime_diagnostics_json();
+            if (waiting_json.find("\"pin_waiters\":1,\"pin_wait_count\":1") != std::string::npos) {
+                saw_waiter = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        CHECK(saw_waiter);
+
+        // Suspending the pin wakes the waiter immediately and moves the pin into suspended_write_pins.
+        {
+            const gw::ScopedSuspendWritePins suspend;
+            waiter.join();
+            const std::string suspended_json = playgta6_runtime_diagnostics_json();
+            CHECK(suspended_json.find("\"active_write_pins\":0,\"suspended_write_pins\":1,"
+                                      "\"pin_waiters\":0,\"pin_wait_count\":1") != std::string::npos);
+        }
+        pin.release();
+    }
+
+    gw::reset_for_testing();
+    playgta6::os::win32::set_vmem_arena(nullptr);
+}
+
 }  // namespace
 
 int main() {
@@ -2292,6 +2395,7 @@ int main() {
     test_program_boot_pipeline_dump_triggers();
     test_wgpu_features_and_dstorage_defaults();
     test_wasm_input_state_and_game_input_wiring();
+    test_runtime_diagnostics_json_windowed_streaming_drain_and_pins();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test(s) failed\n", g_failures);
