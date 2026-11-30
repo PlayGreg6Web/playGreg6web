@@ -50,6 +50,21 @@ void descriptor_copied(uint64_t src_handle, uint64_t dst_handle);
 // The current frame number (the device's present count) stamped on events.
 void set_frame(uint64_t frame);
 
+// The work whose bindings the calling thread resolves (a call name and the pipeline's first shader
+// identity): touch() appends it to the detail, so table-slot and root-descriptor events name the
+// dispatch / draw that reads or writes the watched range. Scoped; nests by restoring.
+class ScopedWork {
+public:
+    ScopedWork(const char* call, uint64_t identity);
+    ~ScopedWork();
+    ScopedWork(const ScopedWork&) = delete;
+    ScopedWork& operator=(const ScopedWork&) = delete;
+
+private:
+    const char* prev_call_;
+    uint64_t prev_identity_;
+};
+
 struct Event {
     std::string kind;
     uint64_t va = 0;

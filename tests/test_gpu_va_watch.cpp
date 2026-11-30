@@ -96,6 +96,26 @@ void test_descriptor_copies() {
     w::reset();
 }
 
+void test_scoped_work() {
+    std::string error;
+    w::reset();
+    CHECK(w::configure("0x10000+0x1000", &error));
+    {
+        const w::ScopedWork work("Dispatch", 0xabc);
+        w::touch("table slot (buffer)", 0x10000, 16, "UAV slot at 0x1");
+        {
+            const w::ScopedWork inner("ExecuteIndirect", 0xdef);
+            w::touch("table slot (buffer)", 0x10000, 16, "UAV slot at 0x1");
+        }
+        w::touch("table slot (buffer)", 0x10000, 16, "UAV slot at 0x1");  // same event again
+    }
+    w::touch("table slot (buffer)", 0x10000, 16, "UAV slot at 0x1");
+    const auto ev = w::events();
+    CHECK(ev.size() == 3 && ev[0].detail == "UAV slot at 0x1, Dispatch pipeline 0xabc" && ev[0].count == 2 &&
+          ev[1].detail == "UAV slot at 0x1, ExecuteIndirect pipeline 0xdef" && ev[2].detail == "UAV slot at 0x1");
+    w::reset();
+}
+
 }  // namespace
 
 int main() {
@@ -103,6 +123,7 @@ int main() {
     test_ranges();
     test_texture_selector();
     test_descriptor_copies();
+    test_scoped_work();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_gpu_va_watch: %d failure(s)\n", g_failures);
         return 1;

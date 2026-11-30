@@ -4761,6 +4761,37 @@ void test_view_table_bounded() {
 // G70 (#691): unregistering/evicting a texture immediately invalidates every cached bind group
 // referencing it (both directly and via interned view ids), retires the evicted bind groups with
 // zero GPU leak, and prevents stale bind groups or destroyed texture ids from being bound.
+void test_aliased_buffers_keep_va_entries() {
+    // Two placed buffers at one base address (heap aliasing): retiring either keeps the other's
+    // VA lookup, and the newest live one owns the address.
+    Scene scene;
+    constexpr uint32_t kOld = 8130, kNew = 8150, kOther = 8160;
+    constexpr uint64_t kBase = 0x5e09c0000;
+    d3d::GpuVaResolution res;
+    scene.device.register_buffer(kOld, kBase, 1u << 20);
+    scene.device.register_buffer(kNew, kBase, 2u << 20);
+    CHECK(scene.device.resolve_gpu_va(kBase + 0x100, &res) && res.resource_id == kNew && res.offset == 0x100);
+    scene.device.unregister_resource(kOld);
+    CHECK(scene.device.resolve_gpu_va(kBase + 0x100, &res) && res.resource_id == kNew);
+    CHECK(scene.device.resolve_gpu_va(kBase + (1u << 20) + 4, &res) && res.resource_id == kNew);
+
+    // The newest one retires first: the older one takes the address back.
+    scene.device.register_buffer(kOld, kBase, 1u << 20);
+    scene.device.register_buffer(kOther, kBase, 4096);
+    scene.device.unregister_resource(kOther);
+    CHECK(scene.device.resolve_gpu_va(kBase, &res) && res.resource_id == kOld);
+    scene.device.unregister_resource(kOld);
+    CHECK(scene.device.resolve_gpu_va(kBase, &res) && res.resource_id == kNew);
+
+    // Re-registering a buffer at a new address leaves the alias at the old one.
+    scene.device.register_buffer(kOld, kBase, 4096);
+    scene.device.register_buffer(kOld, kBase + (8u << 20), 4096);
+    CHECK(scene.device.resolve_gpu_va(kBase, &res) && res.resource_id == kNew);
+    CHECK(scene.device.resolve_gpu_va(kBase + (8u << 20), &res) && res.resource_id == kOld);
+    scene.device.unregister_resource(kNew);
+    CHECK(!scene.device.resolve_gpu_va(kBase, &res));
+}
+
 void test_unregister_texture_invalidates_cached_bind_groups() {
     // Part A: direct texture unregister invalidates cached bind groups in CommandListBridge.
     {
@@ -8401,6 +8432,7 @@ int main() {
     test_rt_residency_user_data_sources();
     test_partly_held_mip_chain_clamps_views();
     test_view_table_bounded();
+    test_aliased_buffers_keep_va_entries();
     test_unregister_texture_invalidates_cached_bind_groups();
     test_evicted_texture_destroy_deferred_until_after_present();
     test_content_hash_change_detection();

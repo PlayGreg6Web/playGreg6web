@@ -1140,6 +1140,7 @@ void test_bind_group_plan() {
     CHECK(plan.signature_hash() == rs.hash());
     CHECK(plan.entries().size() == 5);
     CHECK(plan.unresolved_count() == 1);
+    CHECK(plan.unresolved_detail() == "b12 SRV space 0 reg 9 (no root slot); ");
     CHECK(plan.parameter_mask() == ((1ull << 0) | (1ull << 5)));
     const std::vector<PlanEntry>& e = plan.entries();
     CHECK(e[0].binding == 0 && e[0].source == PlanSource::DescriptorTable && e[0].table_offset == 0);
@@ -1165,7 +1166,7 @@ void test_bind_group_plan() {
     const ShaderBinding group1[] = {pc, sb(0, DescriptorRangeType::Cbv, 3), sb(1, DescriptorRangeType::Srv, 10),
                                     sb(2, DescriptorRangeType::Sampler, 4), sb(3, DescriptorRangeType::Sampler, 1)};
     const BindGroupPlan frag = BindGroupPlan::build(rs, group1, WebGpuStage::Fragment);
-    CHECK(frag.unresolved_count() == 0);
+    CHECK(frag.unresolved_count() == 0 && frag.unresolved_detail().empty());
     CHECK(frag.entries()[0].source == PlanSource::RootDescriptor && frag.entries()[0].root_parameter_index == 3);
     CHECK(frag.entries()[1].source == PlanSource::RootDescriptor && frag.entries()[1].root_parameter_index == 4);
     CHECK(frag.entries()[2].source == PlanSource::StaticSampler && frag.entries()[2].root_parameter_index == 0);

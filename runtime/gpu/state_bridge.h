@@ -1016,6 +1016,7 @@ private:
             fn(fallback);
         }
     }
+    void erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id);  // resources_mutex_ held
 
     d3d::DescriptorHeapRegistry& heaps_;
     BridgeOptions options_;
@@ -1024,7 +1025,9 @@ private:
 
     mutable std::shared_mutex resources_mutex_;
     std::unordered_map<uint32_t, TextureInfo> textures_;
-    std::map<uint64_t, std::pair<uint32_t, uint64_t>> buffers_by_va_;  // va -> (id, size)
+    // va -> (id, size) of every live buffer placed there, oldest first: placed buffers alias one heap
+    // range, the newest owns the address, and retiring one leaves the others' entries.
+    std::map<uint64_t, std::vector<std::pair<uint32_t, uint64_t>>> buffers_by_va_;
     std::unordered_map<uint32_t, uint64_t> buffer_va_;                  // id -> va
     std::unordered_map<uint32_t, uint64_t> buffer_allocated_;           // id -> WebGPU buffer size
     std::unordered_map<uint64_t, uint32_t> textures_by_va_;             // descriptor address -> id
@@ -1453,6 +1456,8 @@ public:
     const std::vector<d3d::UsageConflict>& usage_conflicts() const noexcept { return usage_conflicts_; }
     const d3d::CommandListStateTracker& resource_states() const noexcept { return resource_states_; }
     const BridgeStats& stats() const noexcept { return stats_; }
+    // The unresolved entries of the last bind group bound with null_bound_unresolved (diagnostics).
+    const std::string* last_unresolved_detail() const noexcept { return last_unresolved_detail_; }
     const pso::TrackerStats& tracker_stats() const noexcept { return tracker_.stats(); }
 
 private:
@@ -1786,6 +1791,7 @@ private:
 
     uint64_t diagnostics_ = 0;
     BridgeStats stats_{};
+    const std::string* last_unresolved_detail_ = nullptr;
 };
 
 }  // namespace playgta6::gpu::bridge

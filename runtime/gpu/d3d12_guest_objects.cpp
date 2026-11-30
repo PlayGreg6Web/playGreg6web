@@ -1935,21 +1935,6 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
     d3d::ViewDescriptor v;
     bridge::DecodeStatus status = bridge::DecodeStatus::NotDescriptor;
     if (heap.increment() >= bridge::kViewSlotBytes && com::read_guest(address, words, bridge::kViewSlotBytes)) {
-        if (va_watch::active()) {
-            static constexpr const char* kRange[4] = {"SRV", "UAV", "CBV", "sampler"};
-            const char* what = kRange[static_cast<uint32_t>(range) & 3u];
-            const gfx10::SlotContent content = gfx10::classify_slot(words);
-            if (content == gfx10::SlotContent::Image) {
-                const gfx10::ImageResource img = gfx10::decode_image(words);
-                va_watch::touch("table slot (image)", img.base, 1,
-                                std::string(what) + " slot at " + hex(address) + ", " + std::to_string(img.width) + "x" +
-                                    std::to_string(img.height));
-            } else if (content == gfx10::SlotContent::Buffer) {
-                const gfx10::BufferResource b = gfx10::decode_buffer(words);
-                va_watch::touch("table slot (buffer)", b.base, std::max<uint64_t>(b.num_records, 1),
-                                std::string(what) + " slot at " + hex(address));
-            }
-        }
         status = bridge::decode_view_words(*device_.bridge_, words, range, &v);
         if (range != d3d::DescriptorRangeType::Cbv && gfx10::classify_slot(words) == gfx10::SlotContent::Buffer &&
             (status == bridge::DecodeStatus::UnresolvedAddress ||
@@ -2053,6 +2038,26 @@ d3d::ViewDescriptor Device::MemorySlotSource::view(const d3d::DescriptorHeap& he
         v.kind = range == d3d::DescriptorRangeType::Cbv ? d3d::DescriptorKind::Cbv
                                                         : (range == d3d::DescriptorRangeType::Uav ? d3d::DescriptorKind::Uav
                                                                                                    : d3d::DescriptorKind::Srv);
+    }
+    if (status != bridge::DecodeStatus::NotDescriptor && va_watch::active()) {
+        // After the decode: the event names the resource the slot resolved to (aliased placed
+        // buffers share an address, so the id tells which one a dispatch reads or writes).
+        static constexpr const char* kRange[4] = {"SRV", "UAV", "CBV", "sampler"};
+        const char* what = kRange[static_cast<uint32_t>(range) & 3u];
+        const std::string resolved = status == bridge::DecodeStatus::Ok && v.resource_id != 0
+                                         ? ", res " + std::to_string(v.resource_id) + " +" + std::to_string(v.first_element_or_address)
+                                         : std::string(", ") + bridge::decode_status_name(status);
+        const gfx10::SlotContent content = gfx10::classify_slot(words);
+        if (content == gfx10::SlotContent::Image) {
+            const gfx10::ImageResource img = gfx10::decode_image(words);
+            va_watch::touch("table slot (image)", img.base, 1,
+                            std::string(what) + " slot at " + hex(address) + ", " + std::to_string(img.width) + "x" +
+                                std::to_string(img.height) + resolved);
+        } else if (content == gfx10::SlotContent::Buffer) {
+            const gfx10::BufferResource b = gfx10::decode_buffer(words);
+            va_watch::touch("table slot (buffer)", b.base, std::max<uint64_t>(b.num_records, 1),
+                            std::string(what) + " slot at " + hex(address) + resolved);
+        }
     }
     const uint32_t kind = range == d3d::DescriptorRangeType::Cbv ? 0u : (range == d3d::DescriptorRangeType::Uav ? 2u : 1u);
     note(kind, static_cast<uint32_t>(status), address);

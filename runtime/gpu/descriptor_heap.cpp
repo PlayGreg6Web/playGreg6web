@@ -2139,6 +2139,13 @@ BindGroupPlan BindGroupPlan::build(
     plan.signature_hash_ = signature.hash();
     plan.entries_.reserve(bindings.size());
     const bool compute = (stage_mask & WebGpuStage::Compute) != 0;
+    const auto note_unresolved = [&plan](const ShaderBinding& b, const char* why) {
+        static constexpr const char* kClass[4] = {"SRV", "UAV", "CBV", "sampler"};
+        ++plan.unresolved_;
+        plan.unresolved_detail_ += "b" + std::to_string(b.binding) + " " + kClass[static_cast<uint32_t>(b.register_class) & 3u] +
+                                   " space " + std::to_string(b.register_space) + " reg " +
+                                   std::to_string(b.shader_register) + " (" + why + "); ";
+    };
     for (const ShaderBinding& b : bindings) {
         PlanEntry e;
         e.binding = b.binding;
@@ -2208,7 +2215,7 @@ BindGroupPlan BindGroupPlan::build(
                     plan.parameter_mask_ |= 1ull << e.root_parameter_index;
                 }
             } else {
-                ++plan.unresolved_;
+                note_unresolved(b, "heap index source not in the root signature");
             }
             plan.entries_.push_back(e);
             continue;
@@ -2226,7 +2233,7 @@ BindGroupPlan BindGroupPlan::build(
                 plan.parameter_mask_ |= 1ull << e.root_parameter_index;
                 plan.bound_parameter_mask_ |= 1ull << e.root_parameter_index;
             } else {
-                ++plan.unresolved_;
+                note_unresolved(b, "table parameter is not a matching descriptor table");
             }
             plan.entries_.push_back(e);
             continue;
@@ -2246,7 +2253,7 @@ BindGroupPlan BindGroupPlan::build(
                                            &table_offset);
         }
         if (slot == nullptr) {
-            ++plan.unresolved_;
+            note_unresolved(b, b.root_constants ? "no root constants" : "no root slot");
         } else {
             e.root_parameter_index = slot->root_parameter_index;
             switch (slot->source) {

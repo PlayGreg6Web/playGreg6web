@@ -710,12 +710,25 @@ void StateBridgeDevice::register_buffer(uint32_t resource_id, uint64_t gpu_va, u
                                         uint64_t allocated_size) {
     std::unique_lock lock(resources_mutex_);
     if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-        buffers_by_va_.erase(it->second);
+        erase_buffer_va_locked(it->second, resource_id);
     }
-    buffers_by_va_[gpu_va] = {resource_id, byte_size};
+    buffers_by_va_[gpu_va].emplace_back(resource_id, byte_size);
     retired_resources_.erase(resource_id);
     buffer_va_[resource_id] = gpu_va;
     buffer_allocated_[resource_id] = std::max(byte_size, allocated_size);
+}
+
+void StateBridgeDevice::erase_buffer_va_locked(uint64_t gpu_va, uint32_t resource_id) {
+    auto it = buffers_by_va_.find(gpu_va);
+    if (it == buffers_by_va_.end()) {
+        return;
+    }
+    auto& live = it->second;
+    live.erase(std::remove_if(live.begin(), live.end(), [&](const auto& e) { return e.first == resource_id; }),
+               live.end());
+    if (live.empty()) {
+        buffers_by_va_.erase(it);
+    }
 }
 
 uint64_t StateBridgeDevice::buffer_allocated_size(uint32_t resource_id) const {
@@ -761,7 +774,7 @@ void StateBridgeDevice::unregister_resource_quiet(uint32_t resource_id, std::vec
             known = true;
         }
         if (auto it = buffer_va_.find(resource_id); it != buffer_va_.end()) {
-            buffers_by_va_.erase(it->second);
+            erase_buffer_va_locked(it->second, resource_id);
             buffer_va_.erase(it);
             known = true;
         }
@@ -3587,7 +3600,7 @@ bool StateBridgeDevice::resolve_gpu_va(uint64_t gpu_address, d3d::GpuVaResolutio
     }
     --it;
     const uint64_t base = it->first;
-    const auto [resource_id, size] = it->second;
+    const auto [resource_id, size] = it->second.back();
     if (gpu_address - base >= size) {
         return false;
     }
@@ -6340,6 +6353,9 @@ bool CommandListBridge::apply_bind_groups(d3d::BindPoint bind_point,
         }
         if (cached != nullptr && cached->null_entries != 0) {
             (plans[g].unresolved_count() != 0 ? null_unresolved : null_empty) = true;
+            if (plans[g].unresolved_count() != 0) {
+                last_unresolved_detail_ = &plans[g].unresolved_detail();
+            }
         }
         BoundGroup& b = (*bound)[g];
         b.null_write_entries = cached != nullptr ? cached->null_write_entries : 0u;

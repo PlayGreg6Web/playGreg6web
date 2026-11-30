@@ -54,6 +54,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <span>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -970,6 +971,8 @@ public:
     uint64_t bound_parameter_mask() const noexcept { return bound_parameter_mask_; }
     bool has_heap_indexed() const noexcept { return has_heap_indexed_; }
     uint32_t unresolved_count() const noexcept { return unresolved_; }
+    // The unresolved entries, e.g. "b3 UAV space 0 u5 (no root slot); " (diagnostics; empty when none).
+    const std::string& unresolved_detail() const noexcept { return unresolved_detail_; }
     uint64_t signature_hash() const noexcept { return signature_hash_; }
     // Content hash of the join (signature hash + entries).
     uint64_t hash() const noexcept { return hash_; }
@@ -981,6 +984,7 @@ private:
     uint64_t parameter_mask_ = 0;
     uint64_t bound_parameter_mask_ = 0;
     uint32_t unresolved_ = 0;
+    std::string unresolved_detail_;
     uint64_t signature_hash_ = 0;
     uint64_t hash_ = 0;
     bool has_heap_indexed_ = false;

@@ -21,6 +21,8 @@
 
 #include "gpu/d3d12_guest_resources.h"
 #include "gpu/descriptor_words.h"
+#include "gpu/drop_table.h"
+#include "gpu/gpu_va_watch.h"
 #include "gpu/present_pacing.h"
 #include "guest/boot.h"
 #include "os/os_shim.h"
@@ -2707,9 +2709,18 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     if (!usable()) {
         return;
     }
+    const PipelineState* skip_pso = nullptr;  // tabled per shader identity once the work type is known
     const auto skip = [&](xbox::Counter counter) {
         device_->count(counter);
         count_work(Work::IndirectExecutionsSkipped);
+        if (skip_pso != nullptr) {
+            const bool dispatch = skip_pso == compute_pso_;
+            for (uint64_t id : skip_pso->shader_identities()) {
+                if (id != 0) {
+                    drop_table().record(id, DropTable::Reason::IndirectSkipped, dispatch);
+                }
+            }
+        }
         switch (counter) {
         case xbox::Counter::IndirectVertexIndexArgsSkipped:
             count_work(Work::IndirectVertexIndexArgsSkipped);
@@ -2770,6 +2781,7 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
     Resource* count = count_pointer != 0 ? resource(InterfaceArg<IResourceHost>::resolve(count_pointer)) : nullptr;
     const bool graphics = e.kind != bridge::IndirectKind::Dispatch;
     PipelineState* pso = graphics ? graphics_pso_ : compute_pso_;
+    skip_pso = pso;
     // Only single-argument signatures (no root argument / view changes per command) are expressed.
     const uint32_t min_stride =
         e.kind == bridge::IndirectKind::DrawIndexed
@@ -2828,7 +2840,12 @@ void CommandList::ExecuteIndirect(com::CallContext& ctx) {
         pinned_.push_back(com::Ref<com::ComObject>::share(count));
     }
     const bridge::BridgeStats reuse_before = bridge_.stats();
-    const bool executed = bridge_.ExecuteIndirect(e);
+    bool executed = false;
+    {
+        const std::vector<uint64_t>* ids = pso != nullptr ? &pso->shader_identities() : nullptr;
+        const va_watch::ScopedWork work("ExecuteIndirect", ids != nullptr && !ids->empty() ? ids->front() : 0);
+        executed = bridge_.ExecuteIndirect(e);
+    }
     count_object_reuse(reuse_before, bridge_.stats());
     if (!executed) {
         skip(e.kind == bridge::IndirectKind::DispatchMesh ? xbox::Counter::IndirectMeshSkipped

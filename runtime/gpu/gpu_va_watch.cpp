@@ -74,6 +74,9 @@ bool parse_u64(std::string_view s, uint64_t* out) {
     return true;
 }
 
+thread_local const char* t_work_call = nullptr;
+thread_local uint64_t t_work_identity = 0;
+
 // Logs and counts one event; caller holds the mutex.
 void record_locked(State& s, const char* kind, uint64_t va, uint64_t size, const std::string& range,
                    const std::string& detail) {
@@ -202,11 +205,27 @@ bool touch(const char* kind, uint64_t va, uint64_t size, const std::string& deta
     std::lock_guard<std::mutex> lock(s.mutex);
     for (const Range& r : s.ranges) {
         if (va < r.end && r.begin < end) {
+            if (t_work_call != nullptr) {
+                record_locked(s, kind, va, size, r.label,
+                              detail + ", " + t_work_call + " pipeline " + hex(t_work_identity));
+                return true;
+            }
             record_locked(s, kind, va, size, r.label, detail);
             return true;
         }
     }
     return false;
+}
+
+ScopedWork::ScopedWork(const char* call, uint64_t identity)
+    : prev_call_(t_work_call), prev_identity_(t_work_identity) {
+    t_work_call = call;
+    t_work_identity = identity;
+}
+
+ScopedWork::~ScopedWork() {
+    t_work_call = prev_call_;
+    t_work_identity = prev_identity_;
 }
 
 void watch_handle(uint64_t handle, uint64_t va) {

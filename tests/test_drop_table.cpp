@@ -29,6 +29,9 @@ int main() {
     CHECK(has(d, "\"hash\": \"0x0000000000000abc\", \"draws\": 3, \"dispatches\": 1"));
     CHECK(has(d, "\"no_shader_module\":3"));
     CHECK(has(d, "\"mesh_refused\":1"));
+    DropTable ind;  // an ExecuteIndirect the layer does not express, keyed by the shader hash
+    ind.record(0xbeef, DropTable::Reason::IndirectSkipped, true, 5);
+    CHECK(has(ind.detail_json(), "\"indirect_skipped\":5"));
 
     DropTable pp;  // a draw skipped while its pipeline is still compiling, keyed by the shader hash
     pp.record(0xfeed, DropTable::Reason::PipelinePending, false, 2);
