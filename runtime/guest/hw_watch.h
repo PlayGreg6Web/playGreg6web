@@ -54,7 +54,9 @@ struct HwWatchTestHooks {
 // gets one JSON line per trap or re-arm, timed by `elapsed_ms` (the boot report's clock). Threads
 // are armed by suspending them briefly on a pool of helper threads; a target whose suspension does
 // not land quickly (`arm_slow`) keeps its job in flight and is armed when it does (`arm_late`), and
-// is never handed a second job meanwhile. No-op (false) without specs or off Windows.
+// is never handed a second job meanwhile. A thread still starting up (before its start routine ran) is left
+// alone and retried each scan: its debug registers would be lost, so it is reported armed only once
+// they read back. No-op (false) without specs or off Windows.
 bool start_hw_watch(std::vector<HwWatchSpec> specs,
                     const std::string& out_path,
                     std::function<bool(uint64_t va, void* dst, size_t len)> read,
