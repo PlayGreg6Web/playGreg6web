@@ -1,9 +1,8 @@
 <#
 .SYNOPSIS
   Rebuild the standard shader pack from a pipeline dump with the current translator and write it to a NEW versioned
-  directory (the old pack is never touched). Chains the documented tools: the `pack_rdna2_reasons` example (`pack-rdna2` plus
-  the per-binding unresolved reasons the --json summary does not carry yet), tools/stage_reflection_sidecar.py
-  (--unresolved-sources --unresolved-reasons) and, with -MergeWith, tools/merge_wgsl_packs.py.
+  directory (the old pack is never touched). Chains the documented tools: `playgta6-shaders pack-rdna2`,
+  tools/stage_reflection_sidecar.py (--unresolved-sources) and, with -MergeWith, tools/merge_wgsl_packs.py.
 .EXAMPLE
   .\tools\build_shader_pack.ps1 -Dump D:\pg6\dump -MergeWith D:\pg6\old\merged.wgsl.pack
   $env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_native.ps1 -Prebuilt
@@ -59,7 +58,6 @@ $parts = Join-Path $OutDir "parts"
 if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null }
 $pack = Join-Path $parts "std.wgsl.pack"
 $summary = Join-Path $parts "pack.json"
-$reasons = Join-Path $parts "reasons.json"
 $preferFirst = $MergeWith.Count -gt 0
 $jobArgs = if ($Jobs -gt 0) { @("--jobs", $Jobs) } else { @() }
 # Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
@@ -89,13 +87,13 @@ $buildInfo = Join-Path $OutDir "build-info.json"
 Push-Location $repo
 try {
     Write-Host "[pack] translating $Dump -> $pack"
-    # The --json summary is ~160 MB: the example writes it straight to a file instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--example", "pack_rdna2_reasons", "--", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json-out", "`"$summary`"", "--reasons-out", "`"$reasons`"") + $jobArgs
+    # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $jobArgs
     if ($DryRun) {
         Write-Host "[dry-run] build-info.json -> $buildInfo"
         Write-Host (Get-BuildInfo "dry-run" "")
-        Write-Host "[dry-run] cargo $($cargoArgs -join ' ')"
-        Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack"
+        Write-Host "[dry-run] cargo $($cargoArgs -join ' ') > $summary"
+        Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --verify-pack $pack"
         $stampFlag = if ($Manifest) { " --manifest-used" } else { "" }
         Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $pack --repo $repo --emit-interstage$stampFlag"
         if ($MergeWith.Count -gt 0) {
@@ -106,9 +104,9 @@ try {
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
-    $p = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru
-    if ($p.ExitCode -ne 0) { throw "pack_rdna2_reasons failed (exit $($p.ExitCode))" }
-    & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack
+    $p = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
+    if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }
+    & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack
     if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }
     $stampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $pack, "--repo", $repo, "--emit-interstage")
     if ($Manifest) { $stampArgs += "--manifest-used" }

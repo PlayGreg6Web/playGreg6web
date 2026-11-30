@@ -3017,7 +3017,7 @@ mod tests {
         assert!(small_out.wgsl.contains("array<vec4<u32>, 3>"));
         assert!(
             small_json.contains(
-                "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2}"
+                "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
             ),
             "JSON:\n{small_json}"
         );
@@ -3034,30 +3034,30 @@ mod tests {
         assert!(multi_out.wgsl.contains("array<vec4<u32>, 6>"));
         assert!(
             multi_json.contains(
-                "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1}"
+                "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
             ),
             "JSON:\n{multi_json}"
         );
         assert!(
             multi_json.contains(
-                "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5}"
+                "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5, \"unresolved_reason\": \"descriptor_loaded_from_cbv_or_buffer\"}"
             ),
             "JSON:\n{multi_json}"
         );
 
-        // pack-rdna2 --json emits the same tight binding metadata for all packed shaders
+        // pack-rdna2 --json emits the same tight binding metadata and unresolved reasons for all packed shaders
         let (pack_json, _) = format_and_write_pack_rdna2(&in_dir, &out_pack, true)
             .expect("pack-rdna2 --json should succeed");
         assert!(
-            pack_json.contains("\"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2"),
+            pack_json.contains("\"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2, \"unresolved_reason\": \"system_or_unmapped_sgpr\""),
             "pack JSON:\n{pack_json}"
         );
         assert!(
-            pack_json.contains("\"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1"),
+            pack_json.contains("\"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1, \"unresolved_reason\": \"system_or_unmapped_sgpr\""),
             "pack JSON:\n{pack_json}"
         );
         assert!(
-            pack_json.contains("\"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5"),
+            pack_json.contains("\"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5, \"unresolved_reason\": \"descriptor_loaded_from_cbv_or_buffer\""),
             "pack JSON:\n{pack_json}"
         );
 

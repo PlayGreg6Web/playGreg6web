@@ -138,7 +138,10 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         dump.mkdir()
         (dump / "manifest.json").write_text("{}", encoding="utf-8")
         out = self.run_script("build_shader_pack.ps1", "-Dump", str(dump), "-OutDir", str(self.tmp / "out"))
-        self.assertIn(f'pack_rdna2_reasons -- "{dump}" --manifest "{dump / "manifest.json"}" --best-effort --out', out)
+        self.assertIn(f'pack-rdna2 "{dump}" --manifest "{dump / "manifest.json"}" --best-effort --out', out)
+        self.assertNotIn("pack_rdna2_reasons", out)
+        self.assertNotIn("--unresolved-reasons", out)
+        self.assertIn("--unresolved-sources --verify-pack", out)
         self.assertFalse((self.tmp / "out").exists(), "dry run must not create the output directory")
         other = self.tmp / "other.json"
         other.write_text("{}", encoding="utf-8")

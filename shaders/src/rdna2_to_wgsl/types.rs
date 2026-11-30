@@ -782,6 +782,11 @@ pub(crate) fn write_wgsl_bindings_json(
                     out.push_str("}}");
                 }
             }
+        } else if let Some(reason) = b.unresolved_reason
+            && !reason.is_empty()
+        {
+            out.push_str(", \"unresolved_reason\": ");
+            write_json_string(out, reason);
         }
         out.push('}');
         if i + 1 < bindings.len() {
@@ -1099,4 +1104,112 @@ impl fmt::Display for Rdna2TranslateError {
 }
 
 impl std::error::Error for Rdna2TranslateError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_wgsl_bindings_json_emits_unresolved_reason_only_when_source_is_none() {
+        let bindings = vec![
+            WgslBindingInfo {
+                group: 0,
+                binding: 0,
+                kind: "uniform",
+                name: "cb0".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: Some(32),
+                highest_vec4_offset: Some(1),
+                source: Some(WgslBindingSource::Table {
+                    user_sgpr: 8,
+                    table_byte_offset: 0,
+                }),
+                // Even if manually populated alongside Some(source), must be omitted.
+                unresolved_reason: Some("should_not_appear"),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 1,
+                kind: "texture_2d",
+                name: "tex0".to_string(),
+                view_dimension: Some("2d"),
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: None,
+                unresolved_reason: Some("dynamic_offset_unbounded"),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 2,
+                kind: "sampler",
+                name: "samp0".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: None,
+                unresolved_reason: None,
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 3,
+                kind: "sampler",
+                name: "samp1".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: None,
+                unresolved_reason: Some(""),
+            },
+            WgslBindingInfo {
+                group: 0,
+                binding: 4,
+                kind: "read-only-storage",
+                name: "sbuf0".to_string(),
+                view_dimension: None,
+                storage_format: None,
+                min_binding_size_bytes: None,
+                highest_vec4_offset: None,
+                source: None,
+                unresolved_reason: Some("escape\"quote\\slash"),
+            },
+        ];
+
+        let mut out = String::new();
+        write_wgsl_bindings_json(&mut out, &bindings, "  ");
+        assert!(
+            out.contains(
+                "    {\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1, \"source\": {\"user_sgpr\": 8, \"table_byte_offset\": 0}},"
+            ),
+            "JSON:\n{out}"
+        );
+        assert!(
+            !out.contains("should_not_appear"),
+            "resolved binding must omit unresolved_reason:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "    {\"group\": 0, \"binding\": 1, \"kind\": \"texture_2d\", \"name\": \"tex0\", \"view_dimension\": \"2d\", \"unresolved_reason\": \"dynamic_offset_unbounded\"},"
+            ),
+            "JSON:\n{out}"
+        );
+        assert!(
+            out.contains("    {\"group\": 0, \"binding\": 2, \"kind\": \"sampler\", \"name\": \"samp0\"},"),
+            "None unresolved_reason must be omitted:\n{out}"
+        );
+        assert!(
+            out.contains("    {\"group\": 0, \"binding\": 3, \"kind\": \"sampler\", \"name\": \"samp1\"},"),
+            "empty unresolved_reason must be omitted:\n{out}"
+        );
+        assert!(
+            out.contains(
+                "    {\"group\": 0, \"binding\": 4, \"kind\": \"read-only-storage\", \"name\": \"sbuf0\", \"unresolved_reason\": \"escape\\\"quote\\\\slash\"}\n"
+            ),
+            "unresolved_reason must be JSON-escaped:\n{out}"
+        );
+    }
+}
 

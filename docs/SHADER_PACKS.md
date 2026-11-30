@@ -23,7 +23,7 @@ $env:PLAYGTA6_NATIVE_SHADER_PACK = "<printed merged.wgsl.pack>"; .\tools\play_na
 ```
 
 It writes `work/shader-packs/<short commit>[-N]/` (never overwrites; `-OutDir` picks another) with `merged.wgsl.pack`
-(+ `.reflect.json`), `parts/` (the plain new pack, `pack.json`, `reasons.json`) and `build-info.json` (the lineage record,
+(+ `.reflect.json`), `parts/` (the plain new pack and `pack.json`) and `build-info.json` (the lineage record,
 below). Cost: a release build of the translator, a few minutes of translation, ~4 GB of output. `-DryRun` prints the plan,
 the resolved manifest and the `build-info.json` it would write.
 
@@ -44,8 +44,8 @@ hides a translator fix. The old pack must have its `.reflect.json` next to it.
 
 | Step | Tool | Flags that matter |
 |---|---|---|
-| translate | `cargo run --release -p playgta6-shaders --example pack_rdna2_reasons` (= `pack-rdna2` + reasons) | `--manifest <dump>/manifest.json` pairs stages and gives the render-target formats (`rtv_formats`); without it every uint/sint fragment output is typed Float and the pipeline fails (pack6). `--best-effort` records a vertex shader that lacks outputs a paired fragment shader reads as a failure and packs the rest; without it one such pair fails the whole pack (16 failures in pack7/8). `--json-out` the ~145 MB per-stage summary, `--reasons-out` the per-binding unresolved reasons, `--jobs N` threads |
-| sidecar | `tools/stage_reflection_sidecar.py` | `--unresolved-sources` keeps stages with unresolved bindings (otherwise they get no entry), `--unresolved-reasons reasons.json` stores `{"unresolved": "<reason>"}` instead of `true` (#2572), `--verify-pack` checks TOC against sidecar |
+| translate | `cargo run --release -p playgta6-shaders -- pack-rdna2` | `--manifest <dump>/manifest.json` pairs stages and gives the render-target formats (`rtv_formats`); without it every uint/sint fragment output is typed Float and the pipeline fails (pack6). `--best-effort` records a vertex shader that lacks outputs a paired fragment shader reads as a failure and packs the rest; without it one such pair fails the whole pack (16 failures in pack7/8). `--json` writes the ~145 MB per-stage summary including each unresolved binding's `unresolved_reason` (redirected to `pack.json`), `--jobs N` threads |
+| sidecar | `tools/stage_reflection_sidecar.py` | `--unresolved-sources` keeps stages with unresolved bindings (otherwise they get no entry) and reads each binding's `unresolved_reason` directly from `pack.json` into `{"unresolved": "<reason>"}`, `--verify-pack` checks TOC against sidecar |
 | merge | `tools/merge_wgsl_packs.py` | `--prefer-first` (above), `--verify` streams the written pack back (UTF-8, SHA-256, TOC vs sidecar), stage conflicts (same hash, different stage) are counted in the report; WGPK v1 while offsets fit in u32, else v2 |
 
 `-Manifest` overrides the dump's `manifest.json`, `-Jobs` limits threads. The script warns when the dump has no manifest.

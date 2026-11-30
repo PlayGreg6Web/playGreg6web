@@ -1880,6 +1880,33 @@ class SidecarTests(unittest.TestCase):
         self.assertEqual(bindings[2]["source"], {"unresolved": True})
         self.assertEqual(bindings[3]["source"], {"unresolved": True})
 
+    def test_pack_json_inline_unresolved_reason_flows_to_reflect_json_without_reasons_file(self):
+        # End-to-end check for #663/#2572 follow-up: pack-rdna2 --json emits "unresolved_reason"
+        # directly on source-less bindings, so stage_reflection_sidecar.py --unresolved-sources
+        # writes {"unresolved": "<reason>"} into .reflect.json without needing --unresolved-reasons.
+        entry = self._sourceless_fragment("0x00000000000000f9", ["texture_2d", "sampler"])
+        entry["bindings"][1]["unresolved_reason"] = "dynamic_offset_unbounded"
+        entry["bindings"][2]["unresolved_reason"] = "unsupported_salu_op"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "pack.json"
+            out = Path(tmp) / "pk.wgsl.pack.reflect.json"
+            src.write_text(json.dumps({"entries": [entry]}), encoding="utf-8")
+            stdout = io.StringIO()
+            with redirect_stdout(stdout):
+                rc = sidecar.main([str(src), "--out", str(out), "--unresolved-sources", "--json"])
+            self.assertEqual(rc, 0)
+            summary = json.loads(stdout.getvalue())
+            fresh = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(fresh["version"], 3)
+        stage_bindings = fresh["stages"]["0x00000000000000f9"]["bindings"]
+        self.assertEqual(stage_bindings[0]["source"], {"user_sgpr": 8, "table_byte_offset": 288})
+        self.assertEqual(stage_bindings[1]["source"], {"unresolved": "dynamic_offset_unbounded"})
+        self.assertEqual(stage_bindings[2]["source"], {"unresolved": "unsupported_salu_op"})
+        self.assertEqual(
+            summary["unresolved_by_reason"],
+            {"dynamic_offset_unbounded": 1, "unsupported_salu_op": 1},
+        )
+
     def test_unresolved_reasons_file_cli_fills_reasons_(self):
         entry = self._sourceless_fragment("0x00000000000000f8", ["texture_2d", "sampler"])
         reasons = {"0x00000000000000f8": {"0:1": "cfg_join_conflict", "0:2": "descriptor_loaded_from_cbv_or_buffer"}}

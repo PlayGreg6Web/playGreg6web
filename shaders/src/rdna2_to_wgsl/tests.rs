@@ -788,7 +788,7 @@ fn translates_frame1_vertex_shader_with_24b_offsets_and_all_new_opcodes() {
     let json = out.to_json();
     assert!(json.contains("\"bindings\": ["), "JSON:\n{json}");
     assert!(
-        json.contains("{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 16, \"highest_vec4_offset\": 0}"),
+        json.contains("{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 16, \"highest_vec4_offset\": 0, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"),
         "JSON:\n{json}"
     );
 }
@@ -979,15 +979,15 @@ fn bindings_json_accurately_lists_all_emitted_group_binding_declarations() {
 
     let json = out.to_json();
     assert!(
-        json.contains("{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 16, \"highest_vec4_offset\": 0}"),
+        json.contains("{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 16, \"highest_vec4_offset\": 0, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"),
         "JSON:\n{json}"
     );
     assert!(
-        json.contains("{\"group\": 0, \"binding\": 1, \"kind\": \"texture_2d\", \"name\": \"tex0\", \"view_dimension\": \"2d\"}"),
+        json.contains("{\"group\": 0, \"binding\": 1, \"kind\": \"texture_2d\", \"name\": \"tex0\", \"view_dimension\": \"2d\", \"unresolved_reason\": \"unwritten_sgpr\"}"),
         "JSON:\n{json}"
     );
     assert!(
-        json.contains("{\"group\": 0, \"binding\": 2, \"kind\": \"sampler\", \"name\": \"samp0\"}"),
+        json.contains("{\"group\": 0, \"binding\": 2, \"kind\": \"sampler\", \"name\": \"samp0\", \"unresolved_reason\": \"loaded_from_unknown_ptr\"}"),
         "JSON:\n{json}"
     );
 }
@@ -1414,7 +1414,7 @@ fn tight_cbv_sizing_48_byte_frame1_cbv_avoids_256_byte_overdeclaration() {
     let json = out.to_json();
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
@@ -1468,7 +1468,7 @@ fn tight_cbv_sizing_large_cbv_reads_vec4_20_without_clamping() {
     let json = out.to_json();
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 336, \"highest_vec4_offset\": 20}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 336, \"highest_vec4_offset\": 20, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
@@ -1540,13 +1540,13 @@ fn tight_cbv_sizing_multiple_cbvs_sized_independently() {
     let json = out.to_json();
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5}"
+            "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5, \"unresolved_reason\": \"descriptor_loaded_from_cbv_or_buffer\"}"
         ),
         "JSON:\n{json}"
     );

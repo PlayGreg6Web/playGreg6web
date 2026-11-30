@@ -355,7 +355,13 @@ fn packs_synthetic_fullscreen_vs_and_textured_splash_ps_round_trip_wgpk() {
     );
     assert!(
         summary_json.contains(
-            "{\"group\": 0, \"binding\": 1, \"kind\": \"texture_2d\", \"name\": \"tex0\", \"view_dimension\": \"2d\"}"
+            "{\"group\": 0, \"binding\": 1, \"kind\": \"texture_2d\", \"name\": \"tex0\", \"view_dimension\": \"2d\", \"unresolved_reason\": \"unwritten_sgpr\"}"
+        ),
+        "JSON:\n{summary_json}"
+    );
+    assert!(
+        summary_json.contains(
+            "{\"group\": 0, \"binding\": 2, \"kind\": \"sampler\", \"name\": \"samp0\", \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{summary_json}"
     );
@@ -587,25 +593,25 @@ fn pack_rdna2_blobs_emits_tight_cbv_sizes_and_binding_metadata_in_json() {
     let json = result.summary.to_json();
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 48, \"highest_vec4_offset\": 2, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 336, \"highest_vec4_offset\": 20}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 336, \"highest_vec4_offset\": 20, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1}"
+            "{\"group\": 0, \"binding\": 0, \"kind\": \"uniform\", \"name\": \"cb0\", \"min_binding_size_bytes\": 32, \"highest_vec4_offset\": 1, \"unresolved_reason\": \"system_or_unmapped_sgpr\"}"
         ),
         "JSON:\n{json}"
     );
     assert!(
         json.contains(
-            "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5}"
+            "{\"group\": 0, \"binding\": 16, \"kind\": \"uniform\", \"name\": \"cb1\", \"min_binding_size_bytes\": 96, \"highest_vec4_offset\": 5, \"unresolved_reason\": \"descriptor_loaded_from_cbv_or_buffer\"}"
         ),
         "JSON:\n{json}"
     );
@@ -1158,6 +1164,84 @@ fn pack_rdna2_sources_combines_manifest_and_directory_with_manifest_precedence()
     assert!(ps_entry.wgsl.contains("fn fs_main("));
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn pack_summary_json_emits_unresolved_reason_only_for_sourceless_bindings() {
+    // Resolved CBV loaded from descriptor table in s8 (offset 0) + unresolved texture on unwritten s[16:23] + sampler on s[4:7].
+    // s_load_dwordx4 s[12:15], s[8:9], 0x0   (sbase_pair = 4 -> s[8:9], op=0x02)
+    // s_buffer_load_dwordx4 s[24:27], s[12:15], 0x0 (sbase_pair = 6 -> s[12:15], op=0x0A)
+    // v_interp_p1_f32 v2, v0, attr0.x; v_interp_p2_f32 v2, v1, attr0.x
+    // v_interp_p1_f32 v3, v0, attr0.y; v_interp_p2_f32 v3, v1, attr0.y
+    // image_sample v[4:7], v[2:3], s[16:23], s[4:7] dmask:0xf dim:1 (srsrc=4, ssamp=1)
+    // exp mrt0 v4, v5, v6, v7 done vm
+    // s_endpgm
+    let mut words = Vec::new();
+    words.extend_from_slice(&enc_smem(0x02, 12, 4, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_smem(0x0A, 24, 6, 0x7D, 0x00, false, false));
+    words.push(enc_vintrp(0, 2, 0, 0, 0));
+    words.push(enc_vintrp(1, 2, 0, 0, 1));
+    words.push(enc_vintrp(0, 3, 0, 1, 0));
+    words.push(enc_vintrp(1, 3, 0, 1, 1));
+    words.extend_from_slice(&enc_mimg(0x20, 0xF, 1, 2, 4, 4, 1));
+    words.push(enc_vop2(0x03, 4, 24, 4)); // v_add_f32 v4, s24, v4 so cb0 stays live
+    words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [4, 5, 6, 7]));
+    words.push(enc_sopp(0x01, 0));
+
+    let blobs = vec![Rdna2BlobInput::new(
+        "ps_0000000000000901.rdna2",
+        words_to_bytes(&words),
+    )];
+    let result = pack_rdna2_blobs(&blobs, &Rdna2PackOptions::default())
+        .expect("pack_rdna2_blobs should succeed");
+    let entry = &result.summary.entries[0];
+    let cb0 = entry
+        .bindings
+        .iter()
+        .find(|b| b.kind == "uniform")
+        .expect("resolved cb0 binding");
+    assert!(cb0.source.is_some(), "cb0 should have resolved table source");
+    assert!(cb0.unresolved_reason.is_none());
+
+    let tex0 = entry
+        .bindings
+        .iter()
+        .find(|b| b.kind == "texture_2d")
+        .expect("unresolved tex0 binding");
+    assert!(tex0.source.is_none());
+    assert_eq!(tex0.unresolved_reason, Some("unwritten_sgpr"));
+
+    let json = result.summary.to_json();
+    let parsed = json::JsonParser::new(&json)
+        .parse_root()
+        .expect("pack summary JSON must parse cleanly");
+    let bindings = parsed
+        .get("entries")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+        .and_then(|e| e.get("bindings"))
+        .and_then(|v| v.as_array())
+        .expect("entries[0].bindings");
+
+    let cb0_json = bindings
+        .iter()
+        .find(|b| b.get("kind").and_then(|v| v.as_str()) == Some("uniform"))
+        .expect("cb0 JSON entry");
+    assert!(cb0_json.get("source").is_some());
+    assert!(
+        cb0_json.get("unresolved_reason").is_none(),
+        "resolved binding must omit unresolved_reason: {json}"
+    );
+
+    let tex0_json = bindings
+        .iter()
+        .find(|b| b.get("kind").and_then(|v| v.as_str()) == Some("texture_2d"))
+        .expect("tex0 JSON entry");
+    assert!(tex0_json.get("source").is_none());
+    assert_eq!(
+        tex0_json.get("unresolved_reason").and_then(|v| v.as_str()),
+        Some("unwritten_sgpr")
+    );
 }
 
 #[path = "tests_budget.rs"]

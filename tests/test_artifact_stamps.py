@@ -463,7 +463,8 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn("stale shader pack detected", proc.stdout)
         self.assertIn("auto-repacking with pipeline dump", proc.stdout)
-        self.assertIn("pack_rdna2_reasons", proc.stdout)
+        self.assertIn("pack-rdna2", proc.stdout)
+        self.assertNotIn("pack_rdna2_reasons", proc.stdout)
         self.assertIn("merged.wgsl.pack", proc.stdout)
         self.assertNotIn("--allow-stale", proc.stdout)
 
@@ -500,7 +501,7 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
                 )
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertIn("--allow-stale", proc.stdout)
-                self.assertNotIn("pack_rdna2_reasons", proc.stdout)
+                self.assertNotIn("pack-rdna2", proc.stdout)
 
     def test_play_local_fresh_stamped_pack_skips_repack_and_no_allow_stale(self) -> None:
         artifact_stamps.write_shader_pack_stamp(self.pack, repo_root=self.repo, manifest_used=True)
@@ -516,7 +517,7 @@ class TestPlayLocalAutoRepackPowerShell(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertNotIn("auto-repacking", proc.stdout)
-        self.assertNotIn("pack_rdna2_reasons", proc.stdout)
+        self.assertNotIn("pack-rdna2", proc.stdout)
         self.assertNotIn("--allow-stale", proc.stdout)
 
 
