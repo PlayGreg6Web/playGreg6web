@@ -2151,7 +2151,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
         readers.emplace_back([&] {
             uint64_t sink = 0;
             while (!stop.load()) {
-                std::unique_lock<std::mutex> hold;
+                VirtualMemoryArena::ReadHold hold;
                 const uint8_t* p = arena().host_ptr_const_held(va, k64K, hold);
                 if (p != nullptr) {
                     sink += *static_cast<const volatile uint8_t*>(p);  // the first byte: a read of an unmapped view faults
@@ -2174,7 +2174,7 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
     CHECK(reads.load() > 0);
     CHECK(arena().unmap_shared(va, k64K));
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(va, k64K, hold) == nullptr);
     }
     CHECK(arena().release(va));
@@ -2184,34 +2184,42 @@ void test_shared_view_unmap_never_faults_a_locked_reader() {
 
 // A host fault inside a held view (content_hash under a GuestRangeView hold) reports on the
 // faulting thread, which still holds the arena lock: under DiagnosticReads the report's guest reads
-// on that thread fail fast instead of self-deadlocking (MSVC: resource_deadlock_would_occur ->
-// terminate -> exit 9 with no report); other threads' reads are unaffected.
+// on that thread only try the lock (never a blocking self-wait: MSVC resource_deadlock_would_occur ->
+// terminate -> exit 9 with no report). The hold is shared, so they read the bytes, as do other
+// threads; while a thread waits to change the page metadata they fail fast instead.
 void test_diagnostic_reads_do_not_block_on_a_held_arena_lock() {
     Pages pages;
     CHECK(pages.host != nullptr);
     std::memcpy(pages.page(0), "diag", 4);
     uint32_t word = 0;
     {
-        std::unique_lock<std::mutex> hold;
+        VirtualMemoryArena::ReadHold hold;
         CHECK(arena().host_ptr_const_held(pages.va, 64, hold) == pages.page(0));
         CHECK(hold.owns_lock());
         const VirtualMemoryArena::DiagnosticReads diagnostic;
         CHECK(VirtualMemoryArena::DiagnosticReads::active());
-        const auto start = std::chrono::steady_clock::now();
-        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (this thread): not readable
-        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
-        // Another thread (no scope) still waits for the lock as usual and reads after release.
+        CHECK(arena().read(pages.va, &word, sizeof(word)));  // shared with this thread's hold
+        CHECK(std::memcmp(&word, "diag", 4) == 0);
+        // Another thread (no scope) reads while the view is held.
         std::atomic<bool> other_read{false};
         std::thread other([&] {
             CHECK(!VirtualMemoryArena::DiagnosticReads::active());
             uint32_t w = 0;
             other_read.store(arena().read(pages.va, &w, sizeof(w)) && std::memcmp(&w, "diag", 4) == 0);
         });
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-        CHECK(!other_read.load());
-        hold.unlock();
         other.join();
         CHECK(other_read.load());
+        // A protection change waits for the hold; meanwhile this thread's diagnostic read fails fast.
+        std::atomic<bool> changed{false};
+        std::thread changer([&] { changed.store(arena().protect(pages.va, k64K, PageProtect::ReadWrite)); });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        CHECK(!changed.load());
+        const auto start = std::chrono::steady_clock::now();
+        CHECK(!arena().read(pages.va, &word, sizeof(word)));  // busy (a waiting writer): not readable
+        CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(2));
+        hold.unlock();
+        changer.join();
+        CHECK(changed.load());
         CHECK(arena().read(pages.va, &word, sizeof(word)));  // free again: the scope reads normally
         CHECK(std::memcmp(&word, "diag", 4) == 0);
     }

@@ -305,10 +305,10 @@ public:
 
     // Fault reporting reads guest memory (backtraces, the report) on the faulting thread, and that
     // thread may hold this arena's lock: a host fault inside a GuestRangeView / host_ptr_const_held
-    // hold (content_hash in flush_cpu_buffers). A blocking lock there self-deadlocks (MSVC throws
-    // resource_deadlock_would_occur, the process terminates with exit 9 and no report). While a
-    // DiagnosticReads scope is alive on a thread, read() there only tries the lock, for a bounded
-    // time, and reads as "not readable" when it stays busy.
+    // hold (content_hash in flush_cpu_buffers). That hold is shared, but a mutator waiting for it
+    // keeps new readers out, so a blocking read there would wait on itself. While a DiagnosticReads
+    // scope is alive on a thread, read() there only tries the lock, for a bounded time, and reads
+    // as "not readable" when it stays busy.
     class DiagnosticReads {
     public:
         DiagnosticReads();
@@ -331,11 +331,30 @@ public:
     // commits and reservations: the backing is contiguous.
     uint8_t* host_ptr(uint64_t addr, size_t len = 1);
     const uint8_t* host_ptr_const(uint64_t addr, size_t len = 1) const;
-    // As host_ptr_const, but on success the arena's lock stays held in `hold` (the pointer stays
-    // valid, i.e. no other thread can decommit / release / remap its pages, until `hold` is
+    // A shared hold on the arena lock (what host_ptr_const_held hands out): other readers and views
+    // go on, anything that changes reservations or page metadata waits until it is released.
+    class ReadHold {
+    public:
+        ReadHold() = default;
+        ReadHold(ReadHold&& other) noexcept : arena_(std::exchange(other.arena_, nullptr)) {}
+        ReadHold& operator=(ReadHold&& other) noexcept;
+        ReadHold(const ReadHold&) = delete;
+        ReadHold& operator=(const ReadHold&) = delete;
+        ~ReadHold() { unlock(); }
+        bool owns_lock() const { return arena_ != nullptr; }
+        explicit operator bool() const { return owns_lock(); }
+        void unlock();
+
+    private:
+        friend class VirtualMemoryArena;
+        explicit ReadHold(const VirtualMemoryArena& arena) : arena_(&arena) {}  // adopts a shared lock
+        const VirtualMemoryArena* arena_ = nullptr;
+    };
+    // As host_ptr_const, but on success the arena's lock stays held (shared) in `hold` (the pointer
+    // stays valid, i.e. no other thread can decommit / release / remap its pages, until `hold` is
     // released). On failure `hold` is empty. Use it when the bytes are read in place rather than
     // copied (a bare host_ptr_const pointer can be unmapped by another thread right after it returns).
-    const uint8_t* host_ptr_const_held(uint64_t addr, size_t len, std::unique_lock<std::mutex>& hold) const;
+    const uint8_t* host_ptr_const_held(uint64_t addr, size_t len, ReadHold& hold) const;
 
     // Unchecked translation (what lifted code does): guest_base() + va, and back.
     uint8_t* translate(uint64_t va) const {
@@ -484,7 +503,6 @@ private:
     void rw_unlock_shared() const;
     void rw_lock_exclusive() const;
     void rw_unlock_exclusive() const;
-    bool wait_for_held_lock_cleared(bool diagnostic) const;
 
     bool split_placeholder_locked(uint64_t addr, uint64_t size);
     bool coalesce_placeholders_locked(uint64_t addr, uint64_t size);
@@ -523,12 +541,10 @@ private:
     uint64_t backing_size_ = 0;
     uint64_t shared_zone_base_ = 0;  // O36: guest VA of the shared zone (top of the space)
     uint64_t shared_zone_size_ = 0;
-    // Lock hierarchy: mutex_ (Level 1: host_ptr_const_held & all mutators) -> rw_state_ (Level 2:
-    // starvation-free 32-bit atomic RW lock; shared for read/read_many/query/host_ptr*/is_shared/write,
-    // exclusive for mutators). held_lock_active_ stays false except while a host_ptr_const_held
-    // unique_lock<mutex_> is live, letting steady-state readers run concurrently without touching mutex_.
+    // Lock hierarchy: mutex_ (Level 1: all mutators) -> rw_state_ (Level 2: starvation-free 32-bit
+    // atomic RW lock; shared for read/read_many/query/host_ptr*/host_ptr_const_held/is_shared,
+    // exclusive for mutators, write and fill_committed).
     mutable std::mutex mutex_;
-    mutable std::atomic<bool> held_lock_active_{false};
     mutable std::atomic<uint32_t> rw_state_{0};
     mutable std::atomic<uint64_t> topology_gen_{0};
     // Sorted contiguous base-address index paired with address-stable Reservation objects.
