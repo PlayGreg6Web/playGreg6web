@@ -923,6 +923,17 @@ class PlayConvenienceTests(unittest.TestCase):
         self.assertIn("--live-executor", cmd)
         self.assertNotIn("--window", cmd)
 
+    def test_skip_shader_extras_pass_through_in_order(self):
+        # play_native.ps1 -SkipShader / -SafeSkips appends one `--skip-shader <hash>` per hash after `--`.
+        hashes = ["0x694fe11e60e62233", "0x15610435fedb6f03", "0x1d5ef96dc60f41ea", "0xc44a01d3b461347b"]
+        extra = ["--"]
+        for h in hashes:
+            extra += ["--skip-shader", h]
+        cmd = self._dry_command(extra + ["--overlay"])["command"]
+        got = [cmd[i + 1] for i, a in enumerate(cmd) if a == "--skip-shader"]
+        self.assertEqual(got, hashes)
+        self.assertIn("--overlay", cmd)
+
     def test_extra_window_becomes_live_executor_unless_shown(self):
         cmd = self._dry_command(["--", "--window", "--live-digest", "d.txt"])["command"]
         self.assertIn("--live-executor", cmd)

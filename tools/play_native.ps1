@@ -12,6 +12,9 @@
   without -MaxMs the run lasts 2 h. -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues); every start warns when behind origin/main. See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
   -Prebuilt: play the ready-made build in $env:PLAYGTA6_PREBUILT_DIR (default %LOCALAPPDATA%\playgta6\prebuilt, made by tools/update_prebuilt.ps1) with -TrustBuild; never builds, prints its source commit and how far behind origin/main it is.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
+  -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
+.EXAMPLE
+  .\tools\play_native.ps1 -Prebuilt -ShaderPack work\x.wgsl.pack -SafeSkips
 #>
 param(
     [string]$Exe = $env:PLAYGTA6_EXE,
@@ -37,10 +40,16 @@ param(
     [switch]$TrustBuild,
     [switch]$Update,
     [switch]$Prebuilt,
+    [object[]]$SkipShader = @(),
+    [switch]$SafeSkips,
+    [string[]]$ExtraArgs = @(),
     [switch]$DryRun,
     [switch]$Help
 )
 $ErrorActionPreference = "Stop"
+# Shaders whose draws hang the GPU; -SafeSkips skips them. Temporary: delete this list once the translator fix
+# (#2435) lands. Kept in one place so the hashes are not copied into docs or shell history.
+$SafeSkipShaders = @("0x694fe11e60e62233", "0x15610435fedb6f03", "0x1d5ef96dc60f41ea", "0xc44a01d3b461347b")
 if ($Help) {
     @"
 play_native.ps1: build (if stale) and play natively.
@@ -53,6 +62,9 @@ play_native.ps1: build (if stale) and play natively.
   -ConsoleTiming honor the title's sync interval (menus at the console's 30 fps instead of 60)
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
+  -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
+  -SafeSkips     skip the 4 known GPU-hang shaders (until the translator fix #2435 lands)
+  -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay')
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
   Keys: WASD stick, Enter/Space A, Backspace B, Tab View, Esc Menu, F11 fullscreen, F12 screenshot (PNG).
   Mouse look: keymap.ini [mouse] look = on; F8 releases/re-captures the cursor, a click re-captures.
@@ -104,6 +116,17 @@ if ($FreshSetup) { $argv += "--fresh-setup" }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }
 if ($SaveDir) { $argv += @("--save-dir", $SaveDir) }
+# An unquoted 0x... arrives as a number (negative when the high bit is set): format numbers back as 16 hex digits.
+$skips = @()
+foreach ($h in (@($SkipShader) + $(if ($SafeSkips) { $SafeSkipShaders } else { @() }))) {
+    $t = if ($h -is [long] -or $h -is [int] -or $h -is [uint64]) { "0x{0:x16}" -f $h } else { "$h".Trim().ToLowerInvariant() }
+    if ($t -notmatch '^(0x)?[0-9a-f]{1,16}$') { throw "-SkipShader: '$h' is not a shader hash (0x plus up to 16 hex digits)." }
+    if ($skips -notcontains $t) { $skips += $t }
+}
+$tail = @()
+foreach ($h in $skips) { $tail += @("--skip-shader", $h) }
+$tail += $ExtraArgs
+if ($tail.Count) { $argv += "--"; $argv += $tail }
 if ($DryRun) {
     if ($Prebuilt) { Write-Host "[dry-run] run dir: $(Join-Path $RunsDir $Name)" }
     Write-Host "[dry-run] build dir: $BuildDir; run name: $Name; input script: $InputScript (preset $preset); shader pack: $(if ($ShaderPack) { $ShaderPack } else { '(auto-picked by run_native_boot.py)' })"

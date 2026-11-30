@@ -29,6 +29,14 @@ build succeeded, so your playable copy is never broken; it records the source co
 `.\tools\play_native.ps1 -Prebuilt` starts it with `-TrustBuild` semantics (never builds) and prints the build's commit and
 how many commits it is behind `origin/main`. If commits since then touched `runtime/`, `recomp/`, `shaders/` or the boot harness, it also prints one "Prebuilt is N runtime commits behind" line plus the 3 newest subjects (`tools/prebuilt_stale.py`; informational only, never blocks or rebuilds). To use another folder: `$env:PLAYGTA6_PREBUILT_DIR = "D:\pg6-play"`.
 
+**Skipping shaders that hang the GPU.** `-SafeSkips` skips the 4 known hang shaders (until the translator fix #2435
+lands); `-SkipShader h1,h2` adds your own (each becomes a `--skip-shader`), and `-ExtraArgs` passes any other
+`playgta6_boot` option through:
+
+```powershell
+.\tools\play_native.ps1 -Prebuilt -ShaderPack <pack> -SafeSkips
+```
+
 **A prebuilt is read-only for the runners.** Runs from a prebuilt (any directory holding `prebuilt.json`, native or web) go to
 `%LOCALAPPDATA%\playgta6
 uns\<prebuilt-name>\<run>\` (else the sibling `<dir>-runs`); `-DryRun` and the run print that path. Nothing is created inside
