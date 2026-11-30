@@ -1291,6 +1291,7 @@
         Number.isInteger(options.chunkSize) && options.chunkSize > 0
           ? options.chunkSize
           : DEFAULT_IMMUTABLE_CHUNK_SIZE;
+      this._explicitChunkMaxBytes = options.maxBytes !== undefined;
       this.maxBytes =
         Number.isFinite(options.maxBytes) && options.maxBytes >= 0
           ? Math.floor(options.maxBytes)
@@ -1326,6 +1327,7 @@
         this.adaptiveSlabSizing && typeof AdaptivePolicyCtor === 'function'
           ? new AdaptivePolicyCtor({
               promoteSequentialReads: this.sequentialThresholdReads,
+              promoteSequentialBytes: options.adaptivePromoteSequentialBytes,
               largeReadSlabBytes: options.adaptiveLargeReadBytes,
               demoteRandomReads: options.adaptiveDemoteRandomReads,
             })
@@ -1333,7 +1335,7 @@
       if (this._adaptiveSlabPolicy && this._isSlabModeEnabled()) {
         // Split RAM cleanly between random chunks and sequential slabs within the slabMaxBytes cap.
         const totalCap = Math.max(this.chunkSize * 4, this.slabMaxBytes);
-        if (options.maxBytes === undefined) {
+        if (!this._explicitChunkMaxBytes) {
           const chunkShare = Math.min(64 * 1024 * 1024, Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)));
           this.maxBytes = chunkShare;
           this.slabMaxBytes = Math.max(this.slabSize * 2, totalCap - chunkShare);
@@ -1435,6 +1437,23 @@
       const opfsStoreMod = getOpfsStoreModule();
       const IoOpfsStoreCtor =
         options.opfsStoreCtor || (opfsStoreMod && opfsStoreMod.IoOpfsStore) || null;
+      const explicitOpfsAllowlist =
+        options.opfsL2Allowlist !== undefined
+          ? options.opfsL2Allowlist
+          : options.hotOpfsAllowlist !== undefined
+            ? options.hotOpfsAllowlist
+            : options.opfsHotRpfAllowlist;
+      // In adaptive world-streaming mode (default in live browser boots), allow all non-video
+      // `.rpf` archives into the quota-bounded SSD OPFS L2 cache (with hot boot archives
+      // `shaders.rpf`/`core_bvh4.rpf` eviction-protected) unless caller specifies an allowlist.
+      const resolvedOpfsAllowlist =
+        explicitOpfsAllowlist !== undefined
+          ? explicitOpfsAllowlist
+          : this.adaptiveSlabSizing &&
+              opfsStoreMod &&
+              typeof opfsStoreMod.isWorldStreamingOpfsL2Path === 'function'
+            ? opfsStoreMod.isWorldStreamingOpfsL2Path
+            : undefined;
       this._opfsStore =
         typeof IoOpfsStoreCtor === 'function'
           ? new IoOpfsStoreCtor({
@@ -1442,14 +1461,13 @@
               opfsCache: options.opfsCache,
               opfsDir: options.opfsDir,
               opfsL2Enabled: options.opfsL2Enabled,
-              opfsL2Allowlist: options.opfsL2Allowlist,
-              hotOpfsAllowlist: options.hotOpfsAllowlist,
-              opfsHotRpfAllowlist: options.opfsHotRpfAllowlist,
+              opfsL2Allowlist: resolvedOpfsAllowlist,
               opfsL2RequireEtag: options.opfsL2RequireEtag,
               maxPendingOpfsL2Writes: options.maxPendingOpfsL2Writes,
               maxPendingOpfsL2WriteBytes: options.maxPendingOpfsL2WriteBytes,
               maxOpfsL2WriteConcurrency: options.maxOpfsL2WriteConcurrency,
               opfsL2MaxBytes: options.opfsL2MaxBytes,
+              storageEstimate: options.storageEstimate,
               stats: this._stats,
               hitBuffers: this._opfsL2HitBuffers,
               getFetchImpl: () => this.fetchImpl,
@@ -1459,6 +1477,7 @@
               recordObservedHttpMeta: (u, sz, etag) => this._recordObservedHttpMeta(u, sz, etag),
               isDemandReadActive: () => this._activeDemandSlabFetches > 0,
               getDefaultUnitBytes: () => this.slabSize || this.chunkSize,
+              getCoveringSlabSize: () => (this._isSlabModeEnabled() ? this.slabSize : 0),
               getQuotaScaleBytes: () => this.slabMaxBytes || this.maxBytes,
             })
           : null;
@@ -1466,13 +1485,9 @@
       this.opfsL2RequireEtag = Boolean(options.opfsL2RequireEtag);
       this.opfsL2Allowlist = this._opfsStore
         ? this._opfsStore.opfsL2Allowlist
-        : options.opfsL2Allowlist !== undefined
-          ? options.opfsL2Allowlist
-          : options.hotOpfsAllowlist !== undefined
-            ? options.hotOpfsAllowlist
-            : options.opfsHotRpfAllowlist !== undefined
-              ? options.opfsHotRpfAllowlist
-              : FALLBACK_HOT_OPFS_RPF_ALLOWLIST;
+        : resolvedOpfsAllowlist !== undefined
+          ? resolvedOpfsAllowlist
+          : FALLBACK_HOT_OPFS_RPF_ALLOWLIST;
       this.maxPendingOpfsL2Writes = this._opfsStore
         ? this._opfsStore.maxPendingOpfsL2Writes
         : 64;
@@ -1482,9 +1497,9 @@
       this.maxOpfsL2WriteConcurrency = this._opfsStore
         ? this._opfsStore.maxOpfsL2WriteConcurrency
         : 4;
-      this.opfsL2MaxBytes = this._opfsStore
+      this._fallbackOpfsL2MaxBytes = this._opfsStore
         ? this._opfsStore.opfsL2MaxBytes
-        : 512 * 1024 * 1024;
+        : (opfsStoreMod && opfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES) || 2 * 1024 * 1024 * 1024;
 
       if (options.fileFingerprints instanceof Map) {
         for (const [p, fp] of options.fileFingerprints.entries()) {
@@ -1535,6 +1550,25 @@
       if (this._opfsStore) {
         this._opfsStore.opfsL2Enabled = Boolean(val);
       }
+    }
+
+    get opfsL2MaxBytes() {
+      return this._opfsStore ? this._opfsStore.opfsL2MaxBytes : this._fallbackOpfsL2MaxBytes;
+    }
+
+    set opfsL2MaxBytes(val) {
+      const next = Number.isFinite(val) && val >= 0 ? Math.floor(val) : this._fallbackOpfsL2MaxBytes;
+      this._fallbackOpfsL2MaxBytes = next;
+      if (this._opfsStore) {
+        this._opfsStore.opfsL2MaxBytes = next;
+      }
+    }
+
+    refreshOpfsQuotaBudget(estimateOverride = null) {
+      if (this._opfsStore && typeof this._opfsStore.refreshQuotaBudget === 'function') {
+        return this._opfsStore.refreshQuotaBudget(estimateOverride);
+      }
+      return Promise.resolve(null);
     }
 
     get _opfsDirKnownFiles() {
@@ -2790,6 +2824,32 @@
           continue;
         }
 
+        // Cross-tier RAM reuse: if a covering 2 MiB slab is already resident in `_slabs`,
+        // satisfy this aligned chunk directly from RAM instead of issuing a duplicate HTTP fetch.
+        if (this._isSlabModeEnabled() && this._slabs.size > 0 && this.slabSize >= this.chunkSize) {
+          const chunkStart = chunkIndex * this.chunkSize;
+          const parentSlabIdx = Math.floor(chunkStart / this.slabSize);
+          const parentSlabStart = parentSlabIdx * this.slabSize;
+          const relStart = chunkStart - parentSlabStart;
+          if (relStart + this.chunkSize <= this.slabSize) {
+            const parentKey = this._slabKey(url, parentSlabIdx);
+            const parentSlab = this._slabs.get(parentKey);
+            if (
+              parentSlab !== undefined &&
+              parentSlab.byteLength > relStart &&
+              (parentSlab.byteLength >= relStart + this.chunkSize ||
+                parentSlab.byteLength < this.slabSize)
+            ) {
+              this._touchSlabHit(parentKey, parentSlab);
+              this._stats.slabHits += 1;
+              flushMissingRun(i);
+              const sliceEnd = Math.min(parentSlab.byteLength, relStart + this.chunkSize);
+              chunkPromises[i] = Promise.resolve(parentSlab.subarray(relStart, sliceEnd));
+              continue;
+            }
+          }
+        }
+
         const inFlight = this._inFlightChunks.get(key);
         if (inFlight) {
           flushMissingRun(i);
@@ -3201,6 +3261,7 @@
           tracker.sequentialCount = 1;
           tracker.frontierEndOffset = endOffset;
           tracker.frontierSlabIndex = lastSlab;
+          tracker.firstSequentialSlab = lastSlab;
           this._cancelQueuedPrefetchesForUrl(url);
         }
         tracker.lastOffset = offset;
@@ -3222,6 +3283,7 @@
           lastSlabIndex: lastSlab,
           frontierEndOffset: endOffset,
           frontierSlabIndex: lastSlab,
+          firstSequentialSlab: lastSlab,
           sequentialCount: 1,
         };
         this._streamTrackers.set(url, tracker);
@@ -3229,6 +3291,23 @@
       }
 
       if (tracker.sequentialCount >= this.sequentialThresholdReads) {
+        if (this._adaptiveSlabPolicy) {
+          // In adaptive mode, do not speculatively prefetch the next 2 MiB slab until the URL
+          // is in sequential slab tier AND the stream has either crossed a slab boundary or
+          // consumed at least half of the current slab (eliminates wasted +2 MiB prefetches on
+          // short sequential reads inside the first half of a slab).
+          if (!this._adaptiveSlabPolicy.isUrlInSlabTier(url)) {
+            return 0;
+          }
+          const frontierSlab = Math.max(lastSlab, tracker.frontierSlabIndex);
+          const progressedIntoSlab = tracker.frontierEndOffset - frontierSlab * this.slabSize;
+          if (
+            frontierSlab <= tracker.firstSequentialSlab &&
+            progressedIntoSlab < Math.floor(this.slabSize / 2)
+          ) {
+            return 0;
+          }
+        }
         const backoff = this._urlPrefetchBackoff.get(url);
         if (backoff && backoff.suppressReads > 0) {
           backoff.suppressReads -= 1;
@@ -3394,6 +3473,29 @@
       this.prefetchAheadSlabs = merged.prefetchAheadSlabs;
       this.maxConcurrentSlabFetches = merged.maxConcurrentSlabFetches;
       this.sequentialThresholdReads = merged.sequentialThresholdReads;
+
+      // Preserve combined RAM budget (chunks + slabs <= totalCap) in adaptive mode across
+      // perf-profile / slab-tuning updates so total worker RAM never grows above budget (#1077).
+      if (this._adaptiveSlabPolicy && this._isSlabModeEnabled() && !this._explicitChunkMaxBytes) {
+        const totalCap = Math.max(this.chunkSize * 4, merged.slabMaxBytes);
+        const chunkShare = Math.min(
+          64 * 1024 * 1024,
+          Math.max(this.chunkSize * 4, Math.floor(totalCap / 3)),
+        );
+        this.maxBytes = chunkShare;
+        this.slabMaxBytes = Math.max(this.slabSize * 2, totalCap - chunkShare);
+        while (this._bytesCached > this.maxBytes && this._chunks.size > 0) {
+          const oldestKey = this._chunks.keys().next().value;
+          const oldestBytes = this._chunks.get(oldestKey);
+          this._chunks.delete(oldestKey);
+          if (this._chunkMruKey === oldestKey) {
+            this._chunkMruKey = null;
+          }
+          this._unindexChunkKey(oldestKey);
+          this._bytesCached = Math.max(0, this._bytesCached - (oldestBytes ? oldestBytes.byteLength : 0));
+          this._stats.evictions += 1;
+        }
+      }
 
       if (prevSlabSize !== this.slabSize || !this._isSlabModeEnabled()) {
         this._slabs.clear();
@@ -3586,6 +3688,9 @@
             }
             this._stats.bytesServedFromCache += written;
           }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+          }
           if (this.prefetchAheadSlabs > 0) {
             this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
           }
@@ -3639,6 +3744,9 @@
           if (totalWritten > 0) {
             this._stats.bytesServedFromCache += totalWritten;
           }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+          }
           if (this.prefetchAheadSlabs > 0) {
             this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
           }
@@ -3673,7 +3781,7 @@
             this._stats.bytesServedFromCache += written;
           }
           if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize);
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
           }
           return written;
         }
@@ -3720,7 +3828,7 @@
             this._stats.bytesServedFromCache += totalWritten;
           }
           if (this._adaptiveSlabPolicy) {
-            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize);
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
           }
           return totalWritten;
         } finally {
@@ -3859,6 +3967,16 @@
         return totalWritten;
       }
 
+      if (this._adaptiveSlabPolicy) {
+        if (this._prefetchWaitQueue.length > 0) {
+          this._cancelQueuedPrefetchesForUrl(url);
+        }
+        const tracker = this._streamTrackers.get(url);
+        if (tracker && !this._adaptiveSlabPolicy.isUrlInSlabTier(url)) {
+          tracker.sequentialCount = 0;
+        }
+      }
+
       const firstChunk = Math.floor(offset / this.chunkSize);
       const lastChunk = Math.floor((offset + effectiveLen - 1) / this.chunkSize);
       const chunks = await this._getChunkRange(url, firstChunk, lastChunk);
@@ -3910,6 +4028,9 @@
           const byteLen = sliceEnd > sliceStart ? sliceEnd - sliceStart : 0;
           if (byteLen > 0) {
             this._stats.bytesServedFromCache += byteLen;
+          }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
           }
           if (this.prefetchAheadSlabs > 0) {
             this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
@@ -3966,6 +4087,9 @@
             if (totalBytes > 0) {
               this._stats.bytesServedFromCache += totalBytes;
             }
+            if (this._adaptiveSlabPolicy) {
+              this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, this.chunkSize, slabSize);
+            }
             if (this.prefetchAheadSlabs > 0) {
               this._recordSequentialAccess(url, offset, effectiveLen, lastSlab);
             }
@@ -4019,6 +4143,9 @@
           if (byteLen > 0) {
             this._stats.bytesServedFromCache += byteLen;
           }
+          if (this._adaptiveSlabPolicy) {
+            this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
+          }
           if (byteLen === 0) {
             return new Uint8Array(0);
           }
@@ -4064,6 +4191,9 @@
             }
             if (totalBytes > 0) {
               this._stats.bytesServedFromCache += totalBytes;
+            }
+            if (this._adaptiveSlabPolicy) {
+              this._adaptiveSlabPolicy.observeHit(url, offset, effectiveLen, chunkSize, this.slabSize);
             }
             if (!copy && usedCount === 1) {
               const chunk = bufsBuf[0];
@@ -4241,6 +4371,16 @@
         return out;
       }
 
+      if (this._adaptiveSlabPolicy) {
+        if (this._prefetchWaitQueue.length > 0) {
+          this._cancelQueuedPrefetchesForUrl(url);
+        }
+        const tracker = this._streamTrackers.get(url);
+        if (tracker && !this._adaptiveSlabPolicy.isUrlInSlabTier(url)) {
+          tracker.sequentialCount = 0;
+        }
+      }
+
       const firstChunk = Math.floor(offset / this.chunkSize);
       const lastChunk = Math.floor((offset + effectiveLen - 1) / this.chunkSize);
       const chunks = await this._getChunkRange(url, firstChunk, lastChunk);
@@ -4322,6 +4462,9 @@
       this._fileFingerprints.clear();
       this._negativeCache.clear();
       this._streamTrackers.clear();
+      if (this._adaptiveSlabPolicy) {
+        this._adaptiveSlabPolicy.clear();
+      }
       if (this._opfsStore) {
         this._opfsStore.clear();
       }
@@ -4435,6 +4578,13 @@
         opfsL2ProactiveEvictions: this._stats.opfsL2ProactiveEvictions,
         opfsL2Invalidations: this._stats.opfsL2Invalidations,
         opfsL2QueuedBytes: this._opfsStore ? this._opfsStore.queuedBytes : 0,
+        opfsL2TotalBytes: this._opfsStore ? this._opfsStore.totalTrackedBytes : 0,
+        opfsL2MaxBytes: this.opfsL2MaxBytes,
+        opfsL2TrackedEntries: this._opfsStore ? this._opfsStore._opfsL2Entries.size : 0,
+        opfsL2QuotaPressure:
+          this._opfsStore && this._opfsStore._lastQuotaBudget
+            ? this._opfsStore._lastQuotaBudget.pressure
+            : 'unknown',
         memoryReclaims: this._stats.memoryReclaims,
         bytesReclaimed: this._stats.bytesReclaimed,
         bytesCached: this._bytesCached,

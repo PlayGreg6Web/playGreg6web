@@ -56,6 +56,7 @@
     importWorkerScript('./io_scheduler.js', 'PlayGta6IoScheduler', false);
     importWorkerScript('./rpf9_vfs.js', 'PlayGta6Rpf9Vfs', false);
     importWorkerScript('./perf_profile.js', 'PlayGta6PerfProfile', false);
+    importWorkerScript('./io_adaptive_slab.js', 'PlayGta6IoAdaptiveSlab', false);
     importWorkerScript('./io_opfs_store.js', 'PlayGta6IoOpfsStore', false);
     importWorkerScript('./io_range_cache.js', 'PlayGta6IoRangeCache', false);
     importWorkerScript('./io_pgim_handoff.js', 'PlayGta6IoPgimHandoff', false);
@@ -246,7 +247,7 @@
   const DEFAULT_OPFS_L2_MAX_BYTES =
     ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES !== undefined
       ? ioOpfsStoreMod.DEFAULT_OPFS_L2_MAX_BYTES
-      : 512 * 1024 * 1024;
+      : 2 * 1024 * 1024 * 1024;
 
   // Extracted OPFS L2 helpers & store class (exact === identity with PlayGta6IoOpfsStore).
   const buildFileFingerprint = bindExtractedFn(
@@ -260,6 +261,16 @@
     'normalizeOpfsL2Path',
   );
   const isHotOpfsL2Path = bindExtractedFn(ioOpfsStoreMod, 'PlayGta6IoOpfsStore', 'isHotOpfsL2Path');
+  const isWorldStreamingOpfsL2Path = bindExtractedFn(
+    ioOpfsStoreMod,
+    'PlayGta6IoOpfsStore',
+    'isWorldStreamingOpfsL2Path',
+  );
+  const computeOpfsL2BudgetFromQuota = bindExtractedFn(
+    ioOpfsStoreMod,
+    'PlayGta6IoOpfsStore',
+    'computeOpfsL2BudgetFromQuota',
+  );
   const opfsL2RangeFileName = bindExtractedFn(
     ioOpfsStoreMod,
     'PlayGta6IoOpfsStore',
@@ -1051,6 +1062,7 @@
         maxPendingOpfsL2WriteBytes: options.maxPendingOpfsL2WriteBytes,
         maxOpfsL2WriteConcurrency: options.maxOpfsL2WriteConcurrency,
         opfsL2MaxBytes: options.opfsL2MaxBytes,
+        storageEstimate: typeof options.storageEstimate === 'function' ? options.storageEstimate : undefined,
         now: typeof options.now === 'function' ? options.now : undefined,
       };
       this._wholeFileBufferEnabled = options.wholeFileBufferEnabled !== false;
@@ -1338,6 +1350,7 @@
           maxPendingOpfsL2WriteBytes: this._immutableCacheOptions.maxPendingOpfsL2WriteBytes,
           maxOpfsL2WriteConcurrency: this._immutableCacheOptions.maxOpfsL2WriteConcurrency,
           opfsL2MaxBytes: this._immutableCacheOptions.opfsL2MaxBytes,
+          storageEstimate: this._immutableCacheOptions.storageEstimate,
           perfProfile: this._perfProfile,
           now: this._immutableCacheOptions.now,
           fetchImpl: this._getFetchImpl(),
@@ -4454,6 +4467,10 @@
         opts.opfsL2MaxBytes !== undefined
           ? opts.opfsL2MaxBytes
           : this._immutableCacheOptions.opfsL2MaxBytes;
+      const resolvedStorageEstimate =
+        typeof opts.storageEstimate === 'function'
+          ? opts.storageEstimate
+          : this._immutableCacheOptions.storageEstimate;
 
       this._cacheOptions.opfsDir = opfsDir;
       this._immutableCacheOptions.opfsDir = opfsDir;
@@ -4467,6 +4484,7 @@
       this._immutableCacheOptions.maxPendingOpfsL2WriteBytes = resolvedMaxPendingOpfsL2WriteBytes;
       this._immutableCacheOptions.maxOpfsL2WriteConcurrency = resolvedMaxOpfsL2WriteConcurrency;
       this._immutableCacheOptions.opfsL2MaxBytes = resolvedOpfsL2MaxBytes;
+      this._immutableCacheOptions.storageEstimate = resolvedStorageEstimate;
 
       this.immutableCache =
         opts.immutableCache ||
@@ -4513,6 +4531,7 @@
           maxPendingOpfsL2WriteBytes: resolvedMaxPendingOpfsL2WriteBytes,
           maxOpfsL2WriteConcurrency: resolvedMaxOpfsL2WriteConcurrency,
           opfsL2MaxBytes: resolvedOpfsL2MaxBytes,
+          storageEstimate: resolvedStorageEstimate,
           perfProfile: this._perfProfile,
           now:
             typeof opts.now === 'function' ? opts.now : this._immutableCacheOptions.now,
@@ -4521,12 +4540,18 @@
       if (
         resolvedOpfsL2Enabled !== false &&
         opfsDir &&
-        this.immutableCache &&
-        typeof this.immutableCache.warmOpfsIndex === 'function'
+        this.immutableCache
       ) {
-        // Hydrate the O(1) OPFS directory index in the background so warm-boot reads
-        // immediately recognize persisted slabs without adding cold-boot startup latency.
-        this.immutableCache.warmOpfsIndex().catch(() => {});
+        if (typeof this.immutableCache.warmOpfsIndex === 'function') {
+          // Hydrate the O(1) OPFS directory index in the background so warm-boot reads
+          // immediately recognize persisted slabs without adding cold-boot startup latency.
+          this.immutableCache.warmOpfsIndex().catch(() => {});
+        }
+        if (typeof this.immutableCache.refreshOpfsQuotaBudget === 'function') {
+          // Scale the SSD OPFS L2 disk cap conservatively from navigator.storage.estimate()
+          // (<= 25% of quota, up to 2 GiB) without blocking worker readiness.
+          this.immutableCache.refreshOpfsQuotaBudget().catch(() => {});
+        }
       }
       const initRangeCacheOpts = {
         dataBase: this.dataBase,
@@ -4997,6 +5022,8 @@
     buildFileFingerprint,
     normalizeOpfsL2Path,
     isHotOpfsL2Path,
+    isWorldStreamingOpfsL2Path,
+    computeOpfsL2BudgetFromQuota,
     opfsL2RangeFileName,
     parseContentRangeHeader,
     isRpfVirtualPath,

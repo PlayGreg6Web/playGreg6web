@@ -9,11 +9,18 @@
 
   const DEFAULT_HOT_OPFS_RPF_ALLOWLIST = Object.freeze(['shaders.rpf', 'core_bvh4.rpf']);
   const DEFAULT_HOT_ALLOWLIST_BASES = new Set(['shaders.rpf', 'core_bvh4.rpf']);
+  const OPFS_L2_STREAMING_RPF_RE = /\.rpf$/i;
+  const OPFS_L2_EXCLUDE_VIDEO_RE = /(?:^|\/)movies?[^/]*\.rpf$|\.(?:bk2|bik)$/i;
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITES = 64;
   const DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES = 32 * 1024 * 1024; // 32 MiB byte cap on queued OPFS L2 write-through payloads
   const DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY = 4;
-  const DEFAULT_OPFS_L2_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB bounded OPFS L2 cap
-  const MAX_OPFS_L2_TRACKED_ENTRIES = 16384;
+  const DEFAULT_OPFS_L2_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB bounded OPFS L2 SSD cap (quota-clamped <= 25%)
+  const DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES = 512 * 1024 * 1024; // 512 MiB conservative cap when storage.estimate() is unavailable
+  const DEFAULT_OPFS_L2_QUOTA_RATIO = 0.25; // Never exceed 25% of reported origin storage quota
+  const DEFAULT_OPFS_L2_PRESSURE_WARN_RATIO = 0.75;
+  const DEFAULT_OPFS_L2_PRESSURE_CRITICAL_RATIO = 0.9;
+  const OPFS_L2_QUOTA_REFRESH_WRITE_INTERVAL = 64;
+  const MAX_OPFS_L2_TRACKED_ENTRIES = 65536;
   const OPFS_L2_CHUNK_READ_CONCURRENCY = 4;
   const MAX_FILE_FINGERPRINTS = 4096;
   const MAX_OPFS_PATH_CACHE_ENTRIES = 2048;
@@ -307,6 +314,152 @@
     return isHotNormalizedOpfsL2Path(normPath, allowlist, pathOrUrl);
   }
 
+  /**
+   * Broad world-streaming OPFS L2 allowlist predicate: caches all non-video `.rpf` archives
+   * (excluding linear cutscenes `movies*.rpf` and `.bk2`/`.bik` streams) so multi-GB world
+   * streaming and repeat boots utilize the bounded SSD OPFS budget while hot boot archives
+   * (`shaders.rpf`, `core_bvh4.rpf`) remain eviction-protected.
+   */
+  function isWorldStreamingOpfsL2Path(pathOrUrl) {
+    const normPath = normalizeOpfsL2Path(pathOrUrl);
+    if (!normPath) {
+      return false;
+    }
+    if (OPFS_L2_EXCLUDE_VIDEO_RE.test(normPath)) {
+      return false;
+    }
+    return OPFS_L2_STREAMING_RPF_RE.test(normPath);
+  }
+
+  const HOT_OPFS_HEX_EXACT = new Set([
+    utf8ToHex('shaders.rpf'),
+    utf8ToHex('core_bvh4.rpf'),
+  ]);
+  const HOT_OPFS_HEX_SUFFIXES = [
+    utf8ToHex('/shaders.rpf'),
+    utf8ToHex('/core_bvh4.rpf'),
+  ];
+
+  function isHotOpfsPathToken(pathToken) {
+    if (typeof pathToken !== 'string' || pathToken.length === 0) {
+      return false;
+    }
+    if (HOT_OPFS_HEX_EXACT.has(pathToken)) {
+      return true;
+    }
+    for (let i = 0; i < HOT_OPFS_HEX_SUFFIXES.length; i += 1) {
+      if (pathToken.endsWith(HOT_OPFS_HEX_SUFFIXES[i])) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isHotEntryMeta(meta) {
+    if (!meta) return false;
+    if (meta.isHot === true) return true;
+    if (meta.isHot === false) return false;
+    if (typeof meta.normalizedPath === 'string' && meta.normalizedPath.length > 0) {
+      return isHotNormalizedOpfsL2Path(meta.normalizedPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST);
+    }
+    if (typeof meta.pathToken === 'string' && meta.pathToken.length > 0) {
+      return isHotOpfsPathToken(meta.pathToken);
+    }
+    return false;
+  }
+
+  /**
+   * Compute a conservative, bounded SSD OPFS L2 byte budget from a `navigator.storage.estimate()`
+   * result: scales up to `maxBudgetBytes` (default 2 GiB) when ample quota exists, stays <= 25%
+   * of reported origin quota, and shrinks gracefully under storage pressure (>= 75% warn / >= 90%
+   * critical) without growing RAM usage.
+   */
+  function computeOpfsL2BudgetFromQuota(estimate, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const ceiling =
+      Number.isFinite(opts.maxBudgetBytes) && opts.maxBudgetBytes >= 0
+        ? Math.floor(opts.maxBudgetBytes)
+        : DEFAULT_OPFS_L2_MAX_BYTES;
+    const fallback = Math.min(
+      ceiling,
+      Number.isFinite(opts.fallbackMaxBytes) && opts.fallbackMaxBytes >= 0
+        ? Math.floor(opts.fallbackMaxBytes)
+        : DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES,
+    );
+    const quotaRatio =
+      Number.isFinite(opts.quotaRatio) && opts.quotaRatio > 0 && opts.quotaRatio <= 0.5
+        ? opts.quotaRatio
+        : DEFAULT_OPFS_L2_QUOTA_RATIO;
+    const warnRatio =
+      Number.isFinite(opts.warnRatio) && opts.warnRatio > 0 && opts.warnRatio < 1
+        ? opts.warnRatio
+        : DEFAULT_OPFS_L2_PRESSURE_WARN_RATIO;
+    const criticalRatio =
+      Number.isFinite(opts.criticalRatio) && opts.criticalRatio > warnRatio && opts.criticalRatio <= 1
+        ? opts.criticalRatio
+        : DEFAULT_OPFS_L2_PRESSURE_CRITICAL_RATIO;
+
+    if (!estimate || typeof estimate !== 'object') {
+      return {
+        maxBytes: fallback,
+        quotaBytes: null,
+        usageBytes: null,
+        usageRatio: null,
+        pressure: 'unknown',
+        source: 'fallback',
+      };
+    }
+
+    const rawQuota = estimate.quota !== undefined ? estimate.quota : estimate.quotaBytes;
+    const rawUsage = estimate.usage !== undefined ? estimate.usage : estimate.usageBytes;
+    if (typeof rawQuota !== 'number' || !Number.isFinite(rawQuota) || rawQuota <= 0) {
+      return {
+        maxBytes: fallback,
+        quotaBytes: null,
+        usageBytes: null,
+        usageRatio: null,
+        pressure: 'unknown',
+        source: 'fallback',
+      };
+    }
+
+    const quota = Math.floor(rawQuota);
+    const usage =
+      typeof rawUsage === 'number' && Number.isFinite(rawUsage) && rawUsage >= 0
+        ? Math.floor(rawUsage)
+        : 0;
+    const currentOpfs =
+      Number.isFinite(opts.currentOpfsBytes) && opts.currentOpfsBytes >= 0
+        ? Math.floor(opts.currentOpfsBytes)
+        : 0;
+    const otherUsage = Math.max(0, usage - currentOpfs);
+    const usageRatio = Math.min(1, usage / quota);
+    const ratioCap = Math.floor(quota * quotaRatio);
+    const headroomCap = Math.max(0, Math.floor(quota * 0.85) - otherUsage);
+
+    let pressure = 'ok';
+    let budget;
+    if (usageRatio >= criticalRatio) {
+      pressure = 'critical';
+      const criticalHeadroom = Math.max(0, Math.floor(quota * 0.8) - otherUsage);
+      budget = Math.min(ceiling, Math.floor(ratioCap * 0.25), criticalHeadroom);
+    } else if (usageRatio >= warnRatio) {
+      pressure = 'warn';
+      budget = Math.min(ceiling, Math.floor(ratioCap * 0.5), headroomCap);
+    } else {
+      budget = Math.min(ceiling, ratioCap, headroomCap);
+    }
+
+    return {
+      maxBytes: Math.max(0, Math.floor(budget)),
+      quotaBytes: quota,
+      usageBytes: usage,
+      usageRatio,
+      pressure,
+      source: 'quota',
+    };
+  }
+
   function opfsL2PathToken(normalizedPath) {
     const canonical =
       typeof normalizedPath === 'string' ? normalizedPath.toLowerCase() : String(normalizedPath || '');
@@ -468,10 +621,17 @@
 
       const rawMaxBytes =
         opts.opfsL2MaxBytes !== undefined ? opts.opfsL2MaxBytes : opts.maxBytes;
+      this._explicitOpfsL2MaxBytes = rawMaxBytes !== undefined;
       this.opfsL2MaxBytes =
         Number.isFinite(rawMaxBytes) && rawMaxBytes >= 0
           ? Math.floor(rawMaxBytes)
           : DEFAULT_OPFS_L2_MAX_BYTES;
+      this._opfsL2CeilingBytes = this.opfsL2MaxBytes;
+      this._storageEstimateFn =
+        typeof opts.storageEstimate === 'function' ? opts.storageEstimate : null;
+      this._lastQuotaBudget = null;
+      this._quotaRefreshInFlight = null;
+      this._writesSinceQuotaRefresh = 0;
 
       this._stats =
         opts.stats && typeof opts.stats === 'object' ? opts.stats : createDefaultOpfsStats();
@@ -500,6 +660,13 @@
               Number.isInteger(opts.defaultUnitBytes) && opts.defaultUnitBytes > 0
                 ? opts.defaultUnitBytes
                 : 64 * 1024;
+      this._getCoveringSlabSize =
+        typeof opts.getCoveringSlabSize === 'function'
+          ? opts.getCoveringSlabSize
+          : () =>
+              Number.isInteger(opts.coveringSlabSize) && opts.coveringSlabSize > 0
+                ? opts.coveringSlabSize
+                : 0;
       this._getQuotaScaleBytes =
         typeof opts.getQuotaScaleBytes === 'function'
           ? opts.getQuotaScaleBytes
@@ -672,6 +839,10 @@
     }
 
     _trackEntry(fileName, meta) {
+      const normalizedMeta =
+        meta && meta.isHot === undefined
+          ? Object.assign({}, meta, { isHot: isHotEntryMeta(meta) })
+          : meta;
       const prev = this._opfsL2Entries.get(fileName);
       if (prev) {
         const prevLen = Number.isFinite(prev.byteLength) && prev.byteLength > 0 ? prev.byteLength : 0;
@@ -688,8 +859,11 @@
           }
         }
       }
-      this._opfsL2Entries.set(fileName, meta);
-      const nextLen = meta && Number.isFinite(meta.byteLength) && meta.byteLength > 0 ? meta.byteLength : 0;
+      this._opfsL2Entries.set(fileName, normalizedMeta);
+      const nextLen =
+        normalizedMeta && Number.isFinite(normalizedMeta.byteLength) && normalizedMeta.byteLength > 0
+          ? normalizedMeta.byteLength
+          : 0;
       this._opfsL2TotalBytes += nextLen;
     }
 
@@ -924,8 +1098,9 @@
           for (const fileName of this._opfsL2Entries.keys()) {
             indexName(fileName);
           }
-          // Seed tracked OPFS L2 byte accounting from parsed `r_<off>_<unitLength>_...` filenames
-          // without touching `handle.getFile()` on warm boot.
+          // Seed tracked OPFS L2 entries & byte accounting from parsed `r_<off>_<unitLength>_...`
+          // filenames without touching `handle.getFile()` on warm boot, preventing double-counting
+          // when warm reads promote existing entries in LRU order.
           let indexedBytes = 0;
           for (const fileName of known) {
             const existing = this._opfsL2Entries.get(fileName);
@@ -935,6 +1110,16 @@
               const parsed = parseOpfsL2RangeFileMeta(fileName);
               if (parsed && Number.isFinite(parsed.unitLength) && parsed.unitLength > 0) {
                 indexedBytes += parsed.unitLength;
+                if (this._opfsL2Entries.size < MAX_OPFS_L2_TRACKED_ENTRIES) {
+                  this._opfsL2Entries.set(fileName, {
+                    normalizedPath: null,
+                    pathToken: parsed.pathToken,
+                    offset: parsed.offset,
+                    unitLength: parsed.unitLength,
+                    byteLength: parsed.unitLength,
+                    isHot: isHotOpfsPathToken(parsed.pathToken),
+                  });
+                }
               }
             }
           }
@@ -1087,36 +1272,46 @@
         evicted.add(excludeFileName);
       }
       const fallbackUnitBytes = this._getDefaultUnitBytes() || 64 * 1024;
-      for (const [fileName, meta] of this._opfsL2Entries) {
-        if (freedBytes >= targetBytes) break;
-        if (evicted.has(fileName)) continue;
-        this._untrackEntry(fileName);
-        evicted.add(fileName);
-        await this.deleteDirEntry(store, fileName);
-        freedBytes +=
-          meta && Number.isFinite(meta.byteLength) && meta.byteLength > 0
-            ? meta.byteLength
-            : fallbackUnitBytes;
+      // Pass 1: evict oldest non-hot streaming entries before touching protected hot boot archives
+      // (`shaders.rpf`, `core_bvh4.rpf`).
+      for (let pass = 0; pass < 2 && freedBytes < targetBytes; pass += 1) {
+        const allowHot = pass === 1;
+        for (const [fileName, meta] of this._opfsL2Entries) {
+          if (freedBytes >= targetBytes) break;
+          if (evicted.has(fileName)) continue;
+          if (!allowHot && isHotEntryMeta(meta)) continue;
+          this._untrackEntry(fileName);
+          evicted.add(fileName);
+          await this.deleteDirEntry(store, fileName);
+          freedBytes +=
+            meta && Number.isFinite(meta.byteLength) && meta.byteLength > 0
+              ? meta.byteLength
+              : fallbackUnitBytes;
+        }
       }
       if (freedBytes < targetBytes) {
         const knownFiles = this.supportsDirIndex(store) ? await this.ensureDirIndex(store) : null;
         const dirNames =
           knownFiles !== null ? Array.from(knownFiles) : await this.listDirEntryNames(store);
-        for (let i = 0; i < dirNames.length && freedBytes < targetBytes; i += 1) {
-          const name = dirNames[i];
-          if (evicted.has(name) || !/^r_\d+_\d+_.*\.bin$/.test(name)) continue;
-          evicted.add(name);
-          const wasTracked = this._untrackEntry(name);
-          await this.deleteDirEntry(store, name);
-          const parsed = parseOpfsL2RangeFileMeta(name);
-          const estBytes =
-            parsed && Number.isFinite(parsed.unitLength) && parsed.unitLength > 0
-              ? parsed.unitLength
-              : fallbackUnitBytes;
-          if (!wasTracked) {
-            this._opfsL2TotalBytes = Math.max(0, this._opfsL2TotalBytes - estBytes);
+        for (let pass = 0; pass < 2 && freedBytes < targetBytes; pass += 1) {
+          const allowHot = pass === 1;
+          for (let i = 0; i < dirNames.length && freedBytes < targetBytes; i += 1) {
+            const name = dirNames[i];
+            if (evicted.has(name) || !/^r_\d+_\d+_.*\.bin$/.test(name)) continue;
+            const parsed = parseOpfsL2RangeFileMeta(name);
+            if (!allowHot && parsed && isHotOpfsPathToken(parsed.pathToken)) continue;
+            evicted.add(name);
+            const wasTracked = this._untrackEntry(name);
+            await this.deleteDirEntry(store, name);
+            const estBytes =
+              parsed && Number.isFinite(parsed.unitLength) && parsed.unitLength > 0
+                ? parsed.unitLength
+                : fallbackUnitBytes;
+            if (!wasTracked) {
+              this._opfsL2TotalBytes = Math.max(0, this._opfsL2TotalBytes - estBytes);
+            }
+            freedBytes += estBytes;
           }
-          freedBytes += estBytes;
         }
       }
       return freedBytes;
@@ -1447,37 +1642,82 @@
         } else if (backend.kind === 'opfsDir') {
           const pathToken = this._getPathTokenCached(pathKey);
           const prefix = `r_${offset}_${unitLength}_${pathToken}`;
-          const fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
+          let fileName = fp ? `${prefix}_fp_${fp}.bin` : `${prefix}.bin`;
+          let readSliceOffset = 0;
+          let readSliceLength = 0;
+          let expectedSlabFileSize = null;
+          let isCoveringSlabRead = false;
           if (typeof backend.store.getFileHandle === 'function') {
             const knownFiles = this.supportsDirIndex(backend.store)
               ? await this.ensureDirIndex(backend.store)
               : null;
             if (knownFiles !== null && !knownFiles.has(fileName)) {
-              this._evictCachedFileHandle(backend.store, fileName);
-              if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
-                const inv = await this.invalidateStaleDirPath(
-                  backend.store,
-                  normPath,
-                  fp,
-                  null,
-                );
-                if (inv > 0) {
-                  this._stats.opfsL2Invalidations += inv;
+              // Adaptive cross-unit OPFS hit: if a 64 KiB chunk misses, check whether a
+              // persisted covering 2 MiB slab for the exact same fingerprint already exists on disk!
+              const coveringSlabSize = this._getCoveringSlabSize();
+              let foundCoveringSlab = false;
+              if (
+                coveringSlabSize > unitLength &&
+                unitLength > 0 &&
+                (offset % coveringSlabSize) + unitLength <= coveringSlabSize
+              ) {
+                const slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+                const slabPrefix = `r_${slabStart}_${coveringSlabSize}_${pathToken}`;
+                const slabFileName = fp ? `${slabPrefix}_fp_${fp}.bin` : `${slabPrefix}.bin`;
+                if (knownFiles.has(slabFileName)) {
+                  const fileTotal =
+                    knownSize !== null ? knownSize : parseSizeFromFingerprint(fp);
+                  fileName = slabFileName;
+                  readSliceOffset = offset - slabStart;
+                  readSliceLength = unitLength;
+                  expectedSlabFileSize =
+                    fileTotal !== null
+                      ? Math.max(0, Math.min(coveringSlabSize, fileTotal - slabStart))
+                      : null;
+                  isCoveringSlabRead = true;
+                  foundCoveringSlab = true;
                 }
               }
-              this._stats.opfsL2Misses += 1;
-              return null;
+              if (!foundCoveringSlab) {
+                this._evictCachedFileHandle(backend.store, fileName);
+                if (this._opfsL2CheckedFingerprints.get(pathKey) !== fp) {
+                  const inv = await this.invalidateStaleDirPath(
+                    backend.store,
+                    normPath,
+                    fp,
+                    null,
+                  );
+                  if (inv > 0) {
+                    this._stats.opfsL2Invalidations += inv;
+                  }
+                }
+                this._stats.opfsL2Misses += 1;
+                return null;
+              }
             }
             const readFromHandle = async (h) => {
               let outBytes = null;
               // Prefer FileSystemSyncAccessHandle in DedicatedWorker contexts before getFile()
-              // to avoid Blob/File allocation and IPC overhead on warm 2 MiB slab reads.
+              // to avoid Blob/File allocation and IPC overhead on warm slab/chunk reads.
               if (typeof h.createSyncAccessHandle === 'function') {
                 try {
                   const syncHandle = await h.createSyncAccessHandle();
                   try {
                     const sz = typeof syncHandle.getSize === 'function' ? syncHandle.getSize() : 0;
-                    if (sz > 0) {
+                    if (isCoveringSlabRead) {
+                      if (
+                        sz > 0 &&
+                        (expectedSlabFileSize === null || sz === expectedSlabFileSize) &&
+                        readSliceOffset < sz
+                      ) {
+                        const take = Math.min(readSliceLength, sz - readSliceOffset);
+                        if (take > 0) {
+                          const out = new Uint8Array(take);
+                          const readLen = syncHandle.read(out, { at: readSliceOffset });
+                          outBytes = readLen === take ? out : out.slice(0, Math.max(0, readLen));
+                        }
+                      }
+                    } else if (sz > 0) {
                       const out = new Uint8Array(sz);
                       const readLen = syncHandle.read(out, { at: 0 });
                       outBytes = readLen === sz ? out : out.slice(0, Math.max(0, readLen));
@@ -1493,8 +1733,41 @@
               }
               if (outBytes === null && typeof h.getFile === 'function') {
                 const file = await h.getFile();
-                const buf = await file.arrayBuffer();
-                outBytes = new Uint8Array(buf);
+                if (isCoveringSlabRead) {
+                  const fileSize =
+                    typeof file.size === 'number' && Number.isFinite(file.size) ? file.size : null;
+                  if (
+                    fileSize !== null &&
+                    expectedSlabFileSize !== null &&
+                    fileSize !== expectedSlabFileSize
+                  ) {
+                    return null;
+                  }
+                  if (fileSize !== null && typeof file.slice === 'function') {
+                    if (readSliceOffset < fileSize) {
+                      const take = Math.min(readSliceLength, fileSize - readSliceOffset);
+                      if (take > 0) {
+                        const buf = await file
+                          .slice(readSliceOffset, readSliceOffset + take)
+                          .arrayBuffer();
+                        outBytes = new Uint8Array(buf);
+                      }
+                    }
+                  } else {
+                    const buf = await file.arrayBuffer();
+                    const full = new Uint8Array(buf);
+                    if (
+                      (expectedSlabFileSize === null || full.byteLength === expectedSlabFileSize) &&
+                      readSliceOffset < full.byteLength
+                    ) {
+                      const take = Math.min(readSliceLength, full.byteLength - readSliceOffset);
+                      outBytes = take > 0 ? full.slice(readSliceOffset, readSliceOffset + take) : null;
+                    }
+                  }
+                } else {
+                  const buf = await file.arrayBuffer();
+                  outBytes = new Uint8Array(buf);
+                }
               }
               return outBytes;
             };
@@ -1508,11 +1781,17 @@
               }
               if (rawBytes === null || rawBytes.byteLength === 0) {
                 this._evictCachedFileHandle(backend.store, fileName);
+                if (isCoveringSlabRead) {
+                  this._removeDirFileName(fileName);
+                  this._untrackEntry(fileName);
+                  await this.deleteDirEntry(backend.store, fileName);
+                  this._stats.opfsL2Invalidations += 1;
+                }
                 handle = null;
                 rawBytes = null;
               }
             }
-            if (handle === null) {
+            if (handle === null && !(isCoveringSlabRead && usedCachedHandle)) {
               try {
                 handle = await backend.store.getFileHandle(fileName, { create: false });
               } catch (err) {
@@ -1550,7 +1829,18 @@
               rawBytes = await readFromHandle(handle);
               if (rawBytes instanceof Uint8Array && rawBytes.byteLength > 0) {
                 this._setCachedFileHandle(backend.store, fileName, handle);
+              } else if (isCoveringSlabRead) {
+                this._evictCachedFileHandle(backend.store, fileName);
+                this._removeDirFileName(fileName);
+                this._untrackEntry(fileName);
+                await this.deleteDirEntry(backend.store, fileName);
+                this._stats.opfsL2Invalidations += 1;
+                this._stats.opfsL2Misses += 1;
+                return null;
               }
+            } else if (isCoveringSlabRead && (!(rawBytes instanceof Uint8Array) || rawBytes.byteLength === 0)) {
+              this._stats.opfsL2Misses += 1;
+              return null;
             }
             if (knownFiles !== null) {
               this._recordDirFileName(fileName);
@@ -1559,12 +1849,13 @@
               const meta = this._opfsL2Entries.get(fileName);
               this._opfsL2Entries.delete(fileName);
               this._opfsL2Entries.set(fileName, meta);
-            } else if (rawBytes instanceof Uint8Array) {
+            } else if (!isCoveringSlabRead && rawBytes instanceof Uint8Array) {
               this._trackEntry(fileName, {
                 normalizedPath: normPath,
                 offset,
                 unitLength,
                 byteLength: rawBytes.byteLength,
+                isHot: isHotNormalizedOpfsL2Path(normPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
               });
             }
           } else if (typeof backend.store.get === 'function') {
@@ -1702,6 +1993,17 @@
               }
             }
           };
+          const maybeTriggerPeriodicQuotaRefresh = () => {
+            this._writesSinceQuotaRefresh += 1;
+            if (
+              this._writesSinceQuotaRefresh >= OPFS_L2_QUOTA_REFRESH_WRITE_INTERVAL &&
+              !this._quotaRefreshInFlight &&
+              this._hasStorageEstimator()
+            ) {
+              this._writesSinceQuotaRefresh = 0;
+              this.refreshQuotaBudget().catch(() => {});
+            }
+          };
           try {
             const wrote = await this.writeDirOnce(backend.store, fileName, bytes);
             if (wrote) {
@@ -1710,9 +2012,11 @@
                 offset,
                 unitLength,
                 byteLength: bytes.byteLength,
+                isHot: isHotNormalizedOpfsL2Path(normalizedPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
               });
               this._stats.opfsL2Writes += 1;
               await enforceProactiveDiskBudget();
+              maybeTriggerPeriodicQuotaRefresh();
               return true;
             }
             this._stats.opfsL2WriteErrors += 1;
@@ -1723,6 +2027,9 @@
             if (!isQuotaExceededError(err)) {
               this._stats.opfsL2WriteErrors += 1;
               return false;
+            }
+            if (this._hasStorageEstimator() && !this._quotaRefreshInFlight) {
+              this.refreshQuotaBudget().catch(() => {});
             }
             const scaleBytes = this._getQuotaScaleBytes();
             const targetBytes = Math.max(
@@ -1738,9 +2045,11 @@
                   offset,
                   unitLength,
                   byteLength: bytes.byteLength,
+                  isHot: isHotNormalizedOpfsL2Path(normalizedPath, DEFAULT_HOT_OPFS_RPF_ALLOWLIST),
                 });
                 this._stats.opfsL2Writes += 1;
                 await enforceProactiveDiskBudget();
+                maybeTriggerPeriodicQuotaRefresh();
                 return true;
               }
               this._stats.opfsL2WriteErrors += 1;
@@ -1760,15 +2069,101 @@
       return false;
     }
 
+    _hasStorageEstimator() {
+      return Boolean(
+        typeof this._storageEstimateFn === 'function' ||
+          (typeof navigator !== 'undefined' &&
+            navigator &&
+            navigator.storage &&
+            typeof navigator.storage.estimate === 'function'),
+      );
+    }
+
+    async refreshQuotaBudget(estimateOverride = null) {
+      if (!this.opfsL2Enabled) {
+        return null;
+      }
+      const backend = this.getBackend();
+      if (!backend && !estimateOverride) {
+        return null;
+      }
+      if (!estimateOverride && this._quotaRefreshInFlight) {
+        return this._quotaRefreshInFlight;
+      }
+      const run = async () => {
+        let estimate = estimateOverride;
+        if (!estimate) {
+          try {
+            if (typeof this._storageEstimateFn === 'function') {
+              estimate = await this._storageEstimateFn();
+            } else if (
+              typeof navigator !== 'undefined' &&
+              navigator &&
+              navigator.storage &&
+              typeof navigator.storage.estimate === 'function'
+            ) {
+              estimate = await navigator.storage.estimate();
+            }
+          } catch {
+            estimate = null;
+          }
+        }
+        const computed = computeOpfsL2BudgetFromQuota(estimate, {
+          maxBudgetBytes: this._opfsL2CeilingBytes,
+          currentOpfsBytes: this._opfsL2TotalBytes,
+        });
+        const nextBudget = this._explicitOpfsL2MaxBytes
+          ? computed.source === 'quota'
+            ? Math.min(this._opfsL2CeilingBytes, computed.maxBytes)
+            : this._opfsL2CeilingBytes
+          : computed.maxBytes;
+        this.opfsL2MaxBytes = nextBudget;
+        this._lastQuotaBudget = Object.assign({}, computed, { appliedMaxBytes: nextBudget });
+        if (
+          backend &&
+          backend.kind === 'opfsDir' &&
+          this._opfsL2TotalBytes > nextBudget &&
+          (nextBudget > 0 || computed.pressure === 'critical')
+        ) {
+          const excess = this._opfsL2TotalBytes - nextBudget;
+          if (excess > 0) {
+            const freed = await this.evictDirForQuotaSerialized(backend.store, null, excess);
+            if (freed > 0) {
+              this._stats.opfsL2ProactiveEvictions += 1;
+            }
+          }
+        }
+        return this._lastQuotaBudget;
+      };
+      if (estimateOverride) {
+        return run();
+      }
+      const p = run();
+      this._quotaRefreshInFlight = p;
+      p.finally(() => {
+        if (this._quotaRefreshInFlight === p) {
+          this._quotaRefreshInFlight = null;
+        }
+      });
+      return p;
+    }
+
     pumpWriteQueue(options = {}) {
       const force = Boolean(options && options.force);
       // Read-priority gating: defer background OPFS L2 write-through while demand slab fetches
-      // are active, EXCEPT once the pending write queue reaches half capacity (sustained boot
-      // streaming) where trickling 1 concurrent write prevents queue-drop starvation.
+      // are active, EXCEPT once the pending write queue reaches half capacity by count OR bytes
+      // (sustained boot/world streaming) where trickling 1 concurrent write prevents drop starvation.
       const queuePressureThreshold = Math.max(4, Math.floor(this.maxPendingOpfsL2Writes / 2));
+      const queueBytePressureThreshold =
+        this.maxPendingOpfsL2WriteBytes > 0
+          ? Math.floor(this.maxPendingOpfsL2WriteBytes / 2)
+          : Infinity;
+      const underQueuePressure =
+        this._opfsL2WriteQueue.size >= queuePressureThreshold ||
+        this._opfsL2QueuedBytes >= queueBytePressureThreshold;
       const effectiveConcurrency =
         !force && this._isDemandReadActive()
-          ? this._opfsL2WriteQueue.size >= queuePressureThreshold
+          ? underQueuePressure
             ? 1
             : 0
           : this.maxOpfsL2WriteConcurrency;
@@ -1848,6 +2243,18 @@
         const fileName = `r_${offset}_${unitLength}_${pathToken}_fp_${fp}.bin`;
         if (this._opfsDirKnownFiles.has(fileName)) {
           return false;
+        }
+        const coveringSlabSize = this._getCoveringSlabSize();
+        if (
+          coveringSlabSize > unitLength &&
+          unitLength > 0 &&
+          (offset % coveringSlabSize) + unitLength <= coveringSlabSize
+        ) {
+          const slabStart = Math.floor(offset / coveringSlabSize) * coveringSlabSize;
+          const slabFileName = `r_${slabStart}_${coveringSlabSize}_${pathToken}_fp_${fp}.bin`;
+          if (this._opfsDirKnownFiles.has(slabFileName)) {
+            return false;
+          }
         }
       }
       if (
@@ -1963,7 +2370,9 @@
         opfsL2Invalidations: this._stats.opfsL2Invalidations,
         opfsL2QueuedBytes: this._opfsL2QueuedBytes,
         opfsL2TotalBytes: this._opfsL2TotalBytes,
+        opfsL2MaxBytes: this.opfsL2MaxBytes,
         opfsL2TrackedEntries: this._opfsL2Entries.size,
+        opfsL2QuotaPressure: this._lastQuotaBudget ? this._lastQuotaBudget.pressure : 'unknown',
       };
     }
   }
@@ -1974,6 +2383,8 @@
     DEFAULT_OPFS_L2_MAX_PENDING_WRITE_BYTES,
     DEFAULT_OPFS_L2_MAX_WRITE_CONCURRENCY,
     DEFAULT_OPFS_L2_MAX_BYTES,
+    DEFAULT_OPFS_L2_FALLBACK_MAX_BYTES,
+    DEFAULT_OPFS_L2_QUOTA_RATIO,
     MAX_OPFS_L2_TRACKED_ENTRIES,
     OPFS_L2_CHUNK_READ_CONCURRENCY,
     MAX_FILE_FINGERPRINTS,
@@ -1985,6 +2396,8 @@
     parseSizeFromFingerprint,
     normalizeOpfsL2Path,
     isHotOpfsL2Path,
+    isWorldStreamingOpfsL2Path,
+    computeOpfsL2BudgetFromQuota,
     opfsL2PathToken,
     opfsL2RangeFilePrefix,
     opfsL2RangeFileName,
