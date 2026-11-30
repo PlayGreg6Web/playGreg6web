@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -63,6 +64,43 @@ class PlayScriptsDryRunTests(unittest.TestCase):
         self.assertIn("-- --overlay --show-target", out)
         out = self.run_script("play_native.ps1", *base, "-ExtraArgs", "--overlay", PLAYGTA6_PREBUILT_DIR=str(self.tmp))
         self.assertTrue(out.rstrip().endswith("-- --overlay"), out)
+
+    def test_play_native_bcpack_tables(self) -> None:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from test_check_bcpack_tables import full, synthetic  # layout-only test data, no real tables
+
+        base = ("-Prebuilt", "-Name", "dry5", "-ShaderPack", str(self.pack))
+        tables = self.tmp / "mine.pg6bcpak"
+        tables.write_bytes(synthetic(full()))
+        out = self.run_script("play_native.ps1", *base, "-BcpackTables", str(tables), PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+        self.assertIn("layout ok", out)
+        self.assertIn(f"--bcpack-tables {tables}", out)
+        # The environment variable is the default for -BcpackTables.
+        out = self.run_script("play_native.ps1", *base, PLAYGTA6_PREBUILT_DIR=str(self.tmp),
+                              PLAYGTA6_BCPACK_TABLES=str(tables))
+        self.assertIn(f"--bcpack-tables {tables}", out)
+        # Without tables nothing is passed (the harness then logs "none loaded").
+        env = {k: v for k, v in os.environ.items() if k != "PLAYGTA6_BCPACK_TABLES"}
+        r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                            str(REPO_ROOT / "tools" / "play_native.ps1"), "-DryRun", *base],
+                           capture_output=True, text=True, timeout=180, cwd=str(self.tmp),
+                           env=dict(env, PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg",
+                                    PLAYGTA6_PREBUILT_DIR=str(self.tmp)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("--bcpack-tables", r.stdout)
+
+    def test_play_native_bcpack_tables_rejects_bad_files(self) -> None:
+        base = ("play_native.ps1", "-Prebuilt", "-Name", "dry6", "-ShaderPack", str(self.pack))
+        bad = self.tmp / "bad.pg6bcpak"
+        bad.write_bytes(b"not a table file")
+        for path, why in ((self.tmp / "missing.pg6bcpak", "not found"), (bad, "layout check")):
+            e = dict(os.environ, PLAYGTA6_EXE="C:\fake\game.exe", GTA6_GAME_DIR="C:\fake\pkg",
+                     PLAYGTA6_PREBUILT_DIR=str(self.tmp))
+            r = subprocess.run([POWERSHELL, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
+                                str(REPO_ROOT / "tools" / base[0]), "-DryRun", *base[1:], "-BcpackTables", str(path)],
+                               capture_output=True, text=True, timeout=180, cwd=str(self.tmp), env=e)
+            self.assertNotEqual(r.returncode, 0, r.stdout)
+            self.assertIn(why, r.stdout + r.stderr)
 
     def test_play_native_prebuilt_run_dir_and_input_script(self) -> None:
         la = self.tmp / "la"

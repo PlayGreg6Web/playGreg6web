@@ -2180,10 +2180,7 @@ int main(int argc, char** argv) {
         const std::string path = from_flag ? g_options.bcpack_tables : (env != nullptr ? env : "");
         if (!path.empty()) {
             std::string error;
-            if (os::bcpack::load_tables_file(path, &error)) {
-                std::fprintf(stderr, "[harness] BCPack tables loaded from %s (%s)\n", path.c_str(),
-                             os::bcpack::supported_formats(*os::bcpack::active_tables()).c_str());
-            } else {
+            if (!os::bcpack::load_tables_file(path, &error)) {
                 std::fprintf(stderr, "[harness] %s: BCPack tables not loaded: %s\n", from_flag ? "error" : "warning",
                              error.c_str());
                 if (from_flag) {
@@ -2191,6 +2188,8 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        const auto active = os::bcpack::active_tables();
+        std::fprintf(stderr, "[harness] %s\n", os::bcpack::tables_status_line(active.get(), path).c_str());
     }
     // Write tracking on the guest address space (Windows): the GPU layer then compares only the
     // written pages of CPU-visible buffers at each ExecuteCommandLists instead of whole buffers.

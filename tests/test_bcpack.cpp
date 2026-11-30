@@ -179,6 +179,28 @@ void test_tables_file_and_active() {
     }
     bp::set_active_tables(nullptr);
     CHECK(bp::active_tables() == nullptr);
+
+    // The startup log line: unloaded, loaded (with formats), loaded but unusable.
+    const std::string none = bp::tables_status_line(nullptr, "");
+    CHECK(none.find("none loaded") != std::string::npos && none.find("E_NOTIMPL") != std::string::npos);
+    CHECK(none.find("--bcpack-tables") != std::string::npos && none.find("PLAYGTA6_BCPACK_TABLES") != std::string::npos);
+    CHECK(none.find('\n') == std::string::npos);
+    const auto full = sy::Builder::full().tables();
+    CHECK(full != nullptr);
+    if (full) {
+        CHECK(bp::tables_status_line(full.get(), "t.pg6bcpak") ==
+              "BCPack tables: loaded from t.pg6bcpak (formats: BC1, BC3, BC4, BC5, BC6H, BC7)");
+    }
+    sy::Builder no_dictionaries = sy::Builder::full();
+    for (const char* tag : {"RANK", "BC7C", "DIC1", "DIC3", "DIC4", "DIC5", "DIC6", "DIC7"}) {
+        no_dictionaries.sections.erase(tag);
+    }
+    const auto bare = no_dictionaries.tables();
+    CHECK(bare != nullptr);
+    if (bare) {
+        const std::string line = bp::tables_status_line(bare.get(), "");
+        CHECK(line.find("loaded") != std::string::npos && line.find("formats: none") != std::string::npos);
+    }
 }
 
 // ---------------------------------------------------------------------------

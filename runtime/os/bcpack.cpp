@@ -507,6 +507,18 @@ std::string supported_formats(const Tables& t) {
     return out;
 }
 
+std::string tables_status_line(const Tables* t, const std::string& source) {
+    if (t == nullptr) {
+        return "BCPack tables: none loaded, BCPack texture requests fail E_NOTIMPL (pass --bcpack-tables <file> or "
+               "set PLAYGTA6_BCPACK_TABLES; see docs/BCPACK.md)";
+    }
+    const std::string formats = supported_formats(*t);
+    return "BCPack tables: loaded" + (source.empty() ? std::string() : " from " + source) + " (formats: " +
+           (formats.empty() ? std::string("none; the file lacks the RANK/DICn/BC7C sections a format needs")
+                            : formats) +
+           ")";
+}
+
 size_t block_bytes(uint32_t bc) {
     switch (bc) {
         case 1:

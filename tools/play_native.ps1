@@ -13,6 +13,7 @@
   -Prebuilt: play the ready-made build in $env:PLAYGTA6_PREBUILT_DIR (default %LOCALAPPDATA%\playgta6\prebuilt, made by tools/update_prebuilt.ps1) with -TrustBuild; never builds, prints its source commit and how far behind origin/main it is.
   -InputScript <preset> (e.g. menu-to-ingame) plays that script first, then your real keyboard/pad takes over: at the end of the script or at your first key/pad press, whichever comes first (logged as "input: script finished, host input active"). Without it (-InputScript none, the default) only you play.
   -Keymap <file> rebinds keys/mouse (default %LOCALAPPDATA%\playgta6\keymap.ini, written on first run; see docs).
+  -BcpackTables <file>: your own BCPack table file (default $env:PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. The layout is checked first (tools/check_bcpack_tables.py), the harness logs "BCPack tables: ..." at startup. The repo never ships or creates the file: docs/BCPACK.md "How to enable".
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (the native executor skips every draw/dispatch of that shader). -SafeSkips adds the built-in list of known GPU-hang shaders ($SafeSkipShaders in this script). -ExtraArgs <string[]>: further playgta6_boot options, appended verbatim after `--`.
 .EXAMPLE
   .\tools\play_native.ps1 -Prebuilt -ShaderPack work\x.wgsl.pack -SafeSkips
@@ -37,6 +38,7 @@ param(
     [switch]$Record,
     [string]$RecordFile = "",
     [string]$Keymap = "",
+    [string]$BcpackTables = $env:PLAYGTA6_BCPACK_TABLES,
     [switch]$NoBuild,
     [switch]$TrustBuild,
     [switch]$Update,
@@ -63,6 +65,7 @@ play_native.ps1: build (if stale) and play natively.
   -ConsoleTiming honor the title's sync interval (menus at the console's 30 fps instead of 60)
   -InputScript   menu-to-ingame (and the other presets): scripted menus first, then your keyboard/pad takes over (default none)
   -Record        save real input to %LOCALAPPDATA%\playgta6\recordings   -Keymap <file>  rebind keys
+  -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
   -SafeSkips     skip the 4 known GPU-hang shaders (until the translator fix #2435 lands)
@@ -100,6 +103,12 @@ if ($Update) { & python (Join-Path $PSScriptRoot "repo_update.py") update --repo
 if (-not $Prebuilt) { & python (Join-Path $PSScriptRoot "repo_update.py") check --repo $repo }
 if (-not $Exe -or -not $GameDir) { throw "Pass -Exe and -GameDir (or set PLAYGTA6_EXE / GTA6_GAME_DIR)." }
 if ($ShaderPack -and -not (Test-Path -LiteralPath $ShaderPack)) { throw "Shader pack not found: $ShaderPack" }
+if ($BcpackTables) {
+    if (-not (Test-Path -LiteralPath $BcpackTables -PathType Leaf)) { throw "BCPack tables file not found: $BcpackTables (-BcpackTables / PLAYGTA6_BCPACK_TABLES; see docs/BCPACK.md)" }
+    $BcpackTables = (Resolve-Path -LiteralPath $BcpackTables).Path
+    & python (Join-Path $PSScriptRoot "check_bcpack_tables.py") $BcpackTables
+    if ($LASTEXITCODE -ne 0) { throw "BCPack tables file $BcpackTables failed the layout check (see above and docs/BCPACK.md)." }
+}
 if (-not $Name) { $Name = "play-native-" + (Get-Date -Format "yyyyMMdd-HHmmss") }
 $preset = if ($InputScript -eq "none") { "long" } else { $InputScript }
 $argv = @("tools/run_native_boot.py", "--preset", $preset, "--name", $Name, "--play",
@@ -109,6 +118,7 @@ $argv = @("tools/run_native_boot.py", "--preset", $preset, "--name", $Name, "--p
 if ($ShaderPack) { $argv += @("--shader-pack", $ShaderPack) }
 if ($Record -or $RecordFile) { $argv += "--record-input"; if ($RecordFile) { $argv += $RecordFile } }
 if ($Keymap) { $argv += @("--keymap", $Keymap) }
+if ($BcpackTables) { $argv += @("--bcpack-tables", $BcpackTables) }
 if ($PresentMode -ne "auto") { $argv += @("--present-mode", $PresentMode) }
 if ($AudioMmcss) { $argv += @("--audio-mmcss", $AudioMmcss) }
 if ($ConsoleTiming) { $argv += @("--present-interval", "honor") }

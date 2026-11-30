@@ -94,6 +94,7 @@ The active mode shows in the window title (`interval honor|min1`), the overlay (
 
 **Useful switches:** `-PresentMode auto|fifo|mailbox|immediate`, `-MaxFps N` (cap the window present rate, 0 = off),
 `-ConsoleTiming` (honor the title's present sync interval, `--present-interval honor`), `-Record` (save your real input to `%LOCALAPPDATA%\playgta6\recordings\`), `-Keymap <file>`, `-FreshSetup`, `-NoBuild`,
+`-BcpackTables <file>` (your own BCPack table file, default env `PLAYGTA6_BCPACK_TABLES`; without it BCPack textures fail `E_NOTIMPL`, see `docs/BCPACK.md` "How to enable"),
 `-DryRun`, `-Name <run name>`.
 
 **Ray tracing** is wired in the runtime (residency, BVH helper, fault readback) but stays off until the translator

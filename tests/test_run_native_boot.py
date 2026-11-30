@@ -966,6 +966,42 @@ class PlayConvenienceTests(unittest.TestCase):
         a.play = True
         self.assertEqual(rnb.resolve_live_mode(a, ["--window"]), (["--window"], True))
 
+    def test_bcpack_tables_flag_reaches_the_harness_and_the_launcher_says_so(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = Fixture(root)
+            touch(fx.repo / "work" / "p.wgsl.pack", 5000.0)
+            tables = root / "mine.pg6bcpak"
+            base = ["--play", "--dry-run", "--exe", str(fx.exe), "--game-dir", str(fx.pkg),
+                    "--build-dir", str(fx.build), "--harness", str(fx.harness)]
+            for extra, env_extra, line in (
+                    (["--bcpack-tables", str(tables)], {}, f"BCPack tables: {tables} (--bcpack-tables)"),
+                    ([], {rnb.BCPACK_TABLES_ENV: "E.bin"}, "BCPack tables: E.bin ($PLAYGTA6_BCPACK_TABLES)"),
+                    ([], {}, "BCPack tables: none; BCPack textures fail E_NOTIMPL")):
+                out, err = io.StringIO(), io.StringIO()
+                env = {"LOCALAPPDATA": str(root / "local"), **env_extra}
+                with redirect_stdout(out), redirect_stderr(err):
+                    code = rnb.main(base + extra, env=env, repo_root=fx.repo)
+                self.assertEqual(code, 0, err.getvalue())
+                cmd = json.loads(out.getvalue())["command"]
+                self.assertIn(line, err.getvalue())
+                if extra:
+                    self.assertEqual(cmd[cmd.index("--bcpack-tables") + 1], str(tables))
+                else:  # the env var is read by the harness itself; no flag is invented
+                    self.assertNotIn("--bcpack-tables", cmd)
+
+    def test_bcpack_tables_missing_file_is_an_error_outside_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fx = Fixture(root)
+            err = io.StringIO()
+            argv = ["--exe", str(fx.exe), "--game-dir", str(fx.pkg), "--build-dir", str(fx.build),
+                    "--harness", str(fx.harness), "--trust-build", "--bcpack-tables", str(root / "nope.pg6bcpak")]
+            with redirect_stderr(err):
+                code = rnb.main(argv, env={"LOCALAPPDATA": str(root / "local")}, repo_root=fx.repo)
+            self.assertEqual(code, 2)
+            self.assertIn("--bcpack-tables: file not found", err.getvalue())
+
     def test_play_record_input_default_and_explicit(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
