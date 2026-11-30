@@ -1,6 +1,7 @@
 #include "gpu/rt_arena.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -12,8 +13,6 @@
 namespace playgta6::gpu::rt_arena {
 
 namespace {
-
-constexpr size_t kMaxRecycledPageLists = 64;
 
 bool range_overflows_40bit(uint64_t addr, uint64_t size) {
     const uint64_t span = size ? size : 1ull;
@@ -153,7 +152,350 @@ Arena::Arena(uint32_t arenas, uint32_t pages_per_arena)
       capacity_(static_cast<uint64_t>(arenas_) * pages_per_arena_),
       dir_(kTopEntries, 0),
       scratch_budget_pages_(static_cast<uint32_t>(
-          std::min<uint64_t>(kDefaultScratchBudgetPages, static_cast<uint64_t>(arenas_) * pages_per_arena_))) {}
+          std::min<uint64_t>(kDefaultScratchBudgetPages, static_cast<uint64_t>(arenas_) * pages_per_arena_))) {
+    for (uint32_t& head : small_bucket_head_) {
+        head = kNoSlot;
+    }
+}
+
+uint32_t Arena::find_linear_slot(uint64_t page) const noexcept {
+    if (page >> (kAddressBits - kPageShift)) return kNoSlot;
+    const uint32_t t = dir_[top_index(page)];
+    if (t == 0) return kNoSlot;
+    const uint32_t e = dir_[kTopEntries + (t - 1) * kL2Entries + l2_index(page)];
+    if (!entry_valid(e)) return kNoSlot;
+    return entry_arena(e) * pages_per_arena_ + entry_slot(e);
+}
+
+void Arena::evict_unlink(uint32_t idx) noexcept {
+    PageMeta& m = slot_meta_[idx];
+    if (!m.in_evict) return;
+    if (m.evict_prev != kNoSlot) {
+        slot_meta_[m.evict_prev].evict_next = m.evict_next;
+    } else {
+        evict_head_ = m.evict_next;
+    }
+    if (m.evict_next != kNoSlot) {
+        slot_meta_[m.evict_next].evict_prev = m.evict_prev;
+    } else {
+        evict_tail_ = m.evict_prev;
+    }
+    m.evict_prev = kNoSlot;
+    m.evict_next = kNoSlot;
+    m.in_evict = false;
+}
+
+void Arena::evict_push_front(uint32_t idx) noexcept {
+    PageMeta& m = slot_meta_[idx];
+    m.evict_prev = kNoSlot;
+    m.evict_next = evict_head_;
+    if (evict_head_ != kNoSlot) {
+        slot_meta_[evict_head_].evict_prev = idx;
+    } else {
+        evict_tail_ = idx;
+    }
+    evict_head_ = idx;
+    m.in_evict = true;
+}
+
+void Arena::evict_push_back(uint32_t idx) noexcept {
+    PageMeta& m = slot_meta_[idx];
+    m.evict_next = kNoSlot;
+    m.evict_prev = evict_tail_;
+    if (evict_tail_ != kNoSlot) {
+        slot_meta_[evict_tail_].evict_next = idx;
+    } else {
+        evict_head_ = idx;
+    }
+    evict_tail_ = idx;
+    m.in_evict = true;
+}
+
+void Arena::evict_move_front(uint32_t idx) noexcept {
+    if (idx == evict_head_) return;
+    evict_unlink(idx);
+    evict_push_front(idx);
+}
+
+void Arena::evict_move_back(uint32_t idx) noexcept {
+    if (idx == evict_tail_) return;
+    evict_unlink(idx);
+    evict_push_back(idx);
+}
+
+void Arena::sync_evict_membership(uint32_t idx) noexcept {
+    PageMeta& m = slot_meta_[idx];
+    const bool evictable = (m.pins == 0 && !m.gpu_owned);
+    if (evictable) {
+        if (!m.in_evict) {
+            if (m.epoch == epoch_) {
+                evict_push_front(idx);
+            } else {
+                evict_push_back(idx);
+            }
+        }
+    } else if (m.in_evict) {
+        evict_unlink(idx);
+    }
+}
+
+void Arena::unpin_page_range(uint64_t first_page, uint32_t page_count) noexcept {
+    for (uint32_t i = 0; i < page_count; ++i) {
+        const uint32_t lslot = find_linear_slot(first_page + i);
+        if (lslot != kNoSlot) {
+            PageMeta& m = slot_meta_[lslot];
+            if (m.pins > 0) {
+                --m.pins;
+                if (m.pins == 0) {
+                    --pinned_count_;
+                    if (!m.gpu_owned) {
+                        sync_evict_membership(lslot);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void Arena::rehash_structures(size_t new_cap) {
+    std::vector<StructureSlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    for (const StructureSlot& s : structures_) {
+        if (s.page_count == 0) continue;
+        size_t idx = hash_u64(s.id) & mask;
+        while (next[idx].page_count != 0) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = s;
+    }
+    structures_.swap(next);
+}
+
+void Arena::insert_structure(uint64_t id, uint64_t first_page, uint32_t page_count) {
+    if ((structure_count_ + 1) * 10 > structures_.size() * 7) {
+        rehash_structures(structures_.empty() ? 16 : structures_.size() * 2);
+    }
+    const size_t mask = structures_.size() - 1;
+    size_t idx = hash_u64(id) & mask;
+    for (;;) {
+        StructureSlot& s = structures_[idx];
+        if (s.page_count == 0) {
+            s.id = id;
+            s.first_page = first_page;
+            s.page_count = page_count;
+            ++structure_count_;
+            return;
+        }
+        if (s.id == id) {
+            s.first_page = first_page;
+            s.page_count = page_count;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+bool Arena::erase_structure(uint64_t id, uint64_t* first_page, uint32_t* page_count) noexcept {
+    if (structures_.empty()) return false;
+    const size_t mask = structures_.size() - 1;
+    size_t pos = hash_u64(id) & mask;
+    for (;;) {
+        const StructureSlot& s = structures_[pos];
+        if (s.page_count == 0) return false;
+        if (s.id == id) break;
+        pos = (pos + 1) & mask;
+    }
+    *first_page = structures_[pos].first_page;
+    *page_count = structures_[pos].page_count;
+    size_t empty = pos;
+    size_t cur = (pos + 1) & mask;
+    while (structures_[cur].page_count != 0) {
+        const size_t home = hash_u64(structures_[cur].id) & mask;
+        if (((empty - home) & mask) < ((cur - home) & mask)) {
+            structures_[empty] = structures_[cur];
+            empty = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    structures_[empty] = StructureSlot{};
+    --structure_count_;
+    return true;
+}
+
+void Arena::rehash_active_scratch(size_t new_cap) {
+    std::vector<ActiveScratchSlot> next(new_cap);
+    const size_t mask = new_cap - 1;
+    for (const ActiveScratchSlot& s : active_scratch_) {
+        if (s.pool_id == 0) continue;
+        size_t idx = hash_u64(s.pool_id) & mask;
+        while (next[idx].pool_id != 0) {
+            idx = (idx + 1) & mask;
+        }
+        next[idx] = s;
+    }
+    active_scratch_.swap(next);
+}
+
+void Arena::insert_active_scratch(const RecycledScratch& entry) {
+    if ((active_scratch_count_ + 1) * 10 > active_scratch_.size() * 7) {
+        rehash_active_scratch(active_scratch_.empty() ? 16 : active_scratch_.size() * 2);
+    }
+    const size_t mask = active_scratch_.size() - 1;
+    size_t idx = hash_u64(entry.pool_id) & mask;
+    for (;;) {
+        ActiveScratchSlot& s = active_scratch_[idx];
+        if (s.pool_id == 0) {
+            s.pool_id = entry.pool_id;
+            s.page_count = entry.page_count;
+            s.first_page = entry.first_page;
+            ++active_scratch_count_;
+            return;
+        }
+        if (s.pool_id == entry.pool_id) {
+            s.page_count = entry.page_count;
+            s.first_page = entry.first_page;
+            return;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+bool Arena::erase_active_scratch(uint32_t pool_id, RecycledScratch* out) noexcept {
+    if (pool_id == 0 || active_scratch_.empty()) return false;
+    const size_t mask = active_scratch_.size() - 1;
+    size_t pos = hash_u64(pool_id) & mask;
+    for (;;) {
+        const ActiveScratchSlot& s = active_scratch_[pos];
+        if (s.pool_id == 0) return false;
+        if (s.pool_id == pool_id) break;
+        pos = (pos + 1) & mask;
+    }
+    out->first_page = active_scratch_[pos].first_page;
+    out->page_count = active_scratch_[pos].page_count;
+    out->pool_id = active_scratch_[pos].pool_id;
+    size_t empty = pos;
+    size_t cur = (pos + 1) & mask;
+    while (active_scratch_[cur].pool_id != 0) {
+        const size_t home = hash_u64(active_scratch_[cur].pool_id) & mask;
+        if (((empty - home) & mask) < ((cur - home) & mask)) {
+            active_scratch_[empty] = active_scratch_[cur];
+            empty = cur;
+        }
+        cur = (cur + 1) & mask;
+    }
+    active_scratch_[empty] = ActiveScratchSlot{};
+    --active_scratch_count_;
+    return true;
+}
+
+void Arena::push_recycled_scratch(const RecycledScratch& entry) {
+    uint32_t idx = 0;
+    if (!free_scratch_nodes_.empty()) {
+        idx = free_scratch_nodes_.back();
+        free_scratch_nodes_.pop_back();
+        scratch_nodes_[idx] = ScratchNode{};
+    } else {
+        idx = static_cast<uint32_t>(scratch_nodes_.size());
+        scratch_nodes_.emplace_back();
+    }
+    ScratchNode& node = scratch_nodes_[idx];
+    node.first_page = entry.first_page;
+    node.page_count = entry.page_count;
+    node.pool_id = entry.pool_id;
+
+    // Append to FIFO tail (O(1)).
+    node.fifo_prev = recycled_fifo_tail_;
+    node.fifo_next = kNoSlot;
+    if (recycled_fifo_tail_ != kNoSlot) {
+        scratch_nodes_[recycled_fifo_tail_].fifo_next = idx;
+    } else {
+        recycled_fifo_head_ = idx;
+    }
+    recycled_fifo_tail_ = idx;
+
+    // Index by page_count for O(1) small best-fit / O(log K) large best-fit.
+    if (entry.page_count <= kSmallScratchMaxPages) {
+        const uint32_t b = entry.page_count - 1u;
+        const uint32_t old_head = small_bucket_head_[b];
+        node.size_prev = kNoSlot;
+        node.size_next = old_head;
+        if (old_head != kNoSlot) {
+            scratch_nodes_[old_head].size_prev = idx;
+        }
+        small_bucket_head_[b] = idx;
+        small_bucket_mask_ |= (uint64_t{1} << b);
+    } else {
+        const std::pair<uint32_t, uint32_t> key{entry.page_count, idx};
+        const auto pos = std::lower_bound(large_recycled_.begin(), large_recycled_.end(), key);
+        large_recycled_.insert(pos, key);
+    }
+    scratch_recycled_pages_ += entry.page_count;
+}
+
+void Arena::unlink_recycled_node(uint32_t idx) {
+    ScratchNode& node = scratch_nodes_[idx];
+    // Unlink from FIFO list (O(1)).
+    if (node.fifo_prev != kNoSlot) {
+        scratch_nodes_[node.fifo_prev].fifo_next = node.fifo_next;
+    } else {
+        recycled_fifo_head_ = node.fifo_next;
+    }
+    if (node.fifo_next != kNoSlot) {
+        scratch_nodes_[node.fifo_next].fifo_prev = node.fifo_prev;
+    } else {
+        recycled_fifo_tail_ = node.fifo_prev;
+    }
+
+    // Unlink from size index.
+    if (node.page_count <= kSmallScratchMaxPages) {
+        const uint32_t b = node.page_count - 1u;
+        if (node.size_prev != kNoSlot) {
+            scratch_nodes_[node.size_prev].size_next = node.size_next;
+        } else {
+            small_bucket_head_[b] = node.size_next;
+            if (node.size_next == kNoSlot) {
+                small_bucket_mask_ &= ~(uint64_t{1} << b);
+            }
+        }
+        if (node.size_next != kNoSlot) {
+            scratch_nodes_[node.size_next].size_prev = node.size_prev;
+        }
+    } else {
+        const std::pair<uint32_t, uint32_t> key{node.page_count, idx};
+        const auto pos = std::lower_bound(large_recycled_.begin(), large_recycled_.end(), key);
+        if (pos != large_recycled_.end() && *pos == key) {
+            large_recycled_.erase(pos);
+        }
+    }
+    scratch_recycled_pages_ -= node.page_count;
+    free_scratch_nodes_.push_back(idx);
+}
+
+bool Arena::pop_best_fit_recycled_scratch(uint32_t needed, RecycledScratch* out) {
+    if (needed <= kSmallScratchMaxPages) {
+        const uint64_t avail = small_bucket_mask_ >> (needed - 1u);
+        if (avail != 0) {
+            const uint32_t b = (needed - 1u) + static_cast<uint32_t>(std::countr_zero(avail));
+            const uint32_t idx = small_bucket_head_[b];
+            const ScratchNode& node = scratch_nodes_[idx];
+            *out = RecycledScratch{node.first_page, node.page_count, node.pool_id};
+            unlink_recycled_node(idx);
+            return true;
+        }
+    }
+    if (!large_recycled_.empty()) {
+        const auto pos = std::lower_bound(
+            large_recycled_.begin(), large_recycled_.end(), std::pair<uint32_t, uint32_t>{needed, 0u});
+        if (pos != large_recycled_.end()) {
+            const uint32_t idx = pos->second;
+            const ScratchNode& node = scratch_nodes_[idx];
+            *out = RecycledScratch{node.first_page, node.page_count, node.pool_id};
+            unlink_recycled_node(idx);
+            return true;
+        }
+    }
+    return false;
+}
 
 void Arena::touch_dir(uint32_t word) {
     dirty_first_ = std::min(dirty_first_, word);
@@ -209,37 +551,53 @@ uint32_t Arena::load32_simulated(uint64_t addr, const uint32_t* const arenas[kAr
     return arenas[a][w];
 }
 
-bool Arena::alloc_slot(uint32_t* arena, uint32_t* slot) {
-    uint64_t packed;
+bool Arena::alloc_slot(uint32_t* linear_slot, uint32_t* arena, uint32_t* slot) {
+    uint32_t lslot = 0;
     if (!free_slots_.empty()) {
-        packed = free_slots_.back();
+        lslot = free_slots_.back();
         free_slots_.pop_back();
     } else if (next_fresh_ < capacity_) {
-        packed = ((next_fresh_ / pages_per_arena_) << 32) | (next_fresh_ % pages_per_arena_);
+        lslot = static_cast<uint32_t>(next_fresh_);
         ++next_fresh_;
+        if (slot_meta_.size() <= lslot) {
+            slot_meta_.resize(static_cast<size_t>(lslot) + 1u);
+        }
     } else {
         return false;
     }
-    *arena = static_cast<uint32_t>(packed >> 32);
-    *slot = static_cast<uint32_t>(packed);
+    *linear_slot = lslot;
+    *arena = lslot / pages_per_arena_;
+    *slot = lslot % pages_per_arena_;
     return true;
 }
 
 bool Arena::reclaim_oldest_recycled_scratch() {
-    if (recycled_scratch_.empty()) {
+    if (recycled_fifo_head_ == kNoSlot) {
         return false;
     }
-    const RecycledScratch old = recycled_scratch_.front();
-    recycled_scratch_.erase(recycled_scratch_.begin());
-    scratch_recycled_pages_ -= old.page_count;
+    const uint32_t idx = recycled_fifo_head_;
+    const ScratchNode& node = scratch_nodes_[idx];
+    const RecycledScratch old{node.first_page, node.page_count, node.pool_id};
+    unlink_recycled_node(idx);
     // Release GPU ownership and current-dispatch epoch protection on discarded scratch pages so
-    // normal LRU eviction can immediately reclaim them even within the same dispatch.
+    // O(1) LRU eviction can immediately reclaim them even within the same dispatch.
     for (uint32_t i = 0; i < old.page_count; ++i) {
-        auto it = pages_.find(old.first_page + i);
-        if (it != pages_.end()) {
-            it->second.gpu_owned = false;
-            it->second.dirty = false;
-            it->second.epoch = 0;
+        const uint32_t lslot = find_linear_slot(old.first_page + i);
+        if (lslot != kNoSlot) {
+            PageMeta& m = slot_meta_[lslot];
+            if (m.gpu_owned) {
+                m.gpu_owned = false;
+                --gpu_owned_count_;
+            }
+            m.dirty = false;
+            m.epoch = 0;
+            if (m.pins == 0) {
+                if (m.in_evict) {
+                    evict_move_back(lslot);
+                } else {
+                    evict_push_back(lslot);
+                }
+            }
         }
     }
     release_scratch_va_range(old.first_page, old.page_count);
@@ -248,38 +606,34 @@ bool Arena::reclaim_oldest_recycled_scratch() {
 }
 
 bool Arena::evict_one() {
-    auto scan_lru = [&]() -> bool {
-        for (auto it = lru_.rbegin(); it != lru_.rend(); ++it) {
-            auto p = pages_.find(*it);
-            Info& i = p->second;
-            if (i.pins > 0 || i.epoch == epoch_ || i.gpu_owned) continue;
-            free_slots_.push_back((static_cast<uint64_t>(entry_arena(i.entry)) << 32) | entry_slot(i.entry));
-            set_entry(p->first, 0);
-            lru_.erase(i.lru);
-            pages_.erase(p);
-            ++stats_.evictions;
-            return true;
+    auto evict_tail = [&]() -> bool {
+        if (evict_tail_ == kNoSlot) {
+            return false;
         }
-        return false;
+        const uint32_t lslot = evict_tail_;
+        PageMeta& m = slot_meta_[lslot];
+        if (m.epoch == epoch_) {
+            return false;
+        }
+        evict_unlink(lslot);
+        set_entry(m.page, 0);
+        m.entry = 0;
+        free_slots_.push_back(lslot);
+        --resident_count_;
+        ++stats_.evictions;
+        return true;
     };
-    if (scan_lru()) {
+    if (evict_tail()) {
         return true;
     }
     // Fall back to reclaiming unpinned idle recycled scratch blocks so idle scratch never causes
     // false ArenaFull when regular RT buffers/BVHs need arena slots.
     while (reclaim_oldest_recycled_scratch()) {
-        if (scan_lru()) {
+        if (evict_tail()) {
             return true;
         }
     }
     return false;
-}
-
-void Arena::unpin_pages(const std::vector<uint64_t>& pages) {
-    for (uint64_t p : pages) {
-        auto pi = pages_.find(p);
-        if (pi != pages_.end() && pi->second.pins > 0) --pi->second.pins;
-    }
 }
 
 Ensure Arena::ensure_page_impl(uint64_t page, bool pin, bool queue_upload) {
@@ -287,20 +641,27 @@ Ensure Arena::ensure_page_impl(uint64_t page, bool pin, bool queue_upload) {
         ++stats_.out_of_range;
         return Ensure::OutOfRange;
     }
-    auto it = pages_.find(page);
-    if (it != pages_.end()) {
-        Info& i = it->second;
-        i.last_frame = frame_;
-        i.epoch = epoch_;
-        lru_.splice(lru_.begin(), lru_, i.lru);
-        if (pin) ++i.pins;
-        if (i.dirty) {
-            i.dirty = false;
-            if (i.gpu_owned) {
+    const uint32_t existing = find_linear_slot(page);
+    if (existing != kNoSlot) {
+        PageMeta& m = slot_meta_[existing];
+        m.last_frame = frame_;
+        m.epoch = epoch_;
+        if (pin) {
+            if (m.pins == 0) {
+                ++pinned_count_;
+                evict_unlink(existing);
+            }
+            ++m.pins;
+        } else if (m.in_evict) {
+            evict_move_front(existing);
+        }
+        if (m.dirty) {
+            m.dirty = false;
+            if (m.gpu_owned) {
                 ++stats_.skipped_gpu_owned;
             } else {
                 if (queue_upload) {
-                    uploads_.push_back({page, entry_arena(i.entry), entry_slot(i.entry)});
+                    uploads_.push_back({page, entry_arena(m.entry), entry_slot(m.entry)});
                     ++stats_.uploads;
                 }
                 return Ensure::Uploaded;
@@ -313,22 +674,31 @@ Ensure Arena::ensure_page_impl(uint64_t page, bool pin, bool queue_upload) {
         ++stats_.table_full;
         return Ensure::TableFull;
     }
-    uint32_t arena = 0, slot = 0;
-    while (!alloc_slot(&arena, &slot)) {
+    uint32_t lslot = 0, arena = 0, slot = 0;
+    while (!alloc_slot(&lslot, &arena, &slot)) {
         if (!evict_one()) {
             ++stats_.arena_full;
             return Ensure::ArenaFull;
         }
     }
-    Info info;
-    info.entry = pack_entry(arena, slot);
-    info.last_frame = frame_;
-    info.epoch = epoch_;
-    info.pins = pin ? 1 : 0;
-    lru_.push_front(page);
-    info.lru = lru_.begin();
-    set_entry(page, info.entry);
-    pages_.emplace(page, info);
+    PageMeta& m = slot_meta_[lslot];
+    m.page = page;
+    m.entry = pack_entry(arena, slot);
+    m.last_frame = frame_;
+    m.epoch = epoch_;
+    m.pins = pin ? 1u : 0u;
+    m.gpu_owned = false;
+    m.dirty = false;
+    m.evict_prev = kNoSlot;
+    m.evict_next = kNoSlot;
+    m.in_evict = false;
+    set_entry(page, m.entry);
+    ++resident_count_;
+    if (pin) {
+        ++pinned_count_;
+    } else {
+        evict_push_front(lslot);
+    }
     if (queue_upload) {
         uploads_.push_back({page, arena, slot});
         ++stats_.uploads;
@@ -353,11 +723,8 @@ Ensure Arena::ensure_range(uint64_t addr, uint64_t size, bool pin) {
     for (uint64_t p = first; p <= last; ++p) {
         const Ensure e = ensure_page(p, pin);
         if (e == Ensure::ArenaFull || e == Ensure::TableFull || e == Ensure::OutOfRange) {
-            if (pin) {
-                for (uint64_t q = first; q < p; ++q) {
-                    auto qi = pages_.find(q);
-                    if (qi != pages_.end() && qi->second.pins > 0) --qi->second.pins;
-                }
+            if (pin && p > first) {
+                unpin_page_range(first, static_cast<uint32_t>(p - first));
             }
             return e;
         }
@@ -376,45 +743,28 @@ Ensure Arena::pin_structure(uint64_t id, uint64_t addr, uint64_t size) {
     const uint64_t masked = addr & kAddressMask;
     const uint64_t first = page_of(masked);
     const uint64_t last = page_of(masked + span - 1ull);
-
-    std::vector<uint64_t> done;
-    if (!recycled_page_lists_.empty()) {
-        done = std::move(recycled_page_lists_.back());
-        recycled_page_lists_.pop_back();
-        done.clear();
-    }
-    const uint64_t count = last - first + 1ull;
-    if (done.capacity() < count && count <= capacity_) {
-        done.reserve(static_cast<size_t>(count));
-    }
+    const uint32_t count = static_cast<uint32_t>(last - first + 1ull);
 
     Ensure worst = Ensure::Resident;
     for (uint64_t p = first; p <= last; ++p) {
         const Ensure e = ensure_page(p, true);
         if (e == Ensure::ArenaFull || e == Ensure::TableFull || e == Ensure::OutOfRange) {
-            unpin_pages(done);
-            if (recycled_page_lists_.size() < kMaxRecycledPageLists) {
-                done.clear();
-                recycled_page_lists_.push_back(std::move(done));
+            if (p > first) {
+                unpin_page_range(first, static_cast<uint32_t>(p - first));
             }
             return e;
         }
         if (e == Ensure::Uploaded) worst = e;
-        done.push_back(p);
     }
-    structures_[id] = std::move(done);
+    insert_structure(id, first, count);
     return worst;
 }
 
 void Arena::release_structure(uint64_t id) {
-    auto it = structures_.find(id);
-    if (it == structures_.end()) return;
-    unpin_pages(it->second);
-    if (recycled_page_lists_.size() < kMaxRecycledPageLists) {
-        it->second.clear();
-        recycled_page_lists_.push_back(std::move(it->second));
-    }
-    structures_.erase(it);
+    uint64_t first_page = 0;
+    uint32_t page_count = 0;
+    if (!erase_structure(id, &first_page, &page_count)) return;
+    unpin_page_range(first_page, page_count);
 }
 
 Ensure Arena::stage_structure(uint64_t structure_id, uint64_t gpu_addr, uint64_t byte_size,
@@ -435,38 +785,28 @@ Ensure Arena::stage_structure(uint64_t structure_id, uint64_t gpu_addr, uint64_t
     const uint64_t masked = gpu_addr & kAddressMask;
     const uint64_t first = page_of(masked);
     const uint64_t last = page_of(masked + span - 1ull);
-
-    std::vector<uint64_t> done;
-    if (!recycled_page_lists_.empty()) {
-        done = std::move(recycled_page_lists_.back());
-        recycled_page_lists_.pop_back();
-        done.clear();
-    }
-    const uint64_t count = last - first + 1ull;
-    if (done.capacity() < count && count <= capacity_) {
-        done.reserve(static_cast<size_t>(count));
-    }
+    const uint32_t count = static_cast<uint32_t>(last - first + 1ull);
 
     Ensure res = Ensure::Resident;
     for (uint64_t p = first; p <= last; ++p) {
         const Ensure e = ensure_page_impl(p, true, queue_guest_uploads);
         if (e == Ensure::ArenaFull || e == Ensure::TableFull || e == Ensure::OutOfRange) {
-            unpin_pages(done);
-            if (recycled_page_lists_.size() < kMaxRecycledPageLists) {
-                done.clear();
-                recycled_page_lists_.push_back(std::move(done));
+            if (p > first) {
+                unpin_page_range(first, static_cast<uint32_t>(p - first));
             }
             return e;
         }
         if (e == Ensure::Uploaded) res = e;
-        done.push_back(p);
     }
-    structures_[structure_id] = std::move(done);
+    insert_structure(structure_id, first, count);
 
     if (mark_gpu_owned) {
         mark_gpu_written_range(gpu_addr, span);
     }
     if (out_writes != nullptr && byte_size > 0) {
+        if (out_writes->capacity() < count) {
+            out_writes->reserve(count);
+        }
         uint64_t src_off = 0;
         while (src_off < byte_size) {
             const uint64_t cur_addr = masked + src_off;
@@ -496,54 +836,55 @@ void Arena::set_scratch_budget_pages(uint32_t max_pages) {
 }
 
 void Arena::set_scratch_base(uint64_t base_addr) {
-    if (!active_scratch_.empty()) {
+    if (active_scratch_count_ != 0) {
         return;  // never alias active scratch allocations
     }
     while (reclaim_oldest_recycled_scratch()) {
     }
-    free_scratch_va_.clear();
+    free_va_by_page_.clear();
+    free_va_by_len_.clear();
     scratch_base_ = (base_addr & kAddressMask) & ~(kPageBytes - 1u);
     scratch_next_page_ = scratch_base_ >> kPageShift;
 }
 
 void Arena::release_scratch_va_range(uint64_t first_page, uint32_t page_count) {
     if (page_count == 0) return;
-    auto it = std::lower_bound(
-        free_scratch_va_.begin(), free_scratch_va_.end(), first_page,
-        [](const std::pair<uint64_t, uint32_t>& r, uint64_t p) { return r.first < p; });
-    it = free_scratch_va_.insert(it, {first_page, page_count});
-    if (it != free_scratch_va_.begin()) {
-        auto prev = std::prev(it);
-        if (prev->first + prev->second == it->first) {
-            prev->second += it->second;
-            it = free_scratch_va_.erase(it);
-            it = prev;
+    auto next = free_va_by_page_.lower_bound(first_page);
+    if (next != free_va_by_page_.end() && first_page + page_count == next->first) {
+        page_count += next->second;
+        free_va_by_len_.erase({next->second, next->first});
+        next = free_va_by_page_.erase(next);
+    }
+    if (next != free_va_by_page_.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second == first_page) {
+            first_page = prev->first;
+            page_count += prev->second;
+            free_va_by_len_.erase({prev->second, prev->first});
+            free_va_by_page_.erase(prev);
         }
     }
-    auto next = std::next(it);
-    if (next != free_scratch_va_.end() && it->first + it->second == next->first) {
-        it->second += next->second;
-        free_scratch_va_.erase(next);
+    if (first_page + page_count == scratch_next_page_) {
+        scratch_next_page_ = first_page;
+        return;
     }
+    free_va_by_page_.emplace(first_page, page_count);
+    free_va_by_len_.emplace(page_count, first_page);
 }
 
 bool Arena::alloc_scratch_va_range(uint32_t page_count, uint64_t* out_first_page) {
-    size_t best_idx = free_scratch_va_.size();
-    uint32_t best_len = 0xFFFFFFFFu;
-    for (size_t i = 0; i < free_scratch_va_.size(); ++i) {
-        if (free_scratch_va_[i].second >= page_count && free_scratch_va_[i].second < best_len) {
-            best_len = free_scratch_va_[i].second;
-            best_idx = i;
-            if (best_len == page_count) break;
-        }
-    }
-    if (best_idx < free_scratch_va_.size()) {
-        *out_first_page = free_scratch_va_[best_idx].first;
-        if (free_scratch_va_[best_idx].second == page_count) {
-            free_scratch_va_.erase(free_scratch_va_.begin() + static_cast<ptrdiff_t>(best_idx));
-        } else {
-            free_scratch_va_[best_idx].first += page_count;
-            free_scratch_va_[best_idx].second -= page_count;
+    auto it = free_va_by_len_.lower_bound({page_count, 0ull});
+    if (it != free_va_by_len_.end()) {
+        const uint32_t len = it->first;
+        const uint64_t start = it->second;
+        free_va_by_len_.erase(it);
+        free_va_by_page_.erase(start);
+        *out_first_page = start;
+        if (len > page_count) {
+            const uint64_t rem_start = start + page_count;
+            const uint32_t rem_len = len - page_count;
+            free_va_by_page_.emplace(rem_start, rem_len);
+            free_va_by_len_.emplace(rem_len, rem_start);
         }
         return true;
     }
@@ -557,7 +898,7 @@ bool Arena::alloc_scratch_va_range(uint32_t page_count, uint64_t* out_first_page
 }
 
 void Arena::trim_recycled_scratch_to_budget(uint32_t reserve_for_new) {
-    while (!recycled_scratch_.empty() &&
+    while (recycled_fifo_head_ != kNoSlot &&
            static_cast<uint64_t>(scratch_live_pages_) + scratch_recycled_pages_ + reserve_for_new >
                scratch_budget_pages_) {
         reclaim_oldest_recycled_scratch();
@@ -577,33 +918,18 @@ Ensure Arena::acquire_scratch(uint64_t byte_size, ScratchAllocation* out) {
     }
     const uint32_t needed = static_cast<uint32_t>(needed64);
 
-    // 1. Try best-fit recycle from previously released scratch blocks (zero new pages / zero allocs).
-    size_t best_idx = recycled_scratch_.size();
-    uint32_t best_pages = 0xFFFFFFFFu;
-    for (size_t i = 0; i < recycled_scratch_.size(); ++i) {
-        const auto& r = recycled_scratch_[i];
-        if (r.page_count >= needed && r.page_count < best_pages) {
-            best_pages = r.page_count;
-            best_idx = i;
-            if (r.page_count == needed) break;
-        }
-    }
-    if (best_idx < recycled_scratch_.size()) {
-        const RecycledScratch chosen = recycled_scratch_[best_idx];
-        recycled_scratch_.erase(recycled_scratch_.begin() + static_cast<ptrdiff_t>(best_idx));
-        scratch_recycled_pages_ -= chosen.page_count;
-
+    // 1. O(1)/O(log K) best-fit recycle from previously released scratch blocks (zero new pages / zero allocs).
+    RecycledScratch chosen{};
+    if (pop_best_fit_recycled_scratch(needed, &chosen)) {
         Ensure worst = Ensure::Resident;
         for (uint32_t i = 0; i < chosen.page_count; ++i) {
             const Ensure e = ensure_page(chosen.first_page + i, true);
             if (e == Ensure::ArenaFull || e == Ensure::TableFull || e == Ensure::OutOfRange) {
-                for (uint32_t j = 0; j < i; ++j) {
-                    auto it = pages_.find(chosen.first_page + j);
-                    if (it != pages_.end() && it->second.pins > 0) --it->second.pins;
+                if (i > 0) {
+                    unpin_page_range(chosen.first_page, i);
                 }
                 // Restore block to recycled pool so its pages are never leaked.
-                recycled_scratch_.push_back(chosen);
-                scratch_recycled_pages_ += chosen.page_count;
+                push_recycled_scratch(chosen);
                 return e;
             }
             if (e == Ensure::Uploaded) worst = e;
@@ -612,7 +938,7 @@ Ensure Arena::acquire_scratch(uint64_t byte_size, ScratchAllocation* out) {
             mark_gpu_written(chosen.first_page + i);
         }
         scratch_live_pages_ += chosen.page_count;
-        active_scratch_[chosen.pool_id] = chosen;
+        insert_active_scratch(chosen);
         ++stats_.scratch_reuses;
         if (out != nullptr) {
             out->gpu_addr = chosen.first_page << kPageShift;
@@ -642,11 +968,25 @@ Ensure Arena::acquire_scratch(uint64_t byte_size, ScratchAllocation* out) {
         const Ensure e = ensure_page(first_page + i, true);
         if (e == Ensure::ArenaFull || e == Ensure::TableFull || e == Ensure::OutOfRange) {
             for (uint32_t j = 0; j < i; ++j) {
-                auto it = pages_.find(first_page + j);
-                if (it != pages_.end()) {
-                    if (it->second.pins > 0) --it->second.pins;
-                    it->second.gpu_owned = false;
-                    it->second.epoch = 0;
+                const uint32_t lslot = find_linear_slot(first_page + j);
+                if (lslot != kNoSlot) {
+                    PageMeta& m = slot_meta_[lslot];
+                    if (m.pins > 0) {
+                        --m.pins;
+                        if (m.pins == 0) --pinned_count_;
+                    }
+                    if (m.gpu_owned) {
+                        m.gpu_owned = false;
+                        --gpu_owned_count_;
+                    }
+                    m.epoch = 0;
+                    if (m.pins == 0) {
+                        if (m.in_evict) {
+                            evict_move_back(lslot);
+                        } else {
+                            evict_push_back(lslot);
+                        }
+                    }
                 }
             }
             release_scratch_va_range(first_page, needed);
@@ -659,9 +999,12 @@ Ensure Arena::acquire_scratch(uint64_t byte_size, ScratchAllocation* out) {
     }
 
     scratch_live_pages_ += needed;
-    const uint32_t pool_id = scratch_next_id_++;
+    const uint32_t pool_id = scratch_next_id_;
+    if (++scratch_next_id_ == 0) {
+        scratch_next_id_ = 1;
+    }
     const RecycledScratch entry{first_page, needed, pool_id};
-    active_scratch_[pool_id] = entry;
+    insert_active_scratch(entry);
     if (out != nullptr) {
         out->gpu_addr = first_page << kPageShift;
         out->size_bytes = static_cast<uint64_t>(needed) * kPageBytes;
@@ -674,28 +1017,25 @@ Ensure Arena::acquire_scratch(uint64_t byte_size, ScratchAllocation* out) {
 
 void Arena::release_scratch(const ScratchAllocation& alloc) {
     if (!alloc.valid()) return;
-    auto it = active_scratch_.find(alloc.pool_id);
-    if (it == active_scratch_.end()) return;
-    const RecycledScratch entry = it->second;
-    active_scratch_.erase(it);
+    RecycledScratch entry{};
+    if (!erase_active_scratch(alloc.pool_id, &entry)) return;
 
-    for (uint32_t i = 0; i < entry.page_count; ++i) {
-        auto pi = pages_.find(entry.first_page + i);
-        if (pi != pages_.end() && pi->second.pins > 0) {
-            --pi->second.pins;
-        }
-    }
+    unpin_page_range(entry.first_page, entry.page_count);
     scratch_live_pages_ -= entry.page_count;
-    recycled_scratch_.push_back(entry);
-    scratch_recycled_pages_ += entry.page_count;
+    push_recycled_scratch(entry);
     trim_recycled_scratch_to_budget(0u);
 }
 
 void Arena::mark_gpu_written(uint64_t page) {
-    auto it = pages_.find(page);
-    if (it != pages_.end()) {
-        it->second.gpu_owned = true;
-        it->second.dirty = false;
+    const uint32_t lslot = find_linear_slot(page);
+    if (lslot != kNoSlot) {
+        PageMeta& m = slot_meta_[lslot];
+        if (!m.gpu_owned) {
+            m.gpu_owned = true;
+            ++gpu_owned_count_;
+            evict_unlink(lslot);
+        }
+        m.dirty = false;
     }
 }
 
@@ -713,23 +1053,32 @@ void Arena::mark_cpu_remapped(uint64_t addr, uint64_t size) {
     const uint64_t masked = addr & kAddressMask;
     const uint64_t end_addr = (size - 1ull > kAddressMask - masked) ? kAddressMask : (masked + size - 1ull);
     for (uint64_t p = page_of(masked); p <= page_of(end_addr); ++p) {
-        auto it = pages_.find(p);
-        if (it == pages_.end()) continue;
-        it->second.gpu_owned = false;
-        it->second.dirty = true;
+        const uint32_t lslot = find_linear_slot(p);
+        if (lslot == kNoSlot) continue;
+        PageMeta& m = slot_meta_[lslot];
+        if (m.gpu_owned) {
+            m.gpu_owned = false;
+            --gpu_owned_count_;
+            if (m.pins == 0) {
+                sync_evict_membership(lslot);
+            }
+        }
+        m.dirty = true;
     }
 }
 
 void Arena::mark_cpu_dirty(uint64_t page) {
-    auto it = pages_.find(page);
-    if (it != pages_.end()) it->second.dirty = true;
+    const uint32_t lslot = find_linear_slot(page);
+    if (lslot != kNoSlot) {
+        slot_meta_[lslot].dirty = true;
+    }
 }
 
-bool Arena::is_resident(uint64_t page) const { return pages_.count(page) != 0; }
+bool Arena::is_resident(uint64_t page) const { return find_linear_slot(page) != kNoSlot; }
 
 bool Arena::is_gpu_owned(uint64_t page) const {
-    const auto it = pages_.find(page);
-    return it != pages_.end() && it->second.gpu_owned;
+    const uint32_t lslot = find_linear_slot(page);
+    return lslot != kNoSlot && slot_meta_[lslot].gpu_owned;
 }
 
 std::vector<Upload> Arena::take_uploads() {
@@ -749,51 +1098,57 @@ void Arena::take_uploads_into(std::vector<Upload>& out) {
 
 void Arena::reserve_upload_capacity(size_t count) {
     uploads_.reserve(count);
-    recycled_scratch_.reserve(std::min<size_t>(count, 64u));
+    scratch_nodes_.reserve(std::min<size_t>(count, 64u));
 }
 
 Stats Arena::stats() const {
     Stats s = stats_;
-    s.resident = pages_.size();
+    s.resident = resident_count_;
+    s.pinned = pinned_count_;
+    s.gpu_owned = gpu_owned_count_;
     s.scratch_live_pages = scratch_live_pages_;
     s.scratch_recycled_pages = scratch_recycled_pages_;
-    for (const auto& kv : pages_) {
-        if (kv.second.pins) ++s.pinned;
-        if (kv.second.gpu_owned) ++s.gpu_owned;
-    }
     return s;
 }
 
 std::string Arena::json() const {
     const Stats s = stats();
     char buf[2048];
-    std::snprintf(buf, sizeof buf,
-                  "{\"arena_bytes\": %llu, \"pages_resident\": %llu, \"pages_pinned\": %llu, "
-                  "\"pages_gpu_owned\": %llu, \"uploads\": %llu, \"evictions\": %llu, "
-                  "\"skipped_gpu_owned\": %llu, \"arena_full\": %llu, \"table_full\": %llu, "
-                  "\"out_of_range\": %llu, \"rt_fault\": %llu, \"dispatches\": %llu, \"unreadable_pages\": %llu, "
-                  "\"dir_words\": %zu, \"scratch_live_pages\": %llu, \"scratch_recycled_pages\": %llu, "
-                  "\"scratch_reuses\": %llu, \"scratch_evictions\": %llu, \"scratch_budget_exceeded\": %llu, "
-                  "\"staged_structures\": %llu, \"staged_bytes\": %llu, \"skips\": {",
-                  (unsigned long long)capacity_bytes(), (unsigned long long)s.resident,
-                  (unsigned long long)s.pinned, (unsigned long long)s.gpu_owned,
-                  (unsigned long long)s.uploads, (unsigned long long)s.evictions,
-                  (unsigned long long)s.skipped_gpu_owned, (unsigned long long)s.arena_full,
-                  (unsigned long long)s.table_full, (unsigned long long)s.out_of_range,
-                  (unsigned long long)s.faults, (unsigned long long)s.dispatches,
-                  (unsigned long long)s.unreadable_pages, dir_.size(),
-                  (unsigned long long)s.scratch_live_pages, (unsigned long long)s.scratch_recycled_pages,
-                  (unsigned long long)s.scratch_reuses, (unsigned long long)s.scratch_evictions,
-                  (unsigned long long)s.scratch_budget_exceeded, (unsigned long long)s.staged_structures,
-                  (unsigned long long)s.staged_bytes);
-    std::string out = buf;
+    const int n = std::snprintf(
+        buf, sizeof buf,
+        "{\"arena_bytes\": %llu, \"pages_resident\": %llu, \"pages_pinned\": %llu, "
+        "\"pages_gpu_owned\": %llu, \"uploads\": %llu, \"evictions\": %llu, "
+        "\"skipped_gpu_owned\": %llu, \"arena_full\": %llu, \"table_full\": %llu, "
+        "\"out_of_range\": %llu, \"rt_fault\": %llu, \"dispatches\": %llu, \"unreadable_pages\": %llu, "
+        "\"dir_words\": %zu, \"scratch_live_pages\": %llu, \"scratch_recycled_pages\": %llu, "
+        "\"scratch_reuses\": %llu, \"scratch_evictions\": %llu, \"scratch_budget_exceeded\": %llu, "
+        "\"staged_structures\": %llu, \"staged_bytes\": %llu, \"skips\": {",
+        (unsigned long long)capacity_bytes(), (unsigned long long)s.resident,
+        (unsigned long long)s.pinned, (unsigned long long)s.gpu_owned,
+        (unsigned long long)s.uploads, (unsigned long long)s.evictions,
+        (unsigned long long)s.skipped_gpu_owned, (unsigned long long)s.arena_full,
+        (unsigned long long)s.table_full, (unsigned long long)s.out_of_range,
+        (unsigned long long)s.faults, (unsigned long long)s.dispatches,
+        (unsigned long long)s.unreadable_pages, dir_.size(),
+        (unsigned long long)s.scratch_live_pages, (unsigned long long)s.scratch_recycled_pages,
+        (unsigned long long)s.scratch_reuses, (unsigned long long)s.scratch_evictions,
+        (unsigned long long)s.scratch_budget_exceeded, (unsigned long long)s.staged_structures,
+        (unsigned long long)s.staged_bytes);
+    std::string out;
+    out.reserve(static_cast<size_t>(n > 0 ? n : 0) + 256u);
+    if (n > 0) {
+        out.append(buf, static_cast<size_t>(n));
+    }
     for (size_t i = 0; i < static_cast<size_t>(SkipReason::Count); ++i) {
         if (i) out += ", ";
-        std::snprintf(buf, sizeof buf, "\"%s\": %llu", skip_reason_name(static_cast<SkipReason>(i)),
-                      (unsigned long long)s.skips[i]);
-        out += buf;
+        const int sn = std::snprintf(buf, sizeof buf, "\"%s\": %llu", skip_reason_name(static_cast<SkipReason>(i)),
+                                     (unsigned long long)s.skips[i]);
+        if (sn > 0) {
+            out.append(buf, static_cast<size_t>(sn));
+        }
     }
-    return out + "}}";
+    out += "}}";
+    return out;
 }
 
 namespace {
