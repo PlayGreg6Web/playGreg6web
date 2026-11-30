@@ -23,6 +23,7 @@ table or structured `--json` summary without leaking host paths or usernames.
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left
 import io
 import json
 import math
@@ -51,10 +52,16 @@ _WIN_ABS_PATH_RE = re.compile(r"(?i)(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|]*"
 _UNIX_HOST_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_.-])/(?:Users|home|tmp|var|private|mnt|root|opt|srv|Volumes)(?:/[^\s\"'<>|]*)?"
 )
+_PATH_SEP_RE = re.compile(r"[\\/]+")
+_WIN_DRIVE_PREFIX_RE = re.compile(r"(?i)^[A-Za-z]:[\\/]")
+_INPUT_TIME_RE = re.compile(r"(\d+(?:\.\d+)?)\s+\S")
+_PHASE_WS_RE = re.compile(r"[\s\-]+")
+_PNG_CHUNK_HDR = struct.Struct(">I4s")
+_PNG_IHDR_STRUCT = struct.Struct(">IIBBBBB")
 
 
 def _basename_from_path_text(raw: str) -> str:
-    parts = [p for p in re.split(r"[\\/]+", raw) if p]
+    parts = [p for p in _PATH_SEP_RE.split(raw) if p]
     if not parts:
         return ""
     if len(parts[0]) == 2 and parts[0][1] == ":":
@@ -72,9 +79,9 @@ def sanitize_path_label(value: str | Path) -> str:
     if not text:
         return ""
     if (
-        re.match(r"(?i)^[A-Za-z]:[\\/]", text)
+        _WIN_DRIVE_PREFIX_RE.match(text)
         or text.startswith(("/", "\\"))
-        or ".." in re.split(r"[\\/]+", text)
+        or ".." in _PATH_SEP_RE.split(text)
     ):
         return _basename_from_path_text(text)
     normalized = text.replace("\\", "/")
@@ -86,6 +93,8 @@ def sanitize_path_label(value: str | Path) -> str:
 
 def sanitize_text(text: str) -> str:
     """Scrub host filesystem paths and user home prefixes from arbitrary text."""
+    if not text or ("/" not in text and "\\" not in text):
+        return text
     out = _UNC_PATH_RE.sub(lambda m: _basename_from_path_text(m.group(0)), text)
     out = _WIN_ABS_PATH_RE.sub(lambda m: _basename_from_path_text(m.group(0)), out)
     out = _UNIX_HOST_PATH_RE.sub(lambda m: _basename_from_path_text(m.group(0)), out)
@@ -130,7 +139,7 @@ def parse_input_times(text: str) -> list[float]:
     out: list[float] = []
     for line in text.splitlines():
         line = line.split("#", 1)[0].strip()
-        m = re.match(r"(\d+(?:\.\d+)?)\s+\S", line)
+        m = _INPUT_TIME_RE.match(line)
         if m:
             out.append(float(m.group(1)))
     return out
@@ -167,10 +176,20 @@ def build_timeline(presents: Sequence[dict[str, Any]], input_times: Sequence[flo
         segs.append({"start_time": t, "end_time": t, "first_present": i, "presents": 1,
                      "draws_per_frame": draws, "new_resources_at_start": new_res,
                      "input_events_in_segment": 0})
-    for k, s in enumerate(segs):
-        # A segment spans [its start, the next one's start); the last one is open-ended.
-        end = segs[k + 1]["start_time"] if k + 1 < len(segs) else float("inf")
-        s["input_events_in_segment"] = sum(1 for x in input_times if s["start_time"] <= x < end)
+    if input_times and segs:
+        sorted_inputs = sorted(input_times)
+        n_inputs = len(sorted_inputs)
+        n_segs = len(segs)
+        for k, s in enumerate(segs):
+            # A segment spans [its start, the next one's start); the last one is open-ended.
+            start_t = s["start_time"]
+            lo = bisect_left(sorted_inputs, start_t)
+            if k + 1 < n_segs:
+                end_t = segs[k + 1]["start_time"]
+                hi = bisect_left(sorted_inputs, end_t) if end_t > start_t else lo
+            else:
+                hi = n_inputs
+            s["input_events_in_segment"] = hi - lo
     return segs
 
 
@@ -230,7 +249,7 @@ def _first_non_negative(*candidates: Any) -> float | None:
 def _normalize_phase_tag(raw: Any) -> str | None:
     if not isinstance(raw, str):
         return None
-    cleaned = re.sub(r"[\s\-]+", "_", raw.strip().lower())
+    cleaned = _PHASE_WS_RE.sub("_", raw.strip().lower())
     if not cleaned:
         return None
     return _PHASE_TAG_ALIASES.get(cleaned, cleaned)
@@ -567,10 +586,14 @@ def analyze_boot_phases(
     # Pass 3: Loading spinner (sustained >= 2s low-draw steady segments).
     first_menu_idx = next((idx for idx, s in enumerate(raw_segs) if s["phase"] == "menu"), None)
     low_max = min(2.0, lo - 1e-9) if lo > 0.0 else -1.0
+    dpf_avgs = [
+        (s["dpf_sum"] / s["dpf_count"]) if s["dpf_count"] > 0 else None
+        for s in raw_segs
+    ]
     i = 0
     while i < n_segs:
         seg = raw_segs[i]
-        dpf_avg = (seg["dpf_sum"] / seg["dpf_count"]) if seg["dpf_count"] > 0 else None
+        dpf_avg = dpf_avgs[i]
         is_post_menu = first_menu_idx is not None and i > first_menu_idx
         eligible = (
             seg["phase"] is None
@@ -582,7 +605,7 @@ def analyze_boot_phases(
             j = i
             while j < n_segs:
                 sj = raw_segs[j]
-                sj_dpf = (sj["dpf_sum"] / sj["dpf_count"]) if sj["dpf_count"] > 0 else None
+                sj_dpf = dpf_avgs[j]
                 sj_post_menu = first_menu_idx is not None and j > first_menu_idx
                 if (
                     sj["phase"] is None
@@ -980,24 +1003,26 @@ def _paeth_predictor(a: int, b: int, c: int) -> int:
 
 def _decode_png_rgb_fallback(data: bytes) -> tuple[int, int, bytes] | None:
     """Minimal stdlib 8-bit PNG decoder returning `(width, height, rgb_bytes)`."""
-    if len(data) < 33 or not data.startswith(_PNG_SIGNATURE):
+    data_len = len(data)
+    if data_len < 33 or not data.startswith(_PNG_SIGNATURE):
         return None
+    view = memoryview(data)
     pos = len(_PNG_SIGNATURE)
     width = height = bit_depth = color_type = interlace = 0
-    palette = b""
-    idat_parts: list[bytes] = []
-    while pos + 12 <= len(data):
-        length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
+    palette: bytes | memoryview = b""
+    idat_parts: list[memoryview] = []
+    while pos + 12 <= data_len:
+        length, ctype = _PNG_CHUNK_HDR.unpack_from(view, pos)
         pos += 8
-        if pos + length + 4 > len(data):
+        if pos + length + 4 > data_len:
             return None
-        chunk = data[pos:pos + length]
+        chunk = view[pos : pos + length]
         pos += length + 4
         if ctype == b"IHDR":
             if length != 13:
                 return None
-            width, height, bit_depth, color_type, compression, filter_method, interlace = struct.unpack(
-                ">IIBBBBB", chunk
+            width, height, bit_depth, color_type, compression, filter_method, interlace = (
+                _PNG_IHDR_STRUCT.unpack_from(chunk, 0)
             )
             if compression != 0 or filter_method != 0 or interlace != 0 or bit_depth != 8:
                 return None
@@ -1016,7 +1041,8 @@ def _decode_png_rgb_fallback(data: bytes) -> tuple[int, int, bytes] | None:
     if color_type == 3 and len(palette) < 3:
         return None
     try:
-        raw = zlib.decompress(b"".join(idat_parts))
+        compressed = idat_parts[0] if len(idat_parts) == 1 else b"".join(idat_parts)
+        raw = zlib.decompress(compressed)
     except zlib.error:
         return None
     stride = width * bpp
@@ -1024,62 +1050,74 @@ def _decode_png_rgb_fallback(data: bytes) -> tuple[int, int, bytes] | None:
         return None
     prev = bytearray(stride)
     rgb = bytearray(width * height * 3)
+    rgb_stride = width * 3
+    raw_view = memoryview(raw)
     out_pos = 0
     in_pos = 0
-    for _ in range(height):
+    pal_bytes = bytes(palette) if color_type == 3 else b""
+    max_idx = (len(pal_bytes) // 3) - 1 if color_type == 3 else 0
+    for row_idx in range(height):
         filt = raw[in_pos]
         in_pos += 1
-        row = bytearray(raw[in_pos:in_pos + stride])
+        row = bytearray(raw_view[in_pos : in_pos + stride])
         in_pos += stride
-        if filt == 1:
+        if filt == 0:
+            pass
+        elif filt == 1:
             for i in range(bpp, stride):
                 row[i] = (row[i] + row[i - bpp]) & 0xFF
         elif filt == 2:
-            for i in range(stride):
-                row[i] = (row[i] + prev[i]) & 0xFF
+            if row_idx > 0:
+                for i in range(stride):
+                    row[i] = (row[i] + prev[i]) & 0xFF
         elif filt == 3:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + ((left + prev[i]) >> 1)) & 0xFF
+            for i in range(bpp):
+                row[i] = (row[i] + (prev[i] >> 1)) & 0xFF
+            for i in range(bpp, stride):
+                row[i] = (row[i] + ((row[i - bpp] + prev[i]) >> 1)) & 0xFF
         elif filt == 4:
-            for i in range(stride):
-                left = row[i - bpp] if i >= bpp else 0
-                up = prev[i]
-                up_left = prev[i - bpp] if i >= bpp else 0
-                row[i] = (row[i] + _paeth_predictor(left, up, up_left)) & 0xFF
-        elif filt != 0:
+            for i in range(bpp):
+                row[i] = (row[i] + prev[i]) & 0xFF
+            for i in range(bpp, stride):
+                a = row[i - bpp]
+                b = prev[i]
+                c = prev[i - bpp]
+                p = a + b - c
+                pa = p - a if p >= a else a - p
+                pb = p - b if p >= b else b - p
+                pc = p - c if p >= c else c - p
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pred) & 0xFF
+        else:
             return None
         prev = row
         if color_type == 2:
-            rgb[out_pos:out_pos + stride] = row
-            out_pos += stride
+            rgb[out_pos : out_pos + rgb_stride] = row
         elif color_type == 6:
-            for x in range(0, stride, 4):
-                rgb[out_pos] = row[x]
-                rgb[out_pos + 1] = row[x + 1]
-                rgb[out_pos + 2] = row[x + 2]
-                out_pos += 3
+            end_pos = out_pos + rgb_stride
+            rgb[out_pos:end_pos:3] = row[0::4]
+            rgb[out_pos + 1 : end_pos : 3] = row[1::4]
+            rgb[out_pos + 2 : end_pos : 3] = row[2::4]
         elif color_type == 0:
-            for v in row:
-                rgb[out_pos] = v
-                rgb[out_pos + 1] = v
-                rgb[out_pos + 2] = v
-                out_pos += 3
+            end_pos = out_pos + rgb_stride
+            rgb[out_pos:end_pos:3] = row
+            rgb[out_pos + 1 : end_pos : 3] = row
+            rgb[out_pos + 2 : end_pos : 3] = row
         elif color_type == 4:
-            for x in range(0, stride, 2):
-                v = row[x]
-                rgb[out_pos] = v
-                rgb[out_pos + 1] = v
-                rgb[out_pos + 2] = v
-                out_pos += 3
+            end_pos = out_pos + rgb_stride
+            gray = row[0::2]
+            rgb[out_pos:end_pos:3] = gray
+            rgb[out_pos + 1 : end_pos : 3] = gray
+            rgb[out_pos + 2 : end_pos : 3] = gray
         elif color_type == 3:
-            max_idx = (len(palette) // 3) - 1
+            dst = out_pos
             for idx in row:
-                p_off = min(idx, max_idx) * 3
-                rgb[out_pos] = palette[p_off]
-                rgb[out_pos + 1] = palette[p_off + 1]
-                rgb[out_pos + 2] = palette[p_off + 2]
-                out_pos += 3
+                p_off = (idx if idx <= max_idx else max_idx) * 3
+                rgb[dst] = pal_bytes[p_off]
+                rgb[dst + 1] = pal_bytes[p_off + 1]
+                rgb[dst + 2] = pal_bytes[p_off + 2]
+                dst += 3
+        out_pos += rgb_stride
     return width, height, bytes(rgb)
 
 
@@ -1092,23 +1130,24 @@ def _sample_rgb_metrics(
     pixel_count = width * height
     if pixel_count <= 0:
         return 0.0, b""
-    luma_total = 0.0
-    for i in range(0, pixel_count * 3, 3):
-        luma_total += 0.299 * rgb_bytes[i] + 0.587 * rgb_bytes[i + 1] + 0.114 * rgb_bytes[i + 2]
-    mean_luma = luma_total / pixel_count
+    total_bytes = pixel_count * 3
+    r_sum = sum(rgb_bytes[0:total_bytes:3])
+    g_sum = sum(rgb_bytes[1:total_bytes:3])
+    b_sum = sum(rgb_bytes[2:total_bytes:3])
+    mean_luma = (0.299 * r_sum + 0.587 * g_sum + 0.114 * b_sum) / pixel_count
 
     tw, th = thumb_size
     thumb = bytearray(tw * th * 3)
+    mv = memoryview(rgb_bytes)
     out_pos = 0
+    row_stride = width * 3
     for ty in range(th):
         sy = min(height - 1, (ty * height) // th)
-        row_off = sy * width * 3
+        row_off = sy * row_stride
         for tx in range(tw):
             sx = min(width - 1, (tx * width) // tw)
             src_off = row_off + sx * 3
-            thumb[out_pos] = rgb_bytes[src_off]
-            thumb[out_pos + 1] = rgb_bytes[src_off + 1]
-            thumb[out_pos + 2] = rgb_bytes[src_off + 2]
+            thumb[out_pos : out_pos + 3] = mv[src_off : src_off + 3]
             out_pos += 3
     return mean_luma, bytes(thumb)
 
@@ -1135,7 +1174,7 @@ def analyze_frame_image(
     if img_mod is not None:
         try:
             with img_mod.open(io.BytesIO(raw)) as img:
-                rgb = img.convert("RGB")
+                rgb = img if img.mode == "RGB" else img.convert("RGB")
                 width, height = rgb.size
                 if width <= 0 or height <= 0:
                     return None
@@ -1210,6 +1249,8 @@ def _validate_non_negative(value: float, name: str) -> float:
 def _thumb_mad(a: Sequence[int] | bytes, b: Sequence[int] | bytes) -> float:
     n = min(len(a), len(b))
     if n == 0:
+        return 0.0
+    if len(a) == len(b) and a == b:
         return 0.0
     return sum(abs(x - y) for x, y in zip(a, b)) / n
 
@@ -1525,7 +1566,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 2
         phases = extract_boot_phases_from_report(report, window_ms=args.window_ms)
         if args.json:
-            print(json.dumps(sanitize_json_payload(phases), indent=2))
+            print(json.dumps(phases, indent=2))
         else:
             print("\n".join(format_phase_summary(phases)))
         return 0
