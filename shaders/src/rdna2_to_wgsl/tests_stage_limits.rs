@@ -700,3 +700,341 @@ fn compute_uniform_buffers_over_12_merge_same_source_storage_and_prune_dead_at_1
     assert!(out.binding_pack.cbv_merged_into_storage >= 1);
     assert!(out.binding_pack.dead_bindings_pruned >= 2);
 }
+
+fn sidecar_input_from_output<'a>(
+    hash: u64,
+    out: &'a Rdna2WgslOutput,
+) -> crate::reflect::SidecarStageInput<'a> {
+    crate::reflect::SidecarStageInput {
+        hash,
+        stage: out.stage,
+        bindings: &out.bindings,
+        vertex_inputs: &out.vertex_inputs,
+        vertex_input_mode: &out.binding_summary.vertex_input_mode,
+        vs_outputs: &out.vs_outputs,
+        ps_inputs: &out.ps_inputs,
+        mesh_output: out.mesh_output,
+        rt_arena: out.rt_arena,
+    }
+}
+
+#[test]
+fn unreachable_cfg_uav_store_does_not_pollute_writable_bindings_or_sidecar() {
+    use crate::reflect::{SidecarBuildOptions, StageReflectionSidecar};
+
+    // Reachable entry loads a Table read-only buffer (s4+0x00), a RawSlot(9) read-only buffer
+    // (s[36:39], never initialized), and stores to a Table UAV storage texture (s4+0x20), then
+    // branches unconditionally over a CFG-unreachable block containing:
+    //   - `buffer_store_dword` on the SAME RawSlot(9) as the reachable read-only buffer
+    //   - `image_store` on an unreachable RawSlot(12)
+    // The unreachable store on RawSlot(9) MUST NOT flip the reachable read-only buffer writable,
+    // and the dead RawSlot(12) UAV must be pruned so `StageReflectionSidecar::build` emits the stage.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 4)); // s20 = s4 (descriptor table ptr)
+    words.push(enc_sop1(0x03, 21, 0x80)); // s21 = 0
+    // Reachable read-only SRV buffer @ s4+0x00 into s[32:35] (srsrc=8)
+    words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_mubuf(0x0C, 0, true, false, 0, 4, 8, 0x7D)); // buffer_load_dword -> v4
+    // Reachable read-only SRV buffer on uninitialized RawSlot(9) -> v5, combined into v4
+    words.extend_from_slice(&enc_mubuf(0x0C, 0, true, false, 0, 5, 9, 0x7D)); // buffer_load_dword -> v5
+    words.push(enc_vop2(0x03, 4, 256 + 5, 4)); // v4 += v5
+    // Reachable UAV storage texture @ s4+0x20 into s[40:47] (srsrc=10)
+    words.extend_from_slice(&enc_smem(0x03, 40, 10, 0x7D, 0x20, false, false));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 10, 0)); // image_store
+    // Unconditional s_branch jumping directly to EXIT, leaving the block below CFG-unreachable.
+    let br_idx = words.len();
+    words.push(0); // s_branch EXIT
+    // CFG-unreachable island:
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 9, 0x7D)); // unreachable store on RawSlot(9)!
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 12, 0)); // unreachable RawSlot(12) UAV tex
+    let exit_off = words.len() * 4;
+    words[br_idx] = enc_sopp(0x02, branch_simm(br_idx * 4, exit_off)); // s_branch
+    words.push(enc_sopp(0x01, 0)); // s_endpgm
+
+    let out = translate_compute(&words);
+    assert!(out.naga_validated);
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    // Both reachable SRV buffers stay read-only; no writable storage buffer is emitted;
+    // unreachable RawSlot(12) UAV storage texture is pruned.
+    assert_eq!(
+        out.bindings
+            .iter()
+            .filter(|b| b.kind == "read-only-storage")
+            .count(),
+        2,
+        "both reachable SRV buffers must stay read-only: {:?}",
+        out.bindings
+    );
+    assert_eq!(
+        out.bindings
+            .iter()
+            .filter(|b| b.kind == "storage")
+            .count(),
+        0,
+        "unreachable store must not promote RawSlot(9) to writable storage: {:?}",
+        out.bindings
+    );
+    assert_eq!(
+        out.bindings
+            .iter()
+            .filter(|b| b.kind == "storage-texture")
+            .count(),
+        1,
+        "only the reachable Table UAV storage texture may survive: {:?}",
+        out.bindings
+    );
+
+    let input = sidecar_input_from_output(0x1111_2222_3333_4444, &out);
+    let sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert_eq!(sidecar.census.skipped_writable_without_source, 0);
+    assert_eq!(sidecar.census.unresolved_bindings, 1);
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar must validate cleanly: {:?}",
+        sidecar.validate()
+    );
+}
+
+#[test]
+fn mixed_dim_two_way_and_bounded_indexed_image_store_validates_naga() {
+    use crate::reflect::{SidecarBuildOptions, StageReflectionSidecar};
+
+    // Exercises both `TwoWayChoice` and `BoundedIndexed` `image_store` dispatches where one arm's
+    // merged `TexDim` differs from the other arm (`D2Array` vs `D2`, and `D3` vs `D2`).
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 4)); // Table s4
+    words.push(enc_sop1(0x03, 21, 0x80));
+    words.push(enc_sop1(0x03, 22, 6)); // ResourceHeap s6
+    words.push(enc_sop1(0x03, 23, 0x80));
+    words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, 0x80, false, false)); // CBV V# @ s4+0x80
+
+    // Direct 2D-array (`dim=5`) store to Table(s4, 0x00) upgrades arm 0 to `D2Array`.
+    words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 5, 0, 4, 8, 0));
+
+    // TwoWayChoice between Table(s4, 0x00) [D2Array] and Table(s4, 0x20) [D2], then 2D store.
+    words.push(enc_sopc(0x06, 0, 128)); // s_cmp_eq_u32 s0, 0
+    let cbr_idx = words.len();
+    words.push(0); // s_cbranch_scc0 ELSE
+    words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x00, false, false));
+    let br_join_idx = words.len();
+    words.push(0); // s_branch JOIN
+    let else_off = words.len() * 4;
+    words[cbr_idx] = enc_sopp(0x04, branch_simm(cbr_idx * 4, else_off));
+    words.extend_from_slice(&enc_smem(0x03, 32, 10, 0x7D, 0x20, false, false));
+    let join_off = words.len() * 4;
+    words[br_join_idx] = enc_sopp(0x02, branch_simm(br_join_idx * 4, join_off));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 8, 0)); // 2D image_store on mixed-dim choice
+
+    // Direct 3D (`dim=2`) store to CbvIndexedResourceHeap(byte_offset=0) upgrades bounded arm 0 to `D3`.
+    words.extend_from_slice(&enc_smem(0x08, 28, 12, 0x7D, 0, false, false));
+    words.push(enc_sop2(0x1E, 28, 28, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 40, 11, 28, 0, false, false));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 2, 0, 4, 10, 0));
+
+    // BoundedIndexed (`s1 < 2`) CbvIndexedResourceHeap store: arm 0 is `D3`, arm 1 is `D2`.
+    words.push(enc_sopc(0x0A, 1, 128 + 2)); // s_cmp_lt_u32 s1, 2
+    let bnd_idx = words.len();
+    words.push(0); // s_cbranch_scc0 DONE
+    words.push(enc_sop2(0x1E, 28, 1, 128 + 2)); // s28 = s1 << 2
+    words.extend_from_slice(&enc_smem(0x08, 29, 12, 28, 0, false, false));
+    words.push(enc_sop2(0x1E, 29, 29, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 40, 11, 29, 0, false, false));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 10, 0)); // 2D image_store on mixed-dim switch
+    let done_off = words.len() * 4;
+    words[bnd_idx] = enc_sopp(0x04, branch_simm(bnd_idx * 4, done_off));
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_compute(&words);
+    assert!(out.naga_validated);
+    assert_naga_wgsl_valid(&out.wgsl);
+    assert!(
+        out.wgsl.contains("texture_storage_2d<"),
+        "expected 2D storage texture in WGSL:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("texture_storage_2d_array<"),
+        "expected 2D-array storage texture in WGSL:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("texture_storage_3d<"),
+        "expected 3D storage texture in WGSL:\n{}",
+        out.wgsl
+    );
+
+    let input = sidecar_input_from_output(0x5555_6666_7777_8888, &out);
+    let sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert_eq!(sidecar.census.skipped_writable_without_source, 0);
+    assert!(
+        sidecar.validate().is_empty(),
+        "mixed-dim UAV sidecar must validate cleanly: {:?}",
+        sidecar.validate()
+    );
+}
+
+#[test]
+fn smem_and_mubuf_m0_and_inline_soffset_lower_cleanly() {
+    use crate::reflect::{SidecarBuildOptions, StageReflectionSidecar};
+
+    // Exercises `soffset = m0` (124) on both `s_buffer_load_dword` and `buffer_store_dword`,
+    // plus an inline integer constant `soffset = 128 + 16` (+16 bytes) on `buffer_load_dword`.
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 4)); // Table s4
+    words.push(enc_sop1(0x03, 21, 0x80));
+    words.push(enc_sop1(0x03, 124, 0)); // s_mov_b32 m0, s0 (wg_id.x)
+
+    // Dynamic CBV @ s4+0x00 loaded with `soffset = m0` (124) -> promoted to read-only storage
+    words.extend_from_slice(&enc_smem(0x02, 24, 10, 0x7D, 0x00, false, false));
+    words.extend_from_slice(&enc_smem(0x08, 28, 12, 124, 0, false, false));
+
+    // Read-only SRV buffer @ s4+0x20 loaded with inline constant `soffset = 128 + 16` (+16B)
+    words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x20, false, false));
+    words.extend_from_slice(&enc_mubuf(0x0C, 0, true, false, 0, 5, 8, 128 + 16));
+
+    // Combine loaded values and store into UAV buffer @ s4+0x40 with `soffset = m0` (124)
+    words.push(enc_vop2(0x25, 4, 28, 5)); // v4 = s28 + v5 (v_add_nc_u32)
+    words.extend_from_slice(&enc_smem(0x02, 36, 10, 0x7D, 0x40, false, false));
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 9, 124)); // buffer_store_dword soffset=m0
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_compute(&words);
+    assert!(out.naga_validated);
+    assert_naga_wgsl_valid(&out.wgsl);
+    assert!(
+        out.wgsl.contains("wg_id.x"),
+        "m0 = s0 (wg_id.x) must propagate into SMEM/MUBUF dynamic byte offsets:\n{}",
+        out.wgsl
+    );
+    assert!(
+        out.wgsl.contains("+ 16u"),
+        "MUBUF inline soffset (128+16) must add 16u to byte address:\n{}",
+        out.wgsl
+    );
+
+    // Dynamic CBV at Table(s4, 0x00) using m0 must be promoted to read-only storage.
+    let dyn_cbv = out
+        .bindings
+        .iter()
+        .find(|b| {
+            b.source
+                == Some(WgslBindingSource::Table {
+                    user_sgpr: 4,
+                    table_byte_offset: 0x00,
+                })
+        })
+        .expect("m0-indexed CBV at Table(s4, 0x00) must be emitted");
+    assert_eq!(dyn_cbv.kind, "read-only-storage");
+
+    let input = sidecar_input_from_output(0x9999_AAAA_BBBB_CCCC, &out);
+    let sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert!(sidecar.stride_violations.is_empty());
+    assert!(
+        sidecar.validate().is_empty(),
+        "m0/inline-soffset sidecar must validate cleanly: {:?}",
+        sidecar.validate()
+    );
+}
+
+#[test]
+fn compute_indexed_heap_uav_and_prescaled_offsets_translate_and_roundtrip_sidecar() {
+    use crate::reflect::{SidecarBuildOptions, StageReflectionSidecar};
+
+    // Exercises root-constant ResourceHeap (shifted + pre-scaled stride=1, shift=0),
+    // CbvIndexedResourceHeap (SRV texture + UAV storage_texture + UAV storage buffer),
+    // and CbvIndexedSamplerHeap (shifted), verifying Naga WGSL validation and clean sidecar
+    // validation (zero false stride violations on pre-scaled byte offsets).
+    // Compute user-data SGPRs start at s4 (s0..s3 are system SGPRs).
+    let mut words = Vec::new();
+    words.push(enc_sop1(0x03, 20, 4)); // Table s4
+    words.push(enc_sop1(0x03, 21, 0x80));
+    words.push(enc_sop1(0x03, 22, 6)); // ResourceHeap s6
+    words.push(enc_sop1(0x03, 23, 0x80));
+    words.push(enc_sop1(0x03, 24, 8)); // SamplerHeap s8
+    words.push(enc_sop1(0x03, 25, 0x80));
+
+    // Pre-scaled byte-offset ResourceHeap SRV buffer: s[22:23] + s10 (shift=0, stride=1) -> s[28:31]
+    words.extend_from_slice(&enc_smem(0x02, 28, 11, 10, 0, false, false));
+    words.extend_from_slice(&enc_mubuf(0x0C, 0, true, false, 0, 4, 7, 0x7D)); // buffer_load_dword
+
+    // CBV V# @ Table(s4, 0x00) -> s[32:35]
+    words.extend_from_slice(&enc_smem(0x02, 32, 10, 0x7D, 0x00, false, false));
+
+    // CbvIndexedResourceHeap SRV texture (cbv[0] << 5) -> s[40:47] (srsrc=10)
+    words.extend_from_slice(&enc_smem(0x08, 36, 16, 0x7D, 0x00, false, false));
+    words.push(enc_sop2(0x1E, 36, 36, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 40, 11, 36, 0, false, false));
+
+    // CbvIndexedSamplerHeap sampler (cbv[4] << 4) -> s[48:51] (ssamp=12)
+    words.extend_from_slice(&enc_smem(0x08, 37, 16, 0x7D, 0x04, false, false));
+    words.push(enc_sop2(0x1E, 37, 37, 128 + 4));
+    words.extend_from_slice(&enc_smem(0x02, 48, 12, 37, 0, false, false));
+    words.extend_from_slice(&enc_mimg(0x27, 0xF, 1, 0, 5, 10, 12)); // image_sample_lz -> v[5..8]
+    words.push(enc_vop2(0x03, 4, 256 + 5, 4)); // v4 = v5 + v4 (keeps pre-scaled SRV load live)
+
+    // CbvIndexedResourceHeap UAV storage_texture (cbv[8] << 5) -> s[56:63] (srsrc=14)
+    words.extend_from_slice(&enc_smem(0x08, 38, 16, 0x7D, 0x08, false, false));
+    words.push(enc_sop2(0x1E, 38, 38, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x03, 56, 11, 38, 0, false, false));
+    words.extend_from_slice(&enc_mimg(0x08, 0xF, 1, 0, 4, 14, 0)); // image_store
+
+    // Shifted ResourceHeap UAV buffer (s12 << 5) -> s[64:67] (srsrc=16)
+    words.push(enc_sop2(0x1E, 39, 12, 128 + 5));
+    words.extend_from_slice(&enc_smem(0x02, 64, 11, 39, 0, false, false));
+    words.extend_from_slice(&enc_mubuf(0x1C, 0, true, false, 0, 4, 16, 0x7D)); // buffer_store_dword
+    words.push(enc_sopp(0x01, 0));
+
+    let out = translate_compute(&words);
+    assert!(out.naga_validated);
+    assert_naga_wgsl_valid(&out.wgsl);
+
+    assert!(
+        out.bindings.iter().any(|b| matches!(
+            b.source,
+            Some(WgslBindingSource::ResourceHeap {
+                stride: 1,
+                index_shift: 0,
+                ..
+            })
+        )),
+        "expected pre-scaled ResourceHeap binding: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| b.kind == "storage-texture"
+            && matches!(b.source, Some(WgslBindingSource::CbvIndexedResourceHeap(_)))),
+        "expected CbvIndexedResourceHeap storage_texture UAV: {:?}",
+        out.bindings
+    );
+    assert!(
+        out.bindings.iter().any(|b| b.kind == "sampler"
+            && matches!(b.source, Some(WgslBindingSource::CbvIndexedSamplerHeap(_)))),
+        "expected CbvIndexedSamplerHeap sampler: {:?}",
+        out.bindings
+    );
+
+    let input = sidecar_input_from_output(0xCAFE_BABE_1234_5678, &out);
+    let sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert_eq!(sidecar.census.skipped_writable_without_source, 0);
+    assert!(
+        sidecar.stride_violations.is_empty(),
+        "pre-scaled + shifted heap bindings must have zero stride violations: {:?}",
+        sidecar.stride_violations
+    );
+    assert!(
+        sidecar.validate().is_empty(),
+        "indexed-heap sidecar must validate cleanly: {:?}",
+        sidecar.validate()
+    );
+    let json = sidecar.render_json();
+    assert!(json.contains("\"cbv_indexed_resource_heap\""));
+    assert!(json.contains("\"cbv_indexed_sampler_heap\""));
+    assert!(json.contains("\"resource_heap\""));
+    assert!(json.contains("\"storage_texture\""));
+}

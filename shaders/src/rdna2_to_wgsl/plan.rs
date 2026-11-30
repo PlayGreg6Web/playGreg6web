@@ -134,6 +134,7 @@ pub(super) fn inst_uses_m0(inst: &Rdna2Instruction) -> bool {
             sdst, ssrc0, ssrc1, ..
         } => *sdst == 124 || *ssrc0 == 124 || *ssrc1 == 124,
         Rdna2Detail::Smem { sdata, soffset, .. } => *sdata == 124 || *soffset == 124,
+        Rdna2Detail::Mubuf { soffset, .. } | Rdna2Detail::Mtbuf { soffset, .. } => *soffset == 124,
         Rdna2Detail::Vop1 { op, vdst, src0, .. } => {
             *src0 == 124 || (*op == 0x02 && (*vdst & 0x7F) == 124)
         }
@@ -584,6 +585,15 @@ pub(super) fn plan_program(
     let mut lowered_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut unlowered_atomic_storage_buf_keys: BTreeSet<ResourceKey> = BTreeSet::new();
     let mut storage_tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+    // Dead-only bindings from CFG-unreachable blocks are tracked separately so unreachable
+    // instructions can never upgrade writability, atomicness, dimensions, compare mode, or
+    // unresolved reasons on any CFG-reachable binding, while still letting post-lowering
+    // `compact_module_bindings` account for dead-only bindings.
+    let mut dead_cbv_usage: BTreeMap<CbvKey, CbvUsage> = BTreeMap::new();
+    let mut dead_tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
+    let mut dead_samp_rsrc_set: BTreeSet<ResourceKey> = BTreeSet::new();
+    let mut dead_storage_buf_usage: BTreeMap<ResourceKey, bool> = BTreeMap::new();
+    let mut dead_storage_tex_dims: BTreeMap<ResourceKey, TexDim> = BTreeMap::new();
     let mut smem_rbw_base_sgprs: BTreeSet<u8> = BTreeSet::new();
     let mut uses_lds = false;
     let mut uses_lds_atomics = false;
@@ -643,6 +653,7 @@ pub(super) fn plan_program(
         if inst.truncated {
             continue;
         }
+        let is_reachable = reachable_inst[inst_idx];
         match &inst.detail {
             Rdna2Detail::Sopc {
                 op, ssrc0, ssrc1, ..
@@ -887,9 +898,9 @@ pub(super) fn plan_program(
                     continue;
                 }
                 if let Some(count) = smem_load_dword_count(*op) {
-                    let is_dynamic = *soffset != 0x7D && *soffset <= 105;
+                    let is_dynamic = *soffset <= 105 || *soffset == 124;
                     let is_buffer_load = matches!(*op, 0x08..=0x0C);
-                    if is_dynamic {
+                    if *soffset <= 105 {
                         sgprs.insert(*soffset);
                         if !written_sgprs.contains(soffset) {
                             read_before_write_sgprs.insert(*soffset);
@@ -919,7 +930,12 @@ pub(super) fn plan_program(
                             cbv_indexed_heap: None,
                             lane_indexed_heap: None,
                         });
-                    cbv_usage
+                    let target_cbv_usage = if is_reachable {
+                        &mut cbv_usage
+                    } else {
+                        &mut dead_cbv_usage
+                    };
+                    target_cbv_usage
                         .entry(cbv_key)
                         .and_modify(|usage| {
                             usage.max_vec4_index = usage.max_vec4_index.max(highest_vec4);
@@ -933,7 +949,10 @@ pub(super) fn plan_program(
                             has_static_offset: !is_dynamic,
                             has_buffer_load: is_buffer_load,
                         });
-                    if let Some(&reason) = desc_analysis.inst_cbv_unresolved_reasons.get(&inst_idx)
+                    if is_reachable
+                        && !desc_analysis.cbv_sources.contains_key(&cbv_key)
+                        && let Some(&reason) =
+                            desc_analysis.inst_cbv_unresolved_reasons.get(&inst_idx)
                     {
                         cbv_unresolved_reasons
                             .entry(cbv_key)
@@ -1374,13 +1393,18 @@ pub(super) fn plan_program(
                         .saturating_add(tex_dim.extra_coord_vgprs());
                     if layout.is_store {
                         if stage != ShaderStage::Vertex {
+                            let target_stex = if is_reachable {
+                                &mut storage_tex_dims
+                            } else {
+                                &mut dead_storage_tex_dims
+                            };
                             if let Some(dispatch) =
                                 desc_analysis.inst_storage_tex_dispatches.get(&inst_idx)
                             {
                                 match dispatch {
                                     StorageDispatch::TwoWayChoice { keys, .. } => {
                                         for &k in keys {
-                                            storage_tex_dims
+                                            target_stex
                                                 .entry(k)
                                                 .and_modify(|d| *d = d.merge(tex_dim))
                                                 .or_insert(tex_dim);
@@ -1388,7 +1412,7 @@ pub(super) fn plan_program(
                                     }
                                     StorageDispatch::BoundedIndexed { keys, .. } => {
                                         for &k in keys {
-                                            storage_tex_dims
+                                            target_stex
                                                 .entry(k)
                                                 .and_modify(|d| *d = d.merge(tex_dim))
                                                 .or_insert(tex_dim);
@@ -1401,11 +1425,12 @@ pub(super) fn plan_program(
                                     .get(&inst_idx)
                                     .copied()
                                     .unwrap_or(ResourceKey::RawSlot(*srsrc));
-                                storage_tex_dims
+                                target_stex
                                     .entry(key)
                                     .and_modify(|d| *d = d.merge(tex_dim))
                                     .or_insert(tex_dim);
-                                if key.to_source().is_none()
+                                if is_reachable
+                                    && key.to_source().is_none()
                                     && let Some(&reason) = desc_analysis
                                         .inst_storage_tex_unresolved_reasons
                                         .get(&inst_idx)
@@ -1441,45 +1466,62 @@ pub(super) fn plan_program(
                             .get(&inst_idx)
                             .copied()
                             .unwrap_or(ResourceKey::RawSlot(*srsrc));
-                        tex_dims
-                            .entry(key)
-                            .and_modify(|d| *d = d.merge(tex_dim))
-                            .or_insert(tex_dim);
-                        if key.to_source().is_none()
-                            && let Some(&reason) =
-                                desc_analysis.inst_tex_unresolved_reasons.get(&inst_idx)
-                        {
-                            tex_unresolved_reasons
+                        if is_reachable {
+                            tex_dims
                                 .entry(key)
-                                .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
-                                .or_insert(reason);
-                        }
-                        if layout.is_load {
-                            tex_has_load.insert(key);
-                            tex_has_non_compare.insert(key);
-                        } else {
-                            let skey = desc_analysis
-                                .inst_samp_keys
-                                .get(&inst_idx)
-                                .copied()
-                                .unwrap_or(ResourceKey::RawSlot(*ssamp));
-                            samp_rsrc_set.insert(skey);
-                            if skey.to_source().is_none()
+                                .and_modify(|d| *d = d.merge(tex_dim))
+                                .or_insert(tex_dim);
+                            if key.to_source().is_none()
                                 && let Some(&reason) =
-                                    desc_analysis.inst_samp_unresolved_reasons.get(&inst_idx)
+                                    desc_analysis.inst_tex_unresolved_reasons.get(&inst_idx)
                             {
-                                samp_unresolved_reasons
-                                    .entry(skey)
+                                tex_unresolved_reasons
+                                    .entry(key)
                                     .and_modify(|cur| *cur = join_unresolved_reason(*cur, reason))
                                     .or_insert(reason);
                             }
-                            if layout.compare_off.is_some() {
-                                tex_has_compare.insert(key);
-                                samp_has_compare.insert(skey);
-                                compare_tex_samp_pairs.insert((key, skey));
-                            } else {
+                            if layout.is_load {
+                                tex_has_load.insert(key);
                                 tex_has_non_compare.insert(key);
-                                samp_has_non_compare.insert(skey);
+                            } else {
+                                let skey = desc_analysis
+                                    .inst_samp_keys
+                                    .get(&inst_idx)
+                                    .copied()
+                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                                samp_rsrc_set.insert(skey);
+                                if skey.to_source().is_none()
+                                    && let Some(&reason) =
+                                        desc_analysis.inst_samp_unresolved_reasons.get(&inst_idx)
+                                {
+                                    samp_unresolved_reasons
+                                        .entry(skey)
+                                        .and_modify(|cur| {
+                                            *cur = join_unresolved_reason(*cur, reason)
+                                        })
+                                        .or_insert(reason);
+                                }
+                                if layout.compare_off.is_some() {
+                                    tex_has_compare.insert(key);
+                                    samp_has_compare.insert(skey);
+                                    compare_tex_samp_pairs.insert((key, skey));
+                                } else {
+                                    tex_has_non_compare.insert(key);
+                                    samp_has_non_compare.insert(skey);
+                                }
+                            }
+                        } else {
+                            dead_tex_dims
+                                .entry(key)
+                                .and_modify(|d| *d = d.merge(tex_dim))
+                                .or_insert(tex_dim);
+                            if !layout.is_load {
+                                let skey = desc_analysis
+                                    .inst_samp_keys
+                                    .get(&inst_idx)
+                                    .copied()
+                                    .unwrap_or(ResourceKey::RawSlot(*ssamp));
+                                dead_samp_rsrc_set.insert(skey);
                             }
                         }
                         for a in 0..addr_vgprs {
@@ -1548,7 +1590,17 @@ pub(super) fn plan_program(
                     }
                 } else if let Some(buf_op) = mubuf_storage_op(*op) {
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
-                    if writable
+                    if !is_reachable {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        dead_storage_buf_usage
+                            .entry(key)
+                            .and_modify(|w| *w |= writable)
+                            .or_insert(writable);
+                    } else if writable
                         && let Some(dispatch) =
                             desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
@@ -1644,7 +1696,14 @@ pub(super) fn plan_program(
                 } else if let Some(atomic_op) = mubuf_atomic_op(*op)
                     && stage != ShaderStage::Vertex
                 {
-                    if let Some(dispatch) =
+                    if !is_reachable {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        dead_storage_buf_usage.insert(key, true);
+                    } else if let Some(dispatch) =
                         desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
                         match dispatch {
@@ -1714,7 +1773,14 @@ pub(super) fn plan_program(
                         written_vgprs.insert(*vdata);
                     }
                 } else if mubuf_is_atomic(*op) && stage != ShaderStage::Vertex {
-                    if let Some(dispatch) =
+                    if !is_reachable {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        dead_storage_buf_usage.insert(key, true);
+                    } else if let Some(dispatch) =
                         desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
                         match dispatch {
@@ -1794,7 +1860,17 @@ pub(super) fn plan_program(
                     }
                 } else if let Some(buf_op) = mtbuf_storage_op(*op) {
                     let writable = buf_op.is_store() && stage != ShaderStage::Vertex;
-                    if writable
+                    if !is_reachable {
+                        let key = desc_analysis
+                            .inst_storage_buf_keys
+                            .get(&inst_idx)
+                            .copied()
+                            .unwrap_or(ResourceKey::RawSlot(*srsrc));
+                        dead_storage_buf_usage
+                            .entry(key)
+                            .and_modify(|w| *w |= writable)
+                            .or_insert(writable);
+                    } else if writable
                         && let Some(dispatch) =
                             desc_analysis.inst_storage_buf_dispatches.get(&inst_idx)
                     {
@@ -2090,6 +2166,27 @@ pub(super) fn plan_program(
             }
             Rdna2Detail::Unknown { .. } => {}
         }
+    }
+
+    // Merge dead-only bindings from CFG-unreachable blocks without overwriting or upgrading any
+    // CFG-reachable binding's writability, atomicness, dimensions, or unresolved reason.
+    for (k, usage) in dead_cbv_usage {
+        cbv_usage.entry(k).or_insert(usage);
+    }
+    for (k, dim) in dead_tex_dims {
+        tex_dims.entry(k).or_insert(dim);
+    }
+    for k in dead_samp_rsrc_set {
+        samp_rsrc_set.insert(k);
+    }
+    for (k, writable) in dead_storage_buf_usage {
+        if let std::collections::btree_map::Entry::Vacant(e) = storage_buf_usage.entry(k) {
+            e.insert(writable);
+            non_atomic_storage_buf_keys.insert(k);
+        }
+    }
+    for (k, dim) in dead_storage_tex_dims {
+        storage_tex_dims.entry(k).or_insert(dim);
     }
 
     let mut vertex_attrs: Vec<VertexInputAttr> = Vec::new();

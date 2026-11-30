@@ -1300,6 +1300,615 @@ fn sidecar_unresolved_reason_fallback_and_validation() {
     );
 }
 
+#[test]
+fn sidecar_all_binding_kinds_and_indexed_heap_sources_roundtrip_and_validate() {
+    use crate::rdna2_to_wgsl::{
+        CbvIndexedHeapSource, CbvRefSource, CbvDwordSource, LaneIndexedHeapSource,
+        WgslBindingInfo, WgslBindingSource,
+    };
+
+    let mk_binding = |group: u32,
+                      binding: u32,
+                      kind: &'static str,
+                      name: &str,
+                      view_dimension: Option<&'static str>,
+                      storage_format: Option<u8>,
+                      min_binding_size_bytes: Option<u32>,
+                      source: Option<WgslBindingSource>,
+                      unresolved_reason: Option<&'static str>| WgslBindingInfo {
+        group,
+        binding,
+        kind,
+        name: name.to_string(),
+        view_dimension,
+        storage_format,
+        min_binding_size_bytes,
+        highest_vec4_offset: None,
+        source,
+        unresolved_reason,
+    };
+
+    let bindings = vec![
+        // Uniform (RootConstants)
+        mk_binding(
+            0,
+            0,
+            "uniform",
+            "cb_root",
+            None,
+            None,
+            Some(64),
+            Some(WgslBindingSource::RootConstants { user_sgpr: 2 }),
+            None,
+        ),
+        // Uniform (RootDescriptor v2 with 32B-aligned table_byte_offset)
+        mk_binding(
+            0,
+            1,
+            "uniform",
+            "cb_rdesc",
+            None,
+            None,
+            Some(128),
+            Some(WgslBindingSource::RootDescriptor {
+                user_sgpr: 4,
+                table_byte_offset: Some(64),
+            }),
+            None,
+        ),
+        // Read-only storage (pre-scaled byte-offset ResourceHeap: shift=0, stride=1)
+        mk_binding(
+            0,
+            2,
+            "read-only-storage",
+            "srv_prescaled_heap",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::ResourceHeap {
+                base_user_sgpr: 6,
+                stride: 1,
+                index_user_sgpr: 0,
+                index_shift: 0,
+            }),
+            None,
+        ),
+        // Writable storage (CbvIndexedResourceHeap with explicit stride=32, shift=0, bit_offset, mask)
+        mk_binding(
+            0,
+            3,
+            "storage",
+            "uav_cbv_explicit_stride",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 16,
+                    shift: 0,
+                    bit_offset: 8,
+                    mask: 0xFFFF,
+                    stride: 32,
+                },
+            )),
+            None,
+        ),
+        // Sampled depth 2D array texture (CbvIndexedResourceHeap pre-scaled byte offset: shift=0, stride=0)
+        mk_binding(
+            0,
+            4,
+            "texture_depth_2d_array",
+            "tex_depth_arr",
+            Some("2d-array"),
+            None,
+            None,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::Table {
+                        user_sgpr: 4,
+                        table_byte_offset: 16, // 16B V# table offset must be accepted
+                    },
+                    byte_offset: 8,
+                    shift: 0,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 0,
+                },
+            )),
+            None,
+        ),
+        // Multisampled depth texture (Table)
+        mk_binding(
+            0,
+            5,
+            "texture_depth_multisampled_2d",
+            "tex_ms_depth",
+            Some("2d"),
+            None,
+            None,
+            Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 32,
+            }),
+            None,
+        ),
+        // Multisampled color texture (LaneIndexedResourceHeap with window_base + shift=5)
+        mk_binding(
+            0,
+            6,
+            "texture_multisampled_2d",
+            "tex_ms_lane",
+            Some("2d"),
+            None,
+            None,
+            Some(WgslBindingSource::LaneIndexedResourceHeap(
+                LaneIndexedHeapSource {
+                    max_count: 16,
+                    shift: 5,
+                    stride: 32,
+                    window_base: Some(CbvDwordSource {
+                        cbv: CbvRefSource::RootConstants { user_sgpr: 2 },
+                        byte_offset: 4,
+                        bit_offset: 0,
+                        mask: 0xFF,
+                    }),
+                },
+            )),
+            None,
+        ),
+        // Storage texture UAV via WGSL alias `texture_storage_2d` (CbvIndexedResourceHeap shift=5)
+        mk_binding(
+            0,
+            7,
+            "texture_storage_2d",
+            "uav_stex_2d",
+            Some("2d"),
+            Some(2), // DXGI_FORMAT_R32G32B32A32_FLOAT
+            None,
+            Some(WgslBindingSource::CbvIndexedResourceHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 24,
+                    shift: 5,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 32,
+                },
+            )),
+            None,
+        ),
+        // Storage texture UAV via `storage_texture_3d` (ResourceHeap shifted)
+        mk_binding(
+            0,
+            8,
+            "storage_texture_3d",
+            "uav_stex_3d",
+            Some("3d"),
+            Some(10), // DXGI_FORMAT_R16G16B16A16_FLOAT
+            None,
+            Some(WgslBindingSource::ResourceHeap {
+                base_user_sgpr: 6,
+                stride: 32,
+                index_user_sgpr: 1,
+                index_shift: 5,
+            }),
+            None,
+        ),
+        // Sampler (pre-scaled LaneIndexedSamplerHeap shift=0, stride=0)
+        mk_binding(
+            0,
+            9,
+            "sampler",
+            "samp_lane_prescaled",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::LaneIndexedSamplerHeap(
+                LaneIndexedHeapSource {
+                    max_count: 8,
+                    shift: 0,
+                    stride: 0,
+                    window_base: None,
+                },
+            )),
+            None,
+        ),
+        // Comparison sampler (InlineSampler)
+        mk_binding(
+            0,
+            10,
+            "comparison_sampler",
+            "samp_cmp_inline",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::InlineSampler {
+                sdwords: [0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888],
+            }),
+            None,
+        ),
+        // Read-only depth cube array texture (unresolved with specific reason)
+        mk_binding(
+            0,
+            11,
+            "texture_depth_cube_array",
+            "tex_unres",
+            Some("cube-array"),
+            None,
+            None,
+            None,
+            Some("dynamic_offset_unbounded"),
+        ),
+        // Sampler (CbvIndexedSamplerHeap shift=4, stride=0 -> derives 16B)
+        mk_binding(
+            0,
+            12,
+            "sampler",
+            "samp_cbv_heap",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::CbvIndexedSamplerHeap(
+                CbvIndexedHeapSource {
+                    cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                    byte_offset: 32,
+                    shift: 4,
+                    bit_offset: 0,
+                    mask: u32::MAX,
+                    stride: 0,
+                },
+            )),
+            None,
+        ),
+        // Sampler (pre-scaled SamplerHeap stride=1, index_shift=0)
+        mk_binding(
+            0,
+            13,
+            "sampler",
+            "samp_prescaled_heap",
+            None,
+            None,
+            None,
+            Some(WgslBindingSource::SamplerHeap {
+                base_user_sgpr: 8,
+                stride: 1,
+                index_user_sgpr: 3,
+                index_shift: 0,
+            }),
+            None,
+        ),
+    ];
+
+    let input = SidecarStageInput {
+        hash: 0xDEAD_BEEF_1122_3344,
+        stage: ShaderStage::Compute,
+        bindings: &bindings,
+        vertex_input_mode: "none",
+        vertex_inputs: &[],
+        vs_outputs: &[],
+        ps_inputs: &[],
+        mesh_output: None,
+        rt_arena: true,
+    };
+
+    let mut sidecar = StageReflectionSidecar::build(&[input], &SidecarBuildOptions::default());
+    // Also attach a valid RT Arena binding at @group(3) @binding(16) and validate round-trip.
+    sidecar
+        .stages
+        .get_mut(&0xDEAD_BEEF_1122_3344)
+        .unwrap()
+        .bindings
+        .push(SidecarBinding {
+            group: 3,
+            binding: 16,
+            kind: SidecarBindingKind::ReadOnlyStorage,
+            view_dimension: None,
+            sample_type: None,
+            multisampled: false,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            source: SidecarBindingSource::RtArena,
+        });
+    assert_eq!(sidecar.version, STAGE_REFLECTION_VERSION_V3);
+    assert_eq!(sidecar.census.emitted_stages, 1);
+    assert_eq!(sidecar.census.skipped_stages, 0);
+    assert_eq!(sidecar.census.unresolved_bindings, 1);
+    assert!(
+        sidecar.stride_violations.is_empty(),
+        "valid pre-scaled + explicit-stride + shifted heap bindings must have 0 stride violations: {:?}",
+        sidecar.stride_violations
+    );
+    assert!(
+        sidecar.validate().is_empty(),
+        "sidecar validate() must pass cleanly: {:?}",
+        sidecar.validate()
+    );
+
+    let json_text = sidecar.render_json();
+    let parsed = parse_json(&json_text);
+    assert_eq!(parsed.get("version").and_then(Json::as_u64), Some(3));
+    let stage = parsed
+        .get("stages")
+        .and_then(|s| s.get("0xdeadbeef11223344"))
+        .expect("stage entry present");
+    let json_bindings = stage
+        .get("bindings")
+        .and_then(Json::as_arr)
+        .expect("bindings array");
+    assert_eq!(json_bindings.len(), bindings.len() + 1);
+
+    // Verify depth + multisampled fields and storage_texture kind serialization.
+    let b4 = &json_bindings[4];
+    assert_eq!(b4.get("kind").and_then(Json::as_str), Some("texture"));
+    assert_eq!(b4.get("sample_type").and_then(Json::as_str), Some("depth"));
+    let b5 = &json_bindings[5];
+    assert_eq!(b5.get("sample_type").and_then(Json::as_str), Some("depth"));
+    assert_eq!(b5.get("multisampled"), Some(&Json::Bool(true)));
+    let b6 = &json_bindings[6];
+    assert_eq!(b6.get("multisampled"), Some(&Json::Bool(true)));
+    assert!(
+        b6.get("source")
+            .and_then(|s| s.get("lane_indexed_resource_heap"))
+            .and_then(|h| h.get("window_base"))
+            .is_some()
+    );
+    let b7 = &json_bindings[7];
+    assert_eq!(
+        b7.get("kind").and_then(Json::as_str),
+        Some("storage_texture")
+    );
+    let b11 = &json_bindings[11];
+    assert_eq!(
+        b11.get("source")
+            .and_then(|s| s.get("unresolved"))
+            .and_then(Json::as_str),
+        Some("dynamic_offset_unbounded")
+    );
+}
+
+#[test]
+fn sidecar_writable_without_source_skips_stage_and_validate_rejects_schema_violations() {
+    use crate::rdna2_to_wgsl::{
+        CbvIndexedHeapSource, CbvRefSource, CbvDwordSource, LaneIndexedHeapSource,
+        WgslBindingInfo, WgslBindingSource,
+    };
+
+    // 1. Reproduces the issue #663 soundness contract (`0x894dbaa146228a97` UAV `b4` storage_texture
+    //    with `source: None` / `dynamic_offset_unbounded`, plus writable `storage` buffer without
+    //    source): `build()` must skip both stages and count `skipped_writable_without_source`
+    //    regardless of `allow_unresolved_readonly`.
+    let uav_stex_bindings = vec![
+        WgslBindingInfo {
+            group: 0,
+            binding: 1,
+            kind: "texture_2d",
+            name: "t_in".to_string(),
+            view_dimension: Some("2d"),
+            storage_format: None,
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: Some(WgslBindingSource::Table {
+                user_sgpr: 4,
+                table_byte_offset: 0,
+            }),
+            unresolved_reason: None,
+        },
+        WgslBindingInfo {
+            group: 0,
+            binding: 4,
+            kind: "storage_texture_2d",
+            name: "uav_b4".to_string(),
+            view_dimension: Some("2d"),
+            storage_format: Some(2),
+            min_binding_size_bytes: None,
+            highest_vec4_offset: None,
+            source: None,
+            unresolved_reason: Some("dynamic_offset_unbounded"),
+        },
+    ];
+    let uav_sbuf_bindings = vec![WgslBindingInfo {
+        group: 0,
+        binding: 6,
+        kind: "storage",
+        name: "uav_b6".to_string(),
+        view_dimension: None,
+        storage_format: None,
+        min_binding_size_bytes: None,
+        highest_vec4_offset: None,
+        source: None,
+        unresolved_reason: Some("dynamic_offset_unbounded"),
+    }];
+    let inputs = [
+        SidecarStageInput {
+            hash: 0x894d_baa1_4622_8a97,
+            stage: ShaderStage::Compute,
+            bindings: &uav_stex_bindings,
+            vertex_input_mode: "none",
+            vertex_inputs: &[],
+            vs_outputs: &[],
+            ps_inputs: &[],
+            mesh_output: None,
+            rt_arena: false,
+        },
+        SidecarStageInput {
+            hash: 0x1234_5678_9ABC_DEF0,
+            stage: ShaderStage::Compute,
+            bindings: &uav_sbuf_bindings,
+            vertex_input_mode: "none",
+            vertex_inputs: &[],
+            vs_outputs: &[],
+            ps_inputs: &[],
+            mesh_output: None,
+            rt_arena: false,
+        },
+    ];
+    for allow_ro in [true, false] {
+        let sc = StageReflectionSidecar::build(
+            &inputs,
+            &SidecarBuildOptions {
+                allow_unresolved_readonly: allow_ro,
+                ..SidecarBuildOptions::default()
+            },
+        );
+        assert_eq!(sc.census.emitted_stages, 0);
+        assert_eq!(sc.census.skipped_stages, 2);
+        assert_eq!(sc.census.skipped_compute_stages, 2);
+        assert_eq!(sc.census.skipped_writable_without_source, 2);
+    }
+
+    // 2. Manual schema violations must all be caught by `StageReflectionSidecar::validate()`.
+    let mk_stage = |bindings: Vec<SidecarBinding>| -> StageReflectionSidecar {
+        let mut sc = StageReflectionSidecar::default();
+        sc.insert_stage(SidecarStageEntry {
+            hash: 0xABCD,
+            stage: ShaderStage::Compute,
+            bindings,
+            vertex_inputs: Vec::new(),
+            vs_outputs: Vec::new(),
+            ps_inputs: Vec::new(),
+            mesh_output: None,
+            rt_arena: false,
+        });
+        sc
+    };
+    let mk_sb = |group: u32, binding: u32, kind: SidecarBindingKind, source: SidecarBindingSource| {
+        SidecarBinding {
+            group,
+            binding,
+            kind,
+            view_dimension: None,
+            sample_type: None,
+            multisampled: false,
+            storage_format: None,
+            min_binding_size_bytes: None,
+            source,
+        }
+    };
+
+    // Writable storage_texture unresolved
+    let errs = mk_stage(vec![mk_sb(
+        0,
+        4,
+        SidecarBindingKind::StorageTexture,
+        SidecarBindingSource::Unresolved {
+            reason: Some("dynamic_offset_unbounded".to_string()),
+        },
+    )])
+    .validate();
+    assert!(
+        errs.iter().any(|e| e.contains("writable binding")),
+        "expected writable unresolved error: {errs:?}"
+    );
+
+    // Group >= 16 and invalid RtArena slot
+    let errs = mk_stage(vec![
+        mk_sb(
+            16,
+            0,
+            SidecarBindingKind::Uniform,
+            SidecarBindingSource::RootConstants { user_sgpr: 0 },
+        ),
+        mk_sb(
+            0,
+            16,
+            SidecarBindingKind::ReadOnlyStorage,
+            SidecarBindingSource::RtArena,
+        ),
+    ])
+    .validate();
+    assert!(errs.iter().any(|e| e.contains("exceeds max bind group")));
+    assert!(errs.iter().any(|e| e.contains("rt_arena")));
+
+    // Sampler source on non-sampler & resource heap on sampler
+    let errs = mk_stage(vec![
+        mk_sb(
+            0,
+            0,
+            SidecarBindingKind::Texture,
+            SidecarBindingSource::StaticSampler { index: 0 },
+        ),
+        mk_sb(
+            0,
+            1,
+            SidecarBindingKind::Texture,
+            SidecarBindingSource::SamplerHeap {
+                base_user_sgpr: 6,
+                stride: 16,
+                index_user_sgpr: 0,
+                index_shift: 4,
+            },
+        ),
+        mk_sb(
+            0,
+            2,
+            SidecarBindingKind::Sampler,
+            SidecarBindingSource::ResourceHeap {
+                base_user_sgpr: 6,
+                stride: 32,
+                index_user_sgpr: 0,
+                index_shift: 5,
+            },
+        ),
+        mk_sb(
+            0,
+            3,
+            SidecarBindingKind::ReadOnlyStorage,
+            SidecarBindingSource::ResourceHeap {
+                base_user_sgpr: 6,
+                stride: 0,
+                index_user_sgpr: 0,
+                index_shift: 0,
+            },
+        ),
+    ])
+    .validate();
+    assert!(errs.iter().any(|e| e.contains("sampler source on non-sampler")));
+    assert!(errs.iter().any(|e| e.contains("sampler_heap on non-sampler")));
+    assert!(errs.iter().any(|e| e.contains("resource_heap on sampler")));
+    assert!(errs.iter().any(|e| e.contains("zero descriptor stride")));
+
+    // Invalid CBV dword metadata, shift >= 32, and invalid window_base + pre-scaled max_count
+    let errs = mk_stage(vec![
+        mk_sb(
+            0,
+            0,
+            SidecarBindingKind::Texture,
+            SidecarBindingSource::CbvIndexedResourceHeap(CbvIndexedHeapSource {
+                cbv: CbvRefSource::RootDescriptor { user_sgpr: 4 },
+                byte_offset: 2,
+                shift: 32,
+                bit_offset: 32,
+                mask: 0,
+                stride: 32,
+            }),
+        ),
+        mk_sb(
+            0,
+            1,
+            SidecarBindingKind::Texture,
+            SidecarBindingSource::LaneIndexedResourceHeap(LaneIndexedHeapSource {
+                max_count: 512,
+                shift: 0,
+                stride: 0,
+                window_base: Some(CbvDwordSource {
+                    cbv: CbvRefSource::RootConstants { user_sgpr: 2 },
+                    byte_offset: 6,
+                    bit_offset: 33,
+                    mask: 0,
+                }),
+            }),
+        ),
+    ])
+    .validate();
+    assert!(errs.iter().any(|e| e.contains("byte_offset 2 is not 4-byte aligned")));
+    assert!(errs.iter().any(|e| e.contains("shift 32 must be < 32")));
+    assert!(errs.iter().any(|e| e.contains("bit_offset 32 must be < 32")));
+    assert!(errs.iter().any(|e| e.contains("mask must be non-zero")));
+    assert!(errs.iter().any(|e| e.contains("byte_offset 6 is not 4-byte aligned")));
+    assert!(errs.iter().any(|e| e.contains("max_count 512")));
+}
+
 // -- minimal JSON reader (the crate has no JSON dependency) -----------------
 
 #[derive(Debug, Clone, PartialEq)]

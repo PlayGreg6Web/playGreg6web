@@ -100,9 +100,11 @@ impl IrEmitter {
             }
             let first_key = match self.inst_storage_tex_dispatches.get(&inst_idx) {
                 Some(StorageDispatch::TwoWayChoice { keys, .. }) => keys[0],
-                Some(StorageDispatch::BoundedIndexed { keys, .. }) => {
-                    keys.first().copied().unwrap_or(ResourceKey::RawSlot(srsrc))
-                }
+                Some(StorageDispatch::BoundedIndexed { keys, .. }) => keys
+                    .iter()
+                    .copied()
+                    .find(|k| self.storage_tex_globals.contains_key(k))
+                    .unwrap_or(ResourceKey::RawSlot(srsrc)),
                 None => self
                     .inst_storage_tex_keys
                     .get(&inst_idx)
@@ -116,45 +118,58 @@ impl IrEmitter {
             let uy = load_addr_f32(self, layout.uv_off, 1);
             let ix = self.bitcast_f32_to_i32(ux);
             let iy = self.bitcast_f32_to_i32(uy);
-            let (coord, array_index) = match tex_dim {
-                TexDim::D3 => {
-                    let iz = if inst_dim == TexDim::D3 {
-                        let uz = load_addr_f32(self, layout.uv_off, 2);
-                        self.bitcast_f32_to_i32(uz)
-                    } else {
-                        self.lit_i32(0)
-                    };
-                    (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec3_i32_ty,
-                            components: vec![ix, iy, iz],
+            let mut cached_d2: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
+            let mut cached_d2_arr: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
+            let mut cached_d3: Option<(Handle<Expression>, Option<Handle<Expression>>)> = None;
+            let mut coords_for_dim =
+                |emitter: &mut Self,
+                 target_dim: TexDim|
+                 -> (Handle<Expression>, Option<Handle<Expression>>) {
+                    match target_dim {
+                        TexDim::D3 => *cached_d3.get_or_insert_with(|| {
+                            let iz = if inst_dim == TexDim::D3 {
+                                let uz = load_addr_f32(emitter, layout.uv_off, 2);
+                                emitter.bitcast_f32_to_i32(uz)
+                            } else {
+                                emitter.lit_i32(0)
+                            };
+                            (
+                                emitter.emit_expr(Expression::Compose {
+                                    ty: emitter.types.vec3_i32_ty,
+                                    components: vec![ix, iy, iz],
+                                }),
+                                None,
+                            )
                         }),
-                        None,
-                    )
-                }
-                TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
-                    let arr = if inst_dim == TexDim::D2Array {
-                        let s = load_addr_f32(self, layout.uv_off, 2);
-                        self.bitcast_f32_to_i32(s)
-                    } else {
-                        self.lit_i32(0)
-                    };
-                    (
-                        self.emit_expr(Expression::Compose {
-                            ty: self.types.vec2_i32_ty,
-                            components: vec![ix, iy],
+                        TexDim::D2Array | TexDim::Cube | TexDim::CubeArray => {
+                            *cached_d2_arr.get_or_insert_with(|| {
+                                let arr = if inst_dim == TexDim::D2Array {
+                                    let s = load_addr_f32(emitter, layout.uv_off, 2);
+                                    emitter.bitcast_f32_to_i32(s)
+                                } else {
+                                    emitter.lit_i32(0)
+                                };
+                                (
+                                    emitter.emit_expr(Expression::Compose {
+                                        ty: emitter.types.vec2_i32_ty,
+                                        components: vec![ix, iy],
+                                    }),
+                                    Some(arr),
+                                )
+                            })
+                        }
+                        TexDim::D2 => *cached_d2.get_or_insert_with(|| {
+                            (
+                                emitter.emit_expr(Expression::Compose {
+                                    ty: emitter.types.vec2_i32_ty,
+                                    components: vec![ix, iy],
+                                }),
+                                None,
+                            )
                         }),
-                        Some(arr),
-                    )
-                }
-                TexDim::D2 => (
-                    self.emit_expr(Expression::Compose {
-                        ty: self.types.vec2_i32_ty,
-                        components: vec![ix, iy],
-                    }),
-                    None,
-                ),
-            };
+                    }
+                };
+            let (coord, array_index) = coords_for_dim(self, tex_dim);
 
             let mut src_offset = 0u8;
             let mut comps = Vec::with_capacity(4);
@@ -223,16 +238,18 @@ impl IrEmitter {
                 let sel = self.load_local(sel_local);
                 let zero = self.lit_u32(0);
                 let cond = self.emit_bin(BinaryOperator::Equal, sel, zero);
-                let g0 = self.storage_tex_globals[&keys[0]].0;
-                let g1 = self.storage_tex_globals[&keys[1]].0;
+                let (g0, dim0) = self.storage_tex_globals[&keys[0]];
+                let (g1, dim1) = self.storage_tex_globals[&keys[1]];
+                let (coord0, arr0) = coords_for_dim(self, dim0);
+                let (coord1, arr1) = coords_for_dim(self, dim1);
                 let img0 = self.raw_expr(Expression::GlobalVariable(g0));
                 let img1 = self.raw_expr(Expression::GlobalVariable(g1));
                 let mut accept = naga::Block::new();
                 accept.push(
                     Statement::ImageStore {
                         image: img0,
-                        coordinate: coord,
-                        array_index,
+                        coordinate: coord0,
+                        array_index: arr0,
                         value: val,
                     },
                     Span::UNDEFINED,
@@ -241,8 +258,8 @@ impl IrEmitter {
                 reject.push(
                     Statement::ImageStore {
                         image: img1,
-                        coordinate: coord,
-                        array_index,
+                        coordinate: coord1,
+                        array_index: arr1,
                         value: val,
                     },
                     Span::UNDEFINED,
@@ -265,13 +282,14 @@ impl IrEmitter {
                         _ => unreachable!(),
                     };
                     let mut case_body = naga::Block::new();
-                    if let Some(&(g, _)) = self.storage_tex_globals.get(&key) {
+                    if let Some(&(g, arm_dim)) = self.storage_tex_globals.get(&key) {
+                        let (arm_coord, arm_arr) = coords_for_dim(self, arm_dim);
                         let img = self.raw_expr(Expression::GlobalVariable(g));
                         case_body.push(
                             Statement::ImageStore {
                                 image: img,
-                                coordinate: coord,
-                                array_index,
+                                coordinate: arm_coord,
+                                array_index: arm_arr,
                                 value: val,
                             },
                             Span::UNDEFINED,

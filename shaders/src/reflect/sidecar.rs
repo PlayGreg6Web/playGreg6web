@@ -12,7 +12,7 @@ use crate::rdna2_to_wgsl::{
 };
 
 use super::bindless::{
-    BindlessArrayStrideSpec, BindlessHeapKind, BindlessStrideViolation, infer_resource_heap_kind,
+    BindlessHeapKind, BindlessStrideViolation, infer_resource_heap_kind, push_heap_stride_check,
     validate_bindless_array_strides, validate_bindless_binding_strides,
 };
 use super::manifest::write_hash_object;
@@ -59,13 +59,42 @@ impl SidecarBindingKind {
             "uniform" => Some(Self::Uniform),
             "storage" => Some(Self::Storage),
             "read_only_storage" | "read-only-storage" => Some(Self::ReadOnlyStorage),
-            "texture" | "texture_2d" | "texture_3d" | "texture_cube" | "texture_2d_array"
-            | "texture_cube_array" | "texture_1d" | "texture_depth_2d" => Some(Self::Texture),
-            "storage_texture" | "storage-texture" => Some(Self::StorageTexture),
+            "texture"
+            | "texture_1d"
+            | "texture_2d"
+            | "texture_2d_array"
+            | "texture_3d"
+            | "texture_cube"
+            | "texture_cube_array"
+            | "texture_depth_2d"
+            | "texture_depth_2d_array"
+            | "texture_depth_cube"
+            | "texture_depth_cube_array"
+            | "texture_multisampled_2d"
+            | "texture_depth_multisampled_2d" => Some(Self::Texture),
+            "storage_texture"
+            | "storage-texture"
+            | "storage_texture_1d"
+            | "storage_texture_2d"
+            | "storage_texture_2d_array"
+            | "storage_texture_3d"
+            | "storage-texture-1d"
+            | "storage-texture-2d"
+            | "storage-texture-2d-array"
+            | "storage-texture-3d"
+            | "texture_storage_1d"
+            | "texture_storage_2d"
+            | "texture_storage_2d_array"
+            | "texture_storage_3d" => Some(Self::StorageTexture),
             "sampler" => Some(Self::Sampler),
             "comparison_sampler" | "sampler_comparison" => Some(Self::ComparisonSampler),
             _ => None,
         }
+    }
+
+    /// `true` for sampler bindings (`sampler`, `comparison_sampler`).
+    pub const fn is_sampler(self) -> bool {
+        matches!(self, Self::Sampler | Self::ComparisonSampler)
     }
 
     /// `true` for writable bindings (`storage`, `storage_texture`), which CANNOT use `unresolved`.
@@ -530,12 +559,16 @@ impl StageReflectionSidecar {
                 let source = match b.source {
                     Some(src) => SidecarBindingSource::from(src),
                     None => {
-                        if !options.allow_unresolved_readonly {
+                        // Soundness invariant (matching `runtime/gpu/stage_reflection.cpp`):
+                        // writable bindings (`storage` and `storage_texture`) MUST NEVER be
+                        // emitted as `{"unresolved": ...}` or silently rebound to a fallback UAV.
+                        // Skip the stage cleanly and track it in `skipped_writable_without_source`.
+                        if !kind.allows_unresolved() {
+                            sidecar.census.skipped_writable_without_source += 1;
                             stage_skipped = true;
                             break;
                         }
-                        if !kind.allows_unresolved() {
-                            sidecar.census.skipped_writable_without_source += 1;
+                        if !options.allow_unresolved_readonly {
                             stage_skipped = true;
                             break;
                         }
@@ -554,13 +587,19 @@ impl StageReflectionSidecar {
                         }
                     }
                 };
+                let sample_type = if b.kind.starts_with("texture_depth_") {
+                    Some("depth")
+                } else {
+                    None
+                };
+                let multisampled = b.kind.contains("multisampled");
                 sidecar_bindings.push(SidecarBinding {
                     group: b.group,
                     binding: b.binding,
                     kind,
                     view_dimension: b.view_dimension,
-                    sample_type: None,
-                    multisampled: false,
+                    sample_type,
+                    multisampled,
                     storage_format: b.storage_format,
                     min_binding_size_bytes: b.min_binding_size_bytes,
                     source,
@@ -687,7 +726,37 @@ impl StageReflectionSidecar {
             }
             let mut seen_slots = BTreeSet::new();
             let mut stride_specs = Vec::new();
+            let mut direct_stride_violations = Vec::new();
+            let validate_cbv_dword = |errors: &mut Vec<String>,
+                                      label: &str,
+                                      group: u32,
+                                      binding: u32,
+                                      byte_offset: u32,
+                                      bit_offset: u32,
+                                      mask: u32| {
+                if byte_offset % 4 != 0 {
+                    errors.push(format!(
+                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) byte_offset {byte_offset} is not 4-byte aligned"
+                    ));
+                }
+                if bit_offset >= 32 {
+                    errors.push(format!(
+                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) bit_offset {bit_offset} must be < 32"
+                    ));
+                }
+                if mask == 0 {
+                    errors.push(format!(
+                        "stage {hash_hex}: {label} @group({group}) @binding({binding}) mask must be non-zero"
+                    ));
+                }
+            };
             for b in &entry.bindings {
+                if b.group >= 16 {
+                    errors.push(format!(
+                        "stage {hash_hex}: @group({}) @binding({}) exceeds max bind group index 15",
+                        b.group, b.binding
+                    ));
+                }
                 if !seen_slots.insert((b.group, b.binding)) {
                     errors.push(format!(
                         "stage {hash_hex}: duplicate @group({}) @binding({})",
@@ -711,99 +780,240 @@ impl StageReflectionSidecar {
                             "stage {hash_hex}: root_descriptor table_byte_offset {tbo} is not 32-byte aligned"
                         ));
                     }
+                    SidecarBindingSource::StaticSampler { .. }
+                    | SidecarBindingSource::InlineSampler { .. } => {
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: sampler source on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                    }
+                    SidecarBindingSource::RtArena => {
+                        if b.group != 3 || !(16..=21).contains(&b.binding) {
+                            errors.push(format!(
+                                "stage {hash_hex}: rt_arena binding @group({}) @binding({}) must be @group(3) @binding(16..=21)",
+                                b.group, b.binding
+                            ));
+                        }
+                    }
                     SidecarBindingSource::SamplerHeap {
                         stride,
                         index_shift,
                         ..
                     } => {
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: BindlessHeapKind::Sampler,
-                            stride_bytes: *stride,
-                            shift: Some(*index_shift),
-                            max_count: None,
-                        });
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: sampler_heap on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if *index_shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: sampler_heap @group({}) @binding({}) shift {index_shift} must be < 32",
+                                b.group, b.binding
+                            ));
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            BindlessHeapKind::Sampler,
+                            *stride,
+                            *index_shift,
+                            false,
+                            None,
+                        );
                     }
                     SidecarBindingSource::ResourceHeap {
                         stride,
                         index_shift,
                         ..
                     } => {
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: infer_resource_heap_kind(b.kind.as_str()),
-                            stride_bytes: *stride,
-                            shift: Some(*index_shift),
-                            max_count: None,
-                        });
+                        if b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: resource_heap on sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if *index_shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: resource_heap @group({}) @binding({}) shift {index_shift} must be < 32",
+                                b.group, b.binding
+                            ));
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            infer_resource_heap_kind(b.kind.as_str()),
+                            *stride,
+                            *index_shift,
+                            false,
+                            None,
+                        );
                     }
                     SidecarBindingSource::CbvIndexedSamplerHeap(h) => {
-                        let s = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                            1u32 << h.shift
-                        } else {
-                            h.stride
-                        };
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: BindlessHeapKind::Sampler,
-                            stride_bytes: s,
-                            shift: Some(h.shift),
-                            max_count: None,
-                        });
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_sampler_heap on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_sampler_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        validate_cbv_dword(
+                            &mut errors,
+                            "cbv_indexed_sampler_heap",
+                            b.group,
+                            b.binding,
+                            h.byte_offset,
+                            h.bit_offset,
+                            h.mask,
+                        );
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            BindlessHeapKind::Sampler,
+                            h.stride,
+                            h.shift,
+                            true,
+                            None,
+                        );
                     }
                     SidecarBindingSource::CbvIndexedResourceHeap(h) => {
-                        let s = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                            1u32 << h.shift
-                        } else {
-                            h.stride
-                        };
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: infer_resource_heap_kind(b.kind.as_str()),
-                            stride_bytes: s,
-                            shift: Some(h.shift),
-                            max_count: None,
-                        });
+                        if b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_resource_heap on sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: cbv_indexed_resource_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        validate_cbv_dword(
+                            &mut errors,
+                            "cbv_indexed_resource_heap",
+                            b.group,
+                            b.binding,
+                            h.byte_offset,
+                            h.bit_offset,
+                            h.mask,
+                        );
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            infer_resource_heap_kind(b.kind.as_str()),
+                            h.stride,
+                            h.shift,
+                            true,
+                            None,
+                        );
                     }
                     SidecarBindingSource::LaneIndexedSamplerHeap(h) => {
-                        let s = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                            1u32 << h.shift
-                        } else {
-                            h.stride
-                        };
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: BindlessHeapKind::Sampler,
-                            stride_bytes: s,
-                            shift: Some(h.shift),
-                            max_count: Some(h.max_count),
-                        });
+                        if !b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_sampler_heap on non-sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_sampler_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        if let Some(wb) = h.window_base {
+                            validate_cbv_dword(
+                                &mut errors,
+                                "lane_indexed_sampler_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.byte_offset,
+                                wb.bit_offset,
+                                wb.mask,
+                            );
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            BindlessHeapKind::Sampler,
+                            h.stride,
+                            h.shift,
+                            true,
+                            Some(h.max_count),
+                        );
                     }
                     SidecarBindingSource::LaneIndexedResourceHeap(h) => {
-                        let s = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                            1u32 << h.shift
-                        } else {
-                            h.stride
-                        };
-                        stride_specs.push(BindlessArrayStrideSpec {
-                            group: b.group,
-                            binding: b.binding,
-                            name: format!("g{}_b{}", b.group, b.binding),
-                            heap_kind: infer_resource_heap_kind(b.kind.as_str()),
-                            stride_bytes: s,
-                            shift: Some(h.shift),
-                            max_count: Some(h.max_count),
-                        });
+                        if b.kind.is_sampler() {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_resource_heap on sampler binding @group({}) @binding({}) ({})",
+                                b.group,
+                                b.binding,
+                                b.kind.as_str()
+                            ));
+                        }
+                        if h.shift >= 32 {
+                            errors.push(format!(
+                                "stage {hash_hex}: lane_indexed_resource_heap @group({}) @binding({}) shift {} must be < 32",
+                                b.group, b.binding, h.shift
+                            ));
+                        }
+                        if let Some(wb) = h.window_base {
+                            validate_cbv_dword(
+                                &mut errors,
+                                "lane_indexed_resource_heap.window_base",
+                                b.group,
+                                b.binding,
+                                wb.byte_offset,
+                                wb.bit_offset,
+                                wb.mask,
+                            );
+                        }
+                        push_heap_stride_check(
+                            &mut stride_specs,
+                            &mut direct_stride_violations,
+                            b.group,
+                            b.binding,
+                            format!("g{}_b{}", b.group, b.binding),
+                            infer_resource_heap_kind(b.kind.as_str()),
+                            h.stride,
+                            h.shift,
+                            true,
+                            Some(h.max_count),
+                        );
                     }
                     SidecarBindingSource::Unresolved {
                         reason: Some(reason),
@@ -816,7 +1026,9 @@ impl StageReflectionSidecar {
                     _ => {}
                 }
             }
-            for v in validate_bindless_array_strides(&stride_specs) {
+            direct_stride_violations.extend(validate_bindless_array_strides(&stride_specs));
+            direct_stride_violations.sort();
+            for v in direct_stride_violations {
                 errors.push(format!("stage {hash_hex}: {}", v.detail));
             }
         }

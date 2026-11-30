@@ -61,7 +61,7 @@ impl IrEmitter {
                 cbv_indexed_heap: None,
                 lane_indexed_heap: None,
             });
-        let has_dynamic_offset = soffset != 0x7D && soffset <= 105;
+        let has_dynamic_offset = soffset <= 105 || soffset == 124;
         let cb_target = if has_dynamic_offset
             && let Some(&buf_global) = self.cb_dynamic_storage_globals.get(&cbv_key)
         {
@@ -73,7 +73,11 @@ impl IrEmitter {
             t
         };
         let base_word_dyn = if has_dynamic_offset {
-            let s_off = self.load_sgpr_u32(soffset);
+            let s_off = if soffset == 124 {
+                self.load_m0()
+            } else {
+                self.load_sgpr_u32(soffset)
+            };
             let imm_off = self.lit_u32(byte_offset as u32);
             let byte_sum = self.emit_expr(Expression::Binary {
                 op: BinaryOperator::Add,
@@ -366,6 +370,8 @@ impl IrEmitter {
 
         let soff_expr = if soffset <= 105 {
             Some(self.load_sgpr_u32(soffset))
+        } else if soffset == 124 {
+            Some(self.load_m0())
         } else if (129..=208).contains(&soffset) {
             Some(self.read_src_u32(u16::from(soffset), None))
         } else {

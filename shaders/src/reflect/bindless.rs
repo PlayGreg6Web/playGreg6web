@@ -298,12 +298,82 @@ pub(super) fn infer_resource_heap_kind(wgsl_kind: &str) -> BindlessHeapKind {
     }
 }
 
+/// Normalize a heap-indexed binding's `(stride, shift, max_count)` into a
+/// [`BindlessArrayStrideSpec`] or direct window-count violation, matching `origin_analysis.rs`
+/// and `runtime/gpu/stage_reflection.cpp`:
+/// - Pre-scaled byte-offset heap accesses (`shift == 0 && stride == 1`, or `shift == 0 && stride == 0`
+///   for `cbv_indexed_*` / `lane_indexed_*` where `stride == 0` derives `1 << shift`) skip
+///   descriptor-stride checks while still validating `max_count` in `1..=MAX_LANE_INDEXED_WINDOW`.
+/// - Explicit byte-stride heap accesses with `shift == 0 && stride > 1` validate `stride` directly
+///   without requiring `1 << 0 == stride`.
+/// - Shift-encoded heap accesses (`shift > 0`) validate `stride` against `1 << shift`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn push_heap_stride_check(
+    specs: &mut Vec<BindlessArrayStrideSpec>,
+    direct_violations: &mut Vec<BindlessStrideViolation>,
+    group: u32,
+    binding: u32,
+    name: String,
+    heap_kind: BindlessHeapKind,
+    stride: u32,
+    shift: u32,
+    allow_zero_stride_from_shift: bool,
+    max_count: Option<u32>,
+) {
+    let is_prescaled_byte_offset =
+        shift == 0 && (stride == 1 || (allow_zero_stride_from_shift && stride == 0));
+    if is_prescaled_byte_offset {
+        if let Some(count) = max_count
+            && (count == 0 || count > MAX_LANE_INDEXED_WINDOW)
+        {
+            direct_violations.push(BindlessStrideViolation {
+                group,
+                binding,
+                name: name.clone(),
+                heap_kind,
+                stride,
+                expected_min: heap_kind.min_stride_bytes(),
+                kind: BindlessStrideErrorKind::InvalidWindowCount,
+                detail: format!(
+                    "bindless {} binding '{}' @group({}) @binding({}) has invalid lane_indexed max_count {} (expected 1..={})",
+                    heap_kind.as_str(),
+                    name,
+                    group,
+                    binding,
+                    count,
+                    MAX_LANE_INDEXED_WINDOW
+                ),
+            });
+        }
+        return;
+    }
+
+    let (effective_stride, checked_shift) = if shift == 0 {
+        (stride, None)
+    } else if allow_zero_stride_from_shift && stride == 0 && shift < 32 {
+        (1u32 << shift, Some(shift))
+    } else {
+        (stride, Some(shift))
+    };
+
+    specs.push(BindlessArrayStrideSpec {
+        group,
+        binding,
+        name,
+        heap_kind,
+        stride_bytes: effective_stride,
+        shift: checked_shift,
+        max_count,
+    });
+}
+
 /// Validate all heap-indexed (`sampler_heap`, `resource_heap`, `cbv_indexed_*_heap`,
 /// `lane_indexed_*_heap`) descriptor strides on a slice of translated [`WgslBindingInfo`] records.
 pub fn validate_bindless_binding_strides(
     bindings: &[WgslBindingInfo],
 ) -> Vec<BindlessStrideViolation> {
     let mut specs = Vec::new();
+    let mut violations = Vec::new();
     for b in bindings {
         let Some(src) = b.source else {
             continue;
@@ -314,97 +384,97 @@ pub fn validate_bindless_binding_strides(
                 index_shift,
                 ..
             } => {
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: BindlessHeapKind::Sampler,
-                    stride_bytes: stride,
-                    shift: Some(index_shift),
-                    max_count: None,
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    BindlessHeapKind::Sampler,
+                    stride,
+                    index_shift,
+                    false,
+                    None,
+                );
             }
             WgslBindingSource::ResourceHeap {
                 stride,
                 index_shift,
                 ..
             } => {
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: infer_resource_heap_kind(b.kind),
-                    stride_bytes: stride,
-                    shift: Some(index_shift),
-                    max_count: None,
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    infer_resource_heap_kind(b.kind),
+                    stride,
+                    index_shift,
+                    false,
+                    None,
+                );
             }
             WgslBindingSource::CbvIndexedSamplerHeap(h) => {
-                let effective_stride = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                    1u32 << h.shift
-                } else {
-                    h.stride
-                };
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: BindlessHeapKind::Sampler,
-                    stride_bytes: effective_stride,
-                    shift: Some(h.shift),
-                    max_count: None,
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    BindlessHeapKind::Sampler,
+                    h.stride,
+                    h.shift,
+                    true,
+                    None,
+                );
             }
             WgslBindingSource::CbvIndexedResourceHeap(h) => {
-                let effective_stride = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                    1u32 << h.shift
-                } else {
-                    h.stride
-                };
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: infer_resource_heap_kind(b.kind),
-                    stride_bytes: effective_stride,
-                    shift: Some(h.shift),
-                    max_count: None,
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    infer_resource_heap_kind(b.kind),
+                    h.stride,
+                    h.shift,
+                    true,
+                    None,
+                );
             }
             WgslBindingSource::LaneIndexedSamplerHeap(h) => {
-                let effective_stride = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                    1u32 << h.shift
-                } else {
-                    h.stride
-                };
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: BindlessHeapKind::Sampler,
-                    stride_bytes: effective_stride,
-                    shift: Some(h.shift),
-                    max_count: Some(h.max_count),
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    BindlessHeapKind::Sampler,
+                    h.stride,
+                    h.shift,
+                    true,
+                    Some(h.max_count),
+                );
             }
             WgslBindingSource::LaneIndexedResourceHeap(h) => {
-                let effective_stride = if h.stride == 0 && h.shift > 0 && h.shift < 32 {
-                    1u32 << h.shift
-                } else {
-                    h.stride
-                };
-                specs.push(BindlessArrayStrideSpec {
-                    group: b.group,
-                    binding: b.binding,
-                    name: b.name.clone(),
-                    heap_kind: infer_resource_heap_kind(b.kind),
-                    stride_bytes: effective_stride,
-                    shift: Some(h.shift),
-                    max_count: Some(h.max_count),
-                });
+                push_heap_stride_check(
+                    &mut specs,
+                    &mut violations,
+                    b.group,
+                    b.binding,
+                    b.name.clone(),
+                    infer_resource_heap_kind(b.kind),
+                    h.stride,
+                    h.shift,
+                    true,
+                    Some(h.max_count),
+                );
             }
             _ => {}
         }
     }
-    validate_bindless_array_strides(&specs)
+    violations.extend(validate_bindless_array_strides(&specs));
+    violations.sort();
+    violations
 }
