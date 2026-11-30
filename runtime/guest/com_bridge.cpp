@@ -1,6 +1,7 @@
 #include "guest/com_bridge.h"
 
 #include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
@@ -42,11 +43,13 @@ std::atomic<uint64_t> g_generation{1};
 // ---------------------------------------------------------------------------
 
 struct GuestHeap {
+    static constexpr size_t kSmallFreeBins = 32;  // rounded sizes 16..512 in 16-byte steps
     std::mutex mutex;
     uint64_t chunk_base = 0;
     uint64_t chunk_used = 0;
     uint64_t chunk_size = 0;
-    std::map<uint64_t, std::vector<uint64_t>> free_lists;  // rounded size -> blocks
+    std::array<std::vector<uint64_t>, kSmallFreeBins> small_free_lists;
+    std::map<uint64_t, std::vector<uint64_t>> free_lists;  // rounded size > 512 -> blocks
     std::unordered_map<uint64_t, uint64_t> live;           // block -> rounded size
     std::unordered_map<uint64_t, uint64_t> large;          // own reservation -> size
     uint64_t bytes_in_use = 0;
@@ -324,9 +327,10 @@ struct Bridge {
     alignas(64) InterfaceTable interfaces;                                // interface pointer
     std::unordered_map<uint64_t, std::shared_ptr<ComObject>> objects;     // identity
 
-    std::mutex vtable_mutex;
+    alignas(64) AtomicRwLock vtable_lock;
     std::unordered_map<const InterfaceInfo*, VtableRecord> vtables;
     uint64_t iunknown_thunks[3] = {0, 0, 0};
+    std::atomic<uint64_t> released_vtable_va{0};
 
     std::shared_mutex stub_mutex;
     std::deque<StubRecord> stubs;
@@ -373,9 +377,15 @@ void report(const std::string& message) {
 }
 
 std::string hex(uint64_t value) {
-    char buffer[24];
-    std::snprintf(buffer, sizeof(buffer), "0x%016" PRIx64, value);
-    return buffer;
+    static constexpr char kHex[] = "0123456789abcdef";
+    char buffer[18];
+    buffer[0] = '0';
+    buffer[1] = 'x';
+    for (int i = 15; i >= 0; --i) {
+        buffer[2 + i] = kHex[value & 0xFu];
+        value >>= 4;
+    }
+    return std::string(buffer, sizeof(buffer));
 }
 
 std::string synthetic_name(uint64_t va) {
@@ -422,12 +432,29 @@ void detail::invalid_guid_string() {
 }
 
 std::string format_guid(const Guid& g) {
-    char buffer[40];
-    std::snprintf(buffer, sizeof(buffer), "{%08" PRIX32 "-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
-                  g.data1, static_cast<unsigned>(g.data2), static_cast<unsigned>(g.data3),
-                  g.data4[0], g.data4[1], g.data4[2], g.data4[3], g.data4[4], g.data4[5],
-                  g.data4[6], g.data4[7]);
-    return buffer;
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    auto put_hex = [](char* dst, uint32_t v, int digits) noexcept {
+        for (int i = digits - 1; i >= 0; --i) {
+            dst[i] = kHex[v & 0xFu];
+            v >>= 4;
+        }
+    };
+    char buffer[38];
+    buffer[0] = '{';
+    put_hex(buffer + 1, g.data1, 8);
+    buffer[9] = '-';
+    put_hex(buffer + 10, g.data2, 4);
+    buffer[14] = '-';
+    put_hex(buffer + 15, g.data3, 4);
+    buffer[19] = '-';
+    put_hex(buffer + 20, g.data4[0], 2);
+    put_hex(buffer + 22, g.data4[1], 2);
+    buffer[24] = '-';
+    for (int i = 0; i < 6; ++i) {
+        put_hex(buffer + 25 + 2 * i, g.data4[2 + i], 2);
+    }
+    buffer[37] = '}';
+    return std::string(buffer, sizeof(buffer));
 }
 
 // ---------------------------------------------------------------------------
@@ -571,6 +598,21 @@ bool read_guest(uint64_t va, void* dst, size_t len) {
 }
 
 void read_guest_many(os::VirtualMemoryArena::ReadRequest* requests, size_t count) {
+    if (count == 0) {
+        return;
+    }
+    bool all_direct_arena = true;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t addr = requests[i].addr;
+        if (addr == 0 || os::guest_window::translated(addr)) [[unlikely]] {
+            all_direct_arena = false;
+            break;
+        }
+    }
+    if (all_direct_arena) [[likely]] {
+        guest_memory().read_many(requests, count);
+        return;
+    }
     thread_local std::vector<os::VirtualMemoryArena::ReadRequest> arena_reads;
     thread_local std::vector<size_t> arena_index;
     arena_reads.clear();
@@ -623,12 +665,28 @@ uint64_t guest_alloc(uint64_t size) {
         return va;
     }
     uint64_t va = 0;
-    auto it = h.free_lists.find(rounded);
-    if (it != h.free_lists.end() && !it->second.empty()) {
+    bool reused = false;
+    if (rounded <= GuestHeap::kSmallFreeBins * 16) [[likely]] {
+        auto& bin = h.small_free_lists[static_cast<size_t>((rounded >> 4) - 1)];
+        if (!bin.empty()) {
+            va = bin.back();
+            bin.pop_back();
+            reused = true;
+        }
+    } else if (auto it = h.free_lists.find(rounded); it != h.free_lists.end() && !it->second.empty()) {
         va = it->second.back();
         it->second.pop_back();
-        const std::vector<uint8_t> zeros(static_cast<size_t>(rounded), 0);
-        arena.write(va, zeros.data(), zeros.size());
+        reused = true;
+    }
+    if (reused) {
+        alignas(64) static constexpr uint8_t kZeroChunk[4096] = {};
+        uint64_t offset = 0;
+        while (offset < rounded) {
+            const size_t chunk =
+                static_cast<size_t>(std::min<uint64_t>(sizeof(kZeroChunk), rounded - offset));
+            arena.write(va + offset, kZeroChunk, chunk);
+            offset += chunk;
+        }
     } else {
         if (h.chunk_base == 0 || h.chunk_size - h.chunk_used < rounded) {
             const uint64_t chunk = arena.virtual_alloc(0, kChunkSize, os::kMemReserve | os::kMemCommit,
@@ -655,8 +713,13 @@ void guest_free(uint64_t va) {
     GuestHeap& h = heap();
     std::lock_guard<std::mutex> lock(h.mutex);
     if (auto it = h.live.find(va); it != h.live.end()) {
-        h.free_lists[it->second].push_back(va);
-        h.bytes_in_use -= it->second;
+        const uint64_t rounded = it->second;
+        if (rounded <= GuestHeap::kSmallFreeBins * 16) [[likely]] {
+            h.small_free_lists[static_cast<size_t>((rounded >> 4) - 1)].push_back(va);
+        } else {
+            h.free_lists[rounded].push_back(va);
+        }
+        h.bytes_in_use -= rounded;
         h.live.erase(it);
         return;
     }
@@ -702,11 +765,7 @@ void clear_diagnostics() {
 // Call context
 // ---------------------------------------------------------------------------
 
-uint64_t CallContext::int_arg(unsigned pos) const {
-    static constexpr uint32_t kRegs[4] = {GuestReg::Rcx, GuestReg::Rdx, GuestReg::R8, GuestReg::R9};
-    if (pos < 4) {
-        return state.gpr[kRegs[pos]];
-    }
+uint64_t CallContext::int_arg_stack(unsigned pos) const {
     const uint64_t va = entry_rsp + kGuestStackArgOffset + 8ull * (pos - 4);
     uint64_t value = 0;
     if (!guest_memory().read(va, &value, sizeof(value))) {
@@ -715,22 +774,26 @@ uint64_t CallContext::int_arg(unsigned pos) const {
     return value;
 }
 
-uint64_t CallContext::float_arg(unsigned pos) const {
-    if (pos < 4) {
-        return state.xmm[pos][0];
-    }
-    return int_arg(pos);
-}
-
 // ---------------------------------------------------------------------------
 // Objects
 // ---------------------------------------------------------------------------
 
 struct ObjectAccess {
-    static std::vector<ComObject::Slot>& slots(ComObject& o) { return o.slots_; }
     static std::atomic<uint32_t>& refs(ComObject& o) { return o.refs_; }
+    static void reset_slots(ComObject& o, size_t count) {
+        o.slot_count_ = 0;
+        o.extra_slots_.clear();
+        if (count > ComObject::kInlineSlots) {
+            o.extra_slots_.reserve(count - ComObject::kInlineSlots);
+        }
+    }
     static void add_slot(ComObject& o, const InterfaceInfo* iface, void* host) {
-        o.slots_.push_back(ComObject::Slot{iface, host});
+        if (o.slot_count_ < ComObject::kInlineSlots) {
+            o.inline_slots_[o.slot_count_] = ComObject::Slot{iface, host};
+        } else {
+            o.extra_slots_.push_back(ComObject::Slot{iface, host});
+        }
+        ++o.slot_count_;
     }
 
     static void set_layout(ComObject& o, uint64_t base, uint64_t block, uint64_t payload,
@@ -748,6 +811,7 @@ struct ObjectAccess {
     static void destroy(ComObject& o) {
         Bridge& b = bridge();
         std::shared_ptr<ComObject> owner;
+        const size_t nslots = o.slot_count_;
         {
             UniqueGuard lock(b.registry_lock);
             auto it = b.objects.find(o.guest_base_);
@@ -756,13 +820,27 @@ struct ObjectAccess {
             }
             owner = std::move(it->second);
             b.objects.erase(it);
-            for (size_t i = 0; i < o.slots_.size(); ++i) {
+            for (size_t i = 0; i < nslots; ++i) {
                 b.interfaces.erase(o.guest_base_ + 8 * i);
             }
         }
-        const uint64_t dead = vtable_address(kReleasedObjectInterface);
-        for (size_t i = 0; i < o.slots_.size(); ++i) {
-            write_guest(o.guest_base_ + 8 * i, dead);
+        uint64_t dead = b.released_vtable_va.load(std::memory_order_acquire);
+        if (dead == 0) [[unlikely]] {
+            dead = vtable_address(kReleasedObjectInterface);
+            b.released_vtable_va.store(dead, std::memory_order_release);
+        }
+        if (nslots > 0) {
+            constexpr size_t kInlineDead = 16;
+            if (nslots <= kInlineDead) [[likely]] {
+                uint64_t dead_ptrs[kInlineDead];
+                for (size_t i = 0; i < nslots; ++i) {
+                    dead_ptrs[i] = dead;
+                }
+                write_guest(o.guest_base_, dead_ptrs, nslots * sizeof(uint64_t));
+            } else {
+                std::vector<uint64_t> dead_ptrs(nslots, dead);
+                write_guest(o.guest_base_, dead_ptrs.data(), nslots * sizeof(uint64_t));
+            }
         }
         guest_free(o.guest_base_);
         b.objects_destroyed.fetch_add(1, std::memory_order_relaxed);
@@ -789,8 +867,8 @@ uint32_t ComObject::release() {
 }
 
 uint64_t ComObject::interface_pointer(const InterfaceInfo& iface) const {
-    for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].iface == &iface) {
+    for (size_t i = 0; i < slot_count_; ++i) {
+        if (slot_at(i).iface == &iface) {
             return guest_base_ + 8 * i;
         }
     }
@@ -807,8 +885,8 @@ HResult ComObject::query_interface(const Guid& iid, uint64_t* out) {
         *out = guest_base_;
         return S_OK_HR;
     }
-    for (size_t i = 0; i < slots_.size(); ++i) {
-        if (slots_[i].iface->answers(iid)) {
+    for (size_t i = 0; i < slot_count_; ++i) {
+        if (slot_at(i).iface->answers(iid)) {
             add_ref();
             *out = guest_base_ + 8 * i;
             return S_OK_HR;
@@ -826,15 +904,21 @@ bool detail::register_object(std::shared_ptr<ComObject> object,
                              const char* class_name,
                              uint64_t payload_size,
                              std::span<const InterfaceBinding> bindings) {
-    std::vector<uint64_t> vtables;
-    vtables.reserve(bindings.size());
-    for (const InterfaceBinding& binding : bindings) {
-        const uint64_t vt = vtable_address(*binding.iface);
+    constexpr size_t kInlineVtables = 16;
+    uint64_t stack_vtables[kInlineVtables];
+    std::vector<uint64_t> heap_vtables;
+    uint64_t* vtables = stack_vtables;
+    if (bindings.size() > kInlineVtables) [[unlikely]] {
+        heap_vtables.resize(bindings.size());
+        vtables = heap_vtables.data();
+    }
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const uint64_t vt = vtable_address(*bindings[i].iface);
         if (vt == 0) {
-            report(std::string("com bridge: cannot materialize vtable of ") + iface_label(*binding.iface));
+            report(std::string("com bridge: cannot materialize vtable of ") + iface_label(*bindings[i].iface));
             return false;
         }
-        vtables.push_back(vt);
+        vtables[i] = vt;
     }
     const uint64_t header = 8 * bindings.size();
     uint64_t payload_offset = 0;
@@ -845,11 +929,11 @@ bool detail::register_object(std::shared_ptr<ComObject> object,
         report(std::string("com bridge: out of guest memory creating ") + class_name);
         return false;
     }
-    for (size_t i = 0; i < vtables.size(); ++i) {
-        write_guest(base + 8 * i, vtables[i]);
+    if (!bindings.empty()) {
+        write_guest(base, vtables, bindings.size() * sizeof(uint64_t));
     }
     ComObject& o = *object;
-    ObjectAccess::slots(o).clear();
+    ObjectAccess::reset_slots(o, bindings.size());
     for (const InterfaceBinding& binding : bindings) {
         ObjectAccess::add_slot(o, binding.iface, binding.host);
     }
@@ -1060,7 +1144,13 @@ uint64_t register_stub_locked(Bridge& b, const InterfaceInfo& iface, uint32_t sl
 
 uint64_t vtable_address(const InterfaceInfo& iface) {
     Bridge& b = bridge();
-    std::lock_guard<std::mutex> lock(b.vtable_mutex);
+    {
+        SharedGuard lock(b.vtable_lock);
+        if (auto it = b.vtables.find(&iface); it != b.vtables.end()) [[likely]] {
+            return it->second.va;
+        }
+    }
+    UniqueGuard lock(b.vtable_lock);
     if (auto it = b.vtables.find(&iface); it != b.vtables.end()) {
         return it->second.va;
     }
@@ -1102,13 +1192,19 @@ uint64_t vtable_address(const InterfaceInfo& iface) {
 }
 
 uint64_t slot_address(const InterfaceInfo& iface, uint32_t slot) {
+    Bridge& b = bridge();
+    {
+        SharedGuard lock(b.vtable_lock);
+        if (auto it = b.vtables.find(&iface); it != b.vtables.end()) [[likely]] {
+            return slot < it->second.slots.size() ? it->second.slots[slot] : 0;
+        }
+    }
     if (vtable_address(iface) == 0) {
         return 0;
     }
-    Bridge& b = bridge();
-    std::lock_guard<std::mutex> lock(b.vtable_mutex);
-    const VtableRecord& rec = b.vtables.at(&iface);
-    return slot < rec.slots.size() ? rec.slots[slot] : 0;
+    SharedGuard lock(b.vtable_lock);
+    const auto it = b.vtables.find(&iface);
+    return (it != b.vtables.end() && slot < it->second.slots.size()) ? it->second.slots[slot] : 0;
 }
 
 uint64_t stub_hits(const InterfaceInfo& iface, uint32_t slot) {
@@ -1271,9 +1367,10 @@ void reset_com_bridge() {
     old_interfaces.clear();
     objects.clear();  // host destructors run outside the lock
     {
-        std::lock_guard<std::mutex> lock(b.vtable_mutex);
+        UniqueGuard lock(b.vtable_lock);
         b.vtables.clear();
         b.iunknown_thunks[0] = b.iunknown_thunks[1] = b.iunknown_thunks[2] = 0;
+        b.released_vtable_va.store(0, std::memory_order_release);
         std::unique_lock<std::shared_mutex> stub_lock(b.stub_mutex);
         b.stub_by_address.clear();
         b.stub_by_slot.clear();
@@ -1283,6 +1380,9 @@ void reset_com_bridge() {
         GuestHeap& h = heap();
         std::lock_guard<std::mutex> lock(h.mutex);
         h.chunk_base = h.chunk_used = h.chunk_size = 0;
+        for (auto& bin : h.small_free_lists) {
+            bin.clear();
+        }
         h.free_lists.clear();
         h.live.clear();
         h.large.clear();
@@ -1354,7 +1454,7 @@ void trace_record(const InterfaceInfo* iface, uint32_t fn_id, const TraceSnap& s
     if (iface != nullptr) {
         slot = 0xFFFFFFFFu;
         Bridge& b = bridge();
-        std::lock_guard<std::mutex> lock(b.vtable_mutex);
+        SharedGuard lock(b.vtable_lock);
         if (auto it = b.vtables.find(iface); it != b.vtables.end()) {
             for (uint32_t i = 0; i < it->second.slots.size(); ++i) {
                 if (it->second.slots[i] == snap.rip) {

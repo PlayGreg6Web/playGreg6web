@@ -427,7 +427,7 @@ public:
     uint64_t payload_address() const { return payload_; }
     uint64_t payload_size() const { return payload_size_; }
     const char* class_name() const { return class_name_; }
-    size_t interface_count() const { return slots_.size(); }
+    size_t interface_count() const { return slot_count_; }
 
     // Guest pointer of `iface` on this object (no AddRef), 0 if not implemented.
     uint64_t interface_pointer(const InterfaceInfo& iface) const;
@@ -447,18 +447,25 @@ protected:
 private:
     friend struct ObjectAccess;
 
+    static constexpr size_t kInlineSlots = 4;
     struct Slot {
         const InterfaceInfo* iface = nullptr;
         void* host = nullptr;  // `this` as the interface's host class
     };
 
+    const Slot& slot_at(size_t i) const noexcept {
+        return i < kInlineSlots ? inline_slots_[i] : extra_slots_[i - kInlineSlots];
+    }
+
     std::atomic<uint32_t> refs_{0};
+    uint32_t slot_count_ = 0;
     uint64_t guest_base_ = 0;
     uint64_t block_size_ = 0;
     uint64_t payload_ = 0;
     uint64_t payload_size_ = 0;
     const char* class_name_ = "";
-    std::vector<Slot> slots_;
+    Slot inline_slots_[kInlineSlots]{};
+    std::vector<Slot> extra_slots_;
 };
 
 // Owning host reference (one COM reference) to a bridge object.
@@ -615,9 +622,22 @@ struct CallContext {
     os::guest_window::Buffers buffers{};
 
     // Raw Win64 argument at position `pos` (0 = rcx/this): integer view and float view.
+    // Register arguments (pos < 4) stay inline; stack arguments (pos >= 4) go out-of-line.
     // A failed stack read raises FaultKind::BadStack.
-    uint64_t int_arg(unsigned pos) const;
-    uint64_t float_arg(unsigned pos) const;
+    uint64_t int_arg(unsigned pos) const {
+        static constexpr uint32_t kRegs[4] = {GuestReg::Rcx, GuestReg::Rdx, GuestReg::R8, GuestReg::R9};
+        if (pos < 4) [[likely]] {
+            return state.gpr[kRegs[pos]];
+        }
+        return int_arg_stack(pos);
+    }
+    uint64_t float_arg(unsigned pos) const {
+        if (pos < 4) [[likely]] {
+            return state.xmm[pos][0];
+        }
+        return int_arg_stack(pos);
+    }
+    uint64_t int_arg_stack(unsigned pos) const;
     void set_rax(uint64_t value) { state.gpr[GuestReg::Rax] = value; }
     void set_xmm0(uint64_t bits) {
         state.xmm[0][0] = bits;
@@ -977,12 +997,12 @@ void method_thunk(void* raw_state) {
                     state.gpr[GuestReg::Rsp]};
     const bool traced = trace_enabled();
     TraceSnap snap;
-    if (traced) {
+    if (traced) [[unlikely]] {
         snap = trace_snap(state);
     }
     invoke_method<Host, M, typename Traits::Ret>(ctx, static_cast<Host*>(r.host),
                                                  static_cast<typename Traits::Params*>(nullptr));
-    if (traced) {
+    if (traced) [[unlikely]] {
         trace_record(r.iface, 0, snap, static_cast<int32_t>(state.gpr[GuestReg::Rax]));
     }
     pop_return(state);
@@ -997,11 +1017,11 @@ void raw_method_thunk(void* raw_state) {
                     state.gpr[GuestReg::Rsp]};
     const bool traced = trace_enabled();
     TraceSnap snap;
-    if (traced) {
+    if (traced) [[unlikely]] {
         snap = trace_snap(state);
     }
     F(ctx);
-    if (traced) {
+    if (traced) [[unlikely]] {
         trace_record(r.iface, 0, snap, static_cast<int32_t>(state.gpr[GuestReg::Rax]));
     }
     pop_return(state);
@@ -1046,11 +1066,11 @@ void function_thunk(void* raw_state) {
     CallContext ctx{state, 0, nullptr, nullptr, state.gpr[GuestReg::Rsp]};
     const bool traced = trace_enabled();
     TraceSnap snap;
-    if (traced) {
+    if (traced) [[unlikely]] {
         snap = trace_snap(state);
     }
     invoke_free<F, typename Traits::Ret>(ctx, static_cast<typename Traits::Params*>(nullptr));
-    if (traced) {
+    if (traced) [[unlikely]] {
         static const uint32_t fn_id = trace_next_function_id();
         trace_record(nullptr, fn_id, snap, static_cast<int32_t>(state.gpr[GuestReg::Rax]));
     }

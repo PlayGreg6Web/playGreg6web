@@ -33,21 +33,61 @@ bool enumerate_pe_exports(const ExportReadFn& read, uint64_t base, std::vector<P
     if (n_names > 65536 || n_funcs > 65536) {
         return false;
     }
+    std::vector<uint32_t> name_rvas(n_names);
+    std::vector<uint16_t> ordinals(n_names);
+    std::vector<uint32_t> func_rvas(n_funcs);
+    const bool bulk_names = n_names == 0 || read(base + ed[8], name_rvas.data(), size_t{n_names} * 4);
+    const bool bulk_ords = n_names == 0 || read(base + ed[9], ordinals.data(), size_t{n_names} * 2);
+    const bool bulk_funcs = n_funcs == 0 || read(base + ed[7], func_rvas.data(), size_t{n_funcs} * 4);
+    out.reserve(n_names);
     for (uint32_t i = 0; i < n_names; ++i) {
         uint32_t name_rva = 0;
         uint16_t ord = 0;
         uint32_t func_rva = 0;
-        if (!read(base + ed[8] + 4ULL * i, &name_rva, 4) || !read(base + ed[9] + 2ULL * i, &ord, 2) ||
-            ord >= n_funcs || !read(base + ed[7] + 4ULL * ord, &func_rva, 4)) {
+        if (bulk_names) {
+            name_rva = name_rvas[i];
+        } else if (!read(base + ed[8] + 4ULL * i, &name_rva, 4)) {
+            continue;
+        }
+        if (bulk_ords) {
+            ord = ordinals[i];
+        } else if (!read(base + ed[9] + 2ULL * i, &ord, 2)) {
+            continue;
+        }
+        if (ord >= n_funcs) {
+            continue;
+        }
+        if (bulk_funcs) {
+            func_rva = func_rvas[ord];
+        } else if (!read(base + ed[7] + 4ULL * ord, &func_rva, 4)) {
             continue;
         }
         if (func_rva == 0 || (func_rva >= dir_rva && func_rva < dir_rva + dir_size)) {
             continue;  // empty or a forwarder string
         }
         char name[128] = {};
-        for (size_t k = 0; k + 1 < sizeof(name); ++k) {  // a name may end at the page edge
-            if (!read(base + name_rva + k, &name[k], 1) || name[k] == '\0') {
-                break;
+        const uint64_t name_va = base + name_rva;
+        const size_t page_rem = static_cast<size_t>(4096u - (name_va & 4095u));
+        const size_t first_chunk = std::min<size_t>(sizeof(name) - 1, page_rem);
+        bool done = false;
+        if (first_chunk > 1 && read(name_va, name, first_chunk)) {
+            const void* nul = std::memchr(name, '\0', first_chunk);
+            if (nul != nullptr || first_chunk == sizeof(name) - 1) {
+                done = true;
+            } else {
+                for (size_t k = first_chunk; k + 1 < sizeof(name); ++k) {
+                    if (!read(name_va + k, &name[k], 1) || name[k] == '\0') {
+                        break;
+                    }
+                }
+                done = true;
+            }
+        }
+        if (!done) {
+            for (size_t k = 0; k + 1 < sizeof(name); ++k) {  // a name may end at the page edge
+                if (!read(name_va + k, &name[k], 1) || name[k] == '\0') {
+                    break;
+                }
             }
         }
         if (name[0] == '\0') {

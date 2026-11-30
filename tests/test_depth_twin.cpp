@@ -219,6 +219,38 @@ void test_depth_as_srv_sync_plan() {
     t.forget(20);
     CHECK(t.tracked() == 0 && t.tracked_srv() == 0);
 }
+void test_depth_twin_cursor_srv_plan_and_many_subresources() {
+    DepthTwinTracker t;
+    // Out-of-order texture IDs and mixed subresource states, including srv-only synced subresources.
+    t.note_srv_synced(50, 1, 2);  // tracked_srv += 1, tracked (side) unchanged
+    CHECK(t.tracked() == 0 && t.tracked_srv() == 1);
+    t.note_copied_in(10, 0, 0);
+    t.note_twin_written(10, 2, 0);
+    t.note_copied_in(10, 0, 1);
+    t.note_twin_written(10, 1, 1);
+    t.note_srv_synced(10, 2, 1);
+    CHECK(t.tracked() == 4 && t.tracked_srv() == 6);
+
+    // Bounded range [0..3) x [0..2): check sorted cursor plan.
+    const auto plan = t.plan_srv_read(10, 0, 3, 0, 2);
+    CHECK(plan.flush_twin_to_depth.size() == 2);
+    CHECK(plan.flush_twin_to_depth[0].layer == 0 && plan.flush_twin_to_depth[0].mip == 2);
+    CHECK(plan.flush_twin_to_depth[1].layer == 1 && plan.flush_twin_to_depth[1].mip == 1);
+    // Untracked (mip 1, layer 0) needs refresh; (0,0), (0,1), (2,1) are synced; (2,0), (1,1) are flushed.
+    CHECK(plan.refresh_depth_to_srv.size() == 1);
+    CHECK(plan.refresh_depth_to_srv[0].layer == 0 && plan.refresh_depth_to_srv[0].mip == 1);
+
+    // Untracked texture bounded plan refreshes every subresource in (layer, mip) order.
+    const auto fresh = t.plan_srv_read(999, 1, 2, 3, 2);
+    CHECK(fresh.flush_twin_to_depth.empty() && fresh.refresh_depth_to_srv.size() == 4);
+    CHECK(fresh.refresh_depth_to_srv[0].layer == 3 && fresh.refresh_depth_to_srv[0].mip == 1);
+    CHECK(fresh.refresh_depth_to_srv[3].layer == 4 && fresh.refresh_depth_to_srv[3].mip == 2);
+
+    t.forget(10);
+    CHECK(t.tracked() == 0 && t.tracked_srv() == 1);
+    t.forget(50);
+    CHECK(t.tracked() == 0 && t.tracked_srv() == 0);
+}
 }  // namespace
 
 int main() {
@@ -233,6 +265,7 @@ int main() {
     test_pending_out_range_and_order();
     test_clear_depth_stencil_sync();
     test_depth_as_srv_sync_plan();
+    test_depth_twin_cursor_srv_plan_and_many_subresources();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

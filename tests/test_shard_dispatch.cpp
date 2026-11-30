@@ -385,6 +385,50 @@ void test_concurrent_readonly_dispatch() {
     CHECK(ok.load());
 }
 
+void test_hash_index_large_sorted_and_unsorted_merge() {
+    ShardDispatchRegistry registry;
+    const Pg6ShardDispatchFn shards0[] = {&mod0_shard0_dispatch, &mod0_shard1_dispatch};
+    const Pg6ShardDispatchFn shards1[] = {&mod1_shard0_dispatch, &mod1_shard1_dispatch};
+
+    // 1. Large strictly sorted table (exercises sorted fast-path + flat open-addressed index).
+    constexpr uint32_t kSortedCount = 2048;
+    std::vector<Pg6ShardFunctionEntry> sorted_entries;
+    sorted_entries.reserve(kSortedCount);
+    for (uint32_t i = 0; i < kSortedCount; ++i) {
+        sorted_entries.push_back({0x140000000ULL + static_cast<uint64_t>(i) * 32u, i & 1u, i});
+    }
+    const Pg6ShardDispatchTable t0{kPg6ShardDispatchVersion, 2u, sorted_entries.size(), shards0,
+                                   sorted_entries.data()};
+    CHECK(registry.add_table(t0));
+
+    // 2. Second unsorted table interleaved in VA space.
+    constexpr uint32_t kUnsortedCount = 512;
+    std::vector<Pg6ShardFunctionEntry> unsorted_entries;
+    unsorted_entries.reserve(kUnsortedCount);
+    for (uint32_t i = kUnsortedCount; i-- > 0;) {
+        unsorted_entries.push_back({0x140000010ULL + static_cast<uint64_t>(i) * 64u, i & 1u, 10000u + i});
+    }
+    const Pg6ShardDispatchTable t1{kPg6ShardDispatchVersion, 2u, unsorted_entries.size(), shards1,
+                                   unsorted_entries.data()};
+    CHECK(registry.add_table(t1));
+    CHECK(registry.entry_count() == kSortedCount + kUnsortedCount);
+
+    ShardDispatchRegistry::ResolvedShardTarget out{};
+    for (uint32_t i = 0; i < kSortedCount; ++i) {
+        const uint64_t va = 0x140000000ULL + static_cast<uint64_t>(i) * 32u;
+        CHECK(registry.lookup(va, out) && out.dispatcher == shards0[i & 1u] && out.local_idx == i);
+        CHECK(!registry.lookup(va + 4u, out));
+    }
+    for (uint32_t i = 0; i < kUnsortedCount; ++i) {
+        const uint64_t va = 0x140000010ULL + static_cast<uint64_t>(i) * 64u;
+        CHECK(registry.lookup(va, out) && out.dispatcher == shards1[i & 1u] && out.local_idx == 10000u + i);
+    }
+    uint64_t nearest = 0;
+    CHECK(registry.nearest_entry(0x140000018ULL, nearest) && nearest == 0x140000010ULL);
+    registry.clear();
+    CHECK(!registry.lookup(0x140000000ULL, out));
+}
+
 }  // namespace
 
 int main() {
@@ -392,6 +436,7 @@ int main() {
     test_multi_module_shard_idx_remapping();
     test_validation_rejects_malformed_without_corruption();
     test_concurrent_readonly_dispatch();
+    test_hash_index_large_sorted_and_unsorted_merge();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "test_shard_dispatch: %d failure(s)\n", g_failures);

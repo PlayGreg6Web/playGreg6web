@@ -1677,6 +1677,174 @@ void test_registry_reset_cleanup() {
     CHECK(com::bridge_stats().live_objects == 0);
 }
 
+struct IMulti0 { virtual int32_t Id0() = 0; };
+struct IMulti1 { virtual int32_t Id1() = 0; };
+struct IMulti2 { virtual int32_t Id2() = 0; };
+struct IMulti3 { virtual int32_t Id3() = 0; };
+struct IMulti4 { virtual int32_t Id4() = 0; };
+struct IMulti5 { virtual int32_t Id5() = 0; };
+
+inline constexpr com::MethodDesc kM0[] = {com::Methods<IMulti0>::method<&IMulti0::Id0>("Id0")};
+inline constexpr com::MethodDesc kM1[] = {com::Methods<IMulti1>::method<&IMulti1::Id1>("Id1")};
+inline constexpr com::MethodDesc kM2[] = {com::Methods<IMulti2>::method<&IMulti2::Id2>("Id2")};
+inline constexpr com::MethodDesc kM3[] = {com::Methods<IMulti3>::method<&IMulti3::Id3>("Id3")};
+inline constexpr com::MethodDesc kM4[] = {com::Methods<IMulti4>::method<&IMulti4::Id4>("Id4")};
+inline constexpr com::MethodDesc kM5[] = {com::Methods<IMulti5>::method<&IMulti5::Id5>("Id5")};
+
+inline constexpr auto kIM0 = com::declare_interface<IMulti0>("IM0", com::make_guid("11111111-0000-0000-0000-000000000000"), kM0);
+inline constexpr auto kIM1 = com::declare_interface<IMulti1>("IM1", com::make_guid("11111111-0000-0000-0000-000000000001"), kM1);
+inline constexpr auto kIM2 = com::declare_interface<IMulti2>("IM2", com::make_guid("11111111-0000-0000-0000-000000000002"), kM2);
+inline constexpr auto kIM3 = com::declare_interface<IMulti3>("IM3", com::make_guid("11111111-0000-0000-0000-000000000003"), kM3);
+inline constexpr auto kIM4 = com::declare_interface<IMulti4>("IM4", com::make_guid("11111111-0000-0000-0000-000000000004"), kM4);
+inline constexpr auto kIM5 = com::declare_interface<IMulti5>("IM5", com::make_guid("11111111-0000-0000-0000-000000000005"), kM5);
+
+class MultiSix : public com::ComObject,
+                 public IMulti0,
+                 public IMulti1,
+                 public IMulti2,
+                 public IMulti3,
+                 public IMulti4,
+                 public IMulti5 {
+public:
+    static constexpr const char* kComClassName = "MultiSix";
+    int32_t Id0() override { return 10; }
+    int32_t Id1() override { return 11; }
+    int32_t Id2() override { return 12; }
+    int32_t Id3() override { return 13; }
+    int32_t Id4() override { return 14; }
+    int32_t Id5() override { return 15; }
+};
+
+void test_perf_inline_slots_slab_trampolines_and_bulk_helpers() {
+    Fixture fx;
+
+    // 1. ComObject with 6 interfaces (exceeds kInlineSlots == 4 -> exercises extra_slots_ overflow,
+    //    batched vtable write, QueryInterface across inline + overflow slots, and batched destroy poison).
+    {
+        auto m = com::create_object<MultiSix>(com::implements(kIM0, kIM1, kIM2, kIM3, kIM4, kIM5));
+        CHECK(m && m->interface_count() == 6);
+        CHECK(as_hr(fx.vcall(m->interface_pointer(kIM0), 3)) == 10);
+        CHECK(as_hr(fx.vcall(m->interface_pointer(kIM3), 3)) == 13);
+        CHECK(as_hr(fx.vcall(m->interface_pointer(kIM4), 3)) == 14);
+        CHECK(as_hr(fx.vcall(m->interface_pointer(kIM5), 3)) == 15);
+        uint64_t qi_out = 0;
+        CHECK(m->query_interface(kIM5.info.iid, &qi_out) == com::S_OK_HR &&
+              qi_out == m->interface_pointer(kIM5));
+        m->release();
+        const uint64_t base = m->guest_base();
+        m.reset();
+        // Verify all 6 vtable pointers were poisoned identically on destroy.
+        const uint64_t p0 = load64(base);
+        for (size_t i = 1; i < 6; ++i) {
+            CHECK(load64(base + 8 * i) == p0);
+        }
+    }
+
+    // 2. guest_alloc/guest_free zero-fill reuse across small bins (16, 512), medium (>4096 chunk), and large (>64 KiB).
+    for (uint64_t sz : {uint64_t{16}, uint64_t{256}, uint64_t{512}, uint64_t{6000}}) {
+        const uint64_t p1 = com::guest_alloc(sz);
+        CHECK(p1 != 0);
+        std::vector<uint8_t> dirty(static_cast<size_t>(sz), 0xA5);
+        CHECK(com::write_guest(p1, dirty.data(), dirty.size()));
+        com::guest_free(p1);
+        const uint64_t p2 = com::guest_alloc(sz);
+        CHECK(p2 == p1);  // reused from free list
+        std::vector<uint8_t> check(static_cast<size_t>(sz), 0xFF);
+        CHECK(com::read_guest(p2, check.data(), check.size()));
+        bool all_zero = true;
+        for (uint8_t b : check) {
+            if (b != 0) all_zero = false;
+        }
+        CHECK(all_zero);
+        com::guest_free(p2);
+    }
+
+    // 3. read_guest_many direct-arena fast path vs mixed-null-addr slow path.
+    {
+        const uint64_t b1 = com::guest_alloc(32);
+        const uint64_t b2 = com::guest_alloc(32);
+        const uint64_t v1 = 0x1122334455667788ULL;
+        const uint64_t v2 = 0x99AABBCCDDEEFF00ULL;
+        CHECK(com::write_guest(b1, v1) && com::write_guest(b2, v2));
+        uint64_t o1 = 0, o2 = 0;
+        VirtualMemoryArena::ReadRequest direct[2] = {{b1, &o1, 8, false}, {b2, &o2, 8, false}};
+        com::read_guest_many(direct, 2);
+        CHECK(direct[0].ok && direct[1].ok && o1 == v1 && o2 == v2);
+
+        o1 = 0;
+        o2 = 0;
+        VirtualMemoryArena::ReadRequest mixed[3] = {{b1, &o1, 8, false}, {0, &o2, 8, true}, {b2, &o2, 8, false}};
+        com::read_guest_many(mixed, 3);
+        CHECK(mixed[0].ok && !mixed[1].ok && mixed[2].ok && o1 == v1 && o2 == v2);
+        com::guest_free(b1);
+        com::guest_free(b2);
+    }
+
+    // 4. Trampoline slab pool spanning >256 live entries (multiple slabs), reuse, and bad pointer rejection.
+    {
+        cbk::reset_callbacks();
+        std::vector<cbk::Trampoline*> live;
+        constexpr size_t kSlabCross = 320;
+        live.reserve(kSlabCross);
+        for (size_t i = 0; i < kSlabCross; ++i) {
+            live.push_back(cbk::create_trampoline(0x1000 + i, i, 0));
+        }
+        CHECK(cbk::live_trampolines() == kSlabCross);
+        // Misaligned interior pointer is rejected cleanly without modifying live count.
+        auto* misaligned = reinterpret_cast<cbk::Trampoline*>(reinterpret_cast<uintptr_t>(live[0]) + 1);
+        cbk::destroy_trampoline(misaligned);
+        CHECK(cbk::live_trampolines() == kSlabCross);
+        // Destroy all and double-destroy first.
+        for (cbk::Trampoline* t : live) {
+            cbk::destroy_trampoline(t);
+        }
+        cbk::destroy_trampoline(live[0]);
+        CHECK(cbk::live_trampolines() == 0);
+        // Reallocate reuses freed slots cleanly.
+        cbk::Trampoline* reused = cbk::create_trampoline(0x2000, 42, 0);
+        CHECK(reused != nullptr && cbk::live_trampolines() == 1);
+        cbk::destroy_trampoline(reused);
+        CHECK(cbk::live_trampolines() == 0);
+    }
+
+    // 5. qsort inline stack path (count = 16) and heap fallback path (count = 96).
+    {
+        const uint64_t qsort_va = register_host_callable(&pg6_gthunk_qsort, "qsort");
+        for (size_t count : {size_t{16}, size_t{96}}) {
+            const uint64_t arr = com::guest_alloc(count * sizeof(int32_t));
+            std::vector<int32_t> vals(count);
+            for (size_t i = 0; i < count; ++i) {
+                vals[i] = static_cast<int32_t>((count - i) * 3 - 50);
+            }
+            CHECK(com::write_guest(arr, vals.data(), vals.size() * sizeof(int32_t)));
+            fx.dcall(qsort_va, {I(arr), I(count), I(sizeof(int32_t)), I(kGuestCompare)});
+            std::vector<int32_t> out(count, 0);
+            CHECK(com::read_guest(arr, out.data(), out.size() * sizeof(int32_t)));
+            for (size_t i = 1; i < count; ++i) {
+                CHECK(out[i - 1] <= out[i]);
+            }
+            com::guest_free(arr);
+        }
+    }
+
+    // 6. GetProcAddress chunked read right at a 4 KiB page boundary (next page uncommitted).
+    {
+        namespace win32 = playgta6::os::win32;
+        const uint64_t region = fx.arena.reserve(0, 2 * playgta6::os::kPageSize, PageProtect::ReadWrite);
+        CHECK(region != 0 && fx.arena.commit(region, playgta6::os::kPageSize, PageProtect::ReadWrite));
+        const char kName[] = "PageEdgeExport";
+        const uint64_t str_va = region + playgta6::os::kPageSize - sizeof(kName);
+        CHECK(com::write_guest(str_va, kName, sizeof(kName)));
+        const uint64_t mod_base = 0x181000000ULL;
+        CHECK(win32::register_guest_module("edge.dll", "D:\\edge.dll", mod_base, 0x10000) == mod_base);
+        CHECK(win32::register_guest_export("edge.dll", kName, 1, mod_base + 0x1234));
+        const uint64_t gpa_va = register_host_callable(&pg6_gthunk_get_proc_address, "GetProcAddress");
+        const uint64_t got = fx.dcall(gpa_va, {I(mod_base), I(str_va)});
+        CHECK(got == mod_base + 0x1234);
+        fx.arena.release(region);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -1701,6 +1869,7 @@ int main() {
     test_registry_backward_shift_collisions();
     test_registry_concurrent_lookups_and_mutations();
     test_registry_reset_cleanup();
+    test_perf_inline_slots_slab_trampolines_and_bulk_helpers();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_com_bridge: %d failure(s)\n", g_failures);
         return 1;

@@ -20,6 +20,16 @@ std::string format_hex(uint64_t value) {
     return std::string(buf);
 }
 
+inline size_t hash_guest_va(uint64_t va, size_t mask) noexcept {
+    uint64_t x = va;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<size_t>(x) & mask;
+}
+
 }  // namespace
 
 bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::string* error) {
@@ -64,6 +74,8 @@ bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::s
     std::vector<Pg6ShardFunctionEntry> incoming;
     incoming.reserve(incoming_count);
 
+    bool already_strictly_sorted = true;
+    uint64_t prev_va = 0;
     for (size_t i = 0; i < incoming_count; ++i) {
         const Pg6ShardFunctionEntry& src = table.entries[i];
         if (src.shard_idx >= table.shard_count) {
@@ -80,6 +92,10 @@ bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::s
                                  std::to_string(src.shard_idx));
             return false;
         }
+        if (i > 0 && src.guest_va <= prev_va) {
+            already_strictly_sorted = false;
+        }
+        prev_va = src.guest_va;
         Pg6ShardFunctionEntry remapped{};
         remapped.guest_va = src.guest_va;
         remapped.shard_idx = static_cast<uint32_t>(base_shard_offset + src.shard_idx);
@@ -87,16 +103,18 @@ bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::s
         incoming.push_back(remapped);
     }
 
-    std::sort(incoming.begin(), incoming.end(),
-              [](const Pg6ShardFunctionEntry& a, const Pg6ShardFunctionEntry& b) {
-                  return a.guest_va < b.guest_va;
-              });
+    if (!already_strictly_sorted) {
+        std::sort(incoming.begin(), incoming.end(),
+                  [](const Pg6ShardFunctionEntry& a, const Pg6ShardFunctionEntry& b) {
+                      return a.guest_va < b.guest_va;
+                  });
 
-    for (size_t i = 1; i < incoming.size(); ++i) {
-        if (incoming[i].guest_va == incoming[i - 1].guest_va) {
-            set_error(error, "duplicate guest_va " + format_hex(incoming[i].guest_va) +
-                                 " within shard dispatch table");
-            return false;
+        for (size_t i = 1; i < incoming.size(); ++i) {
+            if (incoming[i].guest_va == incoming[i - 1].guest_va) {
+                set_error(error, "duplicate guest_va " + format_hex(incoming[i].guest_va) +
+                                     " within shard dispatch table");
+                return false;
+            }
         }
     }
 
@@ -136,6 +154,7 @@ bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::s
 
     shards_.swap(new_shards);
     entries_.swap(merged);
+    rebuild_index();
 
     if (error != nullptr) {
         error->clear();
@@ -143,7 +162,47 @@ bool ShardDispatchRegistry::add_table(const Pg6ShardDispatchTable& table, std::s
     return true;
 }
 
+void ShardDispatchRegistry::rebuild_index() {
+    const size_t n = entries_.size();
+    if (n == 0 || n >= static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        va_index_.clear();
+        va_mask_ = 0;
+        return;
+    }
+    size_t cap = 16;
+    while (cap < n * 2) {
+        cap <<= 1;
+    }
+    va_index_.assign(cap, 0u);
+    va_mask_ = cap - 1;
+    for (size_t i = 0; i < n; ++i) {
+        size_t slot = hash_guest_va(entries_[i].guest_va, va_mask_);
+        while (va_index_[slot] != 0u) {
+            slot = (slot + 1) & va_mask_;
+        }
+        va_index_[slot] = static_cast<uint32_t>(i + 1);
+    }
+}
+
 bool ShardDispatchRegistry::lookup(uint64_t guest_va, ResolvedShardTarget& out) const noexcept {
+    if (!va_index_.empty()) [[likely]] {
+        const size_t mask = va_mask_;
+        size_t slot = hash_guest_va(guest_va, mask);
+        for (;;) {
+            const uint32_t stored = va_index_[slot];
+            if (stored == 0u) {
+                out = ResolvedShardTarget{};
+                return false;
+            }
+            const Pg6ShardFunctionEntry& entry = entries_[stored - 1u];
+            if (entry.guest_va == guest_va) [[likely]] {
+                out.dispatcher = shards_[entry.shard_idx];
+                out.local_idx = entry.local_idx;
+                return true;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
     const auto it = std::lower_bound(
         entries_.begin(), entries_.end(), guest_va,
         [](const Pg6ShardFunctionEntry& entry, uint64_t va) { return entry.guest_va < va; });
@@ -184,6 +243,8 @@ bool ShardDispatchRegistry::nearest_entry(uint64_t guest_va, uint64_t& entry_va)
 void ShardDispatchRegistry::clear() noexcept {
     entries_.clear();
     shards_.clear();
+    va_index_.clear();
+    va_mask_ = 0;
 }
 
 }  // namespace playgta6::guest
