@@ -96,7 +96,13 @@ try {
         Write-Host (Get-BuildInfo "dry-run" "")
         Write-Host "[dry-run] cargo $($cargoArgs -join ' ')"
         Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack"
-        if ($MergeWith.Count -gt 0) { Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $(Join-Path $OutDir 'merged.wgsl.pack') --prefer-first --verify" }
+        $stampFlag = if ($Manifest) { " --manifest-used" } else { "" }
+        Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $pack --repo $repo --emit-interstage$stampFlag"
+        if ($MergeWith.Count -gt 0) {
+            $dryMerged = Join-Path $OutDir "merged.wgsl.pack"
+            Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $dryMerged --prefer-first --verify"
+            Write-Host "[dry-run] python tools/artifact_stamps.py write-shader-stamp --pack $dryMerged --repo $repo --emit-interstage$stampFlag"
+        }
         exit 0
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "started" ""))
@@ -104,11 +110,19 @@ try {
     if ($p.ExitCode -ne 0) { throw "pack_rdna2_reasons failed (exit $($p.ExitCode))" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --unresolved-reasons $reasons --verify-pack $pack
     if ($LASTEXITCODE -ne 0) { throw "stage_reflection_sidecar failed (exit $LASTEXITCODE)" }
+    $stampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $pack, "--repo", $repo, "--emit-interstage")
+    if ($Manifest) { $stampArgs += "--manifest-used" }
+    & python @stampArgs
+    if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     $final = $pack
     if ($MergeWith.Count -gt 0) {
         $final = Join-Path $OutDir "merged.wgsl.pack"
         & python tools/merge_wgsl_packs.py $pack @MergeWith --out $final --prefer-first --verify
         if ($LASTEXITCODE -ne 0) { throw "merge_wgsl_packs failed (exit $LASTEXITCODE)" }
+        $mergedStampArgs = @("tools/artifact_stamps.py", "write-shader-stamp", "--pack", $final, "--repo", $repo, "--emit-interstage")
+        if ($Manifest) { $mergedStampArgs += "--manifest-used" }
+        & python @mergedStampArgs
+        if ($LASTEXITCODE -ne 0) { throw "artifact_stamps write-shader-stamp failed (exit $LASTEXITCODE)" }
     }
     [IO.File]::WriteAllText($buildInfo, (Get-BuildInfo "done" $final))
 } finally { Pop-Location }

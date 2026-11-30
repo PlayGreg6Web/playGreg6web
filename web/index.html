@@ -37,8 +37,19 @@
       }
     }
     #hud[hidden],
-    #scripted-input-badge[hidden] {
+    #scripted-input-badge[hidden],
+    #stale-build-badge[hidden] {
       display: none !important;
+    }
+    #stale-build-badge {
+      flex-shrink: 0;
+      background: rgba(245, 158, 11, 0.24);
+      color: #fbbf24;
+      box-shadow: inset 0 0 0 1px rgba(245, 158, 11, 0.55);
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      cursor: help;
     }
   </style>
 </head>
@@ -62,6 +73,17 @@
           aria-label="Boot mode: Idle"
           title="Idle"
         >Idle</span>
+        <span
+          id="stale-build-badge"
+          class="astryx-badge"
+          data-stale="false"
+          data-state="warn"
+          role="status"
+          aria-live="polite"
+          aria-label="Build artifacts up to date"
+          aria-hidden="true"
+          hidden
+        >STALE BUILD</span>
         <span class="hud-pill-meta" aria-hidden="true">
           <span class="hud-pill-sep">·</span>
           <span id="hud-pill-fps">0 fps</span>
@@ -300,6 +322,7 @@
     const hudEl = document.getElementById('hud');
     const statusDotEl = document.getElementById('hud-status-dot');
     const bootModeBadgeEl = document.getElementById('boot-mode-badge');
+    const staleBuildBadgeEl = document.getElementById('stale-build-badge');
     const sideModuleStatusEl = document.getElementById('side-module-status');
     const scriptedInputBadgeEl = document.getElementById('scripted-input-badge');
     const gpuValidationErrorsEl = document.getElementById('gpu-validation-errors');
@@ -406,6 +429,7 @@
     let hudVisible = true;
     let inSetHudVisible = false;
     let currentScriptedInputPreset = null;
+    let lastServerStaleStatus = null;
 
     function sanitizeScriptedInputPreset(raw) {
       if (typeof raw !== 'string') return null;
@@ -554,6 +578,48 @@
         scriptedInputBadgeEl.title = '';
       }
       return sanitized;
+    }
+
+    function updateStaleBuildDisplay(statusOrWarning) {
+      lastServerStaleStatus = statusOrWarning ?? null;
+      if (activeHudController && typeof activeHudController.setStaleBuildStatus === 'function') {
+        return activeHudController.setStaleBuildStatus(statusOrWarning);
+      }
+      if (!staleBuildBadgeEl) return null;
+      let warning = null;
+      if (typeof statusOrWarning === 'string') {
+        const cleaned = statusOrWarning.trim();
+        if (cleaned.length > 0) warning = cleaned;
+      } else if (statusOrWarning && typeof statusOrWarning === 'object') {
+        const parts = [];
+        if (typeof statusOrWarning.wasmStaleWarning === 'string' && statusOrWarning.wasmStaleWarning.trim()) {
+          parts.push(statusOrWarning.wasmStaleWarning.trim());
+        }
+        if (typeof statusOrWarning.shaderPackStaleWarning === 'string' && statusOrWarning.shaderPackStaleWarning.trim()) {
+          parts.push(statusOrWarning.shaderPackStaleWarning.trim());
+        }
+        if (parts.length > 0) {
+          warning = parts.join('\n');
+        }
+      }
+      if (warning) {
+        staleBuildBadgeEl.hidden = false;
+        staleBuildBadgeEl.setAttribute('aria-hidden', 'false');
+        staleBuildBadgeEl.setAttribute('aria-label', `Stale build: ${warning}`);
+        staleBuildBadgeEl.textContent = 'STALE BUILD';
+        staleBuildBadgeEl.dataset.stale = 'true';
+        staleBuildBadgeEl.dataset.state = 'warn';
+        staleBuildBadgeEl.title = warning;
+      } else {
+        staleBuildBadgeEl.hidden = true;
+        staleBuildBadgeEl.setAttribute('aria-hidden', 'true');
+        staleBuildBadgeEl.setAttribute('aria-label', 'Build artifacts up to date');
+        staleBuildBadgeEl.textContent = 'STALE BUILD';
+        staleBuildBadgeEl.dataset.stale = 'false';
+        staleBuildBadgeEl.dataset.state = 'warn';
+        staleBuildBadgeEl.title = '';
+      }
+      return { stale: Boolean(warning), warning };
     }
 
     function toNonNegativeCount(value) {
@@ -1197,11 +1263,13 @@
             sideModuleUrls: data.sideModuleUrls,
           });
         }
+        updateStaleBuildDisplay(data);
       } catch {
         setValue(srvEls.manifest, 'Offline', 'err');
         setValue(srvEls.bootset, 'Offline', 'err');
         setValue(srvEls.wasm, 'Offline', 'err');
         setValue(srvEls.shaders, 'Offline', 'err');
+        updateStaleBuildDisplay(null);
       }
     }
 
@@ -1241,6 +1309,7 @@
       setVisible: setHudVisible,
       toggleVisible: toggleHudVisible,
       setScriptedInputStatus: updateScriptedInputDisplay,
+      setStaleBuildStatus: updateStaleBuildDisplay,
       updateGpuBootTelemetry: forwardGpuBootTelemetry,
       setBootMode: updateBootModeDisplay,
       updateBootStatus: updateBootStatusDisplay,
@@ -1580,6 +1649,7 @@
         displayElements: {
           hudRootEl: hudEl,
           scriptedInputBadge: scriptedInputBadgeEl,
+          staleBuildBadge: staleBuildBadgeEl,
           bootModeBadge: bootModeBadgeEl,
           sideModuleStatusEl,
           validationCountEl: gpuValidationErrorsEl,
@@ -1588,6 +1658,9 @@
         },
       });
       activeHudController = hudController;
+      if (lastServerStaleStatus !== null) {
+        activeHudController.setStaleBuildStatus(lastServerStaleStatus);
+      }
       syncBootDiagnosticDisplay();
 
       populateInputProfiles(profileSelect, app.inputProfiles);

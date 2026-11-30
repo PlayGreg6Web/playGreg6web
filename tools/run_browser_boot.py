@@ -100,6 +100,7 @@ import stop_message  # noqa: E402
 import clean_build_dirs  # noqa: E402
 import prebuilt_guard  # noqa: E402
 import lift_cache  # noqa: E402
+import artifact_stamps  # noqa: E402
 
 EXE_SUFFIX = ".exe" if sys.platform == "win32" else ""
 SOURCE_SUFFIXES = {".cpp", ".h", ".hpp", ".c", ".cmake", ".txt", ".rs", ".toml"}
@@ -1361,6 +1362,28 @@ def plan_shader_staging(
                 "method": method,
             }
         )
+    interstage_primary = Path(str(shader_pack) + ".interstage.json")
+    if interstage_primary.is_file():
+        entries.append(
+            {
+                "kind": "stage_interstage",
+                "src": str(interstage_primary),
+                "dst": str(target_dir / interstage_primary.name),
+                "name": interstage_primary.name,
+                "method": method,
+            }
+        )
+    stamp_primary = Path(str(shader_pack) + ".stamp.json")
+    if stamp_primary.is_file():
+        entries.append(
+            {
+                "kind": "shader_stamp",
+                "src": str(stamp_primary),
+                "dst": str(target_dir / stamp_primary.name),
+                "name": stamp_primary.name,
+                "method": method,
+            }
+        )
     return entries
 
 
@@ -1373,7 +1396,12 @@ def _prune_stale_staged_shader_packs(stage_dir: Path, keep_names: set[str]) -> N
             if entry.name in keep_names:
                 continue
             lower = entry.name.lower()
-            if lower.endswith((".wgsl.pack", ".wgpk", ".reflect.json")) and entry.is_file():
+            if (
+                lower.endswith(
+                    (".wgsl.pack", ".wgpk", ".reflect.json", ".interstage.json", ".stamp.json")
+                )
+                and entry.is_file()
+            ):
                 try:
                     entry.unlink()
                 except OSError:
@@ -2205,6 +2233,7 @@ def build_server_cmd(
     shaders_dir: Path | None,
     allow_dump_dir: Path | None = None,
     quiet: bool = False,
+    allow_stale: bool = False,
 ) -> list[str]:
     """Build the `server/serve_local.py` launch command."""
     cmd = [
@@ -2229,6 +2258,8 @@ def build_server_cmd(
         cmd += ["--allow-dump-dir", str(allow_dump_dir)]
     if quiet:
         cmd.append("--quiet")
+    if allow_stale:
+        cmd.append("--allow-stale")
     return cmd
 
 
@@ -5433,6 +5464,7 @@ def run_browser_session(
     allow_dump_dir: Path | None = None,
     dump_flush_wait_s: float = DEFAULT_DUMP_FLUSH_WAIT_S,
     quiet_server: bool = False,
+    allow_stale: bool = False,
     user_data_dir: Path | None = None,
     cleanup_user_data_dir: bool = True,
     log_prefix: str = "",
@@ -5594,6 +5626,7 @@ def run_browser_session(
             shaders_dir=shaders_dir,
             allow_dump_dir=effective_dump_dir,
             quiet=bool(quiet_server),
+            allow_stale=bool(allow_stale),
         )
         chrome_cmd = build_chrome_args(
             chrome_path,
@@ -7574,6 +7607,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="pass --quiet to server/serve_local.py to suppress per-request access logs during long captures",
     )
     p.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="pass --allow-stale to server/serve_local.py so stale Wasm/shader packs warn instead of blocking",
+    )
+    p.add_argument(
         "--warm-boot-check",
         action="store_true",
         help=(
@@ -7856,6 +7894,7 @@ def _run(
             shaders_dir=effective_shaders_dir,
             allow_dump_dir=dump_dir,
             quiet=quiet_server,
+            allow_stale=bool(args.trust_build or args.allow_stale),
         )
         boot_options_staging_preview: dict[str, Any] | None = None
         if resolved_boot_options is not None:
@@ -8006,6 +8045,15 @@ def _run(
                 "(build Wasm64 runtime or pass --smoke)"
             )
 
+        if (
+            not args.smoke
+            and not args.trust_build
+            and plan.has("guest_wasm")
+            and (out_dir / "runtime.wasm").is_file()
+            and prebuilt_guard.containing_prebuilt(out_dir) is None
+        ):
+            artifact_stamps.write_wasm_stamp(out_dir, repo_root=repo)
+
         if args.build_only:
             if prebuilt_guard.containing_prebuilt(build_dir) is None:
                 clean_build_dirs.write_marker(build_dir, "run_browser_boot.py", repo)
@@ -8064,6 +8112,8 @@ def _run(
 
         if args.web_dir:
             cold_kwargs["web_dir"] = web_dir
+        if args.trust_build or args.allow_stale:
+            cold_kwargs["allow_stale"] = True
         session = session_runner(**cold_kwargs)
         if args.smoke:
             _classify_smoke_session(session)
@@ -8134,6 +8184,8 @@ def _run(
             }
             if args.web_dir:
                 warm_kwargs["web_dir"] = web_dir
+            if args.trust_build or args.allow_stale:
+                warm_kwargs["allow_stale"] = True
             warm_session = session_runner(**warm_kwargs)
             if args.smoke:
                 _classify_smoke_session(warm_session)

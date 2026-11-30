@@ -764,6 +764,63 @@ def _load_inspect_game_assets() -> Any | None:
         return None
 
 
+_ARTIFACT_STAMPS_MODULE: Any | None = None
+_ARTIFACT_STAMPS_LOAD_ATTEMPTED = False
+
+
+def _load_artifact_stamps() -> Any | None:
+    """Lazily load tools/artifact_stamps.py for build-stamp staleness checks."""
+    global _ARTIFACT_STAMPS_MODULE, _ARTIFACT_STAMPS_LOAD_ATTEMPTED
+    if _ARTIFACT_STAMPS_LOAD_ATTEMPTED:
+        return _ARTIFACT_STAMPS_MODULE
+    _ARTIFACT_STAMPS_LOAD_ATTEMPTED = True
+    tools_path = Path(__file__).resolve().parent.parent / "tools" / "artifact_stamps.py"
+    if not tools_path.is_file():
+        return None
+    try:
+        spec = importlib.util.spec_from_file_location("_playgta6_artifact_stamps", tools_path)
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        _ARTIFACT_STAMPS_MODULE = module
+        return module
+    except Exception:
+        return None
+
+
+def _resolve_active_shader_pack_path(
+    shaders_root: Path | None,
+    preferred_shader_pack_url: str | None,
+) -> Path | None:
+    if shaders_root is None or not preferred_shader_pack_url:
+        return None
+    prefix = "/shaders/"
+    if not preferred_shader_pack_url.startswith(prefix):
+        return None
+    rel = _normalize_safe_relpath(preferred_shader_pack_url[len(prefix) :])
+    if not rel:
+        return None
+    return safe_resolve(shaders_root, rel)
+
+
+def check_startup_artifact_staleness(
+    repo_root: Path,
+    web_root: Path,
+    shaders_root: Path | None,
+) -> dict[str, Any] | None:
+    """Check repo-local Wasm and real shader pack staleness for startup gating and `/api/status`."""
+    stamps = _load_artifact_stamps()
+    if stamps is None:
+        return None
+    preferred_url = _discover_shader_pack_url(shaders_root)
+    active_pack = _resolve_active_shader_pack_path(shaders_root, preferred_url)
+    try:
+        return stamps.check_repo_artifacts_staleness(repo_root, web_root, active_pack)
+    except Exception:
+        return None
+
+
 def _discover_splash_image_url(game_root: Path | None) -> str | None:
     """Return `/game/<rel>` when ShellVisuals.SplashScreenImage exists inside game_root."""
     if game_root is None:
@@ -1015,7 +1072,9 @@ def build_status_payload(
     game_root: Path | None = None,
     shaders_root: Path | None = None,
     boot_root: Path | None = None,
-) -> dict[str, bool | int | str | list[str] | None]:
+    allow_stale: bool = False,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
     """Build sanitized readiness metadata with zero host filesystem paths."""
     data_configured = data_root.is_dir()
     has_manifest = data_configured and (data_root / "data-manifest.json").is_file()
@@ -1042,12 +1101,23 @@ def build_status_payload(
 
     effective_shaders = shaders_root if shaders_root is not None else (data_root / "shaders")
     preferred_shader_pack_url = _discover_shader_pack_url(effective_shaders)
-    interstage_stage_count, shader_pack_stale_warning = inspect_shader_pack_interstage_health(
+    interstage_stage_count, interstage_stale_warning = inspect_shader_pack_interstage_health(
         effective_shaders,
         preferred_shader_pack_url,
     )
 
-    return {
+    effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parent.parent
+    staleness = check_startup_artifact_staleness(effective_repo, web_root, effective_shaders)
+    wasm_stale_warning: str | None = (
+        staleness.get("wasmStaleWarning") if isinstance(staleness, dict) else None
+    )
+    stamp_shader_warning: str | None = (
+        staleness.get("shaderPackStaleWarning") if isinstance(staleness, dict) else None
+    )
+    shader_warnings = [w for w in (interstage_stale_warning, stamp_shader_warning) if w]
+    shader_pack_stale_warning: str | None = " ".join(shader_warnings) if shader_warnings else None
+
+    payload: dict[str, Any] = {
         "ok": True,
         "coopCoep": True,
         "dataDirConfigured": data_configured,
@@ -1067,6 +1137,11 @@ def build_status_payload(
         "programManifestUrl": _discover_program_manifest_url(boot_root),
         "gameBase": "/game/" if (game_root is not None and game_root.is_dir()) else None,
     }
+    if allow_stale or (isinstance(staleness, dict) and staleness.get("checked")):
+        payload["wasmStaleWarning"] = wasm_stale_warning
+        payload["allowStale"] = bool(allow_stale)
+        payload["artifactStaleness"] = staleness
+    return payload
 
 
 class PlayGta6Handler(BaseHTTPRequestHandler):
@@ -1089,6 +1164,8 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         stream_chunk_bytes: int | None = None,
         range_stream_chunk_bytes: int | None = None,
         quiet: bool = False,
+        allow_stale: bool = False,
+        repo_root: Path | None = None,
         _resolved_roots: dict[str, Path | None] | None = None,
         **kwargs,
     ):
@@ -1104,6 +1181,8 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
         self._stream_chunk_bytes = stream_chunk_bytes
         self._range_stream_chunk_bytes = range_stream_chunk_bytes
         self.quiet = bool(quiet)
+        self.allow_stale = bool(allow_stale)
+        self.repo_root = repo_root
         if _resolved_roots is not None:
             self._web_root_resolved = _resolved_roots.get("web")
             self._data_root_resolved = _resolved_roots.get("data")
@@ -1836,6 +1915,8 @@ class PlayGta6Handler(BaseHTTPRequestHandler):
             game_root=self.game_root,
             shaders_root=self.shaders_root,
             boot_root=self.boot_root,
+            allow_stale=getattr(self, "allow_stale", False),
+            repo_root=getattr(self, "repo_root", None),
         )
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         self.send_response(HTTPStatus.OK)
@@ -2755,6 +2836,8 @@ def create_server(
     max_total_open_fds: int | None = DEFAULT_MAX_TOTAL_OPEN_FDS,
     resolved_path_cache_size: int = DEFAULT_RESOLVED_PATH_CACHE_SIZE,
     quiet: bool = False,
+    allow_stale: bool = False,
+    repo_root: Path | None = None,
 ) -> QuietThreadingHTTPServer:
     if max_dump_file_bytes < 0:
         raise ValueError("max_dump_file_bytes must be >= 0")
@@ -2791,6 +2874,8 @@ def create_server(
         stream_chunk_bytes=stream_chunk_bytes,
         range_stream_chunk_bytes=range_stream_chunk_bytes,
         quiet=quiet,
+        allow_stale=allow_stale,
+        repo_root=repo_root,
         _resolved_roots=resolved_roots,
     )
     return QuietThreadingHTTPServer(
@@ -2900,6 +2985,14 @@ def main() -> None:
         action="store_true",
         help="Suppress per-request HTTP access logs on stderr.",
     )
+    parser.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help=(
+            "Allow starting the server even when repo-local web/dist/runtime.wasm or a real "
+            "shader pack is stale or unstamped (intended ONLY for pure web/ UI iteration)."
+        ),
+    )
     args = parser.parse_args()
 
     if args.max_dump_file_bytes < 0:
@@ -2917,6 +3010,29 @@ def main() -> None:
     if dump_root is not None:
         dump_root.mkdir(parents=True, exist_ok=True)
 
+    staleness = check_startup_artifact_staleness(repo_root, args.web, shaders_root)
+    if isinstance(staleness, dict) and staleness.get("hasStale"):
+        stamps_mod = _load_artifact_stamps()
+        if not args.allow_stale:
+            if stamps_mod is not None and hasattr(stamps_mod, "format_staleness_error"):
+                print(stamps_mod.format_staleness_error(staleness), file=sys.stderr)
+            else:
+                stages_str = ", ".join(staleness.get("staleStages") or [])
+                print(
+                    f"[stale-artifacts] Refusing to start with stale/unstamped stages ({stages_str}). "
+                    "Rebuild with .\\tools\\play_local.ps1 / .\\tools\\build_shader_pack.ps1 "
+                    "or pass --allow-stale for pure web/ UI iteration.",
+                    file=sys.stderr,
+                )
+            sys.exit(2)
+        else:
+            stages_str = ", ".join(staleness.get("staleStages") or [])
+            print(
+                f"[stale-artifacts] WARNING: starting with --allow-stale despite stale/unstamped "
+                f"stages: {stages_str}",
+                file=sys.stderr,
+            )
+
     httpd = create_server(
         args.host,
         args.port,
@@ -2930,6 +3046,8 @@ def main() -> None:
         range_stream_chunk_bytes=args.range_chunk_bytes,
         max_concurrent_fds_per_file=args.max_concurrent_fds,
         quiet=args.quiet,
+        allow_stale=args.allow_stale,
+        repo_root=repo_root,
     )
     dump_summary = (
         f", /__pg6_dump={dump_root} (max={args.max_dump_file_bytes}B)"

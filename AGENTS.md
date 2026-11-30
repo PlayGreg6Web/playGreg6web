@@ -47,6 +47,11 @@ Multiple humans and AI agents work on this repository in parallel across tracks 
 - **Coordinate cross-track contracts:** When a fix spans tracks (e.g. `shaders/` reflection ↔ `runtime/gpu/` binding, or `runtime/` ↔ `web/`), propose the minimal JSON/ABI shape on the tracking issue before making breaking changes.
 - **Always stay sanitized:** In all GitHub issues, comments, and PRs, share only counts, hashes, instruction mnemonics, ABI/register offsets, and error summaries — **never** paste copyrighted game files, binary dumps, generated game shaders/IR, or local host paths.
 
+## Running the Local Server & Artifact Freshness
+- **Normal checked play/testing:** launch via `.\tools\play_local.ps1` (also invoked by `server/Launch-Local.cmd`). It rebuilds stale `runtime/` / `recomp/` Wasm outputs (`web/dist/build-stamp.json`), auto-repacks stale or unstamped shader packs via `.\tools\build_shader_pack.ps1` when a pipeline dump is available (`-PipelineDump`, `PLAYGTA6_PIPELINE_DUMP`, or `work/pipeline_dump_*`), and starts `server/serve_local.py` with fresh-stamp enforcement enabled.
+- **Prebuilt workflow:** refresh with `.\tools\update_prebuilt.ps1 -Web`, then launch with `.\tools\play_local.ps1 -Prebuilt`.
+- **Bypassing staleness checks (pure `web/` UI iteration only):** editing only `web/`, `server/`, `docs/`, or `tests/` does not invalidate `runtime`/`recomp`/`shaders` git-tree stamps, so `serve_local.py` starts immediately when stamps are fresh. Pass `python server/serve_local.py --allow-stale` (or `.\tools\play_local.ps1 -SkipShaderRepack` / `-AllowStale`) **only** when intentionally testing pure `web/` UI changes against older or unstamped `.wasm`/shader artifacts; the browser HUD displays an amber `STALE BUILD` badge whenever `/api/status` reports stale artifacts.
+
 ## Folder Responsibilities
 - `web/` — Browser frontend (`index.html`, `loader.js`), dedicated workers (`web/workers/`), and input bridge (`web/input/`). Keep the main thread non-blocking; require Cross-Origin Isolation (`COOP`/`COEP`) for `SharedArrayBuffer`.
 - `recomp/` — **Rust** static `x86-64 -> LLVM IR -> Wasm64` recompilation pipeline.

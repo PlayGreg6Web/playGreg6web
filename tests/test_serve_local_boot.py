@@ -1227,6 +1227,135 @@ class TestServeLocalShaderPackDiscovery(unittest.TestCase):
                 "/shaders/fallback.wgsl.pack",
             )
 
+    def test_launch_local_cmd_routes_through_play_local_ps1(self) -> None:
+        cmd_path = REPO_ROOT / "server" / "Launch-Local.cmd"
+        text = cmd_path.read_text(encoding="utf-8")
+        self.assertIn(r"..\tools\play_local.ps1", text)
+        self.assertIn("-ExecutionPolicy Bypass", text)
+        self.assertNotIn("serve_local.py", text)
+
+    def test_serve_local_staleness_gate_and_status_warnings(self) -> None:
+        import shutil
+        import subprocess
+
+        sys.path.insert(0, str(REPO_ROOT / "tools"))
+        import artifact_stamps
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / "repo"
+            repo.mkdir()
+            for args in (
+                ("init", "-q"),
+                ("config", "user.email", "test@example.com"),
+                ("config", "user.name", "Test"),
+            ):
+                subprocess.run(["git", "-C", str(repo), *args], check=True)
+            for rel, content in (
+                ("runtime/core.cpp", "int a = 1;\n"),
+                ("recomp/lib.rs", "fn a() {}\n"),
+                ("shaders/lib.rs", "fn s() {}\n"),
+                ("web/index.html", "<h1>ok</h1>\n"),
+            ):
+                p = repo / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(content, encoding="utf-8")
+            (repo / "server").mkdir(exist_ok=True)
+            (repo / "tools").mkdir(exist_ok=True)
+            shutil.copy2(REPO_ROOT / "server" / "serve_local.py", repo / "server" / "serve_local.py")
+            shutil.copy2(
+                REPO_ROOT / "server" / "range_stream_cache.py",
+                repo / "server" / "range_stream_cache.py",
+            )
+            shutil.copy2(
+                REPO_ROOT / "tools" / "artifact_stamps.py", repo / "tools" / "artifact_stamps.py"
+            )
+            subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+            subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+            dist = repo / "web" / "dist"
+            dist.mkdir(parents=True)
+            (dist / "runtime.wasm").write_bytes(b"\x00asm\x01\x00\x00\x00")
+            shaders = repo / "local-data" / "shaders"
+            shaders.mkdir(parents=True)
+            pack = shaders / "splash.wgsl.pack"
+            pack.write_bytes(b"WGPK" + b"\x00" * (1024 * 1024 + 32))
+
+            # 1. Without stamps and without --allow-stale, serve_local.py exits non-zero.
+            blocked = subprocess.run(
+                [
+                    sys.executable,
+                    str(repo / "server" / "serve_local.py"),
+                    "--port",
+                    "0",
+                    "--web",
+                    str(repo / "web"),
+                    "--data",
+                    str(repo / "local-data"),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn("stale", blocked.stderr.lower())
+            self.assertIn("--allow-stale", blocked.stderr)
+            self.assertIn(r".\tools\play_local.ps1", blocked.stderr)
+            self.assertIn(r".\tools\build_shader_pack.ps1", blocked.stderr)
+
+            # 2. build_status_payload exposes wasmStaleWarning, upgraded shaderPackStaleWarning,
+            #    allowStale, and artifactStaleness with zero host path leaks.
+            payload_stale = serve_local.build_status_payload(
+                repo / "web",
+                repo / "local-data",
+                shaders_root=shaders,
+                allow_stale=True,
+                repo_root=repo,
+            )
+            self.assertTrue(payload_stale["allowStale"])
+            self.assertIsNotNone(payload_stale["wasmStaleWarning"])
+            self.assertIsNotNone(payload_stale["shaderPackStaleWarning"])
+            self.assertTrue(payload_stale["artifactStaleness"]["hasStale"])
+            raw_payload = json.dumps(payload_stale)
+            self.assertNotIn(str(repo), raw_payload)
+            self.assertNotIn(str(tmp), raw_payload)
+            self.assertNotRegex(raw_payload, r"[A-Za-z]:\\")
+
+            # 3. Existing interstageStages == 0 warning is preserved alongside shaders/ stamp warning.
+            stale_stages = {
+                f"0x{i:016x}": {"stage": "vertex", "bindings": []} for i in range(2500)
+            }
+            Path(f"{pack}.reflect.json").write_text(
+                json.dumps({"schema": "playgta6-stage-reflection", "version": 3, "stages": stale_stages}),
+                encoding="utf-8",
+            )
+            payload_both = serve_local.build_status_payload(
+                repo / "web",
+                repo / "local-data",
+                shaders_root=shaders,
+                allow_stale=True,
+                repo_root=repo,
+            )
+            self.assertEqual(payload_both["shaderPackInterstageStages"], 0)
+            self.assertIn("0 FSSM", payload_both["shaderPackStaleWarning"])
+            self.assertIn("build_shader_pack.ps1", payload_both["shaderPackStaleWarning"])
+
+            # 4. Stamping both wasm & shader pack clears stamp warnings cleanly (even after web/ edits).
+            artifact_stamps.write_wasm_stamp(dist, repo_root=repo)
+            artifact_stamps.write_shader_pack_stamp(pack, repo_root=repo, manifest_used=True)
+            (repo / "web" / "index.html").write_text("<h1>ui tweak</h1>\n", encoding="utf-8")
+            Path(f"{pack}.reflect.json").unlink()
+            payload_fresh = serve_local.build_status_payload(
+                repo / "web",
+                repo / "local-data",
+                shaders_root=shaders,
+                allow_stale=False,
+                repo_root=repo,
+            )
+            self.assertFalse(payload_fresh["allowStale"])
+            self.assertIsNone(payload_fresh["wasmStaleWarning"])
+            self.assertIsNone(payload_fresh["shaderPackStaleWarning"])
+            self.assertFalse(payload_fresh["artifactStaleness"]["hasStale"])
+
 
 if __name__ == "__main__":
     unittest.main()

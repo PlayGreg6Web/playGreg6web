@@ -573,8 +573,11 @@ export class HudController {
       scriptedInputBadge = null,
       scriptedInputBadgeEl = null,
       scriptedInputStatusEl = null,
+      staleBuildBadge = null,
+      staleBuildBadgeEl = null,
       visible = true,
       scriptedInputPreset = null,
+      staleBuildWarning = null,
       gpuAdapter = null,
       frameBudget = null,
       memory = null,
@@ -644,6 +647,15 @@ export class HudController {
         ? scriptedInputStatusEl
         : null) ||
       null;
+    this._staleBuildBadgeEl =
+      (staleBuildBadge && typeof staleBuildBadge === 'object' ? staleBuildBadge : null) ||
+      (staleBuildBadgeEl && typeof staleBuildBadgeEl === 'object' ? staleBuildBadgeEl : null) ||
+      null;
+    this._staleBuildWarning = null;
+    this._staleBuildWarnings = Object.freeze({
+      wasmStaleWarning: null,
+      shaderPackStaleWarning: null,
+    });
     this._visible = visible !== undefined ? Boolean(visible) : true;
     this._scriptedInputPreset = sanitizeScriptedInputPreset(scriptedInputPreset);
     this._toggleKeyBinding = null;
@@ -789,6 +801,12 @@ export class HudController {
       if (this._scriptedInputBadgeEl) {
         this._renderScriptedInputBadge();
       }
+      if (this._staleBuildBadgeEl) {
+        this._renderStaleBuildBadge();
+      }
+    }
+    if (staleBuildWarning !== null && staleBuildWarning !== undefined) {
+      this.setStaleBuildStatus(staleBuildWarning);
     }
     if (enableToggleShortcut === true) {
       const resolvedShortcutTarget =
@@ -3463,6 +3481,12 @@ export class HudController {
         this._displayElements[key] = el;
       }
     }
+    for (const key of ['staleBuildBadge', 'staleBuildBadgeEl']) {
+      const el = map[key];
+      if (el !== undefined && el !== null && typeof el === 'object') {
+        this._displayElements[key] = el;
+      }
+    }
 
     this._renderBootDiagnostics({
       updateHudStatus: false,
@@ -4728,6 +4752,7 @@ export class HudController {
 
     this._renderVisibility();
     this._renderScriptedInputBadge();
+    this._renderStaleBuildBadge();
 
     if (
       opts.updateHudStatus === true &&
@@ -4756,6 +4781,97 @@ export class HudController {
       this._scriptedInputBadgeEl ||
       null
     );
+  }
+
+  _getStaleBuildBadgeElement() {
+    const els = this._displayElements;
+    return els.staleBuildBadge || els.staleBuildBadgeEl || this._staleBuildBadgeEl || null;
+  }
+
+  _renderStaleBuildBadge() {
+    const badgeEl = this._getStaleBuildBadgeElement();
+    if (!badgeEl) {
+      return;
+    }
+    const domStats = this._domWriteStats;
+    const warning = this._staleBuildWarning;
+    if (warning) {
+      safeSetHidden(badgeEl, false, domStats);
+      safeSetAttribute(badgeEl, 'aria-hidden', 'false', domStats);
+      safeSetAttribute(badgeEl, 'aria-label', `Stale build: ${warning}`, domStats);
+      safeSetText(badgeEl, 'STALE BUILD', domStats);
+      safeSetDataset(badgeEl, 'stale', 'true', domStats);
+      safeSetDataset(badgeEl, 'state', 'warn', domStats);
+      safeSetTitle(badgeEl, warning, domStats);
+    } else {
+      safeSetHidden(badgeEl, true, domStats);
+      safeSetAttribute(badgeEl, 'aria-hidden', 'true', domStats);
+      safeSetAttribute(badgeEl, 'aria-label', 'Build artifacts up to date', domStats);
+      safeSetText(badgeEl, 'STALE BUILD', domStats);
+      safeSetDataset(badgeEl, 'stale', 'false', domStats);
+      safeSetDataset(badgeEl, 'state', 'warn', domStats);
+      safeSetTitle(badgeEl, '', domStats);
+    }
+  }
+
+  /**
+   * Updates the amber `STALE BUILD` HUD pill badge from `/api/status` staleness warnings
+   * (`wasmStaleWarning`, `shaderPackStaleWarning`) or an explicit warning string.
+   *
+   * @param {object|string|null|undefined} statusOrWarning
+   * @returns {{ stale: boolean, warning: string|null, wasmStaleWarning: string|null, shaderPackStaleWarning: string|null }}
+   */
+  setStaleBuildStatus(statusOrWarning) {
+    let wasmWarn = null;
+    let shaderWarn = null;
+    let combined = null;
+
+    if (typeof statusOrWarning === 'string') {
+      const cleaned = statusOrWarning.trim();
+      if (cleaned.length > 0) {
+        combined = cleaned;
+      }
+    } else if (statusOrWarning && typeof statusOrWarning === 'object') {
+      if (typeof statusOrWarning.wasmStaleWarning === 'string') {
+        const cleaned = statusOrWarning.wasmStaleWarning.trim();
+        if (cleaned.length > 0) wasmWarn = cleaned;
+      }
+      if (typeof statusOrWarning.shaderPackStaleWarning === 'string') {
+        const cleaned = statusOrWarning.shaderPackStaleWarning.trim();
+        if (cleaned.length > 0) shaderWarn = cleaned;
+      }
+      const parts = [];
+      if (wasmWarn) parts.push(wasmWarn);
+      if (shaderWarn) parts.push(shaderWarn);
+      if (parts.length > 0) {
+        combined = parts.join('\n');
+      } else if (typeof statusOrWarning.warning === 'string') {
+        const cleaned = statusOrWarning.warning.trim();
+        if (cleaned.length > 0) combined = cleaned;
+      }
+    }
+
+    this._staleBuildWarning = combined;
+    this._staleBuildWarnings = Object.freeze({
+      wasmStaleWarning: wasmWarn,
+      shaderPackStaleWarning: shaderWarn,
+    });
+    this._renderStaleBuildBadge();
+    return this.getStaleBuildStatus();
+  }
+
+  /**
+   * Returns current stale-build HUD badge state.
+   *
+   * @returns {{ stale: boolean, warning: string|null, wasmStaleWarning: string|null, shaderPackStaleWarning: string|null }}
+   */
+  getStaleBuildStatus() {
+    return {
+      stale: Boolean(this._staleBuildWarning),
+      warning: this._staleBuildWarning,
+      wasmStaleWarning: this._staleBuildWarnings.wasmStaleWarning,
+      shaderPackStaleWarning: this._staleBuildWarnings.shaderPackStaleWarning,
+    };
   }
 
   _renderVisibility() {
@@ -5467,6 +5583,7 @@ export class HudController {
     this._fpsSamples.length = 0;
     this._hudRootEl = null;
     this._scriptedInputBadgeEl = null;
+    this._staleBuildBadgeEl = null;
     this._renderDirty = false;
     this._hiddenRenderDeferred = false;
     this._diagnosticsRenderDeferred = false;

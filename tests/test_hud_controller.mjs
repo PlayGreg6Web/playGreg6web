@@ -4577,3 +4577,60 @@ test('W289: mounts concise Astryx Diagnostics section inside collapsible diagnos
   controller.destroy();
   assert.equal(collapsibleContent.children.length, 0);
 });
+
+test('HudController renders amber STALE BUILD pill badge with exact warning tooltip from /api/status', () => {
+  const attrs = new Map();
+  const staleBadge = {
+    textContent: 'STALE BUILD',
+    title: '',
+    hidden: true,
+    dataset: { stale: 'false', state: 'warn' },
+    setAttribute(name, value) {
+      attrs.set(name, String(value));
+    },
+    getAttribute(name) {
+      return attrs.has(name) ? attrs.get(name) : null;
+    },
+  };
+
+  const controller = new HudController({
+    displayElements: {
+      staleBuildBadge: staleBadge,
+    },
+  });
+
+  // Hidden by default when fresh.
+  assert.equal(staleBadge.hidden, true);
+  assert.equal(staleBadge.dataset.stale, 'false');
+  assert.equal(controller.getStaleBuildStatus().stale, false);
+
+  // Reports wasmStaleWarning -> visible amber STALE BUILD pill with exact tooltip.
+  const wasmWarn = 'Stale or unstamped Wasm build (runtime (2 commits behind)). Rebuild with .\\tools\\play_local.ps1.';
+  const s1 = controller.setStaleBuildStatus({ wasmStaleWarning: wasmWarn, shaderPackStaleWarning: null });
+  assert.equal(s1.stale, true);
+  assert.equal(s1.warning, wasmWarn);
+  assert.equal(staleBadge.hidden, false);
+  assert.equal(staleBadge.textContent, 'STALE BUILD');
+  assert.equal(staleBadge.dataset.stale, 'true');
+  assert.equal(staleBadge.dataset.state, 'warn');
+  assert.equal(staleBadge.title, wasmWarn);
+  assert.equal(staleBadge.getAttribute('aria-hidden'), 'false');
+
+  // Reports both wasmStaleWarning and shaderPackStaleWarning -> combines both in tooltip.
+  const shaderWarn = "Stale or unstamped shader pack 'splash.wgsl.pack' (shaders (1 commit behind)). Rebuild with .\\tools\\build_shader_pack.ps1.";
+  const s2 = controller.setStaleBuildStatus({ wasmStaleWarning: wasmWarn, shaderPackStaleWarning: shaderWarn });
+  assert.equal(s2.stale, true);
+  assert.equal(s2.warning, `${wasmWarn}\n${shaderWarn}`);
+  assert.equal(staleBadge.title, `${wasmWarn}\n${shaderWarn}`);
+
+  // Clearing warnings hides the badge again.
+  const s3 = controller.setStaleBuildStatus({ wasmStaleWarning: null, shaderPackStaleWarning: null });
+  assert.equal(s3.stale, false);
+  assert.equal(s3.warning, null);
+  assert.equal(staleBadge.hidden, true);
+  assert.equal(staleBadge.dataset.stale, 'false');
+  assert.equal(staleBadge.title, '');
+  assert.equal(staleBadge.getAttribute('aria-hidden'), 'true');
+
+  controller.destroy();
+});

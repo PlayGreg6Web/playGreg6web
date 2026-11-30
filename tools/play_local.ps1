@@ -11,6 +11,8 @@
   -StreamShaders [-StreamPack file]: serve the FULL std pack (WGPK v2 + .reflect.json; -StreamPack, else $env:PLAYGTA6_NATIVE_SHADER_PACK) with HTTP Range and open the page with ?streamShaders=1 (staged by hard link into a separate dir). With -Prebuilt this is the default when that pack exists; -NoStreamShaders forces the staged v1 subset.
   -LowRam / -NoLowRam: force 16 GB low-RAM browser mode ON/OFF (V8 lazy/no-tier-up Wasm flags, bounded pthread pool=4 & build/link jobs, Range-streamed v2 shaders when available, ramProfile=low; 100% lossless). Auto-enabled when host RAM <= 20 GB unless -NoLowRam is passed.
   -SkipShader <hash[]>: each hash becomes its own --skip-shader (appended as ?skipShaders=... to quarantine draws/dispatches). -SafeSkips forwards --safe-skips (?safeSkips=1, known GPU-hang shader 0x1d5ef96dc60f41ea).
+  -PipelineDump <dir>: pipeline dump directory (or $env:PLAYGTA6_PIPELINE_DUMP, else auto-detected work/pipeline_dump_*) used to auto-repack stale/unstamped shader packs via tools/build_shader_pack.ps1 before launch.
+  -SkipShaderRepack / -AllowStale: bypass automatic shader repacking (and pass --allow-stale to run_browser_boot.py -> serve_local.py; the browser HUD displays an amber STALE BUILD badge).
   -Update: if the checkout has no uncommitted tracked changes, switch to main when detached and fast-forward to origin/main (never resets; otherwise prints why and continues). Every start warns when behind origin/main.
   See docs/PLAY_LOCALLY.md. Game files stay outside the repo.
 #>
@@ -23,6 +25,7 @@ param(
     [ValidateSet("none", "start-screen", "menu-flow", "calibration-skip", "intro-watch", "legal-notices", "chrome-menu-flow", "chrome-menu-flow-2", "chrome-menu-flow-4", "chrome-menu-flow-5", "chrome-full-boot", "menu-to-ingame", "chrome-to-ingame")]
     [string]$InputScript = "calibration-skip",
     [string]$ShaderPack = $env:PLAYGTA6_SHADER_PACK,
+    [string]$PipelineDump = $env:PLAYGTA6_PIPELINE_DUMP,
     [string]$Name = "",
     [int]$DurationS = 7200,
     [switch]$NoBuild,
@@ -37,6 +40,8 @@ param(
     [int]$PthreadPoolSize = 0,
     [object[]]$SkipShader = @(),
     [switch]$SafeSkips,
+    [switch]$SkipShaderRepack,
+    [switch]$AllowStale,
     [switch]$Update,
     [switch]$DryRun
 )
@@ -123,6 +128,54 @@ if (-not $ShaderPack -or -not (Test-Path -LiteralPath $ShaderPack)) {
            "then pass -ShaderPack <file> or set PLAYGTA6_SHADER_PACK (work/splash.wgsl.pack is picked up automatically)."
     if ($DryRun) { Write-Warning $msg } else { throw $msg }
 }
+if ($ShaderPack -and (Test-Path -LiteralPath $ShaderPack -PathType Leaf) -and -not $SkipShaderRepack -and -not $AllowStale -and -not $Prebuilt) {
+    $stampJsonRaw = & python (Join-Path $PSScriptRoot "artifact_stamps.py") check-shader-pack --pack $ShaderPack --repo $repo --json
+    $global:LASTEXITCODE = 0
+    $stampCheck = $null
+    if ($stampJsonRaw) {
+        try { $stampCheck = ($stampJsonRaw -join "`n") | ConvertFrom-Json } catch { $stampCheck = $null }
+    }
+    if ($stampCheck -and $stampCheck.stale) {
+        $resolvedDump = ""
+        if ($PipelineDump) {
+            if (-not (Test-Path -LiteralPath $PipelineDump -PathType Container)) {
+                throw "Stale shader pack detected ($($stampCheck.warning)), and -PipelineDump directory was not found: $PipelineDump"
+            }
+            $resolvedDump = [System.IO.Path]::GetFullPath($PipelineDump)
+        } elseif ($stampCheck.autoPipelineDump -and (Test-Path -LiteralPath $stampCheck.autoPipelineDump -PathType Container)) {
+            $resolvedDump = [System.IO.Path]::GetFullPath($stampCheck.autoPipelineDump)
+        } else {
+            throw ("Stale or unstamped shader pack detected: $($stampCheck.warning)`n" +
+                   "Cannot auto-repack because no pipeline dump directory was found (checked -PipelineDump, PLAYGTA6_PIPELINE_DUMP, and work/pipeline_dump_*).`n" +
+                   "Fix: pass -PipelineDump <dir> (or set PLAYGTA6_PIPELINE_DUMP), run .\tools\build_shader_pack.ps1 -Dump <dir>, " +
+                   "or bypass explicitly with -SkipShaderRepack or -AllowStale.")
+        }
+        $shortSha = (& git -C $repo rev-parse --short=8 HEAD 2>$null)
+        if ($shortSha) { $shortSha = ($shortSha | Select-Object -First 1).Trim() } else { $shortSha = "repack" }
+        $repackOutDir = Join-Path $repo "work/shader-packs/$shortSha"
+        $rn = 1
+        while (Test-Path -LiteralPath $repackOutDir) { $rn++; $repackOutDir = Join-Path $repo "work/shader-packs/$shortSha-$rn" }
+        $repackOutDir = [System.IO.Path]::GetFullPath($repackOutDir)
+        $repackedPack = Join-Path $repackOutDir "merged.wgsl.pack"
+        if ($DryRun) {
+            Write-Host "[dry-run] stale shader pack detected ($($stampCheck.warning))"
+            Write-Host "[dry-run] auto-repacking with pipeline dump $resolvedDump -> $repackedPack"
+            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") -Dump $resolvedDump -OutDir $repackOutDir -MergeWith $ShaderPack -DryRun
+            if ($LASTEXITCODE -ne 0) { throw "build_shader_pack.ps1 -DryRun failed (exit $LASTEXITCODE)" }
+            $ShaderPack = $repackedPack
+        } else {
+            Write-Host "[shader-repack] stale shader pack detected ($($stampCheck.warning))"
+            Write-Host "[shader-repack] auto-repacking with pipeline dump $resolvedDump (merging with $ShaderPack) -> $repackedPack"
+            & (Join-Path $PSScriptRoot "build_shader_pack.ps1") -Dump $resolvedDump -OutDir $repackOutDir -MergeWith $ShaderPack
+            if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $repackedPack -PathType Leaf)) {
+                throw "Auto-repack via tools/build_shader_pack.ps1 failed (exit $LASTEXITCODE)."
+            }
+            $ShaderPack = $repackedPack
+        }
+    }
+} elseif ($ShaderPack -and ($SkipShaderRepack -or $AllowStale)) {
+    Write-Host "[shader-repack] skipped ($(if ($AllowStale) { '-AllowStale' } else { '-SkipShaderRepack' })): forwarding --allow-stale to run_browser_boot.py -> serve_local.py"
+}
 if (-not $NoBuild -and -not $TrustBuild -and -not (Get-Command emcc -ErrorAction SilentlyContinue) -and -not $env:EMSDK) {
     & python (Join-Path $PSScriptRoot "emsdk_locator.py")
     if ($LASTEXITCODE -ne 0) {
@@ -181,6 +234,7 @@ if ($Prebuilt) {
 }
 if ($NoBuild) { $argv += "--no-build" }
 if ($TrustBuild) { $argv += "--trust-build" }
+if ($AllowStale -or $SkipShaderRepack) { $argv += "--allow-stale" }
 if ($DryRun) {
     if ($Prebuilt) { Write-Host "[dry-run] run dir: $(Join-Path $RunsDir $Name)" }
     Write-Host "[dry-run] build dir: $BuildDir; run name: $Name; input script: $InputScript; shader pack: $(if ($ShaderPack) { $ShaderPack } else { '(none)' })"

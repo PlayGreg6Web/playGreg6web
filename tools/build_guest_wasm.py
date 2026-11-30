@@ -69,6 +69,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Mapping, Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import artifact_stamps  # noqa: E402
 import emsdk_locator  # noqa: E402
 
 SCHEMA_VERSION = 1
@@ -6740,6 +6741,13 @@ def run_build(
             report.ok = False
             report.errors.extend(report.verify.get("errors") or ["wasm export verification failed"])
             return report
+
+    if output_wasm.is_file() and not report.errors:
+        artifact_stamps.write_wasm_stamp(
+            output_dir,
+            repo_root=repo_root,
+            has_guest_modules=bool(report.side_modules or report.linked_guest_boot or report.sources),
+        )
 
     report.ok = True
     return report
