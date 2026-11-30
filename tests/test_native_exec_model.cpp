@@ -1,6 +1,7 @@
 // Native executor stream model (gpu/native_exec/stream_model.h, replay_frames.h): packet walking,
 // payload decoding and the replay frame split / digest, checked against the browser worker's rules.
 // No GPU involved.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -29,6 +30,7 @@
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/view_alias_model.h"
 #include "gpu/native_exec/m2_model.h"
@@ -1410,6 +1412,99 @@ void test_fit_failure_classes() {
     CHECK(src[1] == FitSource::Empty && src[2] == FitSource::Explicit && src[0] == FitSource::Wgsl);
 }
 
+// Device-loss recovery: the replay's phases, the pipelines queued by recent use, and the recompile account.
+void test_recovery_replay_model() {
+    using namespace playgta6::gpu::native_exec;
+    auto op = [](GpuOpcode o) { return static_cast<uint16_t>(o); };
+    // Everything a pipeline is built from replays before it; v1 bind groups follow the pipelines.
+    CHECK(replay_phase(op(GpuOpcode::CreateBuffer)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateShaderModule)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateBindGroupLayout)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreatePipelineLayout)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::WriteTexture)) == ReplayPhase::Resources);
+    CHECK(replay_phase(op(GpuOpcode::CreateRenderPipeline)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateComputePipeline)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateRenderPipeline2)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateComputePipeline2)) == ReplayPhase::Pipelines);
+    CHECK(replay_phase(op(GpuOpcode::CreateBindGroup)) == ReplayPhase::BindGroups);
+    CHECK(is_compute_pipeline_opcode(op(GpuOpcode::CreateComputePipeline2)));
+    CHECK(is_compute_pipeline_opcode(op(GpuOpcode::CreateComputePipeline)));
+    CHECK(!is_compute_pipeline_opcode(op(GpuOpcode::CreateRenderPipeline2)));
+
+    // Tiers: use_last is the present index + 1 (0 = never used); hot is within hot_frames presents.
+    const uint64_t now = 1000, hot = 120;
+    CHECK(pipe_tier({0, 0}, now, hot) == PipeTier::Unused);
+    CHECK(pipe_tier({1001, 5}, now, hot) == PipeTier::Hot);        // used by the last present
+    CHECK(pipe_tier({1000 - 120 + 1, 1}, now, hot) == PipeTier::Hot);  // exactly hot_frames ago
+    CHECK(pipe_tier({1000 - 121 + 1, 1}, now, hot) == PipeTier::Warm);
+    CHECK(pipe_tier({1, 1}, now, hot) == PipeTier::Warm);          // used at present 0
+    CHECK(pipe_tier({2000, 1}, now, hot) == PipeTier::Hot);        // never reads as the future
+
+    // Journal order: ids 10..17. Use: 12 hot (older), 14 hot (newest), 15 hot (newest, fewer uses), 11 warm,
+    // 16 warm (more recent), the rest never used. A compute pipeline shares id 10 with a render pipeline.
+    std::vector<ReplayPipe> p = {
+        {10, false, {0, 0}},     {11, false, {500, 9}},  {12, false, {950, 3}}, {13, false, {0, 0}},
+        {14, false, {1001, 40}}, {15, false, {1001, 2}}, {16, false, {800, 1}}, {17, false, {0, 0}},
+        {10, true, {1000, 7}},
+    };
+    PipeReplayPlan plan = plan_pipeline_replay(p, now, hot);
+    CHECK(plan.order.size() == p.size());
+    CHECK(plan.hot == 4 && plan.warm == 2 && plan.unused == 3);
+    // 14 (newest, most used), 15 (newest), compute 10 (1000), 12 (950); warm: 16 (800), 11 (500); unused in journal order.
+    const std::vector<size_t> want = {4, 5, 8, 2, 6, 1, 0, 3, 7};
+    CHECK(plan.order == want);
+
+    // A permutation: every index once.
+    std::vector<size_t> sorted = plan.order;
+    std::sort(sorted.begin(), sorted.end());
+    for (size_t i = 0; i < sorted.size(); ++i) CHECK(sorted[i] == i);
+
+    // Nothing used (a loss before any draw): the journal order stays.
+    std::vector<ReplayPipe> cold = {{3, false, {}}, {1, true, {}}, {2, false, {}}};
+    plan = plan_pipeline_replay(cold, 0, hot);
+    CHECK((plan.order == std::vector<size_t>{0, 1, 2}) && plan.unused == 3 && plan.hot == 0);
+    CHECK(plan_pipeline_replay({}, now, hot).order.empty());
+
+    // The same id created twice (one use record for both) keeps its journal order.
+    std::vector<ReplayPipe> twice = {{7, false, {900, 1}}, {8, false, {990, 1}}, {7, false, {900, 1}}};
+    plan = plan_pipeline_replay(twice, now, hot);
+    CHECK((plan.order == std::vector<size_t>{1, 0, 2}));
+
+    // Accounting: the replay's creations leave the title-made counters and land in the recompile account.
+    RecoveryPipeAccount acct;
+    PipeCounters before;
+    before.render = 589;
+    before.compute = 12;
+    before.async = 1313;
+    before.deferred = 4;
+    before.auto_layout = 30;
+    PipeCounters after = before;
+    after.render += 589;  // the replay created every pipeline again
+    after.compute += 12;
+    after.async += 601;
+    after.deferred += 4;
+    after.deferred_built += 4;
+    after.auto_layout += 30;
+    after.auto_layout_remap += 2;
+    const PipeCounters keep = acct.settle(before, after);
+    CHECK(keep.render == 589 && keep.compute == 12 && keep.async == 1313 && keep.deferred == 4);
+    CHECK(keep.auto_layout == 30 && keep.auto_layout_remap == 0 && keep.deferred_built == 0);
+    CHECK(acct.recompiled.render == 589 && acct.recompiled.compute == 12 && acct.recompiled.async == 601);
+    CHECK(acct.recompiled.deferred == 4 && acct.recompiled.deferred_built == 4);
+    CHECK(acct.recompiled.auto_layout == 30 && acct.recompiled.auto_layout_remap == 2);
+    // A second recovery adds to the account; a title-made creation in between does not.
+    before = keep;
+    before.render += 3;  // the title created three more
+    after = before;
+    after.render += 592;
+    after.async += 200;
+    acct.settle(before, after);
+    CHECK(acct.recompiled.render == 589 + 592 && acct.recompiled.async == 801);
+    // A counter that went down (a reset) never underflows.
+    PipeCounters lower;
+    CHECK(pipe_counters_delta(after, lower).render == 0);
+}
+
 void test_pipe_wait_budget() {
     using namespace playgta6::gpu::native_exec;
     uint64_t v = 7;
@@ -2560,6 +2655,7 @@ int main() {
     test_show_target_model();
     test_target_dump_model();
     test_pipe_wait_budget();
+    test_recovery_replay_model();
     test_shader_workers();
     test_remap_bindings_match();
     test_raise_remap_min_sizes();

@@ -3061,6 +3061,17 @@ void test_async_pipelines_and_blob_cache() {
         } else if (first_stores > 0) {
             // The backend wrote blobs the first time: the second device must be served from disk.
             CHECK(st.blob_hits > 0);
+            // A recovery makes its new device with the same blob cache: the replayed pipelines are served from it.
+            const uint64_t hits_before = st.blob_hits;
+            ex->debug_force_device_lost("blob cache recovery");
+            gpu::CommandEncoder after_loss;
+            after_loss.begin_frame();
+            after_loss.present();
+            run(*ex, after_loss);
+            ex->wait_idle();
+            CHECK(ex->stats().recoveries == 1 && !ex->faulted());
+            CHECK(ex->stats().blob_cache_on_device);
+            CHECK(ex->stats().recovery_blob_hits > 0 && ex->stats().blob_hits > hits_before);
         }
     }
     fs::remove_all(root, ec);
@@ -4637,6 +4648,78 @@ void test_device_loss_lazy_bind_groups() {
     CHECK(tl.find("\"attempts\": [{\"release_ms\": ") != std::string::npos);
     CHECK(tl.find("\"ok\": true") != std::string::npos);
     CHECK(tl.find("\"bind_groups_deferred\": 2") != std::string::npos);
+}
+
+// A recovery queues its pipelines by recent use and counts them as recompiles, not as creations the title
+// asked for: the pipeline counters stay what the stream created, the replay lands in recovery_*.
+void test_device_loss_pipeline_replay() {
+    ExecutorOptions opts;
+    opts.width = kW;
+    opts.height = kH;
+    NativeExecutor::CreateStatus status;
+    std::string error;
+    auto ex = NativeExecutor::create(opts, &status, &error);
+    CHECK(ex != nullptr);
+    if (!ex) return;
+    gpu::CommandEncoder setup;
+    setup.create_buffer(70, GpuBufferUsage::Storage | GpuBufferUsage::CopySrc, 16);
+    setup.create_shader_module(72, GpuShaderStage::Compute, kCompute);
+    create_layouts(setup, 73, 74, {layout_entry(0, GpuShaderStageBits::Compute, GpuBindingLayoutType::Buffer, 1)});
+    for (uint32_t id : {75u, 85u}) {  // 85 is never dispatched
+        GpuCreateComputePipeline2Payload cp;
+        std::memset(&cp, 0, sizeof cp);
+        cp.id = id;
+        cp.cs_module_id = 72;
+        cp.pipeline_layout_id = 74;
+        emit(setup, GpuOpcode::CreateComputePipeline2, bytes_of(cp));
+    }
+    create_bind_group(setup, 76, 73, {bg_entry(0, GpuBindResourceType::Buffer, 70)});
+    run(*ex, setup);
+    gpu::CommandEncoder first;
+    first.begin_frame();
+    first.set_compute_pipeline(75);
+    set_bind_group2(first, 0, 76);
+    first.dispatch_compute(1, 1, 1);
+    first.present();
+    run(*ex, first);
+    ex->wait_idle();
+    const ExecutorStats before = ex->stats();
+    CHECK(before.compute_pipelines == 2 && before.recoveries == 0);
+    ex->debug_force_device_lost("simulated driver reset");
+    gpu::CommandEncoder again;
+    again.begin_frame();
+    again.set_compute_pipeline(75);
+    set_bind_group2(again, 0, 76);
+    again.dispatch_compute(1, 1, 1);
+    again.present();
+    run(*ex, again);
+    ex->wait_idle();
+    const ExecutorStats st = ex->stats();
+    CHECK(st.recoveries == 1 && !ex->faulted());
+    CHECK(st.compute_pipelines == 2);  // not 4: the replay is not a creation the title asked for
+    CHECK(st.recovery_compute_pipelines == 2 && st.recovery_render_pipelines == 0);
+    CHECK(st.recovery_pipelines_hot == 1 && st.recovery_pipelines_warm == 0 && st.recovery_pipelines_unused == 1);
+    CHECK(st.recovery_hot_unfinished == 0);
+    CHECK(st.blob_cache_on_device == false);  // no blob_cache_root in this test
+    CHECK(st.recovery_timeline.find("\"pipelines\": {\"hot\": 1, \"warm\": 0, \"unused\": 1, ") != std::string::npos);
+    const std::string js = ex->stats_json();
+    CHECK(js.find("\"recovery_compute_pipelines\": 2") != std::string::npos);
+    CHECK(js.find("\"recovery_pipelines_hot\": 1") != std::string::npos);
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(ex->read_buffer(70, 0, 16, &out, &err));
+    const uint32_t want[4] = {1, 3, 5, 7};
+    CHECK(out.size() == 16 && std::memcmp(out.data(), want, 16) == 0);
+    // A second loss: the pipelines keep their history through the first recovery, so 75 is still hot.
+    ex->debug_force_device_lost("second reset");
+    gpu::CommandEncoder third;
+    third.begin_frame();
+    third.present();
+    run(*ex, third);
+    ex->wait_idle();
+    CHECK(ex->stats().recoveries == 2 && !ex->faulted());
+    CHECK(ex->stats().compute_pipelines == 2 && ex->stats().recovery_compute_pipelines == 4);
+    CHECK(ex->stats().recovery_pipelines_hot == 2 && ex->stats().recovery_pipelines_unused == 2);
 }
 
 // PG6_TEST_REAL_TDR=1 only (it resets the GPU for every process on the machine): a dispatch that never ends,
@@ -6734,6 +6817,7 @@ int main() {
     test_dispatch_clamp_and_removed_reason();
     test_device_loss();
     test_device_loss_lazy_bind_groups();
+    test_device_loss_pipeline_replay();
     test_device_loss_journal();
     test_async_pipelines_and_blob_cache();
     test_shader_workers("0");

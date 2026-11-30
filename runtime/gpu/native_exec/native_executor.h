@@ -137,6 +137,12 @@ struct ExecutorOptions {
     uint64_t recovery_journal_bytes = kDefaultRecoveryJournalBytes;
     // With the default budget: raise it to 1/8 of the free physical memory at start (at most 2 GiB).
     bool recovery_journal_auto = true;
+    // A recovery queues the journal's pipelines by recent use (recovery_replay_model.h): the ones drawn /
+    // dispatched within the last `recovery_hot_frames` presents first, and waits up to
+    // `recovery_hot_wait_ms` for those to finish compiling before the next frame, so the frames after a
+    // loss do not drop their draws as pipeline_pending. 0 ms = no wait (the compiles still run first).
+    uint64_t recovery_hot_frames = 120;
+    uint64_t recovery_hot_wait_ms = 3000;
     // Live-vs-replay check (tools/live_vs_replay.py): when non-empty, every presented frame's stream image
     // (before the blit; 4-byte formats) is read back and a line `digest frame N: <16 hex> WxH <format>` is
     // appended here, N counting presents from 0 - the same digest pg6_native_exec --digest-at prints.
@@ -260,6 +266,22 @@ struct ExecutorStats {
     uint64_t recovery_adapter_mismatches = 0;    // recovery attempts that were offered another adapter (e.g. WARP)
     uint64_t recovery_shader_jobs_dropped = 0;   // queued shader-worker jobs of the lost device dropped by a recovery
     std::string recovery_timeline;            // JSON: the last recovery's phases and attempts (ms)
+    // What the recoveries recompiled. The replay's pipeline creations are NOT in render_pipelines /
+    // compute_pipelines / async_pipelines / pipelines_deferred* / auto_layout_* / v1_*: those count what
+    // the title asked for.
+    uint64_t recovery_render_pipelines = 0;
+    uint64_t recovery_compute_pipelines = 0;
+    uint64_t recovery_v1_pipelines = 0;
+    uint64_t recovery_async_pipelines = 0;     // ... handed to Dawn's worker threads
+    uint64_t recovery_pipelines_deferred = 0;  // ... that waited for a shader worker
+    uint64_t recovery_pipelines_hot = 0;       // by recent use at the loss: used within recovery_hot_frames presents
+    uint64_t recovery_pipelines_warm = 0;      // used earlier
+    uint64_t recovery_pipelines_unused = 0;    // never used by the stream
+    uint64_t recovery_hot_wait_ns = 0;         // waited for the hot pipelines to compile before the next frame
+    uint64_t recovery_hot_unfinished = 0;      // hot pipelines still compiling when that wait ended
+    uint64_t recovery_blob_hits = 0;           // Dawn blob cache hits / misses while the pipelines were rebuilt
+    uint64_t recovery_blob_misses = 0;
+    bool blob_cache_on_device = false;         // the current device was made with the blob cache hooks
     uint64_t debug_gpu_hangs = 0;             // GPU hangs injected on purpose (debug_hang_gpu / PG6_DEBUG_GPU_HANG_AT_FRAME)
     uint64_t submit_budget_splits = 0;        // early submits at a pass boundary (submit_budget_ns)
     uint64_t submit_est_max_ns = 0;           // the largest estimated GPU time of one submit

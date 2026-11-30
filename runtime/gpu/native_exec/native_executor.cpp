@@ -61,6 +61,7 @@
 #include "gpu/native_exec/native_window.h"
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
@@ -491,6 +492,11 @@ struct AsyncSlot {
     mutable bool deferred = false;
     uint32_t deferred_id = 0;
     bool deferred_compute = false;
+    // Use by the stream (draws / dispatches / bind groups that asked for it, also those skipped as pending):
+    // the present index + 1 of the last one (0 = never) and their number. A device-loss recovery queues the
+    // pipelines it rebuilds by it (recovery_replay_model.h).
+    mutable uint64_t use_last = 0;
+    mutable uint64_t use_count = 0;
 };
 
 // Attachment formats (format codes) and sample count of the render pass a draw goes into. A render
@@ -1020,6 +1026,7 @@ struct NativeExecutor::Impl {
         std::vector<uint8_t> payload;
         std::optional<PlEntry> layout;
         ShaderRef a, b;  // vertex + fragment, or compute
+        bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
     };
     std::unordered_map<uint32_t, DeferredPipe> deferred_render, deferred_compute;
     uint64_t deferred_seen_completed = 0;
@@ -1622,6 +1629,7 @@ struct NativeExecutor::Impl {
             return false;
         }
         device = dr.device;
+        stats.blob_cache_on_device = have_cache;
         queue = device.GetQueue();
         if (want_worker_sync && !shader_workers.running()) {
             const unsigned n = shader_worker_count(std::thread::hardware_concurrency(), std::getenv("PG6_SHADER_WORKERS"));
@@ -3236,9 +3244,90 @@ struct NativeExecutor::Impl {
         journal_dead = 0;
     }
 
-    // Re-dispatches the journal onto the new device: the creations and texture writes in order, then
-    // every buffer's pages. False: the device was lost again.
+    // The pipeline-creation counters of the stats (recovery_replay_model.h) and their recompile account.
+    PipeCounters pipe_counters() const {
+        PipeCounters c;
+        c.render = stats.render_pipelines;
+        c.compute = stats.compute_pipelines;
+        c.v1_render = stats.v1_render_pipelines;
+        c.v1_compute = stats.v1_compute_pipelines;
+        c.async = stats.async_pipelines;
+        c.deferred = stats.pipelines_deferred;
+        c.deferred_built = stats.pipelines_deferred_built;
+        c.auto_layout = stats.auto_layout_pipelines;
+        c.auto_layout_remap = stats.auto_layout_remap_pipelines;
+        return c;
+    }
+    RecoveryPipeAccount recovery_pipes;
+    // What a recovery's pipeline creations added to the counters since `before` is a recompile: moved out
+    // of the title-made counters into stats.recovery_*.
+    void settle_recompiles(const PipeCounters& before) {
+        const PipeCounters keep = recovery_pipes.settle(before, pipe_counters());
+        stats.render_pipelines = keep.render;
+        stats.compute_pipelines = keep.compute;
+        stats.v1_render_pipelines = keep.v1_render;
+        stats.v1_compute_pipelines = keep.v1_compute;
+        stats.async_pipelines = keep.async;
+        stats.pipelines_deferred = keep.deferred;
+        stats.pipelines_deferred_built = keep.deferred_built;
+        stats.auto_layout_pipelines = keep.auto_layout;
+        stats.auto_layout_remap_pipelines = keep.auto_layout_remap;
+        const PipeCounters& r = recovery_pipes.recompiled;
+        stats.recovery_render_pipelines = r.render;
+        stats.recovery_compute_pipelines = r.compute;
+        stats.recovery_v1_pipelines = r.v1_render + r.v1_compute;
+        stats.recovery_async_pipelines = r.async;
+        stats.recovery_pipelines_deferred = r.deferred;
+    }
+
+    // How the lost device used its pipelines: key = id | compute << 32. Taken before the objects are released.
+    std::unordered_map<uint64_t, PipeUseRec> recovery_pipe_use;
+    static uint64_t pipe_use_key(uint32_t id, bool compute) { return uint64_t{id} | (compute ? uint64_t{1} << 32 : 0); }
+    void capture_pipe_use() {
+        recovery_pipe_use.clear();
+        for (const auto& [id, e] : render_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, false)] = {e.use_last, e.use_count};
+        for (const auto& [id, e] : compute_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, true)] = {e.use_last, e.use_count};
+    }
+    // The rebuilt pipelines keep their history, so a second loss orders them by it as well.
+    void restore_pipe_use() {
+        for (auto& [id, e] : render_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, false)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+        for (auto& [id, e] : compute_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, true)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+    }
+
+    // The pipelines of the last replay that were hot at the loss, in queue order.
+    std::vector<std::pair<uint32_t, bool>> replay_hot;
+    PipeReplayPlan replay_plan;
+
+    // Re-dispatches the journal onto the new device in three phases (recovery_replay_model.h): the resources
+    // (creations and texture writes) in order, every buffer's pages, the pipelines by recent use (hot ones
+    // first: the compile queue is first-come, first-served), then the v1 bind groups (they take their layout
+    // from their pipeline). Everything a pipeline is built from precedes it, as in the stream. False: the
+    // device was lost again.
     bool journal_replay() {
+        auto dispatch_entry = [&](const JournalEntry& e) {
+            Packet p;
+            p.opcode = e.opcode;
+            p.flags = e.flags;
+            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
+            p.payload = e.payload.data();
+            dispatch_op(p);
+            ++stats.recovery_replayed_packets;
+            return !lost;
+        };
+        std::vector<const JournalEntry*> pipelines, bind_groups;
+        std::vector<ReplayPipe> meta;
+        replay_plan = PipeReplayPlan{};
+        replay_hot.clear();
         for (const JournalEntry& e : journal) {
             if (!e.live) continue;
             // Bind groups come back when the stream binds them (recreate_bind_group, like a group evicted for
@@ -3248,14 +3337,24 @@ struct NativeExecutor::Impl {
                 if (bg_evicted.insert(e.id).second) ++stats.recovery_bind_groups_deferred;
                 continue;
             }
-            Packet p;
-            p.opcode = e.opcode;
-            p.flags = e.flags;
-            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
-            p.payload = e.payload.data();
-            dispatch_op(p);
-            ++stats.recovery_replayed_packets;
-            if (lost) return false;
+            switch (replay_phase(e.opcode)) {
+                case ReplayPhase::Pipelines: {
+                    ReplayPipe rp;
+                    rp.id = e.id;
+                    rp.compute = is_compute_pipeline_opcode(e.opcode);
+                    if (auto it = recovery_pipe_use.find(pipe_use_key(rp.id, rp.compute)); it != recovery_pipe_use.end())
+                        rp.use = it->second;
+                    pipelines.push_back(&e);
+                    meta.push_back(rp);
+                    break;
+                }
+                case ReplayPhase::BindGroups:
+                    bind_groups.push_back(&e);
+                    break;
+                case ReplayPhase::Resources:
+                    if (!dispatch_entry(e)) return false;
+                    break;
+            }
         }
         std::vector<uint8_t> pkt;
         for (const auto& [id, jb] : journal_buffers) {
@@ -3278,7 +3377,47 @@ struct NativeExecutor::Impl {
                 if (lost) return false;
             }
         }
+        replay_plan = plan_pipeline_replay(meta, stats.present_packets, options.recovery_hot_frames);
+        for (size_t i : replay_plan.order) {
+            if (pipe_tier(meta[i].use, stats.present_packets, options.recovery_hot_frames) == PipeTier::Hot)
+                replay_hot.push_back({meta[i].id, meta[i].compute});
+            if (!dispatch_entry(*pipelines[i])) return false;
+        }
+        for (const JournalEntry* e : bind_groups)
+            if (!dispatch_entry(*e)) return false;
         return true;
+    }
+
+    // True once the pipeline is built and compiled; false when `timeout_ns` ran out first.
+    bool wait_pipe_for(const AsyncSlot& slot, uint64_t timeout_ns) {
+        if (slot.deferred && !settle(slot, timeout_ns)) return false;
+        if (!slot.pending || slot.pending->done) return true;
+        instance.ProcessEvents();
+        if (slot.pending->done) return true;
+        if (timeout_ns == 0) return false;
+        instance.WaitAny(slot.future, timeout_ns);
+        return slot.pending->done;
+    }
+
+    // The hot pipelines of the replay, in queue order: waits until they all compiled or `budget_ns` is spent.
+    // Returns how many were still compiling. The frames after a recovery then draw with them instead of
+    // dropping their draws as pipeline_pending while the (much larger) rest of the queue drains.
+    uint64_t wait_hot_pipelines(uint64_t budget_ns) {
+        const uint64_t t0 = now_ns();
+        uint64_t unfinished = 0;
+        for (const auto& [id, compute] : replay_hot) {
+            if (lost) break;
+            const uint64_t spent = now_ns() - t0;
+            const uint64_t left = spent >= budget_ns ? 0 : budget_ns - spent;
+            const AsyncSlot* slot = nullptr;
+            if (compute) {
+                if (auto it = compute_pipelines.find(id); it != compute_pipelines.end()) slot = &it->second;
+            } else if (auto it = render_pipelines.find(id); it != render_pipelines.end()) {
+                slot = &it->second;
+            }
+            if (slot && !wait_pipe_for(*slot, left)) ++unfinished;
+        }
+        return unfinished;
     }
 
     // Drops every object of the lost device (the executor's own state; the journal stays).
@@ -3498,6 +3637,8 @@ struct NativeExecutor::Impl {
         const uint64_t replayed_before = stats.recovery_replayed_packets;
         std::string last_error = "no attempt";
         bool ok = false;
+        capture_pipe_use();  // before the objects are released
+        std::string pipes_json = "null";
         {
             const MemorySample m = memory_sample("device_lost");
             mem_timeline.push(m);
@@ -3563,10 +3704,35 @@ struct NativeExecutor::Impl {
                 const uint64_t errors_before = stats.packet_errors;
                 const uint64_t replayed0 = stats.recovery_replayed_packets;
                 const uint64_t tr = now_ns();
+                const PipeCounters counters_before = pipe_counters();
+                const BlobCacheStats blob_before = blob_cache.stats();
+                if (!options.blob_cache_root.empty() && !stats.blob_cache_on_device)
+                    std::fprintf(stderr, "[native_exec] the new device has no blob cache: its pipelines compile from scratch\n");
                 replaying = true;
                 journal_replay();
                 replaying = false;
                 replay_ms = ms_since(tr);
+                settle_recompiles(counters_before);
+                uint64_t hot_unfinished = 0;
+                const uint64_t tw = now_ns();
+                if (!lost && options.recovery_hot_wait_ms)
+                    hot_unfinished = wait_hot_pipelines(options.recovery_hot_wait_ms * 1000000ull);
+                const unsigned long long hot_wait_ms = ms_since(tw);
+                stats.recovery_hot_wait_ns += now_ns() - tw;
+                stats.recovery_hot_unfinished += hot_unfinished;
+                stats.recovery_pipelines_hot += replay_plan.hot;
+                stats.recovery_pipelines_warm += replay_plan.warm;
+                stats.recovery_pipelines_unused += replay_plan.unused;
+                const BlobCacheStats blob_after = blob_cache.stats();
+                const uint64_t blob_hits = blob_after.hits - blob_before.hits, blob_misses = blob_after.misses - blob_before.misses;
+                stats.recovery_blob_hits += blob_hits;
+                stats.recovery_blob_misses += blob_misses;
+                pipes_json = "{\"hot\": " + std::to_string(replay_plan.hot) + ", \"warm\": " + std::to_string(replay_plan.warm) +
+                             ", \"unused\": " + std::to_string(replay_plan.unused) + ", \"hot_wait_ms\": " +
+                             std::to_string(hot_wait_ms) + ", \"hot_unfinished\": " + std::to_string(hot_unfinished) +
+                             ", \"blob_cache_on_device\": " + (stats.blob_cache_on_device ? "true" : "false") +
+                             ", \"blob_hits\": " + std::to_string(blob_hits) + ", \"blob_misses\": " + std::to_string(blob_misses) +
+                             "}";
                 replayed = stats.recovery_replayed_packets - replayed0;
                 stats.recovery_replay_errors += stats.packet_errors - errors_before;
                 if (lost) last_error = "the device was lost again while the resources were rebuilt";
@@ -3583,7 +3749,7 @@ struct NativeExecutor::Impl {
                         ", \"ok\": " + (ok ? "true" : "false") +
                         (ok ? std::string() : ", \"error\": \"" + json_escape(last_error) + "\"") + "}";
         }
-        timeline += "], \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
+        timeline += "], \"pipelines\": " + pipes_json + ", \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
                     ", \"total_ms\": " + std::to_string(ms_since(t0)) + "}";
         stats.recovery_timeline = timeline;
         std::fprintf(stderr, "[native_exec] recovery timeline: %s\n", timeline.c_str());
@@ -3592,6 +3758,7 @@ struct NativeExecutor::Impl {
             return fail_fatal("could not create a new device: " + last_error);
         }
         sample_memory("recovered");
+        restore_pipe_use();
         clear_color = keep_clear;
         for (const auto& b : buffers)
             if (b.second.usage & 0x0080u) ++stats.recovery_gpu_resources_reset;  // Storage
@@ -6490,6 +6657,7 @@ struct NativeExecutor::Impl {
         if (pl) d.layout = *pl;
         d.a = std::move(a);
         d.b = std::move(b);
+        d.replay = replaying;
         m[id] = std::move(d);
         ++stats.pipelines_deferred;
         stats.pipelines_deferred_max = std::max<uint64_t>(stats.pipelines_deferred_max, deferred_render.size() + deferred_compute.size());
@@ -6839,6 +7007,13 @@ struct NativeExecutor::Impl {
         if (it == m.end()) return;
         DeferredPipe d = std::move(it->second);
         m.erase(it);
+        // A recovery's pipeline built after its replay (its shader was on a worker): a recompile too.
+        struct RecompileScope {
+            Impl* self;
+            bool on;
+            PipeCounters before;
+            ~RecompileScope() { if (on) self->settle_recompiles(before); }
+        } recompile_scope{this, d.replay && !replaying, pipe_counters()};
         account_worker_shader(*d.a);
         if (d.b) account_worker_shader(*d.b);
         const PlEntry* pl = d.layout ? &*d.layout : nullptr;
@@ -7051,12 +7226,18 @@ struct NativeExecutor::Impl {
     }
 
     // Budgeted: null while the compile is still running past the frame's wait budget.
+    void note_pipe_use(const AsyncSlot& e) {
+        e.use_last = stats.present_packets + 1;
+        ++e.use_count;
+    }
     const wgpu::RenderPipeline* resolve_budgeted(const RenderPipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::RenderPipeline& p = resolve(e);
         return e.failed ? nullptr : &p;  // a failed compile is never handed to an encoder
     }
     const wgpu::ComputePipeline* resolve_budgeted(const ComputePipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::ComputePipeline& p = resolve(e);
         return e.failed ? nullptr : &p;
@@ -13276,6 +13457,18 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_bind_groups_deferred", st.recovery_bind_groups_deferred);
     num("recovery_adapter_mismatches", st.recovery_adapter_mismatches);
     num("recovery_shader_jobs_dropped", st.recovery_shader_jobs_dropped);
+    num("recovery_render_pipelines", st.recovery_render_pipelines);
+    num("recovery_compute_pipelines", st.recovery_compute_pipelines);
+    num("recovery_v1_pipelines", st.recovery_v1_pipelines);
+    num("recovery_async_pipelines", st.recovery_async_pipelines);
+    num("recovery_pipelines_deferred", st.recovery_pipelines_deferred);
+    num("recovery_pipelines_hot", st.recovery_pipelines_hot);
+    num("recovery_pipelines_warm", st.recovery_pipelines_warm);
+    num("recovery_pipelines_unused", st.recovery_pipelines_unused);
+    num("recovery_hot_wait_ms", st.recovery_hot_wait_ns / 1000000ull);
+    num("recovery_hot_unfinished", st.recovery_hot_unfinished);
+    num("recovery_blob_hits", st.recovery_blob_hits);
+    num("recovery_blob_misses", st.recovery_blob_misses);
     num("debug_gpu_hangs", st.debug_gpu_hangs);
     num("gpu_stall_events", impl_->gpu_stall_events.load());
     num("gpu_stall_removals", impl_->gpu_stall_removals.load());
