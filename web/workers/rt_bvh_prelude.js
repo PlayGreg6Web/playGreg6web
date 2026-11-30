@@ -269,6 +269,94 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
 
 const RT_HELPER_CALL_RE = /\b(?:pg6_bvh_intersect|pg6_load32)\s*\(/;
 const RT_HELPER_DEF_RE = /\bfn\s+(?:pg6_load32|pg6_bvh_intersect)\s*\(/;
+const RT_HELPER_INTERSECT_TOKEN = 'pg6_bvh_intersect';
+const RT_HELPER_LOAD32_TOKEN = 'pg6_load32';
+
+export const MAX_RT_BVH_PRELUDE_CACHE_ENTRIES = 128;
+export const MAX_RT_BVH_PRELUDE_CACHE_CHARS = 4 * 1024 * 1024;
+
+// Bounded LRU memoization cache for RT-token-bearing WGSL inputs -> exact prelude-applied string.
+// Normal non-RT shaders reject via SIMD indexOf before touching this cache (zero retained memory).
+const _rtPreludeCache = new Map();
+let _rtPreludeCacheChars = 0;
+let _rtPreludeCacheHits = 0;
+let _rtPreludeCacheMisses = 0;
+
+function hasRtHelperToken(wgsl) {
+  return (
+    wgsl.indexOf(RT_HELPER_INTERSECT_TOKEN) !== -1 ||
+    wgsl.indexOf(RT_HELPER_LOAD32_TOKEN) !== -1
+  );
+}
+
+function cacheEntryCharWeight(key, value) {
+  return value === key ? key.length : key.length + value.length;
+}
+
+function getCachedRtPreludeResult(wgsl) {
+  if (!_rtPreludeCache.has(wgsl)) {
+    return undefined;
+  }
+  const entry = _rtPreludeCache.get(wgsl);
+  // Refresh LRU recency.
+  _rtPreludeCache.delete(wgsl);
+  _rtPreludeCache.set(wgsl, entry);
+  _rtPreludeCacheHits += 1;
+  return entry.value;
+}
+
+function setCachedRtPreludeResult(wgsl, value) {
+  const weight = cacheEntryCharWeight(wgsl, value);
+  if (weight > MAX_RT_BVH_PRELUDE_CACHE_CHARS) {
+    return;
+  }
+  if (_rtPreludeCache.has(wgsl)) {
+    const prev = _rtPreludeCache.get(wgsl);
+    _rtPreludeCacheChars -= prev.weight;
+    _rtPreludeCache.delete(wgsl);
+  }
+  while (
+    _rtPreludeCache.size > 0 &&
+    (_rtPreludeCache.size >= MAX_RT_BVH_PRELUDE_CACHE_ENTRIES ||
+      _rtPreludeCacheChars + weight > MAX_RT_BVH_PRELUDE_CACHE_CHARS)
+  ) {
+    const oldestKey = _rtPreludeCache.keys().next().value;
+    const oldest = _rtPreludeCache.get(oldestKey);
+    _rtPreludeCache.delete(oldestKey);
+    if (oldest) {
+      _rtPreludeCacheChars -= oldest.weight;
+    }
+  }
+  _rtPreludeCache.set(wgsl, { value, weight });
+  _rtPreludeCacheChars += weight;
+}
+
+/**
+ * Clear the bounded RT BVH prelude memoization cache and reset hit/miss counters.
+ */
+export function clearRtBvhPreludeCache() {
+  _rtPreludeCache.clear();
+  _rtPreludeCacheChars = 0;
+  _rtPreludeCacheHits = 0;
+  _rtPreludeCacheMisses = 0;
+}
+
+export const clearCaches = clearRtBvhPreludeCache;
+export const reset = clearRtBvhPreludeCache;
+
+/**
+ * Snapshot cache telemetry for diagnostics and unit tests.
+ */
+export function getRtBvhPreludeCacheStats() {
+  return {
+    entries: _rtPreludeCache.size,
+    maxEntries: MAX_RT_BVH_PRELUDE_CACHE_ENTRIES,
+    cachedChars: _rtPreludeCacheChars,
+    maxChars: MAX_RT_BVH_PRELUDE_CACHE_CHARS,
+    hits: _rtPreludeCacheHits,
+    misses: _rtPreludeCacheMisses,
+  };
+}
 
 function isWhitespaceCode(ch) {
   return (
@@ -451,32 +539,40 @@ function findGlobalDirectivesEnd(wgsl) {
 }
 
 function stripWgslComments(wgsl) {
+  if (wgsl.indexOf('//') === -1 && wgsl.indexOf('/*') === -1) {
+    return wgsl;
+  }
   const len = wgsl.length;
-  let out = '';
+  let chunks = null;
   let chunkStart = 0;
   let i = 0;
   while (i < len) {
-    if (wgsl.charCodeAt(i) === 0x2f && i + 1 < len) {
-      const next = wgsl.charCodeAt(i + 1);
-      if (next === 0x2f || next === 0x2a) {
-        if (i > chunkStart) {
-          out += wgsl.slice(chunkStart, i);
-        }
-        out += ' ';
-        i = skipCommentAt(wgsl, i);
-        chunkStart = i;
-        continue;
-      }
+    const slash = wgsl.indexOf('/', i);
+    if (slash === -1 || slash + 1 >= len) {
+      break;
     }
-    i += 1;
+    const next = wgsl.charCodeAt(slash + 1);
+    if (next === 0x2f || next === 0x2a) {
+      if (chunks === null) {
+        chunks = [];
+      }
+      if (slash > chunkStart) {
+        chunks.push(wgsl.slice(chunkStart, slash));
+      }
+      chunks.push(' ');
+      i = skipCommentAt(wgsl, slash);
+      chunkStart = i;
+      continue;
+    }
+    i = slash + 1;
   }
-  if (chunkStart === 0) {
+  if (chunks === null) {
     return wgsl;
   }
   if (chunkStart < len) {
-    out += wgsl.slice(chunkStart);
+    chunks.push(wgsl.slice(chunkStart));
   }
-  return out;
+  return chunks.join('');
 }
 
 /**
@@ -490,7 +586,10 @@ export function needsRtBvhPrelude(wgsl) {
   if (typeof wgsl !== 'string' || wgsl.length === 0) {
     return false;
   }
-  // Fast pre-check before comment stripping.
+  // Fast SIMD substring pre-check rejects 99%+ of non-RT shaders with zero regex work.
+  if (!hasRtHelperToken(wgsl)) {
+    return false;
+  }
   if (!RT_HELPER_CALL_RE.test(wgsl)) {
     return false;
   }
@@ -508,17 +607,35 @@ export function needsRtBvhPrelude(wgsl) {
  * @returns {string}
  */
 export function applyRtBvhPrelude(wgsl) {
-  if (!needsRtBvhPrelude(wgsl)) {
+  if (typeof wgsl !== 'string' || wgsl.length === 0) {
     return wgsl;
   }
-  const source = wgsl.charCodeAt(0) === 0xfeff ? wgsl.slice(1) : wgsl;
-  const insertAt = findGlobalDirectivesEnd(source);
-  if (insertAt === 0) {
-    return `${RT_BVH_PRELUDE_WGSL}\n${source}`;
+  // Fast SIMD substring pre-check: normal non-RT shaders bypass regex, comment stripping, and cache.
+  if (!hasRtHelperToken(wgsl)) {
+    return wgsl;
   }
-  const prefix = source.slice(0, insertAt);
-  const rest = source.slice(insertAt);
-  const sepBefore = prefix.endsWith('\n') ? '' : '\n';
-  const sepAfter = rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : '\n';
-  return `${prefix}${sepBefore}${RT_BVH_PRELUDE_WGSL}${sepAfter}${rest}`;
+  const cached = getCachedRtPreludeResult(wgsl);
+  if (cached !== undefined) {
+    return cached;
+  }
+  _rtPreludeCacheMisses += 1;
+  let result = wgsl;
+  if (RT_HELPER_CALL_RE.test(wgsl)) {
+    const code = stripWgslComments(wgsl);
+    if (RT_HELPER_CALL_RE.test(code) && !RT_HELPER_DEF_RE.test(code)) {
+      const source = wgsl.charCodeAt(0) === 0xfeff ? wgsl.slice(1) : wgsl;
+      const insertAt = findGlobalDirectivesEnd(source);
+      if (insertAt === 0) {
+        result = `${RT_BVH_PRELUDE_WGSL}\n${source}`;
+      } else {
+        const prefix = source.slice(0, insertAt);
+        const rest = source.slice(insertAt);
+        const sepBefore = prefix.endsWith('\n') ? '' : '\n';
+        const sepAfter = rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : '\n';
+        result = `${prefix}${sepBefore}${RT_BVH_PRELUDE_WGSL}${sepAfter}${rest}`;
+      }
+    }
+  }
+  setCachedRtPreludeResult(wgsl, result);
+  return result;
 }

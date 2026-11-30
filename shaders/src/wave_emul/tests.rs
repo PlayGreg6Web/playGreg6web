@@ -843,8 +843,8 @@ fn workgroup_emulation_executes_every_wave_op_exactly_for_full_and_partial_waves
                 .iter()
                 .all(|name| name.starts_with(DEFAULT_HELPER_PREFIX))
         );
-        // u32/bool share one scratch array; f32, i32 and vec2<u32> get their own.
-        assert_eq!(report.workgroup_scratch_bytes, total * (4 + 4 + 4 + 8));
+        // u32/bool/f32/i32 share one unified u32 scratch array via bitcast; vec2<u32> gets its own.
+        assert_eq!(report.workgroup_scratch_bytes, total * (4 + 8));
 
         let (source, module) = emit_and_reparse(&module, &report);
         assert!(!source.contains("subgroup"), "{source}");

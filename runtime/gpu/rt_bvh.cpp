@@ -510,12 +510,18 @@ bool build_4wide_common(uint32_t count, bool is_tlas, BoxFormat format, uint32_t
     const size_t total_dwords = static_cast<size_t>(aligned_bytes / 4u);
 
     out.dwords.resize(total_dwords);
-    std::memset(out.dwords.data(), 0, total_dwords * sizeof(uint32_t));
     out.box_count = box_count;
     out.box_offset_dwords = box_slot_base * kNodeGranularityDwords;
     out.elements_offset_dwords = elements_slot_base * kNodeGranularityDwords;
     out.parent_table_offset_dwords = parent_slot_base * kNodeGranularityDwords;
     out.root_node = make_node_ptr(box_slot_base, box_kind);
+
+    // Zero only the alignment tail after the parent table; header, boxes, elements, and parent
+    // table dwords are all fully overwritten below.
+    const size_t written_dwords = static_cast<size_t>(out.parent_table_offset_dwords) + parent_table_dwords;
+    if (written_dwords < total_dwords) {
+        std::memset(out.dwords.data() + written_dwords, 0, (total_dwords - written_dwords) * sizeof(uint32_t));
+    }
 
     // Initialize parent table with kNoChild.
     uint32_t* parent_table = out.dwords.data() + out.parent_table_offset_dwords;
@@ -1216,7 +1222,6 @@ void pack_triangle_node_multi(const Vec3 verts[5], uint32_t selector, uint32_t o
 }
 
 void pack_box32_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], uint32_t out_dwords[32]) {
-    std::memset(out_dwords, 0, 32u * sizeof(uint32_t));
     for (uint32_t i = 0; i < 4u; ++i) {
         out_dwords[i] = child_ptrs[i];
         const bool active = child_ptrs[i] != kNoChild && !child_bounds[i].is_empty();
@@ -1235,6 +1240,10 @@ void pack_box32_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], u
             out_dwords[4u + 6u * i + 3u + c] = f_bits(mx[c]);
         }
     }
+    out_dwords[28] = 0u;
+    out_dwords[29] = 0u;
+    out_dwords[30] = 0u;
+    out_dwords[31] = 0u;
 }
 
 void pack_box16_node(const uint32_t child_ptrs[4], const Aabb child_bounds[4], uint32_t out_dwords[16],
@@ -1459,20 +1468,21 @@ bool build_tlas(const InstanceDesc* instances, uint32_t count, BoxFormat format,
     if (count > 0u && instances == nullptr) return false;
     scratch.prim_aabbs.resize(count);
     scratch.prim_centroids.resize(count);
+    // Pack each 16-dword instance node once into scratch.parent_ptrs so invert_affine_3x4 is
+    // computed once per instance instead of twice (validation + leaf emission).
+    scratch.parent_ptrs.resize(static_cast<size_t>(count) * kInstanceNodeDwords);
     for (uint32_t i = 0; i < count; ++i) {
-        float inv_check[3][4];
-        const bool transform_ok = instances[i].has_inv_transform
-                                      ? isfinite_3x4(instances[i].inv_transform)
-                                      : invert_affine_3x4(instances[i].transform, inv_check);
-        const bool addr_ok =
-            (instances[i].blas_address & ~kAddressMask) == 0 && (instances[i].blas_address & 0xFFull) == 0;
-        const Aabb b = (transform_ok && addr_ok) ? instance_world_aabb(instances[i]) : Aabb::empty();
+        uint32_t* packed = scratch.parent_ptrs.data() + static_cast<size_t>(i) * kInstanceNodeDwords;
+        const bool ok = pack_instance_node(instances[i], packed);
+        const Aabb b = ok ? instance_world_aabb(instances[i]) : Aabb::empty();
         scratch.prim_aabbs[i] = b;
         scratch.prim_centroids[i] = safe_centroid(b);
     }
+    const uint32_t* packed_base = scratch.parent_ptrs.data();
     return build_4wide_common(count, true, format, kNodeKindInstance, scratch, out,
-                              [instances](uint32_t i, uint32_t* dst16) {
-                                  pack_instance_node(instances[i], dst16);
+                              [packed_base](uint32_t i, uint32_t* dst16) {
+                                  std::memcpy(dst16, packed_base + static_cast<size_t>(i) * kInstanceNodeDwords,
+                                              kInstanceNodeDwords * sizeof(uint32_t));
                               });
 }
 

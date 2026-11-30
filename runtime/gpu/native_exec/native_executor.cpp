@@ -38,6 +38,7 @@
 #include "abi/playgta6_abi.h"
 #include "gpu/drop_table.h"
 #include "gpu/gpu_time.h"
+#include "gpu/pipeline_pending_table.h"
 #include "gpu/present_pacing.h"
 #include "gpu/rt_bvh.h"
 #include "gpu/native_exec/adapter_model.h"
@@ -52,6 +53,7 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/native_exec/inflight_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -59,6 +61,7 @@
 #include "gpu/native_exec/native_window.h"
 #include "gpu/native_exec/overlay_model.h"
 #include "gpu/native_exec/pipe_budget_model.h"
+#include "gpu/native_exec/recovery_replay_model.h"
 #include "gpu/native_exec/shader_text_model.h"
 #include "gpu/native_exec/present_model.h"
 #include "gpu/native_exec/reflection_model.h"
@@ -76,6 +79,10 @@
 namespace playgta6::gpu::native_exec {
 
 namespace {
+
+// Shader-worker jobs plus async pipeline compiles handed out and not finished (compile_idle()). Signed: a
+// late callback of a torn-down executor may land after the count was reset.
+std::atomic<int64_t> g_compile_pending{0};
 
 // Set on the shader worker threads: a device error raised there is queued for the executor thread
 // instead of touching the stats from a second thread.
@@ -378,6 +385,9 @@ struct BgInfo {
     std::vector<wgpu::BindGroupEntry> entries;
     std::vector<BgBufInfo> bufs;
     std::vector<BgTexInfo> texs;
+    // Entries bound to an executor dummy (--dump-inputs lists them): the binding and the stream's resource id
+    // (0: the stream bound nothing there, a null entry).
+    std::vector<std::pair<uint32_t, uint32_t>> dummies;
 };
 
 // A bind group's storage-capable resources (usage_scope_model.h) and what a snapshot of one needs: the
@@ -486,6 +496,11 @@ struct AsyncSlot {
     mutable bool deferred = false;
     uint32_t deferred_id = 0;
     bool deferred_compute = false;
+    // Use by the stream (draws / dispatches / bind groups that asked for it, also those skipped as pending):
+    // the present index + 1 of the last one (0 = never) and their number. A device-loss recovery queues the
+    // pipelines it rebuilds by it (recovery_replay_model.h).
+    mutable uint64_t use_last = 0;
+    mutable uint64_t use_count = 0;
 };
 
 // Attachment formats (format codes) and sample count of the render pass a draw goes into. A render
@@ -554,6 +569,9 @@ struct TextureEntry {
     uint32_t sample_count = 1;
     bool promoted_1d = false;
     bool bc3d_fallback = false;  // 3D BC texture created as rgba8unorm: uploads are skipped
+    // Why the texture may hold non-zero texels since it was created or last zeroed (kDirty*): a
+    // ClearTexture of a texture with none of these set is a no-op (clear_model.h).
+    uint8_t dirty_by = 0;
     std::vector<std::pair<uint64_t, wgpu::TextureView>> views;  // by texture_view key, oldest first (at most 64)
     // Views of the depth / norm16 twins as bind groups bind them (twin_view): by twin slot and descriptor.
     struct TwinView {
@@ -746,6 +764,7 @@ struct Impl_ReadbackEntry {
 
 struct NativeExecutor::Impl {
     ExecutorOptions options;
+    bool exiting = false;  // skip_host_teardown(): the destructor leaves the host-side state to the process exit
     BlobCache blob_cache;  // before the device: Dawn may call the hooks until the device is gone
     wgpu::Instance instance;
     std::unique_ptr<dawn::native::Instance> native_instance;  // --adapter warp: enumerates the CPU adapter
@@ -1014,6 +1033,7 @@ struct NativeExecutor::Impl {
         std::vector<uint8_t> payload;
         std::optional<PlEntry> layout;
         ShaderRef a, b;  // vertex + fragment, or compute
+        bool replay = false;  // queued by a device-loss recovery's replay: its build counts as a recompile
     };
     std::unordered_map<uint32_t, DeferredPipe> deferred_render, deferred_compute;
     uint64_t deferred_seen_completed = 0;
@@ -1491,7 +1511,12 @@ struct NativeExecutor::Impl {
                 adapter_limits.maxBufferSize,                    adapter_limits.maxStorageBufferBindingSize,
                 adapter_limits.maxComputeWorkgroupStorageSize,   adapter_limits.maxTextureDimension1D,
                 adapter_limits.maxTextureDimension2D,            adapter_limits.maxTextureDimension3D,
-                adapter_limits.maxTextureArrayLayers};
+                adapter_limits.maxTextureArrayLayers,            adapter_limits.maxColorAttachments,
+                adapter_limits.maxColorAttachmentBytesPerSample, adapter_limits.maxBindGroups,
+                adapter_limits.maxInterStageShaderVariables,     adapter_limits.maxVertexBuffers,
+                adapter_limits.maxVertexAttributes,              adapter_limits.maxDynamicUniformBuffersPerPipelineLayout,
+                adapter_limits.maxComputeInvocationsPerWorkgroup, adapter_limits.maxComputeWorkgroupSizeX,
+                adapter_limits.maxComputeWorkgroupSizeY};
             uint64_t want[kOptionalLimitCount];
             for (size_t i = 0; i < kOptionalLimitCount; ++i) {
                 const auto v = negotiated_limit(kOptionalLimitSpecs[i], supported[i]);
@@ -1511,12 +1536,17 @@ struct NativeExecutor::Impl {
             required_limits.maxTextureDimension2D = want[10] ? static_cast<uint32_t>(want[10]) : WGPU_LIMIT_U32_UNDEFINED;
             required_limits.maxTextureDimension3D = want[11] ? static_cast<uint32_t>(want[11]) : WGPU_LIMIT_U32_UNDEFINED;
             required_limits.maxTextureArrayLayers = want[12] ? static_cast<uint32_t>(want[12]) : WGPU_LIMIT_U32_UNDEFINED;
-            // Wide MRT sets (e.g. 5+ RGBA16F targets = 40 B/sample) exceed the 32 B WebGPU default; the
-            // adapter's own cap is a faithful superset, so ask for it (the D3D12 backend allows 64).
-            if (adapter_limits.maxColorAttachmentBytesPerSample > 32) {
-                required_limits.maxColorAttachmentBytesPerSample = adapter_limits.maxColorAttachmentBytesPerSample;
-                have_limits = true;
-            }
+            // Per-pass limits (wide MRT sets = 40 B/sample over the 32 B default, interpolants, vertex streams).
+            required_limits.maxColorAttachments = want[13] ? static_cast<uint32_t>(want[13]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxColorAttachmentBytesPerSample = want[14] ? static_cast<uint32_t>(want[14]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxBindGroups = want[15] ? static_cast<uint32_t>(want[15]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxInterStageShaderVariables = want[16] ? static_cast<uint32_t>(want[16]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxVertexBuffers = want[17] ? static_cast<uint32_t>(want[17]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxVertexAttributes = want[18] ? static_cast<uint32_t>(want[18]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxDynamicUniformBuffersPerPipelineLayout = want[19] ? static_cast<uint32_t>(want[19]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeInvocationsPerWorkgroup = want[20] ? static_cast<uint32_t>(want[20]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeWorkgroupSizeX = want[21] ? static_cast<uint32_t>(want[21]) : WGPU_LIMIT_U32_UNDEFINED;
+            required_limits.maxComputeWorkgroupSizeY = want[22] ? static_cast<uint32_t>(want[22]) : WGPU_LIMIT_U32_UNDEFINED;
         }
         // Features + limits, then features only, then a bare device (the worker's order; the
         // timestamp feature rides along with the features and is dropped with them).
@@ -1547,6 +1577,7 @@ struct NativeExecutor::Impl {
                         if (self->worker_errors.size() < 64) self->worker_errors.push_back(to_string(msg));
                         return;
                     }
+                    if (self->replayed_error()) return;
                     ++self->stats.device_errors;
                     ++self->unattributed_errors;
                     self->last_unattributed_present = self->stats.present_packets;
@@ -1605,6 +1636,7 @@ struct NativeExecutor::Impl {
             return false;
         }
         device = dr.device;
+        stats.blob_cache_on_device = have_cache;
         queue = device.GetQueue();
         if (want_worker_sync && !shader_workers.running()) {
             const unsigned n = shader_worker_count(std::thread::hardware_concurrency(), std::getenv("PG6_SHADER_WORKERS"));
@@ -1644,6 +1676,15 @@ struct NativeExecutor::Impl {
                          adapter_limits.maxTextureDimension2D, limits.maxTextureDimension2D,
                          adapter_limits.maxTextureDimension3D, limits.maxTextureDimension3D,
                          adapter_limits.maxTextureArrayLayers, limits.maxTextureArrayLayers);
+            std::fprintf(stderr,
+                         "[native_exec] per-pass limits (adapter / device): color attachments %u / %u, color bytes per sample "
+                         "%u / %u, bind groups %u / %u, inter-stage variables %u / %u, vertex buffers %u / %u, vertex attributes %u / %u\n",
+                         adapter_limits.maxColorAttachments, limits.maxColorAttachments,
+                         adapter_limits.maxColorAttachmentBytesPerSample, limits.maxColorAttachmentBytesPerSample,
+                         adapter_limits.maxBindGroups, limits.maxBindGroups,
+                         adapter_limits.maxInterStageShaderVariables, limits.maxInterStageShaderVariables,
+                         adapter_limits.maxVertexBuffers, limits.maxVertexBuffers,
+                         adapter_limits.maxVertexAttributes, limits.maxVertexAttributes);
         }
         if (!surface) create_offscreen();
         if (options.gpu_timing) setup_timers(adapter_handle.HasFeature(wgpu::FeatureName::TimestampQuery));
@@ -2271,7 +2312,15 @@ struct NativeExecutor::Impl {
         std::vector<TargetRef> colors;   // texture colour attachments, slot order (slot kept in .layer's sibling)
         std::vector<uint32_t> slots;
         std::optional<TargetRef> depth;
+        std::string depth_ops;           // the depth-stencil attachment's load / store / clear / read-only state
         DumpCounters at;                 // counters when the pass began
+        bool same_targets(const DumpPass& o) const {
+            auto same = [](const TargetRef& a, const TargetRef& b) { return a == b && a.mip == b.mip && a.layer == b.layer; };
+            if (colors.size() != o.colors.size() || slots != o.slots || depth.has_value() != o.depth.has_value()) return false;
+            for (size_t i = 0; i < colors.size(); ++i)
+                if (!same(colors[i], o.colors[i])) return false;
+            return !depth || same(*depth, *o.depth);
+        }
     };
     std::vector<DumpPass> dump_passes;   // the render passes of the frame being dumped
     struct DumpStorage {
@@ -2280,6 +2329,17 @@ struct NativeExecutor::Impl {
         uint32_t after_pass = 0;  // the number of render passes begun before the first dispatch that wrote it
     };
     std::vector<DumpStorage> dump_storage;  // storage textures written by the frame's dispatches
+    // Targets reused later in the frame end up holding the last writer's values, so the end-of-frame copies alone
+    // cannot show what an earlier stage produced: each run of passes drawing to the same attachments is also
+    // copied when it ends (the next pass draws elsewhere), with the storage textures written since the last run end.
+    struct DumpJob;
+    struct DumpRunEnd {
+        uint32_t pass = 0;  // the run's last pass
+        std::string label;
+        std::shared_ptr<DumpJob> job;
+    };
+    std::vector<DumpRunEnd> dump_run_ends;
+    std::vector<DumpStorage> dump_run_storage;  // storage written since the last run end
     DumpCounters frame_start_counters;      // the counters when the frame being built began
     wgpu::RenderPipeline dump_pipe[3];  // 2d, multisampled, 3d
     wgpu::BindGroupLayout dump_bgl[3];
@@ -2299,10 +2359,42 @@ struct NativeExecutor::Impl {
             d.colors.push_back(TargetRef{b.colors[i].texture_id, false, b.colors[i].base_mip, b.colors[i].base_layer});
             d.slots.push_back(i);
         }
-        if (b.has_ds && b.ds.texture_id != 0)
+        if (b.has_ds && b.ds.texture_id != 0) {
             d.depth = TargetRef{b.ds.texture_id, true, b.ds.view.base_mip_level, b.ds.view.base_array_layer};
+            char buf[160];
+            std::snprintf(buf, sizeof buf, "depth load %u store %u clear %g ro %u, stencil load %u store %u clear %u ro %u",
+                          b.ds.depth_load_op, b.ds.depth_store_op, static_cast<double>(b.ds.depth_clear_value),
+                          b.ds.depth_read_only, b.ds.stencil_load_op, b.ds.stencil_store_op, b.ds.stencil_clear_value,
+                          b.ds.stencil_read_only);
+            d.depth_ops = buf;
+        }
         d.at = dump_counters_now();
         dump_passes.push_back(std::move(d));
+    }
+
+    // Called with no pass open once a new pass was noted: when it draws to other attachments than the pass
+    // before, that run of passes ended and its targets (and the storage written since the last run end) are
+    // copied now, before a later pass can overwrite them.
+    void dump_note_run_end(wgpu::CommandEncoder& enc) {
+        if (!dump_wanted_now() || dump_passes.size() < 2) return;
+        const uint32_t p = static_cast<uint32_t>(dump_passes.size() - 2);
+        const DumpPass& d = dump_passes[p];
+        if (d.same_targets(dump_passes.back())) return;
+        auto add = [&](const TargetRef& ref, const std::string& label, const char* kind, uint32_t slot) {
+            if (dump_run_ends.size() >= 512) return;
+            auto j = std::make_shared<DumpJob>();
+            j->stem = "end-" + target_dump_stem(p, ref.id, kind, slot);
+            encode_dump_job(enc, ref, kind, j.get());
+            dump_run_ends.push_back(DumpRunEnd{p, label, std::move(j)});
+        };
+        for (size_t c = 0; c < d.colors.size(); ++c)
+            add(d.colors[c], "colour " + std::to_string(d.slots[c]), "", d.slots[c]);
+        if (d.depth) add(*d.depth, "depth", "depth", 0);
+        for (const DumpStorage& s : dump_run_storage) {
+            const uint32_t id = dump_tex_id(s.res);
+            if (id) add(TargetRef{id, false, s.mip, s.layer}, "storage", "storage", 0);
+        }
+        dump_run_storage.clear();
     }
 
     template <class Enc>
@@ -2318,6 +2410,12 @@ struct NativeExecutor::Impl {
                 if (!seen && dump_storage.size() < 256)
                     dump_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
                                                        static_cast<uint32_t>(dump_passes.size())});
+                bool pending = false;
+                for (const DumpStorage& s : dump_run_storage)
+                    pending = pending || (s.res == u.res && s.mip == u.mip_base && s.layer == u.layer_base);
+                if (!pending && dump_run_storage.size() < 64)
+                    dump_run_storage.push_back(DumpStorage{u.res, u.mip_base, u.layer_base,
+                                                           static_cast<uint32_t>(dump_passes.size())});
             }
         }
     }
@@ -2344,7 +2442,7 @@ struct NativeExecutor::Impl {
     }
 
     template <class Enc>
-    void dump_note_work(const Enc& e, bool dispatch) {
+    void dump_note_work(const Enc& e, bool dispatch, const std::string& args = {}) {
         if (!dump_wanted_now() || dump_work.size() >= 4000) return;
         uint64_t hash = 0;
         if (dispatch) {
@@ -2357,6 +2455,7 @@ struct NativeExecutor::Impl {
         char buf[64];
         std::snprintf(buf, sizeof buf, "%s 0x%016llx", dispatch ? "dispatch" : "draw", static_cast<unsigned long long>(hash));
         std::string s = buf;
+        if (!args.empty()) s += " " + args;  // the draw's kind and counts
         for (uint32_t g = 0; g < Enc::kBindSlots; ++g) {
             if (!(e.want_mask & (1u << g))) continue;
             const auto& u = e.want[g].usage;
@@ -2398,6 +2497,17 @@ struct NativeExecutor::Impl {
             }
             s += "]";
         }
+        if (!dispatch && e.active_pipeline) {
+            auto it = render_pipelines.find(*e.active_pipeline);
+            if (it != render_pipelines.end() && it->second.rebuild) {
+                const GpuRenderPipelineKey& k = it->second.rebuild->h.key;
+                const uint8_t dfmt = e.pass_fmt.known && e.pass_fmt.depth_known ? e.pass_fmt.depth : k.depth_stencil.format;
+                s += draw_state_text(k, dfmt, e.viewport ? e.viewport->data() : nullptr,
+                                     e.stencil_ref ? &*e.stencil_ref : nullptr);
+            } else {
+                s += " | state unknown";
+            }
+        }
         const uint32_t after = static_cast<uint32_t>(dump_passes.size());
         if (!dump_work.empty() && dump_work.back().after == after && dump_work.back().text == s) {
             ++dump_work.back().repeat;
@@ -2410,6 +2520,9 @@ struct NativeExecutor::Impl {
         std::string stem, desc, error;
         wgpu::Buffer buf;
         uint32_t row = 0, w = 0, h = 0;
+        // An integer target copied raw (no display shader): texel layout; channels 0 = a drawn (rgba16float) job.
+        uint32_t raw_channels = 0, raw_channel_bytes = 0;
+        bool raw_signed = false;
     };
     struct DumpFrame {
         std::filesystem::path dir;
@@ -2425,9 +2538,7 @@ struct NativeExecutor::Impl {
     std::shared_ptr<DumpFrame> encode_target_dump(wgpu::CommandEncoder& enc) {
         auto df = std::make_shared<DumpFrame>();
         df->present = frame_count;
-        const std::filesystem::path base =
-            options.dump_targets_dir.empty() ? shot_dir / "targets" : std::filesystem::path(options.dump_targets_dir);
-        df->dir = base / ("present-" + std::to_string(frame_count));
+        df->dir = dump_dir_now();
         const DumpCounters end = dump_counters_now();
         std::unordered_map<const void*, uint32_t> by_handle;
         if (!dump_storage.empty())
@@ -2485,6 +2596,13 @@ struct NativeExecutor::Impl {
                                    job_for(d.colors[c], target_dump_stem(static_cast<uint32_t>(p), d.colors[c].id, "", d.slots[c]), ""));
             if (d.depth)
                 df->head.push_back("  depth " + job_for(*d.depth, target_dump_stem(static_cast<uint32_t>(p), d.depth->id, "depth", 0), "depth"));
+            if (d.depth) df->head.push_back("  " + d.depth_ops);
+            for (DumpRunEnd& r : dump_run_ends) {
+                if (r.pass != p || !r.job) continue;
+                df->head.push_back("  at run end: " + r.label + " @" + std::to_string(df->jobs.size()));
+                df->jobs.push_back(std::move(*r.job));
+                r.job.reset();
+            }
             work(static_cast<uint32_t>(p + 1));
         }
         for (const DumpStorage& s : dump_storage) {
@@ -2540,6 +2658,10 @@ struct NativeExecutor::Impl {
         const bool volume = st.dimension == 2 && !t.bc3d_fallback && !ref.depth;
         ShowTexture chk = st;
         if (volume) chk.dimension = 1;
+        if (!ref.depth && !volume && st.sample_count == 1 && format_valid(st.format) && format_is_integer(st.format)) {
+            encode_raw_dump_job(enc, t, st.format, sub, mw, mh, j);
+            return;
+        }
         const std::string why = show_target_unsupported(chk, ref.depth);
         if (!why.empty()) {
             j->error = "cannot be dumped: " + why;
@@ -2633,6 +2755,43 @@ struct NativeExecutor::Impl {
         enc.CopyTextureToBuffer(&src, &dst, &extent);
     }
 
+    // An integer colour / storage target (an rg32uint visibility buffer): copied texel for texel into the
+    // read-back buffer, written as <stem>.bin (tight rows) with per-channel stats (uint_dump_stats).
+    void encode_raw_dump_job(wgpu::CommandEncoder& enc, const TextureEntry& t, uint8_t fmt, const ShowSubresource& sub,
+                             uint32_t mw, uint32_t mh, DumpJob* j) {
+        const FormatInfo& fi = format_info(fmt);
+        const std::string_view name = fi.name;
+        const bool packed = name.find("10") != std::string_view::npos;  // rgb10a2uint: one 32-bit channel
+        const uint32_t channels = packed ? 1 : name.rfind("rgba", 0) == 0 || name.rfind("bgra", 0) == 0 ? 4
+                                             : name.rfind("rg", 0) == 0                                   ? 2
+                                                                                                          : 1;
+        if (!(t.texture.GetUsage() & wgpu::TextureUsage::CopySrc)) {
+            j->error = "cannot be dumped: integer format without CopySrc usage";
+            return;
+        }
+        j->raw_channels = channels;
+        j->raw_channel_bytes = fi.bytes / channels;
+        j->raw_signed = name.size() >= 4 && name.substr(name.size() - 4) == "sint";
+        j->desc += " (raw)";
+        j->w = mw;
+        j->h = mh;
+        j->row = (mw * fi.bytes + 255u) & ~255u;
+        wgpu::BufferDescriptor rbd{};
+        rbd.size = uint64_t{j->row} * mh;
+        rbd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+        j->buf = device.CreateBuffer(&rbd);
+        wgpu::TexelCopyTextureInfo src{};
+        src.texture = t.texture;
+        src.mipLevel = sub.mip;
+        src.origin = {0, 0, sub.layer};
+        wgpu::TexelCopyBufferInfo dst{};
+        dst.buffer = j->buf;
+        dst.layout.bytesPerRow = j->row;
+        dst.layout.rowsPerImage = mh;
+        const wgpu::Extent3D extent{mw, mh, 1};
+        enc.CopyTextureToBuffer(&src, &dst, &extent);
+    }
+
     // After queue.Submit(): maps every job; a writer thread (shot_threads, joined by wait_idle) turns each into a
     // PNG + stats line; the last one writes index.txt.
     void dump_collect(const std::shared_ptr<DumpFrame>& df) {
@@ -2659,7 +2818,30 @@ struct NativeExecutor::Impl {
                 [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
                     Impl& s = *pd->self;
                     DumpJob& jb = pd->df->jobs[pd->i];
-                    if (st == wgpu::MapAsyncStatus::Success) {
+                    if (st == wgpu::MapAsyncStatus::Success && jb.raw_channels) {
+                        const size_t sz = static_cast<size_t>(uint64_t{jb.row} * jb.h);
+                        const auto* mapped = static_cast<const uint8_t*>(jb.buf.GetConstMappedRange(0, sz));
+                        std::vector<uint8_t> raw(mapped, mapped + sz);
+                        jb.buf.Unmap();
+                        jb.buf = nullptr;
+                        std::lock_guard<std::mutex> lock(s.shot_mu);
+                        s.shot_threads.emplace_back([&s, df = pd->df, i = pd->i, raw = std::move(raw)]() {
+                            const DumpJob& j = df->jobs[i];
+                            const UintDumpStats us = uint_dump_stats(raw.data(), j.row, j.w, j.h, j.raw_channels,
+                                                                     j.raw_channel_bytes, j.raw_signed);
+                            const size_t tight = size_t{j.w} * j.raw_channels * j.raw_channel_bytes;
+                            const std::filesystem::path p = df->dir / (j.stem + ".bin");
+                            std::ofstream f(p, std::ios::binary);
+                            for (uint32_t y = 0; y < j.h; ++y)
+                                f.write(reinterpret_cast<const char*>(raw.data() + size_t{j.row} * y),
+                                        static_cast<std::streamsize>(tight));
+                            const bool ok = static_cast<bool>(f);
+                            ok ? ++s.dump_saved : ++s.dump_failed;
+                            df->results[i] = j.desc + ": " + uint_dump_stats_text(us) + " -> " +
+                                             (ok ? p.filename().string() : std::string("(write failed)"));
+                            s.dump_finish(df);
+                        });
+                    } else if (st == wgpu::MapAsyncStatus::Success) {
                         const size_t sz = static_cast<size_t>(uint64_t{jb.row} * jb.h);
                         const auto* mapped = static_cast<const uint8_t*>(jb.buf.GetConstMappedRange(0, sz));
                         std::vector<float> px = dump_rgba16f_to_float(mapped, jb.row, jb.w, jb.h);
@@ -3069,9 +3251,90 @@ struct NativeExecutor::Impl {
         journal_dead = 0;
     }
 
-    // Re-dispatches the journal onto the new device: the creations and texture writes in order, then
-    // every buffer's pages. False: the device was lost again.
+    // The pipeline-creation counters of the stats (recovery_replay_model.h) and their recompile account.
+    PipeCounters pipe_counters() const {
+        PipeCounters c;
+        c.render = stats.render_pipelines;
+        c.compute = stats.compute_pipelines;
+        c.v1_render = stats.v1_render_pipelines;
+        c.v1_compute = stats.v1_compute_pipelines;
+        c.async = stats.async_pipelines;
+        c.deferred = stats.pipelines_deferred;
+        c.deferred_built = stats.pipelines_deferred_built;
+        c.auto_layout = stats.auto_layout_pipelines;
+        c.auto_layout_remap = stats.auto_layout_remap_pipelines;
+        return c;
+    }
+    RecoveryPipeAccount recovery_pipes;
+    // What a recovery's pipeline creations added to the counters since `before` is a recompile: moved out
+    // of the title-made counters into stats.recovery_*.
+    void settle_recompiles(const PipeCounters& before) {
+        const PipeCounters keep = recovery_pipes.settle(before, pipe_counters());
+        stats.render_pipelines = keep.render;
+        stats.compute_pipelines = keep.compute;
+        stats.v1_render_pipelines = keep.v1_render;
+        stats.v1_compute_pipelines = keep.v1_compute;
+        stats.async_pipelines = keep.async;
+        stats.pipelines_deferred = keep.deferred;
+        stats.pipelines_deferred_built = keep.deferred_built;
+        stats.auto_layout_pipelines = keep.auto_layout;
+        stats.auto_layout_remap_pipelines = keep.auto_layout_remap;
+        const PipeCounters& r = recovery_pipes.recompiled;
+        stats.recovery_render_pipelines = r.render;
+        stats.recovery_compute_pipelines = r.compute;
+        stats.recovery_v1_pipelines = r.v1_render + r.v1_compute;
+        stats.recovery_async_pipelines = r.async;
+        stats.recovery_pipelines_deferred = r.deferred;
+    }
+
+    // How the lost device used its pipelines: key = id | compute << 32. Taken before the objects are released.
+    std::unordered_map<uint64_t, PipeUseRec> recovery_pipe_use;
+    static uint64_t pipe_use_key(uint32_t id, bool compute) { return uint64_t{id} | (compute ? uint64_t{1} << 32 : 0); }
+    void capture_pipe_use() {
+        recovery_pipe_use.clear();
+        for (const auto& [id, e] : render_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, false)] = {e.use_last, e.use_count};
+        for (const auto& [id, e] : compute_pipelines)
+            if (e.use_last) recovery_pipe_use[pipe_use_key(id, true)] = {e.use_last, e.use_count};
+    }
+    // The rebuilt pipelines keep their history, so a second loss orders them by it as well.
+    void restore_pipe_use() {
+        for (auto& [id, e] : render_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, false)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+        for (auto& [id, e] : compute_pipelines)
+            if (auto it = recovery_pipe_use.find(pipe_use_key(id, true)); it != recovery_pipe_use.end()) {
+                e.use_last = it->second.last_use;
+                e.use_count = it->second.uses;
+            }
+    }
+
+    // The pipelines of the last replay that were hot at the loss, in queue order.
+    std::vector<std::pair<uint32_t, bool>> replay_hot;
+    PipeReplayPlan replay_plan;
+
+    // Re-dispatches the journal onto the new device in three phases (recovery_replay_model.h): the resources
+    // (creations and texture writes) in order, every buffer's pages, the pipelines by recent use (hot ones
+    // first: the compile queue is first-come, first-served), then the v1 bind groups (they take their layout
+    // from their pipeline). Everything a pipeline is built from precedes it, as in the stream. False: the
+    // device was lost again.
     bool journal_replay() {
+        auto dispatch_entry = [&](const JournalEntry& e) {
+            Packet p;
+            p.opcode = e.opcode;
+            p.flags = e.flags;
+            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
+            p.payload = e.payload.data();
+            dispatch_op(p);
+            ++stats.recovery_replayed_packets;
+            return !lost;
+        };
+        std::vector<const JournalEntry*> pipelines, bind_groups;
+        std::vector<ReplayPipe> meta;
+        replay_plan = PipeReplayPlan{};
+        replay_hot.clear();
         for (const JournalEntry& e : journal) {
             if (!e.live) continue;
             // Bind groups come back when the stream binds them (recreate_bind_group, like a group evicted for
@@ -3081,14 +3344,24 @@ struct NativeExecutor::Impl {
                 if (bg_evicted.insert(e.id).second) ++stats.recovery_bind_groups_deferred;
                 continue;
             }
-            Packet p;
-            p.opcode = e.opcode;
-            p.flags = e.flags;
-            p.payload_bytes = static_cast<uint32_t>(e.payload.size());
-            p.payload = e.payload.data();
-            dispatch_op(p);
-            ++stats.recovery_replayed_packets;
-            if (lost) return false;
+            switch (replay_phase(e.opcode)) {
+                case ReplayPhase::Pipelines: {
+                    ReplayPipe rp;
+                    rp.id = e.id;
+                    rp.compute = is_compute_pipeline_opcode(e.opcode);
+                    if (auto it = recovery_pipe_use.find(pipe_use_key(rp.id, rp.compute)); it != recovery_pipe_use.end())
+                        rp.use = it->second;
+                    pipelines.push_back(&e);
+                    meta.push_back(rp);
+                    break;
+                }
+                case ReplayPhase::BindGroups:
+                    bind_groups.push_back(&e);
+                    break;
+                case ReplayPhase::Resources:
+                    if (!dispatch_entry(e)) return false;
+                    break;
+            }
         }
         std::vector<uint8_t> pkt;
         for (const auto& [id, jb] : journal_buffers) {
@@ -3111,7 +3384,49 @@ struct NativeExecutor::Impl {
                 if (lost) return false;
             }
         }
+        replay_plan = plan_pipeline_replay(meta, stats.present_packets, options.recovery_hot_frames);
+        for (size_t i : replay_plan.order) {
+            if (pipe_tier(meta[i].use, stats.present_packets, options.recovery_hot_frames) == PipeTier::Hot)
+                replay_hot.push_back({meta[i].id, meta[i].compute});
+            if (!dispatch_entry(*pipelines[i])) return false;
+        }
+        for (const JournalEntry* e : bind_groups)
+            if (!dispatch_entry(*e)) return false;
         return true;
+    }
+
+    // True once the pipeline is built and compiled; false when `timeout_ns` ran out first.
+    bool wait_pipe_for(const AsyncSlot& slot, uint64_t timeout_ns) {
+        if (slot.deferred && !settle(slot, timeout_ns)) return false;
+        if (!slot.pending || slot.pending->done) return true;
+        instance.ProcessEvents();
+        if (slot.pending->done) return true;
+        if (timeout_ns == 0) return false;
+        instance.WaitAny(slot.future, timeout_ns);
+        return slot.pending->done;
+    }
+
+    // The hot pipelines of the replay, in queue order: waits until they all compiled or `budget_ns` is spent.
+    // Returns how many were still compiling. The frames after a recovery then draw with them instead of
+    // dropping their draws as pipeline_pending while the (much larger) rest of the queue drains.
+    uint64_t wait_hot_pipelines(uint64_t budget_ns) {
+        std::vector<const AsyncSlot*> slots;
+        slots.reserve(replay_hot.size());
+        for (const auto& [id, compute] : replay_hot) {
+            const AsyncSlot* slot = nullptr;
+            if (compute) {
+                if (auto it = compute_pipelines.find(id); it != compute_pipelines.end()) slot = &it->second;
+            } else if (auto it = render_pipelines.find(id); it != render_pipelines.end()) {
+                slot = &it->second;
+            }
+            if (slot) slots.push_back(slot);
+        }
+        // All of them are handed to Dawn before the first is waited for (recovery_replay_model.h): its pool
+        // compiles them in parallel instead of one after the other.
+        return wait_hot_pipelines_parallel(
+            slots.size(), budget_ns,
+            [&](size_t i, uint64_t left) { return lost || !slots[i]->deferred || settle(*slots[i], left); },
+            [&](size_t i, uint64_t left) { return lost || wait_pipe_for(*slots[i], left); }, [] { return now_ns(); });
     }
 
     // Drops every object of the lost device (the executor's own state; the journal stays).
@@ -3119,7 +3434,11 @@ struct NativeExecutor::Impl {
         const uint64_t t0 = now_ns();
         // Queued shader-worker jobs each hold the lost device (adapter_model.h): dropped, running ones waited
         // for. Their entries go with `shaders` below; the new device materializes what it needs again.
-        if (shader_workers.running()) stats.recovery_shader_jobs_dropped += shader_workers.cancel_pending();
+        if (shader_workers.running()) {
+            const uint64_t dropped = shader_workers.cancel_pending();
+            g_compile_pending.fetch_sub(static_cast<int64_t>(dropped), std::memory_order_relaxed);
+            stats.recovery_shader_jobs_dropped += dropped;
+        }
         pass_cmds.clear();
         recorded_readbacks.clear();
         readback_flush_wanted = false;
@@ -3331,6 +3650,8 @@ struct NativeExecutor::Impl {
         const uint64_t replayed_before = stats.recovery_replayed_packets;
         std::string last_error = "no attempt";
         bool ok = false;
+        capture_pipe_use();  // before the objects are released
+        std::string pipes_json = "null";
         {
             const MemorySample m = memory_sample("device_lost");
             mem_timeline.push(m);
@@ -3396,10 +3717,35 @@ struct NativeExecutor::Impl {
                 const uint64_t errors_before = stats.packet_errors;
                 const uint64_t replayed0 = stats.recovery_replayed_packets;
                 const uint64_t tr = now_ns();
+                const PipeCounters counters_before = pipe_counters();
+                const BlobCacheStats blob_before = blob_cache.stats();
+                if (!options.blob_cache_root.empty() && !stats.blob_cache_on_device)
+                    std::fprintf(stderr, "[native_exec] the new device has no blob cache: its pipelines compile from scratch\n");
                 replaying = true;
                 journal_replay();
                 replaying = false;
                 replay_ms = ms_since(tr);
+                settle_recompiles(counters_before);
+                uint64_t hot_unfinished = 0;
+                const uint64_t tw = now_ns();
+                if (!lost && options.recovery_hot_wait_ms)
+                    hot_unfinished = wait_hot_pipelines(options.recovery_hot_wait_ms * 1000000ull);
+                const unsigned long long hot_wait_ms = ms_since(tw);
+                stats.recovery_hot_wait_ns += now_ns() - tw;
+                stats.recovery_hot_unfinished += hot_unfinished;
+                stats.recovery_pipelines_hot += replay_plan.hot;
+                stats.recovery_pipelines_warm += replay_plan.warm;
+                stats.recovery_pipelines_unused += replay_plan.unused;
+                const BlobCacheStats blob_after = blob_cache.stats();
+                const uint64_t blob_hits = blob_after.hits - blob_before.hits, blob_misses = blob_after.misses - blob_before.misses;
+                stats.recovery_blob_hits += blob_hits;
+                stats.recovery_blob_misses += blob_misses;
+                pipes_json = "{\"hot\": " + std::to_string(replay_plan.hot) + ", \"warm\": " + std::to_string(replay_plan.warm) +
+                             ", \"unused\": " + std::to_string(replay_plan.unused) + ", \"hot_wait_ms\": " +
+                             std::to_string(hot_wait_ms) + ", \"hot_unfinished\": " + std::to_string(hot_unfinished) +
+                             ", \"blob_cache_on_device\": " + (stats.blob_cache_on_device ? "true" : "false") +
+                             ", \"blob_hits\": " + std::to_string(blob_hits) + ", \"blob_misses\": " + std::to_string(blob_misses) +
+                             "}";
                 replayed = stats.recovery_replayed_packets - replayed0;
                 stats.recovery_replay_errors += stats.packet_errors - errors_before;
                 if (lost) last_error = "the device was lost again while the resources were rebuilt";
@@ -3416,7 +3762,7 @@ struct NativeExecutor::Impl {
                         ", \"ok\": " + (ok ? "true" : "false") +
                         (ok ? std::string() : ", \"error\": \"" + json_escape(last_error) + "\"") + "}";
         }
-        timeline += "], \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
+        timeline += "], \"pipelines\": " + pipes_json + ", \"bind_groups_deferred\": " + std::to_string(stats.recovery_bind_groups_deferred) +
                     ", \"total_ms\": " + std::to_string(ms_since(t0)) + "}";
         stats.recovery_timeline = timeline;
         std::fprintf(stderr, "[native_exec] recovery timeline: %s\n", timeline.c_str());
@@ -3425,6 +3771,7 @@ struct NativeExecutor::Impl {
             return fail_fatal("could not create a new device: " + last_error);
         }
         sample_memory("recovered");
+        restore_pipe_use();
         clear_color = keep_clear;
         for (const auto& b : buffers)
             if (b.second.usage & 0x0080u) ++stats.recovery_gpu_resources_reset;  // Storage
@@ -3489,7 +3836,9 @@ struct NativeExecutor::Impl {
         sp.max_groups = std::max(sp.max_groups, groups);
         sp.groups += groups;
     }
-    // The shaders with indirect dispatches first, then by dispatch count; at most 12 (and how many more).
+    // Every compute shader of the submit: the ones with indirect dispatches first, then by dispatch count;
+    // at most kMaxSubPipesListed (and how many more, with their dispatches).
+    static constexpr size_t kMaxSubPipesListed = 96;
     std::string sub_pipes_json() const {
         std::vector<std::pair<uint64_t, SubPipe>> v(sub_pipes.begin(), sub_pipes.end());
         std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
@@ -3498,16 +3847,21 @@ struct NativeExecutor::Impl {
             return a.first < b.first;
         });
         std::string o = "[";
-        for (size_t i = 0; i < v.size() && i < 12; ++i) {
+        for (size_t i = 0; i < v.size() && i < kMaxSubPipesListed; ++i) {
             if (i) o += ", ";
             o += "{\"cs\": \"" + hash_hex(v[i].first) + "\", \"dispatches\": " + std::to_string(v[i].second.dispatches) +
                  ", \"indirect\": " + std::to_string(v[i].second.indirect) + ", \"direct_groups\": " +
                  std::to_string(v[i].second.groups) + ", \"max_groups\": " + std::to_string(v[i].second.max_groups) + "}";
         }
-        if (v.size() > 12) o += ", {\"more\": " + std::to_string(v.size() - 12) + "}";
+        if (v.size() > kMaxSubPipesListed) {
+            uint64_t rest = 0;
+            for (size_t i = kMaxSubPipesListed; i < v.size(); ++i) rest += v[i].second.dispatches;
+            o += ", {\"more\": " + std::to_string(v.size() - kMaxSubPipesListed) + ", \"more_dispatches\": " +
+                 std::to_string(rest) + "}";
+        }
         return o + "]";
     }
-    std::deque<InflightSubmit> inflight;
+    InflightRecord<InflightSubmit> inflight;  // inflight_model.h: oldest incomplete submits kept, newer ones summarised
     uint64_t submit_seq = 0, submits_done = 0, submit_epoch = 0;
     uint64_t sub_draws0 = 0, sub_dispatches0 = 0, sub_snap0 = 0;
     uint64_t sub_indirect = 0, sub_max_draw_work = 0, sub_max_groups = 0;
@@ -3555,8 +3909,7 @@ struct NativeExecutor::Impl {
         sub_indirect = sub_max_draw_work = sub_max_groups = 0;
         sub_passes = sub_est_ns = sub_top_hash = sub_top_ns = sub_top_max_ns = 0;
         sub_top_compute = false;
-        if (inflight.size() >= 64) inflight.pop_front();
-        inflight.push_back(f);
+        inflight.track(f);
         ++stats.submits_tracked;
         stall_signal();
         struct Done {
@@ -3578,27 +3931,28 @@ struct NativeExecutor::Impl {
         if (lost) return;
         const uint64_t seq = submits_done++;
         const uint64_t t = now_ns();
-        while (!inflight.empty() && inflight.front().seq <= seq) {
-            if (inflight.front().seq == seq) {
-                const uint64_t dt = t - inflight.front().t_ns;
-                if (dt > stats.submit_gpu_max_ns) {
-                    stats.submit_gpu_max_ns = dt;
-                    stats.submit_gpu_max_frame = inflight.front().frame;
-                }
+        if (const InflightSubmit* f = inflight.oldest(); f && f->seq == seq) {
+            const uint64_t dt = t - f->t_ns;
+            if (dt > stats.submit_gpu_max_ns) {
+                stats.submit_gpu_max_ns = dt;
+                stats.submit_gpu_max_frame = f->frame;
             }
-            inflight.pop_front();
         }
+        inflight.complete(seq);
     }
 
     // The submits the GPU had not finished (JSON, oldest first) into stats.device_lost_inflight; kept when
-    // nothing is in flight any more (a second call for the same loss).
+    // nothing is in flight any more (a second call for the same loss). The first entry is the oldest
+    // incomplete submit ("oldest_incomplete": true), the one a DEVICE_HUNG most likely is; submits beyond the
+    // record's capacity were newer and are summarised by a trailing {"dropped_newer": ...} entry.
     void note_lost_inflight() {
         if (inflight.empty()) return;
         const uint64_t t = now_ns();
         std::string o = "[";
-        for (const InflightSubmit& f : inflight) {
+        for (const InflightSubmit& f : inflight.kept()) {
             if (o.size() > 1) o += ", ";
-            o += "{\"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
+            o += "{\"seq\": " + std::to_string(f.seq) + ", \"oldest_incomplete\": " +
+                 (&f == inflight.oldest() ? "true" : "false") + ", \"age_ms\": " + std::to_string((t - f.t_ns) / 1000000ull) + ", \"frame\": " + std::to_string(f.frame) +
                  ", \"command_buffers\": " + std::to_string(f.command_buffers) + ", \"draws\": " + std::to_string(f.draws) +
                  ", \"dispatches\": " + std::to_string(f.dispatches) + ", \"indirect\": " + std::to_string(f.indirect) +
                  ", \"snapshot_bytes\": " + std::to_string(f.snapshot_bytes) +
@@ -3609,6 +3963,13 @@ struct NativeExecutor::Impl {
                  hash_hex(f.top_hash) + "\", \"kind\": \"" + (f.top_compute ? "compute" : "render") +
                  "\", \"avg_ms\": " + std::to_string(f.top_ns / 1000000ull) + ", \"max_ms\": " +
                  std::to_string(f.top_max_ns / 1000000ull) + "}, \"compute_shaders\": " + f.pipes + "}";
+        }
+        if (const auto d = inflight.dropped_summary(); d.count) {
+            if (o.size() > 1) o += ", ";
+            o += "{\"dropped_newer\": " + std::to_string(d.count) + ", \"first_seq\": " + std::to_string(d.first_seq) +
+                 ", \"last_seq\": " + std::to_string(d.last_seq) + ", \"first_frame\": " + std::to_string(d.first_frame) +
+                 ", \"last_frame\": " + std::to_string(d.last_frame) + ", \"draws\": " + std::to_string(d.draws) +
+                 ", \"dispatches\": " + std::to_string(d.dispatches) + "}";
         }
         o += "]";
         stats.device_lost_inflight = o;
@@ -3622,6 +3983,8 @@ struct NativeExecutor::Impl {
         frame_pass_count = 0;
         dump_passes.clear();
         dump_storage.clear();
+        dump_run_ends.clear();
+        dump_run_storage.clear();
         dump_work.clear();
         dump_sampled.clear();
         if (!options.dump_targets_at.empty()) frame_start_counters = dump_counters_now();
@@ -3654,6 +4017,15 @@ struct NativeExecutor::Impl {
     // invalid object is never hidden from the report; the caller marks the object invalid.
     // Dawn's error scopes are synchronous: the pop's callback runs inside PopErrorScope (AllowSpontaneous), so
     // no WaitAny round trip per created object; WaitAny only when it did not.
+    // A creation replayed onto a recovered device (journal_replay) raises the error it raised the first time
+    // (a title layout over a per-stage limit, ...): counted apart, not as a new device error.
+    bool replayed_error() {
+        if (!replaying) return false;
+        ++stats.recovery_replay_device_errors;
+        device_error_kinds.record_replayed();
+        return true;
+    }
+
     template <class F>
     bool created_valid(F&& create) {
         device.PushErrorScope(wgpu::ErrorFilter::Validation);
@@ -3676,6 +4048,7 @@ struct NativeExecutor::Impl {
             instance.WaitAny(fut, kWaitForever);
         }
         if (!sr.error) return true;
+        if (replayed_error()) return false;
         ++stats.device_errors;
         stats.last_device_error = sr.message;
         device_error_kinds.record(cur_opcode, sr.message);
@@ -4290,6 +4663,8 @@ struct NativeExecutor::Impl {
         bd.usage = static_cast<wgpu::BufferUsage>(c.usage_flags);
         // A storage buffer can be copied (an aliasing read-only binding is bound through a copy).
         if (c.usage_flags & 0x80u) bd.usage |= wgpu::BufferUsage::CopySrc;
+        // --dump-inputs copies whatever a dumped draw binds (a mappable-for-read buffer may not be a copy source).
+        if (!options.dump_inputs.empty() && !(bd.usage & wgpu::BufferUsage::MapRead)) bd.usage |= wgpu::BufferUsage::CopySrc;
         // ... and it can be read as a uniform: D3D12 root CBVs address any buffer, and a bind group layout
         // entry of type uniform over a buffer without the usage is a validation error.
         bd.usage |= static_cast<wgpu::BufferUsage>(buffer_usage_with_uniform(c.usage_flags));
@@ -4474,7 +4849,8 @@ struct NativeExecutor::Impl {
 
     // `pipelineCache.createBindGroupLayoutFromReflection(desc)` / `device.createBindGroupLayout`.
     // false: an entry Dawn cannot take (counted; the worker's createBindGroupLayout would throw).
-    bool make_bgl_from_entries(const std::vector<reflect::LayoutEntryDesc>& entries, wgpu::BindGroupLayout* out) {
+    bool make_bgl_from_entries(const std::vector<reflect::LayoutEntryDesc>& entries, wgpu::BindGroupLayout* out,
+                               const std::string& label = {}) {
         using K = reflect::LayoutEntryDesc::Kind;
         std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
         for (size_t i = 0; i < entries.size(); ++i) {
@@ -4526,6 +4902,7 @@ struct NativeExecutor::Impl {
             }
         }
         wgpu::BindGroupLayoutDescriptor d{};
+        if (!label.empty()) d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
         *out = device.CreateBindGroupLayout(&d);
@@ -4566,9 +4943,16 @@ struct NativeExecutor::Impl {
         return true;
     }
 
+    // The label of a layout the executor builds itself, naming the path that built it: Dawn quotes labels
+    // in its validation messages ("bind group layout ... does not match"), and device_error_kinds folds
+    // digits, so the group index is a letter (group 0 = "ga").
+    static std::string path_label(const char* path, int group) {
+        return std::string(path) + "-g" + static_cast<char>('a' + group);
+    }
+
     // A bind group layout of WGSL bindings (a fitted group): buffers without a minimum size (checked
     // at the draw against the shader, like the title's own entries), the rest as the remap synthesizes.
-    wgpu::BindGroupLayout wgsl_bgl(const std::vector<FitBinding>& fb) {
+    wgpu::BindGroupLayout wgsl_bgl(const std::vector<FitBinding>& fb, const std::string& label) {
         std::vector<wgpu::BindGroupLayoutEntry> wes(fb.size());
         for (size_t i = 0; i < fb.size(); ++i) {
             const SynthLayoutEntry se = synth_layout_entry(fb[i].b);
@@ -4599,6 +4983,7 @@ struct NativeExecutor::Impl {
             }
         }
         wgpu::BindGroupLayoutDescriptor d{};
+        d.label = {label.data(), label.size()};
         d.entryCount = wes.size();
         d.entries = wes.data();
         return device.CreateBindGroupLayout(&d);
@@ -4626,6 +5011,7 @@ struct NativeExecutor::Impl {
             wes[i].size = wgpu::kWholeSize;
         }
         wgpu::BindGroupDescriptor bd{};
+        bd.label = {"pg-fit-dummy", WGPU_STRLEN};
         bd.layout = bgl;
         bd.entryCount = wes.size();
         bd.entries = wes.data();
@@ -4709,6 +5095,7 @@ struct NativeExecutor::Impl {
             std::vector<wgpu::BindGroupLayoutEntry> wes(bb.size());
             for (size_t i = 0; i < bb.size(); ++i) to_wgpu_layout_entry(bb[i], &wes[i]);
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"pg-fit-bybinding", WGPU_STRLEN};
             d.entryCount = wes.size();
             d.entries = wes.data();
             bgls[0] = device.CreateBindGroupLayout(&d);
@@ -4721,7 +5108,7 @@ struct NativeExecutor::Impl {
             if (g == 0 && by_binding) continue;
             const std::vector<FitBinding> none;
             const std::vector<FitBinding>& fb = src[g] == FitSource::Wgsl ? wg[g] : none;
-            bgls[g] = fb.empty() ? empty_bgl() : wgsl_bgl(fb);
+            bgls[g] = fb.empty() ? empty_bgl() : wgsl_bgl(fb, path_label("pg-fit-wgsl", static_cast<int>(g)));
             if (g > 0 && src[g] == FitSource::Wgsl) ++stats.layout_fit_wgsl_groups;
             // Group 0 with bindings is the remap's; everything else the stream does not bind gets dummies.
             if (g == 0 && !fb.empty()) continue;
@@ -4729,6 +5116,7 @@ struct NativeExecutor::Impl {
             fd.groups[g] = fit_dummy_group(bgls[g], fb);
         }
         wgpu::PipelineLayoutDescriptor pd{};
+        pd.label = {"pg-fit", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
         wgpu::PipelineLayout fitted_pl = device.CreatePipelineLayout(&pd);
@@ -4775,10 +5163,11 @@ struct NativeExecutor::Impl {
         std::vector<wgpu::BindGroupLayout> bgls;
         for (auto& g : r.groups) {
             wgpu::BindGroupLayout bgl;
-            if (!make_bgl_from_entries(g, &bgl)) return {};
+            if (!make_bgl_from_entries(g, &bgl, path_label("pg-refl", static_cast<int>(bgls.size())))) return {};
             bgls.push_back(std::move(bgl));
         }
         wgpu::PipelineLayoutDescriptor pd{};
+        pd.label = {"pg-refl", WGPU_STRLEN};
         pd.bindGroupLayoutCount = bgls.size();
         pd.bindGroupLayouts = bgls.data();
         wgpu::PipelineLayout pl = device.CreatePipelineLayout(&pd);
@@ -4959,7 +5348,11 @@ struct NativeExecutor::Impl {
             e->pending = false;
             e->queued = true;
             ++stats.shader_async_queued;
-            shader_workers.submit([dev = device, pk = pack, e] { materialize_on_worker(dev, pk, *e); });
+            g_compile_pending.fetch_add(1, std::memory_order_relaxed);
+            shader_workers.submit([dev = device, pk = pack, e] {
+                materialize_on_worker(dev, pk, *e);
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
+            });
             return true;
         }
         if (!e->queued) return false;
@@ -5333,10 +5726,13 @@ struct NativeExecutor::Impl {
         // this opcode instead of reaching the uncaptured callback as an unattributed error, which would arm the
         // per-packet diagnostic scopes (error_scope_active) for the next kErrorScopeAutoPresents presents.
         // The error texture is kept, as before (the worker keeps its invalid GPUTexture too).
+        const uint64_t create_t0 = now_ns();
         const bool valid = created_valid([&] {
             e.texture = device.CreateTexture(&td);
             if (e.texture) e.default_view = e.texture.CreateView();
         });
+        const uint64_t create_ns = now_ns() - create_t0;
+        stats.texture_create.note(create_ns);
         if (!e.texture) {
             packet_error(op, "CreateTexture " + std::to_string(id) + ": createTexture failed");
             return;
@@ -5410,6 +5806,7 @@ struct NativeExecutor::Impl {
         layout.bytesPerRow = plan.bytes_per_row ? plan.bytes_per_row : wgpu::kCopyStrideUndefined;
         layout.rowsPerImage = plan.rows_per_image ? plan.rows_per_image : wgpu::kCopyStrideUndefined;
         const wgpu::Extent3D size{plan.width, plan.height, plan.depth};
+        t.dirty_by |= kDirtyWrite;
         queue.WriteTexture(&dst, p.payload + 48, w.data_len, &layout, &size);
         ++t.depth_gen;
         ++stats.texture_uploads;
@@ -5419,6 +5816,8 @@ struct NativeExecutor::Impl {
     // ---- ClearTexture (opcode 63, clear_model.h) ----
 
     static constexpr uint64_t kZeroBufferBytes = 4ull << 20;
+    static constexpr uint8_t kDirtyWrite = 1;  // a WriteTexture landed
+    static constexpr uint8_t kDirtyCopy = 2;   // a CopyTexture (or its transcode) wrote it
 
     // Records the texture as pending: its zero copies go into the next submitted encoder.
     void clear_texture(uint32_t id) {
@@ -5428,13 +5827,17 @@ struct NativeExecutor::Impl {
             ++stats.clears_missing;  // never created here (a lazy create): it is created zero later
             return;
         }
-        const TextureEntry& t = it->second;
+        TextureEntry& t = it->second;
         const FormatInfo& fi = format_info(t.geom.format);
         if (format_is_depth_or_stencil(t.geom.format) || t.sample_count > 1 || fi.bytes == 0 ||
             (t.usage & GpuTextureUsage::CopyDst) == 0) {
             packet_error(op, "ClearTexture " + std::to_string(id) + ": not a single-sample color COPY_DST texture");
             return;
         }
+        // A texture only the GPU copy / write paths can fill, and none did since it was created or zeroed,
+        // reads zero already (Dawn zero-initializes a new texture): nothing to clear. Textures a pass or a
+        // dispatch can write (storage / render attachment) are never provably clean.
+        const bool gpu_writable = (t.usage & (GpuTextureUsage::StorageBinding | GpuTextureUsage::RenderAttachment)) != 0;
         ClearGeometry g;
         g.width = t.geom.width;
         g.height = t.geom.height;
@@ -5444,7 +5847,20 @@ struct NativeExecutor::Impl {
         g.block_w = fi.compressed ? fi.block_w : 1;
         g.block_h = fi.compressed ? fi.block_h : 1;
         g.block_bytes = fi.bytes;
-        pending_clears[id].reset(g);
+        PendingClear pc;
+        pc.reset(g);
+        const uint32_t reason = gpu_writable ? 2u : (t.dirty_by & kDirtyWrite) ? 0u : 1u;
+        if (!gpu_writable && t.dirty_by == 0) {
+            ++stats.clears_skipped_clean;
+            stats.clear_bytes_skipped += pc.total_bytes();
+            return;
+        }
+        ++stats.clear_reason_count[reason];
+        stats.clear_reason_bytes[reason] += pc.total_bytes();
+        const uint64_t tb = pc.total_bytes();
+        ++stats.clear_size_count[tb < (64u << 10) ? 0 : tb < (1u << 20) ? 1 : tb < (4u << 20) ? 2 : tb < (16u << 20) ? 3 : 4];
+        t.dirty_by = 0;
+        pending_clears[id] = std::move(pc);
         ++stats.textures_cleared;
     }
 
@@ -5994,6 +6410,7 @@ struct NativeExecutor::Impl {
     wgpu::BindGroupLayout empty_bgl() {
         if (!empty_layout) {
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"pg-empty", WGPU_STRLEN};
             empty_layout = device.CreateBindGroupLayout(&d);
         }
         return empty_layout;
@@ -6124,6 +6541,7 @@ struct NativeExecutor::Impl {
             std::vector<wgpu::BindGroupLayoutEntry> wes(entries.size());
             for (size_t i = 0; i < entries.size(); ++i) to_wgpu_layout_entry(entries[i], &wes[i]);
             wgpu::BindGroupLayoutDescriptor d{};
+            d.label = {"t-bgl", WGPU_STRLEN};  // the title's (path_label names the executor's own)
             d.entryCount = wes.size();
             d.entries = wes.data();
             layout_valid = created_valid([&] { layout = device.CreateBindGroupLayout(&d); });
@@ -6203,6 +6621,7 @@ struct NativeExecutor::Impl {
             entry_groups.push_back(std::move(eg));
         }
         wgpu::PipelineLayoutDescriptor d{};
+        d.label = {"t-pl", WGPU_STRLEN};
         d.bindGroupLayoutCount = layouts.size();
         d.bindGroupLayouts = layouts.data();
         PlEntry e;
@@ -6278,6 +6697,7 @@ struct NativeExecutor::Impl {
         if (pl) d.layout = *pl;
         d.a = std::move(a);
         d.b = std::move(b);
+        d.replay = replaying;
         m[id] = std::move(d);
         ++stats.pipelines_deferred;
         stats.pipelines_deferred_max = std::max<uint64_t>(stats.pipelines_deferred_max, deferred_render.size() + deferred_compute.size());
@@ -6550,9 +6970,11 @@ struct NativeExecutor::Impl {
 
     void create_render_async(const wgpu::RenderPipelineDescriptor& rd, RenderPipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateRenderPipelineAsync(
             &rd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::RenderPipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->render = std::move(pl);
@@ -6564,9 +6986,11 @@ struct NativeExecutor::Impl {
 
     void create_compute_async(const wgpu::ComputePipelineDescriptor& cd, ComputePipelineEntry* e) {
         auto state = std::make_shared<PendingPipe>();
+        g_compile_pending.fetch_add(1, std::memory_order_relaxed);
         e->future = device.CreateComputePipelineAsync(
             &cd, wgpu::CallbackMode::AllowProcessEvents,
             [state](wgpu::CreatePipelineAsyncStatus s, wgpu::ComputePipeline pl, wgpu::StringView msg) {
+                g_compile_pending.fetch_sub(1, std::memory_order_relaxed);
                 state->done = true;
                 state->status = s;
                 if (s == wgpu::CreatePipelineAsyncStatus::Success) state->compute = std::move(pl);
@@ -6627,6 +7051,13 @@ struct NativeExecutor::Impl {
         if (it == m.end()) return;
         DeferredPipe d = std::move(it->second);
         m.erase(it);
+        // A recovery's pipeline built after its replay (its shader was on a worker): a recompile too.
+        struct RecompileScope {
+            Impl* self;
+            bool on;
+            PipeCounters before;
+            ~RecompileScope() { if (on) self->settle_recompiles(before); }
+        } recompile_scope{this, d.replay && !replaying, pipe_counters()};
         account_worker_shader(*d.a);
         if (d.b) account_worker_shader(*d.b);
         const PlEntry* pl = d.layout ? &*d.layout : nullptr;
@@ -6744,6 +7175,7 @@ struct NativeExecutor::Impl {
 
     void note_pipeline_pending(uint64_t hash, bool dispatch) {
         ++stats.pipeline_pending_skips;
+        pipeline_pending_table().record(hash, dispatch, stats.present_packets);
         d3d12_guest::drop_table().record(hash, d3d12_guest::DropTable::Reason::PipelinePending, dispatch);
     }
 
@@ -6764,14 +7196,18 @@ struct NativeExecutor::Impl {
     }
 
     void pipe_failed(const PendingPipe& st, const char* what, const AsyncSlot& slot) {
-        ++stats.async_pipeline_failures;
         slot.failed = true;
+        const std::string kind = classify_pipeline_failure(st.message);
+        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
+        if (replayed_pipeline_failure(stats.async_failure_groups, group, replaying || stats.recoveries != 0)) {
+            ++stats.recovery_replay_pipeline_failures;
+            return;
+        }
+        ++stats.async_pipeline_failures;
         const std::string msg = std::string("async ") + what + " pipeline [vs=" + hash_hex(slot.vs_hash) +
                                 " fs=" + hash_hex(slot.fs_hash) + "]: " + st.message;
         stats.last_device_error = msg;
-        const std::string kind = classify_pipeline_failure(st.message);
         ++stats.async_failure_kinds[kind];
-        const std::string group = failure_group_key(kind, slot.vs_hash, slot.fs_hash);
         if (++stats.async_failure_groups[group] == 1) stats.async_failure_samples[group] = failure_sample(st.message);
         if (stats.device_error_log.size() < 20) stats.device_error_log.push_back(msg);
         if (stats.async_pipeline_failures <= 16) std::fprintf(stderr, "[native_exec] %s\n", msg.substr(0, 600).c_str());
@@ -6834,12 +7270,18 @@ struct NativeExecutor::Impl {
     }
 
     // Budgeted: null while the compile is still running past the frame's wait budget.
+    void note_pipe_use(const AsyncSlot& e) {
+        e.use_last = stats.present_packets + 1;
+        ++e.use_count;
+    }
     const wgpu::RenderPipeline* resolve_budgeted(const RenderPipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::RenderPipeline& p = resolve(e);
         return e.failed ? nullptr : &p;  // a failed compile is never handed to an encoder
     }
     const wgpu::ComputePipeline* resolve_budgeted(const ComputePipelineEntry& e) {
+        note_pipe_use(e);
         if (e.pending && !await_pipe(e)) return nullptr;
         const wgpu::ComputePipeline& p = resolve(e);
         return e.failed ? nullptr : &p;
@@ -7387,7 +7829,8 @@ struct NativeExecutor::Impl {
     template <class Pick>
     void register_bg_info(const wgpu::BindGroup& g, const wgpu::BindGroupLayout& layout,
                           std::vector<wgpu::BindGroupEntry> entries, Pick pick,
-                          const std::vector<uint8_t>& tex_writable = {}) {
+                          const std::vector<uint8_t>& tex_writable = {},
+                          std::vector<std::pair<uint32_t, uint32_t>> dummies = {}) {
         if (!g) return;
         auto info = std::make_shared<BgInfo>();
         info->group = g;
@@ -7423,7 +7866,8 @@ struct NativeExecutor::Impl {
             if (!pick(i, bi)) continue;
             info->bufs.push_back(std::move(bi));
         }
-        if (info->bufs.empty() && info->texs.empty()) return;
+        info->dummies = std::move(dummies);
+        if (info->bufs.empty() && info->texs.empty() && info->dummies.empty()) return;
         if (bg_infos.size() >= 16384) bg_infos.clear();  // only costs a missed fix for groups still live
         bg_infos[g.Get()] = std::move(info);
     }
@@ -7555,6 +7999,8 @@ struct NativeExecutor::Impl {
         bool real_buffer = false, writable = false;  // a real (non-dummy) buffer, bound to a read-write storage entry
         bool tex_writable = false;                   // a real texture view bound to a writable storage-texture entry
         int dyn_rank = -1;
+        bool dummy = false;        // bound to an executor dummy (BgInfo::dummies)
+        uint32_t resource_id = 0;  // the stream's resource id
     };
     struct BgScratch {
         std::vector<BgPending> entries;
@@ -7672,8 +8118,10 @@ struct NativeExecutor::Impl {
                 rs.copyable = !format_is_depth(t.geom.format) && !format_is_bc(t.geom.format) && t.sample_count == 1 &&
                               !t.bc3d_fallback && !(view_fmt && format_is_depth(view_fmt));
             };
+            pe.resource_id = e.resource_id;
             auto use_dummy = [&](const LayoutEntry& l) {
                 const Dummy d = dummy_resource(l, h.layout_id);
+                pe.dummy = true;
                 pe.buffer = d.buffer;
                 pe.offset = 0;
                 pe.size = wgpu::kWholeSize;
@@ -8003,12 +8451,16 @@ struct NativeExecutor::Impl {
             for (size_t i = 0; i < entries.size(); ++i) tex_w[i] = entries[i].tex_writable ? 1 : 0;
             // The usage record below keeps the entries too: a copy for it, else they move into the registry.
             const bool keep_wes = !uses.uses.empty();
+            std::vector<std::pair<uint32_t, uint32_t>> dummies;
+            if (!options.dump_inputs.empty())
+                for (const BgPending& pe : entries)
+                    if (pe.dummy) dummies.emplace_back(pe.binding, pe.resource_id);
             register_bg_info(bind_groups[h.id], rec.layout, keep_wes ? wes : std::move(wes), [&](size_t i, BgBufInfo& bi) {
                 if (!entries[i].real_buffer) return false;
                 bi.writable = entries[i].writable;
                 bi.dyn_rank = entries[i].dyn_rank;
                 return true;
-            }, tex_w);
+            }, tex_w, std::move(dummies));
         }
         bg_descs[h.id] = std::move(desc);
         if (view_dim_dummied) view_dim_dummy_bg_ids.insert(h.id);
@@ -8728,6 +9180,7 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             cut();
+            if (!input_caps.empty()) s.inputs_copy(*this);
             dirty_binds = want_mask;
             subst_applied = drop_applied = 0;
             scope.clear();
@@ -8798,6 +9251,29 @@ struct NativeExecutor::Impl {
         bool occ_seg_open = false;  // the active render pass has the active queries' slot begun
         std::vector<GuestOcclusionQuery> occ_done;
         uint32_t occ_used = 0;  // pool slots taken in this encoder
+        // --dump-probe: the probed draws of this encoder (two pool slots each; resolved by probe_resolve).
+        struct Probe {
+            uint32_t passed_slot = 0, covered_slot = 0, pass = 0;
+            uint64_t hash = 0;
+            std::string skipped;  // non-empty: not probed, why
+            wgpu::RenderPipeline pipe;
+        };
+        std::vector<Probe> probes;
+        // --dump-inputs: the dumped draws of this encoder whose ranges are copied out when their pass ends
+        // (Impl::inputs_copy).
+        struct InputCap {
+            struct Range {
+                std::string label;
+                wgpu::Buffer buf;
+                WatchCopy c;
+                uint64_t at = 0;  // in the staging buffer
+            };
+            uint32_t seq = 0;
+            std::string head;
+            std::vector<Range> ranges;
+            std::shared_ptr<ShaderEntry> vs, fs;
+        };
+        std::vector<InputCap> input_caps;
         void occ_seg_close() {
             if (!occ_seg_open) return;
             occ_seg_open = false;
@@ -8885,6 +9361,7 @@ struct NativeExecutor::Impl {
             reset_render_pass_state();
             reset_compute_pass_state();
             if (ended) cut();
+            if (!input_caps.empty()) s.inputs_copy(*this);
             proxies.clear();
             proxy_reload = false;
             render_area.reset();
@@ -9041,6 +9518,7 @@ struct NativeExecutor::Impl {
         }
         if (!options.dump_targets_at.empty()) dump_note_pass(b);
         e.end_active();
+        if (!options.dump_targets_at.empty()) dump_note_run_end(e.enc);
         refresh_depth_twins(e.enc, &e);
         for (uint32_t i = 0; i < b.color_count; ++i) {  // a norm16 color target: its float twin goes stale
             auto cit = b.colors[i].swapchain ? textures.end() : textures.find(b.colors[i].texture_id);
@@ -9173,6 +9651,7 @@ struct NativeExecutor::Impl {
         if (timer_pass(e, d3d12_guest::GpuPassKind::Render, lookahead_hash(e, e.idx + 1, false), &tw))
             rp.timestampWrites = &tw;
         e.seg_begin(tw, rp.timestampWrites != nullptr, lookahead_hash(e, e.idx + 1, false));
+        if (!occ_pool && probe_on()) ensure_occlusion_pool();
         rp.occlusionQuerySet = occ_pool;  // guest occlusion queries count this pass's draws (occ_before_draw)
         e.reset_render_pass_state();
         e.rpass = e.enc.BeginRenderPass(&rp);
@@ -9400,10 +9879,18 @@ struct NativeExecutor::Impl {
             remap_before_draw(e);
             if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                e.rpass.Draw(d->vertex_count, clamp_draw_instances(d->vertex_count, d->instance_count), d->first_vertex,
-                             d->first_instance);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    e.rpass.Draw(d->vertex_count, clamp_draw_instances(d->vertex_count, d->instance_count),
+                                 d->first_vertex, d->first_instance);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, "draw", d->vertex_count, d->instance_count, d->first_vertex, 0, d->first_instance, nullptr, 0);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty())
+                    dump_note_work(e, false, "v" + std::to_string(d->vertex_count) + "x" + std::to_string(d->instance_count));
             }
         } else if (const auto* di = std::get_if<DrawIndexedCmd>(&cmd)) {
             e.had_explicit_compute = false;
@@ -9411,10 +9898,19 @@ struct NativeExecutor::Impl {
             remap_before_draw(e);
             if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                e.rpass.DrawIndexed(di->index_count, clamp_draw_instances(di->index_count, di->instance_count),
-                                    di->first_index, di->base_vertex, di->first_instance);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    e.rpass.DrawIndexed(di->index_count, clamp_draw_instances(di->index_count, di->instance_count),
+                                        di->first_index, di->base_vertex, di->first_instance);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, "indexed", di->index_count, di->instance_count, di->first_index, di->base_vertex,
+                                di->first_instance, nullptr, 0);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty())
+                    dump_note_work(e, false, "i" + std::to_string(di->index_count) + "x" + std::to_string(di->instance_count));
             }
         } else if (const auto* in = std::get_if<IndirectCmd>(&cmd)) {
             auto it = buffers.find(in->id);
@@ -9435,10 +9931,18 @@ struct NativeExecutor::Impl {
                 alias_post_dispatch(e);
             } else if (draw_allowed(e) && flush_binds(e)) {
                 occ_before_draw(e);
-                if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
-                else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
+                const auto draw = [&] {
+                    if (in->kind == 1) e.rpass.DrawIndexedIndirect(it->second.buffer, in->offset);
+                    else e.rpass.DrawIndirect(it->second.buffer, in->offset);
+                };
+                draw();
+                if (probe >= 0) probe_end(e, probe, draw);
+                if (!options.dump_inputs.empty())
+                    inputs_note(e, in->kind == 1 ? "indexed-indirect" : "indirect", 0, 0, 0, 0, 0, &it->second.buffer,
+                                in->offset);
                 ++stats.draws;
-                if (!options.dump_targets_at.empty()) dump_note_work(e, false);
+                if (!options.dump_targets_at.empty()) dump_note_work(e, false, in->kind == 1 ? "indexed-indirect" : "indirect");
                 ++sub_indirect;
             }
         } else if (const auto* sc = std::get_if<SetComputePipelineCmd>(&cmd)) {
@@ -9678,6 +10182,413 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         }
         query_sets[c.id] = std::move(qs);
         ++stats.query_sets_created;
+    }
+
+    // ---- --dump-probe (native_executor.h): occlusion counts of a dumped frame's draws as run / covering ----
+
+    std::filesystem::path dump_dir_now() const {
+        const std::filesystem::path base =
+            options.dump_targets_dir.empty() ? shot_dir / "targets" : std::filesystem::path(options.dump_targets_dir);
+        return base / ("present-" + std::to_string(frame_count));
+    }
+    bool probe_on() const { return !options.dump_targets_at.empty() && (options.dump_probe_all || !options.dump_probe.empty()); }
+    static constexpr size_t kMaxProbesPerEncoder = 1024;
+    std::unordered_map<uint64_t, std::shared_ptr<RenderPipelineEntry>> probe_pipes;  // by pipeline id and pass formats
+    struct ProbeRead {
+        wgpu::Buffer buf;  // MapRead, `slots` u64 occlusion results
+        uint32_t slots = 0;
+        std::vector<Encoder::Probe> probes;
+        std::filesystem::path dir;
+    };
+    std::vector<ProbeRead> probe_reads;  // resolved this encoder, mapped by probe_collect after the submit
+
+    // The probe variant of a pipeline: its shaders and layout (so the bound groups stay valid), the pass's
+    // attachment formats, depth / stencil Always, no depth / stencil / colour writes, culling off, full sample mask.
+    const wgpu::RenderPipeline* probe_pipeline(uint32_t id, const RenderPipelineEntry& base, const PassFormats& pf,
+                                               std::string* why) {
+        if (!base.rebuild || !base.rebuild->layout || base.auto_meta.remap) {
+            *why = "auto / remapped layout";
+            return nullptr;
+        }
+        const PipelineRebuild& rb = *base.rebuild;
+        if (rb.fs) {
+            const ShaderBindingAccess& acc = access_of(*rb.fs);
+            bool writes = !acc.known;
+            for (const BindingAccessEntry& b : acc.entries) writes = writes || b.access == BindingAccess::Written;
+            if (writes) {
+                *why = "fragment stage writes storage";
+                return nullptr;
+            }
+        }
+        const uint64_t key = uint64_t{id} * 0x9E3779B97F4A7C15ull ^ (pf.known ? pf.hash() : 0);
+        auto [it, fresh] = probe_pipes.try_emplace(key);
+        if (fresh) {
+            it->second = std::make_shared<RenderPipelineEntry>();
+            GpuCreateRenderPipeline2Payload h = rb.h;
+            GpuRenderPipelineKey& k = h.key;
+            constexpr uint8_t always = 8;  // compare function code (wgpu_compare)
+            k.depth_stencil.depth_compare = always;
+            k.depth_stencil.depth_write_enabled = 0;
+            for (GpuStencilFaceKey* f : {&k.depth_stencil.stencil_front, &k.depth_stencil.stencil_back})
+                *f = GpuStencilFaceKey{always, 0, 0, 0};
+            k.depth_stencil.stencil_write_mask = 0;
+            k.depth_stencil.depth_bias = 0;
+            k.depth_stencil.depth_bias_slope_scale_bits = 0;
+            k.depth_stencil.depth_bias_clamp_bits = 0;
+            k.primitive.cull_mode = 0;
+            for (GpuColorTargetKey& t : k.color_targets) {
+                t.write_mask = 0;
+                t.blend_enabled = 0;
+            }
+            k.multisample.mask = 0xFFFFFFFFu;
+            k.multisample.alpha_to_coverage_enabled = 0;
+            if (!build_render_pipeline2(h, &*rb.layout, *rb.vs, rb.fs.get(), pf.known ? &pf : nullptr, it->second.get()))
+                it->second->failed = true;
+        }
+        const RenderPipelineEntry& pe = *it->second;
+        const wgpu::RenderPipeline& p = resolve(pe);
+        if (pe.failed || !p) {
+            *why = "probe pipeline failed";
+            return nullptr;
+        }
+        return &p;
+    }
+
+    // Before a draw: whether it is probed (the index of its Encoder::Probe, the passed-query begun), else -1.
+    int probe_begin(Encoder& e) {
+        if (!probe_on() || !dump_wanted_now() || !e.rpass || !e.active_pipeline) return -1;
+        auto it = render_pipelines.find(*e.active_pipeline);
+        if (it == render_pipelines.end()) return -1;
+        const RenderPipelineEntry& base = it->second;
+        if (!options.dump_probe_all) {
+            bool hit = false;
+            for (uint64_t h : options.dump_probe) hit = hit || h == base.perf_hash || h == base.vs_hash || h == base.fs_hash;
+            if (!hit) return -1;
+        }
+        if (e.probes.size() >= kMaxProbesPerEncoder) return -1;
+        Encoder::Probe pr;
+        pr.hash = base.perf_hash;
+        pr.pass = dump_passes.empty() ? 0 : static_cast<uint32_t>(dump_passes.size() - 1);
+        if (!e.explicit_pass || !occ_pool) pr.skipped = "not in an explicit pass with the occlusion pool";
+        else if (e.occ_seg_open) pr.skipped = "a guest occlusion query is active";
+        else if (e.occ_used + 2 > kOcclusionPoolSlots) pr.skipped = "occlusion pool full";
+        else if (const wgpu::RenderPipeline* p = probe_pipeline(*e.active_pipeline, base, e.pass_fmt, &pr.skipped)) pr.pipe = *p;
+        e.probes.push_back(std::move(pr));
+        Encoder::Probe& q = e.probes.back();
+        if (!q.skipped.empty()) return -1;
+        q.passed_slot = e.occ_used;
+        q.covered_slot = e.occ_used + 1;
+        e.occ_used += 2;
+        e.rpass.BeginOcclusionQuery(q.passed_slot);
+        return static_cast<int>(e.probes.size() - 1);
+    }
+
+    // After the title's draw: ends its query, draws it again with the probe variant under the second one and puts
+    // the title's pipeline back (the bound groups, buffers and dynamic state stay).
+    template <class Draw>
+    void probe_end(Encoder& e, int idx, const Draw& draw) {
+        e.rpass.EndOcclusionQuery();
+        const Encoder::Probe& q = e.probes[static_cast<size_t>(idx)];
+        e.set_render_pipeline(q.pipe);
+        e.rpass.BeginOcclusionQuery(q.covered_slot);
+        draw();
+        e.rpass.EndOcclusionQuery();
+        e.set_render_pipeline(e.cur_rpipe);
+    }
+
+    // No pass open, before occ_fold resets the pool: copies the encoder's probe results out.
+    void probe_resolve(Encoder& e) {
+        if (e.probes.empty()) return;
+        ProbeRead r;
+        for (const Encoder::Probe& q : e.probes)
+            if (q.skipped.empty()) r.slots = std::max(r.slots, q.covered_slot + 1);
+        if (r.slots) {
+            wgpu::BufferDescriptor bd{};
+            bd.size = uint64_t{r.slots} * 8;
+            bd.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
+            wgpu::Buffer resolved = device.CreateBuffer(&bd);
+            e.enc.ResolveQuerySet(occ_pool, 0, r.slots, resolved, 0);
+            bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+            r.buf = device.CreateBuffer(&bd);
+            e.enc.CopyBufferToBuffer(resolved, 0, r.buf, 0, bd.size);
+        }
+        r.probes = std::move(e.probes);
+        e.probes.clear();
+        r.dir = dump_dir_now();
+        probe_reads.push_back(std::move(r));
+    }
+
+    static void probe_write(const ProbeRead& r, const uint64_t* results) {
+        std::string text;
+        for (const Encoder::Probe& q : r.probes) {
+            if (!q.skipped.empty()) {
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "pass %u draw 0x%016llx not probed: ", q.pass,
+                              static_cast<unsigned long long>(q.hash));
+                text += buf + q.skipped + "\n";
+            } else {
+                text += probe_text(q.pass, q.hash, results ? results[q.passed_slot] : 0,
+                                   results ? results[q.covered_slot] : 0) +
+                        (results ? "" : " (read-back failed)") + "\n";
+            }
+        }
+        std::error_code ec;
+        std::filesystem::create_directories(r.dir, ec);
+        std::ofstream f(r.dir / "probes.txt", std::ios::binary | std::ios::app);
+        f << text;
+        std::fprintf(stderr, "[native_exec] draw probes (%s):\n%s", (r.dir / "probes.txt").string().c_str(), text.c_str());
+    }
+
+    // After the submit: maps each resolved probe buffer and appends its lines to probes.txt.
+    void probe_collect() {
+        for (ProbeRead& r : probe_reads) {
+            if (!r.buf) {
+                probe_write(r, nullptr);
+                continue;
+            }
+            struct Pending {
+                Impl* self;
+                ProbeRead r;
+            };
+            auto* pend = new Pending{this, std::move(r)};
+            ++pending_maps;
+            const wgpu::Buffer buf = pend->r.buf;
+            buf.MapAsync(
+                wgpu::MapMode::Read, 0, uint64_t{pend->r.slots} * 8, wgpu::CallbackMode::AllowProcessEvents,
+                [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
+                    if (st == wgpu::MapAsyncStatus::Success) {
+                        const auto* v =
+                            static_cast<const uint64_t*>(pd->r.buf.GetConstMappedRange(0, uint64_t{pd->r.slots} * 8));
+                        probe_write(pd->r, v);
+                        pd->r.buf.Unmap();
+                    } else {
+                        probe_write(pd->r, nullptr);
+                    }
+                    --pd->self->pending_maps;
+                    delete pd;
+                },
+                pend);
+        }
+        probe_reads.clear();
+    }
+
+    // ---- --dump-inputs (native_executor.h): the buffers a dumped frame's draws of the given pipelines read ----
+
+    static constexpr uint32_t kMaxInputDumpsPerHash = 3;
+    static constexpr uint64_t kInputDumpVertexCap = 256 * 1024, kInputDumpBindCap = 64 * 1024;
+    std::unordered_map<uint64_t, uint32_t> inputs_taken;  // per matched hash, in the dumped frame inputs_frame
+    uint64_t inputs_frame = ~uint64_t{0};
+    uint32_t inputs_seq = 0;
+    struct InputRead {
+        wgpu::Buffer buf;  // MapRead: the cap's ranges at their `at`
+        uint64_t bytes = 0;
+        Encoder::InputCap cap;
+        std::filesystem::path dir;
+    };
+    std::vector<InputRead> input_reads;  // copied this encoder, mapped by inputs_collect after the submit
+
+    // After a draw: whether it is dumped; if so its layout, arguments and bound ranges are noted (copied when the
+    // pass ends: buffers keep what the pass read until then, a later pass of the encoder may overwrite them).
+    void inputs_note(Encoder& e, const char* kind, uint32_t count, uint32_t instances, uint32_t first, int32_t base_vertex,
+                     uint32_t first_instance, const wgpu::Buffer* indirect, uint64_t indirect_offset) {
+        if (!dump_wanted_now() || !e.rpass || !e.active_pipeline) return;
+        auto it = render_pipelines.find(*e.active_pipeline);
+        if (it == render_pipelines.end()) return;
+        const RenderPipelineEntry& base = it->second;
+        uint64_t hit = 0;
+        for (uint64_t h : options.dump_inputs)
+            if (h == base.perf_hash || h == base.vs_hash || h == base.fs_hash) hit = h;
+        if (!hit) return;
+        if (inputs_frame != frame_count) {
+            inputs_frame = frame_count;
+            inputs_taken.clear();
+        }
+        if (inputs_taken[hit]++ >= kMaxInputDumpsPerHash) return;
+        const bool plain = !std::strcmp(kind, "draw"), indexed = !std::strcmp(kind, "indexed");
+        Encoder::InputCap cap;
+        cap.seq = inputs_seq++;
+        char buf[320];
+        std::snprintf(buf, sizeof buf,
+                      "input %u: pass %u pipeline %u perf 0x%016llx vs 0x%016llx fs 0x%016llx %s count %u instances %u "
+                      "first %u base_vertex %d first_instance %u",
+                      cap.seq, dump_passes.empty() ? 0u : static_cast<uint32_t>(dump_passes.size() - 1), *e.active_pipeline,
+                      static_cast<unsigned long long>(base.perf_hash), static_cast<unsigned long long>(base.vs_hash),
+                      static_cast<unsigned long long>(base.fs_hash), kind, count, instances, first, base_vertex, first_instance);
+        cap.head = buf;
+        const auto add = [&](const wgpu::Buffer& b, uint64_t off, uint64_t size, uint64_t cap_bytes, std::string label) {
+            WatchCopy c;
+            std::snprintf(buf, sizeof buf, " buf %u/%llu +%llu size %llu", watch_buffer_id(b),
+                          static_cast<unsigned long long>(b ? b.GetSize() : 0), static_cast<unsigned long long>(off),
+                          static_cast<unsigned long long>(size));
+            label += buf;
+            if (!b || !(b.GetUsage() & wgpu::BufferUsage::CopySrc) || !watch_copy_range(b.GetSize(), off, size, cap_bytes, &c)) {
+                cap.head += "\n  " + label + " (not read)";
+                return;
+            }
+            cap.ranges.push_back({std::move(label), b, c, 0});
+        };
+        // The vertex layout the pipeline was built with (the title's key) and the bound vertex buffers.
+        uint32_t strides[8] = {};
+        uint8_t steps[8] = {};
+        if (base.rebuild) {
+            const GpuRenderPipelineKey& k = base.rebuild->h.key;
+            const uint32_t nb = std::min<uint32_t>(k.vertex_buffer_count, 8);
+            for (uint32_t i = 0; i < nb; ++i) {
+                strides[i] = k.vertex_buffers[i].array_stride;
+                steps[i] = k.vertex_buffers[i].step_mode;
+                std::snprintf(buf, sizeof buf, "\n  layout vb%u stride %u step %u:", i, strides[i], steps[i]);
+                cap.head += buf;
+                for (uint32_t a = 0; a < std::min<uint32_t>(k.vertex_attribute_count, 16); ++a) {
+                    const GpuVertexAttributeKey& at = k.vertex_attributes[a];
+                    if (at.buffer_index != i) continue;
+                    std::snprintf(buf, sizeof buf, " loc%u fmt%u +%u", at.shader_location, at.format, at.offset);
+                    cap.head += buf;
+                }
+            }
+            cap.vs = base.rebuild->vs;
+            cap.fs = base.rebuild->fs;
+        }
+        for (uint32_t i = 0; i < 8; ++i) {
+            if (!e.vbs[i].buffer) continue;
+            // From the draw's first vertex / instance on (when the step and stride are known); an indexed draw's
+            // highest index is not known here, so its range runs to the cap.
+            uint64_t from = 0, size = kInputDumpVertexCap;
+            const bool inst = steps[i] == 2;
+            const int64_t first_el = inst ? int64_t{first_instance} : plain ? int64_t{first} : int64_t{base_vertex};
+            if (strides[i] && !indirect) {
+                from = static_cast<uint64_t>(std::max<int64_t>(first_el, 0)) * strides[i];
+                if (inst) size = uint64_t{std::max(instances, 1u)} * strides[i];
+                else if (plain) size = uint64_t{count} * strides[i];
+            }
+            add(e.vbs[i].buffer, e.vbs[i].offset + from, size, kInputDumpVertexCap, "vb" + std::to_string(i));
+        }
+        const uint64_t isz = e.ib_format == wgpu::IndexFormat::Uint32 ? 4 : 2;
+        const std::string ib_label = std::string("ib u") + (isz == 4 ? "32" : "16");
+        if (e.ib && indexed)
+            add(e.ib, e.ib_offset + uint64_t{first} * isz, uint64_t{count} * isz, kInputDumpVertexCap, ib_label);
+        else if (e.ib && indirect && !std::strcmp(kind, "indexed-indirect"))
+            add(e.ib, e.ib_offset, kInputDumpVertexCap, kInputDumpVertexCap, ib_label);
+        if (indirect) add(*indirect, indirect_offset, 20, 20, "indirect args");
+        // A layout:'auto' remap pipeline: the stream's group 0 the remap picked from (binding, kind, dummy, buffer)
+        // and the WGSL bindings it filled (by number, else by kind in order).
+        if (base.auto_meta.remap && remap.has_last_render && remap.last_render.desc) {
+            static const char* const kinds[] = {"uniform", "ro-storage", "storage", "texture", "storage-texture", "sampler"};
+            const BgDesc& d = *remap.last_render.desc;
+            cap.head += "\n  remap " + std::string(base.auto_meta.by_binding ? "by binding" : "by kind") + ", wgsl:";
+            for (const WgslBinding& b : base.auto_meta.bindings)
+                cap.head += " b" + std::to_string(b.binding) + "=" + kinds[static_cast<size_t>(b.kind) % 6];
+            cap.head += "\n  remap source bg " + std::to_string(remap.last_render.id) + ":";
+            for (size_t i = 0; i < d.model.size(); ++i) {
+                const RemapResource& m = d.model[i];
+                cap.head += " b" + std::to_string(m.binding) + "=" + kinds[static_cast<size_t>(m.kind) % 6];
+                if (m.is_dummy) cap.head += "(dummy)";
+                if (i < d.handles.size() && d.handles[i].buffer) {
+                    std::snprintf(buf, sizeof buf, "(buf %u +%llu size %llu usage 0x%x)", watch_buffer_id(d.handles[i].buffer),
+                                  static_cast<unsigned long long>(m.buffer_offset),
+                                  static_cast<unsigned long long>(m.buffer_size), m.buffer_usage.value_or(0));
+                    cap.head += buf;
+                }
+            }
+        }
+        for (uint32_t g = 0; g < Encoder::kBindSlots; ++g) {
+            if (!(e.want_mask & (1u << g))) continue;
+            const auto& w = e.want[g];
+            auto bit = bg_infos.find(w.group.Get());
+            if (bit == bg_infos.end() || !bit->second) {
+                cap.head += "\n  g" + std::to_string(g) + " (no buffer record)";
+                continue;
+            }
+            for (const BgBufInfo& bi : bit->second->bufs) {
+                const uint64_t off = watch_bound_offset(bi.offset, bi.dyn_rank, w.offsets);
+                add(bi.buffer, off, bi.size, kInputDumpBindCap,
+                    "g" + std::to_string(g) + " b" + std::to_string(bi.binding) + (bi.dyn_rank >= 0 ? " dyn" : "") +
+                        (bi.writable ? " rw" : ""));
+            }
+            // Entries the stream left null (or bound to something unusable here): an executor dummy, all zeros.
+            for (const auto& [binding, res] : bit->second->dummies)
+                cap.head += "\n  g" + std::to_string(g) + " b" + std::to_string(binding) +
+                            (res == 0 ? " null (dummy)" : " dummy (stream resource " + std::to_string(res) + ")");
+        }
+        e.input_caps.push_back(std::move(cap));
+    }
+
+    // Outside a pass (the dumped draws' pass ended): copies the noted ranges into one staging buffer per draw.
+    void inputs_copy(Encoder& e) {
+        for (Encoder::InputCap& cap : e.input_caps) {
+            InputRead r;
+            for (Encoder::InputCap::Range& rg : cap.ranges) {
+                rg.at = r.bytes;
+                r.bytes += (rg.c.size + 255) & ~uint64_t{255};
+            }
+            if (r.bytes) {
+                wgpu::BufferDescriptor bd{};
+                bd.size = r.bytes;
+                bd.usage = wgpu::BufferUsage::MapRead | wgpu::BufferUsage::CopyDst;
+                r.buf = device.CreateBuffer(&bd);
+                for (const Encoder::InputCap::Range& rg : cap.ranges)
+                    e.enc.CopyBufferToBuffer(rg.buf, rg.c.offset, r.buf, rg.at, rg.c.size);
+            }
+            r.cap = std::move(cap);
+            r.dir = dump_dir_now();
+            input_reads.push_back(std::move(r));
+        }
+        e.input_caps.clear();
+    }
+
+    static void inputs_write(const InputRead& r, const uint8_t* data) {
+        std::error_code ec;
+        const std::filesystem::path sub = r.dir / "inputs";
+        std::filesystem::create_directories(sub, ec);
+        std::string text = r.cap.head;
+        const std::string stem = std::to_string(r.cap.seq) + "-";
+        for (size_t i = 0; i < r.cap.ranges.size(); ++i) {
+            const Encoder::InputCap::Range& rg = r.cap.ranges[i];
+            text += "\n  " + rg.label + " read +" + std::to_string(rg.c.offset) + " " + std::to_string(rg.c.size) + ": ";
+            if (!data) {
+                text += "(read-back failed)";
+                continue;
+            }
+            const uint8_t* p = data + rg.at;
+            text += input_range_stats_text(p, static_cast<size_t>(rg.c.size));
+            std::ofstream(sub / (stem + std::to_string(i) + ".bin"), std::ios::binary)
+                .write(reinterpret_cast<const char*>(p), static_cast<std::streamsize>(rg.c.size));
+        }
+        if (r.cap.vs && !r.cap.vs->code.empty()) std::ofstream(sub / (stem + "vs.wgsl"), std::ios::binary) << r.cap.vs->code;
+        if (r.cap.fs && !r.cap.fs->code.empty()) std::ofstream(sub / (stem + "fs.wgsl"), std::ios::binary) << r.cap.fs->code;
+        text += "\n";
+        std::ofstream(r.dir / "inputs.txt", std::ios::binary | std::ios::app) << text;
+        std::fprintf(stderr, "[native_exec] draw inputs (%s):\n%s", (r.dir / "inputs.txt").string().c_str(), text.c_str());
+    }
+
+    // After the submit: maps each staging buffer and appends the draw's lines to inputs.txt.
+    void inputs_collect() {
+        for (InputRead& r : input_reads) {
+            if (!r.buf) {
+                inputs_write(r, nullptr);
+                continue;
+            }
+            struct Pending {
+                Impl* self;
+                InputRead r;
+            };
+            auto* pend = new Pending{this, std::move(r)};
+            ++pending_maps;
+            const wgpu::Buffer buf = pend->r.buf;
+            buf.MapAsync(
+                wgpu::MapMode::Read, 0, pend->r.bytes, wgpu::CallbackMode::AllowProcessEvents,
+                [](wgpu::MapAsyncStatus st, wgpu::StringView, Pending* pd) {
+                    if (st == wgpu::MapAsyncStatus::Success) {
+                        inputs_write(pd->r, static_cast<const uint8_t*>(pd->r.buf.GetConstMappedRange(0, pd->r.bytes)));
+                        pd->r.buf.Unmap();
+                    } else {
+                        inputs_write(pd->r, nullptr);
+                    }
+                    --pd->self->pending_maps;
+                    delete pd;
+                },
+                pend);
+        }
+        input_reads.clear();
     }
 
     // Before a draw in the active render pass: the active occlusion queries count it, in a pool slot begun
@@ -10125,6 +11036,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 }
             }
             wgpu::BindGroupDescriptor bd{};
+            bd.label = {"pg-remap", WGPU_STRLEN};
             bd.layout = auto_bgl;
             bd.entryCount = wes.size();
             bd.entries = wes.data();
@@ -10404,6 +11316,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 }
                 if (changed) {
                     wgpu::BindGroupDescriptor bd{};
+                    bd.label = {"pg-alias", WGPU_STRLEN};
                     bd.layout = info->layout;
                     bd.entryCount = wes.size();
                     bd.entries = wes.data();
@@ -11071,6 +11984,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                 if (!any) continue;
                 if (!drops[g].empty()) ++stats.usage_unref_groups;
                 wgpu::BindGroupDescriptor bd{};
+                bd.label = {"pg-subst", WGPU_STRLEN};
                 bd.layout = u.layout;
                 bd.entryCount = entries.size();
                 bd.entries = entries.data();
@@ -11608,6 +12522,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D dext{dw, dh, c.depth_or_layers};
         enc.CopyBufferToTexture(&mid, &dst, &dext);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -11680,6 +12595,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         dst.aspect = wgpu::TextureAspect::All;
         const wgpu::Extent3D extent{c.width, c.height, c.depth_or_layers};
         enc.CopyTextureToTexture(&src, &dst, &extent);
+        dt.dirty_by |= kDirtyCopy;
         ++dt.depth_gen;
         ++stats.texture_copies;
     }
@@ -11823,10 +12739,13 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             run_cmd(e, head[i]);
         }
         e.end_active();
+        probe_resolve(e);
         occ_fold(e, true);
         timer_resolve(e);
         const uint64_t tc = now_ns();
         e.submit();
+        probe_collect();
+        inputs_collect();
         const uint64_t td = now_ns();
         timer_collect(e);
         start_recorded_readbacks(true);
@@ -11924,6 +12843,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
             run_cmd(e, pass_cmds[i]);
         }
         e.end_active();
+        probe_resolve(e);
         occ_fold(e, true);
         if (!e.render_pass_opened) {
             // The v1 clearing swapchain pass (_ensurePresentRenderPass with renderPassOpened false).
@@ -12027,6 +12947,8 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         const uint64_t tp1 = now_ns();
         stats.ns_present_encode += tp1 - tp0;
         e.submit();
+        probe_collect();
+        inputs_collect();
         timer_collect(e);
         start_recorded_readbacks(true);
         if (shot_buf) shot_collect(shot_buf, shot_row, shot_w, shot_h, shot_fmt);
@@ -12275,6 +13197,7 @@ std::unique_ptr<NativeExecutor> NativeExecutor::create(const ExecutorOptions& op
     if (!status) status = &local_status;
     if (!error) error = &local_error;
     auto impl = std::make_unique<Impl>();
+    g_compile_pending.store(0, std::memory_order_relaxed);
     impl->options = options;
     impl->journal_init_budget();
     {
@@ -12327,7 +13250,10 @@ NativeExecutor::~NativeExecutor() {
         // the producer's counter and their callback state is freed.
         for (int i = 0; i < 100 && impl_->pending_maps > 0; ++i) impl_->instance.ProcessEvents();
     }
+    if (impl_ && impl_->exiting) (void)impl_.release();  // freed by the process exit, not one object at a time
 }
+
+void NativeExecutor::skip_host_teardown() { impl_->exiting = true; }
 
 bool NativeExecutor::load_wgsl_pack(const std::string& path, std::string* error) {
     std::string local;
@@ -12557,6 +13483,8 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_ms", st.recovery_ns_total / 1000000ull);
     num("recovery_replayed_packets", st.recovery_replayed_packets);
     num("recovery_replay_errors", st.recovery_replay_errors);
+    num("recovery_replay_device_errors", st.recovery_replay_device_errors);
+    num("recovery_replay_pipeline_failures", st.recovery_replay_pipeline_failures);
     num("recovery_frames_dropped", st.recovery_frames_dropped);
     num("recovery_gpu_resources_reset", st.recovery_gpu_resources_reset);
     num("journal_bytes", st.journal_bytes);
@@ -12576,6 +13504,18 @@ std::string NativeExecutor::stats_json() const {
     num("recovery_bind_groups_deferred", st.recovery_bind_groups_deferred);
     num("recovery_adapter_mismatches", st.recovery_adapter_mismatches);
     num("recovery_shader_jobs_dropped", st.recovery_shader_jobs_dropped);
+    num("recovery_render_pipelines", st.recovery_render_pipelines);
+    num("recovery_compute_pipelines", st.recovery_compute_pipelines);
+    num("recovery_v1_pipelines", st.recovery_v1_pipelines);
+    num("recovery_async_pipelines", st.recovery_async_pipelines);
+    num("recovery_pipelines_deferred", st.recovery_pipelines_deferred);
+    num("recovery_pipelines_hot", st.recovery_pipelines_hot);
+    num("recovery_pipelines_warm", st.recovery_pipelines_warm);
+    num("recovery_pipelines_unused", st.recovery_pipelines_unused);
+    num("recovery_hot_wait_ms", st.recovery_hot_wait_ns / 1000000ull);
+    num("recovery_hot_unfinished", st.recovery_hot_unfinished);
+    num("recovery_blob_hits", st.recovery_blob_hits);
+    num("recovery_blob_misses", st.recovery_blob_misses);
     num("debug_gpu_hangs", st.debug_gpu_hangs);
     num("gpu_stall_events", impl_->gpu_stall_events.load());
     num("gpu_stall_removals", impl_->gpu_stall_removals.load());
@@ -12664,6 +13604,9 @@ std::string NativeExecutor::stats_json() const {
     num("slow_packets", st.slow_packets);
     num("slow_packet_max_ms", st.slow_packet_max_ns / 1000000ull);
     num("textures_created", st.textures_created);
+    num("texture_create_ns", st.texture_create.total_ns);
+    num("texture_creates_slow", st.texture_create.slow);
+    num("texture_create_slow_ns", st.texture_create.slow_ns);
     num("texture_uploads", st.texture_uploads);
     num("texture_upload_bytes", st.texture_upload_bytes);
     num("textures_cleared", st.textures_cleared);
@@ -12672,6 +13615,19 @@ std::string NativeExecutor::stats_json() const {
     num("clear_flushes", st.clear_flushes);
     num("clears_covered", st.clears_covered);
     num("clears_missing", st.clears_missing);
+    num("clears_skipped_clean", st.clears_skipped_clean);
+    num("clear_bytes_skipped", st.clear_bytes_skipped);
+    num("clear_dirty_write_count", st.clear_reason_count[0]);
+    num("clear_dirty_write_bytes", st.clear_reason_bytes[0]);
+    num("clear_dirty_copy_count", st.clear_reason_count[1]);
+    num("clear_dirty_copy_bytes", st.clear_reason_bytes[1]);
+    num("clear_gpu_writable_count", st.clear_reason_count[2]);
+    num("clear_gpu_writable_bytes", st.clear_reason_bytes[2]);
+    num("clear_size_lt64k", st.clear_size_count[0]);
+    num("clear_size_lt1m", st.clear_size_count[1]);
+    num("clear_size_lt4m", st.clear_size_count[2]);
+    num("clear_size_lt16m", st.clear_size_count[3]);
+    num("clear_size_ge16m", st.clear_size_count[4]);
     num("texture_copies", st.texture_copies);
     num("samplers_created", st.samplers_created);
     num("bind_group_layouts", st.bind_group_layouts);
@@ -12980,7 +13936,6 @@ std::string NativeExecutor::stats_json() const {
         j += "}, ";
     }
     if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
-    if (impl_->device_error_kinds.total() > 0) j += "\"device_error_kinds\": " + impl_->device_error_kinds.json() + ", ";
     if (impl_->options.gpu_error_scopes || impl_->error_scope_log.total() > 0) {
         j += "\"error_scopes\": " + impl_->error_scope_log.json() + ", ";
     }
@@ -13156,5 +14111,7 @@ bool NativeExecutor::read_buffer(uint32_t id, uint64_t offset, uint64_t size, st
     staging.Unmap();
     return true;
 }
+
+bool compile_idle() noexcept { return g_compile_pending.load(std::memory_order_relaxed) <= 0; }
 
 }  // namespace playgta6::gpu::native_exec

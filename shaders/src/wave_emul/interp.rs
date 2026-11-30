@@ -3,7 +3,6 @@
 //! invocation, workgroup/storage memory behind a mutex, and real barriers, so the
 //! workgroup-shared emulation helpers execute with the synchronization they rely on.
 
-use std::collections::HashMap;
 use std::sync::{Condvar, Mutex};
 
 use naga::{
@@ -25,11 +24,54 @@ pub enum Val {
     P(Ptr),
 }
 
+const PTR_INLINE_CAP: usize = 4;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ptr {
     global: bool,
     root: usize,
-    path: Vec<usize>,
+    inline_len: u8,
+    inline: [usize; PTR_INLINE_CAP],
+    overflow: Option<Vec<usize>>,
+}
+
+impl Ptr {
+    #[inline]
+    fn new(global: bool, root: usize) -> Self {
+        Self {
+            global,
+            root,
+            inline_len: 0,
+            inline: [0; PTR_INLINE_CAP],
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, index: usize) {
+        if let Some(ref mut vec) = self.overflow {
+            vec.push(index);
+            return;
+        }
+        let len = self.inline_len as usize;
+        if len < PTR_INLINE_CAP {
+            self.inline[len] = index;
+            self.inline_len = (len + 1) as u8;
+        } else {
+            let mut vec = Vec::with_capacity(PTR_INLINE_CAP + 4);
+            vec.extend_from_slice(&self.inline);
+            vec.push(index);
+            self.overflow = Some(vec);
+        }
+    }
+
+    #[inline]
+    fn path(&self) -> &[usize] {
+        match self.overflow {
+            Some(ref vec) => vec.as_slice(),
+            None => &self.inline[..self.inline_len as usize],
+        }
+    }
 }
 
 impl Val {
@@ -204,19 +246,19 @@ impl Drop for PoisonOnPanic<'_> {
     }
 }
 
-/// Non-private module memory (workgroup, storage, uniform), keyed by global index.
+/// Non-private module memory (workgroup, storage, uniform), indexed densely by global handle index.
 pub struct Memory {
-    globals: Mutex<HashMap<usize, Val>>,
+    globals: Mutex<Vec<Option<Val>>>,
 }
 
 impl Memory {
     pub fn new(module: &Module) -> Self {
-        let globals = module
-            .global_variables
-            .iter()
-            .filter(|(_, g)| g.space != AddressSpace::Private)
-            .map(|(h, g)| (h.index(), zero(module, g.ty)))
-            .collect();
+        let mut globals = vec![None; module.global_variables.len()];
+        for (h, g) in module.global_variables.iter() {
+            if g.space != AddressSpace::Private {
+                globals[h.index()] = Some(zero(module, g.ty));
+            }
+        }
         Self {
             globals: Mutex::new(globals),
         }
@@ -233,15 +275,18 @@ impl Memory {
 
     pub fn set(&self, module: &Module, name: &str, value: Val) {
         let index = Self::index_of(module, name);
-        self.lock().insert(index, value);
+        self.lock()[index] = Some(value);
     }
 
     pub fn get(&self, module: &Module, name: &str) -> Val {
         let index = Self::index_of(module, name);
-        self.lock()[&index].clone()
+        self.lock()[index]
+            .as_ref()
+            .expect("module global")
+            .clone()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<usize, Val>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Option<Val>>> {
         self.globals.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -249,7 +294,7 @@ impl Memory {
         let mut globals = self.lock();
         for (h, g) in module.global_variables.iter() {
             if g.space == AddressSpace::WorkGroup {
-                globals.insert(h.index(), zero(module, g.ty));
+                globals[h.index()] = Some(zero(module, g.ty));
             }
         }
     }
@@ -266,30 +311,28 @@ struct Frame<'f> {
     function: &'f Function,
     args: Vec<Val>,
     locals: Vec<Val>,
-    values: HashMap<Handle<Expression>, Val>,
+    values: Vec<Option<Val>>,
 }
 
 struct Invocation<'a> {
     module: &'a Module,
     memory: &'a Memory,
-    private: HashMap<usize, Val>,
+    private: Vec<Option<Val>>,
     barrier: &'a TestBarrier,
 }
 
 impl<'a> Invocation<'a> {
     fn new(module: &'a Module, memory: &'a Memory, barrier: &'a TestBarrier) -> Self {
-        let private = module
-            .global_variables
-            .iter()
-            .filter(|(_, g)| g.space == AddressSpace::Private)
-            .map(|(h, g)| {
+        let mut private = vec![None; module.global_variables.len()];
+        for (h, g) in module.global_variables.iter() {
+            if g.space == AddressSpace::Private {
                 let value = match g.init {
                     Some(init) => eval_const(module, init),
                     None => zero(module, g.ty),
                 };
-                (h.index(), value)
-            })
-            .collect();
+                private[h.index()] = Some(value);
+            }
+        }
         Self {
             module,
             memory,
@@ -299,15 +342,15 @@ impl<'a> Invocation<'a> {
     }
 
     fn call(&mut self, function: &Function, args: Vec<Val>) -> Option<Val> {
+        let mut locals = Vec::with_capacity(function.local_variables.len());
+        for (_, lv) in function.local_variables.iter() {
+            locals.push(zero(self.module, lv.ty));
+        }
         let mut frame = Frame {
             function,
             args,
-            locals: function
-                .local_variables
-                .iter()
-                .map(|(_, lv)| zero(self.module, lv.ty))
-                .collect(),
-            values: HashMap::new(),
+            locals,
+            values: vec![None; function.expressions.len()],
         };
         for (index, (_, local)) in function.local_variables.iter().enumerate() {
             if let Some(init) = local.init {
@@ -320,31 +363,28 @@ impl<'a> Invocation<'a> {
         }
     }
 
-    fn is_private(&self, ptr: &Ptr) -> bool {
-        ptr.global && self.private.contains_key(&ptr.root)
-    }
-
     fn read(&self, frame: &Frame, ptr: &Ptr) -> Val {
+        let path = ptr.path();
         if !ptr.global {
-            get(&frame.locals[ptr.root], &ptr.path).clone()
-        } else if self.is_private(ptr) {
-            get(&self.private[&ptr.root], &ptr.path).clone()
+            get(&frame.locals[ptr.root], path).clone()
+        } else if let Some(ref priv_val) = self.private[ptr.root] {
+            get(priv_val, path).clone()
         } else {
             let globals = self.memory.lock();
-            get(&globals[&ptr.root], &ptr.path).clone()
+            get(globals[ptr.root].as_ref().expect("module global"), path).clone()
         }
     }
 
     fn modify(&mut self, frame: &mut Frame, ptr: &Ptr, f: impl FnOnce(&mut Val) -> Val) -> Val {
+        let path = ptr.path();
         if !ptr.global {
-            f(get_mut(&mut frame.locals[ptr.root], &ptr.path))
-        } else if self.is_private(ptr) {
-            let root = self.private.get_mut(&ptr.root).expect("private global");
-            f(get_mut(root, &ptr.path))
+            f(get_mut(&mut frame.locals[ptr.root], path))
+        } else if let Some(ref mut priv_val) = self.private[ptr.root] {
+            f(get_mut(priv_val, path))
         } else {
             let mut globals = self.memory.lock();
-            let root = globals.get_mut(&ptr.root).expect("module global");
-            f(get_mut(root, &ptr.path))
+            let root = globals[ptr.root].as_mut().expect("module global");
+            f(get_mut(root, path))
         }
     }
 
@@ -363,7 +403,7 @@ impl<'a> Invocation<'a> {
             Statement::Emit(range) => {
                 for handle in range.clone() {
                     let value = self.compute(frame, handle);
-                    frame.values.insert(handle, value);
+                    frame.values[handle.index()] = Some(value);
                 }
             }
             Statement::Block(inner) => return self.block(frame, inner),
@@ -422,7 +462,7 @@ impl<'a> Invocation<'a> {
                 let value = self.call(&module.functions[*function], args);
                 if let Some(result) = result {
                     let value = value.expect("call without a return value");
-                    frame.values.insert(*result, value);
+                    frame.values[result.index()] = Some(value);
                 }
             }
             Statement::Atomic {
@@ -448,7 +488,7 @@ impl<'a> Invocation<'a> {
                     std::mem::replace(slot, Val::U(new))
                 });
                 if let Some(result) = result {
-                    frame.values.insert(*result, old);
+                    frame.values[result.index()] = Some(old);
                 }
             }
             Statement::WorkGroupUniformLoad { pointer, result } => {
@@ -456,15 +496,16 @@ impl<'a> Invocation<'a> {
                 self.barrier.wait();
                 let value = self.read(frame, &ptr);
                 self.barrier.wait();
-                frame.values.insert(*result, value);
+                frame.values[result.index()] = Some(value);
             }
             other => panic!("unsupported statement {other:?}"),
         }
         Flow::Next
     }
 
+    #[inline]
     fn eval(&mut self, frame: &mut Frame, handle: Handle<Expression>) -> Val {
-        if let Some(value) = frame.values.get(&handle) {
+        if let Some(ref value) = frame.values[handle.index()] {
             return value.clone();
         }
         self.compute(frame, handle)
@@ -510,12 +551,14 @@ impl<'a> Invocation<'a> {
             }
             Expression::Unary { op, expr } => {
                 let v = self.eval(frame, *expr);
-                map1(&v, &|x| unary(*op, x))
+                let op = *op;
+                map1(&v, |x| unary(op, x))
             }
             Expression::Binary { op, left, right } => {
                 let l = self.eval(frame, *left);
                 let r = self.eval(frame, *right);
-                map2(&l, &r, &|a, b| binary(*op, a, b))
+                let op = *op;
+                map2(&l, &r, |a, b| binary(op, a, b))
             }
             Expression::Select {
                 condition,
@@ -554,7 +597,9 @@ impl<'a> Invocation<'a> {
                 convert,
             } => {
                 let v = self.eval(frame, *expr);
-                map1(&v, &|x| cast(x, *kind, convert.is_some()))
+                let kind = *kind;
+                let is_convert = convert.is_some();
+                map1(&v, |x| cast(x, kind, is_convert))
             }
             Expression::Relational { fun, argument } => {
                 let v = self.eval(frame, *argument);
@@ -566,26 +611,19 @@ impl<'a> Invocation<'a> {
                 })
             }
             Expression::FunctionArgument(i) => frame.args[*i as usize].clone(),
-            Expression::GlobalVariable(g) => Val::P(Ptr {
-                global: true,
-                root: g.index(),
-                path: Vec::new(),
-            }),
-            Expression::LocalVariable(l) => Val::P(Ptr {
-                global: false,
-                root: l.index(),
-                path: Vec::new(),
-            }),
+            Expression::GlobalVariable(g) => Val::P(Ptr::new(true, g.index())),
+            Expression::LocalVariable(l) => Val::P(Ptr::new(false, l.index())),
             Expression::ArrayLength(_) => Val::U(RUNTIME_ARRAY_LEN as u32),
             other => panic!("unsupported or not-yet-produced expression {other:?}"),
         }
     }
 }
 
+#[inline]
 fn access(base: Val, index: usize) -> Val {
     match base {
         Val::P(mut p) => {
-            p.path.push(index);
+            p.push(index);
             Val::P(p)
         }
         Val::C(c) => c[index].clone(),
@@ -593,14 +631,16 @@ fn access(base: Val, index: usize) -> Val {
     }
 }
 
-fn map1(v: &Val, f: &dyn Fn(&Val) -> Val) -> Val {
+#[inline]
+fn map1(v: &Val, f: impl Fn(&Val) -> Val) -> Val {
     match v {
         Val::C(c) => Val::C(c.iter().map(f).collect()),
         scalar => f(scalar),
     }
 }
 
-fn map2(a: &Val, b: &Val, f: &dyn Fn(&Val, &Val) -> Val) -> Val {
+#[inline]
+fn map2(a: &Val, b: &Val, f: impl Fn(&Val, &Val) -> Val) -> Val {
     match (a, b) {
         (Val::C(x), Val::C(y)) => Val::C(x.iter().zip(y).map(|(p, q)| f(p, q)).collect()),
         (Val::C(x), s) => Val::C(x.iter().map(|p| f(p, s)).collect()),
@@ -707,20 +747,20 @@ fn math(fun: MathFunction, a: &Val, b: Option<&Val>) -> Val {
     match fun {
         MathFunction::Min | MathFunction::Max => {
             let min = fun == MathFunction::Min;
-            map2(a, b.expect("binary math"), &|x, y| match (x, y) {
+            map2(a, b.expect("binary math"), |x, y| match (x, y) {
                 (Val::U(p), Val::U(q)) => Val::U(if min { *p.min(q) } else { *p.max(q) }),
                 (Val::I(p), Val::I(q)) => Val::I(if min { *p.min(q) } else { *p.max(q) }),
                 (Val::F(p), Val::F(q)) => Val::F(if min { p.min(*q) } else { p.max(*q) }),
                 other => panic!("unsupported min/max {other:?}"),
             })
         }
-        MathFunction::CountOneBits => map1(a, &|x| Val::U(x.u().count_ones())),
-        MathFunction::CountLeadingZeros => map1(a, &|x| Val::U(x.u().leading_zeros())),
-        MathFunction::FirstTrailingBit => map1(a, &|x| {
+        MathFunction::CountOneBits => map1(a, |x| Val::U(x.u().count_ones())),
+        MathFunction::CountLeadingZeros => map1(a, |x| Val::U(x.u().leading_zeros())),
+        MathFunction::FirstTrailingBit => map1(a, |x| {
             let v = x.u();
             Val::U(if v == 0 { u32::MAX } else { v.trailing_zeros() })
         }),
-        MathFunction::FirstLeadingBit => map1(a, &|x| {
+        MathFunction::FirstLeadingBit => map1(a, |x| {
             let v = x.u();
             Val::U(if v == 0 {
                 u32::MAX
@@ -878,5 +918,47 @@ pub fn first_global_in(memory: &Memory, module: &Module, space: AddressSpace) ->
         .find(|(_, g)| g.space == space)
         .map(|(h, _)| h.index())
         .expect("no global in that address space");
-    memory.lock()[&index].clone()
+    memory.lock()[index]
+        .as_ref()
+        .expect("module global")
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ptr_inline_and_overflow_paths_preserve_exact_indices() {
+        let mut p = Ptr::new(true, 3);
+        assert_eq!(p.path(), &[]);
+        for idx in 0..6 {
+            p.push(idx * 2);
+        }
+        assert_eq!(p.path(), &[0, 2, 4, 6, 8, 10]);
+        assert!(p.overflow.is_some());
+    }
+
+    #[test]
+    fn interp_executes_private_workgroup_and_nested_struct_paths() {
+        let wgsl = r#"
+struct Inner { v: array<u32, 2> }
+struct Mid { inner: array<Inner, 2> }
+struct Outer { mid: array<Mid, 2> }
+@group(0) @binding(0) var<storage, read_write> out_buf: array<Outer, 2>;
+var<private> priv_seed: u32 = 7u;
+
+@compute @workgroup_size(2, 1, 1)
+fn main(@builtin(local_invocation_index) lid: u32) {
+    priv_seed = priv_seed + lid;
+    out_buf[lid].mid[1].inner[1].v[1] = priv_seed;
+}
+"#;
+        let module = naga::front::wgsl::parse_str(wgsl).expect("parse wgsl");
+        let memory = Memory::new(&module);
+        run_compute(&module, &memory, "main", [1, 1, 1]);
+        let out = memory.get(&module, "out_buf");
+        assert_eq!(get(&out, &[0, 0, 1, 0, 1, 0, 1]).u(), 7);
+        assert_eq!(get(&out, &[1, 0, 1, 0, 1, 0, 1]).u(), 8);
+    }
 }

@@ -1093,6 +1093,55 @@
     reason: 'unsupported-storage-format',
   });
 
+  // Prebuilt Map/Set fast-lookup tables constructed once at module load so hot
+  // texture/view/attachment queries resolve canonical lowercase names in O(1)
+  // without `.trim().toLowerCase()` or `hasOwnProperty` overhead.
+  const WEBGPU_FORMAT_INFO_MAP = new Map(Object.entries(WEBGPU_FORMAT_INFO));
+  const SRGB_SIBLING_MAP = new Map(Object.entries(SRGB_SIBLING_FORMATS));
+  const DXGI_NAME_TO_CODE_MAP = new Map(Object.entries(DXGI_NAME_TO_CODE));
+  const STORAGE_OK_MAP = new Map(Object.entries(STORAGE_OK_BY_FORMAT));
+  const CANONICAL_TEX_DIMENSIONS = new Set(['1d', '2d', '3d']);
+  const CANONICAL_VIEW_DIMENSIONS = new Set(['1d', '2d', '2d-array', 'cube', 'cube-array', '3d']);
+
+  // Formats whose `describeTextureFormatCapabilities` output can depend on optional WebGPU features.
+  const FEATURE_DEPENDENT_FORMATS = new Set([
+    'bgra8unorm',
+    'bgra8unorm-srgb',
+    'rg11b10ufloat',
+    'depth32float-stencil8',
+    ...FLOAT32_FORMATS,
+    ...NORM16_TEXTURE_FORMATS,
+    ...TIER1_STORAGE_TEXTURE_FORMATS,
+  ]);
+  for (const [fmt, info] of WEBGPU_FORMAT_INFO_MAP) {
+    if (info.isCompressed) {
+      FEATURE_DEPENDENT_FORMATS.add(fmt);
+    }
+  }
+
+  const MAX_FEATURE_CAPABILITIES_CACHE_ENTRIES = 512;
+  const FEATURE_CAPABILITIES_CACHE = new Map();
+
+  // Internal synchronous scratch structs (fields cleared immediately after use; never exposed).
+  const _scratchDest = {
+    view: null,
+    usingScratch: false,
+    reusedScratch: false,
+    pooledScratch: false,
+    oversized: false,
+  };
+  const _poolAcquireScratch = {
+    buffer: null,
+    view: null,
+    reused: false,
+    pooled: false,
+    oversized: false,
+    copied: false,
+  };
+  const _poolSlotOpts = { slot: 0 };
+  const _bcPalette16 = new Uint8Array(16);
+  const _bcTable8 = new Uint8Array(8);
+
   const ZERO_MIP_LAYOUT = Object.freeze({
     width: 0,
     height: 0,
@@ -1120,18 +1169,18 @@
       return -1;
     }
     if (typeof dxgiFormat === 'string') {
-      const direct = DXGI_NAME_TO_CODE[dxgiFormat];
+      const direct = DXGI_NAME_TO_CODE_MAP.get(dxgiFormat);
       if (direct !== undefined) {
         return direct;
       }
       const normalized = dxgiFormat.trim().toUpperCase();
-      const hit = DXGI_NAME_TO_CODE[normalized];
+      const hit = DXGI_NAME_TO_CODE_MAP.get(normalized);
       if (hit !== undefined) {
         return hit;
       }
       if (normalized.startsWith('DXGI_FORMAT_')) {
         const stripped = normalized.slice(12);
-        const strippedHit = DXGI_NAME_TO_CODE[stripped];
+        const strippedHit = DXGI_NAME_TO_CODE_MAP.get(stripped);
         if (strippedHit !== undefined) {
           return strippedHit;
         }
@@ -1227,16 +1276,18 @@
       throw new RangeError(`Unsupported DXGI_FORMAT value: ${formatOrInfo}`);
     }
     if (typeof formatOrInfo === 'string') {
-      if (Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, formatOrInfo)) {
-        return WEBGPU_FORMAT_INFO[formatOrInfo];
+      const directInfo = WEBGPU_FORMAT_INFO_MAP.get(formatOrInfo);
+      if (directInfo !== undefined) {
+        return directInfo;
       }
-      const directCode = DXGI_NAME_TO_CODE[formatOrInfo];
+      const directCode = DXGI_NAME_TO_CODE_MAP.get(formatOrInfo);
       if (directCode !== undefined) {
         return DXGI_FORMAT_TABLE[directCode];
       }
       const lowered = formatOrInfo.trim().toLowerCase();
-      if (Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, lowered)) {
-        return WEBGPU_FORMAT_INFO[lowered];
+      const loweredInfo = WEBGPU_FORMAT_INFO_MAP.get(lowered);
+      if (loweredInfo !== undefined) {
+        return loweredInfo;
       }
       return DXGI_FORMAT_TABLE[resolveDxgiFormatCode(formatOrInfo)];
     }
@@ -1263,16 +1314,18 @@
         : null;
     }
     if (typeof formatOrInfo === 'string') {
-      if (Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, formatOrInfo)) {
-        return WEBGPU_FORMAT_INFO[formatOrInfo];
+      const directInfo = WEBGPU_FORMAT_INFO_MAP.get(formatOrInfo);
+      if (directInfo !== undefined) {
+        return directInfo;
       }
-      const directCode = DXGI_NAME_TO_CODE[formatOrInfo];
+      const directCode = DXGI_NAME_TO_CODE_MAP.get(formatOrInfo);
       if (directCode !== undefined) {
         return DXGI_FORMAT_TABLE[directCode];
       }
       const lowered = formatOrInfo.trim().toLowerCase();
-      if (Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, lowered)) {
-        return WEBGPU_FORMAT_INFO[lowered];
+      const loweredInfo = WEBGPU_FORMAT_INFO_MAP.get(lowered);
+      if (loweredInfo !== undefined) {
+        return loweredInfo;
       }
       const code = resolveDxgiCodeFast(formatOrInfo);
       return code >= 0 ? DXGI_FORMAT_TABLE[code] : null;
@@ -1347,74 +1400,77 @@
      *   copied: boolean,
      * }}
      */
-    acquire(requiredBytes, options = {}) {
+    acquire(requiredBytes, options = null, out = null) {
       assertNonNegativeInteger(requiredBytes, 'requiredBytes');
-      const opts = options && typeof options === 'object' ? options : {};
+      const opts = options && typeof options === 'object' ? options : null;
+      const dst = out || {
+        buffer: null,
+        view: null,
+        reused: false,
+        pooled: false,
+        oversized: false,
+        copied: false,
+      };
       if (requiredBytes === 0) {
         const empty = new Uint8Array(0);
-        return {
-          buffer: empty,
-          view: empty,
-          reused: false,
-          pooled: false,
-          oversized: false,
-          copied: Boolean(opts.copy),
-        };
+        dst.buffer = empty;
+        dst.view = empty;
+        dst.reused = false;
+        dst.pooled = false;
+        dst.oversized = false;
+        dst.copied = Boolean(opts !== null && opts.copy);
+        return dst;
       }
-      if (opts.copy === true) {
+      if (opts !== null && opts.copy === true) {
         const standalone = new Uint8Array(requiredBytes);
-        return {
-          buffer: standalone,
-          view: standalone,
-          reused: false,
-          pooled: false,
-          oversized: false,
-          copied: true,
-        };
+        dst.buffer = standalone;
+        dst.view = standalone;
+        dst.reused = false;
+        dst.pooled = false;
+        dst.oversized = false;
+        dst.copied = true;
+        return dst;
       }
 
       const slotIndex =
-        Number.isInteger(opts.slot) && opts.slot >= 0 && opts.slot < this.maxSlots
+        opts !== null && Number.isInteger(opts.slot) && opts.slot >= 0 && opts.slot < this.maxSlots
           ? opts.slot
           : 0;
       const existing = this._slots[slotIndex];
       if (existing && existing.byteLength >= requiredBytes) {
         this._reuses += 1;
-        return {
-          buffer: existing,
-          view: existing.subarray(0, requiredBytes),
-          reused: true,
-          pooled: true,
-          oversized: false,
-          copied: false,
-        };
+        dst.buffer = existing;
+        dst.view = existing.subarray(0, requiredBytes);
+        dst.reused = true;
+        dst.pooled = true;
+        dst.oversized = false;
+        dst.copied = false;
+        return dst;
       }
 
       const otherSlotsBytes = this.retainedBytes - (existing ? existing.byteLength : 0);
       if (requiredBytes > this.maxBytes || otherSlotsBytes + requiredBytes > this.maxBytes) {
         this._oversizedFallbacks += 1;
         const standalone = new Uint8Array(requiredBytes);
-        return {
-          buffer: standalone,
-          view: standalone,
-          reused: false,
-          pooled: false,
-          oversized: true,
-          copied: false,
-        };
+        dst.buffer = standalone;
+        dst.view = standalone;
+        dst.reused = false;
+        dst.pooled = false;
+        dst.oversized = true;
+        dst.copied = false;
+        return dst;
       }
 
       const allocated = new Uint8Array(requiredBytes);
       this._slots[slotIndex] = allocated;
       this._allocations += 1;
-      return {
-        buffer: allocated,
-        view: allocated,
-        reused: false,
-        pooled: true,
-        oversized: false,
-        copied: false,
-      };
+      dst.buffer = allocated;
+      dst.view = allocated;
+      dst.reused = false;
+      dst.pooled = true;
+      dst.oversized = false;
+      dst.copied = false;
+      return dst;
     }
 
     /**
@@ -1463,103 +1519,82 @@
     }
   }
 
-  function resolveScratchDestination(requiredBytes, scratchOrOptions) {
+  function resolveScratchDestinationInto(dst, requiredBytes, scratchOrOptions) {
+    dst.usingScratch = false;
+    dst.reusedScratch = false;
+    dst.pooledScratch = false;
+    dst.oversized = false;
+
     if (requiredBytes === 0) {
-      return {
-        view: new Uint8Array(0),
-        usingScratch: false,
-        reusedScratch: false,
-        pooledScratch: false,
-        oversized: false,
-      };
+      dst.view = new Uint8Array(0);
+      return dst;
     }
     if (!scratchOrOptions) {
-      return {
-        view: new Uint8Array(requiredBytes),
-        usingScratch: false,
-        reusedScratch: false,
-        pooledScratch: false,
-        oversized: false,
-      };
+      dst.view = new Uint8Array(requiredBytes);
+      return dst;
     }
 
     // Raw Uint8Array scratch buffer
     if (scratchOrOptions instanceof Uint8Array) {
       if (!isSharedBuffer(scratchOrOptions.buffer) && scratchOrOptions.byteLength >= requiredBytes) {
-        return {
-          view: scratchOrOptions.subarray(0, requiredBytes),
-          usingScratch: true,
-          reusedScratch: true,
-          pooledScratch: false,
-          oversized: false,
-        };
+        dst.view = scratchOrOptions.subarray(0, requiredBytes);
+        dst.usingScratch = true;
+        dst.reusedScratch = true;
+        return dst;
       }
-      return {
-        view: new Uint8Array(requiredBytes),
-        usingScratch: false,
-        reusedScratch: false,
-        pooledScratch: false,
-        oversized: false,
-      };
+      dst.view = new Uint8Array(requiredBytes);
+      return dst;
     }
 
     // TextureScratchPool instance
     if (typeof scratchOrOptions === 'object' && typeof scratchOrOptions.acquire === 'function') {
-      const acquired = scratchOrOptions.acquire(requiredBytes);
-      return {
-        view: acquired.view,
-        usingScratch: acquired.pooled,
-        reusedScratch: acquired.reused,
-        pooledScratch: acquired.pooled,
-        oversized: acquired.oversized,
-      };
+      const acquired =
+        scratchOrOptions instanceof TextureScratchPool
+          ? scratchOrOptions.acquire(requiredBytes, null, _poolAcquireScratch)
+          : scratchOrOptions.acquire(requiredBytes);
+      dst.view = acquired.view;
+      dst.usingScratch = acquired.pooled;
+      dst.reusedScratch = acquired.reused;
+      dst.pooledScratch = acquired.pooled;
+      dst.oversized = acquired.oversized;
+      _poolAcquireScratch.buffer = null;
+      _poolAcquireScratch.view = null;
+      return dst;
     }
 
     // Options object: { scratchBuffer, scratchPool, slot, copyResult }
     if (typeof scratchOrOptions === 'object') {
       if (scratchOrOptions.copyResult === true || scratchOrOptions.copy === true) {
-        return {
-          view: new Uint8Array(requiredBytes),
-          usingScratch: false,
-          reusedScratch: false,
-          pooledScratch: false,
-          oversized: false,
-        };
+        dst.view = new Uint8Array(requiredBytes);
+        return dst;
       }
-      if (
-        scratchOrOptions.scratchPool &&
-        typeof scratchOrOptions.scratchPool.acquire === 'function'
-      ) {
-        const acquired = scratchOrOptions.scratchPool.acquire(requiredBytes, {
-          slot: scratchOrOptions.slot,
-        });
-        return {
-          view: acquired.view,
-          usingScratch: acquired.pooled,
-          reusedScratch: acquired.reused,
-          pooledScratch: acquired.pooled,
-          oversized: acquired.oversized,
-        };
+      const pool = scratchOrOptions.scratchPool;
+      if (pool && typeof pool.acquire === 'function') {
+        _poolSlotOpts.slot = scratchOrOptions.slot;
+        const acquired =
+          pool instanceof TextureScratchPool
+            ? pool.acquire(requiredBytes, _poolSlotOpts, _poolAcquireScratch)
+            : pool.acquire(requiredBytes, { slot: scratchOrOptions.slot });
+        dst.view = acquired.view;
+        dst.usingScratch = acquired.pooled;
+        dst.reusedScratch = acquired.reused;
+        dst.pooledScratch = acquired.pooled;
+        dst.oversized = acquired.oversized;
+        _poolAcquireScratch.buffer = null;
+        _poolAcquireScratch.view = null;
+        return dst;
       }
       const buf = scratchOrOptions.scratchBuffer;
       if (buf instanceof Uint8Array && !isSharedBuffer(buf.buffer) && buf.byteLength >= requiredBytes) {
-        return {
-          view: buf.subarray(0, requiredBytes),
-          usingScratch: true,
-          reusedScratch: true,
-          pooledScratch: false,
-          oversized: false,
-        };
+        dst.view = buf.subarray(0, requiredBytes);
+        dst.usingScratch = true;
+        dst.reusedScratch = true;
+        return dst;
       }
     }
 
-    return {
-      view: new Uint8Array(requiredBytes),
-      usingScratch: false,
-      reusedScratch: false,
-      pooledScratch: false,
-      oversized: false,
-    };
+    dst.view = new Uint8Array(requiredBytes);
+    return dst;
   }
 
   function assertPositiveInteger(value, name) {
@@ -1642,62 +1677,26 @@
    * @returns {string | null}
    */
   function getSrgbSiblingFormat(format) {
-    if (typeof format !== 'string') {
+    if (typeof format !== 'string' || format.length === 0) {
       return null;
     }
-    if (Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, format)) {
-      return SRGB_SIBLING_FORMATS[format];
+    const direct = SRGB_SIBLING_MAP.get(format);
+    if (direct !== undefined) {
+      return direct;
+    }
+    if (WEBGPU_FORMAT_INFO_MAP.has(format)) {
+      return null;
     }
     const normalized = format.trim().toLowerCase();
-    if (Object.prototype.hasOwnProperty.call(SRGB_SIBLING_FORMATS, normalized)) {
-      return SRGB_SIBLING_FORMATS[normalized];
-    }
-    return null;
+    const mapped = SRGB_SIBLING_MAP.get(normalized);
+    return mapped !== undefined ? mapped : null;
   }
 
-  /**
-   * Classify whether a WebGPU texture format is supported for a given dimension
-   * and optional device feature set, returning the required feature, fallback
-   * format, and machine-readable reason when unsupported.
-   *
-   * @param {string} format
-   * @param {{
-   *   dimension?: '1d' | '2d' | '3d',
-   *   deviceFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
-   *   usage?: number
-   * }} [options]
-   * @returns {{
-   *   supported: boolean,
-   *   requiredFeature: string | null,
-   *   fallbackFormat: string | null,
-   *   reason: string | null
-   * }}
-   */
-  function classifyTextureFormatSupport(format, options) {
-    if (typeof format !== 'string') {
-      return SUPPORT_INVALID;
-    }
-
-    const normalized = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, format)
-      ? format
-      : format.trim().toLowerCase();
-    if (!normalized) {
-      return SUPPORT_INVALID;
-    }
-
-    const opts = options && typeof options === 'object' ? options : null;
-    const rawDim = opts && typeof opts.dimension === 'string' ? opts.dimension : '2d';
-    const dimension =
-      rawDim === '2d' || rawDim === '3d' || rawDim === '1d'
-        ? rawDim
-        : rawDim.trim().toLowerCase() || '2d';
-    const deviceFeatures = opts && opts.deviceFeatures !== undefined ? opts.deviceFeatures : null;
-
-    const info = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, normalized)
-      ? WEBGPU_FORMAT_INFO[normalized]
-      : null;
-
-    if ((info && info.requiresFeature === TEXTURE_COMPRESSION_BC_FEATURE) || (!info && BC_FORMAT_PATTERN.test(normalized))) {
+  function classifyTextureFormatSupportCore(normalized, info, dimension, deviceFeatures) {
+    if (
+      (info !== null && info.requiresFeature === TEXTURE_COMPRESSION_BC_FEATURE) ||
+      (info === null && BC_FORMAT_PATTERN.test(normalized))
+    ) {
       if (dimension === '3d') {
         return hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE)
           ? SUPPORT_BC3D_OK
@@ -1731,16 +1730,62 @@
     return SUPPORT_CORE;
   }
 
+  /**
+   * Classify whether a WebGPU texture format is supported for a given dimension
+   * and optional device feature set, returning the required feature, fallback
+   * format, and machine-readable reason when unsupported.
+   *
+   * @param {string} format
+   * @param {{
+   *   dimension?: '1d' | '2d' | '3d',
+   *   deviceFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
+   *   usage?: number
+   * }} [options]
+   * @returns {{
+   *   supported: boolean,
+   *   requiredFeature: string | null,
+   *   fallbackFormat: string | null,
+   *   reason: string | null
+   * }}
+   */
+  function classifyTextureFormatSupport(format, options) {
+    if (typeof format !== 'string' || format.length === 0) {
+      return SUPPORT_INVALID;
+    }
+
+    let info = WEBGPU_FORMAT_INFO_MAP.get(format);
+    let normalized;
+    if (info !== undefined) {
+      normalized = format;
+    } else {
+      normalized = format.trim().toLowerCase();
+      if (!normalized) {
+        return SUPPORT_INVALID;
+      }
+      info = WEBGPU_FORMAT_INFO_MAP.get(normalized);
+    }
+
+    const opts = options && typeof options === 'object' ? options : null;
+    const rawDim = opts && typeof opts.dimension === 'string' ? opts.dimension : '2d';
+    const dimension = CANONICAL_TEX_DIMENSIONS.has(rawDim)
+      ? rawDim
+      : rawDim.trim().toLowerCase() || '2d';
+    const deviceFeatures = opts && opts.deviceFeatures !== undefined ? opts.deviceFeatures : null;
+
+    return classifyTextureFormatSupportCore(normalized, info || null, dimension, deviceFeatures);
+  }
+
   function extractDeviceFeatures(optionsOrFeatures) {
     if (!optionsOrFeatures) {
       return null;
     }
-    if (
-      typeof optionsOrFeatures === 'object' &&
-      !Array.isArray(optionsOrFeatures) &&
-      typeof optionsOrFeatures.has !== 'function' &&
-      typeof optionsOrFeatures[Symbol.iterator] !== 'function'
-    ) {
+    if (typeof optionsOrFeatures !== 'object') {
+      return optionsOrFeatures;
+    }
+    if (Array.isArray(optionsOrFeatures) || typeof optionsOrFeatures.has === 'function') {
+      return optionsOrFeatures;
+    }
+    if (typeof optionsOrFeatures[Symbol.iterator] !== 'function') {
       if (Object.prototype.hasOwnProperty.call(optionsOrFeatures, 'deviceFeatures')) {
         return optionsOrFeatures.deviceFeatures || null;
       }
@@ -1749,6 +1794,50 @@
       }
     }
     return optionsOrFeatures;
+  }
+
+  function resolveStorageCompatibleFormatCore(normalized, info, deviceFeatures) {
+    if (DEPTH_STENCIL_TEXTURE_FORMATS.has(normalized)) {
+      return STORAGE_DEPTH_STENCIL;
+    }
+
+    if (
+      (info !== null && info.isCompressed) ||
+      (info === null && COMPRESSED_FORMAT_PATTERN.test(normalized))
+    ) {
+      return STORAGE_COMPRESSED;
+    }
+
+    if (CORE_STORAGE_TEXTURE_FORMATS.has(normalized)) {
+      return STORAGE_OK_MAP.get(normalized);
+    }
+
+    if (normalized === 'bgra8unorm') {
+      return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
+        ? STORAGE_OK_BY_FORMAT.bgra8unorm
+        : STORAGE_MISSING_BGRA;
+    }
+
+    if (TIER1_STORAGE_TEXTURE_FORMATS.has(normalized)) {
+      return hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)
+        ? STORAGE_OK_MAP.get(normalized)
+        : STORAGE_MISSING_TIER1;
+    }
+
+    if (normalized.endsWith('-srgb')) {
+      const linearSibling = SRGB_SIBLING_MAP.get(normalized) || null;
+      if (linearSibling === 'rgba8unorm') {
+        return STORAGE_SRGB_RGBA8;
+      }
+      if (linearSibling === 'bgra8unorm') {
+        return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
+          ? STORAGE_SRGB_BGRA8
+          : STORAGE_MISSING_BGRA;
+      }
+      return STORAGE_SRGB_UNSUPPORTED;
+    }
+
+    return STORAGE_UNSUPPORTED;
   }
 
   /**
@@ -1773,97 +1862,32 @@
    * }}
    */
   function resolveStorageCompatibleFormat(webgpuFormat, optionsOrFeatures) {
-    if (typeof webgpuFormat !== 'string') {
+    if (typeof webgpuFormat !== 'string' || webgpuFormat.length === 0) {
       return STORAGE_INVALID;
     }
 
-    const normalized = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, webgpuFormat)
-      ? webgpuFormat
-      : webgpuFormat.trim().toLowerCase();
-    if (!normalized) {
-      return STORAGE_INVALID;
-    }
-
-    if (DEPTH_STENCIL_TEXTURE_FORMATS.has(normalized)) {
-      return STORAGE_DEPTH_STENCIL;
-    }
-
-    const info = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, normalized)
-      ? WEBGPU_FORMAT_INFO[normalized]
-      : null;
-    if ((info && info.isCompressed) || (!info && COMPRESSED_FORMAT_PATTERN.test(normalized))) {
-      return STORAGE_COMPRESSED;
-    }
-
-    if (CORE_STORAGE_TEXTURE_FORMATS.has(normalized)) {
-      return STORAGE_OK_BY_FORMAT[normalized];
+    let info = WEBGPU_FORMAT_INFO_MAP.get(webgpuFormat);
+    let normalized;
+    if (info !== undefined) {
+      normalized = webgpuFormat;
+    } else {
+      normalized = webgpuFormat.trim().toLowerCase();
+      if (!normalized) {
+        return STORAGE_INVALID;
+      }
+      info = WEBGPU_FORMAT_INFO_MAP.get(normalized);
     }
 
     const deviceFeatures = extractDeviceFeatures(optionsOrFeatures);
-
-    if (normalized === 'bgra8unorm') {
-      return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
-        ? STORAGE_OK_BY_FORMAT.bgra8unorm
-        : STORAGE_MISSING_BGRA;
-    }
-
-    if (TIER1_STORAGE_TEXTURE_FORMATS.has(normalized)) {
-      return hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)
-        ? STORAGE_OK_BY_FORMAT[normalized]
-        : STORAGE_MISSING_TIER1;
-    }
-
-    if (normalized.endsWith('-srgb')) {
-      const linearSibling = getSrgbSiblingFormat(normalized);
-      if (linearSibling === 'rgba8unorm') {
-        return STORAGE_SRGB_RGBA8;
-      }
-      if (linearSibling === 'bgra8unorm') {
-        return hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)
-          ? STORAGE_SRGB_BGRA8
-          : STORAGE_MISSING_BGRA;
-      }
-      return STORAGE_SRGB_UNSUPPORTED;
-    }
-
-    return STORAGE_UNSUPPORTED;
+    return resolveStorageCompatibleFormatCore(normalized, info || null, deviceFeatures);
   }
 
-  /**
-   * Describe full WebGPU 3D/cube/2d-array/render/filter/MSAA/storage capabilities for
-   * a texture format (accepting WebGPU format name, DXGI numeric code/name, or format
-   * descriptor), taking optional `deviceFeatures` into account.
-   *
-   * @param {string | number | object} formatOrInfo
-   * @param {{
-   *   deviceFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
-   *   supportedFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
-   *   dimension?: '1d' | '2d' | '3d',
-   * }} [options]
-   */
-  function describeTextureFormatCapabilities(formatOrInfo, options = {}) {
-    const rawInfo = getWebGpuFormatInfo(formatOrInfo);
-    if (!rawInfo) {
-      return null;
-    }
-    const fmt = rawInfo.webgpuFormat;
-    const info = Object.prototype.hasOwnProperty.call(WEBGPU_FORMAT_INFO, fmt)
-      ? WEBGPU_FORMAT_INFO[fmt]
-      : null;
-    if (!info) {
-      return null;
-    }
-
-    const opts = options && typeof options === 'object' ? options : {};
-    const deviceFeatures = extractDeviceFeatures(opts);
-    const dimension = typeof opts.dimension === 'string' ? opts.dimension.trim().toLowerCase() : '2d';
-
-    const support = classifyTextureFormatSupport(fmt, { dimension, deviceFeatures });
-    const storageRes = resolveStorageCompatibleFormat(fmt, { deviceFeatures });
-    const hasNorm16 =
-      hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE) ||
-      hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE);
+  function buildTextureFormatCapabilities(fmt, info, dimension, deviceFeatures) {
+    const support = classifyTextureFormatSupportCore(fmt, info, dimension, deviceFeatures);
+    const storageRes = resolveStorageCompatibleFormatCore(fmt, info, deviceFeatures);
     const hasTier1 = hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE);
+    const hasNorm16 =
+      hasTier1 || hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE);
     const hasRg11Renderable = hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE);
     const hasFloat32Filterable = hasSupportedFeature(deviceFeatures, FLOAT32_FILTERABLE_FEATURE);
     const hasBcSliced3d = hasSupportedFeature(
@@ -1923,19 +1947,138 @@
     });
   }
 
+  // Prebuild frozen default capability snapshots once at module load for every canonical WebGPU format.
+  const BASE_FORMAT_CAPABILITIES_2D = new Map();
+  const BASE_FORMAT_CAPABILITIES_3D = new Map();
+  for (const [fmt, info] of WEBGPU_FORMAT_INFO_MAP) {
+    const cap2d = buildTextureFormatCapabilities(fmt, info, '2d', null);
+    BASE_FORMAT_CAPABILITIES_2D.set(fmt, cap2d);
+    BASE_FORMAT_CAPABILITIES_3D.set(
+      fmt,
+      info.supportsBcSliced3d ? buildTextureFormatCapabilities(fmt, info, '3d', null) : cap2d
+    );
+  }
+
+  function computeFeatureMask(deviceFeatures) {
+    if (!deviceFeatures) return 0;
+    let mask = 0;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_FEATURE)) mask |= 1 << 0;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_COMPRESSION_BC_SLICED_3D_FEATURE)) mask |= 1 << 1;
+    if (hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE)) mask |= 1 << 2;
+    if (hasSupportedFeature(deviceFeatures, CHROMIUM_UNORM16_FEATURE)) mask |= 1 << 3;
+    if (hasSupportedFeature(deviceFeatures, DEPTH32FLOAT_STENCIL8_FEATURE)) mask |= 1 << 4;
+    if (hasSupportedFeature(deviceFeatures, BGRA8UNORM_STORAGE_FEATURE)) mask |= 1 << 5;
+    if (hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE)) mask |= 1 << 6;
+    if (hasSupportedFeature(deviceFeatures, FLOAT32_FILTERABLE_FEATURE)) mask |= 1 << 7;
+    return mask;
+  }
+
+  function isFormatMultisampleable(fmt, info, deviceFeatures, supportSupported) {
+    if (fmt === 'rg11b10ufloat') {
+      return hasSupportedFeature(deviceFeatures, RG11B10UFLOAT_RENDERABLE_FEATURE);
+    }
+    if (NORM16_TEXTURE_FORMATS.has(fmt)) {
+      return hasSupportedFeature(deviceFeatures, TEXTURE_FORMATS_TIER1_FEATURE);
+    }
+    if (fmt === 'depth32float-stencil8') {
+      return supportSupported;
+    }
+    return info.multisampleable;
+  }
+
+  /**
+   * Describe full WebGPU 3D/cube/2d-array/render/filter/MSAA/storage capabilities for
+   * a texture format (accepting WebGPU format name, DXGI numeric code/name, or format
+   * descriptor), taking optional `deviceFeatures` into account.
+   *
+   * @param {string | number | object} formatOrInfo
+   * @param {{
+   *   deviceFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
+   *   supportedFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
+   *   dimension?: '1d' | '2d' | '3d',
+   * }} [options]
+   */
+  function describeTextureFormatCapabilities(formatOrInfo, options = null) {
+    const rawInfo = getWebGpuFormatInfo(formatOrInfo);
+    if (!rawInfo) {
+      return null;
+    }
+    const fmt = rawInfo.webgpuFormat;
+    const info = WEBGPU_FORMAT_INFO_MAP.get(fmt);
+    if (info === undefined) {
+      return null;
+    }
+
+    const opts = options && typeof options === 'object' ? options : null;
+    const deviceFeatures = opts !== null ? extractDeviceFeatures(opts) : null;
+    const rawDim = opts !== null && typeof opts.dimension === 'string' ? opts.dimension : '2d';
+    const dimension = CANONICAL_TEX_DIMENSIONS.has(rawDim)
+      ? rawDim
+      : rawDim.trim().toLowerCase() || '2d';
+    const is3d = dimension === '3d';
+
+    // Fast path: prebuilt frozen capability snapshot for feature-independent formats or empty features.
+    if (deviceFeatures === null || !FEATURE_DEPENDENT_FORMATS.has(fmt)) {
+      return is3d ? BASE_FORMAT_CAPABILITIES_3D.get(fmt) : BASE_FORMAT_CAPABILITIES_2D.get(fmt);
+    }
+
+    const featureMask = computeFeatureMask(deviceFeatures);
+    if (featureMask === 0) {
+      return is3d ? BASE_FORMAT_CAPABILITIES_3D.get(fmt) : BASE_FORMAT_CAPABILITIES_2D.get(fmt);
+    }
+
+    const cacheKey = `${fmt}|${is3d ? 1 : 0}|${featureMask}`;
+    const cached = FEATURE_CAPABILITIES_CACHE.get(cacheKey);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    const built = buildTextureFormatCapabilities(fmt, info, dimension, deviceFeatures);
+    if (FEATURE_CAPABILITIES_CACHE.size >= MAX_FEATURE_CAPABILITIES_CACHE_ENTRIES) {
+      const oldestKey = FEATURE_CAPABILITIES_CACHE.keys().next().value;
+      FEATURE_CAPABILITIES_CACHE.delete(oldestKey);
+    }
+    FEATURE_CAPABILITIES_CACHE.set(cacheKey, built);
+    return built;
+  }
+
+  function writeValidateDimFormatResult(
+    out,
+    valid,
+    reason,
+    requiredFeature,
+    fallbackFormat,
+    normalizedFormat,
+    dimension,
+    viewDimension
+  ) {
+    if (out) {
+      out.valid = valid;
+      out.reason = reason;
+      out.requiredFeature = requiredFeature;
+      out.fallbackFormat = fallbackFormat;
+      out.normalizedFormat = normalizedFormat;
+      out.dimension = dimension;
+      out.viewDimension = viewDimension;
+      return out;
+    }
+    return {
+      valid,
+      reason,
+      requiredFeature,
+      fallbackFormat,
+      normalizedFormat,
+      dimension,
+      viewDimension,
+    };
+  }
+
   /**
    * Validate WebGPU texture dimension (`'1d'`, `'2d'`, `'3d'`), optional view dimension
    * (`'1d'`, `'2d'`, `'2d-array'`, `'cube'`, `'cube-array'`, `'3d'`), extent, MSAA, and
    * format compatibility against optional device features.
    *
-   * Enforces:
-   * - Depth/stencil formats disallowed on `'3d'` and `'1d'` textures.
-   * - BC compressed formats disallowed on `'1d'`, require `'texture-compression-bc'` on `'2d'`,
-   *   and require `'texture-compression-bc-sliced-3d'` on `'3d'`.
-   * - `'cube'` requires `'2d'` backing, `width === height`, and `depthOrArrayLayers === 6`;
-   *   `'cube-array'` requires `width === height` and `depthOrArrayLayers >= 6` (multiple of 6).
-   * - Optional `sampleCount === 4` requires `'2d'`, `depthOrArrayLayers === 1`,
-   *   `mipLevelCount === 1`, and a multisampleable format.
+   * Supports an optional `out` scratch target for zero-allocation hot validation.
    *
    * @param {{
    *   format: string | number | object,
@@ -1951,80 +2094,74 @@
    *   deviceFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
    *   supportedFeatures?: Set<string> | string[] | Iterable<string> | Record<string, boolean> | null,
    * }} [options]
+   * @param {object | null} [out=null]
    */
-  function validateTextureDimensionAndFormat(desc, options = {}) {
+  function validateTextureDimensionAndFormat(desc, options = null, out = null) {
     if (!desc || typeof desc !== 'object') {
-      return {
-        valid: false,
-        reason: 'invalid-descriptor',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: null,
-        dimension: '2d',
-        viewDimension: '2d',
-      };
+      return writeValidateDimFormatResult(out, false, 'invalid-descriptor', null, null, null, '2d', '2d');
     }
 
     const rawInfo = getWebGpuFormatInfo(desc.format);
     if (!rawInfo) {
-      return {
-        valid: false,
-        reason: 'invalid-format',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: null,
-        dimension: '2d',
-        viewDimension: '2d',
-      };
+      return writeValidateDimFormatResult(out, false, 'invalid-format', null, null, null, '2d', '2d');
     }
 
     const fmt = rawInfo.webgpuFormat;
-    const info = WEBGPU_FORMAT_INFO[fmt] || rawInfo;
-    const deviceFeatures = extractDeviceFeatures(options);
+    const info = WEBGPU_FORMAT_INFO_MAP.get(fmt) || rawInfo;
+    const deviceFeatures = options ? extractDeviceFeatures(options) : null;
 
-    const rawDim =
-      typeof desc.dimension === 'string' && desc.dimension.trim().length > 0
-        ? desc.dimension.trim().toLowerCase()
-        : '2d';
+    let rawDim = '2d';
+    if (typeof desc.dimension === 'string' && desc.dimension.length > 0) {
+      if (CANONICAL_VIEW_DIMENSIONS.has(desc.dimension)) {
+        rawDim = desc.dimension;
+      } else {
+        const trimmed = desc.dimension.trim();
+        if (trimmed.length > 0) {
+          rawDim = trimmed.toLowerCase();
+        }
+      }
+    }
     let textureDimension = rawDim;
-    let viewDimension =
-      typeof desc.viewDimension === 'string' && desc.viewDimension.trim().length > 0
-        ? desc.viewDimension.trim().toLowerCase()
-        : rawDim;
+    let viewDimension = rawDim;
+    if (typeof desc.viewDimension === 'string' && desc.viewDimension.length > 0) {
+      if (CANONICAL_VIEW_DIMENSIONS.has(desc.viewDimension)) {
+        viewDimension = desc.viewDimension;
+      } else {
+        const trimmed = desc.viewDimension.trim();
+        if (trimmed.length > 0) {
+          viewDimension = trimmed.toLowerCase();
+        }
+      }
+    }
 
     if (rawDim === 'cube' || rawDim === 'cube-array' || rawDim === '2d-array') {
       textureDimension = '2d';
     }
 
-    if (textureDimension !== '1d' && textureDimension !== '2d' && textureDimension !== '3d') {
-      return {
-        valid: false,
-        reason: 'invalid-dimension',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+    if (!CANONICAL_TEX_DIMENSIONS.has(textureDimension)) {
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'invalid-dimension',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
-    if (
-      viewDimension !== '1d' &&
-      viewDimension !== '2d' &&
-      viewDimension !== '2d-array' &&
-      viewDimension !== 'cube' &&
-      viewDimension !== 'cube-array' &&
-      viewDimension !== '3d'
-    ) {
-      return {
-        valid: false,
-        reason: 'invalid-view-dimension',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+    if (!CANONICAL_VIEW_DIMENSIONS.has(viewDimension)) {
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'invalid-view-dimension',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
     // View dimension must match backing texture dimension family.
@@ -2033,72 +2170,72 @@
       (textureDimension === '3d' && viewDimension !== '3d') ||
       (textureDimension === '2d' && (viewDimension === '1d' || viewDimension === '3d'))
     ) {
-      return {
-        valid: false,
-        reason: 'incompatible-view-dimension',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'incompatible-view-dimension',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
     // Depth/stencil formats are only valid on 2D textures (never 1D or 3D).
     if (info.isDepth || info.hasStencil) {
       if (textureDimension === '3d') {
-        return {
-          valid: false,
-          reason: 'depth-stencil-unsupported-on-3d',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'depth-stencil-unsupported-on-3d',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
       if (textureDimension === '1d') {
-        return {
-          valid: false,
-          reason: 'depth-stencil-unsupported-on-1d',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'depth-stencil-unsupported-on-1d',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
     }
 
     // Block-compressed formats are disallowed on 1D textures; 2D requires BC, 3D requires BC-sliced-3D.
-    if (info.isCompressed) {
-      if (textureDimension === '1d') {
-        return {
-          valid: false,
-          reason: 'compressed-unsupported-on-1d',
-          requiredFeature: null,
-          fallbackFormat: info.isSrgb ? 'rgba8unorm-srgb' : 'rgba8unorm',
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
-      }
+    if (info.isCompressed && textureDimension === '1d') {
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'compressed-unsupported-on-1d',
+        null,
+        info.isSrgb ? 'rgba8unorm-srgb' : 'rgba8unorm',
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
-    const support = classifyTextureFormatSupport(fmt, {
-      dimension: textureDimension,
-      deviceFeatures,
-    });
+    const support = classifyTextureFormatSupportCore(fmt, info, textureDimension, deviceFeatures);
     if (!support.supported) {
-      return {
-        valid: false,
-        reason: support.reason,
-        requiredFeature: support.requiredFeature,
-        fallbackFormat: support.fallbackFormat,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        support.reason,
+        support.requiredFeature,
+        support.fallbackFormat,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
     const width = desc.width;
@@ -2113,108 +2250,117 @@
             : 1;
 
     if (width !== undefined && (!Number.isInteger(width) || width < 1)) {
-      return {
-        valid: false,
-        reason: 'invalid-width',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'invalid-width',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
     if (height !== undefined && (!Number.isInteger(height) || height < 1)) {
-      return {
-        valid: false,
-        reason: 'invalid-height',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'invalid-height',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
     if (!Number.isInteger(depthOrArrayLayers) || depthOrArrayLayers < 1) {
-      return {
-        valid: false,
-        reason: 'invalid-depth-or-array-layers',
-        requiredFeature: null,
-        fallbackFormat: null,
-        normalizedFormat: fmt,
-        dimension: textureDimension,
-        viewDimension,
-      };
+      return writeValidateDimFormatResult(
+        out,
+        false,
+        'invalid-depth-or-array-layers',
+        null,
+        null,
+        fmt,
+        textureDimension,
+        viewDimension
+      );
     }
 
     if (viewDimension === 'cube' || viewDimension === 'cube-array') {
       if (width !== undefined && height !== undefined && width !== height) {
-        return {
-          valid: false,
-          reason: 'cube-requires-square-dimensions',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'cube-requires-square-dimensions',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
       if (viewDimension === 'cube' && depthOrArrayLayers !== 6) {
-        return {
-          valid: false,
-          reason: 'cube-requires-6-layers',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'cube-requires-6-layers',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
       if (viewDimension === 'cube-array' && (depthOrArrayLayers < 6 || depthOrArrayLayers % 6 !== 0)) {
-        return {
-          valid: false,
-          reason: 'cube-array-requires-multiple-of-6-layers',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'cube-array-requires-multiple-of-6-layers',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
     }
 
     const sampleCount = desc.sampleCount === undefined ? 1 : desc.sampleCount;
     if (sampleCount !== 1) {
-      const caps = describeTextureFormatCapabilities(fmt, { deviceFeatures, dimension: textureDimension });
       const mipLevelCount = desc.mipLevelCount === undefined ? 1 : desc.mipLevelCount;
+      const msaaOk =
+        WEBGPU_FORMAT_INFO_MAP.has(fmt) &&
+        isFormatMultisampleable(fmt, info, deviceFeatures, support.supported);
       if (
         sampleCount !== 4 ||
         textureDimension !== '2d' ||
         depthOrArrayLayers !== 1 ||
         mipLevelCount > 1 ||
-        !caps ||
-        !caps.multisampleable
+        !msaaOk
       ) {
-        return {
-          valid: false,
-          reason: 'multisample-unsupported',
-          requiredFeature: null,
-          fallbackFormat: null,
-          normalizedFormat: fmt,
-          dimension: textureDimension,
-          viewDimension,
-        };
+        return writeValidateDimFormatResult(
+          out,
+          false,
+          'multisample-unsupported',
+          null,
+          null,
+          fmt,
+          textureDimension,
+          viewDimension
+        );
       }
     }
 
-    return {
-      valid: true,
-      reason: null,
-      requiredFeature: support.requiredFeature,
-      fallbackFormat: null,
-      normalizedFormat: fmt,
-      dimension: textureDimension,
-      viewDimension,
-    };
+    return writeValidateDimFormatResult(
+      out,
+      true,
+      null,
+      support.requiredFeature,
+      null,
+      fmt,
+      textureDimension,
+      viewDimension
+    );
   }
 
   /**
@@ -2229,7 +2375,7 @@
    * @param {boolean} [is3D=false]
    * @returns {{ width: number, height: number, depthOrLayers: number }}
    */
-  function calcMipSize(width, height, depthOrLayers = 1, mipLevel = 0, is3D = false) {
+  function calcMipSize(width, height, depthOrLayers = 1, mipLevel = 0, is3D = false, out = null) {
     assertPositiveInteger(width, 'width');
     assertPositiveInteger(height, 'height');
     assertPositiveInteger(depthOrLayers, 'depthOrLayers');
@@ -2242,6 +2388,12 @@
       ? (scale === Infinity ? 1 : Math.max(1, Math.floor(depthOrLayers / scale)))
       : depthOrLayers;
 
+    if (out) {
+      out.width = mipWidth;
+      out.height = mipHeight;
+      out.depthOrLayers = mipDepth;
+      return out;
+    }
     return {
       width: mipWidth,
       height: mipHeight,
@@ -2258,13 +2410,15 @@
    * @param {number} height
    * @param {number} [depthOrLayers=1]
    * @param {number} [alignBytesPerRow=256]
+   * @param {object | null} [out=null]
    */
   function calcMipLayout(
     formatInfo,
     width,
     height,
     depthOrLayers = 1,
-    alignBytesPerRow = WEBGPU_BYTES_PER_ROW_ALIGNMENT
+    alignBytesPerRow = WEBGPU_BYTES_PER_ROW_ALIGNMENT,
+    out = null
   ) {
     const info = resolveFormatBlockInfo(formatInfo);
 
@@ -2279,10 +2433,22 @@
     const blocksX = Math.ceil(width / info.blockWidth);
     const blocksY = Math.ceil(height / info.blockHeight);
     const unalignedBytesPerRow = blocksX * info.bytesPerBlock;
-    const bytesPerRow = Math.ceil(unalignedBytesPerRow / alignBytesPerRow) * alignBytesPerRow;
+    const bytesPerRow = alignBytesPerRowValue(unalignedBytesPerRow, alignBytesPerRow);
     const rowsPerImage = blocksY;
     const totalBytes = bytesPerRow * rowsPerImage * depthOrLayers;
 
+    if (out) {
+      out.width = width;
+      out.height = height;
+      out.depthOrLayers = depthOrLayers;
+      out.blocksX = blocksX;
+      out.blocksY = blocksY;
+      out.unalignedBytesPerRow = unalignedBytesPerRow;
+      out.bytesPerRow = bytesPerRow;
+      out.rowsPerImage = rowsPerImage;
+      out.totalBytes = totalBytes;
+      return out;
+    }
     return {
       width,
       height,
@@ -2305,8 +2471,9 @@
    * @param {number} width
    * @param {number} height
    * @param {number} [depthOrLayers=1]
+   * @param {object | null} [out=null]
    */
-  function alignCopyExtentForFormat(formatInfo, width, height, depthOrLayers = 1) {
+  function alignCopyExtentForFormat(formatInfo, width, height, depthOrLayers = 1, out = null) {
     const info = resolveFormatBlockInfo(formatInfo);
     assertPositiveInteger(info.blockWidth, 'formatInfo.blockWidth');
     assertPositiveInteger(info.blockHeight, 'formatInfo.blockHeight');
@@ -2318,7 +2485,19 @@
     const blocksY = Math.ceil(height / info.blockHeight);
     const alignedWidth = blocksX * info.blockWidth;
     const alignedHeight = blocksY * info.blockHeight;
+    const wasClamped = alignedWidth !== width || alignedHeight !== height;
 
+    if (out) {
+      out.width = alignedWidth;
+      out.height = alignedHeight;
+      out.depthOrLayers = depthOrLayers;
+      out.blocksX = blocksX;
+      out.blocksY = blocksY;
+      out.blockWidth = info.blockWidth;
+      out.blockHeight = info.blockHeight;
+      out.wasClamped = wasClamped;
+      return out;
+    }
     return {
       width: alignedWidth,
       height: alignedHeight,
@@ -2327,7 +2506,7 @@
       blocksY,
       blockWidth: info.blockWidth,
       blockHeight: info.blockHeight,
-      wasClamped: alignedWidth !== width || alignedHeight !== height,
+      wasClamped,
     };
   }
 
@@ -2342,41 +2521,82 @@
    * @param {number} height
    * @param {number} [depthOrLayers=1]
    * @param {number} [alignBytesPerRow=256]
+   * @param {object | null} [out=null]
    */
   function calcMipUploadLayout(
     formatInfo,
     width,
     height,
     depthOrLayers = 1,
-    alignBytesPerRow = WEBGPU_BYTES_PER_ROW_ALIGNMENT
+    alignBytesPerRow = WEBGPU_BYTES_PER_ROW_ALIGNMENT,
+    out = null
   ) {
     const info = resolveFormatBlockInfo(formatInfo);
-    const base = calcMipLayout(info, width, height, depthOrLayers, alignBytesPerRow);
-    const copyWidth = base.blocksX * info.blockWidth;
-    const copyHeight = base.blocksY * info.blockHeight;
+    assertPositiveInteger(info.blockWidth, 'formatInfo.blockWidth');
+    assertPositiveInteger(info.blockHeight, 'formatInfo.blockHeight');
+    assertPositiveInteger(info.bytesPerBlock, 'formatInfo.bytesPerBlock');
+    assertPositiveInteger(width, 'width');
+    assertPositiveInteger(height, 'height');
+    assertPositiveInteger(depthOrLayers, 'depthOrLayers');
+    assertPositiveInteger(alignBytesPerRow, 'alignBytesPerRow');
+
+    const blocksX = Math.ceil(width / info.blockWidth);
+    const blocksY = Math.ceil(height / info.blockHeight);
+    const unalignedBytesPerRow = blocksX * info.bytesPerBlock;
+    const bytesPerRow = alignBytesPerRowValue(unalignedBytesPerRow, alignBytesPerRow);
+    const rowsPerImage = blocksY;
+    const totalBytes = bytesPerRow * rowsPerImage * depthOrLayers;
+    const copyWidth = blocksX * info.blockWidth;
+    const copyHeight = blocksY * info.blockHeight;
     const isCompressed = Boolean(info.isCompressed || info.blockWidth > 1 || info.blockHeight > 1);
-    const tightTotalBytes = base.unalignedBytesPerRow * base.rowsPerImage * depthOrLayers;
+    const tightTotalBytes = unalignedBytesPerRow * rowsPerImage * depthOrLayers;
+    const isTailMip = isCompressed && (width < info.blockWidth || height < info.blockHeight);
+    const wasBlockClamped = copyWidth !== width || copyHeight !== height;
+    const needsRowPadding = bytesPerRow !== unalignedBytesPerRow;
+
+    if (out) {
+      out.width = width;
+      out.height = height;
+      out.copyWidth = copyWidth;
+      out.copyHeight = copyHeight;
+      out.depthOrLayers = depthOrLayers;
+      out.blocksX = blocksX;
+      out.blocksY = blocksY;
+      out.blockWidth = info.blockWidth;
+      out.blockHeight = info.blockHeight;
+      out.bytesPerBlock = info.bytesPerBlock;
+      out.isCompressed = isCompressed;
+      out.isTailMip = isTailMip;
+      out.wasBlockClamped = wasBlockClamped;
+      out.unalignedBytesPerRow = unalignedBytesPerRow;
+      out.bytesPerRow = bytesPerRow;
+      out.rowsPerImage = rowsPerImage;
+      out.tightTotalBytes = tightTotalBytes;
+      out.totalBytes = totalBytes;
+      out.needsRowPadding = needsRowPadding;
+      return out;
+    }
 
     return {
-      width: base.width,
-      height: base.height,
+      width,
+      height,
       copyWidth,
       copyHeight,
-      depthOrLayers: base.depthOrLayers,
-      blocksX: base.blocksX,
-      blocksY: base.blocksY,
+      depthOrLayers,
+      blocksX,
+      blocksY,
       blockWidth: info.blockWidth,
       blockHeight: info.blockHeight,
       bytesPerBlock: info.bytesPerBlock,
       isCompressed,
-      isTailMip: isCompressed && (width < info.blockWidth || height < info.blockHeight),
-      wasBlockClamped: copyWidth !== width || copyHeight !== height,
-      unalignedBytesPerRow: base.unalignedBytesPerRow,
-      bytesPerRow: base.bytesPerRow,
-      rowsPerImage: base.rowsPerImage,
+      isTailMip,
+      wasBlockClamped,
+      unalignedBytesPerRow,
+      bytesPerRow,
+      rowsPerImage,
       tightTotalBytes,
-      totalBytes: base.totalBytes,
-      needsRowPadding: base.bytesPerRow !== base.unalignedBytesPerRow,
+      totalBytes,
+      needsRowPadding,
     };
   }
 
@@ -2694,10 +2914,17 @@
     if (descOrWidth && typeof descOrWidth === 'object') {
       baseWidth = descOrWidth.width;
       baseHeight = descOrWidth.height !== undefined ? descOrWidth.height : 1;
-      dimension =
-        typeof descOrWidth.dimension === 'string' && descOrWidth.dimension.trim().length > 0
-          ? descOrWidth.dimension.trim().toLowerCase()
-          : '2d';
+      const rawDim = descOrWidth.dimension;
+      if (typeof rawDim === 'string' && rawDim.length > 0) {
+        if (CANONICAL_VIEW_DIMENSIONS.has(rawDim)) {
+          dimension = rawDim;
+        } else {
+          const trimmed = rawDim.trim();
+          dimension = trimmed.length > 0 ? trimmed.toLowerCase() : '2d';
+        }
+      } else {
+        dimension = '2d';
+      }
       is3D = dimension === '3d';
       const defaultDepth = dimension === 'cube' || dimension === 'cube-array' ? 6 : 1;
       baseDepth =
@@ -2877,10 +3104,17 @@
 
     if (descOrWidth && typeof descOrWidth === 'object') {
       width = descOrWidth.width;
-      dimension =
-        typeof descOrWidth.dimension === 'string' && descOrWidth.dimension.trim().length > 0
-          ? descOrWidth.dimension.trim().toLowerCase()
-          : '2d';
+      const rawDim = descOrWidth.dimension;
+      if (typeof rawDim === 'string' && rawDim.length > 0) {
+        if (CANONICAL_VIEW_DIMENSIONS.has(rawDim)) {
+          dimension = rawDim;
+        } else {
+          const trimmed = rawDim.trim();
+          dimension = trimmed.length > 0 ? trimmed.toLowerCase() : '2d';
+        }
+      } else {
+        dimension = '2d';
+      }
       height = descOrWidth.height !== undefined ? descOrWidth.height : dimension === '1d' ? 1 : 0;
       const defaultDepth = dimension === 'cube' || dimension === 'cube-array' ? 6 : 1;
       depthOrLayers =
@@ -2900,10 +3134,16 @@
       }
     } else {
       width = descOrWidth;
-      dimension =
-        typeof dimensionArg === 'string' && dimensionArg.trim().length > 0
-          ? dimensionArg.trim().toLowerCase()
-          : '2d';
+      if (typeof dimensionArg === 'string' && dimensionArg.length > 0) {
+        if (CANONICAL_VIEW_DIMENSIONS.has(dimensionArg)) {
+          dimension = dimensionArg;
+        } else {
+          const trimmed = dimensionArg.trim();
+          dimension = trimmed.length > 0 ? trimmed.toLowerCase() : '2d';
+        }
+      } else {
+        dimension = '2d';
+      }
       height = heightArg !== undefined ? heightArg : dimension === '1d' ? 1 : 0;
       const defaultDepth = dimension === 'cube' || dimension === 'cube-array' ? 6 : 1;
       depthOrLayers = depthOrLayersArg !== undefined ? depthOrLayersArg : defaultDepth;
@@ -3032,8 +3272,10 @@
     }
 
     const dstBytes = alignedBytesPerRow * rowCount;
-    const dest = resolveScratchDestination(dstBytes, scratchOrOptions);
+    const dest = resolveScratchDestinationInto(_scratchDest, dstBytes, scratchOrOptions);
     const dst = dest.view;
+    const usingScratch = dest.usingScratch;
+    dest.view = null;
 
     if (alignedBytesPerRow === unalignedBytesPerRow) {
       dst.set(src.subarray(0, dstBytes), 0);
@@ -3044,11 +3286,93 @@
       const srcOffset = row * unalignedBytesPerRow;
       const dstOffset = row * alignedBytesPerRow;
       dst.set(src.subarray(srcOffset, srcOffset + unalignedBytesPerRow), dstOffset);
-      if (dest.usingScratch) {
+      if (usingScratch) {
         dst.fill(0, dstOffset + unalignedBytesPerRow, dstOffset + alignedBytesPerRow);
       }
     }
     return dst;
+  }
+
+  function expandA8ToRgba8Core(srcBytes, width, height, opts, alignBytesPerRow, label, outLayout) {
+    const src = toUint8Array(srcBytes, label);
+    assertPositiveInteger(width, 'width');
+    assertPositiveInteger(height, 'height');
+
+    const depthOrLayers = opts !== null && opts.depthOrLayers !== undefined ? opts.depthOrLayers : 1;
+    const srcBytesPerRow = opts !== null && opts.srcBytesPerRow !== undefined ? opts.srcBytesPerRow : width;
+    const srcRowsPerImage = opts !== null && opts.srcRowsPerImage !== undefined ? opts.srcRowsPerImage : height;
+
+    assertPositiveInteger(depthOrLayers, 'depthOrLayers');
+    assertPositiveInteger(srcBytesPerRow, 'srcBytesPerRow');
+    assertPositiveInteger(srcRowsPerImage, 'srcRowsPerImage');
+    assertPositiveInteger(alignBytesPerRow, 'alignBytesPerRow');
+
+    if (srcBytesPerRow < width) {
+      throw new RangeError(`srcBytesPerRow (${srcBytesPerRow}) must be >= width (${width})`);
+    }
+    if (srcRowsPerImage < height) {
+      throw new RangeError(`srcRowsPerImage (${srcRowsPerImage}) must be >= height (${height})`);
+    }
+
+    const srcSliceBytes = srcBytesPerRow * srcRowsPerImage;
+    const minRequiredSrcBytes =
+      (depthOrLayers - 1) * srcSliceBytes + (height - 1) * srcBytesPerRow + width;
+    if (src.byteLength < minRequiredSrcBytes) {
+      throw new RangeError(
+        `A8_UNORM input too small (${src.byteLength} bytes; need at least ${minRequiredSrcBytes} bytes for ${width}x${height}x${depthOrLayers})`
+      );
+    }
+
+    const unalignedBytesPerRow = width * 4;
+    const bytesPerRow = alignBytesPerRowValue(unalignedBytesPerRow, alignBytesPerRow);
+    const rowsPerImage = height;
+    const totalBytes = bytesPerRow * rowsPerImage * depthOrLayers;
+    const dest = resolveScratchDestinationInto(_scratchDest, totalBytes, opts);
+    const dst = dest.view;
+    const usingScratch = dest.usingScratch;
+    const reusedScratch = dest.reusedScratch;
+    const pooledScratch = dest.pooledScratch;
+    const oversized = dest.oversized;
+    dest.view = null;
+    const hasTrailingPad = bytesPerRow > unalignedBytesPerRow;
+
+    for (let z = 0; z < depthOrLayers; z += 1) {
+      const srcSliceBase = z * srcSliceBytes;
+      const dstSliceBase = z * rowsPerImage * bytesPerRow;
+      for (let y = 0; y < height; y += 1) {
+        const srcRow = srcSliceBase + y * srcBytesPerRow;
+        const dstRow = dstSliceBase + y * bytesPerRow;
+        for (let x = 0; x < width; x += 1) {
+          const outOff = dstRow + (x << 2);
+          dst[outOff] = 0;
+          dst[outOff + 1] = 0;
+          dst[outOff + 2] = 0;
+          dst[outOff + 3] = src[srcRow + x];
+        }
+        if (usingScratch && hasTrailingPad) {
+          dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
+        }
+      }
+    }
+
+    if (!outLayout) {
+      return dst;
+    }
+
+    return {
+      data: dst,
+      width,
+      height,
+      depthOrLayers,
+      unalignedBytesPerRow,
+      bytesPerRow,
+      rowsPerImage,
+      totalBytes,
+      copiedFromSab: isSharedBuffer(src.buffer),
+      reusedScratch,
+      pooledScratch,
+      oversized,
+    };
   }
 
   /**
@@ -3074,82 +3398,21 @@
    *   copyResult?: boolean,
    * }} [options]
    */
-  function expandA8ToRgba8Layout(srcBytes, width, height, options = {}) {
-    const src = toUint8Array(srcBytes, 'expandA8ToRgba8Layout');
-    assertPositiveInteger(width, 'width');
-    assertPositiveInteger(height, 'height');
-
-    const opts = options && typeof options === 'object' ? options : {};
-    const depthOrLayers = opts.depthOrLayers !== undefined ? opts.depthOrLayers : 1;
-    const srcBytesPerRow = opts.srcBytesPerRow !== undefined ? opts.srcBytesPerRow : width;
-    const srcRowsPerImage = opts.srcRowsPerImage !== undefined ? opts.srcRowsPerImage : height;
+  function expandA8ToRgba8Layout(srcBytes, width, height, options = null) {
+    const opts = options && typeof options === 'object' ? options : null;
     const alignBytesPerRow =
-      opts.alignBytesPerRow !== undefined
+      opts !== null && opts.alignBytesPerRow !== undefined
         ? opts.alignBytesPerRow
         : WEBGPU_BYTES_PER_ROW_ALIGNMENT;
-
-    assertPositiveInteger(depthOrLayers, 'depthOrLayers');
-    assertPositiveInteger(srcBytesPerRow, 'srcBytesPerRow');
-    assertPositiveInteger(srcRowsPerImage, 'srcRowsPerImage');
-    assertPositiveInteger(alignBytesPerRow, 'alignBytesPerRow');
-
-    if (srcBytesPerRow < width) {
-      throw new RangeError(`srcBytesPerRow (${srcBytesPerRow}) must be >= width (${width})`);
-    }
-    if (srcRowsPerImage < height) {
-      throw new RangeError(`srcRowsPerImage (${srcRowsPerImage}) must be >= height (${height})`);
-    }
-
-    const srcSliceBytes = srcBytesPerRow * srcRowsPerImage;
-    const minRequiredSrcBytes =
-      (depthOrLayers - 1) * srcSliceBytes + (height - 1) * srcBytesPerRow + width;
-    if (src.byteLength < minRequiredSrcBytes) {
-      throw new RangeError(
-        `A8_UNORM input too small (${src.byteLength} bytes; need at least ${minRequiredSrcBytes} bytes for ${width}x${height}x${depthOrLayers})`
-      );
-    }
-
-    const unalignedBytesPerRow = width * 4;
-    const bytesPerRow = Math.ceil(unalignedBytesPerRow / alignBytesPerRow) * alignBytesPerRow;
-    const rowsPerImage = height;
-    const totalBytes = bytesPerRow * rowsPerImage * depthOrLayers;
-    const dest = resolveScratchDestination(totalBytes, opts);
-    const dst = dest.view;
-    const hasTrailingPad = bytesPerRow > unalignedBytesPerRow;
-
-    for (let z = 0; z < depthOrLayers; z += 1) {
-      const srcSliceBase = z * srcSliceBytes;
-      const dstSliceBase = z * rowsPerImage * bytesPerRow;
-      for (let y = 0; y < height; y += 1) {
-        const srcRow = srcSliceBase + y * srcBytesPerRow;
-        const dstRow = dstSliceBase + y * bytesPerRow;
-        for (let x = 0; x < width; x += 1) {
-          const outOff = dstRow + (x << 2);
-          dst[outOff] = 0;
-          dst[outOff + 1] = 0;
-          dst[outOff + 2] = 0;
-          dst[outOff + 3] = src[srcRow + x];
-        }
-        if (dest.usingScratch && hasTrailingPad) {
-          dst.fill(0, dstRow + unalignedBytesPerRow, dstRow + bytesPerRow);
-        }
-      }
-    }
-
-    return {
-      data: dst,
+    return expandA8ToRgba8Core(
+      srcBytes,
       width,
       height,
-      depthOrLayers,
-      unalignedBytesPerRow,
-      bytesPerRow,
-      rowsPerImage,
-      totalBytes,
-      copiedFromSab: isSharedBuffer(src.buffer),
-      reusedScratch: dest.reusedScratch,
-      pooledScratch: dest.pooledScratch,
-      oversized: dest.oversized,
-    };
+      opts,
+      alignBytesPerRow,
+      'expandA8ToRgba8Layout',
+      true
+    );
   }
 
   /**
@@ -3165,18 +3428,23 @@
    * @param {object} [options]
    * @returns {Uint8Array}
    */
-  function expandA8ToRgba8(srcBytes, width, height, options = {}) {
-    const opts = options && typeof options === 'object' ? options : {};
+  function expandA8ToRgba8(srcBytes, width, height, options = null) {
+    const opts = options && typeof options === 'object' ? options : null;
     const alignBytesPerRow =
-      opts.alignBytesPerRow !== undefined
+      opts !== null && opts.alignBytesPerRow !== undefined
         ? opts.alignBytesPerRow
-        : opts.alignTo256
+        : opts !== null && opts.alignTo256
           ? WEBGPU_BYTES_PER_ROW_ALIGNMENT
           : 1;
-    return expandA8ToRgba8Layout(srcBytes, width, height, {
-      ...opts,
+    return expandA8ToRgba8Core(
+      srcBytes,
+      width,
+      height,
+      opts,
       alignBytesPerRow,
-    }).data;
+      'expandA8ToRgba8Layout',
+      false
+    );
   }
 
   function decodeRgb565(c, outPalette, baseOffset) {
@@ -3234,7 +3502,7 @@
     }
 
     const out = new Uint8Array(width * height * 4);
-    const palette = new Uint8Array(16);
+    const palette = _bcPalette16;
 
     let blockOffset = 0;
     for (let by = 0; by < blocksY; by += 1) {
@@ -3334,8 +3602,8 @@
     }
 
     const out = new Uint8Array(width * height * 4);
-    const alphaTable = new Uint8Array(8);
-    const colorPalette = new Uint8Array(16);
+    const alphaTable = _bcTable8;
+    const colorPalette = _bcPalette16;
 
     let blockOffset = 0;
     for (let by = 0; by < blocksY; by += 1) {
@@ -3436,7 +3704,7 @@
     }
 
     const out = new Uint8Array(width * height);
-    const redTable = new Uint8Array(8);
+    const redTable = _bcTable8;
 
     let blockOffset = 0;
     for (let by = 0; by < blocksY; by += 1) {

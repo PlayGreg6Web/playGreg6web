@@ -6376,6 +6376,15 @@ def build_boot_report(
         report["warm_boot"] = dict(warm_boot)
     if effective_boot_options is not None:
         report["boot_options"] = dict(effective_boot_options)
+    boot_state = probe.get("bootState") if isinstance(probe.get("bootState"), Mapping) else {}
+    boot_gpu = boot_state.get("gpu") if isinstance(boot_state.get("gpu"), Mapping) else {}
+    diag_snap = probe.get("diagnostics") if isinstance(probe.get("diagnostics"), Mapping) else {}
+    render_state_stats = boot_gpu.get("renderStateStats") or diag_snap.get("renderStateStats")
+    if isinstance(render_state_stats, Mapping):
+        report["render_state"] = dict(render_state_stats)
+    pipeline_diag = boot_gpu.get("pipelineDiagnostics") or diag_snap.get("pipelineDiagnostics")
+    if isinstance(pipeline_diag, Mapping):
+        report["pipeline_diagnostics"] = dict(pipeline_diag)
     return sanitize_value(report)
 
 
@@ -6717,6 +6726,44 @@ def digest(report: dict[str, Any], exit_code: int, max_counters: int = 12) -> st
         probe_parts.append(f"swapchainProbeInFlight={'true' if swapchain_probe_in_flight else 'false'}")
     if probe_parts:
         lines.append(f"swapchain_probe: {', '.join(probe_parts)}")
+    render_state = report.get("render_state")
+    if isinstance(render_state, Mapping):
+        rs_parts: list[str] = []
+        for rs_key in (
+            "autoLayoutFallbacks",
+            "bindGroupValidationFallbacks",
+            "bindGroupKindMismatches",
+            "missingResourceFallbacks",
+            "undersizedBufferZeroPads",
+            "paddedBufferWriteSyncs",
+            "interstagePatchedPipelines",
+            "interstageLocationRemapFixes",
+            "fallbackSamplersBound",
+            "dynamicOffsetClamps",
+        ):
+            rs_val = _sanitize_optional_non_negative_int(render_state.get(rs_key))
+            if rs_val is not None:
+                rs_parts.append(f"{rs_key}={rs_val}")
+        if rs_parts:
+            lines.append(f"render_state: {', '.join(rs_parts)}")
+    pipe_diag = report.get("pipeline_diagnostics")
+    if isinstance(pipe_diag, Mapping):
+        pd_parts: list[str] = []
+        for pd_key in (
+            "drawnRenderPipelines",
+            "dispatchedComputePipelines",
+            "autoLayoutRenderPipelines",
+            "interstagePatchedPipelines",
+            "fallbackRenderPipelines",
+            "pipelinesWithDummyDraws",
+            "pipelinesWithZeroPadDraws",
+            "pipelinesWithSkippedDraws",
+        ):
+            pd_val = _sanitize_optional_non_negative_int(pipe_diag.get(pd_key))
+            if pd_val is not None:
+                pd_parts.append(f"{pd_key}={pd_val}")
+        if pd_parts:
+            lines.append(f"pipeline_diagnostics: {', '.join(pd_parts)}")
     ghr_parts: list[str] = []
     for ghr_int_key in ("coalescedPresents", "oversizedWgslFallbacks", "deviceLostCount", "deviceRecoveredCount"):
         ghr_val = _sanitize_optional_non_negative_int(report.get(ghr_int_key))

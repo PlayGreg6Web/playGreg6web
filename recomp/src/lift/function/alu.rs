@@ -6,8 +6,8 @@ use iced_x86::{Instruction, Mnemonic, OpKind, Register};
 use crate::lift::Support;
 
 use super::{
-    Alu, Flag, FlagSource, FunctionLifter, R, Shift, imm, integer, is_immediate, memory_access,
-    parse_const, ty, unsupported,
+    Alu, Flag, FlagSource, FunctionLifter, R, Shift, imm, integer, is_immediate, mask,
+    memory_access, parse_const, ty, unsupported,
 };
 
 impl FunctionLifter<'_> {
@@ -62,10 +62,7 @@ impl FunctionLifter<'_> {
                         "true" => "-1".to_string(),
                         _ => self.val(&format!("sext i1 {c} to {}", ty(bits))),
                     };
-                    self.known.flag_source = Some(FlagSource::ResultZeroSign {
-                        result: r.clone(),
-                        bits,
-                    });
+                    self.known.flag_source = Some(FlagSource::SbbSelf { cf: c });
                     return self.write_op(ins, 0, &r, bits);
                 }
                 Alu::Add | Alu::Adc => {}
@@ -86,6 +83,13 @@ impl FunctionLifter<'_> {
         let t = ty(bits);
         match op {
             Alu::Add => {
+                let (src_a, b_const) = if let Some(cb) = parse_const(b, bits) {
+                    (a, Some(cb))
+                } else if let Some(ca) = parse_const(a, bits) {
+                    (b, Some(ca))
+                } else {
+                    (a, None)
+                };
                 let r = if b == "0" || a == "0" {
                     self.set_flag(Flag::Cf, "false");
                     self.set_flag(Flag::Of, "false");
@@ -98,15 +102,22 @@ impl FunctionLifter<'_> {
                 } else {
                     let r = self.val(&format!("add {t} {a}, {b}"));
                     if self.flag_live(Flag::Cf) {
-                        let cf = self.val(&format!("icmp ult {t} {r}, {a}"));
+                        let cf = match b_const {
+                            Some(c) if c != 0 => {
+                                let neg_c = imm(0u64.wrapping_sub(c) & mask(bits), bits);
+                                self.val(&format!("icmp uge {t} {src_a}, {neg_c}"))
+                            }
+                            _ => self.val(&format!("icmp ult {t} {r}, {a}")),
+                        };
                         self.set_flag(Flag::Cf, &cf);
                     }
-                    self.set_of_af(a, b, &r, bits, false);
+                    self.set_of_af_no_carry(a, b, Some(&r), bits, false);
                     r
                 };
                 self.set_zsp(&r, bits);
                 self.known.flag_source = Some(FlagSource::Add {
-                    a: a.to_string(),
+                    a: src_a.to_string(),
+                    b_const,
                     result: r.clone(),
                     bits,
                 });
@@ -155,6 +166,7 @@ impl FunctionLifter<'_> {
                 self.set_zsp(&r, bits);
                 self.known.flag_source = Some(FlagSource::ResultZeroSign {
                     result: r.clone(),
+                    of_zero: false,
                     bits,
                 });
                 r
@@ -185,13 +197,18 @@ impl FunctionLifter<'_> {
                         let zf = self.val(&format!("icmp eq {t} {a}, {b}"));
                         self.set_flag(Flag::Zf, &zf);
                     }
-                    let need_diff = self.flag_live(Flag::Of)
-                        || self.flag_live(Flag::Af)
-                        || self.flag_live(Flag::Sf)
-                        || self.flag_live(Flag::Pf);
+                    let b_is_const = parse_const(b, bits).is_some();
+                    if b_is_const {
+                        self.set_of_af_no_carry(a, b, None, bits, true);
+                    }
+                    let need_diff = self.flag_live(Flag::Sf)
+                        || self.flag_live(Flag::Pf)
+                        || (!b_is_const && (self.flag_live(Flag::Of) || self.flag_live(Flag::Af)));
                     if need_diff {
                         let r = self.val(&format!("sub {t} {a}, {b}"));
-                        self.set_of_af(a, b, &r, bits, true);
+                        if !b_is_const {
+                            self.set_of_af(a, b, &r, bits, true);
+                        }
                         if self.flag_live(Flag::Sf) {
                             let sf = self.msb(&r, bits);
                             self.set_flag(Flag::Sf, &sf);
@@ -230,7 +247,7 @@ impl FunctionLifter<'_> {
                         let cf = self.val(&format!("icmp ult {t} {a}, {b}"));
                         self.set_flag(Flag::Cf, &cf);
                     }
-                    self.set_of_af(a, b, &r, bits, true);
+                    self.set_of_af_no_carry(a, b, Some(&r), bits, true);
                     r
                 };
                 self.set_zsp(&r, bits);
@@ -285,6 +302,7 @@ impl FunctionLifter<'_> {
                 self.set_zsp(&r, bits);
                 self.known.flag_source = Some(FlagSource::ResultZeroSign {
                     result: r.clone(),
+                    of_zero: false,
                     bits,
                 });
                 r
@@ -334,7 +352,7 @@ impl FunctionLifter<'_> {
                     self.set_flag(Flag::Of, &of);
                 }
                 if self.flag_live(Flag::Af) {
-                    let af = self.aux_flag(a, "1", &r, bits);
+                    let af = self.const_add_af(a, 1, bits);
                     self.set_flag(Flag::Af, &af);
                 }
                 let src = FlagSource::Inc {
@@ -351,7 +369,7 @@ impl FunctionLifter<'_> {
                     self.set_flag(Flag::Of, &of);
                 }
                 if self.flag_live(Flag::Af) {
-                    let af = self.aux_flag(a, "1", &r, bits);
+                    let af = self.const_sub_af(a, 1, bits);
                     self.set_flag(Flag::Af, &af);
                 }
                 let src = FlagSource::Dec {
@@ -373,7 +391,8 @@ impl FunctionLifter<'_> {
                     self.set_flag(Flag::Of, &of);
                 }
                 if self.flag_live(Flag::Af) {
-                    let af = self.aux_flag("0", a, &r, bits);
+                    let low = self.val(&format!("and {t} {a}, 15"));
+                    let af = self.val(&format!("icmp ne {t} {low}, 0"));
                     self.set_flag(Flag::Af, &af);
                 }
                 let src = FlagSource::Compare {
@@ -661,11 +680,13 @@ impl FunctionLifter<'_> {
                     result: r.clone(),
                     src: a,
                     cf_bit,
+                    of_zero: kind == Shift::Sar,
                     bits,
                 });
             } else {
                 self.known.flag_source = Some(FlagSource::ResultZeroSign {
                     result: r.clone(),
+                    of_zero: kind == Shift::Sar,
                     bits,
                 });
             }

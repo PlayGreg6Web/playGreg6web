@@ -3275,6 +3275,100 @@ void test_interstage_location_remaps() {
     }
 }
 
+void test_fssm_positional_vertex_inputs() {
+    const char* doc = R"({
+      "schema": "playgta6-stage-reflection",
+      "version": 1,
+      "stages": {
+        "0xf550": {
+          "stage": "vertex",
+          "vertex_inputs": [
+            {"location": 0, "vb_slot": 0, "byte_offset": 0, "components": 4, "component_type": "f32", "positional": true},
+            {"location": 1, "vb_slot": 0, "byte_offset": 4, "components": 4, "component_type": "f32", "positional": true},
+            {"location": 2, "vb_slot": 0, "byte_offset": 8, "components": 2, "component_type": "f32", "positional": true},
+            {"location": 3, "vb_slot": 0, "byte_offset": 16, "components": 1, "component_type": "u32", "positional": true}
+          ],
+          "bindings": []
+        }
+      }
+    })";
+
+    StageReflectionIndex index;
+    std::string error;
+    CHECK(parse_stage_reflection_json(doc, &index, &error));
+    CHECK(error.empty());
+    CHECK(index.contains(0xf550ull));
+    const StageReflection& vs = index.at(0xf550ull);
+    CHECK(vs.vertex_inputs.size() == 4);
+    for (const ReflectedVertexInput& v : vs.vertex_inputs) {
+        CHECK(v.positional);
+    }
+
+    // Actual PSO layout has float4 POSITION @0 (16B) in slot 0, unorm8x4 COLOR0 @16 (4B) in slot 0,
+    // and float2 TEXCOORD0 @0 (8B) in slot 1 (multi-VB + different offsets than placeholder byte_offset!).
+    // Element 3 is absent -> must produce a constant default without failing the join.
+    std::vector<pso::D3D12InputElementDesc> layout(3);
+    layout[0].SemanticName = "POSITION";
+    layout[0].Format = pso::DxgiFormat::R32G32B32A32_FLOAT;
+    layout[0].InputSlot = 0;
+    layout[0].AlignedByteOffset = 0;
+    layout[1].SemanticName = "COLOR";
+    layout[1].Format = pso::DxgiFormat::R8G8B8A8_UNORM;
+    layout[1].InputSlot = 0;
+    layout[1].AlignedByteOffset = 16;
+    layout[2].SemanticName = "TEXCOORD";
+    layout[2].Format = pso::DxgiFormat::R32G32_FLOAT;
+    layout[2].InputSlot = 1;
+    layout[2].AlignedByteOffset = 0;
+
+    std::vector<pso::VertexInputFetch> fetches;
+    std::string report;
+    JoinStats stats;
+    CHECK(join_vertex_inputs(vs, layout.data(), static_cast<uint32_t>(layout.size()), &fetches, &report, &stats));
+    CHECK(report.empty());
+    CHECK(fetches.size() == 4);
+    CHECK(stats.vertex_inputs_defaulted == 1);
+    if (fetches.size() == 4) {
+        CHECK(!fetches[0].constant_default && fetches[0].location == 0 && fetches[0].slot == 0 &&
+              fetches[0].offset == 0 && fetches[0].format == pso::WgpuVertexFormat::Float32x4);
+        CHECK(!fetches[1].constant_default && fetches[1].location == 1 && fetches[1].slot == 0 &&
+              fetches[1].offset == 16 && fetches[1].format == pso::WgpuVertexFormat::Unorm8x4);
+        CHECK(!fetches[2].constant_default && fetches[2].location == 2 && fetches[2].slot == 1 &&
+              fetches[2].offset == 0 && fetches[2].format == pso::WgpuVertexFormat::Float32x2);
+        CHECK(fetches[3].constant_default && fetches[3].location == 3 &&
+              fetches[3].format == pso::WgpuVertexFormat::Uint32);
+    }
+
+    // Unsupported element at index 0 must NOT shift positional indices for index 1!
+    std::vector<pso::D3D12InputElementDesc> skipped_el(2);
+    skipped_el[0].SemanticName = "TEXCOORD";
+    skipped_el[0].Format = pso::DxgiFormat::R11G11B10_FLOAT;  // unsupported vertex format
+    skipped_el[0].InputSlot = 0;
+    skipped_el[0].AlignedByteOffset = 0;
+    skipped_el[1].SemanticName = "COLOR";
+    skipped_el[1].Format = pso::DxgiFormat::R8G8B8A8_UNORM;
+    skipped_el[1].InputSlot = 0;
+    skipped_el[1].AlignedByteOffset = 4;
+
+    StageReflection vs_two;
+    vs_two.stage = ReflectedStage::Vertex;
+    vs_two.vertex_inputs = {
+        {0, 0, 0, 4, ReflectedComponentType::F32, pso::WgpuVertexFormat::Undefined, true},
+        {1, 0, 4, 4, ReflectedComponentType::F32, pso::WgpuVertexFormat::Undefined, true},
+    };
+    fetches.clear();
+    report.clear();
+    stats = {};
+    CHECK(join_vertex_inputs(vs_two, skipped_el.data(), static_cast<uint32_t>(skipped_el.size()), &fetches, &report,
+                             &stats));
+    CHECK(fetches.size() == 2 && stats.vertex_inputs_defaulted == 1);
+    if (fetches.size() == 2) {
+        CHECK(fetches[0].constant_default && fetches[0].location == 0);
+        CHECK(!fetches[1].constant_default && fetches[1].location == 1 && fetches[1].offset == 4 &&
+              fetches[1].format == pso::WgpuVertexFormat::Unorm8x4);
+    }
+}
+
 int main() {
     test_rt_arena_bindings();
     test_mesh_output();
@@ -3306,6 +3400,7 @@ int main() {
     test_vertex_join_and_pso_completeness();
     test_sm66_implicit_heap_sgprs();
     test_interstage_location_remaps();
+    test_fssm_positional_vertex_inputs();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_stage_reflection: %d failure(s)\n", g_failures);
         return 1;

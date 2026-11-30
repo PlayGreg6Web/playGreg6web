@@ -33,6 +33,7 @@ import os
 import re
 import sys
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -127,6 +128,7 @@ _WINDOWS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|,;()\[\
 _POSIX_PATH_RE = re.compile(
     r"(?<![A-Za-z0-9_./])/(?:Users|home|tmp|var|opt|root|mnt|private|etc|usr|Library|Volumes|proc|run|srv)/[^\s\"'<>|,;()\[\]]*"
 )
+_PATH_SEP_RE = re.compile(r"[/\\]+")
 
 
 def _current_usernames(extra_usernames: Sequence[str] = ()) -> list[str]:
@@ -168,64 +170,107 @@ def _home_path_variants() -> list[str]:
     return variants
 
 
-def sanitize_text(raw: str | None, *, extra_usernames: Sequence[str] = ()) -> str:
-    """Strip host paths, drive letters, UNC paths, POSIX roots, and active usernames."""
+@lru_cache(maxsize=32)
+def _compile_home_patterns_cached(variants: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(re.compile(re.escape(home_str), re.IGNORECASE) for home_str in variants)
+
+
+@lru_cache(maxsize=32)
+def _compile_username_patterns_cached(usernames: tuple[str, ...]) -> tuple[re.Pattern[str], ...]:
+    return tuple(
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        for username in usernames
+    )
+
+
+def _sanitize_text_with_patterns(
+    raw: str | None,
+    home_patterns: Sequence[re.Pattern[str]],
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if raw is None:
         return ""
     text = str(raw)
     text = _FILE_URL_RE.sub("<path>", text)
-    for home_str in _home_path_variants():
-        text = re.sub(re.escape(home_str), "<path>", text, flags=re.IGNORECASE)
+    for home_re in home_patterns:
+        text = home_re.sub("<path>", text)
     text = _UNC_BS_PATH_RE.sub("<path>", text)
     text = _WINDOWS_PATH_RE.sub("<path>", text)
     text = _UNC_FS_PATH_RE.sub("<path>", text)
     text = _POSIX_PATH_RE.sub("<path>", text)
-    for username in _current_usernames(extra_usernames):
-        pattern = re.compile(
-            rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-            re.IGNORECASE,
-        )
-        text = pattern.sub("<user>", text)
+    for user_re in username_patterns:
+        text = user_re.sub("<user>", text)
     return text
 
 
-def sanitize_source_label(source: str | Path | None) -> str:
-    """Return a strictly sanitized basename-only label (never a host path)."""
+def sanitize_text(raw: str | None, *, extra_usernames: Sequence[str] = ()) -> str:
+    """Strip host paths, drive letters, UNC paths, POSIX roots, and active usernames."""
+    if raw is None:
+        return ""
+    return _sanitize_text_with_patterns(
+        raw,
+        _compile_home_patterns_cached(tuple(_home_path_variants())),
+        _compile_username_patterns_cached(tuple(_current_usernames(extra_usernames))),
+    )
+
+
+def _sanitize_source_label_with_patterns(
+    source: str | Path | None,
+    home_patterns: Sequence[re.Pattern[str]],
+    username_patterns: Sequence[re.Pattern[str]],
+) -> str:
     if source is None:
         return "<unknown>"
     raw = str(source).strip()
     if not raw:
         return "<unknown>"
     if raw.startswith("<") and raw.endswith(">"):
-        return sanitize_text(raw)
+        return _sanitize_text_with_patterns(raw, home_patterns, username_patterns)
     stripped = raw.rstrip("/\\")
     if not stripped:
         return "<unknown>"
-    parts = re.split(r"[/\\]+", stripped)
+    parts = _PATH_SEP_RE.split(stripped)
     base = parts[-1]
     if not base or (len(base) == 2 and base[1] == ":"):
         return "<unknown>"
-    return sanitize_text(base)
+    return _sanitize_text_with_patterns(base, home_patterns, username_patterns)
+
+
+def sanitize_source_label(source: str | Path | None) -> str:
+    """Return a strictly sanitized basename-only label (never a host path)."""
+    if source is None:
+        return "<unknown>"
+    return _sanitize_source_label_with_patterns(
+        source,
+        _compile_home_patterns_cached(tuple(_home_path_variants())),
+        _compile_username_patterns_cached(tuple(_current_usernames())),
+    )
 
 
 def sanitize_value(value: Any, *, extra_usernames: Sequence[str] = ()) -> Any:
     """Recursively sanitize strings/paths and redact raw bytes in JSON metadata."""
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return f"<bytes:{len(value)}>"
-    if isinstance(value, str):
-        return sanitize_text(value, extra_usernames=extra_usernames)
-    if isinstance(value, Path):
-        return sanitize_source_label(value)
-    if isinstance(value, Mapping):
-        return {
-            sanitize_text(str(k), extra_usernames=extra_usernames): sanitize_value(
-                v, extra_usernames=extra_usernames
-            )
-            for k, v in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [sanitize_value(v, extra_usernames=extra_usernames) for v in value]
-    return value
+    home_patterns = _compile_home_patterns_cached(tuple(_home_path_variants()))
+    username_patterns = _compile_username_patterns_cached(
+        tuple(_current_usernames(extra_usernames))
+    )
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, (bytes, bytearray, memoryview)):
+            return f"<bytes:{len(node)}>"
+        if isinstance(node, str):
+            return _sanitize_text_with_patterns(node, home_patterns, username_patterns)
+        if isinstance(node, Path):
+            return _sanitize_source_label_with_patterns(node, home_patterns, username_patterns)
+        if isinstance(node, Mapping):
+            return {
+                _sanitize_text_with_patterns(str(k), home_patterns, username_patterns): _walk(v)
+                for k, v in node.items()
+            }
+        if isinstance(node, (list, tuple)):
+            return [_walk(v) for v in node]
+        return node
+
+    return _walk(value)
 
 
 # ---------------------------------------------------------------------------
@@ -260,12 +305,13 @@ def check_wgsl_hygiene(source: str) -> tuple[WgslHygieneIssue, ...]:
         return tuple(issues)
 
     # 1. Enforce LF-only newlines and build an LF-normalized view for line-accurate scanning.
-    line_no = 1
-    idx = 0
-    length = len(source)
-    while idx < length:
-        ch = source[idx]
-        if ch == "\r":
+    if "\r" in source:
+        line_no = 1
+        prev = 0
+        length = len(source)
+        cr_pos = source.find("\r", 0)
+        while cr_pos != -1:
+            line_no += source.count("\n", prev, cr_pos)
             issues.append(
                 WgslHygieneIssue(
                     code="non_lf_newline",
@@ -273,17 +319,12 @@ def check_wgsl_hygiene(source: str) -> tuple[WgslHygieneIssue, ...]:
                     message="WGSL source must use LF newlines only (found CR)",
                 )
             )
-            if idx + 1 < length and source[idx + 1] == "\n":
-                idx += 2
-            else:
-                idx += 1
+            prev = cr_pos + 2 if (cr_pos + 1 < length and source[cr_pos + 1] == "\n") else cr_pos + 1
             line_no += 1
-            continue
-        if ch == "\n":
-            line_no += 1
-        idx += 1
-
-    normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+            cr_pos = source.find("\r", prev)
+        normalized = source.replace("\r\n", "\n").replace("\r", "\n")
+    else:
+        normalized = source
 
     # 2. Single-pass lexical hygiene scan for comments, braces, and module-scope `let`.
     scan_line = 1
@@ -811,6 +852,11 @@ def merge_group_layouts(stage_layouts: Sequence[Sequence[Mapping[str, Any]]]) ->
 # ---------------------------------------------------------------------------
 
 
+@lru_cache(maxsize=256)
+def _fnv1a_64_cached(wgsl: str) -> int:
+    return wgpk.fnv1a_64(wgsl)
+
+
 @dataclass(frozen=True)
 class FallbackShader:
     key: str
@@ -826,11 +872,11 @@ class FallbackShader:
 
     @property
     def hash(self) -> int:
-        return wgpk.fnv1a_64(self.wgsl)
+        return _fnv1a_64_cached(self.wgsl)
 
     @property
     def hash_hex(self) -> str:
-        return format_shader_hash(self.hash)
+        return format_shader_hash(_fnv1a_64_cached(self.wgsl))
 
 
 def builtin_fallback_shaders() -> tuple[FallbackShader, ...]:
@@ -997,6 +1043,13 @@ def canonicalize_shader_catalog(
 # ---------------------------------------------------------------------------
 
 
+def _is_under_resolved(target: Path, root: Path) -> bool:
+    try:
+        return target.is_relative_to(root)
+    except (OSError, ValueError):
+        return False
+
+
 def _is_under(path: Path, root: Path) -> bool:
     try:
         return path.resolve().is_relative_to(root.resolve())
@@ -1014,11 +1067,11 @@ def is_safe_output_dir(path: Path | str, *, repo_root: Path | str = REPO_ROOT) -
     target = Path(path).expanduser().resolve()
     root = Path(repo_root).resolve()
 
-    if not _is_under(target, root):
+    if not _is_under_resolved(target, root):
         return True
 
     for name in ALLOWED_REPO_OUTPUT_DIR_NAMES:
-        if _is_under(target, root / name):
+        if _is_under_resolved(target, (root / name).resolve()):
             return True
     return False
 
@@ -1026,7 +1079,11 @@ def is_safe_output_dir(path: Path | str, *, repo_root: Path | str = REPO_ROOT) -
 def validate_output_dir(path: Path | str, *, repo_root: Path | str = REPO_ROOT) -> Path:
     """Resolve and validate an output directory, raising on tracked source paths."""
     target = Path(path).expanduser().resolve()
-    if not is_safe_output_dir(target, repo_root=repo_root):
+    root = Path(repo_root).resolve()
+    if _is_under_resolved(target, root) and not any(
+        _is_under_resolved(target, (root / name).resolve())
+        for name in ALLOWED_REPO_OUTPUT_DIR_NAMES
+    ):
         raise UnsafeOutputPathError(
             "Refusing to write generated shader artifacts into a tracked repository "
             "source directory. Point --out-dir at gitignored local-data/, work/, or a temp directory."
@@ -1262,8 +1319,7 @@ def build_fallback_artifacts(
             code="invalid_pack_name",
         )
 
-    raw_catalog = shaders if shaders is not None else builtin_fallback_shaders()
-    catalog = canonicalize_shader_catalog(raw_catalog)
+    catalog = builtin_fallback_shaders() if shaders is None else canonicalize_shader_catalog(shaders)
 
     pack_entries = [
         {"hash": shader.hash, "stage": shader.stage, "wgsl": shader.wgsl}
@@ -1276,7 +1332,7 @@ def build_fallback_artifacts(
     shader_index_text = render_shader_index_json(pack_name, catalog, ranges)
     shader_index = json.loads(shader_index_text)
     reflection = build_reflection_manifest(catalog)
-    reflection_text = render_reflection_manifest_json(reflection)
+    reflection_text = json.dumps(reflection, indent=2, sort_keys=False) + "\n"
 
     return GeneratedFallbackArtifacts(
         pack_name=pack_name,

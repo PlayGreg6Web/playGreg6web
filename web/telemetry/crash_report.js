@@ -1956,6 +1956,126 @@ function sanitizeGpuTelemetry(raw) {
     }
   }
 
+  if (isPlainObject(raw.renderStateStats)) {
+    const rs = {};
+    for (const intKey of [
+      'computeDispatchCount',
+      'computePipelineCount',
+      'skippedComputeDispatchCount',
+      'clampedComputeDispatchCount',
+      'autoLayoutFallbacks',
+      'rootSigGroup0Layouts',
+      'legacyEntryPointRemaps',
+      'depthCompareDefaults',
+      'bindGroupKindMismatches',
+      'bindGroupValidationFallbacks',
+      'missingResourceFallbacks',
+      'fallbackSamplersBound',
+      'dynamicOffsetRemaps',
+      'dynamicOffsetClamps',
+      'skippedInvalidIndirectOps',
+      'interstagePatchedPipelines',
+      'interstageLocationRemapFixes',
+      'interstageRemapCacheHits',
+      'undersizedBufferZeroPads',
+      'paddedBufferWriteSyncs',
+      'asyncPipelineCompiles',
+      'asyncPipelineFailures',
+      'pendingAsyncPipelineSkips',
+    ]) {
+      const val = pickNonNegInt(raw.renderStateStats, intKey);
+      if (val !== undefined) rs[intKey] = val;
+    }
+    if (Array.isArray(raw.renderStateStats.warnings)) {
+      const warnings = [];
+      for (let i = 0; i < raw.renderStateStats.warnings.length && warnings.length < 32; i += 1) {
+        const clean = clipSanitizedString(raw.renderStateStats.warnings[i], 240);
+        if (clean) warnings.push(clean);
+      }
+      rs.warnings = warnings;
+    }
+    if (Object.keys(rs).length > 0) {
+      out.renderStateStats = rs;
+    }
+  }
+
+  if (isPlainObject(raw.pipelineDiagnostics)) {
+    const pdRaw = raw.pipelineDiagnostics;
+    const pd = {};
+    for (const intKey of [
+      'liveRenderPipelines',
+      'liveComputePipelines',
+      'drawnRenderPipelines',
+      'dispatchedComputePipelines',
+      'autoLayoutRenderPipelines',
+      'interstagePatchedPipelines',
+      'fallbackRenderPipelines',
+      'pipelinesWithDummyDraws',
+      'pipelinesWithZeroPadDraws',
+      'pipelinesWithSkippedDraws',
+    ]) {
+      const val = pickNonNegInt(pdRaw, intKey);
+      if (val !== undefined) pd[intKey] = val;
+    }
+    const sanitizeRenderEntry = (entry) => {
+      if (!isPlainObject(entry)) return null;
+      const e = {};
+      const id = pickNonNegInt(entry, 'id');
+      if (id !== undefined) e.id = id;
+      for (const hKey of ['vsHash', 'fsHash']) {
+        const h = clipSanitizedString(entry[hKey], 24);
+        if (h) e[hKey] = h;
+      }
+      for (const cKey of ['draws', 'skippedDraws', 'drawsWithDummyBindings', 'drawsWithZeroPadCbv', 'colorTargetCount']) {
+        const v = pickNonNegInt(entry, cKey);
+        if (v !== undefined) e[cKey] = v;
+      }
+      for (const bKey of ['isRealPack', 'isFallback', 'autoLayoutRemap', 'interstagePatched', 'hasDepth']) {
+        if (typeof entry[bKey] === 'boolean') e[bKey] = entry[bKey];
+      }
+      for (const sKey of ['fallbackProfile', 'format', 'topology']) {
+        const s = clipSanitizedString(entry[sKey], 40);
+        if (s) e[sKey] = s;
+      }
+      return Object.keys(e).length > 0 ? e : null;
+    };
+    const sanitizeComputeEntry = (entry) => {
+      if (!isPlainObject(entry)) return null;
+      const e = {};
+      const id = pickNonNegInt(entry, 'id');
+      if (id !== undefined) e.id = id;
+      const csHash = clipSanitizedString(entry.csHash, 24);
+      if (csHash) e.csHash = csHash;
+      for (const cKey of ['dispatches', 'skippedDispatches']) {
+        const v = pickNonNegInt(entry, cKey);
+        if (v !== undefined) e[cKey] = v;
+      }
+      if (typeof entry.autoLayoutRemap === 'boolean') e.autoLayoutRemap = entry.autoLayoutRemap;
+      return Object.keys(e).length > 0 ? e : null;
+    };
+    for (const listKey of ['topRenderPipelines', 'topIssuePipelines']) {
+      if (Array.isArray(pdRaw[listKey])) {
+        const items = [];
+        for (let i = 0; i < pdRaw[listKey].length && items.length < 24; i += 1) {
+          const clean = sanitizeRenderEntry(pdRaw[listKey][i]);
+          if (clean) items.push(clean);
+        }
+        pd[listKey] = items;
+      }
+    }
+    if (Array.isArray(pdRaw.topComputePipelines)) {
+      const items = [];
+      for (let i = 0; i < pdRaw.topComputePipelines.length && items.length < 16; i += 1) {
+        const clean = sanitizeComputeEntry(pdRaw.topComputePipelines[i]);
+        if (clean) items.push(clean);
+      }
+      pd.topComputePipelines = items;
+    }
+    if (Object.keys(pd).length > 0) {
+      out.pipelineDiagnostics = pd;
+    }
+  }
+
   return out;
 }
 

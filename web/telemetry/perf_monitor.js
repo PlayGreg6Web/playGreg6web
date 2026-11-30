@@ -265,17 +265,145 @@ export class PerfMonitor {
         sampleCount: 0,
         frameCount: 0,
         version: 0,
-        cachedStats: null,
+        cachedStats: {
+          frameCount: 0,
+          avgFps: 0,
+          onePercentLowFps: 0,
+          avgFrameMs: 0,
+          p95FrameMs: 0,
+          p99FrameMs: 0,
+          maxFrameMs: 0,
+        },
         cachedStatsVersion: -1,
       };
     }
+    this._cachedPhaseKey = null;
+    this._currentPhaseBucket = null;
 
-    // Snapshot version cache (W366): avoids re-iterating rings and re-sorting
-    // `_scratchSorted` when `getSnapshot()`/`getSummary()`/`toHudMetrics()` are
-    // queried repeatedly between mutations.
+    // Fine-grained version caches: avoid re-sorting `_scratchSorted` on GPU/IO/audio
+    // mutations, avoid re-summing GPU/IO rings on frame-only mutations, and reuse the
+    // internal snapshot tree in-place instead of allocating temporary objects on recompute.
     this._snapshotVersion = 0;
-    this._cachedSnapshot = null;
+    this._frameVersion = 0;
+    this._gpuVersion = 0;
+    this._ioVersion = 0;
+    this._cachedFrameStatsVersion = -1;
+    this._cachedAvgFrameTimeMs = 0;
+    this._cachedMinFrameTimeMs = 0;
+    this._cachedP50FrameTimeMs = 0;
+    this._cachedP95FrameTimeMs = 0;
+    this._cachedP99FrameTimeMs = 0;
+    this._cachedMaxFrameTimeMs = 0;
+    this._cachedWindowJankFrames = 0;
+    this._cachedFps = 0;
+    this._cachedOnePercentLowFps = 0;
+    this._cachedGpuSumVersion = -1;
+    this._cachedGpuPacketsSum = 0;
+    this._cachedGpuDurationSumMs = 0;
+    this._cachedIoSumVersion = -1;
+    this._cachedIoBytesSum = 0;
+    this._cachedIoDurationSumMs = 0;
     this._cachedSnapshotVersion = -1;
+    this._cachedSnapshotHasPhases = false;
+    this._cachedSnapshot = {
+      windowSize: this._windowSize,
+      jankThresholdMs: this._jankThresholdMs,
+      targetFps: this._targetFps,
+      budgetMs: this._budgetMs,
+      framesWithin30FpsBudget: 0,
+      framesOver30FpsBudget: 0,
+      fps30ComplianceRate: 0,
+      dominantBottleneck: FRAME_BOTTLENECKS.WITHIN_BUDGET,
+      bottleneckCounts: {
+        within_budget: 0,
+        io_bound: 0,
+        shader_compile_bound: 0,
+        gpu_bound: 0,
+        cpu_bound: 0,
+      },
+      currentPhase: this._initialPhase,
+      phases: {
+        boot: this._phaseBuckets.boot.cachedStats,
+        loading_assets: this._phaseBuckets.loading_assets.cachedStats,
+        gameplay: this._phaseBuckets.gameplay.cachedStats,
+        menu: this._phaseBuckets.menu.cachedStats,
+      },
+      budget: {
+        targetFps: this._targetFps,
+        budgetMs: this._budgetMs,
+        framesWithin30FpsBudget: 0,
+        framesOver30FpsBudget: 0,
+        fps30ComplianceRate: 0,
+        dominantBottleneck: FRAME_BOTTLENECKS.WITHIN_BUDGET,
+        lastBottleneck: FRAME_BOTTLENECKS.WITHIN_BUDGET,
+        bottleneckCounts: {
+          within_budget: 0,
+          io_bound: 0,
+          shader_compile_bound: 0,
+          gpu_bound: 0,
+          cpu_bound: 0,
+        },
+      },
+      frames: {
+        fps: 0,
+        onePercentLowFps: 0,
+        fps1PctLow: 0,
+        avgFrameTimeMs: 0,
+        minFrameTimeMs: 0,
+        p50FrameTimeMs: 0,
+        p95FrameTimeMs: 0,
+        p99FrameTimeMs: 0,
+        p50FrameMs: 0,
+        p95FrameMs: 0,
+        p99FrameMs: 0,
+        p50Ms: 0,
+        p95Ms: 0,
+        p99Ms: 0,
+        maxFrameTimeMs: 0,
+        totalFrames: 0,
+        jankFrames: 0,
+        jankFrameCount: 0,
+        windowJankFrames: 0,
+        sampleCount: 0,
+        targetFps: this._targetFps,
+        budgetMs: this._budgetMs,
+        framesWithin30FpsBudget: 0,
+        framesOver30FpsBudget: 0,
+        fps30ComplianceRate: 0,
+        dominantBottleneck: FRAME_BOTTLENECKS.WITHIN_BUDGET,
+        bottleneckCounts: {
+          within_budget: 0,
+          io_bound: 0,
+          shader_compile_bound: 0,
+          gpu_bound: 0,
+          cpu_bound: 0,
+        },
+      },
+      gpu: {
+        gpuPacketsPerSec: 0,
+        drawCallsPerFrame: 0,
+        totalGpuPackets: 0,
+        totalDrawCalls: 0,
+        totalComputeDispatches: 0,
+        totalGpuBytes: 0,
+        totalBatches: 0,
+      },
+      io: {
+        cacheHitRate: 0,
+        ioThroughputMBps: 0,
+        totalBytesRead: 0,
+        cacheHits: 0,
+        opfsCacheHits: 0,
+        cacheMisses: 0,
+        totalReads: 0,
+      },
+      audio: {
+        bufferedFrames: 0,
+        underruns: 0,
+        underrunFrames: 0,
+        activeVoices: 0,
+      },
+    };
 
     // GPU batch rate ring buffers (pre-allocated).
     this._gpuPacketsRing = new Float64Array(gpuWindowSize);
@@ -331,6 +459,8 @@ export class PerfMonitor {
     const sanitized = sanitizePhase(phase, PERF_PHASES.BOOT);
     if (sanitized !== this._currentPhase) {
       this._currentPhase = sanitized;
+      this._cachedPhaseKey = sanitized;
+      this._currentPhaseBucket = this._phaseBuckets[sanitized] || null;
       this._snapshotVersion += 1;
     }
     return sanitized;
@@ -366,6 +496,8 @@ export class PerfMonitor {
     this._lastBottleneck = FRAME_BOTTLENECKS.WITHIN_BUDGET;
 
     this._currentPhase = this._initialPhase;
+    this._cachedPhaseKey = this._initialPhase;
+    this._currentPhaseBucket = this._phaseBuckets[this._initialPhase] || null;
     for (let i = 0; i < PERF_PHASE_VALUES.length; i += 1) {
       const bucket = this._phaseBuckets[PERF_PHASE_VALUES[i]];
       bucket.deltas.fill(0);
@@ -373,8 +505,17 @@ export class PerfMonitor {
       bucket.sampleCount = 0;
       bucket.frameCount = 0;
       bucket.version += 1;
-      bucket.cachedStats = null;
       bucket.cachedStatsVersion = -1;
+      const stats = bucket.cachedStats;
+      if (stats) {
+        stats.frameCount = 0;
+        stats.avgFps = 0;
+        stats.onePercentLowFps = 0;
+        stats.avgFrameMs = 0;
+        stats.p95FrameMs = 0;
+        stats.p99FrameMs = 0;
+        stats.maxFrameMs = 0;
+      }
     }
 
     this._gpuPacketsRing.fill(0);
@@ -405,9 +546,15 @@ export class PerfMonitor {
     this._audioUnderrunFrames = 0;
     this._audioActiveVoices = 0;
 
+    this._frameVersion += 1;
+    this._gpuVersion += 1;
+    this._ioVersion += 1;
     this._snapshotVersion += 1;
-    this._cachedSnapshot = null;
+    this._cachedFrameStatsVersion = -1;
+    this._cachedGpuSumVersion = -1;
+    this._cachedIoSumVersion = -1;
     this._cachedSnapshotVersion = -1;
+    this._cachedSnapshotHasPhases = false;
   }
 
   /**
@@ -465,8 +612,10 @@ export class PerfMonitor {
     this._bottleneckCounts[bottleneck] += 1;
     this._lastBottleneck = bottleneck;
 
-    const phase = sanitizePhase(this._currentPhase, PERF_PHASES.BOOT);
-    const bucket = this._phaseBuckets[phase];
+    const bucket =
+      this._currentPhase === this._cachedPhaseKey
+        ? this._currentPhaseBucket
+        : this._phaseBuckets[sanitizePhase(this._currentPhase, PERF_PHASES.BOOT)];
     if (bucket) {
       bucket.deltas[bucket.writeIdx] = safeDtMs;
       bucket.writeIdx += 1;
@@ -480,6 +629,7 @@ export class PerfMonitor {
       bucket.version += 1;
     }
 
+    this._frameVersion += 1;
     this._snapshotVersion += 1;
     return bottleneck;
   }
@@ -528,10 +678,11 @@ export class PerfMonitor {
       const rawDelta = ts - this._lastFrameTimestamp;
       deltaMs = Number.isFinite(rawDelta) && rawDelta > 0 ? rawDelta : 0;
       this._pushFrameDelta(deltaMs, breakdown);
+    } else {
+      this._snapshotVersion += 1;
     }
 
     this._lastFrameTimestamp = ts;
-    this._snapshotVersion += 1;
     return deltaMs;
   }
 
@@ -616,7 +767,7 @@ export class PerfMonitor {
    * @param {number} [batch.durationMs] Optional explicit batch time span in ms.
    * @param {number} [batch.timestampMs] Optional explicit timestamp in ms.
    */
-  recordGpuBatch(batch = {}) {
+  recordGpuBatch(batch) {
     if (!batch || typeof batch !== 'object') {
       return;
     }
@@ -658,6 +809,7 @@ export class PerfMonitor {
     if (this._gpuCount < this._gpuWindowSize) {
       this._gpuCount += 1;
     }
+    this._gpuVersion += 1;
     this._snapshotVersion += 1;
   }
 
@@ -671,7 +823,7 @@ export class PerfMonitor {
    * @param {number} [read.durationMs] Optional transfer/read duration in ms.
    * @param {number} [read.timestampMs] Optional explicit timestamp in ms.
    */
-  recordIoRead(read = {}) {
+  recordIoRead(read) {
     if (!read || typeof read !== 'object') {
       return;
     }
@@ -715,6 +867,7 @@ export class PerfMonitor {
     if (this._ioCount < this._ioWindowSize) {
       this._ioCount += 1;
     }
+    this._ioVersion += 1;
     this._snapshotVersion += 1;
   }
 
@@ -729,7 +882,7 @@ export class PerfMonitor {
    * @param {number} [telemetry.underrunFrames]
    * @param {number} [telemetry.activeVoices]
    */
-  updateAudioTelemetry(telemetry = {}) {
+  updateAudioTelemetry(telemetry) {
     if (!telemetry || typeof telemetry !== 'object') {
       return;
     }
@@ -788,17 +941,25 @@ export class PerfMonitor {
   _computePhaseStats(bucket) {
     const count = Math.min(bucket.sampleCount, bucket.deltas.length);
     const frameCount = sanitizeNonNegativeNumber(bucket.frameCount, 0);
+    const target = bucket.cachedStats || {
+      frameCount: 0,
+      avgFps: 0,
+      onePercentLowFps: 0,
+      avgFrameMs: 0,
+      p95FrameMs: 0,
+      p99FrameMs: 0,
+      maxFrameMs: 0,
+    };
 
     if (count <= 0) {
-      return {
-        frameCount,
-        avgFps: 0,
-        onePercentLowFps: 0,
-        avgFrameMs: 0,
-        p95FrameMs: 0,
-        p99FrameMs: 0,
-        maxFrameMs: 0,
-      };
+      target.frameCount = frameCount;
+      target.avgFps = 0;
+      target.onePercentLowFps = 0;
+      target.avgFrameMs = 0;
+      target.p95FrameMs = 0;
+      target.p99FrameMs = 0;
+      target.maxFrameMs = 0;
+      return target;
     }
 
     let sum = 0;
@@ -819,28 +980,42 @@ export class PerfMonitor {
     const onePercentLowFps =
       p99FrameMs > 0 ? sanitizeNonNegativeNumber(1000 / p99FrameMs, 0) : 0;
 
-    return {
-      frameCount,
-      avgFps,
-      onePercentLowFps,
-      avgFrameMs,
-      p95FrameMs,
-      p99FrameMs,
-      maxFrameMs,
-    };
+    target.frameCount = frameCount;
+    target.avgFps = avgFps;
+    target.onePercentLowFps = onePercentLowFps;
+    target.avgFrameMs = avgFrameMs;
+    target.p95FrameMs = p95FrameMs;
+    target.p99FrameMs = p99FrameMs;
+    target.maxFrameMs = maxFrameMs;
+    return target;
+  }
+
+  /**
+   * Copies sanitized cumulative bottleneck counts into a target object in-place.
+   */
+  _writeBottleneckCounts(target) {
+    target.within_budget = sanitizeNonNegativeNumber(this._bottleneckCounts.within_budget, 0);
+    target.io_bound = sanitizeNonNegativeNumber(this._bottleneckCounts.io_bound, 0);
+    target.shader_compile_bound = sanitizeNonNegativeNumber(
+      this._bottleneckCounts.shader_compile_bound,
+      0
+    );
+    target.gpu_bound = sanitizeNonNegativeNumber(this._bottleneckCounts.gpu_bound, 0);
+    target.cpu_bound = sanitizeNonNegativeNumber(this._bottleneckCounts.cpu_bound, 0);
+    return target;
   }
 
   /**
    * Returns a fresh sanitized copy of cumulative bottleneck counts.
    */
   _copyBottleneckCounts() {
-    return {
-      within_budget: sanitizeNonNegativeNumber(this._bottleneckCounts.within_budget, 0),
-      io_bound: sanitizeNonNegativeNumber(this._bottleneckCounts.io_bound, 0),
-      shader_compile_bound: sanitizeNonNegativeNumber(this._bottleneckCounts.shader_compile_bound, 0),
-      gpu_bound: sanitizeNonNegativeNumber(this._bottleneckCounts.gpu_bound, 0),
-      cpu_bound: sanitizeNonNegativeNumber(this._bottleneckCounts.cpu_bound, 0),
-    };
+    return this._writeBottleneckCounts({
+      within_budget: 0,
+      io_bound: 0,
+      shader_compile_bound: 0,
+      gpu_bound: 0,
+      cpu_bound: 0,
+    });
   }
 
   /**
@@ -882,201 +1057,229 @@ export class PerfMonitor {
   }
 
   /**
-   * Computes or returns the version-cached internal telemetry snapshot so repeated
-   * `getSnapshot()`, `getSummary()`, and `toHudMetrics()` calls between mutations
-   * skip re-iterating `_frameDeltas`, GPU/IO rings, and re-sorting `_scratchSorted`.
+   * Computes or returns the version-cached internal telemetry snapshot in-place so repeated
+   * `getSnapshot()`, `getSummary()`, and `toHudMetrics()` calls skip redundant Float64Array
+   * sorts, ring re-sums, and internal object allocations.
+   *
+   * @param {boolean} [includePhases=true] Pass `false` for `getSummary()` / `toHudMetrics()`
+   *   so HUD ticks skip sorting per-phase histograms when phases are not read.
    */
-  _getOrComputeSnapshot() {
-    if (this._cachedSnapshot !== null && this._cachedSnapshotVersion === this._snapshotVersion) {
-      return this._cachedSnapshot;
+  _getOrComputeSnapshot(includePhases = true) {
+    const c = this._cachedSnapshot;
+    const baseClean = this._cachedSnapshotVersion === this._snapshotVersion;
+    if (baseClean && (!includePhases || this._cachedSnapshotHasPhases)) {
+      return c;
     }
 
-    const count = this._frameCount;
-    let avgFrameTimeMs = 0;
-    let minFrameTimeMs = 0;
-    let p50FrameTimeMs = 0;
-    let p95FrameTimeMs = 0;
-    let p99FrameTimeMs = 0;
-    let maxFrameTimeMs = 0;
-    let windowJankFrames = 0;
+    if (!baseClean) {
+      const count = this._frameCount;
+      if (this._cachedFrameStatsVersion !== this._frameVersion) {
+        let avgFrameTimeMs = 0;
+        let minFrameTimeMs = 0;
+        let p50FrameTimeMs = 0;
+        let p95FrameTimeMs = 0;
+        let p99FrameTimeMs = 0;
+        let maxFrameTimeMs = 0;
+        let windowJankFrames = 0;
 
-    if (count > 0) {
-      let sum = 0;
-      for (let i = 0; i < count; i += 1) {
-        const dt = sanitizeNonNegativeNumber(this._frameDeltas[i], 0);
-        this._scratchSorted[i] = dt;
-        sum += dt;
-        if (dt > this._jankThresholdMs) {
-          windowJankFrames += 1;
+        if (count > 0) {
+          let sum = 0;
+          for (let i = 0; i < count; i += 1) {
+            const dt = sanitizeNonNegativeNumber(this._frameDeltas[i], 0);
+            this._scratchSorted[i] = dt;
+            sum += dt;
+            if (dt > this._jankThresholdMs) {
+              windowJankFrames += 1;
+            }
+          }
+
+          const sorted = this._scratchSorted.subarray(0, count);
+          sorted.sort();
+
+          avgFrameTimeMs = sanitizeNonNegativeNumber(sum / count, 0);
+          minFrameTimeMs = sanitizeNonNegativeNumber(sorted[0], 0);
+          p50FrameTimeMs = percentileFromSorted(sorted, count, 0.5);
+          p95FrameTimeMs = percentileFromSorted(sorted, count, 0.95);
+          p99FrameTimeMs = percentileFromSorted(sorted, count, 0.99);
+          maxFrameTimeMs = sanitizeNonNegativeNumber(sorted[count - 1], 0);
         }
+
+        this._cachedAvgFrameTimeMs = avgFrameTimeMs;
+        this._cachedMinFrameTimeMs = minFrameTimeMs;
+        this._cachedP50FrameTimeMs = p50FrameTimeMs;
+        this._cachedP95FrameTimeMs = p95FrameTimeMs;
+        this._cachedP99FrameTimeMs = p99FrameTimeMs;
+        this._cachedMaxFrameTimeMs = maxFrameTimeMs;
+        this._cachedWindowJankFrames = windowJankFrames;
+        this._cachedFps =
+          avgFrameTimeMs > 0 ? sanitizeNonNegativeNumber(1000 / avgFrameTimeMs, 0) : 0;
+        this._cachedOnePercentLowFps =
+          p99FrameTimeMs > 0 ? sanitizeNonNegativeNumber(1000 / p99FrameTimeMs, 0) : 0;
+        this._cachedFrameStatsVersion = this._frameVersion;
       }
 
-      const sorted = this._scratchSorted.subarray(0, count);
-      sorted.sort();
+      const fps = this._cachedFps;
+      const onePercentLowFps = this._cachedOnePercentLowFps;
 
-      avgFrameTimeMs = sanitizeNonNegativeNumber(sum / count, 0);
-      minFrameTimeMs = sanitizeNonNegativeNumber(sorted[0], 0);
-      p50FrameTimeMs = percentileFromSorted(sorted, count, 0.5);
-      p95FrameTimeMs = percentileFromSorted(sorted, count, 0.95);
-      p99FrameTimeMs = percentileFromSorted(sorted, count, 0.99);
-      maxFrameTimeMs = sanitizeNonNegativeNumber(sorted[count - 1], 0);
-    }
+      // Rolling GPU packet throughput & draw calls per frame (re-summed only on GPU batch changes).
+      if (this._cachedGpuSumVersion !== this._gpuVersion) {
+        let gpuPacketsSum = 0;
+        let gpuDurationSumMs = 0;
+        for (let i = 0; i < this._gpuCount; i += 1) {
+          gpuPacketsSum += this._gpuPacketsRing[i];
+          gpuDurationSumMs += this._gpuDurationsRing[i];
+        }
+        this._cachedGpuPacketsSum = gpuPacketsSum;
+        this._cachedGpuDurationSumMs = gpuDurationSumMs;
+        this._cachedGpuSumVersion = this._gpuVersion;
+      }
 
-    const fps = avgFrameTimeMs > 0 ? sanitizeNonNegativeNumber(1000 / avgFrameTimeMs, 0) : 0;
-    const onePercentLowFps =
-      p99FrameTimeMs > 0 ? sanitizeNonNegativeNumber(1000 / p99FrameTimeMs, 0) : 0;
+      let gpuPacketsPerSec = 0;
+      if (this._cachedGpuDurationSumMs > 0) {
+        gpuPacketsPerSec = (this._cachedGpuPacketsSum * 1000) / this._cachedGpuDurationSumMs;
+      } else if (this._totalGpuPackets > 0 && fps > 0 && this._totalFrames > 0) {
+        gpuPacketsPerSec = (this._totalGpuPackets / this._totalFrames) * fps;
+      }
 
-    // Rolling GPU packet throughput & draw calls per frame.
-    let gpuPacketsSum = 0;
-    let gpuDurationSumMs = 0;
-    for (let i = 0; i < this._gpuCount; i += 1) {
-      gpuPacketsSum += this._gpuPacketsRing[i];
-      gpuDurationSumMs += this._gpuDurationsRing[i];
-    }
-
-    let gpuPacketsPerSec = 0;
-    if (gpuDurationSumMs > 0) {
-      gpuPacketsPerSec = (gpuPacketsSum * 1000) / gpuDurationSumMs;
-    } else if (this._totalGpuPackets > 0 && fps > 0 && this._totalFrames > 0) {
-      gpuPacketsPerSec = (this._totalGpuPackets / this._totalFrames) * fps;
-    }
-
-    let drawCallsPerFrame = 0;
-    if (this._frameDrawCount > 0) {
-      if (this._pendingFrameDrawCalls > 0) {
-        if (this._frameDrawCount === this._windowSize) {
-          const oldest = this._frameDrawCalls[this._frameDrawWriteIdx];
-          drawCallsPerFrame =
-            (this._frameDrawSum - oldest + this._pendingFrameDrawCalls) / this._frameDrawCount;
+      let drawCallsPerFrame = 0;
+      if (this._frameDrawCount > 0) {
+        if (this._pendingFrameDrawCalls > 0) {
+          if (this._frameDrawCount === this._windowSize) {
+            const oldest = this._frameDrawCalls[this._frameDrawWriteIdx];
+            drawCallsPerFrame =
+              (this._frameDrawSum - oldest + this._pendingFrameDrawCalls) / this._frameDrawCount;
+          } else {
+            drawCallsPerFrame =
+              (this._frameDrawSum + this._pendingFrameDrawCalls) / this._frameDrawCount;
+          }
         } else {
-          drawCallsPerFrame =
-            (this._frameDrawSum + this._pendingFrameDrawCalls) / this._frameDrawCount;
+          drawCallsPerFrame = this._frameDrawSum / this._frameDrawCount;
         }
-      } else {
-        drawCallsPerFrame = this._frameDrawSum / this._frameDrawCount;
       }
-    }
 
-    // Rolling I/O throughput (MB/s) & cumulative cache hit ratio.
-    let ioBytesSum = 0;
-    let ioDurationSumMs = 0;
-    for (let i = 0; i < this._ioCount; i += 1) {
-      ioBytesSum += this._ioBytesRing[i];
-      ioDurationSumMs += this._ioDurationsRing[i];
-    }
-
-    const ioThroughputMBps =
-      ioDurationSumMs > 0 && ioBytesSum > 0
-        ? (ioBytesSum * 1000) / (ioDurationSumMs * BYTES_PER_MB)
-        : 0;
-
-    const totalReads = this._cacheHits + this._cacheMisses;
-    const cacheHitRate = totalReads > 0 ? this._cacheHits / totalReads : 0;
-
-    const currentPhase = sanitizePhase(this._currentPhase, PERF_PHASES.BOOT);
-    const phases = {};
-    for (let i = 0; i < PERF_PHASE_VALUES.length; i += 1) {
-      const phase = PERF_PHASE_VALUES[i];
-      const bucket = this._phaseBuckets[phase];
-      if (bucket.cachedStats === null || bucket.cachedStatsVersion !== bucket.version) {
-        bucket.cachedStats = this._computePhaseStats(bucket);
-        bucket.cachedStatsVersion = bucket.version;
+      // Rolling I/O throughput (MB/s) & cumulative cache hit ratio (re-summed only on I/O changes).
+      if (this._cachedIoSumVersion !== this._ioVersion) {
+        let ioBytesSum = 0;
+        let ioDurationSumMs = 0;
+        for (let i = 0; i < this._ioCount; i += 1) {
+          ioBytesSum += this._ioBytesRing[i];
+          ioDurationSumMs += this._ioDurationsRing[i];
+        }
+        this._cachedIoBytesSum = ioBytesSum;
+        this._cachedIoDurationSumMs = ioDurationSumMs;
+        this._cachedIoSumVersion = this._ioVersion;
       }
-      phases[phase] = bucket.cachedStats;
+
+      const ioThroughputMBps =
+        this._cachedIoDurationSumMs > 0 && this._cachedIoBytesSum > 0
+          ? (this._cachedIoBytesSum * 1000) / (this._cachedIoDurationSumMs * BYTES_PER_MB)
+          : 0;
+
+      const totalReads = this._cacheHits + this._cacheMisses;
+      const cacheHitRate = totalReads > 0 ? this._cacheHits / totalReads : 0;
+
+      const currentPhase =
+        this._currentPhase === this._cachedPhaseKey
+          ? this._currentPhase
+          : sanitizePhase(this._currentPhase, PERF_PHASES.BOOT);
+
+      const bc = this._writeBottleneckCounts(c.bottleneckCounts);
+      this._writeBottleneckCounts(c.budget.bottleneckCounts);
+      this._writeBottleneckCounts(c.frames.bottleneckCounts);
+
+      const framesWithin30FpsBudget = sanitizeNonNegativeNumber(this._framesWithin30FpsBudget, 0);
+      const framesOver30FpsBudget = sanitizeNonNegativeNumber(this._framesOver30FpsBudget, 0);
+      const totalBudgetFrames = framesWithin30FpsBudget + framesOver30FpsBudget;
+      const rawComplianceRate =
+        totalBudgetFrames > 0 ? framesWithin30FpsBudget / totalBudgetFrames : 0;
+      const fps30ComplianceRate = Math.min(
+        1,
+        Math.max(0, sanitizeNonNegativeNumber(rawComplianceRate, 0))
+      );
+      const dominantBottleneck = this._computeDominantBottleneck(bc);
+
+      c.framesWithin30FpsBudget = framesWithin30FpsBudget;
+      c.framesOver30FpsBudget = framesOver30FpsBudget;
+      c.fps30ComplianceRate = fps30ComplianceRate;
+      c.dominantBottleneck = dominantBottleneck;
+      c.currentPhase = currentPhase;
+
+      const budget = c.budget;
+      budget.framesWithin30FpsBudget = framesWithin30FpsBudget;
+      budget.framesOver30FpsBudget = framesOver30FpsBudget;
+      budget.fps30ComplianceRate = fps30ComplianceRate;
+      budget.dominantBottleneck = dominantBottleneck;
+      budget.lastBottleneck = this._lastBottleneck;
+
+      const frames = c.frames;
+      frames.fps = fps;
+      frames.onePercentLowFps = onePercentLowFps;
+      frames.fps1PctLow = onePercentLowFps;
+      frames.avgFrameTimeMs = this._cachedAvgFrameTimeMs;
+      frames.minFrameTimeMs = this._cachedMinFrameTimeMs;
+      frames.p50FrameTimeMs = this._cachedP50FrameTimeMs;
+      frames.p95FrameTimeMs = this._cachedP95FrameTimeMs;
+      frames.p99FrameTimeMs = this._cachedP99FrameTimeMs;
+      frames.p50FrameMs = this._cachedP50FrameTimeMs;
+      frames.p95FrameMs = this._cachedP95FrameTimeMs;
+      frames.p99FrameMs = this._cachedP99FrameTimeMs;
+      frames.p50Ms = this._cachedP50FrameTimeMs;
+      frames.p95Ms = this._cachedP95FrameTimeMs;
+      frames.p99Ms = this._cachedP99FrameTimeMs;
+      frames.maxFrameTimeMs = this._cachedMaxFrameTimeMs;
+      frames.totalFrames = this._totalFrames;
+      frames.jankFrames = this._jankFrames;
+      frames.jankFrameCount = this._jankFrames;
+      frames.windowJankFrames = this._cachedWindowJankFrames;
+      frames.sampleCount = count;
+      frames.framesWithin30FpsBudget = framesWithin30FpsBudget;
+      frames.framesOver30FpsBudget = framesOver30FpsBudget;
+      frames.fps30ComplianceRate = fps30ComplianceRate;
+      frames.dominantBottleneck = dominantBottleneck;
+
+      const gpu = c.gpu;
+      gpu.gpuPacketsPerSec = gpuPacketsPerSec;
+      gpu.drawCallsPerFrame = drawCallsPerFrame;
+      gpu.totalGpuPackets = this._totalGpuPackets;
+      gpu.totalDrawCalls = this._totalDrawCalls;
+      gpu.totalComputeDispatches = this._totalComputeDispatches;
+      gpu.totalGpuBytes = this._totalGpuBytes;
+      gpu.totalBatches = this._totalGpuBatches;
+
+      const io = c.io;
+      io.cacheHitRate = cacheHitRate;
+      io.ioThroughputMBps = ioThroughputMBps;
+      io.totalBytesRead = this._totalBytesRead;
+      io.cacheHits = this._cacheHits;
+      io.opfsCacheHits = this._opfsCacheHits;
+      io.cacheMisses = this._cacheMisses;
+      io.totalReads = totalReads;
+
+      const audio = c.audio;
+      audio.bufferedFrames = this._audioBufferedFrames;
+      audio.underruns = this._audioUnderruns;
+      audio.underrunFrames = this._audioUnderrunFrames;
+      audio.activeVoices = this._audioActiveVoices;
+
+      this._cachedSnapshotVersion = this._snapshotVersion;
+      this._cachedSnapshotHasPhases = false;
     }
 
-    const bottleneckCounts = this._copyBottleneckCounts();
-    const framesWithin30FpsBudget = sanitizeNonNegativeNumber(this._framesWithin30FpsBudget, 0);
-    const framesOver30FpsBudget = sanitizeNonNegativeNumber(this._framesOver30FpsBudget, 0);
-    const totalBudgetFrames = framesWithin30FpsBudget + framesOver30FpsBudget;
-    const rawComplianceRate =
-      totalBudgetFrames > 0 ? framesWithin30FpsBudget / totalBudgetFrames : 0;
-    const fps30ComplianceRate = Math.min(
-      1,
-      Math.max(0, sanitizeNonNegativeNumber(rawComplianceRate, 0))
-    );
-    const dominantBottleneck = this._computeDominantBottleneck(bottleneckCounts);
+    if (includePhases && !this._cachedSnapshotHasPhases) {
+      const phases = c.phases;
+      for (let i = 0; i < PERF_PHASE_VALUES.length; i += 1) {
+        const phase = PERF_PHASE_VALUES[i];
+        const bucket = this._phaseBuckets[phase];
+        if (bucket.cachedStatsVersion !== bucket.version) {
+          bucket.cachedStats = this._computePhaseStats(bucket);
+          bucket.cachedStatsVersion = bucket.version;
+        }
+        phases[phase] = bucket.cachedStats;
+      }
+      this._cachedSnapshotHasPhases = true;
+    }
 
-    const computed = {
-      windowSize: this._windowSize,
-      jankThresholdMs: this._jankThresholdMs,
-      targetFps: this._targetFps,
-      budgetMs: this._budgetMs,
-      framesWithin30FpsBudget,
-      framesOver30FpsBudget,
-      fps30ComplianceRate,
-      dominantBottleneck,
-      bottleneckCounts,
-      currentPhase,
-      phases,
-      budget: {
-        targetFps: this._targetFps,
-        budgetMs: this._budgetMs,
-        framesWithin30FpsBudget,
-        framesOver30FpsBudget,
-        fps30ComplianceRate,
-        dominantBottleneck,
-        lastBottleneck: this._lastBottleneck,
-        bottleneckCounts: { ...bottleneckCounts },
-      },
-      frames: {
-        fps,
-        onePercentLowFps,
-        fps1PctLow: onePercentLowFps,
-        avgFrameTimeMs,
-        minFrameTimeMs,
-        p50FrameTimeMs,
-        p95FrameTimeMs,
-        p99FrameTimeMs,
-        p50FrameMs: p50FrameTimeMs,
-        p95FrameMs: p95FrameTimeMs,
-        p99FrameMs: p99FrameTimeMs,
-        p50Ms: p50FrameTimeMs,
-        p95Ms: p95FrameTimeMs,
-        p99Ms: p99FrameTimeMs,
-        maxFrameTimeMs,
-        totalFrames: this._totalFrames,
-        jankFrames: this._jankFrames,
-        jankFrameCount: this._jankFrames,
-        windowJankFrames,
-        sampleCount: count,
-        targetFps: this._targetFps,
-        budgetMs: this._budgetMs,
-        framesWithin30FpsBudget,
-        framesOver30FpsBudget,
-        fps30ComplianceRate,
-        dominantBottleneck,
-        bottleneckCounts: { ...bottleneckCounts },
-      },
-      gpu: {
-        gpuPacketsPerSec,
-        drawCallsPerFrame,
-        totalGpuPackets: this._totalGpuPackets,
-        totalDrawCalls: this._totalDrawCalls,
-        totalComputeDispatches: this._totalComputeDispatches,
-        totalGpuBytes: this._totalGpuBytes,
-        totalBatches: this._totalGpuBatches,
-      },
-      io: {
-        cacheHitRate,
-        ioThroughputMBps,
-        totalBytesRead: this._totalBytesRead,
-        cacheHits: this._cacheHits,
-        opfsCacheHits: this._opfsCacheHits,
-        cacheMisses: this._cacheMisses,
-        totalReads,
-      },
-      audio: {
-        bufferedFrames: this._audioBufferedFrames,
-        underruns: this._audioUnderruns,
-        underrunFrames: this._audioUnderrunFrames,
-        activeVoices: this._audioActiveVoices,
-      },
-    };
-
-    this._cachedSnapshot = computed;
-    this._cachedSnapshotVersion = this._snapshotVersion;
-    return computed;
+    return c;
   }
 
   /**
@@ -1131,7 +1334,7 @@ export class PerfMonitor {
    * average and 1% low FPS, jank counters, and 30 FPS budget / bottleneck metrics.
    */
   getSummary() {
-    const snap = this._getOrComputeSnapshot();
+    const snap = this._getOrComputeSnapshot(false);
     return {
       timestampMs: this._now(),
       windowSize: snap.windowSize,
@@ -1172,7 +1375,7 @@ export class PerfMonitor {
    * (`pointerLock`, `gamepad`, `status`).
    */
   toHudMetrics() {
-    const snap = this._getOrComputeSnapshot();
+    const snap = this._getOrComputeSnapshot(false);
     return {
       fps: snap.frames.fps,
       onePercentLowFps: snap.frames.onePercentLowFps,

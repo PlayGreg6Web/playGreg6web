@@ -489,7 +489,7 @@ impl TranslatedStageData {
 }
 
 pub(super) enum TranslatedStageOutcome {
-    Translated(TranslatedStageData),
+    Translated(Box<TranslatedStageData>),
     Oversize {
         is_mesh: bool,
     },
@@ -539,9 +539,10 @@ where
     let next_idx = AtomicUsize::new(0);
     let abort_index = AtomicUsize::new(usize::MAX);
 
+    let per_worker_cap = count.div_ceil(worker_count);
     let all_batches: Vec<Vec<(usize, R)>> = thread::scope(|scope| {
         let worker = || {
-            let mut local = Vec::new();
+            let mut local = Vec::with_capacity(per_worker_cap);
             loop {
                 let idx = next_idx.fetch_add(1, Ordering::Relaxed);
                 if idx >= count || idx >= abort_index.load(Ordering::Relaxed) {
@@ -650,7 +651,7 @@ pub(super) fn translate_blob_task(
                     is_mesh: out.mesh_output.is_some(),
                 }
             } else {
-                TranslatedStageOutcome::Translated(TranslatedStageData::from_output(out))
+                TranslatedStageOutcome::Translated(Box::new(TranslatedStageData::from_output(out)))
             }
         }
         Ok(_) => TranslatedStageOutcome::Failed {
@@ -675,7 +676,7 @@ fn pack_blobs_into_map(
     // Sort a view of indices deterministically by blob name then raw content length/bytes
     // so duplicate-hash tie-breaking is independent of caller slice order.
     let mut order: Vec<usize> = (0..blobs.len()).collect();
-    order.sort_by(|&a, &b| {
+    order.sort_unstable_by(|&a, &b| {
         blobs[a]
             .name
             .cmp(&blobs[b].name)
@@ -688,7 +689,7 @@ fn pack_blobs_into_map(
     let mut candidates: Vec<BlobCandidate<'_>> = Vec::with_capacity(order.len());
     let mut unique_tasks: Vec<BlobTranslateTask<'_>> = Vec::new();
     let mut task_uses: Vec<usize> = Vec::new();
-    let mut dedup_map: BTreeMap<(u64, u8), Vec<usize>> = BTreeMap::new();
+    let mut dedup_map: HashMap<(u64, u8), Vec<usize>> = HashMap::with_capacity(order.len());
 
     for idx in order {
         let blob = &blobs[idx];
@@ -799,12 +800,12 @@ fn pack_blobs_into_map(
                 }
                 let data = if remaining_uses == 0 {
                     match outcomes[work_idx].take() {
-                        Some(TranslatedStageOutcome::Translated(d)) => d,
+                        Some(TranslatedStageOutcome::Translated(d)) => *d,
                         _ => unreachable!(),
                     }
                 } else {
                     match outcomes[work_idx].as_ref() {
-                        Some(TranslatedStageOutcome::Translated(d)) => d.clone(),
+                        Some(TranslatedStageOutcome::Translated(d)) => (**d).clone(),
                         _ => unreachable!(),
                     }
                 };
@@ -944,26 +945,41 @@ fn pack_manifest_into_map(
     // paired PS in `manifest.pipelines`, emitting zero-initialized `param_N: vec4<f32>` outputs.
     let missing_vs_params = collect_missing_vs_output_params(&manifest, &unique_stages, &outcomes);
     if !missing_vs_params.is_empty() {
-        for (idx, prepared) in unique_stages.iter().enumerate() {
-            if !matches!(
-                outcomes[idx].as_ref(),
-                Some(TranslatedStageOutcome::Translated(d))
-                    if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
-            ) {
-                continue;
-            }
-            let Some(extra_params) = missing_vs_params.get(&prepared.entry.code_identity) else {
-                continue;
-            };
-            let patched = translate_manifest_stage(
-                &prepared.entry,
-                &canonical_parent,
-                options,
-                None,
-                Some(extra_params),
-                false,
-            );
-            if matches!(patched, TranslatedStageOutcome::Translated(_)) {
+        let patch_targets: Vec<(usize, &super::manifest::PreparedManifestStage, &BTreeSet<u8>)> =
+            unique_stages
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, prepared)| {
+                    if !matches!(
+                        outcomes[idx].as_ref(),
+                        Some(TranslatedStageOutcome::Translated(d))
+                            if d.stage == ShaderStage::Vertex && d.mesh_output.is_none()
+                    ) {
+                        return None;
+                    }
+                    missing_vs_params
+                        .get(&prepared.entry.code_identity)
+                        .map(|extra| (idx, prepared, extra))
+                })
+                .collect();
+
+        let patched_outcomes = run_parallel_indexed(
+            &patch_targets,
+            options.effective_jobs(),
+            |_i, &(_, prepared, extra_params)| {
+                translate_manifest_stage(
+                    &prepared.entry,
+                    &canonical_parent,
+                    options,
+                    None,
+                    Some(extra_params),
+                    false,
+                )
+            },
+            |_| false,
+        );
+        for (&(idx, _, _), patched_opt) in patch_targets.iter().zip(patched_outcomes.into_iter()) {
+            if let Some(patched @ TranslatedStageOutcome::Translated(_)) = patched_opt {
                 outcomes[idx] = Some(patched);
             }
         }

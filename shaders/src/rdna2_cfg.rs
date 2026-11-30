@@ -29,7 +29,7 @@
 //! [`classify_exec_mask_op`] identifies them for the lowering so divergent
 //! `s_cbranch_execz` regions can be tied back to their mask setup.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::ops::Range;
 
@@ -180,24 +180,56 @@ pub enum Terminator {
     End,
 }
 
+/// Zero-allocation stack container for a basic block terminator's 0..=2 successors.
+#[derive(Debug, Clone, Copy)]
+struct SmallSuccs {
+    data: [BlockId; 2],
+    len: usize,
+}
+
+impl SmallSuccs {
+    #[inline]
+    fn as_slice(&self) -> &[BlockId] {
+        &self.data[..self.len]
+    }
+}
+
 impl Terminator {
-    /// Successor blocks in (target, fallthrough) order.
-    pub fn successors(&self) -> Vec<BlockId> {
+    /// Zero-allocation successor slice in (target, fallthrough) order.
+    #[inline]
+    fn successors_inline(&self) -> SmallSuccs {
         match *self {
-            Self::Fallthrough(t) | Self::Branch(t) => vec![t],
+            Self::Fallthrough(t) | Self::Branch(t) => SmallSuccs {
+                data: [t, 0],
+                len: 1,
+            },
             Self::CondBranch {
                 target,
                 fallthrough,
                 ..
             } => {
                 if target == fallthrough {
-                    vec![target]
+                    SmallSuccs {
+                        data: [target, 0],
+                        len: 1,
+                    }
                 } else {
-                    vec![target, fallthrough]
+                    SmallSuccs {
+                        data: [target, fallthrough],
+                        len: 2,
+                    }
                 }
             }
-            Self::End => Vec::new(),
+            Self::End => SmallSuccs {
+                data: [0, 0],
+                len: 0,
+            },
         }
+    }
+
+    /// Successor blocks in (target, fallthrough) order.
+    pub fn successors(&self) -> Vec<BlockId> {
+        self.successors_inline().as_slice().to_vec()
     }
 }
 
@@ -294,7 +326,8 @@ pub struct ControlFlowGraph {
     /// Synthetic program-end block targeted by invalid branches.
     pub exit_block: Option<BlockId>,
     pub diagnostics: Vec<CfgDiagnostic>,
-    offset_to_index: BTreeMap<usize, usize>,
+    /// Sorted `(byte_offset, first_instr_index)` lookup table (single contiguous allocation).
+    offset_to_index: Vec<(usize, usize)>,
     instr_to_block: Vec<BlockId>,
 }
 
@@ -307,15 +340,26 @@ impl ControlFlowGraph {
             return cfg;
         }
 
+        let mut offset_to_index = Vec::with_capacity(n);
+        let mut strictly_increasing = true;
+        let mut first_offset = usize::MAX;
+        let mut end_offset = 0usize;
+        let mut prev_offset = 0usize;
         for (idx, inst) in instrs.iter().enumerate() {
-            cfg.offset_to_index.entry(inst.offset).or_insert(idx);
+            let off = inst.offset;
+            if idx > 0 && off <= prev_offset {
+                strictly_increasing = false;
+            }
+            prev_offset = off;
+            first_offset = first_offset.min(off);
+            end_offset = end_offset.max(off.saturating_add(inst.size.max(1)));
+            offset_to_index.push((off, idx));
         }
-        let first_offset = instrs.iter().map(|i| i.offset).min().unwrap_or(0);
-        let end_offset = instrs
-            .iter()
-            .map(|i| i.offset.saturating_add(i.size.max(1)))
-            .max()
-            .unwrap_or(0);
+        if !strictly_increasing {
+            offset_to_index.sort_unstable_by_key(|&(off, idx)| (off, idx));
+            offset_to_index.dedup_by_key(|entry| entry.0);
+        }
+        cfg.offset_to_index = offset_to_index;
 
         // 1. Classify every instruction.
         let mut controls = Vec::with_capacity(n);
@@ -485,7 +529,7 @@ impl ControlFlowGraph {
         needs_exit = needs_exit
             && blocks
                 .iter()
-                .any(|b| b.terminator.successors().contains(&exit_id));
+                .any(|b| b.terminator.successors_inline().as_slice().contains(&exit_id));
         if needs_exit {
             blocks.push(BasicBlock {
                 id: exit_id,
@@ -503,6 +547,14 @@ impl ControlFlowGraph {
         cfg
     }
 
+    #[inline]
+    fn lookup_offset(&self, offset: usize) -> Option<usize> {
+        self.offset_to_index
+            .binary_search_by_key(&offset, |&(off, _)| off)
+            .ok()
+            .map(|pos| self.offset_to_index[pos].1)
+    }
+
     fn resolve_target(
         &mut self,
         instr_index: usize,
@@ -515,7 +567,7 @@ impl ControlFlowGraph {
             usize::try_from(target).is_ok_and(|t| t >= first_offset && t < end_offset);
         let found = usize::try_from(target)
             .ok()
-            .and_then(|t| self.offset_to_index.get(&t).copied());
+            .and_then(|t| self.lookup_offset(t));
         match found {
             Some(idx) => Some(idx),
             None => {
@@ -558,7 +610,7 @@ impl ControlFlowGraph {
     pub fn instruction_index_at(&self, offset: i64) -> Option<usize> {
         usize::try_from(offset)
             .ok()
-            .and_then(|o| self.offset_to_index.get(&o).copied())
+            .and_then(|o| self.lookup_offset(o))
     }
 
     /// Block containing instruction `instr_index`.
@@ -577,7 +629,7 @@ impl ControlFlowGraph {
     pub fn predecessors(&self) -> Vec<Vec<BlockId>> {
         let mut preds = vec![Vec::new(); self.blocks.len()];
         for block in &self.blocks {
-            for succ in block.terminator.successors() {
+            for &succ in block.terminator.successors_inline().as_slice() {
                 if let Some(list) = preds.get_mut(succ) {
                     list.push(block.id);
                 }
@@ -589,13 +641,16 @@ impl ControlFlowGraph {
     /// Blocks reachable from the entry, indexed by block id.
     pub fn reachable(&self) -> Vec<bool> {
         let mut seen = vec![false; self.blocks.len()];
-        let mut stack: Vec<BlockId> = self.entry().into_iter().collect();
+        let mut stack: Vec<BlockId> = Vec::with_capacity(self.blocks.len().min(64));
+        if let Some(entry) = self.entry() {
+            stack.push(entry);
+        }
         while let Some(b) = stack.pop() {
             match seen.get_mut(b) {
                 Some(s) if !*s => *s = true,
                 _ => continue,
             }
-            stack.extend(self.blocks[b].terminator.successors());
+            stack.extend_from_slice(self.blocks[b].terminator.successors_inline().as_slice());
         }
         seen
     }
@@ -614,13 +669,15 @@ impl ControlFlowGraph {
         // Iterative DFS to compute postorder, then reverse for RPO.
         let mut visited = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
-        let mut stack: Vec<(BlockId, usize)> = vec![(entry, 0)];
+        let mut stack: Vec<(BlockId, usize)> = Vec::with_capacity(n.min(64));
+        stack.push((entry, 0));
         visited[entry] = true;
         while let Some((b, next_idx)) = stack.pop() {
-            let succs = self.blocks[b].terminator.successors();
-            if next_idx < succs.len() {
+            let succs = self.blocks[b].terminator.successors_inline();
+            let succ_slice = succs.as_slice();
+            if next_idx < succ_slice.len() {
                 stack.push((b, next_idx + 1));
-                let s = succs[next_idx];
+                let s = succ_slice[next_idx];
                 if s < n && !visited[s] {
                     visited[s] = true;
                     stack.push((s, 0));
@@ -744,7 +801,43 @@ pub struct ExecMaskWrite {
 /// These never terminate a basic block; they only rewrite `EXEC` (and save
 /// the old mask), typically right before an `s_cbranch_execz` skip.
 pub fn classify_exec_mask_op(inst: &DecodedInstruction) -> Option<ExecMaskWrite> {
-    if !matches!(inst.detail, Rdna2Detail::Sop1 { .. }) {
+    let Rdna2Detail::Sop1 { op, .. } = inst.detail else {
+        return None;
+    };
+    let fast = match op {
+        0x24 => Some((ExecMaskOp::AndSaveExec, true)),
+        0x25 => Some((ExecMaskOp::OrSaveExec, true)),
+        0x26 => Some((ExecMaskOp::XorSaveExec, true)),
+        0x27 => Some((ExecMaskOp::AndN2SaveExec, true)),
+        0x28 => Some((ExecMaskOp::OrN2SaveExec, true)),
+        0x29 => Some((ExecMaskOp::NandSaveExec, true)),
+        0x2A => Some((ExecMaskOp::NorSaveExec, true)),
+        0x2B => Some((ExecMaskOp::XnorSaveExec, true)),
+        0x37 => Some((ExecMaskOp::AndN1SaveExec, true)),
+        0x38 => Some((ExecMaskOp::OrN1SaveExec, true)),
+        0x39 => Some((ExecMaskOp::AndN1WrExec, true)),
+        0x3A => Some((ExecMaskOp::AndN2WrExec, true)),
+        0x3C => Some((ExecMaskOp::AndSaveExec, false)),
+        0x3D => Some((ExecMaskOp::OrSaveExec, false)),
+        0x3E => Some((ExecMaskOp::XorSaveExec, false)),
+        0x3F => Some((ExecMaskOp::AndN2SaveExec, false)),
+        0x40 => Some((ExecMaskOp::OrN2SaveExec, false)),
+        0x41 => Some((ExecMaskOp::NandSaveExec, false)),
+        0x42 => Some((ExecMaskOp::NorSaveExec, false)),
+        0x43 => Some((ExecMaskOp::XnorSaveExec, false)),
+        0x44 => Some((ExecMaskOp::AndN1SaveExec, false)),
+        0x45 => Some((ExecMaskOp::OrN1SaveExec, false)),
+        0x46 => Some((ExecMaskOp::AndN1WrExec, false)),
+        0x47 => Some((ExecMaskOp::AndN2WrExec, false)),
+        _ => None,
+    };
+    if let Some((exec_op, wave64)) = fast {
+        return Some(ExecMaskWrite {
+            op: exec_op,
+            wave64,
+        });
+    }
+    if inst.mnemonic.len() < 17 {
         return None;
     }
     let (stem, wave64) = if let Some(s) = inst.mnemonic.strip_suffix("_b64") {
@@ -754,7 +847,7 @@ pub fn classify_exec_mask_op(inst: &DecodedInstruction) -> Option<ExecMaskWrite>
     } else {
         return None;
     };
-    let op = match stem {
+    let exec_op = match stem {
         "s_and_saveexec" => ExecMaskOp::AndSaveExec,
         "s_or_saveexec" => ExecMaskOp::OrSaveExec,
         "s_xor_saveexec" => ExecMaskOp::XorSaveExec,
@@ -769,7 +862,10 @@ pub fn classify_exec_mask_op(inst: &DecodedInstruction) -> Option<ExecMaskWrite>
         "s_andn2_wrexec" => ExecMaskOp::AndN2WrExec,
         _ => return None,
     };
-    Some(ExecMaskWrite { op, wave64 })
+    Some(ExecMaskWrite {
+        op: exec_op,
+        wave64,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -943,7 +1039,7 @@ impl<'a> Structurer<'a> {
         }
         let mut preds = vec![Vec::new(); order.len()];
         for (p, &b) in order.iter().enumerate() {
-            for succ in cfg.blocks[b].terminator.successors() {
+            for &succ in cfg.blocks[b].terminator.successors_inline().as_slice() {
                 if let Some(Some(sp)) = pos_of.get(succ) {
                     preds[*sp].push(p);
                 }
@@ -975,15 +1071,6 @@ impl<'a> Structurer<'a> {
             Some(Some(p)) => Ok(Tgt::Pos(*p)),
             _ => Err(Fail::Shape),
         }
-    }
-
-    fn succ_tgts(&self, pos: usize) -> Vec<Tgt> {
-        self.cfg.blocks[self.order[pos]]
-            .terminator
-            .successors()
-            .into_iter()
-            .filter_map(|b| self.tgt(b).ok())
-            .collect()
     }
 
     /// Resolve an edge leaving the node that ends at position `q` of region
@@ -1249,9 +1336,11 @@ impl<'a> Structurer<'a> {
     /// to `follow`, or ends the program.
     fn dispatchable(&self, i: usize, hi: usize, follow: Option<usize>) -> bool {
         (i..hi).all(|p| {
-            self.succ_tgts(p).into_iter().all(|t| match t {
-                Tgt::Exit => true,
-                Tgt::Pos(x) => (i..hi).contains(&x) || Some(x) == follow,
+            let succs = self.cfg.blocks[self.order[p]].terminator.successors_inline();
+            succs.as_slice().iter().all(|&b| match self.tgt(b) {
+                Ok(Tgt::Exit) => true,
+                Ok(Tgt::Pos(x)) => (i..hi).contains(&x) || Some(x) == follow,
+                Err(_) => true,
             })
         })
     }
@@ -1300,7 +1389,7 @@ where
     let mut emitter = Emitter {
         cfg,
         emit_block,
-        out: String::new(),
+        out: String::with_capacity(cfg.blocks.len().saturating_mul(64)),
         loop_counter: 0,
     };
     emitter.node(node, indent, 0);
@@ -1318,20 +1407,28 @@ impl<F> Emitter<'_, F>
 where
     F: FnMut(&BasicBlock) -> String,
 {
-    fn line(&mut self, indent: usize, text: &str) {
+    #[inline]
+    fn write_indent(&mut self, indent: usize) {
         for _ in 0..indent {
             self.out.push_str("    ");
         }
+    }
+
+    #[inline]
+    fn line(&mut self, indent: usize, text: &str) {
+        self.write_indent(indent);
         self.out.push_str(text);
         self.out.push('\n');
     }
 
     fn block_body(&mut self, id: BlockId, indent: usize) {
         let Some(block) = self.cfg.blocks.get(id) else {
-            self.line(indent, &format!("// bb{id}: <invalid block>"));
+            self.write_indent(indent);
+            let _ = writeln!(self.out, "// bb{id}: <invalid block>");
             return;
         };
-        self.line(indent, &format!("// bb{id} @ 0x{:x}", block.start_offset));
+        self.write_indent(indent);
+        let _ = writeln!(self.out, "// bb{id} @ 0x{:x}", block.start_offset);
         let text = (self.emit_block)(block);
         for l in text.lines() {
             let l = l.trim_end();
@@ -1359,7 +1456,10 @@ where
                 else_branch,
                 ..
             } => {
-                self.line(indent, &format!("if ({}) {{", cond_expr(*cond)));
+                self.write_indent(indent);
+                self.out.push_str("if (");
+                self.out.push_str(cond_expr(*cond));
+                self.out.push_str(") {\n");
                 self.node(then_branch, indent + 1, depth + 1);
                 if let Some(else_branch) = else_branch {
                     self.line(indent, "} else {");
@@ -1368,15 +1468,18 @@ where
                 self.line(indent, "}");
             }
             StructuredNode::Loop { body } => {
-                let guard = format!("_pg6_loop{}", self.loop_counter);
+                let loop_id = self.loop_counter;
                 self.loop_counter += 1;
-                self.line(indent, &format!("var {guard}: u32 = 0u;"));
+                self.write_indent(indent);
+                let _ = writeln!(self.out, "var _pg6_loop{loop_id}: u32 = 0u;");
                 self.line(indent, "loop {");
-                self.line(
-                    indent + 1,
-                    &format!("if ({guard} >= {STRUCTURED_LOOP_MAX_ITERATIONS}u) {{ break; }}"),
+                self.write_indent(indent + 1);
+                let _ = writeln!(
+                    self.out,
+                    "if (_pg6_loop{loop_id} >= {STRUCTURED_LOOP_MAX_ITERATIONS}u) {{ break; }}"
                 );
-                self.line(indent + 1, &format!("{guard} = {guard} + 1u;"));
+                self.write_indent(indent + 1);
+                let _ = writeln!(self.out, "_pg6_loop{loop_id} = _pg6_loop{loop_id} + 1u;");
                 self.node(body, indent + 1, depth + 1);
                 self.line(indent, "}");
             }
@@ -1391,77 +1494,84 @@ where
         }
     }
 
-    fn transfer(&self, target: BlockId, members: &BTreeSet<BlockId>) -> String {
+    fn write_transfer(&mut self, indent: usize, target: BlockId, is_member: &[bool]) {
+        self.write_indent(indent);
         if Some(target) == self.cfg.exit_block {
-            "return;".to_string()
-        } else if members.contains(&target) {
+            self.out.push_str("return;\n");
+        } else if is_member.get(target).copied().unwrap_or(false) {
             match u32::try_from(target) {
-                Ok(v) if v != DISPATCH_EXIT_PC => format!("_pg6_pc = {v}u;"),
-                _ => format!("_pg6_pc = {DISPATCH_EXIT_PC}u;"),
+                Ok(v) if v != DISPATCH_EXIT_PC => {
+                    let _ = writeln!(self.out, "_pg6_pc = {v}u;");
+                }
+                _ => {
+                    let _ = writeln!(self.out, "_pg6_pc = {DISPATCH_EXIT_PC}u;");
+                }
             }
         } else {
-            format!("_pg6_pc = {DISPATCH_EXIT_PC}u;")
+            let _ = writeln!(self.out, "_pg6_pc = {DISPATCH_EXIT_PC}u;");
         }
     }
 
     fn dispatch(&mut self, entry: BlockId, blocks: &[BlockId], max_iterations: u32, indent: usize) {
-        let members: BTreeSet<BlockId> = blocks
-            .iter()
-            .copied()
-            .filter(|&b| {
-                self.cfg.blocks.get(b).is_some_and(|blk| !blk.synthetic_exit)
-                    && u32::try_from(b).is_ok_and(|v| v != DISPATCH_EXIT_PC)
-            })
-            .collect();
-        let entry_pc = if members.contains(&entry) {
+        let mut is_member = vec![false; self.cfg.blocks.len()];
+        let mut member_list = Vec::with_capacity(blocks.len());
+        for &b in blocks {
+            if self.cfg.blocks.get(b).is_some_and(|blk| !blk.synthetic_exit)
+                && u32::try_from(b).is_ok_and(|v| v != DISPATCH_EXIT_PC)
+                && !is_member[b]
+            {
+                is_member[b] = true;
+                member_list.push(b);
+            }
+        }
+        member_list.sort_unstable();
+        let entry_pc = if is_member.get(entry).copied().unwrap_or(false) {
             u32::try_from(entry).unwrap_or(DISPATCH_EXIT_PC)
         } else {
             DISPATCH_EXIT_PC
         };
         self.line(indent, "{");
         let i1 = indent + 1;
-        self.line(i1, &format!("var _pg6_pc: u32 = {entry_pc}u;"));
+        self.write_indent(i1);
+        let _ = writeln!(self.out, "var _pg6_pc: u32 = {entry_pc}u;");
         self.line(i1, "var _pg6_iter: u32 = 0u;");
         self.line(i1, "loop {");
         let i2 = i1 + 1;
-        self.line(
-            i2,
-            &format!("if (_pg6_iter >= {max_iterations}u) {{ break; }}"),
-        );
-        self.line(
-            i2,
-            &format!("if (_pg6_pc == {DISPATCH_EXIT_PC}u) {{ break; }}"),
-        );
+        self.write_indent(i2);
+        let _ = writeln!(self.out, "if (_pg6_iter >= {max_iterations}u) {{ break; }}");
+        self.write_indent(i2);
+        let _ = writeln!(self.out, "if (_pg6_pc == {DISPATCH_EXIT_PC}u) {{ break; }}");
         self.line(i2, "_pg6_iter = _pg6_iter + 1u;");
         self.line(i2, "switch (_pg6_pc) {");
         let i3 = i2 + 1;
-        for &id in &members {
+        for &id in &member_list {
             let Some(block) = self.cfg.blocks.get(id) else {
                 continue;
             };
             let terminator = block.terminator;
-            self.line(i3, &format!("case {id}u: {{"));
+            self.write_indent(i3);
+            let _ = writeln!(self.out, "case {id}u: {{");
             self.block_body(id, i3 + 1);
             match terminator {
                 Terminator::End => self.line(i3 + 1, "return;"),
                 Terminator::Fallthrough(t) | Terminator::Branch(t) => {
-                    let s = self.transfer(t, &members);
-                    self.line(i3 + 1, &s);
+                    self.write_transfer(i3 + 1, t, &is_member);
                 }
                 Terminator::CondBranch {
                     kind,
                     target,
                     fallthrough,
                 } => {
-                    let taken = self.transfer(target, &members);
                     if target == fallthrough || !kind.is_conditional() {
-                        self.line(i3 + 1, &taken);
+                        self.write_transfer(i3 + 1, target, &is_member);
                     } else {
-                        let not_taken = self.transfer(fallthrough, &members);
-                        self.line(i3 + 1, &format!("if ({}) {{", cond_expr(kind)));
-                        self.line(i3 + 2, &taken);
+                        self.write_indent(i3 + 1);
+                        self.out.push_str("if (");
+                        self.out.push_str(cond_expr(kind));
+                        self.out.push_str(") {\n");
+                        self.write_transfer(i3 + 2, target, &is_member);
                         self.line(i3 + 1, "} else {");
-                        self.line(i3 + 2, &not_taken);
+                        self.write_transfer(i3 + 2, fallthrough, &is_member);
                         self.line(i3 + 1, "}");
                     }
                 }
@@ -1469,7 +1579,8 @@ where
             self.line(i3, "}");
         }
         self.line(i3, "default: {");
-        self.line(i3 + 1, &format!("_pg6_pc = {DISPATCH_EXIT_PC}u;"));
+        self.write_indent(i3 + 1);
+        let _ = writeln!(self.out, "_pg6_pc = {DISPATCH_EXIT_PC}u;");
         self.line(i3, "}");
         self.line(i2, "}");
         self.line(i1, "}");
@@ -1479,14 +1590,15 @@ where
 
 /// Human-readable one-line summary (for tooling / telemetry).
 pub fn summarize(cfg: &ControlFlowGraph, node: &StructuredNode) -> String {
-    let mut out = String::new();
+    let dispatch = node.dispatch_count();
+    let mut out = String::with_capacity(64);
     let _ = write!(
         out,
         "blocks={} diagnostics={} dispatch={} structured={}",
         cfg.blocks.len(),
         cfg.diagnostics.len(),
-        node.dispatch_count(),
-        node.is_fully_structured()
+        dispatch,
+        dispatch == 0
     );
     out
 }
@@ -1604,34 +1716,43 @@ pub struct ComputeMeshCfgAnalysis {
     pub has_non_uniform_barrier: bool,
 }
 
-fn find_natural_loop_blocks(cfg: &ControlFlowGraph, doms: &[Option<BlockId>]) -> Vec<bool> {
+fn find_natural_loop_blocks(
+    cfg: &ControlFlowGraph,
+    doms: &[Option<BlockId>],
+    preds: &[Vec<BlockId>],
+) -> Vec<bool> {
     let n = cfg.blocks.len();
     let mut in_loop = vec![false; n];
-    let preds = cfg.predecessors();
+    let mut seen_stamp = vec![0u32; n];
+    let mut stamp = 0u32;
+    let mut worklist = Vec::with_capacity(n.min(64));
 
     for block in &cfg.blocks {
         let u = block.id;
         if doms.get(u).copied().flatten().is_none() {
             continue;
         }
-        for v in block.terminator.successors() {
+        for &v in block.terminator.successors_inline().as_slice() {
             if v < n && cfg.dominates(doms, v, u) {
                 // Natural loop for back-edge u -> v.
                 in_loop[v] = true;
-                if !in_loop[u] {
-                    in_loop[u] = true;
+                in_loop[u] = true;
+                stamp = stamp.wrapping_add(1);
+                if stamp == 0 {
+                    seen_stamp.fill(0);
+                    stamp = 1;
                 }
-                let mut worklist = vec![u];
-                let mut seen = vec![false; n];
-                seen[v] = true;
-                seen[u] = true;
+                worklist.clear();
+                worklist.push(u);
+                seen_stamp[v] = stamp;
+                seen_stamp[u] = stamp;
                 while let Some(cur) = worklist.pop() {
                     if cur == v {
                         continue;
                     }
                     for &p in &preds[cur] {
-                        if p < n && !seen[p] && doms[p].is_some() {
-                            seen[p] = true;
+                        if p < n && seen_stamp[p] != stamp && doms[p].is_some() {
+                            seen_stamp[p] = stamp;
                             in_loop[p] = true;
                             worklist.push(p);
                         }
@@ -1644,23 +1765,37 @@ fn find_natural_loop_blocks(cfg: &ControlFlowGraph, doms: &[Option<BlockId>]) ->
 }
 
 /// Returns `true` if there is any path from `start` to a `Terminator::End` / exit block that does
-/// NOT pass through `avoid_block`.
-fn can_reach_end_avoiding(cfg: &ControlFlowGraph, start: BlockId, avoid_block: BlockId) -> bool {
+/// NOT pass through `avoid_block`, reusing caller-supplied scratch buffers across queries.
+fn can_reach_end_avoiding(
+    cfg: &ControlFlowGraph,
+    start: BlockId,
+    avoid_block: BlockId,
+    seen_stamp: &mut [u32],
+    stamp: &mut u32,
+    stack: &mut Vec<BlockId>,
+) -> bool {
     let n = cfg.blocks.len();
     if start >= n || start == avoid_block {
         return false;
     }
-    let mut seen = vec![false; n];
-    let mut stack = vec![start];
-    seen[start] = true;
+    *stamp = stamp.wrapping_add(1);
+    if *stamp == 0 {
+        seen_stamp.fill(0);
+        *stamp = 1;
+    }
+    let cur_stamp = *stamp;
+    stack.clear();
+    stack.push(start);
+    seen_stamp[start] = cur_stamp;
     while let Some(b) = stack.pop() {
-        let succs = cfg.blocks[b].terminator.successors();
-        if succs.is_empty() || Some(b) == cfg.exit_block {
+        let succs = cfg.blocks[b].terminator.successors_inline();
+        let succ_slice = succs.as_slice();
+        if succ_slice.is_empty() || Some(b) == cfg.exit_block {
             return true;
         }
-        for s in succs {
-            if s < n && s != avoid_block && !seen[s] {
-                seen[s] = true;
+        for &s in succ_slice {
+            if s < n && s != avoid_block && seen_stamp[s] != cur_stamp {
+                seen_stamp[s] = cur_stamp;
                 stack.push(s);
             }
         }
@@ -1683,7 +1818,7 @@ pub fn analyze_compute_mesh_cfg(
 
     let doms = cfg.dominators();
     let preds = cfg.predecessors();
-    let in_loop = find_natural_loop_blocks(cfg, &doms);
+    let in_loop = find_natural_loop_blocks(cfg, &doms, &preds);
 
     // 1. Gather per-block instruction metrics.
     let mut blocks = Vec::with_capacity(cfg.blocks.len());
@@ -1856,8 +1991,9 @@ pub fn analyze_compute_mesh_cfg(
                     } else {
                         target
                     };
-                    let alloc_succs = cfg.blocks[alloc_block].terminator.successors();
-                    if alloc_succs.len() == 1 && alloc_succs[0] == other_arm {
+                    let alloc_succs = cfg.blocks[alloc_block].terminator.successors_inline();
+                    let alloc_slice = alloc_succs.as_slice();
+                    if alloc_slice.len() == 1 && alloc_slice[0] == other_arm {
                         hdr
                     } else {
                         alloc_block
@@ -1907,17 +2043,21 @@ pub fn analyze_compute_mesh_cfg(
         all_export_sites.is_empty() || analysis.unallocated_export_blocks.is_empty();
 
     // 3. Analyze s_barrier uniformity & loop nesting.
+    let mut bypass_seen = Vec::new();
+    let mut bypass_stamp = 0u32;
+    let mut bypass_stack = Vec::new();
     for b_summary in &blocks {
+        if b_summary.barrier_instrs.is_empty() {
+            continue;
+        }
         let bid = b_summary.block_id;
-        for &bar_idx in &b_summary.barrier_instrs {
-            let mut uniform = true;
-
-            // Check if any dominating divergent EXEC/VCC conditional branch can bypass this barrier.
-            for d in &cfg.blocks {
-                if d.id == bid {
-                    continue;
-                }
-                if let Terminator::CondBranch { kind, .. } = d.terminator
+        // Compute dominating divergent branch bypass once per block (independent of which
+        // `s_barrier` inside `bid` we are checking).
+        let mut block_dom_uniform = true;
+        if let Some(mut cur) = doms.get(bid).copied().flatten() {
+            let mut steps = 0usize;
+            while cur != bid && steps <= cfg.blocks.len() {
+                if let Terminator::CondBranch { kind, .. } = cfg.blocks[cur].terminator
                     && matches!(
                         kind,
                         BranchKind::Execz
@@ -1925,13 +2065,32 @@ pub fn analyze_compute_mesh_cfg(
                             | BranchKind::Vccz
                             | BranchKind::Vccnz
                     )
-                    && cfg.dominates(&doms, d.id, bid)
-                    && can_reach_end_avoiding(cfg, d.id, bid)
                 {
-                    uniform = false;
-                    break;
+                    if bypass_seen.is_empty() {
+                        bypass_seen.resize(cfg.blocks.len(), 0u32);
+                        bypass_stack.reserve(cfg.blocks.len().min(64));
+                    }
+                    if can_reach_end_avoiding(
+                        cfg,
+                        cur,
+                        bid,
+                        &mut bypass_seen,
+                        &mut bypass_stamp,
+                        &mut bypass_stack,
+                    ) {
+                        block_dom_uniform = false;
+                        break;
+                    }
+                }
+                steps += 1;
+                match doms.get(cur).copied().flatten() {
+                    Some(parent) if parent != cur => cur = parent,
+                    _ => break,
                 }
             }
+        }
+        for &bar_idx in &b_summary.barrier_instrs {
+            let mut uniform = block_dom_uniform;
 
             // Also check for an un-restored inline exec-mask narrowing earlier in the same block.
             if uniform {

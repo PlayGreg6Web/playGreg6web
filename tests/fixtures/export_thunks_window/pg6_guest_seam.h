@@ -110,6 +110,13 @@ P pg6_seam_string(Pg6SeamBuffers& buffers, uint64_t guest_va) {
     return static_cast<P>(buffers.string(guest_va, sizeof(std::remove_pointer_t<P>)));
 }
 
+// A numeric string parsed by strto*/atoi*/atof/wcstoul at guest_va: scans only leading whitespace
+// and the numeric token body so calls into multi-MB text buffers stay O(token_len).
+template <typename P>
+P pg6_seam_numeric_string(Pg6SeamBuffers& buffers, uint64_t guest_va) {
+    return static_cast<P>(buffers.numeric_string(guest_va, sizeof(std::remove_pointer_t<P>)));
+}
+
 // A writable string at dst_va that the callee extends with the string at src_va.
 template <typename P>
 P pg6_seam_string_out(Pg6SeamBuffers& buffers, uint64_t dst_va, uint64_t src_va) {

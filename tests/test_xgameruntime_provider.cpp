@@ -1814,6 +1814,174 @@ void test_o52_story_mode_saves_and_zero_leak() {
     gs::set_save_dir("");
 }
 
+// Verifies lock-free QueryApiImpl fast path under multi-threaded load, sorted api_requests(),
+// HandleTable rehash/backward-shift deletion, FeatureApi atomic bitmask (<64 and >=64), and
+// page-boundary chunked guest_string reads.
+void test_perf_query_api_handles_and_strings() {
+    namespace gs = playgta6::os::gdk::gamesave;
+    Fixture fx;
+    const auto kAsyncG = com::make_guid("073b7dcb-1fcf-4030-94be-e3c9eb623428");
+    const auto kFeatureG = com::make_guid("8836fe87-edb9-4fe3-8dad-05f0d2cd5b40");
+    const auto kSaveP = com::make_guid("704c3f58-e629-4cc2-b197-30511b996fe2");
+    const auto kSaveI = com::make_guid("1bfff3af-f14a-40a3-8e35-9ada906593f9");
+    const auto kUnknown = com::make_guid("deadbeef-1111-2222-3333-444455556666");
+
+    // 1. FeatureApi lock-free <64 bitmask (available + unavailable) + >=64 fallback.
+    const uint64_t feat = fx.query(kFeatureG, kFeatureG);
+    CHECK(feat != 0);
+    CHECK(fx.vcall(feat, 3, {10}) == 1);
+    CHECK(fx.vcall(feat, 3, {10}) == 1);  // cached bit hit (available)
+    CHECK(fx.vcall(feat, 3, {0}) == 0);
+    CHECK(fx.vcall(feat, 3, {0}) == 0);   // cached bit hit (unavailable)
+    CHECK(fx.vcall(feat, 3, {99}) == 0);
+    CHECK(fx.vcall(feat, 3, {99}) == 0);  // >=64 fallback
+    fx.vcall(feat, 2);
+
+    // 2. HandleTable rehash (>100 concurrent queues) + even/odd backward-shift removal.
+    const uint64_t aq = fx.query(kAsyncG, kAsyncG);
+    CHECK(aq != 0);
+    const uint64_t q_out = fx.alloc(8);
+    std::vector<uint64_t> qhandles;
+    qhandles.reserve(100);
+    for (int i = 0; i < 100; ++i) {
+        CHECK(hr32(fx.vcall(aq, 12, {2, 2, q_out})) == 0);
+        const uint64_t q = load64(q_out);
+        CHECK(q != 0);
+        qhandles.push_back(q);
+    }
+    CHECK(prov::provider_handle_counts().task_queues == 100);
+    for (size_t i = 0; i < qhandles.size(); i += 2) {
+        fx.vcall(aq, 17, {qhandles[i]});
+    }
+    CHECK(prov::provider_handle_counts().task_queues == 50);
+    for (size_t i = 1; i < qhandles.size(); i += 2) {
+        // Dispatch on remaining odd handles verifies HandleTable lookup after backward-shift delete.
+        CHECK(fx.vcall(aq, 16, {qhandles[i], 0, 0}) == 0);
+        fx.vcall(aq, 17, {qhandles[i]});
+    }
+    CHECK(prov::provider_handle_counts().task_queues == 0);
+    fx.vcall(aq, 2);
+
+    // 3. Page-boundary guest_string read: string ending at the very last byte of a committed page
+    //    immediately followed by an uncommitted page (chunked read must clamp to 4 KiB page edge).
+    {
+        const uint64_t two_pages = fx.arena.reserve(0, 2 * playgta6::os::kPageSize);
+        CHECK(two_pages != 0);
+        CHECK(fx.arena.commit(two_pages, playgta6::os::kPageSize, playgta6::os::PageProtect::ReadWrite));
+        // Second page remains uncommitted! Place "EdgeSave\0" at the end of page 0.
+        const char name[] = "EdgeSave";
+        const uint64_t str_va = two_pages + playgta6::os::kPageSize - sizeof(name);
+        CHECK(fx.arena.write(str_va, name, sizeof(name)));
+
+        const std::filesystem::path dir = std::filesystem::temp_directory_path() / "pg6_edge_str_test";
+        std::filesystem::remove_all(dir);
+        gs::set_save_dir(dir.string());
+
+        const uint64_t save = fx.query(kSaveP, kSaveI);
+        CHECK(save != 0);
+        const uint64_t out = fx.alloc(8);
+        CHECK(hr32(fx.vcall(save, 3, {0x10, str_va, 0, out})) == 0);
+        const uint64_t ph = load64(out);
+        CHECK(ph != 0);
+        CHECK(hr32(fx.vcall(save, 16, {ph, str_va, out})) == 0);
+        const uint64_t ch = load64(out);
+        CHECK(ch != 0);
+        fx.vcall(save, 17, {ch});
+        fx.vcall(save, 6, {ph});
+        fx.vcall(save, 2);
+
+        CHECK(fx.arena.release(two_pages));
+        std::filesystem::remove_all(dir);
+        gs::set_save_dir("");
+    }
+
+    // 4. Multi-threaded QueryApiImpl stress (known + unknown APIs) + exact sorted api_requests().
+    {
+        constexpr int kThreads = 6;
+        constexpr int kIters = 200;
+        const uint64_t p_async = fx.alloc(sizeof(com::Guid));
+        const uint64_t p_feat = fx.alloc(sizeof(com::Guid));
+        const uint64_t p_unk = fx.alloc(sizeof(com::Guid));
+        CHECK(com::write_guest(p_async, kAsyncG));
+        CHECK(com::write_guest(p_feat, kFeatureG));
+        CHECK(com::write_guest(p_unk, kUnknown));
+
+        uint64_t out_slots[kThreads]{};
+        GuestThread wthreads[kThreads]{};
+        for (int t = 0; t < kThreads; ++t) {
+            out_slots[t] = fx.alloc(8);
+            CHECK(create_guest_thread(fx.arena, 64 * 1024, wthreads[t]));
+        }
+
+        const auto before_reqs = prov::api_requests();
+        auto count_for = [](const std::vector<prov::ApiRequest>& reqs, const com::Guid& p, const com::Guid& i) {
+            const std::string ps = com::format_guid(p);
+            const std::string is = com::format_guid(i);
+            for (const auto& r : reqs) {
+                if (r.provider == ps && r.interface_id == is) {
+                    return r.count;
+                }
+            }
+            return uint64_t{0};
+        };
+        const uint64_t base_async = count_for(before_reqs, kAsyncG, kAsyncG);
+        const uint64_t base_feat = count_for(before_reqs, kFeatureG, kFeatureG);
+        const uint64_t base_unk = count_for(before_reqs, kUnknown, kUnknown);
+
+        std::atomic<int> errs{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&, t] {
+                for (int i = 0; i < kIters; ++i) {
+                    const uint64_t g = (i % 3 == 0) ? p_async : (i % 3 == 1) ? p_feat : p_unk;
+                    const uint64_t qargs[3] = {g, g, out_slots[t]};
+                    const uint64_t r = call_guest(fx.arena, wthreads[t].state, prov::query_api_address(), qargs);
+                    const int32_t hr = hr32(r);
+                    if (i % 3 == 2) {
+                        if (hr != prov::kUnknownApiResult) errs.fetch_add(1);
+                    } else {
+                        if (hr != 0) {
+                            errs.fetch_add(1);
+                        } else {
+                            uint64_t iface = 0;
+                            if (!com::read_guest(out_slots[t], iface) || iface == 0) {
+                                errs.fetch_add(1);
+                            } else {
+                                uint64_t vtbl = 0;
+                                uint64_t rel_fn = 0;
+                                if (com::read_guest(iface, vtbl) && com::read_guest(vtbl + 16, rel_fn)) {
+                                    const uint64_t rargs[1] = {iface};
+                                    call_guest(fx.arena, wthreads[t].state, rel_fn, rargs);
+                                } else {
+                                    errs.fetch_add(1);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) th.join();
+        for (int t = 0; t < kThreads; ++t) {
+            destroy_guest_thread(fx.arena, wthreads[t]);
+        }
+        CHECK(errs.load() == 0);
+
+        const auto after_reqs = prov::api_requests();
+        for (size_t i = 1; i < after_reqs.size(); ++i) {
+            CHECK(after_reqs[i - 1].provider < after_reqs[i].provider ||
+                  (after_reqs[i - 1].provider == after_reqs[i].provider &&
+                   after_reqs[i - 1].interface_id < after_reqs[i].interface_id));
+        }
+        const uint64_t exp_0 = static_cast<uint64_t>(kThreads) * ((kIters + 2) / 3);
+        const uint64_t exp_1 = static_cast<uint64_t>(kThreads) * ((kIters + 1) / 3);
+        const uint64_t exp_2 = static_cast<uint64_t>(kThreads) * (kIters / 3);
+        CHECK(count_for(after_reqs, kAsyncG, kAsyncG) == base_async + exp_0);
+        CHECK(count_for(after_reqs, kFeatureG, kFeatureG) == base_feat + exp_1);
+        CHECK(count_for(after_reqs, kUnknown, kUnknown) == base_unk + exp_2);
+    }
+}
+
 int main() {
     test_module_and_exports();
     test_query_api();
@@ -1827,6 +1995,7 @@ int main() {
     test_store_ext_slots();
     test_launch_new_game();
     test_o52_story_mode_saves_and_zero_leak();
+    test_perf_query_api_handles_and_strings();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_xgameruntime_provider: %d failure(s)\n", g_failures);
         return 1;

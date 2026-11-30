@@ -1,6 +1,7 @@
 #include "gpu/descriptor_words.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstring>
 
 #include "gpu/state_bridge.h"
@@ -22,13 +23,8 @@ struct TextureShape {
     uint32_t format = 0;  // DXGI
 };
 
-uint32_t log2_u32(uint32_t v) noexcept {
-    uint32_t r = 0;
-    while (v > 1) {
-        v >>= 1;
-        ++r;
-    }
-    return r;
+constexpr uint32_t log2_u32(uint32_t v) noexcept {
+    return v <= 1u ? 0u : static_cast<uint32_t>(31 - std::countl_zero(v));
 }
 
 WordsStatus image_words(uint64_t address, const TextureShape& t, const d3d::ViewDescriptor& v, uint32_t out[8]) {
@@ -284,144 +280,146 @@ uint64_t buffer_bytes(const hw::BufferResource& b) noexcept {
 // through a T# whose hardware format is `hw_fmt` (and default reverse lookup is `decoded_dxgi`).
 // Returns 0 when the view should inherit the texture's own format.
 uint32_t resolve_view_format(uint32_t own, uint32_t hw_fmt, uint32_t decoded_dxgi) noexcept {
-    if (own == 0) {
-        return 0;
-    }
+    switch (own) {
+    case 0:
+        return 0u;
     // Depth-stencil textures: preserve the plane-specific view format so WebGPU selects the
     // depth-only or stencil-only aspect (aspect "all" is invalid for sampling depth-stencil).
-    if (own == 44 || own == 45) {  // R24G8_TYPELESS / D24_UNORM_S8_UINT
-        if (hw_fmt == 141 || hw_fmt == 143) {
-            return 46;  // R24_UNORM_X8_TYPELESS (depth plane)
-        }
-        if (hw_fmt == 5 || hw_fmt == 142 || hw_fmt == 144) {
-            return 47;  // X24_TYPELESS_G8_UINT (stencil plane)
-        }
-        return 0;
-    }
-    if (own == 19 || own == 20) {  // R32G8X24_TYPELESS / D32_FLOAT_S8X24_UINT
-        if (hw_fmt == 22 || hw_fmt == 146) {
-            return 21;  // R32_FLOAT_X8X24_TYPELESS (depth plane)
-        }
-        if (hw_fmt == 5 || hw_fmt == 145) {
-            return 22;  // X32_TYPELESS_G8X24_UINT (stencil plane)
-        }
-        return 0;
-    }
-    if (own == 118) {  // D16_UNORM_S8_UINT (Xbox)
-        if (hw_fmt == 7) {
-            return 119;  // R16_UNORM_X8_TYPELESS (depth plane)
-        }
-        if (hw_fmt == 5) {
-            return 120;  // X16_TYPELESS_G8_UINT (stencil plane)
-        }
-        return 0;
-    }
+    case 44:  // R24G8_TYPELESS
+    case 45:  // D24_UNORM_S8_UINT
+        if (hw_fmt == 141u || hw_fmt == 143u) return 46u;  // R24_UNORM_X8_TYPELESS (depth plane)
+        if (hw_fmt == 5u || hw_fmt == 142u || hw_fmt == 144u) return 47u;  // X24_TYPELESS_G8_UINT (stencil)
+        return 0u;
+    case 19:  // R32G8X24_TYPELESS
+    case 20:  // D32_FLOAT_S8X24_UINT
+        if (hw_fmt == 22u || hw_fmt == 146u) return 21u;  // R32_FLOAT_X8X24_TYPELESS (depth plane)
+        if (hw_fmt == 5u || hw_fmt == 145u) return 22u;   // X32_TYPELESS_G8X24_UINT (stencil plane)
+        return 0u;
+    case 118:  // D16_UNORM_S8_UINT (Xbox)
+        if (hw_fmt == 7u) return 119u;  // R16_UNORM_X8_TYPELESS (depth plane)
+        if (hw_fmt == 5u) return 120u;  // X16_TYPELESS_G8_UINT (stencil plane)
+        return 0u;
     // sRGB-capable families (typeless, linear UNORM, sRGB): match by hardware format so typeless
     // textures and custom-swizzled sRGB views keep their linear vs sRGB view format.
-    struct SrgbFamily {
-        uint32_t typeless;
-        uint32_t linear;
-        uint32_t srgb;
-        uint32_t linear_hw;
-        uint32_t srgb_hw;
-    };
-    static constexpr SrgbFamily kSrgbFamilies[] = {
-        {27, 28, 29, 56, 130},    // R8G8B8A8
-        {90, 87, 91, 56, 130},    // B8G8R8A8
-        {92, 88, 93, 56, 130},    // B8G8R8X8
-        {70, 71, 72, 169, 170},   // BC1
-        {73, 74, 75, 171, 172},   // BC2
-        {76, 77, 78, 173, 174},   // BC3
-        {97, 98, 99, 181, 182},   // BC7
-    };
-    for (const SrgbFamily& fam : kSrgbFamilies) {
-        if (own == fam.typeless || own == fam.linear || own == fam.srgb) {
-            if (hw_fmt == fam.srgb_hw) {
-                return fam.srgb;
-            }
-            if (hw_fmt == fam.linear_hw) {
-                return fam.linear;
-            }
-            if (own == 27) {  // R8G8B8A8_TYPELESS viewed as integer / snorm
-                if (hw_fmt == 60) return 30;  // R8G8B8A8_UINT
-                if (hw_fmt == 57) return 31;  // R8G8B8A8_SNORM
-                if (hw_fmt == 61) return 32;  // R8G8B8A8_SINT
-            }
-            return 0;
-        }
-    }
+    case 27:  // R8G8B8A8_TYPELESS
+        if (hw_fmt == 130u) return 29u;
+        if (hw_fmt == 56u) return 28u;
+        if (hw_fmt == 60u) return 30u;  // R8G8B8A8_UINT
+        if (hw_fmt == 57u) return 31u;  // R8G8B8A8_SNORM
+        if (hw_fmt == 61u) return 32u;  // R8G8B8A8_SINT
+        return 0u;
+    case 28:  // R8G8B8A8_UNORM
+    case 29:  // R8G8B8A8_UNORM_SRGB
+        if (hw_fmt == 130u) return 29u;
+        if (hw_fmt == 56u) return 28u;
+        return 0u;
+    case 90:  // B8G8R8A8_TYPELESS
+    case 87:  // B8G8R8A8_UNORM
+    case 91:  // B8G8R8A8_UNORM_SRGB
+        if (hw_fmt == 130u) return 91u;
+        if (hw_fmt == 56u) return 87u;
+        return 0u;
+    case 92:  // B8G8R8X8_TYPELESS
+    case 88:  // B8G8R8X8_UNORM
+    case 93:  // B8G8R8X8_UNORM_SRGB
+        if (hw_fmt == 130u) return 93u;
+        if (hw_fmt == 56u) return 88u;
+        return 0u;
+    case 70:  // BC1_TYPELESS
+    case 71:  // BC1_UNORM
+    case 72:  // BC1_UNORM_SRGB
+        if (hw_fmt == 170u) return 72u;
+        if (hw_fmt == 169u) return 71u;
+        return 0u;
+    case 73:  // BC2_TYPELESS
+    case 74:  // BC2_UNORM
+    case 75:  // BC2_UNORM_SRGB
+        if (hw_fmt == 172u) return 75u;
+        if (hw_fmt == 171u) return 74u;
+        return 0u;
+    case 76:  // BC3_TYPELESS
+    case 77:  // BC3_UNORM
+    case 78:  // BC3_UNORM_SRGB
+        if (hw_fmt == 174u) return 78u;
+        if (hw_fmt == 173u) return 77u;
+        return 0u;
+    case 97:  // BC7_TYPELESS
+    case 98:  // BC7_UNORM
+    case 99:  // BC7_UNORM_SRGB
+        if (hw_fmt == 182u) return 99u;
+        if (hw_fmt == 181u) return 98u;
+        return 0u;
     // Non-sRGB typeless texture families: resolve concrete view DXGI format from hw_fmt so custom
     // swizzles (such as R8_TYPELESS viewed as R8_UNORM with 000R, which shares hw_fmt 1 and
     // swizzle {0,0,0,X} with A8_UNORM) preserve both the concrete format and component mapping.
-    switch (own) {
     case 1:  // R32G32B32A32_TYPELESS
-        if (hw_fmt == 77) return 2;   // FLOAT
-        if (hw_fmt == 75) return 3;   // UINT
-        if (hw_fmt == 76) return 4;   // SINT
+        if (hw_fmt == 77u) return 2u;   // FLOAT
+        if (hw_fmt == 75u) return 3u;   // UINT
+        if (hw_fmt == 76u) return 4u;   // SINT
         break;
     case 5:  // R32G32B32_TYPELESS
-        if (hw_fmt == 74) return 6;   // FLOAT
-        if (hw_fmt == 72) return 7;   // UINT
-        if (hw_fmt == 73) return 8;   // SINT
+        if (hw_fmt == 74u) return 6u;   // FLOAT
+        if (hw_fmt == 72u) return 7u;   // UINT
+        if (hw_fmt == 73u) return 8u;   // SINT
         break;
     case 9:  // R16G16B16A16_TYPELESS
-        if (hw_fmt == 71) return 10;  // FLOAT
-        if (hw_fmt == 65) return 11;  // UNORM
-        if (hw_fmt == 69) return 12;  // UINT
-        if (hw_fmt == 66) return 13;  // SNORM
-        if (hw_fmt == 70) return 14;  // SINT
+        if (hw_fmt == 71u) return 10u;  // FLOAT
+        if (hw_fmt == 65u) return 11u;  // UNORM
+        if (hw_fmt == 69u) return 12u;  // UINT
+        if (hw_fmt == 66u) return 13u;  // SNORM
+        if (hw_fmt == 70u) return 14u;  // SINT
         break;
     case 15:  // R32G32_TYPELESS
-        if (hw_fmt == 64) return 16;  // FLOAT
-        if (hw_fmt == 62) return 17;  // UINT
-        if (hw_fmt == 63) return 18;  // SINT
+        if (hw_fmt == 64u) return 16u;  // FLOAT
+        if (hw_fmt == 62u) return 17u;  // UINT
+        if (hw_fmt == 63u) return 18u;  // SINT
         break;
     case 23:  // R10G10B10A2_TYPELESS
-        if (hw_fmt == 50) return 24;  // UNORM
-        if (hw_fmt == 54) return 25;  // UINT
+        if (hw_fmt == 50u) return 24u;  // UNORM
+        if (hw_fmt == 54u) return 25u;  // UINT
         break;
     case 33:  // R16G16_TYPELESS
-        if (hw_fmt == 29) return 34;  // FLOAT
-        if (hw_fmt == 23) return 35;  // UNORM
-        if (hw_fmt == 27) return 36;  // UINT
-        if (hw_fmt == 24) return 37;  // SNORM
-        if (hw_fmt == 28) return 38;  // SINT
+        if (hw_fmt == 29u) return 34u;  // FLOAT
+        if (hw_fmt == 23u) return 35u;  // UNORM
+        if (hw_fmt == 27u) return 36u;  // UINT
+        if (hw_fmt == 24u) return 37u;  // SNORM
+        if (hw_fmt == 28u) return 38u;  // SINT
         break;
     case 39:  // R32_TYPELESS
-        if (hw_fmt == 22) return 41;  // FLOAT
-        if (hw_fmt == 20) return 42;  // UINT
-        if (hw_fmt == 21) return 43;  // SINT
+        if (hw_fmt == 22u) return 41u;  // FLOAT
+        if (hw_fmt == 20u) return 42u;  // UINT
+        if (hw_fmt == 21u) return 43u;  // SINT
         break;
     case 48:  // R8G8_TYPELESS
-        if (hw_fmt == 14) return 49;  // UNORM
-        if (hw_fmt == 18) return 50;  // UINT
-        if (hw_fmt == 15) return 51;  // SNORM
-        if (hw_fmt == 19) return 52;  // SINT
+        if (hw_fmt == 14u) return 49u;  // UNORM
+        if (hw_fmt == 18u) return 50u;  // UINT
+        if (hw_fmt == 15u) return 51u;  // SNORM
+        if (hw_fmt == 19u) return 52u;  // SINT
         break;
     case 53:  // R16_TYPELESS
-        if (hw_fmt == 13) return 54;  // FLOAT
-        if (hw_fmt == 7)  return 56;  // UNORM
-        if (hw_fmt == 11) return 57;  // UINT
-        if (hw_fmt == 8)  return 58;  // SNORM
-        if (hw_fmt == 12) return 59;  // SINT
+        if (hw_fmt == 13u) return 54u;  // FLOAT
+        if (hw_fmt == 7u)  return 56u;  // UNORM
+        if (hw_fmt == 11u) return 57u;  // UINT
+        if (hw_fmt == 8u)  return 58u;  // SNORM
+        if (hw_fmt == 12u) return 59u;  // SINT
         break;
     case 60:  // R8_TYPELESS (never A8_UNORM in D3D12)
-        if (hw_fmt == 1) return 61;   // R8_UNORM
-        if (hw_fmt == 5) return 62;   // R8_UINT
-        if (hw_fmt == 2) return 63;   // R8_SNORM
-        if (hw_fmt == 6) return 64;   // R8_SINT
+        if (hw_fmt == 1u) return 61u;   // R8_UNORM
+        if (hw_fmt == 5u) return 62u;   // R8_UINT
+        if (hw_fmt == 2u) return 63u;   // R8_SNORM
+        if (hw_fmt == 6u) return 64u;   // R8_SINT
         break;
     case 79:  // BC4_TYPELESS
-        if (hw_fmt == 175) return 80; // UNORM
-        if (hw_fmt == 176) return 81; // SNORM
+        if (hw_fmt == 175u) return 80u;  // UNORM
+        if (hw_fmt == 176u) return 81u;  // SNORM
         break;
     case 82:  // BC5_TYPELESS
-        if (hw_fmt == 177) return 83; // UNORM
-        if (hw_fmt == 178) return 84; // SNORM
+        if (hw_fmt == 177u) return 83u;  // UNORM
+        if (hw_fmt == 178u) return 84u;  // SNORM
         break;
     case 94:  // BC6H_TYPELESS
-        if (hw_fmt == 179) return 95; // UF16
-        if (hw_fmt == 180) return 96; // SF16
+        if (hw_fmt == 179u) return 95u;  // UF16
+        if (hw_fmt == 180u) return 96u;  // SF16
         break;
     default:
         break;
@@ -508,15 +506,19 @@ DecodeStatus decode_view_words(const StateBridgeDevice& device, const uint32_t w
     out->format = resolve_view_format(own, img.format, dxgi);
     out->dimension = static_cast<uint8_t>(view_dimension(img));
     if (out->kind == d3d::DescriptorKind::Srv) {
-        hw::HardwareFormat f;
         uint32_t mapping = d3d::kDefaultShader4ComponentMapping;
         const uint32_t effective_dxgi = out->format != 0 ? out->format : (own != 0 ? own : dxgi);
-        if (hw::hardware_format(effective_dxgi, &f) && f.format == img.format) {
-            if (f.swizzle != img.dst_sel) {
+        // When dxgi_format() matched the canonical swizzle and effective_dxgi == dxgi,
+        // the component mapping is guaranteed to be identity (kDefaultShader4ComponentMapping).
+        if (!exact || effective_dxgi != dxgi) {
+            hw::HardwareFormat f;
+            if (hw::hardware_format(effective_dxgi, &f) && f.format == img.format) {
+                if (f.swizzle != img.dst_sel) {
+                    hw::component_mapping_from(f.swizzle, img.dst_sel, &mapping);
+                }
+            } else if (hw::hardware_format(dxgi, &f) && f.format == img.format && f.swizzle != img.dst_sel) {
                 hw::component_mapping_from(f.swizzle, img.dst_sel, &mapping);
             }
-        } else if (hw::hardware_format(dxgi, &f) && f.format == img.format && f.swizzle != img.dst_sel) {
-            hw::component_mapping_from(f.swizzle, img.dst_sel, &mapping);
         }
         out->component_mapping = mapping;
         out->min_lod_clamp = hw::u4_8_to_lod(img.min_lod);
@@ -535,7 +537,7 @@ DecodeStatus decode_view_words(const StateBridgeDevice& device, const uint32_t w
 }
 
 DecodeStatus decode_sampler_words(const uint32_t w[4], d3d::SamplerDesc* out) {
-    if (w[0] == 0 && w[1] == 0 && w[2] == 0 && w[3] == 0) {
+    if ((w[0] | w[1] | w[2] | w[3]) == 0u) {
         return DecodeStatus::Zero;
     }
     if (!hw::plausible_sampler(w)) {

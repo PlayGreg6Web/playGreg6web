@@ -65,6 +65,9 @@ BROWSER_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 _SEMVER_VERSION_RE = re.compile(r"\b(\d+\.\d+(?:\.\d+){1,2})\b")
 _QUAD_VERSION_DIR_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+_PAREN_PATH_RE = re.compile(r"\(\s*<path>\s*\)")
+_VM_STAT_LINE_RE = re.compile(r"^([^:]+):\s+(\d+)\.$")
+_WGPK_TOC_CHUNK_ENTRIES = 4096
 
 TOOLCHAIN_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("python", ("python", "python3")),
@@ -196,6 +199,93 @@ def _collect_host_paths(extra_paths: Sequence[Path | str] = ()) -> list[str]:
     return sorted(normalized, key=len, reverse=True)
 
 
+_HOST_PATH_CACHE_KEY: tuple[str, ...] | None = None
+_HOST_PATH_CACHE_RE: re.Pattern[str] | None = None
+_USER_CACHE_KEY: tuple[str, ...] | None = None
+_USER_CACHE_RE: re.Pattern[str] | None = None
+
+
+def _compile_host_path_pattern(extra_paths: Sequence[Path | str] = ()) -> re.Pattern[str] | None:
+    """Compile a single combined alternation regex for all host path prefixes."""
+    global _HOST_PATH_CACHE_KEY, _HOST_PATH_CACHE_RE
+    if not extra_paths:
+        env_key = (
+            os.environ.get("HOME", ""),
+            os.environ.get("USERPROFILE", ""),
+            os.environ.get("LOCALAPPDATA", ""),
+            os.environ.get("APPDATA", ""),
+            os.environ.get("TEMP", ""),
+            os.environ.get("TMP", ""),
+        )
+        if env_key == _HOST_PATH_CACHE_KEY:
+            return _HOST_PATH_CACHE_RE
+    else:
+        env_key = None
+
+    host_paths = _collect_host_paths(extra_paths)
+    if host_paths:
+        alt = "|".join(re.escape(p) for p in host_paths)
+        compiled: re.Pattern[str] | None = re.compile(
+            rf"(?:{alt})(?:[\\/][^\s\"'<>|,;()\[\]]*)*",
+            flags=re.IGNORECASE if sys.platform == "win32" else 0,
+        )
+    else:
+        compiled = None
+
+    if env_key is not None:
+        _HOST_PATH_CACHE_KEY = env_key
+        _HOST_PATH_CACHE_RE = compiled
+    return compiled
+
+
+def _compile_username_pattern(extra_usernames: Sequence[str] = ()) -> re.Pattern[str] | None:
+    """Compile a single combined alternation regex for active OS usernames + extras."""
+    global _USER_CACHE_KEY, _USER_CACHE_RE
+    usernames = _current_usernames()
+    for extra in extra_usernames:
+        cleaned = extra.strip()
+        if len(cleaned) >= 3 and cleaned not in usernames:
+            usernames.append(cleaned)
+    ordered = tuple(sorted(usernames, key=len, reverse=True))
+    if ordered == _USER_CACHE_KEY:
+        return _USER_CACHE_RE
+    if ordered:
+        alt = "|".join(re.escape(u) for u in ordered)
+        compiled: re.Pattern[str] | None = re.compile(
+            rf"(?<![A-Za-z0-9_])(?:{alt})(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+    else:
+        compiled = None
+    _USER_CACHE_KEY = ordered
+    _USER_CACHE_RE = compiled
+    return compiled
+
+
+def _sanitize_text_compiled(
+    raw: str,
+    host_path_re: re.Pattern[str] | None,
+    user_re: re.Pattern[str] | None,
+    *,
+    redact_usernames: bool = True,
+) -> str:
+    if not raw:
+        return raw
+    sanitized = raw
+    if "/" in sanitized or "\\" in sanitized:
+        if host_path_re is not None:
+            sanitized = host_path_re.sub("<path>", sanitized)
+        sanitized = _FILE_URI_RE.sub("<path>", sanitized)
+        sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
+        sanitized = _FORWARD_UNC_RE.sub("<path>", sanitized)
+        sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
+        sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
+        sanitized = _TILDE_PATH_RE.sub("<path>", sanitized)
+    if redact_usernames and user_re is not None:
+        sanitized = user_re.sub("<user>", sanitized)
+    return sanitized
+
+
 def sanitize_text(
     raw: str,
     *,
@@ -206,39 +296,14 @@ def sanitize_text(
     """Strip host filesystem paths (Windows, UNC, POSIX, file://, ~/) and usernames from a string."""
     if not raw:
         return raw
-
-    sanitized = raw
-    for host_path in _collect_host_paths(extra_paths):
-        # Match the host path and any immediately following path suffix segments.
-        escaped = re.escape(host_path)
-        sanitized = re.sub(
-            rf"{escaped}(?:[\\/][^\s\"'<>|,;()\[\]]*)*",
-            "<path>",
-            sanitized,
-            flags=re.IGNORECASE if sys.platform == "win32" else 0,
-        )
-
-    sanitized = _FILE_URI_RE.sub("<path>", sanitized)
-    sanitized = _UNC_PATH_RE.sub("<path>", sanitized)
-    sanitized = _FORWARD_UNC_RE.sub("<path>", sanitized)
-    sanitized = _WINDOWS_PATH_RE.sub("<path>", sanitized)
-    sanitized = _POSIX_PATH_RE.sub("<path>", sanitized)
-    sanitized = _TILDE_PATH_RE.sub("<path>", sanitized)
-
-    if redact_usernames:
-        usernames = _current_usernames()
-        for extra in extra_usernames:
-            cleaned = extra.strip()
-            if len(cleaned) >= 3 and cleaned not in usernames:
-                usernames.append(cleaned)
-        for username in sorted(usernames, key=len, reverse=True):
-            pattern = re.compile(
-                rf"(?<![A-Za-z0-9_]){re.escape(username)}(?![A-Za-z0-9_])",
-                re.IGNORECASE,
-            )
-            sanitized = pattern.sub("<user>", sanitized)
-
-    return sanitized
+    host_path_re = _compile_host_path_pattern(extra_paths) if ("/" in raw or "\\" in raw) else None
+    user_re = _compile_username_pattern(extra_usernames) if redact_usernames else None
+    return _sanitize_text_compiled(
+        raw,
+        host_path_re,
+        user_re,
+        redact_usernames=redact_usernames,
+    )
 
 
 def sanitize_json_value(
@@ -248,51 +313,28 @@ def sanitize_json_value(
     extra_usernames: Sequence[str] = (),
 ) -> Any:
     """Recursively sanitize any JSON-serializable structure so it never leaks paths or usernames."""
-    if isinstance(value, str):
-        return sanitize_text(
-            value,
-            extra_paths=extra_paths,
-            extra_usernames=extra_usernames,
-            redact_usernames=True,
-        )
-    if isinstance(value, dict):
-        sanitized_dict: dict[Any, Any] = {}
-        for k, v in value.items():
-            clean_key = (
-                sanitize_text(
-                    k,
-                    extra_paths=extra_paths,
-                    extra_usernames=extra_usernames,
-                    redact_usernames=False,
-                )
-                if isinstance(k, str)
-                else k
-            )
-            sanitized_dict[clean_key] = sanitize_json_value(
-                v,
-                extra_paths=extra_paths,
-                extra_usernames=extra_usernames,
-            )
-        return sanitized_dict
-    if isinstance(value, list):
-        return [
-            sanitize_json_value(
-                item,
-                extra_paths=extra_paths,
-                extra_usernames=extra_usernames,
-            )
-            for item in value
-        ]
-    if isinstance(value, tuple):
-        return tuple(
-            sanitize_json_value(
-                item,
-                extra_paths=extra_paths,
-                extra_usernames=extra_usernames,
-            )
-            for item in value
-        )
-    return value
+    host_path_re = _compile_host_path_pattern(extra_paths)
+    user_re = _compile_username_pattern(extra_usernames)
+
+    def _walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return _sanitize_text_compiled(node, host_path_re, user_re, redact_usernames=True)
+        if isinstance(node, dict):
+            return {
+                (
+                    _sanitize_text_compiled(k, host_path_re, user_re, redact_usernames=False)
+                    if isinstance(k, str)
+                    else k
+                ): _walk(v)
+                for k, v in node.items()
+            }
+        if isinstance(node, list):
+            return [_walk(item) for item in node]
+        if isinstance(node, tuple):
+            return tuple(_walk(item) for item in node)
+        return node
+
+    return _walk(value)
 
 
 def sanitize_report(
@@ -452,9 +494,9 @@ def _inspect_game_dir_summary(game_path: Path | None) -> dict[str, Any]:
     if game_path is None or not game_path.is_dir():
         return summary
 
-    def _record_file(path: Path) -> None:
+    def _record_name(name: str) -> None:
         summary["fileCount"] += 1
-        lower = path.name.lower()
+        lower = name.lower()
         if lower == "microsoftgame.config":
             summary["hasMicrosoftGameConfig"] = True
         elif lower.endswith(".rpf"):
@@ -464,20 +506,22 @@ def _inspect_game_dir_summary(game_path: Path | None) -> dict[str, Any]:
         elif lower.endswith((".xvc", ".xvd")):
             summary["xvcXvdCount"] += 1
 
-    # Shallow scan (root + 1 level) so multi-hundred-GB game folders stay instant.
+    # Shallow scan (root + 1 level) using os.scandir to avoid extra stat() syscalls.
     try:
-        entries = list(game_path.iterdir())
+        with os.scandir(game_path) as it:
+            entries = list(it)
     except OSError:
         return summary
 
     for entry in entries:
         try:
             if entry.is_file():
-                _record_file(entry)
+                _record_name(entry.name)
             elif entry.is_dir():
-                for sub in entry.iterdir():
-                    if sub.is_file():
-                        _record_file(sub)
+                with os.scandir(entry.path) as sub_it:
+                    for sub in sub_it:
+                        if sub.is_file():
+                            _record_name(sub.name)
         except OSError:
             continue
 
@@ -487,9 +531,11 @@ def _inspect_game_dir_summary(game_path: Path | None) -> dict[str, Any]:
 def check_local_env(
     repo_root: Path,
     env: Mapping[str, str] | None = None,
+    *,
+    _resolved_env: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check `.env` and `GTA6_*` env vars, returning sanitized booleans and counts only."""
-    resolved = _resolve_env_paths(repo_root, env=env)
+    resolved = _resolved_env if _resolved_env is not None else _resolve_env_paths(repo_root, env=env)
     game_path: Path | None = resolved["game_path"]
     data_path: Path = resolved["data_path"]
     work_path: Path = resolved["work_path"]
@@ -736,7 +782,7 @@ def _probe_system_memory_bytes() -> tuple[int, int] | None:
             page_size = os.sysconf("SC_PAGE_SIZE")
             pages: dict[str, int] = {}
             for line in vm_proc.stdout.splitlines():
-                m = re.match(r"^([^:]+):\s+(\d+)\.$", line.strip())
+                m = _VM_STAT_LINE_RE.match(line.strip())
                 if m:
                     pages[m.group(1).strip().lower()] = int(m.group(2))
             avail_pages = (
@@ -816,7 +862,7 @@ def _sanitize_browser_version(raw: str | None) -> str | None:
     match = _SEMVER_VERSION_RE.search(cleaned)
     if match:
         return match.group(1)
-    stripped = re.sub(r"\(\s*<path>\s*\)", "", cleaned)
+    stripped = _PAREN_PATH_RE.sub("", cleaned)
     stripped = stripped.replace("<path>", "").replace("<user>", "")
     stripped = " ".join(stripped.split()).strip(" -:,()")
     return stripped or None
@@ -1043,22 +1089,41 @@ def inspect_wgpk_header(path: Path) -> dict[str, Any]:
                 return result
 
             if entry_count > 0:
-                table_bytes = fh.read(table_bytes_len)
-                if len(table_bytes) < table_bytes_len:
-                    result["errors"] = ["pack truncated (entry table exceeds file size)"]
-                    return result
-
-                for _hash_u64, stage_u8, _reserved, offset_u32, length_u32 in WGPK_ENTRY_STRUCT.iter_unpack(
-                    table_bytes
-                ):
-                    stage_name = WGPK_STAGE_MAP.get(stage_u8)
-                    if stage_name is None:
-                        _add_error("invalid WGPK entry stage")
-                    else:
-                        stage_counts[stage_name] += 1
-                    end_offset = offset_u32 + length_u32
-                    if end_offset > size_bytes or (length_u32 > 0 and offset_u32 < min_required):
-                        _add_error("WGPK entry payload out of bounds")
+                has_invalid_stage = False
+                has_oob_payload = False
+                stage_get = WGPK_STAGE_MAP.get
+                iter_unpack = WGPK_ENTRY_STRUCT.iter_unpack
+                chunk_entries = min(entry_count, _WGPK_TOC_CHUNK_ENTRIES)
+                buf = bytearray(chunk_entries * WGPK_ENTRY_BYTES)
+                buf_view = memoryview(buf)
+                remaining = entry_count
+                while remaining > 0:
+                    batch = min(chunk_entries, remaining)
+                    want_bytes = batch * WGPK_ENTRY_BYTES
+                    target = buf_view[:want_bytes]
+                    filled = 0
+                    while filled < want_bytes:
+                        n = fh.readinto(target[filled:])
+                        if not n:
+                            break
+                        filled += n
+                    if filled < want_bytes:
+                        result["errors"] = ["pack truncated (entry table exceeds file size)"]
+                        return result
+                    for _hash_u64, stage_u8, _reserved, offset_u32, length_u32 in iter_unpack(target):
+                        stage_name = stage_get(stage_u8)
+                        if stage_name is None:
+                            has_invalid_stage = True
+                        else:
+                            stage_counts[stage_name] += 1
+                        end_offset = offset_u32 + length_u32
+                        if end_offset > size_bytes or (length_u32 > 0 and offset_u32 < min_required):
+                            has_oob_payload = True
+                    remaining -= batch
+                if has_invalid_stage:
+                    _add_error("invalid WGPK entry stage")
+                if has_oob_payload:
+                    _add_error("WGPK entry payload out of bounds")
     except OSError:
         result["errors"] = ["unreadable file"]
         return result
@@ -1074,6 +1139,7 @@ def check_splash_wgpk_sync(
     data_dir: Path | None = None,
     work_dir: Path | None = None,
     shaders_dir: Path | str | None = None,
+    _sidecar_cache: dict[Path, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Validate `splash.wgsl.pack` WGPK v1 header and `.reflect.json` sidecar sync."""
     resolved_data = data_dir if data_dir is not None else (repo_root / "local-data")
@@ -1162,7 +1228,7 @@ def check_splash_wgpk_sync(
         _add_warning(f"{SPLASH_PACK_NAME}.reflect.json sidecar is missing")
     else:
         assert sidecar_path is not None
-        sidecar_info = _inspect_reflect_sidecar(sidecar_path)
+        sidecar_info = _inspect_reflect_sidecar_cached(sidecar_path, _sidecar_cache)
         sidecar_valid = bool(sidecar_info["valid"])
         sidecar_stage_count = int(sidecar_info["stageCount"])
         if not sidecar_valid:
@@ -1274,7 +1340,8 @@ def _check_data_manifest(path: Path) -> dict[str, Any]:
         return result
 
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
     except json.JSONDecodeError:
         result["error"] = "invalid JSON"
         return result
@@ -1336,7 +1403,8 @@ def _check_bootset(path: Path) -> dict[str, Any]:
         return result
 
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8"))
+        with path.open("r", encoding="utf-8") as fh:
+            parsed = json.load(fh)
     except json.JSONDecodeError:
         result["error"] = "invalid JSON"
         return result
@@ -1407,10 +1475,29 @@ def _find_adjacent_sidecar(pack_path: Path) -> Path | None:
     return None
 
 
+def _inspect_reflect_sidecar_cached(
+    path: Path,
+    cache: dict[Path, dict[str, Any]] | None,
+) -> dict[str, Any]:
+    if cache is None:
+        return _inspect_reflect_sidecar(path)
+    try:
+        key = path.resolve()
+    except OSError:
+        key = path
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    info = _inspect_reflect_sidecar(path)
+    cache[key] = info
+    return info
+
+
 def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
     """Validate one `.reflect.json` sidecar and return strictly sanitized counts/errors."""
     stage_counts: dict[str, int] = {"vertex": 0, "fragment": 0, "compute": 0}
     errors: list[str] = []
+    errors_seen: set[str] = set()
     stage_count = 0
     binding_count = 0
     inline_sampler_count = 0
@@ -1418,7 +1505,8 @@ def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
     invalid_inline_sampler_count = 0
 
     def _add_error(msg: str) -> None:
-        if msg not in errors:
+        if msg not in errors_seen:
+            errors_seen.add(msg)
             errors.append(msg)
 
     try:
@@ -1448,7 +1536,8 @@ def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
         }
 
     try:
-        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        with path.open("r", encoding="utf-8-sig") as fh:
+            parsed = json.load(fh)
     except json.JSONDecodeError:
         return {
             "valid": False,
@@ -1506,19 +1595,20 @@ def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
             "errors": errors,
         }
 
+    alias_get = REFLECT_STAGE_ALIASES.get
     for stage_key, stage_entry in stages.items():
-        if not isinstance(stage_key, str) or not stage_key.strip() or not isinstance(stage_entry, dict):
+        if type(stage_key) is not str or not stage_key.strip() or type(stage_entry) is not dict:
             _add_error("invalid stage entry")
             continue
 
         raw_stage = stage_entry.get("stage")
-        normalized_stage = REFLECT_STAGE_ALIASES.get(raw_stage) if isinstance(raw_stage, str) else None
+        normalized_stage = alias_get(raw_stage) if type(raw_stage) is str else None
         if normalized_stage is None:
             _add_error("invalid stage kind")
             continue
 
         bindings = stage_entry.get("bindings")
-        if not isinstance(bindings, list):
+        if type(bindings) is not list:
             _add_error("invalid bindings list")
             continue
 
@@ -1527,12 +1617,12 @@ def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
         stage_has_inline_sampler = False
 
         for binding in bindings:
-            if not isinstance(binding, dict):
+            if type(binding) is not dict:
                 _add_error("invalid binding entry")
                 continue
             binding_count += 1
             source = binding.get("source")
-            if isinstance(source, dict):
+            if type(source) is dict and "inline_sampler" in source:
                 sampler_state = _inline_sampler_ok(source)
                 if sampler_state is True:
                     inline_sampler_count += 1
@@ -1559,6 +1649,8 @@ def _inspect_reflect_sidecar(path: Path) -> dict[str, Any]:
 def _inspect_shader_packs_and_sidecars(
     web_root: Path,
     data_dir: Path,
+    *,
+    _sidecar_cache: dict[Path, dict[str, Any]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     candidate_dirs = _shader_candidate_dirs(web_root, data_dir)
     pack_paths: list[Path] = []
@@ -1621,7 +1713,7 @@ def _inspect_shader_packs_and_sidecars(
     errors: list[str] = []
 
     for sidecar_path in sidecar_paths:
-        info = _inspect_reflect_sidecar(sidecar_path)
+        info = _inspect_reflect_sidecar_cached(sidecar_path, _sidecar_cache)
         if info["valid"]:
             valid_count += 1
         else:
@@ -1667,12 +1759,21 @@ def _count_shader_packs(web_root: Path, data_dir: Path) -> dict[str, Any]:
     return shader_packs
 
 
-def check_artifacts(repo_root: Path, data_dir: Path | None = None) -> dict[str, Any]:
+def check_artifacts(
+    repo_root: Path,
+    data_dir: Path | None = None,
+    *,
+    _sidecar_cache: dict[Path, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Check presence, non-empty status, and validity of build/runtime/asset artifacts."""
     web_root = repo_root / "web"
     resolved_data_dir = data_dir if data_dir is not None else (repo_root / "local-data")
     dist_dir = web_root / "dist"
-    shader_packs, shader_sidecars = _inspect_shader_packs_and_sidecars(web_root, resolved_data_dir)
+    shader_packs, shader_sidecars = _inspect_shader_packs_and_sidecars(
+        web_root,
+        resolved_data_dir,
+        _sidecar_cache=_sidecar_cache,
+    )
 
     return {
         "runtimeJs": _check_binary_artifact(dist_dir / "runtime.js", check_wasm_magic=False),
@@ -1970,7 +2071,7 @@ def run_preflight(
     work_dir: Path = resolved_env["work_path"]
 
     toolchains = check_toolchains(which_fn=which_fn, version_fn=version_fn)
-    local_env = check_local_env(root, env=env)
+    local_env = check_local_env(root, env=env, _resolved_env=resolved_env)
     disk_space = check_disk_space(
         root,
         work_dir=work_dir,
@@ -1989,12 +2090,14 @@ def run_preflight(
         version_fn=eff_browser_version,
         candidate_paths_fn=browser_candidate_paths_fn,
     )
-    artifacts = check_artifacts(root, data_dir=data_dir)
+    sidecar_cache: dict[Path, dict[str, Any]] = {}
+    artifacts = check_artifacts(root, data_dir=data_dir, _sidecar_cache=sidecar_cache)
     splash_pack = check_splash_wgpk_sync(
         root,
         data_dir=data_dir,
         work_dir=work_dir,
         shaders_dir=shaders_dir,
+        _sidecar_cache=sidecar_cache,
     )
 
     fast_boot_warnings: list[str] = []

@@ -1803,6 +1803,96 @@ void test_capture_stack_back_trace() {
     }
 }
 
+void test_text_fastpaths_exhaustive() {
+    // 1. Exhaustive GetStringTypeW across all 128 ASCII code points (CT_CTYPE1, CT_CTYPE2, CT_CTYPE3).
+    char16_t ascii[128];
+    for (int i = 0; i < 128; ++i) {
+        ascii[i] = static_cast<char16_t>(i);
+    }
+    uint16_t c1[128]{}, c2[128]{}, c3[128]{};
+    CHECK(pg6_win32_get_string_type_w(win32::CT_CTYPE1, ascii, 128, c1) == 1);
+    CHECK(pg6_win32_get_string_type_w(win32::CT_CTYPE2, ascii, 128, c2) == 1);
+    CHECK(pg6_win32_get_string_type_w(win32::CT_CTYPE3, ascii, 128, c3) == 1);
+
+    for (int i = 0; i < 128; ++i) {
+        uint16_t exp1 = 0x200;  // C1_DEFINED
+        if (i <= 0x1F || i == 0x7F) {
+            exp1 |= 0x020;  // C1_CNTRL
+        }
+        if (i == ' ' || (i >= '\t' && i <= '\r')) {
+            exp1 |= 0x008;  // C1_SPACE
+        }
+        if (i == ' ' || i == '\t') {
+            exp1 |= 0x040;  // C1_BLANK
+        }
+        if (i >= '0' && i <= '9') {
+            exp1 |= 0x004 | 0x080;  // C1_DIGIT | C1_XDIGIT
+        } else if (i >= 'A' && i <= 'Z') {
+            exp1 |= 0x001 | 0x100;  // C1_UPPER | C1_ALPHA
+            if (i <= 'F') {
+                exp1 |= 0x080;
+            }
+        } else if (i >= 'a' && i <= 'z') {
+            exp1 |= 0x002 | 0x100;  // C1_LOWER | C1_ALPHA
+            if (i <= 'f') {
+                exp1 |= 0x080;
+            }
+        } else if (i > ' ' && i < 0x7F) {
+            exp1 |= 0x010;  // C1_PUNCT
+        }
+        CHECK(c1[i] == exp1);
+
+        // C2: digits -> 3 (EUROPENUMBER), letters -> 1 (LEFTTORIGHT), space -> 10 (WHITESPACE), etc.
+        if (i >= '0' && i <= '9') {
+            CHECK(c2[i] == 3);
+        } else if ((i >= 'A' && i <= 'Z') || (i >= 'a' && i <= 'z')) {
+            CHECK(c2[i] == 1);
+        } else if (i == ' ') {
+            CHECK(c2[i] == 10);
+        }
+
+        // C3: ASCII printable letters/digits are 0x8000 (C3_ALPHA for letters), check C3_ALPHA bit.
+        if ((i >= 'A' && i <= 'Z') || (i >= 'a' && i <= 'z')) {
+            CHECK((c3[i] & 0x8000u) != 0);
+        }
+    }
+
+    // 2. LCMapStringEx(LCMAP_SORTKEY): zero-alloc direct write vs overlapping dest/src buffer.
+    const std::u16string samples[] = {
+        u"AlphaBeta123",
+        u"\u00C4pfel & \u00E9cole",
+        u"Z",
+    };
+    for (const auto& s : samples) {
+        for (uint32_t extra : {0u, win32::NORM_IGNORECASE}) {
+            const auto ref = sort_key(s, extra);
+            const size_t units = std::max<size_t>(s.size() + 1, (ref.size() + 1) / 2);
+            // Overlapping in-place: dest == src.
+            std::vector<char16_t> buf(units + 4, u'\x5555');
+            std::memcpy(buf.data(), s.data(), s.size() * sizeof(char16_t));
+            const int32_t wrote = pg6_win32_lc_map_string_ex(
+                u"en-US", win32::LCMAP_SORTKEY | extra, buf.data(), static_cast<int32_t>(s.size()),
+                buf.data(), static_cast<int32_t>(buf.size()), nullptr, nullptr, 0);
+            CHECK(wrote == static_cast<int32_t>(ref.size()));
+            CHECK(std::memcmp(buf.data(), ref.data(), ref.size()) == 0);
+
+            // Overlapping shifted: dest == src + 1.
+            std::fill(buf.begin(), buf.end(), u'\x5555');
+            std::memcpy(buf.data(), s.data(), s.size() * sizeof(char16_t));
+            const int32_t wrote2 = pg6_win32_lc_map_string_ex(
+                u"en-US", win32::LCMAP_SORTKEY | extra, buf.data(), static_cast<int32_t>(s.size()),
+                buf.data() + 1, static_cast<int32_t>(buf.size() - 1), nullptr, nullptr, 0);
+            CHECK(wrote2 == static_cast<int32_t>(ref.size()));
+            CHECK(std::memcmp(buf.data() + 1, ref.data(), ref.size()) == 0);
+        }
+    }
+
+    // 3. GetLocaleInfoEx zero-alloc edge cases (including >85 char invalid locale name).
+    const std::u16string huge_locale(120, u'a');
+    CHECK(pg6_win32_get_locale_info_ex(huge_locale.c_str(), win32::LOCALE_SNAME, nullptr, 0) == 0);
+    CHECK(last_error() == win32::ERROR_INVALID_PARAMETER);
+}
+
 }  // namespace
 
 #define RUN(fn)                                \
@@ -1837,6 +1927,7 @@ int main() {
     RUN(test_thread_pool_guest);
     RUN(test_thread_pool_close_races_last_callback);
     RUN(test_capture_stack_back_trace);
+    RUN(test_text_fastpaths_exhaustive);
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

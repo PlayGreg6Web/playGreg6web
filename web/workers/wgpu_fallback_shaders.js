@@ -39,6 +39,40 @@
 
   const MAX_SPECIALIZED_FALLBACK_PIPELINES = 512;
   const MAX_SPECIALIZED_FALLBACK_BIND_GROUPS = 2048;
+  const MAX_SPECIALIZED_FALLBACK_SHADER_MODULES = 128;
+  const MAX_VAR_REF_RE_CACHE = 256;
+  const MAX_INLINE_RT_PRELUDE_CACHE_ENTRIES = 128;
+  const MAX_INLINE_RT_PRELUDE_CACHE_CHARS = 4 * 1024 * 1024;
+  const EMPTY_OBJ = Object.freeze({});
+  const HASH_HEX_RE = /^[0-9a-fA-F]{1,16}$/;
+  const IDENT_CHAR_RE = /[A-Za-z0-9_]/;
+  const REASON_SEP_RE = /[\s-]+/g;
+  const COMPACT_WGSL_FN_RE = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/g;
+  const WGSL_ENTRY_VERTEX_RE = /@vertex\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const WGSL_ENTRY_FRAGMENT_RE = /@fragment\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const WGSL_ENTRY_COMPUTE_RE = /@compute\b[\s\S]*?\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const WGSL_ENTRY_FALLBACK_RE = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/;
+  const FALLBACK_UTF8_ENCODER = typeof TextEncoder === 'function' ? new TextEncoder() : null;
+  const _varRefReCache = new Map();
+  const _bgInspectScratch = { hasCbv: false, hasTexture: false, hasSampler: false };
+
+  function getCachedVarRefRe(varName) {
+    let re = _varRefReCache.get(varName);
+    if (re !== undefined) {
+      if (_varRefReCache.size >= MAX_VAR_REF_RE_CACHE) {
+        _varRefReCache.delete(varName);
+        _varRefReCache.set(varName, re);
+      }
+      return re;
+    }
+    re = new RegExp(`(?:^|[^A-Za-z0-9_.])${varName}(?![A-Za-z0-9_])`);
+    if (_varRefReCache.size >= MAX_VAR_REF_RE_CACHE) {
+      const oldestKey = _varRefReCache.keys().next().value;
+      _varRefReCache.delete(oldestKey);
+    }
+    _varRefReCache.set(varName, re);
+    return re;
+  }
 
   const FALLBACK_PROFILE = Object.freeze({
     DEFAULT: 'default',
@@ -87,6 +121,18 @@
     ]),
   });
 
+  const FALLBACK_VERTEX_BUFFERS_EMPTY = Object.freeze([]);
+  const FALLBACK_VERTEX_BUFFERS_24B = Object.freeze([FALLBACK_VERTEX_LAYOUT_24B]);
+  const FALLBACK_VERTEX_BUFFERS_SPLASH_RECT_24B = Object.freeze([
+    FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B,
+  ]);
+  const FALLBACK_SYNTH_SAMPLER_BINDING_1 = Object.freeze([
+    Object.freeze({ binding: 1, sampler: Object.freeze({ type: 'filtering' }) }),
+  ]);
+  const FALLBACK_SYNTH_SAMPLER_BINDING_2 = Object.freeze([
+    Object.freeze({ binding: 2, sampler: Object.freeze({ type: 'filtering' }) }),
+  ]);
+
   const COMPACT_WGSL_THRESHOLD_CHARS = 2048;
   const COMPACT_WGSL_GROUP0_VAR_RE =
     /(?:@group\s*\(\s*0[ui]?\s*\)\s*@binding\s*\(\s*\d+[ui]?\s*\)|@binding\s*\(\s*\d+[ui]?\s*\)\s*@group\s*\(\s*0[ui]?\s*\))\s*var(?:\s*<\s*[^>]+\s*>)?\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^;]+;/g;
@@ -130,7 +176,7 @@
       const trimmed = hash.trim();
       const rawHex =
         trimmed.startsWith('0x') || trimmed.startsWith('0X') ? trimmed.slice(2) : trimmed;
-      if (/^[0-9a-fA-F]{1,16}$/.test(rawHex)) {
+      if (HASH_HEX_RE.test(rawHex)) {
         return BigInt(`0x${rawHex}`);
       }
     }
@@ -214,11 +260,11 @@
     }
     const cleaned = stripWgslCommentsCompact(wgslSource);
     const cleanedLen = cleaned.length;
-    const fnRe = /\bfn\s+[A-Za-z_][A-Za-z0-9_]*\s*\(/g;
+    COMPACT_WGSL_FN_RE.lastIndex = 0;
     const bodyChunks = [];
     let hasFunction = false;
     let match;
-    while ((match = fnRe.exec(cleaned)) !== null) {
+    while ((match = COMPACT_WGSL_FN_RE.exec(cleaned)) !== null) {
       let i = match.index + match[0].length;
       let parenDepth = 1;
       while (i < cleanedLen && parenDepth > 0) {
@@ -243,7 +289,7 @@
         i += 1;
       }
       bodyChunks.push(cleaned.slice(bodyStart, Math.max(bodyStart, i - 1)));
-      fnRe.lastIndex = i;
+      COMPACT_WGSL_FN_RE.lastIndex = i;
     }
     const bodies = bodyChunks.length > 0 ? bodyChunks.join('\n') : '';
 
@@ -268,8 +314,7 @@
       while ((match = COMPACT_WGSL_GROUP0_VAR_RE.exec(cleaned)) !== null) {
         const varName = match[1];
         if (hasFunction) {
-          const refRe = new RegExp(`(?:^|[^A-Za-z0-9_.])${varName}(?![A-Za-z0-9_])`);
-          if (!refRe.test(bodies)) {
+          if (!getCachedVarRefRe(varName).test(bodies)) {
             continue;
           }
         }
@@ -285,12 +330,12 @@
         // Preserve the original fast path when bindings occur near the start.
         const prefix = bodies.slice(0, 4096);
         for (const name of names) {
-          const ref = new RegExp(`(?:^|[^A-Za-z0-9_.])${name}(?![A-Za-z0-9_])`).exec(prefix);
+          const ref = getCachedVarRefRe(name).exec(prefix);
           if (
             ref &&
             (ref.index + ref[0].length < prefix.length ||
               prefix.length === bodies.length ||
-              !/[A-Za-z0-9_]/.test(bodies[prefix.length]))
+              !IDENT_CHAR_RE.test(bodies[prefix.length]))
           ) {
             foundNames.add(name);
           }
@@ -311,7 +356,7 @@
         if (
           useBatch
             ? !foundNames.has(varName)
-            : !new RegExp(`(?:^|[^A-Za-z0-9_.])${varName}(?![A-Za-z0-9_])`).test(bodies)
+            : !getCachedVarRefRe(varName).test(bodies)
         ) {
           continue;
         }
@@ -377,95 +422,123 @@
     return [];
   }
 
+  function isTruthyResourceItem(item) {
+    if (item === null || item === undefined || item === false) {
+      return false;
+    }
+    if (typeof item === 'object') {
+      if (item.destroyed === true) return false;
+      if ('buffer' in item && item.buffer === null && item.present !== true) return false;
+      if ('texture' in item && item.texture === null && !item.textureView && item.present !== true) {
+        return false;
+      }
+      if ('sampler' in item && item.sampler === null && item.present !== true) return false;
+    }
+    return true;
+  }
+
   function hasAnyTruthyResource(collection) {
-    const values = iterateDrawCollectionValues(collection);
-    for (let i = 0; i < values.length; i += 1) {
-      const item = values[i];
-      if (item !== null && item !== undefined && item !== false) {
-        if (typeof item === 'object') {
-          if (item.destroyed === true) continue;
-          if ('buffer' in item && item.buffer === null && item.present !== true) continue;
-          if ('texture' in item && item.texture === null && !item.textureView && item.present !== true) continue;
-          if ('sampler' in item && item.sampler === null && item.present !== true) continue;
+    if (!collection) {
+      return false;
+    }
+    if (Array.isArray(collection)) {
+      for (let i = 0; i < collection.length; i += 1) {
+        if (isTruthyResourceItem(collection[i])) return true;
+      }
+      return false;
+    }
+    if (collection instanceof Map) {
+      for (const item of collection.values()) {
+        if (isTruthyResourceItem(item)) return true;
+      }
+      return false;
+    }
+    if (typeof collection === 'object') {
+      for (const k in collection) {
+        if (Object.prototype.hasOwnProperty.call(collection, k)) {
+          if (isTruthyResourceItem(collection[k])) return true;
         }
-        return true;
       }
     }
     return false;
   }
 
-  function inspectBindGroupCollection(bindGroups) {
-    let hasCbv = false;
-    let hasTexture = false;
-    let hasSampler = false;
+  function inspectBindGroupItem(group, out) {
+    if (!group || typeof group !== 'object') {
+      return;
+    }
+    if (
+      group.hasCbv === true ||
+      group.hasBoundCbv === true ||
+      group.cbv ||
+      group.cbvBuffer ||
+      group.uniformBuffer
+    ) {
+      out.hasCbv = true;
+    }
+    if (
+      group.hasTexture === true ||
+      group.hasBoundTexture === true ||
+      group.hasSampledTexture === true ||
+      group.hasSrv === true ||
+      group.texture ||
+      group.textureView ||
+      group.srv
+    ) {
+      out.hasTexture = true;
+    }
+    if (group.hasSampler === true || group.hasBoundSampler === true || group.sampler) {
+      out.hasSampler = true;
+    }
+    if (group.meta && typeof group.meta === 'object') {
+      if (group.meta.hasCbv === true) out.hasCbv = true;
+      if (group.meta.hasTexture === true) out.hasTexture = true;
+      if (group.meta.hasSampler === true) out.hasSampler = true;
+    }
 
-    const groups = iterateDrawCollectionValues(bindGroups);
-    for (let i = 0; i < groups.length; i += 1) {
-      const group = groups[i];
-      if (!group || typeof group !== 'object') {
+    const entries = Array.isArray(group.entries)
+      ? group.entries
+      : group.meta && Array.isArray(group.meta.entries)
+        ? group.meta.entries
+        : group.desc && Array.isArray(group.desc.entries)
+          ? group.desc.entries
+          : null;
+    if (!entries) {
+      return;
+    }
+    for (let j = 0; j < entries.length; j += 1) {
+      if (out.hasCbv && out.hasTexture && out.hasSampler) {
+        return;
+      }
+      const entry = entries[j];
+      if (!entry || typeof entry !== 'object') {
         continue;
       }
-      if (group.hasCbv === true || group.hasBoundCbv === true || group.cbv || group.cbvBuffer || group.uniformBuffer) {
-        hasCbv = true;
-      }
+      const type = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
+      const kind = typeof entry.kind === 'string' ? entry.kind.toLowerCase() : '';
+      const resourceType = entry.resourceType;
+      const resource = entry.resource;
+      const resKind =
+        resource && typeof resource === 'object' && typeof resource.kind === 'string'
+          ? resource.kind.toLowerCase()
+          : '';
+
       if (
-        group.hasTexture === true ||
-        group.hasBoundTexture === true ||
-        group.hasSampledTexture === true ||
-        group.hasSrv === true ||
-        group.texture ||
-        group.textureView ||
-        group.srv
-      ) {
-        hasTexture = true;
-      }
-      if (group.hasSampler === true || group.hasBoundSampler === true || group.sampler) {
-        hasSampler = true;
-      }
-      if (group.meta && typeof group.meta === 'object') {
-        if (group.meta.hasCbv === true) hasCbv = true;
-        if (group.meta.hasTexture === true) hasTexture = true;
-        if (group.meta.hasSampler === true) hasSampler = true;
-      }
-
-      const entries = Array.isArray(group.entries)
-        ? group.entries
-        : group.meta && Array.isArray(group.meta.entries)
-          ? group.meta.entries
-          : group.desc && Array.isArray(group.desc.entries)
-            ? group.desc.entries
-            : null;
-      if (!entries) {
-        continue;
-      }
-      for (let j = 0; j < entries.length; j += 1) {
-        const entry = entries[j];
-        if (!entry || typeof entry !== 'object') {
-          continue;
-        }
-        const type = typeof entry.type === 'string' ? entry.type.toLowerCase() : '';
-        const kind = typeof entry.kind === 'string' ? entry.kind.toLowerCase() : '';
-        const resourceType = entry.resourceType;
-        const resource = entry.resource;
-        const resKind =
-          resource && typeof resource === 'object' && typeof resource.kind === 'string'
-            ? resource.kind.toLowerCase()
-            : '';
-
-        if (
-          type === 'uniform' ||
+        !out.hasCbv &&
+        (type === 'uniform' ||
           type === 'cbv' ||
           kind === 'cbv' ||
           kind === 'uniform' ||
           entry.isCbv === true ||
           resourceType === BIND_RESOURCE_TYPE_LOCAL.BUFFER ||
           resourceType === 'buffer' ||
-          (resource && typeof resource === 'object' && resource.buffer)
-        ) {
-          hasCbv = true;
-        }
-        if (
-          type === 'texture' ||
+          (resource && typeof resource === 'object' && resource.buffer))
+      ) {
+        out.hasCbv = true;
+      }
+      if (
+        !out.hasTexture &&
+        (type === 'texture' ||
           type === 'srv' ||
           type === 'sampled-texture' ||
           kind === 'srv' ||
@@ -478,26 +551,89 @@
           resourceType === 'textureView' ||
           resourceType === 'texture' ||
           entry.textureView ||
-          entry.texture
-        ) {
-          hasTexture = true;
-        }
-        if (
-          type === 'sampler' ||
+          entry.texture)
+      ) {
+        out.hasTexture = true;
+      }
+      if (
+        !out.hasSampler &&
+        (type === 'sampler' ||
           kind === 'sampler' ||
           kind === 'gpusampler' ||
           resKind === 'gpusampler' ||
           entry.isSampler === true ||
           resourceType === BIND_RESOURCE_TYPE_LOCAL.SAMPLER ||
           resourceType === 'sampler' ||
-          entry.sampler
-        ) {
-          hasSampler = true;
+          entry.sampler)
+      ) {
+        out.hasSampler = true;
+      }
+    }
+  }
+
+  function inspectBindGroupCollectionInto(bindGroups, out) {
+    out.hasCbv = false;
+    out.hasTexture = false;
+    out.hasSampler = false;
+    if (!bindGroups) {
+      return out;
+    }
+    if (Array.isArray(bindGroups)) {
+      for (let i = 0; i < bindGroups.length; i += 1) {
+        inspectBindGroupItem(bindGroups[i], out);
+        if (out.hasCbv && out.hasTexture && out.hasSampler) break;
+      }
+      return out;
+    }
+    if (bindGroups instanceof Map) {
+      for (const group of bindGroups.values()) {
+        inspectBindGroupItem(group, out);
+        if (out.hasCbv && out.hasTexture && out.hasSampler) break;
+      }
+      return out;
+    }
+    if (typeof bindGroups === 'object') {
+      for (const k in bindGroups) {
+        if (Object.prototype.hasOwnProperty.call(bindGroups, k)) {
+          inspectBindGroupItem(bindGroups[k], out);
+          if (out.hasCbv && out.hasTexture && out.hasSampler) break;
         }
       }
     }
+    return out;
+  }
 
-    return { hasCbv, hasTexture, hasSampler };
+  function inspectBindGroupCollection(bindGroups) {
+    return inspectBindGroupCollectionInto(bindGroups, {
+      hasCbv: false,
+      hasTexture: false,
+      hasSampler: false,
+    });
+  }
+
+  function matchVertexBufferStride(vb, targetStride) {
+    if (!vb || typeof vb !== 'object') {
+      return false;
+    }
+    if (vb.stride === targetStride || vb.arrayStride === targetStride) {
+      return true;
+    }
+    if (
+      vb.buffer &&
+      typeof vb.buffer === 'object' &&
+      (vb.buffer.stride === targetStride || vb.buffer.arrayStride === targetStride)
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function matchLayoutStride(layout, targetStride) {
+    return Boolean(
+      layout &&
+        typeof layout === 'object' &&
+        (layout.arrayStride === targetStride || layout.stride === targetStride)
+    );
   }
 
   function hasVertexStrideInState(drawState, targetStride) {
@@ -509,34 +645,41 @@
       return true;
     }
 
-    const vbValues = iterateDrawCollectionValues(drawState.vertexBuffers);
-    for (let i = 0; i < vbValues.length; i += 1) {
-      const vb = vbValues[i];
-      if (!vb || typeof vb !== 'object') {
-        continue;
-      }
-      if (vb.stride === targetStride || vb.arrayStride === targetStride) {
-        return true;
-      }
-      if (
-        vb.buffer &&
-        typeof vb.buffer === 'object' &&
-        (vb.buffer.stride === targetStride || vb.buffer.arrayStride === targetStride)
-      ) {
-        return true;
+    const vbs = drawState.vertexBuffers;
+    if (vbs) {
+      if (Array.isArray(vbs)) {
+        for (let i = 0; i < vbs.length; i += 1) {
+          if (matchVertexBufferStride(vbs[i], targetStride)) return true;
+        }
+      } else if (vbs instanceof Map) {
+        for (const vb of vbs.values()) {
+          if (matchVertexBufferStride(vb, targetStride)) return true;
+        }
+      } else if (typeof vbs === 'object') {
+        for (const k in vbs) {
+          if (Object.prototype.hasOwnProperty.call(vbs, k)) {
+            if (matchVertexBufferStride(vbs[k], targetStride)) return true;
+          }
+        }
       }
     }
 
-    const layoutValues = iterateDrawCollectionValues(
-      drawState.vertexBufferLayouts || drawState.vertexLayouts
-    );
-    for (let i = 0; i < layoutValues.length; i += 1) {
-      const layout = layoutValues[i];
-      if (!layout || typeof layout !== 'object') {
-        continue;
-      }
-      if (layout.arrayStride === targetStride || layout.stride === targetStride) {
-        return true;
+    const layouts = drawState.vertexBufferLayouts || drawState.vertexLayouts;
+    if (layouts) {
+      if (Array.isArray(layouts)) {
+        for (let i = 0; i < layouts.length; i += 1) {
+          if (matchLayoutStride(layouts[i], targetStride)) return true;
+        }
+      } else if (layouts instanceof Map) {
+        for (const layout of layouts.values()) {
+          if (matchLayoutStride(layout, targetStride)) return true;
+        }
+      } else if (typeof layouts === 'object') {
+        for (const k in layouts) {
+          if (Object.prototype.hasOwnProperty.call(layouts, k)) {
+            if (matchLayoutStride(layouts[k], targetStride)) return true;
+          }
+        }
       }
     }
 
@@ -562,15 +705,15 @@
       typeof rawVertexCount === 'number' && Number.isFinite(rawVertexCount) && rawVertexCount >= 0
         ? Math.trunc(rawVertexCount)
         : 0;
-    const bgInfo = inspectBindGroupCollection(drawState.bindGroups);
+    const bgInfo = inspectBindGroupCollectionInto(drawState.bindGroups, _bgInspectScratch);
 
     const hasBoundCbv =
       drawState.hasBoundCbv === true ||
       drawState.hasCbv === true ||
       (typeof drawState.cbvCount === 'number' && drawState.cbvCount > 0) ||
       Boolean(drawState.cbv || drawState.cbvBuffer || drawState.uniformBuffer) ||
-      hasAnyTruthyResource(drawState.cbvs) ||
-      hasAnyTruthyResource(drawState.uniformBuffers) ||
+      (drawState.cbvs ? hasAnyTruthyResource(drawState.cbvs) : false) ||
+      (drawState.uniformBuffers ? hasAnyTruthyResource(drawState.uniformBuffers) : false) ||
       bgInfo.hasCbv;
 
     const hasBoundTexture =
@@ -582,16 +725,16 @@
       (typeof drawState.textureCount === 'number' && drawState.textureCount > 0) ||
       (typeof drawState.srvCount === 'number' && drawState.srvCount > 0) ||
       Boolean(drawState.texture || drawState.textureView || drawState.srv) ||
-      hasAnyTruthyResource(drawState.textures) ||
-      hasAnyTruthyResource(drawState.textureViews) ||
-      hasAnyTruthyResource(drawState.srvs) ||
+      (drawState.textures ? hasAnyTruthyResource(drawState.textures) : false) ||
+      (drawState.textureViews ? hasAnyTruthyResource(drawState.textureViews) : false) ||
+      (drawState.srvs ? hasAnyTruthyResource(drawState.srvs) : false) ||
       bgInfo.hasTexture;
 
     if (vertexCount === 3 && hasBoundCbv && !hasBoundTexture) {
       return FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV;
     }
 
-    if (hasVertexStrideInState(drawState, TEXTURED_QUAD_24B_STRIDE) && hasBoundTexture) {
+    if (hasBoundTexture && hasVertexStrideInState(drawState, TEXTURED_QUAD_24B_STRIDE)) {
       return FALLBACK_PROFILE.TEXTURED_QUAD_24B;
     }
 
@@ -676,11 +819,27 @@
   }
 
   function fnv1a64Hex(text) {
-    const bytes = new TextEncoder().encode(String(text));
+    const str = String(text);
+    const len = str.length;
     let hash = FNV1A_64_OFFSET_BASIS;
-    for (let i = 0; i < bytes.length; i += 1) {
-      hash ^= BigInt(bytes[i]);
+    let nonAsciiIdx = -1;
+    for (let i = 0; i < len; i += 1) {
+      const code = str.charCodeAt(i);
+      if (code >= 0x80) {
+        nonAsciiIdx = i;
+        break;
+      }
+      hash ^= BigInt(code);
       hash = (hash * FNV1A_64_PRIME) & U64_MASK;
+    }
+    if (nonAsciiIdx !== -1) {
+      const bytes = FALLBACK_UTF8_ENCODER
+        ? FALLBACK_UTF8_ENCODER.encode(str.slice(nonAsciiIdx))
+        : new TextEncoder().encode(str.slice(nonAsciiIdx));
+      for (let i = 0; i < bytes.length; i += 1) {
+        hash ^= BigInt(bytes[i]);
+        hash = (hash * FNV1A_64_PRIME) & U64_MASK;
+      }
     }
     return `0x${hash.toString(16).padStart(16, '0')}`;
   }
@@ -689,20 +848,19 @@
     if (typeof code !== 'string' || code.length === 0) {
       return null;
     }
-    const attr =
+    const stageRe =
       stage === SHADER_STAGE_LOCAL.VERTEX
-        ? 'vertex'
+        ? WGSL_ENTRY_VERTEX_RE
         : stage === SHADER_STAGE_LOCAL.FRAGMENT
-          ? 'fragment'
+          ? WGSL_ENTRY_FRAGMENT_RE
           : stage === SHADER_STAGE_LOCAL.COMPUTE
-            ? 'compute'
+            ? WGSL_ENTRY_COMPUTE_RE
             : null;
-    if (attr) {
-      const re = new RegExp(`@${attr}\\b[\\s\\S]*?\\bfn\\s+([A-Za-z_][A-Za-z0-9_]*)`);
-      const m = re.exec(code);
+    if (stageRe) {
+      const m = stageRe.exec(code);
       if (m) return m[1];
     }
-    const fallback = /\bfn\s+([A-Za-z_][A-Za-z0-9_]*)/.exec(code);
+    const fallback = WGSL_ENTRY_FALLBACK_RE.exec(code);
     return fallback ? fallback[1] : null;
   }
 
@@ -1146,37 +1304,62 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     return lastDirectiveEnd;
   }
 
+  const RT_BVH_INTERSECT_TOKEN = 'pg6_bvh_intersect';
+  const RT_BVH_LOAD32_TOKEN = 'pg6_load32';
+  const _inlineRtPreludeCache = new Map();
+  let _inlineRtPreludeCacheChars = 0;
+  let _inlineRtPreludeCacheHits = 0;
+  let _inlineRtPreludeCacheMisses = 0;
+
+  function hasInlineRtHelperToken(wgsl) {
+    return (
+      wgsl.indexOf(RT_BVH_INTERSECT_TOKEN) !== -1 ||
+      wgsl.indexOf(RT_BVH_LOAD32_TOKEN) !== -1
+    );
+  }
+
   function stripRtWgslComments(wgsl) {
+    if (wgsl.indexOf('//') === -1 && wgsl.indexOf('/*') === -1) {
+      return wgsl;
+    }
     const len = wgsl.length;
-    let out = '';
+    let chunks = null;
     let chunkStart = 0;
     let i = 0;
     while (i < len) {
-      if (wgsl.charCodeAt(i) === 0x2f && i + 1 < len) {
-        const next = wgsl.charCodeAt(i + 1);
-        if (next === 0x2f || next === 0x2a) {
-          if (i > chunkStart) {
-            out += wgsl.slice(chunkStart, i);
-          }
-          out += ' ';
-          i = skipRtWgslCommentAt(wgsl, i);
-          chunkStart = i;
-          continue;
-        }
+      const slash = wgsl.indexOf('/', i);
+      if (slash === -1 || slash + 1 >= len) {
+        break;
       }
-      i += 1;
+      const next = wgsl.charCodeAt(slash + 1);
+      if (next === 0x2f || next === 0x2a) {
+        if (chunks === null) {
+          chunks = [];
+        }
+        if (slash > chunkStart) {
+          chunks.push(wgsl.slice(chunkStart, slash));
+        }
+        chunks.push(' ');
+        i = skipRtWgslCommentAt(wgsl, slash);
+        chunkStart = i;
+        continue;
+      }
+      i = slash + 1;
     }
-    if (chunkStart === 0) {
+    if (chunks === null) {
       return wgsl;
     }
     if (chunkStart < len) {
-      out += wgsl.slice(chunkStart);
+      chunks.push(wgsl.slice(chunkStart));
     }
-    return out;
+    return chunks.join('');
   }
 
   function needsRtBvhPreludeInline(wgsl) {
     if (typeof wgsl !== 'string' || wgsl.length === 0) {
+      return false;
+    }
+    if (!hasInlineRtHelperToken(wgsl)) {
       return false;
     }
     if (!RT_BVH_HELPER_CALL_RE.test(wgsl)) {
@@ -1187,19 +1370,78 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
   }
 
   function applyRtBvhPreludeInline(wgsl) {
-    if (!needsRtBvhPreludeInline(wgsl)) {
+    if (typeof wgsl !== 'string' || wgsl.length === 0) {
       return wgsl;
     }
-    const source = wgsl.charCodeAt(0) === 0xfeff ? wgsl.slice(1) : wgsl;
-    const insertAt = findRtWgslGlobalDirectivesEnd(source);
-    if (insertAt === 0) {
-      return `${INLINE_RT_BVH_PRELUDE_WGSL}\n${source}`;
+    if (!hasInlineRtHelperToken(wgsl)) {
+      return wgsl;
     }
-    const prefix = source.slice(0, insertAt);
-    const rest = source.slice(insertAt);
-    const sepBefore = prefix.endsWith('\n') ? '' : '\n';
-    const sepAfter = rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : '\n';
-    return `${prefix}${sepBefore}${INLINE_RT_BVH_PRELUDE_WGSL}${sepAfter}${rest}`;
+    if (_inlineRtPreludeCache.has(wgsl)) {
+      const cached = _inlineRtPreludeCache.get(wgsl);
+      _inlineRtPreludeCache.delete(wgsl);
+      _inlineRtPreludeCache.set(wgsl, cached);
+      _inlineRtPreludeCacheHits += 1;
+      return cached.value;
+    }
+    _inlineRtPreludeCacheMisses += 1;
+    let result = wgsl;
+    if (RT_BVH_HELPER_CALL_RE.test(wgsl)) {
+      const code = stripRtWgslComments(wgsl);
+      if (RT_BVH_HELPER_CALL_RE.test(code) && !RT_BVH_HELPER_DEF_RE.test(code)) {
+        const source = wgsl.charCodeAt(0) === 0xfeff ? wgsl.slice(1) : wgsl;
+        const insertAt = findRtWgslGlobalDirectivesEnd(source);
+        if (insertAt === 0) {
+          result = `${INLINE_RT_BVH_PRELUDE_WGSL}\n${source}`;
+        } else {
+          const prefix = source.slice(0, insertAt);
+          const rest = source.slice(insertAt);
+          const sepBefore = prefix.endsWith('\n') ? '' : '\n';
+          const sepAfter = rest.startsWith('\n') || rest.startsWith('\r\n') ? '' : '\n';
+          result = `${prefix}${sepBefore}${INLINE_RT_BVH_PRELUDE_WGSL}${sepAfter}${rest}`;
+        }
+      }
+    }
+    const weight = result === wgsl ? wgsl.length : wgsl.length + result.length;
+    if (weight <= MAX_INLINE_RT_PRELUDE_CACHE_CHARS) {
+      while (
+        _inlineRtPreludeCache.size > 0 &&
+        (_inlineRtPreludeCache.size >= MAX_INLINE_RT_PRELUDE_CACHE_ENTRIES ||
+          _inlineRtPreludeCacheChars + weight > MAX_INLINE_RT_PRELUDE_CACHE_CHARS)
+      ) {
+        const oldestKey = _inlineRtPreludeCache.keys().next().value;
+        const oldest = _inlineRtPreludeCache.get(oldestKey);
+        _inlineRtPreludeCache.delete(oldestKey);
+        if (oldest) {
+          _inlineRtPreludeCacheChars -= oldest.weight;
+        }
+      }
+      _inlineRtPreludeCache.set(wgsl, { value: result, weight });
+      _inlineRtPreludeCacheChars += weight;
+    }
+    return result;
+  }
+
+  function clearCaches() {
+    _varRefReCache.clear();
+    _inlineRtPreludeCache.clear();
+    _inlineRtPreludeCacheChars = 0;
+    _inlineRtPreludeCacheHits = 0;
+    _inlineRtPreludeCacheMisses = 0;
+    if (cachedRtBvhPreludeApi && typeof cachedRtBvhPreludeApi.clearRtBvhPreludeCache === 'function') {
+      cachedRtBvhPreludeApi.clearRtBvhPreludeCache();
+    }
+  }
+
+  function getCacheStats() {
+    return {
+      varRefReCacheSize: _varRefReCache.size,
+      maxVarRefReCacheSize: MAX_VAR_REF_RE_CACHE,
+      inlineRtPreludeCacheEntries: _inlineRtPreludeCache.size,
+      maxInlineRtPreludeCacheEntries: MAX_INLINE_RT_PRELUDE_CACHE_ENTRIES,
+      inlineRtPreludeCacheChars: _inlineRtPreludeCacheChars,
+      inlineRtPreludeCacheHits: _inlineRtPreludeCacheHits,
+      inlineRtPreludeCacheMisses: _inlineRtPreludeCacheMisses,
+    };
   }
 
   const INLINE_RT_BVH_PRELUDE_API = Object.freeze({
@@ -1353,10 +1595,13 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     if (typeof raw !== 'string') {
       return 'other';
     }
+    if (VALID_MISSING_SHADER_REASONS.has(raw)) {
+      return raw;
+    }
     const key = raw
       .trim()
       .toLowerCase()
-      .replace(/[\s-]+/g, '_');
+      .replace(REASON_SEP_RE, '_');
     return VALID_MISSING_SHADER_REASONS.has(key) ? key : 'other';
   }
 
@@ -1443,66 +1688,68 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     const maxTop =
       Number.isInteger(limit) && limit >= 0 ? limit : DEFAULT_MISSING_SUMMARY_LIMIT;
     const countsByReasonSrc =
-      raw.countsByReason && typeof raw.countsByReason === 'object' ? raw.countsByReason : {};
+      raw.countsByReason && typeof raw.countsByReason === 'object' ? raw.countsByReason : EMPTY_OBJ;
     const countsByStageSrc =
-      raw.countsByStage && typeof raw.countsByStage === 'object' ? raw.countsByStage : {};
+      raw.countsByStage && typeof raw.countsByStage === 'object' ? raw.countsByStage : EMPTY_OBJ;
     const uniqueByReasonSrc =
       raw.uniqueCountsByReason && typeof raw.uniqueCountsByReason === 'object'
         ? raw.uniqueCountsByReason
-        : {};
+        : EMPTY_OBJ;
     const uniqueByStageSrc =
       raw.uniqueCountsByStage && typeof raw.uniqueCountsByStage === 'object'
         ? raw.uniqueCountsByStage
-        : {};
+        : EMPTY_OBJ;
     const guardSrc =
-      raw.realShaderGuard && typeof raw.realShaderGuard === 'object' ? raw.realShaderGuard : {};
-    const rawTop = Array.isArray(raw.topMissing) ? raw.topMissing : [];
+      raw.realShaderGuard && typeof raw.realShaderGuard === 'object' ? raw.realShaderGuard : EMPTY_OBJ;
+    const rawTop = Array.isArray(raw.topMissing) ? raw.topMissing : null;
     const topMissing = [];
-    for (let i = 0; i < rawTop.length && topMissing.length < maxTop; i += 1) {
-      const row = rawTop[i];
-      if (!row || typeof row !== 'object') {
-        continue;
+    if (rawTop !== null) {
+      for (let i = 0; i < rawTop.length && topMissing.length < maxTop; i += 1) {
+        const row = rawTop[i];
+        if (!row || typeof row !== 'object') {
+          continue;
+        }
+        const rawHash =
+          row.hashHex !== undefined
+            ? row.hashHex
+            : row.hash !== undefined
+              ? row.hash
+              : row.shaderHash;
+        const hashBigInt = normalizeShaderHashBigIntLocal(rawHash);
+        if (hashBigInt === null) {
+          continue;
+        }
+        const rowReasons = row.reasons && typeof row.reasons === 'object' ? row.reasons : EMPTY_OBJ;
+        const reason = sanitizeMissingShaderReason(row.reason);
+        const lastReason = sanitizeMissingShaderReason(
+          row.lastReason !== undefined ? row.lastReason : reason
+        );
+        const cleanRow = {
+          hashHex: formatShaderHashHexLocal(hashBigInt),
+          stage: sanitizeTelemetryStage(row.stage),
+          reason,
+          lastReason,
+          hitCount: toNonNegativeInt(
+            row.hitCount !== undefined ? row.hitCount : row.hits !== undefined ? row.hits : row.count,
+            0
+          ),
+          reasons: {
+            not_in_pack: toNonNegativeInt(rowReasons.not_in_pack, 0),
+            reflection_failed: toNonNegativeInt(rowReasons.reflection_failed, 0),
+            compile_failed: toNonNegativeInt(rowReasons.compile_failed, 0),
+            other: toNonNegativeInt(rowReasons.other, 0),
+          },
+        };
+        const firstSeenMs = toNonNegativeFinite(row.firstSeenMs);
+        const lastSeenMs = toNonNegativeFinite(row.lastSeenMs);
+        if (firstSeenMs !== null) {
+          cleanRow.firstSeenMs = firstSeenMs;
+        }
+        if (lastSeenMs !== null) {
+          cleanRow.lastSeenMs = lastSeenMs;
+        }
+        topMissing.push(cleanRow);
       }
-      const rawHash =
-        row.hashHex !== undefined
-          ? row.hashHex
-          : row.hash !== undefined
-            ? row.hash
-            : row.shaderHash;
-      const hashBigInt = normalizeShaderHashBigIntLocal(rawHash);
-      if (hashBigInt === null) {
-        continue;
-      }
-      const rowReasons = row.reasons && typeof row.reasons === 'object' ? row.reasons : {};
-      const reason = sanitizeMissingShaderReason(row.reason);
-      const lastReason = sanitizeMissingShaderReason(
-        row.lastReason !== undefined ? row.lastReason : reason
-      );
-      const cleanRow = {
-        hashHex: formatShaderHashHexLocal(hashBigInt),
-        stage: sanitizeTelemetryStage(row.stage),
-        reason,
-        lastReason,
-        hitCount: toNonNegativeInt(
-          row.hitCount !== undefined ? row.hitCount : row.hits !== undefined ? row.hits : row.count,
-          0
-        ),
-        reasons: {
-          not_in_pack: toNonNegativeInt(rowReasons.not_in_pack, 0),
-          reflection_failed: toNonNegativeInt(rowReasons.reflection_failed, 0),
-          compile_failed: toNonNegativeInt(rowReasons.compile_failed, 0),
-          other: toNonNegativeInt(rowReasons.other, 0),
-        },
-      };
-      const firstSeenMs = toNonNegativeFinite(row.firstSeenMs);
-      const lastSeenMs = toNonNegativeFinite(row.lastSeenMs);
-      if (firstSeenMs !== null) {
-        cleanRow.firstSeenMs = firstSeenMs;
-      }
-      if (lastSeenMs !== null) {
-        cleanRow.lastSeenMs = lastSeenMs;
-      }
-      topMissing.push(cleanRow);
     }
     return {
       totalMissingEvents: toNonNegativeInt(raw.totalMissingEvents, 0),
@@ -1721,6 +1968,13 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       let activePipelineId = null;
       const boundBindGroups = new Map();
       const boundVertexBuffers = new Map();
+      const scanDrawState = {
+        vertexCount: 0,
+        instanceCount: 0,
+        vertexStride: 0,
+        bindGroups: boundBindGroups,
+        vertexBuffers: boundVertexBuffers,
+      };
 
       const recordHint = (shaderId, profile) => {
         if (!shaderId || profile === FALLBACK_PROFILE.DEFAULT) {
@@ -1803,15 +2057,19 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
               const slot = view.getUint32(payloadOffset, true);
               const bufferId = view.getUint32(payloadOffset + 4, true);
               const existingBuf = processor.buffers.get(bufferId);
-              boundVertexBuffers.set(slot, {
-                bufferId,
-                stride:
-                  existingBuf && typeof existingBuf.stride === 'number'
-                    ? existingBuf.stride
-                    : existingBuf && typeof existingBuf.arrayStride === 'number'
-                      ? existingBuf.arrayStride
-                      : undefined,
-              });
+              const strideVal =
+                existingBuf && typeof existingBuf.stride === 'number'
+                  ? existingBuf.stride
+                  : existingBuf && typeof existingBuf.arrayStride === 'number'
+                    ? existingBuf.arrayStride
+                    : undefined;
+              const prevSlot = boundVertexBuffers.get(slot);
+              if (prevSlot) {
+                prevSlot.bufferId = bufferId;
+                prevSlot.stride = strideVal;
+              } else {
+                boundVertexBuffers.set(slot, { bufferId, stride: strideVal });
+              }
             }
             break;
           case OPCODES_LOCAL.DRAW:
@@ -1824,13 +2082,10 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
                 localPipelines.get(activePipelineId) ||
                 processor._pipelineMeta.get(activePipelineId);
               if (pipeMeta) {
-                const profile = selectFallbackShaderProfile({
-                  vertexCount,
-                  instanceCount,
-                  vertexStride: pipeMeta.vertexStride || 0,
-                  bindGroups: boundBindGroups,
-                  vertexBuffers: boundVertexBuffers,
-                });
+                scanDrawState.vertexCount = vertexCount;
+                scanDrawState.instanceCount = instanceCount;
+                scanDrawState.vertexStride = pipeMeta.vertexStride || 0;
+                const profile = selectFallbackShaderProfile(scanDrawState);
                 if (profile !== FALLBACK_PROFILE.DEFAULT) {
                   recordHint(pipeMeta.vsShaderId, profile);
                   if (pipeMeta.fsShaderId) {
@@ -1893,6 +2148,12 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         if (processor._gpuStallWarnMs > 0) {
           processor._maybeWarnGpuStall('createShaderModule', stallStartMs, modKey);
         }
+        if (processor._specializedFallbackShaderModules.size >= MAX_SPECIALIZED_FALLBACK_SHADER_MODULES) {
+          const oldestModKey = processor._specializedFallbackShaderModules.keys().next().value;
+          if (oldestModKey !== undefined) {
+            processor._specializedFallbackShaderModules.delete(oldestModKey);
+          }
+        }
         processor._specializedFallbackShaderModules.set(modKey, { code, module: mod });
         return mod;
       };
@@ -1952,7 +2213,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
 
       if (!changed) {
         const existing = processor.pipelines.get(pipeMeta.id) || null;
-        const entry = { pipeline: existing, profile: canonicalProfile, changed: false };
+        const entry = { pipeline: existing, profile: canonicalProfile, changed: false, cacheKey };
         if (processor._specializedFallbackPipelines.size >= MAX_SPECIALIZED_FALLBACK_PIPELINES) {
           const oldestKey = processor._specializedFallbackPipelines.keys().next().value;
           if (oldestKey !== undefined) {
@@ -1963,25 +2224,13 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         return entry;
       }
 
-      let vertexBuffers = [];
+      let vertexBuffers = FALLBACK_VERTEX_BUFFERS_EMPTY;
       if (canonicalProfile === FALLBACK_PROFILE.SPLASH_RECT_24B) {
-        vertexBuffers = [
-          {
-            arrayStride: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.arrayStride,
-            stepMode: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.stepMode,
-            attributes: FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B.attributes.map((a) => ({ ...a })),
-          },
-        ];
+        vertexBuffers = FALLBACK_VERTEX_BUFFERS_SPLASH_RECT_24B;
       } else if (canonicalProfile === FALLBACK_PROFILE.TEXTURED_QUAD_24B) {
-        vertexBuffers = [
-          {
-            arrayStride: FALLBACK_VERTEX_LAYOUT_24B.arrayStride,
-            stepMode: FALLBACK_VERTEX_LAYOUT_24B.stepMode,
-            attributes: FALLBACK_VERTEX_LAYOUT_24B.attributes.map((a) => ({ ...a })),
-          },
-        ];
+        vertexBuffers = FALLBACK_VERTEX_BUFFERS_24B;
       } else if (canonicalProfile === FALLBACK_PROFILE.FULLSCREEN_TRIANGLE_CBV) {
-        vertexBuffers = [];
+        vertexBuffers = FALLBACK_VERTEX_BUFFERS_EMPTY;
       }
 
       const topology = pipeMeta.topology || 'triangle-list';
@@ -2032,7 +2281,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       if (!pipeline) {
         return null;
       }
-      const entry = { pipeline, profile: canonicalProfile, changed: true };
+      const entry = { pipeline, profile: canonicalProfile, changed: true, cacheKey };
       if (processor._specializedFallbackPipelines.size >= MAX_SPECIALIZED_FALLBACK_PIPELINES) {
         const oldestKey = processor._specializedFallbackPipelines.keys().next().value;
         if (oldestKey !== undefined) {
@@ -2074,11 +2323,11 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
           !bgMeta.hasSampler &&
           typeof processor.device.createSampler === 'function'
         ) {
-          const samplerBinding = profile === FALLBACK_PROFILE.SPLASH_RECT_24B ? 2 : 1;
-          const synth = processor.synthesizeFallbackSamplerEntries(
-            [{ binding: samplerBinding, sampler: { type: 'filtering' } }],
-            entries
-          );
+          const synthLayoutEntries =
+            profile === FALLBACK_PROFILE.SPLASH_RECT_24B
+              ? FALLBACK_SYNTH_SAMPLER_BINDING_2
+              : FALLBACK_SYNTH_SAMPLER_BINDING_1;
+          const synth = processor.synthesizeFallbackSamplerEntries(synthLayoutEntries, entries);
           if (synth && Array.isArray(synth.entries)) {
             entries = synth.entries;
           }
@@ -2124,7 +2373,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
       if (!spec || !spec.changed || !spec.pipeline) {
         return;
       }
-      const key = `${pipeMeta.id}|${desiredProfile}`;
+      const key = spec.cacheKey || `${pipeMeta.id}|${desiredProfile}`;
       if (ps.specializedActiveKey !== key) {
         processor._passSetPipeline(pass, spec.pipeline);
         for (const [groupIndex, boundBg] of processor._boundBindGroups.entries()) {
@@ -2169,8 +2418,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         return cached;
       }
       try {
-        const desc = { ...DEFAULT_FALLBACK_SAMPLER_DESCRIPTORS[canonical] };
-        const sampler = processor.device.createSampler(desc);
+        const sampler = processor.device.createSampler(DEFAULT_FALLBACK_SAMPLER_DESCRIPTORS[canonical]);
         if (!sampler || (typeof sampler !== 'object' && typeof sampler !== 'function')) {
           return null;
         }
@@ -2283,16 +2531,45 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
         pipeMeta.fallbackProfile === FALLBACK_PROFILE.TEXTURED_QUAD_24B &&
         groupIndex === 0
       ) {
-        return [{ binding: 1, sampler: { type: 'filtering' } }];
+        return FALLBACK_SYNTH_SAMPLER_BINDING_1;
       }
       if (
         pipeMeta &&
         pipeMeta.fallbackProfile === FALLBACK_PROFILE.SPLASH_RECT_24B &&
         groupIndex === 0
       ) {
-        return [{ binding: 2, sampler: { type: 'filtering' } }];
+        return FALLBACK_SYNTH_SAMPLER_BINDING_2;
       }
       return null;
+    }
+
+    /**
+     * Release all GPU-bound fallback pipelines, shader modules, bind groups, and samplers on
+     * device loss or processor reset.
+     */
+    reset(processor) {
+      if (processor && typeof processor === 'object') {
+        if (processor._specializedFallbackPipelines instanceof Map) {
+          processor._specializedFallbackPipelines.clear();
+        }
+        if (processor._specializedFallbackBindGroups instanceof Map) {
+          processor._specializedFallbackBindGroups.clear();
+        }
+        if (processor._specializedFallbackShaderModules instanceof Map) {
+          processor._specializedFallbackShaderModules.clear();
+        }
+        if (processor._defaultFallbackSamplers instanceof Map) {
+          processor._defaultFallbackSamplers.clear();
+        }
+        processor._explicitFallbackDrawContext = null;
+        processor._pendingCommandStreamShaderProfiles = null;
+        processor._pendingCommandStreamScanned = false;
+      }
+    }
+
+    destroy(processor) {
+      this.reset(processor);
+      clearCaches();
     }
   }
 
@@ -2309,6 +2586,10 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     TEXTURED_QUAD_24B_STRIDE,
     FALLBACK_VERTEX_LAYOUT_24B,
     FALLBACK_VERTEX_LAYOUT_SPLASH_RECT_24B,
+    FALLBACK_VERTEX_BUFFERS_24B,
+    FALLBACK_VERTEX_BUFFERS_SPLASH_RECT_24B,
+    FALLBACK_SYNTH_SAMPLER_BINDING_1,
+    FALLBACK_SYNTH_SAMPLER_BINDING_2,
     COMPACT_WGSL_THRESHOLD_CHARS,
     COMPACT_WGSL_GROUP0_VAR_RE,
     COMPACT_WGSL_STAGE_ENTRY_RE,
@@ -2317,6 +2598,7 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     U64_MASK,
     MAX_SPECIALIZED_FALLBACK_PIPELINES,
     MAX_SPECIALIZED_FALLBACK_BIND_GROUPS,
+    MAX_SPECIALIZED_FALLBACK_SHADER_MODULES,
     INLINE_RT_BVH_PRELUDE_VERSION,
     INLINE_RT_BVH_PRELUDE_WGSL,
     RT_BVH_HELPER_CALL_RE,
@@ -2357,6 +2639,9 @@ fn pg6_bvh_intersect(desc: vec4<u32>, node: vec2<u32>, extent: f32, origin: vec3
     sanitizeMissingShaderRecord,
     sanitizeMissingShaderSummary,
     resolveFallbackSamplerTelemetry,
+    clearCaches,
+    reset: clearCaches,
+    getCacheStats,
   };
 
   if (root && typeof root === 'object') {

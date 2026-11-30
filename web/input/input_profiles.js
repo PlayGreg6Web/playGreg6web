@@ -753,6 +753,12 @@ export function applyRadialDeadzone(
     return out;
   }
 
+  if (x === 0 && y === 0) {
+    out.x = 0;
+    out.y = 0;
+    return out;
+  }
+
   const inner = clamp(
     typeof innerDeadzone === 'number' && Number.isFinite(innerDeadzone) ? innerDeadzone : 0.15,
     PROFILE_LIMITS.MIN_DEADZONE,
@@ -760,7 +766,8 @@ export function applyRadialDeadzone(
   );
   outer = clamp(outer, inner + 1e-4, 1);
 
-  const mag = Math.hypot(x, y);
+  const magSq = x * x + y * y;
+  const mag = magSq > 0 && Number.isFinite(magSq) ? Math.sqrt(magSq) : Math.hypot(x, y);
   if (!Number.isFinite(mag)) {
     const maxAbs = Math.max(Math.abs(x), Math.abs(y));
     if (maxAbs <= 0) {
@@ -1068,6 +1075,11 @@ export function resolveKeyBindingFast(keyCode) {
   return mask === undefined ? 0 : mask;
 }
 
+const _transformLeftScratch = { x: 0, y: 0 };
+const _transformRightScratch = { x: 0, y: 0 };
+const _transformLeftOpts = { out: _transformLeftScratch };
+const _transformRightOpts = { out: _transformRightScratch };
+
 /**
  * Transforms raw stick axes according to a profile:
  * 1. Optional stick swap (southpaw)
@@ -1075,8 +1087,9 @@ export function resolveKeyBindingFast(keyCode) {
  * 3. Radial response curve ('linear' | 'cubic' | 'expo')
  * 4. Optional look-Y inversion on the right (look) stick
  * All outputs are cleanly clamped to [-1, 1].
+ * Pass a pre-allocated `out` object `{ lx, ly, rx, ry }` for zero-allocation polling.
  */
-export function transformStickAxes(lx, ly, rx, ry, profile = BUILTIN_PROFILES.default) {
+export function transformStickAxes(lx, ly, rx, ry, profile = BUILTIN_PROFILES.default, out = null) {
   const cfg = isPlainObject(profile) ? profile : BUILTIN_PROFILES.default;
 
   const swap = Boolean(cfg.swapSticks);
@@ -1098,17 +1111,17 @@ export function transformStickAxes(lx, ly, rx, ry, profile = BUILTIN_PROFILES.de
 
   const curve = VALID_CURVES.has(cfg.stickCurve) ? cfg.stickCurve : RESPONSE_CURVES.LINEAR;
 
-  const leftCurved = applyRadialDeadzone(inLx, inLy, leftDz, curve);
-  const rightCurved = applyRadialDeadzone(inRx, inRy, rightDz, curve);
+  const leftCurved = applyRadialDeadzone(inLx, inLy, leftDz, curve, _transformLeftOpts);
+  const rightCurved = applyRadialDeadzone(inRx, inRy, rightDz, curve, _transformRightOpts);
 
   const outRy = cfg.invertLookY ? normalizeZero(-rightCurved.y) : rightCurved.y;
 
-  return {
-    lx: normalizeZero(clamp(leftCurved.x, -1, 1)),
-    ly: normalizeZero(clamp(leftCurved.y, -1, 1)),
-    rx: normalizeZero(clamp(rightCurved.x, -1, 1)),
-    ry: normalizeZero(clamp(outRy, -1, 1)),
-  };
+  const target = out && typeof out === 'object' ? out : { lx: 0, ly: 0, rx: 0, ry: 0 };
+  target.lx = normalizeZero(clamp(leftCurved.x, -1, 1));
+  target.ly = normalizeZero(clamp(leftCurved.y, -1, 1));
+  target.rx = normalizeZero(clamp(rightCurved.x, -1, 1));
+  target.ry = normalizeZero(clamp(outRy, -1, 1));
+  return target;
 }
 
 const INT32_MIN = -2147483648;

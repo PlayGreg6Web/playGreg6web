@@ -10,19 +10,22 @@ use super::super::batch::{validate_wgpk_size, validate_wgpk_v1_size};
 use super::super::*;
 use super::{
     assert_naga_wgsl_valid, build_fullscreen_triangle_vs_rdna2, build_minimal_compute_rdna2,
-    build_textured_splash_ps_rdna2, enc_exp, enc_sopp, enc_vop1, enc_vop2, make_temp_dir,
-    words_to_bytes,
+    build_textured_splash_ps_rdna2, enc_exp, enc_sopp, enc_vintrp, enc_vop1, enc_vop2,
+    make_temp_dir, words_to_bytes,
 };
 
 #[test]
 fn pack_rdna2_blobs_max_wgsl_bytes_skips_oversize_and_packs_smaller_stages() {
     let cs_bytes = build_minimal_compute_rdna2();
     let ps_bytes = build_textured_splash_ps_rdna2();
-    // Build a larger synthetic shader by repeating valid VOP1/VOP2 ALU ops before EXP + s_endpgm.
-    let mut large_words = Vec::new();
+    // Build a larger synthetic shader with a live dependent float ALU chain before EXP + s_endpgm.
+    let mut large_words = vec![
+        enc_vintrp(0, 1, 0, 0, 0),
+        enc_vintrp(0, 2, 0, 1, 0),
+    ];
     for _ in 0..80 {
-        large_words.push(enc_vop1(0x01, 1, 242)); // v_mov_b32 v1, 1.0
-        large_words.push(enc_vop2(0x18, 2, 128 + 1, 1)); // v_lshlrev_b32 v2, 1, v1
+        large_words.push(enc_vop2(0x03, 1, 256 + 1, 2)); // v_add_f32 v1, v1, v2
+        large_words.push(enc_vop2(0x08, 2, 256 + 2, 1)); // v_mul_f32 v2, v2, v1
     }
     large_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [1, 2, 1, 2]));
     large_words.push(enc_sopp(0x01, 0));
@@ -407,10 +410,13 @@ fn budget_order_parse_and_display_round_trip() {
 fn pack_rdna2_budget_order_smallest_first_keeps_high_hash_small_shaders_over_low_hash_huge_shader() {
     // Build one low-hash huge shader (`0x0000...0001`) and three compact high-hash shaders
     // (`0x9000...`, `0xa000...`, `0xf000...`).
-    let mut huge_words = Vec::new();
+    let mut huge_words = vec![
+        enc_vintrp(0, 1, 0, 0, 0),
+        enc_vintrp(0, 2, 0, 1, 0),
+    ];
     for _ in 0..160 {
-        huge_words.push(enc_vop1(0x01, 1, 242)); // v_mov_b32 v1, 1.0
-        huge_words.push(enc_vop2(0x18, 2, 128 + 1, 1)); // v_lshlrev_b32 v2, 1, v1
+        huge_words.push(enc_vop2(0x03, 1, 256 + 1, 2)); // v_add_f32 v1, v1, v2
+        huge_words.push(enc_vop2(0x08, 2, 256 + 2, 1)); // v_mul_f32 v2, v2, v1
     }
     huge_words.extend_from_slice(&enc_exp(0, 0xF, false, true, true, [1, 2, 1, 2]));
     huge_words.push(enc_sopp(0x01, 0));
