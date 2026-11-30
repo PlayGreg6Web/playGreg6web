@@ -331,6 +331,45 @@
       let shadow = entries.get(bufferId);
       let deltaBytes = 0;
 
+      // Helper to immediately drop the backing Uint8Array/ArrayBuffer reference from a retired
+      // shadow entry object so GC can reclaim CPU RAM even if a caller briefly held the entry.
+      const releaseEntryData = (entry) => {
+        if (entry && typeof entry === 'object' && !(entry instanceof Uint8Array)) {
+          entry.data = null;
+          entry.dirtyEnd = 0;
+        }
+      };
+
+      // Pre-evict oldest LRU entries BEFORE allocating a new/grown Uint8Array so peak
+      // CPU ArrayBuffer allocation never spikes past maxTotalBytes during world streaming.
+      const evictLruForAdditionalBytes = (additionalBytes, protectId) => {
+        if (additionalBytes <= 0 || this._totalBytes + additionalBytes <= this._maxTotalBytes) {
+          return;
+        }
+        const projectedBytes = this._totalBytes + additionalBytes;
+        if (projectedBytes > this._peakBytes) {
+          this._peakBytes = projectedBytes;
+        }
+        const target = Math.max(0, this._maxTotalBytes - additionalBytes);
+        for (const [oldestId, oldest] of entries) {
+          if (this._totalBytes <= target) {
+            break;
+          }
+          if (oldestId === protectId) {
+            continue;
+          }
+          entries.delete(oldestId);
+          if (this._hasMru && this._mruBufferId === oldestId) {
+            this._hasMru = false;
+            this._mruBufferId = undefined;
+          }
+          const byteLen = getShadowEntryByteLength(oldest);
+          releaseEntryData(oldest);
+          this._totalBytes = Math.max(0, this._totalBytes - byteLen);
+          this._evictions += 1;
+        }
+      };
+
       if (shadow) {
         let wasNormalized = false;
         // Normalize raw Uint8Array entries if inserted externally.
@@ -339,21 +378,26 @@
           wasNormalized = true;
         }
 
-        const prevByteLen = shadow.data.byteLength;
+        const prevByteLen = shadow.data ? shadow.data.byteLength : 0;
         const neededSize = hasExplicitSize
           ? targetAllocSize
           : Math.max(prevByteLen, targetAllocSize);
 
         if (neededSize > prevByteLen) {
+          evictLruForAdditionalBytes(neededSize - prevByteLen, bufferId);
           const grown = new Uint8Array(neededSize);
-          grown.set(shadow.data, 0);
+          if (shadow.data && prevByteLen > 0) {
+            grown.set(shadow.data, 0);
+          }
           shadow.data = grown;
           deltaBytes = neededSize - prevByteLen;
           this._totalBytes += deltaBytes;
         } else if (hasExplicitSize && targetAllocSize < prevByteLen) {
           // Buffer was resized smaller without drop: reallocate to match exact bufferByteSize.
           const shrunk = new Uint8Array(targetAllocSize);
-          shrunk.set(shadow.data.subarray(0, targetAllocSize), 0);
+          if (shadow.data) {
+            shrunk.set(shadow.data.subarray(0, targetAllocSize), 0);
+          }
           shadow.data = shrunk;
           shadow.dirtyEnd = Math.min(shadow.dirtyEnd, targetAllocSize);
           deltaBytes = targetAllocSize - prevByteLen;
@@ -371,6 +415,7 @@
           }
         }
       } else {
+        evictLruForAdditionalBytes(targetAllocSize, bufferId);
         shadow = { data: new Uint8Array(targetAllocSize), dirtyEnd: 0 };
         deltaBytes = targetAllocSize;
         this._totalBytes += targetAllocSize;
@@ -408,6 +453,7 @@
             this._mruBufferId = undefined;
           }
           const byteLen = getShadowEntryByteLength(oldest);
+          releaseEntryData(oldest);
           this._totalBytes = Math.max(0, this._totalBytes - byteLen);
           this._evictions += 1;
         }
@@ -425,7 +471,8 @@
     }
 
     /**
-     * Remove one shadow entry by `bufferId` and reclaim its byte accounting.
+     * Remove one shadow entry by `bufferId` and reclaim its byte accounting,
+     * immediately releasing the entry's backing Uint8Array/ArrayBuffer reference.
      *
      * @param {number | string} bufferId
      * @returns {boolean}
@@ -441,6 +488,10 @@
         this._mruBufferId = undefined;
       }
       const byteLen = getShadowEntryByteLength(shadow);
+      if (shadow && typeof shadow === 'object' && !(shadow instanceof Uint8Array)) {
+        shadow.data = null;
+        shadow.dirtyEnd = 0;
+      }
       this._totalBytes = Math.max(0, this._totalBytes - byteLen);
       return true;
     }
@@ -467,6 +518,10 @@
         if (target === 0) {
           for (const oldest of entries.values()) {
             const byteLen = getShadowEntryByteLength(oldest);
+            if (oldest && typeof oldest === 'object' && !(oldest instanceof Uint8Array)) {
+              oldest.data = null;
+              oldest.dirtyEnd = 0;
+            }
             evictedCount += 1;
             reclaimedBytes += byteLen;
           }
@@ -485,6 +540,10 @@
               this._mruBufferId = undefined;
             }
             const byteLen = getShadowEntryByteLength(oldest);
+            if (oldest && typeof oldest === 'object' && !(oldest instanceof Uint8Array)) {
+              oldest.data = null;
+              oldest.dirtyEnd = 0;
+            }
             this._totalBytes = Math.max(0, this._totalBytes - byteLen);
             evictedCount += 1;
             reclaimedBytes += byteLen;
@@ -511,13 +570,44 @@
     }
 
     /**
-     * Drop all stored shadow buffers immediately.
+     * Respond to a lossless memory-pressure level (`normal` | `low` | `moderate` | `high` | `critical`)
+     * by trimming redundant CPU recovery shadows already resident in VRAM.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     */
+    onMemoryPressure(level) {
+      const normalized = typeof level === 'string' ? level.trim().toLowerCase() : 'normal';
+      if (normalized === 'critical') {
+        return this.trimToBytes(0);
+      }
+      if (normalized === 'high') {
+        return this.trimToBytes(Math.floor(this._maxTotalBytes * 0.25));
+      }
+      if (normalized === 'moderate') {
+        return this.trimToBytes(Math.floor(this._maxTotalBytes * 0.5));
+      }
+      return {
+        evictedCount: 0,
+        reclaimedBytes: 0,
+        remainingBytes: this._totalBytes,
+        remainingCount: this._entries.size,
+      };
+    }
+
+    /**
+     * Drop all stored shadow buffers immediately and release backing ArrayBuffer references.
      *
      * @returns {{ clearedCount: number, clearedBytes: number }}
      */
     clear() {
       const clearedCount = this._entries.size;
       const clearedBytes = this._totalBytes;
+      for (const entry of this._entries.values()) {
+        if (entry && typeof entry === 'object' && !(entry instanceof Uint8Array)) {
+          entry.data = null;
+          entry.dirtyEnd = 0;
+        }
+      }
       this._entries.clear();
       this._totalBytes = 0;
       this._hasMru = false;

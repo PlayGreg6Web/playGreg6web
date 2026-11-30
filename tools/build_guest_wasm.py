@@ -3764,6 +3764,11 @@ _IF_CMD_LOADED_RE = re.compile(
     r"(?:CMD_LOADED|['\"]loaded['\"])\s*\)\s*\{)"
 )
 
+_WORKER_ONERROR_THROW_RE = re.compile(
+    r"(?P<head>\bworker\s*\.\s*onerror\s*=\s*(?:function\s*\(\s*(?P<ev1>[A-Za-z_$][\w$]*)\s*\)|\(\s*(?P<ev2>[A-Za-z_$][\w$]*)\s*\)\s*=>|(?P<ev3>[A-Za-z_$][\w$]*)\s*=>)\s*\{[^{}]{0,600}?)"
+    r"\bthrow\s+(?P<thrown>[A-Za-z_$][\w$]*)\s*;"
+)
+
 
 def _find_balanced_call_end(js_text: str, open_paren_idx: int) -> int | None:
     """Return index of the matching `)` for `js_text[open_paren_idx] == '('`."""
@@ -3874,8 +3879,40 @@ def _patch_pthread_cmd_load_throttle(
         " if (_dispatched) return;"
         " _dispatched = true;"
         " if (_hasOwnPost) { _w.postMessage = _origPost; } else { delete _w.postMessage; }"
-        " _origPost.apply(_w, _loadArgs);"
+        " var _settled = false;"
+        " var _onLoadErr = () => {"
+        " if (_settled) return;"
+        " _settled = true;"
+        " if (typeof _w.removeEventListener === 'function') {"
+        " try { _w.removeEventListener('error', _onLoadErr); } catch (_e) {}"
+        " try { _w.removeEventListener('message', _onLoadMsg); } catch (_e) {}"
+        " }"
+        " if (PThread._activeLoads > 0) PThread._activeLoads--;"
+        " PThread._dispatchCmdLoad();"
+        " };"
+        " var _onLoadMsg = (_ev) => {"
+        " var _d = _ev && _ev.data;"
+        " if (_d && (_d.cmd === 'loaded' || _d.cmd === 'CMD_LOADED')) {"
+        " _settled = true;"
+        " if (typeof _w.removeEventListener === 'function') {"
+        " try { _w.removeEventListener('error', _onLoadErr); } catch (_e) {}"
+        " try { _w.removeEventListener('message', _onLoadMsg); } catch (_e) {}"
+        " }"
+        " }"
+        " };"
+        " if (typeof _w.addEventListener === 'function') {"
+        " try { _w.addEventListener('error', _onLoadErr); _w.addEventListener('message', _onLoadMsg); } catch (_e) {}"
+        " }"
+        " var _args = _loadArgs;"
+        " _loadArgs = null;"
+        " try {"
+        " _origPost.apply(_w, _args);"
         " for (var _i = 0; _i < _pending.length; _i++) { _origPost.apply(_w, _pending[_i]); }"
+        " } catch (_err) {"
+        " _pending.length = 0;"
+        " _onLoadErr();"
+        " throw _err;"
+        " }"
         " _pending.length = 0;"
         " };"
         " _w.postMessage = (..._a) => {"
@@ -4040,6 +4077,9 @@ def optimize_split_runtime_js(
             " try { functionsInTableMap = undefined; } catch (_e) {}"
             " }"
             " }"
+            " if (typeof Module !== 'undefined' && Module && Module.wasmBinary) {"
+            " try { Module.wasmBinary = null; } catch (_e) {}"
+            " }"
             " })(); }"
         )
         updated, cleanup_count = _AWAIT_LOAD_DYLIBS_RE.subn(
@@ -4056,6 +4096,25 @@ def optimize_split_runtime_js(
         )
         status["pthread_cmd_load_throttle"] = throttle_ok
         status["pthread_cmd_loaded_dispatch"] = dispatch_ok
+
+    # Harden Emscripten `worker.onerror = (e) => { ... throw e; }` so Chrome surfaces an
+    # informative Error message/location instead of opaque `Uncaught [object ErrorEvent]`.
+    def _wrap_worker_onerror_throw(match: re.Match[str]) -> str:
+        ev_var = match.group("ev1") or match.group("ev2") or match.group("ev3") or ""
+        thrown = match.group("thrown")
+        if thrown != ev_var:
+            return match.group(0)
+        return (
+            f"{match.group('head')}"
+            f"throw ({ev_var} instanceof Error ? {ev_var} : "
+            f"({ev_var} && {ev_var}.error instanceof Error ? {ev_var}.error : "
+            f"new Error('pthread worker error: ' + "
+            f"(({ev_var} && {ev_var}.message) || String({ev_var})) + "
+            f"({ev_var} && {ev_var}.filename ? ' (' + {ev_var}.filename + ':' + "
+            f"({ev_var}.lineno || 0) + ':' + ({ev_var}.colno || 0) + ')' : ''))));"
+        )
+
+    updated = _WORKER_ONERROR_THROW_RE.sub(_wrap_worker_onerror_throw, updated)
 
     any_applied = any(v for k, v in status.items() if k != "already_patched")
     if any_applied:

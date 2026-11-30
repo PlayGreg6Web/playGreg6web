@@ -3102,6 +3102,75 @@
     }
 
     /**
+     * Reclaim all unused (idle) pooled render targets whose idle age satisfies
+     * `currentFrame - entry.lastUsedFrame >= maxIdleFrames`.
+     * Strictly lossless: never destroys currently active/checked-out targets.
+     *
+     * @param {number} [maxIdleFrames=0] Non-negative integer frame threshold.
+     * @returns {{ reclaimedCount: number, reclaimedBytes: number, evictedCount: number, evictedBytes: number }}
+     */
+    reclaimUnused(maxIdleFrames = 0) {
+      this._assertNotDestroyed();
+      const res = this.evictIdle(maxIdleFrames);
+      return {
+        reclaimedCount: res.evictedCount,
+        reclaimedBytes: res.evictedBytes,
+        evictedCount: res.evictedCount,
+        evictedBytes: res.evictedBytes,
+      };
+    }
+
+    /**
+     * Respond to a lossless memory-pressure level (`normal` | `low` | `moderate` | `high` | `critical`)
+     * by evicting idle pooled render targets without ever touching active/in-use targets.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     * @returns {{ level: string, reclaimedCount: number, reclaimedBytes: number, evictedCount: number, evictedBytes: number }}
+     */
+    onMemoryPressure(level) {
+      this._assertNotDestroyed();
+      const normalized = typeof level === 'string' ? level.trim().toLowerCase() : 'normal';
+      let reclaimedCount = 0;
+      let reclaimedBytes = 0;
+
+      if (normalized === 'critical') {
+        const res = this.evictIdle(0);
+        reclaimedCount = res.evictedCount;
+        reclaimedBytes = res.evictedBytes;
+      } else if (normalized === 'high') {
+        const idleRes = this.evictIdle(1);
+        reclaimedCount += idleRes.evictedCount;
+        reclaimedBytes += idleRes.evictedBytes;
+        const target =
+          this._maxPoolBytes === Infinity ? Infinity : Math.floor(this._maxPoolBytes * 0.25);
+        if (target !== Infinity) {
+          const trimRes = this._evictIdleToBudget(target, 0);
+          reclaimedCount += trimRes.evictedCount;
+          reclaimedBytes += trimRes.evictedBytes;
+        }
+      } else if (normalized === 'moderate') {
+        const overRes = this.reclaimOversizedIdle(1);
+        reclaimedCount += overRes.reclaimedCount;
+        reclaimedBytes += overRes.reclaimedBytes;
+        const target =
+          this._maxPoolBytes === Infinity ? Infinity : Math.floor(this._maxPoolBytes * 0.5);
+        if (target !== Infinity) {
+          const trimRes = this._evictIdleToBudget(target, 0);
+          reclaimedCount += trimRes.evictedCount;
+          reclaimedBytes += trimRes.evictedBytes;
+        }
+      }
+
+      return {
+        level: normalized,
+        reclaimedCount,
+        reclaimedBytes,
+        evictedCount: reclaimedCount,
+        evictedBytes: reclaimedBytes,
+      };
+    }
+
+    /**
      * Destroy all currently idle pooled render targets (e.g., on viewport/swapchain resize)
      * while leaving any currently active in-flight targets intact and flagging them for
      * immediate destruction on release so stale pre-resize targets are never reused.

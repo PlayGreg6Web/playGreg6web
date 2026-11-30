@@ -147,6 +147,8 @@
   const MAX_CACHED_BIND_GROUPS = 512;
   const DEFAULT_MAX_DEFERRED_GPU_DESTROYS = 2048;
   const DEFAULT_MAX_DEFERRED_GPU_DESTROY_BYTES = 256 * 1024 * 1024;
+  const HIGH_LIVE_VRAM_PRESSURE_BYTES = 1024 * 1024 * 1024; // 1 GiB live VRAM -> tighter 64 MiB deferred-destroy cap
+  const HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES = 64 * 1024 * 1024;
   const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
   const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
@@ -1049,7 +1051,7 @@
       ) {
         return false;
       }
-      const src =
+      let src =
         rawData instanceof Uint8Array
           ? rawData
           : ArrayBuffer.isView(rawData)
@@ -1126,6 +1128,10 @@
         usage: BUFFER_USAGE.COPY_SRC | BUFFER_USAGE.COPY_DST,
       });
       this._writeBufferChunkedDirect(processor, stagingBuffer, 0, stagedBytes);
+      // Drop CPU-side staging slice references immediately before enqueueing the pass command closure.
+      stagedBytes = null;
+      src = null;
+      rawData = null;
       if (typeof processor._deferGpuDestroy === 'function') {
         processor._deferGpuDestroy(stagingBuffer, bufSize);
       }
@@ -1773,6 +1779,24 @@
             // Ignore resource table deferred destroy flush errors.
           }
         }
+        if (processor.resourceRegistry && typeof processor.resourceRegistry.collect === 'function') {
+          try {
+            const regRes = processor.resourceRegistry.collect(true);
+            deferredDestroysFlushed += toNonNegativeInt(regRes && regRes.destroyedCount, 0);
+          } catch (_) {
+            // Ignore resourceRegistry collect errors during scene transitions.
+          }
+        }
+      } else if (
+        processor.resourceRegistry &&
+        typeof processor.resourceRegistry.collectFenceDone === 'function'
+      ) {
+        try {
+          const regRes = processor.resourceRegistry.collectFenceDone();
+          deferredDestroysFlushed += toNonNegativeInt(regRes && regRes.destroyedCount, 0);
+        } catch (_) {
+          // Ignore resourceRegistry fence-done collect errors.
+        }
       }
 
       return {
@@ -1827,9 +1851,20 @@
       let bytesReclaimed = 0;
       let deferredDestroysFlushed = 0;
 
-      if (this._fallbackWriteScratch && (normalized === 'high' || normalized === 'critical')) {
-        bytesReclaimed += this._fallbackWriteScratch.byteLength;
-        this._fallbackWriteScratch = null;
+      if (normalized === 'high' || normalized === 'critical') {
+        if (this._fallbackWriteScratch) {
+          bytesReclaimed += this._fallbackWriteScratch.byteLength;
+          this._fallbackWriteScratch = null;
+        }
+        if (processor._directWriteScratch) {
+          bytesReclaimed += processor._directWriteScratch.byteLength;
+          processor._directWriteScratch = null;
+        }
+        if (processor._cachedCmdBuffer && processor._cachedCmdBuffer.byteLength > 4 * 1024 * 1024) {
+          bytesReclaimed += processor._cachedCmdBuffer.byteLength;
+          processor._cachedCmdBuffer = null;
+          processor._cachedCmdView = null;
+        }
       }
 
       if (
@@ -1846,6 +1881,35 @@
       }
 
       if (
+        processor.rtPool &&
+        !processor.rtPool.isDestroyed &&
+        (normalized === 'moderate' || normalized === 'high' || normalized === 'critical')
+      ) {
+        try {
+          if (typeof processor.rtPool.onMemoryPressure === 'function') {
+            const rtPoolRes = processor.rtPool.onMemoryPressure(normalized);
+            const rtBytes = toNonNegativeInt(rtPoolRes && rtPoolRes.reclaimedBytes, 0);
+            bytesReclaimed += rtBytes;
+            if (rtBytes > 0) {
+              processor._reclaimedOversizedBytes += rtBytes;
+            }
+          } else if (typeof processor.rtPool.reclaimUnused === 'function') {
+            const rtPoolRes = processor.rtPool.reclaimUnused(normalized === 'critical' ? 0 : 1);
+            const rtBytes = toNonNegativeInt(
+              rtPoolRes && (rtPoolRes.reclaimedBytes !== undefined ? rtPoolRes.reclaimedBytes : rtPoolRes.evictedBytes),
+              0
+            );
+            bytesReclaimed += rtBytes;
+            if (rtBytes > 0) {
+              processor._reclaimedOversizedBytes += rtBytes;
+            }
+          }
+        } catch (_) {
+          // Ignore RT pool pressure errors.
+        }
+      }
+
+      if (
         processor.resourceTable &&
         !processor.resourceTable._destroyed &&
         typeof processor.resourceTable.onMemoryPressure === 'function'
@@ -1857,27 +1921,50 @@
 
       if (
         processor.replayShadows &&
-        typeof processor.replayShadows.trimToBytes === 'function' &&
         (normalized === 'moderate' || normalized === 'high' || normalized === 'critical')
       ) {
-        const maxTotal =
-          typeof processor._shadowBufferTotalMaxBytes === 'number' && processor._shadowBufferTotalMaxBytes > 0
-            ? processor._shadowBufferTotalMaxBytes
-            : 64 * 1024 * 1024;
-        const shadowTarget =
-          normalized === 'critical'
-            ? 0
-            : normalized === 'high'
-              ? Math.floor(maxTotal * 0.25)
-              : Math.floor(maxTotal * 0.5);
-        const sRes = processor.replayShadows.trimToBytes(shadowTarget);
-        bytesReclaimed += toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+        if (typeof processor.replayShadows.onMemoryPressure === 'function') {
+          const sRes = processor.replayShadows.onMemoryPressure(normalized);
+          bytesReclaimed += toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+        } else if (typeof processor.replayShadows.trimToBytes === 'function') {
+          const maxTotal =
+            typeof processor._shadowBufferTotalMaxBytes === 'number' && processor._shadowBufferTotalMaxBytes > 0
+              ? processor._shadowBufferTotalMaxBytes
+              : 64 * 1024 * 1024;
+          const shadowTarget =
+            normalized === 'critical'
+              ? 0
+              : normalized === 'high'
+                ? Math.floor(maxTotal * 0.25)
+                : Math.floor(maxTotal * 0.5);
+          const sRes = processor.replayShadows.trimToBytes(shadowTarget);
+          bytesReclaimed += toNonNegativeInt(sRes && sRes.reclaimedBytes, 0);
+        }
+      }
+
+      const frameActive =
+        typeof processor._isFrameOrBatchActive === 'function' && processor._isFrameOrBatchActive();
+      if (processor.resourceRegistry) {
+        try {
+          if (typeof processor.resourceRegistry.onMemoryPressure === 'function') {
+            const regRes = processor.resourceRegistry.onMemoryPressure(normalized, {
+              force: normalized === 'critical' && !frameActive,
+            });
+            deferredDestroysFlushed += toNonNegativeInt(regRes && regRes.destroyedCount, 0);
+            bytesReclaimed += toNonNegativeInt(regRes && regRes.freedBytes, 0);
+          } else if (typeof processor.resourceRegistry.collect === 'function') {
+            const regRes = processor.resourceRegistry.collect(normalized === 'critical' && !frameActive);
+            deferredDestroysFlushed += toNonNegativeInt(regRes && regRes.destroyedCount, 0);
+            bytesReclaimed += toNonNegativeInt(regRes && regRes.freedBytes, 0);
+          }
+        } catch (_) {
+          // Ignore resourceRegistry pressure errors.
+        }
       }
 
       if (
         (normalized === 'high' || normalized === 'critical') &&
-        typeof processor._isFrameOrBatchActive === 'function' &&
-        !processor._isFrameOrBatchActive() &&
+        !frameActive &&
         typeof processor._drainDeferredGpuDestroys === 'function'
       ) {
         deferredDestroysFlushed += toNonNegativeInt(
@@ -2012,11 +2099,20 @@
           if (recordedBytes > 0) {
             processor._pendingDeferredDestroyBytes += recordedBytes;
           }
-          // W371 (#1077): Prevent unbounded pre-present deferred-destroy accumulation during
+          // W371 / #1077: Prevent unbounded pre-present deferred-destroy accumulation during
           // long loading bursts where many buffers/textures are overwritten before Present.
+          // Under high live VRAM (>= 1 GiB), tighten the high-water byte cap to 64 MiB so
+          // churned world-streaming textures are destroyed promptly instead of ballooning peak VRAM.
+          const liveVramBytes =
+            (typeof processor._liveTextureBytes === 'number' ? processor._liveTextureBytes : 0) +
+            (typeof processor._liveBufferBytes === 'number' ? processor._liveBufferBytes : 0);
+          const underHighLiveVram = liveVramBytes >= HIGH_LIVE_VRAM_PRESSURE_BYTES;
+          const effectiveMaxDestroyBytes = underHighLiveVram
+            ? Math.min(processor._maxDeferredGpuDestroyBytes, HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES)
+            : processor._maxDeferredGpuDestroyBytes;
           if (
             processor._deferredGpuDestroys.length >= processor._maxDeferredGpuDestroys ||
-            processor._pendingDeferredDestroyBytes >= processor._maxDeferredGpuDestroyBytes
+            processor._pendingDeferredDestroyBytes >= effectiveMaxDestroyBytes
           ) {
             if (processor._pendingEncoder !== null && !processor._hasPendingUploadCommands) {
               processor._pendingEncoder = null;
@@ -2024,12 +2120,30 @@
             if (processor._pendingEncoder !== null && processor._hasPendingUploadCommands) {
               processor._deferredHighWaterFlushes += 1;
               processor._flushPendingUploads(false);
+              if (
+                processor._pendingEncoder === null &&
+                (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0)
+              ) {
+                processor._drainDeferredGpuDestroys();
+              }
             } else if (
               processor._pendingEncoder === null &&
               (!Array.isArray(processor._passCommands) || processor._passCommands.length === 0)
             ) {
               processor._deferredHighWaterFlushes += 1;
               processor._drainDeferredGpuDestroys();
+            }
+            if (underHighLiveVram) {
+              if (this._fallbackWriteScratch) {
+                this._fallbackWriteScratch = null;
+              }
+              if (
+                processor.replayShadows &&
+                typeof processor.replayShadows.trimToBytes === 'function' &&
+                processor.replayShadows.totalBytes > 16 * 1024 * 1024
+              ) {
+                processor.replayShadows.trimToBytes(16 * 1024 * 1024);
+              }
             }
           }
         }
@@ -2435,6 +2549,13 @@
         let retired = false;
         if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
           retired = Boolean(processor.resourceRegistry.retire('buffer', id));
+          if (
+            retired &&
+            processor.resourceRegistry._hasFenceDonePending &&
+            typeof processor.resourceRegistry.collectFenceDone === 'function'
+          ) {
+            processor.resourceRegistry.collectFenceDone();
+          }
         }
         if (!retired) {
           processor._retireOrDestroyGpuResource(existing, deferredBytes);
@@ -2455,6 +2576,9 @@
         if (processor._textureViewCache) {
           processor._textureViewCache.delete(existing);
         }
+        if (this._queuedCopyTextures.size > 0) {
+          this._queuedCopyTextures.delete(existing);
+        }
         if (processor._bindGroupDeps && processor._bindGroupDeps.size > 0) {
           processor._invalidateBindGroupReuseFor(`tex:${id}`, existing);
         }
@@ -2469,6 +2593,19 @@
         if (processor.resourceRegistry && typeof processor.resourceRegistry.retire === 'function') {
           retiredTex = Boolean(processor.resourceRegistry.retire('texture', id));
           processor.resourceRegistry.retire('textureView', id);
+          if (
+            processor.resourceRegistry._hasFenceDonePending &&
+            typeof processor.resourceRegistry.collectFenceDone === 'function'
+          ) {
+            processor.resourceRegistry.collectFenceDone();
+          } else if (
+            retiredTex &&
+            typeof processor.resourceRegistry.collect === 'function' &&
+            processor._liveTextureBytes + processor._liveBufferBytes >= HIGH_LIVE_VRAM_PRESSURE_BYTES &&
+            processor.resourceRegistry._pendingRetireBytes >= HIGH_PRESSURE_DEFERRED_GPU_DESTROY_BYTES
+          ) {
+            processor.resourceRegistry.collect(false);
+          }
         }
         if (!retiredTex) {
           processor._retireOrDestroyGpuResource(existing, byteSize);
@@ -5485,6 +5622,7 @@
             }
           );
         }
+        linearOut = null;
         return {
           ok: true,
           usedGpu: false,

@@ -1856,6 +1856,7 @@
       this._activeBytes = 0;
       this._pendingRetireBytes = 0;
       this._peakBytes = 0;
+      this._hasFenceDonePending = false;
 
       this._budgetExceeded = false;
       this._budgetWarningCount = 0;
@@ -2326,6 +2327,7 @@
 
       const resource = entry.resource;
       entry.resource = null;
+      entry.tag = null;
 
       if (resource && typeof resource === 'object' && !this._destroyedResources.has(resource)) {
         this._destroyedResources.add(resource);
@@ -4132,10 +4134,15 @@
             if (generation !== this._generation) {
               return;
             }
+            let markedAny = false;
             for (let i = 0; i < batch.length; i += 1) {
               if (!batch[i].destroyed) {
                 batch[i].fenceDone = true;
+                markedAny = true;
               }
+            }
+            if (markedAny) {
+              this._hasFenceDonePending = true;
             }
           },
           () => {
@@ -4223,6 +4230,7 @@
       }
 
       pending.length = writeIdx;
+      this._hasFenceDonePending = false;
       if (destroyedCount > 0 || freedBytes > 0) {
         this._checkBudget();
       }
@@ -4242,6 +4250,164 @@
      */
     flush(force = false) {
       return this.collect(force);
+    }
+
+    /**
+     * Immediately destroy any pending-retirement entries whose GPU work-done fence
+     * has already resolved, without waiting for `beginFrame()` or touching still-in-flight
+     * resources. O(1) no-op when no fences have completed since the last sweep.
+     *
+     * @returns {{ destroyedCount: number, freedBytes: number, remainingCount: number, pendingRetireBytes: number }}
+     */
+    collectFenceDone() {
+      const pending = this._pendingRetire;
+      const len = pending.length;
+      if (!this._hasFenceDonePending || len === 0) {
+        this._hasFenceDonePending = false;
+        return {
+          destroyedCount: 0,
+          freedBytes: 0,
+          remainingCount: len,
+          pendingRetireBytes: this._pendingRetireBytes,
+        };
+      }
+
+      let destroyedCount = 0;
+      let freedBytes = 0;
+      let writeIdx = 0;
+
+      for (let i = 0; i < len; i += 1) {
+        const entry = pending[i];
+        if (entry.hasFence && entry.fenceDone) {
+          const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
+          const vramKind = entry.vramKind || VRAM_KIND.OTHER;
+          this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
+          this._vramPendingBytesByKind[vramKind] = Math.max(
+            0,
+            this._vramPendingBytesByKind[vramKind] - byteSize
+          );
+          freedBytes += byteSize;
+          if (this._destroyEntry(entry)) {
+            destroyedCount += 1;
+            this._evictedCount += 1;
+            this._evictedBytes += byteSize;
+          }
+        } else {
+          if (writeIdx !== i) {
+            pending[writeIdx] = entry;
+          }
+          writeIdx += 1;
+        }
+      }
+
+      pending.length = writeIdx;
+      this._hasFenceDonePending = false;
+      if (destroyedCount > 0 || freedBytes > 0) {
+        this._checkBudget();
+      }
+
+      return {
+        destroyedCount,
+        freedBytes,
+        remainingCount: writeIdx,
+        pendingRetireBytes: this._pendingRetireBytes,
+      };
+    }
+
+    /**
+     * Reclaim retired deferred-destroy entries down to `targetBytes`. Always collects
+     * fence-completed and epoch-elapsed entries first; when `options.force === true` and
+     * `pendingRetireBytes > targetBytes`, destroys oldest remaining retired entries until
+     * `pendingRetireBytes <= targetBytes`. Never touches live active resources.
+     *
+     * @param {number} [targetBytes=0]
+     * @param {{ force?: boolean }} [options]
+     */
+    trimPendingRetire(targetBytes = 0, options = EMPTY_OBJ) {
+      const safeTarget =
+        typeof targetBytes === 'number' && Number.isFinite(targetBytes) && targetBytes > 0
+          ? Math.floor(targetBytes)
+          : 0;
+      const force = Boolean(options && typeof options === 'object' && options.force === true);
+      const first = this.collect(false);
+      let destroyedCount = first.destroyedCount;
+      let freedBytes = first.freedBytes;
+
+      if (force && this._pendingRetireBytes > safeTarget && this._pendingRetire.length > 0) {
+        const pending = this._pendingRetire;
+        const len = pending.length;
+        let writeIdx = 0;
+        for (let i = 0; i < len; i += 1) {
+          const entry = pending[i];
+          if (this._pendingRetireBytes > safeTarget) {
+            const byteSize = sanitizeNonNegativeCounter(entry.byteSize);
+            const vramKind = entry.vramKind || VRAM_KIND.OTHER;
+            this._pendingRetireBytes = Math.max(0, this._pendingRetireBytes - byteSize);
+            this._vramPendingBytesByKind[vramKind] = Math.max(
+              0,
+              this._vramPendingBytesByKind[vramKind] - byteSize
+            );
+            freedBytes += byteSize;
+            if (this._destroyEntry(entry)) {
+              destroyedCount += 1;
+              this._evictedCount += 1;
+              this._evictedBytes += byteSize;
+            }
+          } else {
+            if (writeIdx !== i) {
+              pending[writeIdx] = entry;
+            }
+            writeIdx += 1;
+          }
+        }
+        pending.length = writeIdx;
+        if (destroyedCount > first.destroyedCount) {
+          this._checkBudget();
+        }
+      }
+
+      return {
+        destroyedCount,
+        freedBytes,
+        remainingCount: this._pendingRetire.length,
+        pendingRetireBytes: this._pendingRetireBytes,
+      };
+    }
+
+    /**
+     * Lossless memory-pressure handler: sweeps externally destroyed handles and collects
+     * completed-fence / epoch-elapsed retired resources without ever downgrading or
+     * destroying live active resources.
+     *
+     * @param {'normal' | 'low' | 'moderate' | 'high' | 'critical'} level
+     * @param {{ force?: boolean }} [options]
+     */
+    onMemoryPressure(level, options = EMPTY_OBJ) {
+      const normalized = typeof level === 'string' ? level.trim().toLowerCase() : 'normal';
+      const force = Boolean(
+        normalized === 'critical' && options && typeof options === 'object' && options.force === true
+      );
+      if (normalized === 'normal' || normalized === 'low') {
+        const fenceCol = this.collectFenceDone();
+        return {
+          level: normalized,
+          destroyedCount: fenceCol.destroyedCount,
+          evictedCount: 0,
+          freedBytes: fenceCol.freedBytes,
+          remainingCount: fenceCol.remainingCount,
+          pendingRetireBytes: fenceCol.pendingRetireBytes,
+        };
+      }
+      const col = this.collect(force);
+      const stale = this.evictStale();
+      return {
+        level: normalized,
+        destroyedCount: col.destroyedCount,
+        evictedCount: stale.evictedCount,
+        freedBytes: col.freedBytes + stale.evictedBytes,
+        remainingCount: col.remainingCount,
+        pendingRetireBytes: this._pendingRetireBytes,
+      };
     }
 
     /**
@@ -4598,6 +4764,7 @@
 
       this._activeBytes = 0;
       this._pendingRetireBytes = 0;
+      this._hasFenceDonePending = false;
       this._budgetExceeded = false;
 
       let destroyedCount = 0;

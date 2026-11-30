@@ -2652,6 +2652,47 @@ function extractFetchRequestMethod(input, init) {
   return 'GET';
 }
 
+function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
+  const safeName = typeof workerName === 'string' && workerName.length > 0 ? workerName : EMSCRIPTEN_PTHREAD_WORKER_NAME;
+  let message = '';
+  let filename = '';
+  let lineno = 0;
+  let colno = 0;
+  let errorName = '';
+  if (ev instanceof Error) {
+    errorName = ev.name || 'Error';
+    message = ev.message || String(ev);
+  } else if (ev && typeof ev === 'object') {
+    const inner = ev.error || ev.reason || null;
+    if (inner instanceof Error || (inner && typeof inner === 'object' && typeof inner.message === 'string')) {
+      errorName = typeof inner.name === 'string' ? inner.name : '';
+      message = inner.message || String(inner);
+    }
+    if (!message && typeof ev.message === 'string') message = ev.message;
+    if (typeof ev.filename === 'string') filename = ev.filename;
+    if (typeof ev.lineno === 'number' && Number.isFinite(ev.lineno) && ev.lineno > 0) lineno = Math.floor(ev.lineno);
+    if (typeof ev.colno === 'number' && Number.isFinite(ev.colno) && ev.colno > 0) colno = Math.floor(ev.colno);
+  } else if (ev !== undefined && ev !== null) {
+    message = String(ev);
+  }
+  if (!message) message = 'uncaught pthread worker error';
+  const isArrayBufferOom = /array\s*buffer\s*allocation\s*failed/i.test(message);
+  const loc = filename ? ` (${extractWasmBasename(filename) || filename}:${lineno}:${colno})` : '';
+  const prefix = errorName && !message.startsWith(errorName) ? `${errorName}: ` : '';
+  const parts = [];
+  if (extra && typeof extra === 'object') {
+    if (Number.isFinite(extra.sharedModuleCount)) parts.push(`sharedModules=${Math.max(0, Math.floor(extra.sharedModuleCount))}`);
+    if (Number.isFinite(extra.sharedModuleHits)) parts.push(`sharedHits=${Math.max(0, Math.floor(extra.sharedModuleHits))}`);
+    if (Number.isFinite(extra.pthreadActiveCount)) parts.push(`activePthreads=${Math.max(0, Math.floor(extra.pthreadActiveCount))}`);
+  }
+  const suffix = parts.length > 0 ? ` [${parts.join(', ')}]` : '';
+  return {
+    workerName: safeName, errorName: errorName || null, message, filename: filename || null,
+    lineno, colno, isArrayBufferOom,
+    formatted: `pthread worker "${safeName}" error: ${prefix}${message}${loc}${suffix}`,
+  };
+}
+
 function createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToModule, ResponseCtor) {
   const makeTaggedCopy = () => {
     const copy = stubBytes.slice();
@@ -2663,246 +2704,258 @@ function createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToMod
     try {
       const resp = new ResponseCtor(stubBytes, {
         status: 200,
-        headers: {
-          'content-type': 'application/wasm',
-          'content-length': contentLength,
-        },
+        headers: { 'content-type': 'application/wasm', 'content-length': contentLength },
       });
-      try {
-        Object.defineProperty(resp, 'url', { value: url, configurable: true });
-      } catch {
-        // Ignore if Response.url is non-configurable in a custom harness.
-      }
+      try { Object.defineProperty(resp, 'url', { value: url, configurable: true }); } catch {}
       resp.arrayBuffer = () => Promise.resolve(makeTaggedCopy().buffer);
       resp.bytes = () => Promise.resolve(makeTaggedCopy());
+      resp.clone = () => createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToModule, ResponseCtor);
       return resp;
-    } catch {
-      // Fall back to lightweight Response-like stub below.
-    }
+    } catch {}
   }
-  const headerMap = new Map([
-    ['content-type', 'application/wasm'],
-    ['content-length', contentLength],
-  ]);
+  const headerMap = new Map([['content-type', 'application/wasm'], ['content-length', contentLength]]);
   return {
-    ok: true,
-    status: 200,
-    statusText: 'OK',
-    url,
-    bodyUsed: false,
+    ok: true, status: 200, statusText: 'OK', url, bodyUsed: false,
     headers: {
-      get(name) {
-        return headerMap.get(String(name || '').toLowerCase()) || null;
-      },
-      has(name) {
-        return headerMap.has(String(name || '').toLowerCase());
-      },
+      get: (n) => headerMap.get(String(n || '').toLowerCase()) || null,
+      has: (n) => headerMap.has(String(n || '').toLowerCase()),
     },
-    arrayBuffer() {
-      this.bodyUsed = true;
-      return Promise.resolve(makeTaggedCopy().buffer);
-    },
-    bytes() {
-      this.bodyUsed = true;
-      return Promise.resolve(makeTaggedCopy());
-    },
-    body: {
-      cancel() {
-        return Promise.resolve();
-      },
-    },
+    arrayBuffer() { this.bodyUsed = true; return Promise.resolve(makeTaggedCopy().buffer); },
+    bytes() { this.bodyUsed = true; return Promise.resolve(makeTaggedCopy()); },
+    clone() { return createSharedWasmStubResponse(url, stubBytes, cachedMod, stubBufferToModule, ResponseCtor); },
+    body: { cancel: () => Promise.resolve() },
   };
 }
 
 /**
- * Install a lightweight `fetch` + `WebAssembly.{compile,Module,instantiate,compileStreaming,
- * instantiateStreaming}` shim on `globalScope` so precompiled side modules (`guest_part_*.wasm`)
- * never re-fetch or allocate 908 MB `ArrayBuffer`s in the coordinator or dynamically spawned
- * Emscripten pthread workers (#663, #1077).
+ * Install a lightweight `fetch` + `XMLHttpRequest` + `WebAssembly.{compile,Module,instantiate,
+ * compileStreaming,instantiateStreaming}` guard on `globalScope` so precompiled side modules
+ * (`guest_part_*.wasm`) never re-fetch or allocate 800+ MiB `ArrayBuffer`s in the coordinator or
+ * dynamically spawned Emscripten pthread workers, and non-streaming compiles are captured back
+ * into the shared compiled-module cache (#663, #1077, #2419).
  */
-function installSharedWasmModuleShim(globalScope, options = {}) {
-  if (loaderWasmImportsApi) {
-    return loaderWasmImportsApi.installSharedWasmModuleShim(globalScope, options);
-  }
+function installCoordinatorSharedWasmGuard(globalScope, options = {}) {
   const safeOpts = options && typeof options === 'object' ? options : {};
-  const resolveSharedModule =
-    typeof safeOpts.resolveSharedModule === 'function' ? safeOpts.resolveSharedModule : null;
-  const onModuleCompiled =
-    typeof safeOpts.onModuleCompiled === 'function' ? safeOpts.onModuleCompiled : null;
+  const resolveSharedModule = typeof safeOpts.resolveSharedModule === 'function' ? safeOpts.resolveSharedModule : null;
+  const onModuleCompiled = typeof safeOpts.onModuleCompiled === 'function' ? safeOpts.onModuleCompiled : null;
   if (!globalScope || (!resolveSharedModule && !onModuleCompiled)) {
     return function noopRestore() {};
   }
 
   const fetchScope = safeOpts.fetchScope || globalScope;
-  const wasmNs =
-    safeOpts.wasmNs ||
-    (globalScope.WebAssembly && typeof globalScope.WebAssembly === 'object'
-      ? globalScope.WebAssembly
-      : null);
-  const ResponseCtor =
-    (fetchScope && typeof fetchScope.Response === 'function' ? fetchScope.Response : null) ||
-    (typeof Response === 'function' ? Response : null);
-  const OriginalFetch =
-    fetchScope && typeof fetchScope.fetch === 'function' ? fetchScope.fetch : null;
-  const OriginalModule =
-    wasmNs && typeof wasmNs.Module === 'function' ? wasmNs.Module : null;
-  const OriginalCompile =
-    wasmNs && typeof wasmNs.compile === 'function' ? wasmNs.compile : null;
-  const OriginalInstantiate =
-    wasmNs && typeof wasmNs.instantiate === 'function' ? wasmNs.instantiate : null;
-  const OriginalCompileStreaming =
-    wasmNs && typeof wasmNs.compileStreaming === 'function' ? wasmNs.compileStreaming : null;
-  const OriginalInstantiateStreaming =
-    wasmNs && typeof wasmNs.instantiateStreaming === 'function'
-      ? wasmNs.instantiateStreaming
-      : null;
-  const OriginalInstance =
-    wasmNs && typeof wasmNs.Instance === 'function' ? wasmNs.Instance : null;
+  const wasmNs = safeOpts.wasmNs || (globalScope.WebAssembly && typeof globalScope.WebAssembly === 'object' ? globalScope.WebAssembly : null);
+  const ResponseCtor = (fetchScope && typeof fetchScope.Response === 'function' ? fetchScope.Response : null) || (typeof Response === 'function' ? Response : null);
+  const OriginalFetch = fetchScope && typeof fetchScope.fetch === 'function' ? fetchScope.fetch : null;
+  const OriginalXHR = fetchScope && typeof fetchScope.XMLHttpRequest === 'function' ? fetchScope.XMLHttpRequest : null;
+  const OriginalModule = wasmNs && typeof wasmNs.Module === 'function' ? wasmNs.Module : null;
+  const OriginalCompile = wasmNs && typeof wasmNs.compile === 'function' ? wasmNs.compile : null;
+  const OriginalInstantiate = wasmNs && typeof wasmNs.instantiate === 'function' ? wasmNs.instantiate : null;
+  const OriginalCompileStreaming = wasmNs && typeof wasmNs.compileStreaming === 'function' ? wasmNs.compileStreaming : null;
+  const OriginalInstantiateStreaming = wasmNs && typeof wasmNs.instantiateStreaming === 'function' ? wasmNs.instantiateStreaming : null;
+  const OriginalInstance = wasmNs && typeof wasmNs.Instance === 'function' ? wasmNs.Instance : null;
+  const modCheckNs = { Module: OriginalModule };
 
   const stubBufferToModule = new WeakMap();
   const stubBytesByModule = new WeakMap();
+  const fetchedBufferToUrl = new WeakMap();
 
   const cancelResponseBodyQuietly = (resp) => {
     try {
       if (resp && resp.body && typeof resp.body.cancel === 'function' && !resp.bodyUsed) {
         const p = resp.body.cancel();
-        if (p && typeof p.catch === 'function') {
-          p.catch(() => {});
-        }
+        if (p && typeof p.catch === 'function') p.catch(() => {});
       }
-    } catch {
-      // Ignore body cancel errors on mock or already-consumed Response objects.
-    }
+    } catch {}
   };
 
   const getOrBuildStubBytes = (cachedMod, rawUrl) => {
     let stub = stubBytesByModule.get(cachedMod);
     if (!stub) {
-      const key = extractWasmBasename(rawUrl) || rawUrl;
-      stub = buildSharedWasmModuleDylinkStub(cachedMod, key, { Module: OriginalModule });
+      stub = buildSharedWasmModuleDylinkStub(cachedMod, extractWasmBasename(rawUrl) || rawUrl, modCheckNs);
       stubBytesByModule.set(cachedMod, stub);
     }
     return stub;
   };
 
   const resolveCachedModuleFromBytes = (source) => {
-    if (!source || typeof source !== 'object') {
-      return null;
-    }
-    if (isCompiledWasmModule(source, { Module: OriginalModule })) {
-      return null;
-    }
+    if (!source || typeof source !== 'object' || isCompiledWasmModule(source, modCheckNs)) return null;
     const backing = ArrayBuffer.isView(source) ? source.buffer : source;
     if (backing && typeof backing === 'object') {
       const direct = stubBufferToModule.get(backing);
-      if (direct && isCompiledWasmModule(direct, { Module: OriginalModule })) {
-        return direct;
-      }
+      if (direct && isCompiledWasmModule(direct, modCheckNs)) return direct;
     }
     if (resolveSharedModule) {
       const stubKey = extractSharedWasmStubKey(source);
       if (stubKey) {
         const matched = resolveSharedModule(stubKey);
-        if (isCompiledWasmModule(matched, { Module: OriginalModule })) {
-          return matched;
-        }
+        if (isCompiledWasmModule(matched, modCheckNs)) return matched;
       }
     }
     return null;
   };
 
+  const takeFetchedUrlForBytes = (source) => {
+    if (!onModuleCompiled || !source || typeof source !== 'object') return '';
+    const backing = ArrayBuffer.isView(source) ? source.buffer : source;
+    if (!backing || typeof backing !== 'object') return '';
+    const url = fetchedBufferToUrl.get(backing) || '';
+    if (url) fetchedBufferToUrl.delete(backing);
+    return url;
+  };
+
+  const notifyCompiledFromUrl = (url, compiledMod, streaming) => {
+    if (!isCompiledWasmModule(compiledMod, modCheckNs)) return;
+    if (streaming && loaderWasmImportsApi && typeof loaderWasmImportsApi.recordStreamingSideModuleCompile === 'function') {
+      const base = extractWasmBasename(url);
+      if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) loaderWasmImportsApi.recordStreamingSideModuleCompile(1);
+    }
+    if (url && onModuleCompiled) {
+      try { onModuleCompiled(url, compiledMod, { streaming: Boolean(streaming) }); } catch {}
+    }
+  };
+
   let WrappedFetch = null;
-  if (OriginalFetch && resolveSharedModule) {
+  if (OriginalFetch && (resolveSharedModule || onModuleCompiled)) {
     WrappedFetch = function wrappedSharedWasmFetch(input, init) {
-      const method = extractFetchRequestMethod(input, init);
-      if (method === 'GET') {
-        const rawUrl = extractFetchRequestUrl(input);
-        if (rawUrl) {
-          const cachedMod = resolveSharedModule(rawUrl);
-          if (isCompiledWasmModule(cachedMod, { Module: OriginalModule })) {
-            const stubBytes = getOrBuildStubBytes(cachedMod, rawUrl);
-            return Promise.resolve(
-              createSharedWasmStubResponse(
-                rawUrl,
-                stubBytes,
-                cachedMod,
-                stubBufferToModule,
-                ResponseCtor,
-              ),
-            );
-          }
+      const rawUrl = extractFetchRequestMethod(input, init) === 'GET' ? extractFetchRequestUrl(input) : '';
+      if (rawUrl && resolveSharedModule) {
+        const cachedMod = resolveSharedModule(rawUrl);
+        if (isCompiledWasmModule(cachedMod, modCheckNs)) {
+          return Promise.resolve(createSharedWasmStubResponse(rawUrl, getOrBuildStubBytes(cachedMod, rawUrl), cachedMod, stubBufferToModule, ResponseCtor));
         }
       }
-      return OriginalFetch.apply(this || fetchScope, arguments);
+      const fetchRes = OriginalFetch.apply(this || fetchScope, arguments);
+      if (onModuleCompiled && rawUrl && GUEST_SIDE_MODULE_BASENAME_RE.test(extractWasmBasename(rawUrl)) && fetchRes && typeof fetchRes.then === 'function') {
+        return fetchRes.then((resp) => {
+          if (resp && typeof resp === 'object') {
+            if (typeof resp.arrayBuffer === 'function') {
+              const origAb = resp.arrayBuffer;
+              try {
+                resp.arrayBuffer = function trackedAb() {
+                  return Promise.resolve(origAb.apply(this, arguments)).then((buf) => {
+                    if (buf && typeof buf === 'object') fetchedBufferToUrl.set(buf, rawUrl);
+                    return buf;
+                  });
+                };
+              } catch {}
+            }
+            if (typeof resp.bytes === 'function') {
+              const origBytes = resp.bytes;
+              try {
+                resp.bytes = function trackedBytes() {
+                  return Promise.resolve(origBytes.apply(this, arguments)).then((u8) => {
+                    if (u8 && u8.buffer && typeof u8.buffer === 'object') fetchedBufferToUrl.set(u8.buffer, rawUrl);
+                    return u8;
+                  });
+                };
+              } catch {}
+            }
+          }
+          return resp;
+        });
+      }
+      return fetchRes;
     };
-    try {
-      fetchScope.fetch = WrappedFetch;
-    } catch {
-      WrappedFetch = null;
-    }
+    try { fetchScope.fetch = WrappedFetch; } catch { WrappedFetch = null; }
+  }
+
+  let WrappedXHR = null;
+  if (OriginalXHR && resolveSharedModule) {
+    WrappedXHR = function WrappedSharedWasmXHR() {
+      const xhr = new OriginalXHR();
+      const origOpen = typeof xhr.open === 'function' ? xhr.open.bind(xhr) : null;
+      const origSend = typeof xhr.send === 'function' ? xhr.send.bind(xhr) : null;
+      let hitUrl = '';
+      let hitAsync = true;
+      let hitMod = null;
+      if (origOpen && origSend) {
+        xhr.open = function wrappedXhrOpen(method, url, asyncFlag) {
+          hitUrl = extractFetchRequestUrl(url);
+          hitAsync = asyncFlag !== false;
+          hitMod = null;
+          if ((typeof method === 'string' ? method.trim().toUpperCase() : 'GET') === 'GET' && hitUrl) {
+            const candidate = resolveSharedModule(hitUrl);
+            if (isCompiledWasmModule(candidate, modCheckNs)) { hitMod = candidate; return undefined; }
+          }
+          return origOpen.apply(xhr, arguments);
+        };
+        xhr.send = function wrappedXhrSend() {
+          if (hitMod) {
+            const copy = getOrBuildStubBytes(hitMod, hitUrl).slice();
+            stubBufferToModule.set(copy.buffer, hitMod);
+            const val = xhr.responseType === 'arraybuffer' ? copy.buffer : copy;
+            try {
+              Object.defineProperty(xhr, 'readyState', { value: 4, configurable: true });
+              Object.defineProperty(xhr, 'status', { value: 200, configurable: true });
+              Object.defineProperty(xhr, 'statusText', { value: 'OK', configurable: true });
+              Object.defineProperty(xhr, 'response', { value: val, configurable: true });
+              Object.defineProperty(xhr, 'responseURL', { value: hitUrl, configurable: true });
+            } catch {}
+            const fire = () => {
+              try { if (typeof xhr.onreadystatechange === 'function') xhr.onreadystatechange(); } catch {}
+              try { if (typeof xhr.onload === 'function') xhr.onload(); } catch {}
+            };
+            if (hitAsync) Promise.resolve().then(fire); else fire();
+            return undefined;
+          }
+          return origSend.apply(xhr, arguments);
+        };
+      }
+      return xhr;
+    };
+    try { fetchScope.XMLHttpRequest = WrappedXHR; } catch { WrappedXHR = null; }
   }
 
   let WrappedModule = null;
-  if (OriginalModule && resolveSharedModule) {
+  if (OriginalModule && (resolveSharedModule || onModuleCompiled)) {
     WrappedModule = new Proxy(OriginalModule, {
       construct(target, args, newTarget) {
+        let fetchedUrl = '';
         if (args.length >= 1) {
           const cachedMod = resolveCachedModuleFromBytes(args[0]);
-          if (cachedMod) {
-            return cachedMod;
-          }
+          if (cachedMod) return cachedMod;
+          fetchedUrl = takeFetchedUrlForBytes(args[0]);
         }
-        const targetNew = newTarget === WrappedModule ? target : newTarget;
-        return Reflect.construct(target, args, targetNew);
+        const compiledMod = Reflect.construct(target, args, newTarget === WrappedModule ? target : newTarget);
+        if (fetchedUrl) notifyCompiledFromUrl(fetchedUrl, compiledMod, false);
+        return compiledMod;
       },
     });
-    try {
-      wasmNs.Module = WrappedModule;
-    } catch {
-      WrappedModule = null;
-    }
+    try { wasmNs.Module = WrappedModule; } catch { WrappedModule = null; }
   }
 
   let WrappedCompile = null;
-  if (OriginalCompile && resolveSharedModule) {
+  if (OriginalCompile && (resolveSharedModule || onModuleCompiled)) {
     WrappedCompile = function wrappedSharedWasmCompile(bytes) {
       const cachedMod = resolveCachedModuleFromBytes(bytes);
-      if (cachedMod) {
-        bytes = null;
-        return Promise.resolve(cachedMod);
-      }
+      if (cachedMod) { bytes = null; return Promise.resolve(cachedMod); }
+      const fetchedUrl = takeFetchedUrlForBytes(bytes);
       const p = OriginalCompile.apply(wasmNs, arguments);
       bytes = null;
-      return p;
+      return fetchedUrl && p && typeof p.then === 'function'
+        ? p.then((m) => { notifyCompiledFromUrl(fetchedUrl, m, false); return m; })
+        : p;
     };
-    try {
-      wasmNs.compile = WrappedCompile;
-    } catch {
-      WrappedCompile = null;
-    }
+    try { wasmNs.compile = WrappedCompile; } catch { WrappedCompile = null; }
   }
 
   let WrappedInstantiate = null;
-  if (OriginalInstantiate && resolveSharedModule && safeOpts.wrapInstantiate !== false) {
+  if (OriginalInstantiate && (resolveSharedModule || onModuleCompiled) && safeOpts.wrapInstantiate !== false) {
     WrappedInstantiate = function wrappedSharedWasmInstantiate(moduleOrBytes, imports) {
       const cachedMod = resolveCachedModuleFromBytes(moduleOrBytes);
       if (cachedMod) {
         moduleOrBytes = null;
-        const instPromise =
-          arguments.length >= 2
-            ? OriginalInstantiate.call(wasmNs, cachedMod, imports)
-            : OriginalInstantiate.call(wasmNs, cachedMod);
-        return Promise.resolve(instPromise).then((instance) => ({ instance, module: cachedMod }));
+        const instP = arguments.length >= 2 ? OriginalInstantiate.call(wasmNs, cachedMod, imports) : OriginalInstantiate.call(wasmNs, cachedMod);
+        return Promise.resolve(instP).then((instance) => ({ instance, module: cachedMod }));
       }
+      const fetchedUrl = takeFetchedUrlForBytes(moduleOrBytes);
       const p = OriginalInstantiate.apply(wasmNs, arguments);
       moduleOrBytes = null;
-      return p;
+      return fetchedUrl && p && typeof p.then === 'function'
+        ? p.then((inst) => { if (inst && inst.module) notifyCompiledFromUrl(fetchedUrl, inst.module, false); return inst; })
+        : p;
     };
-    try {
-      wasmNs.instantiate = WrappedInstantiate;
-    } catch {
-      WrappedInstantiate = null;
-    }
+    try { wasmNs.instantiate = WrappedInstantiate; } catch { WrappedInstantiate = null; }
   }
 
   let WrappedCompileStreaming = null;
@@ -2912,7 +2965,7 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
         const respUrl = resp && typeof resp.url === 'string' ? resp.url : '';
         if (respUrl && resolveSharedModule) {
           const cachedMod = resolveSharedModule(respUrl);
-          if (isCompiledWasmModule(cachedMod, { Module: OriginalModule })) {
+          if (isCompiledWasmModule(cachedMod, modCheckNs)) {
             cancelResponseBodyQuietly(resp);
             resp = null;
             return cachedMod;
@@ -2921,115 +2974,64 @@ function installSharedWasmModuleShim(globalScope, options = {}) {
         const streamPromise = OriginalCompileStreaming.call(wasmNs, Promise.resolve(resp));
         resp = null;
         return streamPromise.then((compiledMod) => {
-          if (respUrl && onModuleCompiled && isCompiledWasmModule(compiledMod, { Module: OriginalModule })) {
-            try {
-              onModuleCompiled(respUrl, compiledMod, { streaming: true });
-            } catch {
-              // Capture hook failures must never break compilation.
-            }
-          }
+          notifyCompiledFromUrl(respUrl, compiledMod, true);
           return compiledMod;
         });
       });
     };
-    try {
-      wasmNs.compileStreaming = WrappedCompileStreaming;
-    } catch {
-      WrappedCompileStreaming = null;
-    }
+    try { wasmNs.compileStreaming = WrappedCompileStreaming; } catch { WrappedCompileStreaming = null; }
   }
 
   let WrappedInstantiateStreaming = null;
-  if (
-    OriginalInstantiateStreaming &&
-    (resolveSharedModule || onModuleCompiled) &&
-    safeOpts.wrapInstantiateStreaming !== false
-  ) {
+  if (OriginalInstantiateStreaming && (resolveSharedModule || onModuleCompiled) && safeOpts.wrapInstantiateStreaming !== false) {
     WrappedInstantiateStreaming = function wrappedSharedWasmInstantiateStreaming(source, imports) {
       return Promise.resolve(source).then((resp) => {
         const respUrl = resp && typeof resp.url === 'string' ? resp.url : '';
         if (respUrl && resolveSharedModule) {
           const cachedMod = resolveSharedModule(respUrl);
-          if (isCompiledWasmModule(cachedMod, { Module: OriginalModule })) {
+          if (isCompiledWasmModule(cachedMod, modCheckNs)) {
             cancelResponseBodyQuietly(resp);
             resp = null;
             if (OriginalInstantiate) {
-              return OriginalInstantiate.call(wasmNs, cachedMod, imports).then((instance) => ({
-                instance,
-                module: cachedMod,
-              }));
+              return OriginalInstantiate.call(wasmNs, cachedMod, imports).then((instance) => ({ instance, module: cachedMod }));
             }
-            if (OriginalInstance) {
-              return { instance: new OriginalInstance(cachedMod, imports), module: cachedMod };
-            }
+            if (OriginalInstance) return { instance: new OriginalInstance(cachedMod, imports), module: cachedMod };
           }
         }
-        const instStreamPromise = OriginalInstantiateStreaming.call(
-          wasmNs,
-          Promise.resolve(resp),
-          imports,
-        );
+        const instStreamPromise = OriginalInstantiateStreaming.call(wasmNs, Promise.resolve(resp), imports);
         resp = null;
         return instStreamPromise.then((instantiated) => {
-          const compiledMod = instantiated && instantiated.module ? instantiated.module : null;
-          if (
-            respUrl &&
-            onModuleCompiled &&
-            isCompiledWasmModule(compiledMod, { Module: OriginalModule })
-          ) {
-            try {
-              onModuleCompiled(respUrl, compiledMod, { streaming: true });
-            } catch {
-              // Capture hook failures must never break instantiation.
-            }
-          }
+          if (instantiated && instantiated.module) notifyCompiledFromUrl(respUrl, instantiated.module, true);
           return instantiated;
         });
       });
     };
-    try {
-      wasmNs.instantiateStreaming = WrappedInstantiateStreaming;
-    } catch {
-      WrappedInstantiateStreaming = null;
-    }
+    try { wasmNs.instantiateStreaming = WrappedInstantiateStreaming; } catch { WrappedInstantiateStreaming = null; }
   }
 
   let restored = false;
   const restore = function restoreSharedWasmModuleShim() {
-    if (restored) {
-      return;
-    }
+    if (restored) return;
     restored = true;
-    if (WrappedFetch && fetchScope && fetchScope.fetch === WrappedFetch) {
-      try {
-        fetchScope.fetch = OriginalFetch;
-      } catch {
-        // Ignore restore failures on frozen scopes.
-      }
-    }
+    if (WrappedFetch && fetchScope && fetchScope.fetch === WrappedFetch) { try { fetchScope.fetch = OriginalFetch; } catch {} }
+    if (WrappedXHR && fetchScope && fetchScope.XMLHttpRequest === WrappedXHR) { try { fetchScope.XMLHttpRequest = OriginalXHR; } catch {} }
     if (wasmNs) {
-      if (WrappedModule && wasmNs.Module === WrappedModule) {
-        wasmNs.Module = OriginalModule;
-      }
-      if (WrappedCompile && wasmNs.compile === WrappedCompile) {
-        wasmNs.compile = OriginalCompile;
-      }
-      if (WrappedInstantiate && wasmNs.instantiate === WrappedInstantiate) {
-        wasmNs.instantiate = OriginalInstantiate;
-      }
-      if (WrappedCompileStreaming && wasmNs.compileStreaming === WrappedCompileStreaming) {
-        wasmNs.compileStreaming = OriginalCompileStreaming;
-      }
-      if (
-        WrappedInstantiateStreaming &&
-        wasmNs.instantiateStreaming === WrappedInstantiateStreaming
-      ) {
-        wasmNs.instantiateStreaming = OriginalInstantiateStreaming;
-      }
+      if (WrappedModule && wasmNs.Module === WrappedModule) wasmNs.Module = OriginalModule;
+      if (WrappedCompile && wasmNs.compile === WrappedCompile) wasmNs.compile = OriginalCompile;
+      if (WrappedInstantiate && wasmNs.instantiate === WrappedInstantiate) wasmNs.instantiate = OriginalInstantiate;
+      if (WrappedCompileStreaming && wasmNs.compileStreaming === WrappedCompileStreaming) wasmNs.compileStreaming = OriginalCompileStreaming;
+      if (WrappedInstantiateStreaming && wasmNs.instantiateStreaming === WrappedInstantiateStreaming) wasmNs.instantiateStreaming = OriginalInstantiateStreaming;
     }
   };
   restore.resolveCachedModuleFromBytes = resolveCachedModuleFromBytes;
   return restore;
+}
+
+function installSharedWasmModuleShim(globalScope, options = {}) {
+  if (loaderWasmImportsApi) {
+    return loaderWasmImportsApi.installSharedWasmModuleShim(globalScope, options);
+  }
+  return installCoordinatorSharedWasmGuard(globalScope, options);
 }
 
 /**
@@ -3073,9 +3075,9 @@ function installPthreadHostImportShim(globalScope, hostImports, shimOptions = {}
         : hostImports
       : null;
 
-  // Install shared side-module fetch + compile + Module + compileStreaming interceptor first.
+  // Install shared side-module fetch + XHR + compile + Module + compileStreaming guard first.
   const restoreSharedShim = resolveSharedModule
-    ? installSharedWasmModuleShim(globalScope, {
+    ? installCoordinatorSharedWasmGuard(globalScope, {
         fetchScope,
         wasmNs,
         resolveSharedModule,
@@ -3672,25 +3674,41 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
       registerPthreadSharedModules(msg.__playgta6_shared_modules_by_name);
       handled = true;
     }
-    // Passively observe CMD_LOAD sharedModules / sharedModulesByName WITHOUT stopping propagation
-    // so Emscripten's own pthread message handler still receives CMD_LOAD intact.
-    if (isPthreadLoadMessage(msg)) {
-      if (msg.sharedModules) {
-        registerPthreadSharedModules(msg.sharedModules, msg.__playgta6_shared_module_names);
+    // Passively observe sharedModules / sharedModulesByName WITHOUT stopping propagation.
+    if (msg.sharedModules || msg.sharedModulesByName) {
+      let inferredNames = msg.__playgta6_shared_module_names;
+      if ((!Array.isArray(inferredNames) || inferredNames.length === 0) && Array.isArray(msg.sharedModules)) {
+        const dynLibs = Array.isArray(msg.dynamicLibraries)
+          ? msg.dynamicLibraries
+          : scope && scope.Module && Array.isArray(scope.Module.dynamicLibraries)
+            ? scope.Module.dynamicLibraries
+            : null;
+        if (dynLibs && dynLibs.length === msg.sharedModules.length) inferredNames = dynLibs;
       }
-      if (msg.sharedModulesByName) {
-        registerPthreadSharedModules(msg.sharedModulesByName);
-      }
+      if (msg.sharedModules) registerPthreadSharedModules(msg.sharedModules, inferredNames);
+      if (msg.sharedModulesByName) registerPthreadSharedModules(msg.sharedModulesByName);
     }
-    if (handled && typeof ev.stopImmediatePropagation === 'function') {
-      ev.stopImmediatePropagation();
-    }
+    if (handled && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
   };
 
   let installedBootstrapMessageListener = false;
   if (scope && typeof scope.addEventListener === 'function') {
     scope.addEventListener('message', onPthreadBootstrapMessage);
     installedBootstrapMessageListener = true;
+  }
+
+  const onPthreadUnhandledRejection = (ev) => {
+    const info = formatPthreadWorkerErrorEvent(ev && ev.reason !== undefined ? ev.reason : ev, pthreadWorkerName, {
+      sharedModuleCount: pthreadSharedModulesByName.size,
+      sharedModuleHits: pthreadSharedModuleHits,
+    });
+    const line = `[pthread-unhandledrejection] ${info.formatted}`;
+    emitFaultRecordConsoleError(line, pthreadConsoleObj);
+    pthreadReport(line);
+  };
+  let installedUnhandledRejectionListener = false;
+  if (scope && typeof scope.addEventListener === 'function') {
+    try { scope.addEventListener('unhandledrejection', onPthreadUnhandledRejection); installedUnhandledRejectionListener = true; } catch {}
   }
 
   const canAttachHttpfs = Boolean(
@@ -3797,6 +3815,18 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
         }
         installedBootstrapMessageListener = false;
       }
+      if (
+        installedUnhandledRejectionListener &&
+        scope &&
+        typeof scope.removeEventListener === 'function'
+      ) {
+        try {
+          scope.removeEventListener('unhandledrejection', onPthreadUnhandledRejection);
+        } catch {
+          // Ignore removeEventListener errors during cleanup.
+        }
+        installedUnhandledRejectionListener = false;
+      }
       if (scope && typeof scope === 'object') {
         if (installedScopeModule) {
           delete scope.Module;
@@ -3876,7 +3906,22 @@ function resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase) {
   if (loaderEnvHelpersApi) {
     return loaderEnvHelpersApi.resolveSideModuleUrl(file, runtimeScriptUrl, locateFileBase);
   }
-  return typeof file === 'string' ? file.trim() : '';
+  if (typeof file !== 'string') return '';
+  const trimmed = file.trim();
+  if (!trimmed) return '';
+  if (isAbsoluteUrl(trimmed)) return trimmed;
+  const base =
+    typeof locateFileBase === 'string' && locateFileBase.trim().length > 0
+      ? ensureTrailingSlash(locateFileBase.trim())
+      : runtimeScriptUrl;
+  if (typeof base === 'string' && base.length > 0 && typeof URL === 'function') {
+    try {
+      return new URL(trimmed, base).href;
+    } catch {
+      // Fall through to trimmed relative path.
+    }
+  }
+  return trimmed;
 }
 
 function normalizeIndirectDispatchMode(raw) {
@@ -4523,7 +4568,26 @@ let coordinatorStreamingCompiledSideModules = 0;
 let lastObservedAssetStreamingCompiles = 0;
 let lastObservedAssetWireBytesReleased = 0;
 const coordinatorSharedWasmModules = createSharedWasmModuleCache({ trackGlobalCount: true });
+const coordinatorActivePthreadWorkers = new Set();
+let coordinatorRawWorkerPostMessage = null;
 let activeCoordinatorSharedModuleShimRestore = null;
+
+function postControlMessageToPthreadWorker(worker, payload) {
+  if (!worker || typeof worker !== 'object' || !payload) return false;
+  try {
+    if (typeof coordinatorRawWorkerPostMessage === 'function') { coordinatorRawWorkerPostMessage.call(worker, payload); return true; }
+    if (typeof worker.postMessage === 'function') { worker.postMessage(payload); return true; }
+  } catch {}
+  return false;
+}
+
+function broadcastSharedModuleToActivePthreads(name, compiledMod) {
+  if (!name || !isCompiledWasmModule(compiledMod) || coordinatorActivePthreadWorkers.size === 0) return 0;
+  const payload = { __playgta6_shared_modules: [compiledMod], __playgta6_shared_module_names: [name] };
+  let delivered = 0;
+  coordinatorActivePthreadWorkers.forEach((w) => { if (postControlMessageToPthreadWorker(w, payload)) delivered += 1; });
+  return delivered;
+}
 
 function syncLocalMemoryCountersWithTelemetry(wasmMem) {
   if (!wasmMem || typeof wasmMem !== 'object') {
@@ -5487,11 +5551,24 @@ async function tryBootWasmRuntime() {
           0,
         );
         try {
-          await coordinatorSharedWasmModules.precompileSideModules(candidateSideModules, {
-            fetchFn: fetch,
-            reportFn: report,
-            resolveUrl: (u) => resolveSideModuleUrl(u, resolvedRuntimeUrlForSide),
-          });
+          // Compile side modules sequentially (one at a time) so fallback ArrayBuffer paths never
+          // allocate multiple 800+ MiB wire buffers concurrently (#1077, #2419).
+          if (typeof coordinatorSharedWasmModules.compileAndShare === 'function') {
+            for (let i = 0; i < candidateSideModules.length; i += 1) {
+              const entryUrl = candidateSideModules[i];
+              const resolvedUrl = resolveSideModuleUrl(entryUrl, resolvedRuntimeUrlForSide);
+              await coordinatorSharedWasmModules.compileAndShare(entryUrl, resolvedUrl, {
+                fetchFn: fetch,
+                reportFn: report,
+              });
+            }
+          } else {
+            await coordinatorSharedWasmModules.precompileSideModules(candidateSideModules, {
+              fetchFn: fetch,
+              reportFn: report,
+              resolveUrl: (u) => resolveSideModuleUrl(u, resolvedRuntimeUrlForSide),
+            });
+          }
           const afterStreamingCount = toNonNegativeInt(
             getWasmMemoryTelemetry().streamingCompiles,
             0,
@@ -5515,14 +5592,18 @@ async function tryBootWasmRuntime() {
       }
 
       restoreCoordinatorSharedModuleShim();
-      activeCoordinatorSharedModuleShimRestore = installSharedWasmModuleShim(self, {
+      activeCoordinatorSharedModuleShimRestore = installCoordinatorSharedWasmGuard(self, {
         resolveSharedModule: (urlOrName) => coordinatorSharedWasmModules.getModule(urlOrName),
         onModuleCompiled: (urlOrName, compiledMod, meta) => {
           const base = extractWasmBasename(urlOrName);
           if (base && GUEST_SIDE_MODULE_BASENAME_RE.test(base)) {
+            const wasCached = coordinatorSharedWasmModules.hasModule(base);
             coordinatorSharedWasmModules.setModule(base, compiledMod);
             if (meta && meta.streaming === true) {
               coordinatorStreamingCompiledSideModules += 1;
+            }
+            if (!wasCached) {
+              broadcastSharedModuleToActivePthreads(base, compiledMod);
             }
           }
         },
@@ -5557,6 +5638,7 @@ async function tryBootWasmRuntime() {
           }
           restoreCoordinatorSharedModuleShim();
           coordinatorPthreadPool.closeTxPorts();
+          coordinatorActivePthreadWorkers.clear();
           coordinatorSharedWasmModules.clear();
           coordinatorAudioBridge.clearPending();
           if (audioWorker) {
@@ -5584,6 +5666,7 @@ async function tryBootWasmRuntime() {
           }
           restoreCoordinatorSharedModuleShim();
           coordinatorPthreadPool.closeTxPorts();
+          coordinatorActivePthreadWorkers.clear();
           coordinatorSharedWasmModules.clear();
           coordinatorAudioBridge.clearPending();
           if (audioWorker) {
@@ -5738,13 +5821,60 @@ if (typeof self !== 'undefined') {
         ? Worker
         : null;
   if (OriginalWorker) {
+    coordinatorRawWorkerPostMessage =
+      OriginalWorker.prototype && typeof OriginalWorker.prototype.postMessage === 'function'
+        ? OriginalWorker.prototype.postMessage
+        : null;
     const proxyBundle = installPthreadWorkerProxy({
       WorkerCtor: OriginalWorker,
       coordinator: coordinatorPthreadPool,
-      getRedirectHref: () =>
-        self.location && typeof self.location.href === 'string' ? self.location.href : '',
+      getRedirectHref: () => (self.location && typeof self.location.href === 'string' ? self.location.href : ''),
     });
-    const WrappedWorker = proxyBundle ? proxyBundle.WrappedWorker : null;
+    const BaseWrappedWorker = proxyBundle ? proxyBundle.WrappedWorker : null;
+    const WrappedWorker = BaseWrappedWorker
+      ? new Proxy(BaseWrappedWorker, {
+          construct(target, args, newTarget) {
+            const instance = Reflect.construct(target, args, newTarget === WrappedWorker ? target : newTarget);
+            const workerOpts = args.length >= 2 ? args[1] : undefined;
+            if (instance && workerOpts && typeof workerOpts === 'object' && isEmscriptenPthreadWorkerName(workerOpts.name)) {
+              const workerName = workerOpts.name;
+              coordinatorActivePthreadWorkers.add(instance);
+              if (coordinatorSharedWasmModules.size > 0) {
+                const mods = coordinatorSharedWasmModules.getSharedModulesArray();
+                if (mods.length > 0) {
+                  postControlMessageToPthreadWorker(instance, {
+                    __playgta6_shared_modules: mods,
+                    __playgta6_shared_module_names: coordinatorSharedWasmModules.getSharedModuleNames(),
+                  });
+                }
+              }
+              if (typeof instance.addEventListener === 'function') {
+                const onDiagErr = (ev) => {
+                  coordinatorActivePthreadWorkers.delete(instance);
+                  const formatted = formatPthreadWorkerErrorEvent(ev, workerName, {
+                    sharedModuleCount: coordinatorSharedWasmModules.size,
+                    pthreadActiveCount: coordinatorPthreadPool.getTelemetry().pthreadActiveCount,
+                  });
+                  emitFaultRecordConsoleError(formatted.formatted);
+                  postProgress({ error: formatted.formatted, pthreadError: formatted });
+                };
+                try { instance.addEventListener('error', onDiagErr, { once: true }); }
+                catch { try { instance.addEventListener('error', onDiagErr); } catch {} }
+              }
+              if (typeof instance.terminate === 'function') {
+                const prevTerm = instance.terminate;
+                try {
+                  instance.terminate = function wrappedPthreadTerm() {
+                    coordinatorActivePthreadWorkers.delete(instance);
+                    return prevTerm.apply(instance, arguments);
+                  };
+                } catch {}
+              }
+            }
+            return instance;
+          },
+        })
+      : null;
     if (WrappedWorker) {
       try {
         self.Worker = WrappedWorker;
@@ -6102,6 +6232,7 @@ if (typeof self !== 'undefined') {
           activeCoordinatorSaveSyncController = null;
         }
         coordinatorPthreadPool.closeTxPorts();
+        coordinatorActivePthreadWorkers.clear();
         releasePreloadedWireBytes();
         coordinatorSharedWasmModules.clear();
         if (activeCoordinatorInputBridge) {
@@ -6625,6 +6756,8 @@ const exportedApi = {
   installSharedWasmModuleShim: loaderWasmImportsApi
     ? loaderWasmImportsApi.installSharedWasmModuleShim
     : installSharedWasmModuleShim,
+  installCoordinatorSharedWasmGuard,
+  formatPthreadWorkerErrorEvent,
   installPthreadHostImportShim: loaderWasmImportsApi
     ? loaderWasmImportsApi.installPthreadHostImportShim
     : installPthreadHostImportShim,
