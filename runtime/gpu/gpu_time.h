@@ -53,17 +53,24 @@ public:
     size_t tracked() const;
     // Top n keys by total time.
     std::vector<Entry> top(size_t n) const;
-    // {"available","support","reason"?,"frames_measured","frames_skipped","passes_skipped",
-    //  "frame_gpu_ns","total_ns","tracked","other":{..},"top":[{hash,kind,passes,total_ns,max_ns,avg_ns}]}
+    // Top n keys by the longest single pass (the TDR suspects; with --gpu-time-per-dispatch a pass is one dispatch).
+    std::vector<Entry> top_by_max(size_t n) const;
+    // --gpu-time-per-dispatch ran: passes were split per dispatch / draw batch, so max_ns is per dispatch.
+    void set_per_dispatch(bool on);
+    // {"available","support","reason"?,"per_dispatch"?,"frames_measured","frames_skipped","passes_skipped",
+    //  "frame_gpu_ns","total_ns","tracked","other":{..},"top":[{hash,kind,passes,total_ns,max_ns,avg_ns}],
+    //  "top_by_max":[same, sorted by max_ns]}
     std::string json(size_t top_n = 32) const;
 
 private:
+    std::vector<Entry> sorted(size_t n, bool by_max) const;
     mutable std::mutex mu_;
     Support support_ = Support::Unknown;
     std::string reason_;
     std::unordered_map<uint64_t, Stats> map_;
     std::unordered_map<uint64_t, std::pair<uint64_t, GpuPassKind>> keys_;
     Stats other_;
+    bool per_dispatch_ = false;
     uint64_t frames_measured_ = 0, frames_skipped_ = 0, passes_skipped_ = 0, frame_ns_ = 0;
 };
 
@@ -77,6 +84,8 @@ public:
     int begin_frame();
     // Reserves two query indices (begin, end) in the open frame's query set.
     bool add_pass(uint64_t hash, GpuPassKind kind, uint32_t* begin_query, uint32_t* end_query);
+    // The open frame can take another pass.
+    bool has_room() const;
     // Closes the frame; its set is in flight until complete(). Returns the passes recorded.
     size_t end_frame(int slot);
     // Resolved ticks of `slot` (2 per pass, in add_pass order); `period_ns` is the tick length. A

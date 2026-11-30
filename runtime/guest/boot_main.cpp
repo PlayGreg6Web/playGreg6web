@@ -94,6 +94,7 @@
 //   --live-executor [--window-size WxH]  the same live path as --window (LivePump + native executor, the guest's GPU stream,
 //                        --live-digest / --screenshot-at / --gpu-validation / gpu_time / --gpu-capture / --host-input), but
 //                        presenting into the executor's offscreen swapchain texture (same format, size and blit): no window.
+//   --gpu-time-per-dispatch  (with --window) SLOW, diagnosis only: end and begin the compute pass around every dispatch (and the render pass at every draw batch of another pipeline) so each shader's GPU time is measured alone; the boot report's gpu_time.top / top_by_max name the heaviest shaders (the TDR suspects). Output unchanged; up to 2048 passes per submit are timed
 //   --gpu-time-split / --gpu-time-log <file>  (with --window) time each pipeline inside a pass (timestamps at every pipeline change); one cumulative gpu_time line per second (tools/gpu_time_top.py --log ... --phase NAME=A-B)
 //   --window [--window-size WxH]  live play: hand the GPU packet stream to the native Dawn executor
 //                        (docs/NATIVE_EXECUTOR_DESIGN.md) on its own thread and present to a window.
@@ -307,6 +308,7 @@ struct Options {
     std::string dump_pipelines;     // --dump-pipelines: d3d12 DeviceOptions::dump_dir (any dir outside a repo checkout)
     std::string pipeline_warm_list; // --pipeline-warm-list: warm list file ("off" disables; default per title under the cache dir)
     std::string window_script;      // --window-script <script>
+    bool gpu_time_per_dispatch = false;  // --gpu-time-per-dispatch: a pass per dispatch / draw batch, per-shader GPU time (slow, diagnosis only)
     bool gpu_time_split = false;    // --gpu-time-split: per-pipeline GPU timing inside a pass (native executor)
     std::string gpu_time_log;       // --gpu-time-log <file>: with --window, a gpu_time snapshot line per second
     std::string live_digest;        // --live-digest <file>: per-frame replay digests from the live executor
@@ -751,6 +753,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (std::sscanf(argv[++i], "%ux%u", &w, &h) != 2 || w == 0 || h == 0) return false;
             o.window_width = w;
             o.window_height = h;
+        } else if (a == "--gpu-time-per-dispatch") {
+            o.gpu_time_per_dispatch = true;
         } else if (a == "--gpu-time-split") {
             o.gpu_time_split = true;
         } else if (a == "--host-input") {
@@ -1756,6 +1760,7 @@ bool start_live_window() {
     options.usage_snapshots = g_options.usage_snapshots;
     options.frame_digest_path = g_options.live_digest;
     options.gpu_time_split = g_options.gpu_time_split;
+    options.gpu_time_per_dispatch = g_options.gpu_time_per_dispatch;
     options.window_script = g_options.window_script;
     // The guest renders at a fixed resolution: a window resize letterboxes the stream instead of stretching it.
     options.fixed_stream_size = true;

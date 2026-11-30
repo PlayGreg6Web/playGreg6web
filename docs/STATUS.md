@@ -175,7 +175,7 @@ A run stopped or crashed? Start with [WHEN_IT_CRASHES.md](WHEN_IT_CRASHES.md).
 | `tools/triage_fault.py <boot-report.json> --pe <exe>` | Fault to recompiler explanation of the faulting indirect site and a fix category (triage, #1688) |
 | `tools/program_census.py` | Why shader programs cannot run, by reason, count and unresolved binding kind ([PROGRAM_CENSUS.md](PROGRAM_CENSUS.md), #1738) |
 | `tools/disk_report.py` | Read-only disk usage of `pg6*` dirs and `work/`: size, kind, in-use marks, safe-to-delete hint plus the command to run yourself (never deletes) |
-| `tools/gpu_time_top.py <boot-report.json>` | Top GPU-time pipelines from the report |
+| `tools/gpu_time_top.py <boot-report.json> [--by max]` | Top GPU-time pipelines from the report (`--by max`: longest single pass; with `--gpu-time-per-dispatch`, per shader; slow, diagnosis only) |
 | `tools/replay_compare.py` | Same capture through two builds, to prove identical rendering ([REPLAY_COMPARE.md](REPLAY_COMPARE.md)) |
 | `playgta6-recomp survey-jumps <exe>` | Census of unresolved indirect jumps, classified; recorded targets extend reachability ([INDIRECT_JUMP_SURVEY.md](INDIRECT_JUMP_SURVEY.md), #1770) |
 | `playgta6-recomp opcode-census <exe>` | Instruction mix of the executable, to prioritise lifter work |

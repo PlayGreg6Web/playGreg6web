@@ -5,7 +5,10 @@ The section is filled from WebGPU timestamp queries by whatever executes the com
 the adapter has no `timestamp-query` or no executor fed results, the report says `available: false`
 and this tool says so (it never estimates). Hashes match program_census.py / drops_by_program.
 
-    python tools/gpu_time_top.py runs/x/boot-report.json [--top 20] [--json]
+    python tools/gpu_time_top.py runs/x/boot-report.json [--top 20] [--json] [--by max]
+
+`--by max` ranks by the longest single pass (the TDR suspects). A run with `--gpu-time-per-dispatch` splits passes
+around every dispatch / draw batch, so each row is then one shader on its own (that run is slow: diagnosis only).
 
 A live run with `--gpu-time-log <file>` writes one cumulative snapshot line per second; cut it into
 phases by differencing two lines:
@@ -24,14 +27,15 @@ from pathlib import Path
 from typing import Any
 
 
-def summarize(report: dict[str, Any], top: int = 20) -> dict[str, Any]:
+def summarize(report: dict[str, Any], top: int = 20, by: str = "total") -> dict[str, Any]:
     g = report.get("gpu_time")
     if not isinstance(g, dict):
         return {"available": False, "reason": "boot report has no gpu_time section", "rows": []}
     if not g.get("available"):
         return {"available": False, "reason": g.get("reason") or g.get("support") or "unavailable", "rows": []}
-    entries = [e for e in g.get("top", []) if isinstance(e, dict)]
-    entries.sort(key=lambda e: (-int(e.get("total_ns", 0)), str(e.get("hash", ""))))
+    key = "max_ns" if by == "max" else "total_ns"
+    entries = [e for e in g.get("top_by_max" if by == "max" and "top_by_max" in g else "top", []) if isinstance(e, dict)]
+    entries.sort(key=lambda e: (-int(e.get(key, 0)), str(e.get("hash", ""))))
     total = int(g.get("total_ns", 0))
     rows = []
     for e in entries[:top]:
@@ -40,11 +44,12 @@ def summarize(report: dict[str, Any], top: int = 20) -> dict[str, Any]:
         rows.append({
             "hash": e.get("hash"), "kind": e.get("kind"), "passes": n, "total_ms": t / 1e6,
             "avg_us": (t / n / 1e3) if n else 0.0, "max_us": int(e.get("max_ns", 0)) / 1e3,
+            "max_ms": int(e.get("max_ns", 0)) / 1e6,
             "share": (t / total) if total else 0.0,
         })
     other = g.get("other") or {}
     return {
-        "available": True, "total_ms": total / 1e6, "frames_measured": g.get("frames_measured", 0),
+        "available": True, "by": by, "per_dispatch": bool(g.get("per_dispatch")), "total_ms": total / 1e6, "frames_measured": g.get("frames_measured", 0),
         "frames_skipped": g.get("frames_skipped", 0), "passes_skipped": g.get("passes_skipped", 0),
         "other_ms": int(other.get("total_ns", 0)) / 1e6, "other_passes": other.get("passes", 0), "rows": rows,
     }
@@ -120,8 +125,9 @@ def render_phase(name: str, p: dict[str, Any]) -> str:
 def render(s: dict[str, Any]) -> str:
     if not s["available"]:
         return "GPU time unavailable: %s\n" % s["reason"]
-    out = ["GPU time: %.3f ms over %s frame(s) (%s skipped frames, %s skipped passes)" % (
-        s["total_ms"], s["frames_measured"], s["frames_skipped"], s["passes_skipped"]),
+    out = ["GPU time: %.3f ms over %s frame(s) (%s skipped frames, %s skipped passes), top by %s%s" % (
+        s["total_ms"], s["frames_measured"], s["frames_skipped"], s["passes_skipped"], s["by"],
+        "; per-dispatch run (slow, diagnosis only)" if s["per_dispatch"] else ""),
         "%-20s %-8s %8s %10s %9s %9s %6s" % ("hash", "kind", "passes", "total_ms", "avg_us", "max_us", "share")]
     for r in s["rows"]:
         out.append("%-20s %-8s %8d %10.3f %9.1f %9.1f %5.1f%%" % (
@@ -136,6 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("boot_report", type=Path, nargs="?")
     ap.add_argument("--top", type=int, default=20)
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--by", choices=("total", "max"), default="total", help="rank by total GPU time or by the longest pass")
     ap.add_argument("--log", type=Path, help="--gpu-time-log snapshot file (with --phase)")
     ap.add_argument("--phase", action="append", default=[], metavar="NAME=START-END",
                     help="seconds since the log started; repeatable")
@@ -151,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not a.boot_report:
         ap.error("boot_report or --log is required")
-    s = summarize(json.loads(a.boot_report.read_text(encoding="utf-8")), a.top)
+    s = summarize(json.loads(a.boot_report.read_text(encoding="utf-8")), a.top, a.by)
     sys.stdout.write(json.dumps(s, indent=2) + "\n" if a.json else render(s))
     return 0
 

@@ -112,7 +112,7 @@ size_t GpuTimeTable::tracked() const {
     return map_.size();
 }
 
-std::vector<GpuTimeTable::Entry> GpuTimeTable::top(size_t n) const {
+std::vector<GpuTimeTable::Entry> GpuTimeTable::sorted(size_t n, bool by_max) const {
     std::vector<Entry> v;
     {
         std::lock_guard<std::mutex> lock(mu_);
@@ -121,22 +121,32 @@ std::vector<GpuTimeTable::Entry> GpuTimeTable::top(size_t n) const {
             v.push_back({k.first, k.second, e.second});
         }
     }
-    std::sort(v.begin(), v.end(), [](const Entry& a, const Entry& b) {
-        if (a.stats.total_ns != b.stats.total_ns) return a.stats.total_ns > b.stats.total_ns;
+    std::sort(v.begin(), v.end(), [by_max](const Entry& a, const Entry& b) {
+        const uint64_t av = by_max ? a.stats.max_ns : a.stats.total_ns, bv = by_max ? b.stats.max_ns : b.stats.total_ns;
+        if (av != bv) return av > bv;
         if (a.hash != b.hash) return a.hash < b.hash;
         return a.kind < b.kind;
     });
     if (v.size() > n) v.resize(n);
     return v;
 }
+std::vector<GpuTimeTable::Entry> GpuTimeTable::top(size_t n) const { return sorted(n, false); }
+std::vector<GpuTimeTable::Entry> GpuTimeTable::top_by_max(size_t n) const { return sorted(n, true); }
+
+void GpuTimeTable::set_per_dispatch(bool on) {
+    std::lock_guard<std::mutex> lock(mu_);
+    per_dispatch_ = on;
+}
 
 std::string GpuTimeTable::json(size_t top_n) const {
     Support sup;
     std::string reason;
     Stats other;
+    bool per_dispatch;
     uint64_t fm, fs, ps, fns, total = 0;
     {
         std::lock_guard<std::mutex> lock(mu_);
+        per_dispatch = per_dispatch_;
         sup = support_;
         reason = reason_;
         other = other_;
@@ -154,19 +164,25 @@ std::string GpuTimeTable::json(size_t top_n) const {
     std::string o = std::string("{\"available\": ") + (sup == Support::Available ? "true" : "false") +
                     ", \"support\": \"" + name + "\"";
     if (sup != Support::Available) o += ", \"reason\": \"" + esc(reason) + "\"";
+    if (per_dispatch) o += ", \"per_dispatch\": true";
     o += ", \"frames_measured\": " + std::to_string(fm) + ", \"frames_skipped\": " + std::to_string(fs) +
          ", \"passes_skipped\": " + std::to_string(ps) + ", \"frame_gpu_ns\": " + std::to_string(fns) +
          ", \"total_ns\": " + std::to_string(total) + ", \"tracked\": " + std::to_string(tracked()) +
          ", \"other\": {\"passes\": " + std::to_string(other.passes) +
          ", \"total_ns\": " + std::to_string(other.total_ns) + "}, \"top\": [";
-    bool first = true;
-    for (const auto& e : top(top_n)) {
-        o += std::string(first ? "" : ", ") + "{\"hash\": \"" + hex16(e.hash) + "\", \"kind\": \"" +
-             gpu_pass_kind_name(e.kind) + "\", \"passes\": " + std::to_string(e.stats.passes) +
-             ", \"total_ns\": " + std::to_string(e.stats.total_ns) + ", \"max_ns\": " + std::to_string(e.stats.max_ns) +
-             ", \"avg_ns\": " + std::to_string(e.stats.passes ? e.stats.total_ns / e.stats.passes : 0) + "}";
-        first = false;
-    }
+    const auto list = [](const std::vector<Entry>& v) {
+        std::string l;
+        bool first = true;
+        for (const auto& e : v) {
+            l += std::string(first ? "" : ", ") + "{\"hash\": \"" + hex16(e.hash) + "\", \"kind\": \"" +
+                 gpu_pass_kind_name(e.kind) + "\", \"passes\": " + std::to_string(e.stats.passes) +
+                 ", \"total_ns\": " + std::to_string(e.stats.total_ns) + ", \"max_ns\": " + std::to_string(e.stats.max_ns) +
+                 ", \"avg_ns\": " + std::to_string(e.stats.passes ? e.stats.total_ns / e.stats.passes : 0) + "}";
+            first = false;
+        }
+        return l;
+    };
+    o += list(top(top_n)) + "], \"top_by_max\": [" + list(top_by_max(top_n));
     return o + "]}";
 }
 
@@ -183,6 +199,10 @@ int GpuTimeRing::begin_frame() {
     slots_[i].passes.clear();
     open_ = static_cast<int>(i);
     return open_;
+}
+
+bool GpuTimeRing::has_room() const {
+    return open_ != kNoSlot && slots_[static_cast<size_t>(open_)].passes.size() < max_passes_;
 }
 
 bool GpuTimeRing::add_pass(uint64_t hash, GpuPassKind kind, uint32_t* b, uint32_t* e) {

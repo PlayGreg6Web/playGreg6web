@@ -29,6 +29,18 @@ class GpuTimeTop(unittest.TestCase):
         self.assertAlmostEqual(s["rows"][0]["total_ms"], 1.5)
         self.assertIn("0xb", g.render(s))
 
+    def test_by_max_ranks_the_longest_pass(self):
+        rep = {"gpu_time": {"available": True, "per_dispatch": True, "total_ns": 2_000_000, "other": {"passes": 0, "total_ns": 0},
+                            "top": [{"hash": "0xb", "kind": "compute", "passes": 1000, "total_ns": 1_500_000, "max_ns": 9_000},
+                                    {"hash": "0xa", "kind": "compute", "passes": 2, "total_ns": 500_000, "max_ns": 400_000}],
+                            "top_by_max": [{"hash": "0xa", "kind": "compute", "passes": 2, "total_ns": 500_000, "max_ns": 400_000},
+                                           {"hash": "0xb", "kind": "compute", "passes": 1000, "total_ns": 1_500_000, "max_ns": 9_000}]}}
+        s = g.summarize(rep, top=1, by="max")
+        self.assertEqual([r["hash"] for r in s["rows"]], ["0xa"])
+        self.assertAlmostEqual(s["rows"][0]["max_ms"], 0.4)
+        self.assertEqual(g.summarize(rep, top=1)["rows"][0]["hash"], "0xb")
+        self.assertIn("per-dispatch run", g.render(s))
+
     def test_phase_deltas(self):
         def snap(t_ms, presents, total, a_ns, a_n, b_ns, b_n):
             return {"t_ms": t_ms, "presents": presents, "gpu_time": {"available": True, "total_ns": total, "top": [

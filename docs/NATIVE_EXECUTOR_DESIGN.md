@@ -171,6 +171,16 @@ Known divergences, to be closed or documented as they come up:
   hash for a render pipeline (else the vertex shader's), the compute shader's hash for a compute
   pipeline, `0` for a pass without a pipeline (the v1 clearing pass) or an inline-WGSL shader. A pass
   that switches pipelines is attributed entirely to the first one; nothing is split or estimated.
+- `--gpu-time-per-dispatch` (live boot, `--window`) finds which shader a long pass belongs to on an adapter without
+  timestamps inside passes: before every compute dispatch, and before a render draw of another pipeline, the open
+  pass is ended and a new one begun (the executor's `end_segment` / `resume_*`, which carry the bind groups, pipeline and
+  dynamic state over) with its own timestamp pair, so each pass-level time lands on one shader hash. Only the pass
+  boundaries move; every command is encoded in the same order with the same state (a render pass with a discarded
+  attachment is never split). **It is slow and for diagnosis only**: thousands of extra passes per frame (up to 2048 are
+  timed per submit, the rest go untimed and count as skipped), so do not read frame times from such a run, and never
+  leave it on for play. The boot report's `gpu_time` then carries `"per_dispatch": true`, `top` (by total time) and
+  `top_by_max` (by the longest single pass, the TDR suspects); `python tools/gpu_time_top.py <report> --by max` prints them
+  and `timer_splits` in the executor stats counts the cuts. The decision is `native_exec/time_split_model.h`.
 - WGSL that the pack does not hold and the fallback router would replace: the replay page has no router,
   so the hash text is compiled and rejected on both sides (`shader_pack_misses`); the router itself is not
   mirrored.

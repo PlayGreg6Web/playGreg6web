@@ -56,6 +56,7 @@
 #include "gpu/native_exec/gpu_stall_model.h"
 #include "gpu/native_exec/interstage_compat.h"
 #include "gpu/native_exec/inflight_model.h"
+#include "gpu/native_exec/time_split_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -755,6 +756,8 @@ constexpr uint32_t kOcclusionPoolSlots = 4096;
 // buffer and copied to a mappable one at the end of the submit.
 constexpr size_t kTimerSlots = 4;
 constexpr size_t kTimerMaxPasses = 256;
+// --gpu-time-per-dispatch: a pass per dispatch / draw batch (a query set holds at most 4096 queries).
+constexpr size_t kTimerMaxPassesPerDispatch = 2048;
 struct TimerSlot {
     wgpu::QuerySet queries;
     wgpu::Buffer resolve;
@@ -1718,21 +1721,27 @@ struct NativeExecutor::Impl {
         time_table = options.gpu_time ? options.gpu_time : &d3d12_guest::gpu_time_table();
         stats.timer_supported = features.timestamp_query;
         stats.timer_split_supported = features.timestamp_inside_passes;
+        if (options.gpu_time_per_dispatch) {
+            time_table->set_per_dispatch(true);
+            std::fprintf(stderr, "[native] gpu_time_per_dispatch: passes are split around every dispatch / draw batch to time "
+                                 "single shaders; this is slow, for diagnosis only\n");
+        }
         if (options.gpu_time_split && !features.timestamp_inside_passes)
             std::fprintf(stderr, "[native] gpu_time_split: the adapter lacks timestamp-query-inside-passes; passes are timed whole\n");
         if (!adapter_has_feature) {
             time_table->set_support(d3d12_guest::GpuTimeTable::Support::Unavailable, "adapter lacks timestamp-query");
             return;
         }
-        time_ring = std::make_unique<d3d12_guest::GpuTimeRing>(kTimerSlots, kTimerMaxPasses);
+        const size_t timer_max_passes = options.gpu_time_per_dispatch ? kTimerMaxPassesPerDispatch : kTimerMaxPasses;
+        time_ring = std::make_unique<d3d12_guest::GpuTimeRing>(kTimerSlots, timer_max_passes);
         for (size_t i = 0; i < kTimerSlots; ++i) {
             TimerSlot slot;
             wgpu::QuerySetDescriptor qd{};
             qd.type = wgpu::QueryType::Timestamp;
-            qd.count = static_cast<uint32_t>(kTimerMaxPasses * 2);
+            qd.count = static_cast<uint32_t>(timer_max_passes * 2);
             slot.queries = device.CreateQuerySet(&qd);
             wgpu::BufferDescriptor rb{};
-            rb.size = kTimerMaxPasses * 2 * 8;
+            rb.size = timer_max_passes * 2 * 8;
             rb.usage = wgpu::BufferUsage::QueryResolve | wgpu::BufferUsage::CopySrc;
             slot.resolve = device.CreateBuffer(&rb);
             wgpu::BufferDescriptor sb{};
@@ -9285,6 +9294,7 @@ struct NativeExecutor::Impl {
             if (cpass) { cpass.End(); cpass = nullptr; }
             reset_render_pass_state();
             reset_compute_pass_state();
+            note_pass_timing(false, 0);
             cut();
             if (!input_caps.empty()) s.inputs_copy(*this);
             dirty_binds = want_mask;
@@ -9292,7 +9302,7 @@ struct NativeExecutor::Impl {
             scope.clear();
         }
         // ... and continues in a new pass of the same kind with the same state (no timestamps).
-        void resume_render() {
+        void resume_render(bool timed = false, uint64_t key = 0) {
             if (proxy_reload) {  // a copy between the segments may have written the title's textures
                 for (const AttachmentProxy& p : proxies) proxy_copy(p, false);
                 proxy_reload = false;
@@ -9302,8 +9312,12 @@ struct NativeExecutor::Impl {
             rp.colorAttachments = cont_colors.data();
             if (cont_has_ds) rp.depthStencilAttachment = &cont_ds;
             rp.occlusionQuerySet = s.occ_pool;
+            wgpu::PassTimestampWrites tw{};
+            const bool stamped = timed && s.timer_pass(*this, d3d12_guest::GpuPassKind::Render, key, &tw);
+            if (stamped) rp.timestampWrites = &tw;
             reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
+            note_pass_timing(stamped, key);
             if (cur_rpipe) set_render_pipeline(cur_rpipe);
             for (uint32_t i = 0; i < vbs.size(); ++i)
                 if (vbs[i].buffer) set_vertex_buffer(i, vbs[i].buffer, vbs[i].offset, wgpu::kWholeSize);
@@ -9316,10 +9330,14 @@ struct NativeExecutor::Impl {
             if (blend) set_blend_constant(*blend);
             if (stencil_ref) set_stencil_reference(*stencil_ref);
         }
-        void resume_compute() {
+        void resume_compute(bool timed = false, uint64_t key = 0) {
             wgpu::ComputePassDescriptor cd{};
+            wgpu::PassTimestampWrites tw{};
+            const bool stamped = timed && s.timer_pass(*this, d3d12_guest::GpuPassKind::Compute, key, &tw);
+            if (stamped) cd.timestampWrites = &tw;
             reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
+            note_pass_timing(stamped, key);
             if (cur_cpipe) set_compute_pipeline(cur_cpipe);
         }
         std::array<StreamGroup, kFitMaxGroups> stream_groups;
@@ -9344,6 +9362,15 @@ struct NativeExecutor::Impl {
         size_t idx = 0;
         int timer_slot = -2;
         size_t timer_passes = 0;
+        // gpu_time_per_dispatch: the open pass's timing (timestamp pair, its key, dispatches / draws encoded into it).
+        bool pass_timed = false;
+        uint64_t pass_key = 0;
+        uint32_t pass_ops = 0;
+        void note_pass_timing(bool timed, uint64_t key) {
+            pass_timed = timed;
+            pass_key = key;
+            pass_ops = 0;
+        }
         // gpu_time_split: the open per-pipeline segment of the active pass (its end query, key and kind).
         bool seg_open = false;
         uint32_t seg_end = 0;
@@ -9466,6 +9493,7 @@ struct NativeExecutor::Impl {
             if (cpass) { cpass.End(); cpass = nullptr; }
             reset_render_pass_state();
             reset_compute_pass_state();
+            note_pass_timing(false, 0);
             if (ended) cut();
             if (!input_caps.empty()) s.inputs_copy(*this);
             proxies.clear();
@@ -9571,12 +9599,13 @@ struct NativeExecutor::Impl {
             rp.colorAttachmentCount = 1;
             rp.colorAttachments = &a;
             wgpu::PassTimestampWrites tw{};
-            if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Render, s.lookahead_hash(*this, idx, false), &tw))
-                rp.timestampWrites = &tw;
-            seg_begin(tw, rp.timestampWrites != nullptr, s.lookahead_hash(*this, idx, false));
+            const uint64_t key = s.lookahead_hash(*this, idx, false);
+            if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Render, key, &tw)) rp.timestampWrites = &tw;
+            seg_begin(tw, rp.timestampWrites != nullptr, key);
             rp.occlusionQuerySet = s.occ_pool;
             reset_render_pass_state();
             rpass = enc.BeginRenderPass(&rp);
+            note_pass_timing(rp.timestampWrites != nullptr, key);
             render_pass_opened = true;
             set_continuation(&a, 1, nullptr);
         }
@@ -9591,11 +9620,12 @@ struct NativeExecutor::Impl {
             s.refresh_depth_twins(enc, kept ? nullptr : this);  // kept groups are bound without a command ahead
             wgpu::ComputePassDescriptor cd{};
             wgpu::PassTimestampWrites tw{};
-            if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Compute, s.lookahead_hash(*this, idx, true), &tw))
-                cd.timestampWrites = &tw;
-            seg_begin(tw, cd.timestampWrites != nullptr, s.lookahead_hash(*this, idx, true));
+            const uint64_t key = s.lookahead_hash(*this, idx, true, active_compute);
+            if (s.timer_pass(*this, d3d12_guest::GpuPassKind::Compute, key, &tw)) cd.timestampWrites = &tw;
+            seg_begin(tw, cd.timestampWrites != nullptr, key);
             reset_compute_pass_state();
             cpass = enc.BeginComputePass(&cd);
+            note_pass_timing(cd.timestampWrites != nullptr, key);
         }
         std::optional<AttachmentSize> swapchain_size() const { return AttachmentSize{s.stream_w, s.stream_h}; }
         // _getActivePassTargetSize
@@ -9983,7 +10013,7 @@ struct NativeExecutor::Impl {
             e.had_explicit_compute = false;
             e.compute_valid = false;
             remap_before_draw(e);
-            if (draw_allowed(e) && flush_binds(e)) {
+            if (draw_ready(e)) {
                 occ_before_draw(e);
                 const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
                 const auto draw = [&] {
@@ -10003,7 +10033,7 @@ struct NativeExecutor::Impl {
             e.had_explicit_compute = false;
             e.compute_valid = false;
             remap_before_draw(e);
-            if (draw_allowed(e) && flush_binds(e)) {
+            if (draw_ready(e)) {
                 occ_before_draw(e);
                 const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
                 const auto draw = [&] {
@@ -10038,7 +10068,7 @@ struct NativeExecutor::Impl {
                 if (!options.dump_targets_at.empty()) dump_note_dispatch(e);
                 if (!options.dump_targets_at.empty()) dump_note_work(e, true);
                 alias_post_dispatch(e);
-            } else if (draw_allowed(e) && flush_binds(e)) {
+            } else if (draw_ready(e)) {
                 occ_before_draw(e);
                 const int probe = options.dump_targets_at.empty() ? -1 : probe_begin(e);
                 const auto draw = [&] {
@@ -12463,6 +12493,7 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         remap_before_dispatch(e);
         if (invalid_binds_block(e, true)) return false;
         e.ensure_compute();
+        time_split_before(e, true);
         restore_compute_pipeline(e);
         bind_compute_fit_dummies(e);
         flush_binds(e);
@@ -12481,7 +12512,18 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
     // writes inside a pass). Render pipelines count under the fragment shader's hash (else the
     // vertex shader's), compute pipelines under the compute shader's; 0 = no pipeline or an inline
     // WGSL shader. `from` is the first command that belongs to the pass.
-    uint64_t lookahead_hash(const Encoder& e, size_t from, bool compute) const {
+    // The timing key of a compute pipeline: its shader hash, else (a runtime helper) its WGSL text hash.
+    uint64_t compute_timing_key(uint32_t id) const {
+        auto it = compute_hash.find(id);
+        if (it != compute_hash.end() && it->second) return it->second;
+        auto in = compute_inline_hash.find(id);
+        return in != compute_inline_hash.end() ? in->second : 0;
+    }
+
+    // `carried`: the compute pipeline the title already had set (a pass that starts at a dispatch, with no
+    // SetComputePipeline of its own, runs that one).
+    uint64_t lookahead_hash(const Encoder& e, size_t from, bool compute,
+                            const std::optional<uint32_t>& carried = std::nullopt) const {
         if (!e.cmds) return 0;
         const std::vector<PassCmd>& cmds = *e.cmds;
         for (size_t j = from; j < cmds.size(); ++j) {
@@ -12497,19 +12539,43 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
                                    std::get_if<DrawIndexedCmd>(&c) || (ind && ind->kind != 2);
             if (compute ? render_op : compute_op) break;
             if (compute) {
-                if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) {
-                    auto it = compute_hash.find(sc->id);
-                    if (it != compute_hash.end() && it->second) return it->second;
-                    // An inline module (a runtime helper) is timed under its text hash, not lumped under 0.
-                    auto in = compute_inline_hash.find(sc->id);
-                    return in != compute_inline_hash.end() ? in->second : 0;
-                }
+                // An inline module (a runtime helper) is timed under its text hash, not lumped under 0.
+                if (const auto* sc = std::get_if<SetComputePipelineCmd>(&c)) return compute_timing_key(sc->id);
+                if (carried && (std::get_if<DispatchCmd>(&c) || (ind && ind->kind == 2))) return compute_timing_key(*carried);
             } else if (const auto* sp = std::get_if<SetPipelineCmd>(&c)) {
                 auto it = render_pipelines.find(sp->id);
                 return it != render_pipelines.end() ? it->second.perf_hash : 0;
             }
         }
         return 0;
+    }
+
+    // --gpu-time-per-dispatch: before a dispatch (compute) or a draw (render), ends the open pass and begins a
+    // timed one keyed to the shader about to run, so the pass timestamps land on single shaders. The commands and
+    // their state are unchanged (Encoder::end_segment / resume_*); only the pass boundaries move.
+    void time_split_before(Encoder& e, bool compute) {
+        if (!options.gpu_time_per_dispatch || !time_ring) return;
+        uint64_t key = 0;
+        if (compute) {
+            if (e.active_compute) key = compute_timing_key(*e.active_compute);
+        } else if (e.active_pipeline) {
+            auto it = render_pipelines.find(*e.active_pipeline);
+            if (it != render_pipelines.end()) key = it->second.perf_hash;
+        }
+        TimeSplitPass p;
+        p.open = compute ? static_cast<bool>(e.cpass) : static_cast<bool>(e.rpass);
+        p.timed = e.pass_timed;
+        p.key = e.pass_key;
+        p.ops = e.pass_ops;
+        p.discards = !compute && e.cont_discards;
+        const bool can_time = e.timer_slot != -1 && (e.timer_slot == -2 || time_ring->has_room());
+        if (time_split_wanted(true, can_time, p, compute, key)) {
+            e.end_segment();
+            ++stats.timer_splits;
+            if (compute) e.resume_compute(true, key);
+            else e.resume_render(true, key);
+        }
+        ++e.pass_ops;
     }
 
     // Reserves the query pair of one pass in this submit's ring slot; false = the pass goes untimed.
@@ -12911,6 +12977,13 @@ struct Entry { dst: u32, first: u32, count: u32, flags: u32 }
         if (dispatch) ++stats.dispatches_skipped;
         else ++stats.draws_skipped;
         return true;
+    }
+
+    // The draw is allowed and its binds are encoded (--gpu-time-per-dispatch: in a pass of its own pipeline).
+    bool draw_ready(Encoder& e) {
+        if (!draw_allowed(e)) return false;
+        time_split_before(e, false);
+        return flush_binds(e);
     }
 
     bool draw_allowed(Encoder& e) {
@@ -13940,6 +14013,7 @@ std::string NativeExecutor::stats_json() const {
     num("timer_frames", st.timer_frames);
     num("timer_passes", st.timer_passes);
     num("timer_segments", st.timer_segments);
+    num("timer_splits", st.timer_splits);
     num("timer_split_supported", st.timer_split_supported ? 1 : 0);
     num("timer_frames_skipped", st.timer_frames_skipped);
     num("timer_supported", st.timer_supported ? 1 : 0);

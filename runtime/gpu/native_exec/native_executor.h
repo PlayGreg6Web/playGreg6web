@@ -67,6 +67,12 @@ struct ExecutorOptions {
     // (Dawn's chromium-experimental-timestamp-query-inside-passes). Off: a pass is one measurement,
     // keyed to the pipeline its first SetPipeline selects. Needs gpu_timing and the adapter feature.
     bool gpu_time_split = false;
+    // Per-shader attribution without timestamps inside passes (--gpu-time-per-dispatch): the open pass is ended
+    // and a new one begun before every compute dispatch and before a render draw of another pipeline, each with
+    // its own timestamp pair, so the pass-level times land on single shader hashes (the boot report's gpu_time
+    // top / top_by_max). Slow, for diagnosis only (tracking down a TDR); the output is unchanged. Needs gpu_timing
+    // and the adapter's timestamp-query.
+    bool gpu_time_per_dispatch = false;
     d3d12_guest::GpuTimeTable* gpu_time = nullptr;
     // Persistent Dawn blob cache (blob_cache.h): compiled shaders / pipelines are stored under
     // <blob_cache_root>/<blob_cache_title>/<Dawn build>-<adapter>/ and loaded by later runs, so DXC and
@@ -542,6 +548,7 @@ struct ExecutorStats {
     uint64_t timer_frames = 0;            // submits with timestamp queries attached
     uint64_t timer_passes = 0;            // passes that carried timestamp writes
     uint64_t timer_segments = 0;          // extra per-pipeline segments written inside passes (gpu_time_split)
+    uint64_t timer_splits = 0;            // passes ended and begun again around one dispatch / draw batch (gpu_time_per_dispatch)
     bool timer_split_supported = false;   // the device has timestamp-query-inside-passes (gpu_time_split)
     uint64_t timer_frames_skipped = 0;    // no free query slot (the previous one was still in flight)
     bool timer_supported = false;

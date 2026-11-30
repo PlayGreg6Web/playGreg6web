@@ -2824,14 +2824,17 @@ const char* kLightCompute = R"(
 )";
 
 // gpu_time_split: two compute pipelines in one pass are timed as separate segments, each under its own
-// shader hash (without the split the whole pass is keyed to the first pipeline).
-void test_timer_split() {
+// shader hash (without the split the whole pass is keyed to the first pipeline). per_dispatch: the same through
+// --gpu-time-per-dispatch, which ends the pass before the second dispatch instead of timing inside the pass (no
+// inside-pass timestamps needed, so it runs wherever timestamp-query exists).
+void test_timer_split(bool per_dispatch) {
     gpu::d3d12_guest::GpuTimeTable table;
     ExecutorOptions opts;
     opts.width = kW;
     opts.height = kH;
     opts.gpu_time = &table;
-    opts.gpu_time_split = true;
+    opts.gpu_time_split = !per_dispatch;
+    opts.gpu_time_per_dispatch = per_dispatch;
     NativeExecutor::CreateStatus status;
     std::string error;
     auto ex = NativeExecutor::create(opts, &status, &error);
@@ -2860,7 +2863,7 @@ void test_timer_split() {
     append(pack, static_cast<uint32_t>(light.size()));
     pack.insert(pack.end(), heavy.begin(), heavy.end());
     pack.insert(pack.end(), light.begin(), light.end());
-    const std::string path = "test_native_executor_timer_split.wgsl.pack";
+    const std::string path = per_dispatch ? "test_native_executor_timer_dispatch.wgsl.pack" : "test_native_executor_timer_split.wgsl.pack";
     {
         FILE* f = std::fopen(path.c_str(), "wb");
         CHECK(f != nullptr);
@@ -2918,10 +2921,17 @@ void test_timer_split() {
         }
     }
     CHECK(ex->stats().device_errors == 0);
-    if (ex->stats().timer_segments == 0) {
+    if (per_dispatch) {
+        CHECK(ex->stats().timer_splits == 3);  // the second dispatch's pass, once per frame
+        CHECK(ex->stats().timer_segments == 0);
+        CHECK(ex->stats().dispatches == 6);  // every dispatch still ran
+        CHECK(table.json().find("\"per_dispatch\": true") != std::string::npos);
+        CHECK(table.json().find("\"top_by_max\": [{") != std::string::npos);
+    }
+    if (!per_dispatch && ex->stats().timer_segments == 0) {
         std::printf("test_native_executor: adapter lacks timestamp-query-inside-passes: split checks skipped\n");
     } else {
-        CHECK(ex->stats().timer_segments == 3);  // the light pipeline's segment, once per frame
+        if (!per_dispatch) CHECK(ex->stats().timer_segments == 3);  // the light pipeline's segment, once per frame
         uint64_t heavy_ns = 0, light_ns = 0;
         for (const auto& e : table.top(16)) {
             if (e.hash == kHeavy && e.kind == gpu::d3d12_guest::GpuPassKind::Compute) {
@@ -7158,7 +7168,8 @@ int main() {
     test_pass_state_diff_elision();
     CHECK(ex->stats().device_lost == 0);
     test_timers();
-    test_timer_split();
+    test_timer_split(false);
+    test_timer_split(true);
     test_blit();
     test_depth_texture_float_layout(*ex);
     test_depth_twin_refresh_on_read(*ex);

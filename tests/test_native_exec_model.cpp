@@ -25,7 +25,9 @@
 #include "gpu/native_exec/error_scope_model.h"
 #include "gpu/native_exec/fragment_outputs_model.h"
 #include "gpu/native_exec/gpu_stall_model.h"
+#include "gpu/gpu_time.h"
 #include "gpu/native_exec/inflight_model.h"
+#include "gpu/native_exec/time_split_model.h"
 #include "gpu/native_exec/layout_model.h"
 #include "gpu/native_exec/m1_model.h"
 #include "gpu/native_exec/memory_model.h"
@@ -2010,6 +2012,71 @@ void test_inflight_sub_pipes() {
 
 // Per-submit GPU-busy time: a submit queued behind a running one is charged only from the previous
 // completion, so a long submit does not make the ones behind it look long too.
+// --gpu-time-per-dispatch: when a pass is split, and that the pass-level timestamps then land on single shaders.
+void test_time_split() {
+    TimeSplitPass none;  // no open pass: the next op opens a fresh timed pass itself
+    CHECK(!time_split_wanted(true, true, none, true, 0xa));
+    TimeSplitPass fresh{true, true, 0xa, 0, false};  // compute pass of 0xa, no dispatch yet
+    CHECK(!time_split_wanted(true, true, fresh, true, 0xa));
+    CHECK(time_split_wanted(true, true, fresh, true, 0xb));  // a differently keyed first dispatch
+    TimeSplitPass ran = fresh;
+    ran.ops = 1;
+    CHECK(time_split_wanted(true, true, ran, true, 0xa));  // compute: a pass per dispatch, same shader too
+    CHECK(!time_split_wanted(false, true, ran, true, 0xb));  // off by default
+    CHECK(!time_split_wanted(true, false, ran, true, 0xb));  // no free query: never split for nothing
+    TimeSplitPass untimed = fresh;
+    untimed.timed = false;  // resumed without timestamps
+    CHECK(time_split_wanted(true, true, untimed, true, 0xa));
+    // Render: a pass per run of draws of one pipeline.
+    TimeSplitPass rp{true, true, 0xa, 5, false};
+    CHECK(!time_split_wanted(true, true, rp, false, 0xa));
+    CHECK(time_split_wanted(true, true, rp, false, 0xb));
+    rp.discards = true;  // a discarded attachment would be reloaded as undefined: never split
+    CHECK(!time_split_wanted(true, true, rp, false, 0xb));
+
+    // Attribution: a frame of dispatches whose GPU time is known. Without the split one pass is keyed to its first
+    // shader and carries all the time; with it each dispatch is a pass of its own and the 193 ms one is named.
+    struct Op { uint64_t key; uint64_t ns; };
+    const Op ops[] = {{0xa, 1000000}, {0xb, 193000000}, {0xa, 2000000}, {0xc, 500000}};
+    for (const bool split : {false, true}) {
+        playgta6::gpu::d3d12_guest::GpuTimeTable table;
+        playgta6::gpu::d3d12_guest::GpuTimeRing ring(2, 16);
+        const int slot = ring.begin_frame();
+        std::vector<uint64_t> pass_ns;  // measured time of each pass, in begin order
+        TimeSplitPass p;
+        for (const Op& op : ops) {
+            if (!p.open || time_split_wanted(split, ring.has_room(), p, true, op.key)) {
+                uint32_t b = 0, e = 0;
+                CHECK(ring.add_pass(p.open ? op.key : ops[0].key, playgta6::gpu::d3d12_guest::GpuPassKind::Compute, &b, &e));
+                p = TimeSplitPass{true, true, p.open ? op.key : ops[0].key, 0, false};
+                pass_ns.push_back(0);
+            }
+            pass_ns.back() += op.ns;
+            ++p.ops;
+        }
+        CHECK(ring.end_frame(slot) == pass_ns.size());
+        std::vector<uint64_t> ticks;
+        uint64_t t = 100;
+        for (uint64_t ns : pass_ns) {
+            ticks.push_back(t);
+            ticks.push_back(t + ns);
+            t += ns + 10;
+        }
+        ring.complete(slot, ticks.data(), ticks.size(), 1.0, table);
+        const auto by_max = table.top_by_max(4);
+        if (!split) {
+            CHECK(pass_ns.size() == 1);  // one pass, keyed to 0xa: 0xb's 193 ms is charged to it
+            CHECK(by_max.size() == 1 && by_max[0].hash == 0xa && by_max[0].stats.max_ns == 196500000);
+        } else {
+            CHECK(pass_ns.size() == 4);
+            CHECK(by_max.size() == 3 && by_max[0].hash == 0xb && by_max[0].stats.max_ns == 193000000);
+            CHECK(by_max[1].hash == 0xa && by_max[1].stats.passes == 2 && by_max[1].stats.total_ns == 3000000);
+            CHECK(by_max[1].stats.max_ns == 2000000 && by_max[2].hash == 0xc);
+            CHECK(table.top(1)[0].hash == 0xb);
+        }
+    }
+}
+
 void test_submit_gpu_times() {
     using namespace playgta6::gpu::native_exec;
     constexpr uint64_t ms = 1000000ull;
@@ -2804,6 +2871,7 @@ int main() {
     test_inflight_record();
     test_inflight_sub_pipes();
     test_submit_gpu_times();
+    test_time_split();
     test_inline_wgsl_signature();
     test_dispatch_watch();
     test_adapter_model();

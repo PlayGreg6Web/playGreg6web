@@ -48,6 +48,22 @@ int main() {
     CHECK(!has(j, "\"compute\""));  // cut by top_n=2
     CHECK(has(j, "\"total_ns\": 1450"));
 
+    // Ranked by the longest single pass: a shader with a big total but short passes is not the TDR suspect.
+    GpuTimeTable m;
+    for (int i = 0; i < 100; ++i) m.record(0xc, GpuPassKind::Compute, 10);  // total 1000, max 10
+    m.record(0xd, GpuPassKind::Compute, 400);                                // total 400, max 400
+    m.record(0xe, GpuPassKind::Render, 400);                                 // ties with 0xd on max: hash order
+    CHECK(m.top(1)[0].hash == 0xc);
+    auto bm = m.top_by_max(3);
+    CHECK(bm.size() == 3 && bm[0].hash == 0xd && bm[1].hash == 0xe && bm[2].hash == 0xc);
+    CHECK(m.top_by_max(1).size() == 1);
+    CHECK(!has(m.json(), "\"per_dispatch\""));
+    m.set_per_dispatch(true);
+    const std::string jm = m.json(1);
+    CHECK(has(jm, "\"per_dispatch\": true"));
+    CHECK(has(jm, "\"top\": [{\"hash\": \"0x000000000000000c\""));
+    CHECK(has(jm, "\"top_by_max\": [{\"hash\": \"0x000000000000000d\", \"kind\": \"compute\", \"passes\": 1, \"total_ns\": 400, \"max_ns\": 400"));
+
     // Bounded: keys past the cap land in "other".
     GpuTimeTable b;
     for (uint64_t i = 1; i <= GpuTimeTable::kMaxKeys + 5; ++i) b.record(i, GpuPassKind::Render, 10);
@@ -60,8 +76,10 @@ int main() {
     uint32_t qb = 99, qe = 99;
     int s0 = ring.begin_frame();
     CHECK(s0 == 0);
+    CHECK(ring.has_room());
     CHECK(ring.add_pass(0x1, GpuPassKind::Render, &qb, &qe) && qb == 0 && qe == 1);
     CHECK(ring.add_pass(0x2, GpuPassKind::Compute, &qb, &qe) && qb == 2 && qe == 3);
+    CHECK(!ring.has_room());
     CHECK(!ring.add_pass(0x3, GpuPassKind::Render, &qb, &qe));  // set full
     CHECK(ring.overflow_passes() == 1);
     CHECK(ring.end_frame(s0) == 2);
