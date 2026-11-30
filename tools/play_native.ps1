@@ -52,7 +52,11 @@ param(
 $ErrorActionPreference = "Stop"
 # Shaders whose draws hang the GPU; -SafeSkips skips them. Temporary: delete this list once the translator fix
 # (#2435) lands. Kept in one place so the hashes are not copied into docs or shell history.
-$SafeSkipShaders = @("0x694fe11e60e62233", "0x15610435fedb6f03", "0x1d5ef96dc60f41ea", "0xc44a01d3b461347b")
+# Minimal set (two 1200 s boots, same build and pack): skipping only 0x1d5ef96dc60f41ea ran the full 1200 s without a
+# device loss; with no skips the title hit DXGI_ERROR_DEVICE_HUNG and the in-flight record's oldest incomplete submit
+# held 0x1d5ef96dc60f41ea (and none of the other 3 formerly skipped hashes; they only sat in newer submits).
+# 0x694fe11e60e62233 launches 0 workgroups (clamped x=0), so skipping it did nothing.
+$SafeSkipShaders = @("0x1d5ef96dc60f41ea")
 if ($Help) {
     @"
 play_native.ps1: build (if stale) and play natively.
@@ -68,7 +72,7 @@ play_native.ps1: build (if stale) and play natively.
   -BcpackTables <file>  your own BCPack table file (default env PLAYGTA6_BCPACK_TABLES); without it BCPack textures fail E_NOTIMPL. Docs: docs/BCPACK.md
   -Prebuilt      play the ready-made build (no compile; refresh it with tools\update_prebuilt.ps1)
   -SkipShader h1,h2  skip these shader hashes (one --skip-shader each; quote them: '0x...')
-  -SafeSkips     skip the 4 known GPU-hang shaders (until the translator fix #2435 lands)
+  -SafeSkips     skip the known GPU-hang shader (until the translator fix #2435 lands)
   -ExtraArgs a,b  further playgta6_boot options, appended after `--` (e.g. -ExtraArgs '--overlay'); with -File a lone "--opt,v1,v2" or "--opt v1" string is split into args
   -NoBuild / -TrustBuild / -DryRun / -Name <run>
   Keys: WASD stick, Enter/Space A, Backspace B, Tab View, Esc Menu, F11 fullscreen, F12 screenshot (PNG).

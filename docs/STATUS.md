@@ -19,8 +19,8 @@ $env:PLAYGTA6_EXE = "D:\game\game.exe"; $env:GTA6_GAME_DIR = "D:\game\package"
   prebuilt, default `%LOCALAPPDATA%\playgta6\prebuilt`), `PLAYGTA6_PREBUILT_WEB_DIR` (browser prebuilt, default
   `...\prebuilt-web`). Flags: `-Prebuilt` (#1854, #1866), `-ShaderPack`, `-SafeSkips`, `-SkipShader <hash[]>`, `-ExtraArgs` (#2514, #2516),
   `-ConsoleTiming`, `-MaxMs`, `-SaveDir`, `-InputScript`, `-NoBuild`, `-DryRun`.
-- **Playing today:** use a prebuilt, pass the std shader pack, and keep `-SafeSkips` on (it skips the 4 known GPU-hang
-  shaders, see [How far the boot gets](#how-far-the-boot-gets)) until the translator fix lands. `-InputScript menu-to-ingame`
+- **Playing today:** use a prebuilt, pass the std shader pack, and keep `-SafeSkips` on (it skips the known GPU-hang
+  shader, see [How far the boot gets](#how-far-the-boot-gets)) until the translator fix lands. `-InputScript menu-to-ingame`
   plays the menus, then hands over to the real keyboard/pad when the script ends or on the first real key/pad event
   (#2519); Enter/Space = A.
 - `-DryRun` (#1930) prints the resolved command and exits without building or launching. `-Prebuilt` prints a
@@ -93,9 +93,10 @@ boot report (#1737) show it. The page-table crash is fixed (#2101).
 - **The 3D scene layer is black.** Its b6 per-instance buffer writers have `unresolved` sidecar bindings (translator
   side, tracked on #663); the runtime logs the unresolved binding entries per shader (#2485) and
   `tools/program_census.py` counts them.
-- **Known GPU hang.** 4 compute shaders hang the GPU (`0x1d5ef96dc60f41ea`, `0x15610435fedb6f03`,
-  `0x07e8dcfdd420edb4`, `0xc44a01d3b461347b`); the hang ends in a device loss and the title's 30 s watchdog. `-SafeSkips`
-  skips them (#2514); `--watch-gpu-va cs:0x<hash>` is the diagnosis tool (#2418). The translator fix is not merged
+- **Known GPU hang.** One compute shader hangs the GPU (`0x1d5ef96dc60f41ea`: its loop bound comes from a wrapped 256 B dynamic-offset view;
+  `0x15610435fedb6f03`, `0xc44a01d3b461347b` and `0x07e8dcfdd420edb4` load the same way but did not hang in a 1200 s boot
+  with only the first skipped); the hang ends in a device loss and the title's 30 s watchdog. `-SafeSkips`
+  skips it (#2514); `--watch-gpu-va cs:0x<hash>` is the diagnosis tool (#2418). The translator fix is not merged
   yet (#2435 was closed unmerged), so keep the skips on.
 - **Frame time is executor-bound.** Heavy 3D frames take about 800 ms with the std pack (stdpack4), about 90% of it
   on the single executor thread (pump, encode, bind groups). The steps so far: address-texture misses queue packets
