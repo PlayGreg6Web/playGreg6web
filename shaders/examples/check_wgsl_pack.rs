@@ -2,6 +2,7 @@
 //!
 //! Usage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>]
 //!        check_wgsl_pack <pack> --explain <0xhash>   (one module: its unmasked front-end message, no source)
+//!        check_wgsl_pack <pack> --detail-out <file.tsv>   (every failing module: hash, stage, unmasked first message line)
 //!
 //! Streams the pack (multi-GiB packs are fine: only the TOC and one module per worker are in memory). Prints counts by
 //! stage and by error class with up to N sample hashes per class (default 5). Shader source is never printed; a class is
@@ -104,7 +105,9 @@ fn rt_prelude() -> &'static str {
         let body = &RT_BVH_CPP[fn_at..];
         let open = "R\"WGSL(";
         let start = body.find(open).expect("rt_bvh.cpp: prelude raw string") + open.len();
-        let end = body.find(")WGSL\"").expect("rt_bvh.cpp: prelude raw string end");
+        let end = body
+            .find(")WGSL\"")
+            .expect("rt_bvh.cpp: prelude raw string end");
         &body[start..end]
     })
 }
@@ -161,10 +164,19 @@ fn with_rt_prelude(wgsl: &str) -> Cow<'_, str> {
 
 /// `Ok(())` or the failure class; never panics out. The module is checked as the runtime loads it.
 fn check_module(wgsl: &str) -> Result<(), String> {
+    check_module_detail(wgsl).map_err(|(class, _)| class)
+}
+
+/// Like `check_module`, plus the unmasked first line of the front-end message (identifier names, no source) on a parse
+/// failure, for `--detail-out`. Other failures repeat the class.
+fn check_module_detail(wgsl: &str) -> Result<(), (String, String)> {
     let wgsl = with_rt_prelude(wgsl);
-    let run = || -> Result<(), String> {
-        let module = naga::front::wgsl::parse_str(&wgsl)
-            .map_err(|e| classify("parse", &e.message().to_string()))?;
+    let run = || -> Result<(), (String, String)> {
+        let module = naga::front::wgsl::parse_str(&wgsl).map_err(|e| {
+            let msg = e.message().to_string();
+            let detail = msg.lines().next().unwrap_or("").trim().replace('\t', " ");
+            (classify("parse", &msg), detail)
+        })?;
         Validator::new(ValidationFlags::all(), Capabilities::all())
             .validate(&module)
             .map(|_| ())
@@ -176,12 +188,16 @@ fn check_module(wgsl: &str) -> Result<(), String> {
                     .filter(|t| !t.is_empty())
                     .take(3)
                     .collect();
-                format!("validate: {}", head.join("::"))
+                let class = format!("validate: {}", head.join("::"));
+                (class.clone(), class)
             })
     };
     match panic::catch_unwind(AssertUnwindSafe(run)) {
         Ok(r) => r,
-        Err(_) => Err("panic: naga panicked".to_string()),
+        Err(_) => {
+            let class = "panic: naga panicked".to_string();
+            Err((class.clone(), class))
+        }
     }
 }
 
@@ -193,6 +209,7 @@ fn main() -> ExitCode {
         .unwrap_or(4);
     let mut json_out: Option<PathBuf> = None;
     let mut explain: Option<u64> = None;
+    let mut detail_out: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
@@ -218,6 +235,7 @@ fn main() -> ExitCode {
                 );
             }
             "--json-out" => json_out = Some(value("--json-out").into()),
+            "--detail-out" => detail_out = Some(value("--detail-out").into()),
             other if !other.starts_with("--") && pack.is_none() => pack = Some(other.into()),
             other => usage(&format!("unknown argument {other}")),
         }
@@ -279,6 +297,8 @@ fn main() -> ExitCode {
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Failures::default());
     let failed = AtomicUsize::new(0);
+    // hash, stage, unmasked first message line per failing module (only with --detail-out).
+    let details = Mutex::new(Vec::<(u64, &'static str, String)>::new());
     // naga panics are caught and counted; keep their default stderr noise out of the report.
     panic::set_hook(Box::new(|_| {}));
     std::thread::scope(|scope| {
@@ -300,11 +320,23 @@ fn main() -> ExitCode {
                             .seek(SeekFrom::Start(e.offset))
                             .and_then(|_| file.read_exact(&mut buf))
                             .map_err(|err| format!("io: {}", err.kind()));
-                        let result = read.and_then(|_| match std::str::from_utf8(&buf) {
-                            Ok(text) => check_module(text),
-                            Err(_) => Err("io: not UTF-8".to_string()),
-                        });
-                        if let Err(class) = result {
+                        let result =
+                            read.map_err(|c| (c.clone(), c)).and_then(
+                                |_| match std::str::from_utf8(&buf) {
+                                    Ok(text) => check_module_detail(text),
+                                    Err(_) => {
+                                        let c = "io: not UTF-8".to_string();
+                                        Err((c.clone(), c))
+                                    }
+                                },
+                            );
+                        if let Err((class, detail)) = result {
+                            if detail_out.is_some() {
+                                details
+                                    .lock()
+                                    .unwrap()
+                                    .push((e.hash, e.stage.as_str(), detail));
+                            }
                             failed.fetch_add(1, Ordering::Relaxed);
                             let mut f = failures.lock().unwrap();
                             *f.by_stage.entry(e.stage.as_str()).or_default() += 1;
@@ -321,6 +353,25 @@ fn main() -> ExitCode {
     });
     let _ = panic::take_hook();
 
+    if let Some(path) = &detail_out {
+        let mut rows = details.into_inner().unwrap();
+        rows.sort();
+        let mut tsv = String::from(
+            "hash	stage	message
+",
+        );
+        for (hash, stage, detail) in rows {
+            tsv.push_str(&format!(
+                "{}	{stage}	{detail}
+",
+                format_shader_hash(hash)
+            ));
+        }
+        if let Err(e) = std::fs::write(path, tsv) {
+            eprintln!("check_wgsl_pack: --detail-out {}: {e}", path.display());
+            return ExitCode::from(2);
+        }
+    }
     let failures = failures.into_inner().unwrap();
     let total = entries.len();
     let failed = failed.load(Ordering::Relaxed);
@@ -393,7 +444,7 @@ fn json_str(s: &str) -> String {
 
 fn usage(msg: &str) -> ! {
     eprintln!(
-        "check_wgsl_pack: {msg}\nusage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>]"
+        "check_wgsl_pack: {msg}\nusage: check_wgsl_pack <pack> [--samples <N>] [--jobs <N>] [--json-out <report.json>] [--detail-out <file.tsv>]"
     );
     std::process::exit(2);
 }
@@ -480,7 +531,22 @@ mod tests {
     #[test]
     fn other_undefined_identifiers_still_fail_with_the_prelude() {
         let src = format!("{CALLS_LOAD32} fn g() {{ pg6_missing_helper(1u); }}");
-        assert!(check_module(&src).unwrap_err().contains("pg6_missing_helper"));
+        assert!(
+            check_module(&src)
+                .unwrap_err()
+                .contains("pg6_missing_helper")
+        );
+    }
+
+    #[test]
+    fn detail_keeps_the_identifier_the_class_masks() {
+        let (class, detail) = check_module_detail(BAD_UNRESOLVED).unwrap_err();
+        assert!(!class.contains("tmp7"), "{class}");
+        assert!(
+            detail.contains("tmp7") && !detail.contains('\n'),
+            "{detail}"
+        );
+        assert!(check_module_detail(GOOD).is_ok());
     }
 
     #[test]
