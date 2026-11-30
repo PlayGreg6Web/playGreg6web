@@ -15,19 +15,31 @@
                for (merge_wgsl_packs.py --prefer-first: an old entry with more resolved bindings must not mask a
                translator fix), so stages missing from the dump are kept. The merged pack is <OutDir>\merged.wgsl.pack (+ .reflect.json), the plain new pack is in
                <OutDir>\parts\. Pass the merged file to play_native.ps1 -ShaderPack / PLAYGTA6_NATIVE_SHADER_PACK.
+  -Manifest    the dump's manifest.json, passed to pack-rdna2 as `--manifest`. Default: <Dump>\manifest.json when it exists.
+               Without it the translator sees only loose blobs and cannot type fragment MRT outputs from the pipelines'
+               rtv_formats (uint/sint render targets then come out as Float and the pipeline fails to create), nor
+               pair stages; a dump without a manifest warns.
+  -DryRun      print the commands that would run (and the resolved manifest) without building or writing anything.
   Output is derived from the game's shaders: it stays under work/ or another path outside the repository, never committed.
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Dump,
     [string]$OutDir = "",
     [string[]]$MergeWith = @(),
+    [string]$Manifest = "",
     [int]$Jobs = 0,
+    [switch]$DryRun,
     [switch]$Help
 )
 $ErrorActionPreference = "Stop"
 if ($Help) { Get-Help $PSCommandPath -Detailed; exit 0 }
 $repo = Split-Path -Parent $PSScriptRoot
 if (-not (Test-Path -LiteralPath $Dump -PathType Container)) { throw "Pipeline dump directory not found: $Dump" }
+if (-not $Manifest) {
+    $auto = Join-Path $Dump "manifest.json"
+    if (Test-Path -LiteralPath $auto -PathType Leaf) { $Manifest = $auto }
+    else { Write-Warning "no manifest.json in ${Dump}: render-target formats (rtv_formats) are unknown to the translator, uint/sint fragment outputs will be typed Float" }
+} elseif (-not (Test-Path -LiteralPath $Manifest -PathType Leaf)) { throw "-Manifest not found: $Manifest" }
 foreach ($m in $MergeWith) { if (-not (Test-Path -LiteralPath $m -PathType Leaf)) { throw "-MergeWith pack not found: $m" } }
 if (-not $OutDir) {
     $short = (& git -C $repo rev-parse --short=8 HEAD).Trim()
@@ -39,16 +51,25 @@ if (-not $OutDir) {
 }
 $OutDir = [IO.Path]::GetFullPath($OutDir)
 $parts = Join-Path $OutDir "parts"
-New-Item -ItemType Directory -Force -Path $parts | Out-Null
+if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $parts | Out-Null }
 $pack = Join-Path $parts "std.wgsl.pack"
 $summary = Join-Path $parts "pack.json"
 $jobArgs = if ($Jobs -gt 0) { @("--jobs", $Jobs) } else { @() }
+# Manifest mode is strict about vertex shaders missing outputs a paired fragment shader reads and then fails the whole
+# pack on one such pair; --best-effort records those stages as failures and packs the rest.
+$manifestArgs = if ($Manifest) { @("--manifest", "`"$Manifest`"", "--best-effort") } else { @() }
 
 Push-Location $repo
 try {
     Write-Host "[pack] translating $Dump -> $pack"
     # The --json summary is ~160 MB: let the process write it raw instead of piping it through PowerShell.
-    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"", "--out", "`"$pack`"", "--json") + $jobArgs
+    $cargoArgs = @("run", "--release", "-p", "playgta6-shaders", "--", "pack-rdna2", "`"$Dump`"") + $manifestArgs + @("--out", "`"$pack`"", "--json") + $jobArgs
+    if ($DryRun) {
+        Write-Host "[dry-run] cargo $($cargoArgs -join ' ') > $summary"
+        Write-Host "[dry-run] python tools/stage_reflection_sidecar.py $summary --out $pack.reflect.json --unresolved-sources --verify-pack $pack"
+        if ($MergeWith.Count -gt 0) { Write-Host "[dry-run] python tools/merge_wgsl_packs.py $pack $($MergeWith -join ' ') --out $(Join-Path $OutDir 'merged.wgsl.pack') --prefer-first --verify" }
+        exit 0
+    }
     $p = Start-Process -FilePath "cargo" -ArgumentList $cargoArgs -NoNewWindow -Wait -PassThru -RedirectStandardOutput $summary
     if ($p.ExitCode -ne 0) { throw "pack-rdna2 failed (exit $($p.ExitCode))" }
     & python tools/stage_reflection_sidecar.py $summary --out "$pack.reflect.json" --unresolved-sources --verify-pack $pack

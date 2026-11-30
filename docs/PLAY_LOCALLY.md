@@ -277,7 +277,9 @@ Logic: `tools/repo_update.py` (tests: `tests/test_repo_update.py`).
   `PLAYGTA6_SHADER_PACK` / `-ShaderPack` instead.
 - **Rebuilding the pack from current `main`.** The translator keeps improving, so a pack built long ago misses fixes.
   `.\tools\build_shader_pack.ps1 -Dump <pipeline-dump-dir> [-MergeWith <old merged.wgsl.pack>...] [-OutDir <new-dir>]` runs
-  `pack-rdna2` + `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
+  `pack-rdna2` (given the dump's `manifest.json` via `--manifest` automatically: it carries the pipelines'
+  `rtv_formats`, without it uint/sint fragment outputs are typed Float and those pipelines fail to create) +
+  `stage_reflection_sidecar.py --unresolved-sources` + `merge_wgsl_packs.py` and writes a new
   `work/shader-packs/<commit>/` (never overwrites an existing dir; the printed `merged.wgsl.pack` is the one to use).
   Steps: (1) update the checkout (`-Update`), (2) make a **fresh** dump with a native boot
   (`python tools/run_native_boot.py --preset long --dump-pipelines <dir> ...`; the pack only holds what the dump has),
