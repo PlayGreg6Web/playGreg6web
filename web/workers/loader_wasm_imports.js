@@ -1092,11 +1092,175 @@
   function resolveBuffer(memoryOrBuffer) {
     if (!memoryOrBuffer) return null;
     if (memoryOrBuffer.buffer) return memoryOrBuffer.buffer;
-    if (memoryOrBuffer instanceof ArrayBuffer) return memoryOrBuffer;
-    if (typeof SharedArrayBuffer !== 'undefined' && memoryOrBuffer instanceof SharedArrayBuffer) {
+    if (memoryOrBuffer instanceof ArrayBuffer || isTransferableArrayBuffer(memoryOrBuffer)) return memoryOrBuffer;
+    if (
+      (typeof SharedArrayBuffer !== 'undefined' && memoryOrBuffer instanceof SharedArrayBuffer) ||
+      isSharedArrayBuffer(memoryOrBuffer)
+    ) {
       return memoryOrBuffer;
     }
     return null;
+  }
+
+  function isRangeErrorLike(err) {
+    return Boolean(err && (err instanceof RangeError || err.name === 'RangeError'));
+  }
+
+  function rethrowArrayBufferOom(err, context, byteLength, wasmMemBytes) {
+    if (!isRangeErrorLike(err)) {
+      throw err;
+    }
+    const rawMsg = String(err.message || 'Array buffer allocation failed').replace(
+      /\s*\(context=[^)]*\)\s*$/,
+      '',
+    );
+    const hasOomPhrase = /array\s*buffer\s*allocation\s*failed/i.test(rawMsg);
+    const prefix = hasOomPhrase ? rawMsg : `Array buffer allocation failed: ${rawMsg}`;
+    const memBytes = Number.isFinite(wasmMemBytes) && wasmMemBytes >= 0 ? Math.floor(wasmMemBytes) : 0;
+    const wrapped = new RangeError(
+      `${prefix} (context=${context}, bytes=${byteLength}, wasmMemBytes=${memBytes})`,
+    );
+    if (typeof err.stack === 'string' && err.stack.length > 0) {
+      try {
+        wrapped.stack = err.stack;
+      } catch {
+        // Ignore non-writable stack property.
+      }
+    }
+    throw wrapped;
+  }
+
+  function readLiveWasmMemoryBytes(scopeOrMod, hostImportsRef = null) {
+    const candidates = [
+      scopeOrMod && scopeOrMod.wasmMemory,
+      scopeOrMod && scopeOrMod.memory,
+      scopeOrMod && scopeOrMod.HEAPU8 && scopeOrMod.HEAPU8.buffer,
+      scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.wasmMemory,
+      scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.memory,
+      scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.HEAPU8 && scopeOrMod.Module.HEAPU8.buffer,
+    ];
+    if (hostImportsRef && typeof hostImportsRef.getMemory === 'function') {
+      try {
+        candidates.push(hostImportsRef.getMemory());
+      } catch {}
+    } else if (
+      hostImportsRef &&
+      hostImportsRef.hostImports &&
+      typeof hostImportsRef.hostImports.getMemory === 'function'
+    ) {
+      try {
+        candidates.push(hostImportsRef.hostImports.getMemory());
+      } catch {}
+    }
+    for (let i = 0; i < candidates.length; i += 1) {
+      const buf = resolveBuffer(candidates[i]);
+      if (buf && typeof buf.byteLength === 'number' && Number.isFinite(buf.byteLength) && buf.byteLength >= 0) {
+        return Math.floor(buf.byteLength);
+      }
+    }
+    return null;
+  }
+
+  function extractCompactErrorStack(rawStack, maxFrames = 6, maxChars = 600) {
+    if (typeof rawStack !== 'string' || rawStack.trim().length === 0) {
+      return '';
+    }
+    const rawLines = rawStack.split(/\r?\n/);
+    const frames = [];
+    for (let i = 0; i < rawLines.length && frames.length < maxFrames; i += 1) {
+      const line = rawLines[i].trim();
+      if (!line) continue;
+      if (i === 0 && !/^at\s+/i.test(line) && !/@/.test(line) && !/:\d+:\d+/.test(line)) {
+        continue;
+      }
+      frames.push(line.replace(/\s+/g, ' '));
+    }
+    if (frames.length === 0) {
+      return '';
+    }
+    let joined = frames.join(' <- ');
+    if (joined.length > maxChars) {
+      joined = `${joined.slice(0, maxChars - 3)}...`;
+    }
+    return joined;
+  }
+
+  function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
+    const safeName =
+      typeof workerName === 'string' && workerName.length > 0
+        ? workerName
+        : EMSCRIPTEN_PTHREAD_WORKER_NAME;
+    let message = '';
+    let filename = '';
+    let lineno = 0;
+    let colno = 0;
+    let errorName = '';
+    let rawStack = '';
+    if (ev instanceof Error) {
+      errorName = ev.name || 'Error';
+      message = ev.message || String(ev);
+      if (typeof ev.stack === 'string') rawStack = ev.stack;
+    } else if (ev && typeof ev === 'object') {
+      const inner = ev.error || ev.reason || null;
+      if (
+        inner instanceof Error ||
+        (inner && typeof inner === 'object' && typeof inner.message === 'string')
+      ) {
+        errorName = typeof inner.name === 'string' ? inner.name : '';
+        message = inner.message || String(inner);
+      }
+      if (inner && typeof inner.stack === 'string') {
+        rawStack = inner.stack;
+      } else if (typeof ev.stack === 'string') {
+        rawStack = ev.stack;
+      }
+      if (!message && typeof ev.message === 'string') message = ev.message;
+      if (typeof ev.filename === 'string') filename = ev.filename;
+      if (typeof ev.lineno === 'number' && Number.isFinite(ev.lineno) && ev.lineno > 0) {
+        lineno = Math.floor(ev.lineno);
+      }
+      if (typeof ev.colno === 'number' && Number.isFinite(ev.colno) && ev.colno > 0) {
+        colno = Math.floor(ev.colno);
+      }
+    } else if (ev !== undefined && ev !== null) {
+      message = String(ev);
+    }
+    if (!message) message = 'uncaught pthread worker error';
+    const isArrayBufferOom = /array\s*buffer\s*allocation\s*failed/i.test(message);
+    const loc = filename ? ` (${extractWasmBasename(filename) || filename}:${lineno}:${colno})` : '';
+    const prefix = errorName && !message.startsWith(errorName) ? `${errorName}: ` : '';
+    const compactStack = extractCompactErrorStack(rawStack, 6, 600);
+    const parts = [];
+    let wasmMemoryBytes = null;
+    if (extra && typeof extra === 'object') {
+      if (Number.isFinite(extra.sharedModuleCount)) {
+        parts.push(`sharedModules=${Math.max(0, Math.floor(extra.sharedModuleCount))}`);
+      }
+      if (Number.isFinite(extra.sharedModuleHits)) {
+        parts.push(`sharedHits=${Math.max(0, Math.floor(extra.sharedModuleHits))}`);
+      }
+      if (Number.isFinite(extra.pthreadActiveCount)) {
+        parts.push(`activePthreads=${Math.max(0, Math.floor(extra.pthreadActiveCount))}`);
+      }
+      if (Number.isFinite(extra.wasmMemoryBytes) && extra.wasmMemoryBytes >= 0) {
+        wasmMemoryBytes = Math.floor(extra.wasmMemoryBytes);
+        parts.push(`wasmMemMiB=${(wasmMemoryBytes / (1024 * 1024)).toFixed(1)}`);
+      }
+    }
+    const suffix = parts.length > 0 ? ` [${parts.join(', ')}]` : '';
+    const stackSuffix = compactStack ? ` | stack: ${compactStack}` : '';
+    return {
+      workerName: safeName,
+      errorName: errorName || null,
+      message,
+      filename: filename || null,
+      lineno,
+      colno,
+      isArrayBufferOom,
+      wasmMemoryBytes,
+      stack: compactStack || null,
+      formatted: `pthread worker "${safeName}" error: ${prefix}${message}${loc}${suffix}${stackSuffix}`,
+    };
   }
 
   function copyMemoryBytes(buf, ptr, len) {
@@ -1107,7 +1271,12 @@
         `Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`,
       );
     }
-    const copy = new Uint8Array(byteLength);
+    let copy;
+    try {
+      copy = new Uint8Array(byteLength);
+    } catch (err) {
+      rethrowArrayBufferOom(err, 'copyMemoryBytes', byteLength, buf.byteLength);
+    }
     if (byteLength > 0) {
       copy.set(new Uint8Array(buf, byteOffset, byteLength));
     }
@@ -1140,14 +1309,24 @@
       ) {
         return buf;
       }
-      const copy = new Uint8Array(bytes.byteLength);
+      let copy;
+      try {
+        copy = new Uint8Array(bytes.byteLength);
+      } catch (err) {
+        rethrowArrayBufferOom(err, 'toTransferableArrayBuffer', bytes.byteLength, buf.byteLength);
+      }
       if (bytes.byteLength > 0) {
         copy.set(new Uint8Array(buf, bytes.byteOffset, bytes.byteLength));
       }
       return copy.buffer;
     }
     if (isSharedArrayBuffer(bytes)) {
-      const copy = new Uint8Array(bytes.byteLength);
+      let copy;
+      try {
+        copy = new Uint8Array(bytes.byteLength);
+      } catch (err) {
+        rethrowArrayBufferOom(err, 'toTransferableArrayBuffer', bytes.byteLength, bytes.byteLength);
+      }
       if (bytes.byteLength > 0) {
         copy.set(new Uint8Array(bytes));
       }
@@ -1570,7 +1749,23 @@
         }
         if (byteLength >= WGPU_CMD_POOL_MIN_BYTES && byteLength <= WGPU_CMD_POOL_MAX_BYTES) {
           const pooled = cmdBufferPool.acquire(byteLength);
-          const targetBuf = pooled || new ArrayBuffer(byteLength);
+          let targetBuf = pooled;
+          if (!targetBuf) {
+            try {
+              targetBuf = new ArrayBuffer(byteLength);
+            } catch (err) {
+              if (isRangeErrorLike(err) && typeof cmdBufferPool.clear === 'function') {
+                cmdBufferPool.clear();
+                try {
+                  targetBuf = new ArrayBuffer(byteLength);
+                } catch (retryErr) {
+                  rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+                }
+              } else {
+                rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength);
+              }
+            }
+          }
           const targetView = new Uint8Array(targetBuf, 0, byteLength);
           if (byteLength > 0) {
             targetView.set(new Uint8Array(buf, byteOffset, byteLength));
@@ -1588,7 +1783,29 @@
           return;
         }
       }
-      const bytes = copyMemoryBytes(buf, ptr, len);
+      let bytes;
+      try {
+        bytes = copyMemoryBytes(buf, ptr, len);
+      } catch (err) {
+        if (
+          isRangeErrorLike(err) &&
+          !/^Wasm memory read out of bounds/i.test(err.message || '')
+        ) {
+          const byteLength = ptrToNumber(len, 'len');
+          if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
+            cmdBufferPool.clear();
+            try {
+              bytes = copyMemoryBytes(buf, ptr, len);
+            } catch (retryErr) {
+              rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength);
+            }
+          } else {
+            rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength);
+          }
+        } else {
+          throw err;
+        }
+      }
       if (!firstPresentEmitted) {
         emitFirstPresent(bytes, inspectGpuPacketBatchForPresent(bytes));
       }
@@ -3258,6 +3475,30 @@
       installedBootstrapMessageListener = true;
     }
 
+    const onPthreadUnhandledRejection = (ev) => {
+      const info = formatPthreadWorkerErrorEvent(
+        ev && ev.reason !== undefined ? ev.reason : ev,
+        pthreadWorkerName,
+        {
+          sharedModuleCount: pthreadSharedModulesByName.size,
+          sharedModuleHits: pthreadSharedModuleHits,
+          wasmMemoryBytes: readLiveWasmMemoryBytes(scope, hostImports),
+        },
+      );
+      const line = `[pthread-unhandledrejection] ${info.formatted}`;
+      emitFaultRecordConsoleError(line, pthreadConsoleObj);
+      pthreadReport(line);
+    };
+    let installedUnhandledRejectionListener = false;
+    if (scope && typeof scope.addEventListener === 'function') {
+      try {
+        scope.addEventListener('unhandledrejection', onPthreadUnhandledRejection);
+        installedUnhandledRejectionListener = true;
+      } catch {
+        // Ignore runtimes where unhandledrejection listener cannot be attached.
+      }
+    }
+
     const canAttachHttpfs = Boolean(
       mailboxApi && typeof mailboxApi.HttpfsMailboxClient === 'function',
     );
@@ -3362,6 +3603,18 @@
             // Ignore removeEventListener errors during cleanup.
           }
           installedBootstrapMessageListener = false;
+        }
+        if (
+          installedUnhandledRejectionListener &&
+          scope &&
+          typeof scope.removeEventListener === 'function'
+        ) {
+          try {
+            scope.removeEventListener('unhandledrejection', onPthreadUnhandledRejection);
+          } catch {
+            // Ignore removeEventListener errors during cleanup.
+          }
+          installedUnhandledRejectionListener = false;
         }
         if (scope && typeof scope === 'object') {
           if (installedScopeModule) {
@@ -8329,6 +8582,8 @@
     AUDIO_RING_REASON,
     bindCoordinatorDefaults,
     resolveBuffer,
+    readLiveWasmMemoryBytes,
+    formatPthreadWorkerErrorEvent,
     copyMemoryBytes,
     toTransferableArrayBuffer,
     createWarmCmdBufferPool,

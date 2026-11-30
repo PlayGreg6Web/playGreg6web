@@ -3765,8 +3765,12 @@ _IF_CMD_LOADED_RE = re.compile(
 )
 
 _WORKER_ONERROR_THROW_RE = re.compile(
-    r"(?P<head>\bworker\s*\.\s*onerror\s*=\s*(?:function\s*\(\s*(?P<ev1>[A-Za-z_$][\w$]*)\s*\)|\(\s*(?P<ev2>[A-Za-z_$][\w$]*)\s*\)\s*=>|(?P<ev3>[A-Za-z_$][\w$]*)\s*=>)\s*\{[^{}]{0,600}?)"
-    r"\bthrow\s+(?P<thrown>[A-Za-z_$][\w$]*)\s*;"
+    r"(?P<head>\bworker\s*\.\s*onerror\s*=\s*"
+    r"(?:function\s*\(\s*(?P<ev1>[A-Za-z_$][\w$]*)\s*\)"
+    r"|\(\s*(?P<ev2>[A-Za-z_$][\w$]*)\s*\)\s*=>"
+    r"|(?P<ev3>[A-Za-z_$][\w$]*)\s*=>)\s*\{"
+    r"(?:[^{}]|\{(?:[^{}]|\{[^{}]*\})*\}){0,1200}?)"
+    r"\bthrow\s+(?P<thrown>[A-Za-z_$][\w$]*)(?:\s*;|\s*(?=\}))"
 )
 
 

@@ -255,6 +255,8 @@ let activeCoordinatorInputBridge = null;
 let activeCoordinatorRuntimeModule = null;
 let activeCoordinatorModuleConfig = null;
 let coordinatorPostToMain = null;
+let wasmLinearMemoryHeartbeatTimer = null;
+let lastEmittedWasmLinearMemoryBytes = null;
 let lastCoordinatorFaultRecord = null;
 let lastCoordinatorFaultRecordLine = null;
 let lastCoordinatorFaultRecordConsoleLine = null;
@@ -556,82 +558,72 @@ function resolveBuffer(memoryOrBuffer) {
   return null;
 }
 
+function isRangeErrorLike(err) {
+  return Boolean(err && (err instanceof RangeError || err.name === 'RangeError'));
+}
+function rethrowArrayBufferOom(err, context, byteLength, wasmMemBytes) {
+  if (!isRangeErrorLike(err)) throw err;
+  const raw = String(err.message || 'Array buffer allocation failed').replace(/\s*\(context=[^)]*\)\s*$/, '');
+  const pfx = /array\s*buffer\s*allocation\s*failed/i.test(raw) ? raw : `Array buffer allocation failed: ${raw}`;
+  const mem = Number.isFinite(wasmMemBytes) && wasmMemBytes >= 0 ? Math.floor(wasmMemBytes) : 0;
+  const wrapped = new RangeError(`${pfx} (context=${context}, bytes=${byteLength}, wasmMemBytes=${mem})`);
+  if (typeof err.stack === 'string' && err.stack.length > 0) { try { wrapped.stack = err.stack; } catch {} }
+  throw wrapped;
+}
+function readLiveWasmMemoryBytes(scopeOrMod, hostImportsRef = null) {
+  const cands = [
+    scopeOrMod && scopeOrMod.wasmMemory, scopeOrMod && scopeOrMod.memory,
+    scopeOrMod && scopeOrMod.HEAPU8 && scopeOrMod.HEAPU8.buffer,
+    scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.wasmMemory,
+    scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.memory,
+    scopeOrMod && scopeOrMod.Module && scopeOrMod.Module.HEAPU8 && scopeOrMod.Module.HEAPU8.buffer,
+  ];
+  const getter = hostImportsRef && typeof hostImportsRef.getMemory === 'function'
+    ? hostImportsRef.getMemory
+    : hostImportsRef && hostImportsRef.hostImports && typeof hostImportsRef.hostImports.getMemory === 'function'
+      ? hostImportsRef.hostImports.getMemory
+      : null;
+  if (getter) { try { cands.push(getter()); } catch {} }
+  for (let i = 0; i < cands.length; i += 1) {
+    const b = resolveBuffer(cands[i]);
+    if (b && typeof b.byteLength === 'number' && Number.isFinite(b.byteLength) && b.byteLength >= 0) return Math.floor(b.byteLength);
+  }
+  return null;
+}
 function copyMemoryBytes(buf, ptr, len) {
   const byteOffset = ptrToNumber(ptr, 'ptr');
   const byteLength = ptrToNumber(len, 'len');
   if (byteOffset + byteLength > buf.byteLength) {
-    throw new RangeError(
-      `Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`,
-    );
+    throw new RangeError(`Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`);
   }
-  const copy = new Uint8Array(byteLength);
-  if (byteLength > 0) {
-    copy.set(new Uint8Array(buf, byteOffset, byteLength));
-  }
+  let copy;
+  try { copy = new Uint8Array(byteLength); } catch (err) { rethrowArrayBufferOom(err, 'copyMemoryBytes', byteLength, buf.byteLength); }
+  if (byteLength > 0) copy.set(new Uint8Array(buf, byteOffset, byteLength));
   return copy;
 }
-
 function isSharedArrayBuffer(value) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.isSharedArrayBuffer(value);
-  }
-  return Boolean(
-    value &&
-      typeof value === 'object' &&
-      ((typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) ||
-        Object.prototype.toString.call(value) === '[object SharedArrayBuffer]'),
-  );
+  if (loaderEnvHelpersApi) return loaderEnvHelpersApi.isSharedArrayBuffer(value);
+  return Boolean(value && typeof value === 'object' && ((typeof SharedArrayBuffer !== 'undefined' && value instanceof SharedArrayBuffer) || Object.prototype.toString.call(value) === '[object SharedArrayBuffer]'));
 }
-
 function isTransferableArrayBuffer(value) {
-  if (loaderEnvHelpersApi) {
-    return loaderEnvHelpersApi.isTransferableArrayBuffer(value);
-  }
-  return Boolean(
-    value &&
-      typeof value === 'object' &&
-      !isSharedArrayBuffer(value) &&
-      (value instanceof ArrayBuffer ||
-        Object.prototype.toString.call(value) === '[object ArrayBuffer]'),
-  );
+  if (loaderEnvHelpersApi) return loaderEnvHelpersApi.isTransferableArrayBuffer(value);
+  return Boolean(value && typeof value === 'object' && !isSharedArrayBuffer(value) && (value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]'));
 }
-
-/**
- * Return a standalone transferable `ArrayBuffer` for a GPU command batch.
- *
- * When `bytes` is already a standalone non-shared `ArrayBuffer` or a view covering
- * the full length of a non-shared `ArrayBuffer` (such as the fresh `Uint8Array`
- * returned by `copyMemoryBytes()`), its backing buffer is returned directly with
- * zero extra allocation or memcpy. Subviews and `SharedArrayBuffer`-backed views
- * fall back to copying into a fresh `ArrayBuffer`.
- */
 function toTransferableArrayBuffer(bytes) {
-  if (!bytes) {
-    return null;
-  }
-  if (isTransferableArrayBuffer(bytes)) {
-    return bytes;
-  }
+  if (!bytes) return null;
+  if (isTransferableArrayBuffer(bytes)) return bytes;
   if (ArrayBuffer.isView(bytes)) {
     const buf = bytes.buffer;
-    if (
-      isTransferableArrayBuffer(buf) &&
-      bytes.byteOffset === 0 &&
-      bytes.byteLength === buf.byteLength
-    ) {
-      return buf;
-    }
-    const copy = new Uint8Array(bytes.byteLength);
-    if (bytes.byteLength > 0) {
-      copy.set(new Uint8Array(buf, bytes.byteOffset, bytes.byteLength));
-    }
+    if (isTransferableArrayBuffer(buf) && bytes.byteOffset === 0 && bytes.byteLength === buf.byteLength) return buf;
+    let copy;
+    try { copy = new Uint8Array(bytes.byteLength); } catch (err) { rethrowArrayBufferOom(err, 'toTransferableArrayBuffer', bytes.byteLength, buf.byteLength); }
+    if (bytes.byteLength > 0) copy.set(new Uint8Array(buf, bytes.byteOffset, bytes.byteLength));
     return copy.buffer;
   }
   if (isSharedArrayBuffer(bytes)) {
-    const copy = new Uint8Array(bytes.byteLength);
-    if (bytes.byteLength > 0) {
-      copy.set(new Uint8Array(bytes));
-    }
+    let copy;
+    try { copy = new Uint8Array(bytes.byteLength); } catch (err) { rethrowArrayBufferOom(err, 'toTransferableArrayBuffer', bytes.byteLength, bytes.byteLength); }
+    if (bytes.byteLength > 0) copy.set(new Uint8Array(bytes));
     return copy.buffer;
   }
   return null;
@@ -1190,6 +1182,14 @@ function forwardGpuWorkerMessage(eventData, postMessageFn) {
   }
   if (telemetry.frameStats && telemetry.frameStats.gpuMemory) {
     telemetry.gpuMemory = Object.assign({}, telemetry.frameStats.gpuMemory);
+  }
+  const liveWasmMemBytes = readCoordinatorWasmLinearMemoryBytes();
+  if (liveWasmMemBytes !== null) {
+    telemetry.gpuMemory = Object.assign(telemetry.gpuMemory || {}, { wasmLinearMemoryBytes: liveWasmMemBytes });
+    if (telemetry.frameStats) {
+      telemetry.frameStats.wasmLinearMemoryBytes = liveWasmMemBytes;
+      if (telemetry.frameStats.gpuMemory) telemetry.frameStats.gpuMemory.wasmLinearMemoryBytes = liveWasmMemBytes;
+    }
   }
 
   // W349: preserve explicit non-black probe & adapter fields on gpu-telemetry payloads.
@@ -1947,37 +1947,37 @@ function createHostImports(options = {}) {
       const byteOffset = ptrToNumber(ptr, 'ptr');
       const byteLength = ptrToNumber(len, 'len');
       if (byteOffset + byteLength > buf.byteLength) {
-        throw new RangeError(
-          `Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`,
-        );
+        throw new RangeError(`Wasm memory read out of bounds: [${byteOffset}..${byteOffset + byteLength}) > ${buf.byteLength}`);
       }
       if (byteLength >= WGPU_CMD_POOL_MIN_BYTES && byteLength <= WGPU_CMD_POOL_MAX_BYTES) {
-        const pooled = cmdBufferPool.acquire(byteLength);
-        const targetBuf = pooled || new ArrayBuffer(byteLength);
+        let targetBuf = cmdBufferPool.acquire(byteLength);
+        if (!targetBuf) {
+          try { targetBuf = new ArrayBuffer(byteLength); } catch (err) {
+            if (isRangeErrorLike(err) && typeof cmdBufferPool.clear === 'function') {
+              cmdBufferPool.clear();
+              try { targetBuf = new ArrayBuffer(byteLength); } catch (retryErr) { rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength); }
+            } else { rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength); }
+          }
+        }
         const targetView = new Uint8Array(targetBuf, 0, byteLength);
-        if (byteLength > 0) {
-          targetView.set(new Uint8Array(buf, byteOffset, byteLength));
-        }
-        if (!firstPresentEmitted) {
-          emitFirstPresent(targetView, inspectGpuPacketBatchForPresent(targetView));
-        }
-        if (wgpuSubmitFn) {
-          wgpuSubmitFn(targetView, {
-            cmdBuffer: targetBuf,
-            byteLength,
-            recycleBuffer: true,
-          });
-        }
+        if (byteLength > 0) targetView.set(new Uint8Array(buf, byteOffset, byteLength));
+        if (!firstPresentEmitted) emitFirstPresent(targetView, inspectGpuPacketBatchForPresent(targetView));
+        if (wgpuSubmitFn) wgpuSubmitFn(targetView, { cmdBuffer: targetBuf, byteLength, recycleBuffer: true });
         return;
       }
     }
-    const bytes = copyMemoryBytes(buf, ptr, len);
-    if (!firstPresentEmitted) {
-      emitFirstPresent(bytes, inspectGpuPacketBatchForPresent(bytes));
+    let bytes;
+    try { bytes = copyMemoryBytes(buf, ptr, len); } catch (err) {
+      if (isRangeErrorLike(err) && !/^Wasm memory read out of bounds/i.test(err.message || '')) {
+        const byteLength = ptrToNumber(len, 'len');
+        if (cmdBufferPool && typeof cmdBufferPool.clear === 'function') {
+          cmdBufferPool.clear();
+          try { bytes = copyMemoryBytes(buf, ptr, len); } catch (retryErr) { rethrowArrayBufferOom(retryErr, 'host_wgpu_submit', byteLength, buf.byteLength); }
+        } else { rethrowArrayBufferOom(err, 'host_wgpu_submit', byteLength, buf.byteLength); }
+      } else { throw err; }
     }
-    if (wgpuSubmitFn) {
-      wgpuSubmitFn(bytes);
-    }
+    if (!firstPresentEmitted) emitFirstPresent(bytes, inspectGpuPacketBatchForPresent(bytes));
+    if (wgpuSubmitFn) wgpuSubmitFn(bytes);
   }
 
   function host_httpfs_open(ptr, len) {
@@ -2652,22 +2652,33 @@ function extractFetchRequestMethod(input, init) {
   return 'GET';
 }
 
+function extractCompactErrorStack(rawStack, maxFrames = 6, maxChars = 600) {
+  if (typeof rawStack !== 'string' || rawStack.trim().length === 0) return '';
+  const rawLines = rawStack.split(/\r?\n/);
+  const frames = [];
+  for (let i = 0; i < rawLines.length && frames.length < maxFrames; i += 1) {
+    const line = rawLines[i].trim();
+    if (!line || (i === 0 && !/^at\s+/i.test(line) && !/@/.test(line) && !/:\d+:\d+/.test(line))) continue;
+    frames.push(line.replace(/\s+/g, ' '));
+  }
+  if (frames.length === 0) return '';
+  const joined = frames.join(' <- ');
+  return joined.length > maxChars ? `${joined.slice(0, maxChars - 3)}...` : joined;
+}
 function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
   const safeName = typeof workerName === 'string' && workerName.length > 0 ? workerName : EMSCRIPTEN_PTHREAD_WORKER_NAME;
-  let message = '';
-  let filename = '';
-  let lineno = 0;
-  let colno = 0;
-  let errorName = '';
+  let message = '', filename = '', lineno = 0, colno = 0, errorName = '', rawStack = '';
   if (ev instanceof Error) {
-    errorName = ev.name || 'Error';
-    message = ev.message || String(ev);
+    errorName = ev.name || 'Error'; message = ev.message || String(ev);
+    if (typeof ev.stack === 'string') rawStack = ev.stack;
   } else if (ev && typeof ev === 'object') {
     const inner = ev.error || ev.reason || null;
     if (inner instanceof Error || (inner && typeof inner === 'object' && typeof inner.message === 'string')) {
       errorName = typeof inner.name === 'string' ? inner.name : '';
       message = inner.message || String(inner);
     }
+    if (inner && typeof inner.stack === 'string') rawStack = inner.stack;
+    else if (typeof ev.stack === 'string') rawStack = ev.stack;
     if (!message && typeof ev.message === 'string') message = ev.message;
     if (typeof ev.filename === 'string') filename = ev.filename;
     if (typeof ev.lineno === 'number' && Number.isFinite(ev.lineno) && ev.lineno > 0) lineno = Math.floor(ev.lineno);
@@ -2679,17 +2690,24 @@ function formatPthreadWorkerErrorEvent(ev, workerName, extra = null) {
   const isArrayBufferOom = /array\s*buffer\s*allocation\s*failed/i.test(message);
   const loc = filename ? ` (${extractWasmBasename(filename) || filename}:${lineno}:${colno})` : '';
   const prefix = errorName && !message.startsWith(errorName) ? `${errorName}: ` : '';
+  const compactStack = extractCompactErrorStack(rawStack, 6, 600);
   const parts = [];
+  let wasmMemoryBytes = null;
   if (extra && typeof extra === 'object') {
     if (Number.isFinite(extra.sharedModuleCount)) parts.push(`sharedModules=${Math.max(0, Math.floor(extra.sharedModuleCount))}`);
     if (Number.isFinite(extra.sharedModuleHits)) parts.push(`sharedHits=${Math.max(0, Math.floor(extra.sharedModuleHits))}`);
     if (Number.isFinite(extra.pthreadActiveCount)) parts.push(`activePthreads=${Math.max(0, Math.floor(extra.pthreadActiveCount))}`);
+    if (Number.isFinite(extra.wasmMemoryBytes) && extra.wasmMemoryBytes >= 0) {
+      wasmMemoryBytes = Math.floor(extra.wasmMemoryBytes);
+      parts.push(`wasmMemMiB=${(wasmMemoryBytes / (1024 * 1024)).toFixed(1)}`);
+    }
   }
   const suffix = parts.length > 0 ? ` [${parts.join(', ')}]` : '';
+  const stackSuffix = compactStack ? ` | stack: ${compactStack}` : '';
   return {
     workerName: safeName, errorName: errorName || null, message, filename: filename || null,
-    lineno, colno, isArrayBufferOom,
-    formatted: `pthread worker "${safeName}" error: ${prefix}${message}${loc}${suffix}`,
+    lineno, colno, isArrayBufferOom, wasmMemoryBytes, stack: compactStack || null,
+    formatted: `pthread worker "${safeName}" error: ${prefix}${message}${loc}${suffix}${stackSuffix}`,
   };
 }
 
@@ -3701,6 +3719,7 @@ function bootstrapEmscriptenPthreadWorker(options = {}) {
     const info = formatPthreadWorkerErrorEvent(ev && ev.reason !== undefined ? ev.reason : ev, pthreadWorkerName, {
       sharedModuleCount: pthreadSharedModulesByName.size,
       sharedModuleHits: pthreadSharedModuleHits,
+      wasmMemoryBytes: readLiveWasmMemoryBytes(scope, hostImports),
     });
     const line = `[pthread-unhandledrejection] ${info.formatted}`;
     emitFaultRecordConsoleError(line, pthreadConsoleObj);
@@ -4639,39 +4658,54 @@ function estimateRetainedWireBytes() {
   return toNonNegativeInt(total, 0);
 }
 
+function readCoordinatorWasmLinearMemoryBytes() {
+  return readLiveWasmMemoryBytes(
+    activeCoordinatorRuntimeModule || (typeof self !== 'undefined' ? self : null),
+    activeCoordinatorModuleConfig,
+  );
+}
+function emitWasmLinearMemoryTelemetry(force = false, explicitBytes = null) {
+  const bytes = typeof explicitBytes === 'number' && Number.isFinite(explicitBytes) && explicitBytes >= 0
+    ? Math.floor(explicitBytes)
+    : readCoordinatorWasmLinearMemoryBytes();
+  if (bytes === null || (!force && bytes === lastEmittedWasmLinearMemoryBytes)) return false;
+  lastEmittedWasmLinearMemoryBytes = bytes;
+  const payload = { type: 'gpu-stats', gpuMemory: { wasmLinearMemoryBytes: bytes }, memoryStats: { wasmLinearMemoryBytes: bytes }, wasmLinearMemoryBytes: bytes, timestamp: Date.now() };
+  if (typeof coordinatorPostToMain === 'function') { try { coordinatorPostToMain(payload); return true; } catch {} }
+  return postProgress(payload);
+}
+function stopWasmLinearMemoryHeartbeat() {
+  if (wasmLinearMemoryHeartbeatTimer !== null) {
+    try { clearInterval(wasmLinearMemoryHeartbeatTimer); } catch {}
+    wasmLinearMemoryHeartbeatTimer = null;
+  }
+  lastEmittedWasmLinearMemoryBytes = null;
+}
+function startWasmLinearMemoryHeartbeat() {
+  stopWasmLinearMemoryHeartbeat();
+  emitWasmLinearMemoryTelemetry(true);
+  if (typeof setInterval === 'function') {
+    wasmLinearMemoryHeartbeatTimer = setInterval(() => { emitWasmLinearMemoryTelemetry(false); }, 2000);
+    if (wasmLinearMemoryHeartbeatTimer && typeof wasmLinearMemoryHeartbeatTimer.unref === 'function') {
+      try { wasmLinearMemoryHeartbeatTimer.unref(); } catch {}
+    }
+  }
+}
 function getLoaderMemoryStats() {
   const wasmMem = getWasmMemoryTelemetry();
   syncLocalMemoryCountersWithTelemetry(wasmMem);
-  const importsMem =
-    loaderWasmImportsApi && typeof loaderWasmImportsApi.getWasmImportsMemoryStats === 'function'
-      ? loaderWasmImportsApi.getWasmImportsMemoryStats()
-      : null;
-  const streamingSideModules = Math.max(
-    toNonNegativeInt(coordinatorStreamingCompiledSideModules, 0),
-    importsMem ? toNonNegativeInt(importsMem.streamingCompiledSideModules, 0) : 0,
-  );
-  const releasedWireBytesTotal = toNonNegativeInt(wasmMem.wireBytesReleased, 0);
-  const retainedWireBytesEstimate = estimateRetainedWireBytes();
+  const importsMem = loaderWasmImportsApi && typeof loaderWasmImportsApi.getWasmImportsMemoryStats === 'function' ? loaderWasmImportsApi.getWasmImportsMemoryStats() : null;
+  const streamingSideModules = Math.max(toNonNegativeInt(coordinatorStreamingCompiledSideModules, 0), importsMem ? toNonNegativeInt(importsMem.streamingCompiledSideModules, 0) : 0);
   return Object.assign({}, wasmMem, {
-    sharedModuleCount: Math.max(
-      toNonNegativeInt(wasmMem.sharedModuleCount, 0),
-      coordinatorSharedWasmModules.size,
-    ),
-    releasedWireBytesTotal,
-    retainedWireBytesEstimate,
+    sharedModuleCount: Math.max(toNonNegativeInt(wasmMem.sharedModuleCount, 0), coordinatorSharedWasmModules.size),
+    releasedWireBytesTotal: toNonNegativeInt(wasmMem.wireBytesReleased, 0),
+    retainedWireBytesEstimate: estimateRetainedWireBytes(),
     streamingCompiledSideModules: streamingSideModules,
-    emscriptenCacheWireBytesReleased: importsMem
-      ? toNonNegativeInt(importsMem.emscriptenCacheWireBytesReleased, 0)
-      : 0,
-    emscriptenCacheBuffersReleased: importsMem
-      ? toNonNegativeInt(importsMem.emscriptenCacheBuffersReleased, 0)
-      : 0,
-    pthreadWireBytesStripped: importsMem
-      ? toNonNegativeInt(importsMem.pthreadWireBytesStripped, 0)
-      : 0,
-    pthreadWireBuffersStripped: importsMem
-      ? toNonNegativeInt(importsMem.pthreadWireBuffersStripped, 0)
-      : 0,
+    emscriptenCacheWireBytesReleased: importsMem ? toNonNegativeInt(importsMem.emscriptenCacheWireBytesReleased, 0) : 0,
+    emscriptenCacheBuffersReleased: importsMem ? toNonNegativeInt(importsMem.emscriptenCacheBuffersReleased, 0) : 0,
+    pthreadWireBytesStripped: importsMem ? toNonNegativeInt(importsMem.pthreadWireBytesStripped, 0) : 0,
+    pthreadWireBuffersStripped: importsMem ? toNonNegativeInt(importsMem.pthreadWireBuffersStripped, 0) : 0,
+    wasmLinearMemoryBytes: readCoordinatorWasmLinearMemoryBytes(),
   });
 }
 
@@ -5397,6 +5431,7 @@ function getLoaderStatus() {
     streamingCompiles: wasmMem.streamingCompiles,
     fallbackCompiles: wasmMem.fallbackCompiles,
     sharedModuleCount: coordinatorSharedWasmModules.size,
+    wasmLinearMemoryBytes: wasmMem.wasmLinearMemoryBytes,
     v8SideModuleCapBytes: V8_SIDE_MODULE_CAP_BYTES,
     largestSideModuleBytes: wasmMem.largestSideModuleBytes,
     largestSideModuleName: wasmMem.largestSideModuleName,
@@ -5787,6 +5822,7 @@ async function tryBootWasmRuntime() {
       if (typeof moduleConfig.attachGuestMemory === 'function') {
         moduleConfig.attachGuestMemory(runtimeMod);
       }
+      startWasmLinearMemoryHeartbeat();
       if (typeof moduleConfig.attachSaveSyncController === 'function') {
         moduleConfig.attachSaveSyncController(runtimeMod);
       }
@@ -5806,6 +5842,7 @@ async function tryBootWasmRuntime() {
       }
     }
   } catch (err) {
+    emitWasmLinearMemoryTelemetry(true);
     restoreCoordinatorSharedModuleShim();
     // W371 / #2391 (#1077): Release any unconsumed preloaded wire bytes on boot failure so nothing leaks.
     releasePreloadedWireBytes();
@@ -5851,10 +5888,13 @@ if (typeof self !== 'undefined') {
               if (typeof instance.addEventListener === 'function') {
                 const onDiagErr = (ev) => {
                   coordinatorActivePthreadWorkers.delete(instance);
+                  const wasmMemBytes = readCoordinatorWasmLinearMemoryBytes();
                   const formatted = formatPthreadWorkerErrorEvent(ev, workerName, {
                     sharedModuleCount: coordinatorSharedWasmModules.size,
                     pthreadActiveCount: coordinatorPthreadPool.getTelemetry().pthreadActiveCount,
+                    wasmMemoryBytes: wasmMemBytes,
                   });
+                  emitWasmLinearMemoryTelemetry(true, wasmMemBytes);
                   emitFaultRecordConsoleError(formatted.formatted);
                   postProgress({ error: formatted.formatted, pthreadError: formatted });
                 };
@@ -6156,6 +6196,7 @@ if (typeof self !== 'undefined') {
       return;
     }
     if (msg.type === 'request-gpu-telemetry') {
+      emitWasmLinearMemoryTelemetry(true);
       if (gpuWorker && typeof gpuWorker.postMessage === 'function') {
         const statsReq = { stats: true };
         if (msg.id !== undefined) {
@@ -6213,6 +6254,7 @@ if (typeof self !== 'undefined') {
         return;
       }
       if (msg.type === 'teardown' || msg.type === 'destroy') {
+        stopWasmLinearMemoryHeartbeat();
         restoreCoordinatorSharedModuleShim();
         resetGpuPresentBackpressure({ resetCounters: true });
         if (activeCoordinatorPipelineDumpSyncer) {
@@ -6280,6 +6322,7 @@ if (typeof self !== 'undefined') {
       return;
     }
     resetLastFaultRecord();
+    stopWasmLinearMemoryHeartbeat();
     restoreCoordinatorSharedModuleShim();
     resetGpuPresentBackpressure({
       resetCounters: true,
@@ -6757,99 +6800,42 @@ const exportedApi = {
     ? loaderWasmImportsApi.installSharedWasmModuleShim
     : installSharedWasmModuleShim,
   installCoordinatorSharedWasmGuard,
-  formatPthreadWorkerErrorEvent,
-  installPthreadHostImportShim: loaderWasmImportsApi
-    ? loaderWasmImportsApi.installPthreadHostImportShim
-    : installPthreadHostImportShim,
-  bootstrapEmscriptenPthreadWorker: loaderWasmImportsApi
-    ? loaderWasmImportsApi.bootstrapEmscriptenPthreadWorker
-    : bootstrapEmscriptenPthreadWorker,
-  createPthreadPoolCoordinator: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createPthreadPoolCoordinator
-    : createPthreadPoolCoordinator,
-  installPthreadWorkerProxy: loaderWasmImportsApi
-    ? loaderWasmImportsApi.installPthreadWorkerProxy
-    : installPthreadWorkerProxy,
+  formatPthreadWorkerErrorEvent: loaderWasmImportsApi ? loaderWasmImportsApi.formatPthreadWorkerErrorEvent : formatPthreadWorkerErrorEvent,
+  readLiveWasmMemoryBytes: loaderWasmImportsApi ? loaderWasmImportsApi.readLiveWasmMemoryBytes : readLiveWasmMemoryBytes,
+  installPthreadHostImportShim: loaderWasmImportsApi ? loaderWasmImportsApi.installPthreadHostImportShim : installPthreadHostImportShim,
+  bootstrapEmscriptenPthreadWorker: loaderWasmImportsApi ? loaderWasmImportsApi.bootstrapEmscriptenPthreadWorker : bootstrapEmscriptenPthreadWorker,
+  createPthreadPoolCoordinator: loaderWasmImportsApi ? loaderWasmImportsApi.createPthreadPoolCoordinator : createPthreadPoolCoordinator,
+  installPthreadWorkerProxy: loaderWasmImportsApi ? loaderWasmImportsApi.installPthreadWorkerProxy : installPthreadWorkerProxy,
   getPthreadTelemetry,
   getLoaderStatus,
-  sanitizeIoWorkerStats: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats
-    : sanitizeIoWorkerStats,
-  createRuntimePrewarmBridge: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createRuntimePrewarmBridge
-    : createRuntimePrewarmBridge,
-  loadPrewarmWarmList: loaderAssetManifestApi
-    ? loaderAssetManifestApi.loadPrewarmWarmList
-    : loadPrewarmWarmList,
-  readPrewarmProgress: loaderAssetManifestApi
-    ? loaderAssetManifestApi.readPrewarmProgress
-    : readPrewarmProgress,
-  savePrewarmWarmList: loaderAssetManifestApi
-    ? loaderAssetManifestApi.savePrewarmWarmList
-    : savePrewarmWarmList,
-  readRuntimeDiagnostics: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics
-    : readRuntimeDiagnostics,
-  handleIoWorkerMessage: loaderAssetManifestApi
-    ? loaderAssetManifestApi.handleIoWorkerMessage
-    : handleIoWorkerMessage,
-  getWasmMemoryTelemetry: loaderAssetManifestApi
-    ? loaderAssetManifestApi.getWasmMemoryTelemetry
-    : getWasmMemoryTelemetry,
-  resetWasmMemoryTelemetry: loaderAssetManifestApi
-    ? loaderAssetManifestApi.resetWasmMemoryTelemetry
-    : resetWasmMemoryTelemetry,
+  sanitizeIoWorkerStats: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeIoWorkerStats : sanitizeIoWorkerStats,
+  createRuntimePrewarmBridge: loaderAssetManifestApi ? loaderAssetManifestApi.createRuntimePrewarmBridge : createRuntimePrewarmBridge,
+  loadPrewarmWarmList: loaderAssetManifestApi ? loaderAssetManifestApi.loadPrewarmWarmList : loadPrewarmWarmList,
+  readPrewarmProgress: loaderAssetManifestApi ? loaderAssetManifestApi.readPrewarmProgress : readPrewarmProgress,
+  savePrewarmWarmList: loaderAssetManifestApi ? loaderAssetManifestApi.savePrewarmWarmList : savePrewarmWarmList,
+  readRuntimeDiagnostics: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.readRuntimeDiagnostics : readRuntimeDiagnostics,
+  handleIoWorkerMessage: loaderAssetManifestApi ? loaderAssetManifestApi.handleIoWorkerMessage : handleIoWorkerMessage,
+  getWasmMemoryTelemetry: loaderAssetManifestApi ? loaderAssetManifestApi.getWasmMemoryTelemetry : getWasmMemoryTelemetry,
+  resetWasmMemoryTelemetry: loaderAssetManifestApi ? loaderAssetManifestApi.resetWasmMemoryTelemetry : resetWasmMemoryTelemetry,
   getLoaderMemoryStats,
   getRetainedWireBytesEstimate: estimateRetainedWireBytes,
   releasePreloadedWireBytes,
-  scrubEmscriptenModuleWireBytes: loaderWasmImportsApi
-    ? loaderWasmImportsApi.scrubEmscriptenModuleWireBytes
-    : scrubEmscriptenModuleWireBytes,
-  collectTransferableArrayBuffers: loaderAssetManifestApi
-    ? loaderAssetManifestApi.collectTransferableArrayBuffers
-    : collectTransferableArrayBuffers,
-  releaseWireBytesFromObject: loaderAssetManifestApi
-    ? loaderAssetManifestApi.releaseWireBytesFromObject
-    : releaseWireBytesFromObject,
-  stripWireBytesFromSharedModules: loaderAssetManifestApi
-    ? loaderAssetManifestApi.stripWireBytesFromSharedModules
-    : stripWireBytesFromSharedModules,
-  compileWasmModuleStreaming: loaderAssetManifestApi
-    ? loaderAssetManifestApi.compileWasmModuleStreaming
-    : compileWasmModuleStreaming,
-  createSharedWasmModuleCache: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createSharedWasmModuleCache
-    : createSharedWasmModuleCache,
-  parseGuestManifest: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.parseGuestManifest
-    : parseGuestManifest,
-  extractSideModuleEntries: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.extractSideModuleEntries
-    : extractSideModuleEntries,
-  evaluateV8SideModuleBudget: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.evaluateV8SideModuleBudget
-    : evaluateV8SideModuleBudget,
-  inspectRuntimeExports: loaderWasmImportsApi
-    ? loaderWasmImportsApi.inspectRuntimeExports
-    : inspectRuntimeExports,
-  auditIndirectTableAndGotFunc: loaderWasmImportsApi
-    ? loaderWasmImportsApi.auditIndirectTableAndGotFunc
-    : auditIndirectTableAndGotFunc,
-  ensureIndirectFunctionTableCapacity: loaderWasmImportsApi
-    ? loaderWasmImportsApi.ensureIndirectFunctionTableCapacity
-    : ensureIndirectFunctionTableCapacity,
-  loadGuestManifest: loaderAssetManifestApi
-    ? loaderAssetManifestApi.loadGuestManifest
-    : loadGuestManifest,
-  inspectGpuPacketBatchForPresent: loaderWasmImportsApi
-    ? loaderWasmImportsApi.inspectGpuPacketBatchForPresent
-    : inspectGpuPacketBatchForPresent,
-  normalizeBootHttpfsPath: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeBootHttpfsPath
-    : normalizeBootHttpfsPath,
-  collectBootBridgeInitFields: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.collectBootBridgeInitFields
-    : collectBootBridgeInitFields,
+  scrubEmscriptenModuleWireBytes: loaderWasmImportsApi ? loaderWasmImportsApi.scrubEmscriptenModuleWireBytes : scrubEmscriptenModuleWireBytes,
+  collectTransferableArrayBuffers: loaderAssetManifestApi ? loaderAssetManifestApi.collectTransferableArrayBuffers : collectTransferableArrayBuffers,
+  releaseWireBytesFromObject: loaderAssetManifestApi ? loaderAssetManifestApi.releaseWireBytesFromObject : releaseWireBytesFromObject,
+  stripWireBytesFromSharedModules: loaderAssetManifestApi ? loaderAssetManifestApi.stripWireBytesFromSharedModules : stripWireBytesFromSharedModules,
+  compileWasmModuleStreaming: loaderAssetManifestApi ? loaderAssetManifestApi.compileWasmModuleStreaming : compileWasmModuleStreaming,
+  createSharedWasmModuleCache: loaderAssetManifestApi ? loaderAssetManifestApi.createSharedWasmModuleCache : createSharedWasmModuleCache,
+  parseGuestManifest: loaderEnvHelpersApi ? loaderEnvHelpersApi.parseGuestManifest : parseGuestManifest,
+  extractSideModuleEntries: loaderEnvHelpersApi ? loaderEnvHelpersApi.extractSideModuleEntries : extractSideModuleEntries,
+  evaluateV8SideModuleBudget: loaderEnvHelpersApi ? loaderEnvHelpersApi.evaluateV8SideModuleBudget : evaluateV8SideModuleBudget,
+  inspectRuntimeExports: loaderWasmImportsApi ? loaderWasmImportsApi.inspectRuntimeExports : inspectRuntimeExports,
+  auditIndirectTableAndGotFunc: loaderWasmImportsApi ? loaderWasmImportsApi.auditIndirectTableAndGotFunc : auditIndirectTableAndGotFunc,
+  ensureIndirectFunctionTableCapacity: loaderWasmImportsApi ? loaderWasmImportsApi.ensureIndirectFunctionTableCapacity : ensureIndirectFunctionTableCapacity,
+  loadGuestManifest: loaderAssetManifestApi ? loaderAssetManifestApi.loadGuestManifest : loadGuestManifest,
+  inspectGpuPacketBatchForPresent: loaderWasmImportsApi ? loaderWasmImportsApi.inspectGpuPacketBatchForPresent : inspectGpuPacketBatchForPresent,
+  normalizeBootHttpfsPath: loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeBootHttpfsPath : normalizeBootHttpfsPath,
+  collectBootBridgeInitFields: loaderEnvHelpersApi ? loaderEnvHelpersApi.collectBootBridgeInitFields : collectBootBridgeInitFields,
   parseSkipShadersQueryOptions,
   applySkipShadersToGpuInit,
   MAX_BCPACK_TABLES_BYTES,
@@ -6857,82 +6843,32 @@ const exportedApi = {
   applyBcpackTablesToIoInit,
   loadBcpackTablesIntoWasmModule,
   fetchBcpackTablesBuffer,
-  createWorkerBootInitPayloads: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createWorkerBootInitPayloads
-    : createWorkerBootInitPayloads,
-  createWorkerBootInitPayloadsWithTransfers: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers
-    : createWorkerBootInitPayloadsWithTransfers,
+  createWorkerBootInitPayloads: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloads : createWorkerBootInitPayloads,
+  createWorkerBootInitPayloadsWithTransfers: loaderAssetManifestApi ? loaderAssetManifestApi.createWorkerBootInitPayloadsWithTransfers : createWorkerBootInitPayloadsWithTransfers,
   forwardGpuWorkerMessage,
-  sanitizeFrameStats: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.sanitizeFrameStats
-    : sanitizeFrameStats,
-  sanitizeGpuMemoryStats: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.sanitizeGpuMemoryStats
-    : sanitizeGpuMemoryStats,
-  sanitizeRenderStateStats: loaderFaultDiagnosticsApi
-    ? loaderFaultDiagnosticsApi.sanitizeRenderStateStats
-    : sanitizeRenderStateStats,
-  createHostImports: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createHostImports
-    : createHostImports,
-  sanitizeAudioRingReason: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.sanitizeAudioRingReason
-    : sanitizeAudioRingReason,
-  probePlaygta6AudioRingDescriptor: loaderWasmImportsApi
-    ? loaderWasmImportsApi.probePlaygta6AudioRingDescriptor
-    : probePlaygta6AudioRingDescriptor,
-  readPlaygta6AudioRingDescriptor: loaderWasmImportsApi
-    ? loaderWasmImportsApi.readPlaygta6AudioRingDescriptor
-    : readPlaygta6AudioRingDescriptor,
-  attachRuntimeAudioRing: loaderWasmImportsApi
-    ? loaderWasmImportsApi.attachRuntimeAudioRing
-    : attachRuntimeAudioRing,
-  resetAttachedRuntimeAudioRing: loaderWasmImportsApi
-    ? loaderWasmImportsApi.resetAttachedRuntimeAudioRing
-    : resetAttachedRuntimeAudioRing,
-  scheduleAudioRingRetry: loaderWasmImportsApi
-    ? loaderWasmImportsApi.scheduleAudioRingRetry
-    : scheduleAudioRingRetry,
-  normalizeAudioContextStateValue: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.normalizeAudioContextStateValue
-    : normalizeAudioContextStateValue,
-  extractAudioRingSab: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.extractAudioRingSab
-    : extractAudioRingSab,
-  isAudioContextStateMessage: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.isAudioContextStateMessage
-    : isAudioContextStateMessage,
-  isAudioRingSabMessage: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.isAudioRingSabMessage
-    : isAudioRingSabMessage,
-  createAudioWorkerInitPayload: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createAudioWorkerInitPayload
-    : createAudioWorkerInitPayload,
-  createAudioWorkerBridge: loaderWasmImportsApi
-    ? loaderWasmImportsApi.createAudioWorkerBridge
-    : createAudioWorkerBridge,
-  startInputSabBridge: loaderWasmImportsApi
-    ? loaderWasmImportsApi.startInputSabBridge
-    : startInputSabBridge,
-  resolveDumpPipelinesEnabled: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.resolveDumpPipelinesEnabled
-    : resolveDumpPipelinesEnabled,
-  sanitizeDumpRelPath: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.sanitizeDumpRelPath
-    : sanitizeDumpRelPath,
-  createMemfsPipelineDumpSyncer: loaderAssetManifestApi
-    ? loaderAssetManifestApi.createMemfsPipelineDumpSyncer
-    : createMemfsPipelineDumpSyncer,
-  resolveRuntimeScriptUrl: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.resolveRuntimeScriptUrl
-    : resolveRuntimeScriptUrl,
-  resolveSideModuleUrl: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.resolveSideModuleUrl
-    : resolveSideModuleUrl,
-  sanitizeSideModuleUrls: loaderEnvHelpersApi
-    ? loaderEnvHelpersApi.sanitizeSideModuleUrls
-    : sanitizeSideModuleUrls,
+  sanitizeFrameStats: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeFrameStats : sanitizeFrameStats,
+  sanitizeGpuMemoryStats: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeGpuMemoryStats : sanitizeGpuMemoryStats,
+  sanitizeRenderStateStats: loaderFaultDiagnosticsApi ? loaderFaultDiagnosticsApi.sanitizeRenderStateStats : sanitizeRenderStateStats,
+  createHostImports: loaderWasmImportsApi ? loaderWasmImportsApi.createHostImports : createHostImports,
+  sanitizeAudioRingReason: loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeAudioRingReason : sanitizeAudioRingReason,
+  probePlaygta6AudioRingDescriptor: loaderWasmImportsApi ? loaderWasmImportsApi.probePlaygta6AudioRingDescriptor : probePlaygta6AudioRingDescriptor,
+  readPlaygta6AudioRingDescriptor: loaderWasmImportsApi ? loaderWasmImportsApi.readPlaygta6AudioRingDescriptor : readPlaygta6AudioRingDescriptor,
+  attachRuntimeAudioRing: loaderWasmImportsApi ? loaderWasmImportsApi.attachRuntimeAudioRing : attachRuntimeAudioRing,
+  resetAttachedRuntimeAudioRing: loaderWasmImportsApi ? loaderWasmImportsApi.resetAttachedRuntimeAudioRing : resetAttachedRuntimeAudioRing,
+  scheduleAudioRingRetry: loaderWasmImportsApi ? loaderWasmImportsApi.scheduleAudioRingRetry : scheduleAudioRingRetry,
+  normalizeAudioContextStateValue: loaderEnvHelpersApi ? loaderEnvHelpersApi.normalizeAudioContextStateValue : normalizeAudioContextStateValue,
+  extractAudioRingSab: loaderEnvHelpersApi ? loaderEnvHelpersApi.extractAudioRingSab : extractAudioRingSab,
+  isAudioContextStateMessage: loaderEnvHelpersApi ? loaderEnvHelpersApi.isAudioContextStateMessage : isAudioContextStateMessage,
+  isAudioRingSabMessage: loaderEnvHelpersApi ? loaderEnvHelpersApi.isAudioRingSabMessage : isAudioRingSabMessage,
+  createAudioWorkerInitPayload: loaderWasmImportsApi ? loaderWasmImportsApi.createAudioWorkerInitPayload : createAudioWorkerInitPayload,
+  createAudioWorkerBridge: loaderWasmImportsApi ? loaderWasmImportsApi.createAudioWorkerBridge : createAudioWorkerBridge,
+  startInputSabBridge: loaderWasmImportsApi ? loaderWasmImportsApi.startInputSabBridge : startInputSabBridge,
+  resolveDumpPipelinesEnabled: loaderEnvHelpersApi ? loaderEnvHelpersApi.resolveDumpPipelinesEnabled : resolveDumpPipelinesEnabled,
+  sanitizeDumpRelPath: loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeDumpRelPath : sanitizeDumpRelPath,
+  createMemfsPipelineDumpSyncer: loaderAssetManifestApi ? loaderAssetManifestApi.createMemfsPipelineDumpSyncer : createMemfsPipelineDumpSyncer,
+  resolveRuntimeScriptUrl: loaderEnvHelpersApi ? loaderEnvHelpersApi.resolveRuntimeScriptUrl : resolveRuntimeScriptUrl,
+  resolveSideModuleUrl: loaderEnvHelpersApi ? loaderEnvHelpersApi.resolveSideModuleUrl : resolveSideModuleUrl,
+  sanitizeSideModuleUrls: loaderEnvHelpersApi ? loaderEnvHelpersApi.sanitizeSideModuleUrls : sanitizeSideModuleUrls,
   buildRuntimeModuleConfig: loaderWasmImportsApi
     ? loaderWasmImportsApi.buildRuntimeModuleConfig
     : buildRuntimeModuleConfig,

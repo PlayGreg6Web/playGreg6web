@@ -4724,6 +4724,90 @@ var PThread = {
         self.assertEqual(res["seen"], [[0, "load"], [1, "load"], [1, "run"]])
         self.assertEqual(res["active"], 0)
 
+    def test_wrap_worker_onerror_throw_emscripten_701_template_literal_crlf_and_unhandledrejection(self) -> None:
+        # Exact Emscripten 7.0.1 worker.onerror pattern (unparenthesized `e =>`, template literal
+        # `${message} ${e.filename}:${e.lineno}: ${e.message}`, CRLF line endings) plus
+        # `self.onunhandledrejection = e => { throw e.reason || e; };` and an unrelated subsequent
+        # function containing `throw e;` that MUST NOT be rewritten.
+        snippet_crlf = (
+            "function attachWorker(worker, err) {\r\n"
+            "  worker.onerror = e => {\r\n"
+            "    var message = \"worker sent an error!\";\r\n"
+            "    err(`${message} ${e.filename}:${e.lineno}: ${e.message}`);\r\n"
+            "    throw e;\r\n"
+            "  };\r\n"
+            "}\r\n"
+            "self.onunhandledrejection = e => { throw e.reason || e; };\r\n"
+            "function unrelated(e) { throw e; }\r\n"
+        )
+        patched, _status = bgw.optimize_split_runtime_js(snippet_crlf, max_concurrent_pthread_loads=0)
+        self.assertIn("pthread worker error: ", patched)
+        self.assertIn("e.error instanceof Error ? e.error", patched)
+        # Unrelated function and self.onunhandledrejection must stay intact
+        self.assertIn("self.onunhandledrejection = e => { throw e.reason || e; };", patched)
+        self.assertIn("function unrelated(e) { throw e; }", patched)
+        # Idempotent on second call
+        patched_twice, _ = bgw.optimize_split_runtime_js(patched, max_concurrent_pthread_loads=0)
+        self.assertEqual(patched_twice, patched)
+        self._run_node_check(patched)
+
+        # Minified no-semicolon variant also patches cleanly
+        minified = "worker.onerror=e=>{err(`${e.message}`);throw e};"
+        patched_min, _ = bgw.optimize_split_runtime_js(minified, max_concurrent_pthread_loads=0)
+        self.assertIn("pthread worker error: ", patched_min)
+        self._run_node_check(patched_min)
+
+        # Execute live Node harness verifying ErrorEvent wrapping, Error preservation, and unhandledrejection
+        harness = (
+            "const self = {};\n"
+            + patched
+            + r"""
+const logs = [];
+const w = {};
+attachWorker(w, (m) => logs.push(m));
+
+let errEventCaught = null;
+try {
+  w.onerror({
+    message: 'Uncaught RangeError: Array buffer allocation failed',
+    filename: 'http://127.0.0.1:8080/dist/runtime.js',
+    lineno: 30806,
+    colno: 5,
+    toString() { return '[object ErrorEvent]'; },
+  });
+} catch (ex) {
+  errEventCaught = { isError: ex instanceof Error, message: ex.message };
+}
+
+const innerRange = new RangeError('Array buffer allocation failed');
+innerRange.stack = 'RangeError: Array buffer allocation failed\n    at exactSite (runtime.js:30806:5)';
+let innerErrCaught = null;
+try {
+  w.onerror({ error: innerRange, message: innerRange.message, filename: 'dist/runtime.js', lineno: 30806, colno: 5 });
+} catch (ex) {
+  innerErrCaught = { sameRef: ex === innerRange, hasStack: String(ex.stack || '').includes('exactSite') };
+}
+
+let rejCaught = null;
+try {
+  self.onunhandledrejection({ reason: innerRange });
+} catch (ex) {
+  rejCaught = { sameRef: ex === innerRange, hasStack: String(ex.stack || '').includes('exactSite') };
+}
+
+console.log(JSON.stringify({ logs, errEventCaught, innerErrCaught, rejCaught }));
+"""
+        )
+        res = self._run_node_script(harness)
+        self.assertTrue(res["errEventCaught"]["isError"])
+        self.assertIn("pthread worker error: Uncaught RangeError: Array buffer allocation failed", res["errEventCaught"]["message"])
+        self.assertIn("runtime.js:30806:5", res["errEventCaught"]["message"])
+        self.assertNotIn("[object ErrorEvent]", res["errEventCaught"]["message"])
+        self.assertTrue(res["innerErrCaught"]["sameRef"])
+        self.assertTrue(res["innerErrCaught"]["hasStack"])
+        self.assertTrue(res["rejCaught"]["sameRef"])
+        self.assertTrue(res["rejCaught"]["hasStack"])
+
     def test_run_build_auto_patches_split_runtime_js_only_for_non_dry_split_builds(self) -> None:
         fixture_js = self.EMSCRIPTEN_701_FIXTURE
 

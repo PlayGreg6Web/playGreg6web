@@ -7,13 +7,16 @@ import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
 const loader = require('../web/loader.js');
+const wasmImports = require('../web/workers/loader_wasm_imports.js');
 const { WgpuReplayShadows } = require('../web/workers/wgpu_replay_shadows.js');
 const { RenderTargetPool, TEXTURE_USAGE } = require('../web/workers/rt_pool.js');
 const { GpuResourceRegistry, RESOURCE_KIND } = require('../web/workers/resource_registry.js');
 const { WgpuResourceOps } = require('../web/workers/wgpu_resource_ops.js');
 
 const LOADER_PATH = path.resolve(import.meta.dirname, '..', 'web', 'loader.js');
+const WASM_IMPORTS_PATH = path.resolve(import.meta.dirname, '..', 'web', 'workers', 'loader_wasm_imports.js');
 const LOADER_SRC = fs.readFileSync(LOADER_PATH, 'utf8');
+const WASM_IMPORTS_SRC = fs.readFileSync(WASM_IMPORTS_PATH, 'utf8');
 
 function encodeUleb128(value) {
   const out = [];
@@ -740,4 +743,380 @@ test('#1077/#2419 WgpuResourceOps tightens deferred destroy cap above 1 GiB live
   assert.equal(processor._cachedCmdBuffer, null, 'onMemoryPressure must release oversized _cachedCmdBuffer (>4 MiB)');
   assert.equal(processor._shadowBufferBytes, 0, 'critical onMemoryPressure must release replay shadows');
   assert.ok(res.bytesReclaimed >= 20 * 1024 * 1024);
+});
+
+// =============================================================================
+// 5. Pthread Error Stack + Live Wasm64 Linear Memory Telemetry + OOM Recovery
+// =============================================================================
+
+test('#1077/#2419 formatPthreadWorkerErrorEvent captures compact stack frames and wasmMemMiB with strict === export identity', () => {
+  assert.strictEqual(
+    loader.formatPthreadWorkerErrorEvent,
+    wasmImports.formatPthreadWorkerErrorEvent,
+    'loader.formatPthreadWorkerErrorEvent must preserve === identity with loader_wasm_imports',
+  );
+  assert.strictEqual(
+    loader.readLiveWasmMemoryBytes,
+    wasmImports.readLiveWasmMemoryBytes,
+    'loader.readLiveWasmMemoryBytes must preserve === identity with loader_wasm_imports',
+  );
+
+  const errWithStack = new RangeError('Array buffer allocation failed');
+  errWithStack.stack = [
+    'RangeError: Array buffer allocation failed',
+    '    at new ArrayBuffer (<anonymous>)',
+    '    at host_wgpu_submit (http://127.0.0.1:8080/workers/loader_wasm_imports.js:1749:29)',
+    '    at invokeSubmit (http://127.0.0.1:8080/dist/runtime.js:30806:5)',
+    '    at frameTick (http://127.0.0.1:8080/dist/runtime.js:29100:11)',
+    '    at workerLoop (http://127.0.0.1:8080/dist/runtime.js:1020:3)',
+    '    at onmessage (http://127.0.0.1:8080/dist/runtime.js:890:7)',
+    '    at extraFrame7ShouldBeCapped (http://127.0.0.1:8080/dist/runtime.js:100:1)',
+  ].join('\n');
+
+  const out = loader.formatPthreadWorkerErrorEvent(
+    { reason: errWithStack, filename: 'http://127.0.0.1:8080/dist/runtime.js', lineno: 30806, colno: 5 },
+    'em-pthread',
+    {
+      sharedModuleCount: 2,
+      sharedModuleHits: 12,
+      pthreadActiveCount: 67,
+      wasmMemoryBytes: 2560 * 1024 * 1024,
+    },
+  );
+  assert.equal(out.isArrayBufferOom, true);
+  assert.equal(out.wasmMemoryBytes, 2560 * 1024 * 1024);
+  assert.ok(out.formatted.includes('wasmMemMiB=2560.0'), out.formatted);
+  assert.ok(out.formatted.includes('activePthreads=67'), out.formatted);
+  assert.ok(typeof out.stack === 'string' && out.stack.includes('host_wgpu_submit'), out.stack);
+  assert.ok(out.stack.includes('invokeSubmit'), out.stack);
+  assert.equal(out.stack.includes('extraFrame7ShouldBeCapped'), false, 'stack snippet must cap to top 6 frames');
+  assert.ok(out.formatted.includes('| stack: ') && out.formatted.includes('host_wgpu_submit'), out.formatted);
+
+  // Direct Error instance also captures stack and wasmMemMiB
+  const direct = loader.formatPthreadWorkerErrorEvent(errWithStack, 'em-pthread-4', {
+    wasmMemoryBytes: 512 * 1024 * 1024,
+  });
+  assert.equal(direct.wasmMemoryBytes, 512 * 1024 * 1024);
+  assert.ok(direct.formatted.includes('wasmMemMiB=512.0'));
+  assert.ok(direct.formatted.includes('host_wgpu_submit'));
+});
+
+test('#1077/#2419 em-pthread unhandledrejection logs live wasmMemMiB and JS stack trace into console and txPort report', () => {
+  const listeners = new Map();
+  const consoleErrors = [];
+  const txMessages = [];
+  const fakeWasmMem = { buffer: new SharedArrayBuffer(128 * 1024 * 1024) };
+
+  const pthreadSelf = {
+    name: 'em-pthread-9',
+    location: { href: 'http://127.0.0.1:8080/loader.js' },
+    wasmMemory: fakeWasmMem,
+    onmessage: null,
+    postMessage() {},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) listeners.set(type, []);
+      listeners.get(type).push(fn);
+    },
+    removeEventListener(type, fn) {
+      const arr = listeners.get(type);
+      if (arr) listeners.set(type, arr.filter((x) => x !== fn));
+    },
+    importScripts() {},
+  };
+
+  const sandbox = {
+    self: pthreadSelf,
+    globalThis: null,
+    console: { log() {}, warn() {}, error: (m) => consoleErrors.push(String(m)) },
+    Uint8Array, Int32Array, Uint32Array, DataView, ArrayBuffer, SharedArrayBuffer,
+    Atomics, BigInt, TextEncoder, TextDecoder, URL, URLSearchParams,
+    Map, Set, WeakMap, Promise, Error, TypeError, RangeError, Number, Math, Date,
+    Object, Array, String, Boolean, JSON, Reflect, Proxy, Symbol, WebAssembly,
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    importScripts: pthreadSelf.importScripts,
+  };
+  sandbox.globalThis = sandbox;
+  vm.runInContext(LOADER_SRC, vm.createContext(sandbox), { filename: LOADER_PATH });
+
+  // Attach txPort via bootstrap message listener
+  const msgListeners = listeners.get('message') || [];
+  assert.ok(msgListeners.length >= 1);
+  msgListeners[0]({
+    data: {
+      __playgta6_tx_port: {
+        postMessage(m) { txMessages.push(m); },
+        close() {},
+      },
+    },
+    stopImmediatePropagation() {},
+  });
+
+  // Trigger unhandledrejection with a RangeError carrying a stack trace
+  const rejListeners = listeners.get('unhandledrejection') || [];
+  assert.ok(rejListeners.length >= 1, 'em-pthread must attach unhandledrejection listener');
+  const oomErr = new RangeError('Array buffer allocation failed');
+  oomErr.stack = 'RangeError: Array buffer allocation failed\n    at allocateScratch (http://127.0.0.1:8080/dist/runtime.js:30806:5)';
+  rejListeners[0]({ reason: oomErr });
+
+  const combined = [...consoleErrors, ...txMessages.map((m) => String(m.label || ''))].join('\n');
+  assert.ok(combined.includes('[pthread-unhandledrejection]'), combined);
+  assert.ok(combined.includes('wasmMemMiB=128.0'), `expected live wasmMemMiB=128.0 in log: ${combined}`);
+  assert.ok(combined.includes('allocateScratch'), `expected JS stack frame in log: ${combined}`);
+});
+
+test('#1077/#2419 coordinator loader.js emits live wasmLinearMemoryBytes in gpu-telemetry, gpu-stats, status, and pthread error reports', async () => {
+  const postedToMain = [];
+  const progressMessages = [];
+  const createdWorkers = [];
+  const wasmMem = new WebAssembly.Memory({ initial: 256, maximum: 512, shared: true }); // 16 MiB
+
+  class FakeWorker {
+    constructor(url, opts) {
+      this.url = url;
+      this.opts = opts || {};
+      this.listeners = new Map();
+      this.posted = [];
+      createdWorkers.push(this);
+    }
+    postMessage(msg) { this.posted.push(msg); }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    removeEventListener() {}
+    terminate() {}
+  }
+
+  class FakeBroadcastChannel {
+    constructor(name) { this.name = name; }
+    postMessage(msg) {
+      if (this.name === 'game-progress') progressMessages.push(msg);
+    }
+    close() {}
+  }
+
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    Uint8Array, Int32Array, Uint32Array, Float32Array, DataView, ArrayBuffer, SharedArrayBuffer,
+    Atomics, BigInt, TextEncoder, TextDecoder, URL, URLSearchParams,
+    Map, Set, WeakMap, Promise, Error, TypeError, RangeError, Number, Math, Date,
+    Object, Array, String, Boolean, JSON, Reflect, Proxy, Symbol, WebAssembly,
+    Worker: FakeWorker,
+    BroadcastChannel: FakeBroadcastChannel,
+    location: { href: 'http://127.0.0.1:8080/loader.js' },
+    indexedDB: null,
+    fetch: async () => ({ ok: false, status: 404 }),
+    postMessage: (msg) => postedToMain.push(msg),
+    setTimeout, clearTimeout, setInterval, clearInterval,
+    importScripts(scriptPath) {
+      const resolved = path.resolve(path.dirname(LOADER_PATH), scriptPath);
+      vm.runInContext(fs.readFileSync(resolved, 'utf8'), ctx, { filename: resolved });
+    },
+  };
+  sandbox.self = sandbox;
+  sandbox.globalThis = sandbox;
+  const ctx = vm.createContext(sandbox);
+  vm.runInContext(LOADER_SRC, ctx, { filename: LOADER_PATH });
+
+  // Simulate live runtime module wasmMemory on coordinator scope
+  sandbox.wasmMemory = wasmMem;
+
+  // 1. getLoaderMemoryStats & getLoaderStatus expose live wasmLinearMemoryBytes
+  assert.equal(sandbox.PlayGta6Loader.getLoaderMemoryStats().wasmLinearMemoryBytes, 16 * 1024 * 1024);
+  assert.equal(sandbox.PlayGta6Loader.getLoaderStatus().wasmLinearMemoryBytes, 16 * 1024 * 1024);
+
+  // 2. forwardGpuWorkerMessage injects live wasmLinearMemoryBytes into gpu-telemetry
+  const forwarded = [];
+  sandbox.PlayGta6Loader.forwardGpuWorkerMessage(
+    {
+      type: 'gpu-telemetry',
+      frameStats: { framesPresented: 1, gpuMemory: { liveBufferBytes: 1024, liveTextureBytes: 2048 } },
+    },
+    (m) => forwarded.push(m),
+  );
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].gpuMemory.wasmLinearMemoryBytes, 16 * 1024 * 1024);
+  assert.equal(forwarded[0].frameStats.wasmLinearMemoryBytes, 16 * 1024 * 1024);
+  assert.equal(forwarded[0].frameStats.gpuMemory.wasmLinearMemoryBytes, 16 * 1024 * 1024);
+
+  // 3. request-gpu-telemetry emits live gpu-stats with wasmLinearMemoryBytes even when no gpuWorker is attached
+  sandbox.self.onmessage({ data: { type: 'request-gpu-telemetry' } });
+  const memStatMsg = postedToMain.find((m) => m && m.type === 'gpu-stats' && m.gpuMemory && m.gpuMemory.wasmLinearMemoryBytes === 16 * 1024 * 1024);
+  assert.ok(memStatMsg, 'request-gpu-telemetry must emit live gpu-stats with wasmLinearMemoryBytes');
+  assert.equal(memStatMsg.memoryStats.wasmLinearMemoryBytes, 16 * 1024 * 1024);
+
+  // 4. Coordinator pthread worker error event includes wasmMemMiB + stack AND emits wasmLinearMemoryBytes
+  const pw = new sandbox.self.Worker('dist/runtime.js', { name: 'em-pthread' });
+  const errListeners = pw.listeners.get('error') || [];
+  assert.ok(errListeners.length >= 1);
+  const boom = new RangeError('Array buffer allocation failed');
+  boom.stack = 'RangeError: Array buffer allocation failed\n    at coordAlloc (http://127.0.0.1:8080/dist/runtime.js:30806:5)';
+  for (const fn of errListeners) {
+    fn({ error: boom, filename: 'http://127.0.0.1:8080/dist/runtime.js', lineno: 30806, colno: 5 });
+  }
+  const errProgress = progressMessages.find((m) => m && typeof m.error === 'string' && m.pthreadError);
+  assert.ok(errProgress, 'coordinator must forward pthreadError progress on worker error');
+  assert.ok(errProgress.error.includes('wasmMemMiB=16.0'), errProgress.error);
+  assert.ok(errProgress.error.includes('coordAlloc'), errProgress.error);
+  assert.equal(errProgress.pthreadError.wasmMemoryBytes, 16 * 1024 * 1024);
+
+  // Clean up any timers cleanly
+  sandbox.self.onmessage({ data: { type: 'destroy' } });
+});
+
+test('#1077/#2419 loader_wasm_imports OOM pool-flush retry + exact byteLength/wasmMemBytes context in host_wgpu_submit, copyMemoryBytes, and toTransferableArrayBuffer', () => {
+  function createOomVm({ failArrayBufferCount = 0, failUint8ArrayCount = 0, stackLabel = 'mockAllocSite' } = {}) {
+    let abFailsLeft = failArrayBufferCount;
+    let u8FailsLeft = failUint8ArrayCount;
+
+    class FaultingArrayBuffer extends ArrayBuffer {
+      constructor(len) {
+        if (abFailsLeft > 0) {
+          abFailsLeft -= 1;
+          const e = new RangeError('Array buffer allocation failed');
+          e.stack = `RangeError: Array buffer allocation failed\n    at ${stackLabel} (mock:42:9)`;
+          throw e;
+        }
+        super(len);
+      }
+    }
+
+    class FaultingUint8Array extends Uint8Array {
+      constructor(a, b, c) {
+        if (typeof a === 'number' && u8FailsLeft > 0) {
+          u8FailsLeft -= 1;
+          const e = new RangeError('Array buffer allocation failed');
+          e.stack = `RangeError: Array buffer allocation failed\n    at ${stackLabel} (mock:99:13)`;
+          throw e;
+        }
+        if (arguments.length === 1) super(a);
+        else if (arguments.length === 2) super(a, b);
+        else super(a, b, c);
+      }
+    }
+
+    const sandbox = {
+      console: { log() {}, warn() {}, error() {} },
+      ArrayBuffer: FaultingArrayBuffer,
+      Uint8Array: FaultingUint8Array,
+      Int32Array, Uint32Array, Float32Array, DataView, SharedArrayBuffer,
+      Atomics, BigInt, TextEncoder, TextDecoder, URL, URLSearchParams,
+      Map, Set, WeakMap, Promise, Error, TypeError, RangeError, Number, Math, Date,
+      Object, Array, String, Boolean, JSON, Reflect, Proxy, Symbol, WebAssembly,
+      setTimeout, clearTimeout, setInterval, clearInterval,
+    };
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    vm.runInContext(WASM_IMPORTS_SRC, vm.createContext(sandbox), { filename: WASM_IMPORTS_PATH });
+    return sandbox.PlayGta6LoaderWasmImports;
+  }
+
+  // 1. host_wgpu_submit pooled path: first new ArrayBuffer fails -> clears cmdBufferPool -> retry succeeds!
+  {
+    const api = createOomVm({ failArrayBufferCount: 1, stackLabel: 'pooledSubmitAlloc' });
+    let clearCalls = 0;
+    const submitted = [];
+    const pool = {
+      acquire: () => null,
+      clear: () => { clearCalls += 1; },
+    };
+    const wasmBuf = new ArrayBuffer(1024 * 1024);
+    const imports = api.createHostImports({
+      memory: wasmBuf,
+      cmdBufferPool: pool,
+      wgpuSubmit: (view, meta) => submitted.push({ len: view.byteLength, meta }),
+    });
+    const batchBytes = 300 * 1024; // >= 256 KiB (pooled range)
+    imports.env.host_wgpu_submit(0n, BigInt(batchBytes));
+    assert.equal(clearCalls, 1, 'host_wgpu_submit must clear cmdBufferPool on RangeError OOM');
+    assert.equal(submitted.length, 1, 'host_wgpu_submit retry after pool clear must succeed');
+    assert.equal(submitted[0].len, batchBytes);
+  }
+
+  // 2. host_wgpu_submit pooled path: retry ALSO fails -> rethrows RangeError with exact context + original stack
+  {
+    const api = createOomVm({ failArrayBufferCount: 2, stackLabel: 'pooledSubmitExhausted' });
+    let clearCalls = 0;
+    const pool = { acquire: () => null, clear: () => { clearCalls += 1; } };
+    const wasmBuf = new ArrayBuffer(2 * 1024 * 1024);
+    const imports = api.createHostImports({ memory: wasmBuf, cmdBufferPool: pool });
+    const batchBytes = 512 * 1024;
+    let caught = null;
+    try {
+      imports.env.host_wgpu_submit(0n, BigInt(batchBytes));
+    } catch (e) {
+      caught = e;
+    }
+    assert.equal(clearCalls, 1);
+    assert.ok(caught && caught.name === 'RangeError');
+    assert.ok(caught.message.includes('Array buffer allocation failed'), caught.message);
+    assert.ok(
+      caught.message.includes(`(context=host_wgpu_submit, bytes=${batchBytes}, wasmMemBytes=${wasmBuf.byteLength})`),
+      caught.message,
+    );
+    assert.ok(String(caught.stack || '').includes('pooledSubmitExhausted'), caught.stack);
+  }
+
+  // 3. copyMemoryBytes: OOM appends (context=copyMemoryBytes, bytes=..., wasmMemBytes=...) and preserves stack
+  {
+    const api = createOomVm({ failUint8ArrayCount: 1, stackLabel: 'copyMemOomSite' });
+    const wasmBuf = new ArrayBuffer(4096);
+    let caught = null;
+    try {
+      api.copyMemoryBytes(wasmBuf, 16n, 1024n);
+    } catch (e) {
+      caught = e;
+    }
+    assert.ok(caught && caught.name === 'RangeError');
+    assert.ok(caught.message.includes('Array buffer allocation failed'), caught.message);
+    assert.ok(
+      caught.message.includes('(context=copyMemoryBytes, bytes=1024, wasmMemBytes=4096)'),
+      caught.message,
+    );
+    assert.ok(String(caught.stack || '').includes('copyMemOomSite'), caught.stack);
+  }
+
+  // 4. toTransferableArrayBuffer (subview & SharedArrayBuffer): OOM appends context and preserves stack
+  {
+    const api = createOomVm({ failUint8ArrayCount: 2, stackLabel: 'transferableOomSite' });
+    const sab = new SharedArrayBuffer(8192);
+    const sabView = new Uint8Array(sab, 64, 512);
+    let caughtView = null;
+    try {
+      api.toTransferableArrayBuffer(sabView);
+    } catch (e) {
+      caughtView = e;
+    }
+    assert.ok(caughtView && caughtView.name === 'RangeError');
+    assert.ok(caughtView.message.includes('Array buffer allocation failed'), caughtView.message);
+    assert.ok(
+      caughtView.message.includes('(context=toTransferableArrayBuffer, bytes=512, wasmMemBytes=8192)'),
+      caughtView.message,
+    );
+    assert.ok(String(caughtView.stack || '').includes('transferableOomSite'), caughtView.stack);
+
+    let caughtSab = null;
+    try {
+      api.toTransferableArrayBuffer(sab);
+    } catch (e) {
+      caughtSab = e;
+    }
+    assert.ok(caughtSab && caughtSab.name === 'RangeError');
+    assert.ok(
+      caughtSab.message.includes('(context=toTransferableArrayBuffer, bytes=8192, wasmMemBytes=8192)'),
+      caughtSab.message,
+    );
+    assert.ok(String(caughtSab.stack || '').includes('transferableOomSite'), caughtSab.stack);
+  }
+
+  // 5. Out-of-bounds read RangeError in host_wgpu_submit is NOT misclassified as ArrayBuffer OOM
+  {
+    const api = createOomVm();
+    const wasmBuf = new ArrayBuffer(128);
+    const imports = api.createHostImports({ memory: wasmBuf });
+    assert.throws(
+      () => imports.env.host_wgpu_submit(64n, 256n),
+      (err) => err && err.name === 'RangeError' && /Wasm memory read out of bounds/.test(err.message) && !/Array buffer allocation failed/.test(err.message),
+    );
+  }
 });
