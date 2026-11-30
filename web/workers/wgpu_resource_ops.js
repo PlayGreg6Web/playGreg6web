@@ -150,6 +150,7 @@
   const DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES = 2;
   const DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES = 2;
   const DEFAULT_MAX_WGSL_COMPILE_BYTES = 256 * 1024;
+  const DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES = 2 * 1024 * 1024;
   const DEFAULT_MAX_CONCURRENT_SHADER_COMPILES = 1;
   const DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS = 8;
   const DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS = 5000;
@@ -2084,6 +2085,11 @@
         processor._invalidateBindGroupReuseFor(`buf:${id}`, existing);
         this._pruneBindGroupMetaForResource(processor, `buf:${id}`, existing);
         this._dropShadowBufferIfNotReplaying(processor, id);
+        const rsExt =
+          processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+        if (rsExt && typeof rsExt.invalidatePaddedBuffersForSource === 'function') {
+          rsExt.invalidatePaddedBuffersForSource(id);
+        }
         const meta = processor._bufferMeta.get(id);
         const trackedBytes =
           meta && typeof meta.byteSize === 'number' && meta.byteSize > 0 ? meta.byteSize : 0;
@@ -2152,9 +2158,16 @@
     handleCreateBuffer(processor, view, payloadOffset) {
       const id = view.getUint32(payloadOffset, true);
       const usage = view.getUint32(payloadOffset + 4, true);
-      const effectiveUsage = normalizeGuestBufferUsage(usage);
+      let effectiveUsage = normalizeGuestBufferUsage(usage);
       const byteSize = Number(view.getBigUint64(payloadOffset + 8, true));
       const safeBytes = Number.isFinite(byteSize) && byteSize > 0 ? Math.trunc(byteSize) : 0;
+      // Mirror Native Dawn #2227/#2226 when enabled on the live browser worker: non-mappable
+      // STORAGE buffers gain UNIFORM|COPY_SRC and UNIFORM buffers gain COPY_SRC so storage-backed
+      // CBVs bind cleanly and undersized CBVs can be zero-pad copied instead of all-zero dummies.
+      // normalizeGuestBufferUsage already covers the STORAGE case unconditionally.
+      if (processor._promoteStorageBufferUniform === true && (usage & 0x03) === 0 && (usage & 0x40) !== 0) {
+        effectiveUsage = (effectiveUsage | 0x04) >>> 0;
+      }
       processor._destroyBufferIfPresent(id);
       const buffer = processor.device.createBuffer({
         size: byteSize,
@@ -2197,6 +2210,17 @@
         processor._stagingHelper.writeBuffer(processor, buffer, dstOffset, data);
       } else {
         this._writeBufferChunkedDirect(processor, buffer, dstOffset, data);
+      }
+      // Keep zero-padded CBV/storage twins live across per-frame WriteBuffer updates.
+      const rsExt =
+        processor.extension || processor.renderStateProcessor || processor._renderStatePackets || null;
+      if (
+        rsExt &&
+        rsExt._paddedBuffersBySourceId &&
+        rsExt._paddedBuffersBySourceId.size > 0 &&
+        typeof rsExt.syncPaddedBuffersForWrite === 'function'
+      ) {
+        rsExt.syncPaddedBuffersForWrite(id, dstOffset, data);
       }
     }
 
@@ -2698,6 +2722,18 @@
       }
     }
 
+    _getMaxWgslCompileBytesForStage(processor, stage) {
+      const isGraphicsStage = stage === SHADER_STAGE.VERTEX || stage === SHADER_STAGE.FRAGMENT;
+      if (
+        isGraphicsStage &&
+        typeof processor._maxGraphicsWgslCompileBytes === 'number' &&
+        processor._maxGraphicsWgslCompileBytes >= 0
+      ) {
+        return processor._maxGraphicsWgslCompileBytes;
+      }
+      return processor._maxWgslCompileBytes;
+    }
+
     compileShaderModuleEntry(processor, id, entry, allowDirectThrowOnEmpty) {
       if (!processor.device) {
         return null;
@@ -2728,7 +2764,7 @@
         }
       };
 
-      const maxBytes = processor._maxWgslCompileBytes;
+      const maxBytes = this._getMaxWgslCompileBytesForStage(processor, entry.stage);
       const rawCodeLen = typeof entry.code === 'string' ? entry.code.length : 0;
       let code =
         maxBytes > 0 && rawCodeLen > maxBytes
@@ -2887,6 +2923,25 @@
           byteSize,
           label: `shaderModule:${id}`,
         });
+      }
+      // #1077 / #2085: Retain full fragment WGSL for stages that declare FSSM `ps_inputs`
+      // inter-stage reflection so CreateRenderPipeline2 can apply SPI_PS_INPUT_CNTL `@location`
+      // remapping even in ranged streaming mode after post-compile metadata compaction.
+      if (
+        entry.stage === SHADER_STAGE.FRAGMENT &&
+        typeof code === 'string' &&
+        code.length > 0 &&
+        processor.reflectionRegistry
+      ) {
+        const refl =
+          typeof processor._resolveShaderReflection === 'function'
+            ? processor._resolveShaderReflection(id, entry, 'fragment')
+            : null;
+        const psInputs =
+          refl && (Array.isArray(refl.psInputs) ? refl.psInputs : Array.isArray(refl.ps_inputs) ? refl.ps_inputs : null);
+        if (psInputs && psInputs.length > 0) {
+          entry._interstageCode = code;
+        }
       }
       // #1077: Release full WGSL text after GPUShaderModule compilation, retaining only a compact
       // metadata stub (@group(0) bindings + stage entry points) for downstream pipeline creation.
@@ -3258,7 +3313,7 @@
             };
             // Wave-5 (#663, #1077): Quarantine oversized ranged WGSL immediately BEFORE ever
             // entering _rangedShaderCompileQueue or calling device.createShaderModule().
-            const maxBytes = processor._maxWgslCompileBytes;
+            const maxBytes = this._getMaxWgslCompileBytesForStage(processor, stage);
             if (maxBytes > 0 && wgsl.length > maxBytes) {
               const compiled = processor._compileShaderModuleEntry(id, realEntry, false);
               cleanup();
@@ -3398,7 +3453,8 @@
       }
 
       const wasInFlightRanged = processor._inFlightRangedShaders.has(id);
-      if (rangedPackCache && processor._maxWgslCompileBytes > 0 && typeof rangedPackCache.getShaderMetadata === 'function') {
+      const stageMaxWgslBytes = this._getMaxWgslCompileBytesForStage(processor, stage);
+      if (rangedPackCache && stageMaxWgslBytes > 0 && typeof rangedPackCache.getShaderMetadata === 'function') {
         let rangedKnownBytes = null;
         try {
           const meta = rangedPackCache.getShaderMetadata(rangedLookupKey);
@@ -3408,7 +3464,7 @@
         } catch (_) {
           // Optional metadata lookup failure is non-fatal.
         }
-        if (rangedKnownBytes !== null && rangedKnownBytes > processor._maxWgslCompileBytes) {
+        if (rangedKnownBytes !== null && rangedKnownBytes > stageMaxWgslBytes) {
           // Wave-5 (#663, #1077): Quarantine oversized ranged shaders immediately from index metadata
           // BEFORE HTTP 206 fetch, _rangedShaderCompileQueue, or device.createShaderModule().
           processor._inFlightRangedShaders.delete(id);
@@ -3530,9 +3586,9 @@
       }
 
       const isEntryOversized =
-        processor._maxWgslCompileBytes > 0 &&
+        stageMaxWgslBytes > 0 &&
         typeof entry.code === 'string' &&
-        entry.code.length > processor._maxWgslCompileBytes;
+        entry.code.length > stageMaxWgslBytes;
       const shouldDefer =
         !isEntryOversized &&
         (processor._lazyShaderCompile === true ||
@@ -5987,6 +6043,7 @@
     DEFAULT_OVERSIZED_RT_RECLAIM_IDLE_FRAMES,
     DEFAULT_OVERSIZED_RT_RECLAIM_INTERVAL_FRAMES,
     DEFAULT_MAX_WGSL_COMPILE_BYTES,
+    DEFAULT_MAX_GRAPHICS_WGSL_COMPILE_BYTES,
     DEFAULT_MAX_CONCURRENT_SHADER_COMPILES,
     DEFAULT_SHADER_COMPILE_SLICE_BUDGET_MS,
     DEFAULT_SHADER_COMPILE_INFO_TIMEOUT_MS,

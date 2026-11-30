@@ -453,6 +453,7 @@ struct ExecutorStats {
     uint64_t reflection_documents = 0;      // documents loaded (sidecars + manifests)
     uint64_t reflection_load_errors = 0;    // documents the loader rejected (nothing of them is registered)
     uint64_t reflection_shaders = 0;        // stage / shader records in the registry
+    uint64_t reflection_interstage_stages = 0;  // stages carrying FSSM vs_outputs or ps_inputs metadata
     uint64_t reflected_render_pipelines = 0;   // v1 render pipelines built with a reflected layout
     uint64_t reflected_compute_pipelines = 0;  // v1 compute pipelines built with a reflected layout
     uint64_t reflected_vertex_layouts = 0;     // v1 render pipelines with the reflected vertex buffer layout
@@ -461,6 +462,11 @@ struct ExecutorStats {
     uint64_t reflection_binding_conflicts = 0; // ... of which two stages disagreed on a binding
     uint64_t interstage_location_remaps = 0;   // fragment modules recompiled with SPI_PS_INPUT_CNTL @location remaps
     uint64_t interstage_remap_cache_hits = 0;  // remapped fragment modules reused from cache
+    uint64_t interstage_vs_compat_patches = 0;     // vertex modules recompiled for VS->PS inter-stage compat (#2405)
+    uint64_t interstage_vs_missing_locations = 0;  // missing @location(N) outputs synthesized on VS
+    uint64_t interstage_vs_interpolate_fixes = 0;  // @interpolate(...) mismatches fixed on VS
+    uint64_t interstage_vs_type_fixes = 0;         // scalar/vector type adapters emitted on VS
+    uint64_t interstage_vs_compat_cache_hits = 0;  // patched vertex modules reused from cache
     uint64_t norm16_twins_created = 0;     // float copies of r16/rg16/rgba16 unorm/snorm textures (float entry meets a norm16 view)
     uint64_t norm16_twin_copies = 0;       // ... refreshes
     uint64_t norm16_twin_binds = 0;        // ... bind-group entries that read a twin (instead of a dummy)

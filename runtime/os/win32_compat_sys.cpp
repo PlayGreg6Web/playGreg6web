@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "os/guest_window.h"
 #include "os/host_sleep.h"
 #include "os/os_shim.h"
 #include "os/win32_compat.h"
@@ -687,6 +688,7 @@ void pg6_win32_sleep(uint32_t milliseconds) {
         std::this_thread::yield();
         return;
     }
+    const playgta6::os::guest_window::ScopedSuspendWritePins suspend_pins;
     if (milliseconds == 0xFFFFFFFFu) {
         for (;;) {
             std::this_thread::sleep_for(std::chrono::hours(1));

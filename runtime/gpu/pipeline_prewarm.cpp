@@ -7,16 +7,22 @@
 namespace playgta6::gpu {
 
 namespace {
-void put32(std::vector<uint8_t>& v, uint32_t x) {
-    for (int i = 0; i < 4; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+void put32(uint8_t* dst, uint32_t x) noexcept {
+    std::memcpy(dst, &x, sizeof(x));
 }
-void put64(std::vector<uint8_t>& v, uint64_t x) {
-    for (int i = 0; i < 8; ++i) v.push_back(static_cast<uint8_t>(x >> (8 * i)));
+void put64(uint8_t* dst, uint64_t x) noexcept {
+    std::memcpy(dst, &x, sizeof(x));
 }
-uint32_t get32(const uint8_t* p) {
-    return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24;
+uint32_t get32(const uint8_t* p) noexcept {
+    uint32_t x;
+    std::memcpy(&x, p, sizeof(x));
+    return x;
 }
-uint64_t get64(const uint8_t* p) { return uint64_t{get32(p)} | uint64_t{get32(p + 4)} << 32; }
+uint64_t get64(const uint8_t* p) noexcept {
+    uint64_t x;
+    std::memcpy(&x, p, sizeof(x));
+    return x;
+}
 // FNV-1a over the detail bytes, never 0 (0 marks a module-only entry).
 uint64_t hash_detail(const std::vector<uint8_t>& d) {
     uint64_t h = 0xcbf29ce484222325ull;
@@ -221,28 +227,32 @@ std::vector<uint8_t> PipelinePrewarm::save_warm_list() const {
     }
     const size_t total_bytes =
         kPrewarmListHeaderBytes + keep.size() * kPrewarmListEntryBytes + (any_detail ? detail_bytes_total : 0);
-    std::vector<uint8_t> out;
-    out.reserve(total_bytes);
-    out.push_back('P');
-    out.push_back('G');
-    out.push_back('6');
-    out.push_back('W');
-    put32(out, any_detail ? kPrewarmListVersionPipelines : kPrewarmListVersionModules);
-    put32(out, static_cast<uint32_t>(keep.size()));
-    put32(out, 0);
+    std::vector<uint8_t> out(total_bytes);
+    uint8_t* dst = out.data();
+    std::memcpy(dst, "PG6W", 4);
+    put32(dst + 4, any_detail ? kPrewarmListVersionPipelines : kPrewarmListVersionModules);
+    put32(dst + 8, static_cast<uint32_t>(keep.size()));
+    put32(dst + 12, 0);
+    dst += kPrewarmListHeaderBytes;
     for (size_t i : keep) {
         const Identity& id = *ids[i];
         const PrewarmDetail& detail = *details[i];
-        out.push_back(static_cast<uint8_t>(id.kind));
+        dst[0] = static_cast<uint8_t>(id.kind);
         if (any_detail) {
-            for (int j = 0; j < 3; ++j) out.push_back(0);
-            put32(out, detail ? static_cast<uint32_t>(detail->size()) : 0);
+            dst[1] = 0;
+            dst[2] = 0;
+            dst[3] = 0;
+            put32(dst + 4, detail ? static_cast<uint32_t>(detail->size()) : 0);
         } else {
-            for (int j = 0; j < 7; ++j) out.push_back(0);
+            std::memset(dst + 1, 0, 7);
         }
-        put64(out, id.k0);
-        put64(out, id.k1);
-        if (any_detail && detail) out.insert(out.end(), detail->begin(), detail->end());
+        put64(dst + 8, id.k0);
+        put64(dst + 16, id.k1);
+        dst += kPrewarmListEntryBytes;
+        if (any_detail && detail && !detail->empty()) {
+            std::memcpy(dst, detail->data(), detail->size());
+            dst += detail->size();
+        }
     }
     return out;
 }

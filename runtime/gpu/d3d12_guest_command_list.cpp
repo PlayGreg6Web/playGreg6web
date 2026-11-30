@@ -27,6 +27,9 @@ std::atomic<uint64_t> g_work[static_cast<size_t>(Work::Count)] = {};
 }  // namespace
 
 void count_work(Work w, uint64_t n) {
+    if (n == 0) {
+        return;
+    }
     g_work[static_cast<size_t>(w)].fetch_add(n, std::memory_order_relaxed);
 }
 
@@ -297,6 +300,11 @@ bool read_n(uint64_t va, uint32_t count, std::vector<T>* out) {
     return count == 0 || (va != 0 && com::read_guest(va, out->data(), sizeof(T) * count));
 }
 
+template <typename T>
+bool read_n_into(uint64_t va, uint32_t count, T* out) {
+    return count == 0 || (va != 0 && com::read_guest(va, out, sizeof(T) * count));
+}
+
 Resource* as_resource(uint64_t va) {
     auto arg = InterfaceArg<IResourceHost>::resolve(va);
     return arg ? static_cast<Resource*>(arg.get()) : nullptr;
@@ -444,8 +452,18 @@ pso::D3D12Rect clamp_scissor_webgpu(const pso::D3D12Rect& r, uint32_t rt_w, uint
                           static_cast<int32_t>(y1)};
 }
 
+// D3D12_BARRIER_GROUP {D3D12_BARRIER_TYPE Type; UINT32 NumBarriers; const void* pBarriers}.
+struct GuestBarrierGroup {
+    uint32_t Type;
+    uint32_t NumBarriers;
+    uint64_t pBarriers;
+};
+static_assert(sizeof(GuestBarrierGroup) == 16);
+
 // Per-CommandList auxiliary state for G79 (kept in this TU to preserve d3d12_guest_resources.h unchanged).
 struct CommandListAux {
+    static constexpr size_t kMaxCachedSrvTables = 16;
+
     struct BoundDsv {
         uint32_t resource_id = 0;
         uint32_t mip = 0;
@@ -463,42 +481,83 @@ struct CommandListAux {
         uint8_t kind = 0;  // 0 unset, 1 table
         uint64_t value = 0;
     };
+    struct CachedSrvTable {
+        uint32_t param_index = 0;
+        uint64_t gpu_handle = 0;
+        const d3d::DescriptorHeap* heap = nullptr;
+        uint64_t generation = 0;
+    };
+    struct DepthSrvSyncCache {
+        bool valid = false;
+        bool any_depth_srv = false;
+        const d3d::RootSignature* rs = nullptr;
+        uint64_t depth_write_epoch = 0;
+        uint64_t retire_epoch = 0;
+        uint32_t table_count = 0;
+        std::array<CachedSrvTable, kMaxCachedSrvTables> tables{};
 
-    std::vector<pso::D3D12Viewport> raw_viewports;
-    std::vector<pso::D3D12Viewport> clamped_viewports;
-    std::vector<pso::D3D12Rect> raw_scissors;
-    std::vector<pso::D3D12Rect> clamped_scissors;
+        void invalidate() noexcept {
+            valid = false;
+            any_depth_srv = false;
+            rs = nullptr;
+            table_count = 0;
+        }
+    };
+
+    std::array<pso::D3D12Viewport, kMaxViewports> raw_viewports{};
+    std::array<pso::D3D12Viewport, kMaxViewports> clamped_viewports{};
+    uint32_t viewport_count = 0;
+    bool viewports_set = false;
+    std::array<pso::D3D12Rect, kMaxViewports> raw_scissors{};
+    std::array<pso::D3D12Rect, kMaxViewports> clamped_scissors{};
+    uint32_t scissor_count = 0;
+    bool scissors_set = false;
     float blend_factor[4] = {1.0f, 1.0f, 1.0f, 1.0f};
+    bool blend_factor_set = false;
     uint32_t stencil_ref = 0;
+    bool stencil_ref_set = false;
     uint32_t rt_width = 0;
     uint32_t rt_height = 0;
     BoundDsv bound_dsv{};
     const d3d::RootSignature* compute_root_signature = nullptr;
     std::array<ComputeRootArg, 64> compute_root_args{};
     bridge::DepthTwinTracker depth_twin;
+    uint64_t depth_write_epoch = 0;
+    DepthSrvSyncCache graphics_srv_sync{};
+    DepthSrvSyncCache compute_srv_sync{};
     std::vector<DeferredMeta> deferred_meta;
+    std::vector<GuestResourceBarrier> barrier_guest_scratch;
+    std::vector<d3d::ResourceBarrier> barrier_host_scratch;
+    std::vector<GuestBarrierGroup> enhanced_barrier_scratch;
     uint64_t depth_srv_sync_flushes = 0;
     uint64_t depth_srv_sync_refreshes = 0;
     uint64_t resolves_emitted = 0;
     uint64_t resolves_fallback = 0;
 
+    void note_depth_modified() noexcept { ++depth_write_epoch; }
+
     void reset_dynamic_state() {
-        raw_viewports.clear();
-        clamped_viewports.clear();
-        raw_scissors.clear();
-        clamped_scissors.clear();
+        viewport_count = 0;
+        viewports_set = false;
+        scissor_count = 0;
+        scissors_set = false;
         blend_factor[0] = blend_factor[1] = blend_factor[2] = blend_factor[3] = 1.0f;
+        blend_factor_set = false;
         stencil_ref = 0;
+        stencil_ref_set = false;
         rt_width = 0;
         rt_height = 0;
         bound_dsv = {};
         compute_root_signature = nullptr;
         compute_root_args = {};
+        graphics_srv_sync.invalidate();
+        compute_srv_sync.invalidate();
     }
 
     void reset_all() {
         reset_dynamic_state();
         depth_twin.reset();
+        ++depth_write_epoch;
         deferred_meta.clear();
         depth_srv_sync_flushes = 0;
         depth_srv_sync_refreshes = 0;
@@ -509,19 +568,61 @@ struct CommandListAux {
 
 std::mutex g_aux_mutex;
 std::unordered_map<const CommandList*, std::unique_ptr<CommandListAux>> g_aux_map;
+std::atomic<uint64_t> g_aux_erase_epoch{1};
 
 CommandListAux& aux_of(const CommandList* list) {
-    std::lock_guard<std::mutex> lock(g_aux_mutex);
-    auto& ptr = g_aux_map[list];
-    if (!ptr) {
-        ptr = std::make_unique<CommandListAux>();
+    struct ThreadAuxCache {
+        const CommandList* list0 = nullptr;
+        CommandListAux* aux0 = nullptr;
+        const CommandList* list1 = nullptr;
+        CommandListAux* aux1 = nullptr;
+        uint64_t epoch = 0;
+    };
+    thread_local ThreadAuxCache t_cache{};
+    const uint64_t epoch = g_aux_erase_epoch.load(std::memory_order_acquire);
+    if (t_cache.epoch == epoch) [[likely]] {
+        if (t_cache.list0 == list && t_cache.aux0 != nullptr) [[likely]] {
+            return *t_cache.aux0;
+        }
+        if (t_cache.list1 == list && t_cache.aux1 != nullptr) {
+            std::swap(t_cache.list0, t_cache.list1);
+            std::swap(t_cache.aux0, t_cache.aux1);
+            return *t_cache.aux0;
+        }
+    } else {
+        t_cache.list0 = nullptr;
+        t_cache.aux0 = nullptr;
+        t_cache.list1 = nullptr;
+        t_cache.aux1 = nullptr;
     }
-    return *ptr;
+    CommandListAux* result = nullptr;
+    uint64_t locked_epoch = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_aux_mutex);
+        auto& ptr = g_aux_map[list];
+        if (!ptr) {
+            ptr = std::make_unique<CommandListAux>();
+        }
+        result = ptr.get();
+        locked_epoch = g_aux_erase_epoch.load(std::memory_order_relaxed);
+    }
+    if (t_cache.epoch != locked_epoch) {
+        t_cache.list1 = nullptr;
+        t_cache.aux1 = nullptr;
+    } else {
+        t_cache.list1 = t_cache.list0;
+        t_cache.aux1 = t_cache.aux0;
+    }
+    t_cache.list0 = list;
+    t_cache.aux0 = result;
+    t_cache.epoch = locked_epoch;
+    return *result;
 }
 
 void erase_aux(const CommandList* list) {
     std::lock_guard<std::mutex> lock(g_aux_mutex);
     g_aux_map.erase(list);
+    g_aux_erase_epoch.fetch_add(1, std::memory_order_release);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1427,11 +1528,32 @@ bool emit_gpu_texture_subresource_copy(Device& dev, const TextureCopyPlan& plan,
 
 // Synchronizes any depth-as-SRV descriptor table bindings against `aux.depth_twin` so pending twin
 // writes are flushed and stale SRV twins are refreshed accurately across mip levels and array layers.
-void sync_depth_srvs_for_tables(Device& dev, CommandListAux& aux, const d3d::RootSignature* rs,
-                                const std::function<uint64_t(size_t)>& table_gpu_handle) {
+template <typename TableHandleFn>
+void sync_depth_srvs_for_tables(Device& dev, CommandListAux& aux, CommandListAux::DepthSrvSyncCache& cache,
+                                const d3d::RootSignature* rs, TableHandleFn&& table_gpu_handle) {
     if (rs == nullptr) {
         return;
     }
+    const uint64_t retire_epoch = dev.state_bridge().retire_epoch();
+    if (cache.valid && cache.rs == rs && cache.retire_epoch == retire_epoch &&
+        (!cache.any_depth_srv || cache.depth_write_epoch == aux.depth_write_epoch)) [[likely]] {
+        bool unchanged = true;
+        for (uint32_t i = 0; i < cache.table_count; ++i) {
+            const CommandListAux::CachedSrvTable& t = cache.tables[i];
+            if (table_gpu_handle(t.param_index) != t.gpu_handle ||
+                (t.heap != nullptr && t.heap->generation() != t.generation)) {
+                unchanged = false;
+                break;
+            }
+        }
+        if (unchanged) [[likely]] {
+            return;
+        }
+    }
+
+    bool can_cache = true;
+    bool any_depth_srv = false;
+    uint32_t cached_tables = 0;
     const d3d::RootSignatureDesc& rd = rs->desc();
     for (size_t p = 0; p < rd.parameters.size(); ++p) {
         const d3d::RootParameterDesc& param = rd.parameters[p];
@@ -1439,61 +1561,83 @@ void sync_depth_srvs_for_tables(Device& dev, CommandListAux& aux, const d3d::Roo
             continue;
         }
         const uint64_t gpu_handle = table_gpu_handle(p);
-        if (gpu_handle == 0) {
-            continue;
-        }
-        d3d::ResolvedDescriptor base{};
-        if (dev.heaps().resolve_gpu(d3d::GpuDescriptorHandle{gpu_handle}, &base) != d3d::Status::Ok ||
-            base.heap == nullptr) {
-            continue;
-        }
-        uint32_t table_offset = 0;
-        for (const d3d::DescriptorRangeDesc& range : param.ranges) {
-            if (range.offset_in_descriptors_from_table_start != 0xFFFFFFFFu) {
-                table_offset = range.offset_in_descriptors_from_table_start;
-            }
-            const uint32_t count =
-                range.num_descriptors == d3d::kUnboundedDescriptorCount ? 16u : std::min<uint32_t>(range.num_descriptors, 64u);
-            if (range.range_type == d3d::DescriptorRangeType::Srv) {
-                for (uint32_t i = 0; i < count; ++i) {
-                    const uint32_t slot = base.index + table_offset + i;
-                    if (slot >= base.heap->capacity()) {
-                        break;
+        const d3d::DescriptorHeap* resolved_heap = nullptr;
+        uint64_t heap_gen = 0;
+        if (gpu_handle != 0) {
+            d3d::ResolvedDescriptor base{};
+            if (dev.heaps().resolve_gpu(d3d::GpuDescriptorHandle{gpu_handle}, &base) == d3d::Status::Ok &&
+                base.heap != nullptr) {
+                resolved_heap = base.heap;
+                heap_gen = base.heap->generation();
+                uint32_t table_offset = 0;
+                for (const d3d::DescriptorRangeDesc& range : param.ranges) {
+                    if (range.offset_in_descriptors_from_table_start != 0xFFFFFFFFu) {
+                        table_offset = range.offset_in_descriptors_from_table_start;
                     }
-                    const d3d::ViewDescriptor* v = base.heap->view(slot);
-                    if (v == nullptr || v->kind != d3d::DescriptorKind::Srv || v->resource_id == 0) {
-                        continue;
+                    const uint32_t count =
+                        range.num_descriptors == d3d::kUnboundedDescriptorCount
+                            ? 16u
+                            : std::min<uint32_t>(range.num_descriptors, 64u);
+                    if (range.range_type == d3d::DescriptorRangeType::Srv) {
+                        for (uint32_t i = 0; i < count; ++i) {
+                            const uint32_t slot = base.index + table_offset + i;
+                            if (slot >= base.heap->capacity()) {
+                                break;
+                            }
+                            const d3d::ViewDescriptor* v = base.heap->view(slot);
+                            if (v == nullptr || v->kind != d3d::DescriptorKind::Srv || v->resource_id == 0) {
+                                continue;
+                            }
+                            bridge::TextureInfo ti{};
+                            if (!dev.state_bridge().texture_info(v->resource_id, &ti) ||
+                                !is_depth_dxgi_format(static_cast<uint32_t>(ti.format))) {
+                                continue;
+                            }
+                            any_depth_srv = true;
+                            const uint32_t total_mips = std::max<uint32_t>(1u, ti.mip_levels);
+                            const uint32_t total_layers =
+                                ti.dimension == GpuTextureDimension::Dim3D ? 1u
+                                                                           : std::max<uint32_t>(1u, ti.depth_or_array_size);
+                            const uint32_t base_mip = std::min<uint32_t>(v->first_mip, total_mips - 1u);
+                            const uint32_t mips =
+                                (v->mip_levels == 0 || v->mip_levels == 0xFFFFu)
+                                    ? (total_mips - base_mip)
+                                    : std::min<uint32_t>(v->mip_levels, total_mips - base_mip);
+                            const uint32_t base_layer = std::min(v->first_array_slice, total_layers - 1u);
+                            const uint32_t layers =
+                                (v->array_size == 0 || v->array_size == 0xFFFFFFFFu)
+                                    ? (total_layers - base_layer)
+                                    : std::min(v->array_size, total_layers - base_layer);
+                            const bridge::DepthTwinTracker::SrvSyncPlan plan =
+                                aux.depth_twin.plan_srv_read(v->resource_id, base_mip, mips, base_layer, layers);
+                            if (plan.any()) {
+                                aux.depth_srv_sync_flushes += plan.flush_twin_to_depth.size();
+                                aux.depth_srv_sync_refreshes += plan.refresh_depth_to_srv.size();
+                                aux.depth_twin.apply_srv_sync(v->resource_id, plan);
+                            }
+                        }
                     }
-                    bridge::TextureInfo ti{};
-                    if (!dev.state_bridge().texture_info(v->resource_id, &ti) ||
-                        !is_depth_dxgi_format(static_cast<uint32_t>(ti.format))) {
-                        continue;
-                    }
-                    const uint32_t total_mips = std::max<uint32_t>(1u, ti.mip_levels);
-                    const uint32_t total_layers =
-                        ti.dimension == GpuTextureDimension::Dim3D ? 1u : std::max<uint32_t>(1u, ti.depth_or_array_size);
-                    const uint32_t base_mip = std::min<uint32_t>(v->first_mip, total_mips - 1u);
-                    const uint32_t mips =
-                        (v->mip_levels == 0 || v->mip_levels == 0xFFFFu)
-                            ? (total_mips - base_mip)
-                            : std::min<uint32_t>(v->mip_levels, total_mips - base_mip);
-                    const uint32_t base_layer = std::min(v->first_array_slice, total_layers - 1u);
-                    const uint32_t layers =
-                        (v->array_size == 0 || v->array_size == 0xFFFFFFFFu)
-                            ? (total_layers - base_layer)
-                            : std::min(v->array_size, total_layers - base_layer);
-                    const bridge::DepthTwinTracker::SrvSyncPlan plan =
-                        aux.depth_twin.plan_srv_read(v->resource_id, base_mip, mips, base_layer, layers);
-                    if (plan.any()) {
-                        aux.depth_srv_sync_flushes += plan.flush_twin_to_depth.size();
-                        aux.depth_srv_sync_refreshes += plan.refresh_depth_to_srv.size();
-                        aux.depth_twin.apply_srv_sync(v->resource_id, plan);
-                    }
+                    table_offset += count;
                 }
+            } else {
+                can_cache = false;
             }
-            table_offset += count;
+        }
+        if (can_cache) {
+            if (cached_tables < CommandListAux::kMaxCachedSrvTables) {
+                cache.tables[cached_tables++] = CommandListAux::CachedSrvTable{
+                    static_cast<uint32_t>(p), gpu_handle, resolved_heap, heap_gen};
+            } else {
+                can_cache = false;
+            }
         }
     }
+    cache.valid = can_cache;
+    cache.any_depth_srv = any_depth_srv;
+    cache.rs = rs;
+    cache.depth_write_epoch = aux.depth_write_epoch;
+    cache.retire_epoch = retire_epoch;
+    cache.table_count = cached_tables;
 }
 
 }  // namespace
@@ -1509,8 +1653,8 @@ CommandListDynamicStateSnapshot inspect_command_list_state(const CommandList* li
         return snap;
     }
     const CommandListAux& aux = *it->second;
-    snap.viewports = aux.clamped_viewports;
-    snap.scissors = aux.clamped_scissors;
+    snap.viewports.assign(aux.clamped_viewports.begin(), aux.clamped_viewports.begin() + aux.viewport_count);
+    snap.scissors.assign(aux.clamped_scissors.begin(), aux.clamped_scissors.begin() + aux.scissor_count);
     std::memcpy(snap.blend_factor, aux.blend_factor, sizeof(snap.blend_factor));
     snap.stencil_ref = aux.stencil_ref;
     snap.bound_dsv_texture = aux.bound_dsv.resource_id;
@@ -1601,6 +1745,8 @@ void CommandQueue::ExecuteCommandListsX(com::CallContext& ctx) {
 void CommandQueue::execute(const std::vector<uint64_t>& lists) {
     std::vector<std::shared_ptr<com::ComObject>> pins;
     std::vector<CommandList*> resolved;
+    pins.reserve(lists.size());
+    resolved.reserve(lists.size());
     for (uint64_t p : lists) {
         com::detail::Resolved r;
         if (!com::detail::lookup_interface(p, &r) || r.iface != &kID3D12GraphicsCommandList.info) {
@@ -1669,19 +1815,13 @@ void CommandQueue::execute(const std::vector<uint64_t>& lists) {
         }
     }
     write_batch.reset();
-    std::vector<std::pair<const uint8_t*, size_t>> spans;
-    for (size_t i = 0; i < 1 + resolved.size(); ++i) {
-        spans.emplace_back(parts[i].data(), parts[i].size());
-    }
-    for (CommandList* list : resolved) {
-        spans.emplace_back(list->encoder().data(), list->encoder().size());
-    }
-    // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave.
+    // parts[i + 1] (deferred copies of list i) must precede list i's packets: interleave directly.
     std::vector<std::pair<const uint8_t*, size_t>> ordered;
-    ordered.push_back(spans[0]);
+    ordered.reserve(1 + 2 * resolved.size());
+    ordered.emplace_back(parts[0].data(), parts[0].size());
     for (size_t i = 0; i < resolved.size(); ++i) {
-        ordered.push_back(spans[1 + i]);
-        ordered.push_back(spans[1 + resolved.size() + i]);
+        ordered.emplace_back(parts[1 + i].data(), parts[1 + i].size());
+        ordered.emplace_back(resolved[i]->encoder().data(), resolved[i]->encoder().size());
     }
     {
         const os::ThreadSpan part_span(os::SpanKind::D3dSubmit);
@@ -1825,20 +1965,43 @@ void CommandList::ClearState(InterfaceArg<IPipelineStateHost> state) {
 }
 
 void CommandList::bind_pipeline(PipelineState* state) {
+    if (state->resolved()) {
+        if (state->is_compute()) {
+            if (compute_pso_ == state) {
+                return;
+            }
+            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            compute_pso_ = state;
+            bridge_.SetComputePipelineState(state->compute());
+        } else if (state->mesh() != nullptr) {
+            if (graphics_pso_ == state) {
+                return;
+            }
+            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            graphics_pso_ = state;
+            bridge_.SetMeshPipelineState(state->mesh());
+        } else {
+            if (graphics_pso_ == state) {
+                return;
+            }
+            pinned_.push_back(com::Ref<com::ComObject>::share(state));
+            graphics_pso_ = state;
+            bridge_.SetPipelineState(state->graphics());
+        }
+        return;
+    }
     pinned_.push_back(com::Ref<com::ComObject>::share(state));
     if (state->is_compute()) {
         compute_pso_ = state;
-        bridge_.SetComputePipelineState(state->resolved() ? state->compute() : nullptr);
+        bridge_.SetComputePipelineState(nullptr);
     } else if (state->mesh() != nullptr) {
         graphics_pso_ = state;
-        bridge_.SetMeshPipelineState(state->resolved() ? state->mesh() : nullptr);
+        bridge_.SetMeshPipelineState(nullptr);
     } else {
         graphics_pso_ = state;
-        bridge_.SetPipelineState(state->resolved() ? state->graphics() : nullptr);
+        bridge_.SetPipelineState(nullptr);
     }
-    if (!state->resolved()) {
-        note("pipeline state without shader modules bound: its draws/dispatches are skipped");
-    }
+    note("pipeline state without shader modules bound: its draws/dispatches are skipped");
 }
 
 void CommandList::SetPipelineState(InterfaceArg<IPipelineStateHost> state) {
@@ -2105,7 +2268,7 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
                 graphics_pso_->graphics_source()->root_signature)
                    ? &graphics_pso_->graphics_source()->root_signature->signature()
                    : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, active_rs, [&](size_t p) -> uint64_t {
+    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
         return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
     });
     if (rect_list_) {
@@ -2125,6 +2288,7 @@ void CommandList::DrawInstanced(uint32_t vertices, uint32_t instances, uint32_t 
         if (depth_writes) {
             aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
                                               aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
+            aux.note_depth_modified();
         }
     }
     if (bridge_.stats().draws_skipped != dropped) {
@@ -2431,7 +2595,7 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
                 graphics_pso_->graphics_source()->root_signature)
                    ? &graphics_pso_->graphics_source()->root_signature->signature()
                    : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, active_rs, [&](size_t p) -> uint64_t {
+    sync_depth_srvs_for_tables(*device_, aux, aux.graphics_srv_sync, active_rs, [&](size_t p) -> uint64_t {
         return p < graphics_root_args_.size() && graphics_root_args_[p].kind == 1 ? graphics_root_args_[p].value : 0ull;
     });
     if (skip_rect_list_draw("DrawIndexedInstanced", indices, instances,
@@ -2448,6 +2612,7 @@ void CommandList::DrawIndexedInstanced(uint32_t indices, uint32_t instances, uin
         if (depth_writes) {
             aux.depth_twin.note_depth_written(aux.bound_dsv.resource_id, aux.bound_dsv.mip, 1u,
                                               aux.bound_dsv.base_layer, aux.bound_dsv.layer_count);
+            aux.note_depth_modified();
         }
     }
     if (bridge_.stats().draws_skipped != dropped) {
@@ -2480,7 +2645,7 @@ void CommandList::Dispatch(uint32_t x, uint32_t y, uint32_t z) {
             : ((compute_pso_ != nullptr && compute_pso_->compute() != nullptr)
                    ? compute_pso_->compute()->root_signature()
                    : nullptr);
-    sync_depth_srvs_for_tables(*device_, aux, active_cs_rs, [&](size_t p) -> uint64_t {
+    sync_depth_srvs_for_tables(*device_, aux, aux.compute_srv_sync, active_cs_rs, [&](size_t p) -> uint64_t {
         return p < aux.compute_root_args.size() && aux.compute_root_args[p].kind == 1
                    ? aux.compute_root_args[p].value
                    : 0ull;
@@ -2517,8 +2682,10 @@ void CommandList::CopyBufferRegion(InterfaceArg<IResourceHost> dst_arg, uint64_t
     }
     Resource* dst = resource(dst_arg);
     Resource* src = resource(src_arg);
-    va_watch_resource("copy source (CopyBufferRegion)", src, "to resource id " + std::to_string(dst ? dst->id() : 0));
-    va_watch_resource("copy destination (CopyBufferRegion)", dst, "from resource id " + std::to_string(src ? src->id() : 0));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch_resource("copy source (CopyBufferRegion)", src, "to resource id " + std::to_string(dst ? dst->id() : 0));
+        va_watch_resource("copy destination (CopyBufferRegion)", dst, "from resource id " + std::to_string(src ? src->id() : 0));
+    }
     if (dst == nullptr || src == nullptr || !dst->is_buffer() || !src->is_buffer()) {
         note("CopyBufferRegion: invalid resources or range");
         return;
@@ -2595,8 +2762,10 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
     }
     Resource* dst = resource(dst_arg);
     Resource* src = resource(src_arg);
-    va_watch_resource("copy source (CopyResource)", src, "to resource id " + std::to_string(dst ? dst->id() : 0));
-    va_watch_resource("copy destination (CopyResource)", dst, "from resource id " + std::to_string(src ? src->id() : 0));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch_resource("copy source (CopyResource)", src, "to resource id " + std::to_string(dst ? dst->id() : 0));
+        va_watch_resource("copy destination (CopyResource)", dst, "from resource id " + std::to_string(src ? src->id() : 0));
+    }
     if (dst == nullptr || src == nullptr) {
         note("CopyResource: invalid resources");
         return;
@@ -2689,7 +2858,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
                 }
             }
             if (is_depth_dxgi_format(dst->desc().Format)) {
-                aux_of(this).depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
+                CommandListAux& aux = aux_of(this);
+                aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
+                aux.note_depth_modified();
             }
             device_->note_texture_copy_destination(dst->id());
             if (all_ok) {
@@ -2697,7 +2868,9 @@ void CommandList::CopyResource(InterfaceArg<IResourceHost> dst_arg, InterfaceArg
             }
         }
         if (is_depth_dxgi_format(dst->desc().Format)) {
-            aux_of(this).depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
+            CommandListAux& aux = aux_of(this);
+            aux.depth_twin.note_depth_copied(dst->id(), 0, 0, 0, 0);
+            aux.note_depth_modified();
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -2721,8 +2894,10 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     }
     Resource* tex = as_resource(dst.pResource);
     Resource* buf = as_resource(src.pResource);
-    va_watch_resource("copy source (CopyTextureRegion)", buf, "to resource id " + std::to_string(tex ? tex->id() : 0));
-    va_watch_resource("copy destination (CopyTextureRegion)", tex, "from resource id " + std::to_string(buf ? buf->id() : 0));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch_resource("copy source (CopyTextureRegion)", buf, "to resource id " + std::to_string(tex ? tex->id() : 0));
+        va_watch_resource("copy destination (CopyTextureRegion)", tex, "from resource id " + std::to_string(buf ? buf->id() : 0));
+    }
     if (dst.Type == 1 && src.Type == 0 && tex != nullptr && buf != nullptr && tex->is_buffer() && !buf->is_buffer()) {
         // Here `tex` is the footprint buffer (destination) and `buf` the texture (source).
         copy_texture_to_footprint(ctx, dst, src, tex, buf);
@@ -2847,8 +3022,10 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
                 return;  // identical in-place copy is a no-op
             }
             if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                aux_of(this).depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                          dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+                CommandListAux& aux = aux_of(this);
+                aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
+                                                 dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+                aux.note_depth_modified();
             }
             count_work(Work::CopySkipOverlap);
             device_->note_unsupported_copy(
@@ -2881,16 +3058,20 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
             bridge_.ResourceBarrier(0, nullptr);
             if (emit_gpu_texture_subresource_copy(*device_, plan, dst_tex->id(), src_tex->id(), spec, encoder_)) {
                 if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-                    aux_of(this).depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                              dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+                    CommandListAux& aux = aux_of(this);
+                    aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
+                                                     dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+                    aux.note_depth_modified();
                 }
                 device_->note_texture_copy_destination(dst_tex->id());
                 return;
             }
         }
         if (is_depth_dxgi_format(dst_tex->desc().Format)) {
-            aux_of(this).depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
-                                                      dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+            CommandListAux& aux = aux_of(this);
+            aux.depth_twin.note_depth_copied(dst_tex->id(), dst_sub.mip, 1u,
+                                             dst_sub.is_3d ? dst_z : dst_sub.layer, copy_d);
+            aux.note_depth_modified();
         }
         count_work(plan.mode == TextureCopyPlan::Mode::None ? plan.skip : Work::CopySkipEmitFailed);
         device_->note_unsupported_copy(
@@ -3027,6 +3208,7 @@ void CommandList::CopyTextureRegion(com::CallContext& ctx) {
     aux.deferred_meta.push_back(CommandListAux::DeferredMeta{});
     if (is_depth_dxgi_format(tex->desc().Format)) {
         aux.depth_twin.note_depth_copied(tex->id(), sub_info.mip, 1u, origin_z, d);
+        aux.note_depth_modified();
     }
     device_->note_texture_copy_destination(tex->id());
 }
@@ -3252,6 +3434,7 @@ void CommandList::copy_texture_to_footprint(com::CallContext& ctx, const GuestTe
         for (const auto& pending : aux.depth_twin.pending_out(tex->id(), sub_info.mip, 1u, origin_z, d)) {
             aux.depth_twin.note_copied_out(tex->id(), pending.mip, pending.layer);
             ++aux.depth_srv_sync_flushes;
+            aux.note_depth_modified();
         }
     }
     pinned_.push_back(com::Ref<com::ComObject>::share(buf));
@@ -3300,10 +3483,12 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
     Resource* src = as_resource(ctx.int_arg(3));
     const uint32_t src_sub_idx = static_cast<uint32_t>(ctx.int_arg(4));
     const uint32_t format = static_cast<uint32_t>(ctx.int_arg(5));
-    va_watch_resource("resolve source (ResolveSubresource)", src,
-                      "to resource id " + std::to_string(dst ? dst->id() : 0));
-    va_watch_resource("resolve destination (ResolveSubresource)", dst,
-                      "from resource id " + std::to_string(src ? src->id() : 0));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch_resource("resolve source (ResolveSubresource)", src,
+                          "to resource id " + std::to_string(dst ? dst->id() : 0));
+        va_watch_resource("resolve destination (ResolveSubresource)", dst,
+                          "from resource id " + std::to_string(src ? src->id() : 0));
+    }
     if (dst == nullptr || src == nullptr || dst->is_buffer() || src->is_buffer() || !dst->has_gpu_texture() ||
         !src->has_gpu_texture()) {
         note("ResolveSubresource: invalid source or destination texture");
@@ -3333,6 +3518,7 @@ void CommandList::ResolveSubresource(com::CallContext& ctx) {
     const bool depth_resolve = is_depth_dxgi_format(format) || is_depth_dxgi_format(dst->desc().Format);
     if (depth_resolve) {
         aux.depth_twin.note_depth_copied(dst->id(), dst_sub.mip, 1u, dst_sub.layer, 1u);
+        aux.note_depth_modified();
     }
     device_->note_texture_copy_destination(dst->id());
 
@@ -3478,11 +3664,14 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
     bridge_.refresh_memory_bind_groups(out);
     count_object_reuse(refresh_before, bridge_.stats());
     CommandListAux& aux = aux_of(this);
+    std::vector<uint8_t> bytes;
+    std::vector<uint8_t> wide;
+    std::vector<uint8_t> aligned;
     for (size_t idx = 0; idx < deferred_.size(); ++idx) {
         const DeferredWrite& w = deferred_[idx];
         const CommandListAux::DeferredMeta meta =
             idx < aux.deferred_meta.size() ? aux.deferred_meta[idx] : CommandListAux::DeferredMeta{};
-        std::vector<uint8_t> bytes(static_cast<size_t>(w.size));
+        bytes.resize(static_cast<size_t>(w.size));
         if (!com::read_guest(w.src, bytes.data(), bytes.size())) {
             device_->note_bad_argument("ExecuteCommandLists: copy source " + hex(w.src) + " no longer readable");
             continue;
@@ -3493,7 +3682,7 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
         }
         if (w.texture && w.widen_a8) {
             count_work(Work::TextureUploads);
-            std::vector<uint8_t> wide;
+            wide.clear();
             uint32_t pitch = 0;
             if (widen_a8_rows(bytes.data(), bytes.size(), w.tex.width, w.tex.height, w.tex.depth_or_layers,
                               w.tex.bytes_per_row, uint64_t{w.tex.rows_per_image} * w.tex.bytes_per_row, &wide, &pitch)) {
@@ -3511,7 +3700,6 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
             uint64_t write_offset = w.dst_offset;
             const uint8_t* write_ptr = bytes.data();
             uint64_t write_size = w.size;
-            std::vector<uint8_t> aligned;
             if (meta.needs_rmw_align || (write_offset & 3u) != 0u || (write_size & 3u) != 0u) {
                 const uint64_t aligned_start = write_offset & ~uint64_t{3};
                 const uint64_t aligned_end = align_up_u64(write_offset + write_size, 4u);
@@ -3544,39 +3732,51 @@ void CommandList::append_submission(CommandEncoder& out, std::vector<d3d::StateD
     }
     // Rectangle-list expansions: the source vertices as they are now, three per rectangle, become
     // two triangles (v0 v1 v2, v2 v3 v0) with v3 = v0 + v2 - v1 per per-vertex attribute.
-    for (const RectExpansion& x : rect_expansions_) {
-        std::vector<uint8_t> in(static_cast<size_t>(uint64_t{x.rects} * 3 * x.stride));
-        if (!com::read_guest(x.src, in.data(), in.size())) {
-            device_->note_bad_argument("ExecuteCommandLists: rectangle-list vertices at " + hex(x.src) +
-                                       " no longer readable");
-            continue;
-        }
-        std::vector<uint8_t> out_bytes(static_cast<size_t>(uint64_t{x.rects} * 6 * x.stride));
-        for (uint32_t r = 0; r < x.rects; ++r) {
-            const uint8_t* v0 = in.data() + size_t{r} * 3 * x.stride;
-            const uint8_t* v1 = v0 + x.stride;
-            const uint8_t* v2 = v1 + x.stride;
-            uint8_t* o = out_bytes.data() + size_t{r} * 6 * x.stride;
-            std::vector<uint8_t> v3(v0, v0 + x.stride);
-            for (const auto& [offset, fmt] : x.elements) {
-                RectFormat rf{};
-                rect_format(fmt, &rf);
-                const uint32_t cb = rect_comp_bytes(rf.comp);
-                for (uint32_t c = 0; c < rf.count; ++c) {
-                    const uint32_t at = offset + c * cb;
-                    rect_corner_component(rf.comp, v0 + at, v1 + at, v2 + at, v3.data() + at);
+    if (!rect_expansions_.empty()) {
+        std::vector<uint8_t> in;
+        std::vector<uint8_t> out_bytes;
+        std::vector<uint8_t> v3_heap;
+        uint8_t v3_stack[256];
+        for (const RectExpansion& x : rect_expansions_) {
+            in.resize(static_cast<size_t>(uint64_t{x.rects} * 3 * x.stride));
+            if (!com::read_guest(x.src, in.data(), in.size())) {
+                device_->note_bad_argument("ExecuteCommandLists: rectangle-list vertices at " + hex(x.src) +
+                                           " no longer readable");
+                continue;
+            }
+            out_bytes.resize(static_cast<size_t>(uint64_t{x.rects} * 6 * x.stride));
+            uint8_t* v3_ptr = v3_stack;
+            if (x.stride > sizeof(v3_stack)) {
+                v3_heap.resize(x.stride);
+                v3_ptr = v3_heap.data();
+            }
+            for (uint32_t r = 0; r < x.rects; ++r) {
+                const uint8_t* v0 = in.data() + size_t{r} * 3 * x.stride;
+                const uint8_t* v1 = v0 + x.stride;
+                const uint8_t* v2 = v1 + x.stride;
+                uint8_t* o = out_bytes.data() + size_t{r} * 6 * x.stride;
+                std::memcpy(v3_ptr, v0, x.stride);
+                for (const auto& [offset, fmt] : x.elements) {
+                    RectFormat rf{};
+                    rect_format(fmt, &rf);
+                    const uint32_t cb = rect_comp_bytes(rf.comp);
+                    for (uint32_t c = 0; c < rf.count; ++c) {
+                        const uint32_t at = offset + c * cb;
+                        rect_corner_component(rf.comp, v0 + at, v1 + at, v2 + at, v3_ptr + at);
+                    }
+                }
+                for (const uint8_t* v : {v0, v1, v2, v2, static_cast<const uint8_t*>(v3_ptr), v0}) {
+                    std::memcpy(o, v, x.stride);
+                    o += x.stride;
                 }
             }
-            for (const uint8_t* v : {v0, v1, v2, v2, static_cast<const uint8_t*>(v3.data()), v0}) {
-                std::memcpy(o, v, x.stride);
-                o += x.stride;
+            for (uint64_t off = 0; off < out_bytes.size(); off += kMaxWriteChunk) {
+                const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, out_bytes.size() - off);
+                out.write_buffer(x.buffer_id, static_cast<uint32_t>(off), out_bytes.data() + off,
+                                 static_cast<uint32_t>(n));
             }
+            device_->note_upload(out_bytes.size());
         }
-        for (uint64_t off = 0; off < out_bytes.size(); off += kMaxWriteChunk) {
-            const uint64_t n = std::min<uint64_t>(kMaxWriteChunk, out_bytes.size() - off);
-            out.write_buffer(x.buffer_id, static_cast<uint32_t>(off), out_bytes.data() + off, static_cast<uint32_t>(n));
-        }
-        device_->note_upload(out_bytes.size());
     }
     device_->resource_states().execute(bridge_.resource_states(), state_diagnostics);
 }
@@ -3591,43 +3791,57 @@ void CommandList::IASetPrimitiveTopology(uint32_t topology) {
 }
 
 void CommandList::RSSetViewports(uint32_t count, uint64_t viewports) {
-    std::vector<pso::D3D12Viewport> v;
     static_assert(sizeof(pso::D3D12Viewport) == sizeof(GuestViewport));
     if (!usable()) {
         return;
     }
-    if (count > kMaxViewports || !read_n(viewports, count, &v)) {
+    pso::D3D12Viewport v[kMaxViewports];
+    if (count > kMaxViewports || !read_n_into(viewports, count, v)) {
         note("RSSetViewports: unreadable viewports");
         return;
     }
     CommandListAux& aux = aux_of(this);
-    aux.raw_viewports = v;
-    aux.clamped_viewports.resize(count);
-    const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
-    for (uint32_t i = 0; i < count; ++i) {
-        aux.clamped_viewports[i] = clamp_viewport_webgpu(v[i], aux.rt_width, aux.rt_height, max_dim);
+    if (aux.viewports_set && aux.viewport_count == count &&
+        (count == 0 || std::memcmp(aux.raw_viewports.data(), v, count * sizeof(pso::D3D12Viewport)) == 0)) {
+        return;
     }
-    bridge_.RSSetViewports(count, aux.clamped_viewports.empty() ? nullptr : aux.clamped_viewports.data());
+    aux.viewport_count = count;
+    aux.viewports_set = true;
+    if (count != 0) {
+        std::memcpy(aux.raw_viewports.data(), v, count * sizeof(pso::D3D12Viewport));
+        const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
+        for (uint32_t i = 0; i < count; ++i) {
+            aux.clamped_viewports[i] = clamp_viewport_webgpu(v[i], aux.rt_width, aux.rt_height, max_dim);
+        }
+    }
+    bridge_.RSSetViewports(count, count != 0 ? aux.clamped_viewports.data() : nullptr);
 }
 
 void CommandList::RSSetScissorRects(uint32_t count, uint64_t rects) {
-    std::vector<pso::D3D12Rect> r;
     static_assert(sizeof(pso::D3D12Rect) == sizeof(GuestRect));
     if (!usable()) {
         return;
     }
-    if (count > kMaxViewports || !read_n(rects, count, &r)) {
+    pso::D3D12Rect r[kMaxViewports];
+    if (count > kMaxViewports || !read_n_into(rects, count, r)) {
         note("RSSetScissorRects: unreadable rects");
         return;
     }
     CommandListAux& aux = aux_of(this);
-    aux.raw_scissors = r;
-    aux.clamped_scissors.resize(count);
-    const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
-    for (uint32_t i = 0; i < count; ++i) {
-        aux.clamped_scissors[i] = clamp_scissor_webgpu(r[i], aux.rt_width, aux.rt_height, max_dim);
+    if (aux.scissors_set && aux.scissor_count == count &&
+        (count == 0 || std::memcmp(aux.raw_scissors.data(), r, count * sizeof(pso::D3D12Rect)) == 0)) {
+        return;
     }
-    bridge_.RSSetScissorRects(count, aux.clamped_scissors.empty() ? nullptr : aux.clamped_scissors.data());
+    aux.scissor_count = count;
+    aux.scissors_set = true;
+    if (count != 0) {
+        std::memcpy(aux.raw_scissors.data(), r, count * sizeof(pso::D3D12Rect));
+        const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
+        for (uint32_t i = 0; i < count; ++i) {
+            aux.clamped_scissors[i] = clamp_scissor_webgpu(r[i], aux.rt_width, aux.rt_height, max_dim);
+        }
+    }
+    bridge_.RSSetScissorRects(count, count != 0 ? aux.clamped_scissors.data() : nullptr);
 }
 
 void CommandList::OMSetBlendFactor(uint64_t factor) {
@@ -3643,16 +3857,26 @@ void CommandList::OMSetBlendFactor(uint64_t factor) {
         c = std::isfinite(c) ? normalize_zero(c) : 0.0f;
     }
     CommandListAux& aux = aux_of(this);
+    if (aux.blend_factor_set && std::memcmp(aux.blend_factor, f, sizeof(f)) == 0) {
+        return;
+    }
     std::memcpy(aux.blend_factor, f, sizeof(f));
+    aux.blend_factor_set = true;
     bridge_.OMSetBlendFactor(f);
 }
 
 void CommandList::OMSetStencilRef(uint32_t ref) {
-    if (usable()) {
-        const uint32_t masked = ref & 0xFFu;
-        aux_of(this).stencil_ref = masked;
-        bridge_.OMSetStencilRef(masked);
+    if (!usable()) {
+        return;
     }
+    const uint32_t masked = ref & 0xFFu;
+    CommandListAux& aux = aux_of(this);
+    if (aux.stencil_ref_set && aux.stencil_ref == masked) {
+        return;
+    }
+    aux.stencil_ref = masked;
+    aux.stencil_ref_set = true;
+    bridge_.OMSetStencilRef(masked);
 }
 
 void CommandList::WriteValue32(uint64_t address, uint32_t value, uint32_t a3, uint32_t a4) {
@@ -3696,13 +3920,6 @@ void CommandList::apply_immediate_writes() {
 }
 
 namespace {
-// D3D12_BARRIER_GROUP {D3D12_BARRIER_TYPE Type; UINT32 NumBarriers; const void* pBarriers}.
-struct GuestBarrierGroup {
-    uint32_t Type;
-    uint32_t NumBarriers;
-    uint64_t pBarriers;
-};
-static_assert(sizeof(GuestBarrierGroup) == 16);
 // Element sizes of the three barrier types (global, texture, buffer) and the offset of their
 // resource pointer (none for global barriers).
 constexpr uint32_t kBarrierBytes[3] = {16, 64, 40};
@@ -3715,15 +3932,26 @@ void CommandList::Barrier(uint32_t group_count, uint64_t groups) {
     if (!usable()) {
         return;
     }
-    std::vector<GuestBarrierGroup> g;
-    if (group_count > kMaxBarrierGroups || !read_n(groups, group_count, &g)) {
+    if (group_count > kMaxBarrierGroups) {
+        note("Barrier (Xbox slot 146): unreadable barrier group array " + hex(groups));
+        return;
+    }
+    GuestBarrierGroup stack_groups[16];
+    GuestBarrierGroup* g_ptr = stack_groups;
+    if (group_count > std::size(stack_groups)) {
+        auto& scratch = aux_of(this).enhanced_barrier_scratch;
+        scratch.resize(group_count);
+        g_ptr = scratch.data();
+    }
+    if (!read_n_into(groups, group_count, g_ptr)) {
         note("Barrier (Xbox slot 146): unreadable barrier group array " + hex(groups));
         return;
     }
     // Enhanced barriers order GPU work and change layouts; WebGPU orders its own work and has no
     // layouts, so nothing is recorded. The groups are still checked: the resources they name must
     // be resources of this device.
-    for (const GuestBarrierGroup& group : g) {
+    for (uint32_t gi = 0; gi < group_count; ++gi) {
+        const GuestBarrierGroup& group = g_ptr[gi];
         if (group.Type > 2 || group.NumBarriers > kMaxBarriersPerGroup ||
             (group.NumBarriers != 0 && group.pBarriers == 0)) {
             note("Barrier (Xbox slot 146): invalid barrier group (type " + std::to_string(group.Type) + ", " +
@@ -3749,18 +3977,32 @@ void CommandList::ResourceBarrier(uint32_t count, uint64_t barriers) {
     if (!usable()) {
         return;
     }
-    std::vector<GuestResourceBarrier> g;
-    if (count > kMaxBarriers || !read_n(barriers, count, &g)) {
+    if (count > kMaxBarriers) {
         note("ResourceBarrier: unreadable barrier array");
         return;
     }
-    std::vector<d3d::ResourceBarrier> b;
-    b.reserve(count);
+    GuestResourceBarrier stack_g[32];
+    d3d::ResourceBarrier stack_b[32];
+    GuestResourceBarrier* g_ptr = stack_g;
+    d3d::ResourceBarrier* b_ptr = stack_b;
+    if (count > std::size(stack_g)) {
+        CommandListAux& aux = aux_of(this);
+        aux.barrier_guest_scratch.resize(count);
+        aux.barrier_host_scratch.resize(count);
+        g_ptr = aux.barrier_guest_scratch.data();
+        b_ptr = aux.barrier_host_scratch.data();
+    }
+    if (!read_n_into(barriers, count, g_ptr)) {
+        note("ResourceBarrier: unreadable barrier array");
+        return;
+    }
     auto id_of = [&](uint64_t va) -> uint32_t {
         Resource* r = as_resource(va);
         return r != nullptr ? r->id() : 0u;
     };
-    for (const GuestResourceBarrier& x : g) {
+    uint32_t b_count = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const GuestResourceBarrier& x = g_ptr[i];
         d3d::ResourceBarrier r;
         r.type = static_cast<d3d::ResourceBarrierType>(x.Type);
         r.flags = x.Flags;
@@ -3786,31 +4028,34 @@ void CommandList::ResourceBarrier(uint32_t count, uint64_t barriers) {
             note("ResourceBarrier: invalid type " + std::to_string(x.Type));
             continue;
         }
-        b.push_back(r);
+        b_ptr[b_count++] = r;
     }
-    bridge_.ResourceBarrier(static_cast<uint32_t>(b.size()), b.data());
+    bridge_.ResourceBarrier(b_count, b_count != 0 ? b_ptr : nullptr);
 }
 
 void CommandList::SetDescriptorHeaps(uint32_t count, uint64_t heaps) {
     if (!usable()) {
         return;
     }
-    std::vector<uint64_t> ptrs;
-    if (count > 2 || !read_n(heaps, count, &ptrs)) {
+    uint64_t ptrs[2] = {};
+    if (count > 2 || !read_n_into(heaps, count, ptrs)) {
         note("SetDescriptorHeaps: unreadable heap array or more than 2 heaps");
         return;
     }
-    std::vector<d3d::DescriptorHeap*> list;
-    for (uint64_t p : ptrs) {
-        auto arg = InterfaceArg<IDescriptorHeapHost>::resolve(p);
+    d3d::DescriptorHeap* list[2] = {};
+    for (uint32_t i = 0; i < count; ++i) {
+        auto arg = InterfaceArg<IDescriptorHeapHost>::resolve(ptrs[i]);
         if (!arg) {
-            note("SetDescriptorHeaps: invalid heap " + hex(p));
+            note("SetDescriptorHeaps: invalid heap " + hex(ptrs[i]));
             return;
         }
         pinned_.push_back(com::Ref<com::ComObject>::share(arg.object()));
-        list.push_back(static_cast<DescriptorHeap*>(arg.get())->heap());
+        list[i] = static_cast<DescriptorHeap*>(arg.get())->heap();
     }
-    const d3d::Status s = bridge_.SetDescriptorHeaps(static_cast<uint32_t>(list.size()), list.data());
+    CommandListAux& aux = aux_of(this);
+    aux.graphics_srv_sync.invalidate();
+    aux.compute_srv_sync.invalidate();
+    const d3d::Status s = bridge_.SetDescriptorHeaps(count, count != 0 ? list : nullptr);
     if (s != d3d::Status::Ok) {
         note(std::string("SetDescriptorHeaps: ") + d3d::status_name(s));
     }
@@ -3885,57 +4130,81 @@ void CommandList::SetGraphicsRoot32BitConstant(uint32_t index, uint32_t value, u
 }
 
 void CommandList::SetComputeRoot32BitConstants(uint32_t index, uint32_t count, uint64_t values, uint32_t offset) {
-    std::vector<uint32_t> v;
-    if (count > d3d::kMaxRootSignatureDwords || !read_n(values, count, &v)) {
+    if (!usable()) {
+        return;
+    }
+    uint32_t v[d3d::kMaxRootSignatureDwords];
+    if (count > d3d::kMaxRootSignatureDwords || !read_n_into(values, count, v)) {
         note("SetComputeRoot32BitConstants: unreadable values");
         return;
     }
-    PG6_ROOT_CALL(bridge_.SetComputeRoot32BitConstants(index, count, v.data(), offset), "SetComputeRoot32BitConstants");
+    const d3d::Status s = bridge_.SetComputeRoot32BitConstants(index, count, count != 0 ? v : nullptr, offset);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetComputeRoot32BitConstants: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetGraphicsRoot32BitConstants(uint32_t index, uint32_t count, uint64_t values, uint32_t offset) {
-    std::vector<uint32_t> v;
-    if (count > d3d::kMaxRootSignatureDwords || !read_n(values, count, &v)) {
+    if (!usable()) {
+        return;
+    }
+    uint32_t v[d3d::kMaxRootSignatureDwords];
+    if (count > d3d::kMaxRootSignatureDwords || !read_n_into(values, count, v)) {
         note("SetGraphicsRoot32BitConstants: unreadable values");
         return;
     }
     record_root_arg(index, 2, 0, offset + count);
-    PG6_ROOT_CALL(bridge_.SetGraphicsRoot32BitConstants(index, count, v.data(), offset), "SetGraphicsRoot32BitConstants");
+    const d3d::Status s = bridge_.SetGraphicsRoot32BitConstants(index, count, count != 0 ? v : nullptr, offset);
+    if (s != d3d::Status::Ok) {
+        note(std::string("SetGraphicsRoot32BitConstants: ") + d3d::status_name(s));
+    }
 }
 
 void CommandList::SetComputeRootConstantBufferView(uint32_t index, uint64_t va) {
-    va_watch::touch("root CBV (compute)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root CBV (compute)", va, 1, "root parameter " + std::to_string(index));
+    }
     PG6_ROOT_CALL(bridge_.SetComputeRootConstantBufferView(index, va), "SetComputeRootConstantBufferView");
 }
 
 void CommandList::SetGraphicsRootConstantBufferView(uint32_t index, uint64_t va) {
-    va_watch::touch("root CBV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root CBV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    }
     record_root_arg(index, 3, va, 0);
     PG6_ROOT_CALL(bridge_.SetGraphicsRootConstantBufferView(index, va), "SetGraphicsRootConstantBufferView");
 }
 
 void CommandList::SetComputeRootShaderResourceView(uint32_t index, uint64_t va) {
-    va_watch::touch("root SRV (compute)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root SRV (compute)", va, 1, "root parameter " + std::to_string(index));
+    }
     if (usable()) {
         note("SetComputeRootShaderResourceView: compute root SRVs are not supported by the state bridge (ignored)");
     }
 }
 
 void CommandList::SetGraphicsRootShaderResourceView(uint32_t index, uint64_t va) {
-    va_watch::touch("root SRV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root SRV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    }
     record_root_arg(index, 4, va, 0);
     PG6_ROOT_CALL(bridge_.SetGraphicsRootShaderResourceView(index, va), "SetGraphicsRootShaderResourceView");
 }
 
 void CommandList::SetComputeRootUnorderedAccessView(uint32_t index, uint64_t va) {
-    va_watch::touch("root UAV (compute)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root UAV (compute)", va, 1, "root parameter " + std::to_string(index));
+    }
     if (usable()) {
         note("SetComputeRootUnorderedAccessView: compute root UAVs are not supported by the state bridge (ignored)");
     }
 }
 
 void CommandList::SetGraphicsRootUnorderedAccessView(uint32_t index, uint64_t va) {
-    va_watch::touch("root UAV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    if (va_watch::active()) [[unlikely]] {
+        va_watch::touch("root UAV (graphics)", va, 1, "root parameter " + std::to_string(index));
+    }
     record_root_arg(index, 5, va, 0);
     PG6_ROOT_CALL(bridge_.SetGraphicsRootUnorderedAccessView(index, va), "SetGraphicsRootUnorderedAccessView");
 }
@@ -4000,13 +4269,14 @@ void CommandList::IASetVertexBuffers(uint32_t start, uint32_t count, uint64_t vi
         bridge_.IASetVertexBuffers(start, count, nullptr);
         return;
     }
-    std::vector<GuestVertexBufferView> g;
-    if (!read_n(views, count, &g)) {
+    GuestVertexBufferView g[pso::kD3D12IaVertexInputSlotCount];
+    if (!read_n_into(views, count, g)) {
         note("IASetVertexBuffers: unreadable views");
         return;
     }
-    std::vector<d3d12_xs::D3D12VertexBufferView> v(count);
+    d3d12_xs::D3D12VertexBufferView v[pso::kD3D12IaVertexInputSlotCount];
     for (uint32_t i = 0; i < count; ++i) {
+        v[i] = d3d12_xs::D3D12VertexBufferView{};
         vertex_buffers_[start + i] = VertexBufferRecord{g[i].BufferLocation, g[i].SizeInBytes, g[i].StrideInBytes};
         d3d::GpuVaResolution res;
         if (g[i].BufferLocation != 0 && device_->state_bridge().resolve_gpu_va(g[i].BufferLocation, &res)) {
@@ -4028,7 +4298,7 @@ void CommandList::IASetVertexBuffers(uint32_t start, uint32_t count, uint64_t vi
         v[i].stride_in_bytes = g[i].StrideInBytes;
         bridge_vb_views_[start + i] = v[i];
     }
-    bridge_.IASetVertexBuffers(start, count, v.data());
+    bridge_.IASetVertexBuffers(start, count, count != 0 ? v : nullptr);
 }
 
 void CommandList::SOSetTargets(uint32_t, uint32_t count, uint64_t) {
@@ -4047,8 +4317,9 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
         note("OMSetRenderTargets: more than 8 render targets");
         return;
     }
-    std::vector<d3d::CpuDescriptorHandle> handles;
-    if (!read_n(rtvs, count == 0 ? 0u : (single_range ? 1u : count), &handles)) {
+    const uint32_t read_count = count == 0 ? 0u : (single_range ? 1u : count);
+    d3d::CpuDescriptorHandle handles[8] = {};
+    if (!read_n_into(rtvs, read_count, handles)) {
         note("OMSetRenderTargets: unreadable render target handles");
         return;
     }
@@ -4058,15 +4329,16 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
         return;
     }
     rtv_handles_.clear();
+    const uint64_t rtv_inc = d3d::descriptor_handle_increment_size(d3d::DescriptorHeapType::Rtv);
     for (uint32_t i = 0; i < count; ++i) {
-        rtv_handles_.push_back(single_range ? handles[0].ptr + uint64_t{i} * d3d::descriptor_handle_increment_size(
-                                                                    d3d::DescriptorHeapType::Rtv)
-                                            : handles[i].ptr);
+        rtv_handles_.push_back(single_range ? handles[0].ptr + uint64_t{i} * rtv_inc : handles[i].ptr);
     }
     dsv_handle_ = dsv != 0 ? depth.ptr : 0;
 
     // Update bound RT/DSV extents and active DSV metadata for viewport/scissor clamping and depth-twin sync.
     CommandListAux& aux = aux_of(this);
+    const uint32_t prev_rt_w = aux.rt_width;
+    const uint32_t prev_rt_h = aux.rt_height;
     uint32_t min_w = UINT32_MAX;
     uint32_t min_h = UINT32_MAX;
     auto accumulate_handle = [&](uint64_t cpu_handle) -> const d3d::ViewDescriptor* {
@@ -4105,25 +4377,25 @@ void CommandList::OMSetRenderTargets(uint32_t count, uint64_t rtvs, bool single_
     aux.rt_width = (min_w != UINT32_MAX) ? min_w : 0u;
     aux.rt_height = (min_h != UINT32_MAX) ? min_h : 0u;
 
-    bridge_.OMSetRenderTargets(count, handles.empty() ? nullptr : handles.data(), single_range,
+    bridge_.OMSetRenderTargets(count, read_count != 0 ? handles : nullptr, single_range,
                                dsv != 0 ? &depth : nullptr);
 
-    // Re-clamp any viewports/scissors set prior to OMSetRenderTargets against the new RT extents.
-    const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
-    if (!aux.raw_viewports.empty()) {
-        aux.clamped_viewports.resize(aux.raw_viewports.size());
-        for (size_t i = 0; i < aux.raw_viewports.size(); ++i) {
-            aux.clamped_viewports[i] =
-                clamp_viewport_webgpu(aux.raw_viewports[i], aux.rt_width, aux.rt_height, max_dim);
+    // Re-clamp any viewports/scissors set prior to OMSetRenderTargets when RT extents changed.
+    if (aux.rt_width != prev_rt_w || aux.rt_height != prev_rt_h) {
+        const uint32_t max_dim = device_->state_bridge().options().max_texture_dimension_2d;
+        if (aux.viewport_count != 0) {
+            for (uint32_t i = 0; i < aux.viewport_count; ++i) {
+                aux.clamped_viewports[i] =
+                    clamp_viewport_webgpu(aux.raw_viewports[i], aux.rt_width, aux.rt_height, max_dim);
+            }
+            bridge_.RSSetViewports(aux.viewport_count, aux.clamped_viewports.data());
         }
-        bridge_.RSSetViewports(static_cast<uint32_t>(aux.clamped_viewports.size()), aux.clamped_viewports.data());
-    }
-    if (!aux.raw_scissors.empty()) {
-        aux.clamped_scissors.resize(aux.raw_scissors.size());
-        for (size_t i = 0; i < aux.raw_scissors.size(); ++i) {
-            aux.clamped_scissors[i] = clamp_scissor_webgpu(aux.raw_scissors[i], aux.rt_width, aux.rt_height, max_dim);
+        if (aux.scissor_count != 0) {
+            for (uint32_t i = 0; i < aux.scissor_count; ++i) {
+                aux.clamped_scissors[i] = clamp_scissor_webgpu(aux.raw_scissors[i], aux.rt_width, aux.rt_height, max_dim);
+            }
+            bridge_.RSSetScissorRects(aux.scissor_count, aux.clamped_scissors.data());
         }
-        bridge_.RSSetScissorRects(static_cast<uint32_t>(aux.clamped_scissors.size()), aux.clamped_scissors.data());
     }
 }
 
@@ -4132,8 +4404,8 @@ void CommandList::ClearDepthStencilView(uint64_t dsv, uint32_t flags, float dept
     if (!usable()) {
         return;
     }
-    std::vector<pso::D3D12Rect> r;
-    if (rect_count > kMaxRects || !read_n(rects, rect_count, &r)) {
+    pso::D3D12Rect r[kMaxRects];
+    if (rect_count > kMaxRects || !read_n_into(rects, rect_count, r)) {
         note("ClearDepthStencilView: unreadable rects");
         return;
     }
@@ -4160,29 +4432,31 @@ void CommandList::ClearDepthStencilView(uint64_t dsv, uint32_t flags, float dept
         }
     }
 
-    std::vector<pso::D3D12Rect> clamped_rects;
+    pso::D3D12Rect clamped_rects[kMaxRects];
+    uint32_t clamped_count = 0;
     if (rect_count > 0) {
-        clamped_rects.reserve(rect_count);
-        for (const pso::D3D12Rect& rect : r) {
-            const pso::D3D12Rect c = clamp_scissor_webgpu(rect, mip_w, mip_h, mip_w > mip_h ? mip_w : mip_h);
+        const uint32_t max_extent = mip_w > mip_h ? mip_w : mip_h;
+        for (uint32_t i = 0; i < rect_count; ++i) {
+            const pso::D3D12Rect c = clamp_scissor_webgpu(r[i], mip_w, mip_h, max_extent);
             if (c.right > c.left && c.bottom > c.top) {
-                clamped_rects.push_back(c);
+                clamped_rects[clamped_count++] = c;
             }
         }
-        if (clamped_rects.empty()) {
+        if (clamped_count == 0) {
             return;  // all clear rects fell outside the DSV extents
         }
     }
 
     if ((flags & bridge::DepthTwinTracker::kClearFlagDepth) != 0u && dv != nullptr && dv->resource_id != 0) {
         const uint32_t layers = dv->array_size != 0 ? dv->array_size : 1u;
-        aux_of(this).depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
-                                                   layers, /*full_subresource=*/rect_count == 0u);
+        CommandListAux& aux = aux_of(this);
+        aux.depth_twin.note_depth_cleared(dv->resource_id, flags, dv->first_mip, 1u, dv->first_array_slice,
+                                          layers, /*full_subresource=*/rect_count == 0u);
+        aux.note_depth_modified();
     }
 
     bridge_.ClearDepthStencilView(d3d::CpuDescriptorHandle{dsv}, flags, clean_depth, stencil,
-                                  static_cast<uint32_t>(clamped_rects.size()),
-                                  clamped_rects.empty() ? nullptr : clamped_rects.data());
+                                  clamped_count, clamped_count != 0 ? clamped_rects : nullptr);
 }
 
 void CommandList::ClearRenderTargetView(uint64_t rtv, uint64_t color, uint32_t rect_count, uint64_t rects) {
@@ -4190,12 +4464,13 @@ void CommandList::ClearRenderTargetView(uint64_t rtv, uint64_t color, uint32_t r
         return;
     }
     float c[4] = {};
-    std::vector<pso::D3D12Rect> r;
-    if (color == 0 || !com::read_guest(color, c, sizeof(c)) || rect_count > kMaxRects || !read_n(rects, rect_count, &r)) {
+    pso::D3D12Rect r[kMaxRects];
+    if (color == 0 || !com::read_guest(color, c, sizeof(c)) || rect_count > kMaxRects ||
+        !read_n_into(rects, rect_count, r)) {
         note("ClearRenderTargetView: unreadable color or rects");
         return;
     }
-    bridge_.ClearRenderTargetView(d3d::CpuDescriptorHandle{rtv}, c, rect_count, r.empty() ? nullptr : r.data());
+    bridge_.ClearRenderTargetView(d3d::CpuDescriptorHandle{rtv}, c, rect_count, rect_count != 0 ? r : nullptr);
 }
 
 // ---------------------------------------------------------------------------------------------

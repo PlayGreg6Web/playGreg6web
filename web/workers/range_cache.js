@@ -4,6 +4,7 @@
 // concurrent in-flight deduplication, coalesced adjacent range merging, adaptive
 // sequential read-ahead prefetching, and bootset.json prefetching.
 // Compatible with classic Web Workers (importScripts) and Node CommonJS/ESM tests.
+(function initPlayGta6RangeCache(globalScope) {
 
 const DEFAULT_CHUNK_SIZE = 256 * 1024; // 256 KiB
 const DEFAULT_MAX_BYTES = 64 * 1024 * 1024; // 64 MiB
@@ -28,6 +29,10 @@ const MAX_NORMALIZED_PATH_CACHE = 2048;
 const SLRU_MIN_CHUNKS = 8;
 const SHARED_TEXT_ENCODER = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
 const EMPTY_UINT8 = new Uint8Array(0);
+const HEX_LUT = new Array(256);
+for (let i = 0; i < 256; i += 1) {
+  HEX_LUT[i] = i < 16 ? `0${i.toString(16)}` : i.toString(16);
+}
 
 function isQuotaExceededError(err) {
   return Boolean(
@@ -58,27 +63,52 @@ function normalizeRelPath(relPath) {
   if (typeof relPath !== 'string' || relPath.length === 0) {
     throw new Error('RangeCache path must be a non-empty string');
   }
-  if (relPath.includes('\\') || relPath.includes('\0')) {
+  const len = relPath.length;
+  let start = 0;
+  while (start < len && relPath.charCodeAt(start) === 0x2f) {
+    start += 1;
+  }
+  if (start >= len) {
     throw new Error(`Invalid RangeCache path: ${relPath}`);
   }
-  const stripped = relPath.replace(/^\/+/, '');
-  if (!stripped) {
-    throw new Error(`Invalid RangeCache path: ${relPath}`);
-  }
-  const parts = stripped.split('/');
-  for (const part of parts) {
-    if (!part || part === '.' || part === '..') {
-      throw new Error(`Invalid RangeCache path segment in: ${relPath}`);
+  let segStart = start;
+  for (let i = start; i < len; i += 1) {
+    const c = relPath.charCodeAt(i);
+    if (c === 0x5c || c === 0) {
+      throw new Error(`Invalid RangeCache path: ${relPath}`);
+    }
+    if (c === 0x2f) {
+      const segLen = i - segStart;
+      if (
+        segLen === 0 ||
+        (segLen === 1 && relPath.charCodeAt(segStart) === 0x2e) ||
+        (segLen === 2 &&
+          relPath.charCodeAt(segStart) === 0x2e &&
+          relPath.charCodeAt(segStart + 1) === 0x2e)
+      ) {
+        throw new Error(`Invalid RangeCache path segment in: ${relPath}`);
+      }
+      segStart = i + 1;
     }
   }
-  return stripped;
+  const tailLen = len - segStart;
+  if (
+    tailLen === 0 ||
+    (tailLen === 1 && relPath.charCodeAt(segStart) === 0x2e) ||
+    (tailLen === 2 &&
+      relPath.charCodeAt(segStart) === 0x2e &&
+      relPath.charCodeAt(segStart + 1) === 0x2e)
+  ) {
+    throw new Error(`Invalid RangeCache path segment in: ${relPath}`);
+  }
+  return start === 0 ? relPath : relPath.slice(start);
 }
 
 function utf8ToHex(str) {
   const bytes = SHARED_TEXT_ENCODER ? SHARED_TEXT_ENCODER.encode(str) : new TextEncoder().encode(str);
   let hex = '';
   for (let i = 0; i < bytes.length; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, '0');
+    hex += HEX_LUT[bytes[i]];
   }
   return hex;
 }
@@ -627,8 +657,18 @@ class RangeCache {
     this._relPathCache = new Map();
     this._normalizedPathCache = new Map();
     this._normalizedPathCacheBase = this.dataBase;
+    this._opfsPathTokenCache = new Map();
     this._readIntoKeys = [];
     this._readIntoChunks = [];
+    this._seqDetectionScratch = {
+      isSequential: false,
+      isRandomSeek: false,
+      streak: 0,
+      gapBytes: 0,
+      stride: 0,
+      readAheadBytes: 0,
+      adaptiveWindowBytes: 0,
+    };
     this._seqDetectOpts = {
       chunkSize: this.chunkSize,
       maxGapBytes: this.sequentialMaxGapBytes,
@@ -1084,6 +1124,35 @@ class RangeCache {
     });
   }
 
+  _getOpfsPathToken(relPath) {
+    let token = this._opfsPathTokenCache.get(relPath);
+    if (token !== undefined) {
+      return token;
+    }
+    const encoded = utf8ToHex(relPath);
+    token = encoded.length <= 128 ? encoded : `${encoded.slice(0, 64)}_${fnv1a64Hex(relPath)}`;
+    if (this._opfsPathTokenCache.size >= MAX_NORMALIZED_PATH_CACHE) {
+      const oldest = this._opfsPathTokenCache.keys().next().value;
+      if (oldest !== undefined) {
+        this._opfsPathTokenCache.delete(oldest);
+      }
+    }
+    this._opfsPathTokenCache.set(relPath, token);
+    return token;
+  }
+
+  _opfsChunkPrefix(relPath, chunkIndex) {
+    return `c_${this.chunkSize}_${chunkIndex}_${this._getOpfsPathToken(relPath)}`;
+  }
+
+  _opfsChunkName(relPath, chunkIndex, fp = null) {
+    const prefix = this._opfsChunkPrefix(relPath, chunkIndex);
+    if (fp) {
+      return `${prefix}_fp_${fp}.bin`;
+    }
+    return `${prefix}.bin`;
+  }
+
   _chunkKey(relPath, chunkIndex) {
     const pathKeys = this._pathChunkKeys.get(relPath);
     if (pathKeys !== undefined) {
@@ -1484,7 +1553,7 @@ class RangeCache {
 
   async _invalidateStaleOpfsChunkEntries(relPath, chunkIndex, activeFileName) {
     if (!this.opfsDir) return 0;
-    const prefix = opfsChunkFilePrefix(relPath, chunkIndex, this.chunkSize);
+    const prefix = this._opfsChunkPrefix(relPath, chunkIndex);
     const legacyName = `${prefix}.bin`;
     const fpPrefix = `${prefix}_fp_`;
     const isStaleMatch = (name) =>
@@ -1571,12 +1640,12 @@ class RangeCache {
     const fp = this._resolveEffectiveFingerprint(relPath, fileFingerprint);
     if (this.opfsCache && typeof this.opfsCache.delete === 'function') {
       try {
-        await this.opfsCache.delete(opfsChunkFileName(relPath, chunkIndex, this.chunkSize));
+        await this.opfsCache.delete(this._opfsChunkName(relPath, chunkIndex));
       } catch {
         // Ignore backing store delete errors.
       }
     }
-    const fileName = opfsChunkFileName(relPath, chunkIndex, this.chunkSize, fp);
+    const fileName = this._opfsChunkName(relPath, chunkIndex, fp);
     this._opfsEntries.delete(fileName);
     this._keyToOpfsFile.delete(key);
     await this._deleteOpfsFile(fileName);
@@ -1660,7 +1729,7 @@ class RangeCache {
     const fp = this._resolveEffectiveFingerprint(relPath, fileFingerprint);
 
     if (this.opfsCache && typeof this.opfsCache.getEntry === 'function') {
-      const baseKey = opfsChunkFileName(relPath, chunkIndex, this.chunkSize);
+      const baseKey = this._opfsChunkName(relPath, chunkIndex);
       try {
         const entry = await this.opfsCache.getEntry(baseKey, fp ? { fileFingerprint: fp } : {});
         if (!entry || entry.supported === false) {
@@ -1679,7 +1748,7 @@ class RangeCache {
       }
     }
 
-    const fileName = opfsChunkFileName(relPath, chunkIndex, this.chunkSize, fp);
+    const fileName = this._opfsChunkName(relPath, chunkIndex, fp);
     if (typeof this.opfsDir.getFileHandle === 'function') {
       const knownFiles = this._supportsOpfsDirIndex(this.opfsDir)
         ? await this._ensureOpfsDirIndex(this.opfsDir)
@@ -1865,7 +1934,7 @@ class RangeCache {
     const fp = this._resolveEffectiveFingerprint(relPath, fileFingerprint);
 
     if (this.opfsCache && typeof this.opfsCache.put === 'function') {
-      const baseKey = opfsChunkFileName(relPath, chunkIndex, this.chunkSize);
+      const baseKey = this._opfsChunkName(relPath, chunkIndex);
       try {
         const res = await this.opfsCache.put(baseKey, bytes, fp ? { fileFingerprint: fp } : {});
         if (res && res.stored) {
@@ -1880,7 +1949,7 @@ class RangeCache {
       }
     }
 
-    const fileName = opfsChunkFileName(relPath, chunkIndex, this.chunkSize, fp);
+    const fileName = this._opfsChunkName(relPath, chunkIndex, fp);
 
     try {
       const wrote = await this._writeOpfsOnce(fileName, bytes);
@@ -2224,21 +2293,114 @@ class RangeCache {
   }
 
   _updateSequentialTracker(relPath, offset, length) {
-    const prevState = this._seqTrackers.get(relPath) || null;
-    const opts = this._seqDetectOpts;
-    opts.chunkSize = this.chunkSize;
-    opts.maxGapBytes = this.sequentialMaxGapBytes;
-    opts.minReadaheadBytes = this.enableReadAhead ? this.minReadaheadBytes : 0;
-    opts.maxReadaheadBytes = this.enableReadAhead ? this.maxReadaheadBytes : 0;
-    opts.streakThreshold = this.sequentialStreakThreshold;
-    const detection = detectSequentialRead(prevState, offset, length, opts);
+    const chunkSize = this.chunkSize;
+    const maxReadAheadBytes = this.enableReadAhead ? this.maxReadaheadBytes : 0;
+    const minReadaheadBytes =
+      maxReadAheadBytes > 0
+        ? Math.min(
+            maxReadAheadBytes,
+            this.minReadaheadBytes > 0 ? this.minReadaheadBytes : Math.max(chunkSize, length),
+          )
+        : 0;
+    const maxGapBytes = this.sequentialMaxGapBytes;
+    const maxOverlapBytes = Math.min(DEFAULT_COALESCE_MAX_GAP_BYTES, Math.floor(chunkSize / 2));
+    const streakThreshold = this.sequentialStreakThreshold;
 
-    if (relPath === this._seqTrackerMruKey && this._seqTrackers.has(relPath)) {
-      this._seqTrackers.set(relPath, detection.nextState);
-    } else {
-      if (this._seqTrackers.has(relPath)) {
+    const end = offset + length;
+    let isSequential = false;
+    let isRandomSeek = false;
+    let gapBytes = 0;
+    let stride = length;
+    let streak = 0;
+    let readAheadBytes = 0;
+    let adaptiveWindowBytes = minReadaheadBytes;
+
+    let tracker = this._seqTrackers.get(relPath);
+    if (tracker !== undefined) {
+      const prevOffset = tracker.lastOffset;
+      const prevEnd = tracker.lastEnd;
+      const prevStreak = tracker.streak;
+      const prevAdaptiveWindow =
+        maxReadAheadBytes > 0
+          ? Math.min(
+              maxReadAheadBytes,
+              Math.max(
+                minReadaheadBytes,
+                tracker.adaptiveWindowBytes > 0
+                  ? tracker.adaptiveWindowBytes
+                  : tracker.readAheadBytes > 0
+                    ? tracker.readAheadBytes
+                    : minReadaheadBytes,
+              ),
+            )
+          : 0;
+
+      if (offset === prevEnd) {
+        isSequential = true;
+        gapBytes = 0;
+        stride = offset - prevOffset;
+        streak = prevStreak + 1;
+      } else if (offset > prevEnd && offset - prevEnd <= maxGapBytes) {
+        isSequential = true;
+        gapBytes = offset - prevEnd;
+        stride = offset - prevOffset;
+        streak = prevStreak + 1;
+      } else if (
+        offset > prevOffset &&
+        offset < prevEnd &&
+        end > prevEnd &&
+        prevEnd - offset <= maxOverlapBytes
+      ) {
+        isSequential = true;
+        gapBytes = 0;
+        stride = offset - prevOffset;
+        streak = prevStreak + 1;
+      } else {
+        isSequential = false;
+        isRandomSeek = true;
+        gapBytes = 0;
+        stride = length;
+        streak = 0;
+      }
+
+      if (isRandomSeek) {
+        adaptiveWindowBytes =
+          maxReadAheadBytes > 0
+            ? Math.max(minReadaheadBytes, Math.floor(prevAdaptiveWindow * 0.5))
+            : 0;
+      } else if (isSequential && streak >= streakThreshold && maxReadAheadBytes > 0) {
+        const prevWindow = tracker.readAheadBytes > 0 ? tracker.readAheadBytes : 0;
+        if (prevWindow > 0) {
+          readAheadBytes = Math.min(
+            maxReadAheadBytes,
+            Math.max(minReadaheadBytes, prevWindow * 2),
+          );
+        } else {
+          const baseWindow = Math.min(maxReadAheadBytes, Math.max(minReadaheadBytes, prevAdaptiveWindow));
+          const stepsAboveThreshold = streak - streakThreshold;
+          const scaled = Math.floor(baseWindow * Math.pow(2, stepsAboveThreshold));
+          readAheadBytes = Math.min(maxReadAheadBytes, Math.max(baseWindow, scaled));
+        }
+        adaptiveWindowBytes = readAheadBytes;
+      } else {
+        adaptiveWindowBytes = prevAdaptiveWindow;
+      }
+
+      tracker.lastOffset = offset;
+      tracker.lastLength = length;
+      tracker.lastEnd = end;
+      tracker.stride = stride;
+      tracker.streak = streak;
+      tracker.readAheadBytes = readAheadBytes;
+      tracker.adaptiveWindowBytes = adaptiveWindowBytes;
+
+      if (relPath !== this._seqTrackerMruKey) {
         this._seqTrackers.delete(relPath);
-      } else if (this._seqTrackers.size >= MAX_TRACKED_SEQUENTIAL_KEYS) {
+        this._seqTrackers.set(relPath, tracker);
+        this._seqTrackerMruKey = relPath;
+      }
+    } else {
+      if (this._seqTrackers.size >= MAX_TRACKED_SEQUENTIAL_KEYS) {
         const oldest = this._seqTrackers.keys().next().value;
         if (oldest !== undefined) {
           this._seqTrackers.delete(oldest);
@@ -2247,26 +2409,43 @@ class RangeCache {
           }
         }
       }
-      this._seqTrackers.set(relPath, detection.nextState);
+      tracker = {
+        lastOffset: offset,
+        lastLength: length,
+        lastEnd: end,
+        stride,
+        streak,
+        readAheadBytes,
+        adaptiveWindowBytes,
+      };
+      this._seqTrackers.set(relPath, tracker);
       this._seqTrackerMruKey = relPath;
     }
 
-    if (detection.isSequential) {
+    if (isSequential) {
       this._stats.sequentialHits += 1;
-      if (detection.streak > this._stats.sequentialStreakPeak) {
-        this._stats.sequentialStreakPeak = detection.streak;
+      if (streak > this._stats.sequentialStreakPeak) {
+        this._stats.sequentialStreakPeak = streak;
       }
-    } else if (detection.isRandomSeek && length > 0) {
-      const firstChunk = Math.floor(offset / this.chunkSize);
-      const lastChunk = Math.floor((offset + length - 1) / this.chunkSize);
+    } else if (isRandomSeek && length > 0) {
+      const firstChunk = Math.floor(offset / chunkSize);
+      const lastChunk = Math.floor((offset + length - 1) / chunkSize);
       this._accountAbandonedReadaheadOnSeek(relPath, firstChunk, lastChunk);
     }
 
     if (this.enableReadAhead) {
-      this._stats.adaptiveReadaheadWindowBytes = detection.adaptiveWindowBytes;
+      this._stats.adaptiveReadaheadWindowBytes = adaptiveWindowBytes;
     }
 
-    return detection;
+    const out = this._seqDetectionScratch;
+    out.isSequential = isSequential;
+    out.isRandomSeek = isRandomSeek;
+    out.streak = streak;
+    out.gapBytes = gapBytes;
+    out.stride = stride;
+    out.readAheadBytes = readAheadBytes;
+    out.adaptiveWindowBytes = adaptiveWindowBytes;
+    return out;
   }
 
   getSequentialState(relPath) {
@@ -2966,35 +3145,7 @@ class RangeCache {
     }
   }
 
-  /**
-   * Zero-alloc synchronous L1 cache-hit fast path: copies cached bytes for [offset, offset + length)
-   * directly into caller-provided `targetBytes` without intermediate buffer/array allocations.
-   * Returns exact bytes written (>= 0) on full L1 memory hit, or -1 on cache miss (leaving
-   * `targetBytes` unmodified so the caller can fall back to async `read()`/`readInto()`).
-   */
-  readCachedRangeInto(url, offset, length, targetBytes, options = {}) {
-    const cleanPath = this._normalizePathOrUrl(url);
-    if (!Number.isInteger(offset) || offset < 0) {
-      throw new Error(`Invalid read offset: ${offset}`);
-    }
-    if (!Number.isInteger(length) || length < 0) {
-      throw new Error(`Invalid read length: ${length}`);
-    }
-    if (!(targetBytes instanceof Uint8Array)) {
-      throw new TypeError('readCachedRangeInto requires a Uint8Array targetBytes');
-    }
-
-    const readOpts = options && typeof options === 'object' ? options : null;
-    const targetOffset =
-      readOpts && Number.isInteger(readOpts.targetOffset) && readOpts.targetOffset >= 0
-        ? readOpts.targetOffset
-        : 0;
-    if (targetOffset > targetBytes.byteLength) {
-      throw new RangeError(
-        `targetOffset (${targetOffset}) exceeds targetBytes length (${targetBytes.byteLength})`,
-      );
-    }
-
+  _readCachedRangeIntoResolved(cleanPath, offset, length, targetBytes, targetOffset, fileFingerprint) {
     if (length === 0) {
       return 0;
     }
@@ -3011,10 +3162,7 @@ class RangeCache {
       }
     }
 
-    const fp = this._resolveEffectiveFingerprint(
-      cleanPath,
-      readOpts ? readOpts.fileFingerprint : undefined,
-    );
+    const fp = this._resolveEffectiveFingerprint(cleanPath, fileFingerprint);
     const chunkSize = this.chunkSize;
     const firstChunk = Math.floor(offset / chunkSize);
     const lastChunk = Math.floor((offset + effectiveLength - 1) / chunkSize);
@@ -3157,6 +3305,45 @@ class RangeCache {
     }
 
     return totalBytes;
+  }
+
+  /**
+   * Zero-alloc synchronous L1 cache-hit fast path: copies cached bytes for [offset, offset + length)
+   * directly into caller-provided `targetBytes` without intermediate buffer/array allocations.
+   * Returns exact bytes written (>= 0) on full L1 memory hit, or -1 on cache miss (leaving
+   * `targetBytes` unmodified so the caller can fall back to async `read()`/`readInto()`).
+   */
+  readCachedRangeInto(url, offset, length, targetBytes, options = {}) {
+    const cleanPath = this._normalizePathOrUrl(url);
+    if (!Number.isInteger(offset) || offset < 0) {
+      throw new Error(`Invalid read offset: ${offset}`);
+    }
+    if (!Number.isInteger(length) || length < 0) {
+      throw new Error(`Invalid read length: ${length}`);
+    }
+    if (!(targetBytes instanceof Uint8Array)) {
+      throw new TypeError('readCachedRangeInto requires a Uint8Array targetBytes');
+    }
+
+    const readOpts = options && typeof options === 'object' ? options : null;
+    const targetOffset =
+      readOpts && Number.isInteger(readOpts.targetOffset) && readOpts.targetOffset >= 0
+        ? readOpts.targetOffset
+        : 0;
+    if (targetOffset > targetBytes.byteLength) {
+      throw new RangeError(
+        `targetOffset (${targetOffset}) exceeds targetBytes length (${targetBytes.byteLength})`,
+      );
+    }
+
+    return this._readCachedRangeIntoResolved(
+      cleanPath,
+      offset,
+      length,
+      targetBytes,
+      targetOffset,
+      readOpts ? readOpts.fileFingerprint : undefined,
+    );
   }
 
   /**
@@ -3304,18 +3491,22 @@ class RangeCache {
 
     const fileFingerprint =
       readOpts && readOpts.fileFingerprint !== undefined ? readOpts.fileFingerprint : undefined;
+    const cleanPath = this._normalizePathOrUrl(url);
 
-    // 1. Synchronous zero-alloc L1 fast path.
-    const syncWritten = this.readCachedRangeInto(url, offset, length, dst, {
+    // 1. Synchronous zero-alloc L1 fast path (single path normalization, zero wrapper objects).
+    const syncWritten = this._readCachedRangeIntoResolved(
+      cleanPath,
+      offset,
+      length,
+      dst,
       targetOffset,
       fileFingerprint,
-    });
+    );
     if (syncWritten >= 0) {
       return syncWritten;
     }
 
     // 2. Miss path: fetch chunks and copy directly into `dst` (zero intermediate output buffer).
-    const cleanPath = this._normalizePathOrUrl(url);
     let effectiveLength = length;
     const knownTotal = this._fileSizes.get(cleanPath);
     if (knownTotal !== undefined) {
@@ -3499,14 +3690,28 @@ class RangeCache {
     const firstChunk = Math.floor(offset / chunkSize);
     const lastChunk = Math.floor((offset + effectiveLength - 1) / chunkSize);
 
-    // Single-chunk fast path: avoids chunkPromises array, Promise.all, and slices array.
+    // Single-chunk fast path: checks L1 synchronously without allocating an async _getChunk frame
+    // or options object on resident cache hits.
     if (firstChunk === lastChunk) {
       const chunkStart = firstChunk * chunkSize;
       const maxEnd = offset + effectiveLength - chunkStart;
       const requiredEndInChunk = maxEnd < chunkSize ? maxEnd : chunkSize;
-      const chunk = await this._getChunk(cleanPath, firstChunk, requiredEndInChunk, {
-        fileFingerprint,
-      });
+      const fp = this._resolveEffectiveFingerprint(cleanPath, fileFingerprint);
+      const key = this._chunkKey(cleanPath, firstChunk);
+      let chunk = this._memCache.get(key);
+      if (
+        chunk !== undefined &&
+        (fp === null || (this._memChunkFingerprints.get(key) || null) === fp) &&
+        this._validateCachedChunk(key, cleanPath, firstChunk, chunk, requiredEndInChunk) === 'valid'
+      ) {
+        this._touchMemoryHit(key, chunk);
+        this._stats.hits += 1;
+        this._consumePrefetchHit(key);
+      } else {
+        chunk = await this._getChunk(cleanPath, firstChunk, requiredEndInChunk, {
+          fileFingerprint,
+        });
+      }
       if (chunk.byteLength === 0) {
         return new Uint8Array(0);
       }
@@ -3626,7 +3831,7 @@ class RangeCache {
 
       let cleanPath;
       try {
-        cleanPath = normalizeRelPath(entry.path);
+        cleanPath = this._normalizeRelPathCached(entry.path);
       } catch {
         continue;
       }
@@ -4006,7 +4211,7 @@ class RangeCache {
 
       let cleanPath;
       try {
-        cleanPath = normalizeRelPath(entry.path);
+        cleanPath = this._normalizeRelPathCached(entry.path);
       } catch {
         continue;
       }
@@ -4076,6 +4281,7 @@ class RangeCache {
     this._protectedMruKey = null;
     this._seqTrackerMruKey = null;
     this._pathChunkKeys.clear();
+    this._opfsPathTokenCache.clear();
     this._protectedBytesCached = 0;
     this._chunkLastSwitch.clear();
     this._lastAccessedChunkKey = null;
@@ -4094,6 +4300,37 @@ class RangeCache {
 
   resetStats() {
     this._stats = this._createEmptyStats();
+  }
+
+  reset() {
+    this.clear();
+    this.resetStats();
+  }
+
+  destroy() {
+    this.clear();
+    this._relPathCache.clear();
+    this._normalizedPathCache.clear();
+    this._expectedChunkLengths.clear();
+    this._fileSizes.clear();
+    this._observedHttpMeta.clear();
+    this._fileFingerprints.clear();
+    this._opfsEntries.clear();
+    this._opfsMruFileName = null;
+    this._keyToOpfsFile.clear();
+    this._inFlight.clear();
+    this._inFlightPrefetchKeys.clear();
+    this._inFlightReadaheadKeys.clear();
+    this._activePrefetches.clear();
+    if (this._opfsWriteWaiters.length > 0) {
+      const waiters = this._opfsWriteWaiters.splice(0, this._opfsWriteWaiters.length);
+      for (let i = 0; i < waiters.length; i += 1) {
+        waiters[i]();
+      }
+    }
+    this.opfsDir = null;
+    this.opfsCache = null;
+    this.resetStats();
   }
 
   getStats() {
@@ -4156,8 +4393,11 @@ const exportedApi = {
 
 if (typeof globalThis !== 'undefined') {
   globalThis.PlayGta6RangeCache = exportedApi;
+} else if (globalScope) {
+  globalScope.PlayGta6RangeCache = exportedApi;
 }
 
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = exportedApi;
 }
+})(typeof globalThis !== 'undefined' ? globalThis : typeof self !== 'undefined' ? self : this);

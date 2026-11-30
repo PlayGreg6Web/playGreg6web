@@ -302,6 +302,8 @@ void DeleteCriticalSection(CriticalSection* critical_section);
 void EnterCriticalSection(CriticalSection* critical_section);
 bool TryEnterCriticalSection(CriticalSection* critical_section);
 void LeaveCriticalSection(CriticalSection* critical_section);
+// Authoritative recursion count if the calling thread owns `critical_section`, else 0.
+int32_t critical_section_owned_recursion(const CriticalSection* critical_section);
 
 // Events and WaitForSingleObject are implemented in os/win32_sync.cpp on the shared dispatcher,
 // so events can be combined with semaphores, mutexes and threads in WaitForMultipleObjects.

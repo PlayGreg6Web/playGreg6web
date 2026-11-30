@@ -1,6 +1,7 @@
 #include "gpu/texture_budget.h"
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <limits>
 
@@ -8,11 +9,17 @@ namespace playgta6::gpu {
 
 namespace {
 
+// Exact overflow-free integer check for `used_bytes * 100 >= budget_bytes * pct` (pct <= 100).
 bool pct_at_least(uint64_t used_bytes, uint64_t budget_bytes, uint32_t pct) noexcept {
     if (budget_bytes == 0) {
         return false;
     }
-    return static_cast<long double>(used_bytes) * 100.0L >= static_cast<long double>(budget_bytes) * pct;
+    const uint64_t q = budget_bytes / 100u;
+    const uint64_t r = budget_bytes % 100u;
+    const uint64_t rem_prod = r * pct;
+    const uint64_t req_full = q * pct + rem_prod / 100u;
+    const uint64_t req_rem = rem_prod % 100u;
+    return req_rem == 0 ? (used_bytes >= req_full) : (used_bytes > req_full);
 }
 
 uint64_t pct_of(uint64_t budget_bytes, uint32_t pct) noexcept {
@@ -26,6 +33,27 @@ uint64_t pct_of(uint64_t budget_bytes, uint32_t pct) noexcept {
 
 uint64_t saturating_add(uint64_t a, uint64_t b) noexcept {
     return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max() : a + b;
+}
+
+uint32_t drop_for_side(uint32_t side, uint32_t mips, uint32_t cap) noexcept {
+    if (cap == 0 || mips <= 1 || side <= cap) {
+        return 0;
+    }
+    uint32_t drop = static_cast<uint32_t>(std::bit_width(side) - std::bit_width(cap));
+    if ((side >> drop) > cap) {
+        ++drop;
+    }
+    return std::min(drop, mips - 1u);
+}
+
+size_t hash_resource_id(uint32_t id, size_t mask) noexcept {
+    uint32_t x = id;
+    x ^= x >> 16;
+    x *= 0x7feb352du;
+    x ^= x >> 15;
+    x *= 0x846ca68bu;
+    x ^= x >> 16;
+    return static_cast<size_t>(x) & mask;
 }
 
 }  // namespace
@@ -50,27 +78,11 @@ uint64_t texture_chain_bytes(uint32_t width, uint32_t height, uint32_t depth, ui
 }
 
 uint32_t cap_floor_for(uint32_t width, uint32_t height, uint32_t mips, uint32_t cap) noexcept {
-    if (cap == 0 || mips <= 1) {
-        return 0;
-    }
-    const uint32_t side = std::max(width, height);
-    uint32_t drop = 0;
-    while (drop + 1 < mips && (drop >= 32 ? 1u : std::max(1u, side >> drop)) > cap) {
-        ++drop;
-    }
-    return drop;
+    return drop_for_side(std::max(width, height), mips, cap);
 }
 
 uint32_t cap_floor_for_3d(uint32_t width, uint32_t height, uint32_t depth, uint32_t mips, uint32_t cap) noexcept {
-    if (cap == 0 || mips <= 1) {
-        return 0;
-    }
-    const uint32_t side = std::max({width, height, depth});
-    uint32_t drop = 0;
-    while (drop + 1 < mips && (drop >= 32 ? 1u : std::max(1u, side >> drop)) > cap) {
-        ++drop;
-    }
-    return drop;
+    return drop_for_side(std::max({width, height, depth}), mips, cap);
 }
 
 uint32_t cap_for_pressure(uint64_t used_bytes, uint64_t budget_bytes, uint32_t base_cap) noexcept {
@@ -144,8 +156,14 @@ void TextureBudget::reset() noexcept {
     saved_ = 0;
     reclaim_active_.store(false, std::memory_order_relaxed);
     std::lock_guard<std::mutex> lock(lru_mutex_);
-    lru_index_.clear();
-    lru_list_.clear();
+    lru_nodes_.clear();
+    lru_free_.clear();
+    lru_hash_slots_.clear();
+    lru_hash_mask_ = 0;
+    lru_head_ = kInvalidLru;
+    lru_tail_ = kInvalidLru;
+    lru_live_count_ = 0;
+    lru_live_atomic_.store(0, std::memory_order_relaxed);
     lru_tick_ = 0;
     lru_tracked_bytes_ = 0;
     lru_pinned_count_ = 0;
@@ -258,6 +276,145 @@ void TextureBudget::drop_pending_locked(const LruEntry& e) noexcept {
     }
 }
 
+uint32_t TextureBudget::lru_find_locked(uint32_t resource_id) const noexcept {
+    if (lru_hash_slots_.empty()) {
+        return kInvalidLru;
+    }
+    const size_t mask = lru_hash_mask_;
+    size_t slot = hash_resource_id(resource_id, mask);
+    for (;;) {
+        const uint32_t stored = lru_hash_slots_[slot];
+        if (stored == 0u) {
+            return kInvalidLru;
+        }
+        const uint32_t idx = stored - 1u;
+        if (lru_nodes_[idx].resource_id == resource_id) [[likely]] {
+            return idx;
+        }
+        slot = (slot + 1u) & mask;
+    }
+}
+
+void TextureBudget::lru_rehash_locked(size_t new_cap) {
+    std::vector<uint32_t> next(new_cap, 0u);
+    const size_t new_mask = new_cap - 1u;
+    for (const uint32_t stored : lru_hash_slots_) {
+        if (stored == 0u) {
+            continue;
+        }
+        const uint32_t idx = stored - 1u;
+        size_t slot = hash_resource_id(lru_nodes_[idx].resource_id, new_mask);
+        while (next[slot] != 0u) {
+            slot = (slot + 1u) & new_mask;
+        }
+        next[slot] = stored;
+    }
+    lru_hash_slots_.swap(next);
+    lru_hash_mask_ = new_mask;
+}
+
+void TextureBudget::lru_insert_hash_locked(uint32_t resource_id, uint32_t node_idx) {
+    if (lru_hash_slots_.empty()) {
+        lru_rehash_locked(64u);
+    } else if ((size_t{lru_live_count_} + 1u) * 2u > lru_hash_slots_.size()) {
+        lru_rehash_locked(lru_hash_slots_.size() * 2u);
+    }
+    const size_t mask = lru_hash_mask_;
+    size_t slot = hash_resource_id(resource_id, mask);
+    while (lru_hash_slots_[slot] != 0u) {
+        slot = (slot + 1u) & mask;
+    }
+    lru_hash_slots_[slot] = node_idx + 1u;
+}
+
+void TextureBudget::lru_erase_hash_locked(uint32_t resource_id) noexcept {
+    if (lru_hash_slots_.empty()) {
+        return;
+    }
+    const size_t mask = lru_hash_mask_;
+    size_t slot = hash_resource_id(resource_id, mask);
+    for (;;) {
+        const uint32_t stored = lru_hash_slots_[slot];
+        if (stored == 0u) {
+            return;
+        }
+        if (lru_nodes_[stored - 1u].resource_id == resource_id) {
+            break;
+        }
+        slot = (slot + 1u) & mask;
+    }
+    // Backward-shift deletion preserves linear-probing invariant without tombstones.
+    size_t hole = slot;
+    size_t cur = (hole + 1u) & mask;
+    while (lru_hash_slots_[cur] != 0u) {
+        const uint32_t cur_stored = lru_hash_slots_[cur];
+        const size_t home = hash_resource_id(lru_nodes_[cur_stored - 1u].resource_id, mask);
+        if (((hole - home) & mask) < ((cur - home) & mask)) {
+            lru_hash_slots_[hole] = cur_stored;
+            hole = cur;
+        }
+        cur = (cur + 1u) & mask;
+    }
+    lru_hash_slots_[hole] = 0u;
+}
+
+void TextureBudget::lru_move_front_locked(uint32_t idx) noexcept {
+    if (idx == lru_head_) {
+        return;
+    }
+    LruEntry& e = lru_nodes_[idx];
+    const uint32_t prev = e.prev;
+    const uint32_t next = e.next;
+    if (prev != kInvalidLru) {
+        lru_nodes_[prev].next = next;
+    }
+    if (next != kInvalidLru) {
+        lru_nodes_[next].prev = prev;
+    } else {
+        lru_tail_ = prev;
+    }
+    e.prev = kInvalidLru;
+    e.next = lru_head_;
+    if (lru_head_ != kInvalidLru) {
+        lru_nodes_[lru_head_].prev = idx;
+    } else {
+        lru_tail_ = idx;
+    }
+    lru_head_ = idx;
+}
+
+uint32_t TextureBudget::lru_alloc_node_locked() {
+    if (!lru_free_.empty()) {
+        const uint32_t idx = lru_free_.back();
+        lru_free_.pop_back();
+        return idx;
+    }
+    const uint32_t idx = static_cast<uint32_t>(lru_nodes_.size());
+    lru_nodes_.emplace_back();
+    return idx;
+}
+
+void TextureBudget::lru_erase_node_locked(uint32_t idx) noexcept {
+    LruEntry& e = lru_nodes_[idx];
+    lru_erase_hash_locked(e.resource_id);
+    if (e.prev != kInvalidLru) {
+        lru_nodes_[e.prev].next = e.next;
+    } else {
+        lru_head_ = e.next;
+    }
+    if (e.next != kInvalidLru) {
+        lru_nodes_[e.next].prev = e.prev;
+    } else {
+        lru_tail_ = e.prev;
+    }
+    e.prev = kInvalidLru;
+    e.next = kInvalidLru;
+    e.resource_id = 0;
+    --lru_live_count_;
+    lru_live_atomic_.store(lru_live_count_, std::memory_order_relaxed);
+    lru_free_.push_back(idx);
+}
+
 void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint64_t frame, bool pinned,
                                      bool evictable, bool resident) {
     if (resource_id == 0) {
@@ -265,8 +422,9 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
     const uint64_t tick = ++lru_tick_;
-    if (auto it = lru_index_.find(resource_id); it != lru_index_.end()) {
-        LruEntry& e = *it->second;
+    const uint32_t existing = lru_find_locked(resource_id);
+    if (existing != kInvalidLru) {
+        LruEntry& e = lru_nodes_[existing];
         lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + bytes : bytes;
         drop_pending_locked(e);
         if (!resident) {
@@ -286,13 +444,29 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
         e.last_used_frame = std::max(e.last_used_frame, frame);
         e.pinned = pinned;
         e.evictable = evictable;
-        if (it->second != lru_list_.begin()) {
-            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-        }
+        lru_move_front_locked(existing);
         return;
     }
-    lru_list_.push_front(LruEntry{resource_id, bytes, tick, frame, pinned, evictable, resident});
-    lru_index_.emplace(resource_id, lru_list_.begin());
+    const uint32_t idx = lru_alloc_node_locked();
+    LruEntry& e = lru_nodes_[idx];
+    e.resource_id = resource_id;
+    e.bytes = bytes;
+    e.last_used_tick = tick;
+    e.last_used_frame = frame;
+    e.pinned = pinned;
+    e.evictable = evictable;
+    e.resident = resident;
+    e.prev = kInvalidLru;
+    e.next = lru_head_;
+    if (lru_head_ != kInvalidLru) {
+        lru_nodes_[lru_head_].prev = idx;
+    } else {
+        lru_tail_ = idx;
+    }
+    lru_head_ = idx;
+    lru_insert_hash_locked(resource_id, idx);
+    ++lru_live_count_;
+    lru_live_atomic_.store(lru_live_count_, std::memory_order_relaxed);
     lru_tracked_bytes_ += bytes;
     if (pinned) {
         ++lru_pinned_count_;
@@ -304,50 +478,48 @@ void TextureBudget::register_texture(uint32_t resource_id, uint64_t bytes, uint6
 }
 
 void TextureBudget::set_texture_resident(uint32_t resource_id) {
-    if (resource_id == 0) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     {
         std::lock_guard<std::mutex> lock(lru_mutex_);
-        const auto it = lru_index_.find(resource_id);
-        if (it == lru_index_.end() || it->second->resident) {
+        const uint32_t idx = lru_find_locked(resource_id);
+        if (idx == kInvalidLru || lru_nodes_[idx].resident) {
             return;
         }
-        drop_pending_locked(*it->second);
-        it->second->resident = true;
+        drop_pending_locked(lru_nodes_[idx]);
+        lru_nodes_[idx].resident = true;
     }
     note_peak();
 }
 
 void TextureBudget::touch_texture(uint32_t resource_id, uint64_t frame) {
-    if (resource_id == 0) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
-    const auto it = lru_index_.find(resource_id);
-    if (it == lru_index_.end()) {
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
         return;
     }
-    LruEntry& e = *it->second;
+    LruEntry& e = lru_nodes_[idx];
     e.last_used_tick = ++lru_tick_;
     if (frame > e.last_used_frame) {
         e.last_used_frame = frame;
     }
-    if (it->second != lru_list_.begin()) {
-        lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
-    }
+    lru_move_front_locked(idx);
 }
 
 void TextureBudget::update_texture_bytes(uint32_t resource_id, uint64_t new_bytes) {
-    if (resource_id == 0) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
-    const auto it = lru_index_.find(resource_id);
-    if (it == lru_index_.end()) {
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
         return;
     }
-    LruEntry& e = *it->second;
+    LruEntry& e = lru_nodes_[idx];
     lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? (lru_tracked_bytes_ - e.bytes) + new_bytes : new_bytes;
     if (!e.resident) {
         const uint64_t pending = pending_.load(std::memory_order_relaxed);
@@ -357,15 +529,15 @@ void TextureBudget::update_texture_bytes(uint32_t resource_id, uint64_t new_byte
 }
 
 void TextureBudget::set_texture_pinned(uint32_t resource_id, bool pinned) {
-    if (resource_id == 0) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
-    const auto it = lru_index_.find(resource_id);
-    if (it == lru_index_.end()) {
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
         return;
     }
-    LruEntry& e = *it->second;
+    LruEntry& e = lru_nodes_[idx];
     if (e.pinned == pinned) {
         return;
     }
@@ -378,22 +550,21 @@ void TextureBudget::set_texture_pinned(uint32_t resource_id, bool pinned) {
 }
 
 void TextureBudget::unregister_texture(uint32_t resource_id) {
-    if (resource_id == 0) {
+    if (resource_id == 0 || lru_live_atomic_.load(std::memory_order_relaxed) == 0) {
         return;
     }
     std::lock_guard<std::mutex> lock(lru_mutex_);
-    const auto it = lru_index_.find(resource_id);
-    if (it == lru_index_.end()) {
+    const uint32_t idx = lru_find_locked(resource_id);
+    if (idx == kInvalidLru) {
         return;
     }
-    const LruEntry& e = *it->second;
+    const LruEntry& e = lru_nodes_[idx];
     lru_tracked_bytes_ = lru_tracked_bytes_ >= e.bytes ? lru_tracked_bytes_ - e.bytes : 0;
     if (e.pinned && lru_pinned_count_ > 0) {
         --lru_pinned_count_;
     }
     drop_pending_locked(e);
-    lru_list_.erase(it->second);
-    lru_index_.erase(it);
+    lru_erase_node_locked(idx);
 }
 
 BudgetPressureTier TextureBudget::current_pressure_tier() const noexcept {
@@ -439,11 +610,11 @@ std::vector<LruEvictCandidate> TextureBudget::select_eviction_candidates(uint64_
 
     std::lock_guard<std::mutex> lock(lru_mutex_);
     uint64_t accumulated = 0;
-    for (auto it = lru_list_.rbegin(); it != lru_list_.rend(); ++it) {
+    for (uint32_t cur = lru_tail_; cur != kInvalidLru; cur = lru_nodes_[cur].prev) {
         if (out.size() >= max_candidates || accumulated >= goal) {
             break;
         }
-        const LruEntry& e = *it;
+        const LruEntry& e = lru_nodes_[cur];
         if (e.pinned || !e.evictable) {
             continue;
         }
@@ -467,8 +638,9 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
     std::lock_guard<std::mutex> lock(lru_mutex_);
     uint64_t reclaimed = bytes_reclaimed;
     if (resource_id != 0) {
-        if (const auto it = lru_index_.find(resource_id); it != lru_index_.end()) {
-            const LruEntry& e = *it->second;
+        const uint32_t idx = lru_find_locked(resource_id);
+        if (idx != kInvalidLru) {
+            const LruEntry& e = lru_nodes_[idx];
             if (reclaimed == 0) {
                 reclaimed = e.bytes;
             }
@@ -477,8 +649,7 @@ void TextureBudget::note_lru_evicted(uint32_t resource_id, uint64_t bytes_reclai
                 --lru_pinned_count_;
             }
             drop_pending_locked(e);
-            lru_list_.erase(it->second);
-            lru_index_.erase(it);
+            lru_erase_node_locked(idx);
         }
     }
     ++lru_evictions_;
@@ -505,7 +676,7 @@ TextureBudgetStats TextureBudget::stats() const noexcept {
     s.reclaim_active = reclaim_active_.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(lru_mutex_);
-        s.lru_tracked_textures = lru_list_.size();
+        s.lru_tracked_textures = lru_live_count_;
         s.lru_tracked_bytes = lru_tracked_bytes_;
         s.lru_evictions = lru_evictions_;
         s.lru_bytes_reclaimed = lru_bytes_reclaimed_;

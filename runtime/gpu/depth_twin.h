@@ -26,8 +26,6 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace playgta6::gpu::bridge {
@@ -64,12 +62,12 @@ public:
     };
 
     Side side(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
-        const auto t = textures_.find(texture);
-        if (t == textures_.end()) {
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
             return Side::Stale;
         }
-        const auto it = t->second.find(key(mip, layer));
-        return it == t->second.end() ? Side::Stale : it->second;
+        const SubEntry* sub = find_sub(*tex, mip, layer);
+        return (sub != nullptr && sub->has_side) ? sub->side : Side::Stale;
     }
     // The depth plane's contents must be copied into the twin before a dispatch uses it.
     bool needs_copy_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
@@ -81,44 +79,75 @@ public:
     }
 
     SrvState srv_state(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
-        if (side(texture, mip, layer) == Side::TwinNewer) {
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
             return SrvState::Stale;
         }
-        const auto t = srv_state_.find(texture);
-        if (t == srv_state_.end()) {
+        const SubEntry* sub = find_sub(*tex, mip, layer);
+        if (sub == nullptr) {
             return SrvState::Stale;
         }
-        const auto it = t->second.find(key(mip, layer));
-        return it == t->second.end() ? SrvState::Stale : it->second;
+        if (sub->has_side && sub->side == Side::TwinNewer) {
+            return SrvState::Stale;
+        }
+        return sub->has_srv ? sub->srv : SrvState::Stale;
     }
     bool needs_srv_refresh(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
         return srv_state(texture, mip, layer) != SrvState::Synced;
     }
 
     void note_copied_in(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
-        const uint64_t k = key(mip, layer);
-        textures_[texture][k] = Side::Synced;
-        srv_state_[texture][k] = SrvState::Synced;
+        SubEntry& sub = get_or_create_sub(texture, mip, layer);
+        if (!sub.has_side) {
+            sub.has_side = true;
+            ++tracked_count_;
+        }
+        if (!sub.has_srv) {
+            sub.has_srv = true;
+            ++tracked_srv_count_;
+        }
+        sub.side = Side::Synced;
+        sub.srv = SrvState::Synced;
     }
     void note_copied_out(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
-        const uint64_t k = key(mip, layer);
-        textures_[texture][k] = Side::Synced;
-        srv_state_[texture][k] = SrvState::Synced;
+        SubEntry& sub = get_or_create_sub(texture, mip, layer);
+        if (!sub.has_side) {
+            sub.has_side = true;
+            ++tracked_count_;
+        }
+        if (!sub.has_srv) {
+            sub.has_srv = true;
+            ++tracked_srv_count_;
+        }
+        sub.side = Side::Synced;
+        sub.srv = SrvState::Synced;
     }
     // Marks the depth-as-SRV twin for (mip, layer) up to date with the depth plane.
     void note_srv_synced(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
-        const uint64_t k = key(mip, layer);
-        if (side(texture, mip, layer) == Side::TwinNewer) {
+        SubEntry& sub = get_or_create_sub(texture, mip, layer);
+        if (sub.has_side && sub.side == Side::TwinNewer) {
             return;  // pending twin writes must be flushed (note_copied_out) before SRV is synced
         }
-        srv_state_[texture][k] = SrvState::Synced;
+        if (!sub.has_srv) {
+            sub.has_srv = true;
+            ++tracked_srv_count_;
+        }
+        sub.srv = SrvState::Synced;
     }
     // A dispatch wrote the twin (writable access).
     void note_twin_written(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) {
-        const uint64_t k = key(mip, layer);
-        textures_[texture][k] = Side::TwinNewer;
-        srv_state_[texture][k] = SrvState::Stale;
-        generation_[texture][k] = next_gen_++;
+        SubEntry& sub = get_or_create_sub(texture, mip, layer);
+        if (!sub.has_side) {
+            sub.has_side = true;
+            ++tracked_count_;
+        }
+        if (!sub.has_srv) {
+            sub.has_srv = true;
+            ++tracked_srv_count_;
+        }
+        sub.side = Side::TwinNewer;
+        sub.srv = SrvState::Stale;
+        sub.gen = next_gen_++;
     }
     // Something wrote the depth plane of the given subresources (a render pass with depth writes, a
     // clear, a copy or an upload): the twin is behind. A count of 0 means "all remaining". A twin
@@ -126,24 +155,27 @@ public:
     void note_depth_written(uint32_t texture, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
                             uint32_t layers) {
         const uint64_t gen = next_gen_++;
-        if (const auto t = textures_.find(texture); t != textures_.end()) {
-            for (auto& [k, s] : t->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers)) {
-                    if (s == Side::Synced) {
-                        s = Side::Stale;
-                    }
-                    generation_[texture][k] = gen;
-                }
-            }
+        TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
+            return;
         }
-        if (const auto st = srv_state_.find(texture); st != srv_state_.end()) {
-            for (auto& [k, s] : st->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers)) {
-                    s = SrvState::Stale;
-                    generation_[texture][k] = gen;
+        for (SubEntry& sub : tex->subs) {
+            if (!in_range(sub.sub, base_mip, mips, base_layer, layers)) {
+                continue;
+            }
+            bool touched = false;
+            if (sub.has_side) {
+                if (sub.side == Side::Synced) {
+                    sub.side = Side::Stale;
                 }
+                touched = true;
+            }
+            if (sub.has_srv) {
+                sub.srv = SrvState::Stale;
+                touched = true;
+            }
+            if (touched) {
+                sub.gen = gen;
             }
         }
     }
@@ -166,22 +198,25 @@ public:
             return;
         }
         const uint64_t gen = next_gen_++;
-        if (const auto t = textures_.find(texture); t != textures_.end()) {
-            for (auto& [k, s] : t->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers)) {
-                    s = Side::Stale;
-                    generation_[texture][k] = gen;
-                }
-            }
+        TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
+            return;
         }
-        if (const auto st = srv_state_.find(texture); st != srv_state_.end()) {
-            for (auto& [k, s] : st->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers)) {
-                    s = SrvState::Stale;
-                    generation_[texture][k] = gen;
-                }
+        for (SubEntry& sub : tex->subs) {
+            if (!in_range(sub.sub, base_mip, mips, base_layer, layers)) {
+                continue;
+            }
+            bool touched = false;
+            if (sub.has_side) {
+                sub.side = Side::Stale;
+                touched = true;
+            }
+            if (sub.has_srv) {
+                sub.srv = SrvState::Stale;
+                touched = true;
+            }
+            if (touched) {
+                sub.gen = gen;
             }
         }
     }
@@ -200,29 +235,29 @@ public:
     std::vector<Sub> pending_out(uint32_t texture, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
                                  uint32_t layers) const {
         std::vector<Sub> out;
-        const auto t = textures_.find(texture);
-        if (t != textures_.end()) {
-            for (const auto& [k, s] : t->second) {
-                if (s == Side::TwinNewer) {
-                    const Sub sub = unpack(k);
-                    if (in_range(sub, base_mip, mips, base_layer, layers)) {
-                        out.push_back(sub);
-                    }
-                }
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
+            return out;
+        }
+        // tex->subs is kept sorted by (layer, mip), so collected entries are already sorted.
+        for (const SubEntry& sub : tex->subs) {
+            if (sub.has_side && sub.side == Side::TwinNewer &&
+                in_range(sub.sub, base_mip, mips, base_layer, layers)) {
+                out.push_back(sub.sub);
             }
         }
-        std::sort(out.begin(), out.end());
         return out;
     }
     bool has_pending_out(uint32_t texture) const { return has_pending_out(texture, 0, 0, 0, 0); }
     bool has_pending_out(uint32_t texture, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
                          uint32_t layers) const {
-        const auto t = textures_.find(texture);
-        if (t == textures_.end()) {
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
             return false;
         }
-        for (const auto& [k, s] : t->second) {
-            if (s == Side::TwinNewer && in_range(unpack(k), base_mip, mips, base_layer, layers)) {
+        for (const SubEntry& sub : tex->subs) {
+            if (sub.has_side && sub.side == Side::TwinNewer &&
+                in_range(sub.sub, base_mip, mips, base_layer, layers)) {
                 return true;
             }
         }
@@ -235,25 +270,40 @@ public:
     SrvSyncPlan plan_srv_read(uint32_t texture, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
                               uint32_t layers) const {
         SrvSyncPlan plan;
-        plan.flush_twin_to_depth = pending_out(texture, base_mip, mips, base_layer, layers);
-        std::unordered_set<uint64_t> flushed;
-        flushed.reserve(plan.flush_twin_to_depth.size());
-        for (const Sub& s : plan.flush_twin_to_depth) {
-            flushed.insert(key(s.mip, s.layer));
-        }
+        const TextureEntry* tex = find_texture(texture);
 
-        // Bounded explicit subresource range: enumerate every (mip, layer) in the SRV view.
+        // Bounded explicit subresource range: enumerate every (mip, layer) in sorted (layer, mip)
+        // order, advancing a single cursor through tex->subs with zero hash lookups or set allocs.
         if (mips > 0 && layers > 0 && mips <= 64u && layers <= 2048u) {
+            if (tex == nullptr) {
+                plan.refresh_depth_to_srv.reserve(static_cast<size_t>(mips) * layers);
+                for (uint32_t l = 0; l < layers; ++l) {
+                    for (uint32_t m = 0; m < mips; ++m) {
+                        plan.refresh_depth_to_srv.push_back(Sub{base_mip + m, base_layer + l});
+                    }
+                }
+                return plan;
+            }
+            const auto& subs = tex->subs;
+            size_t cur = lower_bound_sub(subs, base_mip, base_layer);
             for (uint32_t l = 0; l < layers; ++l) {
+                const uint32_t layer = base_layer + l;
                 for (uint32_t m = 0; m < mips; ++m) {
                     const uint32_t mip = base_mip + m;
-                    const uint32_t layer = base_layer + l;
-                    const uint64_t k = key(mip, layer);
-                    if (flushed.count(k) != 0) {
-                        continue;  // flushing twin -> depth leaves both depth and SRV twin equal
+                    const Sub target{mip, layer};
+                    while (cur < subs.size() && subs[cur].sub < target) {
+                        ++cur;
                     }
-                    if (srv_state(texture, mip, layer) != SrvState::Synced) {
-                        plan.refresh_depth_to_srv.push_back(Sub{mip, layer});
+                    if (cur < subs.size() && subs[cur].sub == target) {
+                        const SubEntry& e = subs[cur];
+                        if (e.has_side && e.side == Side::TwinNewer) {
+                            // Flushing twin -> depth leaves both depth and SRV twin equal.
+                            plan.flush_twin_to_depth.push_back(target);
+                        } else if (!e.has_srv || e.srv != SrvState::Synced) {
+                            plan.refresh_depth_to_srv.push_back(target);
+                        }
+                    } else {
+                        plan.refresh_depth_to_srv.push_back(target);
                     }
                 }
             }
@@ -261,30 +311,21 @@ public:
         }
 
         // Open-ended range (0 or unbounded sentinel): inspect all tracked subresources in range.
-        std::unordered_set<uint64_t> candidates;
-        if (const auto t = textures_.find(texture); t != textures_.end()) {
-            for (const auto& [k, s] : t->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers) &&
-                    srv_state(texture, sub.mip, sub.layer) != SrvState::Synced) {
-                    candidates.insert(k);
-                }
+        // tex->subs is already sorted by (layer, mip), so both output vectors stay sorted with
+        // zero temporary sets or sorts.
+        if (tex == nullptr) {
+            return plan;
+        }
+        for (const SubEntry& e : tex->subs) {
+            if (!in_range(e.sub, base_mip, mips, base_layer, layers)) {
+                continue;
+            }
+            if (e.has_side && e.side == Side::TwinNewer) {
+                plan.flush_twin_to_depth.push_back(e.sub);
+            } else if ((e.has_side || e.has_srv) && (!e.has_srv || e.srv != SrvState::Synced)) {
+                plan.refresh_depth_to_srv.push_back(e.sub);
             }
         }
-        if (const auto st = srv_state_.find(texture); st != srv_state_.end()) {
-            for (const auto& [k, s] : st->second) {
-                const Sub sub = unpack(k);
-                if (in_range(sub, base_mip, mips, base_layer, layers) && s != SrvState::Synced) {
-                    candidates.insert(k);
-                }
-            }
-        }
-        for (uint64_t k : candidates) {
-            if (flushed.count(k) == 0) {
-                plan.refresh_depth_to_srv.push_back(unpack(k));
-            }
-        }
-        std::sort(plan.refresh_depth_to_srv.begin(), plan.refresh_depth_to_srv.end());
         return plan;
     }
 
@@ -299,57 +340,107 @@ public:
     }
 
     uint64_t write_generation(uint32_t texture, uint32_t mip = 0, uint32_t layer = 0) const {
-        const auto t = generation_.find(texture);
-        if (t == generation_.end()) {
+        const TextureEntry* tex = find_texture(texture);
+        if (tex == nullptr) {
             return 0;
         }
-        const auto it = t->second.find(key(mip, layer));
-        return it == t->second.end() ? 0 : it->second;
+        const SubEntry* sub = find_sub(*tex, mip, layer);
+        return sub != nullptr ? sub->gen : 0;
     }
 
     void forget(uint32_t texture) {
-        textures_.erase(texture);
-        srv_state_.erase(texture);
-        generation_.erase(texture);
+        const auto it = std::lower_bound(textures_.begin(), textures_.end(), texture,
+                                         [](const TextureEntry& e, uint32_t id) { return e.texture < id; });
+        if (it == textures_.end() || it->texture != texture) {
+            return;
+        }
+        for (const SubEntry& sub : it->subs) {
+            if (sub.has_side) {
+                --tracked_count_;
+            }
+            if (sub.has_srv) {
+                --tracked_srv_count_;
+            }
+        }
+        textures_.erase(it);
     }
     void reset() {
         textures_.clear();
-        srv_state_.clear();
-        generation_.clear();
+        tracked_count_ = 0;
+        tracked_srv_count_ = 0;
         next_gen_ = 1;
     }
     // Tracked subresources over all textures (compute twin map).
-    size_t tracked() const {
-        size_t n = 0;
-        for (const auto& t : textures_) {
-            n += t.second.size();
-        }
-        return n;
-    }
+    size_t tracked() const { return tracked_count_; }
     // Tracked depth-as-SRV subresources over all textures.
-    size_t tracked_srv() const {
-        size_t n = 0;
-        for (const auto& t : srv_state_) {
-            n += t.second.size();
-        }
-        return n;
-    }
+    size_t tracked_srv() const { return tracked_srv_count_; }
 
 private:
-    static uint64_t key(uint32_t mip, uint32_t layer) {
-        return (uint64_t{layer} << 32) | uint64_t{mip};
-    }
-    static Sub unpack(uint64_t k) {
-        return Sub{static_cast<uint32_t>(k & 0xFFFFFFFFu), static_cast<uint32_t>(k >> 32)};
-    }
+    struct SubEntry {
+        Sub sub{};
+        Side side = Side::Stale;
+        SrvState srv = SrvState::Stale;
+        bool has_side = false;
+        bool has_srv = false;
+        uint64_t gen = 0;
+    };
+    struct TextureEntry {
+        uint32_t texture = 0;
+        std::vector<SubEntry> subs;  // sorted ascending by Sub (layer, mip)
+    };
+
     static bool in_range(const Sub& sub, uint32_t base_mip, uint32_t mips, uint32_t base_layer,
-                         uint32_t layers) {
+                         uint32_t layers) noexcept {
         return sub.mip >= base_mip && (mips == 0 || sub.mip - base_mip < mips) &&
                sub.layer >= base_layer && (layers == 0 || sub.layer - base_layer < layers);
     }
-    std::unordered_map<uint32_t, std::unordered_map<uint64_t, Side>> textures_;
-    std::unordered_map<uint32_t, std::unordered_map<uint64_t, SrvState>> srv_state_;
-    std::unordered_map<uint32_t, std::unordered_map<uint64_t, uint64_t>> generation_;
+
+    static size_t lower_bound_sub(const std::vector<SubEntry>& subs, uint32_t mip, uint32_t layer) noexcept {
+        const Sub target{mip, layer};
+        const auto it = std::lower_bound(subs.begin(), subs.end(), target,
+                                         [](const SubEntry& e, const Sub& t) { return e.sub < t; });
+        return static_cast<size_t>(it - subs.begin());
+    }
+
+    const TextureEntry* find_texture(uint32_t texture) const noexcept {
+        const auto it = std::lower_bound(textures_.begin(), textures_.end(), texture,
+                                         [](const TextureEntry& e, uint32_t id) { return e.texture < id; });
+        return (it != textures_.end() && it->texture == texture) ? &(*it) : nullptr;
+    }
+
+    TextureEntry* find_texture(uint32_t texture) noexcept {
+        const auto it = std::lower_bound(textures_.begin(), textures_.end(), texture,
+                                         [](const TextureEntry& e, uint32_t id) { return e.texture < id; });
+        return (it != textures_.end() && it->texture == texture) ? &(*it) : nullptr;
+    }
+
+    static const SubEntry* find_sub(const TextureEntry& tex, uint32_t mip, uint32_t layer) noexcept {
+        const size_t idx = lower_bound_sub(tex.subs, mip, layer);
+        return (idx < tex.subs.size() && tex.subs[idx].sub.mip == mip && tex.subs[idx].sub.layer == layer)
+                   ? &tex.subs[idx]
+                   : nullptr;
+    }
+
+    SubEntry& get_or_create_sub(uint32_t texture, uint32_t mip, uint32_t layer) {
+        auto tit = std::lower_bound(textures_.begin(), textures_.end(), texture,
+                                    [](const TextureEntry& e, uint32_t id) { return e.texture < id; });
+        if (tit == textures_.end() || tit->texture != texture) {
+            tit = textures_.insert(tit, TextureEntry{texture, {}});
+        }
+        const Sub target{mip, layer};
+        auto sit = std::lower_bound(tit->subs.begin(), tit->subs.end(), target,
+                                    [](const SubEntry& e, const Sub& t) { return e.sub < t; });
+        if (sit == tit->subs.end() || !(sit->sub == target)) {
+            SubEntry fresh;
+            fresh.sub = target;
+            sit = tit->subs.insert(sit, fresh);
+        }
+        return *sit;
+    }
+
+    std::vector<TextureEntry> textures_;  // sorted ascending by texture id
+    size_t tracked_count_ = 0;
+    size_t tracked_srv_count_ = 0;
     uint64_t next_gen_ = 1;
 };
 

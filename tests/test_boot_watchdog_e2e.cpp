@@ -146,6 +146,86 @@ static int run_backstop_case(const char* exe, const char* script, const std::str
     return 0;
 }
 
+static int run_cli_and_bounds_case(const char* exe, const std::string& dir, const std::string& pgim) {
+    // 1. Corrupt WGPK header with huge entry count must fail cleanly (exit 64) without attempting huge alloc.
+    const std::string bad_pack = dir + "bad.wgsl.pack";
+    {
+        std::vector<uint8_t> hdr(16, 0);
+        hdr[0] = 'W'; hdr[1] = 'G'; hdr[2] = 'P'; hdr[3] = 'K';
+        set32(hdr, 4, 2);           // version 2
+        set32(hdr, 8, 0x7fffffffu); // huge entry count > file size
+        std::ofstream(bad_pack, std::ios::binary).write(reinterpret_cast<const char*>(hdr.data()), std::streamsize(hdr.size()));
+    }
+    const std::string bad_err_path = dir + "stderr_badpack.txt";
+    {
+        std::string cmd = std::string("\"") + exe + "\" --pgim \"" + pgim + "\" --shader-pack \"" + bad_pack + "\" --quiet";
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE err = CreateFileA(bad_err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = err;
+        si.hStdError = err;
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
+            return fail("badpack: CreateProcess", cmd);
+        CloseHandle(err);
+        const bool exited = WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0;
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        if (!exited) TerminateProcess(pi.hProcess, 99);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        const std::string child_err = slurp(bad_err_path);
+        if (!exited || code != 64 || !has(child_err, "WGPK entry table exceeds the file"))
+            return fail("badpack: expected exit 64 and TOC bounds error (got " + std::to_string(code) + ")", child_err);
+    }
+
+    // 2. --no-entry boot with --probe-file (comments + whitespace) and --skip-shader-file exercises FileReader,
+    //    read_file_text, CLI lookup tables, and JSON report output cleanly.
+    const std::string probe_file = dir + "probes.txt";
+    const std::string skip_file = dir + "skip.txt";
+    const std::string ok_report = dir + "report_noentry.json";
+    const std::string ok_err_path = dir + "stderr_noentry.txt";
+    {
+        std::ofstream(probe_file, std::ios::binary) << "# comment\n  0x140001000:entry_fn:args=2  # inline\n\n";
+        std::ofstream(skip_file, std::ios::binary) << "# quarantine test\n0x0000000000001234 test\n";
+    }
+    {
+        std::string cmd = std::string("\"") + exe + "\" --pgim \"" + pgim + "\" --report \"" + ok_report +
+                          "\" --probe-file \"" + probe_file + "\" --skip-shader-file \"" + skip_file +
+                          "\" --no-entry --no-tls-callbacks --quiet";
+        SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+        HANDLE err = CreateFileA(ok_err_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        STARTUPINFOA si{};
+        si.cb = sizeof(si);
+        si.dwFlags = STARTF_USESTDHANDLES;
+        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+        si.hStdOutput = err;
+        si.hStdError = err;
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessA(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi))
+            return fail("noentry: CreateProcess", cmd);
+        CloseHandle(err);
+        const bool exited = WaitForSingleObject(pi.hProcess, 15000) == WAIT_OBJECT_0;
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        if (!exited) TerminateProcess(pi.hProcess, 99);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        const std::string child_err = slurp(ok_err_path);
+        const std::string body = slurp(ok_report);
+        if (!exited || code != 0 || !has(body, "\"guest_probes\"") || !has(body, "\"entry_fn\""))
+            return fail("noentry: expected exit 0 and guest_probes in report (got " + std::to_string(code) + ")",
+                        body + "\n" + child_err);
+    }
+    std::printf("boot cli and bounds e2e OK\n");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
     const char* script = argc > 2 ? argv[2] : nullptr;
@@ -215,7 +295,8 @@ int main(int argc, char** argv) {
         if (!has(text, "thread ") || !has(text, "playgta6_boot.exe+0x")) return fail("parsed dump lacks stacks", text);
     }
     std::printf("boot watchdog e2e OK (%lu ms, dump %lld bytes)\n", static_cast<unsigned long>(elapsed), size);
-    return run_backstop_case(argv[1], script, dir, pgim);
+    if (const int rc = run_backstop_case(argv[1], script, dir, pgim); rc != 0) return rc;
+    return run_cli_and_bounds_case(argv[1], dir, pgim);
 }
 #else
 int main() { return 0; }

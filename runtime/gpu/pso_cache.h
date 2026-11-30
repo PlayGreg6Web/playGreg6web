@@ -1462,6 +1462,17 @@ private:
     uint32_t pass_stencil_ref_ = 0;
     uint32_t pass_pipeline_id_ = 0;
 
+    // Hot-path caches: skip pso_->resolve() (shared_mutex + hash) and redundant dynamic-state
+    // conversions when nothing affecting them changed since the previous draw.
+    uint64_t pipeline_state_gen_ = 1;
+    uint64_t cached_pipeline_gen_ = 0;
+    const PipelineCache* cached_pipeline_cache_ = nullptr;
+    PipelineResolution cached_resolution_{};
+    bool viewport_dirty_ = true;
+    bool scissor_dirty_ = true;
+    bool blend_dirty_ = true;
+    bool stencil_dirty_ = true;
+
     uint64_t diagnostics_ = 0;
     uint64_t pipeline_diagnostics_ = 0;
     TrackerStats stats_{};

@@ -8417,6 +8417,164 @@ void test_depth_only_mesh_pso_across_root_signatures() {
     com::set_guest_memory(nullptr);
 }
 
+void test_hotpath_ia_and_state_dedup_and_pass_reset() {
+    Scene scene(18000);
+    constexpr uint32_t kVb0 = 700;
+    constexpr uint32_t kVb1 = 701;
+    constexpr uint32_t kIb0 = 702;
+    constexpr uint32_t kIb1 = 703;
+    scene.device.register_buffer(kVb0, 0x500000, 4096);
+    scene.device.register_buffer(kVb1, 0x510000, 4096);
+    scene.device.register_buffer(kIb0, 0x520000, 4096);
+    scene.device.register_buffer(kIb1, 0x530000, 4096);
+
+    gpu::CommandEncoder enc;
+    bridge::CommandListBridge list(scene.device, enc);
+    scene.bind_root(list);
+
+    const d3d::CpuDescriptorHandle rtv0 = scene.rtv(0);
+    const d3d::CpuDescriptorHandle rtv1 = scene.rtv(1);
+    const d3d::CpuDescriptorHandle dsv0 = scene.dsv();
+    list.OMSetRenderTargets(1, &rtv0, false, &dsv0);
+
+    const pso::D3D12Viewport vp{4.0f, 8.0f, 600.0f, 320.0f, 0.0f, 1.0f};
+    const pso::D3D12Rect sc{4, 8, 580, 300};
+    const float bf[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    const gpu::d3d12_xs::D3D12VertexBufferView vb0{kVb0, 64, 1024, 12};
+    const gpu::d3d12_xs::D3D12IndexBufferView ib0{kIb0, 32, 512, GpuIndexFormat::Uint16};
+    list.RSSetViewports(1, &vp);
+    list.RSSetScissorRects(1, &sc);
+    list.OMSetBlendFactor(bf);
+    list.OMSetStencilRef(5);
+    list.IASetVertexBuffers(0, 1, &vb0);
+    list.IASetIndexBuffer(&ib0);
+
+    // Draw 1: opens render pass and emits initial state packets.
+    const size_t mark0 = enc.size();
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark0);
+        CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetViewport) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetScissorRect) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetBlendConstant) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 1);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+    }
+
+    // Draw 2: re-setting identical state within the same render pass must emit ONLY DrawIndexed.
+    list.SetPipelineState(scene.pso.get());
+    list.RSSetViewports(1, &vp);
+    list.RSSetScissorRects(1, &sc);
+    list.OMSetBlendFactor(bf);
+    list.OMSetStencilRef(5);
+    list.IASetVertexBuffers(0, 1, &vb0);
+    list.IASetIndexBuffer(&ib0);
+    const size_t mark1 = enc.size();
+    list.DrawIndexedInstanced(6, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark1);
+        CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetViewport) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetScissorRect) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetBlendConstant) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 0);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+    }
+
+    // Draw 3: changing only vertex buffer offset emits SetVertexBuffer, not SetIndexBuffer/SetPipeline.
+    const gpu::d3d12_xs::D3D12VertexBufferView vb0_off{kVb0, 128, 1024, 12};
+    list.IASetVertexBuffers(0, 1, &vb0_off);
+    const size_t mark2 = enc.size();
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark2);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 0);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+        const size_t vb_idx = find_op(pkts, GpuOpcode::SetVertexBuffer);
+        CHECK(vb_idx < pkts.size());
+        if (vb_idx < pkts.size()) {
+            const auto svb = pod<GpuSetVertexBufferPayload>(pkts[vb_idx]);
+            CHECK(svb.slot == 0 && svb.buffer_id == kVb0 && svb.offset == 128);
+        }
+    }
+
+    // Draw 4: changing only index buffer emits SetIndexBuffer, not SetVertexBuffer.
+    const gpu::d3d12_xs::D3D12IndexBufferView ib1{kIb1, 16, 256, GpuIndexFormat::Uint32};
+    list.IASetIndexBuffer(&ib1);
+    const size_t mark3 = enc.size();
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark3);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 0);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+        const size_t ib_idx = find_op(pkts, GpuOpcode::SetIndexBuffer);
+        CHECK(ib_idx < pkts.size());
+        if (ib_idx < pkts.size()) {
+            const auto sib = pod<GpuSetIndexBufferPayload>(pkts[ib_idx]);
+            CHECK(sib.buffer_id == kIb1 && sib.offset == 16 &&
+                  sib.index_format == static_cast<uint32_t>(GpuIndexFormat::Uint32));
+        }
+    }
+
+    // Draw 5: switching render targets ends pass 1 and begins pass 2; WebGPU resets all pass state,
+    // so SetPipeline, SetVertexBuffer, SetIndexBuffer, SetViewport, SetScissorRect, SetBlendConstant,
+    // and SetStencilReference MUST all be re-emitted cleanly!
+    list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+    const size_t mark4 = enc.size();
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, mark4);
+        CHECK(count_op(pkts, GpuOpcode::EndRenderPass) == 1);
+        CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetViewport) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetScissorRect) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetBlendConstant) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 1);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+    }
+
+    // Draw 6: Close() + Reset() must clear all deduplication caches so fresh draws re-emit everything.
+    list.Close();
+    enc.clear();
+    list.Reset();
+    scene.bind_root(list);
+    list.OMSetRenderTargets(1, &rtv1, false, nullptr);
+    list.RSSetViewports(1, &vp);
+    list.RSSetScissorRects(1, &sc);
+    list.OMSetBlendFactor(bf);
+    list.OMSetStencilRef(5);
+    const gpu::d3d12_xs::D3D12VertexBufferView vb1{kVb1, 0, 512, 12};
+    list.IASetVertexBuffers(0, 1, &vb1);
+    list.IASetIndexBuffer(&ib1);
+    list.DrawIndexedInstanced(3, 1, 0, 0, 0);
+    {
+        const std::vector<Packet> pkts = decode(enc, 0);
+        CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetVertexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetIndexBuffer) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetViewport) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetScissorRect) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetBlendConstant) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 1);
+        CHECK(count_op(pkts, GpuOpcode::DrawIndexed) == 1);
+    }
+    list.Close();
+}
+
 // A mesh pipeline pair (G66) and an RT-class compute pipeline use a group the runtime owns (the mesh
 // output buffer, the rt arena). Their layouts are recorded as the layout they extend plus the runtime
 // group's shape, and a replay on a fresh device rebuilds the very layout records the title then finds.
@@ -8649,6 +8807,7 @@ int main() {
     test_view_format_color_fidelity_and_bc_subresource_extents();
     test_srgb_uav_hdr_storage_and_cpu_wideners();
     test_depth_only_mesh_pso_across_root_signatures();
+    test_hotpath_ia_and_state_dedup_and_pass_reset();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;

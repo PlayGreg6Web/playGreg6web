@@ -998,7 +998,7 @@ void test_held_pointer_blocks_decommit() {
     CHECK(arena.valid());
     const uint64_t a = arena.reserve(0, 64 * 1024, PageProtect::ReadWrite);
     CHECK(arena.commit(a, 4 * kPageSize, PageProtect::ReadWrite));
-    std::unique_lock<std::mutex> hold;
+    VirtualMemoryArena::ReadHold hold;
     CHECK(arena.host_ptr_const_held(a, 4 * kPageSize, hold) == arena.translate(a));
     CHECK(hold.owns_lock());
     std::atomic<bool> decommitted{false};
@@ -1013,10 +1013,170 @@ void test_held_pointer_blocks_decommit() {
     freer.join();
     CHECK(decommitted.load());
     // A range that is not committed fails and leaves nothing held.
-    std::unique_lock<std::mutex> hold2;
+    VirtualMemoryArena::ReadHold hold2;
     CHECK(arena.host_ptr_const_held(a, kPageSize, hold2) == nullptr);
     CHECK(!hold2.owns_lock());
     CHECK(!arena.host_ptr_const_held(0, 1, hold2));
+}
+
+// Held views share the arena lock with each other and with checked reads (a second reader gets its view
+// while the first still holds one); anything that changes the page metadata waits for all of them.
+void test_held_views_share_the_lock() {
+    VirtualMemoryArena arena;
+    CHECK(arena.valid());
+    const uint64_t a = arena.reserve(0, 64 * 1024, PageProtect::ReadWrite);
+    CHECK(arena.commit(a, 4 * kPageSize, PageProtect::ReadWrite));
+    VirtualMemoryArena::ReadHold hold;
+    CHECK(arena.host_ptr_const_held(a, kPageSize, hold) == arena.translate(a));
+    std::atomic<int> reader_done{0};
+    std::thread reader([&] {
+        VirtualMemoryArena::ReadHold other;
+        uint8_t byte = 1;
+        if (arena.host_ptr_const_held(a, kPageSize, other) == arena.translate(a) && arena.read(a, &byte, 1) &&
+            byte == 0 && arena.query(a).state == MemState::Commit) {
+            reader_done = 1;
+        } else {
+            reader_done = 2;
+        }
+    });
+    reader.join();  // would never return if readers excluded each other
+    CHECK(reader_done.load() == 1);
+    std::atomic<bool> protected_{false};
+    std::thread changer([&] {
+        arena.protect(a, kPageSize, PageProtect::ReadOnly);
+        protected_ = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    CHECK(!protected_.load());
+    hold.unlock();
+    changer.join();
+    CHECK(protected_.load());
+    CHECK(arena.query(a).protect == PageProtect::ReadOnly);
+}
+
+// Shared-lock stress: reader threads copy, batch-read and view pages while writer threads churn
+// reservations around them (the lookup caches are refilled under the shared lock and cleared under the
+// exclusive one), fill whole pages (fill_committed is exclusive: no reader may see a half-filled page),
+// decommit / recommit and re-protect them. Every successful read sees one fill value across the page,
+// and stable pages always read.
+void test_shared_lock_concurrent_stress() {
+    VirtualMemoryArena arena;
+    CHECK(arena.valid());
+    constexpr uint64_t k64K = 64ull << 10;
+    constexpr uint64_t kPages = 16;
+    const uint64_t stable = arena.virtual_alloc(0, k64K, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+    const uint64_t churn = arena.virtual_alloc(0, kPages * kPageSize, kMemReserve | kMemCommit, PageProtect::ReadWrite);
+    CHECK(stable != 0 && churn != 0);
+    const std::vector<uint8_t> marker(kPageSize, 0x3C);
+    CHECK(arena.write(stable, marker.data(), marker.size()));
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> failures{0};
+    std::atomic<uint64_t> whole_reads{0};
+    auto page_whole = [](const uint8_t* p) {
+        for (uint64_t i = 1; i < kPageSize; ++i) {
+            if (p[i] != p[0]) {
+                return false;
+            }
+        }
+        return true;
+    };
+    std::vector<std::thread> threads;
+    for (int r = 0; r < 6; ++r) {
+        threads.emplace_back([&, r] {
+            uint64_t s = 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(r) * 7919;
+            std::vector<uint8_t> buf(kPageSize);
+            uint8_t small[2][16];
+            while (!stop.load(std::memory_order_relaxed)) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                const uint64_t page = churn + (s % kPages) * kPageSize;
+                switch ((s >> 8) % 4) {
+                    case 0:
+                        if (arena.read(page, buf.data(), buf.size())) {
+                            if (!page_whole(buf.data())) {
+                                failures.fetch_add(1);
+                            }
+                            whole_reads.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        break;
+                    case 1: {
+                        VirtualMemoryArena::ReadHold hold;
+                        if (const uint8_t* p = arena.host_ptr_const_held(page, kPageSize, hold)) {
+                            if (!page_whole(p)) {
+                                failures.fetch_add(1);
+                            }
+                            whole_reads.fetch_add(1, std::memory_order_relaxed);
+                        }
+                        break;
+                    }
+                    case 2: {
+                        VirtualMemoryArena::ReadRequest reqs[2] = {{stable + 8, small[0], 16}, {page, small[1], 16}};
+                        arena.read_many(reqs, 2);
+                        if (!reqs[0].ok || small[0][0] != 0x3C) {
+                            failures.fetch_add(1);
+                        }
+                        break;
+                    }
+                    default: {
+                        uint8_t b = 0;
+                        if (!arena.read(stable + (s % kPageSize), &b, 1) || b != 0x3C ||
+                            arena.query(stable).state != MemState::Commit) {
+                            failures.fetch_add(1);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 3; ++w) {
+        writers.emplace_back([&, w] {
+            uint64_t s = 0xD1B54A32D192ED03ull + static_cast<uint64_t>(w) * 104729;
+            std::vector<uint8_t> fill(kPageSize);
+            for (int i = 0; i < 3000; ++i) {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                const uint64_t page = churn + (s % kPages) * kPageSize;
+                switch ((s >> 8) % 5) {
+                    case 0: {
+                        std::fill(fill.begin(), fill.end(), static_cast<uint8_t>(s >> 16));
+                        arena.fill_committed(page, fill.data(), fill.size());
+                        break;
+                    }
+                    case 1:
+                        if (arena.decommit(page, kPageSize)) {
+                            arena.commit(page, kPageSize, PageProtect::ReadWrite);
+                        }
+                        break;
+                    case 2:
+                        arena.protect(page, kPageSize, (s & 1) ? PageProtect::NoAccess : PageProtect::ReadWrite);
+                        break;
+                    default: {
+                        const uint64_t tmp = arena.reserve(0, k64K, PageProtect::ReadWrite);
+                        if (tmp != 0) {
+                            arena.commit(tmp, kPageSize, PageProtect::ReadWrite);
+                            arena.release(tmp);
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    for (auto& t : writers) {
+        t.join();
+    }
+    stop = true;
+    for (auto& t : threads) {
+        t.join();
+    }
+    CHECK(failures.load() == 0);
+    CHECK(whole_reads.load() > 0);
+    CHECK(arena.reservation_count() == 2);
 }
 
 // #1077: Lazy commit (commit-on-first-touch on Windows) + NoAccess commit deferral + write-watch
@@ -1170,7 +1330,7 @@ void test_lazy_commit_savings_and_first_touch() {
 }
 
 // #1077 + #1913/#1928: Concurrent first-touch VEH faults (including while holding
-// VirtualMemoryArena::mutex_ via host_ptr_const_held) racing with decommit/recommit/protect/reset.
+// the arena lock via host_ptr_const_held) racing with decommit/recommit/protect/reset.
 void test_lazy_commit_concurrent_stress() {
     VirtualMemoryArena arena;
     CHECK(arena.valid());
@@ -1183,7 +1343,7 @@ void test_lazy_commit_concurrent_stress() {
     std::atomic<int> failures{0};
     std::atomic<bool> stop{false};
 
-    // 4 reader threads using host_ptr_const_held (holds arena::mutex_ while faulting on lazy pages!)
+    // 4 reader threads using host_ptr_const_held (holds the arena lock while faulting on lazy pages!)
     // plus arena.read().
     std::vector<std::thread> readers;
     for (int r = 0; r < 4; ++r) {
@@ -1197,7 +1357,7 @@ void test_lazy_commit_concurrent_stress() {
                 const uint64_t g = s % kGranules;
                 const uint64_t addr = va + g * k64K;
                 if ((s & 1) == 0) {
-                    std::unique_lock<std::mutex> hold;
+                    VirtualMemoryArena::ReadHold hold;
                     const uint8_t* p = arena.host_ptr_const_held(addr, k64K, hold);
                     if (p != nullptr) {
                         const uint8_t v0 = p[0];
@@ -1542,7 +1702,7 @@ void test_rw_lock_chunk_counters_and_arena_reuse() {
                         err.fetch_add(1);
                     }
                     if ((i & 7) == 0) {
-                        std::unique_lock<std::mutex> hold;
+                        VirtualMemoryArena::ReadHold hold;
                         if (arena.host_ptr_const_held(v, k64K, hold) != arena.translate(v)) {
                             err.fetch_add(1);
                         }
@@ -1587,6 +1747,8 @@ int main() {
     test_mem_reset_and_reclaim_telemetry();
     test_lookup_cache_consistency();
     test_held_pointer_blocks_decommit();
+    test_held_views_share_the_lock();
+    test_shared_lock_concurrent_stress();
     test_lazy_commit_savings_and_first_touch();
     test_lazy_commit_concurrent_stress();
     test_rw_lock_chunk_counters_and_arena_reuse();

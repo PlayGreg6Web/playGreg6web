@@ -323,6 +323,66 @@ void test_pending_textures_stay_out_of_host_use() {
     t.reset();
     CHECK(t.stats().pending_bytes == 0u && t.stats().pending_textures == 0u);
 }
+void test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries() {
+    auto ref_drop = [](uint32_t side, uint32_t mips, uint32_t cap) -> uint32_t {
+        if (cap == 0 || mips <= 1) return 0;
+        uint32_t drop = 0;
+        while (drop + 1 < mips && (drop >= 32 ? 1u : std::max(1u, side >> drop)) > cap) {
+            ++drop;
+        }
+        return drop;
+    };
+    const uint32_t sides[] = {0u,   1u,    2u,    3u,    4u,     255u,       256u,       257u,
+                              511u, 512u,  513u,  700u,  1023u,  1024u,      1025u,      1026u,
+                              4096u, 8192u, 16384u, 0x7fffffffu, 0x80000000u, 0xffffffffu};
+    const uint32_t caps[] = {0u, 1u, 2u, 3u, 255u, 256u, 257u, 512u, 1024u, 0x7fffffffu, 0xffffffffu};
+    const uint32_t mips_list[] = {0u, 1u, 2u, 4u, 12u, 31u, 32u, 35u};
+    for (uint32_t s : sides) {
+        for (uint32_t c : caps) {
+            for (uint32_t m : mips_list) {
+                const uint32_t want = ref_drop(s, m, c);
+                CHECK(cap_floor_for(s, 1u, m, c) == want);
+                CHECK(cap_floor_for(1u, s, m, c) == want);
+                CHECK(cap_floor_for_3d(1u, 1u, s, m, c) == want);
+            }
+        }
+    }
+
+    // Exact integer threshold boundaries (non-multiples of 100 and near-UINT64_MAX budgets).
+    CHECK(cap_for_pressure(7u, 11u, 0u) == 0u);          // 7/11 = 63.6% < 70%
+    CHECK(cap_for_pressure(8u, 11u, 0u) == kTextureCapMedium);  // 8/11 = 72.7% >= 70%
+    CHECK(pressure_tier_for(9u, 11u) == BudgetPressureTier::Reclaim);  // 9/11 = 81.8% >= 80%
+    CHECK(pressure_tier_for(10u, 11u) == BudgetPressureTier::High);    // 10/11 = 90.9% >= 85%
+    CHECK(pressure_tier_for(11u, 11u) == BudgetPressureTier::Critical);
+    constexpr uint64_t kHuge = UINT64_MAX - 7u;
+    const uint64_t huge_70 = (kHuge / 100u) * 70u + ((kHuge % 100u) * 70u) / 100u;
+    CHECK(cap_for_pressure(huge_70, kHuge, 0u) == 0u);  // remainder > 0 so huge_70 * 100 < kHuge * 70
+    CHECK(cap_for_pressure(huge_70 + 1u, kHuge, 0u) == kTextureCapMedium);
+
+    // Flat LRU hash table growth, backward-shift erase, and node recycling stress.
+    TextureBudget tb;
+    tb.set_budget_bytes(100000);
+    for (uint32_t i = 1; i <= 500; ++i) {
+        tb.register_texture(i, 100u + i, i, (i % 10u) == 0u, true, true);
+    }
+    CHECK(tb.stats().lru_tracked_textures == 500u);
+    CHECK(tb.stats().lru_pinned_textures == 50u);
+    for (uint32_t i = 1; i <= 500; i += 2) {
+        tb.unregister_texture(i);
+    }
+    CHECK(tb.stats().lru_tracked_textures == 250u);
+    for (uint32_t i = 2; i <= 500; i += 2) {
+        tb.touch_texture(i, 600u);
+    }
+    // Evict remaining unpinned even entries in LRU order (oldest first).
+    const auto cands = tb.select_eviction_candidates(700u, 1000000u, 300u, 1u);
+    CHECK(cands.size() == 200u);
+    CHECK(cands.front().resource_id == 2u && cands.back().resource_id == 498u);
+    for (const auto& c : cands) {
+        tb.note_lru_evicted(c.resource_id);
+    }
+    CHECK(tb.stats().lru_tracked_textures == 50u);  // only the 50 pinned multiples of 10 remain
+}
 }  // namespace
 
 int main() {
@@ -336,6 +396,7 @@ int main() {
     test_lru_ordering_pinning_and_age_protection();
     test_streaming_gigabytes_hysteresis_and_concurrency();
     test_pending_textures_stay_out_of_host_use();
+    test_cap_floor_bitwidth_oracle_and_exact_pct_boundaries();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

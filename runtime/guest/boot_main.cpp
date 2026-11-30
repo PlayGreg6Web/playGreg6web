@@ -137,6 +137,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -175,7 +176,6 @@
 #include "guest/keymap.h"
 #include "guest/stop_message.h"
 #include "gpu/gpu_va_watch.h"
-#include "gpu/present_pacing.h"
 #include "os/guest_heap.h"
 #include "os/host_sleep.h"
 #include "guest/boot.h"
@@ -211,10 +211,8 @@
 #include <timeapi.h>
 #pragma comment(lib, "winmm.lib")
 #include "guest/minidump_writer.h"
-#ifdef _WIN32
 #include "guest/exit_backstop.h"
 #include "guest/terminate_hook.h"
-#endif
 #else
 #include <execinfo.h>
 #include <pthread.h>
@@ -407,6 +405,49 @@ void usage() {
                  "                     [--watch-gpu-va <0xA-0xB|0xA+SIZE|textures:WxH[/WxH]|cs:0xHASH>[,...]]\n");
 }
 
+bool read_file_text(const char* path, std::string* out) {
+    out->clear();
+    std::FILE* f = std::fopen(path, "rb");
+    if (f == nullptr) {
+        return false;
+    }
+#ifdef _WIN32
+    const bool seek_ok = _fseeki64(f, 0, SEEK_END) == 0;
+    const int64_t end_pos = seek_ok ? _ftelli64(f) : -1;
+    if (end_pos >= 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
+#else
+    const bool seek_ok = fseeko(f, 0, SEEK_END) == 0;
+    const int64_t end_pos = seek_ok ? static_cast<int64_t>(ftello(f)) : -1;
+    if (end_pos >= 0 && fseeko(f, 0, SEEK_SET) == 0) {
+#endif
+        const size_t size = static_cast<size_t>(end_pos);
+        out->resize(size);
+        const size_t got = size != 0 ? std::fread(out->data(), 1, size, f) : 0;
+        const bool ok = got == size && !std::ferror(f);
+        std::fclose(f);
+        if (!ok) {
+            out->clear();
+        }
+        return ok;
+    }
+    char chunk[16384];
+    while (true) {
+        const size_t got = std::fread(chunk, 1, sizeof(chunk), f);
+        if (got != 0) {
+            out->append(chunk, got);
+        }
+        if (got < sizeof(chunk)) {
+            break;
+        }
+    }
+    const bool ok = !std::ferror(f);
+    std::fclose(f);
+    if (!ok) {
+        out->clear();
+    }
+    return ok;
+}
+
 bool parse_u64(const char* text, uint64_t& out) {
     char* end = nullptr;
     out = std::strtoull(text, &end, 0);
@@ -414,11 +455,70 @@ bool parse_u64(const char* text, uint64_t& out) {
 }
 
 bool parse(int argc, char** argv, Options& o) {
+    struct StringOpt {
+        std::string_view flag;
+        std::string Options::* member;
+    };
+    static constexpr StringOpt kStringOpts[] = {
+        {"--pgim", &Options::pgim},
+        {"--name", &Options::name},
+        {"--game-dir", &Options::game_dir},
+        {"--cwd", &Options::cwd},
+        {"--program-dir", &Options::program_dir},
+        {"--cmdline", &Options::cmdline},
+        {"--report", &Options::report},
+        {"--summary", &Options::summary},
+        {"--import-trace", &Options::import_trace},
+        {"--gpu-capture", &Options::gpu_capture},
+        {"--sandbox-id", &Options::sandbox_id},
+        {"--dump-pipelines", &Options::dump_pipelines},
+        {"--shader-pack", &Options::shader_pack},
+        {"--pipeline-warm-list", &Options::pipeline_warm_list},
+        {"--dawn-cache", &Options::dawn_cache},
+        {"--live-digest", &Options::live_digest},
+        {"--gpu-time-log", &Options::gpu_time_log},
+        {"--window-script", &Options::window_script},
+        {"--input-script", &Options::input_script},
+        {"--record-input", &Options::record_input},
+        {"--keymap", &Options::keymap_file},
+        {"--watch-gpu-va", &Options::watch_gpu_va},
+        {"--user-age-group", &Options::user_age_group},
+        {"--profile", &Options::profile},
+        {"--save-dir", &Options::save_dir},
+        {"--audio-dump", &Options::audio_dump},
+        {"--audio-mmcss", &Options::audio_mmcss},
+        {"--bcpack-tables", &Options::bcpack_tables},
+        {"--record-indirect-targets", &Options::record_indirect_targets},
+    };
+    struct U64Opt {
+        std::string_view flag;
+        uint64_t Options::* member;
+    };
+    static constexpr U64Opt kU64Opts[] = {
+        {"--max-calls", &Options::max_calls},
+        {"--max-ms", &Options::max_ms},
+        {"--watchdog-ms", &Options::watchdog_ms},
+        {"--stack", &Options::stack},
+        {"--host-stack-mb", &Options::host_stack_mb},
+        {"--survey-return", &Options::survey_return},
+        {"--import-trace-limit", &Options::import_trace_limit},
+        {"--console-mode", &Options::console_mode},
+        {"--gpu-capture-frames", &Options::gpu_capture_frames},
+        {"--gpu-capture-thin-uploads", &Options::gpu_capture_thin_uploads},
+        {"--arena-log-limit", &Options::arena_log_limit},
+        {"--gpu-capture-start-ms", &Options::gpu_capture_start_ms},
+        {"--dstorage-workers", &Options::dstorage_workers},
+        {"--profile-interval-us", &Options::profile_interval_us},
+        {"--profile-start-ms", &Options::profile_start_ms},
+        {"--wgpu-features", &Options::wgpu_features},
+    };
+
     for (int i = 1; i < argc; ++i) {
-        const std::string a = argv[i];
+        const char* raw_arg = argv[i];
+        const std::string_view a(raw_arg);
         auto value = [&](const char*& out) {
             if (i + 1 >= argc) {
-                std::fprintf(stderr, "%s needs a value\n", a.c_str());
+                std::fprintf(stderr, "%s needs a value\n", raw_arg);
                 return false;
             }
             out = argv[++i];
@@ -459,19 +559,21 @@ bool parse(int argc, char** argv, Options& o) {
             }
             std::string line;
             while (std::getline(pf, line)) {
-                const size_t hash = line.find('#');
-                if (hash != std::string::npos) line.resize(hash);
-                while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.pop_back();
-                const size_t b0 = line.find_first_not_of(" \t");
-                if (b0 == std::string::npos) continue;
-                line = line.substr(b0);
+                std::string_view sv(line);
+                const size_t hash = sv.find('#');
+                if (hash != std::string_view::npos) sv = sv.substr(0, hash);
+                while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' || sv.back() == '\r')) sv.remove_suffix(1);
+                const size_t b0 = sv.find_first_not_of(" \t");
+                if (b0 == std::string_view::npos) continue;
+                sv.remove_prefix(b0);
                 playgta6::guest::ProbeSpec ps;
                 std::string perr;
-                if (!playgta6::guest::parse_probe_spec(line, &ps, &perr)) {
-                    std::fprintf(stderr, "--probe-file %s: '%s': %s\n", argv[i], line.c_str(), perr.c_str());
+                if (!playgta6::guest::parse_probe_spec(sv, &ps, &perr)) {
+                    std::fprintf(stderr, "--probe-file %s: '%.*s': %s\n", argv[i], static_cast<int>(sv.size()),
+                                 sv.data(), perr.c_str());
                     return false;
                 }
-                o.probe_specs.push_back(line);
+                o.probe_specs.emplace_back(sv);
             }
         } else if (a == "--probe-out" && i + 1 < argc) {
             o.probe_out = argv[++i];
@@ -483,22 +585,22 @@ bool parse(int argc, char** argv, Options& o) {
                 std::fprintf(stderr, "--hw-watch '%s': %s\n", argv[i], herr.empty() ? "at most 4 slots" : herr.c_str());
                 return false;
             }
-            o.hw_watch.push_back(hs);
+            o.hw_watch.push_back(std::move(hs));
         } else if (a == "--hw-watch-out" && i + 1 < argc) {
             o.hw_watch_out = argv[++i];
         } else if (a == "--present-interval" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (v != "honor" && v != "min1") return false;
-            o.present_honor_interval = v == "honor";
+            const std::string_view val(argv[++i]);
+            if (val != "honor" && val != "min1") return false;
+            o.present_honor_interval = val == "honor";
         } else if (a == "--timer-resolution" && i + 1 < argc) {
-            const std::string v = argv[++i];
-            if (v != "1ms" && v != "default") return false;
-            playgta6::os::host_sleep::set_mode(v == "1ms" ? playgta6::os::host_sleep::Mode::OneMs
-                                                          : playgta6::os::host_sleep::Mode::Default);
+            const std::string_view val(argv[++i]);
+            if (val != "1ms" && val != "default") return false;
+            playgta6::os::host_sleep::set_mode(val == "1ms" ? playgta6::os::host_sleep::Mode::OneMs
+                                                            : playgta6::os::host_sleep::Mode::Default);
         } else if (a == "--profile-guest" || a.rfind("--profile-guest=", 0) == 0) {
             o.profile_guest = true;
             if (a.size() > 15) {
-                if (!parse_u64(a.substr(16).c_str(), o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
+                if (!parse_u64(raw_arg + 16, o.profile_guest_hz) || o.profile_guest_hz == 0) return false;
             }
         } else if (a == "--profile-split-ms" && i + 1 < argc) {
             if (!playgta6::guest::parse_profile_splits(argv[++i], o.profile_split_ms)) {
@@ -540,9 +642,9 @@ bool parse(int argc, char** argv, Options& o) {
             o.gpu_error_scopes = true;
         } else if (a == "--submit-budget-ms" && i + 1 < argc) {
             char* end = nullptr;
-            const long long v = std::strtoll(argv[++i], &end, 10);
-            if (!end || *end || v < 0) return false;
-            o.submit_budget_ms = v;
+            const long long val = std::strtoll(argv[++i], &end, 10);
+            if (!end || *end || val < 0) return false;
+            o.submit_budget_ms = val;
         } else if (a == "--split-passes") {
             o.split_passes = true;
         } else if (a == "--no-split-passes") {
@@ -603,18 +705,17 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--skip-shader-file" && i + 1 < argc) {
             const std::string path = argv[++i];
-            std::ifstream f(path, std::ios::binary);
-            std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::string text;
             std::string err;
-            if (!f || !o.quarantine.add_text(text, false, path, &err)) {
-                std::fprintf(stderr, "--skip-shader-file: %s\n", f ? err.c_str() : ("cannot read " + path).c_str());
+            const bool read_ok = read_file_text(path.c_str(), &text);
+            if (!read_ok || !o.quarantine.add_text(text, false, path, &err)) {
+                std::fprintf(stderr, "--skip-shader-file: %s\n", read_ok ? err.c_str() : ("cannot read " + path).c_str());
                 return false;
             }
         } else if (a == "--auto-quarantine" && i + 1 < argc) {
             o.auto_quarantine = argv[++i];
-            std::ifstream f(o.auto_quarantine, std::ios::binary);
-            if (f) {  // a missing file is fine: it is created on the first failure
-                std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            std::string text;
+            if (read_file_text(o.auto_quarantine.c_str(), &text)) {  // a missing file is fine: it is created on the first failure
                 std::string err;
                 if (!o.quarantine.add_text(text, false, o.auto_quarantine, &err)) {
                     std::fprintf(stderr, "--auto-quarantine: %s\n", err.c_str());
@@ -633,9 +734,9 @@ bool parse(int argc, char** argv, Options& o) {
             }
         } else if (a == "--max-fps" && i + 1 < argc) {
             char* end = nullptr;
-            const unsigned long v = std::strtoul(argv[++i], &end, 10);
-            if (!end || *end || v > 100000) return false;
-            o.max_fps = static_cast<uint32_t>(v);
+            const unsigned long val = std::strtoul(argv[++i], &end, 10);
+            if (!end || *end || val > 100000) return false;
+            o.max_fps = static_cast<uint32_t>(val);
         } else if (a == "--window-size" && i + 1 < argc) {
             unsigned w = 0, h = 0;
             if (std::sscanf(argv[++i], "%ux%u", &w, &h) != 2 || w == 0 || h == 0) return false;
@@ -651,77 +752,33 @@ bool parse(int argc, char** argv, Options& o) {
             o.audio_out = true;
         } else if (a == "-h" || a == "--help") {
             return false;
-        } else if (a == "--pgim" || a == "--name" || a == "--game-dir" || a == "--cwd" ||
-                   a == "--program-dir" ||
-                   a == "--cmdline" || a == "--report" || a == "--summary" || a == "--import-trace" ||
-                   a == "--gpu-capture" || a == "--sandbox-id" || a == "--dump-pipelines" ||
-                   a == "--shader-pack" || a == "--pipeline-warm-list" || a == "--dawn-cache" || a == "--live-digest" || a == "--gpu-time-log" || a == "--window-script" || a == "--input-script" || a == "--record-input" || a == "--keymap" || a == "--watch-gpu-va" ||
-                   a == "--user-age-group" || a == "--profile" || a == "--save-dir" || a == "--audio-dump" || a == "--audio-mmcss" ||
-                   a == "--bcpack-tables" || a == "--record-indirect-targets") {
-            if (!value(v)) {
-                return false;
-            }
-            std::string& target = a == "--pgim"       ? o.pgim
-                                  : a == "--gpu-capture" ? o.gpu_capture
-                                  : a == "--sandbox-id" ? o.sandbox_id
-                                  : a == "--dump-pipelines" ? o.dump_pipelines
-                                  : a == "--shader-pack" ? o.shader_pack
-                                  : a == "--pipeline-warm-list" ? o.pipeline_warm_list
-                                  : a == "--dawn-cache" ? o.dawn_cache
-                                  : a == "--live-digest" ? o.live_digest
-                                  : a == "--gpu-time-log" ? o.gpu_time_log
-                                  : a == "--window-script" ? o.window_script
-                                  : a == "--input-script" ? o.input_script
-                                  : a == "--record-input" ? o.record_input
-                                  : a == "--keymap" ? o.keymap_file
-                                  : a == "--watch-gpu-va" ? o.watch_gpu_va
-                                  : a == "--user-age-group" ? o.user_age_group
-                                  : a == "--save-dir" ? o.save_dir
-                                  : a == "--audio-dump" ? o.audio_dump
-                                  : a == "--audio-mmcss" ? o.audio_mmcss
-                                  : a == "--bcpack-tables" ? o.bcpack_tables
-                                  : a == "--record-indirect-targets" ? o.record_indirect_targets
-                                  : a == "--profile" ? o.profile
-                                  : a == "--program-dir" ? o.program_dir
-                                  : a == "--name"     ? o.name
-                                  : a == "--game-dir" ? o.game_dir
-                                  : a == "--cwd"      ? o.cwd
-                                  : a == "--cmdline"  ? o.cmdline
-                                  : a == "--report"   ? o.report
-                                  : a == "--import-trace" ? o.import_trace
-                                                      : o.summary;
-            target = v;
-        } else if (a == "--max-calls" || a == "--max-ms" || a == "--watchdog-ms" || a == "--stack" ||
-                   a == "--host-stack-mb" || a == "--survey-return" || a == "--import-trace-limit" ||
-                   a == "--console-mode" || a == "--gpu-capture-frames" || a == "--gpu-capture-thin-uploads" || a == "--arena-log-limit" ||
-                   a == "--gpu-capture-start-ms" ||
-                   a == "--dstorage-workers" || a == "--profile-interval-us" || a == "--profile-start-ms" || a == "--wgpu-features") {
-            if (!value(v)) {
-                return false;
-            }
-            uint64_t& target = a == "--max-calls"     ? o.max_calls
-                               : a == "--gpu-capture-frames" ? o.gpu_capture_frames
-                               : a == "--gpu-capture-thin-uploads" ? o.gpu_capture_thin_uploads
-                               : a == "--gpu-capture-start-ms" ? o.gpu_capture_start_ms
-                               : a == "--arena-log-limit" ? o.arena_log_limit
-                               : a == "--console-mode" ? o.console_mode
-                               : a == "--dstorage-workers" ? o.dstorage_workers
-                               : a == "--profile-interval-us" ? o.profile_interval_us
-                               : a == "--profile-start-ms" ? o.profile_start_ms
-                               : a == "--wgpu-features" ? o.wgpu_features
-                               : a == "--max-ms"      ? o.max_ms
-                               : a == "--watchdog-ms" ? o.watchdog_ms
-                               : a == "--import-trace-limit" ? o.import_trace_limit
-                               : a == "--survey-return" ? o.survey_return
-                               : a == "--stack"       ? o.stack
-                                                      : o.host_stack_mb;
-            if (!parse_u64(v, target)) {
-                std::fprintf(stderr, "%s needs a number\n", a.c_str());
-                return false;
-            }
         } else {
-            std::fprintf(stderr, "unknown option %s\n", a.c_str());
-            return false;
+            bool matched = false;
+            for (const StringOpt& opt : kStringOpts) {
+                if (a == opt.flag) {
+                    if (!value(v)) return false;
+                    o.*(opt.member) = v;
+                    matched = true;
+                    break;
+                }
+            }
+            if (!matched) {
+                for (const U64Opt& opt : kU64Opts) {
+                    if (a == opt.flag) {
+                        if (!value(v)) return false;
+                        if (!parse_u64(v, o.*(opt.member))) {
+                            std::fprintf(stderr, "%s needs a number\n", raw_arg);
+                            return false;
+                        }
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if (!matched) {
+                std::fprintf(stderr, "unknown option %s\n", raw_arg);
+                return false;
+            }
         }
     }
     if (playgta6::os::gdk::provider::UserAgeGroup group{};
@@ -764,13 +821,32 @@ bool parse(int argc, char** argv, Options& o) {
 class FileReader final : public os::pgim::ImageReader {
 public:
     bool open(const std::string& path) {
+        if (file_ != nullptr) {
+            std::fclose(file_);
+            file_ = nullptr;
+        }
+        size_ = 0;
+        pos_ = 0;
         file_ = std::fopen(path.c_str(), "rb");
         if (file_ == nullptr) {
             return false;
         }
-        std::error_code ec;
-        size_ = std::filesystem::file_size(path, ec);
-        return !ec;
+#ifdef _WIN32
+        const bool seek_ok = _fseeki64(file_, 0, SEEK_END) == 0;
+        const int64_t end_pos = seek_ok ? _ftelli64(file_) : -1;
+        if (end_pos < 0 || _fseeki64(file_, 0, SEEK_SET) != 0) {
+#else
+        const bool seek_ok = fseeko(file_, 0, SEEK_END) == 0;
+        const int64_t end_pos = seek_ok ? static_cast<int64_t>(ftello(file_)) : -1;
+        if (end_pos < 0 || fseeko(file_, 0, SEEK_SET) != 0) {
+#endif
+            std::fclose(file_);
+            file_ = nullptr;
+            return false;
+        }
+        size_ = static_cast<uint64_t>(end_pos);
+        pos_ = 0;
+        return true;
     }
     ~FileReader() override {
         if (file_ != nullptr) {
@@ -782,21 +858,36 @@ public:
         if (offset > size_ || len > size_ - offset) {
             return false;
         }
+        if (len == 0) {
+            return true;
+        }
+        if (offset != pos_) {
 #ifdef _WIN32
-        if (_fseeki64(file_, static_cast<int64_t>(offset), SEEK_SET) != 0) {
-            return false;
-        }
+            if (_fseeki64(file_, static_cast<int64_t>(offset), SEEK_SET) != 0) {
+                pos_ = UINT64_MAX;
+                return false;
+            }
 #else
-        if (fseeko(file_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+            if (fseeko(file_, static_cast<off_t>(offset), SEEK_SET) != 0) {
+                pos_ = UINT64_MAX;
+                return false;
+            }
+#endif
+            pos_ = offset;
+        }
+        const size_t got = std::fread(dst, 1, len, file_);
+        if (got != len) {
+            pos_ = UINT64_MAX;
             return false;
         }
-#endif
-        return std::fread(dst, 1, len, file_) == len;
+        pos_ += got;
+        return true;
     }
 
 private:
     std::FILE* file_ = nullptr;
     uint64_t size_ = 0;
+    uint64_t pos_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -806,6 +897,13 @@ private:
 class DirectoryServer {
 public:
     explicit DirectoryServer(std::filesystem::path root) : root_(std::move(root)) {}
+    ~DirectoryServer() {
+        for (auto& [_, entry] : files_) {
+            if (entry.file != nullptr) {
+                std::fclose(entry.file);
+            }
+        }
+    }
 
     void handle(os::HttpfsMailbox& mb) {
         using os::HttpfsMailboxClient;
@@ -814,8 +912,10 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         switch (static_cast<HttpfsOp>(mb.op)) {
             case HttpfsOp::Open: {
-                std::string rel(reinterpret_cast<const char*>(mb.payload),
-                                static_cast<size_t>(std::min<uint64_t>(mb.length, os::kHttpfsPayloadBytes)));
+                const size_t raw_len = static_cast<size_t>(std::min<uint64_t>(mb.length, os::kHttpfsPayloadBytes));
+                const char* raw_ptr = reinterpret_cast<const char*>(mb.payload);
+                const char* nul = static_cast<const char*>(std::memchr(raw_ptr, '\0', raw_len));
+                std::string rel(raw_ptr, nul != nullptr ? static_cast<size_t>(nul - raw_ptr) : raw_len);
                 std::replace(rel.begin(), rel.end(), '\\', '/');
                 const std::filesystem::path path = std::filesystem::path(rel).lexically_normal();
                 if (rel.empty() || path.is_absolute() || path.has_root_name() ||
@@ -833,8 +933,7 @@ public:
                     return;
                 }
                 const int32_t handle = next_++;
-                files_[handle] = f;
-                opened_.push_back(rel);
+                files_.emplace(handle, OpenFile{f, 0});
                 HttpfsMailboxClient::complete_response(mb, handle, HttpfsStatus::ResponseReady);
                 return;
             }
@@ -846,12 +945,26 @@ public:
                 }
                 const size_t cap = mb.payload_capacity == 0 ? os::kHttpfsPayloadBytes : mb.payload_capacity;
                 const size_t len = static_cast<size_t>(std::min<uint64_t>(mb.length, cap));
+                OpenFile& entry = it->second;
+                if (mb.offset != entry.pos) {
 #ifdef _WIN32
-                _fseeki64(it->second, static_cast<int64_t>(mb.offset), SEEK_SET);
+                    if (_fseeki64(entry.file, static_cast<int64_t>(mb.offset), SEEK_SET) == 0) {
+                        entry.pos = mb.offset;
+                    } else {
+                        entry.pos = UINT64_MAX;
+                    }
 #else
-                fseeko(it->second, static_cast<off_t>(mb.offset), SEEK_SET);
+                    if (fseeko(entry.file, static_cast<off_t>(mb.offset), SEEK_SET) == 0) {
+                        entry.pos = mb.offset;
+                    } else {
+                        entry.pos = UINT64_MAX;
+                    }
 #endif
-                const size_t n = std::fread(mb.payload, 1, len, it->second);
+                }
+                const size_t n = std::fread(mb.payload, 1, len, entry.file);
+                if (entry.pos != UINT64_MAX) {
+                    entry.pos += n;
+                }
                 HttpfsMailboxClient::complete_response(mb, static_cast<int64_t>(n), HttpfsStatus::ResponseReady);
                 return;
             }
@@ -861,7 +974,7 @@ public:
                     HttpfsMailboxClient::complete_response(mb, -9, HttpfsStatus::Error);
                     return;
                 }
-                std::fclose(it->second);
+                std::fclose(it->second.file);
                 files_.erase(it);
                 HttpfsMailboxClient::complete_response(mb, 0, HttpfsStatus::ResponseReady);
                 return;
@@ -872,10 +985,14 @@ public:
     }
 
 private:
+    struct OpenFile {
+        std::FILE* file = nullptr;
+        uint64_t pos = 0;
+    };
+
     std::filesystem::path root_;
     std::mutex mutex_;
-    std::unordered_map<int32_t, std::FILE*> files_;
-    std::vector<std::string> opened_;
+    std::unordered_map<int32_t, OpenFile> files_;
     uint32_t missed_ = 0;
     int32_t next_ = 1;
 };
@@ -940,18 +1057,22 @@ void profile_host_thread_started(uint32_t thread_id) {
 
 // Host function containing `pc` from the harness PDB (build_native_boot.py --debug-info) or a
 // system module's exports, or "" (no symbols). Only the sampler thread calls it (DbgHelp is
-// single-threaded); results are cached per PC.
-std::string profile_symbol(uint64_t pc) {
+// single-threaded); results are cached per PC (bounded to prevent unbounded growth).
+const std::string& profile_symbol(uint64_t pc) {
+    static constexpr size_t kMaxSymbolCache = 65536;
+    static const std::string kEmpty;
     static bool initialized = false;
     static bool available = false;
     static std::unordered_map<uint64_t, std::string> cache;
+    static std::string scratch;
     if (!initialized) {
         initialized = true;
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS);
         available = SymInitialize(GetCurrentProcess(), nullptr, TRUE) != FALSE;
+        cache.reserve(4096);
     }
     if (!available) {
-        return {};
+        return kEmpty;
     }
     const auto it = cache.find(pc);
     if (it != cache.end()) {
@@ -962,12 +1083,14 @@ std::string profile_symbol(uint64_t pc) {
     info->SizeOfStruct = sizeof(SYMBOL_INFO);
     info->MaxNameLen = 255;
     DWORD64 displacement = 0;
-    std::string name;
+    scratch.clear();
     if (SymFromAddr(GetCurrentProcess(), pc, &displacement, info)) {
-        name.assign(info->Name, info->NameLen);
+        scratch.assign(info->Name, info->NameLen);
     }
-    cache.emplace(pc, name);
-    return name;
+    if (cache.size() < kMaxSymbolCache) {
+        return cache.emplace(pc, scratch).first->second;
+    }
+    return scratch;
 }
 
 // The return address of the function containing `ctx.Rip`: a leaf function (no unwind data) has
@@ -994,17 +1117,58 @@ uint64_t profile_caller(const CONTEXT& ctx, uint64_t top) {
     return faulted ? 0 : unwound.Rip;
 }
 
-std::string profile_module(uint64_t pc) {
+// Cached host module lookup (sampler thread only): avoids per-frame GetModuleHandleExW /
+// GetModuleFileNameA syscalls at 1 kHz.
+const std::string& profile_module(uint64_t pc) {
+    static const std::string kRuntime("runtime");
+    static HMODULE self_mod = GetModuleHandleW(nullptr);
+    static uint64_t self_base = 0;
+    static uint64_t self_end = 0;
+    static std::map<uint64_t, std::pair<uint64_t, std::string>> mods;
+    static uint64_t last_base = 0;
+    static uint64_t last_end = 0;
+    static const std::string* last_name = nullptr;
+    if (self_base == 0 && self_mod != nullptr) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(self_mod);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(self_mod) + dos->e_lfanew);
+        self_base = reinterpret_cast<uint64_t>(self_mod);
+        self_end = self_base + nt->OptionalHeader.SizeOfImage;
+    }
+    if (pc >= self_base && pc < self_end) {
+        return kRuntime;
+    }
+    if (last_name != nullptr && pc >= last_base && pc < last_end) {
+        return *last_name;
+    }
+    auto it = mods.upper_bound(pc);
+    if (it != mods.begin()) {
+        --it;
+        if (pc < it->second.first) {
+            last_base = it->first;
+            last_end = it->second.first;
+            last_name = &it->second.second;
+            return *last_name;
+        }
+    }
     HMODULE module = nullptr;
     if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCWSTR>(static_cast<uintptr_t>(pc)), &module) &&
-        module != GetModuleHandleW(nullptr)) {
+        module != self_mod) {
         char path[MAX_PATH] = {};
         GetModuleFileNameA(module, path, MAX_PATH);
         const char* base = std::strrchr(path, '\\');
-        return std::string("os ") + (base != nullptr ? base + 1 : path);
+        std::string label = std::string("os ") + (base != nullptr ? base + 1 : path);
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(module);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(module) + dos->e_lfanew);
+        const uint64_t b = reinterpret_cast<uint64_t>(module);
+        const uint64_t end = b + nt->OptionalHeader.SizeOfImage;
+        auto [inserted, _] = mods.insert_or_assign(b, std::make_pair(end, std::move(label)));
+        last_base = b;
+        last_end = end;
+        last_name = &inserted->second.second;
+        return *last_name;
     }
-    return "runtime";
+    return kRuntime;
 }
 
 std::string profile_label(const CONTEXT& ctx, uint64_t top, uint32_t thread_id) {
@@ -1016,9 +1180,10 @@ std::string profile_label(const CONTEXT& ctx, uint64_t top, uint32_t thread_id) 
         return text;
     }
     std::string where = profile_module(pc);
-    const std::string symbol = profile_symbol(pc);
+    const std::string& symbol = profile_symbol(pc);
     if (!symbol.empty()) {
-        where += " " + symbol;
+        where.push_back(' ');
+        where.append(symbol);
     }
     // In a system DLL: name who called it (a memchr or a wait says little without its caller).
     if (where.compare(0, 3, "os ") == 0) {
@@ -1027,56 +1192,85 @@ std::string profile_label(const CONTEXT& ctx, uint64_t top, uint32_t thread_id) 
             if (const uint64_t fn = guest::guest_function_for_host_pc(caller, &caller_offset)) {
                 char text[48];
                 std::snprintf(text, sizeof(text), " <- guest sub_%" PRIX64, fn);
-                where += text;
+                where.append(text);
             } else {
-                const std::string caller_symbol = profile_symbol(caller);
-                where += " <- " + (caller_symbol.empty() ? profile_module(caller) : caller_symbol);
+                const std::string& caller_symbol = profile_symbol(caller);
+                where.append(" <- ");
+                where.append(caller_symbol.empty() ? profile_module(caller) : caller_symbol);
             }
         }
     }
     const std::string last = guest::guest_thread_last_import(thread_id);
-    return where + " (last import " + (last.empty() ? "none" : last) + ")";
+    where.append(" (last import ");
+    where.append(last.empty() ? "none" : last);
+    where.push_back(')');
+    return where;
 }
 
 // ---- --profile-guest: per-function flat + inclusive counts with collapsed stacks -----------------
 struct GuestProfileThread {
     uint64_t samples = 0;
     uint64_t guest = 0, runtime = 0, os = 0;
-    std::map<std::string, uint64_t> flat;
-    std::map<std::string, uint64_t> inclusive;
-    std::map<std::string, uint64_t> os_leaf;
-    std::map<std::string, uint64_t> entry;  // outermost guest function
+    std::unordered_map<std::string, uint64_t> flat;
+    std::unordered_map<std::string, uint64_t> inclusive;
+    std::unordered_map<std::string, uint64_t> os_leaf;
+    std::unordered_map<std::string, uint64_t> entry;  // outermost guest function
 };
 std::map<uint32_t, GuestProfileThread> g_gp_threads;
-std::map<std::string, uint64_t> g_gp_collapsed;
+std::unordered_map<std::string, uint64_t> g_gp_collapsed;
 playgta6::guest::ProfileWindows g_gp_windows;  // --profile-split-ms, one collapsed map per window
 size_t g_gp_window = 0;
 uint64_t g_gp_dropped_stacks = 0;
 uint64_t g_gp_rounds = 0;
 double g_gp_elapsed_ms = 0;
+bool g_profile_timer_raised = false;
 constexpr size_t kGpMaxFrames = 40;
 constexpr size_t kGpMaxCollapsedKeys = 200000;
+constexpr size_t kGpMaxFrameCache = 65536;
+
+struct CachedGpFrame {
+    std::string label;
+    int kind = 0;  // 0 guest, 1 runtime (our harness), 2 OS
+};
 
 // Function-only label of a host PC: sub_<guest VA> for lifted code, else module!symbol or
-// runtime+rva. kind: 0 guest, 1 runtime (our harness), 2 OS.
-std::string gp_frame_label(uint64_t pc, int* kind) {
+// runtime+rva. Cached per PC (bounded) on the sampler thread to avoid per-frame syscalls/allocs.
+const CachedGpFrame& gp_frame_label(uint64_t pc) {
+    static std::unordered_map<uint64_t, CachedGpFrame> cache;
+    static CachedGpFrame scratch;
+    static const uint64_t self_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)));
+    if (const auto it = cache.find(pc); it != cache.end()) {
+        return it->second;
+    }
+    CachedGpFrame frame;
     uint64_t offset = 0;
     char text[96];
     if (const uint64_t fn = guest::guest_function_for_host_pc(pc, &offset)) {
         std::snprintf(text, sizeof(text), "sub_%" PRIX64, fn);
-        *kind = 0;
-        return text;
+        frame.label = text;
+        frame.kind = 0;
+    } else {
+        const std::string& module = profile_module(pc);
+        frame.kind = module == "runtime" ? 1 : 2;
+        const std::string& symbol = profile_symbol(pc);
+        if (!symbol.empty()) {
+            if (frame.kind == 2 && module.size() > 3) {
+                frame.label.reserve(module.size() - 3 + 1 + symbol.size());
+                frame.label.append(module, 3, std::string::npos);
+                frame.label.push_back('!');
+            }
+            frame.label.append(symbol);
+        } else {
+            std::snprintf(text, sizeof(text), "%s+0x%" PRIX64, frame.kind == 2 ? module.c_str() : "runtime",
+                          pc - self_base);
+            frame.label = text;
+        }
     }
-    const std::string module = profile_module(pc);
-    *kind = module == "runtime" ? 1 : 2;
-    const std::string symbol = profile_symbol(pc);
-    if (!symbol.empty()) {
-        return (*kind == 2 ? module.substr(3) + "!" : std::string()) + symbol;
+    if (cache.size() < kGpMaxFrameCache) {
+        return cache.emplace(pc, std::move(frame)).first->second;
     }
-    HMODULE self = GetModuleHandleW(nullptr);
-    std::snprintf(text, sizeof(text), "%s+0x%" PRIX64, *kind == 2 ? module.c_str() : "runtime",
-                  pc - static_cast<uint64_t>(reinterpret_cast<uintptr_t>(self)));
-    return text;
+    scratch = std::move(frame);
+    return scratch;
 }
 
 // Walks up to kGpMaxFrames return addresses from the sampled context (virtual unwind on the live
@@ -1117,96 +1311,154 @@ void gp_record(uint32_t thread_id, const CONTEXT& ctx, uint64_t top) {
     }
     GuestProfileThread& t = g_gp_threads[thread_id];
     ++t.samples;
-    std::string stack = "thread_" + std::to_string(thread_id);
-    std::vector<std::string> seen;
-    std::string outer_guest;
+    // Sampler-local reusable buffers: zero per-sample vector/string reallocations.
+    static std::string stack;
+    static std::vector<std::string_view> seen;
+    if (stack.capacity() < 1024) stack.reserve(1024);
+    if (seen.capacity() < kGpMaxFrames) seen.reserve(kGpMaxFrames);
+    stack.clear();
+    seen.clear();
+    char tid_buf[32];
+    const int tid_len = std::snprintf(tid_buf, sizeof(tid_buf), "thread_%u", thread_id);
+    if (tid_len > 0) stack.append(tid_buf, static_cast<size_t>(tid_len));
+
+    const std::string* outer_guest = nullptr;
     for (size_t i = n; i-- > 0;) {  // root first
-        int kind = 0;
-        const std::string label = gp_frame_label(pcs[i], &kind);
-        stack += ";" + label;
-        if (kind == 0 && outer_guest.empty()) {
-            outer_guest = label;
+        const CachedGpFrame& frame = gp_frame_label(pcs[i]);
+        const std::string& label = frame.label;
+        stack.push_back(';');
+        stack.append(label);
+        if (frame.kind == 0 && outer_guest == nullptr) {
+            outer_guest = &label;
         }
-        if (std::find(seen.begin(), seen.end(), label) == seen.end()) {
-            seen.push_back(label);
+        const std::string_view sv(label);
+        bool dup = false;
+        for (std::string_view prev : seen) {
+            if (prev.data() == sv.data() || prev == sv) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            seen.push_back(sv);
             ++t.inclusive[label];
         }
         if (i == 0) {
             ++t.flat[label];
-            (kind == 0 ? t.guest : kind == 1 ? t.runtime : t.os) += 1;
-            if (kind == 2) {
+            (frame.kind == 0 ? t.guest : frame.kind == 1 ? t.runtime : t.os) += 1;
+            if (frame.kind == 2) {
                 ++t.os_leaf[label];
             }
         }
     }
-    if (!outer_guest.empty()) {
-        ++t.entry[outer_guest];
+    if (outer_guest != nullptr) {
+        ++t.entry[*outer_guest];
     }
     g_gp_windows.add(g_gp_window, stack);
     auto it = g_gp_collapsed.find(stack);
     if (it != g_gp_collapsed.end()) {
         ++it->second;
     } else if (g_gp_collapsed.size() < kGpMaxCollapsedKeys) {
-        g_gp_collapsed.emplace(std::move(stack), 1);
+        g_gp_collapsed.emplace(stack, 1);
     } else {
         ++g_gp_dropped_stacks;
     }
 }
 
-std::string gp_json_escape(const std::string& in) {
-    std::string out;
+void gp_append_json_escaped(std::string& out, const std::string& in) {
     for (char c : in) {
-        if (c == '"' || c == '\\') out += '\\';
-        out += (static_cast<unsigned char>(c) < 0x20) ? ' ' : c;
+        if (c == '"' || c == '\\') out.push_back('\\');
+        out.push_back(static_cast<unsigned char>(c) < 0x20 ? ' ' : c);
     }
-    return out;
 }
 
-std::string gp_top_json(const std::map<std::string, uint64_t>& m, uint64_t total, size_t limit) {
-    std::vector<std::pair<uint64_t, std::string>> v;
-    for (const auto& [k, n] : m) v.emplace_back(n, k);
-    std::sort(v.rbegin(), v.rend());
-    std::string o = "[";
+std::string gp_top_json(const std::unordered_map<std::string, uint64_t>& m, uint64_t total, size_t limit) {
+    std::vector<std::pair<uint64_t, const std::string*>> v;
+    v.reserve(m.size());
+    for (const auto& [k, n] : m) v.emplace_back(n, &k);
+    const size_t keep = std::min(v.size(), limit);
+    std::partial_sort(v.begin(), v.begin() + static_cast<std::ptrdiff_t>(keep), v.end(),
+                      [](const auto& a, const auto& b) {
+                          return a.first != b.first ? a.first > b.first : *a.second > *b.second;
+                      });
+    std::string o;
+    o.reserve(keep * 96 + 4);
+    o.push_back('[');
     char buf[64];
-    for (size_t i = 0; i < v.size() && i < limit; ++i) {
-        std::snprintf(buf, sizeof(buf), "%.1f", 100.0 * v[i].first / std::max<uint64_t>(1, total));
-        o += std::string(i ? ", " : "") + "{\"fn\": \"" + gp_json_escape(v[i].second) +
-             "\", \"samples\": " + std::to_string(v[i].first) + ", \"pct\": " + buf + "}";
+    const uint64_t denom = std::max<uint64_t>(1, total);
+    for (size_t i = 0; i < keep; ++i) {
+        if (i != 0) o.append(", ", 2);
+        o.append("{\"fn\": \"", 8);
+        gp_append_json_escaped(o, *v[i].second);
+        const int len = std::snprintf(buf, sizeof(buf), "\", \"samples\": %" PRIu64 ", \"pct\": %.1f}", v[i].first,
+                                      100.0 * static_cast<double>(v[i].first) / static_cast<double>(denom));
+        if (len > 0) o.append(buf, static_cast<size_t>(len));
     }
-    return o + "]";
+    o.push_back(']');
+    return o;
 }
 
 void gp_finish() {
     uint64_t total = 0;
     std::string threads;
+    threads.reserve(g_gp_threads.size() * 2048);
+    char num[192];
     for (const auto& [id, t] : g_gp_threads) {
         total += t.samples;
-        std::string entry;
+        const std::string* entry = nullptr;
         uint64_t best = 0;
         for (const auto& [label, n] : t.entry) {
-            if (n > best) {
+            if (n > best || (n == best && (entry == nullptr || label < *entry))) {
                 best = n;
-                entry = label;
+                entry = &label;
             }
         }
-        threads += std::string(threads.empty() ? "" : ",\n") + "    {\"thread_id\": " + std::to_string(id) +
-                   ", \"entry\": \"" + gp_json_escape(entry) + "\", \"samples\": " + std::to_string(t.samples) +
-                   ", \"in_guest_code\": " + std::to_string(t.guest) + ", \"in_runtime\": " +
-                   std::to_string(t.runtime) + ", \"in_os\": " + std::to_string(t.os) + ",\n     \"flat\": " +
-                   gp_top_json(t.flat, t.samples, 15) + ",\n     \"inclusive\": " +
-                   gp_top_json(t.inclusive, t.samples, 15) + ",\n     \"os_leaf\": " +
-                   gp_top_json(t.os_leaf, t.samples, 8) + "}";
+        if (!threads.empty()) threads.append(",\n", 2);
+        int len = std::snprintf(num, sizeof(num), "    {\"thread_id\": %u, \"entry\": \"", id);
+        if (len > 0) threads.append(num, static_cast<size_t>(len));
+        if (entry != nullptr) gp_append_json_escaped(threads, *entry);
+        len = std::snprintf(num, sizeof(num),
+                            "\", \"samples\": %" PRIu64 ", \"in_guest_code\": %" PRIu64 ", \"in_runtime\": %" PRIu64
+                            ", \"in_os\": %" PRIu64 ",\n     \"flat\": ",
+                            t.samples, t.guest, t.runtime, t.os);
+        if (len > 0) threads.append(num, static_cast<size_t>(len));
+        threads.append(gp_top_json(t.flat, t.samples, 15));
+        threads.append(",\n     \"inclusive\": ");
+        threads.append(gp_top_json(t.inclusive, t.samples, 15));
+        threads.append(",\n     \"os_leaf\": ");
+        threads.append(gp_top_json(t.os_leaf, t.samples, 8));
+        threads.push_back('}');
     }
     char head[320];
-    std::snprintf(head, sizeof(head),
-                  "{\"requested_hz\": %" PRIu64 ", \"rounds\": %" PRIu64 ", \"elapsed_ms\": %.0f, \"achieved_hz\": %.0f, "
-                  "\"samples\": %" PRIu64 ", \"dropped_stacks\": %" PRIu64 ",\n",
-                  g_options.profile_guest_hz, g_gp_rounds, g_gp_elapsed_ms,
-                  g_gp_elapsed_ms > 0 ? g_gp_rounds * 1000.0 / g_gp_elapsed_ms : 0.0, total, g_gp_dropped_stacks);
-    g_guest_profile_json = std::string(head) + "   \"threads\": [\n" + threads + "]}";
+    const int head_len = std::snprintf(
+        head, sizeof(head),
+        "{\"requested_hz\": %" PRIu64 ", \"rounds\": %" PRIu64 ", \"elapsed_ms\": %.0f, \"achieved_hz\": %.0f, "
+        "\"samples\": %" PRIu64 ", \"dropped_stacks\": %" PRIu64 ",\n",
+        g_options.profile_guest_hz, g_gp_rounds, g_gp_elapsed_ms,
+        g_gp_elapsed_ms > 0 ? static_cast<double>(g_gp_rounds) * 1000.0 / g_gp_elapsed_ms : 0.0, total,
+        g_gp_dropped_stacks);
+    g_guest_profile_json.clear();
+    g_guest_profile_json.reserve(static_cast<size_t>(head_len > 0 ? head_len : 0) + threads.size() + 32);
+    if (head_len > 0) g_guest_profile_json.append(head, static_cast<size_t>(head_len));
+    g_guest_profile_json.append("   \"threads\": [\n");
+    g_guest_profile_json.append(threads);
+    g_guest_profile_json.append("]}");
+
+    std::vector<const std::pair<const std::string, uint64_t>*> sorted_stacks;
+    sorted_stacks.reserve(g_gp_collapsed.size());
+    size_t collapsed_bytes = 0;
+    for (const auto& kv : g_gp_collapsed) {
+        sorted_stacks.push_back(&kv);
+        collapsed_bytes += kv.first.size() + 24;
+    }
+    std::sort(sorted_stacks.begin(), sorted_stacks.end(),
+              [](const auto* a, const auto* b) { return a->first < b->first; });
     std::string collapsed;
-    for (const auto& [stack, n] : g_gp_collapsed) {
-        collapsed += stack + " " + std::to_string(n) + "\n";
+    collapsed.reserve(collapsed_bytes);
+    for (const auto* kv : sorted_stacks) {
+        collapsed.append(kv->first);
+        const int nlen = std::snprintf(num, sizeof(num), " %" PRIu64 "\n", kv->second);
+        if (nlen > 0) collapsed.append(num, static_cast<size_t>(nlen));
     }
     const std::string path = g_options.report + ".guest-profile.collapsed.txt";
     write_text(path, collapsed);
@@ -1223,15 +1475,16 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
     g_gp_windows.configure(g_options.profile_split_ms.size(), kGpMaxCollapsedKeys);
     const auto begin = std::chrono::steady_clock::now();
     std::chrono::steady_clock::time_point sampling_begin{};
+    std::vector<SampledThread> threads;
+    threads.reserve(64);
     while (!g_profile_stop.load(std::memory_order_relaxed)) {
         if (std::chrono::steady_clock::now() - begin < std::chrono::milliseconds(start_ms)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             continue;
         }
-        std::vector<SampledThread> threads;
         {
             std::lock_guard<std::mutex> lock(g_profile_mutex);
-            threads = g_profile_threads;
+            threads.assign(g_profile_threads.begin(), g_profile_threads.end());
         }
         const auto run_ms = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - begin).count());
@@ -1268,12 +1521,14 @@ void profile_loop(uint64_t interval_us, uint64_t start_ms) {
 
 void start_profile() {
     if (g_options.profile_guest) {
-        timeBeginPeriod(1);  // 1 ms sleeps for a 1 kHz sampler
+        if (timeBeginPeriod(1) == TIMERR_NOERROR) {  // 1 ms sleeps for a 1 kHz sampler
+            g_profile_timer_raised = true;
+        }
         g_profile_thread = std::thread(profile_loop, std::max<uint64_t>(100, 1000000 / g_options.profile_guest_hz),
-                                    g_options.profile_start_ms);
+                                       g_options.profile_start_ms);
     } else if (!g_options.profile.empty()) {
         g_profile_thread = std::thread(profile_loop, std::max<uint64_t>(100, g_options.profile_interval_us),
-                                    g_options.profile_start_ms);
+                                       g_options.profile_start_ms);
     }
 }
 
@@ -1283,6 +1538,10 @@ void finish_profile() {
         return;
     }
     g_profile_thread.join();
+    if (g_profile_timer_raised) {
+        timeEndPeriod(1);
+        g_profile_timer_raised = false;
+    }
     if (g_options.profile_guest) {
         gp_finish();
     }
@@ -1290,29 +1549,37 @@ void finish_profile() {
         return;
     }
     std::string out;
+    out.reserve(g_profile_labels.size() * 1024);
     for (const auto& [id, labels] : g_profile_labels) {
         uint64_t total = 0;
-        std::map<std::string, uint64_t> kinds;
+        std::map<std::string_view, uint64_t> kinds;
+        std::vector<std::pair<uint64_t, const std::string*>> top;
+        top.reserve(labels.size());
         for (const auto& [label, n] : labels) {
             total += n;
-            kinds[label.substr(0, label.find(' '))] += n;
+            const size_t sp = label.find(' ');
+            kinds[std::string_view(label.data(), sp == std::string::npos ? label.size() : sp)] += n;
+            top.emplace_back(n, &label);
         }
-        std::vector<std::pair<uint64_t, std::string>> top;
-        for (const auto& [label, n] : labels) {
-            top.emplace_back(n, label);
-        }
-        std::sort(top.rbegin(), top.rend());
+        const size_t keep = std::min<size_t>(top.size(), 12);
+        std::partial_sort(top.begin(), top.begin() + static_cast<std::ptrdiff_t>(keep), top.end(),
+                          [](const auto& a, const auto& b) {
+                              return a.first != b.first ? a.first > b.first : *a.second > *b.second;
+                          });
         char line[512];
+        const uint64_t denom = std::max<uint64_t>(1, total);
         std::snprintf(line, sizeof(line), "thread %u: %" PRIu64 " samples;", id, total);
         out += line;
         for (const auto& [kind, n] : kinds) {
-            std::snprintf(line, sizeof(line), " %s %.1f%%", kind.c_str(), 100.0 * n / std::max<uint64_t>(1, total));
+            std::snprintf(line, sizeof(line), " %.*s %.1f%%", static_cast<int>(kind.size()), kind.data(),
+                          100.0 * static_cast<double>(n) / static_cast<double>(denom));
             out += line;
         }
         out += "\n";
-        for (size_t i = 0; i < top.size() && i < 12; ++i) {
-            std::snprintf(line, sizeof(line), "  %5.1f%%  %s\n", 100.0 * top[i].first / std::max<uint64_t>(1, total),
-                          top[i].second.c_str());
+        for (size_t i = 0; i < keep; ++i) {
+            std::snprintf(line, sizeof(line), "  %5.1f%%  %s\n",
+                          100.0 * static_cast<double>(top[i].first) / static_cast<double>(denom),
+                          top[i].second->c_str());
             out += line;
         }
     }
@@ -1370,17 +1637,18 @@ void live_title_tick(ne::NativeExecutor& exec) {
         double fps = 0, draws_per_frame = 0;
     };
     static Sample last;
+    static const std::string kEmpty;
+    const auto now = std::chrono::steady_clock::now();
     // Recent stats for a report written after a guest fault (the finish hook only runs on a clean stop).
     static auto last_snapshot = std::chrono::steady_clock::time_point{};
-    if (std::chrono::steady_clock::now() - last_snapshot >= std::chrono::seconds(1)) {
-        last_snapshot = std::chrono::steady_clock::now();
+    if (now - last_snapshot >= std::chrono::seconds(1)) {
+        last_snapshot = now;
         std::string json = exec.stats_json();
         std::lock_guard<std::mutex> lock(g_live_final_mutex);
         g_live_final_stats = std::move(json);
     }
     const ne::ExecutorStats& st = exec.stats();
     persist_auto_quarantine(st.failed_pipeline_hashes);
-    const auto now = std::chrono::steady_clock::now();
     if (last.t.time_since_epoch().count() != 0) {
         const double dt = std::chrono::duration<double>(now - last.t).count();
         const uint64_t dp = st.present_packets - last.presents;
@@ -1395,8 +1663,9 @@ void live_title_tick(ne::NativeExecutor& exec) {
     last.presents = st.present_packets;
     last.draws = st.draws;
     const std::string mode = exec.present_mode_name();
+    const bool faulted = g_guest_faulted.load(std::memory_order_acquire);
     char buf[240];
-    if (g_guest_faulted.load()) {
+    if (faulted) {
         std::snprintf(buf, sizeof buf, "playgta6 | GUEST FAULT - last frame kept, details in the console | frame %llu | close the window to exit",
                       static_cast<unsigned long long>(st.present_packets));
     } else {
@@ -1407,8 +1676,8 @@ void live_title_tick(ne::NativeExecutor& exec) {
     exec.set_window_title(buf);
     // Overlay extras (F3): live-audio underruns and why the guest stopped.
     exec.set_overlay_extra(g_audio_out_active ? static_cast<int64_t>(g_audio_feed.buffer().stats().underruns) : -1,
-                           g_guest_faulted.load() ? g_fault_text : std::string());
-    exec.set_overlay_banner(g_guest_faulted.load() ? g_stop_message : std::string());
+                           faulted ? g_fault_text : kEmpty);
+    exec.set_overlay_banner(faulted ? g_stop_message : kEmpty);
 }
 
 void live_observer(const uint8_t* data, size_t len) {
@@ -1439,9 +1708,8 @@ bool start_live_window() {
     if (!g_options.no_quarantine_list) {
         // The repo list (empty by default): found relative to the working directory (the repo root).
         const char* kList = "runtime/gpu/native_exec/shader_quarantine.txt";
-        std::ifstream lf(kList, std::ios::binary);
-        if (lf) {
-            std::string text((std::istreambuf_iterator<char>(lf)), std::istreambuf_iterator<char>());
+        std::string text;
+        if (read_file_text(kList, &text)) {
             std::string err;
             if (!options.quarantine.add_text(text, true, kList, &err))
                 std::fprintf(stderr, "shader quarantine list ignored: %s\n", err.c_str());
@@ -1642,7 +1910,7 @@ void hold_window_on_fault(bool faulted, const std::string& summary) {
     write_text(g_options.report, guest::last_report_json());
     std::fprintf(stderr, "[harness] guest fault: window kept open on the last frame; close it to exit\n");
     std::fflush(stderr);
-    g_guest_faulted.store(true);
+    g_guest_faulted.store(true, std::memory_order_release);
     while (!g_live.window_closed()) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
@@ -1732,9 +2000,14 @@ void write_outputs(bool print_summary) {
     if (!g_guest_profile_json.empty()) {
         const size_t close = report.rfind('}');
         if (close != std::string::npos) {
-            std::string head = report.substr(0, close);
-            while (!head.empty() && (head.back() == '\n' || head.back() == ' ' || head.back() == '\r')) head.pop_back();
-            report = head + ",\n  \"guest_profile\": " + g_guest_profile_json + "\n}\n";
+            report.resize(close);
+            while (!report.empty() && (report.back() == '\n' || report.back() == ' ' || report.back() == '\r')) {
+                report.pop_back();
+            }
+            report.reserve(report.size() + g_guest_profile_json.size() + 32);
+            report.append(",\n  \"guest_profile\": ");
+            report.append(g_guest_profile_json);
+            report.append("\n}\n");
         }
     }
     const std::string summary = guest::last_summary();
@@ -2283,8 +2556,11 @@ int main(int argc, char** argv) {
                 under_work = under_work || part == "work";
             }
             bool in_repo = false;
-            for (std::filesystem::path p = dir; !ec && !in_repo && p.has_relative_path(); p = p.parent_path()) {
+            for (std::filesystem::path p = dir; !ec && !in_repo && p.has_relative_path();) {
                 in_repo = std::filesystem::exists(p / ".git", ec);
+                const std::filesystem::path parent = p.parent_path();
+                if (parent == p) break;
+                p = parent;
             }
             if (ec || (in_repo && !under_work)) {
                 std::fprintf(stderr, "[harness] --dump-pipelines must not name a directory inside a repository checkout (use a path outside it, or under a `work` directory)\n");
@@ -2294,6 +2570,8 @@ int main(int argc, char** argv) {
         }
         if (!g_options.shader_pack.empty()) {
             // Only the header + entry table are read (a merged pack is several GB).
+            std::error_code size_ec;
+            const uint64_t file_size = std::filesystem::file_size(g_options.shader_pack, size_ec);
             std::ifstream in(g_options.shader_pack, std::ios::binary);
             std::vector<uint8_t> bytes(gpu::kShaderPackHeaderBytes);
             in.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
@@ -2303,17 +2581,24 @@ int main(int argc, char** argv) {
             std::string error;
             bool pack_ok = gpu::parse_shader_pack_header(bytes.data(), bytes.size(), &pack_count, &error, &pack_version);
             if (pack_ok) {
-                const size_t toc_bytes = gpu::kShaderPackHeaderBytes + size_t{pack_count} * gpu::shader_pack_entry_bytes(pack_version);
-                bytes.resize(toc_bytes);
-                in.read(reinterpret_cast<char*>(bytes.data() + gpu::kShaderPackHeaderBytes),
-                        static_cast<std::streamsize>(toc_bytes - gpu::kShaderPackHeaderBytes));
-                std::error_code size_ec;
-                const uint64_t file_size = std::filesystem::file_size(g_options.shader_pack, size_ec);
-                if (size_ec || static_cast<size_t>(in.gcount()) != toc_bytes - gpu::kShaderPackHeaderBytes) {
+                const uint64_t entry_bytes = gpu::shader_pack_entry_bytes(pack_version);
+                const uint64_t avail = (!size_ec && file_size >= gpu::kShaderPackHeaderBytes)
+                                           ? (file_size - gpu::kShaderPackHeaderBytes)
+                                           : 0;
+                if (size_ec || (entry_bytes != 0 && uint64_t{pack_count} > avail / entry_bytes)) {
                     error = "WGPK entry table exceeds the file";
                     pack_ok = false;
                 } else {
-                    pack_ok = gpu::parse_shader_pack_index_toc(bytes.data(), bytes.size(), file_size, index.get(), &error);
+                    const size_t toc_bytes = static_cast<size_t>(gpu::kShaderPackHeaderBytes + uint64_t{pack_count} * entry_bytes);
+                    bytes.resize(toc_bytes);
+                    in.read(reinterpret_cast<char*>(bytes.data() + gpu::kShaderPackHeaderBytes),
+                            static_cast<std::streamsize>(toc_bytes - gpu::kShaderPackHeaderBytes));
+                    if (static_cast<size_t>(in.gcount()) != toc_bytes - gpu::kShaderPackHeaderBytes) {
+                        error = "WGPK entry table exceeds the file";
+                        pack_ok = false;
+                    } else {
+                        pack_ok = gpu::parse_shader_pack_index_toc(bytes.data(), bytes.size(), file_size, index.get(), &error);
+                    }
                 }
             }
             if (!pack_ok) {
@@ -2325,8 +2610,8 @@ int main(int argc, char** argv) {
             device_options.shader_pack = std::move(index);
             // Stage reflection sidecar (G62): <pack>.reflect.json next to the pack, when present.
             const std::string sidecar = g_options.shader_pack + ".reflect.json";
-            if (std::ifstream rin(sidecar, std::ios::binary); rin) {
-                const std::string json((std::istreambuf_iterator<char>(rin)), std::istreambuf_iterator<char>());
+            std::string json;
+            if (read_file_text(sidecar.c_str(), &json)) {
                 auto reflection = std::make_shared<gpu::StageReflectionIndex>();
                 if (!gpu::parse_stage_reflection_json(json, reflection.get(), &error)) {
                     std::fprintf(stderr, "[harness] %s: %s\n", sidecar.c_str(), error.c_str());
@@ -2405,30 +2690,53 @@ int main(int argc, char** argv) {
         s_with_presents = with_presents;
         guest::set_report_extension([]() {
             namespace dg = gpu::d3d12_guest;
-            std::string o = "\"gpu_work\": {";
+            std::string o;
+            o.reserve(4096);
+            o.append("\"gpu_work\": {");
+            char num[32];
             for (size_t i = 0; i < static_cast<size_t>(dg::Work::Count); ++i) {
                 const dg::Work w = static_cast<dg::Work>(i);
-                o += std::string(i == 0 ? "" : ", ") + "\"" + dg::work_name(w) + "\": " + std::to_string(dg::work_total(w));
+                if (i != 0) o.append(", ", 2);
+                o.push_back('"');
+                o.append(dg::work_name(w));
+                o.append("\": ", 3);
+                const int n = std::snprintf(num, sizeof(num), "%" PRIu64, dg::work_total(w));
+                if (n > 0) o.append(num, static_cast<size_t>(n));
             }
-            o += ", \"drops_by_program\": " + dg::drop_table().by_program_json();
-            o += "}";
-            o += ",\n  \"pipeline_prewarm\": " + gpu::prewarm_host_report_json();
-            o += ",\n  \"pipeline_pending\": " + gpu::pipeline_pending_report_json();
+            o.append(", \"drops_by_program\": ");
+            o.append(dg::drop_table().by_program_json());
+            o.push_back('}');
+            o.append(",\n  \"pipeline_prewarm\": ");
+            o.append(gpu::prewarm_host_report_json());
+            o.append(",\n  \"pipeline_pending\": ");
+            o.append(gpu::pipeline_pending_report_json());
 #ifdef PLAYGTA6_NATIVE_EXECUTOR
             {
                 // stop_live_window() ran before the report: use the stats it captured on the executor thread.
                 std::lock_guard<std::mutex> lock(g_live_final_mutex);
-                if (g_live_final_stats != "null") o += ",\n  \"native_executor\": " + g_live_final_stats;
-                else if (g_live_started) o += ",\n  \"native_executor\": " + g_live.stats_json();
-                if (g_live_started) o += ",\n  \"live_pump\": " + g_live.stats_json();
+                if (g_live_final_stats != "null") {
+                    o.append(",\n  \"native_executor\": ");
+                    o.append(g_live_final_stats);
+                } else if (g_live_started) {
+                    o.append(",\n  \"native_executor\": ");
+                    o.append(g_live.stats_json());
+                }
+                if (g_live_started) {
+                    o.append(",\n  \"live_pump\": ");
+                    o.append(g_live.stats_json());
+                }
             }
 #endif
-            o += ",\n  \"rt\": " + gpu::rt_arena::report_json();
+            o.append(",\n  \"rt\": ");
+            o.append(gpu::rt_arena::report_json());
             // Per-pipeline GPU time (#1608): fed by the native executor's timestamp queries
             // (--window); "available": false with the reason when nothing was measured.
-            o += ",\n  \"gpu_time\": " + dg::gpu_time_table().json();
-            o += ",\n  \"gpu_drop_table\": " + dg::drop_table().detail_json();
-            o += ",\n  \"binding_fallbacks\": " + dg::binding_fallback_table().detail_json();
+            o.append(",\n  \"gpu_time\": ");
+            o.append(dg::gpu_time_table().json());
+            o.append(",\n  \"gpu_drop_table\": ");
+            o.append(dg::drop_table().detail_json());
+            o.append(",\n  \"binding_fallbacks\": ");
+            o.append(dg::binding_fallback_table().detail_json());
             {
                 namespace ar = os::audio_report;
                 const os::scarlett::guest_api::AudioEndpointStats a = os::scarlett::guest_api::audio_endpoint_stats();
@@ -2516,7 +2824,10 @@ int main(int argc, char** argv) {
             const gpu::d3d12_state::DescriptorLiveCounts dcount = gpu::d3d12_state::descriptor_live_counts();
             const gpu::bridge::BridgeLiveCounts bcount = gpu::bridge::bridge_live_counts();
             const gpu::d3d12_guest::xbox::FrameWaitTotals waits = gpu::d3d12_guest::xbox::frame_wait_totals();
-            sample->counters = {
+            namespace dg = gpu::d3d12_guest;
+            sample->counters.clear();
+            sample->counters.reserve(35 + static_cast<size_t>(dg::Work::Count));
+            sample->counters.insert(sample->counters.end(), {
                 {"handles_dispatcher", h.dispatcher},
                 {"handles_file", h.file},
                 {"handles_opaque", h.opaque},
@@ -2541,9 +2852,8 @@ int main(int argc, char** argv) {
                 {"frame_wait_us", waits.wait_us},
                 {"frame_polls", waits.polls},
                 {"arena_events", c.arena_events},
-            };
+            });
             // Recorded GPU work by outcome (gpu/d3d12_guest_objects.h, Work).
-            namespace dg = gpu::d3d12_guest;
             for (size_t w = 0; w < static_cast<size_t>(dg::Work::Count); ++w) {
                 sample->counters.emplace_back(dg::work_name(static_cast<dg::Work>(w)),
                                               dg::work_total(static_cast<dg::Work>(w)));
@@ -2625,14 +2935,13 @@ int main(int argc, char** argv) {
         playgta6::os::audio_downmix::set_stereo_sink(&audio_fanout_sink, nullptr);
     }
     if (!g_options.input_script.empty()) {
-        std::ifstream in(g_options.input_script, std::ios::binary);
-        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        std::vector<playgta6::guest::InputScriptEvent> events;
-        std::string error;
-        if (!in.good() && !in.eof()) {
+        std::string text;
+        if (!read_file_text(g_options.input_script.c_str(), &text)) {
             std::fprintf(stderr, "[harness] cannot read the input script %s\n", g_options.input_script.c_str());
             return kExitUsage;
         }
+        std::vector<playgta6::guest::InputScriptEvent> events;
+        std::string error;
         if (!playgta6::guest::parse_input_script(text, events, error)) {
             std::fprintf(stderr, "[harness] input script %s: %s\n", g_options.input_script.c_str(), error.c_str());
             return kExitUsage;

@@ -74,8 +74,70 @@ public:
     }
     // A bind: `n` moves to the back with this present.
     void touch(Node* n, uint64_t present) {
-        unlink(n);
-        link_back(n, present);
+        if (n == tail_ && n->last_used_present == present) [[likely]] {
+            return;
+        }
+        // Move `n` to the back of the global order (updating boundary_ in O(1)) and its capacity
+        // bucket (skipping bucket unlink/relink when already at its bucket tail).
+        if (n != tail_) {
+            if (boundary_ != nullptr && (n == boundary_ || n->seq_ < boundary_->seq_)) {
+                boundary_ = boundary_->next_;
+                if (boundary_ == nullptr && size_ > window_) {
+                    boundary_ = n;
+                }
+            }
+            (n->prev_ != nullptr ? n->prev_->next_ : head_) = n->next_;
+            n->next_->prev_ = n->prev_;
+            n->prev_ = tail_;
+            n->next_ = nullptr;
+            tail_->next_ = n;
+            tail_ = n;
+        }
+        n->seq_ = ++seq_;
+
+        if (n->bnext_ != nullptr) {
+            const size_t kind = n->dedicated ? 1 : 0;
+            const size_t b = bucket_of(n->slot_capacity);
+            List& bl = buckets_[kind][b];
+            (n->bprev_ != nullptr ? n->bprev_->bnext_ : bl.head) = n->bnext_;
+            n->bnext_->bprev_ = n->bprev_;
+            n->bprev_ = bl.tail;
+            n->bnext_ = nullptr;
+            bl.tail->bnext_ = n;
+            bl.tail = n;
+        }
+
+        // Same-present bind (the common per-frame case): keep `n` in its existing PresentGroup
+        // without erasing/re-allocating a std::map node.
+        if (n->last_used_present == present) [[likely]] {
+            if (n->gnext_ != nullptr) {
+                typename Node::PresentGroup& pg = *n->group_;
+                (n->gprev_ != nullptr ? n->gprev_->gnext_ : pg.head) = n->gnext_;
+                n->gnext_->gprev_ = n->gprev_;
+                n->gprev_ = pg.tail;
+                n->gnext_ = nullptr;
+                pg.tail->gnext_ = n;
+                pg.tail = n;
+            }
+            return;
+        }
+
+        // Cross-present bind: detach from the old present group and attach to `present`'s group.
+        typename Node::PresentGroup& old_pg = *n->group_;
+        (n->gprev_ != nullptr ? n->gprev_->gnext_ : old_pg.head) = n->gnext_;
+        (n->gnext_ != nullptr ? n->gnext_->gprev_ : old_pg.tail) = n->gprev_;
+        if (old_pg.head == nullptr) {
+            groups_.erase(n->last_used_present);
+        }
+        n->last_used_present = present;
+        auto g = groups_.empty() || groups_.rbegin()->first != present ? groups_.try_emplace(present).first
+                                                                       : std::prev(groups_.end());
+        typename Node::PresentGroup& pg = g->second;
+        n->group_ = &pg;
+        n->gnext_ = nullptr;
+        n->gprev_ = pg.tail;
+        (pg.tail != nullptr ? pg.tail->gnext_ : pg.head) = n;
+        pg.tail = n;
     }
     void erase(Node* n) { unlink(n); }
     // Forgets every node (their memory is the caller's).

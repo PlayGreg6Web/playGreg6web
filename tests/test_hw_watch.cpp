@@ -93,6 +93,84 @@ void test_dr7() {
     CHECK(hw_watch_dr7(7, 4, 8) == 7);
 }
 
+void test_bounds_and_inactive_fast_path() {
+    // Global watch starts inactive: single relaxed atomic load fast-path.
+    CHECK(!hw_watch_active());
+    CHECK(!hw_watch_may_overlap(0x1000, 8));
+    CHECK(!hw_watch_may_overlap(0, 0));
+
+    // Direct cross-platform tests for HwWatchBounds (inactive, active bounding-box reject, moves, overflow).
+    HwWatchBounds bounds;
+    CHECK(!bounds.is_active());
+    CHECK(!bounds.may_overlap(0x1000, 8));
+
+    // Active with no resolved slots (all zero): still fast-rejects.
+    bounds.set_active(true);
+    CHECK(bounds.is_active());
+    CHECK(!bounds.may_overlap(0x1000, 8));
+
+    // Single slot [0x2000, 0x2008).
+    const uint64_t a1[1] = {0x2000};
+    const uint8_t l1[1] = {8};
+    bounds.update(a1, l1, 1);
+    CHECK(!bounds.may_overlap(0x1ff0, 16));  // ends exactly at 0x2000
+    CHECK(bounds.may_overlap(0x1ff8, 9));    // ends at 0x2001 (overlaps)
+    CHECK(bounds.may_overlap(0x2000, 1));
+    CHECK(bounds.may_overlap(0x2007, 1));
+    CHECK(!bounds.may_overlap(0x2008, 8));   // starts at exclusive upper bound
+    CHECK(!bounds.may_overlap(0x2000, 0));   // zero-length range
+
+    // Multiple slots [0x1000, 0x1004) and [0x4000, 0x4008) -> bounding box [0x1000, 0x4008).
+    const uint64_t a2[3] = {0x4000, 0, 0x1000};
+    const uint8_t l2[3] = {8, 8, 4};
+    bounds.update(a2, l2, 3);
+    CHECK(!bounds.may_overlap(0x0ff0, 16));
+    CHECK(bounds.may_overlap(0x1000, 4));
+    CHECK(bounds.may_overlap(0x2500, 8));    // inside bounding box (conservative)
+    CHECK(bounds.may_overlap(0x4000, 8));
+    CHECK(!bounds.may_overlap(0x4008, 8));
+
+    // Move upward and downward without losing containment; overflow near UINT64_MAX.
+    const uint64_t a3[1] = {0x9000};
+    bounds.update(a3, l1, 1);
+    CHECK(!bounds.may_overlap(0x1000, 8));
+    CHECK(bounds.may_overlap(0x9000, 8));
+    CHECK(!bounds.may_overlap(0x9008, 8));
+
+    const uint64_t a4[1] = {UINT64_MAX - 4};
+    const uint8_t l4[1] = {8};
+    bounds.update(a4, l4, 1);
+    CHECK(bounds.may_overlap(UINT64_MAX - 4, 4));
+    CHECK(!bounds.may_overlap(0x1000, 8));
+
+    // Concurrent monotone update check: a slot that stays fixed at 0x5000 while another moves
+    // between 0x1000 and 0x9000 must never suffer a false negative on 0x5000.
+    const uint64_t init_pair[2] = {0x5000, 0x1000};
+    const uint8_t pair_lens[2] = {8, 8};
+    bounds.update(init_pair, pair_lens, 2);
+    std::atomic<bool> done{false};
+    std::atomic<int> false_negatives{0};
+    std::thread reader([&] {
+        while (!done.load(std::memory_order_relaxed)) {
+            if (!bounds.may_overlap(0x5000, 8)) {
+                false_negatives.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+    for (int i = 0; i < 10000; ++i) {
+        const uint64_t pair[2] = {0x5000, (i & 1) ? uint64_t{0x9000} : uint64_t{0x1000}};
+        bounds.update(pair, pair_lens, 2);
+    }
+    done.store(true, std::memory_order_relaxed);
+    reader.join();
+    CHECK(false_negatives.load() == 0);
+
+    // Reset returns to inactive fast-path.
+    bounds.reset();
+    CHECK(!bounds.is_active());
+    CHECK(!bounds.may_overlap(0x5000, 8));
+}
+
 #if defined(_WIN32)
 // What the watch has armed on each thread (from HwWatchTestHooks::on_armed), so a test waits for
 // "this thread is watching that address" instead of sleeping and hoping a loaded runner kept up.
@@ -181,9 +259,16 @@ void test_traps() {
         *reinterpret_cast<volatile uint64_t*>(buf + 32) = 11;  // not watched
     });
     CHECK(start_hw_watch({lo, hi}, path, host_read, [] { return uint64_t{0}; }, 200000, hooks));
+    CHECK(hw_watch_active());
     writer.release();
     writer.join();
+    CHECK(hw_watch_may_overlap(addr_of(buf + 16), 8));
+    CHECK(hw_watch_may_overlap(addr_of(buf + 24), 8));
+    CHECK(!hw_watch_may_overlap(addr_of(buf), 16));
+    CHECK(!hw_watch_may_overlap(addr_of(buf + 32), 16));
     stop_hw_watch();
+    CHECK(!hw_watch_active());
+    CHECK(!hw_watch_may_overlap(addr_of(buf + 16), 8));
     std::ifstream in(path);
     std::stringstream ss;
     ss << in.rdbuf();
@@ -424,6 +509,7 @@ int main() {
     test_parse();
     test_resolve();
     test_dr7();
+    test_bounds_and_inactive_fast_path();
 #if defined(_WIN32)
     test_traps();
     test_chain_moves();

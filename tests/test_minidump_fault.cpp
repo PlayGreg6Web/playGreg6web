@@ -11,11 +11,14 @@
 #include "guest/minidump.h"
 #include "guest/minidump_writer.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
+#include <thread>
+#include <vector>
 
 using playgta6::guest::minidump::Writer;
 namespace md = playgta6::guest::minidump;
@@ -218,8 +221,19 @@ int main(int argc, char** argv) {
         return 4;
     }
     if (argc >= 3 && std::strcmp(argv[1], "--child-guest") == 0) {
-        if (!Writer::init()) return 3;
+        // Exercise concurrent idempotent Writer::init() across threads before dumping.
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> init_threads;
+        for (int i = 0; i < 4; ++i) {
+            init_threads.emplace_back([&] {
+                if (Writer::init()) ok_count.fetch_add(1, std::memory_order_relaxed);
+            });
+        }
+        for (auto& th : init_threads) th.join();
+        if (ok_count.load() != 4) return 3;
+        if (Writer::dump(nullptr, nullptr)) return 8;  // null path rejected cleanly
         guest_fault_path(argv[2]);
+        if (Writer::dump(argv[2], nullptr)) return 9;  // second dump rejected cleanly
         return 77;
     }
     if (argc >= 3 && std::strcmp(argv[1], "--child") == 0) {
@@ -281,8 +295,14 @@ int main(int argc, char** argv) {
     DeleteFileA(err_path.c_str());
     std::ifstream f(dump, std::ios::binary | std::ios::ate);
     const long long size = f ? static_cast<long long>(f.tellg()) : -1;
-    if (code != 77 || size <= 1024) {
-        std::fprintf(stderr, "FAIL: child exit %lu, dump size %lld\n", code, size);
+    char sig[4] = {};
+    if (f && size >= 4) {
+        f.seekg(0);
+        f.read(sig, 4);
+    }
+    f.close();
+    if (code != 77 || size <= 1024 || std::memcmp(sig, "MDMP", 4) != 0) {
+        std::fprintf(stderr, "FAIL: child exit %lu, dump size %lld, sig %.4s\n", code, size, sig);
         return 1;
     }
     if (region_mode) {

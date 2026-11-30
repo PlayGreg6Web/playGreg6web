@@ -744,6 +744,211 @@ void test_transcode_copy_bc_uint() {
     gpu::set_gpu_texture_copy(false);
 }
 
+void test_hotpath_state_dedup_and_aux_lifecycle() {
+    namespace d3d = playgta6::gpu::d3d12_state;
+    Harness h;
+
+    // Build an in-memory shader pack (VS + PS) so draws through the guest ID3D12GraphicsCommandList
+    // vtable resolve to real pipelines and emit full WebGPU render-pass packets.
+    const std::array<uint8_t, 16> vs_bytes = {'V', 'S', 'H', 'P', 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    const std::array<uint8_t, 16> ps_bytes = {'P', 'S', 'H', 'P', 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+    const uint64_t vs_va = h.put_bytes(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_va = h.put_bytes(ps_bytes.data(), ps_bytes.size());
+    const uint64_t vs_id = dg::shader_identity(vs_bytes.data(), vs_bytes.size());
+    const uint64_t ps_id = dg::shader_identity(ps_bytes.data(), ps_bytes.size());
+
+    auto pack = std::make_shared<gpu::ShaderPackIndex>();
+    pack->emplace(vs_id, gpu::PackStage::Vertex);
+    pack->emplace(ps_id, gpu::PackStage::Fragment);
+    auto refl = std::make_shared<gpu::StageReflectionIndex>();
+    gpu::StageReflection empty_refl{};
+    refl->emplace(vs_id, empty_refl);
+    refl->emplace(ps_id, empty_refl);
+
+    dg::DeviceOptions opts{};
+    opts.defer_gpu_objects = true;
+    opts.shader_pack = pack;
+    opts.stage_reflection = refl;
+    opts.bridge.features = pso::WgpuFeature::TextureCompressionBc | pso::WgpuFeature::Bgra8UnormStorage;
+    opts.sink = [&h](const uint8_t* bytes, size_t size) {
+        h.captured.insert(h.captured.end(), bytes, bytes + size);
+    };
+    dx::set_device_options(opts);
+
+    const uint64_t dev = h.create_device();
+    const uint64_t q = h.create_queue(dev);
+    const uint64_t alloc = h.create_allocator(dev);
+    const uint64_t list = h.create_list(dev, alloc);
+    com::Ref<dg::Device> hdev = dx::current_device();
+
+    // Create two RTV textures (different sizes to test OMSetRenderTargets RT-size re-clamping).
+    const uint64_t rt_a = h.create_committed(dev, tex2d_desc(128, 64, 28, dg::ResourceFlags::AllowRenderTarget));
+    const uint64_t rt_b = h.create_committed(dev, tex2d_desc(64, 32, 28, dg::ResourceFlags::AllowRenderTarget));
+    // Create an RTV descriptor heap (type 2 = RTV, 2 descriptors).
+    dg::GuestDescriptorHeapDesc rtv_hd{};
+    rtv_hd.Type = 2;
+    rtv_hd.NumDescriptors = 2;
+    const uint64_t rtv_heap_out = h.put<uint64_t>(0);
+    CHECK(static_cast<int32_t>(h.vcall(dev, 14, {h.put(rtv_hd), h.put(dg::IID_ID3D12DescriptorHeap), rtv_heap_out})) == 0);
+    uint64_t rtv_heap = 0;
+    CHECK(com::read_guest(rtv_heap_out, rtv_heap));
+    com::detail::Resolved rtv_heap_res{};
+    CHECK(com::detail::lookup_interface(rtv_heap, &rtv_heap_res));
+    auto* rtv_hobj = static_cast<dg::DescriptorHeap*>(rtv_heap_res.object.get());
+    const uint64_t rtv_a_cpu = rtv_hobj->heap()->cpu_handle(0).ptr;
+    const uint64_t rtv_b_cpu = rtv_hobj->heap()->cpu_handle(1).ptr;
+    h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_a, 0, rtv_a_cpu});
+    h.vcall(dev, 20 /* CreateRenderTargetView */, {rt_b, 0, rtv_b_cpu});
+
+    // Empty root signature + resolved graphics PSO.
+    d3d::RootSignatureDesc rsd{};
+    auto rs_impl = std::make_unique<d3d::RootSignature>();
+    CHECK(d3d::RootSignature::build(rsd, rs_impl.get()).ok());
+    auto rs = com::create_object<dg::RootSignature>(com::implements(dg::kID3D12RootSignature),
+                                                    dg::device_ref(hdev.get()), std::move(rs_impl));
+    CHECK(rs.get() != nullptr);
+
+    dg::GuestGraphicsPipelineStateDesc g{};
+    g.pRootSignature = rs->identity();
+    g.VS = {vs_va, vs_bytes.size()};
+    g.PS = {ps_va, ps_bytes.size()};
+    g.NumRenderTargets = 1;
+    g.RTVFormats[0] = 28;
+    g.SampleMask = 0xFFFFFFFFu;
+    g.SampleCount = 1;
+    g.BlendState.RenderTarget[0].BlendEnable = 1;
+    g.BlendState.RenderTarget[0].SrcBlend = 14;  // BlendFactor
+    g.BlendState.RenderTarget[0].DestBlend = 15;  // InvBlendFactor
+    g.BlendState.RenderTarget[0].BlendOp = 1;
+    g.BlendState.RenderTarget[0].SrcBlendAlpha = 2;
+    g.BlendState.RenderTarget[0].DestBlendAlpha = 1;
+    g.BlendState.RenderTarget[0].BlendOpAlpha = 1;
+    g.BlendState.RenderTarget[0].RenderTargetWriteMask = 0xF;
+    g.RasterizerState.FillMode = 3;
+    g.RasterizerState.CullMode = 1;
+    g.RasterizerState.DepthClipEnable = 1;
+    g.PrimitiveTopologyType = 3;  // Triangle
+    const uint64_t pso_out = h.put<uint64_t>(0);
+    CHECK(hdev->create_graphics_pso(g, dg::IID_ID3D12PipelineState, com::OutPtr{pso_out}) == dg::kSOk);
+    uint64_t pso_ptr = 0;
+    CHECK(com::read_guest(pso_out, pso_ptr) && pso_ptr != 0);
+
+    // Record 1: redundant RSSetViewports / RSSetScissorRects / OMSetBlendFactor / OMSetStencilRef /
+    // SetPipelineState across 2 draws in one pass must emit each state packet only once.
+    const pso::D3D12Viewport vp{0.0f, 0.0f, 128.0f, 64.0f, 0.0f, 1.0f};
+    const pso::D3D12Rect sc{4, 4, 120, 60};
+    const float bf[4] = {0.2f, 0.3f, 0.4f, 0.9f};
+    const uint64_t vp_va = h.put(vp);
+    const uint64_t sc_va = h.put(sc);
+    const uint64_t bf_va = h.put_bytes(bf, sizeof(bf));
+    const uint64_t rtv_a_va = h.put(rtv_a_cpu);
+    const uint64_t rtv_b_va = h.put(rtv_b_cpu);
+
+    CHECK(static_cast<int32_t>(h.vcall(list, 10 /* Reset */, {alloc, pso_ptr})) == 0);
+    h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});
+    h.vcall(list, 20 /* IASetPrimitiveTopology */, {4 /* TriangleList */});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    h.vcall(list, 23 /* OMSetBlendFactor */, {bf_va});
+    h.vcall(list, 24 /* OMSetStencilRef */, {11});
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
+
+    // Re-set identical state + pipeline and draw again in the same pass.
+    h.vcall(list, 25 /* SetPipelineState */, {pso_ptr});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    h.vcall(list, 23 /* OMSetBlendFactor */, {bf_va});
+    h.vcall(list, 24 /* OMSetStencilRef */, {11});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});  // same RT size -> no redundant clamp
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
+
+    // Exercise ResourceBarrier scratch overflow (> 32 barriers) without crashing or corrupting state.
+    std::vector<dg::GuestResourceBarrier> many_barriers(40);
+    for (auto& b : many_barriers) {
+        b.Type = 0;  // Transition
+        b.pResource = rt_a;
+        b.u0 = 0xFFFFFFFFu;
+        b.u1 = 0x4;  // RenderTarget
+        b.StateAfter = 0x4;
+    }
+    const uint64_t bar_va = h.put_bytes(many_barriers.data(), many_barriers.size() * sizeof(dg::GuestResourceBarrier));
+    h.vcall(list, 26 /* ResourceBarrier */, {static_cast<uint64_t>(many_barriers.size()), bar_va});
+
+    // Switch to smaller RT (64x32): must re-clamp viewport/scissor and re-emit all pass state cleanly!
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, 0});
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});
+
+    // ClearState must reset CommandListAux deduplication flags:
+    //   Draw 4 draws with the ClearState defaults (blend={1,1,1,1}, stencil=0) inside Pass 2.
+    //   Then re-setting the EXACT same bf / stencil=11 as before ClearState + Draw 5 MUST forward
+    //   and emit SetBlendConstant(bf) and SetStencilReference(11) cleanly!
+    h.vcall(list, 11 /* ClearState */, {pso_ptr});
+    h.vcall(list, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+    h.vcall(list, 50 /* OMSetRenderTargets */, {1, rtv_b_va, 0, 0});
+    h.vcall(list, 20 /* IASetPrimitiveTopology */, {4});
+    h.vcall(list, 21 /* RSSetViewports */, {1, vp_va});
+    h.vcall(list, 22 /* RSSetScissorRects */, {1, sc_va});
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});  // Draw 4: ClearState defaults (blend={1,1,1,1}, stencil=0)
+    h.vcall(list, 23 /* OMSetBlendFactor */, {bf_va});
+    h.vcall(list, 24 /* OMSetStencilRef */, {11});
+    h.vcall(list, 12 /* DrawInstanced */, {3, 1, 0, 0});  // Draw 5: re-applied bf + stencil=11
+    CHECK(static_cast<int32_t>(h.vcall(list, 9 /* Close */)) == 0);
+
+    const size_t mark0 = h.captured.size();
+    h.execute(q, {list});
+    {
+        const std::vector<Packet> pkts = parse_packets(h.captured, mark0);
+        // 5 draws total across 2 passes:
+        //   pass 1 (rt_a): draw 1 + draw 2 (redundant state deduplicated -> 1x pipeline/blend/stencil)
+        //   pass 2 (rt_b): draw 3 (after ResourceBarrier + RT switch -> clamped to 64x32),
+        //                  draw 4 (after ClearState -> default blend={1,1,1,1} + stencil=0),
+        //                  draw 5 (re-applied bf + stencil=11 -> must NOT be falsely deduplicated!)
+        CHECK(count_op(pkts, GpuOpcode::Draw) == 5);
+        CHECK(count_op(pkts, GpuOpcode::BeginRenderPass) == 2);
+        // SetPipeline emitted once per pass (2 total, NOT 5).
+        CHECK(count_op(pkts, GpuOpcode::SetPipeline) == 2);
+        // Blend constant: pass 1 (bf), pass 2 draw 3 (bf), draw 4 ({1,1,1,1}), draw 5 (bf) = 4 total.
+        CHECK(count_op(pkts, GpuOpcode::SetBlendConstant) == 4);
+        // Stencil ref: pass 1 (11), pass 2 draw 3 (11), draw 4 (0), draw 5 (11) = 4 total.
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 4);
+        // Verify rt_b pass clamped scissor right/bottom to 64x32.
+        bool saw_clamped_scissor = false;
+        for (const Packet& p : pkts) {
+            if (p.opcode == GpuOpcode::SetScissorRect) {
+                const auto sr = payload_as<GpuSetScissorRectPayload>(p);
+                if (sr.x == 4 && sr.y == 4 && sr.width == 60 && sr.height == 28) {
+                    saw_clamped_scissor = true;
+                }
+            }
+        }
+        CHECK(saw_clamped_scissor);
+    }
+
+    // Verify aux_of thread-local cache ABA safety across repeated create/record/release cycles.
+    for (int i = 0; i < 6; ++i) {
+        const uint64_t tmp = h.create_list(dev, alloc);
+        CHECK(static_cast<int32_t>(h.vcall(tmp, 10 /* Reset */, {alloc, pso_ptr})) == 0);
+        h.vcall(tmp, 34 /* SetGraphicsRootSignature */, {rs->identity()});
+        h.vcall(tmp, 50 /* OMSetRenderTargets */, {1, rtv_a_va, 0, 0});
+        h.vcall(tmp, 20 /* IASetPrimitiveTopology */, {4});
+        h.vcall(tmp, 21 /* RSSetViewports */, {1, vp_va});
+        h.vcall(tmp, 22 /* RSSetScissorRects */, {1, sc_va});
+        h.vcall(tmp, 23 /* OMSetBlendFactor */, {bf_va});
+        h.vcall(tmp, 24 /* OMSetStencilRef */, {static_cast<uint64_t>(20 + i)});
+        h.vcall(tmp, 12 /* DrawInstanced */, {3, 1, 0, 0});
+        CHECK(static_cast<int32_t>(h.vcall(tmp, 9 /* Close */)) == 0);
+        const size_t m = h.captured.size();
+        h.execute(q, {tmp});
+        const std::vector<Packet> pkts = parse_packets(h.captured, m);
+        CHECK(count_op(pkts, GpuOpcode::Draw) == 1);
+        CHECK(count_op(pkts, GpuOpcode::SetStencilReference) == 1);
+        h.release({tmp});
+    }
+
+    h.release({pso_ptr, rtv_heap, rt_b, rt_a, list, alloc, q, dev});
+}
+
 }  // namespace
 
 int main() {
@@ -753,6 +958,7 @@ int main() {
     test_copy_edge_cases_fallbacks_and_device_lifecycle();
     test_native_copy_for_plain_destination();
     test_transcode_copy_bc_uint();
+    test_hotpath_state_dedup_and_aux_lifecycle();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d test failure(s) in test_d3d12_guest_command_list_copy\n", g_failures);
         return 1;

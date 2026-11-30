@@ -139,10 +139,61 @@ void test_counters() {
     CHECK(c.hit(kBase + 0x3000) == -1);
 }
 
+void test_enumerate_page_edge_and_partial_read_fallback() {
+    std::vector<uint8_t> img = make_image();
+    // Place the last export name right against the 4 KiB end of `img` so chunked reading
+    // hits the page/image edge cleanly.
+    const char edge_name[] = "EdgeExportAtPageEnd";
+    const uint32_t edge_rva = static_cast<uint32_t>(img.size() - sizeof(edge_name));
+    std::memcpy(&img[edge_rva], edge_name, sizeof(edge_name));
+    std::memcpy(&img[0x280 + 4 * 3], &edge_rva, 4);
+
+    // 1. Bulk reads succeed (fast path).
+    size_t bulk_reads = 0;
+    auto read_bulk = [&](uint64_t va, void* dst, size_t n) {
+        ++bulk_reads;
+        if (va < kBase || va - kBase + n > img.size()) {
+            return false;
+        }
+        std::memcpy(dst, &img[va - kBase], n);
+        return true;
+    };
+    std::vector<PeExport> out;
+    CHECK(enumerate_pe_exports(read_bulk, kBase, out));
+    CHECK(out.size() == 3);
+    bool found_edge = false;
+    for (const PeExport& e : out) {
+        found_edge |= (e.name == edge_name && e.address == kBase + 0x2800);
+    }
+    CHECK(found_edge);
+    CHECK(bulk_reads <= 16);
+
+    // 2. Mock reader that refuses multi-byte table/name reads (>4 bytes for tables/names after headers)
+    //    verifies exact byte-by-byte fallback parity.
+    auto read_small_only = [&](uint64_t va, void* dst, size_t n) {
+        if (va < kBase || va - kBase + n > img.size()) {
+            return false;
+        }
+        const uint64_t rva = va - kBase;
+        if (rva >= 0x240 && n > 4) {
+            return false;
+        }
+        std::memcpy(dst, &img[rva], n);
+        return true;
+    };
+    std::vector<PeExport> out_fallback;
+    CHECK(enumerate_pe_exports(read_small_only, kBase, out_fallback));
+    CHECK(out_fallback.size() == out.size());
+    for (size_t i = 0; i < out.size() && i < out_fallback.size(); ++i) {
+        CHECK(out_fallback[i].name == out[i].name && out_fallback[i].address == out[i].address);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_enumerate();
+    test_enumerate_page_edge_and_partial_read_fallback();
     test_counters();
     if (g_failures != 0) {
         std::fprintf(stderr, "test_export_counters FAILED with %d failure(s).\n", g_failures);

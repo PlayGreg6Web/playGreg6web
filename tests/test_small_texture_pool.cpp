@@ -399,6 +399,41 @@ void test_large_pool() {
     CHECK(&texture_pool_for(kLargeTextureMaxBytes + 1) == &small_texture_pool());
     set_gpu_texture_clear(false);
 }
+void test_flat_buckets_rehash_and_lockfree_telemetry() {
+    SmallTexturePool p;
+    p.set_limits(512, 16ull << 20);
+    // Insert 200 distinct shapes (triggers multiple flat bucket table rehashes past 64 -> 128 -> 256 -> 512).
+    for (uint32_t i = 0; i < 200; ++i) {
+        SmallTextureShape sh = shape(4u + (i % 16u), 4u + (i / 16u), 28u + (i % 5u), 1u + (i % 3u));
+        CHECK(p.release(sh, 1000u + i, 512u, nullptr, nullptr));
+    }
+    CHECK(p.distinct_shapes() == 200u);
+    // Pop even shapes (exercises backward-shift deletion), verify odd shapes remain intact.
+    for (uint32_t i = 0; i < 200; i += 2) {
+        SmallTextureShape sh = shape(4u + (i % 16u), 4u + (i / 16u), 28u + (i % 5u), 1u + (i % 3u));
+        CHECK(p.acquire(sh, 512u) == 1000u + i);
+    }
+    CHECK(p.distinct_shapes() == 100u);
+    for (uint32_t i = 1; i < 200; i += 2) {
+        SmallTextureShape sh = shape(4u + (i % 16u), 4u + (i / 16u), 28u + (i % 5u), 1u + (i % 3u));
+        CHECK(p.acquire(sh, 512u) == 1000u + i);
+    }
+    CHECK(p.distinct_shapes() == 0u && p.stats().parked_count == 0u);
+
+    // Concurrent lock-free telemetry counters.
+    for (int i = 0; i < 50; ++i) {
+        p.note_create(256u, 1000u);
+        p.note_address_miss((i & 1) != 0);
+        p.note_address_eviction();
+    }
+    const SmallTexturePoolStats st = p.stats();
+    CHECK(st.creates == 50u && st.bytes_created == 50u * 256u && st.create_ns == 50000u);
+    CHECK(st.address_misses == 50u && st.address_recreates == 25u && st.address_evictions == 50u);
+    p.reset();
+    const SmallTexturePoolStats cleared = p.stats();
+    CHECK(cleared.creates == 0u && cleared.bytes_created == 0u && cleared.create_ns == 0u &&
+          cleared.address_misses == 0u && cleared.address_recreates == 0u && cleared.address_evictions == 0u);
+}
 }  // namespace
 
 int main() {
@@ -414,6 +449,7 @@ int main() {
     test_disabled_fast_path();
     test_address_counters();
     test_stress_2000_ops_matches_reference();
+    test_flat_buckets_rehash_and_lockfree_telemetry();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

@@ -2013,10 +2013,29 @@ void Device::register_gpu_alias(uint64_t gpu_base, uint64_t cpu_base, uint64_t s
             return;
         }
     }
-    aliases_.push_back(AliasWindow{gpu_base, cpu_base, size});
+    const AliasWindow w{gpu_base, cpu_base, size};
+    const size_t idx = aliases_.size();
+    aliases_.push_back(w);
+    if (idx < kFastAliases) {
+        fast_aliases_[idx] = w;
+        fast_alias_count_.store(idx + 1, std::memory_order_release);
+    } else {
+        fast_alias_count_.store(kFastAliases + 1, std::memory_order_release);
+    }
+    alias_gen_.fetch_add(1, std::memory_order_release);
 }
 
 uint64_t Device::cpu_address_for_gpu(uint64_t gpu_va) const {
+    const size_t n = fast_alias_count_.load(std::memory_order_acquire);
+    if (n <= kFastAliases) {
+        for (size_t i = 0; i < n; ++i) {
+            const AliasWindow& w = fast_aliases_[i];
+            if (gpu_va >= w.gpu_base && gpu_va - w.gpu_base < w.size) {
+                return w.cpu_base + (gpu_va - w.gpu_base);
+            }
+        }
+        return gpu_va;
+    }
     std::lock_guard<std::mutex> lock(alias_mutex_);
     for (const AliasWindow& w : aliases_) {
         if (gpu_va >= w.gpu_base && gpu_va - w.gpu_base < w.size) {

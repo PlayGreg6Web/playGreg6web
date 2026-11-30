@@ -1,9 +1,7 @@
 #include "gpu/shader_pack_index.h"
 
-#include <cinttypes>
-#include <cstdio>
-#include <cstring>
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -11,16 +9,34 @@ namespace playgta6::gpu {
 
 namespace {
 
-uint32_t u32_at(const uint8_t* p) {
+uint32_t u32_at(const uint8_t* p) noexcept {
     uint32_t v;
     std::memcpy(&v, p, 4);
     return v;
 }
 
-uint64_t u64_at(const uint8_t* p) {
+uint64_t u64_at(const uint8_t* p) noexcept {
     uint64_t v;
     std::memcpy(&v, p, 8);
     return v;
+}
+
+size_t hash_pack_key(uint64_t key, size_t mask) noexcept {
+    uint64_t x = key;
+    x ^= x >> 30;
+    x *= 0xbf58476d1ce4e5b9ULL;
+    x ^= x >> 27;
+    x *= 0x94d049bb133111ebULL;
+    x ^= x >> 31;
+    return static_cast<size_t>(x) & mask;
+}
+
+void write_hex16(char* dst, uint64_t value) noexcept {
+    static constexpr char kHex[] = "0123456789abcdef";
+    for (int i = 15; i >= 0; --i) {
+        dst[i] = kHex[value & 0xFu];
+        value >>= 4;
+    }
 }
 
 void set_error(std::string* error, std::string message) {
@@ -88,40 +104,65 @@ bool parse_shader_pack_index_toc(const uint8_t* toc_data,
     }
 
     out->reserve(count);
-    for (uint32_t i = 0; i < count; ++i) {
-        const uint8_t* e = toc_data + kShaderPackHeaderBytes + size_t{i} * entry_bytes;
-        uint64_t hash;
-        std::memcpy(&hash, e, 8);
-        const uint8_t stage = e[8];
-        const uint64_t offset = version == 2 ? u64_at(e + 16) : uint64_t{u32_at(e + 12)};
-        const uint32_t length = u32_at(e + (version == 2 ? 12 : 16));
-        if (stage < 1 || stage > 3) {
-            out->clear();
-            set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
-            return false;
+    const uint8_t* e = toc_data + kShaderPackHeaderBytes;
+    if (version == 1) {
+        for (uint32_t i = 0; i < count; ++i, e += kShaderPackEntryBytes) {
+            const uint64_t hash = u64_at(e);
+            const uint8_t stage = e[8];
+            const uint64_t offset = uint64_t{u32_at(e + 12)};
+            const uint32_t length = u32_at(e + 16);
+            if (stage < 1 || stage > 3) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
+                return false;
+            }
+            const uint64_t payload_end = offset + uint64_t{length};
+            if (payload_end > std::numeric_limits<uint32_t>::max()) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
+                return false;
+            }
+            if (length != 0 && offset < toc_bytes) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload overlaps header/TOC");
+                return false;
+            }
+            if (total_file_size > 0 && payload_end > total_file_size) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload exceeds the file");
+                return false;
+            }
+            out->emplace(hash, static_cast<PackStage>(stage));
         }
-        if (offset > std::numeric_limits<uint64_t>::max() - length) {
-            out->clear();
-            set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
-            return false;
+    } else {
+        for (uint32_t i = 0; i < count; ++i, e += kShaderPackEntryBytesV2) {
+            const uint64_t hash = u64_at(e);
+            const uint8_t stage = e[8];
+            const uint32_t length = u32_at(e + 12);
+            const uint64_t offset = u64_at(e + 16);
+            if (stage < 1 || stage > 3) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " has stage " + std::to_string(stage));
+                return false;
+            }
+            if (offset > std::numeric_limits<uint64_t>::max() - length) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
+                return false;
+            }
+            const uint64_t payload_end = offset + uint64_t{length};
+            if (length != 0 && offset < toc_bytes) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload overlaps header/TOC");
+                return false;
+            }
+            if (total_file_size > 0 && payload_end > total_file_size) [[unlikely]] {
+                out->clear();
+                set_error(error, "WGPK entry " + std::to_string(i) + " payload exceeds the file");
+                return false;
+            }
+            out->emplace(hash, static_cast<PackStage>(stage));
         }
-        const uint64_t payload_end = offset + uint64_t{length};
-        if (version == 1 && payload_end > std::numeric_limits<uint32_t>::max()) {
-            out->clear();
-            set_error(error, "WGPK entry " + std::to_string(i) + " payload range overflows");
-            return false;
-        }
-        if (length != 0 && offset < toc_bytes) {
-            out->clear();
-            set_error(error, "WGPK entry " + std::to_string(i) + " payload overlaps header/TOC");
-            return false;
-        }
-        if (total_file_size > 0 && payload_end > total_file_size) {
-            out->clear();
-            set_error(error, "WGPK entry " + std::to_string(i) + " payload exceeds the file");
-            return false;
-        }
-        out->emplace(hash, static_cast<PackStage>(stage));
     }
     return true;
 }
@@ -131,37 +172,86 @@ bool parse_shader_pack_index(const uint8_t* data, size_t size, ShaderPackIndex* 
 }
 
 std::string pack_key_code(uint64_t key) {
-    char b[24];
-    std::snprintf(b, sizeof(b), "0x%016" PRIx64, key);
-    return b;
+    char b[18];
+    b[0] = '0';
+    b[1] = 'x';
+    write_hex16(b + 2, key);
+    return std::string(b, sizeof(b));
 }
 
 std::string pack_key_code(uint64_t key, uint32_t group0_binding_shift) {
     if (group0_binding_shift == 0) {
         return pack_key_code(key);
     }
-    char b[80];
-    std::snprintf(b, sizeof(b), "wgpk:0x%016" PRIx64 ";group0_binding_shift=%u", key, group0_binding_shift);
-    return b;
+    static constexpr char kPrefix[] = "wgpk:0x";
+    static constexpr char kMiddle[] = ";group0_binding_shift=";
+    char b[64];
+    char* p = b;
+    std::memcpy(p, kPrefix, sizeof(kPrefix) - 1);
+    p += sizeof(kPrefix) - 1;
+    write_hex16(p, key);
+    p += 16;
+    std::memcpy(p, kMiddle, sizeof(kMiddle) - 1);
+    p += sizeof(kMiddle) - 1;
+    char digits[12];
+    size_t nd = 0;
+    uint32_t v = group0_binding_shift;
+    do {
+        digits[nd++] = static_cast<char>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0);
+    while (nd > 0) {
+        *p++ = digits[--nd];
+    }
+    return std::string(b, static_cast<size_t>(p - b));
 }
 
 PackModuleTable::PackModuleTable(const ShaderPackIndex& pack) {
-    std::vector<uint64_t> keys;
-    keys.reserve(pack.size());
-    for (const auto& kv : pack) {
-        keys.push_back(kv.first);
+    const size_t n = pack.size();
+    if (n == 0) {
+        return;
     }
-    std::sort(keys.begin(), keys.end());
-    keys_ = keys;
-    ids_.reserve(keys.size());
-    for (size_t i = 0; i < keys.size(); ++i) {
-        ids_.emplace(keys[i], kPackModuleIdBase + static_cast<uint32_t>(i));
+    keys_.reserve(n);
+    for (const auto& kv : pack) {
+        keys_.push_back(kv.first);
+    }
+    std::sort(keys_.begin(), keys_.end());
+
+    size_t cap = 16;
+    while (cap < n * 2) {
+        cap <<= 1;
+    }
+    index_table_.assign(cap, 0u);
+    index_mask_ = cap - 1;
+    for (size_t i = 0; i < n; ++i) {
+        size_t slot = hash_pack_key(keys_[i], index_mask_);
+        while (index_table_[slot] != 0u) {
+            slot = (slot + 1) & index_mask_;
+        }
+        index_table_[slot] = static_cast<uint32_t>(i + 1);
+    }
+    built_flags_ = std::make_unique<std::atomic<uint8_t>[]>(n);
+    for (size_t i = 0; i < n; ++i) {
+        built_flags_[i].store(0, std::memory_order_relaxed);
     }
 }
 
 uint32_t PackModuleTable::id_of(uint64_t key) const {
-    auto it = ids_.find(key);
-    return it == ids_.end() ? 0u : it->second;
+    if (index_table_.empty()) [[unlikely]] {
+        return 0u;
+    }
+    size_t slot = hash_pack_key(key, index_mask_);
+    for (;;) {
+        const uint32_t stored = index_table_[slot];
+        if (stored == 0u) {
+            return 0u;
+        }
+        const uint32_t idx = stored - 1u;
+        if (keys_[idx] == key) [[likely]] {
+            return kPackModuleIdBase + idx;
+        }
+        slot = (slot + 1) & index_mask_;
+    }
 }
 
 uint64_t PackModuleTable::key_of(uint32_t id) const {
@@ -177,16 +267,21 @@ uint32_t PackModuleTable::get_or_create(uint64_t key, const std::function<void(u
     if (id == 0) {
         return 0;
     }
+    const size_t idx = static_cast<size_t>(id - kPackModuleIdBase);
+    if (built_flags_[idx].load(std::memory_order_acquire) != 0) [[likely]] {
+        return id;
+    }
     std::lock_guard<std::mutex> lock(mutex_);  // held across create: a concurrent caller waits for the one build
-    if (built_.insert(key).second) {
+    if (built_flags_[idx].load(std::memory_order_relaxed) == 0) {
         create(id);
+        built_flags_[idx].store(1, std::memory_order_release);
+        created_count_.fetch_add(1, std::memory_order_release);
     }
     return id;
 }
 
 size_t PackModuleTable::created() const {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return built_.size();
+    return created_count_.load(std::memory_order_acquire);
 }
 
 }  // namespace playgta6::gpu

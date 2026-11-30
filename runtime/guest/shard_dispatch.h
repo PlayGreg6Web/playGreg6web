@@ -49,8 +49,12 @@ public:
     void clear() noexcept;
 
 private:
+    void rebuild_index();
+
     std::vector<Pg6ShardDispatchFn> shards_;
     std::vector<Pg6ShardFunctionEntry> entries_;
+    std::vector<uint32_t> va_index_;  // open-addressed: slot holds (entry_idx + 1), 0 = empty
+    size_t va_mask_ = 0;
 };
 
 using ResolvedShardTarget = ShardDispatchRegistry::ResolvedShardTarget;

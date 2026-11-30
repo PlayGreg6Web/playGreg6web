@@ -262,6 +262,112 @@ def _normalize_interstage_params(raw_params: Any) -> list[dict[str, int]] | None
     return normalized
 
 
+STALE_REFLECT_MIN_BYTES = 100_000
+_INTERSTAGE_HEALTH_CACHE_LOCK = threading.Lock()
+_INTERSTAGE_HEALTH_CACHE: OrderedDict[tuple[str, int, int], tuple[int | None, str | None]] = OrderedDict()
+_INTERSTAGE_HEALTH_CACHE_MAX = 16
+
+
+def _file_contains_interstage_markers(path: Path) -> bool:
+    """Fast streaming scan for `"vs_outputs"` / `"ps_inputs"` keys without parsing 80+ MiB JSON."""
+    markers = (b'"vs_outputs"', b'"ps_inputs"')
+    overlap = 32
+    tail = b""
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                return False
+            buf = tail + chunk
+            for marker in markers:
+                if marker in buf:
+                    return True
+            tail = buf[-overlap:] if len(buf) >= overlap else buf
+
+
+def inspect_shader_pack_interstage_health(
+    shaders_root: Path | None,
+    preferred_shader_pack_url: str | None,
+) -> tuple[int | None, str | None]:
+    """Return `(interstage_stage_count, stale_warning)` for the active shader pack (zero host paths).
+
+    Uses a bounded stat-keyed cache so `/api/status` stays O(1) after the first check.
+    """
+    if shaders_root is None or not preferred_shader_pack_url:
+        return None, None
+    prefix = "/shaders/"
+    if not preferred_shader_pack_url.startswith(prefix):
+        return None, None
+    rel = _normalize_safe_relpath(preferred_shader_pack_url[len(prefix) :])
+    if not rel:
+        return None, None
+
+    interstage_path = safe_resolve(shaders_root, f"{rel}{INTERSTAGE_SIDECAR_SUFFIX}")
+    reflect_path = safe_resolve(shaders_root, f"{rel}{REFLECT_SIDECAR_SUFFIX}")
+
+    reflect_size = 0
+    if reflect_path is not None:
+        try:
+            rst = reflect_path.stat()
+            if stat.S_ISREG(rst.st_mode):
+                reflect_size = rst.st_size
+        except OSError:
+            reflect_size = 0
+
+    stale_msg = (
+        "Staged shader pack reflection sidecar has 0 FSSM vs_outputs/ps_inputs stages "
+        "(predates #2077/#2085); brightness calibration and FSSM UI blits will not render "
+        "until the pack and .reflect.json are rebuilt or overlaid."
+    )
+
+    if interstage_path is not None:
+        try:
+            ist = interstage_path.stat()
+            if stat.S_ISREG(ist.st_mode):
+                ckey = (os.path.realpath(interstage_path), ist.st_mtime_ns, ist.st_size)
+                with _INTERSTAGE_HEALTH_CACHE_LOCK:
+                    hit = _INTERSTAGE_HEALTH_CACHE.get(ckey)
+                    if hit is not None:
+                        _INTERSTAGE_HEALTH_CACHE.move_to_end(ckey)
+                        return hit
+                with interstage_path.open(encoding="utf-8-sig") as f:
+                    doc = json.load(f)
+                stages = doc.get("stages") if isinstance(doc, dict) else None
+                count = len(stages) if isinstance(stages, dict) else 0
+                warn = stale_msg if (count == 0 and reflect_size >= STALE_REFLECT_MIN_BYTES) else None
+                res = (count, warn)
+                with _INTERSTAGE_HEALTH_CACHE_LOCK:
+                    _INTERSTAGE_HEALTH_CACHE[ckey] = res
+                    _INTERSTAGE_HEALTH_CACHE.move_to_end(ckey)
+                    while len(_INTERSTAGE_HEALTH_CACHE) > _INTERSTAGE_HEALTH_CACHE_MAX:
+                        _INTERSTAGE_HEALTH_CACHE.popitem(last=False)
+                return res
+        except (OSError, ValueError):
+            pass
+
+    if reflect_path is not None and reflect_size >= STALE_REFLECT_MIN_BYTES:
+        try:
+            rst = reflect_path.stat()
+            ckey = (os.path.realpath(reflect_path), rst.st_mtime_ns, rst.st_size)
+            with _INTERSTAGE_HEALTH_CACHE_LOCK:
+                hit = _INTERSTAGE_HEALTH_CACHE.get(ckey)
+                if hit is not None:
+                    _INTERSTAGE_HEALTH_CACHE.move_to_end(ckey)
+                    return hit
+            has_markers = _file_contains_interstage_markers(reflect_path)
+            res = (None, None) if has_markers else (0, stale_msg)
+            with _INTERSTAGE_HEALTH_CACHE_LOCK:
+                _INTERSTAGE_HEALTH_CACHE[ckey] = res
+                _INTERSTAGE_HEALTH_CACHE.move_to_end(ckey)
+                while len(_INTERSTAGE_HEALTH_CACHE) > _INTERSTAGE_HEALTH_CACHE_MAX:
+                    _INTERSTAGE_HEALTH_CACHE.popitem(last=False)
+            return res
+        except OSError:
+            pass
+
+    return None, None
+
+
 def extract_interstage_sidecar_bytes(reflect_path: Path) -> bytes:
     """Extract a compact `playgta6-stage-reflection` v3 interstage JSON from a `.reflect.json` file.
 
@@ -911,6 +1017,10 @@ def build_status_payload(
 
     effective_shaders = shaders_root if shaders_root is not None else (data_root / "shaders")
     preferred_shader_pack_url = _discover_shader_pack_url(effective_shaders)
+    interstage_stage_count, shader_pack_stale_warning = inspect_shader_pack_interstage_health(
+        effective_shaders,
+        preferred_shader_pack_url,
+    )
 
     return {
         "ok": True,
@@ -926,6 +1036,8 @@ def build_status_payload(
         "shaderPackUrl": preferred_shader_pack_url,
         "preferredShaderPackUrl": preferred_shader_pack_url,
         "reflectionManifestUrl": _discover_reflection_manifest_url(effective_shaders),
+        "shaderPackInterstageStages": interstage_stage_count,
+        "shaderPackStaleWarning": shader_pack_stale_warning,
         "pgimUrl": _discover_pgim_url(boot_root),
         "programManifestUrl": _discover_program_manifest_url(boot_root),
         "gameBase": "/game/" if (game_root is not None and game_root.is_dir()) else None,
