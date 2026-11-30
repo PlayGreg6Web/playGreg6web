@@ -109,9 +109,31 @@ inline void* host_or_trap(uint64_t va) {
 
 // The reverse of translate(): the guest VA of host address `host`. A host page that backs a
 // mapped window slot answers with the window VA (the address guest code knows the bytes by;
-// a page mapped at several slots answers with one of them), anything else with
+// a page mapped at several slots answers with one of them), an active Buffers bounce copy on the
+// calling thread answers with its bounced guest VA, and anything else with
 // host - __playgta6_guest_base. nullptr stays 0.
 uint64_t guest_address(const void* host);
+
+// High-bit tag distinguishing canonical guest-window VA sync keys from host pointer keys.
+inline constexpr uint64_t kSyncKeyWindowTag = uint64_t{1} << 63;
+
+// Resolves `host` to its guest window VA when the translated window is enabled and `host` points
+// either into one of the calling thread's active Buffers bounce copies or into a currently mapped
+// window slot. Returns 0 otherwise (window disabled, null, or flat/host memory). When non-null,
+// `*out_is_bounce` is set to true iff `host` matched an active Buffers bounce copy.
+uint64_t resolve_window_va(const void* host, bool* out_is_bounce = nullptr);
+
+// Canonical synchronization identity for `host`: when the translated window is enabled and `host`
+// belongs to a window slot or an active bounce copy, returns `window_va | kSyncKeyWindowTag` so
+// slot relocations and bounce copies share one stable key that never collides with host pointers.
+inline uint64_t canonical_sync_key(const void* host) {
+    if (enabled()) [[unlikely]] {
+        if (const uint64_t va = resolve_window_va(host); va != 0) {
+            return va | kSyncKeyWindowTag;
+        }
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(host));
+}
 
 // Host pointer for [va, va + len) when the range is host-contiguous (outside the window, or every
 // window slot it touches mapped onto adjacent host pages), else nullptr.
@@ -259,7 +281,12 @@ public:
     Buffers() = default;
     Buffers(const Buffers&) = delete;
     Buffers& operator=(const Buffers&) = delete;
-    ~Buffers() { finish(); }
+    ~Buffers() {
+        finish();
+        if (active_linked_) [[unlikely]] {
+            unlink_active_bounces();
+        }
+    }
 
     // Host pointer for the guest buffer [va, va + bytes).
     void* range(uint64_t va, uint64_t bytes, bool writable) {
@@ -295,6 +322,8 @@ public:
     // guest_window::guest_address(), plus pointers into this call's bounce copies.
     uint64_t guest_address(const void* host) const;
     size_t bounce_count() const { return bounces_.size(); }
+    // Resolves `host` against any active bounce copies on the calling thread (0 if none match).
+    static uint64_t active_bounce_guest_address(const void* host) noexcept;
 
 private:
     struct Bounce {
@@ -306,6 +335,9 @@ private:
     void* range_window(uint64_t va, uint64_t bytes, bool writable);
     void* string_window(uint64_t va, size_t char_size);
     void* string_out_window(uint64_t dst, uint64_t src, size_t char_size);
+    uint64_t bounce_guest_address(uintptr_t h) const noexcept;
+    void link_active_bounces() noexcept;
+    void unlink_active_bounces() noexcept;
     std::vector<Bounce> bounces_;  // empty (no allocation) unless a window buffer is split
     struct Written {
         uint64_t va = 0;
@@ -313,6 +345,9 @@ private:
     };
     std::vector<Written> written_;  // window ranges written in place (marked by finish())
     std::vector<WritePin> pins_;    // active writable in-place pins (released by finish())
+    Buffers* prev_active_ = nullptr;
+    Buffers* next_active_ = nullptr;
+    bool active_linked_ = false;
 };
 
 // Contiguous runs (O29): code lifted with the windowed model's `contiguous_runs` has no straddle

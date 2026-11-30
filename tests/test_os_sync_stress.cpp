@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 
+#include "os/guest_window.h"
 #include "os/httpfs_mailbox.h"
 #include "os/threading.h"
 #include "os/win32_kernel.h"
@@ -848,6 +849,468 @@ void test_httpfs_fair_mutex_stress() {
     CHECK(counter == static_cast<uint64_t>(kThreads) * kIters);
 }
 
+// ---------------------------------------------------------------------------
+// 10. guest_window::enabled() bounce-buffer & slot-relocation sync stress
+// ---------------------------------------------------------------------------
+
+void test_guest_window_sync_bounce_and_relocation() {
+    namespace gw = playgta6::os::guest_window;
+    using namespace playgta6::os::win32;
+
+    struct WindowResetGuard {
+        WindowResetGuard() { gw::reset_for_testing(); }
+        ~WindowResetGuard() { gw::reset_for_testing(); }
+    } reset_guard;
+
+    gw::set_enabled(true);
+
+    // Allocate distinct host 64 KiB pages with guard padding between them so slot 0 and slot 1
+    // are guaranteed non-adjacent in host memory (forcing Buffers::range_window to bounce any
+    // object that straddles the slot 0 / slot 1 boundary).
+    constexpr size_t kPage = static_cast<size_t>(gw::kSlotBytes);
+    std::vector<uint8_t> backing(kPage * 10, 0);
+    uint8_t* page0 = backing.data() + kPage * 0;
+    uint8_t* page1 = backing.data() + kPage * 2;  // deliberately non-adjacent to page0
+    uint8_t* frame_a = backing.data() + kPage * 4;
+    uint8_t* frame_b = backing.data() + kPage * 6;
+    uint8_t* frame_c = backing.data() + kPage * 8;
+
+    const uint64_t slot0_va = gw::kWindowBase + 0 * gw::kSlotBytes;
+    const uint64_t slot1_va = gw::kWindowBase + 1 * gw::kSlotBytes;
+    const uint64_t slot2_va = gw::kWindowBase + 2 * gw::kSlotBytes;
+    const uint64_t slot3_va = gw::kWindowBase + 3 * gw::kSlotBytes;
+
+    CHECK(gw::map_slot(slot0_va, page0));
+    CHECK(gw::map_slot(slot1_va, page1));
+    CHECK(gw::map_slot(slot2_va, frame_a));
+    CHECK(gw::map_slot(slot3_va, frame_c));
+
+    // --- 10A. CriticalSection straddling non-contiguous slots (bounce buffers) ---
+    {
+        const uint64_t cs_va = slot0_va + gw::kSlotBytes - 16;  // 16B in slot0 + 24B in slot1
+        {
+            gw::Buffers init_buf;
+            auto* cs = static_cast<CriticalSection*>(init_buf.range(cs_va, sizeof(CriticalSection), true));
+            CHECK(init_buf.bounce_count() == 1);
+            CHECK(gw::resolve_window_va(cs) == cs_va);
+            InitializeCriticalSectionWithSpinCount(cs, 32);
+        }
+
+        constexpr int kThreads = 8;
+        constexpr int kIters = 400;
+        std::atomic<int> inside{0};
+        std::atomic<int> overlaps{0};
+        std::atomic<bool> stop_try{false};
+        uint64_t counter = 0;
+
+        // Concurrent TryEnter thread hammering bounce copies while workers contend.
+        std::thread try_hammer([&]() {
+            while (!stop_try.load(std::memory_order_acquire)) {
+                gw::Buffers b;
+                auto* cs = static_cast<CriticalSection*>(b.range(cs_va, sizeof(CriticalSection), true));
+                if (TryEnterCriticalSection(cs)) {
+                    if (inside.fetch_add(1, std::memory_order_acq_rel) != 0) {
+                        overlaps.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    inside.fetch_sub(1, std::memory_order_acq_rel);
+                    LeaveCriticalSection(cs);
+                }
+            }
+        });
+
+        std::vector<std::thread> threads;
+        threads.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            threads.emplace_back([&]() {
+                for (int i = 0; i < kIters; ++i) {
+                    {
+                        gw::Buffers b_enter;
+                        auto* cs = static_cast<CriticalSection*>(
+                            b_enter.range(cs_va, sizeof(CriticalSection), true));
+                        CHECK(b_enter.bounce_count() == 1);
+                        EnterCriticalSection(cs);
+                        if ((i & 3) == 0) {
+                            CHECK(TryEnterCriticalSection(cs));
+                        }
+                    }
+                    if (inside.fetch_add(1, std::memory_order_acq_rel) != 0) {
+                        overlaps.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++counter;
+                    inside.fetch_sub(1, std::memory_order_acq_rel);
+                    {
+                        gw::Buffers b_leave;
+                        auto* cs = static_cast<CriticalSection*>(
+                            b_leave.range(cs_va, sizeof(CriticalSection), true));
+                        if ((i & 3) == 0) {
+                            LeaveCriticalSection(cs);
+                        }
+                        LeaveCriticalSection(cs);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        stop_try.store(true, std::memory_order_release);
+        try_hammer.join();
+
+        CHECK(overlaps.load() == 0);
+        CHECK(counter == static_cast<uint64_t>(kThreads) * kIters);
+
+        gw::Buffers del_buf;
+        auto* cs = static_cast<CriticalSection*>(del_buf.range(cs_va, sizeof(CriticalSection), true));
+        DeleteCriticalSection(cs);
+    }
+
+    // --- 10B. CriticalSection deterministic slot relocation while waiter is blocked ---
+    {
+        const uint64_t cs_va = slot2_va + 0x100;
+        auto* cs_a = static_cast<CriticalSection*>(gw::translate(cs_va));
+        InitializeCriticalSection(cs_a);
+        EnterCriticalSection(cs_a);
+
+        std::atomic<bool> waiter_entering{false};
+        std::atomic<bool> waiter_acquired{false};
+        std::thread waiter([&]() {
+            waiter_entering.store(true, std::memory_order_release);
+            // Blocks using frame_a pointer; slot2 will relocate to frame_b before Leave.
+            EnterCriticalSection(cs_a);
+            waiter_acquired.store(true, std::memory_order_release);
+            auto* cs_now = static_cast<CriticalSection*>(gw::translate(cs_va));
+            CHECK(cs_now->recursion_count == 1);
+            LeaveCriticalSection(cs_now);
+        });
+
+        while (!waiter_entering.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        // Relocate slot 2 from frame_a to frame_b while waiter is parked.
+        std::memcpy(frame_b, frame_a, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_b));
+        auto* cs_b = static_cast<CriticalSection*>(gw::translate(cs_va));
+        CHECK(cs_b != cs_a);
+
+        LeaveCriticalSection(cs_b);
+        waiter.join();
+        CHECK(waiter_acquired.load());
+        DeleteCriticalSection(cs_b);
+    }
+
+    // --- 10C. SRWLock straddling bounce buffers + deterministic slot relocation ---
+    {
+        const uint64_t srw_va = slot0_va + gw::kSlotBytes - 4;  // 4B in slot0 + 4B in slot1
+        {
+            gw::Buffers init_buf;
+            auto* srw = static_cast<SrwLock*>(init_buf.range(srw_va, sizeof(SrwLock), true));
+            CHECK(init_buf.bounce_count() == 1);
+            InitializeSRWLock(srw);
+        }
+
+        constexpr int kWriters = 4;
+        constexpr int kReaders = 4;
+        constexpr int kIters = 400;
+        std::atomic<int> active_writers{0};
+        std::atomic<int> active_readers{0};
+        std::atomic<int> violations{0};
+        uint64_t shared_data = 0;
+
+        std::vector<std::thread> threads;
+        for (int w = 0; w < kWriters; ++w) {
+            threads.emplace_back([&]() {
+                for (int i = 0; i < kIters; ++i) {
+                    {
+                        gw::Buffers b;
+                        auto* srw = static_cast<SrwLock*>(b.range(srw_va, sizeof(SrwLock), true));
+                        CHECK(b.bounce_count() == 1);
+                        AcquireSRWLockExclusive(srw);
+                    }
+                    if (active_writers.fetch_add(1, std::memory_order_acq_rel) != 0 ||
+                        active_readers.load(std::memory_order_acquire) != 0) {
+                        violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++shared_data;
+                    active_writers.fetch_sub(1, std::memory_order_acq_rel);
+                    {
+                        gw::Buffers b;
+                        auto* srw = static_cast<SrwLock*>(b.range(srw_va, sizeof(SrwLock), true));
+                        ReleaseSRWLockExclusive(srw);
+                    }
+                }
+            });
+        }
+        for (int r = 0; r < kReaders; ++r) {
+            threads.emplace_back([&]() {
+                for (int i = 0; i < kIters; ++i) {
+                    {
+                        gw::Buffers b;
+                        auto* srw = static_cast<SrwLock*>(b.range(srw_va, sizeof(SrwLock), true));
+                        AcquireSRWLockShared(srw);
+                    }
+                    active_readers.fetch_add(1, std::memory_order_acq_rel);
+                    if (active_writers.load(std::memory_order_acquire) != 0) {
+                        violations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    active_readers.fetch_sub(1, std::memory_order_acq_rel);
+                    {
+                        gw::Buffers b;
+                        auto* srw = static_cast<SrwLock*>(b.range(srw_va, sizeof(SrwLock), true));
+                        ReleaseSRWLockShared(srw);
+                    }
+                }
+            });
+        }
+        for (auto& th : threads) {
+            th.join();
+        }
+        CHECK(violations.load() == 0);
+        CHECK(shared_data == static_cast<uint64_t>(kWriters) * kIters);
+
+        // Deterministic relocation while exclusive waiter is parked.
+        CHECK(gw::map_slot(slot2_va, frame_a));
+        const uint64_t reloc_srw_va = slot2_va + 0x200;
+        auto* srw_a = static_cast<SrwLock*>(gw::translate(reloc_srw_va));
+        InitializeSRWLock(srw_a);
+        AcquireSRWLockExclusive(srw_a);
+
+        std::atomic<bool> waiter_entered{false};
+        std::atomic<bool> waiter_done{false};
+        std::thread waiter([&]() {
+            waiter_entered.store(true, std::memory_order_release);
+            AcquireSRWLockExclusive(srw_a);
+            waiter_done.store(true, std::memory_order_release);
+            auto* srw_now = static_cast<SrwLock*>(gw::translate(reloc_srw_va));
+            ReleaseSRWLockExclusive(srw_now);
+        });
+        while (!waiter_entered.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        std::memcpy(frame_b, frame_a, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_b));
+        auto* srw_b = static_cast<SrwLock*>(gw::translate(reloc_srw_va));
+        CHECK(srw_b != srw_a);
+        ReleaseSRWLockExclusive(srw_b);
+        waiter.join();
+        CHECK(waiter_done.load());
+    }
+
+    // --- 10D. ConditionVariable (CS & SRW) across slot relocation and bounce buffers ---
+    {
+        CHECK(gw::map_slot(slot2_va, frame_a));
+        const uint64_t cv_va = slot2_va + 0x300;
+        const uint64_t cs_va = slot2_va + 0x340;
+        const uint64_t srw_va = slot2_va + 0x380;
+        auto* cv_a = static_cast<ConditionVariable*>(gw::translate(cv_va));
+        auto* cs_a = static_cast<CriticalSection*>(gw::translate(cs_va));
+        auto* srw_a = static_cast<SrwLock*>(gw::translate(srw_va));
+        InitializeConditionVariable(cv_a);
+        InitializeCriticalSection(cs_a);
+        InitializeSRWLock(srw_a);
+
+        // CS + CV with slot relocation while parked.
+        bool ready = false;
+        std::atomic<bool> parked{false};
+        std::atomic<bool> woke_ok{false};
+        std::thread cs_waiter([&]() {
+            EnterCriticalSection(cs_a);
+            parked.store(true, std::memory_order_release);
+            while (!ready) {
+                if (!SleepConditionVariableCS(cv_a, cs_a, 5000)) {
+                    break;
+                }
+            }
+            woke_ok.store(ready, std::memory_order_release);
+            auto* cs_now = static_cast<CriticalSection*>(gw::translate(cs_va));
+            LeaveCriticalSection(cs_now);
+        });
+        while (!parked.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        EnterCriticalSection(cs_a);
+        std::memcpy(frame_b, frame_a, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_b));
+        auto* cv_b = static_cast<ConditionVariable*>(gw::translate(cv_va));
+        auto* cs_b = static_cast<CriticalSection*>(gw::translate(cs_va));
+        CHECK(cv_b != cv_a);
+        ready = true;
+        WakeConditionVariable(cv_b);
+        LeaveCriticalSection(cs_b);
+        cs_waiter.join();
+        CHECK(woke_ok.load());
+        DeleteCriticalSection(cs_b);
+
+        // SRW + CV with slot relocation back to frame_a while parked.
+        ready = false;
+        parked.store(false, std::memory_order_release);
+        woke_ok.store(false, std::memory_order_release);
+        auto* srw_b = static_cast<SrwLock*>(gw::translate(srw_va));
+        std::thread srw_waiter([&]() {
+            AcquireSRWLockExclusive(srw_b);
+            parked.store(true, std::memory_order_release);
+            while (!ready) {
+                if (!SleepConditionVariableSRW(cv_b, srw_b, 5000, 0)) {
+                    break;
+                }
+            }
+            woke_ok.store(ready, std::memory_order_release);
+            auto* srw_now = static_cast<SrwLock*>(gw::translate(srw_va));
+            ReleaseSRWLockExclusive(srw_now);
+        });
+        while (!parked.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        AcquireSRWLockExclusive(srw_b);
+        std::memcpy(frame_a, frame_b, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_a));
+        ready = true;
+        WakeAllConditionVariable(cv_a);
+        ReleaseSRWLockExclusive(srw_a);
+        srw_waiter.join();
+        CHECK(woke_ok.load());
+    }
+
+    // --- 10E. WaitOnAddress / WakeByAddress* across slot relocation & straddling bounce ---
+    {
+        CHECK(gw::map_slot(slot2_va, frame_a));
+        const uint64_t val_va = slot2_va + 0x400;
+        auto* val_a = static_cast<uint32_t*>(gw::translate(val_va));
+        *val_a = 1;
+
+        std::atomic<bool> waiter_started{false};
+        std::atomic<bool> waiter_woke{false};
+        std::thread addr_waiter([&]() {
+            uint32_t expected = 1;
+            waiter_started.store(true, std::memory_order_release);
+            const bool ok = WaitOnAddress(val_a, &expected, sizeof(expected), 5000);
+            waiter_woke.store(ok, std::memory_order_release);
+        });
+        while (!waiter_started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        // Relocate slot 2 from frame_a to frame_b, update val_b, wake via val_b.
+        std::memcpy(frame_b, frame_a, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_b));
+        auto* val_b = static_cast<uint32_t*>(gw::translate(val_va));
+        CHECK(val_b != val_a);
+        std::atomic_ref<uint32_t>(*val_b).store(2, std::memory_order_release);
+        WakeByAddressSingle(val_b);
+        addr_waiter.join();
+        CHECK(waiter_woke.load());
+
+        // Straddling WaitOnAddress across non-contiguous slot 0 / slot 1 via bounce copies.
+        const uint64_t bounce_va = slot0_va + gw::kSlotBytes - 2;  // 2B in slot0 + 2B in slot1
+        uint32_t initial = 42;
+        CHECK(gw::copy_to_guest(bounce_va, &initial, sizeof(initial)));
+
+        constexpr int kWaiters = 4;
+        std::atomic<int> ready_waiters{0};
+        std::atomic<int> woke_waiters{0};
+        std::vector<std::thread> waiters;
+        waiters.reserve(kWaiters);
+        for (int i = 0; i < kWaiters; ++i) {
+            waiters.emplace_back([&]() {
+                gw::Buffers b;
+                void* bounced = b.range(bounce_va, sizeof(uint32_t), false);
+                CHECK(b.bounce_count() == 1);
+                uint32_t expected = 42;
+                ready_waiters.fetch_add(1, std::memory_order_release);
+                if (WaitOnAddress(bounced, &expected, sizeof(expected), 5000)) {
+                    woke_waiters.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+        while (ready_waiters.load(std::memory_order_acquire) < kWaiters) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+        const uint32_t updated = 99;
+        CHECK(gw::copy_to_guest(bounce_va, &updated, sizeof(updated)));
+        {
+            gw::Buffers wb;
+            void* wake_ptr = wb.range(bounce_va, sizeof(uint32_t), false);
+            CHECK(wb.bounce_count() == 1);
+            WakeByAddressAll(wake_ptr);
+        }
+        for (auto& w : waiters) {
+            w.join();
+        }
+        CHECK(woke_waiters.load() == kWaiters);
+    }
+
+    // --- 10F. InitOnceExecuteOnce across slot relocation ---
+    {
+        CHECK(gw::map_slot(slot2_va, frame_a));
+        const uint64_t once_va = slot2_va + 0x500;
+        auto* once_a = static_cast<InitOnce*>(gw::translate(once_va));
+        once_a->ptr = 0;
+
+        std::atomic<int> runs{0};
+        std::atomic<bool> in_body{false};
+        std::atomic<bool> allow_finish{false};
+        constexpr uintptr_t kExpectedCtx = 0x12340;
+
+        struct OnceCtx {
+            std::atomic<int>* runs;
+            std::atomic<bool>* in_body;
+            std::atomic<bool>* allow_finish;
+        } ctx{&runs, &in_body, &allow_finish};
+
+        auto init_fn = [](Pg6InitOnce*, void* param, void** out) -> int32_t {
+            auto* c = static_cast<OnceCtx*>(param);
+            c->runs->fetch_add(1, std::memory_order_relaxed);
+            c->in_body->store(true, std::memory_order_release);
+            while (!c->allow_finish->load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            *out = reinterpret_cast<void*>(kExpectedCtx);
+            return 1;
+        };
+
+        constexpr int kRacers = 6;
+        std::atomic<int> ok_count{0};
+        std::vector<std::thread> racers;
+        racers.reserve(kRacers);
+        for (int i = 0; i < kRacers; ++i) {
+            racers.emplace_back([&]() {
+                void* got = nullptr;
+                auto* ptr = static_cast<InitOnce*>(gw::translate(once_va));
+                if (InitOnceExecuteOnce(ptr, init_fn, &ctx, &got) &&
+                    reinterpret_cast<uintptr_t>(got) == kExpectedCtx) {
+                    ok_count.fetch_add(1, std::memory_order_relaxed);
+                }
+            });
+        }
+
+        while (!in_body.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+
+        // Relocate slot 2 mid-InitOnce callback while other racers are waiting!
+        std::memcpy(frame_b, frame_a, kPage);
+        CHECK(gw::map_slot(slot2_va, frame_b));
+        allow_finish.store(true, std::memory_order_release);
+
+        for (auto& r : racers) {
+            r.join();
+        }
+        CHECK(runs.load() == 1);
+        CHECK(ok_count.load() == kRacers);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -860,10 +1323,11 @@ int main() {
     test_xtask_queue_order_and_stress();
     test_qpc_monotonicity_under_stalls();
     test_httpfs_fair_mutex_stress();
+    test_guest_window_sync_bounce_and_relocation();
 
     const int fails = g_failures.load();
     if (fails == 0) {
-        std::printf("PASS: test_os_sync_stress (all 9 multi-threaded stress suites passed)\n");
+        std::printf("PASS: test_os_sync_stress (all 10 multi-threaded stress suites passed)\n");
         return 0;
     }
     std::fprintf(stderr, "FAILED: test_os_sync_stress (%d failures)\n", fails);

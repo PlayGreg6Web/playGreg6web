@@ -147,6 +147,8 @@ struct alignas(64) InitOnceBucket {
     std::mutex mutex;
     std::condition_variable cv;
     std::atomic<uint32_t> waiters{0};
+    // Active guest-window InitOnce canonical keys currently running `body`; empty when idle.
+    std::vector<uint64_t> in_progress;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -154,14 +156,13 @@ struct alignas(64) InitOnceBucket {
 
 constexpr size_t kInitOnceBucketCount = 64;
 
-InitOnceBucket& init_once_bucket(const InitOnce* once) {
+InitOnceBucket& init_once_bucket(uint64_t key) {
     static auto* buckets = new std::array<InitOnceBucket, kInitOnceBucketCount>();
-    const uintptr_t raw = reinterpret_cast<uintptr_t>(once);
-    return (*buckets)[static_cast<size_t>(((raw >> 3) ^ (raw >> 9)) & (kInitOnceBucketCount - 1))];
+    return (*buckets)[static_cast<size_t>(((key >> 3) ^ (key >> 9)) & (kInitOnceBucketCount - 1))];
 }
 
-void init_once_notify(const InitOnce* once) {
-    InitOnceBucket& bucket = init_once_bucket(once);
+void init_once_notify(uint64_t key) {
+    InitOnceBucket& bucket = init_once_bucket(key);
     // Pairs with waiter's seq_cst increment of bucket.waiters before checking state.
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (bucket.waiters.load(std::memory_order_acquire) == 0) [[likely]] {
@@ -171,6 +172,109 @@ void init_once_notify(const InitOnce* once) {
         std::lock_guard<std::mutex> lock(bucket.mutex);
     }
     bucket.cv.notify_all();
+}
+
+uint64_t read_init_once_window(uint64_t window_va, const InitOnce* fallback) {
+    if (void* live = guest_window::contiguous(window_va, sizeof(uint64_t))) [[likely]] {
+        return std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(live))
+            .load(std::memory_order_acquire);
+    }
+    uint64_t val = 0;
+    if (guest_window::copy_from_guest(&val, window_va, sizeof(val))) {
+        return val;
+    }
+    return fallback->ptr;
+}
+
+void write_init_once_window(uint64_t window_va, InitOnce* once, bool is_bounce, uint64_t val) {
+    if (is_bounce) {
+        once->ptr = val;
+    }
+    if (void* live = guest_window::contiguous(window_va, sizeof(uint64_t))) [[likely]] {
+        std::atomic_ref<uint64_t>(*static_cast<uint64_t*>(live))
+            .store(val, std::memory_order_release);
+        guest_window::mark_written(window_va, sizeof(uint64_t));
+        return;
+    }
+    guest_window::copy_to_guest(window_va, &val, sizeof(val));
+}
+
+bool init_once_run_window(InitOnce* once,
+                          uint64_t window_va,
+                          bool is_bounce,
+                          const InitOnceBody& body,
+                          uint64_t* context_out) {
+    // Fast path for already-completed InitOnce without locking the bucket.
+    const uint64_t fast = read_init_once_window(window_va, once);
+    if ((fast & 3u) == 2u) [[likely]] {
+        if (is_bounce) {
+            once->ptr = fast;
+        }
+        if (context_out != nullptr) {
+            *context_out = fast & ~uint64_t{3};
+        }
+        return true;
+    }
+
+    const uint64_t key = window_va | guest_window::kSyncKeyWindowTag;
+    InitOnceBucket& bucket = init_once_bucket(key);
+    for (;;) {
+        std::unique_lock<std::mutex> lock(bucket.mutex);
+        while (std::find(bucket.in_progress.begin(), bucket.in_progress.end(), key) !=
+               bucket.in_progress.end()) {
+            bucket.cv.wait(lock);
+        }
+        const uint64_t v = read_init_once_window(window_va, once);
+        if ((v & 3u) == 2u) {
+            if (is_bounce) {
+                once->ptr = v;
+            }
+            if (context_out != nullptr) {
+                *context_out = v & ~uint64_t{3};
+            }
+            return true;
+        }
+        if (v == 0) {
+            bucket.in_progress.push_back(key);
+            write_init_once_window(window_va, once, is_bounce, 1);
+            lock.unlock();
+
+            uint64_t context = 0;
+            const InitOnceOutcome outcome = body(&context);
+
+            lock.lock();
+            uint64_t final_val = 0;
+            bool ok = false;
+            uint32_t err = ERROR_SUCCESS;
+            if (outcome == InitOnceOutcome::Completed) {
+                if ((context & 3u) != 0) {
+                    err = ERROR_INVALID_PARAMETER;
+                } else {
+                    final_val = context | 2u;
+                    ok = true;
+                }
+            }
+            write_init_once_window(window_va, once, is_bounce, final_val);
+            bucket.in_progress.erase(
+                std::remove(bucket.in_progress.begin(), bucket.in_progress.end(), key),
+                bucket.in_progress.end());
+            lock.unlock();
+            bucket.cv.notify_all();
+
+            if (!ok) {
+                if (err != ERROR_SUCCESS) {
+                    SetLastError(err);
+                }
+                return false;
+            }
+            if (context_out != nullptr) {
+                *context_out = context;
+            }
+            return true;
+        }
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -498,10 +602,26 @@ void fls_reset_for_tests() {
 // ---------------------------------------------------------------------------
 
 bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out) {
-    if (once == nullptr || (reinterpret_cast<uintptr_t>(once) & 7u) != 0) {
+    if (once == nullptr) {
         SetLastError(ERROR_INVALID_PARAMETER);
         return false;
     }
+    if (guest_window::enabled()) [[unlikely]] {
+        bool is_bounce = false;
+        if (const uint64_t window_va = guest_window::resolve_window_va(once, &is_bounce);
+            window_va != 0) {
+            if ((window_va & 7u) != 0) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return false;
+            }
+            return init_once_run_window(once, window_va, is_bounce, body, context_out);
+        }
+    }
+    if ((reinterpret_cast<uintptr_t>(once) & 7u) != 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return false;
+    }
+    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(once));
     std::atomic_ref<uint64_t> state(once->ptr);
     for (;;) {
         const uint64_t v = state.load(std::memory_order_acquire);
@@ -521,23 +641,23 @@ bool InitOnceRun(InitOnce* once, const InitOnceBody& body, uint64_t* context_out
             if (outcome == InitOnceOutcome::Completed) {
                 if ((context & 3u) != 0) {
                     state.store(0, std::memory_order_release);
-                    init_once_notify(once);
+                    init_once_notify(key);
                     SetLastError(ERROR_INVALID_PARAMETER);
                     return false;
                 }
                 state.store(context | 2u, std::memory_order_release);
-                init_once_notify(once);
+                init_once_notify(key);
                 if (context_out != nullptr) {
                     *context_out = context;
                 }
                 return true;
             }
             state.store(0, std::memory_order_release);  // failed or abandoned: retry next time
-            init_once_notify(once);
+            init_once_notify(key);
             return false;
         }
         if ((v & 3u) == 1u) {
-            InitOnceBucket& bucket = init_once_bucket(once);
+            InitOnceBucket& bucket = init_once_bucket(key);
             std::unique_lock<std::mutex> lock(bucket.mutex);
             bucket.waiters.fetch_add(1, std::memory_order_seq_cst);
             bucket.cv.wait(lock, [&] { return (state.load(std::memory_order_acquire) & 3u) != 1u; });
